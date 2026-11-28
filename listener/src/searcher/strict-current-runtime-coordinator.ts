@@ -288,6 +288,31 @@ export class StrictCurrentRuntimeCoordinator
     return changed;
   }
 
+  private continuationReopenedDisabled: string[] = [];
+  takeContinuationReopenedDisabled(): readonly string[] {
+    const changed = this.continuationReopenedDisabled;
+    this.continuationReopenedDisabled = [];
+    return changed;
+  }
+
+  reopenDisabledEdges(edgeIds: ReadonlySet<string>): number {
+    if (edgeIds.size === 0 || this.disabledEffectiveInstances.size === 0 || !this.publishedPricing) return 0;
+    const index = this.effectiveInstanceIndexFor(this.publishedPricing);
+    let reopened = 0;
+    for (const [key, edges] of index.groups) {
+      if (this.disabledEffectiveInstances.has(key) && edges.some(id => edgeIds.has(id))) {
+        this.disabledEffectiveInstances.delete(key);
+        this.continuationReopenedDisabled.push(key);
+        reopened++;
+      }
+    }
+    if (reopened > 0) {
+      index.disabledCount = -1;
+      index.disabledEdges = new Set();
+    }
+    return reopened;
+  }
+
   exportHistoricalBaseline(): HistoricalPricingBaseline {
     assert(this.reorgBase === null && this.bootstrapRawPricing && this.publishedPricing?.effectiveMids?.complete,
       "complete published pricing required for historical baseline");

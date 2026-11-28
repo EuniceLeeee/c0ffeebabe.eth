@@ -1650,6 +1650,1518 @@
           }
         }
       }
+    },
+    {
+      "type": "execution",
+      "resourceValues": {
+        "inputs": [
+          "sqlEdge"
+        ]
+      },
+      "routes": {
+        "target": "$descriptor.pool",
+        "directions": [
+          {
+            "id": "swap",
+            "enabled": true,
+            "tokenIn": "$descriptor.tokenIn",
+            "tokenOut": "$descriptor.tokenOut",
+            "taxonomy": {
+              "slotKind": "swap"
+            },
+            "fields": {
+              "pool": "$descriptor.pool"
+            }
+          }
+        ],
+        "venue": {
+          "kind": "address-pool",
+          "pool": {
+            "op": "lower",
+            "args": [
+              {
+                "op": "address",
+                "args": [
+                  "$descriptor.pool"
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "execution": {
+        "version": 2,
+        "requireCanonicalSource": true,
+        "settlement": {
+          "directOutput": false
+        },
+        "protectedAddresses": [
+          "$target",
+          "$route.tokenIn",
+          "$route.tokenOut"
+        ],
+        "contextChecks": [
+          {
+            "condition": {
+              "op": "not",
+              "args": [
+                "$externalRecipient"
+              ]
+            },
+            "error": "4-arg curve exchange_underlying pays executor only"
+          }
+        ],
+        "steps": [
+          {
+            "id": "basePool",
+            "static": true,
+            "call": {
+              "target": "$target",
+              "signature": "function BASE_POOL() view returns (address)",
+              "args": [],
+              "save": {
+                "basePool": 0
+              }
+            }
+          },
+          {
+            "id": "checkPool",
+            "math": {
+              "model": "ngPoolGuard",
+              "inputs": {
+                "basePool": {
+                  "runtime": "basePool"
+                }
+              },
+              "outputs": {
+                "poolGuard": "poolGuard"
+              }
+            }
+          },
+          {
+            "id": "metaCoin0",
+            "static": true,
+            "call": {
+              "target": "$target",
+              "signature": "function coins(uint256) view returns (address)",
+              "args": [
+                0
+              ],
+              "save": {
+                "metaCoin0": 0
+              }
+            }
+          },
+          {
+            "id": "baseCoin0",
+            "static": true,
+            "call": {
+              "target": "$target",
+              "signature": "function base_coins(uint256) view returns (address)",
+              "args": [
+                0
+              ],
+              "save": {
+                "baseCoin0": 0
+              }
+            }
+          },
+          {
+            "id": "stage01",
+            "math": {
+              "model": "ngPack01",
+              "inputs": {
+                "poolGuard": {
+                  "runtime": "poolGuard"
+                },
+                "metaCoin0": {
+                  "runtime": "metaCoin0"
+                },
+                "baseCoin0": {
+                  "runtime": "baseCoin0"
+                },
+                "tokenIn": {
+                  "op": "uint",
+                  "args": [
+                    "$route.tokenIn"
+                  ]
+                },
+                "tokenOut": {
+                  "op": "uint",
+                  "args": [
+                    "$route.tokenOut"
+                  ]
+                }
+              },
+              "outputs": {
+                "accIn01": "accIn01",
+                "accOut01": "accOut01"
+              }
+            }
+          },
+          {
+            "id": "baseCoin1",
+            "static": true,
+            "call": {
+              "target": "$target",
+              "signature": "function base_coins(uint256) view returns (address)",
+              "args": [
+                1
+              ],
+              "save": {
+                "baseCoin1": 0
+              }
+            }
+          },
+          {
+            "id": "indices",
+            "math": {
+              "model": "ngMeta2BaseIndices",
+              "inputs": {
+                "accIn01": {
+                  "runtime": "accIn01"
+                },
+                "accOut01": {
+                  "runtime": "accOut01"
+                },
+                "baseCoin1": {
+                  "runtime": "baseCoin1"
+                },
+                "tokenIn": {
+                  "op": "uint",
+                  "args": [
+                    "$route.tokenIn"
+                  ]
+                },
+                "tokenOut": {
+                  "op": "uint",
+                  "args": [
+                    "$route.tokenOut"
+                  ]
+                }
+              },
+              "outputs": {
+                "indexIn": "indexIn",
+                "indexOut": "indexOut"
+              }
+            }
+          },
+          {
+            "id": "exchangeUnderlying",
+            "approval": {
+              "token": "$route.tokenIn",
+              "spender": "$target",
+              "mode": "exact-clear",
+              "requireBool": true,
+              "verifyAllowance": true
+            },
+            "call": {
+              "target": "$target",
+              "signature": "function exchange_underlying(int128, int128, uint256, uint256)",
+              "args": [
+                {
+                  "runtime": "indexIn"
+                },
+                {
+                  "runtime": "indexOut"
+                },
+                {
+                  "runtime": "amountIn"
+                },
+                "$minAmountOut"
+              ]
+            }
+          }
+        ],
+        "effects": [
+          {
+            "kind": "debit",
+            "token": "$route.tokenIn",
+            "account": "$executor",
+            "equals": {
+              "runtime": "amountIn"
+            }
+          },
+          {
+            "kind": "credit",
+            "token": "$route.tokenOut",
+            "account": "$recipient",
+            "minimum": "$minAmountOut"
+          },
+          {
+            "kind": "unchanged-native"
+          }
+        ]
+      },
+      "runtimeMath": {
+        "version": 1,
+        "entries": {
+          "ngPoolGuard": {
+            "model": "curve:ng-pool-guard",
+            "version": 1
+          },
+          "ngPack01": {
+            "model": "curve:ng-pack01",
+            "version": 1
+          },
+          "ngMeta2BaseIndices": {
+            "model": "curve:ng-meta-2base-indices",
+            "version": 1
+          }
+        },
+        "models": [
+          {
+            "id": "curve:ng-pool-guard",
+            "version": 1,
+            "inputs": [
+              "basePool"
+            ],
+            "outputs": [
+              "poolGuard"
+            ],
+            "operations": [
+              {
+                "name": "bpZero",
+                "op": "eq",
+                "left": {
+                  "input": "basePool"
+                },
+                "right": {
+                  "constant": "0"
+                }
+              },
+              {
+                "name": "bpOk",
+                "op": "sub",
+                "left": {
+                  "constant": "1"
+                },
+                "right": {
+                  "local": "bpZero"
+                }
+              },
+              {
+                "name": "poolGuard",
+                "op": "sub",
+                "left": {
+                  "local": "bpOk"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              }
+            ]
+          },
+          {
+            "id": "curve:ng-pack01",
+            "version": 1,
+            "inputs": [
+              "poolGuard",
+              "metaCoin0",
+              "baseCoin0",
+              "tokenIn",
+              "tokenOut"
+            ],
+            "outputs": [
+              "accIn01",
+              "accOut01"
+            ],
+            "operations": [
+              {
+                "name": "in0",
+                "op": "eq",
+                "left": {
+                  "input": "metaCoin0"
+                },
+                "right": {
+                  "input": "tokenIn"
+                }
+              },
+              {
+                "name": "in1",
+                "op": "eq",
+                "left": {
+                  "input": "baseCoin0"
+                },
+                "right": {
+                  "input": "tokenIn"
+                }
+              },
+              {
+                "name": "mIn",
+                "op": "add",
+                "left": {
+                  "local": "in0"
+                },
+                "right": {
+                  "local": "in1"
+                }
+              },
+              {
+                "name": "mIn4",
+                "op": "mul",
+                "left": {
+                  "constant": "4"
+                },
+                "right": {
+                  "local": "mIn"
+                }
+              },
+              {
+                "name": "aIn",
+                "op": "add",
+                "left": {
+                  "local": "in1"
+                },
+                "right": {
+                  "local": "mIn4"
+                }
+              },
+              {
+                "name": "accIn01",
+                "op": "add",
+                "left": {
+                  "local": "aIn"
+                },
+                "right": {
+                  "input": "poolGuard"
+                }
+              },
+              {
+                "name": "out0",
+                "op": "eq",
+                "left": {
+                  "input": "metaCoin0"
+                },
+                "right": {
+                  "input": "tokenOut"
+                }
+              },
+              {
+                "name": "out1",
+                "op": "eq",
+                "left": {
+                  "input": "baseCoin0"
+                },
+                "right": {
+                  "input": "tokenOut"
+                }
+              },
+              {
+                "name": "mOut",
+                "op": "add",
+                "left": {
+                  "local": "out0"
+                },
+                "right": {
+                  "local": "out1"
+                }
+              },
+              {
+                "name": "mOut4",
+                "op": "mul",
+                "left": {
+                  "constant": "4"
+                },
+                "right": {
+                  "local": "mOut"
+                }
+              },
+              {
+                "name": "accOut01",
+                "op": "add",
+                "left": {
+                  "local": "out1"
+                },
+                "right": {
+                  "local": "mOut4"
+                }
+              }
+            ]
+          },
+          {
+            "id": "curve:ng-meta-2base-indices",
+            "version": 1,
+            "inputs": [
+              "accIn01",
+              "accOut01",
+              "baseCoin1",
+              "tokenIn",
+              "tokenOut"
+            ],
+            "outputs": [
+              "indexIn",
+              "indexOut"
+            ],
+            "operations": [
+              {
+                "name": "in2",
+                "op": "eq",
+                "left": {
+                  "input": "baseCoin1"
+                },
+                "right": {
+                  "input": "tokenIn"
+                }
+              },
+              {
+                "name": "addIn2",
+                "op": "mul",
+                "left": {
+                  "constant": "6"
+                },
+                "right": {
+                  "local": "in2"
+                }
+              },
+              {
+                "name": "totIn",
+                "op": "add",
+                "left": {
+                  "input": "accIn01"
+                },
+                "right": {
+                  "local": "addIn2"
+                }
+              },
+              {
+                "name": "mIn",
+                "op": "div",
+                "left": {
+                  "local": "totIn"
+                },
+                "right": {
+                  "constant": "4"
+                }
+              },
+              {
+                "name": "inOk",
+                "op": "eq",
+                "left": {
+                  "local": "mIn"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "gIn",
+                "op": "sub",
+                "left": {
+                  "local": "inOk"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "rawIn",
+                "op": "sub",
+                "left": {
+                  "local": "totIn"
+                },
+                "right": {
+                  "constant": "4"
+                }
+              },
+              {
+                "name": "indexIn",
+                "op": "add",
+                "left": {
+                  "local": "rawIn"
+                },
+                "right": {
+                  "local": "gIn"
+                }
+              },
+              {
+                "name": "out2",
+                "op": "eq",
+                "left": {
+                  "input": "baseCoin1"
+                },
+                "right": {
+                  "input": "tokenOut"
+                }
+              },
+              {
+                "name": "addOut2",
+                "op": "mul",
+                "left": {
+                  "constant": "6"
+                },
+                "right": {
+                  "local": "out2"
+                }
+              },
+              {
+                "name": "totOut",
+                "op": "add",
+                "left": {
+                  "input": "accOut01"
+                },
+                "right": {
+                  "local": "addOut2"
+                }
+              },
+              {
+                "name": "mOut",
+                "op": "div",
+                "left": {
+                  "local": "totOut"
+                },
+                "right": {
+                  "constant": "4"
+                }
+              },
+              {
+                "name": "outOk",
+                "op": "eq",
+                "left": {
+                  "local": "mOut"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "gOut",
+                "op": "sub",
+                "left": {
+                  "local": "outOk"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "rawOut",
+                "op": "sub",
+                "left": {
+                  "local": "totOut"
+                },
+                "right": {
+                  "constant": "4"
+                }
+              },
+              {
+                "name": "same",
+                "op": "eq",
+                "left": {
+                  "local": "indexIn"
+                },
+                "right": {
+                  "local": "rawOut"
+                }
+              },
+              {
+                "name": "diff",
+                "op": "sub",
+                "left": {
+                  "constant": "1"
+                },
+                "right": {
+                  "local": "same"
+                }
+              },
+              {
+                "name": "gDiff",
+                "op": "sub",
+                "left": {
+                  "local": "diff"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "o1",
+                "op": "add",
+                "left": {
+                  "local": "rawOut"
+                },
+                "right": {
+                  "local": "gOut"
+                }
+              },
+              {
+                "name": "indexOut",
+                "op": "add",
+                "left": {
+                  "local": "o1"
+                },
+                "right": {
+                  "local": "gDiff"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "refreshPolicy": "on-touch",
+      "sourceRefreshPolicy": "on-touch",
+      "projection": {
+        "descriptor": {
+          "pool": "$target",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenOut"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "type": "execution",
+      "resourceValues": {
+        "inputs": [
+          "sqlEdge"
+        ]
+      },
+      "routes": {
+        "target": "$descriptor.pool",
+        "directions": [
+          {
+            "id": "swap",
+            "enabled": true,
+            "tokenIn": "$descriptor.tokenIn",
+            "tokenOut": "$descriptor.tokenOut",
+            "taxonomy": {
+              "slotKind": "swap"
+            },
+            "fields": {
+              "pool": "$descriptor.pool"
+            }
+          }
+        ],
+        "venue": {
+          "kind": "address-pool",
+          "pool": {
+            "op": "lower",
+            "args": [
+              {
+                "op": "address",
+                "args": [
+                  "$descriptor.pool"
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "execution": {
+        "version": 2,
+        "requireCanonicalSource": true,
+        "settlement": {
+          "directOutput": false
+        },
+        "protectedAddresses": [
+          "$target",
+          "$route.tokenIn",
+          "$route.tokenOut"
+        ],
+        "contextChecks": [
+          {
+            "condition": {
+              "op": "not",
+              "args": [
+                "$externalRecipient"
+              ]
+            },
+            "error": "4-arg curve exchange_underlying pays executor only"
+          }
+        ],
+        "steps": [
+          {
+            "id": "basePool",
+            "static": true,
+            "call": {
+              "target": "$target",
+              "signature": "function BASE_POOL() view returns (address)",
+              "args": [],
+              "save": {
+                "basePool": 0
+              }
+            }
+          },
+          {
+            "id": "checkPool",
+            "math": {
+              "model": "ngPoolGuard",
+              "inputs": {
+                "basePool": {
+                  "runtime": "basePool"
+                }
+              },
+              "outputs": {
+                "poolGuard": "poolGuard"
+              }
+            }
+          },
+          {
+            "id": "metaCoin0",
+            "static": true,
+            "call": {
+              "target": "$target",
+              "signature": "function coins(uint256) view returns (address)",
+              "args": [
+                0
+              ],
+              "save": {
+                "metaCoin0": 0
+              }
+            }
+          },
+          {
+            "id": "baseCoin0",
+            "static": true,
+            "call": {
+              "target": "$target",
+              "signature": "function base_coins(uint256) view returns (address)",
+              "args": [
+                0
+              ],
+              "save": {
+                "baseCoin0": 0
+              }
+            }
+          },
+          {
+            "id": "stage01",
+            "math": {
+              "model": "ngPack01",
+              "inputs": {
+                "poolGuard": {
+                  "runtime": "poolGuard"
+                },
+                "metaCoin0": {
+                  "runtime": "metaCoin0"
+                },
+                "baseCoin0": {
+                  "runtime": "baseCoin0"
+                },
+                "tokenIn": {
+                  "op": "uint",
+                  "args": [
+                    "$route.tokenIn"
+                  ]
+                },
+                "tokenOut": {
+                  "op": "uint",
+                  "args": [
+                    "$route.tokenOut"
+                  ]
+                }
+              },
+              "outputs": {
+                "accIn01": "accIn01",
+                "accOut01": "accOut01"
+              }
+            }
+          },
+          {
+            "id": "baseCoin1",
+            "static": true,
+            "call": {
+              "target": "$target",
+              "signature": "function base_coins(uint256) view returns (address)",
+              "args": [
+                1
+              ],
+              "save": {
+                "baseCoin1": 0
+              }
+            }
+          },
+          {
+            "id": "stage2",
+            "math": {
+              "model": "ngPack2",
+              "inputs": {
+                "accIn01": {
+                  "runtime": "accIn01"
+                },
+                "accOut01": {
+                  "runtime": "accOut01"
+                },
+                "baseCoin1": {
+                  "runtime": "baseCoin1"
+                },
+                "tokenIn": {
+                  "op": "uint",
+                  "args": [
+                    "$route.tokenIn"
+                  ]
+                },
+                "tokenOut": {
+                  "op": "uint",
+                  "args": [
+                    "$route.tokenOut"
+                  ]
+                }
+              },
+              "outputs": {
+                "accIn012": "accIn012",
+                "accOut012": "accOut012"
+              }
+            }
+          },
+          {
+            "id": "baseCoin2",
+            "static": true,
+            "call": {
+              "target": "$target",
+              "signature": "function base_coins(uint256) view returns (address)",
+              "args": [
+                2
+              ],
+              "save": {
+                "baseCoin2": 0
+              }
+            }
+          },
+          {
+            "id": "indices",
+            "math": {
+              "model": "ngMeta3BaseIndices",
+              "inputs": {
+                "accIn012": {
+                  "runtime": "accIn012"
+                },
+                "accOut012": {
+                  "runtime": "accOut012"
+                },
+                "baseCoin2": {
+                  "runtime": "baseCoin2"
+                },
+                "tokenIn": {
+                  "op": "uint",
+                  "args": [
+                    "$route.tokenIn"
+                  ]
+                },
+                "tokenOut": {
+                  "op": "uint",
+                  "args": [
+                    "$route.tokenOut"
+                  ]
+                }
+              },
+              "outputs": {
+                "indexIn": "indexIn",
+                "indexOut": "indexOut"
+              }
+            }
+          },
+          {
+            "id": "exchangeUnderlying",
+            "approval": {
+              "token": "$route.tokenIn",
+              "spender": "$target",
+              "mode": "exact-clear",
+              "requireBool": true,
+              "verifyAllowance": true
+            },
+            "call": {
+              "target": "$target",
+              "signature": "function exchange_underlying(int128, int128, uint256, uint256)",
+              "args": [
+                {
+                  "runtime": "indexIn"
+                },
+                {
+                  "runtime": "indexOut"
+                },
+                {
+                  "runtime": "amountIn"
+                },
+                "$minAmountOut"
+              ]
+            }
+          }
+        ],
+        "effects": [
+          {
+            "kind": "debit",
+            "token": "$route.tokenIn",
+            "account": "$executor",
+            "equals": {
+              "runtime": "amountIn"
+            }
+          },
+          {
+            "kind": "credit",
+            "token": "$route.tokenOut",
+            "account": "$recipient",
+            "minimum": "$minAmountOut"
+          },
+          {
+            "kind": "unchanged-native"
+          }
+        ]
+      },
+      "runtimeMath": {
+        "version": 1,
+        "entries": {
+          "ngPoolGuard": {
+            "model": "curve:ng-pool-guard",
+            "version": 1
+          },
+          "ngPack01": {
+            "model": "curve:ng-pack01",
+            "version": 1
+          },
+          "ngPack2": {
+            "model": "curve:ng-pack2",
+            "version": 1
+          },
+          "ngMeta3BaseIndices": {
+            "model": "curve:ng-meta-3base-indices",
+            "version": 1
+          }
+        },
+        "models": [
+          {
+            "id": "curve:ng-pool-guard",
+            "version": 1,
+            "inputs": [
+              "basePool"
+            ],
+            "outputs": [
+              "poolGuard"
+            ],
+            "operations": [
+              {
+                "name": "bpZero",
+                "op": "eq",
+                "left": {
+                  "input": "basePool"
+                },
+                "right": {
+                  "constant": "0"
+                }
+              },
+              {
+                "name": "bpOk",
+                "op": "sub",
+                "left": {
+                  "constant": "1"
+                },
+                "right": {
+                  "local": "bpZero"
+                }
+              },
+              {
+                "name": "poolGuard",
+                "op": "sub",
+                "left": {
+                  "local": "bpOk"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              }
+            ]
+          },
+          {
+            "id": "curve:ng-pack01",
+            "version": 1,
+            "inputs": [
+              "poolGuard",
+              "metaCoin0",
+              "baseCoin0",
+              "tokenIn",
+              "tokenOut"
+            ],
+            "outputs": [
+              "accIn01",
+              "accOut01"
+            ],
+            "operations": [
+              {
+                "name": "in0",
+                "op": "eq",
+                "left": {
+                  "input": "metaCoin0"
+                },
+                "right": {
+                  "input": "tokenIn"
+                }
+              },
+              {
+                "name": "in1",
+                "op": "eq",
+                "left": {
+                  "input": "baseCoin0"
+                },
+                "right": {
+                  "input": "tokenIn"
+                }
+              },
+              {
+                "name": "mIn",
+                "op": "add",
+                "left": {
+                  "local": "in0"
+                },
+                "right": {
+                  "local": "in1"
+                }
+              },
+              {
+                "name": "mIn4",
+                "op": "mul",
+                "left": {
+                  "constant": "4"
+                },
+                "right": {
+                  "local": "mIn"
+                }
+              },
+              {
+                "name": "aIn",
+                "op": "add",
+                "left": {
+                  "local": "in1"
+                },
+                "right": {
+                  "local": "mIn4"
+                }
+              },
+              {
+                "name": "accIn01",
+                "op": "add",
+                "left": {
+                  "local": "aIn"
+                },
+                "right": {
+                  "input": "poolGuard"
+                }
+              },
+              {
+                "name": "out0",
+                "op": "eq",
+                "left": {
+                  "input": "metaCoin0"
+                },
+                "right": {
+                  "input": "tokenOut"
+                }
+              },
+              {
+                "name": "out1",
+                "op": "eq",
+                "left": {
+                  "input": "baseCoin0"
+                },
+                "right": {
+                  "input": "tokenOut"
+                }
+              },
+              {
+                "name": "mOut",
+                "op": "add",
+                "left": {
+                  "local": "out0"
+                },
+                "right": {
+                  "local": "out1"
+                }
+              },
+              {
+                "name": "mOut4",
+                "op": "mul",
+                "left": {
+                  "constant": "4"
+                },
+                "right": {
+                  "local": "mOut"
+                }
+              },
+              {
+                "name": "accOut01",
+                "op": "add",
+                "left": {
+                  "local": "out1"
+                },
+                "right": {
+                  "local": "mOut4"
+                }
+              }
+            ]
+          },
+          {
+            "id": "curve:ng-pack2",
+            "version": 1,
+            "inputs": [
+              "accIn01",
+              "accOut01",
+              "baseCoin1",
+              "tokenIn",
+              "tokenOut"
+            ],
+            "outputs": [
+              "accIn012",
+              "accOut012"
+            ],
+            "operations": [
+              {
+                "name": "in2",
+                "op": "eq",
+                "left": {
+                  "input": "baseCoin1"
+                },
+                "right": {
+                  "input": "tokenIn"
+                }
+              },
+              {
+                "name": "addIn2",
+                "op": "mul",
+                "left": {
+                  "constant": "6"
+                },
+                "right": {
+                  "local": "in2"
+                }
+              },
+              {
+                "name": "accIn012",
+                "op": "add",
+                "left": {
+                  "input": "accIn01"
+                },
+                "right": {
+                  "local": "addIn2"
+                }
+              },
+              {
+                "name": "out2",
+                "op": "eq",
+                "left": {
+                  "input": "baseCoin1"
+                },
+                "right": {
+                  "input": "tokenOut"
+                }
+              },
+              {
+                "name": "addOut2",
+                "op": "mul",
+                "left": {
+                  "constant": "6"
+                },
+                "right": {
+                  "local": "out2"
+                }
+              },
+              {
+                "name": "accOut012",
+                "op": "add",
+                "left": {
+                  "input": "accOut01"
+                },
+                "right": {
+                  "local": "addOut2"
+                }
+              }
+            ]
+          },
+          {
+            "id": "curve:ng-meta-3base-indices",
+            "version": 1,
+            "inputs": [
+              "accIn012",
+              "accOut012",
+              "baseCoin2",
+              "tokenIn",
+              "tokenOut"
+            ],
+            "outputs": [
+              "indexIn",
+              "indexOut"
+            ],
+            "operations": [
+              {
+                "name": "in3",
+                "op": "eq",
+                "left": {
+                  "input": "baseCoin2"
+                },
+                "right": {
+                  "input": "tokenIn"
+                }
+              },
+              {
+                "name": "addIn3",
+                "op": "mul",
+                "left": {
+                  "constant": "7"
+                },
+                "right": {
+                  "local": "in3"
+                }
+              },
+              {
+                "name": "totIn",
+                "op": "add",
+                "left": {
+                  "input": "accIn012"
+                },
+                "right": {
+                  "local": "addIn3"
+                }
+              },
+              {
+                "name": "mIn",
+                "op": "div",
+                "left": {
+                  "local": "totIn"
+                },
+                "right": {
+                  "constant": "4"
+                }
+              },
+              {
+                "name": "inOk",
+                "op": "eq",
+                "left": {
+                  "local": "mIn"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "gIn",
+                "op": "sub",
+                "left": {
+                  "local": "inOk"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "rawIn",
+                "op": "sub",
+                "left": {
+                  "local": "totIn"
+                },
+                "right": {
+                  "constant": "4"
+                }
+              },
+              {
+                "name": "indexIn",
+                "op": "add",
+                "left": {
+                  "local": "rawIn"
+                },
+                "right": {
+                  "local": "gIn"
+                }
+              },
+              {
+                "name": "out3",
+                "op": "eq",
+                "left": {
+                  "input": "baseCoin2"
+                },
+                "right": {
+                  "input": "tokenOut"
+                }
+              },
+              {
+                "name": "uses3",
+                "op": "add",
+                "left": {
+                  "local": "in3"
+                },
+                "right": {
+                  "local": "out3"
+                }
+              },
+              {
+                "name": "no3",
+                "op": "eq",
+                "left": {
+                  "local": "uses3"
+                },
+                "right": {
+                  "constant": "0"
+                }
+              },
+              {
+                "name": "has3",
+                "op": "sub",
+                "left": {
+                  "constant": "1"
+                },
+                "right": {
+                  "local": "no3"
+                }
+              },
+              {
+                "name": "g3",
+                "op": "sub",
+                "left": {
+                  "local": "has3"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "addOut3",
+                "op": "mul",
+                "left": {
+                  "constant": "7"
+                },
+                "right": {
+                  "local": "out3"
+                }
+              },
+              {
+                "name": "totOut",
+                "op": "add",
+                "left": {
+                  "input": "accOut012"
+                },
+                "right": {
+                  "local": "addOut3"
+                }
+              },
+              {
+                "name": "mOut",
+                "op": "div",
+                "left": {
+                  "local": "totOut"
+                },
+                "right": {
+                  "constant": "4"
+                }
+              },
+              {
+                "name": "outOk",
+                "op": "eq",
+                "left": {
+                  "local": "mOut"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "gOut",
+                "op": "sub",
+                "left": {
+                  "local": "outOk"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "rawOut",
+                "op": "sub",
+                "left": {
+                  "local": "totOut"
+                },
+                "right": {
+                  "constant": "4"
+                }
+              },
+              {
+                "name": "same",
+                "op": "eq",
+                "left": {
+                  "local": "indexIn"
+                },
+                "right": {
+                  "local": "rawOut"
+                }
+              },
+              {
+                "name": "diff",
+                "op": "sub",
+                "left": {
+                  "constant": "1"
+                },
+                "right": {
+                  "local": "same"
+                }
+              },
+              {
+                "name": "gDiff",
+                "op": "sub",
+                "left": {
+                  "local": "diff"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "o1",
+                "op": "add",
+                "left": {
+                  "local": "rawOut"
+                },
+                "right": {
+                  "local": "gOut"
+                }
+              },
+              {
+                "name": "o2",
+                "op": "add",
+                "left": {
+                  "local": "o1"
+                },
+                "right": {
+                  "local": "gDiff"
+                }
+              },
+              {
+                "name": "indexOut",
+                "op": "add",
+                "left": {
+                  "local": "o2"
+                },
+                "right": {
+                  "local": "g3"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "refreshPolicy": "on-touch",
+      "sourceRefreshPolicy": "on-touch",
+      "projection": {
+        "descriptor": {
+          "pool": "$target",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenOut"
+            ]
+          }
+        }
+      }
     }
   ]
 }

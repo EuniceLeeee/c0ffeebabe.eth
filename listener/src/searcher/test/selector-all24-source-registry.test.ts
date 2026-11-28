@@ -20,8 +20,8 @@ test("every swap/protocol selector family with discover.mjs + edge-discovery.jso
   const discoveredSwapProtocol: string[] = [];
   const discoveredCredit: string[] = [];
   const expectedPrograms: Record<string, number> = {
-    "selector-a6417ed6-family": 3,
-    "selector-44ee1986-family": 3,
+    "selector-a6417ed6-family": 5,
+    "selector-44ee1986-family": 5,
     "selector-3df02124-family": 3,
     "selector-1a4d01d2-family": 3,
     "selector-b72df5de-family": 2,

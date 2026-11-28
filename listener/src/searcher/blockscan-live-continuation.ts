@@ -39,6 +39,7 @@ export interface LiveContinuationDelta {
   readonly source: EffectiveMidSnapshot["source"];
   readonly effective: EffectiveMidReplayDelta | null;
   readonly disabled: readonly string[];
+  readonly reopenedDisabled?: readonly string[];
   readonly amounts: ReturnType<BlockScanAmountReference["takeContinuationDelta"]>;
   readonly startup: ReturnType<StartupExecutionPreflight["takeContinuationDelta"]>;
   readonly simRejects: ReturnType<BlockScanSimRejectCache["takeContinuationDelta"]>;
@@ -199,6 +200,7 @@ export function reviewedNativeSqlResume(input:{
   manifest:string; releasePin:string; directory:string; dryOnly:boolean; sqlInputSha256:string|undefined;
   context:unknown; root?:string;
 }):{producerIdentity:string; producerIdentities:readonly string[]; readonly currentWriterTailVerified:boolean;
+  readonly changedSelectors:ReadonlySet<string>;
   checkRead:(store:LivePricingContinuationStore,data:LivePricingContinuation|null)=>void} {
   const hex=(s:unknown)=>typeof s==="string"&&/^[a-f0-9]{64}$/.test(s);
   assert(input.dryOnly&&isAbsolute(input.directory)&&isAbsolute(input.manifest)&&hex(input.releasePin)&&hex(input.sqlInputSha256),
@@ -221,6 +223,7 @@ export function reviewedNativeSqlResume(input:{
   const root=input.root??fileURLToPath(new URL("../",import.meta.url));
   const b=sqlContinuationSourceFiles(root),bb=new Map(b);
   assert.equal(sha(JSON.stringify(b)),r.consumerAllSourceSha256,"native consumer inventory differs");
+  const changedSelectorSet=new Set<string>();
   // Compare BOTH actual historical source inventories directly against this
   // consumer. No inheritance of one producer's previous acceptance, naked ID,
   // renaming or checkpoint conversion. Roles aren't interchangeable.
@@ -232,6 +235,10 @@ export function reviewedNativeSqlResume(input:{
       .map(file=>({file,beforeSha256:aa.get(file)??null,afterSha256:bb.get(file)??null}));
     assert(changes.length,"native migration is not required");
     assert.deepEqual(changes,p.changes,"native migration changed outside the independently reviewed bytes");
+    for(const {file} of changes){
+      const m=/^searcher\/venues\/selector-native\/selector-([0-9a-f]{8})-family\//.exec(file);
+      if(m)changedSelectorSet.add(`0x${m[1]}`);
+    }
     const id=liveContinuationIdentity(ctx,p.producerRoot);
     assert.equal(id,p.producerIdentity,"native producer identity differs");
     return id;
@@ -267,7 +274,7 @@ export function reviewedNativeSqlResume(input:{
   // (including SQL fingerprint), not a reconstruction of it supplied by an author.
   const ptr=liveContinuationPointer(input.directory);
   assert(hex(r.pointerSha256)&&ptr.identity===producerIdentity&&ptr.digest===r.pointerSha256,"wrong native journal");
-  return {producerIdentity,producerIdentities,currentWriterTailVerified:identicalTail,checkRead:(store,data)=>{
+  return {producerIdentity,producerIdentities,currentWriterTailVerified:identicalTail,changedSelectors:changedSelectorSet,checkRead:(store,data)=>{
     assert(store.restoredNativePointerSha256()===r.pointerSha256&&data?.identity===baselineId,
       "actual native read differs from reviewed journal");
     if(three||ordered)assert.deepEqual(store.restoredWriterSegments(),r.writerSegments,"actual native writer history differs");
@@ -609,6 +616,7 @@ class ContinuationReplay {
         reference: edit.reference, referenceWethInput: edit.referenceWethInput,
         wallMs: edit.wallMs, complete: true, rows: this.rows };
     } else assert(sameSource(delta.source, delta.previous), "missing effective delta");
+    for (const id of delta.reopenedDisabled ?? []) this.disabled.delete(id);
     for (const id of delta.disabled) this.disabled.add(id);
     if (delta.startup.reset) this.startup.clear();
     for (const [id, row] of delta.startup.rows) this.startup.set(id, row);
@@ -683,6 +691,7 @@ export class LivePricingContinuationWriter {
       const startup = this.input.startup.takeContinuationDelta();
       const simRejects = this.input.simRejects.takeContinuationDelta();
       const disabled = this.input.coordinator.takeContinuationDisabled();
+      const reopenedDisabled = this.input.coordinator.takeContinuationReopenedDisabled();
       let write: () => Promise<unknown>, kind: string;
       if (!this.previous) {
         const baseline: LivePricingContinuation = { version: 1, identity: this.input.store.identity,
@@ -691,11 +700,13 @@ export class LivePricingContinuationWriter {
         write = () => this.input.store.write(baseline); kind = "baseline";
       } else {
         const effective = pricing === this.previous ? null : exportEffectiveMidReplayDelta(pricing.effectiveMids, this.previous.effectiveMids!);
-        if (!effective && !disabled.length && !startup.reset && !startup.rows.length && !simRejects.reset &&
+        if (!effective && !disabled.length && !reopenedDisabled.length && !startup.reset && !startup.rows.length && !simRejects.reset &&
           !simRejects.routes.length && !simRejects.pools.length && !amounts.reset && !amounts.headers.length &&
           !amounts.samples.length && !amounts.removedHeaders.length && !amounts.removedSamples.length) return;
         const delta: LiveContinuationDelta = { version: 2, previous: this.previous.effectiveMids!.source,
-          source: pricing.effectiveMids.source, effective, disabled, amounts, startup, simRejects };
+          source: pricing.effectiveMids.source, effective, disabled,
+          ...(reopenedDisabled.length ? { reopenedDisabled } : {}),
+          amounts, startup, simRejects };
         write = () => this.input.store.append(delta); kind = "delta";
       }
       this.raw = raw; this.previous = pricing;

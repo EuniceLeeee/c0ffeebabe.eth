@@ -40,6 +40,8 @@ const CURVE_UNDERLYING_ABI = new Interface([
   "function underlying_coins(uint256) view returns (address)",
   "function coins(uint256) view returns (address)",
   "function base_pool() view returns (address)",
+  "function BASE_POOL() view returns (address)",
+  "function base_coins(uint256) view returns (address)",
   "function exchange_underlying(int128, int128, uint256, uint256)",
   "function balanceOf(address) view returns (uint256)",
   "function allowance(address, address) view returns (uint256)",
@@ -129,7 +131,7 @@ test("all 51 active swap/protocol families use header-only execution.source.json
       multiProgramFamilies.push(`0x${tag}`);
     }
     if (tag === "a6417ed6") {
-      assert.equal(execPrograms.length, 3, "0xa6417ed6 should expose lending + FraxBP + 3Pool MetaPool legs");
+      assert.equal(execPrograms.length, 5, "0xa6417ed6 should expose lending + FraxBP + 3Pool + NG 2base/3base MetaPool legs");
     }
   }
 
@@ -156,6 +158,8 @@ test("0xa6417ed6 resolves lending vs 3Pool MetaPool vs FraxBP MetaPool via BotVM
     underlyingCoins?: [string, string];
     metaCoin0?: string;
     basePool?: string;
+    ngBasePool?: string;
+    ngBaseCoins?: readonly string[];
     expectedArgs: [bigint, bigint];
   }) => {
     let evaluatedCount = 0;
@@ -222,6 +226,16 @@ test("0xa6417ed6 resolves lending vs 3Pool MetaPool vs FraxBP MetaPool via BotVM
                     if (!cfg.basePool) throw new Error("reverted: no base_pool()");
                     return recordedOkAddress(cfg.basePool).data;
                   }
+                  if (sel === CURVE_UNDERLYING_ABI.getFunction("BASE_POOL")!.selector) {
+                    if (!cfg.ngBasePool) throw new Error("reverted: no BASE_POOL()");
+                    return recordedOkAddress(cfg.ngBasePool).data;
+                  }
+                  if (sel === CURVE_UNDERLYING_ABI.getFunction("base_coins")!.selector) {
+                    if (!cfg.ngBaseCoins) throw new Error("reverted: no base_coins()");
+                    const idx = Number(CURVE_UNDERLYING_ABI.decodeFunctionData("base_coins", c.data)[0]);
+                    if (idx >= cfg.ngBaseCoins.length) throw new Error("reverted: base_coins out of range");
+                    return recordedOkAddress(cfg.ngBaseCoins[idx]!).data;
+                  }
                   if (sel === "0xa6417ed6") {
                     const args = CURVE_UNDERLYING_ABI.decodeFunctionData("exchange_underlying", c.data);
                     assert.equal(BigInt(args[0]), cfg.expectedArgs[0], "indexIn mismatch");
@@ -262,9 +276,9 @@ test("0xa6417ed6 resolves lending vs 3Pool MetaPool vs FraxBP MetaPool via BotVM
   assert.equal(lendingRes.first.status, "bound");
   assert.equal(lendingRes.first.adjudication, "unique");
   assert.equal(lendingRes.first.leg.programKey, lendingKey);
-  assert.equal(lendingRes.firstEvaluated, 3);
+  assert.equal(lendingRes.firstEvaluated, 5);
   assert.equal(lendingRes.second.status, "cache-hit");
-  assert.equal(lendingRes.totalEvaluated, 3);
+  assert.equal(lendingRes.totalEvaluated, 5);
 
   // 2. Curve 3Pool MetaPool (MIM -> USDT -> i=0, j=3) -> curve-metapool-underlying
   const threePoolRes = await runTrialForPool({
@@ -291,16 +305,19 @@ test("0xa6417ed6 resolves lending vs 3Pool MetaPool vs FraxBP MetaPool via BotVM
   const underlyingCoin1Data = CURVE_UNDERLYING_ABI.encodeFunctionData("underlying_coins", [1]).toLowerCase();
   const coin0Data = CURVE_UNDERLYING_ABI.encodeFunctionData("coins", [0]).toLowerCase();
   const basePoolData = CURVE_UNDERLYING_ABI.encodeFunctionData("base_pool", []).toLowerCase();
+  const ngBasePoolData = CURVE_UNDERLYING_ABI.encodeFunctionData("BASE_POOL", []).toLowerCase();
 
   const recordedStaticCalls: Record<string, RecordedStaticCallResult> = {
     [`${eusdPool}:${underlyingCoin0Data}`]: recordedRevert(),
     [`${eusdPool}:${underlyingCoin1Data}`]: recordedRevert(),
     [`${eusdPool}:${coin0Data}`]: recordedOkAddress(eusd),
     [`${eusdPool}:${basePoolData}`]: recordedOkAddress(fraxBp),
+    [`${eusdPool}:${ngBasePoolData}`]: recordedRevert(),
     [`${fraxPool}:${underlyingCoin0Data}`]: recordedRevert(),
     [`${fraxPool}:${underlyingCoin1Data}`]: recordedRevert(),
     [`${fraxPool}:${coin0Data}`]: recordedOkAddress(address(0xd001)),
     [`${fraxPool}:${basePoolData}`]: recordedOkAddress(fraxBp),
+    [`${fraxPool}:${ngBasePoolData}`]: recordedRevert(),
   };
 
   // Real tx 0x020236a5... (block 26370501): eUSD (0) -> USDC (2)
@@ -962,4 +979,133 @@ test("startupPriceSessions narrows multi-program variantIds through ownsExecutio
     legSession.buildRuntimeAmountLeg({ edge, executor: EXECUTOR, runtimeEvidence: [] }),
     { program: "0x02" },
   );
+});
+
+test("0x44ee1986 and 0xa6417ed6 Curve NG MetaPool (BASE_POOL + base_coins) bind 2base & 3base disjointly via BotVM trial", async () => {
+  const source = { number: 26515800, generation: 26515800, hash: toBeHex(26515800, 32) };
+  const store = new SelectorProgramBindingStore({ loadStaticFiles: false });
+  const m0 = address(0xa01), b0 = address(0xa02), b1 = address(0xa03), b2 = address(0xa04);
+  const ngAbi = new Interface([
+    "function coins(uint256) view returns (address)",
+    "function underlying_coins(uint256) view returns (address)",
+    "function base_pool() view returns (address)",
+    "function BASE_POOL() view returns (address)",
+    "function base_coins(uint256) view returns (address)",
+    "function exchange_underlying(int128, int128, uint256, uint256)",
+    "function exchange_underlying(int128, int128, uint256, uint256, address)",
+    "function balanceOf(address) view returns (uint256)",
+    "function allowance(address, address) view returns (uint256)",
+    "function approve(address, uint256) returns (bool)",
+  ]);
+
+  for (const selector of ["0x44ee1986", "0xa6417ed6"] as const) {
+    const { definition } = await loadCompiledSelectorFamily(selector);
+    const execs = selectExecutionPrograms(definition);
+    assert.equal(execs.length, 5);
+    const key2Base = execs.find(e => Object.hasOwn(e.program.runtimeMath?.entries ?? {}, "ngMeta2BaseIndices"))!.programKey;
+    const key3Base = execs.find(e => Object.hasOwn(e.program.runtimeMath?.entries ?? {}, "ngMeta3BaseIndices"))!.programKey;
+    assert.notEqual(key2Base, key3Base);
+
+    const solve = (pool: string, baseCoins: readonly string[], tIn: string, tOut: string, expectedArgs: [bigint, bigint]) => {
+      const edge = {
+        chainId: 1 as const,
+        selector,
+        poolAddress: pool,
+        tokenIn: tIn,
+        tokenOut: tOut,
+        executionParamEvidence: makeUniformEvidence(definition),
+      };
+      return resolveSelectorProgramByTrial({
+        definition,
+        edgeKey: sqlEdgeBindingKey(edge),
+        store,
+        compileCandidates: (pk) =>
+          compileSqlTrialLegs({
+            source,
+            definition,
+            executor: EXECUTOR,
+            transactionOrigin: ORIGIN,
+            edge,
+            programKey: pk,
+            ignoreBindingCache: pk === undefined,
+          }).legs,
+        evaluateLeg(leg) {
+          try {
+            let balIn = 20_000n, balOut = 0n, allow = 0n, swaps = 0;
+            inspectRuntime(leg.leg.program, 5_000n, {
+              nativeBalance: () => 0n,
+              call(c) {
+                const target = c.target.toLowerCase();
+                const sel = c.data.slice(0, 10).toLowerCase();
+                if (target === tIn || target === tOut) {
+                  const tx = ngAbi.parseTransaction({ data: c.data })!;
+                  if (tx.name === "balanceOf") return toBeHex(target === tIn ? balIn : balOut, 32);
+                  if (tx.name === "allowance") return toBeHex(allow, 32);
+                  if (tx.name === "approve") { allow = BigInt(tx.args[1]); return toBeHex(1, 32); }
+                }
+                if (target === pool) {
+                  if (sel === ngAbi.getFunction("BASE_POOL")!.selector.toLowerCase()) {
+                    return recordedOkAddress(address(0xb001)).data;
+                  }
+                  if (sel === ngAbi.getFunction("coins")!.selector.toLowerCase()) {
+                    const idx = Number(ngAbi.decodeFunctionData("coins", c.data)[0]);
+                    if (idx !== 0) throw new Error("reverted coins");
+                    return recordedOkAddress(m0).data;
+                  }
+                  if (sel === ngAbi.getFunction("base_coins")!.selector.toLowerCase()) {
+                    const idx = Number(ngAbi.decodeFunctionData("base_coins", c.data)[0]);
+                    if (idx >= baseCoins.length) throw new Error("reverted base_coins");
+                    return recordedOkAddress(baseCoins[idx]!).data;
+                  }
+                  if (sel === selector) {
+                    const fnName = selector === "0x44ee1986"
+                      ? "exchange_underlying(int128,int128,uint256,uint256,address)"
+                      : "exchange_underlying(int128,int128,uint256,uint256)";
+                    const args = ngAbi.decodeFunctionData(fnName, c.data);
+                    assert.equal(BigInt(args[0]), expectedArgs[0]);
+                    assert.equal(BigInt(args[1]), expectedArgs[1]);
+                    balIn -= 5_000n; allow -= 5_000n; balOut += 4_990n; swaps++;
+                    return toBeHex(4_990n, 32);
+                  }
+                  throw new Error(`reverted legacy getter ${sel}`);
+                }
+                throw new Error(`unexpected ${target}:${sel}`);
+              },
+            });
+            assert.equal(swaps, 1);
+            return { ok: true, amountOut: 4_990n };
+          } catch (err) {
+            return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+          }
+        },
+      });
+    };
+
+    const res2 = await solve(address(selector === "0x44ee1986" ? 0xc01 : 0xd01), [b0, b1], m0, b1, [0n, 2n]);
+    assert.equal(res2.status, "bound");
+    assert.equal(res2.adjudication, "unique");
+    assert.equal(res2.leg.programKey, key2Base);
+
+    const res3 = await solve(address(selector === "0x44ee1986" ? 0xc02 : 0xd02), [b0, b1, b2], m0, b2, [0n, 3n]);
+    assert.equal(res3.status, "bound");
+    assert.equal(res3.adjudication, "unique");
+    assert.equal(res3.leg.programKey, key3Base);
+  }
+
+  const rejects = new BlockScanSimRejectCache();
+  const sampleEdge: TokenEdge = Object.freeze({
+    tokenIn: m0,
+    tokenOut: b1,
+    target: address(0xc01),
+    instanceKey: "ng-pool-1",
+    adapterId: "execution:0x44ee1986:test",
+    canonicalEdgeId: "edge-ng-1" as TokenEdge["canonicalEdgeId"],
+    slotKind: "swap",
+    edgeKind: "swap",
+    leavesStandingPosition: false,
+  });
+  rejects.recordPool(sampleEdge, { success: false, failure: { kind: "revert", code: "TRANSACTION_REVERTED" } } as any, { amount: 1n, p: 1n });
+  assert.equal(rejects.hasPool(sampleEdge), true);
+  assert.equal(rejects.reopenPools([sampleEdge]), 1);
+  assert.equal(rejects.hasPool(sampleEdge), false);
 });

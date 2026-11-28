@@ -511,3 +511,58 @@ test("journal delta replay retains untouched SQL poolOrigins across chained rest
     assert.equal(bindVerifiedSqlNativePoolRestore(snap2, g, snap2.source, owns), 4);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+
+test("reopenedDisabled clears prior disabled instances across continuation replay and simRejects.reopenPools removes pool denials", async () => {
+  const { exportEffectiveMidReplayDelta } = await import("../blockscan-effective-mid.js");
+  const dir = await mkdtemp(join(tmpdir(), "live-reopen-disabled-"));
+  try {
+    const disKey = JSON.stringify(["execution:0x44ee1986:abi-test", "a"]);
+    const b10 = await build(10, { disabledEdgeIds: new Set(["a"]) });
+    const store1 = new LivePricingContinuationStore(dir, "1".repeat(64));
+    await store1.write({
+      version: 1,
+      identity: store1.identity,
+      pricing: {
+        version: 1,
+        raw: prices(10) as any,
+        pricing: { ...prices(10), effectiveMids: b10 } as any,
+        disabledInstances: [disKey],
+        lineage: exportEffectiveMidReplayState(b10),
+      },
+      startup: { version: 1, rows: [] },
+      simRejects: { version: 1, routes: ["r-keep"], pools: ["a", "b"] },
+      amounts: { version: 1, headers: [], samples: [] },
+    });
+
+    const rejects = new BlockScanSimRejectCache();
+    rejects.restoreContinuation({ version: 1, routes: ["r-keep"], pools: ["a", "b"] }, edges);
+    assert.equal(rejects.hasPool(edges[0]!), true);
+    assert.equal(rejects.reopenPools([edges[0]!]), 1);
+    assert.equal(rejects.hasPool(edges[0]!), false);
+    assert.equal(rejects.hasPool(edges[1]!), true);
+    const simDelta = rejects.takeContinuationDelta();
+    assert.equal(simDelta.reset, true);
+    assert.deepEqual(simDelta.pools, ["b"]);
+
+    const b11 = await build(11, { previous: b10, touchedStateKeys: new Set(["a"]) });
+    await store1.append({
+      version: 2,
+      previous: b10.source,
+      source: b11.source,
+      effective: exportEffectiveMidReplayDelta(b11, b10),
+      disabled: [],
+      reopenedDisabled: [disKey],
+      amounts: { reset: false, headers: [], samples: [], removedHeaders: [], removedSamples: [] },
+      startup: { reset: false, rows: [] },
+      simRejects: simDelta,
+    });
+
+    const store2 = new LivePricingContinuationStore(dir, "2".repeat(64), ["1".repeat(64)]);
+    const restored = (await store2.read())!;
+    assert.deepEqual(restored.pricing.disabledInstances, []);
+    assert.deepEqual(restored.simRejects.pools, ["b"]);
+    assert.deepEqual(restored.simRejects.routes, ["r-keep"]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

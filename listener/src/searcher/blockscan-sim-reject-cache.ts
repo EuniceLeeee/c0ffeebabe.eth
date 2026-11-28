@@ -71,6 +71,17 @@ export class BlockScanSimRejectCache {
     return true;
   }
 
+  reopenPools(edges: Iterable<TokenEdge>): number {
+    let removed = 0;
+    for (const edge of edges) {
+      if (this.revertedPools.delete(poolKey(edge))) removed++;
+    }
+    if (removed > 0) {
+      this.changes = { reset: true, routes: [...this.revertedRoutes], pools: [...this.revertedPools] };
+    }
+    return removed;
+  }
+
   /** Isolated replay attempts and explicitly new live rounds start fresh. */
   clear(): void {
     this.revertedRoutes.clear(); this.revertedPools.clear();

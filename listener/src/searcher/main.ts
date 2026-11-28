@@ -2015,16 +2015,19 @@ async function main(): Promise<void> {
       sampleChecked.add(effective);lastSampleReportSource=sourceKey;}
     catch(e){const error=e instanceof Error?e:new Error("SQL price publication check failed");requestRuntimeStop.fail(error);throw error;}
   };
+  let pendingFreshStartupDirections: ReadonlySet<string> | undefined;
   const priceRuntime = createBlockScanPriceRuntime({
     provider, rpcUrl: config.rpcUrl, ...executionIdentity, strictRuntimeRoot,
     sqlStartupTrials:sqlProducer.trials,selectedAuthority:guardSqlSelectedAuthority({published:()=>samplePricesPublished,issue:sqlProducer.selectedAuthority}),
     checkStartupPrices:checkFirstPrices,
+    requireFreshStartupDirections: () => pendingFreshStartupDirections,
     fixedEffectiveWethInput: blockScanStageSettings.fixedEffectiveWethInput,
     blockScanRuntimeAbort, blockScanRethTransportScheduler, blockScanCfg,
     recordPricing: publication => {
       // Price history belongs to the baseline + native-delta journal, not a
       // second worker which clones and diffs the complete effective table.
       if (publication.snapshot.effectiveMids?.complete) {
+        pendingFreshStartupDirections = undefined;
         if(!samplePricesPublished){
           checkFirstPrices(publication.snapshot.effectiveMids,publication.snapshot.graph.edges);
           samplePricesPublished=true;
@@ -2380,6 +2383,26 @@ async function main(): Promise<void> {
       });
       startupExecutionPreflight.restoreContinuation(restored.startup);
       blockScanSimRejects.restoreContinuation(restored.simRejects, graph);
+      if (native && native.changedSelectors.size > 0) {
+        const effRows = restored.pricing.pricing.effectiveMids?.rows;
+        const reopenedEdges = graph.filter(edge => {
+          const m = /^execution:(0x[0-9a-f]{8}):/.exec(edge.adapterId);
+          return !!m && native.changedSelectors.has(m[1]!) && effRows?.get(blockScanEdgeKey(edge))?.status !== "quoted";
+        });
+        if (reopenedEdges.length > 0) {
+          const reopenedIds = new Set(reopenedEdges.map(blockScanEdgeKey));
+          const reopenedDisabledInstances = priceRuntime.currentRuntimeCoordinator.reopenDisabledEdges(reopenedIds);
+          const reopenedSimRejectPools = blockScanSimRejects.reopenPools(reopenedEdges);
+          pendingFreshStartupDirections = reopenedIds;
+          console.log(`[searcher/live-continuation] ${JSON.stringify({
+            phase: "reopened-updated-families",
+            selectors: [...native.changedSelectors].sort(),
+            reopenedDirections: reopenedIds.size,
+            reopenedDisabledInstances,
+            reopenedSimRejectPools,
+          })}`);
+        }
+      }
       startupExecutionPreflight.defer(true);
       restoredContinuation = true;
       if (native && native.producerIdentities.length >= 2) {
