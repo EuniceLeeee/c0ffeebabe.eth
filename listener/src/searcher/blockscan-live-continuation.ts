@@ -227,8 +227,12 @@ export function reviewedNativeSqlResume(input:{
   // Compare BOTH actual historical source inventories directly against this
   // consumer. No inheritance of one producer's previous acceptance, naked ID,
   // renaming or checkpoint conversion. Roles aren't interchangeable.
-  const reviewProducer=(p:{producerRoot:string;producerAllSourceSha256:string;producerIdentity:string;changes:unknown}):string=>{
+  const reviewProducer=(p:{producerRoot:string;producerAllSourceSha256:string;producerIdentity:string;producerSqlInputFingerprint?:string;changes:unknown}):string=>{
     assert(typeof p?.producerRoot==="string"&&isAbsolute(p.producerRoot),"missing native producer source");
+    if(p.producerSqlInputFingerprint!==undefined){
+      assert(hex(p.producerSqlInputFingerprint)&&p.producerSqlInputFingerprint!==ctx.sqlInputFingerprint,
+        "invalid or redundant native producer SQL fingerprint");
+    }
     const a=sqlContinuationSourceFiles(p.producerRoot),aa=new Map(a);
     assert.equal(sha(JSON.stringify(a)),p.producerAllSourceSha256,"native producer inventory differs");
     const changes=[...new Set([...aa.keys(),...bb.keys()])].sort().filter(k=>aa.get(k)!==bb.get(k))
@@ -239,7 +243,8 @@ export function reviewedNativeSqlResume(input:{
       const m=/^searcher\/venues\/selector-native\/selector-([0-9a-f]{8})-family\//.exec(file);
       if(m)changedSelectorSet.add(`0x${m[1]}`);
     }
-    const id=liveContinuationIdentity(ctx,p.producerRoot);
+    const pCtx=p.producerSqlInputFingerprint!==undefined?{...ctx,sqlInputFingerprint:p.producerSqlInputFingerprint}:ctx;
+    const id=liveContinuationIdentity(pCtx,p.producerRoot);
     assert.equal(id,p.producerIdentity,"native producer identity differs");
     return id;
   };

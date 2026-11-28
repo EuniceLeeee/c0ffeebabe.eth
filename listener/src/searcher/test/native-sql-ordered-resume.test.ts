@@ -78,3 +78,50 @@ test("ordered SQL resume verifies every writer against this consumer and the act
     await assert.rejects(verify({...self,writerSegments:self.writerSegments.slice(0,-1)}));
   }finally{await rm(tmp,{recursive:true,force:true});}
 });
+
+test("reviewedNativeSqlResume accepts distinct reviewed producerSqlInputFingerprint and records changedSelectors",async()=>{
+  const tmp=await mkdtemp(join(tmpdir(),"sql-fp-resume-"));
+  const sha=(b:string|Buffer)=>createHash("sha256").update(b).digest("hex");
+  try{
+    const prodCtx={topology:"sql-edges:unit",sqlInputFingerprint:sha("producer SQL")};
+    const consCtx={topology:"sql-edges:unit",sqlInputFingerprint:sha("consumer SQL")};
+    const inputHash=sha("unit manifest");
+    const [A,B]=["prod","cons"].map(n=>join(tmp,n));
+    for(const root of [A!,B!]){
+      for(const dir of ["adapters","shared","searcher/venues","searcher/simulator"])await mkdir(join(root,dir),{recursive:true});
+      for(const [f] of liveContinuationFiles().filter(([name])=>/^(?:[^/]+|searcher\/[^/]+)\.ts$/.test(name))){
+        await mkdir(dirname(join(root,f)),{recursive:true});await writeFile(join(root,f),"// fixture");
+      }
+    }
+    const addedRel="searcher/venues/selector-native/selector-44ee1986-family/programs/curve-ng-metapool-2base.program.json";
+    await mkdir(dirname(join(B!,addedRel)),{recursive:true});
+    await writeFile(join(B!,addedRel),'{"variant":"curve-ng-metapool-2base"}');
+    const idA=liveContinuationIdentity(prodCtx,A!),idB=liveContinuationIdentity(consCtx,B!),out=join(tmp,"journal"),hash="0x"+sha("source");
+    const source={number:10,hash,generation:1};
+    const raw={sourceBlock:10,sourceBlockHash:hash,generation:1,graph:{edges:[]},mids:new Map(),coverage:{resolvedEdgeKeys:[]},pricingStateKeyByEdgeKey:new Map()};
+    const effective=await buildEffectiveMids({pricing:raw,weth:ADDR.WETH,fixedWethInput:100n,gasCostWei:null,enumerationSpreadBps:0,concurrency:1,control:{},
+      quote:async()=>{throw Error("no edges");}});
+    const baseline:any={version:1,identity:idA,pricing:{version:1,raw,pricing:{...raw,effectiveMids:effective},lineage:exportEffectiveMidReplayState(effective),disabledInstances:[]},
+      startup:{version:1,rows:[]},simRejects:{version:1,routes:[],pools:[]},amounts:new BlockScanAmountReference().exportHistoricalBaseline()};
+    const writer=new Store(out,idA,[]);
+    await writer.write(baseline);
+    await writer.append({version:2,source,previous:source,effective:null,disabled:[],amounts:new BlockScanAmountReference().takeContinuationDelta(),
+      startup:{reset:false,rows:[]},simRejects:{reset:false,routes:[],pools:[]}});
+    const pointer=sha(await readFile(join(out,"current.bin"))),full=(r:string)=>sha(JSON.stringify(sqlContinuationSourceFiles(r)));
+    const aMap=new Map(sqlContinuationSourceFiles(A!)),bMap=new Map(sqlContinuationSourceFiles(B!));
+    const changes=[...new Set([...aMap.keys(),...bMap.keys()])].sort().filter(k=>aMap.get(k)!==bMap.get(k))
+      .map(file=>({file,beforeSha256:aMap.get(file)??null,afterSha256:bMap.get(file)??null}));
+    const evidence=join(tmp,"review");await writeFile(evidence,"unit evidence");
+    const manifest=join(tmp,"manifest");
+    const runVerify=async(spec:unknown)=>{const bytes=JSON.stringify(spec);await writeFile(manifest,bytes);
+      return reviewedNativeSqlResume({manifest,releasePin:sha(bytes),directory:out,dryOnly:true,sqlInputSha256:inputHash,context:consCtx,root:B!});};
+    const baseSpec={schema:"reviewed-native-sql-resume-v1",verdict:"approved-for-bounded-dry-run",scope:"native-source-bound-pricing-only",executionAuthorityUpgrade:false,
+      pointerFormat:2,pointerSha256:pointer,source,rawSource:source,sqlInputSha256:inputHash,consumerAllSourceSha256:full(B!),
+      independentEvidencePath:evidence,independentEvidenceSha256:sha(await readFile(evidence)),
+      producerRoot:A!,producerIdentity:idA,producerAllSourceSha256:full(A!),producerSqlInputFingerprint:prodCtx.sqlInputFingerprint,changes};
+    const res=await runVerify(baseSpec);
+    assert.deepEqual([...res.changedSelectors],["0x44ee1986"]);
+    await assert.rejects(runVerify({...baseSpec,producerSqlInputFingerprint:consCtx.sqlInputFingerprint}),/invalid or redundant native producer SQL fingerprint/);
+    await assert.rejects(runVerify({...baseSpec,producerSqlInputFingerprint:"not-hex"}),/invalid or redundant native producer SQL fingerprint/);
+  }finally{await rm(tmp,{recursive:true,force:true});}
+});

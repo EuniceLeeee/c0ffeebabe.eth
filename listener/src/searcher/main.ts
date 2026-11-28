@@ -2364,19 +2364,21 @@ async function main(): Promise<void> {
     if (restored) {
       await validateLiveContinuationAnchors(restored, blockScanAmountReference,
         number => frozenProducerTopology.observeHeader(number));
+      const restoredVerifiedQuotedIds = new Set<string>();
       await priceRuntime.currentRuntimeCoordinator.restoreHistoricalBaseline(restored.pricing, {
         graph: view(restored.pricing.pricing), rawGraph: view(restored.pricing.raw), weth: ADDR.WETH,
         onVerifiedEffectiveRestore:(table,restoredGraph)=>{
           if(store.ownsAnchoredEffectiveTable(restored,table)){
             bindVerifiedSqlNativePoolRestore(table,restoredGraph.edges,{number:restoredGraph.sourceBlock,
               hash:restoredGraph.sourceBlockHash,generation:restoredGraph.generation},
-            (edge,variant)=>strictRuntimeRoot.ownsSqlMarketVariant(edge,variant));
-            for(const [edgeId,row] of table.rows){
-              const v=row.status==="quoted"?row.executionVerification?.variantId:undefined;
+            (edge,variant)=>strictRuntimeRoot.ownsSqlMarketVariant(edge,variant),
+            (edgeId,row)=>{
+              restoredVerifiedQuotedIds.add(edgeId);
+              const v=row.executionVerification?.variantId;
               if(v&&v.startsWith("sql-source-template:v1:")){
                 defaultProgramBindingStore.bind(edgeId,`parameters:${v.slice("sql-source-template:v1:".length)}`);
               }
-            }
+            });
           }
         },
         control: { signal: blockScanRuntimeAbort.signal, deadlineAtMs: Date.now() + blockScanStartupWarmBudgetMs },
@@ -2384,10 +2386,9 @@ async function main(): Promise<void> {
       startupExecutionPreflight.restoreContinuation(restored.startup);
       blockScanSimRejects.restoreContinuation(restored.simRejects, graph);
       if (native && native.changedSelectors.size > 0) {
-        const effRows = restored.pricing.pricing.effectiveMids?.rows;
         const reopenedEdges = graph.filter(edge => {
           const m = /^execution:(0x[0-9a-f]{8}):/.exec(edge.adapterId);
-          return !!m && native.changedSelectors.has(m[1]!) && effRows?.get(blockScanEdgeKey(edge))?.status !== "quoted";
+          return !!m && native.changedSelectors.has(m[1]!) && !restoredVerifiedQuotedIds.has(blockScanEdgeKey(edge));
         });
         if (reopenedEdges.length > 0) {
           const reopenedIds = new Set(reopenedEdges.map(blockScanEdgeKey));

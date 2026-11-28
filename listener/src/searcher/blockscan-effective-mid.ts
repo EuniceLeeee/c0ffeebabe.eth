@@ -486,7 +486,8 @@ export function restoreEffectiveMidReplayState(snapshot: EffectiveMidSnapshot,
  * coordinator graph/index verification, BEFORE projecting columns. Does not add execution
  * authority, modify native rows, reconstruct discarded hints, or alter ordinary replay. */
 export function bindVerifiedSqlNativePoolRestore(snapshot:EffectiveMidSnapshot,edges:readonly TokenEdge[],source:CanonicalSource,
-  ownsPaidVariant:(edge:TokenEdge,variantId:string)=>boolean):number {
+  ownsPaidVariant:(edge:TokenEdge,variantId:string)=>boolean,
+  onBoundOrigin?:(edgeId:string,row:EffectiveMidRow)=>void):number {
   const state=amountReferenceState.get(snapshot),index=graphEdgeIndex(edges);
   assert(snapshot.complete&&state&&anchoredReplayGraphs.get(snapshot)===edges&&graphEdgeIndexes.has(edges)&&
     snapshot.source.number===source.number&&snapshot.source.hash.toLowerCase()===source.hash.toLowerCase()&&snapshot.source.generation===source.generation&&
@@ -504,6 +505,7 @@ export function bindVerifiedSqlNativePoolRestore(snapshot:EffectiveMidSnapshot,e
       return !!bound&&!bound.leavesStandingPosition&&bound.executionVerification==="startup-simulation"&&step.instanceKey===edgeInstanceKey(bound)&&
         step.tokenIn===bound.tokenIn.toLowerCase()&&step.tokenOut===bound.tokenOut.toLowerCase()&&!!variant&&ownsPaidVariant(bound,variant);} ))continue;
     origins.set(id,row);
+    onBoundOrigin?.(id,row);
   }
   rankingState.set(snapshot,{edges,byId:new Map(),restoredPoolOrigins:origins});
   anchoredReplayGraphs.delete(snapshot); // this successful native-restore promotion is one-shot
