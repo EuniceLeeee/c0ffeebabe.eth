@@ -1,0 +1,687 @@
+{
+  "format": "selector-program/v1",
+  "id": "curve-metaregistry-4coin",
+  "directOutput": true,
+  "protectedAddresses": [
+    "$target",
+    "$route.tokenIn",
+    "$route.tokenOut",
+    "0xf98b45fa17de75fb1ad0e7afd971b0ca00e379fc"
+  ],
+  "steps": [
+    {
+      "id": "coins01",
+      "static": true,
+      "call": {
+        "target": "0xf98b45fa17de75fb1ad0e7afd971b0ca00e379fc",
+        "signature": "function get_underlying_coins(address) view returns (address, address, address, address, address, address, address, address)",
+        "args": [
+          "$target"
+        ],
+        "save": {
+          "c0": 0,
+          "c1": 1
+        },
+        "checks": [
+          {
+            "left": {
+              "runtime": "c0"
+            },
+            "operator": "gte",
+            "right": 1
+          },
+          {
+            "left": {
+              "runtime": "c1"
+            },
+            "operator": "gte",
+            "right": 1
+          }
+        ]
+      }
+    },
+    {
+      "id": "pack01",
+      "math": {
+        "model": "mrPack01",
+        "inputs": {
+          "c0": {
+            "runtime": "c0"
+          },
+          "c1": {
+            "runtime": "c1"
+          },
+          "tokenIn": {
+            "op": "uint",
+            "args": [
+              "$route.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "uint",
+            "args": [
+              "$route.tokenOut"
+            ]
+          }
+        },
+        "outputs": {
+          "accIn01": "accIn01",
+          "accOut01": "accOut01"
+        }
+      }
+    },
+    {
+      "id": "coins234",
+      "static": true,
+      "call": {
+        "target": "0xf98b45fa17de75fb1ad0e7afd971b0ca00e379fc",
+        "signature": "function get_underlying_coins(address) view returns (address, address, address, address, address, address, address, address)",
+        "args": [
+          "$target"
+        ],
+        "save": {
+          "c2": 2,
+          "c3": 3,
+          "c4": 4
+        },
+        "checks": [
+          {
+            "left": {
+              "runtime": "c2"
+            },
+            "operator": "gte",
+            "right": 1
+          },
+          {
+            "left": {
+              "runtime": "c3"
+            },
+            "operator": "gte",
+            "right": 1
+          },
+          {
+            "left": {
+              "runtime": "c4"
+            },
+            "operator": "eq",
+            "right": 0
+          }
+        ]
+      }
+    },
+    {
+      "id": "indices",
+      "math": {
+        "model": "mr4CoinIndices",
+        "inputs": {
+          "c2": {
+            "runtime": "c2"
+          },
+          "c3": {
+            "runtime": "c3"
+          },
+          "accIn01": {
+            "runtime": "accIn01"
+          },
+          "accOut01": {
+            "runtime": "accOut01"
+          },
+          "tokenIn": {
+            "op": "uint",
+            "args": [
+              "$route.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "uint",
+            "args": [
+              "$route.tokenOut"
+            ]
+          }
+        },
+        "outputs": {
+          "indexIn": "indexIn",
+          "indexOut": "indexOut"
+        }
+      }
+    },
+    {
+      "id": "exchangeUnderlying",
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "requireBool": true,
+        "verifyAllowance": true
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function exchange_underlying(int128, int128, uint256, uint256, address)",
+        "args": [
+          {
+            "runtime": "indexIn"
+          },
+          {
+            "runtime": "indexOut"
+          },
+          {
+            "runtime": "amountIn"
+          },
+          "$minAmountOut",
+          "$recipient"
+        ]
+      }
+    }
+  ],
+  "unchangedExternalTokens": true,
+  "unchangedNative": true,
+  "runtimeMath": {
+    "version": 1,
+    "entries": {
+      "mrPack01": {
+        "model": "curve:mr-pack01",
+        "version": 1
+      },
+      "mr4CoinIndices": {
+        "model": "curve:mr-4coin-indices",
+        "version": 1
+      }
+    },
+    "models": [
+      {
+        "id": "curve:mr-pack01",
+        "version": 1,
+        "inputs": [
+          "c0",
+          "c1",
+          "tokenIn",
+          "tokenOut"
+        ],
+        "outputs": [
+          "accIn01",
+          "accOut01"
+        ],
+        "operations": [
+          {
+            "name": "tIn",
+            "op": "add",
+            "left": {
+              "input": "tokenIn"
+            },
+            "right": {
+              "constant": "0"
+            }
+          },
+          {
+            "name": "in0",
+            "op": "eq",
+            "left": {
+              "input": "c0"
+            },
+            "right": {
+              "local": "tIn"
+            }
+          },
+          {
+            "name": "in1",
+            "op": "eq",
+            "left": {
+              "input": "c1"
+            },
+            "right": {
+              "local": "tIn"
+            }
+          },
+          {
+            "name": "hIn01",
+            "op": "add",
+            "left": {
+              "local": "in0"
+            },
+            "right": {
+              "local": "in1"
+            }
+          },
+          {
+            "name": "dIn01",
+            "op": "add",
+            "left": {
+              "local": "hIn01"
+            },
+            "right": {
+              "local": "hIn01"
+            }
+          },
+          {
+            "name": "qIn01",
+            "op": "add",
+            "left": {
+              "local": "dIn01"
+            },
+            "right": {
+              "local": "dIn01"
+            }
+          },
+          {
+            "name": "accIn01",
+            "op": "add",
+            "left": {
+              "local": "qIn01"
+            },
+            "right": {
+              "local": "in1"
+            }
+          },
+          {
+            "name": "tOut",
+            "op": "add",
+            "left": {
+              "input": "tokenOut"
+            },
+            "right": {
+              "constant": "0"
+            }
+          },
+          {
+            "name": "out0",
+            "op": "eq",
+            "left": {
+              "input": "c0"
+            },
+            "right": {
+              "local": "tOut"
+            }
+          },
+          {
+            "name": "out1",
+            "op": "eq",
+            "left": {
+              "input": "c1"
+            },
+            "right": {
+              "local": "tOut"
+            }
+          },
+          {
+            "name": "hOut01",
+            "op": "add",
+            "left": {
+              "local": "out0"
+            },
+            "right": {
+              "local": "out1"
+            }
+          },
+          {
+            "name": "dOut01",
+            "op": "add",
+            "left": {
+              "local": "hOut01"
+            },
+            "right": {
+              "local": "hOut01"
+            }
+          },
+          {
+            "name": "qOut01",
+            "op": "add",
+            "left": {
+              "local": "dOut01"
+            },
+            "right": {
+              "local": "dOut01"
+            }
+          },
+          {
+            "name": "accOut01",
+            "op": "add",
+            "left": {
+              "local": "qOut01"
+            },
+            "right": {
+              "local": "out1"
+            }
+          }
+        ]
+      },
+      {
+        "id": "curve:mr-4coin-indices",
+        "version": 1,
+        "inputs": [
+          "c2",
+          "c3",
+          "accIn01",
+          "accOut01",
+          "tokenIn",
+          "tokenOut"
+        ],
+        "outputs": [
+          "indexIn",
+          "indexOut"
+        ],
+        "operations": [
+          {
+            "name": "tIn",
+            "op": "add",
+            "left": {
+              "input": "tokenIn"
+            },
+            "right": {
+              "constant": "0"
+            }
+          },
+          {
+            "name": "in2",
+            "op": "eq",
+            "left": {
+              "input": "c2"
+            },
+            "right": {
+              "local": "tIn"
+            }
+          },
+          {
+            "name": "in3",
+            "op": "eq",
+            "left": {
+              "input": "c3"
+            },
+            "right": {
+              "local": "tIn"
+            }
+          },
+          {
+            "name": "hIn23",
+            "op": "add",
+            "left": {
+              "local": "in2"
+            },
+            "right": {
+              "local": "in3"
+            }
+          },
+          {
+            "name": "dIn23",
+            "op": "add",
+            "left": {
+              "local": "hIn23"
+            },
+            "right": {
+              "local": "hIn23"
+            }
+          },
+          {
+            "name": "qIn23",
+            "op": "add",
+            "left": {
+              "local": "dIn23"
+            },
+            "right": {
+              "local": "dIn23"
+            }
+          },
+          {
+            "name": "pIn23",
+            "op": "add",
+            "left": {
+              "local": "dIn23"
+            },
+            "right": {
+              "local": "in3"
+            }
+          },
+          {
+            "name": "aIn23",
+            "op": "add",
+            "left": {
+              "local": "qIn23"
+            },
+            "right": {
+              "local": "pIn23"
+            }
+          },
+          {
+            "name": "totIn",
+            "op": "add",
+            "left": {
+              "input": "accIn01"
+            },
+            "right": {
+              "local": "aIn23"
+            }
+          },
+          {
+            "name": "tOut",
+            "op": "add",
+            "left": {
+              "input": "tokenOut"
+            },
+            "right": {
+              "constant": "0"
+            }
+          },
+          {
+            "name": "out2",
+            "op": "eq",
+            "left": {
+              "input": "c2"
+            },
+            "right": {
+              "local": "tOut"
+            }
+          },
+          {
+            "name": "out3",
+            "op": "eq",
+            "left": {
+              "input": "c3"
+            },
+            "right": {
+              "local": "tOut"
+            }
+          },
+          {
+            "name": "hOut23",
+            "op": "add",
+            "left": {
+              "local": "out2"
+            },
+            "right": {
+              "local": "out3"
+            }
+          },
+          {
+            "name": "dOut23",
+            "op": "add",
+            "left": {
+              "local": "hOut23"
+            },
+            "right": {
+              "local": "hOut23"
+            }
+          },
+          {
+            "name": "qOut23",
+            "op": "add",
+            "left": {
+              "local": "dOut23"
+            },
+            "right": {
+              "local": "dOut23"
+            }
+          },
+          {
+            "name": "pOut23",
+            "op": "add",
+            "left": {
+              "local": "dOut23"
+            },
+            "right": {
+              "local": "out3"
+            }
+          },
+          {
+            "name": "aOut23",
+            "op": "add",
+            "left": {
+              "local": "qOut23"
+            },
+            "right": {
+              "local": "pOut23"
+            }
+          },
+          {
+            "name": "totOut",
+            "op": "add",
+            "left": {
+              "input": "accOut01"
+            },
+            "right": {
+              "local": "aOut23"
+            }
+          },
+          {
+            "name": "four",
+            "op": "add",
+            "left": {
+              "constant": "4"
+            },
+            "right": {
+              "constant": "0"
+            }
+          },
+          {
+            "name": "mIn",
+            "op": "div",
+            "left": {
+              "local": "totIn"
+            },
+            "right": {
+              "local": "four"
+            }
+          },
+          {
+            "name": "okIn",
+            "op": "eq",
+            "left": {
+              "local": "mIn"
+            },
+            "right": {
+              "constant": "1"
+            }
+          },
+          {
+            "name": "gIn",
+            "op": "sub",
+            "left": {
+              "local": "okIn"
+            },
+            "right": {
+              "constant": "1"
+            }
+          },
+          {
+            "name": "rawIn",
+            "op": "sub",
+            "left": {
+              "local": "totIn"
+            },
+            "right": {
+              "local": "four"
+            }
+          },
+          {
+            "name": "indexIn",
+            "op": "add",
+            "left": {
+              "local": "rawIn"
+            },
+            "right": {
+              "local": "gIn"
+            }
+          },
+          {
+            "name": "mOut",
+            "op": "div",
+            "left": {
+              "local": "totOut"
+            },
+            "right": {
+              "local": "four"
+            }
+          },
+          {
+            "name": "okOut",
+            "op": "eq",
+            "left": {
+              "local": "mOut"
+            },
+            "right": {
+              "constant": "1"
+            }
+          },
+          {
+            "name": "gOut",
+            "op": "sub",
+            "left": {
+              "local": "okOut"
+            },
+            "right": {
+              "constant": "1"
+            }
+          },
+          {
+            "name": "rawOut",
+            "op": "sub",
+            "left": {
+              "local": "totOut"
+            },
+            "right": {
+              "local": "four"
+            }
+          },
+          {
+            "name": "same",
+            "op": "eq",
+            "left": {
+              "local": "indexIn"
+            },
+            "right": {
+              "local": "rawOut"
+            }
+          },
+          {
+            "name": "gDiff",
+            "op": "sub",
+            "left": {
+              "constant": "0"
+            },
+            "right": {
+              "local": "same"
+            }
+          },
+          {
+            "name": "o1",
+            "op": "add",
+            "left": {
+              "local": "rawOut"
+            },
+            "right": {
+              "local": "gOut"
+            }
+          },
+          {
+            "name": "indexOut",
+            "op": "add",
+            "left": {
+              "local": "o1"
+            },
+            "right": {
+              "local": "gDiff"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

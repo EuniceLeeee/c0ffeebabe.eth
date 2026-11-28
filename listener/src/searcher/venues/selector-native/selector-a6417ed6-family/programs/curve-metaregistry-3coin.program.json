@@ -1,0 +1,463 @@
+{
+  "format": "selector-program/v1",
+  "id": "curve-metaregistry-3coin",
+  "callerOnlyError": "4-arg curve exchange_underlying pays executor only",
+  "protectedAddresses": [
+    "$target",
+    "$route.tokenIn",
+    "$route.tokenOut",
+    "0xf98b45fa17de75fb1ad0e7afd971b0ca00e379fc"
+  ],
+  "steps": [
+    {
+      "id": "handler0",
+      "static": true,
+      "call": {
+        "target": "0xf98b45fa17de75fb1ad0e7afd971b0ca00e379fc",
+        "signature": "function get_registry_handlers_from_pool(address) view returns (address, address, address, address, address, address, address, address, address, address)",
+        "args": [
+          "$target"
+        ],
+        "save": {
+          "h0": 0
+        },
+        "checks": [
+          {
+            "left": {
+              "runtime": "h0"
+            },
+            "operator": "gte",
+            "right": 1
+          }
+        ]
+      }
+    },
+    {
+      "id": "coins",
+      "static": true,
+      "call": {
+        "target": "0xf98b45fa17de75fb1ad0e7afd971b0ca00e379fc",
+        "signature": "function get_underlying_coins(address) view returns (address, address, address, address, address, address, address, address)",
+        "args": [
+          "$target"
+        ],
+        "save": {
+          "c0": 0,
+          "c1": 1,
+          "c2": 2,
+          "c3": 3
+        },
+        "checks": [
+          {
+            "left": {
+              "runtime": "c0"
+            },
+            "operator": "gte",
+            "right": 1
+          },
+          {
+            "left": {
+              "runtime": "c1"
+            },
+            "operator": "gte",
+            "right": 1
+          },
+          {
+            "left": {
+              "runtime": "c2"
+            },
+            "operator": "gte",
+            "right": 1
+          },
+          {
+            "left": {
+              "runtime": "c3"
+            },
+            "operator": "eq",
+            "right": 0
+          }
+        ]
+      }
+    },
+    {
+      "id": "indices",
+      "math": {
+        "model": "mr3CoinIndices",
+        "inputs": {
+          "h0": {
+            "runtime": "h0"
+          },
+          "legacyHandler": {
+            "op": "uint",
+            "args": [
+              "0x46a8a9cf4fc8e99ec3a14558acabc1d93a27de68"
+            ]
+          },
+          "c0": {
+            "runtime": "c0"
+          },
+          "c1": {
+            "runtime": "c1"
+          },
+          "c2": {
+            "runtime": "c2"
+          },
+          "tokenIn": {
+            "op": "uint",
+            "args": [
+              "$route.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "uint",
+            "args": [
+              "$route.tokenOut"
+            ]
+          }
+        },
+        "outputs": {
+          "indexIn": "indexIn",
+          "indexOut": "indexOut"
+        }
+      }
+    },
+    {
+      "id": "exchangeUnderlying",
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "requireBool": true,
+        "verifyAllowance": true
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function exchange_underlying(int128, int128, uint256, uint256)",
+        "args": [
+          {
+            "runtime": "indexIn"
+          },
+          {
+            "runtime": "indexOut"
+          },
+          {
+            "runtime": "amountIn"
+          },
+          "$minAmountOut"
+        ]
+      }
+    }
+  ],
+  "creditAccount": "$recipient",
+  "unchangedNative": true,
+  "runtimeMath": {
+    "version": 1,
+    "entries": {
+      "mr3CoinIndices": {
+        "model": "curve:mr-3coin-indices",
+        "version": 1
+      }
+    },
+    "models": [
+      {
+        "id": "curve:mr-3coin-indices",
+        "version": 1,
+        "inputs": [
+          "h0",
+          "legacyHandler",
+          "c0",
+          "c1",
+          "c2",
+          "tokenIn",
+          "tokenOut"
+        ],
+        "outputs": [
+          "indexIn",
+          "indexOut"
+        ],
+        "operations": [
+          {
+            "name": "isLeg",
+            "op": "eq",
+            "left": {
+              "input": "h0"
+            },
+            "right": {
+              "input": "legacyHandler"
+            }
+          },
+          {
+            "name": "gH",
+            "op": "sub",
+            "left": {
+              "constant": "0"
+            },
+            "right": {
+              "local": "isLeg"
+            }
+          },
+          {
+            "name": "tIn",
+            "op": "add",
+            "left": {
+              "input": "tokenIn"
+            },
+            "right": {
+              "constant": "0"
+            }
+          },
+          {
+            "name": "tOut",
+            "op": "add",
+            "left": {
+              "input": "tokenOut"
+            },
+            "right": {
+              "constant": "0"
+            }
+          },
+          {
+            "name": "in0",
+            "op": "eq",
+            "left": {
+              "input": "c0"
+            },
+            "right": {
+              "local": "tIn"
+            }
+          },
+          {
+            "name": "out0",
+            "op": "eq",
+            "left": {
+              "input": "c0"
+            },
+            "right": {
+              "local": "tOut"
+            }
+          },
+          {
+            "name": "in1",
+            "op": "eq",
+            "left": {
+              "input": "c1"
+            },
+            "right": {
+              "local": "tIn"
+            }
+          },
+          {
+            "name": "hIn01",
+            "op": "add",
+            "left": {
+              "local": "in0"
+            },
+            "right": {
+              "local": "in1"
+            }
+          },
+          {
+            "name": "out1",
+            "op": "eq",
+            "left": {
+              "input": "c1"
+            },
+            "right": {
+              "local": "tOut"
+            }
+          },
+          {
+            "name": "hOut01",
+            "op": "add",
+            "left": {
+              "local": "out0"
+            },
+            "right": {
+              "local": "out1"
+            }
+          },
+          {
+            "name": "in2",
+            "op": "eq",
+            "left": {
+              "input": "c2"
+            },
+            "right": {
+              "local": "tIn"
+            }
+          },
+          {
+            "name": "hitIn",
+            "op": "add",
+            "left": {
+              "local": "hIn01"
+            },
+            "right": {
+              "local": "in2"
+            }
+          },
+          {
+            "name": "dIn2",
+            "op": "add",
+            "left": {
+              "local": "in2"
+            },
+            "right": {
+              "local": "in2"
+            }
+          },
+          {
+            "name": "rawIn",
+            "op": "add",
+            "left": {
+              "local": "in1"
+            },
+            "right": {
+              "local": "dIn2"
+            }
+          },
+          {
+            "name": "out2",
+            "op": "eq",
+            "left": {
+              "input": "c2"
+            },
+            "right": {
+              "local": "tOut"
+            }
+          },
+          {
+            "name": "hitOut",
+            "op": "add",
+            "left": {
+              "local": "hOut01"
+            },
+            "right": {
+              "local": "out2"
+            }
+          },
+          {
+            "name": "dOut2",
+            "op": "add",
+            "left": {
+              "local": "out2"
+            },
+            "right": {
+              "local": "out2"
+            }
+          },
+          {
+            "name": "rawOut",
+            "op": "add",
+            "left": {
+              "local": "out1"
+            },
+            "right": {
+              "local": "dOut2"
+            }
+          },
+          {
+            "name": "okIn",
+            "op": "eq",
+            "left": {
+              "local": "hitIn"
+            },
+            "right": {
+              "constant": "1"
+            }
+          },
+          {
+            "name": "gIn",
+            "op": "sub",
+            "left": {
+              "local": "okIn"
+            },
+            "right": {
+              "constant": "1"
+            }
+          },
+          {
+            "name": "indexIn",
+            "op": "add",
+            "left": {
+              "local": "rawIn"
+            },
+            "right": {
+              "local": "gIn"
+            }
+          },
+          {
+            "name": "okOut",
+            "op": "eq",
+            "left": {
+              "local": "hitOut"
+            },
+            "right": {
+              "constant": "1"
+            }
+          },
+          {
+            "name": "gOut",
+            "op": "sub",
+            "left": {
+              "local": "okOut"
+            },
+            "right": {
+              "constant": "1"
+            }
+          },
+          {
+            "name": "same",
+            "op": "eq",
+            "left": {
+              "local": "indexIn"
+            },
+            "right": {
+              "local": "rawOut"
+            }
+          },
+          {
+            "name": "gDiff",
+            "op": "sub",
+            "left": {
+              "constant": "0"
+            },
+            "right": {
+              "local": "same"
+            }
+          },
+          {
+            "name": "o1",
+            "op": "add",
+            "left": {
+              "local": "rawOut"
+            },
+            "right": {
+              "local": "gOut"
+            }
+          },
+          {
+            "name": "o2",
+            "op": "add",
+            "left": {
+              "local": "o1"
+            },
+            "right": {
+              "local": "gDiff"
+            }
+          },
+          {
+            "name": "indexOut",
+            "op": "add",
+            "left": {
+              "local": "o2"
+            },
+            "right": {
+              "local": "gH"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}
