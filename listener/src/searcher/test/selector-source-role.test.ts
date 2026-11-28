@@ -3,17 +3,18 @@ import assert from 'node:assert/strict';
 import {mkdir,mkdtemp,readFile,writeFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join,dirname} from 'node:path';
-import {compileSelectorExecutionSource as compile} from '../build-selector-execution-source.js';
+import {compileSelectorExecutionSource as compile, readSelectorProgramSourcesSync} from '../build-selector-execution-source.js';
 import {normalizeSelectorNativeExecutionDefinition as normalize} from '../venues/selector-native-definition.js';
-import {selectorExecutionPrograms,selectorProgramProjection,selectSingleExecution} from '../venues/selector-program-role.js';
+import {selectorExecutionPrograms,selectorProgramProjection,selectExecutionPrograms,selectSingleExecution} from '../venues/selector-program-role.js';
 import {syncDeclarativeProductionEntries as sync} from '../build-declarative-production.js';
 import exec from '../venues/selector-native/selector-95991276-family/execution.source.json';
 import identity from '../venues/selector-native/selector-95991276-family/identity.source.json';
+const programs9599=readSelectorProgramSourcesSync(new URL('../venues/selector-native/selector-95991276-family/',import.meta.url));
 
 const hash='a'.repeat(64);
 
 test('two authored sources compile to disjoint identity options and a single execution template',()=>{
- const d=normalize(compile(exec,hash,identity));assert.equal(d.programs.length,2);
+ const d=normalize(compile(exec,hash,identity,programs9599));assert.equal(d.programs.length,2);
  const i=d.programs.find(p=>p.type==='independentIdentity')!,e=selectSingleExecution(d).program;
  assert.equal(e.type,'execution');assert.equal(selectorExecutionPrograms(d).length,1);
  assert(i.binding?.flow);assert.equal(i.execution,undefined);assert.equal(i.routes,undefined);assert.equal(i.projection,undefined);
@@ -23,28 +24,34 @@ test('two authored sources compile to disjoint identity options and a single exe
  assert.doesNotMatch(JSON.stringify(i),/\$sqlEdge|\"execution\"|\"routes\"|\"executionProgramKeys\"/);
  assert.deepEqual(selectorProgramProjection(e),e.projection);
  assert.deepEqual(selectorProgramProjection(i),i.binding);
- const noIdentity=normalize(compile(exec,hash));assert.deepEqual(selectorExecutionPrograms(noIdentity),[e]);
+ const noIdentity=normalize(compile(exec,hash,undefined,programs9599));assert.deepEqual(selectorExecutionPrograms(noIdentity),[e]);
 });
 
-test('source-owned definitions enforce 0..N independentIdentity and exactly 1 execution',()=>{
- const d=normalize(compile(exec,hash,identity));
+test('source-owned definitions enforce 0..N independentIdentity and 1..16 distinct execution programs',()=>{
+ const d=normalize(compile(exec,hash,identity,programs9599));
  const onlyIdentities={...d,programs:d.programs.filter(p=>p.type==='independentIdentity')};
- assert.throws(()=>normalize(onlyIdentities),/exactly one execution program/);
+ assert.throws(()=>normalize(onlyIdentities),/1\.\.16 execution programs/);
  const e=selectSingleExecution(d).program;
- const twoExecs={...d,programs:[...d.programs,{...e,refreshPolicy:'each-block' as const}]};
- assert.throws(()=>normalize(twoExecs),/exactly one execution program/);
+ const twoExecs=normalize({...d,programs:[...d.programs,{...e,refreshPolicy:'each-block' as const}]});
+ assert.equal(selectExecutionPrograms(twoExecs).length,2);
+ assert.throws(()=>selectSingleExecution(twoExecs),/exactly one execution program/);
+ const dupExecs={...d,programs:[...d.programs,e]};
+ assert.throws(()=>normalize(dupExecs),/duplicate selector-native parameter program/);
+ const tooMany={...d,programs:[...d.programs.filter(p=>p.type==='independentIdentity'),
+  ...Array.from({length:17},(_,i)=>({...e,routes:{...(e.routes as any),directions:[{...((e.routes as any).directions[0]),direction:i%2===0?'a-to-b':'b-to-a',extra:`idx-${i}`}]}}))]};
+ assert.throws(()=>normalize(tooMany),/1\.\.16 execution programs/);
 });
 
 test('authored roles, crossed fields, duplicate option ids and mismatched sibling identities are rejected',()=>{
- for(const change of [{type:'execution'},{binding:{}}])assert.throws(()=>compile({...exec,...change},hash,identity));
+ for(const change of [{type:'execution'},{binding:{}}])assert.throws(()=>compile({...exec,...change},hash,identity,programs9599));
  for(const change of [{type:'independentIdentity'},{execution:{}},{state:exec.state},{format:'identity-read-programs/v1'}])
-  assert.throws(()=>compile(exec,hash,{...identity,...change}));
- assert.throws(()=>compile(exec,hash,{...identity,options:[identity.options[0],identity.options[0]]}),/duplicate identity option id/);
- assert.throws(()=>compile(exec,hash,{...identity,options:[{id:'same',tokenIn:'function gem() view returns (address)',tokenOut:'function gem() view returns (address)'}]}),/overlapping identity getter/);
+  assert.throws(()=>compile(exec,hash,{...identity,...change},programs9599));
+ assert.throws(()=>compile(exec,hash,{...identity,options:[identity.options[0],identity.options[0]]},programs9599),/duplicate identity option id/);
+ assert.throws(()=>compile(exec,hash,{...identity,options:[{id:'same',tokenIn:'function gem() view returns (address)',tokenOut:'function gem() view returns (address)'}]},programs9599),/overlapping identity getter/);
  for(const change of [{selector:'0x12345678'},{signature:'function buyGem(address,uint256)'},
    {activation:{...identity.activation,enabled:false}},{activation:{...identity.activation,envKey:'SEARCHER_FAMILY_OTHER_ENABLED'}}])
-  assert.throws(()=>compile(exec,hash,{...identity,...change}),/metadata differs/);
- const d=compile(exec,hash,identity),i=d.programs[0],e=d.programs[1];
+  assert.throws(()=>compile(exec,hash,{...identity,...change},programs9599),/metadata differs/);
+ const d=compile(exec,hash,identity,programs9599),i=d.programs[0],e=d.programs[1];
  for(const changed of [{...i,execution:e.execution},{...i,routes:e.routes},{...i,projection:e.projection},
    {...e,binding:i.binding},{...e,projection:{...e.projection,flow:i.binding.flow}},{...e,type:'unknown'}])
   assert.throws(()=>normalize({...d,programs:[changed]}));
@@ -59,7 +66,7 @@ test('source generator supports 0..N identity options, checks mismatches and rej
  const root=join(temp,'listener'),dir=join(root,'src/searcher/venues/selector-native/selector-95991276-family');
  await mkdir(dir,{recursive:true});await writeFile(join(root,'src/searcher/venues/selector-family-module.ts'),'export {};');
  const family=new URL('../venues/selector-native/selector-95991276-family/',import.meta.url),scripts=new URL('../../../../scripts/',import.meta.url);
- for(const [dest,from,names] of [[dir,family,['edge-discovery.json','discover.mjs']],
+ for(const [dest,from,names] of [[dir,family,['edge-discovery.json','discover.mjs','programs/sell-gem.program.json']],
    [join(temp,'scripts'),scripts,['selector-family-event-discovery.mjs','selector-direct-f3/receipt-call-owners.mjs']]] as const)
   for(const name of names){const file=join(dest,name);await mkdir(dirname(file),{recursive:true});await writeFile(file,await readFile(new URL(name,from)));}
  const ef=join(dir,'execution.source.json'),idf=join(dir,'identity.source.json'),ir=join(dir,'selector-95991276.json');

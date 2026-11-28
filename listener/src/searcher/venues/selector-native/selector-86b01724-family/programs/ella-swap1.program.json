@@ -1,0 +1,49 @@
+{
+  "format": "selector-program/v1",
+  "id": "ella-swap1",
+  "allowNativeToken": true,
+  "route": {
+    "id": "sell-token"
+  },
+  "contextChecks": [
+    {
+      "condition": {
+        "op": "not",
+        "args": [
+          "$externalRecipient"
+        ]
+      },
+      "error": "swap1 pays caller only"
+    },
+    {
+      "condition": {
+        "op": "sameAddress",
+        "args": [
+          "$route.tokenOut",
+          "0x0000000000000000000000000000000000000000"
+        ]
+      },
+      "error": "swap1 requires native ETH tokenOut (0x0)"
+    }
+  ],
+  "steps": [
+    {
+      "id": "sellSwap",
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "verifyAllowance": true
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function swap1(uint256)",
+        "args": [
+          {
+            "runtime": "amountIn"
+          }
+        ]
+      }
+    }
+  ]
+}

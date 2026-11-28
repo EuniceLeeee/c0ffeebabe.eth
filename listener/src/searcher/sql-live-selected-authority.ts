@@ -9,7 +9,8 @@ import type { CanonicalSource } from "./venues/adapter-request-program.js";
 import { PRODUCTION_STRICT_SHADOW_FAMILY_CAPABILITY_CATALOG as catalog } from "./venues/production-family-composition.js";
 import { createSelectorCurrentSourceRouteCache, SelectorSourceRouteUnavailable } from "./venues/selector-source-issued-route.js";
 import { reissueSqlDirectMaterializedInstance } from "./venues/selector-native-sql-live-materializer.js";
-import { selectSingleExecution } from "./venues/selector-program-role.js";
+import { selectExecutionPrograms, findExecutionProgram } from "./venues/selector-program-role.js";
+import { defaultProgramBindingStore } from "./venues/selector-program-bindings.js";
 import type { StrictSessionPurpose } from "./strict-current-runtime-coordinator.js";
 import type { PreparedFamilyInstance } from "./venues/adapter-family-runtime.js";
 import type { StrictProductionRuntimeRoot } from "./strict-production-runtime-session.js";
@@ -58,8 +59,9 @@ export function createSqlSelectedAuthority(input: {
   let pinnedCodes = new Map<string, Promise<string>>();
 
   // Deterministic 0-RPC direct-execution template cache per SQL edge ID & bounded RuntimeRoot LRU.
+  type CachedIssuedAlt = { readonly templateInstance: PreparedFamilyInstance; readonly routeKey: string; readonly programKey: string };
   type CachedDirectOutcome =
-    | { readonly kind: "issued"; readonly templateInstance: PreparedFamilyInstance; readonly routeKey: string; readonly programKey: string }
+    | { readonly kind: "issued"; readonly alternatives: readonly CachedIssuedAlt[] }
     | { readonly kind: "unavailable"; readonly reason: string };
   const directEdgeCache = new Map<string, CachedDirectOutcome>();
   const runtimeRootCache = new Map<string, StrictProductionRuntimeRoot>();
@@ -122,22 +124,35 @@ export function createSqlSelectedAuthority(input: {
             if (cachedEdge.kind === "unavailable") {
               unavailable.push({ sqlEdgeKey, reason: cachedEdge.reason });
             } else {
-              const instance = reissueSqlDirectMaterializedInstance({
-                catalog,
-                templateInstance: cachedEdge.templateInstance,
-                source,
-              });
-              materialized.push({ sqlEdgeKey, instance, routeKey: cachedEdge.routeKey, programKey: cachedEdge.programKey });
+              const learnedKey = selectExecutionPrograms(m.definition).length > 1
+                ? defaultProgramBindingStore.getValidProgramKey(m.definition, sqlEdgeKey)
+                : undefined;
+              const matching = learnedKey
+                ? cachedEdge.alternatives.filter(a => a.programKey === learnedKey)
+                : cachedEdge.alternatives;
+              const activeAlts = matching.length > 0 ? matching : cachedEdge.alternatives;
+              for (const alt of activeAlts) {
+                const instance = reissueSqlDirectMaterializedInstance({
+                  catalog,
+                  templateInstance: alt.templateInstance,
+                  source,
+                });
+                materialized.push({ sqlEdgeKey, instance, routeKey: alt.routeKey, programKey: alt.programKey });
+              }
             }
             continue;
           }
-          const single = selectSingleExecution(m.definition);
+          const execEntries = selectExecutionPrograms(m.definition);
+          const boundKey = execEntries.length > 1
+            ? defaultProgramBindingStore.getValidProgramKey(m.definition, sqlEdgeKey)
+            : execEntries[0]!.programKey;
           let result;
           try {
             result = await issueCurrent({
               catalog, definition: m.definition, edge, source, signal, ...input.executionIdentity,
               directExecution: true,
               read: noRpc, readCode: noRpc,
+              ...(boundKey === undefined ? {} : { programKey: boundKey }),
             });
           } catch (error) {
             if (error instanceof SelectorSourceRouteUnavailable) {
@@ -147,15 +162,17 @@ export function createSqlSelectedAuthority(input: {
             }
             throw error;
           }
-          if (result.alternatives.length !== 1) {
+          if (result.alternatives.length === 0) {
             const reason = result.issues.join("; ") || "no issued runtime route";
             directEdgeCache.set(sqlEdgeKey, { kind: "unavailable", reason });
             unavailable.push({ sqlEdgeKey, reason });
           } else {
-            const { instance, routeKey, programKey } = result.alternatives[0]!;
-            assert.equal(programKey, single.programKey, "selected route differs from selector single execution");
-            directEdgeCache.set(sqlEdgeKey, { kind: "issued", templateInstance: instance, routeKey, programKey });
-            materialized.push({ sqlEdgeKey, instance, routeKey, programKey });
+            const alts = result.alternatives.map(({ instance, routeKey, programKey }) => {
+              assert(findExecutionProgram(m.definition, programKey), "selected route differs from declared execution templates");
+              materialized.push({ sqlEdgeKey, instance, routeKey, programKey });
+              return { templateInstance: instance, routeKey, programKey };
+            });
+            directEdgeCache.set(sqlEdgeKey, { kind: "issued", alternatives: alts });
           }
         }
       } catch (e) { if (!signal.aborted) abort.abort(e); throw e; }

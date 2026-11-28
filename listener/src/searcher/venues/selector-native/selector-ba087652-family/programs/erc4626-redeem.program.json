@@ -1,0 +1,74 @@
+{
+  "format": "selector-program/v1",
+  "id": "erc4626-redeem",
+  "route": {
+    "protocolAction": "redeem"
+  },
+  "directOutput": true,
+  "protectedAddresses": [
+    "$target",
+    "$route.tokenOut"
+  ],
+  "steps": [
+    {
+      "id": "redeem",
+      "call": {
+        "target": "$target",
+        "signature": "function redeem(uint256, address, address) returns (uint256)",
+        "args": [
+          {
+            "runtime": "amountIn"
+          },
+          "$recipient",
+          "$executor"
+        ],
+        "save": {
+          "assetsOut": 0
+        },
+        "checks": [
+          {
+            "left": {
+              "runtime": "assetsOut"
+            },
+            "operator": "gte",
+            "right": 1
+          }
+        ]
+      }
+    }
+  ],
+  "effects": [
+    {
+      "kind": "debit",
+      "token": "$route.tokenIn",
+      "account": "$executor",
+      "equals": {
+        "runtime": "amountIn"
+      }
+    },
+    {
+      "kind": "credit",
+      "token": "$route.tokenOut",
+      "account": "$recipient",
+      "equals": {
+        "runtime": "assetsOut"
+      },
+      "minimum": "$minAmountOut"
+    },
+    {
+      "kind": "unchanged-token",
+      "token": "$route.tokenIn",
+      "account": "$recipient",
+      "when": "$externalRecipient"
+    },
+    {
+      "kind": "unchanged-token",
+      "token": "$route.tokenOut",
+      "account": "$executor",
+      "when": "$externalRecipient"
+    },
+    {
+      "kind": "unchanged-native"
+    }
+  ]
+}

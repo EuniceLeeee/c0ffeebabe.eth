@@ -22,37 +22,6 @@
     "unclassifiedWatch": "each-block",
     "discoveryRuleHash": "bdc8c77408b5747c8aa85415c108ff810d96f138469b9b905f1c8385b33b5809"
   },
-  "managerCustody": {
-    "manager": "0x000000000004444c5dc75cB358380D2e3dE08A90",
-    "erc20Transfers": "settlement-only",
-    "physicalPoolEvents": [
-      {
-        "signature": "event Swap(bytes32 indexed id,address indexed sender,int128 amount0,int128 amount1,uint160 sqrtPriceX96,uint128 liquidity,int24 tick,uint24 fee)",
-        "indexedPoolId": "id"
-      },
-      {
-        "signature": "event Initialize(bytes32 indexed id,address indexed currency0,address indexed currency1,uint24 fee,int24 tickSpacing,address hooks,uint160 sqrtPriceX96,int24 tick)",
-        "indexedPoolId": "id"
-      },
-      {
-        "signature": "event ModifyLiquidity(bytes32 indexed id,address indexed sender,int24 tickLower,int24 tickUpper,int256 liquidityDelta,bytes32 salt)",
-        "indexedPoolId": "id"
-      }
-    ],
-    "ledgerEvents": [
-      "event Transfer(address caller,address indexed sender,address indexed receiver,uint256 indexed id,uint256 amount)"
-    ]
-  },
-  "physicalPoolActivity": [
-    {
-      "signature": "event ProtocolFeeUpdated(bytes32 indexed id,uint24 protocolFee)",
-      "indexedPoolId": "id"
-    },
-    {
-      "signature": "event Donate(bytes32 indexed id,address indexed sender,uint256 amount0,uint256 amount1)",
-      "indexedPoolId": "id"
-    }
-  ],
   "programs": [
     {
       "type": "independentIdentity",
@@ -579,579 +548,77 @@
           "sqlEdge"
         ]
       },
-      "projection": {
-        "descriptor": {
-          "poolId": "$scope.poolId",
-          "poolKey": {
-            "currency0": {
-              "op": "lower",
-              "args": [
-                {
-                  "op": "address",
-                  "args": [
-                    "$binding.poolKey.currency0"
-                  ]
-                }
-              ]
-            },
-            "currency1": {
-              "op": "lower",
-              "args": [
-                {
-                  "op": "address",
-                  "args": [
-                    "$binding.poolKey.currency1"
-                  ]
-                }
-              ]
-            },
-            "fee": {
-              "op": "number",
-              "args": [
-                "$binding.poolKey.fee"
-              ]
-            },
-            "tickSpacing": {
-              "op": "number",
-              "args": [
-                "$binding.poolKey.tickSpacing"
-              ]
-            },
-            "hooks": {
-              "op": "lower",
-              "args": [
-                {
-                  "op": "address",
-                  "args": [
-                    "$binding.poolKey.hooks"
-                  ]
-                }
-              ]
-            }
-          },
-          "graphToken0": {
-            "op": "if",
-            "args": [
-              {
-                "op": "sameAddress",
-                "args": [
-                  {
-                    "op": "lower",
-                    "args": [
-                      {
-                        "op": "address",
-                        "args": [
-                          "$binding.poolKey.currency0"
-                        ]
-                      }
-                    ]
-                  },
-                  "0x0000000000000000000000000000000000000000"
-                ]
-              },
-              "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2",
-              {
-                "op": "address",
-                "args": [
-                  {
-                    "op": "lower",
-                    "args": [
-                      {
-                        "op": "address",
-                        "args": [
-                          "$binding.poolKey.currency0"
-                        ]
-                      }
-                    ]
-                  }
-                ]
-              }
-            ]
-          },
-          "graphToken1": {
-            "op": "if",
-            "args": [
-              {
-                "op": "sameAddress",
-                "args": [
-                  {
-                    "op": "lower",
-                    "args": [
-                      {
-                        "op": "address",
-                        "args": [
-                          "$binding.poolKey.currency1"
-                        ]
-                      }
-                    ]
-                  },
-                  "0x0000000000000000000000000000000000000000"
-                ]
-              },
-              "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2",
-              {
-                "op": "address",
-                "args": [
-                  {
-                    "op": "lower",
-                    "args": [
-                      {
-                        "op": "address",
-                        "args": [
-                          "$binding.poolKey.currency1"
-                        ]
-                      }
-                    ]
-                  }
-                ]
-              }
-            ]
-          },
-          "managerBinding": {
-            "manager": {
-              "op": "lower",
-              "args": [
-                {
-                  "op": "address",
-                  "args": [
-                    "$target"
-                  ]
-                }
-              ]
-            }
-          },
-          "hookData": {
-            "op": "coalesce",
-            "args": [
-              "$sqlEdge.hookData",
-              "0x"
-            ]
-          }
-        },
-        "stateBinding": {
-          "poolNamespace": "contract-pool-id",
-          "candidate": {
-            "manager": "$target",
-            "poolId": "$scope.poolId"
-          },
-          "poolIdTuple": {
-            "signature": "function swap((address currency0,address currency1,uint24 fee,int24 tickSpacing,address hooks) key,(bool zeroForOne,int256 amountSpecified,uint160 sqrtPriceLimitX96) params,bytes hookData) returns (int256 swapDelta)",
-            "path": [
-              0
-            ],
-            "fields": [
-              "poolKey.currency0",
-              "poolKey.currency1",
-              "poolKey.fee",
-              "poolKey.tickSpacing",
-              "poolKey.hooks"
-            ]
-          }
-        }
-      },
       "routes": {
-        "target": {
-          "op": "get",
-          "args": [
-            {
-              "op": "get",
-              "args": [
-                "$descriptor",
-                "managerBinding"
-              ]
-            },
-            "manager"
-          ]
-        },
+        "target": "$descriptor.managerBinding.manager",
         "directions": [
           {
             "id": "zero-for-one",
             "enabled": true,
             "tokenIn": {
-              "op": "get",
+              "op": "address",
               "args": [
-                "$descriptor",
-                "graphToken0"
+                "$descriptor.poolKey.currency0"
               ]
             },
             "tokenOut": {
-              "op": "get",
+              "op": "address",
               "args": [
-                "$descriptor",
-                "graphToken1"
+                "$descriptor.poolKey.currency1"
               ]
             },
             "taxonomy": {
               "slotKind": "swap"
             },
-            "executionAssets": {
-              "input": {
-                "op": "if",
-                "args": [
-                  {
-                    "op": "sameAddress",
-                    "args": [
-                      {
-                        "op": "get",
-                        "args": [
-                          {
-                            "op": "get",
-                            "args": [
-                              "$descriptor",
-                              "poolKey"
-                            ]
-                          },
-                          "currency0"
-                        ]
-                      },
-                      "0x0000000000000000000000000000000000000000"
-                    ]
-                  },
-                  "native",
-                  "erc20"
-                ]
-              },
-              "output": {
-                "op": "if",
-                "args": [
-                  {
-                    "op": "sameAddress",
-                    "args": [
-                      {
-                        "op": "get",
-                        "args": [
-                          {
-                            "op": "get",
-                            "args": [
-                              "$descriptor",
-                              "poolKey"
-                            ]
-                          },
-                          "currency1"
-                        ]
-                      },
-                      "0x0000000000000000000000000000000000000000"
-                    ]
-                  },
-                  "native",
-                  "erc20"
-                ]
-              }
-            },
             "fields": {
               "poolId": {
                 "op": "lower",
                 "args": [
-                  {
-                    "op": "get",
-                    "args": [
-                      "$descriptor",
-                      "poolId"
-                    ]
-                  }
+                  "$descriptor.poolId"
                 ]
               },
               "poolKey": {
-                "currency0": {
-                  "op": "get",
-                  "args": [
-                    {
-                      "op": "get",
-                      "args": [
-                        "$descriptor",
-                        "poolKey"
-                      ]
-                    },
-                    "currency0"
-                  ]
-                },
-                "currency1": {
-                  "op": "get",
-                  "args": [
-                    {
-                      "op": "get",
-                      "args": [
-                        "$descriptor",
-                        "poolKey"
-                      ]
-                    },
-                    "currency1"
-                  ]
-                },
-                "fee": {
-                  "op": "get",
-                  "args": [
-                    {
-                      "op": "get",
-                      "args": [
-                        "$descriptor",
-                        "poolKey"
-                      ]
-                    },
-                    "fee"
-                  ]
-                },
-                "tickSpacing": {
-                  "op": "get",
-                  "args": [
-                    {
-                      "op": "get",
-                      "args": [
-                        "$descriptor",
-                        "poolKey"
-                      ]
-                    },
-                    "tickSpacing"
-                  ]
-                },
-                "hooks": {
-                  "op": "get",
-                  "args": [
-                    {
-                      "op": "get",
-                      "args": [
-                        "$descriptor",
-                        "poolKey"
-                      ]
-                    },
-                    "hooks"
-                  ]
-                }
+                "currency0": "$descriptor.poolKey.currency0",
+                "currency1": "$descriptor.poolKey.currency1",
+                "fee": "$descriptor.poolKey.fee",
+                "tickSpacing": "$descriptor.poolKey.tickSpacing",
+                "hooks": "$descriptor.poolKey.hooks"
               },
-              "manager": {
-                "op": "get",
-                "args": [
-                  {
-                    "op": "get",
-                    "args": [
-                      "$descriptor",
-                      "managerBinding"
-                    ]
-                  },
-                  "manager"
-                ]
-              },
-              "realTokenIn": {
-                "op": "get",
-                "args": [
-                  {
-                    "op": "get",
-                    "args": [
-                      "$descriptor",
-                      "poolKey"
-                    ]
-                  },
-                  "currency0"
-                ]
-              },
-              "realTokenOut": {
-                "op": "get",
-                "args": [
-                  {
-                    "op": "get",
-                    "args": [
-                      "$descriptor",
-                      "poolKey"
-                    ]
-                  },
-                  "currency1"
-                ]
-              }
+              "manager": "$descriptor.managerBinding.manager"
             }
           },
           {
             "id": "one-for-zero",
             "enabled": true,
             "tokenIn": {
-              "op": "get",
+              "op": "address",
               "args": [
-                "$descriptor",
-                "graphToken1"
+                "$descriptor.poolKey.currency1"
               ]
             },
             "tokenOut": {
-              "op": "get",
+              "op": "address",
               "args": [
-                "$descriptor",
-                "graphToken0"
+                "$descriptor.poolKey.currency0"
               ]
             },
             "taxonomy": {
               "slotKind": "swap"
             },
-            "executionAssets": {
-              "input": {
-                "op": "if",
-                "args": [
-                  {
-                    "op": "sameAddress",
-                    "args": [
-                      {
-                        "op": "get",
-                        "args": [
-                          {
-                            "op": "get",
-                            "args": [
-                              "$descriptor",
-                              "poolKey"
-                            ]
-                          },
-                          "currency1"
-                        ]
-                      },
-                      "0x0000000000000000000000000000000000000000"
-                    ]
-                  },
-                  "native",
-                  "erc20"
-                ]
-              },
-              "output": {
-                "op": "if",
-                "args": [
-                  {
-                    "op": "sameAddress",
-                    "args": [
-                      {
-                        "op": "get",
-                        "args": [
-                          {
-                            "op": "get",
-                            "args": [
-                              "$descriptor",
-                              "poolKey"
-                            ]
-                          },
-                          "currency0"
-                        ]
-                      },
-                      "0x0000000000000000000000000000000000000000"
-                    ]
-                  },
-                  "native",
-                  "erc20"
-                ]
-              }
-            },
             "fields": {
               "poolId": {
                 "op": "lower",
                 "args": [
-                  {
-                    "op": "get",
-                    "args": [
-                      "$descriptor",
-                      "poolId"
-                    ]
-                  }
+                  "$descriptor.poolId"
                 ]
               },
               "poolKey": {
-                "currency0": {
-                  "op": "get",
-                  "args": [
-                    {
-                      "op": "get",
-                      "args": [
-                        "$descriptor",
-                        "poolKey"
-                      ]
-                    },
-                    "currency0"
-                  ]
-                },
-                "currency1": {
-                  "op": "get",
-                  "args": [
-                    {
-                      "op": "get",
-                      "args": [
-                        "$descriptor",
-                        "poolKey"
-                      ]
-                    },
-                    "currency1"
-                  ]
-                },
-                "fee": {
-                  "op": "get",
-                  "args": [
-                    {
-                      "op": "get",
-                      "args": [
-                        "$descriptor",
-                        "poolKey"
-                      ]
-                    },
-                    "fee"
-                  ]
-                },
-                "tickSpacing": {
-                  "op": "get",
-                  "args": [
-                    {
-                      "op": "get",
-                      "args": [
-                        "$descriptor",
-                        "poolKey"
-                      ]
-                    },
-                    "tickSpacing"
-                  ]
-                },
-                "hooks": {
-                  "op": "get",
-                  "args": [
-                    {
-                      "op": "get",
-                      "args": [
-                        "$descriptor",
-                        "poolKey"
-                      ]
-                    },
-                    "hooks"
-                  ]
-                }
+                "currency0": "$descriptor.poolKey.currency0",
+                "currency1": "$descriptor.poolKey.currency1",
+                "fee": "$descriptor.poolKey.fee",
+                "tickSpacing": "$descriptor.poolKey.tickSpacing",
+                "hooks": "$descriptor.poolKey.hooks"
               },
-              "manager": {
-                "op": "get",
-                "args": [
-                  {
-                    "op": "get",
-                    "args": [
-                      "$descriptor",
-                      "managerBinding"
-                    ]
-                  },
-                  "manager"
-                ]
-              },
-              "realTokenIn": {
-                "op": "get",
-                "args": [
-                  {
-                    "op": "get",
-                    "args": [
-                      "$descriptor",
-                      "poolKey"
-                    ]
-                  },
-                  "currency1"
-                ]
-              },
-              "realTokenOut": {
-                "op": "get",
-                "args": [
-                  {
-                    "op": "get",
-                    "args": [
-                      "$descriptor",
-                      "poolKey"
-                    ]
-                  },
-                  "currency0"
-                ]
-              }
+              "manager": "$descriptor.managerBinding.manager"
             }
           }
         ],
@@ -1163,19 +630,7 @@
               {
                 "op": "address",
                 "args": [
-                  {
-                    "op": "get",
-                    "args": [
-                      {
-                        "op": "get",
-                        "args": [
-                          "$descriptor",
-                          "managerBinding"
-                        ]
-                      },
-                      "manager"
-                    ]
-                  }
+                  "$descriptor.managerBinding.manager"
                 ]
               }
             ]
@@ -1183,13 +638,7 @@
           "poolId": {
             "op": "lower",
             "args": [
-              {
-                "op": "get",
-                "args": [
-                  "$descriptor",
-                  "poolId"
-                ]
-              }
+              "$descriptor.poolId"
             ]
           }
         },
@@ -1198,19 +647,7 @@
             "assert": {
               "op": "sameAddress",
               "args": [
-                {
-                  "op": "get",
-                  "args": [
-                    {
-                      "op": "get",
-                      "args": [
-                        "$descriptor",
-                        "managerBinding"
-                      ]
-                    },
-                    "manager"
-                  ]
-                },
+                "$descriptor.managerBinding.manager",
                 "0x000000000004444c5dc75cB358380D2e3dE08A90"
               ]
             },
@@ -1223,37 +660,13 @@
                 {
                   "op": "uint",
                   "args": [
-                    {
-                      "op": "get",
-                      "args": [
-                        {
-                          "op": "get",
-                          "args": [
-                            "$descriptor",
-                            "poolKey"
-                          ]
-                        },
-                        "currency0"
-                      ]
-                    }
+                    "$descriptor.poolKey.currency0"
                   ]
                 },
                 {
                   "op": "uint",
                   "args": [
-                    {
-                      "op": "get",
-                      "args": [
-                        {
-                          "op": "get",
-                          "args": [
-                            "$descriptor",
-                            "poolKey"
-                          ]
-                        },
-                        "currency1"
-                      ]
-                    }
+                    "$descriptor.poolKey.currency1"
                   ]
                 }
               ]
@@ -1267,32 +680,8 @@
                 {
                   "op": "sameAddress",
                   "args": [
-                    {
-                      "op": "get",
-                      "args": [
-                        {
-                          "op": "get",
-                          "args": [
-                            "$descriptor",
-                            "poolKey"
-                          ]
-                        },
-                        "currency0"
-                      ]
-                    },
-                    {
-                      "op": "get",
-                      "args": [
-                        {
-                          "op": "get",
-                          "args": [
-                            "$descriptor",
-                            "poolKey"
-                          ]
-                        },
-                        "currency1"
-                      ]
-                    }
+                    "$descriptor.poolKey.currency0",
+                    "$descriptor.poolKey.currency1"
                   ]
                 }
               ]
@@ -1307,19 +696,7 @@
               {
                 "op": "address",
                 "args": [
-                  {
-                    "op": "get",
-                    "args": [
-                      {
-                        "op": "get",
-                        "args": [
-                          "$descriptor",
-                          "managerBinding"
-                        ]
-                      },
-                      "manager"
-                    ]
-                  }
+                  "$descriptor.managerBinding.manager"
                 ]
               }
             ]
@@ -1327,13 +704,7 @@
           "poolId": {
             "op": "lower",
             "args": [
-              {
-                "op": "get",
-                "args": [
-                  "$descriptor",
-                  "poolId"
-                ]
-              }
+              "$descriptor.poolId"
             ]
           },
           "poolNamespace": "contract-pool-id"
@@ -1341,29 +712,17 @@
       },
       "execution": {
         "version": 2,
+        "requireCanonicalSource": true,
         "settlement": {
           "directOutput": true
         },
         "protectedAddresses": [],
-        "requireCanonicalSource": true,
         "contextChecks": [
           {
             "condition": {
               "op": "sameAddress",
               "args": [
-                {
-                  "op": "get",
-                  "args": [
-                    {
-                      "op": "get",
-                      "args": [
-                        "$descriptor",
-                        "managerBinding"
-                      ]
-                    },
-                    "manager"
-                  ]
-                },
+                "$descriptor.managerBinding.manager",
                 "0x000000000004444c5dc75cB358380D2e3dE08A90"
               ]
             },
@@ -1376,64 +735,22 @@
                 {
                   "op": "eq",
                   "args": [
-                    {
-                      "op": "get",
-                      "args": [
-                        "$route",
-                        "poolId"
-                      ]
-                    },
-                    {
-                      "op": "get",
-                      "args": [
-                        "$descriptor",
-                        "poolId"
-                      ]
-                    }
+                    "$route.poolId",
+                    "$descriptor.poolId"
                   ]
                 },
                 {
                   "op": "eq",
                   "args": [
-                    {
-                      "op": "get",
-                      "args": [
-                        "$route",
-                        "instanceKey"
-                      ]
-                    },
-                    {
-                      "op": "get",
-                      "args": [
-                        "$descriptor",
-                        "instanceKey"
-                      ]
-                    }
+                    "$route.instanceKey",
+                    "$descriptor.instanceKey"
                   ]
                 },
                 {
                   "op": "sameAddress",
                   "args": [
-                    {
-                      "op": "get",
-                      "args": [
-                        "$route",
-                        "manager"
-                      ]
-                    },
-                    {
-                      "op": "get",
-                      "args": [
-                        {
-                          "op": "get",
-                          "args": [
-                            "$descriptor",
-                            "managerBinding"
-                          ]
-                        },
-                        "manager"
-                      ]
-                    }
+                    "$route.manager",
+                    "$descriptor.managerBinding.manager"
                   ]
                 }
               ]
@@ -1442,75 +759,20 @@
           },
           {
             "condition": {
-              "op": "and",
+              "op": "or",
               "args": [
                 {
-                  "op": "sameAddress",
+                  "op": "eq",
                   "args": [
-                    {
-                      "op": "get",
-                      "args": [
-                        "$route",
-                        "realTokenIn"
-                      ]
-                    },
-                    {
-                      "op": "get",
-                      "args": [
-                        "$route",
-                        "realTokenIn"
-                      ]
-                    }
+                    "$route.direction",
+                    "zero-for-one"
                   ]
                 },
                 {
-                  "op": "sameAddress",
+                  "op": "eq",
                   "args": [
-                    {
-                      "op": "get",
-                      "args": [
-                        "$route",
-                        "realTokenOut"
-                      ]
-                    },
-                    {
-                      "op": "get",
-                      "args": [
-                        "$route",
-                        "realTokenOut"
-                      ]
-                    }
-                  ]
-                },
-                {
-                  "op": "or",
-                  "args": [
-                    {
-                      "op": "eq",
-                      "args": [
-                        {
-                          "op": "get",
-                          "args": [
-                            "$route",
-                            "direction"
-                          ]
-                        },
-                        "zero-for-one"
-                      ]
-                    },
-                    {
-                      "op": "eq",
-                      "args": [
-                        {
-                          "op": "get",
-                          "args": [
-                            "$route",
-                            "direction"
-                          ]
-                        },
-                        "one-for-zero"
-                      ]
-                    }
+                    "$route.direction",
+                    "one-for-zero"
                   ]
                 }
               ]
@@ -1524,19 +786,7 @@
                 {
                   "op": "sameAddress",
                   "args": [
-                    {
-                      "op": "get",
-                      "args": [
-                        {
-                          "op": "get",
-                          "args": [
-                            "$descriptor",
-                            "managerBinding"
-                          ]
-                        },
-                        "manager"
-                      ]
-                    },
+                    "$descriptor.managerBinding.manager",
                     "$executor"
                   ]
                 }
@@ -1545,152 +795,12 @@
             "error": "univ4 runtime executor/manager collision"
           }
         ],
-        "effects": [
-          {
-            "kind": "debit",
-            "token": {
-              "op": "get",
-              "args": [
-                "$route",
-                "tokenIn"
-              ]
-            },
-            "account": "$executor",
-            "equals": {
-              "runtime": "amountIn"
-            },
-            "when": {
-              "op": "not",
-              "args": [
-                {
-                  "op": "eq",
-                  "args": [
-                    {
-                      "op": "get",
-                      "args": [
-                        {
-                          "op": "get",
-                          "args": [
-                            "$route",
-                            "executionAssets"
-                          ]
-                        },
-                        "input"
-                      ]
-                    },
-                    "native"
-                  ]
-                }
-              ]
-            }
-          },
-          {
-            "kind": "debit",
-            "asset": "native",
-            "account": "$executor",
-            "equals": {
-              "runtime": "amountIn"
-            },
-            "when": {
-              "op": "eq",
-              "args": [
-                {
-                  "op": "get",
-                  "args": [
-                    {
-                      "op": "get",
-                      "args": [
-                        "$route",
-                        "executionAssets"
-                      ]
-                    },
-                    "input"
-                  ]
-                },
-                "native"
-              ]
-            }
-          },
-          {
-            "kind": "credit",
-            "token": {
-              "op": "get",
-              "args": [
-                "$route",
-                "tokenOut"
-              ]
-            },
-            "account": "$recipient",
-            "minimum": "$minAmountOut",
-            "when": {
-              "op": "not",
-              "args": [
-                {
-                  "op": "eq",
-                  "args": [
-                    {
-                      "op": "get",
-                      "args": [
-                        {
-                          "op": "get",
-                          "args": [
-                            "$route",
-                            "executionAssets"
-                          ]
-                        },
-                        "output"
-                      ]
-                    },
-                    "native"
-                  ]
-                }
-              ]
-            }
-          },
-          {
-            "kind": "credit",
-            "asset": "native",
-            "account": "$recipient",
-            "minimum": "$minAmountOut",
-            "when": {
-              "op": "eq",
-              "args": [
-                {
-                  "op": "get",
-                  "args": [
-                    {
-                      "op": "get",
-                      "args": [
-                        "$route",
-                        "executionAssets"
-                      ]
-                    },
-                    "output"
-                  ]
-                },
-                "native"
-              ]
-            }
-          }
-        ],
         "steps": [
           {
             "id": "unlock",
             "frame": {
               "call": {
-                "target": {
-                  "op": "get",
-                  "args": [
-                    {
-                      "op": "get",
-                      "args": [
-                        "$descriptor",
-                        "managerBinding"
-                      ]
-                    },
-                    "manager"
-                  ]
-                },
+                "target": "$descriptor.managerBinding.manager",
                 "signature": "function unlock(bytes data) returns (bytes)",
                 "args": [],
                 "dataArgument": 0
@@ -1736,99 +846,21 @@
                   {
                     "id": "swap",
                     "call": {
-                      "target": {
-                        "op": "get",
-                        "args": [
-                          {
-                            "op": "get",
-                            "args": [
-                              "$descriptor",
-                              "managerBinding"
-                            ]
-                          },
-                          "manager"
-                        ]
-                      },
+                      "target": "$descriptor.managerBinding.manager",
                       "signature": "function swap((address currency0,address currency1,uint24 fee,int24 tickSpacing,address hooks) key,(bool zeroForOne,int256 amountSpecified,uint160 sqrtPriceLimitX96) params,bytes hookData) returns (int256 swapDelta)",
                       "args": [
                         {
-                          "currency0": {
-                            "op": "get",
-                            "args": [
-                              {
-                                "op": "get",
-                                "args": [
-                                  "$descriptor",
-                                  "poolKey"
-                                ]
-                              },
-                              "currency0"
-                            ]
-                          },
-                          "currency1": {
-                            "op": "get",
-                            "args": [
-                              {
-                                "op": "get",
-                                "args": [
-                                  "$descriptor",
-                                  "poolKey"
-                                ]
-                              },
-                              "currency1"
-                            ]
-                          },
-                          "fee": {
-                            "op": "get",
-                            "args": [
-                              {
-                                "op": "get",
-                                "args": [
-                                  "$descriptor",
-                                  "poolKey"
-                                ]
-                              },
-                              "fee"
-                            ]
-                          },
-                          "tickSpacing": {
-                            "op": "get",
-                            "args": [
-                              {
-                                "op": "get",
-                                "args": [
-                                  "$descriptor",
-                                  "poolKey"
-                                ]
-                              },
-                              "tickSpacing"
-                            ]
-                          },
-                          "hooks": {
-                            "op": "get",
-                            "args": [
-                              {
-                                "op": "get",
-                                "args": [
-                                  "$descriptor",
-                                  "poolKey"
-                                ]
-                              },
-                              "hooks"
-                            ]
-                          }
+                          "currency0": "$descriptor.poolKey.currency0",
+                          "currency1": "$descriptor.poolKey.currency1",
+                          "fee": "$descriptor.poolKey.fee",
+                          "tickSpacing": "$descriptor.poolKey.tickSpacing",
+                          "hooks": "$descriptor.poolKey.hooks"
                         },
                         {
                           "zeroForOne": {
                             "op": "eq",
                             "args": [
-                              {
-                                "op": "get",
-                                "args": [
-                                  "$route",
-                                  "direction"
-                                ]
-                              },
+                              "$route.direction",
                               "zero-for-one"
                             ]
                           },
@@ -1841,13 +873,7 @@
                               {
                                 "op": "eq",
                                 "args": [
-                                  {
-                                    "op": "get",
-                                    "args": [
-                                      "$route",
-                                      "direction"
-                                    ]
-                                  },
+                                  "$route.direction",
                                   "zero-for-one"
                                 ]
                               },
@@ -1872,13 +898,7 @@
                           {
                             "op": "eq",
                             "args": [
-                              {
-                                "op": "get",
-                                "args": [
-                                  "$route",
-                                  "direction"
-                                ]
-                              },
+                              "$route.direction",
                               "zero-for-one"
                             ]
                           },
@@ -1910,28 +930,10 @@
                   {
                     "id": "take",
                     "call": {
-                      "target": {
-                        "op": "get",
-                        "args": [
-                          {
-                            "op": "get",
-                            "args": [
-                              "$descriptor",
-                              "managerBinding"
-                            ]
-                          },
-                          "manager"
-                        ]
-                      },
+                      "target": "$descriptor.managerBinding.manager",
                       "signature": "function take(address currency,address recipient,uint256 amount)",
                       "args": [
-                        {
-                          "op": "get",
-                          "args": [
-                            "$route",
-                            "realTokenOut"
-                          ]
-                        },
+                        "$route.tokenOut",
                         "$recipient",
                         {
                           "runtime": "takeAmount"
@@ -1942,28 +944,10 @@
                   {
                     "id": "sync",
                     "call": {
-                      "target": {
-                        "op": "get",
-                        "args": [
-                          {
-                            "op": "get",
-                            "args": [
-                              "$descriptor",
-                              "managerBinding"
-                            ]
-                          },
-                          "manager"
-                        ]
-                      },
+                      "target": "$descriptor.managerBinding.manager",
                       "signature": "function sync(address currency)",
                       "args": [
-                        {
-                          "op": "get",
-                          "args": [
-                            "$route",
-                            "realTokenIn"
-                          ]
-                        }
+                        "$route.tokenIn"
                       ]
                     }
                   },
@@ -1973,49 +957,19 @@
                       "op": "not",
                       "args": [
                         {
-                          "op": "eq",
+                          "op": "sameAddress",
                           "args": [
-                            {
-                              "op": "get",
-                              "args": [
-                                {
-                                  "op": "get",
-                                  "args": [
-                                    "$route",
-                                    "executionAssets"
-                                  ]
-                                },
-                                "input"
-                              ]
-                            },
-                            "native"
+                            "$route.tokenIn",
+                            "0x0000000000000000000000000000000000000000"
                           ]
                         }
                       ]
                     },
                     "call": {
-                      "target": {
-                        "op": "get",
-                        "args": [
-                          "$route",
-                          "realTokenIn"
-                        ]
-                      },
+                      "target": "$route.tokenIn",
                       "signature": "function transfer(address to,uint256 amount) returns (bool)",
                       "args": [
-                        {
-                          "op": "get",
-                          "args": [
-                            {
-                              "op": "get",
-                              "args": [
-                                "$descriptor",
-                                "managerBinding"
-                              ]
-                            },
-                            "manager"
-                          ]
-                        },
+                        "$descriptor.managerBinding.manager",
                         {
                           "runtime": "settleDebt"
                         }
@@ -2040,40 +994,16 @@
                       "op": "not",
                       "args": [
                         {
-                          "op": "eq",
+                          "op": "sameAddress",
                           "args": [
-                            {
-                              "op": "get",
-                              "args": [
-                                {
-                                  "op": "get",
-                                  "args": [
-                                    "$route",
-                                    "executionAssets"
-                                  ]
-                                },
-                                "input"
-                              ]
-                            },
-                            "native"
+                            "$route.tokenIn",
+                            "0x0000000000000000000000000000000000000000"
                           ]
                         }
                       ]
                     },
                     "call": {
-                      "target": {
-                        "op": "get",
-                        "args": [
-                          {
-                            "op": "get",
-                            "args": [
-                              "$descriptor",
-                              "managerBinding"
-                            ]
-                          },
-                          "manager"
-                        ]
-                      },
+                      "target": "$descriptor.managerBinding.manager",
                       "signature": "function settle() payable returns (uint256)",
                       "args": [],
                       "save": {
@@ -2095,38 +1025,14 @@
                   {
                     "id": "settleNative",
                     "when": {
-                      "op": "eq",
+                      "op": "sameAddress",
                       "args": [
-                        {
-                          "op": "get",
-                          "args": [
-                            {
-                              "op": "get",
-                              "args": [
-                                "$route",
-                                "executionAssets"
-                              ]
-                            },
-                            "input"
-                          ]
-                        },
-                        "native"
+                        "$route.tokenIn",
+                        "0x0000000000000000000000000000000000000000"
                       ]
                     },
                     "call": {
-                      "target": {
-                        "op": "get",
-                        "args": [
-                          {
-                            "op": "get",
-                            "args": [
-                              "$descriptor",
-                              "managerBinding"
-                            ]
-                          },
-                          "manager"
-                        ]
-                      },
+                      "target": "$descriptor.managerBinding.manager",
                       "signature": "function settle() payable returns (uint256)",
                       "args": [],
                       "value": {
@@ -2152,9 +1058,24 @@
               }
             }
           }
+        ],
+        "effects": [
+          {
+            "kind": "debit",
+            "token": "$route.tokenIn",
+            "account": "$executor",
+            "equals": {
+              "runtime": "amountIn"
+            }
+          },
+          {
+            "kind": "credit",
+            "token": "$route.tokenOut",
+            "account": "$recipient",
+            "minimum": "$minAmountOut"
+          }
         ]
       },
-      "refreshPolicy": "on-touch",
       "runtimeMath": {
         "version": 1,
         "entries": {
@@ -2354,7 +1275,132 @@
             ]
           }
         ]
+      },
+      "refreshPolicy": "on-touch",
+      "projection": {
+        "descriptor": {
+          "allowNativeToken": true,
+          "poolId": "$scope.poolId",
+          "poolKey": {
+            "currency0": {
+              "op": "lower",
+              "args": [
+                {
+                  "op": "address",
+                  "args": [
+                    "$binding.poolKey.currency0"
+                  ]
+                }
+              ]
+            },
+            "currency1": {
+              "op": "lower",
+              "args": [
+                {
+                  "op": "address",
+                  "args": [
+                    "$binding.poolKey.currency1"
+                  ]
+                }
+              ]
+            },
+            "fee": {
+              "op": "number",
+              "args": [
+                "$binding.poolKey.fee"
+              ]
+            },
+            "tickSpacing": {
+              "op": "number",
+              "args": [
+                "$binding.poolKey.tickSpacing"
+              ]
+            },
+            "hooks": {
+              "op": "lower",
+              "args": [
+                {
+                  "op": "address",
+                  "args": [
+                    "$binding.poolKey.hooks"
+                  ]
+                }
+              ]
+            }
+          },
+          "managerBinding": {
+            "manager": {
+              "op": "lower",
+              "args": [
+                {
+                  "op": "address",
+                  "args": [
+                    "$target"
+                  ]
+                }
+              ]
+            }
+          },
+          "hookData": {
+            "op": "coalesce",
+            "args": [
+              "$sqlEdge.hookData",
+              "0x"
+            ]
+          }
+        },
+        "stateBinding": {
+          "poolNamespace": "contract-pool-id",
+          "candidate": {
+            "manager": "$target",
+            "poolId": "$scope.poolId"
+          },
+          "poolIdTuple": {
+            "signature": "function swap((address currency0,address currency1,uint24 fee,int24 tickSpacing,address hooks) key,(bool zeroForOne,int256 amountSpecified,uint160 sqrtPriceLimitX96) params,bytes hookData) returns (int256 swapDelta)",
+            "path": [
+              0
+            ],
+            "fields": [
+              "poolKey.currency0",
+              "poolKey.currency1",
+              "poolKey.fee",
+              "poolKey.tickSpacing",
+              "poolKey.hooks"
+            ]
+          }
+        }
       }
+    }
+  ],
+  "managerCustody": {
+    "manager": "0x000000000004444c5dc75cB358380D2e3dE08A90",
+    "erc20Transfers": "settlement-only",
+    "physicalPoolEvents": [
+      {
+        "signature": "event Swap(bytes32 indexed id,address indexed sender,int128 amount0,int128 amount1,uint160 sqrtPriceX96,uint128 liquidity,int24 tick,uint24 fee)",
+        "indexedPoolId": "id"
+      },
+      {
+        "signature": "event Initialize(bytes32 indexed id,address indexed currency0,address indexed currency1,uint24 fee,int24 tickSpacing,address hooks,uint160 sqrtPriceX96,int24 tick)",
+        "indexedPoolId": "id"
+      },
+      {
+        "signature": "event ModifyLiquidity(bytes32 indexed id,address indexed sender,int24 tickLower,int24 tickUpper,int256 liquidityDelta,bytes32 salt)",
+        "indexedPoolId": "id"
+      }
+    ],
+    "ledgerEvents": [
+      "event Transfer(address caller,address indexed sender,address indexed receiver,uint256 indexed id,uint256 amount)"
+    ]
+  },
+  "physicalPoolActivity": [
+    {
+      "signature": "event ProtocolFeeUpdated(bytes32 indexed id,uint24 protocolFee)",
+      "indexedPoolId": "id"
+    },
+    {
+      "signature": "event Donate(bytes32 indexed id,address indexed sender,uint256 amount0,uint256 amount1)",
+      "indexedPoolId": "id"
     }
   ]
 }

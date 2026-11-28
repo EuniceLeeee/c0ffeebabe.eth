@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { Interface, ZeroAddress, toBeHex } from "ethers";
-import { compileSelectorExecutionSource } from "../build-selector-execution-source.js";
+import { compileSelectorExecutionSource, readSelectorProgramSourcesSync } from "../build-selector-execution-source.js";
 import { readSelectorDiscoveryRuleHash } from "../venues/selector-discovery-rule-hash.js";
 import { normalizeSelectorNativeExecutionDefinition as normalize } from "../venues/selector-native-definition.js";
 import { selectSingleExecution } from "../venues/selector-program-role.js";
@@ -31,9 +31,10 @@ for (const spec of BATCH1) {
     const dirUrl = new URL(`../venues/selector-native/selector-${spec.tag}-family/`, import.meta.url);
     const execSrc = JSON.parse(readFileSync(new URL("execution.source.json", dirUrl), "utf8"));
     const idSrc = JSON.parse(readFileSync(new URL("identity.source.json", dirUrl), "utf8"));
+    const programSources = readSelectorProgramSourcesSync(dirUrl);
     const generated = JSON.parse(readFileSync(new URL(`selector-${spec.tag}.json`, dirUrl), "utf8"));
     const ruleHash = await readSelectorDiscoveryRuleHash(dirUrl, new URL("../../../../scripts/", import.meta.url));
-    const compiled = compileSelectorExecutionSource(execSrc, ruleHash, idSrc);
+    const compiled = compileSelectorExecutionSource(execSrc, ruleHash, idSrc, programSources);
     assert.deepEqual(generated, compiled);
 
     const def = normalize(compiled);

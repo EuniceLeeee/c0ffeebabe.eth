@@ -574,6 +574,375 @@
           }
         }
       }
+    },
+    {
+      "type": "execution",
+      "resourceValues": {
+        "inputs": [
+          "sqlEdge"
+        ]
+      },
+      "routes": {
+        "target": "$descriptor.pool",
+        "directions": [
+          {
+            "id": "mint-lp",
+            "enabled": true,
+            "tokenIn": "$descriptor.tokenIn",
+            "tokenOut": "$descriptor.pool",
+            "taxonomy": {
+              "slotKind": "swap"
+            },
+            "fields": {
+              "pool": "$descriptor.pool"
+            }
+          }
+        ],
+        "venue": {
+          "kind": "address-pool",
+          "pool": {
+            "op": "lower",
+            "args": [
+              {
+                "op": "address",
+                "args": [
+                  "$descriptor.pool"
+                ]
+              }
+            ]
+          }
+        },
+        "checks": [
+          {
+            "assert": {
+              "op": "sameAddress",
+              "args": [
+                "$descriptor.tokenOut",
+                "$descriptor.pool"
+              ]
+            },
+            "error": "standard curve add_liquidity requires pool LP token as output"
+          },
+          {
+            "assert": {
+              "op": "not",
+              "args": [
+                {
+                  "op": "sameAddress",
+                  "args": [
+                    "$descriptor.tokenIn",
+                    "0x0000000000000000000000000000000000000000"
+                  ]
+                }
+              ]
+            },
+            "error": "standard curve add_liquidity requires nonzero ERC20 input"
+          }
+        ]
+      },
+      "execution": {
+        "version": 2,
+        "requireCanonicalSource": true,
+        "settlement": {
+          "directOutput": false
+        },
+        "protectedAddresses": [
+          "$target",
+          "$route.tokenIn",
+          "$route.tokenOut"
+        ],
+        "contextChecks": [
+          {
+            "condition": {
+              "op": "not",
+              "args": [
+                "$externalRecipient"
+              ]
+            },
+            "error": "2-arg curve add_liquidity mints LP to caller only"
+          },
+          {
+            "condition": {
+              "op": "sameAddress",
+              "args": [
+                "$route.tokenOut",
+                "$target"
+              ]
+            },
+            "error": "standard curve add_liquidity requires pool LP token as output"
+          }
+        ],
+        "steps": [
+          {
+            "id": "coin0",
+            "static": true,
+            "call": {
+              "target": "$target",
+              "signature": "function coins(uint256) view returns (address)",
+              "args": [
+                0
+              ],
+              "save": {
+                "coin0": 0
+              }
+            }
+          },
+          {
+            "id": "coin1",
+            "static": true,
+            "call": {
+              "target": "$target",
+              "signature": "function coins(uint256) view returns (address)",
+              "args": [
+                1
+              ],
+              "save": {
+                "coin1": 0
+              }
+            }
+          },
+          {
+            "id": "coin2",
+            "static": true,
+            "call": {
+              "target": "$target",
+              "signature": "function coins(uint256) view returns (address)",
+              "args": [
+                2
+              ],
+              "save": {
+                "coin2": 0
+              }
+            }
+          },
+          {
+            "id": "amounts",
+            "math": {
+              "model": "deposit3Amounts",
+              "inputs": {
+                "amountIn": {
+                  "runtime": "amountIn"
+                },
+                "coin0": {
+                  "runtime": "coin0"
+                },
+                "coin1": {
+                  "runtime": "coin1"
+                },
+                "coin2": {
+                  "runtime": "coin2"
+                },
+                "tokenIn": {
+                  "op": "uint",
+                  "args": [
+                    "$route.tokenIn"
+                  ]
+                }
+              },
+              "outputs": {
+                "amt0": "amt0",
+                "amt1": "amt1",
+                "amt2": "amt2"
+              }
+            }
+          },
+          {
+            "id": "deposit",
+            "approval": {
+              "token": "$route.tokenIn",
+              "spender": "$target",
+              "mode": "exact-clear",
+              "requireBool": true,
+              "verifyAllowance": true
+            },
+            "call": {
+              "target": "$target",
+              "signature": "function add_liquidity(uint256[], uint256)",
+              "args": [
+                [
+                  {
+                    "runtime": "amt0"
+                  },
+                  {
+                    "runtime": "amt1"
+                  },
+                  {
+                    "runtime": "amt2"
+                  }
+                ],
+                "$minAmountOut"
+              ]
+            }
+          }
+        ],
+        "effects": [
+          {
+            "kind": "debit",
+            "token": "$route.tokenIn",
+            "account": "$executor",
+            "equals": {
+              "runtime": "amountIn"
+            }
+          },
+          {
+            "kind": "credit",
+            "token": "$route.tokenOut",
+            "account": "$recipient",
+            "minimum": "$minAmountOut"
+          },
+          {
+            "kind": "unchanged-native"
+          }
+        ]
+      },
+      "runtimeMath": {
+        "version": 1,
+        "entries": {
+          "deposit3Amounts": {
+            "model": "curve:deposit-3coin-amounts",
+            "version": 1
+          }
+        },
+        "models": [
+          {
+            "id": "curve:deposit-3coin-amounts",
+            "version": 1,
+            "inputs": [
+              "amountIn",
+              "coin0",
+              "coin1",
+              "coin2",
+              "tokenIn"
+            ],
+            "outputs": [
+              "amt0",
+              "amt1",
+              "amt2"
+            ],
+            "operations": [
+              {
+                "name": "is0",
+                "op": "eq",
+                "left": {
+                  "input": "coin0"
+                },
+                "right": {
+                  "input": "tokenIn"
+                }
+              },
+              {
+                "name": "is1",
+                "op": "eq",
+                "left": {
+                  "input": "coin1"
+                },
+                "right": {
+                  "input": "tokenIn"
+                }
+              },
+              {
+                "name": "is2",
+                "op": "eq",
+                "left": {
+                  "input": "coin2"
+                },
+                "right": {
+                  "input": "tokenIn"
+                }
+              },
+              {
+                "name": "sum01",
+                "op": "add",
+                "left": {
+                  "local": "is0"
+                },
+                "right": {
+                  "local": "is1"
+                }
+              },
+              {
+                "name": "matched",
+                "op": "add",
+                "left": {
+                  "local": "sum01"
+                },
+                "right": {
+                  "local": "is2"
+                }
+              },
+              {
+                "name": "guardIn",
+                "op": "sub",
+                "left": {
+                  "local": "matched"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "raw0",
+                "op": "mul",
+                "left": {
+                  "input": "amountIn"
+                },
+                "right": {
+                  "local": "is0"
+                }
+              },
+              {
+                "name": "amt0",
+                "op": "add",
+                "left": {
+                  "local": "raw0"
+                },
+                "right": {
+                  "local": "guardIn"
+                }
+              },
+              {
+                "name": "amt1",
+                "op": "mul",
+                "left": {
+                  "input": "amountIn"
+                },
+                "right": {
+                  "local": "is1"
+                }
+              },
+              {
+                "name": "amt2",
+                "op": "mul",
+                "left": {
+                  "input": "amountIn"
+                },
+                "right": {
+                  "local": "is2"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "refreshPolicy": "on-touch",
+      "sourceRefreshPolicy": "on-touch",
+      "projection": {
+        "descriptor": {
+          "pool": "$target",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenOut"
+            ]
+          }
+        }
+      }
     }
   ]
 }

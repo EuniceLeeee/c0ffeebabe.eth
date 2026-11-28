@@ -1,4 +1,4 @@
-import {selectorExecutionPrograms,selectorProgramProjection,selectSingleExecution} from "./selector-program-role.js";
+import {selectorExecutionPrograms,selectorProgramProjection,findExecutionProgram} from "./selector-program-role.js";
 import { FunctionFragment, Interface, getAddress, MaxUint256, ZeroAddress } from "ethers";
 import { assertExecutionRounding } from "../../shared/executor/amount-rounding.js";
 import { compileDeclarativeReadFlow } from "./declarative-read-flow.js";
@@ -92,7 +92,7 @@ export function createSelectorNativeRuntime(definition:SelectorNativeExecutionDe
   if(transactionOrigin!==undefined)getAddress(transactionOrigin);
   if(candidate.candidateKind==='selector-native-source-identity'){
    if(!definition.directState||!program.execution||flow||stateAuthority||signed||instanceReads)throw Error('source identity execution cannot run legacy binding');
-   if(selectSingleExecution(definition).programKey!==key)throw Error('source identity execution must target single execution program');
+   if(!findExecutionProgram(definition,key))throw Error('source identity execution must target declared execution program');
    if(candidate.identity!==null)assertSelectorSourceIdentity(candidate.identity,{definition,edge:candidate.edge,source,programKey:key});
    else if(definition.programs.some(p=>p.type==='independentIdentity'))throw Error('source identity missing for identity-guarded definition');
    if(!selectorObservedTargetCode(candidate,source,candidate.target))throw Error('source identity lacks current deployed-code observation');
@@ -102,7 +102,7 @@ export function createSelectorNativeRuntime(definition:SelectorNativeExecutionDe
   }
   if(candidate.candidateKind==="selector-native-source"){
    if(!definition.directState||!program.execution||signed||instanceReads)throw Error("source program needs undeclared state");
-   if(selectSingleExecution(definition).programKey!==key)throw Error("source witness must target single execution program");
+   if(!findExecutionProgram(definition,key))throw Error("source witness must target declared execution program");
    assertVerifiedSelectorSourceCall(candidate.witness,{edge:candidate.witness,source,discoveryRuleHash:definition.directState.discoveryRuleHash});
    if(!selectorObservedTargetCode(candidate,source,candidate.target))throw Error("source execution lacks current deployed-code observation");
    const args=abi.decodeFunctionData(FunctionFragment.from(definition.signature),candidate.witness.calldata).toArray(true);

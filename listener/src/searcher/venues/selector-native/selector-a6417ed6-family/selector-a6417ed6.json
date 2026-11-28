@@ -599,6 +599,1057 @@
           }
         }
       }
+    },
+    {
+      "type": "execution",
+      "resourceValues": {
+        "inputs": [
+          "sqlEdge"
+        ]
+      },
+      "routes": {
+        "target": "$descriptor.pool",
+        "directions": [
+          {
+            "id": "swap",
+            "enabled": true,
+            "tokenIn": "$descriptor.tokenIn",
+            "tokenOut": "$descriptor.tokenOut",
+            "taxonomy": {
+              "slotKind": "swap"
+            },
+            "fields": {
+              "pool": "$descriptor.pool"
+            }
+          }
+        ],
+        "venue": {
+          "kind": "address-pool",
+          "pool": {
+            "op": "lower",
+            "args": [
+              {
+                "op": "address",
+                "args": [
+                  "$descriptor.pool"
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "execution": {
+        "version": 2,
+        "requireCanonicalSource": true,
+        "settlement": {
+          "directOutput": false
+        },
+        "protectedAddresses": [
+          "$target",
+          "$route.tokenIn",
+          "$route.tokenOut"
+        ],
+        "contextChecks": [
+          {
+            "condition": {
+              "op": "not",
+              "args": [
+                "$externalRecipient"
+              ]
+            },
+            "error": "4-arg curve exchange_underlying pays executor only"
+          }
+        ],
+        "steps": [
+          {
+            "id": "metaCoin0",
+            "static": true,
+            "call": {
+              "target": "$target",
+              "signature": "function coins(uint256) view returns (address)",
+              "args": [
+                0
+              ],
+              "save": {
+                "metaCoin0": 0
+              }
+            }
+          },
+          {
+            "id": "basePool",
+            "static": true,
+            "call": {
+              "target": "$target",
+              "signature": "function base_pool() view returns (address)",
+              "args": [],
+              "save": {
+                "basePool": 0
+              }
+            }
+          },
+          {
+            "id": "indices",
+            "math": {
+              "model": "fraxbpMetaIndices",
+              "inputs": {
+                "basePool": {
+                  "runtime": "basePool"
+                },
+                "expectedBasePool": {
+                  "op": "uint",
+                  "args": [
+                    "0xdcef968d416a41cdac0ed8702fac8128a64241a2"
+                  ]
+                },
+                "metaCoin0": {
+                  "runtime": "metaCoin0"
+                },
+                "frax": {
+                  "op": "uint",
+                  "args": [
+                    "0x853d955acef822db058eb8505911ed77f175b99e"
+                  ]
+                },
+                "usdc": {
+                  "op": "uint",
+                  "args": [
+                    "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+                  ]
+                },
+                "tokenIn": {
+                  "op": "uint",
+                  "args": [
+                    "$route.tokenIn"
+                  ]
+                },
+                "tokenOut": {
+                  "op": "uint",
+                  "args": [
+                    "$route.tokenOut"
+                  ]
+                }
+              },
+              "outputs": {
+                "indexIn": "indexIn",
+                "indexOut": "indexOut"
+              }
+            }
+          },
+          {
+            "id": "exchangeUnderlying",
+            "approval": {
+              "token": "$route.tokenIn",
+              "spender": "$target",
+              "mode": "exact-clear",
+              "requireBool": true,
+              "verifyAllowance": true
+            },
+            "call": {
+              "target": "$target",
+              "signature": "function exchange_underlying(int128, int128, uint256, uint256)",
+              "args": [
+                {
+                  "runtime": "indexIn"
+                },
+                {
+                  "runtime": "indexOut"
+                },
+                {
+                  "runtime": "amountIn"
+                },
+                "$minAmountOut"
+              ]
+            }
+          }
+        ],
+        "effects": [
+          {
+            "kind": "debit",
+            "token": "$route.tokenIn",
+            "account": "$executor",
+            "equals": {
+              "runtime": "amountIn"
+            }
+          },
+          {
+            "kind": "credit",
+            "token": "$route.tokenOut",
+            "account": "$recipient",
+            "minimum": "$minAmountOut"
+          },
+          {
+            "kind": "unchanged-native"
+          }
+        ]
+      },
+      "runtimeMath": {
+        "version": 1,
+        "entries": {
+          "fraxbpMetaIndices": {
+            "model": "curve:fraxbp-meta-indices",
+            "version": 1
+          }
+        },
+        "models": [
+          {
+            "id": "curve:fraxbp-meta-indices",
+            "version": 1,
+            "inputs": [
+              "basePool",
+              "expectedBasePool",
+              "metaCoin0",
+              "frax",
+              "usdc",
+              "tokenIn",
+              "tokenOut"
+            ],
+            "outputs": [
+              "indexIn",
+              "indexOut"
+            ],
+            "operations": [
+              {
+                "name": "poolOk",
+                "op": "eq",
+                "left": {
+                  "input": "basePool"
+                },
+                "right": {
+                  "input": "expectedBasePool"
+                }
+              },
+              {
+                "name": "guardPool",
+                "op": "sub",
+                "left": {
+                  "local": "poolOk"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "inIs0",
+                "op": "eq",
+                "left": {
+                  "input": "metaCoin0"
+                },
+                "right": {
+                  "input": "tokenIn"
+                }
+              },
+              {
+                "name": "inIs1",
+                "op": "eq",
+                "left": {
+                  "input": "frax"
+                },
+                "right": {
+                  "input": "tokenIn"
+                }
+              },
+              {
+                "name": "inIs2",
+                "op": "eq",
+                "left": {
+                  "input": "usdc"
+                },
+                "right": {
+                  "input": "tokenIn"
+                }
+              },
+              {
+                "name": "inSum01",
+                "op": "add",
+                "left": {
+                  "local": "inIs0"
+                },
+                "right": {
+                  "local": "inIs1"
+                }
+              },
+              {
+                "name": "inMatched",
+                "op": "add",
+                "left": {
+                  "local": "inSum01"
+                },
+                "right": {
+                  "local": "inIs2"
+                }
+              },
+              {
+                "name": "guardIn",
+                "op": "sub",
+                "left": {
+                  "local": "inMatched"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "twoIn2",
+                "op": "mul",
+                "left": {
+                  "constant": "2"
+                },
+                "right": {
+                  "local": "inIs2"
+                }
+              },
+              {
+                "name": "rawIn",
+                "op": "add",
+                "left": {
+                  "local": "inIs1"
+                },
+                "right": {
+                  "local": "twoIn2"
+                }
+              },
+              {
+                "name": "inWithPool",
+                "op": "add",
+                "left": {
+                  "local": "rawIn"
+                },
+                "right": {
+                  "local": "guardPool"
+                }
+              },
+              {
+                "name": "indexIn",
+                "op": "add",
+                "left": {
+                  "local": "inWithPool"
+                },
+                "right": {
+                  "local": "guardIn"
+                }
+              },
+              {
+                "name": "outIs0",
+                "op": "eq",
+                "left": {
+                  "input": "metaCoin0"
+                },
+                "right": {
+                  "input": "tokenOut"
+                }
+              },
+              {
+                "name": "outIs1",
+                "op": "eq",
+                "left": {
+                  "input": "frax"
+                },
+                "right": {
+                  "input": "tokenOut"
+                }
+              },
+              {
+                "name": "outIs2",
+                "op": "eq",
+                "left": {
+                  "input": "usdc"
+                },
+                "right": {
+                  "input": "tokenOut"
+                }
+              },
+              {
+                "name": "outSum01",
+                "op": "add",
+                "left": {
+                  "local": "outIs0"
+                },
+                "right": {
+                  "local": "outIs1"
+                }
+              },
+              {
+                "name": "outMatched",
+                "op": "add",
+                "left": {
+                  "local": "outSum01"
+                },
+                "right": {
+                  "local": "outIs2"
+                }
+              },
+              {
+                "name": "guardOut",
+                "op": "sub",
+                "left": {
+                  "local": "outMatched"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "twoOut2",
+                "op": "mul",
+                "left": {
+                  "constant": "2"
+                },
+                "right": {
+                  "local": "outIs2"
+                }
+              },
+              {
+                "name": "rawOut",
+                "op": "add",
+                "left": {
+                  "local": "outIs1"
+                },
+                "right": {
+                  "local": "twoOut2"
+                }
+              },
+              {
+                "name": "sameIdx",
+                "op": "eq",
+                "left": {
+                  "local": "indexIn"
+                },
+                "right": {
+                  "local": "rawOut"
+                }
+              },
+              {
+                "name": "notSame",
+                "op": "sub",
+                "left": {
+                  "constant": "1"
+                },
+                "right": {
+                  "local": "sameIdx"
+                }
+              },
+              {
+                "name": "guardDistinct",
+                "op": "sub",
+                "left": {
+                  "local": "notSame"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "outWithGuard",
+                "op": "add",
+                "left": {
+                  "local": "rawOut"
+                },
+                "right": {
+                  "local": "guardOut"
+                }
+              },
+              {
+                "name": "indexOut",
+                "op": "add",
+                "left": {
+                  "local": "outWithGuard"
+                },
+                "right": {
+                  "local": "guardDistinct"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "refreshPolicy": "on-touch",
+      "sourceRefreshPolicy": "on-touch",
+      "projection": {
+        "descriptor": {
+          "pool": "$target",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenOut"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "type": "execution",
+      "resourceValues": {
+        "inputs": [
+          "sqlEdge"
+        ]
+      },
+      "routes": {
+        "target": "$descriptor.pool",
+        "directions": [
+          {
+            "id": "swap",
+            "enabled": true,
+            "tokenIn": "$descriptor.tokenIn",
+            "tokenOut": "$descriptor.tokenOut",
+            "taxonomy": {
+              "slotKind": "swap"
+            },
+            "fields": {
+              "pool": "$descriptor.pool"
+            }
+          }
+        ],
+        "venue": {
+          "kind": "address-pool",
+          "pool": {
+            "op": "lower",
+            "args": [
+              {
+                "op": "address",
+                "args": [
+                  "$descriptor.pool"
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "execution": {
+        "version": 2,
+        "requireCanonicalSource": true,
+        "settlement": {
+          "directOutput": false
+        },
+        "protectedAddresses": [
+          "$target",
+          "$route.tokenIn",
+          "$route.tokenOut"
+        ],
+        "contextChecks": [
+          {
+            "condition": {
+              "op": "not",
+              "args": [
+                "$externalRecipient"
+              ]
+            },
+            "error": "4-arg curve exchange_underlying pays executor only"
+          }
+        ],
+        "steps": [
+          {
+            "id": "metaCoin0",
+            "static": true,
+            "call": {
+              "target": "$target",
+              "signature": "function coins(uint256) view returns (address)",
+              "args": [
+                0
+              ],
+              "save": {
+                "metaCoin0": 0
+              }
+            }
+          },
+          {
+            "id": "basePool",
+            "static": true,
+            "call": {
+              "target": "$target",
+              "signature": "function base_pool() view returns (address)",
+              "args": [],
+              "save": {
+                "basePool": 0
+              }
+            }
+          },
+          {
+            "id": "indices",
+            "math": {
+              "model": "threePoolMetaIndices",
+              "inputs": {
+                "basePool": {
+                  "runtime": "basePool"
+                },
+                "expectedBasePool": {
+                  "op": "uint",
+                  "args": [
+                    "0xbebc44782c7db0a1a60cb6fe97d0b483032ff1c7"
+                  ]
+                },
+                "metaCoin0": {
+                  "runtime": "metaCoin0"
+                },
+                "dai": {
+                  "op": "uint",
+                  "args": [
+                    "0x6b175474e89094c44da98b954eedeac495271d0f"
+                  ]
+                },
+                "usdc": {
+                  "op": "uint",
+                  "args": [
+                    "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+                  ]
+                },
+                "usdt": {
+                  "op": "uint",
+                  "args": [
+                    "0xdac17f958d2ee523a2206206994597c13d831ec7"
+                  ]
+                },
+                "tokenIn": {
+                  "op": "uint",
+                  "args": [
+                    "$route.tokenIn"
+                  ]
+                },
+                "tokenOut": {
+                  "op": "uint",
+                  "args": [
+                    "$route.tokenOut"
+                  ]
+                }
+              },
+              "outputs": {
+                "indexIn": "indexIn",
+                "indexOut": "indexOut"
+              }
+            }
+          },
+          {
+            "id": "exchangeUnderlying",
+            "approval": {
+              "token": "$route.tokenIn",
+              "spender": "$target",
+              "mode": "exact-clear",
+              "requireBool": true,
+              "verifyAllowance": true
+            },
+            "call": {
+              "target": "$target",
+              "signature": "function exchange_underlying(int128, int128, uint256, uint256)",
+              "args": [
+                {
+                  "runtime": "indexIn"
+                },
+                {
+                  "runtime": "indexOut"
+                },
+                {
+                  "runtime": "amountIn"
+                },
+                "$minAmountOut"
+              ]
+            }
+          }
+        ],
+        "effects": [
+          {
+            "kind": "debit",
+            "token": "$route.tokenIn",
+            "account": "$executor",
+            "equals": {
+              "runtime": "amountIn"
+            }
+          },
+          {
+            "kind": "credit",
+            "token": "$route.tokenOut",
+            "account": "$recipient",
+            "minimum": "$minAmountOut"
+          },
+          {
+            "kind": "unchanged-native"
+          }
+        ]
+      },
+      "runtimeMath": {
+        "version": 1,
+        "entries": {
+          "threePoolMetaIndices": {
+            "model": "curve:3pool-meta-indices",
+            "version": 1
+          }
+        },
+        "models": [
+          {
+            "id": "curve:3pool-meta-indices",
+            "version": 1,
+            "inputs": [
+              "basePool",
+              "expectedBasePool",
+              "metaCoin0",
+              "dai",
+              "usdc",
+              "usdt",
+              "tokenIn",
+              "tokenOut"
+            ],
+            "outputs": [
+              "indexIn",
+              "indexOut"
+            ],
+            "operations": [
+              {
+                "name": "poolOk",
+                "op": "eq",
+                "left": {
+                  "input": "basePool"
+                },
+                "right": {
+                  "input": "expectedBasePool"
+                }
+              },
+              {
+                "name": "guardPool",
+                "op": "sub",
+                "left": {
+                  "local": "poolOk"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "inIs0",
+                "op": "eq",
+                "left": {
+                  "input": "metaCoin0"
+                },
+                "right": {
+                  "input": "tokenIn"
+                }
+              },
+              {
+                "name": "inIs1",
+                "op": "eq",
+                "left": {
+                  "input": "dai"
+                },
+                "right": {
+                  "input": "tokenIn"
+                }
+              },
+              {
+                "name": "inIs2",
+                "op": "eq",
+                "left": {
+                  "input": "usdc"
+                },
+                "right": {
+                  "input": "tokenIn"
+                }
+              },
+              {
+                "name": "inIs3",
+                "op": "eq",
+                "left": {
+                  "input": "usdt"
+                },
+                "right": {
+                  "input": "tokenIn"
+                }
+              },
+              {
+                "name": "inSum01",
+                "op": "add",
+                "left": {
+                  "local": "inIs0"
+                },
+                "right": {
+                  "local": "inIs1"
+                }
+              },
+              {
+                "name": "inSum012",
+                "op": "add",
+                "left": {
+                  "local": "inSum01"
+                },
+                "right": {
+                  "local": "inIs2"
+                }
+              },
+              {
+                "name": "inMatched",
+                "op": "add",
+                "left": {
+                  "local": "inSum012"
+                },
+                "right": {
+                  "local": "inIs3"
+                }
+              },
+              {
+                "name": "guardIn",
+                "op": "sub",
+                "left": {
+                  "local": "inMatched"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "twoIn2",
+                "op": "mul",
+                "left": {
+                  "constant": "2"
+                },
+                "right": {
+                  "local": "inIs2"
+                }
+              },
+              {
+                "name": "threeIn3",
+                "op": "mul",
+                "left": {
+                  "constant": "3"
+                },
+                "right": {
+                  "local": "inIs3"
+                }
+              },
+              {
+                "name": "rawIn12",
+                "op": "add",
+                "left": {
+                  "local": "inIs1"
+                },
+                "right": {
+                  "local": "twoIn2"
+                }
+              },
+              {
+                "name": "rawIn",
+                "op": "add",
+                "left": {
+                  "local": "rawIn12"
+                },
+                "right": {
+                  "local": "threeIn3"
+                }
+              },
+              {
+                "name": "inWithPool",
+                "op": "add",
+                "left": {
+                  "local": "rawIn"
+                },
+                "right": {
+                  "local": "guardPool"
+                }
+              },
+              {
+                "name": "indexIn",
+                "op": "add",
+                "left": {
+                  "local": "inWithPool"
+                },
+                "right": {
+                  "local": "guardIn"
+                }
+              },
+              {
+                "name": "outIs0",
+                "op": "eq",
+                "left": {
+                  "input": "metaCoin0"
+                },
+                "right": {
+                  "input": "tokenOut"
+                }
+              },
+              {
+                "name": "outIs1",
+                "op": "eq",
+                "left": {
+                  "input": "dai"
+                },
+                "right": {
+                  "input": "tokenOut"
+                }
+              },
+              {
+                "name": "outIs2",
+                "op": "eq",
+                "left": {
+                  "input": "usdc"
+                },
+                "right": {
+                  "input": "tokenOut"
+                }
+              },
+              {
+                "name": "outIs3",
+                "op": "eq",
+                "left": {
+                  "input": "usdt"
+                },
+                "right": {
+                  "input": "tokenOut"
+                }
+              },
+              {
+                "name": "outSum01",
+                "op": "add",
+                "left": {
+                  "local": "outIs0"
+                },
+                "right": {
+                  "local": "outIs1"
+                }
+              },
+              {
+                "name": "outSum012",
+                "op": "add",
+                "left": {
+                  "local": "outSum01"
+                },
+                "right": {
+                  "local": "outIs2"
+                }
+              },
+              {
+                "name": "outMatched",
+                "op": "add",
+                "left": {
+                  "local": "outSum012"
+                },
+                "right": {
+                  "local": "outIs3"
+                }
+              },
+              {
+                "name": "guardOut",
+                "op": "sub",
+                "left": {
+                  "local": "outMatched"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "twoOut2",
+                "op": "mul",
+                "left": {
+                  "constant": "2"
+                },
+                "right": {
+                  "local": "outIs2"
+                }
+              },
+              {
+                "name": "threeOut3",
+                "op": "mul",
+                "left": {
+                  "constant": "3"
+                },
+                "right": {
+                  "local": "outIs3"
+                }
+              },
+              {
+                "name": "rawOut12",
+                "op": "add",
+                "left": {
+                  "local": "outIs1"
+                },
+                "right": {
+                  "local": "twoOut2"
+                }
+              },
+              {
+                "name": "rawOut",
+                "op": "add",
+                "left": {
+                  "local": "rawOut12"
+                },
+                "right": {
+                  "local": "threeOut3"
+                }
+              },
+              {
+                "name": "sameIdx",
+                "op": "eq",
+                "left": {
+                  "local": "indexIn"
+                },
+                "right": {
+                  "local": "rawOut"
+                }
+              },
+              {
+                "name": "notSame",
+                "op": "sub",
+                "left": {
+                  "constant": "1"
+                },
+                "right": {
+                  "local": "sameIdx"
+                }
+              },
+              {
+                "name": "guardDistinct",
+                "op": "sub",
+                "left": {
+                  "local": "notSame"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "outWithGuard",
+                "op": "add",
+                "left": {
+                  "local": "rawOut"
+                },
+                "right": {
+                  "local": "guardOut"
+                }
+              },
+              {
+                "name": "indexOut",
+                "op": "add",
+                "left": {
+                  "local": "outWithGuard"
+                },
+                "right": {
+                  "local": "guardDistinct"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "refreshPolicy": "on-touch",
+      "sourceRefreshPolicy": "on-touch",
+      "projection": {
+        "descriptor": {
+          "pool": "$target",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenOut"
+            ]
+          }
+        }
+      }
     }
   ]
 }

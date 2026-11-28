@@ -1,0 +1,136 @@
+{
+  "format": "selector-program/v1",
+  "id": "curve-exchange-underlying",
+  "callerOnlyError": "4-arg curve exchange_underlying pays executor only",
+  "steps": [
+    {
+      "id": "coin0",
+      "static": true,
+      "call": {
+        "target": "$target",
+        "signature": "function underlying_coins(uint256) view returns (address)",
+        "args": [
+          0
+        ],
+        "save": {
+          "coin0": 0
+        }
+      }
+    },
+    {
+      "id": "coin1",
+      "static": true,
+      "call": {
+        "target": "$target",
+        "signature": "function underlying_coins(uint256) view returns (address)",
+        "args": [
+          1
+        ],
+        "save": {
+          "coin1": 0
+        }
+      }
+    },
+    {
+      "id": "indices",
+      "math": {
+        "model": "pairIndices",
+        "inputs": {
+          "coin1": {
+            "runtime": "coin1"
+          },
+          "tokenIn": {
+            "op": "uint",
+            "args": [
+              "$route.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "uint",
+            "args": [
+              "$route.tokenOut"
+            ]
+          }
+        },
+        "outputs": {
+          "indexIn": "indexIn",
+          "indexOut": "indexOut"
+        }
+      }
+    },
+    {
+      "id": "exchangeUnderlying",
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "requireBool": true,
+        "verifyAllowance": true
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function exchange_underlying(int128, int128, uint256, uint256)",
+        "args": [
+          {
+            "runtime": "indexIn"
+          },
+          {
+            "runtime": "indexOut"
+          },
+          {
+            "runtime": "amountIn"
+          },
+          "$minAmountOut"
+        ]
+      }
+    }
+  ],
+  "creditAccount": "$recipient",
+  "unchangedNative": true,
+  "runtimeMath": {
+    "version": 1,
+    "entries": {
+      "pairIndices": {
+        "model": "curve:pair-indices",
+        "version": 1
+      }
+    },
+    "models": [
+      {
+        "id": "curve:pair-indices",
+        "version": 1,
+        "inputs": [
+          "coin1",
+          "tokenIn",
+          "tokenOut"
+        ],
+        "outputs": [
+          "indexIn",
+          "indexOut"
+        ],
+        "operations": [
+          {
+            "name": "indexIn",
+            "op": "eq",
+            "left": {
+              "input": "coin1"
+            },
+            "right": {
+              "input": "tokenIn"
+            }
+          },
+          {
+            "name": "indexOut",
+            "op": "eq",
+            "left": {
+              "input": "coin1"
+            },
+            "right": {
+              "input": "tokenOut"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -36,7 +36,7 @@ function scalar(type: ParamType, checkedIntegers: boolean): boolean {
   // Width metadata is available only to a consumer that emits runtime checks.
   // Unchecked consumers (including callback layout probes) keep the old surface.
   return type.type === "uint256" || type.type === "int256" || type.type === "bytes32" ||
-    checkedIntegers && /^(?:u?int)[0-9]+$/.test(type.type);
+    checkedIntegers && (/^(?:u?int)[0-9]+$/.test(type.type) || type.type === "bool");
 }
 
 /** ABI layout is derived from the ABI encoder's canonical head/tail offsets.
@@ -87,7 +87,7 @@ export function encodeDeclarativeCall(
   function walk(type: ParamType, value: any, at: number): void {
     if (reference(value)) {
       if (at < 4 || at + 32 > bytes.length) throw new Error("declared ABI patch bounds");
-      const bits = /^(?:u?int)[0-9]+$/.test(type.type) ? Number(type.type.match(/[0-9]+$/)![0]) : 256;
+      const bits = type.type === "bool" ? 1 : /^(?:u?int)[0-9]+$/.test(type.type) ? Number(type.type.match(/[0-9]+$/)![0]) : 256;
       patches.push({ offset: at, reference: value.runtime, ...(type.type.startsWith("int") ? { signed: true as const } : {}),
         ...(bits < 256 ? { bits } : {}) }); return;
     }

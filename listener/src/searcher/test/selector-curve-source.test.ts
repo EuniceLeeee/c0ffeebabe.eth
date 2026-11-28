@@ -3,10 +3,10 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { Interface, toBeHex } from "ethers";
-import { compileSelectorExecutionSource } from "../build-selector-execution-source.js";
+import { compileSelectorExecutionSource, readSelectorProgramSourcesSync } from "../build-selector-execution-source.js";
 import { readSelectorDiscoveryRuleHash } from "../venues/selector-discovery-rule-hash.js";
 import { normalizeSelectorNativeExecutionDefinition as normalize } from "../venues/selector-native-definition.js";
-import { selectSingleExecution } from "../venues/selector-program-role.js";
+import { selectExecutionPrograms, selectSingleExecution } from "../venues/selector-program-role.js";
 import { compileSqlExecutionParamPlan } from "../venues/selector-native-execution-param-plan.js";
 import { compileSqlTrialLegs } from "../venues/selector-native-sql-trial.js";
 import { readSelectorSourceIdentity, issueDirectSelectorSourceIdentity, assertSelectorSourceIdentity } from "../venues/selector-source-identity.js";
@@ -34,13 +34,18 @@ for (const spec of BATCH2) {
     const dirUrl = new URL(`../venues/selector-native/selector-${spec.tag}-family/`, import.meta.url);
     const execSrc = JSON.parse(readFileSync(new URL("execution.source.json", dirUrl), "utf8"));
     const idSrc = JSON.parse(readFileSync(new URL("identity.source.json", dirUrl), "utf8"));
+    const programSources = readSelectorProgramSourcesSync(dirUrl);
     const generated = JSON.parse(readFileSync(new URL(`selector-${spec.tag}.json`, dirUrl), "utf8"));
     const ruleHash = await readSelectorDiscoveryRuleHash(dirUrl, new URL("../../../../scripts/", import.meta.url));
-    const compiled = compileSelectorExecutionSource(execSrc, ruleHash, idSrc);
+    const compiled = compileSelectorExecutionSource(execSrc, ruleHash, idSrc, programSources);
     assert.deepEqual(generated, compiled);
 
     const def = normalize(compiled);
-    const single = selectSingleExecution(def);
+    const execEntries = selectExecutionPrograms(def);
+    const single = execEntries.length > 1
+      ? execEntries.find(e => Object.hasOwn(e.program.runtimeMath?.entries ?? {}, "pairIndices"))!
+      : selectSingleExecution(def);
+    assert(single);
     assert.equal(def.programs.filter(p => p.type === "independentIdentity").length, spec.tri ? 6 : 2);
 
     const abi = new Interface([
@@ -76,7 +81,12 @@ for (const spec of BATCH2) {
 
         const direct = issueDirectSelectorSourceIdentity({ definition: def, edge, source });
         assert.equal(direct.matches.length, 1, direct.issues.join("; "));
-        assertSelectorSourceIdentity(direct.matches[0]!, { definition: def, edge, source, programKey: single.programKey });
+        assertSelectorSourceIdentity(direct.matches[0]!, {
+          definition: def,
+          edge,
+          source,
+          ...(execEntries.length === 1 ? { programKey: single.programKey } : {}),
+        });
 
         const rpcId = await readSelectorSourceIdentity({
           definition: def,
@@ -121,6 +131,7 @@ for (const spec of BATCH2) {
           definition: def,
           executor,
           transactionOrigin: origin,
+          ...(execEntries.length === 1 ? {} : { programKey: single.programKey }),
           edge: {
             ...edge,
             executionParamEvidence: {

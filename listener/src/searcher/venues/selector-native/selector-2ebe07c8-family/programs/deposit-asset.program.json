@@ -1,0 +1,35 @@
+{
+  "format": "selector-program/v1",
+  "id": "deposit-asset",
+  "route": {
+    "id": "deposit-asset",
+    "protocolAction": "wrap"
+  },
+  "callerOnlyError": "eigenpie deposit mints to executor only",
+  "steps": [
+    {
+      "id": "deposit",
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "requireBool": true,
+        "verifyAllowance": true
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function depositAsset(address, uint256, uint256, address)",
+        "args": [
+          "$route.tokenIn",
+          {
+            "runtime": "amountIn"
+          },
+          "$minAmountOut",
+          "0x0000000000000000000000000000000000000000"
+        ]
+      }
+    }
+  ],
+  "creditAccount": "$recipient",
+  "unchangedNative": true
+}

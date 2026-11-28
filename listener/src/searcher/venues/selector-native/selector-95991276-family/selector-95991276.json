@@ -214,22 +214,6 @@
           "sqlEdge"
         ]
       },
-      "projection": {
-        "descriptor": {
-          "tokenIn": {
-            "op": "address",
-            "args": [
-              "$sqlEdge.tokenIn"
-            ]
-          },
-          "tokenOut": {
-            "op": "address",
-            "args": [
-              "$sqlEdge.tokenOut"
-            ]
-          }
-        }
-      },
       "routes": {
         "directions": [
           {
@@ -313,7 +297,23 @@
         ]
       },
       "refreshPolicy": "on-touch",
-      "sourceRefreshPolicy": "on-touch"
+      "sourceRefreshPolicy": "on-touch",
+      "projection": {
+        "descriptor": {
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenOut"
+            ]
+          }
+        }
+      }
     }
   ]
 }

@@ -393,13 +393,6 @@
     },
     {
       "type": "execution",
-      "projection": {
-        "descriptor": {
-          "pool": "$target",
-          "token0": "$binding.token0",
-          "token1": "$binding.token1"
-        }
-      },
       "routes": {
         "target": {
           "op": "get",
@@ -1059,7 +1052,14 @@
           }
         }
       },
-      "refreshPolicy": "on-touch"
+      "refreshPolicy": "on-touch",
+      "projection": {
+        "descriptor": {
+          "pool": "$target",
+          "token0": "$binding.token0",
+          "token1": "$binding.token1"
+        }
+      }
     }
   ]
 }

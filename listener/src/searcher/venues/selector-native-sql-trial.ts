@@ -1,4 +1,5 @@
-import {selectorExecutionPrograms,selectorProgramProjection,selectSingleExecution} from "./selector-program-role.js";
+import {selectorExecutionPrograms,selectorProgramProjection,selectExecutionPrograms} from "./selector-program-role.js";
+import { defaultProgramBindingStore, sqlEdgeBindingKey, type SelectorProgramBindingStore } from "./selector-program-bindings.js";
 import {getAddress, ZeroAddress} from 'ethers';
 import type {RuntimeAmountLeg} from '../../adapters/runtime-amount-program.js';
 import {assertExecutionRounding,MAX_EXECUTION_ROUNDING_RAW_UNITS} from '../../shared/executor/amount-rounding.js';
@@ -18,7 +19,8 @@ type Data=Record<string,any>;
 type Edge=SqlLiveEdgeCoordinates & {readonly executionParamEvidence?:unknown};
 type Input={readonly definition:SelectorNativeExecutionDefinition;readonly edge:Edge;readonly source:CanonicalSource;
   readonly executor:string;readonly transactionOrigin:string;readonly executionRoundingRawUnits?:bigint;
-  readonly sourceIdentity?:SelectorSourceIdentity};
+  readonly sourceIdentity?:SelectorSourceIdentity;readonly programKey?:string;
+  readonly bindingStore?:SelectorProgramBindingStore;readonly ignoreBindingCache?:boolean};
 export type SqlQuoteTrialLeg=Readonly<{kind:'sql-quote-trial';programKey:string;leg:RuntimeAmountLeg;
   tokenIn:string;tokenOut:string;poolNamespace:string|null;direction:string;taxonomy:Readonly<AllowedTaxonomy>}>;
 export type SqlQuoteTrialResult={legs:readonly SqlQuoteTrialLeg[];issues:readonly string[];complete:boolean};
@@ -192,19 +194,34 @@ export function compileSqlTrialLegs(input:Input):SqlQuoteTrialResult{
       edge.tokenInId==null&&edge.tokenOutId==null&&!d.unsupportedReason,'unsupported SQL trial coordinates');
     const isSourceOwned=Boolean(d.directState)||d.programs.some(p=>p.type!==undefined);
     if(isSourceOwned){
-      const single=selectSingleExecution(d);
+      const all=selectExecutionPrograms(d);
+      const cachedKey=!input.programKey&&!input.ignoreBindingCache&&all.length>1
+        ?(input.bindingStore??defaultProgramBindingStore).getValidProgramKey(d,sqlEdgeBindingKey(edge))
+        :undefined;
+      const filterKey=input.programKey??cachedKey;
+      const selected=filterKey!==undefined?all.filter(e=>e.programKey===filterKey):all;
+      if(filterKey!==undefined&&selected.length===0){
+        return {legs:[],issues:[`unknown source execution program: ${filterKey}`],complete:false};
+      }
       if(input.sourceIdentity!==undefined){
-        assertSelectorSourceIdentity(input.sourceIdentity,{definition:d,edge,source:input.source,programKey:single.programKey});
-        try{legs.push(build(input,single.program,undefined,input.sourceIdentity.binding));}
-        catch(e){complete=false;issues.push(single.programKey+': '+(e instanceof Error?e.message:'unavailable'));}
+        for(const {program,programKey} of selected){
+          assertSelectorSourceIdentity(input.sourceIdentity,{definition:d,edge,source:input.source,programKey});
+          try{legs.push(build(input,program,undefined,input.sourceIdentity.binding));}
+          catch(e){complete=false;issues.push(programKey+': '+(e instanceof Error?e.message:'unavailable'));}
+        }
       }else if(edge.executionParamEvidence===undefined&&!d.programs.some(p=>p.type==='independentIdentity')){
-        try{legs.push(build(input,single.program,undefined,{}));}
-        catch(e){complete=false;issues.push(single.programKey+': '+(e instanceof Error?e.message:'unavailable'));}
+        for(const {program,programKey} of selected){
+          try{legs.push(build(input,program,undefined,{}));}
+          catch(e){complete=false;issues.push(programKey+': '+(e instanceof Error?e.message:'unavailable'));}
+        }
       }else{
         const h=validateSqlExecutionParamHints({definition:d,edge,evidence:edge.executionParamEvidence});need(h,'no uniform SQL parameter evidence');
-        const hr=h.recipes[0]!;
-        if(!contradictedCommittedRoute(single.program,hr.verifiedTuple)){
-          try{legs.push(build(input,single.program,hr));}catch(e){complete=false;issues.push(hr.programKey+': '+(e instanceof Error?e.message:'unavailable'));}
+        for(const {program,programKey} of selected){
+          const hr=h.recipes.find(r=>r.programKey===programKey);
+          if(!hr)continue;
+          if(!contradictedCommittedRoute(program,hr.verifiedTuple)){
+            try{legs.push(build(input,program,hr));}catch(e){complete=false;issues.push(hr.programKey+': '+(e instanceof Error?e.message:'unavailable'));}
+          }
         }
       }
       return {legs,issues,complete};

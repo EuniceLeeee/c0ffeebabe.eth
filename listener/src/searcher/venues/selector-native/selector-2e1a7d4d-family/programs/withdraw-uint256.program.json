@@ -1,0 +1,23 @@
+{
+  "format": "selector-program/v1",
+  "id": "withdraw-uint256",
+  "allowNativeToken": true,
+  "route": {
+    "protocolAction": "redeem"
+  },
+  "callerOnlyError": "withdraw(uint256) pays caller only",
+  "steps": [
+    {
+      "id": "withdraw",
+      "call": {
+        "target": "$target",
+        "signature": "function withdraw(uint256)",
+        "args": [
+          {
+            "runtime": "amountIn"
+          }
+        ]
+      }
+    }
+  ]
+}

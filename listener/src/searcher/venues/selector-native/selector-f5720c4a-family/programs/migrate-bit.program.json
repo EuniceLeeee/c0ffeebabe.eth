@@ -1,0 +1,30 @@
+{
+  "format": "selector-program/v1",
+  "id": "migrate-bit",
+  "route": {
+    "id": "migrate-bit"
+  },
+  "callerOnlyError": "migrateBIT pays caller only",
+  "steps": [
+    {
+      "id": "migrate",
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "requireBool": true,
+        "verifyAllowance": true
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function migrateBIT(uint256)",
+        "args": [
+          {
+            "runtime": "amountIn"
+          }
+        ]
+      }
+    }
+  ],
+  "unchangedNative": true
+}

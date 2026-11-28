@@ -599,39 +599,10 @@
             "taxonomy": {
               "slotKind": "swap"
             },
-            "executionAssets": {
-              "input": {
-                "op": "if",
-                "args": [
-                  {
-                    "op": "sameAddress",
-                    "args": [
-                      "$descriptor.rawIn",
-                      "0x0000000000000000000000000000000000000000"
-                    ]
-                  },
-                  "native",
-                  "erc20"
-                ]
-              },
-              "output": {
-                "op": "if",
-                "args": [
-                  {
-                    "op": "sameAddress",
-                    "args": [
-                      "$descriptor.rawOut",
-                      "0x0000000000000000000000000000000000000000"
-                    ]
-                  },
-                  "native",
-                  "erc20"
-                ]
-              }
-            },
             "fields": {
               "pool": "$descriptor.pool",
-              "swap0To1": "$descriptor.swap0To1"
+              "sentinelIn": "$descriptor.sentinelIn",
+              "sentinelOut": "$descriptor.sentinelOut"
             }
           }
         ],
@@ -669,50 +640,65 @@
             "save": {
               "constToken0": 9,
               "constToken1": 10
-            },
-            "checks": [
-              {
-                "left": {
-                  "runtime": "constToken0"
-                },
-                "operator": "eq",
-                "right": {
-                  "op": "uint",
-                  "args": [
-                    "$descriptor.expectedToken0"
-                  ]
-                }
-              },
-              {
-                "left": {
-                  "runtime": "constToken1"
-                },
-                "operator": "eq",
-                "right": {
-                  "op": "uint",
-                  "args": [
-                    "$descriptor.expectedToken1"
-                  ]
-                }
-              }
-            ]
+            }
           }
         ],
         "steps": [
           {
+            "id": "resolveDirection",
+            "math": {
+              "model": "fluidDir",
+              "inputs": {
+                "t0": {
+                  "runtime": "constToken0"
+                },
+                "t1": {
+                  "runtime": "constToken1"
+                },
+                "wantIn": {
+                  "op": "uint",
+                  "args": [
+                    "$route.sentinelIn"
+                  ]
+                },
+                "wantOut": {
+                  "op": "uint",
+                  "args": [
+                    "$route.sentinelOut"
+                  ]
+                }
+              },
+              "outputs": {
+                "swap0To1": "swap0To1",
+                "matched": "pairMatched"
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "pairMatched"
+                  },
+                  "operator": "eq",
+                  "right": 1
+                }
+              ]
+            }
+          },
+          {
             "id": "swapNative",
             "when": {
-              "op": "eq",
+              "op": "sameAddress",
               "args": [
-                "$route.executionAssets.input",
-                "native"
+                "$route.tokenIn",
+                "0x0000000000000000000000000000000000000000"
               ]
             },
             "call": {
               "target": "$target",
               "signature": "function swapIn(bool, uint256, uint256, address) payable returns (uint256)",
               "args": [
-                "$route.swap0To1",
+                {
+                  "runtime": "swap0To1"
+                },
                 {
                   "runtime": "amountIn"
                 },
@@ -730,10 +716,15 @@
           {
             "id": "swapErc20",
             "when": {
-              "op": "ne",
+              "op": "not",
               "args": [
-                "$route.executionAssets.input",
-                "native"
+                {
+                  "op": "sameAddress",
+                  "args": [
+                    "$route.tokenIn",
+                    "0x0000000000000000000000000000000000000000"
+                  ]
+                }
               ]
             },
             "approval": {
@@ -746,7 +737,9 @@
               "target": "$target",
               "signature": "function swapIn(bool, uint256, uint256, address) payable returns (uint256)",
               "args": [
-                "$route.swap0To1",
+                {
+                  "runtime": "swap0To1"
+                },
                 {
                   "runtime": "amountIn"
                 },
@@ -762,44 +755,22 @@
         "effects": [
           {
             "kind": "debit",
-            "asset": "native",
-            "account": "$executor",
-            "equals": {
-              "runtime": "amountIn"
-            },
-            "when": {
-              "op": "eq",
-              "args": [
-                "$route.executionAssets.input",
-                "native"
-              ]
-            }
-          },
-          {
-            "kind": "debit",
             "token": "$route.tokenIn",
             "account": "$executor",
             "equals": {
               "runtime": "amountIn"
-            },
-            "when": {
-              "op": "ne",
-              "args": [
-                "$route.executionAssets.input",
-                "native"
-              ]
             }
           },
           {
             "kind": "credit",
-            "asset": "native",
+            "token": "$route.tokenOut",
             "account": "$recipient",
             "minimum": "$minAmountOut",
             "when": {
-              "op": "eq",
+              "op": "sameAddress",
               "args": [
-                "$route.executionAssets.output",
-                "native"
+                "$route.tokenOut",
+                "0x0000000000000000000000000000000000000000"
               ]
             }
           },
@@ -812,12 +783,114 @@
             },
             "minimum": "$minAmountOut",
             "when": {
-              "op": "ne",
+              "op": "not",
               "args": [
-                "$route.executionAssets.output",
-                "native"
+                {
+                  "op": "sameAddress",
+                  "args": [
+                    "$route.tokenOut",
+                    "0x0000000000000000000000000000000000000000"
+                  ]
+                }
               ]
             }
+          }
+        ]
+      },
+      "runtimeMath": {
+        "version": 1,
+        "entries": {
+          "fluidDir": {
+            "model": "fluid:pair-direction",
+            "version": 1
+          }
+        },
+        "models": [
+          {
+            "id": "fluid:pair-direction",
+            "version": 1,
+            "inputs": [
+              "t0",
+              "t1",
+              "wantIn",
+              "wantOut"
+            ],
+            "outputs": [
+              "swap0To1",
+              "matched"
+            ],
+            "operations": [
+              {
+                "name": "in0",
+                "op": "eq",
+                "left": {
+                  "input": "t0"
+                },
+                "right": {
+                  "input": "wantIn"
+                }
+              },
+              {
+                "name": "out1",
+                "op": "eq",
+                "left": {
+                  "input": "t1"
+                },
+                "right": {
+                  "input": "wantOut"
+                }
+              },
+              {
+                "name": "swap0To1",
+                "op": "mul",
+                "left": {
+                  "local": "in0"
+                },
+                "right": {
+                  "local": "out1"
+                }
+              },
+              {
+                "name": "in1",
+                "op": "eq",
+                "left": {
+                  "input": "t1"
+                },
+                "right": {
+                  "input": "wantIn"
+                }
+              },
+              {
+                "name": "out0",
+                "op": "eq",
+                "left": {
+                  "input": "t0"
+                },
+                "right": {
+                  "input": "wantOut"
+                }
+              },
+              {
+                "name": "swap1To0",
+                "op": "mul",
+                "left": {
+                  "local": "in1"
+                },
+                "right": {
+                  "local": "out0"
+                }
+              },
+              {
+                "name": "matched",
+                "op": "add",
+                "left": {
+                  "local": "swap0To1"
+                },
+                "right": {
+                  "local": "swap1To0"
+                }
+              }
+            ]
           }
         ]
       },
@@ -825,325 +898,21 @@
       "sourceRefreshPolicy": "on-touch",
       "projection": {
         "descriptor": {
+          "allowNativeToken": true,
           "pool": "$target",
-          "rawIn": {
-            "op": "lower",
-            "args": [
-              {
-                "op": "address",
-                "args": [
-                  "$sqlEdge.tokenIn"
-                ]
-              }
-            ]
-          },
-          "rawOut": {
-            "op": "lower",
-            "args": [
-              {
-                "op": "address",
-                "args": [
-                  "$sqlEdge.tokenOut"
-                ]
-              }
-            ]
-          },
-          "swap0To1": {
-            "op": "lt",
-            "args": [
-              {
-                "op": "uint",
-                "args": [
-                  {
-                    "op": "if",
-                    "args": [
-                      {
-                        "op": "sameAddress",
-                        "args": [
-                          "$sqlEdge.tokenIn",
-                          "0x0000000000000000000000000000000000000000"
-                        ]
-                      },
-                      "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
-                      {
-                        "op": "lower",
-                        "args": [
-                          {
-                            "op": "address",
-                            "args": [
-                              "$sqlEdge.tokenIn"
-                            ]
-                          }
-                        ]
-                      }
-                    ]
-                  }
-                ]
-              },
-              {
-                "op": "uint",
-                "args": [
-                  {
-                    "op": "if",
-                    "args": [
-                      {
-                        "op": "sameAddress",
-                        "args": [
-                          "$sqlEdge.tokenOut",
-                          "0x0000000000000000000000000000000000000000"
-                        ]
-                      },
-                      "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
-                      {
-                        "op": "lower",
-                        "args": [
-                          {
-                            "op": "address",
-                            "args": [
-                              "$sqlEdge.tokenOut"
-                            ]
-                          }
-                        ]
-                      }
-                    ]
-                  }
-                ]
-              }
-            ]
-          },
-          "expectedToken0": {
-            "op": "if",
-            "args": [
-              {
-                "op": "lt",
-                "args": [
-                  {
-                    "op": "uint",
-                    "args": [
-                      {
-                        "op": "if",
-                        "args": [
-                          {
-                            "op": "sameAddress",
-                            "args": [
-                              "$sqlEdge.tokenIn",
-                              "0x0000000000000000000000000000000000000000"
-                            ]
-                          },
-                          "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
-                          {
-                            "op": "lower",
-                            "args": [
-                              {
-                                "op": "address",
-                                "args": [
-                                  "$sqlEdge.tokenIn"
-                                ]
-                              }
-                            ]
-                          }
-                        ]
-                      }
-                    ]
-                  },
-                  {
-                    "op": "uint",
-                    "args": [
-                      {
-                        "op": "if",
-                        "args": [
-                          {
-                            "op": "sameAddress",
-                            "args": [
-                              "$sqlEdge.tokenOut",
-                              "0x0000000000000000000000000000000000000000"
-                            ]
-                          },
-                          "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
-                          {
-                            "op": "lower",
-                            "args": [
-                              {
-                                "op": "address",
-                                "args": [
-                                  "$sqlEdge.tokenOut"
-                                ]
-                              }
-                            ]
-                          }
-                        ]
-                      }
-                    ]
-                  }
-                ]
-              },
-              {
-                "op": "if",
-                "args": [
-                  {
-                    "op": "sameAddress",
-                    "args": [
-                      "$sqlEdge.tokenIn",
-                      "0x0000000000000000000000000000000000000000"
-                    ]
-                  },
-                  "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
-                  {
-                    "op": "lower",
-                    "args": [
-                      {
-                        "op": "address",
-                        "args": [
-                          "$sqlEdge.tokenIn"
-                        ]
-                      }
-                    ]
-                  }
-                ]
-              },
-              {
-                "op": "if",
-                "args": [
-                  {
-                    "op": "sameAddress",
-                    "args": [
-                      "$sqlEdge.tokenOut",
-                      "0x0000000000000000000000000000000000000000"
-                    ]
-                  },
-                  "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
-                  {
-                    "op": "lower",
-                    "args": [
-                      {
-                        "op": "address",
-                        "args": [
-                          "$sqlEdge.tokenOut"
-                        ]
-                      }
-                    ]
-                  }
-                ]
-              }
-            ]
-          },
-          "expectedToken1": {
-            "op": "if",
-            "args": [
-              {
-                "op": "lt",
-                "args": [
-                  {
-                    "op": "uint",
-                    "args": [
-                      {
-                        "op": "if",
-                        "args": [
-                          {
-                            "op": "sameAddress",
-                            "args": [
-                              "$sqlEdge.tokenIn",
-                              "0x0000000000000000000000000000000000000000"
-                            ]
-                          },
-                          "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
-                          {
-                            "op": "lower",
-                            "args": [
-                              {
-                                "op": "address",
-                                "args": [
-                                  "$sqlEdge.tokenIn"
-                                ]
-                              }
-                            ]
-                          }
-                        ]
-                      }
-                    ]
-                  },
-                  {
-                    "op": "uint",
-                    "args": [
-                      {
-                        "op": "if",
-                        "args": [
-                          {
-                            "op": "sameAddress",
-                            "args": [
-                              "$sqlEdge.tokenOut",
-                              "0x0000000000000000000000000000000000000000"
-                            ]
-                          },
-                          "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
-                          {
-                            "op": "lower",
-                            "args": [
-                              {
-                                "op": "address",
-                                "args": [
-                                  "$sqlEdge.tokenOut"
-                                ]
-                              }
-                            ]
-                          }
-                        ]
-                      }
-                    ]
-                  }
-                ]
-              },
-              {
-                "op": "if",
-                "args": [
-                  {
-                    "op": "sameAddress",
-                    "args": [
-                      "$sqlEdge.tokenOut",
-                      "0x0000000000000000000000000000000000000000"
-                    ]
-                  },
-                  "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
-                  {
-                    "op": "lower",
-                    "args": [
-                      {
-                        "op": "address",
-                        "args": [
-                          "$sqlEdge.tokenOut"
-                        ]
-                      }
-                    ]
-                  }
-                ]
-              },
-              {
-                "op": "if",
-                "args": [
-                  {
-                    "op": "sameAddress",
-                    "args": [
-                      "$sqlEdge.tokenIn",
-                      "0x0000000000000000000000000000000000000000"
-                    ]
-                  },
-                  "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
-                  {
-                    "op": "lower",
-                    "args": [
-                      {
-                        "op": "address",
-                        "args": [
-                          "$sqlEdge.tokenIn"
-                        ]
-                      }
-                    ]
-                  }
-                ]
-              }
-            ]
-          },
           "tokenIn": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenOut"
+            ]
+          },
+          "sentinelIn": {
             "op": "if",
             "args": [
               {
@@ -1153,16 +922,21 @@
                   "0x0000000000000000000000000000000000000000"
                 ]
               },
-              "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+              "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
               {
-                "op": "address",
+                "op": "lower",
                 "args": [
-                  "$sqlEdge.tokenIn"
+                  {
+                    "op": "address",
+                    "args": [
+                      "$sqlEdge.tokenIn"
+                    ]
+                  }
                 ]
               }
             ]
           },
-          "tokenOut": {
+          "sentinelOut": {
             "op": "if",
             "args": [
               {
@@ -1172,11 +946,16 @@
                   "0x0000000000000000000000000000000000000000"
                 ]
               },
-              "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+              "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
               {
-                "op": "address",
+                "op": "lower",
                 "args": [
-                  "$sqlEdge.tokenOut"
+                  {
+                    "op": "address",
+                    "args": [
+                      "$sqlEdge.tokenOut"
+                    ]
+                  }
                 ]
               }
             ]

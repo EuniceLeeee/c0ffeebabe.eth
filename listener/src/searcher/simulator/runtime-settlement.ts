@@ -43,6 +43,8 @@ export function prepareRuntimeSettlement(input: SettlementInput):
     same(leg.tokenIn, leg.tokenOut) || i > 0 && !same(legs[i - 1]!.tokenOut, leg.tokenIn))) {
     throw new Error("runtime settlement continuity");
   }
+  if (same(legs[0]!.tokenIn, ethers.ZeroAddress)) return null;
+  if (same(legs.at(-2)!.tokenOut, ethers.ZeroAddress) && !same(recipient, executor)) return null;
   const flowHashAt = prepareRuntimeSettlementFlowHash(legs);
   const legsJson = JSON.stringify(legs);
   const quotes: RuntimeAmountLeg[] = [], fixedExecution: Array<Leg | null> = [];
@@ -75,34 +77,36 @@ export function prepareRuntimeSettlement(input: SettlementInput):
     }
     // Measure each real receipt, including credit at the final debt recipient.
     // Every leg is limited to its working input and cannot consume old inventory.
+    const readBalance = (p: RuntimeAmountProgram, asset: string, account: string, reg: number) =>
+      same(asset, ethers.ZeroAddress) ? p.nativeBalance(reg) : p.call(asset, balanceOf(account), { static: true }).load(reg, 0);
     const payment = new RuntimeAmountProgram();
     if (directDebt) {
       // A fixed transfer argument is not proof of the sender's actual debit for
       // arbitrary ERC20s. Retain the spending bound; downstream debt validation
       // replaces only the duplicate output-credit measurements.
-      payment.call(legs[0]!.tokenIn, balanceOf(executor), { static: true }).load(1, 0)
+      readBalance(payment, legs[0]!.tokenIn, executor, 1)
         .constant(2, amount).math("sub", 1, 1, 2)
-        .run(tagged(0, execution[0]!.program))
-        .call(legs[0]!.tokenIn, balanceOf(executor), { static: true }).load(2, 0)
+        .run(tagged(0, execution[0]!.program));
+      readBalance(payment, legs[0]!.tokenIn, executor, 2)
         .equal(2, 1);
     }
     else {
     for (let i = 0; i < execution.length; i++) {
       const leg = execution[i]!, receiver = i === execution.length - 1 ? recipient : executor;
-      payment.call(leg.tokenIn, balanceOf(executor), { static: true }).load(1, 0)
-        .constant(7, 0n).math("add", 7, 0, 7)
-        .call(leg.tokenOut, balanceOf(receiver), { static: true }).load(2, 0)
-        .run(tagged(i, leg.program), 0, 3)
-        .call(leg.tokenIn, balanceOf(executor), { static: true }).load(4, 0)
-        .math("sub", 4, 1, 4).constant(5, 1n).math("sub", 6, 4, 5).equal(4, 7)
-        .call(leg.tokenOut, balanceOf(receiver), { static: true }).load(4, 0)
+      readBalance(payment, leg.tokenIn, executor, 1)
+        .constant(7, 0n).math("add", 7, 0, 7);
+      readBalance(payment, leg.tokenOut, receiver, 2)
+        .run(tagged(i, leg.program), 0, 3);
+      readBalance(payment, leg.tokenIn, executor, 4)
+        .math("sub", 4, 1, 4).constant(5, 1n).math("sub", 6, 4, 5).equal(4, 7);
+      readBalance(payment, leg.tokenOut, receiver, 4)
         .math("sub", 0, 4, 2).constant(5, 1n).math("sub", 6, 0, 5);
     }
     }
     const deferred = input.build(legs.length - 1, { kind: "deferred-input",
       paymentAmount: amount, paymentProgram: ethers.hexlify(payment.bytes()), ...(directDebt ? { paymentInput: "debt" as const } : {}) });
     if (!deferred) return null;
-    const assets = [...new Set(legs.map(leg => leg.tokenIn.toLowerCase()))];
+    const assets = [...new Set(legs.map(leg => leg.tokenIn.toLowerCase()).filter(asset => !same(asset, ethers.ZeroAddress)))];
     const p = new RuntimeAmountProgram();
     assets.forEach((asset, i) => p.call(asset, balanceOf(executor), { static: true }).load(i + 1, 0));
     p.nativeBalance(7).constant(8, 0n).math("add", 8, 0, 8);
@@ -114,7 +118,9 @@ export function prepareRuntimeSettlement(input: SettlementInput):
       else if (last.inputMode === "maximum" && same(asset, last.tokenIn)) p.math("sub", 10, 10, i + 1);
       else p.equal(10, i + 1);
     });
-    p.nativeBalance(10).equal(10, 7);
+    p.nativeBalance(10);
+    if (last.inputMode === "maximum" && same(last.tokenIn, ethers.ZeroAddress)) p.math("sub", 10, 10, 7);
+    else p.equal(10, 7);
     return { adapterId: "runtime-amount-flow", target: executor, tokenIn: legs[0]!.tokenIn, tokenOut: last.tokenOut,
       amount, children: [], params: { minimumReturn: amount + minimumProfit,
         legs: legsJson, settlementProgram: ethers.hexlify(p.bytes()) } };

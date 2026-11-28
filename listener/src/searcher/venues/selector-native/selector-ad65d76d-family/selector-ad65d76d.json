@@ -165,10 +165,6 @@
             "taxonomy": {
               "slotKind": "swap"
             },
-            "executionAssets": {
-              "input": "native",
-              "output": "erc20"
-            },
             "fields": {
               "pool": "$descriptor.pool"
             }
@@ -200,6 +196,18 @@
           "$route.tokenIn",
           "$route.tokenOut"
         ],
+        "contextChecks": [
+          {
+            "condition": {
+              "op": "sameAddress",
+              "args": [
+                "$route.tokenIn",
+                "0x0000000000000000000000000000000000000000"
+              ]
+            },
+            "error": "ethToTokenTransferInput requires native ETH tokenIn (0x0)"
+          }
+        ],
         "steps": [
           {
             "id": "buySwap",
@@ -223,7 +231,7 @@
         "effects": [
           {
             "kind": "debit",
-            "asset": "native",
+            "token": "$route.tokenIn",
             "account": "$executor",
             "equals": {
               "runtime": "amountIn"
@@ -244,8 +252,14 @@
       "sourceRefreshPolicy": "on-touch",
       "projection": {
         "descriptor": {
+          "allowNativeToken": true,
           "pool": "$target",
-          "tokenIn": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenIn"
+            ]
+          },
           "tokenOut": {
             "op": "address",
             "args": [

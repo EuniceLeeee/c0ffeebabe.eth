@@ -3,10 +3,10 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { Interface, MaxUint256, toBeHex } from "ethers";
-import { compileSelectorExecutionSource } from "../build-selector-execution-source.js";
+import { compileSelectorExecutionSource, readSelectorProgramSourcesSync } from "../build-selector-execution-source.js";
 import { readSelectorDiscoveryRuleHash } from "../venues/selector-discovery-rule-hash.js";
 import { normalizeSelectorNativeExecutionDefinition as normalize } from "../venues/selector-native-definition.js";
-import { selectSingleExecution } from "../venues/selector-program-role.js";
+import { selectExecutionPrograms, selectSingleExecution } from "../venues/selector-program-role.js";
 import { compileSqlExecutionParamPlan } from "../venues/selector-native-execution-param-plan.js";
 import { compileSqlTrialLegs } from "../venues/selector-native-sql-trial.js";
 import { readSelectorSourceIdentity, issueDirectSelectorSourceIdentity, assertSelectorSourceIdentity } from "../venues/selector-source-identity.js";
@@ -22,13 +22,20 @@ function loadCompiled(tag: string) {
     const dirUrl = new URL(`../venues/selector-native/selector-${tag}-family/`, import.meta.url);
     const execSrc = JSON.parse(readFileSync(new URL("execution.source.json", dirUrl), "utf8"));
     const idSrc = JSON.parse(readFileSync(new URL("identity.source.json", dirUrl), "utf8"));
+    const programSources = readSelectorProgramSourcesSync(dirUrl);
     const generated = JSON.parse(readFileSync(new URL(`selector-${tag}.json`, dirUrl), "utf8"));
     const ruleHash = await readSelectorDiscoveryRuleHash(dirUrl, new URL("../../../../scripts/", import.meta.url));
-    const compiled = compileSelectorExecutionSource(execSrc, ruleHash, idSrc);
+    const compiled = compileSelectorExecutionSource(execSrc, ruleHash, idSrc, programSources);
     assert.deepEqual(generated, compiled);
     const def = normalize(compiled);
-    const single = selectSingleExecution(def);
-    return { execSrc, idSrc, def, single };
+    const execEntries = selectExecutionPrograms(def);
+    const single = tag === "1a4d01d2"
+      ? execEntries.find(e => Object.hasOwn(e.program.runtimeMath?.entries ?? {}, "coinIndex"))!
+      : tag === "b72df5de"
+        ? execEntries.find(e => Object.hasOwn(e.program.runtimeMath?.entries ?? {}, "depositAmounts"))!
+        : selectSingleExecution(def);
+    assert(single);
+    return { execSrc, idSrc, def, single, execEntries };
   })();
 }
 
@@ -38,7 +45,7 @@ function buildTrialLeg(def: ReturnType<typeof normalize>, edge: {
   poolAddress: string;
   tokenIn: string;
   tokenOut: string;
-}) {
+}, programKey?: string) {
   const recipes = compileSqlExecutionParamPlan(def).recipes.map(({ index, requirements }) => ({
     index,
     observed: [],
@@ -49,6 +56,7 @@ function buildTrialLeg(def: ReturnType<typeof normalize>, edge: {
     definition: def,
     executor,
     transactionOrigin: origin,
+    ...(programKey ? { programKey } : {}),
     edge: {
       ...edge,
       executionParamEvidence: {
@@ -132,7 +140,7 @@ test("0x8201aa3f Balancer V1 swapExactAmountIn compiles, verifies getFinalTokens
 });
 
 test("0x1a4d01d2 Curve remove_liquidity_one_coin compiles, verifies LP->coins(0/1), and executes both coins cleanly", async () => {
-  const { execSrc, def, single } = await loadCompiled("1a4d01d2");
+  const { execSrc, def, single, execEntries } = await loadCompiled("1a4d01d2");
   assert.equal(def.programs.filter(p => p.type === "independentIdentity").length, 2);
 
   const abi = new Interface([
@@ -146,7 +154,12 @@ test("0x1a4d01d2 Curve remove_liquidity_one_coin compiles, verifies LP->coins(0/
     const edge = { chainId: 1 as const, selector: "0x1a4d01d2", poolAddress: pool, tokenIn: pool, tokenOut };
     const direct = issueDirectSelectorSourceIdentity({ definition: def, edge, source });
     assert.equal(direct.matches.length, 1);
-    assertSelectorSourceIdentity(direct.matches[0]!, { definition: def, edge, source, programKey: single.programKey });
+    assertSelectorSourceIdentity(direct.matches[0]!, {
+      definition: def,
+      edge,
+      source,
+      ...(execEntries.length === 1 ? { programKey: single.programKey } : {}),
+    });
 
     const rpcId = await readSelectorSourceIdentity({
       definition: def,
@@ -170,7 +183,7 @@ test("0x1a4d01d2 Curve remove_liquidity_one_coin compiles, verifies LP->coins(0/
     assert.equal(rpcId.matches.length, 1);
     assert.equal(rpcId.matches[0]!.direction, idx === 0 ? "redeem-coin0" : "redeem-coin1");
 
-    const leg = buildTrialLeg(def, edge);
+    const leg = buildTrialLeg(def, edge, single.programKey);
     const amountIn = 1000n, amountOut = 1012n;
     let lpBal = 4000n, coinBal = 0n, redeemed = 0;
     inspectRuntime(leg.leg.program, amountIn, {
@@ -194,7 +207,7 @@ test("0x1a4d01d2 Curve remove_liquidity_one_coin compiles, verifies LP->coins(0/
 });
 
 test("0xb72df5de Curve NG add_liquidity(uint256[],uint256) compiles, verifies coins(0/1)->LP, and executes both coins cleanly", async () => {
-  const { execSrc, def, single } = await loadCompiled("b72df5de");
+  const { execSrc, def, single, execEntries } = await loadCompiled("b72df5de");
   assert.equal(def.programs.filter(p => p.type === "independentIdentity").length, 2);
 
   const abi = new Interface([
@@ -210,7 +223,12 @@ test("0xb72df5de Curve NG add_liquidity(uint256[],uint256) compiles, verifies co
     const edge = { chainId: 1 as const, selector: "0xb72df5de", poolAddress: pool, tokenIn, tokenOut: pool };
     const direct = issueDirectSelectorSourceIdentity({ definition: def, edge, source });
     assert.equal(direct.matches.length, 1);
-    assertSelectorSourceIdentity(direct.matches[0]!, { definition: def, edge, source, programKey: single.programKey });
+    assertSelectorSourceIdentity(direct.matches[0]!, {
+      definition: def,
+      edge,
+      source,
+      ...(execEntries.length === 1 ? { programKey: single.programKey } : {}),
+    });
 
     const rpcId = await readSelectorSourceIdentity({
       definition: def,
@@ -234,7 +252,7 @@ test("0xb72df5de Curve NG add_liquidity(uint256[],uint256) compiles, verifies co
     assert.equal(rpcId.matches.length, 1);
     assert.equal(rpcId.matches[0]!.direction, idx === 0 ? "mint-from-coin0" : "mint-from-coin1");
 
-    const leg = buildTrialLeg(def, edge);
+    const leg = buildTrialLeg(def, edge, single.programKey);
     const amountIn = 1000n, lpOut = 998n;
     let coinBal = 4000n, lpBal = 0n, allowance = 0n, deposited = 0;
     inspectRuntime(leg.leg.program, amountIn, {

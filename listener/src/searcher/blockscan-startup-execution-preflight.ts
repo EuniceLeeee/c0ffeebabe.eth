@@ -14,6 +14,7 @@ import { edgeInstanceKey } from "./venues/route-instance-identity.js";
 import { StateCallAbortedError } from "../shared/state/state-backend.js";
 import { applyStartupTargetFilters } from "./blockscan-startup-filter.js";
 import type { CanonicalSource } from "./venues/adapter-request-program.js";
+import { adjudicateProgramTrials } from "./venues/selector-program-bindings.js";
 import { startupPriceRevert } from "./startup-prefix-failure.js";
 import type { StartupPrefixReceipt } from "./simulator/startup-prefix-program.js";
 
@@ -22,6 +23,7 @@ export type StartupExecutionPreflight = ReturnType<typeof createBlockScanStartup
  * StrictProductionRuntimeSession and must never reach Solver or submission. */
 export type StartupQuoteLegSession = Pick<StrictProductionRuntimeSession,
   "buildRuntimeAmountLeg"|"executionVariantIds"|"confirmExecutionVariant"> & {
+  ownsExecutionVariant?(edge:TokenEdge,variantId:string):boolean;
   hasUnresolvedVariants?(edge:TokenEdge):boolean;
 };
 export type StartupPrefixObservation = Readonly<Record<string, unknown>>;
@@ -167,27 +169,50 @@ export function createBlockScanStartupExecutionPreflight(input: {
       const rootAmount = reference.path[0]?.amountIn ?? work.amountIn;
       const targetIndex = selected.length - 1;
       const session = work.sessionFor(edge);
-      let usedVariant:string|undefined, uncompiled = false, uncertainRevert = false;
+      const variantIds = session.executionVariantIds?.(edge) ?? [undefined];
+      let usedVariant:string|undefined, uncompiled = false, uncertainRevert = false, ambiguousVariants = false;
       let result:Awaited<ReturnType<StartupNodeSimulation>>|undefined;
-      for (const variantId of session.executionVariantIds?.(edge) ?? [undefined]) {
+      const successes: Array<{ programKey: string; variantId: string | undefined; result: Awaited<ReturnType<StartupNodeSimulation>>; amountOut: bigint }> = [];
+      let prefixOrFundingFailure = false;
+      for (const variantId of variantIds) {
         open();
         const targetLeg = compile(edge,variantId);
         if (!targetLeg) {uncompiled = true;continue;}
-        result = await input.simulateStandalone({source,maxInputPathHops,control:work.control,
+        const runResult = await input.simulateStandalone({source,maxInputPathHops,control:work.control,
           callerAuthority:{executor:input.executor,transactionOrigin:input.transactionOrigin},
           amount:rootAmount,legs:[...prefix.map(leg=>leg!),targetLeg]});
         open();
-        assert(result.targetBlock === source.number + 1, "startup execution price virtual source mismatch");
+        assert(runResult.targetBlock === source.number + 1, "startup execution price virtual source mismatch");
+        result = runResult;
         usedVariant = variantId;
-        if(result.kind==="success" || (result.failure && result.failure.hop!==targetIndex)) break;
-        if(!result.failure) uncertainRevert = true;
+        if (runResult.kind === "success") {
+          const targetOut = runResult.receipts.at(-1)?.amountOut ?? 0n;
+          successes.push({ programKey: variantId ?? "default", variantId, result: runResult, amountOut: targetOut });
+          if (variantIds.length === 1) break;
+          continue;
+        }
+        if (runResult.failure && runResult.failure.hop !== targetIndex) {
+          prefixOrFundingFailure = true;
+          break;
+        }
+        if (!runResult.failure) uncertainRevert = true;
+      }
+      if (!prefixOrFundingFailure && variantIds.length > 1 && successes.length > 0) {
+        const adjudication = adjudicateProgramTrials(successes, { edgeKey: edgeId });
+        if (adjudication.kind === "unique" || adjudication.kind === "highest-output") {
+          result = adjudication.winner.result;
+          usedVariant = adjudication.winner.variantId;
+        } else if (adjudication.kind === "ambiguous") {
+          usedVariant = undefined;
+          ambiguousVariants = true;
+        }
       }
       uncompiled ||= session.hasUnresolvedVariants?.(edge)===true;
       if(!result) return undefined;
-      const stage = result.kind === "success" ? "none" : result.failure === undefined ? "unattributed"
+      const stage = result.kind === "success" && !ambiguousVariants ? "none" : result.failure === undefined ? "unattributed"
         : result.failure.hop < 0 ? "funding" : result.failure.hop === targetIndex ? "target" : "prefix";
       let priced: StartupEffectiveQuote | undefined, rows: readonly EffectiveMidRow[] | undefined;
-      if (result.kind === "success") {
+      if (result.kind === "success" && !ambiguousVariants) {
         assert(result.receipts.length === selected.length + 1 && result.receipts[0]!.hop === -1 &&
           result.receipts[0]!.amountIn === rootAmount && result.receipts[0]!.amountOut === rootAmount &&
           result.receipts[0]!.amountSpent === rootAmount, "startup execution price funding receipt mismatch");

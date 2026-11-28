@@ -3,14 +3,17 @@ import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import test from 'node:test';
 import {AbiCoder,Interface,keccak256,toBeHex} from 'ethers';
-import {compileSelectorExecutionSource} from '../build-selector-execution-source.js';
+import {compileSelectorExecutionSource, readSelectorProgramSourcesSync} from '../build-selector-execution-source.js';
 import {normalizeSelectorNativeExecutionDefinition as normalize} from '../venues/selector-native-definition.js';
 import {selectSingleExecution} from '../venues/selector-program-role.js';
 import {compileSqlExecutionParamPlan} from '../venues/selector-native-execution-param-plan.js';
 import {compileSqlTrialLegs} from '../venues/selector-native-sql-trial.js';
 import {inspectRuntime} from './runtime-program-testkit.js';
 
-const read=(s:string)=>JSON.parse(readFileSync(new URL('../venues/selector-native/selector-'+s+'-family/execution.source.json',import.meta.url),'utf8'));
+const read=(s:string)=>({
+ exec:JSON.parse(readFileSync(new URL('../venues/selector-native/selector-'+s+'-family/execution.source.json',import.meta.url),'utf8')),
+ programs:readSelectorProgramSourcesSync(new URL('../venues/selector-native/selector-'+s+'-family/',import.meta.url)),
+});
 const h=(x:unknown)=>createHash('sha256').update(JSON.stringify(x)).digest('hex');
 const hash='a'.repeat(64),v2=read('022c0d9f'),v3=read('128acb08'),v4=read('48c89491'),psmSell=read('95991276'),psmBuy=read('8d7ef9bb');
 const a=(n:number)=>toBeHex(n,20),coin0=a(1),coin1=a(2),pool=a(3),executor=a(4),origin=a(5);
@@ -18,7 +21,7 @@ const manager='0x000000000004444c5dc75cb358380d2e3de08a90';
 const source={number:100,generation:1,hash:toBeHex(100,32)};
 
 function fixture(raw:any,reverse=false,tuple?:readonly string[],hookData?:string){
- const definition=normalize(compileSelectorExecutionSource(raw,hash));
+ const definition=normalize(compileSelectorExecutionSource(raw.exec,hash,undefined,raw.programs));
  const recipes=compileSqlExecutionParamPlan(definition).recipes.map(({index,requirements})=>{
   const observed:any[]=[],missing:string[]=[];
   for(const {key,sources} of requirements){
@@ -32,7 +35,7 @@ function fixture(raw:any,reverse=false,tuple?:readonly string[],hookData?:string
  const poolId=tuple?keccak256(AbiCoder.defaultAbiCoder().encode(['address','address','uint24','int24','address'],tuple)):undefined;
  const edge={
   chainId:1 as const,
-  selector:raw.selector,
+  selector:raw.exec.selector,
   poolAddress:tuple?manager:pool,
   ...(poolId?{poolId,poolNamespace:'contract-pool-id'}:{}),
   tokenIn:reverse?coin1:coin0,
@@ -45,7 +48,7 @@ function fixture(raw:any,reverse=false,tuple?:readonly string[],hookData?:string
 
 test('all 5 migrated selectors compile to a single pure execution program with no binding flow',()=>{
  for(const raw of [v2,v3,v4,psmSell,psmBuy]){
-  const d=normalize(compileSelectorExecutionSource(raw,hash));
+  const d=normalize(compileSelectorExecutionSource(raw.exec,hash,undefined,raw.programs));
   assert.equal(d.programs.length,1);
   const p=selectSingleExecution(d).program;
   assert.equal(p.type,'execution');assert(p.execution);assert(p.projection?.descriptor);
@@ -64,10 +67,10 @@ test('all 5 migrated selectors compile to a single pure execution program with n
 });
 
 test('V3 keeps original callback authentication, receipt effects and fixed price limits byte for byte',()=>{
- const p=selectSingleExecution(normalize(compileSelectorExecutionSource(v3,hash))).program;
+ const p=selectSingleExecution(normalize(compileSelectorExecutionSource(v3.exec,hash,undefined,v3.programs))).program;
  assert.equal(h(p.execution),'8805b59983820dbfe016be0c658fad78366c9bd2cded919e2a1d1efbccc63731');
- assert.equal(p.projection!.descriptor.fee,undefined);
- assert.equal(p.projection!.descriptor.tickSpacing,undefined);
+ assert.equal((p.projection!.descriptor as Record<string,unknown>).fee,undefined);
+ assert.equal((p.projection!.descriptor as Record<string,unknown>).tickSpacing,undefined);
 });
 
 const v2Abi=new Interface(['function balanceOf(address) view returns(uint256)','function getReserves() view returns(uint112,uint112,uint32)',
@@ -140,13 +143,13 @@ test('V4 single template encodes dynamic hookData from SQL edge into PoolManager
 });
 
 test('source recipes cannot smuggle old RPC binding or authored discovery authority',()=>{
- const compiledV3=selectSingleExecution(normalize(compileSelectorExecutionSource(v3,hash))).program;
+ const compiledV3=selectSingleExecution(normalize(compileSelectorExecutionSource(v3.exec,hash,undefined,v3.programs))).program;
  for(const extra of [{flow:{}},{binding:{flow:{}}},{descriptorReads:[]},{ethCall:{}},
    {stateBinding:{poolNamespace:'contract-pool-id',authority:{version:1,steps:[]}}}]){
-  assert.throws(()=>compileSelectorExecutionSource({...v3,...extra},hash));
+  assert.throws(()=>compileSelectorExecutionSource({...v3.exec,...extra},hash,undefined,v3.programs));
   const legacyTemplate={format:'simulated-execution-recipes/v1',selector:v3.selector,signature:v3.signature,domain:'swap',
    activation:v3.activation,state:v3.state,recipes:[{...compiledV3,...extra}]};
   assert.throws(()=>compileSelectorExecutionSource(legacyTemplate,hash));
  }
- assert.throws(()=>compileSelectorExecutionSource({...v3,state:{...v3.state,discoveryRuleHash:hash}},hash));
+ assert.throws(()=>compileSelectorExecutionSource({...v3.exec,state:{...v3.exec.state,discoveryRuleHash:hash}},hash,undefined,v3.programs));
 });

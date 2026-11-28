@@ -1,0 +1,33 @@
+{
+  "format": "selector-program/v1",
+  "id": "astra-change",
+  "route": {
+    "id": "change"
+  },
+  "callerOnlyError": "astra change pays caller only",
+  "steps": [
+    {
+      "id": "change",
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "requireBool": true,
+        "verifyAllowance": true
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function change(address, address, uint256, uint256) returns (uint256)",
+        "args": [
+          "$route.tokenIn",
+          "$route.tokenOut",
+          {
+            "runtime": "amountIn"
+          },
+          "$minAmountOut"
+        ]
+      }
+    }
+  ],
+  "unchangedNative": true
+}

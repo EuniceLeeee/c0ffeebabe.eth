@@ -20,8 +20,8 @@ function subject(changes:any={},hookData="0x"){
   const poolId=keccak256(AbiCoder.defaultAbiCoder().encode(["address","address","uint24","int24","address"],
     [k.currency0,k.currency1,k.fee,k.tickSpacing,k.hooks]));
   const instance={programKey:selectorNativeProgramKey(p),target:manager,candidate:{scope:{poolId}},
-    bound:{dependencies:[manager,registry],descriptor:{poolId,poolKey:k,hookData,managerBinding:{manager},graphToken0:k.currency0,graphToken1:k.currency1}}};
-  const route={programKey:instance.programKey,observationTarget:manager,observationPoolId:poolId,tokenIn:k.currency1,tokenOut:k.currency0,executionAssets:{input:"erc20",output:"erc20"}};
+    bound:{dependencies:[manager,registry],descriptor:{allowNativeToken:true,poolId,poolKey:k,hookData,managerBinding:{manager}}}};
+  const route={programKey:instance.programKey,observationTarget:manager,observationPoolId:poolId,tokenIn:k.currency1,tokenOut:k.currency0};
   return {instance,route,poolId};
 }
 
@@ -32,7 +32,7 @@ test("physical role agrees with source-bound ERC20/ERC20 tuple, pool ID, assets,
   assert.equal(h({...instance,programKey:"unknown"},route),undefined);
   assert.equal(h(instance,route,registry),undefined);
   assert.equal(h(instance,{...route,observationPoolId:"0x"+"a".repeat(64)}),undefined);
-  assert.equal(h(instance,{...route,executionAssets:undefined}),undefined);
+  assert.equal(h(instance,{...route,executionAssets:{input:"erc20",output:"erc20"}},manager,poolId),undefined);
   assert.equal(h(instance,{...route,programKey:"wrong"},manager,poolId),undefined);
   assert.equal(h(instance,{...route,tokenIn:c0}),undefined);
   assert.equal(h(instance,route,manager,poolId,identityProgram),undefined);
@@ -46,8 +46,9 @@ test("physical role agrees with source-bound ERC20/ERC20 tuple, pool ID, assets,
   for(const bad of [{hooks:registry},{fee:0x800000},{currency0:ZeroAddress}]){
     const {instance:i,route:r,poolId:k}=subject(bad);
     assert.equal(h(i,r,manager,k),undefined);
-    if(bad.currency0===ZeroAddress){i.bound.descriptor.graphToken0="0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
-      assert.equal(h(i,{...r,tokenOut:i.bound.descriptor.graphToken0},manager,k),undefined);}
+    if(bad.currency0===ZeroAddress){
+      assert.equal(h(i,{...r,tokenOut:ZeroAddress},manager,k),undefined);
+    }
   }
 });
 

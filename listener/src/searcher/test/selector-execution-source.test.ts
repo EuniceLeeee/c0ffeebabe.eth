@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import {createHash} from "node:crypto";
 import test from "node:test";
 import {Interface,toBeHex} from "ethers";
-import {compileSelectorExecutionSource} from "../build-selector-execution-source.js";
+import {compileSelectorExecutionSource, readSelectorProgramSourcesSync} from "../build-selector-execution-source.js";
 import {readSelectorDiscoveryRuleHash} from "../venues/selector-discovery-rule-hash.js";
 import {normalizeSelectorNativeExecutionDefinition as normalize} from "../venues/selector-native-definition.js";
 import {selectorExecutionPrograms} from "../venues/selector-program-role.js";
@@ -14,7 +14,8 @@ import src from "../venues/selector-native/selector-95991276-family/execution.so
 import identity from "../venues/selector-native/selector-95991276-family/identity.source.json";
 const H=(x:unknown)=>createHash("sha256").update(JSON.stringify(x)).digest("hex");
 const ruleHash=await readSelectorDiscoveryRuleHash(new URL("../venues/selector-native/selector-95991276-family/",import.meta.url),new URL("../../../../scripts/",import.meta.url));
-const compile=(s:unknown=src,i:unknown=identity)=>compileSelectorExecutionSource(s,ruleHash,i);
+const programs=readSelectorProgramSourcesSync(new URL("../venues/selector-native/selector-95991276-family/",import.meta.url));
+const compile=(s:unknown=src,i:unknown=identity)=>compileSelectorExecutionSource(s,ruleHash,i,programs);
 const def=normalize(compile()),exec=selectorExecutionPrograms(def)[0]!,id=def.programs.find(p=>p.type==="independentIdentity")!;
 const a=(n:number)=>toBeHex(n,20),gem=a(1),dai=a(2),pool=a(3),executor=a(4),origin=a(5);
 const source={number:100,generation:1,hash:toBeHex(100,32)};
@@ -76,5 +77,5 @@ test("malformed ABI, source watches and supplied discovery fingerprints cannot c
   {...src.state,on:["all-transfers"]},{...src.state,on:["call-target","log-emitter","log-emitter"]},
   {...src.state,watch:"any-token"},{...src.state,unclassifiedWatch:"pool-touch"},{...src.state,getter:"rogue"},
   {...src.state,discoveryRuleHash:ruleHash}])assert.throws(()=>compile({...src,state}));
- for(const bad of [undefined,"",ruleHash.toUpperCase()])assert.throws(()=>compileSelectorExecutionSource(src,bad as string,identity));
+ for(const bad of [undefined,"",ruleHash.toUpperCase()])assert.throws(()=>compileSelectorExecutionSource(src,bad as string,identity,programs));
 });

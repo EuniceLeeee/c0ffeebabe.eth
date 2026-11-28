@@ -113,19 +113,39 @@ export async function syncDeclarativeProductionEntries(input: {
       if(await regularIfPresent(resolve(dirname(definitionFile),"execution.binding.json")))
         throw Error("ambiguous execution source: remove the retired sibling execution.binding.json");
       const dir=dirname(definitionFile);
+      const programsDir=resolve(dir,"programs");
+      const programSources:unknown[]=[];
+      let hasProgramsDir=false;
+      try{
+        const st=await lstat(programsDir);
+        if(st.isSymbolicLink()||!st.isDirectory())throw Error("selector-native programs must be a regular directory: "+programsDir);
+        within(sourceRoot,programsDir);
+        hasProgramsDir=true;
+      }catch(e){if((e as NodeJS.ErrnoException).code!=="ENOENT")throw e;}
+      if(hasProgramsDir){
+        const files=(await readdir(programsDir)).sort((a,b)=>a.localeCompare(b));
+        if(!files.length)throw Error("empty programs/ directory: "+programsDir);
+        for(const name of files){
+          if(!name.endsWith(".program.json"))throw Error("unexpected file in programs/: "+resolve(programsDir,name));
+          const pFile=resolve(programsDir,name);
+          await regular(pFile);
+          const parsed=JSON.parse(await readFile(pFile,"utf8"));
+          if(`${parsed?.id}.program.json`!==name)throw Error(`program id ${parsed?.id} differs from filename ${name}`);
+          programSources.push(parsed);
+        }
+      }else{
+        throw Error("authored execution.source.json requires programs/*.program.json directory: "+dir);
+      }
       const ruleHash=await readSelectorDiscoveryRuleHash(pathToFileURL(dir+sep),pathToFileURL(resolve(root,"../scripts")+sep));
       const built=compileSelectorExecutionSource(JSON.parse(await readFile(authorFile,"utf8")),ruleHash,
-        hasIdentity?JSON.parse(await readFile(identityFile,"utf8")):undefined);
+        hasIdentity?JSON.parse(await readFile(identityFile,"utf8")):undefined,programSources);
       if(item.name!=="selector-"+built.selector.slice(2)+"-family")throw Error("selector execution.source.json directory differs from selector");
       const present=await regularIfPresent(definitionFile);
       const existing=present?JSON.parse(await readFile(definitionFile,"utf8")):undefined;
-      if(!isDeepStrictEqual(existing,built)){
+      const normalizedMismatch=present&&JSON.stringify(normalizeSelectorFamilyDefinition(existing))!==JSON.stringify(normalizeSelectorFamilyDefinition(built));
+      if(!isDeepStrictEqual(existing,built)||normalizedMismatch){
         if(input.mode==="check")throw Error("selector generated execution IR is stale or missing: "+definitionFile);
         pendingIr.set(definitionFile,{bytes:JSON.stringify(built,null,2)+"\n",missing:!present});
-      }else if(JSON.stringify(normalizeSelectorFamilyDefinition(existing))!==JSON.stringify(normalizeSelectorFamilyDefinition(built))){
-        // Deep equality ignores insertion order; SQL's sealed definition digest
-        // doesn't. Don't rewrite, or bless a template that regenerates a new hash.
-        throw Error("selector generated execution IR has incompatible normalized key order: "+definitionFile);
       }
       document=built;
     }else{

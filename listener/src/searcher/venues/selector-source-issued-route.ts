@@ -2,7 +2,7 @@ import { assertVerifiedSelectorSourceCall, type VerifiedSelectorSourceCall } fro
 import { issueSqlFamilyAlternatives } from './selector-native-sql-live-materializer.js';
 import { compileSqlTrialLegs } from './selector-native-sql-trial.js';
 import { readSelectorSourceIdentity, issueDirectSelectorSourceIdentity, createSelectorIdentityRequestReader } from './selector-source-identity.js';
-import { selectSingleExecution } from './selector-program-role.js';
+import { selectExecutionPrograms, findExecutionProgram } from './selector-program-role.js';
 import { hashCanonical } from './canonical-value.js';
 import { buildFamilyRouteGraphView } from '../adapter-family-graph-runtime.js';
 import { selectorSourceGraphNomination, assertSelectorSourceGraphMatches } from './selector-source-graph.js';
@@ -46,7 +46,10 @@ export async function issueSelectorCurrentSourceRoutes(input: Parameters<typeof 
   readonly readIdentityRequests?: ReturnType<typeof createSelectorIdentityRequestReader>;
   readonly directExecution?: boolean;
 }) {
-  const single = selectSingleExecution(input.definition);
+  selectExecutionPrograms(input.definition);
+  if (input.programKey !== undefined && !findExecutionProgram(input.definition, input.programKey)) {
+    throw Error('unknown selector execution program: ' + input.programKey);
+  }
   const hasIdentity = input.definition.programs.some(p => p.type === 'independentIdentity');
   let result: Awaited<ReturnType<typeof issueSqlFamilyAlternatives>>;
   const issues: string[] = [];
@@ -55,6 +58,7 @@ export async function issueSelectorCurrentSourceRoutes(input: Parameters<typeof 
       definition: input.definition,
       edge: input.edge,
       source: input.source,
+      ...(input.programKey === undefined ? {} : { programKey: input.programKey }),
     });
     issues.push(...identity.issues);
     if (identity.matches.length !== 1) {
@@ -103,10 +107,15 @@ export async function issueSelectorCurrentSourceRoutes(input: Parameters<typeof 
     issues.push(...result.issues);
   }
   const alternatives: Awaited<ReturnType<typeof issueSqlFamilyAlternatives>>['alternatives'] = [];
+  const seenKeys = new Set<string>();
   for (const route of result.alternatives) {
-    if (route.programKey !== single.programKey || alternatives.length) {
-      throw Error('source issuer returned more than its single execution template');
+    if (!findExecutionProgram(input.definition, route.programKey) || seenKeys.has(route.programKey)) {
+      throw Error('source issuer returned unknown or duplicate execution template');
     }
+    if (input.programKey !== undefined && route.programKey !== input.programKey) {
+      throw Error('source issuer returned non-requested execution template');
+    }
+    seenKeys.add(route.programKey);
     const family = input.catalog.forFamily(route.instance.familyId);
     const graph = buildFamilyRouteGraphView({
       routes: route.instance.routes.map((r, i) => ({
@@ -128,7 +137,7 @@ export async function issueSelectorSourceRoutes(input: Parameters<typeof issueSq
   readonly sourceWitness: VerifiedSelectorSourceCall;
 }) {
   if (!input.definition.directState) throw Error('source execution is not declared');
-  selectSingleExecution(input.definition);
+  selectExecutionPrograms(input.definition);
   assertVerifiedSelectorSourceCall(input.sourceWitness, {
     edge: input.edge,
     source: input.source,

@@ -1,4 +1,4 @@
-import { getAddress, getBytes, MaxUint256 } from "ethers";
+import { ZeroAddress, getAddress, getBytes, MaxUint256 } from "ethers";
 import { runtimeProgramScript } from "../../adapters/runtime-amount-program.js";
 import { assertSubscriptCalldata, buildSubscriptCalldata } from "../../shared/executor/botvm-program-entry.js";
 import { executionNativeSides } from "../execution-asset-boundary.js";
@@ -67,7 +67,7 @@ export function buildDeclarativeExecutionSimulation(
   const protectedTokens = declaration.protectedTokens === undefined ? [] : values.evaluate(declaration.protectedTokens, input);
   if (!Array.isArray(protectedTokens) || protectedTokens.some(token => typeof token !== "string"))
     throw new Error("execution simulation protected tokens must be addresses");
-  const tokens = [...new Set([tokenIn, tokenOut, ...protectedTokens.map(getAddress)])];
+  const tokens = [...new Set([tokenIn, tokenOut, ...protectedTokens.map(getAddress)])].filter(token => token !== ZeroAddress);
   const leg = buildDeclarativeRuntimeLeg(execution, input, values, options);
   if (!leg) throw new Error("execution simulation has no runtime program");
   const caller = Object.freeze({ kind: "executor" as const });
@@ -79,16 +79,19 @@ export function buildDeclarativeExecutionSimulation(
   for (const row of extra) {
     if (!row || Object.keys(row).some(key => !["token","account"].includes(key))) throw new Error("invalid execution token observation");
     const token=getAddress(row.token),account=typeof row.account==="string"?getAddress(row.account):row.account?.kind==="executor"?actor:undefined;
-    if (!account) throw new Error("execution token observation account");
+    if (!account || token === ZeroAddress) throw new Error("execution token observation account");
     observations.set(`${token}:${account}`,{token,account:account===actor?caller:account});
   }
   const supplyTokens=[...new Set<string>(supplies.map((token:unknown)=>getAddress(String(token))))];
   const native = executionNativeSides(input.route);
+  const overrideIntent = tokenIn === ZeroAddress
+    ? Object.freeze({ caller, nativeBalanceWei: amountIn, tokenBalances: Object.freeze([]) })
+    : Object.freeze({ caller, tokenBalances: Object.freeze([Object.freeze({ token: tokenIn, amount: amountIn })]) });
   return Object.freeze({ id: declaration.id, kind: "effect-delta-simulation",
     ...(declaration.required === undefined ? {} : { required: declaration.required }),
     call: Object.freeze({ caller, executionMode: "executor-program", to: actor,
       data: buildSubscriptCalldata(runtimeProgramScript(getBytes(leg.program), amountIn)) }),
-    overrideIntent: Object.freeze({ caller, tokenBalances: Object.freeze([Object.freeze({ token: tokenIn, amount: amountIn })]) }),
+    overrideIntent,
     observeTokenBalances: Object.freeze([...observations.values()].map(row=>Object.freeze(row))),
     ...(supplyTokens.length?{observeTotalSupplies:Object.freeze(supplyTokens)}:{}),
     observe: Object.freeze([...new Set<EffectObservationKind>([...requirements.effects!,...(supplyTokens.length?["total-supply-delta" as const]:[])])]),
@@ -143,26 +146,45 @@ export function decodeDeclarativeExecutionSimulationReceipt(input: {
     throw new Error("invalid executor-program receipt");
   assertSubscriptCalldata(request.call.data);
   const funding = request.overrideIntent.tokenBalances;
-  if (request.overrideIntent.nativeBalanceWei !== undefined || funding?.length !== 1 ||
-    getAddress(funding[0]!.token) !== tokenIn || funding[0]!.amount !== input.amountIn)
+  if (tokenIn === ZeroAddress) {
+    if (request.overrideIntent.nativeBalanceWei !== input.amountIn || (funding !== undefined && funding.length !== 0))
+      throw new Error("executor-program simulation funding mismatch");
+  } else if (request.overrideIntent.nativeBalanceWei !== undefined || funding?.length !== 1 ||
+    getAddress(funding[0]!.token) !== tokenIn || funding[0]!.amount !== input.amountIn) {
     throw new Error("executor-program simulation funding mismatch");
+  }
   const observations = request.observeTokenBalances;
   if (!observations || observations.some(row => typeof row.account !== "string" && row.account.kind !== "executor"))
     throw new Error("executor-program receipt has unsupported observation accounts");
   const observationKey=(token:string,account:string)=>`${getAddress(token)}:${getAddress(account)}`;
   const observationKeys=observations.map(row=>observationKey(row.token,typeof row.account==="string"?row.account:actor));
   const tokens=observations.filter(row=>typeof row.account!=="string"&&row.account.kind==="executor").map(row=>getAddress(row.token));
-  if (new Set(observationKeys).size !== observationKeys.length || !tokens.includes(tokenIn) || !tokens.includes(tokenOut))
+  if (new Set(observationKeys).size !== observationKeys.length ||
+      (tokenIn !== ZeroAddress && !tokens.includes(tokenIn)) ||
+      (tokenOut !== ZeroAddress && !tokens.includes(tokenOut)))
     throw new Error("executor-program receipt observation scope mismatch");
   const deltas = result.effects?.tokenDeltas;
   if (!deltas || deltas.length !== observationKeys.length || deltas.some(row => !observationKeys.includes(observationKey(row.token,row.account))) ||
     new Set(deltas.map(row => observationKey(row.token,row.account))).size !== deltas.length)
     throw new Error("executor-program receipt token scope mismatch");
+  const native = result.effects?.nativeDeltas;
+  if (!native || native.length !== 1 || getAddress(native[0]!.account) !== actor)
+    throw new Error("executor-program receipt changed native inventory");
   const actorDeltas=deltas.filter(row=>getAddress(row.account)===actor);
-  const amountOut = actorDeltas.find(row => getAddress(row.token) === tokenOut)!.delta; positive(amountOut);
-  if (input.inputMode === "maximum") {
+  const amountOut = tokenOut === ZeroAddress
+    ? native[0]!.delta
+    : actorDeltas.find(row => getAddress(row.token) === tokenOut)!.delta;
+  positive(amountOut);
+  if (tokenIn === ZeroAddress) {
+    const spent = -native[0]!.delta;
+    if (input.inputMode === "maximum" ? (spent <= 0n || spent > input.amountIn) : spent !== input.amountIn)
+      throw new Error("executor-program receipt exceeded declared input budget");
+  } else if (input.inputMode === "maximum") {
     const spent = -actorDeltas.find(row => getAddress(row.token) === tokenIn)!.delta;
     if (spent <= 0n || spent > input.amountIn) throw new Error("executor-program receipt exceeded declared input budget");
+  } else if (tokenOut === ZeroAddress) {
+    const spent = -actorDeltas.find(row => getAddress(row.token) === tokenIn)!.delta;
+    if (spent !== input.amountIn) throw new Error("executor-program receipt exceeded declared input budget");
   } else verifyDeclarativeQuoteProof({ ...input, amountOut, sourceKind: "effect-simulation",
     proof: { step: "execution", requestId: request.id } });
   for (const row of actorDeltas) if (![tokenIn, tokenOut].includes(getAddress(row.token)) && row.delta !== 0n)
@@ -173,8 +195,7 @@ export function decodeDeclarativeExecutionSimulationReceipt(input: {
       new Set(observed.map(row=>getAddress(row.token))).size!==expected.length || observed.some(row=>!expected.includes(getAddress(row.token))))
       throw new Error("executor-program receipt supply scope mismatch");
   }
-  const native = result.effects?.nativeDeltas;
-  if (!native || native.length !== 1 || getAddress(native[0]!.account) !== actor || native[0]!.delta !== 0n)
+  if (tokenIn !== ZeroAddress && tokenOut !== ZeroAddress && native[0]!.delta !== 0n)
     throw new Error("executor-program receipt changed native inventory");
   return amountOut;
 }

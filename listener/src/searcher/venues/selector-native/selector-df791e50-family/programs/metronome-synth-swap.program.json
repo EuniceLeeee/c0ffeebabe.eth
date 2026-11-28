@@ -1,0 +1,32 @@
+{
+  "format": "selector-program/v1",
+  "id": "metronome-synth-swap",
+  "route": {
+    "id": "synth-swap"
+  },
+  "callerOnlyError": "metronome synth swap pays caller only",
+  "steps": [
+    {
+      "id": "swap",
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "requireBool": true,
+        "verifyAllowance": true
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function swap(address, address, uint256) returns (uint256)",
+        "args": [
+          "$route.tokenIn",
+          "$route.tokenOut",
+          {
+            "runtime": "amountIn"
+          }
+        ]
+      }
+    }
+  ],
+  "unchangedNative": true
+}

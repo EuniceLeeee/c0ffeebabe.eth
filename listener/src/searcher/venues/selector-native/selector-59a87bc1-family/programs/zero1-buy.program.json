@@ -1,0 +1,67 @@
+{
+  "format": "selector-program/v1",
+  "id": "zero1-buy",
+  "route": {
+    "id": "buy"
+  },
+  "directOutput": true,
+  "steps": [
+    {
+      "id": "buy",
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "verifyAllowance": true
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function buy(uint256, uint256, address) returns (uint256)",
+        "args": [
+          {
+            "runtime": "amountIn"
+          },
+          "$minAmountOut",
+          "$recipient"
+        ],
+        "save": {
+          "swapOut": 0
+        }
+      }
+    }
+  ],
+  "effects": [
+    {
+      "kind": "debit",
+      "token": "$route.tokenIn",
+      "account": "$executor",
+      "equals": {
+        "runtime": "amountIn"
+      }
+    },
+    {
+      "kind": "credit",
+      "token": "$route.tokenOut",
+      "account": "$recipient",
+      "equals": {
+        "runtime": "swapOut"
+      },
+      "minimum": "$minAmountOut"
+    },
+    {
+      "kind": "unchanged-token",
+      "token": "$route.tokenIn",
+      "account": "$recipient",
+      "when": "$externalRecipient"
+    },
+    {
+      "kind": "unchanged-token",
+      "token": "$route.tokenOut",
+      "account": "$executor",
+      "when": "$externalRecipient"
+    },
+    {
+      "kind": "unchanged-native"
+    }
+  ]
+}

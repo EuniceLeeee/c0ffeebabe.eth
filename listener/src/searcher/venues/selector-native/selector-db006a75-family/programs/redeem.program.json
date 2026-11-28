@@ -1,0 +1,40 @@
+{
+  "format": "selector-program/v1",
+  "id": "redeem",
+  "route": {
+    "protocolAction": "redeem"
+  },
+  "protectedAddresses": [
+    "$target",
+    "$route.tokenOut"
+  ],
+  "callerOnlyError": "compound cToken redeem pays executor only",
+  "steps": [
+    {
+      "id": "redeem",
+      "call": {
+        "target": "$target",
+        "signature": "function redeem(uint256) returns (uint256)",
+        "args": [
+          {
+            "runtime": "amountIn"
+          }
+        ],
+        "save": {
+          "redeemCode": 0
+        },
+        "checks": [
+          {
+            "left": {
+              "runtime": "redeemCode"
+            },
+            "operator": "eq",
+            "right": 0
+          }
+        ]
+      }
+    }
+  ],
+  "creditAccount": "$recipient",
+  "unchangedNative": true
+}

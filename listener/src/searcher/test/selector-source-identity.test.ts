@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {Interface,ZeroAddress,toBeHex} from 'ethers';
-import {compileSelectorExecutionSource} from '../build-selector-execution-source.js';
+import {compileSelectorExecutionSource, readSelectorProgramSourcesSync} from '../build-selector-execution-source.js';
+const programs9599=readSelectorProgramSourcesSync(new URL('../venues/selector-native/selector-95991276-family/',import.meta.url));
 import {normalizeSelectorNativeExecutionDefinition as normalize} from '../venues/selector-native-definition.js';
 import {selectSingleExecution} from '../venues/selector-program-role.js';
 import {readSelectorSourceIdentity,assertSelectorSourceIdentity} from '../venues/selector-source-identity.js';
@@ -14,7 +15,7 @@ import {hashCanonical} from '../venues/canonical-value.js';
 import {issueSelectorCurrentSourceRoutes} from '../venues/selector-source-issued-route.js';
 
 const source={number:100,generation:1,hash:toBeHex(100,32)},a=(n:number)=>toBeHex(n,20);
-const definition=normalize(compileSelectorExecutionSource(exec,'a'.repeat(64),identity));
+const definition=normalize(compileSelectorExecutionSource(exec,'a'.repeat(64),identity,programs9599));
 const edge={chainId:1,selector:exec.selector,poolAddress:a(1),tokenIn:a(2),tokenOut:a(3)};
 const abi=new Interface(identity.options.flatMap(o=>[o.tokenIn,o.tokenOut]));
 const programKey=selectSingleExecution(definition).programKey;
@@ -75,7 +76,7 @@ test('generic engine checks reject zero address, identical tokens, reversed edge
 
 test('identity dispatch never forwards simulation requests or an optional-only identity read',async()=>{
  for(const request of [{id:'x',kind:'eth-simulate'},{id:'x',kind:'eth-call',to:edge.poolAddress,data:'0x',required:false}]){
-  const raw=compileSelectorExecutionSource(exec,'a'.repeat(64),identity);
+  const raw=compileSelectorExecutionSource(exec,'a'.repeat(64),identity,programs9599);
   raw.programs[0].binding.flow.steps[0].requests=[request];const d=normalize(raw);let calls=0;
   await assert.rejects(readSelectorSourceIdentity({definition:d,edge,source,readRequests:async()=>{calls++;return [];}}),/identity dispatch permits/);
   assert.equal(calls,0);
@@ -96,7 +97,7 @@ test('more than one matching identity option is rejected as direction ambiguous'
 
 test('current identity and zero-identity definitions reach formal lifecycle and single execution route',async()=>{
  for(const withIdentity of [true,false]){
-  const def=withIdentity?definition:normalize(compileSelectorExecutionSource(exec,'a'.repeat(64)));
+  const def=withIdentity?definition:normalize(compileSelectorExecutionSource(exec,'a'.repeat(64),undefined,programs9599));
   const {plugin}=defineSelectorFamilyModule(def),entries=FAMILY_CAPABILITY_NAMES.map(capability=>({familyId:plugin.manifest.familyId,capability,
    contractVersion:'source-identity-test/v1',contentHash:hashCanonical({family:plugin.manifest.familyId,capability}),semanticDependencies:[`contract:${capability}`],provenanceCommit:null}));
   const catalog=new FamilyCapabilityCatalog({modules:[{sourceFile:'fixture/source-identity.production.ts',plugin,

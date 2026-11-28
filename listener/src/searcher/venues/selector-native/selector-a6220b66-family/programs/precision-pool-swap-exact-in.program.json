@@ -1,0 +1,152 @@
+{
+  "format": "selector-program/v1",
+  "id": "precision-pool-swap-exact-in",
+  "allowNativeToken": true,
+  "directOutput": true,
+  "preflight": [
+    {
+      "target": "$target",
+      "signature": "function hook() view returns (address)",
+      "args": [],
+      "save": {
+        "hookAddr": 0
+      },
+      "checks": [
+        {
+          "left": {
+            "runtime": "hookAddr"
+          },
+          "operator": "eq",
+          "right": 0
+        }
+      ]
+    },
+    {
+      "target": "$target",
+      "signature": "function creatorFeeBps() view returns (uint256)",
+      "args": [],
+      "save": {
+        "creatorFee": 0
+      },
+      "checks": [
+        {
+          "left": {
+            "runtime": "creatorFee"
+          },
+          "operator": "eq",
+          "right": 0
+        }
+      ]
+    }
+  ],
+  "steps": [
+    {
+      "id": "swapNative",
+      "when": {
+        "op": "sameAddress",
+        "args": [
+          "$route.tokenIn",
+          "0x0000000000000000000000000000000000000000"
+        ]
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function swapExactIn(address, uint256, uint256, address) payable returns (uint256)",
+        "args": [
+          "$route.tokenIn",
+          {
+            "runtime": "amountIn"
+          },
+          "$minAmountOut",
+          "$recipient"
+        ],
+        "value": {
+          "runtime": "amountIn"
+        },
+        "save": {
+          "reportedOut": 0
+        }
+      }
+    },
+    {
+      "id": "swapErc20",
+      "when": {
+        "op": "not",
+        "args": [
+          {
+            "op": "sameAddress",
+            "args": [
+              "$route.tokenIn",
+              "0x0000000000000000000000000000000000000000"
+            ]
+          }
+        ]
+      },
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "verifyAllowance": true
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function swapExactIn(address, uint256, uint256, address) payable returns (uint256)",
+        "args": [
+          "$route.tokenIn",
+          {
+            "runtime": "amountIn"
+          },
+          "$minAmountOut",
+          "$recipient"
+        ],
+        "save": {
+          "reportedOut": 0
+        }
+      }
+    }
+  ],
+  "effects": [
+    {
+      "kind": "debit",
+      "token": "$route.tokenIn",
+      "account": "$executor",
+      "equals": {
+        "runtime": "amountIn"
+      }
+    },
+    {
+      "kind": "credit",
+      "token": "$route.tokenOut",
+      "account": "$recipient",
+      "minimum": "$minAmountOut",
+      "when": {
+        "op": "sameAddress",
+        "args": [
+          "$route.tokenOut",
+          "0x0000000000000000000000000000000000000000"
+        ]
+      }
+    },
+    {
+      "kind": "credit",
+      "token": "$route.tokenOut",
+      "account": "$recipient",
+      "equals": {
+        "runtime": "reportedOut"
+      },
+      "minimum": "$minAmountOut",
+      "when": {
+        "op": "not",
+        "args": [
+          {
+            "op": "sameAddress",
+            "args": [
+              "$route.tokenOut",
+              "0x0000000000000000000000000000000000000000"
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

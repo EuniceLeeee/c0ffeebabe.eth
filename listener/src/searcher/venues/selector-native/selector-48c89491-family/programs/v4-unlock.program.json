@@ -1,0 +1,804 @@
+{
+  "format": "selector-program/v1",
+  "id": "v4-unlock",
+  "projection": {
+    "descriptor": {
+      "allowNativeToken": true,
+      "poolId": "$scope.poolId",
+      "poolKey": {
+        "currency0": {
+          "op": "lower",
+          "args": [
+            {
+              "op": "address",
+              "args": [
+                "$binding.poolKey.currency0"
+              ]
+            }
+          ]
+        },
+        "currency1": {
+          "op": "lower",
+          "args": [
+            {
+              "op": "address",
+              "args": [
+                "$binding.poolKey.currency1"
+              ]
+            }
+          ]
+        },
+        "fee": {
+          "op": "number",
+          "args": [
+            "$binding.poolKey.fee"
+          ]
+        },
+        "tickSpacing": {
+          "op": "number",
+          "args": [
+            "$binding.poolKey.tickSpacing"
+          ]
+        },
+        "hooks": {
+          "op": "lower",
+          "args": [
+            {
+              "op": "address",
+              "args": [
+                "$binding.poolKey.hooks"
+              ]
+            }
+          ]
+        }
+      },
+      "managerBinding": {
+        "manager": {
+          "op": "lower",
+          "args": [
+            {
+              "op": "address",
+              "args": [
+                "$target"
+              ]
+            }
+          ]
+        }
+      },
+      "hookData": {
+        "op": "coalesce",
+        "args": [
+          "$sqlEdge.hookData",
+          "0x"
+        ]
+      }
+    },
+    "stateBinding": {
+      "poolNamespace": "contract-pool-id",
+      "candidate": {
+        "manager": "$target",
+        "poolId": "$scope.poolId"
+      },
+      "poolIdTuple": {
+        "signature": "function swap((address currency0,address currency1,uint24 fee,int24 tickSpacing,address hooks) key,(bool zeroForOne,int256 amountSpecified,uint160 sqrtPriceLimitX96) params,bytes hookData) returns (int256 swapDelta)",
+        "path": [
+          0
+        ],
+        "fields": [
+          "poolKey.currency0",
+          "poolKey.currency1",
+          "poolKey.fee",
+          "poolKey.tickSpacing",
+          "poolKey.hooks"
+        ]
+      }
+    }
+  },
+  "routes": {
+    "target": "$descriptor.managerBinding.manager",
+    "directions": [
+      {
+        "id": "zero-for-one",
+        "enabled": true,
+        "tokenIn": {
+          "op": "address",
+          "args": [
+            "$descriptor.poolKey.currency0"
+          ]
+        },
+        "tokenOut": {
+          "op": "address",
+          "args": [
+            "$descriptor.poolKey.currency1"
+          ]
+        },
+        "taxonomy": {
+          "slotKind": "swap"
+        },
+        "fields": {
+          "poolId": {
+            "op": "lower",
+            "args": [
+              "$descriptor.poolId"
+            ]
+          },
+          "poolKey": {
+            "currency0": "$descriptor.poolKey.currency0",
+            "currency1": "$descriptor.poolKey.currency1",
+            "fee": "$descriptor.poolKey.fee",
+            "tickSpacing": "$descriptor.poolKey.tickSpacing",
+            "hooks": "$descriptor.poolKey.hooks"
+          },
+          "manager": "$descriptor.managerBinding.manager"
+        }
+      },
+      {
+        "id": "one-for-zero",
+        "enabled": true,
+        "tokenIn": {
+          "op": "address",
+          "args": [
+            "$descriptor.poolKey.currency1"
+          ]
+        },
+        "tokenOut": {
+          "op": "address",
+          "args": [
+            "$descriptor.poolKey.currency0"
+          ]
+        },
+        "taxonomy": {
+          "slotKind": "swap"
+        },
+        "fields": {
+          "poolId": {
+            "op": "lower",
+            "args": [
+              "$descriptor.poolId"
+            ]
+          },
+          "poolKey": {
+            "currency0": "$descriptor.poolKey.currency0",
+            "currency1": "$descriptor.poolKey.currency1",
+            "fee": "$descriptor.poolKey.fee",
+            "tickSpacing": "$descriptor.poolKey.tickSpacing",
+            "hooks": "$descriptor.poolKey.hooks"
+          },
+          "manager": "$descriptor.managerBinding.manager"
+        }
+      }
+    ],
+    "venue": {
+      "kind": "manager-pool-id",
+      "manager": {
+        "op": "lower",
+        "args": [
+          {
+            "op": "address",
+            "args": [
+              "$descriptor.managerBinding.manager"
+            ]
+          }
+        ]
+      },
+      "poolId": {
+        "op": "lower",
+        "args": [
+          "$descriptor.poolId"
+        ]
+      }
+    },
+    "checks": [
+      {
+        "assert": {
+          "op": "sameAddress",
+          "args": [
+            "$descriptor.managerBinding.manager",
+            "0x000000000004444c5dc75cB358380D2e3dE08A90"
+          ]
+        },
+        "error": "univ4 descriptor requires the Uniswap V4 PoolManager"
+      },
+      {
+        "assert": {
+          "op": "lt",
+          "args": [
+            {
+              "op": "uint",
+              "args": [
+                "$descriptor.poolKey.currency0"
+              ]
+            },
+            {
+              "op": "uint",
+              "args": [
+                "$descriptor.poolKey.currency1"
+              ]
+            }
+          ]
+        },
+        "error": "univ4 descriptor requires currency0 < currency1"
+      },
+      {
+        "assert": {
+          "op": "not",
+          "args": [
+            {
+              "op": "sameAddress",
+              "args": [
+                "$descriptor.poolKey.currency0",
+                "$descriptor.poolKey.currency1"
+              ]
+            }
+          ]
+        },
+        "error": "univ4 descriptor requires distinct currencies"
+      }
+    ],
+    "resource": {
+      "target": {
+        "op": "lower",
+        "args": [
+          {
+            "op": "address",
+            "args": [
+              "$descriptor.managerBinding.manager"
+            ]
+          }
+        ]
+      },
+      "poolId": {
+        "op": "lower",
+        "args": [
+          "$descriptor.poolId"
+        ]
+      },
+      "poolNamespace": "contract-pool-id"
+    }
+  },
+  "directOutput": true,
+  "protectedAddresses": [],
+  "contextChecks": [
+    {
+      "condition": {
+        "op": "sameAddress",
+        "args": [
+          "$descriptor.managerBinding.manager",
+          "0x000000000004444c5dc75cB358380D2e3dE08A90"
+        ]
+      },
+      "error": "univ4 runtime manager binding"
+    },
+    {
+      "condition": {
+        "op": "and",
+        "args": [
+          {
+            "op": "eq",
+            "args": [
+              "$route.poolId",
+              "$descriptor.poolId"
+            ]
+          },
+          {
+            "op": "eq",
+            "args": [
+              "$route.instanceKey",
+              "$descriptor.instanceKey"
+            ]
+          },
+          {
+            "op": "sameAddress",
+            "args": [
+              "$route.manager",
+              "$descriptor.managerBinding.manager"
+            ]
+          }
+        ]
+      },
+      "error": "univ4 runtime route instance"
+    },
+    {
+      "condition": {
+        "op": "or",
+        "args": [
+          {
+            "op": "eq",
+            "args": [
+              "$route.direction",
+              "zero-for-one"
+            ]
+          },
+          {
+            "op": "eq",
+            "args": [
+              "$route.direction",
+              "one-for-zero"
+            ]
+          }
+        ]
+      },
+      "error": "univ4 runtime route binding"
+    },
+    {
+      "condition": {
+        "op": "not",
+        "args": [
+          {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.managerBinding.manager",
+              "$executor"
+            ]
+          }
+        ]
+      },
+      "error": "univ4 runtime executor/manager collision"
+    }
+  ],
+  "steps": [
+    {
+      "id": "unlock",
+      "frame": {
+        "call": {
+          "target": "$descriptor.managerBinding.manager",
+          "signature": "function unlock(bytes data) returns (bytes)",
+          "args": [],
+          "dataArgument": 0
+        },
+        "callback": {
+          "signature": "function unlockCallback(bytes data) returns (bytes)",
+          "dataArgument": 0,
+          "arguments": [],
+          "captures": {},
+          "returns": {
+            "types": [
+              "bytes"
+            ],
+            "values": [
+              "0x"
+            ]
+          },
+          "steps": [
+            {
+              "id": "negate",
+              "math": {
+                "model": "negate",
+                "inputs": {
+                  "amount": {
+                    "runtime": "amountIn"
+                  }
+                },
+                "outputs": {
+                  "negative": "swapAmount",
+                  "high": "amountHigh"
+                },
+                "checks": [
+                  {
+                    "left": {
+                      "runtime": "amountHigh"
+                    },
+                    "operator": "eq",
+                    "right": 0
+                  }
+                ]
+              }
+            },
+            {
+              "id": "swap",
+              "call": {
+                "target": "$descriptor.managerBinding.manager",
+                "signature": "function swap((address currency0,address currency1,uint24 fee,int24 tickSpacing,address hooks) key,(bool zeroForOne,int256 amountSpecified,uint160 sqrtPriceLimitX96) params,bytes hookData) returns (int256 swapDelta)",
+                "args": [
+                  {
+                    "currency0": "$descriptor.poolKey.currency0",
+                    "currency1": "$descriptor.poolKey.currency1",
+                    "fee": "$descriptor.poolKey.fee",
+                    "tickSpacing": "$descriptor.poolKey.tickSpacing",
+                    "hooks": "$descriptor.poolKey.hooks"
+                  },
+                  {
+                    "zeroForOne": {
+                      "op": "eq",
+                      "args": [
+                        "$route.direction",
+                        "zero-for-one"
+                      ]
+                    },
+                    "amountSpecified": {
+                      "runtime": "swapAmount"
+                    },
+                    "sqrtPriceLimitX96": {
+                      "op": "if",
+                      "args": [
+                        {
+                          "op": "eq",
+                          "args": [
+                            "$route.direction",
+                            "zero-for-one"
+                          ]
+                        },
+                        "4295128740",
+                        "1461446703485210103287273052203988822378723970341"
+                      ]
+                    }
+                  },
+                  "$descriptor.hookData"
+                ],
+                "save": {
+                  "swapDelta": 0
+                }
+              }
+            },
+            {
+              "id": "delta",
+              "math": {
+                "model": {
+                  "op": "if",
+                  "args": [
+                    {
+                      "op": "eq",
+                      "args": [
+                        "$route.direction",
+                        "zero-for-one"
+                      ]
+                    },
+                    "deltaZero",
+                    "deltaOne"
+                  ]
+                },
+                "inputs": {
+                  "delta": {
+                    "runtime": "swapDelta"
+                  }
+                },
+                "outputs": {
+                  "output": "takeAmount",
+                  "debt": "settleDebt",
+                  "outputHigh": "outputHigh"
+                },
+                "checks": [
+                  {
+                    "left": {
+                      "runtime": "outputHigh"
+                    },
+                    "operator": "eq",
+                    "right": 0
+                  }
+                ]
+              }
+            },
+            {
+              "id": "take",
+              "call": {
+                "target": "$descriptor.managerBinding.manager",
+                "signature": "function take(address currency,address recipient,uint256 amount)",
+                "args": [
+                  "$route.tokenOut",
+                  "$recipient",
+                  {
+                    "runtime": "takeAmount"
+                  }
+                ]
+              }
+            },
+            {
+              "id": "sync",
+              "call": {
+                "target": "$descriptor.managerBinding.manager",
+                "signature": "function sync(address currency)",
+                "args": [
+                  "$route.tokenIn"
+                ]
+              }
+            },
+            {
+              "id": "pay",
+              "when": {
+                "op": "not",
+                "args": [
+                  {
+                    "op": "sameAddress",
+                    "args": [
+                      "$route.tokenIn",
+                      "0x0000000000000000000000000000000000000000"
+                    ]
+                  }
+                ]
+              },
+              "call": {
+                "target": "$route.tokenIn",
+                "signature": "function transfer(address to,uint256 amount) returns (bool)",
+                "args": [
+                  "$descriptor.managerBinding.manager",
+                  {
+                    "runtime": "settleDebt"
+                  }
+                ],
+                "save": {
+                  "paid": 0
+                },
+                "checks": [
+                  {
+                    "left": {
+                      "runtime": "paid"
+                    },
+                    "operator": "eq",
+                    "right": true
+                  }
+                ]
+              }
+            },
+            {
+              "id": "settleToken",
+              "when": {
+                "op": "not",
+                "args": [
+                  {
+                    "op": "sameAddress",
+                    "args": [
+                      "$route.tokenIn",
+                      "0x0000000000000000000000000000000000000000"
+                    ]
+                  }
+                ]
+              },
+              "call": {
+                "target": "$descriptor.managerBinding.manager",
+                "signature": "function settle() payable returns (uint256)",
+                "args": [],
+                "save": {
+                  "settledToken": 0
+                },
+                "checks": [
+                  {
+                    "left": {
+                      "runtime": "settledToken"
+                    },
+                    "operator": "eq",
+                    "right": {
+                      "runtime": "settleDebt"
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "id": "settleNative",
+              "when": {
+                "op": "sameAddress",
+                "args": [
+                  "$route.tokenIn",
+                  "0x0000000000000000000000000000000000000000"
+                ]
+              },
+              "call": {
+                "target": "$descriptor.managerBinding.manager",
+                "signature": "function settle() payable returns (uint256)",
+                "args": [],
+                "value": {
+                  "runtime": "settleDebt"
+                },
+                "save": {
+                  "settledNative": 0
+                },
+                "checks": [
+                  {
+                    "left": {
+                      "runtime": "settledNative"
+                    },
+                    "operator": "eq",
+                    "right": {
+                      "runtime": "settleDebt"
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "runtimeMath": {
+    "version": 1,
+    "entries": {
+      "negate": {
+        "model": "univ4:negate",
+        "version": 1
+      },
+      "deltaZero": {
+        "model": "univ4:delta-zero-for-one",
+        "version": 1
+      },
+      "deltaOne": {
+        "model": "univ4:delta-one-for-zero",
+        "version": 1
+      }
+    },
+    "models": [
+      {
+        "id": "univ4:negate",
+        "version": 1,
+        "inputs": [
+          "amount"
+        ],
+        "outputs": [
+          "negative",
+          "high"
+        ],
+        "operations": [
+          {
+            "name": "high",
+            "op": "shr",
+            "left": {
+              "input": "amount"
+            },
+            "right": {
+              "constant": "127"
+            }
+          },
+          {
+            "name": "negative",
+            "op": "neg",
+            "left": {
+              "input": "amount"
+            },
+            "right": {
+              "constant": "0"
+            }
+          }
+        ]
+      },
+      {
+        "id": "univ4:delta-zero-for-one",
+        "version": 1,
+        "inputs": [
+          "delta"
+        ],
+        "outputs": [
+          "output",
+          "debt",
+          "outputHigh"
+        ],
+        "operations": [
+          {
+            "name": "high",
+            "op": "shr",
+            "left": {
+              "input": "delta"
+            },
+            "right": {
+              "constant": "128"
+            }
+          },
+          {
+            "name": "output",
+            "op": "and",
+            "left": {
+              "input": "delta"
+            },
+            "right": {
+              "constant": "340282366920938463463374607431768211455"
+            }
+          },
+          {
+            "name": "debtRaw",
+            "op": "and",
+            "left": {
+              "local": "high"
+            },
+            "right": {
+              "constant": "340282366920938463463374607431768211455"
+            }
+          },
+          {
+            "name": "debtBase",
+            "op": "sub",
+            "left": {
+              "constant": "340282366920938463463374607431768211456"
+            },
+            "right": {
+              "local": "debtRaw"
+            }
+          },
+          {
+            "name": "debt",
+            "op": "and",
+            "left": {
+              "local": "debtBase"
+            },
+            "right": {
+              "constant": "340282366920938463463374607431768211455"
+            }
+          },
+          {
+            "name": "outputHigh",
+            "op": "shr",
+            "left": {
+              "local": "output"
+            },
+            "right": {
+              "constant": "127"
+            }
+          }
+        ]
+      },
+      {
+        "id": "univ4:delta-one-for-zero",
+        "version": 1,
+        "inputs": [
+          "delta"
+        ],
+        "outputs": [
+          "output",
+          "debt",
+          "outputHigh"
+        ],
+        "operations": [
+          {
+            "name": "high",
+            "op": "shr",
+            "left": {
+              "input": "delta"
+            },
+            "right": {
+              "constant": "128"
+            }
+          },
+          {
+            "name": "low",
+            "op": "and",
+            "left": {
+              "input": "delta"
+            },
+            "right": {
+              "constant": "340282366920938463463374607431768211455"
+            }
+          },
+          {
+            "name": "output",
+            "op": "and",
+            "left": {
+              "local": "high"
+            },
+            "right": {
+              "constant": "340282366920938463463374607431768211455"
+            }
+          },
+          {
+            "name": "debtBase",
+            "op": "sub",
+            "left": {
+              "constant": "340282366920938463463374607431768211456"
+            },
+            "right": {
+              "local": "low"
+            }
+          },
+          {
+            "name": "debt",
+            "op": "and",
+            "left": {
+              "local": "debtBase"
+            },
+            "right": {
+              "constant": "340282366920938463463374607431768211455"
+            }
+          },
+          {
+            "name": "outputHigh",
+            "op": "shr",
+            "left": {
+              "local": "output"
+            },
+            "right": {
+              "constant": "127"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "sourceRefreshPolicy": null
+}

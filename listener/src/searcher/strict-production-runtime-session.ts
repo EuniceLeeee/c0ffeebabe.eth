@@ -1885,6 +1885,16 @@ export class StrictProductionRuntimeSession {
     const ids=this.#logical.recipes.get(id)!.map(requiredCanonicalEdgeId).filter(p=>this.#bindings.has(p));
     return Object.freeze(chosen&&ids.includes(chosen as CanonicalEdgeId)?[chosen,...ids.filter(p=>p!==chosen)]:ids);
   }
+  ownsExecutionVariant(edge:TokenEdge,variantId:string):boolean{
+    const edgeId=requiredCanonicalEdgeId(edge);
+    if(this.#logical){
+      this.#logical.checked(edge);
+      const resolved=this.#logical.paidAliases.get(edgeId)?.get(variantId)??variantId;
+      return this.#logical.owner.get(resolved)===this.#logical.publicEdges.get(edgeId)&&
+        this.#bindings.has(resolved as CanonicalEdgeId);
+    }
+    return variantId===edgeId&&this.#bindings.has(edgeId);
+  }
   confirmExecutionVariant(edge:TokenEdge,variantId:string):void {
     this.#runtime.generationFence.assertCurrent(this.source.generation,this.source);
     const binding=this.#resolve(edge,variantId);

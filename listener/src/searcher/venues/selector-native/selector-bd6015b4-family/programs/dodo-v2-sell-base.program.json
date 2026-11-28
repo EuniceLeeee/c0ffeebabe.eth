@@ -1,0 +1,70 @@
+{
+  "format": "selector-program/v1",
+  "id": "dodo-v2-sell-base",
+  "route": {
+    "id": "sell-base"
+  },
+  "directOutput": true,
+  "steps": [
+    {
+      "id": "transferInput",
+      "call": {
+        "target": "$route.tokenIn",
+        "signature": "function transfer(address, uint256) returns (bool)",
+        "args": [
+          "$target",
+          {
+            "runtime": "amountIn"
+          }
+        ]
+      }
+    },
+    {
+      "id": "sell",
+      "call": {
+        "target": "$target",
+        "signature": "function sellBase(address) returns (uint256)",
+        "args": [
+          "$recipient"
+        ],
+        "save": {
+          "sellOut": 0
+        }
+      }
+    }
+  ],
+  "effects": [
+    {
+      "kind": "debit",
+      "token": "$route.tokenIn",
+      "account": "$executor",
+      "equals": {
+        "runtime": "amountIn"
+      }
+    },
+    {
+      "kind": "credit",
+      "token": "$route.tokenOut",
+      "account": "$recipient",
+      "equals": {
+        "runtime": "sellOut"
+      },
+      "minimum": "$minAmountOut"
+    },
+    {
+      "kind": "unchanged-token",
+      "token": "$route.tokenIn",
+      "account": "$recipient",
+      "when": "$externalRecipient"
+    },
+    {
+      "kind": "unchanged-token",
+      "token": "$route.tokenOut",
+      "account": "$executor",
+      "when": "$externalRecipient"
+    },
+    {
+      "kind": "unchanged-native"
+    }
+  ]
+}

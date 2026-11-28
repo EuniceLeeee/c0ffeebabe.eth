@@ -1,6 +1,7 @@
 import { initializeSqlLiveProducer } from "./sql-live-intake.js";
 import { guardSqlSelectedAuthority } from "./sql-live-selected-authority.js";
 import { startupPriceSessions, type SqlStartupPriceTrials } from "./sql-startup-price-sessions.js";
+import { defaultProgramBindingStore } from "./venues/selector-program-bindings.js";
 import { assertSqlSourcePricePublication } from "./sql-selector-startup-check.js";
 import { NodeStrictClient } from "./simulator/node-strict-client.js";
 import { createNodeFundingCache } from "./simulator/node-input-funding.js";
@@ -2363,10 +2364,17 @@ async function main(): Promise<void> {
       await priceRuntime.currentRuntimeCoordinator.restoreHistoricalBaseline(restored.pricing, {
         graph: view(restored.pricing.pricing), rawGraph: view(restored.pricing.raw), weth: ADDR.WETH,
         onVerifiedEffectiveRestore:(table,restoredGraph)=>{
-          if(store.ownsAnchoredEffectiveTable(restored,table))
+          if(store.ownsAnchoredEffectiveTable(restored,table)){
             bindVerifiedSqlNativePoolRestore(table,restoredGraph.edges,{number:restoredGraph.sourceBlock,
               hash:restoredGraph.sourceBlockHash,generation:restoredGraph.generation},
             (edge,variant)=>strictRuntimeRoot.ownsSqlMarketVariant(edge,variant));
+            for(const [edgeId,row] of table.rows){
+              const v=row.status==="quoted"?row.executionVerification?.variantId:undefined;
+              if(v&&v.startsWith("sql-source-template:v1:")){
+                defaultProgramBindingStore.bind(edgeId,`parameters:${v.slice("sql-source-template:v1:".length)}`);
+              }
+            }
+          }
         },
         control: { signal: blockScanRuntimeAbort.signal, deadlineAtMs: Date.now() + blockScanStartupWarmBudgetMs },
       });

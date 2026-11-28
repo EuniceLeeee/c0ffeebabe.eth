@@ -393,35 +393,6 @@
     },
     {
       "type": "execution",
-      "projection": {
-        "descriptor": {
-          "pool": {
-            "op": "lower",
-            "args": [
-              {
-                "op": "address",
-                "args": [
-                  "$target"
-                ]
-              }
-            ]
-          },
-          "token0": "$binding.token0",
-          "token1": "$binding.token1",
-          "feeRule": {
-            "kind": "constant-bps",
-            "feeBps": {
-              "op": "uint",
-              "args": [
-                "30"
-              ]
-            }
-          },
-          "quoteModel": {
-            "kind": "constant-product"
-          }
-        }
-      },
       "routes": {
         "target": {
           "op": "get",
@@ -1141,7 +1112,6 @@
           }
         }
       },
-      "refreshPolicy": "on-touch",
       "runtimeMath": {
         "version": 1,
         "entries": {
@@ -1579,6 +1549,36 @@
           },
           "amountOut": {
             "runtime": "amountOut"
+          }
+        }
+      },
+      "refreshPolicy": "on-touch",
+      "projection": {
+        "descriptor": {
+          "pool": {
+            "op": "lower",
+            "args": [
+              {
+                "op": "address",
+                "args": [
+                  "$target"
+                ]
+              }
+            ]
+          },
+          "token0": "$binding.token0",
+          "token1": "$binding.token1",
+          "feeRule": {
+            "kind": "constant-bps",
+            "feeBps": {
+              "op": "uint",
+              "args": [
+                "30"
+              ]
+            }
+          },
+          "quoteModel": {
+            "kind": "constant-product"
           }
         }
       }

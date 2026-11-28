@@ -255,13 +255,14 @@ export function normalizeSelectorNativeExecutionDefinition(raw: unknown): Select
   if(value.directState||value.programs.some(p=>p.type!==undefined)){
     if(value.programs.some(p=>p.type!=='independentIdentity'&&p.type!=='execution'))
       throw Error('source selector definition programs must declare explicit identity or execution roles');
-    if(value.programs.filter(p=>p.type==='execution').length!==1)
-      throw Error('selector source definition requires exactly one execution program');
+    const execCount=value.programs.filter(p=>p.type==='execution').length;
+    if(execCount<1||execCount>16)
+      throw Error('selector source definition requires 1..16 execution programs');
   }
   if(value.directState){
     const state=value.directState;
     const executable=selectorExecutionPrograms(value);
-    if(executable.length!==1||executable.some(p=>!p.execution||p.routes?.resources||
+    if(executable.length<1||executable.length>16||executable.some(p=>!p.execution||p.routes?.resources||
       p.runtimeEvidence||p.dependencies||p.state||selectorProgramProjection(p)?.descriptorReads||
       (selectorProgramProjection(p)?.stateBinding?.poolNamespace??undefined)!==state.poolNamespace))
       throw Error("selector direct execution state requires standalone programs and declared physical pool scope");

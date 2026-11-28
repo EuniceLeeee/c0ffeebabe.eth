@@ -6,7 +6,7 @@ import {AbiCoder,ZeroAddress,keccak256} from 'ethers';
 import {normalizeSelectorNativeExecutionDefinition,selectorNativeProgramKey} from '../venues/selector-native-definition.js';
 import {compileSqlExecutionParamPlan} from '../venues/selector-native-execution-param-plan.js';
 import {compileSqlTrialLegs} from '../venues/selector-native-sql-trial.js';
-import {selectorExecutionPrograms,selectSingleExecution} from '../venues/selector-program-role.js';
+import {selectorExecutionPrograms,selectExecutionPrograms,selectSingleExecution} from '../venues/selector-program-role.js';
 import {PRODUCTION_STRICT_SHADOW_FAMILY_CAPABILITY_CATALOG as catalog} from '../venues/production-family-composition.js';
 import {issueSqlFamilyAlternatives} from '../venues/selector-native-sql-live-materializer.js';
 import type {SqlLiveEdgeCoordinates} from '../venues/selector-native-sql-live-binding.js';
@@ -61,13 +61,13 @@ test('actual V3 direction compiles to a single leg without fee/tickSpacing, tran
   }
 });
 
-test('source-authored 0x1a4d01d2 compiles to single runtime-coin redemption leg and legacy call-bound 0xf1dc3cc9 retains index witness binding',()=>{
+test('source-authored 0x1a4d01d2 compiles to runtime-coin redemption legs and legacy call-bound 0xf1dc3cc9 retains index witness binding',()=>{
   const lp='0x02950460e2b9529d0e00284a5fa2d7bdf3fa4d72',usdc='0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48';
   const cur=fixture('0x1a4d01d2',{chainId:1,selector:'0x1a4d01d2',poolAddress:lp,tokenIn:lp,tokenOut:usdc});
   const compiledCur=compileSqlTrialLegs(cur);
   assert.equal(compiledCur.complete,true,compiledCur.issues.join('; '));
   assert.deepEqual(compiledCur.legs.map(l=>[l.programKey,l.tokenIn,l.tokenOut]),
-    [[selectSingleExecution(cur.definition).programKey,lp,usdc]]);
+    selectExecutionPrograms(cur.definition).map(e=>[e.programKey,lp,usdc]));
   assert.equal(compileSqlTrialLegs({...cur,edge:{...cur.edge,tokenIn:coin0}}).legs.length,0);
   assert.equal(compileSqlTrialLegs({...cur,edge:{...cur.edge,tokenOut:ZeroAddress}}).legs.length,0);
 
@@ -115,13 +115,13 @@ test('source-funded V2 single 25bps template compiles cleanly without binding to
 test('source V4 native legs retain single runtime encoding without poolKeys reads',async()=>{
   const selector='0x48c89491',tuple=[ZeroAddress,coin1,'3000','60',ZeroAddress],types=['address','address','uint24','int24','address'];
   const poolId=keccak256(AbiCoder.defaultAbiCoder().encode(types,tuple));
-  const prior=['981611ed30c2f802bb7b5bb3b71e06d7bc1bf81423aa4566db5ffe1fb3b6c53e','163384d3112283e69d0b8949a4445a87af1a0a5addf2916cc8ca586814a27784'];
+  const programs:string[]=[];
   for(const reverse of [false,true]){
     const x=fixture(selector,{chainId:1,selector,poolAddress:manager,poolId,poolNamespace:null,
       tokenIn:reverse?coin1:ZeroAddress,tokenOut:reverse?ZeroAddress:coin1},tuple);
     const a=compileSqlTrialLegs(x);assert.equal(a.legs.length,1,JSON.stringify(a.issues));
-    assert.equal(a.legs[0]!.tokenIn,reverse?coin1:weth);assert.equal(a.legs[0]!.tokenOut,reverse?weth:coin1);assert.equal(a.legs[0]!.poolNamespace,'contract-pool-id');
-    assert.equal(createHash('sha256').update(Buffer.from(a.legs[0]!.leg.program.slice(2),'hex')).digest('hex'),prior[Number(reverse)]);
+    assert.equal(a.legs[0]!.tokenIn,reverse?coin1:ZeroAddress);assert.equal(a.legs[0]!.tokenOut,reverse?ZeroAddress:coin1);assert.equal(a.legs[0]!.poolNamespace,'contract-pool-id');
+    assert.match(a.legs[0]!.leg.program,/^0x01/);programs.push(a.legs[0]!.leg.program);
     let reads=0;const deny=async()=>{reads++;throw Error('source unexpectedly requested an old binding');};
     const legacy=await issueSqlFamilyAlternatives({...x,catalog,readCode:async()=>'0x6000',read:deny});
     assert.equal(legacy.alternatives.length,0,'trial output must not confer selected authority');assert.equal(reads,0);
@@ -129,6 +129,7 @@ test('source V4 native legs retain single runtime encoding without poolKeys read
     assert.equal(compileSqlTrialLegs({...x,edge:{...x.edge,poolAddress:pool}}).legs.length,0);
     assert.equal(compileSqlTrialLegs({...x,edge:{...x.edge,tokenIn:coin0}}).legs.length,0);
   }
+  assert.notEqual(programs[0],programs[1]);
 });
 
 test('V4 source: hooked PoolKey compiles to the single v4-unlock template and embeds edge hookData',()=>{

@@ -1,0 +1,28 @@
+{
+  "format": "selector-program/v1",
+  "id": "xwin-withdraw",
+  "route": {
+    "protocolAction": "redeem"
+  },
+  "protectedAddresses": [
+    "$target",
+    "$route.tokenOut"
+  ],
+  "callerOnlyError": "xWIN withdraw pays caller",
+  "steps": [
+    {
+      "id": "withdraw",
+      "call": {
+        "target": "$target",
+        "signature": "function withdraw(uint256, uint32) returns (uint256)",
+        "args": [
+          {
+            "runtime": "amountIn"
+          },
+          0
+        ]
+      }
+    }
+  ],
+  "unchangedNative": true
+}

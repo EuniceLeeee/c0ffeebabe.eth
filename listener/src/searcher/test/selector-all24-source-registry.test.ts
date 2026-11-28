@@ -3,7 +3,8 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { compileSelectorExecutionSource } from "../build-selector-execution-source.js";
+import { compileSelectorExecutionSource, readSelectorProgramSourcesSync } from "../build-selector-execution-source.js";
+import { selectExecutionPrograms } from "../venues/selector-program-role.js";
 import { readSelectorDiscoveryRuleHash } from "../venues/selector-discovery-rule-hash.js";
 import { normalizeSelectorNativeExecutionDefinition } from "../venues/selector-native-definition.js";
 import { selectSingleExecution } from "../venues/selector-program-role.js";
@@ -18,6 +19,14 @@ test("every swap/protocol selector family with discover.mjs + edge-discovery.jso
 
   const discoveredSwapProtocol: string[] = [];
   const discoveredCredit: string[] = [];
+  const expectedPrograms: Record<string, number> = {
+    "selector-a6417ed6-family": 3,
+    "selector-44ee1986-family": 3,
+    "selector-3df02124-family": 3,
+    "selector-1a4d01d2-family": 3,
+    "selector-b72df5de-family": 2,
+  };
+  let multiProgramCount = 0;
 
   for (const dirName of dirs) {
     const tag = dirName.slice("selector-".length, "selector-".length + 8);
@@ -46,19 +55,33 @@ test("every swap/protocol selector family with discover.mjs + edge-discovery.jso
 
     const execSrc = JSON.parse(readFileSync(execSourcePath, "utf8"));
     const idSrc = JSON.parse(readFileSync(idSourcePath, "utf8"));
+    assert.equal(execSrc.format, "selector-execution-template/v1", `${dirName} must use unified selector-execution-template/v1`);
+    assert.equal(Object.hasOwn(execSrc, "template"), false, `${dirName} execution.source.json must be header-only without inline template`);
+    assert.equal(Object.hasOwn(execSrc, "recipes"), false, `${dirName} execution.source.json must not embed inline recipes`);
     const dirUrl = new URL(`../venues/selector-native/${dirName}/`, import.meta.url);
+    const programSources = readSelectorProgramSourcesSync(dirUrl);
     const ruleHash = await readSelectorDiscoveryRuleHash(dirUrl, scriptsUrl);
-    const compiled = compileSelectorExecutionSource(execSrc, ruleHash, idSrc);
+    const compiled = compileSelectorExecutionSource(execSrc, ruleHash, idSrc, programSources);
     assert.deepEqual(generated, compiled, `${dirName} generated IR differs from compiled source`);
 
     const def = normalizeSelectorNativeExecutionDefinition(compiled);
     assert(def.directState && def.directState.discoveryRuleHash === ruleHash, `${dirName} missing directState discoveryRuleHash`);
-    const single = selectSingleExecution(def);
-    assert(single.programKey.length > 0);
+    const execPrograms = selectExecutionPrograms(def);
+    assert.equal(
+      execPrograms.length,
+      expectedPrograms[dirName] ?? 1,
+      `${dirName} unexpected execution program count`,
+    );
+    if (execPrograms.length > 1) multiProgramCount++;
+    if (execPrograms.length === 1) {
+      const single = selectSingleExecution(def);
+      assert(single.programKey.length > 0);
+    }
     const idPrograms = def.programs.filter(p => p.type === "independentIdentity");
     assert(idPrograms.length >= 1, `${dirName} must compile at least one independentIdentity program`);
   }
 
+  assert.equal(multiProgramCount, 5, `expected 5 multi-program families, found ${multiProgramCount}`);
   assert.deepEqual(discoveredCredit, ["032d2276"]);
   assert.equal(discoveredSwapProtocol.length, 51);
 });

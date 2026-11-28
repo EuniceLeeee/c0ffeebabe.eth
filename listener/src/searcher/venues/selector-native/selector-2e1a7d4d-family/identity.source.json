@@ -6,11 +6,23 @@
     "enabled": true,
     "envKey": "SEARCHER_FAMILY_SELECTOR_2E1A7D4D_ENABLED"
   },
+  "allowNativeToken": true,
   "options": [
     {
       "id": "sett-withdraw",
       "tokenIn": "$target",
       "tokenOut": "function token() view returns (address)"
+    },
+    {
+      "id": "weth-withdraw",
+      "tokenIn": "$target",
+      "tokenOut": "$native",
+      "checks": [
+        {
+          "call": "function decimals() view returns (uint8)",
+          "equals": 18
+        }
+      ]
     }
   ]
 }

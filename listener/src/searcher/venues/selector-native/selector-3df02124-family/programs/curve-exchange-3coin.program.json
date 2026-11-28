@@ -1,0 +1,388 @@
+{
+  "format": "selector-program/v1",
+  "id": "curve-exchange-3coin",
+  "callerOnlyError": "4-arg curve exchange pays executor only",
+  "steps": [
+    {
+      "id": "coin0",
+      "static": true,
+      "call": {
+        "target": "$target",
+        "signature": "function coins(uint256) view returns (address)",
+        "args": [
+          0
+        ],
+        "save": {
+          "coin0": 0
+        }
+      }
+    },
+    {
+      "id": "coin1",
+      "static": true,
+      "call": {
+        "target": "$target",
+        "signature": "function coins(uint256) view returns (address)",
+        "args": [
+          1
+        ],
+        "save": {
+          "coin1": 0
+        }
+      }
+    },
+    {
+      "id": "coin2",
+      "static": true,
+      "call": {
+        "target": "$target",
+        "signature": "function coins(uint256) view returns (address)",
+        "args": [
+          2
+        ],
+        "save": {
+          "coin2": 0
+        }
+      }
+    },
+    {
+      "id": "indices",
+      "math": {
+        "model": "threeCoinIndices",
+        "inputs": {
+          "coin0": {
+            "runtime": "coin0"
+          },
+          "coin1": {
+            "runtime": "coin1"
+          },
+          "coin2": {
+            "runtime": "coin2"
+          },
+          "tokenIn": {
+            "op": "uint",
+            "args": [
+              "$route.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "uint",
+            "args": [
+              "$route.tokenOut"
+            ]
+          }
+        },
+        "outputs": {
+          "indexIn": "indexIn",
+          "indexOut": "indexOut"
+        }
+      }
+    },
+    {
+      "id": "exchange",
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "requireBool": true,
+        "verifyAllowance": true
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function exchange(int128, int128, uint256, uint256)",
+        "args": [
+          {
+            "runtime": "indexIn"
+          },
+          {
+            "runtime": "indexOut"
+          },
+          {
+            "runtime": "amountIn"
+          },
+          "$minAmountOut"
+        ]
+      }
+    }
+  ],
+  "creditAccount": "$recipient",
+  "unchangedNative": true,
+  "runtimeMath": {
+    "version": 1,
+    "entries": {
+      "threeCoinIndices": {
+        "model": "curve:3coin-only-indices",
+        "version": 1
+      }
+    },
+    "models": [
+      {
+        "id": "curve:3coin-only-indices",
+        "version": 1,
+        "inputs": [
+          "coin0",
+          "coin1",
+          "coin2",
+          "tokenIn",
+          "tokenOut"
+        ],
+        "outputs": [
+          "indexIn",
+          "indexOut"
+        ],
+        "operations": [
+          {
+            "name": "inIs0",
+            "op": "eq",
+            "left": {
+              "input": "coin0"
+            },
+            "right": {
+              "input": "tokenIn"
+            }
+          },
+          {
+            "name": "inIs1",
+            "op": "eq",
+            "left": {
+              "input": "coin1"
+            },
+            "right": {
+              "input": "tokenIn"
+            }
+          },
+          {
+            "name": "inIs2",
+            "op": "eq",
+            "left": {
+              "input": "coin2"
+            },
+            "right": {
+              "input": "tokenIn"
+            }
+          },
+          {
+            "name": "inSum01",
+            "op": "add",
+            "left": {
+              "local": "inIs0"
+            },
+            "right": {
+              "local": "inIs1"
+            }
+          },
+          {
+            "name": "inMatched",
+            "op": "add",
+            "left": {
+              "local": "inSum01"
+            },
+            "right": {
+              "local": "inIs2"
+            }
+          },
+          {
+            "name": "guardIn",
+            "op": "sub",
+            "left": {
+              "local": "inMatched"
+            },
+            "right": {
+              "constant": "1"
+            }
+          },
+          {
+            "name": "twoIn2",
+            "op": "mul",
+            "left": {
+              "constant": "2"
+            },
+            "right": {
+              "local": "inIs2"
+            }
+          },
+          {
+            "name": "rawIn",
+            "op": "add",
+            "left": {
+              "local": "inIs1"
+            },
+            "right": {
+              "local": "twoIn2"
+            }
+          },
+          {
+            "name": "inWithGuard",
+            "op": "add",
+            "left": {
+              "local": "rawIn"
+            },
+            "right": {
+              "local": "guardIn"
+            }
+          },
+          {
+            "name": "outIs0",
+            "op": "eq",
+            "left": {
+              "input": "coin0"
+            },
+            "right": {
+              "input": "tokenOut"
+            }
+          },
+          {
+            "name": "outIs1",
+            "op": "eq",
+            "left": {
+              "input": "coin1"
+            },
+            "right": {
+              "input": "tokenOut"
+            }
+          },
+          {
+            "name": "outIs2",
+            "op": "eq",
+            "left": {
+              "input": "coin2"
+            },
+            "right": {
+              "input": "tokenOut"
+            }
+          },
+          {
+            "name": "usesCoin2",
+            "op": "add",
+            "left": {
+              "local": "inIs2"
+            },
+            "right": {
+              "local": "outIs2"
+            }
+          },
+          {
+            "name": "guardCoin2",
+            "op": "sub",
+            "left": {
+              "local": "usesCoin2"
+            },
+            "right": {
+              "constant": "1"
+            }
+          },
+          {
+            "name": "indexIn",
+            "op": "add",
+            "left": {
+              "local": "inWithGuard"
+            },
+            "right": {
+              "local": "guardCoin2"
+            }
+          },
+          {
+            "name": "outSum01",
+            "op": "add",
+            "left": {
+              "local": "outIs0"
+            },
+            "right": {
+              "local": "outIs1"
+            }
+          },
+          {
+            "name": "outMatched",
+            "op": "add",
+            "left": {
+              "local": "outSum01"
+            },
+            "right": {
+              "local": "outIs2"
+            }
+          },
+          {
+            "name": "guardOut",
+            "op": "sub",
+            "left": {
+              "local": "outMatched"
+            },
+            "right": {
+              "constant": "1"
+            }
+          },
+          {
+            "name": "twoOut2",
+            "op": "mul",
+            "left": {
+              "constant": "2"
+            },
+            "right": {
+              "local": "outIs2"
+            }
+          },
+          {
+            "name": "rawOut",
+            "op": "add",
+            "left": {
+              "local": "outIs1"
+            },
+            "right": {
+              "local": "twoOut2"
+            }
+          },
+          {
+            "name": "sameIdx",
+            "op": "eq",
+            "left": {
+              "local": "indexIn"
+            },
+            "right": {
+              "local": "rawOut"
+            }
+          },
+          {
+            "name": "notSame",
+            "op": "sub",
+            "left": {
+              "constant": "1"
+            },
+            "right": {
+              "local": "sameIdx"
+            }
+          },
+          {
+            "name": "guardDistinct",
+            "op": "sub",
+            "left": {
+              "local": "notSame"
+            },
+            "right": {
+              "constant": "1"
+            }
+          },
+          {
+            "name": "outWithGuard",
+            "op": "add",
+            "left": {
+              "local": "rawOut"
+            },
+            "right": {
+              "local": "guardOut"
+            }
+          },
+          {
+            "name": "indexOut",
+            "op": "add",
+            "left": {
+              "local": "outWithGuard"
+            },
+            "right": {
+              "local": "guardDistinct"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

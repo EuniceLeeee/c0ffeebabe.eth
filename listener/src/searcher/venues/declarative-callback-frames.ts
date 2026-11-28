@@ -1,4 +1,4 @@
-import { AbiCoder, Interface, MaxUint256, getBytes, hexlify, type ParamType } from "ethers";
+import { AbiCoder, Interface, MaxUint256, ZeroAddress, getAddress, getBytes, hexlify, type ParamType } from "ethers";
 import { runtimeProgramScript, type RuntimeAmountProgram, type RuntimeSettlementRequest } from "../../adapters/runtime-amount-program.js";
 import { concatBytes, encodeReturn } from "../../encoder.js";
 import { assertPublicRuntimeCaptureName, encodeDeclarativeCall } from "./declarative-call-codec.js";
@@ -438,8 +438,13 @@ export function emitCallbackContinuation(program: RuntimeAmountProgram, spec: Fr
   const beforeIn = word({ runtime: "frameInputBefore" }), beforeOut = word({ runtime: "frameOutputBefore" });
   const recipientBefore = word({ runtime: "frameRecipientBefore" });
   const scratch = temp(), other = temp(), amount = word(context.request.paymentAmount);
-  const balance = (token: string, account: string, register: number) => program.call(token,
-    BALANCE.encodeFunctionData("balanceOf", [account]), { static: true }).load(register, 0);
+  const balance = (token: string, account: string, register: number) => {
+    if (getAddress(token) === ZeroAddress) {
+      if (getAddress(account) !== getAddress(context.executor)) throw new Error("native callback continuation requires executor balance");
+      return program.nativeBalance(register);
+    }
+    return program.call(token, BALANCE.encodeFunctionData("balanceOf", [account]), { static: true }).load(register, 0);
+  };
   if (!after) {
     const one = word(1n), minimum = word(context.minimum > 0n ? context.minimum : 1n);
     program.math("sub", scratch, debt, one).math("sub", scratch, 0, debt)

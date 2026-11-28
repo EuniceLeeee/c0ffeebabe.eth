@@ -1,0 +1,365 @@
+{
+  "format": "selector-program/v1",
+  "id": "fluid-dex-swap-in",
+  "projection": {
+    "descriptor": {
+      "allowNativeToken": true,
+      "pool": "$target",
+      "tokenIn": {
+        "op": "address",
+        "args": [
+          "$sqlEdge.tokenIn"
+        ]
+      },
+      "tokenOut": {
+        "op": "address",
+        "args": [
+          "$sqlEdge.tokenOut"
+        ]
+      },
+      "sentinelIn": {
+        "op": "if",
+        "args": [
+          {
+            "op": "sameAddress",
+            "args": [
+              "$sqlEdge.tokenIn",
+              "0x0000000000000000000000000000000000000000"
+            ]
+          },
+          "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          {
+            "op": "lower",
+            "args": [
+              {
+                "op": "address",
+                "args": [
+                  "$sqlEdge.tokenIn"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "sentinelOut": {
+        "op": "if",
+        "args": [
+          {
+            "op": "sameAddress",
+            "args": [
+              "$sqlEdge.tokenOut",
+              "0x0000000000000000000000000000000000000000"
+            ]
+          },
+          "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          {
+            "op": "lower",
+            "args": [
+              {
+                "op": "address",
+                "args": [
+                  "$sqlEdge.tokenOut"
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "routes": {
+    "target": "$descriptor.pool",
+    "directions": [
+      {
+        "id": "swap",
+        "enabled": true,
+        "tokenIn": "$descriptor.tokenIn",
+        "tokenOut": "$descriptor.tokenOut",
+        "taxonomy": {
+          "slotKind": "swap"
+        },
+        "fields": {
+          "pool": "$descriptor.pool",
+          "sentinelIn": "$descriptor.sentinelIn",
+          "sentinelOut": "$descriptor.sentinelOut"
+        }
+      }
+    ],
+    "venue": {
+      "kind": "address-pool",
+      "pool": {
+        "op": "lower",
+        "args": [
+          {
+            "op": "address",
+            "args": [
+              "$descriptor.pool"
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "directOutput": true,
+  "preflight": [
+    {
+      "target": "$target",
+      "signature": "function constantsView() view returns ((uint256 dexId,address liquidity,address factory,(address shift,address admin,address colOperations,address debtOperations,address perfectOperationsAndSwapOut) implementations,address deployerContract,address token0,address token1,bytes32 supplyToken0Slot,bytes32 borrowToken0Slot,bytes32 supplyToken1Slot,bytes32 borrowToken1Slot,bytes32 exchangePriceToken0Slot,bytes32 exchangePriceToken1Slot,uint256 oracleMapping))",
+      "args": [],
+      "save": {
+        "constToken0": 9,
+        "constToken1": 10
+      }
+    }
+  ],
+  "steps": [
+    {
+      "id": "resolveDirection",
+      "math": {
+        "model": "fluidDir",
+        "inputs": {
+          "t0": {
+            "runtime": "constToken0"
+          },
+          "t1": {
+            "runtime": "constToken1"
+          },
+          "wantIn": {
+            "op": "uint",
+            "args": [
+              "$route.sentinelIn"
+            ]
+          },
+          "wantOut": {
+            "op": "uint",
+            "args": [
+              "$route.sentinelOut"
+            ]
+          }
+        },
+        "outputs": {
+          "swap0To1": "swap0To1",
+          "matched": "pairMatched"
+        },
+        "checks": [
+          {
+            "left": {
+              "runtime": "pairMatched"
+            },
+            "operator": "eq",
+            "right": 1
+          }
+        ]
+      }
+    },
+    {
+      "id": "swapNative",
+      "when": {
+        "op": "sameAddress",
+        "args": [
+          "$route.tokenIn",
+          "0x0000000000000000000000000000000000000000"
+        ]
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function swapIn(bool, uint256, uint256, address) payable returns (uint256)",
+        "args": [
+          {
+            "runtime": "swap0To1"
+          },
+          {
+            "runtime": "amountIn"
+          },
+          "$minAmountOut",
+          "$recipient"
+        ],
+        "value": {
+          "runtime": "amountIn"
+        },
+        "save": {
+          "swapOut": 0
+        }
+      }
+    },
+    {
+      "id": "swapErc20",
+      "when": {
+        "op": "not",
+        "args": [
+          {
+            "op": "sameAddress",
+            "args": [
+              "$route.tokenIn",
+              "0x0000000000000000000000000000000000000000"
+            ]
+          }
+        ]
+      },
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "verifyAllowance": true
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function swapIn(bool, uint256, uint256, address) payable returns (uint256)",
+        "args": [
+          {
+            "runtime": "swap0To1"
+          },
+          {
+            "runtime": "amountIn"
+          },
+          "$minAmountOut",
+          "$recipient"
+        ],
+        "save": {
+          "swapOut": 0
+        }
+      }
+    }
+  ],
+  "effects": [
+    {
+      "kind": "debit",
+      "token": "$route.tokenIn",
+      "account": "$executor",
+      "equals": {
+        "runtime": "amountIn"
+      }
+    },
+    {
+      "kind": "credit",
+      "token": "$route.tokenOut",
+      "account": "$recipient",
+      "minimum": "$minAmountOut",
+      "when": {
+        "op": "sameAddress",
+        "args": [
+          "$route.tokenOut",
+          "0x0000000000000000000000000000000000000000"
+        ]
+      }
+    },
+    {
+      "kind": "credit",
+      "token": "$route.tokenOut",
+      "account": "$recipient",
+      "equals": {
+        "runtime": "swapOut"
+      },
+      "minimum": "$minAmountOut",
+      "when": {
+        "op": "not",
+        "args": [
+          {
+            "op": "sameAddress",
+            "args": [
+              "$route.tokenOut",
+              "0x0000000000000000000000000000000000000000"
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "runtimeMath": {
+    "version": 1,
+    "entries": {
+      "fluidDir": {
+        "model": "fluid:pair-direction",
+        "version": 1
+      }
+    },
+    "models": [
+      {
+        "id": "fluid:pair-direction",
+        "version": 1,
+        "inputs": [
+          "t0",
+          "t1",
+          "wantIn",
+          "wantOut"
+        ],
+        "outputs": [
+          "swap0To1",
+          "matched"
+        ],
+        "operations": [
+          {
+            "name": "in0",
+            "op": "eq",
+            "left": {
+              "input": "t0"
+            },
+            "right": {
+              "input": "wantIn"
+            }
+          },
+          {
+            "name": "out1",
+            "op": "eq",
+            "left": {
+              "input": "t1"
+            },
+            "right": {
+              "input": "wantOut"
+            }
+          },
+          {
+            "name": "swap0To1",
+            "op": "mul",
+            "left": {
+              "local": "in0"
+            },
+            "right": {
+              "local": "out1"
+            }
+          },
+          {
+            "name": "in1",
+            "op": "eq",
+            "left": {
+              "input": "t1"
+            },
+            "right": {
+              "input": "wantIn"
+            }
+          },
+          {
+            "name": "out0",
+            "op": "eq",
+            "left": {
+              "input": "t0"
+            },
+            "right": {
+              "input": "wantOut"
+            }
+          },
+          {
+            "name": "swap1To0",
+            "op": "mul",
+            "left": {
+              "local": "in1"
+            },
+            "right": {
+              "local": "out0"
+            }
+          },
+          {
+            "name": "matched",
+            "op": "add",
+            "left": {
+              "local": "swap0To1"
+            },
+            "right": {
+              "local": "swap1To0"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

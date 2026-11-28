@@ -1,0 +1,76 @@
+{
+  "format": "selector-program/v1",
+  "id": "unwrap-to",
+  "route": {
+    "id": "unwrap-to",
+    "protocolAction": "unwrap"
+  },
+  "directOutput": true,
+  "protectedAddresses": [
+    "$target",
+    "$route.tokenOut"
+  ],
+  "steps": [
+    {
+      "id": "convertTo",
+      "call": {
+        "target": "$target",
+        "signature": "function unwrapTo(uint256, address) returns (uint256)",
+        "args": [
+          {
+            "runtime": "amountIn"
+          },
+          "$recipient"
+        ],
+        "save": {
+          "converted": 0
+        },
+        "checks": [
+          {
+            "left": {
+              "runtime": "converted"
+            },
+            "operator": "eq",
+            "right": {
+              "runtime": "amountIn"
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "effects": [
+    {
+      "kind": "debit",
+      "token": "$route.tokenIn",
+      "account": "$executor",
+      "equals": {
+        "runtime": "amountIn"
+      }
+    },
+    {
+      "kind": "credit",
+      "token": "$route.tokenOut",
+      "account": "$recipient",
+      "equals": {
+        "runtime": "amountIn"
+      },
+      "minimum": "$minAmountOut"
+    },
+    {
+      "kind": "unchanged-token",
+      "token": "$route.tokenIn",
+      "account": "$recipient",
+      "when": "$externalRecipient"
+    },
+    {
+      "kind": "unchanged-token",
+      "token": "$route.tokenOut",
+      "account": "$executor",
+      "when": "$externalRecipient"
+    },
+    {
+      "kind": "unchanged-native"
+    }
+  ]
+}

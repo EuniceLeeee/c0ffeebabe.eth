@@ -1,0 +1,42 @@
+{
+  "format": "selector-program/v1",
+  "id": "univ1-ad65d76d",
+  "allowNativeToken": true,
+  "route": {
+    "id": "buy"
+  },
+  "directOutput": true,
+  "contextChecks": [
+    {
+      "condition": {
+        "op": "sameAddress",
+        "args": [
+          "$route.tokenIn",
+          "0x0000000000000000000000000000000000000000"
+        ]
+      },
+      "error": "ethToTokenTransferInput requires native ETH tokenIn (0x0)"
+    }
+  ],
+  "steps": [
+    {
+      "id": "buySwap",
+      "call": {
+        "target": "$target",
+        "signature": "function ethToTokenTransferInput(uint256, uint256, address) payable returns (uint256)",
+        "args": [
+          1,
+          "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+          "$recipient"
+        ],
+        "value": {
+          "runtime": "amountIn"
+        },
+        "save": {
+          "boughtTokens": 0
+        }
+      }
+    }
+  ],
+  "creditReturn": "boughtTokens"
+}

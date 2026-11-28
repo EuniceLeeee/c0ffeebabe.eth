@@ -242,6 +242,7 @@
     "searcher:node-rpc-simulation": "node --import tsx src/searcher/test/node-rpc-simulation.ts",
     "check:bigquery-json-cloud": "node ../scripts/ready-discovery-udf-smoke.mjs",
     "test": "node --import tsx scripts/test-family.mjs",
+    "test:selector-real-tx": "node --import tsx --test src/searcher/test/selector-real-tx-replay.test.ts",
     "test:selector-routes": "node --import tsx --test src/searcher/test/selector-*.test.ts",
     "ready": "node --import tsx src/searcher/ready-family-update-cli.ts",
     "check:selector-json": "node --import tsx src/searcher/build-family-capability-manifest.ts --check",

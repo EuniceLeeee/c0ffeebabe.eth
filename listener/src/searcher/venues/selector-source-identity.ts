@@ -4,7 +4,7 @@ import {compileDeclarativeValues} from './declarative-values.js';
 import {compileDeclarativeReadFlow} from './declarative-read-flow.js';
 import {hashCanonical} from './canonical-value.js';
 import {selectorNativeProgramKey,type SelectorNativeExecutionDefinition} from './selector-native-definition.js';
-import {selectorProgramProjection,selectSingleExecution} from './selector-program-role.js';
+import {selectorProgramProjection,selectExecutionPrograms,findExecutionProgram} from './selector-program-role.js';
 import {validateSqlExecutionParamHints,SqlParamEvidenceMismatch} from './selector-native-sql-param-hints.js';
 import {selectorSourceParameters,sourceParameterOrigin} from './selector-source-parameters.js';
 import {assertSource} from './selector-execution-evidence.js';
@@ -116,6 +116,16 @@ export function createSelectorIdentityRequestReader(input:{source:CanonicalSourc
  };
 }
 
+function definitionAllowsNativeAssets(definition:SelectorNativeExecutionDefinition,execPrograms:readonly SelectorNativeExecutionDefinition['programs'][number][]):boolean{
+ const hasNativeExecAssets=execPrograms.some(program=>Array.isArray(program.routes?.directions)&&
+  program.routes.directions.some((d:any)=>d?.executionAssets!==undefined));
+ const hasIdentityNative=definition.programs.some(p=>p.type==='independentIdentity'&&record(p.binding?.descriptor)&&p.binding.descriptor.allowNativeToken===true);
+ const hasProjectionNative=execPrograms.some(program=>{
+  const projDesc=selectorProgramProjection(program)?.descriptor;
+  return record(projDesc)&&projDesc.allowNativeToken===true;
+ });
+ return Boolean(definition.managerCustody)||hasNativeExecAssets||hasIdentityNative||hasProjectionNative;
+}
 /** Independent direction/pool confirmation capability. Dispatch remains on the
  * caller's existing source-pinned scheduler; never selects among execution recipes. */
 export async function readSelectorSourceIdentity(input:{
@@ -127,15 +137,13 @@ export async function readSelectorSourceIdentity(input:{
 }):Promise<{readonly matches:readonly SelectorSourceIdentity[];readonly issues:readonly string[]}>{
  const {definition,edge,signal}=input,source=Object.freeze({...input.source});
  if(!definition.directState||edge.chainId!==1||edge.selector!==definition.selector)throw Error('source identity requires matching source-owned definition');
- const single=selectSingleExecution(definition);
+ const execEntries=selectExecutionPrograms(definition);
  const dh=definitionHashOf(definition),eh=edgeHash(edge),matches:SelectorSourceIdentity[]=[],issues:string[]=[];
  const identities=definition.programs.filter(p=>p.type==='independentIdentity');
  if(!identities.length)return freeze({matches:[],issues:[]});
 
  let target:string,edgeIn:string,edgeOut:string;
- const hasNativeExecAssets=Array.isArray(single.program.routes?.directions)&&
-  single.program.routes.directions.some((d:any)=>d?.executionAssets!==undefined);
- const allowNativeByDef=Boolean(definition.managerCustody)||hasNativeExecAssets;
+ const allowNativeByDef=definitionAllowsNativeAssets(definition,execEntries.map(e=>e.program));
  try{
   target=checkCanonicalAddress(edge.poolAddress,'edge.poolAddress',false);
   edgeIn=checkCanonicalAddress(edge.tokenIn,'edge.tokenIn',allowNativeByDef);
@@ -205,12 +213,14 @@ export async function readSelectorSourceIdentity(input:{
 }
 
 export function assertSelectorSourceIdentity(match:SelectorSourceIdentity,input:{
- readonly definition:SelectorNativeExecutionDefinition;readonly edge:SqlLiveEdgeCoordinates;readonly source:CanonicalSource;readonly programKey:string;
+ readonly definition:SelectorNativeExecutionDefinition;readonly edge:SqlLiveEdgeCoordinates;readonly source:CanonicalSource;readonly programKey?:string;
 }):void{
  const proof=issued.get(match);
- const single=selectSingleExecution(input.definition);
+ const execEntries=selectExecutionPrograms(input.definition);
+ const matchedExec=input.programKey===undefined?execEntries:execEntries.filter(e=>e.programKey===input.programKey);
  if(!proof||proof.definitionHash!==definitionHashOf(input.definition)||proof.edgeHash!==edgeHash(input.edge)||
-  single.programKey!==input.programKey)throw Error('source identity is unissued, foreign or does not match single execution');
+  matchedExec.length===0||(match.identityKey.startsWith('direct:parameters:')&&input.programKey!==undefined&&match.identityKey!==`direct:${input.programKey}`))
+  throw Error('source identity is unissued, foreign or does not match declared execution program');
  assertSource(match.source,input.source);
 }
 
@@ -238,15 +248,16 @@ export function issueDirectSelectorSourceIdentity(input:{
  readonly definition:SelectorNativeExecutionDefinition;
  readonly edge:SqlLiveEdgeCoordinates&{readonly executionParamEvidence?:unknown};
  readonly source:CanonicalSource;
+ readonly programKey?:string;
 }):{readonly matches:readonly SelectorSourceIdentity[];readonly issues:readonly string[]}{
  const {definition,edge}=input,source=Object.freeze({...input.source});
  if(!definition.directState||edge.chainId!==1||edge.selector!==definition.selector)throw Error('direct source identity requires matching source-owned definition');
- const single=selectSingleExecution(definition);
+ const execEntries=input.programKey!==undefined
+  ?[findExecutionProgram(definition,input.programKey)??(()=>{throw Error('unknown direct source execution program');})()]
+  :selectExecutionPrograms(definition);
  const dh=definitionHashOf(definition),eh=edgeHash(edge);
  let target:string,edgeIn:string,edgeOut:string;
- const hasNativeExecAssets=Array.isArray(single.program.routes?.directions)&&
-  single.program.routes.directions.some((d:any)=>d?.executionAssets!==undefined);
- const allowNativeByDef=Boolean(definition.managerCustody)||hasNativeExecAssets;
+ const allowNativeByDef=definitionAllowsNativeAssets(definition,execEntries.map(e=>e.program));
  try{
   target=checkCanonicalAddress(edge.poolAddress,'edge.poolAddress',false);
   edgeIn=checkCanonicalAddress(edge.tokenIn,'edge.tokenIn',allowNativeByDef);
@@ -272,12 +283,15 @@ export function issueDirectSelectorSourceIdentity(input:{
    const normalizedEv=record(rawEv)&&rawEv.consensus==='uniform'&&typeof rawEv.definitionSha256==='string'&&rawEv.definitionSha256!==liveSha
     ?{...rawEv,definitionSha256:liveSha}:rawEv;
    const hints=validateSqlExecutionParamHints({definition,edge,evidence:normalizedEv});
-   const hint=hints?.recipes.find(r=>r.programKey===single.programKey);
-   if(hint&&hint.verifiedTuple.size>0){
-    const tupleOnlyObserved=new Map([...hint.observed].filter(([k,v])=>v.kind==='pool-id-tuple'&&hint.verifiedTuple.has(k)));
-    if(tupleOnlyObserved.size>0){
-     const extracted=selectorSourceParameters(single.program,{...hint,observed:tupleOnlyObserved});
-     for(const [k,v] of Object.entries(extracted.binding))binding[k]=v;
+   for(const entry of execEntries){
+    const hint=hints?.recipes.find(r=>r.programKey===entry.programKey);
+    if(hint&&hint.verifiedTuple.size>0){
+     const tupleOnlyObserved=new Map([...hint.observed].filter(([k,v])=>v.kind==='pool-id-tuple'&&hint.verifiedTuple.has(k)));
+     if(tupleOnlyObserved.size>0){
+      const extracted=selectorSourceParameters(entry.program,{...hint,observed:tupleOnlyObserved});
+      for(const [k,v] of Object.entries(extracted.binding))binding[k]=v;
+      break;
+     }
     }
    }
   }catch(error){
@@ -285,8 +299,7 @@ export function issueDirectSelectorSourceIdentity(input:{
   }
  }
 
- const descriptorSpec=selectorProgramProjection(single.program)?.descriptor;
- const requiredRefs=collectBindingRefs(descriptorSpec);
+ const requiredRefs=execEntries.flatMap(entry=>collectBindingRefs(selectorProgramProjection(entry.program)?.descriptor));
  const needsToken01=requiredRefs.some(p=>p.length===1&&p[0]==='token0')&&requiredRefs.some(p=>p.length===1&&p[0]==='token1');
  if(needsToken01&&binding.token0===undefined&&binding.token1===undefined){
   if(edgeIn===ZeroAddress||edgeOut===ZeroAddress){
@@ -318,7 +331,7 @@ export function issueDirectSelectorSourceIdentity(input:{
   return freeze({matches:[],issues:[error instanceof Error?error.message:String(error)]});
  }
  const match:SelectorSourceIdentity=freeze({
-  identityKey:`direct:${single.programKey}`,
+  identityKey:execEntries.length===1?`direct:${execEntries[0]!.programKey}`:`direct:${definition.selector}`,
   source:{...source},
   binding: { ...binding },
   descriptor,

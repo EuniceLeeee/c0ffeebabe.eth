@@ -116,8 +116,8 @@ test("all 27 Group A selectors pass graph nomination, 0-RPC direct identity, and
     assert(definition.directState, `${selector} missing directState`);
     for (const edge of sampleEdgesFor(selector)) {
       const graph = selectorSourceGraphNomination(definition, edge);
-      const expectedIn = edge.tokenIn === ZeroAddress ? WETH : edge.tokenIn;
-      const expectedOut = edge.tokenOut === ZeroAddress ? WETH : edge.tokenOut;
+      const expectedIn = edge.tokenIn;
+      const expectedOut = edge.tokenOut;
       assert.equal(graph.tokenIn, expectedIn, `${selector} graph tokenIn`);
       assert.equal(graph.tokenOut, expectedOut, `${selector} graph tokenOut`);
 

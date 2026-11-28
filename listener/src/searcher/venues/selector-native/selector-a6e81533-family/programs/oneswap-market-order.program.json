@@ -1,0 +1,133 @@
+{
+  "format": "selector-program/v1",
+  "id": "oneswap-market-order",
+  "allowNativeToken": true,
+  "directOutput": true,
+  "steps": [
+    {
+      "id": "transferInput",
+      "when": {
+        "op": "not",
+        "args": [
+          {
+            "op": "sameAddress",
+            "args": [
+              "$route.tokenIn",
+              "0x0000000000000000000000000000000000000000"
+            ]
+          }
+        ]
+      },
+      "call": {
+        "target": "$route.tokenIn",
+        "signature": "function transfer(address, uint256) returns (bool)",
+        "args": [
+          "$target",
+          {
+            "runtime": "amountIn"
+          }
+        ]
+      }
+    },
+    {
+      "id": "marketOrderErc20",
+      "when": {
+        "op": "not",
+        "args": [
+          {
+            "op": "sameAddress",
+            "args": [
+              "$route.tokenIn",
+              "0x0000000000000000000000000000000000000000"
+            ]
+          }
+        ]
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function addMarketOrder(address, address, uint112) payable returns (uint256)",
+        "args": [
+          "$route.tokenIn",
+          "$recipient",
+          {
+            "runtime": "amountIn"
+          }
+        ],
+        "save": {
+          "marketReturn": 0
+        }
+      }
+    },
+    {
+      "id": "marketOrderNative",
+      "when": {
+        "op": "sameAddress",
+        "args": [
+          "$route.tokenIn",
+          "0x0000000000000000000000000000000000000000"
+        ]
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function addMarketOrder(address, address, uint112) payable returns (uint256)",
+        "args": [
+          "0x0000000000000000000000000000000000000000",
+          "$recipient",
+          {
+            "runtime": "amountIn"
+          }
+        ],
+        "value": {
+          "runtime": "amountIn"
+        },
+        "save": {
+          "marketReturn": 0
+        }
+      }
+    }
+  ],
+  "effects": [
+    {
+      "kind": "debit",
+      "token": "$route.tokenIn",
+      "account": "$executor",
+      "equals": {
+        "runtime": "amountIn"
+      }
+    },
+    {
+      "kind": "credit",
+      "token": "$route.tokenOut",
+      "account": "$recipient",
+      "minimum": "$minAmountOut",
+      "when": {
+        "op": "sameAddress",
+        "args": [
+          "$route.tokenOut",
+          "0x0000000000000000000000000000000000000000"
+        ]
+      }
+    },
+    {
+      "kind": "credit",
+      "token": "$route.tokenOut",
+      "account": "$recipient",
+      "equals": {
+        "runtime": "marketReturn"
+      },
+      "minimum": "$minAmountOut",
+      "when": {
+        "op": "not",
+        "args": [
+          {
+            "op": "sameAddress",
+            "args": [
+              "$route.tokenOut",
+              "0x0000000000000000000000000000000000000000"
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

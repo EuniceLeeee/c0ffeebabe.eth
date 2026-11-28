@@ -1,0 +1,31 @@
+{
+  "format": "selector-program/v1",
+  "id": "mint-uint256",
+  "route": {
+    "id": "mint",
+    "protocolAction": "wrap"
+  },
+  "callerOnlyError": "mint(uint256) credits caller only",
+  "steps": [
+    {
+      "id": "mint",
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "requireBool": true,
+        "verifyAllowance": true
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function mint(uint256)",
+        "args": [
+          {
+            "runtime": "amountIn"
+          }
+        ]
+      }
+    }
+  ],
+  "unchangedNative": true
+}

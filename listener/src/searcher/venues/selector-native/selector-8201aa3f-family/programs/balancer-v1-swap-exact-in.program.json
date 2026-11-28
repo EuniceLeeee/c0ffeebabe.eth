@@ -1,0 +1,32 @@
+{
+  "format": "selector-program/v1",
+  "id": "balancer-v1-swap-exact-in",
+  "callerOnlyError": "balancer v1 swapExactAmountIn pays caller only",
+  "steps": [
+    {
+      "id": "swap",
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "requireBool": true,
+        "verifyAllowance": true
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function swapExactAmountIn(address, uint256, address, uint256, uint256)",
+        "args": [
+          "$route.tokenIn",
+          {
+            "runtime": "amountIn"
+          },
+          "$route.tokenOut",
+          "$minAmountOut",
+          "115792089237316195423570985008687907853269984665640564039457584007913129639935"
+        ]
+      }
+    }
+  ],
+  "creditAccount": "$recipient",
+  "unchangedNative": true
+}

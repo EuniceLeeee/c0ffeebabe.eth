@@ -1,4 +1,4 @@
-import { Interface, MaxUint256, getAddress, hexlify, type ParamType } from "ethers";
+import { Interface, MaxUint256, ZeroAddress, getAddress, hexlify, type ParamType } from "ethers";
 import { RuntimeAmountProgram, encodeRuntimeAmountNode, runtimeProgramScript } from "../../adapters/runtime-amount-program.js";
 import { runtimeExecutor, runtimeLeg } from "./runtime-execution.js";
 import { executionNativeSides, runtimeDeferredAssetBoundary } from "../execution-asset-boundary.js";
@@ -98,6 +98,17 @@ function dynamic(value: unknown): value is { runtime: string } {
 }
 function scalarWord(type: ParamType): boolean {
   return /^(uint[0-9]*|int[0-9]*|address|bool|bytes[0-9]+)$/.test(type.type);
+}
+function isZeroToken(value: unknown): boolean {
+  return typeof value === "string" && /^0x[0-9a-fA-F]{40}$/.test(value) && getAddress(value) === ZeroAddress;
+}
+function directNativeSides(route: Value): { input: boolean; output: boolean } | null {
+  const legacy = executionNativeSides(route);
+  if (legacy) return legacy;
+  const input = isZeroToken(route?.tokenIn), output = isZeroToken(route?.tokenOut);
+  if (!input && !output) return null;
+  if (input && output) throw new Error("declared conversion requires distinct assets");
+  return { input, output };
 }
 
 /** Return captures address ABI words, including fixed arrays and static tuples.
@@ -489,15 +500,22 @@ export function buildDeclarativeExecutionProgram(
       definition.steps.some((step: Value) => step.frame !== undefined)))
     throw new Error("multiple output effects require plain funded execution");
   const same = (a: string, b: string) => getAddress(a) === getAddress(b);
-  const native = definition.version === 2 ? executionNativeSides(input.route) : null;
+  const legacyNative = definition.version === 2 ? executionNativeSides(input.route) : null;
+  const native = definition.version === 2 ? directNativeSides(input.route) : null;
   if (multipleOutputs && native) throw new Error("multiple output effects require ERC20 asset boundaries");
   // Sending value is a shared operation; a token-only route cannot subsidize
   // it from native inventory even if the JSON omits an unchanged-native row.
   if (definition.version === 2 && !native && !effects.some(effect => effect.kind === "unchanged-native"))
     effects.push({ kind: "unchanged-native" });
-  const bindsAsset = (effect: Value, side: "input" | "output") => native?.[side]
-    ? effect.asset === "native" && effect.token === undefined
-    : effect.asset !== "native" && same(effect.token, side === "input" ? input.route.tokenIn : input.route.tokenOut);
+  const bindsAsset = (effect: Value, side: "input" | "output") => {
+    const routeToken = side === "input" ? input.route.tokenIn : input.route.tokenOut;
+    if (legacyNative?.[side]) return effect.asset === "native" && effect.token === undefined;
+    if (isZeroToken(routeToken)) {
+      return (effect.asset === "native" && effect.token === undefined) ||
+        (effect.asset !== "native" && effect.token !== undefined && same(effect.token, ZeroAddress));
+    }
+    return effect.asset !== "native" && effect.token !== undefined && same(effect.token, routeToken);
+  };
   const fullInput = debit.length === 1 && dynamic(debit[0].equals) && debit[0].equals.runtime === "amountIn";
   const budgetInput = definition.version === 2 && debit.length === 1 && !fullInput &&
     dynamic(debit[0].maximum) && debit[0].maximum.runtime === "amountIn";
@@ -512,7 +530,7 @@ export function buildDeclarativeExecutionProgram(
   if (multipleOutputs) {
     const assets = new Set<string>();
     for (const effect of credits) {
-      if (effect.asset === "native" || !["route-output", "side-output"].includes(effect.role) ||
+      if (effect.asset === "native" || isZeroToken(effect.token) || !["route-output", "side-output"].includes(effect.role) ||
           ![input.executor, recipient].some(account => same(effect.account, account)) ||
           same(effect.token, input.route.tokenIn) || effect !== credit[0] && same(effect.token, input.route.tokenOut) ||
           effect !== credit[0] && effect.equals === undefined && effect.minimum === undefined)
@@ -539,10 +557,13 @@ export function buildDeclarativeExecutionProgram(
   // mandatory even if the declaration omitted them.
   if (quote && env.externalRecipient) {
     for (const [token, account] of [[input.route.tokenIn, recipient], [input.route.tokenOut, input.executor]]) {
-      if (!effects.some(effect => effect.kind === "unchanged-token" && same(effect.token, token) && same(effect.account, account)))
+      if (!isZeroToken(token) && !effects.some(effect => effect.kind === "unchanged-token" && same(effect.token, token) && same(effect.account, account)))
         effects.push({ kind: "unchanged-token", token, account });
     }
   }
+  const isEffectNative = (effect: Value): boolean =>
+    effect.kind === "unchanged-native" || effect.asset === "native" ||
+    (effect.token !== undefined && isZeroToken(effect.token));
   function validateEffect(effect: Value) {
       keys(effect, ["kind", "token", "account", "direction", "equals", "minimum", "when",
         ...(definition.version === 2 ? ["asset", "maximum", "role"] : [])], "effect");
@@ -552,20 +573,22 @@ export function buildDeclarativeExecutionProgram(
           !multipleOutputs && effect.role !== "route-output")) throw new Error("invalid asset effect role");
       if (effect.asset === "native" && (effect.token !== undefined || !same(effect.account, input.executor) ||
           !["debit", "credit", "unchanged-native"].includes(effect.kind))) throw new Error("native effects require executor balance");
+      if (effect.token !== undefined && isZeroToken(effect.token) && (effect.asset === "erc20" || !same(effect.account, input.executor) ||
+          !["debit", "credit", "unchanged-token"].includes(effect.kind))) throw new Error("native effects require executor balance");
   }
   effects.forEach(validateEffect);
   function captureEffects(items: readonly Value[], prefix: string) {
     for (const [index, effect] of items.entries()) {
       validateEffect(effect);
       operations.push({ kind: "capture", name: `${prefix}${index}Before`, token: effect.token, account: effect.account,
-        supply: effect.kind === "supply", native: effect.kind === "unchanged-native" || effect.asset === "native" });
+        supply: effect.kind === "supply", native: isEffectNative(effect) });
     }
   }
   function assertEffects(items: readonly Value[], prefix: string, routeEffects: boolean, positiveCredits = true) {
     for (const [index, effect] of items.entries()) {
       const before = `${prefix}${index}Before`, after = `${prefix}${index}After`, delta = `${prefix}${index}Delta`;
       operations.push({ kind: "capture", name: after, token: effect.token, account: effect.account,
-        supply: effect.kind === "supply", native: effect.kind === "unchanged-native" || effect.asset === "native" });
+        supply: effect.kind === "supply", native: isEffectNative(effect) });
       if (effect.kind.startsWith("unchanged-")) { check(reference(after), "eq", reference(before)); continue; }
       const increase = effect.kind === "credit" || effect.kind === "supply" && effect.direction === "increase";
       if (effect.kind === "supply" && !["increase", "decrease"].includes(effect.direction)) throw new Error("declared supply direction");
@@ -585,6 +608,7 @@ export function buildDeclarativeExecutionProgram(
       ...(definition.version === 2 ? ["amount"] : [])], "approval");
     const approval = rawApproval && (rawApproval.when === undefined || rawApproval.when) ? rawApproval : undefined;
     if (isStatic && approval) throw new Error("static declared step cannot approve");
+    if (approval && isZeroToken(approval.token)) throw new Error("native ETH cannot use ERC20 approval");
     const approvedAmount = approval?.amount ?? reference("amountIn");
     const approvalCall = (actual: boolean) => {
       if (!approval) return;
@@ -723,7 +747,7 @@ export function buildDeclarativeExecutionProgram(
           recipient: definition.framedSettlement!.recipient === "executor" ? input.executor : input.route.target,
           minimum: minAmountOut, fullInput: !budgetInput,
           ...(definition.framedSettlement!.returnedWords ? { returnedWords: definition.framedSettlement!.returnedWords }
-            : { expectedOutput: resolved(definition.framedSettlement!.expectedOutput) }), ...(native ? { native } : {}),
+            : { expectedOutput: resolved(definition.framedSettlement!.expectedOutput) }), ...(legacyNative ? { native: legacyNative } : {}),
           constraints: ([[debit[0], "debt"], [credit[0], "output"]] as const).flatMap(([effect, actual]) =>
             ([["equals", "eq"], ["minimum", "gte"], ["maximum", "lte"]] as const).flatMap(([field, operator]) =>
               effect[field] === undefined ? [] : [{ actual, operator, value: effect[field] }])),
@@ -941,7 +965,14 @@ function emit(operations: readonly Operation[], version: 1 | 2, frameSeeds?: { o
       emitDeclarativeCallbackFrame(operation.spec, { program, word, release, take, check: emitCheck,
         captureNative(name) { program.nativeBalance(save(name)); return reference(name); },
         capture(name, token, account) {
-          program.call(token, tokenAbi.encodeFunctionData("balanceOf", [account]), { static: true }).load(save(name), 0);
+          if (isZeroToken(token)) {
+            if (!operation.settlement || getAddress(account) !== getAddress(operation.settlement.executor)) {
+              throw new Error("native callback capture requires executor account");
+            }
+            program.nativeBalance(save(name));
+          } else {
+            program.call(token, tokenAbi.encodeFunctionData("balanceOf", [account]), { static: true }).load(save(name), 0);
+          }
           return reference(name);
         },
         call: (declaration, extra) => call(declaration, false, extra),
@@ -1112,12 +1143,15 @@ function validateSettlementDeclaration(definition: DeclarativeConversionExecutio
 }
 function supportsFramedAssets(definition: DeclarativeConversionExecution, input: Environment): boolean {
   if (definition.version !== 2 || !definition.framedSettlement) return false;
-  const native = executionNativeSides(input.route);
-  if (!native) return true;
-  const cb = (definition.framedSettlement.frame ?? definition.steps.at(-1)?.frame)?.callback;
-  return definition.framedSettlement.nativeBoundary === true &&
-    (!native.input || definition.framedSettlement.recipient === "executor") &&
-    cb?.steps.filter((step: any) => step.nativeBoundary?.kind === (native.input ? "unwrap-payment" : "wrap-output")).length === 1;
+  const legacy = executionNativeSides(input.route);
+  if (legacy) {
+    const cb = (definition.framedSettlement.frame ?? definition.steps.at(-1)?.frame)?.callback;
+    return definition.framedSettlement.nativeBoundary === true &&
+      (!legacy.input || definition.framedSettlement.recipient === "executor") &&
+      cb?.steps.filter((step: any) => step.nativeBoundary?.kind === (legacy.input ? "unwrap-payment" : "wrap-output")).length === 1;
+  }
+  const direct = directNativeSides(input.route);
+  return !direct?.input || definition.framedSettlement.recipient === "executor";
 }
 function supportsQuoteAssets(definition: DeclarativeConversionExecution, input: Environment): boolean {
   return !executionNativeSides(input.route) || definition.version === 2 && definition.quoteOutput?.nativeBoundary === true;
@@ -1126,24 +1160,26 @@ export function supportsDeclarativeSettlement(definition: DeclarativeConversionE
   definition = selectExecutionSteps(definition, input, values);
   validateSettlementDeclaration(definition);
   if (!input.settlement) return true;
+  const native = directNativeSides(input.route);
   if (input.settlement.kind === "settle-output") return definition.version === 2 &&
-    definition.settlement.settleOutput !== undefined && !executionNativeSides(input.route);
+    definition.settlement.settleOutput !== undefined && !native;
   if (input.settlement.kind === "quote-output") return definition.version === 2 && definition.quoteOutput !== undefined &&
     supportsQuoteAssets(definition, input);
   if (input.settlement.kind === "direct-output") return definition.settlement.directOutput &&
     (!(definition.version === 2 && definition.quoteOutput) || supportsQuoteAssets(definition, input)) &&
-    (!executionNativeSides(input.route)?.output || getAddress(input.settlement.recipient) === getAddress(input.executor));
+    (!native?.output || getAddress(input.settlement.recipient) === getAddress(input.executor));
   if (input.settlement.kind === "deferred-input" && definition.version === 2 && definition.framedSettlement !== undefined)
     return supportsFramedAssets(definition, input) && (input.settlement.paymentInput === undefined ||
       input.settlement.paymentInput === "debt" && definition.framedSettlement.debtInput);
   return input.settlement.kind === "deferred-input" && definition.version === 2 && definition.deferred !== undefined &&
-    !executionNativeSides(input.route) && input.settlement.paymentInput === undefined &&
+    !native && input.settlement.paymentInput === undefined &&
     getAddress(input.settlement.recipient ?? input.recipient ?? input.executor) === getAddress(input.executor);
 }
 export function declarativeSettlementCapabilities(definition: DeclarativeConversionExecution, input: Environment, values?: DeclarationValues) {
   definition = selectExecutionSteps(definition, input, values);
   validateSettlementDeclaration(definition);
-  return { ...(definition.version === 2 && definition.settlement.settleOutput && !executionNativeSides(input.route)
+  const native = directNativeSides(input.route);
+  return { ...(definition.version === 2 && definition.settlement.settleOutput && !native
       ? { settleOutput: true as const } : {}),
     ...(definition.settlement.directOutput && (!executionNativeSides(input.route)?.output ||
       definition.version === 2 && definition.quoteOutput?.nativeBoundary === true) &&
@@ -1152,7 +1188,7 @@ export function declarativeSettlementCapabilities(definition: DeclarativeConvers
     ...(definition.version === 2 && definition.framedSettlement !== undefined && supportsFramedAssets(definition, input)
       ? { deferredInput: getAddress(definition.framedSettlement.recipient === "executor" ? input.executor : input.route.target),
           ...(definition.framedSettlement.debtInput ? { deferredDebtInput: true as const } : {}) } : {}),
-    ...(definition.version === 2 && definition.deferred !== undefined && !executionNativeSides(input.route)
+    ...(definition.version === 2 && definition.deferred !== undefined && !native
       ? { deferredInput: getAddress(input.executor) } : {}) };
 }
 export function buildDeclarativeRuntimeLeg(definition: DeclarativeConversionExecution, input: Environment, values: DeclarationValues,

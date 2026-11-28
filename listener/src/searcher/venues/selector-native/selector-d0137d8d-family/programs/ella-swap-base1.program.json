@@ -1,0 +1,42 @@
+{
+  "format": "selector-program/v1",
+  "id": "ella-swap-base1",
+  "allowNativeToken": true,
+  "route": {
+    "id": "buy-token"
+  },
+  "contextChecks": [
+    {
+      "condition": {
+        "op": "not",
+        "args": [
+          "$externalRecipient"
+        ]
+      },
+      "error": "swapBase1 pays caller only"
+    },
+    {
+      "condition": {
+        "op": "sameAddress",
+        "args": [
+          "$route.tokenIn",
+          "0x0000000000000000000000000000000000000000"
+        ]
+      },
+      "error": "swapBase1 requires native ETH tokenIn (0x0)"
+    }
+  ],
+  "steps": [
+    {
+      "id": "buySwap",
+      "call": {
+        "target": "$target",
+        "signature": "function swapBase1() payable",
+        "args": [],
+        "value": {
+          "runtime": "amountIn"
+        }
+      }
+    }
+  ]
+}

@@ -1,4 +1,4 @@
-import {selectorExecutionPrograms,selectorProgramProjection,selectSingleExecution} from "./selector-program-role.js";
+import {selectorExecutionPrograms,selectorProgramProjection,findExecutionProgram} from "./selector-program-role.js";
 import { EventFragment, keccak256 } from "ethers";
 import { instanceKey, lineageId } from "./adapter-family-identifiers.js";
 import type { DiscoverySemantics, FamilyManifest, FamilyCandidate, LogPattern } from "./adapter-family-plugin.js";
@@ -71,8 +71,7 @@ function memoDefHash(definition: SelectorNativeExecutionDefinition): string {
 const address = (value: unknown): value is string => typeof value === "string" && /^0x[0-9a-f]{40}$/.test(value);
 export function selectorNativeSourceIdentityCandidate(definition:SelectorNativeExecutionDefinition,identity:SelectorSourceIdentity|null,
  edge:SqlLiveEdgeCoordinates,source:CanonicalSource,programKey:string):SelectorNativeSourceIdentityCandidate{
- const single=selectSingleExecution(definition);
- if(single.programKey!==programKey)throw Error('unknown source execution program');
+ if(!findExecutionProgram(definition,programKey))throw Error('unknown source execution program');
  if(identity!==null)assertSelectorSourceIdentity(identity,{definition,edge,source,programKey});
  else if(definition.programs.some(p=>p.type==='independentIdentity'))throw Error('source execution requires matching identity option');
  const state=definition.directState;if(!state)throw Error('unknown source execution identity');
@@ -92,7 +91,7 @@ export function selectorNativeSourceIdentityCandidate(definition:SelectorNativeE
 }
 export function selectorNativeSourceCandidate(definition:SelectorNativeExecutionDefinition,witness:VerifiedSelectorSourceCall,
  source:CanonicalSource,programKey:string):SelectorNativeSourceCandidate {
- if(!definition.directState||witness.selector!==definition.selector||selectSingleExecution(definition).programKey!==programKey)
+ if(!definition.directState||witness.selector!==definition.selector||!findExecutionProgram(definition,programKey))
   throw Error("no declared source execution program");
  assertVerifiedSelectorSourceCall(witness,{edge:witness,source,discoveryRuleHash:definition.directState.discoveryRuleHash});
  if((witness.poolId!==null)!==!!definition.directState.poolId||witness.poolNamespace!==(definition.directState.poolNamespace??null))throw Error("source definition differs from physical pool scope");

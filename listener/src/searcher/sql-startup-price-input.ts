@@ -1,4 +1,5 @@
-import { selectorExecutionPrograms, selectSingleExecution } from "./venues/selector-program-role.js";
+import { findExecutionProgram, selectorExecutionPrograms, selectExecutionPrograms } from "./venues/selector-program-role.js";
+import { defaultProgramBindingStore } from "./venues/selector-program-bindings.js";
 import assert from "node:assert/strict";
 import { setImmediate as yieldToLive } from "node:timers/promises";
 import { isEnabledSqlExecutionLeg } from "./sql-execution-selectors.js";
@@ -36,8 +37,8 @@ export async function prepareSqlSourceStartupInputs(input: {
 }) {
   const materialized: SqlLiveMaterializedRoute[] = [], unavailable: { sqlEdgeKey: string; reason: string }[] = [], markets = new Map<string, SqlTrialMarket>();
   if (!input.read || !input.readCode) {
-    const templates = new Map<SelectorNativeExecutionDefinition, { variant: string; policy: "on-touch" | "each-block" }>();
-    const templateVariants = new Map<string, string>();
+    const templateEntries = new Map<SelectorNativeExecutionDefinition, readonly { programKey: string; variant: string; policy: "on-touch" | "each-block" }[]>();
+    const templateVariants = new Map<string, readonly string[]>();
     let lastYield = performance.now(), lastReport = lastYield;
     for (const [index, edge] of input.edges.entries()) {
       input.signal?.throwIfAborted();
@@ -45,20 +46,24 @@ export async function prepareSqlSourceStartupInputs(input: {
       if (!m || !isEnabledSqlExecutionLeg(m)) {
         unavailable.push({ sqlEdgeKey: id, reason: "selector is disabled or has no execution capability" });
       } else {
-        const single = selectSingleExecution(m.definition);
-        assert(m.definition.directState && single.program.type === "execution", "active SQL selector requires a single authored execution template");
-        let template = templates.get(m.definition);
-        if (!template) {
-          template = {
-            variant: sqlSourceTemplateVariantId(single.programKey),
-            policy: single.program.sourceRefreshPolicy ?? single.program.refreshPolicy ?? "each-block",
-          };
-          templates.set(m.definition, template);
+        const execEntries = selectExecutionPrograms(m.definition);
+        assert(m.definition.directState && execEntries.every(e => e.program.type === "execution"),
+          "active SQL selector requires authored execution templates");
+        let entries = templateEntries.get(m.definition);
+        if (!entries) {
+          entries = execEntries.map(e => ({
+            programKey: e.programKey,
+            variant: sqlSourceTemplateVariantId(e.programKey),
+            policy: e.program.sourceRefreshPolicy ?? e.program.refreshPolicy ?? "each-block",
+          }));
+          templateEntries.set(m.definition, entries);
         }
+        const boundKey = entries.length > 1 ? defaultProgramBindingStore.getValidProgramKey(m.definition, id) : entries[0]!.programKey;
+        const active = boundKey !== undefined ? entries.filter(e => e.programKey === boundKey) : entries;
         try {
           const graph = selectorSourceGraphNomination(m.definition, edge);
-          markets.set(id, { graph, variants: new Map([[template.variant, template.policy]]) });
-          templateVariants.set(id, template.variant);
+          markets.set(id, { graph, variants: new Map(active.map(e => [e.variant, e.policy])) });
+          templateVariants.set(id, active.map(e => e.variant));
         } catch (error) {
           unavailable.push({ sqlEdgeKey: id, reason: "source graph nomination unavailable: " + String(error) });
         }
@@ -92,24 +97,33 @@ export async function prepareSqlSourceStartupInputs(input: {
         signal.throwIfAborted(); const edge = input.edges[cursor++]; if (!edge) return;
         const id = edge.candidateInstanceKey, m = sqlSelectorModules.get(edge.selector);
         if (!m || !isEnabledSqlExecutionLeg(m)) { unavailable.push({ sqlEdgeKey: id, reason: "selector is disabled or has no execution capability" }); processed++; continue; }
-        const single = selectSingleExecution(m.definition);
-        assert(m.definition.directState && single.program.type === "execution", "active SQL selector requires a single authored execution template");
+        const execEntries = selectExecutionPrograms(m.definition);
+        assert(m.definition.directState && execEntries.every(e => e.program.type === "execution"),
+          "active SQL selector requires authored execution templates");
+        const boundKey = execEntries.length > 1 ? defaultProgramBindingStore.getValidProgramKey(m.definition, id) : execEntries[0]!.programKey;
         const result = await issueSelectorCurrentSourceRoutes({
           catalog, definition: m.definition, edge, source: input.source, executor: input.executor, transactionOrigin: input.transactionOrigin,
           signal, read: rawRead, readCode, readIdentityRequests,
+          ...(boundKey === undefined ? {} : { programKey: boundKey }),
         });
-        if (result.alternatives.length !== 1) {
+        if (result.alternatives.length === 0) {
           unavailable.push({ sqlEdgeKey: id, reason: result.issues.join("; ") || "no independently bound execution route" });
         } else {
-          const route = result.alternatives[0]!;
-          assert.equal(route.programKey, single.programKey, "issued route differs from selector single execution template");
-          const projected = buildFamilyRouteGraphView({ routes: route.instance.routes.map((r, i) => ({
-            family: catalog.forFamily(route.instance.familyId), descriptor: route.instance.descriptor, route: r, handle: route.instance.routeHandles[i]!,
-          })) }).edges;
-          assert.equal(projected.length, 1, "expected single projected direction edge");
-          const variants = new Map<string, "on-touch" | "each-block">([[projected[0]!.canonicalEdgeId!, single.program.sourceRefreshPolicy ?? single.program.refreshPolicy ?? "each-block"]]);
-          materialized.push({ sqlEdgeKey: id, ...route });
-          markets.set(id, { graph: projected[0]!, variants });
+          const variants = new Map<string, "on-touch" | "each-block">();
+          let commonGraph: ReturnType<typeof buildFamilyRouteGraphView>["edges"][number] | undefined;
+          for (const route of result.alternatives) {
+            const matchedExec = findExecutionProgram(m.definition, route.programKey);
+            assert(matchedExec, "issued route differs from selector declared execution templates");
+            const projected = buildFamilyRouteGraphView({ routes: route.instance.routes.map((r, i) => ({
+              family: catalog.forFamily(route.instance.familyId), descriptor: route.instance.descriptor, route: r, handle: route.instance.routeHandles[i]!,
+            })) }).edges;
+            assert.equal(projected.length, 1, "expected single projected direction edge");
+            commonGraph ??= projected[0]!;
+            const policy = matchedExec.program.sourceRefreshPolicy ?? matchedExec.program.refreshPolicy ?? "each-block";
+            variants.set(projected[0]!.canonicalEdgeId!, policy);
+            materialized.push({ sqlEdgeKey: id, ...route });
+          }
+          markets.set(id, { graph: commonGraph!, variants });
         }
         processed++;
         if (performance.now() - lastReport >= 5000) {

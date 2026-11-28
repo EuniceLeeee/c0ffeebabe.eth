@@ -165,10 +165,6 @@
             "taxonomy": {
               "slotKind": "swap"
             },
-            "executionAssets": {
-              "input": "erc20",
-              "output": "native"
-            },
             "fields": {
               "pool": "$descriptor.pool"
             }
@@ -193,12 +189,33 @@
         "version": 2,
         "requireCanonicalSource": true,
         "settlement": {
-          "directOutput": true
+          "directOutput": false
         },
         "protectedAddresses": [
           "$target",
           "$route.tokenIn",
           "$route.tokenOut"
+        ],
+        "contextChecks": [
+          {
+            "condition": {
+              "op": "not",
+              "args": [
+                "$externalRecipient"
+              ]
+            },
+            "error": "tokenToEthSwapInput pays caller only"
+          },
+          {
+            "condition": {
+              "op": "sameAddress",
+              "args": [
+                "$route.tokenOut",
+                "0x0000000000000000000000000000000000000000"
+              ]
+            },
+            "error": "tokenToEthSwapInput requires native ETH tokenOut (0x0)"
+          }
         ],
         "steps": [
           {
@@ -233,8 +250,8 @@
           },
           {
             "kind": "credit",
-            "asset": "native",
-            "account": "$recipient",
+            "token": "$route.tokenOut",
+            "account": "$executor",
             "minimum": "$minAmountOut"
           }
         ]
@@ -243,6 +260,7 @@
       "sourceRefreshPolicy": "on-touch",
       "projection": {
         "descriptor": {
+          "allowNativeToken": true,
           "pool": "$target",
           "tokenIn": {
             "op": "address",
@@ -250,7 +268,12 @@
               "$sqlEdge.tokenIn"
             ]
           },
-          "tokenOut": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenOut"
+            ]
+          }
         }
       }
     }

@@ -5,9 +5,8 @@ import type {SelectorPaidRankRole} from "../paid-ranking-contract.js";
 
 type Data=Readonly<Record<string,any>>;
 // Version seal on the reviewed V4 single execution template's executable semantics.
-const programSeal="parameters:8defdf4b470b50849e9d70578b0a96b93e8678864897d7700023ebe9b243934e";
+const programSeal="parameters:9090d574fa60d3f6b1e1f432dab1e59bf9e12dd02692c305d3fe1dc53e1442fa";
 const bankRuntime="0x785f1014552b7ce7d5fb7d0c970ca60edee94fd00425d7ca21609acac7ce1293";
-const wrapped="0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
 const sealCache=new WeakMap<SelectorNativeProgram,boolean>();
 function immutable(x:unknown):boolean{return !x||typeof x!=="object"||Object.isFrozen(x)&&Object.values(x).every(immutable);}
 function reviewed(p:SelectorNativeProgram){
@@ -31,21 +30,17 @@ export function hookFreeManagedRank(p:SelectorNativeProgram,instance:Data,routes
       [...currencies,k.fee,k.tickSpacing,k.hooks]))!==poolId)return;
   if(k.currency0===ZeroAddress){
     const source=instance.proof?.source;if(!source||selectorObservedTargetCode(instance.candidate,source,manager)!==bankRuntime||
-      d.chainId!==1||d.graphToken0?.toLowerCase()!==wrapped||d.graphToken1?.toLowerCase()!==k.currency1||k.currency1===wrapped||
-      instance.bound.dependencies.some((a:string)=>a.toLowerCase()===wrapped)||!Array.isArray(instance.bound.innerRoutes)||
-      routes.length!==1||instance.bound.innerRoutes.length!==1)return;
-    const r=routes[0]!,leg=instance.bound.innerRoutes[0],asked=instance.candidate.requestedDirection,
-      i=leg?.realTokenIn?.toLowerCase(),o=leg?.realTokenOut?.toLowerCase();
+      d.chainId!==1||!Array.isArray(instance.bound.innerRoutes)||routes.length!==1||instance.bound.innerRoutes.length!==1)return;
+    const r=routes[0]!,asked=instance.candidate.requestedDirection,
+      i=r.tokenIn?.toLowerCase(),o=r.tokenOut?.toLowerCase();
     if(r.programKey!==programSeal||r.observationTarget?.toLowerCase()!==manager||r.observationPoolId!==poolId||
-      !asked||asked.tokenIn!==i||asked.tokenOut!==o||i===o||!currencies.includes(i)||!currencies.includes(o)||
-      r.tokenIn?.toLowerCase()!==(i===ZeroAddress?wrapped:i)||r.tokenOut?.toLowerCase()!==(o===ZeroAddress?wrapped:o)||
-      r.executionAssets?.input!==(i===ZeroAddress?"native":"erc20")||r.executionAssets?.output!==(o===ZeroAddress?"native":"erc20"))return;
-    return [k.currency1,wrapped];
+      r.executionAssets!==undefined||!asked||asked.tokenIn!==i||asked.tokenOut!==o||i===o||
+      !currencies.includes(i)||!currencies.includes(o))return;
+    return [k.currency1];
   }
-  if(d.graphToken0?.toLowerCase()!==k.currency0||d.graphToken1?.toLowerCase()!==k.currency1)return;
   if(!routes.length||!routes.every(r=>r.programKey===programSeal&&r.observationTarget?.toLowerCase()===manager&&r.observationPoolId===poolId&&
-    r.tokenIn!==r.tokenOut&&[r.tokenIn,r.tokenOut].every(v=>typeof v==="string"&&currencies.includes(v.toLowerCase()))&&
-    r.executionAssets?.input==="erc20"&&r.executionAssets?.output==="erc20"))return;
+    r.executionAssets===undefined&&r.tokenIn!==r.tokenOut&&
+    [r.tokenIn,r.tokenOut].every(v=>typeof v==="string"&&currencies.includes(v.toLowerCase()))))return;
   return currencies;
 }
 

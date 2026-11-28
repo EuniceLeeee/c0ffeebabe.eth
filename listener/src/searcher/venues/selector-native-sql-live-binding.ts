@@ -52,7 +52,7 @@ export function assertSqlLiveRouteBinding(input: {
     [edge.tokenIn, route.executionAssets?.input, route.tokenIn, edge.tokenInId, scope.tokenInId],
     [edge.tokenOut, route.executionAssets?.output, route.tokenOut, edge.tokenOutId, scope.tokenOutId],
   ] as const) {
-    requireBinding(side === 'native' ? addrEqual(token, ZeroAddress) : !addrEqual(token, ZeroAddress) && addrEqual(token, address), 'asset or direction differs');
+    requireBinding(side === 'native' ? addrEqual(token, ZeroAddress) : addrEqual(token, address), 'asset or direction differs');
     requireBinding((assetId ?? null) === (scopeId ?? null), 'token identifier differs');
   }
   const pools = family.plugin.routes.pricingPools?.(args);

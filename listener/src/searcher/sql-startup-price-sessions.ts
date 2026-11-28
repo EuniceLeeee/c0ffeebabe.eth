@@ -4,11 +4,12 @@ import type {CanonicalSource} from "./venues/adapter-request-program.js";
 import type {TokenEdge} from "./planner/token-graph.js";
 import type {StartupQuoteLegSession} from "./blockscan-startup-execution-preflight.js";
 import {blockScanEdgeKey} from "./venues/blockscan-state-capability.js";
+import { defaultProgramBindingStore } from "./venues/selector-program-bindings.js";
 
 export interface SqlStartupPriceTrials {
   readonly ids:ReadonlySet<string>;
   /** Lazy source-template variant IDs per SQL leg, resolved via paidAliases after strict prepareQuote. */
-  readonly templateVariants?:ReadonlyMap<string,string>;
+  readonly templateVariants?:ReadonlyMap<string,string | readonly string[]>;
   /** Quotes, not execution authorities. Recompile for this source/executor. */
   atSource(id:string,source:CanonicalSource):{
     readonly tokenIn:string;readonly tokenOut:string;readonly complete:boolean;
@@ -34,20 +35,34 @@ export function startupPriceSessions(input:{
     sessionFor:(edge)=>{
       const id=blockScanEdgeKey(edge);
       if(!trials.ids.has(id)){
-        const templateVariant=trials.templateVariants?.get(id);
-        if(!templateVariant)return strict.sessionFor(edge);
+        const rawVariants=trials.templateVariants?.get(id);
+        const candidateVariants=rawVariants===undefined?[]:typeof rawVariants==="string"?[rawVariants]:rawVariants;
+        if(!candidateVariants.length)return strict.sessionFor(edge);
         const cached=templateSessions.get(id);if(cached)return cached;
         const underlying=strict.sessionFor(edge);
+        const activeVariants=(e:TokenEdge):readonly string[]=>{
+          const bound=underlying.executionVariantIds?.(e)??[];
+          if(!bound.length)return [];
+          if(!underlying.ownsExecutionVariant)return candidateVariants;
+          return candidateVariants.filter(v=>underlying.ownsExecutionVariant!(e,v));
+        };
         const wrapped:StartupQuoteLegSession={
-          executionVariantIds:(e)=>{
-            const bound=underlying.executionVariantIds?.(e)??[];
-            return bound.length>0?[templateVariant]:[];
+          executionVariantIds:(e)=>activeVariants(e),
+          buildRuntimeAmountLeg:(req)=>{
+            const active=activeVariants(req.edge);
+            const fallback=active.length===1?active[0]:(candidateVariants.length===1?candidateVariants[0]:undefined);
+            return underlying.buildRuntimeAmountLeg({
+              ...req,
+              variantId:req.variantId??fallback,
+            });
           },
-          buildRuntimeAmountLeg:(req)=>underlying.buildRuntimeAmountLeg({
-            ...req,
-            variantId:req.variantId??templateVariant,
-          }),
-          confirmExecutionVariant:(e,variant)=>underlying.confirmExecutionVariant(e,variant),
+          confirmExecutionVariant:(e,variant)=>{
+            underlying.confirmExecutionVariant(e,variant);
+            if(candidateVariants.length>1&&variant.startsWith("sql-source-template:v1:")){
+              defaultProgramBindingStore.bind(blockScanEdgeKey(e),`parameters:${variant.slice("sql-source-template:v1:".length)}`);
+            }
+          },
+          ...(underlying.ownsExecutionVariant?{ownsExecutionVariant:(e,v)=>underlying.ownsExecutionVariant!(e,v)}:{}),
           ...(underlying.hasUnresolvedVariants?{hasUnresolvedVariants:(e)=>underlying.hasUnresolvedVariants!(e)}:{}),
         };
         templateSessions.set(id,wrapped);

@@ -1,0 +1,43 @@
+{
+  "format": "selector-program/v1",
+  "id": "unwrap",
+  "route": {
+    "protocolAction": "unwrap"
+  },
+  "protectedAddresses": [
+    "$target",
+    "$route.tokenOut"
+  ],
+  "callerOnlyError": "unwrap pays executor only",
+  "steps": [
+    {
+      "id": "convert",
+      "call": {
+        "target": "$target",
+        "signature": "function unwrap(uint256) returns (uint256)",
+        "args": [
+          {
+            "runtime": "amountIn"
+          }
+        ],
+        "save": {
+          "converted": 0
+        },
+        "checks": [
+          {
+            "left": {
+              "runtime": "converted"
+            },
+            "operator": "eq",
+            "right": {
+              "runtime": "amountIn"
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "creditAccount": "$recipient",
+  "creditReturn": "amountIn",
+  "unchangedNative": true
+}

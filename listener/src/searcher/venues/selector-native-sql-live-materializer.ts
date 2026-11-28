@@ -1,4 +1,5 @@
-import {selectorExecutionPrograms,selectorProgramProjection,selectSingleExecution} from "./selector-program-role.js";
+import {selectorExecutionPrograms,selectorProgramProjection,selectExecutionPrograms,findExecutionProgram} from "./selector-program-role.js";
+import { defaultProgramBindingStore, sqlEdgeBindingKey, type SelectorProgramBindingStore } from "./selector-program-bindings.js";
 import { keccak256 } from 'ethers';
 import { runStrictFamilyLifecycle } from '../strict-family-lifecycle-runner.js';
 import { createStrictCentralAdapterRuntime } from '../strict-central-adapter-runtime.js';
@@ -148,12 +149,23 @@ function isContractRevert(err:unknown) {
  * The actual production issuer owns reads, decoding, pool identity and leg
  * generation. No amounts, guessed witnesses, price simulation, or RPC retries. */
 export async function issueSqlFamilyAlternatives(input:Base&SourceReads&{edge:SqlLiveEdgeCoordinates&Pick<SqlPriceEdge,'executionParamEvidence'>; matchPriceTrial?:boolean;
-  readCallWitness?:SqlCallWitnessReader;historicalProgramKeys?:readonly string[];sourceWitness?:VerifiedSelectorSourceCall;sourceIdentity?:SelectorSourceIdentity;directSourceEdge?:boolean}) {
+  readCallWitness?:SqlCallWitnessReader;historicalProgramKeys?:readonly string[];sourceWitness?:VerifiedSelectorSourceCall;sourceIdentity?:SelectorSourceIdentity;directSourceEdge?:boolean;
+  programKey?:string;bindingStore?:SelectorProgramBindingStore;ignoreBindingCache?:boolean}) {
   const {definition,edge}=input;
-  const singleSourceKey=(input.sourceIdentity||input.directSourceEdge||input.sourceWitness)?selectSingleExecution(definition).programKey:undefined;
+  const isSourceMode=Boolean(input.sourceIdentity||input.directSourceEdge||input.sourceWitness);
+  const execEntries=selectExecutionPrograms(definition);
+  const cachedProgramKey=(!input.programKey&&!input.ignoreBindingCache&&execEntries.length>1)
+    ?(input.bindingStore??defaultProgramBindingStore).getValidProgramKey(definition,sqlEdgeBindingKey(edge))
+    :undefined;
+  const selectedSourceKey=input.programKey??cachedProgramKey;
+  if(selectedSourceKey!==undefined&&!findExecutionProgram(definition,selectedSourceKey)){
+    return {alternatives:[] as Awaited<ReturnType<typeof issue>>[],ownershipRejected:[] as {programKey:string;programHash:string}[],
+      issues:[`unknown execution program: ${selectedSourceKey}`],
+      usage:{recipesPruned:0,matchedGetterResults:0,mismatchedGetterResults:0,ignoredEvidenceRows:0}};
+  }
   if(input.sourceIdentity||input.directSourceEdge){
     need(!input.sourceWitness&&!(input.sourceIdentity&&input.directSourceEdge),'multiple source identity authorities');
-    if(input.sourceIdentity)assertSelectorSourceIdentity(input.sourceIdentity,{definition,edge,source:input.source,programKey:singleSourceKey!});
+    if(input.sourceIdentity)assertSelectorSourceIdentity(input.sourceIdentity,{definition,edge,source:input.source,...(selectedSourceKey===undefined?{}:{programKey:selectedSourceKey})});
     else need(!definition.programs.some(p=>p.type==='independentIdentity'),'direct source edge requires zero identity options');
   }
   if(input.sourceWitness){
@@ -190,7 +202,7 @@ export async function issueSqlFamilyAlternatives(input:Base&SourceReads&{edge:Sq
   }:undefined;
   for(const [index,p] of selectorExecutionPrograms(definition).entries()){
     input.signal?.throwIfAborted();const key=programKeyOf(p);
-    if(singleSourceKey!==undefined&&key!==singleSourceKey)continue;
+    if(selectedSourceKey!==undefined&&key!==selectedSourceKey)continue;
     if(input.sourceWitness&&input.historicalProgramKeys!==undefined&&!input.historicalProgramKeys.includes(key))continue;
     const hint=hints?.recipes[index];
     const reviewed=hint?.index===index&&hint.programKey===key?hint:undefined;
@@ -223,7 +235,7 @@ export async function issueSqlFamilyAlternatives(input:Base&SourceReads&{edge:Sq
         programHash=>ownershipRejected.push({programKey:key,programHash}),input.sourceWitness,input.sourceIdentity,input.directSourceEdge);
       if(transportFailure)throw transportFailure.value;
       if(input.matchPriceTrial)issuedTrialIds.set(result.instance,{routeKey:result.routeKey,programKey:key,alias:sqlTrialVariantId(key,result.program)});
-      else if(singleSourceKey!==undefined)issuedTrialIds.set(result.instance,{routeKey:result.routeKey,programKey:key,alias:sqlSourceTemplateVariantId(key)});
+      else if(isSourceMode)issuedTrialIds.set(result.instance,{routeKey:result.routeKey,programKey:key,alias:sqlSourceTemplateVariantId(key)});
       alternatives.push(result);
     }catch(e){input.signal?.throwIfAborted();if(transportFailure)throw transportFailure.value;
       issues.push(key+": "+(e instanceof Error?e.message:"Family did not issue the nominated direction"));}

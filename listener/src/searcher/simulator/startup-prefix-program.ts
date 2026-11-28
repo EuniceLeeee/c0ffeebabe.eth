@@ -1,4 +1,4 @@
-import { AbiCoder, Interface, MaxUint256, getAddress, getBytes, hexlify, keccak256, toUtf8Bytes } from "ethers";
+import { AbiCoder, Interface, MaxUint256, ZeroAddress, getAddress, getBytes, hexlify, keccak256, toUtf8Bytes } from "ethers";
 import { RuntimeAmountProgram, runtimeProgramScript, runtimeSettlementFlowHash,
   withRuntimeHopContext } from "../../adapters/runtime-amount-program.js";
 import { ADDR } from "../../shared/constants/addresses.js";
@@ -70,6 +70,8 @@ export function compileStartupPrefix(input: StartupPrefixInput, executor: string
     throw new Error("startup prefix recorder collision");
   }
   const balance = RUNTIME_ERC20.encodeFunctionData("balanceOf", [actor]);
+  const readAssetBalance = (p: RuntimeAmountProgram, asset: string, reg: number) =>
+    asset === ZeroAddress ? p.nativeBalance(reg) : p.call(asset, balance, { static: true }).load(reg, 0);
   const emit = (p: RuntimeAmountProgram, hop: number, inputReg: number, outputReg: number, spentReg: number) => p.call(recorder,
     RECORD.encodeFunctionData("record", [hop, 0n, 0n, 0n]),
     { patches: [{ offset: 36, reg: inputReg }, { offset: 68, reg: outputReg }, { offset: 100, reg: spentReg }] });
@@ -80,14 +82,14 @@ export function compileStartupPrefix(input: StartupPrefixInput, executor: string
   emit(program, fundingContext, 0, 2, 0);
   legs.forEach((leg, index) => {
     const diagnosticFlowHash = diagnosticFlowHashes[index + 1]!;
-    const p = new RuntimeAmountProgram().diagnosticHop(0, diagnosticFlowHash)
-      .call(leg.tokenIn, balance, { static: true }).load(1, 0).math("sub", 1, 1, 0)
-      .call(leg.tokenOut, balance, { static: true }).load(2, 0)
+    const p = new RuntimeAmountProgram().diagnosticHop(0, diagnosticFlowHash);
+    readAssetBalance(p, leg.tokenIn, 1).math("sub", 1, 1, 0);
+    readAssetBalance(p, leg.tokenOut, 2)
       .constant(7, 0n).math("add", 7, 0, 7)
-      .run(withRuntimeHopContext(0, diagnosticFlowHash, leg.program), 0, 3)
-      .call(leg.tokenIn, balance, { static: true }).load(4, 0).math("sub", 4, 4, 1)
-      .math("sub", 5, 7, 4)
-      .call(leg.tokenOut, balance, { static: true }).load(4, 0).math("sub", 0, 4, 2);
+      .run(withRuntimeHopContext(0, diagnosticFlowHash, leg.program), 0, 3);
+    readAssetBalance(p, leg.tokenIn, 4).math("sub", 4, 4, 1)
+      .math("sub", 5, 7, 4);
+    readAssetBalance(p, leg.tokenOut, 4).math("sub", 0, 4, 2);
     emit(p, index, 7, 0, 5);
     program.run(p.bytes(), 0, 0);
   });

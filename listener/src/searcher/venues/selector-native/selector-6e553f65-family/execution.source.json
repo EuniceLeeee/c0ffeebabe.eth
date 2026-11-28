@@ -1,16 +1,24 @@
 {
-  "format": "simulated-erc20-conversion/v2",
-  "id": "deposit",
+  "format": "selector-execution-template/v1",
   "selector": "0x6e553f65",
   "signature": "function deposit(uint256, address)",
-  "activation": { "enabled": true, "envKey": "SEARCHER_FAMILY_SELECTOR_6E553F65_ENABLED" },
-  "args": ["amountIn", "recipient"],
-  "approval": "exact-clear",
+  "domain": "protocol",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_6E553F65_ENABLED"
+  },
   "state": {
     "pool": "edge.poolAddress",
-    "assets": ["edge.tokenIn", "edge.tokenOut"],
+    "assets": [
+      "edge.tokenIn",
+      "edge.tokenOut"
+    ],
     "watch": "pool-touch",
-    "on": ["call-target", "log-emitter", "asset-transfer-endpoint"],
+    "on": [
+      "call-target",
+      "log-emitter",
+      "asset-transfer-endpoint"
+    ],
     "unclassifiedWatch": "each-block"
   }
 }

@@ -1,0 +1,36 @@
+{
+  "format": "selector-program/v1",
+  "id": "xwin-deposit",
+  "route": {
+    "id": "mint",
+    "protocolAction": "wrap"
+  },
+  "protectedAddresses": [
+    "$target",
+    "$route.tokenIn"
+  ],
+  "callerOnlyError": "xWIN deposit mints to caller",
+  "steps": [
+    {
+      "id": "deposit",
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "requireBool": true,
+        "verifyAllowance": true
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function deposit(uint256, uint32) returns (uint256)",
+        "args": [
+          {
+            "runtime": "amountIn"
+          },
+          0
+        ]
+      }
+    }
+  ],
+  "unchangedNative": true
+}
