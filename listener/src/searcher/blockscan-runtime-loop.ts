@@ -962,6 +962,10 @@ export class BlockScanRuntimeLoop {
     PendingEvidenceQueueItem[]
   >();
   private readonly pendingEvidenceKeys = new Set<string>();
+  private noiseStatsPasses = 0;
+  private noiseStatsSolverEvaluated = 0;
+  private noiseStatsSimPositive = 0;
+  private noiseStatsEvPositive = 0;
   private readonly evidenceDispatchScheduledHeads = new Set<number>();
   private readonly completedOrdinaryHeads = new Map<number, string>();
   /** Last pass stage for scheduler error diagnosis. */
@@ -2524,6 +2528,8 @@ export class BlockScanRuntimeLoop {
     let firstEvFinishedAtMs: number | null = null;
     let enumerationFinished = false;
     const atomicResults: BlockScanAtomicResult[] = [];
+    const simPositiveSolverIndexes = new Set<number>();
+    const evPositiveSolverIndexes = new Set<number>();
     const workerResetTimings: Array<{
       readonly worker: number;
       readonly wallMs: number;
@@ -2712,6 +2718,44 @@ export class BlockScanRuntimeLoop {
         skipped_reason: skippedReason,
         ...structuredFields,
       });
+      if (!structuredFields.startup_warm && (outcome === "ran" || outcome === "degraded")) {
+        const blockSimPositive = simPositiveSolverIndexes.size;
+        const blockEvPositive = evPositiveSolverIndexes.size;
+        const blockNoise = Math.max(0, solverPlans - blockSimPositive);
+        this.noiseStatsPasses++;
+        this.noiseStatsSolverEvaluated += solverPlans;
+        this.noiseStatsSimPositive += blockSimPositive;
+        this.noiseStatsEvPositive += blockEvPositive;
+        const cumulativeNoise = Math.max(0, this.noiseStatsSolverEvaluated - this.noiseStatsSimPositive);
+        console.log(
+          `[searcher/enumeration-noise] ${JSON.stringify({
+            source_block: blockNumber,
+            outcome,
+            block: {
+              solver_evaluated: solverPlans,
+              sim_positive: blockSimPositive,
+              noise: blockNoise,
+              noise_rate_pct: solverPlans > 0
+                ? Math.round((blockNoise / solverPlans) * 10000) / 100
+                : null,
+              ev_positive: blockEvPositive,
+            },
+            cumulative: {
+              passes: this.noiseStatsPasses,
+              solver_evaluated: this.noiseStatsSolverEvaluated,
+              sim_positive: this.noiseStatsSimPositive,
+              noise: cumulativeNoise,
+              noise_rate_pct: this.noiseStatsSolverEvaluated > 0
+                ? Math.round((cumulativeNoise / this.noiseStatsSolverEvaluated) * 10000) / 100
+                : null,
+              signal_rate_pct: this.noiseStatsSolverEvaluated > 0
+                ? Math.round((this.noiseStatsSimPositive / this.noiseStatsSolverEvaluated) * 10000) / 100
+                : null,
+              ev_positive: this.noiseStatsEvPositive,
+            },
+          })}`,
+        );
+      }
       console.log(
         `[searcher/blockscan-family] ${JSON.stringify({
           type: "block_scan_timing",
@@ -4694,6 +4738,12 @@ export class BlockScanRuntimeLoop {
       const submittedAuditOpportunities = new Set<string>();
       const recordAtomicResult = (quoted: QuotedBlockScanPlan, atomic: BlockScanAtomicResult): void => {
         atomicResults.push(atomic);
+        if (atomic.finalSimStatus === "succeeded") {
+          simPositiveSolverIndexes.add(quoted.index);
+          if (atomic.submitted || atomic.decision === "blockscan_submit_disabled" || atomic.decision === "dry_run") {
+            evPositiveSolverIndexes.add(quoted.index);
+          }
+        }
         if (!auditOpportunities) return;
         const key = blindOpportunityEvidenceKey(quoted.item.opp);
         const attempted = atomic.submitted || atomic.submissionAttempted === true;

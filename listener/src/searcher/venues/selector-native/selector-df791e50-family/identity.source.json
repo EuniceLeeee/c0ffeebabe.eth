@@ -3,7 +3,7 @@
   "selector": "0xdf791e50",
   "signature": "function swap(address, address, uint256)",
   "activation": {
-    "enabled": true,
+    "enabled": false,
     "envKey": "SEARCHER_FAMILY_SELECTOR_DF791E50_ENABLED"
   },
   "options": [

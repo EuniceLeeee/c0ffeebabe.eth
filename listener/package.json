@@ -246,6 +246,8 @@
     "test": "node --import tsx scripts/test-family.mjs",
     "test:selector-real-tx": "node --import tsx --test src/searcher/test/selector-real-tx-replay.test.ts",
     "selector-funnel:report": "node --import tsx src/searcher/analyze-selector-funnel.ts",
+    "live-noise:report": "node --import tsx src/searcher/analyze-live-enumeration-noise.ts",
+    "test:live-noise": "node --import tsx --test src/searcher/test/analyze-live-enumeration-noise.test.ts",
     "test:selector-routes": "node --import tsx --test src/searcher/test/selector-*.test.ts",
     "ready": "node --import tsx src/searcher/ready-family-update-cli.ts",
     "check:selector-json": "node --import tsx src/searcher/build-family-capability-manifest.ts --check",
