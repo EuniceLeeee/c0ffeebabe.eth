@@ -313,7 +313,15 @@ test("createSqlSelectedAuthority caches V4 poolKeys(bytes25) across blocks, reje
         }
       } else if (to === curvePool) {
         assert(CURVE_IFACE.parseTransaction({ data }));
-        replies.push({ id: q.id, jsonrpc: "2.0", error: { code: 3, message: "execution reverted", data: "0x" } });
+        // Reth returns `{ code: -32000, message: "EVM error: InvalidFEOpcode" }` (no `data`) when Vyper `coins(i)` hits 0xfe INVALID.
+        const useRethInvalidOpcode = q.id % 2 === 0;
+        replies.push({
+          id: q.id,
+          jsonrpc: "2.0",
+          error: useRethInvalidOpcode
+            ? { code: -32000, message: "EVM error: InvalidFEOpcode" }
+            : { code: 3, message: "execution reverted", data: "0x" },
+        });
       } else {
         assert.fail(`unexpected eth_call target: ${to}`);
       }

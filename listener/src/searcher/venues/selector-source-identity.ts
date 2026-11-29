@@ -149,9 +149,13 @@ export function createSelectorIdentityRequestReader(input:{source:CanonicalSourc
      return {data:value.toLowerCase(),completion:'returned' as const};
     }catch(error){
      const e=(getEthersCallRpcError(error)??error) as any;
-     if(r.kind==='eth-call'&&!e?.cause&&!e?.status&&!e?.statusCode&&typeof e?.data==='string'&&/^0x(?:[a-f0-9]{2})*$/i.test(e.data)&&
-       (e.code===3||e.code==='CALL_EXCEPTION'||e.code===-32000&&/^execution reverted\b/i.test(e.message??'')))
-      return {data:e.data.toLowerCase(),completion:'reverted-as-declared' as const};
+      if(r.kind==='eth-call'&&!e?.cause&&!e?.status&&!e?.statusCode){
+       if(typeof e?.data==='string'&&/^0x(?:[a-f0-9]{2})*$/i.test(e.data)&&
+         (e.code===3||e.code==='CALL_EXCEPTION'||e.code===-32000&&/^execution reverted\b/i.test(e.message??'')))
+        return {data:e.data.toLowerCase(),completion:'reverted-as-declared' as const};
+       if(e?.code===-32000&&typeof e?.message==='string'&&/^EVM error:\s+[A-Za-z][A-Za-z0-9_]*$/.test(e.message))
+        return {data:'0x',completion:'reverted-as-declared' as const};
+      }
      throw error;
     }})();cache.set(k,pending);}
    const value=await pending;input.signal?.throwIfAborted();

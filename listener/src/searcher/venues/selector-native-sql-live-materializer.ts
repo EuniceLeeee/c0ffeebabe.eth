@@ -147,6 +147,7 @@ async function issue(input:Base,programKey:string,reads:SourceReads,historical?:
 function isContractRevert(err:unknown) {
   const e=(getEthersCallRpcError(err)??err) as {code?:number|string;message?:string;data?:string;status?:number;statusCode?:number;cause?:unknown};
   if(!e||typeof e!=='object'||e.cause||Number(e.status)>=400||Number(e.statusCode)>=400)return false;
+  if(e.code===-32000&&typeof e.message==="string"&&/^EVM error:\s+[A-Za-z][A-Za-z0-9_]*$/.test(e.message))return true;
   return e.code===3||typeof e.data==="string"&&/^0x(?:[0-9a-f]{2})*$/i.test(e.data)&&
     (e.code==="CALL_EXCEPTION"||e.code===-32000&&/^execution reverted\b/i.test(e.message??""));
 }

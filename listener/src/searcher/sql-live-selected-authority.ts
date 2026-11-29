@@ -109,7 +109,10 @@ function isContractRevertError(err: unknown): boolean {
   if (e.code === 3 || e.code === "CALL_EXCEPTION") return true;
   return e.code === -32000 && (
     (typeof e.data === "string" && /^0x(?:[0-9a-f]{2})*$/i.test(e.data)) ||
-    (typeof e.message === "string" && /^execution reverted\b/i.test(e.message))
+    (typeof e.message === "string" && (
+      /^execution reverted\b/i.test(e.message) ||
+      /^EVM error:\s+[A-Za-z][A-Za-z0-9_]*$/.test(e.message)
+    ))
   );
 }
 
