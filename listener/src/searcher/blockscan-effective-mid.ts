@@ -248,33 +248,71 @@ export function effectiveExecutionReceiptHash(row: EffectiveMidRow, reference: E
   (_, value) => typeof value === "bigint" ? value.toString() : value)));
 }
 
+const verifiedStepHashMemo = new WeakMap<EffectiveMidRow, Map<number, boolean>>();
+
+function stepProofMatchesReceiptHash(
+  step: EffectiveMidRow,
+  prefixPath: readonly EffectiveMidRow[],
+  policy: number,
+  targetBlock: number,
+  scriptHash: string,
+): boolean {
+  const proof = step.executionVerification;
+  if (!proof) return false;
+  const canMemo = Object.isFrozen(step) && Object.isFrozen(proof) && prefixPath.every(p => Object.isFrozen(p) && Object.isFrozen(p.executionVerification));
+  if (canMemo && prefixPath.length === 0) {
+    const byPolicy = verifiedStepHashMemo.get(step);
+    const hit = byPolicy?.get(policy);
+    if (hit !== undefined && proof.targetBlock === targetBlock && proof.scriptHash === scriptHash) return hit;
+  }
+  const ok = proof.receiptHash === effectiveExecutionReceiptHash(
+    step,
+    { amountIn: step.amountIn!, path: prefixPath },
+    policy,
+    proof.targetBlock,
+    proof.scriptHash,
+  );
+  if (canMemo && prefixPath.length === 0 && proof.targetBlock === targetBlock && proof.scriptHash === scriptHash) {
+    let byPolicy = verifiedStepHashMemo.get(step);
+    if (!byPolicy) {
+      byPolicy = new Map();
+      verifiedStepHashMemo.set(step, byPolicy);
+    }
+    byPolicy.set(policy, ok);
+  }
+  return ok;
+}
+
 /** Positive execution evidence belongs to the current price publication: a
  * fresh SIM or an original SIM carried through the producer's verified activity
  * boundary. Moving a table to another source cannot manufacture that authority. */
 export function effectiveRowExecutionVerified(
-  snapshot: Pick<EffectiveMidSnapshot, "source" | "maxInputPathHops" | "entryTokens"> & { readonly weth?: string },
+  snapshot: Pick<EffectiveMidSnapshot, "source" | "maxInputPathHops" | "entryTokens"> & {
+    readonly weth?: string;
+    readonly entrySet?: ReadonlySet<string>;
+  },
   row: EffectiveMidRow, edge: TokenEdge,
   reference: EffectiveAmountReference | undefined = rowAmountReferences.get(row)): boolean {
+  const observed = row.quotedAt;
+  const evidence = row.executionVerification;
+  if (!reference || reference.amountIn !== row.amountIn || !observed || !evidence) return false;
   const { source } = snapshot, policy = effectiveInputPathHops(snapshot.maxInputPathHops);
   const authority = amountReferenceState.get(snapshot as EffectiveMidSnapshot);
   if (authority && (authority.source.number !== source.number || authority.source.hash.toLowerCase() !== source.hash.toLowerCase() ||
       authority.source.generation !== source.generation)) return false;
-  const weth = (authority?.weth ?? snapshot.weth ?? ADDR.WETH).toLowerCase();
-  const entrySet = authority?.entrySet ??
-    (snapshot.entryTokens?.length ? new Set(snapshot.entryTokens.map(t => t.toLowerCase())) : undefined);
-  const observed = row.quotedAt;
-  const evidence = row.executionVerification;
-  if (!reference || reference.amountIn !== row.amountIn ||
-      formalInputPathHops(reference.path, weth, entrySet) > policy ||
-      row.edgeId !== blockScanEdgeKey(edge) || row.instanceKey !== edgeInstanceKey(edge) ||
-      row.tokenIn !== edge.tokenIn.toLowerCase() || row.tokenOut !== edge.tokenOut.toLowerCase() ||
-      !observed || typeof observed.hash !== "string" || observed.number > source.number || observed.generation > source.generation ||
-      (observed.number === source.number && observed.hash.toLowerCase() !== source.hash.toLowerCase()) ||
-      !evidence || evidence.kind !== "startup-simulation" || evidence.targetBlock !== observed.number + 1 ||
-      !/^0x[0-9a-f]{64}$/i.test(evidence.scriptHash)) return false;
   if ((observed.number !== source.number || observed.generation !== source.generation ||
        observed.hash.toLowerCase() !== source.hash.toLowerCase()) &&
       !authority?.verifiedExecutions.has(evidence.receiptHash)) return false;
+  const weth = (authority?.weth ?? snapshot.weth ?? ADDR.WETH).toLowerCase();
+  const entrySet = authority?.entrySet ?? snapshot.entrySet ??
+    (snapshot.entryTokens?.length ? new Set(snapshot.entryTokens.map(t => t.toLowerCase())) : undefined);
+  if (formalInputPathHops(reference.path, weth, entrySet) > policy ||
+      row.edgeId !== blockScanEdgeKey(edge) || row.instanceKey !== edgeInstanceKey(edge) ||
+      row.tokenIn !== edge.tokenIn.toLowerCase() || row.tokenOut !== edge.tokenOut.toLowerCase() ||
+      typeof observed.hash !== "string" || observed.number > source.number || observed.generation > source.generation ||
+      (observed.number === source.number && observed.hash.toLowerCase() !== source.hash.toLowerCase()) ||
+      evidence.kind !== "startup-simulation" || evidence.targetBlock !== observed.number + 1 ||
+      !/^0x[0-9a-f]{64}$/i.test(evidence.scriptHash)) return false;
   const steps = [...reference.path, row];
   for (const [i, step] of steps.entries()) {
     const proof = step.executionVerification, at = step.quotedAt;
@@ -286,8 +324,8 @@ export function effectiveRowExecutionVerified(
         step.effectiveMid !== Number(step.amountOut) / Number(step.amountIn) ||
         (i > 0 && (step.tokenIn !== steps[i - 1]!.tokenOut || step.amountIn !== steps[i - 1]!.amountOut)) ||
         !proof || proof.kind !== "startup-simulation" || proof.targetBlock !== evidence.targetBlock ||
-        proof.scriptHash !== evidence.scriptHash || proof.receiptHash !== effectiveExecutionReceiptHash(step,
-          { amountIn: step.amountIn, path: reference.path.slice(0, i) }, policy, proof.targetBlock, proof.scriptHash)) return false;
+        proof.scriptHash !== evidence.scriptHash ||
+        !stepProofMatchesReceiptHash(step, reference.path.slice(0, i), policy, evidence.targetBlock, evidence.scriptHash)) return false;
   }
   return true;
 }
@@ -961,6 +999,7 @@ export async function buildEffectiveMids(input: {
     maxInputPathHops,
     weth,
     ...(entryList?.length ? { entryTokens: entryList } : {}),
+    ...(entrySet ? { entrySet } : {}),
   };
   const rawGraphEdges = (input.quoteGraph ?? pricing.graph).edges;
   const edges = graphEdgeIndex(rawGraphEdges);
@@ -1765,11 +1804,24 @@ export async function buildEffectiveMids(input: {
       updates.length > 0 || removals.length > 0 || !canReuse),
     complete: !closed() && rows.every(row => row.status !== "cancelled"), wallMs: Date.now() - started });
   const verifiedExecutions = new Set<string>();
+  const previousAuthority = previous !== undefined ? amountReferenceState.get(previous) : undefined;
   for (const [index, row] of rows.entries()) {
+    if (row.status !== "quoted") continue;
     const reference = rowAmountReferences.get(row), edge = work[index]!.edge;
-    const verified = effectiveRowExecutionVerified(verifyContext, row, edge, reference) ||
-      reusedIndices.has(index) && previous !== undefined && referenceCanCarry(reference, true) &&
-        effectiveRowExecutionVerified(previous, row, edge, reference);
+    let verified = false;
+    if (reusedIndices.has(index) && previous !== undefined && previousAuthority !== undefined &&
+        immutableRows && previous.rows.get(row.edgeId) === row &&
+        row.executionVerification && previousAuthority.verifiedExecutions.has(row.executionVerification.receiptHash) &&
+        reference !== undefined && Object.isFrozen(reference) && Object.isFrozen(reference.path) &&
+        row.edgeId === blockScanEdgeKey(edge) && row.instanceKey === edgeInstanceKey(edge) &&
+        row.tokenIn === edge.tokenIn.toLowerCase() && row.tokenOut === edge.tokenOut.toLowerCase() &&
+        referenceCanCarry(reference, true)) {
+      verified = true;
+    } else {
+      verified = effectiveRowExecutionVerified(verifyContext, row, edge, reference) ||
+        reusedIndices.has(index) && previous !== undefined && referenceCanCarry(reference, true) &&
+          effectiveRowExecutionVerified(previous, row, edge, reference);
+    }
     if (verified) for (const step of [...reference!.path, row]) verifiedExecutions.add(step.executionVerification!.receiptHash);
   }
   amountReferenceState.set(snapshot, { source, weth, ...(entrySet ? { entrySet } : {}), references, verifiedExecutions });
