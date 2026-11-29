@@ -1,11 +1,18 @@
 import { assertVerifiedSelectorSourceCall, type VerifiedSelectorSourceCall } from './selector-source-call-witness.js';
 import { issueSqlFamilyAlternatives } from './selector-native-sql-live-materializer.js';
 import { compileSqlTrialLegs } from './selector-native-sql-trial.js';
-import { readSelectorSourceIdentity, issueDirectSelectorSourceIdentity, createSelectorIdentityRequestReader } from './selector-source-identity.js';
+import {
+  readSelectorSourceIdentity,
+  issueDirectSelectorSourceIdentity,
+  reissueSelectorSourceIdentityAtSource,
+  createSelectorIdentityRequestReader,
+  type SelectorSourceIdentity,
+} from './selector-source-identity.js';
 import { selectExecutionPrograms, findExecutionProgram } from './selector-program-role.js';
 import { hashCanonical } from './canonical-value.js';
 import { buildFamilyRouteGraphView } from '../adapter-family-graph-runtime.js';
 import { selectorSourceGraphNomination, assertSelectorSourceGraphMatches } from './selector-source-graph.js';
+import type { LiveCandidateExecutionOptimization } from './declarative-immutable-topology.js';
 
 export class SelectorSourceRouteUnavailable extends Error {}
 
@@ -23,16 +30,34 @@ function memoCanonicalHash(cache: WeakMap<object, string>, value: object): strin
  * No SQL row can populate this cache; a different pin drops all old entries. */
 export function createSelectorCurrentSourceRouteCache() {
   let pin = '', pending = new Map<string, Promise<Awaited<ReturnType<typeof issueSelectorCurrentSourceRoutes>>>>();
+  // Pool identity metadata (token0, token1, fee, coins, poolKey) is immutable
+  // on-chain across blocks, so once verified it can be re-stamped to the current
+  // source without repeating immutable identity eth_calls.
+  const verifiedIdentities = new Map<string, SelectorSourceIdentity>();
   return (input: Parameters<typeof issueSelectorCurrentSourceRoutes>[0]) => {
     input.signal?.throwIfAborted();
     const at = `${input.source.number}:${input.source.hash.toLowerCase()}:${input.source.generation}`;
     if (at !== pin) { pin = at; pending = new Map(); }
     const owned = pending;
-    const key = `${memoCanonicalHash(definitionHashes, input.definition)}:${memoCanonicalHash(edgeHashes, input.edge)}:` +
-      `${input.catalog.catalogHash}:${input.executor.toLowerCase()}:${input.transactionOrigin.toLowerCase()}:${input.directExecution ? 'direct' : 'identity'}`;
+    const defHash = memoCanonicalHash(definitionHashes, input.definition);
+    const edgeHash = memoCanonicalHash(edgeHashes, input.edge);
+    const identityCacheKey = `${defHash}:${edgeHash}:${input.catalog.catalogHash}`;
+    const key = `${identityCacheKey}:` +
+      `${input.executor.toLowerCase()}:${input.transactionOrigin.toLowerCase()}:${input.directExecution ? 'direct' : 'identity'}:${input.programKey ?? ''}:${input.liveOptimization ? 'opt' : 'std'}`;
     let result = owned.get(key);
     if (!result) {
-      result = issueSelectorCurrentSourceRoutes(input);
+      const canReuseIdentity = !input.directExecution && input.readIdentityRequests === undefined &&
+        input.cachedSourceIdentity === undefined;
+      const cachedIdentity = canReuseIdentity ? verifiedIdentities.get(identityCacheKey) : undefined;
+      result = issueSelectorCurrentSourceRoutes({
+        ...input,
+        ...(cachedIdentity ? { cachedSourceIdentity: cachedIdentity } : {}),
+        ...(canReuseIdentity && !cachedIdentity ? {
+          onVerifiedIdentity: (verified: SelectorSourceIdentity) => {
+            if (!verifiedIdentities.has(identityCacheKey)) verifiedIdentities.set(identityCacheKey, verified);
+          },
+        } : {}),
+      });
       owned.set(key, result);
       void result.catch(() => { if (owned.get(key) === result) owned.delete(key); });
     }
@@ -45,6 +70,9 @@ export function createSelectorCurrentSourceRouteCache() {
 export async function issueSelectorCurrentSourceRoutes(input: Parameters<typeof issueSqlFamilyAlternatives>[0] & {
   readonly readIdentityRequests?: ReturnType<typeof createSelectorIdentityRequestReader>;
   readonly directExecution?: boolean;
+  readonly cachedSourceIdentity?: SelectorSourceIdentity;
+  readonly onVerifiedIdentity?: (identity: SelectorSourceIdentity) => void;
+  readonly liveOptimization?: LiveCandidateExecutionOptimization;
 }) {
   selectExecutionPrograms(input.definition);
   if (input.programKey !== undefined && !findExecutionProgram(input.definition, input.programKey)) {
@@ -72,6 +100,7 @@ export async function issueSelectorCurrentSourceRoutes(input: Parameters<typeof 
       sourceIdentity: identity.matches[0],
       sourceWitness: undefined,
       matchPriceTrial: false,
+      liveOptimization: input.liveOptimization,
     });
     issues.push(...result.issues);
   } else if (!hasIdentity) {
@@ -81,28 +110,37 @@ export async function issueSelectorCurrentSourceRoutes(input: Parameters<typeof 
       sourceIdentity: undefined,
       sourceWitness: undefined,
       matchPriceTrial: false,
+      liveOptimization: input.liveOptimization,
     });
     issues.push(...result.issues);
   } else {
-    const identity = await readSelectorSourceIdentity({
-      definition: input.definition,
-      edge: input.edge,
-      source: input.source,
-      signal: input.signal,
-      readRequests: input.readIdentityRequests ?? createSelectorIdentityRequestReader(input),
-    });
-    issues.push(...identity.issues);
-    if (identity.matches.length !== 1) {
-      return {
-        alternatives: [] as Awaited<ReturnType<typeof issueSqlFamilyAlternatives>>['alternatives'],
-        issues: issues.length ? issues : ['edge did not match selector identity'],
-      };
+    let sourceIdentity = input.cachedSourceIdentity
+      ? reissueSelectorSourceIdentityAtSource(input.cachedSourceIdentity, input.source)
+      : undefined;
+    if (!sourceIdentity) {
+      const identity = await readSelectorSourceIdentity({
+        definition: input.definition,
+        edge: input.edge,
+        source: input.source,
+        signal: input.signal,
+        readRequests: input.readIdentityRequests ?? createSelectorIdentityRequestReader(input),
+      });
+      issues.push(...identity.issues);
+      if (identity.matches.length !== 1) {
+        return {
+          alternatives: [] as Awaited<ReturnType<typeof issueSqlFamilyAlternatives>>['alternatives'],
+          issues: issues.length ? issues : ['edge did not match selector identity'],
+        };
+      }
+      sourceIdentity = identity.matches[0]!;
+      input.onVerifiedIdentity?.(sourceIdentity);
     }
     result = await issueSqlFamilyAlternatives({
       ...input,
-      sourceIdentity: identity.matches[0],
+      sourceIdentity,
       sourceWitness: undefined,
       matchPriceTrial: false,
+      liveOptimization: input.liveOptimization,
     });
     issues.push(...result.issues);
   }

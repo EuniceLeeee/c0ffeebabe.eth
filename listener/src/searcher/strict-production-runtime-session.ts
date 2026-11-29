@@ -321,6 +321,13 @@ class LogicalRouteIndex {
   }
 }
 
+interface OwnedSqlEdgeMeta {
+  readonly poolKey: string;
+  readonly trialPolicies: ReadonlyMap<string, "on-touch" | "each-block"> | undefined;
+  readonly allEachBlock: boolean;
+  readonly periodicPrivate: ReadonlySet<string> | undefined;
+}
+
 /**
  * Immutable startup authority used to mint one current-source execution
  * session. It owns only the instances admitted by the atomic readyGeneration;
@@ -350,7 +357,7 @@ export class StrictProductionRuntimeRoot {
   readonly #pricingIndex: StrictReadyPricingIndex;
   readonly #poolLegs: PoolLegRefreshIndex;
   readonly #sqlPricePools=new Map<string,string>();
-  readonly #ownedEdgePoolKey=new WeakMap<TokenEdge,string>();
+  readonly #ownedSqlEdgeMeta=new WeakMap<TokenEdge,OwnedSqlEdgeMeta>();
   readonly #periodicPrivate = new Set<string>();
   /** Ranking freshness only. No entry here may reach #bindings or #resolve. */
   readonly #trialMarkets:ReadonlyMap<string,ReadonlyMap<string,"on-touch"|"each-block">>;
@@ -540,6 +547,8 @@ export class StrictProductionRuntimeRoot {
     this.#publishedIndex=trialForced.length?Object.freeze({...published,
       perBlockRefreshStateKeys:Object.freeze([...new Set([...published.perBlockRefreshStateKeys,...trialForced])].sort())}):published;
     if(logical){
+      for(const [variant,rawKey] of this.#pricingIndex.stateKeyByEdgeKey)
+        if(perBlockRefreshStateKeys.has(rawKey))this.#periodicPrivate.add(variant);
       for(const [id,e] of logical.publicEdges){
         if(!e.stateResourceKey||this.#publishedIndex.stateKeyByEdgeKey.get(id)!==id)
           throw Error("SQL leg lacks its published pricing or pool identity");
@@ -547,10 +556,25 @@ export class StrictProductionRuntimeRoot {
           poolId:e.observationPoolId??e.poolId??null,activity:input.sqlPoolActivity?.get(id)});
         const poolKey=touchedPoolKey(e.observationTarget??e.target,e.observationPoolId??e.poolId);
         this.#sqlPricePools.set(id,poolKey);
-        this.#ownedEdgePoolKey.set(e,poolKey);
+        const trial=this.#trialMarkets.get(id);
+        let allEachBlock=false;
+        let periodicPrivate:ReadonlySet<string>|undefined;
+        if(trial){
+          let every=true;
+          for(const p of trial.values())if(p!=="each-block"){every=false;break;}
+          allEachBlock=trial.size>0&&every;
+        }else{
+          const recipes=logical.recipes.get(id)!;
+          const periodicIds:string[]=[];
+          for(const r of recipes){
+            const rid=requiredCanonicalEdgeId(r);
+            if(this.#periodicPrivate.has(rid))periodicIds.push(rid);
+          }
+          allEachBlock=recipes.length>0&&periodicIds.length===recipes.length;
+          if(periodicIds.length>0)periodicPrivate=new Set(periodicIds);
+        }
+        this.#ownedSqlEdgeMeta.set(e,Object.freeze({poolKey,trialPolicies:trial,allEachBlock,periodicPrivate}));
       }
-      for(const [variant,rawKey] of this.#pricingIndex.stateKeyByEdgeKey)
-        if(perBlockRefreshStateKeys.has(rawKey))this.#periodicPrivate.add(variant);
       this.#poolLegs=publishedPoolLegIndex(poolLegs);
     } else this.#poolLegs=new PoolLegRefreshIndex(poolLegs);
     this.#poolLogScopes=input.poolLogScopes;
@@ -1039,8 +1063,12 @@ export class StrictProductionRuntimeRoot {
 
   /** Membership in the startup SQL table, not proof a variant executed. */
   ownsSqlMarketVariant(edge:TokenEdge,variant:string):boolean {
-    const id=edge.canonicalEdgeId, logical=this.#logical, owner=id&&logical?.publicEdges.get(id);
-    return !!owner && (logical!.owner.get(variant)===owner||this.#trialMarkets.get(id!)?.has(variant)===true) && (owner===edge ||
+    const logical=this.#logical;
+    if(!logical)return false;
+    const meta=this.#ownedSqlEdgeMeta.get(edge);
+    if(meta!==undefined)return logical.owner.get(variant)===edge||meta.trialPolicies?.has(variant)===true;
+    const id=edge.canonicalEdgeId, owner=id&&logical.publicEdges.get(id);
+    return !!owner && (logical.owner.get(variant)===owner||this.#trialMarkets.get(id!)?.has(variant)===true) && (owner===edge ||
       (edgeBindingFingerprint(owner)===edgeBindingFingerprint(edge) &&
        blockScanEdgeMetadataFingerprint(owner)===blockScanEdgeMetadataFingerprint(edge)));
   }
@@ -1050,15 +1078,18 @@ export class StrictProductionRuntimeRoot {
   sqlPoolPriceRefreshPlan(original:ReadonlySet<string>,base:{number:number;hash:string},target:{number:number;hash:string}){
     const logical=this.#logical,scope=sqlPoolPriceActivityScope(original,this.resolveBlockTouchedStateKeys,base,target);
     if(!logical||!scope)return;
-    const hasTrials = this.#trialMarkets.size > 0;
-    const hasPeriodic = this.#periodicPrivate.size > 0;
     const reasonFor=(edge:TokenEdge,verifiedVariant?:string):"pool"|"per-block"|"unverified"|undefined=>{
-      const fastPoolKey = this.#ownedEdgePoolKey.get(edge);
-      if (fastPoolKey !== undefined) {
-        if (scope.touchedPoolKey(fastPoolKey)) return "pool";
-        if (!hasTrials && !hasPeriodic) {
-          return verifiedVariant !== undefined && logical.owner.get(verifiedVariant) !== edge ? "unverified" : undefined;
+      const meta=this.#ownedSqlEdgeMeta.get(edge);
+      if(meta!==undefined){
+        if(scope.touchedPoolKey(meta.poolKey))return "pool";
+        if(meta.trialPolicies!==undefined){
+          if(verifiedVariant===undefined)return meta.allEachBlock?"per-block":undefined;
+          const policy=meta.trialPolicies.get(verifiedVariant);
+          return !policy?"unverified":policy==="each-block"?"per-block":undefined;
         }
+        if(verifiedVariant!==undefined&&logical.owner.get(verifiedVariant)!==edge)return "unverified";
+        if(verifiedVariant!==undefined?meta.periodicPrivate?.has(verifiedVariant)===true:meta.allEachBlock)return "per-block";
+        return undefined;
       }
       const id=edge.canonicalEdgeId,owned=id&&logical.publicEdges.get(id),key=id&&this.#sqlPricePools.get(id);
       if(!id||!owned||!key||(owned!==edge&&(edgeBindingFingerprint(owned)!==edgeBindingFingerprint(edge)||
@@ -1084,7 +1115,7 @@ export class StrictProductionRuntimeRoot {
       // Diagnostic only: legacy execution safety may explicitly consider an
       // unallocated manager balance/event. Never report it as a proven pool.
       hasUnscopedPoolEvidence:(edge:TokenEdge)=>{
-        const id=edge.canonicalEdgeId,key=id&&this.#sqlPricePools.get(id);
+        const id=edge.canonicalEdgeId,key=this.#ownedSqlEdgeMeta.get(edge)?.poolKey??(id?this.#sqlPricePools.get(id):undefined);
         return !!id&&!!key&&scope.poolDirty(id)&&!scope.touchedPoolKey(key);
       }});
   }

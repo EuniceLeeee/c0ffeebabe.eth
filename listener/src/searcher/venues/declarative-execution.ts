@@ -3,7 +3,8 @@ import { RuntimeAmountProgram, encodeRuntimeAmountNode, runtimeProgramScript } f
 import { runtimeExecutor, runtimeLeg } from "./runtime-execution.js";
 import { executionNativeSides, runtimeDeferredAssetBoundary } from "../execution-asset-boundary.js";
 import { assertPublicRuntimeCaptureName, encodeDeclarativeCall } from "./declarative-call-codec.js";
-import type { BoundRuntimeMath, ExpandedRuntimeMathOperation } from "./declarative-runtime-math.js";
+import { isImmutableTopologyStaticCall } from "./declarative-immutable-topology.js";
+import type { BoundRuntimeMath, ExpandedRuntimeMathOperation, RuntimeMathOperator } from "./declarative-runtime-math.js";
 import { emitDeclarativeCallbackFrame, emitCallbackContinuation, validateDeclarativeCallbackFrame, type DeclarativeCallbackFrame, type CallbackFrameOperation, type FrameValue } from "./declarative-callback-frames.js";
 import { emitDeclarativeDeferredExecution, validateDeclarativeDeferredDefinition, type DeclarativeDeferredExecution } from "./declarative-callback.js";
 import type { CanonicalSource } from "./adapter-request-program.js";
@@ -33,7 +34,11 @@ interface SharedConversionExecution {
   readonly envelopes?: Value;
   readonly effects: readonly Value[]; // v2 entries may project bounded descriptor collections.
 }
-export interface DeclarativeExecutionOptions { readonly math?: BoundRuntimeMath }
+export interface DeclarativeExecutionOptions {
+  readonly math?: BoundRuntimeMath;
+  readonly foldedStaticCallResults?: ReadonlyMap<string, "reverted" | string>;
+  readonly streamlineExactClearApproval?: boolean;
+}
 export interface DeclarativeQuoteOutput {
   readonly version: 1;
   readonly nativeBoundary?: true;
@@ -95,6 +100,39 @@ function uint(value: RuntimeValue): bigint {
 }
 function dynamic(value: unknown): value is { runtime: string } {
   return value !== null && typeof value === "object" && Object.hasOwn(value, "runtime");
+}
+const USDT_MAINNET = "0xdAC17F958D2ee523a2206206994597C13D831ec7";
+function evaluateFoldedMathOp(op: RuntimeMathOperator, a: bigint, b: bigint): bigint {
+  if (op === "add") return uint(a + b);
+  if (op === "sub") return uint(a - b);
+  if (op === "mul") return uint(a * b);
+  if (op === "div") {
+    if (b === 0n) throw new Error("folded math division by zero");
+    return a / b;
+  }
+  if (op === "shr") {
+    if (b >= 256n) throw new Error("folded math shift bounds");
+    return a >> b;
+  }
+  if (op === "and") return a & b;
+  if (op === "neg") {
+    if (a >= (1n << 255n)) throw new Error("folded math signed negation bounds");
+    return BigInt.asUintN(256, -a);
+  }
+  if (op === "eq") return a === b ? 1n : 0n;
+  if (op === "min") return a < b ? a : b;
+  throw new Error("unsupported folded math operator");
+}
+function assertFoldedCheck(check: Check): void {
+  keys(check, ["left", "operator", "right"], "check");
+  const left = uint(check.left), right = uint(check.right);
+  if (check.operator === "eq") {
+    if (left !== right) throw new Error("folded static check failed");
+  } else if (check.operator === "gte") {
+    if (left < right) throw new Error("folded static check failed");
+  } else {
+    throw new Error("unknown declared runtime comparison");
+  }
 }
 function scalarWord(type: ParamType): boolean {
   return /^(uint[0-9]*|int[0-9]*|address|bool|bytes[0-9]+)$/.test(type.type);
@@ -441,6 +479,19 @@ export function buildDeclarativeExecutionProgram(
     return Array.isArray(value) ? value.map(resolveQuoteReferences)
       : Object.fromEntries(Object.entries(value).map(([key, item]) => [key, resolveQuoteReferences(item)]));
   };
+  const foldedConstants = new Map<string, bigint>();
+  const substituteFolded = (value: Value): Value => {
+    if (foldedConstants.size === 0 || value === null || typeof value !== "object") return value;
+    if (dynamic(value)) {
+      if (Object.keys(value).length === 1 && typeof value.runtime === "string") {
+        const folded = foldedConstants.get(value.runtime);
+        if (folded !== undefined) return folded;
+      }
+      return value;
+    }
+    if (Array.isArray(value)) return value.map(substituteFolded);
+    return Object.fromEntries(Object.entries(value).map(([k, item]) => [k, substituteFolded(item)]));
+  };
   const resolved = (value: Value) => {
     const result = values.evaluate(value, env); assertNoPrivateQuoteReferences(result);
     return resolveQuoteReferences(result);
@@ -464,10 +515,17 @@ export function buildDeclarativeExecutionProgram(
   if (hasQuoteReference(activeDefinition) || definition.version === 2 && definition.quoteOutput?.exports)
     collectQuoteReferences(values.evaluate(activeDefinition, env));
   const addCall = (call: Call, isStatic: boolean) => {
-    keys(call, ["target", "signature", "args", "save", "checks", "when", ...(definition.version === 2 ? ["value"] : [])], "call");
-    if (isStatic && call.value !== undefined) throw new Error("static declared calls cannot send value");
-    operations.push({ kind: "call", call, static: isStatic });
-    for (const check of call.checks ?? []) operations.push({ kind: "check", check });
+    const resolvedCall = substituteFolded(call) as Call;
+    keys(resolvedCall, ["target", "signature", "args", "save", "checks", "when", ...(definition.version === 2 ? ["value"] : [])], "call");
+    if (isStatic && resolvedCall.value !== undefined) throw new Error("static declared calls cannot send value");
+    operations.push({ kind: "call", call: resolvedCall, static: isStatic });
+    for (const check of resolvedCall.checks ?? []) {
+      if (options.foldedStaticCallResults !== undefined && !dynamic(check.left) && !dynamic(check.right)) {
+        assertFoldedCheck(check);
+      } else {
+        operations.push({ kind: "check", check });
+      }
+    }
   };
   const check = (left: RuntimeValue, operator: Check["operator"], right: RuntimeValue) =>
     operations.push({ kind: "check", check: { left, operator, right } });
@@ -595,9 +653,9 @@ export function buildDeclarativeExecutionProgram(
       operations.push({ kind: "difference", name: delta, left: increase ? after : before, right: increase ? before : after });
       if (effect.kind === "credit" && positiveCredits) check(reference(delta), "gte", routeEffects && effect === credit[0] && minAmountOut > 0n ? minAmountOut : 1n);
       if (effect.kind === "debit" && definition.version === 2) check(reference(delta), "gte", 1n);
-      if (effect.equals !== undefined) check(reference(delta), "eq", effect.equals);
-      if (effect.maximum !== undefined) check(effect.maximum, "gte", reference(delta));
-      if (effect.minimum !== undefined && (!routeEffects || effect !== credit[0] || effect.minimum !== minAmountOut)) check(reference(delta), "gte", effect.minimum);
+      if (effect.equals !== undefined) check(reference(delta), "eq", substituteFolded(effect.equals));
+      if (effect.maximum !== undefined) check(substituteFolded(effect.maximum), "gte", reference(delta));
+      if (effect.minimum !== undefined && (!routeEffects || effect !== credit[0] || effect.minimum !== minAmountOut)) check(reference(delta), "gte", substituteFolded(effect.minimum));
     }
   }
   const measuredEffects = deferred ? effects.filter(effect => !["debit", "credit"].includes(effect.kind)) : effects;
@@ -609,14 +667,17 @@ export function buildDeclarativeExecutionProgram(
     const approval = rawApproval && (rawApproval.when === undefined || rawApproval.when) ? rawApproval : undefined;
     if (isStatic && approval) throw new Error("static declared step cannot approve");
     if (approval && isZeroToken(approval.token)) throw new Error("native ETH cannot use ERC20 approval");
-    const approvedAmount = approval?.amount ?? reference("amountIn");
-    const approvalCall = (actual: boolean) => {
+    const approvedAmount = substituteFolded(approval?.amount ?? reference("amountIn"));
+    const streamline = options.streamlineExactClearApproval === true && approval?.mode === "exact-clear";
+    const isUsdtApproval = streamline && getAddress(approval.token) === USDT_MAINNET;
+    const exactFullSpend = streamline && fullInput && dynamic(approvedAmount) && approvedAmount.runtime === "amountIn";
+    const approvalCall = (actual: boolean, verify = Boolean(approval?.verifyAllowance)) => {
       if (!approval) return;
       const amount: RuntimeValue = actual ? approvedAmount : 0n;
       addCall({ target: approval.token, signature: "function approve(address,uint256) returns(bool)",
         args: [approval.spender, amount], ...(approval.requireBool ? { save: { approvalResult: 0 },
           checks: [{ left: reference("approvalResult"), operator: "eq", right: true }] } : {}) }, false);
-      if (approval.verifyAllowance) addCall({ target: approval.token,
+      if (verify) addCall({ target: approval.token,
         signature: "function allowance(address,address) view returns(uint256)", args: [input.executor, approval.spender],
         save: { allowanceResult: 0 }, checks: [{ left: reference("allowanceResult"), operator: "eq", right: amount }] }, true);
     };
@@ -624,11 +685,22 @@ export function buildDeclarativeExecutionProgram(
       if (approval.mode === "ensure") {
         if (approval.amount !== undefined) throw new Error("explicit approval amount requires exact-clear policy");
         operations.push({ kind: "allowance", token: approval.token, spender: approval.spender });
-      } else if (approval.mode === "exact-clear") { approvalCall(false); approvalCall(true); }
+      } else if (approval.mode === "exact-clear") {
+        if (!streamline) {
+          approvalCall(false);
+          approvalCall(true);
+        } else {
+          if (isUsdtApproval) approvalCall(false, false);
+          approvalCall(true, false);
+        }
+      }
       else throw new Error("unknown declared approval mode");
     }
     addCall(resolved(call), isStatic);
-    if (approval?.mode === "exact-clear") approvalCall(false);
+    if (approval?.mode === "exact-clear") {
+      if (!streamline) approvalCall(false);
+      else if (!exactFullSpend || isUsdtApproval) approvalCall(false, false);
+    }
   }
   function wrapConservation(compiled: RuntimeAmountProgram, declared: Value): RuntimeAmountProgram {
     const outerOperations = operations;
@@ -717,7 +789,7 @@ export function buildDeclarativeExecutionProgram(
         if (step.approval !== undefined || step.effects !== undefined || step.static !== undefined)
           throw new Error("runtime math step cannot contain calls or effects");
         if (!options.math) throw new Error("runtime math module is undefined");
-        const math = resolved(step.math);
+        const math = substituteFolded(resolved(step.math));
         const inputs = Object.fromEntries(Object.entries(math.inputs).map(([key, value]) =>
           [key, dynamic(value) ? value : uint(value as RuntimeValue)]));
         const operationsForStep = options.math.expand(math.model, inputs, math.outputs, `${step.id}Math`);
@@ -725,10 +797,24 @@ export function buildDeclarativeExecutionProgram(
           assertPublicRuntimeCaptureName(operation.name);
           if (saves.has(operation.name) || /^(?:effect|stepEffect)[0-9]+/.test(operation.name) || operation.name.startsWith("quoteLocal") ||
               ["amountIn", "approvalResult", "allowanceResult"].includes(operation.name)) throw new Error("duplicate or reserved runtime math capture");
-          saves.add(operation.name); operations.push({ kind: "math", ...operation });
+          saves.add(operation.name);
+          const left = substituteFolded(operation.left);
+          const right = substituteFolded(operation.right);
+          if (!deferred && options.foldedStaticCallResults !== undefined && !dynamic(left) && !dynamic(right)) {
+            foldedConstants.set(operation.name, evaluateFoldedMathOp(operation.op, uint(left), uint(right)));
+          } else {
+            operations.push({ kind: "math", name: operation.name, op: operation.op, left, right });
+          }
         }
         if (math.checks !== undefined && !Array.isArray(math.checks)) throw new Error("runtime math checks must be an array");
-        for (const constraint of math.checks ?? []) operations.push({ kind: "check", check: constraint });
+        for (const rawConstraint of math.checks ?? []) {
+          const constraint = substituteFolded(rawConstraint);
+          if (!deferred && options.foldedStaticCallResults !== undefined && !dynamic(constraint.left) && !dynamic(constraint.right)) {
+            assertFoldedCheck(constraint);
+          } else {
+            operations.push({ kind: "check", check: constraint });
+          }
+        }
         continue;
       }
       if (step.frame !== undefined) {
@@ -786,6 +872,45 @@ export function buildDeclarativeExecutionProgram(
           throw new Error("deferred preparation must be read-only calls or math");
       }
       const stepEffects = (step.effects ?? []).map(resolved).filter((effect: Value) => effect.when === undefined || effect.when);
+      if (!deferred && step.static === true && step.approval === undefined && stepEffects.length === 0 &&
+          step.envelopes === undefined && options.foldedStaticCallResults !== undefined) {
+        const candidateCall = substituteFolded(resolved(step.call)) as Call;
+        keys(candidateCall, ["target", "signature", "args", "save", "checks", "when"], "call");
+        if (typeof candidateCall.target === "string" && typeof candidateCall.signature === "string" &&
+            Array.isArray(candidateCall.args) &&
+            isImmutableTopologyStaticCall(candidateCall.target, input.route.target, candidateCall.signature) &&
+            !Object.values(candidateCall.save ?? {}).some(v => typeof v !== "number")) {
+          const encoded = encodeDeclarativeCall(candidateCall.signature, candidateCall.args, { checkedIntegers: true });
+          if (encoded.patches.length === 0) {
+            const cacheKey = `${getAddress(candidateCall.target).toLowerCase()}:${encoded.data.toLowerCase()}`;
+            const rawHex = options.foldedStaticCallResults.get(cacheKey);
+            if (rawHex !== undefined) {
+              if (rawHex === "reverted") throw new Error("immutable static topology call reverted on pool");
+              if (!/^0x(?:[0-9a-f]{2})*$/i.test(rawHex)) throw new Error("invalid folded static return data");
+              const abi = callInterface(candidateCall.signature);
+              const fragment = abi.fragments.find(item => item.type === "function");
+              const fn = fragment && fragment.type === "function" ? abi.getFunction(fragment.format("sighash")) : null;
+              if (!fn) throw new Error("declared call requires one function");
+              const outWords = declarativeStaticReturnWords(fn.outputs);
+              const hexBody = rawHex.slice(2);
+              if (hexBody.length < outWords.length * 64) throw new Error("short static topology return data");
+              abi.decodeFunctionResult(fn, rawHex);
+              for (const [saveName, idx] of Object.entries(candidateCall.save ?? {})) {
+                if (!Number.isSafeInteger(idx) || (idx as number) < 0 || (idx as number) >= outWords.length) {
+                  throw new Error("declared return word");
+                }
+                foldedConstants.set(saveName, BigInt("0x" + hexBody.slice((idx as number) * 64, ((idx as number) + 1) * 64)));
+              }
+              for (const rawCheck of candidateCall.checks ?? []) {
+                const check = substituteFolded(rawCheck);
+                if (!dynamic(check.left) && !dynamic(check.right)) assertFoldedCheck(check);
+                else operations.push({ kind: "check", check });
+              }
+              continue;
+            }
+          }
+        }
+      }
       captureEffects(stepEffects, `stepEffect${index}X`);
       if (step.envelopes === undefined) addStep(step.call, step.approval, step.static === true);
       else {

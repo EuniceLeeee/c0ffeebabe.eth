@@ -21,6 +21,7 @@ import { rememberMatchedGetter } from './declarative-verified-getter-decode.js';
 import { sqlSourceTemplateVariantId, sqlTrialVariantId } from '../sql-trial-variant.js';
 import { sqlHistoricalCallObservation,type SqlCallWitnessReader } from './selector-sql-call-witness.js';
 import type { UnifiedObservation } from './adapter-family-plugin.js';
+import { attachLiveCandidateExecutionOptimization, type LiveCandidateExecutionOptimization } from './declarative-immutable-topology.js';
 
 // Only live issuer output can register this binding. In particular a trial
 // compiler, SQL row or deserialized receipt cannot register a price alias.
@@ -88,7 +89,7 @@ function missingRecipeInput(def:SelectorNativeExecutionDefinition,p:SelectorNati
     :"recipe declares no way to derive its execution inputs from SQL asset and pool coordinates";
 }
 async function issue(input:Base,programKey:string,reads:SourceReads,historical?:()=>Promise<UnifiedObservation>,
-  reportUnowned?:(hash:string)=>void,sourceWitness?:VerifiedSelectorSourceCall,sourceIdentity?:SelectorSourceIdentity,directSourceEdge?:boolean) {
+  reportUnowned?:(hash:string)=>void,sourceWitness?:VerifiedSelectorSourceCall,sourceIdentity?:SelectorSourceIdentity,directSourceEdge?:boolean,liveOptimization?:LiveCandidateExecutionOptimization) {
   const {catalog,definition,edge,source,executor,transactionOrigin,signal}=input;
   signal?.throwIfAborted();
   const familyId=selectorNativeFamilyId(definition),family=catalog.forFamily(familyId);
@@ -124,6 +125,10 @@ async function issue(input:Base,programKey:string,reads:SourceReads,historical?:
   need(publication.instances.length===1,'Family did not issue exactly one instance: '+publication.outcomes.filter(v=>
     ['failed','unresolved','rejected'].includes(v.status)).map(v=>v.reasonCode).join('; '));const instance=publication.instances[0]!;
   need(instance.routes.length===1,'ambiguous issued directions');const routeKey=instance.routes[0]!.routeKey;
+  const candidateRef=(instance.descriptor as {candidate?:unknown}|undefined)?.candidate;
+  if(liveOptimization&&candidateRef&&typeof candidateRef==='object'){
+    attachLiveCandidateExecutionOptimization(candidateRef,liveOptimization);
+  }
   let route;
   try{route=assertSqlLiveRouteBinding({family,instance,routeKey,edge,programKey,source});}
   catch(e){
@@ -150,7 +155,7 @@ function isContractRevert(err:unknown) {
  * generation. No amounts, guessed witnesses, price simulation, or RPC retries. */
 export async function issueSqlFamilyAlternatives(input:Base&SourceReads&{edge:SqlLiveEdgeCoordinates&Pick<SqlPriceEdge,'executionParamEvidence'>; matchPriceTrial?:boolean;
   readCallWitness?:SqlCallWitnessReader;historicalProgramKeys?:readonly string[];sourceWitness?:VerifiedSelectorSourceCall;sourceIdentity?:SelectorSourceIdentity;directSourceEdge?:boolean;
-  programKey?:string;bindingStore?:SelectorProgramBindingStore;ignoreBindingCache?:boolean}) {
+  programKey?:string;bindingStore?:SelectorProgramBindingStore;ignoreBindingCache?:boolean;liveOptimization?:LiveCandidateExecutionOptimization}) {
   const {definition,edge}=input;
   const isSourceMode=Boolean(input.sourceIdentity||input.directSourceEdge||input.sourceWitness);
   const execEntries=selectExecutionPrograms(definition);
@@ -232,7 +237,7 @@ export async function issueSqlFamilyAlternatives(input:Base&SourceReads&{edge:Sq
     }
     try {
       const result=await issue(input,key,{read:(a,b)=>read(a,b),readCode:a=>read(a)},reviewed&&input.historicalProgramKeys?.includes(key)?locate:undefined,
-        programHash=>ownershipRejected.push({programKey:key,programHash}),input.sourceWitness,input.sourceIdentity,input.directSourceEdge);
+        programHash=>ownershipRejected.push({programKey:key,programHash}),input.sourceWitness,input.sourceIdentity,input.directSourceEdge,input.liveOptimization);
       if(transportFailure)throw transportFailure.value;
       if(input.matchPriceTrial)issuedTrialIds.set(result.instance,{routeKey:result.routeKey,programKey:key,alias:sqlTrialVariantId(key,result.program)});
       else if(isSourceMode)issuedTrialIds.set(result.instance,{routeKey:result.routeKey,programKey:key,alias:sqlSourceTemplateVariantId(key)});

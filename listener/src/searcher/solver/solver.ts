@@ -37,6 +37,7 @@ import type { RuntimeEvidence } from
   "../venues/adapter-family-plugin.js";
 import type { AdapterWorkControl } from "../adapter-work-intent.js";
 import { geometricGrid, goldenSectionMaximize } from "./amount-bounds.js";
+import { selectParallelSectionProbes } from "../simulator/sim-amount-search.js";
 import {
   propagateAmounts,
   propagateAmountsWithRawOutputs,
@@ -466,25 +467,63 @@ export class AnvilSolver implements Solver {
       if (bestVal > 0n && (!usesBlockScanMultiples || refineLower < refineUpper) && !pastDeadline()) {
         evaluatingGss = true;
         try {
-          await goldenSectionMaximize(
-            refineLower,
-            refineUpper,
-            (x) => quoteProfit(x, fluidDebtBps),
-            {
-              maxTries: gssMaxTries,
-              shouldStop: pastDeadline,
-              evaluateInitialPair: async (c, d) => {
-                const results = await Promise.all([
-                  quoteAmount(c, fluidDebtBps),
-                  quoteAmount(d, fluidDebtBps),
-                ]);
-                return [
-                  recordQuote(c, fluidDebtBps, results[0]),
-                  recordQuote(d, fluidDebtBps, results[1]),
-                ];
+          if (usesBlockScanMultiples) {
+            let curLo = refineLower;
+            let curHi = refineUpper;
+            let remaining = gssMaxTries;
+            const evaluated = new Set<bigint>(
+              scored.filter(c => c.fluidDebtBps === fluidDebtBps).map(c => c.flashAmount),
+            );
+            while (remaining > 0 && curHi - curLo > 1n && !pastDeadline()) {
+              const bestInBracket = bestX >= curLo && bestX <= curHi ? bestX : undefined;
+              if (bestInBracket !== undefined) {
+                const xs = [...new Set([curLo, curHi, ...[...evaluated].filter(x => x >= curLo && x <= curHi)])]
+                  .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+                const idx = xs.indexOf(bestInBracket);
+                if (idx > 0) curLo = xs[idx - 1]!;
+                if (idx >= 0 && idx + 1 < xs.length) curHi = xs[idx + 1]!;
+              }
+              const points = selectParallelSectionProbes(
+                curLo,
+                curHi,
+                bestInBracket,
+                Math.min(4, remaining),
+                evaluated,
+              );
+              if (points.length === 0) break;
+              remaining -= points.length;
+              const results = await Promise.all(points.map(x => quoteAmount(x, fluidDebtBps)));
+              for (let i = 0; i < points.length; i++) {
+                const x = points[i]!;
+                evaluated.add(x);
+                const v = recordQuote(x, fluidDebtBps, results[i]!);
+                if (v > bestVal) {
+                  bestVal = v;
+                  bestX = x;
+                }
+              }
+            }
+          } else {
+            await goldenSectionMaximize(
+              refineLower,
+              refineUpper,
+              (x) => quoteProfit(x, fluidDebtBps),
+              {
+                maxTries: gssMaxTries,
+                shouldStop: pastDeadline,
+                evaluateInitialPair: async (c, d) => {
+                  const results = await Promise.all([
+                    quoteAmount(c, fluidDebtBps),
+                    quoteAmount(d, fluidDebtBps),
+                  ]);
+                  return [
+                    recordQuote(c, fluidDebtBps, results[0]),
+                    recordQuote(d, fluidDebtBps, results[1]),
+                  ];
+                },
               },
-            },
-          );
+            );
+          }
         } finally {
           evaluatingGss = false;
         }

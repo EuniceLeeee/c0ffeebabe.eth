@@ -8,6 +8,7 @@ import { compileSignedBlockEvidence } from "./declarative-runtime-evidence.js";
 import { createDeclarativeRuntimeMathRegistry } from "./declarative-runtime-math.js";
 import { assertDeclarativeExecutionSource, buildDeclarativeRuntimeLeg, buildDeclarativeQuotedFragment,
   type DeclarativeConversionExecution } from "./declarative-execution.js";
+import { getLiveCandidateExecutionOptimization, type LiveCandidateExecutionOptimization } from "./declarative-immutable-topology.js";
 import { buildDeclarativeExecutionSimulation, decodeDeclarativeExecutionSimulationReceipt } from "./declarative-simulation.js";
 import { assertSource } from "./selector-execution-evidence.js";
 import { normalizeSelectorExecutionAsset, normalizeSelectorExecutionResource } from "./selector-execution-keys.js";
@@ -370,7 +371,29 @@ export function createSelectorNativeRuntime(definition:SelectorNativeExecutionDe
  return {key,lineage,actionId,program,values,resources,signed,requirements,environment,step,verify,execution,assertExecutionEntry,
   requiredReadRounds:(flow?.stepIds.length??0)+(stateAuthority?.stepIds.length??0)+(instanceReads?1:0)+1,simulation,decodeSimulation,ethCall,decodeEthCall,
   dependencies(input:Data):readonly string[]{if(program.dependencies===undefined)return [];const rows=values.evaluate(program.dependencies,environment(input));if(!Array.isArray(rows))throw new Error('execution dependencies must be addresses');return rows.map((row:any)=>getAddress(row).toLowerCase());},
-  buildRuntimeLeg(input:Data){return buildDeclarativeRuntimeLeg(execution(input.candidate),environment(input),values,options);},
-  buildFragment(input:Data){return buildDeclarativeQuotedFragment(execution(input.candidate),environment(input),values,options);}};
+  buildRuntimeLeg:(() => {
+    const memo=new WeakMap<object,Map<string,{readonly liveOpt:LiveCandidateExecutionOptimization|undefined;readonly leg:ReturnType<typeof buildDeclarativeRuntimeLeg>}>>();
+    return function buildRuntimeLeg(input:Data){
+      const liveOpt=getLiveCandidateExecutionOptimization(input.candidate);
+      const effectiveOptions=liveOpt?{...options,...liveOpt}:options;
+      if(input.descriptor&&typeof input.descriptor==='object'&&Object.isFrozen(input.descriptor)&&
+          input.settlement===undefined&&(!input.runtimeEvidence||input.runtimeEvidence.length===0)&&!program.runtimeEvidence){
+        assertDeclarativeExecutionSource(input.source);
+        const key=`${String(input.route?.routeKey??'')}:${getAddress(input.executor).toLowerCase()}:${input.transactionOrigin?getAddress(input.transactionOrigin).toLowerCase():''}`;
+        let byKey=memo.get(input.descriptor);
+        const hit=byKey?.get(key);
+        if(hit&&hit.liveOpt===liveOpt)return hit.leg;
+        const leg=buildDeclarativeRuntimeLeg(execution(input.candidate),environment(input),values,effectiveOptions);
+        if(!byKey){byKey=new Map();memo.set(input.descriptor,byKey);}
+        byKey.set(key,{liveOpt,leg});
+        return leg;
+      }
+      return buildDeclarativeRuntimeLeg(execution(input.candidate),environment(input),values,effectiveOptions);
+    };
+  })(),
+  buildFragment(input:Data){
+    const liveOpt=getLiveCandidateExecutionOptimization(input.candidate);
+    return buildDeclarativeQuotedFragment(execution(input.candidate),environment(input),values,liveOpt?{...options,...liveOpt}:options);
+  }};
 }
 export type SelectorNativeRuntime=ReturnType<typeof createSelectorNativeRuntime>;

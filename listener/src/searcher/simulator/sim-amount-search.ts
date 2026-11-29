@@ -14,10 +14,59 @@ export interface SimAmountTrial<T> {
   result: AmountSimulation<T>;
 }
 
+/** Generate up to `count` strictly interior integer probes inside `(curLo, curHi)`
+ * avoiding `evaluated`. When a strictly interior best point `curBest` exists and
+ * `count >= 4`, place 2 probes left of `curBest` and 2 probes right of `curBest`
+ * (concentrated closer to `curBest` on wide AMM brackets). */
+export function selectParallelSectionProbes(
+  curLo: bigint,
+  curHi: bigint,
+  curBest: bigint | undefined,
+  count: number,
+  evaluated: { has(x: bigint): boolean },
+): bigint[] {
+  if (count <= 0 || curHi - curLo <= 1n) return [];
+  const chosen: bigint[] = [];
+  const tryAdd = (x: bigint): void => {
+    if (x > curLo && x < curHi && !evaluated.has(x) && !chosen.includes(x) && chosen.length < count) {
+      chosen.push(x);
+    }
+  };
+  if (curBest !== undefined && curLo < curBest && curBest < curHi && count >= 4) {
+    const leftSpan = curBest - curLo;
+    tryAdd(curLo + leftSpan / 3n);
+    tryAdd(curLo + (leftSpan * 2n) / 3n);
+    const rightSpan = curHi - curBest;
+    if (curHi >= curBest * 4n) {
+      tryAdd(curBest + rightSpan / 6n);
+      tryAdd(curBest + rightSpan / 2n);
+    } else {
+      tryAdd(curBest + rightSpan / 3n);
+      tryAdd(curBest + (rightSpan * 2n) / 3n);
+    }
+  }
+  if (chosen.length < count) {
+    const span = curHi - curLo;
+    const parts = BigInt(count + 1);
+    for (let k = 1n; k <= BigInt(count) && chosen.length < count; k++) {
+      tryAdd(curLo + (span * k) / parts);
+    }
+  }
+  if (chosen.length < count && curHi - curLo <= BigInt(count * 4 + 4)) {
+    for (let x = curLo + 1n; x < curHi && chosen.length < count; x++) {
+      tryAdd(x);
+    }
+  }
+  return chosen;
+}
+
 export async function searchSimAmounts<T>(input: {
   p: bigint;
   maxInput: bigint;
   gssMaxTries?: number;
+  /** Refinement mode: "gss" preserves 1-point serial narrowing; "parallel-section"
+   * batches up to `concurrency` interior points per wave around the current peak. */
+  refineStrategy?: "gss" | "parallel-section";
   /** Bound independent full-transaction simulations, not nested quote calls. */
   concurrency?: number;
   deadlineAtMs: number;
@@ -30,8 +79,10 @@ export async function searchSimAmounts<T>(input: {
 }) {
   const tries = input.gssMaxTries ?? 8;
   const concurrency = input.concurrency ?? 4;
+  const refineStrategy = input.refineStrategy ?? "gss";
   if (input.p <= 0n || input.maxInput < input.p || !Number.isSafeInteger(input.deadlineAtMs) ||
       !Number.isInteger(tries) || (tries !== 0 && tries < 2) || tries > 1000 ||
+      (refineStrategy !== "gss" && refineStrategy !== "parallel-section") ||
       !Number.isInteger(concurrency) || concurrency < 1 || concurrency > 8) {
     throw new Error("invalid sim amount search bounds");
   }
@@ -115,13 +166,43 @@ export async function searchSimAmounts<T>(input: {
       const hi = winner.amount * 10n < cap ? winner.amount * 10n : cap;
       bracket = { lo, hi };
       if (lo < hi) {
-        // Same production golden-section helper. Warm its independent first
-        // pair in parallel; its subsequent reads consume the per-search memo.
-        await batch([...new Set([hi - (hi - lo) * 618n / 1000n, lo + (hi - lo) * 618n / 1000n])], "refine");
-        await goldenSectionMaximize(lo, hi, async amount => score(await evaluate(amount, "refine")), {
-          maxTries: tries, shouldStop: () => controller.signal.aborted || Date.now() >= input.deadlineAtMs,
-        });
-        check();
+        if (refineStrategy === "parallel-section") {
+          let curLo = lo;
+          let curHi = hi;
+          let remaining = tries;
+          while (remaining > 0 && curHi - curLo > 1n) {
+            const curBest = best as SimAmountTrial<T> | null;
+            const bestInBracket = curBest && curBest.amount >= curLo && curBest.amount <= curHi
+              ? curBest.amount : undefined;
+            if (bestInBracket !== undefined) {
+              const xs = [...new Set([curLo, curHi, ...trials
+                .filter(t => t.amount >= curLo && t.amount <= curHi)
+                .map(t => t.amount)])].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+              const idx = xs.indexOf(bestInBracket);
+              if (idx > 0) curLo = xs[idx - 1]!;
+              if (idx >= 0 && idx + 1 < xs.length) curHi = xs[idx + 1]!;
+            }
+            const points = selectParallelSectionProbes(
+              curLo,
+              curHi,
+              bestInBracket,
+              Math.min(concurrency, remaining),
+              memo,
+            );
+            if (points.length === 0) break;
+            remaining -= points.length;
+            await batch(points, "refine");
+            check();
+          }
+        } else {
+          // Same production golden-section helper. Warm its independent first
+          // pair in parallel; its subsequent reads consume the per-search memo.
+          await batch([...new Set([hi - (hi - lo) * 618n / 1000n, lo + (hi - lo) * 618n / 1000n])], "refine");
+          await goldenSectionMaximize(lo, hi, async amount => score(await evaluate(amount, "refine")), {
+            maxTries: tries, shouldStop: () => controller.signal.aborted || Date.now() >= input.deadlineAtMs,
+          });
+          check();
+        }
       }
     }
   } catch (error) {

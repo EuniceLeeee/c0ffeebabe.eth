@@ -3,6 +3,8 @@ import type { AdapterWorkControl } from "./adapter-work-intent.js";
 import { buildSqlEdgeLiveProducer, sqlSelectorModules, type SqlLiveMaterializedRoute, type SqlTrialMarket } from "./sql-edge-live-producer.js";
 import type { SqlPriceEdge } from "./sql-edge-price-index.js";
 import { isEnabledSqlExecutionLeg } from "./sql-execution-selectors.js";
+import { PinnedRethQuoteBackend } from "./pinned-reth-quote-backend.js";
+import { getEthersCallRpcError } from "./rpc-throttle-guard.js";
 import type { RethTransportScheduler } from "./reth-transport-scheduler.js";
 import type { StrictReadyFundingAsset } from "./strict-production-runtime-session.js";
 import type { CanonicalSource } from "./venues/adapter-request-program.js";
@@ -11,9 +13,31 @@ import { createSelectorCurrentSourceRouteCache, SelectorSourceRouteUnavailable }
 import { reissueSqlDirectMaterializedInstance } from "./venues/selector-native-sql-live-materializer.js";
 import { selectExecutionPrograms, findExecutionProgram } from "./venues/selector-program-role.js";
 import { defaultProgramBindingStore } from "./venues/selector-program-bindings.js";
+import {
+  collectCandidateImmutableTopologyCalls,
+  type ImmutableTopologyCallSpec,
+  type LiveCandidateExecutionOptimization,
+} from "./venues/declarative-immutable-topology.js";
 import type { StrictSessionPurpose } from "./strict-current-runtime-coordinator.js";
 import type { PreparedFamilyInstance } from "./venues/adapter-family-runtime.js";
 import type { StrictProductionRuntimeRoot } from "./strict-production-runtime-session.js";
+
+function isContractRevertError(err: unknown): boolean {
+  const e = (getEthersCallRpcError(err) ?? err) as {
+    code?: unknown;
+    message?: unknown;
+    data?: unknown;
+    status?: unknown;
+    statusCode?: unknown;
+    cause?: unknown;
+  };
+  if (!e || typeof e !== "object" || e.cause || Number(e.status) >= 400 || Number(e.statusCode) >= 400) return false;
+  if (e.code === 3 || e.code === "CALL_EXCEPTION") return true;
+  return e.code === -32000 && (
+    (typeof e.data === "string" && /^0x(?:[0-9a-f]{2})*$/i.test(e.data)) ||
+    (typeof e.message === "string" && /^execution reverted\b/i.test(e.message))
+  );
+}
 
 /** First-table simulations need current pool evidence to create their own
  * prices. That does not release downstream execution before publication. */
@@ -66,6 +90,9 @@ export function createSqlSelectedAuthority(input: {
   const directEdgeCache = new Map<string, CachedDirectOutcome>();
   const runtimeRootCache = new Map<string, StrictProductionRuntimeRoot>();
   const MAX_RUNTIME_ROOT_CACHE = 384;
+  // Immutable pool topology calls (e.g. Curve coins / MetaRegistry) are cached
+  // across blocks by "<target>:<calldata>" so each pool is fetched at most once.
+  const immutableTopologyCalls = new Map<string, Promise<"reverted" | string>>();
 
   return async (request: { purpose?: StrictSessionPurpose; source: CanonicalSource; requiredEdgeIds: ReadonlySet<string>; control?: AdapterWorkControl }) => {
     const ids = [...request.requiredEdgeIds];
@@ -107,6 +134,89 @@ export function createSqlSelectedAuthority(input: {
     checkOpen();
     const noRpc = async (): Promise<never> => { throw Error("0-RPC direct execution must not invoke identity RPC reads"); };
     const materialized: SqlLiveMaterializedRoute[] = [], unavailable: { sqlEdgeKey: string; reason: string }[] = [];
+
+    // Pre-collect and batch any missing immutable topology reads across all
+    // uncached edges in this wave so we never issue serial RPC round-trips.
+    const edgeTopoSpecs = new Map<string, readonly ImmutableTopologyCallSpec[]>();
+    const neededTopoSpecs = new Map<string, ImmutableTopologyCallSpec>();
+    for (const edge of selected) {
+      const sqlEdgeKey = edge.candidateInstanceKey;
+      if (directEdgeCache.has(sqlEdgeKey)) continue;
+      const m = sqlSelectorModules.get(edge.selector);
+      assert(m && isEnabledSqlExecutionLeg(m), "inactive or unregistered selected SQL direction");
+      assert(m.definition.directState, "selected execution requires an authored source definition");
+      const execEntries = selectExecutionPrograms(m.definition);
+      const boundKey = execEntries.length > 1
+        ? defaultProgramBindingStore.getValidProgramKey(m.definition, sqlEdgeKey)
+        : execEntries[0]!.programKey;
+      const specs = collectCandidateImmutableTopologyCalls({
+        definition: m.definition,
+        edge,
+        ...input.executionIdentity,
+        ...(boundKey === undefined ? {} : { programKey: boundKey }),
+      });
+      if (specs.length > 0) {
+        edgeTopoSpecs.set(sqlEdgeKey, specs);
+        for (const spec of specs) {
+          const k = `${spec.target}:${spec.calldata}`;
+          if (!neededTopoSpecs.has(k)) neededTopoSpecs.set(k, spec);
+        }
+      }
+    }
+
+    const resolvedTopoValues = new Map<string, "reverted" | string>();
+    if (neededTopoSpecs.size > 0) {
+      const uncachedSpecs = [...neededTopoSpecs.entries()].filter(([k]) => !immutableTopologyCalls.has(k));
+      let topoBackend: PinnedRethQuoteBackend | undefined;
+      if (uncachedSpecs.length > 0) {
+        topoBackend = new PinnedRethQuoteBackend(input.rpcUrl, source.hash, {
+          transportScheduler: input.scheduler,
+          transportLane: "producer-bulk",
+          maxBatchSize: 32,
+          maxConcurrentBatches: Math.max(1, input.scheduler.snapshot().capacity),
+          retryRpcThrottle: true,
+          allowSingleCallFallback: false,
+          signal,
+          ...(control?.deadlineAtMs !== undefined ? { deadlineAtMs: control.deadlineAtMs } : {}),
+          scopeLabel: "SQL immutable topology fold",
+        });
+      }
+      try {
+        if (topoBackend) {
+          const backend = topoBackend;
+          for (const [k, spec] of uncachedSpecs) {
+            const pending = (async (): Promise<"reverted" | string> => {
+              try {
+                const raw = await backend.call(
+                  { to: spec.target, data: spec.calldata },
+                  { signal, ...(control?.deadlineAtMs !== undefined ? { deadlineAtMs: control.deadlineAtMs } : {}) },
+                );
+                return typeof raw === "string" ? raw.toLowerCase() : "reverted";
+              } catch (error) {
+                if (isContractRevertError(error)) return "reverted";
+                throw error;
+              }
+            })();
+            immutableTopologyCalls.set(k, pending);
+            void pending.catch(() => {
+              if (immutableTopologyCalls.get(k) === pending) immutableTopologyCalls.delete(k);
+            });
+          }
+        }
+        const neededKeys = [...neededTopoSpecs.keys()];
+        const results = await Promise.allSettled(
+          neededKeys.map(async (k) => [k, await immutableTopologyCalls.get(k)!] as const),
+        );
+        for (const res of results) {
+          if (res.status === "rejected") throw res.reason;
+          resolvedTopoValues.set(res.value[0], res.value[1]);
+        }
+      } finally {
+        await topoBackend?.closeAndDrain();
+      }
+      checkOpen();
+    }
+
     let cursor = 0, lastYield = performance.now();
     async function work() {
       try {
@@ -146,12 +256,24 @@ export function createSqlSelectedAuthority(input: {
           const boundKey = execEntries.length > 1
             ? defaultProgramBindingStore.getValidProgramKey(m.definition, sqlEdgeKey)
             : execEntries[0]!.programKey;
+          const topoSpecs = edgeTopoSpecs.get(sqlEdgeKey);
+          const foldedStaticCallResults = topoSpecs && topoSpecs.length > 0
+            ? new Map(topoSpecs.map(spec => {
+                const k = `${spec.target}:${spec.calldata}`;
+                return [k, resolvedTopoValues.get(k)!] as const;
+              }))
+            : undefined;
+          const liveOptimization: LiveCandidateExecutionOptimization = {
+            streamlineExactClearApproval: true,
+            ...(foldedStaticCallResults ? { foldedStaticCallResults } : {}),
+          };
           let result;
           try {
             result = await issueCurrent({
               catalog, definition: m.definition, edge, source, signal, ...input.executionIdentity,
               directExecution: true,
               read: noRpc, readCode: noRpc,
+              liveOptimization,
               ...(boundKey === undefined ? {} : { programKey: boundKey }),
             });
           } catch (error) {

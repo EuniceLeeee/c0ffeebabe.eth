@@ -139,8 +139,77 @@ test("integer tiny brackets deduplicate; state/memo never crosses searches", asy
   }
 });
 test("invalid budgets and bounds fail before evaluator", async () => {
-  for (const invalid of [{ p: 0n }, { maxInput: 1n }, { gssMaxTries: 1 }, { concurrency: 0 }]) {
-    await assert.rejects(searchSimAmounts({ ...options(), ...invalid,
+  for (const invalid of [{ p: 0n }, { maxInput: 1n }, { gssMaxTries: 1 }, { concurrency: 0 }, { refineStrategy: "unknown" }]) {
+    await assert.rejects(searchSimAmounts({ ...options(), ...(invalid as any),
       evaluate: async () => { throw new Error("must not run"); } }), /invalid/);
   }
+});
+test("parallel-section completes 8 refine probes in 2 waves of 4 and finds peak", async () => {
+  let active = 0, maxActive = 0, refineWaves = 0, currentWave = 0;
+  const waveSizes: number[] = [];
+  const seen: bigint[] = [];
+  const result = await searchSimAmounts({
+    ...options(),
+    refineStrategy: "parallel-section",
+    concurrency: 4,
+    gssMaxTries: 8,
+    evaluate: async amount => {
+      seen.push(amount);
+      if (++active > maxActive) maxActive = active;
+      await new Promise<void>(r => setImmediate(r));
+      active--;
+      return { success: true, profit: 2000000n - (amount - 600n) ** 2n, value: amount };
+    },
+    onTrial: trial => {
+      if (trial.phase === "refine") currentWave++;
+    },
+  });
+  assert.equal(result.status, "complete");
+  assert.equal(result.trials.filter(t => t.phase === "refine").length, 8);
+  assert.equal(new Set(seen).size, seen.length);
+  assert.equal(maxActive, 4);
+  assert(result.best && result.best.amount >= 580n && result.best.amount <= 620n,
+    `expected peak near 600n, got ${result.best?.amount}`);
+  assert.deepEqual(result.bracket, { lo: 100n, hi: 10000n });
+});
+test("parallel-section respects wave count (4 per wave, 2 waves for 8 probes) and cancellation", { timeout: 8000 }, async () => {
+  const issued: bigint[] = [];
+  const waits = new Map<bigint, () => void>();
+  const release = () => { for (const done of waits.values()) done(); waits.clear(); };
+  const advance = () => new Promise<void>(resolve => setImmediate(resolve));
+  const job = searchSimAmounts({
+    ...options(),
+    refineStrategy: "parallel-section",
+    concurrency: 4,
+    gssMaxTries: 8,
+    evaluate: async amount => {
+      issued.push(amount);
+      await new Promise<void>(resolve => waits.set(amount, resolve));
+      return { success: true, profit: 2000000n - (amount - 600n) ** 2n, value: amount };
+    },
+  });
+  assert.equal(waits.size, 4);
+  release(); await advance();
+  assert.equal(waits.size, 4);
+  release(); await advance();
+  assert.equal(waits.size, 4);
+  release(); await advance();
+  const result = await job;
+  assert.equal(waits.size, 0);
+  assert.equal(result.status, "complete");
+  assert.equal(issued.length, 12);
+
+  // External abort cancels immediately without publishing partial refine results
+  const controller = new AbortController();
+  const reason = new Error("abort parallel refine");
+  await assert.rejects(searchSimAmounts({
+    ...options(),
+    refineStrategy: "parallel-section",
+    signal: controller.signal,
+    evaluate: async amount => {
+      if (amount === 10n) return { success: true, profit: 10n, value: amount };
+      controller.abort(reason);
+      throw reason;
+    },
+  }), err => err === reason);
 });

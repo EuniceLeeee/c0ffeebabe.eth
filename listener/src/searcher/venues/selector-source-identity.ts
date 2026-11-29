@@ -212,6 +212,21 @@ export async function readSelectorSourceIdentity(input:{
  return freeze({matches,issues});
 }
 
+export function reissueSelectorSourceIdentityAtSource(
+ identity:SelectorSourceIdentity,
+ source:CanonicalSource,
+):SelectorSourceIdentity{
+ const proof=issued.get(identity);
+ if(!proof)throw Error('cannot reissue unissued selector source identity');
+ const next:SelectorSourceIdentity=freeze({
+  ...identity,
+  source:{number:source.number,hash:source.hash,generation:source.generation},
+ });
+ issued.set(next,proof);
+ if(directIssued.has(identity))directIssued.add(next);
+ return next;
+}
+
 export function assertSelectorSourceIdentity(match:SelectorSourceIdentity,input:{
  readonly definition:SelectorNativeExecutionDefinition;readonly edge:SqlLiveEdgeCoordinates;readonly source:CanonicalSource;readonly programKey?:string;
 }):void{
