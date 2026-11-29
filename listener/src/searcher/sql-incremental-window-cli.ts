@@ -12,6 +12,7 @@ import {
   computeSelectorIncrementalFingerprints,
   mergeRawFundingRows,
   mergeUpstreamEdgeRows,
+  upstreamEdgeSortKey,
   type HookDataState,
   type IncrementalLedgerEntry,
   type RawFundingWitnessRow,
@@ -500,10 +501,50 @@ export function hoistTraceFlowsUdf(sql: string): string {
 }
 
 function narrowObservedCallsToSelectors(sql: string, quotedSelectors: string): string {
-  const target = "\n  )) e WHERE t.receipt_status=1\n";
-  assert(sql.includes(target), "expected `)) e WHERE t.receipt_status=1` in renderIndependentTraceEdges SQL");
-  const filter = `\n  )) e WHERE t.receipt_status=1 AND EXISTS (SELECT 1 FROM UNNEST(t.traces) AS _sf WHERE _sf.status=1 AND _sf.trace_type='call' AND _sf.call_type='call' AND LEFT(_sf.input,10) IN (${quotedSelectors}))\n`;
-  return sql.replace(target, filter);
+  const fromTarget = "  FROM canonical_trace AS t\n  CROSS JOIN UNNEST(traceFlows(";
+  assert(sql.includes(fromTarget), "expected `FROM canonical_trace AS t\\n  CROSS JOIN UNNEST(traceFlows(` in renderIndependentTraceEdges SQL");
+  const filteredFrom = `  FROM (SELECT * FROM canonical_trace AS t WHERE t.receipt_status=1 AND EXISTS (SELECT 1 FROM UNNEST(t.traces) AS _sf WHERE _sf.status=1 AND _sf.trace_type='call' AND _sf.call_type='call' AND LEFT(_sf.input,10) IN (${quotedSelectors}))) AS t\n  CROSS JOIN UNNEST(traceFlows(`;
+  // Avoid marshalling up to 2x 131 KB of outer V4 unlock(bytes) wrapper calldata into V8
+  // when both 0x48c89491 discovery and param witnessing read inner 0xf3cd914c PoolManager.swap.
+  return sql
+    .replace(fromTarget, filteredFrom)
+    .replaceAll(
+      "AND LENGTH(f.input)<=131074,f.input,NULL)",
+      "AND LENGTH(f.input)<=131074,IF(LEFT(f.input,10)='0x48c89491','0x48c89491',f.input),NULL)",
+    );
+}
+
+/** Partition-aligned block slices (multiples of 4096) so each BigQuery UDF job gets a
+ * fresh V8 worker heap without scanning overlapping 4096-block partitions. */
+export function partitionAlignedBlockSlices(
+  fromBlock: number,
+  toBlock: number,
+  maxChunkBlocks = 16 * 4096,
+): Array<{ readonly fromBlock: number; readonly toBlock: number }> {
+  assert(Number.isSafeInteger(fromBlock) && Number.isSafeInteger(toBlock) && fromBlock <= toBlock);
+  assert(maxChunkBlocks >= 4096 && maxChunkBlocks % 4096 === 0);
+  const out: Array<{ fromBlock: number; toBlock: number }> = [];
+  let cur = fromBlock;
+  while (cur <= toBlock) {
+    const nextBoundary = Math.floor(cur / 4096) * 4096 + maxChunkBlocks - 1;
+    const end = Math.min(toBlock, Math.max(cur, nextBoundary));
+    out.push({ fromBlock: cur, toBlock: end });
+    cur = end + 1;
+  }
+  return out;
+}
+
+function sliceSqlBlockRange(
+  sql: string,
+  fullFrom: number,
+  fullTo: number,
+  sliceFrom: number,
+  sliceTo: number,
+): string {
+  if (fullFrom === sliceFrom && fullTo === sliceTo) return sql;
+  const target = `WHERE block_number BETWEEN ${fullFrom} AND ${fullTo}`;
+  assert(sql.includes(target), `expected \`${target}\` in canonical_trace SQL`);
+  return sql.replace(target, `WHERE block_number BETWEEN ${sliceFrom} AND ${sliceTo}`);
 }
 
 export function augmentSqlWithHookDataState(sql: string, selectorOverride?: readonly string[]): string {
@@ -1179,6 +1220,132 @@ export async function runIncrementalExport(options: {
     );
   }
 
+  const isUdfOom = (err: unknown): boolean =>
+    err instanceof Error && /UDF out of memory/i.test(err.message);
+
+  async function runSlicedEdgesQuery(
+    baseAugmentedSql: string,
+    winFrom: number,
+    winTo: number,
+    labelPrefix: string,
+  ): Promise<{ rows: UpstreamEdgeRow[]; jobIds: string[]; bytesBilled: bigint }> {
+    const initialSlices = partitionAlignedBlockSlices(winFrom, winTo, 16 * 4096);
+    let accEdges: UpstreamEdgeRow[] = [];
+    let accHooks = new Map<string, HookDataState>();
+    const jobIds: string[] = [];
+    let bytesBilled = 0n;
+
+    const runRange = async (sFrom: number, sTo: number): Promise<void> => {
+      const sliceSql = sliceSqlBlockRange(baseAugmentedSql, winFrom, winTo, sFrom, sTo);
+      try {
+        const res = await runBigQueryPaged<UpstreamEdgeRow>(
+          sliceSql,
+          `${labelPrefix}_${sFrom}_${sTo}`,
+          options.maxBytes,
+          (fields, r) => decodeRow(fields, r) as UpstreamEdgeRow,
+        );
+        jobIds.push(res.jobId);
+        bytesBilled += BigInt(res.bytesBilled);
+        const folded = mergeUpstreamEdgeRows({
+          priorRows: accEdges,
+          deltaRows: res.rows,
+          priorHookStates: accHooks,
+        });
+        accHooks = folded.hookStates;
+        accEdges = folded.edges.map((e) => ({
+          ...e,
+          hookDataState: folded.hookStates.get(upstreamEdgeSortKey(e)) ?? "absent",
+        }));
+      } catch (err) {
+        if (isUdfOom(err) && sFrom < sTo) {
+          const mid = Math.floor((sFrom + sTo) / 2);
+          console.error(`  -> Slice ${sFrom}..${sTo} hit UDF OOM; bisecting into ${sFrom}..${mid} and ${mid + 1}..${sTo}...`);
+          await runRange(sFrom, mid);
+          await runRange(mid + 1, sTo);
+          return;
+        }
+        throw err;
+      }
+    };
+
+    for (const [idx, sl] of initialSlices.entries()) {
+      console.error(`  -> [${idx + 1}/${initialSlices.length}] ${labelPrefix} blocks ${sl.fromBlock}..${sl.toBlock}...`);
+      await runRange(sl.fromBlock, sl.toBlock);
+    }
+    return { rows: accEdges, jobIds, bytesBilled };
+  }
+
+  async function runSlicedCensusQuery(
+    baseCensusSql: string,
+    selectors: readonly string[],
+    winFrom: number,
+    winTo: number,
+    labelPrefix: string,
+  ): Promise<{ doc: Record<string, SelectorTxCensusEntry>; jobIds: string[]; bytesBilled: bigint }> {
+    const widenedSql = baseCensusSql.replace("LIMIT 25\n    ) AS uncoveredTargets", "LIMIT 200\n    ) AS uncoveredTargets");
+    const initialSlices = partitionAlignedBlockSlices(winFrom, winTo, 16 * 4096);
+    let accDoc: Record<string, SelectorTxCensusEntry> = Object.fromEntries(
+      selectors.map((s) => [
+        s.toLowerCase(),
+        {
+          selectorTxCount: 0,
+          coveredTxCount: 0,
+          fullyCoveredTxCount: 0,
+          selectorCallCount: 0,
+          preDedupDiscoveredCallCount: 0,
+          uncoveredTargets: [],
+        },
+      ]),
+    );
+    const jobIds: string[] = [];
+    let bytesBilled = 0n;
+
+    const runRange = async (sFrom: number, sTo: number): Promise<void> => {
+      const sliceSql = sliceSqlBlockRange(widenedSql, winFrom, winTo, sFrom, sTo);
+      try {
+        const res = await runBigQueryPaged<RawBigQuerySelectorCensusRow>(
+          sliceSql,
+          `${labelPrefix}_${sFrom}_${sTo}`,
+          options.maxBytes,
+          (fields, r) => decodeRow(fields, r) as RawBigQuerySelectorCensusRow,
+        );
+        jobIds.push(res.jobId);
+        bytesBilled += BigInt(res.bytesBilled);
+        const sliceDoc: Record<string, SelectorTxCensusEntry> = {};
+        for (const rawRow of res.rows) {
+          const norm = normalizeBigQuerySelectorCensusRow(rawRow);
+          sliceDoc[norm.selector] = norm.entry;
+        }
+        accDoc = mergeSelectorTxCounts({
+          selectors,
+          prior: accDoc,
+          delta: sliceDoc,
+          maxUncoveredTargets: 200,
+        });
+      } catch (err) {
+        if (isUdfOom(err) && sFrom < sTo) {
+          const mid = Math.floor((sFrom + sTo) / 2);
+          console.error(`  -> Census slice ${sFrom}..${sTo} hit UDF OOM; bisecting into ${sFrom}..${mid} and ${mid + 1}..${sTo}...`);
+          await runRange(sFrom, mid);
+          await runRange(mid + 1, sTo);
+          return;
+        }
+        throw err;
+      }
+    };
+
+    for (const [idx, sl] of initialSlices.entries()) {
+      console.error(`  -> [${idx + 1}/${initialSlices.length}] ${labelPrefix} blocks ${sl.fromBlock}..${sl.toBlock}...`);
+      await runRange(sl.fromBlock, sl.toBlock);
+    }
+    const finalDoc = mergeSelectorTxCounts({
+      selectors,
+      prior: accDoc,
+      maxUncoveredTargets: 25,
+    });
+    return { doc: finalDoc, jobIds, bytesBilled };
+  }
+
   const activeReplacedSelectors = [...replacedSelectors].filter((s) => currentFingerprints.has(s));
   if (activeReplacedSelectors.length > 0) {
     console.error(`[4b/6] Refreshing ${activeReplacedSelectors.length} modified selector(s) across full window: ${activeReplacedSelectors.join(", ")}...`);
@@ -1187,15 +1354,15 @@ export async function runIncrementalExport(options: {
       fixedSource: { snapshotAt },
     });
     const refreshSql = augmentSqlWithHookDataState(fullBaseSql, activeReplacedSelectors);
-    const refreshRes = await runBigQueryPaged<UpstreamEdgeRow>(
+    const refreshRes = await runSlicedEdgesQuery(
       refreshSql,
+      targetWindow.fromBlock,
+      targetWindow.toBlock,
       "refresh_selectors",
-      options.maxBytes,
-      (fields, r) => decodeRow(fields, r) as UpstreamEdgeRow,
     );
     replacementRows = refreshRes.rows;
-    replacementJobId = refreshRes.jobId;
-    replacementBytesBilled = refreshRes.bytesBilled;
+    replacementJobId = refreshRes.jobIds.join(",");
+    replacementBytesBilled = String(refreshRes.bytesBilled);
   }
 
   console.error(`[5/6] Streaming prior upstream edges & merging into ${upstreamDir}/edges.json...`);
@@ -1346,19 +1513,16 @@ export async function runIncrementalExport(options: {
       const refreshCensusSql = renderSelectorParityCensusSql(fullWindowSql, activeReplacedSelectors);
       const estRefreshBytes = await dryRunBigQueryBytes(refreshCensusSql);
       if (estRefreshBytes <= options.maxBytes) {
-        const res = await runBigQueryPaged<RawBigQuerySelectorCensusRow>(
+        const res = await runSlicedCensusQuery(
           refreshCensusSql,
+          activeReplacedSelectors,
+          targetWindow.fromBlock,
+          targetWindow.toBlock,
           "refresh_selector_census",
-          options.maxBytes,
-          (fields, r) => decodeRow(fields, r) as RawBigQuerySelectorCensusRow,
         );
-        replacementCensus = {};
-        for (const rawRow of res.rows) {
-          const norm = normalizeBigQuerySelectorCensusRow(rawRow);
-          replacementCensus[norm.selector] = norm.entry;
-        }
-        selectorTxCensusBytesBilled = String(BigInt(selectorTxCensusBytesBilled) + BigInt(res.bytesBilled));
-        selectorTxCensusJobIds.push(res.jobId);
+        replacementCensus = res.doc;
+        selectorTxCensusBytesBilled = String(BigInt(selectorTxCensusBytesBilled) + res.bytesBilled);
+        selectorTxCensusJobIds.push(...res.jobIds);
       } else {
         censusWithinBudget = false;
       }
@@ -1386,19 +1550,16 @@ export async function runIncrementalExport(options: {
     const fullCensusSql = renderSelectorParityCensusSql(fullWindowSql, tradingSelectors);
     const estFullBytes = await dryRunBigQueryBytes(fullCensusSql);
     if (estFullBytes <= options.maxBytes) {
-      const res = await runBigQueryPaged<RawBigQuerySelectorCensusRow>(
+      const res = await runSlicedCensusQuery(
         fullCensusSql,
+        tradingSelectors,
+        targetWindow.fromBlock,
+        targetWindow.toBlock,
         "full_selector_census",
-        options.maxBytes,
-        (fields, r) => decodeRow(fields, r) as RawBigQuerySelectorCensusRow,
       );
-      selectorTxCountsDoc = {};
-      for (const rawRow of res.rows) {
-        const norm = normalizeBigQuerySelectorCensusRow(rawRow);
-        selectorTxCountsDoc[norm.selector] = norm.entry;
-      }
-      selectorTxCensusBytesBilled = res.bytesBilled;
-      selectorTxCensusJobIds.push(res.jobId);
+      selectorTxCountsDoc = res.doc;
+      selectorTxCensusBytesBilled = String(res.bytesBilled);
+      selectorTxCensusJobIds.push(...res.jobIds);
       selectorTxCensusMode = "full-window-backfill";
     } else {
       const lightSql = renderLightweightSelectorCallCensusSql(
