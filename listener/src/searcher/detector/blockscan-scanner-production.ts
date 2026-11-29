@@ -198,7 +198,6 @@ export function detectProductionBlockScanOpportunities(
     : undefined;
   const refWeth = effectiveMids?.referenceWethInput;
   if (refWeth !== undefined && refWeth > 0n) {
-    const minInEthWei = refWeth / 2n;
     const minOutEthWei = refWeth / 1000n;
     const marks = eth.view.referenceEthPerRaw;
     const rows = effectiveMids?.rows;
@@ -209,12 +208,6 @@ export function detectProductionBlockScanOpportunities(
       if (!quote) continue;
       const partialFill = screen?.partialFilled.has(id) === true ||
         isPartialFillQuote(quote.quoteAmountIn, rows?.get(id)?.amountSpent);
-      const markIn = marks.get(edge.tokenIn.toLowerCase());
-      const shrunkInput = minInEthWei > 0n &&
-        markIn !== undefined &&
-        markIn.num > 0n &&
-        markIn.den > 0n &&
-        quote.quoteAmountIn * markIn.num < minInEthWei * markIn.den;
       const markOut = marks.get(edge.tokenOut.toLowerCase());
       const dustOutput = quote.quoteAmountOut <= 0n ||
         (minOutEthWei > 0n &&
@@ -222,7 +215,7 @@ export function detectProductionBlockScanOpportunities(
           markOut.num > 0n &&
           markOut.den > 0n &&
           quote.quoteAmountOut * markOut.num < minOutEthWei * markOut.den);
-      if (partialFill || shrunkInput || dustOutput) {
+      if (partialFill || dustOutput) {
         (dustExcludedIds ??= new Set()).add(id);
       }
     }

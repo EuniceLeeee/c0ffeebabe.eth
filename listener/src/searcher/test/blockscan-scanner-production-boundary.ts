@@ -183,12 +183,6 @@ console.log("[blockscan-production-boundary] optional timing preserves selection
       pricing: { ...dustRuntime.pricing, effectiveMids: { ...dustRuntime.pricing.effectiveMids!, rows: rowsCopy } },
     };
   };
-  // Shrunk amountIn (< 50% P, e.g. 10% P) with non-dust amountOut (20% P) must be abandoned
-  const shrunkInRuntime = makeCustomRuntime({ amountIn: unit / 10n, amountOut: unit / 5n, amountSpent: unit / 10n });
-  assert(detectProductionBlockScanOpportunities({
-    runtime: shrunkInRuntime, swapTouched: null, cfg, excludeDepletedDustQuotes: true,
-  }).opportunities.every(o => o.seedEdges.every(e => e.target.toLowerCase() !== dustPool)),
-    "shrunk amountIn (< 50% P) must be abandoned");
   // Partial fill (amountSpent = 50% < 99% of amountIn) must be abandoned
   const partialFillRuntime = makeCustomRuntime({ amountIn: unit, amountOut: 2n * unit, amountSpent: unit / 2n });
   assert(detectProductionBlockScanOpportunities({
