@@ -996,7 +996,7 @@ async function executeRequest(
 function isCallException(error: unknown): boolean {
   if (typeof error !== "object" || error === null) return false;
   const code = (error as { readonly code?: unknown }).code;
-  if (code === -32000) {
+  if (code === -32000 || code === -32003 || code === -32015) {
     const raw = error as { readonly message?: unknown; readonly cause?: unknown; readonly status?: unknown; readonly statusCode?: unknown };
     return !raw.cause && !(Number(raw.status) >= 400) && !(Number(raw.statusCode) >= 400) &&
       typeof raw.message === "string" && /^EVM error:\s+[A-Za-z][A-Za-z0-9_]*$/.test(raw.message);
