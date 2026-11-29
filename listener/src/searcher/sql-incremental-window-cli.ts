@@ -572,6 +572,148 @@ export function augmentSqlWithHookDataState(sql: string, selectorOverride?: read
   return out;
 }
 
+/** Single-scan combined SQL returning both deduplicated `edge` rows (with `hookDataState`)
+ * and pre-dedup `census` rows from a single `canonical_trace` + `traceFlows(...)` evaluation,
+ * eliminating the duplicate table scan and duplicate JS UDF pass. */
+export function renderCombinedEdgesAndCensusSql(
+  baseEdgeSql: string,
+  selectors: readonly string[],
+  uncoveredLimit = 200,
+): string {
+  const sorted = [...new Set(selectors.map((s) => s.toLowerCase()))].sort();
+  assert(sorted.length > 0, "renderCombinedEdgesAndCensusSql requires at least 1 selector");
+  for (const s of sorted) assert.match(s, /^0x[0-9a-f]{8}$/, `invalid selector: ${s}`);
+  const quoted = sorted.map((s) => `'${s}'`).join(",");
+
+  const augmented = augmentSqlWithHookDataState(baseEdgeSql, sorted);
+  const selectMarker = "\nSELECT selector, poolAddress, poolId, tokenIn, tokenOut,";
+  const selectIdx = augmented.lastIndexOf(selectMarker);
+  assert(selectIdx > 0, "expected outer `SELECT selector, poolAddress, ...` in augmented edge SQL");
+  const ctePrefix = augmented.slice(0, selectIdx);
+  const outerEdgeSelect = augmented
+    .slice(selectIdx + 1)
+    .replace(/\nORDER BY selector,poolAddress,poolId,tokenIn,tokenOut;\s*$/, "")
+    .replace("COUNT(*) AS observations,", "CAST(COUNT(*) AS STRING) AS observations,");
+  assert(
+    outerEdgeSelect.includes("CAST(COUNT(*) AS STRING) AS observations,"),
+    "expected `COUNT(*) AS observations,` in outer edge SELECT",
+  );
+
+  return `${ctePrefix}, edgeRows AS (
+${outerEdgeSelect}
+), validSelectorCalls AS (
+  SELECT
+    t.tx_hash AS txHash,
+    LEFT(f.input, 10) AS selector,
+    f.trace_address AS callPath,
+    f.to_address AS target
+  FROM canonical_trace AS t
+  CROSS JOIN UNNEST(t.traces) AS f
+  WHERE t.receipt_status = 1
+    AND f.trace_type = 'call'
+    AND f.call_type = 'call'
+    AND f.status = 1
+    AND f.to_address IS NOT NULL
+    AND REGEXP_CONTAINS(f.to_address, r'^0x[0-9a-f]{40}$')
+    AND LEFT(f.input, 10) IN (${quoted})
+    AND NOT EXISTS (
+      SELECT 1 FROM UNNEST(t.traces) AS a
+      WHERE a.trace_address != ''
+        AND STARTS_WITH(f.trace_address, CONCAT(a.trace_address, ','))
+        AND (a.status != 1 OR (a.trace_type = 'call' AND a.call_type = 'staticcall'))
+    )
+), discoveredBySelector AS (
+  SELECT txHash, selector, callPath
+  FROM observedCalls
+  WHERE selector IN (${quoted})
+), callLevel AS (
+  SELECT
+    v.selector,
+    v.txHash,
+    v.callPath,
+    v.target,
+    COUNT(d.txHash) AS discoveredEdgesOnCall
+  FROM validSelectorCalls AS v
+  LEFT JOIN discoveredBySelector AS d
+    ON v.txHash = d.txHash AND v.selector = d.selector AND v.callPath = d.callPath
+  GROUP BY v.selector, v.txHash, v.callPath, v.target
+), txLevel AS (
+  SELECT
+    selector,
+    txHash,
+    COUNT(*) AS txSelectorCalls,
+    SUM(discoveredEdgesOnCall) AS txDiscoveredCalls,
+    COUNTIF(discoveredEdgesOnCall > 0) AS txCoveredCalls
+  FROM callLevel
+  GROUP BY selector, txHash
+), uncoveredByTarget AS (
+  SELECT
+    selector,
+    target,
+    COUNT(*) AS uncoveredCallCount
+  FROM callLevel
+  WHERE discoveredEdgesOnCall = 0
+  GROUP BY selector, target
+), uncoveredAgg AS (
+  SELECT
+    selector,
+    ARRAY_AGG(
+      STRUCT(target, uncoveredCallCount AS count)
+      ORDER BY uncoveredCallCount DESC, target ASC
+      LIMIT ${uncoveredLimit}
+    ) AS uncoveredTargets
+  FROM uncoveredByTarget
+  GROUP BY selector
+), txAgg AS (
+  SELECT
+    selector,
+    COUNT(*) AS selectorTxCount,
+    COUNTIF(txDiscoveredCalls > 0) AS coveredTxCount,
+    COUNTIF(txDiscoveredCalls > 0 AND txCoveredCalls = txSelectorCalls) AS fullyCoveredTxCount,
+    SUM(txSelectorCalls) AS selectorCallCount,
+    SUM(txDiscoveredCalls) AS preDedupDiscoveredCallCount
+  FROM txLevel
+  GROUP BY selector
+), censusRows AS (
+  SELECT
+    s AS selector,
+    COALESCE(a.selectorTxCount, 0) AS selectorTxCount,
+    COALESCE(a.coveredTxCount, 0) AS coveredTxCount,
+    COALESCE(a.fullyCoveredTxCount, 0) AS fullyCoveredTxCount,
+    COALESCE(a.selectorCallCount, 0) AS selectorCallCount,
+    COALESCE(a.preDedupDiscoveredCallCount, 0) AS preDedupDiscoveredCallCount,
+    IFNULL(u.uncoveredTargets, ARRAY<STRUCT<target STRING, count INT64>>[]) AS uncoveredTargets
+  FROM UNNEST([${quoted}]) AS s
+  LEFT JOIN txAgg AS a ON a.selector = s
+  LEFT JOIN uncoveredAgg AS u ON u.selector = s
+)
+SELECT 'edge' AS rowKind, TO_JSON_STRING(e) AS payload FROM edgeRows AS e
+UNION ALL
+SELECT 'census' AS rowKind, TO_JSON_STRING(c) AS payload FROM censusRows AS c;`;
+}
+
+export function splitCombinedEdgesAndCensusRows(
+  rawRows: ReadonlyArray<{ readonly rowKind: string; readonly payload: string }>,
+): {
+  readonly edges: UpstreamEdgeRow[];
+  readonly census: Record<string, SelectorTxCensusEntry>;
+} {
+  const edges: UpstreamEdgeRow[] = [];
+  const census: Record<string, SelectorTxCensusEntry> = {};
+  for (const item of rawRows) {
+    if (item.rowKind === "edge") {
+      const parsed = JSON.parse(item.payload) as UpstreamEdgeRow;
+      edges.push({ ...parsed, observations: String(parsed.observations) });
+    } else if (item.rowKind === "census") {
+      const norm = normalizeBigQuerySelectorCensusRow(JSON.parse(item.payload) as RawBigQuerySelectorCensusRow);
+      census[norm.selector] = norm.entry;
+    } else {
+      throw new Error(`unexpected combined SQL rowKind: ${item.rowKind}`);
+    }
+  }
+  return { edges, census };
+}
+
 /** Transform `renderIndependentTraceEdges` SQL into a pre-dedup call & tx parity census query
  * reusing the exact `canonical_trace` + `traceFlows` `observedCalls` CTEs. */
 export function renderSelectorParityCensusSql(baseEdgeSql: string, selectors: readonly string[]): string {
@@ -1096,12 +1238,14 @@ export async function runIncrementalExport(options: {
   }
 
   let deltaRows: UpstreamEdgeRow[] = [];
+  let combinedDeltaCensus: Record<string, SelectorTxCensusEntry> | undefined;
   let deltaEdgeJobId: string | null = null;
   let deltaEdgeBytesBilled = "0";
   let deltaEdgeElapsedMs = 0;
   let savedBaseDeltaSql: string | null = null;
 
   let replacementRows: UpstreamEdgeRow[] = [];
+  let combinedReplacementCensus: Record<string, SelectorTxCensusEntry> | undefined;
   let replacementJobId: string | null = null;
   let replacementBytesBilled = "0";
 
@@ -1111,17 +1255,107 @@ export async function runIncrementalExport(options: {
   await fsp.mkdir(upstreamDir, { recursive: true, mode: 0o755 });
   await fsp.writeFile(path.join(outDir, "window.json"), JSON.stringify(targetWindow, null, 2) + "\n", { mode: 0o644 });
 
+  const isUdfOom = (err: unknown): boolean =>
+    err instanceof Error && /UDF out of memory/i.test(err.message);
+
+  async function runSlicedCombinedEdgesAndCensusQuery(
+    baseEdgeSql: string,
+    selectors: readonly string[],
+    winFrom: number,
+    winTo: number,
+    labelPrefix: string,
+  ): Promise<{
+    rows: UpstreamEdgeRow[];
+    census: Record<string, SelectorTxCensusEntry>;
+    jobIds: string[];
+    bytesBilled: bigint;
+    elapsedMs: number;
+  }> {
+    const combinedSql = renderCombinedEdgesAndCensusSql(baseEdgeSql, selectors, 200);
+    const initialSlices = partitionAlignedBlockSlices(winFrom, winTo, 16 * 4096);
+    let accEdges: UpstreamEdgeRow[] = [];
+    let accHooks = new Map<string, HookDataState>();
+    let accCensus: Record<string, SelectorTxCensusEntry> = Object.fromEntries(
+      selectors.map((s) => [
+        s.toLowerCase(),
+        {
+          selectorTxCount: 0,
+          coveredTxCount: 0,
+          fullyCoveredTxCount: 0,
+          selectorCallCount: 0,
+          preDedupDiscoveredCallCount: 0,
+          uncoveredTargets: [],
+        },
+      ]),
+    );
+    const jobIds: string[] = [];
+    let bytesBilled = 0n;
+    let elapsedMs = 0;
+
+    const runRange = async (sFrom: number, sTo: number): Promise<void> => {
+      const sliceSql = sliceSqlBlockRange(combinedSql, winFrom, winTo, sFrom, sTo);
+      try {
+        const res = await runBigQueryPaged<{ rowKind: string; payload: string }>(
+          sliceSql,
+          `${labelPrefix}_${sFrom}_${sTo}`,
+          options.maxBytes,
+          (fields, r) => decodeRow(fields, r) as { rowKind: string; payload: string },
+        );
+        jobIds.push(res.jobId);
+        bytesBilled += BigInt(res.bytesBilled);
+        elapsedMs += res.elapsedMs;
+        const split = splitCombinedEdgesAndCensusRows(res.rows);
+        const folded = mergeUpstreamEdgeRows({
+          priorRows: accEdges,
+          deltaRows: split.edges,
+          priorHookStates: accHooks,
+        });
+        accHooks = folded.hookStates;
+        accEdges = folded.edges.map((e) => ({
+          ...e,
+          hookDataState: folded.hookStates.get(upstreamEdgeSortKey(e)) ?? "absent",
+        }));
+        accCensus = mergeSelectorTxCounts({
+          selectors,
+          prior: accCensus,
+          delta: split.census,
+          maxUncoveredTargets: 200,
+        });
+      } catch (err) {
+        if (isUdfOom(err) && sFrom < sTo) {
+          const mid = Math.floor((sFrom + sTo) / 2);
+          console.error(`  -> Slice ${sFrom}..${sTo} hit UDF OOM; bisecting into ${sFrom}..${mid} and ${mid + 1}..${sTo}...`);
+          await runRange(sFrom, mid);
+          await runRange(mid + 1, sTo);
+          return;
+        }
+        throw err;
+      }
+    };
+
+    for (const [idx, sl] of initialSlices.entries()) {
+      console.error(`  -> [${idx + 1}/${initialSlices.length}] ${labelPrefix} (edges+census single scan) blocks ${sl.fromBlock}..${sl.toBlock}...`);
+      await runRange(sl.fromBlock, sl.toBlock);
+    }
+    const finalCensus = mergeSelectorTxCounts({
+      selectors,
+      prior: accCensus,
+      maxUncoveredTargets: 25,
+    });
+    return { rows: accEdges, census: finalCensus, jobIds, bytesBilled, elapsedMs };
+  }
+
   if (deltaWindow) {
     console.error(
-      `[4/6] Querying delta-only edges & funding for blocks ${deltaWindow.fromBlock}..${deltaWindow.toBlock} (${deltaWindow.transactions} txs)...`,
+      `[4/6] Querying delta-only edges+census (single scan) & funding for blocks ${deltaWindow.fromBlock}..${deltaWindow.toBlock} (${deltaWindow.transactions} txs)...`,
     );
     const baseDeltaSql = await renderIndependentTraceEdges(deltaWindow, {
       liveSelectorsOnly: true,
       fixedSource: { snapshotAt },
     });
     savedBaseDeltaSql = baseDeltaSql;
-    const deltaEdgeSql = augmentSqlWithHookDataState(baseDeltaSql);
-    await fsp.writeFile(path.join(upstreamDir, "delta-query.sql"), deltaEdgeSql, { flag: "wx", mode: 0o644 });
+    const deltaCombinedSql = renderCombinedEdgesAndCensusSql(baseDeltaSql, tradingSelectors, 200);
+    await fsp.writeFile(path.join(upstreamDir, "delta-query.sql"), deltaCombinedSql, { flag: "wx", mode: 0o644 });
 
     const deltaFundingSql = await renderSqlFundingSources(HISTORY, listenerDir, {
       traceRead: fixedTraceRead(deltaWindow, snapshotAt),
@@ -1129,8 +1363,12 @@ export async function runIncrementalExport(options: {
     await fsp.writeFile(path.join(upstreamDir, "delta-funding-query.sql"), deltaFundingSql, { flag: "wx", mode: 0o644 });
 
     const [edgeRes, fundRes] = await Promise.all([
-      runBigQueryPaged<UpstreamEdgeRow>(deltaEdgeSql, "delta_edges", options.maxBytes, (fields, r) =>
-        decodeRow(fields, r) as UpstreamEdgeRow,
+      runSlicedCombinedEdgesAndCensusQuery(
+        baseDeltaSql,
+        tradingSelectors,
+        deltaWindow.fromBlock,
+        deltaWindow.toBlock,
+        "delta_edges",
       ),
       runBigQueryPaged<RawFundingWitnessRow>(deltaFundingSql, "delta_funding", options.maxBytes, (fields, r) => {
         const decoded = decodeRow(fields, r) as { body: string };
@@ -1139,8 +1377,9 @@ export async function runIncrementalExport(options: {
     ]);
 
     deltaRows = edgeRes.rows;
-    deltaEdgeJobId = edgeRes.jobId;
-    deltaEdgeBytesBilled = edgeRes.bytesBilled;
+    combinedDeltaCensus = edgeRes.census;
+    deltaEdgeJobId = edgeRes.jobIds.join(",");
+    deltaEdgeBytesBilled = String(edgeRes.bytesBilled);
     deltaEdgeElapsedMs = edgeRes.elapsedMs;
 
     const priorFundingBytes = await fsp.readFile(priorFundingPath);
@@ -1220,61 +1459,6 @@ export async function runIncrementalExport(options: {
     );
   }
 
-  const isUdfOom = (err: unknown): boolean =>
-    err instanceof Error && /UDF out of memory/i.test(err.message);
-
-  async function runSlicedEdgesQuery(
-    baseAugmentedSql: string,
-    winFrom: number,
-    winTo: number,
-    labelPrefix: string,
-  ): Promise<{ rows: UpstreamEdgeRow[]; jobIds: string[]; bytesBilled: bigint }> {
-    const initialSlices = partitionAlignedBlockSlices(winFrom, winTo, 16 * 4096);
-    let accEdges: UpstreamEdgeRow[] = [];
-    let accHooks = new Map<string, HookDataState>();
-    const jobIds: string[] = [];
-    let bytesBilled = 0n;
-
-    const runRange = async (sFrom: number, sTo: number): Promise<void> => {
-      const sliceSql = sliceSqlBlockRange(baseAugmentedSql, winFrom, winTo, sFrom, sTo);
-      try {
-        const res = await runBigQueryPaged<UpstreamEdgeRow>(
-          sliceSql,
-          `${labelPrefix}_${sFrom}_${sTo}`,
-          options.maxBytes,
-          (fields, r) => decodeRow(fields, r) as UpstreamEdgeRow,
-        );
-        jobIds.push(res.jobId);
-        bytesBilled += BigInt(res.bytesBilled);
-        const folded = mergeUpstreamEdgeRows({
-          priorRows: accEdges,
-          deltaRows: res.rows,
-          priorHookStates: accHooks,
-        });
-        accHooks = folded.hookStates;
-        accEdges = folded.edges.map((e) => ({
-          ...e,
-          hookDataState: folded.hookStates.get(upstreamEdgeSortKey(e)) ?? "absent",
-        }));
-      } catch (err) {
-        if (isUdfOom(err) && sFrom < sTo) {
-          const mid = Math.floor((sFrom + sTo) / 2);
-          console.error(`  -> Slice ${sFrom}..${sTo} hit UDF OOM; bisecting into ${sFrom}..${mid} and ${mid + 1}..${sTo}...`);
-          await runRange(sFrom, mid);
-          await runRange(mid + 1, sTo);
-          return;
-        }
-        throw err;
-      }
-    };
-
-    for (const [idx, sl] of initialSlices.entries()) {
-      console.error(`  -> [${idx + 1}/${initialSlices.length}] ${labelPrefix} blocks ${sl.fromBlock}..${sl.toBlock}...`);
-      await runRange(sl.fromBlock, sl.toBlock);
-    }
-    return { rows: accEdges, jobIds, bytesBilled };
-  }
-
   async function runSlicedCensusQuery(
     baseCensusSql: string,
     selectors: readonly string[],
@@ -1348,19 +1532,20 @@ export async function runIncrementalExport(options: {
 
   const activeReplacedSelectors = [...replacedSelectors].filter((s) => currentFingerprints.has(s));
   if (activeReplacedSelectors.length > 0) {
-    console.error(`[4b/6] Refreshing ${activeReplacedSelectors.length} modified selector(s) across full window: ${activeReplacedSelectors.join(", ")}...`);
+    console.error(`[4b/6] Refreshing ${activeReplacedSelectors.length} modified selector(s) across full window (single-scan edges+census): ${activeReplacedSelectors.join(", ")}...`);
     const fullBaseSql = await renderIndependentTraceEdges(targetWindow, {
       liveSelectorsOnly: true,
       fixedSource: { snapshotAt },
     });
-    const refreshSql = augmentSqlWithHookDataState(fullBaseSql, activeReplacedSelectors);
-    const refreshRes = await runSlicedEdgesQuery(
-      refreshSql,
+    const refreshRes = await runSlicedCombinedEdgesAndCensusQuery(
+      fullBaseSql,
+      activeReplacedSelectors,
       targetWindow.fromBlock,
       targetWindow.toBlock,
       "refresh_selectors",
     );
     replacementRows = refreshRes.rows;
+    combinedReplacementCensus = refreshRes.census;
     replacementJobId = refreshRes.jobIds.join(",");
     replacementBytesBilled = String(refreshRes.bytesBilled);
   }
@@ -1483,11 +1668,13 @@ export async function runIncrementalExport(options: {
     selectorTxCountsDoc = {};
     selectorTxCensusMode = "empty";
   } else if (hasCompletePriorCensus) {
-    let deltaCensus: Record<string, SelectorTxCensusEntry> | undefined;
-    let replacementCensus: Record<string, SelectorTxCensusEntry> | undefined;
+    // Zero duplicate BigQuery scans: reuse the census rows already produced in-flight
+    // by the single-scan combined queries in [4/6] (delta) and [4b/6] (refresh)!
+    let deltaCensus: Record<string, SelectorTxCensusEntry> | undefined = combinedDeltaCensus;
+    let replacementCensus: Record<string, SelectorTxCensusEntry> | undefined = combinedReplacementCensus;
     let censusWithinBudget = true;
 
-    if (deltaWindow && savedBaseDeltaSql && unchangedSelectors.length > 0) {
+    if (deltaWindow && !deltaCensus && savedBaseDeltaSql && unchangedSelectors.length > 0) {
       const deltaCensusSql = renderSelectorParityCensusSql(savedBaseDeltaSql, unchangedSelectors);
       const estDeltaBytes = await dryRunBigQueryBytes(deltaCensusSql);
       if (estDeltaBytes <= options.maxBytes) {
@@ -1509,7 +1696,7 @@ export async function runIncrementalExport(options: {
       }
     }
 
-    if (censusWithinBudget && activeReplacedSelectors.length > 0) {
+    if (censusWithinBudget && !replacementCensus && activeReplacedSelectors.length > 0) {
       const refreshCensusSql = renderSelectorParityCensusSql(fullWindowSql, activeReplacedSelectors);
       const estRefreshBytes = await dryRunBigQueryBytes(refreshCensusSql);
       if (estRefreshBytes <= options.maxBytes) {
@@ -1536,7 +1723,7 @@ export async function runIncrementalExport(options: {
         replacedSelectors,
         replacement: replacementCensus,
       });
-      selectorTxCensusMode = deltaWindow ? "incremental-delta-merged" : "reused-prior";
+      selectorTxCensusMode = deltaWindow ? "single-scan-delta-merged" : activeReplacedSelectors.length > 0 ? "single-scan-refresh-merged" : "reused-prior";
     } else {
       selectorTxCountsDoc = Object.fromEntries(
         tradingSelectors.map((s) => {

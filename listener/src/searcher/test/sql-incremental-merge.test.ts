@@ -17,6 +17,8 @@ import {
 } from "../sql-incremental-merge.js";
 import {
   augmentSqlWithHookDataState,
+  renderCombinedEdgesAndCensusSql,
+  splitCombinedEdgesAndCensusRows,
   streamJsonArray,
   writePrettyJsonArray,
 } from "../sql-incremental-window-cli.js";
@@ -340,6 +342,35 @@ test("writePrettyJsonArray + streamJsonArray match JSON.stringify(items, null, 2
     assert.equal(typeof cachedRunner, "function");
     assert.deepEqual(JSON.parse(JSON.stringify(fnHoist([], []))), JSON.parse(JSON.stringify(fnOrig([], []))));
     assert.equal(ctxHoist.__mevTraceFlows, cachedRunner, "hoisted UDF must reuse singleton across invocations");
+
+    const combinedSql = renderCombinedEdgesAndCensusSql(sampleSql, ["0x48c89491", "0x022c0d9f"]);
+    assert.equal(
+      (combinedSql.match(/CROSS JOIN UNNEST\(traceFlows\(/g) ?? []).length,
+      1,
+      "combined edges+census SQL must invoke traceFlows exactly once",
+    );
+    assert(combinedSql.includes("SELECT 'edge' AS rowKind, TO_JSON_STRING(e) AS payload FROM edgeRows AS e"));
+    assert(combinedSql.includes("SELECT 'census' AS rowKind, TO_JSON_STRING(c) AS payload FROM censusRows AS c;"));
+
+    const split = splitCombinedEdgesAndCensusRows([
+      { rowKind: "edge", payload: JSON.stringify({ ...rows[0]!, observations: 12, hookDataState: "absent" }) },
+      {
+        rowKind: "census",
+        payload: JSON.stringify({
+          selector: "0x022c0d9f",
+          selectorTxCount: 10,
+          coveredTxCount: 10,
+          fullyCoveredTxCount: 10,
+          selectorCallCount: 12,
+          preDedupDiscoveredCallCount: 12,
+          uncoveredTargets: [],
+        }),
+      },
+    ]);
+    assert.equal(split.edges.length, 1);
+    assert.equal(split.edges[0]!.observations, "12");
+    assert.equal(split.edges[0]!.hookDataState, "absent");
+    assert.equal(split.census["0x022c0d9f"]?.selectorCallCount, 12);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
