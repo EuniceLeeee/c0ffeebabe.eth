@@ -5,6 +5,7 @@ import type { BlockTouchedStateKeyResolver } from "./blockscan-touched-state.js"
 import { physicalRankingScope, sqlPoolPriceActivityScope } from "./blockscan-touched-state.js";
 import { canonicalPhysicalPoolId, observePoolBalanceRefresh, observePoolLegRefresh, PoolLegRefreshIndex, publishedPoolLegIndex, touchedPoolKey, type PoolLegBinding, type PoolLogScopes, type PoolActivityRule } from "./pool-leg-refresh.js";
 import { PoolTouchCounts, type PhysicalHit } from "./sql-pool-touch-counts.js";
+import { UnadaptedActivityRadar } from "./unadapted-activity-radar.js";
 import type {
   AdapterWorkControl,
   CentralAdapterRuntime,
@@ -336,6 +337,9 @@ interface OwnedSqlEdgeMeta {
  */
 export class StrictProductionRuntimeRoot {
   readonly #poolTouchCounts=new PoolTouchCounts();
+  readonly #unadaptedRadar?: UnadaptedActivityRadar;
+  readonly #radarPoolMeta?: ReadonlyMap<string, { readonly selectors: readonly string[]; readonly legIds: readonly string[] }>;
+  readonly #radarQuotedEdgeIds = new Set<string>();
   readonly #logical?: LogicalRouteIndex;
   readonly #rankProfiles=new Map<string,{economic:readonly string[];assets:readonly string[];thirdPartySupplyIndependentAssets?:readonly string[];managedPool?:{manager:string;poolId:string}}|null>();
   readonly #rankAssets=new Set<string>();
@@ -546,6 +550,8 @@ export class StrictProductionRuntimeRoot {
     const trialForced=[...this.#trialMarkets].filter(([,v])=>[...v.values()].some(p=>p==="each-block")).map(([id])=>id);
     this.#publishedIndex=trialForced.length?Object.freeze({...published,
       perBlockRefreshStateKeys:Object.freeze([...new Set([...published.perBlockRefreshStateKeys,...trialForced])].sort())}):published;
+    const radarAssets = new Set<string>();
+    const radarPoolBuilders = new Map<string, { readonly selectors: Set<string>; readonly legIds: Set<string> }>();
     if(logical){
       for(const [variant,rawKey] of this.#pricingIndex.stateKeyByEdgeKey)
         if(perBlockRefreshStateKeys.has(rawKey))this.#periodicPrivate.add(variant);
@@ -556,6 +562,17 @@ export class StrictProductionRuntimeRoot {
           poolId:e.observationPoolId??e.poolId??null,activity:input.sqlPoolActivity?.get(id)});
         const poolKey=touchedPoolKey(e.observationTarget??e.target,e.observationPoolId??e.poolId);
         this.#sqlPricePools.set(id,poolKey);
+        radarAssets.add(e.tokenIn.toLowerCase());
+        radarAssets.add(e.tokenOut.toLowerCase());
+        const selectorMatch = /^execution:(0x[0-9a-f]{8}):/i.exec(e.adapterId);
+        const selector = selectorMatch ? selectorMatch[1]!.toLowerCase() : e.adapterId;
+        let radarMeta = radarPoolBuilders.get(poolKey);
+        if (!radarMeta) {
+          radarMeta = { selectors: new Set<string>(), legIds: new Set<string>() };
+          radarPoolBuilders.set(poolKey, radarMeta);
+        }
+        radarMeta.selectors.add(selector);
+        radarMeta.legIds.add(id);
         const trial=this.#trialMarkets.get(id);
         let allEachBlock=false;
         let periodicPrivate:ReadonlySet<string>|undefined;
@@ -587,6 +604,7 @@ export class StrictProductionRuntimeRoot {
         );
       }
       const asset = ethers.getAddress(entry.asset).toLowerCase();
+      radarAssets.add(asset);
       const assets = fundingAssetsByFamily.get(entry.familyId) ?? new Map<string, StrictReadyFundingAsset>();
       if (entry.binding && entry.binding.asset.toLowerCase() !== asset) throw new Error("Ready Funding asset/binding differs");
       // A selector may have many providers and pool scopes. Never collapse them by asset/address.
@@ -611,7 +629,42 @@ export class StrictProductionRuntimeRoot {
         Object.freeze([...assets.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([, entry]) => entry)),
       ]),
     );
+    if (logical) {
+      const poolMeta = new Map<string, { readonly selectors: readonly string[]; readonly legIds: readonly string[] }>();
+      for (const [poolKey, meta] of radarPoolBuilders) {
+        poolMeta.set(poolKey, Object.freeze({
+          selectors: Object.freeze([...meta.selectors].sort()),
+          legIds: Object.freeze([...meta.legIds]),
+        }));
+      }
+      this.#radarPoolMeta = poolMeta;
+      this.#unadaptedRadar = new UnadaptedActivityRadar({
+        trackedAssets: radarAssets,
+        classifyPool: (poolAddress, poolId) => {
+          const meta = this.#radarPoolMeta?.get(touchedPoolKey(poolAddress, poolId));
+          if (!meta) return { known: false };
+          let hasQuotedLeg = false;
+          for (const legId of meta.legIds) {
+            if (this.#radarQuotedEdgeIds.has(legId)) {
+              hasQuotedLeg = true;
+              break;
+            }
+          }
+          return { known: true, hasQuotedLeg, selectors: meta.selectors };
+        },
+      });
+    }
     Object.freeze(this);
+  }
+
+  /** Diagnostic-only update of currently quoted SQL edge IDs for the activity radar. */
+  updateRadarQuotedEdges(quotedEdgeIds: Iterable<string>): void {
+    try {
+      const next = new Set<string>();
+      for (const id of quotedEdgeIds) next.add(id);
+      this.#radarQuotedEdgeIds.clear();
+      for (const id of next) this.#radarQuotedEdgeIds.add(id);
+    } catch { /* Diagnostic only. */ }
   }
 
   /** Read-only routing metadata for isolated activity diagnostics. */
@@ -652,6 +705,14 @@ export class StrictProductionRuntimeRoot {
     return [...published];
     }) as BlockTouchedStateKeyResolver, {
       poolTouchCounts:()=>this.#logical?this.#poolTouchCounts:undefined,
+      unadaptedActivityRadar:()=>this.#logical?this.#unadaptedRadar:undefined,
+      observeRawBlockLogs:(
+        logs: Parameters<NonNullable<BlockTouchedStateKeyResolver["observeRawBlockLogs"]>>[0],
+        block: Parameters<NonNullable<BlockTouchedStateKeyResolver["observeRawBlockLogs"]>>[1],
+        mode: string,
+      )=>{
+        this.#unadaptedRadar?.observeBlockLogs(block,logs,mode);
+      },
       supportsPhysicalRankingScope:()=>!!this.#logical&&!!this.#assetRankActors&&this.#rankAssets.size>0,
       supportsSqlPoolPriceScope:()=>!!this.#logical,
       rankAssetActors:(log:Extract<Parameters<BlockTouchedStateKeyResolver>[0],{kind:"log"}>)=>

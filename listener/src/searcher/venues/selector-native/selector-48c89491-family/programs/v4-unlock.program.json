@@ -1,6 +1,12 @@
 {
   "format": "selector-program/v1",
   "id": "v4-unlock",
+  "resourceValues": {
+    "inputs": ["sqlEdge"],
+    "constants": {
+      "poolKeyFallbackTarget": "0xbd216513d74c8cf14cf4747e6aaa6420ff64ee9e"
+    }
+  },
   "projection": {
     "descriptor": {
       "allowNativeToken": true,

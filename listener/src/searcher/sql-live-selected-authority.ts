@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { AbiCoder, Interface, getAddress, keccak256 } from "ethers";
 import type { AdapterWorkControl } from "./adapter-work-intent.js";
 import { buildSqlEdgeLiveProducer, sqlSelectorModules, type SqlLiveMaterializedRoute, type SqlTrialMarket } from "./sql-edge-live-producer.js";
 import type { SqlPriceEdge } from "./sql-edge-price-index.js";
@@ -9,10 +10,12 @@ import type { RethTransportScheduler } from "./reth-transport-scheduler.js";
 import type { StrictReadyFundingAsset } from "./strict-production-runtime-session.js";
 import type { CanonicalSource } from "./venues/adapter-request-program.js";
 import { PRODUCTION_STRICT_SHADOW_FAMILY_CAPABILITY_CATALOG as catalog } from "./venues/production-family-composition.js";
+import { issueDirectSelectorSourceIdentity, type VerifiedV4PoolKeyTuple } from "./venues/selector-source-identity.js";
 import { createSelectorCurrentSourceRouteCache, SelectorSourceRouteUnavailable } from "./venues/selector-source-issued-route.js";
 import { reissueSqlDirectMaterializedInstance } from "./venues/selector-native-sql-live-materializer.js";
 import { selectExecutionPrograms, findExecutionProgram } from "./venues/selector-program-role.js";
 import { defaultProgramBindingStore } from "./venues/selector-program-bindings.js";
+import type { SelectorNativeExecutionDefinition } from "./venues/selector-native-definition.js";
 import {
   collectCandidateImmutableTopologyCalls,
   type ImmutableTopologyCallSpec,
@@ -21,6 +24,77 @@ import {
 import type { StrictSessionPurpose } from "./strict-current-runtime-coordinator.js";
 import type { PreparedFamilyInstance } from "./venues/adapter-family-runtime.js";
 import type { StrictProductionRuntimeRoot } from "./strict-production-runtime-session.js";
+
+const DEFAULT_V4_POOL_KEYS_TARGET = "0xbd216513d74c8cf14cf4747e6aaa6420ff64ee9e";
+const V4_POOL_KEYS_IFACE = new Interface([
+  "function poolKeys(bytes25) view returns (address currency0, address currency1, uint24 fee, int24 tickSpacing, address hooks)",
+]);
+const V4_ABI_CODER = AbiCoder.defaultAbiCoder();
+
+function resolveV4PoolKeyFallbackTarget(definition: SelectorNativeExecutionDefinition): string {
+  for (const program of definition.programs) {
+    const raw = program.resourceValues?.constants?.poolKeyFallbackTarget;
+    if (typeof raw === "string" && /^0x[0-9a-f]{40}$/i.test(raw)) {
+      return getAddress(raw).toLowerCase();
+    }
+  }
+  return DEFAULT_V4_POOL_KEYS_TARGET;
+}
+
+function decodeAndVerifyV4PoolKey(raw: unknown, poolId: string): VerifiedV4PoolKeyTuple | "unavailable" {
+  if (typeof raw !== "string" || !/^0x(?:[0-9a-f]{2})*$/i.test(raw)) return "unavailable";
+  let decoded: ReturnType<Interface["decodeFunctionResult"]>;
+  try {
+    decoded = V4_POOL_KEYS_IFACE.decodeFunctionResult("poolKeys", raw);
+  } catch {
+    return "unavailable";
+  }
+  let currency0: string, currency1: string, hooks: string;
+  try {
+    currency0 = getAddress(String(decoded[0])).toLowerCase();
+    currency1 = getAddress(String(decoded[1])).toLowerCase();
+    hooks = getAddress(String(decoded[4])).toLowerCase();
+  } catch {
+    return "unavailable";
+  }
+  const fee = Number(decoded[2]);
+  const tickSpacing = Number(decoded[3]);
+  if (
+    !Number.isSafeInteger(fee) || fee < 0 || fee > 16777215 ||
+    !Number.isSafeInteger(tickSpacing) || tickSpacing < -8388608 || tickSpacing > 8388607 ||
+    currency0 === currency1 || BigInt(currency0) >= BigInt(currency1)
+  ) {
+    return "unavailable";
+  }
+  const preimage = keccak256(
+    V4_ABI_CODER.encode(
+      ["address", "address", "uint24", "int24", "address"],
+      [currency0, currency1, fee, tickSpacing, hooks],
+    ),
+  ).toLowerCase();
+  if (preimage !== poolId) return "unavailable";
+  return Object.freeze({ currency0, currency1, fee, tickSpacing, hooks });
+}
+
+function classifyUnavailableReason(reason: string): "staticFold" | "missingBinding" | "other" {
+  const lower = reason.toLowerCase();
+  if (
+    lower.includes("immutable static topology") ||
+    lower.includes("folded static check failed") ||
+    lower.includes("declared runtime word") ||
+    lower.includes("declared return word") ||
+    lower.includes("short static topology return data") ||
+    lower.includes("invalid folded static return data") ||
+    lower.includes("declared call requires one function") ||
+    lower.includes("unknown declared runtime comparison")
+  ) {
+    return "staticFold";
+  }
+  if (lower.includes("missing required binding field") || lower.includes("preimage")) {
+    return "missingBinding";
+  }
+  return "other";
+}
 
 function isContractRevertError(err: unknown): boolean {
   const e = (getEthersCallRpcError(err) ?? err) as {
@@ -90,9 +164,11 @@ export function createSqlSelectedAuthority(input: {
   const directEdgeCache = new Map<string, CachedDirectOutcome>();
   const runtimeRootCache = new Map<string, StrictProductionRuntimeRoot>();
   const MAX_RUNTIME_ROOT_CACHE = 384;
-  // Immutable pool topology calls (e.g. Curve coins / MetaRegistry) are cached
-  // across blocks by "<target>:<calldata>" so each pool is fetched at most once.
+  // Immutable pool topology calls (e.g. Curve coins / MetaRegistry) and
+  // Uniswap V4 PositionManager.poolKeys(bytes25) fallbacks are cached across
+  // blocks so each pool is fetched at most once.
   const immutableTopologyCalls = new Map<string, Promise<"reverted" | string>>();
+  const immutableV4PoolKeys = new Map<string, Promise<VerifiedV4PoolKeyTuple | "unavailable">>();
 
   return async (request: { purpose?: StrictSessionPurpose; source: CanonicalSource; requiredEdgeIds: ReadonlySet<string>; control?: AdapterWorkControl }) => {
     const ids = [...request.requiredEdgeIds];
@@ -135,10 +211,13 @@ export function createSqlSelectedAuthority(input: {
     const noRpc = async (): Promise<never> => { throw Error("0-RPC direct execution must not invoke identity RPC reads"); };
     const materialized: SqlLiveMaterializedRoute[] = [], unavailable: { sqlEdgeKey: string; reason: string }[] = [];
 
-    // Pre-collect and batch any missing immutable topology reads across all
-    // uncached edges in this wave so we never issue serial RPC round-trips.
+    // Pre-collect and batch any missing immutable topology reads and V4
+    // PositionManager.poolKeys(bytes25) fallbacks across all uncached edges in
+    // this wave so we never issue serial RPC round-trips.
     const edgeTopoSpecs = new Map<string, readonly ImmutableTopologyCallSpec[]>();
     const neededTopoSpecs = new Map<string, ImmutableTopologyCallSpec>();
+    const neededV4PoolTargets = new Map<string, string>();
+    const v4FallbackNeededEdges = new Set<string>();
     for (const edge of selected) {
       const sqlEdgeKey = edge.candidateInstanceKey;
       if (directEdgeCache.has(sqlEdgeKey)) continue;
@@ -162,13 +241,38 @@ export function createSqlSelectedAuthority(input: {
           if (!neededTopoSpecs.has(k)) neededTopoSpecs.set(k, spec);
         }
       }
+      const supportsV4Fallback =
+        edge.selector.toLowerCase() === "0x48c89491" ||
+        m.definition.programs.some(p => typeof p.resourceValues?.constants?.poolKeyFallbackTarget === "string");
+      if (
+        supportsV4Fallback &&
+        typeof edge.poolId === "string" &&
+        /^0x[0-9a-f]{64}$/i.test(edge.poolId) &&
+        !/^0x0{64}$/.test(edge.poolId)
+      ) {
+        const directCheck = issueDirectSelectorSourceIdentity({
+          definition: m.definition,
+          edge,
+          source,
+          ...(boundKey === undefined ? {} : { programKey: boundKey }),
+        });
+        if (directCheck.matches.length === 0) {
+          const poolIdLower = edge.poolId.toLowerCase();
+          v4FallbackNeededEdges.add(sqlEdgeKey);
+          if (!neededV4PoolTargets.has(poolIdLower)) {
+            neededV4PoolTargets.set(poolIdLower, resolveV4PoolKeyFallbackTarget(m.definition));
+          }
+        }
+      }
     }
 
     const resolvedTopoValues = new Map<string, "reverted" | string>();
-    if (neededTopoSpecs.size > 0) {
+    const resolvedV4PoolKeys = new Map<string, VerifiedV4PoolKeyTuple | "unavailable">();
+    if (neededTopoSpecs.size > 0 || neededV4PoolTargets.size > 0) {
       const uncachedSpecs = [...neededTopoSpecs.entries()].filter(([k]) => !immutableTopologyCalls.has(k));
+      const uncachedV4PoolEntries = [...neededV4PoolTargets.entries()].filter(([poolId]) => !immutableV4PoolKeys.has(poolId));
       let topoBackend: PinnedRethQuoteBackend | undefined;
-      if (uncachedSpecs.length > 0) {
+      if (uncachedSpecs.length > 0 || uncachedV4PoolEntries.length > 0) {
         topoBackend = new PinnedRethQuoteBackend(input.rpcUrl, source.hash, {
           transportScheduler: input.scheduler,
           transportLane: "producer-bulk",
@@ -202,14 +306,39 @@ export function createSqlSelectedAuthority(input: {
               if (immutableTopologyCalls.get(k) === pending) immutableTopologyCalls.delete(k);
             });
           }
+          for (const [poolId, target] of uncachedV4PoolEntries) {
+            const pending = (async (): Promise<VerifiedV4PoolKeyTuple | "unavailable"> => {
+              try {
+                const calldata = V4_POOL_KEYS_IFACE.encodeFunctionData("poolKeys", [poolId.slice(0, 52)]).toLowerCase();
+                const raw = await backend.call(
+                  { to: target, data: calldata },
+                  { signal, ...(control?.deadlineAtMs !== undefined ? { deadlineAtMs: control.deadlineAtMs } : {}) },
+                );
+                return decodeAndVerifyV4PoolKey(raw, poolId);
+              } catch (error) {
+                if (isContractRevertError(error)) return "unavailable";
+                throw error;
+              }
+            })();
+            immutableV4PoolKeys.set(poolId, pending);
+            void pending.catch(() => {
+              if (immutableV4PoolKeys.get(poolId) === pending) immutableV4PoolKeys.delete(poolId);
+            });
+          }
         }
         const neededKeys = [...neededTopoSpecs.keys()];
-        const results = await Promise.allSettled(
-          neededKeys.map(async (k) => [k, await immutableTopologyCalls.get(k)!] as const),
-        );
-        for (const res of results) {
+        const neededV4Ids = [...neededV4PoolTargets.keys()];
+        const [topoResults, v4Results] = await Promise.all([
+          Promise.allSettled(neededKeys.map(async (k) => [k, await immutableTopologyCalls.get(k)!] as const)),
+          Promise.allSettled(neededV4Ids.map(async (poolId) => [poolId, await immutableV4PoolKeys.get(poolId)!] as const)),
+        ]);
+        for (const res of topoResults) {
           if (res.status === "rejected") throw res.reason;
           resolvedTopoValues.set(res.value[0], res.value[1]);
+        }
+        for (const res of v4Results) {
+          if (res.status === "rejected") throw res.reason;
+          resolvedV4PoolKeys.set(res.value[0], res.value[1]);
         }
       } finally {
         await topoBackend?.closeAndDrain();
@@ -218,6 +347,16 @@ export function createSqlSelectedAuthority(input: {
     }
 
     let cursor = 0, lastYield = performance.now();
+    let v4PoolKeysResolved = 0;
+    const unavailableBySelector: Record<string, { total: number; staticFold: number; missingBinding: number }> = {};
+    const recordNewUnavailable = (selector: string, reason: string) => {
+      const sel = selector.toLowerCase();
+      const bucket = unavailableBySelector[sel] ?? (unavailableBySelector[sel] = { total: 0, staticFold: 0, missingBinding: 0 });
+      bucket.total++;
+      const cls = classifyUnavailableReason(reason);
+      if (cls === "staticFold") bucket.staticFold++;
+      else if (cls === "missingBinding") bucket.missingBinding++;
+    };
     async function work() {
       try {
         for (;;) {
@@ -267,6 +406,12 @@ export function createSqlSelectedAuthority(input: {
             streamlineExactClearApproval: true,
             ...(foldedStaticCallResults ? { foldedStaticCallResults } : {}),
           };
+          const resolvedV4Tuple = v4FallbackNeededEdges.has(sqlEdgeKey) && typeof edge.poolId === "string"
+            ? resolvedV4PoolKeys.get(edge.poolId.toLowerCase())
+            : undefined;
+          const verifiedPoolKeyTuple = resolvedV4Tuple && resolvedV4Tuple !== "unavailable"
+            ? resolvedV4Tuple
+            : undefined;
           let result;
           try {
             result = await issueCurrent({
@@ -275,11 +420,13 @@ export function createSqlSelectedAuthority(input: {
               read: noRpc, readCode: noRpc,
               liveOptimization,
               ...(boundKey === undefined ? {} : { programKey: boundKey }),
+              ...(verifiedPoolKeyTuple === undefined ? {} : { verifiedPoolKeyTuple }),
             });
           } catch (error) {
             if (error instanceof SelectorSourceRouteUnavailable) {
               directEdgeCache.set(sqlEdgeKey, { kind: "unavailable", reason: error.message });
               unavailable.push({ sqlEdgeKey, reason: error.message });
+              recordNewUnavailable(edge.selector, error.message);
               continue;
             }
             throw error;
@@ -288,7 +435,9 @@ export function createSqlSelectedAuthority(input: {
             const reason = result.issues.join("; ") || "no issued runtime route";
             directEdgeCache.set(sqlEdgeKey, { kind: "unavailable", reason });
             unavailable.push({ sqlEdgeKey, reason });
+            recordNewUnavailable(edge.selector, reason);
           } else {
+            if (verifiedPoolKeyTuple !== undefined) v4PoolKeysResolved++;
             const alts = result.alternatives.map(({ instance, routeKey, programKey }) => {
               assert(findExecutionProgram(m.definition, programKey), "selected route differs from declared execution templates");
               materialized.push({ sqlEdgeKey, instance, routeKey, programKey });
@@ -312,6 +461,8 @@ export function createSqlSelectedAuthority(input: {
       requestedDirections: selected.length,
       issuedDirections: materialized.length,
       unavailableDirections: unavailable.length,
+      v4PoolKeysResolved,
+      unavailableBySelector,
       cachedCalls: callCache.size,
       cachedCodes: codeCache.size,
       reasons: [...reasons].sort((a, b) => b[1] - a[1]).slice(0, 8).map(([reason, count]) => ({ reason: reason.slice(0, 512), count })),

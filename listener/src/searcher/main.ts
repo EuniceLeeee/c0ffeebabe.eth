@@ -2015,6 +2015,15 @@ async function main(): Promise<void> {
       sampleChecked.add(effective);lastSampleReportSource=sourceKey;}
     catch(e){const error=e instanceof Error?e:new Error("SQL price publication check failed");requestRuntimeStop.fail(error);throw error;}
   };
+  const syncRadarQuotedEdges = (rows: ReadonlyMap<string, { readonly status: string }>): void => {
+    try {
+      const quotedEdgeIds: string[] = [];
+      for (const [edgeId, row] of rows) {
+        if (row.status === "quoted") quotedEdgeIds.push(edgeId);
+      }
+      strictRuntimeRoot.updateRadarQuotedEdges?.(quotedEdgeIds);
+    } catch { /* Diagnostic only. */ }
+  };
   let pendingFreshStartupDirections: ReadonlySet<string> | undefined;
   const priceRuntime = createBlockScanPriceRuntime({
     provider, rpcUrl: config.rpcUrl, ...executionIdentity, strictRuntimeRoot,
@@ -2027,6 +2036,7 @@ async function main(): Promise<void> {
       // Price history belongs to the baseline + native-delta journal, not a
       // second worker which clones and diffs the complete effective table.
       if (publication.snapshot.effectiveMids?.complete) {
+        syncRadarQuotedEdges(publication.snapshot.effectiveMids.rows);
         pendingFreshStartupDirections = undefined;
         if(!samplePricesPublished){
           checkFirstPrices(publication.snapshot.effectiveMids,publication.snapshot.graph.edges);
@@ -2368,6 +2378,7 @@ async function main(): Promise<void> {
       await priceRuntime.currentRuntimeCoordinator.restoreHistoricalBaseline(restored.pricing, {
         graph: view(restored.pricing.pricing), rawGraph: view(restored.pricing.raw), weth: ADDR.WETH,
         onVerifiedEffectiveRestore:(table,restoredGraph)=>{
+          syncRadarQuotedEdges(table.rows);
           if(store.ownsAnchoredEffectiveTable(restored,table)){
             bindVerifiedSqlNativePoolRestore(table,restoredGraph.edges,{number:restoredGraph.sourceBlock,
               hash:restoredGraph.sourceBlockHash,generation:restoredGraph.generation},
@@ -2497,6 +2508,7 @@ async function main(): Promise<void> {
   >[1]>>({
     readHeader: readStartupHeader, readRange: readStartupTouched,
   });
+  let radarBlockCounter = 0;
   const blockScanRuntimeLoop = new BlockScanRuntimeLoop({
     enabled: enableBlockScan,
     onPassSettled: () => continuationWriter?.capture(),
@@ -2689,6 +2701,24 @@ async function main(): Promise<void> {
         journal.summary(base,target,blockScanActivitySettings.mode);
       console.log(`[searcher/sql-pool-touch-counts] ${JSON.stringify({previousSource:base,source:target,scope:mode,
         activityMode:blockScanActivitySettings.mode,rawTouchedStateKeys:rawKeys,...summary})}`);
+      try {
+        const radar = strictRuntimeRoot.resolveBlockTouchedStateKeys.unadaptedActivityRadar?.();
+        if (radar) {
+          const includeTopLists = mode === "initial" || (radarBlockCounter++ % 10 === 0);
+          console.log(`[searcher/unadapted-activity-radar] ${JSON.stringify(radar.summary(base, target, blockScanActivitySettings.mode, includeTopLists))}`);
+          if (includeTopLists && !blindProductionAudit && !shuttingDown && !blockScanRuntimeAbort.signal.aborted) {
+            const cands = radar.pendingTxEnrichmentCandidates(2);
+            if (cands.length > 0) {
+              void Promise.allSettled(cands.map(async ({ contract, txHash }) => {
+                const tx = await provider.getTransaction(txHash);
+                if (tx?.to && tx.data && tx.data.length >= 10) {
+                  radar.recordOuterCall(contract, { to: tx.to.toLowerCase(), selector: tx.data.slice(0, 10).toLowerCase() });
+                }
+              })).catch(() => {});
+            }
+          }
+        }
+      } catch { /* Diagnostic only. */ }
     },
     currentHeadEvidenceFamilyForEdge(edgeAdapterId) {
       return PRODUCTION_STRICT_FAMILY_DECLARATIONS

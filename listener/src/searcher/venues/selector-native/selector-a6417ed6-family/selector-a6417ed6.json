@@ -465,6 +465,9 @@
             "math": {
               "model": "pairIndices",
               "inputs": {
+                "coin0": {
+                  "runtime": "coin0"
+                },
                 "coin1": {
                   "runtime": "coin1"
                 },
@@ -547,6 +550,7 @@
             "id": "curve:pair-indices",
             "version": 1,
             "inputs": [
+              "coin0",
               "coin1",
               "tokenIn",
               "tokenOut"
@@ -557,7 +561,17 @@
             ],
             "operations": [
               {
-                "name": "indexIn",
+                "name": "inIs0",
+                "op": "eq",
+                "left": {
+                  "input": "coin0"
+                },
+                "right": {
+                  "input": "tokenIn"
+                }
+              },
+              {
+                "name": "inIs1",
                 "op": "eq",
                 "left": {
                   "input": "coin1"
@@ -567,13 +581,1583 @@
                 }
               },
               {
-                "name": "indexOut",
+                "name": "inMatched",
+                "op": "add",
+                "left": {
+                  "local": "inIs0"
+                },
+                "right": {
+                  "local": "inIs1"
+                }
+              },
+              {
+                "name": "okIn",
+                "op": "eq",
+                "left": {
+                  "local": "inMatched"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "guardIn",
+                "op": "sub",
+                "left": {
+                  "local": "okIn"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "indexIn",
+                "op": "add",
+                "left": {
+                  "local": "inIs1"
+                },
+                "right": {
+                  "local": "guardIn"
+                }
+              },
+              {
+                "name": "outIs0",
+                "op": "eq",
+                "left": {
+                  "input": "coin0"
+                },
+                "right": {
+                  "input": "tokenOut"
+                }
+              },
+              {
+                "name": "outIs1",
                 "op": "eq",
                 "left": {
                   "input": "coin1"
                 },
                 "right": {
                   "input": "tokenOut"
+                }
+              },
+              {
+                "name": "outMatched",
+                "op": "add",
+                "left": {
+                  "local": "outIs0"
+                },
+                "right": {
+                  "local": "outIs1"
+                }
+              },
+              {
+                "name": "okOut",
+                "op": "eq",
+                "left": {
+                  "local": "outMatched"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "guardOut",
+                "op": "sub",
+                "left": {
+                  "local": "okOut"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "sameIdx",
+                "op": "eq",
+                "left": {
+                  "local": "indexIn"
+                },
+                "right": {
+                  "local": "outIs1"
+                }
+              },
+              {
+                "name": "notSame",
+                "op": "sub",
+                "left": {
+                  "constant": "1"
+                },
+                "right": {
+                  "local": "sameIdx"
+                }
+              },
+              {
+                "name": "guardDistinct",
+                "op": "sub",
+                "left": {
+                  "local": "notSame"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "outWithGuard",
+                "op": "add",
+                "left": {
+                  "local": "outIs1"
+                },
+                "right": {
+                  "local": "guardOut"
+                }
+              },
+              {
+                "name": "indexOut",
+                "op": "add",
+                "left": {
+                  "local": "outWithGuard"
+                },
+                "right": {
+                  "local": "guardDistinct"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "refreshPolicy": "on-touch",
+      "sourceRefreshPolicy": "on-touch",
+      "projection": {
+        "descriptor": {
+          "pool": "$target",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenOut"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "type": "execution",
+      "resourceValues": {
+        "inputs": [
+          "sqlEdge"
+        ]
+      },
+      "routes": {
+        "target": "$descriptor.pool",
+        "directions": [
+          {
+            "id": "swap",
+            "enabled": true,
+            "tokenIn": "$descriptor.tokenIn",
+            "tokenOut": "$descriptor.tokenOut",
+            "taxonomy": {
+              "slotKind": "swap"
+            },
+            "fields": {
+              "pool": "$descriptor.pool"
+            }
+          }
+        ],
+        "venue": {
+          "kind": "address-pool",
+          "pool": {
+            "op": "lower",
+            "args": [
+              {
+                "op": "address",
+                "args": [
+                  "$descriptor.pool"
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "execution": {
+        "version": 2,
+        "requireCanonicalSource": true,
+        "settlement": {
+          "directOutput": false
+        },
+        "protectedAddresses": [
+          "$target",
+          "$route.tokenIn",
+          "$route.tokenOut"
+        ],
+        "contextChecks": [
+          {
+            "condition": {
+              "op": "not",
+              "args": [
+                "$externalRecipient"
+              ]
+            },
+            "error": "4-arg curve exchange_underlying pays executor only"
+          }
+        ],
+        "steps": [
+          {
+            "id": "coin0",
+            "static": true,
+            "call": {
+              "target": "$target",
+              "signature": "function underlying_coins(int128) view returns (address)",
+              "args": [
+                0
+              ],
+              "save": {
+                "coin0": 0
+              }
+            }
+          },
+          {
+            "id": "coin1",
+            "static": true,
+            "call": {
+              "target": "$target",
+              "signature": "function underlying_coins(int128) view returns (address)",
+              "args": [
+                1
+              ],
+              "save": {
+                "coin1": 0
+              }
+            }
+          },
+          {
+            "id": "coin2",
+            "static": true,
+            "call": {
+              "target": "$target",
+              "signature": "function underlying_coins(int128) view returns (address)",
+              "args": [
+                2
+              ],
+              "save": {
+                "coin2": 0
+              }
+            }
+          },
+          {
+            "id": "pack01",
+            "math": {
+              "model": "pack01",
+              "inputs": {
+                "coin0": {
+                  "runtime": "coin0"
+                },
+                "coin1": {
+                  "runtime": "coin1"
+                },
+                "tokenIn": {
+                  "op": "uint",
+                  "args": [
+                    "$route.tokenIn"
+                  ]
+                },
+                "tokenOut": {
+                  "op": "uint",
+                  "args": [
+                    "$route.tokenOut"
+                  ]
+                }
+              },
+              "outputs": {
+                "accIn01": "accIn01",
+                "accOut01": "accOut01"
+              }
+            }
+          },
+          {
+            "id": "indices",
+            "math": {
+              "model": "lendingInt128ThreeCoinIndices",
+              "inputs": {
+                "coin2": {
+                  "runtime": "coin2"
+                },
+                "accIn01": {
+                  "runtime": "accIn01"
+                },
+                "accOut01": {
+                  "runtime": "accOut01"
+                },
+                "tokenIn": {
+                  "op": "uint",
+                  "args": [
+                    "$route.tokenIn"
+                  ]
+                },
+                "tokenOut": {
+                  "op": "uint",
+                  "args": [
+                    "$route.tokenOut"
+                  ]
+                }
+              },
+              "outputs": {
+                "indexIn": "indexIn",
+                "indexOut": "indexOut"
+              }
+            }
+          },
+          {
+            "id": "exchangeUnderlying",
+            "approval": {
+              "token": "$route.tokenIn",
+              "spender": "$target",
+              "mode": "exact-clear",
+              "requireBool": true,
+              "verifyAllowance": true
+            },
+            "call": {
+              "target": "$target",
+              "signature": "function exchange_underlying(int128, int128, uint256, uint256)",
+              "args": [
+                {
+                  "runtime": "indexIn"
+                },
+                {
+                  "runtime": "indexOut"
+                },
+                {
+                  "runtime": "amountIn"
+                },
+                "$minAmountOut"
+              ]
+            }
+          }
+        ],
+        "effects": [
+          {
+            "kind": "debit",
+            "token": "$route.tokenIn",
+            "account": "$executor",
+            "equals": {
+              "runtime": "amountIn"
+            }
+          },
+          {
+            "kind": "credit",
+            "token": "$route.tokenOut",
+            "account": "$recipient",
+            "minimum": "$minAmountOut"
+          },
+          {
+            "kind": "unchanged-native"
+          }
+        ]
+      },
+      "runtimeMath": {
+        "version": 1,
+        "entries": {
+          "pack01": {
+            "model": "curve:lending-int128-pack01",
+            "version": 1
+          },
+          "lendingInt128ThreeCoinIndices": {
+            "model": "curve:lending-int128-3coin-indices",
+            "version": 1
+          }
+        },
+        "models": [
+          {
+            "id": "curve:lending-int128-pack01",
+            "version": 1,
+            "inputs": [
+              "coin0",
+              "coin1",
+              "tokenIn",
+              "tokenOut"
+            ],
+            "outputs": [
+              "accIn01",
+              "accOut01"
+            ],
+            "operations": [
+              {
+                "name": "in0",
+                "op": "eq",
+                "left": {
+                  "input": "coin0"
+                },
+                "right": {
+                  "input": "tokenIn"
+                }
+              },
+              {
+                "name": "in1",
+                "op": "eq",
+                "left": {
+                  "input": "coin1"
+                },
+                "right": {
+                  "input": "tokenIn"
+                }
+              },
+              {
+                "name": "hIn01",
+                "op": "add",
+                "left": {
+                  "local": "in0"
+                },
+                "right": {
+                  "local": "in1"
+                }
+              },
+              {
+                "name": "dIn01",
+                "op": "add",
+                "left": {
+                  "local": "hIn01"
+                },
+                "right": {
+                  "local": "hIn01"
+                }
+              },
+              {
+                "name": "qIn01",
+                "op": "add",
+                "left": {
+                  "local": "dIn01"
+                },
+                "right": {
+                  "local": "dIn01"
+                }
+              },
+              {
+                "name": "accIn01",
+                "op": "add",
+                "left": {
+                  "local": "qIn01"
+                },
+                "right": {
+                  "local": "in1"
+                }
+              },
+              {
+                "name": "out0",
+                "op": "eq",
+                "left": {
+                  "input": "coin0"
+                },
+                "right": {
+                  "input": "tokenOut"
+                }
+              },
+              {
+                "name": "out1",
+                "op": "eq",
+                "left": {
+                  "input": "coin1"
+                },
+                "right": {
+                  "input": "tokenOut"
+                }
+              },
+              {
+                "name": "hOut01",
+                "op": "add",
+                "left": {
+                  "local": "out0"
+                },
+                "right": {
+                  "local": "out1"
+                }
+              },
+              {
+                "name": "dOut01",
+                "op": "add",
+                "left": {
+                  "local": "hOut01"
+                },
+                "right": {
+                  "local": "hOut01"
+                }
+              },
+              {
+                "name": "qOut01",
+                "op": "add",
+                "left": {
+                  "local": "dOut01"
+                },
+                "right": {
+                  "local": "dOut01"
+                }
+              },
+              {
+                "name": "accOut01",
+                "op": "add",
+                "left": {
+                  "local": "qOut01"
+                },
+                "right": {
+                  "local": "out1"
+                }
+              }
+            ]
+          },
+          {
+            "id": "curve:lending-int128-3coin-indices",
+            "version": 1,
+            "inputs": [
+              "coin2",
+              "accIn01",
+              "accOut01",
+              "tokenIn",
+              "tokenOut"
+            ],
+            "outputs": [
+              "indexIn",
+              "indexOut"
+            ],
+            "operations": [
+              {
+                "name": "in2",
+                "op": "eq",
+                "left": {
+                  "input": "coin2"
+                },
+                "right": {
+                  "input": "tokenIn"
+                }
+              },
+              {
+                "name": "dIn2",
+                "op": "add",
+                "left": {
+                  "local": "in2"
+                },
+                "right": {
+                  "local": "in2"
+                }
+              },
+              {
+                "name": "qIn2",
+                "op": "add",
+                "left": {
+                  "local": "dIn2"
+                },
+                "right": {
+                  "local": "dIn2"
+                }
+              },
+              {
+                "name": "wIn2",
+                "op": "add",
+                "left": {
+                  "local": "qIn2"
+                },
+                "right": {
+                  "local": "dIn2"
+                }
+              },
+              {
+                "name": "totIn",
+                "op": "add",
+                "left": {
+                  "input": "accIn01"
+                },
+                "right": {
+                  "local": "wIn2"
+                }
+              },
+              {
+                "name": "out2",
+                "op": "eq",
+                "left": {
+                  "input": "coin2"
+                },
+                "right": {
+                  "input": "tokenOut"
+                }
+              },
+              {
+                "name": "dOut2",
+                "op": "add",
+                "left": {
+                  "local": "out2"
+                },
+                "right": {
+                  "local": "out2"
+                }
+              },
+              {
+                "name": "qOut2",
+                "op": "add",
+                "left": {
+                  "local": "dOut2"
+                },
+                "right": {
+                  "local": "dOut2"
+                }
+              },
+              {
+                "name": "wOut2",
+                "op": "add",
+                "left": {
+                  "local": "qOut2"
+                },
+                "right": {
+                  "local": "dOut2"
+                }
+              },
+              {
+                "name": "totOut",
+                "op": "add",
+                "left": {
+                  "input": "accOut01"
+                },
+                "right": {
+                  "local": "wOut2"
+                }
+              },
+              {
+                "name": "four",
+                "op": "add",
+                "left": {
+                  "constant": "4"
+                },
+                "right": {
+                  "constant": "0"
+                }
+              },
+              {
+                "name": "mIn",
+                "op": "div",
+                "left": {
+                  "local": "totIn"
+                },
+                "right": {
+                  "local": "four"
+                }
+              },
+              {
+                "name": "okIn",
+                "op": "eq",
+                "left": {
+                  "local": "mIn"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "gIn",
+                "op": "sub",
+                "left": {
+                  "local": "okIn"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "rawIn",
+                "op": "sub",
+                "left": {
+                  "local": "totIn"
+                },
+                "right": {
+                  "local": "four"
+                }
+              },
+              {
+                "name": "indexIn",
+                "op": "add",
+                "left": {
+                  "local": "rawIn"
+                },
+                "right": {
+                  "local": "gIn"
+                }
+              },
+              {
+                "name": "mOut",
+                "op": "div",
+                "left": {
+                  "local": "totOut"
+                },
+                "right": {
+                  "local": "four"
+                }
+              },
+              {
+                "name": "okOut",
+                "op": "eq",
+                "left": {
+                  "local": "mOut"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "gOut",
+                "op": "sub",
+                "left": {
+                  "local": "okOut"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "rawOut",
+                "op": "sub",
+                "left": {
+                  "local": "totOut"
+                },
+                "right": {
+                  "local": "four"
+                }
+              },
+              {
+                "name": "same",
+                "op": "eq",
+                "left": {
+                  "local": "indexIn"
+                },
+                "right": {
+                  "local": "rawOut"
+                }
+              },
+              {
+                "name": "gDiff",
+                "op": "sub",
+                "left": {
+                  "constant": "0"
+                },
+                "right": {
+                  "local": "same"
+                }
+              },
+              {
+                "name": "o1",
+                "op": "add",
+                "left": {
+                  "local": "rawOut"
+                },
+                "right": {
+                  "local": "gOut"
+                }
+              },
+              {
+                "name": "indexOut",
+                "op": "add",
+                "left": {
+                  "local": "o1"
+                },
+                "right": {
+                  "local": "gDiff"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "refreshPolicy": "on-touch",
+      "sourceRefreshPolicy": "on-touch",
+      "projection": {
+        "descriptor": {
+          "pool": "$target",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenOut"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "type": "execution",
+      "resourceValues": {
+        "inputs": [
+          "sqlEdge"
+        ]
+      },
+      "routes": {
+        "target": "$descriptor.pool",
+        "directions": [
+          {
+            "id": "swap",
+            "enabled": true,
+            "tokenIn": "$descriptor.tokenIn",
+            "tokenOut": "$descriptor.tokenOut",
+            "taxonomy": {
+              "slotKind": "swap"
+            },
+            "fields": {
+              "pool": "$descriptor.pool"
+            }
+          }
+        ],
+        "venue": {
+          "kind": "address-pool",
+          "pool": {
+            "op": "lower",
+            "args": [
+              {
+                "op": "address",
+                "args": [
+                  "$descriptor.pool"
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "execution": {
+        "version": 2,
+        "requireCanonicalSource": true,
+        "settlement": {
+          "directOutput": false
+        },
+        "protectedAddresses": [
+          "$target",
+          "$route.tokenIn",
+          "$route.tokenOut"
+        ],
+        "contextChecks": [
+          {
+            "condition": {
+              "op": "not",
+              "args": [
+                "$externalRecipient"
+              ]
+            },
+            "error": "4-arg curve exchange_underlying pays executor only"
+          }
+        ],
+        "steps": [
+          {
+            "id": "coin0",
+            "static": true,
+            "call": {
+              "target": "$target",
+              "signature": "function underlying_coins(int128) view returns (address)",
+              "args": [
+                0
+              ],
+              "save": {
+                "coin0": 0
+              }
+            }
+          },
+          {
+            "id": "coin1",
+            "static": true,
+            "call": {
+              "target": "$target",
+              "signature": "function underlying_coins(int128) view returns (address)",
+              "args": [
+                1
+              ],
+              "save": {
+                "coin1": 0
+              }
+            }
+          },
+          {
+            "id": "pack01",
+            "math": {
+              "model": "pack01",
+              "inputs": {
+                "coin0": {
+                  "runtime": "coin0"
+                },
+                "coin1": {
+                  "runtime": "coin1"
+                },
+                "tokenIn": {
+                  "op": "uint",
+                  "args": [
+                    "$route.tokenIn"
+                  ]
+                },
+                "tokenOut": {
+                  "op": "uint",
+                  "args": [
+                    "$route.tokenOut"
+                  ]
+                }
+              },
+              "outputs": {
+                "accIn01": "accIn01",
+                "accOut01": "accOut01"
+              }
+            }
+          },
+          {
+            "id": "coin2",
+            "static": true,
+            "call": {
+              "target": "$target",
+              "signature": "function underlying_coins(int128) view returns (address)",
+              "args": [
+                2
+              ],
+              "save": {
+                "coin2": 0
+              }
+            }
+          },
+          {
+            "id": "pack2",
+            "math": {
+              "model": "pack2",
+              "inputs": {
+                "coin2": {
+                  "runtime": "coin2"
+                },
+                "accIn01": {
+                  "runtime": "accIn01"
+                },
+                "accOut01": {
+                  "runtime": "accOut01"
+                },
+                "tokenIn": {
+                  "op": "uint",
+                  "args": [
+                    "$route.tokenIn"
+                  ]
+                },
+                "tokenOut": {
+                  "op": "uint",
+                  "args": [
+                    "$route.tokenOut"
+                  ]
+                }
+              },
+              "outputs": {
+                "accIn012": "accIn012",
+                "accOut012": "accOut012"
+              }
+            }
+          },
+          {
+            "id": "coin3",
+            "static": true,
+            "call": {
+              "target": "$target",
+              "signature": "function underlying_coins(int128) view returns (address)",
+              "args": [
+                3
+              ],
+              "save": {
+                "coin3": 0
+              }
+            }
+          },
+          {
+            "id": "indices",
+            "math": {
+              "model": "lendingInt128FourCoinIndices",
+              "inputs": {
+                "coin3": {
+                  "runtime": "coin3"
+                },
+                "accIn012": {
+                  "runtime": "accIn012"
+                },
+                "accOut012": {
+                  "runtime": "accOut012"
+                },
+                "tokenIn": {
+                  "op": "uint",
+                  "args": [
+                    "$route.tokenIn"
+                  ]
+                },
+                "tokenOut": {
+                  "op": "uint",
+                  "args": [
+                    "$route.tokenOut"
+                  ]
+                }
+              },
+              "outputs": {
+                "indexIn": "indexIn",
+                "indexOut": "indexOut"
+              }
+            }
+          },
+          {
+            "id": "exchangeUnderlying",
+            "approval": {
+              "token": "$route.tokenIn",
+              "spender": "$target",
+              "mode": "exact-clear",
+              "requireBool": true,
+              "verifyAllowance": true
+            },
+            "call": {
+              "target": "$target",
+              "signature": "function exchange_underlying(int128, int128, uint256, uint256)",
+              "args": [
+                {
+                  "runtime": "indexIn"
+                },
+                {
+                  "runtime": "indexOut"
+                },
+                {
+                  "runtime": "amountIn"
+                },
+                "$minAmountOut"
+              ]
+            }
+          }
+        ],
+        "effects": [
+          {
+            "kind": "debit",
+            "token": "$route.tokenIn",
+            "account": "$executor",
+            "equals": {
+              "runtime": "amountIn"
+            }
+          },
+          {
+            "kind": "credit",
+            "token": "$route.tokenOut",
+            "account": "$recipient",
+            "minimum": "$minAmountOut"
+          },
+          {
+            "kind": "unchanged-native"
+          }
+        ]
+      },
+      "runtimeMath": {
+        "version": 1,
+        "entries": {
+          "pack01": {
+            "model": "curve:lending-int128-4coin-pack01",
+            "version": 1
+          },
+          "pack2": {
+            "model": "curve:lending-int128-4coin-pack2",
+            "version": 1
+          },
+          "lendingInt128FourCoinIndices": {
+            "model": "curve:lending-int128-4coin-only-indices",
+            "version": 1
+          }
+        },
+        "models": [
+          {
+            "id": "curve:lending-int128-4coin-pack01",
+            "version": 1,
+            "inputs": [
+              "coin0",
+              "coin1",
+              "tokenIn",
+              "tokenOut"
+            ],
+            "outputs": [
+              "accIn01",
+              "accOut01"
+            ],
+            "operations": [
+              {
+                "name": "in0",
+                "op": "eq",
+                "left": {
+                  "input": "coin0"
+                },
+                "right": {
+                  "input": "tokenIn"
+                }
+              },
+              {
+                "name": "in1",
+                "op": "eq",
+                "left": {
+                  "input": "coin1"
+                },
+                "right": {
+                  "input": "tokenIn"
+                }
+              },
+              {
+                "name": "hIn01",
+                "op": "add",
+                "left": {
+                  "local": "in0"
+                },
+                "right": {
+                  "local": "in1"
+                }
+              },
+              {
+                "name": "dIn01",
+                "op": "add",
+                "left": {
+                  "local": "hIn01"
+                },
+                "right": {
+                  "local": "hIn01"
+                }
+              },
+              {
+                "name": "qIn01",
+                "op": "add",
+                "left": {
+                  "local": "dIn01"
+                },
+                "right": {
+                  "local": "dIn01"
+                }
+              },
+              {
+                "name": "accIn01",
+                "op": "add",
+                "left": {
+                  "local": "qIn01"
+                },
+                "right": {
+                  "local": "in1"
+                }
+              },
+              {
+                "name": "out0",
+                "op": "eq",
+                "left": {
+                  "input": "coin0"
+                },
+                "right": {
+                  "input": "tokenOut"
+                }
+              },
+              {
+                "name": "out1",
+                "op": "eq",
+                "left": {
+                  "input": "coin1"
+                },
+                "right": {
+                  "input": "tokenOut"
+                }
+              },
+              {
+                "name": "hOut01",
+                "op": "add",
+                "left": {
+                  "local": "out0"
+                },
+                "right": {
+                  "local": "out1"
+                }
+              },
+              {
+                "name": "dOut01",
+                "op": "add",
+                "left": {
+                  "local": "hOut01"
+                },
+                "right": {
+                  "local": "hOut01"
+                }
+              },
+              {
+                "name": "qOut01",
+                "op": "add",
+                "left": {
+                  "local": "dOut01"
+                },
+                "right": {
+                  "local": "dOut01"
+                }
+              },
+              {
+                "name": "accOut01",
+                "op": "add",
+                "left": {
+                  "local": "qOut01"
+                },
+                "right": {
+                  "local": "out1"
+                }
+              }
+            ]
+          },
+          {
+            "id": "curve:lending-int128-4coin-pack2",
+            "version": 1,
+            "inputs": [
+              "coin2",
+              "accIn01",
+              "accOut01",
+              "tokenIn",
+              "tokenOut"
+            ],
+            "outputs": [
+              "accIn012",
+              "accOut012"
+            ],
+            "operations": [
+              {
+                "name": "in2",
+                "op": "eq",
+                "left": {
+                  "input": "coin2"
+                },
+                "right": {
+                  "input": "tokenIn"
+                }
+              },
+              {
+                "name": "dIn2",
+                "op": "add",
+                "left": {
+                  "local": "in2"
+                },
+                "right": {
+                  "local": "in2"
+                }
+              },
+              {
+                "name": "qIn2",
+                "op": "add",
+                "left": {
+                  "local": "dIn2"
+                },
+                "right": {
+                  "local": "dIn2"
+                }
+              },
+              {
+                "name": "wIn2",
+                "op": "add",
+                "left": {
+                  "local": "qIn2"
+                },
+                "right": {
+                  "local": "dIn2"
+                }
+              },
+              {
+                "name": "accIn012",
+                "op": "add",
+                "left": {
+                  "input": "accIn01"
+                },
+                "right": {
+                  "local": "wIn2"
+                }
+              },
+              {
+                "name": "out2",
+                "op": "eq",
+                "left": {
+                  "input": "coin2"
+                },
+                "right": {
+                  "input": "tokenOut"
+                }
+              },
+              {
+                "name": "dOut2",
+                "op": "add",
+                "left": {
+                  "local": "out2"
+                },
+                "right": {
+                  "local": "out2"
+                }
+              },
+              {
+                "name": "qOut2",
+                "op": "add",
+                "left": {
+                  "local": "dOut2"
+                },
+                "right": {
+                  "local": "dOut2"
+                }
+              },
+              {
+                "name": "wOut2",
+                "op": "add",
+                "left": {
+                  "local": "qOut2"
+                },
+                "right": {
+                  "local": "dOut2"
+                }
+              },
+              {
+                "name": "accOut012",
+                "op": "add",
+                "left": {
+                  "input": "accOut01"
+                },
+                "right": {
+                  "local": "wOut2"
+                }
+              }
+            ]
+          },
+          {
+            "id": "curve:lending-int128-4coin-only-indices",
+            "version": 1,
+            "inputs": [
+              "coin3",
+              "accIn012",
+              "accOut012",
+              "tokenIn",
+              "tokenOut"
+            ],
+            "outputs": [
+              "indexIn",
+              "indexOut"
+            ],
+            "operations": [
+              {
+                "name": "in3",
+                "op": "eq",
+                "left": {
+                  "input": "coin3"
+                },
+                "right": {
+                  "input": "tokenIn"
+                }
+              },
+              {
+                "name": "out3",
+                "op": "eq",
+                "left": {
+                  "input": "coin3"
+                },
+                "right": {
+                  "input": "tokenOut"
+                }
+              },
+              {
+                "name": "usesCoin3",
+                "op": "add",
+                "left": {
+                  "local": "in3"
+                },
+                "right": {
+                  "local": "out3"
+                }
+              },
+              {
+                "name": "gCoin3",
+                "op": "sub",
+                "left": {
+                  "local": "usesCoin3"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "wIn3",
+                "op": "mul",
+                "left": {
+                  "constant": "7"
+                },
+                "right": {
+                  "local": "in3"
+                }
+              },
+              {
+                "name": "totIn",
+                "op": "add",
+                "left": {
+                  "input": "accIn012"
+                },
+                "right": {
+                  "local": "wIn3"
+                }
+              },
+              {
+                "name": "wOut3",
+                "op": "mul",
+                "left": {
+                  "constant": "7"
+                },
+                "right": {
+                  "local": "out3"
+                }
+              },
+              {
+                "name": "totOut",
+                "op": "add",
+                "left": {
+                  "input": "accOut012"
+                },
+                "right": {
+                  "local": "wOut3"
+                }
+              },
+              {
+                "name": "four",
+                "op": "add",
+                "left": {
+                  "constant": "4"
+                },
+                "right": {
+                  "constant": "0"
+                }
+              },
+              {
+                "name": "mIn",
+                "op": "div",
+                "left": {
+                  "local": "totIn"
+                },
+                "right": {
+                  "local": "four"
+                }
+              },
+              {
+                "name": "okIn",
+                "op": "eq",
+                "left": {
+                  "local": "mIn"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "gIn",
+                "op": "sub",
+                "left": {
+                  "local": "okIn"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "rawIn",
+                "op": "sub",
+                "left": {
+                  "local": "totIn"
+                },
+                "right": {
+                  "local": "four"
+                }
+              },
+              {
+                "name": "i1",
+                "op": "add",
+                "left": {
+                  "local": "rawIn"
+                },
+                "right": {
+                  "local": "gIn"
+                }
+              },
+              {
+                "name": "indexIn",
+                "op": "add",
+                "left": {
+                  "local": "i1"
+                },
+                "right": {
+                  "local": "gCoin3"
+                }
+              },
+              {
+                "name": "mOut",
+                "op": "div",
+                "left": {
+                  "local": "totOut"
+                },
+                "right": {
+                  "local": "four"
+                }
+              },
+              {
+                "name": "okOut",
+                "op": "eq",
+                "left": {
+                  "local": "mOut"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "gOut",
+                "op": "sub",
+                "left": {
+                  "local": "okOut"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "rawOut",
+                "op": "sub",
+                "left": {
+                  "local": "totOut"
+                },
+                "right": {
+                  "local": "four"
+                }
+              },
+              {
+                "name": "same",
+                "op": "eq",
+                "left": {
+                  "local": "indexIn"
+                },
+                "right": {
+                  "local": "rawOut"
+                }
+              },
+              {
+                "name": "gDiff",
+                "op": "sub",
+                "left": {
+                  "constant": "0"
+                },
+                "right": {
+                  "local": "same"
+                }
+              },
+              {
+                "name": "o1",
+                "op": "add",
+                "left": {
+                  "local": "rawOut"
+                },
+                "right": {
+                  "local": "gOut"
+                }
+              },
+              {
+                "name": "indexOut",
+                "op": "add",
+                "left": {
+                  "local": "o1"
+                },
+                "right": {
+                  "local": "gDiff"
                 }
               }
             ]
@@ -1158,14 +2742,16 @@
             }
           },
           {
-            "id": "basePool",
+            "id": "metaCoin1",
             "static": true,
             "call": {
               "target": "$target",
-              "signature": "function base_pool() view returns (address)",
-              "args": [],
+              "signature": "function coins(uint256) view returns (address)",
+              "args": [
+                1
+              ],
               "save": {
-                "basePool": 0
+                "metaCoin1": 0
               }
             }
           },
@@ -1174,13 +2760,13 @@
             "math": {
               "model": "threePoolMetaIndices",
               "inputs": {
-                "basePool": {
-                  "runtime": "basePool"
+                "metaCoin1": {
+                  "runtime": "metaCoin1"
                 },
-                "expectedBasePool": {
+                "threeCrv": {
                   "op": "uint",
                   "args": [
-                    "0xbebc44782c7db0a1a60cb6fe97d0b483032ff1c7"
+                    "0x6c3f90f043a72fa612cbac8115ee7e52bde6e490"
                   ]
                 },
                 "metaCoin0": {
@@ -1283,8 +2869,8 @@
             "id": "curve:3pool-meta-indices",
             "version": 1,
             "inputs": [
-              "basePool",
-              "expectedBasePool",
+              "metaCoin1",
+              "threeCrv",
               "metaCoin0",
               "dai",
               "usdc",
@@ -1301,10 +2887,10 @@
                 "name": "poolOk",
                 "op": "eq",
                 "left": {
-                  "input": "basePool"
+                  "input": "metaCoin1"
                 },
                 "right": {
-                  "input": "expectedBasePool"
+                  "input": "threeCrv"
                 }
               },
               {
@@ -1338,26 +2924,6 @@
                 }
               },
               {
-                "name": "inIs2",
-                "op": "eq",
-                "left": {
-                  "input": "usdc"
-                },
-                "right": {
-                  "input": "tokenIn"
-                }
-              },
-              {
-                "name": "inIs3",
-                "op": "eq",
-                "left": {
-                  "input": "usdt"
-                },
-                "right": {
-                  "input": "tokenIn"
-                }
-              },
-              {
                 "name": "inSum01",
                 "op": "add",
                 "left": {
@@ -1365,6 +2931,16 @@
                 },
                 "right": {
                   "local": "inIs1"
+                }
+              },
+              {
+                "name": "inIs2",
+                "op": "eq",
+                "left": {
+                  "input": "usdc"
+                },
+                "right": {
+                  "input": "tokenIn"
                 }
               },
               {
@@ -1378,43 +2954,13 @@
                 }
               },
               {
-                "name": "inMatched",
+                "name": "twoIn2",
                 "op": "add",
                 "left": {
-                  "local": "inSum012"
-                },
-                "right": {
-                  "local": "inIs3"
-                }
-              },
-              {
-                "name": "guardIn",
-                "op": "sub",
-                "left": {
-                  "local": "inMatched"
-                },
-                "right": {
-                  "constant": "1"
-                }
-              },
-              {
-                "name": "twoIn2",
-                "op": "mul",
-                "left": {
-                  "constant": "2"
+                  "local": "inIs2"
                 },
                 "right": {
                   "local": "inIs2"
-                }
-              },
-              {
-                "name": "threeIn3",
-                "op": "mul",
-                "left": {
-                  "constant": "3"
-                },
-                "right": {
-                  "local": "inIs3"
                 }
               },
               {
@@ -1425,6 +2971,56 @@
                 },
                 "right": {
                   "local": "twoIn2"
+                }
+              },
+              {
+                "name": "inIs3",
+                "op": "eq",
+                "left": {
+                  "input": "usdt"
+                },
+                "right": {
+                  "input": "tokenIn"
+                }
+              },
+              {
+                "name": "inMatched",
+                "op": "add",
+                "left": {
+                  "local": "inSum012"
+                },
+                "right": {
+                  "local": "inIs3"
+                }
+              },
+              {
+                "name": "okIn",
+                "op": "eq",
+                "left": {
+                  "local": "inMatched"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "guardIn",
+                "op": "sub",
+                "left": {
+                  "local": "okIn"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "threeIn3",
+                "op": "mul",
+                "left": {
+                  "constant": "3"
+                },
+                "right": {
+                  "local": "inIs3"
                 }
               },
               {
@@ -1478,26 +3074,6 @@
                 }
               },
               {
-                "name": "outIs2",
-                "op": "eq",
-                "left": {
-                  "input": "usdc"
-                },
-                "right": {
-                  "input": "tokenOut"
-                }
-              },
-              {
-                "name": "outIs3",
-                "op": "eq",
-                "left": {
-                  "input": "usdt"
-                },
-                "right": {
-                  "input": "tokenOut"
-                }
-              },
-              {
                 "name": "outSum01",
                 "op": "add",
                 "left": {
@@ -1505,6 +3081,16 @@
                 },
                 "right": {
                   "local": "outIs1"
+                }
+              },
+              {
+                "name": "outIs2",
+                "op": "eq",
+                "left": {
+                  "input": "usdc"
+                },
+                "right": {
+                  "input": "tokenOut"
                 }
               },
               {
@@ -1518,43 +3104,13 @@
                 }
               },
               {
-                "name": "outMatched",
+                "name": "twoOut2",
                 "op": "add",
                 "left": {
-                  "local": "outSum012"
-                },
-                "right": {
-                  "local": "outIs3"
-                }
-              },
-              {
-                "name": "guardOut",
-                "op": "sub",
-                "left": {
-                  "local": "outMatched"
-                },
-                "right": {
-                  "constant": "1"
-                }
-              },
-              {
-                "name": "twoOut2",
-                "op": "mul",
-                "left": {
-                  "constant": "2"
+                  "local": "outIs2"
                 },
                 "right": {
                   "local": "outIs2"
-                }
-              },
-              {
-                "name": "threeOut3",
-                "op": "mul",
-                "left": {
-                  "constant": "3"
-                },
-                "right": {
-                  "local": "outIs3"
                 }
               },
               {
@@ -1565,6 +3121,56 @@
                 },
                 "right": {
                   "local": "twoOut2"
+                }
+              },
+              {
+                "name": "outIs3",
+                "op": "eq",
+                "left": {
+                  "input": "usdt"
+                },
+                "right": {
+                  "input": "tokenOut"
+                }
+              },
+              {
+                "name": "outMatched",
+                "op": "add",
+                "left": {
+                  "local": "outSum012"
+                },
+                "right": {
+                  "local": "outIs3"
+                }
+              },
+              {
+                "name": "okOut",
+                "op": "eq",
+                "left": {
+                  "local": "outMatched"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "guardOut",
+                "op": "sub",
+                "left": {
+                  "local": "okOut"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "threeOut3",
+                "op": "mul",
+                "left": {
+                  "constant": "3"
+                },
+                "right": {
+                  "local": "outIs3"
                 }
               },
               {

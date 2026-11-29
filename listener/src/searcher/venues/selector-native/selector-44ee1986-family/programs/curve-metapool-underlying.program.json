@@ -18,14 +18,16 @@
       }
     },
     {
-      "id": "basePool",
+      "id": "metaCoin1",
       "static": true,
       "call": {
         "target": "$target",
-        "signature": "function base_pool() view returns (address)",
-        "args": [],
+        "signature": "function coins(uint256) view returns (address)",
+        "args": [
+          1
+        ],
         "save": {
-          "basePool": 0
+          "metaCoin1": 0
         }
       }
     },
@@ -34,13 +36,13 @@
       "math": {
         "model": "threePoolMetaIndices",
         "inputs": {
-          "basePool": {
-            "runtime": "basePool"
+          "metaCoin1": {
+            "runtime": "metaCoin1"
           },
-          "expectedBasePool": {
+          "threeCrv": {
             "op": "uint",
             "args": [
-              "0xbebc44782c7db0a1a60cb6fe97d0b483032ff1c7"
+              "0x6c3f90f043a72fa612cbac8115ee7e52bde6e490"
             ]
           },
           "metaCoin0": {
@@ -155,8 +157,8 @@
         "id": "curve:3pool-meta-indices",
         "version": 1,
         "inputs": [
-          "basePool",
-          "expectedBasePool",
+          "metaCoin1",
+          "threeCrv",
           "metaCoin0",
           "dai",
           "usdc",
@@ -173,10 +175,10 @@
             "name": "poolOk",
             "op": "eq",
             "left": {
-              "input": "basePool"
+              "input": "metaCoin1"
             },
             "right": {
-              "input": "expectedBasePool"
+              "input": "threeCrv"
             }
           },
           {
@@ -210,26 +212,6 @@
             }
           },
           {
-            "name": "inIs2",
-            "op": "eq",
-            "left": {
-              "input": "usdc"
-            },
-            "right": {
-              "input": "tokenIn"
-            }
-          },
-          {
-            "name": "inIs3",
-            "op": "eq",
-            "left": {
-              "input": "usdt"
-            },
-            "right": {
-              "input": "tokenIn"
-            }
-          },
-          {
             "name": "inSum01",
             "op": "add",
             "left": {
@@ -237,6 +219,16 @@
             },
             "right": {
               "local": "inIs1"
+            }
+          },
+          {
+            "name": "inIs2",
+            "op": "eq",
+            "left": {
+              "input": "usdc"
+            },
+            "right": {
+              "input": "tokenIn"
             }
           },
           {
@@ -250,43 +242,13 @@
             }
           },
           {
-            "name": "inMatched",
+            "name": "twoIn2",
             "op": "add",
             "left": {
-              "local": "inSum012"
-            },
-            "right": {
-              "local": "inIs3"
-            }
-          },
-          {
-            "name": "guardIn",
-            "op": "sub",
-            "left": {
-              "local": "inMatched"
-            },
-            "right": {
-              "constant": "1"
-            }
-          },
-          {
-            "name": "twoIn2",
-            "op": "mul",
-            "left": {
-              "constant": "2"
+              "local": "inIs2"
             },
             "right": {
               "local": "inIs2"
-            }
-          },
-          {
-            "name": "threeIn3",
-            "op": "mul",
-            "left": {
-              "constant": "3"
-            },
-            "right": {
-              "local": "inIs3"
             }
           },
           {
@@ -297,6 +259,56 @@
             },
             "right": {
               "local": "twoIn2"
+            }
+          },
+          {
+            "name": "inIs3",
+            "op": "eq",
+            "left": {
+              "input": "usdt"
+            },
+            "right": {
+              "input": "tokenIn"
+            }
+          },
+          {
+            "name": "inMatched",
+            "op": "add",
+            "left": {
+              "local": "inSum012"
+            },
+            "right": {
+              "local": "inIs3"
+            }
+          },
+          {
+            "name": "okIn",
+            "op": "eq",
+            "left": {
+              "local": "inMatched"
+            },
+            "right": {
+              "constant": "1"
+            }
+          },
+          {
+            "name": "guardIn",
+            "op": "sub",
+            "left": {
+              "local": "okIn"
+            },
+            "right": {
+              "constant": "1"
+            }
+          },
+          {
+            "name": "threeIn3",
+            "op": "mul",
+            "left": {
+              "constant": "3"
+            },
+            "right": {
+              "local": "inIs3"
             }
           },
           {
@@ -350,26 +362,6 @@
             }
           },
           {
-            "name": "outIs2",
-            "op": "eq",
-            "left": {
-              "input": "usdc"
-            },
-            "right": {
-              "input": "tokenOut"
-            }
-          },
-          {
-            "name": "outIs3",
-            "op": "eq",
-            "left": {
-              "input": "usdt"
-            },
-            "right": {
-              "input": "tokenOut"
-            }
-          },
-          {
             "name": "outSum01",
             "op": "add",
             "left": {
@@ -377,6 +369,16 @@
             },
             "right": {
               "local": "outIs1"
+            }
+          },
+          {
+            "name": "outIs2",
+            "op": "eq",
+            "left": {
+              "input": "usdc"
+            },
+            "right": {
+              "input": "tokenOut"
             }
           },
           {
@@ -390,43 +392,13 @@
             }
           },
           {
-            "name": "outMatched",
+            "name": "twoOut2",
             "op": "add",
             "left": {
-              "local": "outSum012"
-            },
-            "right": {
-              "local": "outIs3"
-            }
-          },
-          {
-            "name": "guardOut",
-            "op": "sub",
-            "left": {
-              "local": "outMatched"
-            },
-            "right": {
-              "constant": "1"
-            }
-          },
-          {
-            "name": "twoOut2",
-            "op": "mul",
-            "left": {
-              "constant": "2"
+              "local": "outIs2"
             },
             "right": {
               "local": "outIs2"
-            }
-          },
-          {
-            "name": "threeOut3",
-            "op": "mul",
-            "left": {
-              "constant": "3"
-            },
-            "right": {
-              "local": "outIs3"
             }
           },
           {
@@ -437,6 +409,56 @@
             },
             "right": {
               "local": "twoOut2"
+            }
+          },
+          {
+            "name": "outIs3",
+            "op": "eq",
+            "left": {
+              "input": "usdt"
+            },
+            "right": {
+              "input": "tokenOut"
+            }
+          },
+          {
+            "name": "outMatched",
+            "op": "add",
+            "left": {
+              "local": "outSum012"
+            },
+            "right": {
+              "local": "outIs3"
+            }
+          },
+          {
+            "name": "okOut",
+            "op": "eq",
+            "left": {
+              "local": "outMatched"
+            },
+            "right": {
+              "constant": "1"
+            }
+          },
+          {
+            "name": "guardOut",
+            "op": "sub",
+            "left": {
+              "local": "okOut"
+            },
+            "right": {
+              "constant": "1"
+            }
+          },
+          {
+            "name": "threeOut3",
+            "op": "mul",
+            "left": {
+              "constant": "3"
+            },
+            "right": {
+              "local": "outIs3"
             }
           },
           {

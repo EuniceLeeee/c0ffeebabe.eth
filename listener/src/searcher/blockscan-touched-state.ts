@@ -1,5 +1,6 @@
 import { isRpcThrottleError } from "./rpc-throttle-guard.js";
 import type { PhysicalHit, PoolTouchCounts } from "./sql-pool-touch-counts.js";
+import type { UnadaptedActivityRadar } from "./unadapted-activity-radar.js";
 import type { UnifiedObservation } from "./venues/adapter-family-plugin.js";
 
 export type BlockTouchedObservation =
@@ -22,6 +23,12 @@ export type BlockTouchedStateKeyResolver = ((
   physicalHit?: (ids:readonly string[],poolKeys?:readonly string[])=>void,
 ) => readonly string[]) & {
   readonly poolTouchCounts?:()=>PoolTouchCounts|undefined;
+  readonly unadaptedActivityRadar?: () => UnadaptedActivityRadar | undefined;
+  readonly observeRawBlockLogs?: (
+    logs: readonly { readonly address: string; readonly topics: readonly string[]; readonly data?: string; readonly transactionHash?: string }[],
+    block: { readonly number: number; readonly hash: string; readonly parentHash: string },
+    mode: string,
+  ) => void;
   /** Non-call state writes have no log/calldata to interpret. Conservatively
    * refresh declared dependency owners; never fabricate a Family observation. */
   readonly passiveStateKeys?: (addresses: readonly string[], block: { readonly number: number; readonly hash: string },countHit?:(hit:PhysicalHit)=>void,physicalHit?:(ids:readonly string[],poolKeys?:readonly string[])=>void) => readonly string[];
@@ -536,6 +543,11 @@ async function readTouchedBlockActivity(
       resolve({ kind: "log", address: log.address.toLowerCase(), topics: [...log.topics], data: log.data,
         ...(log.transactionHash === undefined ? {} : { transactionHash: log.transactionHash.toLowerCase() }) });
     }
+  }
+  if (pinned !== undefined) {
+    try {
+      resolver?.observeRawBlockLogs?.(logs, { number: blockNumber, hash: pinned.hash, parentHash: pinned.parentHash }, mode);
+    } catch { /* Diagnostic only. */ }
   }
 
   if (mode === "trace") {

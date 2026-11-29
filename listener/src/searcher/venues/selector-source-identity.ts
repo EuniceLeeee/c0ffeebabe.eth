@@ -1,5 +1,5 @@
 import {createHash} from 'node:crypto';
-import {ZeroAddress,getAddress} from 'ethers';
+import {AbiCoder,ZeroAddress,getAddress,keccak256} from 'ethers';
 import {compileDeclarativeValues} from './declarative-values.js';
 import {compileDeclarativeReadFlow} from './declarative-read-flow.js';
 import {hashCanonical} from './canonical-value.js';
@@ -20,6 +20,13 @@ export interface SelectorSourceIdentity {
  readonly source:CanonicalSource;
  readonly binding:Readonly<Data>;
  readonly descriptor:Readonly<Data>;
+}
+export interface VerifiedV4PoolKeyTuple {
+ readonly currency0:string;
+ readonly currency1:string;
+ readonly fee:number|string;
+ readonly tickSpacing:number|string;
+ readonly hooks:string;
 }
 const issued=new WeakMap<object,{definitionHash:string;edgeHash:string}>();
 const directIssued=new WeakSet<SelectorSourceIdentity>();
@@ -293,6 +300,60 @@ function getPath(obj:unknown,path:readonly string[]):unknown{
  return cur;
 }
 
+function parseCanonicalInt(value:unknown):number|null{
+ if(typeof value==='number')return Number.isSafeInteger(value)?value:null;
+ if(typeof value==='string'&&/^(?:0|-?[1-9]\d*)$/.test(value)){
+  const parsed=Number(value);
+  return Number.isSafeInteger(parsed)&&String(parsed)===value?parsed:null;
+ }
+ return null;
+}
+
+function verifyV4PoolKeyTuple(
+ tuple:unknown,
+ poolId:string,
+ edgeIn:string,
+ edgeOut:string,
+ allowNativeByDef:boolean,
+):{readonly currency0:string;readonly currency1:string;readonly fee:string;readonly tickSpacing:string;readonly hooks:string}|null{
+ if(!record(tuple))return null;
+ let currency0:string,currency1:string,hooks:string;
+ try{
+  currency0=checkCanonicalAddress(tuple.currency0,'verifiedPoolKeyTuple.currency0',allowNativeByDef);
+  currency1=checkCanonicalAddress(tuple.currency1,'verifiedPoolKeyTuple.currency1',allowNativeByDef);
+  hooks=checkCanonicalAddress(tuple.hooks,'verifiedPoolKeyTuple.hooks',true);
+ }catch{
+  return null;
+ }
+ const fee=parseCanonicalInt(tuple.fee);
+ const tickSpacing=parseCanonicalInt(tuple.tickSpacing);
+ if(
+  fee===null||fee<0||fee>16777215||
+  tickSpacing===null||tickSpacing<-8388608||tickSpacing>8388607||
+  currency0===currency1||BigInt(currency0)>=BigInt(currency1)
+ ){
+  return null;
+ }
+ const computedPoolId=keccak256(
+  AbiCoder.defaultAbiCoder().encode(
+   ['address','address','uint24','int24','address'],
+   [currency0,currency1,fee,tickSpacing,hooks],
+  ),
+ ).toLowerCase();
+ if(computedPoolId!==poolId.toLowerCase())return null;
+ const matchesEdge=
+  (currency0.toLowerCase()===edgeIn.toLowerCase()&&currency1.toLowerCase()===edgeOut.toLowerCase())||
+  (currency1.toLowerCase()===edgeIn.toLowerCase()&&currency0.toLowerCase()===edgeOut.toLowerCase());
+ if(!matchesEdge)return null;
+ return {
+  currency0:currency0.toLowerCase(),
+  currency1:currency1.toLowerCase(),
+  fee:String(fee),
+  tickSpacing:String(tickSpacing),
+  hooks:hooks.toLowerCase(),
+ };
+}
+
 /** 0-RPC direct execution binder: derives execution parameters strictly from
  * edge asset coordinates (canonical token0 < token1 ordering) and hash-verified
  * poolId preimages, leaving contract validity and revert filtering to simulation. */
@@ -301,6 +362,7 @@ export function issueDirectSelectorSourceIdentity(input:{
  readonly edge:SqlLiveEdgeCoordinates&{readonly executionParamEvidence?:unknown};
  readonly source:CanonicalSource;
  readonly programKey?:string;
+ readonly verifiedPoolKeyTuple?:VerifiedV4PoolKeyTuple;
 }):{readonly matches:readonly SelectorSourceIdentity[];readonly issues:readonly string[]}{
  const {definition,edge}=input,source=Object.freeze({...input.source});
  if(!definition.directState||edge.chainId!==1||edge.selector!==definition.selector)throw Error('direct source identity requires matching source-owned definition');
@@ -344,6 +406,19 @@ export function issueDirectSelectorSourceIdentity(input:{
   }catch(error){
    if(!(error instanceof SqlParamEvidenceMismatch))throw error;
   }
+ }
+
+ if(
+  binding.poolKey===undefined&&
+  input.verifiedPoolKeyTuple!==undefined&&
+  typeof edge.poolId==='string'&&
+  /^0x[0-9a-f]{64}$/i.test(edge.poolId)
+ ){
+  const verified=verifyV4PoolKeyTuple(input.verifiedPoolKeyTuple,edge.poolId,edgeIn,edgeOut,allowNativeByDef);
+  if(!verified){
+   return freeze({matches:[],issues:['poolKeys(bytes25) preimage or asset mismatch']});
+  }
+  binding.poolKey=verified;
  }
 
  const requiredRefs=execEntries.flatMap(entry=>collectBindingRefs(selectorProgramProjection(entry.program)?.descriptor));

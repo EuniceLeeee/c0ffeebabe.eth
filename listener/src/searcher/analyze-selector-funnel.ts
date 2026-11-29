@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { createReadStream, existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { closeSync, createReadStream, existsSync, openSync, readFileSync, readSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
+import { StringDecoder } from "node:string_decoder";
 import { pathToFileURL } from "node:url";
 import { deserialize } from "node:v8";
 import { createGunzip } from "node:zlib";
@@ -64,6 +65,17 @@ export interface VariantBreakdownRow {
   readonly programKey: string;
   readonly programId: string;
   readonly quotedCount: number;
+}
+
+export interface LazyIdentitySelectorUnavailableStats {
+  readonly total: number;
+  readonly staticFold: number;
+  readonly missingBinding: number;
+}
+
+export interface ParsedLazyIdentityLog {
+  readonly v4PoolKeysResolved: number;
+  readonly unavailableBySelector: ReadonlyMap<string, LazyIdentitySelectorUnavailableStats>;
 }
 
 export interface SelectorFunnelRow {
@@ -224,6 +236,121 @@ export function countValidSelectorCallFrames(
   );
 }
 
+const CONTINUATION_STARTUP_PHASES = new Set([
+  "new-logical-round",
+  "native-binding-verified",
+  "restored",
+  "no-checkpoint-cold-start",
+  "disabled-cold-start",
+]);
+const SQL_STARTUP_MARKER = "[searcher/sql-startup-intake] ";
+const LIVE_CONTINUATION_MARKER = "[searcher/live-continuation] ";
+const LAZY_IDENTITY_MARKER = "[searcher/sql-source-lazy-identity] ";
+
+function parseMarkerJson(line: string, marker: string): Record<string, unknown> | null {
+  const idx = line.indexOf(marker);
+  if (idx < 0) return null;
+  try {
+    const parsed = JSON.parse(line.slice(idx + marker.length));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? parsed as Record<string, unknown>
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+export function resolveLiveLogPath(continuationDir: string | null, runDir?: string | null): string | null {
+  const candidates: string[] = [];
+  if (runDir) candidates.push(join(runDir, "live.log"));
+  if (continuationDir) {
+    candidates.push(join(dirname(continuationDir), "..", "live.log"));
+    candidates.push(join(dirname(continuationDir), "live.log"));
+  }
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+/** Parse `[searcher/sql-source-lazy-identity]` diagnostics from the latest run in `live.log`. */
+export function parseLazyIdentityLiveLog(liveLogPath: string): ParsedLazyIdentityLog {
+  let v4PoolKeysResolved = 0;
+  const unavailableBySelector = new Map<string, { total: number; staticFold: number; missingBinding: number }>();
+
+  const reset = () => {
+    v4PoolKeysResolved = 0;
+    unavailableBySelector.clear();
+  };
+
+  const feedLine = (line: string) => {
+    if (line.includes(SQL_STARTUP_MARKER)) {
+      reset();
+      return;
+    }
+    const cont = parseMarkerJson(line, LIVE_CONTINUATION_MARKER);
+    if (cont && typeof cont.phase === "string" && CONTINUATION_STARTUP_PHASES.has(cont.phase)) {
+      reset();
+      return;
+    }
+    const lazy = parseMarkerJson(line, LAZY_IDENTITY_MARKER);
+    if (!lazy) return;
+    if (typeof lazy.v4PoolKeysResolved === "number" && Number.isFinite(lazy.v4PoolKeysResolved) && lazy.v4PoolKeysResolved > 0) {
+      v4PoolKeysResolved += lazy.v4PoolKeysResolved;
+    }
+    const bySel = lazy.unavailableBySelector;
+    if (bySel && typeof bySel === "object" && !Array.isArray(bySel)) {
+      for (const [rawSel, rawStats] of Object.entries(bySel as Record<string, unknown>)) {
+        if (!rawStats || typeof rawStats !== "object" || Array.isArray(rawStats)) continue;
+        const s = rawStats as Record<string, unknown>;
+        const sel = rawSel.toLowerCase();
+        const total = typeof s.total === "number" && Number.isFinite(s.total) && s.total > 0 ? s.total : 0;
+        const staticFold = typeof s.staticFold === "number" && Number.isFinite(s.staticFold) && s.staticFold > 0 ? s.staticFold : 0;
+        const missingBinding = typeof s.missingBinding === "number" && Number.isFinite(s.missingBinding) && s.missingBinding > 0 ? s.missingBinding : 0;
+        if (total === 0 && staticFold === 0 && missingBinding === 0) continue;
+        const cur = unavailableBySelector.get(sel) ?? { total: 0, staticFold: 0, missingBinding: 0 };
+        cur.total += total;
+        cur.staticFold += staticFold;
+        cur.missingBinding += missingBinding;
+        unavailableBySelector.set(sel, cur);
+      }
+    }
+  };
+
+  const fd = openSync(liveLogPath, "r");
+  const buf = Buffer.allocUnsafe(1024 * 1024);
+  const decoder = new StringDecoder("utf8");
+  let carry = "";
+  try {
+    for (;;) {
+      const bytesRead = readSync(fd, buf, 0, buf.length, null);
+      if (bytesRead === 0) break;
+      const text = carry + decoder.write(buf.subarray(0, bytesRead));
+      const lines = text.split("\n");
+      carry = lines.pop() ?? "";
+      for (const line of lines) {
+        if (line) feedLine(line);
+      }
+    }
+    const tail = carry + decoder.end();
+    if (tail) feedLine(tail);
+  } finally {
+    closeSync(fd);
+  }
+  return { v4PoolKeysResolved, unavailableBySelector };
+}
+
+function normalizeUnavailableBySelector(
+  raw: ReadonlyMap<string, LazyIdentitySelectorUnavailableStats> | Readonly<Record<string, LazyIdentitySelectorUnavailableStats>>,
+): Map<string, LazyIdentitySelectorUnavailableStats> {
+  const out = new Map<string, LazyIdentitySelectorUnavailableStats>();
+  const entries = raw instanceof Map ? [...raw.entries()] : Object.entries(raw);
+  for (const [sel, stats] of entries) {
+    out.set(sel.toLowerCase(), stats);
+  }
+  return out;
+}
+
 /** Compute strict 2-segment monotonic funnel per selector. */
 export function buildSelectorFunnelReport(input: {
   readonly exportDir: string;
@@ -235,8 +362,32 @@ export function buildSelectorFunnelReport(input: {
   readonly programIdsBySelector?: ReadonlyMap<string, ReadonlyMap<string, string>>;
   readonly continuation?: DecodedContinuationState | null;
   readonly dummySource?: CanonicalSource;
+  readonly liveLogPath?: string | null;
+  readonly lazyIdentity?: ParsedLazyIdentityLog | null;
+  readonly lazyIdentityUnavailableBySelector?:
+    | ReadonlyMap<string, LazyIdentitySelectorUnavailableStats>
+    | Readonly<Record<string, LazyIdentitySelectorUnavailableStats>>;
+  readonly v4PoolKeysResolved?: number;
 }): SelectorFunnelReport {
   const cont = input.continuation ?? null;
+  let lazyIdentity: ParsedLazyIdentityLog | null = null;
+  if (input.lazyIdentity !== undefined) {
+    lazyIdentity = input.lazyIdentity;
+  } else if (input.lazyIdentityUnavailableBySelector !== undefined || input.v4PoolKeysResolved !== undefined) {
+    lazyIdentity = {
+      v4PoolKeysResolved: input.v4PoolKeysResolved ?? 0,
+      unavailableBySelector: input.lazyIdentityUnavailableBySelector
+        ? normalizeUnavailableBySelector(input.lazyIdentityUnavailableBySelector)
+        : new Map(),
+    };
+  } else {
+    const resolvedLogPath = input.liveLogPath === undefined
+      ? resolveLiveLogPath(input.continuationDir)
+      : input.liveLogPath;
+    if (resolvedLogPath && existsSync(resolvedLogPath)) {
+      lazyIdentity = parseLazyIdentityLiveLog(resolvedLogPath);
+    }
+  }
   const source: CanonicalSource = cont?.source ?? input.dummySource ?? {
     number: 26_000_000,
     hash: "0x" + "11".repeat(32),
@@ -295,7 +446,8 @@ export function buildSelectorFunnelReport(input: {
 
     const discoveredEdges = edges.length;
     let fundedEdges = 0;
-    let boundEdges = 0;
+    let rawDirectBoundEdges = 0;
+    let offlineBoundEdges = 0;
     let quotedEdges = 0;
     const statusBreakdown: Record<string, number> = {};
     const variantCounts = new Map<string, number>();
@@ -328,16 +480,30 @@ export function buildSelectorFunnelReport(input: {
 
       // Strictly preserve subset ordering: discovered >= funded >= bound >= quoted.
       const funded = isFunded || hasQuoted;
-      const bound = funded && (canBindDirect || hasQuoted);
-      const quoted = bound && hasQuoted;
+      const directBound = funded && canBindDirect;
+      const offlineBound = funded && (canBindDirect || hasQuoted);
+      const quoted = offlineBound && hasQuoted;
 
       if (funded) fundedEdges++;
-      if (bound) boundEdges++;
+      if (directBound) rawDirectBoundEdges++;
+      if (offlineBound) offlineBoundEdges++;
       if (quoted) {
         quotedEdges++;
         const vId = contRow?.variantId ?? originVariant ?? "unknown";
         variantCounts.set(vId, (variantCounts.get(vId) ?? 0) + 1);
       }
+    }
+
+    let boundEdges = offlineBoundEdges;
+    if (lazyIdentity) {
+      const lazyStats = lazyIdentity.unavailableBySelector.get(sel);
+      const resolvedFallback = sel === "0x48c89491" ? lazyIdentity.v4PoolKeysResolved : 0;
+      const staticFoldRejects = lazyStats?.staticFold ?? 0;
+      const preStaticBound = Math.min(
+        fundedEdges,
+        Math.max(offlineBoundEdges, rawDirectBoundEdges + resolvedFallback),
+      );
+      boundEdges = Math.max(quotedEdges, preStaticBound - staticFoldRejects);
     }
 
     assert(discoveredEdges >= fundedEdges && fundedEdges >= boundEdges && boundEdges >= quotedEdges,
@@ -521,6 +687,7 @@ function parseCliArgs(argv: readonly string[]) {
   let exportDir = "/var/lib/mev-jsonall-five-dry250-inputs/export-groupa-20261128-r2";
   let runDir: string | undefined;
   let continuationDir: string | undefined;
+  let liveLogPath: string | undefined;
   let realTxCorpus: string | undefined;
   let jsonOut: string | undefined;
   for (let i = 0; i < argv.length; i++) {
@@ -533,12 +700,20 @@ function parseCliArgs(argv: readonly string[]) {
     if (arg === "--export-dir") exportDir = next();
     else if (arg === "--run-dir") runDir = next();
     else if (arg === "--continuation-dir") continuationDir = next();
+    else if (arg === "--live-log") liveLogPath = next();
     else if (arg === "--real-tx-corpus") realTxCorpus = next();
     else if (arg === "--json-out") jsonOut = next();
     else throw new Error(`unknown option: ${arg}`);
   }
   const resolvedContinuationDir = continuationDir ?? (runDir ? join(runDir, "output/continuation") : null);
-  return { exportDir, continuationDir: resolvedContinuationDir, realTxCorpus, jsonOut };
+  return {
+    exportDir,
+    continuationDir: resolvedContinuationDir,
+    runDir: runDir ?? null,
+    liveLogPath: liveLogPath ?? null,
+    realTxCorpus,
+    jsonOut,
+  };
 }
 
 async function runCli(): Promise<void> {
@@ -557,7 +732,7 @@ async function runCli(): Promise<void> {
   const nativeRoot = new URL("./venues/selector-native/", import.meta.url);
   for (const entry of GENERATED_PRODUCTION_FAMILY_ENTRIES) {
     const def = entry.module.selectorFamilyModule.definition;
-    if (def.directState && (def.domain === "swap" || def.domain === "protocol") &&
+    if ((def.domain === "swap" || def.domain === "protocol") && def.directState &&
         findExecutionProgram !== undefined && entry.module.selectorFamilyModule.activation.enabled) {
       const sel = def.selector.toLowerCase();
       definitions.set(sel, def);
@@ -593,6 +768,7 @@ async function runCli(): Promise<void> {
   }
 
   const continuation = args.continuationDir ? loadContinuationStateOffline(args.continuationDir) : null;
+  const liveLogPath = args.liveLogPath ?? resolveLiveLogPath(args.continuationDir, args.runDir);
   const report = buildSelectorFunnelReport({
     exportDir: args.exportDir,
     continuationDir: args.continuationDir,
@@ -602,6 +778,7 @@ async function runCli(): Promise<void> {
     txCoverageBySelector: txCoverageBySelector.size > 0 ? txCoverageBySelector : undefined,
     programIdsBySelector,
     continuation,
+    liveLogPath,
   });
 
   if (args.jsonOut) {

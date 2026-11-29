@@ -7,6 +7,7 @@ import {
   reissueSelectorSourceIdentityAtSource,
   createSelectorIdentityRequestReader,
   type SelectorSourceIdentity,
+  type VerifiedV4PoolKeyTuple,
 } from './selector-source-identity.js';
 import { selectExecutionPrograms, findExecutionProgram } from './selector-program-role.js';
 import { hashCanonical } from './canonical-value.js';
@@ -42,8 +43,20 @@ export function createSelectorCurrentSourceRouteCache() {
     const defHash = memoCanonicalHash(definitionHashes, input.definition);
     const edgeHash = memoCanonicalHash(edgeHashes, input.edge);
     const identityCacheKey = `${defHash}:${edgeHash}:${input.catalog.catalogHash}`;
+    const tupleVal = input.directExecution ? input.verifiedPoolKeyTuple : undefined;
+    const tupleKey = tupleVal === undefined
+      ? ''
+      : (tupleVal && typeof tupleVal === 'object'
+          ? JSON.stringify([
+              tupleVal.currency0,
+              tupleVal.currency1,
+              `${typeof tupleVal.fee}:${String(tupleVal.fee)}`,
+              `${typeof tupleVal.tickSpacing}:${String(tupleVal.tickSpacing)}`,
+              tupleVal.hooks,
+            ])
+          : String(tupleVal));
     const key = `${identityCacheKey}:` +
-      `${input.executor.toLowerCase()}:${input.transactionOrigin.toLowerCase()}:${input.directExecution ? 'direct' : 'identity'}:${input.programKey ?? ''}:${input.liveOptimization ? 'opt' : 'std'}`;
+      `${input.executor.toLowerCase()}:${input.transactionOrigin.toLowerCase()}:${input.directExecution ? 'direct' : 'identity'}:${input.programKey ?? ''}:${input.liveOptimization ? 'opt' : 'std'}:${tupleKey}`;
     let result = owned.get(key);
     if (!result) {
       const canReuseIdentity = !input.directExecution && input.readIdentityRequests === undefined &&
@@ -70,6 +83,7 @@ export function createSelectorCurrentSourceRouteCache() {
 export async function issueSelectorCurrentSourceRoutes(input: Parameters<typeof issueSqlFamilyAlternatives>[0] & {
   readonly readIdentityRequests?: ReturnType<typeof createSelectorIdentityRequestReader>;
   readonly directExecution?: boolean;
+  readonly verifiedPoolKeyTuple?: VerifiedV4PoolKeyTuple;
   readonly cachedSourceIdentity?: SelectorSourceIdentity;
   readonly onVerifiedIdentity?: (identity: SelectorSourceIdentity) => void;
   readonly liveOptimization?: LiveCandidateExecutionOptimization;
@@ -87,6 +101,7 @@ export async function issueSelectorCurrentSourceRoutes(input: Parameters<typeof 
       edge: input.edge,
       source: input.source,
       ...(input.programKey === undefined ? {} : { programKey: input.programKey }),
+      ...(input.verifiedPoolKeyTuple === undefined ? {} : { verifiedPoolKeyTuple: input.verifiedPoolKeyTuple }),
     });
     issues.push(...identity.issues);
     if (identity.matches.length !== 1) {

@@ -67,6 +67,10 @@ export function encodeDeclarativeCall(
       return value.map(v => placeholder(type.arrayChildren!, v));
     }
     if (type.baseType === "tuple") return tupleValues(type, value).map((v, i) => placeholder(type.components![i]!, v));
+    if (type.type === "bool" && typeof value === "bigint") {
+      if (value !== 0n && value !== 1n) throw new Error("declared bool value out of range");
+      return value === 1n;
+    }
     return value;
   }
   const data = abi.encodeFunctionData(fn, args.map((v, i) => placeholder(fn.inputs[i]!, v)));

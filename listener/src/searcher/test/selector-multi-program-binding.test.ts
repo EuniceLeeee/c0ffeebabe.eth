@@ -131,7 +131,7 @@ test("all 51 active swap/protocol families use header-only execution.source.json
       multiProgramFamilies.push(`0x${tag}`);
     }
     if (tag === "a6417ed6") {
-      assert.equal(execPrograms.length, 5, "0xa6417ed6 should expose lending + FraxBP + 3Pool + NG 2base/3base MetaPool legs");
+      assert.equal(execPrograms.length, 7, "0xa6417ed6 should expose uint256/int128 lending + FraxBP + 3Pool + MetaRegistry legs");
     }
   }
 
@@ -220,7 +220,12 @@ test("0xa6417ed6 resolves lending vs 3Pool MetaPool vs FraxBP MetaPool via BotVM
                   }
                   if (sel === CURVE_UNDERLYING_ABI.getFunction("coins")!.selector) {
                     if (!cfg.metaCoin0) throw new Error("reverted: no coins()");
-                    return recordedOkAddress(cfg.metaCoin0).data;
+                    const idx = Number(CURVE_UNDERLYING_ABI.decodeFunctionData("coins", c.data)[0]);
+                    if (idx === 0) return recordedOkAddress(cfg.metaCoin0).data;
+                    if (idx === 1 && cfg.basePool === "0xbebc44782c7db0a1a60cb6fe97d0b483032ff1c7") {
+                      return recordedOkAddress("0x6c3f90f043a72fa612cbac8115ee7e52bde6e490").data;
+                    }
+                    throw new Error("reverted: coins out of range");
                   }
                   if (sel === CURVE_UNDERLYING_ABI.getFunction("base_pool")!.selector) {
                     if (!cfg.basePool) throw new Error("reverted: no base_pool()");
@@ -276,9 +281,9 @@ test("0xa6417ed6 resolves lending vs 3Pool MetaPool vs FraxBP MetaPool via BotVM
   assert.equal(lendingRes.first.status, "bound");
   assert.equal(lendingRes.first.adjudication, "unique");
   assert.equal(lendingRes.first.leg.programKey, lendingKey);
-  assert.equal(lendingRes.firstEvaluated, 5);
+  assert.equal(lendingRes.firstEvaluated, 7);
   assert.equal(lendingRes.second.status, "cache-hit");
-  assert.equal(lendingRes.totalEvaluated, 5);
+  assert.equal(lendingRes.totalEvaluated, 7);
 
   // 2. Curve 3Pool MetaPool (MIM -> USDT -> i=0, j=3) -> curve-metapool-underlying
   const threePoolRes = await runTrialForPool({
@@ -755,6 +760,7 @@ test("0x3df02124 (int128 + 3coin), 0x44ee1986 (MetaPool), 0x1a4d01d2 (int128 + 3
     const key2 = execs.find(e => Object.hasOwn(e.program.runtimeMath?.entries ?? {}, "pairIndices"))!.programKey;
     const key3 = execs.find(e => Object.hasOwn(e.program.runtimeMath?.entries ?? {}, "threeCoinIndices"))!.programKey;
     const keyInt = execs.find(e => Object.hasOwn(e.program.runtimeMath?.entries ?? {}, "int128CoinIndices"))!.programKey;
+    const keyInt3 = execs.find(e => Object.hasOwn(e.program.runtimeMath?.entries ?? {}, "int128ThreeCoinIndices"))!.programKey;
     const abi = new Interface([
       "function coins(uint256) view returns (address)",
       "function coins(int128) view returns (address)",
@@ -839,9 +845,13 @@ test("0x3df02124 (int128 + 3coin), 0x44ee1986 (MetaPool), 0x1a4d01d2 (int128 + 3
     assert.equal(res3.leg.programKey, key3);
     assert.notEqual(res3.leg.programKey, key2);
 
-    const resInt = await solve(address(0x902), c0, c2, "int128", [0n, 2n]);
+    const resInt = await solve(address(0x902), c0, c1, "int128", [0n, 1n]);
     assert.equal(resInt.status, "bound");
     assert.equal(resInt.leg.programKey, keyInt);
+
+    const resInt3 = await solve(address(0x902), c0, c2, "int128", [0n, 2n]);
+    assert.equal(resInt3.status, "bound");
+    assert.equal(resInt3.leg.programKey, keyInt3);
   }
 
   // 2. 0xb72df5de: 3-coin Curve NG add_liquidity
@@ -1014,7 +1024,7 @@ test("0x44ee1986 and 0xa6417ed6 Curve MetaRegistry 3coin & 4coin bind disjointly
   for (const selector of ["0x44ee1986", "0xa6417ed6"] as const) {
     const { definition } = await loadCompiledSelectorFamily(selector);
     const execs = selectExecutionPrograms(definition);
-    assert.equal(execs.length, 5);
+    assert.equal(execs.length, 7);
     const key3Coin = execs.find(e => Object.hasOwn(e.program.runtimeMath?.entries ?? {}, "mr3CoinIndices"))!.programKey;
     const key4Coin = execs.find(e => Object.hasOwn(e.program.runtimeMath?.entries ?? {}, "mr4CoinIndices"))!.programKey;
     const key3Pool = execs.find(e => Object.hasOwn(e.program.runtimeMath?.entries ?? {}, "threePoolMetaIndices"))!.programKey;
@@ -1078,7 +1088,12 @@ test("0x44ee1986 and 0xa6417ed6 Curve MetaRegistry 3coin & 4coin bind disjointly
                 }
                 if (target === cfg.pool) {
                   if (sel === mrAbi.getFunction("coins")!.selector.toLowerCase() && cfg.legacyCoin0) {
-                    return recordedOkAddress(cfg.legacyCoin0).data;
+                    const idx = Number(mrAbi.decodeFunctionData("coins", c.data)[0]);
+                    if (idx === 0) return recordedOkAddress(cfg.legacyCoin0).data;
+                    if (idx === 1 && cfg.legacyBasePool === THREEPOOL_BASE) {
+                      return recordedOkAddress("0x6c3f90f043a72fa612cbac8115ee7e52bde6e490").data;
+                    }
+                    throw new Error("reverted coins out of range");
                   }
                   if (sel === mrAbi.getFunction("base_pool")!.selector.toLowerCase() && cfg.legacyBasePool) {
                     return recordedOkAddress(cfg.legacyBasePool).data;

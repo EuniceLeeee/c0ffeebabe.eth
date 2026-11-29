@@ -35,6 +35,7 @@ const IMMUTABLE_POOL_SIGNATURES = new Set([
   "underlying_coins(int128)",
   "base_pool()",
   "to18ConversionFactor()",
+  "constantsView()",
 ]);
 
 const IMMUTABLE_METAREGISTRY_SIGNATURES = new Set([

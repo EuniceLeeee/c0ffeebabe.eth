@@ -1,0 +1,548 @@
+{
+  "format": "selector-program/v1",
+  "id": "curve-lending-int128-3coin",
+  "callerOnlyError": "4-arg curve exchange_underlying pays executor only",
+  "steps": [
+    {
+      "id": "coin0",
+      "static": true,
+      "call": {
+        "target": "$target",
+        "signature": "function underlying_coins(int128) view returns (address)",
+        "args": [
+          0
+        ],
+        "save": {
+          "coin0": 0
+        }
+      }
+    },
+    {
+      "id": "coin1",
+      "static": true,
+      "call": {
+        "target": "$target",
+        "signature": "function underlying_coins(int128) view returns (address)",
+        "args": [
+          1
+        ],
+        "save": {
+          "coin1": 0
+        }
+      }
+    },
+    {
+      "id": "coin2",
+      "static": true,
+      "call": {
+        "target": "$target",
+        "signature": "function underlying_coins(int128) view returns (address)",
+        "args": [
+          2
+        ],
+        "save": {
+          "coin2": 0
+        }
+      }
+    },
+    {
+      "id": "pack01",
+      "math": {
+        "model": "pack01",
+        "inputs": {
+          "coin0": {
+            "runtime": "coin0"
+          },
+          "coin1": {
+            "runtime": "coin1"
+          },
+          "tokenIn": {
+            "op": "uint",
+            "args": [
+              "$route.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "uint",
+            "args": [
+              "$route.tokenOut"
+            ]
+          }
+        },
+        "outputs": {
+          "accIn01": "accIn01",
+          "accOut01": "accOut01"
+        }
+      }
+    },
+    {
+      "id": "indices",
+      "math": {
+        "model": "lendingInt128ThreeCoinIndices",
+        "inputs": {
+          "coin2": {
+            "runtime": "coin2"
+          },
+          "accIn01": {
+            "runtime": "accIn01"
+          },
+          "accOut01": {
+            "runtime": "accOut01"
+          },
+          "tokenIn": {
+            "op": "uint",
+            "args": [
+              "$route.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "uint",
+            "args": [
+              "$route.tokenOut"
+            ]
+          }
+        },
+        "outputs": {
+          "indexIn": "indexIn",
+          "indexOut": "indexOut"
+        }
+      }
+    },
+    {
+      "id": "exchangeUnderlying",
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "requireBool": true,
+        "verifyAllowance": true
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function exchange_underlying(int128, int128, uint256, uint256)",
+        "args": [
+          {
+            "runtime": "indexIn"
+          },
+          {
+            "runtime": "indexOut"
+          },
+          {
+            "runtime": "amountIn"
+          },
+          "$minAmountOut"
+        ]
+      }
+    }
+  ],
+  "creditAccount": "$recipient",
+  "unchangedNative": true,
+  "runtimeMath": {
+    "version": 1,
+    "entries": {
+      "pack01": {
+        "model": "curve:lending-int128-pack01",
+        "version": 1
+      },
+      "lendingInt128ThreeCoinIndices": {
+        "model": "curve:lending-int128-3coin-indices",
+        "version": 1
+      }
+    },
+    "models": [
+      {
+        "id": "curve:lending-int128-pack01",
+        "version": 1,
+        "inputs": [
+          "coin0",
+          "coin1",
+          "tokenIn",
+          "tokenOut"
+        ],
+        "outputs": [
+          "accIn01",
+          "accOut01"
+        ],
+        "operations": [
+          {
+            "name": "in0",
+            "op": "eq",
+            "left": {
+              "input": "coin0"
+            },
+            "right": {
+              "input": "tokenIn"
+            }
+          },
+          {
+            "name": "in1",
+            "op": "eq",
+            "left": {
+              "input": "coin1"
+            },
+            "right": {
+              "input": "tokenIn"
+            }
+          },
+          {
+            "name": "hIn01",
+            "op": "add",
+            "left": {
+              "local": "in0"
+            },
+            "right": {
+              "local": "in1"
+            }
+          },
+          {
+            "name": "dIn01",
+            "op": "add",
+            "left": {
+              "local": "hIn01"
+            },
+            "right": {
+              "local": "hIn01"
+            }
+          },
+          {
+            "name": "qIn01",
+            "op": "add",
+            "left": {
+              "local": "dIn01"
+            },
+            "right": {
+              "local": "dIn01"
+            }
+          },
+          {
+            "name": "accIn01",
+            "op": "add",
+            "left": {
+              "local": "qIn01"
+            },
+            "right": {
+              "local": "in1"
+            }
+          },
+          {
+            "name": "out0",
+            "op": "eq",
+            "left": {
+              "input": "coin0"
+            },
+            "right": {
+              "input": "tokenOut"
+            }
+          },
+          {
+            "name": "out1",
+            "op": "eq",
+            "left": {
+              "input": "coin1"
+            },
+            "right": {
+              "input": "tokenOut"
+            }
+          },
+          {
+            "name": "hOut01",
+            "op": "add",
+            "left": {
+              "local": "out0"
+            },
+            "right": {
+              "local": "out1"
+            }
+          },
+          {
+            "name": "dOut01",
+            "op": "add",
+            "left": {
+              "local": "hOut01"
+            },
+            "right": {
+              "local": "hOut01"
+            }
+          },
+          {
+            "name": "qOut01",
+            "op": "add",
+            "left": {
+              "local": "dOut01"
+            },
+            "right": {
+              "local": "dOut01"
+            }
+          },
+          {
+            "name": "accOut01",
+            "op": "add",
+            "left": {
+              "local": "qOut01"
+            },
+            "right": {
+              "local": "out1"
+            }
+          }
+        ]
+      },
+      {
+        "id": "curve:lending-int128-3coin-indices",
+        "version": 1,
+        "inputs": [
+          "coin2",
+          "accIn01",
+          "accOut01",
+          "tokenIn",
+          "tokenOut"
+        ],
+        "outputs": [
+          "indexIn",
+          "indexOut"
+        ],
+        "operations": [
+          {
+            "name": "in2",
+            "op": "eq",
+            "left": {
+              "input": "coin2"
+            },
+            "right": {
+              "input": "tokenIn"
+            }
+          },
+          {
+            "name": "dIn2",
+            "op": "add",
+            "left": {
+              "local": "in2"
+            },
+            "right": {
+              "local": "in2"
+            }
+          },
+          {
+            "name": "qIn2",
+            "op": "add",
+            "left": {
+              "local": "dIn2"
+            },
+            "right": {
+              "local": "dIn2"
+            }
+          },
+          {
+            "name": "wIn2",
+            "op": "add",
+            "left": {
+              "local": "qIn2"
+            },
+            "right": {
+              "local": "dIn2"
+            }
+          },
+          {
+            "name": "totIn",
+            "op": "add",
+            "left": {
+              "input": "accIn01"
+            },
+            "right": {
+              "local": "wIn2"
+            }
+          },
+          {
+            "name": "out2",
+            "op": "eq",
+            "left": {
+              "input": "coin2"
+            },
+            "right": {
+              "input": "tokenOut"
+            }
+          },
+          {
+            "name": "dOut2",
+            "op": "add",
+            "left": {
+              "local": "out2"
+            },
+            "right": {
+              "local": "out2"
+            }
+          },
+          {
+            "name": "qOut2",
+            "op": "add",
+            "left": {
+              "local": "dOut2"
+            },
+            "right": {
+              "local": "dOut2"
+            }
+          },
+          {
+            "name": "wOut2",
+            "op": "add",
+            "left": {
+              "local": "qOut2"
+            },
+            "right": {
+              "local": "dOut2"
+            }
+          },
+          {
+            "name": "totOut",
+            "op": "add",
+            "left": {
+              "input": "accOut01"
+            },
+            "right": {
+              "local": "wOut2"
+            }
+          },
+          {
+            "name": "four",
+            "op": "add",
+            "left": {
+              "constant": "4"
+            },
+            "right": {
+              "constant": "0"
+            }
+          },
+          {
+            "name": "mIn",
+            "op": "div",
+            "left": {
+              "local": "totIn"
+            },
+            "right": {
+              "local": "four"
+            }
+          },
+          {
+            "name": "okIn",
+            "op": "eq",
+            "left": {
+              "local": "mIn"
+            },
+            "right": {
+              "constant": "1"
+            }
+          },
+          {
+            "name": "gIn",
+            "op": "sub",
+            "left": {
+              "local": "okIn"
+            },
+            "right": {
+              "constant": "1"
+            }
+          },
+          {
+            "name": "rawIn",
+            "op": "sub",
+            "left": {
+              "local": "totIn"
+            },
+            "right": {
+              "local": "four"
+            }
+          },
+          {
+            "name": "indexIn",
+            "op": "add",
+            "left": {
+              "local": "rawIn"
+            },
+            "right": {
+              "local": "gIn"
+            }
+          },
+          {
+            "name": "mOut",
+            "op": "div",
+            "left": {
+              "local": "totOut"
+            },
+            "right": {
+              "local": "four"
+            }
+          },
+          {
+            "name": "okOut",
+            "op": "eq",
+            "left": {
+              "local": "mOut"
+            },
+            "right": {
+              "constant": "1"
+            }
+          },
+          {
+            "name": "gOut",
+            "op": "sub",
+            "left": {
+              "local": "okOut"
+            },
+            "right": {
+              "constant": "1"
+            }
+          },
+          {
+            "name": "rawOut",
+            "op": "sub",
+            "left": {
+              "local": "totOut"
+            },
+            "right": {
+              "local": "four"
+            }
+          },
+          {
+            "name": "same",
+            "op": "eq",
+            "left": {
+              "local": "indexIn"
+            },
+            "right": {
+              "local": "rawOut"
+            }
+          },
+          {
+            "name": "gDiff",
+            "op": "sub",
+            "left": {
+              "constant": "0"
+            },
+            "right": {
+              "local": "same"
+            }
+          },
+          {
+            "name": "o1",
+            "op": "add",
+            "left": {
+              "local": "rawOut"
+            },
+            "right": {
+              "local": "gOut"
+            }
+          },
+          {
+            "name": "indexOut",
+            "op": "add",
+            "left": {
+              "local": "o1"
+            },
+            "right": {
+              "local": "gDiff"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

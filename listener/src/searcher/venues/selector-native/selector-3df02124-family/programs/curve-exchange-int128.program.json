@@ -134,33 +134,43 @@
             }
           },
           {
-            "name": "twoInIs0",
-            "op": "mul",
+            "name": "inMatched",
+            "op": "add",
             "left": {
-              "constant": "2"
+              "local": "inIs0"
             },
             "right": {
-              "local": "inIs0"
+              "local": "inIs1"
             }
           },
           {
-            "name": "inSub0",
-            "op": "sub",
+            "name": "okIn",
+            "op": "eq",
             "left": {
-              "constant": "2"
+              "local": "inMatched"
             },
             "right": {
-              "local": "twoInIs0"
+              "constant": "1"
+            }
+          },
+          {
+            "name": "guardIn",
+            "op": "sub",
+            "left": {
+              "local": "okIn"
+            },
+            "right": {
+              "constant": "1"
             }
           },
           {
             "name": "indexIn",
-            "op": "sub",
+            "op": "add",
             "left": {
-              "local": "inSub0"
+              "local": "inIs1"
             },
             "right": {
-              "local": "inIs1"
+              "local": "guardIn"
             }
           },
           {
@@ -184,33 +194,33 @@
             }
           },
           {
-            "name": "twoOutIs0",
-            "op": "mul",
+            "name": "outMatched",
+            "op": "add",
             "left": {
-              "constant": "2"
-            },
-            "right": {
               "local": "outIs0"
-            }
-          },
-          {
-            "name": "outSub0",
-            "op": "sub",
-            "left": {
-              "constant": "2"
-            },
-            "right": {
-              "local": "twoOutIs0"
-            }
-          },
-          {
-            "name": "rawOut",
-            "op": "sub",
-            "left": {
-              "local": "outSub0"
             },
             "right": {
               "local": "outIs1"
+            }
+          },
+          {
+            "name": "okOut",
+            "op": "eq",
+            "left": {
+              "local": "outMatched"
+            },
+            "right": {
+              "constant": "1"
+            }
+          },
+          {
+            "name": "guardOut",
+            "op": "sub",
+            "left": {
+              "local": "okOut"
+            },
+            "right": {
+              "constant": "1"
             }
           },
           {
@@ -220,7 +230,7 @@
               "local": "indexIn"
             },
             "right": {
-              "local": "rawOut"
+              "local": "outIs1"
             }
           },
           {
@@ -244,10 +254,20 @@
             }
           },
           {
+            "name": "outWithGuard",
+            "op": "add",
+            "left": {
+              "local": "outIs1"
+            },
+            "right": {
+              "local": "guardOut"
+            }
+          },
+          {
             "name": "indexOut",
             "op": "add",
             "left": {
-              "local": "rawOut"
+              "local": "outWithGuard"
             },
             "right": {
               "local": "guardDistinct"

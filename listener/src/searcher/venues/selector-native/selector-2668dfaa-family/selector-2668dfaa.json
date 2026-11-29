@@ -632,18 +632,20 @@
           "$route.tokenIn",
           "$route.tokenOut"
         ],
-        "preflight": [
-          {
-            "target": "$target",
-            "signature": "function constantsView() view returns ((uint256 dexId,address liquidity,address factory,(address shift,address admin,address colOperations,address debtOperations,address perfectOperationsAndSwapOut) implementations,address deployerContract,address token0,address token1,bytes32 supplyToken0Slot,bytes32 borrowToken0Slot,bytes32 supplyToken1Slot,bytes32 borrowToken1Slot,bytes32 exchangePriceToken0Slot,bytes32 exchangePriceToken1Slot,uint256 oracleMapping))",
-            "args": [],
-            "save": {
-              "constToken0": 9,
-              "constToken1": 10
-            }
-          }
-        ],
         "steps": [
+          {
+            "id": "constants",
+            "static": true,
+            "call": {
+              "target": "$target",
+              "signature": "function constantsView() view returns ((uint256 dexId,address liquidity,address factory,(address shift,address admin,address colOperations,address debtOperations,address perfectOperationsAndSwapOut) implementations,address deployerContract,address token0,address token1,bytes32 supplyToken0Slot,bytes32 borrowToken0Slot,bytes32 supplyToken1Slot,bytes32 borrowToken1Slot,bytes32 exchangePriceToken0Slot,bytes32 exchangePriceToken1Slot,uint256 oracleMapping))",
+              "args": [],
+              "save": {
+                "constToken0": 9,
+                "constToken1": 10
+              }
+            }
+          },
           {
             "id": "resolveDirection",
             "math": {

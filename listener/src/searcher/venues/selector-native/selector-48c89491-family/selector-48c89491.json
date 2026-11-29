@@ -546,7 +546,10 @@
       "resourceValues": {
         "inputs": [
           "sqlEdge"
-        ]
+        ],
+        "constants": {
+          "poolKeyFallbackTarget": "0xbd216513d74c8cf14cf4747e6aaa6420ff64ee9e"
+        }
       },
       "routes": {
         "target": "$descriptor.managerBinding.manager",
