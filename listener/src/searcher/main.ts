@@ -2035,7 +2035,9 @@ async function main(): Promise<void> {
     } catch { /* Diagnostic only. */ }
   };
   let pendingFreshStartupDirections: ReadonlySet<string> | undefined;
-  const flashEntryTokens = new Set(flashTokens.map(t => t.toLowerCase()));
+  const flashEntryTokens = flashTokens.length > 0
+    ? new Set([...flashTokens.map(t => t.toLowerCase()), ethers.ZeroAddress.toLowerCase()])
+    : new Set<string>();
   const priceRuntime = createBlockScanPriceRuntime({
     provider, rpcUrl: config.rpcUrl, ...executionIdentity, strictRuntimeRoot,
     entryTokens: flashEntryTokens,

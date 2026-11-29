@@ -4,7 +4,7 @@ import { ADDR } from "../shared/constants/addresses.js";
 import { effectiveEnumerationMids, effectiveRowAmountReference, effectiveInputPathHops,
   effectiveExecutionReceiptHash, type EffectiveExecutionVerification,
   type EffectiveMidSnapshot, type EffectiveMidRow, type EffectiveAmountReference } from "./blockscan-effective-mid.js";
-import { formalInputPathHops, hasPreparatoryFlashSeed } from "./effective-input-path-policy.js";
+import { formalInputPathHops, hasPreparatoryFlashSeed, normalizeEffectiveEntryTokens } from "./effective-input-path-policy.js";
 import type { BlockScanSimRejectCache } from "./blockscan-sim-reject-cache.js";
 import type { TokenEdge } from "./planner/token-graph.js";
 import type { StartupNodeSimulation } from "./blockscan-startup-node-simulation.js";
@@ -316,9 +316,8 @@ export function createBlockScanStartupExecutionPreflight(input: {
         work.control.signal?.throwIfAborted();
         if (Date.now() >= (work.control.deadlineAtMs ?? Infinity)) throw new StateCallAbortedError("startup execution preflight deadline", "deadline");
       };
-      const entrySet = work.effective.entryTokens?.length
-        ? new Set(work.effective.entryTokens.map(t => t.toLowerCase()))
-        : undefined;
+      const normalizedEntries = normalizeEffectiveEntryTokens(work.effective.entryTokens, ADDR.WETH);
+      const entrySet = normalizedEntries ? new Set(normalizedEntries) : undefined;
       const lineage = (row: EffectiveMidRow): readonly EffectiveMidRow[] | undefined => {
         const reference = effectiveRowAmountReference(row);
         if (!reference || reference.amountIn !== row.amountIn ||

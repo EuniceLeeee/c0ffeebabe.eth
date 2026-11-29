@@ -14,10 +14,10 @@ import type { TokenEdge } from "./planner/token-graph.js";
 import { observeAdapterRequests } from "./adapter-request-observation.js";
 import { startupFailedFundingEdge } from "./startup-prefix-failure.js";
 import type { EffectiveEthColumns } from "./blockscan-eth-view.js";
-import { DEFAULT_EFFECTIVE_INPUT_PATH_HOPS, effectiveInputPathHops, formalInputPathHops,
-  hasPreparatoryFlashSeed, resolveEffectiveInputPathHops } from "./effective-input-path-policy.js";
-export { effectiveInputPathHops, formalInputPathHops, hasPreparatoryFlashSeed,
-  resolveEffectiveInputPathHops } from "./effective-input-path-policy.js";
+import { DEFAULT_EFFECTIVE_INPUT_PATH_HOPS, NATIVE_ETH_ENTRY_TOKEN, effectiveInputPathHops, formalInputPathHops,
+  hasPreparatoryFlashSeed, normalizeEffectiveEntryTokens, resolveEffectiveInputPathHops } from "./effective-input-path-policy.js";
+export { NATIVE_ETH_ENTRY_TOKEN, effectiveInputPathHops, formalInputPathHops, hasPreparatoryFlashSeed,
+  normalizeEffectiveEntryTokens, resolveEffectiveInputPathHops } from "./effective-input-path-policy.js";
 
 export type EffectivePricingInput = Pick<BlockScanStateSnapshot,
   "sourceBlock" | "sourceBlockHash" | "generation" | "pricingStateKeyByEdgeKey"> & {
@@ -304,8 +304,9 @@ export function effectiveRowExecutionVerified(
        observed.hash.toLowerCase() !== source.hash.toLowerCase()) &&
       !authority?.verifiedExecutions.has(evidence.receiptHash)) return false;
   const weth = (authority?.weth ?? snapshot.weth ?? ADDR.WETH).toLowerCase();
+  const normalizedEntries = authority?.entrySet ? undefined : normalizeEffectiveEntryTokens(snapshot.entryTokens, weth);
   const entrySet = authority?.entrySet ?? snapshot.entrySet ??
-    (snapshot.entryTokens?.length ? new Set(snapshot.entryTokens.map(t => t.toLowerCase())) : undefined);
+    (normalizedEntries ? new Set(normalizedEntries) : undefined);
   if (formalInputPathHops(reference.path, weth, entrySet) > policy ||
       row.edgeId !== blockScanEdgeKey(edge) || row.instanceKey !== edgeInstanceKey(edge) ||
       row.tokenIn !== edge.tokenIn.toLowerCase() || row.tokenOut !== edge.tokenOut.toLowerCase() ||
@@ -439,8 +440,10 @@ export function restoreEffectiveMidReplayState(snapshot: EffectiveMidSnapshot,
   const anchored = state.source?.number === snapshot.source.number && state.source.hash.toLowerCase() === snapshot.source.hash.toLowerCase() &&
     state.source.generation === snapshot.source.generation;
   assert(state.source === undefined || anchored, "effective replay source anchor changed");
-  const mergedEntryTokens = [...new Set([...(snapshot.entryTokens ?? []), ...(state.entryTokens ?? [])]
-    .map(t => t.toLowerCase()).filter(t => t.length > 0 && t !== state.weth))].sort();
+  const mergedEntryTokens = normalizeEffectiveEntryTokens(
+    [...(snapshot.entryTokens ?? []), ...(state.entryTokens ?? [])],
+    state.weth,
+  ) ?? [];
   const entrySet = mergedEntryTokens.length > 0 ? new Set(mergedEntryTokens) : undefined;
   const verifiedExecutions = new Set<string>();
   const verifyOriginalExecution = (row: EffectiveMidRow, edge: TokenEdge, reference: EffectiveAmountReference) => {
@@ -580,11 +583,11 @@ export function reconcileEffectiveMidSnapshotToReady(input: {
   restoredReplayPoolOrigins.delete(input.priorSnapshot);
   const nextIndex = graphEdgeIndex(input.nextEdges);
   const maxInputPathHops = effectiveInputPathHops(input.priorSnapshot.maxInputPathHops);
-  const entryList = [...new Set([
+  const entryList = normalizeEffectiveEntryTokens([
     ...(input.entryTokens ? [...input.entryTokens] : []),
     ...(input.priorSnapshot.entryTokens ?? []),
     ...(input.priorLineage.entryTokens ?? []),
-  ].map(t => t.toLowerCase()).filter(t => t.length > 0 && t !== priorState.weth))].sort();
+  ], priorState.weth) ?? [];
   const entrySet = entryList.length > 0 ? new Set(entryList) : undefined;
   const stepRemainsBound = (step: EffectiveMidRow): boolean => {
     const bound = nextIndex.get(step.edgeId);
@@ -988,11 +991,10 @@ export async function buildEffectiveMids(input: {
   const referenceWethInput = gasCostWei === null ? defaultInput :
     gasReferenceInput(gasCostWei, { num: 1n, den: 1n }, input.enumerationSpreadBps)!;
   const weth = input.weth.toLowerCase();
-  const entryList = input.entryTokens
-    ? [...new Set([...input.entryTokens].map(t => t.toLowerCase()).filter(t => t.length > 0 && t !== weth))].sort()
-    : input.previous?.entryTokens
-      ? [...new Set(input.previous.entryTokens.map(t => t.toLowerCase()).filter(t => t.length > 0 && t !== weth))].sort()
-      : undefined;
+  const entryList = normalizeEffectiveEntryTokens(
+    input.entryTokens ?? input.previous?.entryTokens,
+    weth,
+  );
   const entrySet = entryList && entryList.length > 0 ? new Set(entryList) : undefined;
   const verifyContext = {
     source,

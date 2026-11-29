@@ -711,7 +711,7 @@ export class LivePricingContinuationWriter {
       const startup = this.input.startup.takeContinuationDelta();
       const simRejects = this.input.simRejects.takeContinuationDelta();
       const disabled = this.input.coordinator.takeContinuationDisabled();
-      const reopenedDisabled = this.input.coordinator.takeContinuationReopenedDisabled();
+      const reopenedDisabled = this.input.coordinator.takeContinuationReopenedDisabled?.() ?? [];
       let write: () => Promise<unknown>, kind: string;
       if (!this.previous) {
         const baseline: LivePricingContinuation = { version: 1, identity: this.input.store.identity,

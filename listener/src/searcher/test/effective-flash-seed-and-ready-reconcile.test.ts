@@ -4,11 +4,12 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { hexlify, keccak256, toBeHex } from "ethers";
+import { hexlify, keccak256, toBeHex, ZeroAddress } from "ethers";
 import { RuntimeAmountProgram } from "../../adapters/runtime-amount-program.js";
 import { ADDR } from "../../shared/constants/addresses.js";
 import { BlockScanAmountReference } from "../blockscan-amount-reference.js";
 import {
+  NATIVE_ETH_ENTRY_TOKEN,
   bindVerifiedSqlNativePoolRestore,
   buildEffectiveMids,
   effectiveAmountReferences,
@@ -640,4 +641,139 @@ test("Module 2: reviewedNativeSqlResume accepts Ready-only topology + fingerprin
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("Native ETH (0x0000...0000) acts as zero-slippage Step-0 entry alongside WETH/entryTokens so ETH->Token beats Hop-1 dust pools", async () => {
+  const ETH0 = ZeroAddress.toLowerCase();
+  assert.equal(ETH0, NATIVE_ETH_ENTRY_TOKEN);
+  const tokenV4 = token(44);
+  const tokenB = token(45);
+  const tokenC = token(46);
+  const tokenD = token(47);
+  const tokenE = token(48);
+
+  const edges = Object.freeze([
+    // Step 0: WETH -> ETH (1:1 unwrap + runner-up V4 WETH->ETH) and WETH -> USDC
+    makeEdge("weth-eth-unwrap", WETH, ETH0, "pool:weth-contract"),
+    makeEdge("eth-weth-wrap", ETH0, WETH, "pool:weth-contract"),
+    makeEdge("weth-eth-v4", WETH, ETH0, "pool:v4-weth-eth"),
+    makeEdge("weth-usdc-main", WETH, USDC, "pool:weth-usdc"),
+    // Formal Hop 1: deep native ETH -> tokenV4 (1,988,350 tokens) vs dust USDC -> tokenV4 (3,132 tokens)
+    makeEdge("eth-v4-deep", ETH0, tokenV4, "pool:v4-0x37681610"),
+    makeEdge("v4-eth-reverse", tokenV4, ETH0, "pool:v4-0x37681610"),
+    makeEdge("usdc-v4-dust", USDC, tokenV4, "pool:v4-eb2d56da"),
+    // Downstream shallow pool tokenV4 -> USDC capped at 100_000 raw ($0.10 USDC)
+    makeEdge("v4-usdc-shallow", tokenV4, USDC, "pool:v4-0x25b812bc"),
+    // Full 4 formal hops downstream of ETH: ETH -> tokenV4 -> B -> C -> D -> E (6 physical legs)
+    makeEdge("v4-b", tokenV4, tokenB, "pool:v4-b"),
+    makeEdge("b-c", tokenB, tokenC, "pool:b-c"),
+    makeEdge("c-d", tokenC, tokenD, "pool:c-d"),
+    makeEdge("d-e", tokenD, tokenE, "pool:d-e"),
+  ]);
+
+  // Pass only ERC20 flash-loan tokens (USDC, USDT) — ETH0 must be automatically included!
+  const entryTokens = new Set([USDC, USDT]);
+  const rates: Record<string, (amountIn: bigint) => bigint> = {
+    "weth-eth-unwrap": amt => amt,                      // 1:1 exact 0.02 ETH
+    "weth-eth-v4": amt => (amt * 9995n) / 10000n,       // runner-up 0.01999 ETH
+    "eth-weth-wrap": amt => amt,
+    "weth-usdc-main": () => 33_353_756n,                // $33.35 USDC
+    "eth-v4-deep": () => 1_988_350_000_000n,            // 1.988M units (635x larger!)
+    "v4-eth-reverse": amt => amt / 100_000n,
+    "usdc-v4-dust": () => 3_132_000_000n,               // 3.132K units (dust pool!)
+    // Shallow pool capped at ~100,000 raw ($0.10 USDC):
+    // - at dust input 3.132B -> returns 56,811 (marginal rate ~1.81e-5 -> phantom profit!)
+    // - at real input 1.988T -> returns 99,900 (rate ~5.02e-8 -> true -99.7% loss, 0 false positives!)
+    "v4-usdc-shallow": amt => (100_000n * amt) / (amt + 2_380_000_000n),
+    "v4-b": amt => amt * 2n,
+    "b-c": amt => amt * 3n,
+    "c-d": amt => amt * 4n,
+    "d-e": amt => amt * 5n,
+  };
+
+  const src = sourceAt(800);
+  const h = createSimHarness(edges, rates);
+  const snapshot = await buildEffectiveMids({
+    pricing: pricingFor(edges, src),
+    weth: WETH,
+    entryTokens,
+    fixedWethInput: 20_000_000_000_000_000n,
+    maxInputPathHops: 4,
+    gasCostWei: null,
+    enumerationSpreadBps: 10,
+    control: { signal: new AbortController().signal, deadlineAtMs: Date.now() + 30_000 },
+    concurrency: 4,
+    prepareQuote: h.prepareQuote,
+    quote: async req => {
+      const res = await h.preflight.quoteEffective({
+        ...req,
+        entryTokens,
+        edges,
+        control: { signal: new AbortController().signal, deadlineAtMs: Date.now() + 30_000 },
+        prepareQuote: h.prepareQuote,
+        sessionFor: h.sessionFor,
+      });
+      assert(res, `expected simulation quote for ${req.edge.canonicalEdgeId}`);
+      return res;
+    },
+  });
+
+  assert.equal(snapshot.complete, true);
+  assert.equal(h.calls.length, edges.length, "0 extra RPC simulations");
+  assert(snapshot.entryTokens?.includes(ETH0), "snapshot.entryTokens automatically includes native ETH");
+
+  const refs = effectiveAmountReferences(snapshot)!;
+  // ETH0 seeded at Step 0 (formalInputPathHops = 0) via 1:1 WETH unwrap
+  assert.equal(refs.get(ETH0)?.amountIn, 20_000_000_000_000_000n);
+  assert.deepEqual(refs.get(ETH0)?.path.map(r => r.edgeId), ["weth-eth-unwrap"]);
+  assert.equal(formalInputPathHops(refs.get(ETH0)!.path, WETH, entryTokens), 0);
+
+  // Reverse `eth-weth-wrap` on `pool:weth-contract` used same-wave runner-up `weth-eth-v4`!
+  const ethWrapRow = snapshot.rows.get("eth-weth-wrap")!;
+  assert.equal(ethWrapRow.status, "quoted");
+  assert.equal(ethWrapRow.amountIn, 19_990_000_000_000_000n);
+
+  // Hop 1 competition: `eth-v4-deep` (1.988T) crushed `usdc-v4-dust` (3.132B)!
+  assert.equal(refs.get(tokenV4)?.amountIn, 1_988_350_000_000n);
+  assert.deepEqual(refs.get(tokenV4)?.path.map(r => r.edgeId), ["weth-eth-unwrap", "eth-v4-deep"]);
+  assert.equal(hasPreparatoryFlashSeed(refs.get(tokenV4)!.path, WETH, entryTokens), true);
+  assert.equal(formalInputPathHops(refs.get(tokenV4)!.path, WETH, entryTokens), 1);
+
+  // Reverse `v4-eth-reverse` on `pool:v4-0x37681610` fell back to `usdc-v4-dust` in same wave!
+  assert.equal(snapshot.rows.get("v4-eth-reverse")?.amountIn, 3_132_000_000n);
+
+  // Shallow `v4-usdc-shallow` was quoted at realistic 1.988T notional -> cycle product << 1 (no phantom arb!)
+  const shallowRow = snapshot.rows.get("v4-usdc-shallow")!;
+  assert.equal(shallowRow.amountIn, 1_988_350_000_000n);
+  assert(shallowRow.amountOut! < 100_000n);
+  const cycleProduct =
+    snapshot.rows.get("weth-eth-unwrap")!.effectiveMid! *
+    snapshot.rows.get("eth-v4-deep")!.effectiveMid! *
+    shallowRow.effectiveMid! *
+    (20_000_000_000_000_000 / 33_353_756);
+  assert(cycleProduct < 0.01, `expected deep loss (< 0.01) instead of phantom > 1 arb, got ${cycleProduct}`);
+
+  // Full 4 formal hops downstream of ETH (`d-e` has 5 prefix legs) verified & preflight-reused with 0 extra sims
+  const deRow = snapshot.rows.get("d-e")!;
+  assert.equal(deRow.status, "quoted");
+  assert.equal(effectiveRowAmountReference(deRow)?.path.length, 5);
+  assert.equal(formalInputPathHops(effectiveRowAmountReference(deRow)!.path, WETH, entryTokens), 4);
+  assert.equal(effectiveRowExecutionVerified(snapshot, deRow, edges.at(-1)!), true);
+
+  await h.preflight.run({
+    effective: snapshot,
+    edges,
+    control: { signal: new AbortController().signal, deadlineAtMs: Date.now() + 30_000 },
+    prepareQuote: h.prepareQuote,
+    sessionFor: h.sessionFor,
+  });
+  assert.equal(h.calls.length, edges.length);
+
+  // Replay restore also accepts pre-change snapshots whose `entryTokens` omitted ETH0
+  const legacyExport = structuredClone({
+    snapshot: { ...snapshot, entryTokens: [USDC, USDT], rows: new Map(snapshot.rows) },
+    lineage: { ...exportEffectiveMidReplayState(snapshot), entryTokens: [USDC, USDT] },
+  });
+  restoreEffectiveMidReplayState(legacyExport.snapshot, legacyExport.lineage, edges, WETH);
+  assert.equal(effectiveRowExecutionVerified(legacyExport.snapshot, legacyExport.snapshot.rows.get("d-e")!, edges.at(-1)!), true);
 });

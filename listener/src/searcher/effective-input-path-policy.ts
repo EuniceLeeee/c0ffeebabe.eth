@@ -16,9 +16,29 @@ export function resolveEffectiveInputPathHops(env: NodeJS.ProcessEnv = process.e
   return effectiveInputPathHops(value === undefined ? undefined : Number(value));
 }
 
-/** True when `path[0]` is a preparatory Step-0 conversion `WETH -> F` (`F ∈ entryTokens`, `F != WETH`).
+/** Native ETH (`address(0)`) is a 1:1 zero-slippage wrap/unwrap equivalent of `WETH`.
+ * Whenever preparatory flash-entry seeding is enabled (`entryTokens` is non-empty),
+ * `WETH -> ETH` acts as a Step-0 preparatory seed (`formalInputPathHops = 0`) so
+ * `ETH -> Token` competes at `formalInputPathHops = 1` alongside `WETH -> Token` and `F -> Token`. */
+export const NATIVE_ETH_ENTRY_TOKEN = "0x0000000000000000000000000000000000000000";
+
+export function normalizeEffectiveEntryTokens(
+  entryTokens: Iterable<string> | undefined,
+  weth: string,
+): string[] | undefined {
+  if (!entryTokens) return undefined;
+  const w = weth.toLowerCase();
+  const base = [...new Set([...entryTokens].map(t => t.toLowerCase()).filter(t => t.length > 0 && t !== w))];
+  if (base.length === 0) return undefined;
+  if (w !== NATIVE_ETH_ENTRY_TOKEN && !base.includes(NATIVE_ETH_ENTRY_TOKEN)) {
+    base.push(NATIVE_ETH_ENTRY_TOKEN);
+  }
+  return base.sort();
+}
+
+/** True when `path[0]` is a preparatory Step-0 conversion `WETH -> F` (`F ∈ entryTokens ∪ {ETH}`, `F != WETH`).
  * That preparatory seed converts the WETH reference notional into a flash-loanable entry token
- * and does not consume one of the formal input-path hops. */
+ * (or 1:1 unwrapped native ETH) and does not consume one of the formal input-path hops. */
 export function hasPreparatoryFlashSeed(
   path: readonly { readonly tokenIn: string; readonly tokenOut: string }[],
   weth: string,
@@ -28,7 +48,8 @@ export function hasPreparatoryFlashSeed(
   const first = path[0]!;
   const w = weth.toLowerCase();
   const out = first.tokenOut.toLowerCase();
-  return first.tokenIn.toLowerCase() === w && out !== w && entryTokens.has(out);
+  return first.tokenIn.toLowerCase() === w && out !== w &&
+    (out === NATIVE_ETH_ENTRY_TOKEN || entryTokens.has(out));
 }
 
 export function formalInputPathHops(
