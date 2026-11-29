@@ -1,6 +1,6 @@
 import type { AdapterRuntimeSnapshot } from "../adapter-runtime-coordinator.js";
 import { createIncrementalBlockScanEthViewBuilder, effectiveEthPricing } from "../blockscan-eth-view.js";
-import { effectiveAmountReferences, effectiveEnumerationMids, effectiveHistoricalRankingHint, type EffectiveMidSnapshot } from "../blockscan-effective-mid.js";
+import { effectiveAmountReferences, effectiveEnumerationMids, effectiveHistoricalRankingHint, isPartialFillQuote, type EffectiveMidSnapshot } from "../blockscan-effective-mid.js";
 import type { BlockScanStateSnapshot } from "../blockscan-state-coordinator.js";
 import type { TokenEdge } from "../planner/token-graph.js";
 import {
@@ -102,6 +102,7 @@ export function createBlockScanHistoricalScreen(effective:EffectiveMidSnapshot|u
   edges:readonly TokenEdge[],current:ReadonlyMap<string,ResolvedBlockScanQuote>){
   let mids:Map<string,ResolvedBlockScanQuote>|undefined;
   const hinted=new Set<string>();
+  const partialFilled=new Set<string>();
   const startAmounts=new Map<string,bigint>();
   const references=effective&&effectiveAmountReferences(effective);
   if(effective?.complete) {
@@ -133,6 +134,7 @@ export function createBlockScanHistoricalScreen(effective:EffectiveMidSnapshot|u
       const { edge, id, tokenIn, startupSim } = meta[i]!;
       if(!startupSim || current.has(id))continue;
       const hint=effectiveHistoricalRankingHint(effective,edge);if(!hint)continue;
+      if(isPartialFillQuote(hint.amountIn,hint.amountSpent))partialFilled.add(id);
       let quote:ResolvedBlockScanQuote|undefined;
       if(Object.isFrozen(hint)&&Object.isFrozen(edge)){
         let byEdge=screenQuoteCache.get(hint);
@@ -155,7 +157,7 @@ export function createBlockScanHistoricalScreen(effective:EffectiveMidSnapshot|u
       if (refStart !== null) startAmounts.set(id, refStart);
     }
   }
-  return mids?{mids,hinted,startAmounts}:undefined;
+  return mids?{mids,hinted,partialFilled,startAmounts}:undefined;
 }
 
 /**
@@ -191,28 +193,37 @@ export function detectProductionBlockScanOpportunities(
     }
   }
   let dustExcludedIds: Set<string> | undefined;
-  const refWeth = input.excludeDepletedDustQuotes
-    ? input.runtime.pricing.effectiveMids?.referenceWethInput
+  const effectiveMids = input.excludeDepletedDustQuotes
+    ? input.runtime.pricing.effectiveMids
     : undefined;
+  const refWeth = effectiveMids?.referenceWethInput;
   if (refWeth !== undefined && refWeth > 0n) {
+    const minInEthWei = refWeth / 2n;
     const minOutEthWei = refWeth / 1000n;
-    if (minOutEthWei > 0n) {
-      const marks = eth.view.referenceEthPerRaw;
-      for (let i = 0; i < edges.length; i++) {
-        const edge = edges[i]!;
-        const id = blockScanEdgeKey(edge);
-        const quote = eth.mids.get(id);
-        if (!quote) continue;
-        const markOut = marks.get(edge.tokenOut.toLowerCase());
-        if (
-          quote.quoteAmountOut <= 0n ||
-          (markOut !== undefined &&
-            markOut.num > 0n &&
-            markOut.den > 0n &&
-            quote.quoteAmountOut * markOut.num < minOutEthWei * markOut.den)
-        ) {
-          (dustExcludedIds ??= new Set()).add(id);
-        }
+    const marks = eth.view.referenceEthPerRaw;
+    const rows = effectiveMids?.rows;
+    for (let i = 0; i < edges.length; i++) {
+      const edge = edges[i]!;
+      const id = blockScanEdgeKey(edge);
+      const quote = eth.mids.get(id);
+      if (!quote) continue;
+      const partialFill = screen?.partialFilled.has(id) === true ||
+        isPartialFillQuote(quote.quoteAmountIn, rows?.get(id)?.amountSpent);
+      const markIn = marks.get(edge.tokenIn.toLowerCase());
+      const shrunkInput = minInEthWei > 0n &&
+        markIn !== undefined &&
+        markIn.num > 0n &&
+        markIn.den > 0n &&
+        quote.quoteAmountIn * markIn.num < minInEthWei * markIn.den;
+      const markOut = marks.get(edge.tokenOut.toLowerCase());
+      const dustOutput = quote.quoteAmountOut <= 0n ||
+        (minOutEthWei > 0n &&
+          markOut !== undefined &&
+          markOut.num > 0n &&
+          markOut.den > 0n &&
+          quote.quoteAmountOut * markOut.num < minOutEthWei * markOut.den);
+      if (partialFill || shrunkInput || dustOutput) {
+        (dustExcludedIds ??= new Set()).add(id);
       }
     }
   }

@@ -129,7 +129,14 @@ const rowAmountReferences = new WeakMap<EffectiveMidRow, EffectiveAmountReferenc
 export interface EffectiveHistoricalRankingHint {
   readonly kind:"historical-ranking-only"; readonly edgeId:string; readonly instanceKey:string;
   readonly tokenIn:string; readonly tokenOut:string; readonly amountIn:bigint; readonly amountOut:bigint;
+  readonly amountSpent?:bigint;
   readonly effectiveMid:number; readonly quotedAt:CanonicalSource; readonly receiptHash:string; readonly variantId:string;
+}
+
+/** Rejects partial fills (< 99% of budget spent) while tolerating 1-wei rounding. */
+export function isPartialFillQuote(amountIn: bigint | null | undefined, amountSpent: bigint | undefined): boolean {
+  return amountSpent !== undefined && amountIn !== null && amountIn !== undefined && amountIn > 0n &&
+    amountSpent + 1n < amountIn && amountSpent * 100n < amountIn * 99n;
 }
 type RankingCause="prefixOnly"|"executionSubscriptionOnly"|"both"|"poolUnchanged";
 interface RankingEntry { readonly hint:EffectiveHistoricalRankingHint; readonly prefix:readonly string[]; readonly edge:TokenEdge; readonly cause:RankingCause }
@@ -1085,7 +1092,9 @@ export async function buildEffectiveMids(input: {
           else if(verified)rankingCandidates.set(index,{edge,cause:"poolUnchanged",
             prefix:Object.freeze(rowAmountReferences.get(sourceRow!)!.path.map(s=>s.edgeId)),hint:Object.freeze({
               kind:"historical-ranking-only",edgeId,instanceKey:sourceRow!.instanceKey,tokenIn:sourceRow!.tokenIn,tokenOut:sourceRow!.tokenOut,
-              amountIn:sourceRow!.amountIn!,amountOut:sourceRow!.amountOut!,effectiveMid:sourceRow!.effectiveMid!,quotedAt:sourceRow!.quotedAt!,
+              amountIn:sourceRow!.amountIn!,amountOut:sourceRow!.amountOut!,
+              ...(sourceRow!.amountSpent===undefined?{}:{amountSpent:sourceRow!.amountSpent}),
+              effectiveMid:sourceRow!.effectiveMid!,quotedAt:sourceRow!.quotedAt!,
               receiptHash:proof!.receiptHash,variantId:proof!.variantId!})});
           if (!reuseEmptyTombstone(index, prior, item, "missing-valuation")) {
             unavailable(index,"missing-valuation");
@@ -1122,7 +1131,9 @@ export async function buildEffectiveMids(input: {
             if(!dirtyPrefix&&!dirtyExecutionSubscription)continue;
             const hint:EffectiveHistoricalRankingHint=Object.freeze({kind:"historical-ranking-only",edgeId,
               instanceKey:prior.instanceKey,tokenIn:prior.tokenIn,tokenOut:prior.tokenOut,
-              amountIn:prior.amountIn,amountOut:prior.amountOut,effectiveMid:prior.effectiveMid,
+              amountIn:prior.amountIn,amountOut:prior.amountOut,
+              ...(prior.amountSpent===undefined?{}:{amountSpent:prior.amountSpent}),
+              effectiveMid:prior.effectiveMid,
               quotedAt:Object.freeze({...prior.quotedAt}),receiptHash:prior.executionVerification.receiptHash,
               variantId:prior.executionVerification.variantId});
             rankingCandidates.set(index,{edge,hint,prefix:Object.freeze(prefix.map(s=>s.edgeId)),
@@ -1192,7 +1203,8 @@ export async function buildEffectiveMids(input: {
     }
   };
   const offerOutput = (row: EffectiveMidRow, reference: EffectiveAmountReference) => {
-    if (row.status !== "quoted" || edges.get(row.edgeId)!.leavesStandingPosition ||
+    if (row.status !== "quoted" || isPartialFillQuote(row.amountIn, row.amountSpent) ||
+        edges.get(row.edgeId)!.leavesStandingPosition ||
         reference.path.length >= maxInputPathHops || row.tokenOut === weth ||
         row.tokenOut === row.tokenIn || reference.path.some(step => step.tokenIn === row.tokenOut)) return;
     offer(row.tokenOut, Object.freeze({ amountIn: row.amountOut!,

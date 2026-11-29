@@ -169,6 +169,38 @@ console.log("[blockscan-production-boundary] optional timing preserves selection
     "excludeDepletedDustQuotes drops < 0.1% P dust edges while retaining liquid routes");
   assert.equal(dustRuntime.pricing.effectiveMids!.rows.get(dustEdgeKey)?.amountOut, 2n,
     "dust exclusion must not mutate published effectiveMids");
+  const makeCustomRuntime = (rowOverride: { amountIn: bigint; amountOut: bigint; amountSpent?: bigint }) => {
+    const rowsCopy = new Map(dustRuntimeBase.pricing.effectiveMids!.rows);
+    rowsCopy.set(dustEdgeKey, {
+      edgeId: dustEdgeKey, instanceKey: edgeInstanceKey(dustRuntimeBase.graph.edges.at(-1)!),
+      tokenIn: token, tokenOut: ADDR.WETH.toLowerCase(),
+      amountIn: rowOverride.amountIn, amountOut: rowOverride.amountOut,
+      ...(rowOverride.amountSpent === undefined ? {} : { amountSpent: rowOverride.amountSpent }),
+      effectiveMid: Number(rowOverride.amountOut) / Number(rowOverride.amountIn), status: "quoted",
+    });
+    return {
+      ...dustRuntime,
+      pricing: { ...dustRuntime.pricing, effectiveMids: { ...dustRuntime.pricing.effectiveMids!, rows: rowsCopy } },
+    };
+  };
+  // Shrunk amountIn (< 50% P, e.g. 10% P) with non-dust amountOut (20% P) must be abandoned
+  const shrunkInRuntime = makeCustomRuntime({ amountIn: unit / 10n, amountOut: unit / 5n, amountSpent: unit / 10n });
+  assert(detectProductionBlockScanOpportunities({
+    runtime: shrunkInRuntime, swapTouched: null, cfg, excludeDepletedDustQuotes: true,
+  }).opportunities.every(o => o.seedEdges.every(e => e.target.toLowerCase() !== dustPool)),
+    "shrunk amountIn (< 50% P) must be abandoned");
+  // Partial fill (amountSpent = 50% < 99% of amountIn) must be abandoned
+  const partialFillRuntime = makeCustomRuntime({ amountIn: unit, amountOut: 2n * unit, amountSpent: unit / 2n });
+  assert(detectProductionBlockScanOpportunities({
+    runtime: partialFillRuntime, swapTouched: null, cfg, excludeDepletedDustQuotes: true,
+  }).opportunities.every(o => o.seedEdges.every(e => e.target.toLowerCase() !== dustPool)),
+    "partial fill (< 99% spent) must be abandoned");
+  // 1-wei rounding (amountSpent = unit - 1n) at full P must remain eligible
+  const rounding1WeiRuntime = makeCustomRuntime({ amountIn: unit, amountOut: 2n * unit, amountSpent: unit - 1n });
+  assert(detectProductionBlockScanOpportunities({
+    runtime: rounding1WeiRuntime, swapTouched: null, cfg, excludeDepletedDustQuotes: true,
+  }).opportunities.some(o => o.seedEdges.some(e => e.target.toLowerCase() === dustPool)),
+    "1-wei rounding at full P must remain eligible");
 }
 console.log("[blockscan-production-boundary] pool filter preserves full effective publication: PASS");
 
