@@ -323,6 +323,23 @@ test("writePrettyJsonArray + streamJsonArray match JSON.stringify(items, null, 2
     const augmented = augmentSqlWithHookDataState(sampleSql, ["0x48c89491"]);
     assert(augmented.includes("END AS hookDataState,"));
     assert(augmented.includes("\nWHERE selector IN ('0x48c89491')\nGROUP BY "));
+    assert(augmented.includes("globalThis.__mevTraceFlows"));
+    assert(augmented.includes("EXISTS (SELECT 1 FROM UNNEST(t.traces) AS _sf"));
+
+    const vm = await import("node:vm");
+    const origBody = /LANGUAGE js AS r'''\n([\s\S]*?)\n''';/.exec(sampleSql)![1]!;
+    const hoistBody = /LANGUAGE js AS r'''\n([\s\S]*?)\n''';/.exec(augmented)![1]!;
+    const ctxOrig = vm.createContext({});
+    const ctxHoist = vm.createContext({});
+    const fnOrig = vm.runInContext(`(function(frames, logs) {\n${origBody}\n})`, ctxOrig);
+    const fnHoist = vm.runInContext(`(function(frames, logs) {\n${hoistBody}\n})`, ctxHoist);
+    const sampleFrames = [{ path: "", ok: true, kind: "call", sender: "0x" + "11".repeat(20), target: "0x" + "22".repeat(20), input: "0x022c0d9f", value: "0", output: null, paramInput: null, discoveryInput: null, discoveryOutput: null }];
+    const sampleLogs = [{ idx: 0, emitter: "0x" + "33".repeat(20), topics: ["0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"], data: "0x" + "00".repeat(31) + "01" }];
+    assert.deepEqual(JSON.parse(JSON.stringify(fnHoist(sampleFrames, sampleLogs))), JSON.parse(JSON.stringify(fnOrig(sampleFrames, sampleLogs))));
+    const cachedRunner = ctxHoist.__mevTraceFlows;
+    assert.equal(typeof cachedRunner, "function");
+    assert.deepEqual(JSON.parse(JSON.stringify(fnHoist([], []))), JSON.parse(JSON.stringify(fnOrig([], []))));
+    assert.equal(ctxHoist.__mevTraceFlows, cachedRunner, "hoisted UDF must reuse singleton across invocations");
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

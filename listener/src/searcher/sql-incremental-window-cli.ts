@@ -462,21 +462,71 @@ export interface RawBigQuerySelectorCensusRow {
   }[];
 }
 
+/** Hoist static IIFEs and rule/plan tables inside `traceFlows` onto `globalThis` so
+ * BigQuery V8 workers allocate the ~390 KB catalog once per isolate instead of once per tx. */
+export function hoistTraceFlowsUdf(sql: string): string {
+  const udfRe = /LANGUAGE js AS r'''\n([\s\S]*?)\n''';/;
+  const match = udfRe.exec(sql);
+  assert(match, "expected LANGUAGE js AS r''' ... '''; block in renderIndependentTraceEdges SQL");
+  const body = match[1]!;
+  if (body.includes("globalThis.__mevTraceFlows")) return sql;
+
+  const legacyLogsToken = " const legacyLogs=logs.map(l=>extraTopics.includes(l.topics[0])?{...l,topics:[],data:null}:l);\n";
+  let setup: string;
+  let perCall: string;
+  if (body.includes(legacyLogsToken)) {
+    const idx = body.indexOf(legacyLogsToken);
+    setup = `${body.slice(0, idx)}\nconst __extraTopicSet = new Set(extraTopics);`;
+    perCall = `const legacyLogs = logs.map(l => __extraTopicSet.has(l.topics[0]) ? { ...l, topics: [], data: null } : l);\n${body.slice(idx + legacyLogsToken.length)}`;
+  } else {
+    const retIdx = body.lastIndexOf("\nreturn ");
+    assert(retIdx > 0, "expected final `return ...;` statement in traceFlows UDF");
+    setup = body.slice(0, retIdx);
+    perCall = body.slice(retIdx + 1);
+  }
+
+  const hoisted = [
+    "LANGUAGE js AS r'''",
+    "const __run = (globalThis.__mevTraceFlows ??= (() => {",
+    setup,
+    "return (frames, logs) => {",
+    perCall,
+    "};",
+    "})());",
+    "return __run(frames, logs);",
+    "''';",
+  ].join("\n");
+  return sql.replace(udfRe, () => hoisted);
+}
+
+function narrowObservedCallsToSelectors(sql: string, quotedSelectors: string): string {
+  const target = "\n  )) e WHERE t.receipt_status=1\n";
+  assert(sql.includes(target), "expected `)) e WHERE t.receipt_status=1` in renderIndependentTraceEdges SQL");
+  const filter = `\n  )) e WHERE t.receipt_status=1 AND EXISTS (SELECT 1 FROM UNNEST(t.traces) AS _sf WHERE _sf.status=1 AND _sf.trace_type='call' AND _sf.call_type='call' AND LEFT(_sf.input,10) IN (${quotedSelectors}))\n`;
+  return sql.replace(target, filter);
+}
+
 export function augmentSqlWithHookDataState(sql: string, selectorOverride?: readonly string[]): string {
   const hookSelectTarget =
     "IF(COUNTIF(hookData IS NOT NULL)>0 AND MIN(hookData)=MAX(hookData), MIN(hookData), NULL) AS hookData,";
   assert(sql.includes(hookSelectTarget), "expected hookData aggregation clause in renderIndependentTraceEdges SQL");
-  let out = sql.replace(
+  let out = hoistTraceFlowsUdf(sql).replace(
     hookSelectTarget,
     `${hookSelectTarget}\n  CASE WHEN COUNTIF(hookData IS NOT NULL)=0 THEN 'absent' WHEN MIN(hookData)=MAX(hookData) THEN 'uniform' ELSE 'nonuniform' END AS hookDataState,`,
   );
   if (selectorOverride && selectorOverride.length > 0) {
-    const sorted = [...selectorOverride].map((s) => s.toLowerCase()).sort();
+    const sorted = [...new Set(selectorOverride.map((s) => s.toLowerCase()))].sort();
     for (const s of sorted) assert.match(s, /^0x[0-9a-f]{8}$/);
-    const clause = `\nWHERE selector IN (${sorted.map((s) => `'${s}'`).join(",")})\nGROUP BY `;
+    const quoted = sorted.map((s) => `'${s}'`).join(",");
+    const clause = `\nWHERE selector IN (${quoted})\nGROUP BY `;
     const replaced = out.replace(/\nWHERE selector IN \([^\n]+\)\nGROUP BY /, clause);
     assert.notEqual(replaced, out, "expected WHERE selector IN (...) clause in liveSelectorsOnly SQL");
-    out = replaced;
+    out = narrowObservedCallsToSelectors(replaced, quoted);
+  } else {
+    const m = /\nWHERE selector IN \(([^\n]+)\)\nGROUP BY /.exec(out);
+    if (m?.[1]) {
+      out = narrowObservedCallsToSelectors(out, m[1]);
+    }
   }
   return out;
 }
@@ -489,10 +539,11 @@ export function renderSelectorParityCensusSql(baseEdgeSql: string, selectors: re
   for (const s of sorted) assert.match(s, /^0x[0-9a-f]{8}$/, `invalid selector: ${s}`);
   const quoted = sorted.map((s) => `'${s}'`).join(",");
 
+  const hoistedBase = hoistTraceFlowsUdf(baseEdgeSql);
   const splitMarker = "\n), observations AS (\n";
-  const splitIdx = baseEdgeSql.lastIndexOf(splitMarker);
+  const splitIdx = hoistedBase.lastIndexOf(splitMarker);
   assert(splitIdx > 0, "expected `), observations AS (` CTE boundary in renderIndependentTraceEdges SQL");
-  const head = baseEdgeSql.slice(0, splitIdx);
+  const head = narrowObservedCallsToSelectors(hoistedBase.slice(0, splitIdx), quoted);
 
   return `${head}
 ), validSelectorCalls AS (
