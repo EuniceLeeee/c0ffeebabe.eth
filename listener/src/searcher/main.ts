@@ -703,14 +703,19 @@ export function createBlockScanLiveAmountSelectorFactory(input: {
         if (error instanceof SimAmountNoOpportunityError && error.status !== "deadline" && pTrials.length > 0 &&
             pTrials.every(({ sim }) => !sim.success && sim.failure?.kind === "revert" && sim.failure.code === "TRANSACTION_REVERTED") &&
             plan.opportunity.kind === "block-scan-arb") {
-          const routeId = blockScanRouteId(plan.opportunity.seedEdges);
+          const seedEdges = plan.opportunity.seedEdges;
+          const routeId = blockScanRouteId(seedEdges);
           input.simRejects.record(routeId, pTrials[0]!.sim, { amount: p, p });
-          await input.poolRevertAttributor?.record({
-            source, edges: plan.opportunity.seedEdges, p, trials: pTrials,
-            signal: opts?.signal ?? new AbortController().signal, deadlineAtMs: diagnosticDeadlineAtMs,
-          });
           input.record?.({ source, workerIndex, event: { type: "p_revert_recorded", searchId,
-            routeId, p, pTrials: pTrials.length, edges: plan.opportunity.seedEdges } });
+            routeId, p, pTrials: pTrials.length, edges: seedEdges } });
+          const trials = [...pTrials];
+          const signal = opts?.signal ?? new AbortController().signal;
+          try {
+            void Promise.resolve(input.poolRevertAttributor?.record({
+              source, edges: seedEdges, p, trials,
+              signal, deadlineAtMs: diagnosticDeadlineAtMs,
+            })).catch(() => {});
+          } catch { /* Non-blocking attribution cannot alter solver outcome. */ }
         }
         throw error;
       }

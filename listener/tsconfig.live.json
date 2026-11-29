@@ -8,6 +8,7 @@
   "include": [
     "src/searcher/main.ts",
     "src/searcher/sql-live-input-cli.ts",
+    "src/searcher/sql-incremental-window-cli.ts",
     "src/searcher/ready-family-update-cli.ts",
     "src/searcher/blockscan-enumeration-solver-worker.ts",
     "src/searcher/venues/production-families/*.production.ts",

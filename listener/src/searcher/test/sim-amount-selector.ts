@@ -30,11 +30,11 @@ test("source failure aborts selection without publishing candidates", async () =
   assert.equal(handedOff, false);
 });
 
-test("nonpositive P stops and does not hand off a plan", async () => {
+test("nonpositive P stops at seed without launching upper coarse amounts or handing off a plan", async () => {
   let count = 0;
   const solver = createSimAmountSelector({ async evaluate() { count++; return { success: false, reason: "reverted" }; } });
   await assert.rejects(solver.solve(plan, {} as any, {} as any, options), /no positive executable/);
-  assert.equal(count, 4); // Speculation does not bypass the seed's rejection.
+  assert.equal(count, 1);
 });
 
 test("shared limiter drains active work and cancels queued work without dispatch", async () => {

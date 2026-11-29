@@ -15,6 +15,7 @@ import { AbiCoder } from "ethers";
 import { maybeSubmitBlockScanAtomic, resolveBlockScanAtomicPolicy, type BlockScanFinalSimEvTelemetry } from "../main.js";
 import { createFinalSimulationWorkRuntime } from "../final-simulation-work-runtime.js";
 import { BlockScanSimRejectCache } from "../blockscan-sim-reject-cache.js";
+import { SimAmountNoOpportunityError } from "../simulator/sim-amount-selector.js";
 import { RevmFatalError } from "../revm-sim-client.js";
 import type { EvEvaluation } from "../ev-evaluator.js";
 import type { ProfitTokenValuation } from "../profit-token-valuation.js";
@@ -663,4 +664,101 @@ test("4+8 whole-transaction amounts supply final profit/gas to EV without replay
   assert.equal(badNegative.decision, "blockscan_sim_fee_mismatch");
   assert.equal(badFee.params.simRejects.exportContinuation().routes.length, 0);
   assert.equal(badFee.rawReads(), 1); assert.equal(badFee.sent.length, 0);
+});
+
+test("createBlockScanLiveAmountSelectorFactory rejects immediately without waiting for slow poolRevertAttributor.record", async () => {
+  const owner = "0x" + "1".repeat(40), executor = "0x" + "2".repeat(40), middle = "0x" + "3".repeat(40);
+  if (!listAll().some(a => a.id === erc20TransferAdapter.id)) register(erc20TransferAdapter);
+  const p = 1_000_000n;
+  const edges = [
+    { adapterId: "fixture", target: owner, tokenIn: TOKEN, tokenOut: middle },
+    { adapterId: "fixture", target: executor, tokenIn: middle, tokenOut: TOKEN },
+  ];
+  const session = {
+    source: SOURCE,
+    buildRuntimeAmountLeg: () => ({ actionAdapterId: "fixture", program: "0x00" }),
+    blocksPrefixInversion: () => false,
+    issueExact: () => assert.fail("unexpected hop Exact"),
+    fundingChoices: () => [{ actionAdapterId: "fixture", fundingId: "fixture" }],
+    buildFundingRoot: ({ amount }: { amount: bigint }) => ({
+      adapterId: "erc20-transfer", target: TOKEN, tokenIn: TOKEN, tokenOut: TOKEN,
+      amount, params: { to: owner }, children: [],
+    }),
+  } as unknown as NonNullable<SolveOptions["strictSession"]>;
+  const candidate = {
+    opportunity: { kind: "block-scan-arb", flashToken: TOKEN, profitToken: TOKEN, seedEdges: edges, searchSeed: { searchCenter: p } },
+    tokenPath: { edges }, maxFlashAmount: p * 1000n, templateName: "nonblocking-revert-attribution",
+  };
+
+  for (const mode of ["slow-resolve", "async-reject"] as const) {
+    const simRejects = new BlockScanSimRejectCache();
+    const events: Array<Record<string, unknown>> = [];
+    const recordedRequests: Array<Record<string, unknown>> = [];
+    let releaseAttribution!: () => void;
+    let rejectAttribution!: (reason?: unknown) => void;
+    let attributionSettled = false;
+    const attributionPromise = new Promise<string | null>((resolve, reject) => {
+      releaseAttribution = () => { attributionSettled = true; resolve("/tmp/attributed.json"); };
+      rejectAttribution = reason => { attributionSettled = true; reject(reason); };
+    });
+
+    let simulatedAmounts: bigint[] = [];
+    const solver = createBlockScanLiveAmountSelectorFactory({
+      executor,
+      quoteConcurrency: 4,
+      simRejects,
+      poolRevertAttributor: {
+        record(req: Record<string, unknown>) {
+          recordedRequests.push(req);
+          return attributionPromise;
+        },
+      } as any,
+      record: row => events.push(row.event),
+    })({
+      source: SOURCE,
+      workerIndex: 2,
+      async simulate(plan) {
+        simulatedAmounts.push(plan.flashAmount);
+        return {
+          success: false,
+          profitToken: TOKEN,
+          netProfit: 0n,
+          grossProfit: 0n,
+          gasUsed: 21_000n,
+          calldata: "0x",
+          scriptHex: "0x",
+          failure: { kind: "revert", code: "TRANSACTION_REVERTED", cause: new Error("fixture EVM revert") },
+        };
+      },
+    });
+
+    await assert.rejects(
+      solver.solve(
+        candidate as unknown as Parameters<Solver["solve"]>[0],
+        { call: () => assert.fail("no external state calls") } as unknown as Parameters<Solver["solve"]>[1],
+        { executor, simulate: () => assert.fail("unused legacy probe") },
+        { strictSession: session, deferPhase2Sim: true, gssMaxTries: 8, deadlineAtMs: Date.now() + 10_000 },
+      ),
+      SimAmountNoOpportunityError,
+    );
+
+    assert.deepEqual(simulatedAmounts, [p], "failed P must not launch 10P/100P/1000P");
+    assert.equal(attributionSettled, false, "solve() must reject immediately without awaiting poolRevertAttributor.record");
+    const rememberedRoutes = simRejects.exportContinuation().routes;
+    assert.equal(rememberedRoutes.length, 1, "simRejects.record happens synchronously before solve() returns");
+    const routeId = rememberedRoutes[0]!;
+    assert.equal(simRejects.has(routeId), true);
+    assert.equal(recordedRequests.length, 1, "poolRevertAttributor.record is invoked immediately");
+    assert.equal(recordedRequests[0]!.p, p);
+    const pRevertEvents = events.filter(e => e.type === "p_revert_recorded");
+    assert.equal(pRevertEvents.length, 1, "p_revert_recorded telemetry happens synchronously");
+    assert.equal(pRevertEvents[0]!.routeId, routeId);
+    assert.equal(pRevertEvents[0]!.p, p);
+    assert.equal(pRevertEvents[0]!.pTrials, 1);
+
+    if (mode === "slow-resolve") releaseAttribution();
+    else rejectAttribution(new Error("simulated attribution write error"));
+    await nextTurn();
+    assert.equal(attributionSettled, true);
+  }
 });

@@ -68,7 +68,7 @@ test("repeated-instance trial still quotes later hops on the preceding trial sta
   await assert.rejects(selector.solve(f.plan, f.state, f.probe, f.opts), SimAmountNoOpportunityError);
   const first = f.quotes.filter(q => q.edge === f.plan.tokenPath.edges[0]);
   const later = f.quotes.filter(q => q.edge === f.plan.tokenPath.edges[1]);
-  assert.equal(first.length, 4); assert.equal(later.length, 4);
+  assert.equal(first.length, 1); assert.equal(later.length, 1);
   assert(first.every(q => q.priorQuotes.length === 0));
   for (const q of later) {
     assert.equal(q.priorQuotes.length, 1);
@@ -146,28 +146,23 @@ test(`production sim selection classifies ${kind} without quote-profit fallback`
       if (kind === "revert" || kind === "nonpositive") return error instanceof SimAmountNoOpportunityError;
       return error instanceof Error && !(error instanceof SimAmountNoOpportunityError);
     });
-  assert.equal(trials, 4); assert(!published);
+  assert.equal(trials, 1); assert(!published);
 });
 
 for (const transport of ["returned", "thrown"] as const)
-test("a genuine " + transport + " sibling RPC fault survives P cancellation", async () => {
+test("a genuine " + transport + " sibling RPC fault in upper coarse batch survives deadline cancellation", async () => {
   const f = fixture(), fault = new Error("independent provider error");
-  let start!: () => void;
-  const launched = new Promise<void>(resolve => { start = resolve; });
   const selector = createBlockScanSimAmountSelector({ source, executor, async simulate(plan, control) {
-    if (plan.flashAmount === 10n) {
-      await launched;
-      return { ...f.result(0n), failure: { kind: "revert", code: "TRANSACTION_REVERTED", cause: Error("seed") } };
-    }
+    if (plan.flashAmount === 10n) return f.result(1n);
+    if (!control.signal.aborted) await new Promise<void>(done => control.signal.addEventListener("abort", () => done(), { once: true }));
     if (plan.flashAmount === 100n) {
-      start();
-      if (!control.signal.aborted) await new Promise<void>(done => control.signal.addEventListener("abort", () => done(), { once: true }));
       if (transport === "thrown") throw fault;
       return { ...f.result(0n), failure: { kind: "rpc", code: 429, cause: fault } };
     }
+    control.signal.throwIfAborted();
     return f.result(1n);
   } });
-  await assert.rejects(selector.solve(f.plan, f.state, f.probe, f.opts), error => error === fault);
+  await assert.rejects(selector.solve(f.plan, f.state, f.probe, { ...f.opts, deadlineAtMs: Date.now() + 20 }), error => error === fault);
 });
 
 test("quote failure logs the failing hop input without changing rejection or circuit scope", async () => {
@@ -188,7 +183,7 @@ test("quote failure logs the failing hop input without changing rejection or cir
     return true;
   });
   const failures = events.filter(e => e.type === "sim_amount_failure");
-  assert.deepEqual(failures.map(e => e.amount).sort(), ["10", "100", "1000", "10000"]);
+  assert.deepEqual(failures.map(e => e.amount), ["10"]);
   const logged = failures.find(e => e.amount === "10");
   assert.equal(logged.amount, "10");
   assert.equal(logged.sourceBlock, source.number);

@@ -14,20 +14,26 @@ test("four coarse points and eight refine points, scored only by actual profit",
   assert.equal(new Set(seen).size, seen.length); assert(result.best && result.best.amount > 100n && result.best.amount < 1000n);
   assert.deepEqual(result.bracket, { lo: 100n, hi: 10000n });
 });
-test("failed P rejects even when other coarse amounts already returned positive", async () => {
+test("nonpositive P gates coarse search: evaluate runs only once at P and 10P/100P/1000P never run", async () => {
   for (const first of [{ success: true as const, profit: 0n, value: 1 }, { success: false as const, reason: "revert" }]) {
-    let calls = 0;
+    const seen: bigint[] = [];
     const result = await searchSimAmounts({ ...options(), evaluate: async amount => {
-      calls++;
-      if (amount !== 10n) return { success: true, profit: 42n, value: 2 };
+      seen.push(amount);
+      if (amount !== 10n) throw new Error(`unexpected upper coarse launch: ${amount}`);
       await new Promise<void>(resolve => setImmediate(resolve));
       return first;
     } });
-    assert.equal(calls, 4); assert.equal(result.status, "p-nonpositive"); assert.equal(result.best, null);
-    assert.deepEqual(result.candidates, []); assert.equal(result.bracket, null);
+    assert.deepEqual(seen, [10n]);
+    assert.equal(result.trials.length, 1);
+    assert.equal(result.trials[0]?.amount, 10n);
+    assert.equal(result.trials[0]?.phase, "p");
+    assert.equal(result.status, "p-nonpositive");
+    assert.equal(result.best, null);
+    assert.deepEqual(result.candidates, []);
+    assert.equal(result.bracket, null);
   }
 });
-test("all four coarse points launch before P settles; only the first two refine points overlap", { timeout: 8000 }, async () => {
+test("P settles before upper coarse points launch; upper coarse points overlap and first two refine points overlap", { timeout: 8000 }, async () => {
   const issued: bigint[] = [];
   const waits = new Map<bigint, () => void>();
   const release = () => { for (const done of waits.values()) done(); waits.clear(); };
@@ -37,7 +43,11 @@ test("all four coarse points launch before P settles; only the first two refine 
     await new Promise<void>(resolve => waits.set(amount, resolve));
     return { success: true, profit: 2000000n - (amount - 600n) ** 2n, value: amount };
   } });
+  assert.deepEqual(issued, [10n]);
+  assert.equal(waits.size, 1);
+  release(); await advance();
   assert.deepEqual(issued, [10n, 100n, 1000n, 10000n]);
+  assert.equal(waits.size, 3);
   release(); await advance();
   assert.equal(waits.size, 2);
   release(); await advance();
@@ -48,15 +58,19 @@ test("all four coarse points launch before P settles; only the first two refine 
   const result = await job;
   assert.equal(result.status, "complete"); assert.equal(issued.length, 12);
 });
-test("speculative successes cannot escape a deadline with unresolved P", async () => {
+test("unresolved P hitting deadline never launches upper coarse points and admits zero candidates", async () => {
+  const seen: bigint[] = [];
   const result = await searchSimAmounts({ ...options(), deadlineAtMs: Date.now() + 25, evaluate: async (amount, control) => {
+    seen.push(amount);
     if (amount !== 10n) return { success: true, profit: 99n, value: amount };
     await new Promise<void>(resolve => control.signal.addEventListener("abort", () => resolve(), { once: true }));
     throw control.signal.reason;
   } });
+  assert.deepEqual(seen, [10n]);
   assert.equal(result.status, "deadline");
+  assert.equal(result.complete, false);
   assert.equal(result.best, null);
-  assert.equal(result.trials.length, 3);
+  assert.equal(result.trials.length, 0);
 });
 test("funding cap clips and deduplicates coarse amounts; no refine when disabled", async () => {
   const amounts: bigint[] = [];
@@ -188,7 +202,9 @@ test("parallel-section respects wave count (4 per wave, 2 waves for 8 probes) an
       return { success: true, profit: 2000000n - (amount - 600n) ** 2n, value: amount };
     },
   });
-  assert.equal(waits.size, 4);
+  assert.equal(waits.size, 1);
+  release(); await advance();
+  assert.equal(waits.size, 3);
   release(); await advance();
   assert.equal(waits.size, 4);
   release(); await advance();

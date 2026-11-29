@@ -123,8 +123,8 @@ export async function searchSimAmounts<T>(input: {
       input.onTrial?.(trial);
       if (phase === "p") {
         seedPassed = score(result) > 0n;
-        // The other coarse requests are speculative. A failed seed still
-        // admits no candidates, but owned work must settle before returning.
+        // Upper coarse amounts are gated on P passing; aborting with rejectedSeed
+        // exits immediately through check() without launching 10P/100P/1000P.
         if (!seedPassed) controller.abort(rejectedSeed);
       }
       return result;
@@ -157,9 +157,17 @@ export async function searchSimAmounts<T>(input: {
   let status: "complete" | "p-nonpositive" | "deadline" = "complete";
   let bracket: { lo: bigint; hi: bigint } | null = null;
   try {
-    const grid = [...new Set([1n, 10n, 100n, 1000n].map(x => input.p * x > cap ? cap : input.p * x))];
-    await batch(grid, "coarse");
+    await batch([input.p], "coarse");
     check();
+    const upperGrid = [...new Set(
+      [10n, 100n, 1000n]
+        .map(x => input.p * x > cap ? cap : input.p * x)
+        .filter(x => x > input.p),
+    )];
+    if (seedPassed && upperGrid.length > 0) {
+      await batch(upperGrid, "coarse");
+      check();
+    }
     const winner = best as SimAmountTrial<T> | null;
     if (winner && tries > 0) {
       const lo = winner.amount / 10n > input.p ? winner.amount / 10n : input.p;
