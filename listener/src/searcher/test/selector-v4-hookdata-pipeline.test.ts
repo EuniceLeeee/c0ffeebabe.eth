@@ -11,6 +11,7 @@ import {exportIndependentLive} from '../../../../scripts/selector-independent-li
 import {loadSqlPriceEdges,sqlDirectionId} from '../sql-edge-price-index.js';
 import {normalizeSelectorNativeExecutionDefinition} from '../venues/selector-native-definition.js';
 import {PRODUCTION_STRICT_SHADOW_FAMILY_CAPABILITY_CATALOG as catalog} from '../venues/production-family-composition.js';
+import {issueDirectSelectorSourceIdentity} from '../venues/selector-source-identity.js';
 import {issueSelectorCurrentSourceRoutes} from '../venues/selector-source-issued-route.js';
 import {inspectRuntime} from './runtime-program-testkit.js';
 import v4Rule from '../venues/selector-native/selector-48c89491-family/edge-discovery.json';
@@ -286,4 +287,140 @@ test('PSM buyGem (0x8d7ef9bb) discover.mjs proves ordered DAI transferFrom + gem
  const badLog=psmIface.encodeEventLog('BuyGem',[usr,gemOut+1n,fee]);
  const badLogs=[logs[0]!,logs[1]!,{idx:2,emitter:psm,topics:badLog.topics.map(t=>t.toLowerCase()),data:badLog.data.toLowerCase()}];
  assert.deepEqual(discoverFamilyEventEdges(frames,badLogs,{'0x8d7ef9bb':buyGemRule},{'0x8d7ef9bb':discoverBuyGem}),[]);
+});
+
+test('V4 0-RPC direct binding accepts legacy graphToken missing entries and rejects tampered fee or mismatched tokenOut',()=>{
+ const def=normalizeSelectorNativeExecutionDefinition(v4DefRaw);
+ const tokA='0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48';
+ const tokB='0xdac17f958d2ee523a2206206994597c13d831ec7';
+ const tuple=[tokA,tokB,500,10,ZeroAddress] as const;
+ const poolId=keccak256(coder.encode(['address','address','uint24','int24','address'],tuple));
+ const legacyEvidence={
+  consensus:'uniform',
+  definitionSha256:'0'.repeat(64),
+  txHash:'0x'+'aa'.repeat(32),
+  callPath:'0',
+  innerSwapPath:'0,0,0',
+  recipes:[{
+   index:0,
+   observed:[
+    {key:'descriptor.poolKey.currency0',kind:'pool-id-tuple',value:tokA},
+    {key:'descriptor.poolKey.currency1',kind:'pool-id-tuple',value:tokB},
+    {key:'descriptor.poolKey.fee',kind:'pool-id-tuple',value:'500'},
+    {key:'descriptor.poolKey.hooks',kind:'pool-id-tuple',value:ZeroAddress},
+    {key:'descriptor.poolKey.tickSpacing',kind:'pool-id-tuple',value:'10'},
+   ],
+   missing:['descriptor.graphToken0','descriptor.graphToken1'],
+  }],
+ };
+ const source={number:26517630,hash:'0x'+'11'.repeat(32),generation:140};
+ const ok=issueDirectSelectorSourceIdentity({
+  definition:def,
+  edge:{chainId:1,selector:'0x48c89491',poolAddress:manager,poolNamespace:'contract-pool-id',poolId,tokenIn:tokA,tokenOut:tokB,executionParamEvidence:legacyEvidence} as any,
+  source,
+ });
+ assert.equal(ok.matches.length,1,ok.issues.join('; '));
+ assert.equal(ok.matches[0]!.descriptor.poolKey.fee,'500');
+
+ // Tampered fee fails keccak256(poolKey) !== poolId
+ const badFeeEv=structuredClone(legacyEvidence);
+ badFeeEv.recipes[0]!.observed[2]!.value='3000';
+ const badFee=issueDirectSelectorSourceIdentity({
+  definition:def,
+  edge:{chainId:1,selector:'0x48c89491',poolAddress:manager,poolNamespace:'contract-pool-id',poolId,tokenIn:tokA,tokenOut:tokB,executionParamEvidence:badFeeEv} as any,
+  source,
+ });
+ assert.equal(badFee.matches.length,0);
+
+ // Mislabelled 0x0 on non-native ERC20 pool fails direction validation
+ const badZero=issueDirectSelectorSourceIdentity({
+  definition:def,
+  edge:{chainId:1,selector:'0x48c89491',poolAddress:manager,poolNamespace:'contract-pool-id',poolId,tokenIn:tokA,tokenOut:ZeroAddress,executionParamEvidence:legacyEvidence} as any,
+  source,
+ });
+ assert.equal(badZero.matches.length,0);
+});
+
+test('V4 discover.mjs discovers ETH->Token, Token->ETH, and netted TokenA->TokenB without fabricating 0x0',()=>{
+ const router=addr(1),wallet=addr(2),tokA=addr(0x10),tokB=addr(0x20),hook=ZeroAddress;
+ const erc20=new Interface(['function transfer(address,uint256) returns (bool)','event Transfer(address indexed from,address indexed to,uint256 amount)']);
+
+ // 1) Native ETH (0x0) -> Token via settle{value} + ERC20 transfer out
+ {
+  const key=[ZeroAddress,tokB,500,10,hook] as const;
+  const poolId=keccak256(coder.encode(['address','address','uint24','int24','address'],key));
+  const amtIn=10_000n,amtOut=9_500n;
+  const frames=[
+   {path:'',sender:wallet,target:router,input:'0x',ok:true,kind:'call',value:'0'},
+   {path:'0',sender:router,target:manager,input:'0x48c89491'+'00'.repeat(64),ok:true,kind:'call',value:'0'},
+   {path:'0,0',sender:manager,target:router,input:'0x91dd7346'+'00'.repeat(64),ok:true,kind:'call',value:'0'},
+   {path:'0,0,0',sender:router,target:manager,input:v4Iface.encodeFunctionData('swap',[key,[true,-amtIn,4295128740n],'0x']).toLowerCase(),ok:true,kind:'call',value:'0'},
+   {path:'0,0,1',sender:router,target:manager,input:v4Iface.encodeFunctionData('settle',[]).toLowerCase(),ok:true,kind:'call',value:String(amtIn)},
+   {path:'0,0,2',sender:manager,target:tokB,input:erc20.encodeFunctionData('transfer',[wallet,amtOut]).toLowerCase(),ok:true,kind:'call',value:'0'},
+  ];
+  const swapLog=v4Iface.encodeEventLog('Swap',[poolId,router,-amtIn,amtOut,1000n,5000n,0,key[2]]);
+  const trOut=erc20.encodeEventLog('Transfer',[manager,wallet,amtOut]);
+  const logs=[
+   {idx:0,emitter:manager,topics:swapLog.topics.map(t=>t.toLowerCase()),data:swapLog.data.toLowerCase()},
+   {idx:1,emitter:tokB,topics:trOut.topics.map(t=>t.toLowerCase()),data:trOut.data.toLowerCase()},
+  ];
+  const edges=discoverFamilyEventEdges(frames,logs,{'0x48c89491':v4Rule},{'0x48c89491':discoverV4});
+  assert.equal(edges.length,1);
+  assert.equal(edges[0]!.tokenIn,ZeroAddress);
+  assert.equal(edges[0]!.tokenOut,tokB);
+  assert.equal(edges[0]!.amountPayerInRaw,String(amtIn));
+  assert.equal(edges[0]!.amountReceivedOutRaw,String(amtOut));
+ }
+
+ // 2) Token -> Native ETH (0x0) via ERC20 transfer in + PoolManager take{value}
+ {
+  const key=[ZeroAddress,tokB,500,10,hook] as const;
+  const poolId=keccak256(coder.encode(['address','address','uint24','int24','address'],key));
+  const amtIn=8_000n,amtOut=7_600n;
+  const frames=[
+   {path:'',sender:wallet,target:router,input:'0x',ok:true,kind:'call',value:'0'},
+   {path:'0',sender:router,target:manager,input:'0x48c89491'+'00'.repeat(64),ok:true,kind:'call',value:'0'},
+   {path:'0,0',sender:manager,target:router,input:'0x91dd7346'+'00'.repeat(64),ok:true,kind:'call',value:'0'},
+   {path:'0,0,0',sender:router,target:manager,input:v4Iface.encodeFunctionData('swap',[key,[false,-amtIn,1461446703485210103287273052203988822378723970341n],'0x']).toLowerCase(),ok:true,kind:'call',value:'0'},
+   {path:'0,0,1',sender:router,target:tokB,input:erc20.encodeFunctionData('transfer',[manager,amtIn]).toLowerCase(),ok:true,kind:'call',value:'0'},
+   {path:'0,0,2',sender:manager,target:router,input:'0x',ok:true,kind:'call',value:'0x'+amtOut.toString(16)},
+  ];
+  const swapLog=v4Iface.encodeEventLog('Swap',[poolId,router,amtOut,-amtIn,1000n,5000n,0,key[2]]);
+  const trIn=erc20.encodeEventLog('Transfer',[router,manager,amtIn]);
+  const logs=[
+   {idx:0,emitter:tokB,topics:trIn.topics.map(t=>t.toLowerCase()),data:trIn.data.toLowerCase()},
+   {idx:1,emitter:manager,topics:swapLog.topics.map(t=>t.toLowerCase()),data:swapLog.data.toLowerCase()},
+  ];
+  const edges=discoverFamilyEventEdges(frames,logs,{'0x48c89491':v4Rule},{'0x48c89491':discoverV4});
+  assert.equal(edges.length,1);
+  assert.equal(edges[0]!.tokenIn,tokB);
+  assert.equal(edges[0]!.tokenOut,ZeroAddress);
+ }
+
+ // 3) TokenA -> TokenB with only exact ERC20 transfer in (e.g. netted/split-fee out) keeps tokB rather than fabricating 0x0
+ {
+  const key=[tokA,tokB,3000,60,hook] as const;
+  const poolId=keccak256(coder.encode(['address','address','uint24','int24','address'],key));
+  const amtIn=5_000n,amtOut=4_900n;
+  const frames=[
+   {path:'',sender:wallet,target:router,input:'0x',ok:true,kind:'call',value:'0'},
+   {path:'0',sender:router,target:manager,input:'0x48c89491'+'00'.repeat(64),ok:true,kind:'call',value:'0'},
+   {path:'0,0',sender:manager,target:router,input:'0x91dd7346'+'00'.repeat(64),ok:true,kind:'call',value:'0'},
+   {path:'0,0,0',sender:router,target:manager,input:v4Iface.encodeFunctionData('swap',[key,[true,-amtIn,4295128740n],'0x1234']).toLowerCase(),ok:true,kind:'call',value:'0'},
+   {path:'0,0,1',sender:router,target:tokA,input:erc20.encodeFunctionData('transfer',[manager,amtIn]).toLowerCase(),ok:true,kind:'call',value:'0'},
+   // Netted output: only a partial ERC20 transfer of amtOut - 100n (exact amtOut Transfer absent)
+   {path:'0,0,2',sender:manager,target:tokB,input:erc20.encodeFunctionData('transfer',[wallet,amtOut-100n]).toLowerCase(),ok:true,kind:'call',value:'0'},
+  ];
+  const swapLog=v4Iface.encodeEventLog('Swap',[poolId,router,-amtIn,amtOut,1000n,5000n,0,key[2]]);
+  const trIn=erc20.encodeEventLog('Transfer',[router,manager,amtIn]);
+  const logs=[
+   {idx:0,emitter:tokA,topics:trIn.topics.map(t=>t.toLowerCase()),data:trIn.data.toLowerCase()},
+   {idx:1,emitter:manager,topics:swapLog.topics.map(t=>t.toLowerCase()),data:swapLog.data.toLowerCase()},
+  ];
+  const edges=discoverFamilyEventEdges(frames,logs,{'0x48c89491':v4Rule},{'0x48c89491':discoverV4});
+  assert.equal(edges.length,1);
+  assert.equal(edges[0]!.tokenIn,tokA);
+  assert.equal(edges[0]!.tokenOut,tokB);
+  assert.equal(edges[0]!.hookData,'0x1234');
+ }
 });

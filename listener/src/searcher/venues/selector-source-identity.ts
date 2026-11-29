@@ -5,6 +5,7 @@ import {compileDeclarativeReadFlow} from './declarative-read-flow.js';
 import {hashCanonical} from './canonical-value.js';
 import {selectorNativeProgramKey,type SelectorNativeExecutionDefinition} from './selector-native-definition.js';
 import {selectorProgramProjection,selectExecutionPrograms,findExecutionProgram} from './selector-program-role.js';
+import {compileSqlExecutionParamPlan} from './selector-native-execution-param-plan.js';
 import {validateSqlExecutionParamHints,SqlParamEvidenceMismatch} from './selector-native-sql-param-hints.js';
 import {selectorSourceParameters,sourceParameterOrigin} from './selector-source-parameters.js';
 import {assertSource} from './selector-execution-evidence.js';
@@ -24,6 +25,42 @@ const issued=new WeakMap<object,{definitionHash:string;edgeHash:string}>();
 const directIssued=new WeakSet<SelectorSourceIdentity>();
 const definitionHashCache=new WeakMap<SelectorNativeExecutionDefinition,string>();
 const definitionJsonShaCache=new WeakMap<SelectorNativeExecutionDefinition,string>();
+type DirectRecipeKeySet={readonly allowedKeys:ReadonlySet<string>;readonly tupleKeys:ReadonlySet<string>};
+const tuplePlanCache=new WeakMap<SelectorNativeExecutionDefinition,readonly DirectRecipeKeySet[]>();
+function directRecipeKeysOf(definition:SelectorNativeExecutionDefinition):readonly DirectRecipeKeySet[]{
+ const hit=tuplePlanCache.get(definition);
+ if(hit!==undefined)return hit;
+ const compiled=compileSqlExecutionParamPlan(definition).recipes.map(recipe=>({
+  allowedKeys:new Set(recipe.requirements.map(req=>req.key)),
+  tupleKeys:new Set(recipe.requirements.filter(req=>req.sources.some(s=>s.kind==='pool-id-tuple')).map(req=>req.key)),
+ }));
+ if(Object.isFrozen(definition))tuplePlanCache.set(definition,compiled);
+ return compiled;
+}
+function normalizeDirectTupleParamEvidence(definition:SelectorNativeExecutionDefinition,rawEv:unknown,liveSha:string):unknown{
+ // Direct 0-RPC mode consumes ONLY hash-verified pool-id-tuple preimages
+ // (proven via keccak256(abi.encode(tuple)) === edge.poolId against the active
+ // declaration), so prior schema revisions that renamed/removed non-tuple
+ // descriptor fields (e.g. legacy graphToken0/1) remain safe to strip when
+ // re-checking exported pool-id-tuple preimages.
+ if(!record(rawEv)||rawEv.consensus!=='uniform'||typeof rawEv.definitionSha256!=='string'||rawEv.definitionSha256===liveSha){
+  return rawEv;
+ }
+ const recipeKeys=directRecipeKeysOf(definition);
+ const recipes=Array.isArray(rawEv.recipes)&&rawEv.recipes.length===recipeKeys.length
+  ?rawEv.recipes.map((r:unknown,i:number)=>{
+   const keys=recipeKeys[i]!;
+   if(!record(r)||!Array.isArray(r.observed)||!Array.isArray(r.missing))return r;
+   return {
+    ...r,
+    observed:r.observed.filter((x:unknown)=>record(x)&&typeof x.key==='string'&&
+     (x.kind==='pool-id-tuple'?keys.tupleKeys.has(x.key):keys.allowedKeys.has(x.key))),
+    missing:r.missing.filter((k:unknown)=>typeof k==='string'&&keys.allowedKeys.has(k)),
+   };
+  })
+  :rawEv.recipes;
+ return {...rawEv,definitionSha256:liveSha,recipes};
+}
 function definitionHashOf(definition:SelectorNativeExecutionDefinition):string{
  const hit=definitionHashCache.get(definition);
  if(hit!==undefined)return hit;
@@ -291,12 +328,7 @@ export function issueDirectSelectorSourceIdentity(input:{
   try{
    const rawEv=edge.executionParamEvidence;
    const liveSha=definitionJsonShaOf(definition);
-   // Direct 0-RPC mode consumes ONLY hash-verified pool-id-tuple preimages
-   // (proven via keccak256(abi.encode(tuple)) === edge.poolId against the active
-   // declaration), so stripping non-executable observations ASTs from IR does
-   // not invalidate already-exported tuple preimages.
-   const normalizedEv=record(rawEv)&&rawEv.consensus==='uniform'&&typeof rawEv.definitionSha256==='string'&&rawEv.definitionSha256!==liveSha
-    ?{...rawEv,definitionSha256:liveSha}:rawEv;
+   const normalizedEv=normalizeDirectTupleParamEvidence(definition,rawEv,liveSha);
    const hints=validateSqlExecutionParamHints({definition,edge,evidence:normalizedEv});
    for(const entry of execEntries){
     const hint=hints?.recipes.find(r=>r.programKey===entry.programKey);
