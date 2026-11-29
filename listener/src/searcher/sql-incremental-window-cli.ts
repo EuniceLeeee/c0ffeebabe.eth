@@ -148,7 +148,7 @@ function extractDirectStateActivation(): {
        for (const e of es) {
          const m = e.module.selectorFamilyModule;
          const d = m.definition;
-         const isDirectTrading = Boolean(d.directState) && (d.domain === 'swap' || d.domain === 'protocol');
+         const isDirectTrading = Boolean(d.directState) && m.activation.defaultEnabled && (d.domain === 'swap' || d.domain === 'protocol');
          if (isDirectTrading) tradingSelectors.push(d.selector);
          const v = d.domain === 'funding' ? m.activation.defaultEnabled : isDirectTrading;
          const k = m.activation.envKey;
@@ -980,6 +980,11 @@ export async function runIncrementalExport(options: {
         replacedSelectors.add(sel);
       }
     }
+    for (const priorSel of priorFpMap.keys()) {
+      if (!currentFingerprints.has(priorSel)) {
+        replacedSelectors.add(priorSel);
+      }
+    }
     for (const h of ledger.hookStates) {
       priorHookStates.set(h.key, h.hookDataState);
     }
@@ -1123,13 +1128,14 @@ export async function runIncrementalExport(options: {
     );
   }
 
-  if (replacedSelectors.size > 0) {
-    console.error(`[4b/6] Refreshing ${replacedSelectors.size} modified selector(s) across full window: ${[...replacedSelectors].join(", ")}...`);
+  const activeReplacedSelectors = [...replacedSelectors].filter((s) => currentFingerprints.has(s));
+  if (activeReplacedSelectors.length > 0) {
+    console.error(`[4b/6] Refreshing ${activeReplacedSelectors.length} modified selector(s) across full window: ${activeReplacedSelectors.join(", ")}...`);
     const fullBaseSql = await renderIndependentTraceEdges(targetWindow, {
       liveSelectorsOnly: true,
       fixedSource: { snapshotAt },
     });
-    const refreshSql = augmentSqlWithHookDataState(fullBaseSql, [...replacedSelectors]);
+    const refreshSql = augmentSqlWithHookDataState(fullBaseSql, activeReplacedSelectors);
     const refreshRes = await runBigQueryPaged<UpstreamEdgeRow>(
       refreshSql,
       "refresh_selectors",
@@ -1285,8 +1291,8 @@ export async function runIncrementalExport(options: {
       }
     }
 
-    if (censusWithinBudget && replacedSelectors.size > 0) {
-      const refreshCensusSql = renderSelectorParityCensusSql(fullWindowSql, [...replacedSelectors]);
+    if (censusWithinBudget && activeReplacedSelectors.length > 0) {
+      const refreshCensusSql = renderSelectorParityCensusSql(fullWindowSql, activeReplacedSelectors);
       const estRefreshBytes = await dryRunBigQueryBytes(refreshCensusSql);
       if (estRefreshBytes <= options.maxBytes) {
         const res = await runBigQueryPaged<RawBigQuerySelectorCensusRow>(
