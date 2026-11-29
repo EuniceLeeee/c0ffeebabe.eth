@@ -1,28 +1,41 @@
-// Curve exchange: TokenExchange event plus settlement transfers.
-const selector='0x3df02124',eventTopic0='0x8b3e96f2b889fa771c53c981b40daf005f63f637f1869f707052d15a3dd97140',transferTopic='0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
+// Curve exchange: TokenExchange event plus ERC-20 or native ETH settlement.
+const selector='0x3df02124',eventTopic0='0x8b3e96f2b889fa771c53c981b40daf005f63f637f1869f707052d15a3dd97140';
+const transferTopic='0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef',zero='0x0000000000000000000000000000000000000000';
 const word=(d,i)=>d?.slice(2+i*64,2+(i+1)*64);
-const uint=w=>/^[0-9a-f]{64}$/.test(w)?BigInt('0x'+w):undefined;
-const addr=w=>/^0{24}[a-f0-9]{40}$/.test(w)?'0x'+w.slice(24):null;
+const uint=w=>typeof w==='string'&&/^[0-9a-f]{64}$/.test(w)?BigInt('0x'+w):undefined;
+const addr=w=>typeof w==='string'&&/^0{24}[a-f0-9]{40}$/.test(w)?'0x'+w.slice(24):null;
 const topicAddr=t=>typeof t==='string'&&/^0x[0-9a-f]{64}$/.test(t)?addr(t.slice(2)):null;
+const parseVal=v=>typeof v==='string'&&/^(?:0|[1-9]\d*|0x[0-9a-f]+)$/i.test(v)?BigInt(v):0n;
+const inSubtree=(ctx,n,l)=>{const os=l&&ctx.owners.get(l);if(!os)return false;for(const o of os)if(o===n||(n.path===''?o.path!=='':o.path.startsWith(n.path+',')))return true;return false;};
 export function discover(n,c,ctx){
  if(n.kind!=='call'||n.selector!==selector)return;
  const ev=ctx.uniqueLog(n,eventTopic0,(f,l)=>f===n&&l.emitter===n.target&&l.topics.length===2&&l.data?.length===2+4*64);
  if(!ev)return;
- const amountIn=uint(word(ev.data,1)),amountOut=uint(word(ev.data,3));
- if(!amountIn||!amountOut)return;
+ const soldId=uint(word(ev.data,0)),amountIn=uint(word(ev.data,1)),boughtId=uint(word(ev.data,2)),amountOut=uint(word(ev.data,3));
+ if(soldId===undefined||boughtId===undefined||soldId===boughtId||soldId>=128n||boughtId>=128n||!amountIn||!amountOut)return;
  const ins=[],outs=[];
  for(const l of ctx.byTopic.get(transferTopic)??[]){
-  if(l.topics.length!==3||!l.data||l.data.length!==66)continue;
-  const from=topicAddr(l.topics[1]),to=topicAddr(l.topics[2]),amount=word(l.data,0);
-  if(!from||!to||from===to||!uint(amount))continue;
-  const v=BigInt('0x'+amount);
+  if(!inSubtree(ctx,n,l)||l.idx>=ev.idx||l.topics.length!==3||l.data?.length!==66||l.emitter===zero)continue;
+  const from=topicAddr(l.topics[1]),to=topicAddr(l.topics[2]),v=uint(word(l.data,0));
+  if(!from||!to||from===to||from===zero||to===zero||!v)continue;
   if(to===n.target&&v===amountIn)ins.push({log:l,token:l.emitter,amount:v});
   if(from===n.target&&v===amountOut)outs.push({log:l,token:l.emitter,amount:v});
  }
- if(ins.length!==1||outs.length!==1)return;
- const i=ins[0],o=outs[0];
- if(i.log.idx>=ev.idx||o.log.idx>=ev.idx)return;
+ const val=parseVal(n.value);
+ let tokIn,tokOut;
+ const ids=[],roles=[];
+ if(val===amountIn&&ins.length===0){tokIn=zero;}
+ else if(val===0n&&ins.length===1){tokIn=ins[0].token;ids.push(ins[0].log.idx);roles.push('in');}
+ else return;
+ if(outs.length===1){tokOut=outs[0].token;ids.push(outs[0].log.idx);roles.push('out');}
+ else if(outs.length===0&&tokIn!==zero){
+  const ethOuts=n.children.filter(ch=>ch.valid&&ch.kind==='call'&&ch.sender===n.target&&ch.target===n.sender&&parseVal(ch.value)===amountOut);
+  if(ethOuts.length!==1)return;
+  tokOut=zero;
+ }else return;
+ if(tokIn===tokOut)return;
+ ids.push(ev.idx);roles.push('event');
  return {selector:n.selector,callPath:n.path,selectorTarget:n.target,poolAddress:n.target,poolId:null,innerSwapPath:null,
-  tokenIn:i.token,tokenOut:o.token,receiptIndices:[i.log.idx,o.log.idx,ev.idx].join(','),receiptRoles:['in','out','event'],
-  evidence:'curve-token-exchange',amountVenueInRaw:String(i.amount),amountPayerInRaw:String(i.amount),amountPoolOutRaw:String(o.amount),amountReceivedOutRaw:String(o.amount)};
+  tokenIn:tokIn,tokenOut:tokOut,receiptIndices:ids.join(','),receiptRoles:roles,
+  evidence:'curve-token-exchange',amountVenueInRaw:String(amountIn),amountPayerInRaw:String(amountIn),amountPoolOutRaw:String(amountOut),amountReceivedOutRaw:String(amountOut)};
 }

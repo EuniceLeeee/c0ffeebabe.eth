@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { Interface, ZeroAddress, toBeHex } from "ethers";
 import { defineSwapFamily } from "../venues/adapter-family-plugin.js";
 import { normalizeSelectorNativeExecutionDefinition } from "../venues/selector-native-definition.js";
-import { selectSingleExecution } from "../venues/selector-program-role.js";
+import { selectorExecutionPrograms, selectSingleExecution } from "../venues/selector-program-role.js";
 import { paidRankRoles as reservePaidRoles } from "../venues/selector-native/selector-022c0d9f-family/historical-ranking.js";
 import { compileSelectorNativeExecutionFamily } from "../venues/selector-native-family.js";
 import { createObservedExecutionMutation } from "../venues/observed-execution-mutation.js";
@@ -14,7 +14,7 @@ import { createSqlEdgePriceLogScopes } from "../venues/sql-edge-price-log-scopes
 
 type D=Record<string,any>;
 const raw=(s:string)=>JSON.parse(readFileSync(new URL(`../venues/selector-native/selector-${s}-family/selector-${s}.json`,import.meta.url),"utf8"));
-const pair=selectSingleExecution(normalizeSelectorNativeExecutionDefinition(raw("128acb08"))).program;
+const pair=selectorExecutionPrograms(normalizeSelectorNativeExecutionDefinition(raw("128acb08")))[0]!;
 const managed=normalizeSelectorNativeExecutionDefinition(raw("48c89491")),mp=selectSingleExecution(managed).program,scopes=createSqlEdgePriceLogScopes([managed]);
 const addr=(n:number)=>toBeHex(n,20),word=(n:number)=>toBeHex(n,32);
 const manager="0x000000000004444c5dc75cb358380d2e3de08a90",tok=addr(1),other=addr(2),a=addr(3),b=addr(4);

@@ -48,7 +48,7 @@ async function v3Input(reverse:boolean){
 }
 for(const reverse of [false,true])test(`V3 independent withLog witness issues startup-identical formal programs, reverse=${reverse}`,async()=>{
  const {input:x,counts}=await v3Input(reverse),trial=compileSqlTrialLegs(x),issued=await issueSelectorSourceRoutes(x);
- assert.equal(trial.legs.length,1,trial.issues.join('; '));assert.equal(issued.alternatives.length,1,issued.issues.join('; '));
+ assert.equal(trial.legs.length,2,trial.issues.join('; '));assert.equal(issued.alternatives.length,2,issued.issues.join('; '));
  assert.equal(counts().getterReads,0);assert(counts().codeReads>0);
  for(const i of issued.alternatives){
   assert.equal(i.program,trial.legs.find(t=>t.programKey===i.programKey)!.leg.program);

@@ -1,0 +1,209 @@
+{
+  "format": "selector-program/v1",
+  "id": "curve-add-liquidity-2coin-receiver",
+  "route": {
+    "id": "mint-lp"
+  },
+  "directOutput": true,
+  "steps": [
+    {
+      "id": "coin0",
+      "static": true,
+      "call": {
+        "target": "$target",
+        "signature": "function coins(uint256) view returns (address)",
+        "args": [
+          0
+        ],
+        "save": {
+          "coin0": 0
+        }
+      }
+    },
+    {
+      "id": "coin1",
+      "static": true,
+      "call": {
+        "target": "$target",
+        "signature": "function coins(uint256) view returns (address)",
+        "args": [
+          1
+        ],
+        "save": {
+          "coin1": 0
+        }
+      }
+    },
+    {
+      "id": "amounts",
+      "math": {
+        "model": "deposit2Amounts",
+        "inputs": {
+          "amountIn": {
+            "runtime": "amountIn"
+          },
+          "tokenIn": {
+            "op": "uint",
+            "args": [
+              "$route.tokenIn"
+            ]
+          },
+          "coin0": {
+            "runtime": "coin0"
+          },
+          "coin1": {
+            "runtime": "coin1"
+          }
+        },
+        "outputs": {
+          "amt0": "amt0",
+          "amt1": "amt1"
+        }
+      }
+    },
+    {
+      "id": "deposit",
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "verifyAllowance": true
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function add_liquidity(uint256[2], uint256, address)",
+        "args": [
+          [
+            {
+              "runtime": "amt0"
+            },
+            {
+              "runtime": "amt1"
+            }
+          ],
+          "$minAmountOut",
+          "$recipient"
+        ]
+      }
+    }
+  ],
+  "unchangedExternalTokens": true,
+  "unchangedNative": true,
+  "runtimeMath": {
+    "version": 1,
+    "entries": {
+      "deposit2Amounts": {
+        "model": "curve:deposit-2coin-amounts",
+        "version": 1
+      }
+    },
+    "models": [
+      {
+        "id": "curve:deposit-2coin-amounts",
+        "version": 1,
+        "inputs": [
+          "amountIn",
+          "coin0",
+          "coin1",
+          "tokenIn"
+        ],
+        "outputs": [
+          "amt0",
+          "amt1"
+        ],
+        "operations": [
+          {
+            "name": "is0",
+            "op": "eq",
+            "left": {
+              "input": "coin0"
+            },
+            "right": {
+              "input": "tokenIn"
+            }
+          },
+          {
+            "name": "is1",
+            "op": "eq",
+            "left": {
+              "input": "coin1"
+            },
+            "right": {
+              "input": "tokenIn"
+            }
+          },
+          {
+            "name": "matched",
+            "op": "add",
+            "left": {
+              "local": "is0"
+            },
+            "right": {
+              "local": "is1"
+            }
+          },
+          {
+            "name": "guardLo",
+            "op": "sub",
+            "left": {
+              "local": "matched"
+            },
+            "right": {
+              "constant": "1"
+            }
+          },
+          {
+            "name": "guardHi",
+            "op": "sub",
+            "left": {
+              "constant": "1"
+            },
+            "right": {
+              "local": "matched"
+            }
+          },
+          {
+            "name": "guard",
+            "op": "add",
+            "left": {
+              "local": "guardLo"
+            },
+            "right": {
+              "local": "guardHi"
+            }
+          },
+          {
+            "name": "raw0",
+            "op": "mul",
+            "left": {
+              "input": "amountIn"
+            },
+            "right": {
+              "local": "is0"
+            }
+          },
+          {
+            "name": "amt0",
+            "op": "add",
+            "left": {
+              "local": "raw0"
+            },
+            "right": {
+              "local": "guard"
+            }
+          },
+          {
+            "name": "amt1",
+            "op": "mul",
+            "left": {
+              "input": "amountIn"
+            },
+            "right": {
+              "local": "is1"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

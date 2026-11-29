@@ -19,7 +19,7 @@ const erc20 = new Interface(["function balanceOf(address) view returns(uint256)"
 const continuation = new Interface(["function continueRoute(uint256)"]);
 const variants = [
   { selector: "128acb08", callback: "uniswapV3SwapCallback", amountIndex: 2, directionIndex: 1, enabled: true },
-  { selector: "24b31a0c", callback: "swapCallback", amountIndex: 1, directionIndex: 2, enabled: false },
+  { selector: "24b31a0c", callback: "swapCallback", amountIndex: 1, directionIndex: 2, enabled: true },
 ];
 type Variant = typeof variants[number];
 type Mode = "funded" | "direct" | "deferred";

@@ -15,3 +15,26 @@ export function resolveEffectiveInputPathHops(env: NodeJS.ProcessEnv = process.e
     throw new Error("SEARCHER_EFFECTIVE_MAX_INPUT_PATH_HOPS must be a nonnegative integer");
   return effectiveInputPathHops(value === undefined ? undefined : Number(value));
 }
+
+/** True when `path[0]` is a preparatory Step-0 conversion `WETH -> F` (`F ∈ entryTokens`, `F != WETH`).
+ * That preparatory seed converts the WETH reference notional into a flash-loanable entry token
+ * and does not consume one of the formal input-path hops. */
+export function hasPreparatoryFlashSeed(
+  path: readonly { readonly tokenIn: string; readonly tokenOut: string }[],
+  weth: string,
+  entryTokens?: ReadonlySet<string>,
+): boolean {
+  if (!entryTokens || entryTokens.size === 0 || path.length === 0) return false;
+  const first = path[0]!;
+  const w = weth.toLowerCase();
+  const out = first.tokenOut.toLowerCase();
+  return first.tokenIn.toLowerCase() === w && out !== w && entryTokens.has(out);
+}
+
+export function formalInputPathHops(
+  path: readonly { readonly tokenIn: string; readonly tokenOut: string }[],
+  weth: string,
+  entryTokens?: ReadonlySet<string>,
+): number {
+  return hasPreparatoryFlashSeed(path, weth, entryTokens) ? path.length - 1 : path.length;
+}

@@ -20,7 +20,7 @@
       "asset-transfer-endpoint"
     ],
     "unclassifiedWatch": "each-block",
-    "discoveryRuleHash": "379b913404804438a511cac29494fc8700031e34bd3b1f540828b6085f55dd48"
+    "discoveryRuleHash": "45d408c588e43172ae6b57c8f8c82d372a6c7c0074a96e48bda43ee7f1465df6"
   },
   "programs": [
     {
@@ -85,29 +85,71 @@
                   "let": "r",
                   "value": {
                     "ep0": {
-                      "op": "lower",
+                      "op": "if",
                       "args": [
                         {
-                          "op": "address",
+                          "op": "sameAddress",
                           "args": [
                             {
-                              "op": "decodeCanonical",
+                              "op": "lower",
                               "args": [
-                                "endpointRead0",
-                                "coins(uint256)",
                                 {
-                                  "op": "get",
+                                  "op": "address",
                                   "args": [
                                     {
-                                      "op": "returned",
+                                      "op": "decodeCanonical",
                                       "args": [
-                                        "identity:ep0"
+                                        "endpointRead0",
+                                        "coins(uint256)",
+                                        {
+                                          "op": "get",
+                                          "args": [
+                                            {
+                                              "op": "returned",
+                                              "args": [
+                                                "identity:ep0"
+                                              ]
+                                            },
+                                            "data"
+                                          ]
+                                        },
+                                        0
+                                      ]
+                                    }
+                                  ]
+                                }
+                              ]
+                            },
+                            "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+                          ]
+                        },
+                        "0x0000000000000000000000000000000000000000",
+                        {
+                          "op": "lower",
+                          "args": [
+                            {
+                              "op": "address",
+                              "args": [
+                                {
+                                  "op": "decodeCanonical",
+                                  "args": [
+                                    "endpointRead0",
+                                    "coins(uint256)",
+                                    {
+                                      "op": "get",
+                                      "args": [
+                                        {
+                                          "op": "returned",
+                                          "args": [
+                                            "identity:ep0"
+                                          ]
+                                        },
+                                        "data"
                                       ]
                                     },
-                                    "data"
+                                    0
                                   ]
-                                },
-                                0
+                                }
                               ]
                             }
                           ]
@@ -115,29 +157,71 @@
                       ]
                     },
                     "ep1": {
-                      "op": "lower",
+                      "op": "if",
                       "args": [
                         {
-                          "op": "address",
+                          "op": "sameAddress",
                           "args": [
                             {
-                              "op": "decodeCanonical",
+                              "op": "lower",
                               "args": [
-                                "endpointRead1",
-                                "coins(uint256)",
                                 {
-                                  "op": "get",
+                                  "op": "address",
                                   "args": [
                                     {
-                                      "op": "returned",
+                                      "op": "decodeCanonical",
                                       "args": [
-                                        "identity:ep1"
+                                        "endpointRead1",
+                                        "coins(uint256)",
+                                        {
+                                          "op": "get",
+                                          "args": [
+                                            {
+                                              "op": "returned",
+                                              "args": [
+                                                "identity:ep1"
+                                              ]
+                                            },
+                                            "data"
+                                          ]
+                                        },
+                                        0
+                                      ]
+                                    }
+                                  ]
+                                }
+                              ]
+                            },
+                            "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+                          ]
+                        },
+                        "0x0000000000000000000000000000000000000000",
+                        {
+                          "op": "lower",
+                          "args": [
+                            {
+                              "op": "address",
+                              "args": [
+                                {
+                                  "op": "decodeCanonical",
+                                  "args": [
+                                    "endpointRead1",
+                                    "coins(uint256)",
+                                    {
+                                      "op": "get",
+                                      "args": [
+                                        {
+                                          "op": "returned",
+                                          "args": [
+                                            "identity:ep1"
+                                          ]
+                                        },
+                                        "data"
                                       ]
                                     },
-                                    "data"
+                                    0
                                   ]
-                                },
-                                0
+                                }
                               ]
                             }
                           ]
@@ -171,7 +255,8 @@
             "args": [
               "$binding.tokenOut"
             ]
-          }
+          },
+          "allowNativeToken": true
         }
       },
       "checks": [
@@ -259,29 +344,71 @@
                   "let": "r",
                   "value": {
                     "ep0": {
-                      "op": "lower",
+                      "op": "if",
                       "args": [
                         {
-                          "op": "address",
+                          "op": "sameAddress",
                           "args": [
                             {
-                              "op": "decodeCanonical",
+                              "op": "lower",
                               "args": [
-                                "endpointRead0",
-                                "coins(uint256)",
                                 {
-                                  "op": "get",
+                                  "op": "address",
                                   "args": [
                                     {
-                                      "op": "returned",
+                                      "op": "decodeCanonical",
                                       "args": [
-                                        "identity:ep0"
+                                        "endpointRead0",
+                                        "coins(uint256)",
+                                        {
+                                          "op": "get",
+                                          "args": [
+                                            {
+                                              "op": "returned",
+                                              "args": [
+                                                "identity:ep0"
+                                              ]
+                                            },
+                                            "data"
+                                          ]
+                                        },
+                                        0
+                                      ]
+                                    }
+                                  ]
+                                }
+                              ]
+                            },
+                            "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+                          ]
+                        },
+                        "0x0000000000000000000000000000000000000000",
+                        {
+                          "op": "lower",
+                          "args": [
+                            {
+                              "op": "address",
+                              "args": [
+                                {
+                                  "op": "decodeCanonical",
+                                  "args": [
+                                    "endpointRead0",
+                                    "coins(uint256)",
+                                    {
+                                      "op": "get",
+                                      "args": [
+                                        {
+                                          "op": "returned",
+                                          "args": [
+                                            "identity:ep0"
+                                          ]
+                                        },
+                                        "data"
                                       ]
                                     },
-                                    "data"
+                                    0
                                   ]
-                                },
-                                0
+                                }
                               ]
                             }
                           ]
@@ -289,29 +416,71 @@
                       ]
                     },
                     "ep1": {
-                      "op": "lower",
+                      "op": "if",
                       "args": [
                         {
-                          "op": "address",
+                          "op": "sameAddress",
                           "args": [
                             {
-                              "op": "decodeCanonical",
+                              "op": "lower",
                               "args": [
-                                "endpointRead1",
-                                "coins(uint256)",
                                 {
-                                  "op": "get",
+                                  "op": "address",
                                   "args": [
                                     {
-                                      "op": "returned",
+                                      "op": "decodeCanonical",
                                       "args": [
-                                        "identity:ep1"
+                                        "endpointRead1",
+                                        "coins(uint256)",
+                                        {
+                                          "op": "get",
+                                          "args": [
+                                            {
+                                              "op": "returned",
+                                              "args": [
+                                                "identity:ep1"
+                                              ]
+                                            },
+                                            "data"
+                                          ]
+                                        },
+                                        0
+                                      ]
+                                    }
+                                  ]
+                                }
+                              ]
+                            },
+                            "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+                          ]
+                        },
+                        "0x0000000000000000000000000000000000000000",
+                        {
+                          "op": "lower",
+                          "args": [
+                            {
+                              "op": "address",
+                              "args": [
+                                {
+                                  "op": "decodeCanonical",
+                                  "args": [
+                                    "endpointRead1",
+                                    "coins(uint256)",
+                                    {
+                                      "op": "get",
+                                      "args": [
+                                        {
+                                          "op": "returned",
+                                          "args": [
+                                            "identity:ep1"
+                                          ]
+                                        },
+                                        "data"
                                       ]
                                     },
-                                    "data"
+                                    0
                                   ]
-                                },
-                                0
+                                }
                               ]
                             }
                           ]
@@ -345,7 +514,8 @@
             "args": [
               "$binding.tokenOut"
             ]
-          }
+          },
+          "allowNativeToken": true
         }
       },
       "checks": [
@@ -508,12 +678,52 @@
             }
           },
           {
-            "id": "exchange",
+            "id": "exchangeNative",
+            "when": {
+              "op": "sameAddress",
+              "args": [
+                "$route.tokenIn",
+                "0x0000000000000000000000000000000000000000"
+              ]
+            },
+            "call": {
+              "target": "$target",
+              "signature": "function exchange(int128, int128, uint256, uint256) payable",
+              "args": [
+                {
+                  "runtime": "indexIn"
+                },
+                {
+                  "runtime": "indexOut"
+                },
+                {
+                  "runtime": "amountIn"
+                },
+                "$minAmountOut"
+              ],
+              "value": {
+                "runtime": "amountIn"
+              }
+            }
+          },
+          {
+            "id": "exchangeErc20",
+            "when": {
+              "op": "not",
+              "args": [
+                {
+                  "op": "sameAddress",
+                  "args": [
+                    "$route.tokenIn",
+                    "0x0000000000000000000000000000000000000000"
+                  ]
+                }
+              ]
+            },
             "approval": {
               "token": "$route.tokenIn",
               "spender": "$target",
               "mode": "exact-clear",
-              "requireBool": true,
               "verifyAllowance": true
             },
             "call": {
@@ -548,9 +758,6 @@
             "token": "$route.tokenOut",
             "account": "$recipient",
             "minimum": "$minAmountOut"
-          },
-          {
-            "kind": "unchanged-native"
           }
         ]
       },
@@ -579,13 +786,73 @@
             ],
             "operations": [
               {
+                "name": "inZ",
+                "op": "eq",
+                "left": {
+                  "input": "tokenIn"
+                },
+                "right": {
+                  "constant": "0"
+                }
+              },
+              {
+                "name": "inS",
+                "op": "mul",
+                "left": {
+                  "local": "inZ"
+                },
+                "right": {
+                  "constant": "1364068194842176056990105843868530818345537040110"
+                }
+              },
+              {
+                "name": "tIn",
+                "op": "add",
+                "left": {
+                  "input": "tokenIn"
+                },
+                "right": {
+                  "local": "inS"
+                }
+              },
+              {
+                "name": "outZ",
+                "op": "eq",
+                "left": {
+                  "input": "tokenOut"
+                },
+                "right": {
+                  "constant": "0"
+                }
+              },
+              {
+                "name": "outS",
+                "op": "mul",
+                "left": {
+                  "local": "outZ"
+                },
+                "right": {
+                  "constant": "1364068194842176056990105843868530818345537040110"
+                }
+              },
+              {
+                "name": "tOut",
+                "op": "add",
+                "left": {
+                  "input": "tokenOut"
+                },
+                "right": {
+                  "local": "outS"
+                }
+              },
+              {
                 "name": "inIs0",
                 "op": "eq",
                 "left": {
                   "input": "coin0"
                 },
                 "right": {
-                  "input": "tokenIn"
+                  "local": "tIn"
                 }
               },
               {
@@ -595,7 +862,7 @@
                   "input": "coin1"
                 },
                 "right": {
-                  "input": "tokenIn"
+                  "local": "tIn"
                 }
               },
               {
@@ -605,7 +872,7 @@
                   "input": "coin2"
                 },
                 "right": {
-                  "input": "tokenIn"
+                  "local": "tIn"
                 }
               },
               {
@@ -629,10 +896,20 @@
                 }
               },
               {
+                "name": "okIn",
+                "op": "eq",
+                "left": {
+                  "local": "inMatched"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
                 "name": "guardIn",
                 "op": "sub",
                 "left": {
-                  "local": "inMatched"
+                  "local": "okIn"
                 },
                 "right": {
                   "constant": "1"
@@ -675,7 +952,7 @@
                   "input": "coin0"
                 },
                 "right": {
-                  "input": "tokenOut"
+                  "local": "tOut"
                 }
               },
               {
@@ -685,7 +962,7 @@
                   "input": "coin1"
                 },
                 "right": {
-                  "input": "tokenOut"
+                  "local": "tOut"
                 }
               },
               {
@@ -695,7 +972,7 @@
                   "input": "coin2"
                 },
                 "right": {
-                  "input": "tokenOut"
+                  "local": "tOut"
                 }
               },
               {
@@ -749,10 +1026,20 @@
                 }
               },
               {
+                "name": "okOut",
+                "op": "eq",
+                "left": {
+                  "local": "outMatched"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
                 "name": "guardOut",
                 "op": "sub",
                 "left": {
-                  "local": "outMatched"
+                  "local": "okOut"
                 },
                 "right": {
                   "constant": "1"
@@ -836,6 +1123,7 @@
       "sourceRefreshPolicy": "on-touch",
       "projection": {
         "descriptor": {
+          "allowNativeToken": true,
           "pool": "$target",
           "tokenIn": {
             "op": "address",
@@ -914,6 +1202,30 @@
         ],
         "steps": [
           {
+            "id": "prepTokens",
+            "math": {
+              "model": "prepTokens",
+              "inputs": {
+                "tokenIn": {
+                  "op": "uint",
+                  "args": [
+                    "$route.tokenIn"
+                  ]
+                },
+                "tokenOut": {
+                  "op": "uint",
+                  "args": [
+                    "$route.tokenOut"
+                  ]
+                }
+              },
+              "outputs": {
+                "tIn": "tIn",
+                "tOut": "tOut"
+              }
+            }
+          },
+          {
             "id": "coin0",
             "static": true,
             "call": {
@@ -953,16 +1265,10 @@
                   "runtime": "coin1"
                 },
                 "tokenIn": {
-                  "op": "uint",
-                  "args": [
-                    "$route.tokenIn"
-                  ]
+                  "runtime": "tIn"
                 },
                 "tokenOut": {
-                  "op": "uint",
-                  "args": [
-                    "$route.tokenOut"
-                  ]
+                  "runtime": "tOut"
                 }
               },
               "outputs": {
@@ -1000,16 +1306,10 @@
                   "runtime": "accOut01"
                 },
                 "tokenIn": {
-                  "op": "uint",
-                  "args": [
-                    "$route.tokenIn"
-                  ]
+                  "runtime": "tIn"
                 },
                 "tokenOut": {
-                  "op": "uint",
-                  "args": [
-                    "$route.tokenOut"
-                  ]
+                  "runtime": "tOut"
                 }
               },
               "outputs": {
@@ -1047,16 +1347,10 @@
                   "runtime": "accOut012"
                 },
                 "tokenIn": {
-                  "op": "uint",
-                  "args": [
-                    "$route.tokenIn"
-                  ]
+                  "runtime": "tIn"
                 },
                 "tokenOut": {
-                  "op": "uint",
-                  "args": [
-                    "$route.tokenOut"
-                  ]
+                  "runtime": "tOut"
                 }
               },
               "outputs": {
@@ -1066,12 +1360,52 @@
             }
           },
           {
-            "id": "exchange",
+            "id": "exchangeNative",
+            "when": {
+              "op": "sameAddress",
+              "args": [
+                "$route.tokenIn",
+                "0x0000000000000000000000000000000000000000"
+              ]
+            },
+            "call": {
+              "target": "$target",
+              "signature": "function exchange(int128, int128, uint256, uint256) payable",
+              "args": [
+                {
+                  "runtime": "indexIn"
+                },
+                {
+                  "runtime": "indexOut"
+                },
+                {
+                  "runtime": "amountIn"
+                },
+                "$minAmountOut"
+              ],
+              "value": {
+                "runtime": "amountIn"
+              }
+            }
+          },
+          {
+            "id": "exchangeErc20",
+            "when": {
+              "op": "not",
+              "args": [
+                {
+                  "op": "sameAddress",
+                  "args": [
+                    "$route.tokenIn",
+                    "0x0000000000000000000000000000000000000000"
+                  ]
+                }
+              ]
+            },
             "approval": {
               "token": "$route.tokenIn",
               "spender": "$target",
               "mode": "exact-clear",
-              "requireBool": true,
               "verifyAllowance": true
             },
             "call": {
@@ -1106,15 +1440,16 @@
             "token": "$route.tokenOut",
             "account": "$recipient",
             "minimum": "$minAmountOut"
-          },
-          {
-            "kind": "unchanged-native"
           }
         ]
       },
       "runtimeMath": {
         "version": 1,
         "entries": {
+          "prepTokens": {
+            "model": "curve:prep-tokens",
+            "version": 1
+          },
           "pack01": {
             "model": "curve:4coin-pack01",
             "version": 1
@@ -1129,6 +1464,80 @@
           }
         },
         "models": [
+          {
+            "id": "curve:prep-tokens",
+            "version": 1,
+            "inputs": [
+              "tokenIn",
+              "tokenOut"
+            ],
+            "outputs": [
+              "tIn",
+              "tOut"
+            ],
+            "operations": [
+              {
+                "name": "inZ",
+                "op": "eq",
+                "left": {
+                  "input": "tokenIn"
+                },
+                "right": {
+                  "constant": "0"
+                }
+              },
+              {
+                "name": "inS",
+                "op": "mul",
+                "left": {
+                  "local": "inZ"
+                },
+                "right": {
+                  "constant": "1364068194842176056990105843868530818345537040110"
+                }
+              },
+              {
+                "name": "tIn",
+                "op": "add",
+                "left": {
+                  "input": "tokenIn"
+                },
+                "right": {
+                  "local": "inS"
+                }
+              },
+              {
+                "name": "outZ",
+                "op": "eq",
+                "left": {
+                  "input": "tokenOut"
+                },
+                "right": {
+                  "constant": "0"
+                }
+              },
+              {
+                "name": "outS",
+                "op": "mul",
+                "left": {
+                  "local": "outZ"
+                },
+                "right": {
+                  "constant": "1364068194842176056990105843868530818345537040110"
+                }
+              },
+              {
+                "name": "tOut",
+                "op": "add",
+                "left": {
+                  "input": "tokenOut"
+                },
+                "right": {
+                  "local": "outS"
+                }
+              }
+            ]
+          },
           {
             "id": "curve:4coin-pack01",
             "version": 1,
@@ -1635,6 +2044,7 @@
       "sourceRefreshPolicy": "on-touch",
       "projection": {
         "descriptor": {
+          "allowNativeToken": true,
           "pool": "$target",
           "tokenIn": {
             "op": "address",
@@ -1988,12 +2398,52 @@
             }
           },
           {
-            "id": "exchange",
+            "id": "exchangeNative",
+            "when": {
+              "op": "sameAddress",
+              "args": [
+                "$route.tokenIn",
+                "0x0000000000000000000000000000000000000000"
+              ]
+            },
+            "call": {
+              "target": "$target",
+              "signature": "function exchange(int128, int128, uint256, uint256) payable",
+              "args": [
+                {
+                  "runtime": "indexIn"
+                },
+                {
+                  "runtime": "indexOut"
+                },
+                {
+                  "runtime": "amountIn"
+                },
+                "$minAmountOut"
+              ],
+              "value": {
+                "runtime": "amountIn"
+              }
+            }
+          },
+          {
+            "id": "exchangeErc20",
+            "when": {
+              "op": "not",
+              "args": [
+                {
+                  "op": "sameAddress",
+                  "args": [
+                    "$route.tokenIn",
+                    "0x0000000000000000000000000000000000000000"
+                  ]
+                }
+              ]
+            },
             "approval": {
               "token": "$route.tokenIn",
               "spender": "$target",
               "mode": "exact-clear",
-              "requireBool": true,
               "verifyAllowance": true
             },
             "call": {
@@ -2028,9 +2478,6 @@
             "token": "$route.tokenOut",
             "account": "$recipient",
             "minimum": "$minAmountOut"
-          },
-          {
-            "kind": "unchanged-native"
           }
         ]
       },
@@ -2068,13 +2515,53 @@
             ],
             "operations": [
               {
+                "name": "inZ",
+                "op": "eq",
+                "left": {
+                  "input": "tokenIn"
+                },
+                "right": {
+                  "constant": "0"
+                }
+              },
+              {
+                "name": "inS",
+                "op": "mul",
+                "left": {
+                  "local": "inZ"
+                },
+                "right": {
+                  "constant": "1364068194842176056990105843868530818345537040110"
+                }
+              },
+              {
                 "name": "tIn",
                 "op": "add",
                 "left": {
                   "input": "tokenIn"
                 },
                 "right": {
+                  "local": "inS"
+                }
+              },
+              {
+                "name": "outZ",
+                "op": "eq",
+                "left": {
+                  "input": "tokenOut"
+                },
+                "right": {
                   "constant": "0"
+                }
+              },
+              {
+                "name": "outS",
+                "op": "mul",
+                "left": {
+                  "local": "outZ"
+                },
+                "right": {
+                  "constant": "1364068194842176056990105843868530818345537040110"
                 }
               },
               {
@@ -2084,7 +2571,7 @@
                   "input": "tokenOut"
                 },
                 "right": {
-                  "constant": "0"
+                  "local": "outS"
                 }
               }
             ]
@@ -2308,6 +2795,7 @@
       "sourceRefreshPolicy": "on-touch",
       "projection": {
         "descriptor": {
+          "allowNativeToken": true,
           "pool": "$target",
           "tokenIn": {
             "op": "address",
@@ -2808,12 +3296,52 @@
             }
           },
           {
-            "id": "exchange",
+            "id": "exchangeNative",
+            "when": {
+              "op": "sameAddress",
+              "args": [
+                "$route.tokenIn",
+                "0x0000000000000000000000000000000000000000"
+              ]
+            },
+            "call": {
+              "target": "$target",
+              "signature": "function exchange(int128, int128, uint256, uint256) payable",
+              "args": [
+                {
+                  "runtime": "indexIn"
+                },
+                {
+                  "runtime": "indexOut"
+                },
+                {
+                  "runtime": "amountIn"
+                },
+                "$minAmountOut"
+              ],
+              "value": {
+                "runtime": "amountIn"
+              }
+            }
+          },
+          {
+            "id": "exchangeErc20",
+            "when": {
+              "op": "not",
+              "args": [
+                {
+                  "op": "sameAddress",
+                  "args": [
+                    "$route.tokenIn",
+                    "0x0000000000000000000000000000000000000000"
+                  ]
+                }
+              ]
+            },
             "approval": {
               "token": "$route.tokenIn",
               "spender": "$target",
               "mode": "exact-clear",
-              "requireBool": true,
               "verifyAllowance": true
             },
             "call": {
@@ -2848,9 +3376,6 @@
             "token": "$route.tokenOut",
             "account": "$recipient",
             "minimum": "$minAmountOut"
-          },
-          {
-            "kind": "unchanged-native"
           }
         ]
       },
@@ -2888,13 +3413,53 @@
             ],
             "operations": [
               {
+                "name": "inZ",
+                "op": "eq",
+                "left": {
+                  "input": "tokenIn"
+                },
+                "right": {
+                  "constant": "0"
+                }
+              },
+              {
+                "name": "inS",
+                "op": "mul",
+                "left": {
+                  "local": "inZ"
+                },
+                "right": {
+                  "constant": "1364068194842176056990105843868530818345537040110"
+                }
+              },
+              {
                 "name": "tIn",
                 "op": "add",
                 "left": {
                   "input": "tokenIn"
                 },
                 "right": {
+                  "local": "inS"
+                }
+              },
+              {
+                "name": "outZ",
+                "op": "eq",
+                "left": {
+                  "input": "tokenOut"
+                },
+                "right": {
                   "constant": "0"
+                }
+              },
+              {
+                "name": "outS",
+                "op": "mul",
+                "left": {
+                  "local": "outZ"
+                },
+                "right": {
+                  "constant": "1364068194842176056990105843868530818345537040110"
                 }
               },
               {
@@ -2904,7 +3469,7 @@
                   "input": "tokenOut"
                 },
                 "right": {
-                  "constant": "0"
+                  "local": "outS"
                 }
               }
             ]
@@ -3128,6 +3693,7 @@
       "sourceRefreshPolicy": "on-touch",
       "projection": {
         "descriptor": {
+          "allowNativeToken": true,
           "pool": "$target",
           "tokenIn": {
             "op": "address",
@@ -3281,12 +3847,52 @@
             }
           },
           {
-            "id": "exchange",
+            "id": "exchangeNative",
+            "when": {
+              "op": "sameAddress",
+              "args": [
+                "$route.tokenIn",
+                "0x0000000000000000000000000000000000000000"
+              ]
+            },
+            "call": {
+              "target": "$target",
+              "signature": "function exchange(int128, int128, uint256, uint256) payable",
+              "args": [
+                {
+                  "runtime": "indexIn"
+                },
+                {
+                  "runtime": "indexOut"
+                },
+                {
+                  "runtime": "amountIn"
+                },
+                "$minAmountOut"
+              ],
+              "value": {
+                "runtime": "amountIn"
+              }
+            }
+          },
+          {
+            "id": "exchangeErc20",
+            "when": {
+              "op": "not",
+              "args": [
+                {
+                  "op": "sameAddress",
+                  "args": [
+                    "$route.tokenIn",
+                    "0x0000000000000000000000000000000000000000"
+                  ]
+                }
+              ]
+            },
             "approval": {
               "token": "$route.tokenIn",
               "spender": "$target",
               "mode": "exact-clear",
-              "requireBool": true,
               "verifyAllowance": true
             },
             "call": {
@@ -3321,9 +3927,6 @@
             "token": "$route.tokenOut",
             "account": "$recipient",
             "minimum": "$minAmountOut"
-          },
-          {
-            "kind": "unchanged-native"
           }
         ]
       },
@@ -3352,13 +3955,73 @@
             ],
             "operations": [
               {
+                "name": "inZ",
+                "op": "eq",
+                "left": {
+                  "input": "tokenIn"
+                },
+                "right": {
+                  "constant": "0"
+                }
+              },
+              {
+                "name": "inS",
+                "op": "mul",
+                "left": {
+                  "local": "inZ"
+                },
+                "right": {
+                  "constant": "1364068194842176056990105843868530818345537040110"
+                }
+              },
+              {
+                "name": "tIn",
+                "op": "add",
+                "left": {
+                  "input": "tokenIn"
+                },
+                "right": {
+                  "local": "inS"
+                }
+              },
+              {
+                "name": "outZ",
+                "op": "eq",
+                "left": {
+                  "input": "tokenOut"
+                },
+                "right": {
+                  "constant": "0"
+                }
+              },
+              {
+                "name": "outS",
+                "op": "mul",
+                "left": {
+                  "local": "outZ"
+                },
+                "right": {
+                  "constant": "1364068194842176056990105843868530818345537040110"
+                }
+              },
+              {
+                "name": "tOut",
+                "op": "add",
+                "left": {
+                  "input": "tokenOut"
+                },
+                "right": {
+                  "local": "outS"
+                }
+              },
+              {
                 "name": "inIs0",
                 "op": "eq",
                 "left": {
                   "input": "coin0"
                 },
                 "right": {
-                  "input": "tokenIn"
+                  "local": "tIn"
                 }
               },
               {
@@ -3368,7 +4031,7 @@
                   "input": "coin1"
                 },
                 "right": {
-                  "input": "tokenIn"
+                  "local": "tIn"
                 }
               },
               {
@@ -3378,7 +4041,7 @@
                   "input": "coin2"
                 },
                 "right": {
-                  "input": "tokenIn"
+                  "local": "tIn"
                 }
               },
               {
@@ -3458,7 +4121,7 @@
                   "input": "coin0"
                 },
                 "right": {
-                  "input": "tokenOut"
+                  "local": "tOut"
                 }
               },
               {
@@ -3468,7 +4131,7 @@
                   "input": "coin1"
                 },
                 "right": {
-                  "input": "tokenOut"
+                  "local": "tOut"
                 }
               },
               {
@@ -3478,7 +4141,7 @@
                   "input": "coin2"
                 },
                 "right": {
-                  "input": "tokenOut"
+                  "local": "tOut"
                 }
               },
               {
@@ -3629,6 +4292,7 @@
       "sourceRefreshPolicy": "on-touch",
       "projection": {
         "descriptor": {
+          "allowNativeToken": true,
           "pool": "$target",
           "tokenIn": {
             "op": "address",
@@ -3707,6 +4371,30 @@
         ],
         "steps": [
           {
+            "id": "prepTokens",
+            "math": {
+              "model": "prepTokens",
+              "inputs": {
+                "tokenIn": {
+                  "op": "uint",
+                  "args": [
+                    "$route.tokenIn"
+                  ]
+                },
+                "tokenOut": {
+                  "op": "uint",
+                  "args": [
+                    "$route.tokenOut"
+                  ]
+                }
+              },
+              "outputs": {
+                "tIn": "tIn",
+                "tOut": "tOut"
+              }
+            }
+          },
+          {
             "id": "coin0",
             "static": true,
             "call": {
@@ -3746,16 +4434,10 @@
                   "runtime": "coin1"
                 },
                 "tokenIn": {
-                  "op": "uint",
-                  "args": [
-                    "$route.tokenIn"
-                  ]
+                  "runtime": "tIn"
                 },
                 "tokenOut": {
-                  "op": "uint",
-                  "args": [
-                    "$route.tokenOut"
-                  ]
+                  "runtime": "tOut"
                 }
               },
               "outputs": {
@@ -3793,16 +4475,10 @@
                   "runtime": "accOut01"
                 },
                 "tokenIn": {
-                  "op": "uint",
-                  "args": [
-                    "$route.tokenIn"
-                  ]
+                  "runtime": "tIn"
                 },
                 "tokenOut": {
-                  "op": "uint",
-                  "args": [
-                    "$route.tokenOut"
-                  ]
+                  "runtime": "tOut"
                 }
               },
               "outputs": {
@@ -3840,16 +4516,10 @@
                   "runtime": "accOut012"
                 },
                 "tokenIn": {
-                  "op": "uint",
-                  "args": [
-                    "$route.tokenIn"
-                  ]
+                  "runtime": "tIn"
                 },
                 "tokenOut": {
-                  "op": "uint",
-                  "args": [
-                    "$route.tokenOut"
-                  ]
+                  "runtime": "tOut"
                 }
               },
               "outputs": {
@@ -3859,12 +4529,52 @@
             }
           },
           {
-            "id": "exchange",
+            "id": "exchangeNative",
+            "when": {
+              "op": "sameAddress",
+              "args": [
+                "$route.tokenIn",
+                "0x0000000000000000000000000000000000000000"
+              ]
+            },
+            "call": {
+              "target": "$target",
+              "signature": "function exchange(int128, int128, uint256, uint256) payable",
+              "args": [
+                {
+                  "runtime": "indexIn"
+                },
+                {
+                  "runtime": "indexOut"
+                },
+                {
+                  "runtime": "amountIn"
+                },
+                "$minAmountOut"
+              ],
+              "value": {
+                "runtime": "amountIn"
+              }
+            }
+          },
+          {
+            "id": "exchangeErc20",
+            "when": {
+              "op": "not",
+              "args": [
+                {
+                  "op": "sameAddress",
+                  "args": [
+                    "$route.tokenIn",
+                    "0x0000000000000000000000000000000000000000"
+                  ]
+                }
+              ]
+            },
             "approval": {
               "token": "$route.tokenIn",
               "spender": "$target",
               "mode": "exact-clear",
-              "requireBool": true,
               "verifyAllowance": true
             },
             "call": {
@@ -3899,15 +4609,16 @@
             "token": "$route.tokenOut",
             "account": "$recipient",
             "minimum": "$minAmountOut"
-          },
-          {
-            "kind": "unchanged-native"
           }
         ]
       },
       "runtimeMath": {
         "version": 1,
         "entries": {
+          "prepTokens": {
+            "model": "curve:prep-tokens",
+            "version": 1
+          },
           "pack01": {
             "model": "curve:int128-4coin-pack01",
             "version": 1
@@ -3922,6 +4633,80 @@
           }
         },
         "models": [
+          {
+            "id": "curve:prep-tokens",
+            "version": 1,
+            "inputs": [
+              "tokenIn",
+              "tokenOut"
+            ],
+            "outputs": [
+              "tIn",
+              "tOut"
+            ],
+            "operations": [
+              {
+                "name": "inZ",
+                "op": "eq",
+                "left": {
+                  "input": "tokenIn"
+                },
+                "right": {
+                  "constant": "0"
+                }
+              },
+              {
+                "name": "inS",
+                "op": "mul",
+                "left": {
+                  "local": "inZ"
+                },
+                "right": {
+                  "constant": "1364068194842176056990105843868530818345537040110"
+                }
+              },
+              {
+                "name": "tIn",
+                "op": "add",
+                "left": {
+                  "input": "tokenIn"
+                },
+                "right": {
+                  "local": "inS"
+                }
+              },
+              {
+                "name": "outZ",
+                "op": "eq",
+                "left": {
+                  "input": "tokenOut"
+                },
+                "right": {
+                  "constant": "0"
+                }
+              },
+              {
+                "name": "outS",
+                "op": "mul",
+                "left": {
+                  "local": "outZ"
+                },
+                "right": {
+                  "constant": "1364068194842176056990105843868530818345537040110"
+                }
+              },
+              {
+                "name": "tOut",
+                "op": "add",
+                "left": {
+                  "input": "tokenOut"
+                },
+                "right": {
+                  "local": "outS"
+                }
+              }
+            ]
+          },
           {
             "id": "curve:int128-4coin-pack01",
             "version": 1,
@@ -4428,6 +5213,7 @@
       "sourceRefreshPolicy": "on-touch",
       "projection": {
         "descriptor": {
+          "allowNativeToken": true,
           "pool": "$target",
           "tokenIn": {
             "op": "address",
@@ -4564,12 +5350,52 @@
             }
           },
           {
-            "id": "exchange",
+            "id": "exchangeNative",
+            "when": {
+              "op": "sameAddress",
+              "args": [
+                "$route.tokenIn",
+                "0x0000000000000000000000000000000000000000"
+              ]
+            },
+            "call": {
+              "target": "$target",
+              "signature": "function exchange(int128, int128, uint256, uint256) payable",
+              "args": [
+                {
+                  "runtime": "indexIn"
+                },
+                {
+                  "runtime": "indexOut"
+                },
+                {
+                  "runtime": "amountIn"
+                },
+                "$minAmountOut"
+              ],
+              "value": {
+                "runtime": "amountIn"
+              }
+            }
+          },
+          {
+            "id": "exchangeErc20",
+            "when": {
+              "op": "not",
+              "args": [
+                {
+                  "op": "sameAddress",
+                  "args": [
+                    "$route.tokenIn",
+                    "0x0000000000000000000000000000000000000000"
+                  ]
+                }
+              ]
+            },
             "approval": {
               "token": "$route.tokenIn",
               "spender": "$target",
               "mode": "exact-clear",
-              "requireBool": true,
               "verifyAllowance": true
             },
             "call": {
@@ -4604,9 +5430,6 @@
             "token": "$route.tokenOut",
             "account": "$recipient",
             "minimum": "$minAmountOut"
-          },
-          {
-            "kind": "unchanged-native"
           }
         ]
       },
@@ -4634,10 +5457,70 @@
             ],
             "operations": [
               {
-                "name": "inIs0",
+                "name": "s0",
                 "op": "eq",
                 "left": {
                   "input": "coin0"
+                },
+                "right": {
+                  "constant": "1364068194842176056990105843868530818345537040110"
+                }
+              },
+              {
+                "name": "k0",
+                "op": "sub",
+                "left": {
+                  "constant": "1"
+                },
+                "right": {
+                  "local": "s0"
+                }
+              },
+              {
+                "name": "c0",
+                "op": "mul",
+                "left": {
+                  "input": "coin0"
+                },
+                "right": {
+                  "local": "k0"
+                }
+              },
+              {
+                "name": "s1",
+                "op": "eq",
+                "left": {
+                  "input": "coin1"
+                },
+                "right": {
+                  "constant": "1364068194842176056990105843868530818345537040110"
+                }
+              },
+              {
+                "name": "k1",
+                "op": "sub",
+                "left": {
+                  "constant": "1"
+                },
+                "right": {
+                  "local": "s1"
+                }
+              },
+              {
+                "name": "c1",
+                "op": "mul",
+                "left": {
+                  "input": "coin1"
+                },
+                "right": {
+                  "local": "k1"
+                }
+              },
+              {
+                "name": "inIs0",
+                "op": "eq",
+                "left": {
+                  "local": "c0"
                 },
                 "right": {
                   "input": "tokenIn"
@@ -4647,7 +5530,7 @@
                 "name": "inIs1",
                 "op": "eq",
                 "left": {
-                  "input": "coin1"
+                  "local": "c1"
                 },
                 "right": {
                   "input": "tokenIn"
@@ -4697,7 +5580,7 @@
                 "name": "outIs0",
                 "op": "eq",
                 "left": {
-                  "input": "coin0"
+                  "local": "c0"
                 },
                 "right": {
                   "input": "tokenOut"
@@ -4707,7 +5590,7 @@
                 "name": "outIs1",
                 "op": "eq",
                 "left": {
-                  "input": "coin1"
+                  "local": "c1"
                 },
                 "right": {
                   "input": "tokenOut"
@@ -4801,6 +5684,7 @@
       "sourceRefreshPolicy": "on-touch",
       "projection": {
         "descriptor": {
+          "allowNativeToken": true,
           "pool": "$target",
           "tokenIn": {
             "op": "address",
@@ -4937,12 +5821,52 @@
             }
           },
           {
-            "id": "exchange",
+            "id": "exchangeNative",
+            "when": {
+              "op": "sameAddress",
+              "args": [
+                "$route.tokenIn",
+                "0x0000000000000000000000000000000000000000"
+              ]
+            },
+            "call": {
+              "target": "$target",
+              "signature": "function exchange(int128, int128, uint256, uint256) payable",
+              "args": [
+                {
+                  "runtime": "indexIn"
+                },
+                {
+                  "runtime": "indexOut"
+                },
+                {
+                  "runtime": "amountIn"
+                },
+                "$minAmountOut"
+              ],
+              "value": {
+                "runtime": "amountIn"
+              }
+            }
+          },
+          {
+            "id": "exchangeErc20",
+            "when": {
+              "op": "not",
+              "args": [
+                {
+                  "op": "sameAddress",
+                  "args": [
+                    "$route.tokenIn",
+                    "0x0000000000000000000000000000000000000000"
+                  ]
+                }
+              ]
+            },
             "approval": {
               "token": "$route.tokenIn",
               "spender": "$target",
               "mode": "exact-clear",
-              "requireBool": true,
               "verifyAllowance": true
             },
             "call": {
@@ -4977,9 +5901,6 @@
             "token": "$route.tokenOut",
             "account": "$recipient",
             "minimum": "$minAmountOut"
-          },
-          {
-            "kind": "unchanged-native"
           }
         ]
       },
@@ -5007,10 +5928,70 @@
             ],
             "operations": [
               {
-                "name": "inIs0",
+                "name": "s0",
                 "op": "eq",
                 "left": {
                   "input": "coin0"
+                },
+                "right": {
+                  "constant": "1364068194842176056990105843868530818345537040110"
+                }
+              },
+              {
+                "name": "k0",
+                "op": "sub",
+                "left": {
+                  "constant": "1"
+                },
+                "right": {
+                  "local": "s0"
+                }
+              },
+              {
+                "name": "c0",
+                "op": "mul",
+                "left": {
+                  "input": "coin0"
+                },
+                "right": {
+                  "local": "k0"
+                }
+              },
+              {
+                "name": "s1",
+                "op": "eq",
+                "left": {
+                  "input": "coin1"
+                },
+                "right": {
+                  "constant": "1364068194842176056990105843868530818345537040110"
+                }
+              },
+              {
+                "name": "k1",
+                "op": "sub",
+                "left": {
+                  "constant": "1"
+                },
+                "right": {
+                  "local": "s1"
+                }
+              },
+              {
+                "name": "c1",
+                "op": "mul",
+                "left": {
+                  "input": "coin1"
+                },
+                "right": {
+                  "local": "k1"
+                }
+              },
+              {
+                "name": "inIs0",
+                "op": "eq",
+                "left": {
+                  "local": "c0"
                 },
                 "right": {
                   "input": "tokenIn"
@@ -5020,7 +6001,7 @@
                 "name": "inIs1",
                 "op": "eq",
                 "left": {
-                  "input": "coin1"
+                  "local": "c1"
                 },
                 "right": {
                   "input": "tokenIn"
@@ -5070,7 +6051,7 @@
                 "name": "outIs0",
                 "op": "eq",
                 "left": {
-                  "input": "coin0"
+                  "local": "c0"
                 },
                 "right": {
                   "input": "tokenOut"
@@ -5080,7 +6061,7 @@
                 "name": "outIs1",
                 "op": "eq",
                 "left": {
-                  "input": "coin1"
+                  "local": "c1"
                 },
                 "right": {
                   "input": "tokenOut"
@@ -5174,6 +6155,7 @@
       "sourceRefreshPolicy": "on-touch",
       "projection": {
         "descriptor": {
+          "allowNativeToken": true,
           "pool": "$target",
           "tokenIn": {
             "op": "address",

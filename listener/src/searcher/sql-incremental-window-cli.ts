@@ -435,6 +435,33 @@ SELECT 'swapped' AS ok;`;
   };
 }
 
+export interface SelectorTxCensusUncoveredTarget {
+  readonly target: string;
+  readonly count: number;
+}
+
+export interface SelectorTxCensusEntry {
+  readonly selectorTxCount?: number;
+  readonly coveredTxCount?: number;
+  readonly fullyCoveredTxCount?: number;
+  readonly selectorCallCount?: number;
+  readonly preDedupDiscoveredCallCount: number;
+  readonly uncoveredTargets?: readonly SelectorTxCensusUncoveredTarget[];
+}
+
+export interface RawBigQuerySelectorCensusRow {
+  readonly selector: string;
+  readonly selectorTxCount?: string | number;
+  readonly coveredTxCount?: string | number;
+  readonly fullyCoveredTxCount?: string | number;
+  readonly selectorCallCount?: string | number;
+  readonly preDedupDiscoveredCallCount?: string | number;
+  readonly uncoveredTargets?: readonly {
+    readonly target: string;
+    readonly count: string | number;
+  }[];
+}
+
 export function augmentSqlWithHookDataState(sql: string, selectorOverride?: readonly string[]): string {
   const hookSelectTarget =
     "IF(COUNTIF(hookData IS NOT NULL)>0 AND MIN(hookData)=MAX(hookData), MIN(hookData), NULL) AS hookData,";
@@ -452,6 +479,296 @@ export function augmentSqlWithHookDataState(sql: string, selectorOverride?: read
     out = replaced;
   }
   return out;
+}
+
+/** Transform `renderIndependentTraceEdges` SQL into a pre-dedup call & tx parity census query
+ * reusing the exact `canonical_trace` + `traceFlows` `observedCalls` CTEs. */
+export function renderSelectorParityCensusSql(baseEdgeSql: string, selectors: readonly string[]): string {
+  const sorted = [...new Set(selectors.map((s) => s.toLowerCase()))].sort();
+  assert(sorted.length > 0, "renderSelectorParityCensusSql requires at least 1 selector");
+  for (const s of sorted) assert.match(s, /^0x[0-9a-f]{8}$/, `invalid selector: ${s}`);
+  const quoted = sorted.map((s) => `'${s}'`).join(",");
+
+  const splitMarker = "\n), observations AS (\n";
+  const splitIdx = baseEdgeSql.lastIndexOf(splitMarker);
+  assert(splitIdx > 0, "expected `), observations AS (` CTE boundary in renderIndependentTraceEdges SQL");
+  const head = baseEdgeSql.slice(0, splitIdx);
+
+  return `${head}
+), validSelectorCalls AS (
+  SELECT
+    t.tx_hash AS txHash,
+    LEFT(f.input, 10) AS selector,
+    f.trace_address AS callPath,
+    f.to_address AS target
+  FROM canonical_trace AS t
+  CROSS JOIN UNNEST(t.traces) AS f
+  WHERE t.receipt_status = 1
+    AND f.trace_type = 'call'
+    AND f.call_type = 'call'
+    AND f.status = 1
+    AND f.to_address IS NOT NULL
+    AND REGEXP_CONTAINS(f.to_address, r'^0x[0-9a-f]{40}$')
+    AND LEFT(f.input, 10) IN (${quoted})
+    AND NOT EXISTS (
+      SELECT 1 FROM UNNEST(t.traces) AS a
+      WHERE a.trace_address != ''
+        AND STARTS_WITH(f.trace_address, CONCAT(a.trace_address, ','))
+        AND (a.status != 1 OR (a.trace_type = 'call' AND a.call_type = 'staticcall'))
+    )
+), discoveredBySelector AS (
+  SELECT txHash, selector, callPath
+  FROM observedCalls
+  WHERE selector IN (${quoted})
+), callLevel AS (
+  SELECT
+    v.selector,
+    v.txHash,
+    v.callPath,
+    v.target,
+    COUNT(d.txHash) AS discoveredEdgesOnCall
+  FROM validSelectorCalls AS v
+  LEFT JOIN discoveredBySelector AS d
+    ON v.txHash = d.txHash AND v.selector = d.selector AND v.callPath = d.callPath
+  GROUP BY v.selector, v.txHash, v.callPath, v.target
+), txLevel AS (
+  SELECT
+    selector,
+    txHash,
+    COUNT(*) AS txSelectorCalls,
+    SUM(discoveredEdgesOnCall) AS txDiscoveredCalls,
+    COUNTIF(discoveredEdgesOnCall > 0) AS txCoveredCalls
+  FROM callLevel
+  GROUP BY selector, txHash
+), uncoveredByTarget AS (
+  SELECT
+    selector,
+    target,
+    COUNT(*) AS uncoveredCallCount
+  FROM callLevel
+  WHERE discoveredEdgesOnCall = 0
+  GROUP BY selector, target
+), uncoveredAgg AS (
+  SELECT
+    selector,
+    ARRAY_AGG(
+      STRUCT(target, uncoveredCallCount AS count)
+      ORDER BY uncoveredCallCount DESC, target ASC
+      LIMIT 25
+    ) AS uncoveredTargets
+  FROM uncoveredByTarget
+  GROUP BY selector
+), txAgg AS (
+  SELECT
+    selector,
+    COUNT(*) AS selectorTxCount,
+    COUNTIF(txDiscoveredCalls > 0) AS coveredTxCount,
+    COUNTIF(txDiscoveredCalls > 0 AND txCoveredCalls = txSelectorCalls) AS fullyCoveredTxCount,
+    SUM(txSelectorCalls) AS selectorCallCount,
+    SUM(txDiscoveredCalls) AS preDedupDiscoveredCallCount
+  FROM txLevel
+  GROUP BY selector
+)
+SELECT
+  s AS selector,
+  COALESCE(a.selectorTxCount, 0) AS selectorTxCount,
+  COALESCE(a.coveredTxCount, 0) AS coveredTxCount,
+  COALESCE(a.fullyCoveredTxCount, 0) AS fullyCoveredTxCount,
+  COALESCE(a.selectorCallCount, 0) AS selectorCallCount,
+  COALESCE(a.preDedupDiscoveredCallCount, 0) AS preDedupDiscoveredCallCount,
+  IFNULL(u.uncoveredTargets, ARRAY<STRUCT<target STRING, count INT64>>[]) AS uncoveredTargets
+FROM UNNEST([${quoted}]) AS s
+LEFT JOIN txAgg AS a ON a.selector = s
+LEFT JOIN uncoveredAgg AS u ON u.selector = s
+ORDER BY selector;`;
+}
+
+/** Lightweight trace-only call/tx census query (does NOT scan `logs` or invoke JS UDFs). */
+export function renderLightweightSelectorCallCensusSql(traceReadSql: string, selectors: readonly string[]): string {
+  const sorted = [...new Set(selectors.map((s) => s.toLowerCase()))].sort();
+  assert(sorted.length > 0, "renderLightweightSelectorCallCensusSql requires at least 1 selector");
+  for (const s of sorted) assert.match(s, /^0x[0-9a-f]{8}$/, `invalid selector: ${s}`);
+  const quoted = sorted.map((s) => `'${s}'`).join(",");
+
+  return `WITH canonical_trace AS (
+${traceReadSql}
+), validSelectorCalls AS (
+  SELECT
+    t.tx_hash AS txHash,
+    LEFT(f.input, 10) AS selector
+  FROM canonical_trace AS t
+  CROSS JOIN UNNEST(t.traces) AS f
+  WHERE t.receipt_status = 1
+    AND f.trace_type = 'call'
+    AND f.call_type = 'call'
+    AND f.status = 1
+    AND f.to_address IS NOT NULL
+    AND REGEXP_CONTAINS(f.to_address, r'^0x[0-9a-f]{40}$')
+    AND LEFT(f.input, 10) IN (${quoted})
+    AND NOT EXISTS (
+      SELECT 1 FROM UNNEST(t.traces) AS a
+      WHERE a.trace_address != ''
+        AND STARTS_WITH(f.trace_address, CONCAT(a.trace_address, ','))
+        AND (a.status != 1 OR (a.trace_type = 'call' AND a.call_type = 'staticcall'))
+    )
+), agg AS (
+  SELECT
+    selector,
+    COUNT(DISTINCT txHash) AS selectorTxCount,
+    COUNT(*) AS selectorCallCount
+  FROM validSelectorCalls
+  GROUP BY selector
+)
+SELECT
+  s AS selector,
+  COALESCE(a.selectorTxCount, 0) AS selectorTxCount,
+  COALESCE(a.selectorCallCount, 0) AS selectorCallCount
+FROM UNNEST([${quoted}]) AS s
+LEFT JOIN agg AS a ON a.selector = s
+ORDER BY selector;`;
+}
+
+export function normalizeBigQuerySelectorCensusRow(
+  raw: RawBigQuerySelectorCensusRow,
+): { readonly selector: string; readonly entry: Required<SelectorTxCensusEntry> } {
+  const selector = String(raw.selector).toLowerCase();
+  assert.match(selector, /^0x[0-9a-f]{8}$/, `invalid census selector: ${raw.selector}`);
+  const selectorTxCount = Number(raw.selectorTxCount ?? 0);
+  const coveredTxCount = Number(raw.coveredTxCount ?? 0);
+  const fullyCoveredTxCount = Number(raw.fullyCoveredTxCount ?? coveredTxCount);
+  const selectorCallCount = Number(raw.selectorCallCount ?? 0);
+  const preDedupDiscoveredCallCount = Number(raw.preDedupDiscoveredCallCount ?? 0);
+  assert(
+    Number.isSafeInteger(selectorTxCount) && selectorTxCount >= 0 &&
+    Number.isSafeInteger(coveredTxCount) && coveredTxCount >= 0 &&
+    selectorTxCount >= coveredTxCount &&
+    Number.isSafeInteger(fullyCoveredTxCount) && fullyCoveredTxCount >= 0 &&
+    coveredTxCount >= fullyCoveredTxCount &&
+    Number.isSafeInteger(selectorCallCount) && selectorCallCount >= 0 &&
+    Number.isSafeInteger(preDedupDiscoveredCallCount) && preDedupDiscoveredCallCount >= 0,
+    `invalid census counts for ${selector}`,
+  );
+  const uncoveredTargets = (raw.uncoveredTargets ?? [])
+    .map((u) => ({ target: String(u.target).toLowerCase(), count: Number(u.count) }))
+    .filter((u) => /^0x[0-9a-f]{40}$/.test(u.target) && Number.isSafeInteger(u.count) && u.count > 0)
+    .sort((a, b) => b.count - a.count || a.target.localeCompare(b.target));
+  return {
+    selector,
+    entry: {
+      selectorTxCount,
+      coveredTxCount,
+      fullyCoveredTxCount,
+      selectorCallCount,
+      preDedupDiscoveredCallCount,
+      uncoveredTargets,
+    },
+  };
+}
+
+/** Sum pre-dedup `observations` per selector from merged `upstream/edges.json` rows. */
+export function summarizeUpstreamObservationsBySelector(
+  edges: readonly Pick<UpstreamEdgeRow, "selector" | "observations">[],
+  selectors?: readonly string[],
+): Map<string, number> {
+  const out = new Map<string, number>();
+  for (const s of selectors ?? []) out.set(s.toLowerCase(), 0);
+  for (const e of edges) {
+    const sel = e.selector.toLowerCase();
+    const obs = Number(e.observations);
+    assert(Number.isSafeInteger(obs) && obs >= 0, `invalid edge observation count for ${sel}`);
+    out.set(sel, (out.get(sel) ?? 0) + obs);
+  }
+  return out;
+}
+
+/** Merge incremental pre-dedup selector call & tx counts across disjoint block windows,
+ * replacing any selectors in `replacedSelectors` with refreshed full-window counts. */
+export function mergeSelectorTxCounts(input: {
+  readonly selectors: readonly string[];
+  readonly prior?: Readonly<Record<string, SelectorTxCensusEntry>>;
+  readonly delta?: Readonly<Record<string, SelectorTxCensusEntry>>;
+  readonly replacedSelectors?: ReadonlySet<string>;
+  readonly replacement?: Readonly<Record<string, SelectorTxCensusEntry>>;
+  readonly maxUncoveredTargets?: number;
+}): Record<string, SelectorTxCensusEntry> {
+  const replaced = input.replacedSelectors ?? new Set<string>();
+  const limit = input.maxUncoveredTargets ?? 25;
+  const out: Record<string, SelectorTxCensusEntry> = {};
+
+  for (const rawSel of [...new Set(input.selectors.map((s) => s.toLowerCase()))].sort()) {
+    if (replaced.has(rawSel)) {
+      const rep = input.replacement?.[rawSel];
+      out[rawSel] = rep
+        ? {
+            ...(rep.selectorTxCount !== undefined ? { selectorTxCount: rep.selectorTxCount } : {}),
+            ...(rep.coveredTxCount !== undefined ? { coveredTxCount: rep.coveredTxCount } : {}),
+            ...(rep.fullyCoveredTxCount !== undefined ? { fullyCoveredTxCount: rep.fullyCoveredTxCount } : {}),
+            ...(rep.selectorCallCount !== undefined ? { selectorCallCount: rep.selectorCallCount } : {}),
+            preDedupDiscoveredCallCount: rep.preDedupDiscoveredCallCount,
+            uncoveredTargets: [...(rep.uncoveredTargets ?? [])].slice(0, limit),
+          }
+        : {
+            selectorTxCount: 0,
+            coveredTxCount: 0,
+            fullyCoveredTxCount: 0,
+            selectorCallCount: 0,
+            preDedupDiscoveredCallCount: 0,
+            uncoveredTargets: [],
+          };
+      continue;
+    }
+
+    const p = input.prior?.[rawSel];
+    const d = input.delta?.[rawSel];
+    const targetCounts = new Map<string, number>();
+    for (const item of [...(p?.uncoveredTargets ?? []), ...(d?.uncoveredTargets ?? [])]) {
+      const t = item.target.toLowerCase();
+      if (item.count > 0) targetCounts.set(t, (targetCounts.get(t) ?? 0) + item.count);
+    }
+    const uncoveredTargets = [...targetCounts.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .slice(0, limit)
+      .map(([target, count]) => ({ target, count }));
+
+    const hasTx = (p === undefined || p.selectorTxCount !== undefined) && (d === undefined || d.selectorTxCount !== undefined);
+    const hasCov = (p === undefined || p.coveredTxCount !== undefined) && (d === undefined || d.coveredTxCount !== undefined);
+    const hasFullCov = hasCov;
+    const hasCall = (p === undefined || p.selectorCallCount !== undefined) && (d === undefined || d.selectorCallCount !== undefined);
+
+    out[rawSel] = {
+      ...(hasTx ? { selectorTxCount: (p?.selectorTxCount ?? 0) + (d?.selectorTxCount ?? 0) } : {}),
+      ...(hasCov ? { coveredTxCount: (p?.coveredTxCount ?? 0) + (d?.coveredTxCount ?? 0) } : {}),
+      ...(hasFullCov
+        ? {
+            fullyCoveredTxCount:
+              (p?.fullyCoveredTxCount ?? p?.coveredTxCount ?? 0) +
+              (d?.fullyCoveredTxCount ?? d?.coveredTxCount ?? 0),
+          }
+        : {}),
+      ...(hasCall ? { selectorCallCount: (p?.selectorCallCount ?? 0) + (d?.selectorCallCount ?? 0) } : {}),
+      preDedupDiscoveredCallCount: (p?.preDedupDiscoveredCallCount ?? 0) + (d?.preDedupDiscoveredCallCount ?? 0),
+      uncoveredTargets,
+    };
+  }
+  return out;
+}
+
+async function dryRunBigQueryBytes(sql: string): Promise<bigint> {
+  const { googleApi } = await importScriptModule("selector-query-client.mjs");
+  const { BASE, LOCATION, PROJECT } = await importScriptModule("selector-trace-store.mjs");
+  const api = googleApi();
+  const dry = await api(`${BASE}/jobs`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      jobReference: { projectId: PROJECT, location: LOCATION },
+      configuration: {
+        dryRun: true,
+        query: { query: sql, useLegacySql: false },
+      },
+    }),
+  });
+  return BigInt(String(dry.statistics?.query?.totalBytesProcessed ?? "0"));
 }
 
 async function runBigQueryPaged<T>(
@@ -685,6 +1002,7 @@ export async function runIncrementalExport(options: {
   let deltaEdgeJobId: string | null = null;
   let deltaEdgeBytesBilled = "0";
   let deltaEdgeElapsedMs = 0;
+  let savedBaseDeltaSql: string | null = null;
 
   let replacementRows: UpstreamEdgeRow[] = [];
   let replacementJobId: string | null = null;
@@ -704,6 +1022,7 @@ export async function runIncrementalExport(options: {
       liveSelectorsOnly: true,
       fixedSource: { snapshotAt },
     });
+    savedBaseDeltaSql = baseDeltaSql;
     const deltaEdgeSql = augmentSqlWithHookDataState(baseDeltaSql);
     await fsp.writeFile(path.join(upstreamDir, "delta-query.sql"), deltaEdgeSql, { flag: "wx", mode: 0o644 });
 
@@ -901,6 +1220,180 @@ export async function runIncrementalExport(options: {
     mode: 0o644,
   });
 
+  console.error(`[5b/6] Building pre-dedup selector call/tx parity census -> ${outDir}/selector-tx-counts.json...`);
+  const upstreamObsBySelector = summarizeUpstreamObservationsBySelector(merged.edges, tradingSelectors);
+  const priorTxCountsPath = path.join(priorDir, "selector-tx-counts.json");
+  let priorTxCounts: Record<string, SelectorTxCensusEntry> | undefined;
+  if (fs.existsSync(priorTxCountsPath)) {
+    const rawPriorCounts = JSON.parse(await fsp.readFile(priorTxCountsPath, "utf8")) as Record<
+      string,
+      SelectorTxCensusEntry
+    >;
+    priorTxCounts = {};
+    for (const [k, v] of Object.entries(rawPriorCounts)) {
+      priorTxCounts[k.toLowerCase()] = v;
+    }
+  }
+
+  const unchangedSelectors = tradingSelectors
+    .map((s) => s.toLowerCase())
+    .filter((s) => !replacedSelectors.has(s));
+  const hasCompletePriorCensus =
+    priorTxCounts !== undefined &&
+    unchangedSelectors.every((s) => {
+      const entry = priorTxCounts![s];
+      return (
+        entry !== undefined &&
+        typeof entry.selectorTxCount === "number" &&
+        typeof entry.coveredTxCount === "number" &&
+        typeof entry.selectorCallCount === "number"
+      );
+    });
+
+  let selectorTxCountsDoc: Record<string, SelectorTxCensusEntry>;
+  let selectorTxCensusMode = "observations-only";
+  let selectorTxCensusBytesBilled = "0";
+  const selectorTxCensusJobIds: string[] = [];
+
+  if (tradingSelectors.length === 0) {
+    selectorTxCountsDoc = {};
+    selectorTxCensusMode = "empty";
+  } else if (hasCompletePriorCensus) {
+    let deltaCensus: Record<string, SelectorTxCensusEntry> | undefined;
+    let replacementCensus: Record<string, SelectorTxCensusEntry> | undefined;
+    let censusWithinBudget = true;
+
+    if (deltaWindow && savedBaseDeltaSql && unchangedSelectors.length > 0) {
+      const deltaCensusSql = renderSelectorParityCensusSql(savedBaseDeltaSql, unchangedSelectors);
+      const estDeltaBytes = await dryRunBigQueryBytes(deltaCensusSql);
+      if (estDeltaBytes <= options.maxBytes) {
+        const res = await runBigQueryPaged<RawBigQuerySelectorCensusRow>(
+          deltaCensusSql,
+          "delta_selector_census",
+          options.maxBytes,
+          (fields, r) => decodeRow(fields, r) as RawBigQuerySelectorCensusRow,
+        );
+        deltaCensus = {};
+        for (const rawRow of res.rows) {
+          const norm = normalizeBigQuerySelectorCensusRow(rawRow);
+          deltaCensus[norm.selector] = norm.entry;
+        }
+        selectorTxCensusBytesBilled = String(BigInt(selectorTxCensusBytesBilled) + BigInt(res.bytesBilled));
+        selectorTxCensusJobIds.push(res.jobId);
+      } else {
+        censusWithinBudget = false;
+      }
+    }
+
+    if (censusWithinBudget && replacedSelectors.size > 0) {
+      const refreshCensusSql = renderSelectorParityCensusSql(fullWindowSql, [...replacedSelectors]);
+      const estRefreshBytes = await dryRunBigQueryBytes(refreshCensusSql);
+      if (estRefreshBytes <= options.maxBytes) {
+        const res = await runBigQueryPaged<RawBigQuerySelectorCensusRow>(
+          refreshCensusSql,
+          "refresh_selector_census",
+          options.maxBytes,
+          (fields, r) => decodeRow(fields, r) as RawBigQuerySelectorCensusRow,
+        );
+        replacementCensus = {};
+        for (const rawRow of res.rows) {
+          const norm = normalizeBigQuerySelectorCensusRow(rawRow);
+          replacementCensus[norm.selector] = norm.entry;
+        }
+        selectorTxCensusBytesBilled = String(BigInt(selectorTxCensusBytesBilled) + BigInt(res.bytesBilled));
+        selectorTxCensusJobIds.push(res.jobId);
+      } else {
+        censusWithinBudget = false;
+      }
+    }
+
+    if (censusWithinBudget) {
+      selectorTxCountsDoc = mergeSelectorTxCounts({
+        selectors: tradingSelectors,
+        prior: priorTxCounts,
+        delta: deltaCensus,
+        replacedSelectors,
+        replacement: replacementCensus,
+      });
+      selectorTxCensusMode = deltaWindow ? "incremental-delta-merged" : "reused-prior";
+    } else {
+      selectorTxCountsDoc = Object.fromEntries(
+        tradingSelectors.map((s) => {
+          const sel = s.toLowerCase();
+          return [sel, { preDedupDiscoveredCallCount: upstreamObsBySelector.get(sel) ?? 0 }];
+        }),
+      );
+      selectorTxCensusMode = "observations-only-budget-capped";
+    }
+  } else {
+    const fullCensusSql = renderSelectorParityCensusSql(fullWindowSql, tradingSelectors);
+    const estFullBytes = await dryRunBigQueryBytes(fullCensusSql);
+    if (estFullBytes <= options.maxBytes) {
+      const res = await runBigQueryPaged<RawBigQuerySelectorCensusRow>(
+        fullCensusSql,
+        "full_selector_census",
+        options.maxBytes,
+        (fields, r) => decodeRow(fields, r) as RawBigQuerySelectorCensusRow,
+      );
+      selectorTxCountsDoc = {};
+      for (const rawRow of res.rows) {
+        const norm = normalizeBigQuerySelectorCensusRow(rawRow);
+        selectorTxCountsDoc[norm.selector] = norm.entry;
+      }
+      selectorTxCensusBytesBilled = res.bytesBilled;
+      selectorTxCensusJobIds.push(res.jobId);
+      selectorTxCensusMode = "full-window-backfill";
+    } else {
+      const lightSql = renderLightweightSelectorCallCensusSql(
+        fixedTraceRead(targetWindow, snapshotAt),
+        tradingSelectors,
+      );
+      const estLightBytes = await dryRunBigQueryBytes(lightSql);
+      if (estLightBytes <= options.maxBytes) {
+        const res = await runBigQueryPaged<{
+          selector: string;
+          selectorTxCount: string | number;
+          selectorCallCount: string | number;
+        }>(
+          lightSql,
+          "light_selector_call_census",
+          options.maxBytes,
+          (fields, r) =>
+            decodeRow(fields, r) as {
+              selector: string;
+              selectorTxCount: string | number;
+              selectorCallCount: string | number;
+            },
+        );
+        selectorTxCountsDoc = {};
+        for (const row of res.rows) {
+          const sel = String(row.selector).toLowerCase();
+          selectorTxCountsDoc[sel] = {
+            selectorTxCount: Number(row.selectorTxCount),
+            selectorCallCount: Number(row.selectorCallCount),
+            preDedupDiscoveredCallCount: upstreamObsBySelector.get(sel) ?? 0,
+          };
+        }
+        selectorTxCensusBytesBilled = res.bytesBilled;
+        selectorTxCensusJobIds.push(res.jobId);
+        selectorTxCensusMode = "lightweight-call-census";
+      } else {
+        selectorTxCountsDoc = Object.fromEntries(
+          tradingSelectors.map((s) => {
+            const sel = s.toLowerCase();
+            return [sel, { preDedupDiscoveredCallCount: upstreamObsBySelector.get(sel) ?? 0 }];
+          }),
+        );
+        selectorTxCensusMode = "observations-only-budget-capped";
+      }
+    }
+  }
+
+  const selectorTxCountsPath = path.join(outDir, "selector-tx-counts.json");
+  const selectorTxCountsText = JSON.stringify(selectorTxCountsDoc, null, 2) + "\n";
+  await fsp.writeFile(selectorTxCountsPath, selectorTxCountsText, { flag: "wx", mode: 0o644 });
+  const selectorTxCountsSha256 = sha256(selectorTxCountsText);
+
   console.error(`[6/6] Projecting & sealing runtime-input via exportIndependentLive...`);
   const mergedFundingPath = path.join(outDir, "funding-merged.json");
   const [upstreamSha256, previousSha256, fundingSha256] = await Promise.all([
@@ -983,6 +1476,12 @@ export async function runIncrementalExport(options: {
     deltaWindow,
     incrementalStats: merged.stats,
     deltaEdgeBytesBilled,
+    selectorTxCensus: {
+      mode: selectorTxCensusMode,
+      bytesBilled: selectorTxCensusBytesBilled,
+      jobIds: selectorTxCensusJobIds,
+      sha256: selectorTxCountsSha256,
+    },
     files: fileDigests,
     v4Stats: { v4Total, v4WithHookField, v4NonEmptyHook },
     selectorCounts: Object.fromEntries(tradingSelectors.map((s) => [s, bySelector[s] ?? 0])),

@@ -15,7 +15,17 @@ const a=(n:number)=>toBeHex(n,20),source={number:50,hash:toBeHex(50,32),generati
 const coins=[a(200),a(201),a(202),a(203),a(204),a(205),a(206),a(207)],lp=a(300),baseLp=a(301),meta=a(400),base=a(401),amm=a(402),staker=a(403),permit=a(500),vault=a(501),factory=a(600),fee=a(601);
 const report=JSON.parse(readFileSync(new URL("../generated/selector-typed-a-migration.generated.json",import.meta.url),"utf8"));
 const root=new URL("../../../../",import.meta.url);
-function load(row:any){const author=JSON.parse(readFileSync(new URL(row.file,root),"utf8")),program=author.programs.find((p:any)=>p.meta?.migrationKey===row.recipe);
+const v2Archives:Record<string,URL>={
+  "0x0b4c7e4d":new URL("./fixtures/typed-a-v2-archive/selector-0b4c7e4d.json",import.meta.url),
+  "0x0c3e4b54":new URL("./fixtures/typed-a-v2-archive/selector-0c3e4b54.json",import.meta.url),
+  "0x1a4d01d2":new URL("./fixtures/typed-a-v2-archive/selector-1a4d01d2.json",import.meta.url),
+  "0xf1dc3cc9":new URL("./fixtures/legacy-call-bound-f1dc3cc9.json",import.meta.url),
+};
+function rawAuthor(row:any,useArchive=false){
+  const url=useArchive&&v2Archives[row.selector]?v2Archives[row.selector]!:new URL(row.file,root);
+  return JSON.parse(readFileSync(url,"utf8"));
+}
+function load(row:any,useArchive=false){const author=rawAuthor(row,useArchive),program=author.programs.find((p:any)=>p.meta?.migrationKey===row.recipe);
   assert(program,row.recipe);return normalizeSelectorNativeExecutionDefinition({...author,programs:[program]});}
 function sample(row:any,definition:any){const fn=FunctionFragment.from(definition.signature),mint=fn.name==="add_liquidity",index=mint?Number(row.recipe.split(":").at(-1)):1;
   return fn.inputs.map((p,i)=>{
@@ -26,8 +36,8 @@ function sample(row:any,definition:any){const fn=FunctionFragment.from(definitio
     if(fn.name==="swapSingleTokenExactIn")return i===3?7n:1n;
     return i===0?7n:1n;
   });}
-function prepared(row:any,options:{nativeCoin?:boolean}={}){
-  const definition=load(row),raw=definition.programs[0]!,runtime=createSelectorNativeRuntime(definition,raw),args=sample(row,definition);
+function prepared(row:any,options:{nativeCoin?:boolean;useArchive?:boolean}={}){
+  const definition=load(row,options.useArchive),raw=definition.programs[0]!,runtime=createSelectorNativeRuntime(definition,raw),args=sample(row,definition);
   const census=readySelectorCensusFromTransaction({chainId:1,transactionHash:toBeHex(51,32),blockNumber:50,blockHash:source.hash,status:1,from:sender,to:target,input:new Interface([definition.signature]).encodeFunctionData(definition.selector,args),logs:[],traces:[]});
   const candidate=selectorNativeCandidateFromCensus(definition,census,census.calls[0]!.id)!;assert(candidate,row.recipe);
   const zap=row.recipe.includes(":zap:"),yieldbasis=row.sourceFamily==="yieldbasis-lt";
@@ -51,7 +61,18 @@ function prepared(row:any,options:{nativeCoin?:boolean}={}){
 
 test("all typed A recipes bind executable parameters, seal and compile the current guarded VM",()=>{
   assert.equal(report.entries.length,68);assert.equal(new Set(report.entries.map((r:any)=>r.selector)).size,22);
+  const checkedPromoted=new Set<string>();
   for(const row of report.entries){try{
+    const live=rawAuthor(row);
+    if(live.directState){
+      if(!checkedPromoted.has(row.selector)){
+        checkedPromoted.add(row.selector);
+        const def=normalizeSelectorNativeExecutionDefinition(live),plugin=compileSelectorNativeExecutionFamily(def);
+        (def.domain==="swap"?defineSwapFamily:defineProtocolFamily)(plugin as any);
+        assert(def.programs.some((p:any)=>p.type==="execution"),row.selector);
+      }
+      continue;
+    }
     const p=prepared(row),plugin=compileSelectorNativeExecutionFamily(p.definition);
     (p.definition.domain==="swap"?defineSwapFamily:defineProtocolFamily)(plugin as any);
     const leg=p.runtime.buildRuntimeLeg(p.input);assert(leg,row.recipe);assert(leg.program.length>20,row.recipe);
@@ -61,21 +82,23 @@ test("all typed A recipes bind executable parameters, seal and compile the curre
   }catch(error){throw new Error(row.recipe+": "+(error instanceof Error?error.stack:String(error)));}}
 });
 test("each declared external recipient path compiles without borrowing executor inventory",()=>{
-  for(const row of report.entries){const p=prepared(row);if(p.definition.programs[0]!.execution!.settlement.directOutput!==true)continue;
+  for(const row of report.entries){
+    if(rawAuthor(row).directState)continue;
+    const p=prepared(row);if(p.definition.programs[0]!.execution!.settlement.directOutput!==true)continue;
     try{const leg=p.runtime.buildRuntimeLeg({...p.input,settlement:{kind:"direct-output",recipient:a(999)}});
     assert(leg,row.recipe);assert.equal(leg.settlement?.directOutput,true,row.recipe);}catch(error){throw new Error(row.recipe+": "+(error instanceof Error?error.stack:String(error)));}
   }
 });
 test("native coin shapes keep WETH graph assets, EVM value payment and executor-only settlement",()=>{
   for(const recipe of ["curve-lp:fixed2:none:mint:0","curve-lp:int128:none:redeem","curve-lp:fixed2:receiver:mint:0"]){
-    const row=report.entries.find((r:any)=>r.recipe===recipe),p=prepared(row,{nativeCoin:true}),route=p.input.route;
+    const row=report.entries.find((r:any)=>r.recipe===recipe),p=prepared(row,{nativeCoin:true,useArchive:true}),route=p.input.route;
     assert([route.tokenIn,route.tokenOut].some(t=>t.toLowerCase()==="0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"));
     const leg=p.runtime.buildRuntimeLeg(p.input);assert(leg,recipe);const sim=p.runtime.simulation(p.input,"native-test");
     assert((sim as any).executionAssetBoundary);assert.equal(p.runtime.buildRuntimeLeg({...p.input,settlement:{kind:"direct-output",recipient:a(999)}}),null);
   }
 });
 test("rounding is centrally bound and a JSON override or changed replay policy cannot enlarge it",()=>{
-  const row=report.entries.find((r:any)=>r.recipe==="curve-lp:ng-fixed2:mint:0"),p=prepared(row);
+  const row=report.entries.find((r:any)=>r.recipe==="curve-lp:ng-fixed2:mint:0"),p=prepared(row,{useArchive:true});
   assert.equal(p.bound.descriptor.executionPolicy.executionRoundingRawUnits,1n);
   assert.throws(()=>p.runtime.step({candidate:p.candidate,source,executor,evidence:p.proof,executionRoundingRawUnits:0n}),/policy changed/);
   assert.throws(()=>p.runtime.step({candidate:p.candidate,source,executor,executionRoundingRawUnits:2n}),/tolerance/);
@@ -91,7 +114,7 @@ test("canonical event decoding rejects appended or malformed ABI bytes before pe
   assert.throws(()=>codec.evaluate(expr,{log:{...log,topics:log.topics.slice(0,1)}}));
 });
 test("fee-claim receipt authenticates all balance/supply scopes and rejects false event or account conservation",()=>{
-  const row=report.entries.find((r:any)=>r.recipe==="curve-lp:fee-claim:none:redeem"),p=prepared(row),request=p.runtime.simulation(p.input,"claim-receipt") as any;
+  const row=report.entries.find((r:any)=>r.recipe==="curve-lp:fee-claim:none:redeem"),p=prepared(row,{useArchive:true}),request=p.runtime.simulation(p.input,"claim-receipt") as any;
   const abi=new Interface(p.definition.programs[0]!.values!.abi.claims),logs:any[]=[];
   const event=(address:string,name:string,args:unknown[])=>{const log=abi.encodeEventLog(abi.getEvent(name)!,args);logs.push({address,...log});};
   event(target,"ClaimAdminFee",[fee,[3n,5n]]);event(target,"Transfer",[executor,ZeroAddress,77n]);

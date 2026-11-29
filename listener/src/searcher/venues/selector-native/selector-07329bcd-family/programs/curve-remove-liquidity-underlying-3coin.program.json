@@ -1,0 +1,185 @@
+{
+  "format": "selector-program/v1",
+  "id": "curve-remove-liquidity-underlying-3coin",
+  "poolField": true,
+  "route": {
+    "protocolAction": "redeem",
+    "checks": [
+      {
+        "assert": {
+          "op": "not",
+          "args": [
+            {
+              "op": "sameAddress",
+              "args": [
+                "$descriptor.tokenIn",
+                "0x0000000000000000000000000000000000000000"
+              ]
+            }
+          ]
+        },
+        "error": "curve remove_liquidity_one_coin requires nonzero ERC20 LP input"
+      },
+      {
+        "assert": {
+          "op": "not",
+          "args": [
+            {
+              "op": "sameAddress",
+              "args": [
+                "$descriptor.tokenOut",
+                "0x0000000000000000000000000000000000000000"
+              ]
+            }
+          ]
+        },
+        "error": "curve remove_liquidity_one_coin requires nonzero ERC20 coin output"
+      },
+      {
+        "assert": {
+          "op": "not",
+          "args": [
+            {
+              "op": "sameAddress",
+              "args": [
+                "$descriptor.tokenOut",
+                "$target"
+              ]
+            }
+          ]
+        },
+        "error": "curve remove_liquidity_one_coin output coin cannot equal pool"
+      }
+    ]
+  },
+  "directOutput": true,
+  "unchangedExternalTokens": true,
+  "unchangedNative": true,
+  "steps": [
+    {
+      "id": "coin2",
+      "static": true,
+      "call": {
+        "target": "$target",
+        "signature": "function underlying_coins(uint256) view returns (address)",
+        "args": [
+          2
+        ],
+        "save": {
+          "coin2": 0
+        }
+      }
+    },
+    {
+      "id": "index",
+      "math": {
+        "model": "coin2Index",
+        "inputs": {
+          "coin2": {
+            "runtime": "coin2"
+          },
+          "tokenOut": {
+            "op": "uint",
+            "args": [
+              "$route.tokenOut"
+            ]
+          }
+        },
+        "outputs": {
+          "coinIndex": "coinIndex"
+        }
+      }
+    },
+    {
+      "id": "redeem",
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "requireBool": false,
+        "verifyAllowance": true,
+        "when": {
+          "op": "not",
+          "args": [
+            {
+              "op": "sameAddress",
+              "args": [
+                "$route.tokenIn",
+                "$target"
+              ]
+            }
+          ]
+        }
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function remove_liquidity_one_coin(uint256, uint256, uint256, bool, address)",
+        "args": [
+          {
+            "runtime": "amountIn"
+          },
+          {
+            "runtime": "coinIndex"
+          },
+          "$minAmountOut",
+          true,
+          "$recipient"
+        ]
+      }
+    }
+  ],
+  "runtimeMath": {
+    "version": 1,
+    "entries": {
+      "coin2Index": {
+        "model": "curve:redeem-coin2-index",
+        "version": 1
+      }
+    },
+    "models": [
+      {
+        "id": "curve:redeem-coin2-index",
+        "version": 1,
+        "inputs": [
+          "coin2",
+          "tokenOut"
+        ],
+        "outputs": [
+          "coinIndex"
+        ],
+        "operations": [
+          {
+            "name": "isMatch",
+            "op": "eq",
+            "left": {
+              "input": "coin2"
+            },
+            "right": {
+              "input": "tokenOut"
+            }
+          },
+          {
+            "name": "gMatch",
+            "op": "sub",
+            "left": {
+              "local": "isMatch"
+            },
+            "right": {
+              "constant": "1"
+            }
+          },
+          {
+            "name": "coinIndex",
+            "op": "add",
+            "left": {
+              "constant": "2"
+            },
+            "right": {
+              "local": "gMatch"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

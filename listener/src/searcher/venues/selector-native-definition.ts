@@ -160,7 +160,7 @@ export function selectorNativeProgramKey(program: SelectorNativeProgram): string
     if (hit !== undefined) return hit;
   }
   const key = `parameters:${hashCanonical(program as any)}`;
-  if (program && typeof program === "object" && Object.isFrozen(program)) {
+  if (program && typeof program === "object" && deepFrozenNative.has(program)) {
     programKeyMemo.set(program, key);
   }
   return key;

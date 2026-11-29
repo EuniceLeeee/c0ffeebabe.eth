@@ -135,8 +135,27 @@ test("all 51 active swap/protocol families use header-only execution.source.json
     }
   }
 
-  assert.equal(activeCount, 50, `expected 50 active split execution families, found ${activeCount}`);
-  assert.deepEqual(multiProgramFamilies.sort(), ["0x1a4d01d2", "0x3df02124", "0x44ee1986", "0xa6417ed6", "0xb72df5de"]);
+  assert.equal(activeCount, 63, `expected 63 active split execution families, found ${activeCount}`);
+  assert.deepEqual(multiProgramFamilies.sort(), [
+    "0x029b2f34",
+    "0x07329bcd",
+    "0x081579a5",
+    "0x0b4c7e4d",
+    "0x0c3e4b54",
+    "0x0e08bda6",
+    "0x0fbcee6e",
+    "0x128acb08",
+    "0x1a4d01d2",
+    "0x24b31a0c",
+    "0x3df02124",
+    "0x44ee1986",
+    "0x4515cef3",
+    "0x75b96abc",
+    "0xa6417ed6",
+    "0xa7256d09",
+    "0xb72df5de",
+    "0xf1dc3cc9",
+  ]);
 });
 
 test("0xa6417ed6 resolves lending vs 3Pool MetaPool vs FraxBP MetaPool via BotVM trial & programKey cache", async () => {

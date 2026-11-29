@@ -5,7 +5,7 @@ import test from 'node:test';
 import {AbiCoder,Interface,keccak256,toBeHex} from 'ethers';
 import {compileSelectorExecutionSource, readSelectorProgramSourcesSync} from '../build-selector-execution-source.js';
 import {normalizeSelectorNativeExecutionDefinition as normalize} from '../venues/selector-native-definition.js';
-import {selectSingleExecution} from '../venues/selector-program-role.js';
+import {selectorExecutionPrograms} from '../venues/selector-program-role.js';
 import {compileSqlExecutionParamPlan} from '../venues/selector-native-execution-param-plan.js';
 import {compileSqlTrialLegs} from '../venues/selector-native-sql-trial.js';
 import {inspectRuntime} from './runtime-program-testkit.js';
@@ -46,29 +46,31 @@ function fixture(raw:any,reverse=false,tuple?:readonly string[],hookData?:string
  return {definition,edge,source,executor,transactionOrigin:origin};
 }
 
-test('all 5 migrated selectors compile to a single pure execution program with no binding flow',()=>{
+test('all 5 migrated selectors compile to pure execution programs with no binding flow',()=>{
  for(const raw of [v2,v3,v4,psmSell,psmBuy]){
   const d=normalize(compileSelectorExecutionSource(raw.exec,hash,undefined,raw.programs));
-  assert.equal(d.programs.length,1);
-  const p=selectSingleExecution(d).program;
-  assert.equal(p.type,'execution');assert(p.execution);assert(p.projection?.descriptor);
-  assert.equal(p.binding,undefined);assert.equal((p as any).executionProgramKeys,undefined);
-  assert.equal(p.projection.flow,undefined);assert.equal(p.projection.descriptorReads,undefined);
-  assert.equal(p.observations,undefined);
-  assert.equal(p.refreshPolicy,'on-touch');
+  const expectedCount=raw===v3?2:1;
+  assert.equal(d.programs.length,expectedCount);
+  for(const p of d.programs){
+   assert.equal(p.type,'execution');assert(p.execution);assert(p.projection?.descriptor);
+   assert.equal(p.binding,undefined);assert.equal((p as any).executionProgramKeys,undefined);
+   assert.equal(p.projection.flow,undefined);assert.equal(p.projection.descriptorReads,undefined);
+   assert.equal(p.observations,undefined);
+   assert.equal(p.refreshPolicy,'on-touch');
+  }
  }
  for(const raw of [v2,v3]){
   for(const reverse of [false,true]){
    const f=fixture(raw,reverse),r=compileSqlTrialLegs(f);
-   assert.equal(r.legs.length,1,r.issues.join('; '));assert.equal(r.complete,true);assert.deepEqual(r.issues,[]);
-   assert.equal(r.legs[0]!.tokenIn,f.edge.tokenIn);assert.equal(r.legs[0]!.tokenOut,f.edge.tokenOut);
+   assert.equal(r.legs.length,raw===v3?2:1,r.issues.join('; '));assert.equal(r.complete,true);assert.deepEqual(r.issues,[]);
+   for(const leg of r.legs){assert.equal(leg.tokenIn,f.edge.tokenIn);assert.equal(leg.tokenOut,f.edge.tokenOut);}
   }
  }
 });
 
 test('V3 keeps original callback authentication, receipt effects and fixed price limits byte for byte',()=>{
- const p=selectSingleExecution(normalize(compileSelectorExecutionSource(v3.exec,hash,undefined,v3.programs))).program;
- assert.equal(h(p.execution),'8805b59983820dbfe016be0c658fad78366c9bd2cded919e2a1d1efbccc63731');
+ const p=selectorExecutionPrograms(normalize(compileSelectorExecutionSource(v3.exec,hash,undefined,v3.programs)))[0]!;
+ assert.equal(h(p.execution),'56da82b4e3bca600377d6a0432fe8130d88a524b13e0c48c2cff1e85c8dfe66c');
  assert.equal((p.projection!.descriptor as Record<string,unknown>).fee,undefined);
  assert.equal((p.projection!.descriptor as Record<string,unknown>).tickSpacing,undefined);
 });
@@ -143,7 +145,7 @@ test('V4 single template encodes dynamic hookData from SQL edge into PoolManager
 });
 
 test('source recipes cannot smuggle old RPC binding or authored discovery authority',()=>{
- const compiledV3=selectSingleExecution(normalize(compileSelectorExecutionSource(v3.exec,hash,undefined,v3.programs))).program;
+ const compiledV3=selectorExecutionPrograms(normalize(compileSelectorExecutionSource(v3.exec,hash,undefined,v3.programs)))[0]!;
  for(const extra of [{flow:{}},{binding:{flow:{}}},{descriptorReads:[]},{ethCall:{}},
    {stateBinding:{poolNamespace:'contract-pool-id',authority:{version:1,steps:[]}}}]){
   assert.throws(()=>compileSelectorExecutionSource({...v3.exec,...extra},hash,undefined,v3.programs));

@@ -4,7 +4,7 @@ import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import {AbiCoder,keccak256} from 'ethers';
 import {normalizeSelectorNativeExecutionDefinition} from '../venues/selector-native-definition.js';
-import {selectSingleExecution} from '../venues/selector-program-role.js';
+import {selectExecutionPrograms,selectSingleExecution} from '../venues/selector-program-role.js';
 import {validateSqlExecutionParamHints as validate} from '../venues/selector-native-sql-param-hints.js';
 import {compileSqlExecutionParamPlan} from '../venues/selector-native-execution-param-plan.js';
 
@@ -34,11 +34,14 @@ function v4(){
   f.edge.poolId=keccak256(AbiCoder.defaultAbiCoder().encode(['address','address','uint24','int24','address'],Object.values(tuples)));
   f.edge.poolNamespace='contract-pool-id';f.evidence.innerSwapPath='0,0,1';return f;
 }
-test('single active V3 template validates direction-asset hints with zero execution-embedded getters',()=>{
-  const f=v3(),r=validate(f)!.recipes[0]!;
-  assert.equal(r.programKey,selectSingleExecution(f.definition).programKey);
-  assert.equal(r.verifiedTuple.size,0);
-  assert.equal(r.currentGetterChecks.length,0);
+test('active V3 templates validate direction-asset hints with zero execution-embedded getters',()=>{
+  const f=v3(),validated=validate(f)!,expected=selectExecutionPrograms(f.definition);
+  assert.equal(validated.recipes.length,expected.length);
+  for(const [i,r] of validated.recipes.entries()){
+    assert.equal(r.programKey,expected[i]!.programKey);
+    assert.equal(r.verifiedTuple.size,0);
+    assert.equal(r.currentGetterChecks.length,0);
+  }
 });
 test('pool-id-bound tuple yields five verified fields committed to full keccak256 poolId',()=>{
   const f=v4(),r=validate(f)!.recipes[0]!;
@@ -94,7 +97,7 @@ test('undefined/nonuniform falls back; mixed traces, different definition, recip
     if(mode==='direction')r.observed[1]!.value=r.observed[0]!.value;
     if(mode==='fixed')r.observed.push({key:'executor',kind:'argument',value:coin0});
     if(mode==='target')Object.assign(r.observed[0]!,{target:pool,calldata:'0xa9059cbb'});
-    if(mode==='index')r.index=1;
+    if(mode==='index')r.index=99;
     if(mode==='tx')f.evidence.txHash='0x12';
     assert.throws(()=>validate(f),/SQL parameter evidence/);
   }

@@ -1,0 +1,24 @@
+{
+  "format": "selector-execution-template/v1",
+  "selector": "0x07329bcd",
+  "signature": "function remove_liquidity_one_coin(uint256, uint256, uint256, bool, address)",
+  "domain": "protocol",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_07329BCD_ENABLED"
+  },
+  "state": {
+    "pool": "edge.poolAddress",
+    "assets": [
+      "edge.tokenIn",
+      "edge.tokenOut"
+    ],
+    "watch": "pool-touch",
+    "on": [
+      "call-target",
+      "log-emitter",
+      "asset-transfer-endpoint"
+    ],
+    "unclassifiedWatch": "each-block"
+  }
+}

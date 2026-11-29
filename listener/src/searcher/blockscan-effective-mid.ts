@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { keccak256, toUtf8Bytes } from "ethers";
+import { ADDR } from "../shared/constants/addresses.js";
 import { gasReferenceInput } from "./blockscan-amount-reference.js";
 import type { StrictProductionRuntimeSession } from "./strict-production-runtime-session.js";
 import type { CanonicalSource } from "./venues/adapter-request-program.js";
@@ -13,9 +14,10 @@ import type { TokenEdge } from "./planner/token-graph.js";
 import { observeAdapterRequests } from "./adapter-request-observation.js";
 import { startupFailedFundingEdge } from "./startup-prefix-failure.js";
 import type { EffectiveEthColumns } from "./blockscan-eth-view.js";
-import { DEFAULT_EFFECTIVE_INPUT_PATH_HOPS, effectiveInputPathHops,
+import { DEFAULT_EFFECTIVE_INPUT_PATH_HOPS, effectiveInputPathHops, formalInputPathHops,
+  hasPreparatoryFlashSeed, resolveEffectiveInputPathHops } from "./effective-input-path-policy.js";
+export { effectiveInputPathHops, formalInputPathHops, hasPreparatoryFlashSeed,
   resolveEffectiveInputPathHops } from "./effective-input-path-policy.js";
-export { effectiveInputPathHops, resolveEffectiveInputPathHops } from "./effective-input-path-policy.js";
 
 export type EffectivePricingInput = Pick<BlockScanStateSnapshot,
   "sourceBlock" | "sourceBlockHash" | "generation" | "pricingStateKeyByEdgeKey"> & {
@@ -98,6 +100,8 @@ export interface EffectiveMidSnapshot {
   readonly source: CanonicalSource;
   /** Omitted only by legacy snapshots, whose input-path policy was four. */
   readonly maxInputPathHops?: number;
+  /** Lowercased flash-loanable entry tokens eligible for preparatory Step-0 WETH seeding. */
+  readonly entryTokens?: readonly string[];
   readonly reference: "gas" | "default" | "fixed";
   /** Reference for newly quoted rows. Carried rows retain their original amounts. */
   readonly referenceWethInput: bigint;
@@ -118,6 +122,7 @@ export interface EffectiveAmountReference {
 const amountReferenceState = new WeakMap<EffectiveMidSnapshot, {
   readonly source: CanonicalSource;
   readonly weth: string;
+  readonly entrySet?: ReadonlySet<string>;
   readonly references: ReadonlyMap<string, EffectiveAmountReference>;
   /** Original authenticated samples admitted by this producer's existing
    * complete-activity/untouched carry path. The row's quotedAt never changes. */
@@ -150,6 +155,10 @@ const issuedRankingReceipts=new WeakSet<EffectiveExecutionVerification>();
 // The general replay reader can record what it validated, but cannot enable SQL pool pricing.
 const anchoredReplayGraphs=new WeakMap<EffectiveMidSnapshot,readonly TokenEdge[]>();
 const restoredReplayPoolOrigins=new WeakMap<EffectiveMidSnapshot,ReadonlyMap<string,EffectiveMidRow>>();
+const reconciledFromAnchored=new WeakMap<EffectiveMidSnapshot,EffectiveMidSnapshot>();
+export function isReconciledFromAnchoredEffectiveTable(anchored:EffectiveMidSnapshot|undefined,table:EffectiveMidSnapshot):boolean {
+  return anchored!==undefined && reconciledFromAnchored.get(table)===anchored;
+}
 export function effectiveHistoricalRankingHint(snapshot:EffectiveMidSnapshot,edge:TokenEdge):EffectiveHistoricalRankingHint|undefined {
   const entry=rankingState.get(snapshot)?.byId.get(blockScanEdgeKey(edge));
   return entry?.edge===edge ? entry.hint : undefined;
@@ -242,16 +251,21 @@ export function effectiveExecutionReceiptHash(row: EffectiveMidRow, reference: E
 /** Positive execution evidence belongs to the current price publication: a
  * fresh SIM or an original SIM carried through the producer's verified activity
  * boundary. Moving a table to another source cannot manufacture that authority. */
-export function effectiveRowExecutionVerified(snapshot: Pick<EffectiveMidSnapshot, "source" | "maxInputPathHops">,
+export function effectiveRowExecutionVerified(
+  snapshot: Pick<EffectiveMidSnapshot, "source" | "maxInputPathHops" | "entryTokens"> & { readonly weth?: string },
   row: EffectiveMidRow, edge: TokenEdge,
   reference: EffectiveAmountReference | undefined = rowAmountReferences.get(row)): boolean {
   const { source } = snapshot, policy = effectiveInputPathHops(snapshot.maxInputPathHops);
   const authority = amountReferenceState.get(snapshot as EffectiveMidSnapshot);
   if (authority && (authority.source.number !== source.number || authority.source.hash.toLowerCase() !== source.hash.toLowerCase() ||
       authority.source.generation !== source.generation)) return false;
+  const weth = (authority?.weth ?? snapshot.weth ?? ADDR.WETH).toLowerCase();
+  const entrySet = authority?.entrySet ??
+    (snapshot.entryTokens?.length ? new Set(snapshot.entryTokens.map(t => t.toLowerCase())) : undefined);
   const observed = row.quotedAt;
   const evidence = row.executionVerification;
-  if (!reference || reference.amountIn !== row.amountIn || reference.path.length > policy ||
+  if (!reference || reference.amountIn !== row.amountIn ||
+      formalInputPathHops(reference.path, weth, entrySet) > policy ||
       row.edgeId !== blockScanEdgeKey(edge) || row.instanceKey !== edgeInstanceKey(edge) ||
       row.tokenIn !== edge.tokenIn.toLowerCase() || row.tokenOut !== edge.tokenOut.toLowerCase() ||
       !observed || typeof observed.hash !== "string" || observed.number > source.number || observed.generation > source.generation ||
@@ -291,6 +305,7 @@ export interface EffectiveMidReplayState {
   readonly source?: CanonicalSource;
   readonly weth: string;
   readonly maxInputPathHops?: number;
+  readonly entryTokens?: readonly string[];
   readonly references: readonly EffectiveAmountReference[];
   readonly byToken: readonly (readonly [string, number])[];
   readonly byRow: readonly (readonly [string, number])[];
@@ -315,7 +330,9 @@ export function exportEffectiveMidReplayState(snapshot: EffectiveMidSnapshot): E
         return ref ? [[key, originRow, id(ref)] as const] : [];
       })
     : [];
-  return { version: 1, source: state.source, weth: state.weth, maxInputPathHops: effectiveInputPathHops(snapshot.maxInputPathHops), references,
+  return { version: 1, source: state.source, weth: state.weth, maxInputPathHops: effectiveInputPathHops(snapshot.maxInputPathHops),
+    ...(snapshot.entryTokens?.length ? { entryTokens: snapshot.entryTokens } : {}),
+    references,
     byToken: [...state.references].map(([token, reference]) => [token, id(reference)] as const),
     byRow: [...snapshot.rows].flatMap(([key, row]) => {
       const reference = rowAmountReferences.get(row);
@@ -327,6 +344,7 @@ export function exportEffectiveMidReplayState(snapshot: EffectiveMidSnapshot): E
 export interface EffectiveMidReplayDelta {
   readonly source: CanonicalSource;
   readonly maxInputPathHops?: number;
+  readonly entryTokens?: readonly string[];
   readonly reference: EffectiveMidSnapshot["reference"];
   readonly referenceWethInput: bigint;
   readonly wallMs: number;
@@ -361,6 +379,7 @@ export function exportEffectiveMidReplayDelta(snapshot: EffectiveMidSnapshot,
         row.quotedAt?.generation === old.quotedAt?.generation;
     });
   return { source: snapshot.source, maxInputPathHops: effectiveInputPathHops(snapshot.maxInputPathHops),
+    ...(snapshot.entryTokens?.length ? { entryTokens: snapshot.entryTokens } : {}),
     reference: snapshot.reference, referenceWethInput: snapshot.referenceWethInput,
     wallMs: snapshot.wallMs, removals: changes.removals,
     updates: changes.updates.map(([id, row]) => [id, row, rowAmountReferences.get(row) ?? null] as const),
@@ -382,18 +401,25 @@ export function restoreEffectiveMidReplayState(snapshot: EffectiveMidSnapshot,
   const anchored = state.source?.number === snapshot.source.number && state.source.hash.toLowerCase() === snapshot.source.hash.toLowerCase() &&
     state.source.generation === snapshot.source.generation;
   assert(state.source === undefined || anchored, "effective replay source anchor changed");
+  const mergedEntryTokens = [...new Set([...(snapshot.entryTokens ?? []), ...(state.entryTokens ?? [])]
+    .map(t => t.toLowerCase()).filter(t => t.length > 0 && t !== state.weth))].sort();
+  const entrySet = mergedEntryTokens.length > 0 ? new Set(mergedEntryTokens) : undefined;
   const verifiedExecutions = new Set<string>();
   const verifyOriginalExecution = (row: EffectiveMidRow, edge: TokenEdge, reference: EffectiveAmountReference) => {
     if (!row.quotedAt || (!anchored && (row.quotedAt.number !== snapshot.source.number ||
         row.quotedAt.hash.toLowerCase() !== snapshot.source.hash.toLowerCase() || row.quotedAt.generation !== snapshot.source.generation))) return false;
-    if (!effectiveRowExecutionVerified({ source: row.quotedAt, maxInputPathHops }, row, edge, reference)) return false;
+    if (!effectiveRowExecutionVerified({
+      source: row.quotedAt, maxInputPathHops, weth: state.weth,
+      ...(mergedEntryTokens.length ? { entryTokens: mergedEntryTokens } : {}),
+    }, row, edge, reference)) return false;
     for (const step of [...reference.path, row]) verifiedExecutions.add(step.executionVerification!.receiptHash);
     return true;
   };
   const graph = graphEdgeIndex(edges);
   const references = state.references.map(reference => {
     assert(typeof reference.amountIn === "bigint" && reference.amountIn > 0n &&
-      Array.isArray(reference.path) && reference.path.length <= maxInputPathHops, "invalid amount lineage");
+      Array.isArray(reference.path) &&
+      formalInputPathHops(reference.path, state.weth, entrySet) <= maxInputPathHops, "invalid amount lineage");
     let token = state.weth, output: bigint | undefined;
     const visited = new Set([token]);
     for (const [i, step] of reference.path.entries()) {
@@ -482,11 +508,128 @@ export function restoreEffectiveMidReplayState(snapshot: EffectiveMidSnapshot,
     rowAmountReferences.set(rawOrigin, reference.reference);
     replayOrigins.set(key, rawOrigin);
   }
-  amountReferenceState.set(snapshot, { source: Object.freeze({ ...snapshot.source }), weth: state.weth, references: tokens, verifiedExecutions });
+  amountReferenceState.set(snapshot, { source: Object.freeze({ ...snapshot.source }), weth: state.weth,
+    ...(entrySet ? { entrySet } : {}), references: tokens, verifiedExecutions });
   if(anchored){
     anchoredReplayGraphs.set(snapshot,edges);
     if(replayOrigins.size>0)restoredReplayPoolOrigins.set(snapshot,replayOrigins);
   }
+}
+
+/** One-cut Ready reconciliation for cross-live continuation when Ready changes
+ * (added/removed edges, updated discover.mjs, or updated program.json).
+ * Every compatible edge whose own quote/poolOrigin and full prefix retain valid
+ * paid-variant ownership stays bound (0 RPC); all other edges in the new Ready
+ * graph reset to "missing-valuation" and enter `unboundEdgeIds` for fresh quoting. */
+export function reconcileEffectiveMidSnapshotToReady(input: {
+  readonly priorSnapshot: EffectiveMidSnapshot;
+  readonly priorLineage: EffectiveMidReplayState;
+  readonly priorEdges: readonly TokenEdge[];
+  readonly nextEdges: readonly TokenEdge[];
+  readonly nextPricingStateKeyByEdgeKey?: ReadonlyMap<string, string>;
+  readonly weth: string;
+  readonly entryTokens?: ReadonlySet<string>;
+  readonly ownsPaidVariant: (edge: TokenEdge, variantId: string) => boolean;
+}): {
+  readonly snapshot: EffectiveMidSnapshot;
+  readonly retainedBoundEdgeIds: ReadonlySet<string>;
+  readonly unboundEdgeIds: ReadonlySet<string>;
+} {
+  restoreEffectiveMidReplayState(input.priorSnapshot, input.priorLineage, input.priorEdges, input.weth);
+  const priorState = amountReferenceState.get(input.priorSnapshot)!;
+  const priorReplayOrigins = restoredReplayPoolOrigins.get(input.priorSnapshot);
+  anchoredReplayGraphs.delete(input.priorSnapshot);
+  restoredReplayPoolOrigins.delete(input.priorSnapshot);
+  const nextIndex = graphEdgeIndex(input.nextEdges);
+  const maxInputPathHops = effectiveInputPathHops(input.priorSnapshot.maxInputPathHops);
+  const entryList = [...new Set([
+    ...(input.entryTokens ? [...input.entryTokens] : []),
+    ...(input.priorSnapshot.entryTokens ?? []),
+    ...(input.priorLineage.entryTokens ?? []),
+  ].map(t => t.toLowerCase()).filter(t => t.length > 0 && t !== priorState.weth))].sort();
+  const entrySet = entryList.length > 0 ? new Set(entryList) : undefined;
+  const stepRemainsBound = (step: EffectiveMidRow): boolean => {
+    const bound = nextIndex.get(step.edgeId);
+    const variant = step.executionVerification?.variantId;
+    return !!bound && !bound.leavesStandingPosition &&
+      bound.executionVerification === "startup-simulation" &&
+      (scannerConsumesEdge(bound) || !!input.nextPricingStateKeyByEdgeKey?.has(step.edgeId)) &&
+      step.instanceKey === edgeInstanceKey(bound) &&
+      step.tokenIn === bound.tokenIn.toLowerCase() &&
+      step.tokenOut === bound.tokenOut.toLowerCase() &&
+      !!variant && priorState.verifiedExecutions.has(step.executionVerification!.receiptHash) &&
+      input.ownsPaidVariant(bound, variant);
+  };
+  const nextRows = new Map<string, EffectiveMidRow>();
+  const nextReplayOrigins = new Map<string, EffectiveMidRow>();
+  const nextVerifiedExecutions = new Set<string>();
+  const retainedBoundEdgeIds = new Set<string>();
+  const unboundEdgeIds = new Set<string>();
+  for (const [id, edge] of nextIndex) {
+    if (!scannerConsumesEdge(edge) && !input.nextPricingStateKeyByEdgeKey?.has(id)) continue;
+    const instanceKey = edgeInstanceKey(edge);
+    const tokenIn = edge.tokenIn.toLowerCase();
+    const tokenOut = edge.tokenOut.toLowerCase();
+    if (edge.leavesStandingPosition && !input.nextPricingStateKeyByEdgeKey?.has(id)) {
+      nextRows.set(id, Object.freeze({ edgeId: id, instanceKey, tokenIn, tokenOut,
+        amountIn: null, amountOut: null, effectiveMid: null, status: "unsupported" }));
+      continue;
+    }
+    const rawRow = input.priorSnapshot.rows.get(id);
+    const candidate = rawRow?.status === "quoted" ? rawRow : priorReplayOrigins?.get(id);
+    const ref = candidate ? rowAmountReferences.get(candidate) : undefined;
+    const boundOk = !!candidate && candidate.status === "quoted" && !!ref &&
+      stepRemainsBound(candidate) && ref.path.every(stepRemainsBound) &&
+      effectiveRowExecutionVerified({
+        source: candidate.quotedAt!, maxInputPathHops, weth: priorState.weth,
+        ...(entryList.length ? { entryTokens: entryList } : {}),
+      }, candidate, edge, ref);
+    if (boundOk) {
+      retainedBoundEdgeIds.add(id);
+      for (const step of [...ref!.path, candidate!]) {
+        nextVerifiedExecutions.add(step.executionVerification!.receiptHash);
+      }
+      if (rawRow?.status === "quoted") {
+        nextRows.set(id, rawRow);
+      } else {
+        nextRows.set(id, Object.freeze({ edgeId: id, instanceKey, tokenIn, tokenOut,
+          amountIn: null, amountOut: null, effectiveMid: null, status: "missing-valuation" }));
+        nextReplayOrigins.set(id, candidate!);
+      }
+    } else {
+      unboundEdgeIds.add(id);
+      nextRows.set(id, Object.freeze({ edgeId: id, instanceKey, tokenIn, tokenOut,
+        amountIn: null, amountOut: null, effectiveMid: null, status: "missing-valuation" }));
+    }
+  }
+  const wethRoot = priorState.references.get(priorState.weth) ??
+    Object.freeze({ amountIn: input.priorSnapshot.referenceWethInput, path: Object.freeze([]) });
+  const nextTokens = new Map<string, EffectiveAmountReference>([[priorState.weth, wethRoot]]);
+  for (const [token, ref] of priorState.references) {
+    if (token === priorState.weth) continue;
+    if (ref.path.length > 0 &&
+        formalInputPathHops(ref.path, priorState.weth, entrySet) <= maxInputPathHops &&
+        ref.path.every(stepRemainsBound)) {
+      nextTokens.set(token, ref);
+      for (const step of ref.path) nextVerifiedExecutions.add(step.executionVerification!.receiptHash);
+    }
+  }
+  const snapshot: EffectiveMidSnapshot = Object.freeze({
+    source: Object.freeze({ ...input.priorSnapshot.source }),
+    maxInputPathHops,
+    ...(entryList.length ? { entryTokens: Object.freeze(entryList) } : {}),
+    reference: input.priorSnapshot.reference,
+    referenceWethInput: input.priorSnapshot.referenceWethInput,
+    rows: ownRows(nextRows, true),
+    complete: true,
+    wallMs: input.priorSnapshot.wallMs,
+  });
+  amountReferenceState.set(snapshot, { source: snapshot.source, weth: priorState.weth,
+    ...(entrySet ? { entrySet } : {}), references: nextTokens, verifiedExecutions: nextVerifiedExecutions });
+  anchoredReplayGraphs.set(snapshot, input.nextEdges);
+  if (nextReplayOrigins.size > 0) restoredReplayPoolOrigins.set(snapshot, nextReplayOrigins);
+  reconciledFromAnchored.set(snapshot, input.priorSnapshot);
+  return { snapshot, retainedBoundEdgeIds, unboundEdgeIds };
 }
 
 /** SQL native-store caller only, AFTER its exact read/anchor/producer checks and strict
@@ -733,6 +876,9 @@ export async function buildEffectiveMids(input: {
   readonly weth: string;
   /** Shared with startup input preparation; omitted uses the one process setting. */
   readonly maxInputPathHops?: number;
+  /** Flash-loanable entry tokens eligible for preparatory Step-0 WETH seeding (`0` formal hops)
+   * and Formal Hop-1 multi-entry selection (`WETH -> A` vs `F -> A`). */
+  readonly entryTokens?: ReadonlySet<string>;
   readonly gasCostWei: bigint | null;
   /** Explicit diagnostic notional. Omitted by live callers. */
   readonly fixedWethInput?: bigint;
@@ -804,6 +950,18 @@ export async function buildEffectiveMids(input: {
   const referenceWethInput = gasCostWei === null ? defaultInput :
     gasReferenceInput(gasCostWei, { num: 1n, den: 1n }, input.enumerationSpreadBps)!;
   const weth = input.weth.toLowerCase();
+  const entryList = input.entryTokens
+    ? [...new Set([...input.entryTokens].map(t => t.toLowerCase()).filter(t => t.length > 0 && t !== weth))].sort()
+    : input.previous?.entryTokens
+      ? [...new Set(input.previous.entryTokens.map(t => t.toLowerCase()).filter(t => t.length > 0 && t !== weth))].sort()
+      : undefined;
+  const entrySet = entryList && entryList.length > 0 ? new Set(entryList) : undefined;
+  const verifyContext = {
+    source,
+    maxInputPathHops,
+    weth,
+    ...(entryList?.length ? { entryTokens: entryList } : {}),
+  };
   const rawGraphEdges = (input.quoteGraph ?? pricing.graph).edges;
   const edges = graphEdgeIndex(rawGraphEdges);
   // A simple token path cannot use more distinct steps than the graph has
@@ -901,7 +1059,8 @@ export async function buildEffectiveMids(input: {
     if (result.inputReference !== undefined) {
       const prior = item.reference, actual = result.inputReference;
       if (!prior || result.pricingMethod !== "startup-simulation" ||
-          actual.path.length !== prior.path.length || actual.path.length > maxInputPathHops ||
+          actual.path.length !== prior.path.length ||
+          formalInputPathHops(actual.path, weth, entrySet) > maxInputPathHops ||
           typeof actual.amountIn !== "bigint" || actual.amountIn <= 0n) {
         throw new Error("simulation changed the requested input lineage");
       }
@@ -922,7 +1081,7 @@ export async function buildEffectiveMids(input: {
         if (!Number.isFinite(rate) || rate <= 0 || row.effectiveMid !== rate) {
           throw new Error("simulation input lineage has an invalid rate");
         }
-        if (edge.executionVerification === "startup-simulation" && !effectiveRowExecutionVerified({ source, maxInputPathHops },
+        if (edge.executionVerification === "startup-simulation" && !effectiveRowExecutionVerified(verifyContext,
           row, edge, { amountIn: row.amountIn, path: actual.path.slice(0, i) })) {
           throw new Error("simulation input lineage lacks current execution verification");
         }
@@ -949,7 +1108,7 @@ export async function buildEffectiveMids(input: {
     }
     const status = amountOut > 0n ? "quoted" : "no-output";
     if (status === "quoted" && item.edge.executionVerification === "startup-simulation" &&
-        !effectiveRowExecutionVerified({ source, maxInputPathHops }, {
+        !effectiveRowExecutionVerified(verifyContext, {
           edgeId: item.edgeId, instanceKey: edgeInstanceKey(item.edge), tokenIn: item.edge.tokenIn.toLowerCase(),
           tokenOut: item.edge.tokenOut.toLowerCase(), amountIn, amountOut, amountSpent: result.amountSpent,
           effectiveMid: rate, status, quotedAt: source, pricingMethod: result.pricingMethod,
@@ -1170,8 +1329,11 @@ export async function buildEffectiveMids(input: {
   const references = new Map<string, EffectiveAmountReference>([[weth,
     Object.freeze({ amountIn: referenceWethInput, path: Object.freeze([]) })]]);
   const pending = Array.from({ length: samplingDepthLimit + 1 }, () => new Map<string, EffectiveAmountReference>());
-  // Only #1 (physical resource disjointness) and #3 (defer self-colliding pool to next hop via
-  // another intermediate token; never switch to a runner-up pool on the same hop).
+  const sameWaveCandidates = [
+    new Map<string, EffectiveAmountReference[]>(),
+    new Map<string, EffectiveAmountReference[]>(),
+  ] as const;
+  const sameWaveFallbacks = new Map<string, readonly EffectiveAmountReference[]>();
   const deferredRef = new Map<string, EffectiveAmountReference>();
   const pendingDeferred = Array.from({ length: samplingDepthLimit + 1 }, () => new Map<string, EffectiveAmountReference>());
   const deferredSelfResource = new Map<string, number[]>();
@@ -1179,22 +1341,30 @@ export async function buildEffectiveMids(input: {
     a.amountIn > b.amountIn || (a.amountIn === b.amountIn &&
       a.path.map(row => row.edgeId).join("\n") < b.path.map(row => row.edgeId).join("\n"));
   const offer = (token: string, reference: EffectiveAmountReference) => {
-    if (reference.path.length === 0 || reference.path.length > samplingDepthLimit) return;
+    if (reference.path.length === 0) return;
+    const hops = formalInputPathHops(reference.path, weth, entrySet);
+    if (hops > samplingDepthLimit) return;
     if (!references.has(token)) {
-      const candidates = pending[reference.path.length]!;
+      const candidates = pending[hops]!;
       const prior = candidates.get(token);
       // Equal outputs use the complete edge path, independent of graph ordering
       // and asynchronous quote completion.
       if (!prior || betterReference(reference, prior)) {
         candidates.set(token, reference);
       }
+      if (entrySet && (hops === 0 || hops === 1)) {
+        let all = sameWaveCandidates[hops]!.get(token);
+        if (!all) { all = []; sameWaveCandidates[hops]!.set(token, all); }
+        all.push(reference);
+      }
       return;
     }
     const waiting = deferredSelfResource.get(token);
     const primary = references.get(token)!;
-    if (waiting && waiting.length > 0 && reference.path.length > primary.path.length) {
+    const primaryHops = formalInputPathHops(primary.path, weth, entrySet);
+    if (waiting && waiting.length > 0 && hops > primaryHops) {
       if (waiting.some(idx => !referenceSharesExplicitResource(reference, work[idx]!.edge))) {
-        const candidates = pendingDeferred[reference.path.length]!;
+        const candidates = pendingDeferred[hops]!;
         const prior = candidates.get(token);
         if (!prior || betterReference(reference, prior)) {
           candidates.set(token, reference);
@@ -1205,8 +1375,8 @@ export async function buildEffectiveMids(input: {
   const offerOutput = (row: EffectiveMidRow, reference: EffectiveAmountReference) => {
     if (row.status !== "quoted" || isPartialFillQuote(row.amountIn, row.amountSpent) ||
         edges.get(row.edgeId)!.leavesStandingPosition ||
-        reference.path.length >= maxInputPathHops || row.tokenOut === weth ||
-        row.tokenOut === row.tokenIn || reference.path.some(step => step.tokenIn === row.tokenOut)) return;
+        formalInputPathHops(reference.path, weth, entrySet) >= maxInputPathHops || row.tokenOut === weth ||
+        row.tokenOut === row.tokenIn || reference.path.some(step => step.tokenIn === row.tokenOut || step.tokenOut === row.tokenOut)) return;
     offer(row.tokenOut, Object.freeze({ amountIn: row.amountOut!,
       path: Object.freeze([...reference.path, row]) }));
   };
@@ -1244,12 +1414,13 @@ export async function buildEffectiveMids(input: {
           const n=neighbors.get(neighbor)!;n.delete(t);if(n.size<2)leaves.push(neighbor);
         }
       }
+      const bridgeDepthLimit=samplingDepthLimit+(entrySet?1:0);
       function depths(start:Set<string>,adj:Map<string,Set<string>>,stop?:string){
         const distance=new Map<string,number>();
-        let layer=start;for(let d=0;layer.size&&d<samplingDepthLimit;d++){
+        let layer=start;for(let d=0;layer.size&&d<bridgeDepthLimit;d++){
           const next=new Set<string>();
           for(const t of layer){if(distance.has(t))continue;distance.set(t,d);
-            if(t===stop||d+1>=samplingDepthLimit)continue;
+            if(t===stop||d+1>=bridgeDepthLimit)continue;
             for(const neighbor of adj.get(t)??[])if(!removed.has(neighbor)&&!distance.has(neighbor))next.add(neighbor);
           }layer=next;
         }return distance;
@@ -1259,7 +1430,7 @@ export async function buildEffectiveMids(input: {
       for(const r of rankingCandidates.values()){
         const t=r.hint.tokenIn,o=r.hint.tokenOut;
         if(t!==o&&o!==weth&&t!==soleDemand&&!removed.has(t)&&!removed.has(o)&&
-          (fromWeth.get(t)??Infinity)+1+(toDemand.get(o)??Infinity)<=samplingDepthLimit)
+          (fromWeth.get(t)??Infinity)+1+(toDemand.get(o)??Infinity)<=bridgeDepthLimit)
           bridges.add(r.hint.edgeId);
       }
     }
@@ -1301,12 +1472,14 @@ export async function buildEffectiveMids(input: {
       return true;
     };
     const propose=(token:string,ref:EffectiveAmountReference)=>{
-      if(token===weth||!wanted.has(token)||!ref.path.length||ref.path.length>samplingDepthLimit||
+      const refHops=formalInputPathHops(ref.path,weth,entrySet);
+      if(token===weth||!wanted.has(token)||!ref.path.length||refHops>samplingDepthLimit||
         ref.path[0]!.tokenIn!==weth||ref.path[0]!.amountIn!==referenceWethInput||ref.path[ref.path.length-1]!.tokenOut!==token||
         ref.path.some(s=>!edges.has(s.edgeId)||input.disabledEdgeIds?.has(s.edgeId)||edges.get(s.edgeId)!.leavesStandingPosition)||
         !hasSimpleTokens(ref.path))return;
       const prior=proposals.get(token);
-      if(!prior||ref.path.length<prior.path.length||(ref.path.length===prior.path.length&&ref.amountIn>prior.amountIn))proposals.set(token,ref);
+      const priorHops=prior?formalInputPathHops(prior.path,weth,entrySet):Infinity;
+      if(!prior||refHops<priorHops||(refHops===priorHops&&ref.amountIn>prior.amountIn))proposals.set(token,ref);
       const choices=paidChoices.get(token)??new Map<string,EffectiveAmountReference>();paidChoices.set(token,choices);
       const key=planKey(ref),same=choices.get(key);if(!same||ref.amountIn>same.amountIn)choices.set(key,ref);
     };
@@ -1314,19 +1487,23 @@ export async function buildEffectiveMids(input: {
     for(const r of requestedOrigins!.values()){
       const ref=rowAmountReferences.get(r)!;
       if(wanted.has(r.tokenIn))propose(r.tokenIn,ref);
-      if(wanted.has(r.tokenOut)&&r.amountOut!==null&&ref.path.length<samplingDepthLimit)
+      if(wanted.has(r.tokenOut)&&r.amountOut!==null&&formalInputPathHops(ref.path,weth,entrySet)<samplingDepthLimit)
         propose(r.tokenOut,{amountIn:r.amountOut,path:[...ref.path,r]});
     }
     for(const i of poolDirty){
       const token=work[i]!.tokenIn;
       let p=proposals.get(token);
       if(p&&referenceSharesExplicitResource(p,work[i]!.edge)){
-        const minLen = p.path.length + 1;
+        const pHops = formalInputPathHops(p.path, weth, entrySet);
+        const minHops = entrySet && pHops <= 1 ? pHops : pHops + 1;
         p=[...(paidChoices.get(token)?.values()??[])]
-          .filter(r=>r.path.length>=minLen && !referenceSharesExplicitResource(r,work[i]!.edge))
-          .sort((a,b)=>a.path.length-b.path.length||(b.amountIn>a.amountIn?1:b.amountIn<a.amountIn?-1:0))[0];
+          .filter(r=>formalInputPathHops(r.path,weth,entrySet)>=minHops && !referenceSharesExplicitResource(r,work[i]!.edge))
+          .sort((a,b)=>{
+            const da=formalInputPathHops(a.path,weth,entrySet),db=formalInputPathHops(b.path,weth,entrySet);
+            return da-db||(b.amountIn>a.amountIn?1:b.amountIn<a.amountIn?-1:0);
+          })[0];
       }
-      if(p)proposedAt[p.path.length]!.push(i);
+      if(p)proposedAt[formalInputPathHops(p.path,weth,entrySet)]!.push(i);
     }
   }
   if (!input.cascadeAmountChanges) {
@@ -1362,37 +1539,68 @@ export async function buildEffectiveMids(input: {
     if (indices) indices.push(index); else workByToken.set(token, [index]);
   }
 
+  const wethAll = workByToken.get(weth) ?? [];
+  const wethPrepIndices: number[] = [];
+  const wethNonPrepIndices: number[] = [];
+  if (entrySet && samplingDepthLimit > 0) {
+    for (const idx of wethAll) {
+      if (entrySet.has(work[idx]!.tokenOut) && !work[idx]!.edge.leavesStandingPosition) {
+        wethPrepIndices.push(idx);
+      } else {
+        wethNonPrepIndices.push(idx);
+      }
+    }
+  }
+  const usePrepStep = wethPrepIndices.length > 0;
+  const startWave = usePrepStep ? -1 : 0;
+
   if (diagnostic) diagnostic.setupMs = Math.max(0, performance.now() - diagnostic.startedAt);
   report();
   const progressTimer = input.onProgress ? setInterval(report, 5000) : undefined;
   progressTimer?.unref();
   try {
-  for (let depth = 0; depth <= samplingDepthLimit; depth++) {
+  for (let depth = startWave; depth <= samplingDepthLimit; depth++) {
     const planningStartedAt = diagnostic ? performance.now() : 0;
-    let layer: number[] = depth === 0 ? [...(workByToken.get(weth) ?? [])] : [];
-    for (const [token, reference] of pending[depth]!) {
-      if (!references.has(token)) {
-        references.set(token, reference);
-        for (const index of workByToken.get(token) ?? []) layer.push(index);
+    let layer: number[];
+    if (depth < 0) {
+      layer = [...wethPrepIndices];
+      if (poolPlan) layer = layer.filter(i => !rows[i]);
+    } else {
+      layer = depth === 0 ? (usePrepStep ? [...wethNonPrepIndices] : [...wethAll]) : [];
+      for (const [token, reference] of pending[depth]!) {
+        if (!references.has(token)) {
+          references.set(token, reference);
+          for (const index of workByToken.get(token) ?? []) layer.push(index);
+        }
       }
-    }
-    for (const [token, crossRef] of pendingDeferred[depth]!) {
-      deferredRef.set(token, crossRef);
-      const waiting = deferredSelfResource.get(token);
-      if (waiting && waiting.length > 0) {
-        const stillWaiting: number[] = [];
-        for (const idx of waiting) {
-          if (!referenceSharesExplicitResource(crossRef, work[idx]!.edge)) {
-            layer.push(idx);
-          } else {
-            stillWaiting.push(idx);
+      if (entrySet && (depth === 0 || depth === 1)) {
+        for (const [token, cands] of sameWaveCandidates[depth]!) {
+          if (cands.length > 1) {
+            const sorted = [...cands].sort((a, b) => betterReference(a, b) ? -1 : 1);
+            const primary = references.get(token);
+            const alts = sorted.filter(c => c !== primary);
+            if (alts.length > 0) sameWaveFallbacks.set(token, alts);
           }
         }
-        if (stillWaiting.length > 0) deferredSelfResource.set(token, stillWaiting);
-        else deferredSelfResource.delete(token);
       }
+      for (const [token, crossRef] of pendingDeferred[depth]!) {
+        deferredRef.set(token, crossRef);
+        const waiting = deferredSelfResource.get(token);
+        if (waiting && waiting.length > 0) {
+          const stillWaiting: number[] = [];
+          for (const idx of waiting) {
+            if (!referenceSharesExplicitResource(crossRef, work[idx]!.edge)) {
+              layer.push(idx);
+            } else {
+              stillWaiting.push(idx);
+            }
+          }
+          if (stillWaiting.length > 0) deferredSelfResource.set(token, stillWaiting);
+          else deferredSelfResource.delete(token);
+        }
+      }
+      if (poolPlan) layer = [...new Set([...layer, ...proposedAt[depth]!])].filter(i => !rows[i]);
     }
-    if(poolPlan)layer=[...new Set([...layer,...proposedAt[depth]!])].filter(i=>!rows[i]);
     // Preserve graph order within a layer, including preparation/dispatch order.
     layer.sort((a, b) => a - b);
     const activeLayer: number[] = [];
@@ -1402,15 +1610,26 @@ export async function buildEffectiveMids(input: {
       const token = item.tokenIn;
       let reference: EffectiveAmountReference | undefined = references.get(token) ?? proposals.get(token);
       if (!reference || referenceSharesExplicitResource(reference, item.edge)) {
-        const baseLen = reference ? reference.path.length : 0;
+        const baseHops = reference ? formalInputPathHops(reference.path, weth, entrySet) : 0;
+        const sameWaveAlt = reference && entrySet && baseHops <= 1
+          ? sameWaveFallbacks.get(token)?.find(cand => !referenceSharesExplicitResource(cand, item.edge))
+          : undefined;
         const crossHop = deferredRef.get(token);
-        const validCrossHop = crossHop && crossHop.path.length > baseLen && !referenceSharesExplicitResource(crossHop, item.edge)
-          ? crossHop
-          : (poolPlan
-            ? [...(paidChoices.get(token)?.values() ?? [])]
-                .filter(r => r.path.length > baseLen && !referenceSharesExplicitResource(r, item.edge))
-                .sort((a, b) => a.path.length - b.path.length || (b.amountIn > a.amountIn ? 1 : b.amountIn < a.amountIn ? -1 : 0))[0]
-            : undefined);
+        const validCrossHop = sameWaveAlt ??
+          (crossHop && formalInputPathHops(crossHop.path, weth, entrySet) > baseHops && !referenceSharesExplicitResource(crossHop, item.edge)
+            ? crossHop
+            : (poolPlan
+              ? [...(paidChoices.get(token)?.values() ?? [])]
+                  .filter(r => {
+                    const rHops = formalInputPathHops(r.path, weth, entrySet);
+                    const minHops = entrySet && baseHops <= 1 ? baseHops : baseHops + 1;
+                    return rHops >= minHops && !referenceSharesExplicitResource(r, item.edge);
+                  })
+                  .sort((a, b) => {
+                    const da = formalInputPathHops(a.path, weth, entrySet), db = formalInputPathHops(b.path, weth, entrySet);
+                    return da - db || (b.amountIn > a.amountIn ? 1 : b.amountIn < a.amountIn ? -1 : 0);
+                  })[0]
+              : undefined));
         if (validCrossHop) {
           reference = validCrossHop;
         } else {
@@ -1433,8 +1652,8 @@ export async function buildEffectiveMids(input: {
         // even if settlement succeeded. All references at this depth are final;
         // pending references at the NEXT depth still compete on actual output.
         const out = item.edge.tokenOut.toLowerCase();
-        if (references.has(out) || reference.path.length >= samplingDepthLimit ||
-            reference.path.some(step => step.tokenIn === out)) {
+        if (references.has(out) || formalInputPathHops(reference.path, weth, entrySet) >= samplingDepthLimit ||
+            reference.path.some(step => step.tokenIn === out || step.tokenOut === out)) {
           rankOnly.set(item.edgeId, bridge);
           unavailable(index, "missing-valuation");
           continue; // No current amount, lineage or receipt on a ranking-only row.
@@ -1493,7 +1712,10 @@ export async function buildEffectiveMids(input: {
             (blocked??=new Set()).add(planKey(request.reference,hop+1));
             alternatives??=[...(paidChoices.get(item.edge.tokenIn.toLowerCase())?.values()??[])]
               .filter(r=>!referenceSharesExplicitResource(r,item.edge))
-              .sort((a,b)=>b.path.length-a.path.length||(a.amountIn>b.amountIn?1:a.amountIn<b.amountIn?-1:0));
+              .sort((a,b)=>{
+                const da=formalInputPathHops(a.path,weth,entrySet),db=formalInputPathHops(b.path,weth,entrySet);
+                return db-da||(a.amountIn>b.amountIn?1:a.amountIn<b.amountIn?-1:0);
+              });
             let alt:EffectiveAmountReference|undefined;
             while(alternatives.length&&!closed()){
               const candidate=alternatives.pop()!;
@@ -1537,6 +1759,7 @@ export async function buildEffectiveMids(input: {
     ? []
     : [...previousRows.keys()].filter(key => !presentKeysSet.has(key));
   const snapshot: EffectiveMidSnapshot = Object.freeze({ source, maxInputPathHops,
+    ...(entryList?.length ? { entryTokens: Object.freeze(entryList) } : {}),
     reference: input.fixedWethInput !== undefined ? "fixed" : gasCostWei === null ? "default" : "gas",
     referenceWethInput, rows: ownRows(deltaMap(previousRows, updates, removals),
       updates.length > 0 || removals.length > 0 || !canReuse),
@@ -1544,12 +1767,12 @@ export async function buildEffectiveMids(input: {
   const verifiedExecutions = new Set<string>();
   for (const [index, row] of rows.entries()) {
     const reference = rowAmountReferences.get(row), edge = work[index]!.edge;
-    const verified = effectiveRowExecutionVerified({ source, maxInputPathHops }, row, edge, reference) ||
+    const verified = effectiveRowExecutionVerified(verifyContext, row, edge, reference) ||
       reusedIndices.has(index) && previous !== undefined && referenceCanCarry(reference, true) &&
         effectiveRowExecutionVerified(previous, row, edge, reference);
     if (verified) for (const step of [...reference!.path, row]) verifiedExecutions.add(step.executionVerification!.receiptHash);
   }
-  amountReferenceState.set(snapshot, { source, weth, references, verifiedExecutions });
+  amountReferenceState.set(snapshot, { source, weth, ...(entrySet ? { entrySet } : {}), references, verifiedExecutions });
   const dirtyUnfunded = canReuse && immutableRows && poolPlan
     ? [...poolDirty].filter(i => rows[i]?.status === "missing-valuation").map(i => work[i]!.edgeId)
     : [];

@@ -6,10 +6,10 @@ import { PRODUCTION_STRICT_SHADOW_FAMILY_CAPABILITY_CATALOG as catalog } from ".
 import { inspectAcceptanceEntry } from "./protocol-json-acceptance-context.js";
 
 for (const [sourceFile, format] of [
-  ["selector-013efd8b.production.ts", "selector-execution-family-v2"],
-  ["selector-6e553f65.production.ts", "selector-execution-family-v3"],
+  ["selector-013efd8b.production.ts", "selector-family/v2"],
+  ["selector-6e553f65.production.ts", "selector-family/v2"],
 ] as const) {
-  test(`installed ${format} entry retains its source metadata without inventing a standard variant`, async () => {
+  test(`installed ${sourceFile} (${format}) entry retains its source metadata without inventing a standard variant`, async () => {
     const family = catalog.listAll().find(row => row.sourceFile === sourceFile);
     assert(family, "actual installed selector family required");
     const source = readFileSync(new URL(`../venues/production-families/${sourceFile}`, import.meta.url), "utf8");

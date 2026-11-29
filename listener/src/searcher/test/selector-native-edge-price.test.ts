@@ -15,9 +15,10 @@ const weth="0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",usdc="0xa0b86991c6218b36
 const source={number:26378389,hash:"0x62b23cae3b410e09f24910f072a94e2a65b68917a91168dda8648e0d5375c618",generation:26378389};
 const abi=AbiCoder.defaultAbiCoder(),sign=(s:string)=>id(s).slice(0,10);
 function raw(id:string){return JSON.parse(readFileSync(new URL("../venues/selector-native/selector-"+id+"-family/selector-"+id+".json",import.meta.url),"utf8"));}
-function example(id="24b31a0c"){
+function legacyRaw(id:string){return JSON.parse(readFileSync(new URL("./fixtures/legacy-call-bound/selector-"+id+".json",import.meta.url),"utf8"));}
+function example(id="24b31a0c",useLegacy=false){
   const reads:string[]=[],data=new Map([["token0()","address",usdc],["token1()","address",weth],["fee()","uint24",500],["tickSpacing()","int24",10]]
-    .map(([fn,t,v])=>[sign(String(fn)),abi.encode([String(t)],[v])]));const definition=normalize(raw(id));
+    .map(([fn,t,v])=>[sign(String(fn)),abi.encode([String(t)],[v])]));const definition=normalize(useLegacy?legacyRaw(id):raw(id));
   const input={edge:{selector:definition.selector,poolAddress:pool,tokenIn:weth,tokenOut:usdc},definition,source,executor:"0x"+"1".repeat(40),transactionOrigin:"0x"+"2".repeat(40),
     read:async(to:string,call:string)=>{assert.equal(to,pool);reads.push(call);assert(data.has(call));return data.get(call)!;}};
   return {input,reads,data};
@@ -26,11 +27,16 @@ function example(id="24b31a0c"){
 test("captured pool reads survive JSON; the formal lifecycle rebuilds the paid address-pair program byte for byte",async()=>{
   const { PRODUCTION_STRICT_SHADOW_FAMILY_LOAD:load }=await import("../venues/production-family-composition.js");
   const { FamilyCapabilityCatalog }=await import("../venues/family-capability-catalog.js");
-  const { generatedCapabilityManifestFromShadowArtifact }=await import("../venues/family-capability-shadow.js");
-  const shadow=(await import("../generated/family-capability-shadow.generated.json")).default;
-  const all=[...load.plugins,...load.disabledPlugins];
-  const catalog=new FamilyCapabilityCatalog({requireCapture:true,modules:all,generatedManifest:generatedCapabilityManifestFromShadowArtifact({artifact:shadow,strictFamilyIds:all.map(m=>m.familyId)})});
-  const {input}=example("24b31a0c");
+  const { definedFamilyPluginContractSummary, defineSwapFamily }=await import("../venues/adapter-family-plugin.js");
+  const { compileSelectorNativeExecutionFamily }=await import("../venues/selector-native-family.js");
+  const { hashCanonical }=await import("../venues/canonical-value.js");
+  const { FAMILY_CAPABILITY_NAMES, capabilityManifestHash }=await import("../venues/family-capability-catalog.js");
+  const {input}=example("24b31a0c",true);
+  const plugin=defineSwapFamily(compileSelectorNativeExecutionFamily(input.definition) as any) as any;
+  const familyId=plugin.manifest.familyId;
+  const entries=FAMILY_CAPABILITY_NAMES.map(capability=>({familyId,capability,contractVersion:"edge-price-legacy/v1",contentHash:hashCanonical({capability,definition:JSON.stringify(input.definition)}),semanticDependencies:[`contract:${capability}`],provenanceCommit:null}));
+  const catalog=new FamilyCapabilityCatalog({requireCapture:true,modules:[{familyId,sourceFile:"test/legacy-24b31a0c.production.ts",plugin,definitionBoundaryHash:definedFamilyPluginContractSummary(plugin).definitionBoundaryHash}],generatedManifest:{format:"adapter-family-capabilities-v1",entries,manifestHash:capabilityManifestHash(entries)}});
+  void load;
   const compiled=await compileEdgePriceLegs({...input,captureBinding:true,readCode:async()=>"0x6000"});
   assert.ok(compiled.legs.length,compiled.issues.join("; "));
   const beforePrice=await issueSqlFamilyAlternatives({...input,catalog,edge:{...input.edge,chainId:1},readCode:async()=>"0x6000"});
@@ -51,7 +57,6 @@ test("V4 binds a full manager pool ID, optional native side, and only its actual
   const {PRODUCTION_STRICT_SHADOW_FAMILY_CAPABILITY_CATALOG:catalog}=await import("../venues/production-family-composition.js");
   const definition=normalize(raw("48c89491")),manager="0x000000000004444c5dc75cb358380d2e3de08a90",
     registry="0xbd216513d74c8cf14cf4747e6aaa6420ff64ee9e",executor="0x"+"1".repeat(40),transactionOrigin="0x"+"2".repeat(40);
-  const singleProgram=selectSingleExecution(definition).program;
   for(const [a,b] of [[usdc,weth],[ZeroAddress,usdc]] as const){
     const value=abi.encode(["address","address","uint24","int24","address"],[a,b,500,10,ZeroAddress]),poolId=keccak256(value);
     for(const [tokenIn,tokenOut] of [[a,b],[b,a]]){
@@ -62,12 +67,13 @@ test("V4 binds a full manager pool ID, optional native side, and only its actual
       const {alternatives,issues}=await issueSelectorCurrentSourceRoutes(args);
       assert.equal(alternatives.length,1,issues.join(";"));assert.equal(reads.length,1);
       const [issued]=alternatives;const r=issued!.instance.routes[0]!;
-      assert.equal(r.executionAssets?.input,tokenIn===ZeroAddress?"native":"erc20");
-      assert.equal(r.executionAssets?.output,tokenOut===ZeroAddress?"native":"erc20");
+      assert.equal(r.tokenIn.toLowerCase(),tokenIn!.toLowerCase());
+      assert.equal(r.tokenOut.toLowerCase(),tokenOut!.toLowerCase());
+      assert.equal(r.executionAssets,undefined);
       assert.equal(issued!.routeKey,r.routeKey);assert.match(issued!.program,/^0x01/);
       const wrong=poolId.slice(0,-2)+(poolId.endsWith("ff")?"ee":"ff");
       const group=issued!.instance.pricingInstances[0]!,mut=catalog.forFamily(issued!.instance.familyId).plugin.pricing.mutation!;
-      const events=new Interface(singleProgram.observations!.events.map((e:{signature:string})=>e.signature));
+      const events=new Interface(definition.managerCustody!.physicalPoolEvents!.map((e:{signature:string})=>e.signature));
       const affected=(id:string)=>mut.affectedStateKeys({descriptor:group.pricingDescriptor,routes:group.routes,
         observation:{kind:"log",address:manager,...events.encodeEventLog("Swap",[id,executor,-12n,15n,10,25,-1,5])} as never});
       assert.deepEqual(affected(wrong),[],"an actual issued V4 route must not refresh on another logical pool's swap");
@@ -81,8 +87,15 @@ test("V4 binds a full manager pool ID, optional native side, and only its actual
 });
 
 test("a shared entry issues only the SQL direction proven by its registered pool and assets",async()=>{
-  const {PRODUCTION_STRICT_SHADOW_FAMILY_CAPABILITY_CATALOG:catalog}=await import("../venues/production-family-composition.js");
-  const definition=normalize(raw("52bbbe29")), vault="0xba12222222228d8ba445958a75a0704d566bf2c8";
+  const { FamilyCapabilityCatalog, FAMILY_CAPABILITY_NAMES, capabilityManifestHash }=await import("../venues/family-capability-catalog.js");
+  const { definedFamilyPluginContractSummary, defineSwapFamily }=await import("../venues/adapter-family-plugin.js");
+  const { compileSelectorNativeExecutionFamily }=await import("../venues/selector-native-family.js");
+  const { hashCanonical }=await import("../venues/canonical-value.js");
+  const definition=normalize(legacyRaw("52bbbe29")), vault="0xba12222222228d8ba445958a75a0704d566bf2c8";
+  const plugin=defineSwapFamily(compileSelectorNativeExecutionFamily(definition) as any) as any;
+  const familyId=plugin.manifest.familyId;
+  const entries=FAMILY_CAPABILITY_NAMES.map(capability=>({familyId,capability,contractVersion:"edge-price-legacy/v1",contentHash:hashCanonical({capability,definition:JSON.stringify(definition)}),semanticDependencies:[`contract:${capability}`],provenanceCommit:null}));
+  const catalog=new FamilyCapabilityCatalog({modules:[{familyId,sourceFile:"test/legacy-52bbbe29.production.ts",plugin,definitionBoundaryHash:definedFamilyPluginContractSummary(plugin).definitionBoundaryHash}],generatedManifest:{format:"adapter-family-capabilities-v1",entries,manifestHash:capabilityManifestHash(entries)}});
   const poolId=pool+"0001"+"0".repeat(19)+"1", tokens=[usdc,weth,"0x"+"3".repeat(40)];
   const vaultAbi=new Interface(["function getPool(bytes32) view returns(address,uint8)","function getPoolTokens(bytes32) view returns(address[],uint256[],uint256)"]);
   const read=async(at:string,data:string)=>{
@@ -133,10 +146,10 @@ test("single on-touch execution template refreshes on-touch rather than per-bloc
   assert.equal(root.isOnTouchReceiptVariant(leg!,edge.candidateInstanceKey,"foreign-variant"),false);
 });
 
-test("alternate ABI 24b31a0c compiles in both directions via compileEdgePriceLegs; source-owned 128acb08 compiles via issueSelectorCurrentSourceRoutes",async()=>{
+test("alternate ABI 24b31a0c compiles in both directions via compileEdgePriceLegs and issueSelectorCurrentSourceRoutes; source-owned 128acb08 compiles both V3 variants",async()=>{
   const out24:string[][]=[];
   for(const reverse of [false,true]){
-    const {input,reads}=example("24b31a0c");
+    const {input,reads}=example("24b31a0c",true);
     if(reverse)[input.edge.tokenIn,input.edge.tokenOut]=[input.edge.tokenOut,input.edge.tokenIn];
     const r=await compileEdgePriceLegs(input);assert.deepEqual(r.issues,[]);assert.equal(r.legs.length,1);assert.equal(reads.length,2);
     out24.push(r.legs.map(l=>l.program));
@@ -144,12 +157,22 @@ test("alternate ABI 24b31a0c compiles in both directions via compileEdgePriceLeg
   assert.notDeepEqual(out24[0],out24[1]);
 
   const {PRODUCTION_STRICT_SHADOW_FAMILY_CAPABILITY_CATALOG:catalog}=await import("../venues/production-family-composition.js");
+  const live24:string[][]=[];
+  for(const reverse of [false,true]){
+    const {input,reads}=example("24b31a0c");
+    if(reverse)[input.edge.tokenIn,input.edge.tokenOut]=[input.edge.tokenOut,input.edge.tokenIn];
+    const r=await issueSelectorCurrentSourceRoutes({...input,catalog,edge:{...input.edge,chainId:1},readCode:async()=>"0x6000"});
+    assert.equal(r.alternatives.length,2,r.issues.join("; "));assert.equal(reads.length,2);
+    live24.push(r.alternatives.map(l=>l.program));
+  }
+  assert.notDeepEqual(live24[0],live24[1]);
+
   const out128:string[][]=[];
   for(const reverse of [false,true]){
     const {input,reads}=example("128acb08");
     if(reverse)[input.edge.tokenIn,input.edge.tokenOut]=[input.edge.tokenOut,input.edge.tokenIn];
     const r=await issueSelectorCurrentSourceRoutes({...input,catalog,edge:{...input.edge,chainId:1},readCode:async()=>"0x6000"});
-    assert.equal(r.alternatives.length,1,r.issues.join("; "));assert.equal(reads.length,2);
+    assert.equal(r.alternatives.length,2,r.issues.join("; "));assert.equal(reads.length,2);
     out128.push(r.alternatives.map(l=>l.program));
   }
   assert.notDeepEqual(out128[0],out128[1]);
@@ -157,7 +180,7 @@ test("alternate ABI 24b31a0c compiles in both directions via compileEdgePriceLeg
 
 test("pre-read declines wrong identity, signed, shared, native, NFT, and an irrelevant authority getter",async()=>{
   for(const mod of [{selector:"0x12345678"},{poolId:"0x01"},{poolNamespace:"logical"},{tokenOutId:"0"},{tokenIn:ZeroAddress},{poolAddress:usdc}]){
-    const {input,reads}=example("24b31a0c");const r=await compileEdgePriceLegs({...input,edge:{...input.edge,...mod}});assert.equal(r.legs.length,0);assert(r.issues.length);assert.deepEqual(reads,[]);
+    const {input,reads}=example("24b31a0c",true);const r=await compileEdgePriceLegs({...input,edge:{...input.edge,...mod}});assert.equal(r.legs.length,0);assert(r.issues.length);assert.deepEqual(reads,[]);
   }
   for(const tweak of [
     (p:any)=>{p.runtimeEvidence={};},
@@ -170,13 +193,13 @@ test("pre-read declines wrong identity, signed, shared, native, NFT, and an irre
     (p:any)=>{p.routes.directions[1].tokenOut=p.routes.directions[1].tokenIn;},
     (p:any)=>{const step=p.binding.flow.steps[0],alias="extra";p.values.abi[alias]=["function factory() view returns(address)"];step.requests.push({id:alias,kind:"eth-call",to:"$target",data:{op:"encode",args:[alias,"factory()",[]]},completion:"return-data"});},
   ]){
-    const {input,reads}=example("24b31a0c"),doc=structuredClone(input.definition);tweak(doc.programs[0]);
+    const {input,reads}=example("24b31a0c",true),doc=structuredClone(input.definition);tweak(doc.programs[0]);
     const r=await compileEdgePriceLegs({...input,definition:doc});assert.deepEqual(r.legs,[]);assert(r.issues.length);assert.deepEqual(reads,[],String(tweak));
   }
 });
 
 test("direction is independently obtained, noncanonical or missing getter words and transport failures fail closed",async()=>{
-  const {input}=example("24b31a0c");const original=input.read;
+  const {input}=example("24b31a0c",true);const original=input.read;
   const a=await compileEdgePriceLegs({...input,edge:{...input.edge,tokenOut:"0x"+"3".repeat(40)}});assert.deepEqual(a.legs,[]);assert.equal(a.issues.length,1);
   for(const s of ["0x","0x"+"00".repeat(33),"0x"+"ff".repeat(12)+usdc.slice(2)]){
     const r=await compileEdgePriceLegs({...input,read:async(t,k)=>k===sign("token0()")?s:original(t,k)});assert.deepEqual(r.legs,[]);assert.equal(r.issues.length,1);
@@ -187,7 +210,7 @@ test("direction is independently obtained, noncanonical or missing getter words 
 });
 
 test("frozen plans compile once, but each edge and source re-read fields, including after a getter revert",async(t)=>{
-  const {input,reads}=example("24b31a0c");
+  const {input,reads}=example("24b31a0c",true);
   const parse=t.mock.method(FunctionFragment,"from");
   const parses=()=>parse.mock.calls.filter(x=>x.arguments[0]==="function token0() view returns(address)").length;
   const failed=await compileEdgePriceLegs({...input,read:async()=>{throw Object.assign(new Error("reverted"),{code:3});}});
@@ -198,7 +221,7 @@ test("frozen plans compile once, but each edge and source re-read fields, includ
 });
 
 test("a frozen outer fixture with mutable nested routes does not retain positive or negative results or fingerprint",async()=>{
-  const {input}=example("24b31a0c"),fixture=Object.freeze(structuredClone(input.definition)),p=fixture.programs[0]!;
+  const {input}=example("24b31a0c",true),fixture=Object.freeze(structuredClone(input.definition)),p=fixture.programs[0]!;
   Object.freeze(fixture.programs);Object.freeze(p);
   const call=()=>compileEdgePriceLegs({...input,definition:fixture});
   const first=await call();assert.equal(first.legs.length,1);

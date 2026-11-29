@@ -46,13 +46,13 @@ for(const s of ['0x95991276','0x8d7ef9bb'])test(`PSM ${s} uses the observed SQL 
     [[selectSingleExecution(x.definition).programKey,coin0,coin1,'sql-quote-trial']],r.issues.join('; '));
 });
 
-test('actual V3 direction compiles to a single leg without fee/tickSpacing, transport or trade admission',()=>{
+test('actual V3 direction compiles to two callback-family legs without fee/tickSpacing, transport or trade admission',()=>{
   const s='0x128acb08',x=fixture(s,pair(s)),a=compileSqlTrialLegs(x);
-  assert.equal(a.complete,true);assert.equal(a.legs.length,1);assert.deepEqual(a.issues,[]);
+  assert.equal(a.complete,true);assert.equal(a.legs.length,2);assert.deepEqual(a.issues,[]);
   for(const leg of a.legs){assert.equal(leg.kind,'sql-quote-trial');assert.equal(leg.tokenIn,coin0);assert.equal(leg.tokenOut,coin1);
     assert.match(leg.leg.program,/^0x01/);assert(!('instance' in leg)&&!('routeKey' in leg));}
   const rev=compileSqlTrialLegs({...x,edge:{...x.edge,tokenIn:coin1,tokenOut:coin0}});
-  assert.equal(rev.legs.length,1);assert.notEqual(rev.legs[0]!.leg.program,a.legs[0]!.leg.program);
+  assert.equal(rev.legs.length,2);assert.notEqual(rev.legs[0]!.leg.program,a.legs[0]!.leg.program);assert.notEqual(rev.legs[1]!.leg.program,a.legs[1]!.leg.program);
   for(const params of [{source:{...source,hash:'bad'}},{executor:ZeroAddress},{executionRoundingRawUnits:2n},
     {edge:{...x.edge,tokenInId:'7'}},{edge:{...x.edge,poolId:'0x'+'88'.repeat(32)}},
     {edge:{...x.edge,executionParamEvidence:{consensus:'nonuniform' as const}}},{edge:{...x.edge,tokenOut:pool}},
@@ -71,8 +71,14 @@ test('source-authored 0x1a4d01d2 compiles to runtime-coin redemption legs and le
   assert.equal(compileSqlTrialLegs({...cur,edge:{...cur.edge,tokenIn:coin0}}).legs.length,0);
   assert.equal(compileSqlTrialLegs({...cur,edge:{...cur.edge,tokenOut:ZeroAddress}}).legs.length,0);
 
+  const migratedF1=fixture('0xf1dc3cc9',{chainId:1,selector:'0xf1dc3cc9',poolAddress:lp,tokenIn:lp,tokenOut:usdc});
+  const compiledF1=compileSqlTrialLegs(migratedF1);
+  assert.equal(compiledF1.complete,true,compiledF1.issues.join('; '));
+  assert.deepEqual(compiledF1.legs.map(l=>[l.programKey,l.tokenIn,l.tokenOut]),
+    selectExecutionPrograms(migratedF1.definition).map(e=>[e.programKey,lp,usdc]));
+
   const s='0xf1dc3cc9';
-  const rawActive={...JSON.parse(readFileSync(new URL('../venues/selector-native/selector-f1dc3cc9-family/selector-f1dc3cc9.json',import.meta.url),'utf8')),
+  const rawActive={...JSON.parse(readFileSync(new URL('./fixtures/legacy-call-bound-f1dc3cc9.json',import.meta.url),'utf8')),
     activation:{enabled:true,envKey:'SEARCHER_FAMILY_SELECTOR_F1DC3CC9_ENABLED'}};
   const defActive=normalizeSelectorNativeExecutionDefinition(rawActive);
   const recipesActive=compileSqlExecutionParamPlan(defActive).recipes.map(({index,requirements})=>({

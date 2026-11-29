@@ -1,0 +1,311 @@
+{
+  "format": "identity-options/v1",
+  "selector": "0xa7256d09",
+  "signature": "function add_liquidity(uint256[], uint256, address) returns (uint256)",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_A7256D09_ENABLED"
+  },
+  "options": [
+    {
+      "id": "mint-from-coin0",
+      "tokenIn": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          0
+        ]
+      },
+      "tokenOut": "$target"
+    },
+    {
+      "id": "mint-from-coin1",
+      "tokenIn": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          1
+        ]
+      },
+      "tokenOut": "$target"
+    },
+    {
+      "id": "mint-from-coin2",
+      "tokenIn": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          2
+        ]
+      },
+      "tokenOut": "$target"
+    },
+    {
+      "id": "mint-from-coin3",
+      "tokenIn": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          3
+        ]
+      },
+      "tokenOut": "$target"
+    },
+    {
+      "id": "mint-from-coin4",
+      "tokenIn": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          4
+        ]
+      },
+      "tokenOut": "$target"
+    },
+    {
+      "id": "mint-from-coin5",
+      "tokenIn": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          5
+        ]
+      },
+      "tokenOut": "$target"
+    },
+    {
+      "id": "mint-from-coin6",
+      "tokenIn": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          6
+        ]
+      },
+      "tokenOut": "$target"
+    },
+    {
+      "id": "mint-from-coin7",
+      "tokenIn": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          7
+        ]
+      },
+      "tokenOut": "$target"
+    },
+    {
+      "id": "mint-lp-token-from-coin0",
+      "tokenIn": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          0
+        ]
+      },
+      "tokenOut": "function lp_token() view returns (address)"
+    },
+    {
+      "id": "mint-lp-token-from-coin1",
+      "tokenIn": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          1
+        ]
+      },
+      "tokenOut": "function lp_token() view returns (address)"
+    },
+    {
+      "id": "mint-lp-token-from-coin2",
+      "tokenIn": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          2
+        ]
+      },
+      "tokenOut": "function lp_token() view returns (address)"
+    },
+    {
+      "id": "mint-lp-token-from-coin3",
+      "tokenIn": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          3
+        ]
+      },
+      "tokenOut": "function lp_token() view returns (address)"
+    },
+    {
+      "id": "mint-lp-token-from-coin4",
+      "tokenIn": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          4
+        ]
+      },
+      "tokenOut": "function lp_token() view returns (address)"
+    },
+    {
+      "id": "mint-token-from-coin0",
+      "tokenIn": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          0
+        ]
+      },
+      "tokenOut": "function token() view returns (address)"
+    },
+    {
+      "id": "mint-token-from-coin1",
+      "tokenIn": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          1
+        ]
+      },
+      "tokenOut": "function token() view returns (address)"
+    },
+    {
+      "id": "mint-token-from-coin2",
+      "tokenIn": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          2
+        ]
+      },
+      "tokenOut": "function token() view returns (address)"
+    },
+    {
+      "id": "mint-token-from-coin3",
+      "tokenIn": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          3
+        ]
+      },
+      "tokenOut": "function token() view returns (address)"
+    },
+    {
+      "id": "mint-token-from-coin4",
+      "tokenIn": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          4
+        ]
+      },
+      "tokenOut": "function token() view returns (address)"
+    },
+    {
+      "id": "mint-from-int128-coin0",
+      "tokenIn": {
+        "call": "function coins(int128) view returns (address)",
+        "args": [
+          0
+        ]
+      },
+      "tokenOut": "$target"
+    },
+    {
+      "id": "mint-from-int128-coin1",
+      "tokenIn": {
+        "call": "function coins(int128) view returns (address)",
+        "args": [
+          1
+        ]
+      },
+      "tokenOut": "$target"
+    },
+    {
+      "id": "mint-from-int128-coin2",
+      "tokenIn": {
+        "call": "function coins(int128) view returns (address)",
+        "args": [
+          2
+        ]
+      },
+      "tokenOut": "$target"
+    },
+    {
+      "id": "mint-from-int128-coin3",
+      "tokenIn": {
+        "call": "function coins(int128) view returns (address)",
+        "args": [
+          3
+        ]
+      },
+      "tokenOut": "$target"
+    },
+    {
+      "id": "mint-lp-token-from-int128-coin0",
+      "tokenIn": {
+        "call": "function coins(int128) view returns (address)",
+        "args": [
+          0
+        ]
+      },
+      "tokenOut": "function lp_token() view returns (address)"
+    },
+    {
+      "id": "mint-lp-token-from-int128-coin1",
+      "tokenIn": {
+        "call": "function coins(int128) view returns (address)",
+        "args": [
+          1
+        ]
+      },
+      "tokenOut": "function lp_token() view returns (address)"
+    },
+    {
+      "id": "mint-lp-token-from-int128-coin2",
+      "tokenIn": {
+        "call": "function coins(int128) view returns (address)",
+        "args": [
+          2
+        ]
+      },
+      "tokenOut": "function lp_token() view returns (address)"
+    },
+    {
+      "id": "mint-lp-token-from-int128-coin3",
+      "tokenIn": {
+        "call": "function coins(int128) view returns (address)",
+        "args": [
+          3
+        ]
+      },
+      "tokenOut": "function lp_token() view returns (address)"
+    },
+    {
+      "id": "mint-token-from-int128-coin0",
+      "tokenIn": {
+        "call": "function coins(int128) view returns (address)",
+        "args": [
+          0
+        ]
+      },
+      "tokenOut": "function token() view returns (address)"
+    },
+    {
+      "id": "mint-token-from-int128-coin1",
+      "tokenIn": {
+        "call": "function coins(int128) view returns (address)",
+        "args": [
+          1
+        ]
+      },
+      "tokenOut": "function token() view returns (address)"
+    },
+    {
+      "id": "mint-token-from-int128-coin2",
+      "tokenIn": {
+        "call": "function coins(int128) view returns (address)",
+        "args": [
+          2
+        ]
+      },
+      "tokenOut": "function token() view returns (address)"
+    },
+    {
+      "id": "mint-token-from-int128-coin3",
+      "tokenIn": {
+        "call": "function coins(int128) view returns (address)",
+        "args": [
+          3
+        ]
+      },
+      "tokenOut": "function token() view returns (address)"
+    }
+  ]
+}

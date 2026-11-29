@@ -4,62 +4,43 @@
   "signature": "function swapSingleTokenExactIn(address pool, address tokenIn, address tokenOut, uint256 exactAmountIn, uint256 minAmountOut, uint256 deadline, bool wethIsEth, bytes userData) payable returns (uint256 amountOut)",
   "domain": "swap",
   "activation": {
-    "enabled": false,
+    "enabled": true,
     "envKey": "SEARCHER_FAMILY_SELECTOR_750283BC_ENABLED"
+  },
+  "directState": {
+    "pool": "edge.poolAddress",
+    "poolId": "edge.poolId",
+    "poolNamespace": "contract-pool-id",
+    "assets": [
+      "edge.tokenIn",
+      "edge.tokenOut"
+    ],
+    "watch": "pool-touch",
+    "on": [
+      "pool-id-event"
+    ],
+    "unclassifiedWatch": "each-block",
+    "discoveryRuleHash": "212b81dc2cc36a982204fd11a57688f3c9b3e8e4a97afb073c54f71dadcb9c70"
   },
   "programs": [
     {
-      "parameters": [
-        {
-          "path": [
-            0
-          ],
-          "role": "poolId"
-        },
-        {
-          "path": [
-            1
-          ],
-          "role": "tokenIn"
-        },
-        {
-          "path": [
-            2
-          ],
-          "role": "tokenOut"
-        },
-        {
-          "path": [
-            3
-          ],
-          "role": "amountIn"
-        },
-        {
-          "path": [
-            4
-          ],
-          "role": "minimumOut"
-        }
-      ],
+      "type": "independentIdentity",
       "values": {
         "abi": {
-          "permit": [
-            "function getPermit2() view returns(address)"
+          "endpointRead0": [
+            "function getVault() view returns (address)"
           ],
-          "vault": [
-            "function getVault() view returns(address)"
+          "endpointRead1": [
+            "function getPermit2() view returns (address)"
           ]
         }
       },
       "binding": {
-        "nomination": {
-          "poolNamespace": "address-pool"
-        },
         "flow": {
           "version": 1,
           "steps": [
             {
-              "id": "parameters",
+              "id": "identity",
               "requirements": {
                 "transports": [
                   "eth-call"
@@ -67,190 +48,227 @@
               },
               "requests": [
                 {
-                  "id": "permit",
+                  "id": "identity:ep0",
                   "kind": "eth-call",
                   "to": "$target",
                   "data": {
                     "op": "encode",
                     "args": [
-                      "permit",
-                      "getPermit2",
+                      "endpointRead0",
+                      "getVault()",
                       []
                     ]
                   },
-                  "completion": "return-data",
-                  "required": true
+                  "completion": "return-data"
                 },
                 {
-                  "id": "vault",
+                  "id": "identity:ep1",
                   "kind": "eth-call",
-                  "to": {
-                    "op": "at",
-                    "args": [
-                      "$args",
-                      0
-                    ]
-                  },
+                  "to": "$target",
                   "data": {
                     "op": "encode",
                     "args": [
-                      "vault",
-                      "getVault",
+                      "endpointRead1",
+                      "getPermit2()",
                       []
                     ]
                   },
-                  "completion": "return-data",
-                  "required": true
+                  "completion": "return-data"
                 }
               ],
-              "result": {
-                "permit2": {
-                  "op": "lower",
-                  "args": [
-                    {
-                      "op": "address",
+              "decode": [
+                {
+                  "let": "r",
+                  "value": {
+                    "ep0": {
+                      "op": "decodeCanonical",
                       "args": [
+                        "endpointRead0",
+                        "getVault()",
                         {
-                          "op": "decodeCanonical",
+                          "op": "get",
                           "args": [
-                            "permit",
-                            "getPermit2",
                             {
-                              "op": "get",
+                              "op": "returned",
                               "args": [
-                                {
-                                  "op": "returned",
-                                  "args": [
-                                    "permit"
-                                  ]
-                                },
-                                "data"
+                                "identity:ep0"
                               ]
                             },
-                            0
+                            "data"
                           ]
-                        }
+                        },
+                        0
+                      ]
+                    },
+                    "ep1": {
+                      "op": "decodeCanonical",
+                      "args": [
+                        "endpointRead1",
+                        "getPermit2()",
+                        {
+                          "op": "get",
+                          "args": [
+                            {
+                              "op": "returned",
+                              "args": [
+                                "identity:ep1"
+                              ]
+                            },
+                            "data"
+                          ]
+                        },
+                        0
                       ]
                     }
-                  ]
+                  }
                 },
-                "vault": {
-                  "op": "lower",
-                  "args": [
-                    {
-                      "op": "address",
+                {
+                  "assert": {
+                    "op": "sameAddress",
+                    "args": [
+                      "$r.ep0",
+                      "0xbA1333333333a1BA1108E8412f11850A5C319bA9"
+                    ]
+                  },
+                  "error": "identity check failed: getVault"
+                },
+                {
+                  "assert": {
+                    "op": "sameAddress",
+                    "args": [
+                      "$r.ep1",
+                      "0x000000000022D473030F116dDEE9F6B43aC78BA3"
+                    ]
+                  },
+                  "error": "identity check failed: getPermit2"
+                },
+                {
+                  "return": {
+                    "direction": "router-swap",
+                    "tokenIn": {
+                      "op": "lower",
                       "args": [
                         {
-                          "op": "decodeCanonical",
+                          "op": "address",
                           "args": [
-                            "vault",
-                            "getVault",
-                            {
-                              "op": "get",
-                              "args": [
-                                {
-                                  "op": "returned",
-                                  "args": [
-                                    "vault"
-                                  ]
-                                },
-                                "data"
-                              ]
-                            },
-                            0
+                            "$scope.tokenIn"
+                          ]
+                        }
+                      ]
+                    },
+                    "tokenOut": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            "$scope.tokenOut"
                           ]
                         }
                       ]
                     }
-                  ]
+                  }
                 }
-              }
+              ]
             }
           ],
-          "result": "$steps.parameters"
+          "result": "$steps.identity"
         },
         "descriptor": {
-          "target": {
-            "op": "at",
+          "direction": "router-swap",
+          "tokenIn": {
+            "op": "address",
             "args": [
-              "$args",
-              0
+              "$binding.tokenIn"
             ]
           },
-          "pool": {
-            "op": "lower",
+          "tokenOut": {
+            "op": "address",
             "args": [
-              {
-                "op": "address",
-                "args": [
-                  {
-                    "op": "at",
-                    "args": [
-                      "$args",
-                      0
-                    ]
-                  }
-                ]
-              }
+              "$binding.tokenOut"
             ]
-          },
-          "permit2": "$binding.permit2",
-          "vault": "$binding.vault"
+          }
         }
+      },
+      "checks": [
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenIn",
+              "$scope.tokenIn"
+            ]
+          },
+          "error": "identity input differs from edge"
+        },
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenOut",
+              "$scope.tokenOut"
+            ]
+          },
+          "error": "identity output differs from edge"
+        }
+      ]
+    },
+    {
+      "type": "execution",
+      "resourceValues": {
+        "inputs": [
+          "sqlEdge"
+        ]
       },
       "routes": {
-        "resource": {
-          "target": "$descriptor.vault",
-          "poolId": "$descriptor.pool",
-          "poolNamespace": "address-pool"
-        }
-      },
-      "dependencies": [
-        "$candidate.target",
-        "$descriptor.permit2",
-        "$descriptor.vault",
-        "$descriptor.pool"
-      ],
-      "runtimeMath": {
-        "version": 1,
-        "entries": {
-          "uint160Bound": {
-            "model": "uint160Bound",
-            "version": 1
-          }
-        },
-        "models": [
+        "target": "$descriptor.router",
+        "directions": [
           {
-            "id": "uint160Bound",
-            "version": 1,
-            "inputs": [
-              "amount"
-            ],
-            "outputs": [
-              "high"
-            ],
-            "operations": [
-              {
-                "name": "high",
-                "op": "shr",
-                "left": {
-                  "input": "amount"
-                },
-                "right": {
-                  "constant": "160"
-                }
-              }
-            ]
+            "id": "router-swap",
+            "enabled": true,
+            "tokenIn": "$descriptor.tokenIn",
+            "tokenOut": "$descriptor.tokenOut",
+            "taxonomy": {
+              "slotKind": "swap"
+            },
+            "fields": {
+              "pool": "$descriptor.pool",
+              "poolId": "$descriptor.poolId"
+            }
           }
-        ]
+        ],
+        "venue": {
+          "kind": "vault-pool-id",
+          "vault": "0xba1333333333a1ba1108e8412f11850a5c319ba9",
+          "poolId": "$descriptor.poolId"
+        },
+        "checks": [
+          {
+            "assert": {
+              "op": "sameAddress",
+              "args": [
+                "$descriptor.router",
+                "0xAE563E3f8219521950555F5962419C8919758Ea2"
+              ]
+            },
+            "error": "balancer-v3 descriptor requires canonical Router"
+          }
+        ],
+        "resource": {
+          "target": "$descriptor.router",
+          "poolId": "$descriptor.poolId",
+          "poolNamespace": "contract-pool-id"
+        }
       },
       "execution": {
         "version": 2,
+        "requireCanonicalSource": true,
+        "rejectRuntimeEvidence": true,
         "settlement": {
           "directOutput": false
         },
         "protectedAddresses": [
-          "$candidate.target",
+          "$target",
           "$descriptor.pool",
           "$descriptor.permit2",
           "$descriptor.vault",
@@ -276,101 +294,7 @@
                     "runtime": "high"
                   },
                   "operator": "eq",
-                  "right": {
-                    "op": "uint",
-                    "args": [
-                      "0"
-                    ]
-                  }
-                }
-              ]
-            }
-          },
-          {
-            "id": "clearBefore",
-            "call": {
-              "target": "$route.tokenIn",
-              "signature": "function approve(address,uint256) returns(bool)",
-              "args": [
-                "$descriptor.permit2",
-                {
-                  "op": "uint",
-                  "args": [
-                    "0"
-                  ]
-                }
-              ],
-              "save": {
-                "clearBeforeOk": 0
-              },
-              "checks": [
-                {
-                  "left": {
-                    "runtime": "clearBeforeOk"
-                  },
-                  "operator": "eq",
-                  "right": {
-                    "op": "uint",
-                    "args": [
-                      "1"
-                    ]
-                  }
-                }
-              ]
-            }
-          },
-          {
-            "id": "setAllowance",
-            "call": {
-              "target": "$route.tokenIn",
-              "signature": "function approve(address,uint256) returns(bool)",
-              "args": [
-                "$descriptor.permit2",
-                {
-                  "runtime": "amountIn"
-                }
-              ],
-              "save": {
-                "setAllowanceOk": 0
-              },
-              "checks": [
-                {
-                  "left": {
-                    "runtime": "setAllowanceOk"
-                  },
-                  "operator": "eq",
-                  "right": {
-                    "op": "uint",
-                    "args": [
-                      "1"
-                    ]
-                  }
-                }
-              ]
-            }
-          },
-          {
-            "id": "inputAllowance",
-            "static": true,
-            "call": {
-              "target": "$route.tokenIn",
-              "signature": "function allowance(address,address) view returns(uint256)",
-              "args": [
-                "$executor",
-                "$descriptor.permit2"
-              ],
-              "save": {
-                "inputAllowance": 0
-              },
-              "checks": [
-                {
-                  "left": {
-                    "runtime": "inputAllowance"
-                  },
-                  "operator": "eq",
-                  "right": {
-                    "runtime": "amountIn"
-                  }
+                  "right": 0
                 }
               ]
             }
@@ -382,24 +306,25 @@
               "signature": "function approve(address,address,uint160,uint48)",
               "args": [
                 "$route.tokenIn",
-                "$candidate.target",
+                "$target",
                 {
                   "runtime": "amountIn"
                 },
-                {
-                  "op": "uint",
-                  "args": [
-                    "281474976710655"
-                  ]
-                }
+                "281474976710655"
               ]
             }
           },
           {
             "id": "execute",
+            "approval": {
+              "token": "$route.tokenIn",
+              "spender": "$descriptor.permit2",
+              "mode": "exact-clear",
+              "verifyAllowance": true
+            },
             "call": {
-              "target": "$candidate.target",
-              "signature": "function swapSingleTokenExactIn(address pool,address tokenIn,address tokenOut,uint256 exactAmountIn,uint256 minAmountOut,uint256 deadline,bool wethIsEth,bytes userData) payable returns(uint256 amountOut)",
+              "target": "$target",
+              "signature": "function swapSingleTokenExactIn(address pool,address tokenIn,address tokenOut,uint256 exactAmountIn,uint256 minAmountOut,uint256 deadline,bool wethIsEth,bytes userData) payable returns (uint256 amountOut)",
               "args": [
                 "$descriptor.pool",
                 "$route.tokenIn",
@@ -408,12 +333,7 @@
                   "runtime": "amountIn"
                 },
                 "$minAmountOut",
-                {
-                  "op": "uint",
-                  "args": [
-                    "115792089237316195423570985008687907853269984665640564039457584007913129639935"
-                  ]
-                },
+                "115792089237316195423570985008687907853269984665640564039457584007913129639935",
                 false,
                 "0x"
               ],
@@ -429,81 +349,9 @@
               "signature": "function approve(address,address,uint160,uint48)",
               "args": [
                 "$route.tokenIn",
-                "$candidate.target",
-                {
-                  "op": "uint",
-                  "args": [
-                    "0"
-                  ]
-                },
-                {
-                  "op": "uint",
-                  "args": [
-                    "0"
-                  ]
-                }
-              ]
-            }
-          },
-          {
-            "id": "clearAfter",
-            "call": {
-              "target": "$route.tokenIn",
-              "signature": "function approve(address,uint256) returns(bool)",
-              "args": [
-                "$descriptor.permit2",
-                {
-                  "op": "uint",
-                  "args": [
-                    "0"
-                  ]
-                }
-              ],
-              "save": {
-                "clearAfterOk": 0
-              },
-              "checks": [
-                {
-                  "left": {
-                    "runtime": "clearAfterOk"
-                  },
-                  "operator": "eq",
-                  "right": {
-                    "op": "uint",
-                    "args": [
-                      "1"
-                    ]
-                  }
-                }
-              ]
-            }
-          },
-          {
-            "id": "remainingAllowance",
-            "static": true,
-            "call": {
-              "target": "$route.tokenIn",
-              "signature": "function allowance(address,address) view returns(uint256)",
-              "args": [
-                "$executor",
-                "$descriptor.permit2"
-              ],
-              "save": {
-                "remainingAllowance": 0
-              },
-              "checks": [
-                {
-                  "left": {
-                    "runtime": "remainingAllowance"
-                  },
-                  "operator": "eq",
-                  "right": {
-                    "op": "uint",
-                    "args": [
-                      "0"
-                    ]
-                  }
-                }
+                "$target",
+                0,
+                0
               ]
             }
           }
@@ -521,10 +369,10 @@
             "kind": "credit",
             "token": "$route.tokenOut",
             "account": "$executor",
-            "minimum": "$minAmountOut",
             "equals": {
               "runtime": "output"
-            }
+            },
+            "minimum": "$minAmountOut"
           },
           {
             "kind": "unchanged-token",
@@ -543,188 +391,107 @@
           }
         ]
       },
-      "observations": {
+      "runtimeMath": {
         "version": 1,
-        "canonicalIntakeTargets": [],
-        "victimSupport": "detect-only",
-        "events": [
+        "entries": {
+          "uint160Bound": {
+            "model": "balancer-v3:uint160-bound",
+            "version": 1
+          }
+        },
+        "models": [
           {
-            "id": "swap",
-            "signature": "event Swap(address indexed pool,address indexed tokenIn,address indexed tokenOut,uint256 amountIn,uint256 amountOut,uint256 swapFeePercentage,uint256 swapFeeAmount)",
-            "classification": "swap",
-            "pool": {
-              "op": "lower",
-              "args": [
-                {
-                  "op": "address",
-                  "args": [
-                    "$args.pool"
-                  ]
+            "id": "balancer-v3:uint160-bound",
+            "version": 1,
+            "inputs": [
+              "amount"
+            ],
+            "outputs": [
+              "high"
+            ],
+            "operations": [
+              {
+                "name": "high",
+                "op": "shr",
+                "left": {
+                  "input": "amount"
+                },
+                "right": {
+                  "constant": "160"
                 }
-              ]
-            },
-            "payload": {
-              "pool": {
-                "op": "lower",
-                "args": [
-                  {
-                    "op": "address",
-                    "args": [
-                      "$args.pool"
-                    ]
-                  }
-                ]
-              },
-              "tokenIn": {
-                "op": "lower",
-                "args": [
-                  {
-                    "op": "address",
-                    "args": [
-                      "$args.tokenIn"
-                    ]
-                  }
-                ]
-              },
-              "tokenOut": {
-                "op": "lower",
-                "args": [
-                  {
-                    "op": "address",
-                    "args": [
-                      "$args.tokenOut"
-                    ]
-                  }
-                ]
-              },
-              "amountIn": "$args.amountIn",
-              "amountOut": "$args.amountOut"
-            },
-            "valid": {
-              "op": "and",
-              "args": [
-                {
-                  "op": "gt",
-                  "args": [
-                    "$args.amountIn",
-                    {
-                      "op": "uint",
-                      "args": [
-                        "0"
-                      ]
-                    }
-                  ]
-                },
-                {
-                  "op": "gt",
-                  "args": [
-                    "$args.amountOut",
-                    {
-                      "op": "uint",
-                      "args": [
-                        "0"
-                      ]
-                    }
-                  ]
-                },
-                {
-                  "op": "lt",
-                  "args": [
-                    "$args.swapFeePercentage",
-                    {
-                      "op": "uint",
-                      "args": [
-                        "1000000000000000000"
-                      ]
-                    }
-                  ]
-                },
-                {
-                  "op": "lte",
-                  "args": [
-                    "$args.swapFeeAmount",
-                    "$args.amountIn"
-                  ]
-                }
-              ]
-            },
-            "requireReadyBinding": true,
-            "match": {
-              "op": "and",
-              "args": [
-                {
-                  "op": "sameAddress",
-                  "args": [
-                    "$log.address",
-                    "$descriptor.vault"
-                  ]
-                },
-                {
-                  "op": "sameAddress",
-                  "args": [
-                    "$pool",
-                    "$descriptor.pool"
-                  ]
-                },
-                {
-                  "op": "sameAddress",
-                  "args": [
-                    "$args.tokenIn",
-                    "$edge.tokenIn"
-                  ]
-                },
-                {
-                  "op": "sameAddress",
-                  "args": [
-                    "$args.tokenOut",
-                    "$edge.tokenOut"
-                  ]
-                }
-              ]
-            },
-            "impact": {
-              "pool": "$pool",
-              "poolId": {
-                "op": "coalesce",
-                "args": [
-                  "$edge.observationPoolId",
-                  "$edge.poolId"
-                ]
-              },
-              "tokenIn": {
-                "op": "lower",
-                "args": [
-                  {
-                    "op": "address",
-                    "args": [
-                      "$args.tokenIn"
-                    ]
-                  }
-                ]
-              },
-              "tokenOut": {
-                "op": "lower",
-                "args": [
-                  {
-                    "op": "address",
-                    "args": [
-                      "$args.tokenOut"
-                    ]
-                  }
-                ]
-              },
-              "amountIn": "$args.amountIn",
-              "amountOut": "$args.amountOut",
-              "matchedAdapterId": "$edge.adapterId"
-            }
+              }
+            ]
           }
         ]
       },
-      "meta": {
-        "sourceFamily": "balancer-v3",
-        "migrationKey": "balancer-v3:router-exact-input",
-        "sourceCommit": "fdb859a9b9b606a38c3b7afa52452752849ee465"
+      "refreshPolicy": "on-touch",
+      "sourceRefreshPolicy": "on-touch",
+      "projection": {
+        "descriptor": {
+          "router": {
+            "op": "lower",
+            "args": [
+              {
+                "op": "address",
+                "args": [
+                  "$target"
+                ]
+              }
+            ]
+          },
+          "poolId": {
+            "op": "lower",
+            "args": [
+              "$scope.poolId"
+            ]
+          },
+          "pool": {
+            "op": "lower",
+            "args": [
+              {
+                "op": "addressWord",
+                "args": [
+                  "$scope.poolId"
+                ]
+              }
+            ]
+          },
+          "vault": "0xba1333333333a1ba1108e8412f11850a5c319ba9",
+          "permit2": "0x000000000022d473030f116ddee9f6b43ac78ba3",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenOut"
+            ]
+          }
+        },
+        "stateBinding": {
+          "poolNamespace": "contract-pool-id",
+          "candidate": {
+            "manager": "$target",
+            "poolId": "$scope.poolId"
+          }
+        }
       }
     }
-  ]
+  ],
+  "managerCustody": {
+    "manager": "0xAE563E3f8219521950555F5962419C8919758Ea2",
+    "erc20Transfers": "settlement-only",
+    "physicalPoolEvents": [
+      {
+        "signature": "event Swap(bytes32 indexed pool,address indexed tokenIn,address indexed tokenOut,uint256 amountIn,uint256 amountOut,uint256 swapFeePercentage,uint256 swapFeeAmount)",
+        "indexedPoolId": "pool"
+      }
+    ],
+    "ledgerEvents": [
+      "event InternalBalanceChanged(address indexed user,address indexed token,int256 delta)"
+    ]
+  }
 }

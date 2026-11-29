@@ -3,7 +3,8 @@ import { applyStartupTargetFilters } from "./blockscan-startup-filter.js";
 import { blockScanEdgeKey, exactSetHash, type VerifiedGraphView } from "./venues/blockscan-state-capability.js";
 import { edgeInstanceKey } from "./venues/route-instance-identity.js";
 import type { TokenEdge } from "./planner/token-graph.js";
-import { restoreEffectiveMidReplayState, exportEffectiveMidReplayState } from "./blockscan-effective-mid.js";
+import { restoreEffectiveMidReplayState, exportEffectiveMidReplayState,
+  isReconciledFromAnchoredEffectiveTable } from "./blockscan-effective-mid.js";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { open, readFile, mkdir, rename, lstat, unlink, copyFile } from "node:fs/promises";
@@ -227,23 +228,31 @@ export function reviewedNativeSqlResume(input:{
   // Compare BOTH actual historical source inventories directly against this
   // consumer. No inheritance of one producer's previous acceptance, naked ID,
   // renaming or checkpoint conversion. Roles aren't interchangeable.
-  const reviewProducer=(p:{producerRoot:string;producerAllSourceSha256:string;producerIdentity:string;producerSqlInputFingerprint?:string;changes:unknown}):string=>{
+  const reviewProducer=(p:{producerRoot:string;producerAllSourceSha256:string;producerIdentity:string;producerSqlInputFingerprint?:string;producerTopology?:string;changes:unknown}):string=>{
     assert(typeof p?.producerRoot==="string"&&isAbsolute(p.producerRoot),"missing native producer source");
     if(p.producerSqlInputFingerprint!==undefined){
       assert(hex(p.producerSqlInputFingerprint)&&p.producerSqlInputFingerprint!==ctx.sqlInputFingerprint,
         "invalid or redundant native producer SQL fingerprint");
     }
+    if(p.producerTopology!==undefined){
+      assert(typeof p.producerTopology==="string"&&p.producerTopology.startsWith("sql-edges:")&&p.producerTopology!==ctx.topology,
+        "invalid or redundant native producer SQL topology");
+    }
     const a=sqlContinuationSourceFiles(p.producerRoot),aa=new Map(a);
     assert.equal(sha(JSON.stringify(a)),p.producerAllSourceSha256,"native producer inventory differs");
     const changes=[...new Set([...aa.keys(),...bb.keys()])].sort().filter(k=>aa.get(k)!==bb.get(k))
       .map(file=>({file,beforeSha256:aa.get(file)??null,afterSha256:bb.get(file)??null}));
-    assert(changes.length,"native migration is not required");
+    assert(changes.length>0||p.producerSqlInputFingerprint!==undefined||p.producerTopology!==undefined,"native migration is not required");
     assert.deepEqual(changes,p.changes,"native migration changed outside the independently reviewed bytes");
     for(const {file} of changes){
       const m=/^searcher\/venues\/selector-native\/selector-([0-9a-f]{8})-family\//.exec(file);
       if(m)changedSelectorSet.add(`0x${m[1]}`);
     }
-    const pCtx=p.producerSqlInputFingerprint!==undefined?{...ctx,sqlInputFingerprint:p.producerSqlInputFingerprint}:ctx;
+    const pCtx={
+      ...ctx,
+      ...(p.producerTopology!==undefined?{topology:p.producerTopology}:{}),
+      ...(p.producerSqlInputFingerprint!==undefined?{sqlInputFingerprint:p.producerSqlInputFingerprint}:{}),
+    };
     const id=liveContinuationIdentity(pCtx,p.producerRoot);
     assert.equal(id,p.producerIdentity,"native producer identity differs");
     return id;
@@ -488,8 +497,10 @@ export class LivePricingContinuationStore {
   /** For historical enumeration only. Generic restores, clones and unanchored
    * tables may not initialize the SQL pool-ranking cache. */
   ownsAnchoredEffectiveTable(data:LivePricingContinuation,table:EffectiveMidSnapshot):boolean {
+    const anchored=checkedAnchors.get(data);
     return this.readPointerSha256!==null && this.lastNativeRead?.deref()===data &&
-      table===data.pricing.pricing.effectiveMids && checkedAnchors.get(data)===table &&
+      ((table===data.pricing.pricing.effectiveMids && anchored===table) ||
+        isReconciledFromAnchoredEffectiveTable(anchored,table)) &&
       !!this.source && sameSource(this.source,table.source);
   }
   /** Digest of the pointer this store already consumed (not a second read by filename). */
@@ -617,7 +628,9 @@ class ContinuationReplay {
       }
       for (const key of edit.tokenRemovals) this.byToken.delete(key);
       for (const [key, ref] of edit.tokenUpdates) this.byToken.set(key, ref);
+      const nextEntryTokens = edit.entryTokens ?? this.effective.entryTokens;
       this.effective = { source: edit.source, maxInputPathHops: edit.maxInputPathHops,
+        ...(nextEntryTokens?.length ? { entryTokens: nextEntryTokens } : {}),
         reference: edit.reference, referenceWethInput: edit.referenceWethInput,
         wallMs: edit.wallMs, complete: true, rows: this.rows };
     } else assert(sameSource(delta.source, delta.previous), "missing effective delta");
@@ -649,7 +662,9 @@ class ContinuationReplay {
       pricing: { ...previous, sourceBlock: at.number, sourceBlockHash: at.hash, generation: at.generation,
         graph: { ...previous.graph, sourceBlock: at.number, sourceBlockHash: at.hash, generation: at.generation },
         effectiveMids: this.effective },
-      lineage: { version: 1, source: at, weth: this.base.pricing.lineage.weth, maxInputPathHops: this.effective.maxInputPathHops, references,
+      lineage: { version: 1, source: at, weth: this.base.pricing.lineage.weth, maxInputPathHops: this.effective.maxInputPathHops,
+        ...(this.effective.entryTokens?.length ? { entryTokens: this.effective.entryTokens } : {}),
+        references,
         byToken: [...this.byToken].map(([key, ref]) => [key, id(ref)]),
         byRow: [...this.byRow].map(([key, ref]) => [key, id(ref)]),
         ...(poolOrigins.length ? { poolOrigins } : {}) }, disabledInstances: [...this.disabled] },
@@ -873,3 +888,36 @@ export async function reconcileLiveContinuationFamilies(input: {
 
 /** Existing callers keep the same entry point; there is only one reconciliation flow. */
 export const projectLiveContinuationSubset = reconcileLiveContinuationFamilies;
+
+/** Reconcile startup observations and simulation-reject caches across a Ready update:
+ * retain startup observations only when target + all prefix steps remain bound,
+ * drop stale pools removed from Ready and reopen any pool touched by unbound edges. */
+export function reconcileContinuationAuxiliaryToReady(input: {
+  readonly startup: StartupContinuationState;
+  readonly simRejects: SimRejectContinuation;
+  readonly nextEdges: readonly TokenEdge[];
+  readonly retainedBoundEdgeIds: ReadonlySet<string>;
+  readonly unboundEdgeIds: ReadonlySet<string>;
+}): {
+  readonly startup: StartupContinuationState;
+  readonly simRejects: SimRejectContinuation;
+  readonly removedSimRejectPools: number;
+} {
+  const poolKey = (edge: TokenEdge) =>
+    edge.instanceKey ?? JSON.stringify([edge.adapterId, edge.target.toLowerCase(), edge.poolId?.toLowerCase() ?? null]);
+  const survivingPools = new Set(input.nextEdges.map(poolKey));
+  const unboundPools = new Set(
+    input.nextEdges.filter(edge => input.unboundEdgeIds.has(blockScanEdgeKey(edge))).map(poolKey),
+  );
+  const rows = input.startup.rows.filter(([id, entry]) =>
+    input.retainedBoundEdgeIds.has(id) &&
+    Array.isArray(entry.observation.prefixEdges) &&
+    entry.observation.prefixEdges.every(step => typeof step === "string" && input.retainedBoundEdgeIds.has(step)),
+  );
+  const pools = input.simRejects.pools.filter(id => survivingPools.has(id) && !unboundPools.has(id));
+  return {
+    startup: { version: 1, rows },
+    simRejects: { version: 1, routes: [], pools },
+    removedSimRejectPools: input.simRejects.pools.length - pools.length,
+  };
+}

@@ -4,6 +4,7 @@ import { ADDR } from "../shared/constants/addresses.js";
 import { effectiveEnumerationMids, effectiveRowAmountReference, effectiveInputPathHops,
   effectiveExecutionReceiptHash, type EffectiveExecutionVerification,
   type EffectiveMidSnapshot, type EffectiveMidRow, type EffectiveAmountReference } from "./blockscan-effective-mid.js";
+import { formalInputPathHops, hasPreparatoryFlashSeed } from "./effective-input-path-policy.js";
 import type { BlockScanSimRejectCache } from "./blockscan-sim-reject-cache.js";
 import type { TokenEdge } from "./planner/token-graph.js";
 import type { StartupNodeSimulation } from "./blockscan-startup-node-simulation.js";
@@ -114,7 +115,7 @@ export function createBlockScanStartupExecutionPreflight(input: {
      * a successful price with the same source, input path and target. */
     async quoteEffective(work: {
       edge: TokenEdge; amountIn: bigint; source: CanonicalSource; reference: EffectiveAmountReference;
-      maxInputPathHops: number; edges: readonly TokenEdge[]; control: AdapterWorkControl;
+      maxInputPathHops: number; entryTokens?: ReadonlySet<string>; edges: readonly TokenEdge[]; control: AdapterWorkControl;
       prepareQuote(ids: ReadonlySet<string>): Promise<void>;
       sessionFor(edge: TokenEdge): StartupQuoteLegSession;
     }): Promise<StartupEffectiveQuote | undefined> {
@@ -131,8 +132,10 @@ export function createBlockScanStartupExecutionPreflight(input: {
       open();
       const graph = graphFor(work.edges);
       const edgeId = blockScanEdgeKey(edge), instanceKey = edgeInstanceKey(edge);
+      const hasPrepSeed = hasPreparatoryFlashSeed(reference.path, ADDR.WETH, work.entryTokens);
       assert(graph.size === work.edges.length && graph.get(edgeId) === edge &&
-        work.amountIn > 0n && reference.amountIn === work.amountIn && reference.path.length <= maxInputPathHops,
+        work.amountIn > 0n && reference.amountIn === work.amountIn &&
+        formalInputPathHops(reference.path, ADDR.WETH, work.entryTokens) <= maxInputPathHops,
       "invalid startup execution price input");
       let token = ADDR.WETH.toLowerCase(), output: bigint | undefined;
       const visited = new Set([token]);
@@ -178,7 +181,8 @@ export function createBlockScanStartupExecutionPreflight(input: {
         open();
         const targetLeg = compile(edge,variantId);
         if (!targetLeg) {uncompiled = true;continue;}
-        const runResult = await input.simulateStandalone({source,maxInputPathHops,control:work.control,
+        const runResult = await input.simulateStandalone({source,maxInputPathHops,
+          ...(hasPrepSeed ? { preparatorySeedLeg: true } : {}),control:work.control,
           callerAuthority:{executor:input.executor,transactionOrigin:input.transactionOrigin},
           amount:rootAmount,legs:[...prefix.map(leg=>leg!),targetLeg]});
         open();
@@ -312,9 +316,13 @@ export function createBlockScanStartupExecutionPreflight(input: {
         work.control.signal?.throwIfAborted();
         if (Date.now() >= (work.control.deadlineAtMs ?? Infinity)) throw new StateCallAbortedError("startup execution preflight deadline", "deadline");
       };
+      const entrySet = work.effective.entryTokens?.length
+        ? new Set(work.effective.entryTokens.map(t => t.toLowerCase()))
+        : undefined;
       const lineage = (row: EffectiveMidRow): readonly EffectiveMidRow[] | undefined => {
         const reference = effectiveRowAmountReference(row);
-        if (!reference || reference.amountIn !== row.amountIn || reference.path.length > maxInputPathHops) return;
+        if (!reference || reference.amountIn !== row.amountIn ||
+            formalInputPathHops(reference.path, ADDR.WETH, entrySet) > maxInputPathHops) return;
         const rows = [...reference.path, row];
         let token = ADDR.WETH.toLowerCase();
         for (const [i, step] of rows.entries()) {
@@ -409,7 +417,9 @@ export function createBlockScanStartupExecutionPreflight(input: {
                 if (legs.some(leg => leg.program === null)) {
                   counts.unsupported++; record(row, { status: "unsupported", reason: "production-runtime-leg-unavailable" }); continue;
                 }
+                const hasPrepSeed = hasPreparatoryFlashSeed(rows.slice(0, -1), ADDR.WETH, entrySet);
                 const invocation = { source, control: work.control, maxInputPathHops,
+                  ...(hasPrepSeed ? { preparatorySeedLeg: true } : {}),
                   callerAuthority: { executor: input.executor, transactionOrigin: input.transactionOrigin },
                   amount: rows[0]!.amountIn!, legs: legs.map(leg => ({ ...leg, program: leg.program! })) };
                 const checkKey = digest({ source, amount: invocation.amount, legs: invocation.legs, expectedAmount: row.amountIn });

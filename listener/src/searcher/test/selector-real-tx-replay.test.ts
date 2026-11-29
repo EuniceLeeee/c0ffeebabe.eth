@@ -18,16 +18,21 @@ function loadFixture(tag: string): RealTxSelectorFixture {
 }
 
 for (const tag of FIXTURE_TAGS) {
-  test(`real-tx replay 0x${tag}: executes Zero-Mock BotVM on discovered edges and outputs edge>=selectorTx analysis`, async () => {
+  test(`real-tx replay 0x${tag}: enforces strict pre-dedup discovery parity by default and executes Zero-Mock BotVM`, async () => {
     const fixture = loadFixture(tag);
     const analysis = await verifySelectorRealTxFixture(fixture);
     assert(analysis.selectorTxCount >= 1);
+    assert.equal(analysis.callParityOk, true);
+    assert.equal(analysis.txParityOk, true);
+    assert.equal(analysis.preDedupDiscoveredCallCount, analysis.selectorCallCount);
+    assert.equal(analysis.edgesDiscovered, analysis.selectorCallCount);
+    assert.equal(analysis.coveredTxCount, analysis.selectorTxCount);
     assert.equal(analysis.edgesVerified, analysis.edgesDiscovered);
     assert(analysis.reportLine.includes(`selector=0x${tag}`));
   });
 }
 
-test("real-tx replay reports edge < selectorTxCount as non-blocking coverage analysis instead of hard failure", async () => {
+test("real-tx replay rejects uncovered call frames by default and supports diagnostic or classifiedNonSwapExclude modes", async () => {
   const fixture = loadFixture("5b41b908");
   const coveredTx = fixture.transactions[0]!;
   // Simulate an unrelated contract sharing the same 4-byte selector (valid CALL frame, 0 Curve Swap logs)
@@ -40,31 +45,70 @@ test("real-tx replay reports edge < selectorTxCount as non-blocking coverage ana
     ),
     logs: [],
   };
+  const mixedFixture: RealTxSelectorFixture = {
+    ...fixture,
+    transactions: [coveredTx, uncoveredTx],
+  };
 
-  const printed: string[] = [];
-  const analysis = await verifySelectorRealTxFixture(
-    {
-      ...fixture,
-      transactions: [coveredTx, uncoveredTx],
-    },
-    {
-      log: line => {
-        printed.push(line);
-        process.stdout.write(`${line}\n`);
-      },
+  // (a) Default policy (enforceDiscoveryParity: true) fails hard with clear uncoveredTargets diagnostics
+  await assert.rejects(
+    () => verifySelectorRealTxFixture(mixedFixture, { log: () => {} }),
+    err => {
+      assert(err instanceof Error);
+      assert.match(err.message, /selectorCallCount=2 preDedupDiscoveredCallCount=1/);
+      assert.match(err.message, /selectorTxCount=2 coveredTxCount=1/);
+      assert.match(err.message, new RegExp(`uncoveredTargets=${unrelatedTarget}\\(1\\)`));
+      return true;
     },
   );
 
+  // (b1) Diagnostic report mode (enforceDiscoveryParity: false) reports coverage without throwing
+  const printed: string[] = [];
+  const analysis = await verifySelectorRealTxFixture(mixedFixture, {
+    enforceDiscoveryParity: false,
+    log: line => {
+      printed.push(line);
+      process.stdout.write(`${line}\n`);
+    },
+  });
+
   assert.equal(analysis.selectorTxCount, 2);
   assert.equal(analysis.coveredTxCount, 1);
+  assert.equal(analysis.selectorCallCount, 2);
+  assert.equal(analysis.preDedupDiscoveredCallCount, 1);
   assert.equal(analysis.edgesDiscovered, 1);
   assert.equal(analysis.edgesVerified, 1);
+  assert.equal(analysis.callParityOk, false);
+  assert.equal(analysis.txParityOk, false);
   assert.equal(analysis.edgeGteSelectorTx, false);
   assert.equal(analysis.uncoveredTxs.length, 1);
   assert.deepEqual(analysis.uncoveredTxs[0]!.targets, [unrelatedTarget]);
   assert.equal(printed.length, 1);
+  assert.match(printed[0]!, /callParity=NO \(1\/2\)/);
   assert.match(printed[0]!, /edge>=selectorTx=NO \(1\/2, 0\.50x\)/);
   assert.match(printed[0]!, new RegExp(`uncoveredTargets=${unrelatedTarget}\\(1\\)`));
+
+  // (b2) Explicit classifiedNonSwapExclude satisfies strict parity (preDedupDiscoveredCallCount + classifiedExcludedCallCount === selectorCallCount)
+  const classifiedLines: string[] = [];
+  const classifiedAnalysis = await verifySelectorRealTxFixture(mixedFixture, {
+    classifiedNonSwapExclude: frame =>
+      frame.target?.toLowerCase() === unrelatedTarget ? "unrelated-4byte-collision" : null,
+    log: line => {
+      classifiedLines.push(line);
+      process.stdout.write(`${line}\n`);
+    },
+  });
+  assert.equal(classifiedAnalysis.selectorCallCount, 2);
+  assert.equal(classifiedAnalysis.preDedupDiscoveredCallCount, 1);
+  assert.equal(classifiedAnalysis.classifiedExcludedCallCount, 1);
+  assert.deepEqual(classifiedAnalysis.classifiedExcludedByReason, { "unrelated-4byte-collision": 1 });
+  assert.equal(classifiedAnalysis.selectorTxCount, 2);
+  assert.equal(classifiedAnalysis.coveredTxCount, 1);
+  assert.equal(classifiedAnalysis.classifiedExcludedTxCount, 1);
+  assert.equal(classifiedAnalysis.callParityOk, true);
+  assert.equal(classifiedAnalysis.txParityOk, true);
+  assert.equal(classifiedAnalysis.uncoveredCalls.length, 0);
+  assert.match(classifiedLines[0]!, /callParity=YES \(1\+1excl\/2\)/);
 });
 
 test("real-tx replay gate rejects immediately on unrecorded or reverting on-chain getters (no fake ABI callbacks)", async () => {

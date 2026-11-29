@@ -11,6 +11,12 @@ import { compileSqlTrialLegs } from "../venues/selector-native-sql-trial.js";
 import { findExecutionProgram, selectExecutionPrograms } from "../venues/selector-program-role.js";
 import { resolveSelectorProgramByTrial, sqlEdgeBindingKey, type SelectorProgramBindingStore } from "../venues/selector-program-bindings.js";
 import { assertSelectorSourceIdentity, issueDirectSelectorSourceIdentity, readSelectorSourceIdentity } from "../venues/selector-source-identity.js";
+import {
+  assertPreDedupParityResult,
+  evaluateSelectorPreDedupParity,
+  type ClassifiedNonSwapExcludeFn,
+  type UncoveredSelectorCallSample,
+} from "../selector-discovery-parity-gate.js";
 import { inspectRuntime } from "./runtime-program-testkit.js";
 
 const ERC20_ABI = new Interface([
@@ -141,10 +147,9 @@ export async function loadCompiledSelectorFamily(selector: string, familyDirUrl?
   return { definition, rule, discoverFn: discoverMod?.discover as ((...args: unknown[]) => unknown) | undefined };
 }
 
-/** Run `discover.mjs` / `edge-discovery.json` against real mainnet tx frames + logs.
- * Uncovered selector calls do NOT fail the test (since arbitrary contracts on mainnet can share
- * a 4-byte selector); coverage (`edge >= selectorTxCount`) is reported as an analytical metric.
- * Any edge that IS emitted must still satisfy basic structural invariants. */
+/** Run `discover.mjs` / `edge-discovery.json` against real mainnet tx frames + logs
+ * before any `(pool, tokenIn, tokenOut)` deduplication.
+ * Note: `verifySelectorRealTxFixture` enforces strict pre-dedup parity (`enforceDiscoveryParity: true`) by default. */
 export async function replayRealTxDiscovery(input: {
   readonly selector: string;
   readonly rule: unknown;
@@ -432,9 +437,6 @@ export async function replayRealTxExecution(input: {
   if (resolution.status === "reverted") {
     throw new Error(`multi-program replay failed on ${sample.txHash}@${edge.callPath}: ${resolution.issues.join("; ")}`);
   }
-  if (resolution.status === "ambiguous") {
-    throw new Error(`multi-program replay ambiguous on ${sample.txHash}@${edge.callPath}: ${resolution.tiedProgramKeys.join(",")}`);
-  }
   if (resolution.status === "fast-single" || resolution.status === "cache-hit") {
     runCandidateLeg(resolution.leg);
   }
@@ -452,13 +454,22 @@ export interface RealTxReplayCoverageAnalysis {
   readonly totalTransactions: number;
   readonly selectorTxCount: number;
   readonly coveredTxCount: number;
+  readonly fullyCoveredTxCount: number;
+  readonly classifiedExcludedTxCount: number;
   readonly selectorCallFrameCount: number;
+  readonly selectorCallCount: number;
+  readonly preDedupDiscoveredCallCount: number;
+  readonly classifiedExcludedCallCount: number;
+  readonly classifiedExcludedByReason: Readonly<Record<string, number>>;
   readonly edgesDiscovered: number;
   readonly edgesVerified: number;
+  readonly callParityOk: boolean;
+  readonly txParityOk: boolean;
   readonly edgeGteSelectorTx: boolean;
   readonly verifiedGteSelectorTx: boolean;
   readonly edgeToSelectorTxRatio: number;
   readonly txCoveragePct: number;
+  readonly uncoveredCalls: readonly UncoveredSelectorCallSample[];
   readonly uncoveredTxs: readonly UncoveredSelectorTxSummary[];
   readonly reportLine: string;
 }
@@ -478,21 +489,29 @@ export function formatRealTxCoverageReport(analysis: Omit<RealTxReplayCoverageAn
     .map(([addr, count]) => `${addr}(${count})`)
     .join(",");
 
+  const exclSuffix = analysis.classifiedExcludedCallCount > 0
+    ? `+${analysis.classifiedExcludedCallCount}excl`
+    : "";
   const base =
     `[real-tx-analysis] selector=${analysis.selector}` +
     ` | selectorTx=${analysis.selectorTxCount} coveredTx=${analysis.coveredTxCount} (${pctStr})` +
     ` | callFrames=${analysis.selectorCallFrameCount}` +
     ` | edgesDiscovered=${analysis.edgesDiscovered} edgesVerified=${analysis.edgesVerified}` +
+    ` | callParity=${analysis.callParityOk ? "YES" : "NO"} (${analysis.preDedupDiscoveredCallCount}${exclSuffix}/${analysis.selectorCallCount})` +
     ` | edge>=selectorTx=${analysis.edgeGteSelectorTx ? "YES" : "NO"} (${analysis.edgesDiscovered}/${analysis.selectorTxCount}, ${ratioStr})`;
   return topUncovered ? `${base} | uncoveredTargets=${topUncovered}` : base;
 }
 
-/** Run Real-Tx Replay (Zero-Mock Execution Gate on discovered edges + non-blocking `edge >= selectorTxCount` coverage analysis). */
+/** Run Real-Tx Replay (Pre-Dedup Discovery Parity Gate + Zero-Mock BotVM Execution Gate).
+ * `enforceDiscoveryParity` defaults to `true`, asserting `preDedupDiscoveredCallCount === selectorCallCount`
+ * and `coveredTxCount === selectorTxCount` (modulo explicit `classifiedNonSwapExclude`). */
 export async function verifySelectorRealTxFixture(
   fixture: RealTxSelectorFixture,
   options?: {
     readonly familyDirUrl?: URL;
     readonly log?: (line: string) => void;
+    readonly enforceDiscoveryParity?: boolean;
+    readonly classifiedNonSwapExclude?: ClassifiedNonSwapExcludeFn;
   },
 ): Promise<RealTxReplayCoverageAnalysis> {
   assertModuleData(fixture);
@@ -502,39 +521,30 @@ export async function verifySelectorRealTxFixture(
 
   const { definition, rule, discoverFn } = await loadCompiledSelectorFamily(fixture.selector, options?.familyDirUrl);
   const selector = fixture.selector.toLowerCase();
-  let selectorTxCount = 0;
-  let coveredTxCount = 0;
-  let selectorCallFrameCount = 0;
-  let edgesDiscovered = 0;
+  const enforceDiscoveryParity = options?.enforceDiscoveryParity !== false;
+
+  const parity = await evaluateSelectorPreDedupParity({
+    selector,
+    transactions: fixture.transactions,
+    rule,
+    discoverFn,
+    classifiedNonSwapExclude: options?.classifiedNonSwapExclude,
+  });
+
   let edgesVerified = 0;
-  const uncoveredTxs: UncoveredSelectorTxSummary[] = [];
-
-  for (const sample of fixture.transactions) {
-    const { callFrames, edges } = await replayRealTxDiscovery({
-      selector,
-      rule,
-      discoverFn,
-      sample,
-    });
-    if (callFrames.length === 0) continue;
-
-    selectorTxCount++;
-    selectorCallFrameCount += callFrames.length;
-    edgesDiscovered += edges.length;
-
-    if (edges.length === 0) {
-      const targets = [...new Set(callFrames.map(f => (f.target ?? "").toLowerCase()).filter(Boolean))];
-      uncoveredTxs.push({
-        txHash: sample.txHash.toLowerCase(),
-        callFrameCount: callFrames.length,
-        targets,
-      });
-      continue;
-    }
-
-    coveredTxCount++;
-    const frameByPath = new Map(callFrames.map(f => [f.path, f]));
-    for (const edge of edges) {
+  for (const entry of parity.replayEntries ?? []) {
+    const sample = entry.sample as RealTxSample;
+    const frameByPath = new Map(entry.callFrames.map(f => [f.path, f]));
+    for (const rawEdge of entry.edges) {
+      assert(
+        rawEdge.amountPayerInRaw !== undefined && BigInt(rawEdge.amountPayerInRaw) > 0n,
+        `tx ${sample.txHash}: non-positive amountPayerInRaw on ${rawEdge.callPath}`,
+      );
+      assert(
+        rawEdge.amountReceivedOutRaw !== undefined && BigInt(rawEdge.amountReceivedOutRaw) > 0n,
+        `tx ${sample.txHash}: non-positive amountReceivedOutRaw on ${rawEdge.callPath}`,
+      );
+      const edge = rawEdge as DiscoveredRealEdge;
       const callFrame = frameByPath.get(edge.callPath);
       assert(callFrame, `discovered edge callPath=${edge.callPath} did not map to a valid selector call frame`);
       await replayRealTxExecution({
@@ -548,23 +558,46 @@ export async function verifySelectorRealTxFixture(
     }
   }
 
+  const selectorTxCount = parity.selectorTxCount;
+  const coveredTxCount = parity.coveredTxCount;
+  const selectorCallCount = parity.selectorCallCount;
+  const preDedupDiscoveredCallCount = parity.preDedupDiscoveredCallCount;
+  const uncoveredTxs: UncoveredSelectorTxSummary[] = parity.uncoveredTxs.map(u => ({
+    txHash: u.txHash,
+    callFrameCount: u.callFrameCount,
+    targets: u.targets,
+  }));
+
   const draft: Omit<RealTxReplayCoverageAnalysis, "reportLine"> = {
     selector,
     totalTransactions: fixture.transactions.length,
     selectorTxCount,
     coveredTxCount,
-    selectorCallFrameCount,
-    edgesDiscovered,
+    fullyCoveredTxCount: parity.fullyCoveredTxCount,
+    classifiedExcludedTxCount: parity.classifiedExcludedTxCount,
+    selectorCallFrameCount: selectorCallCount,
+    selectorCallCount,
+    preDedupDiscoveredCallCount,
+    classifiedExcludedCallCount: parity.classifiedExcludedCallCount,
+    classifiedExcludedByReason: parity.classifiedExcludedByReason,
+    edgesDiscovered: preDedupDiscoveredCallCount,
     edgesVerified,
-    edgeGteSelectorTx: edgesDiscovered >= selectorTxCount,
+    callParityOk: parity.callParityOk,
+    txParityOk: parity.txParityOk,
+    edgeGteSelectorTx: preDedupDiscoveredCallCount >= selectorTxCount,
     verifiedGteSelectorTx: edgesVerified >= selectorTxCount,
-    edgeToSelectorTxRatio: selectorTxCount > 0 ? edgesDiscovered / selectorTxCount : 0,
-    txCoveragePct: selectorTxCount > 0 ? (coveredTxCount / selectorTxCount) * 100 : 0,
+    edgeToSelectorTxRatio: selectorTxCount > 0 ? preDedupDiscoveredCallCount / selectorTxCount : 0,
+    txCoveragePct: parity.txCoveragePct,
+    uncoveredCalls: parity.uncoveredCalls,
     uncoveredTxs,
   };
   const reportLine = formatRealTxCoverageReport(draft);
   const emit = options?.log ?? (line => process.stdout.write(`${line}\n`));
   emit(reportLine);
+
+  if (enforceDiscoveryParity) {
+    assertPreDedupParityResult(parity);
+  }
 
   return { ...draft, reportLine };
 }

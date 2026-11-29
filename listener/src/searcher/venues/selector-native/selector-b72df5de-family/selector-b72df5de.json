@@ -449,7 +449,6 @@
               "token": "$route.tokenIn",
               "spender": "$target",
               "mode": "exact-clear",
-              "requireBool": true,
               "verifyAllowance": true
             },
             "call": {
@@ -752,7 +751,6 @@
               "token": "$route.tokenIn",
               "spender": "$target",
               "mode": "exact-clear",
-              "requireBool": true,
               "verifyAllowance": true
             },
             "call": {

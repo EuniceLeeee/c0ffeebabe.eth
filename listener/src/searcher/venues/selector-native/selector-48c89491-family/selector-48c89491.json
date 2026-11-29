@@ -976,18 +976,6 @@
                         {
                           "runtime": "settleDebt"
                         }
-                      ],
-                      "save": {
-                        "paid": 0
-                      },
-                      "checks": [
-                        {
-                          "left": {
-                            "runtime": "paid"
-                          },
-                          "operator": "eq",
-                          "right": true
-                        }
                       ]
                     }
                   },

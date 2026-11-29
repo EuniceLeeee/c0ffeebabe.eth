@@ -57,7 +57,7 @@ function execute(fault?:string){
  inspectRuntime(leg().leg.program,inAmt,{nativeBalance:()=>native,call(c){
   const t=abi.parseTransaction({data:c.data})!;
   switch(t.name){
-   case "approve":assert.equal(c.target,gem);assert.equal(t.args[0],pool);grants.push(t.args[1]);allowance=t.args[1];return toBeHex(fault==="false approve"?0:1,32);
+   case "approve":assert.equal(c.target,gem);assert.equal(t.args[0],pool);grants.push(t.args[1]);if(fault!=="false approve")allowance=t.args[1];return toBeHex(fault==="false approve"?0:1,32);
    case "allowance":assert.equal(c.target,gem);assert.deepEqual([...t.args],[executor,pool]);return toBeHex(fault==="uncleared"&&swaps?1n:allowance,32);
    case "balanceOf":assert.equal(t.args[0],executor);assert([gem,dai].includes(c.target));return toBeHex(c.target===gem?inputBal:outBal,32);
    case "sellGem":assert.equal(c.target,pool);assert.deepEqual([...t.args],[executor,inAmt]);assert.equal(allowance,inAmt);

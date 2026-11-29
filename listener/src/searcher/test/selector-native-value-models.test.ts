@@ -7,8 +7,9 @@ import {AbiCoder,solidityPackedKeccak256,dataSlice,getAddress,toBeHex} from 'eth
 import {bindSelectorNativeMath} from '../venues/selector-native-math.js';
 import {normalizeSelectorFamilyDefinition} from '../venues/selector-family-definition.js';
 const root=fileURLToPath(new URL('../venues/selector-native/',import.meta.url));
+const legacyBalancer=normalizeSelectorFamilyDefinition(JSON.parse(readFileSync(new URL('./fixtures/legacy-call-bound/selector-8201aa3f.json',import.meta.url),'utf8')));
 const definitions=readdirSync(root,{withFileTypes:true}).filter(d=>d.isDirectory()).map(d=>normalizeSelectorFamilyDefinition(JSON.parse(readFileSync(resolve(root,d.name,d.name.replace(/-family$/,'')+'.json'),'utf8'))));
-const programs=definitions.flatMap(doc=>doc.domain==='funding'?[]:doc.programs);
+const programs=[...definitions,legacyBalancer].flatMap(doc=>doc.domain==='funding'?[]:doc.programs);
 const models=new Map<string,any>();
 for(const p of programs)for(const m of p.math?.models??[]){
  const previous=models.get(m.id);if(previous)assert.deepEqual(m,previous,'inline model identity must preserve semantics');models.set(m.id,m);
@@ -38,7 +39,10 @@ test('signed packed flow binds payment to the opposite receipt',()=>{
 test('unused proxy identity models stay outside the production selector declaration',()=>{
  assert.equal(models.has('oneswap:proxy'),false);
  const d=definitions.find(doc=>doc.selector==='0xa6e81533')!;assert(d.domain!=='funding');
- const program=d.programs[0]!;assert.equal(program.math,undefined);
- const binding=JSON.stringify(program.binding);assert(!binding.includes('get-code'));assert(!binding.includes('"model"'));
- assert(binding.includes(':stock')&&binding.includes(':money'),'actual token getters remain bound');
+ for(const p of d.programs)assert.equal(p.math,undefined);
+ const identities=d.programs.filter((p:any)=>p.type==='independentIdentity');
+ assert(identities.length>0);
+ const serialized=JSON.stringify(identities.map(p=>({binding:p.binding,values:p.values})));
+ assert(!serialized.includes('get-code'));assert(!serialized.includes('"model"'));
+ assert(serialized.includes('stock()')&&serialized.includes('money()'),'actual token getters remain bound');
 });

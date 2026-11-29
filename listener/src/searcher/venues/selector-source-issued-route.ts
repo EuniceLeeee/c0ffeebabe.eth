@@ -201,17 +201,17 @@ export async function issueSelectorSourceRoutes(input: Parameters<typeof issueSq
     throw Error('source execution locator differs from independently verified action');
   }
   const trial = compileSqlTrialLegs(input);
-  if (trial.legs.length !== 1) {
+  if (trial.legs.length < 1) {
     throw new SelectorSourceRouteUnavailable('source execution has no encodable price variant: ' + trial.issues.join('; '));
   }
-  const expected = trial.legs[0]!;
   const result = await issueSqlFamilyAlternatives({
     ...input,
     matchPriceTrial: true,
     read: async () => { throw Error('source execution must not read legacy binding getters'); },
   });
   for (const issued of result.alternatives) {
-    if (issued.programKey !== expected.programKey || issued.program !== expected.leg.program) {
+    const expected = trial.legs.find(leg => leg.programKey === issued.programKey);
+    if (!expected || issued.program !== expected.leg.program) {
       throw Error('source-issued execution differs from the startup-price program');
     }
   }

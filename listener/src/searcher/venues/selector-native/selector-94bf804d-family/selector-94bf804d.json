@@ -226,7 +226,6 @@
               "amount": {
                 "runtime": "amountIn"
               },
-              "requireBool": true,
               "verifyAllowance": true
             },
             "call": {

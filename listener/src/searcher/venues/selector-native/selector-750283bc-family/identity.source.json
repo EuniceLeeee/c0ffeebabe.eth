@@ -1,0 +1,26 @@
+{
+  "format": "identity-options/v1",
+  "selector": "0x750283bc",
+  "signature": "function swapSingleTokenExactIn(address pool, address tokenIn, address tokenOut, uint256 exactAmountIn, uint256 minAmountOut, uint256 deadline, bool wethIsEth, bytes userData) payable returns (uint256 amountOut)",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_750283BC_ENABLED"
+  },
+  "options": [
+    {
+      "id": "router-swap",
+      "tokenIn": "$scope.tokenIn",
+      "tokenOut": "$scope.tokenOut",
+      "checks": [
+        {
+          "call": "function getVault() view returns (address)",
+          "equals": "0xbA1333333333a1BA1108E8412f11850A5C319bA9"
+        },
+        {
+          "call": "function getPermit2() view returns (address)",
+          "equals": "0x000000000022D473030F116dDEE9F6B43aC78BA3"
+        }
+      ]
+    }
+  ]
+}

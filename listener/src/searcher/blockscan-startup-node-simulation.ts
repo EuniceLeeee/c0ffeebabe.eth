@@ -101,7 +101,8 @@ export function createStartupNodeSimulation(input: {
       const result = await dispatch(signal, "simulate", async () => {
         const dispatched = performance.now();
         try { return await simulator.simulateStartupPrefix({ source, header: observed, amount: invocation.amount,
-          legs: invocation.legs, maxInputPathHops: invocation.maxInputPathHops },
+          legs: invocation.legs, maxInputPathHops: invocation.maxInputPathHops,
+          ...(invocation.preparatorySeedLeg === true ? { preparatorySeedLeg: true } : {}) },
           { signal, deadlineAtMs: control.deadlineAtMs! }); }
         finally { simulationMs += performance.now() - dispatched; }
       });

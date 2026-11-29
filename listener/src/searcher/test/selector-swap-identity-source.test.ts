@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {AbiCoder,Interface,keccak256,toBeHex,ZeroAddress} from 'ethers';
 import {normalizeSelectorNativeExecutionDefinition as normalize} from '../venues/selector-native-definition.js';
-import {selectorExecutionPrograms,selectSingleExecution} from '../venues/selector-program-role.js';
+import {selectorExecutionPrograms} from '../venues/selector-program-role.js';
 import {readSelectorSourceIdentity,assertSelectorSourceIdentity} from '../venues/selector-source-identity.js';
 import type {AdapterRequest} from '../venues/adapter-request-program.js';
 
@@ -27,10 +27,11 @@ async function run(tag:string,pool:string,answer:Answer,tokenIn=t0,tokenOut=t1,p
  const def=normalize(load(tag,'selector-'+tag+'.json')),idSource=load(tag,'identity.source.json');
  assert.equal(idSource.format,'identity-options/v1');
  const legs=selectorExecutionPrograms(def);
- assert.equal(legs.length,1);
- const single=selectSingleExecution(def);
- assert.equal(single.program.type,'execution');
- assert.equal(single.program.binding,undefined);
+ assert.equal(legs.length,tag==='128acb08'?2:1);
+ for(const prog of legs){
+  assert.equal(prog.type,'execution');
+  assert.equal(prog.binding,undefined);
+ }
  const identities=def.programs.filter(p=>p.type==='independentIdentity');
  assert.equal(identities.length,idSource.options.length);
  assert(identities.every(p=>!p.routes&&!p.execution&&!p.projection&&!('executionProgramKeys' in p)));
@@ -42,7 +43,7 @@ async function run(tag:string,pool:string,answer:Answer,tokenIn=t0,tokenOut=t1,p
    val=answer(r,name,tx?.args??[]),data=typeof val==='string'?val:val&&tx?iface.encodeFunctionResult(tx.fragment,val):'0x';
   return {id:r.id,ok:true,source,completion:val===undefined?'reverted-as-declared':'returned',data,provenance:{kind:'local-fixture',fingerprint:toBeHex(1,32)}};
  })});
- for(const m of result.matches)assertSelectorSourceIdentity(m,{definition:def,edge,source,programKey:single.programKey});
+ for(const m of result.matches)assertSelectorSourceIdentity(m,{definition:def,edge,source});
  return {directions:result.matches.map(m=>m.direction),matches:result.matches,issues:result.issues};
 }
 

@@ -6,6 +6,7 @@
     "enabled": true,
     "envKey": "SEARCHER_FAMILY_SELECTOR_5B41B908_ENABLED"
   },
+  "allowNativeToken": true,
   "options": [
     {
       "id": "coin0-to-coin1",
@@ -13,13 +14,15 @@
         "call": "function coins(uint256) view returns (address)",
         "args": [
           0
-        ]
+        ],
+        "nativeSentinel": "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
       },
       "tokenOut": {
         "call": "function coins(uint256) view returns (address)",
         "args": [
           1
-        ]
+        ],
+        "nativeSentinel": "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
       }
     },
     {
@@ -28,13 +31,15 @@
         "call": "function coins(uint256) view returns (address)",
         "args": [
           1
-        ]
+        ],
+        "nativeSentinel": "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
       },
       "tokenOut": {
         "call": "function coins(uint256) view returns (address)",
         "args": [
           0
-        ]
+        ],
+        "nativeSentinel": "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
       }
     },
     {
@@ -43,13 +48,15 @@
         "call": "function coins(uint256) view returns (address)",
         "args": [
           0
-        ]
+        ],
+        "nativeSentinel": "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
       },
       "tokenOut": {
         "call": "function coins(uint256) view returns (address)",
         "args": [
           2
-        ]
+        ],
+        "nativeSentinel": "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
       }
     },
     {
@@ -58,13 +65,15 @@
         "call": "function coins(uint256) view returns (address)",
         "args": [
           2
-        ]
+        ],
+        "nativeSentinel": "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
       },
       "tokenOut": {
         "call": "function coins(uint256) view returns (address)",
         "args": [
           0
-        ]
+        ],
+        "nativeSentinel": "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
       }
     },
     {
@@ -73,13 +82,15 @@
         "call": "function coins(uint256) view returns (address)",
         "args": [
           1
-        ]
+        ],
+        "nativeSentinel": "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
       },
       "tokenOut": {
         "call": "function coins(uint256) view returns (address)",
         "args": [
           2
-        ]
+        ],
+        "nativeSentinel": "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
       }
     },
     {
@@ -88,13 +99,15 @@
         "call": "function coins(uint256) view returns (address)",
         "args": [
           2
-        ]
+        ],
+        "nativeSentinel": "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
       },
       "tokenOut": {
         "call": "function coins(uint256) view returns (address)",
         "args": [
           1
-        ]
+        ],
+        "nativeSentinel": "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
       }
     }
   ]

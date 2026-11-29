@@ -16,6 +16,7 @@ import type { SelectorNativeExecutionDefinition } from "./venues/selector-native
 import { findExecutionProgram, selectExecutionPrograms } from "./venues/selector-program-role.js";
 import { selectorSourceGraphNomination } from "./venues/selector-source-graph.js";
 import { issueDirectSelectorSourceIdentity } from "./venues/selector-source-identity.js";
+import { streamUpstreamObservationsBySelector } from "./selector-discovery-parity-gate.js";
 
 export interface RealTxTraceFrame {
   readonly path: string;
@@ -46,6 +47,9 @@ export interface FunnelRealTxSample {
 export interface ExternalSelectorTxCounts {
   readonly selectorTxCount?: number;
   readonly coveredTxCount?: number;
+  readonly fullyCoveredTxCount?: number;
+  readonly selectorCallCount?: number;
+  readonly preDedupDiscoveredCallCount?: number;
   readonly uncoveredTargets?: readonly { readonly target: string; readonly count: number }[];
 }
 
@@ -81,10 +85,16 @@ export interface ParsedLazyIdentityLog {
 export interface SelectorFunnelRow {
   readonly selector: string;
   readonly programCount: number;
-  // Segment A: transaction-level discovery coverage
+  // Segment A: pre-dedup call & transaction-level discovery coverage
   readonly selectorTxCount: number | null;
   readonly coveredTxCount: number | null;
+  readonly fullyCoveredTxCount: number | null;
   readonly txCoveragePct: number | null;
+  readonly selectorCallCount: number | null;
+  readonly preDedupDiscoveredCallCount: number | null;
+  readonly callCoveragePct: number | null;
+  readonly upstreamObservations: number | null;
+  readonly preDedupParityOk: boolean | null;
   readonly topUncoveredTargets: readonly string[];
   // Segment B: deduplicated directed edge conversion
   readonly upstreamEdges: number | null;
@@ -108,6 +118,10 @@ export interface SelectorFunnelReport {
     readonly selectorTxCount: number | null;
     readonly coveredTxCount: number | null;
     readonly txCoveragePct: number | null;
+    readonly selectorCallCount: number | null;
+    readonly preDedupDiscoveredCallCount: number | null;
+    readonly callCoveragePct: number | null;
+    readonly upstreamObservations: number | null;
     readonly upstreamEdges: number | null;
     readonly discoveredEdges: number;
     readonly fundedEdges: number;
@@ -358,6 +372,7 @@ export function buildSelectorFunnelReport(input: {
   readonly definitions: ReadonlyMap<string, SelectorNativeExecutionDefinition>;
   readonly candidateEdges: readonly SqlPriceEdge[];
   readonly upstreamCountsBySelector?: ReadonlyMap<string, number>;
+  readonly upstreamObservationsBySelector?: ReadonlyMap<string, number>;
   readonly txCoverageBySelector?: ReadonlyMap<string, ExternalSelectorTxCounts>;
   readonly programIdsBySelector?: ReadonlyMap<string, ReadonlyMap<string, string>>;
   readonly continuation?: DecodedContinuationState | null;
@@ -433,13 +448,31 @@ export function buildSelectorFunnelReport(input: {
     const txCov = input.txCoverageBySelector?.get(sel);
     const selectorTxCount = txCov?.selectorTxCount ?? null;
     const coveredTxCount = txCov?.coveredTxCount ?? null;
+    const fullyCoveredTxCount = txCov?.fullyCoveredTxCount ?? coveredTxCount;
     if (selectorTxCount !== null && coveredTxCount !== null) {
       assert(selectorTxCount >= coveredTxCount,
         `Segment A violated on ${sel}: coveredTxCount (${coveredTxCount}) > selectorTxCount (${selectorTxCount})`);
     }
-    const txCoveragePct = selectorTxCount !== null && coveredTxCount !== null && selectorTxCount > 0
-      ? Number(((coveredTxCount / selectorTxCount) * 100).toFixed(2))
+    const txCoveragePct = selectorTxCount !== null && coveredTxCount !== null
+      ? (selectorTxCount > 0 ? Number(((coveredTxCount / selectorTxCount) * 100).toFixed(2)) : 100)
       : null;
+
+    const upstreamObservations = input.upstreamObservationsBySelector?.get(sel) ?? null;
+    const selectorCallCount = txCov?.selectorCallCount ?? null;
+    const preDedupDiscoveredCallCount = txCov?.preDedupDiscoveredCallCount ?? upstreamObservations ?? null;
+    const callCoveragePct = selectorCallCount !== null && preDedupDiscoveredCallCount !== null
+      ? (selectorCallCount > 0 ? Number(((preDedupDiscoveredCallCount / selectorCallCount) * 100).toFixed(2)) : 100)
+      : null;
+
+    let preDedupParityOk: boolean | null = null;
+    if (selectorCallCount !== null && preDedupDiscoveredCallCount !== null && selectorTxCount !== null && coveredTxCount !== null) {
+      preDedupParityOk = preDedupDiscoveredCallCount >= selectorCallCount && coveredTxCount === selectorTxCount;
+    } else if (selectorCallCount !== null && preDedupDiscoveredCallCount !== null) {
+      preDedupParityOk = preDedupDiscoveredCallCount >= selectorCallCount;
+    } else if (selectorTxCount !== null && coveredTxCount !== null) {
+      preDedupParityOk = coveredTxCount === selectorTxCount;
+    }
+
     const topUncoveredTargets = (txCov?.uncoveredTargets ?? [])
       .slice(0, 3)
       .map(t => `${t.target}(${t.count})`);
@@ -525,7 +558,13 @@ export function buildSelectorFunnelReport(input: {
       programCount: execEntries.length,
       selectorTxCount,
       coveredTxCount,
+      fullyCoveredTxCount,
       txCoveragePct,
+      selectorCallCount,
+      preDedupDiscoveredCallCount,
+      callCoveragePct,
+      upstreamObservations,
+      preDedupParityOk,
       topUncoveredTargets,
       upstreamEdges: input.upstreamCountsBySelector?.get(sel) ?? null,
       discoveredEdges,
@@ -540,11 +579,16 @@ export function buildSelectorFunnelReport(input: {
     });
   }
 
-  let hasAllTx = rows.length > 0 && rows.every(r => r.selectorTxCount !== null && r.coveredTxCount !== null);
-  let hasUpstream = rows.length > 0 && rows.every(r => r.upstreamEdges !== null);
+  const hasAllTx = rows.length > 0 && rows.every(r => r.selectorTxCount !== null && r.coveredTxCount !== null);
+  const hasAllCalls = rows.length > 0 && rows.every(r => r.selectorCallCount !== null && r.preDedupDiscoveredCallCount !== null);
+  const hasAllPreDedupObs = rows.length > 0 && rows.every(r => r.preDedupDiscoveredCallCount !== null);
+  const hasUpstreamObs = rows.length > 0 && rows.every(r => r.upstreamObservations !== null);
+  const hasUpstream = rows.length > 0 && rows.every(r => r.upstreamEdges !== null);
   const sum = (fn: (r: SelectorFunnelRow) => number) => rows.reduce((acc, r) => acc + fn(r), 0);
   const totalTx = hasAllTx ? sum(r => r.selectorTxCount ?? 0) : null;
   const totalCov = hasAllTx ? sum(r => r.coveredTxCount ?? 0) : null;
+  const totalCalls = hasAllCalls ? sum(r => r.selectorCallCount ?? 0) : null;
+  const totalPreDedupDiscovered = hasAllPreDedupObs ? sum(r => r.preDedupDiscoveredCallCount ?? 0) : null;
   const discoveredEdges = sum(r => r.discoveredEdges);
   const fundedEdges = sum(r => r.fundedEdges);
   const boundEdges = sum(r => r.boundEdges);
@@ -560,8 +604,13 @@ export function buildSelectorFunnelReport(input: {
     totals: {
       selectorTxCount: totalTx,
       coveredTxCount: totalCov,
-      txCoveragePct: totalTx !== null && totalCov !== null && totalTx > 0
-        ? Number(((totalCov / totalTx) * 100).toFixed(2)) : null,
+      txCoveragePct: totalTx !== null && totalCov !== null
+        ? (totalTx > 0 ? Number(((totalCov / totalTx) * 100).toFixed(2)) : 100) : null,
+      selectorCallCount: totalCalls,
+      preDedupDiscoveredCallCount: totalPreDedupDiscovered,
+      callCoveragePct: totalCalls !== null && totalPreDedupDiscovered !== null
+        ? (totalCalls > 0 ? Number(((totalPreDedupDiscovered / totalCalls) * 100).toFixed(2)) : 100) : null,
+      upstreamObservations: hasUpstreamObs ? sum(r => r.upstreamObservations ?? 0) : null,
       upstreamEdges: hasUpstream ? sum(r => r.upstreamEdges ?? 0) : null,
       discoveredEdges,
       fundedEdges,
@@ -598,23 +647,34 @@ async function computeCorpusTxCoverage(
 
     let selectorTxCount = 0;
     let coveredTxCount = 0;
+    let fullyCoveredTxCount = 0;
+    let selectorCallCount = 0;
+    let preDedupDiscoveredCallCount = 0;
     const targetCounts = new Map<string, number>();
     for (const item of entries) {
       const tx = item.tx;
       const validFrames = countValidSelectorCallFrames(tx.frames, sel);
       if (validFrames.length === 0) continue;
       selectorTxCount++;
+      selectorCallCount += validFrames.length;
       const edges = discoverFamilyEventEdges(
         tx.frames,
         tx.logs,
         { [sel]: rule },
         discoverFn ? { [sel]: discoverFn } : {},
       ).filter((e: { selector: string }) => e.selector.toLowerCase() === sel);
+      preDedupDiscoveredCallCount += edges.length;
+      const coveredPaths = new Set(edges.map((e: { callPath: string }) => e.callPath));
       if (edges.length > 0) {
         coveredTxCount++;
-      } else {
-        for (const t of new Set(validFrames.map(f => (f.target ?? "").toLowerCase()).filter(Boolean))) {
-          targetCounts.set(t, (targetCounts.get(t) ?? 0) + 1);
+        if (validFrames.every(f => coveredPaths.has(f.path))) {
+          fullyCoveredTxCount++;
+        }
+      }
+      for (const f of validFrames) {
+        if (!coveredPaths.has(f.path)) {
+          const t = (f.target ?? "").toLowerCase();
+          if (t) targetCounts.set(t, (targetCounts.get(t) ?? 0) + 1);
         }
       }
     }
@@ -622,7 +682,14 @@ async function computeCorpusTxCoverage(
       .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
       .slice(0, 5)
       .map(([target, count]) => ({ target, count }));
-    result.set(sel, { selectorTxCount, coveredTxCount, uncoveredTargets });
+    result.set(sel, {
+      selectorTxCount,
+      coveredTxCount,
+      fullyCoveredTxCount,
+      selectorCallCount,
+      preDedupDiscoveredCallCount,
+      uncoveredTargets,
+    });
   }
   return result;
 }
@@ -643,13 +710,20 @@ export function formatSelectorFunnelReport(report: SelectorFunnelReport): string
       `${report.continuationSourceBlock !== null ? `, continuationHead=${report.continuationSourceBlock}` : ", no-continuation"})`,
   );
   lines.push(
-    "selector   | prog | ①tx/①'cov(%)     | ②disc  -> ②'fund -> ③bind -> ④quot | gaps (unfund / bind / revert)",
+    "selector   | prog | ①tx/①'cov(%)     | ①call/①'obs(%)     | ②disc  -> ②'fund -> ③bind -> ④quot | gaps (unfund / bind / revert)",
   );
-  lines.push("-".repeat(106));
+  lines.push("-".repeat(127));
   for (const r of report.rows) {
+    const txFlag = r.selectorTxCount !== null && r.coveredTxCount !== null && r.coveredTxCount < r.selectorTxCount ? "!" : "";
     const txPart = r.selectorTxCount !== null && r.coveredTxCount !== null
-      ? `${r.coveredTxCount}/${r.selectorTxCount} (${r.txCoveragePct!.toFixed(0)}%)`.padEnd(16)
+      ? `${r.coveredTxCount}/${r.selectorTxCount} (${(r.txCoveragePct ?? 100).toFixed(0)}%)${txFlag}`.padEnd(16)
       : "n/a".padEnd(16);
+    const callFlag = r.selectorCallCount !== null && r.preDedupDiscoveredCallCount !== null && r.preDedupDiscoveredCallCount < r.selectorCallCount ? "!" : "";
+    const callPart = r.selectorCallCount !== null && r.preDedupDiscoveredCallCount !== null
+      ? `${r.preDedupDiscoveredCallCount}/${r.selectorCallCount} (${(r.callCoveragePct ?? 100).toFixed(0)}%)${callFlag}`.padEnd(18)
+      : r.preDedupDiscoveredCallCount !== null
+        ? `obs=${r.preDedupDiscoveredCallCount}`.padEnd(18)
+        : "n/a".padEnd(18);
     const pipe = [
       String(r.discoveredEdges).padStart(6),
       String(r.fundedEdges).padStart(6),
@@ -657,20 +731,47 @@ export function formatSelectorFunnelReport(report: SelectorFunnelReport): string
       String(r.quotedEdges).padStart(6),
     ].join(" -> ");
     const gaps = `${r.unfundedGap}/${r.bindRejectGap}/${r.revertOrDisabledGap}`;
-    lines.push(`${r.selector} | ${String(r.programCount).padStart(4)} | ${txPart} | ${pipe} | ${gaps}`);
+    lines.push(`${r.selector} | ${String(r.programCount).padStart(4)} | ${txPart} | ${callPart} | ${pipe} | ${gaps}`);
   }
-  lines.push("-".repeat(106));
+  lines.push("-".repeat(127));
   const t = report.totals;
   const totTx = t.selectorTxCount !== null && t.coveredTxCount !== null
-    ? `${t.coveredTxCount}/${t.selectorTxCount} (${t.txCoveragePct!.toFixed(1)}%)`.padEnd(16)
+    ? `${t.coveredTxCount}/${t.selectorTxCount} (${(t.txCoveragePct ?? 100).toFixed(1)}%)`.padEnd(16)
     : "n/a".padEnd(16);
+  const totCall = t.selectorCallCount !== null && t.preDedupDiscoveredCallCount !== null
+    ? `${t.preDedupDiscoveredCallCount}/${t.selectorCallCount} (${(t.callCoveragePct ?? 100).toFixed(1)}%)`.padEnd(18)
+    : t.preDedupDiscoveredCallCount !== null
+      ? `obs=${t.preDedupDiscoveredCallCount}`.padEnd(18)
+      : "n/a".padEnd(18);
   const totPipe = [
     String(t.discoveredEdges).padStart(6),
     String(t.fundedEdges).padStart(6),
     String(t.boundEdges).padStart(6),
     String(t.quotedEdges).padStart(6),
   ].join(" -> ");
-  lines.push(`TOTAL      | ${String(report.rows.length).padStart(4)} | ${totTx} | ${totPipe} | ${t.unfundedGap}/${t.bindRejectGap}/${t.revertOrDisabledGap}`);
+  lines.push(`TOTAL      | ${String(report.rows.length).padStart(4)} | ${totTx} | ${totCall} | ${totPipe} | ${t.unfundedGap}/${t.bindRejectGap}/${t.revertOrDisabledGap}`);
+
+  const parityWarnings = report.rows.filter(r => r.preDedupParityOk === false);
+  if (parityWarnings.length > 0) {
+    lines.push("");
+    lines.push("Pre-Dedup Discovery Parity Warnings (<100%):");
+    for (const r of parityWarnings) {
+      const details: string[] = [];
+      if (r.selectorTxCount !== null && r.coveredTxCount !== null) {
+        details.push(`tx=${r.coveredTxCount}/${r.selectorTxCount} (${(r.txCoveragePct ?? 0).toFixed(1)}%)`);
+      }
+      if (r.selectorCallCount !== null && r.preDedupDiscoveredCallCount !== null) {
+        details.push(`calls=${r.preDedupDiscoveredCallCount}/${r.selectorCallCount} (${(r.callCoveragePct ?? 0).toFixed(1)}%)`);
+      } else if (r.upstreamObservations !== null) {
+        details.push(`obs=${r.upstreamObservations}`);
+      }
+      const targets = r.topUncoveredTargets.length > 0
+        ? ` | uncoveredTargets=${r.topUncoveredTargets.join(",")}`
+        : "";
+      lines.push(`  [!] ${r.selector}: ${details.join(", ")}${targets}`);
+    }
+  }
+
   const multi = report.rows.filter(r => r.programCount > 1);
   if (multi.length > 0) {
     lines.push("");
@@ -759,6 +860,14 @@ async function runCli(): Promise<void> {
       })()
     : undefined;
 
+  const upstreamEdgesPath = join(args.exportDir, "upstream/edges.json");
+  const projectedUpstreamEdgesPath = join(args.exportDir, "projected/upstream-edges.json");
+  const upstreamObservationsBySelector = existsSync(upstreamEdgesPath)
+    ? await streamUpstreamObservationsBySelector(upstreamEdgesPath)
+    : existsSync(projectedUpstreamEdgesPath)
+      ? await streamUpstreamObservationsBySelector(projectedUpstreamEdgesPath)
+      : undefined;
+
   const txCoverageBySelector = loadOptionalSelectorTxCounts(args.exportDir);
   if (args.realTxCorpus && existsSync(args.realTxCorpus)) {
     const corpusStats = await computeCorpusTxCoverage(args.realTxCorpus, [...definitions.keys()]);
@@ -775,6 +884,10 @@ async function runCli(): Promise<void> {
     definitions,
     candidateEdges,
     upstreamCountsBySelector,
+    upstreamObservationsBySelector:
+      upstreamObservationsBySelector && upstreamObservationsBySelector.size > 0
+        ? upstreamObservationsBySelector
+        : undefined,
     txCoverageBySelector: txCoverageBySelector.size > 0 ? txCoverageBySelector : undefined,
     programIdsBySelector,
     continuation,

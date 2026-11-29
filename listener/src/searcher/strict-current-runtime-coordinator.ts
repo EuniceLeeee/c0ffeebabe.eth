@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { isDeepStrictEqual } from "node:util";
 import { normalizeStateResourceKeys } from "./venues/route-state-resources.js";
 import { beginPricingPhaseDiagnostics, type PricingPhaseStatus } from "./state-latency-diagnostics.js";
 import { isVerifiedReorgActivity, revalidateReorgActivityTarget, type VerifiedReorgActivity } from "./blockscan-reorg-activity.js";
@@ -40,7 +41,8 @@ import type { RouteVenueMid } from "./venues/mid-readers.js";
 import type { StateBackend } from "../shared/state/state-backend.js";
 import type { PinnedRethQuoteBackend } from "./pinned-reth-quote-backend.js";
 import type { AdapterWorkControl } from "./adapter-work-intent.js";
-import { effectiveMidRowCarried, effectiveRowExecutionVerified, exportEffectiveMidReplayState, restoreEffectiveMidReplayState,
+import { effectiveMidRowCarried, effectiveRowExecutionVerified, exportEffectiveMidReplayState,
+  reconcileEffectiveMidSnapshotToReady, restoreEffectiveMidReplayState,
   type EffectiveMidReplayState, type EffectiveMidSnapshot } from "./blockscan-effective-mid.js";
 import { edgeInstanceKey } from "./venues/route-instance-identity.js";
 import type { StrictSimulationTransport } from "./strict-central-adapter-runtime.js";
@@ -328,14 +330,22 @@ export class StrictCurrentRuntimeCoordinator
     readonly graph: VerifiedGraphView; readonly rawGraph: VerifiedGraphView;
     readonly weth: string; readonly control: AdapterWorkControl;
     readonly onVerifiedEffectiveRestore?:(table:EffectiveMidSnapshot,graph:VerifiedGraphView)=>void;
-  }): Promise<void> {
+    readonly reconcileReady?: {
+      readonly force?: boolean;
+      readonly entryTokens?: ReadonlySet<string>;
+      readonly ownsPaidVariant: (edge: VerifiedGraphView["edges"][number], variantId: string) => boolean;
+    };
+  }): Promise<{
+    readonly readyReconciled: boolean;
+    readonly retainedBoundEdgeIds: ReadonlySet<string>;
+    readonly unboundEdgeIds: ReadonlySet<string>;
+  }> {
     assert(this.publishedPricing === null && this.bootstrapRawPricing === null && baseline.version === 1,
       "historical pricing restore requires an empty coordinator");
     const { graph, rawGraph } = input, prior = baseline.pricing, raw = baseline.raw;
     for (const [stored, current] of [[prior, graph], [raw, rawGraph]] as const) {
       assert(stored.sourceBlock === current.sourceBlock && stored.sourceBlockHash === current.sourceBlockHash &&
-        stored.generation === current.generation &&
-        strictGraphPublicationFingerprint(stored.graph) === strictGraphPublicationFingerprint(current),
+        stored.generation === current.generation,
       "historical baseline graph/source mismatch");
     }
     assert(raw.sourceBlock <= prior.sourceBlock && prior.effectiveMids?.complete, "invalid historical raw basis");
@@ -344,29 +354,79 @@ export class StrictCurrentRuntimeCoordinator
     assertSessionGraphSource(session, graph);
     const index = session.pricingIndex();
     const entries = (map: ReadonlyMap<string, unknown> | undefined) => [...(map ?? [])].sort(([a], [b]) => a.localeCompare(b));
-    assert.deepEqual(entries(prior.pricingStateKeyByEdgeKey), entries(index.stateKeyByEdgeKey), "baseline state keys changed");
-    assert.deepEqual(entries(prior.pricingFamilyIdByEdgeKey), entries(index.familyIdByEdgeKey), "baseline Family ownership changed");
-    assert.deepEqual([...(prior.perBlockRefreshStateKeys ?? [])].sort(), [...index.perBlockRefreshStateKeys].sort(),
-      "baseline per-block refresh policy changed");
     const expectedRows = graph.edges.filter(edge => scannerConsumesEdge(edge) || index.stateKeyByEdgeKey.has(blockScanEdgeKey(edge)))
       .map(blockScanEdgeKey).sort();
-    assert.deepEqual([...prior.effectiveMids.rows.keys()].sort(), expectedRows, "baseline effective table is not complete");
     const validInstances = new Set(graph.edges.map(edge => JSON.stringify([
       index.familyIdByEdgeKey.get(blockScanEdgeKey(edge)), edgeInstanceKey(edge),
     ])));
-    assert(Array.isArray(baseline.disabledInstances) && baseline.disabledInstances.every(key => validInstances.has(key)),
-      "baseline run exclusions differ from Ready");
-    const restoredRaw = Object.freeze({ ...raw, graph: rawGraph });
-    // A deserialized row has no in-process lineage yet. Authenticate the
-    // complete source and every paid path before computing current coverage.
-    restoreEffectiveMidReplayState(prior.effectiveMids, baseline.lineage, graph.edges, input.weth);
-    input.onVerifiedEffectiveRestore?.(prior.effectiveMids,graph);
-    const built = buildEffectivePricingSnapshot(restoredRaw, graph, index, prior.effectiveMids, null, this.effectiveCoverageKeyCache);
+    const sameGraph = strictGraphPublicationFingerprint(prior.graph) === strictGraphPublicationFingerprint(graph) &&
+      strictGraphPublicationFingerprint(raw.graph) === strictGraphPublicationFingerprint(rawGraph);
+    const sameReady = sameGraph &&
+      isDeepStrictEqual(entries(prior.pricingStateKeyByEdgeKey), entries(index.stateKeyByEdgeKey)) &&
+      isDeepStrictEqual(entries(prior.pricingFamilyIdByEdgeKey), entries(index.familyIdByEdgeKey)) &&
+      isDeepStrictEqual([...(prior.perBlockRefreshStateKeys ?? [])].sort(), [...index.perBlockRefreshStateKeys].sort()) &&
+      isDeepStrictEqual([...prior.effectiveMids.rows.keys()].sort(), expectedRows) &&
+      Array.isArray(baseline.disabledInstances) && baseline.disabledInstances.every(key => validInstances.has(key));
+    if (!input.reconcileReady || (sameReady && !input.reconcileReady.force)) {
+      assert(sameGraph, "historical baseline graph/source mismatch");
+      assert.deepEqual(entries(prior.pricingStateKeyByEdgeKey), entries(index.stateKeyByEdgeKey), "baseline state keys changed");
+      assert.deepEqual(entries(prior.pricingFamilyIdByEdgeKey), entries(index.familyIdByEdgeKey), "baseline Family ownership changed");
+      assert.deepEqual([...(prior.perBlockRefreshStateKeys ?? [])].sort(), [...index.perBlockRefreshStateKeys].sort(),
+        "baseline per-block refresh policy changed");
+      assert.deepEqual([...prior.effectiveMids.rows.keys()].sort(), expectedRows, "baseline effective table is not complete");
+      assert(Array.isArray(baseline.disabledInstances) && baseline.disabledInstances.every(key => validInstances.has(key)),
+        "baseline run exclusions differ from Ready");
+      const restoredRaw = Object.freeze({ ...raw, graph: rawGraph });
+      // A deserialized row has no in-process lineage yet. Authenticate the
+      // complete source and every paid path before computing current coverage.
+      restoreEffectiveMidReplayState(prior.effectiveMids, baseline.lineage, graph.edges, input.weth);
+      input.onVerifiedEffectiveRestore?.(prior.effectiveMids,graph);
+      const built = buildEffectivePricingSnapshot(restoredRaw, graph, index, prior.effectiveMids, null, this.effectiveCoverageKeyCache);
+      this.exactQuoteCache?.resetState();
+      this.resetSessions();
+      for (const key of baseline.disabledInstances) this.disabledEffectiveInstances.add(key);
+      this.bootstrapRawPricing = restoredRaw;
+      this.publishedPricing = built.snapshot;
+      return { readyReconciled: false, retainedBoundEdgeIds: new Set(), unboundEdgeIds: new Set() };
+    }
+    assert(Array.isArray(baseline.disabledInstances), "baseline run exclusions differ from Ready");
+    const rawSession = await this.sessionFor({ purpose: "exact-execution", source: sourceFor(rawGraph),
+      fundingAssets: [], requiredEdgeIds: new Set(), control: input.control });
+    assertSessionGraphSource(rawSession, rawGraph);
+    const rawIndex = rawSession.pricingIndex();
+    const restoredRaw = reconcileHistoricalRawBasis(raw, rawGraph, rawIndex);
+    const reconciled = reconcileEffectiveMidSnapshotToReady({
+      priorSnapshot: prior.effectiveMids,
+      priorLineage: baseline.lineage,
+      priorEdges: prior.graph.edges,
+      nextEdges: graph.edges,
+      nextPricingStateKeyByEdgeKey: index.stateKeyByEdgeKey,
+      weth: input.weth,
+      entryTokens: input.reconcileReady.entryTokens,
+      ownsPaidVariant: input.reconcileReady.ownsPaidVariant,
+    });
+    input.onVerifiedEffectiveRestore?.(reconciled.snapshot, graph);
+    const built = buildEffectivePricingSnapshot(restoredRaw, graph, index, reconciled.snapshot, null, this.effectiveCoverageKeyCache);
+    const unboundGroups = new Set<string>();
+    for (const edge of graph.edges) {
+      const id = blockScanEdgeKey(edge);
+      if (!reconciled.unboundEdgeIds.has(id)) continue;
+      unboundGroups.add(JSON.stringify([index.familyIdByEdgeKey.get(id), edgeInstanceKey(edge)]));
+    }
     this.exactQuoteCache?.resetState();
     this.resetSessions();
-    for (const key of baseline.disabledInstances) this.disabledEffectiveInstances.add(key);
+    for (const key of baseline.disabledInstances) {
+      if (validInstances.has(key) && !unboundGroups.has(key)) {
+        this.disabledEffectiveInstances.add(key);
+      }
+    }
     this.bootstrapRawPricing = restoredRaw;
     this.publishedPricing = built.snapshot;
+    return {
+      readyReconciled: true,
+      retainedBoundEdgeIds: reconciled.retainedBoundEdgeIds,
+      unboundEdgeIds: reconciled.unboundEdgeIds,
+    };
   }
 
   async resetDynamicStateForReplay(): Promise<void> {
@@ -1096,6 +1156,87 @@ function buildEffectivePricingSnapshot(raw: BlockScanStateSnapshot,
   } finally {
     diagnostics?.finish(graph, diagnosticStatus, "coverage-phase-diagnostics");
   }
+}
+
+function reconcileHistoricalRawBasis(
+  raw: BlockScanStateSnapshot,
+  rawGraph: VerifiedGraphView,
+  rawIndex: StrictReadyPricingIndex,
+): BlockScanStateSnapshot {
+  const oldEdges = new Map(raw.graph.edges.map(edge => [blockScanEdgeKey(edge), edge]));
+  const mids = new Map<string, RouteVenueMid>();
+  const coverageByEdgeKey = new Map<string, StateKeyCoverage>();
+  const pricingProvenanceByEdgeKey = new Map<string, StrictPricingProvenance>();
+  const expectedEdgeKeys: string[] = [];
+  const resolvedEdgeKeys: string[] = [];
+  const unavailableEdgeKeys: string[] = [];
+  const unresolvedEdgeKeys: string[] = [];
+  const carriedEdgeKeys: string[] = [];
+  const familyIds = new Set<string>();
+  const incompleteFamilyIds = new Set<string>();
+  const resolvedCov: StateKeyCoverage = Object.freeze({ status: "resolved" });
+  const unresolvedCov: StateKeyCoverage = Object.freeze({ status: "unresolved", reason: "ready-reconciled-raw" });
+  for (const edge of rawGraph.edges) {
+    const key = blockScanEdgeKey(edge);
+    const familyId = rawIndex.familyIdByEdgeKey.get(key);
+    const stateKey = rawIndex.stateKeyByEdgeKey.get(key);
+    if (!familyId || !stateKey) continue;
+    expectedEdgeKeys.push(key);
+    familyIds.add(familyId);
+    const oldEdge = oldEdges.get(key);
+    const oldMid = raw.mids.get(key);
+    if (oldEdge && sameEdgeContract(oldEdge, edge) &&
+        raw.pricingStateKeyByEdgeKey?.get(key) === stateKey &&
+        raw.pricingFamilyIdByEdgeKey?.get(key) === familyId &&
+        oldMid !== undefined && raw.coverageByEdgeKey.get(key)?.status === "resolved") {
+      mids.set(key, strictMidForEdge(oldMid, edge));
+      resolvedEdgeKeys.push(key);
+      carriedEdgeKeys.push(key);
+      coverageByEdgeKey.set(key, resolvedCov);
+      pricingProvenanceByEdgeKey.set(key, "carried");
+    } else {
+      unresolvedEdgeKeys.push(key);
+      incompleteFamilyIds.add(familyId);
+      coverageByEdgeKey.set(key, unresolvedCov);
+      pricingProvenanceByEdgeKey.set(key, "unresolved");
+    }
+  }
+  expectedEdgeKeys.sort();
+  resolvedEdgeKeys.sort();
+  unavailableEdgeKeys.sort();
+  unresolvedEdgeKeys.sort();
+  carriedEdgeKeys.sort();
+  const coverage: BlockScanStateCoverage = Object.freeze({
+    ...raw.coverage,
+    expectedEdgeKeys: Object.freeze(expectedEdgeKeys),
+    resolvedEdgeKeys: Object.freeze(resolvedEdgeKeys),
+    unavailableEdgeKeys: Object.freeze(unavailableEdgeKeys),
+    unresolvedEdgeKeys: Object.freeze(unresolvedEdgeKeys),
+    refreshedEdgeKeys: Object.freeze([]),
+    carriedEdgeKeys: Object.freeze(carriedEdgeKeys),
+    expectedEdgeKeyHash: rawIndex.expectedEdgeKeyHash,
+    resolvedEdgeKeyHash: exactSetHash(resolvedEdgeKeys),
+    unavailableEdgeKeyHash: exactSetHash(unavailableEdgeKeys),
+    unresolvedEdgeKeyHash: exactSetHash(unresolvedEdgeKeys),
+    refreshedEdgeKeyHash: exactSetHash([]),
+    carriedEdgeKeyHash: exactSetHash(carriedEdgeKeys),
+  });
+  return Object.freeze({
+    ...raw,
+    generation: rawGraph.generation,
+    sourceBlock: rawGraph.sourceBlock,
+    sourceBlockHash: rawGraph.sourceBlockHash,
+    graph: rawGraph,
+    perBlockRefreshStateKeys: rawIndex.perBlockRefreshStateKeys,
+    mids,
+    coverage,
+    coverageByEdgeKey,
+    pricingStateKeyByEdgeKey: rawIndex.stateKeyByEdgeKey,
+    pricingFamilyIdByEdgeKey: rawIndex.familyIdByEdgeKey,
+    pricingProvenanceByEdgeKey,
+    resolvedFamilyIds: Object.freeze([...familyIds].filter(id => !incompleteFamilyIds.has(id)).sort()),
+    incompleteFamilyIds: Object.freeze([...incompleteFamilyIds].sort()),
+  });
 }
 
 /** Reconcile raw observations at the original anchor; no old row becomes fresh.

@@ -1,0 +1,233 @@
+{
+  "format": "selector-program/v1",
+  "id": "curve-remove-liquidity-2coin",
+  "poolField": true,
+  "route": {
+    "protocolAction": "redeem",
+    "checks": [
+      {
+        "assert": {
+          "op": "not",
+          "args": [
+            {
+              "op": "sameAddress",
+              "args": [
+                "$descriptor.tokenIn",
+                "0x0000000000000000000000000000000000000000"
+              ]
+            }
+          ]
+        },
+        "error": "curve remove_liquidity_one_coin requires nonzero ERC20 LP input"
+      },
+      {
+        "assert": {
+          "op": "not",
+          "args": [
+            {
+              "op": "sameAddress",
+              "args": [
+                "$descriptor.tokenOut",
+                "0x0000000000000000000000000000000000000000"
+              ]
+            }
+          ]
+        },
+        "error": "curve remove_liquidity_one_coin requires nonzero ERC20 coin output"
+      },
+      {
+        "assert": {
+          "op": "not",
+          "args": [
+            {
+              "op": "sameAddress",
+              "args": [
+                "$descriptor.tokenOut",
+                "$target"
+              ]
+            }
+          ]
+        },
+        "error": "curve remove_liquidity_one_coin output coin cannot equal pool"
+      }
+    ]
+  },
+  "directOutput": true,
+  "unchangedExternalTokens": true,
+  "unchangedNative": true,
+  "steps": [
+    {
+      "id": "coin0",
+      "static": true,
+      "call": {
+        "target": "$target",
+        "signature": "function coins(uint256) view returns (address)",
+        "args": [
+          0
+        ],
+        "save": {
+          "coin0": 0
+        }
+      }
+    },
+    {
+      "id": "coin1",
+      "static": true,
+      "call": {
+        "target": "$target",
+        "signature": "function coins(uint256) view returns (address)",
+        "args": [
+          1
+        ],
+        "save": {
+          "coin1": 0
+        }
+      }
+    },
+    {
+      "id": "index",
+      "math": {
+        "model": "twoCoinIndex",
+        "inputs": {
+          "coin0": {
+            "runtime": "coin0"
+          },
+          "coin1": {
+            "runtime": "coin1"
+          },
+          "tokenOut": {
+            "op": "uint",
+            "args": [
+              "$route.tokenOut"
+            ]
+          }
+        },
+        "outputs": {
+          "coinIndex": "coinIndex"
+        }
+      }
+    },
+    {
+      "id": "redeem",
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "requireBool": false,
+        "verifyAllowance": true,
+        "when": {
+          "op": "not",
+          "args": [
+            {
+              "op": "sameAddress",
+              "args": [
+                "$route.tokenIn",
+                "$target"
+              ]
+            }
+          ]
+        }
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function remove_liquidity_one_coin(uint256, uint256, uint256, bool, address)",
+        "args": [
+          {
+            "runtime": "amountIn"
+          },
+          {
+            "runtime": "coinIndex"
+          },
+          "$minAmountOut",
+          false,
+          "$recipient"
+        ]
+      }
+    }
+  ],
+  "runtimeMath": {
+    "version": 1,
+    "entries": {
+      "twoCoinIndex": {
+        "model": "curve:redeem-2coin-index",
+        "version": 1
+      }
+    },
+    "models": [
+      {
+        "id": "curve:redeem-2coin-index",
+        "version": 1,
+        "inputs": [
+          "coin0",
+          "coin1",
+          "tokenOut"
+        ],
+        "outputs": [
+          "coinIndex"
+        ],
+        "operations": [
+          {
+            "name": "is0",
+            "op": "eq",
+            "left": {
+              "input": "coin0"
+            },
+            "right": {
+              "input": "tokenOut"
+            }
+          },
+          {
+            "name": "is1",
+            "op": "eq",
+            "left": {
+              "input": "coin1"
+            },
+            "right": {
+              "input": "tokenOut"
+            }
+          },
+          {
+            "name": "matched",
+            "op": "add",
+            "left": {
+              "local": "is0"
+            },
+            "right": {
+              "local": "is1"
+            }
+          },
+          {
+            "name": "ok",
+            "op": "eq",
+            "left": {
+              "local": "matched"
+            },
+            "right": {
+              "constant": "1"
+            }
+          },
+          {
+            "name": "gMatch",
+            "op": "sub",
+            "left": {
+              "local": "ok"
+            },
+            "right": {
+              "constant": "1"
+            }
+          },
+          {
+            "name": "coinIndex",
+            "op": "add",
+            "left": {
+              "local": "is1"
+            },
+            "right": {
+              "local": "gMatch"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

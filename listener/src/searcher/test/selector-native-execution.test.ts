@@ -17,7 +17,8 @@ import { selectorExecutionResourceKey } from '../venues/selector-execution-keys.
 const VENUES=resolve(dirname(fileURLToPath(import.meta.url)),'../venues/selector-native');
 const address=(n:number)=>toBeHex(n,20),ACTOR=address(1001),SENDER=address(1002),TARGET=address(1003),ASSET=address(1011),SHARE=TARGET;
 const SOURCE={number:100,hash:toBeHex(100,32),generation:1},CODE='0x6001600055';
-function load(selector:string,labelSuffix?:string){const raw=JSON.parse(readFileSync(resolve(VENUES,`selector-${selector}-family/selector-${selector}.json`),'utf8'));
+const LEGACY_FIXTURES=resolve(dirname(fileURLToPath(import.meta.url)),'./fixtures/legacy-call-bound');
+function load(selector:string,labelSuffix?:string,legacy=false){const raw=JSON.parse(readFileSync(legacy?resolve(LEGACY_FIXTURES,`selector-${selector}.json`):resolve(VENUES,`selector-${selector}-family/selector-${selector}.json`),'utf8'));
  if(labelSuffix)raw.programs=raw.programs.filter((p:any)=>p.meta?.label?.endsWith(labelSuffix));
  return normalizeSelectorNativeExecutionDefinition(raw) as any;}
 function fixture(raw:any,target:string,args:readonly unknown[],read?:(data:string,to:string)=>string,mode:{badDebit?:boolean;revert?:boolean;logs?:readonly unknown[]}={}){
@@ -78,7 +79,7 @@ test('SIM rejects a receipt with the wrong debit and never turns it into a succe
  const result=await executeFamilyExactQuote({family,route:p.instances[0]!.routeHandles[0]!,amountIn:77n,source:SOURCE,generation:SOURCE.generation,runtime:f.runtime,executor:ACTOR,runtimeEvidence:[]});assert.notEqual(result.status,'resolved');
 });
 test('migrated redeem uses its execution ABI and needs only executable token binding, no identity probes',async()=>{
- const raw=load('ba087652','/standalone-standard-behavior');
+ const raw=load('ba087652','/standalone-standard-behavior',true);
  const getter=new Interface(['function asset() view returns(address)']);
  const f=fixture(raw,TARGET,[7n,SENDER,SENDER],data=>getter.encodeFunctionResult(getter.parseTransaction({data})!.fragment,[ASSET]));const p=await f.publish();
  assert.equal(p.instances.length,1,JSON.stringify(p.outcomes));assert.equal(f.requests.length,1);assert.equal(f.simulated.length,0);
@@ -89,7 +90,7 @@ test('migrated redeem uses its execution ABI and needs only executable token bin
 
 test('a migrated multi-asset selector binds its observed ordered pair and touched invalidates all existing price groups',async()=>{
  const tokens=[ASSET,address(1012),address(1013)],abi=new Interface(['function tokensCount() view returns(uint256)','function changesEnabled() view returns(bool)','function changeFee() view returns(uint256)','function TOTAL_PERCRENTS() view returns(uint256)','function inLendingMode() view returns(uint256)','function supportsInterface(bytes4) view returns(bool)','function tokens(uint256) view returns(address)','function weights(address) view returns(uint256)','function decimals() view returns(uint8)']);
- const f=fixture(load('5e5144eb'),TARGET,[tokens[0],tokens[1],123n,1n],data=>{const p=abi.parseTransaction({data})!;const v=p.name==='tokensCount'?3n:p.name==='changesEnabled'||p.name==='supportsInterface'?true:p.name==='TOTAL_PERCRENTS'?10000n:p.name==='tokens'?tokens[Number(p.args[0])]:p.name==='weights'?1000n:p.name==='decimals'?6n:0n;return abi.encodeFunctionResult(p.fragment,[v]);});
+ const f=fixture(load('5e5144eb',undefined,true),TARGET,[tokens[0],tokens[1],123n,1n],data=>{const p=abi.parseTransaction({data})!;const v=p.name==='tokensCount'?3n:p.name==='changesEnabled'||p.name==='supportsInterface'?true:p.name==='TOTAL_PERCRENTS'?10000n:p.name==='tokens'?tokens[Number(p.args[0])]:p.name==='weights'?1000n:p.name==='decimals'?6n:0n;return abi.encodeFunctionResult(p.fragment,[v]);});
  const publication=await f.publish(),instance=publication.instances[0]!;assert.equal(instance.routes.length,1);assert.equal(f.requests.length,0);assert.equal(f.simulated.length,0);
  assert.equal(new Set(instance.routes.map(route=>f.plugin.routes.projectGraph({descriptor:instance.descriptor,route}).stateResourceKey)).size,1);
  const family=asPricedFamily(f.catalog.forFamily(f.familyId));
@@ -101,7 +102,7 @@ test('a migrated multi-asset selector binds its observed ordered pair and touche
 test('a singleton entry keeps execution target, observation target, physical resource and pool id independent',async()=>{
  const vault='0xba12222222228d8ba445958a75a0704d566bf2c8',pool=address(1050),poolId=`${pool}0001${'00'.repeat(10)}`,tokens=[ASSET,address(1012),address(1013)];
  const abi=new Interface(['function getPool(bytes32) view returns(address,uint8)','function getPoolTokens(bytes32) view returns(address[],uint256[],uint256)','function decimals() view returns(uint8)']);
- const f=fixture(load('52bbbe29'),vault,[[poolId,0,tokens[0],tokens[1],123n,'0x'],[SENDER,false,SENDER,false],0n,9999999n],data=>{const p=abi.parseTransaction({data})!;return abi.encodeFunctionResult(p.fragment,p.name==='getPool'?[pool,1]:p.name==='getPoolTokens'?[tokens,[50000n,60000n,70000n],99n]:[6]);});
+ const f=fixture(load('52bbbe29',undefined,true),vault,[[poolId,0,tokens[0],tokens[1],123n,'0x'],[SENDER,false,SENDER,false],0n,9999999n],data=>{const p=abi.parseTransaction({data})!;return abi.encodeFunctionResult(p.fragment,p.name==='getPool'?[pool,1]:p.name==='getPoolTokens'?[tokens,[50000n,60000n,70000n],99n]:[6]);});
  const publication=await f.publish(),instance=publication.instances[0]!;assert.equal(instance.routes.length,6);assert.equal(f.simulated.length,0);
  for(const route of instance.routes){const projected=f.plugin.routes.projectGraph({descriptor:instance.descriptor,route});assert.equal(projected.executionTarget,vault);assert.equal(projected.observationTarget.toLowerCase(),pool);assert.equal(projected.observationPoolId,poolId);assert.equal(projected.venueIdentity.resource.target,vault);}
  const family=asPricedFamily(f.catalog.forFamily(f.familyId)),exact=await executeFamilyExactQuote({family,route:instance.routeHandles[0]!,amountIn:17n,source:SOURCE,generation:SOURCE.generation,runtime:f.runtime,executor:ACTOR,runtimeEvidence:[]});assert.equal(exact.status,'resolved',JSON.stringify(exact,(_k,v)=>typeof v==='bigint'?String(v):v));

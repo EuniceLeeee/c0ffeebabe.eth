@@ -1,0 +1,251 @@
+{
+  "format": "identity-options/v1",
+  "selector": "0x0e08bda6",
+  "signature": "function remove_liquidity_one_coin(uint256, int128, uint256, bool, address)",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_0E08BDA6_ENABLED"
+  },
+  "options": [
+    {
+      "id": "redeem-coin0",
+      "tokenIn": "$target",
+      "tokenOut": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          0
+        ]
+      }
+    },
+    {
+      "id": "redeem-coin1",
+      "tokenIn": "$target",
+      "tokenOut": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          1
+        ]
+      }
+    },
+    {
+      "id": "redeem-coin2",
+      "tokenIn": "$target",
+      "tokenOut": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          2
+        ]
+      }
+    },
+    {
+      "id": "redeem-coin3",
+      "tokenIn": "$target",
+      "tokenOut": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          3
+        ]
+      }
+    },
+    {
+      "id": "lp-token-redeem-coin0",
+      "tokenIn": "function lp_token() view returns (address)",
+      "tokenOut": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          0
+        ]
+      }
+    },
+    {
+      "id": "lp-token-redeem-coin1",
+      "tokenIn": "function lp_token() view returns (address)",
+      "tokenOut": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          1
+        ]
+      }
+    },
+    {
+      "id": "lp-token-redeem-coin2",
+      "tokenIn": "function lp_token() view returns (address)",
+      "tokenOut": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          2
+        ]
+      }
+    },
+    {
+      "id": "lp-token-redeem-coin3",
+      "tokenIn": "function lp_token() view returns (address)",
+      "tokenOut": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          3
+        ]
+      }
+    },
+    {
+      "id": "token-redeem-coin0",
+      "tokenIn": "function token() view returns (address)",
+      "tokenOut": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          0
+        ]
+      }
+    },
+    {
+      "id": "token-redeem-coin1",
+      "tokenIn": "function token() view returns (address)",
+      "tokenOut": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          1
+        ]
+      }
+    },
+    {
+      "id": "token-redeem-coin2",
+      "tokenIn": "function token() view returns (address)",
+      "tokenOut": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          2
+        ]
+      }
+    },
+    {
+      "id": "token-redeem-coin3",
+      "tokenIn": "function token() view returns (address)",
+      "tokenOut": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          3
+        ]
+      }
+    },
+    {
+      "id": "redeem-underlying-coin0",
+      "tokenIn": "$target",
+      "tokenOut": {
+        "call": "function underlying_coins(uint256) view returns (address)",
+        "args": [
+          0
+        ]
+      }
+    },
+    {
+      "id": "redeem-underlying-coin1",
+      "tokenIn": "$target",
+      "tokenOut": {
+        "call": "function underlying_coins(uint256) view returns (address)",
+        "args": [
+          1
+        ]
+      }
+    },
+    {
+      "id": "redeem-underlying-coin2",
+      "tokenIn": "$target",
+      "tokenOut": {
+        "call": "function underlying_coins(uint256) view returns (address)",
+        "args": [
+          2
+        ]
+      }
+    },
+    {
+      "id": "redeem-underlying-coin3",
+      "tokenIn": "$target",
+      "tokenOut": {
+        "call": "function underlying_coins(uint256) view returns (address)",
+        "args": [
+          3
+        ]
+      }
+    },
+    {
+      "id": "lp-token-redeem-underlying-coin0",
+      "tokenIn": "function lp_token() view returns (address)",
+      "tokenOut": {
+        "call": "function underlying_coins(uint256) view returns (address)",
+        "args": [
+          0
+        ]
+      }
+    },
+    {
+      "id": "lp-token-redeem-underlying-coin1",
+      "tokenIn": "function lp_token() view returns (address)",
+      "tokenOut": {
+        "call": "function underlying_coins(uint256) view returns (address)",
+        "args": [
+          1
+        ]
+      }
+    },
+    {
+      "id": "lp-token-redeem-underlying-coin2",
+      "tokenIn": "function lp_token() view returns (address)",
+      "tokenOut": {
+        "call": "function underlying_coins(uint256) view returns (address)",
+        "args": [
+          2
+        ]
+      }
+    },
+    {
+      "id": "lp-token-redeem-underlying-coin3",
+      "tokenIn": "function lp_token() view returns (address)",
+      "tokenOut": {
+        "call": "function underlying_coins(uint256) view returns (address)",
+        "args": [
+          3
+        ]
+      }
+    },
+    {
+      "id": "token-redeem-underlying-coin0",
+      "tokenIn": "function token() view returns (address)",
+      "tokenOut": {
+        "call": "function underlying_coins(uint256) view returns (address)",
+        "args": [
+          0
+        ]
+      }
+    },
+    {
+      "id": "token-redeem-underlying-coin1",
+      "tokenIn": "function token() view returns (address)",
+      "tokenOut": {
+        "call": "function underlying_coins(uint256) view returns (address)",
+        "args": [
+          1
+        ]
+      }
+    },
+    {
+      "id": "token-redeem-underlying-coin2",
+      "tokenIn": "function token() view returns (address)",
+      "tokenOut": {
+        "call": "function underlying_coins(uint256) view returns (address)",
+        "args": [
+          2
+        ]
+      }
+    },
+    {
+      "id": "token-redeem-underlying-coin3",
+      "tokenIn": "function token() view returns (address)",
+      "tokenOut": {
+        "call": "function underlying_coins(uint256) view returns (address)",
+        "args": [
+          3
+        ]
+      }
+    }
+  ]
+}

@@ -8,7 +8,8 @@ import { createNodeFundingCache } from "./simulator/node-input-funding.js";
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { BlockScanStartupCache, startupCacheNamespace } from "./blockscan-startup-cache.js";
-import { LivePricingContinuationStore, LivePricingContinuationWriter, liveContinuationEnabled, liveContinuationIdentity, validateLiveContinuationAnchors, reviewedNativeSqlResume } from "./blockscan-live-continuation.js";
+import { LivePricingContinuationStore, LivePricingContinuationWriter, liveContinuationEnabled, liveContinuationIdentity,
+  reconcileContinuationAuxiliaryToReady, validateLiveContinuationAnchors, reviewedNativeSqlResume } from "./blockscan-live-continuation.js";
 import { createBlockScanActivityTransport } from "./blockscan-activity-transport.js";
 import { startupRevertFilterEnabled } from "./blockscan-startup-filter.js";
 import { writeEffectiveMidProgress } from "./effective-mid-progress-file.js";
@@ -919,6 +920,8 @@ export function createLiveSourceSimulationFactory(input: {
 export function createBlockScanPriceRuntime(input: {
   /** Explicit fixed sampling amount shared by live and historical callers. */
   fixedEffectiveWethInput?: bigint;
+  /** Flash-loanable entry tokens eligible for preparatory Step-0 WETH seeding and Hop-1 multi-entry. */
+  entryTokens?: ReadonlySet<string>;
   provider: ethers.JsonRpcProvider;
   rpcUrl: string;
   executor: string;
@@ -1175,6 +1178,7 @@ export function createBlockScanPriceRuntime(input: {
         const attemptedLegs=new Set<string>();let quoteAttempts=0,unkeyedAttempts=0,simulatedReturns=0,exactReturns=0,attemptsComplete=true;
         const build = (previous: EffectiveMidSnapshot | undefined, touchedStateKeys: ReadonlySet<string> | undefined) =>
           buildEffectiveMids({ pricing, quoteGraph: reuse?.quoteGraph, weth: ADDR.WETH, maxInputPathHops,
+          entryTokens: input.entryTokens,
           fixedWethInput: input.fixedEffectiveWethInput,
           cascadeAmountChanges,
           previous, touchedStateKeys, disabledEdgeIds: disabledEdgeIds(),
@@ -1222,6 +1226,7 @@ export function createBlockScanPriceRuntime(input: {
               const simulated = await input.startupExecutionPreflight?.quoteEffective?.({
                 edge: request.edge, amountIn: request.amountIn, source,
                 reference: request.reference, maxInputPathHops,
+                entryTokens: input.entryTokens,
                 edges: quoteEdges, control: effectiveControl,
                 prepareQuote: sessions.prepareQuote, sessionFor: sessions.sessionFor,
               });
@@ -2030,8 +2035,10 @@ async function main(): Promise<void> {
     } catch { /* Diagnostic only. */ }
   };
   let pendingFreshStartupDirections: ReadonlySet<string> | undefined;
+  const flashEntryTokens = new Set(flashTokens.map(t => t.toLowerCase()));
   const priceRuntime = createBlockScanPriceRuntime({
     provider, rpcUrl: config.rpcUrl, ...executionIdentity, strictRuntimeRoot,
+    entryTokens: flashEntryTokens,
     sqlStartupTrials:sqlProducer.trials,selectedAuthority:guardSqlSelectedAuthority({published:()=>samplePricesPublished,issue:sqlProducer.selectedAuthority}),
     checkStartupPrices:checkFirstPrices,
     requireFreshStartupDirections: () => pendingFreshStartupDirections,
@@ -2376,12 +2383,20 @@ async function main(): Promise<void> {
       id: "live-continuation", edges: graph, topologyKey: frozenProducerTopology.topologyKey,
       generation: at.generation, sourceBlock: at.sourceBlock, sourceBlockHash: at.sourceBlockHash,
     });
+    let writerRestored = false;
     if (restored) {
       await validateLiveContinuationAnchors(restored, blockScanAmountReference,
         number => frozenProducerTopology.observeHeader(number));
       const restoredVerifiedQuotedIds = new Set<string>();
-      await priceRuntime.currentRuntimeCoordinator.restoreHistoricalBaseline(restored.pricing, {
+      const restoreOutcome = await priceRuntime.currentRuntimeCoordinator.restoreHistoricalBaseline(restored.pricing, {
         graph: view(restored.pricing.pricing), rawGraph: view(restored.pricing.raw), weth: ADDR.WETH,
+        ...(native ? {
+          reconcileReady: {
+            force: native.changedSelectors.size > 0,
+            entryTokens: flashEntryTokens,
+            ownsPaidVariant: (edge, variant) => strictRuntimeRoot.ownsSqlMarketVariant(edge, variant),
+          },
+        } : {}),
         onVerifiedEffectiveRestore:(table,restoredGraph)=>{
           syncRadarQuotedEdges(table.rows);
           if(store.ownsAnchoredEffectiveTable(restored,table)){
@@ -2399,29 +2414,33 @@ async function main(): Promise<void> {
         },
         control: { signal: blockScanRuntimeAbort.signal, deadlineAtMs: Date.now() + blockScanStartupWarmBudgetMs },
       });
-      startupExecutionPreflight.restoreContinuation(restored.startup);
-      blockScanSimRejects.restoreContinuation(restored.simRejects, graph);
-      if (native && native.changedSelectors.size > 0) {
-        const reopenedEdges = graph.filter(edge => {
-          const m = /^execution:(0x[0-9a-f]{8}):/.exec(edge.adapterId);
-          return !!m && native.changedSelectors.has(m[1]!) && !restoredVerifiedQuotedIds.has(blockScanEdgeKey(edge));
+      if (restoreOutcome.readyReconciled) {
+        const aux = reconcileContinuationAuxiliaryToReady({
+          startup: restored.startup,
+          simRejects: restored.simRejects,
+          nextEdges: graph,
+          retainedBoundEdgeIds: restoreOutcome.retainedBoundEdgeIds,
+          unboundEdgeIds: restoreOutcome.unboundEdgeIds,
         });
-        if (reopenedEdges.length > 0) {
-          const reopenedIds = new Set(reopenedEdges.map(blockScanEdgeKey));
-          const reopenedDisabledInstances = priceRuntime.currentRuntimeCoordinator.reopenDisabledEdges(reopenedIds);
-          const reopenedSimRejectPools = blockScanSimRejects.reopenPools(reopenedEdges);
-          pendingFreshStartupDirections = reopenedIds;
-          console.log(`[searcher/live-continuation] ${JSON.stringify({
-            phase: "reopened-updated-families",
-            selectors: [...native.changedSelectors].sort(),
-            reopenedDirections: reopenedIds.size,
-            reopenedDisabledInstances,
-            reopenedSimRejectPools,
-          })}`);
+        startupExecutionPreflight.restoreContinuation(aux.startup);
+        blockScanSimRejects.restoreContinuation(aux.simRejects, graph);
+        if (restoreOutcome.unboundEdgeIds.size > 0) {
+          pendingFreshStartupDirections = restoreOutcome.unboundEdgeIds;
         }
+        console.log(`[searcher/live-continuation] ${JSON.stringify({
+          phase: "ready-reconciled",
+          selectors: [...(native?.changedSelectors ?? [])].sort(),
+          retainedBoundDirections: restoreOutcome.retainedBoundEdgeIds.size,
+          unboundFreshDirections: restoreOutcome.unboundEdgeIds.size,
+          removedSimRejectPools: aux.removedSimRejectPools,
+        })}`);
+      } else {
+        startupExecutionPreflight.restoreContinuation(restored.startup);
+        blockScanSimRejects.restoreContinuation(restored.simRejects, graph);
       }
       startupExecutionPreflight.defer(true);
       restoredContinuation = true;
+      writerRestored = !restoreOutcome.readyReconciled;
       if (native && native.producerIdentities.length >= 2) {
         if (!config.dryRun || config.blockScanSubmit || (native.currentWriterTailVerified?
             native.producerIdentity!==identity:native.producerIdentities.includes(identity)) ||
@@ -2443,8 +2462,17 @@ async function main(): Promise<void> {
       console.log(`[searcher/live-continuation] ${JSON.stringify({
         phase: "restored", sourceBlock: restored.pricing.pricing.sourceBlock,
         sourceBlockHash: restored.pricing.pricing.sourceBlockHash, observations: restored.startup.rows.length,
+        readyReconciled: restoreOutcome.readyReconciled,
         trading: false, identity,
       })}`);
+      if (restoreOutcome.readyReconciled) {
+        const archived = await store.beginFreshRound();
+        blockScanAmountReference.startContinuationTracking();
+        console.log(`[searcher/live-continuation] ${JSON.stringify({
+          phase: "ready-reconciled-baseline-rotation",
+          previousCheckpointArchived: archived,
+        })}`);
+      }
     } else {
       console.log(`[searcher/live-continuation] ${JSON.stringify({
         phase: continuePrices ? "no-checkpoint-cold-start" : "disabled-cold-start", identity,
@@ -2452,7 +2480,7 @@ async function main(): Promise<void> {
     }
     continuationWriter = new LivePricingContinuationWriter({ store,
       coordinator: priceRuntime.currentRuntimeCoordinator, amounts: blockScanAmountReference,
-      startup: startupExecutionPreflight, simRejects: blockScanSimRejects, restored: restoredContinuation,
+      startup: startupExecutionPreflight, simRejects: blockScanSimRejects, restored: writerRestored,
       onEvent: event => console.log(`[searcher/live-continuation] ${JSON.stringify(event)}`) });
   }
   // Both startup readers feed this same production activity/pricing contract.

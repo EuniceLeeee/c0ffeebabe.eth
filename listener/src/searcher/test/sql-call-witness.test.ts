@@ -4,14 +4,14 @@ import {AbiCoder,Interface} from 'ethers';
 import {createHash} from 'node:crypto';
 import {createSqlRootCallWitnessReader,sqlHistoricalCallObservation} from '../venues/selector-sql-call-witness.js';
 import {issueSqlFamilyAlternatives} from '../venues/selector-native-sql-live-materializer.js';
-import {selectorNativeProgramKey} from '../venues/selector-native-definition.js';
+import {readFileSync} from 'node:fs';
+import {selectorNativeProgramKey,normalizeSelectorNativeExecutionDefinition} from '../venues/selector-native-definition.js';
 import {sqlDirectionId} from '../sql-edge-price-index.js';
 process.env.SEARCHER_FAMILY_SELECTOR_F1DC3CC9_ENABLED='1';
-const {sqlSelectorModules}=await import('../sql-edge-live-producer.js');
 const {PRODUCTION_STRICT_SHADOW_FAMILY_CAPABILITY_CATALOG:catalog}=await import('../venues/production-family-composition.js');
 const target='0x'+'1'.repeat(40),asset='0x'+'2'.repeat(40),sender='0x'+'3'.repeat(40),owner='0x'+'4'.repeat(40),
   txHash='0x'+'a'.repeat(64),oldHash='0x'+'b'.repeat(64),source={generation:21,number:21,hash:'0x'+'c'.repeat(64)};
-const selector='0xf1dc3cc9',baseDef=sqlSelectorModules.get(selector)!.definition;
+const selector='0xf1dc3cc9',baseDef=normalizeSelectorNativeExecutionDefinition(JSON.parse(readFileSync(new URL('./fixtures/legacy-call-bound-f1dc3cc9.json',import.meta.url),'utf8')));
 const def=Object.freeze({...baseDef,activation:Object.freeze({enabled:true,envKey:'SEARCHER_FAMILY_SELECTOR_F1DC3CC9_ENABLED'})});
 const abi=new Interface([def.signature]),call=abi.encodeFunctionData(selector,[89,1,1]);
 const edge={chainId:1 as const,selector,poolAddress:target,poolId:null,poolNamespace:null,tokenInId:null,tokenOutId:null,tokenIn:target,tokenOut:asset};

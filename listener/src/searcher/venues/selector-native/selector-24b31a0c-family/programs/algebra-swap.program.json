@@ -1,0 +1,744 @@
+{
+  "format": "selector-program/v1",
+  "id": "algebra-swap",
+  "resourceValues": null,
+  "projection": {
+    "descriptor": {
+      "pool": "$target",
+      "token0": "$binding.token0",
+      "token1": "$binding.token1"
+    }
+  },
+  "routes": {
+    "target": {
+      "op": "get",
+      "args": [
+        "$descriptor",
+        "pool"
+      ]
+    },
+    "directions": [
+      {
+        "id": "zero-for-one",
+        "enabled": true,
+        "tokenIn": {
+          "op": "get",
+          "args": [
+            "$descriptor",
+            "token0"
+          ]
+        },
+        "tokenOut": {
+          "op": "get",
+          "args": [
+            "$descriptor",
+            "token1"
+          ]
+        },
+        "taxonomy": {
+          "slotKind": "swap"
+        },
+        "fields": {
+          "pool": {
+            "op": "get",
+            "args": [
+              "$descriptor",
+              "pool"
+            ]
+          }
+        }
+      },
+      {
+        "id": "one-for-zero",
+        "enabled": true,
+        "tokenIn": {
+          "op": "get",
+          "args": [
+            "$descriptor",
+            "token1"
+          ]
+        },
+        "tokenOut": {
+          "op": "get",
+          "args": [
+            "$descriptor",
+            "token0"
+          ]
+        },
+        "taxonomy": {
+          "slotKind": "swap"
+        },
+        "fields": {
+          "pool": {
+            "op": "get",
+            "args": [
+              "$descriptor",
+              "pool"
+            ]
+          }
+        }
+      }
+    ],
+    "venue": {
+      "kind": "address-pool",
+      "pool": {
+        "op": "lower",
+        "args": [
+          {
+            "op": "address",
+            "args": [
+              {
+                "op": "get",
+                "args": [
+                  "$descriptor",
+                  "pool"
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "checks": [
+      {
+        "assert": {
+          "op": "not",
+          "args": [
+            {
+              "op": "sameAddress",
+              "args": [
+                {
+                  "op": "get",
+                  "args": [
+                    "$descriptor",
+                    "pool"
+                  ]
+                },
+                "0x0000000000000000000000000000000000000000"
+              ]
+            }
+          ]
+        },
+        "error": "algebra descriptor requires a pool"
+      },
+      {
+        "assert": {
+          "op": "not",
+          "args": [
+            {
+              "op": "sameAddress",
+              "args": [
+                {
+                  "op": "get",
+                  "args": [
+                    "$descriptor",
+                    "token0"
+                  ]
+                },
+                {
+                  "op": "get",
+                  "args": [
+                    "$descriptor",
+                    "token1"
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        "error": "algebra descriptor requires distinct tokens"
+      }
+    ],
+    "resource": {
+      "target": "$descriptor.pool"
+    }
+  },
+  "execution": {
+    "version": 2,
+    "settlement": {
+      "directOutput": true
+    },
+    "protectedAddresses": [
+      "$target",
+      "$route.tokenIn",
+      "$route.tokenOut"
+    ],
+    "requireCanonicalSource": true,
+    "contextChecks": [
+      {
+        "condition": {
+          "op": "and",
+          "args": [
+            {
+              "op": "not",
+              "args": [
+                {
+                  "op": "sameAddress",
+                  "args": [
+                    {
+                      "op": "get",
+                      "args": [
+                        "$descriptor",
+                        "pool"
+                      ]
+                    },
+                    "0x0000000000000000000000000000000000000000"
+                  ]
+                }
+              ]
+            },
+            {
+              "op": "not",
+              "args": [
+                {
+                  "op": "sameAddress",
+                  "args": [
+                    {
+                      "op": "get",
+                      "args": [
+                        "$descriptor",
+                        "token0"
+                      ]
+                    },
+                    "0x0000000000000000000000000000000000000000"
+                  ]
+                }
+              ]
+            },
+            {
+              "op": "not",
+              "args": [
+                {
+                  "op": "sameAddress",
+                  "args": [
+                    {
+                      "op": "get",
+                      "args": [
+                        "$descriptor",
+                        "token1"
+                      ]
+                    },
+                    "0x0000000000000000000000000000000000000000"
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        "error": "algebra runtime invalid execution addresses"
+      },
+      {
+        "condition": {
+          "op": "not",
+          "args": [
+            {
+              "op": "sameAddress",
+              "args": [
+                {
+                  "op": "get",
+                  "args": [
+                    "$descriptor",
+                    "pool"
+                  ]
+                },
+                "$executor"
+              ]
+            }
+          ]
+        },
+        "error": "algebra runtime invalid execution addresses"
+      }
+    ],
+    "steps": [
+      {
+        "id": "swapZeroForOne",
+        "when": {
+          "op": "eq",
+          "args": [
+            {
+              "op": "get",
+              "args": [
+                "$route",
+                "direction"
+              ]
+            },
+            "zero-for-one"
+          ]
+        },
+        "frame": {
+          "call": {
+            "target": {
+              "op": "get",
+              "args": [
+                "$descriptor",
+                "pool"
+              ]
+            },
+            "signature": "function swap(address recipient,int256 amountSpecified,bool zeroForOne,uint160 sqrtPriceLimitX96,bytes data) returns(int256 amount0,int256 amount1)",
+            "args": [
+              "$recipient",
+              {
+                "runtime": "amountIn"
+              },
+              true,
+              "4295128740"
+            ],
+            "dataArgument": 4,
+            "save": {
+              "returnedDebt": 0,
+              "returnedCreditWord": 1
+            },
+            "checks": [
+              {
+                "left": {
+                  "runtime": "amountIn"
+                },
+                "operator": "eq",
+                "right": {
+                  "runtime": "returnedDebt"
+                }
+              },
+              {
+                "left": {
+                  "runtime": "returnedCreditWord"
+                },
+                "operator": "gte",
+                "right": "57896044618658097711785492504343953926634992332820282019728792003956564819968"
+              }
+            ]
+          },
+          "callback": {
+            "signature": "function algebraSwapCallback(int256 amount0Delta,int256 amount1Delta,bytes data)",
+            "dataArgument": 2,
+            "captures": {
+              "capital": {
+                "runtime": "amountIn"
+              }
+            },
+            "arguments": [
+              {
+                "index": 0,
+                "name": "debt",
+                "encoding": "positive",
+                "maximum": {
+                  "runtime": "capital"
+                }
+              },
+              {
+                "index": 1,
+                "name": "credit",
+                "encoding": "negative",
+                "minimum": 1
+              }
+            ],
+            "steps": [
+              {
+                "id": "pay",
+                "call": {
+                  "target": {
+                    "op": "get",
+                    "args": [
+                      "$descriptor",
+                      "token0"
+                    ]
+                  },
+                  "signature": "function transfer(address to,uint256 amount) returns(bool)",
+                  "args": [
+                    {
+                      "op": "get",
+                      "args": [
+                        "$descriptor",
+                        "pool"
+                      ]
+                    },
+                    {
+                      "runtime": "debt"
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "swapOneForZero",
+        "when": {
+          "op": "not",
+          "args": [
+            {
+              "op": "eq",
+              "args": [
+                {
+                  "op": "get",
+                  "args": [
+                    "$route",
+                    "direction"
+                  ]
+                },
+                "zero-for-one"
+              ]
+            }
+          ]
+        },
+        "frame": {
+          "call": {
+            "target": {
+              "op": "get",
+              "args": [
+                "$descriptor",
+                "pool"
+              ]
+            },
+            "signature": "function swap(address recipient,int256 amountSpecified,bool zeroForOne,uint160 sqrtPriceLimitX96,bytes data) returns(int256 amount0,int256 amount1)",
+            "args": [
+              "$recipient",
+              {
+                "runtime": "amountIn"
+              },
+              false,
+              "1461446703485210103287273052203988822378723970341"
+            ],
+            "dataArgument": 4,
+            "save": {
+              "returnedDebt": 1,
+              "returnedCreditWord": 0
+            },
+            "checks": [
+              {
+                "left": {
+                  "runtime": "amountIn"
+                },
+                "operator": "eq",
+                "right": {
+                  "runtime": "returnedDebt"
+                }
+              },
+              {
+                "left": {
+                  "runtime": "returnedCreditWord"
+                },
+                "operator": "gte",
+                "right": "57896044618658097711785492504343953926634992332820282019728792003956564819968"
+              }
+            ]
+          },
+          "callback": {
+            "signature": "function algebraSwapCallback(int256 amount0Delta,int256 amount1Delta,bytes data)",
+            "dataArgument": 2,
+            "captures": {
+              "capital": {
+                "runtime": "amountIn"
+              }
+            },
+            "arguments": [
+              {
+                "index": 1,
+                "name": "debt",
+                "encoding": "positive",
+                "maximum": {
+                  "runtime": "capital"
+                }
+              },
+              {
+                "index": 0,
+                "name": "credit",
+                "encoding": "negative",
+                "minimum": 1
+              }
+            ],
+            "steps": [
+              {
+                "id": "pay",
+                "call": {
+                  "target": {
+                    "op": "get",
+                    "args": [
+                      "$descriptor",
+                      "token1"
+                    ]
+                  },
+                  "signature": "function transfer(address to,uint256 amount) returns(bool)",
+                  "args": [
+                    {
+                      "op": "get",
+                      "args": [
+                        "$descriptor",
+                        "pool"
+                      ]
+                    },
+                    {
+                      "runtime": "debt"
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "returnMagnitude",
+        "math": {
+          "model": "signedOutputMagnitude",
+          "inputs": {
+            "word": {
+              "runtime": "returnedCreditWord"
+            }
+          },
+          "outputs": {
+            "magnitude": "returnedOutput"
+          }
+        },
+        "when": "$fundedSettlement"
+      }
+    ],
+    "effects": [
+      {
+        "kind": "debit",
+        "token": "$route.tokenIn",
+        "account": "$executor",
+        "equals": {
+          "runtime": "amountIn"
+        }
+      },
+      {
+        "kind": "credit",
+        "token": "$route.tokenOut",
+        "account": "$recipient",
+        "minimum": "$minAmountOut",
+        "equals": {
+          "runtime": "returnedOutput"
+        },
+        "when": "$fundedSettlement"
+      },
+      {
+        "kind": "credit",
+        "token": "$route.tokenOut",
+        "account": "$recipient",
+        "minimum": "$minAmountOut",
+        "when": "$deferredSettlement"
+      },
+      {
+        "kind": "unchanged-token",
+        "token": "$route.tokenIn",
+        "account": "$recipient",
+        "when": "$externalRecipient"
+      },
+      {
+        "kind": "unchanged-token",
+        "token": "$route.tokenOut",
+        "account": "$executor",
+        "when": "$externalRecipient"
+      },
+      {
+        "kind": "unchanged-native"
+      }
+    ],
+    "framedSettlement": {
+      "version": 1,
+      "recipient": "target",
+      "debtInput": true,
+      "returnedWords": {
+        "debt": "returnedDebt",
+        "negativeOutput": "returnedCreditWord"
+      },
+      "frame": {
+        "call": {
+          "target": {
+            "op": "get",
+            "args": [
+              "$descriptor",
+              "pool"
+            ]
+          },
+          "signature": "function swap(address recipient,int256 amountSpecified,bool zeroForOne,uint160 sqrtPriceLimitX96,bytes data) returns(int256 amount0,int256 amount1)",
+          "args": [
+            "$recipient",
+            {
+              "runtime": "amountIn"
+            },
+            {
+              "op": "eq",
+              "args": [
+                "$route.direction",
+                "zero-for-one"
+              ]
+            },
+            {
+              "op": "if",
+              "args": [
+                {
+                  "op": "eq",
+                  "args": [
+                    "$route.direction",
+                    "zero-for-one"
+                  ]
+                },
+                "4295128740",
+                "1461446703485210103287273052203988822378723970341"
+              ]
+            }
+          ],
+          "dataArgument": 4,
+          "save": {
+            "returnedDebt": {
+              "op": "if",
+              "args": [
+                {
+                  "op": "eq",
+                  "args": [
+                    "$route.direction",
+                    "zero-for-one"
+                  ]
+                },
+                0,
+                1
+              ]
+            },
+            "returnedCreditWord": {
+              "op": "if",
+              "args": [
+                {
+                  "op": "eq",
+                  "args": [
+                    "$route.direction",
+                    "zero-for-one"
+                  ]
+                },
+                1,
+                0
+              ]
+            }
+          },
+          "checks": [
+            {
+              "left": {
+                "runtime": "amountIn"
+              },
+              "operator": "eq",
+              "right": {
+                "runtime": "returnedDebt"
+              }
+            },
+            {
+              "left": {
+                "runtime": "returnedCreditWord"
+              },
+              "operator": "gte",
+              "right": "57896044618658097711785492504343953926634992332820282019728792003956564819968"
+            }
+          ]
+        },
+        "callback": {
+          "signature": "function algebraSwapCallback(int256 amount0Delta,int256 amount1Delta,bytes data)",
+          "dataArgument": 2,
+          "captures": {
+            "capital": {
+              "runtime": "amountIn"
+            }
+          },
+          "arguments": [
+            {
+              "index": {
+                "op": "if",
+                "args": [
+                  {
+                    "op": "eq",
+                    "args": [
+                      "$route.direction",
+                      "zero-for-one"
+                    ]
+                  },
+                  0,
+                  1
+                ]
+              },
+              "name": "debt",
+              "encoding": "positive",
+              "maximum": {
+                "runtime": "capital"
+              }
+            },
+            {
+              "index": {
+                "op": "if",
+                "args": [
+                  {
+                    "op": "eq",
+                    "args": [
+                      "$route.direction",
+                      "zero-for-one"
+                    ]
+                  },
+                  1,
+                  0
+                ]
+              },
+              "name": "credit",
+              "encoding": "negative",
+              "minimum": 1
+            }
+          ],
+          "steps": [
+            {
+              "id": "continuePayment",
+              "continuation": {
+                "debt": {
+                  "runtime": "debt"
+                },
+                "output": {
+                  "runtime": "credit"
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+  },
+  "runtimeMath": {
+    "version": 1,
+    "entries": {
+      "signedOutputMagnitude": {
+        "model": "signedOutputMagnitude",
+        "version": 1
+      }
+    },
+    "models": [
+      {
+        "id": "signedOutputMagnitude",
+        "version": 1,
+        "inputs": [
+          "word"
+        ],
+        "outputs": [
+          "magnitude"
+        ],
+        "operations": [
+          {
+            "name": "inverse",
+            "op": "sub",
+            "left": {
+              "constant": "115792089237316195423570985008687907853269984665640564039457584007913129639935"
+            },
+            "right": {
+              "input": "word"
+            }
+          },
+          {
+            "name": "magnitude",
+            "op": "add",
+            "left": {
+              "local": "inverse"
+            },
+            "right": {
+              "constant": "1"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "sourceRefreshPolicy": null
+}

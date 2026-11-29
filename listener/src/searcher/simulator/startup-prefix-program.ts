@@ -14,6 +14,8 @@ export interface StartupPrefixInput {
   readonly amount: bigint;
   /** The price snapshot's input preparation policy, not a separate funding cap. */
   readonly maxInputPathHops?: number;
+  /** True when `legs[0]` is a preparatory Step-0 `WETH -> F` flash-entry seed leg. */
+  readonly preparatorySeedLeg?: boolean;
   /** Original recorded input prefix, followed by the target operation. */
   readonly legs: readonly StartupPrefixLeg[];
 }
@@ -46,10 +48,13 @@ function recorderCode(executor: string): string {
 export function compileStartupPrefix(input: StartupPrefixInput, executor: string) {
   const actor = getAddress(executor), weth = getAddress(ADDR.WETH);
   const maxInputPathHops = effectiveInputPathHops(input.maxInputPathHops);
+  const maxAllowedLegs = maxInputPathHops + 1 + (input.preparatorySeedLeg === true ? 1 : 0);
   const fundingContext = input.legs.length;
   if (actor === weth || actor === "0x0000000000000000000000000000000000000000" ||
       typeof input.amount !== "bigint" || input.amount <= 0n || input.amount > MaxUint256 ||
-      input.legs.length > maxInputPathHops + 1) throw new Error("invalid startup prefix input");
+      input.legs.length > maxAllowedLegs) {
+    throw new Error("invalid startup prefix input");
+  }
   const legs = input.legs.map(leg => Object.freeze({ tokenIn: getAddress(leg.tokenIn),
     tokenOut: getAddress(leg.tokenOut), program: hexlify(getBytes(leg.program)) }));
   for (const [i, leg] of legs.entries()) {

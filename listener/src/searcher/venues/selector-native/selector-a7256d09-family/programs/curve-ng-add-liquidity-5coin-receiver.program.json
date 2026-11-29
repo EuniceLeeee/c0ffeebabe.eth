@@ -1,0 +1,432 @@
+{
+  "format": "selector-program/v1",
+  "id": "curve-ng-add-liquidity-5coin-receiver",
+  "route": {
+    "id": "mint-lp"
+  },
+  "directOutput": true,
+  "steps": [
+    {
+      "id": "coin0",
+      "static": true,
+      "call": {
+        "target": "$target",
+        "signature": "function coins(uint256) view returns (address)",
+        "args": [
+          0
+        ],
+        "save": {
+          "c0": 0
+        }
+      }
+    },
+    {
+      "id": "slot0",
+      "math": {
+        "model": "firstSlot",
+        "inputs": {
+          "amountIn": {
+            "runtime": "amountIn"
+          },
+          "coin": {
+            "runtime": "c0"
+          },
+          "tokenIn": {
+            "op": "uint",
+            "args": [
+              "$route.tokenIn"
+            ]
+          }
+        },
+        "outputs": {
+          "amt": "amt0",
+          "hit": "hit0"
+        }
+      }
+    },
+    {
+      "id": "coin1",
+      "static": true,
+      "call": {
+        "target": "$target",
+        "signature": "function coins(uint256) view returns (address)",
+        "args": [
+          1
+        ],
+        "save": {
+          "c1": 0
+        }
+      }
+    },
+    {
+      "id": "slot1",
+      "math": {
+        "model": "midSlot",
+        "inputs": {
+          "amountIn": {
+            "runtime": "amountIn"
+          },
+          "coin": {
+            "runtime": "c1"
+          },
+          "prevHits": {
+            "runtime": "hit0"
+          },
+          "tokenIn": {
+            "op": "uint",
+            "args": [
+              "$route.tokenIn"
+            ]
+          }
+        },
+        "outputs": {
+          "amt": "amt1",
+          "hits": "hit1"
+        }
+      }
+    },
+    {
+      "id": "coin2",
+      "static": true,
+      "call": {
+        "target": "$target",
+        "signature": "function coins(uint256) view returns (address)",
+        "args": [
+          2
+        ],
+        "save": {
+          "c2": 0
+        }
+      }
+    },
+    {
+      "id": "slot2",
+      "math": {
+        "model": "midSlot",
+        "inputs": {
+          "amountIn": {
+            "runtime": "amountIn"
+          },
+          "coin": {
+            "runtime": "c2"
+          },
+          "prevHits": {
+            "runtime": "hit1"
+          },
+          "tokenIn": {
+            "op": "uint",
+            "args": [
+              "$route.tokenIn"
+            ]
+          }
+        },
+        "outputs": {
+          "amt": "amt2",
+          "hits": "hit2"
+        }
+      }
+    },
+    {
+      "id": "coin3",
+      "static": true,
+      "call": {
+        "target": "$target",
+        "signature": "function coins(uint256) view returns (address)",
+        "args": [
+          3
+        ],
+        "save": {
+          "c3": 0
+        }
+      }
+    },
+    {
+      "id": "slot3",
+      "math": {
+        "model": "midSlot",
+        "inputs": {
+          "amountIn": {
+            "runtime": "amountIn"
+          },
+          "coin": {
+            "runtime": "c3"
+          },
+          "prevHits": {
+            "runtime": "hit2"
+          },
+          "tokenIn": {
+            "op": "uint",
+            "args": [
+              "$route.tokenIn"
+            ]
+          }
+        },
+        "outputs": {
+          "amt": "amt3",
+          "hits": "hit3"
+        }
+      }
+    },
+    {
+      "id": "coin4",
+      "static": true,
+      "call": {
+        "target": "$target",
+        "signature": "function coins(uint256) view returns (address)",
+        "args": [
+          4
+        ],
+        "save": {
+          "c4": 0
+        }
+      }
+    },
+    {
+      "id": "slot4",
+      "math": {
+        "model": "lastSlot",
+        "inputs": {
+          "amountIn": {
+            "runtime": "amountIn"
+          },
+          "coin": {
+            "runtime": "c4"
+          },
+          "prevHits": {
+            "runtime": "hit3"
+          },
+          "tokenIn": {
+            "op": "uint",
+            "args": [
+              "$route.tokenIn"
+            ]
+          }
+        },
+        "outputs": {
+          "amt": "amt4"
+        }
+      }
+    },
+    {
+      "id": "deposit",
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "verifyAllowance": true
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function add_liquidity(uint256[], uint256, address)",
+        "args": [
+          [
+            {
+              "runtime": "amt0"
+            },
+            {
+              "runtime": "amt1"
+            },
+            {
+              "runtime": "amt2"
+            },
+            {
+              "runtime": "amt3"
+            },
+            {
+              "runtime": "amt4"
+            }
+          ],
+          "$minAmountOut",
+          "$recipient"
+        ]
+      }
+    }
+  ],
+  "unchangedExternalTokens": true,
+  "unchangedNative": true,
+  "runtimeMath": {
+    "version": 1,
+    "entries": {
+      "firstSlot": {
+        "model": "curve:deposit-slot-first",
+        "version": 1
+      },
+      "midSlot": {
+        "model": "curve:deposit-slot-mid",
+        "version": 1
+      },
+      "lastSlot": {
+        "model": "curve:deposit-slot-last",
+        "version": 1
+      }
+    },
+    "models": [
+      {
+        "id": "curve:deposit-slot-first",
+        "version": 1,
+        "inputs": [
+          "amountIn",
+          "coin",
+          "tokenIn"
+        ],
+        "outputs": [
+          "amt",
+          "hit"
+        ],
+        "operations": [
+          {
+            "name": "hit",
+            "op": "eq",
+            "left": {
+              "input": "coin"
+            },
+            "right": {
+              "input": "tokenIn"
+            }
+          },
+          {
+            "name": "amt",
+            "op": "mul",
+            "left": {
+              "input": "amountIn"
+            },
+            "right": {
+              "local": "hit"
+            }
+          }
+        ]
+      },
+      {
+        "id": "curve:deposit-slot-mid",
+        "version": 1,
+        "inputs": [
+          "amountIn",
+          "coin",
+          "prevHits",
+          "tokenIn"
+        ],
+        "outputs": [
+          "amt",
+          "hits"
+        ],
+        "operations": [
+          {
+            "name": "isCoin",
+            "op": "eq",
+            "left": {
+              "input": "coin"
+            },
+            "right": {
+              "input": "tokenIn"
+            }
+          },
+          {
+            "name": "hits",
+            "op": "add",
+            "left": {
+              "input": "prevHits"
+            },
+            "right": {
+              "local": "isCoin"
+            }
+          },
+          {
+            "name": "amt",
+            "op": "mul",
+            "left": {
+              "input": "amountIn"
+            },
+            "right": {
+              "local": "isCoin"
+            }
+          }
+        ]
+      },
+      {
+        "id": "curve:deposit-slot-last",
+        "version": 1,
+        "inputs": [
+          "amountIn",
+          "coin",
+          "prevHits",
+          "tokenIn"
+        ],
+        "outputs": [
+          "amt"
+        ],
+        "operations": [
+          {
+            "name": "isLast",
+            "op": "eq",
+            "left": {
+              "input": "coin"
+            },
+            "right": {
+              "input": "tokenIn"
+            }
+          },
+          {
+            "name": "matched",
+            "op": "add",
+            "left": {
+              "input": "prevHits"
+            },
+            "right": {
+              "local": "isLast"
+            }
+          },
+          {
+            "name": "guardLo",
+            "op": "sub",
+            "left": {
+              "local": "matched"
+            },
+            "right": {
+              "constant": "1"
+            }
+          },
+          {
+            "name": "guardHi",
+            "op": "sub",
+            "left": {
+              "constant": "1"
+            },
+            "right": {
+              "local": "matched"
+            }
+          },
+          {
+            "name": "guard",
+            "op": "add",
+            "left": {
+              "local": "guardLo"
+            },
+            "right": {
+              "local": "guardHi"
+            }
+          },
+          {
+            "name": "rawLast",
+            "op": "mul",
+            "left": {
+              "input": "amountIn"
+            },
+            "right": {
+              "local": "isLast"
+            }
+          },
+          {
+            "name": "amt",
+            "op": "add",
+            "left": {
+              "local": "rawLast"
+            },
+            "right": {
+              "local": "guard"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

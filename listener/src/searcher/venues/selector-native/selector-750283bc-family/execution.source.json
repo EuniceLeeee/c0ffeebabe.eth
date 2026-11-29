@@ -1,0 +1,37 @@
+{
+  "format": "selector-execution-template/v1",
+  "selector": "0x750283bc",
+  "signature": "function swapSingleTokenExactIn(address pool, address tokenIn, address tokenOut, uint256 exactAmountIn, uint256 minAmountOut, uint256 deadline, bool wethIsEth, bytes userData) payable returns (uint256 amountOut)",
+  "domain": "swap",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_750283BC_ENABLED"
+  },
+  "state": {
+    "pool": "edge.poolAddress",
+    "poolId": "edge.poolId",
+    "poolNamespace": "contract-pool-id",
+    "assets": [
+      "edge.tokenIn",
+      "edge.tokenOut"
+    ],
+    "watch": "pool-touch",
+    "on": [
+      "pool-id-event"
+    ],
+    "unclassifiedWatch": "each-block"
+  },
+  "managerCustody": {
+    "manager": "0xAE563E3f8219521950555F5962419C8919758Ea2",
+    "erc20Transfers": "settlement-only",
+    "physicalPoolEvents": [
+      {
+        "signature": "event Swap(bytes32 indexed pool,address indexed tokenIn,address indexed tokenOut,uint256 amountIn,uint256 amountOut,uint256 swapFeePercentage,uint256 swapFeeAmount)",
+        "indexedPoolId": "pool"
+      }
+    ],
+    "ledgerEvents": [
+      "event InternalBalanceChanged(address indexed user,address indexed token,int256 delta)"
+    ]
+  }
+}

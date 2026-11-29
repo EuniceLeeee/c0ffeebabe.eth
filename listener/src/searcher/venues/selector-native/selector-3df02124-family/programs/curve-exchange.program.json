@@ -1,6 +1,7 @@
 {
   "format": "selector-program/v1",
   "id": "curve-exchange",
+  "allowNativeToken": true,
   "callerOnlyError": "4-arg curve exchange pays executor only",
   "steps": [
     {
@@ -62,12 +63,52 @@
       }
     },
     {
-      "id": "exchange",
+      "id": "exchangeNative",
+      "when": {
+        "op": "sameAddress",
+        "args": [
+          "$route.tokenIn",
+          "0x0000000000000000000000000000000000000000"
+        ]
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function exchange(int128, int128, uint256, uint256) payable",
+        "args": [
+          {
+            "runtime": "indexIn"
+          },
+          {
+            "runtime": "indexOut"
+          },
+          {
+            "runtime": "amountIn"
+          },
+          "$minAmountOut"
+        ],
+        "value": {
+          "runtime": "amountIn"
+        }
+      }
+    },
+    {
+      "id": "exchangeErc20",
+      "when": {
+        "op": "not",
+        "args": [
+          {
+            "op": "sameAddress",
+            "args": [
+              "$route.tokenIn",
+              "0x0000000000000000000000000000000000000000"
+            ]
+          }
+        ]
+      },
       "approval": {
         "token": "$route.tokenIn",
         "spender": "$target",
         "mode": "exact-clear",
-        "requireBool": true,
         "verifyAllowance": true
       },
       "call": {
@@ -89,7 +130,6 @@
     }
   ],
   "creditAccount": "$recipient",
-  "unchangedNative": true,
   "runtimeMath": {
     "version": 1,
     "entries": {
@@ -114,10 +154,70 @@
         ],
         "operations": [
           {
-            "name": "inIs0",
+            "name": "s0",
             "op": "eq",
             "left": {
               "input": "coin0"
+            },
+            "right": {
+              "constant": "1364068194842176056990105843868530818345537040110"
+            }
+          },
+          {
+            "name": "k0",
+            "op": "sub",
+            "left": {
+              "constant": "1"
+            },
+            "right": {
+              "local": "s0"
+            }
+          },
+          {
+            "name": "c0",
+            "op": "mul",
+            "left": {
+              "input": "coin0"
+            },
+            "right": {
+              "local": "k0"
+            }
+          },
+          {
+            "name": "s1",
+            "op": "eq",
+            "left": {
+              "input": "coin1"
+            },
+            "right": {
+              "constant": "1364068194842176056990105843868530818345537040110"
+            }
+          },
+          {
+            "name": "k1",
+            "op": "sub",
+            "left": {
+              "constant": "1"
+            },
+            "right": {
+              "local": "s1"
+            }
+          },
+          {
+            "name": "c1",
+            "op": "mul",
+            "left": {
+              "input": "coin1"
+            },
+            "right": {
+              "local": "k1"
+            }
+          },
+          {
+            "name": "inIs0",
+            "op": "eq",
+            "left": {
+              "local": "c0"
             },
             "right": {
               "input": "tokenIn"
@@ -127,7 +227,7 @@
             "name": "inIs1",
             "op": "eq",
             "left": {
-              "input": "coin1"
+              "local": "c1"
             },
             "right": {
               "input": "tokenIn"
@@ -177,7 +277,7 @@
             "name": "outIs0",
             "op": "eq",
             "left": {
-              "input": "coin0"
+              "local": "c0"
             },
             "right": {
               "input": "tokenOut"
@@ -187,7 +287,7 @@
             "name": "outIs1",
             "op": "eq",
             "left": {
-              "input": "coin1"
+              "local": "c1"
             },
             "right": {
               "input": "tokenOut"

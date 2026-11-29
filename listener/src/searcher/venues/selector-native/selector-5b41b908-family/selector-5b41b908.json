@@ -20,7 +20,7 @@
       "asset-transfer-endpoint"
     ],
     "unclassifiedWatch": "each-block",
-    "discoveryRuleHash": "89058f8cd60d6ccc2fba8dc918d1e29c9d2f5999659064dd7a79491cb57d43f6"
+    "discoveryRuleHash": "c8f50b7b5dc8ef87823e194ae8beea36f8d51d10077cb900c33f58151413f955"
   },
   "programs": [
     {
@@ -85,29 +85,71 @@
                   "let": "r",
                   "value": {
                     "ep0": {
-                      "op": "lower",
+                      "op": "if",
                       "args": [
                         {
-                          "op": "address",
+                          "op": "sameAddress",
                           "args": [
                             {
-                              "op": "decodeCanonical",
+                              "op": "lower",
                               "args": [
-                                "endpointRead0",
-                                "coins(uint256)",
                                 {
-                                  "op": "get",
+                                  "op": "address",
                                   "args": [
                                     {
-                                      "op": "returned",
+                                      "op": "decodeCanonical",
                                       "args": [
-                                        "identity:ep0"
+                                        "endpointRead0",
+                                        "coins(uint256)",
+                                        {
+                                          "op": "get",
+                                          "args": [
+                                            {
+                                              "op": "returned",
+                                              "args": [
+                                                "identity:ep0"
+                                              ]
+                                            },
+                                            "data"
+                                          ]
+                                        },
+                                        0
+                                      ]
+                                    }
+                                  ]
+                                }
+                              ]
+                            },
+                            "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+                          ]
+                        },
+                        "0x0000000000000000000000000000000000000000",
+                        {
+                          "op": "lower",
+                          "args": [
+                            {
+                              "op": "address",
+                              "args": [
+                                {
+                                  "op": "decodeCanonical",
+                                  "args": [
+                                    "endpointRead0",
+                                    "coins(uint256)",
+                                    {
+                                      "op": "get",
+                                      "args": [
+                                        {
+                                          "op": "returned",
+                                          "args": [
+                                            "identity:ep0"
+                                          ]
+                                        },
+                                        "data"
                                       ]
                                     },
-                                    "data"
+                                    0
                                   ]
-                                },
-                                0
+                                }
                               ]
                             }
                           ]
@@ -115,29 +157,71 @@
                       ]
                     },
                     "ep1": {
-                      "op": "lower",
+                      "op": "if",
                       "args": [
                         {
-                          "op": "address",
+                          "op": "sameAddress",
                           "args": [
                             {
-                              "op": "decodeCanonical",
+                              "op": "lower",
                               "args": [
-                                "endpointRead1",
-                                "coins(uint256)",
                                 {
-                                  "op": "get",
+                                  "op": "address",
                                   "args": [
                                     {
-                                      "op": "returned",
+                                      "op": "decodeCanonical",
                                       "args": [
-                                        "identity:ep1"
+                                        "endpointRead1",
+                                        "coins(uint256)",
+                                        {
+                                          "op": "get",
+                                          "args": [
+                                            {
+                                              "op": "returned",
+                                              "args": [
+                                                "identity:ep1"
+                                              ]
+                                            },
+                                            "data"
+                                          ]
+                                        },
+                                        0
+                                      ]
+                                    }
+                                  ]
+                                }
+                              ]
+                            },
+                            "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+                          ]
+                        },
+                        "0x0000000000000000000000000000000000000000",
+                        {
+                          "op": "lower",
+                          "args": [
+                            {
+                              "op": "address",
+                              "args": [
+                                {
+                                  "op": "decodeCanonical",
+                                  "args": [
+                                    "endpointRead1",
+                                    "coins(uint256)",
+                                    {
+                                      "op": "get",
+                                      "args": [
+                                        {
+                                          "op": "returned",
+                                          "args": [
+                                            "identity:ep1"
+                                          ]
+                                        },
+                                        "data"
                                       ]
                                     },
-                                    "data"
+                                    0
                                   ]
-                                },
-                                0
+                                }
                               ]
                             }
                           ]
@@ -171,7 +255,8 @@
             "args": [
               "$binding.tokenOut"
             ]
-          }
+          },
+          "allowNativeToken": true
         }
       },
       "checks": [
@@ -259,29 +344,71 @@
                   "let": "r",
                   "value": {
                     "ep0": {
-                      "op": "lower",
+                      "op": "if",
                       "args": [
                         {
-                          "op": "address",
+                          "op": "sameAddress",
                           "args": [
                             {
-                              "op": "decodeCanonical",
+                              "op": "lower",
                               "args": [
-                                "endpointRead0",
-                                "coins(uint256)",
                                 {
-                                  "op": "get",
+                                  "op": "address",
                                   "args": [
                                     {
-                                      "op": "returned",
+                                      "op": "decodeCanonical",
                                       "args": [
-                                        "identity:ep0"
+                                        "endpointRead0",
+                                        "coins(uint256)",
+                                        {
+                                          "op": "get",
+                                          "args": [
+                                            {
+                                              "op": "returned",
+                                              "args": [
+                                                "identity:ep0"
+                                              ]
+                                            },
+                                            "data"
+                                          ]
+                                        },
+                                        0
+                                      ]
+                                    }
+                                  ]
+                                }
+                              ]
+                            },
+                            "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+                          ]
+                        },
+                        "0x0000000000000000000000000000000000000000",
+                        {
+                          "op": "lower",
+                          "args": [
+                            {
+                              "op": "address",
+                              "args": [
+                                {
+                                  "op": "decodeCanonical",
+                                  "args": [
+                                    "endpointRead0",
+                                    "coins(uint256)",
+                                    {
+                                      "op": "get",
+                                      "args": [
+                                        {
+                                          "op": "returned",
+                                          "args": [
+                                            "identity:ep0"
+                                          ]
+                                        },
+                                        "data"
                                       ]
                                     },
-                                    "data"
+                                    0
                                   ]
-                                },
-                                0
+                                }
                               ]
                             }
                           ]
@@ -289,29 +416,71 @@
                       ]
                     },
                     "ep1": {
-                      "op": "lower",
+                      "op": "if",
                       "args": [
                         {
-                          "op": "address",
+                          "op": "sameAddress",
                           "args": [
                             {
-                              "op": "decodeCanonical",
+                              "op": "lower",
                               "args": [
-                                "endpointRead1",
-                                "coins(uint256)",
                                 {
-                                  "op": "get",
+                                  "op": "address",
                                   "args": [
                                     {
-                                      "op": "returned",
+                                      "op": "decodeCanonical",
                                       "args": [
-                                        "identity:ep1"
+                                        "endpointRead1",
+                                        "coins(uint256)",
+                                        {
+                                          "op": "get",
+                                          "args": [
+                                            {
+                                              "op": "returned",
+                                              "args": [
+                                                "identity:ep1"
+                                              ]
+                                            },
+                                            "data"
+                                          ]
+                                        },
+                                        0
+                                      ]
+                                    }
+                                  ]
+                                }
+                              ]
+                            },
+                            "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+                          ]
+                        },
+                        "0x0000000000000000000000000000000000000000",
+                        {
+                          "op": "lower",
+                          "args": [
+                            {
+                              "op": "address",
+                              "args": [
+                                {
+                                  "op": "decodeCanonical",
+                                  "args": [
+                                    "endpointRead1",
+                                    "coins(uint256)",
+                                    {
+                                      "op": "get",
+                                      "args": [
+                                        {
+                                          "op": "returned",
+                                          "args": [
+                                            "identity:ep1"
+                                          ]
+                                        },
+                                        "data"
                                       ]
                                     },
-                                    "data"
+                                    0
                                   ]
-                                },
-                                0
+                                }
                               ]
                             }
                           ]
@@ -345,7 +514,8 @@
             "args": [
               "$binding.tokenOut"
             ]
-          }
+          },
+          "allowNativeToken": true
         }
       },
       "checks": [
@@ -433,29 +603,71 @@
                   "let": "r",
                   "value": {
                     "ep0": {
-                      "op": "lower",
+                      "op": "if",
                       "args": [
                         {
-                          "op": "address",
+                          "op": "sameAddress",
                           "args": [
                             {
-                              "op": "decodeCanonical",
+                              "op": "lower",
                               "args": [
-                                "endpointRead0",
-                                "coins(uint256)",
                                 {
-                                  "op": "get",
+                                  "op": "address",
                                   "args": [
                                     {
-                                      "op": "returned",
+                                      "op": "decodeCanonical",
                                       "args": [
-                                        "identity:ep0"
+                                        "endpointRead0",
+                                        "coins(uint256)",
+                                        {
+                                          "op": "get",
+                                          "args": [
+                                            {
+                                              "op": "returned",
+                                              "args": [
+                                                "identity:ep0"
+                                              ]
+                                            },
+                                            "data"
+                                          ]
+                                        },
+                                        0
+                                      ]
+                                    }
+                                  ]
+                                }
+                              ]
+                            },
+                            "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+                          ]
+                        },
+                        "0x0000000000000000000000000000000000000000",
+                        {
+                          "op": "lower",
+                          "args": [
+                            {
+                              "op": "address",
+                              "args": [
+                                {
+                                  "op": "decodeCanonical",
+                                  "args": [
+                                    "endpointRead0",
+                                    "coins(uint256)",
+                                    {
+                                      "op": "get",
+                                      "args": [
+                                        {
+                                          "op": "returned",
+                                          "args": [
+                                            "identity:ep0"
+                                          ]
+                                        },
+                                        "data"
                                       ]
                                     },
-                                    "data"
+                                    0
                                   ]
-                                },
-                                0
+                                }
                               ]
                             }
                           ]
@@ -463,29 +675,71 @@
                       ]
                     },
                     "ep1": {
-                      "op": "lower",
+                      "op": "if",
                       "args": [
                         {
-                          "op": "address",
+                          "op": "sameAddress",
                           "args": [
                             {
-                              "op": "decodeCanonical",
+                              "op": "lower",
                               "args": [
-                                "endpointRead1",
-                                "coins(uint256)",
                                 {
-                                  "op": "get",
+                                  "op": "address",
                                   "args": [
                                     {
-                                      "op": "returned",
+                                      "op": "decodeCanonical",
                                       "args": [
-                                        "identity:ep1"
+                                        "endpointRead1",
+                                        "coins(uint256)",
+                                        {
+                                          "op": "get",
+                                          "args": [
+                                            {
+                                              "op": "returned",
+                                              "args": [
+                                                "identity:ep1"
+                                              ]
+                                            },
+                                            "data"
+                                          ]
+                                        },
+                                        0
+                                      ]
+                                    }
+                                  ]
+                                }
+                              ]
+                            },
+                            "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+                          ]
+                        },
+                        "0x0000000000000000000000000000000000000000",
+                        {
+                          "op": "lower",
+                          "args": [
+                            {
+                              "op": "address",
+                              "args": [
+                                {
+                                  "op": "decodeCanonical",
+                                  "args": [
+                                    "endpointRead1",
+                                    "coins(uint256)",
+                                    {
+                                      "op": "get",
+                                      "args": [
+                                        {
+                                          "op": "returned",
+                                          "args": [
+                                            "identity:ep1"
+                                          ]
+                                        },
+                                        "data"
                                       ]
                                     },
-                                    "data"
+                                    0
                                   ]
-                                },
-                                0
+                                }
                               ]
                             }
                           ]
@@ -519,7 +773,8 @@
             "args": [
               "$binding.tokenOut"
             ]
-          }
+          },
+          "allowNativeToken": true
         }
       },
       "checks": [
@@ -607,29 +862,71 @@
                   "let": "r",
                   "value": {
                     "ep0": {
-                      "op": "lower",
+                      "op": "if",
                       "args": [
                         {
-                          "op": "address",
+                          "op": "sameAddress",
                           "args": [
                             {
-                              "op": "decodeCanonical",
+                              "op": "lower",
                               "args": [
-                                "endpointRead0",
-                                "coins(uint256)",
                                 {
-                                  "op": "get",
+                                  "op": "address",
                                   "args": [
                                     {
-                                      "op": "returned",
+                                      "op": "decodeCanonical",
                                       "args": [
-                                        "identity:ep0"
+                                        "endpointRead0",
+                                        "coins(uint256)",
+                                        {
+                                          "op": "get",
+                                          "args": [
+                                            {
+                                              "op": "returned",
+                                              "args": [
+                                                "identity:ep0"
+                                              ]
+                                            },
+                                            "data"
+                                          ]
+                                        },
+                                        0
+                                      ]
+                                    }
+                                  ]
+                                }
+                              ]
+                            },
+                            "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+                          ]
+                        },
+                        "0x0000000000000000000000000000000000000000",
+                        {
+                          "op": "lower",
+                          "args": [
+                            {
+                              "op": "address",
+                              "args": [
+                                {
+                                  "op": "decodeCanonical",
+                                  "args": [
+                                    "endpointRead0",
+                                    "coins(uint256)",
+                                    {
+                                      "op": "get",
+                                      "args": [
+                                        {
+                                          "op": "returned",
+                                          "args": [
+                                            "identity:ep0"
+                                          ]
+                                        },
+                                        "data"
                                       ]
                                     },
-                                    "data"
+                                    0
                                   ]
-                                },
-                                0
+                                }
                               ]
                             }
                           ]
@@ -637,29 +934,71 @@
                       ]
                     },
                     "ep1": {
-                      "op": "lower",
+                      "op": "if",
                       "args": [
                         {
-                          "op": "address",
+                          "op": "sameAddress",
                           "args": [
                             {
-                              "op": "decodeCanonical",
+                              "op": "lower",
                               "args": [
-                                "endpointRead1",
-                                "coins(uint256)",
                                 {
-                                  "op": "get",
+                                  "op": "address",
                                   "args": [
                                     {
-                                      "op": "returned",
+                                      "op": "decodeCanonical",
                                       "args": [
-                                        "identity:ep1"
+                                        "endpointRead1",
+                                        "coins(uint256)",
+                                        {
+                                          "op": "get",
+                                          "args": [
+                                            {
+                                              "op": "returned",
+                                              "args": [
+                                                "identity:ep1"
+                                              ]
+                                            },
+                                            "data"
+                                          ]
+                                        },
+                                        0
+                                      ]
+                                    }
+                                  ]
+                                }
+                              ]
+                            },
+                            "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+                          ]
+                        },
+                        "0x0000000000000000000000000000000000000000",
+                        {
+                          "op": "lower",
+                          "args": [
+                            {
+                              "op": "address",
+                              "args": [
+                                {
+                                  "op": "decodeCanonical",
+                                  "args": [
+                                    "endpointRead1",
+                                    "coins(uint256)",
+                                    {
+                                      "op": "get",
+                                      "args": [
+                                        {
+                                          "op": "returned",
+                                          "args": [
+                                            "identity:ep1"
+                                          ]
+                                        },
+                                        "data"
                                       ]
                                     },
-                                    "data"
+                                    0
                                   ]
-                                },
-                                0
+                                }
                               ]
                             }
                           ]
@@ -693,7 +1032,8 @@
             "args": [
               "$binding.tokenOut"
             ]
-          }
+          },
+          "allowNativeToken": true
         }
       },
       "checks": [
@@ -781,29 +1121,71 @@
                   "let": "r",
                   "value": {
                     "ep0": {
-                      "op": "lower",
+                      "op": "if",
                       "args": [
                         {
-                          "op": "address",
+                          "op": "sameAddress",
                           "args": [
                             {
-                              "op": "decodeCanonical",
+                              "op": "lower",
                               "args": [
-                                "endpointRead0",
-                                "coins(uint256)",
                                 {
-                                  "op": "get",
+                                  "op": "address",
                                   "args": [
                                     {
-                                      "op": "returned",
+                                      "op": "decodeCanonical",
                                       "args": [
-                                        "identity:ep0"
+                                        "endpointRead0",
+                                        "coins(uint256)",
+                                        {
+                                          "op": "get",
+                                          "args": [
+                                            {
+                                              "op": "returned",
+                                              "args": [
+                                                "identity:ep0"
+                                              ]
+                                            },
+                                            "data"
+                                          ]
+                                        },
+                                        0
+                                      ]
+                                    }
+                                  ]
+                                }
+                              ]
+                            },
+                            "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+                          ]
+                        },
+                        "0x0000000000000000000000000000000000000000",
+                        {
+                          "op": "lower",
+                          "args": [
+                            {
+                              "op": "address",
+                              "args": [
+                                {
+                                  "op": "decodeCanonical",
+                                  "args": [
+                                    "endpointRead0",
+                                    "coins(uint256)",
+                                    {
+                                      "op": "get",
+                                      "args": [
+                                        {
+                                          "op": "returned",
+                                          "args": [
+                                            "identity:ep0"
+                                          ]
+                                        },
+                                        "data"
                                       ]
                                     },
-                                    "data"
+                                    0
                                   ]
-                                },
-                                0
+                                }
                               ]
                             }
                           ]
@@ -811,29 +1193,71 @@
                       ]
                     },
                     "ep1": {
-                      "op": "lower",
+                      "op": "if",
                       "args": [
                         {
-                          "op": "address",
+                          "op": "sameAddress",
                           "args": [
                             {
-                              "op": "decodeCanonical",
+                              "op": "lower",
                               "args": [
-                                "endpointRead1",
-                                "coins(uint256)",
                                 {
-                                  "op": "get",
+                                  "op": "address",
                                   "args": [
                                     {
-                                      "op": "returned",
+                                      "op": "decodeCanonical",
                                       "args": [
-                                        "identity:ep1"
+                                        "endpointRead1",
+                                        "coins(uint256)",
+                                        {
+                                          "op": "get",
+                                          "args": [
+                                            {
+                                              "op": "returned",
+                                              "args": [
+                                                "identity:ep1"
+                                              ]
+                                            },
+                                            "data"
+                                          ]
+                                        },
+                                        0
+                                      ]
+                                    }
+                                  ]
+                                }
+                              ]
+                            },
+                            "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+                          ]
+                        },
+                        "0x0000000000000000000000000000000000000000",
+                        {
+                          "op": "lower",
+                          "args": [
+                            {
+                              "op": "address",
+                              "args": [
+                                {
+                                  "op": "decodeCanonical",
+                                  "args": [
+                                    "endpointRead1",
+                                    "coins(uint256)",
+                                    {
+                                      "op": "get",
+                                      "args": [
+                                        {
+                                          "op": "returned",
+                                          "args": [
+                                            "identity:ep1"
+                                          ]
+                                        },
+                                        "data"
                                       ]
                                     },
-                                    "data"
+                                    0
                                   ]
-                                },
-                                0
+                                }
                               ]
                             }
                           ]
@@ -867,7 +1291,8 @@
             "args": [
               "$binding.tokenOut"
             ]
-          }
+          },
+          "allowNativeToken": true
         }
       },
       "checks": [
@@ -955,29 +1380,71 @@
                   "let": "r",
                   "value": {
                     "ep0": {
-                      "op": "lower",
+                      "op": "if",
                       "args": [
                         {
-                          "op": "address",
+                          "op": "sameAddress",
                           "args": [
                             {
-                              "op": "decodeCanonical",
+                              "op": "lower",
                               "args": [
-                                "endpointRead0",
-                                "coins(uint256)",
                                 {
-                                  "op": "get",
+                                  "op": "address",
                                   "args": [
                                     {
-                                      "op": "returned",
+                                      "op": "decodeCanonical",
                                       "args": [
-                                        "identity:ep0"
+                                        "endpointRead0",
+                                        "coins(uint256)",
+                                        {
+                                          "op": "get",
+                                          "args": [
+                                            {
+                                              "op": "returned",
+                                              "args": [
+                                                "identity:ep0"
+                                              ]
+                                            },
+                                            "data"
+                                          ]
+                                        },
+                                        0
+                                      ]
+                                    }
+                                  ]
+                                }
+                              ]
+                            },
+                            "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+                          ]
+                        },
+                        "0x0000000000000000000000000000000000000000",
+                        {
+                          "op": "lower",
+                          "args": [
+                            {
+                              "op": "address",
+                              "args": [
+                                {
+                                  "op": "decodeCanonical",
+                                  "args": [
+                                    "endpointRead0",
+                                    "coins(uint256)",
+                                    {
+                                      "op": "get",
+                                      "args": [
+                                        {
+                                          "op": "returned",
+                                          "args": [
+                                            "identity:ep0"
+                                          ]
+                                        },
+                                        "data"
                                       ]
                                     },
-                                    "data"
+                                    0
                                   ]
-                                },
-                                0
+                                }
                               ]
                             }
                           ]
@@ -985,29 +1452,71 @@
                       ]
                     },
                     "ep1": {
-                      "op": "lower",
+                      "op": "if",
                       "args": [
                         {
-                          "op": "address",
+                          "op": "sameAddress",
                           "args": [
                             {
-                              "op": "decodeCanonical",
+                              "op": "lower",
                               "args": [
-                                "endpointRead1",
-                                "coins(uint256)",
                                 {
-                                  "op": "get",
+                                  "op": "address",
                                   "args": [
                                     {
-                                      "op": "returned",
+                                      "op": "decodeCanonical",
                                       "args": [
-                                        "identity:ep1"
+                                        "endpointRead1",
+                                        "coins(uint256)",
+                                        {
+                                          "op": "get",
+                                          "args": [
+                                            {
+                                              "op": "returned",
+                                              "args": [
+                                                "identity:ep1"
+                                              ]
+                                            },
+                                            "data"
+                                          ]
+                                        },
+                                        0
+                                      ]
+                                    }
+                                  ]
+                                }
+                              ]
+                            },
+                            "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+                          ]
+                        },
+                        "0x0000000000000000000000000000000000000000",
+                        {
+                          "op": "lower",
+                          "args": [
+                            {
+                              "op": "address",
+                              "args": [
+                                {
+                                  "op": "decodeCanonical",
+                                  "args": [
+                                    "endpointRead1",
+                                    "coins(uint256)",
+                                    {
+                                      "op": "get",
+                                      "args": [
+                                        {
+                                          "op": "returned",
+                                          "args": [
+                                            "identity:ep1"
+                                          ]
+                                        },
+                                        "data"
                                       ]
                                     },
-                                    "data"
+                                    0
                                   ]
-                                },
-                                0
+                                }
                               ]
                             }
                           ]
@@ -1041,7 +1550,8 @@
             "args": [
               "$binding.tokenOut"
             ]
-          }
+          },
+          "allowNativeToken": true
         }
       },
       "checks": [
@@ -1187,12 +1697,52 @@
             }
           },
           {
-            "id": "exchange",
+            "id": "exchangeNative",
+            "when": {
+              "op": "sameAddress",
+              "args": [
+                "$route.tokenIn",
+                "0x0000000000000000000000000000000000000000"
+              ]
+            },
+            "call": {
+              "target": "$target",
+              "signature": "function exchange(uint256, uint256, uint256, uint256) payable",
+              "args": [
+                {
+                  "runtime": "indexIn"
+                },
+                {
+                  "runtime": "indexOut"
+                },
+                {
+                  "runtime": "amountIn"
+                },
+                "$minAmountOut"
+              ],
+              "value": {
+                "runtime": "amountIn"
+              }
+            }
+          },
+          {
+            "id": "exchangeErc20",
+            "when": {
+              "op": "not",
+              "args": [
+                {
+                  "op": "sameAddress",
+                  "args": [
+                    "$route.tokenIn",
+                    "0x0000000000000000000000000000000000000000"
+                  ]
+                }
+              ]
+            },
             "approval": {
               "token": "$route.tokenIn",
               "spender": "$target",
               "mode": "exact-clear",
-              "requireBool": true,
               "verifyAllowance": true
             },
             "call": {
@@ -1227,9 +1777,6 @@
             "token": "$route.tokenOut",
             "account": "$recipient",
             "minimum": "$minAmountOut"
-          },
-          {
-            "kind": "unchanged-native"
           }
         ]
       },
@@ -1257,10 +1804,70 @@
             ],
             "operations": [
               {
-                "name": "inIs0",
+                "name": "s0",
                 "op": "eq",
                 "left": {
                   "input": "coin0"
+                },
+                "right": {
+                  "constant": "1364068194842176056990105843868530818345537040110"
+                }
+              },
+              {
+                "name": "k0",
+                "op": "sub",
+                "left": {
+                  "constant": "1"
+                },
+                "right": {
+                  "local": "s0"
+                }
+              },
+              {
+                "name": "c0",
+                "op": "mul",
+                "left": {
+                  "input": "coin0"
+                },
+                "right": {
+                  "local": "k0"
+                }
+              },
+              {
+                "name": "s1",
+                "op": "eq",
+                "left": {
+                  "input": "coin1"
+                },
+                "right": {
+                  "constant": "1364068194842176056990105843868530818345537040110"
+                }
+              },
+              {
+                "name": "k1",
+                "op": "sub",
+                "left": {
+                  "constant": "1"
+                },
+                "right": {
+                  "local": "s1"
+                }
+              },
+              {
+                "name": "c1",
+                "op": "mul",
+                "left": {
+                  "input": "coin1"
+                },
+                "right": {
+                  "local": "k1"
+                }
+              },
+              {
+                "name": "inIs0",
+                "op": "eq",
+                "left": {
+                  "local": "c0"
                 },
                 "right": {
                   "input": "tokenIn"
@@ -1270,7 +1877,7 @@
                 "name": "inIs1",
                 "op": "eq",
                 "left": {
-                  "input": "coin1"
+                  "local": "c1"
                 },
                 "right": {
                   "input": "tokenIn"
@@ -1310,7 +1917,7 @@
                 "name": "outIs0",
                 "op": "eq",
                 "left": {
-                  "input": "coin0"
+                  "local": "c0"
                 },
                 "right": {
                   "input": "tokenOut"
@@ -1320,7 +1927,7 @@
                 "name": "outIs1",
                 "op": "eq",
                 "left": {
-                  "input": "coin1"
+                  "local": "c1"
                 },
                 "right": {
                   "input": "tokenOut"
@@ -1347,13 +1954,43 @@
                 }
               },
               {
-                "name": "indexOut",
+                "name": "rawOut",
                 "op": "sub",
                 "left": {
                   "local": "outSub0"
                 },
                 "right": {
                   "local": "outIs1"
+                }
+              },
+              {
+                "name": "same",
+                "op": "eq",
+                "left": {
+                  "local": "indexIn"
+                },
+                "right": {
+                  "local": "rawOut"
+                }
+              },
+              {
+                "name": "gDiff",
+                "op": "sub",
+                "left": {
+                  "constant": "0"
+                },
+                "right": {
+                  "local": "same"
+                }
+              },
+              {
+                "name": "indexOut",
+                "op": "add",
+                "left": {
+                  "local": "rawOut"
+                },
+                "right": {
+                  "local": "gDiff"
                 }
               }
             ]
@@ -1364,6 +2001,7 @@
       "sourceRefreshPolicy": "on-touch",
       "projection": {
         "descriptor": {
+          "allowNativeToken": true,
           "pool": "$target",
           "tokenIn": {
             "op": "address",

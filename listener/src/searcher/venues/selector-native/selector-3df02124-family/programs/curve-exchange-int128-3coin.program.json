@@ -1,6 +1,7 @@
 {
   "format": "selector-program/v1",
   "id": "curve-exchange-int128-3coin",
+  "allowNativeToken": true,
   "callerOnlyError": "4-arg curve exchange pays executor only",
   "steps": [
     {
@@ -79,12 +80,52 @@
       }
     },
     {
-      "id": "exchange",
+      "id": "exchangeNative",
+      "when": {
+        "op": "sameAddress",
+        "args": [
+          "$route.tokenIn",
+          "0x0000000000000000000000000000000000000000"
+        ]
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function exchange(int128, int128, uint256, uint256) payable",
+        "args": [
+          {
+            "runtime": "indexIn"
+          },
+          {
+            "runtime": "indexOut"
+          },
+          {
+            "runtime": "amountIn"
+          },
+          "$minAmountOut"
+        ],
+        "value": {
+          "runtime": "amountIn"
+        }
+      }
+    },
+    {
+      "id": "exchangeErc20",
+      "when": {
+        "op": "not",
+        "args": [
+          {
+            "op": "sameAddress",
+            "args": [
+              "$route.tokenIn",
+              "0x0000000000000000000000000000000000000000"
+            ]
+          }
+        ]
+      },
       "approval": {
         "token": "$route.tokenIn",
         "spender": "$target",
         "mode": "exact-clear",
-        "requireBool": true,
         "verifyAllowance": true
       },
       "call": {
@@ -106,7 +147,6 @@
     }
   ],
   "creditAccount": "$recipient",
-  "unchangedNative": true,
   "runtimeMath": {
     "version": 1,
     "entries": {
@@ -132,13 +172,73 @@
         ],
         "operations": [
           {
+            "name": "inZ",
+            "op": "eq",
+            "left": {
+              "input": "tokenIn"
+            },
+            "right": {
+              "constant": "0"
+            }
+          },
+          {
+            "name": "inS",
+            "op": "mul",
+            "left": {
+              "local": "inZ"
+            },
+            "right": {
+              "constant": "1364068194842176056990105843868530818345537040110"
+            }
+          },
+          {
+            "name": "tIn",
+            "op": "add",
+            "left": {
+              "input": "tokenIn"
+            },
+            "right": {
+              "local": "inS"
+            }
+          },
+          {
+            "name": "outZ",
+            "op": "eq",
+            "left": {
+              "input": "tokenOut"
+            },
+            "right": {
+              "constant": "0"
+            }
+          },
+          {
+            "name": "outS",
+            "op": "mul",
+            "left": {
+              "local": "outZ"
+            },
+            "right": {
+              "constant": "1364068194842176056990105843868530818345537040110"
+            }
+          },
+          {
+            "name": "tOut",
+            "op": "add",
+            "left": {
+              "input": "tokenOut"
+            },
+            "right": {
+              "local": "outS"
+            }
+          },
+          {
             "name": "inIs0",
             "op": "eq",
             "left": {
               "input": "coin0"
             },
             "right": {
-              "input": "tokenIn"
+              "local": "tIn"
             }
           },
           {
@@ -148,7 +248,7 @@
               "input": "coin1"
             },
             "right": {
-              "input": "tokenIn"
+              "local": "tIn"
             }
           },
           {
@@ -158,7 +258,7 @@
               "input": "coin2"
             },
             "right": {
-              "input": "tokenIn"
+              "local": "tIn"
             }
           },
           {
@@ -238,7 +338,7 @@
               "input": "coin0"
             },
             "right": {
-              "input": "tokenOut"
+              "local": "tOut"
             }
           },
           {
@@ -248,7 +348,7 @@
               "input": "coin1"
             },
             "right": {
-              "input": "tokenOut"
+              "local": "tOut"
             }
           },
           {
@@ -258,7 +358,7 @@
               "input": "coin2"
             },
             "right": {
-              "input": "tokenOut"
+              "local": "tOut"
             }
           },
           {

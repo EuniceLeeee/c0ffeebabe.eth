@@ -1,8 +1,33 @@
 {
   "format": "selector-program/v1",
   "id": "curve-exchange-4coin",
+  "allowNativeToken": true,
   "callerOnlyError": "4-arg curve exchange pays executor only",
   "steps": [
+    {
+      "id": "prepTokens",
+      "math": {
+        "model": "prepTokens",
+        "inputs": {
+          "tokenIn": {
+            "op": "uint",
+            "args": [
+              "$route.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "uint",
+            "args": [
+              "$route.tokenOut"
+            ]
+          }
+        },
+        "outputs": {
+          "tIn": "tIn",
+          "tOut": "tOut"
+        }
+      }
+    },
     {
       "id": "coin0",
       "static": true,
@@ -43,16 +68,10 @@
             "runtime": "coin1"
           },
           "tokenIn": {
-            "op": "uint",
-            "args": [
-              "$route.tokenIn"
-            ]
+            "runtime": "tIn"
           },
           "tokenOut": {
-            "op": "uint",
-            "args": [
-              "$route.tokenOut"
-            ]
+            "runtime": "tOut"
           }
         },
         "outputs": {
@@ -90,16 +109,10 @@
             "runtime": "accOut01"
           },
           "tokenIn": {
-            "op": "uint",
-            "args": [
-              "$route.tokenIn"
-            ]
+            "runtime": "tIn"
           },
           "tokenOut": {
-            "op": "uint",
-            "args": [
-              "$route.tokenOut"
-            ]
+            "runtime": "tOut"
           }
         },
         "outputs": {
@@ -137,16 +150,10 @@
             "runtime": "accOut012"
           },
           "tokenIn": {
-            "op": "uint",
-            "args": [
-              "$route.tokenIn"
-            ]
+            "runtime": "tIn"
           },
           "tokenOut": {
-            "op": "uint",
-            "args": [
-              "$route.tokenOut"
-            ]
+            "runtime": "tOut"
           }
         },
         "outputs": {
@@ -156,12 +163,52 @@
       }
     },
     {
-      "id": "exchange",
+      "id": "exchangeNative",
+      "when": {
+        "op": "sameAddress",
+        "args": [
+          "$route.tokenIn",
+          "0x0000000000000000000000000000000000000000"
+        ]
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function exchange(int128, int128, uint256, uint256) payable",
+        "args": [
+          {
+            "runtime": "indexIn"
+          },
+          {
+            "runtime": "indexOut"
+          },
+          {
+            "runtime": "amountIn"
+          },
+          "$minAmountOut"
+        ],
+        "value": {
+          "runtime": "amountIn"
+        }
+      }
+    },
+    {
+      "id": "exchangeErc20",
+      "when": {
+        "op": "not",
+        "args": [
+          {
+            "op": "sameAddress",
+            "args": [
+              "$route.tokenIn",
+              "0x0000000000000000000000000000000000000000"
+            ]
+          }
+        ]
+      },
       "approval": {
         "token": "$route.tokenIn",
         "spender": "$target",
         "mode": "exact-clear",
-        "requireBool": true,
         "verifyAllowance": true
       },
       "call": {
@@ -183,10 +230,13 @@
     }
   ],
   "creditAccount": "$recipient",
-  "unchangedNative": true,
   "runtimeMath": {
     "version": 1,
     "entries": {
+      "prepTokens": {
+        "model": "curve:prep-tokens",
+        "version": 1
+      },
       "pack01": {
         "model": "curve:4coin-pack01",
         "version": 1
@@ -201,6 +251,80 @@
       }
     },
     "models": [
+      {
+        "id": "curve:prep-tokens",
+        "version": 1,
+        "inputs": [
+          "tokenIn",
+          "tokenOut"
+        ],
+        "outputs": [
+          "tIn",
+          "tOut"
+        ],
+        "operations": [
+          {
+            "name": "inZ",
+            "op": "eq",
+            "left": {
+              "input": "tokenIn"
+            },
+            "right": {
+              "constant": "0"
+            }
+          },
+          {
+            "name": "inS",
+            "op": "mul",
+            "left": {
+              "local": "inZ"
+            },
+            "right": {
+              "constant": "1364068194842176056990105843868530818345537040110"
+            }
+          },
+          {
+            "name": "tIn",
+            "op": "add",
+            "left": {
+              "input": "tokenIn"
+            },
+            "right": {
+              "local": "inS"
+            }
+          },
+          {
+            "name": "outZ",
+            "op": "eq",
+            "left": {
+              "input": "tokenOut"
+            },
+            "right": {
+              "constant": "0"
+            }
+          },
+          {
+            "name": "outS",
+            "op": "mul",
+            "left": {
+              "local": "outZ"
+            },
+            "right": {
+              "constant": "1364068194842176056990105843868530818345537040110"
+            }
+          },
+          {
+            "name": "tOut",
+            "op": "add",
+            "left": {
+              "input": "tokenOut"
+            },
+            "right": {
+              "local": "outS"
+            }
+          }
+        ]
+      },
       {
         "id": "curve:4coin-pack01",
         "version": 1,

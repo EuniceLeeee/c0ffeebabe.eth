@@ -1,0 +1,255 @@
+{
+  "format": "selector-program/v1",
+  "id": "balancer-v3-router-swap",
+  "projection": {
+    "descriptor": {
+      "router": {
+        "op": "lower",
+        "args": [
+          {
+            "op": "address",
+            "args": [
+              "$target"
+            ]
+          }
+        ]
+      },
+      "poolId": {
+        "op": "lower",
+        "args": [
+          "$scope.poolId"
+        ]
+      },
+      "pool": {
+        "op": "lower",
+        "args": [
+          {
+            "op": "addressWord",
+            "args": [
+              "$scope.poolId"
+            ]
+          }
+        ]
+      },
+      "vault": "0xba1333333333a1ba1108e8412f11850a5c319ba9",
+      "permit2": "0x000000000022d473030f116ddee9f6b43ac78ba3",
+      "tokenIn": {
+        "op": "address",
+        "args": [
+          "$sqlEdge.tokenIn"
+        ]
+      },
+      "tokenOut": {
+        "op": "address",
+        "args": [
+          "$sqlEdge.tokenOut"
+        ]
+      }
+    },
+    "stateBinding": {
+      "poolNamespace": "contract-pool-id",
+      "candidate": {
+        "manager": "$target",
+        "poolId": "$scope.poolId"
+      }
+    }
+  },
+  "routes": {
+    "target": "$descriptor.router",
+    "directions": [
+      {
+        "id": "router-swap",
+        "enabled": true,
+        "tokenIn": "$descriptor.tokenIn",
+        "tokenOut": "$descriptor.tokenOut",
+        "taxonomy": {
+          "slotKind": "swap"
+        },
+        "fields": {
+          "pool": "$descriptor.pool",
+          "poolId": "$descriptor.poolId"
+        }
+      }
+    ],
+    "venue": {
+      "kind": "vault-pool-id",
+      "vault": "0xba1333333333a1ba1108e8412f11850a5c319ba9",
+      "poolId": "$descriptor.poolId"
+    },
+    "checks": [
+      {
+        "assert": {
+          "op": "sameAddress",
+          "args": [
+            "$descriptor.router",
+            "0xAE563E3f8219521950555F5962419C8919758Ea2"
+          ]
+        },
+        "error": "balancer-v3 descriptor requires canonical Router"
+      }
+    ],
+    "resource": {
+      "target": "$descriptor.router",
+      "poolId": "$descriptor.poolId",
+      "poolNamespace": "contract-pool-id"
+    }
+  },
+  "directOutput": false,
+  "rejectRuntimeEvidence": true,
+  "protectedAddresses": [
+    "$target",
+    "$descriptor.pool",
+    "$descriptor.permit2",
+    "$descriptor.vault",
+    "$route.tokenIn",
+    "$route.tokenOut"
+  ],
+  "steps": [
+    {
+      "id": "amountWidth",
+      "math": {
+        "model": "uint160Bound",
+        "inputs": {
+          "amount": {
+            "runtime": "amountIn"
+          }
+        },
+        "outputs": {
+          "high": "high"
+        },
+        "checks": [
+          {
+            "left": {
+              "runtime": "high"
+            },
+            "operator": "eq",
+            "right": 0
+          }
+        ]
+      }
+    },
+    {
+      "id": "permit",
+      "call": {
+        "target": "$descriptor.permit2",
+        "signature": "function approve(address,address,uint160,uint48)",
+        "args": [
+          "$route.tokenIn",
+          "$target",
+          {
+            "runtime": "amountIn"
+          },
+          "281474976710655"
+        ]
+      }
+    },
+    {
+      "id": "execute",
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$descriptor.permit2",
+        "mode": "exact-clear",
+        "verifyAllowance": true
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function swapSingleTokenExactIn(address pool,address tokenIn,address tokenOut,uint256 exactAmountIn,uint256 minAmountOut,uint256 deadline,bool wethIsEth,bytes userData) payable returns (uint256 amountOut)",
+        "args": [
+          "$descriptor.pool",
+          "$route.tokenIn",
+          "$route.tokenOut",
+          {
+            "runtime": "amountIn"
+          },
+          "$minAmountOut",
+          "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+          false,
+          "0x"
+        ],
+        "save": {
+          "output": 0
+        }
+      }
+    },
+    {
+      "id": "clearPermit",
+      "call": {
+        "target": "$descriptor.permit2",
+        "signature": "function approve(address,address,uint160,uint48)",
+        "args": [
+          "$route.tokenIn",
+          "$target",
+          0,
+          0
+        ]
+      }
+    }
+  ],
+  "effects": [
+    {
+      "kind": "debit",
+      "token": "$route.tokenIn",
+      "account": "$executor",
+      "equals": {
+        "runtime": "amountIn"
+      }
+    },
+    {
+      "kind": "credit",
+      "token": "$route.tokenOut",
+      "account": "$executor",
+      "equals": {
+        "runtime": "output"
+      },
+      "minimum": "$minAmountOut"
+    },
+    {
+      "kind": "unchanged-token",
+      "token": "$route.tokenIn",
+      "account": "$recipient",
+      "when": "$externalRecipient"
+    },
+    {
+      "kind": "unchanged-token",
+      "token": "$route.tokenOut",
+      "account": "$executor",
+      "when": "$externalRecipient"
+    },
+    {
+      "kind": "unchanged-native"
+    }
+  ],
+  "runtimeMath": {
+    "version": 1,
+    "entries": {
+      "uint160Bound": {
+        "model": "balancer-v3:uint160-bound",
+        "version": 1
+      }
+    },
+    "models": [
+      {
+        "id": "balancer-v3:uint160-bound",
+        "version": 1,
+        "inputs": [
+          "amount"
+        ],
+        "outputs": [
+          "high"
+        ],
+        "operations": [
+          {
+            "name": "high",
+            "op": "shr",
+            "left": {
+              "input": "amount"
+            },
+            "right": {
+              "constant": "160"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

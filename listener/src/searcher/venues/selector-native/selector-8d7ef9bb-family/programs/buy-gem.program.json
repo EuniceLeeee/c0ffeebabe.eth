@@ -109,7 +109,7 @@
         "amount": {
           "runtime": "psmExpectedSpend"
         },
-        "requireBool": true
+        "verifyAllowance": true
       },
       "call": {
         "target": "$target",
