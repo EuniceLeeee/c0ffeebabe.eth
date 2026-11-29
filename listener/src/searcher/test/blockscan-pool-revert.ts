@@ -4,7 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ethers } from "ethers";
 import { RuntimeAmountProgram, runtimeAmountFlowAdapter, runtimeSettlementFlowHash } from "../../adapters/runtime-amount-program.js";
+import { assertBalanceAdapter } from "../../adapters/assert-balance.js";
+import { erc20ApproveAdapter, erc20TransferAdapter } from "../../adapters/erc20.js";
 import { register } from "../../adapters/registry.js";
+import { compileSelectorNativeFundingFamily } from "../venues/selector-native-funding.js";
+import { normalizeSelectorNativeFundingDefinition } from "../venues/selector-native-funding-definition.js";
 import { compilePlan } from "../../shared/compiler/compiler.js";
 import { loadBotVmRuntimeCode } from "../../shared/executor/botvm-executor.js";
 import { buildEthSimulateV1ExecutionInput, validateEthSimulateV1ExecutionInput } from "../simulator/eth-simulate-v1.js";
@@ -230,6 +234,117 @@ try {
   const id1 = { ...edges[0]!, poolId: "0x" + "11".repeat(32) };
   assert(cache.recordPool(id1, sim, { amount: 100n, p: 100n }));
   assert(!cache.hasPool({ ...id1, poolId: "0x" + "22".repeat(32) }));
+
+  // Flash-loan wrapped (Morpho 0xe0232b42) 0x0c and native-ETH 0x0e flows:
+  // unwrap authenticated outer RuntimeHopFailed, attribute genuine hop reverts,
+  // and refuse to blame downstream/closing 0x0c hops on "runtime minimum output".
+  register(assertBalanceAdapter);
+  register(erc20ApproveAdapter);
+  register(erc20TransferAdapter);
+  const morphoDef = normalizeSelectorNativeFundingDefinition(JSON.parse(readFileSync(
+    new URL("../venues/selector-native/selector-e0232b42-family/selector-e0232b42.json", import.meta.url), "utf8")));
+  const morphoPlugin = compileSelectorNativeFundingFamily(morphoDef);
+  register(morphoPlugin.actionAdapters[0]!);
+  const morphoProvider = addr(77).toLowerCase();
+  const morphoBinding = {
+    chainId: 1, provider: morphoProvider, selector: morphoDef.selector,
+    signature: morphoDef.signature, asset: a,
+  };
+  const morphoSource = morphoPlugin.funding.liquidity.sources([a], [morphoBinding])[0]!;
+  const morphoOffer = {
+    fundingId: morphoSource.fundingId, asset: a, binding: morphoSource.binding,
+    liquidityHolder: morphoSource.liquidityHolder, liquidityResourceKey: morphoSource.liquidityResourceKey,
+    maxBorrow: 10_000n, fee: 0n, feeRate: 0n, feeScale: 1n,
+    actionAdapterId: morphoPlugin.actionAdapters[0]!.id, planningPriority: 0, liquidityPriority: 0,
+  };
+  const wrapPlan = (flowNode: ResolvedPlan["root"]): ResolvedPlan => ({
+    root: morphoPlugin.funding.repayment.buildBorrowFragment({
+      offer: morphoOffer, amount: 100n, minProfit: 1n,
+      children: [{ requirements: [], nodes: [flowNode] }],
+    }).nodes[0]!,
+    flashAmount: 100n, profitToken: a, netProfit: 1n, templateName: "wrapped-pool-attribution",
+  });
+  const wrapEnvelope = (wrappedRoot: ResolvedPlan["root"], innerBytes: string, outerFlowOverride?: string, outerTargetOverride?: string) => {
+    const rootBytes = compilePlan(wrappedRoot, executor);
+    const outerHash = outerFlowOverride ?? ethers.hexlify(rootBytes.slice(39, 71));
+    const outerTarget = outerTargetOverride ?? morphoProvider;
+    const outerProof = ethers.keccak256(ethers.AbiCoder.defaultAbiCoder().encode(
+      ["bytes32", "uint256", "address", "bytes32", "bytes32"],
+      [executionInput.diagnosticKey, 0n, outerTarget, outerHash, ethers.keccak256(innerBytes)],
+    ));
+    return diagnosticAbi.encodeErrorResult("RuntimeHopFailed", [0n, outerTarget, outerHash, innerBytes, outerProof]);
+  };
+
+  const wrapped0c = wrapPlan(plan.root);
+  const wrapped0cInput = buildEthSimulateV1ExecutionInput({
+    ...inputContext, executorRuntimeCode: undefined, chainExecutorRuntimeCode: inputContext.executorRuntimeCode,
+    scriptHex: ethers.hexlify(compilePlan(wrapped0c.root, executor)),
+  });
+  const innerFlow0cHash = ethers.keccak256(compilePlan(plan.root, executor).slice(4));
+  const inner0c = (hop: number, reasonHex: string) => envelope(hop, reasonHex, executionInput.diagnosticKey!, innerFlow0cHash);
+  for (const hop of [0, 1]) {
+    const ret = wrapEnvelope(wrapped0c.root, inner0c(hop, "0xdeadbeef"));
+    const wCache = new BlockScanSimRejectCache();
+    const wWriter = new BlockScanPoolRevertAttributor(wCache, root);
+    const rec = await wWriter.record({
+      ...request(),
+      trials: [{ plan: wrapped0c, sim: { ...sim, calldata: wrapped0cInput.calldata,
+        revertEvidence: { executionInput: wrapped0cInput, gasUsed: "123456", returnData: ret } } }],
+    });
+    assert(rec, `wrapped 0x0c call revert at hop ${hop} must record pool`);
+    assert(wCache.hasPool(edges[hop]!));
+    assert(!wCache.hasPool(edges[1 - hop]!));
+  }
+  const minOutErr = abi.encodeErrorResult("Error", ["runtime minimum output"]);
+  assert.equal(directRevertedRuntimeHop(wrapped0c, edges, {
+    executionInput: wrapped0cInput, gasUsed: "123456", returnData: wrapEnvelope(wrapped0c.root, inner0c(0, minOutErr)),
+  })?.hopIndex, 0, "hop 0 zero output at full P still attributes hop 0");
+  assert.equal(directRevertedRuntimeHop(wrapped0c, edges, {
+    executionInput: wrapped0cInput, gasUsed: "123456", returnData: wrapEnvelope(wrapped0c.root, inner0c(1, minOutErr)),
+  }), null, "wrapped 0x0c hop > 0 minimum output must not blame downstream/closing pool");
+  assert.equal(directRevertedRuntimeHop(wrapped0c, edges, {
+    executionInput: wrapped0cInput, gasUsed: "123456",
+    returnData: wrapEnvelope(wrapped0c.root, inner0c(0, "0xdeadbeef"), "0x" + "99".repeat(32)),
+  }), null, "forged outer flowHash must be rejected");
+  assert.equal(directRevertedRuntimeHop(wrapped0c, edges, {
+    executionInput: wrapped0cInput, gasUsed: "123456",
+    returnData: wrapEnvelope(wrapped0c.root, inner0c(0, "0xdeadbeef"), undefined, addr(88)),
+  }), null, "forged outer target must be rejected");
+
+  // Native ETH (ZeroAddress) 0x0e flow inside flash loan wrapper
+  const nativeEdges = [
+    edge(addr(21), a, ethers.ZeroAddress),
+    edge(addr(22), ethers.ZeroAddress, b),
+    edge(addr(23), b, a),
+  ];
+  const nativeLegs = nativeEdges.map(e => ({ tokenIn: e.tokenIn, tokenOut: e.tokenOut, program: program(e.target) }));
+  const nativeFlowNode: ResolvedPlan["root"] = {
+    adapterId: "runtime-amount-flow", target: executor, tokenIn: a, tokenOut: a,
+    amount: 100n, params: { legs: JSON.stringify(nativeLegs), minimumReturn: 101n }, children: [],
+  };
+  const wrappedNative = wrapPlan(nativeFlowNode);
+  const wrappedNativeInput = buildEthSimulateV1ExecutionInput({
+    ...inputContext, executorRuntimeCode: undefined, chainExecutorRuntimeCode: inputContext.executorRuntimeCode,
+    scriptHex: ethers.hexlify(compilePlan(wrappedNative.root, executor)),
+  });
+  const nativeHash = runtimeSettlementFlowHash(100n, 101n, nativeLegs);
+  const innerNativeHop1 = diagnosticAbi.encodeErrorResult("RuntimeHopFailed", [
+    1, nativeEdges[1]!.target, nativeHash, "0xcafebabe",
+    ethers.keccak256(ethers.AbiCoder.defaultAbiCoder().encode(
+      ["bytes32", "uint256", "address", "bytes32", "bytes32"],
+      [executionInput.diagnosticKey, 1, nativeEdges[1]!.target, nativeHash, ethers.keccak256("0xcafebabe")],
+    )),
+  ]);
+  const nativeCache = new BlockScanSimRejectCache();
+  const nativeWriter = new BlockScanPoolRevertAttributor(nativeCache, root);
+  assert(await nativeWriter.record({
+    source, edges: nativeEdges, p: 100n, ...control(),
+    trials: [{ plan: wrappedNative, sim: { ...sim, calldata: wrappedNativeInput.calldata,
+      revertEvidence: { executionInput: wrappedNativeInput, gasUsed: "123456", returnData: wrapEnvelope(wrappedNative.root, innerNativeHop1) } } }],
+  }));
+  assert(nativeCache.hasPool(nativeEdges[1]!));
+  assert(!nativeCache.hasPool(nativeEdges[0]!));
+  assert(!nativeCache.hasPool(nativeEdges[2]!));
 } finally { rmSync(root, { recursive: true, force: true }); }
 for (const value of [undefined, "0"]) assert.equal(poolRevertFilterEnabled(value), false);
 assert.equal(poolRevertFilterEnabled("1"), true);

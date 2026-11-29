@@ -33,6 +33,8 @@ export interface ProductionBlockScanInput {
   readonly rankedRouteEligible?: Parameters<typeof scanBlockStateFromResolvedMids>[0]["rankedRouteEligible"];
   readonly edgeEligible?: (edge: TokenEdge) => boolean;
   readonly poolRevertExcludedEdge?: (edge: TokenEdge) => boolean;
+  /** Excludes conversion edges whose effective probe output is < 0.1% of referenceWethInput. */
+  readonly excludeDepletedDustQuotes?: boolean;
   readonly captureCoarseEnumeration?: boolean;
   readonly onTiming?: (timing: ProductionBlockScanTiming) => void;
 }
@@ -188,6 +190,32 @@ export function detectProductionBlockScanOpportunities(
       edges.push(m.edge);
     }
   }
+  let dustExcludedIds: Set<string> | undefined;
+  const refWeth = input.excludeDepletedDustQuotes
+    ? input.runtime.pricing.effectiveMids?.referenceWethInput
+    : undefined;
+  if (refWeth !== undefined && refWeth > 0n) {
+    const minOutEthWei = refWeth / 1000n;
+    if (minOutEthWei > 0n) {
+      const marks = eth.view.referenceEthPerRaw;
+      for (let i = 0; i < edges.length; i++) {
+        const edge = edges[i]!;
+        const id = blockScanEdgeKey(edge);
+        const quote = eth.mids.get(id);
+        if (!quote) continue;
+        const markOut = marks.get(edge.tokenOut.toLowerCase());
+        if (
+          quote.quoteAmountOut <= 0n ||
+          (markOut !== undefined &&
+            markOut.num > 0n &&
+            markOut.den > 0n &&
+            quote.quoteAmountOut * markOut.num < minOutEthWei * markOut.den)
+        ) {
+          (dustExcludedIds ??= new Set()).add(id);
+        }
+      }
+    }
+  }
   const selected = performance.now();
   const outcome = scanBlockStateFromResolvedMids({
     edges,
@@ -202,7 +230,9 @@ export function detectProductionBlockScanOpportunities(
     }}:{}),
     routeEligible: input.routeEligible,
     rankedRouteEligible: input.rankedRouteEligible,
-    edgeEligible: input.edgeEligible,
+    edgeEligible: dustExcludedIds
+      ? edge => !dustExcludedIds!.has(blockScanEdgeKey(edge)) && (!input.edgeEligible || input.edgeEligible(edge))
+      : input.edgeEligible,
     poolRevertExcludedEdge: input.poolRevertExcludedEdge,
     captureCoarseEnumeration: input.captureCoarseEnumeration,
     onTiming: timing => { scanTiming = timing; },

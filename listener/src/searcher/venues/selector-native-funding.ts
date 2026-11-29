@@ -1,4 +1,4 @@
-import { FunctionFragment, Interface, MaxUint256, type ParamType, getAddress, getBytes, hexlify } from "ethers";
+import { FunctionFragment, Interface, MaxUint256, type ParamType, getAddress, getBytes, hexlify, keccak256 } from "ethers";
 import { concatBytes } from "../../encoder.js";
 import { RuntimeAmountProgram, runtimeProgramScript } from "../../adapters/runtime-amount-program.js";
 import type { ActionAdapter, ResolvedPlanNode } from "../../types.js";
@@ -106,7 +106,7 @@ export function compileSelectorNativeFundingFamily(raw:unknown):FundingFamilyPlu
       const payload=concatBytes(runtimeProgramScript(guard.bytes()),children),entry=new Interface([definition.signature]),fn=FunctionFragment.from(definition.signature);
       const data=entry.encodeFunctionData(fn,selectorFundingCallArguments(definition,{...environment,children:hexlify(payload)}));
       const outgoing=dataOffset(definition.signature,selectorFundingParameterProjection(definition).childrenIndex,data);
-      return runtimeProgramScript(new RuntimeAmountProgram().call(binding.provider,data,{callback:{incomingOffset:incoming,outgoingOffset:outgoing}}).bytes());
+      return runtimeProgramScript(new RuntimeAmountProgram().diagnosticHop(0,keccak256(payload)).call(binding.provider,data,{callback:{incomingOffset:incoming,outgoingOffset:outgoing}}).bytes());
     },
     matchTrace(_target,selector){return selector.toLowerCase()===definition.selector;},
   };

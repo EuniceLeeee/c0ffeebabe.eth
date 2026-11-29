@@ -1,4 +1,4 @@
-import { AbiCoder, Interface, getBytes, hexlify, keccak256, toUtf8Bytes } from "ethers";
+import { AbiCoder, Interface, ZeroAddress, ZeroHash, getBytes, hexlify, keccak256, toUtf8Bytes } from "ethers";
 import { compilePlan } from "../../shared/compiler/compiler.js";
 import { runtimeSettlementFlowHash } from "../../adapters/runtime-amount-program.js";
 import type { TokenEdge } from "../planner/token-graph.js";
@@ -7,6 +7,8 @@ import { validateEthSimulateV1ExecutionInput, type EthSimulateV1ExecutionInput }
 
 export const HOP_DIAGNOSTIC_SLOT = keccak256(toUtf8Bytes("BotVM.runtime.hop.diagnostic.key.v1"));
 const ABI = new Interface(["error RuntimeHopFailed(uint256 hop,address target,bytes32 flowHash,bytes reason,bytes32 proof)"]);
+const ERROR_ABI = new Interface(["error Error(string)"]);
+const RUNTIME_MINIMUM_OUTPUT_ERROR = ERROR_ABI.encodeErrorResult("Error", ["runtime minimum output"]).toLowerCase();
 
 /** Compatibility detection only. Production freezes the locally built executor
  * code at startup; a remote contract/selector is never the code authority. */
@@ -47,33 +49,57 @@ export function directRevertedRuntimeHop(plan: ResolvedPlan, edges: readonly Tok
     };
     visit(plan.root);
     const flow = flows[0];
-    if (flows.length !== 1 || !flow || flow.amount !== plan.flashAmount || typeof flow.params.legs !== "string") return null;
+    if (flows.length !== 1 || !flow || flow.amount !== plan.flashAmount || typeof flow.params.legs !== "string" ||
+        typeof flow.params.minimumReturn !== "bigint") return null;
     const legs = JSON.parse(flow.params.legs) as { tokenIn: string; tokenOut: string; program: string }[];
     if (!Array.isArray(legs) || legs.length !== edges.length || legs.some((leg, i) =>
       leg.tokenIn.toLowerCase() !== edges[i]!.tokenIn.toLowerCase() ||
       leg.tokenOut.toLowerCase() !== edges[i]!.tokenOut.toLowerCase())) return null;
-    const script = compilePlan(flow, input.executor);
-    const settlement = typeof flow.params.settlementProgram === "string";
-    if (script[0] !== (settlement ? 14 : 12) || typeof flow.params.minimumReturn !== "bigint" ||
-        hexlify(compilePlan(plan.root, input.executor)) !== input.scriptHex.toLowerCase()) return null;
-    const expectedFlow = settlement
-      ? runtimeSettlementFlowHash(flow.amount, flow.params.minimumReturn, legs)
-      : keccak256(script.slice(4));
-    const decode = (raw: string) => {
+    const rootScript = compilePlan(plan.root, input.executor);
+    if (hexlify(rootScript) !== input.scriptHex.toLowerCase()) return null;
+    const decodeEnvelope = (raw: string) => {
       try {
         const decoded = ABI.parseError(raw);
         if (!decoded || ABI.encodeErrorResult(decoded.fragment, decoded.args).toLowerCase() !== raw.toLowerCase()) return null;
         const [hop, target, flowHash, reason, proof] = decoded.args;
-        if (hop < 0n || hop >= BigInt(edges.length) || flowHash.toLowerCase() !== expectedFlow || getBytes(target).length !== 20) return null;
+        const normalizedFlowHash = String(flowHash).toLowerCase();
+        if (hop < 0n || normalizedFlowHash === ZeroHash || getBytes(target).length !== 20) return null;
         const expected = keccak256(AbiCoder.defaultAbiCoder().encode(
           ["bytes32", "uint256", "address", "bytes32", "bytes32"],
           [input.diagnosticKey, hop, target, flowHash, keccak256(reason)],
         ));
-        if (expected !== proof.toLowerCase()) return null;
-        return { hopIndex: Number(hop), callTarget: target.toLowerCase(), rawReason: reason.toLowerCase() };
+        if (expected !== String(proof).toLowerCase()) return null;
+        return { hop: BigInt(hop), callTarget: String(target).toLowerCase(), flowHash: normalizedFlowHash, rawReason: String(reason).toLowerCase() };
       } catch { return null; }
     };
-    let result = decode(bytes);
+    const wrapped = plan.root !== flow;
+    let flowBytes = bytes;
+    if (wrapped) {
+      if (plan.root.children[0] !== flow || rootScript.length <= 92 || rootScript[0] !== 14 ||
+          rootScript[36] !== 1 || rootScript[37] !== 9 || rootScript[38] !== 0 || rootScript[71] !== 1) return null;
+      const outerFlowHash = hexlify(rootScript.slice(39, 71)).toLowerCase();
+      const outerTarget = hexlify(rootScript.slice(72, 92)).toLowerCase();
+      if (outerFlowHash === ZeroHash || outerTarget !== plan.root.target.toLowerCase()) return null;
+      const outer = decodeEnvelope(bytes);
+      if (!outer || outer.hop !== 0n || outer.callTarget !== outerTarget || outer.flowHash !== outerFlowHash) return null;
+      flowBytes = outer.rawReason;
+    }
+    const script = wrapped ? compilePlan(flow, input.executor) : rootScript;
+    const settlement = typeof flow.params.settlementProgram === "string";
+    const zero = ZeroAddress.toLowerCase();
+    const nativeFlow = !settlement && legs.some(leg =>
+      leg.tokenIn.toLowerCase() === zero || leg.tokenOut.toLowerCase() === zero);
+    const usesSettlementHash = settlement || nativeFlow;
+    if (script[0] !== (usesSettlementHash ? 14 : 12)) return null;
+    const expectedFlow = usesSettlementHash
+      ? runtimeSettlementFlowHash(flow.amount, flow.params.minimumReturn, legs)
+      : keccak256(script.slice(4));
+    const decode = (raw: string) => {
+      const env = decodeEnvelope(raw);
+      if (!env || env.hop >= BigInt(edges.length) || env.flowHash !== expectedFlow) return null;
+      return { hopIndex: Number(env.hop), callTarget: env.callTarget, rawReason: env.rawReason };
+    };
+    let result = decode(flowBytes);
     if (!result) return null;
     if (settlement) {
       // Only independently authenticated nested envelopes may move attribution
@@ -88,6 +114,12 @@ export function directRevertedRuntimeHop(plan: ResolvedPlan, edges: readonly Tok
       // alone cannot prove whether that venue or an upstream payment failed.
       // Preserve the original response; reject the route, not a guessed pool.
       if (result.hopIndex === edges.length - 1) return null;
+    } else if (wrapped && script[0] === 12 && result.rawReason === RUNTIME_MINIMUM_OUTPUT_ERROR && result.hopIndex > 0) {
+      // On funded 0x0c flows, hop > 0 "runtime minimum output" either reflects
+      // whole-cycle unprofitability on the closing hop (output < P + minProfit)
+      // or upstream 1-unit dust starvation. Reject the route without blaming a
+      // healthy downstream/closing pool; genuine call reverts still attribute.
+      return null;
     }
     return result;
   } catch { return null; }

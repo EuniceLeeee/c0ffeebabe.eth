@@ -129,6 +129,46 @@ console.log("[blockscan-production-boundary] optional timing preserves selection
   assert.deepEqual(detectProductionBlockScanOpportunities({
     runtime, swapTouched: null, cfg, poolRevertExcludedEdge: () => false,
   }).opportunities, production.opportunities, "empty pool policy preserves production selection");
+  const dustPool = "0x00000000000000000000000000000000000000b9";
+  const dustEdge: TokenEdge = {
+    adapterId: "univ2-swap", target: dustPool, tokenIn: token, tokenOut: ADDR.WETH.toLowerCase(),
+    slotKind: "swap", ...deriveEdgeTaxonomy("swap"),
+  };
+  const dustEdges = [...edges, dustEdge];
+  const dustMids = new Map(buildMids());
+  dustMids.set(blockScanEdgeKey(dustEdge), { kind: "v2", pool: dustPool, edges: [dustEdge], mid: 10, feeBps: 0, depthProxy: 0 });
+  const dustRuntimeBase = buildRuntime(dustEdges, dustMids);
+  const dustEdgeKey = blockScanEdgeKey(dustRuntimeBase.graph.edges.at(-1)!);
+  const dustRows = new Map(dustRuntimeBase.pricing.effectiveMids!.rows);
+  dustRows.set(dustEdgeKey, {
+    edgeId: dustEdgeKey, instanceKey: edgeInstanceKey(dustRuntimeBase.graph.edges.at(-1)!),
+    tokenIn: token, tokenOut: ADDR.WETH.toLowerCase(), amountIn: 1n, amountOut: 2n,
+    effectiveMid: 2, status: "quoted",
+  });
+  const dustStateKeys = [pool1.toLowerCase(), pool2.toLowerCase(), dustPool.toLowerCase()].sort();
+  const dustReadKeys = dustStateKeys.map(k => `${k}\u001fstate`);
+  const dustEdgeKeys = [...dustRuntimeBase.pricing.mids.keys()].sort();
+  const dustRuntime: AdapterRuntimeSnapshot = {
+    ...dustRuntimeBase,
+    pricing: {
+      ...dustRuntimeBase.pricing,
+      effectiveMids: { ...dustRuntimeBase.pricing.effectiveMids!, rows: dustRows },
+      coverage: coverageFor(dustStateKeys, dustStateKeys, [], dustReadKeys, dustReadKeys, [], dustEdgeKeys, dustEdgeKeys, []),
+      coverageByReadKey: new Map(dustReadKeys.map(k => [k, { status: "resolved" as const }])),
+      freshnessByReadKey: new Map(dustReadKeys.map(k => [k, dustRuntimeBase.pricing.freshnessByReadKey.values().next().value!])),
+    },
+  };
+  const dustUnfiltered = detectProductionBlockScanOpportunities({ runtime: dustRuntime, swapTouched: null, cfg });
+  assert(dustUnfiltered.opportunities.some(o => o.seedEdges.some(e => e.target.toLowerCase() === dustPool)),
+    "without dust exclusion, 1-wei depleted mirage edge enters candidate set");
+  const dustFiltered = detectProductionBlockScanOpportunities({
+    runtime: dustRuntime, swapTouched: null, cfg, excludeDepletedDustQuotes: true,
+  });
+  assert(dustFiltered.opportunities.length > 0 &&
+    dustFiltered.opportunities.every(o => o.seedEdges.every(e => e.target.toLowerCase() !== dustPool)),
+    "excludeDepletedDustQuotes drops < 0.1% P dust edges while retaining liquid routes");
+  assert.equal(dustRuntime.pricing.effectiveMids!.rows.get(dustEdgeKey)?.amountOut, 2n,
+    "dust exclusion must not mutate published effectiveMids");
 }
 console.log("[blockscan-production-boundary] pool filter preserves full effective publication: PASS");
 
@@ -803,7 +843,7 @@ function buildRuntime(
       source: { number: graph.sourceBlock, hash: graph.sourceBlockHash, generation: graph.generation },
       reference: "default", referenceWethInput: unit, complete: true, wallMs: 0,
       rows: new Map(graph.edges.map((edgeValue, i) => {
-        const key = blockScanEdgeKey(edgeValue), amountOut = [unit, unit, 11n * unit / 10n, 9n * unit / 10n][i]!;
+        const key = blockScanEdgeKey(edgeValue), amountOut = [unit, unit, 11n * unit / 10n, 9n * unit / 10n][i] ?? 2n;
         return [key, { edgeId: key, instanceKey: edgeInstanceKey(edgeValue),
           tokenIn: edgeValue.tokenIn, tokenOut: edgeValue.tokenOut, amountIn: unit, amountOut,
           effectiveMid: Number(amountOut) / Number(unit), status: "quoted" as const }];

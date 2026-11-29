@@ -3538,6 +3538,7 @@ export class BlockScanRuntimeLoop {
           rankedRouteEligible,
           edgeEligible,
           poolRevertExcludedEdge: this.deps.isPoolSimRejected,
+          excludeDepletedDustQuotes: !this.deps.blind.enabled && this.deps.isPoolSimRejected !== undefined,
           captureCoarseEnumeration: routeTelemetryPass !== null,
         });
         coarse = productionCoarse;
