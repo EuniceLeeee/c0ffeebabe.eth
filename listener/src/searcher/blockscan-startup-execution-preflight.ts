@@ -170,7 +170,7 @@ export function createBlockScanStartupExecutionPreflight(input: {
       const targetIndex = selected.length - 1;
       const session = work.sessionFor(edge);
       const variantIds = session.executionVariantIds?.(edge) ?? [undefined];
-      let usedVariant:string|undefined, uncompiled = false, uncertainRevert = false, ambiguousVariants = false;
+      let usedVariant:string|undefined, uncompiled = false, uncertainRevert = false;
       let result:Awaited<ReturnType<StartupNodeSimulation>>|undefined;
       const successes: Array<{ programKey: string; variantId: string | undefined; result: Awaited<ReturnType<StartupNodeSimulation>>; amountOut: bigint }> = [];
       let prefixOrFundingFailure = false;
@@ -199,20 +199,17 @@ export function createBlockScanStartupExecutionPreflight(input: {
       }
       if (!prefixOrFundingFailure && variantIds.length > 1 && successes.length > 0) {
         const adjudication = adjudicateProgramTrials(successes, { edgeKey: edgeId });
-        if (adjudication.kind === "unique" || adjudication.kind === "highest-output") {
+        if (adjudication.kind !== "none") {
           result = adjudication.winner.result;
           usedVariant = adjudication.winner.variantId;
-        } else if (adjudication.kind === "ambiguous") {
-          usedVariant = undefined;
-          ambiguousVariants = true;
         }
       }
       uncompiled ||= session.hasUnresolvedVariants?.(edge)===true;
       if(!result) return undefined;
-      const stage = result.kind === "success" && !ambiguousVariants ? "none" : result.failure === undefined ? "unattributed"
+      const stage = result.kind === "success" ? "none" : result.failure === undefined ? "unattributed"
         : result.failure.hop < 0 ? "funding" : result.failure.hop === targetIndex ? "target" : "prefix";
       let priced: StartupEffectiveQuote | undefined, rows: readonly EffectiveMidRow[] | undefined;
-      if (result.kind === "success" && !ambiguousVariants) {
+      if (result.kind === "success") {
         assert(result.receipts.length === selected.length + 1 && result.receipts[0]!.hop === -1 &&
           result.receipts[0]!.amountIn === rootAmount && result.receipts[0]!.amountOut === rootAmount &&
           result.receipts[0]!.amountSpent === rootAmount, "startup execution price funding receipt mismatch");

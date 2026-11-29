@@ -26,10 +26,10 @@ export type ProgramTrialAdjudication<T extends ProgramTrialSuccess> =
   | { readonly kind: "none" }
   | { readonly kind: "unique"; readonly winner: T }
   | { readonly kind: "highest-output"; readonly winner: T }
-  | { readonly kind: "ambiguous"; readonly topAmountOut: bigint; readonly tiedProgramKeys: readonly string[] };
+  | { readonly kind: "tied-first"; readonly winner: T; readonly topAmountOut: bigint; readonly tiedProgramKeys: readonly string[] };
 
-/** Pick the single valid winning leg, or the leg with strictly highest amountOut.
- * Equal top outputs refuse to guess and return `ambiguous`. */
+/** Pick the single valid winning leg, or the leg with highest amountOut.
+ * Equal top outputs log `[searcher/selector-program-ambiguous]` and keep the first in order. */
 export function adjudicateProgramTrials<T extends ProgramTrialSuccess>(
   candidates: readonly T[],
   context?: { readonly selector?: string; readonly edgeKey?: string },
@@ -47,9 +47,10 @@ export function adjudicateProgramTrials<T extends ProgramTrialSuccess>(
     selector: context?.selector ?? null,
     edgeKey: context?.edgeKey ?? null,
     topAmountOut: best.amountOut.toString(),
+    selectedProgramKey: best.programKey,
     tiedProgramKeys,
   }));
-  return { kind: "ambiguous", topAmountOut: best.amountOut, tiedProgramKeys };
+  return { kind: "tied-first", winner: best, topAmountOut: best.amountOut, tiedProgramKeys };
 }
 
 function selectorNativeRootDir(): string {
@@ -205,8 +206,12 @@ export async function resolveSelectorProgramByTrial<TLeg extends { readonly prog
 }): Promise<
   | { readonly status: "fast-single"; readonly leg: TLeg }
   | { readonly status: "cache-hit"; readonly leg: TLeg }
-  | { readonly status: "bound"; readonly leg: TLeg; readonly adjudication: "unique" | "highest-output" }
-  | { readonly status: "ambiguous"; readonly topAmountOut: bigint; readonly tiedProgramKeys: readonly string[] }
+  | {
+      readonly status: "bound";
+      readonly leg: TLeg;
+      readonly adjudication: "unique" | "highest-output" | "tied-first";
+      readonly tiedProgramKeys?: readonly string[];
+    }
   | { readonly status: "reverted"; readonly issues: readonly string[] }
 > {
   const store = input.store ?? defaultProgramBindingStore;
@@ -249,18 +254,12 @@ export async function resolveSelectorProgramByTrial<TLeg extends { readonly prog
   if (adjudication.kind === "none") {
     return { status: "reverted", issues };
   }
-  if (adjudication.kind === "ambiguous") {
-    return {
-      status: "ambiguous",
-      topAmountOut: adjudication.topAmountOut,
-      tiedProgramKeys: adjudication.tiedProgramKeys,
-    };
-  }
 
   store.bind(input.edgeKey, adjudication.winner.programKey);
   return {
     status: "bound",
     leg: adjudication.winner.leg,
     adjudication: adjudication.kind,
+    ...(adjudication.kind === "tied-first" ? { tiedProgramKeys: adjudication.tiedProgramKeys } : {}),
   };
 }

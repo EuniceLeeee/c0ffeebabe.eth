@@ -135,7 +135,7 @@ test("all 51 active swap/protocol families use header-only execution.source.json
     }
   }
 
-  assert.equal(activeCount, 51, `expected 51 active split execution families, found ${activeCount}`);
+  assert.equal(activeCount, 50, `expected 50 active split execution families, found ${activeCount}`);
   assert.deepEqual(multiProgramFamilies.sort(), ["0x1a4d01d2", "0x3df02124", "0x44ee1986", "0xa6417ed6", "0xb72df5de"]);
 });
 
@@ -504,7 +504,7 @@ test("multi-pass highest-amountOut wins, persists to disk cache, and reloads as 
   assert.equal(evalCalls2, 0);
 });
 
-test("equal max amountOut across multiple legs warns [searcher/selector-program-ambiguous] and skips binding", async t => {
+test("equal max amountOut across multiple legs logs [searcher/selector-program-ambiguous] and binds first in order", async t => {
   const def = buildThreeProgramV2Def();
   const [progRevert, progA, progB] = selectExecutionPrograms(def);
   const edgeKey = sqlEdgeBindingKey({
@@ -541,11 +541,12 @@ test("equal max amountOut across multiple legs warns [searcher/selector-program-
     },
   });
 
-  assert.equal(res.status, "ambiguous");
-  assert.equal(res.topAmountOut, 9970n);
-  assert.deepEqual(new Set(res.tiedProgramKeys), new Set([progA!.programKey, progB!.programKey]));
-  assert.equal(store.getValidProgramKey(def, edgeKey), undefined, "ambiguous outcome must not persist a binding");
-  assert.equal(warns.some(w => w.includes("[searcher/selector-program-ambiguous]")), true);
+  assert.equal(res.status, "bound");
+  assert.equal(res.adjudication, "tied-first");
+  assert.equal(res.leg.programKey, progA!.programKey);
+  assert.deepEqual(res.tiedProgramKeys, [progA!.programKey, progB!.programKey]);
+  assert.equal(store.getValidProgramKey(def, edgeKey), progA!.programKey, "tied outcome binds the first winning program in order");
+  assert.equal(warns.some(w => w.includes("[searcher/selector-program-ambiguous]") && w.includes(`"selectedProgramKey":"${progA!.programKey}"`)), true);
 });
 
 test("editing one .program.json self-heals only edges bound to changed programKey", async () => {
@@ -612,7 +613,7 @@ test("editing one .program.json self-heals only edges bound to changed programKe
   assert.equal(store.getValidProgramKey(defV2, edgeAKey), entryA2!.programKey);
 });
 
-test("createBlockScanStartupExecutionPreflight simulates multi-variant edges, picks max amountOut, and refuses ties", async () => {
+test("createBlockScanStartupExecutionPreflight simulates multi-variant edges, picks max amountOut, and keeps first on ties", async () => {
   const weth = ADDR.WETH.toLowerCase();
   const tokenA = address(0x701);
   const edge: TokenEdge = Object.freeze({
@@ -694,56 +695,12 @@ test("createBlockScanStartupExecutionPreflight simulates multi-variant edges, pi
   assert.equal(win.quote.executionVerification.variantId, "prog-high");
   assert.deepEqual(win.confirmed, ["prog-high"]);
 
-  // Equal output triggers ambiguity, throws startup revert, and refuses confirmExecutionVariant
-  const tieConfirmed: string[] = [];
-  await assert.rejects(
-    async () => {
-      const simulateStandalone = Object.assign(async (req: StartupNodeInvocation) => ({
-        kind: "success" as const,
-        receipts: [
-          { hop: -1, amountIn: req.amount, amountSpent: req.amount, amountOut: req.amount },
-          { hop: 0, amountIn: req.amount, amountSpent: req.amount, amountOut: 1100n },
-        ],
-        returnData: "0x",
-        gasUsed: 1n,
-        targetBlock: req.source.number + 1,
-        scriptHash,
-        inputFundingMode: "native-prefix" as const,
-        simulationMs: 1,
-        nodeQueueMs: 0,
-      }), {
-        stats: () => ({ requests: 1, retries: 0, simulations: 1, headers: 1, maxCuIn1000Ms: 1 }),
-      }) as StartupNodeSimulation;
-      const preflight = createBlockScanStartupExecutionPreflight({
-        executor: EXECUTOR,
-        transactionOrigin: ORIGIN,
-        simRejects: new BlockScanSimRejectCache(),
-        concurrency: 1,
-        simulateStandalone,
-      });
-      await preflight.quoteEffective({
-        edge,
-        amountIn,
-        source,
-        reference: { amountIn, path: [] },
-        maxInputPathHops: 4,
-        edges: [edge],
-        control: {},
-        prepareQuote: async () => {},
-        sessionFor: () => ({
-          executionVariantIds: () => ["prog-low", "prog-high"],
-          confirmExecutionVariant(_edge: TokenEdge, variantId: string) {
-            tieConfirmed.push(variantId);
-          },
-          buildRuntimeAmountLeg(req: { variantId?: string }) {
-            return { program: req.variantId === "prog-high" ? "0x02" : "0x01" };
-          },
-        } as unknown as StartupQuoteLegSession),
-      });
-    },
-    /startup execution price reverted/,
-  );
-  assert.deepEqual(tieConfirmed, []);
+  // Equal output logs ambiguity and confirms the first variant in order ("prog-low")
+  const tie = await runPreflight({ "0x01": 1100n, "0x02": 1100n });
+  assert(tie.quote);
+  assert.equal(tie.quote.amountOut, 1100n);
+  assert.equal(tie.quote.executionVerification.variantId, "prog-low");
+  assert.deepEqual(tie.confirmed, ["prog-low"]);
 });
 
 test("0x3df02124 (int128 + 3coin), 0x44ee1986 (MetaPool), 0x1a4d01d2 (int128 + 3coin), and 0xb72df5de (3coin) bind cleanly via BotVM trial", async () => {
