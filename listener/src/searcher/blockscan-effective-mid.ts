@@ -163,6 +163,13 @@ export function effectiveHistoricalRankingHint(snapshot:EffectiveMidSnapshot,edg
   const entry=rankingState.get(snapshot)?.byId.get(blockScanEdgeKey(edge));
   return entry?.edge===edge ? entry.hint : undefined;
 }
+export function effectiveHistoricalRankingById(
+  snapshot: EffectiveMidSnapshot,
+  edges: readonly TokenEdge[],
+): ReadonlyMap<string, { readonly hint: EffectiveHistoricalRankingHint; readonly edge: TokenEdge }> | undefined {
+  const state = rankingState.get(snapshot);
+  return state?.edges === edges ? state.byId : undefined;
+}
 
 // Native changes belong to the effective producer, not to a second table scan.
 // Weak previous ownership avoids retaining every historical publication.

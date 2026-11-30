@@ -40,19 +40,35 @@ export function createStartupNodeSimulation(input: {
   if (!Number.isSafeInteger(rate) || rate < 1 || rate > 200) throw new Error("invalid startup node request rate");
   const simulator = new EthSimulateV1Simulator(input.rpcUrl, input.executor, input.transactionOrigin,
     input.executorRuntimeCode, input.rawExecutionEntry);
-  let admission = Promise.resolve(), dispatchedAt = -Infinity;
+  let admission = Promise.resolve();
   let headerKey = "", header: Promise<Awaited<ReturnType<typeof readBlockScanObservedHeader>>> | undefined;
   const stats = { requests: 0, retries: 0, simulations: 0, headers: 0, maxCuIn1000Ms: 0 };
   const window: { time: number; cu: number }[] = [];
+  const maxCuInWindow = rate * 40;
+  let windowCu = 0;
+  const pruneWindow = (now: number) => {
+    while (window[0] && window[0].time <= now - 1000) {
+      windowCu -= window.shift()!.cu;
+    }
+  };
   const pace = (signal: AbortSignal, method: "header" | "simulate") => {
+    const itemCu = method === "header" ? 20 : 40;
     const next = admission.then(async () => {
-      signal.throwIfAborted();
-      while (performance.now() < dispatchedAt + 1000 / rate) await pause(dispatchedAt + 1000 / rate - performance.now(), signal);
-      signal.throwIfAborted(); input.beforeRpc?.(method === "header" ? "eth_getBlockByNumber" : "eth_simulateV1"); dispatchedAt = performance.now();
-      stats.requests++; if (method === "header") stats.headers++; else stats.simulations++;
-      while (window[0] && window[0].time <= dispatchedAt - 1000) window.shift();
-      window.push({ time: dispatchedAt, cu: method === "header" ? 20 : 40 });
-      stats.maxCuIn1000Ms = Math.max(stats.maxCuIn1000Ms, window.reduce((sum, r) => sum + r.cu, 0));
+      for (;;) {
+        signal.throwIfAborted();
+        const now = performance.now();
+        pruneWindow(now);
+        if (window.length < rate && windowCu + itemCu <= maxCuInWindow) {
+          input.beforeRpc?.(method === "header" ? "eth_getBlockByNumber" : "eth_simulateV1");
+          stats.requests++; if (method === "header") stats.headers++; else stats.simulations++;
+          window.push({ time: now, cu: itemCu });
+          windowCu += itemCu;
+          if (windowCu > stats.maxCuIn1000Ms) stats.maxCuIn1000Ms = windowCu;
+          return;
+        }
+        const oldest = window[0]!;
+        await pause(Math.max(1, oldest.time + 1000 - now + 0.5), signal);
+      }
     });
     admission = next.catch(() => {}); return next;
   };

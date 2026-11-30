@@ -697,12 +697,24 @@ export class LivePricingContinuationWriter {
       input.amounts.startContinuationTracking();
     }
   }
-  capture(): void {
+  private hotPassActive = false;
+  private deferredPricing: BlockScanStateSnapshot | null = null;
+  setHotPassActive(active: boolean): void {
+    this.hotPassActive = active;
+  }
+  capture(options?: { readonly fromHotRecordPricing?: boolean }): void {
     if (this.failure) return;
     try {
       const start = performance.now();
       const { raw, pricing } = this.input.coordinator.continuationPricing();
       if (!raw || !pricing?.effectiveMids?.complete) return;
+      if (options?.fromHotRecordPricing && this.hotPassActive && this.previous !== null) {
+        if (this.deferredPricing === null || this.deferredPricing === pricing) {
+          this.deferredPricing = pricing;
+          return;
+        }
+      }
+      this.deferredPricing = null;
       assert(this.raw === null || this.raw === raw, "continuation raw basis changed; journal stopped");
       // Keep at most a few small edits in flight. A slow/broken disk cannot
       // retain an unbounded chain of full pricing publications in memory.
@@ -748,7 +760,14 @@ export class LivePricingContinuationWriter {
     this.input.onEvent({ phase: "save-failed", previousCompleteCommitRetained: true,
       reason: String(error).replace(/https?:\/\/[^\s"'`]+/g, "[REDACTED_RPC]") });
   }
-  async flush(): Promise<void> { await this.pending; if (this.failure) throw this.failure; }
+  async flush(): Promise<void> {
+    if (this.deferredPricing !== null) {
+      this.hotPassActive = false;
+      this.capture();
+    }
+    await this.pending;
+    if (this.failure) throw this.failure;
+  }
 }
 
 /** A sealed pointer is compared before and after both reads of the immutable source journal. */

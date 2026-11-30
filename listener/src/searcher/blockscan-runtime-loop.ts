@@ -701,6 +701,8 @@ export interface BlockScanRuntimeLoopDependencies {
   /** Lifecycle observation after pass work drains, including gas/revert writes.
    * Persistence uses the same hook in live and historical measurements. */
   readonly onPassSettled?: () => void;
+  /** Marks whether a formal trading pass is actively executing so background persistence can wait for pass settlement. */
+  readonly onHotPassActiveChange?: (active: boolean) => void;
   /** Cross-live data restore only. Prices catch up through this same runHead;
    * startup execution observations are renewed once, after reaching the head. */
   readonly liveContinuation?: {
@@ -828,6 +830,8 @@ export interface BlockScanRuntimeLoopDependencies {
   readonly solverGssMaxTries: number;
   /** Optional finalist count per route for deferred final verification (1 for eth_simulateV1 sim-amount). */
   readonly solverFinalSimTopN?: number;
+  /** Optional single-wave [P, 10P, 100P, 1000P] coarse grid in sim-amount-selector. */
+  readonly solverParallelCoarseGrid?: boolean;
   /** Optional run profit mode & haircut for fast-path dominated sub-gas rejection. */
   readonly profitMode?: ProfitMode;
   readonly profitHaircutBps?: number;
@@ -971,11 +975,13 @@ export class BlockScanRuntimeLoop {
     readonly maxQuotedBlock: number;
     readonly maxQuotedHash: string;
     readonly peakGrossWeth: bigint;
+    readonly measuredGasUsed: bigint;
   }>();
   private rememberUntouchedSubGasRoute(
     routeId: string,
     anchor: { readonly number: number; readonly hash: string } | null,
     peakGrossWeth: bigint,
+    measuredGasUsed = 120_000n,
   ): void {
     if (!anchor) return;
     this.untouchedSubGasRoutes.delete(routeId);
@@ -987,6 +993,7 @@ export class BlockScanRuntimeLoop {
       maxQuotedBlock: anchor.number,
       maxQuotedHash: anchor.hash,
       peakGrossWeth,
+      measuredGasUsed: measuredGasUsed > 120_000n ? measuredGasUsed : 120_000n,
     });
   }
   private generation = 0;
@@ -2872,6 +2879,8 @@ export class BlockScanRuntimeLoop {
     ): Promise<BlockScanSourceHeader> =>
       this.observeControlledHeader(canonicalBlock, passDeadlineAtMs, passSignal, stage, blockNumber);
     stateLatencySample = this.stateLatencyDiagnostics?.begin(blockNumber, passStartedAtMs);
+    const hotTradingPersistenceDefer = !startupWarmAttempt && !this.priceCatchupPending && !reorgRecoveryAttempt;
+    if (hotTradingPersistenceDefer) this.deps.onHotPassActiveChange?.(true);
     beginStage("state", {
       atMs: passStartedAtMs,
       atPerf: passStarted,
@@ -3994,6 +4003,7 @@ export class BlockScanRuntimeLoop {
         }
         const freshlyTouched: BlockScanOpportunity[] = [];
         const untouchedCarry: BlockScanOpportunity[] = [];
+        let bestUntouchedSubGas: { opp: BlockScanOpportunity; gross: bigint } | null = null;
         for (const opp of rawCandidateOpportunities) {
           const anchor = routeLatestQuoteAnchor(effectiveMidsForFilter, opp.seedEdges);
           if (anchor === null || anchor.number >= exactSource.number) {
@@ -4006,12 +4016,25 @@ export class BlockScanRuntimeLoop {
             cached !== undefined &&
             cached.maxQuotedBlock === anchor.number &&
             cached.maxQuotedHash === anchor.hash &&
-            cached.peakGrossWeth < minSubGasFloorWei
+            minNextBaseFee !== null &&
+            cached.peakGrossWeth <= cached.measuredGasUsed * minNextBaseFee
           ) {
-            untouchedSubGasSkipped++;
+            if (cached.peakGrossWeth > 0n && this.deps.profitMode !== "positive-ev") {
+              if (bestUntouchedSubGas === null || cached.peakGrossWeth > bestUntouchedSubGas.gross) {
+                if (bestUntouchedSubGas !== null) untouchedSubGasSkipped++;
+                bestUntouchedSubGas = { opp, gross: cached.peakGrossWeth };
+              } else {
+                untouchedSubGasSkipped++;
+              }
+            } else {
+              untouchedSubGasSkipped++;
+            }
             continue;
           }
           untouchedCarry.push(opp);
+        }
+        if (bestUntouchedSubGas !== null) {
+          untouchedCarry.push(bestUntouchedSubGas.opp);
         }
         return [...freshlyTouched, ...untouchedCarry];
       })();
@@ -4416,6 +4439,8 @@ export class BlockScanRuntimeLoop {
       // cannot change the value used by an in-flight final simulation/EV.
       const profitTokenValuation = createScannedProfitTokenValuation(amountPricingSnapshot, exactSource);
       let solvePipelineSignal = passSignal;
+      let preferredSubmissionSeen = false;
+      let bestBlockGrossWeth = 0n;
       const finalSimulationPlanCommitments = new WeakMap<ResolvedPlan, string>();
       const finalSimulationPlanIdentity = createBotVmFinalSimulationPlanIdentity({
         executor: this.deps.executorAddress,
@@ -4606,17 +4631,27 @@ export class BlockScanRuntimeLoop {
               deadlineAtMs: passDeadlineAtMs,
               deferPhase2Sim: true,
               finalSimTopN: this.deps.solverFinalSimTopN ?? 3,
+              ...(this.deps.solverParallelCoarseGrid ? { parallelCoarseGrid: true } : {}),
               gridHalfWidth: this.deps.solverGridHalfWidth,
               blockScanAmountGrid: this.deps.solverAmountGrid,
               gssMaxTries: this.deps.solverGssMaxTries,
-              ...(minSubGasFloorWei > 0n ? {
+              ...(minNextBaseFee !== null && minNextBaseFee > 0n ? {
                 shouldRefineSimWinner: (winnerPlan: ResolvedPlan) => {
                   const wethGross = blockScanGrossProfitWeth(
                     winnerPlan.profitToken,
                     winnerPlan.netProfit,
                     profitReferences,
                   );
-                  return wethGross === null || wethGross >= minSubGasFloorWei;
+                  if (wethGross === null) return true;
+                  if (wethGross > bestBlockGrossWeth) bestBlockGrossWeth = wethGross;
+                  const reusedSim = selectedBlockScanAmountSimulation(winnerPlan);
+                  const gasUnits = reusedSim?.success && reusedSim.gasUsed > 120_000n
+                    ? reusedSim.gasUsed
+                    : 220_000n;
+                  const estGasWei = gasUnits * minNextBaseFee;
+                  if (wethGross * 20n >= estGasWei * 11n) return true;
+                  if (this.deps.profitMode === "positive-ev" || preferredSubmissionSeen) return false;
+                  return wethGross * 2n >= bestBlockGrossWeth;
                 },
               } : {}),
               quoteProfitFloorBps: 0n,
@@ -4690,13 +4725,21 @@ export class BlockScanRuntimeLoop {
             }
           }
           if (!this.deps.blind.enabled && !useNMinusOneFallback && !replayPricing && effectiveMidsForFilter?.complete &&
-              minSubGasFloorWei > 0n && !signal.aborted && Date.now() < passDeadlineAtMs) {
+              minNextBaseFee !== null && minNextBaseFee > 0n && !signal.aborted && Date.now() < passDeadlineAtMs) {
             const anchor = routeLatestQuoteAnchor(effectiveMidsForFilter, item.opp.seedEdges);
-            const peakGross = completed.reduce<bigint | null>((best, q) =>
-              q.quoteGrossProfitWeth === null ? null : (best === null || q.quoteGrossProfitWeth > best ? q.quoteGrossProfitWeth : best),
-              completed.length === 0 ? 0n : -1n);
-            if (peakGross !== null && peakGross >= 0n && peakGross < minSubGasFloorWei) {
-              this.rememberUntouchedSubGasRoute(this.deps.formatRouteKey(item.opp), anchor, peakGross);
+            let peakGross: bigint | null = completed.length === 0 ? 0n : -1n;
+            let peakGasUsed = 120_000n;
+            for (const q of completed) {
+              if (q.quoteGrossProfitWeth === null) { peakGross = null; break; }
+              if (q.quoteGrossProfitWeth > bestBlockGrossWeth) bestBlockGrossWeth = q.quoteGrossProfitWeth;
+              if (peakGross === null || q.quoteGrossProfitWeth > peakGross) {
+                peakGross = q.quoteGrossProfitWeth;
+                const reused = selectedBlockScanAmountSimulation(q.resolved);
+                peakGasUsed = reused?.success && reused.gasUsed > 120_000n ? reused.gasUsed : 220_000n;
+              }
+            }
+            if (peakGross !== null && peakGross >= 0n && peakGross <= peakGasUsed * minNextBaseFee) {
+              this.rememberUntouchedSubGasRoute(this.deps.formatRouteKey(item.opp), anchor, peakGross, peakGasUsed);
             }
           }
         } catch (error) {
@@ -4882,7 +4925,6 @@ export class BlockScanRuntimeLoop {
         deferredOwners.delete(entry);
         recordAtomicResult(quoted, atomic);
       };
-      let preferredSubmissionSeen = false;
       let bestDeferredWethExact: bigint | null = null;
       const consumePlan = async (
         _index: number,
@@ -5232,8 +5274,9 @@ export class BlockScanRuntimeLoop {
             (outcome === "ran" || outcome === "degraded" || outcome === "startup_warm")) {
           this.deps.rpcThrottleObservation?.observeRecovery(blockNumber);
         }
-        this.deps.onPassSettled?.();
         recordPass();
+        if (hotTradingPersistenceDefer) this.deps.onHotPassActiveChange?.(false);
+        this.deps.onPassSettled?.();
         if (passMode === "periodic" && !startupWarmAttempt && !this.priceCatchupPending && !reorgCatchupAttempt &&
             !diagnostic && !passSignal.aborted && stageBoundaries.state.status === "ran" &&
             (outcome === "ran" || outcome === "degraded")) this.recoveryWithoutFormalSuccess = false;

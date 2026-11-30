@@ -147,6 +147,8 @@ export function createIncrementalBlockScanEthViewBuilder() {
     signalPairsPerToken = DEFAULT_ETH_SIGNAL_PAIRS_PER_TOKEN,
     allowRepeatedPools = DEFAULT_ALLOW_REPEATED_POOLS,
     policyView?: BlockScanEthView,
+    precomputedChanges?: ReadonlyMap<string, RawTokenRate | undefined>,
+    precomputedVisited?: number,
   ): BlockScanEthView => {
     const touchedMode =
       (policyView && workStats.get(policyView)?.touchedMode) ??
@@ -165,24 +167,30 @@ export function createIncrementalBlockScanEthViewBuilder() {
       (old.work.edges === edges || sameTopology(old.work, edges))
         ? old.work
         : undefined;
-    let changes: Map<string, RawTokenRate | undefined> | undefined;
+    let changes: ReadonlyMap<string, RawTokenRate | undefined> | undefined;
     let visited = mids.size;
     if (previous) {
-      changes = new Map();
-      visited = 0;
-      for (const [id, quote] of mids) {
-        const prior = previous.mids.get(id);
-        if (prior === quote) continue;
-        visited++;
-        if (!prior || prior.quoteAmountIn !== quote.quoteAmountIn || prior.quoteAmountOut !== quote.quoteAmountOut) {
-          changes.set(id, quoteRate(quote));
-        }
-      }
-      for (const id of previous.mids.keys()) {
-        if (!mids.has(id)) {
+      if (precomputedChanges !== undefined) {
+        changes = precomputedChanges;
+        visited = precomputedVisited ?? precomputedChanges.size;
+      } else {
+        const diff = new Map<string, RawTokenRate | undefined>();
+        visited = 0;
+        for (const [id, quote] of mids) {
+          const prior = previous.mids.get(id);
+          if (prior === quote) continue;
           visited++;
-          changes.set(id, undefined);
+          if (!prior || prior.quoteAmountIn !== quote.quoteAmountIn || prior.quoteAmountOut !== quote.quoteAmountOut) {
+            diff.set(id, quoteRate(quote));
+          }
         }
+        for (const id of previous.mids.keys()) {
+          if (!mids.has(id)) {
+            visited++;
+            diff.set(id, undefined);
+          }
+        }
+        changes = diff;
       }
     }
     const built = buildEthView(
@@ -584,6 +592,13 @@ export function publishedEffectiveIncrementalStatistics(pricing: EffectiveEnumer
   const view = published.get(pricing)?.view;
   const stats = view && workStats.get(view);
   return stats ? { ...stats } : undefined;
+}
+
+/** Read already-validated enumeration mids for a published pricing snapshot if present. */
+export function publishedEffectiveEnumerationMids(
+  pricing: EffectiveEnumerationPricing,
+): ReadonlyMap<string, ResolvedBlockScanQuote> | undefined {
+  return published.get(pricing)?.mids;
 }
 
 export function ethViewStatistics(view: BlockScanEthView, thresholdBps: number) {

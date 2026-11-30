@@ -94,3 +94,13 @@ export function resolveBlockScanSolverFinalSimTopN(
     16,
   );
 }
+
+export function resolveBlockScanSolverParallelCoarse(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): boolean {
+  const raw = env.SEARCHER_BLOCKSCAN_SOLVER_PARALLEL_COARSE;
+  if (raw === undefined) return env.SEARCHER_BLOCKSCAN_FINAL_SIM_METHOD === "eth_simulateV1";
+  if (raw === "1" || raw === "true") return true;
+  if (raw === "0" || raw === "false") return false;
+  throw new Error("SEARCHER_BLOCKSCAN_SOLVER_PARALLEL_COARSE must be 0, 1, false or true");
+}

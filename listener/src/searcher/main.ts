@@ -59,7 +59,10 @@ import {
   initBlockScanEnumerationSolverTelemetry,
 } from "./blockscan-enumeration-solver-telemetry.js";
 import { blockScanRouteId, blockScanRouteLocator } from "./blockscan-route-identity.js";
-import { resolveBlockScanSolverFinalSimTopN } from "./blockscan-solver-search-config.js";
+import {
+  resolveBlockScanSolverFinalSimTopN,
+  resolveBlockScanSolverParallelCoarse,
+} from "./blockscan-solver-search-config.js";
 import { createSolverExecutionInputRecorder } from "./solver-execution-input-recorder.js";
 import { BlockScanSimRejectCache } from "./blockscan-sim-reject-cache.js";
 import { createBlockScanStartupExecutionPreflight, type StartupExecutionPreflight } from "./blockscan-startup-execution-preflight.js";
@@ -1207,11 +1210,11 @@ export function createBlockScanPriceRuntime(input: {
           })(),
           gasCostWei: blockScanAmountReference.estimateGasCost(source),
           enumerationSpreadBps: blockScanCfg.minSpreadBps, control: effectiveControl, concurrency: 1024,
-          onProgress: progress => {
+          onProgress: reuse?.previous !== undefined ? undefined : (progress => {
             try { writeEffectiveMidProgress(process.env.SEARCHER_EVENTS_PATH ?? "", progress); }
             catch { console.error("[searcher/effective-mid-progress] snapshot_write_failed"); }
             console.log(`[searcher/effective-mid-progress] ${JSON.stringify(progress)}`);
-          },
+          }),
           prepareQuote: sessions.prepareQuote,
           quote: async (request) => {
             if(attemptsComplete)try{
@@ -2057,7 +2060,7 @@ async function main(): Promise<void> {
           checkFirstPrices(publication.snapshot.effectiveMids,publication.snapshot.graph.edges);
           samplePricesPublished=true;
         }
-        continuationWriter?.capture();
+        continuationWriter?.capture({ fromHotRecordPricing: true });
       }
     },
     isPoolSimRejected: edge => blockScanSimRejects.hasPool(edge),
@@ -2547,6 +2550,7 @@ async function main(): Promise<void> {
   let radarBlockCounter = 0;
   const blockScanRuntimeLoop = new BlockScanRuntimeLoop({
     enabled: enableBlockScan,
+    onHotPassActiveChange: active => continuationWriter?.setHotPassActive(active),
     onPassSettled: () => continuationWriter?.capture(),
     readReorgActivity: async (number, header, range) => {
       if (header.number !== number || header.transactionHashes === undefined) throw new Error("reorg recovery lacks target activity anchor");
@@ -2721,6 +2725,7 @@ async function main(): Promise<void> {
     amountReference: blockScanAmountReference,
     solverGssMaxTries: blockScanSolverSearch.gssMaxTries,
     solverFinalSimTopN: resolveBlockScanSolverFinalSimTopN(process.env),
+    solverParallelCoarseGrid: resolveBlockScanSolverParallelCoarse(process.env),
     profitMode: config.blockScanProfitMode,
     profitHaircutBps: config.profitHaircutBps,
     solverQuoteConcurrency: blockScanSolverSearch.quoteConcurrency,

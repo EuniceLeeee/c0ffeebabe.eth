@@ -49,6 +49,7 @@ export function createSimAmountSelector(input: {
       const search = await searchSimAmounts({ p, maxInput: plan.maxFlashAmount,
         deadlineAtMs, signal: opts.signal, gssMaxTries: opts.gssMaxTries ?? 8,
         refineStrategy: "parallel-section",
+        ...(opts.parallelCoarseGrid ? { parallelCoarseGrid: true } : {}),
         ...(opts.shouldRefineSimWinner === undefined ? {} : {
           shouldRefine: ({ value }: { readonly value: ResolvedPlan }) => opts.shouldRefineSimWinner!(value),
         }),

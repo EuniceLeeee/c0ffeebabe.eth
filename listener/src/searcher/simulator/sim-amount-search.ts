@@ -67,6 +67,8 @@ export async function searchSimAmounts<T>(input: {
   /** Refinement mode: "gss" preserves 1-point serial narrowing; "parallel-section"
    * batches up to `concurrency` interior points per wave around the current peak. */
   refineStrategy?: "gss" | "parallel-section";
+  /** Launch [P, 10P, 100P, 1000P] in one parallel wave while still requiring P > 0 to admit candidates. */
+  parallelCoarseGrid?: boolean;
   /** Optional predicate on the coarse peak to skip interior refinement on sub-gas dust. */
   shouldRefine?: (winner: { readonly amount: bigint; readonly profit: bigint; readonly value: T }) => boolean;
   /** Bound independent full-transaction simulations, not nested quote calls. */
@@ -159,16 +161,21 @@ export async function searchSimAmounts<T>(input: {
   let status: "complete" | "p-nonpositive" | "deadline" = "complete";
   let bracket: { lo: bigint; hi: bigint } | null = null;
   try {
-    await batch([input.p], "coarse");
-    check();
     const upperGrid = [...new Set(
       [10n, 100n, 1000n]
         .map(x => input.p * x > cap ? cap : input.p * x)
         .filter(x => x > input.p),
     )];
-    if (seedPassed && upperGrid.length > 0) {
-      await batch(upperGrid, "coarse");
+    if (input.parallelCoarseGrid && upperGrid.length > 0) {
+      await batch([input.p, ...upperGrid], "coarse");
       check();
+    } else {
+      await batch([input.p], "coarse");
+      check();
+      if (seedPassed && upperGrid.length > 0) {
+        await batch(upperGrid, "coarse");
+        check();
+      }
     }
     const winner = best as SimAmountTrial<T> | null;
     const refineAllowed = winner !== null && tries > 0 &&

@@ -1,6 +1,15 @@
 import type { AdapterRuntimeSnapshot } from "../adapter-runtime-coordinator.js";
-import { createIncrementalBlockScanEthViewBuilder, effectiveEthPricing } from "../blockscan-eth-view.js";
-import { effectiveAmountReferences, effectiveEnumerationMids, effectiveHistoricalRankingHint, isPartialFillQuote, type EffectiveMidSnapshot } from "../blockscan-effective-mid.js";
+import type { RawTokenRate } from "../blockscan-amount-reference.js";
+import { createIncrementalBlockScanEthViewBuilder, effectiveEthPricing, publishedEffectiveEnumerationMids } from "../blockscan-eth-view.js";
+import {
+  effectiveAmountReferences,
+  effectiveEnumerationMids,
+  effectiveHistoricalRankingById,
+  effectiveHistoricalRankingHint,
+  isPartialFillQuote,
+  type EffectiveHistoricalRankingHint,
+  type EffectiveMidSnapshot,
+} from "../blockscan-effective-mid.js";
 import type { BlockScanStateSnapshot } from "../blockscan-state-coordinator.js";
 import type { TokenEdge } from "../planner/token-graph.js";
 import {
@@ -76,6 +85,7 @@ const scannerEdgeMetaCache = new WeakMap<readonly TokenEdge[], readonly {
   readonly edge: TokenEdge;
   readonly id: string;
   readonly tokenIn: string;
+  readonly tokenOut: string;
   readonly startupSim: boolean;
   readonly scannerConsumes: boolean;
 }[]>();
@@ -90,11 +100,259 @@ function getScannerEdgeMeta(edges: readonly TokenEdge[]) {
     edge,
     id: blockScanEdgeKey(edge),
     tokenIn: edge.tokenIn.toLowerCase(),
+    tokenOut: edge.tokenOut.toLowerCase(),
     startupSim: edge.executionVerification === "startup-simulation",
     scannerConsumes: scannerConsumesEdge(edge),
   }));
   if (frozen && edges.every(e => Object.isFrozen(e))) scannerEdgeMetaCache.set(edges, built);
   return built;
+}
+
+function getHintScreenQuote(hint: EffectiveHistoricalRankingHint, edge: TokenEdge): ResolvedBlockScanQuote {
+  if (Object.isFrozen(hint) && Object.isFrozen(edge)) {
+    let byEdge = screenQuoteCache.get(hint);
+    let quote = byEdge?.get(edge);
+    if (!quote) {
+      quote = Object.freeze({
+        kind: "external-swap",
+        pool: hint.instanceKey,
+        edges: Object.freeze([edge]),
+        mid: hint.effectiveMid,
+        feeBps: 0,
+        depthProxy: 0,
+        quoteAmountIn: hint.amountIn,
+        quoteAmountOut: hint.amountOut,
+      });
+      if (!byEdge) { byEdge = new WeakMap(); screenQuoteCache.set(hint, byEdge); }
+      byEdge.set(edge, quote);
+    }
+    return quote;
+  }
+  return Object.freeze({
+    kind: "external-swap",
+    pool: hint.instanceKey,
+    edges: Object.freeze([edge]),
+    mid: hint.effectiveMid,
+    feeBps: 0,
+    depthProxy: 0,
+    quoteAmountIn: hint.amountIn,
+    quoteAmountOut: hint.amountOut,
+  });
+}
+
+function makeRefStartResolver(
+  effective: EffectiveMidSnapshot,
+  current: ReadonlyMap<string, ResolvedBlockScanQuote>,
+): (tokenIn: string) => bigint | null {
+  const references = effectiveAmountReferences(effective);
+  const validRefTokens = new Map<string, bigint | null>();
+  return (tokenIn: string): bigint | null => {
+    const cached = validRefTokens.get(tokenIn);
+    if (cached !== undefined) return cached;
+    const ref = references?.get(tokenIn);
+    let out: bigint | null = null;
+    if (ref && ref.amountIn > 0n && (ref.path.length
+        ? ref.path.at(-1)!.tokenOut === tokenIn && ref.path.at(-1)!.amountOut === ref.amountIn &&
+          ref.path.every(row => {
+            const q = current.get(row.edgeId), live = effective.rows.get(row.edgeId);
+            return live && q && live.tokenIn === row.tokenIn && live.tokenOut === row.tokenOut &&
+              live.quotedAt?.number === effective.source.number && live.quotedAt.generation === effective.source.generation &&
+              live.quotedAt.hash.toLowerCase() === effective.source.hash.toLowerCase() &&
+              row.quotedAt?.number === effective.source.number && row.quotedAt.generation === effective.source.generation &&
+              row.quotedAt.hash.toLowerCase() === effective.source.hash.toLowerCase() &&
+              q.quoteAmountIn === row.amountIn && q.quoteAmountOut === row.amountOut;
+          })
+        : ref.amountIn === effective.referenceWethInput)) {
+      out = ref.amountIn;
+    }
+    validRefTokens.set(tokenIn, out);
+    return out;
+  };
+}
+
+let recentProductionScreen: {
+  edges: readonly TokenEdge[];
+  sourceBlock: number;
+  sourceBlockHash: string;
+  generation: number;
+  byId: Map<string, { hint: EffectiveHistoricalRankingHint; tokenIn: string }>;
+  currentQuotes: Map<string, ResolvedBlockScanQuote>;
+  mids: Map<string, ResolvedBlockScanQuote>;
+  hinted: Set<string>;
+  partialFilled: Set<string>;
+  startAmounts: Map<string, bigint>;
+  hintedByToken: Map<string, Set<string>>;
+  refStartByToken: Map<string, bigint | null>;
+} | undefined;
+
+function buildIncrementalProductionScreen(
+  effective: EffectiveMidSnapshot | undefined,
+  edges: readonly TokenEdge[],
+  current: ReadonlyMap<string, ResolvedBlockScanQuote>,
+): {
+  mids: Map<string, ResolvedBlockScanQuote>;
+  hinted: Set<string>;
+  partialFilled: Set<string>;
+  startAmounts: Map<string, bigint>;
+  changes?: Map<string, RawTokenRate | undefined>;
+  visited?: number;
+} | undefined {
+  if (!effective?.complete) return undefined;
+  const rankById = Object.isFrozen(edges) ? effectiveHistoricalRankingById(effective, edges) : undefined;
+  if (!rankById) return createBlockScanHistoricalScreen(effective, edges, current);
+  const resolveRefStart = makeRefStartResolver(effective, current);
+  const prev = recentProductionScreen;
+  const forward = prev !== undefined &&
+    prev.edges === edges &&
+    ((effective.source.number > prev.sourceBlock && effective.source.generation > prev.generation) ||
+      (effective.source.number === prev.sourceBlock && effective.source.generation >= prev.generation &&
+        effective.source.hash.toLowerCase() === prev.sourceBlockHash.toLowerCase()));
+
+  if (forward && prev) {
+    const mids = new Map(prev.mids);
+    const hinted = new Set(prev.hinted);
+    const partialFilled = new Set(prev.partialFilled);
+    const startAmounts = new Map(prev.startAmounts);
+    const byId = prev.byId;
+    const hintedByToken = prev.hintedByToken;
+    const refStartByToken = prev.refStartByToken;
+    const changes = new Map<string, RawTokenRate | undefined>();
+    let visited = 0;
+
+    const applyMid = (id: string, nextQuote: ResolvedBlockScanQuote | undefined) => {
+      const priorQuote = mids.get(id);
+      if (priorQuote === nextQuote) return;
+      visited++;
+      if (!nextQuote) {
+        mids.delete(id);
+        changes.set(id, undefined);
+      } else {
+        mids.set(id, nextQuote);
+        if (!priorQuote || priorQuote.quoteAmountIn !== nextQuote.quoteAmountIn || priorQuote.quoteAmountOut !== nextQuote.quoteAmountOut) {
+          changes.set(id, { num: nextQuote.quoteAmountOut, den: nextQuote.quoteAmountIn });
+        }
+      }
+    };
+
+    const removeHint = (id: string, tokenIn: string) => {
+      byId.delete(id);
+      hinted.delete(id);
+      partialFilled.delete(id);
+      startAmounts.delete(id);
+      hintedByToken.get(tokenIn)?.delete(id);
+    };
+
+    for (const id of prev.currentQuotes.keys()) {
+      if (!current.has(id) && !rankById.has(id)) {
+        applyMid(id, undefined);
+      }
+    }
+    for (const [id, quote] of current) {
+      const priorHint = byId.get(id);
+      if (priorHint !== undefined) removeHint(id, priorHint.tokenIn);
+      applyMid(id, quote);
+    }
+    for (const [id, priorHint] of [...byId.entries()]) {
+      if (!rankById.has(id)) {
+        removeHint(id, priorHint.tokenIn);
+        if (!current.has(id)) applyMid(id, undefined);
+      }
+    }
+    for (const [id, entry] of rankById) {
+      if (current.has(id)) continue;
+      if (entry.edge.executionVerification !== "startup-simulation") continue;
+      const prior = byId.get(id);
+      if (prior?.hint === entry.hint) continue;
+      const tokenIn = entry.hint.tokenIn.toLowerCase();
+      if (prior && prior.tokenIn !== tokenIn) {
+        hintedByToken.get(prior.tokenIn)?.delete(id);
+      }
+      byId.set(id, { hint: entry.hint, tokenIn });
+      hinted.add(id);
+      if (isPartialFillQuote(entry.hint.amountIn, entry.hint.amountSpent)) partialFilled.add(id);
+      else partialFilled.delete(id);
+      let tokSet = hintedByToken.get(tokenIn);
+      if (!tokSet) { tokSet = new Set(); hintedByToken.set(tokenIn, tokSet); }
+      tokSet.add(id);
+      const rs = resolveRefStart(tokenIn);
+      refStartByToken.set(tokenIn, rs);
+      if (rs !== null) startAmounts.set(id, rs);
+      else startAmounts.delete(id);
+      applyMid(id, getHintScreenQuote(entry.hint, entry.edge));
+    }
+    for (const [tokenIn, ids] of hintedByToken) {
+      if (ids.size === 0) {
+        hintedByToken.delete(tokenIn);
+        refStartByToken.delete(tokenIn);
+        continue;
+      }
+      const nextRef = resolveRefStart(tokenIn);
+      if (nextRef !== refStartByToken.get(tokenIn)) {
+        refStartByToken.set(tokenIn, nextRef);
+        if (nextRef !== null) {
+          for (const id of ids) startAmounts.set(id, nextRef);
+        } else {
+          for (const id of ids) startAmounts.delete(id);
+        }
+      }
+    }
+
+    recentProductionScreen = {
+      edges,
+      sourceBlock: effective.source.number,
+      sourceBlockHash: effective.source.hash,
+      generation: effective.source.generation,
+      byId,
+      currentQuotes: new Map(current),
+      mids,
+      hinted,
+      partialFilled,
+      startAmounts,
+      hintedByToken,
+      refStartByToken,
+    };
+    return hinted.size > 0 ? { mids, hinted, partialFilled, startAmounts, changes, visited } : undefined;
+  }
+
+  // Initial full build from rankById (only ~64.7k hinted entries rather than all 125.9k edges)
+  const byId = new Map<string, { hint: EffectiveHistoricalRankingHint; tokenIn: string }>();
+  const mids = new Map<string, ResolvedBlockScanQuote>(current);
+  const hinted = new Set<string>();
+  const partialFilled = new Set<string>();
+  const startAmounts = new Map<string, bigint>();
+  const hintedByToken = new Map<string, Set<string>>();
+  const refStartByToken = new Map<string, bigint | null>();
+
+  for (const [id, entry] of rankById) {
+    if (current.has(id) || entry.edge.executionVerification !== "startup-simulation") continue;
+    const tokenIn = entry.hint.tokenIn.toLowerCase();
+    byId.set(id, { hint: entry.hint, tokenIn });
+    hinted.add(id);
+    if (isPartialFillQuote(entry.hint.amountIn, entry.hint.amountSpent)) partialFilled.add(id);
+    let tokSet = hintedByToken.get(tokenIn);
+    if (!tokSet) { tokSet = new Set(); hintedByToken.set(tokenIn, tokSet); }
+    tokSet.add(id);
+    const rs = resolveRefStart(tokenIn);
+    refStartByToken.set(tokenIn, rs);
+    if (rs !== null) startAmounts.set(id, rs);
+    mids.set(id, getHintScreenQuote(entry.hint, entry.edge));
+  }
+
+  recentProductionScreen = {
+    edges,
+    sourceBlock: effective.source.number,
+    sourceBlockHash: effective.source.hash,
+    generation: effective.source.generation,
+    byId,
+    currentQuotes: new Map(current),
+    mids,
+    hinted,
+    partialFilled,
+    startAmounts,
+    hintedByToken,
+    refStartByToken,
+  };
+  return hinted.size > 0 ? { mids, hinted, partialFilled, startAmounts } : undefined;
 }
 
 /** Private to opportunity screening: never write into the shared current quote map. */
@@ -174,49 +432,48 @@ export function detectProductionBlockScanOpportunities(
   const validated = performance.now();
   const current = effectiveEthPricing(input.runtime.pricing, input.cfg.ethSignalPairsPerToken, input.cfg.allowRepeatedPools);
   const screen=input.allowHistoricalRankingHints
-    ?createBlockScanHistoricalScreen(input.runtime.pricing.effectiveMids,input.runtime.graph.edges,current.mids):undefined;
+    ?buildIncrementalProductionScreen(input.runtime.pricing.effectiveMids,input.runtime.graph.edges,current.mids):undefined;
   // Never publish this working view into effective pricing/valuation caches.
   const eth=screen?{mids:screen.mids,view:buildIncrementalScreenEthView(
     {number:input.runtime.sourceBlock,hash:input.runtime.sourceBlockHash,generation:input.runtime.generation},
     input.runtime.graph.edges,screen.mids,
-    input.cfg.ethSignalPairsPerToken,input.cfg.allowRepeatedPools,current.view)}:current;
+    input.cfg.ethSignalPairsPerToken,input.cfg.allowRepeatedPools,current.view,
+    screen.changes,screen.visited)}:current;
   const viewed = performance.now();
-  const resolvedEdgeKeys = new Set(
+  const resolvedEdgeKeys = getFrozenArraySet(
     input.runtime.pricing.coverage.resolvedEdgeKeys,
   );
   const edgeMeta = getScannerEdgeMeta(input.runtime.graph.edges);
   const edges: TokenEdge[] = [];
-  for (let i = 0; i < edgeMeta.length; i++) {
-    const m = edgeMeta[i]!;
-    if (!m.scannerConsumes || resolvedEdgeKeys.has(m.id) || screen?.hinted.has(m.id)) {
-      edges.push(m.edge);
-    }
-  }
   let dustExcludedIds: Set<string> | undefined;
   const effectiveMids = input.excludeDepletedDustQuotes
     ? input.runtime.pricing.effectiveMids
     : undefined;
   const refWeth = effectiveMids?.referenceWethInput;
-  if (refWeth !== undefined && refWeth > 0n) {
-    const minOutEthWei = refWeth / 1000n;
-    const marks = eth.view.referenceEthPerRaw;
-    const rows = effectiveMids?.rows;
-    for (let i = 0; i < edges.length; i++) {
-      const edge = edges[i]!;
-      const id = blockScanEdgeKey(edge);
-      const quote = eth.mids.get(id);
+  const checkDust = refWeth !== undefined && refWeth > 0n;
+  const minOutEthWei = checkDust ? refWeth / 1000n : 0n;
+  const marks = checkDust ? eth.view.referenceEthPerRaw : undefined;
+  const rows = effectiveMids?.rows;
+  for (let i = 0; i < edgeMeta.length; i++) {
+    const m = edgeMeta[i]!;
+    const isHinted = screen?.hinted.has(m.id) === true;
+    if (m.scannerConsumes && !isHinted && !resolvedEdgeKeys.has(m.id)) continue;
+    edges.push(m.edge);
+    if (marks !== undefined) {
+      const quote = eth.mids.get(m.id);
       if (!quote) continue;
-      const partialFill = screen?.partialFilled.has(id) === true ||
-        isPartialFillQuote(quote.quoteAmountIn, rows?.get(id)?.amountSpent);
-      const markOut = marks.get(edge.tokenOut.toLowerCase());
-      const dustOutput = quote.quoteAmountOut <= 0n ||
-        (minOutEthWei > 0n &&
-          markOut !== undefined &&
-          markOut.num > 0n &&
-          markOut.den > 0n &&
-          quote.quoteAmountOut * markOut.num < minOutEthWei * markOut.den);
+      const partialFill = isHinted
+        ? screen!.partialFilled.has(m.id)
+        : isPartialFillQuote(quote.quoteAmountIn, rows?.get(m.id)?.amountSpent);
+      let dustOutput = quote.quoteAmountOut <= 0n;
+      if (!dustOutput && minOutEthWei > 0n) {
+        const markOut = marks.get(m.tokenOut);
+        if (markOut !== undefined && markOut.num > 0n && markOut.den > 0n) {
+          dustOutput = quote.quoteAmountOut * markOut.num < minOutEthWei * markOut.den;
+        }
+      }
       if (partialFill || dustOutput) {
-        (dustExcludedIds ??= new Set()).add(id);
+        (dustExcludedIds ??= new Set()).add(m.id);
       }
     }
   }
@@ -390,12 +647,11 @@ export function assertAtomicBlockScanPricingView(
 
   const coverage = pricing.coverage;
   const cachedCoverage = getVerifiedFrozenCoverage(coverage);
-  let readSets: { resolved: Set<string> };
-  let edgeSets: { expected: Set<string>; resolved: Set<string>; unavailable: Set<string> };
+  let readSets: { resolved: ReadonlySet<string> };
+  let edgeSets: { resolved: ReadonlySet<string>; unavailable: ReadonlySet<string> };
   if (cachedCoverage) {
     readSets = { resolved: cachedCoverage.readResolved };
     edgeSets = {
-      expected: new Set(coverage.expectedEdgeKeys),
       resolved: cachedCoverage.edgeResolved,
       unavailable: cachedCoverage.edgeUnavailable,
     };
@@ -408,6 +664,9 @@ export function assertAtomicBlockScanPricingView(
       coverage.expectedStateKeyHash,
       coverage.resolvedStateKeyHash,
       coverage.unresolvedStateKeyHash,
+      [],
+      exactSetHash([]),
+      false,
     );
     const computedReads = assertCoverageIntegrity(
       "read keys",
@@ -435,41 +694,84 @@ export function assertAtomicBlockScanPricingView(
   }
   const coverageFinishedAtMs = Date.now();
 
-  const expectedEdgeSet = getFrozenArraySet(coverage.expectedEdgeKeys);
   const resolvedReadSet = readSets.resolved;
   const resolvedEdgeSet = edgeSets.resolved;
   const unavailableEdgeSet = edgeSets.unavailable;
-  if (
+  const readSorted = isCanonicalSortedArray(coverage.expectedReadKeys) && isCanonicalSortedArray(coverage.resolvedReadKeys);
+  let readCoverageMismatch =
     pricing.coverageByReadKey.size !== coverage.expectedReadKeys.length ||
-    pricing.freshnessByReadKey.size !== coverage.resolvedReadKeys.length ||
-    coverage.expectedReadKeys.some((readKey) => {
-      const expectedStatus = resolvedReadSet.has(readKey)
-        ? "resolved"
-        : "unresolved";
-      return pricing.coverageByReadKey.get(readKey)?.status !== expectedStatus;
-    }) ||
-    coverage.resolvedReadKeys.some(
-      (readKey) => !pricing.freshnessByReadKey.has(readKey),
-    )
-  ) {
+    pricing.freshnessByReadKey.size !== coverage.resolvedReadKeys.length;
+  if (!readCoverageMismatch) {
+    if (readSorted) {
+      let r = 0;
+      const rKeys = coverage.resolvedReadKeys;
+      const rLen = rKeys.length;
+      for (let i = 0; i < coverage.expectedReadKeys.length; i++) {
+        const readKey = coverage.expectedReadKeys[i]!;
+        const isResolved = r < rLen && rKeys[r] === readKey;
+        if (isResolved) {
+          r++;
+          if (!pricing.freshnessByReadKey.has(readKey)) { readCoverageMismatch = true; break; }
+        }
+        if (pricing.coverageByReadKey.get(readKey)?.status !== (isResolved ? "resolved" : "unresolved")) {
+          readCoverageMismatch = true;
+          break;
+        }
+      }
+    } else {
+      readCoverageMismatch =
+        coverage.expectedReadKeys.some((readKey) => {
+          const expectedStatus = resolvedReadSet.has(readKey) ? "resolved" : "unresolved";
+          return pricing.coverageByReadKey.get(readKey)?.status !== expectedStatus;
+        }) ||
+        coverage.resolvedReadKeys.some((readKey) => !pricing.freshnessByReadKey.has(readKey));
+    }
+  }
+  if (readCoverageMismatch) {
     throw new Error(
       "production scanner rejected incomplete read-key coverage/freshness",
     );
   }
-  if (
-    pricing.coverageByEdgeKey.size !== coverage.expectedEdgeKeys.length ||
-    coverage.expectedEdgeKeys.some((edgeKey) => {
-      const expectedStatus = resolvedEdgeSet.has(edgeKey)
-        ? "resolved"
-        : unavailableEdgeSet.has(edgeKey)
-        ? "rejected"
-        : "unresolved";
-      const actual = pricing.coverageByEdgeKey.get(edgeKey);
-      return actual?.status !== expectedStatus ||
-        expectedStatus === "rejected" &&
-          (actual?.status !== "rejected" || actual.reason.trim().length === 0);
-    })
-  ) {
+  const edgeSorted =
+    isCanonicalSortedArray(coverage.expectedEdgeKeys) &&
+    isCanonicalSortedArray(coverage.resolvedEdgeKeys) &&
+    isCanonicalSortedArray(coverage.unavailableEdgeKeys);
+  let edgeCoverageMismatch = pricing.coverageByEdgeKey.size !== coverage.expectedEdgeKeys.length;
+  if (!edgeCoverageMismatch) {
+    if (edgeSorted) {
+      let r = 0, x = 0;
+      const rKeys = coverage.resolvedEdgeKeys, rLen = rKeys.length;
+      const xKeys = coverage.unavailableEdgeKeys, xLen = xKeys.length;
+      for (let i = 0; i < coverage.expectedEdgeKeys.length; i++) {
+        const edgeKey = coverage.expectedEdgeKeys[i]!;
+        let expectedStatus: "resolved" | "rejected" | "unresolved";
+        if (r < rLen && rKeys[r] === edgeKey) { r++; expectedStatus = "resolved"; }
+        else if (x < xLen && xKeys[x] === edgeKey) { x++; expectedStatus = "rejected"; }
+        else expectedStatus = "unresolved";
+        const actual = pricing.coverageByEdgeKey.get(edgeKey);
+        if (
+          actual?.status !== expectedStatus ||
+          (expectedStatus === "rejected" && (actual?.status !== "rejected" || actual.reason.trim().length === 0))
+        ) {
+          edgeCoverageMismatch = true;
+          break;
+        }
+      }
+    } else {
+      edgeCoverageMismatch = coverage.expectedEdgeKeys.some((edgeKey) => {
+        const expectedStatus = resolvedEdgeSet.has(edgeKey)
+          ? "resolved"
+          : unavailableEdgeSet.has(edgeKey)
+          ? "rejected"
+          : "unresolved";
+        const actual = pricing.coverageByEdgeKey.get(edgeKey);
+        return actual?.status !== expectedStatus ||
+          expectedStatus === "rejected" &&
+            (actual?.status !== "rejected" || actual.reason.trim().length === 0);
+      });
+    }
+  }
+  if (edgeCoverageMismatch) {
     throw new Error(
       "production scanner rejected incomplete edge availability coverage",
     );
@@ -486,11 +788,19 @@ export function assertAtomicBlockScanPricingView(
   )) throw new Error("production scanner rejected invalid startup raw reference source");
   // New publications explicitly separate old sizing marks from current amounts.
   // Validate current coverage against effective quotes, never the startup map.
-  const midKeys = [...(rawSource === undefined ? pricing.mids : effectiveEnumerationMids(pricing)).keys()];
-  if (
-    midKeys.length !== resolvedEdgeSet.size ||
-    midKeys.some((edgeKey) => !resolvedEdgeSet.has(edgeKey))
-  ) {
+  const currentEnumMids = rawSource === undefined
+    ? pricing.mids
+    : (publishedEffectiveEnumerationMids(pricing) ?? effectiveEnumerationMids(pricing));
+  let midCoverageMismatch = currentEnumMids.size !== resolvedEdgeSet.size;
+  if (!midCoverageMismatch) {
+    for (const edgeKey of currentEnumMids.keys()) {
+      if (!resolvedEdgeSet.has(edgeKey)) {
+        midCoverageMismatch = true;
+        break;
+      }
+    }
+  }
+  if (midCoverageMismatch) {
     throw new Error(
       "production scanner rejected non-exact atomic mid coverage",
     );
@@ -575,19 +885,46 @@ function assertCoverageIntegrity(
   unresolvedHash: string,
   unavailable: readonly string[] = [],
   unavailableHash: string = exactSetHash([]),
-): { expected: Set<string>; resolved: Set<string>; unavailable: Set<string> } {
+  buildSets = true,
+): { resolved: ReadonlySet<string>; unavailable: ReadonlySet<string> } {
+  const expMeta = canonicalSetHashWithOrder(label, expected);
+  const resMeta = canonicalSetHashWithOrder(label, resolved);
+  const unrMeta = canonicalSetHashWithOrder(label, unresolved);
+  const unavMeta = canonicalSetHashWithOrder(label, unavailable);
   if (
-    canonicalSetHash(label, expected) !== expectedHash ||
-    canonicalSetHash(label, resolved) !== resolvedHash ||
-    canonicalSetHash(label, unresolved) !== unresolvedHash ||
-    canonicalSetHash(label, unavailable) !== unavailableHash
+    expMeta.digest !== expectedHash ||
+    resMeta.digest !== resolvedHash ||
+    unrMeta.digest !== unresolvedHash ||
+    unavMeta.digest !== unavailableHash
   ) {
     throw new Error(`production scanner rejected invalid ${label} coverage hash`);
   }
+  if (expMeta.canonicalSorted && resMeta.canonicalSorted && unrMeta.canonicalSorted && unavMeta.canonicalSorted) {
+    const rLen = resolved.length, uLen = unresolved.length, xLen = unavailable.length;
+    if (rLen + uLen + xLen !== expected.length) {
+      throw new Error(`production scanner rejected non-partitioned ${label} coverage`);
+    }
+    let r = 0, u = 0, x = 0;
+    for (let i = 0; i < expected.length; i++) {
+      const k = expected[i]!;
+      if (r < rLen && resolved[r] === k) r++;
+      else if (u < uLen && unresolved[u] === k) u++;
+      else if (x < xLen && unavailable[x] === k) x++;
+      else throw new Error(`production scanner rejected non-partitioned ${label} coverage`);
+    }
+    if (r !== rLen || u !== uLen || x !== xLen) {
+      throw new Error(`production scanner rejected non-partitioned ${label} coverage`);
+    }
+    if (!buildSets) return { resolved: emptyReadonlySet, unavailable: emptyReadonlySet };
+    return {
+      resolved: getFrozenArraySet(resolved),
+      unavailable: unavailable.length === 0 ? emptyReadonlySet : getFrozenArraySet(unavailable),
+    };
+  }
   const expectedSet = getFrozenArraySet(expected);
-  const resolvedSet = new Set(resolved);
+  const resolvedSet = getFrozenArraySet(resolved);
   const unresolvedSet = new Set(unresolved);
-  const unavailableSet = getFrozenArraySet(unavailable);
+  const unavailableSet = unavailable.length === 0 ? emptyReadonlySet : getFrozenArraySet(unavailable);
   if (
     resolved.some(
       (key) => unresolvedSet.has(key) || unavailableSet.has(key),
@@ -606,11 +943,13 @@ function assertCoverageIntegrity(
   ) {
     throw new Error(`production scanner rejected non-partitioned ${label} coverage`);
   }
-  return { expected: expectedSet as Set<string>, resolved: resolvedSet, unavailable: unavailableSet as Set<string> };
+  return { resolved: resolvedSet, unavailable: unavailableSet };
 }
 
+const emptyReadonlySet: ReadonlySet<string> = Object.freeze(new Set<string>());
 const frozenArraySetCache = new WeakMap<readonly string[], ReadonlySet<string>>();
 function getFrozenArraySet(values: readonly string[]): ReadonlySet<string> {
+  if (values.length === 0) return emptyReadonlySet;
   if (!Object.isFrozen(values)) return new Set(values);
   let cached = frozenArraySetCache.get(values);
   if (!cached) {
@@ -626,13 +965,23 @@ const verifiedGraphDigestCache = new WeakMap<readonly TokenEdge[], {
   readonly scannerEdgeCount: number;
   readonly scannerEdgeKeyHash: string;
 }>();
-const frozenSetHashCache = new WeakMap<readonly string[], string>();
+const frozenSetHashCache = new WeakMap<readonly string[], { digest: string; canonicalSorted: boolean }>();
 const verifiedCoverageCache = new WeakMap<object, {
   seal: string;
-  readResolved: Set<string>;
-  edgeResolved: Set<string>;
-  edgeUnavailable: Set<string>;
+  readResolved: ReadonlySet<string>;
+  edgeResolved: ReadonlySet<string>;
+  edgeUnavailable: ReadonlySet<string>;
 }>();
+
+function isCanonicalSortedArray(values: readonly string[]): boolean {
+  if (values.length <= 1) return true;
+  const cached = Object.isFrozen(values) ? frozenSetHashCache.get(values) : undefined;
+  if (cached !== undefined) return cached.canonicalSorted;
+  for (let i = 1; i < values.length; i++) {
+    if (values[i - 1]! >= values[i]!) return false;
+  }
+  return true;
+}
 
 function coverageSeal(c: BlockScanStateSnapshot["coverage"]): string | undefined {
   if (
@@ -658,9 +1007,9 @@ function getVerifiedFrozenCoverage(c: BlockScanStateSnapshot["coverage"]) {
 
 function rememberVerifiedFrozenCoverage(
   c: BlockScanStateSnapshot["coverage"],
-  readResolved: Set<string>,
-  edgeResolved: Set<string>,
-  edgeUnavailable: Set<string>,
+  readResolved: ReadonlySet<string>,
+  edgeResolved: ReadonlySet<string>,
+  edgeUnavailable: ReadonlySet<string>,
 ): void {
   const seal = coverageSeal(c);
   if (!seal) return;
@@ -672,7 +1021,7 @@ function rememberVerifiedFrozenCoverage(
  * one pass after proving that order. Legacy/fixture inputs retain exact set
  * semantics through the original sort/dedupe hash path.
  */
-function canonicalSetHash(label: string, values: readonly string[]): string {
+function canonicalSetHashWithOrder(label: string, values: readonly string[]): { digest: string; canonicalSorted: boolean } {
   const frozen = Object.isFrozen(values);
   if (frozen) {
     const cached = frozenSetHashCache.get(values);
@@ -680,24 +1029,24 @@ function canonicalSetHash(label: string, values: readonly string[]): string {
   }
   let canonical = true;
   for (let index = 1; index < values.length; index++) {
-    const previous = values[index - 1];
-    const current = values[index];
+    const previous = values[index - 1]!;
+    const current = values[index]!;
     if (previous === current) {
       throw new Error(`production scanner rejected duplicate ${label} coverage`);
     }
     if (previous > current) canonical = false;
   }
   if (canonical) {
-    const digest = deterministicHash(values);
-    if (frozen) frozenSetHashCache.set(values, digest);
-    return digest;
+    const out = { digest: deterministicHash(values), canonicalSorted: true };
+    if (frozen) frozenSetHashCache.set(values, out);
+    return out;
   }
   if (values.length !== new Set(values).size) {
     throw new Error(`production scanner rejected duplicate ${label} coverage`);
   }
-  const digest = exactSetHash(values);
-  if (frozen) frozenSetHashCache.set(values, digest);
-  return digest;
+  const out = { digest: exactSetHash(values), canonicalSorted: false };
+  if (frozen) frozenSetHashCache.set(values, out);
+  return out;
 }
 
 function assertCompleteCoverage(

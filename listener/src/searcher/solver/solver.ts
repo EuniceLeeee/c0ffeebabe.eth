@@ -104,6 +104,8 @@ export interface SolveOptions {
   finalSimTopN?: number;
   /** Optional predicate on coarse simulated winner to skip interior refinement when sub-gas. */
   shouldRefineSimWinner?: (winner: ResolvedPlan) => boolean;
+  /** Launch all 4 coarse multiples [P, 10P, 100P, 1000P] in one parallel wave in sim-amount-selector. */
+  parallelCoarseGrid?: boolean;
   /** Path B: warmed pool-state cache for local-math quotes (no per-trial RPC).
    *  When omitted, quotes fall back to on-chain eth_call. */
   cache?: PoolStateCache;
