@@ -78,6 +78,13 @@ import { parseBlockScanObservedHeader, readBlockScanObservedHeader } from "./blo
 import { VictimSourceTracker } from "./detector/victim-source-quality.js";
 import { initEvents, emitEvent, emitSubmissionEvidence, makeBlockScanOpportunityId, makeOpportunityId } from "./events.js";
 import { resolveBribeGasBasis } from "../shared/submission-fees.js";
+import {
+  canPayBribeViaCoinbase,
+  COINBASE_SWEEP_GAS_OVERHEAD,
+  resolveBribePaymentMode,
+  type BribePaymentMode,
+} from "../shared/coinbase-bribe.js";
+import { assertCoinbaseTipperDeployed } from "../submitter.js";
 import type { BuilderEvidenceSink } from "../shared/builder-observations.js";
 import { SubmissionFollowup } from "../shared/submission-followup.js";
 import type { CanonicalSource } from
@@ -354,6 +361,8 @@ interface LiveConfig {
   bribeBps: number;
   /** Pay all expected profit above gas as the priority-fee bribe. */
   bribeAllAboveGas: boolean;
+  /** Proposer bribe settlement mode: EIP-1559 priority fee vs in-contract coinbase transfer. */
+  bribePaymentMode?: BribePaymentMode;
   /** Keep valuation/gas/source checks; positive-EV is the default profit gate. */
   evGate: boolean;
   /** Explicit bounded block-scan competition experiment; backrun keeps net EV. */
@@ -729,12 +738,13 @@ export function createBlockScanLiveAmountSelectorFactory(input: {
 }
 
 export type BlockScanAtomicPolicy = Pick<LiveConfig,
-  "finalVerifyFloorBps" | "maxProfitBpsOfFlash" | "profitHaircutBps" | "bribeBps" | "bribeAllAboveGas" | "evGate" | "minNetEth" | "blockScanSubmit" | "inclusionWatchBlocks" | "dryRun" | "blockScanProfitMode">;
+  "finalVerifyFloorBps" | "maxProfitBpsOfFlash" | "profitHaircutBps" | "bribeBps" | "bribeAllAboveGas" | "bribePaymentMode" | "evGate" | "minNetEth" | "blockScanSubmit" | "inclusionWatchBlocks" | "dryRun" | "blockScanProfitMode">;
 
 export function resolveBlockScanAtomicPolicy(env: NodeJS.ProcessEnv = process.env, finalVerifyMaxHops = Number(env.SEARCHER_BLOCKSCAN_MAX_HOPS ?? DEFAULT_BLOCKSCAN_MAX_HOPS)): BlockScanAtomicPolicy {
   const quoteSafetyBps = BigInt(env.SEARCHER_QUOTE_SAFETY_BPS ?? "9999");
   const policy: BlockScanAtomicPolicy = {
     blockScanProfitMode: resolveProfitMode(env.SEARCHER_BLOCKSCAN_PROFIT_MODE),
+    bribePaymentMode: resolveBribePaymentMode(env.SEARCHER_BRIBE_MODE),
     dryRun: liveDryRunEnabled(env),
     finalVerifyFloorBps: BigInt(
       env.SEARCHER_FINAL_VERIFY_FLOOR_BPS ??
@@ -1422,6 +1432,9 @@ async function main(): Promise<void> {
       executor: executionIdentity.executor,
       profitMode: config.blockScanProfitMode,
     });
+    if (config.bribePaymentMode === "coinbase-transfer") {
+      await assertCoinbaseTipperDeployed(provider);
+    }
   }
   const anvilPort = Number(process.env.SEARCHER_ANVIL_PORT ?? "8555");
   const state = new AnvilStateBackend(
@@ -1729,6 +1742,7 @@ async function main(): Promise<void> {
   });
   const bundleRouter: BundleRouter = createBundleRouter({
     bribeGasBasis: resolveBribeGasBasis(process.env.SEARCHER_BRIBE_GAS_BASIS),
+    bribePaymentMode: config.bribePaymentMode,
     evidence: recordSubmissionEvidence,
     dryRun: config.dryRun,
     wallet: config.wallet,
@@ -2728,6 +2742,7 @@ async function main(): Promise<void> {
     solverParallelCoarseGrid: resolveBlockScanSolverParallelCoarse(process.env),
     profitMode: config.blockScanProfitMode,
     profitHaircutBps: config.profitHaircutBps,
+    bribePaymentMode: config.bribePaymentMode,
     solverQuoteConcurrency: blockScanSolverSearch.quoteConcurrency,
     exactConcurrency: blockScanExactConcurrency,
     exactProbeTimeoutMs: blockScanExactProbeTimeoutMs,
@@ -4681,11 +4696,15 @@ async function processOpportunities(
         // damps the adverse-selection: we'd otherwise overbribe exactly the bundles
         // we most over-estimated, and win the losers). Calibrate the haircut from
         // the reconciliation of landed txs (real profit vs the logged sim profit).
+        const backrunEvGasUsed =
+          sim.gasUsed > 0n && canPayBribeViaCoinbase(ctx.config.bribePaymentMode, resolved.profitToken)
+            ? sim.gasUsed + COINBASE_SWEEP_GAS_OVERHEAD
+            : sim.gasUsed;
         const ev = await evaluateEv(
           ctx.historicalExecutionMode ? ctx.state.provider : ctx.provider,
           resolved.profitToken,
           sim.netProfit,
-          sim.gasUsed,
+          backrunEvGasUsed,
           ctx.config,
           ctx.profitTokenValuation,
           prepareInput.baseBlock,
@@ -4896,6 +4915,7 @@ async function processOpportunities(
         }
         ctx.counters.submitAttempts++;
         const results = await ctx.bundleRouter.submit({
+          profitToken: resolved.profitToken,
           victimTxHash: sourceMeta.victimTxHash,
           victimRawTx: sourceMeta.victimRawTx,
           mode: sourceMeta.submissionMode,
@@ -5481,7 +5501,11 @@ export async function maybeSubmitBlockScanAtomic(params: {
       // sibling: its remaining join wait must not disappear from stage totals.
       timing.evStartedAtMs = timing.finalSimFinishedAtMs ?? Date.now();
       evStartedAt = simFinishedAt ?? performance.now();
-      evaluatedEv = await preparationResult.value.evaluate(sim.netProfit, sim.gasUsed, readDecisionHead)
+      const atomicEvGasUsed =
+        sim.gasUsed > 0n && canPayBribeViaCoinbase(config.bribePaymentMode, resolved.profitToken)
+          ? sim.gasUsed + COINBASE_SWEEP_GAS_OVERHEAD
+          : sim.gasUsed;
+      evaluatedEv = await preparationResult.value.evaluate(sim.netProfit, atomicEvGasUsed, readDecisionHead)
         .finally(() => { evPreparedAt = performance.now(); });
     } else if (feeBasis) {
       // The exact transaction can change and S5 can return a fresh revert.
@@ -5812,6 +5836,7 @@ export async function maybeSubmitBlockScanAtomic(params: {
           victimTxHash: "",
           mode: "standalone",
           profitMode: selectedProfitMode,
+          profitToken: resolved.profitToken,
           backrunCalldata: sim.calldata,
           targetBlock,
           expectedProfit: sim.netProfit,

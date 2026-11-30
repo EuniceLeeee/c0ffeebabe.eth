@@ -1,4 +1,5 @@
 import { positiveGrossProfitBid, resolveProfitMode, type ProfitMode } from "./profit-mode.js";
+import { resolveBribePaymentMode, type BribePaymentMode } from "./coinbase-bribe.js";
 
 export type BribeGasBasis = "gas-limit" | "measured-gas";
 export const BRIBE_WALLET_RESERVE = 500_000_000_000_000n;
@@ -16,11 +17,13 @@ export function computeSubmissionFees(input: {
   bribeWei: bigint;
   walletBalance: bigint;
   basis: BribeGasBasis;
+  paymentMode?: BribePaymentMode;
   expectedProfitEth?: bigint;
   profitMode?: ProfitMode;
 }) {
   const { measuredGasUsed: gas, targetBaseFee: base, bribeWei, walletBalance, expectedProfitEth } = input;
   const basis = resolveBribeGasBasis(input.basis);
+  const paymentMode = resolveBribePaymentMode(input.paymentMode);
   const profitMode = resolveProfitMode(input.profitMode);
   if (gas <= 0n || gas > BigInt(Number.MAX_SAFE_INTEGER) || base <= 0n || bribeWei < 0n || walletBalance < 0n) {
     throw new Error("invalid submission fee inputs");
@@ -36,6 +39,31 @@ export function computeSubmissionFees(input: {
     throw new Error("measured-gas bribe requires positive EV-approved expected profit");
   }
   const gasLimit = (gas * 13n + 9n) / 10n;
+  if (paymentMode === "coinbase-transfer") {
+    if (expectedProfitEth === undefined || expectedProfitEth <= 0n || bribeWei > expectedProfitEth) {
+      throw new Error("coinbase-transfer bribe requires expectedProfitEth >= bribeWei");
+    }
+    if (walletBalance < base * gasLimit + BRIBE_WALLET_RESERVE) {
+      throw new Error("wallet cannot cover gas limit and reserve");
+    }
+    const denominator = basis === "measured-gas" ? gas : gasLimit;
+    const worstGasCostWei = base * gasLimit;
+    return {
+      paymentMode,
+      basis,
+      gasLimit,
+      denominator,
+      bribeBudget: bribeWei,
+      priorityFee: 0n,
+      maxFeePerGas: base,
+      walletLimited: false,
+      estimatedBribeWei: bribeWei,
+      maxBribeWei: bribeWei,
+      worstGasCostWei,
+      estimatedNetWei: expectedProfitEth - base * gas - bribeWei,
+      netAtGasLimitWei: expectedProfitEth - worstGasCostWei - bribeWei,
+    };
+  }
   if (basis === "measured-gas" && walletBalance < base * gasLimit + BRIBE_WALLET_RESERVE) {
     throw new Error("wallet cannot cover gas limit and reserve");
   }
@@ -54,6 +82,7 @@ export function computeSubmissionFees(input: {
   const estimatedBribeWei = priorityFee * gas;
   const maxBribeWei = priorityFee * gasLimit;
   return {
+    paymentMode,
     basis, gasLimit, denominator, bribeBudget, priorityFee, maxFeePerGas,
     walletLimited: bribeBudget < bribeWei, estimatedBribeWei, maxBribeWei,
     worstGasCostWei: maxFeePerGas * gasLimit,

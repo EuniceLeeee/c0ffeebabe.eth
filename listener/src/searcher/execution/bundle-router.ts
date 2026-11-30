@@ -3,10 +3,12 @@ import { submitBundle, submitMevShareBundle, submitStandaloneBundle } from "../.
 import type { SubmitResult } from "../../types.js";
 import type { BuilderEvidenceSink } from "../../shared/builder-observations.js";
 import type { BribeGasBasis } from "../../shared/submission-fees.js";
+import type { BribePaymentMode } from "../../shared/coinbase-bribe.js";
 import { positiveGrossProfitBid, resolveProfitMode, type ProfitMode } from "../../shared/profit-mode.js";
 
 export interface BundleSubmission {
   profitMode?: ProfitMode;
+  profitToken?: string;
   victimTxHash: string;
   victimRawTx?: string;
   mode?: "victim-bundle" | "hash-only" | "standalone";
@@ -133,6 +135,7 @@ export class ProductionBundleRouter implements BundleRouter {
     private readonly botvmAddress: string,
     private readonly evidence?: BuilderEvidenceSink,
     private readonly bribeGasBasis: BribeGasBasis = "gas-limit",
+    private readonly bribePaymentMode: BribePaymentMode = "gas-priority-fee",
   ) {}
 
   async submit(bundle: BundleSubmission): Promise<SubmitResult[]> {
@@ -143,6 +146,9 @@ export class ProductionBundleRouter implements BundleRouter {
     const gasUsed = Number(bundle.gasUsed);
     const bribe = {
       bribeGasBasis: this.bribeGasBasis,
+      bribePaymentMode: this.bribePaymentMode,
+      profitToken: bundle.profitToken,
+      expectedProfit: bundle.expectedProfit,
       expectedProfitEth: bundle.expectedProfitEth,
       evidence: this.evidence,
       bribeWei: bundle.bribeWei!,
@@ -208,6 +214,7 @@ export class ProductionBundleRouter implements BundleRouter {
 
 export function createBundleRouter(input: {
   bribeGasBasis?: BribeGasBasis;
+  bribePaymentMode?: BribePaymentMode;
   evidence?: BuilderEvidenceSink;
   dryRun: boolean;
   wallet: ethers.Wallet | ethers.VoidSigner;
@@ -223,5 +230,6 @@ export function createBundleRouter(input: {
       input.botvmAddress,
       input.evidence,
       input.bribeGasBasis,
+      input.bribePaymentMode,
     );
 }

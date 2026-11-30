@@ -41,6 +41,11 @@ import { createStateLatencyDiagnostics, type StateLatencySample } from "./state-
 import { runOrderedBlockScanPipeline } from "./blockscan-ordered-pipeline.js";
 import { SubmissionPreference, type DeferredSubmission } from "./execution/submission-preference.js";
 import type { ProfitMode } from "../shared/profit-mode.js";
+import {
+  canPayBribeViaCoinbase,
+  COINBASE_SWEEP_GAS_OVERHEAD,
+  type BribePaymentMode,
+} from "../shared/coinbase-bribe.js";
 import { blockScanGrossProfitWeth } from "./blockscan-profit-priority.js";
 import { createScannedProfitTokenValuation } from "./scanned-profit-token-valuation.js";
 import type { ProfitTokenValuation } from "./profit-token-valuation.js";
@@ -835,6 +840,7 @@ export interface BlockScanRuntimeLoopDependencies {
   /** Optional run profit mode & haircut for fast-path dominated sub-gas rejection. */
   readonly profitMode?: ProfitMode;
   readonly profitHaircutBps?: number;
+  readonly bribePaymentMode?: BribePaymentMode;
   /**
    * Logical plan concurrency for quote-only Phase 1. These workers share the
    * source-pinned exact backend and do not allocate or fork Anvil resources.
@@ -4012,12 +4018,19 @@ export class BlockScanRuntimeLoop {
           }
           const routeId = this.deps.formatRouteKey(opp);
           const cached = this.untouchedSubGasRoutes.get(routeId);
+          const cachedGasFloor = cached === undefined
+            ? 0n
+            : cached.measuredGasUsed + (
+                canPayBribeViaCoinbase(this.deps.bribePaymentMode, opp.flashToken)
+                  ? COINBASE_SWEEP_GAS_OVERHEAD
+                  : 0n
+              );
           if (
             cached !== undefined &&
             cached.maxQuotedBlock === anchor.number &&
             cached.maxQuotedHash === anchor.hash &&
             minNextBaseFee !== null &&
-            cached.peakGrossWeth <= cached.measuredGasUsed * minNextBaseFee
+            cached.peakGrossWeth <= cachedGasFloor * minNextBaseFee
           ) {
             if (cached.peakGrossWeth > 0n && this.deps.profitMode !== "positive-ev") {
               if (bestUntouchedSubGas === null || cached.peakGrossWeth > bestUntouchedSubGas.gross) {
@@ -4960,7 +4973,10 @@ export class BlockScanRuntimeLoop {
           ) {
             const reusedSim = selectedBlockScanAmountSimulation(quoted.resolved);
             if (reusedSim?.success && reusedSim.netProfit > 0n && reusedSim.gasUsed > 0n) {
-              const exactGasWei = reusedSim.gasUsed * minNextBaseFee;
+              const sweepGas = canPayBribeViaCoinbase(this.deps.bribePaymentMode, quoted.resolved.profitToken)
+                ? COINBASE_SWEEP_GAS_OVERHEAD
+                : 0n;
+              const exactGasWei = (reusedSim.gasUsed + sweepGas) * minNextBaseFee;
               if (reusedSim.netProfit <= exactGasWei) {
                 const fastSkipReason = this.deps.profitMode === "positive-ev"
                   ? "below_ev_gate"
