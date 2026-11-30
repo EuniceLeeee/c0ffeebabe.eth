@@ -102,6 +102,8 @@ export interface SolveOptions {
   /** How many top quote-ranked amount candidates get a full BotVM simulate.
    *  Default 3 — the whole point is to NOT full-sim every searched point. */
   finalSimTopN?: number;
+  /** Optional predicate on coarse simulated winner to skip interior refinement when sub-gas. */
+  shouldRefineSimWinner?: (winner: ResolvedPlan) => boolean;
   /** Path B: warmed pool-state cache for local-math quotes (no per-trial RPC).
    *  When omitted, quotes fall back to on-chain eth_call. */
   cache?: PoolStateCache;

@@ -283,7 +283,7 @@ export function createStrictCentralAdapterRuntime(input: {
             let requestOutcome = "failed";
             const logEthCall = (phase: "submitted" | "completed"): void => {
               try {
-                if (process.env.SEARCHER_STATE_LATENCY_DIAGNOSTICS !== "1" || request.kind !== "eth-call") return;
+                if (process.env.SEARCHER_STRICT_ETH_CALL_TIMING !== "1" || request.kind !== "eth-call") return;
                 const caller = request.caller;
                 const from = caller?.kind === "executor" ? callerAuthority.executor
                   : caller?.kind === "transaction-origin" ? callerAuthority.transactionOrigin

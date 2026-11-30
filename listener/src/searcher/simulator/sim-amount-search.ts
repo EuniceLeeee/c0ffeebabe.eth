@@ -67,6 +67,8 @@ export async function searchSimAmounts<T>(input: {
   /** Refinement mode: "gss" preserves 1-point serial narrowing; "parallel-section"
    * batches up to `concurrency` interior points per wave around the current peak. */
   refineStrategy?: "gss" | "parallel-section";
+  /** Optional predicate on the coarse peak to skip interior refinement on sub-gas dust. */
+  shouldRefine?: (winner: { readonly amount: bigint; readonly profit: bigint; readonly value: T }) => boolean;
   /** Bound independent full-transaction simulations, not nested quote calls. */
   concurrency?: number;
   deadlineAtMs: number;
@@ -169,7 +171,11 @@ export async function searchSimAmounts<T>(input: {
       check();
     }
     const winner = best as SimAmountTrial<T> | null;
-    if (winner && tries > 0) {
+    const refineAllowed = winner !== null && tries > 0 &&
+      (input.shouldRefine === undefined || (winner.result.success && input.shouldRefine({
+        amount: winner.amount, profit: winner.result.profit, value: winner.result.value,
+      })));
+    if (winner && refineAllowed) {
       const lo = winner.amount / 10n > input.p ? winner.amount / 10n : input.p;
       const hi = winner.amount * 10n < cap ? winner.amount * 10n : cap;
       bracket = { lo, hi };

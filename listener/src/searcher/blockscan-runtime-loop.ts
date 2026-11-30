@@ -45,10 +45,12 @@ import { blockScanGrossProfitWeth } from "./blockscan-profit-priority.js";
 import { createScannedProfitTokenValuation } from "./scanned-profit-token-valuation.js";
 import type { ProfitTokenValuation } from "./profit-token-valuation.js";
 import { effectiveEthPricing } from "./blockscan-eth-view.js";
+import { ADDR } from "../shared/constants/addresses.js";
+import { nextBlockBaseFee } from "./ev-evaluator.js";
 import { assertHistoricalEffectivePricing, type HistoricalEffectivePricing } from "./blockscan-at-block-history.js";
 import { scanBlockStateFromResolvedMids } from "./detector/blockscan-scanner-core.js";
-import type { EffectivePricingInput } from "./blockscan-effective-mid.js";
-import {matchesHistoricalAmountTrial} from "./simulator/blockscan-sim-amount-selector.js";
+import { effectiveHistoricalRankingHint, type EffectiveMidSnapshot, type EffectivePricingInput } from "./blockscan-effective-mid.js";
+import { matchesHistoricalAmountTrial, selectedBlockScanAmountSimulation } from "./simulator/blockscan-sim-amount-selector.js";
 import {blockScanEdgeKey} from "./venues/blockscan-state-capability.js";
 import { edgeInstanceKey } from "./venues/route-instance-identity.js";
 import { emitEvent, makeBlockScanOpportunityId } from "./events.js";
@@ -824,6 +826,11 @@ export interface BlockScanRuntimeLoopDependencies {
   readonly amountReference?: Pick<BlockScanAmountReference, "prepare">;
   /** Block-scan-only golden-section exact-evaluation cap. */
   readonly solverGssMaxTries: number;
+  /** Optional finalist count per route for deferred final verification (1 for eth_simulateV1 sim-amount). */
+  readonly solverFinalSimTopN?: number;
+  /** Optional run profit mode & haircut for fast-path dominated sub-gas rejection. */
+  readonly profitMode?: ProfitMode;
+  readonly profitHaircutBps?: number;
   /**
    * Logical plan concurrency for quote-only Phase 1. These workers share the
    * source-pinned exact backend and do not allocate or fork Anvil resources.
@@ -936,8 +943,52 @@ export interface CurrentSourceRuntimeCoordinator {
  * startup-ready frozen topology plus blind/runtime dependencies; this loop
  * owns scheduling, worker orchestration and the unchanged stage sequence.
  */
+function routeLatestQuoteAnchor(
+  effectiveMids: EffectiveMidSnapshot | undefined,
+  edges: readonly TokenEdge[],
+): { readonly number: number; readonly hash: string } | null {
+  if (!effectiveMids?.complete || edges.length === 0) return null;
+  let bestNumber = -1;
+  let bestHash = "";
+  for (const edge of edges) {
+    const row = edge.canonicalEdgeId ? effectiveMids.rows.get(edge.canonicalEdgeId) : undefined;
+    const quotedAt = row?.status === "quoted"
+      ? row.quotedAt
+      : effectiveHistoricalRankingHint(effectiveMids, edge)?.quotedAt;
+    if (!quotedAt) return null;
+    const h = quotedAt.hash.toLowerCase();
+    if (quotedAt.number > bestNumber || (quotedAt.number === bestNumber && h > bestHash)) {
+      bestNumber = quotedAt.number;
+      bestHash = h;
+    }
+  }
+  return bestNumber >= 0 ? { number: bestNumber, hash: bestHash } : null;
+}
+
 export class BlockScanRuntimeLoop {
   private readonly stateLatencyDiagnostics: ReturnType<typeof createStateLatencyDiagnostics>;
+  private readonly untouchedSubGasRoutes = new Map<string, {
+    readonly maxQuotedBlock: number;
+    readonly maxQuotedHash: string;
+    readonly peakGrossWeth: bigint;
+  }>();
+  private rememberUntouchedSubGasRoute(
+    routeId: string,
+    anchor: { readonly number: number; readonly hash: string } | null,
+    peakGrossWeth: bigint,
+  ): void {
+    if (!anchor) return;
+    this.untouchedSubGasRoutes.delete(routeId);
+    if (this.untouchedSubGasRoutes.size >= 4096) {
+      const oldest = this.untouchedSubGasRoutes.keys().next().value;
+      if (oldest !== undefined) this.untouchedSubGasRoutes.delete(oldest);
+    }
+    this.untouchedSubGasRoutes.set(routeId, {
+      maxQuotedBlock: anchor.number,
+      maxQuotedHash: anchor.hash,
+      peakGrossWeth,
+    });
+  }
   private generation = 0;
   private pendingGeneration = 0;
   private producerCriticalActive = false;
@@ -3900,7 +3951,7 @@ export class BlockScanRuntimeLoop {
       // Recheck before the downstream cap: in-flight work may have recorded a
       // revert since enumeration. Earlier reverts were excluded before its cap.
       // New simulations still respect this pass's candidate and time budgets.
-      const candidateOpportunities = coarse.opportunities.filter(opportunity => {
+      const rawCandidateOpportunities = coarse.opportunities.filter(opportunity => {
         if (!this.deps.isRouteSimRejected?.(opportunity)) return true;
         const reason = "sim_revert_seen_this_live";
         const routeId = this.deps.formatRouteKey(opportunity);
@@ -3924,10 +3975,51 @@ export class BlockScanRuntimeLoop {
         });
         return false;
       });
+      const minNextBaseFee = sourceHeader ? nextBlockBaseFee(sourceHeader) : null;
+      const minSubGasFloorWei = minNextBaseFee !== null && minNextBaseFee > 0n
+        ? minNextBaseFee * 120_000n
+        : 0n;
+      const effectiveMidsForFilter = amountPricingSnapshot?.effectiveMids;
+      let untouchedSubGasSkipped = 0;
+      const candidateOpportunities: BlockScanOpportunity[] = (() => {
+        if (
+          this.deps.blind.enabled ||
+          useNMinusOneFallback ||
+          replayPricing ||
+          !effectiveMidsForFilter?.complete ||
+          minSubGasFloorWei <= 0n ||
+          process.env.SEARCHER_BLOCKSCAN_SKIP_UNTOUCHED_SUB_GAS === "0"
+        ) {
+          return rawCandidateOpportunities;
+        }
+        const freshlyTouched: BlockScanOpportunity[] = [];
+        const untouchedCarry: BlockScanOpportunity[] = [];
+        for (const opp of rawCandidateOpportunities) {
+          const anchor = routeLatestQuoteAnchor(effectiveMidsForFilter, opp.seedEdges);
+          if (anchor === null || anchor.number >= exactSource.number) {
+            freshlyTouched.push(opp);
+            continue;
+          }
+          const routeId = this.deps.formatRouteKey(opp);
+          const cached = this.untouchedSubGasRoutes.get(routeId);
+          if (
+            cached !== undefined &&
+            cached.maxQuotedBlock === anchor.number &&
+            cached.maxQuotedHash === anchor.hash &&
+            cached.peakGrossWeth < minSubGasFloorWei
+          ) {
+            untouchedSubGasSkipped++;
+            continue;
+          }
+          untouchedCarry.push(opp);
+        }
+        return [...freshlyTouched, ...untouchedCarry];
+      })();
       console.log(`[searcher/blockscan-candidate-filter] ${JSON.stringify({
         block: blockNumber, coarseCandidates: coarse.opportunities.length,
         enumerationSimRejected,
-        simRejected: enumerationSimRejected + coarse.opportunities.length - candidateOpportunities.length,
+        simRejected: enumerationSimRejected + coarse.opportunities.length - rawCandidateOpportunities.length,
+        untouchedSubGasSkipped,
         eligibleCandidates: candidateOpportunities.length, maxCandidates: blockScanCfg.maxCandidates,
       })}`);
       let preselectedExactOpportunities: readonly BlockScanOpportunity[] | null = null;
@@ -4513,10 +4605,20 @@ export class BlockScanRuntimeLoop {
               deadlineMs: Math.max(1, passDeadlineAtMs - Date.now()),
               deadlineAtMs: passDeadlineAtMs,
               deferPhase2Sim: true,
-              finalSimTopN: 3,
+              finalSimTopN: this.deps.solverFinalSimTopN ?? 3,
               gridHalfWidth: this.deps.solverGridHalfWidth,
               blockScanAmountGrid: this.deps.solverAmountGrid,
               gssMaxTries: this.deps.solverGssMaxTries,
+              ...(minSubGasFloorWei > 0n ? {
+                shouldRefineSimWinner: (winnerPlan: ResolvedPlan) => {
+                  const wethGross = blockScanGrossProfitWeth(
+                    winnerPlan.profitToken,
+                    winnerPlan.netProfit,
+                    profitReferences,
+                  );
+                  return wethGross === null || wethGross >= minSubGasFloorWei;
+                },
+              } : {}),
               quoteProfitFloorBps: 0n,
               quoteToleranceRawUnits: this.deps.solverQuoteToleranceRawUnits ?? 0n,
               strictSession,
@@ -4587,9 +4689,27 @@ export class BlockScanRuntimeLoop {
               );
             }
           }
+          if (!this.deps.blind.enabled && !useNMinusOneFallback && !replayPricing && effectiveMidsForFilter?.complete &&
+              minSubGasFloorWei > 0n && !signal.aborted && Date.now() < passDeadlineAtMs) {
+            const anchor = routeLatestQuoteAnchor(effectiveMidsForFilter, item.opp.seedEdges);
+            const peakGross = completed.reduce<bigint | null>((best, q) =>
+              q.quoteGrossProfitWeth === null ? null : (best === null || q.quoteGrossProfitWeth > best ? q.quoteGrossProfitWeth : best),
+              completed.length === 0 ? 0n : -1n);
+            if (peakGross !== null && peakGross >= 0n && peakGross < minSubGasFloorWei) {
+              this.rememberUntouchedSubGasRoute(this.deps.formatRouteKey(item.opp), anchor, peakGross);
+            }
+          }
         } catch (error) {
           const noOpportunity = error instanceof SimAmountNoOpportunityError && error.status !== "deadline";
           solveOutcome = signal.aborted ? "aborted" : noOpportunity ? "no_opportunity" : "failed";
+          if (noOpportunity && !this.deps.blind.enabled && !useNMinusOneFallback && !replayPricing &&
+              effectiveMidsForFilter?.complete && minSubGasFloorWei > 0n) {
+            this.rememberUntouchedSubGasRoute(
+              this.deps.formatRouteKey(item.opp),
+              routeLatestQuoteAnchor(effectiveMidsForFilter, item.opp.seedEdges),
+              0n,
+            );
+          }
           if (noOpportunity) solverFamilyBudget.recordSuccess(item.opp.seedEdges);
           else solverFamilyBudget.recordFailure(item.opp.seedEdges, error);
           const evidence = auditOpportunities?.get(
@@ -4762,6 +4882,8 @@ export class BlockScanRuntimeLoop {
         deferredOwners.delete(entry);
         recordAtomicResult(quoted, atomic);
       };
+      let preferredSubmissionSeen = false;
+      let bestDeferredWethExact: bigint | null = null;
       const consumePlan = async (
         _index: number,
         quotes: readonly QuotedBlockScanPlan[],
@@ -4785,6 +4907,72 @@ export class BlockScanRuntimeLoop {
               ? "shutdown"
               : "final_sim_deadline";
             break;
+          }
+          if (
+            !this.deps.blind.enabled &&
+            this.deps.profitMode !== undefined &&
+            (this.deps.profitHaircutBps ?? 0) === 0 &&
+            minNextBaseFee !== null &&
+            minNextBaseFee > 0n &&
+            quoted.resolved.profitToken.toLowerCase() === ADDR.WETH.toLowerCase()
+          ) {
+            const reusedSim = selectedBlockScanAmountSimulation(quoted.resolved);
+            if (reusedSim?.success && reusedSim.netProfit > 0n && reusedSim.gasUsed > 0n) {
+              const exactGasWei = reusedSim.gasUsed * minNextBaseFee;
+              if (reusedSim.netProfit <= exactGasWei) {
+                const fastSkipReason = this.deps.profitMode === "positive-ev"
+                  ? "below_ev_gate"
+                  : preferredSubmissionSeen
+                    ? "positive_ev_preferred"
+                    : bestDeferredWethExact !== null && reusedSim.netProfit <= bestDeferredWethExact
+                      ? "gross_profit_fallback_superseded"
+                      : null;
+                if (fastSkipReason !== null) {
+                  const targetBlock = blockNumber + (this.deps.historicalExecutionMode === "source-block" ? 0 : 1);
+                  const routeId = this.deps.formatRouteKey(quoted.item.opp);
+                  emitEvent({
+                    type: "pipeline_dropped",
+                    opportunity_id: makeBlockScanOpportunityId({
+                      sourceBlock: blockNumber,
+                      cycleId: quoted.item.opp.cycleId,
+                      startToken: quoted.item.opp.flashToken,
+                      seedPools: quoted.item.opp.seedEdges.map(edge => edge.target),
+                    }),
+                    route_id: routeId,
+                    source_block: blockNumber,
+                    target_block: targetBlock,
+                    opportunity_kind: "block-scan-arb",
+                    cycle_id: quoted.item.opp.cycleId,
+                    cycle_fingerprint: quoted.item.opp.cycleFingerprint,
+                    strategy_view_used: "blockscan",
+                    stage: "submit_gate",
+                    reason: fastSkipReason,
+                    plans: quoted.item.planCount,
+                    profit_mode: fastSkipReason === "below_ev_gate" ? "positive-ev" : "positive-gross-profit",
+                  });
+                  recordAtomicResult(quoted, {
+                    decision: fastSkipReason,
+                    submitted: false,
+                    submissionAttempted: false,
+                    profitMode: fastSkipReason === "below_ev_gate" ? "positive-ev" : "positive-gross-profit",
+                    terminalForQuoteSet: true,
+                    finalSimStatus: "succeeded",
+                    audit: null,
+                    timing: {
+                      finalSimMs: 0,
+                      evMs: 0,
+                      finalSimStartedAtMs: null,
+                      finalSimFinishedAtMs: null,
+                      evStartedAtMs: null,
+                      evFinishedAtMs: null,
+                    },
+                  });
+                  finalSimFamilyBudget.recordSuccess(quoted.item.opp.seedEdges);
+                  terminalQuoteSets.add(quoted.index);
+                  continue;
+                }
+              }
+            }
           }
           console.log(`[searcher/blockscan-sim-priority] ${JSON.stringify({
             block: blockNumber, mode: "ready-quote-gross-weth", solverIndex: quoted.index,
@@ -4820,9 +5008,21 @@ export class BlockScanRuntimeLoop {
           if (atomic.deferredSubmission) {
             deferredOwners.set(atomic.deferredSubmission, quoted);
             submissionPreference.defer(atomic.deferredSubmission);
+            if (selectedBlockScanAmountSimulation(quoted.resolved) !== undefined) {
+              terminalQuoteSets.add(quoted.index);
+            }
+            if (
+              quoted.resolved.profitToken.toLowerCase() === ADDR.WETH.toLowerCase() &&
+              (bestDeferredWethExact === null || quoted.resolved.netProfit > bestDeferredWethExact)
+            ) {
+              bestDeferredWethExact = quoted.resolved.netProfit;
+            }
           } else {
             recordAtomicResult(quoted, atomic);
-            if ((atomic.submitted || atomic.submissionAttempted) && atomic.profitMode === "positive-ev") submissionPreference.notePreferredSubmission();
+            if ((atomic.submitted || atomic.submissionAttempted) && atomic.profitMode === "positive-ev") {
+              preferredSubmissionSeen = true;
+              submissionPreference.notePreferredSubmission();
+            }
           }
           if (atomic.timing.evFinishedAtMs !== null) {
             firstEvFinishedAtMs = firstEvFinishedAtMs === null

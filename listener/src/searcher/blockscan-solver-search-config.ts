@@ -81,3 +81,16 @@ function readInteger(
   }
   return value;
 }
+
+export function resolveBlockScanSolverFinalSimTopN(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): number {
+  const defaultTopN = env.SEARCHER_BLOCKSCAN_FINAL_SIM_METHOD === "eth_simulateV1" ? 1 : 3;
+  return readInteger(
+    env.SEARCHER_BLOCKSCAN_SOLVER_FINAL_SIM_TOP_N,
+    defaultTopN,
+    "SEARCHER_BLOCKSCAN_SOLVER_FINAL_SIM_TOP_N",
+    1,
+    16,
+  );
+}

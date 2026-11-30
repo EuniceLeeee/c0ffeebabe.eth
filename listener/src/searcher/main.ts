@@ -59,6 +59,7 @@ import {
   initBlockScanEnumerationSolverTelemetry,
 } from "./blockscan-enumeration-solver-telemetry.js";
 import { blockScanRouteId, blockScanRouteLocator } from "./blockscan-route-identity.js";
+import { resolveBlockScanSolverFinalSimTopN } from "./blockscan-solver-search-config.js";
 import { createSolverExecutionInputRecorder } from "./solver-execution-input-recorder.js";
 import { BlockScanSimRejectCache } from "./blockscan-sim-reject-cache.js";
 import { createBlockScanStartupExecutionPreflight, type StartupExecutionPreflight } from "./blockscan-startup-execution-preflight.js";
@@ -2719,6 +2720,9 @@ async function main(): Promise<void> {
     solverQuoteToleranceRawUnits: blockScanSolverSearch.quoteToleranceRawUnits,
     amountReference: blockScanAmountReference,
     solverGssMaxTries: blockScanSolverSearch.gssMaxTries,
+    solverFinalSimTopN: resolveBlockScanSolverFinalSimTopN(process.env),
+    profitMode: config.blockScanProfitMode,
+    profitHaircutBps: config.profitHaircutBps,
     solverQuoteConcurrency: blockScanSolverSearch.quoteConcurrency,
     exactConcurrency: blockScanExactConcurrency,
     exactProbeTimeoutMs: blockScanExactProbeTimeoutMs,

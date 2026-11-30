@@ -49,6 +49,9 @@ export function createSimAmountSelector(input: {
       const search = await searchSimAmounts({ p, maxInput: plan.maxFlashAmount,
         deadlineAtMs, signal: opts.signal, gssMaxTries: opts.gssMaxTries ?? 8,
         refineStrategy: "parallel-section",
+        ...(opts.shouldRefineSimWinner === undefined ? {} : {
+          shouldRefine: ({ value }: { readonly value: ResolvedPlan }) => opts.shouldRefineSimWinner!(value),
+        }),
         evaluate: async (amount, control) => {
           if (opts.timing) opts.timing.amountPoints++;
           return input.evaluate(plan, amount, state, probe, opts, control);
