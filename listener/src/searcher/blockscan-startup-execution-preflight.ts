@@ -177,15 +177,32 @@ export function createBlockScanStartupExecutionPreflight(input: {
       let result:Awaited<ReturnType<StartupNodeSimulation>>|undefined;
       const successes: Array<{ programKey: string; variantId: string | undefined; result: Awaited<ReturnType<StartupNodeSimulation>>; amountOut: bigint }> = [];
       let prefixOrFundingFailure = false;
+      const compiledTrials: Array<{ variantId: string | undefined; targetLeg: NonNullable<ReturnType<typeof compile>> }> = [];
       for (const variantId of variantIds) {
         open();
-        const targetLeg = compile(edge,variantId);
-        if (!targetLeg) {uncompiled = true;continue;}
-        const runResult = await input.simulateStandalone({source,maxInputPathHops,
-          ...(hasPrepSeed ? { preparatorySeedLeg: true } : {}),control:work.control,
-          callerAuthority:{executor:input.executor,transactionOrigin:input.transactionOrigin},
-          amount:rootAmount,legs:[...prefix.map(leg=>leg!),targetLeg]});
+        const targetLeg = compile(edge, variantId);
+        if (!targetLeg) { uncompiled = true; continue; }
+        compiledTrials.push({ variantId, targetLeg });
+      }
+      const prefixLegs = prefix.map(leg => leg!);
+      const runTrial = (targetLeg: NonNullable<ReturnType<typeof compile>>) =>
+        input.simulateStandalone({
+          source, maxInputPathHops,
+          ...(hasPrepSeed ? { preparatorySeedLeg: true } : {}),
+          control: work.control,
+          callerAuthority: { executor: input.executor, transactionOrigin: input.transactionOrigin },
+          amount: rootAmount,
+          legs: [...prefixLegs, targetLeg],
+        });
+      const trialRuns = compiledTrials.length === 0
+        ? []
+        : compiledTrials.length === 1
+          ? [await runTrial(compiledTrials[0]!.targetLeg)]
+          : await Promise.all(compiledTrials.map(trial => runTrial(trial.targetLeg)));
+      for (let i = 0; i < compiledTrials.length; i++) {
         open();
+        const { variantId } = compiledTrials[i]!;
+        const runResult = trialRuns[i]!;
         assert(runResult.targetBlock === source.number + 1, "startup execution price virtual source mismatch");
         result = runResult;
         usedVariant = variantId;

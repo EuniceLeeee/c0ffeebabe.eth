@@ -66,7 +66,7 @@ export function sqlPoolPriceActivityScope(keys:ReadonlySet<string>,resolver:Bloc
   const p=stitchedPoolSpans.get(keys);
   if(!p)return physicalRankingScope(keys,resolver,base,target);
   if(!p.current()||p.resolver!==resolver||!sameHeight(p.base,base)||!sameHeight(p.target,target))return;
-  return {poolDirty:(id:string)=>p.facts.blocked.has(id),touchedPoolKey:(k:string)=>p.facts.poolKeys.has(k)};
+  return {poolDirty:(id:string)=>p.facts.blocked.has(id),touchedPoolKey:(k:string)=>p.facts.poolKeys.has(k),touchedPoolKeys:p.facts.poolKeys};
 }
 /** Bind a verified two-branch reorg union (oldBranch rolled back to commonAncestor,
  * then newBranch applied to target) as an incremental SQL pool-price span from
@@ -155,7 +155,7 @@ export function hasCanonicalPhysicalRankingInput(keys:ReadonlySet<string>,base:H
 export function physicalRankingScope(keys:ReadonlySet<string>,resolver:BlockTouchedStateKeyResolver,base:Height,target:Height){
   const p=rankedInputs.get(keys);if(!p||p.resolver!==resolver||p.base.number!==base.number||p.base.hash!==base.hash||
     p.target.number!==target.number||p.target.hash!==target.hash||target.number<=base.number)return;
-  return {poolDirty:(id:string)=>p.data.blocked.has(id),touchedPoolKey:(key:string)=>p.data.poolKeys.has(key),addressDirty:(a:string)=>p.data.changed.has(a),
+  return {poolDirty:(id:string)=>p.data.blocked.has(id),touchedPoolKey:(key:string)=>p.data.poolKeys.has(key),touchedPoolKeys:p.data.poolKeys,addressDirty:(a:string)=>p.data.changed.has(a),
     assetHolder:(a:string,o:string)=>p.data.ownerPairs.has(a+"/"+o),
     uncertainAsset:(a:string,thirdPartySupplyIndependent=false)=>p.data.uncertainAssets.has(a)||(!thirdPartySupplyIndependent&&p.data.possibleSupply.has(a))};
 }

@@ -88,6 +88,176 @@ export function createStartupNodeSimulation(input: {
       }
     }
   }
+  const batchProbeEnabled =
+    input.beforeRpc === undefined &&
+    process.env.SEARCHER_STARTUP_BATCH_PROBE !== "0";
+
+  type PendingBatchItem = {
+    readonly invocation: StartupNodeInvocation;
+    readonly signal: AbortSignal;
+    readonly deadlineAtMs: number;
+    readonly startedAt: number;
+    settled: boolean;
+    readonly resolve: (value: StartupPrefixExecutionResult & { simulationMs: number; nodeQueueMs: number }) => void;
+    readonly reject: (reason: unknown) => void;
+  };
+  type CoalescedGroup = {
+    readonly source: CanonicalSource;
+    readonly observed: Awaited<ReturnType<typeof readBlockScanObservedHeader>>;
+    readonly items: PendingBatchItem[];
+    scheduled: boolean;
+  };
+  const coalescedByKey = new Map<string, CoalescedGroup>();
+  const MAX_ENVELOPE_ITEMS = 90;
+
+  const runEnvelope = async (
+    source: CanonicalSource,
+    observed: Awaited<ReturnType<typeof readBlockScanObservedHeader>>,
+    items: readonly PendingBatchItem[],
+  ): Promise<void> => {
+    const live = items.filter((it) => !it.settled && !it.signal.aborted);
+    if (live.length === 0) return;
+    if (live.length === 1) {
+      const single = live[0]!;
+      let simMs = 0;
+      try {
+        const res = await dispatch(single.signal, "simulate", async () => {
+          const t0 = performance.now();
+          try {
+            return await simulator.simulateStartupPrefix(
+              {
+                source,
+                header: observed,
+                amount: single.invocation.amount,
+                legs: single.invocation.legs,
+                maxInputPathHops: single.invocation.maxInputPathHops,
+                ...(single.invocation.preparatorySeedLeg === true ? { preparatorySeedLeg: true } : {}),
+              },
+              { signal: single.signal, deadlineAtMs: single.deadlineAtMs },
+            );
+          } finally {
+            simMs += performance.now() - t0;
+          }
+        });
+        single.settled = true;
+        single.resolve({
+          ...res,
+          simulationMs: simMs,
+          nodeQueueMs: Math.max(0, performance.now() - single.startedAt - simMs),
+        });
+      } catch (err) {
+        if (!single.settled) {
+          single.settled = true;
+          single.reject(err);
+        }
+      }
+      return;
+    }
+
+    const envController = new AbortController();
+    let activeCount = live.length;
+    const detachFns: Array<() => void> = [];
+    for (const item of live) {
+      const onItemAbort = () => {
+        if (!item.settled) {
+          item.settled = true;
+          item.reject(item.signal.reason);
+        }
+        activeCount--;
+        if (activeCount <= 0 && !envController.signal.aborted) {
+          envController.abort(item.signal.reason);
+        }
+      };
+      item.signal.addEventListener("abort", onItemAbort, { once: true });
+      detachFns.push(() => item.signal.removeEventListener("abort", onItemAbort));
+    }
+    const maxDeadline = Math.max(...live.map((it) => it.deadlineAtMs));
+    let simMs = 0;
+    try {
+      const inputs: StartupPrefixInput[] = live.map((it) => ({
+        amount: it.invocation.amount,
+        legs: it.invocation.legs,
+        maxInputPathHops: it.invocation.maxInputPathHops,
+        ...(it.invocation.preparatorySeedLeg === true ? { preparatorySeedLeg: true } : {}),
+      }));
+      const batchResults = await dispatch(envController.signal, "simulate", async () => {
+        const t0 = performance.now();
+        try {
+          return await simulator.simulateStartupPrefixBatch(
+            inputs,
+            { source, header: observed },
+            { signal: envController.signal, deadlineAtMs: maxDeadline },
+          );
+        } finally {
+          simMs += performance.now() - t0;
+        }
+      });
+      const finishedAt = performance.now();
+      for (let i = 0; i < live.length; i++) {
+        const item = live[i]!;
+        if (item.settled) continue;
+        item.settled = true;
+        item.resolve({
+          ...batchResults[i]!,
+          simulationMs: simMs,
+          nodeQueueMs: Math.max(0, finishedAt - item.startedAt - simMs),
+        });
+      }
+    } catch (err) {
+      for (const item of live) {
+        if (item.settled) continue;
+        item.settled = true;
+        item.reject(item.signal.aborted ? item.signal.reason : err);
+      }
+    } finally {
+      for (const detach of detachFns) detach();
+    }
+  };
+
+  const enqueueCoalesced = (
+    key: string,
+    source: CanonicalSource,
+    observed: Awaited<ReturnType<typeof readBlockScanObservedHeader>>,
+    invocation: StartupNodeInvocation,
+    signal: AbortSignal,
+    deadlineAtMs: number,
+    startedAt: number,
+  ): Promise<StartupPrefixExecutionResult & { simulationMs: number; nodeQueueMs: number }> =>
+    new Promise((resolve, reject) => {
+      signal.throwIfAborted();
+      let group = coalescedByKey.get(key);
+      if (!group) {
+        group = { source, observed, items: [], scheduled: false };
+        coalescedByKey.set(key, group);
+      }
+      const entry: PendingBatchItem = {
+        invocation,
+        signal,
+        deadlineAtMs,
+        startedAt,
+        settled: false,
+        resolve,
+        reject,
+      };
+      group.items.push(entry);
+      if (!group.scheduled) {
+        group.scheduled = true;
+        setImmediate(() => {
+          coalescedByKey.delete(key);
+          const all = group!.items;
+          const callsPerSim = Math.max(1, Math.min(3, Number(group!.observed.gasLimit / 16_777_216n)));
+          const envCap = Math.min(MAX_ENVELOPE_ITEMS, callsPerSim * 30);
+          const envelopes: PendingBatchItem[][] = [];
+          for (let i = 0; i < all.length; i += envCap) {
+            envelopes.push(all.slice(i, i + envCap));
+          }
+          for (const env of envelopes) {
+            void runEnvelope(group!.source, group!.observed, env);
+          }
+        });
+      }
+    });
+
   const run = async (invocation: StartupNodeInvocation) => {
     const { source, control, callerAuthority } = invocation;
     if (!control.signal || !Number.isSafeInteger(control.deadlineAtMs) ||
@@ -114,6 +284,9 @@ export function createStartupNodeSimulation(input: {
       }
       const observed = await header;
       if (observed.hash.toLowerCase() !== source.hash.toLowerCase()) throw new Error("startup node source header mismatch");
+      if (batchProbeEnabled) {
+        return await enqueueCoalesced(key, source, observed, invocation, signal, control.deadlineAtMs!, started);
+      }
       const result = await dispatch(signal, "simulate", async () => {
         const dispatched = performance.now();
         try { return await simulator.simulateStartupPrefix({ source, header: observed, amount: invocation.amount,

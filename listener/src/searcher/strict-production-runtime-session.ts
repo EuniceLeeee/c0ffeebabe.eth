@@ -361,6 +361,9 @@ export class StrictProductionRuntimeRoot {
   readonly #pricingIndex: StrictReadyPricingIndex;
   readonly #poolLegs: PoolLegRefreshIndex;
   readonly #sqlPricePools=new Map<string,string>();
+  readonly #sqlEdgeIdsByPoolKey=new Map<string,string[]>();
+  readonly #potentialPerBlockEdgeIds=new Set<string>();
+  readonly #verifiedOwnedGraphs=new WeakSet<readonly TokenEdge[]>();
   readonly #ownedSqlEdgeMeta=new WeakMap<TokenEdge,OwnedSqlEdgeMeta>();
   readonly #periodicPrivate = new Set<string>();
   /** Ranking freshness only. No entry here may reach #bindings or #resolve. */
@@ -562,6 +565,9 @@ export class StrictProductionRuntimeRoot {
           poolId:e.observationPoolId??e.poolId??null,activity:input.sqlPoolActivity?.get(id)});
         const poolKey=touchedPoolKey(e.observationTarget??e.target,e.observationPoolId??e.poolId);
         this.#sqlPricePools.set(id,poolKey);
+        let poolEdgeIds=this.#sqlEdgeIdsByPoolKey.get(poolKey);
+        if(!poolEdgeIds){poolEdgeIds=[];this.#sqlEdgeIdsByPoolKey.set(poolKey,poolEdgeIds);}
+        poolEdgeIds.push(id);
         radarAssets.add(e.tokenIn.toLowerCase());
         radarAssets.add(e.tokenOut.toLowerCase());
         const selectorMatch = /^execution:(0x[0-9a-f]{8}):/i.exec(e.adapterId);
@@ -589,6 +595,9 @@ export class StrictProductionRuntimeRoot {
           }
           allEachBlock=recipes.length>0&&periodicIds.length===recipes.length;
           if(periodicIds.length>0)periodicPrivate=new Set(periodicIds);
+        }
+        if(allEachBlock||periodicPrivate!==undefined||(trial!==undefined&&[...trial.values()].some(p=>p==="each-block"))){
+          this.#potentialPerBlockEdgeIds.add(id);
         }
         this.#ownedSqlEdgeMeta.set(e,Object.freeze({poolKey,trialPolicies:trial,allEachBlock,periodicPrivate}));
       }
@@ -1172,7 +1181,25 @@ export class StrictProductionRuntimeRoot {
       // register a pool-price notification. Exact keeps its original input.
       return undefined;
     };
-    return Object.freeze({reasonFor,shouldRefresh:(edge:TokenEdge,verifiedVariant?:string)=>reasonFor(edge,verifiedVariant)!==undefined,
+    const candidateRefreshEdgeIds=scope.touchedPoolKeys===undefined?undefined:(graphEdges:readonly TokenEdge[]):ReadonlySet<string>|undefined=>{
+      if(!this.#verifiedOwnedGraphs.has(graphEdges)){
+        for(const e of graphEdges){
+          if(this.#ownedSqlEdgeMeta.has(e))continue;
+          const id=e.canonicalEdgeId,owned=id&&logical.publicEdges.get(id),key=id&&this.#sqlPricePools.get(id);
+          if(!id||!owned||!key||(owned!==e&&(edgeBindingFingerprint(owned)!==edgeBindingFingerprint(e)||
+            blockScanEdgeMetadataFingerprint(owned)!==blockScanEdgeMetadataFingerprint(e))))return undefined;
+        }
+        if(Object.isFrozen(graphEdges))this.#verifiedOwnedGraphs.add(graphEdges);
+      }
+      const out=new Set<string>(this.#potentialPerBlockEdgeIds);
+      for(const pk of scope.touchedPoolKeys!){
+        const ids=this.#sqlEdgeIdsByPoolKey.get(pk);
+        if(ids)for(const id of ids)out.add(id);
+      }
+      return out;
+    };
+    return Object.freeze({planOwner:this,reasonFor,shouldRefresh:(edge:TokenEdge,verifiedVariant?:string)=>reasonFor(edge,verifiedVariant)!==undefined,
+      ...(candidateRefreshEdgeIds?{candidateRefreshEdgeIds}:{}),
       // Diagnostic only: legacy execution safety may explicitly consider an
       // unallocated manager balance/event. Never report it as a proven pool.
       hasUnscopedPoolEvidence:(edge:TokenEdge)=>{

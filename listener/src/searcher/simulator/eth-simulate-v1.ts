@@ -18,6 +18,17 @@ import type { RevertCallFrame, RevertTraceEvidence } from "./revert-hop.js";
 import { HOP_DIAGNOSTIC_SLOT, supportsHopDiagnostics } from "./direct-revert-hop.js";
 import { compileStartupPrefix, startupPrefixReceipts, startupPrefixFailure,
   type StartupPrefixInput, type StartupPrefixReceipt } from "./startup-prefix-program.js";
+import {
+  buildBatchProbeOwnerCode,
+  buildBatchRecorderCode,
+  buildStartupBatchItem,
+  decodeStartupBatchReturnData,
+  encodeStartupBatchCalldata,
+  STARTUP_BATCH_ITEM_GAS_CAP,
+  STARTUP_BATCH_MAX_CALLS_PER_SIM,
+  STARTUP_BATCH_MAX_ITEMS_PER_CALL,
+  type CompiledStartupBatchItem,
+} from "./startup-prefix-batch-probe.js";
 
 const ERC20 = new Interface(["function balanceOf(address) view returns (uint256)"]);
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
@@ -541,6 +552,174 @@ export class EthSimulateV1Simulator {
         scriptHash: keccak256(compiled.scriptHex), inputFundingMode: "native-prefix",
         receipts: success ? startupPrefixReceipts(main.logs, compiled) : [],
         ...(success ? {} : { failure: startupPrefixFailure(main.returnData as string, record(main.error)?.data, key, compiled) }) });
+    });
+  }
+
+  /**
+   * Coalesces up to ~90 isolated startup/dirty-pool prefix simulations into a
+   * single eth_simulateV1 RPC via child-frame revert-rollback (BatchProbe).
+   * Preserves bit-for-bit identical receipts, scriptHashes, and authenticated
+   * hop failure attribution as simulateStartupPrefix, with automatic standalone
+   * fallback for any oversized or near-gas-cap item.
+   */
+  async simulateStartupPrefixBatch(
+    inputs: readonly StartupPrefixInput[],
+    context: { source: CanonicalSource; header: BlockScanObservedHeader },
+    control: Pick<Context, "signal" | "deadlineAtMs">,
+  ): Promise<readonly StartupPrefixExecutionResult[]> {
+    if (inputs.length === 0) return [];
+    if (inputs.length === 1) {
+      return [await this.simulateStartupPrefix({ ...inputs[0]!, ...context }, control)];
+    }
+    const results = new Array<StartupPrefixExecutionResult | undefined>(inputs.length);
+    const prepared = new Map<number, CompiledStartupBatchItem>();
+    const standaloneIndices: number[] = [];
+    const batchQueue: number[] = [];
+    const forbiddenRecorders = new Set(
+      [this.owner, this.executor, OBSERVER, OBSERVER_SENDER].map((a) => a.toLowerCase()),
+    );
+
+    for (let i = 0; i < inputs.length; i++) {
+      const compiled = compileStartupPrefix(inputs[i]!, this.executor);
+      if (forbiddenRecorders.has(compiled.recorder.toLowerCase())) {
+        throw new Error("startup prefix observer collision");
+      }
+      const batchItem = buildStartupBatchItem(compiled, this.preferRawEntry);
+      if (!batchItem) {
+        standaloneIndices.push(i);
+      } else {
+        prepared.set(i, batchItem);
+        batchQueue.push(i);
+      }
+    }
+
+    const maxCallsPerSim = Math.max(
+      1,
+      Math.min(STARTUP_BATCH_MAX_CALLS_PER_SIM, Number(context.header.gasLimit / TX_GAS)),
+    );
+    const templateSaved = batchQueue.length > 0
+      ? buildEthSimulateV1ExecutionInput({
+          source: context.source,
+          header: context.header,
+          executor: this.executor,
+          owner: this.owner,
+          profitToken: this.executor,
+          scriptHex: "0x05",
+          ...(this.executorRuntimeCode ? { executorRuntimeCode: this.executorRuntimeCode } : {}),
+        })
+      : undefined;
+
+    while (batchQueue.length > 0) {
+      if (batchQueue.length === 1) {
+        standaloneIndices.push(batchQueue.shift()!);
+        break;
+      }
+      const callChunks: number[][] = [];
+      for (let c = 0; c < maxCallsPerSim && batchQueue.length > 0; c++) {
+        callChunks.push(batchQueue.splice(0, STARTUP_BATCH_MAX_ITEMS_PER_CALL));
+      }
+      const key = `0x${randomBytes(32).toString("hex")}`;
+      const block = templateSaved!.simulateParams[0].blockStateCalls[0];
+      const recorderCode = buildBatchRecorderCode(this.executor, this.owner);
+      const stateOverrides: Record<string, unknown> = {
+        [this.owner]: {
+          balance: hex(OWNER_GAS_BALANCE),
+          code: buildBatchProbeOwnerCode(this.executor),
+        },
+        [this.executor]: {
+          balance: "0x0",
+          ...(this.executorRuntimeCode ? { code: this.executorRuntimeCode.code } : {}),
+          stateDiff: { [HOP_DIAGNOSTIC_SLOT]: key },
+        },
+      };
+      const calls = callChunks.map((chunk) => {
+        const items = chunk.map((idx) => {
+          const item = prepared.get(idx)!;
+          stateOverrides[item.compiled.recorder] = { code: recorderCode };
+          return item;
+        });
+        return {
+          from: this.owner,
+          to: this.owner,
+          data: encodeStartupBatchCalldata(items, STARTUP_BATCH_ITEM_GAS_CAP),
+          value: "0x0",
+          gas: hex(TX_GAS),
+          gasPrice: block.blockOverrides.baseFeePerGas,
+        };
+      });
+      const params = [
+        {
+          ...templateSaved!.simulateParams[0],
+          blockStateCalls: [{ ...block, stateOverrides, calls }],
+        },
+        templateSaved!.simulateParams[1],
+      ];
+
+      const simBlock = await this.withRpc(control, async (request) =>
+        checkedBlock(
+          await request(1, "eth_simulateV1", params),
+          templateSaved!.source.hash,
+          block.blockOverrides,
+          calls.length,
+        ),
+      );
+
+      const retryTail: number[] = [];
+      for (let c = 0; c < callChunks.length; c++) {
+        const chunk = callChunks[c]!;
+        const main = parseCall(simBlock.calls[c], TX_GAS);
+        if (main.status !== "0x1") {
+          for (const idx of chunk) standaloneIndices.push(idx);
+          continue;
+        }
+        const chunkItems = chunk.map((idx) => prepared.get(idx)!);
+        const decoded = decodeStartupBatchReturnData(
+          main.returnData as string,
+          chunkItems,
+          key,
+          STARTUP_BATCH_ITEM_GAS_CAP,
+        );
+        for (let j = 0; j < decoded.length; j++) {
+          const idx = chunk[j]!;
+          const out = decoded[j]!;
+          if (out.nearGasCap) {
+            standaloneIndices.push(idx);
+            continue;
+          }
+          const comp = chunkItems[j]!.compiled;
+          results[idx] = Object.freeze({
+            kind: out.ok ? ("success" as const) : ("revert" as const),
+            returnData: out.returnData,
+            gasUsed: out.gasUsed,
+            targetBlock: templateSaved!.source.number + 1,
+            scriptHash: keccak256(comp.scriptHex),
+            inputFundingMode: "native-prefix" as const,
+            receipts: out.receipts,
+            ...(out.ok || !out.failure ? {} : { failure: out.failure }),
+          });
+        }
+        if (decoded.length === 0) {
+          standaloneIndices.push(chunk[0]!);
+          for (let j = 1; j < chunk.length; j++) retryTail.push(chunk[j]!);
+        } else if (decoded.length < chunk.length) {
+          for (let j = decoded.length; j < chunk.length; j++) retryTail.push(chunk[j]!);
+        }
+      }
+      if (retryTail.length > 0) {
+        batchQueue.unshift(...retryTail);
+      }
+    }
+
+    if (standaloneIndices.length > 0) {
+      await Promise.all(
+        standaloneIndices.map(async (idx) => {
+          results[idx] = await this.simulateStartupPrefix({ ...inputs[idx]!, ...context }, control);
+        }),
+      );
+    }
+    return results.map((r) => {
+      if (!r) throw new Error("missing batch startup prefix simulation result");
+      return r;
     });
   }
 
