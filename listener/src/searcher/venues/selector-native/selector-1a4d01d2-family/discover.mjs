@@ -1,23 +1,43 @@
-// Curve remove_liquidity_one_coin: LP burn + one coin out.
-const selector='0x1a4d01d2',eventTopic0='0x6f48129db1f37ccb9cc5dd7e119cb32750cabdf75b48375d730d26ce3659bbe1',transferTopic='0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef',zero='0x0000000000000000000000000000000000000000';
+// Curve remove_liquidity_one_coin (0x1a4d01d2): single LP burn (internal or external LP token) + single ERC-20 coin transfer out.
+const selector='0x1a4d01d2';
+const transferTopic='0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef',zero='0x0000000000000000000000000000000000000000';
 const word=(d,i)=>d?.slice(2+i*64,2+(i+1)*64);
-const uint=w=>/^[0-9a-f]{64}$/.test(w)?BigInt('0x'+w):undefined;
-const addr=w=>/^0{24}[a-f0-9]{40}$/.test(w)?'0x'+w.slice(24):null;
+const argWord=(d,i)=>d?.slice(10+i*64,10+(i+1)*64);
+const uint=w=>typeof w==='string'&&/^[0-9a-f]{64}$/.test(w)?BigInt('0x'+w):undefined;
+const addr=w=>typeof w==='string'&&/^0{24}[a-f0-9]{40}$/.test(w)?'0x'+w.slice(24):null;
 const topicAddr=t=>typeof t==='string'&&/^0x[0-9a-f]{64}$/.test(t)?addr(t.slice(2)):null;
+const isSub=(o,n)=>o===n||(n.path===''?o.path!=='':o.path.startsWith(n.path+','));
+function scope(ctx,n,l){
+ const os=l&&ctx.owners.get(l);if(!os||!os.size)return null;
+ const sub=[];let exclusive=true,otherSame=true;
+ for(const o of os){if(isSub(o,n))sub.push(o);else{exclusive=false;if(o.selector!==selector||o.target!==n.target)otherSame=false;}}
+ return sub.length?{log:l,sub,exclusive,otherSame}:null;
+}
+function pickOne(xs){
+ if(xs.length===1)return xs[0];
+ const ex=xs.filter(x=>x.exclusive);
+ return ex.length===1&&xs.every(x=>x.exclusive||x.otherSame)?ex[0]:undefined;
+}
 export function discover(n,c,ctx){
- if(n.kind!=='call'||n.selector!==selector)return;
- const ev=ctx.uniqueLog(n,eventTopic0,(f,l)=>f===n&&l.emitter===n.target&&l.topics.length===2&&l.data?.length===2+4*64);
- if(!ev)return;
- let input,output;
+ if(n.kind!=='call'||n.selector!==selector||typeof n.input!=='string'||n.input.length<202||(n.value&&BigInt(n.value)!==0n))return;
+ const burnAmt=uint(argWord(n.input,0)),coinIdx=uint(argWord(n.input,1)),minOut=uint(argWord(n.input,2));
+ if(!burnAmt||coinIdx===undefined||coinIdx>7n||minOut===undefined)return;
+ const recv=n.sender;
+ if(!recv||recv===zero||recv===n.target)return;
+ const ins=[],outs=[];
  for(const l of ctx.byTopic.get(transferTopic)??[]){
-  if(l.topics.length!==3||!l.data||l.data.length!==66)continue;
-  const from=topicAddr(l.topics[1]),to=topicAddr(l.topics[2]),a=word(l.data,0);
-  if(!from||!to||from===to||!uint(a))continue;
-  if(l.emitter===n.target&&to===zero)input={log:l,token:n.target,amount:BigInt('0x'+a)};
-  if(l.emitter!==n.target&&from===n.target)output={log:l,token:l.emitter,amount:BigInt('0x'+a)};
+  if(l.topics.length!==3||l.data?.length!==66)continue;
+  const from=topicAddr(l.topics[1]),to=topicAddr(l.topics[2]),v=uint(word(l.data,0));
+  if(!from||!to||from===to||!v)continue;
+  if(to===zero&&v===burnAmt){const s=scope(ctx,n,l);if(s)ins.push({...s,token:l.emitter,amount:v});}
+  else if(from===n.target&&to===recv&&l.emitter!==n.target){const s=scope(ctx,n,l);if(s)outs.push({...s,token:l.emitter,amount:v});}
  }
- if(!input||!output)return;
+ const i=pickOne(ins),o=pickOne(outs);
+ if(!i||!o||i.token===o.token||o.amount<minOut)return;
+ let placed=false;
+ for(const io of i.sub){for(const oo of o.sub){if(ctx.model.canPlace(new Map([[i.log,io],[o.log,oo]]))){placed=true;break;}}if(placed)break;}
+ if(!placed)return;
  return {selector:n.selector,callPath:n.path,selectorTarget:n.target,poolAddress:n.target,poolId:null,innerSwapPath:null,
-  tokenIn:n.target,tokenOut:output.token,receiptIndices:[input.log.idx,output.log.idx,ev.idx].join(','),receiptRoles:['in','out','event'],
-  evidence:'curve-remove-liquidity-one',amountVenueInRaw:String(input.amount),amountPayerInRaw:String(input.amount),amountPoolOutRaw:String(output.amount),amountReceivedOutRaw:String(output.amount)};
+  tokenIn:i.token,tokenOut:o.token,receiptIndices:[i.log.idx,o.log.idx].join(','),receiptRoles:['in','out'],
+  evidence:'curve-remove-liquidity-one',amountVenueInRaw:String(i.amount),amountPayerInRaw:String(i.amount),amountPoolOutRaw:String(o.amount),amountReceivedOutRaw:String(o.amount)};
 }

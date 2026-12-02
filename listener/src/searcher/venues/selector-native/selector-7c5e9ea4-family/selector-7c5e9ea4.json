@@ -7,5 +7,5 @@
     "enabled": true,
     "envKey": "SEARCHER_FAMILY_SELECTOR_7C5E9EA4_ENABLED"
   },
-  "unsupportedReason": "Historical capture/discovery selector has no matching entry in the original Exact execution programs; its observations remain unverified."
+  "unsupportedReason": "Exact-output Balancer V1 BPool swap (tokenAmountOut specified with maxAmountIn cap rather than exact input); exact-input equivalent on the same pools is adapted at 0x8201aa3f swapExactAmountIn."
 }

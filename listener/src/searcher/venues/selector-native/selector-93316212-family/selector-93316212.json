@@ -4,33 +4,292 @@
   "signature": "function swap(address, address, address) returns (uint256)",
   "domain": "swap",
   "activation": {
-    "enabled": false,
+    "enabled": true,
     "envKey": "SEARCHER_FAMILY_SELECTOR_93316212_ENABLED"
+  },
+  "directState": {
+    "pool": "edge.poolAddress",
+    "assets": [
+      "edge.tokenIn",
+      "edge.tokenOut"
+    ],
+    "watch": "pool-touch",
+    "on": [
+      "call-target",
+      "log-emitter",
+      "asset-transfer-endpoint"
+    ],
+    "unclassifiedWatch": "each-block",
+    "discoveryRuleHash": "482c5a342708b0a82532db7168e7c43895523e60ecc459fa3223ec6dab1d20c2"
   },
   "programs": [
     {
-      "parameters": [
-        {
-          "path": [
-            0
+      "type": "independentIdentity",
+      "values": {
+        "abi": {
+          "endpointRead0": [
+            "function whitelistedTokens(address) view returns (bool)"
           ],
-          "role": "tokenIn"
-        },
-        {
-          "path": [
-            1
+          "endpointRead1": [
+            "function whitelistedTokens(address) view returns (bool)"
           ],
-          "role": "tokenOut"
-        },
-        {
-          "path": [
-            2
-          ],
-          "role": "recipient"
+          "endpointRead2": [
+            "function isSwapEnabled() view returns (bool)"
+          ]
         }
-      ],
+      },
+      "binding": {
+        "flow": {
+          "version": 1,
+          "steps": [
+            {
+              "id": "identity",
+              "requirements": {
+                "transports": [
+                  "eth-call"
+                ]
+              },
+              "requests": [
+                {
+                  "id": "identity:ep0",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "endpointRead0",
+                      "whitelistedTokens(address)",
+                      [
+                        "$scope.tokenIn"
+                      ]
+                    ]
+                  },
+                  "completion": "return-data"
+                },
+                {
+                  "id": "identity:ep1",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "endpointRead1",
+                      "whitelistedTokens(address)",
+                      [
+                        "$scope.tokenOut"
+                      ]
+                    ]
+                  },
+                  "completion": "return-data"
+                },
+                {
+                  "id": "identity:ep2",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "endpointRead2",
+                      "isSwapEnabled()",
+                      []
+                    ]
+                  },
+                  "completion": "return-data"
+                }
+              ],
+              "decode": [
+                {
+                  "let": "r",
+                  "value": {
+                    "ep0": {
+                      "op": "decodeCanonical",
+                      "args": [
+                        "endpointRead0",
+                        "whitelistedTokens(address)",
+                        {
+                          "op": "get",
+                          "args": [
+                            {
+                              "op": "returned",
+                              "args": [
+                                "identity:ep0"
+                              ]
+                            },
+                            "data"
+                          ]
+                        },
+                        0
+                      ]
+                    },
+                    "ep1": {
+                      "op": "decodeCanonical",
+                      "args": [
+                        "endpointRead1",
+                        "whitelistedTokens(address)",
+                        {
+                          "op": "get",
+                          "args": [
+                            {
+                              "op": "returned",
+                              "args": [
+                                "identity:ep1"
+                              ]
+                            },
+                            "data"
+                          ]
+                        },
+                        0
+                      ]
+                    },
+                    "ep2": {
+                      "op": "decodeCanonical",
+                      "args": [
+                        "endpointRead2",
+                        "isSwapEnabled()",
+                        {
+                          "op": "get",
+                          "args": [
+                            {
+                              "op": "returned",
+                              "args": [
+                                "identity:ep2"
+                              ]
+                            },
+                            "data"
+                          ]
+                        },
+                        0
+                      ]
+                    }
+                  }
+                },
+                {
+                  "assert": {
+                    "op": "eq",
+                    "args": [
+                      "$r.ep0",
+                      true
+                    ]
+                  },
+                  "error": "identity check failed: whitelistedTokens"
+                },
+                {
+                  "assert": {
+                    "op": "eq",
+                    "args": [
+                      "$r.ep1",
+                      true
+                    ]
+                  },
+                  "error": "identity check failed: whitelistedTokens"
+                },
+                {
+                  "assert": {
+                    "op": "eq",
+                    "args": [
+                      "$r.ep2",
+                      true
+                    ]
+                  },
+                  "error": "identity check failed: isSwapEnabled"
+                },
+                {
+                  "return": {
+                    "direction": "vault-spot-swap",
+                    "tokenIn": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            "$scope.tokenIn"
+                          ]
+                        }
+                      ]
+                    },
+                    "tokenOut": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            "$scope.tokenOut"
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                }
+              ]
+            }
+          ],
+          "result": "$steps.identity"
+        },
+        "descriptor": {
+          "direction": "vault-spot-swap",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$binding.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$binding.tokenOut"
+            ]
+          }
+        }
+      },
+      "checks": [
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenIn",
+              "$scope.tokenIn"
+            ]
+          },
+          "error": "identity input differs from edge"
+        },
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenOut",
+              "$scope.tokenOut"
+            ]
+          },
+          "error": "identity output differs from edge"
+        }
+      ]
+    },
+    {
+      "type": "execution",
+      "resourceValues": {
+        "inputs": [
+          "sqlEdge"
+        ]
+      },
+      "routes": {
+        "directions": [
+          {
+            "id": "swap",
+            "enabled": true,
+            "tokenIn": "$descriptor.tokenIn",
+            "tokenOut": "$descriptor.tokenOut",
+            "taxonomy": {
+              "slotKind": "swap"
+            }
+          }
+        ],
+        "resource": {
+          "target": "$descriptor.target"
+        }
+      },
       "execution": {
         "version": 2,
+        "requireCanonicalSource": true,
         "settlement": {
           "directOutput": true
         },
@@ -45,7 +304,7 @@
             "static": true,
             "call": {
               "target": "$route.tokenIn",
-              "signature": "function balanceOf(address) view returns(uint256)",
+              "signature": "function balanceOf(address) view returns (uint256)",
               "args": [
                 "$target"
               ],
@@ -59,7 +318,7 @@
             "static": true,
             "call": {
               "target": "$target",
-              "signature": "function tokenBalances(address) view returns(uint256)",
+              "signature": "function tokenBalances(address) view returns (uint256)",
               "args": [
                 "$route.tokenIn"
               ],
@@ -83,7 +342,7 @@
             "id": "pay",
             "call": {
               "target": "$route.tokenIn",
-              "signature": "function transfer(address,uint256)",
+              "signature": "function transfer(address, uint256)",
               "args": [
                 "$target",
                 {
@@ -106,7 +365,7 @@
             "id": "swap",
             "call": {
               "target": "$target",
-              "signature": "function swap(address,address,address) returns(uint256)",
+              "signature": "function swap(address, address, address) returns (uint256)",
               "args": [
                 "$route.tokenIn",
                 "$route.tokenOut",
@@ -122,7 +381,7 @@
             "static": true,
             "call": {
               "target": "$target",
-              "signature": "function tokenBalances(address) view returns(uint256)",
+              "signature": "function tokenBalances(address) view returns (uint256)",
               "args": [
                 "$route.tokenIn"
               ],
@@ -136,7 +395,7 @@
             "static": true,
             "call": {
               "target": "$route.tokenIn",
-              "signature": "function balanceOf(address) view returns(uint256)",
+              "signature": "function balanceOf(address) view returns (uint256)",
               "args": [
                 "$target"
               ],
@@ -170,16 +429,10 @@
             "kind": "credit",
             "token": "$route.tokenOut",
             "account": "$recipient",
-            "minimum": "$minAmountOut",
             "equals": {
               "runtime": "output"
-            }
-          },
-          {
-            "kind": "unchanged-token",
-            "token": "$route.tokenIn",
-            "account": "$recipient",
-            "when": "$externalRecipient"
+            },
+            "minimum": "$minAmountOut"
           },
           {
             "kind": "unchanged-token",
@@ -188,14 +441,57 @@
             "when": "$externalRecipient"
           },
           {
+            "kind": "unchanged-token",
+            "token": "$route.tokenIn",
+            "account": "$recipient",
+            "when": "$externalRecipient"
+          },
+          {
             "kind": "unchanged-native"
           }
         ]
       },
+      "parameters": [
+        {
+          "path": [
+            0
+          ],
+          "role": "tokenIn"
+        },
+        {
+          "path": [
+            1
+          ],
+          "role": "tokenOut"
+        },
+        {
+          "path": [
+            2
+          ],
+          "role": "recipient"
+        }
+      ],
+      "refreshPolicy": "each-block",
+      "sourceRefreshPolicy": "on-touch",
       "meta": {
         "sourceFamily": "vault-spot",
-        "migrationKey": "typed:vault-spot:pretransfer-accounted",
-        "sourceCommit": "fdb859a9b9b606a38c3b7afa52452752849ee465"
+        "migrationKey": "typed:vault-spot:pretransfer-accounted"
+      },
+      "projection": {
+        "descriptor": {
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenOut"
+            ]
+          }
+        }
       }
     }
   ]

@@ -13,10 +13,6 @@
       "tokenOut": "$scope.tokenOut",
       "checks": [
         {
-          "call": "function changesEnabled() view returns (bool)",
-          "equals": true
-        },
-        {
           "call": "function weights(address) view returns (uint256)",
           "args": [
             "$scope.tokenIn"
@@ -29,6 +25,330 @@
             "$scope.tokenOut"
           ],
           "min": 1
+        }
+      ]
+    },
+    {
+      "id": "bancor-smart-to-0",
+      "tokenIn": "function token() view returns (address)",
+      "tokenOut": {
+        "call": "function connectorTokens(uint256) view returns (address)",
+        "args": [
+          0
+        ]
+      },
+      "checks": [
+        {
+          "call": "function conversionsEnabled() view returns (bool)",
+          "equals": true
+        }
+      ]
+    },
+    {
+      "id": "bancor-0-to-smart",
+      "tokenIn": {
+        "call": "function connectorTokens(uint256) view returns (address)",
+        "args": [
+          0
+        ]
+      },
+      "tokenOut": "function token() view returns (address)",
+      "checks": [
+        {
+          "call": "function conversionsEnabled() view returns (bool)",
+          "equals": true
+        }
+      ]
+    },
+    {
+      "id": "bancor-0-to-1",
+      "tokenIn": {
+        "call": "function connectorTokens(uint256) view returns (address)",
+        "args": [
+          0
+        ]
+      },
+      "tokenOut": {
+        "call": "function connectorTokens(uint256) view returns (address)",
+        "args": [
+          1
+        ]
+      },
+      "checks": [
+        {
+          "call": "function conversionsEnabled() view returns (bool)",
+          "equals": true
+        }
+      ]
+    },
+    {
+      "id": "bancor-1-to-0",
+      "tokenIn": {
+        "call": "function connectorTokens(uint256) view returns (address)",
+        "args": [
+          1
+        ]
+      },
+      "tokenOut": {
+        "call": "function connectorTokens(uint256) view returns (address)",
+        "args": [
+          0
+        ]
+      },
+      "checks": [
+        {
+          "call": "function conversionsEnabled() view returns (bool)",
+          "equals": true
+        }
+      ]
+    },
+    {
+      "id": "bancor-0-to-2",
+      "tokenIn": {
+        "call": "function connectorTokens(uint256) view returns (address)",
+        "args": [
+          0
+        ]
+      },
+      "tokenOut": {
+        "call": "function connectorTokens(uint256) view returns (address)",
+        "args": [
+          2
+        ]
+      },
+      "checks": [
+        {
+          "call": "function conversionsEnabled() view returns (bool)",
+          "equals": true
+        },
+        {
+          "call": "function connectorTokenCount() view returns (uint16)",
+          "min": 3
+        }
+      ]
+    },
+    {
+      "id": "bancor-2-to-0",
+      "tokenIn": {
+        "call": "function connectorTokens(uint256) view returns (address)",
+        "args": [
+          2
+        ]
+      },
+      "tokenOut": {
+        "call": "function connectorTokens(uint256) view returns (address)",
+        "args": [
+          0
+        ]
+      },
+      "checks": [
+        {
+          "call": "function conversionsEnabled() view returns (bool)",
+          "equals": true
+        },
+        {
+          "call": "function connectorTokenCount() view returns (uint16)",
+          "min": 3
+        }
+      ]
+    },
+    {
+      "id": "bancor-1-to-2",
+      "tokenIn": {
+        "call": "function connectorTokens(uint256) view returns (address)",
+        "args": [
+          1
+        ]
+      },
+      "tokenOut": {
+        "call": "function connectorTokens(uint256) view returns (address)",
+        "args": [
+          2
+        ]
+      },
+      "checks": [
+        {
+          "call": "function conversionsEnabled() view returns (bool)",
+          "equals": true
+        },
+        {
+          "call": "function connectorTokenCount() view returns (uint16)",
+          "min": 3
+        }
+      ]
+    },
+    {
+      "id": "bancor-2-to-1",
+      "tokenIn": {
+        "call": "function connectorTokens(uint256) view returns (address)",
+        "args": [
+          2
+        ]
+      },
+      "tokenOut": {
+        "call": "function connectorTokens(uint256) view returns (address)",
+        "args": [
+          1
+        ]
+      },
+      "checks": [
+        {
+          "call": "function conversionsEnabled() view returns (bool)",
+          "equals": true
+        },
+        {
+          "call": "function connectorTokenCount() view returns (uint16)",
+          "min": 3
+        }
+      ]
+    },
+    {
+      "id": "bancor-0-to-3",
+      "tokenIn": {
+        "call": "function connectorTokens(uint256) view returns (address)",
+        "args": [
+          0
+        ]
+      },
+      "tokenOut": {
+        "call": "function connectorTokens(uint256) view returns (address)",
+        "args": [
+          3
+        ]
+      },
+      "checks": [
+        {
+          "call": "function conversionsEnabled() view returns (bool)",
+          "equals": true
+        },
+        {
+          "call": "function connectorTokenCount() view returns (uint16)",
+          "min": 4
+        }
+      ]
+    },
+    {
+      "id": "bancor-3-to-0",
+      "tokenIn": {
+        "call": "function connectorTokens(uint256) view returns (address)",
+        "args": [
+          3
+        ]
+      },
+      "tokenOut": {
+        "call": "function connectorTokens(uint256) view returns (address)",
+        "args": [
+          0
+        ]
+      },
+      "checks": [
+        {
+          "call": "function conversionsEnabled() view returns (bool)",
+          "equals": true
+        },
+        {
+          "call": "function connectorTokenCount() view returns (uint16)",
+          "min": 4
+        }
+      ]
+    },
+    {
+      "id": "bancor-1-to-3",
+      "tokenIn": {
+        "call": "function connectorTokens(uint256) view returns (address)",
+        "args": [
+          1
+        ]
+      },
+      "tokenOut": {
+        "call": "function connectorTokens(uint256) view returns (address)",
+        "args": [
+          3
+        ]
+      },
+      "checks": [
+        {
+          "call": "function conversionsEnabled() view returns (bool)",
+          "equals": true
+        },
+        {
+          "call": "function connectorTokenCount() view returns (uint16)",
+          "min": 4
+        }
+      ]
+    },
+    {
+      "id": "bancor-3-to-1",
+      "tokenIn": {
+        "call": "function connectorTokens(uint256) view returns (address)",
+        "args": [
+          3
+        ]
+      },
+      "tokenOut": {
+        "call": "function connectorTokens(uint256) view returns (address)",
+        "args": [
+          1
+        ]
+      },
+      "checks": [
+        {
+          "call": "function conversionsEnabled() view returns (bool)",
+          "equals": true
+        },
+        {
+          "call": "function connectorTokenCount() view returns (uint16)",
+          "min": 4
+        }
+      ]
+    },
+    {
+      "id": "bancor-2-to-3",
+      "tokenIn": {
+        "call": "function connectorTokens(uint256) view returns (address)",
+        "args": [
+          2
+        ]
+      },
+      "tokenOut": {
+        "call": "function connectorTokens(uint256) view returns (address)",
+        "args": [
+          3
+        ]
+      },
+      "checks": [
+        {
+          "call": "function conversionsEnabled() view returns (bool)",
+          "equals": true
+        },
+        {
+          "call": "function connectorTokenCount() view returns (uint16)",
+          "min": 4
+        }
+      ]
+    },
+    {
+      "id": "bancor-3-to-2",
+      "tokenIn": {
+        "call": "function connectorTokens(uint256) view returns (address)",
+        "args": [
+          3
+        ]
+      },
+      "tokenOut": {
+        "call": "function connectorTokens(uint256) view returns (address)",
+        "args": [
+          2
+        ]
+      },
+      "checks": [
+        {
+          "call": "function conversionsEnabled() view returns (bool)",
+          "equals": true
+        },
+        {
+          "call": "function connectorTokenCount() view returns (uint16)",
+          "min": 4
         }
       ]
     }

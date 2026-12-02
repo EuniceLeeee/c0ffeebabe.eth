@@ -1,0 +1,26 @@
+import { existsSync } from 'node:fs';
+
+const coreUrl = [
+  new URL('../listener/src/searcher/protocol-acceptance-guard-core.mjs', import.meta.url),
+  new URL('./runtime/listener/src/searcher/protocol-acceptance-guard-core.mjs', import.meta.url),
+].find((candidate) => existsSync(candidate));
+
+if (!coreUrl) {
+  throw new Error('protocol-acceptance-guard: unable to locate protocol-acceptance-guard-core.mjs');
+}
+
+export const {
+  ACCEPTANCE_MAX_LAUNCH_AGE_BLOCKS,
+  ACCEPTANCE_RECEIPT_FILENAME,
+  ACCEPTANCE_REFRESH_INTERVAL_BLOCKS,
+  DEFAULT_PROTOCOL_ACCEPTANCE_ROOT,
+  assertProtocolAcceptanceLaunchReady,
+  computeFamilySemanticDigest,
+  computeIndependentProgramHash,
+  diffAcceptanceWork,
+  discoverAdaptedSelectorFamilies,
+  readAcceptanceReceipt,
+  resolveAcceptanceLayout,
+  resolveUnifiedAcceptanceRuntimeInputs,
+  writeAcceptanceReceiptAtomic,
+} = await import(coreUrl.href);

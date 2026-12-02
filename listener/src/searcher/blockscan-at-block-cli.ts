@@ -806,7 +806,8 @@ export async function runAtBlock(argv: string[]): Promise<void> {
     }
     const executionEntry = (scriptHex: string) => rawEntry && canUseRawExecuteCalldata(ethers.getBytes(scriptHex))
       ? { executionEntry: "raw" as const } : {};
-    const directSimulator = sourceSimulator ?? Object.assign(new EthSimulateV1Simulator(rpcUrl, executor, owner, finalSimulationExecutorRuntimeCode, rawEntry, chainDiagnosticCode),
+    const directSimulator = sourceSimulator ?? Object.assign(new EthSimulateV1Simulator(rpcUrl, executor, owner, finalSimulationExecutorRuntimeCode, rawEntry, chainDiagnosticCode,
+      { solverBatchProbe: process.env.SEARCHER_SOLVER_BATCH_PROBE !== "0" }),
     { concurrency: benchmark ? liveSettings.finalSimulationConcurrency : 1 });
     // Observe the production simulator; do not add a candidate/trial scheduler.
     const simulate = directSimulator.simulate.bind(directSimulator);

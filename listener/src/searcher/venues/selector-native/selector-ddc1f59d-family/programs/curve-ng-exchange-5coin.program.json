@@ -1,0 +1,661 @@
+{
+  "format": "selector-program/v1",
+  "id": "curve-ng-exchange-5coin",
+  "allowNativeToken": true,
+  "steps": [
+    {
+      "id": "prepTokens",
+      "math": {
+        "model": "prepTokens",
+        "inputs": {
+          "tokenIn": {
+            "op": "uint",
+            "args": [
+              "$route.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "uint",
+            "args": [
+              "$route.tokenOut"
+            ]
+          }
+        },
+        "outputs": {
+          "tIn": "tIn",
+          "tOut": "tOut"
+        }
+      }
+    },
+    {
+      "id": "coin4",
+      "static": true,
+      "call": {
+        "target": "$target",
+        "signature": "function coins(uint256) view returns (address)",
+        "args": [
+          4
+        ],
+        "save": {
+          "c4": 0
+        }
+      }
+    },
+    {
+      "id": "coin3",
+      "static": true,
+      "call": {
+        "target": "$target",
+        "signature": "function coins(uint256) view returns (address)",
+        "args": [
+          3
+        ],
+        "save": {
+          "c3": 0
+        }
+      }
+    },
+    {
+      "id": "pack43",
+      "math": {
+        "model": "hornerStart",
+        "inputs": {
+          "hi": {
+            "runtime": "c4"
+          },
+          "lo": {
+            "runtime": "c3"
+          },
+          "tIn": {
+            "runtime": "tIn"
+          },
+          "tOut": {
+            "runtime": "tOut"
+          }
+        },
+        "outputs": {
+          "idxIn": "idxIn3",
+          "hitIn": "hitIn3",
+          "idxOut": "idxOut3",
+          "hitOut": "hitOut3"
+        }
+      }
+    },
+    {
+      "id": "coin2",
+      "static": true,
+      "call": {
+        "target": "$target",
+        "signature": "function coins(uint256) view returns (address)",
+        "args": [
+          2
+        ],
+        "save": {
+          "c2": 0
+        }
+      }
+    },
+    {
+      "id": "pack2",
+      "math": {
+        "model": "hornerStep",
+        "inputs": {
+          "coin": {
+            "runtime": "c2"
+          },
+          "idxIn": {
+            "runtime": "idxIn3"
+          },
+          "hitIn": {
+            "runtime": "hitIn3"
+          },
+          "idxOut": {
+            "runtime": "idxOut3"
+          },
+          "hitOut": {
+            "runtime": "hitOut3"
+          },
+          "tIn": {
+            "runtime": "tIn"
+          },
+          "tOut": {
+            "runtime": "tOut"
+          }
+        },
+        "outputs": {
+          "nextIdxIn": "idxIn2",
+          "nextHitIn": "hitIn2",
+          "nextIdxOut": "idxOut2",
+          "nextHitOut": "hitOut2"
+        }
+      }
+    },
+    {
+      "id": "coin1",
+      "static": true,
+      "call": {
+        "target": "$target",
+        "signature": "function coins(uint256) view returns (address)",
+        "args": [
+          1
+        ],
+        "save": {
+          "c1": 0
+        }
+      }
+    },
+    {
+      "id": "pack1",
+      "math": {
+        "model": "hornerStep",
+        "inputs": {
+          "coin": {
+            "runtime": "c1"
+          },
+          "idxIn": {
+            "runtime": "idxIn2"
+          },
+          "hitIn": {
+            "runtime": "hitIn2"
+          },
+          "idxOut": {
+            "runtime": "idxOut2"
+          },
+          "hitOut": {
+            "runtime": "hitOut2"
+          },
+          "tIn": {
+            "runtime": "tIn"
+          },
+          "tOut": {
+            "runtime": "tOut"
+          }
+        },
+        "outputs": {
+          "nextIdxIn": "idxIn1",
+          "nextHitIn": "hitIn1",
+          "nextIdxOut": "idxOut1",
+          "nextHitOut": "hitOut1"
+        }
+      }
+    },
+    {
+      "id": "coin0",
+      "static": true,
+      "call": {
+        "target": "$target",
+        "signature": "function coins(uint256) view returns (address)",
+        "args": [
+          0
+        ],
+        "save": {
+          "c0": 0
+        }
+      }
+    },
+    {
+      "id": "pack0",
+      "math": {
+        "model": "hornerStep",
+        "inputs": {
+          "coin": {
+            "runtime": "c0"
+          },
+          "idxIn": {
+            "runtime": "idxIn1"
+          },
+          "hitIn": {
+            "runtime": "hitIn1"
+          },
+          "idxOut": {
+            "runtime": "idxOut1"
+          },
+          "hitOut": {
+            "runtime": "hitOut1"
+          },
+          "tIn": {
+            "runtime": "tIn"
+          },
+          "tOut": {
+            "runtime": "tOut"
+          }
+        },
+        "outputs": {
+          "nextIdxIn": "indexIn",
+          "nextHitIn": "hitIn",
+          "nextIdxOut": "indexOut",
+          "nextHitOut": "hitOut"
+        },
+        "checks": [
+          {
+            "left": {
+              "runtime": "hitIn"
+            },
+            "operator": "eq",
+            "right": 1
+          },
+          {
+            "left": {
+              "runtime": "hitOut"
+            },
+            "operator": "eq",
+            "right": 1
+          }
+        ]
+      }
+    },
+    {
+      "id": "finalize",
+      "math": {
+        "model": "fiveCoinVerify",
+        "inputs": {
+          "indexIn": {
+            "runtime": "indexIn"
+          },
+          "indexOut": {
+            "runtime": "indexOut"
+          }
+        },
+        "outputs": {
+          "usesCoin4": "usesCoin4",
+          "same": "same"
+        },
+        "checks": [
+          {
+            "left": {
+              "runtime": "usesCoin4"
+            },
+            "operator": "gte",
+            "right": 1
+          },
+          {
+            "left": {
+              "runtime": "same"
+            },
+            "operator": "eq",
+            "right": 0
+          }
+        ]
+      }
+    },
+    {
+      "id": "exchangeNative",
+      "when": {
+        "op": "sameAddress",
+        "args": [
+          "$route.tokenIn",
+          "0x0000000000000000000000000000000000000000"
+        ]
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function exchange(int128, int128, uint256, uint256, address) payable",
+        "args": [
+          {
+            "runtime": "indexIn"
+          },
+          {
+            "runtime": "indexOut"
+          },
+          {
+            "runtime": "amountIn"
+          },
+          "$minAmountOut",
+          "$recipient"
+        ],
+        "value": {
+          "runtime": "amountIn"
+        }
+      }
+    },
+    {
+      "id": "exchangeErc20",
+      "when": {
+        "op": "not",
+        "args": [
+          {
+            "op": "sameAddress",
+            "args": [
+              "$route.tokenIn",
+              "0x0000000000000000000000000000000000000000"
+            ]
+          }
+        ]
+      },
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "verifyAllowance": true
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function exchange(int128, int128, uint256, uint256, address)",
+        "args": [
+          {
+            "runtime": "indexIn"
+          },
+          {
+            "runtime": "indexOut"
+          },
+          {
+            "runtime": "amountIn"
+          },
+          "$minAmountOut",
+          "$recipient"
+        ]
+      }
+    }
+  ],
+  "runtimeMath": {
+    "version": 1,
+    "entries": {
+      "prepTokens": {
+        "model": "curve:prep-tokens",
+        "version": 1
+      },
+      "hornerStart": {
+        "model": "curve:horner-start",
+        "version": 1
+      },
+      "hornerStep": {
+        "model": "curve:horner-step",
+        "version": 1
+      },
+      "fiveCoinVerify": {
+        "model": "curve:5coin-verify",
+        "version": 1
+      }
+    },
+    "models": [
+      {
+        "id": "curve:prep-tokens",
+        "version": 1,
+        "inputs": [
+          "tokenIn",
+          "tokenOut"
+        ],
+        "outputs": [
+          "tIn",
+          "tOut"
+        ],
+        "operations": [
+          {
+            "name": "inZ",
+            "op": "eq",
+            "left": {
+              "input": "tokenIn"
+            },
+            "right": {
+              "constant": "0"
+            }
+          },
+          {
+            "name": "inS",
+            "op": "mul",
+            "left": {
+              "local": "inZ"
+            },
+            "right": {
+              "constant": "1364068194842176056990105843868530818345537040110"
+            }
+          },
+          {
+            "name": "tIn",
+            "op": "add",
+            "left": {
+              "input": "tokenIn"
+            },
+            "right": {
+              "local": "inS"
+            }
+          },
+          {
+            "name": "outZ",
+            "op": "eq",
+            "left": {
+              "input": "tokenOut"
+            },
+            "right": {
+              "constant": "0"
+            }
+          },
+          {
+            "name": "outS",
+            "op": "mul",
+            "left": {
+              "local": "outZ"
+            },
+            "right": {
+              "constant": "1364068194842176056990105843868530818345537040110"
+            }
+          },
+          {
+            "name": "tOut",
+            "op": "add",
+            "left": {
+              "input": "tokenOut"
+            },
+            "right": {
+              "local": "outS"
+            }
+          }
+        ]
+      },
+      {
+        "id": "curve:horner-start",
+        "version": 1,
+        "inputs": [
+          "hi",
+          "lo",
+          "tIn",
+          "tOut"
+        ],
+        "outputs": [
+          "idxIn",
+          "hitIn",
+          "idxOut",
+          "hitOut"
+        ],
+        "operations": [
+          {
+            "name": "idxIn",
+            "op": "eq",
+            "left": {
+              "input": "hi"
+            },
+            "right": {
+              "input": "tIn"
+            }
+          },
+          {
+            "name": "idxOut",
+            "op": "eq",
+            "left": {
+              "input": "hi"
+            },
+            "right": {
+              "input": "tOut"
+            }
+          },
+          {
+            "name": "inLo",
+            "op": "eq",
+            "left": {
+              "input": "lo"
+            },
+            "right": {
+              "input": "tIn"
+            }
+          },
+          {
+            "name": "hitIn",
+            "op": "add",
+            "left": {
+              "local": "idxIn"
+            },
+            "right": {
+              "local": "inLo"
+            }
+          },
+          {
+            "name": "outLo",
+            "op": "eq",
+            "left": {
+              "input": "lo"
+            },
+            "right": {
+              "input": "tOut"
+            }
+          },
+          {
+            "name": "hitOut",
+            "op": "add",
+            "left": {
+              "local": "idxOut"
+            },
+            "right": {
+              "local": "outLo"
+            }
+          }
+        ]
+      },
+      {
+        "id": "curve:horner-step",
+        "version": 1,
+        "inputs": [
+          "coin",
+          "idxIn",
+          "hitIn",
+          "idxOut",
+          "hitOut",
+          "tIn",
+          "tOut"
+        ],
+        "outputs": [
+          "nextIdxIn",
+          "nextHitIn",
+          "nextIdxOut",
+          "nextHitOut"
+        ],
+        "operations": [
+          {
+            "name": "inCoin",
+            "op": "eq",
+            "left": {
+              "input": "coin"
+            },
+            "right": {
+              "input": "tIn"
+            }
+          },
+          {
+            "name": "outCoin",
+            "op": "eq",
+            "left": {
+              "input": "coin"
+            },
+            "right": {
+              "input": "tOut"
+            }
+          },
+          {
+            "name": "nextIdxIn",
+            "op": "add",
+            "left": {
+              "input": "idxIn"
+            },
+            "right": {
+              "input": "hitIn"
+            }
+          },
+          {
+            "name": "nextHitIn",
+            "op": "add",
+            "left": {
+              "input": "hitIn"
+            },
+            "right": {
+              "local": "inCoin"
+            }
+          },
+          {
+            "name": "nextIdxOut",
+            "op": "add",
+            "left": {
+              "input": "idxOut"
+            },
+            "right": {
+              "input": "hitOut"
+            }
+          },
+          {
+            "name": "nextHitOut",
+            "op": "add",
+            "left": {
+              "input": "hitOut"
+            },
+            "right": {
+              "local": "outCoin"
+            }
+          }
+        ]
+      },
+      {
+        "id": "curve:5coin-verify",
+        "version": 1,
+        "inputs": [
+          "indexIn",
+          "indexOut"
+        ],
+        "outputs": [
+          "usesCoin4",
+          "same"
+        ],
+        "operations": [
+          {
+            "name": "uIn4",
+            "op": "eq",
+            "left": {
+              "input": "indexIn"
+            },
+            "right": {
+              "constant": "4"
+            }
+          },
+          {
+            "name": "uOut4",
+            "op": "eq",
+            "left": {
+              "input": "indexOut"
+            },
+            "right": {
+              "constant": "4"
+            }
+          },
+          {
+            "name": "usesCoin4",
+            "op": "add",
+            "left": {
+              "local": "uIn4"
+            },
+            "right": {
+              "local": "uOut4"
+            }
+          },
+          {
+            "name": "same",
+            "op": "eq",
+            "left": {
+              "input": "indexIn"
+            },
+            "right": {
+              "input": "indexOut"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "directOutput": true
+}

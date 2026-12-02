@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import {readFileSync} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {AbiCoder,Interface,ZeroAddress,keccak256} from 'ethers';
-import {sqlSelectorModules} from '../sql-edge-live-producer.js';
 import {sqlDirectionId, type SqlPriceEdge} from '../sql-edge-price-index.js';
 import {issueSqlFamilyAlternatives} from '../venues/selector-native-sql-live-materializer.js';
 import {contradictedCommittedRoute} from '../venues/selector-native-sql-param-guard.js';
 import {VerifiedGetterDecodes,withVerifiedGetterDecodes} from '../venues/declarative-verified-getter-decode.js';
-import {PRODUCTION_STRICT_SHADOW_FAMILY_CAPABILITY_CATALOG as catalog} from '../venues/production-family-composition.js';
+import {defineSelectorFamilyModule} from '../venues/selector-family-module.js';
+import {definedFamilyPluginContractSummary} from '../venues/adapter-family-plugin.js';
+import {FamilyCapabilityCatalog,FAMILY_CAPABILITY_NAMES,capabilityManifestHash} from '../venues/family-capability-catalog.js';
+import {hashCanonical} from '../venues/canonical-value.js';
 import type {SelectorNativeProgram} from '../venues/selector-native-definition.js';
 
 const addr=(s:string)=>'0x'+s.repeat(40),manager='0x000000000004444c5dc75cb358380d2e3de08a90',selector='0x48c89491';
@@ -15,7 +18,14 @@ const types=['address','address','uint24','int24','address'],registry='0xbd21651
 const getter=new Interface(['function poolKeys(bytes25) view returns(address,address,uint24,int24,address)']);
 const swap=new Interface(['function swap((address,address,uint24,int24,address),(bool,int256,uint160),bytes)']);
 const source={number:100,generation:100,hash:'0x'+'ab'.repeat(32)},actors={executor:addr('3'),transactionOrigin:addr('4')};
-const module=sqlSelectorModules.get(selector)!;assert(module.definition.domain==='swap');const def=module.definition;
+const module=defineSelectorFamilyModule(JSON.parse(readFileSync(new URL('./fixtures/legacy-selector-48c89491.json',import.meta.url),'utf8')));
+assert(module.definition.domain==='swap');const def=module.definition;
+const catalogEntries=FAMILY_CAPABILITY_NAMES.map(capability=>({familyId:module.plugin.manifest.familyId,capability,
+  contractVersion:'legacy-param-issuer/v1',contentHash:hashCanonical({family:module.plugin.manifest.familyId,capability}),
+  semanticDependencies:[`contract:${capability}`],provenanceCommit:null}));
+const catalog=new FamilyCapabilityCatalog({modules:[{sourceFile:'fixture/legacy-param-issuer-48c89491.production.ts',plugin:module.plugin,
+  definitionBoundaryHash:definedFamilyPluginContractSummary(module.plugin).definitionBoundaryHash}],
+  generatedManifest:{format:'adapter-family-capabilities-v1',entries:catalogEntries,manifestHash:capabilityManifestHash(catalogEntries)}});
 async function fixture(hook:string){
   const script=(name:string)=>import(new URL('../../../../scripts/selector-execution-param-'+name+'.mjs',import.meta.url).href);
   const {compileSqlExecutionParamPlan}=await script('plan'),{annotateExecutionParams}=await script('observation');

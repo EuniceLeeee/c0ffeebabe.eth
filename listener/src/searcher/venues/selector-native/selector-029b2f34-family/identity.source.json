@@ -13,7 +13,8 @@
         "call": "function coins(uint256) view returns (address)",
         "args": [
           0
-        ]
+        ],
+        "nativeSentinel": "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
       },
       "tokenOut": "$target"
     },
@@ -23,7 +24,8 @@
         "call": "function coins(uint256) view returns (address)",
         "args": [
           1
-        ]
+        ],
+        "nativeSentinel": "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
       },
       "tokenOut": "$target"
     },
@@ -33,7 +35,8 @@
         "call": "function coins(uint256) view returns (address)",
         "args": [
           2
-        ]
+        ],
+        "nativeSentinel": "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
       },
       "tokenOut": "$target"
     },
@@ -43,7 +46,8 @@
         "call": "function coins(uint256) view returns (address)",
         "args": [
           3
-        ]
+        ],
+        "nativeSentinel": "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
       },
       "tokenOut": "$target"
     },
@@ -53,7 +57,8 @@
         "call": "function coins(int128) view returns (address)",
         "args": [
           0
-        ]
+        ],
+        "nativeSentinel": "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
       },
       "tokenOut": "$target"
     },
@@ -63,7 +68,8 @@
         "call": "function coins(int128) view returns (address)",
         "args": [
           1
-        ]
+        ],
+        "nativeSentinel": "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
       },
       "tokenOut": "$target"
     },
@@ -73,7 +79,8 @@
         "call": "function coins(int128) view returns (address)",
         "args": [
           2
-        ]
+        ],
+        "nativeSentinel": "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
       },
       "tokenOut": "$target"
     },
@@ -83,7 +90,8 @@
         "call": "function coins(int128) view returns (address)",
         "args": [
           3
-        ]
+        ],
+        "nativeSentinel": "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
       },
       "tokenOut": "$target"
     },
@@ -93,7 +101,8 @@
         "call": "function coins(uint256) view returns (address)",
         "args": [
           0
-        ]
+        ],
+        "nativeSentinel": "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
       },
       "tokenOut": "function lp_token() view returns (address)"
     },
@@ -103,7 +112,8 @@
         "call": "function coins(uint256) view returns (address)",
         "args": [
           1
-        ]
+        ],
+        "nativeSentinel": "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
       },
       "tokenOut": "function lp_token() view returns (address)"
     },
@@ -113,7 +123,8 @@
         "call": "function coins(uint256) view returns (address)",
         "args": [
           2
-        ]
+        ],
+        "nativeSentinel": "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
       },
       "tokenOut": "function lp_token() view returns (address)"
     },
@@ -123,7 +134,8 @@
         "call": "function coins(uint256) view returns (address)",
         "args": [
           3
-        ]
+        ],
+        "nativeSentinel": "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
       },
       "tokenOut": "function lp_token() view returns (address)"
     },
@@ -133,7 +145,8 @@
         "call": "function coins(int128) view returns (address)",
         "args": [
           0
-        ]
+        ],
+        "nativeSentinel": "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
       },
       "tokenOut": "function lp_token() view returns (address)"
     },
@@ -143,7 +156,8 @@
         "call": "function coins(int128) view returns (address)",
         "args": [
           1
-        ]
+        ],
+        "nativeSentinel": "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
       },
       "tokenOut": "function lp_token() view returns (address)"
     },
@@ -153,7 +167,8 @@
         "call": "function coins(int128) view returns (address)",
         "args": [
           2
-        ]
+        ],
+        "nativeSentinel": "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
       },
       "tokenOut": "function lp_token() view returns (address)"
     },
@@ -163,7 +178,8 @@
         "call": "function coins(int128) view returns (address)",
         "args": [
           3
-        ]
+        ],
+        "nativeSentinel": "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
       },
       "tokenOut": "function lp_token() view returns (address)"
     },
@@ -173,7 +189,8 @@
         "call": "function coins(uint256) view returns (address)",
         "args": [
           0
-        ]
+        ],
+        "nativeSentinel": "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
       },
       "tokenOut": "function token() view returns (address)"
     },
@@ -183,7 +200,8 @@
         "call": "function coins(uint256) view returns (address)",
         "args": [
           1
-        ]
+        ],
+        "nativeSentinel": "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
       },
       "tokenOut": "function token() view returns (address)"
     },
@@ -193,7 +211,8 @@
         "call": "function coins(uint256) view returns (address)",
         "args": [
           2
-        ]
+        ],
+        "nativeSentinel": "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
       },
       "tokenOut": "function token() view returns (address)"
     },
@@ -203,7 +222,8 @@
         "call": "function coins(uint256) view returns (address)",
         "args": [
           3
-        ]
+        ],
+        "nativeSentinel": "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
       },
       "tokenOut": "function token() view returns (address)"
     },
@@ -213,7 +233,8 @@
         "call": "function coins(int128) view returns (address)",
         "args": [
           0
-        ]
+        ],
+        "nativeSentinel": "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
       },
       "tokenOut": "function token() view returns (address)"
     },
@@ -223,7 +244,8 @@
         "call": "function coins(int128) view returns (address)",
         "args": [
           1
-        ]
+        ],
+        "nativeSentinel": "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
       },
       "tokenOut": "function token() view returns (address)"
     },
@@ -233,7 +255,8 @@
         "call": "function coins(int128) view returns (address)",
         "args": [
           2
-        ]
+        ],
+        "nativeSentinel": "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
       },
       "tokenOut": "function token() view returns (address)"
     },
@@ -243,9 +266,11 @@
         "call": "function coins(int128) view returns (address)",
         "args": [
           3
-        ]
+        ],
+        "nativeSentinel": "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
       },
       "tokenOut": "function token() view returns (address)"
     }
-  ]
+  ],
+  "allowNativeToken": true
 }

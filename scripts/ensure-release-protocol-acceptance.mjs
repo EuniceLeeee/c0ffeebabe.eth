@@ -1,0 +1,203 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { parseArgs } from 'node:util';
+import {
+  ACCEPTANCE_REFRESH_INTERVAL_BLOCKS,
+  DEFAULT_PROTOCOL_ACCEPTANCE_ROOT,
+  assertProtocolAcceptanceLaunchReady,
+  diffAcceptanceWork,
+  readAcceptanceReceipt,
+  resolveAcceptanceLayout,
+} from './protocol-acceptance-guard.mjs';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const repoRoot = resolve(__dirname, '..');
+const defaultVenuesRoot = resolve(repoRoot, 'listener/src/searcher/venues/selector-native');
+const acceptanceRunnerPath = resolve(repoRoot, 'listener/src/searcher/test/protocol-acceptance-test.ts');
+const tsxLoaderPath = resolve(repoRoot, 'listener/node_modules/tsx/dist/loader.mjs');
+
+function readRpcUrl(rpcFile, rpcUrlArg) {
+  if (typeof rpcUrlArg === 'string' && rpcUrlArg.startsWith('http')) return rpcUrlArg;
+  if (typeof rpcFile === 'string' && existsSync(rpcFile)) {
+    const parsed = JSON.parse(readFileSync(rpcFile, 'utf8'));
+    const url = parsed.MAINNET_RPC_URL ?? parsed.rpcUrl ?? parsed.url;
+    if (typeof url === 'string' && url.startsWith('http')) return url;
+  }
+  return undefined;
+}
+
+async function fetchCurrentHead(rpcUrl) {
+  const resp = await fetch(rpcUrl, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_blockNumber', params: [] }),
+    signal: AbortSignal.timeout(15_000),
+  });
+  assert(resp.ok, `eth_blockNumber HTTP ${resp.status}`);
+  const body = await resp.json();
+  assert(typeof body?.result === 'string' && /^0x[0-9a-f]+$/i.test(body.result), 'invalid eth_blockNumber result');
+  return Number(BigInt(body.result));
+}
+
+async function defaultRunAcceptance({
+  venuesRoot,
+  acceptanceRoot,
+  currentHead,
+  forceRefreshTables,
+  rpcUrl,
+  rpcFile,
+  seedExportDir,
+  seedContinuationDir,
+  environment,
+}) {
+  const effectiveEnv = {
+    ...environment,
+    SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER:
+      environment?.SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER ?? '1',
+  };
+  try {
+    const mod = await import(pathToFileURL(acceptanceRunnerPath).href);
+    return await mod.runUnifiedProtocolAcceptance({
+      venuesRoot,
+      acceptanceRoot,
+      currentHead,
+      forceRefreshTables,
+      rpcUrl,
+      seedExportDir,
+      seedContinuationDir,
+      environment: effectiveEnv,
+    });
+  } catch (err) {
+    const code = err && typeof err === 'object' ? err.code : '';
+    if (code !== 'ERR_UNKNOWN_FILE_EXTENSION') throw err;
+  }
+
+  const args = [
+    '--max-old-space-size=11264',
+    '--import', tsxLoaderPath,
+    acceptanceRunnerPath,
+    '--venues-root', venuesRoot,
+    '--acceptance-root', acceptanceRoot,
+    '--head', String(currentHead),
+    ...(forceRefreshTables ? ['--refresh-tables'] : []),
+    ...(rpcUrl ? ['--rpc-url', rpcUrl] : []),
+    ...(rpcFile ? ['--rpc-file', rpcFile] : []),
+    ...(seedExportDir ? ['--seed-export-dir', seedExportDir] : []),
+    ...(seedContinuationDir ? ['--seed-continuation-dir', seedContinuationDir] : []),
+  ];
+  const res = spawnSync(process.execPath, args, {
+    cwd: join(repoRoot, 'listener'),
+    env: effectiveEnv,
+    encoding: 'utf8',
+    stdio: 'inherit',
+  });
+  if (res.error) throw res.error;
+  if (res.status !== 0 && !existsSync(resolveAcceptanceLayout(acceptanceRoot).receiptFile)) {
+    throw new Error(`protocol-acceptance-test exited with code ${res.status}`);
+  }
+}
+
+/**
+ * Release preflight gate: checks whether any active family's semanticDigest
+ * changed or the isolated 7200-block tables expired, automatically re-running
+ * unified protocol acceptance when needed, then asserts PASS readiness.
+ */
+export async function ensureReleaseProtocolAcceptance({
+  venuesRoot = defaultVenuesRoot,
+  acceptanceRoot = DEFAULT_PROTOCOL_ACCEPTANCE_ROOT,
+  currentHead,
+  refreshIntervalBlocks = ACCEPTANCE_REFRESH_INTERVAL_BLOCKS,
+  environment = process.env,
+  rpcUrl,
+  rpcFile,
+  seedExportDir,
+  seedContinuationDir,
+  runAcceptance,
+}) {
+  const resolvedVenuesRoot = resolve(venuesRoot);
+  const resolvedAcceptanceRoot = resolve(acceptanceRoot);
+  const layout = resolveAcceptanceLayout(resolvedAcceptanceRoot);
+  const receipt = readAcceptanceReceipt(layout.receiptFile);
+  const work = diffAcceptanceWork({
+    venuesRoot: resolvedVenuesRoot,
+    receipt,
+    currentHead,
+    refreshIntervalBlocks,
+    onlyActive: true,
+    environment,
+  });
+
+  const needsRerun = work.tablesStale || work.staleOrChangedSelectors.length > 0;
+  if (needsRerun) {
+    const effectiveRpcUrl = readRpcUrl(rpcFile, rpcUrl);
+    const runner = runAcceptance ?? defaultRunAcceptance;
+    await runner({
+      venuesRoot: resolvedVenuesRoot,
+      acceptanceRoot: resolvedAcceptanceRoot,
+      currentHead,
+      forceRefreshTables: work.tablesStale && Boolean(receipt),
+      rpcUrl: effectiveRpcUrl,
+      rpcFile,
+      seedExportDir,
+      seedContinuationDir,
+      environment,
+      work,
+    });
+  }
+
+  const readiness = assertProtocolAcceptanceLaunchReady({
+    venuesRoot: resolvedVenuesRoot,
+    receiptPath: layout.receiptFile,
+    currentHead,
+    environment,
+  });
+  return Object.freeze({ reran: needsRerun, work, readiness });
+}
+
+async function runCli() {
+  const { values } = parseArgs({
+    args: process.argv.slice(2),
+    options: {
+      'venues-root': { type: 'string' },
+      'acceptance-root': { type: 'string' },
+      head: { type: 'string' },
+      'rpc-url': { type: 'string' },
+      'rpc-file': { type: 'string' },
+      'seed-export-dir': { type: 'string' },
+      'seed-continuation-dir': { type: 'string' },
+    },
+  });
+  const acceptanceRoot = resolve(values['acceptance-root'] ?? DEFAULT_PROTOCOL_ACCEPTANCE_ROOT);
+  const rpcUrl = readRpcUrl(values['rpc-file'], values['rpc-url']);
+  let currentHead = values.head !== undefined ? Number(values.head) : undefined;
+  if (currentHead === undefined && rpcUrl) {
+    currentHead = await fetchCurrentHead(rpcUrl);
+  }
+  if (currentHead === undefined) {
+    currentHead = readAcceptanceReceipt(resolveAcceptanceLayout(acceptanceRoot).receiptFile)?.tableAnchorBlock;
+  }
+  assert(
+    Number.isSafeInteger(currentHead) && currentHead > 0,
+    'ensure-release-protocol-acceptance requires --head, --rpc-url/--rpc-file, or existing receipt',
+  );
+  const result = await ensureReleaseProtocolAcceptance({
+    venuesRoot: values['venues-root'] ?? defaultVenuesRoot,
+    acceptanceRoot,
+    currentHead,
+    rpcUrl,
+    rpcFile: values['rpc-file'],
+    seedExportDir: values['seed-export-dir'],
+    seedContinuationDir: values['seed-continuation-dir'],
+  });
+  process.stdout.write(JSON.stringify(result, null, 2) + '\n');
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  runCli().catch((err) => {
+    console.error('[ensure-release-protocol-acceptance] FAIL:', err instanceof Error ? err.stack ?? err.message : String(err));
+    process.exitCode = 1;
+  });
+}

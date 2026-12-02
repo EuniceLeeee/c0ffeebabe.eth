@@ -8,6 +8,11 @@
       "id": "deposit",
       "tokenIn": "function asset() view returns (address)",
       "tokenOut": "$target"
+    },
+    {
+      "id": "frax-custodian-deposit",
+      "tokenIn": "function asset() view returns (address)",
+      "tokenOut": "function frxUSD() view returns (address)"
     }
   ]
 }

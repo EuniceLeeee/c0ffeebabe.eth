@@ -1,0 +1,153 @@
+{
+  "format": "selector-program/v1",
+  "id": "mooniswap-swap",
+  "allowNativeToken": true,
+  "protectedAddresses": [
+    "$target"
+  ],
+  "callerOnlyError": "mooniswap 5-arg swap pays executor only",
+  "steps": [
+    {
+      "id": "swapNative",
+      "when": {
+        "op": "sameAddress",
+        "args": [
+          "$route.tokenIn",
+          "0x0000000000000000000000000000000000000000"
+        ]
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function swap(address, address, uint256, uint256, address) payable returns (uint256)",
+        "args": [
+          "$route.tokenIn",
+          "$route.tokenOut",
+          {
+            "runtime": "amountIn"
+          },
+          "$minAmountOut",
+          "0x0000000000000000000000000000000000000000"
+        ],
+        "value": {
+          "runtime": "amountIn"
+        },
+        "save": {
+          "swapOut": 0
+        }
+      }
+    },
+    {
+      "id": "swapErc20",
+      "when": {
+        "op": "not",
+        "args": [
+          {
+            "op": "sameAddress",
+            "args": [
+              "$route.tokenIn",
+              "0x0000000000000000000000000000000000000000"
+            ]
+          }
+        ]
+      },
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "verifyAllowance": true
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function swap(address, address, uint256, uint256, address) payable returns (uint256)",
+        "args": [
+          "$route.tokenIn",
+          "$route.tokenOut",
+          {
+            "runtime": "amountIn"
+          },
+          "$minAmountOut",
+          "0x0000000000000000000000000000000000000000"
+        ],
+        "save": {
+          "swapOut": 0
+        }
+      }
+    }
+  ],
+  "effects": [
+    {
+      "kind": "debit",
+      "token": "$route.tokenIn",
+      "account": "$executor",
+      "equals": {
+        "runtime": "amountIn"
+      }
+    },
+    {
+      "kind": "credit",
+      "token": "$route.tokenOut",
+      "account": "$executor",
+      "minimum": "$minAmountOut",
+      "when": {
+        "op": "sameAddress",
+        "args": [
+          "$route.tokenOut",
+          "0x0000000000000000000000000000000000000000"
+        ]
+      }
+    },
+    {
+      "kind": "credit",
+      "token": "$route.tokenOut",
+      "account": "$executor",
+      "equals": {
+        "runtime": "swapOut"
+      },
+      "minimum": "$minAmountOut",
+      "when": {
+        "op": "not",
+        "args": [
+          {
+            "op": "sameAddress",
+            "args": [
+              "$route.tokenOut",
+              "0x0000000000000000000000000000000000000000"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "kind": "unchanged-native",
+      "when": {
+        "op": "and",
+        "args": [
+          {
+            "op": "not",
+            "args": [
+              {
+                "op": "sameAddress",
+                "args": [
+                  "$route.tokenIn",
+                  "0x0000000000000000000000000000000000000000"
+                ]
+              }
+            ]
+          },
+          {
+            "op": "not",
+            "args": [
+              {
+                "op": "sameAddress",
+                "args": [
+                  "$route.tokenOut",
+                  "0x0000000000000000000000000000000000000000"
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

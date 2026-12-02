@@ -3,8 +3,9 @@ import test from "node:test";
 import {Interface} from "ethers";
 import {GENERATED_PRODUCTION_FAMILY_ENTRIES as catalogEntries} from "../generated/production-family-entries.generated.js";
 import {PRODUCTION_STRICT_SHADOW_FAMILY_CAPABILITY_CATALOG as catalog} from "../venues/production-family-composition.js";
-import {issueSqlFamilyAlternatives} from "../venues/selector-native-sql-live-materializer.js";
-import {sqlTrialVariantId} from "../sql-trial-variant.js";
+import {issueSelectorCurrentSourceRoutes} from "../venues/selector-source-issued-route.js";
+import {selectorExecutionResourceKey} from "../venues/selector-execution-keys.js";
+import {sqlSourceTemplateVariantId,sqlTrialVariantId} from "../sql-trial-variant.js";
 import {buildSqlEdgeLiveProducer} from "../sql-edge-live-producer.js";
 import {sqlDirectionId} from "../sql-edge-price-index.js";
 import {createStrictCentralAdapterRuntime} from "../strict-central-adapter-runtime.js";
@@ -25,14 +26,19 @@ test("a SQL route owns several source-local encodings, not several prices; unbou
   const read=async(target:string,data:string)=>{assert.equal(target,edge.poolAddress);const f=abi.parseTransaction({data})!.fragment;
     return abi.encodeFunctionResult(f,[values[f.name]]);};
   const definition=catalogEntries.map(e=>e.module.selectorFamilyModule.definition).find(d=>d.selector===edge.selector)!;
-  const alts=await issueSqlFamilyAlternatives({definition,catalog,edge,source,executor,transactionOrigin,read,readCode:async()=>"0x6000",matchPriceTrial:true});
+  assert(definition.domain==="swap");
+  const alts=await issueSelectorCurrentSourceRoutes({definition,catalog,edge,source,executor,transactionOrigin,read,readCode:async()=>"0x6000"});
   assert.equal(alts.alternatives.length,2,alts.issues.join("; "));
   const funding=catalog.listAll().find(f=>f.plugin.manifest.domain==="funding")!.plugin.manifest;
+  const retainedUnavailableMarkets=new Map([unresolved,sibling].map(r=>[r.candidateInstanceKey,{
+    tokenIn:r.tokenIn,tokenOut:r.tokenOut,slotKind:"swap" as const,
+    stateResourceKey:selectorExecutionResourceKey({chainId:1,target:r.poolAddress})}]));
   const publisher=buildSqlEdgeLiveProducer({edges:[edge,unresolved,sibling],source,currentHead:42,swapTableSha256:"a".repeat(64),
     fundingTableSha256:"b".repeat(64),fundingAssets:[{familyId:funding.familyId,asset:addr("9"),binding:{
       chainId:1,provider:addr("a"),asset:addr("9"),selector:"0x12345678",signature:"synthetic()"}}],
     materialized:alts.alternatives.map(a=>({...a,sqlEdgeKey:edge.candidateInstanceKey})),
-    unavailable:[unresolved,sibling].map(r=>({sqlEdgeKey:r.candidateInstanceKey,reason:"missing execution input"}))});
+    unavailable:[unresolved,sibling].map(r=>({sqlEdgeKey:r.candidateInstanceKey,reason:"missing execution input"})),
+    retainedUnavailableMarkets});
   const [leg,missing]=publisher.graph;assert(leg&&missing);
   const root=publisher.runtimeRoot,index=root.pricingIndex();
   assert.deepEqual(index.expectedEdgeKeys,[edge,unresolved,sibling].map(r=>r.candidateInstanceKey).sort());
@@ -57,9 +63,10 @@ test("a SQL route owns several source-local encodings, not several prices; unbou
   assert.equal(session.buildRuntimeAmountLeg(args),null,"unproven ambiguous route must not pick a recipe");
   const compiled=ids.map(variantId=>session.buildRuntimeAmountLeg({...args,variantId})!.program);assert.notEqual(compiled[0],compiled[1]);
   for(const a of alts.alternatives){
-    const variantId=sqlTrialVariantId(a.programKey,a.program);
+    const variantId=sqlSourceTemplateVariantId(a.programKey);
     assert.equal(session.buildRuntimeAmountLeg({...args,variantId})?.program,a.program);
     assert.throws(()=>session.buildRuntimeAmountLeg({...args,variantId:sqlTrialVariantId(a.programKey,"0x6001")}),/no bound private/);
+    assert.throws(()=>session.buildRuntimeAmountLeg({...args,variantId:sqlSourceTemplateVariantId("parameters:"+"f".repeat(64))}),/no bound private/);
     assert.throws(()=>session.buildRuntimeAmountLeg({...args,edge:missing,variantId}),/no bound private/);
   }
   assert.deepEqual(session.executionVariantIds(missing),[]);assert.equal(session.buildRuntimeAmountLeg({...args,edge:missing}),null);

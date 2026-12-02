@@ -1,4 +1,3 @@
-import {AsyncLocalStorage} from "node:async_hooks";
 import {FunctionFragment, type Interface, type Result} from "ethers";
 
 // Cache only the pure ABI operation performed *after* a real read. Nothing
@@ -54,14 +53,30 @@ export class VerifiedGetterDecodes {
   }
 }
 
-const current=new AsyncLocalStorage<VerifiedGetterDecodes>();
+type GetterDecodeStore = { getStore(): VerifiedGetterDecodes | undefined; run<T>(store: VerifiedGetterDecodes, fn: () => T): T };
+function createGetterDecodeStore(): GetterDecodeStore {
+  const proc = (globalThis as { process?: { getBuiltinModule?: (id: string) => { AsyncLocalStorage?: new () => GetterDecodeStore } | undefined } }).process;
+  const NativeAls = proc?.getBuiltinModule?.("node:async_hooks")?.AsyncLocalStorage;
+  if (NativeAls) return new NativeAls();
+  let active: VerifiedGetterDecodes | undefined;
+  return {
+    getStore: () => active,
+    run<T>(store: VerifiedGetterDecodes, fn: () => T): T {
+      const prev = active;
+      active = store;
+      try { return fn(); } finally { active = prev; }
+    },
+  };
+}
+let current: GetterDecodeStore | undefined;
 let scopes=0;
 export async function withVerifiedGetterDecodes<T>(scope:VerifiedGetterDecodes,run:()=>Promise<T>):Promise<T>{
+  current ??= createGetterDecodeStore();
   scopes++;
   try{return await current.run(scope,run);}finally{scopes--;}
 }
-export function rememberMatchedGetter(abi:string,bytes:string):void {current.getStore()?.remember(abi,bytes);}
+export function rememberMatchedGetter(abi:string,bytes:string):void {if(scopes)current?.getStore()?.remember(abi,bytes);}
 export function decodeDeclaredGetter(iface:Interface,fn:string,raw:string):Result {
-  const scope=scopes?current.getStore():undefined;
+  const scope=scopes?current?.getStore():undefined;
   return scope?scope.decode(iface,fn,raw):iface.decodeFunctionResult(fn,raw);
 }

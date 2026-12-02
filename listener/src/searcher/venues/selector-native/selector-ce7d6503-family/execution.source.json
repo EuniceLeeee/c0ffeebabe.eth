@@ -1,0 +1,24 @@
+{
+  "format": "selector-execution-template/v1",
+  "selector": "0xce7d6503",
+  "signature": "function exchange(uint256, uint256, uint256, uint256, bool, address)",
+  "domain": "swap",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_CE7D6503_ENABLED"
+  },
+  "state": {
+    "pool": "edge.poolAddress",
+    "assets": [
+      "edge.tokenIn",
+      "edge.tokenOut"
+    ],
+    "watch": "pool-touch",
+    "on": [
+      "call-target",
+      "log-emitter",
+      "asset-transfer-endpoint"
+    ],
+    "unclassifiedWatch": "each-block"
+  }
+}

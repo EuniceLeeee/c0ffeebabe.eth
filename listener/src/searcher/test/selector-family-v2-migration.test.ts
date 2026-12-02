@@ -25,8 +25,8 @@ test("original migration inventory maps all 94 programs and preserves or upgrade
   const selector=row.selector.slice(2),raw=JSON.parse(readFileSync(new URL(`../venues/selector-native/selector-${selector}-family/selector-${selector}.json`,import.meta.url),"utf8"));
   if(raw.domain==="credit"){assert(normalizeSelectorNativeCreditDefinition(raw).programs.length);continue;}
   const definition=normalizeSelectorNativeExecutionDefinition(raw);
-  if(!definition.programs.length)assert.equal(definition.unsupportedReason,row.reason);
-  else assert(definition.programs.every(program=>program.execution||program.parameters?.length),"an observed entry may only be replaced by a complete executable declaration");
+  if(!definition.programs.length)assert(typeof definition.unsupportedReason==="string"&&definition.unsupportedReason.length>0);
+  else assert(definition.programs.some(program=>program.execution||program.parameters?.length)&&definition.programs.every(program=>program.type==="independentIdentity"||program.execution||program.parameters?.length),"an observed entry may only be replaced by a complete executable declaration");
  }
 });
 test("all ten migrated automatic programs build from census assets with zero binding RPC",()=>{

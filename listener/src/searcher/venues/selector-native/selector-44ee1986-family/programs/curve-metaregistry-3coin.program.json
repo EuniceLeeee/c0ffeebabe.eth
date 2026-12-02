@@ -143,13 +143,53 @@
         ],
         "operations": [
           {
+            "name": "isFrax1",
+            "op": "eq",
+            "left": {
+              "input": "c1"
+            },
+            "right": {
+              "constant": "760669128607807243603077257990330222174652447134"
+            }
+          },
+          {
+            "name": "isUsdc2",
+            "op": "eq",
+            "left": {
+              "input": "c2"
+            },
+            "right": {
+              "constant": "917551056842671309452305380979543736893630245704"
+            }
+          },
+          {
+            "name": "isFraxBp",
+            "op": "mul",
+            "left": {
+              "local": "isFrax1"
+            },
+            "right": {
+              "local": "isUsdc2"
+            }
+          },
+          {
+            "name": "gFrax",
+            "op": "sub",
+            "left": {
+              "constant": "0"
+            },
+            "right": {
+              "local": "isFraxBp"
+            }
+          },
+          {
             "name": "tIn",
             "op": "add",
             "left": {
               "input": "tokenIn"
             },
             "right": {
-              "constant": "0"
+              "local": "gFrax"
             }
           },
           {

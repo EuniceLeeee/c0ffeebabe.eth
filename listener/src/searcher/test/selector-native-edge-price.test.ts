@@ -35,7 +35,7 @@ test("captured pool reads survive JSON; the formal lifecycle rebuilds the paid a
   const plugin=defineSwapFamily(compileSelectorNativeExecutionFamily(input.definition) as any) as any;
   const familyId=plugin.manifest.familyId;
   const entries=FAMILY_CAPABILITY_NAMES.map(capability=>({familyId,capability,contractVersion:"edge-price-legacy/v1",contentHash:hashCanonical({capability,definition:JSON.stringify(input.definition)}),semanticDependencies:[`contract:${capability}`],provenanceCommit:null}));
-  const catalog=new FamilyCapabilityCatalog({requireCapture:true,modules:[{familyId,sourceFile:"test/legacy-24b31a0c.production.ts",plugin,definitionBoundaryHash:definedFamilyPluginContractSummary(plugin).definitionBoundaryHash}],generatedManifest:{format:"adapter-family-capabilities-v1",entries,manifestHash:capabilityManifestHash(entries)}});
+  const catalog=new FamilyCapabilityCatalog({requireCapture:true,modules:[{sourceFile:"test/legacy-24b31a0c.production.ts",plugin,definitionBoundaryHash:definedFamilyPluginContractSummary(plugin).definitionBoundaryHash}],generatedManifest:{format:"adapter-family-capabilities-v1",entries,manifestHash:capabilityManifestHash(entries)}});
   void load;
   const compiled=await compileEdgePriceLegs({...input,captureBinding:true,readCode:async()=>"0x6000"});
   assert.ok(compiled.legs.length,compiled.issues.join("; "));
@@ -95,7 +95,7 @@ test("a shared entry issues only the SQL direction proven by its registered pool
   const plugin=defineSwapFamily(compileSelectorNativeExecutionFamily(definition) as any) as any;
   const familyId=plugin.manifest.familyId;
   const entries=FAMILY_CAPABILITY_NAMES.map(capability=>({familyId,capability,contractVersion:"edge-price-legacy/v1",contentHash:hashCanonical({capability,definition:JSON.stringify(definition)}),semanticDependencies:[`contract:${capability}`],provenanceCommit:null}));
-  const catalog=new FamilyCapabilityCatalog({modules:[{familyId,sourceFile:"test/legacy-52bbbe29.production.ts",plugin,definitionBoundaryHash:definedFamilyPluginContractSummary(plugin).definitionBoundaryHash}],generatedManifest:{format:"adapter-family-capabilities-v1",entries,manifestHash:capabilityManifestHash(entries)}});
+  const catalog=new FamilyCapabilityCatalog({modules:[{sourceFile:"test/legacy-52bbbe29.production.ts",plugin,definitionBoundaryHash:definedFamilyPluginContractSummary(plugin).definitionBoundaryHash}],generatedManifest:{format:"adapter-family-capabilities-v1",entries,manifestHash:capabilityManifestHash(entries)}});
   const poolId=pool+"0001"+"0".repeat(19)+"1", tokens=[usdc,weth,"0x"+"3".repeat(40)];
   const vaultAbi=new Interface(["function getPool(bytes32) view returns(address,uint8)","function getPoolTokens(bytes32) view returns(address[],uint256[],uint256)"]);
   const read=async(at:string,data:string)=>{
@@ -122,20 +122,23 @@ test("single on-touch execution template refreshes on-touch rather than per-bloc
   const {PRODUCTION_STRICT_SHADOW_FAMILY_CAPABILITY_CATALOG:catalog}=await import("../venues/production-family-composition.js");
   const {input}=example("022c0d9f");
   const {alternatives,issues}=await issueSelectorCurrentSourceRoutes({...input,catalog,edge:{...input.edge,chainId:1},readCode:async()=>"0x6000"});
-  assert.equal(alternatives.length,1,issues.join("; "));
-  const issued=alternatives[0]!;
-  const pricing=catalog.forFamily(issued.instance.familyId).plugin.pricing;
-  for(const group of issued.instance.pricingInstances){
-    const policy:string|undefined=pricing.refreshPolicyForInstance?.({descriptor:group.pricingDescriptor,routes:group.routes})??pricing.refreshPolicy;
-    assert.equal(policy,"on-touch");
+  assert.equal(alternatives.length,10,issues.join("; "));
+  for(const alt of alternatives){
+    const pricing=catalog.forFamily(alt.instance.familyId).plugin.pricing;
+    for(const group of alt.instance.pricingInstances){
+      const policy:string|undefined=pricing.refreshPolicyForInstance?.({descriptor:group.pricingDescriptor,routes:group.routes})??pricing.refreshPolicy;
+      assert.equal(policy,"on-touch");
+    }
   }
+  const issued=alternatives.find(a=>a.programKey==="parameters:c028dc7ccc373b0813de55828817f989c392fb2fade4afcb978dd2dc0d036a14")!;
+  assert(issued);
   const edge={...input.edge,chainId:1 as const,poolId:null,poolNamespace:null,tokenInId:null,tokenOutId:null,candidateInstanceKey:""};
   edge.candidateInstanceKey=sqlDirectionId(edge);
   const funding=catalog.listAll().find(f=>f.plugin.manifest.domain==="funding")!.plugin.manifest;
   const {runtimeRoot:root,graph:[leg]}=buildSqlEdgeLiveProducer({edges:[edge],source,currentHead:source.number,
     swapTableSha256:"a".repeat(64),fundingTableSha256:"b".repeat(64),unavailable:[],
     fundingAssets:[{familyId:funding.familyId,asset:weth,binding:{chainId:1,provider:pool,asset:weth,selector:"0x12345678",signature:"synthetic()"}}],
-    materialized:alternatives.map(a=>({...a,sqlEdgeKey:edge.candidateInstanceKey}))});
+    materialized:[{...issued,sqlEdgeKey:edge.candidateInstanceKey}]});
   assert.deepEqual(root.pricingIndex().perBlockRefreshStateKeys,[]);
   const family=catalog.forFamily(issued.instance.familyId);
   const routes=buildFamilyRouteGraphView({routes:issued.instance.routes.map((route,i)=>({family,route,descriptor:issued.instance.descriptor,handle:issued.instance.routeHandles[i]!}))}).routes;

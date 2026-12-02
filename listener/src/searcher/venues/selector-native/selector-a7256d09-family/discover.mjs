@@ -26,8 +26,12 @@ export function discover(n,c,ctx){
   if(from===n.sender&&to===n.target&&v<=reqAmt)ins.push({log:l,token:l.emitter,amount:v});
   if(from===zero&&to===receiver&&v>=minMint)outs.push({log:l,token:l.emitter,amount:v});
  }
- if(ins.length!==1||outs.length!==1)return;
- const i=ins[0],o=outs[0];
+ if(outs.length!==1)return;
+ const o=outs[0];
+ const priorIns=ins.filter(x=>x.log.idx<o.log.idx);
+ const chosenIns=priorIns.length===1?priorIns:priorIns.filter(x=>x.amount===reqAmt);
+ if(chosenIns.length!==1)return;
+ const i=chosenIns[0];
  if(i.token===o.token||i.token===zero||o.token===zero||i.log.idx===o.log.idx)return;
  return {selector:n.selector,callPath:n.path,selectorTarget:n.target,poolAddress:n.target,poolId:null,innerSwapPath:null,
   tokenIn:i.token,tokenOut:o.token,receiptIndices:[i.log.idx,o.log.idx].join(','),receiptRoles:['in','out'],

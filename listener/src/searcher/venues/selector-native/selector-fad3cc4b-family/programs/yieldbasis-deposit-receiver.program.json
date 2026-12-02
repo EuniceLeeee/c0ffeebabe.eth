@@ -1,0 +1,411 @@
+{
+  "format": "selector-program/v1",
+  "id": "yieldbasis-deposit-receiver",
+  "route": {
+    "id": "deposit",
+    "protocolAction": "mint"
+  },
+  "refreshPolicy": "each-block",
+  "directOutput": true,
+  "values": {
+    "expressions": {
+      "cryptopool": {
+        "op": "if",
+        "args": [
+          { "op": "sameAddress", "args": ["$target", "0x2b9c9f3bdceb5d8e36a4704f08a78fca53343cea"] },
+          "0x656341ef90b622c6634e0573772ffb7f3669b9f3",
+          {
+            "op": "if",
+            "args": [
+              { "op": "sameAddress", "args": ["$target", "0x722fc3640ba007c3e9867ccdb0dca59f2e2f29f9"] },
+              "0x862cb4e988fb66e72f128d1183829f8c05b6c6a0",
+              {
+                "op": "if",
+                "args": [
+                  { "op": "sameAddress", "args": ["$target", "0x651d4b8168488fa163d85304662e8278d4c55baa"] },
+                  "0x313698667d7fdd6789a9bc70821309ff891e729a",
+                  {
+                    "op": "if",
+                    "args": [
+                      { "op": "sameAddress", "args": ["$target", "0x771f7290428d830ecd41e980745c327e507823ec"] },
+                      "0x4f52c3a81e33521e5a9a47fd9d3be475d2279c2e",
+                      {
+                        "op": "if",
+                        "args": [
+                          { "op": "sameAddress", "args": ["$target", "0x931d40dd07b25b91932b481b63631ea86d236e09"] },
+                          "0x6e5492f8ea2370844ee098a56dd88e1717e4a9c2",
+                          {
+                            "op": "if",
+                            "args": [
+                              {
+                                "op": "or",
+                                "args": [
+                                  { "op": "sameAddress", "args": ["$target", "0x6095a220c5567360d459462a25b1ad5aead45204"] },
+                                  { "op": "sameAddress", "args": ["$target", "0xfbf3c16676055776ab9b286492d8f13e30e2e763"] }
+                                ]
+                              },
+                              "0xd9ff8396554a0d18b2cfbec53e1979b7ecce8373",
+                              {
+                                "op": "if",
+                                "args": [
+                                  {
+                                    "op": "or",
+                                    "args": [
+                                      { "op": "sameAddress", "args": ["$target", "0xd6a1147666f6e4d7161caf436d9923d44d901112"] },
+                                      { "op": "sameAddress", "args": ["$target", "0xac0cfa7742069a8af0c63e14ffd0fe6b3e1bf8d2"] }
+                                    ]
+                                  },
+                                  "0x83f24023d15d835a213df24fd309c47dab5beb32",
+                                  {
+                                    "op": "if",
+                                    "args": [
+                                      {
+                                        "op": "or",
+                                        "args": [
+                                          { "op": "sameAddress", "args": ["$target", "0x2b513ebe7070cff91cf699a0bfe5075020c732ff"] },
+                                          { "op": "sameAddress", "args": ["$target", "0xac0a340c1644321d0bbc6404946d828c1ebfac92"] }
+                                        ]
+                                      },
+                                      "0xf1f435b05d255a5dbde37333c0f61da6f69c6127",
+                                      null
+                                    ]
+                                  }
+                                ]
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "amm": {
+        "op": "if",
+        "args": [
+          { "op": "sameAddress", "args": ["$target", "0x2b9c9f3bdceb5d8e36a4704f08a78fca53343cea"] },
+          "0x5f8d24f33cc5a1d5d1bf012261e6a2214c92233c",
+          {
+            "op": "if",
+            "args": [
+              { "op": "sameAddress", "args": ["$target", "0x722fc3640ba007c3e9867ccdb0dca59f2e2f29f9"] },
+              "0x49f51d7e279252f3c9a09678fdc65b4dbd5cb196",
+              {
+                "op": "if",
+                "args": [
+                  { "op": "sameAddress", "args": ["$target", "0x651d4b8168488fa163d85304662e8278d4c55baa"] },
+                  "0x7b9817eb5c49a99875138a5d52bf64a8b2cffffe",
+                  {
+                    "op": "if",
+                    "args": [
+                      { "op": "sameAddress", "args": ["$target", "0x771f7290428d830ecd41e980745c327e507823ec"] },
+                      "0x0e357af536592f275c6aa07b8ac2ca6eb3d0cf5a",
+                      {
+                        "op": "if",
+                        "args": [
+                          { "op": "sameAddress", "args": ["$target", "0x6095a220c5567360d459462a25b1ad5aead45204"] },
+                          "0xa25306937dba98378c32f167588f5dc17a95c94b",
+                          {
+                            "op": "if",
+                            "args": [
+                              { "op": "sameAddress", "args": ["$target", "0xd6a1147666f6e4d7161caf436d9923d44d901112"] },
+                              "0xb42e34bf1f8627189e099abdb069b9d73b521e4f",
+                              {
+                                "op": "if",
+                                "args": [
+                                  { "op": "sameAddress", "args": ["$target", "0x2b513ebe7070cff91cf699a0bfe5075020c732ff"] },
+                                  "0xb0faabe84076c6330a9642a6400e87ce4caec9d4",
+                                  {
+                                    "op": "if",
+                                    "args": [
+                                      { "op": "sameAddress", "args": ["$target", "0xfbf3c16676055776ab9b286492d8f13e30e2e763"] },
+                                      "0x10b663da78055bda0c7c26712ce1a0613af0ae66",
+                                      {
+                                        "op": "if",
+                                        "args": [
+                                          { "op": "sameAddress", "args": ["$target", "0xac0cfa7742069a8af0c63e14ffd0fe6b3e1bf8d2"] },
+                                          "0xdc90f6b111df0c26e349d3cc8d3c357b191e109a",
+                                          {
+                                            "op": "if",
+                                            "args": [
+                                              { "op": "sameAddress", "args": ["$target", "0xac0a340c1644321d0bbc6404946d828c1ebfac92"] },
+                                              "0x61ed017468c8a3be3bac972b54fdae6eafcbcd79",
+                                              {
+                                                "op": "if",
+                                                "args": [
+                                                  { "op": "sameAddress", "args": ["$target", "0x931d40dd07b25b91932b481b63631ea86d236e09"] },
+                                                  "0x35095d94e0f1f4a78386b7eb74bb64768a2341e4",
+                                                  null
+                                                ]
+                                              }
+                                            ]
+                                          }
+                                        ]
+                                      }
+                                    ]
+                                  }
+                                ]
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "protectedAddresses": [
+    "$target",
+    "$route.tokenIn",
+    { "op": "expression", "args": ["cryptopool", {}] },
+    { "op": "expression", "args": ["amm", {}] },
+    "0xf939e0a03fb07f59a73314e73794be0e57ac1b4e"
+  ],
+  "steps": [
+    {
+      "id": "verifyCryptopool",
+      "static": true,
+      "call": {
+        "target": "$target",
+        "signature": "function CRYPTOPOOL() view returns (address)",
+        "args": [],
+        "save": { "cryptopool": 0 },
+        "checks": [
+          {
+            "left": { "runtime": "cryptopool" },
+            "operator": "eq",
+            "right": { "op": "uint", "args": [{ "op": "expression", "args": ["cryptopool", {}] }] }
+          }
+        ]
+      }
+    },
+    {
+      "id": "verifyAmm",
+      "static": true,
+      "call": {
+        "target": "$target",
+        "signature": "function amm() view returns (address)",
+        "args": [],
+        "save": { "amm": 0 },
+        "checks": [
+          {
+            "left": { "runtime": "amm" },
+            "operator": "eq",
+            "right": { "op": "uint", "args": [{ "op": "expression", "args": ["amm", {}] }] }
+          }
+        ]
+      }
+    },
+    {
+      "id": "stableReserve",
+      "static": true,
+      "call": {
+        "target": { "op": "expression", "args": ["cryptopool", {}] },
+        "signature": "function balances(uint256) view returns (uint256)",
+        "args": [0],
+        "save": { "stableReserve": 0 },
+        "checks": [{ "left": { "runtime": "stableReserve" }, "operator": "gte", "right": 1 }]
+      }
+    },
+    {
+      "id": "assetReserve",
+      "static": true,
+      "call": {
+        "target": { "op": "expression", "args": ["cryptopool", {}] },
+        "signature": "function balances(uint256) view returns (uint256)",
+        "args": [1],
+        "save": { "assetReserve": 0 },
+        "checks": [{ "left": { "runtime": "assetReserve" }, "operator": "gte", "right": 1 }]
+      }
+    },
+    {
+      "id": "ammState",
+      "static": true,
+      "call": {
+        "target": { "op": "expression", "args": ["amm", {}] },
+        "signature": "function get_state() view returns (uint256, uint256, uint256)",
+        "args": [],
+        "save": { "ammCollateral": 0, "ammDebt": 1 },
+        "checks": [
+          { "left": { "runtime": "ammCollateral" }, "operator": "gte", "right": 1 },
+          { "left": { "runtime": "ammDebt" }, "operator": "gte", "right": 1 }
+        ]
+      }
+    },
+    {
+      "id": "debtGuess0",
+      "math": {
+        "model": "proportionalDebt",
+        "inputs": {
+          "x": { "runtime": "amountIn" },
+          "num": { "runtime": "stableReserve" },
+          "den": { "runtime": "assetReserve" }
+        },
+        "outputs": { "out": "debt0" },
+        "checks": [{ "left": { "runtime": "debt0" }, "operator": "gte", "right": 1 }]
+      }
+    },
+    {
+      "id": "dlp0",
+      "static": true,
+      "call": {
+        "target": { "op": "expression", "args": ["cryptopool", {}] },
+        "signature": "function calc_token_amount(uint256[2], bool) view returns (uint256)",
+        "args": [
+          [{ "runtime": "debt0" }, { "runtime": "amountIn" }],
+          true
+        ],
+        "save": { "dlp0": 0 },
+        "checks": [{ "left": { "runtime": "dlp0" }, "operator": "gte", "right": 1 }]
+      }
+    },
+    {
+      "id": "debtStep1",
+      "math": {
+        "model": "relaxedDebtStep",
+        "inputs": {
+          "dlp": { "runtime": "dlp0" },
+          "ammDebt": { "runtime": "ammDebt" },
+          "ammCollateral": { "runtime": "ammCollateral" },
+          "prevDebt": { "runtime": "debt0" }
+        },
+        "outputs": { "nextDebt": "debt1" },
+        "checks": [{ "left": { "runtime": "debt1" }, "operator": "gte", "right": 1 }]
+      }
+    },
+    {
+      "id": "dlp1",
+      "static": true,
+      "call": {
+        "target": { "op": "expression", "args": ["cryptopool", {}] },
+        "signature": "function calc_token_amount(uint256[2], bool) view returns (uint256)",
+        "args": [
+          [{ "runtime": "debt1" }, { "runtime": "amountIn" }],
+          true
+        ],
+        "save": { "dlp1": 0 },
+        "checks": [{ "left": { "runtime": "dlp1" }, "operator": "gte", "right": 1 }]
+      }
+    },
+    {
+      "id": "debtStep2",
+      "math": {
+        "model": "relaxedDebtStep",
+        "inputs": {
+          "dlp": { "runtime": "dlp1" },
+          "ammDebt": { "runtime": "ammDebt" },
+          "ammCollateral": { "runtime": "ammCollateral" },
+          "prevDebt": { "runtime": "debt1" }
+        },
+        "outputs": { "nextDebt": "debt" },
+        "checks": [{ "left": { "runtime": "debt" }, "operator": "gte", "right": 1 }]
+      }
+    },
+    {
+      "id": "deposit",
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "verifyAllowance": true
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function deposit(uint256, uint256, uint256, address) returns (uint256)",
+        "args": [
+          { "runtime": "amountIn" },
+          { "runtime": "debt" },
+          "$minAmountOut",
+          "$recipient"
+        ],
+        "save": { "output": 0 }
+      }
+    }
+  ],
+  "effects": [
+    {
+      "kind": "debit",
+      "token": "$route.tokenIn",
+      "account": "$executor",
+      "equals": { "runtime": "amountIn" }
+    },
+    {
+      "kind": "credit",
+      "token": "$route.tokenOut",
+      "account": "$recipient",
+      "equals": { "runtime": "output" },
+      "minimum": "$minAmountOut"
+    },
+    {
+      "kind": "unchanged-token",
+      "token": "$route.tokenIn",
+      "account": "$recipient",
+      "when": "$externalRecipient"
+    },
+    {
+      "kind": "unchanged-token",
+      "token": "$route.tokenOut",
+      "account": "$executor",
+      "when": "$externalRecipient"
+    },
+    {
+      "kind": "unchanged-token",
+      "token": "0xf939e0a03fb07f59a73314e73794be0e57ac1b4e",
+      "account": "$executor"
+    },
+    {
+      "kind": "unchanged-token",
+      "token": "0xf939e0a03fb07f59a73314e73794be0e57ac1b4e",
+      "account": "$recipient",
+      "when": "$externalRecipient"
+    },
+    {
+      "kind": "unchanged-native"
+    }
+  ],
+  "runtimeMath": {
+    "version": 1,
+    "entries": {
+      "proportionalDebt": { "model": "yieldbasis:proportional-debt", "version": 1 },
+      "relaxedDebtStep": { "model": "yieldbasis:relaxed-debt-step", "version": 1 }
+    },
+    "models": [
+      {
+        "id": "yieldbasis:proportional-debt",
+        "version": 1,
+        "inputs": ["x", "num", "den"],
+        "outputs": ["out"],
+        "operations": [
+          { "name": "prod", "op": "mul", "left": { "input": "x" }, "right": { "input": "num" } },
+          { "name": "out", "op": "div", "left": { "local": "prod" }, "right": { "input": "den" } }
+        ]
+      },
+      {
+        "id": "yieldbasis:relaxed-debt-step",
+        "version": 1,
+        "inputs": ["dlp", "ammDebt", "ammCollateral", "prevDebt"],
+        "outputs": ["nextDebt"],
+        "operations": [
+          { "name": "prod", "op": "mul", "left": { "input": "dlp" }, "right": { "input": "ammDebt" } },
+          { "name": "targetDebt", "op": "div", "left": { "local": "prod" }, "right": { "input": "ammCollateral" } },
+          { "name": "twiceTarget", "op": "add", "left": { "local": "targetDebt" }, "right": { "local": "targetDebt" } },
+          { "name": "nextDebt", "op": "sub", "left": { "local": "twiceTarget" }, "right": { "input": "prevDebt" } }
+        ]
+      }
+    ]
+  },
+  "meta": {
+    "sourceFamily": "yieldbasis-lt",
+    "migrationKey": "yieldbasis-lt:deposit:receiver"
+  }
+}

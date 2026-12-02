@@ -112,7 +112,7 @@ const W4_FAMILIES = [
     hasReceiver: true,
     dynamicArray: true,
     coinCounts: [2, 3, 4, 5],
-    expectedExecCount: 7,
+    expectedExecCount: 9,
     expectedIdCount: 30,
   },
 ] as const;

@@ -5,14 +5,24 @@ import {createHash} from 'node:crypto';
 import {createSqlRootCallWitnessReader,sqlHistoricalCallObservation} from '../venues/selector-sql-call-witness.js';
 import {issueSqlFamilyAlternatives} from '../venues/selector-native-sql-live-materializer.js';
 import {readFileSync} from 'node:fs';
-import {selectorNativeProgramKey,normalizeSelectorNativeExecutionDefinition} from '../venues/selector-native-definition.js';
+import {selectorNativeProgramKey} from '../venues/selector-native-definition.js';
+import {defineSelectorFamilyModule} from '../venues/selector-family-module.js';
+import {definedFamilyPluginContractSummary} from '../venues/adapter-family-plugin.js';
+import {FamilyCapabilityCatalog,FAMILY_CAPABILITY_NAMES,capabilityManifestHash} from '../venues/family-capability-catalog.js';
+import {hashCanonical} from '../venues/canonical-value.js';
 import {sqlDirectionId} from '../sql-edge-price-index.js';
 process.env.SEARCHER_FAMILY_SELECTOR_F1DC3CC9_ENABLED='1';
-const {PRODUCTION_STRICT_SHADOW_FAMILY_CAPABILITY_CATALOG:catalog}=await import('../venues/production-family-composition.js');
 const target='0x'+'1'.repeat(40),asset='0x'+'2'.repeat(40),sender='0x'+'3'.repeat(40),owner='0x'+'4'.repeat(40),
   txHash='0x'+'a'.repeat(64),oldHash='0x'+'b'.repeat(64),source={generation:21,number:21,hash:'0x'+'c'.repeat(64)};
-const selector='0xf1dc3cc9',baseDef=normalizeSelectorNativeExecutionDefinition(JSON.parse(readFileSync(new URL('./fixtures/legacy-call-bound-f1dc3cc9.json',import.meta.url),'utf8')));
-const def=Object.freeze({...baseDef,activation:Object.freeze({enabled:true,envKey:'SEARCHER_FAMILY_SELECTOR_F1DC3CC9_ENABLED'})});
+const selector='0xf1dc3cc9',rawDef={...JSON.parse(readFileSync(new URL('./fixtures/legacy-call-bound-f1dc3cc9.json',import.meta.url),'utf8')),activation:{enabled:true,envKey:'SEARCHER_FAMILY_SELECTOR_F1DC3CC9_ENABLED'}};
+const mod=defineSelectorFamilyModule(rawDef);assert(mod.definition.domain==='protocol');
+const def=mod.definition;
+const entries=FAMILY_CAPABILITY_NAMES.map(capability=>({familyId:mod.plugin.manifest.familyId,capability,
+  contractVersion:'legacy-witness/v1',contentHash:hashCanonical({family:mod.plugin.manifest.familyId,capability}),
+  semanticDependencies:[`contract:${capability}`],provenanceCommit:null}));
+const catalog=new FamilyCapabilityCatalog({modules:[{sourceFile:'fixture/legacy-f1dc3cc9.production.ts',plugin:mod.plugin,
+  definitionBoundaryHash:definedFamilyPluginContractSummary(mod.plugin).definitionBoundaryHash}],
+  generatedManifest:{format:'adapter-family-capabilities-v1',entries,manifestHash:capabilityManifestHash(entries)}});
 const abi=new Interface([def.signature]),call=abi.encodeFunctionData(selector,[89,1,1]);
 const edge={chainId:1 as const,selector,poolAddress:target,poolId:null,poolNamespace:null,tokenInId:null,tokenOutId:null,tokenIn:target,tokenOut:asset};
 const ref={txHash,callPath:''};

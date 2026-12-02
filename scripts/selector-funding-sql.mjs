@@ -8,8 +8,11 @@ import {GENERATED_PRODUCTION_FAMILY_ENTRIES as entries} from '../listener/src/se
 // The same Family ABI decoder is bundled into BigQuery and called at intake.
 // SQL owns the successful committed frame; it never exports an amount as a loan limit.
 export async function renderSqlFundingSources(table,dir=resolve('listener'),{traceRead}={}){
-  assert(/^[a-z][a-z0-9-]+\.[\w]+\.[\w]+$/.test(table));
-  if(traceRead!==undefined)assert(typeof traceRead==='string'&&traceRead.startsWith('SELECT tx_hash,')&&!traceRead.includes(';'));
+  if(traceRead===undefined)assert(/^[a-z][a-z0-9-]+\.[\w]+\.[\w]+$/.test(table),'invalid BigQuery table identifier');
+  else{
+    assert(typeof table==='string'&&table.length>0,'missing funding trace source identifier');
+    assert(typeof traceRead==='string'&&traceRead.startsWith('SELECT tx_hash,')&&!traceRead.includes(';'),'invalid funding traceRead query');
+  }
   const defs=entries.map(e=>e.module.selectorFamilyModule)
     .filter(m=>m.activation.enabled&&m.definition.domain==='funding').map(m=>m.definition);
   assert(defs.length&&new Set(defs.map(d=>d.selector)).size===defs.length);

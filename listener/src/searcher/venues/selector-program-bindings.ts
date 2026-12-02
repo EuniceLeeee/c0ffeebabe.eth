@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { sqlDirectionId, type SqlPriceEdge } from "../sql-edge-price-index.js";
@@ -94,6 +95,9 @@ export class SelectorProgramBindingStore {
   readonly #nativeRoot: string;
   readonly #loadedStatic = new Set<string>();
   readonly #bindings = new Map<string, ProgramBindingEntry>();
+  readonly #selectorsByEdgeKey = new Map<string, string>();
+  #deferFlushDepth = 0;
+  #dirty = false;
 
   constructor(options: {
     readonly cacheFile?: string;
@@ -133,6 +137,7 @@ export class SelectorProgramBindingStore {
     if (!existsSync(file)) return;
     const loaded = validateBindingsMap(JSON.parse(readFileSync(file, "utf8")), sel);
     for (const [edgeKey, entry] of loaded) {
+      this.#selectorsByEdgeKey.set(edgeKey, sel);
       if (!this.#bindings.has(edgeKey)) this.#bindings.set(edgeKey, entry);
     }
   }
@@ -140,42 +145,161 @@ export class SelectorProgramBindingStore {
   /** Returns the cached programKey ONLY if it still matches an active execution program
    * in `definition`. Editing one .program.json self-heals only affected edges. */
   getValidProgramKey(definition: SelectorNativeExecutionDefinition, edgeKey: string): string | undefined {
-    this.#ensureStaticLoaded(definition.selector);
+    const sel = definition.selector.toLowerCase();
+    this.#ensureStaticLoaded(sel);
     const entry = this.#bindings.get(edgeKey);
     if (!entry) return undefined;
+    this.#selectorsByEdgeKey.set(edgeKey, sel);
     return findExecutionProgram(definition, entry.programKey)?.programKey;
   }
 
   getEntry(selector: string, edgeKey: string): ProgramBindingEntry | undefined {
-    this.#ensureStaticLoaded(selector);
-    return this.#bindings.get(edgeKey);
+    const sel = selector.toLowerCase();
+    this.#ensureStaticLoaded(sel);
+    const entry = this.#bindings.get(edgeKey);
+    if (entry) this.#selectorsByEdgeKey.set(edgeKey, sel);
+    return entry;
   }
 
-  bind(edgeKey: string, programKey: string, programId?: string): void {
+  bind(edgeKey: string, programKey: string, programId?: string, selector?: string): void {
     if (!/^parameters:[a-f0-9]{64}$/.test(programKey)) {
       throw Error("invalid programKey for binding: " + programKey);
     }
-    this.#bindings.set(edgeKey, { programKey, ...(programId !== undefined ? { programId } : {}) });
-    if (this.#cacheFile) {
-      mkdirSync(dirname(this.#cacheFile), { recursive: true });
-      const tmp = `${this.#cacheFile}.tmp.${process.pid}`;
-      const sorted = Object.fromEntries([...this.#bindings.entries()].sort(([a], [b]) => a.localeCompare(b)));
-      writeFileSync(tmp, JSON.stringify({
-        format: "selector-program-bindings-cache/v1",
-        bindings: sorted,
-      }, null, 2) + "\n");
-      renameSync(tmp, this.#cacheFile);
+    if (selector && /^0x[0-9a-fA-F]{8}$/.test(selector)) {
+      this.#selectorsByEdgeKey.set(edgeKey, selector.toLowerCase());
     }
+    const prev = this.#bindings.get(edgeKey);
+    const effProgramId = programId !== undefined ? programId : prev?.programId;
+    if (prev && prev.programKey === programKey && prev.programId === effProgramId) {
+      return;
+    }
+    this.#bindings.set(edgeKey, { programKey, ...(effProgramId !== undefined ? { programId: effProgramId } : {}) });
+    if (this.#deferFlushDepth > 0) {
+      this.#dirty = true;
+      return;
+    }
+    this.#flushCacheFile();
+  }
+
+  flush(): void {
+    if (!this.#dirty) return;
+    this.#dirty = false;
+    this.#flushCacheFile();
+  }
+
+  withDeferredFlush<T>(fn: () => T): T {
+    this.#deferFlushDepth++;
+    let isAsync = false;
+    try {
+      const result = fn();
+      if (result && typeof (result as unknown as PromiseLike<unknown>).then === "function") {
+        isAsync = true;
+        return (result as unknown as PromiseLike<unknown>).then(
+          (val) => {
+            this.#deferFlushDepth--;
+            if (this.#deferFlushDepth === 0) this.flush();
+            return val;
+          },
+          (err) => {
+            this.#deferFlushDepth--;
+            if (this.#deferFlushDepth === 0) this.flush();
+            throw err;
+          },
+        ) as unknown as T;
+      }
+      return result;
+    } finally {
+      if (!isAsync) {
+        this.#deferFlushDepth--;
+        if (this.#deferFlushDepth === 0) this.flush();
+      }
+    }
+  }
+
+  #flushCacheFile(): void {
+    if (!this.#cacheFile) return;
+    mkdirSync(dirname(this.#cacheFile), { recursive: true });
+    const tmp = `${this.#cacheFile}.tmp.${process.pid}`;
+    const sorted = Object.fromEntries([...this.#bindings.entries()].sort(([a], [b]) => a.localeCompare(b)));
+    writeFileSync(tmp, JSON.stringify({
+      format: "selector-program-bindings-cache/v1",
+      bindings: sorted,
+    }, null, 2) + "\n");
+    renameSync(tmp, this.#cacheFile);
+  }
+
+  /** Write deterministic per-selector `selector-<hex>-family/program-bindings.json`
+   * constant table files under `targetRootDir` (never mixing Live and Acceptance roots). */
+  exportSelectorFiles(
+    targetRootDir: string,
+    selectorByEdgeKey?: ReadonlyMap<string, string>,
+  ): { filesWritten: number; totalEntries: number } {
+    const bySelector = new Map<string, [string, ProgramBindingEntry][]>();
+    for (const [edgeKey, entry] of this.#bindings) {
+      const rawSel = selectorByEdgeKey?.get(edgeKey) ?? this.#selectorsByEdgeKey.get(edgeKey);
+      if (!rawSel || !/^0x[0-9a-fA-F]{8}$/.test(rawSel)) continue;
+      const sel = rawSel.toLowerCase();
+      let list = bySelector.get(sel);
+      if (!list) {
+        list = [];
+        bySelector.set(sel, list);
+      }
+      list.push([edgeKey, entry]);
+    }
+    let filesWritten = 0;
+    let totalEntries = 0;
+    for (const [selector, list] of [...bySelector.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+      const dir = join(targetRootDir, `selector-${selector.slice(2)}-family`);
+      mkdirSync(dir, { recursive: true });
+      const file = join(dir, "program-bindings.json");
+      const tmp = `${file}.tmp.${process.pid}`;
+      const sorted = Object.fromEntries(list.sort(([a], [b]) => a.localeCompare(b)));
+      const doc: SelectorProgramBindingsFile = {
+        format: "selector-program-bindings/v1",
+        selector,
+        bindings: sorted,
+      };
+      writeFileSync(tmp, JSON.stringify(doc, null, 2) + "\n");
+      try {
+        chmodSync(tmp, 0o644);
+      } catch {
+        // Ignore chmod restrictions on virtual filesystems.
+      }
+      renameSync(tmp, file);
+      filesWritten++;
+      totalEntries += list.length;
+    }
+    return { filesWritten, totalEntries };
   }
 
   clearRuntimeBindings(): void {
     this.#bindings.clear();
     this.#loadedStatic.clear();
+    this.#selectorsByEdgeKey.clear();
   }
 }
 
-export const defaultProgramBindingStore = new SelectorProgramBindingStore({
-  cacheFile: process.env.SEARCHER_PROGRAM_BINDINGS_CACHE_FILE,
+const activeBindingStoreStorage = new AsyncLocalStorage<SelectorProgramBindingStore>();
+
+const liveRootProgramBindingStore = new SelectorProgramBindingStore({
+  cacheFile:
+    process.env.SEARCHER_PROGRAM_BINDINGS_CACHE_FILE ??
+    (process.env.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR
+      ? join(process.env.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR, "program-bindings-cache.json")
+      : undefined),
+  nativeRoot: process.env.SEARCHER_PROGRAM_BINDINGS_STATIC_DIR ?? selectorNativeRootDir(),
+});
+
+export function withProgramBindingStore<T>(store: SelectorProgramBindingStore, fn: () => T): T {
+  return activeBindingStoreStorage.run(store, fn);
+}
+
+export const defaultProgramBindingStore: SelectorProgramBindingStore = new Proxy(liveRootProgramBindingStore, {
+  get(_target, prop, _receiver) {
+    const current = activeBindingStoreStorage.getStore() ?? liveRootProgramBindingStore;
+    const val = Reflect.get(current, prop, current);
+    return typeof val === "function" ? val.bind(current) : val;
+  },
 });
 
 export function sqlEdgeBindingKey(edge: SqlLiveEdgeCoordinates): string {

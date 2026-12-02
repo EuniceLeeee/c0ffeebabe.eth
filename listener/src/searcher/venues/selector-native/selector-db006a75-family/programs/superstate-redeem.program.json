@@ -1,0 +1,29 @@
+{
+  "format": "selector-program/v1",
+  "id": "superstate-redeem",
+  "route": {
+    "protocolAction": "redeem"
+  },
+  "callerOnlyError": "redeem pays executor only",
+  "steps": [
+    {
+      "id": "redeem",
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "verifyAllowance": true
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function redeem(uint256)",
+        "args": [
+          {
+            "runtime": "amountIn"
+          }
+        ]
+      }
+    }
+  ],
+  "creditAccount": "$recipient"
+}

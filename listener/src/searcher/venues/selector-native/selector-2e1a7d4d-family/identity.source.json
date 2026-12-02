@@ -14,6 +14,11 @@
       "tokenOut": "function token() view returns (address)"
     },
     {
+      "id": "asset-withdraw",
+      "tokenIn": "$target",
+      "tokenOut": "function asset() view returns (address)"
+    },
+    {
       "id": "weth-withdraw",
       "tokenIn": "$target",
       "tokenOut": "$native",

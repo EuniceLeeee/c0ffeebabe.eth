@@ -2,10 +2,876 @@
   "format": "selector-family/v2",
   "selector": "0x1d8a7962",
   "signature": "function swap((address, address, bytes32), bool, int128, uint96, uint256, int256)",
-  "domain": "protocol",
+  "domain": "swap",
   "activation": {
     "enabled": true,
     "envKey": "SEARCHER_FAMILY_SELECTOR_1D8A7962_ENABLED"
   },
-  "unsupportedReason": "Historical capture/discovery selector has no matching entry in the original Exact execution programs; its observations remain unverified."
+  "directState": {
+    "pool": "edge.poolAddress",
+    "poolId": "edge.poolId",
+    "poolNamespace": "contract-pool-id",
+    "assets": [
+      "edge.tokenIn",
+      "edge.tokenOut"
+    ],
+    "watch": "pool-touch",
+    "on": [
+      "pool-id-event"
+    ],
+    "unclassifiedWatch": "each-block",
+    "discoveryRuleHash": "456bcb474844fac9fbb88dc18ebf063387b97a4bfebb859426b2cede69761e73"
+  },
+  "programs": [
+    {
+      "type": "independentIdentity",
+      "values": {
+        "abi": {
+          "poolKeyRead": [
+            "function poolKeys(bytes32) view returns (address token0, address token1, bytes32 config)"
+          ]
+        }
+      },
+      "binding": {
+        "flow": {
+          "version": 1,
+          "steps": [
+            {
+              "id": "key",
+              "requirements": {
+                "transports": [
+                  "eth-call"
+                ]
+              },
+              "requests": [
+                {
+                  "id": "identity:poolKey",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "poolKeyRead",
+                      "poolKeys(bytes32)",
+                      [
+                        "$scope.poolId"
+                      ]
+                    ]
+                  },
+                  "completion": "return-data"
+                }
+              ],
+              "decode": [
+                {
+                  "let": "w",
+                  "value": {
+                    "op": "decodeCanonical",
+                    "args": [
+                      "poolKeyRead",
+                      "poolKeys(bytes32)",
+                      {
+                        "op": "get",
+                        "args": [
+                          {
+                            "op": "returned",
+                            "args": [
+                              "identity:poolKey"
+                            ]
+                          },
+                          "data"
+                        ]
+                      }
+                    ]
+                  }
+                },
+                {
+                  "assert": {
+                    "op": "eq",
+                    "args": [
+                      {
+                        "op": "lower",
+                        "args": [
+                          {
+                            "op": "codeHash",
+                            "args": [
+                              {
+                                "op": "abiEncode",
+                                "args": [
+                                  [
+                                    "address",
+                                    "address",
+                                    "bytes32"
+                                  ],
+                                  "$w"
+                                ]
+                              }
+                            ]
+                          }
+                        ]
+                      },
+                      {
+                        "op": "lower",
+                        "args": [
+                          "$scope.poolId"
+                        ]
+                      }
+                    ]
+                  },
+                  "error": "full pool id commitment mismatch"
+                },
+                {
+                  "return": {
+                    "direction": "token0-in-token1-out",
+                    "words": "$w",
+                    "poolKey": {
+                      "token0": {
+                        "op": "lower",
+                        "args": [
+                          {
+                            "op": "address",
+                            "args": [
+                              {
+                                "op": "at",
+                                "args": [
+                                  "$w",
+                                  0
+                                ]
+                              }
+                            ]
+                          }
+                        ]
+                      },
+                      "token1": {
+                        "op": "lower",
+                        "args": [
+                          {
+                            "op": "address",
+                            "args": [
+                              {
+                                "op": "at",
+                                "args": [
+                                  "$w",
+                                  1
+                                ]
+                              }
+                            ]
+                          }
+                        ]
+                      },
+                      "config": {
+                        "op": "at",
+                        "args": [
+                          "$w",
+                          2
+                        ]
+                      }
+                    },
+                    "tokenIn": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            {
+                              "op": "at",
+                              "args": [
+                                "$w",
+                                0
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    "tokenOut": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            {
+                              "op": "at",
+                              "args": [
+                                "$w",
+                                1
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                }
+              ]
+            }
+          ],
+          "result": "$steps.key"
+        },
+        "descriptor": {
+          "direction": "token0-in-token1-out",
+          "poolId": "$scope.poolId",
+          "poolKey": "$binding.poolKey",
+          "tokenIn": "$binding.tokenIn",
+          "tokenOut": "$binding.tokenOut",
+          "allowNativeToken": true
+        }
+      },
+      "checks": [
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenIn",
+              "$scope.tokenIn"
+            ]
+          },
+          "error": "identity input differs from edge"
+        },
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenOut",
+              "$scope.tokenOut"
+            ]
+          },
+          "error": "identity output differs from edge"
+        }
+      ]
+    },
+    {
+      "type": "independentIdentity",
+      "values": {
+        "abi": {
+          "poolKeyRead": [
+            "function poolKeys(bytes32) view returns (address token0, address token1, bytes32 config)"
+          ]
+        }
+      },
+      "binding": {
+        "flow": {
+          "version": 1,
+          "steps": [
+            {
+              "id": "key",
+              "requirements": {
+                "transports": [
+                  "eth-call"
+                ]
+              },
+              "requests": [
+                {
+                  "id": "identity:poolKey",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "poolKeyRead",
+                      "poolKeys(bytes32)",
+                      [
+                        "$scope.poolId"
+                      ]
+                    ]
+                  },
+                  "completion": "return-data"
+                }
+              ],
+              "decode": [
+                {
+                  "let": "w",
+                  "value": {
+                    "op": "decodeCanonical",
+                    "args": [
+                      "poolKeyRead",
+                      "poolKeys(bytes32)",
+                      {
+                        "op": "get",
+                        "args": [
+                          {
+                            "op": "returned",
+                            "args": [
+                              "identity:poolKey"
+                            ]
+                          },
+                          "data"
+                        ]
+                      }
+                    ]
+                  }
+                },
+                {
+                  "assert": {
+                    "op": "eq",
+                    "args": [
+                      {
+                        "op": "lower",
+                        "args": [
+                          {
+                            "op": "codeHash",
+                            "args": [
+                              {
+                                "op": "abiEncode",
+                                "args": [
+                                  [
+                                    "address",
+                                    "address",
+                                    "bytes32"
+                                  ],
+                                  "$w"
+                                ]
+                              }
+                            ]
+                          }
+                        ]
+                      },
+                      {
+                        "op": "lower",
+                        "args": [
+                          "$scope.poolId"
+                        ]
+                      }
+                    ]
+                  },
+                  "error": "full pool id commitment mismatch"
+                },
+                {
+                  "return": {
+                    "direction": "token1-in-token0-out",
+                    "words": "$w",
+                    "poolKey": {
+                      "token0": {
+                        "op": "lower",
+                        "args": [
+                          {
+                            "op": "address",
+                            "args": [
+                              {
+                                "op": "at",
+                                "args": [
+                                  "$w",
+                                  0
+                                ]
+                              }
+                            ]
+                          }
+                        ]
+                      },
+                      "token1": {
+                        "op": "lower",
+                        "args": [
+                          {
+                            "op": "address",
+                            "args": [
+                              {
+                                "op": "at",
+                                "args": [
+                                  "$w",
+                                  1
+                                ]
+                              }
+                            ]
+                          }
+                        ]
+                      },
+                      "config": {
+                        "op": "at",
+                        "args": [
+                          "$w",
+                          2
+                        ]
+                      }
+                    },
+                    "tokenIn": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            {
+                              "op": "at",
+                              "args": [
+                                "$w",
+                                1
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    "tokenOut": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            {
+                              "op": "at",
+                              "args": [
+                                "$w",
+                                0
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                }
+              ]
+            }
+          ],
+          "result": "$steps.key"
+        },
+        "descriptor": {
+          "direction": "token1-in-token0-out",
+          "poolId": "$scope.poolId",
+          "poolKey": "$binding.poolKey",
+          "tokenIn": "$binding.tokenIn",
+          "tokenOut": "$binding.tokenOut",
+          "allowNativeToken": true
+        }
+      },
+      "checks": [
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenIn",
+              "$scope.tokenIn"
+            ]
+          },
+          "error": "identity input differs from edge"
+        },
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenOut",
+              "$scope.tokenOut"
+            ]
+          },
+          "error": "identity output differs from edge"
+        }
+      ]
+    },
+    {
+      "type": "execution",
+      "resourceValues": {
+        "inputs": [
+          "sqlEdge"
+        ]
+      },
+      "routes": {
+        "target": "$descriptor.router",
+        "directions": [
+          {
+            "id": "token0-in-token1-out",
+            "enabled": true,
+            "tokenIn": {
+              "op": "address",
+              "args": [
+                "$descriptor.poolKey.token0"
+              ]
+            },
+            "tokenOut": {
+              "op": "address",
+              "args": [
+                "$descriptor.poolKey.token1"
+              ]
+            },
+            "taxonomy": {
+              "slotKind": "swap"
+            },
+            "fields": {
+              "poolId": {
+                "op": "lower",
+                "args": [
+                  "$descriptor.poolId"
+                ]
+              },
+              "poolKey": "$descriptor.poolKey",
+              "isToken1": false
+            }
+          },
+          {
+            "id": "token1-in-token0-out",
+            "enabled": true,
+            "tokenIn": {
+              "op": "address",
+              "args": [
+                "$descriptor.poolKey.token1"
+              ]
+            },
+            "tokenOut": {
+              "op": "address",
+              "args": [
+                "$descriptor.poolKey.token0"
+              ]
+            },
+            "taxonomy": {
+              "slotKind": "swap"
+            },
+            "fields": {
+              "poolId": {
+                "op": "lower",
+                "args": [
+                  "$descriptor.poolId"
+                ]
+              },
+              "poolKey": "$descriptor.poolKey",
+              "isToken1": true
+            }
+          }
+        ],
+        "venue": {
+          "kind": "manager-pool-id",
+          "manager": "$descriptor.core",
+          "poolId": {
+            "op": "lower",
+            "args": [
+              "$descriptor.poolId"
+            ]
+          }
+        },
+        "checks": [
+          {
+            "assert": {
+              "op": "or",
+              "args": [
+                {
+                  "op": "sameAddress",
+                  "args": [
+                    "$descriptor.router",
+                    "0xd26f20001a72a18c002b00e6710000d68700ce00"
+                  ]
+                },
+                {
+                  "op": "or",
+                  "args": [
+                    {
+                      "op": "sameAddress",
+                      "args": [
+                        "$descriptor.router",
+                        "0x9995855c00494d039ab6792f18e368e530dff931"
+                      ]
+                    },
+                    {
+                      "op": "sameAddress",
+                      "args": [
+                        "$descriptor.router",
+                        "0x0c95ea31e4501b3b879cae2232087e478d44aeab"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            "error": "ekubo requires canonical router"
+          },
+          {
+            "assert": {
+              "op": "lt",
+              "args": [
+                {
+                  "op": "uint",
+                  "args": [
+                    "$descriptor.poolKey.token0"
+                  ]
+                },
+                {
+                  "op": "uint",
+                  "args": [
+                    "$descriptor.poolKey.token1"
+                  ]
+                }
+              ]
+            },
+            "error": "ekubo requires token0 < token1"
+          }
+        ],
+        "resource": {
+          "target": "$descriptor.router",
+          "poolId": {
+            "op": "lower",
+            "args": [
+              "$descriptor.poolId"
+            ]
+          },
+          "poolNamespace": "contract-pool-id"
+        }
+      },
+      "execution": {
+        "version": 2,
+        "requireCanonicalSource": true,
+        "settlement": {
+          "directOutput": false
+        },
+        "protectedAddresses": [
+          "$target",
+          "$descriptor.core"
+        ],
+        "contextChecks": [
+          {
+            "condition": {
+              "op": "not",
+              "args": [
+                "$externalRecipient"
+              ]
+            },
+            "error": "6-arg ekubo router swap pays executor only"
+          }
+        ],
+        "steps": [
+          {
+            "id": "guard",
+            "math": {
+              "model": "int128Guard",
+              "inputs": {
+                "amount": {
+                  "runtime": "amountIn"
+                }
+              },
+              "outputs": {
+                "high": "amountHigh"
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "amountHigh"
+                  },
+                  "operator": "eq",
+                  "right": 0
+                }
+              ]
+            }
+          },
+          {
+            "id": "swapNative",
+            "when": {
+              "op": "sameAddress",
+              "args": [
+                "$route.tokenIn",
+                "0x0000000000000000000000000000000000000000"
+              ]
+            },
+            "call": {
+              "target": "$target",
+              "signature": "function swap((address token0,address token1,bytes32 config) poolKey,bool isToken1,int128 amount,uint96 sqrtRatioLimit,uint256 skipAhead,int256 calculatedAmountThreshold) payable returns (bytes32 balanceUpdate)",
+              "args": [
+                {
+                  "token0": "$descriptor.poolKey.token0",
+                  "token1": "$descriptor.poolKey.token1",
+                  "config": "$descriptor.poolKey.config"
+                },
+                {
+                  "op": "eq",
+                  "args": [
+                    "$route.direction",
+                    "token1-in-token0-out"
+                  ]
+                },
+                {
+                  "runtime": "amountIn"
+                },
+                0,
+                0,
+                "$minAmountOut"
+              ],
+              "value": {
+                "runtime": "amountIn"
+              }
+            }
+          },
+          {
+            "id": "swapErc20",
+            "when": {
+              "op": "not",
+              "args": [
+                {
+                  "op": "sameAddress",
+                  "args": [
+                    "$route.tokenIn",
+                    "0x0000000000000000000000000000000000000000"
+                  ]
+                }
+              ]
+            },
+            "approval": {
+              "token": "$route.tokenIn",
+              "spender": "$target",
+              "mode": "exact-clear",
+              "verifyAllowance": true
+            },
+            "call": {
+              "target": "$target",
+              "signature": "function swap((address token0,address token1,bytes32 config) poolKey,bool isToken1,int128 amount,uint96 sqrtRatioLimit,uint256 skipAhead,int256 calculatedAmountThreshold) payable returns (bytes32 balanceUpdate)",
+              "args": [
+                {
+                  "token0": "$descriptor.poolKey.token0",
+                  "token1": "$descriptor.poolKey.token1",
+                  "config": "$descriptor.poolKey.config"
+                },
+                {
+                  "op": "eq",
+                  "args": [
+                    "$route.direction",
+                    "token1-in-token0-out"
+                  ]
+                },
+                {
+                  "runtime": "amountIn"
+                },
+                0,
+                0,
+                "$minAmountOut"
+              ]
+            }
+          }
+        ],
+        "effects": [
+          {
+            "kind": "debit",
+            "token": "$route.tokenIn",
+            "account": "$executor",
+            "equals": {
+              "runtime": "amountIn"
+            }
+          },
+          {
+            "kind": "credit",
+            "token": "$route.tokenOut",
+            "account": "$executor",
+            "minimum": "$minAmountOut"
+          }
+        ]
+      },
+      "runtimeMath": {
+        "version": 1,
+        "entries": {
+          "int128Guard": {
+            "model": "ekubo:int128-guard",
+            "version": 1
+          }
+        },
+        "models": [
+          {
+            "id": "ekubo:int128-guard",
+            "version": 1,
+            "inputs": [
+              "amount"
+            ],
+            "outputs": [
+              "high"
+            ],
+            "operations": [
+              {
+                "name": "high",
+                "op": "shr",
+                "left": {
+                  "input": "amount"
+                },
+                "right": {
+                  "constant": "127"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "refreshPolicy": "on-touch",
+      "sourceRefreshPolicy": "on-touch",
+      "projection": {
+        "descriptor": {
+          "allowNativeToken": true,
+          "router": {
+            "op": "lower",
+            "args": [
+              {
+                "op": "address",
+                "args": [
+                  "$target"
+                ]
+              }
+            ]
+          },
+          "core": {
+            "op": "if",
+            "args": [
+              {
+                "op": "sameAddress",
+                "args": [
+                  "$target",
+                  "0xd26f20001a72a18c002b00e6710000d68700ce00"
+                ]
+              },
+              "0x00000000000014aa86c5d3c41765bb24e11bd701",
+              "0xe0e0e08a6a4b9dc7bd67bcb7aade5cf48157d444"
+            ]
+          },
+          "poolId": "$scope.poolId",
+          "poolKey": {
+            "token0": {
+              "op": "lower",
+              "args": [
+                {
+                  "op": "address",
+                  "args": [
+                    "$binding.poolKey.token0"
+                  ]
+                }
+              ]
+            },
+            "token1": {
+              "op": "lower",
+              "args": [
+                {
+                  "op": "address",
+                  "args": [
+                    "$binding.poolKey.token1"
+                  ]
+                }
+              ]
+            },
+            "config": "$binding.poolKey.config"
+          }
+        },
+        "stateBinding": {
+          "poolNamespace": "contract-pool-id",
+          "candidate": {
+            "manager": "$target",
+            "poolId": "$scope.poolId"
+          },
+          "poolIdTuple": {
+            "signature": "function swap((address token0,address token1,bytes32 config) poolKey,bool isToken1,int128 amount,uint96 sqrtRatioLimit,uint256 skipAhead,int256 calculatedAmountThreshold) payable returns (bytes32 balanceUpdate)",
+            "path": [
+              0
+            ],
+            "fields": [
+              "poolKey.token0",
+              "poolKey.token1",
+              "poolKey.config"
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "managerCustody": {
+    "manager": "0xd26f20001a72a18c002b00e6710000d68700ce00",
+    "additionalManagers": [
+      "0x9995855c00494d039ab6792f18e368e530dff931",
+      "0x0c95ea31e4501b3b879cae2232087e478d44aeab"
+    ],
+    "erc20Transfers": "settlement-only",
+    "physicalPoolEvents": [
+      {
+        "signature": "event PoolInitialized(bytes32 indexed poolId,address token0,address token1,bytes32 config)",
+        "indexedPoolId": "poolId"
+      }
+    ],
+    "ledgerEvents": [
+      "event Transfer(address indexed from,address indexed to,uint256 value)"
+    ]
+  }
 }

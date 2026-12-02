@@ -50,7 +50,7 @@ function compileContract(def:SelectorNativeExecutionDefinition){
   return {abis,digest:createHash('sha256').update(JSON.stringify(def)).digest('hex'),recipes:plan.recipes.map(r=>({
     programKey:selectorNativeProgramKey(selectorExecutionPrograms(def)[r.index]!),
     scope:selectorProgramProjection(selectorExecutionPrograms(def)[r.index]!)?.stateBinding?.poolNamespace,
-    legacyManager:unambiguousScope!==undefined&&selectorProgramProjection(selectorExecutionPrograms(def)[r.index]!)?.stateBinding?.poolNamespace===unambiguousScope
+    legacyManager:unambiguousScope!==undefined&&selectorProgramProjection(selectorExecutionPrograms(def)[r.index]!)?.stateBinding?.poolNamespace===unambiguousScope&&!def.managerCustody?.additionalManagers?.length
       ?def.managerCustody?.manager.toLowerCase():undefined,
     fields:new Map(r.requirements.map(f=>[f.key,f.sources])),
   }))};
@@ -60,6 +60,7 @@ function contract(def:SelectorNativeExecutionDefinition){
 }
 function canonicalAtom(value:unknown,type:string):value is Atom{
   if(type==='address')return typeof value==='string'&&addr.test(value);
+  if(type==='bytes32')return typeof value==='string'&&word.test(value);
   if(type==='bool')return typeof value==='boolean';
   const m=/^(u?int)(\d+)$/.exec(type);
   if(!m||typeof value!=='string'||value.length>80||! /^(?:0|-?[1-9]\d*)$/.test(value))return false;
@@ -200,7 +201,7 @@ export function validateSqlExecutionParamHints(input:{
         const g=JSON.stringify([s.signature,s.frame,s.when,s.otherwise]);
         need(!directions.has(g)||directions.get(g)===yes,'inconsistent direction assets');directions.set(g,yes);
       }else{
-        need(e.innerSwapPath!==null&&typeof edge.poolId==='string'&&word.test(edge.poolId)&&!/^0x0{64}$/.test(edge.poolId)&&
+        need((live.abis.get(s.signature)?.f.selector===edge.selector?e.innerSwapPath===null:e.innerSwapPath!==null)&&typeof edge.poolId==='string'&&word.test(edge.poolId)&&!/^0x0{64}$/.test(edge.poolId)&&
           (edge.poolNamespace==null?legacyManager===edge.poolAddress:edge.poolNamespace===scope)&&
           Array.isArray(s.types)&&s.types.length>0&&Number.isSafeInteger(s.member)&&s.member>=0&&s.member<s.types.length&&
           canonicalAtom(value,s.types[s.member]),'invalid logical pool or ABI member');

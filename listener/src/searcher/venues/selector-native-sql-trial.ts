@@ -142,7 +142,10 @@ function build(input:Input,p:SelectorNativeProgram,h?:SqlRecipeParamHints,identi
   }
   const env=r.environment({...ctx,descriptor}),value=(x:any)=>r.resources.evaluate(x,env);
   need(addr(env.target)===target&&target!==ZeroAddress&&ex!==target,'execution target differs from SQL resource');
-  need(!definition.managerCustody||addr(definition.managerCustody.manager)===target,'manager differs from declaration');
+  const allowedManagers=definition.managerCustody
+    ?[addr(definition.managerCustody.manager),...(definition.managerCustody.additionalManagers??[]).map(addr)]
+    :null;
+  need(!allowedManagers||allowedManagers.includes(target),'manager differs from declaration');
   // Route-admission checks are not EVM instructions. Reject known conflicts.
   // Only a standalone assertion depending on an unobserved binding input may
   // be left for the real issuer; execution checks below have no such fallback.

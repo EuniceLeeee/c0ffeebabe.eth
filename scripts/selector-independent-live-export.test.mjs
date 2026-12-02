@@ -106,13 +106,13 @@ test('shared entry, full pool ID and direction survive projection; legacy addres
     assert.equal(projectIndependentRows([{...shared,...changed}],[],definitions).accepted.length,0);
   }
 });
-async function fixture() {
+async function fixture(familyDiscovery=true) {
   const dir=await mkdtemp(join(tmpdir(),'independent-projection-test-')), rows=[row(),row({tokenIn:t1,tokenOut:t0})];
   rows[0].example.note='escaped }" string – '+'x'.repeat(70001); // span an input chunk
   const put=async(name,b)=>{await writeFile(join(dir,name),b);return H(b);};
-  const sql=await renderIndependentTraceEdges(window,{liveSelectorsOnly:true});
+  const sql=await renderIndependentTraceEdges(window,{liveSelectorsOnly:true,familyDiscovery});
   const edgesSha256=await put('edges.json',JSON.stringify(rows,null,2)+'\n');
-  const manifest={window,total:2,liveSelectorsOnly:true,observations:2,edgesSha256,sqlSha256:H(sql)};
+  const manifest={window,total:2,liveSelectorsOnly:true,observations:2,edgesSha256,sqlSha256:H(sql),...(familyDiscovery?{familyDiscoveryVersion:1}:{})};
   const upstream=join(dir,'manifest.json'),upstreamSha256=await put('manifest.json',JSON.stringify(manifest));
   const sig='function flashLoan(address,uint256,bytes)',iface=new Interface([sig]),selector=FunctionFragment.from(sig).selector,provider=a('8');
   const fundingRow={offerKey:selectorAssetOfferKey(selectorFundingInstanceKey({chainId:1,provider,asset:weth,selector,signature:sig}),{address:weth}),
@@ -129,20 +129,66 @@ test('filtered JSON + independent funding are sealed/read by the native loader; 
   assert.equal(H(await readFile(join(args.out,'upstream-edges.json'))),H(await readFile(join(dir,'edges.json'))));
   await assert.rejects(exportIndependentLive(args),/EEXIST/);
 });
+test('an enabled credit direction survives export, sealing and loading with its original SQL key',async()=>{
+  // Public direction and witness from f88b; only the packaging window and funding are fixtures.
+  const vault='0xee327311d8640156e87ec33ea55fcbf2309e0ce6',evidence='family-ordered-child-accounting';
+  const f=await fixture(),credit=row({selector:'0x032d2276',poolAddress:vault,callTarget:vault,
+    tokenIn:'0x1202f5c7b4b9e47a1a484e8b270be34dbbc75055',tokenOut:'0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48',
+    observations:'2',evidenceTypes:[evidence],paramConsensus:'not-declared',executionParams:null,
+    example:{txHash:'0xf88b498b835279ec9de597c7360ca21b7e8803053b442a04c5fc664e04e39970',callPath:'0,1,2',
+      selectorTarget:vault,observedPoolAddress:vault,evidence,receiptIndices:'166,168'}});
+  const edgesSha256=await f.put('edges.json',JSON.stringify([credit]));
+  const upstreamSha256=await f.put('manifest.json',JSON.stringify({...f.manifest,total:1,observations:2,edgesSha256}));
+  const projected=await exportIndependentLive({...f.args,upstreamSha256});
+  assert.equal(projected.source,1);assert.equal(projected.accepted,1);assert.equal(projected.rejected,0);
+  const input=await loadLiveSqlTables(join(f.args.out,'sql-live-input.json'),projected.inputSha256);
+  const [edge]=input.edges;assert.equal(input.edges.length,1);assert.equal(input.fundingAssets.length,1);
+  assert.deepEqual([edge.selector,edge.poolAddress,edge.poolId,edge.tokenIn,edge.tokenOut],
+    [credit.selector,vault,null,credit.tokenIn,credit.tokenOut]);
+  assert.equal(edge.candidateInstanceKey,sqlDirectionId(edge));
+  assert.deepEqual(edge.executionParamEvidence,{consensus:'not-declared'});
+  const [preserved]=JSON.parse(await readFile(join(f.args.out,'upstream-edges.json')));assert.deepEqual(preserved,credit);
+});
 test('full archival JSONL stream requires congruent raw AND filtered hashes; swaps-only cannot produce live input',async()=>{
-  const f=await fixture(),rows=[row({selector:'0x00000000'}),...f.rows,row({selector:'0x91dd7346'})];
+  const f=await fixture(),credit=row({selector:'0x032d2276'}),filtered=[credit,...f.rows];
+  const rows=[row({selector:'0x00000000'}),...filtered,row({selector:'0x91dd7346'})];
   const tsv=r=>[r.selector,r.poolAddress,r.poolId??'',r.tokenIn,r.tokenOut].join('\t')+'\n';
   const edgesSha256=await f.put('archive.gz',gzipSync(rows.map(r=>JSON.stringify(r)+'\n').join('')));
-  const m={format:'independent-discovery-archive/v1',window,mode:'all',edgeFile:'archive.gz',edgesSha256,total:4,
+  const m={format:'independent-discovery-archive/v1',familyDiscoveryVersion:1,window,mode:'all',edgeFile:'archive.gz',edgesSha256,total:5,
     keySha256:H(rows.map(tsv).join('')),fullSqlSha256:H(await renderIndependentTraceEdges(window)),
-    filtered:{rows:2,sqlSha256:f.manifest.sqlSha256,keySha256:H(f.rows.map(tsv).join(''))}};
+    filtered:{rows:3,sqlSha256:f.manifest.sqlSha256,keySha256:H(filtered.map(tsv).join(''))}};
   const args={upstream:f.args.upstream,noPrior:true,swapsOnly:true,out:f.args.out};
   let upstreamSha256=await f.put('manifest.json',JSON.stringify({...m,filtered:{...m.filtered,keySha256:'0'.repeat(64)}}));
   await assert.rejects(exportIndependentLive({...args,upstreamSha256}),/filtered keys/);
   upstreamSha256=await f.put('manifest.json',JSON.stringify(m));
-  const result=await exportIndependentLive({...args,upstreamSha256});assert.equal(result.rawRows,4);assert.equal(result.source,2);
+  const result=await exportIndependentLive({...args,upstreamSha256});assert.equal(result.rawRows,5);assert.equal(result.source,3);
+  assert.equal(result.familyDiscoveryVersion,1);assert.equal(result.accepted,3);assert.equal(result.rejected,0);
+  const candidates=gunzipSync(await readFile(join(args.out,'candidate-instances.ndjson.gz'))).toString().trim().split('\n').map(s=>JSON.parse(s));
+  assert.equal(candidates.filter(e=>e.selector===credit.selector).length,1);
   await assert.rejects(access(join(args.out,'sql-live-input.json')));assert.equal(result.inputSha256,undefined);
-  assert.equal(gunzipSync(await readFile(join(args.out,'upstream-edges.jsonl.gz'))).toString().trim().split('\n').length,4);
+  assert.equal(gunzipSync(await readFile(join(args.out,'upstream-edges.jsonl.gz'))).toString().trim().split('\n').length,5);
+});
+test('old unversioned receipts reopen with old SQL only; mixed generations cannot certify full or filtered results',async()=>{
+  const f=await fixture(false),args={upstream:f.args.upstream,noPrior:true,swapsOnly:true,out:f.args.out};
+  const newFiltered=H(await renderIndependentTraceEdges(window,{liveSelectorsOnly:true,familyDiscovery:true}));
+  assert.notEqual(newFiltered,f.manifest.sqlSha256);
+  for(const changed of [{sqlSha256:newFiltered},{familyDiscoveryVersion:1},{familyDiscoveryVersion:2}]){
+    const upstreamSha256=await f.put('manifest.json',JSON.stringify({...f.manifest,...changed}));
+    await assert.rejects(exportIndependentLive({...args,upstreamSha256}),/SQL|version/);
+  }
+  const tsv=f.rows.map(r=>[r.selector,r.poolAddress,'',r.tokenIn,r.tokenOut].join('\t')+'\n').join('');
+  const edgesSha256=await f.put('archive.gz',gzipSync(f.rows.map(r=>JSON.stringify(r)+'\n').join('')));
+  const archive={format:'independent-discovery-archive/v1',window,mode:'filtered',edgeFile:'archive.gz',edgesSha256,total:2,
+    keySha256:H(tsv),fullSqlSha256:H(await renderIndependentTraceEdges(window,{familyDiscovery:false})),
+    filtered:{rows:2,sqlSha256:f.manifest.sqlSha256,keySha256:H(tsv)}};
+  const newFull=H(await renderIndependentTraceEdges(window,{familyDiscovery:true}));
+  for(const fields of [{fullSqlSha256:newFull},{familyDiscoveryVersion:1,filtered:{...archive.filtered,sqlSha256:newFiltered}}]){
+    const upstreamSha256=await f.put('manifest.json',JSON.stringify({...archive,...fields}));
+    await assert.rejects(exportIndependentLive({...args,upstreamSha256}),/full discovery SQL/);
+  }
+  const upstreamSha256=await f.put('manifest.json',JSON.stringify(archive));
+  const restored=await exportIndependentLive({...args,upstreamSha256});assert.equal(restored.accepted,2);
+  assert.equal(Object.hasOwn(restored,'familyDiscoveryVersion'),false);
 });
 test('mismatched SQL, incorrect mode, replaced edge file or credentialless funding substitution are rejected',async()=>{
   const f=await fixture();

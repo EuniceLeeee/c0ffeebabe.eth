@@ -11,6 +11,11 @@
       "id": "withdraw",
       "tokenIn": "$target",
       "tokenOut": "function asset() view returns (address)"
+    },
+    {
+      "id": "frax-custodian-withdraw",
+      "tokenIn": "function frxUSD() view returns (address)",
+      "tokenOut": "function asset() view returns (address)"
     }
   ]
 }

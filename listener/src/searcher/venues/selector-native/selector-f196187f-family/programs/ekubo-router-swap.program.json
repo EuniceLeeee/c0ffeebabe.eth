@@ -1,0 +1,369 @@
+{
+  "format": "selector-program/v1",
+  "id": "ekubo-router-swap",
+  "resourceValues": {
+    "inputs": [
+      "sqlEdge"
+    ]
+  },
+  "projection": {
+    "descriptor": {
+      "allowNativeToken": true,
+      "router": {
+        "op": "lower",
+        "args": [
+          {
+            "op": "address",
+            "args": [
+              "$target"
+            ]
+          }
+        ]
+      },
+      "core": {
+        "op": "if",
+        "args": [
+          {
+            "op": "sameAddress",
+            "args": [
+              "$target",
+              "0xd26f20001a72a18c002b00e6710000d68700ce00"
+            ]
+          },
+          "0x00000000000014aa86c5d3c41765bb24e11bd701",
+          "0xe0e0e08a6a4b9dc7bd67bcb7aade5cf48157d444"
+        ]
+      },
+      "poolId": "$scope.poolId",
+      "poolKey": {
+        "token0": {
+          "op": "lower",
+          "args": [
+            {
+              "op": "address",
+              "args": [
+                "$binding.poolKey.token0"
+              ]
+            }
+          ]
+        },
+        "token1": {
+          "op": "lower",
+          "args": [
+            {
+              "op": "address",
+              "args": [
+                "$binding.poolKey.token1"
+              ]
+            }
+          ]
+        },
+        "config": "$binding.poolKey.config"
+      }
+    },
+    "stateBinding": {
+      "poolNamespace": "contract-pool-id",
+      "candidate": {
+        "manager": "$target",
+        "poolId": "$scope.poolId"
+      },
+      "poolIdTuple": {
+        "signature": "function swap((address token0,address token1,bytes32 config) poolKey,bool isToken1,int128 amount,uint96 sqrtRatioLimit,uint256 skipAhead,int256 calculatedAmountThreshold,address recipient) payable returns (bytes32 balanceUpdate)",
+        "path": [
+          0
+        ],
+        "fields": [
+          "poolKey.token0",
+          "poolKey.token1",
+          "poolKey.config"
+        ]
+      }
+    }
+  },
+  "routes": {
+    "target": "$descriptor.router",
+    "directions": [
+      {
+        "id": "token0-in-token1-out",
+        "enabled": true,
+        "tokenIn": {
+          "op": "address",
+          "args": [
+            "$descriptor.poolKey.token0"
+          ]
+        },
+        "tokenOut": {
+          "op": "address",
+          "args": [
+            "$descriptor.poolKey.token1"
+          ]
+        },
+        "taxonomy": {
+          "slotKind": "swap"
+        },
+        "fields": {
+          "poolId": {
+            "op": "lower",
+            "args": [
+              "$descriptor.poolId"
+            ]
+          },
+          "poolKey": "$descriptor.poolKey",
+          "isToken1": false
+        }
+      },
+      {
+        "id": "token1-in-token0-out",
+        "enabled": true,
+        "tokenIn": {
+          "op": "address",
+          "args": [
+            "$descriptor.poolKey.token1"
+          ]
+        },
+        "tokenOut": {
+          "op": "address",
+          "args": [
+            "$descriptor.poolKey.token0"
+          ]
+        },
+        "taxonomy": {
+          "slotKind": "swap"
+        },
+        "fields": {
+          "poolId": {
+            "op": "lower",
+            "args": [
+              "$descriptor.poolId"
+            ]
+          },
+          "poolKey": "$descriptor.poolKey",
+          "isToken1": true
+        }
+      }
+    ],
+    "venue": {
+      "kind": "manager-pool-id",
+      "manager": "$descriptor.core",
+      "poolId": {
+        "op": "lower",
+        "args": [
+          "$descriptor.poolId"
+        ]
+      }
+    },
+    "checks": [
+      {
+        "assert": {
+          "op": "or",
+          "args": [
+            {
+              "op": "sameAddress",
+              "args": [
+                "$descriptor.router",
+                "0xd26f20001a72a18c002b00e6710000d68700ce00"
+              ]
+            },
+            {
+              "op": "or",
+              "args": [
+                {
+                  "op": "sameAddress",
+                  "args": [
+                    "$descriptor.router",
+                    "0x9995855c00494d039ab6792f18e368e530dff931"
+                  ]
+                },
+                {
+                  "op": "sameAddress",
+                  "args": [
+                    "$descriptor.router",
+                    "0x0c95ea31e4501b3b879cae2232087e478d44aeab"
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        "error": "ekubo requires canonical router"
+      },
+      {
+        "assert": {
+          "op": "lt",
+          "args": [
+            {
+              "op": "uint",
+              "args": [
+                "$descriptor.poolKey.token0"
+              ]
+            },
+            {
+              "op": "uint",
+              "args": [
+                "$descriptor.poolKey.token1"
+              ]
+            }
+          ]
+        },
+        "error": "ekubo requires token0 < token1"
+      }
+    ],
+    "resource": {
+      "target": "$descriptor.router",
+      "poolId": {
+        "op": "lower",
+        "args": [
+          "$descriptor.poolId"
+        ]
+      },
+      "poolNamespace": "contract-pool-id"
+    }
+  },
+  "directOutput": true,
+  "protectedAddresses": [
+    "$target",
+    "$descriptor.core"
+  ],
+  "steps": [
+    {
+      "id": "guard",
+      "math": {
+        "model": "int128Guard",
+        "inputs": {
+          "amount": {
+            "runtime": "amountIn"
+          }
+        },
+        "outputs": {
+          "high": "amountHigh"
+        },
+        "checks": [
+          {
+            "left": {
+              "runtime": "amountHigh"
+            },
+            "operator": "eq",
+            "right": 0
+          }
+        ]
+      }
+    },
+    {
+      "id": "swapNative",
+      "when": {
+        "op": "sameAddress",
+        "args": [
+          "$route.tokenIn",
+          "0x0000000000000000000000000000000000000000"
+        ]
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function swap((address token0,address token1,bytes32 config) poolKey,bool isToken1,int128 amount,uint96 sqrtRatioLimit,uint256 skipAhead,int256 calculatedAmountThreshold,address recipient) payable returns (bytes32 balanceUpdate)",
+        "args": [
+          {
+            "token0": "$descriptor.poolKey.token0",
+            "token1": "$descriptor.poolKey.token1",
+            "config": "$descriptor.poolKey.config"
+          },
+          {
+            "op": "eq",
+            "args": [
+              "$route.direction",
+              "token1-in-token0-out"
+            ]
+          },
+          {
+            "runtime": "amountIn"
+          },
+          0,
+          0,
+          1,
+          "$recipient"
+        ],
+        "value": {
+          "runtime": "amountIn"
+        }
+      }
+    },
+    {
+      "id": "swapErc20",
+      "when": {
+        "op": "not",
+        "args": [
+          {
+            "op": "sameAddress",
+            "args": [
+              "$route.tokenIn",
+              "0x0000000000000000000000000000000000000000"
+            ]
+          }
+        ]
+      },
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "verifyAllowance": true
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function swap((address token0,address token1,bytes32 config) poolKey,bool isToken1,int128 amount,uint96 sqrtRatioLimit,uint256 skipAhead,int256 calculatedAmountThreshold,address recipient) payable returns (bytes32 balanceUpdate)",
+        "args": [
+          {
+            "token0": "$descriptor.poolKey.token0",
+            "token1": "$descriptor.poolKey.token1",
+            "config": "$descriptor.poolKey.config"
+          },
+          {
+            "op": "eq",
+            "args": [
+              "$route.direction",
+              "token1-in-token0-out"
+            ]
+          },
+          {
+            "runtime": "amountIn"
+          },
+          0,
+          0,
+          1,
+          "$recipient"
+        ]
+      }
+    }
+  ],
+  "runtimeMath": {
+    "version": 1,
+    "entries": {
+      "int128Guard": {
+        "model": "ekubo:int128-guard",
+        "version": 1
+      }
+    },
+    "models": [
+      {
+        "id": "ekubo:int128-guard",
+        "version": 1,
+        "inputs": [
+          "amount"
+        ],
+        "outputs": [
+          "high"
+        ],
+        "operations": [
+          {
+            "name": "high",
+            "op": "shr",
+            "left": {
+              "input": "amount"
+            },
+            "right": {
+              "constant": "127"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

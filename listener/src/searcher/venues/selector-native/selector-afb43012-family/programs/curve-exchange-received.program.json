@@ -36,6 +36,9 @@
       "math": {
         "model": "pairIndices",
         "inputs": {
+          "coin0": {
+            "runtime": "coin0"
+          },
           "coin1": {
             "runtime": "coin1"
           },
@@ -54,8 +57,34 @@
         },
         "outputs": {
           "indexIn": "indexIn",
-          "indexOut": "indexOut"
-        }
+          "indexOut": "indexOut",
+          "inMatched": "inMatched",
+          "outMatched": "outMatched",
+          "same": "same"
+        },
+        "checks": [
+          {
+            "left": {
+              "runtime": "inMatched"
+            },
+            "operator": "eq",
+            "right": 1
+          },
+          {
+            "left": {
+              "runtime": "outMatched"
+            },
+            "operator": "eq",
+            "right": 1
+          },
+          {
+            "left": {
+              "runtime": "same"
+            },
+            "operator": "eq",
+            "right": 0
+          }
+        ]
       }
     },
     {
@@ -194,15 +223,29 @@
         "id": "curve:pair-indices",
         "version": 1,
         "inputs": [
+          "coin0",
           "coin1",
           "tokenIn",
           "tokenOut"
         ],
         "outputs": [
           "indexIn",
-          "indexOut"
+          "indexOut",
+          "inMatched",
+          "outMatched",
+          "same"
         ],
         "operations": [
+          {
+            "name": "in0",
+            "op": "eq",
+            "left": {
+              "input": "coin0"
+            },
+            "right": {
+              "input": "tokenIn"
+            }
+          },
           {
             "name": "indexIn",
             "op": "eq",
@@ -214,6 +257,26 @@
             }
           },
           {
+            "name": "inMatched",
+            "op": "add",
+            "left": {
+              "local": "in0"
+            },
+            "right": {
+              "local": "indexIn"
+            }
+          },
+          {
+            "name": "out0",
+            "op": "eq",
+            "left": {
+              "input": "coin0"
+            },
+            "right": {
+              "input": "tokenOut"
+            }
+          },
+          {
             "name": "indexOut",
             "op": "eq",
             "left": {
@@ -221,6 +284,26 @@
             },
             "right": {
               "input": "tokenOut"
+            }
+          },
+          {
+            "name": "outMatched",
+            "op": "add",
+            "left": {
+              "local": "out0"
+            },
+            "right": {
+              "local": "indexOut"
+            }
+          },
+          {
+            "name": "same",
+            "op": "eq",
+            "left": {
+              "local": "indexIn"
+            },
+            "right": {
+              "local": "indexOut"
             }
           }
         ]

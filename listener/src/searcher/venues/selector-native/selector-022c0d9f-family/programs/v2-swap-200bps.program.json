@@ -1,0 +1,1194 @@
+{
+  "format": "selector-program/v1",
+  "id": "v2-swap-200bps",
+  "resourceValues": null,
+  "projection": {
+    "descriptor": {
+      "pool": {
+        "op": "lower",
+        "args": [
+          {
+            "op": "address",
+            "args": [
+              "$target"
+            ]
+          }
+        ]
+      },
+      "token0": "$binding.token0",
+      "token1": "$binding.token1",
+      "feeRule": {
+        "kind": "constant-bps",
+        "feeBps": {
+          "op": "uint",
+          "args": [
+            "200"
+          ]
+        }
+      },
+      "quoteModel": {
+        "kind": "constant-product"
+      }
+    }
+  },
+  "routes": {
+    "target": {
+      "op": "get",
+      "args": [
+        "$descriptor",
+        "pool"
+      ]
+    },
+    "directions": [
+      {
+        "id": "zero-for-one",
+        "enabled": true,
+        "tokenIn": {
+          "op": "get",
+          "args": [
+            "$descriptor",
+            "token0"
+          ]
+        },
+        "tokenOut": {
+          "op": "get",
+          "args": [
+            "$descriptor",
+            "token1"
+          ]
+        },
+        "taxonomy": {
+          "slotKind": "swap"
+        },
+        "fields": {
+          "pool": {
+            "op": "get",
+            "args": [
+              "$descriptor",
+              "pool"
+            ]
+          },
+          "feeBps": {
+            "op": "get",
+            "args": [
+              {
+                "op": "get",
+                "args": [
+                  "$descriptor",
+                  "feeRule"
+                ]
+              },
+              "feeBps"
+            ]
+          }
+        }
+      },
+      {
+        "id": "one-for-zero",
+        "enabled": true,
+        "tokenIn": {
+          "op": "get",
+          "args": [
+            "$descriptor",
+            "token1"
+          ]
+        },
+        "tokenOut": {
+          "op": "get",
+          "args": [
+            "$descriptor",
+            "token0"
+          ]
+        },
+        "taxonomy": {
+          "slotKind": "swap"
+        },
+        "fields": {
+          "pool": {
+            "op": "get",
+            "args": [
+              "$descriptor",
+              "pool"
+            ]
+          },
+          "feeBps": {
+            "op": "get",
+            "args": [
+              {
+                "op": "get",
+                "args": [
+                  "$descriptor",
+                  "feeRule"
+                ]
+              },
+              "feeBps"
+            ]
+          }
+        }
+      }
+    ],
+    "venue": {
+      "kind": "address-pool",
+      "pool": {
+        "op": "lower",
+        "args": [
+          {
+            "op": "address",
+            "args": [
+              {
+                "op": "get",
+                "args": [
+                  "$descriptor",
+                  "pool"
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "checks": [
+      {
+        "assert": {
+          "op": "and",
+          "args": [
+            {
+              "op": "ne",
+              "args": [
+                {
+                  "op": "address",
+                  "args": [
+                    {
+                      "op": "get",
+                      "args": [
+                        "$descriptor",
+                        "pool"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "address",
+                  "args": [
+                    "0x0000000000000000000000000000000000000000"
+                  ]
+                }
+              ]
+            },
+            {
+              "op": "ne",
+              "args": [
+                {
+                  "op": "address",
+                  "args": [
+                    {
+                      "op": "get",
+                      "args": [
+                        "$descriptor",
+                        "token0"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "address",
+                  "args": [
+                    {
+                      "op": "get",
+                      "args": [
+                        "$descriptor",
+                        "token1"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "op": "eq",
+              "args": [
+                {
+                  "op": "get",
+                  "args": [
+                    {
+                      "op": "get",
+                      "args": [
+                        "$descriptor",
+                        "quoteModel"
+                      ]
+                    },
+                    "kind"
+                  ]
+                },
+                "constant-product"
+              ]
+            }
+          ]
+        },
+        "error": "univ2 incompatible descriptor"
+      },
+      {
+        "assert": {
+          "op": "and",
+          "args": [
+            {
+              "op": "gte",
+              "args": [
+                "$descriptor.feeRule.feeBps",
+                {
+                  "op": "uint",
+                  "args": [
+                    "0"
+                  ]
+                }
+              ]
+            },
+            {
+              "op": "lt",
+              "args": [
+                "$descriptor.feeRule.feeBps",
+                {
+                  "op": "uint",
+                  "args": [
+                    "10000"
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        "error": "univ2 fee must be less than 10000 basis points"
+      }
+    ]
+  },
+  "execution": {
+    "version": 2,
+    "settlement": {
+      "directOutput": true,
+      "settleOutput": {
+        "version": 1,
+        "steps": [
+          {
+            "id": "transferInput",
+            "call": {
+              "target": "$route.tokenIn",
+              "signature": "function transfer(address,uint256) returns(bool)",
+              "args": [
+                "$descriptor.pool",
+                {
+                  "runtime": "amountIn"
+                }
+              ]
+            }
+          },
+          {
+            "id": "deliverDebt",
+            "call": {
+              "target": "$descriptor.pool",
+              "signature": "function swap(uint256,uint256,address,bytes)",
+              "args": [
+                {
+                  "op": "if",
+                  "args": [
+                    {
+                      "op": "eq",
+                      "args": [
+                        "$route.direction",
+                        "zero-for-one"
+                      ]
+                    },
+                    {
+                      "op": "uint",
+                      "args": [
+                        "0"
+                      ]
+                    },
+                    {
+                      "runtime": "settlementDebt"
+                    }
+                  ]
+                },
+                {
+                  "op": "if",
+                  "args": [
+                    {
+                      "op": "eq",
+                      "args": [
+                        "$route.direction",
+                        "zero-for-one"
+                      ]
+                    },
+                    {
+                      "runtime": "settlementDebt"
+                    },
+                    {
+                      "op": "uint",
+                      "args": [
+                        "0"
+                      ]
+                    }
+                  ]
+                },
+                "$recipient",
+                "0x"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "protectedAddresses": {
+      "op": "concat",
+      "args": []
+    },
+    "requireCanonicalSource": true,
+    "contextChecks": [
+      {
+        "condition": {
+          "op": "eq",
+          "args": [
+            "$descriptor.quoteModel.kind",
+            "constant-product"
+          ]
+        },
+        "error": "unexpected pair quote model for execution"
+      },
+      {
+        "condition": {
+          "op": "eq",
+          "args": [
+            "$descriptor.feeRule.kind",
+            "constant-bps"
+          ]
+        },
+        "error": "univ2 execution fee rule differs from quote model"
+      }
+    ],
+    "steps": [
+      {
+        "id": "reserves",
+        "static": true,
+        "call": {
+          "target": {
+            "op": "get",
+            "args": [
+              "$descriptor",
+              "pool"
+            ]
+          },
+          "signature": "function getReserves() view returns(uint112,uint112,uint32)",
+          "args": [],
+          "save": {
+            "reserve0": 0,
+            "reserve1": 1
+          }
+        }
+      },
+      {
+        "id": "balanceBefore",
+        "call": {
+          "target": "$route.tokenIn",
+          "signature": "function balanceOf(address) view returns(uint256)",
+          "args": [
+            "$descriptor.pool"
+          ],
+          "save": {
+            "beforeCredit": 0
+          }
+        },
+        "static": true
+      },
+      {
+        "id": "transferInput",
+        "call": {
+          "target": "$route.tokenIn",
+          "signature": "function transfer(address,uint256) returns(bool)",
+          "args": [
+            "$descriptor.pool",
+            {
+              "runtime": "amountIn"
+            }
+          ]
+        }
+      },
+      {
+        "id": "balanceAfter",
+        "call": {
+          "target": "$route.tokenIn",
+          "signature": "function balanceOf(address) view returns(uint256)",
+          "args": [
+            "$descriptor.pool"
+          ],
+          "save": {
+            "afterCredit": 0
+          }
+        },
+        "static": true
+      },
+      {
+        "id": "credit",
+        "math": {
+          "model": "delta",
+          "inputs": {
+            "before": {
+              "runtime": "beforeCredit"
+            },
+            "after": {
+              "runtime": "afterCredit"
+            }
+          },
+          "outputs": {
+            "delta": "pairCredit"
+          }
+        }
+      },
+      {
+        "id": "curve",
+        "math": {
+          "model": "fundedOutput",
+          "inputs": {
+            "reserveIn": {
+              "op": "if",
+              "args": [
+                {
+                  "op": "eq",
+                  "args": [
+                    {
+                      "op": "get",
+                      "args": [
+                        "$route",
+                        "direction"
+                      ]
+                    },
+                    "zero-for-one"
+                  ]
+                },
+                {
+                  "runtime": "reserve0"
+                },
+                {
+                  "runtime": "reserve1"
+                }
+              ]
+            },
+            "reserveOut": {
+              "op": "if",
+              "args": [
+                {
+                  "op": "eq",
+                  "args": [
+                    {
+                      "op": "get",
+                      "args": [
+                        "$route",
+                        "direction"
+                      ]
+                    },
+                    "zero-for-one"
+                  ]
+                },
+                {
+                  "runtime": "reserve1"
+                },
+                {
+                  "runtime": "reserve0"
+                }
+              ]
+            },
+            "amountIn": {
+              "runtime": "pairCredit"
+            },
+            "feeBps": {
+              "op": "get",
+              "args": [
+                {
+                  "op": "get",
+                  "args": [
+                    "$descriptor",
+                    "feeRule"
+                  ]
+                },
+                "feeBps"
+              ]
+            }
+          },
+          "outputs": {
+            "poolAmountOut": "grossOutput"
+          }
+        }
+      },
+      {
+        "id": "swapOut",
+        "call": {
+          "target": "$descriptor.pool",
+          "signature": "function swap(uint256,uint256,address,bytes)",
+          "args": [
+            {
+              "op": "if",
+              "args": [
+                {
+                  "op": "eq",
+                  "args": [
+                    "$route.direction",
+                    "zero-for-one"
+                  ]
+                },
+                {
+                  "op": "uint",
+                  "args": [
+                    "0"
+                  ]
+                },
+                {
+                  "runtime": "grossOutput"
+                }
+              ]
+            },
+            {
+              "op": "if",
+              "args": [
+                {
+                  "op": "eq",
+                  "args": [
+                    "$route.direction",
+                    "zero-for-one"
+                  ]
+                },
+                {
+                  "runtime": "grossOutput"
+                },
+                {
+                  "op": "uint",
+                  "args": [
+                    "0"
+                  ]
+                }
+              ]
+            },
+            "$recipient",
+            "0x"
+          ]
+        }
+      }
+    ],
+    "effects": [
+      {
+        "kind": "debit",
+        "token": {
+          "op": "get",
+          "args": [
+            "$route",
+            "tokenIn"
+          ]
+        },
+        "account": "$executor",
+        "equals": {
+          "runtime": "amountIn"
+        }
+      },
+      {
+        "kind": "credit",
+        "token": {
+          "op": "get",
+          "args": [
+            "$route",
+            "tokenOut"
+          ]
+        },
+        "account": "$recipient"
+      },
+      {
+        "kind": "unchanged-native"
+      }
+    ],
+    "framedSettlement": {
+      "version": 1,
+      "recipient": "target",
+      "debtInput": true,
+      "expectedOutput": {
+        "quoteOutput": "amountOut"
+      },
+      "frame": {
+        "call": {
+          "target": "$descriptor.pool",
+          "signature": "function swap(uint256,uint256,address,bytes)",
+          "args": [
+            {
+              "op": "if",
+              "args": [
+                {
+                  "op": "eq",
+                  "args": [
+                    "$route.direction",
+                    "zero-for-one"
+                  ]
+                },
+                {
+                  "op": "uint",
+                  "args": [
+                    "0"
+                  ]
+                },
+                {
+                  "quoteOutput": "poolAmountOut"
+                }
+              ]
+            },
+            {
+              "op": "if",
+              "args": [
+                {
+                  "op": "eq",
+                  "args": [
+                    "$route.direction",
+                    "zero-for-one"
+                  ]
+                },
+                {
+                  "quoteOutput": "poolAmountOut"
+                },
+                {
+                  "op": "uint",
+                  "args": [
+                    "0"
+                  ]
+                }
+              ]
+            },
+            "$executor"
+          ],
+          "dataArgument": 3
+        },
+        "callback": {
+          "signature": "function uniswapV2Call(address,uint256,uint256,bytes)",
+          "dataArgument": 3,
+          "arguments": [
+            {
+              "index": 0,
+              "name": "pairCaller",
+              "encoding": "word",
+              "equals": "$executor"
+            },
+            {
+              "index": 1,
+              "name": "amountZero",
+              "encoding": "word",
+              "equals": {
+                "op": "if",
+                "args": [
+                  {
+                    "op": "eq",
+                    "args": [
+                      "$route.direction",
+                      "zero-for-one"
+                    ]
+                  },
+                  {
+                    "op": "uint",
+                    "args": [
+                      "0"
+                    ]
+                  },
+                  {
+                    "runtime": "grossOutput"
+                  }
+                ]
+              }
+            },
+            {
+              "index": 2,
+              "name": "amountOne",
+              "encoding": "word",
+              "equals": {
+                "op": "if",
+                "args": [
+                  {
+                    "op": "eq",
+                    "args": [
+                      "$route.direction",
+                      "zero-for-one"
+                    ]
+                  },
+                  {
+                    "runtime": "grossOutput"
+                  },
+                  {
+                    "op": "uint",
+                    "args": [
+                      "0"
+                    ]
+                  }
+                ]
+              }
+            }
+          ],
+          "captures": {
+            "grossOutput": {
+              "quoteOutput": "poolAmountOut"
+            },
+            "netReceipt": {
+              "quoteOutput": "amountOut"
+            }
+          },
+          "steps": [
+            {
+              "id": "continuePayment",
+              "continuation": {
+                "debt": {
+                  "runtime": "amountIn"
+                },
+                "output": {
+                  "runtime": "netReceipt"
+                }
+              }
+            }
+          ],
+          "alternativeSignatures": [
+            "function nomiswapCall(address,uint256,uint256,bytes)"
+          ]
+        }
+      }
+    }
+  },
+  "runtimeMath": {
+    "version": 1,
+    "entries": {
+      "quote": {
+        "model": "univ2:runtime-quote",
+        "version": 1
+      },
+      "delta": {
+        "model": "univ2:received-balance-delta",
+        "version": 1
+      },
+      "netTransfer": {
+        "model": "univ2:net-token-transfer",
+        "version": 1
+      },
+      "fundedOutput": {
+        "model": "univ2:runtime-funded-output",
+        "version": 1
+      }
+    },
+    "models": [
+      {
+        "id": "univ2:runtime-quote",
+        "version": 1,
+        "inputs": [
+          "reserveIn",
+          "reserveOut",
+          "amountIn",
+          "feeBps",
+          "taxInNumerator",
+          "taxInDenominator",
+          "taxOutNumerator",
+          "taxOutDenominator"
+        ],
+        "outputs": [
+          "poolAmountOut",
+          "amountOut"
+        ],
+        "operations": [
+          {
+            "name": "feeComplement",
+            "op": "sub",
+            "left": {
+              "constant": "10000"
+            },
+            "right": {
+              "input": "feeBps"
+            }
+          },
+          {
+            "name": "inputTaxMul",
+            "op": "mul",
+            "left": {
+              "input": "amountIn"
+            },
+            "right": {
+              "input": "taxInNumerator"
+            }
+          },
+          {
+            "name": "inputTax",
+            "op": "div",
+            "left": {
+              "local": "inputTaxMul"
+            },
+            "right": {
+              "input": "taxInDenominator"
+            }
+          },
+          {
+            "name": "receivedIn",
+            "op": "sub",
+            "left": {
+              "input": "amountIn"
+            },
+            "right": {
+              "local": "inputTax"
+            }
+          },
+          {
+            "name": "inWithFee",
+            "op": "mul",
+            "left": {
+              "local": "receivedIn"
+            },
+            "right": {
+              "local": "feeComplement"
+            }
+          },
+          {
+            "name": "numerator",
+            "op": "mul",
+            "left": {
+              "local": "inWithFee"
+            },
+            "right": {
+              "input": "reserveOut"
+            }
+          },
+          {
+            "name": "denominatorBase",
+            "op": "mul",
+            "left": {
+              "input": "reserveIn"
+            },
+            "right": {
+              "constant": "10000"
+            }
+          },
+          {
+            "name": "denominator",
+            "op": "add",
+            "left": {
+              "local": "denominatorBase"
+            },
+            "right": {
+              "local": "inWithFee"
+            }
+          },
+          {
+            "name": "poolAmountOut",
+            "op": "div",
+            "left": {
+              "local": "numerator"
+            },
+            "right": {
+              "local": "denominator"
+            }
+          },
+          {
+            "name": "outputTaxMul",
+            "op": "mul",
+            "left": {
+              "local": "poolAmountOut"
+            },
+            "right": {
+              "input": "taxOutNumerator"
+            }
+          },
+          {
+            "name": "outputTax",
+            "op": "div",
+            "left": {
+              "local": "outputTaxMul"
+            },
+            "right": {
+              "input": "taxOutDenominator"
+            }
+          },
+          {
+            "name": "amountOut",
+            "op": "sub",
+            "left": {
+              "local": "poolAmountOut"
+            },
+            "right": {
+              "local": "outputTax"
+            }
+          }
+        ]
+      },
+      {
+        "id": "univ2:received-balance-delta",
+        "version": 1,
+        "inputs": [
+          "before",
+          "after"
+        ],
+        "outputs": [
+          "delta"
+        ],
+        "operations": [
+          {
+            "name": "delta",
+            "op": "sub",
+            "left": {
+              "input": "after"
+            },
+            "right": {
+              "input": "before"
+            }
+          }
+        ]
+      },
+      {
+        "id": "univ2:net-token-transfer",
+        "version": 1,
+        "inputs": [
+          "amount",
+          "numerator",
+          "denominator"
+        ],
+        "outputs": [
+          "net"
+        ],
+        "operations": [
+          {
+            "name": "scaled",
+            "op": "mul",
+            "left": {
+              "input": "amount"
+            },
+            "right": {
+              "input": "numerator"
+            }
+          },
+          {
+            "name": "tax",
+            "op": "div",
+            "left": {
+              "local": "scaled"
+            },
+            "right": {
+              "input": "denominator"
+            }
+          },
+          {
+            "name": "net",
+            "op": "sub",
+            "left": {
+              "input": "amount"
+            },
+            "right": {
+              "local": "tax"
+            }
+          }
+        ]
+      },
+      {
+        "id": "univ2:runtime-funded-output",
+        "version": 1,
+        "inputs": [
+          "reserveIn",
+          "reserveOut",
+          "amountIn",
+          "feeBps"
+        ],
+        "outputs": [
+          "poolAmountOut"
+        ],
+        "operations": [
+          {
+            "name": "feeComplement",
+            "op": "sub",
+            "left": {
+              "constant": "10000"
+            },
+            "right": {
+              "input": "feeBps"
+            }
+          },
+          {
+            "name": "inWithFee",
+            "op": "mul",
+            "left": {
+              "input": "amountIn"
+            },
+            "right": {
+              "local": "feeComplement"
+            }
+          },
+          {
+            "name": "numerator",
+            "op": "mul",
+            "left": {
+              "local": "inWithFee"
+            },
+            "right": {
+              "input": "reserveOut"
+            }
+          },
+          {
+            "name": "denominatorBase",
+            "op": "mul",
+            "left": {
+              "input": "reserveIn"
+            },
+            "right": {
+              "constant": "10000"
+            }
+          },
+          {
+            "name": "denominator",
+            "op": "add",
+            "left": {
+              "local": "denominatorBase"
+            },
+            "right": {
+              "local": "inWithFee"
+            }
+          },
+          {
+            "name": "poolAmountOut",
+            "op": "div",
+            "left": {
+              "local": "numerator"
+            },
+            "right": {
+              "local": "denominator"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "quoteOutput": {
+    "version": 1,
+    "steps": [
+      {
+        "id": "reserves",
+        "static": true,
+        "call": {
+          "target": {
+            "op": "get",
+            "args": [
+              "$descriptor",
+              "pool"
+            ]
+          },
+          "signature": "function getReserves() view returns(uint112,uint112,uint32)",
+          "args": [],
+          "save": {
+            "reserve0": 0,
+            "reserve1": 1
+          }
+        }
+      },
+      {
+        "id": "amount",
+        "math": {
+          "model": "quote",
+          "inputs": {
+            "reserveIn": {
+              "op": "if",
+              "args": [
+                {
+                  "op": "eq",
+                  "args": [
+                    {
+                      "op": "get",
+                      "args": [
+                        "$route",
+                        "direction"
+                      ]
+                    },
+                    "zero-for-one"
+                  ]
+                },
+                {
+                  "runtime": "reserve0"
+                },
+                {
+                  "runtime": "reserve1"
+                }
+              ]
+            },
+            "reserveOut": {
+              "op": "if",
+              "args": [
+                {
+                  "op": "eq",
+                  "args": [
+                    {
+                      "op": "get",
+                      "args": [
+                        "$route",
+                        "direction"
+                      ]
+                    },
+                    "zero-for-one"
+                  ]
+                },
+                {
+                  "runtime": "reserve1"
+                },
+                {
+                  "runtime": "reserve0"
+                }
+              ]
+            },
+            "amountIn": {
+              "runtime": "amountIn"
+            },
+            "feeBps": {
+              "op": "get",
+              "args": [
+                {
+                  "op": "get",
+                  "args": [
+                    "$descriptor",
+                    "feeRule"
+                  ]
+                },
+                "feeBps"
+              ]
+            },
+            "taxInNumerator": {
+              "op": "uint",
+              "args": [
+                "0"
+              ]
+            },
+            "taxInDenominator": {
+              "op": "uint",
+              "args": [
+                "1"
+              ]
+            },
+            "taxOutNumerator": {
+              "op": "uint",
+              "args": [
+                "0"
+              ]
+            },
+            "taxOutDenominator": {
+              "op": "uint",
+              "args": [
+                "1"
+              ]
+            }
+          },
+          "outputs": {
+            "poolAmountOut": "poolAmountOut",
+            "amountOut": "amountOut"
+          }
+        }
+      }
+    ],
+    "result": {
+      "runtime": "amountOut"
+    },
+    "exports": {
+      "poolAmountOut": {
+        "runtime": "poolAmountOut"
+      },
+      "amountOut": {
+        "runtime": "amountOut"
+      }
+    }
+  },
+  "sourceRefreshPolicy": null
+}

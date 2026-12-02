@@ -49,7 +49,7 @@ function fixture(raw:any,reverse=false,tuple?:readonly string[],hookData?:string
 test('all 5 migrated selectors compile to pure execution programs with no binding flow',()=>{
  for(const raw of [v2,v3,v4,psmSell,psmBuy]){
   const d=normalize(compileSelectorExecutionSource(raw.exec,hash,undefined,raw.programs));
-  const expectedCount=raw===v3?2:1;
+  const expectedCount=raw===v3?2:raw===v2?10:1;
   assert.equal(d.programs.length,expectedCount);
   for(const p of d.programs){
    assert.equal(p.type,'execution');assert(p.execution);assert(p.projection?.descriptor);
@@ -62,7 +62,7 @@ test('all 5 migrated selectors compile to pure execution programs with no bindin
  for(const raw of [v2,v3]){
   for(const reverse of [false,true]){
    const f=fixture(raw,reverse),r=compileSqlTrialLegs(f);
-   assert.equal(r.legs.length,raw===v3?2:1,r.issues.join('; '));assert.equal(r.complete,true);assert.deepEqual(r.issues,[]);
+   assert.equal(r.legs.length,raw===v3?2:10,r.issues.join('; '));assert.equal(r.complete,true);assert.deepEqual(r.issues,[]);
    for(const leg of r.legs){assert.equal(leg.tokenIn,f.edge.tokenIn);assert.equal(leg.tokenOut,f.edge.tokenOut);}
   }
  }
@@ -80,7 +80,7 @@ const v2Abi=new Interface(['function balanceOf(address) view returns(uint256)','
 
 for(const reverse of [false,true])for(const taxed of [false,true])
 test(`V2 single 30bps template reverse=${reverse} taxed=${taxed} uses actual paid input and received output`,()=>{
- const f=fixture(v2,reverse),r=compileSqlTrialLegs(f),leg=r.legs[0]!;
+ const f=fixture(v2,reverse),r=compileSqlTrialLegs(f),leg=r.legs.find(l=>l.programKey==='parameters:c028dc7ccc373b0813de55828817f989c392fb2fade4afcb978dd2dc0d036a14')!;
  assert(leg,r.issues.join('; '));
  const amount=10000n,reserveIn=1_000_000n,reserveOut=2_000_000n;
  const credit=taxed?amount*9n/10n:amount,fee=30n;

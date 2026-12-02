@@ -349,7 +349,7 @@ for (const mode of ["caller abort", "deadline"] as const) {
 test("config defaults to multiples and accepts only the two exact mode names", () => {
   const defaults = resolveBlockScanSolverSearchConfig({});
   assert.deepEqual(defaults, {
-    amountGrid: "multiples", gridHalfWidth: 2, gssMaxTries: 8, quoteConcurrency: 16,
+    amountGrid: "multiples", gridHalfWidth: 2, gssMaxTries: 8, quoteConcurrency: 40,
     quoteToleranceRawUnits: 0n,
   });
   assert.equal(Object.isFrozen(defaults), true);

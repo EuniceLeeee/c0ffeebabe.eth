@@ -84,15 +84,12 @@ async function certify(api,m,w,result){
  const pinned=await pinTraceWindow(w,{api});
  return {table:HISTORY,window:w,emptyBlocks:empty.length,snapshotAt:pinned.snapshotAt,verificationJob:result.jobId,bytesBilled:result.bytesBilled};
 }
-export async function adoptTraceStore(api,receipt,cap=32n*gi){
- assert.equal(receipt.table,HISTORY);assert.equal(receipt.copyStatus,'DONE');
- const w=checkTraceWindow(receipt.window),m=await api(HISTORY_URL),published=parseHistoryMeta(m);
- if(published){assert.deepEqual(published.window,w);return {table:HISTORY,window:w,...await pinTraceWindow(w,{api})};}
- assert.equal(m.creationTime,receipt.created);assert.equal(m.lastModifiedTime,receipt.modified);
- assert.equal(m.numBytes,receipt.numBytes);assert.equal(m.numRows,receipt.numRows);assert.equal(sha(JSON.stringify(m.schema)),receipt.schemaSha256);
- const r=await traceQuery(api,proofSql(w),cap,'adopt',{limit:1,jobId:'trace_store_adopt_'+sha(proofSql(w)+cap).slice(0,24)});
- const current=await api(HISTORY_URL);assert.equal(current.etag,m.etag,'archive changed during validation; no certificate written');
- return certify(api,m,w,r);
+export async function adoptTraceStore(storeUriOrApi,receiptOrWindow,cap=32n*gi){
+ const {DEFAULT_PARQUET_STORE_URI,verifyParquetStoreCoverage}=await import('../listener/src/searcher/parquet-trace-engine.ts');
+ const storeUri=typeof storeUriOrApi==='string'?storeUriOrApi:DEFAULT_PARQUET_STORE_URI;
+ const targetWindow=checkTraceWindow(receiptOrWindow.window??receiptOrWindow);
+ const pinned=await verifyParquetStoreCoverage({storeUri,targetWindow});
+ return {storeUri,window:targetWindow,snapshotAt:pinned.snapshotAt,coverage:pinned.coverage,coverageJobId:pinned.jobId};
 }
 async function fromDays(api,a,b){
  const day=/^\d{4}-\d\d-\d\d$/;assert(day.test(a??'')&&day.test(b??'')&&a<=b,'use inclusive YYYY-MM-DD dates (Asia/Shanghai)');
@@ -102,40 +99,46 @@ async function fromDays(api,a,b){
  assert(end<Date.now()&&Date.parse(w.firstTime)-first<5*60_000&&end-Date.parse(w.lastTime)<5*60_000,'date range is not fully indexed');
  return w;
 }
-export async function resizeTraceStore(api,target,cap,{apply=false}={}){
+export async function resizeTraceStore(storeUriOrApi,target,cap,{apply=false}={}){
+ const {DEFAULT_PARQUET_STORE_URI,readParquetStoreManifest,syncParquetTraceStore,verifyParquetStoreCoverage}=await import('../listener/src/searcher/parquet-trace-engine.ts');
+ const storeUri=typeof storeUriOrApi==='string'?storeUriOrApi:DEFAULT_PARQUET_STORE_URI;
  target=checkTraceWindow(target);
- const m=await api(HISTORY_URL),published=parseHistoryMeta(m);assert(published,'original archive must be adopted first');
- const old=published.window,plan=planResize(old,target),parts=chunks(plan.missing);
- if(!parts.length&&!plan.excess.length){assert.deepEqual(old,target);const p=await pinTraceWindow(target,{api});return {status:'unchanged',plan,window:target,snapshotAt:p.snapshotAt};}
- if(!apply){await pinTraceWindow(old,{api});return {status:'planned',plan,window:target};}
- assert(parts.length<=64,'add new days in smaller date-window increments');
- const windows=await Promise.all(parts.map(async ([lo,hi])=>{
-  const r=pin(await one(api,selectPins('('+selected(target)+')',`block_number BETWEEN ${lo} AND ${hi}`),'missing_headers'));
-  assert.equal(r.fromBlock,lo);assert.equal(r.toBlock,hi);return r;
- }));
- const maxEmptyBytes=Math.min(10000,13000-Buffer.byteLength(published.baseDescription,'utf8'));
- const sql=resizeSql(old,target,windows,{maxEmptyBytes}),jobId='trace_store_resize_'+sha(sql+'\0'+cap+'\0'+published.record.jobId).slice(0,24);
- const result=await traceQuery(api,sql,cap,'resize',{limit:1,jobId});
- const after=await api(HISTORY_URL),now=parseHistoryMeta(after);
- if(now?.record.jobId===result.jobId){
-  assert.deepEqual(now.window,target);return {status:'published',plan,window:target,...await pinTraceWindow(target,{api})};
+ const m=await readParquetStoreManifest(storeUri);
+ const old=m.window,plan=planResize(old,target);
+ if(old.fromBlock===target.fromBlock&&old.toBlock===target.toBlock){
+  assert.deepEqual(old,target);
+  const p=await verifyParquetStoreCoverage({storeUri,targetWindow:target});
+  return {status:'unchanged',storeUri,plan,window:target,snapshotAt:p.snapshotAt};
  }
- assert.deepEqual(now?.record,published.record,'archive certificate changed concurrently; will not replace it');
- return {status:'published',plan,...await certify(api,after,target,result)};
+ if(!apply){return {status:'planned',storeUri,plan,window:target};}
+ assert(target.fromBlock===old.fromBlock&&target.toBlock>old.toBlock,'GCS Parquet store supports canonical tail growth only');
+ return syncParquetTraceStore({storeUri,targetWindow:target,maxBytes:BigInt(cap)});
 }
 async function main(){
  const [mode,...args]=process.argv.slice(2);
- if(!mode||mode==='--help'){console.log('selector-trace-store-maintain.mjs adopt --archive-receipt FILE --apply\nselector-trace-store-maintain.mjs resize [--window pinned.json | --from-day YYYY-MM-DD --through-day YYYY-MM-DD] [--apply --max-bytes N]\nDate bounds are inclusive, Asia/Shanghai. Default resize only plans; --apply can prune existing rows.');return;}
- const {values:v}=parseArgs({args,options:{'archive-receipt':{type:'string'},window:{type:'string'},'from-day':{type:'string'},'through-day':{type:'string'},'max-bytes':{type:'string'},apply:{type:'boolean'}}});
- const get=n=>JSON.parse(fs.readFileSync(v[n],'utf8')),api=googleApi(),cap=v['max-bytes'];
+ if(!mode||mode==='--help'){console.log('selector-trace-store-maintain.mjs adopt --archive-receipt FILE [--parquet-store URI]\nselector-trace-store-maintain.mjs resize [--window pinned.json | --from-day YYYY-MM-DD --through-day YYYY-MM-DD] [--parquet-store URI] [--apply --max-bytes N]\nMaintains GCS Parquet source store (indexed via Colab A100 with auto-start/stop).');return;}
+ const {values:v}=parseArgs({args,options:{'archive-receipt':{type:'string'},window:{type:'string'},'from-day':{type:'string'},'through-day':{type:'string'},'max-bytes':{type:'string'},'parquet-store':{type:'string'},apply:{type:'boolean'}}});
+ const {DEFAULT_PARQUET_STORE_URI,readParquetStoreManifest,resolveTraceWindowFromParquetStore}=await import('../listener/src/searcher/parquet-trace-engine.ts');
+ const storeUri=v['parquet-store']??DEFAULT_PARQUET_STORE_URI;
+ const get=n=>JSON.parse(fs.readFileSync(v[n],'utf8')),cap=v['max-bytes'];
  let r;
- if(mode==='adopt'){assert(v.apply&&v['archive-receipt'],'adopt requires explicit --apply and archive receipt');r=await adoptTraceStore(api,get('archive-receipt'));}
+ if(mode==='adopt'){assert(v.apply&&v['archive-receipt'],'adopt requires explicit --apply and archive/window receipt');r=await adoptTraceStore(storeUri,get('archive-receipt'));}
  else if(mode==='resize'){
   assert(!(v.window&&(v['from-day']||v['through-day'])),'choose pins or dates');
   if(v.apply)assert(/^\d+$/.test(cap??'')&&BigInt(cap)>0n,'explicit --max-bytes required');
-  const w=v.window?checkTraceWindow(get('window')):await fromDays(api,v['from-day'],v['through-day']);
-  r=await resizeTraceStore(api,w,cap,{apply:!!v.apply});
- }else throw Error('unknown history maintenance operation');
+  let w;
+  if(v.window){w=checkTraceWindow(get('window'));}
+  else{
+   const m=await readParquetStoreManifest(storeUri);
+   const headDay=new Date(Date.parse(m.window.lastTime)+8*3600_000).toISOString().slice(0,10);
+   if(v['through-day']<=headDay||!storeUri.startsWith('gs://')){
+    w=await resolveTraceWindowFromParquetStore({storeUri,fromDay:v['from-day'],throughDay:v['through-day'],manifest:m});
+   }else{
+    w=await fromDays(googleApi(),v['from-day'],v['through-day']);
+   }
+  }
+  r=await resizeTraceStore(storeUri,w,cap,{apply:!!v.apply});
+ }else throw Error('unknown trace store maintenance operation');
  console.log(JSON.stringify(r));
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(resolve(process.argv[1])).href)main().catch(e=>{console.error(String(e.message).slice(0,600));process.exitCode=1;});

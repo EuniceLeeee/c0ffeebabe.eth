@@ -3,11 +3,31 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs, { createReadStream, createWriteStream } from "node:fs";
 import fsp from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { once } from "node:events";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import zlib from "node:zlib";
+import {
+  DEFAULT_PARQUET_STORE_URI,
+  getGcsBearerToken,
+  readParquetStoreManifest,
+  resolveTraceWindowFromParquetStore,
+  runParquetCombinedEdgesAndCensus,
+  runParquetFundingSources,
+  syncParquetTraceStore,
+  verifyParquetStoreCoverage,
+  withColabA100AutoSession,
+  type ColabSessionReceipt,
+} from "./parquet-trace-engine.js";
+import {
+  loadAllSelectorCensus,
+  mergeAllSelectorCensus,
+  runAllSelectorParquetCensus,
+  writeAllSelectorCensusAtomic,
+  type AllSelectorCensusDocument,
+} from "./all-selector-parquet-census.js";
 import {
   computeSelectorIncrementalFingerprints,
   mergeRawFundingRows,
@@ -23,15 +43,6 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const listenerDir = path.resolve(__dirname, "../..");
 const repoRoot = path.resolve(listenerDir, "..");
-
-const PARTITION_RANGE = {
-  field: "block_number",
-  range: {
-    start: "20000000",
-    end: "36384000",
-    interval: "4096",
-  },
-} as const;
 
 const sha256 = (data: string | Buffer): string =>
   createHash("sha256").update(data).digest("hex");
@@ -178,6 +189,29 @@ interface TraceWindow {
   readonly transactions: string;
 }
 
+async function resilientGoogleApi(): Promise<(url: string, opts?: Record<string, any>) => Promise<any>> {
+  try {
+    const { googleApi } = await importScriptModule("selector-query-client.mjs");
+    return googleApi();
+  } catch {
+    return async (url: string, { headers = {}, allowStatus, bytes = false, timeoutMs = 20_000, ...options } = {}) => {
+      const token = getGcsBearerToken();
+      const r = await fetch(url, {
+        ...options,
+        headers: { ...headers, Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (r.status === allowStatus) {
+        await r.body?.cancel();
+        return null;
+      }
+      if (r.ok) return bytes ? Buffer.from(await r.arrayBuffer()) : r.json();
+      const err = await r.json().catch(() => ({}));
+      throw new Error("Google query service: " + String(err.error?.message ?? r.status).slice(0, 600));
+    };
+  }
+}
+
 async function resolveWindowFromDays(
   fromDay: string,
   throughDay: string,
@@ -185,9 +219,8 @@ async function resolveWindowFromDays(
 ): Promise<TraceWindow> {
   const dayRe = /^\d{4}-\d\d-\d\d$/;
   assert(dayRe.test(fromDay) && dayRe.test(throughDay) && fromDay <= throughDay, "use inclusive YYYY-MM-DD dates (Asia/Shanghai)");
-  const { googleApi } = await importScriptModule("selector-query-client.mjs");
   const { checkTraceWindow, traceQuery } = await importScriptModule("selector-trace-store.mjs");
-  const api = googleApi();
+  const api = await resilientGoogleApi();
   const sql = `WITH h AS (
     SELECT number AS block_number, LOWER(\`hash\`) AS block_hash, timestamp AS block_time, transaction_count AS txs
     FROM \`bigquery-public-data.crypto_ethereum.blocks\`
@@ -220,222 +253,6 @@ async function resolveWindowFromDays(
   return w;
 }
 
-async function resolveBlockRangeWindow(
-  fromBlock: number,
-  toBlock: number,
-  capBytes: bigint,
-): Promise<TraceWindow> {
-  assert(Number.isSafeInteger(fromBlock) && Number.isSafeInteger(toBlock) && fromBlock > 0 && toBlock >= fromBlock);
-  const { googleApi } = await importScriptModule("selector-query-client.mjs");
-  const { checkTraceWindow, traceQuery } = await importScriptModule("selector-trace-store.mjs");
-  const api = googleApi();
-  const sql = `WITH h AS (
-    SELECT number AS block_number, LOWER(\`hash\`) AS block_hash, timestamp AS block_time, transaction_count AS txs
-    FROM \`bigquery-public-data.crypto_ethereum.blocks\`
-    WHERE number BETWEEN ${fromBlock} AND ${toBlock}
-      AND timestamp >= TIMESTAMP('2024-01-01T00:00:00Z')
-  )
-  SELECT MIN(block_number) AS fromBlock,
-         MAX(block_number) AS toBlock,
-         COUNT(*) AS blockCount,
-         ARRAY_AGG(block_hash ORDER BY block_number DESC LIMIT 1)[SAFE_OFFSET(0)] AS headHash,
-         FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E6SZ', MIN(block_time), 'UTC') AS firstTime,
-         FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E6SZ', MAX(block_time), 'UTC') AS lastTime,
-         CAST(SUM(txs) AS STRING) AS transactions
-  FROM h`;
-  const res = await traceQuery(api, sql, Math.min(Number(capBytes), Number(16n * 2n ** 30n)), "delta_window", { limit: 1 });
-  const row = res.rows[0];
-  assert.equal(Number(row.blockCount), toBlock - fromBlock + 1, "missing block headers in delta block range");
-  return checkTraceWindow({
-    chainId: 1,
-    fromBlock: Number(row.fromBlock),
-    toBlock: Number(row.toBlock),
-    firstTime: row.firstTime,
-    lastTime: row.lastTime,
-    headHash: row.headHash,
-    transactions: row.transactions,
-  }) as TraceWindow;
-}
-
-async function estimateOneDayPrunedBytes(toBlock: number): Promise<{
-  readonly fromBlock: number;
-  readonly toBlock: number;
-  readonly totalBytesProcessed: string;
-}> {
-  const { googleApi } = await importScriptModule("selector-query-client.mjs");
-  const { BASE, HISTORY, LOCATION, PROJECT, RAW_FIELDS, sqlTable } = await importScriptModule("selector-trace-store.mjs");
-  const api = googleApi();
-  const fromBlock = Math.max(1, toBlock - 7199);
-  const query = {
-    query: `SELECT ${RAW_FIELDS} FROM ${sqlTable(HISTORY)} WHERE block_number BETWEEN ${fromBlock} AND ${toBlock}`,
-    useLegacySql: false,
-  };
-  const dry = await api(`${BASE}/jobs`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      jobReference: { projectId: PROJECT, location: LOCATION },
-      configuration: { dryRun: true, query },
-    }),
-  });
-  return {
-    fromBlock,
-    toBlock,
-    totalBytesProcessed: String(dry.statistics?.query?.totalBytesProcessed ?? "0"),
-  };
-}
-
-export async function partitionSourceTable(options: {
-  readonly maxBytes: bigint;
-  readonly dryRun?: boolean;
-}): Promise<Record<string, unknown>> {
-  const { googleApi, sha } = await importScriptModule("selector-query-client.mjs");
-  const {
-    BASE,
-    HISTORY,
-    HISTORY_URL,
-    LOCATION,
-    PROJECT,
-    RAW_FIELDS,
-    historyDescription,
-    parseHistoryMeta,
-    pinTraceWindow,
-    sqlTable,
-    traceQuery,
-  } = await importScriptModule("selector-trace-store.mjs");
-
-  const api = googleApi();
-  const meta = await api(HISTORY_URL);
-  const published = parseHistoryMeta(meta);
-  assert(published, "source archive must carry a valid Canonical coverage v2 certificate before partitioning");
-  assert.equal(meta.numRows, published.window.transactions, "source archive row count differs from certificate");
-
-  const alreadyPartitioned =
-    meta.rangePartitioning?.field === "block_number" &&
-    Array.isArray(meta.clustering?.fields) &&
-    meta.clustering.fields[0] === "block_number";
-
-  if (alreadyPartitioned) {
-    const pinned = await pinTraceWindow(published.window, { api, cap: options.maxBytes });
-    const oneDayEst = await estimateOneDayPrunedBytes(published.window.toBlock);
-    return {
-      status: "already_partitioned",
-      table: HISTORY,
-      numRows: meta.numRows,
-      numBytes: meta.numBytes,
-      rangePartitioning: meta.rangePartitioning,
-      clustering: meta.clustering,
-      window: published.window,
-      snapshotAt: pinned.snapshotAt,
-      oneDayPrunedEstimate: oneDayEst,
-    };
-  }
-
-  if (options.dryRun) {
-    return {
-      status: "planned_partition",
-      table: HISTORY,
-      numRows: meta.numRows,
-      numBytes: meta.numBytes,
-      currentRangePartitioning: meta.rangePartitioning ?? null,
-      currentClustering: meta.clustering ?? null,
-      targetRangePartitioning: PARTITION_RANGE,
-      targetClustering: { fields: ["block_number"] },
-      window: published.window,
-    };
-  }
-
-  const datasetId = HISTORY.split(".")[1]!;
-  const tableShort = HISTORY.split(".")[2]!;
-  const partShort = `${tableShort}_part`;
-  const bakShort = `${tableShort}_unpartitioned_bak`;
-  const partTable = `${PROJECT}.${datasetId}.${partShort}`;
-  const bakTable = `${PROJECT}.${datasetId}.${bakShort}`;
-  const partUrl = `${BASE}/datasets/${datasetId}/tables/${partShort}`;
-  const bakUrl = `${BASE}/datasets/${datasetId}/tables/${bakShort}`;
-
-  console.error(`[partition-source 1/4] Creating empty partitioned+clustered staging table ${partTable} with exact schema...`);
-  await api(partUrl, { method: "DELETE", bytes: true, allowStatus: 404 });
-  const createdPart = await api(`${BASE}/datasets/${datasetId}/tables`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      tableReference: {
-        projectId: PROJECT,
-        datasetId,
-        tableId: partShort,
-      },
-      schema: meta.schema,
-      rangePartitioning: PARTITION_RANGE,
-      clustering: { fields: ["block_number"] },
-    }),
-  });
-  assert.equal(createdPart.rangePartitioning?.field, "block_number");
-  assert.equal(sha(JSON.stringify(createdPart.schema)), sha(JSON.stringify(meta.schema)), "staging schema diverged from source schema");
-
-  console.error(`[partition-source 2/4] Copying ${published.window.transactions} certified rows into ${partTable}...`);
-  const copyApi = googleApi();
-  const insertSql = `INSERT INTO ${sqlTable(partTable)} (${RAW_FIELDS})
-SELECT ${RAW_FIELDS} FROM ${sqlTable(HISTORY)};
-SELECT CAST(COUNT(*) AS STRING) AS rowsCopied FROM ${sqlTable(partTable)};`;
-  const copyRes = await traceQuery(copyApi, insertSql, options.maxBytes, "partition_copy", { limit: 1 });
-  assert.equal(copyRes.rows[0]?.rowsCopied, published.window.transactions, "copied row count mismatch");
-
-  const verifyApi = googleApi();
-  const [freshSourceMeta, partMeta] = await Promise.all([verifyApi(HISTORY_URL), verifyApi(partUrl)]);
-  assert.equal(freshSourceMeta.etag, meta.etag, "source archive changed concurrently during partition copy; aborting swap");
-  assert.equal(partMeta.numRows, published.window.transactions, "staging numRows mismatch");
-  assert.equal(partMeta.rangePartitioning?.field, "block_number");
-
-  console.error(`[partition-source 3/4] Atomically swapping ${partShort} -> ${tableShort} and re-certifying...`);
-  const swapSql = `DROP TABLE IF EXISTS ${sqlTable(bakTable)};
-ALTER TABLE ${sqlTable(HISTORY)} RENAME TO ${bakShort};
-ALTER TABLE ${sqlTable(partTable)} RENAME TO ${tableShort};
-SELECT 'swapped' AS ok;`;
-  await traceQuery(verifyApi, swapSql, 16n * 2n ** 30n, "partition_swap", { limit: 1 });
-
-  const swappedMeta = await verifyApi(HISTORY_URL);
-  assert.equal(swappedMeta.numRows, published.window.transactions, "swapped table row count mismatch");
-  assert.equal(swappedMeta.rangePartitioning?.field, "block_number");
-  const updatedRecord = {
-    ...published.record,
-    table: HISTORY,
-    schemaSha256: sha(JSON.stringify(swappedMeta.schema)),
-  };
-  const descPayload = `${published.baseDescription}\nCanonical coverage v2: ${JSON.stringify(updatedRecord)}`;
-  assert.equal(
-    historyDescription({ ...swappedMeta, description: published.baseDescription }, updatedRecord),
-    descPayload,
-  );
-  const patched = await verifyApi(HISTORY_URL, {
-    method: "PATCH",
-    headers: { "Content-Type": "application/json", "If-Match": swappedMeta.etag },
-    body: JSON.stringify({ description: descPayload }),
-  });
-  assert.equal(patched.description, descPayload);
-
-  console.error(`[partition-source 4/4] Verifying Canonical coverage v2 pin and cleaning backup table...`);
-  const pinApi = googleApi();
-  const pinned = await pinTraceWindow(published.window, { api: pinApi, cap: options.maxBytes });
-  await pinApi(bakUrl, { method: "DELETE", bytes: true, allowStatus: 404 });
-  const oneDayEst = await estimateOneDayPrunedBytes(published.window.toBlock);
-
-  return {
-    status: "partitioned",
-    table: HISTORY,
-    numRows: patched.numRows,
-    numBytes: patched.numBytes,
-    copyBytesBilled: copyRes.bytesBilled,
-    copyJobId: copyRes.jobId,
-    rangePartitioning: patched.rangePartitioning,
-    clustering: patched.clustering,
-    window: published.window,
-    snapshotAt: pinned.snapshotAt,
-    coverageJobId: pinned.jobId,
-    oneDayPrunedEstimate: oneDayEst,
-  };
-}
-
 export interface SelectorTxCensusUncoveredTarget {
   readonly target: string;
   readonly count: number;
@@ -444,10 +261,16 @@ export interface SelectorTxCensusUncoveredTarget {
 export interface SelectorTxCensusEntry {
   readonly selectorTxCount?: number;
   readonly coveredTxCount?: number;
+  readonly rawFullyCoveredTxCount?: number;
   readonly fullyCoveredTxCount?: number;
+  readonly classifiedExcludedTxCount?: number;
   readonly selectorCallCount?: number;
   readonly preDedupDiscoveredCallCount: number;
+  readonly classifiedExcludedCallCount?: number;
+  readonly classifiedExcludedByReason?: Readonly<Record<string, number>>;
   readonly uncoveredTargets?: readonly SelectorTxCensusUncoveredTarget[];
+  readonly rawUncoveredTargets?: readonly SelectorTxCensusUncoveredTarget[];
+  readonly crossFamilyCollisionBuckets?: Readonly<Record<string, number>>;
 }
 
 export interface RawBigQuerySelectorCensusRow {
@@ -560,8 +383,9 @@ export function augmentSqlWithHookDataState(sql: string, selectorOverride?: read
     for (const s of sorted) assert.match(s, /^0x[0-9a-f]{8}$/);
     const quoted = sorted.map((s) => `'${s}'`).join(",");
     const clause = `\nWHERE selector IN (${quoted})\nGROUP BY `;
-    const replaced = out.replace(/\nWHERE selector IN \([^\n]+\)\nGROUP BY /, clause);
-    assert.notEqual(replaced, out, "expected WHERE selector IN (...) clause in liveSelectorsOnly SQL");
+    const selectorWhereRe = /\nWHERE selector IN \([^\n]+\)\nGROUP BY /;
+    assert(selectorWhereRe.test(out), "expected WHERE selector IN (...) clause in liveSelectorsOnly SQL");
+    const replaced = out.replace(selectorWhereRe, clause);
     out = narrowObservedCallsToSelectors(replaced, quoted);
   } else {
     const m = /\nWHERE selector IN \(([^\n]+)\)\nGROUP BY /.exec(out);
@@ -722,7 +546,9 @@ export function renderSelectorParityCensusSql(baseEdgeSql: string, selectors: re
   for (const s of sorted) assert.match(s, /^0x[0-9a-f]{8}$/, `invalid selector: ${s}`);
   const quoted = sorted.map((s) => `'${s}'`).join(",");
 
-  const hoistedBase = hoistTraceFlowsUdf(baseEdgeSql);
+  const hoistedBase = /LANGUAGE js AS r'''\n/.test(baseEdgeSql)
+    ? hoistTraceFlowsUdf(baseEdgeSql)
+    : baseEdgeSql;
   const splitMarker = "\n), observations AS (\n";
   const splitIdx = hoistedBase.lastIndexOf(splitMarker);
   assert(splitIdx > 0, "expected `), observations AS (` CTE boundary in renderIndependentTraceEdges SQL");
@@ -864,7 +690,21 @@ ORDER BY selector;`;
 
 export function normalizeBigQuerySelectorCensusRow(
   raw: RawBigQuerySelectorCensusRow,
-): { readonly selector: string; readonly entry: Required<SelectorTxCensusEntry> } {
+): {
+  readonly selector: string;
+  readonly entry: SelectorTxCensusEntry &
+    Required<
+      Pick<
+        SelectorTxCensusEntry,
+        | "selectorTxCount"
+        | "coveredTxCount"
+        | "fullyCoveredTxCount"
+        | "selectorCallCount"
+        | "preDedupDiscoveredCallCount"
+        | "uncoveredTargets"
+      >
+    >;
+} {
   const selector = String(raw.selector).toLowerCase();
   assert.match(selector, /^0x[0-9a-f]{8}$/, `invalid census selector: ${raw.selector}`);
   const selectorTxCount = Number(raw.selectorTxCount ?? 0);
@@ -936,10 +776,25 @@ export function mergeSelectorTxCounts(input: {
         ? {
             ...(rep.selectorTxCount !== undefined ? { selectorTxCount: rep.selectorTxCount } : {}),
             ...(rep.coveredTxCount !== undefined ? { coveredTxCount: rep.coveredTxCount } : {}),
+            ...(rep.rawFullyCoveredTxCount !== undefined
+              ? { rawFullyCoveredTxCount: rep.rawFullyCoveredTxCount }
+              : {}),
             ...(rep.fullyCoveredTxCount !== undefined ? { fullyCoveredTxCount: rep.fullyCoveredTxCount } : {}),
+            ...(rep.classifiedExcludedTxCount !== undefined
+              ? { classifiedExcludedTxCount: rep.classifiedExcludedTxCount }
+              : {}),
             ...(rep.selectorCallCount !== undefined ? { selectorCallCount: rep.selectorCallCount } : {}),
             preDedupDiscoveredCallCount: rep.preDedupDiscoveredCallCount,
+            ...(rep.classifiedExcludedCallCount !== undefined
+              ? { classifiedExcludedCallCount: rep.classifiedExcludedCallCount }
+              : {}),
+            ...(rep.classifiedExcludedByReason !== undefined
+              ? { classifiedExcludedByReason: { ...rep.classifiedExcludedByReason } }
+              : {}),
             uncoveredTargets: [...(rep.uncoveredTargets ?? [])].slice(0, limit),
+            ...(rep.rawUncoveredTargets !== undefined
+              ? { rawUncoveredTargets: [...rep.rawUncoveredTargets].slice(0, Math.min(25, limit)) }
+              : {}),
           }
         : {
             selectorTxCount: 0,
@@ -969,9 +824,64 @@ export function mergeSelectorTxCounts(input: {
     const hasFullCov = hasCov;
     const hasCall = (p === undefined || p.selectorCallCount !== undefined) && (d === undefined || d.selectorCallCount !== undefined);
 
+    const hasPhysical =
+      p?.classifiedExcludedTxCount !== undefined ||
+      d?.classifiedExcludedTxCount !== undefined ||
+      p?.classifiedExcludedCallCount !== undefined ||
+      d?.classifiedExcludedCallCount !== undefined ||
+      p?.rawFullyCoveredTxCount !== undefined ||
+      d?.rawFullyCoveredTxCount !== undefined ||
+      p?.classifiedExcludedByReason !== undefined ||
+      d?.classifiedExcludedByReason !== undefined ||
+      p?.rawUncoveredTargets !== undefined ||
+      d?.rawUncoveredTargets !== undefined;
+
+    let mergedReasons: Record<string, number> | undefined;
+    if (hasPhysical) {
+      mergedReasons = {};
+      for (const src of [p?.classifiedExcludedByReason, d?.classifiedExcludedByReason]) {
+        if (!src) continue;
+        for (const [reason, count] of Object.entries(src)) {
+          mergedReasons[reason] = (mergedReasons[reason] ?? 0) + Number(count);
+        }
+      }
+    }
+
+    let mergedRawUncovered: SelectorTxCensusUncoveredTarget[] | undefined;
+    if (p?.rawUncoveredTargets !== undefined || d?.rawUncoveredTargets !== undefined) {
+      const rawMap = new Map<string, number>();
+      for (const item of [...(p?.rawUncoveredTargets ?? []), ...(d?.rawUncoveredTargets ?? [])]) {
+        const t = item.target.toLowerCase();
+        if (item.count > 0) rawMap.set(t, (rawMap.get(t) ?? 0) + item.count);
+      }
+      mergedRawUncovered = [...rawMap.entries()]
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+        .slice(0, Math.min(25, limit))
+        .map(([target, count]) => ({ target, count }));
+    }
+
+    let mergedCollisionBuckets: Record<string, number> | undefined;
+    if (p?.crossFamilyCollisionBuckets !== undefined || d?.crossFamilyCollisionBuckets !== undefined) {
+      mergedCollisionBuckets = {};
+      for (const src of [p?.crossFamilyCollisionBuckets, d?.crossFamilyCollisionBuckets]) {
+        if (!src) continue;
+        for (const [bucketKey, count] of Object.entries(src)) {
+          const n = Number(count);
+          if (n > 0) mergedCollisionBuckets[bucketKey] = (mergedCollisionBuckets[bucketKey] ?? 0) + n;
+        }
+      }
+    }
+
     out[rawSel] = {
       ...(hasTx ? { selectorTxCount: (p?.selectorTxCount ?? 0) + (d?.selectorTxCount ?? 0) } : {}),
       ...(hasCov ? { coveredTxCount: (p?.coveredTxCount ?? 0) + (d?.coveredTxCount ?? 0) } : {}),
+      ...(hasPhysical && (p?.rawFullyCoveredTxCount !== undefined || d?.rawFullyCoveredTxCount !== undefined)
+        ? {
+            rawFullyCoveredTxCount:
+              (p?.rawFullyCoveredTxCount ?? p?.fullyCoveredTxCount ?? p?.coveredTxCount ?? 0) +
+              (d?.rawFullyCoveredTxCount ?? d?.fullyCoveredTxCount ?? d?.coveredTxCount ?? 0),
+          }
+        : {}),
       ...(hasFullCov
         ? {
             fullyCoveredTxCount:
@@ -979,88 +889,29 @@ export function mergeSelectorTxCounts(input: {
               (d?.fullyCoveredTxCount ?? d?.coveredTxCount ?? 0),
           }
         : {}),
+      ...(hasPhysical
+        ? {
+            classifiedExcludedTxCount:
+              (p?.classifiedExcludedTxCount ?? 0) + (d?.classifiedExcludedTxCount ?? 0),
+          }
+        : {}),
       ...(hasCall ? { selectorCallCount: (p?.selectorCallCount ?? 0) + (d?.selectorCallCount ?? 0) } : {}),
       preDedupDiscoveredCallCount: (p?.preDedupDiscoveredCallCount ?? 0) + (d?.preDedupDiscoveredCallCount ?? 0),
+      ...(hasPhysical
+        ? {
+            classifiedExcludedCallCount:
+              (p?.classifiedExcludedCallCount ?? 0) + (d?.classifiedExcludedCallCount ?? 0),
+            classifiedExcludedByReason: mergedReasons,
+            ...(mergedRawUncovered !== undefined ? { rawUncoveredTargets: mergedRawUncovered } : {}),
+          }
+        : {}),
       uncoveredTargets,
+      ...(mergedCollisionBuckets && Object.keys(mergedCollisionBuckets).length > 0
+        ? { crossFamilyCollisionBuckets: mergedCollisionBuckets }
+        : {}),
     };
   }
   return out;
-}
-
-async function dryRunBigQueryBytes(sql: string): Promise<bigint> {
-  const { googleApi } = await importScriptModule("selector-query-client.mjs");
-  const { BASE, LOCATION, PROJECT } = await importScriptModule("selector-trace-store.mjs");
-  const api = googleApi();
-  const dry = await api(`${BASE}/jobs`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      jobReference: { projectId: PROJECT, location: LOCATION },
-      configuration: {
-        dryRun: true,
-        query: { query: sql, useLegacySql: false },
-      },
-    }),
-  });
-  return BigInt(String(dry.statistics?.query?.totalBytesProcessed ?? "0"));
-}
-
-async function runBigQueryPaged<T>(
-  sql: string,
-  label: string,
-  maxBytes: bigint,
-  decodeItem: (fields: any, rawRow: any) => T,
-): Promise<{
-  readonly rows: T[];
-  readonly jobId: string;
-  readonly bytesBilled: string;
-  readonly elapsedMs: number;
-  readonly sqlSha256: string;
-}> {
-  const { googleApi, sha } = await importScriptModule("selector-query-client.mjs");
-  const { openReadyDiscoveryJob } = await importScriptModule("ready-bigquery-sql.mjs");
-  const { BASE, LOCATION, PROJECT } = await importScriptModule("selector-trace-store.mjs");
-  const api = googleApi();
-  const sqlSha256 = sha(sql);
-  const jobId = `sql_inc_${label}_${sqlSha256.slice(0, 18)}_${Date.now()}`;
-  console.error(`  -> BigQuery job ${jobId}`);
-  const query = {
-    query: sql,
-    useLegacySql: false,
-    maximumBytesBilled: String(maxBytes),
-  };
-  const readPage = await openReadyDiscoveryJob(
-    api,
-    { projectId: PROJECT },
-    { location: LOCATION, query, jobId },
-    [],
-    { waitForCompletion: true },
-  );
-  const rows: T[] = [];
-  let pageToken: string | undefined;
-  let expectedTotal: number | undefined;
-  do {
-    const page = await readPage(4000, pageToken);
-    expectedTotal ??= Number(page.totalRows ?? 0);
-    assert.equal(Number(page.totalRows ?? 0), expectedTotal);
-    for (const r of page.rows ?? []) {
-      rows.push(decodeItem(page.schema.fields, r));
-    }
-    pageToken = page.pageToken;
-  } while (pageToken);
-  assert.equal(rows.length, expectedTotal);
-
-  const jobApi = googleApi();
-  const job = await jobApi(`${BASE}/jobs/${jobId}?location=${LOCATION}`);
-  assert.equal(job.status?.state, "DONE");
-  assert(!job.status?.errorResult, `BigQuery job ${jobId} failed`);
-  return {
-    rows,
-    jobId,
-    bytesBilled: String(job.statistics?.query?.totalBytesBilled ?? "0"),
-    elapsedMs: Number(job.statistics?.endTime ?? 0) - Number(job.statistics?.startTime ?? 0),
-    sqlSha256,
-  };
 }
 
 export async function runIncrementalExport(options: {
@@ -1069,8 +920,9 @@ export async function runIncrementalExport(options: {
   readonly targetWindow: TraceWindow;
   readonly maxBytes: bigint;
   readonly directStateOnly: boolean;
-  readonly skipPartitionCheck: boolean;
+  readonly parquetStoreUri?: string;
 }): Promise<Record<string, unknown>> {
+  const parquetStoreUri = options.parquetStoreUri ?? DEFAULT_PARQUET_STORE_URI;
   const priorDir = path.resolve(options.priorExportDir);
   const outDir = path.resolve(options.outDir);
   assert(!fs.existsSync(outDir), `output directory already exists (exports are immutable): ${outDir}`);
@@ -1084,10 +936,8 @@ export async function runIncrementalExport(options: {
   }
 
   const [
-    { googleApi, sha },
-    { decodeRow },
-    { HISTORY, HISTORY_URL, checkTraceWindow, fixedTraceRead, parseHistoryMeta, pinTraceWindow, scope, sqlTable, traceQuery, ts },
-    { resizeTraceStore },
+    { sha },
+    { checkTraceWindow },
     { renderIndependentTraceEdges },
     { enabledConversionDefinitions, enabledDiscoveryDefinitions },
     { renderSqlFundingSources },
@@ -1095,9 +945,7 @@ export async function runIncrementalExport(options: {
     { exportIndependentLive },
   ] = await Promise.all([
     importScriptModule("selector-query-client.mjs"),
-    importScriptModule("bigquery-table.mjs"),
     importScriptModule("selector-trace-store.mjs"),
-    importScriptModule("selector-trace-store-maintain.mjs"),
     importScriptModule("independent-trace-edges.mjs"),
     importScriptModule("selector-live-conversions.mjs"),
     importScriptModule("selector-funding-sql.mjs"),
@@ -1136,64 +984,32 @@ export async function runIncrementalExport(options: {
     `target toBlock (${targetWindow.toBlock}) cannot be behind prior toBlock (${priorWindow.toBlock})`,
   );
 
-  let partitionInfo: Record<string, unknown> | null = null;
-  if (!options.skipPartitionCheck) {
-    console.error(`[1/6] Ensuring ${HISTORY} is partitioned and clustered by block_number BEFORE appending...`);
-    partitionInfo = await partitionSourceTable({ maxBytes: options.maxBytes });
-  }
-
-  console.error(`[2/6] Maintaining BigQuery source archive ${HISTORY} to ${targetWindow.fromBlock}..${targetWindow.toBlock}...`);
-  let curPublished = parseHistoryMeta(await googleApi()(HISTORY_URL));
-  assert(curPublished, "source archive missing Canonical coverage v2 certificate");
+  const partitionInfo: Record<string, unknown> = { status: "parquet-store", storeUri: parquetStoreUri };
   let resizeStatus = "unchanged";
-  const MAX_BLOCKS_PER_RESIZE_STEP = 73_728; // 18 x 4096-block chunks (~10m << 20m BigQuery script timeout)
-  while (JSON.stringify(curPublished.window) !== JSON.stringify(targetWindow)) {
-    const gap = targetWindow.toBlock - curPublished.window.toBlock;
-    let stepWindow: TraceWindow = targetWindow;
-    if (curPublished.window.fromBlock === targetWindow.fromBlock && gap > MAX_BLOCKS_PER_RESIZE_STEP) {
-      const stepToBlock = curPublished.window.toBlock + MAX_BLOCKS_PER_RESIZE_STEP;
-      stepWindow = await resolveBlockRangeWindow(targetWindow.fromBlock, stepToBlock, options.maxBytes);
-    }
-    console.error(
-      `  -> Appending archive window ${curPublished.window.toBlock + 1}..${stepWindow.toBlock} (target=${targetWindow.toBlock})...`,
-    );
-    const stepApi = googleApi();
-    const resized = await resizeTraceStore(stepApi, stepWindow, String(options.maxBytes), { apply: true });
-    resizeStatus = String(resized.status);
-    curPublished = parseHistoryMeta(await googleApi()(HISTORY_URL));
-    assert(curPublished, "source archive lost Canonical coverage v2 certificate after resize step");
+  if (parquetStoreUri.startsWith("gs://")) {
+    console.error(`[1-2/6] Syncing GCS Parquet trace store (${parquetStoreUri}) to ${targetWindow.fromBlock}..${targetWindow.toBlock}...`);
+    const synced = await syncParquetTraceStore({
+      storeUri: parquetStoreUri,
+      targetWindow,
+      maxBytes: options.maxBytes,
+    });
+    resizeStatus = synced.status;
+  } else {
+    console.error(`[1-2/6] Using local Parquet trace store (${parquetStoreUri})...`);
   }
 
-  // Refresh one-day partition pruning estimate at the final 50-day head
-  if (!options.skipPartitionCheck) {
-    const oneDayEst = await estimateOneDayPrunedBytes(targetWindow.toBlock);
-    partitionInfo = { ...(partitionInfo ?? {}), oneDayPrunedEstimate: oneDayEst };
-  }
-
-  console.error(`[3/6] Pinning snapshot coverage for ${targetWindow.fromBlock}..${targetWindow.toBlock}...`);
-  const pinApi = googleApi();
-  const pinned = await pinTraceWindow(targetWindow, { api: pinApi, cap: options.maxBytes });
+  console.error(`[3/6] Verifying Parquet store coverage for ${targetWindow.fromBlock}..${targetWindow.toBlock} ($0 BigQuery scan)...`);
+  const verified = await verifyParquetStoreCoverage({
+    storeUri: parquetStoreUri,
+    targetWindow,
+    priorWindow,
+  });
+  const pinned = {
+    snapshotAt: verified.snapshotAt,
+    jobId: verified.jobId,
+    coverage: verified.coverage,
+  };
   const snapshotAt: string = pinned.snapshotAt;
-
-  // Prove retained prefix [priorWindow.fromBlock, priorWindow.toBlock] in HISTORY at snapshotAt matches priorWindow
-  const prefixCheckSql = `SELECT CAST(COUNT(*) AS STRING) AS txCount,
-    ARRAY_AGG(block_hash ORDER BY block_number DESC LIMIT 1)[SAFE_OFFSET(0)] AS cutoffHash
-    FROM ${sqlTable(HISTORY)} FOR SYSTEM_TIME AS OF ${ts(snapshotAt)}
-    WHERE ${scope(priorWindow)}`;
-  const prefixRes = await traceQuery(pinApi, prefixCheckSql, options.maxBytes, "prefix_verify", { limit: 1 });
-  assert.equal(prefixRes.rows[0]?.txCount, priorWindow.transactions, "retained prefix transaction count changed");
-  assert.equal(prefixRes.rows[0]?.cutoffHash, priorWindow.headHash, "retained prefix headHash reorged");
-
-  let deltaWindow: TraceWindow | null = null;
-  if (priorWindow.toBlock < targetWindow.toBlock) {
-    deltaWindow = await resolveBlockRangeWindow(priorWindow.toBlock + 1, targetWindow.toBlock, options.maxBytes);
-    assert.equal(deltaWindow.headHash, targetWindow.headHash, "delta headHash must equal target headHash");
-    assert.equal(
-      BigInt(priorWindow.transactions) + BigInt(deltaWindow.transactions),
-      BigInt(targetWindow.transactions),
-      "prior.transactions + delta.transactions must equal target.transactions",
-    );
-  }
 
   // Detect any selector definition / discovery rule changes since priorExportDir
   const currentFingerprints = computeSelectorIncrementalFingerprints(enabledDiscoveryDefinitions(), repoRoot);
@@ -1237,17 +1053,51 @@ export async function runIncrementalExport(options: {
     );
   }
 
+  const activeReplacedSelectors = [...replacedSelectors].filter((s) => currentFingerprints.has(s));
+  const unchangedSelectors = tradingSelectors
+    .map((s) => s.toLowerCase())
+    .filter((s) => !replacedSelectors.has(s));
+
+  const priorTxCountsPath = path.join(priorDir, "selector-tx-counts.json");
+  let priorTxCounts: Record<string, SelectorTxCensusEntry> | undefined;
+  if (fs.existsSync(priorTxCountsPath)) {
+    const rawPriorCounts = JSON.parse(await fsp.readFile(priorTxCountsPath, "utf8")) as Record<
+      string,
+      SelectorTxCensusEntry
+    >;
+    priorTxCounts = {};
+    for (const [k, v] of Object.entries(rawPriorCounts)) {
+      priorTxCounts[k.toLowerCase()] = v;
+    }
+  }
+  const hasCompletePriorCensus =
+    unchangedSelectors.length === 0 ||
+    (priorTxCounts !== undefined &&
+      unchangedSelectors.every((s) => {
+        const entry = priorTxCounts![s];
+        return (
+          entry !== undefined &&
+          typeof entry.selectorTxCount === "number" &&
+          typeof entry.coveredTxCount === "number" &&
+          typeof entry.selectorCallCount === "number"
+        );
+      }));
+
   let deltaRows: UpstreamEdgeRow[] = [];
   let combinedDeltaCensus: Record<string, SelectorTxCensusEntry> | undefined;
+  let unchangedBackfillCensus: Record<string, SelectorTxCensusEntry> | undefined;
   let deltaEdgeJobId: string | null = null;
-  let deltaEdgeBytesBilled = "0";
+  const deltaEdgeBytesBilled = "0";
   let deltaEdgeElapsedMs = 0;
   let savedBaseDeltaSql: string | null = null;
 
   let replacementRows: UpstreamEdgeRow[] = [];
   let combinedReplacementCensus: Record<string, SelectorTxCensusEntry> | undefined;
   let replacementJobId: string | null = null;
-  let replacementBytesBilled = "0";
+  const replacementBytesBilled = "0";
+  const colabSessions: ColabSessionReceipt[] = [];
+  const priorAllSelectorCensus = loadAllSelectorCensus(path.join(priorDir, "all-selector-census.json"));
+  let nextAllSelectorCensus: AllSelectorCensusDocument | null = null;
 
   const upstreamDir = path.join(outDir, "upstream");
   const projectedDir = path.join(outDir, "projected");
@@ -1255,300 +1105,281 @@ export async function runIncrementalExport(options: {
   await fsp.mkdir(upstreamDir, { recursive: true, mode: 0o755 });
   await fsp.writeFile(path.join(outDir, "window.json"), JSON.stringify(targetWindow, null, 2) + "\n", { mode: 0o644 });
 
-  const isUdfOom = (err: unknown): boolean =>
-    err instanceof Error && /UDF out of memory/i.test(err.message);
-
-  async function runSlicedCombinedEdgesAndCensusQuery(
+  async function runParquetCombinedEdgesAndCensusQuery(
     baseEdgeSql: string,
     selectors: readonly string[],
     winFrom: number,
     winTo: number,
     labelPrefix: string,
+    censusOnly = false,
   ): Promise<{
     rows: UpstreamEdgeRow[];
     census: Record<string, SelectorTxCensusEntry>;
     jobIds: string[];
-    bytesBilled: bigint;
     elapsedMs: number;
   }> {
-    const combinedSql = renderCombinedEdgesAndCensusSql(baseEdgeSql, selectors, 200);
-    const initialSlices = partitionAlignedBlockSlices(winFrom, winTo, 16 * 4096);
-    let accEdges: UpstreamEdgeRow[] = [];
-    let accHooks = new Map<string, HookDataState>();
-    let accCensus: Record<string, SelectorTxCensusEntry> = Object.fromEntries(
-      selectors.map((s) => [
-        s.toLowerCase(),
-        {
-          selectorTxCount: 0,
-          coveredTxCount: 0,
-          fullyCoveredTxCount: 0,
-          selectorCallCount: 0,
-          preDedupDiscoveredCallCount: 0,
-          uncoveredTargets: [],
-        },
-      ]),
-    );
-    const jobIds: string[] = [];
-    let bytesBilled = 0n;
-    let elapsedMs = 0;
-
-    const runRange = async (sFrom: number, sTo: number): Promise<void> => {
-      const sliceSql = sliceSqlBlockRange(combinedSql, winFrom, winTo, sFrom, sTo);
-      try {
-        const res = await runBigQueryPaged<{ rowKind: string; payload: string }>(
-          sliceSql,
-          `${labelPrefix}_${sFrom}_${sTo}`,
-          options.maxBytes,
-          (fields, r) => decodeRow(fields, r) as { rowKind: string; payload: string },
-        );
-        jobIds.push(res.jobId);
-        bytesBilled += BigInt(res.bytesBilled);
-        elapsedMs += res.elapsedMs;
-        const split = splitCombinedEdgesAndCensusRows(res.rows);
-        const folded = mergeUpstreamEdgeRows({
-          priorRows: accEdges,
-          deltaRows: split.edges,
-          priorHookStates: accHooks,
-        });
-        accHooks = folded.hookStates;
-        accEdges = folded.edges.map((e) => ({
-          ...e,
-          hookDataState: folded.hookStates.get(upstreamEdgeSortKey(e)) ?? "absent",
-        }));
-        accCensus = mergeSelectorTxCounts({
-          selectors,
-          prior: accCensus,
-          delta: split.census,
-          maxUncoveredTargets: 200,
-        });
-      } catch (err) {
-        if (isUdfOom(err) && sFrom < sTo) {
-          const mid = Math.floor((sFrom + sTo) / 2);
-          console.error(`  -> Slice ${sFrom}..${sTo} hit UDF OOM; bisecting into ${sFrom}..${mid} and ${mid + 1}..${sTo}...`);
-          await runRange(sFrom, mid);
-          await runRange(mid + 1, sTo);
-          return;
-        }
-        throw err;
-      }
-    };
-
-    for (const [idx, sl] of initialSlices.entries()) {
-      console.error(`  -> [${idx + 1}/${initialSlices.length}] ${labelPrefix} (edges+census single scan) blocks ${sl.fromBlock}..${sl.toBlock}...`);
-      await runRange(sl.fromBlock, sl.toBlock);
-    }
-    const finalCensus = mergeSelectorTxCounts({
+    const augmentedSql = augmentSqlWithHookDataState(baseEdgeSql, selectors);
+    const pqRes = await runParquetCombinedEdgesAndCensus({
+      storeUri: parquetStoreUri,
+      augmentedEdgeSql: augmentedSql,
       selectors,
-      prior: accCensus,
-      maxUncoveredTargets: 25,
-    });
-    return { rows: accEdges, census: finalCensus, jobIds, bytesBilled, elapsedMs };
-  }
-
-  if (deltaWindow) {
-    console.error(
-      `[4/6] Querying delta-only edges+census (single scan) & funding for blocks ${deltaWindow.fromBlock}..${deltaWindow.toBlock} (${deltaWindow.transactions} txs)...`,
-    );
-    const baseDeltaSql = await renderIndependentTraceEdges(deltaWindow, {
-      liveSelectorsOnly: true,
-      fixedSource: { snapshotAt },
-    });
-    savedBaseDeltaSql = baseDeltaSql;
-    const deltaCombinedSql = renderCombinedEdgesAndCensusSql(baseDeltaSql, tradingSelectors, 200);
-    await fsp.writeFile(path.join(upstreamDir, "delta-query.sql"), deltaCombinedSql, { flag: "wx", mode: 0o644 });
-
-    const deltaFundingSql = await renderSqlFundingSources(HISTORY, listenerDir, {
-      traceRead: fixedTraceRead(deltaWindow, snapshotAt),
-    });
-    await fsp.writeFile(path.join(upstreamDir, "delta-funding-query.sql"), deltaFundingSql, { flag: "wx", mode: 0o644 });
-
-    const [edgeRes, fundRes] = await Promise.all([
-      runSlicedCombinedEdgesAndCensusQuery(
-        baseDeltaSql,
-        tradingSelectors,
-        deltaWindow.fromBlock,
-        deltaWindow.toBlock,
-        "delta_edges",
-      ),
-      runBigQueryPaged<RawFundingWitnessRow>(deltaFundingSql, "delta_funding", options.maxBytes, (fields, r) => {
-        const decoded = decodeRow(fields, r) as { body: string };
-        return JSON.parse(decoded.body) as RawFundingWitnessRow;
-      }),
-    ]);
-
-    deltaRows = edgeRes.rows;
-    combinedDeltaCensus = edgeRes.census;
-    deltaEdgeJobId = edgeRes.jobIds.join(",");
-    deltaEdgeBytesBilled = String(edgeRes.bytesBilled);
-    deltaEdgeElapsedMs = edgeRes.elapsedMs;
-
-    const priorFundingBytes = await fsp.readFile(priorFundingPath);
-    const priorFundingSha256 = sha256(priorFundingBytes);
-    const priorFundingDoc = JSON.parse(priorFundingBytes.toString("utf8"));
-    const priorFundingItems: RawFundingWitnessRow[] = [
-      ...(priorFundingDoc.rows ?? []),
-      ...(priorFundingDoc.failures ?? []),
-    ];
-    const mergedFundingRaw = mergeRawFundingRows(priorFundingItems, fundRes.rows);
-    const splitFunding = splitSqlFundingRows(mergedFundingRaw, targetWindow);
-    const mergedFundingDoc = {
-      format: "sql-live-funding/v1",
-      chainId: 1,
-      window: targetWindow,
-      sourceSnapshotAt: snapshotAt,
-      ...splitFunding,
-      sourceCoverage: pinned.coverage,
-      provenance: {
-        mode: "incremental-delta-merge/v1",
-        priorFundingSha256,
-        priorWindow,
-        deltaWindow,
-        trace: {
-          table: HISTORY,
-          snapshotAt,
-          coverageJobId: pinned.jobId,
-          coverage: pinned.coverage,
-        },
-        deltaFunding: {
-          jobId: fundRes.jobId,
-          sqlSha256: fundRes.sqlSha256,
-          bytesBilled: fundRes.bytesBilled,
-          deltaRows: fundRes.rows.length,
-        },
-      },
-    };
-    await fsp.writeFile(
-      path.join(outDir, "funding-merged.json"),
-      JSON.stringify(mergedFundingDoc, null, 2) + "\n",
-      { flag: "wx", mode: 0o644 },
-    );
-  } else {
-    console.error(`[4/6] No new delta blocks beyond ${priorWindow.toBlock}; updating funding pin to ${snapshotAt}...`);
-    const priorFundingBytes = await fsp.readFile(priorFundingPath);
-    const priorFundingDoc = JSON.parse(priorFundingBytes.toString("utf8"));
-    const priorFundingItems: RawFundingWitnessRow[] = [
-      ...(priorFundingDoc.rows ?? []),
-      ...(priorFundingDoc.failures ?? []),
-    ];
-    const mergedFundingRaw = mergeRawFundingRows(priorFundingItems, []);
-    const splitFunding = splitSqlFundingRows(mergedFundingRaw, targetWindow);
-    const mergedFundingDoc = {
-      format: "sql-live-funding/v1",
-      chainId: 1,
-      window: targetWindow,
-      sourceSnapshotAt: snapshotAt,
-      ...splitFunding,
-      sourceCoverage: pinned.coverage,
-      provenance: {
-        mode: "incremental-delta-merge/v1",
-        priorFundingSha256: sha256(priorFundingBytes),
-        priorWindow,
-        deltaWindow: null,
-        trace: {
-          table: HISTORY,
-          snapshotAt,
-          coverageJobId: pinned.jobId,
-          coverage: pinned.coverage,
-        },
-      },
-    };
-    await fsp.writeFile(
-      path.join(outDir, "funding-merged.json"),
-      JSON.stringify(mergedFundingDoc, null, 2) + "\n",
-      { flag: "wx", mode: 0o644 },
-    );
-  }
-
-  async function runSlicedCensusQuery(
-    baseCensusSql: string,
-    selectors: readonly string[],
-    winFrom: number,
-    winTo: number,
-    labelPrefix: string,
-  ): Promise<{ doc: Record<string, SelectorTxCensusEntry>; jobIds: string[]; bytesBilled: bigint }> {
-    const widenedSql = baseCensusSql.replace("LIMIT 25\n    ) AS uncoveredTargets", "LIMIT 200\n    ) AS uncoveredTargets");
-    const initialSlices = partitionAlignedBlockSlices(winFrom, winTo, 16 * 4096);
-    let accDoc: Record<string, SelectorTxCensusEntry> = Object.fromEntries(
-      selectors.map((s) => [
-        s.toLowerCase(),
-        {
-          selectorTxCount: 0,
-          coveredTxCount: 0,
-          fullyCoveredTxCount: 0,
-          selectorCallCount: 0,
-          preDedupDiscoveredCallCount: 0,
-          uncoveredTargets: [],
-        },
-      ]),
-    );
-    const jobIds: string[] = [];
-    let bytesBilled = 0n;
-
-    const runRange = async (sFrom: number, sTo: number): Promise<void> => {
-      const sliceSql = sliceSqlBlockRange(widenedSql, winFrom, winTo, sFrom, sTo);
-      try {
-        const res = await runBigQueryPaged<RawBigQuerySelectorCensusRow>(
-          sliceSql,
-          `${labelPrefix}_${sFrom}_${sTo}`,
-          options.maxBytes,
-          (fields, r) => decodeRow(fields, r) as RawBigQuerySelectorCensusRow,
-        );
-        jobIds.push(res.jobId);
-        bytesBilled += BigInt(res.bytesBilled);
-        const sliceDoc: Record<string, SelectorTxCensusEntry> = {};
-        for (const rawRow of res.rows) {
-          const norm = normalizeBigQuerySelectorCensusRow(rawRow);
-          sliceDoc[norm.selector] = norm.entry;
-        }
-        accDoc = mergeSelectorTxCounts({
+      winFrom,
+      winTo,
+      censusOnly,
+      includePhysicalExclusion: true,
+      uncoveredLimit: 200,
+      mergeCensus: (prior, delta, limit) =>
+        mergeSelectorTxCounts({
           selectors,
-          prior: accDoc,
-          delta: sliceDoc,
-          maxUncoveredTargets: 200,
-        });
-      } catch (err) {
-        if (isUdfOom(err) && sFrom < sTo) {
-          const mid = Math.floor((sFrom + sTo) / 2);
-          console.error(`  -> Census slice ${sFrom}..${sTo} hit UDF OOM; bisecting into ${sFrom}..${mid} and ${mid + 1}..${sTo}...`);
-          await runRange(sFrom, mid);
-          await runRange(mid + 1, sTo);
-          return;
-        }
-        throw err;
-      }
+          prior,
+          delta,
+          maxUncoveredTargets: limit,
+        }),
+    });
+    if (pqRes.colabSession) colabSessions.push(pqRes.colabSession);
+    const jobId = `parquet_inc_${labelPrefix}_${winFrom}_${winTo}_${sha(augmentedSql).slice(0, 12)}`;
+    return {
+      rows: pqRes.edges,
+      census: pqRes.census,
+      jobIds: [jobId],
+      elapsedMs: pqRes.elapsedMs,
     };
+  }
 
-    for (const [idx, sl] of initialSlices.entries()) {
-      console.error(`  -> [${idx + 1}/${initialSlices.length}] ${labelPrefix} blocks ${sl.fromBlock}..${sl.toBlock}...`);
-      await runRange(sl.fromBlock, sl.toBlock);
+  // Scope one auto-started Colab A100 runtime across all remote DQL queries in this export,
+  // then immediately shut it down & verify release before local merging/projection runs.
+  const colabScope = await withColabA100AutoSession<TraceWindow | null>(async () => {
+    let scopedDeltaWindow: TraceWindow | null = null;
+    if (priorWindow.toBlock < targetWindow.toBlock) {
+      scopedDeltaWindow = await resolveTraceWindowFromParquetStore({
+        storeUri: parquetStoreUri,
+        fromBlock: priorWindow.toBlock + 1,
+        toBlock: targetWindow.toBlock,
+        manifest: verified.manifest,
+      });
+      assert.equal(scopedDeltaWindow.headHash, targetWindow.headHash, "delta headHash must equal target headHash");
+      assert.equal(
+        BigInt(priorWindow.transactions) + BigInt(scopedDeltaWindow.transactions),
+        BigInt(targetWindow.transactions),
+        "prior.transactions + delta.transactions must equal target.transactions",
+      );
     }
-    const finalDoc = mergeSelectorTxCounts({
-      selectors,
-      prior: accDoc,
-      maxUncoveredTargets: 25,
-    });
-    return { doc: finalDoc, jobIds, bytesBilled };
-  }
 
-  const activeReplacedSelectors = [...replacedSelectors].filter((s) => currentFingerprints.has(s));
-  if (activeReplacedSelectors.length > 0) {
-    console.error(`[4b/6] Refreshing ${activeReplacedSelectors.length} modified selector(s) across full window (single-scan edges+census): ${activeReplacedSelectors.join(", ")}...`);
-    const fullBaseSql = await renderIndependentTraceEdges(targetWindow, {
-      liveSelectorsOnly: true,
-      fixedSource: { snapshotAt },
-    });
-    const refreshRes = await runSlicedCombinedEdgesAndCensusQuery(
-      fullBaseSql,
-      activeReplacedSelectors,
-      targetWindow.fromBlock,
-      targetWindow.toBlock,
-      "refresh_selectors",
-    );
-    replacementRows = refreshRes.rows;
-    combinedReplacementCensus = refreshRes.census;
-    replacementJobId = refreshRes.jobIds.join(",");
-    replacementBytesBilled = String(refreshRes.bytesBilled);
-  }
+    if (scopedDeltaWindow) {
+      console.error(
+        `[4/6] Querying delta-only edges+census (single scan + physical exclusion) & funding via ${parquetStoreUri.startsWith("gs://") ? "Colab A100" : "local fixture"} for blocks ${scopedDeltaWindow.fromBlock}..${scopedDeltaWindow.toBlock} (${scopedDeltaWindow.transactions} txs)...`,
+      );
+      const baseDeltaSql = await renderIndependentTraceEdges(scopedDeltaWindow, {
+        liveSelectorsOnly: true,
+        fixedSource: { snapshotAt },
+      });
+      savedBaseDeltaSql = baseDeltaSql;
+      const deltaCombinedSql = renderCombinedEdgesAndCensusSql(baseDeltaSql, tradingSelectors, 200);
+      await fsp.writeFile(path.join(upstreamDir, "delta-query.sql"), deltaCombinedSql, { flag: "wx", mode: 0o644 });
+
+      const deltaFundingSql = await renderSqlFundingSources(parquetStoreUri, listenerDir, {
+        traceRead: `SELECT tx_hash, block_hash, block_number, transaction_index, receipt_status, from_address, to_address, input, value, trace_rows_present, traces, logs FROM eth_mainnet_raw WHERE block_number BETWEEN ${scopedDeltaWindow.fromBlock} AND ${scopedDeltaWindow.toBlock}`,
+      });
+      await fsp.writeFile(path.join(upstreamDir, "delta-funding-query.sql"), deltaFundingSql, { flag: "wx", mode: 0o644 });
+
+      let edgeRes: {
+        rows: UpstreamEdgeRow[];
+        census: Record<string, SelectorTxCensusEntry>;
+        jobIds: string[];
+        elapsedMs: number;
+      } | null = null;
+      if (unchangedSelectors.length > 0) {
+        edgeRes = await runParquetCombinedEdgesAndCensusQuery(
+          baseDeltaSql,
+          unchangedSelectors,
+          scopedDeltaWindow.fromBlock,
+          scopedDeltaWindow.toBlock,
+          "delta_edges",
+          false,
+        );
+      } else {
+        console.error(
+          `[4/6] All ${tradingSelectors.length} active trading selector(s) are scheduled for full-window refresh in [4b/6]; skipping redundant delta edge scan...`,
+        );
+      }
+      const fundRaw = await runParquetFundingSources({
+        storeUri: parquetStoreUri,
+        fundingSql: deltaFundingSql,
+        winFrom: scopedDeltaWindow.fromBlock,
+        winTo: scopedDeltaWindow.toBlock,
+      });
+      if (fundRaw.colabSession) colabSessions.push(fundRaw.colabSession);
+      const fundRes = {
+        rows: fundRaw.rows,
+        jobId: `parquet_inc_delta_funding_${scopedDeltaWindow.fromBlock}_${scopedDeltaWindow.toBlock}_${sha(deltaFundingSql).slice(0, 12)}`,
+        bytesBilled: "0",
+        elapsedMs: fundRaw.elapsedMs,
+        sqlSha256: sha(deltaFundingSql),
+      };
+
+      if (edgeRes) {
+        deltaRows = edgeRes.rows;
+        combinedDeltaCensus = edgeRes.census;
+        deltaEdgeJobId = edgeRes.jobIds.join(",");
+        deltaEdgeElapsedMs = edgeRes.elapsedMs;
+      }
+
+      const priorFundingBytes = await fsp.readFile(priorFundingPath);
+      const priorFundingSha256 = sha256(priorFundingBytes);
+      const priorFundingDoc = JSON.parse(priorFundingBytes.toString("utf8"));
+      const priorFundingItems: RawFundingWitnessRow[] = [
+        ...(priorFundingDoc.rows ?? []),
+        ...(priorFundingDoc.failures ?? []),
+      ];
+      const mergedFundingRaw = mergeRawFundingRows(priorFundingItems, fundRes.rows);
+      const splitFunding = splitSqlFundingRows(mergedFundingRaw, targetWindow);
+      const mergedFundingDoc = {
+        format: "sql-live-funding/v1",
+        chainId: 1,
+        window: targetWindow,
+        sourceSnapshotAt: snapshotAt,
+        ...splitFunding,
+        sourceCoverage: pinned.coverage,
+        provenance: {
+          mode: "incremental-delta-merge/v1",
+          priorFundingSha256,
+          priorWindow,
+          deltaWindow: scopedDeltaWindow,
+          trace: {
+            storeUri: parquetStoreUri,
+            snapshotAt,
+            coverageJobId: pinned.jobId,
+            coverage: pinned.coverage,
+          },
+          deltaFunding: {
+            jobId: fundRes.jobId,
+            sqlSha256: fundRes.sqlSha256,
+            bytesBilled: fundRes.bytesBilled,
+            deltaRows: fundRes.rows.length,
+          },
+        },
+      };
+      await fsp.writeFile(
+        path.join(outDir, "funding-merged.json"),
+        JSON.stringify(mergedFundingDoc, null, 2) + "\n",
+        { flag: "wx", mode: 0o644 },
+      );
+    } else {
+      console.error(`[4/6] No new delta blocks beyond ${priorWindow.toBlock}; updating funding pin to ${snapshotAt}...`);
+      const priorFundingBytes = await fsp.readFile(priorFundingPath);
+      const priorFundingDoc = JSON.parse(priorFundingBytes.toString("utf8"));
+      const priorFundingItems: RawFundingWitnessRow[] = [
+        ...(priorFundingDoc.rows ?? []),
+        ...(priorFundingDoc.failures ?? []),
+      ];
+      const mergedFundingRaw = mergeRawFundingRows(priorFundingItems, []);
+      const splitFunding = splitSqlFundingRows(mergedFundingRaw, targetWindow);
+      const mergedFundingDoc = {
+        format: "sql-live-funding/v1",
+        chainId: 1,
+        window: targetWindow,
+        sourceSnapshotAt: snapshotAt,
+        ...splitFunding,
+        sourceCoverage: pinned.coverage,
+        provenance: {
+          mode: "incremental-delta-merge/v1",
+          priorFundingSha256: sha256(priorFundingBytes),
+          priorWindow,
+          deltaWindow: null,
+          trace: {
+            storeUri: parquetStoreUri,
+            snapshotAt,
+            coverageJobId: pinned.jobId,
+            coverage: pinned.coverage,
+          },
+        },
+      };
+      await fsp.writeFile(
+        path.join(outDir, "funding-merged.json"),
+        JSON.stringify(mergedFundingDoc, null, 2) + "\n",
+        { flag: "wx", mode: 0o644 },
+      );
+    }
+
+    if (activeReplacedSelectors.length > 0) {
+      console.error(`[4b/6] Refreshing ${activeReplacedSelectors.length} modified selector(s) across full window (single-scan edges+census): ${activeReplacedSelectors.join(", ")}...`);
+      const fullBaseSql = await renderIndependentTraceEdges(targetWindow, {
+        liveSelectorsOnly: true,
+        fixedSource: { snapshotAt },
+      });
+      const refreshRes = await runParquetCombinedEdgesAndCensusQuery(
+        fullBaseSql,
+        activeReplacedSelectors,
+        targetWindow.fromBlock,
+        targetWindow.toBlock,
+        "refresh_selectors",
+        false,
+      );
+      replacementRows = refreshRes.rows;
+      combinedReplacementCensus = refreshRes.census;
+      replacementJobId = refreshRes.jobIds.join(",");
+    }
+
+    if (!hasCompletePriorCensus && unchangedSelectors.length > 0) {
+      console.error(
+        `[4c/6] Backfilling full-window census + physical exclusion for ${unchangedSelectors.length} unchanged selector(s)...`,
+      );
+      const fullBaseSql = await renderIndependentTraceEdges(targetWindow, {
+        liveSelectorsOnly: true,
+        fixedSource: { snapshotAt },
+      });
+      const backfillRes = await runParquetCombinedEdgesAndCensusQuery(
+        fullBaseSql,
+        unchangedSelectors,
+        targetWindow.fromBlock,
+        targetWindow.toBlock,
+        "unchanged_selector_census",
+        true,
+      );
+      unchangedBackfillCensus = backfillRes.census;
+    }
+
+    if (
+      priorAllSelectorCensus &&
+      priorAllSelectorCensus.fromBlock === targetWindow.fromBlock &&
+      priorAllSelectorCensus.toBlock === priorWindow.toBlock
+    ) {
+      if (scopedDeltaWindow) {
+        console.error(
+          `[4d/6] Scanning delta all-selector census (${scopedDeltaWindow.fromBlock}..${scopedDeltaWindow.toBlock})...`,
+        );
+        const deltaAll = await runAllSelectorParquetCensus({
+          storeUri: parquetStoreUri,
+          winFrom: scopedDeltaWindow.fromBlock,
+          winTo: scopedDeltaWindow.toBlock,
+        });
+        if (deltaAll.colabSession) colabSessions.push(deltaAll.colabSession);
+        nextAllSelectorCensus = mergeAllSelectorCensus({
+          fromBlock: targetWindow.fromBlock,
+          toBlock: targetWindow.toBlock,
+          prior: priorAllSelectorCensus,
+          delta: deltaAll.document,
+        });
+      } else {
+        nextAllSelectorCensus = priorAllSelectorCensus;
+      }
+    } else if (process.env.MEV_ENABLE_ALL_SELECTOR_CENSUS === "1") {
+      console.error(
+        `[4d/6] Building full-window all-selector census (${targetWindow.fromBlock}..${targetWindow.toBlock})...`,
+      );
+      const fullAll = await runAllSelectorParquetCensus({
+        storeUri: parquetStoreUri,
+        winFrom: targetWindow.fromBlock,
+        winTo: targetWindow.toBlock,
+      });
+      if (fullAll.colabSession) colabSessions.push(fullAll.colabSession);
+      nextAllSelectorCensus = fullAll.document;
+    }
+
+    return scopedDeltaWindow;
+  });
+  const deltaWindow = colabScope.result;
+  const colabReceipt = colabScope.colabSession ?? colabSessions.at(-1);
 
   console.error(`[5/6] Streaming prior upstream edges & merging into ${upstreamDir}/edges.json...`);
   const priorRows: UpstreamEdgeRow[] = [];
@@ -1608,6 +1439,7 @@ export async function runIncrementalExport(options: {
       replacedSelectors: [...replacedSelectors],
       replacementJobId,
       replacementBytesBilled,
+      ...(colabReceipt ? { colabSession: colabReceipt } : {}),
       stats: merged.stats,
     },
   };
@@ -1630,174 +1462,85 @@ export async function runIncrementalExport(options: {
   });
 
   console.error(`[5b/6] Building pre-dedup selector call/tx parity census -> ${outDir}/selector-tx-counts.json...`);
-  const upstreamObsBySelector = summarizeUpstreamObservationsBySelector(merged.edges, tradingSelectors);
-  const priorTxCountsPath = path.join(priorDir, "selector-tx-counts.json");
-  let priorTxCounts: Record<string, SelectorTxCensusEntry> | undefined;
-  if (fs.existsSync(priorTxCountsPath)) {
-    const rawPriorCounts = JSON.parse(await fsp.readFile(priorTxCountsPath, "utf8")) as Record<
-      string,
-      SelectorTxCensusEntry
-    >;
-    priorTxCounts = {};
-    for (const [k, v] of Object.entries(rawPriorCounts)) {
-      priorTxCounts[k.toLowerCase()] = v;
-    }
-  }
-
-  const unchangedSelectors = tradingSelectors
-    .map((s) => s.toLowerCase())
-    .filter((s) => !replacedSelectors.has(s));
-  const hasCompletePriorCensus =
-    priorTxCounts !== undefined &&
-    unchangedSelectors.every((s) => {
-      const entry = priorTxCounts![s];
-      return (
-        entry !== undefined &&
-        typeof entry.selectorTxCount === "number" &&
-        typeof entry.coveredTxCount === "number" &&
-        typeof entry.selectorCallCount === "number"
-      );
-    });
-
   let selectorTxCountsDoc: Record<string, SelectorTxCensusEntry>;
   let selectorTxCensusMode = "observations-only";
-  let selectorTxCensusBytesBilled = "0";
+  const selectorTxCensusBytesBilled = "0";
   const selectorTxCensusJobIds: string[] = [];
 
   if (tradingSelectors.length === 0) {
     selectorTxCountsDoc = {};
     selectorTxCensusMode = "empty";
   } else if (hasCompletePriorCensus) {
-    // Zero duplicate BigQuery scans: reuse the census rows already produced in-flight
-    // by the single-scan combined queries in [4/6] (delta) and [4b/6] (refresh)!
     let deltaCensus: Record<string, SelectorTxCensusEntry> | undefined = combinedDeltaCensus;
     let replacementCensus: Record<string, SelectorTxCensusEntry> | undefined = combinedReplacementCensus;
-    let censusWithinBudget = true;
 
     if (deltaWindow && !deltaCensus && savedBaseDeltaSql && unchangedSelectors.length > 0) {
-      const deltaCensusSql = renderSelectorParityCensusSql(savedBaseDeltaSql, unchangedSelectors);
-      const estDeltaBytes = await dryRunBigQueryBytes(deltaCensusSql);
-      if (estDeltaBytes <= options.maxBytes) {
-        const res = await runBigQueryPaged<RawBigQuerySelectorCensusRow>(
-          deltaCensusSql,
-          "delta_selector_census",
-          options.maxBytes,
-          (fields, r) => decodeRow(fields, r) as RawBigQuerySelectorCensusRow,
-        );
-        deltaCensus = {};
-        for (const rawRow of res.rows) {
-          const norm = normalizeBigQuerySelectorCensusRow(rawRow);
-          deltaCensus[norm.selector] = norm.entry;
-        }
-        selectorTxCensusBytesBilled = String(BigInt(selectorTxCensusBytesBilled) + BigInt(res.bytesBilled));
-        selectorTxCensusJobIds.push(res.jobId);
-      } else {
-        censusWithinBudget = false;
-      }
-    }
-
-    if (censusWithinBudget && !replacementCensus && activeReplacedSelectors.length > 0) {
-      const refreshCensusSql = renderSelectorParityCensusSql(fullWindowSql, activeReplacedSelectors);
-      const estRefreshBytes = await dryRunBigQueryBytes(refreshCensusSql);
-      if (estRefreshBytes <= options.maxBytes) {
-        const res = await runSlicedCensusQuery(
-          refreshCensusSql,
-          activeReplacedSelectors,
-          targetWindow.fromBlock,
-          targetWindow.toBlock,
-          "refresh_selector_census",
-        );
-        replacementCensus = res.doc;
-        selectorTxCensusBytesBilled = String(BigInt(selectorTxCensusBytesBilled) + res.bytesBilled);
-        selectorTxCensusJobIds.push(...res.jobIds);
-      } else {
-        censusWithinBudget = false;
-      }
-    }
-
-    if (censusWithinBudget) {
-      selectorTxCountsDoc = mergeSelectorTxCounts({
-        selectors: tradingSelectors,
-        prior: priorTxCounts,
-        delta: deltaCensus,
-        replacedSelectors,
-        replacement: replacementCensus,
-      });
-      selectorTxCensusMode = deltaWindow ? "single-scan-delta-merged" : activeReplacedSelectors.length > 0 ? "single-scan-refresh-merged" : "reused-prior";
-    } else {
-      selectorTxCountsDoc = Object.fromEntries(
-        tradingSelectors.map((s) => {
-          const sel = s.toLowerCase();
-          return [sel, { preDedupDiscoveredCallCount: upstreamObsBySelector.get(sel) ?? 0 }];
-        }),
+      const res = await runParquetCombinedEdgesAndCensusQuery(
+        savedBaseDeltaSql,
+        unchangedSelectors,
+        deltaWindow.fromBlock,
+        deltaWindow.toBlock,
+        "delta_selector_census",
+        true,
       );
-      selectorTxCensusMode = "observations-only-budget-capped";
+      deltaCensus = res.census;
+      selectorTxCensusJobIds.push(...res.jobIds);
     }
-  } else {
-    const fullCensusSql = renderSelectorParityCensusSql(fullWindowSql, tradingSelectors);
-    const estFullBytes = await dryRunBigQueryBytes(fullCensusSql);
-    if (estFullBytes <= options.maxBytes) {
-      const res = await runSlicedCensusQuery(
-        fullCensusSql,
-        tradingSelectors,
+
+    if (!replacementCensus && activeReplacedSelectors.length > 0) {
+      const res = await runParquetCombinedEdgesAndCensusQuery(
+        fullWindowSql,
+        activeReplacedSelectors,
         targetWindow.fromBlock,
         targetWindow.toBlock,
-        "full_selector_census",
+        "refresh_selector_census",
+        true,
       );
-      selectorTxCountsDoc = res.doc;
-      selectorTxCensusBytesBilled = String(res.bytesBilled);
+      replacementCensus = res.census;
       selectorTxCensusJobIds.push(...res.jobIds);
-      selectorTxCensusMode = "full-window-backfill";
-    } else {
-      const lightSql = renderLightweightSelectorCallCensusSql(
-        fixedTraceRead(targetWindow, snapshotAt),
-        tradingSelectors,
-      );
-      const estLightBytes = await dryRunBigQueryBytes(lightSql);
-      if (estLightBytes <= options.maxBytes) {
-        const res = await runBigQueryPaged<{
-          selector: string;
-          selectorTxCount: string | number;
-          selectorCallCount: string | number;
-        }>(
-          lightSql,
-          "light_selector_call_census",
-          options.maxBytes,
-          (fields, r) =>
-            decodeRow(fields, r) as {
-              selector: string;
-              selectorTxCount: string | number;
-              selectorCallCount: string | number;
-            },
-        );
-        selectorTxCountsDoc = {};
-        for (const row of res.rows) {
-          const sel = String(row.selector).toLowerCase();
-          selectorTxCountsDoc[sel] = {
-            selectorTxCount: Number(row.selectorTxCount),
-            selectorCallCount: Number(row.selectorCallCount),
-            preDedupDiscoveredCallCount: upstreamObsBySelector.get(sel) ?? 0,
-          };
-        }
-        selectorTxCensusBytesBilled = res.bytesBilled;
-        selectorTxCensusJobIds.push(res.jobId);
-        selectorTxCensusMode = "lightweight-call-census";
-      } else {
-        selectorTxCountsDoc = Object.fromEntries(
-          tradingSelectors.map((s) => {
-            const sel = s.toLowerCase();
-            return [sel, { preDedupDiscoveredCallCount: upstreamObsBySelector.get(sel) ?? 0 }];
-          }),
-        );
-        selectorTxCensusMode = "observations-only-budget-capped";
-      }
     }
+
+    selectorTxCountsDoc = mergeSelectorTxCounts({
+      selectors: tradingSelectors,
+      prior: priorTxCounts,
+      delta: deltaCensus,
+      replacedSelectors,
+      replacement: replacementCensus,
+    });
+    selectorTxCensusMode = deltaWindow
+      ? "single-scan-delta-merged"
+      : activeReplacedSelectors.length > 0
+        ? "single-scan-refresh-merged"
+        : "reused-prior";
+  } else if (unchangedBackfillCensus) {
+    selectorTxCountsDoc = mergeSelectorTxCounts({
+      selectors: tradingSelectors,
+      prior: unchangedBackfillCensus,
+      replacedSelectors,
+      replacement: combinedReplacementCensus,
+    });
+    selectorTxCensusMode = "full-window-backfill";
+  } else {
+    const res = await runParquetCombinedEdgesAndCensusQuery(
+      fullWindowSql,
+      tradingSelectors,
+      targetWindow.fromBlock,
+      targetWindow.toBlock,
+      "full_selector_census",
+      true,
+    );
+    selectorTxCountsDoc = res.census;
+    selectorTxCensusJobIds.push(...res.jobIds);
+    selectorTxCensusMode = "full-window-backfill";
   }
 
   const selectorTxCountsPath = path.join(outDir, "selector-tx-counts.json");
   const selectorTxCountsText = JSON.stringify(selectorTxCountsDoc, null, 2) + "\n";
   await fsp.writeFile(selectorTxCountsPath, selectorTxCountsText, { flag: "wx", mode: 0o644 });
   const selectorTxCountsSha256 = sha256(selectorTxCountsText);
+  if (nextAllSelectorCensus) {
+    writeAllSelectorCensusAtomic(path.join(outDir, "all-selector-census.json"), nextAllSelectorCensus);
+  }
 
   console.error(`[6/6] Projecting & sealing runtime-input via exportIndependentLive...`);
   const mergedFundingPath = path.join(outDir, "funding-merged.json");
@@ -1861,8 +1604,8 @@ export async function runIncrementalExport(options: {
     runtimeInputDir,
     priorExportDir: priorDir,
     resizeStatus,
-    partitionStatus: partitionInfo?.status ?? "skipped",
-    oneDayPrunedEstimate: partitionInfo?.oneDayPrunedEstimate ?? null,
+    partitionStatus: partitionInfo.status,
+    colabSessions,
     inputSha256: projection.inputSha256,
     rows: projection.accepted,
     preservedRows: projection.preserved,
@@ -1898,42 +1641,129 @@ export async function runIncrementalExport(options: {
   return summary;
 }
 
-async function main(): Promise<void> {
-  const [subcommand, ...rest] = process.argv.slice(2);
-  if (!subcommand || subcommand === "--help" || subcommand === "-h") {
+function yesterdayShanghaiDate(): string {
+  const shanghaiMs = Date.now() + 8 * 3600_000 - 86_400_000;
+  return new Date(shanghaiMs).toISOString().slice(0, 10);
+}
+
+function toShanghaiDateStr(utcIso: string): string {
+  const ms = Date.parse(utcIso) + 8 * 3600_000;
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+function ensureDefaultGcloudConfig(): void {
+  if (process.env.SELECTOR_GCLOUD_CONFIG) return;
+  const namedCfg = path.join(os.homedir(), ".config/gcloud/configurations/config_mev-rpc-latency");
+  if (!fs.existsSync(namedCfg)) {
+    process.env.SELECTOR_GCLOUD_CONFIG = "default";
+  }
+}
+
+export async function runSqlIncrementalCliSubcommand(
+  subcommand: "sync-parquet-source" | "incremental-export",
+  rest: readonly string[],
+): Promise<void> {
+  ensureDefaultGcloudConfig();
+  if (rest.includes("--help") || rest.includes("-h")) {
     console.log(
       [
         "Usage:",
-        "  sql-incremental-window-cli.ts partition-source [--max-bytes N] [--dry-run]",
-        "  sql-incremental-window-cli.ts incremental-export --prior-export-dir DIR --out-dir DIR [--window FILE | --from-day YYYY-MM-DD --through-day YYYY-MM-DD] [--max-bytes N] [--all-enabled-selectors] [--skip-partition-check]",
+        "  parquet-dql-cli.ts sync-parquet-source [--window FILE | --from-day YYYY-MM-DD --through-day YYYY-MM-DD | --through-yesterday] [--parquet-store URI] [--max-bytes N]",
+        "  parquet-dql-cli.ts incremental-export --prior-export-dir DIR --out-dir DIR [--window FILE | --from-block N --to-block M | --from-day YYYY-MM-DD --through-day YYYY-MM-DD | --through-yesterday] [--parquet-store URI] [--max-bytes N] [--all-enabled-selectors]",
       ].join("\n"),
     );
     return;
   }
 
   const { values } = parseArgs({
-    args: rest,
+    args: [...rest],
     options: {
       "prior-export-dir": { type: "string" },
       "out-dir": { type: "string" },
       window: { type: "string" },
+      "from-block": { type: "string" },
+      "to-block": { type: "string" },
       "from-day": { type: "string" },
       "through-day": { type: "string" },
+      "through-yesterday": { type: "boolean", default: false },
+      source: { type: "string" },
+      "parquet-store": { type: "string" },
       "max-bytes": { type: "string", default: "1500000000000" },
-      "dry-run": { type: "boolean", default: false },
       "all-enabled-selectors": { type: "boolean", default: false },
-      "skip-partition-check": { type: "boolean", default: false },
     },
   });
+
+  if (values.source !== undefined) {
+    throw new Error(
+      `'--source ${values.source}' has been removed; central pipeline reads exclusively from GCS Parquet (${DEFAULT_PARQUET_STORE_URI}) and executes on Colab A100.`,
+    );
+  }
 
   const maxBytesStr = values["max-bytes"] ?? "1500000000000";
   assert(/^[1-9]\d{0,18}$/.test(maxBytesStr), "invalid --max-bytes");
   const maxBytes = BigInt(maxBytesStr);
+  const parquetStoreUri = values["parquet-store"] ?? DEFAULT_PARQUET_STORE_URI;
 
-  if (subcommand === "partition-source") {
-    const result = await partitionSourceTable({
+  const resolveSyncTargetWindow = async (): Promise<TraceWindow> => {
+    if (values.window) {
+      const { checkTraceWindow } = await importScriptModule("selector-trace-store.mjs");
+      return checkTraceWindow(JSON.parse(await fsp.readFile(values.window, "utf8"))) as TraceWindow;
+    }
+    if (values["through-yesterday"]) {
+      const m = await readParquetStoreManifest(parquetStoreUri);
+      const fromDay = toShanghaiDateStr(m.window.firstTime);
+      const throughDay = yesterdayShanghaiDate();
+      return resolveWindowFromDays(fromDay, throughDay, maxBytes);
+    }
+    assert(
+      values["from-day"] && values["through-day"],
+      "specify --window FILE, --through-yesterday, or --from-day YYYY-MM-DD --through-day YYYY-MM-DD",
+    );
+    return resolveWindowFromDays(values["from-day"], values["through-day"], maxBytes);
+  };
+
+  const resolveExportTargetWindow = async (): Promise<TraceWindow> => {
+    if (values.window) {
+      const { checkTraceWindow } = await importScriptModule("selector-trace-store.mjs");
+      return checkTraceWindow(JSON.parse(await fsp.readFile(values.window, "utf8"))) as TraceWindow;
+    }
+    if (values["from-block"] || values["to-block"]) {
+      assert(values["from-block"] && values["to-block"], "specify both --from-block and --to-block");
+      return resolveTraceWindowFromParquetStore({
+        storeUri: parquetStoreUri,
+        fromBlock: Number(values["from-block"]),
+        toBlock: Number(values["to-block"]),
+      });
+    }
+    const m = await readParquetStoreManifest(parquetStoreUri);
+    if (values["through-yesterday"]) {
+      const fromDay = toShanghaiDateStr(m.window.firstTime);
+      const throughDay = yesterdayShanghaiDate();
+      return resolveTraceWindowFromParquetStore({
+        storeUri: parquetStoreUri,
+        fromDay,
+        throughDay,
+        manifest: m,
+      });
+    }
+    assert(
+      values["from-day"] && values["through-day"],
+      "specify --window FILE, --from-block/--to-block, --through-yesterday, or --from-day/--through-day",
+    );
+    return resolveTraceWindowFromParquetStore({
+      storeUri: parquetStoreUri,
+      fromDay: values["from-day"],
+      throughDay: values["through-day"],
+      manifest: m,
+    });
+  };
+
+  if (subcommand === "sync-parquet-source") {
+    const targetWindow = await resolveSyncTargetWindow();
+    const result = await syncParquetTraceStore({
+      storeUri: parquetStoreUri,
+      targetWindow,
       maxBytes,
-      dryRun: Boolean(values["dry-run"]),
     });
     console.log(JSON.stringify(result, null, 2));
     return;
@@ -1942,18 +1772,7 @@ async function main(): Promise<void> {
   if (subcommand === "incremental-export") {
     assert(values["prior-export-dir"], "missing --prior-export-dir");
     assert(values["out-dir"], "missing --out-dir");
-    const hasWindowFile = Boolean(values.window);
-    const hasDays = Boolean(values["from-day"] || values["through-day"]);
-    assert(hasWindowFile !== hasDays, "specify either --window FILE or --from-day YYYY-MM-DD --through-day YYYY-MM-DD");
-
-    let targetWindow: TraceWindow;
-    if (values.window) {
-      const { checkTraceWindow } = await importScriptModule("selector-trace-store.mjs");
-      targetWindow = checkTraceWindow(JSON.parse(await fsp.readFile(values.window, "utf8"))) as TraceWindow;
-    } else {
-      assert(values["from-day"] && values["through-day"], "both --from-day and --through-day are required");
-      targetWindow = await resolveWindowFromDays(values["from-day"], values["through-day"], maxBytes);
-    }
+    const targetWindow = await resolveExportTargetWindow();
 
     const result = await runIncrementalExport({
       priorExportDir: values["prior-export-dir"],
@@ -1961,7 +1780,7 @@ async function main(): Promise<void> {
       targetWindow,
       maxBytes,
       directStateOnly: !values["all-enabled-selectors"],
-      skipPartitionCheck: Boolean(values["skip-partition-check"]),
+      parquetStoreUri,
     });
     console.log(JSON.stringify(result, null, 2));
     return;
@@ -1971,8 +1790,10 @@ async function main(): Promise<void> {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
-  main().catch((err) => {
-    console.error(err instanceof Error ? err.stack ?? err.message : String(err));
-    process.exitCode = 1;
-  });
+  import("./parquet-dql-cli.js")
+    .then(({ main }) => main(process.argv.slice(2)))
+    .catch((err) => {
+      console.error(err instanceof Error ? err.stack ?? err.message : String(err));
+      process.exitCode = 1;
+    });
 }

@@ -7,5 +7,5 @@
     "enabled": true,
     "envKey": "SEARCHER_FAMILY_SELECTOR_6B1D4DB7_ENABLED"
   },
-  "unsupportedReason": "Historical capture/discovery selector has no matching entry in the original Exact execution programs; its observations remain unverified."
+  "unsupportedReason": "Exact-output Uniswap V1 swap (tokens_bought specified with variable msg.value refund rather than exact ETH amountIn); exact-input equivalents on the same exchanges are adapted at 0xf39b5b9b and 0xad65d76d."
 }

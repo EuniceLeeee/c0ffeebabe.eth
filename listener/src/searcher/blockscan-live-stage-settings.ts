@@ -45,12 +45,12 @@ export function resolveBlockScanLiveStageSettings(env: NodeJS.ProcessEnv = proce
     ? Math.floor(runtimePublicationReserveRaw) : 1_500;
   const solveReserveRaw = Number(env.SEARCHER_BLOCKSCAN_SOLVE_RESERVE_MS ?? "8000");
   const solveReserveMs = Number.isFinite(solveReserveRaw) ? Math.max(0, Math.floor(solveReserveRaw)) : 8_000;
-  const solveConcurrencyRaw = Number(env.SEARCHER_BLOCKSCAN_SOLVE_CONCURRENCY ?? "4");
-  const solveConcurrency = Number.isFinite(solveConcurrencyRaw) ? Math.max(1, Math.floor(solveConcurrencyRaw)) : 4;
+  const solveConcurrencyRaw = Number(env.SEARCHER_BLOCKSCAN_SOLVE_CONCURRENCY ?? "8");
+  const solveConcurrency = Number.isFinite(solveConcurrencyRaw) ? Math.max(1, Math.floor(solveConcurrencyRaw)) : 8;
   const solverSearch = resolveBlockScanSolverSearchConfig(env);
-  const finalSimulationConcurrencyRaw = Number(env.SEARCHER_BLOCKSCAN_FINAL_SIM_CONCURRENCY ?? "1");
+  const finalSimulationConcurrencyRaw = Number(env.SEARCHER_BLOCKSCAN_FINAL_SIM_CONCURRENCY ?? "8");
   const finalSimulationConcurrency = Number.isFinite(finalSimulationConcurrencyRaw)
-    ? Math.max(1, Math.floor(finalSimulationConcurrencyRaw)) : 1;
+    ? Math.max(1, Math.floor(finalSimulationConcurrencyRaw)) : 8;
   const refineCandidates = resolveBlockScanRefineCandidates(env, maxCandidates);
   const exactRefineHardBudgetRaw = Number(env.SEARCHER_BLOCKSCAN_EXACT_REFINE_HARD_BUDGET_MS ?? "4000");
   const exactRefineHardBudgetMs = Number.isFinite(exactRefineHardBudgetRaw) && exactRefineHardBudgetRaw > 0
@@ -66,12 +66,12 @@ export function resolveBlockScanLiveStageSettings(env: NodeJS.ProcessEnv = proce
   const exactRpcBatchSizeRaw = Number(env.SEARCHER_BLOCKSCAN_EXACT_RPC_BATCH_SIZE ?? "64");
   const exactRpcBatchSize = Number.isFinite(exactRpcBatchSizeRaw) && exactRpcBatchSizeRaw > 0
     ? Math.max(1, Math.floor(exactRpcBatchSizeRaw)) : 64;
-  const exactRpcBatchConcurrencyRaw = Number(env.SEARCHER_BLOCKSCAN_EXACT_RPC_BATCH_CONCURRENCY ?? "16");
+  const exactRpcBatchConcurrencyRaw = Number(env.SEARCHER_BLOCKSCAN_EXACT_RPC_BATCH_CONCURRENCY ?? "36");
   const exactRpcBatchConcurrency = Number.isFinite(exactRpcBatchConcurrencyRaw) && exactRpcBatchConcurrencyRaw > 0
-    ? Math.max(1, Math.floor(exactRpcBatchConcurrencyRaw)) : 16;
+    ? Math.max(1, Math.floor(exactRpcBatchConcurrencyRaw)) : 36;
   // Deliberately no rounding/fallback: the live transport constructor owns
   // validation of non-integer/non-finite state concurrency, as before.
-  const stateRpcBatchConcurrency = Math.max(1, Number(env.SEARCHER_BLOCKSCAN_STATE_RPC_BATCH_CONCURRENCY ?? "4"));
+  const stateRpcBatchConcurrency = Math.max(1, Number(env.SEARCHER_BLOCKSCAN_STATE_RPC_BATCH_CONCURRENCY ?? "8"));
   const configuredTransportCapacity = stateRpcBatchConcurrency + exactRpcBatchConcurrency;
   const transportCapacityOverride = env.SEARCHER_RPC_TRANSPORT_MAX_CONCURRENCY;
   const transportCapacity = transportCapacityOverride === undefined ? configuredTransportCapacity : Number(transportCapacityOverride);

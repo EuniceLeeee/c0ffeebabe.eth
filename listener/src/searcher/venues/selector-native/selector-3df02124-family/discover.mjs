@@ -29,7 +29,7 @@ export function discover(n,c,ctx){
  else return;
  if(outs.length===1){tokOut=outs[0].token;ids.push(outs[0].log.idx);roles.push('out');}
  else if(outs.length===0&&tokIn!==zero){
-  const ethOuts=n.children.filter(ch=>ch.valid&&ch.kind==='call'&&ch.sender===n.target&&ch.target===n.sender&&parseVal(ch.value)===amountOut);
+  const ethOuts=(n.children??[]).filter(ch=>ch.valid&&ch.kind==='call'&&ch.sender===n.target&&ch.target!==n.target&&ch.target!==zero&&ch.target!=='0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2'&&parseVal(ch.value)===amountOut);
   if(ethOuts.length!==1)return;
   tokOut=zero;
  }else return;

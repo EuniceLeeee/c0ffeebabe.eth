@@ -10,17 +10,17 @@ import type { SolveOptions, Solver } from "./solver/solver.js";
 import type { SimulationResult } from "./simulator/botvm-simulator.js";
 import type { CanonicalSource } from "./venues/adapter-request-program.js";
 
-test("live stage defaults include the original budgets, worker counts and 4+16 transport", () => {
+test("live stage defaults include the high-throughput budgets, worker counts and 8+36 transport", () => {
   assert.deepEqual(resolveBlockScanLiveStageSettings({}), {
     singleFunding: false, fixedEffectiveWethInput: undefined,
     passBudgetMs: 11000, largeGraphPassBudgetMs: 30000, largeGraphEdgeThreshold: 20000,
     startupWarmBudgetMs: 300000, hotPricingFamilyBudgetMs: 5000, runtimePublicationReserveMs: 1500,
-    solveReserveMs: 8000, solveConcurrency: 4, finalSimulationConcurrency: 1, sourceSimulationTimeoutMs: 60000,
+    solveReserveMs: 8000, solveConcurrency: 8, finalSimulationConcurrency: 8, sourceSimulationTimeoutMs: 60000,
     refineCandidates: 512, exactRefineHardBudgetMs: 4000, exactConcurrency: 512,
-    exactProbeTimeoutMs: 4000, exactRpcBatchSize: 64, exactRpcBatchConcurrency: 16,
-    stateRpcBatchConcurrency: 4, transport: { capacity: 20, producerReserved: 4 },
+    exactProbeTimeoutMs: 4000, exactRpcBatchSize: 64, exactRpcBatchConcurrency: 36,
+    stateRpcBatchConcurrency: 8, transport: { capacity: 44, producerReserved: 8, maxRetriesAtOne: 3, maxRetryDelayMs: 30000 },
     solverSearch: { amountGrid: "multiples", gridHalfWidth: 2, gssMaxTries: 8,
-      quoteConcurrency: 16, quoteToleranceRawUnits: 0n },
+      quoteConcurrency: 40, quoteToleranceRawUnits: 0n },
   });
 });
 
@@ -47,7 +47,7 @@ test("all stage overrides are forwarded without changing the independent core co
     solveReserveMs: 6789, solveConcurrency: 6, finalSimulationConcurrency: 3, sourceSimulationTimeoutMs: 1234,
     refineCandidates: 700, exactRefineHardBudgetMs: 6789, exactConcurrency: 9,
     exactProbeTimeoutMs: 3456, exactRpcBatchSize: 32, exactRpcBatchConcurrency: 7,
-    stateRpcBatchConcurrency: 3, transport: { capacity: 10, producerReserved: 3 },
+    stateRpcBatchConcurrency: 3, transport: { capacity: 10, producerReserved: 3, maxRetriesAtOne: 3, maxRetryDelayMs: 30000 },
     solverSearch: { amountGrid: "geometric", gridHalfWidth: 3, gssMaxTries: 12,
       quoteConcurrency: 5, quoteToleranceRawUnits: 1n },
   });
@@ -85,8 +85,8 @@ test("finite clamped settings keep empty/negative/fractional and nonfinite behav
     ["PASS_BUDGET_MS", "passBudgetMs", 11000, 1],
     ["LARGE_GRAPH_EDGE_THRESHOLD", "largeGraphEdgeThreshold", 20000, 1],
     ["SOLVE_RESERVE_MS", "solveReserveMs", 8000, 0],
-    ["SOLVE_CONCURRENCY", "solveConcurrency", 4, 1],
-    ["FINAL_SIM_CONCURRENCY", "finalSimulationConcurrency", 1, 1],
+    ["SOLVE_CONCURRENCY", "solveConcurrency", 8, 1],
+    ["FINAL_SIM_CONCURRENCY", "finalSimulationConcurrency", 8, 1],
   ] as const;
   for (const [key, field, fallback, minimum] of fields) {
     const resolve = (value: string) => resolveBlockScanLiveStageSettings({ [`SEARCHER_BLOCKSCAN_${key}`]: value })[field];
@@ -103,7 +103,7 @@ test("positive-only settings keep their original lower bounds and fallback disti
     ["EXACT_REFINE_HARD_BUDGET_MS", "exactRefineHardBudgetMs", 4000, 1000],
     ["EXACT_PROBE_TIMEOUT_MS", "exactProbeTimeoutMs", 4000, 100],
     ["EXACT_RPC_BATCH_SIZE", "exactRpcBatchSize", 64, 1],
-    ["EXACT_RPC_BATCH_CONCURRENCY", "exactRpcBatchConcurrency", 16, 1],
+    ["EXACT_RPC_BATCH_CONCURRENCY", "exactRpcBatchConcurrency", 36, 1],
   ] as const;
   for (const [key, field, fallback, minimum] of fields) {
     const resolve = (value: string) => resolveBlockScanLiveStageSettings({ [`SEARCHER_BLOCKSCAN_${key}`]: value })[field];
@@ -143,7 +143,7 @@ test("state transport retains its validator boundary rather than silently roundi
   for (const value of ["", "0", "-1", "0.9"]) {
     const settings = resolveBlockScanLiveStageSettings({ SEARCHER_BLOCKSCAN_STATE_RPC_BATCH_CONCURRENCY: value });
     assert.equal(settings.stateRpcBatchConcurrency, 1);
-    assert.deepEqual(settings.transport, { capacity: 17, producerReserved: 1 });
+    assert.deepEqual(settings.transport, { capacity: 37, producerReserved: 1, maxRetriesAtOne: 3, maxRetryDelayMs: 30000 });
   }
   for (const [value, expected] of [["2.5", 2.5], ["NaN", NaN], ["Infinity", Infinity]] as const) {
     const settings = resolveBlockScanLiveStageSettings({ SEARCHER_BLOCKSCAN_STATE_RPC_BATCH_CONCURRENCY: value });

@@ -284,7 +284,7 @@ export function createSqlSelectedAuthority(input: {
           transportScheduler: input.scheduler,
           transportLane: "producer-bulk",
           maxBatchSize: 32,
-          maxConcurrentBatches: Math.max(1, input.scheduler.snapshot().capacity),
+          maxConcurrentBatches: Math.min(16, Math.max(1, input.scheduler.snapshot().capacity)),
           retryRpcThrottle: true,
           allowSingleCallFallback: false,
           signal,

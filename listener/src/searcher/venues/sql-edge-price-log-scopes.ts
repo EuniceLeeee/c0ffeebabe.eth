@@ -34,8 +34,13 @@ function emitters(p:SelectorNativeProgram,event:Data){
  * step over any other guard: recognise only an owner pin and the direction
  * check on the very same two signed legs used to construct amountIn/Out.
  * Nothing here reads the specific amounts of a receipt or classifies a trade. */
+function isDeclaredCustodyOwner(c:SelectorNativeExecutionDefinition["managerCustody"],owner:string):boolean{
+  if(!c)return false;
+  if(literal(c.manager)===owner)return true;
+  return (c.additionalManagers??[]).some(m=>literal(m)===owner);
+}
 function hasIndependentPoolId(c:SelectorNativeExecutionDefinition["managerCustody"],owner:string,abi:EventFragment,slotName:string,e:Data):boolean{
-  if(!c||literal(c.manager)!==owner||!c.physicalPoolEvents?.some(p=>p.indexedPoolId===slotName&&
+  if(!c||!isDeclaredCustodyOwner(c,owner)||!c.physicalPoolEvents?.some(p=>p.indexedPoolId===slotName&&
     EventFragment.from(p.signature).format("full")===abi.format("full"))||e.classification!=="swap"||e.receiptMode!==undefined||
     e.valid?.op!=="and"||!Array.isArray(e.valid.args)||e.valid.args.length!==2)return false;
   const inputs=abi.inputs.filter(p=>!p.indexed&&/^int\d+$/.test(p.type));
@@ -71,39 +76,43 @@ export function createSqlEdgePriceLogScopes(definitions:readonly SelectorNativeE
     // executable venue and resource must share the same independently pinned
     // manager. Undeclared/conflicting programs for that owner stay broad.
     const manager=path((p.routes?.venue as Data|undefined)?.manager);
-    const sourceManager=def.directState?.poolId&&literal(def.managerCustody?.manager);
-    const pins=sourceManager?[sourceManager]:manager?emitters(p,{}):[];
-    if(pins.length===1){
-      const owner=pins[0]!,c=def.managerCustody,prior=custody.get(owner);
-      const activity=selectorPhysicalPoolActivity(c);
-      const shape=JSON.stringify([...(c?.physicalPoolEvents??[]).map(p=>[EventFragment.from(p.signature).format("full"),p.indexedPoolId,false]),
-        ...activity.map(p=>[EventFragment.from(p.signature).format("full"),p.indexedPoolId,true])].sort());
-      const priorShape=physicalConsensus.get(owner);
-      physicalConsensus.set(owner,priorShape===undefined||priorShape===shape?shape:null);
-      if(sourceManager&&c)for(const e of [...(c.physicalPoolEvents??[]),...activity]){
-        const codec=compileDeclarativeEventCodec({signature:e.signature}),k=owner+'/'+codec.topic!.toLowerCase();
-        if(!sourcePhysical.has(k))sourcePhysical.set(k,l=>{
-          const id=codec.decode(l)[e.indexedPoolId];
-          return typeof id==='string'&&/^0x[0-9a-f]{64}$/i.test(id)?id.toLowerCase():null;
-        });
-      }
-      for(const event of (p.observations?.events??[]) as Data[]){
-        if(typeof event.signature==="string")existingObservation.add(owner+"/"+EventFragment.from(event.signature).topicHash.toLowerCase());
-      }
-      const nominee=p.binding?.nomination?.poolIdLogs;
-      if(Array.isArray(nominee))for(const rule of nominee)if(typeof rule?.topic==="string")existingObservation.add(owner+"/"+rule.topic.toLowerCase());
-      for(const e of activity)if(c&&literal(c.manager)===owner){
-        const codec=compileDeclarativeEventCodec({signature:e.signature}),k=owner+"/"+codec.topic!.toLowerCase();
-        if(!stateOnly.has(k))stateOnly.set(k,l=>{
-          const id=codec.decode(l)[e.indexedPoolId];
-          return typeof id==="string"&&/^0x[0-9a-f]{64}$/i.test(id)?id.toLowerCase():null;
-        });
-      }
-      if(!c||literal(c.manager)!==owner||prior===null)custody.set(owner,null);
-      else {
-        const codecs=new Map(c.ledgerEvents.map(s=>{const codec=compileDeclarativeEventCodec({signature:s});return [codec.topic!.toLowerCase(),{codec,abi:EventFragment.from(s).format("full")}] as const;}));
-        if(prior!==undefined&&(prior.size!==codecs.size||[...prior].some(([t,v])=>codecs.get(t)?.abi!==v.abi)))custody.set(owner,null);
-        else custody.set(owner,codecs);
+    const sourceManagers=def.directState?.poolId&&def.managerCustody
+      ?[literal(def.managerCustody.manager),...(def.managerCustody.additionalManagers??[]).map(literal)].filter((x):x is string=>Boolean(x))
+      :[];
+    const pins=sourceManagers.length?sourceManagers:manager?emitters(p,{}):[];
+    if(pins.length>=1&&(sourceManagers.length>0||pins.length===1)){
+      for(const owner of pins){
+        const c=def.managerCustody,prior=custody.get(owner);
+        const activity=selectorPhysicalPoolActivity(c);
+        const shape=JSON.stringify([...(c?.physicalPoolEvents??[]).map(p=>[EventFragment.from(p.signature).format("full"),p.indexedPoolId,false]),
+          ...activity.map(p=>[EventFragment.from(p.signature).format("full"),p.indexedPoolId,true])].sort());
+        const priorShape=physicalConsensus.get(owner);
+        physicalConsensus.set(owner,priorShape===undefined||priorShape===shape?shape:null);
+        if(sourceManagers.length>0&&c)for(const e of [...(c.physicalPoolEvents??[]),...activity]){
+          const codec=compileDeclarativeEventCodec({signature:e.signature}),k=owner+'/'+codec.topic!.toLowerCase();
+          if(!sourcePhysical.has(k))sourcePhysical.set(k,l=>{
+            const id=codec.decode(l)[e.indexedPoolId];
+            return typeof id==='string'&&/^0x[0-9a-f]{64}$/i.test(id)?id.toLowerCase():null;
+          });
+        }
+        for(const event of (p.observations?.events??[]) as Data[]){
+          if(typeof event.signature==="string")existingObservation.add(owner+"/"+EventFragment.from(event.signature).topicHash.toLowerCase());
+        }
+        const nominee=p.binding?.nomination?.poolIdLogs;
+        if(Array.isArray(nominee))for(const rule of nominee)if(typeof rule?.topic==="string")existingObservation.add(owner+"/"+rule.topic.toLowerCase());
+        for(const e of activity)if(c&&isDeclaredCustodyOwner(c,owner)){
+          const codec=compileDeclarativeEventCodec({signature:e.signature}),k=owner+"/"+codec.topic!.toLowerCase();
+          if(!stateOnly.has(k))stateOnly.set(k,l=>{
+            const id=codec.decode(l)[e.indexedPoolId];
+            return typeof id==="string"&&/^0x[0-9a-f]{64}$/i.test(id)?id.toLowerCase():null;
+          });
+        }
+        if(!c||!isDeclaredCustodyOwner(c,owner)||prior===null)custody.set(owner,null);
+        else {
+          const codecs=new Map(c.ledgerEvents.map(s=>{const codec=compileDeclarativeEventCodec({signature:s});return [codec.topic!.toLowerCase(),{codec,abi:EventFragment.from(s).format("full")}] as const;}));
+          if(prior!==undefined&&(prior.size!==codecs.size||[...prior].some(([t,v])=>codecs.get(t)?.abi!==v.abi)))custody.set(owner,null);
+          else custody.set(owner,codecs);
+        }
       }
     }
     const nominations=p.binding?.nomination?.poolIdLogs;

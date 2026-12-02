@@ -14,16 +14,26 @@ export function discover(n,c,ctx){
  if(!ev)return;
  const tokensSold=uint(ev.topics[2]?.slice(2)),ethBought=uint(ev.topics[3]?.slice(2));
  if(!tokensSold||!ethBought)return;
- const ins=[];
+ const ins=[],poolIns=[],subTransfers=[];
  for(const l of ctx.byTopic.get(transferTopic)??[]){
   if(!inSubtree(n,l)||l.topics.length!==3||l.data?.length!==66)continue;
   const from=topicAddr(l.topics[1]),to=topicAddr(l.topics[2]),v=uint(word(l.data,0));
-  if(!from||!to||from===to||!v)continue;
-  if(to===n.target&&v===tokensSold&&l.emitter!==weth)ins.push({log:l,token:l.emitter,amount:v});
+  if(!from||!to||from===to||!v||l.emitter===weth)continue;
+  if(to===n.target){
+   if(v===tokensSold)ins.push({log:l,token:l.emitter,from,venueIn:v,payerIn:v});
+   else if(v<tokensSold)poolIns.push({log:l,token:l.emitter,from,amount:v});
+  }else{
+   subTransfers.push({log:l,token:l.emitter,from,to,amount:v});
+  }
  }
- if(ins.length!==1)return;
- const i=ins[0];
+ let hit=ins.length===1?ins[0]:null;
+ if(!hit&&ins.length===0&&poolIns.length===1){
+  const p=poolIns[0],rem=tokensSold-p.amount;
+  const fees=subTransfers.filter(t=>t.token===p.token&&t.from===p.from&&t.amount===rem);
+  if(fees.length===1)hit={log:p.log,token:p.token,from:p.from,venueIn:p.amount,payerIn:tokensSold};
+ }
+ if(!hit)return;
  return {selector:n.selector,callPath:n.path,selectorTarget:n.target,poolAddress:n.target,poolId:null,innerSwapPath:null,
-  tokenIn:i.token,tokenOut:zero,receiptIndices:[i.log.idx,ev.idx].join(','),receiptRoles:['in','event'],
-  evidence:'univ1-eth-purchase',amountVenueInRaw:String(tokensSold),amountPayerInRaw:String(tokensSold),amountPoolOutRaw:String(ethBought),amountReceivedOutRaw:String(ethBought)};
+  tokenIn:hit.token,tokenOut:zero,receiptIndices:[hit.log.idx,ev.idx].join(','),receiptRoles:['in','event'],
+  evidence:'univ1-eth-purchase',amountVenueInRaw:String(hit.venueIn),amountPayerInRaw:String(hit.payerIn),amountPoolOutRaw:String(ethBought),amountReceivedOutRaw:String(ethBought)};
 }

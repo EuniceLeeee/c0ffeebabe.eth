@@ -18,6 +18,16 @@
       "tokenOut": "$target"
     },
     {
+      "id": "collateral-token-mint",
+      "tokenIn": "function collateralToken() view returns (address)",
+      "tokenOut": "$target"
+    },
+    {
+      "id": "aco-collateral-mint",
+      "tokenIn": "function collateral() view returns (address)",
+      "tokenOut": "$target"
+    },
+    {
       "id": "ousd-mint",
       "tokenIn": "function asset() view returns (address)",
       "tokenOut": "0x2A8e1E676Ec238d8A992307B495b45B3fEAa5e86"

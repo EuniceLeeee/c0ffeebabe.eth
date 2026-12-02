@@ -1,0 +1,22 @@
+{
+  "format": "identity-options/v1",
+  "selector": "0x617ba037",
+  "signature": "function supply(address, uint256, address, uint16)",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_617BA037_ENABLED"
+  },
+  "options": [
+    {
+      "id": "aave-v3-supply",
+      "tokenIn": "$scope.tokenIn",
+      "tokenOut": {
+        "call": "function getReserveData(address) view returns ((uint256,uint128,uint128,uint128,uint128,uint128,uint40,uint16,address,address,address,address,uint128,uint128,uint128))",
+        "args": [
+          "$scope.tokenIn"
+        ],
+        "tupleField": 8
+      }
+    }
+  ]
+}

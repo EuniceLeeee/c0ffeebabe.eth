@@ -7,5 +7,5 @@
     "enabled": true,
     "envKey": "SEARCHER_FAMILY_SELECTOR_8E65B383_ENABLED"
   },
-  "unsupportedReason": "Historical capture/discovery selector has no matching entry in the original Exact execution programs; its observations remain unverified."
+  "unsupportedReason": "Zero-argument full-balance Mantle Migrator sweep (migrates entire BIT.balanceOf(msg.sender)), incompatible with runtime amountIn-bounded exact-clear allowance when executor holds pre-existing BIT; parameterized exact-input migration on the same contract is adapted at 0xf5720c4a migrateBIT(uint256)."
 }

@@ -1,0 +1,130 @@
+export declare const DEFAULT_PROTOCOL_ACCEPTANCE_ROOT: "/opt/mev-cloud/protocol-acceptance";
+export declare const ACCEPTANCE_REFRESH_INTERVAL_BLOCKS: 7200;
+export declare const ACCEPTANCE_MAX_LAUNCH_AGE_BLOCKS: 8400;
+export declare const ACCEPTANCE_RECEIPT_FILENAME: "protocol-acceptance-receipt.json";
+
+export interface AcceptanceLayout {
+  readonly root: string;
+  readonly edgesDir: string;
+  readonly allSelectorCensusFile: string;
+  readonly pricesDir: string;
+  readonly exclusionsCacheFile: string;
+  readonly programBindingsDir: string;
+  readonly programBindingsCacheFile: string;
+  readonly priceMetaFile: string;
+  readonly effectiveSnapshotFile: string;
+  readonly effectiveReplayFile: string;
+  readonly familyDigestsFile: string;
+  readonly backrunReplayCacheFile: string;
+  readonly receiptFile: string;
+}
+
+export interface AdaptedSelectorFamilyInfo {
+  readonly selector: string;
+  readonly familyDir: string;
+  readonly enabled: boolean;
+  readonly defaultEnabled: boolean;
+  readonly envKey: string | null;
+  readonly semanticDigest: string;
+  readonly programIds: readonly string[];
+  readonly programFiles: readonly string[];
+}
+
+export interface ProgramAcceptanceRecord {
+  readonly programId: string;
+  readonly programKey: string;
+  readonly programHash?: string;
+  readonly quotedEdges: number;
+  readonly backrunReplayOk: boolean;
+  readonly witnessTxHash: string | null;
+  readonly preStateExactMatch: boolean;
+  readonly postVictimBackrunOk: boolean;
+  readonly failureReason?: string;
+}
+
+export interface FamilyAcceptanceMetrics {
+  readonly selectorTxCount: number;
+  readonly physicalExcludedTxCount: number;
+  readonly validSelectorTxCount: number;
+  readonly coveredTxCount: number;
+  readonly txDiscoveryPct: number | null;
+  readonly discoveredEdges: number;
+  readonly objectiveExcludedEdges: number;
+  readonly effectiveQuotableEdges: number;
+  readonly quotedEdges: number;
+  readonly effectiveQuotedPct: number | null;
+  readonly allProgramsVerified: boolean;
+}
+
+export interface FamilyAcceptanceRecord {
+  readonly selector: string;
+  readonly status: "PASS" | "FAIL";
+  readonly semanticDigest: string;
+  readonly verifiedAtMs: number;
+  readonly anchorBlock: number;
+  readonly metrics: FamilyAcceptanceMetrics;
+  readonly programs: readonly ProgramAcceptanceRecord[];
+  readonly uncoveredTargets?: readonly { readonly target: string; readonly count: number }[];
+  readonly failureReasons: readonly string[];
+}
+
+export interface ProtocolAcceptanceReceipt {
+  readonly schemaVersion: 1;
+  readonly tableAnchorBlock: number;
+  readonly tableAnchorBlockHash: string;
+  readonly tableUpdatedAtMs: number;
+  readonly refreshIntervalBlocks: number;
+  readonly families: Readonly<Record<string, FamilyAcceptanceRecord>>;
+}
+
+export function resolveAcceptanceLayout(acceptanceRoot?: string): AcceptanceLayout;
+export function computeFamilySemanticDigest(familyDir: string): string;
+export function computeIndependentProgramHash(
+  familyDir: string,
+  programFile: string,
+  compiledProgramKey: string,
+): string;
+export function discoverAdaptedSelectorFamilies(
+  venuesRoot: string,
+  environment?: Readonly<Record<string, string | undefined>>,
+): readonly AdaptedSelectorFamilyInfo[];
+export function readAcceptanceReceipt(receiptPath: string): ProtocolAcceptanceReceipt | null;
+export function writeAcceptanceReceiptAtomic(receiptPath: string, receipt: ProtocolAcceptanceReceipt): void;
+export function diffAcceptanceWork(input: {
+  readonly venuesRoot: string;
+  readonly receipt: ProtocolAcceptanceReceipt | null;
+  readonly currentHead: number;
+  readonly refreshIntervalBlocks?: number;
+  readonly onlyActive?: boolean;
+  readonly environment?: Readonly<Record<string, string | undefined>>;
+}): { readonly tablesStale: boolean; readonly staleOrChangedSelectors: readonly string[] };
+export function assertProtocolAcceptanceLaunchReady(input: {
+  readonly venuesRoot: string;
+  readonly receiptPath: string;
+  readonly currentHead: number;
+  readonly maxAgeBlocks?: number;
+  readonly environment?: Readonly<Record<string, string | undefined>>;
+}): { readonly passed: true; readonly activeCount: number; readonly tableAnchorBlock: number; readonly ageBlocks: number };
+
+export interface UnifiedAcceptanceRuntimeInputs {
+  readonly layout: AcceptanceLayout;
+  readonly receiptPath: string;
+  readonly tableAnchorBlock: number;
+  readonly tableAnchorBlockHash: string;
+  readonly ageBlocks: number;
+  readonly sqlInputPath: string;
+  readonly sqlInputSha256: string;
+  readonly programBindingsDir: string;
+  readonly programBindingsCacheFile: string;
+  readonly familyEnv: Readonly<Record<string, "0" | "1">>;
+  readonly activeSelectors: readonly string[];
+  readonly disabledSelectors: readonly string[];
+  readonly infraSelectors: readonly string[];
+}
+
+export function resolveUnifiedAcceptanceRuntimeInputs(input: {
+  readonly venuesRoot: string;
+  readonly acceptanceRoot?: string;
+  readonly currentHead?: number;
+  readonly maxAgeBlocks?: number;
+}): UnifiedAcceptanceRuntimeInputs;

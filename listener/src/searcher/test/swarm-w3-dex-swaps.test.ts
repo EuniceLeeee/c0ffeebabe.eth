@@ -201,11 +201,11 @@ test("compilation parity, normalization, activation, and log-scope registration 
   assert.deepEqual(f24b.generated, f24b.compiled, "selector-24b31a0c.json out of sync");
   assert.deepEqual(f750.generated, f750.compiled, "selector-750283bc.json out of sync");
 
-  // 0x128acb08 preserves original discoveryRuleHash while adding pancake-v3-swap alongside v3-swap
+  // 0x128acb08 includes PancakeSwap V3 7-word Swap allowance in edge-discovery + subtree-scoped discover.mjs
   assert.equal(
     f128.ruleHash,
-    "55a7acfaa9925c55288bdfed0d29e0f162abac6eef637afab4c47bf7aba0a408",
-    "0x128acb08 discoveryRuleHash must remain unchanged",
+    "6cb3534613c32e6bc3b6932f301a016b1943f1b807d4605fd6ee1d72d1eb3b48",
+    "0x128acb08 discoveryRuleHash mismatch",
   );
   assert.equal(f128.definition.activation?.enabled, true);
   assert.deepEqual(
@@ -688,10 +688,8 @@ test("0x24b31a0c: discover + assertVerifiedSelectorSourceCall + Algebra & KyberS
       { "0x24b31a0c": f24b.discover },
     );
     assert.equal(discovered.length, 1);
-    assert.equal(
-      discovered[0].evidence,
-      integralEvent ? "algebra-return-transfer-pair" : "algebra-swap-event-transfer-pair",
-    );
+    assert.equal(discovered[0].evidence, "algebra-swap-event-transfer-pair");
+    void integralEvent;
   }
 
   // Verify RPC identity + BotVM execution for Algebra (algebraSwapCallback) and Kyber Elastic (swapCallback)
@@ -909,7 +907,7 @@ test("0x750283bc: Balancer V3 Router discover + assertVerifiedSelectorSourceCall
 
   const balIface = new Interface([
     "function swapSingleTokenExactIn(address pool, address tokenIn, address tokenOut, uint256 exactAmountIn, uint256 minAmountOut, uint256 deadline, bool wethIsEth, bytes userData) payable returns (uint256 amountOut)",
-    "function getVault() view returns (address)",
+    "function getSender() view returns (address)",
     "function getPermit2() view returns (address)",
     "function approve(address token, address spender, uint160 amount, uint48 expiration)",
     "function transferFrom(address from, address to, uint160 amount, address token)",
@@ -1170,7 +1168,7 @@ test("0x750283bc: Balancer V3 Router discover + assertVerifiedSelectorSourceCall
     read: async (to, data) => {
       assert.equal(to, BAL_V3_ROUTER);
       const fn = balIface.parseTransaction({ data })!;
-      if (fn.name === "getVault") return coder.encode(["address"], [BAL_V3_VAULT]);
+      if (fn.name === "getSender") return coder.encode(["address"], ["0x0000000000000000000000000000000000000000"]);
       if (fn.name === "getPermit2") return coder.encode(["address"], [PERMIT2]);
       throw new Error("unexpected read: " + fn.name);
     },

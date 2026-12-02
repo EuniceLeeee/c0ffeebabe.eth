@@ -1,0 +1,381 @@
+{
+  "format": "selector-program/v1",
+  "id": "curve-ng-exchange",
+  "allowNativeToken": true,
+  "steps": [
+    {
+      "id": "coin0",
+      "static": true,
+      "call": {
+        "target": "$target",
+        "signature": "function coins(uint256) view returns (address)",
+        "args": [
+          0
+        ],
+        "save": {
+          "coin0": 0
+        }
+      }
+    },
+    {
+      "id": "coin1",
+      "static": true,
+      "call": {
+        "target": "$target",
+        "signature": "function coins(uint256) view returns (address)",
+        "args": [
+          1
+        ],
+        "save": {
+          "coin1": 0
+        }
+      }
+    },
+    {
+      "id": "indices",
+      "math": {
+        "model": "pairIndices",
+        "inputs": {
+          "coin0": {
+            "runtime": "coin0"
+          },
+          "coin1": {
+            "runtime": "coin1"
+          },
+          "tokenIn": {
+            "op": "uint",
+            "args": [
+              "$route.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "uint",
+            "args": [
+              "$route.tokenOut"
+            ]
+          }
+        },
+        "outputs": {
+          "indexIn": "indexIn",
+          "indexOut": "indexOut"
+        }
+      }
+    },
+    {
+      "id": "exchangeNative",
+      "when": {
+        "op": "sameAddress",
+        "args": [
+          "$route.tokenIn",
+          "0x0000000000000000000000000000000000000000"
+        ]
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function exchange(int128, int128, uint256, uint256, address) payable",
+        "args": [
+          {
+            "runtime": "indexIn"
+          },
+          {
+            "runtime": "indexOut"
+          },
+          {
+            "runtime": "amountIn"
+          },
+          "$minAmountOut",
+          "$recipient"
+        ],
+        "value": {
+          "runtime": "amountIn"
+        }
+      }
+    },
+    {
+      "id": "exchangeErc20",
+      "when": {
+        "op": "not",
+        "args": [
+          {
+            "op": "sameAddress",
+            "args": [
+              "$route.tokenIn",
+              "0x0000000000000000000000000000000000000000"
+            ]
+          }
+        ]
+      },
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "verifyAllowance": true
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function exchange(int128, int128, uint256, uint256, address)",
+        "args": [
+          {
+            "runtime": "indexIn"
+          },
+          {
+            "runtime": "indexOut"
+          },
+          {
+            "runtime": "amountIn"
+          },
+          "$minAmountOut",
+          "$recipient"
+        ]
+      }
+    }
+  ],
+  "runtimeMath": {
+    "version": 1,
+    "entries": {
+      "pairIndices": {
+        "model": "curve:pair-indices",
+        "version": 1
+      }
+    },
+    "models": [
+      {
+        "id": "curve:pair-indices",
+        "version": 1,
+        "inputs": [
+          "coin0",
+          "coin1",
+          "tokenIn",
+          "tokenOut"
+        ],
+        "outputs": [
+          "indexIn",
+          "indexOut"
+        ],
+        "operations": [
+          {
+            "name": "s0",
+            "op": "eq",
+            "left": {
+              "input": "coin0"
+            },
+            "right": {
+              "constant": "1364068194842176056990105843868530818345537040110"
+            }
+          },
+          {
+            "name": "k0",
+            "op": "sub",
+            "left": {
+              "constant": "1"
+            },
+            "right": {
+              "local": "s0"
+            }
+          },
+          {
+            "name": "c0",
+            "op": "mul",
+            "left": {
+              "input": "coin0"
+            },
+            "right": {
+              "local": "k0"
+            }
+          },
+          {
+            "name": "s1",
+            "op": "eq",
+            "left": {
+              "input": "coin1"
+            },
+            "right": {
+              "constant": "1364068194842176056990105843868530818345537040110"
+            }
+          },
+          {
+            "name": "k1",
+            "op": "sub",
+            "left": {
+              "constant": "1"
+            },
+            "right": {
+              "local": "s1"
+            }
+          },
+          {
+            "name": "c1",
+            "op": "mul",
+            "left": {
+              "input": "coin1"
+            },
+            "right": {
+              "local": "k1"
+            }
+          },
+          {
+            "name": "inIs0",
+            "op": "eq",
+            "left": {
+              "local": "c0"
+            },
+            "right": {
+              "input": "tokenIn"
+            }
+          },
+          {
+            "name": "inIs1",
+            "op": "eq",
+            "left": {
+              "local": "c1"
+            },
+            "right": {
+              "input": "tokenIn"
+            }
+          },
+          {
+            "name": "inMatched",
+            "op": "add",
+            "left": {
+              "local": "inIs0"
+            },
+            "right": {
+              "local": "inIs1"
+            }
+          },
+          {
+            "name": "okIn",
+            "op": "eq",
+            "left": {
+              "local": "inMatched"
+            },
+            "right": {
+              "constant": "1"
+            }
+          },
+          {
+            "name": "guardIn",
+            "op": "sub",
+            "left": {
+              "local": "okIn"
+            },
+            "right": {
+              "constant": "1"
+            }
+          },
+          {
+            "name": "indexIn",
+            "op": "add",
+            "left": {
+              "local": "inIs1"
+            },
+            "right": {
+              "local": "guardIn"
+            }
+          },
+          {
+            "name": "outIs0",
+            "op": "eq",
+            "left": {
+              "local": "c0"
+            },
+            "right": {
+              "input": "tokenOut"
+            }
+          },
+          {
+            "name": "outIs1",
+            "op": "eq",
+            "left": {
+              "local": "c1"
+            },
+            "right": {
+              "input": "tokenOut"
+            }
+          },
+          {
+            "name": "outMatched",
+            "op": "add",
+            "left": {
+              "local": "outIs0"
+            },
+            "right": {
+              "local": "outIs1"
+            }
+          },
+          {
+            "name": "okOut",
+            "op": "eq",
+            "left": {
+              "local": "outMatched"
+            },
+            "right": {
+              "constant": "1"
+            }
+          },
+          {
+            "name": "guardOut",
+            "op": "sub",
+            "left": {
+              "local": "okOut"
+            },
+            "right": {
+              "constant": "1"
+            }
+          },
+          {
+            "name": "sameIdx",
+            "op": "eq",
+            "left": {
+              "local": "indexIn"
+            },
+            "right": {
+              "local": "outIs1"
+            }
+          },
+          {
+            "name": "notSame",
+            "op": "sub",
+            "left": {
+              "constant": "1"
+            },
+            "right": {
+              "local": "sameIdx"
+            }
+          },
+          {
+            "name": "guardDistinct",
+            "op": "sub",
+            "left": {
+              "local": "notSame"
+            },
+            "right": {
+              "constant": "1"
+            }
+          },
+          {
+            "name": "outWithGuard",
+            "op": "add",
+            "left": {
+              "local": "outIs1"
+            },
+            "right": {
+              "local": "guardOut"
+            }
+          },
+          {
+            "name": "indexOut",
+            "op": "add",
+            "left": {
+              "local": "outWithGuard"
+            },
+            "right": {
+              "local": "guardDistinct"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "directOutput": true
+}

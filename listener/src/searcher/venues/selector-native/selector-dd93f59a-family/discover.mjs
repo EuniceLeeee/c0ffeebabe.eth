@@ -14,17 +14,26 @@ export function discover(n,c,ctx){
  if(!ev)return;
  const fromTok=addr(word(ev.data,0)),toTok=addr(word(ev.data,1)),fromAmt=uint(word(ev.data,2)),toAmt=uint(word(ev.data,3));
  if(!fromTok||!toTok||fromTok===zero||toTok===zero||fromTok===toTok||!fromAmt||!toAmt)return;
- const ins=[],outs=[];
+ const ins=[],rawOuts=[];
  for(const l of ctx.byTopic.get(transferTopic)??[]){
   if(l.topics.length!==3||l.data?.length!==66)continue;
   const from=topicAddr(l.topics[1]),to=topicAddr(l.topics[2]),v=uint(word(l.data,0));
   if(!from||!to||from===to||!v)continue;
   if(l.emitter===fromTok&&to===n.target&&v===fromAmt&&l.idx<ev.idx)ins.push({log:l,token:fromTok,amount:v});
-  if(l.emitter===toTok&&from===n.target&&v===toAmt&&inSubtree(n,l))outs.push({log:l,token:toTok,amount:v});
+  if(l.emitter===toTok&&from===n.target&&v===toAmt&&inSubtree(n,l))rawOuts.push({log:l,token:toTok,amount:v});
  }
- if(ins.length!==1||outs.length!==1)return;
- const i=ins[0],o=outs[0];
- if(i.log.idx>=o.log.idx||o.log.idx>=ev.idx)return;
+ const outs=rawOuts;
+ if(outs.length!==1)return;
+ const o=outs[0];
+ if(o.log.idx>=ev.idx)return;
+ let prevEvIdx=-1;
+ for(const l of ctx.byTopic.get(eventTopic0)??[]){
+  if(l.emitter===n.target&&l.topics.length===1&&l.data?.length===2+6*64&&l.idx<ev.idx&&l.idx>prevEvIdx)prevEvIdx=l.idx;
+ }
+ const candIns=ins.filter(x=>x.log.idx>prevEvIdx&&x.log.idx<o.log.idx);
+ if(!candIns.length)return;
+ const subIns=candIns.filter(x=>inSubtree(n,x.log));
+ const i=subIns.length===1?subIns[0]:candIns[candIns.length-1];
  return {selector:n.selector,callPath:n.path,selectorTarget:n.target,poolAddress:n.target,poolId:null,innerSwapPath:null,
   tokenIn:fromTok,tokenOut:toTok,receiptIndices:[i.log.idx,o.log.idx,ev.idx].join(','),receiptRoles:['in','out','event'],
   evidence:'dodo-v2-sell-quote',amountVenueInRaw:String(i.amount),amountPayerInRaw:String(i.amount),amountPoolOutRaw:String(o.amount),amountReceivedOutRaw:String(o.amount)};

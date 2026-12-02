@@ -20,17 +20,17 @@
       "asset-transfer-endpoint"
     ],
     "unclassifiedWatch": "each-block",
-    "discoveryRuleHash": "25ec5316a5f5f304e5d3144dff6a176c9e8ab88e5c83ced3de8953b57a56c80c"
+    "discoveryRuleHash": "49884c145d6f72d188f8f85abb57a7b099bc16b30f2df2be96fbbb96bbb53314"
   },
   "programs": [
     {
       "type": "independentIdentity",
       "values": {
         "abi": {
-          "token0Read": [
+          "endpointRead0": [
             "function token0() view returns (address)"
           ],
-          "token1Read": [
+          "endpointRead1": [
             "function token1() view returns (address)"
           ]
         }
@@ -48,13 +48,13 @@
               },
               "requests": [
                 {
-                  "id": "identity:token0",
+                  "id": "identity:ep0",
                   "kind": "eth-call",
                   "to": "$target",
                   "data": {
                     "op": "encode",
                     "args": [
-                      "token0Read",
+                      "endpointRead0",
                       "token0()",
                       []
                     ]
@@ -62,13 +62,13 @@
                   "completion": "return-data"
                 },
                 {
-                  "id": "identity:token1",
+                  "id": "identity:ep1",
                   "kind": "eth-call",
                   "to": "$target",
                   "data": {
                     "op": "encode",
                     "args": [
-                      "token1Read",
+                      "endpointRead1",
                       "token1()",
                       []
                     ]
@@ -80,7 +80,7 @@
                 {
                   "let": "r",
                   "value": {
-                    "token0": {
+                    "ep0": {
                       "op": "lower",
                       "args": [
                         {
@@ -89,7 +89,7 @@
                             {
                               "op": "decodeCanonical",
                               "args": [
-                                "token0Read",
+                                "endpointRead0",
                                 "token0()",
                                 {
                                   "op": "get",
@@ -97,7 +97,7 @@
                                     {
                                       "op": "returned",
                                       "args": [
-                                        "identity:token0"
+                                        "identity:ep0"
                                       ]
                                     },
                                     "data"
@@ -110,7 +110,7 @@
                         }
                       ]
                     },
-                    "token1": {
+                    "ep1": {
                       "op": "lower",
                       "args": [
                         {
@@ -119,7 +119,7 @@
                             {
                               "op": "decodeCanonical",
                               "args": [
-                                "token1Read",
+                                "endpointRead1",
                                 "token1()",
                                 {
                                   "op": "get",
@@ -127,7 +127,7 @@
                                     {
                                       "op": "returned",
                                       "args": [
-                                        "identity:token1"
+                                        "identity:ep1"
                                       ]
                                     },
                                     "data"
@@ -145,10 +145,8 @@
                 {
                   "return": {
                     "direction": "token0-to-token1",
-                    "token0": "$r.token0",
-                    "token1": "$r.token1",
-                    "tokenIn": "$r.token0",
-                    "tokenOut": "$r.token1"
+                    "tokenIn": "$r.ep0",
+                    "tokenOut": "$r.ep1"
                   }
                 }
               ]
@@ -158,18 +156,6 @@
         },
         "descriptor": {
           "direction": "token0-to-token1",
-          "token0": {
-            "op": "address",
-            "args": [
-              "$binding.token0"
-            ]
-          },
-          "token1": {
-            "op": "address",
-            "args": [
-              "$binding.token1"
-            ]
-          },
           "tokenIn": {
             "op": "address",
             "args": [
@@ -181,7 +167,8 @@
             "args": [
               "$binding.tokenOut"
             ]
-          }
+          },
+          "allowNativeToken": true
         }
       },
       "checks": [
@@ -211,11 +198,11 @@
       "type": "independentIdentity",
       "values": {
         "abi": {
-          "token0Read": [
-            "function token0() view returns (address)"
-          ],
-          "token1Read": [
+          "endpointRead0": [
             "function token1() view returns (address)"
+          ],
+          "endpointRead1": [
+            "function token0() view returns (address)"
           ]
         }
       },
@@ -232,28 +219,28 @@
               },
               "requests": [
                 {
-                  "id": "identity:token0",
+                  "id": "identity:ep0",
                   "kind": "eth-call",
                   "to": "$target",
                   "data": {
                     "op": "encode",
                     "args": [
-                      "token0Read",
-                      "token0()",
+                      "endpointRead0",
+                      "token1()",
                       []
                     ]
                   },
                   "completion": "return-data"
                 },
                 {
-                  "id": "identity:token1",
+                  "id": "identity:ep1",
                   "kind": "eth-call",
                   "to": "$target",
                   "data": {
                     "op": "encode",
                     "args": [
-                      "token1Read",
-                      "token1()",
+                      "endpointRead1",
+                      "token0()",
                       []
                     ]
                   },
@@ -264,7 +251,7 @@
                 {
                   "let": "r",
                   "value": {
-                    "token0": {
+                    "ep0": {
                       "op": "lower",
                       "args": [
                         {
@@ -273,15 +260,15 @@
                             {
                               "op": "decodeCanonical",
                               "args": [
-                                "token0Read",
-                                "token0()",
+                                "endpointRead0",
+                                "token1()",
                                 {
                                   "op": "get",
                                   "args": [
                                     {
                                       "op": "returned",
                                       "args": [
-                                        "identity:token0"
+                                        "identity:ep0"
                                       ]
                                     },
                                     "data"
@@ -294,7 +281,7 @@
                         }
                       ]
                     },
-                    "token1": {
+                    "ep1": {
                       "op": "lower",
                       "args": [
                         {
@@ -303,15 +290,15 @@
                             {
                               "op": "decodeCanonical",
                               "args": [
-                                "token1Read",
-                                "token1()",
+                                "endpointRead1",
+                                "token0()",
                                 {
                                   "op": "get",
                                   "args": [
                                     {
                                       "op": "returned",
                                       "args": [
-                                        "identity:token1"
+                                        "identity:ep1"
                                       ]
                                     },
                                     "data"
@@ -329,10 +316,8 @@
                 {
                   "return": {
                     "direction": "token1-to-token0",
-                    "token0": "$r.token0",
-                    "token1": "$r.token1",
-                    "tokenIn": "$r.token1",
-                    "tokenOut": "$r.token0"
+                    "tokenIn": "$r.ep0",
+                    "tokenOut": "$r.ep1"
                   }
                 }
               ]
@@ -342,18 +327,6 @@
         },
         "descriptor": {
           "direction": "token1-to-token0",
-          "token0": {
-            "op": "address",
-            "args": [
-              "$binding.token0"
-            ]
-          },
-          "token1": {
-            "op": "address",
-            "args": [
-              "$binding.token1"
-            ]
-          },
           "tokenIn": {
             "op": "address",
             "args": [
@@ -365,7 +338,8 @@
             "args": [
               "$binding.tokenOut"
             ]
-          }
+          },
+          "allowNativeToken": true
         }
       },
       "checks": [
@@ -436,13 +410,50 @@
           "directOutput": true
         },
         "protectedAddresses": [
-          "$target",
-          "$route.tokenIn",
-          "$route.tokenOut"
+          "$target"
         ],
         "steps": [
           {
-            "id": "swap",
+            "id": "swapNative",
+            "when": {
+              "op": "sameAddress",
+              "args": [
+                "$route.tokenIn",
+                "0x0000000000000000000000000000000000000000"
+              ]
+            },
+            "call": {
+              "target": "$target",
+              "signature": "function swapFor(address, address, uint256, uint256, address, address) payable returns (uint256)",
+              "args": [
+                "$route.tokenIn",
+                "$route.tokenOut",
+                {
+                  "runtime": "amountIn"
+                },
+                "$minAmountOut",
+                "0x0000000000000000000000000000000000000000",
+                "$recipient"
+              ],
+              "value": {
+                "runtime": "amountIn"
+              }
+            }
+          },
+          {
+            "id": "swapErc20",
+            "when": {
+              "op": "not",
+              "args": [
+                {
+                  "op": "sameAddress",
+                  "args": [
+                    "$route.tokenIn",
+                    "0x0000000000000000000000000000000000000000"
+                  ]
+                }
+              ]
+            },
             "approval": {
               "token": "$route.tokenIn",
               "spender": "$target",
@@ -461,10 +472,7 @@
                 "$minAmountOut",
                 "0x0000000000000000000000000000000000000000",
                 "$recipient"
-              ],
-              "save": {
-                "swapOut": 0
-              }
+              ]
             }
           }
         ],
@@ -473,7 +481,7 @@
             "kind": "debit",
             "token": "$route.tokenIn",
             "account": "$executor",
-            "equals": {
+            "maximum": {
               "runtime": "amountIn"
             }
           },
@@ -481,25 +489,85 @@
             "kind": "credit",
             "token": "$route.tokenOut",
             "account": "$recipient",
-            "equals": {
-              "runtime": "swapOut"
-            },
             "minimum": "$minAmountOut"
           },
           {
             "kind": "unchanged-token",
             "token": "$route.tokenIn",
             "account": "$recipient",
-            "when": "$externalRecipient"
+            "when": {
+              "op": "and",
+              "args": [
+                "$externalRecipient",
+                {
+                  "op": "not",
+                  "args": [
+                    {
+                      "op": "sameAddress",
+                      "args": [
+                        "$route.tokenIn",
+                        "0x0000000000000000000000000000000000000000"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
           },
           {
             "kind": "unchanged-token",
             "token": "$route.tokenOut",
             "account": "$executor",
-            "when": "$externalRecipient"
+            "when": {
+              "op": "and",
+              "args": [
+                "$externalRecipient",
+                {
+                  "op": "not",
+                  "args": [
+                    {
+                      "op": "sameAddress",
+                      "args": [
+                        "$route.tokenOut",
+                        "0x0000000000000000000000000000000000000000"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
           },
           {
-            "kind": "unchanged-native"
+            "kind": "unchanged-native",
+            "when": {
+              "op": "and",
+              "args": [
+                {
+                  "op": "not",
+                  "args": [
+                    {
+                      "op": "sameAddress",
+                      "args": [
+                        "$route.tokenIn",
+                        "0x0000000000000000000000000000000000000000"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "not",
+                  "args": [
+                    {
+                      "op": "sameAddress",
+                      "args": [
+                        "$route.tokenOut",
+                        "0x0000000000000000000000000000000000000000"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
           }
         ]
       },
@@ -507,6 +575,7 @@
       "sourceRefreshPolicy": "on-touch",
       "projection": {
         "descriptor": {
+          "allowNativeToken": true,
           "pool": "$target",
           "tokenIn": {
             "op": "address",

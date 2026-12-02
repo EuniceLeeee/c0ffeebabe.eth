@@ -1,14 +1,21 @@
 import assert from "node:assert/strict";
-import { resolveBlockScanSolverSearchConfig } from
-  "../blockscan-solver-search-config.js";
+import {
+  resolveBlockScanSolverParallelCoarse,
+  resolveBlockScanSolverSearchConfig,
+} from "../blockscan-solver-search-config.js";
 
 assert.deepEqual(resolveBlockScanSolverSearchConfig({}), {
   amountGrid: "multiples",
   gridHalfWidth: 2,
   gssMaxTries: 8,
-  quoteConcurrency: 16,
+  quoteConcurrency: 40,
   quoteToleranceRawUnits: 0n,
 });
+
+assert.equal(resolveBlockScanSolverParallelCoarse({}), true);
+assert.equal(resolveBlockScanSolverParallelCoarse({ SEARCHER_BLOCKSCAN_FINAL_SIM_METHOD: "eth_simulateV1" }), true);
+assert.equal(resolveBlockScanSolverParallelCoarse({ SEARCHER_BLOCKSCAN_FINAL_SIM_METHOD: "anvil" }), false);
+assert.equal(resolveBlockScanSolverParallelCoarse({ SEARCHER_BLOCKSCAN_SOLVER_PARALLEL_COARSE: "0" }), false);
 
 assert.equal(resolveBlockScanSolverSearchConfig({
   SEARCHER_BLOCKSCAN_SOLVER_GSS_MAX_TRIES: "4",

@@ -11,6 +11,11 @@
       "id": "redeem",
       "tokenIn": "$target",
       "tokenOut": "function asset() view returns (address)"
+    },
+    {
+      "id": "frax-custodian-redeem",
+      "tokenIn": "function frxUSD() view returns (address)",
+      "tokenOut": "function asset() view returns (address)"
     }
   ]
 }

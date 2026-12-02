@@ -7,19 +7,19 @@ import { StateCallAbortedError } from "../../shared/state/state-backend.js";
 
 test("the production entry preserves the stage policy and independently sized lanes", () => {
   assert.equal(resolveStagePolicy, resolveBlockScanLiveStageSettings);
-  const stage = resolveStagePolicy({ SEARCHER_RPC_TRANSPORT_MAX_CONCURRENCY:"20",
+  const stage = resolveStagePolicy({ SEARCHER_RPC_TRANSPORT_MAX_CONCURRENCY:"44",
     SEARCHER_RPC_THROTTLE_RETRIES_AT_ONE:"20", SEARCHER_RPC_THROTTLE_MAX_DELAY_MS:"8000" });
-  assert.deepEqual(stage.transport,{ capacity:20, producerReserved:4, maxRetriesAtOne:20, maxRetryDelayMs:8000 });
-  assert.deepEqual([stage.exactRpcBatchSize,stage.exactRpcBatchConcurrency,stage.stateRpcBatchConcurrency],[64,16,4]);
+  assert.deepEqual(stage.transport,{ capacity:44, producerReserved:8, maxRetriesAtOne:20, maxRetryDelayMs:8000 });
+  assert.deepEqual([stage.exactRpcBatchSize,stage.exactRpcBatchConcurrency,stage.stateRpcBatchConcurrency],[64,36,8]);
 });
 
 test("explicit shared cap preserves all search and local batching settings", () => {
   const base = resolveBlockScanLiveStageSettings({});
   const serial = resolveBlockScanLiveStageSettings({ SEARCHER_RPC_TRANSPORT_MAX_CONCURRENCY: "1" });
-  assert.equal(base.transport.capacity, 20); assert.equal(base.transport.producerReserved, 4);
+  assert.equal(base.transport.capacity, 44); assert.equal(base.transport.producerReserved, 8);
   assert.equal(serial.transport.capacity, 1); assert.equal(serial.transport.producerReserved, 1);
   assert.deepEqual({ ...serial, transport: base.transport }, base);
-  for (const value of ["", "0", "-1", "1.5", "NaN", "Infinity", "21"]) {
+  for (const value of ["", "0", "-1", "1.5", "NaN", "Infinity", "45"]) {
     assert.throws(() => resolveBlockScanLiveStageSettings({ SEARCHER_RPC_TRANSPORT_MAX_CONCURRENCY: value }));
   }
   for (const value of ["2.5", "NaN", "Infinity"]) {

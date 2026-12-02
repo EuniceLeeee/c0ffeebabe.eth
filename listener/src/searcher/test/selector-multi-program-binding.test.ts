@@ -131,12 +131,13 @@ test("all 51 active swap/protocol families use header-only execution.source.json
       multiProgramFamilies.push(`0x${tag}`);
     }
     if (tag === "a6417ed6") {
-      assert.equal(execPrograms.length, 7, "0xa6417ed6 should expose uint256/int128 lending + FraxBP + 3Pool + MetaRegistry legs");
+      assert.equal(execPrograms.length, 8, "0xa6417ed6 should expose uint256/int128 lending + FraxBP + sbtcCrv + 3Pool + MetaRegistry legs");
     }
   }
 
-  assert.equal(activeCount, 63, `expected 63 active split execution families, found ${activeCount}`);
+  assert.equal(activeCount, 76, `expected 76 active split execution families, found ${activeCount}`);
   assert.deepEqual(multiProgramFamilies.sort(), [
+    "0x022c0d9f",
     "0x029b2f34",
     "0x07329bcd",
     "0x081579a5",
@@ -150,10 +151,18 @@ test("all 51 active swap/protocol families use header-only execution.source.json
     "0x3df02124",
     "0x44ee1986",
     "0x4515cef3",
+    "0x65b2489b",
     "0x75b96abc",
+    "0x7e3db030",
     "0xa6417ed6",
     "0xa7256d09",
+    "0xafb43012",
     "0xb72df5de",
+    "0xce7d6503",
+    "0xddc1f59d",
+    "0xde0e9a3e",
+    "0xe2ad025a",
+    "0xea598cb0",
     "0xf1dc3cc9",
   ]);
 });
@@ -300,9 +309,9 @@ test("0xa6417ed6 resolves lending vs 3Pool MetaPool vs FraxBP MetaPool via BotVM
   assert.equal(lendingRes.first.status, "bound");
   assert.equal(lendingRes.first.adjudication, "unique");
   assert.equal(lendingRes.first.leg.programKey, lendingKey);
-  assert.equal(lendingRes.firstEvaluated, 7);
+  assert.equal(lendingRes.firstEvaluated, 8);
   assert.equal(lendingRes.second.status, "cache-hit");
-  assert.equal(lendingRes.totalEvaluated, 7);
+  assert.equal(lendingRes.totalEvaluated, 8);
 
   // 2. Curve 3Pool MetaPool (MIM -> USDT -> i=0, j=3) -> curve-metapool-underlying
   const threePoolRes = await runTrialForPool({
@@ -325,9 +334,11 @@ test("0xa6417ed6 resolves lending vs 3Pool MetaPool vs FraxBP MetaPool via BotVM
   const frax = "0x853d955acef822db058eb8505911ed77f175b99e";
   const fraxBp = "0xdcef968d416a41cdac0ed8702fac8128a64241a2";
 
+  const crvFrax = "0x3175df0976dfa876431c2e9ee6bc45b65d3473cc";
   const underlyingCoin0Data = CURVE_UNDERLYING_ABI.encodeFunctionData("underlying_coins", [0]).toLowerCase();
   const underlyingCoin1Data = CURVE_UNDERLYING_ABI.encodeFunctionData("underlying_coins", [1]).toLowerCase();
   const coin0Data = CURVE_UNDERLYING_ABI.encodeFunctionData("coins", [0]).toLowerCase();
+  const coin1Data = CURVE_UNDERLYING_ABI.encodeFunctionData("coins", [1]).toLowerCase();
   const basePoolData = CURVE_UNDERLYING_ABI.encodeFunctionData("base_pool", []).toLowerCase();
   const ngBasePoolData = CURVE_UNDERLYING_ABI.encodeFunctionData("BASE_POOL", []).toLowerCase();
 
@@ -335,12 +346,14 @@ test("0xa6417ed6 resolves lending vs 3Pool MetaPool vs FraxBP MetaPool via BotVM
     [`${eusdPool}:${underlyingCoin0Data}`]: recordedRevert(),
     [`${eusdPool}:${underlyingCoin1Data}`]: recordedRevert(),
     [`${eusdPool}:${coin0Data}`]: recordedOkAddress(eusd),
-    [`${eusdPool}:${basePoolData}`]: recordedOkAddress(fraxBp),
+    [`${eusdPool}:${coin1Data}`]: recordedOkAddress(crvFrax),
+    [`${eusdPool}:${basePoolData}`]: recordedRevert(),
     [`${eusdPool}:${ngBasePoolData}`]: recordedRevert(),
     [`${fraxPool}:${underlyingCoin0Data}`]: recordedRevert(),
     [`${fraxPool}:${underlyingCoin1Data}`]: recordedRevert(),
     [`${fraxPool}:${coin0Data}`]: recordedOkAddress(address(0xd001)),
-    [`${fraxPool}:${basePoolData}`]: recordedOkAddress(fraxBp),
+    [`${fraxPool}:${coin1Data}`]: recordedOkAddress(crvFrax),
+    [`${fraxPool}:${basePoolData}`]: recordedRevert(),
     [`${fraxPool}:${ngBasePoolData}`]: recordedRevert(),
   };
 
@@ -451,7 +464,7 @@ test("0xa6417ed6 resolves lending vs 3Pool MetaPool vs FraxBP MetaPool via BotVM
 function buildThreeProgramV2Def() {
   const dirUrl = new URL("../venues/selector-native/selector-022c0d9f-family/", import.meta.url);
   const v2Exec = JSON.parse(readFileSync(new URL("execution.source.json", dirUrl), "utf8"));
-  const [baseProg] = readSelectorProgramSourcesSync(dirUrl);
+  const baseProg = readSelectorProgramSourcesSync(dirUrl).find(p => p.id === "v2-swap")!;
   const hash = "a".repeat(64);
   const progRevert = { ...baseProg, id: "v2-revert", refreshPolicy: "on-touch", sourceRefreshPolicy: "on-touch" };
   const prog9970 = { ...baseProg, id: "v2-30bps", refreshPolicy: "each-block", sourceRefreshPolicy: "on-touch" };
@@ -571,7 +584,7 @@ test("equal max amountOut across multiple legs logs [searcher/selector-program-a
 test("editing one .program.json self-heals only edges bound to changed programKey", async () => {
   const dirUrl = new URL("../venues/selector-native/selector-022c0d9f-family/", import.meta.url);
   const v2Exec = JSON.parse(readFileSync(new URL("execution.source.json", dirUrl), "utf8"));
-  const [baseProg] = readSelectorProgramSourcesSync(dirUrl);
+  const baseProg = readSelectorProgramSourcesSync(dirUrl).find(p => p.id === "v2-swap")!;
   const hash = "a".repeat(64);
   const progA1 = { ...baseProg, id: "v2-a", refreshPolicy: "on-touch", sourceRefreshPolicy: "on-touch" };
   const progB = { ...baseProg, id: "v2-b", refreshPolicy: "each-block", sourceRefreshPolicy: "on-touch" };
@@ -1000,7 +1013,7 @@ test("0x44ee1986 and 0xa6417ed6 Curve MetaRegistry 3coin & 4coin bind disjointly
   for (const selector of ["0x44ee1986", "0xa6417ed6"] as const) {
     const { definition } = await loadCompiledSelectorFamily(selector);
     const execs = selectExecutionPrograms(definition);
-    assert.equal(execs.length, 7);
+    assert.equal(execs.length, 8);
     const key3Coin = execs.find(e => Object.hasOwn(e.program.runtimeMath?.entries ?? {}, "mr3CoinIndices"))!.programKey;
     const key4Coin = execs.find(e => Object.hasOwn(e.program.runtimeMath?.entries ?? {}, "mr4CoinIndices"))!.programKey;
     const key3Pool = execs.find(e => Object.hasOwn(e.program.runtimeMath?.entries ?? {}, "threePoolMetaIndices"))!.programKey;

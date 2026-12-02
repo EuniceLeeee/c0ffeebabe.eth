@@ -66,7 +66,7 @@ test('funding queries the fixed snapshot and seals only with same-snapshot edges
  const x=join(d,'in');mkdirSync(x);const pool='0x'+'12'.repeat(20),tx='0x'+'ee'.repeat(32);
  const rows=[{selector:'0x128acb08',poolAddress:pool,callTarget:pool,poolId:null,tokenIn:'0x'+'21'.repeat(20),tokenOut:'0x'+'34'.repeat(20),observations:'1',observedTargetSelector:true,verified:false,
     evidenceTypes:['subtree-net-flow'],paramConsensus:'nonuniform',executionParams:null,example:{txHash:tx,selectorTarget:pool,callPath:'1',evidence:'subtree-net-flow'}}];
- const mb=join(x,'manifest.json'),msha=put(mb,{window:w,sourceSnapshotAt:snapshotAt,total:1,observations:1,liveSelectorsOnly:true,sqlSha256:sha(await renderIndependentTraceEdges(w,{liveSelectorsOnly:true,fixedSource:{snapshotAt}})),edgesSha256:put(join(x,'edges.json'),rows)});
+ const mb=join(x,'manifest.json'),msha=put(mb,{familyDiscoveryVersion:2,window:w,sourceSnapshotAt:snapshotAt,total:1,observations:1,liveSelectorsOnly:true,sqlSha256:sha(await renderIndependentTraceEdges(w,{liveSelectorsOnly:true,fixedSource:{snapshotAt}})),edgesSha256:put(join(x,'edges.json'),rows)});
  const source=['--from-manifest',mb,'--manifest-sha256',msha,'--no-prior'];const full=join(d,'priced-input');
  const result=JSON.parse(ok(...source,'--funding',fund.funding,'--funding-sha256',fund.fundingSha256,'--out',full));
  assert.equal(result.accepted,1);const loaded=await loadLiveSqlTables(join(full,'sql-live-input.json'),result.inputSha256);assert.equal(loaded.edges.length,1);assert.equal(loaded.fundingAssets.length,1);

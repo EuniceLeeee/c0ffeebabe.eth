@@ -8,8 +8,9 @@ import {bindSelectorNativeMath} from '../venues/selector-native-math.js';
 import {normalizeSelectorFamilyDefinition} from '../venues/selector-family-definition.js';
 const root=fileURLToPath(new URL('../venues/selector-native/',import.meta.url));
 const legacyBalancer=normalizeSelectorFamilyDefinition(JSON.parse(readFileSync(new URL('./fixtures/legacy-call-bound/selector-8201aa3f.json',import.meta.url),'utf8')));
+const legacyEkubo=normalizeSelectorFamilyDefinition(JSON.parse(readFileSync(new URL('./fixtures/legacy-call-bound/selector-f196187f.json',import.meta.url),'utf8')));
 const definitions=readdirSync(root,{withFileTypes:true}).filter(d=>d.isDirectory()).map(d=>normalizeSelectorFamilyDefinition(JSON.parse(readFileSync(resolve(root,d.name,d.name.replace(/-family$/,'')+'.json'),'utf8'))));
-const programs=[...definitions,legacyBalancer].flatMap(doc=>doc.domain==='funding'?[]:doc.programs);
+const programs=[...definitions,legacyBalancer,legacyEkubo].flatMap(doc=>doc.domain==='funding'?[]:doc.programs);
 const models=new Map<string,any>();
 for(const p of programs)for(const m of p.math?.models??[]){
  const previous=models.get(m.id);if(previous)assert.deepEqual(m,previous,'inline model identity must preserve semantics');models.set(m.id,m);

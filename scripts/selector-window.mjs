@@ -29,7 +29,41 @@ export function saveQueryStage(dir,name,value,resuming){
  writeFileSync(dest,bytes,{mode:0o600,flag:'wx'});
 }
 // Funding has no swap-edge inputs. Same query shapes and billing ceilings as the previous producer.
-export async function runIndependentWindowFunding(dir,window,resuming=false,providedApi,{asOf,maxBytes=String(3*gib)}={}){
+export async function runIndependentWindowFunding(dir,window,resuming=false,providedApi,{asOf,maxBytes=String(3*gib),storeUri}={}){
+ if(!providedApi){
+   const {DEFAULT_PARQUET_STORE_URI,verifyParquetStoreCoverage,runParquetFundingSources,withColabA100AutoSession}=await import('../listener/src/searcher/parquet-trace-engine.ts');
+   const effectiveStoreUri=storeUri??DEFAULT_PARQUET_STORE_URI;
+   const scope={kind:'selector-window-funding/v2',storeUri:effectiveStoreUri,dirName:basename(dir),maxBytes};
+   const save=(f,x)=>saveQueryStage(dir,f,x,resuming);
+   if(resuming)assert(existsSync(join(dir,'funding-scope.json')),'resume original independent funding directory only');
+   save('funding-scope.json',scope);
+   save('window.json',window);
+   const oldPin=resuming&&existsSync(join(dir,'source-pin.json'))?JSON.parse(readFileSync(join(dir,'source-pin.json'),'utf8')):undefined;
+   const scoped=await withColabA100AutoSession(async()=>{
+     const pinned=await verifyParquetStoreCoverage({storeUri:effectiveStoreUri,targetWindow:window});
+     if(oldPin){assert.deepEqual(pinned.coverage,oldPin.coverage);}
+     const pin=oldPin??pinned;save('source-pin.json',pin);
+     assertTraceFundingCoverage(window,pin.coverage,window.toBlock-window.fromBlock+1);
+     const sql=await renderSqlFundingSources(effectiveStoreUri,join(root,'listener'),{
+       traceRead:`SELECT tx_hash, block_hash, block_number, transaction_index, receipt_status, from_address, to_address, input, value, trace_rows_present, traces, logs FROM eth_mainnet_raw WHERE block_number BETWEEN ${window.fromBlock} AND ${window.toBlock}`,
+     });
+     const sqlSha256=sha(sql);
+     save('funding.sql',sql);
+     const fundRes=await runParquetFundingSources({storeUri:effectiveStoreUri,fundingSql:sql,winFrom:window.fromBlock,winTo:window.toBlock});
+     return {pin,sqlSha256,fundRes};
+   });
+   const {pin,sqlSha256,fundRes}=scoped.result;
+   const colabSession=scoped.colabSession??fundRes.colabSession;
+   const jobId='parquet_sel512_funding_'+sha(basename(dir)+sqlSha256).slice(0,24);
+   const jobMeta={jobId,sqlSha256,storeUri:effectiveStoreUri,estimate:0,bytesBilled:'0',cacheHit:false,elapsedMs:fundRes.elapsedMs,shardCount:fundRes.shardCount,...(colabSession?{colabSession}:{})};
+   save('funding-job.json',jobMeta);
+   const {rows:fundingRows,failures}=splitSqlFundingRows(fundRes.rows,window);
+   const funding={format:'sql-live-funding/v1',chainId:1,window,rows:fundingRows,failures,
+     sourceSnapshotAt:asOf??pin.snapshotAt,coverageJob:pin.jobId,sourceStore:effectiveStoreUri,
+     sourceCoverage:pin.coverage,queryJob:jobId,querySha256:sqlSha256};
+   save('funding.json',funding);
+   return {funding:join(dir,'funding.json'),fundingSha256:sha(readFileSync(join(dir,'funding.json'))),rows:fundingRows.length,sourceSnapshotAt:asOf??pin.snapshotAt};
+ }
  const projectId=process.env.SELECTOR_BQ_PROJECT??'eth-token-480803';assert(/^[a-z][a-z0-9-]+$/.test(projectId));
  const ref={projectId},location='US',jobs={};
  assert(/^\d+$/.test(maxBytes)&&BigInt(maxBytes)>0n&&BigInt(maxBytes)<=BigInt(Number.MAX_SAFE_INTEGER));
@@ -112,7 +146,7 @@ function readPinned(file,expect,label){
  const b=readFileSync(resolve(file));assert.equal(sha(b),expect,label+' digest mismatch');return JSON.parse(b);
 }
 async function main(){
- const keys=['preset','out','window','resume','from-manifest','manifest-sha256','previous','previous-sha256','funding','funding-sha256','snapshot-at','max-bytes'];
+ const keys=['preset','out','window','resume','from-manifest','manifest-sha256','previous','previous-sha256','funding','funding-sha256','snapshot-at','max-bytes','parquet-store'];
  const flags=['help','sql-only','live-selectors-only','swaps-only','funding-only','no-prior'];
  const {values:v}=parseArgs({options:Object.fromEntries([...keys.map(k=>[k,{type:'string'}]),...flags.map(k=>[k,{type:'boolean'}])])});
  if(v.help){console.log(help);return;}
@@ -140,7 +174,7 @@ async function main(){
    const dir=fundingResume??out;
    if(resuming){assert(!existsSync(join(dir,'funding.json')),'funding job already completed');sameWindow(window,JSON.parse(readFileSync(join(dir,'window.json'),'utf8')));}
    else mkdirSync(dir,{mode:0o700});
-   console.log(JSON.stringify(await runIndependentWindowFunding(dir,window,resuming,undefined,{asOf:v['snapshot-at'],maxBytes:v['max-bytes']})));return;
+   console.log(JSON.stringify(await runIndependentWindowFunding(dir,window,resuming,undefined,{asOf:v['snapshot-at'],maxBytes:v['max-bytes'],storeUri:v['parquet-store']})));return;
  }
  let asOf=v['snapshot-at'];
  if(prepare){
@@ -166,13 +200,14 @@ async function main(){
  }
  let upstream=offline?resolve(v['from-manifest']):undefined,upstreamSha256=v['manifest-sha256'],dest=out;
  if(!offline){
-   // Preserve the upstream producer job receipt and SQL. No second discovery implementation.
+   // Preserve the upstream producer job receipt and SQL via central GCS Parquet -> Colab A100 pipeline.
    mkdirSync(out,{mode:0o700});const discovery=prepare?join(out,'discovery'):out;
    if(prepare){mkdirSync(discovery,{mode:0o700});dest=join(out,'live-input');}
    saveQueryStage(discovery,'window.json',window,false);const argv=[join(root,'scripts','independent-trace-edges.mjs'),'--window',join(discovery,'window.json'),'--out',discovery];
    if(prepare||v['live-selectors-only'])argv.push('--live-selectors-only');
    if(asOf!==undefined)argv.push('--snapshot-at',asOf);
    if(v['max-bytes']!==undefined)argv.push('--max-bytes',v['max-bytes']);
+   if(v['parquet-store']!==undefined)argv.push('--parquet-store',v['parquet-store']);
    const child=spawnSync(process.execPath,['--import',join(root,'listener','node_modules','tsx','dist','loader.mjs'),...argv],{cwd:root,stdio:'inherit'});
    if(child.error)throw child.error;assert.equal(child.status,0,'independent discovery failed; no live input sealed');
    if(!prepare)return;

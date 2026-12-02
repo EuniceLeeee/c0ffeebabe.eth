@@ -4,51 +4,31 @@
   "signature": "function add_liquidity(uint256[2], uint256, bool, address)",
   "domain": "protocol",
   "activation": {
-    "enabled": false,
+    "enabled": true,
     "envKey": "SEARCHER_FAMILY_SELECTOR_7328333B_ENABLED"
+  },
+  "directState": {
+    "pool": "edge.poolAddress",
+    "assets": [
+      "edge.tokenIn",
+      "edge.tokenOut"
+    ],
+    "watch": "pool-touch",
+    "on": [
+      "call-target",
+      "log-emitter",
+      "asset-transfer-endpoint"
+    ],
+    "unclassifiedWatch": "each-block",
+    "discoveryRuleHash": "735d0f077d323b5c5ae0d2ad67f04980910aa82d8ee7f3dc8bf2806a84df87a4"
   },
   "programs": [
     {
-      "parameters": [
-        {
-          "path": [
-            0,
-            0
-          ],
-          "role": "amountIn"
-        },
-        {
-          "path": [
-            1
-          ],
-          "role": "minimumOut"
-        },
-        {
-          "path": [
-            3
-          ],
-          "role": "recipient"
-        }
-      ],
+      "type": "independentIdentity",
       "values": {
         "abi": {
-          "lp": [
-            "function lp_token() view returns(address)"
-          ],
-          "token": [
-            "function token() view returns(address)"
-          ],
-          "coinU": [
-            "function coins(uint256) view returns(address)"
-          ],
-          "coinI": [
-            "function coins(int128) view returns(address)"
-          ],
-          "basePool": [
-            "function base_pool() view returns(address)"
-          ],
-          "metaPool": [
-            "function pool() view returns(address)"
+          "endpointRead0": [
+            "function coins(uint256) view returns (address)"
           ]
         }
       },
@@ -57,7 +37,7 @@
           "version": 1,
           "steps": [
             {
-              "id": "parameters",
+              "id": "identity",
               "requirements": {
                 "transports": [
                   "eth-call"
@@ -65,1685 +45,126 @@
               },
               "requests": [
                 {
-                  "id": "lp",
+                  "id": "identity:ep0",
                   "kind": "eth-call",
                   "to": "$target",
                   "data": {
                     "op": "encode",
                     "args": [
-                      "lp",
-                      "lp_token",
-                      []
-                    ]
-                  },
-                  "completion": "return-or-revert-data",
-                  "required": false
-                },
-                {
-                  "id": "token",
-                  "kind": "eth-call",
-                  "to": "$target",
-                  "data": {
-                    "op": "encode",
-                    "args": [
-                      "token",
-                      "token",
-                      []
-                    ]
-                  },
-                  "completion": "return-or-revert-data",
-                  "required": false
-                },
-                {
-                  "id": "coinU",
-                  "kind": "eth-call",
-                  "to": "$target",
-                  "data": {
-                    "op": "encode",
-                    "args": [
-                      "coinU",
-                      "coins",
+                      "endpointRead0",
+                      "coins(uint256)",
                       [
-                        {
-                          "op": "uint",
-                          "args": [
-                            "0"
-                          ]
-                        }
-                      ]
-                    ]
-                  },
-                  "completion": "return-or-revert-data",
-                  "required": false
-                },
-                {
-                  "id": "coinI",
-                  "kind": "eth-call",
-                  "to": "$target",
-                  "data": {
-                    "op": "encode",
-                    "args": [
-                      "coinI",
-                      "coins",
-                      [
-                        {
-                          "op": "uint",
-                          "args": [
-                            "0"
-                          ]
-                        }
-                      ]
-                    ]
-                  },
-                  "completion": "return-or-revert-data",
-                  "required": false
-                },
-                {
-                  "id": "basePool",
-                  "kind": "eth-call",
-                  "to": "$target",
-                  "data": {
-                    "op": "encode",
-                    "args": [
-                      "basePool",
-                      "base_pool",
-                      []
-                    ]
-                  },
-                  "completion": "return-or-revert-data",
-                  "required": false
-                },
-                {
-                  "id": "metaPool",
-                  "kind": "eth-call",
-                  "to": "$target",
-                  "data": {
-                    "op": "encode",
-                    "args": [
-                      "metaPool",
-                      "pool",
-                      []
-                    ]
-                  },
-                  "completion": "return-or-revert-data",
-                  "required": false
-                }
-              ],
-              "result": {
-                "coin": {
-                  "op": "coalesce",
-                  "args": [
-                    {
-                      "op": "if",
-                      "args": [
-                        {
-                          "op": "and",
-                          "args": [
-                            {
-                              "op": "defined",
-                              "args": [
-                                {
-                                  "op": "if",
-                                  "args": [
-                                    {
-                                      "op": "eq",
-                                      "args": [
-                                        {
-                                          "op": "shape",
-                                          "args": [
-                                            "coinU"
-                                          ]
-                                        },
-                                        "returned"
-                                      ]
-                                    },
-                                    {
-                                      "op": "decodeCanonical",
-                                      "args": [
-                                        "coinU",
-                                        "coins",
-                                        {
-                                          "op": "get",
-                                          "args": [
-                                            {
-                                              "op": "returned",
-                                              "args": [
-                                                "coinU"
-                                              ]
-                                            },
-                                            "data"
-                                          ]
-                                        },
-                                        0
-                                      ]
-                                    },
-                                    null
-                                  ]
-                                }
-                              ]
-                            },
-                            {
-                              "op": "ne",
-                              "args": [
-                                {
-                                  "op": "lower",
-                                  "args": [
-                                    {
-                                      "op": "if",
-                                      "args": [
-                                        {
-                                          "op": "eq",
-                                          "args": [
-                                            {
-                                              "op": "shape",
-                                              "args": [
-                                                "coinU"
-                                              ]
-                                            },
-                                            "returned"
-                                          ]
-                                        },
-                                        {
-                                          "op": "decodeCanonical",
-                                          "args": [
-                                            "coinU",
-                                            "coins",
-                                            {
-                                              "op": "get",
-                                              "args": [
-                                                {
-                                                  "op": "returned",
-                                                  "args": [
-                                                    "coinU"
-                                                  ]
-                                                },
-                                                "data"
-                                              ]
-                                            },
-                                            0
-                                          ]
-                                        },
-                                        null
-                                      ]
-                                    }
-                                  ]
-                                },
-                                "0x0000000000000000000000000000000000000000"
-                              ]
-                            }
-                          ]
-                        },
-                        {
-                          "op": "lower",
-                          "args": [
-                            {
-                              "op": "address",
-                              "args": [
-                                {
-                                  "op": "if",
-                                  "args": [
-                                    {
-                                      "op": "eq",
-                                      "args": [
-                                        {
-                                          "op": "shape",
-                                          "args": [
-                                            "coinU"
-                                          ]
-                                        },
-                                        "returned"
-                                      ]
-                                    },
-                                    {
-                                      "op": "decodeCanonical",
-                                      "args": [
-                                        "coinU",
-                                        "coins",
-                                        {
-                                          "op": "get",
-                                          "args": [
-                                            {
-                                              "op": "returned",
-                                              "args": [
-                                                "coinU"
-                                              ]
-                                            },
-                                            "data"
-                                          ]
-                                        },
-                                        0
-                                      ]
-                                    },
-                                    null
-                                  ]
-                                }
-                              ]
-                            }
-                          ]
-                        },
-                        null
-                      ]
-                    },
-                    {
-                      "op": "coalesce",
-                      "args": [
-                        {
-                          "op": "if",
-                          "args": [
-                            {
-                              "op": "and",
-                              "args": [
-                                {
-                                  "op": "defined",
-                                  "args": [
-                                    {
-                                      "op": "if",
-                                      "args": [
-                                        {
-                                          "op": "eq",
-                                          "args": [
-                                            {
-                                              "op": "shape",
-                                              "args": [
-                                                "coinI"
-                                              ]
-                                            },
-                                            "returned"
-                                          ]
-                                        },
-                                        {
-                                          "op": "decodeCanonical",
-                                          "args": [
-                                            "coinI",
-                                            "coins",
-                                            {
-                                              "op": "get",
-                                              "args": [
-                                                {
-                                                  "op": "returned",
-                                                  "args": [
-                                                    "coinI"
-                                                  ]
-                                                },
-                                                "data"
-                                              ]
-                                            },
-                                            0
-                                          ]
-                                        },
-                                        null
-                                      ]
-                                    }
-                                  ]
-                                },
-                                {
-                                  "op": "ne",
-                                  "args": [
-                                    {
-                                      "op": "lower",
-                                      "args": [
-                                        {
-                                          "op": "if",
-                                          "args": [
-                                            {
-                                              "op": "eq",
-                                              "args": [
-                                                {
-                                                  "op": "shape",
-                                                  "args": [
-                                                    "coinI"
-                                                  ]
-                                                },
-                                                "returned"
-                                              ]
-                                            },
-                                            {
-                                              "op": "decodeCanonical",
-                                              "args": [
-                                                "coinI",
-                                                "coins",
-                                                {
-                                                  "op": "get",
-                                                  "args": [
-                                                    {
-                                                      "op": "returned",
-                                                      "args": [
-                                                        "coinI"
-                                                      ]
-                                                    },
-                                                    "data"
-                                                  ]
-                                                },
-                                                0
-                                              ]
-                                            },
-                                            null
-                                          ]
-                                        }
-                                      ]
-                                    },
-                                    "0x0000000000000000000000000000000000000000"
-                                  ]
-                                }
-                              ]
-                            },
-                            {
-                              "op": "lower",
-                              "args": [
-                                {
-                                  "op": "address",
-                                  "args": [
-                                    {
-                                      "op": "if",
-                                      "args": [
-                                        {
-                                          "op": "eq",
-                                          "args": [
-                                            {
-                                              "op": "shape",
-                                              "args": [
-                                                "coinI"
-                                              ]
-                                            },
-                                            "returned"
-                                          ]
-                                        },
-                                        {
-                                          "op": "decodeCanonical",
-                                          "args": [
-                                            "coinI",
-                                            "coins",
-                                            {
-                                              "op": "get",
-                                              "args": [
-                                                {
-                                                  "op": "returned",
-                                                  "args": [
-                                                    "coinI"
-                                                  ]
-                                                },
-                                                "data"
-                                              ]
-                                            },
-                                            0
-                                          ]
-                                        },
-                                        null
-                                      ]
-                                    }
-                                  ]
-                                }
-                              ]
-                            },
-                            null
-                          ]
-                        },
-                        {
-                          "op": "coalesce",
-                          "args": [
-                            "$scope.tokenIn",
-                            null
-                          ]
-                        }
-                      ]
-                    }
-                  ]
-                },
-                "lp": {
-                  "op": "coalesce",
-                  "args": [
-                    {
-                      "op": "if",
-                      "args": [
-                        {
-                          "op": "and",
-                          "args": [
-                            {
-                              "op": "defined",
-                              "args": [
-                                {
-                                  "op": "if",
-                                  "args": [
-                                    {
-                                      "op": "eq",
-                                      "args": [
-                                        {
-                                          "op": "shape",
-                                          "args": [
-                                            "lp"
-                                          ]
-                                        },
-                                        "returned"
-                                      ]
-                                    },
-                                    {
-                                      "op": "decodeCanonical",
-                                      "args": [
-                                        "lp",
-                                        "lp_token",
-                                        {
-                                          "op": "get",
-                                          "args": [
-                                            {
-                                              "op": "returned",
-                                              "args": [
-                                                "lp"
-                                              ]
-                                            },
-                                            "data"
-                                          ]
-                                        },
-                                        0
-                                      ]
-                                    },
-                                    null
-                                  ]
-                                }
-                              ]
-                            },
-                            {
-                              "op": "ne",
-                              "args": [
-                                {
-                                  "op": "lower",
-                                  "args": [
-                                    {
-                                      "op": "if",
-                                      "args": [
-                                        {
-                                          "op": "eq",
-                                          "args": [
-                                            {
-                                              "op": "shape",
-                                              "args": [
-                                                "lp"
-                                              ]
-                                            },
-                                            "returned"
-                                          ]
-                                        },
-                                        {
-                                          "op": "decodeCanonical",
-                                          "args": [
-                                            "lp",
-                                            "lp_token",
-                                            {
-                                              "op": "get",
-                                              "args": [
-                                                {
-                                                  "op": "returned",
-                                                  "args": [
-                                                    "lp"
-                                                  ]
-                                                },
-                                                "data"
-                                              ]
-                                            },
-                                            0
-                                          ]
-                                        },
-                                        null
-                                      ]
-                                    }
-                                  ]
-                                },
-                                "0x0000000000000000000000000000000000000000"
-                              ]
-                            }
-                          ]
-                        },
-                        {
-                          "op": "lower",
-                          "args": [
-                            {
-                              "op": "address",
-                              "args": [
-                                {
-                                  "op": "if",
-                                  "args": [
-                                    {
-                                      "op": "eq",
-                                      "args": [
-                                        {
-                                          "op": "shape",
-                                          "args": [
-                                            "lp"
-                                          ]
-                                        },
-                                        "returned"
-                                      ]
-                                    },
-                                    {
-                                      "op": "decodeCanonical",
-                                      "args": [
-                                        "lp",
-                                        "lp_token",
-                                        {
-                                          "op": "get",
-                                          "args": [
-                                            {
-                                              "op": "returned",
-                                              "args": [
-                                                "lp"
-                                              ]
-                                            },
-                                            "data"
-                                          ]
-                                        },
-                                        0
-                                      ]
-                                    },
-                                    null
-                                  ]
-                                }
-                              ]
-                            }
-                          ]
-                        },
-                        null
-                      ]
-                    },
-                    {
-                      "op": "coalesce",
-                      "args": [
-                        {
-                          "op": "if",
-                          "args": [
-                            {
-                              "op": "and",
-                              "args": [
-                                {
-                                  "op": "defined",
-                                  "args": [
-                                    {
-                                      "op": "if",
-                                      "args": [
-                                        {
-                                          "op": "eq",
-                                          "args": [
-                                            {
-                                              "op": "shape",
-                                              "args": [
-                                                "token"
-                                              ]
-                                            },
-                                            "returned"
-                                          ]
-                                        },
-                                        {
-                                          "op": "decodeCanonical",
-                                          "args": [
-                                            "token",
-                                            "token",
-                                            {
-                                              "op": "get",
-                                              "args": [
-                                                {
-                                                  "op": "returned",
-                                                  "args": [
-                                                    "token"
-                                                  ]
-                                                },
-                                                "data"
-                                              ]
-                                            },
-                                            0
-                                          ]
-                                        },
-                                        null
-                                      ]
-                                    }
-                                  ]
-                                },
-                                {
-                                  "op": "ne",
-                                  "args": [
-                                    {
-                                      "op": "lower",
-                                      "args": [
-                                        {
-                                          "op": "if",
-                                          "args": [
-                                            {
-                                              "op": "eq",
-                                              "args": [
-                                                {
-                                                  "op": "shape",
-                                                  "args": [
-                                                    "token"
-                                                  ]
-                                                },
-                                                "returned"
-                                              ]
-                                            },
-                                            {
-                                              "op": "decodeCanonical",
-                                              "args": [
-                                                "token",
-                                                "token",
-                                                {
-                                                  "op": "get",
-                                                  "args": [
-                                                    {
-                                                      "op": "returned",
-                                                      "args": [
-                                                        "token"
-                                                      ]
-                                                    },
-                                                    "data"
-                                                  ]
-                                                },
-                                                0
-                                              ]
-                                            },
-                                            null
-                                          ]
-                                        }
-                                      ]
-                                    },
-                                    "0x0000000000000000000000000000000000000000"
-                                  ]
-                                }
-                              ]
-                            },
-                            {
-                              "op": "lower",
-                              "args": [
-                                {
-                                  "op": "address",
-                                  "args": [
-                                    {
-                                      "op": "if",
-                                      "args": [
-                                        {
-                                          "op": "eq",
-                                          "args": [
-                                            {
-                                              "op": "shape",
-                                              "args": [
-                                                "token"
-                                              ]
-                                            },
-                                            "returned"
-                                          ]
-                                        },
-                                        {
-                                          "op": "decodeCanonical",
-                                          "args": [
-                                            "token",
-                                            "token",
-                                            {
-                                              "op": "get",
-                                              "args": [
-                                                {
-                                                  "op": "returned",
-                                                  "args": [
-                                                    "token"
-                                                  ]
-                                                },
-                                                "data"
-                                              ]
-                                            },
-                                            0
-                                          ]
-                                        },
-                                        null
-                                      ]
-                                    }
-                                  ]
-                                }
-                              ]
-                            },
-                            null
-                          ]
-                        },
-                        {
-                          "op": "coalesce",
-                          "args": [
-                            "$scope.tokenOut",
-                            {
-                              "op": "coalesce",
-                              "args": [
-                                "$target",
-                                null
-                              ]
-                            }
-                          ]
-                        }
-                      ]
-                    }
-                  ]
-                },
-                "basePool": {
-                  "op": "if",
-                  "args": [
-                    {
-                      "op": "and",
-                      "args": [
-                        {
-                          "op": "defined",
-                          "args": [
-                            {
-                              "op": "if",
-                              "args": [
-                                {
-                                  "op": "eq",
-                                  "args": [
-                                    {
-                                      "op": "shape",
-                                      "args": [
-                                        "basePool"
-                                      ]
-                                    },
-                                    "returned"
-                                  ]
-                                },
-                                {
-                                  "op": "decodeCanonical",
-                                  "args": [
-                                    "basePool",
-                                    "base_pool",
-                                    {
-                                      "op": "get",
-                                      "args": [
-                                        {
-                                          "op": "returned",
-                                          "args": [
-                                            "basePool"
-                                          ]
-                                        },
-                                        "data"
-                                      ]
-                                    },
-                                    0
-                                  ]
-                                },
-                                null
-                              ]
-                            }
-                          ]
-                        },
-                        {
-                          "op": "ne",
-                          "args": [
-                            {
-                              "op": "lower",
-                              "args": [
-                                {
-                                  "op": "if",
-                                  "args": [
-                                    {
-                                      "op": "eq",
-                                      "args": [
-                                        {
-                                          "op": "shape",
-                                          "args": [
-                                            "basePool"
-                                          ]
-                                        },
-                                        "returned"
-                                      ]
-                                    },
-                                    {
-                                      "op": "decodeCanonical",
-                                      "args": [
-                                        "basePool",
-                                        "base_pool",
-                                        {
-                                          "op": "get",
-                                          "args": [
-                                            {
-                                              "op": "returned",
-                                              "args": [
-                                                "basePool"
-                                              ]
-                                            },
-                                            "data"
-                                          ]
-                                        },
-                                        0
-                                      ]
-                                    },
-                                    null
-                                  ]
-                                }
-                              ]
-                            },
-                            "0x0000000000000000000000000000000000000000"
-                          ]
-                        }
-                      ]
-                    },
-                    {
-                      "op": "lower",
-                      "args": [
-                        {
-                          "op": "address",
-                          "args": [
-                            {
-                              "op": "if",
-                              "args": [
-                                {
-                                  "op": "eq",
-                                  "args": [
-                                    {
-                                      "op": "shape",
-                                      "args": [
-                                        "basePool"
-                                      ]
-                                    },
-                                    "returned"
-                                  ]
-                                },
-                                {
-                                  "op": "decodeCanonical",
-                                  "args": [
-                                    "basePool",
-                                    "base_pool",
-                                    {
-                                      "op": "get",
-                                      "args": [
-                                        {
-                                          "op": "returned",
-                                          "args": [
-                                            "basePool"
-                                          ]
-                                        },
-                                        "data"
-                                      ]
-                                    },
-                                    0
-                                  ]
-                                },
-                                null
-                              ]
-                            }
-                          ]
-                        }
-                      ]
-                    },
-                    null
-                  ]
-                },
-                "metaPool": {
-                  "op": "if",
-                  "args": [
-                    {
-                      "op": "and",
-                      "args": [
-                        {
-                          "op": "defined",
-                          "args": [
-                            {
-                              "op": "if",
-                              "args": [
-                                {
-                                  "op": "eq",
-                                  "args": [
-                                    {
-                                      "op": "shape",
-                                      "args": [
-                                        "metaPool"
-                                      ]
-                                    },
-                                    "returned"
-                                  ]
-                                },
-                                {
-                                  "op": "decodeCanonical",
-                                  "args": [
-                                    "metaPool",
-                                    "pool",
-                                    {
-                                      "op": "get",
-                                      "args": [
-                                        {
-                                          "op": "returned",
-                                          "args": [
-                                            "metaPool"
-                                          ]
-                                        },
-                                        "data"
-                                      ]
-                                    },
-                                    0
-                                  ]
-                                },
-                                null
-                              ]
-                            }
-                          ]
-                        },
-                        {
-                          "op": "ne",
-                          "args": [
-                            {
-                              "op": "lower",
-                              "args": [
-                                {
-                                  "op": "if",
-                                  "args": [
-                                    {
-                                      "op": "eq",
-                                      "args": [
-                                        {
-                                          "op": "shape",
-                                          "args": [
-                                            "metaPool"
-                                          ]
-                                        },
-                                        "returned"
-                                      ]
-                                    },
-                                    {
-                                      "op": "decodeCanonical",
-                                      "args": [
-                                        "metaPool",
-                                        "pool",
-                                        {
-                                          "op": "get",
-                                          "args": [
-                                            {
-                                              "op": "returned",
-                                              "args": [
-                                                "metaPool"
-                                              ]
-                                            },
-                                            "data"
-                                          ]
-                                        },
-                                        0
-                                      ]
-                                    },
-                                    null
-                                  ]
-                                }
-                              ]
-                            },
-                            "0x0000000000000000000000000000000000000000"
-                          ]
-                        }
-                      ]
-                    },
-                    {
-                      "op": "lower",
-                      "args": [
-                        {
-                          "op": "address",
-                          "args": [
-                            {
-                              "op": "if",
-                              "args": [
-                                {
-                                  "op": "eq",
-                                  "args": [
-                                    {
-                                      "op": "shape",
-                                      "args": [
-                                        "metaPool"
-                                      ]
-                                    },
-                                    "returned"
-                                  ]
-                                },
-                                {
-                                  "op": "decodeCanonical",
-                                  "args": [
-                                    "metaPool",
-                                    "pool",
-                                    {
-                                      "op": "get",
-                                      "args": [
-                                        {
-                                          "op": "returned",
-                                          "args": [
-                                            "metaPool"
-                                          ]
-                                        },
-                                        "data"
-                                      ]
-                                    },
-                                    0
-                                  ]
-                                },
-                                null
-                              ]
-                            }
-                          ]
-                        }
-                      ]
-                    },
-                    null
-                  ]
-                },
-                "hasTokenGetter": {
-                  "op": "if",
-                  "args": [
-                    {
-                      "op": "and",
-                      "args": [
-                        {
-                          "op": "defined",
-                          "args": [
-                            {
-                              "op": "if",
-                              "args": [
-                                {
-                                  "op": "eq",
-                                  "args": [
-                                    {
-                                      "op": "shape",
-                                      "args": [
-                                        "token"
-                                      ]
-                                    },
-                                    "returned"
-                                  ]
-                                },
-                                {
-                                  "op": "decodeCanonical",
-                                  "args": [
-                                    "token",
-                                    "token",
-                                    {
-                                      "op": "get",
-                                      "args": [
-                                        {
-                                          "op": "returned",
-                                          "args": [
-                                            "token"
-                                          ]
-                                        },
-                                        "data"
-                                      ]
-                                    },
-                                    0
-                                  ]
-                                },
-                                null
-                              ]
-                            }
-                          ]
-                        },
-                        {
-                          "op": "ne",
-                          "args": [
-                            {
-                              "op": "lower",
-                              "args": [
-                                {
-                                  "op": "if",
-                                  "args": [
-                                    {
-                                      "op": "eq",
-                                      "args": [
-                                        {
-                                          "op": "shape",
-                                          "args": [
-                                            "token"
-                                          ]
-                                        },
-                                        "returned"
-                                      ]
-                                    },
-                                    {
-                                      "op": "decodeCanonical",
-                                      "args": [
-                                        "token",
-                                        "token",
-                                        {
-                                          "op": "get",
-                                          "args": [
-                                            {
-                                              "op": "returned",
-                                              "args": [
-                                                "token"
-                                              ]
-                                            },
-                                            "data"
-                                          ]
-                                        },
-                                        0
-                                      ]
-                                    },
-                                    null
-                                  ]
-                                }
-                              ]
-                            },
-                            "0x0000000000000000000000000000000000000000"
-                          ]
-                        }
-                      ]
-                    },
-                    {
-                      "op": "lower",
-                      "args": [
-                        {
-                          "op": "address",
-                          "args": [
-                            {
-                              "op": "if",
-                              "args": [
-                                {
-                                  "op": "eq",
-                                  "args": [
-                                    {
-                                      "op": "shape",
-                                      "args": [
-                                        "token"
-                                      ]
-                                    },
-                                    "returned"
-                                  ]
-                                },
-                                {
-                                  "op": "decodeCanonical",
-                                  "args": [
-                                    "token",
-                                    "token",
-                                    {
-                                      "op": "get",
-                                      "args": [
-                                        {
-                                          "op": "returned",
-                                          "args": [
-                                            "token"
-                                          ]
-                                        },
-                                        "data"
-                                      ]
-                                    },
-                                    0
-                                  ]
-                                },
-                                null
-                              ]
-                            }
-                          ]
-                        }
-                      ]
-                    },
-                    null
-                  ]
-                }
-              }
-            }
-          ],
-          "result": "$steps.parameters"
-        },
-        "descriptor": {
-          "coin": "$binding.coin",
-          "lp": "$binding.lp",
-          "basePool": "$binding.basePool",
-          "metaPool": "$binding.metaPool",
-          "hasTokenGetter": "$binding.hasTokenGetter",
-          "index": {
-            "op": "uint",
-            "args": [
-              "0"
-            ]
-          },
-          "tokenIn": {
-            "op": "if",
-            "args": [
-              {
-                "op": "sameAddress",
-                "args": [
-                  "$binding.coin",
-                  "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
-                ]
-              },
-              "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
-              "$binding.coin"
-            ]
-          },
-          "tokenOut": "$binding.lp"
-        },
-        "match": {
-          "op": "and",
-          "args": [
-            {
-              "op": "and",
-              "args": [
-                {
-                  "op": "eq",
-                  "args": [
-                    {
-                      "op": "length",
-                      "args": [
-                        {
-                          "op": "at",
-                          "args": [
-                            "$descriptor.args",
-                            0
-                          ]
-                        }
-                      ]
-                    },
-                    2
-                  ]
-                },
-                {
-                  "op": "every",
-                  "args": [
-                    {
-                      "op": "at",
-                      "args": [
-                        "$descriptor.args",
                         0
                       ]
-                    },
-                    "amount",
-                    {
-                      "op": "if",
+                    ]
+                  },
+                  "completion": "return-data"
+                }
+              ],
+              "decode": [
+                {
+                  "let": "r",
+                  "value": {
+                    "ep0": {
+                      "op": "lower",
                       "args": [
                         {
-                          "op": "eq",
+                          "op": "address",
                           "args": [
-                            "$index",
                             {
-                              "op": "number",
+                              "op": "decodeCanonical",
                               "args": [
-                                "$descriptor.index"
-                              ]
-                            }
-                          ]
-                        },
-                        {
-                          "op": "gt",
-                          "args": [
-                            "$amount",
-                            {
-                              "op": "uint",
-                              "args": [
-                                "0"
-                              ]
-                            }
-                          ]
-                        },
-                        {
-                          "op": "eq",
-                          "args": [
-                            "$amount",
-                            {
-                              "op": "uint",
-                              "args": [
-                                "0"
+                                "endpointRead0",
+                                "coins(uint256)",
+                                {
+                                  "op": "get",
+                                  "args": [
+                                    {
+                                      "op": "returned",
+                                      "args": [
+                                        "identity:ep0"
+                                      ]
+                                    },
+                                    "data"
+                                  ]
+                                },
+                                0
                               ]
                             }
                           ]
                         }
                       ]
                     }
-                  ]
-                }
-              ]
-            },
-            {
-              "op": "not",
-              "args": [
+                  }
+                },
                 {
-                  "op": "and",
-                  "args": [
-                    {
-                      "op": "defined",
+                  "return": {
+                    "direction": "mint-from-coin0",
+                    "tokenIn": "$r.ep0",
+                    "tokenOut": {
+                      "op": "lower",
                       "args": [
-                        "$descriptor.basePool"
-                      ]
-                    },
-                    {
-                      "op": "defined",
-                      "args": [
-                        "$descriptor.metaPool"
-                      ]
-                    },
-                    {
-                      "op": "defined",
-                      "args": [
-                        "$descriptor.hasTokenGetter"
+                        {
+                          "op": "address",
+                          "args": [
+                            "$target"
+                          ]
+                        }
                       ]
                     }
-                  ]
+                  }
                 }
               ]
             }
-          ]
+          ],
+          "result": "$steps.identity"
+        },
+        "descriptor": {
+          "direction": "mint-from-coin0",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$binding.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$binding.tokenOut"
+            ]
+          },
+          "allowNativeToken": true
         }
       },
-      "routes": {
-        "directions": [
-          {
-            "id": "mint",
-            "tokenIn": "$descriptor.tokenIn",
-            "tokenOut": "$descriptor.tokenOut",
-            "taxonomy": {
-              "slotKind": "protocol",
-              "protocolAction": "convert"
-            },
-            "executionAssets": {
-              "input": {
-                "op": "if",
-                "args": [
-                  {
-                    "op": "sameAddress",
-                    "args": [
-                      "$descriptor.coin",
-                      "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
-                    ]
-                  },
-                  "native",
-                  "erc20"
-                ]
-              },
-              "output": "erc20"
-            }
-          }
-        ]
-      },
-      "dependencies": [
-        "$descriptor.lp",
+      "checks": [
         {
-          "op": "if",
-          "args": [
-            {
-              "op": "sameAddress",
-              "args": [
-                "$descriptor.coin",
-                "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
-              ]
-            },
-            "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
-            "$descriptor.coin"
-          ]
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenIn",
+              "$scope.tokenIn"
+            ]
+          },
+          "error": "identity input differs from edge"
         },
         {
-          "op": "if",
-          "args": [
-            {
-              "op": "defined",
-              "args": [
-                "$descriptor.basePool"
-              ]
-            },
-            "$descriptor.basePool",
-            "$target"
-          ]
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenOut",
+              "$scope.tokenOut"
+            ]
+          },
+          "error": "identity output differs from edge"
         }
-      ],
-      "execution": {
-        "version": 2,
-        "settlement": {
-          "directOutput": true,
-          "directOutputWhen": {
-            "op": "not",
-            "args": [
-              {
-                "op": "eq",
-                "args": [
-                  "$route.executionAssets.input",
-                  "native"
-                ]
-              }
-            ]
-          }
-        },
-        "protectedAddresses": [
-          "$target",
-          "$route.tokenIn",
-          "$route.tokenOut"
-        ],
-        "steps": [
-          {
-            "id": "executeErc20",
-            "when": {
-              "op": "not",
-              "args": [
-                {
-                  "op": "eq",
-                  "args": [
-                    "$route.executionAssets.input",
-                    "native"
-                  ]
-                }
-              ]
-            },
-            "approval": {
-              "token": "$route.tokenIn",
-              "spender": "$target",
-              "mode": "exact-clear",
-              "requireBool": false,
-              "verifyAllowance": true
-            },
-            "call": {
-              "target": "$target",
-              "signature": "function add_liquidity(uint256[2],uint256,bool,address)",
-              "args": [
-                [
-                  {
-                    "runtime": "amountIn"
-                  },
-                  {
-                    "op": "uint",
-                    "args": [
-                      "0"
-                    ]
-                  }
-                ],
-                "$minAmountOut",
-                false,
-                "$recipient"
-              ],
-              "value": {
-                "op": "uint",
-                "args": [
-                  "0"
-                ]
-              }
-            }
-          },
-          {
-            "id": "executeNative",
-            "call": {
-              "target": "$target",
-              "signature": "function add_liquidity(uint256[2],uint256,bool,address)",
-              "args": [
-                [
-                  {
-                    "runtime": "amountIn"
-                  },
-                  {
-                    "op": "uint",
-                    "args": [
-                      "0"
-                    ]
-                  }
-                ],
-                "$minAmountOut",
-                false,
-                "$recipient"
-              ],
-              "value": {
-                "op": "if",
-                "args": [
-                  {
-                    "op": "eq",
-                    "args": [
-                      "$route.executionAssets.input",
-                      "native"
-                    ]
-                  },
-                  {
-                    "runtime": "amountIn"
-                  },
-                  {
-                    "op": "uint",
-                    "args": [
-                      "0"
-                    ]
-                  }
-                ]
-              }
-            },
-            "when": {
-              "op": "eq",
-              "args": [
-                "$route.executionAssets.input",
-                "native"
-              ]
-            }
-          }
-        ],
-        "effects": [
-          {
-            "op": "if",
-            "args": [
-              {
-                "op": "eq",
-                "args": [
-                  {
-                    "op": "if",
-                    "args": [
-                      {
-                        "op": "sameAddress",
-                        "args": [
-                          "$descriptor.coin",
-                          "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
-                        ]
-                      },
-                      "native",
-                      "erc20"
-                    ]
-                  },
-                  "native"
-                ]
-              },
-              [
-                {
-                  "kind": "debit",
-                  "asset": "native",
-                  "account": "$executor",
-                  "equals": {
-                    "runtime": "amountIn"
-                  }
-                }
-              ],
-              [
-                {
-                  "kind": "debit",
-                  "token": "$route.tokenIn",
-                  "account": "$executor",
-                  "equals": {
-                    "runtime": "amountIn"
-                  }
-                }
-              ]
-            ]
-          },
-          {
-            "op": "if",
-            "args": [
-              {
-                "op": "eq",
-                "args": [
-                  "erc20",
-                  "native"
-                ]
-              },
-              [
-                {
-                  "kind": "credit",
-                  "asset": "native",
-                  "account": "$executor",
-                  "minimum": "$minAmountOut"
-                }
-              ],
-              [
-                {
-                  "kind": "credit",
-                  "token": "$route.tokenOut",
-                  "account": "$recipient",
-                  "minimum": "$minAmountOut"
-                }
-              ]
-            ]
-          },
-          {
-            "kind": "unchanged-native",
-            "when": {
-              "op": "not",
-              "args": [
-                {
-                  "op": "eq",
-                  "args": [
-                    "$route.executionAssets.input",
-                    "native"
-                  ]
-                }
-              ]
-            }
-          },
-          {
-            "kind": "unchanged-token",
-            "token": "$route.tokenOut",
-            "account": "$executor",
-            "when": "$externalRecipient"
-          },
-          {
-            "kind": "unchanged-token",
-            "token": "$route.tokenIn",
-            "account": "$recipient",
-            "when": "$externalRecipient"
-          }
-        ]
-      },
-      "meta": {
-        "sourceFamily": "curve-lp",
-        "migrationKey": "curve-lp:fixed2:booleanReceiver:mint:0",
-        "sourceCommit": "fdb859a9b9b606a38c3b7afa52452752849ee465"
-      }
+      ]
     },
     {
-      "parameters": [
-        {
-          "path": [
-            0,
-            1
-          ],
-          "role": "amountIn"
-        },
-        {
-          "path": [
-            1
-          ],
-          "role": "minimumOut"
-        },
-        {
-          "path": [
-            3
-          ],
-          "role": "recipient"
-        }
-      ],
+      "type": "independentIdentity",
       "values": {
         "abi": {
-          "lp": [
-            "function lp_token() view returns(address)"
-          ],
-          "token": [
-            "function token() view returns(address)"
-          ],
-          "coinU": [
-            "function coins(uint256) view returns(address)"
-          ],
-          "coinI": [
-            "function coins(int128) view returns(address)"
-          ],
-          "basePool": [
-            "function base_pool() view returns(address)"
-          ],
-          "metaPool": [
-            "function pool() view returns(address)"
+          "endpointRead0": [
+            "function coins(uint256) view returns (address)"
           ]
         }
       },
@@ -1752,7 +173,7 @@
           "version": 1,
           "steps": [
             {
-              "id": "parameters",
+              "id": "identity",
               "requirements": {
                 "transports": [
                   "eth-call"
@@ -1760,1428 +181,1633 @@
               },
               "requests": [
                 {
-                  "id": "lp",
+                  "id": "identity:ep0",
                   "kind": "eth-call",
                   "to": "$target",
                   "data": {
                     "op": "encode",
                     "args": [
-                      "lp",
-                      "lp_token",
-                      []
-                    ]
-                  },
-                  "completion": "return-or-revert-data",
-                  "required": false
-                },
-                {
-                  "id": "token",
-                  "kind": "eth-call",
-                  "to": "$target",
-                  "data": {
-                    "op": "encode",
-                    "args": [
-                      "token",
-                      "token",
-                      []
-                    ]
-                  },
-                  "completion": "return-or-revert-data",
-                  "required": false
-                },
-                {
-                  "id": "coinU",
-                  "kind": "eth-call",
-                  "to": "$target",
-                  "data": {
-                    "op": "encode",
-                    "args": [
-                      "coinU",
-                      "coins",
+                      "endpointRead0",
+                      "coins(uint256)",
                       [
-                        {
-                          "op": "uint",
-                          "args": [
-                            "1"
-                          ]
-                        }
+                        1
                       ]
                     ]
                   },
-                  "completion": "return-or-revert-data",
-                  "required": false
-                },
-                {
-                  "id": "coinI",
-                  "kind": "eth-call",
-                  "to": "$target",
-                  "data": {
-                    "op": "encode",
-                    "args": [
-                      "coinI",
-                      "coins",
-                      [
-                        {
-                          "op": "uint",
-                          "args": [
-                            "1"
-                          ]
-                        }
-                      ]
-                    ]
-                  },
-                  "completion": "return-or-revert-data",
-                  "required": false
-                },
-                {
-                  "id": "basePool",
-                  "kind": "eth-call",
-                  "to": "$target",
-                  "data": {
-                    "op": "encode",
-                    "args": [
-                      "basePool",
-                      "base_pool",
-                      []
-                    ]
-                  },
-                  "completion": "return-or-revert-data",
-                  "required": false
-                },
-                {
-                  "id": "metaPool",
-                  "kind": "eth-call",
-                  "to": "$target",
-                  "data": {
-                    "op": "encode",
-                    "args": [
-                      "metaPool",
-                      "pool",
-                      []
-                    ]
-                  },
-                  "completion": "return-or-revert-data",
-                  "required": false
+                  "completion": "return-data"
                 }
               ],
-              "result": {
-                "coin": {
-                  "op": "coalesce",
-                  "args": [
-                    {
-                      "op": "if",
+              "decode": [
+                {
+                  "let": "r",
+                  "value": {
+                    "ep0": {
+                      "op": "lower",
                       "args": [
                         {
-                          "op": "and",
+                          "op": "address",
                           "args": [
                             {
-                              "op": "defined",
+                              "op": "decodeCanonical",
                               "args": [
+                                "endpointRead0",
+                                "coins(uint256)",
                                 {
-                                  "op": "if",
+                                  "op": "get",
                                   "args": [
                                     {
-                                      "op": "eq",
+                                      "op": "returned",
                                       "args": [
-                                        {
-                                          "op": "shape",
-                                          "args": [
-                                            "coinU"
-                                          ]
-                                        },
-                                        "returned"
+                                        "identity:ep0"
                                       ]
                                     },
-                                    {
-                                      "op": "decodeCanonical",
-                                      "args": [
-                                        "coinU",
-                                        "coins",
-                                        {
-                                          "op": "get",
-                                          "args": [
-                                            {
-                                              "op": "returned",
-                                              "args": [
-                                                "coinU"
-                                              ]
-                                            },
-                                            "data"
-                                          ]
-                                        },
-                                        0
-                                      ]
-                                    },
-                                    null
-                                  ]
-                                }
-                              ]
-                            },
-                            {
-                              "op": "ne",
-                              "args": [
-                                {
-                                  "op": "lower",
-                                  "args": [
-                                    {
-                                      "op": "if",
-                                      "args": [
-                                        {
-                                          "op": "eq",
-                                          "args": [
-                                            {
-                                              "op": "shape",
-                                              "args": [
-                                                "coinU"
-                                              ]
-                                            },
-                                            "returned"
-                                          ]
-                                        },
-                                        {
-                                          "op": "decodeCanonical",
-                                          "args": [
-                                            "coinU",
-                                            "coins",
-                                            {
-                                              "op": "get",
-                                              "args": [
-                                                {
-                                                  "op": "returned",
-                                                  "args": [
-                                                    "coinU"
-                                                  ]
-                                                },
-                                                "data"
-                                              ]
-                                            },
-                                            0
-                                          ]
-                                        },
-                                        null
-                                      ]
-                                    }
+                                    "data"
                                   ]
                                 },
-                                "0x0000000000000000000000000000000000000000"
-                              ]
-                            }
-                          ]
-                        },
-                        {
-                          "op": "lower",
-                          "args": [
-                            {
-                              "op": "address",
-                              "args": [
-                                {
-                                  "op": "if",
-                                  "args": [
-                                    {
-                                      "op": "eq",
-                                      "args": [
-                                        {
-                                          "op": "shape",
-                                          "args": [
-                                            "coinU"
-                                          ]
-                                        },
-                                        "returned"
-                                      ]
-                                    },
-                                    {
-                                      "op": "decodeCanonical",
-                                      "args": [
-                                        "coinU",
-                                        "coins",
-                                        {
-                                          "op": "get",
-                                          "args": [
-                                            {
-                                              "op": "returned",
-                                              "args": [
-                                                "coinU"
-                                              ]
-                                            },
-                                            "data"
-                                          ]
-                                        },
-                                        0
-                                      ]
-                                    },
-                                    null
-                                  ]
-                                }
-                              ]
-                            }
-                          ]
-                        },
-                        null
-                      ]
-                    },
-                    {
-                      "op": "coalesce",
-                      "args": [
-                        {
-                          "op": "if",
-                          "args": [
-                            {
-                              "op": "and",
-                              "args": [
-                                {
-                                  "op": "defined",
-                                  "args": [
-                                    {
-                                      "op": "if",
-                                      "args": [
-                                        {
-                                          "op": "eq",
-                                          "args": [
-                                            {
-                                              "op": "shape",
-                                              "args": [
-                                                "coinI"
-                                              ]
-                                            },
-                                            "returned"
-                                          ]
-                                        },
-                                        {
-                                          "op": "decodeCanonical",
-                                          "args": [
-                                            "coinI",
-                                            "coins",
-                                            {
-                                              "op": "get",
-                                              "args": [
-                                                {
-                                                  "op": "returned",
-                                                  "args": [
-                                                    "coinI"
-                                                  ]
-                                                },
-                                                "data"
-                                              ]
-                                            },
-                                            0
-                                          ]
-                                        },
-                                        null
-                                      ]
-                                    }
-                                  ]
-                                },
-                                {
-                                  "op": "ne",
-                                  "args": [
-                                    {
-                                      "op": "lower",
-                                      "args": [
-                                        {
-                                          "op": "if",
-                                          "args": [
-                                            {
-                                              "op": "eq",
-                                              "args": [
-                                                {
-                                                  "op": "shape",
-                                                  "args": [
-                                                    "coinI"
-                                                  ]
-                                                },
-                                                "returned"
-                                              ]
-                                            },
-                                            {
-                                              "op": "decodeCanonical",
-                                              "args": [
-                                                "coinI",
-                                                "coins",
-                                                {
-                                                  "op": "get",
-                                                  "args": [
-                                                    {
-                                                      "op": "returned",
-                                                      "args": [
-                                                        "coinI"
-                                                      ]
-                                                    },
-                                                    "data"
-                                                  ]
-                                                },
-                                                0
-                                              ]
-                                            },
-                                            null
-                                          ]
-                                        }
-                                      ]
-                                    },
-                                    "0x0000000000000000000000000000000000000000"
-                                  ]
-                                }
-                              ]
-                            },
-                            {
-                              "op": "lower",
-                              "args": [
-                                {
-                                  "op": "address",
-                                  "args": [
-                                    {
-                                      "op": "if",
-                                      "args": [
-                                        {
-                                          "op": "eq",
-                                          "args": [
-                                            {
-                                              "op": "shape",
-                                              "args": [
-                                                "coinI"
-                                              ]
-                                            },
-                                            "returned"
-                                          ]
-                                        },
-                                        {
-                                          "op": "decodeCanonical",
-                                          "args": [
-                                            "coinI",
-                                            "coins",
-                                            {
-                                              "op": "get",
-                                              "args": [
-                                                {
-                                                  "op": "returned",
-                                                  "args": [
-                                                    "coinI"
-                                                  ]
-                                                },
-                                                "data"
-                                              ]
-                                            },
-                                            0
-                                          ]
-                                        },
-                                        null
-                                      ]
-                                    }
-                                  ]
-                                }
-                              ]
-                            },
-                            null
-                          ]
-                        },
-                        {
-                          "op": "coalesce",
-                          "args": [
-                            "$scope.tokenIn",
-                            null
-                          ]
-                        }
-                      ]
-                    }
-                  ]
-                },
-                "lp": {
-                  "op": "coalesce",
-                  "args": [
-                    {
-                      "op": "if",
-                      "args": [
-                        {
-                          "op": "and",
-                          "args": [
-                            {
-                              "op": "defined",
-                              "args": [
-                                {
-                                  "op": "if",
-                                  "args": [
-                                    {
-                                      "op": "eq",
-                                      "args": [
-                                        {
-                                          "op": "shape",
-                                          "args": [
-                                            "lp"
-                                          ]
-                                        },
-                                        "returned"
-                                      ]
-                                    },
-                                    {
-                                      "op": "decodeCanonical",
-                                      "args": [
-                                        "lp",
-                                        "lp_token",
-                                        {
-                                          "op": "get",
-                                          "args": [
-                                            {
-                                              "op": "returned",
-                                              "args": [
-                                                "lp"
-                                              ]
-                                            },
-                                            "data"
-                                          ]
-                                        },
-                                        0
-                                      ]
-                                    },
-                                    null
-                                  ]
-                                }
-                              ]
-                            },
-                            {
-                              "op": "ne",
-                              "args": [
-                                {
-                                  "op": "lower",
-                                  "args": [
-                                    {
-                                      "op": "if",
-                                      "args": [
-                                        {
-                                          "op": "eq",
-                                          "args": [
-                                            {
-                                              "op": "shape",
-                                              "args": [
-                                                "lp"
-                                              ]
-                                            },
-                                            "returned"
-                                          ]
-                                        },
-                                        {
-                                          "op": "decodeCanonical",
-                                          "args": [
-                                            "lp",
-                                            "lp_token",
-                                            {
-                                              "op": "get",
-                                              "args": [
-                                                {
-                                                  "op": "returned",
-                                                  "args": [
-                                                    "lp"
-                                                  ]
-                                                },
-                                                "data"
-                                              ]
-                                            },
-                                            0
-                                          ]
-                                        },
-                                        null
-                                      ]
-                                    }
-                                  ]
-                                },
-                                "0x0000000000000000000000000000000000000000"
-                              ]
-                            }
-                          ]
-                        },
-                        {
-                          "op": "lower",
-                          "args": [
-                            {
-                              "op": "address",
-                              "args": [
-                                {
-                                  "op": "if",
-                                  "args": [
-                                    {
-                                      "op": "eq",
-                                      "args": [
-                                        {
-                                          "op": "shape",
-                                          "args": [
-                                            "lp"
-                                          ]
-                                        },
-                                        "returned"
-                                      ]
-                                    },
-                                    {
-                                      "op": "decodeCanonical",
-                                      "args": [
-                                        "lp",
-                                        "lp_token",
-                                        {
-                                          "op": "get",
-                                          "args": [
-                                            {
-                                              "op": "returned",
-                                              "args": [
-                                                "lp"
-                                              ]
-                                            },
-                                            "data"
-                                          ]
-                                        },
-                                        0
-                                      ]
-                                    },
-                                    null
-                                  ]
-                                }
-                              ]
-                            }
-                          ]
-                        },
-                        null
-                      ]
-                    },
-                    {
-                      "op": "coalesce",
-                      "args": [
-                        {
-                          "op": "if",
-                          "args": [
-                            {
-                              "op": "and",
-                              "args": [
-                                {
-                                  "op": "defined",
-                                  "args": [
-                                    {
-                                      "op": "if",
-                                      "args": [
-                                        {
-                                          "op": "eq",
-                                          "args": [
-                                            {
-                                              "op": "shape",
-                                              "args": [
-                                                "token"
-                                              ]
-                                            },
-                                            "returned"
-                                          ]
-                                        },
-                                        {
-                                          "op": "decodeCanonical",
-                                          "args": [
-                                            "token",
-                                            "token",
-                                            {
-                                              "op": "get",
-                                              "args": [
-                                                {
-                                                  "op": "returned",
-                                                  "args": [
-                                                    "token"
-                                                  ]
-                                                },
-                                                "data"
-                                              ]
-                                            },
-                                            0
-                                          ]
-                                        },
-                                        null
-                                      ]
-                                    }
-                                  ]
-                                },
-                                {
-                                  "op": "ne",
-                                  "args": [
-                                    {
-                                      "op": "lower",
-                                      "args": [
-                                        {
-                                          "op": "if",
-                                          "args": [
-                                            {
-                                              "op": "eq",
-                                              "args": [
-                                                {
-                                                  "op": "shape",
-                                                  "args": [
-                                                    "token"
-                                                  ]
-                                                },
-                                                "returned"
-                                              ]
-                                            },
-                                            {
-                                              "op": "decodeCanonical",
-                                              "args": [
-                                                "token",
-                                                "token",
-                                                {
-                                                  "op": "get",
-                                                  "args": [
-                                                    {
-                                                      "op": "returned",
-                                                      "args": [
-                                                        "token"
-                                                      ]
-                                                    },
-                                                    "data"
-                                                  ]
-                                                },
-                                                0
-                                              ]
-                                            },
-                                            null
-                                          ]
-                                        }
-                                      ]
-                                    },
-                                    "0x0000000000000000000000000000000000000000"
-                                  ]
-                                }
-                              ]
-                            },
-                            {
-                              "op": "lower",
-                              "args": [
-                                {
-                                  "op": "address",
-                                  "args": [
-                                    {
-                                      "op": "if",
-                                      "args": [
-                                        {
-                                          "op": "eq",
-                                          "args": [
-                                            {
-                                              "op": "shape",
-                                              "args": [
-                                                "token"
-                                              ]
-                                            },
-                                            "returned"
-                                          ]
-                                        },
-                                        {
-                                          "op": "decodeCanonical",
-                                          "args": [
-                                            "token",
-                                            "token",
-                                            {
-                                              "op": "get",
-                                              "args": [
-                                                {
-                                                  "op": "returned",
-                                                  "args": [
-                                                    "token"
-                                                  ]
-                                                },
-                                                "data"
-                                              ]
-                                            },
-                                            0
-                                          ]
-                                        },
-                                        null
-                                      ]
-                                    }
-                                  ]
-                                }
-                              ]
-                            },
-                            null
-                          ]
-                        },
-                        {
-                          "op": "coalesce",
-                          "args": [
-                            "$scope.tokenOut",
-                            {
-                              "op": "coalesce",
-                              "args": [
-                                "$target",
-                                null
+                                0
                               ]
                             }
                           ]
                         }
                       ]
                     }
-                  ]
+                  }
                 },
-                "basePool": {
-                  "op": "if",
-                  "args": [
-                    {
-                      "op": "and",
-                      "args": [
-                        {
-                          "op": "defined",
-                          "args": [
-                            {
-                              "op": "if",
-                              "args": [
-                                {
-                                  "op": "eq",
-                                  "args": [
-                                    {
-                                      "op": "shape",
-                                      "args": [
-                                        "basePool"
-                                      ]
-                                    },
-                                    "returned"
-                                  ]
-                                },
-                                {
-                                  "op": "decodeCanonical",
-                                  "args": [
-                                    "basePool",
-                                    "base_pool",
-                                    {
-                                      "op": "get",
-                                      "args": [
-                                        {
-                                          "op": "returned",
-                                          "args": [
-                                            "basePool"
-                                          ]
-                                        },
-                                        "data"
-                                      ]
-                                    },
-                                    0
-                                  ]
-                                },
-                                null
-                              ]
-                            }
-                          ]
-                        },
-                        {
-                          "op": "ne",
-                          "args": [
-                            {
-                              "op": "lower",
-                              "args": [
-                                {
-                                  "op": "if",
-                                  "args": [
-                                    {
-                                      "op": "eq",
-                                      "args": [
-                                        {
-                                          "op": "shape",
-                                          "args": [
-                                            "basePool"
-                                          ]
-                                        },
-                                        "returned"
-                                      ]
-                                    },
-                                    {
-                                      "op": "decodeCanonical",
-                                      "args": [
-                                        "basePool",
-                                        "base_pool",
-                                        {
-                                          "op": "get",
-                                          "args": [
-                                            {
-                                              "op": "returned",
-                                              "args": [
-                                                "basePool"
-                                              ]
-                                            },
-                                            "data"
-                                          ]
-                                        },
-                                        0
-                                      ]
-                                    },
-                                    null
-                                  ]
-                                }
-                              ]
-                            },
-                            "0x0000000000000000000000000000000000000000"
-                          ]
-                        }
-                      ]
-                    },
-                    {
+                {
+                  "return": {
+                    "direction": "mint-from-coin1",
+                    "tokenIn": "$r.ep0",
+                    "tokenOut": {
                       "op": "lower",
                       "args": [
                         {
                           "op": "address",
                           "args": [
-                            {
-                              "op": "if",
-                              "args": [
-                                {
-                                  "op": "eq",
-                                  "args": [
-                                    {
-                                      "op": "shape",
-                                      "args": [
-                                        "basePool"
-                                      ]
-                                    },
-                                    "returned"
-                                  ]
-                                },
-                                {
-                                  "op": "decodeCanonical",
-                                  "args": [
-                                    "basePool",
-                                    "base_pool",
-                                    {
-                                      "op": "get",
-                                      "args": [
-                                        {
-                                          "op": "returned",
-                                          "args": [
-                                            "basePool"
-                                          ]
-                                        },
-                                        "data"
-                                      ]
-                                    },
-                                    0
-                                  ]
-                                },
-                                null
-                              ]
-                            }
+                            "$target"
                           ]
                         }
                       ]
-                    },
-                    null
-                  ]
-                },
-                "metaPool": {
-                  "op": "if",
-                  "args": [
-                    {
-                      "op": "and",
-                      "args": [
-                        {
-                          "op": "defined",
-                          "args": [
-                            {
-                              "op": "if",
-                              "args": [
-                                {
-                                  "op": "eq",
-                                  "args": [
-                                    {
-                                      "op": "shape",
-                                      "args": [
-                                        "metaPool"
-                                      ]
-                                    },
-                                    "returned"
-                                  ]
-                                },
-                                {
-                                  "op": "decodeCanonical",
-                                  "args": [
-                                    "metaPool",
-                                    "pool",
-                                    {
-                                      "op": "get",
-                                      "args": [
-                                        {
-                                          "op": "returned",
-                                          "args": [
-                                            "metaPool"
-                                          ]
-                                        },
-                                        "data"
-                                      ]
-                                    },
-                                    0
-                                  ]
-                                },
-                                null
-                              ]
-                            }
-                          ]
-                        },
-                        {
-                          "op": "ne",
-                          "args": [
-                            {
-                              "op": "lower",
-                              "args": [
-                                {
-                                  "op": "if",
-                                  "args": [
-                                    {
-                                      "op": "eq",
-                                      "args": [
-                                        {
-                                          "op": "shape",
-                                          "args": [
-                                            "metaPool"
-                                          ]
-                                        },
-                                        "returned"
-                                      ]
-                                    },
-                                    {
-                                      "op": "decodeCanonical",
-                                      "args": [
-                                        "metaPool",
-                                        "pool",
-                                        {
-                                          "op": "get",
-                                          "args": [
-                                            {
-                                              "op": "returned",
-                                              "args": [
-                                                "metaPool"
-                                              ]
-                                            },
-                                            "data"
-                                          ]
-                                        },
-                                        0
-                                      ]
-                                    },
-                                    null
-                                  ]
-                                }
-                              ]
-                            },
-                            "0x0000000000000000000000000000000000000000"
-                          ]
-                        }
-                      ]
-                    },
-                    {
-                      "op": "lower",
-                      "args": [
-                        {
-                          "op": "address",
-                          "args": [
-                            {
-                              "op": "if",
-                              "args": [
-                                {
-                                  "op": "eq",
-                                  "args": [
-                                    {
-                                      "op": "shape",
-                                      "args": [
-                                        "metaPool"
-                                      ]
-                                    },
-                                    "returned"
-                                  ]
-                                },
-                                {
-                                  "op": "decodeCanonical",
-                                  "args": [
-                                    "metaPool",
-                                    "pool",
-                                    {
-                                      "op": "get",
-                                      "args": [
-                                        {
-                                          "op": "returned",
-                                          "args": [
-                                            "metaPool"
-                                          ]
-                                        },
-                                        "data"
-                                      ]
-                                    },
-                                    0
-                                  ]
-                                },
-                                null
-                              ]
-                            }
-                          ]
-                        }
-                      ]
-                    },
-                    null
-                  ]
-                },
-                "hasTokenGetter": {
-                  "op": "if",
-                  "args": [
-                    {
-                      "op": "and",
-                      "args": [
-                        {
-                          "op": "defined",
-                          "args": [
-                            {
-                              "op": "if",
-                              "args": [
-                                {
-                                  "op": "eq",
-                                  "args": [
-                                    {
-                                      "op": "shape",
-                                      "args": [
-                                        "token"
-                                      ]
-                                    },
-                                    "returned"
-                                  ]
-                                },
-                                {
-                                  "op": "decodeCanonical",
-                                  "args": [
-                                    "token",
-                                    "token",
-                                    {
-                                      "op": "get",
-                                      "args": [
-                                        {
-                                          "op": "returned",
-                                          "args": [
-                                            "token"
-                                          ]
-                                        },
-                                        "data"
-                                      ]
-                                    },
-                                    0
-                                  ]
-                                },
-                                null
-                              ]
-                            }
-                          ]
-                        },
-                        {
-                          "op": "ne",
-                          "args": [
-                            {
-                              "op": "lower",
-                              "args": [
-                                {
-                                  "op": "if",
-                                  "args": [
-                                    {
-                                      "op": "eq",
-                                      "args": [
-                                        {
-                                          "op": "shape",
-                                          "args": [
-                                            "token"
-                                          ]
-                                        },
-                                        "returned"
-                                      ]
-                                    },
-                                    {
-                                      "op": "decodeCanonical",
-                                      "args": [
-                                        "token",
-                                        "token",
-                                        {
-                                          "op": "get",
-                                          "args": [
-                                            {
-                                              "op": "returned",
-                                              "args": [
-                                                "token"
-                                              ]
-                                            },
-                                            "data"
-                                          ]
-                                        },
-                                        0
-                                      ]
-                                    },
-                                    null
-                                  ]
-                                }
-                              ]
-                            },
-                            "0x0000000000000000000000000000000000000000"
-                          ]
-                        }
-                      ]
-                    },
-                    {
-                      "op": "lower",
-                      "args": [
-                        {
-                          "op": "address",
-                          "args": [
-                            {
-                              "op": "if",
-                              "args": [
-                                {
-                                  "op": "eq",
-                                  "args": [
-                                    {
-                                      "op": "shape",
-                                      "args": [
-                                        "token"
-                                      ]
-                                    },
-                                    "returned"
-                                  ]
-                                },
-                                {
-                                  "op": "decodeCanonical",
-                                  "args": [
-                                    "token",
-                                    "token",
-                                    {
-                                      "op": "get",
-                                      "args": [
-                                        {
-                                          "op": "returned",
-                                          "args": [
-                                            "token"
-                                          ]
-                                        },
-                                        "data"
-                                      ]
-                                    },
-                                    0
-                                  ]
-                                },
-                                null
-                              ]
-                            }
-                          ]
-                        }
-                      ]
-                    },
-                    null
-                  ]
+                    }
+                  }
                 }
-              }
+              ]
             }
           ],
-          "result": "$steps.parameters"
+          "result": "$steps.identity"
         },
         "descriptor": {
-          "coin": "$binding.coin",
-          "lp": "$binding.lp",
-          "basePool": "$binding.basePool",
-          "metaPool": "$binding.metaPool",
-          "hasTokenGetter": "$binding.hasTokenGetter",
-          "index": {
-            "op": "uint",
+          "direction": "mint-from-coin1",
+          "tokenIn": {
+            "op": "address",
             "args": [
-              "1"
+              "$binding.tokenIn"
             ]
           },
-          "tokenIn": {
-            "op": "if",
+          "tokenOut": {
+            "op": "address",
             "args": [
-              {
-                "op": "sameAddress",
-                "args": [
-                  "$binding.coin",
-                  "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+              "$binding.tokenOut"
+            ]
+          },
+          "allowNativeToken": true
+        }
+      },
+      "checks": [
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenIn",
+              "$scope.tokenIn"
+            ]
+          },
+          "error": "identity input differs from edge"
+        },
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenOut",
+              "$scope.tokenOut"
+            ]
+          },
+          "error": "identity output differs from edge"
+        }
+      ]
+    },
+    {
+      "type": "independentIdentity",
+      "values": {
+        "abi": {
+          "endpointRead0": [
+            "function coins(uint256) view returns (address)"
+          ]
+        }
+      },
+      "binding": {
+        "flow": {
+          "version": 1,
+          "steps": [
+            {
+              "id": "identity",
+              "requirements": {
+                "transports": [
+                  "eth-call"
                 ]
               },
-              "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
-              "$binding.coin"
-            ]
-          },
-          "tokenOut": "$binding.lp"
-        },
-        "match": {
-          "op": "and",
-          "args": [
-            {
-              "op": "and",
-              "args": [
+              "requests": [
                 {
-                  "op": "eq",
-                  "args": [
-                    {
-                      "op": "length",
-                      "args": [
-                        {
-                          "op": "at",
-                          "args": [
-                            "$descriptor.args",
-                            0
-                          ]
-                        }
-                      ]
-                    },
-                    2
-                  ]
-                },
-                {
-                  "op": "every",
-                  "args": [
-                    {
-                      "op": "at",
-                      "args": [
-                        "$descriptor.args",
+                  "id": "identity:ep0",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "endpointRead0",
+                      "coins(uint256)",
+                      [
                         0
                       ]
-                    },
-                    "amount",
-                    {
-                      "op": "if",
+                    ]
+                  },
+                  "completion": "return-data"
+                }
+              ],
+              "decode": [
+                {
+                  "let": "r",
+                  "value": {
+                    "ep0": {
+                      "op": "decodeCanonical",
+                      "args": [
+                        "endpointRead0",
+                        "coins(uint256)",
+                        {
+                          "op": "get",
+                          "args": [
+                            {
+                              "op": "returned",
+                              "args": [
+                                "identity:ep0"
+                              ]
+                            },
+                            "data"
+                          ]
+                        },
+                        0
+                      ]
+                    }
+                  }
+                },
+                {
+                  "assert": {
+                    "op": "sameAddress",
+                    "args": [
+                      "$r.ep0",
+                      "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"
+                    ]
+                  },
+                  "error": "identity check failed: coins"
+                },
+                {
+                  "return": {
+                    "direction": "mint-from-native-coin0-weth",
+                    "tokenIn": "0x0000000000000000000000000000000000000000",
+                    "tokenOut": {
+                      "op": "lower",
                       "args": [
                         {
-                          "op": "eq",
+                          "op": "address",
                           "args": [
-                            "$index",
-                            {
-                              "op": "number",
-                              "args": [
-                                "$descriptor.index"
-                              ]
-                            }
-                          ]
-                        },
-                        {
-                          "op": "gt",
-                          "args": [
-                            "$amount",
-                            {
-                              "op": "uint",
-                              "args": [
-                                "0"
-                              ]
-                            }
-                          ]
-                        },
-                        {
-                          "op": "eq",
-                          "args": [
-                            "$amount",
-                            {
-                              "op": "uint",
-                              "args": [
-                                "0"
-                              ]
-                            }
+                            "$target"
                           ]
                         }
                       ]
                     }
-                  ]
-                }
-              ]
-            },
-            {
-              "op": "not",
-              "args": [
-                {
-                  "op": "and",
-                  "args": [
-                    {
-                      "op": "defined",
-                      "args": [
-                        "$descriptor.basePool"
-                      ]
-                    },
-                    {
-                      "op": "defined",
-                      "args": [
-                        "$descriptor.metaPool"
-                      ]
-                    },
-                    {
-                      "op": "defined",
-                      "args": [
-                        "$descriptor.hasTokenGetter"
-                      ]
-                    }
-                  ]
+                  }
                 }
               ]
             }
+          ],
+          "result": "$steps.identity"
+        },
+        "descriptor": {
+          "direction": "mint-from-native-coin0-weth",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$binding.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$binding.tokenOut"
+            ]
+          },
+          "allowNativeToken": true
+        }
+      },
+      "checks": [
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenIn",
+              "$scope.tokenIn"
+            ]
+          },
+          "error": "identity input differs from edge"
+        },
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenOut",
+              "$scope.tokenOut"
+            ]
+          },
+          "error": "identity output differs from edge"
+        }
+      ]
+    },
+    {
+      "type": "independentIdentity",
+      "values": {
+        "abi": {
+          "endpointRead0": [
+            "function coins(uint256) view returns (address)"
           ]
         }
+      },
+      "binding": {
+        "flow": {
+          "version": 1,
+          "steps": [
+            {
+              "id": "identity",
+              "requirements": {
+                "transports": [
+                  "eth-call"
+                ]
+              },
+              "requests": [
+                {
+                  "id": "identity:ep0",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "endpointRead0",
+                      "coins(uint256)",
+                      [
+                        1
+                      ]
+                    ]
+                  },
+                  "completion": "return-data"
+                }
+              ],
+              "decode": [
+                {
+                  "let": "r",
+                  "value": {
+                    "ep0": {
+                      "op": "decodeCanonical",
+                      "args": [
+                        "endpointRead0",
+                        "coins(uint256)",
+                        {
+                          "op": "get",
+                          "args": [
+                            {
+                              "op": "returned",
+                              "args": [
+                                "identity:ep0"
+                              ]
+                            },
+                            "data"
+                          ]
+                        },
+                        0
+                      ]
+                    }
+                  }
+                },
+                {
+                  "assert": {
+                    "op": "sameAddress",
+                    "args": [
+                      "$r.ep0",
+                      "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"
+                    ]
+                  },
+                  "error": "identity check failed: coins"
+                },
+                {
+                  "return": {
+                    "direction": "mint-from-native-coin1-weth",
+                    "tokenIn": "0x0000000000000000000000000000000000000000",
+                    "tokenOut": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            "$target"
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                }
+              ]
+            }
+          ],
+          "result": "$steps.identity"
+        },
+        "descriptor": {
+          "direction": "mint-from-native-coin1-weth",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$binding.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$binding.tokenOut"
+            ]
+          },
+          "allowNativeToken": true
+        }
+      },
+      "checks": [
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenIn",
+              "$scope.tokenIn"
+            ]
+          },
+          "error": "identity input differs from edge"
+        },
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenOut",
+              "$scope.tokenOut"
+            ]
+          },
+          "error": "identity output differs from edge"
+        }
+      ]
+    },
+    {
+      "type": "independentIdentity",
+      "values": {
+        "abi": {
+          "endpointRead0": [
+            "function coins(uint256) view returns (address)"
+          ]
+        }
+      },
+      "binding": {
+        "flow": {
+          "version": 1,
+          "steps": [
+            {
+              "id": "identity",
+              "requirements": {
+                "transports": [
+                  "eth-call"
+                ]
+              },
+              "requests": [
+                {
+                  "id": "identity:ep0",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "endpointRead0",
+                      "coins(uint256)",
+                      [
+                        0
+                      ]
+                    ]
+                  },
+                  "completion": "return-data"
+                }
+              ],
+              "decode": [
+                {
+                  "let": "r",
+                  "value": {
+                    "ep0": {
+                      "op": "decodeCanonical",
+                      "args": [
+                        "endpointRead0",
+                        "coins(uint256)",
+                        {
+                          "op": "get",
+                          "args": [
+                            {
+                              "op": "returned",
+                              "args": [
+                                "identity:ep0"
+                              ]
+                            },
+                            "data"
+                          ]
+                        },
+                        0
+                      ]
+                    }
+                  }
+                },
+                {
+                  "assert": {
+                    "op": "sameAddress",
+                    "args": [
+                      "$r.ep0",
+                      "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+                    ]
+                  },
+                  "error": "identity check failed: coins"
+                },
+                {
+                  "return": {
+                    "direction": "mint-from-native-coin0-eth",
+                    "tokenIn": "0x0000000000000000000000000000000000000000",
+                    "tokenOut": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            "$target"
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                }
+              ]
+            }
+          ],
+          "result": "$steps.identity"
+        },
+        "descriptor": {
+          "direction": "mint-from-native-coin0-eth",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$binding.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$binding.tokenOut"
+            ]
+          },
+          "allowNativeToken": true
+        }
+      },
+      "checks": [
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenIn",
+              "$scope.tokenIn"
+            ]
+          },
+          "error": "identity input differs from edge"
+        },
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenOut",
+              "$scope.tokenOut"
+            ]
+          },
+          "error": "identity output differs from edge"
+        }
+      ]
+    },
+    {
+      "type": "independentIdentity",
+      "values": {
+        "abi": {
+          "endpointRead0": [
+            "function coins(uint256) view returns (address)"
+          ]
+        }
+      },
+      "binding": {
+        "flow": {
+          "version": 1,
+          "steps": [
+            {
+              "id": "identity",
+              "requirements": {
+                "transports": [
+                  "eth-call"
+                ]
+              },
+              "requests": [
+                {
+                  "id": "identity:ep0",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "endpointRead0",
+                      "coins(uint256)",
+                      [
+                        1
+                      ]
+                    ]
+                  },
+                  "completion": "return-data"
+                }
+              ],
+              "decode": [
+                {
+                  "let": "r",
+                  "value": {
+                    "ep0": {
+                      "op": "decodeCanonical",
+                      "args": [
+                        "endpointRead0",
+                        "coins(uint256)",
+                        {
+                          "op": "get",
+                          "args": [
+                            {
+                              "op": "returned",
+                              "args": [
+                                "identity:ep0"
+                              ]
+                            },
+                            "data"
+                          ]
+                        },
+                        0
+                      ]
+                    }
+                  }
+                },
+                {
+                  "assert": {
+                    "op": "sameAddress",
+                    "args": [
+                      "$r.ep0",
+                      "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+                    ]
+                  },
+                  "error": "identity check failed: coins"
+                },
+                {
+                  "return": {
+                    "direction": "mint-from-native-coin1-eth",
+                    "tokenIn": "0x0000000000000000000000000000000000000000",
+                    "tokenOut": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            "$target"
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                }
+              ]
+            }
+          ],
+          "result": "$steps.identity"
+        },
+        "descriptor": {
+          "direction": "mint-from-native-coin1-eth",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$binding.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$binding.tokenOut"
+            ]
+          },
+          "allowNativeToken": true
+        }
+      },
+      "checks": [
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenIn",
+              "$scope.tokenIn"
+            ]
+          },
+          "error": "identity input differs from edge"
+        },
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenOut",
+              "$scope.tokenOut"
+            ]
+          },
+          "error": "identity output differs from edge"
+        }
+      ]
+    },
+    {
+      "type": "independentIdentity",
+      "values": {
+        "abi": {
+          "endpointRead0": [
+            "function coins(uint256) view returns (address)"
+          ],
+          "endpointRead1": [
+            "function lp_token() view returns (address)"
+          ]
+        }
+      },
+      "binding": {
+        "flow": {
+          "version": 1,
+          "steps": [
+            {
+              "id": "identity",
+              "requirements": {
+                "transports": [
+                  "eth-call"
+                ]
+              },
+              "requests": [
+                {
+                  "id": "identity:ep0",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "endpointRead0",
+                      "coins(uint256)",
+                      [
+                        0
+                      ]
+                    ]
+                  },
+                  "completion": "return-data"
+                },
+                {
+                  "id": "identity:ep1",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "endpointRead1",
+                      "lp_token()",
+                      []
+                    ]
+                  },
+                  "completion": "return-data"
+                }
+              ],
+              "decode": [
+                {
+                  "let": "r",
+                  "value": {
+                    "ep0": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            {
+                              "op": "decodeCanonical",
+                              "args": [
+                                "endpointRead0",
+                                "coins(uint256)",
+                                {
+                                  "op": "get",
+                                  "args": [
+                                    {
+                                      "op": "returned",
+                                      "args": [
+                                        "identity:ep0"
+                                      ]
+                                    },
+                                    "data"
+                                  ]
+                                },
+                                0
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    "ep1": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            {
+                              "op": "decodeCanonical",
+                              "args": [
+                                "endpointRead1",
+                                "lp_token()",
+                                {
+                                  "op": "get",
+                                  "args": [
+                                    {
+                                      "op": "returned",
+                                      "args": [
+                                        "identity:ep1"
+                                      ]
+                                    },
+                                    "data"
+                                  ]
+                                },
+                                0
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "return": {
+                    "direction": "mint-lp-token-from-coin0",
+                    "tokenIn": "$r.ep0",
+                    "tokenOut": "$r.ep1"
+                  }
+                }
+              ]
+            }
+          ],
+          "result": "$steps.identity"
+        },
+        "descriptor": {
+          "direction": "mint-lp-token-from-coin0",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$binding.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$binding.tokenOut"
+            ]
+          },
+          "allowNativeToken": true
+        }
+      },
+      "checks": [
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenIn",
+              "$scope.tokenIn"
+            ]
+          },
+          "error": "identity input differs from edge"
+        },
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenOut",
+              "$scope.tokenOut"
+            ]
+          },
+          "error": "identity output differs from edge"
+        }
+      ]
+    },
+    {
+      "type": "independentIdentity",
+      "values": {
+        "abi": {
+          "endpointRead0": [
+            "function coins(uint256) view returns (address)"
+          ],
+          "endpointRead1": [
+            "function lp_token() view returns (address)"
+          ]
+        }
+      },
+      "binding": {
+        "flow": {
+          "version": 1,
+          "steps": [
+            {
+              "id": "identity",
+              "requirements": {
+                "transports": [
+                  "eth-call"
+                ]
+              },
+              "requests": [
+                {
+                  "id": "identity:ep0",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "endpointRead0",
+                      "coins(uint256)",
+                      [
+                        1
+                      ]
+                    ]
+                  },
+                  "completion": "return-data"
+                },
+                {
+                  "id": "identity:ep1",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "endpointRead1",
+                      "lp_token()",
+                      []
+                    ]
+                  },
+                  "completion": "return-data"
+                }
+              ],
+              "decode": [
+                {
+                  "let": "r",
+                  "value": {
+                    "ep0": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            {
+                              "op": "decodeCanonical",
+                              "args": [
+                                "endpointRead0",
+                                "coins(uint256)",
+                                {
+                                  "op": "get",
+                                  "args": [
+                                    {
+                                      "op": "returned",
+                                      "args": [
+                                        "identity:ep0"
+                                      ]
+                                    },
+                                    "data"
+                                  ]
+                                },
+                                0
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    "ep1": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            {
+                              "op": "decodeCanonical",
+                              "args": [
+                                "endpointRead1",
+                                "lp_token()",
+                                {
+                                  "op": "get",
+                                  "args": [
+                                    {
+                                      "op": "returned",
+                                      "args": [
+                                        "identity:ep1"
+                                      ]
+                                    },
+                                    "data"
+                                  ]
+                                },
+                                0
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "return": {
+                    "direction": "mint-lp-token-from-coin1",
+                    "tokenIn": "$r.ep0",
+                    "tokenOut": "$r.ep1"
+                  }
+                }
+              ]
+            }
+          ],
+          "result": "$steps.identity"
+        },
+        "descriptor": {
+          "direction": "mint-lp-token-from-coin1",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$binding.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$binding.tokenOut"
+            ]
+          },
+          "allowNativeToken": true
+        }
+      },
+      "checks": [
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenIn",
+              "$scope.tokenIn"
+            ]
+          },
+          "error": "identity input differs from edge"
+        },
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenOut",
+              "$scope.tokenOut"
+            ]
+          },
+          "error": "identity output differs from edge"
+        }
+      ]
+    },
+    {
+      "type": "independentIdentity",
+      "values": {
+        "abi": {
+          "endpointRead0": [
+            "function lp_token() view returns (address)"
+          ]
+        }
+      },
+      "binding": {
+        "flow": {
+          "version": 1,
+          "steps": [
+            {
+              "id": "identity",
+              "requirements": {
+                "transports": [
+                  "eth-call"
+                ]
+              },
+              "requests": [
+                {
+                  "id": "identity:ep0",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "endpointRead0",
+                      "lp_token()",
+                      []
+                    ]
+                  },
+                  "completion": "return-data"
+                }
+              ],
+              "decode": [
+                {
+                  "let": "r",
+                  "value": {
+                    "ep0": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            {
+                              "op": "decodeCanonical",
+                              "args": [
+                                "endpointRead0",
+                                "lp_token()",
+                                {
+                                  "op": "get",
+                                  "args": [
+                                    {
+                                      "op": "returned",
+                                      "args": [
+                                        "identity:ep0"
+                                      ]
+                                    },
+                                    "data"
+                                  ]
+                                },
+                                0
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "return": {
+                    "direction": "mint-lp-token-from-native",
+                    "tokenIn": "0x0000000000000000000000000000000000000000",
+                    "tokenOut": "$r.ep0"
+                  }
+                }
+              ]
+            }
+          ],
+          "result": "$steps.identity"
+        },
+        "descriptor": {
+          "direction": "mint-lp-token-from-native",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$binding.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$binding.tokenOut"
+            ]
+          },
+          "allowNativeToken": true
+        }
+      },
+      "checks": [
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenIn",
+              "$scope.tokenIn"
+            ]
+          },
+          "error": "identity input differs from edge"
+        },
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenOut",
+              "$scope.tokenOut"
+            ]
+          },
+          "error": "identity output differs from edge"
+        }
+      ]
+    },
+    {
+      "type": "independentIdentity",
+      "values": {
+        "abi": {
+          "endpointRead0": [
+            "function coins(uint256) view returns (address)"
+          ],
+          "endpointRead1": [
+            "function token() view returns (address)"
+          ]
+        }
+      },
+      "binding": {
+        "flow": {
+          "version": 1,
+          "steps": [
+            {
+              "id": "identity",
+              "requirements": {
+                "transports": [
+                  "eth-call"
+                ]
+              },
+              "requests": [
+                {
+                  "id": "identity:ep0",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "endpointRead0",
+                      "coins(uint256)",
+                      [
+                        0
+                      ]
+                    ]
+                  },
+                  "completion": "return-data"
+                },
+                {
+                  "id": "identity:ep1",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "endpointRead1",
+                      "token()",
+                      []
+                    ]
+                  },
+                  "completion": "return-data"
+                }
+              ],
+              "decode": [
+                {
+                  "let": "r",
+                  "value": {
+                    "ep0": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            {
+                              "op": "decodeCanonical",
+                              "args": [
+                                "endpointRead0",
+                                "coins(uint256)",
+                                {
+                                  "op": "get",
+                                  "args": [
+                                    {
+                                      "op": "returned",
+                                      "args": [
+                                        "identity:ep0"
+                                      ]
+                                    },
+                                    "data"
+                                  ]
+                                },
+                                0
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    "ep1": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            {
+                              "op": "decodeCanonical",
+                              "args": [
+                                "endpointRead1",
+                                "token()",
+                                {
+                                  "op": "get",
+                                  "args": [
+                                    {
+                                      "op": "returned",
+                                      "args": [
+                                        "identity:ep1"
+                                      ]
+                                    },
+                                    "data"
+                                  ]
+                                },
+                                0
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "return": {
+                    "direction": "mint-token-from-coin0",
+                    "tokenIn": "$r.ep0",
+                    "tokenOut": "$r.ep1"
+                  }
+                }
+              ]
+            }
+          ],
+          "result": "$steps.identity"
+        },
+        "descriptor": {
+          "direction": "mint-token-from-coin0",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$binding.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$binding.tokenOut"
+            ]
+          },
+          "allowNativeToken": true
+        }
+      },
+      "checks": [
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenIn",
+              "$scope.tokenIn"
+            ]
+          },
+          "error": "identity input differs from edge"
+        },
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenOut",
+              "$scope.tokenOut"
+            ]
+          },
+          "error": "identity output differs from edge"
+        }
+      ]
+    },
+    {
+      "type": "independentIdentity",
+      "values": {
+        "abi": {
+          "endpointRead0": [
+            "function coins(uint256) view returns (address)"
+          ],
+          "endpointRead1": [
+            "function token() view returns (address)"
+          ]
+        }
+      },
+      "binding": {
+        "flow": {
+          "version": 1,
+          "steps": [
+            {
+              "id": "identity",
+              "requirements": {
+                "transports": [
+                  "eth-call"
+                ]
+              },
+              "requests": [
+                {
+                  "id": "identity:ep0",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "endpointRead0",
+                      "coins(uint256)",
+                      [
+                        1
+                      ]
+                    ]
+                  },
+                  "completion": "return-data"
+                },
+                {
+                  "id": "identity:ep1",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "endpointRead1",
+                      "token()",
+                      []
+                    ]
+                  },
+                  "completion": "return-data"
+                }
+              ],
+              "decode": [
+                {
+                  "let": "r",
+                  "value": {
+                    "ep0": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            {
+                              "op": "decodeCanonical",
+                              "args": [
+                                "endpointRead0",
+                                "coins(uint256)",
+                                {
+                                  "op": "get",
+                                  "args": [
+                                    {
+                                      "op": "returned",
+                                      "args": [
+                                        "identity:ep0"
+                                      ]
+                                    },
+                                    "data"
+                                  ]
+                                },
+                                0
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    "ep1": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            {
+                              "op": "decodeCanonical",
+                              "args": [
+                                "endpointRead1",
+                                "token()",
+                                {
+                                  "op": "get",
+                                  "args": [
+                                    {
+                                      "op": "returned",
+                                      "args": [
+                                        "identity:ep1"
+                                      ]
+                                    },
+                                    "data"
+                                  ]
+                                },
+                                0
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "return": {
+                    "direction": "mint-token-from-coin1",
+                    "tokenIn": "$r.ep0",
+                    "tokenOut": "$r.ep1"
+                  }
+                }
+              ]
+            }
+          ],
+          "result": "$steps.identity"
+        },
+        "descriptor": {
+          "direction": "mint-token-from-coin1",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$binding.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$binding.tokenOut"
+            ]
+          },
+          "allowNativeToken": true
+        }
+      },
+      "checks": [
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenIn",
+              "$scope.tokenIn"
+            ]
+          },
+          "error": "identity input differs from edge"
+        },
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenOut",
+              "$scope.tokenOut"
+            ]
+          },
+          "error": "identity output differs from edge"
+        }
+      ]
+    },
+    {
+      "type": "independentIdentity",
+      "values": {
+        "abi": {
+          "endpointRead0": [
+            "function token() view returns (address)"
+          ]
+        }
+      },
+      "binding": {
+        "flow": {
+          "version": 1,
+          "steps": [
+            {
+              "id": "identity",
+              "requirements": {
+                "transports": [
+                  "eth-call"
+                ]
+              },
+              "requests": [
+                {
+                  "id": "identity:ep0",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "endpointRead0",
+                      "token()",
+                      []
+                    ]
+                  },
+                  "completion": "return-data"
+                }
+              ],
+              "decode": [
+                {
+                  "let": "r",
+                  "value": {
+                    "ep0": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            {
+                              "op": "decodeCanonical",
+                              "args": [
+                                "endpointRead0",
+                                "token()",
+                                {
+                                  "op": "get",
+                                  "args": [
+                                    {
+                                      "op": "returned",
+                                      "args": [
+                                        "identity:ep0"
+                                      ]
+                                    },
+                                    "data"
+                                  ]
+                                },
+                                0
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "return": {
+                    "direction": "mint-token-from-native",
+                    "tokenIn": "0x0000000000000000000000000000000000000000",
+                    "tokenOut": "$r.ep0"
+                  }
+                }
+              ]
+            }
+          ],
+          "result": "$steps.identity"
+        },
+        "descriptor": {
+          "direction": "mint-token-from-native",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$binding.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$binding.tokenOut"
+            ]
+          },
+          "allowNativeToken": true
+        }
+      },
+      "checks": [
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenIn",
+              "$scope.tokenIn"
+            ]
+          },
+          "error": "identity input differs from edge"
+        },
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenOut",
+              "$scope.tokenOut"
+            ]
+          },
+          "error": "identity output differs from edge"
+        }
+      ]
+    },
+    {
+      "type": "execution",
+      "resourceValues": {
+        "inputs": [
+          "sqlEdge"
+        ]
       },
       "routes": {
         "directions": [
           {
-            "id": "mint",
+            "id": "mint-lp",
+            "enabled": true,
             "tokenIn": "$descriptor.tokenIn",
             "tokenOut": "$descriptor.tokenOut",
             "taxonomy": {
               "slotKind": "protocol",
-              "protocolAction": "convert"
-            },
-            "executionAssets": {
-              "input": {
-                "op": "if",
-                "args": [
-                  {
-                    "op": "sameAddress",
-                    "args": [
-                      "$descriptor.coin",
-                      "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
-                    ]
-                  },
-                  "native",
-                  "erc20"
-                ]
-              },
-              "output": "erc20"
+              "protocolAction": "mint"
             }
           }
-        ]
-      },
-      "dependencies": [
-        "$descriptor.lp",
-        {
-          "op": "if",
-          "args": [
-            {
-              "op": "sameAddress",
-              "args": [
-                "$descriptor.coin",
-                "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
-              ]
-            },
-            "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
-            "$descriptor.coin"
-          ]
-        },
-        {
-          "op": "if",
-          "args": [
-            {
-              "op": "defined",
-              "args": [
-                "$descriptor.basePool"
-              ]
-            },
-            "$descriptor.basePool",
-            "$target"
-          ]
+        ],
+        "resource": {
+          "target": "$descriptor.target"
         }
-      ],
+      },
       "execution": {
         "version": 2,
+        "requireCanonicalSource": true,
         "settlement": {
-          "directOutput": true,
-          "directOutputWhen": {
-            "op": "not",
-            "args": [
-              {
-                "op": "eq",
-                "args": [
-                  "$route.executionAssets.input",
-                  "native"
-                ]
-              }
-            ]
-          }
+          "directOutput": true
         },
         "protectedAddresses": [
           "$target",
@@ -3190,15 +1816,110 @@
         ],
         "steps": [
           {
-            "id": "executeErc20",
+            "id": "coin0",
+            "static": true,
+            "call": {
+              "target": "$target",
+              "signature": "function coins(uint256) view returns (address)",
+              "args": [
+                0
+              ],
+              "save": {
+                "coin0": 0
+              }
+            }
+          },
+          {
+            "id": "coin1",
+            "static": true,
+            "call": {
+              "target": "$target",
+              "signature": "function coins(uint256) view returns (address)",
+              "args": [
+                1
+              ],
+              "save": {
+                "coin1": 0
+              }
+            }
+          },
+          {
+            "id": "amounts",
+            "math": {
+              "model": "deposit2Amounts",
+              "inputs": {
+                "amountIn": {
+                  "runtime": "amountIn"
+                },
+                "tokenIn": {
+                  "op": "uint",
+                  "args": [
+                    "$route.tokenIn"
+                  ]
+                },
+                "coin0": {
+                  "runtime": "coin0"
+                },
+                "coin1": {
+                  "runtime": "coin1"
+                }
+              },
+              "outputs": {
+                "amt0": "amt0",
+                "amt1": "amt1",
+                "matched": "matched"
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "matched"
+                  },
+                  "operator": "eq",
+                  "right": 1
+                }
+              ]
+            }
+          },
+          {
+            "id": "depositNative",
+            "when": {
+              "op": "sameAddress",
+              "args": [
+                "$route.tokenIn",
+                "0x0000000000000000000000000000000000000000"
+              ]
+            },
+            "call": {
+              "target": "$target",
+              "signature": "function add_liquidity(uint256[2], uint256, bool, address) payable",
+              "args": [
+                [
+                  {
+                    "runtime": "amt0"
+                  },
+                  {
+                    "runtime": "amt1"
+                  }
+                ],
+                "$minAmountOut",
+                true,
+                "$recipient"
+              ],
+              "value": {
+                "runtime": "amountIn"
+              }
+            }
+          },
+          {
+            "id": "depositErc20",
             "when": {
               "op": "not",
               "args": [
                 {
-                  "op": "eq",
+                  "op": "sameAddress",
                   "args": [
-                    "$route.executionAssets.input",
-                    "native"
+                    "$route.tokenIn",
+                    "0x0000000000000000000000000000000000000000"
                   ]
                 }
               ]
@@ -3207,172 +1928,60 @@
               "token": "$route.tokenIn",
               "spender": "$target",
               "mode": "exact-clear",
-              "requireBool": false,
               "verifyAllowance": true
             },
             "call": {
               "target": "$target",
-              "signature": "function add_liquidity(uint256[2],uint256,bool,address)",
+              "signature": "function add_liquidity(uint256[2], uint256, bool, address)",
               "args": [
                 [
                   {
-                    "op": "uint",
-                    "args": [
-                      "0"
-                    ]
+                    "runtime": "amt0"
                   },
                   {
-                    "runtime": "amountIn"
+                    "runtime": "amt1"
                   }
                 ],
                 "$minAmountOut",
                 false,
                 "$recipient"
-              ],
-              "value": {
-                "op": "uint",
-                "args": [
-                  "0"
-                ]
-              }
-            }
-          },
-          {
-            "id": "executeNative",
-            "call": {
-              "target": "$target",
-              "signature": "function add_liquidity(uint256[2],uint256,bool,address)",
-              "args": [
-                [
-                  {
-                    "op": "uint",
-                    "args": [
-                      "0"
-                    ]
-                  },
-                  {
-                    "runtime": "amountIn"
-                  }
-                ],
-                "$minAmountOut",
-                false,
-                "$recipient"
-              ],
-              "value": {
-                "op": "if",
-                "args": [
-                  {
-                    "op": "eq",
-                    "args": [
-                      "$route.executionAssets.input",
-                      "native"
-                    ]
-                  },
-                  {
-                    "runtime": "amountIn"
-                  },
-                  {
-                    "op": "uint",
-                    "args": [
-                      "0"
-                    ]
-                  }
-                ]
-              }
-            },
-            "when": {
-              "op": "eq",
-              "args": [
-                "$route.executionAssets.input",
-                "native"
               ]
             }
           }
         ],
         "effects": [
           {
-            "op": "if",
-            "args": [
-              {
-                "op": "eq",
-                "args": [
-                  {
-                    "op": "if",
-                    "args": [
-                      {
-                        "op": "sameAddress",
-                        "args": [
-                          "$descriptor.coin",
-                          "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
-                        ]
-                      },
-                      "native",
-                      "erc20"
-                    ]
-                  },
-                  "native"
-                ]
-              },
-              [
-                {
-                  "kind": "debit",
-                  "asset": "native",
-                  "account": "$executor",
-                  "equals": {
-                    "runtime": "amountIn"
-                  }
-                }
-              ],
-              [
-                {
-                  "kind": "debit",
-                  "token": "$route.tokenIn",
-                  "account": "$executor",
-                  "equals": {
-                    "runtime": "amountIn"
-                  }
-                }
-              ]
-            ]
+            "kind": "debit",
+            "token": "$route.tokenIn",
+            "account": "$executor",
+            "equals": {
+              "runtime": "amountIn"
+            }
           },
           {
-            "op": "if",
-            "args": [
-              {
-                "op": "eq",
-                "args": [
-                  "erc20",
-                  "native"
-                ]
-              },
-              [
-                {
-                  "kind": "credit",
-                  "asset": "native",
-                  "account": "$executor",
-                  "minimum": "$minAmountOut"
-                }
-              ],
-              [
-                {
-                  "kind": "credit",
-                  "token": "$route.tokenOut",
-                  "account": "$recipient",
-                  "minimum": "$minAmountOut"
-                }
-              ]
-            ]
+            "kind": "credit",
+            "token": "$route.tokenOut",
+            "account": "$recipient",
+            "minimum": "$minAmountOut"
           },
           {
-            "kind": "unchanged-native",
+            "kind": "unchanged-token",
+            "token": "$route.tokenIn",
+            "account": "$recipient",
             "when": {
-              "op": "not",
+              "op": "and",
               "args": [
+                "$externalRecipient",
                 {
-                  "op": "eq",
+                  "op": "not",
                   "args": [
-                    "$route.executionAssets.input",
-                    "native"
+                    {
+                      "op": "sameAddress",
+                      "args": [
+                        "$route.tokenIn",
+                        "0x0000000000000000000000000000000000000000"
+                      ]
+                    }
                   ]
                 }
               ]
@@ -3385,17 +1994,208 @@
             "when": "$externalRecipient"
           },
           {
-            "kind": "unchanged-token",
-            "token": "$route.tokenIn",
-            "account": "$recipient",
-            "when": "$externalRecipient"
+            "kind": "unchanged-native",
+            "when": {
+              "op": "not",
+              "args": [
+                {
+                  "op": "sameAddress",
+                  "args": [
+                    "$route.tokenIn",
+                    "0x0000000000000000000000000000000000000000"
+                  ]
+                }
+              ]
+            }
           }
         ]
       },
-      "meta": {
-        "sourceFamily": "curve-lp",
-        "migrationKey": "curve-lp:fixed2:booleanReceiver:mint:1",
-        "sourceCommit": "fdb859a9b9b606a38c3b7afa52452752849ee465"
+      "runtimeMath": {
+        "version": 1,
+        "entries": {
+          "deposit2Amounts": {
+            "model": "curve:crypto-deposit-2coin-amounts",
+            "version": 1
+          }
+        },
+        "models": [
+          {
+            "id": "curve:crypto-deposit-2coin-amounts",
+            "version": 1,
+            "inputs": [
+              "amountIn",
+              "coin0",
+              "coin1",
+              "tokenIn"
+            ],
+            "outputs": [
+              "amt0",
+              "amt1",
+              "matched"
+            ],
+            "operations": [
+              {
+                "name": "inZ",
+                "op": "eq",
+                "left": {
+                  "input": "tokenIn"
+                },
+                "right": {
+                  "constant": "0"
+                }
+              },
+              {
+                "name": "inW",
+                "op": "mul",
+                "left": {
+                  "local": "inZ"
+                },
+                "right": {
+                  "constant": "1097077688018008265106216665536940668749033598146"
+                }
+              },
+              {
+                "name": "tInW",
+                "op": "add",
+                "left": {
+                  "input": "tokenIn"
+                },
+                "right": {
+                  "local": "inW"
+                }
+              },
+              {
+                "name": "c0E",
+                "op": "eq",
+                "left": {
+                  "input": "coin0"
+                },
+                "right": {
+                  "constant": "1364068194842176056990105843868530818345537040110"
+                }
+              },
+              {
+                "name": "c1E",
+                "op": "eq",
+                "left": {
+                  "input": "coin1"
+                },
+                "right": {
+                  "constant": "1364068194842176056990105843868530818345537040110"
+                }
+              },
+              {
+                "name": "is0W",
+                "op": "eq",
+                "left": {
+                  "input": "coin0"
+                },
+                "right": {
+                  "local": "tInW"
+                }
+              },
+              {
+                "name": "is0E",
+                "op": "mul",
+                "left": {
+                  "local": "inZ"
+                },
+                "right": {
+                  "local": "c0E"
+                }
+              },
+              {
+                "name": "is0",
+                "op": "add",
+                "left": {
+                  "local": "is0W"
+                },
+                "right": {
+                  "local": "is0E"
+                }
+              },
+              {
+                "name": "is1W",
+                "op": "eq",
+                "left": {
+                  "input": "coin1"
+                },
+                "right": {
+                  "local": "tInW"
+                }
+              },
+              {
+                "name": "is1E",
+                "op": "mul",
+                "left": {
+                  "local": "inZ"
+                },
+                "right": {
+                  "local": "c1E"
+                }
+              },
+              {
+                "name": "is1",
+                "op": "add",
+                "left": {
+                  "local": "is1W"
+                },
+                "right": {
+                  "local": "is1E"
+                }
+              },
+              {
+                "name": "matched",
+                "op": "add",
+                "left": {
+                  "local": "is0"
+                },
+                "right": {
+                  "local": "is1"
+                }
+              },
+              {
+                "name": "amt0",
+                "op": "mul",
+                "left": {
+                  "input": "amountIn"
+                },
+                "right": {
+                  "local": "is0"
+                }
+              },
+              {
+                "name": "amt1",
+                "op": "mul",
+                "left": {
+                  "input": "amountIn"
+                },
+                "right": {
+                  "local": "is1"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "refreshPolicy": "on-touch",
+      "sourceRefreshPolicy": "on-touch",
+      "projection": {
+        "descriptor": {
+          "allowNativeToken": true,
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenOut"
+            ]
+          }
+        }
       }
     }
   ]

@@ -4,7 +4,7 @@
   "signature": "function add_liquidity(uint256[3], uint256, address)",
   "domain": "protocol",
   "activation": {
-    "enabled": true,
+    "enabled": false,
     "envKey": "SEARCHER_FAMILY_SELECTOR_75B96ABC_ENABLED"
   },
   "directState": {
@@ -20,7 +20,7 @@
       "asset-transfer-endpoint"
     ],
     "unclassifiedWatch": "each-block",
-    "discoveryRuleHash": "c9d1e17e2c51ef95ad9a69f7853dd1468297e0851e7c7bb5bcbaf5f0279de95e"
+    "discoveryRuleHash": "b1abc7113f610a837bad196855dab5f5209dd185a64c042ce2bd3a7c3310400f"
   },
   "programs": [
     {

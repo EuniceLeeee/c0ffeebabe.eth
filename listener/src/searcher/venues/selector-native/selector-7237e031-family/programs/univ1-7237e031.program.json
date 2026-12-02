@@ -1,0 +1,48 @@
+{
+  "format": "selector-program/v1",
+  "id": "univ1-7237e031",
+  "allowNativeToken": true,
+  "route": {
+    "id": "sell"
+  },
+  "directOutput": true,
+  "contextChecks": [
+    {
+      "condition": {
+        "op": "sameAddress",
+        "args": [
+          "$route.tokenOut",
+          "0x0000000000000000000000000000000000000000"
+        ]
+      },
+      "error": "tokenToEthTransferInput requires native ETH tokenOut (0x0)"
+    }
+  ],
+  "steps": [
+    {
+      "id": "sellSwap",
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "verifyAllowance": true
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function tokenToEthTransferInput(uint256, uint256, uint256, address) returns (uint256)",
+        "args": [
+          {
+            "runtime": "amountIn"
+          },
+          1,
+          "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+          "$recipient"
+        ],
+        "save": {
+          "boughtEth": 0
+        }
+      }
+    }
+  ],
+  "creditReturn": "boughtEth"
+}

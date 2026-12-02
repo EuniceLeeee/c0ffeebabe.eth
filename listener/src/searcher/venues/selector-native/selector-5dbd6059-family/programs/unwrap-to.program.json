@@ -30,10 +30,8 @@
             "left": {
               "runtime": "converted"
             },
-            "operator": "eq",
-            "right": {
-              "runtime": "amountIn"
-            }
+            "operator": "gte",
+            "right": 1
           }
         ]
       }
@@ -53,7 +51,7 @@
       "token": "$route.tokenOut",
       "account": "$recipient",
       "equals": {
-        "runtime": "amountIn"
+        "runtime": "converted"
       },
       "minimum": "$minAmountOut"
     },

@@ -16,10 +16,6 @@
         {
           "call": "function hook() view returns (address)",
           "equals": "0x0000000000000000000000000000000000000000"
-        },
-        {
-          "call": "function creatorFeeBps() view returns (uint256)",
-          "equals": 0
         }
       ]
     },
@@ -31,10 +27,6 @@
         {
           "call": "function hook() view returns (address)",
           "equals": "0x0000000000000000000000000000000000000000"
-        },
-        {
-          "call": "function creatorFeeBps() view returns (uint256)",
-          "equals": 0
         }
       ]
     }

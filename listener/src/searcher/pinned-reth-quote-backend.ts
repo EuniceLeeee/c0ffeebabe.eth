@@ -1240,9 +1240,14 @@ export class PinnedRethQuoteBackend
           // Deliberately BEFORE JSON-RPC response processing. A provider can
           // return any error code/message; only a physical read failure here
           // with Node's typed code is eligible for the existing batch budget.
-          if (this.options.retryRpcThrottle && !wireSignal.aborted &&
-              (method === "eth_call" || method === "eth_getCode") &&
-              err instanceof Error && (err as NodeJS.ErrnoException).code === "ECONNRESET") {
+          if (
+            this.options.retryRpcThrottle &&
+            !wireSignal.aborted &&
+            (method === "eth_call" || method === "eth_getCode") &&
+            err instanceof Error &&
+            ((err as NodeJS.ErrnoException).code === "ECONNRESET" ||
+              (err as NodeJS.ErrnoException).code === "EPIPE")
+          ) {
             throw new PinnedReadConnectionReset(err);
           }
           throw err;

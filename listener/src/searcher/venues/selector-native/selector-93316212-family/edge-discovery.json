@@ -1,0 +1,16 @@
+{
+  "type": "familyModule",
+  "source": {
+    "eventTopic0": "0x0874b2d545cb271cdbda4e093020c452328b24af12382ed62c4d00f5c26709db",
+    "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+    "inputs": [
+      "0x93316212",
+      "0xa9059cbb",
+      "0x23b872dd"
+    ],
+    "outputs": [
+      "0x93316212",
+      "0xa9059cbb"
+    ]
+  }
+}

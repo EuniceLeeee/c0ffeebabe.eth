@@ -11,6 +11,11 @@
       "id": "sell",
       "tokenIn": "function coin() view returns (address)",
       "tokenOut": "function zero1() view returns (address)"
+    },
+    {
+      "id": "sell-usds",
+      "tokenIn": "function coin() view returns (address)",
+      "tokenOut": "function usds() view returns (address)"
     }
   ]
 }

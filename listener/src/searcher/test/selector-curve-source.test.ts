@@ -43,10 +43,16 @@ for (const spec of BATCH2) {
     const def = normalize(compiled);
     const execEntries = selectExecutionPrograms(def);
     const single = execEntries.length > 1
-      ? execEntries.find(e => Object.hasOwn(e.program.runtimeMath?.entries ?? {}, "pairIndices"))!
+      ? execEntries.find(
+          e => Object.hasOwn(e.program.runtimeMath?.entries ?? {}, "pairIndices")
+            || Object.hasOwn(e.program.runtimeMath?.entries ?? {}, "coinIndices"),
+        )!
       : selectSingleExecution(def);
     assert(single);
-    assert.equal(def.programs.filter(p => p.type === "independentIdentity").length, spec.tri ? 6 : 2);
+    assert.equal(
+      def.programs.filter(p => p.type === "independentIdentity").length,
+      spec.tag === "65b2489b" || spec.tag === "e2ad025a" ? 12 : spec.tri ? 6 : 2,
+    );
 
     const abi = new Interface([
       execSrc.signature,

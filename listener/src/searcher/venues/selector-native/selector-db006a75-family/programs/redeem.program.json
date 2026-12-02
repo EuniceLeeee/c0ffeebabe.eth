@@ -1,13 +1,10 @@
 {
   "format": "selector-program/v1",
   "id": "redeem",
+  "allowNativeToken": true,
   "route": {
     "protocolAction": "redeem"
   },
-  "protectedAddresses": [
-    "$target",
-    "$route.tokenOut"
-  ],
   "callerOnlyError": "compound cToken redeem pays executor only",
   "steps": [
     {
@@ -35,6 +32,5 @@
       }
     }
   ],
-  "creditAccount": "$recipient",
-  "unchangedNative": true
+  "creditAccount": "$recipient"
 }

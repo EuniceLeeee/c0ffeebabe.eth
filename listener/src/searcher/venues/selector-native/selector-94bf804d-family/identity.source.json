@@ -8,6 +8,11 @@
       "id": "mint",
       "tokenIn": "function asset() view returns (address)",
       "tokenOut": "$target"
+    },
+    {
+      "id": "frax-custodian-mint",
+      "tokenIn": "function asset() view returns (address)",
+      "tokenOut": "function frxUSD() view returns (address)"
     }
   ]
 }

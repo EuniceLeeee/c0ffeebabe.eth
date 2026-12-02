@@ -10,17 +10,18 @@ const inSubtree=(n,l)=>{const os=l&&n._ctxOwners?.get(l);if(!os)return false;for
 export function discover(n,c,ctx){
  if(n.kind!=='call'||n.selector!==selector)return;
  n._ctxOwners=ctx.owners;
- const ev=ctx.uniqueLog(n,eventTopic0,(f,l)=>f===n&&l.emitter===n.target&&l.topics.length===2&&l.data?.length===2+4*64);
+ const ev=ctx.uniqueLog(n,eventTopic0,(f,l)=>f===n&&l.emitter===n.target&&l.topics.length===2&&(l.data?.length===2+3*64||l.data?.length===2+4*64));
  if(!ev)return;
  const amtIn=uint(word(ev.data,0)),amtOut=uint(word(ev.data,1));
  if(!amtIn||!amtOut)return;
+ const recArg=addr(argWord(n.input,2));
  const ins=[],outs=[];
  for(const l of ctx.byTopic.get(transferTopic)??[]){
   if(!inSubtree(n,l)||l.topics.length!==3||l.data?.length!==66)continue;
   const from=topicAddr(l.topics[1]),to=topicAddr(l.topics[2]),v=uint(word(l.data,0));
   if(!from||!to||from===to||!v)continue;
   if(from===n.sender&&(to===n.target||to===zero)&&v===amtIn)ins.push({log:l,token:l.emitter,amount:v});
-  if((from===n.target||from===zero)&&to!==n.target&&to!==zero&&v===amtOut)outs.push({log:l,token:l.emitter,amount:v});
+  if((from===n.target||from===zero||(recArg&&recArg!==zero&&to===recArg))&&to!==n.target&&to!==zero&&v===amtOut)outs.push({log:l,token:l.emitter,amount:v});
  }
  if(ins.length!==1||outs.length!==1||ins[0].token===outs[0].token)return;
  const i=ins[0],o=outs[0];

@@ -133,6 +133,7 @@ test("0x2e1a7d4d discovers and executes both WETH9.withdraw (WETH -> 0x0) and Se
 
 test("0x48c89491 UniV4 native ETH <-> WETH pool compiles distinct directions without asset collapse", () => {
   const v4Def = defOf("0x48c89491");
+  assert(v4Def.domain === "swap");
   const tuple = [ZeroAddress, WETH, "500", "10", ZeroAddress];
   const poolId = keccak256(AbiCoder.defaultAbiCoder().encode(["address", "address", "uint24", "int24", "address"], tuple));
   const recipes = compileSqlExecutionParamPlan(v4Def).recipes.map(({ index, requirements }) => ({
@@ -309,7 +310,7 @@ test("startup prefix and closed-loop settlement execute WETH -> 0x0 -> Token -> 
       ]),
     },
     children: [],
-  } as any, EXECUTOR);
+  } as any, EXECUTOR, new Uint8Array());
   assert.equal(flowEncoded[0], 0x0e, "native ETH flow must encode to 0x0e RuntimeAmountKernel");
   inspectRuntime(hexlify(flowEncoded.slice(36)), 1000n, { nativeBalance: () => ethBal, call: hostCall }, { output: true });
   assert.equal(ethBal, 5200n);
@@ -342,7 +343,7 @@ test("startup prefix and closed-loop settlement execute WETH -> 0x0 -> Token -> 
       ]),
     },
     children: [],
-  } as any, EXECUTOR);
+  } as any, EXECUTOR, new Uint8Array());
   assert.equal(threeHopEncoded[0], 0x0e);
   inspectRuntime(hexlify(threeHopEncoded.slice(36)), 1000n, { nativeBalance: () => ethBal, call: hostCall }, { output: true });
   assert.equal(wethBal, 1400n);

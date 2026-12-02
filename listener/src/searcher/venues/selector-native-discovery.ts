@@ -1,15 +1,15 @@
 import {selectorExecutionPrograms,selectorProgramProjection,findExecutionProgram} from "./selector-program-role.js";
-import { EventFragment, keccak256 } from "ethers";
+import { EventFragment, keccak256, toUtf8Bytes } from "ethers";
 import { instanceKey, lineageId } from "./adapter-family-identifiers.js";
 import type { DiscoverySemantics, FamilyManifest, FamilyCandidate, LogPattern } from "./adapter-family-plugin.js";
 import type { ReadySelectorCensusTransaction } from "../ready-selector-census.js";
 import { hashCanonical, type CanonicalValue } from "./canonical-value.js";
 import { selectorObservedCallResources, type SelectorObservedCallScope } from "./selector-execution-observation.js";
-import { hasSqlPairBinding } from "./selector-native-edge-price.js";
+import { hasSqlPairBindingShape as hasSqlPairBinding } from "./selector-sql-pair-shape.js";
 import type { SelectorAbiValue, SelectorImmutableParameter } from "./selector-execution-keys.js";
-import { assertVerifiedSelectorSourceCall, type VerifiedSelectorSourceCall } from "./selector-source-call-witness.js";
+import { assertVerifiedSelectorSourceCall, type VerifiedSelectorSourceCall } from "./selector-source-call-witness-seal.js";
 import type { CanonicalSource } from "./adapter-request-program.js";
-import {assertSelectorSourceIdentity,isDirectSelectorSourceIdentity,type SelectorSourceIdentity} from './selector-source-identity.js';
+import {assertSelectorSourceIdentity,isDirectSelectorSourceIdentity,type SelectorSourceIdentity} from './selector-source-identity-seal.js';
 import type {SqlLiveEdgeCoordinates} from './selector-native-sql-live-binding.js';
 import { freezeSelectorNative, normalizeSelectorNativeExecutionDefinition, selectorNativeFamilyId, selectorNativeProgramKey,
   type SelectorNativeExecutionDefinition } from "./selector-native-definition.js";
@@ -285,7 +285,7 @@ export function compileSelectorNativeDiscovery(raw: unknown): { manifest: Family
           const candidate=decodeState(input,pattern.key,target)!;
           let codeHash:string;
           if(candidate.candidateKind==="selector-native-source-identity"&&candidate.identity!==null&&isDirectSelectorSourceIdentity(candidate.identity)){
-            codeHash=keccak256(Buffer.from(`direct-source-execution:${source.number}:${source.hash.toLowerCase()}:${source.generation}:${target}`));
+            codeHash=keccak256(toUtf8Bytes(`direct-source-execution:${source.number}:${source.hash.toLowerCase()}:${source.generation}:${target}`));
           }else{
             const code=await provider.getCode(target,source.number);
             if(!/^0x(?:[0-9a-f]{2})+$/i.test(code))return {status:"failed" as const,reason:"candidate has no deployed code"};

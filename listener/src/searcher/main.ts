@@ -1,4 +1,5 @@
 import { initializeSqlLiveProducer } from "./sql-live-intake.js";
+import { assertProtocolAcceptanceLaunchReady } from "./protocol-acceptance-receipt.js";
 import { guardSqlSelectedAuthority } from "./sql-live-selected-authority.js";
 import { startupPriceSessions, type SqlStartupPriceTrials } from "./sql-startup-price-sessions.js";
 import { defaultProgramBindingStore } from "./venues/selector-program-bindings.js";
@@ -14,7 +15,7 @@ import { createBlockScanActivityTransport } from "./blockscan-activity-transport
 import { startupRevertFilterEnabled } from "./blockscan-startup-filter.js";
 import { writeEffectiveMidProgress } from "./effective-mid-progress-file.js";
 import { dirname, isAbsolute, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { ethers } from "ethers";
 import { resolveProfitMode, validatePositiveGrossProfitMode, type ProfitMode } from "../shared/profit-mode.js";
 import "../shared/adapters/index.js";
@@ -1242,7 +1243,7 @@ export function createBlockScanPriceRuntime(input: {
                 reference: request.reference, maxInputPathHops,
                 entryTokens: input.entryTokens,
                 edges: quoteEdges, control: effectiveControl,
-                prepareQuote: sessions.prepareQuote, sessionFor: sessions.sessionFor,
+                prepareQuote: sessions.prepareInnerQuote, sessionFor: sessions.sessionFor,
               });
               if (simulated !== undefined) { status = "simulated";simulatedReturns++; return simulated; }
               if (request.edge.executionVerification === "startup-simulation") {
@@ -1633,7 +1634,12 @@ async function main(): Promise<void> {
       simulator: isolatedSimulator,
       ...forkPreparation(isolatedState),
     });
-    for (let worker = 1; worker < blockScanSolveConcurrency; worker++) {
+    for (
+      let worker = 1;
+      (blockScanFinalSimulationMethod === "anvil" || blockScanNMinusOneFallback) &&
+      worker < blockScanSolveConcurrency;
+      worker++
+    ) {
       const port = blockScanAnvilPort + worker;
       const workerState = new AnvilStateBackend(
         config.rpcUrl,
@@ -1947,6 +1953,14 @@ async function main(): Promise<void> {
   };
   // SQL is the production input, not an alternate execution lane. The objects
   // returned here feed the same head loop, reject cache, solver and final sim.
+  if (process.env.SEARCHER_PROTOCOL_ACCEPTANCE_RECEIPT_PATH) {
+    assertProtocolAcceptanceLaunchReady({
+      venuesRoot: fileURLToPath(new URL("./venues/selector-native", import.meta.url)),
+      receiptPath: process.env.SEARCHER_PROTOCOL_ACCEPTANCE_RECEIPT_PATH,
+      currentHead: discoveryToBlock,
+      environment: process.env,
+    });
+  }
   const sqlProducer = await initializeSqlLiveProducer({
     env: process.env, provider, executionIdentity, currentHead: discoveryToBlock,
     scheduler: blockScanRethTransportScheduler, expectedHeadHash: startupDexSourceBlockHash, rpcUrl: config.rpcUrl,
@@ -2028,7 +2042,7 @@ async function main(): Promise<void> {
   const blockScanSimRejects = new BlockScanSimRejectCache();
   let continuationWriter: LivePricingContinuationWriter | undefined;
   const startupExecutionPreflight = blockScanRethTransportScheduler ? createBlockScanStartupExecutionPreflight({ ...executionIdentity,
-    simRejects: blockScanSimRejects, concurrency: 32,
+    simRejects: blockScanSimRejects, concurrency: 512,
     filterTargetReverts: startupRevertFilterEnabled(process.env.SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER ?? "1"),
     simulateStandalone: createStartupNodeSimulation({ rpcUrl: config.rpcUrl, chainId: blockScanChainId,
       ...executionIdentity, executorRuntimeCode: finalSimulationExecutorRuntimeCode,
@@ -2656,7 +2670,8 @@ async function main(): Promise<void> {
     }),
     directFinalSimulation: enableBlockScan && blockScanFinalSimulationMethod === "eth_simulateV1"
       ? Object.assign(new EthSimulateV1Simulator(config.rpcUrl, executionIdentity.executor, executionIdentity.transactionOrigin,
-          finalSimulationExecutorRuntimeCode, rawExecutionEntry, chainDiagnosticCode),
+          finalSimulationExecutorRuntimeCode, rawExecutionEntry, chainDiagnosticCode,
+          { solverBatchProbe: process.env.SEARCHER_SOLVER_BATCH_PROBE !== "0" }),
           { concurrency: blockScanFinalSimulationConcurrency })
       : undefined,
     rpcUrl: config.rpcUrl,

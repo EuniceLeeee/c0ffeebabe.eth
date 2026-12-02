@@ -16,6 +16,31 @@
       "id": "wrap-wsteth",
       "tokenIn": "function stETH() view returns (address)",
       "tokenOut": "$target"
+    },
+    {
+      "id": "wrap-underlying",
+      "tokenIn": "function underlying() view returns (address)",
+      "tokenOut": "$target"
+    },
+    {
+      "id": "wrap-asset",
+      "tokenIn": "function asset() view returns (address)",
+      "tokenOut": "$target"
+    },
+    {
+      "id": "wrap-usdy",
+      "tokenIn": "function usdy() view returns (address)",
+      "tokenOut": "$target"
+    },
+    {
+      "id": "wrap-ash",
+      "tokenIn": "function ash() view returns (address)",
+      "tokenOut": "$target"
+    },
+    {
+      "id": "wrap-vending-machine",
+      "tokenIn": "function wrappedToken() view returns (address)",
+      "tokenOut": "function tToken() view returns (address)"
     }
   ]
 }

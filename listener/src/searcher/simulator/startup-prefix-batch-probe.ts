@@ -354,13 +354,24 @@ export function decodeStartupBatchReturnData(
           data,
         });
       }
-      out.push({
-        ok: true,
-        gasUsed,
-        returnData: "0x",
-        receipts: startupPrefixReceipts(syntheticLogs, compiled),
-        nearGasCap: false,
-      });
+      try {
+        out.push({
+          ok: true,
+          gasUsed,
+          returnData: "0x",
+          receipts: startupPrefixReceipts(syntheticLogs, compiled),
+          nearGasCap: false,
+        });
+      } catch {
+        // Fallback to standalone simulation if an item returned ok=1 with incomplete receipts.
+        out.push({
+          ok: false,
+          gasUsed,
+          returnData: "0x",
+          receipts: [],
+          nearGasCap: true,
+        });
+      }
     } else {
       if (128 + countOrSize > slice.length) {
         throw new Error("truncated BatchProbe revert payload");

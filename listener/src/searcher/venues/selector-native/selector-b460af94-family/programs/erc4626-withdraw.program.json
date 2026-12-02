@@ -8,6 +8,7 @@
   "directOutput": true,
   "protectedAddresses": [
     "$target",
+    "$route.tokenIn",
     "$route.tokenOut"
   ],
   "steps": [
@@ -38,6 +39,24 @@
     },
     {
       "id": "withdraw",
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "verifyAllowance": true,
+        "when": {
+          "op": "not",
+          "args": [
+            {
+              "op": "sameAddress",
+              "args": [
+                "$route.tokenIn",
+                "$target"
+              ]
+            }
+          ]
+        }
+      },
       "call": {
         "target": "$target",
         "signature": "function withdraw(uint256, address, address) returns (uint256)",
@@ -54,11 +73,11 @@
         "checks": [
           {
             "left": {
-              "runtime": "burnedShares"
-            },
-            "operator": "eq",
-            "right": {
               "runtime": "amountIn"
+            },
+            "operator": "gte",
+            "right": {
+              "runtime": "burnedShares"
             }
           }
         ]
@@ -70,7 +89,7 @@
       "kind": "debit",
       "token": "$route.tokenIn",
       "account": "$executor",
-      "equals": {
+      "maximum": {
         "runtime": "amountIn"
       }
     },

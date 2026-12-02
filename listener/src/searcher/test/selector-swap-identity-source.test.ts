@@ -27,7 +27,7 @@ async function run(tag:string,pool:string,answer:Answer,tokenIn=t0,tokenOut=t1,p
  const def=normalize(load(tag,'selector-'+tag+'.json')),idSource=load(tag,'identity.source.json');
  assert.equal(idSource.format,'identity-options/v1');
  const legs=selectorExecutionPrograms(def);
- assert.equal(legs.length,tag==='128acb08'?2:1);
+ assert.equal(legs.length,tag==='128acb08'?2:tag==='022c0d9f'?10:1);
  for(const prog of legs){
   assert.equal(prog.type,'execution');
   assert.equal(prog.binding,undefined);

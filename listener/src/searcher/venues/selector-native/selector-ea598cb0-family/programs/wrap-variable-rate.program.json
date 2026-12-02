@@ -1,0 +1,38 @@
+{
+  "format": "selector-program/v1",
+  "id": "wrap-variable-rate",
+  "route": {
+    "protocolAction": "wrap"
+  },
+  "protectedAddresses": [
+    "$target",
+    "$route.tokenIn",
+    "$route.tokenOut"
+  ],
+  "callerOnlyError": "wrap pays executor only",
+  "debitMaximum": {
+    "runtime": "amountIn"
+  },
+  "steps": [
+    {
+      "id": "convert",
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "verifyAllowance": true
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function wrap(uint256)",
+        "args": [
+          {
+            "runtime": "amountIn"
+          }
+        ]
+      }
+    }
+  ],
+  "creditAccount": "$recipient",
+  "unchangedNative": true
+}

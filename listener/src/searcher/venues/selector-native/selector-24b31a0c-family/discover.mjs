@@ -1,5 +1,5 @@
-// Algebra / Camelot / KyberSwap Elastic: pool Swap event (or signed return pair) plus ERC20 settlement Transfer logs.
-const selector='0x24b31a0c',eventTopic0='0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67',transferTopic='0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
+// Algebra / Camelot / KyberSwap Elastic: pool Swap event (5-word V3/Kyber or 7-word Algebra) or signed return pair + Transfer logs.
+const selector='0x24b31a0c',eventTopic0='0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67',algTopic='0x121cb44ee54098b1a04743c487e7460d8dd429b27f88b1f4d4767396e1a59f79',transferTopic='0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
 const word=(d,i)=>d?.slice(2+i*64,2+(i+1)*64);
 const argWord=(d,i)=>d?.slice(10+i*64,10+(i+1)*64);
 const sint=w=>typeof w==='string'&&/^[0-9a-f]{64}$/.test(w)?BigInt.asIntN(256,BigInt('0x'+w)):undefined;
@@ -10,7 +10,10 @@ const isSub=(p,c)=>c===p||(p===''?c!=='':c.startsWith(p+','));
 export function discover(n,c,ctx){
  if(n.kind!=='call'||n.selector!==selector)return;
  const inSubtree=l=>{const os=ctx.owners?.get(l);if(!os)return true;for(const o of os)if(isSub(n.path,o.path))return true;return false;};
- const swap=ctx.uniqueLog(n,eventTopic0,(f,l)=>f===n&&l.emitter===n.target&&l.topics.length===3&&l.data?.length===2+5*64);
+ const swapV3=ctx.uniqueLog(n,eventTopic0,(f,l)=>f===n&&l.emitter===n.target&&l.topics.length===3&&l.data?.length===2+5*64);
+ const swapAlg=ctx.uniqueLog(n,algTopic,(f,l)=>f===n&&l.emitter===n.target&&l.topics.length===3&&l.data?.length===2+7*64);
+ if(swapV3&&swapAlg)return;
+ const swap=swapV3??swapAlg;
  let a0,a1;
  if(swap){
   a0=sint(word(swap.data,0));a1=sint(word(swap.data,1));

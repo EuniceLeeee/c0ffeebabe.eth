@@ -20,7 +20,7 @@
       "asset-transfer-endpoint"
     ],
     "unclassifiedWatch": "each-block",
-    "discoveryRuleHash": "5de9f50d69ee3be45bd9ee39c8bc2db522d6079962bd64f19aa40d0a28571c83"
+    "discoveryRuleHash": "834cae629a866b750c07e25d2833038db6ce53fa24bffbe075deb28b0b043838"
   },
   "programs": [
     {
@@ -157,6 +157,190 @@
       ]
     },
     {
+      "type": "independentIdentity",
+      "values": {
+        "abi": {
+          "assetRead": [
+            "function asset() view returns (address)"
+          ],
+          "frxUSDRead": [
+            "function frxUSD() view returns (address)"
+          ]
+        }
+      },
+      "binding": {
+        "flow": {
+          "version": 1,
+          "steps": [
+            {
+              "id": "identity",
+              "requirements": {
+                "transports": [
+                  "eth-call"
+                ]
+              },
+              "requests": [
+                {
+                  "id": "identity:asset",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "assetRead",
+                      "asset()",
+                      []
+                    ]
+                  },
+                  "completion": "return-data"
+                },
+                {
+                  "id": "identity:frxUSD",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "frxUSDRead",
+                      "frxUSD()",
+                      []
+                    ]
+                  },
+                  "completion": "return-data"
+                }
+              ],
+              "decode": [
+                {
+                  "let": "r",
+                  "value": {
+                    "asset": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            {
+                              "op": "decodeCanonical",
+                              "args": [
+                                "assetRead",
+                                "asset()",
+                                {
+                                  "op": "get",
+                                  "args": [
+                                    {
+                                      "op": "returned",
+                                      "args": [
+                                        "identity:asset"
+                                      ]
+                                    },
+                                    "data"
+                                  ]
+                                },
+                                0
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    "frxUSD": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            {
+                              "op": "decodeCanonical",
+                              "args": [
+                                "frxUSDRead",
+                                "frxUSD()",
+                                {
+                                  "op": "get",
+                                  "args": [
+                                    {
+                                      "op": "returned",
+                                      "args": [
+                                        "identity:frxUSD"
+                                      ]
+                                    },
+                                    "data"
+                                  ]
+                                },
+                                0
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "return": {
+                    "direction": "frax-custodian-withdraw",
+                    "asset": "$r.asset",
+                    "frxUSD": "$r.frxUSD",
+                    "tokenIn": "$r.frxUSD",
+                    "tokenOut": "$r.asset"
+                  }
+                }
+              ]
+            }
+          ],
+          "result": "$steps.identity"
+        },
+        "descriptor": {
+          "direction": "frax-custodian-withdraw",
+          "asset": {
+            "op": "address",
+            "args": [
+              "$binding.asset"
+            ]
+          },
+          "frxUSD": {
+            "op": "address",
+            "args": [
+              "$binding.frxUSD"
+            ]
+          },
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$binding.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$binding.tokenOut"
+            ]
+          }
+        }
+      },
+      "checks": [
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenIn",
+              "$scope.tokenIn"
+            ]
+          },
+          "error": "identity input differs from edge"
+        },
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenOut",
+              "$scope.tokenOut"
+            ]
+          },
+          "error": "identity output differs from edge"
+        }
+      ]
+    },
+    {
       "type": "execution",
       "resourceValues": {
         "inputs": [
@@ -188,6 +372,7 @@
         },
         "protectedAddresses": [
           "$target",
+          "$route.tokenIn",
           "$route.tokenOut"
         ],
         "steps": [
@@ -218,6 +403,24 @@
           },
           {
             "id": "withdraw",
+            "approval": {
+              "token": "$route.tokenIn",
+              "spender": "$target",
+              "mode": "exact-clear",
+              "verifyAllowance": true,
+              "when": {
+                "op": "not",
+                "args": [
+                  {
+                    "op": "sameAddress",
+                    "args": [
+                      "$route.tokenIn",
+                      "$target"
+                    ]
+                  }
+                ]
+              }
+            },
             "call": {
               "target": "$target",
               "signature": "function withdraw(uint256, address, address) returns (uint256)",
@@ -234,11 +437,11 @@
               "checks": [
                 {
                   "left": {
-                    "runtime": "burnedShares"
-                  },
-                  "operator": "eq",
-                  "right": {
                     "runtime": "amountIn"
+                  },
+                  "operator": "gte",
+                  "right": {
+                    "runtime": "burnedShares"
                   }
                 }
               ]
@@ -250,7 +453,7 @@
             "kind": "debit",
             "token": "$route.tokenIn",
             "account": "$executor",
-            "equals": {
+            "maximum": {
               "runtime": "amountIn"
             }
           },

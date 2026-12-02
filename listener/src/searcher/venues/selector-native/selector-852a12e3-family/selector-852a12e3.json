@@ -7,5 +7,5 @@
     "enabled": true,
     "envKey": "SEARCHER_FAMILY_SELECTOR_852A12E3_ENABLED"
   },
-  "unsupportedReason": "Historical capture/discovery selector has no matching entry in the original Exact execution programs; its observations remain unverified."
+  "unsupportedReason": "Exact-output Compound V2 cToken redemption (redeemAmount specifies exact underlying output rather than exact cToken amountIn, requiring stateful interest accrual and floor division that leaves residual cToken dust); exact-input cToken redemption on the same markets is adapted at 0xdb006a75 redeem(uint256)."
 }

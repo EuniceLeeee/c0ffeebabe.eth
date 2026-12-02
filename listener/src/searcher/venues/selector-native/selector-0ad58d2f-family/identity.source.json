@@ -1,0 +1,26 @@
+{
+  "format": "identity-options/v1",
+  "selector": "0x0ad58d2f",
+  "signature": "function withdraw(uint256, uint256, address) returns (uint256)",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_0AD58D2F_ENABLED"
+  },
+  "options": [
+    {
+      "id": "withdraw",
+      "tokenIn": "$target",
+      "tokenOut": "function ASSET_TOKEN() view returns (address)",
+      "checks": [
+        {
+          "call": "function STABLECOIN() view returns (address)",
+          "equals": "0xf939e0a03fb07f59a73314e73794be0e57ac1b4e"
+        },
+        {
+          "call": "function is_killed() view returns (bool)",
+          "equals": false
+        }
+      ]
+    }
+  ]
+}

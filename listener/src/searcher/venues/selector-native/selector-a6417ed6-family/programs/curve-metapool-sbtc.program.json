@@ -1,0 +1,497 @@
+{
+  "format": "selector-program/v1",
+  "id": "curve-metapool-sbtc",
+  "callerOnlyError": "4-arg curve exchange_underlying pays executor only",
+  "steps": [
+    {
+      "id": "metaCoin0",
+      "static": true,
+      "call": {
+        "target": "$target",
+        "signature": "function coins(uint256) view returns (address)",
+        "args": [
+          0
+        ],
+        "save": {
+          "metaCoin0": 0
+        }
+      }
+    },
+    {
+      "id": "metaCoin1",
+      "static": true,
+      "call": {
+        "target": "$target",
+        "signature": "function coins(uint256) view returns (address)",
+        "args": [
+          1
+        ],
+        "save": {
+          "metaCoin1": 0
+        }
+      }
+    },
+    {
+      "id": "indices",
+      "math": {
+        "model": "sbtcMetaIndices",
+        "inputs": {
+          "metaCoin1": {
+            "runtime": "metaCoin1"
+          },
+          "sbtcCrv": {
+            "op": "uint",
+            "args": [
+              "0x075b1bb99792c9e1041ba13afef80c91a1e70fb3"
+            ]
+          },
+          "metaCoin0": {
+            "runtime": "metaCoin0"
+          },
+          "renbtc": {
+            "op": "uint",
+            "args": [
+              "0xeb4c2781e4eba804ce9a9803c67d0893436bb27d"
+            ]
+          },
+          "wbtc": {
+            "op": "uint",
+            "args": [
+              "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599"
+            ]
+          },
+          "sbtc": {
+            "op": "uint",
+            "args": [
+              "0xfe18be6b3bd88a2d2a7f928d00292e7a9963cfad"
+            ]
+          },
+          "tokenIn": {
+            "op": "uint",
+            "args": [
+              "$route.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "uint",
+            "args": [
+              "$route.tokenOut"
+            ]
+          }
+        },
+        "outputs": {
+          "indexIn": "indexIn",
+          "indexOut": "indexOut"
+        }
+      }
+    },
+    {
+      "id": "exchangeUnderlying",
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "verifyAllowance": true
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function exchange_underlying(int128, int128, uint256, uint256)",
+        "args": [
+          {
+            "runtime": "indexIn"
+          },
+          {
+            "runtime": "indexOut"
+          },
+          {
+            "runtime": "amountIn"
+          },
+          "$minAmountOut"
+        ]
+      }
+    }
+  ],
+  "creditAccount": "$recipient",
+  "unchangedNative": true,
+  "runtimeMath": {
+    "version": 1,
+    "entries": {
+      "sbtcMetaIndices": {
+        "model": "curve:sbtc-meta-indices",
+        "version": 1
+      }
+    },
+    "models": [
+      {
+        "id": "curve:sbtc-meta-indices",
+        "version": 1,
+        "inputs": [
+          "metaCoin1",
+          "sbtcCrv",
+          "metaCoin0",
+          "renbtc",
+          "wbtc",
+          "sbtc",
+          "tokenIn",
+          "tokenOut"
+        ],
+        "outputs": [
+          "indexIn",
+          "indexOut"
+        ],
+        "operations": [
+          {
+            "name": "poolOk",
+            "op": "eq",
+            "left": {
+              "input": "metaCoin1"
+            },
+            "right": {
+              "input": "sbtcCrv"
+            }
+          },
+          {
+            "name": "guardPool",
+            "op": "sub",
+            "left": {
+              "local": "poolOk"
+            },
+            "right": {
+              "constant": "1"
+            }
+          },
+          {
+            "name": "inIs0",
+            "op": "eq",
+            "left": {
+              "input": "metaCoin0"
+            },
+            "right": {
+              "input": "tokenIn"
+            }
+          },
+          {
+            "name": "inIs1",
+            "op": "eq",
+            "left": {
+              "input": "renbtc"
+            },
+            "right": {
+              "input": "tokenIn"
+            }
+          },
+          {
+            "name": "inSum01",
+            "op": "add",
+            "left": {
+              "local": "inIs0"
+            },
+            "right": {
+              "local": "inIs1"
+            }
+          },
+          {
+            "name": "inIs2",
+            "op": "eq",
+            "left": {
+              "input": "wbtc"
+            },
+            "right": {
+              "input": "tokenIn"
+            }
+          },
+          {
+            "name": "inSum012",
+            "op": "add",
+            "left": {
+              "local": "inSum01"
+            },
+            "right": {
+              "local": "inIs2"
+            }
+          },
+          {
+            "name": "twoIn2",
+            "op": "add",
+            "left": {
+              "local": "inIs2"
+            },
+            "right": {
+              "local": "inIs2"
+            }
+          },
+          {
+            "name": "rawIn12",
+            "op": "add",
+            "left": {
+              "local": "inIs1"
+            },
+            "right": {
+              "local": "twoIn2"
+            }
+          },
+          {
+            "name": "inIs3",
+            "op": "eq",
+            "left": {
+              "input": "sbtc"
+            },
+            "right": {
+              "input": "tokenIn"
+            }
+          },
+          {
+            "name": "inMatched",
+            "op": "add",
+            "left": {
+              "local": "inSum012"
+            },
+            "right": {
+              "local": "inIs3"
+            }
+          },
+          {
+            "name": "okIn",
+            "op": "eq",
+            "left": {
+              "local": "inMatched"
+            },
+            "right": {
+              "constant": "1"
+            }
+          },
+          {
+            "name": "guardIn",
+            "op": "sub",
+            "left": {
+              "local": "okIn"
+            },
+            "right": {
+              "constant": "1"
+            }
+          },
+          {
+            "name": "threeIn3",
+            "op": "mul",
+            "left": {
+              "constant": "3"
+            },
+            "right": {
+              "local": "inIs3"
+            }
+          },
+          {
+            "name": "rawIn",
+            "op": "add",
+            "left": {
+              "local": "rawIn12"
+            },
+            "right": {
+              "local": "threeIn3"
+            }
+          },
+          {
+            "name": "inWithPool",
+            "op": "add",
+            "left": {
+              "local": "rawIn"
+            },
+            "right": {
+              "local": "guardPool"
+            }
+          },
+          {
+            "name": "indexIn",
+            "op": "add",
+            "left": {
+              "local": "inWithPool"
+            },
+            "right": {
+              "local": "guardIn"
+            }
+          },
+          {
+            "name": "outIs0",
+            "op": "eq",
+            "left": {
+              "input": "metaCoin0"
+            },
+            "right": {
+              "input": "tokenOut"
+            }
+          },
+          {
+            "name": "outIs1",
+            "op": "eq",
+            "left": {
+              "input": "renbtc"
+            },
+            "right": {
+              "input": "tokenOut"
+            }
+          },
+          {
+            "name": "outSum01",
+            "op": "add",
+            "left": {
+              "local": "outIs0"
+            },
+            "right": {
+              "local": "outIs1"
+            }
+          },
+          {
+            "name": "outIs2",
+            "op": "eq",
+            "left": {
+              "input": "wbtc"
+            },
+            "right": {
+              "input": "tokenOut"
+            }
+          },
+          {
+            "name": "outSum012",
+            "op": "add",
+            "left": {
+              "local": "outSum01"
+            },
+            "right": {
+              "local": "outIs2"
+            }
+          },
+          {
+            "name": "twoOut2",
+            "op": "add",
+            "left": {
+              "local": "outIs2"
+            },
+            "right": {
+              "local": "outIs2"
+            }
+          },
+          {
+            "name": "rawOut12",
+            "op": "add",
+            "left": {
+              "local": "outIs1"
+            },
+            "right": {
+              "local": "twoOut2"
+            }
+          },
+          {
+            "name": "outIs3",
+            "op": "eq",
+            "left": {
+              "input": "sbtc"
+            },
+            "right": {
+              "input": "tokenOut"
+            }
+          },
+          {
+            "name": "outMatched",
+            "op": "add",
+            "left": {
+              "local": "outSum012"
+            },
+            "right": {
+              "local": "outIs3"
+            }
+          },
+          {
+            "name": "okOut",
+            "op": "eq",
+            "left": {
+              "local": "outMatched"
+            },
+            "right": {
+              "constant": "1"
+            }
+          },
+          {
+            "name": "guardOut",
+            "op": "sub",
+            "left": {
+              "local": "okOut"
+            },
+            "right": {
+              "constant": "1"
+            }
+          },
+          {
+            "name": "threeOut3",
+            "op": "mul",
+            "left": {
+              "constant": "3"
+            },
+            "right": {
+              "local": "outIs3"
+            }
+          },
+          {
+            "name": "rawOut",
+            "op": "add",
+            "left": {
+              "local": "rawOut12"
+            },
+            "right": {
+              "local": "threeOut3"
+            }
+          },
+          {
+            "name": "sameIdx",
+            "op": "eq",
+            "left": {
+              "local": "indexIn"
+            },
+            "right": {
+              "local": "rawOut"
+            }
+          },
+          {
+            "name": "notSame",
+            "op": "sub",
+            "left": {
+              "constant": "1"
+            },
+            "right": {
+              "local": "sameIdx"
+            }
+          },
+          {
+            "name": "guardDistinct",
+            "op": "sub",
+            "left": {
+              "local": "notSame"
+            },
+            "right": {
+              "constant": "1"
+            }
+          },
+          {
+            "name": "outWithGuard",
+            "op": "add",
+            "left": {
+              "local": "rawOut"
+            },
+            "right": {
+              "local": "guardOut"
+            }
+          },
+          {
+            "name": "indexOut",
+            "op": "add",
+            "left": {
+              "local": "outWithGuard"
+            },
+            "right": {
+              "local": "guardDistinct"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

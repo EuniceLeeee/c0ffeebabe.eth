@@ -180,6 +180,7 @@ export function buildSqlEdgeLiveProducer(input: {
   }
   assert(graph.length===edges.length-disabled-notConversion-unavailableEnabledDirections+retainedUnavailableDirections,"SQL graph does not conserve admitted directions and exclusions");
   assert(graph.length>0,"SQL swap table has no enabled conversion direction");
+  const frozenGraph = Object.freeze(graph) as TokenEdge[];
   const sqlPoolActivity=new Map<string,PoolActivityRule>();
   for(const edge of edges){
     if(!logicalRoutes.has(edge.candidateInstanceKey))continue;
@@ -191,21 +192,21 @@ export function buildSqlEdgeLiveProducer(input: {
     sqlPoolActivity.set(edge.candidateInstanceKey,Object.freeze({on:state.on,assets:Object.freeze([edge.tokenIn,edge.tokenOut])}));
   }
   const runtimeRoot = new StrictProductionRuntimeRoot({catalog,poolLogScopes:productionPoolLogScopes(),sqlPoolActivity,historicalAssetLogActors:settlementAssetRankingActors,
-    readySource:source,readyGraph:graph,readyInstances:[...instances.values()],readyFundingAssets:fundingAssets,logicalRoutes,paidAliases,
+    readySource:source,readyGraph:frozenGraph,readyInstances:[...instances.values()],readyFundingAssets:fundingAssets,logicalRoutes,paidAliases,
     ...(trials.size?{sqlTrialMarkets:new Map([...trials].map(([id,m])=>[id,m.variants]))}:{})});
   if (input.runtimeRootOnly) {
-    return { runtimeRoot, graph, graphViewCoordinator: undefined as unknown as StrictReadyGraphViewCoordinator,
-      fingerprint: "", inputSummary: { rows: edges.length, enabledDirections: graph.length, boundDirections: seenKeys.size,
+    return { runtimeRoot, graph: frozenGraph, graphViewCoordinator: undefined as unknown as StrictReadyGraphViewCoordinator,
+      fingerprint: "", inputSummary: { rows: edges.length, enabledDirections: frozenGraph.length, boundDirections: seenKeys.size,
         issuedLegs: seenKeys.size, privateRecipes: materialized.length, trialDirections: trials.size, disabled, notConversion,
-        unavailableEnabledDirections, retainedUnavailableDirections, unboundDirections: graph.length - seenKeys.size,
+        unavailableEnabledDirections, retainedUnavailableDirections, unboundDirections: frozenGraph.length - seenKeys.size,
         reasons: Object.fromEntries(causes) },
-      topologyKey: "", flashTokens: Object.freeze([] as readonly string[]), selectorMode: true, instanceCount: graph.length,
+      topologyKey: "", flashTokens: Object.freeze([] as readonly string[]), selectorMode: true, instanceCount: frozenGraph.length,
       lineage: Object.freeze({ generation: source.generation, graphHash: "", catalogHash: catalog.catalogHash, cutoffNumber: source.number,
         appliedThroughNumber: source.number, appliedThroughHash: source.hash, sourceCount: 0 }),
-      baselineSummary: Object.freeze({ generation: source.generation, cutoffNumber: source.number, activeInstanceCount: graph.length, observationScanFrom: source.number }) };
+      baselineSummary: Object.freeze({ generation: source.generation, cutoffNumber: source.number, activeInstanceCount: frozenGraph.length, observationScanFrom: source.number }) };
   }
-  const graphHash = strictReadyGraphContractFingerprint(graph);
-  const familyOwners = new Set(graph.map(e=>catalog.ownerOfAction(e.adapterId)));
+  const graphHash = strictReadyGraphContractFingerprint(frozenGraph);
+  const familyOwners = new Set(frozenGraph.map(e=>catalog.ownerOfAction(e.adapterId)));
   const sourceCoverage = [
     ...[...familyOwners].sort().map(familyId => ({familyId,sourceId:"swap:"+swapTableSha256})),
     ...[...new Set(fundingAssets.map(f => f.familyId))].sort().map(familyId => ({familyId,sourceId:"funding:"+fundingTableSha256})),
@@ -214,14 +215,14 @@ export function buildSqlEdgeLiveProducer(input: {
     swapTableSha256,fundingTableSha256,[...fundingBindings].sort(),
     [...byCanonical].sort(([a],[b]) => a.localeCompare(b))]);
   const graphViewCoordinator = new StrictReadyGraphViewCoordinator({catalog,publicationKind:"sql-edges",
-    ready:{generation:source.generation,graphHash,catalogHash:catalog.catalogHash,sourceCoverage},edges:graph});
-  return { runtimeRoot, graph, graphViewCoordinator, fingerprint,
-    inputSummary:{rows:edges.length,enabledDirections:graph.length,boundDirections:seenKeys.size,issuedLegs:seenKeys.size,
-      privateRecipes:materialized.length,trialDirections:trials.size,disabled,notConversion,unavailableEnabledDirections,retainedUnavailableDirections,unboundDirections:graph.length-seenKeys.size,reasons:Object.fromEntries(causes)},
+    ready:{generation:source.generation,graphHash,catalogHash:catalog.catalogHash,sourceCoverage},edges:frozenGraph});
+  return { runtimeRoot, graph: frozenGraph, graphViewCoordinator, fingerprint,
+    inputSummary:{rows:edges.length,enabledDirections:frozenGraph.length,boundDirections:seenKeys.size,issuedLegs:seenKeys.size,
+      privateRecipes:materialized.length,trialDirections:trials.size,disabled,notConversion,unavailableEnabledDirections,retainedUnavailableDirections,unboundDirections:frozenGraph.length-seenKeys.size,reasons:Object.fromEntries(causes)},
     topologyKey:`sql-edges:${source.generation}:${graphHash}`,
     flashTokens:Object.freeze([...new Set(fundingAssets.map(f=>getAddress(f.asset).toLowerCase()))].sort()),
-    selectorMode:true,instanceCount:graph.length,
+    selectorMode:true,instanceCount:frozenGraph.length,
     lineage:Object.freeze({generation:source.generation,graphHash,catalogHash:catalog.catalogHash,cutoffNumber:source.number,
       appliedThroughNumber:source.number,appliedThroughHash:source.hash,sourceCount:sourceCoverage.length}),
-    baselineSummary:Object.freeze({generation:source.generation,cutoffNumber:source.number,activeInstanceCount:graph.length,observationScanFrom:source.number}) };
+    baselineSummary:Object.freeze({generation:source.generation,cutoffNumber:source.number,activeInstanceCount:frozenGraph.length,observationScanFrom:source.number}) };
 }

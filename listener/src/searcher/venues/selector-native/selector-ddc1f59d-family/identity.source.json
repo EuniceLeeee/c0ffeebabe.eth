@@ -1,0 +1,46 @@
+{
+  "format": "identity-options/v1",
+  "selector": "0xddc1f59d",
+  "signature": "function exchange(int128, int128, uint256, uint256, address)",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_DDC1F59D_ENABLED"
+  },
+  "allowNativeToken": true,
+  "options": [
+    {
+      "id": "coin0-to-coin1",
+      "tokenIn": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          0
+        ],
+        "nativeSentinel": "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
+      },
+      "tokenOut": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          1
+        ],
+        "nativeSentinel": "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
+      }
+    },
+    {
+      "id": "coin1-to-coin0",
+      "tokenIn": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          1
+        ],
+        "nativeSentinel": "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
+      },
+      "tokenOut": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          0
+        ],
+        "nativeSentinel": "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
+      }
+    }
+  ]
+}

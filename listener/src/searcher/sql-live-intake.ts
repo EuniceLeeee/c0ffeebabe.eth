@@ -4,7 +4,6 @@ import { loadBotVmRuntimeCode } from "../shared/executor/botvm-executor.js";
 import { loadLiveSqlTables } from "./sql-live-tables.js";
 import { buildSqlEdgeLiveProducer } from "./sql-edge-live-producer.js";
 import { prepareSqlSourceStartupInputs } from "./sql-startup-price-input.js";
-import { planSqlSelectorSamplePrices, sqlSelectorRepresentatives } from "./sql-selector-startup-check.js";
 import { createSqlSelectedAuthority } from "./sql-live-selected-authority.js";
 import { PinnedRethQuoteBackend } from "./pinned-reth-quote-backend.js";
 import type { RethTransportScheduler } from "./reth-transport-scheduler.js";
@@ -56,7 +55,6 @@ export async function initializeSqlLiveProducer(input: {
   try {
     const code = input.configuredRuntimeCode ?? await readCode(executionIdentity.executor);
     assert(typeof code === "string" && code !== "0x" && keccak256(code) === expectedCode, "SQL executor runtime differs from its owner-bound executable");
-    const representatives = sqlSelectorRepresentatives(edges);
     const { trials, markets, materialized, unavailable } = await prepareSqlSourceStartupInputs({
       edges, source, ...executionIdentity, signal, concurrency: capacity * batchSize,
       report: counts => console.log("[searcher/sql-source-index] " + JSON.stringify({
@@ -64,7 +62,6 @@ export async function initializeSqlLiveProducer(input: {
         processed: counts.processed, candidateDirections: counts.locallyEncodable, unavailable: counts.unavailable, identityReads: 0,
       })),
     });
-    const sqlSelectorSamples = planSqlSelectorSamplePrices(representatives, markets);
     await checkSources();
     const producer = buildSqlEdgeLiveProducer({
       source, edges, swapTableSha256: manifest.edgeSha256, fundingAssets, fundingTableSha256,
@@ -82,10 +79,10 @@ export async function initializeSqlLiveProducer(input: {
       console.log("[searcher/sql-leg-disposition] " + JSON.stringify({ sourceBlock: source.number, reason, sqlEdgeKeys: keys.slice(i, i + 32) }));
     }
     console.log("[searcher/sql-startup-intake] " + JSON.stringify({
-      sourceBlock: source.number, rows: edges.length, samples: sqlSelectorSamples.length,
+      sourceBlock: source.number, rows: edges.length,
       sourceBound: materialized.length, candidateDirections: markets.size, unavailable: unavailable.length,
       identityMode: "source-lazy-on-quote",
     }));
-    return { ...producer, unavailable, trials, selectedAuthority, sqlSelectorSamples };
+    return { ...producer, unavailable, trials, selectedAuthority };
   } finally { await backend.closeAndDrain(); }
 }

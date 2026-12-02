@@ -16,6 +16,36 @@
       "id": "unwrap-wsteth",
       "tokenIn": "$target",
       "tokenOut": "function stETH() view returns (address)"
+    },
+    {
+      "id": "unwrap-underlying",
+      "tokenIn": "$target",
+      "tokenOut": "function underlying() view returns (address)"
+    },
+    {
+      "id": "unwrap-asset",
+      "tokenIn": "$target",
+      "tokenOut": "function asset() view returns (address)"
+    },
+    {
+      "id": "unwrap-beigen",
+      "tokenIn": "$target",
+      "tokenOut": "function bEIGEN() view returns (address)"
+    },
+    {
+      "id": "unwrap-usdy",
+      "tokenIn": "$target",
+      "tokenOut": "function usdy() view returns (address)"
+    },
+    {
+      "id": "unwrap-pyusdx",
+      "tokenIn": "$target",
+      "tokenOut": "function pyusdx() view returns (address)"
+    },
+    {
+      "id": "unwrap-fps",
+      "tokenIn": "$target",
+      "tokenOut": "function FPS1() view returns (address)"
     }
   ]
 }

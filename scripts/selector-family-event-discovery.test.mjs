@@ -1,0 +1,171 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {createRequire} from 'node:module';
+import {discoverFamilyEventEdges} from './selector-family-event-discovery.mjs';
+import {composeFamilyObservations} from './selector-family-discovery-compose.mjs';
+import {discover as psmDiscover} from '../listener/src/searcher/venues/selector-native/selector-95991276-family/discover.mjs';
+import {discover as creditDiscover} from '../listener/src/searcher/venues/selector-native/selector-032d2276-family/discover.mjs';
+const {Interface,id}=createRequire(new URL('../listener/package.json',import.meta.url))('ethers');
+const SEL='0x95991276',CREDIT='0x032d2276',OPERATE='0xad967e15';
+const rules=Object.fromEntries([SEL,CREDIT].map(s=>[s,JSON.parse(readFileSync(
+  new URL('../listener/src/searcher/venues/selector-native/selector-'+s.slice(2)+'-family/edge-discovery.json',import.meta.url),'utf8'))]));
+const A=n=>'0x'+n.toString(16).padStart(40,'0');
+const zero=A(0),payer=A(1),router=A(2),venue=A(3),tokenIn=A(4),tokenOut=A(5),pocket=A(6),usr=A(7),proxy=A(8),impl=A(9);
+const abi=new Interface([
+ 'function sellGem(address,uint256) returns (uint256)',
+ 'function transferFrom(address,address,uint256) returns(bool)','function transfer(address,uint256) returns(bool)',
+ 'function approve(address,uint256) returns(bool)','event Approval(address indexed owner,address indexed spender,uint256 amount)',
+ 'function operate(address,int256,int256,address,address,bytes)',
+ 'function operate(uint256,int256,int256,address)',
+ 'event SellGem(address indexed usr,uint256 gemAmt,uint256 fee)',
+ 'event Transfer(address indexed from,address indexed to,uint256 amt)',
+ 'event LogOperate(address indexed user,address indexed token,int256 supplyAmount,int256 borrowAmount,address withdrawTo,address borrowTo,uint256 totalAmounts,uint256 exchangePricesAndConfig)',
+]);
+function f(path,sender,target,input,kind='call'){return {path,ok:true,kind,sender,target,input,value:'0',output:null};}
+function log(idx,emitter,name,args){return {idx,emitter,...abi.encodeEventLog(abi.getEvent(name),args)};}
+const fn=(name,args)=>abi.encodeFunctionData(name,args);
+function psm(){
+ const sell=fn('sellGem',[usr,117n]),input=fn('transferFrom',[router,pocket,117n]),output=fn('transfer',[usr,403n]);
+ return {frames:[f('',payer,router,'0x987e7d8e'+sell.slice(2)),f('0',router,venue,sell),
+     f('0,0',venue,tokenIn,input),f('0,0,0',tokenIn,impl,input,'delegatecall'),f('0,1',venue,tokenOut,output)],
+   logs:[log(41,tokenIn,'Transfer',[router,pocket,117n]),log(42,tokenOut,'Transfer',[venue,usr,403n]),
+     log(43,venue,'SellGem',[usr,117n,0n])]};
+}
+function credit(two=false){
+ const frames=[f('',payer,router,'0x987e7d8e')],logs=[];
+ for(let order=0;order<(two?2:1);order++){
+   const path=String(order), start=100+order*10;
+   frames.push(f(path,router,venue,fn('operate(uint256,int256,int256,address)',[0,357n,33n,usr])));
+   for(let i=0;i<2;i++){
+     const asset=i?tokenOut:tokenIn,s=i?0n:357n,b=i?33n:0n,to=i?usr:zero;
+     const call=fn('operate(address,int256,int256,address,address,bytes)',[asset,s,b,zero,to,'0x']);
+     frames.push(f(path+','+i,venue,proxy,call),f(path+','+i+',0',proxy,impl,call,'delegatecall'));
+     logs.push(log(start+i*2,proxy,'LogOperate',[venue,asset,s,b,zero,to,0,0]));
+   }
+ }
+ return {frames,logs};
+}
+const modules={[SEL]:psmDiscover,[CREDIT]:creditDiscover};
+const run=({frames,logs})=>discoverFamilyEventEdges(frames,logs,rules,modules);
+test('registered families: Solidity signatures match the declared selectors and topics',()=>{
+ assert.equal(abi.getFunction('sellGem').selector,SEL);
+ assert.equal(abi.getFunction('operate(uint256,int256,int256,address)').selector,CREDIT);
+ assert.equal(abi.getFunction('operate(address,int256,int256,address,address,bytes)').selector,OPERATE);
+ assert.equal(id('SellGem(address,uint256,uint256)'),rules[SEL].source.eventTopic0);
+ assert.equal(abi.getEvent('LogOperate').topicHash,rules[CREDIT].source.eventTopic0);
+});
+test('PSM: direct call plus its own event and both child transfers, not its router or USDC implementation',()=>{
+ const [r,...rest]=run(psm());assert.equal(rest.length,0);assert(r);
+ assert.deepEqual([r.selector,r.poolAddress,r.poolId,r.callPath,r.tokenIn,r.tokenOut],[SEL,venue,null,'0',tokenIn,tokenOut]);
+ assert.equal(r.amountReceivedOutRaw,'403');assert.equal(r.amountPayerInRaw,'117');
+ assert.equal(r.receiptIndices,'41,42,43');
+});
+test('PSM: root calldata substring, missing/wrong-owner/recipient receipt and failed ancestor cannot nominate an edge',()=>{
+ let x=psm();x.frames=x.frames.slice(0,1);assert.deepEqual(run(x),[]);
+ x=psm();x.frames[0].ok=false;assert.deepEqual(run(x),[]);
+ x=psm();x.logs.pop();assert.deepEqual(run(x),[]);
+ x=psm();x.logs[2]={...x.logs[2],emitter:router};assert.deepEqual(run(x),[]);
+ x=psm();x.logs[1]=log(42,tokenOut,'Transfer',[venue,router,403n]);assert.deepEqual(run(x),[]);
+ x=psm();x.logs[0]=log(41,tokenIn,'Transfer',[router,pocket,118n]);assert.deepEqual(run(x),[]);
+});
+test('PSM: do not use transfer calls from a sibling, or ambiguous identical receipt logs',()=>{
+ let x=psm();x.frames.at(-1).path='1';x.frames.at(-1).sender=router;assert.deepEqual(run(x),[]);
+ for(const idx of [38,50]){
+   x=psm();x.logs.push({...x.logs[0],idx});x.logs.sort((a,b)=>a.idx-b.idx);assert.deepEqual(run(x),[]);
+ }
+});
+test('PSM: the same selector in a proxy delegate is one execution, and an ordinary nested call is not transparent',()=>{
+ const x=psm(),sell=x.frames[1].input;
+ for(const f of x.frames.slice(2))f.path='0,0'+f.path.slice(1);
+ x.frames.splice(2,0,f('0,0',venue,impl,sell,'delegatecall'));
+ assert.deepEqual(run(x).map(r=>[r.callPath,r.poolAddress]),[['0',venue]]);
+ x.frames[2].kind='call';
+ assert.deepEqual(run(x),[]);
+});
+test('PSM: allowance/transfer evidence resolves an ambiguous token frame only as a complete, successful sequence',()=>{
+ const x=psm(),pre='0';
+ for(const f of x.frames)if(f.path)f.path='2'+f.path.slice(1);
+ x.frames.splice(1,0,f(pre,router,tokenIn,fn('approve',[venue,1234])),
+   f('1',router,tokenIn,fn('transferFrom',[payer,usr,117])));
+ x.logs.unshift(log(39,tokenIn,'Approval',[router,venue,1234]),log(40,tokenIn,'Transfer',[payer,usr,117]));
+ assert.deepEqual(run(x).map(r=>[r.callPath,r.receiptIndices]),[['2','41,42,43']]);
+ for(const edit of [
+   x=>x.logs.shift(),x=>x.frames[1].input='0xdeadbeef',
+   x=>x.logs[0]=log(39,tokenIn,'Approval',[router,venue,1233]),
+   x=>x.logs[1]=log(40,tokenIn,'Transfer',[payer,pocket,117]),
+ ]){const y=structuredClone(x);edit(y);assert.deepEqual(run(y),[],String(edit));}
+ const y=structuredClone(x);y.frames[1].ok=false;y.logs.shift();
+ assert.equal(run(y).length,1); // A rolled-back unrelated approval is not a possible owner.
+});
+test('Credit: identical actions in two disjoint call subtrees receive disjoint evidence; delegate frames do not double count',()=>{
+ const rows=run(credit(true));assert.equal(rows.length,2);
+ const evidence=rows.sort((a,b)=>a.callPath.localeCompare(b.callPath)).map(r=>
+   [r.selector,r.poolAddress,r.tokenIn,r.tokenOut,r.callPath,r.receiptIndices]);
+ assert.deepEqual(evidence,[[CREDIT,venue,tokenIn,tokenOut,'0','100,102'],[CREDIT,venue,tokenIn,tokenOut,'1','110,112']]);
+});
+test('Credit: one-sided, reversed, wrong sign, conflicting recipient, or ambiguous log occurrence fails closed',()=>{
+ let x=credit();x.logs.pop();assert.deepEqual(run(x),[]);
+ x=credit();x.logs=x.logs.map((l,i)=>({...l,idx:i?99:100})).sort((a,b)=>a.idx-b.idx);assert.deepEqual(run(x),[]);
+ x=credit();x.logs[1]=log(102,proxy,'LogOperate',[venue,tokenOut,0,-33n,zero,usr,0,0]);assert.deepEqual(run(x),[]);
+ x=credit();x.logs[1]=log(102,proxy,'LogOperate',[venue,tokenOut,0,33n,zero,payer,0,0]);assert.deepEqual(run(x),[]);
+ x=credit();x.logs.unshift({...x.logs[0],idx:92});assert.deepEqual(run(x),[]);
+});
+test('Credit: a missing side must not be stolen from a sibling action',()=>{
+ const x=credit(true);
+ // First action left with supply only, second left with borrow only. The
+ // receipt indices deliberately remain in plausible supply->borrow order.
+ x.frames=x.frames.filter(f=>!/^0,1(,|$)|^1,0(,|$)/.test(f.path));
+ for(const f of x.frames)if(/^1,1(,|$)/.test(f.path))f.path=f.path.replace(/^1,1/,'1,0');
+ x.logs=x.logs.filter(l=>l.idx===100||l.idx===112);
+ assert.deepEqual(run(x),[]);
+});
+test('Credit: revert ancestor, duplicate index, and unregistered wrapper in calldata are not independent movements',()=>{
+ let x=credit();assert.equal(run(x).length,1);
+ for(const edit of [
+   x=>x.frames[1].ok=false,x=>x.logs[1].idx=x.logs[0].idx,
+   x=>x.frames[1].input='0x987e7d8e'+x.frames[1].input.slice(2)
+ ]){const y=structuredClone(x);edit(y);assert.deepEqual(run(y),[]);}
+});
+test('compose: remove only ancestor net inference of this settlement, keep siblings, opposite direction, poolId and independent proofs',()=>{
+ const x=psm();for(const f of x.frames){f.discoveryInput=f.input;f.input=f.input.slice(0,10);}
+ const common={selector:'0x987e7d8e',evidence:'caller-receipt-net-flow',tokenIn,tokenOut,callPath:'',receiptIndices:'35,42',poolId:null};
+ const retain=[{...common,callPath:'1'},{...common,tokenIn:tokenOut,tokenOut:tokenIn},
+  {...common,poolId:'0x'+'ab'.repeat(32)},{...common,receiptIndices:'35,39'},{...common,evidence:'family-own-proof'}];
+ const old=[common,...retain,{...common,selector:SEL,callPath:'0',receiptIndices:'41,42'}];
+ const r=composeFamilyObservations(old,x.frames,x.logs,rules,modules);
+ assert.deepEqual(r.filter(o=>o.selector!==SEL),retain);assert.equal(r.filter(o=>o.selector===SEL).length,1);
+ assert.deepEqual(composeFamilyObservations(old,x.frames,[],rules,modules),[common,...retain]);
+});
+test('multi-topic eventTopics arrays are indexed in both familyDiscoveryCatalog and discoverFamilyEventEdges',async()=>{
+ const {mkdtempSync,mkdirSync,writeFileSync,rmSync}=await import('node:fs');
+ const {tmpdir}=await import('node:os');
+ const {join}=await import('node:path');
+ const {pathToFileURL}=await import('node:url');
+ const t1=id('EventA(uint256)'),t2=id('EventB(uint256)'),t3=id('EventC(uint256)');
+ const {familyDiscoveryCatalogFromEntries}=await import('./selector-family-discovery-sql.mjs');
+ const tmp=mkdtempSync(join(tmpdir(),'multi-topic-'));
+ try{
+  const famDir=join(tmp,'selector-11223344-family');
+  mkdirSync(famDir,{recursive:true});
+  writeFileSync(join(famDir,'selector-11223344.json'),JSON.stringify({selector:'0x11223344'}));
+  writeFileSync(join(famDir,'discover.mjs'),'export function discover(){return null;}\n');
+  writeFileSync(join(famDir,'edge-discovery.json'),JSON.stringify({type:'familyModule',source:{outputs:[],eventTopics:[t1,t2,t3]}}));
+  const catalog=familyDiscoveryCatalogFromEntries([{selector:'0x11223344'}],()=>new URL(pathToFileURL(famDir).href+'/'));
+  for(const t of [t1,t2,t3])assert(catalog.topics.includes(t),'missing topic '+t);
+  const seenTopics=[];
+  const out=discoverFamilyEventEdges(
+    [f('',payer,venue,'0x11223344')],
+    [{idx:1,emitter:venue,topics:[t3],data:'0x'}],
+    catalog.rules,
+    {'0x11223344':(n,c,ctx)=>{
+      seenTopics.push(...[t1,t2,t3].filter(t=>ctx.byTopic.has(t)));
+      return {selector:n.selector,callPath:n.path,selectorTarget:n.target,poolAddress:n.target,poolId:null,innerSwapPath:null,
+        tokenIn,tokenOut,receiptIndices:'1',receiptRoles:['event'],evidence:'multi-topic-test'};
+    }},
+  );
+  assert.deepEqual(seenTopics,[t3]);
+  assert.equal(out.length,1);
+  assert.equal(out[0].receiptIndices,'1');
+ }finally{rmSync(tmp,{recursive:true,force:true});}
+});

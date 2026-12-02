@@ -4,7 +4,7 @@
   "signature": "function remove_liquidity_one_coin(uint256, int128, uint256, bool, address)",
   "domain": "protocol",
   "activation": {
-    "enabled": true,
+    "enabled": false,
     "envKey": "SEARCHER_FAMILY_SELECTOR_0E08BDA6_ENABLED"
   },
   "directState": {
@@ -20,7 +20,7 @@
       "asset-transfer-endpoint"
     ],
     "unclassifiedWatch": "each-block",
-    "discoveryRuleHash": "fe11fcf1fadb130e11a0b61d34978173c48241ba8bcae9a44b6ab40ec7319813"
+    "discoveryRuleHash": "248eeaca9b15bae3cd6219c23dc79fff3e06838fa394dc86a232121b93758e88"
   },
   "programs": [
     {

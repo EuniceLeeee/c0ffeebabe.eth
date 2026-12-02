@@ -1,6 +1,7 @@
 {
   "format": "selector-program/v1",
   "id": "curve-add-liquidity-4coin-int128",
+  "allowNativeToken": true,
   "route": {
     "id": "mint-lp"
   },
@@ -167,6 +168,40 @@
       }
     },
     {
+      "id": "depositNative",
+      "when": {
+        "op": "sameAddress",
+        "args": [
+          "$route.tokenIn",
+          "0x0000000000000000000000000000000000000000"
+        ]
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function add_liquidity(uint256[4], uint256) payable",
+        "args": [
+          [
+            {
+              "runtime": "amt0"
+            },
+            {
+              "runtime": "amt1"
+            },
+            {
+              "runtime": "amt2"
+            },
+            {
+              "runtime": "amt3"
+            }
+          ],
+          "$minAmountOut"
+        ],
+        "value": {
+          "runtime": "amountIn"
+        }
+      }
+    },
+    {
       "id": "deposit",
       "approval": {
         "token": "$route.tokenIn",
@@ -194,11 +229,22 @@
           ],
           "$minAmountOut"
         ]
+      },
+      "when": {
+        "op": "not",
+        "args": [
+          {
+            "op": "sameAddress",
+            "args": [
+              "$route.tokenIn",
+              "0x0000000000000000000000000000000000000000"
+            ]
+          }
+        ]
       }
     }
   ],
   "creditAccount": "$recipient",
-  "unchangedNative": true,
   "runtimeMath": {
     "version": 1,
     "entries": {
@@ -230,10 +276,40 @@
         ],
         "operations": [
           {
-            "name": "hit",
+            "name": "s",
             "op": "eq",
             "left": {
               "input": "coin"
+            },
+            "right": {
+              "constant": "1364068194842176056990105843868530818345537040110"
+            }
+          },
+          {
+            "name": "k",
+            "op": "sub",
+            "left": {
+              "constant": "1"
+            },
+            "right": {
+              "local": "s"
+            }
+          },
+          {
+            "name": "normCoin",
+            "op": "mul",
+            "left": {
+              "input": "coin"
+            },
+            "right": {
+              "local": "k"
+            }
+          },
+          {
+            "name": "hit",
+            "op": "eq",
+            "left": {
+              "local": "normCoin"
             },
             "right": {
               "input": "tokenIn"
@@ -266,10 +342,40 @@
         ],
         "operations": [
           {
-            "name": "isCoin",
+            "name": "s",
             "op": "eq",
             "left": {
               "input": "coin"
+            },
+            "right": {
+              "constant": "1364068194842176056990105843868530818345537040110"
+            }
+          },
+          {
+            "name": "k",
+            "op": "sub",
+            "left": {
+              "constant": "1"
+            },
+            "right": {
+              "local": "s"
+            }
+          },
+          {
+            "name": "normCoin",
+            "op": "mul",
+            "left": {
+              "input": "coin"
+            },
+            "right": {
+              "local": "k"
+            }
+          },
+          {
+            "name": "isCoin",
+            "op": "eq",
+            "left": {
+              "local": "normCoin"
             },
             "right": {
               "input": "tokenIn"
@@ -311,10 +417,40 @@
         ],
         "operations": [
           {
-            "name": "isLast",
+            "name": "s",
             "op": "eq",
             "left": {
               "input": "coin"
+            },
+            "right": {
+              "constant": "1364068194842176056990105843868530818345537040110"
+            }
+          },
+          {
+            "name": "k",
+            "op": "sub",
+            "left": {
+              "constant": "1"
+            },
+            "right": {
+              "local": "s"
+            }
+          },
+          {
+            "name": "normCoin",
+            "op": "mul",
+            "left": {
+              "input": "coin"
+            },
+            "right": {
+              "local": "k"
+            }
+          },
+          {
+            "name": "isLast",
+            "op": "eq",
+            "left": {
+              "local": "normCoin"
             },
             "right": {
               "input": "tokenIn"

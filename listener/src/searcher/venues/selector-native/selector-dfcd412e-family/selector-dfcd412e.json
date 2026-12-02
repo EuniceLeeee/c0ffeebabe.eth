@@ -7,5 +7,5 @@
     "enabled": true,
     "envKey": "SEARCHER_FAMILY_SELECTOR_DFCD412E_ENABLED"
   },
-  "unsupportedReason": "Historical capture/discovery selector has no matching entry in the original Exact execution programs; its observations remain unverified."
+  "unsupportedReason": "Exact-output Silo multi-asset ERC4626 withdrawal (_assets specifies exact underlying output burning variable shares rather than exact share amountIn); exact-input share redemption on the same Silo contracts is adapted at 0xfea53be1 redeem(address,uint256,address,address)."
 }

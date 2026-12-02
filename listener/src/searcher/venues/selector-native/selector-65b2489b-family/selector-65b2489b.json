@@ -20,7 +20,7 @@
       "asset-transfer-endpoint"
     ],
     "unclassifiedWatch": "each-block",
-    "discoveryRuleHash": "4cfb9c5e872412162994c1d7e58c9b197208ab8082e5071cf21773f5e7524135"
+    "discoveryRuleHash": "4b27a3df3be0cae7bbffc5c3611bc98e09bd60697a6927f7fcd54bc24e7eb9be"
   },
   "programs": [
     {
@@ -171,7 +171,8 @@
             "args": [
               "$binding.tokenOut"
             ]
-          }
+          },
+          "allowNativeToken": true
         }
       },
       "checks": [
@@ -345,7 +346,8 @@
             "args": [
               "$binding.tokenOut"
             ]
-          }
+          },
+          "allowNativeToken": true
         }
       },
       "checks": [
@@ -519,7 +521,8 @@
             "args": [
               "$binding.tokenOut"
             ]
-          }
+          },
+          "allowNativeToken": true
         }
       },
       "checks": [
@@ -693,7 +696,8 @@
             "args": [
               "$binding.tokenOut"
             ]
-          }
+          },
+          "allowNativeToken": true
         }
       },
       "checks": [
@@ -867,7 +871,8 @@
             "args": [
               "$binding.tokenOut"
             ]
-          }
+          },
+          "allowNativeToken": true
         }
       },
       "checks": [
@@ -1041,7 +1046,8 @@
             "args": [
               "$binding.tokenOut"
             ]
-          }
+          },
+          "allowNativeToken": true
         }
       },
       "checks": [
@@ -1066,6 +1072,1337 @@
           "error": "identity output differs from edge"
         }
       ]
+    },
+    {
+      "type": "independentIdentity",
+      "values": {
+        "abi": {
+          "endpointRead0": [
+            "function coins(uint256) view returns (address)"
+          ]
+        }
+      },
+      "binding": {
+        "flow": {
+          "version": 1,
+          "steps": [
+            {
+              "id": "identity",
+              "requirements": {
+                "transports": [
+                  "eth-call"
+                ]
+              },
+              "requests": [
+                {
+                  "id": "identity:ep0",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "endpointRead0",
+                      "coins(uint256)",
+                      [
+                        0
+                      ]
+                    ]
+                  },
+                  "completion": "return-data"
+                }
+              ],
+              "decode": [
+                {
+                  "let": "r",
+                  "value": {
+                    "ep0": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            {
+                              "op": "decodeCanonical",
+                              "args": [
+                                "endpointRead0",
+                                "coins(uint256)",
+                                {
+                                  "op": "get",
+                                  "args": [
+                                    {
+                                      "op": "returned",
+                                      "args": [
+                                        "identity:ep0"
+                                      ]
+                                    },
+                                    "data"
+                                  ]
+                                },
+                                0
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "return": {
+                    "direction": "native-to-coin0",
+                    "tokenIn": "0x0000000000000000000000000000000000000000",
+                    "tokenOut": "$r.ep0"
+                  }
+                }
+              ]
+            }
+          ],
+          "result": "$steps.identity"
+        },
+        "descriptor": {
+          "direction": "native-to-coin0",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$binding.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$binding.tokenOut"
+            ]
+          },
+          "allowNativeToken": true
+        }
+      },
+      "checks": [
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenIn",
+              "$scope.tokenIn"
+            ]
+          },
+          "error": "identity input differs from edge"
+        },
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenOut",
+              "$scope.tokenOut"
+            ]
+          },
+          "error": "identity output differs from edge"
+        }
+      ]
+    },
+    {
+      "type": "independentIdentity",
+      "values": {
+        "abi": {
+          "endpointRead0": [
+            "function coins(uint256) view returns (address)"
+          ]
+        }
+      },
+      "binding": {
+        "flow": {
+          "version": 1,
+          "steps": [
+            {
+              "id": "identity",
+              "requirements": {
+                "transports": [
+                  "eth-call"
+                ]
+              },
+              "requests": [
+                {
+                  "id": "identity:ep0",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "endpointRead0",
+                      "coins(uint256)",
+                      [
+                        0
+                      ]
+                    ]
+                  },
+                  "completion": "return-data"
+                }
+              ],
+              "decode": [
+                {
+                  "let": "r",
+                  "value": {
+                    "ep0": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            {
+                              "op": "decodeCanonical",
+                              "args": [
+                                "endpointRead0",
+                                "coins(uint256)",
+                                {
+                                  "op": "get",
+                                  "args": [
+                                    {
+                                      "op": "returned",
+                                      "args": [
+                                        "identity:ep0"
+                                      ]
+                                    },
+                                    "data"
+                                  ]
+                                },
+                                0
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "return": {
+                    "direction": "coin0-to-native",
+                    "tokenIn": "$r.ep0",
+                    "tokenOut": "0x0000000000000000000000000000000000000000"
+                  }
+                }
+              ]
+            }
+          ],
+          "result": "$steps.identity"
+        },
+        "descriptor": {
+          "direction": "coin0-to-native",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$binding.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$binding.tokenOut"
+            ]
+          },
+          "allowNativeToken": true
+        }
+      },
+      "checks": [
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenIn",
+              "$scope.tokenIn"
+            ]
+          },
+          "error": "identity input differs from edge"
+        },
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenOut",
+              "$scope.tokenOut"
+            ]
+          },
+          "error": "identity output differs from edge"
+        }
+      ]
+    },
+    {
+      "type": "independentIdentity",
+      "values": {
+        "abi": {
+          "endpointRead0": [
+            "function coins(uint256) view returns (address)"
+          ]
+        }
+      },
+      "binding": {
+        "flow": {
+          "version": 1,
+          "steps": [
+            {
+              "id": "identity",
+              "requirements": {
+                "transports": [
+                  "eth-call"
+                ]
+              },
+              "requests": [
+                {
+                  "id": "identity:ep0",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "endpointRead0",
+                      "coins(uint256)",
+                      [
+                        1
+                      ]
+                    ]
+                  },
+                  "completion": "return-data"
+                }
+              ],
+              "decode": [
+                {
+                  "let": "r",
+                  "value": {
+                    "ep0": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            {
+                              "op": "decodeCanonical",
+                              "args": [
+                                "endpointRead0",
+                                "coins(uint256)",
+                                {
+                                  "op": "get",
+                                  "args": [
+                                    {
+                                      "op": "returned",
+                                      "args": [
+                                        "identity:ep0"
+                                      ]
+                                    },
+                                    "data"
+                                  ]
+                                },
+                                0
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "return": {
+                    "direction": "native-to-coin1",
+                    "tokenIn": "0x0000000000000000000000000000000000000000",
+                    "tokenOut": "$r.ep0"
+                  }
+                }
+              ]
+            }
+          ],
+          "result": "$steps.identity"
+        },
+        "descriptor": {
+          "direction": "native-to-coin1",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$binding.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$binding.tokenOut"
+            ]
+          },
+          "allowNativeToken": true
+        }
+      },
+      "checks": [
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenIn",
+              "$scope.tokenIn"
+            ]
+          },
+          "error": "identity input differs from edge"
+        },
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenOut",
+              "$scope.tokenOut"
+            ]
+          },
+          "error": "identity output differs from edge"
+        }
+      ]
+    },
+    {
+      "type": "independentIdentity",
+      "values": {
+        "abi": {
+          "endpointRead0": [
+            "function coins(uint256) view returns (address)"
+          ]
+        }
+      },
+      "binding": {
+        "flow": {
+          "version": 1,
+          "steps": [
+            {
+              "id": "identity",
+              "requirements": {
+                "transports": [
+                  "eth-call"
+                ]
+              },
+              "requests": [
+                {
+                  "id": "identity:ep0",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "endpointRead0",
+                      "coins(uint256)",
+                      [
+                        1
+                      ]
+                    ]
+                  },
+                  "completion": "return-data"
+                }
+              ],
+              "decode": [
+                {
+                  "let": "r",
+                  "value": {
+                    "ep0": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            {
+                              "op": "decodeCanonical",
+                              "args": [
+                                "endpointRead0",
+                                "coins(uint256)",
+                                {
+                                  "op": "get",
+                                  "args": [
+                                    {
+                                      "op": "returned",
+                                      "args": [
+                                        "identity:ep0"
+                                      ]
+                                    },
+                                    "data"
+                                  ]
+                                },
+                                0
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "return": {
+                    "direction": "coin1-to-native",
+                    "tokenIn": "$r.ep0",
+                    "tokenOut": "0x0000000000000000000000000000000000000000"
+                  }
+                }
+              ]
+            }
+          ],
+          "result": "$steps.identity"
+        },
+        "descriptor": {
+          "direction": "coin1-to-native",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$binding.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$binding.tokenOut"
+            ]
+          },
+          "allowNativeToken": true
+        }
+      },
+      "checks": [
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenIn",
+              "$scope.tokenIn"
+            ]
+          },
+          "error": "identity input differs from edge"
+        },
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenOut",
+              "$scope.tokenOut"
+            ]
+          },
+          "error": "identity output differs from edge"
+        }
+      ]
+    },
+    {
+      "type": "independentIdentity",
+      "values": {
+        "abi": {
+          "endpointRead0": [
+            "function coins(uint256) view returns (address)"
+          ]
+        }
+      },
+      "binding": {
+        "flow": {
+          "version": 1,
+          "steps": [
+            {
+              "id": "identity",
+              "requirements": {
+                "transports": [
+                  "eth-call"
+                ]
+              },
+              "requests": [
+                {
+                  "id": "identity:ep0",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "endpointRead0",
+                      "coins(uint256)",
+                      [
+                        2
+                      ]
+                    ]
+                  },
+                  "completion": "return-data"
+                }
+              ],
+              "decode": [
+                {
+                  "let": "r",
+                  "value": {
+                    "ep0": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            {
+                              "op": "decodeCanonical",
+                              "args": [
+                                "endpointRead0",
+                                "coins(uint256)",
+                                {
+                                  "op": "get",
+                                  "args": [
+                                    {
+                                      "op": "returned",
+                                      "args": [
+                                        "identity:ep0"
+                                      ]
+                                    },
+                                    "data"
+                                  ]
+                                },
+                                0
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "return": {
+                    "direction": "native-to-coin2",
+                    "tokenIn": "0x0000000000000000000000000000000000000000",
+                    "tokenOut": "$r.ep0"
+                  }
+                }
+              ]
+            }
+          ],
+          "result": "$steps.identity"
+        },
+        "descriptor": {
+          "direction": "native-to-coin2",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$binding.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$binding.tokenOut"
+            ]
+          },
+          "allowNativeToken": true
+        }
+      },
+      "checks": [
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenIn",
+              "$scope.tokenIn"
+            ]
+          },
+          "error": "identity input differs from edge"
+        },
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenOut",
+              "$scope.tokenOut"
+            ]
+          },
+          "error": "identity output differs from edge"
+        }
+      ]
+    },
+    {
+      "type": "independentIdentity",
+      "values": {
+        "abi": {
+          "endpointRead0": [
+            "function coins(uint256) view returns (address)"
+          ]
+        }
+      },
+      "binding": {
+        "flow": {
+          "version": 1,
+          "steps": [
+            {
+              "id": "identity",
+              "requirements": {
+                "transports": [
+                  "eth-call"
+                ]
+              },
+              "requests": [
+                {
+                  "id": "identity:ep0",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "endpointRead0",
+                      "coins(uint256)",
+                      [
+                        2
+                      ]
+                    ]
+                  },
+                  "completion": "return-data"
+                }
+              ],
+              "decode": [
+                {
+                  "let": "r",
+                  "value": {
+                    "ep0": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            {
+                              "op": "decodeCanonical",
+                              "args": [
+                                "endpointRead0",
+                                "coins(uint256)",
+                                {
+                                  "op": "get",
+                                  "args": [
+                                    {
+                                      "op": "returned",
+                                      "args": [
+                                        "identity:ep0"
+                                      ]
+                                    },
+                                    "data"
+                                  ]
+                                },
+                                0
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "return": {
+                    "direction": "coin2-to-native",
+                    "tokenIn": "$r.ep0",
+                    "tokenOut": "0x0000000000000000000000000000000000000000"
+                  }
+                }
+              ]
+            }
+          ],
+          "result": "$steps.identity"
+        },
+        "descriptor": {
+          "direction": "coin2-to-native",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$binding.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$binding.tokenOut"
+            ]
+          },
+          "allowNativeToken": true
+        }
+      },
+      "checks": [
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenIn",
+              "$scope.tokenIn"
+            ]
+          },
+          "error": "identity input differs from edge"
+        },
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenOut",
+              "$scope.tokenOut"
+            ]
+          },
+          "error": "identity output differs from edge"
+        }
+      ]
+    },
+    {
+      "type": "execution",
+      "resourceValues": {
+        "inputs": [
+          "sqlEdge"
+        ]
+      },
+      "routes": {
+        "target": "$descriptor.pool",
+        "directions": [
+          {
+            "id": "swap",
+            "enabled": true,
+            "tokenIn": "$descriptor.tokenIn",
+            "tokenOut": "$descriptor.tokenOut",
+            "taxonomy": {
+              "slotKind": "swap"
+            },
+            "fields": {
+              "pool": "$descriptor.pool"
+            }
+          }
+        ],
+        "venue": {
+          "kind": "address-pool",
+          "pool": {
+            "op": "lower",
+            "args": [
+              {
+                "op": "address",
+                "args": [
+                  "$descriptor.pool"
+                ]
+              }
+            ]
+          }
+        },
+        "checks": [
+          {
+            "assert": {
+              "op": "or",
+              "args": [
+                {
+                  "op": "sameAddress",
+                  "args": [
+                    "$descriptor.tokenIn",
+                    "0x0000000000000000000000000000000000000000"
+                  ]
+                },
+                {
+                  "op": "sameAddress",
+                  "args": [
+                    "$descriptor.tokenOut",
+                    "0x0000000000000000000000000000000000000000"
+                  ]
+                }
+              ]
+            },
+            "error": "native curve exchange_underlying requires native ETH leg"
+          }
+        ]
+      },
+      "execution": {
+        "version": 2,
+        "requireCanonicalSource": true,
+        "settlement": {
+          "directOutput": false
+        },
+        "protectedAddresses": [
+          "$target",
+          "$route.tokenIn",
+          "$route.tokenOut"
+        ],
+        "contextChecks": [
+          {
+            "condition": {
+              "op": "not",
+              "args": [
+                "$externalRecipient"
+              ]
+            },
+            "error": "4-arg curve exchange_underlying pays executor only"
+          }
+        ],
+        "steps": [
+          {
+            "id": "coin0",
+            "static": true,
+            "call": {
+              "target": "$target",
+              "signature": "function coins(uint256) view returns (address)",
+              "args": [
+                0
+              ],
+              "save": {
+                "coin0": 0
+              }
+            }
+          },
+          {
+            "id": "coin1",
+            "static": true,
+            "call": {
+              "target": "$target",
+              "signature": "function coins(uint256) view returns (address)",
+              "args": [
+                1
+              ],
+              "save": {
+                "coin1": 0
+              }
+            }
+          },
+          {
+            "id": "indices",
+            "math": {
+              "model": "coinIndicesNative",
+              "inputs": {
+                "coin0": {
+                  "runtime": "coin0"
+                },
+                "coin1": {
+                  "runtime": "coin1"
+                },
+                "tokenIn": {
+                  "op": "uint",
+                  "args": [
+                    "$route.tokenIn"
+                  ]
+                },
+                "tokenOut": {
+                  "op": "uint",
+                  "args": [
+                    "$route.tokenOut"
+                  ]
+                }
+              },
+              "outputs": {
+                "indexIn": "indexIn",
+                "indexOut": "indexOut"
+              }
+            }
+          },
+          {
+            "id": "exchangeUnderlyingNative",
+            "when": {
+              "op": "sameAddress",
+              "args": [
+                "$route.tokenIn",
+                "0x0000000000000000000000000000000000000000"
+              ]
+            },
+            "call": {
+              "target": "$target",
+              "signature": "function exchange_underlying(uint256, uint256, uint256, uint256) payable",
+              "args": [
+                {
+                  "runtime": "indexIn"
+                },
+                {
+                  "runtime": "indexOut"
+                },
+                {
+                  "runtime": "amountIn"
+                },
+                "$minAmountOut"
+              ],
+              "value": {
+                "runtime": "amountIn"
+              }
+            }
+          },
+          {
+            "id": "exchangeUnderlyingErc20",
+            "when": {
+              "op": "not",
+              "args": [
+                {
+                  "op": "sameAddress",
+                  "args": [
+                    "$route.tokenIn",
+                    "0x0000000000000000000000000000000000000000"
+                  ]
+                }
+              ]
+            },
+            "approval": {
+              "token": "$route.tokenIn",
+              "spender": "$target",
+              "mode": "exact-clear",
+              "verifyAllowance": true
+            },
+            "call": {
+              "target": "$target",
+              "signature": "function exchange_underlying(uint256, uint256, uint256, uint256)",
+              "args": [
+                {
+                  "runtime": "indexIn"
+                },
+                {
+                  "runtime": "indexOut"
+                },
+                {
+                  "runtime": "amountIn"
+                },
+                "$minAmountOut"
+              ]
+            }
+          }
+        ],
+        "effects": [
+          {
+            "kind": "debit",
+            "token": "$route.tokenIn",
+            "account": "$executor",
+            "equals": {
+              "runtime": "amountIn"
+            }
+          },
+          {
+            "kind": "credit",
+            "token": "$route.tokenOut",
+            "account": "$recipient",
+            "minimum": "$minAmountOut"
+          }
+        ]
+      },
+      "runtimeMath": {
+        "version": 1,
+        "entries": {
+          "coinIndicesNative": {
+            "model": "curve:coin-indices-native",
+            "version": 1
+          }
+        },
+        "models": [
+          {
+            "id": "curve:coin-indices-native",
+            "version": 1,
+            "inputs": [
+              "coin0",
+              "coin1",
+              "tokenIn",
+              "tokenOut"
+            ],
+            "outputs": [
+              "indexIn",
+              "indexOut"
+            ],
+            "operations": [
+              {
+                "name": "inZ",
+                "op": "eq",
+                "left": {
+                  "input": "tokenIn"
+                },
+                "right": {
+                  "constant": "0"
+                }
+              },
+              {
+                "name": "inS",
+                "op": "mul",
+                "left": {
+                  "local": "inZ"
+                },
+                "right": {
+                  "constant": "1097077688018008265106216665536940668749033598146"
+                }
+              },
+              {
+                "name": "tIn",
+                "op": "add",
+                "left": {
+                  "input": "tokenIn"
+                },
+                "right": {
+                  "local": "inS"
+                }
+              },
+              {
+                "name": "in0Erc",
+                "op": "eq",
+                "left": {
+                  "input": "coin0"
+                },
+                "right": {
+                  "local": "tIn"
+                }
+              },
+              {
+                "name": "c0Eee",
+                "op": "eq",
+                "left": {
+                  "input": "coin0"
+                },
+                "right": {
+                  "constant": "1364068194842176056990105843868530818345537040110"
+                }
+              },
+              {
+                "name": "in0Eee",
+                "op": "mul",
+                "left": {
+                  "local": "inZ"
+                },
+                "right": {
+                  "local": "c0Eee"
+                }
+              },
+              {
+                "name": "inIs0",
+                "op": "add",
+                "left": {
+                  "local": "in0Erc"
+                },
+                "right": {
+                  "local": "in0Eee"
+                }
+              },
+              {
+                "name": "in1Erc",
+                "op": "eq",
+                "left": {
+                  "input": "coin1"
+                },
+                "right": {
+                  "local": "tIn"
+                }
+              },
+              {
+                "name": "c1Eee",
+                "op": "eq",
+                "left": {
+                  "input": "coin1"
+                },
+                "right": {
+                  "constant": "1364068194842176056990105843868530818345537040110"
+                }
+              },
+              {
+                "name": "in1Eee",
+                "op": "mul",
+                "left": {
+                  "local": "inZ"
+                },
+                "right": {
+                  "local": "c1Eee"
+                }
+              },
+              {
+                "name": "inIs1",
+                "op": "add",
+                "left": {
+                  "local": "in1Erc"
+                },
+                "right": {
+                  "local": "in1Eee"
+                }
+              },
+              {
+                "name": "twoInIs0",
+                "op": "mul",
+                "left": {
+                  "constant": "2"
+                },
+                "right": {
+                  "local": "inIs0"
+                }
+              },
+              {
+                "name": "inSub0",
+                "op": "sub",
+                "left": {
+                  "constant": "2"
+                },
+                "right": {
+                  "local": "twoInIs0"
+                }
+              },
+              {
+                "name": "indexIn",
+                "op": "sub",
+                "left": {
+                  "local": "inSub0"
+                },
+                "right": {
+                  "local": "inIs1"
+                }
+              },
+              {
+                "name": "outZ",
+                "op": "eq",
+                "left": {
+                  "input": "tokenOut"
+                },
+                "right": {
+                  "constant": "0"
+                }
+              },
+              {
+                "name": "outS",
+                "op": "mul",
+                "left": {
+                  "local": "outZ"
+                },
+                "right": {
+                  "constant": "1097077688018008265106216665536940668749033598146"
+                }
+              },
+              {
+                "name": "tOut",
+                "op": "add",
+                "left": {
+                  "input": "tokenOut"
+                },
+                "right": {
+                  "local": "outS"
+                }
+              },
+              {
+                "name": "out0Erc",
+                "op": "eq",
+                "left": {
+                  "input": "coin0"
+                },
+                "right": {
+                  "local": "tOut"
+                }
+              },
+              {
+                "name": "out0Eee",
+                "op": "mul",
+                "left": {
+                  "local": "outZ"
+                },
+                "right": {
+                  "local": "c0Eee"
+                }
+              },
+              {
+                "name": "outIs0",
+                "op": "add",
+                "left": {
+                  "local": "out0Erc"
+                },
+                "right": {
+                  "local": "out0Eee"
+                }
+              },
+              {
+                "name": "out1Erc",
+                "op": "eq",
+                "left": {
+                  "input": "coin1"
+                },
+                "right": {
+                  "local": "tOut"
+                }
+              },
+              {
+                "name": "out1Eee",
+                "op": "mul",
+                "left": {
+                  "local": "outZ"
+                },
+                "right": {
+                  "local": "c1Eee"
+                }
+              },
+              {
+                "name": "outIs1",
+                "op": "add",
+                "left": {
+                  "local": "out1Erc"
+                },
+                "right": {
+                  "local": "out1Eee"
+                }
+              },
+              {
+                "name": "twoOutIs0",
+                "op": "mul",
+                "left": {
+                  "constant": "2"
+                },
+                "right": {
+                  "local": "outIs0"
+                }
+              },
+              {
+                "name": "outSub0",
+                "op": "sub",
+                "left": {
+                  "constant": "2"
+                },
+                "right": {
+                  "local": "twoOutIs0"
+                }
+              },
+              {
+                "name": "rawOut",
+                "op": "sub",
+                "left": {
+                  "local": "outSub0"
+                },
+                "right": {
+                  "local": "outIs1"
+                }
+              },
+              {
+                "name": "sameIdx",
+                "op": "eq",
+                "left": {
+                  "local": "indexIn"
+                },
+                "right": {
+                  "local": "rawOut"
+                }
+              },
+              {
+                "name": "notSame",
+                "op": "sub",
+                "left": {
+                  "constant": "1"
+                },
+                "right": {
+                  "local": "sameIdx"
+                }
+              },
+              {
+                "name": "guardDistinct",
+                "op": "sub",
+                "left": {
+                  "local": "notSame"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "indexOut",
+                "op": "add",
+                "left": {
+                  "local": "rawOut"
+                },
+                "right": {
+                  "local": "guardDistinct"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "refreshPolicy": "on-touch",
+      "sourceRefreshPolicy": "on-touch",
+      "projection": {
+        "descriptor": {
+          "allowNativeToken": true,
+          "pool": "$target",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenOut"
+            ]
+          }
+        }
+      }
     },
     {
       "type": "execution",

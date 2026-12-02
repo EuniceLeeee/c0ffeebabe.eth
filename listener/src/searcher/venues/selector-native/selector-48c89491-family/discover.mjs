@@ -10,7 +10,7 @@ const addr=w=>/^0{24}[a-f0-9]{40}$/.test(w)?'0x'+w.slice(24):null;
 const topicAddr=t=>typeof t==='string'&&/^0x[0-9a-f]{64}$/.test(t)?addr(t.slice(2)):null;
 const abs=x=>x<0n?-x:x;
 const uval=v=>typeof v==='string'&&/^(?:0x[0-9a-fA-F]+|\d+)$/.test(v)?BigInt(v):0n;
-const isDescendant=(parent,child)=>child.path!==parent.path&&child.path.startsWith(parent.path+',');
+const isDescendant=(parent,child)=>child.path!==parent.path&&(parent.path===''?child.path!=='':child.path.startsWith(parent.path+','));
 
 function decodeSwapCall(input){
  if(typeof input!=='string'||!input.toLowerCase().startsWith(swapSelector))return;
@@ -33,21 +33,65 @@ function decodeSwapCall(input){
 
 export function discover(n,c,ctx){
  if(n.kind!=='call'||n.selector!==selector)return;
- const swapEvent=ctx.uniqueLog(n,eventTopic0,(f,l)=>f===n&&l.emitter===n.target&&l.topics.length===3&&l.data?.length===2+6*64);
- if(!swapEvent)return;
- const a0=sint(word(swapEvent.data,0)),a1=sint(word(swapEvent.data,1));
- if(a0===undefined||a1===undefined||a0===0n||a1===0n||(a0>0n)===(a1>0n))return;
- const poolId=swapEvent.topics[1].toLowerCase();
- const owners=ctx.owners?.get(swapEvent);
- const candidateSwaps=ctx.nodes.filter(x=>x.valid&&x.kind==='call'&&x.target===n.target&&x.selector===swapSelector&&isDescendant(n,x));
- const ownedSwaps=owners?candidateSwaps.filter(x=>owners.has(x)):candidateSwaps;
- const inner=ownedSwaps.length===1?ownedSwaps[0]:candidateSwaps.length===1?candidateSwaps[0]:undefined;
  const inSubtree=l=>{
   const os=ctx.owners?.get(l);
   if(!os)return true;
   for(const o of os)if(o===n||isDescendant(n,o))return true;
   return false;
  };
+ let swapEvent=ctx.uniqueLog(n,eventTopic0,(f,l)=>f===n&&l.emitter===n.target&&l.topics.length===3&&l.data?.length===2+6*64);
+ const candidateSwaps=ctx.nodes.filter(x=>x.valid&&x.kind==='call'&&x.target===n.target&&x.selector===swapSelector&&isDescendant(n,x));
+ if(!swapEvent){
+  const swapEvents=(ctx.byTopic.get(eventTopic0)??[]).filter(l=>l.emitter===n.target&&l.topics.length===3&&l.data?.length===2+6*64&&inSubtree(l)).sort((a,b)=>a.idx-b.idx);
+  if(swapEvents.length===1){
+   swapEvent=swapEvents[0];
+  }else{
+   if(swapEvents.length<2)return;
+  const allTransfers=(ctx.byTopic.get(transferTopic)??[]).filter(l=>l.topics.length===3&&l.data?.length===66&&inSubtree(l));
+  const usedInners=new Set(),edges=[];
+  for(let k=0;k<swapEvents.length;k++){
+   const ev=swapEvents[k];
+   const a0=sint(word(ev.data,0)),a1=sint(word(ev.data,1));
+   if(a0===undefined||a1===undefined||a0===0n||a1===0n||(a0>0n)===(a1>0n))continue;
+   const owners=ctx.owners?.get(ev);
+   const owned=owners?candidateSwaps.filter(x=>owners.has(x)):[];
+   const inner=owned.length===1?owned[0]:(candidateSwaps.length===swapEvents.length?candidateSwaps[k]:undefined);
+   if(!inner||usedInners.has(inner))continue;
+   const parsed=decodeSwapCall(inner.input);
+   if(!parsed||(parsed.zeroForOne?!(a0<0n&&a1>0n):!(a1<0n&&a0>0n)))continue;
+   usedInners.add(inner);
+   const poolId=ev.topics[1].toLowerCase();
+   const tokenIn=parsed.zeroForOne?parsed.currency0:parsed.currency1;
+   const tokenOut=parsed.zeroForOne?parsed.currency1:parsed.currency0;
+   const amountIn=abs(parsed.zeroForOne?a0:a1);
+   const amountOut=abs(parsed.zeroForOne?a1:a0);
+   const inLogs=[],outLogs=[];
+   for(const l of allTransfers){
+    const from=topicAddr(l.topics[1]),to=topicAddr(l.topics[2]),amountW=word(l.data,0);
+    if(!from||!to||from===to||!/^[0-9a-f]{64}$/.test(amountW))continue;
+    const amt=BigInt('0x'+amountW),emitter=l.emitter.toLowerCase();
+    if(tokenIn!==zero&&emitter===tokenIn&&to===n.target&&amt===amountIn)inLogs.push(l);
+    if(tokenOut!==zero&&emitter===tokenOut&&from===n.target&&amt===amountOut)outLogs.push(l);
+   }
+   const ids=[],roles=[],seen=new Set();
+   const push=(log,role)=>{if(!log||seen.has(log.idx))return;seen.add(log.idx);ids.push(log.idx);roles.push(role);};
+   if(inLogs.length===1)push(inLogs[0],'in');
+   if(outLogs.length===1)push(outLogs[0],'out');
+   push(ev,'event');
+   edges.push({selector:n.selector,callPath:n.path,selectorTarget:n.target,poolAddress:n.target,poolId,innerSwapPath:inner.path,
+    tokenIn,tokenOut,receiptIndices:ids.join(','),receiptRoles:roles,
+    evidence:'univ4-multihop-swap-event',amountVenueInRaw:String(amountIn),amountPayerInRaw:String(amountIn),amountPoolOutRaw:String(amountOut),amountReceivedOutRaw:String(amountOut),
+    hookData:parsed.hookData});
+  }
+   return edges.length>=2?edges:undefined;
+  }
+ }
+ const a0=sint(word(swapEvent.data,0)),a1=sint(word(swapEvent.data,1));
+ if(a0===undefined||a1===undefined||a0===0n||a1===0n||(a0>0n)===(a1>0n))return;
+ const poolId=swapEvent.topics[1].toLowerCase();
+ const owners=ctx.owners?.get(swapEvent);
+ const ownedSwaps=owners?candidateSwaps.filter(x=>owners.has(x)):candidateSwaps;
+ const inner=ownedSwaps.length===1?ownedSwaps[0]:candidateSwaps.length===1?candidateSwaps[0]:undefined;
 
  if(inner){
   const parsed=decodeSwapCall(inner.input);

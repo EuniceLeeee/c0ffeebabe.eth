@@ -20,7 +20,7 @@
       "asset-transfer-endpoint"
     ],
     "unclassifiedWatch": "each-block",
-    "discoveryRuleHash": "00ec6eb31dafadf97aefefa93b2af45d1388b2d1dd06d7ff0401225909f2c9b2"
+    "discoveryRuleHash": "7534006be5e0147ba93031ea26fc2797e335e4b6e5f9eba2e065b9cc00ce0512"
   },
   "programs": [
     {
@@ -106,7 +106,7 @@
                         {
                           "op": "address",
                           "args": [
-                            "$target"
+                            "$scope.tokenIn"
                           ]
                         }
                       ]
@@ -241,7 +241,7 @@
                         {
                           "op": "address",
                           "args": [
-                            "$target"
+                            "$scope.tokenIn"
                           ]
                         }
                       ]
@@ -256,6 +256,816 @@
         },
         "descriptor": {
           "direction": "redeem-coin1",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$binding.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$binding.tokenOut"
+            ]
+          }
+        }
+      },
+      "checks": [
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenIn",
+              "$scope.tokenIn"
+            ]
+          },
+          "error": "identity input differs from edge"
+        },
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenOut",
+              "$scope.tokenOut"
+            ]
+          },
+          "error": "identity output differs from edge"
+        }
+      ]
+    },
+    {
+      "type": "independentIdentity",
+      "values": {
+        "abi": {
+          "endpointRead0": [
+            "function coins(uint256) view returns (address)"
+          ]
+        }
+      },
+      "binding": {
+        "flow": {
+          "version": 1,
+          "steps": [
+            {
+              "id": "identity",
+              "requirements": {
+                "transports": [
+                  "eth-call"
+                ]
+              },
+              "requests": [
+                {
+                  "id": "identity:ep0",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "endpointRead0",
+                      "coins(uint256)",
+                      [
+                        2
+                      ]
+                    ]
+                  },
+                  "completion": "return-data"
+                }
+              ],
+              "decode": [
+                {
+                  "let": "r",
+                  "value": {
+                    "ep0": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            {
+                              "op": "decodeCanonical",
+                              "args": [
+                                "endpointRead0",
+                                "coins(uint256)",
+                                {
+                                  "op": "get",
+                                  "args": [
+                                    {
+                                      "op": "returned",
+                                      "args": [
+                                        "identity:ep0"
+                                      ]
+                                    },
+                                    "data"
+                                  ]
+                                },
+                                0
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "return": {
+                    "direction": "redeem-coin2",
+                    "tokenIn": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            "$scope.tokenIn"
+                          ]
+                        }
+                      ]
+                    },
+                    "tokenOut": "$r.ep0"
+                  }
+                }
+              ]
+            }
+          ],
+          "result": "$steps.identity"
+        },
+        "descriptor": {
+          "direction": "redeem-coin2",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$binding.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$binding.tokenOut"
+            ]
+          }
+        }
+      },
+      "checks": [
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenIn",
+              "$scope.tokenIn"
+            ]
+          },
+          "error": "identity input differs from edge"
+        },
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenOut",
+              "$scope.tokenOut"
+            ]
+          },
+          "error": "identity output differs from edge"
+        }
+      ]
+    },
+    {
+      "type": "independentIdentity",
+      "values": {
+        "abi": {
+          "endpointRead0": [
+            "function coins(uint256) view returns (address)"
+          ]
+        }
+      },
+      "binding": {
+        "flow": {
+          "version": 1,
+          "steps": [
+            {
+              "id": "identity",
+              "requirements": {
+                "transports": [
+                  "eth-call"
+                ]
+              },
+              "requests": [
+                {
+                  "id": "identity:ep0",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "endpointRead0",
+                      "coins(uint256)",
+                      [
+                        3
+                      ]
+                    ]
+                  },
+                  "completion": "return-data"
+                }
+              ],
+              "decode": [
+                {
+                  "let": "r",
+                  "value": {
+                    "ep0": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            {
+                              "op": "decodeCanonical",
+                              "args": [
+                                "endpointRead0",
+                                "coins(uint256)",
+                                {
+                                  "op": "get",
+                                  "args": [
+                                    {
+                                      "op": "returned",
+                                      "args": [
+                                        "identity:ep0"
+                                      ]
+                                    },
+                                    "data"
+                                  ]
+                                },
+                                0
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "return": {
+                    "direction": "redeem-coin3",
+                    "tokenIn": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            "$scope.tokenIn"
+                          ]
+                        }
+                      ]
+                    },
+                    "tokenOut": "$r.ep0"
+                  }
+                }
+              ]
+            }
+          ],
+          "result": "$steps.identity"
+        },
+        "descriptor": {
+          "direction": "redeem-coin3",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$binding.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$binding.tokenOut"
+            ]
+          }
+        }
+      },
+      "checks": [
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenIn",
+              "$scope.tokenIn"
+            ]
+          },
+          "error": "identity input differs from edge"
+        },
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenOut",
+              "$scope.tokenOut"
+            ]
+          },
+          "error": "identity output differs from edge"
+        }
+      ]
+    },
+    {
+      "type": "independentIdentity",
+      "values": {
+        "abi": {
+          "endpointRead0": [
+            "function coins(int128) view returns (address)"
+          ]
+        }
+      },
+      "binding": {
+        "flow": {
+          "version": 1,
+          "steps": [
+            {
+              "id": "identity",
+              "requirements": {
+                "transports": [
+                  "eth-call"
+                ]
+              },
+              "requests": [
+                {
+                  "id": "identity:ep0",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "endpointRead0",
+                      "coins(int128)",
+                      [
+                        0
+                      ]
+                    ]
+                  },
+                  "completion": "return-data"
+                }
+              ],
+              "decode": [
+                {
+                  "let": "r",
+                  "value": {
+                    "ep0": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            {
+                              "op": "decodeCanonical",
+                              "args": [
+                                "endpointRead0",
+                                "coins(int128)",
+                                {
+                                  "op": "get",
+                                  "args": [
+                                    {
+                                      "op": "returned",
+                                      "args": [
+                                        "identity:ep0"
+                                      ]
+                                    },
+                                    "data"
+                                  ]
+                                },
+                                0
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "return": {
+                    "direction": "redeem-int128-coin0",
+                    "tokenIn": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            "$scope.tokenIn"
+                          ]
+                        }
+                      ]
+                    },
+                    "tokenOut": "$r.ep0"
+                  }
+                }
+              ]
+            }
+          ],
+          "result": "$steps.identity"
+        },
+        "descriptor": {
+          "direction": "redeem-int128-coin0",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$binding.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$binding.tokenOut"
+            ]
+          }
+        }
+      },
+      "checks": [
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenIn",
+              "$scope.tokenIn"
+            ]
+          },
+          "error": "identity input differs from edge"
+        },
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenOut",
+              "$scope.tokenOut"
+            ]
+          },
+          "error": "identity output differs from edge"
+        }
+      ]
+    },
+    {
+      "type": "independentIdentity",
+      "values": {
+        "abi": {
+          "endpointRead0": [
+            "function coins(int128) view returns (address)"
+          ]
+        }
+      },
+      "binding": {
+        "flow": {
+          "version": 1,
+          "steps": [
+            {
+              "id": "identity",
+              "requirements": {
+                "transports": [
+                  "eth-call"
+                ]
+              },
+              "requests": [
+                {
+                  "id": "identity:ep0",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "endpointRead0",
+                      "coins(int128)",
+                      [
+                        1
+                      ]
+                    ]
+                  },
+                  "completion": "return-data"
+                }
+              ],
+              "decode": [
+                {
+                  "let": "r",
+                  "value": {
+                    "ep0": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            {
+                              "op": "decodeCanonical",
+                              "args": [
+                                "endpointRead0",
+                                "coins(int128)",
+                                {
+                                  "op": "get",
+                                  "args": [
+                                    {
+                                      "op": "returned",
+                                      "args": [
+                                        "identity:ep0"
+                                      ]
+                                    },
+                                    "data"
+                                  ]
+                                },
+                                0
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "return": {
+                    "direction": "redeem-int128-coin1",
+                    "tokenIn": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            "$scope.tokenIn"
+                          ]
+                        }
+                      ]
+                    },
+                    "tokenOut": "$r.ep0"
+                  }
+                }
+              ]
+            }
+          ],
+          "result": "$steps.identity"
+        },
+        "descriptor": {
+          "direction": "redeem-int128-coin1",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$binding.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$binding.tokenOut"
+            ]
+          }
+        }
+      },
+      "checks": [
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenIn",
+              "$scope.tokenIn"
+            ]
+          },
+          "error": "identity input differs from edge"
+        },
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenOut",
+              "$scope.tokenOut"
+            ]
+          },
+          "error": "identity output differs from edge"
+        }
+      ]
+    },
+    {
+      "type": "independentIdentity",
+      "values": {
+        "abi": {
+          "endpointRead0": [
+            "function coins(int128) view returns (address)"
+          ]
+        }
+      },
+      "binding": {
+        "flow": {
+          "version": 1,
+          "steps": [
+            {
+              "id": "identity",
+              "requirements": {
+                "transports": [
+                  "eth-call"
+                ]
+              },
+              "requests": [
+                {
+                  "id": "identity:ep0",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "endpointRead0",
+                      "coins(int128)",
+                      [
+                        2
+                      ]
+                    ]
+                  },
+                  "completion": "return-data"
+                }
+              ],
+              "decode": [
+                {
+                  "let": "r",
+                  "value": {
+                    "ep0": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            {
+                              "op": "decodeCanonical",
+                              "args": [
+                                "endpointRead0",
+                                "coins(int128)",
+                                {
+                                  "op": "get",
+                                  "args": [
+                                    {
+                                      "op": "returned",
+                                      "args": [
+                                        "identity:ep0"
+                                      ]
+                                    },
+                                    "data"
+                                  ]
+                                },
+                                0
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "return": {
+                    "direction": "redeem-int128-coin2",
+                    "tokenIn": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            "$scope.tokenIn"
+                          ]
+                        }
+                      ]
+                    },
+                    "tokenOut": "$r.ep0"
+                  }
+                }
+              ]
+            }
+          ],
+          "result": "$steps.identity"
+        },
+        "descriptor": {
+          "direction": "redeem-int128-coin2",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$binding.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$binding.tokenOut"
+            ]
+          }
+        }
+      },
+      "checks": [
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenIn",
+              "$scope.tokenIn"
+            ]
+          },
+          "error": "identity input differs from edge"
+        },
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenOut",
+              "$scope.tokenOut"
+            ]
+          },
+          "error": "identity output differs from edge"
+        }
+      ]
+    },
+    {
+      "type": "independentIdentity",
+      "values": {
+        "abi": {
+          "endpointRead0": [
+            "function coins(int128) view returns (address)"
+          ]
+        }
+      },
+      "binding": {
+        "flow": {
+          "version": 1,
+          "steps": [
+            {
+              "id": "identity",
+              "requirements": {
+                "transports": [
+                  "eth-call"
+                ]
+              },
+              "requests": [
+                {
+                  "id": "identity:ep0",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "endpointRead0",
+                      "coins(int128)",
+                      [
+                        3
+                      ]
+                    ]
+                  },
+                  "completion": "return-data"
+                }
+              ],
+              "decode": [
+                {
+                  "let": "r",
+                  "value": {
+                    "ep0": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            {
+                              "op": "decodeCanonical",
+                              "args": [
+                                "endpointRead0",
+                                "coins(int128)",
+                                {
+                                  "op": "get",
+                                  "args": [
+                                    {
+                                      "op": "returned",
+                                      "args": [
+                                        "identity:ep0"
+                                      ]
+                                    },
+                                    "data"
+                                  ]
+                                },
+                                0
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "return": {
+                    "direction": "redeem-int128-coin3",
+                    "tokenIn": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            "$scope.tokenIn"
+                          ]
+                        }
+                      ]
+                    },
+                    "tokenOut": "$r.ep0"
+                  }
+                }
+              ]
+            }
+          ],
+          "result": "$steps.identity"
+        },
+        "descriptor": {
+          "direction": "redeem-int128-coin3",
           "tokenIn": {
             "op": "address",
             "args": [
@@ -510,6 +1320,1498 @@
                 },
                 "right": {
                   "local": "guardCoin2"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "refreshPolicy": "on-touch",
+      "sourceRefreshPolicy": "on-touch",
+      "projection": {
+        "descriptor": {
+          "pool": "$target",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenOut"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "type": "execution",
+      "resourceValues": {
+        "inputs": [
+          "sqlEdge"
+        ]
+      },
+      "routes": {
+        "target": "$descriptor.pool",
+        "directions": [
+          {
+            "id": "redeem-one-coin",
+            "enabled": true,
+            "tokenIn": "$descriptor.tokenIn",
+            "tokenOut": "$descriptor.tokenOut",
+            "taxonomy": {
+              "slotKind": "swap"
+            },
+            "fields": {
+              "pool": "$descriptor.pool"
+            }
+          }
+        ],
+        "venue": {
+          "kind": "address-pool",
+          "pool": {
+            "op": "lower",
+            "args": [
+              {
+                "op": "address",
+                "args": [
+                  "$descriptor.pool"
+                ]
+              }
+            ]
+          }
+        },
+        "checks": [
+          {
+            "assert": {
+              "op": "not",
+              "args": [
+                {
+                  "op": "sameAddress",
+                  "args": [
+                    "$descriptor.tokenIn",
+                    "$descriptor.pool"
+                  ]
+                }
+              ]
+            },
+            "error": "external-LP curve remove_liquidity_one_coin requires non-pool LP token"
+          },
+          {
+            "assert": {
+              "op": "not",
+              "args": [
+                {
+                  "op": "sameAddress",
+                  "args": [
+                    "$descriptor.tokenIn",
+                    "0x0000000000000000000000000000000000000000"
+                  ]
+                }
+              ]
+            },
+            "error": "external-LP curve remove_liquidity_one_coin requires nonzero LP token"
+          },
+          {
+            "assert": {
+              "op": "not",
+              "args": [
+                {
+                  "op": "sameAddress",
+                  "args": [
+                    "$descriptor.tokenOut",
+                    "0x0000000000000000000000000000000000000000"
+                  ]
+                }
+              ]
+            },
+            "error": "external-LP curve remove_liquidity_one_coin requires nonzero ERC20 output"
+          }
+        ]
+      },
+      "execution": {
+        "version": 2,
+        "requireCanonicalSource": true,
+        "settlement": {
+          "directOutput": false
+        },
+        "protectedAddresses": [
+          "$target",
+          "$route.tokenIn",
+          "$route.tokenOut"
+        ],
+        "contextChecks": [
+          {
+            "condition": {
+              "op": "not",
+              "args": [
+                "$externalRecipient"
+              ]
+            },
+            "error": "curve remove_liquidity_one_coin pays caller only"
+          },
+          {
+            "condition": {
+              "op": "not",
+              "args": [
+                {
+                  "op": "sameAddress",
+                  "args": [
+                    "$route.tokenIn",
+                    "$target"
+                  ]
+                }
+              ]
+            },
+            "error": "external-LP curve remove_liquidity_one_coin requires non-pool LP token"
+          }
+        ],
+        "steps": [
+          {
+            "id": "verifyLp",
+            "static": true,
+            "call": {
+              "target": "0xF98B45FA17DE75FB1aD0e7aFD971b0ca00e379fC",
+              "signature": "function get_lp_token(address) view returns (address)",
+              "args": [
+                "$target"
+              ],
+              "save": {
+                "canonicalLp": 0
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "canonicalLp"
+                  },
+                  "operator": "eq",
+                  "right": {
+                    "op": "uint",
+                    "args": [
+                      "$route.tokenIn"
+                    ]
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "id": "coin0",
+            "static": true,
+            "call": {
+              "target": "$target",
+              "signature": "function coins(uint256) view returns (address)",
+              "args": [
+                0
+              ],
+              "save": {
+                "coin0": 0
+              }
+            }
+          },
+          {
+            "id": "coin1",
+            "static": true,
+            "call": {
+              "target": "$target",
+              "signature": "function coins(uint256) view returns (address)",
+              "args": [
+                1
+              ],
+              "save": {
+                "coin1": 0
+              }
+            }
+          },
+          {
+            "id": "index",
+            "math": {
+              "model": "coin2Index",
+              "inputs": {
+                "coin0": {
+                  "runtime": "coin0"
+                },
+                "coin1": {
+                  "runtime": "coin1"
+                },
+                "tokenOut": {
+                  "op": "uint",
+                  "args": [
+                    "$route.tokenOut"
+                  ]
+                }
+              },
+              "outputs": {
+                "coinIndex": "coinIndex"
+              }
+            }
+          },
+          {
+            "id": "redeem",
+            "call": {
+              "target": "$target",
+              "signature": "function remove_liquidity_one_coin(uint256, int128, uint256)",
+              "args": [
+                {
+                  "runtime": "amountIn"
+                },
+                {
+                  "runtime": "coinIndex"
+                },
+                "$minAmountOut"
+              ]
+            }
+          }
+        ],
+        "effects": [
+          {
+            "kind": "debit",
+            "token": "$route.tokenIn",
+            "account": "$executor",
+            "equals": {
+              "runtime": "amountIn"
+            }
+          },
+          {
+            "kind": "credit",
+            "token": "$route.tokenOut",
+            "account": "$recipient",
+            "minimum": "$minAmountOut"
+          },
+          {
+            "kind": "unchanged-native"
+          }
+        ]
+      },
+      "runtimeMath": {
+        "version": 1,
+        "entries": {
+          "coin2Index": {
+            "model": "curve:redeem-2coin-extlp-index",
+            "version": 1
+          }
+        },
+        "models": [
+          {
+            "id": "curve:redeem-2coin-extlp-index",
+            "version": 1,
+            "inputs": [
+              "coin0",
+              "coin1",
+              "tokenOut"
+            ],
+            "outputs": [
+              "coinIndex"
+            ],
+            "operations": [
+              {
+                "name": "is0",
+                "op": "eq",
+                "left": {
+                  "input": "coin0"
+                },
+                "right": {
+                  "input": "tokenOut"
+                }
+              },
+              {
+                "name": "is1",
+                "op": "eq",
+                "left": {
+                  "input": "coin1"
+                },
+                "right": {
+                  "input": "tokenOut"
+                }
+              },
+              {
+                "name": "twoIs0",
+                "op": "mul",
+                "left": {
+                  "constant": "2"
+                },
+                "right": {
+                  "local": "is0"
+                }
+              },
+              {
+                "name": "sub0",
+                "op": "sub",
+                "left": {
+                  "constant": "2"
+                },
+                "right": {
+                  "local": "twoIs0"
+                }
+              },
+              {
+                "name": "coinIndex",
+                "op": "sub",
+                "left": {
+                  "local": "sub0"
+                },
+                "right": {
+                  "local": "is1"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "refreshPolicy": "on-touch",
+      "sourceRefreshPolicy": "on-touch",
+      "projection": {
+        "descriptor": {
+          "pool": "$target",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenOut"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "type": "execution",
+      "resourceValues": {
+        "inputs": [
+          "sqlEdge"
+        ]
+      },
+      "routes": {
+        "target": "$descriptor.pool",
+        "directions": [
+          {
+            "id": "redeem-one-coin",
+            "enabled": true,
+            "tokenIn": "$descriptor.tokenIn",
+            "tokenOut": "$descriptor.tokenOut",
+            "taxonomy": {
+              "slotKind": "swap"
+            },
+            "fields": {
+              "pool": "$descriptor.pool"
+            }
+          }
+        ],
+        "venue": {
+          "kind": "address-pool",
+          "pool": {
+            "op": "lower",
+            "args": [
+              {
+                "op": "address",
+                "args": [
+                  "$descriptor.pool"
+                ]
+              }
+            ]
+          }
+        },
+        "checks": [
+          {
+            "assert": {
+              "op": "not",
+              "args": [
+                {
+                  "op": "sameAddress",
+                  "args": [
+                    "$descriptor.tokenIn",
+                    "$descriptor.pool"
+                  ]
+                }
+              ]
+            },
+            "error": "external-LP curve remove_liquidity_one_coin requires non-pool LP token"
+          },
+          {
+            "assert": {
+              "op": "not",
+              "args": [
+                {
+                  "op": "sameAddress",
+                  "args": [
+                    "$descriptor.tokenIn",
+                    "0x0000000000000000000000000000000000000000"
+                  ]
+                }
+              ]
+            },
+            "error": "external-LP curve remove_liquidity_one_coin requires nonzero LP token"
+          },
+          {
+            "assert": {
+              "op": "not",
+              "args": [
+                {
+                  "op": "sameAddress",
+                  "args": [
+                    "$descriptor.tokenOut",
+                    "0x0000000000000000000000000000000000000000"
+                  ]
+                }
+              ]
+            },
+            "error": "external-LP curve remove_liquidity_one_coin requires nonzero ERC20 output"
+          }
+        ]
+      },
+      "execution": {
+        "version": 2,
+        "requireCanonicalSource": true,
+        "settlement": {
+          "directOutput": false
+        },
+        "protectedAddresses": [
+          "$target",
+          "$route.tokenIn",
+          "$route.tokenOut"
+        ],
+        "contextChecks": [
+          {
+            "condition": {
+              "op": "not",
+              "args": [
+                "$externalRecipient"
+              ]
+            },
+            "error": "curve remove_liquidity_one_coin pays caller only"
+          },
+          {
+            "condition": {
+              "op": "not",
+              "args": [
+                {
+                  "op": "sameAddress",
+                  "args": [
+                    "$route.tokenIn",
+                    "$target"
+                  ]
+                }
+              ]
+            },
+            "error": "external-LP curve remove_liquidity_one_coin requires non-pool LP token"
+          }
+        ],
+        "steps": [
+          {
+            "id": "verifyLp",
+            "static": true,
+            "call": {
+              "target": "0xF98B45FA17DE75FB1aD0e7aFD971b0ca00e379fC",
+              "signature": "function get_lp_token(address) view returns (address)",
+              "args": [
+                "$target"
+              ],
+              "save": {
+                "canonicalLp": 0
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "canonicalLp"
+                  },
+                  "operator": "eq",
+                  "right": {
+                    "op": "uint",
+                    "args": [
+                      "$route.tokenIn"
+                    ]
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "id": "coin0",
+            "static": true,
+            "call": {
+              "target": "$target",
+              "signature": "function coins(uint256) view returns (address)",
+              "args": [
+                0
+              ],
+              "save": {
+                "coin0": 0
+              }
+            }
+          },
+          {
+            "id": "coin1",
+            "static": true,
+            "call": {
+              "target": "$target",
+              "signature": "function coins(uint256) view returns (address)",
+              "args": [
+                1
+              ],
+              "save": {
+                "coin1": 0
+              }
+            }
+          },
+          {
+            "id": "coin2",
+            "static": true,
+            "call": {
+              "target": "$target",
+              "signature": "function coins(uint256) view returns (address)",
+              "args": [
+                2
+              ],
+              "save": {
+                "coin2": 0
+              }
+            }
+          },
+          {
+            "id": "index",
+            "math": {
+              "model": "coin3Index",
+              "inputs": {
+                "coin0": {
+                  "runtime": "coin0"
+                },
+                "coin1": {
+                  "runtime": "coin1"
+                },
+                "coin2": {
+                  "runtime": "coin2"
+                },
+                "tokenOut": {
+                  "op": "uint",
+                  "args": [
+                    "$route.tokenOut"
+                  ]
+                }
+              },
+              "outputs": {
+                "coinIndex": "coinIndex"
+              }
+            }
+          },
+          {
+            "id": "redeem",
+            "call": {
+              "target": "$target",
+              "signature": "function remove_liquidity_one_coin(uint256, int128, uint256)",
+              "args": [
+                {
+                  "runtime": "amountIn"
+                },
+                {
+                  "runtime": "coinIndex"
+                },
+                "$minAmountOut"
+              ]
+            }
+          }
+        ],
+        "effects": [
+          {
+            "kind": "debit",
+            "token": "$route.tokenIn",
+            "account": "$executor",
+            "equals": {
+              "runtime": "amountIn"
+            }
+          },
+          {
+            "kind": "credit",
+            "token": "$route.tokenOut",
+            "account": "$recipient",
+            "minimum": "$minAmountOut"
+          },
+          {
+            "kind": "unchanged-native"
+          }
+        ]
+      },
+      "runtimeMath": {
+        "version": 1,
+        "entries": {
+          "coin3Index": {
+            "model": "curve:redeem-3coin-extlp-index",
+            "version": 1
+          }
+        },
+        "models": [
+          {
+            "id": "curve:redeem-3coin-extlp-index",
+            "version": 1,
+            "inputs": [
+              "coin0",
+              "coin1",
+              "coin2",
+              "tokenOut"
+            ],
+            "outputs": [
+              "coinIndex"
+            ],
+            "operations": [
+              {
+                "name": "is0",
+                "op": "eq",
+                "left": {
+                  "input": "coin0"
+                },
+                "right": {
+                  "input": "tokenOut"
+                }
+              },
+              {
+                "name": "is1",
+                "op": "eq",
+                "left": {
+                  "input": "coin1"
+                },
+                "right": {
+                  "input": "tokenOut"
+                }
+              },
+              {
+                "name": "is2",
+                "op": "eq",
+                "left": {
+                  "input": "coin2"
+                },
+                "right": {
+                  "input": "tokenOut"
+                }
+              },
+              {
+                "name": "matched",
+                "op": "add",
+                "left": {
+                  "local": "is0"
+                },
+                "right": {
+                  "local": "is1"
+                }
+              },
+              {
+                "name": "matchedAll",
+                "op": "add",
+                "left": {
+                  "local": "matched"
+                },
+                "right": {
+                  "local": "is2"
+                }
+              },
+              {
+                "name": "guardLo",
+                "op": "sub",
+                "left": {
+                  "local": "matchedAll"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "guardHi",
+                "op": "sub",
+                "left": {
+                  "constant": "1"
+                },
+                "right": {
+                  "local": "matchedAll"
+                }
+              },
+              {
+                "name": "guard",
+                "op": "add",
+                "left": {
+                  "local": "guardLo"
+                },
+                "right": {
+                  "local": "guardHi"
+                }
+              },
+              {
+                "name": "twoIs2",
+                "op": "mul",
+                "left": {
+                  "constant": "2"
+                },
+                "right": {
+                  "local": "is2"
+                }
+              },
+              {
+                "name": "rawIdx",
+                "op": "add",
+                "left": {
+                  "local": "is1"
+                },
+                "right": {
+                  "local": "twoIs2"
+                }
+              },
+              {
+                "name": "coinIndex",
+                "op": "add",
+                "left": {
+                  "local": "rawIdx"
+                },
+                "right": {
+                  "local": "guard"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "refreshPolicy": "on-touch",
+      "sourceRefreshPolicy": "on-touch",
+      "projection": {
+        "descriptor": {
+          "pool": "$target",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenOut"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "type": "execution",
+      "resourceValues": {
+        "inputs": [
+          "sqlEdge"
+        ]
+      },
+      "routes": {
+        "target": "$descriptor.pool",
+        "directions": [
+          {
+            "id": "redeem-one-coin",
+            "enabled": true,
+            "tokenIn": "$descriptor.tokenIn",
+            "tokenOut": "$descriptor.tokenOut",
+            "taxonomy": {
+              "slotKind": "swap"
+            },
+            "fields": {
+              "pool": "$descriptor.pool"
+            }
+          }
+        ],
+        "venue": {
+          "kind": "address-pool",
+          "pool": {
+            "op": "lower",
+            "args": [
+              {
+                "op": "address",
+                "args": [
+                  "$descriptor.pool"
+                ]
+              }
+            ]
+          }
+        },
+        "checks": [
+          {
+            "assert": {
+              "op": "not",
+              "args": [
+                {
+                  "op": "sameAddress",
+                  "args": [
+                    "$descriptor.tokenIn",
+                    "$descriptor.pool"
+                  ]
+                }
+              ]
+            },
+            "error": "external-LP curve remove_liquidity_one_coin requires non-pool LP token"
+          },
+          {
+            "assert": {
+              "op": "not",
+              "args": [
+                {
+                  "op": "sameAddress",
+                  "args": [
+                    "$descriptor.tokenIn",
+                    "0x0000000000000000000000000000000000000000"
+                  ]
+                }
+              ]
+            },
+            "error": "external-LP curve remove_liquidity_one_coin requires nonzero LP token"
+          },
+          {
+            "assert": {
+              "op": "not",
+              "args": [
+                {
+                  "op": "sameAddress",
+                  "args": [
+                    "$descriptor.tokenOut",
+                    "0x0000000000000000000000000000000000000000"
+                  ]
+                }
+              ]
+            },
+            "error": "external-LP curve remove_liquidity_one_coin requires nonzero ERC20 output"
+          }
+        ]
+      },
+      "execution": {
+        "version": 2,
+        "requireCanonicalSource": true,
+        "settlement": {
+          "directOutput": false
+        },
+        "protectedAddresses": [
+          "$target",
+          "$route.tokenIn",
+          "$route.tokenOut"
+        ],
+        "contextChecks": [
+          {
+            "condition": {
+              "op": "not",
+              "args": [
+                "$externalRecipient"
+              ]
+            },
+            "error": "curve remove_liquidity_one_coin pays caller only"
+          },
+          {
+            "condition": {
+              "op": "not",
+              "args": [
+                {
+                  "op": "sameAddress",
+                  "args": [
+                    "$route.tokenIn",
+                    "$target"
+                  ]
+                }
+              ]
+            },
+            "error": "external-LP curve remove_liquidity_one_coin requires non-pool LP token"
+          }
+        ],
+        "steps": [
+          {
+            "id": "verifyLp",
+            "static": true,
+            "call": {
+              "target": "0xF98B45FA17DE75FB1aD0e7aFD971b0ca00e379fC",
+              "signature": "function get_lp_token(address) view returns (address)",
+              "args": [
+                "$target"
+              ],
+              "save": {
+                "canonicalLp": 0
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "canonicalLp"
+                  },
+                  "operator": "eq",
+                  "right": {
+                    "op": "uint",
+                    "args": [
+                      "$route.tokenIn"
+                    ]
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "id": "coin0",
+            "static": true,
+            "call": {
+              "target": "$target",
+              "signature": "function coins(int128) view returns (address)",
+              "args": [
+                0
+              ],
+              "save": {
+                "coin0": 0
+              }
+            }
+          },
+          {
+            "id": "coin1",
+            "static": true,
+            "call": {
+              "target": "$target",
+              "signature": "function coins(int128) view returns (address)",
+              "args": [
+                1
+              ],
+              "save": {
+                "coin1": 0
+              }
+            }
+          },
+          {
+            "id": "index",
+            "math": {
+              "model": "coin2Index",
+              "inputs": {
+                "coin0": {
+                  "runtime": "coin0"
+                },
+                "coin1": {
+                  "runtime": "coin1"
+                },
+                "tokenOut": {
+                  "op": "uint",
+                  "args": [
+                    "$route.tokenOut"
+                  ]
+                }
+              },
+              "outputs": {
+                "coinIndex": "coinIndex"
+              }
+            }
+          },
+          {
+            "id": "redeem",
+            "call": {
+              "target": "$target",
+              "signature": "function remove_liquidity_one_coin(uint256, int128, uint256)",
+              "args": [
+                {
+                  "runtime": "amountIn"
+                },
+                {
+                  "runtime": "coinIndex"
+                },
+                "$minAmountOut"
+              ]
+            }
+          }
+        ],
+        "effects": [
+          {
+            "kind": "debit",
+            "token": "$route.tokenIn",
+            "account": "$executor",
+            "equals": {
+              "runtime": "amountIn"
+            }
+          },
+          {
+            "kind": "credit",
+            "token": "$route.tokenOut",
+            "account": "$recipient",
+            "minimum": "$minAmountOut"
+          },
+          {
+            "kind": "unchanged-native"
+          }
+        ]
+      },
+      "runtimeMath": {
+        "version": 1,
+        "entries": {
+          "coin2Index": {
+            "model": "curve:redeem-int128-2coin-extlp-index",
+            "version": 1
+          }
+        },
+        "models": [
+          {
+            "id": "curve:redeem-int128-2coin-extlp-index",
+            "version": 1,
+            "inputs": [
+              "coin0",
+              "coin1",
+              "tokenOut"
+            ],
+            "outputs": [
+              "coinIndex"
+            ],
+            "operations": [
+              {
+                "name": "is0",
+                "op": "eq",
+                "left": {
+                  "input": "coin0"
+                },
+                "right": {
+                  "input": "tokenOut"
+                }
+              },
+              {
+                "name": "is1",
+                "op": "eq",
+                "left": {
+                  "input": "coin1"
+                },
+                "right": {
+                  "input": "tokenOut"
+                }
+              },
+              {
+                "name": "twoIs0",
+                "op": "mul",
+                "left": {
+                  "constant": "2"
+                },
+                "right": {
+                  "local": "is0"
+                }
+              },
+              {
+                "name": "sub0",
+                "op": "sub",
+                "left": {
+                  "constant": "2"
+                },
+                "right": {
+                  "local": "twoIs0"
+                }
+              },
+              {
+                "name": "coinIndex",
+                "op": "sub",
+                "left": {
+                  "local": "sub0"
+                },
+                "right": {
+                  "local": "is1"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "refreshPolicy": "on-touch",
+      "sourceRefreshPolicy": "on-touch",
+      "projection": {
+        "descriptor": {
+          "pool": "$target",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenOut"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "type": "execution",
+      "resourceValues": {
+        "inputs": [
+          "sqlEdge"
+        ]
+      },
+      "routes": {
+        "target": "$descriptor.pool",
+        "directions": [
+          {
+            "id": "redeem-one-coin",
+            "enabled": true,
+            "tokenIn": "$descriptor.tokenIn",
+            "tokenOut": "$descriptor.tokenOut",
+            "taxonomy": {
+              "slotKind": "swap"
+            },
+            "fields": {
+              "pool": "$descriptor.pool"
+            }
+          }
+        ],
+        "venue": {
+          "kind": "address-pool",
+          "pool": {
+            "op": "lower",
+            "args": [
+              {
+                "op": "address",
+                "args": [
+                  "$descriptor.pool"
+                ]
+              }
+            ]
+          }
+        },
+        "checks": [
+          {
+            "assert": {
+              "op": "not",
+              "args": [
+                {
+                  "op": "sameAddress",
+                  "args": [
+                    "$descriptor.tokenIn",
+                    "$descriptor.pool"
+                  ]
+                }
+              ]
+            },
+            "error": "external-LP curve remove_liquidity_one_coin requires non-pool LP token"
+          },
+          {
+            "assert": {
+              "op": "not",
+              "args": [
+                {
+                  "op": "sameAddress",
+                  "args": [
+                    "$descriptor.tokenIn",
+                    "0x0000000000000000000000000000000000000000"
+                  ]
+                }
+              ]
+            },
+            "error": "external-LP curve remove_liquidity_one_coin requires nonzero LP token"
+          },
+          {
+            "assert": {
+              "op": "not",
+              "args": [
+                {
+                  "op": "sameAddress",
+                  "args": [
+                    "$descriptor.tokenOut",
+                    "0x0000000000000000000000000000000000000000"
+                  ]
+                }
+              ]
+            },
+            "error": "external-LP curve remove_liquidity_one_coin requires nonzero ERC20 output"
+          }
+        ]
+      },
+      "execution": {
+        "version": 2,
+        "requireCanonicalSource": true,
+        "settlement": {
+          "directOutput": false
+        },
+        "protectedAddresses": [
+          "$target",
+          "$route.tokenIn",
+          "$route.tokenOut"
+        ],
+        "contextChecks": [
+          {
+            "condition": {
+              "op": "not",
+              "args": [
+                "$externalRecipient"
+              ]
+            },
+            "error": "curve remove_liquidity_one_coin pays caller only"
+          },
+          {
+            "condition": {
+              "op": "not",
+              "args": [
+                {
+                  "op": "sameAddress",
+                  "args": [
+                    "$route.tokenIn",
+                    "$target"
+                  ]
+                }
+              ]
+            },
+            "error": "external-LP curve remove_liquidity_one_coin requires non-pool LP token"
+          }
+        ],
+        "steps": [
+          {
+            "id": "verifyLp",
+            "static": true,
+            "call": {
+              "target": "0xF98B45FA17DE75FB1aD0e7aFD971b0ca00e379fC",
+              "signature": "function get_lp_token(address) view returns (address)",
+              "args": [
+                "$target"
+              ],
+              "save": {
+                "canonicalLp": 0
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "canonicalLp"
+                  },
+                  "operator": "eq",
+                  "right": {
+                    "op": "uint",
+                    "args": [
+                      "$route.tokenIn"
+                    ]
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "id": "coin0",
+            "static": true,
+            "call": {
+              "target": "$target",
+              "signature": "function coins(int128) view returns (address)",
+              "args": [
+                0
+              ],
+              "save": {
+                "coin0": 0
+              }
+            }
+          },
+          {
+            "id": "coin1",
+            "static": true,
+            "call": {
+              "target": "$target",
+              "signature": "function coins(int128) view returns (address)",
+              "args": [
+                1
+              ],
+              "save": {
+                "coin1": 0
+              }
+            }
+          },
+          {
+            "id": "coin2",
+            "static": true,
+            "call": {
+              "target": "$target",
+              "signature": "function coins(int128) view returns (address)",
+              "args": [
+                2
+              ],
+              "save": {
+                "coin2": 0
+              }
+            }
+          },
+          {
+            "id": "index",
+            "math": {
+              "model": "coin3Index",
+              "inputs": {
+                "coin0": {
+                  "runtime": "coin0"
+                },
+                "coin1": {
+                  "runtime": "coin1"
+                },
+                "coin2": {
+                  "runtime": "coin2"
+                },
+                "tokenOut": {
+                  "op": "uint",
+                  "args": [
+                    "$route.tokenOut"
+                  ]
+                }
+              },
+              "outputs": {
+                "coinIndex": "coinIndex"
+              }
+            }
+          },
+          {
+            "id": "redeem",
+            "call": {
+              "target": "$target",
+              "signature": "function remove_liquidity_one_coin(uint256, int128, uint256)",
+              "args": [
+                {
+                  "runtime": "amountIn"
+                },
+                {
+                  "runtime": "coinIndex"
+                },
+                "$minAmountOut"
+              ]
+            }
+          }
+        ],
+        "effects": [
+          {
+            "kind": "debit",
+            "token": "$route.tokenIn",
+            "account": "$executor",
+            "equals": {
+              "runtime": "amountIn"
+            }
+          },
+          {
+            "kind": "credit",
+            "token": "$route.tokenOut",
+            "account": "$recipient",
+            "minimum": "$minAmountOut"
+          },
+          {
+            "kind": "unchanged-native"
+          }
+        ]
+      },
+      "runtimeMath": {
+        "version": 1,
+        "entries": {
+          "coin3Index": {
+            "model": "curve:redeem-int128-3coin-extlp-index",
+            "version": 1
+          }
+        },
+        "models": [
+          {
+            "id": "curve:redeem-int128-3coin-extlp-index",
+            "version": 1,
+            "inputs": [
+              "coin0",
+              "coin1",
+              "coin2",
+              "tokenOut"
+            ],
+            "outputs": [
+              "coinIndex"
+            ],
+            "operations": [
+              {
+                "name": "is0",
+                "op": "eq",
+                "left": {
+                  "input": "coin0"
+                },
+                "right": {
+                  "input": "tokenOut"
+                }
+              },
+              {
+                "name": "is1",
+                "op": "eq",
+                "left": {
+                  "input": "coin1"
+                },
+                "right": {
+                  "input": "tokenOut"
+                }
+              },
+              {
+                "name": "is2",
+                "op": "eq",
+                "left": {
+                  "input": "coin2"
+                },
+                "right": {
+                  "input": "tokenOut"
+                }
+              },
+              {
+                "name": "matched",
+                "op": "add",
+                "left": {
+                  "local": "is0"
+                },
+                "right": {
+                  "local": "is1"
+                }
+              },
+              {
+                "name": "matchedAll",
+                "op": "add",
+                "left": {
+                  "local": "matched"
+                },
+                "right": {
+                  "local": "is2"
+                }
+              },
+              {
+                "name": "guardLo",
+                "op": "sub",
+                "left": {
+                  "local": "matchedAll"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "guardHi",
+                "op": "sub",
+                "left": {
+                  "constant": "1"
+                },
+                "right": {
+                  "local": "matchedAll"
+                }
+              },
+              {
+                "name": "guard",
+                "op": "add",
+                "left": {
+                  "local": "guardLo"
+                },
+                "right": {
+                  "local": "guardHi"
+                }
+              },
+              {
+                "name": "twoIs2",
+                "op": "mul",
+                "left": {
+                  "constant": "2"
+                },
+                "right": {
+                  "local": "is2"
+                }
+              },
+              {
+                "name": "rawIdx",
+                "op": "add",
+                "left": {
+                  "local": "is1"
+                },
+                "right": {
+                  "local": "twoIs2"
+                }
+              },
+              {
+                "name": "coinIndex",
+                "op": "add",
+                "left": {
+                  "local": "rawIdx"
+                },
+                "right": {
+                  "local": "guard"
                 }
               }
             ]

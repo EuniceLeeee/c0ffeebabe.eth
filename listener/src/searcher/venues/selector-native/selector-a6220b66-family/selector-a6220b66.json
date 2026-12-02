@@ -20,7 +20,7 @@
       "asset-transfer-endpoint"
     ],
     "unclassifiedWatch": "each-block",
-    "discoveryRuleHash": "1fabf9d882a26ba33a03213af6579cad7d462bed36c6693f4064c60422498fd0"
+    "discoveryRuleHash": "37a4e931859bdfbaac8d39187127b7e7370723deb2afaa4fa6731515c74c4e3b"
   },
   "programs": [
     {
@@ -35,9 +35,6 @@
           ],
           "endpointRead2": [
             "function hook() view returns (address)"
-          ],
-          "endpointRead3": [
-            "function creatorFeeBps() view returns (uint256)"
           ]
         }
       },
@@ -90,20 +87,6 @@
                     "args": [
                       "endpointRead2",
                       "hook()",
-                      []
-                    ]
-                  },
-                  "completion": "return-data"
-                },
-                {
-                  "id": "identity:ep3",
-                  "kind": "eth-call",
-                  "to": "$target",
-                  "data": {
-                    "op": "encode",
-                    "args": [
-                      "endpointRead3",
-                      "creatorFeeBps()",
                       []
                     ]
                   },
@@ -193,26 +176,6 @@
                         },
                         0
                       ]
-                    },
-                    "ep3": {
-                      "op": "decodeCanonical",
-                      "args": [
-                        "endpointRead3",
-                        "creatorFeeBps()",
-                        {
-                          "op": "get",
-                          "args": [
-                            {
-                              "op": "returned",
-                              "args": [
-                                "identity:ep3"
-                              ]
-                            },
-                            "data"
-                          ]
-                        },
-                        0
-                      ]
                     }
                   }
                 },
@@ -225,21 +188,6 @@
                     ]
                   },
                   "error": "identity check failed: hook"
-                },
-                {
-                  "assert": {
-                    "op": "eq",
-                    "args": [
-                      "$r.ep3",
-                      {
-                        "op": "uint",
-                        "args": [
-                          "0"
-                        ]
-                      }
-                    ]
-                  },
-                  "error": "identity check failed: creatorFeeBps"
                 },
                 {
                   "return": {
@@ -305,9 +253,6 @@
           ],
           "endpointRead2": [
             "function hook() view returns (address)"
-          ],
-          "endpointRead3": [
-            "function creatorFeeBps() view returns (uint256)"
           ]
         }
       },
@@ -360,20 +305,6 @@
                     "args": [
                       "endpointRead2",
                       "hook()",
-                      []
-                    ]
-                  },
-                  "completion": "return-data"
-                },
-                {
-                  "id": "identity:ep3",
-                  "kind": "eth-call",
-                  "to": "$target",
-                  "data": {
-                    "op": "encode",
-                    "args": [
-                      "endpointRead3",
-                      "creatorFeeBps()",
                       []
                     ]
                   },
@@ -463,26 +394,6 @@
                         },
                         0
                       ]
-                    },
-                    "ep3": {
-                      "op": "decodeCanonical",
-                      "args": [
-                        "endpointRead3",
-                        "creatorFeeBps()",
-                        {
-                          "op": "get",
-                          "args": [
-                            {
-                              "op": "returned",
-                              "args": [
-                                "identity:ep3"
-                              ]
-                            },
-                            "data"
-                          ]
-                        },
-                        0
-                      ]
                     }
                   }
                 },
@@ -495,21 +406,6 @@
                     ]
                   },
                   "error": "identity check failed: hook"
-                },
-                {
-                  "assert": {
-                    "op": "eq",
-                    "args": [
-                      "$r.ep3",
-                      {
-                        "op": "uint",
-                        "args": [
-                          "0"
-                        ]
-                      }
-                    ]
-                  },
-                  "error": "identity check failed: creatorFeeBps"
                 },
                 {
                   "return": {
@@ -624,23 +520,6 @@
               {
                 "left": {
                   "runtime": "hookAddr"
-                },
-                "operator": "eq",
-                "right": 0
-              }
-            ]
-          },
-          {
-            "target": "$target",
-            "signature": "function creatorFeeBps() view returns (uint256)",
-            "args": [],
-            "save": {
-              "creatorFee": 0
-            },
-            "checks": [
-              {
-                "left": {
-                  "runtime": "creatorFee"
                 },
                 "operator": "eq",
                 "right": 0

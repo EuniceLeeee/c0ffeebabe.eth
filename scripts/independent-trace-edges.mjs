@@ -127,7 +127,8 @@ ORDER BY selector,poolAddress,poolId,tokenIn,tokenOut;`;
 
 async function main() {
   const {values:v} = parseArgs({options:{window:{type:'string'},out:{type:'string'},'sql-only':{type:'boolean'},
-    'live-selectors-only':{type:'boolean',default:false},'snapshot-at':{type:'string'},'max-bytes':{type:'string'}}});
+    'live-selectors-only':{type:'boolean',default:false},'snapshot-at':{type:'string'},'max-bytes':{type:'string'},
+    'parquet-store':{type:'string'}}});
   const window = v.window ? JSON.parse(readFileSync(v.window)) : ready21Window;
   const liveSelectorsOnly = v['live-selectors-only'], asOf=v['snapshot-at'];
   const maximumBytesBilled=v['max-bytes']??String(16*2**30);
@@ -138,39 +139,48 @@ async function main() {
   }
   assert(v.out,'Specify --out <output directory>');
   const dir=resolve(v.out);
-  const projectId=process.env.SELECTOR_BQ_PROJECT??'eth-token-480803', location='US';
-  assert(/^[a-z][a-z0-9-]+$/.test(projectId));
-  const {fixedTraceRead,pinTraceWindow}=await import('./selector-trace-store.mjs');
-  if(asOf!==undefined)fixedTraceRead(window,asOf); // reject malformed explicit pins before touching credentials
-  const api=googleApi();
-  const pinned=await pinTraceWindow(window,{api,asOf,cap:BigInt(maximumBytesBilled)});
-  assert(pinned?.snapshotAt&&pinned.coverage,'independent discovery requires proven fixed trace coverage');
-  const sql=await renderIndependentTraceEdges(window,{liveSelectorsOnly,fixedSource:pinned});
-  mkdirSync(dir,{recursive:true});
-  writeFileSync(join(dir,'query.sql'),sql,{flag:'wx'});
-  const jobId='independent_edges_'+sha(sql).slice(0,20)+'_'+Date.now();
-  console.error(jobId);
-  const query={query:sql,useLegacySql:false,maximumBytesBilled};
-  const read=await openReadyDiscoveryJob(api,{projectId},{location,query,jobId},[],{waitForCompletion:true});
-  const edges=[];
-  let token,total;
-  do {
-    const page=await read(4000,token);
-    total??=Number(page.totalRows);
-    assert.equal(Number(page.totalRows),total);
-    for (const row of page.rows??[]) edges.push(decodeRow(page.schema.fields,row));
-    token=page.pageToken;
-  } while(token);
-  assert.equal(edges.length,total);
-  const job=await api('https://bigquery.googleapis.com/bigquery/v2/projects/'+projectId+'/jobs/'+jobId+'?location=US');
-  assert.equal(job.status.state,'DONE');
-  assert(!job.status.errorResult);
+  const {fixedTraceRead}=await import('./selector-trace-store.mjs');
+  if(asOf!==undefined)fixedTraceRead(window,asOf); // reject malformed explicit pins early
+  const {DEFAULT_PARQUET_STORE_URI,verifyParquetStoreCoverage,runParquetCombinedEdgesAndCensus,withColabA100AutoSession}=await import('../listener/src/searcher/parquet-trace-engine.ts');
+  const {augmentSqlWithHookDataState,mergeSelectorTxCounts}=await import('../listener/src/searcher/sql-incremental-window-cli.ts');
+  const {enabledDiscoveryDefinitions}=await import('./selector-live-conversions.mjs');
+  const storeUri=v['parquet-store']??DEFAULT_PARQUET_STORE_URI;
+  const selectors=liveSelectorsOnly?enabledDiscoveryDefinitions().map(d=>d.selector):[];
+  const t0=Date.now();
+  const scoped=await withColabA100AutoSession(async()=>{
+    const pinned=await verifyParquetStoreCoverage({storeUri,targetWindow:window});
+    assert(pinned?.snapshotAt&&pinned.coverage,'independent discovery requires proven fixed trace coverage');
+    const snapshotAt=asOf??pinned.snapshotAt;
+    const sql=await renderIndependentTraceEdges(window,{liveSelectorsOnly,fixedSource:{snapshotAt}});
+    mkdirSync(dir,{recursive:true});
+    writeFileSync(join(dir,'query.sql'),sql,{flag:'wx'});
+    const jobId='parquet_edges_'+window.fromBlock+'_'+window.toBlock+'_'+sha(sql).slice(0,16);
+    console.error(jobId);
+    const augmentedEdgeSql=augmentSqlWithHookDataState(sql,liveSelectorsOnly?selectors:undefined);
+    const pqRes=await runParquetCombinedEdgesAndCensus({
+      storeUri,
+      augmentedEdgeSql,
+      selectors,
+      allSelectors:!liveSelectorsOnly,
+      includePhysicalExclusion:false,
+      winFrom:window.fromBlock,
+      winTo:window.toBlock,
+      mergeCensus:(prior,delta,limit)=>liveSelectorsOnly
+        ? mergeSelectorTxCounts({selectors,prior,delta,maxUncoveredTargets:limit})
+        : {},
+    });
+    return {pinned,snapshotAt,sql,jobId,pqRes};
+  });
+  const {pinned,snapshotAt,sql,jobId,pqRes}=scoped.result;
+  const colabSession=scoped.colabSession??pqRes.colabSession;
+  const edges=pqRes.edges.map(({hookDataState:_h,...rest})=>rest);
   const bytes=JSON.stringify(edges,null,2)+'\n';
   writeFileSync(join(dir,'edges.json'),bytes,{flag:'wx'});
-  const summary={window,familyDiscoveryVersion:2,sourceSnapshotAt:pinned.snapshotAt,sourceCoverage:pinned.coverage,sourceCoverageJobId:pinned.jobId,jobId,maximumBytesBilled,sqlSha256:sha(sql),edgesSha256:sha(bytes),total,liveSelectorsOnly,
+  const summary={window,familyDiscoveryVersion:2,sourceSnapshotAt:snapshotAt,sourceCoverage:pinned.coverage,sourceCoverageJobId:pinned.jobId,jobId,storeUri,maximumBytesBilled,sqlSha256:sha(sql),edgesSha256:sha(bytes),total:edges.length,liveSelectorsOnly,
     observations:edges.reduce((count,e)=>count+Number(e.observations),0),
-    bytesBilled:job.statistics.query.totalBytesBilled,
-    elapsedMs:Number(job.statistics.endTime)-Number(job.statistics.startTime)};
+    bytesBilled:'0',
+    elapsedMs:Date.now()-t0,
+    ...(colabSession?{colabSession}:{})};
   writeFileSync(join(dir,'manifest.json'),JSON.stringify(summary,null,2)+'\n',{flag:'wx'});
   console.log(JSON.stringify(summary));
 }

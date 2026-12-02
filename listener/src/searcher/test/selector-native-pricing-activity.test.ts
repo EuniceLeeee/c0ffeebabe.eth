@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { Interface, ZeroAddress, toBeHex } from "ethers";
 import { defineSwapFamily } from "../venues/adapter-family-plugin.js";
 import { normalizeSelectorNativeExecutionDefinition } from "../venues/selector-native-definition.js";
-import { selectorExecutionPrograms, selectSingleExecution } from "../venues/selector-program-role.js";
+import { selectExecutionPrograms, selectorExecutionPrograms, selectSingleExecution } from "../venues/selector-program-role.js";
 import { paidRankRoles as reservePaidRoles } from "../venues/selector-native/selector-022c0d9f-family/historical-ranking.js";
 import { compileSelectorNativeExecutionFamily } from "../venues/selector-native-family.js";
 import { createObservedExecutionMutation } from "../venues/observed-execution-mutation.js";
@@ -23,10 +23,14 @@ const resource=(target:string,id?:string)=>({resource:pool(target,id),resourceKe
 
 test("single 30bps paid reserve template declares historical-only roles; no admission by selector, address or changed recipe",()=>{
   const defs=normalizeSelectorNativeExecutionDefinition(raw("022c0d9f"));
-  const single=selectSingleExecution(defs);
+  const execs=selectExecutionPrograms(defs);
+  assert.equal(execs.length,10);
+  const single=execs.find(e=>e.programKey===reservePaidRoles[0]![0])!;
+  assert(single);
   const p=single.program,k=single.programKey;
   const role=reservePaidRoles.find(([id])=>id===k)?.[1];
   assert(role);
+  for(const otherExec of execs)if(otherExec.programKey!==k)assert(!reservePaidRoles.some(([id])=>id===otherExec.programKey));
   const descriptor={pool:a,token0:tok,token1:other,feeRule:{kind:"constant-bps",feeBps:"30"},quoteModel:{kind:"constant-product"}};
   const route={programKey:k,target:a,observationTarget:a,...resource(a),tokenIn:tok,tokenOut:other};
   const input={program:p,instance:{programKey:k,target:a,bound:{descriptor,dependencies:[a,tok,other]}},routes:[route],dependencies:[a,tok,other],

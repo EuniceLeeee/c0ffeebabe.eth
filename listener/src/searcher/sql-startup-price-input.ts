@@ -16,6 +16,7 @@ import { createSelectorIdentityRequestReader } from "./venues/selector-source-id
 import { PRODUCTION_STRICT_SHADOW_FAMILY_CAPABILITY_CATALOG as catalog } from "./venues/production-family-composition.js";
 import { buildFamilyRouteGraphView } from "./adapter-family-graph-runtime.js";
 import { selectorSourceGraphNomination } from "./venues/selector-source-graph.js";
+import { collectCandidateImmutableTopologyCalls } from "./venues/declarative-immutable-topology.js";
 
 /** Source-only startup:
  * - When `read`/`readCode` are omitted (live startup), project candidate topology
@@ -37,12 +38,14 @@ export async function prepareSqlSourceStartupInputs(input: {
 }) {
   const materialized: SqlLiveMaterializedRoute[] = [], unavailable: { sqlEdgeKey: string; reason: string }[] = [], markets = new Map<string, SqlTrialMarket>();
   if (!input.read || !input.readCode) {
+    const edgeById = new Map<string, SqlPriceEdge>();
     const templateEntries = new Map<SelectorNativeExecutionDefinition, readonly { programKey: string; variant: string; policy: "on-touch" | "each-block" }[]>();
     const templateVariants = new Map<string, readonly string[]>();
     let lastYield = performance.now(), lastReport = lastYield;
     for (const [index, edge] of input.edges.entries()) {
       input.signal?.throwIfAborted();
       const id = edge.candidateInstanceKey, m = sqlSelectorModules.get(edge.selector);
+      edgeById.set(id, edge);
       if (!m || !isEnabledSqlExecutionLeg(m)) {
         unavailable.push({ sqlEdgeKey: id, reason: "selector is disabled or has no execution capability" });
       } else {
@@ -77,10 +80,115 @@ export async function prepareSqlSourceStartupInputs(input: {
       }
     }
     input.report?.({ processed: input.edges.length, locallyEncodable: markets.size, unavailable: unavailable.length });
+
+    const directTrialIds = new Set<string>();
+    const evaluatedIds = new Set<string>();
+    let cachedSourceKey = "";
+    let compiledForSource = new Map<string, ReturnType<SqlStartupPriceTrials["atSource"]>>();
+
+    const sourcePinKey = (s: CanonicalSource) => `${s.number}:${s.hash.toLowerCase()}:${s.generation}`;
+    const compileDirectSourceTemplate = (edge: SqlPriceEdge, currentSource: CanonicalSource) => {
+      const m = sqlSelectorModules.get(edge.selector);
+      if (!m || !isEnabledSqlExecutionLeg(m)) return null;
+      const d = m.definition;
+      const execEntries = selectExecutionPrograms(d);
+      const boundKey = execEntries.length > 1
+        ? defaultProgramBindingStore.getValidProgramKey(d, edge.candidateInstanceKey)
+        : execEntries[0]?.programKey;
+      const topoSpecs = collectCandidateImmutableTopologyCalls({
+        definition: d,
+        edge,
+        executor: input.executor,
+        transactionOrigin: input.transactionOrigin,
+        ...(boundKey === undefined ? {} : { programKey: boundKey }),
+      });
+      // Any leg declaring immutable static topology RPCs (e.g. Curve coins) or
+      // requiring V4 PositionManager.poolKeys fallback stays on selectedAuthority.
+      if (topoSpecs.length > 0) return null;
+      const result = compileSqlTrialLegs({
+        definition: d,
+        edge,
+        source: currentSource,
+        executor: input.executor,
+        transactionOrigin: input.transactionOrigin,
+      });
+      if (!result.complete || result.legs.length === 0) return null;
+      let graph: SqlTrialGraphMetadata | undefined;
+      const programs = new Map<string, (typeof result.legs)[number]["leg"]>();
+      for (const trial of result.legs) {
+        const { tokenIn, tokenOut, poolNamespace, taxonomy } = trial;
+        const g: SqlTrialGraphMetadata = {
+          tokenIn,
+          tokenOut,
+          slotKind: taxonomy.slotKind,
+          ...(taxonomy.protocolAction ? { protocolAction: taxonomy.protocolAction } : {}),
+          stateResourceKey: selectorExecutionResourceKey({
+            chainId: edge.chainId,
+            target: edge.poolAddress,
+            ...(edge.poolId ? { poolId: edge.poolId, poolNamespace: poolNamespace ?? undefined } : {}),
+          }),
+        };
+        if (graph && JSON.stringify(graph) !== JSON.stringify(g)) return null;
+        graph ??= g;
+        const variant = sqlSourceTemplateVariantId(trial.programKey);
+        if (programs.has(variant)) return null;
+        programs.set(variant, trial.leg);
+      }
+      const market = markets.get(edge.candidateInstanceKey);
+      if (!market || !graph || JSON.stringify(market.graph) !== JSON.stringify(graph)) return null;
+      for (const variant of programs.keys()) {
+        if (!market.variants.has(variant)) return null;
+      }
+      return {
+        tokenIn: market.graph.tokenIn,
+        tokenOut: market.graph.tokenOut,
+        complete: true,
+        programs,
+      };
+    };
+
     const trials: SqlStartupPriceTrials = {
-      ids: new Set(),
+      ids: directTrialIds,
       templateVariants,
-      atSource() { throw Error("source candidates require the formal current-source quote session"); },
+      prepareQuote(waveIds, currentSource) {
+        const pin = sourcePinKey(currentSource);
+        if (pin !== cachedSourceKey) {
+          cachedSourceKey = pin;
+          compiledForSource = new Map();
+        }
+        for (const id of waveIds) {
+          if (evaluatedIds.has(id)) continue;
+          evaluatedIds.add(id);
+          const edge = edgeById.get(id);
+          if (!edge || !markets.has(id)) continue;
+          const compiled = compileDirectSourceTemplate(edge, currentSource);
+          if (compiled) {
+            directTrialIds.add(id);
+            compiledForSource.set(id, compiled);
+          }
+        }
+      },
+      atSource(id, currentSource) {
+        const pin = sourcePinKey(currentSource);
+        if (pin !== cachedSourceKey) {
+          cachedSourceKey = pin;
+          compiledForSource = new Map();
+        }
+        const hit = compiledForSource.get(id);
+        if (hit) return hit;
+        const edge = edgeById.get(id);
+        assert(edge && directTrialIds.has(id), "source candidates require the formal current-source quote session");
+        const compiled = compileDirectSourceTemplate(edge, currentSource);
+        const market = markets.get(id);
+        const out = compiled ?? {
+          tokenIn: market?.graph.tokenIn ?? edge.tokenIn,
+          tokenOut: market?.graph.tokenOut ?? edge.tokenOut,
+          complete: false,
+          programs: new Map(),
+        };
+        compiledForSource.set(id, out);
+        return out;
+      },
     };
     return { trials, markets, materialized, unavailable };
   }

@@ -141,7 +141,7 @@ test("0x8201aa3f Balancer V1 swapExactAmountIn compiles, verifies getFinalTokens
 
 test("0x1a4d01d2 Curve remove_liquidity_one_coin compiles, verifies LP->coins(0/1), and executes both coins cleanly", async () => {
   const { execSrc, def, single, execEntries } = await loadCompiled("1a4d01d2");
-  assert.equal(def.programs.filter(p => p.type === "independentIdentity").length, 2);
+  assert.equal(def.programs.filter(p => p.type === "independentIdentity").length, 8);
 
   const abi = new Interface([
     execSrc.signature,
@@ -168,14 +168,24 @@ test("0x1a4d01d2 Curve remove_liquidity_one_coin compiles, verifies LP->coins(0/
       readRequests: async requests => requests.map(r => {
         assert.equal(r.kind, "eth-call");
         if (r.kind !== "eth-call") throw Error("unexpected");
-        const tx = abi.parseTransaction({ data: r.data })!;
-        assert.equal(tx.name, "coins");
+        const tx = abi.parseTransaction({ data: r.data });
+        if (!tx || tx.name !== "coins" || Number(tx.args[0]) > 1) {
+          return {
+            id: r.id,
+            ok: true as const,
+            source,
+            completion: "reverted-as-declared" as const,
+            data: "0x",
+            provenance: { kind: "local-fixture" as const, fingerprint: toBeHex(1, 32) },
+          };
+        }
+        const coinIdx = Number(tx.args[0]);
         return {
           id: r.id,
           ok: true as const,
           source,
-          completion: "returned" as const,
-          data: abi.encodeFunctionResult("coins", [Number(tx.args[0]) === 0 ? coin0 : coin1]),
+          completion: coinIdx < 2 ? ("returned" as const) : ("reverted-as-declared" as const),
+          data: coinIdx === 0 ? abi.encodeFunctionResult("coins", [coin0]) : coinIdx === 1 ? abi.encodeFunctionResult("coins", [coin1]) : "0x",
           provenance: { kind: "local-fixture" as const, fingerprint: toBeHex(1, 32) },
         };
       }),
@@ -208,7 +218,7 @@ test("0x1a4d01d2 Curve remove_liquidity_one_coin compiles, verifies LP->coins(0/
 
 test("0xb72df5de Curve NG add_liquidity(uint256[],uint256) compiles, verifies coins(0/1)->LP, and executes both coins cleanly", async () => {
   const { execSrc, def, single, execEntries } = await loadCompiled("b72df5de");
-  assert.equal(def.programs.filter(p => p.type === "independentIdentity").length, 2);
+  assert.equal(def.programs.filter(p => p.type === "independentIdentity").length, 8);
 
   const abi = new Interface([
     execSrc.signature,
@@ -239,12 +249,13 @@ test("0xb72df5de Curve NG add_liquidity(uint256[],uint256) compiles, verifies co
         if (r.kind !== "eth-call") throw Error("unexpected");
         const tx = abi.parseTransaction({ data: r.data })!;
         assert.equal(tx.name, "coins");
+        const coinIdx = Number(tx.args[0]);
         return {
           id: r.id,
           ok: true as const,
           source,
-          completion: "returned" as const,
-          data: abi.encodeFunctionResult("coins", [Number(tx.args[0]) === 0 ? coin0 : coin1]),
+          completion: coinIdx < 2 ? ("returned" as const) : ("reverted-as-declared" as const),
+          data: coinIdx === 0 ? abi.encodeFunctionResult("coins", [coin0]) : coinIdx === 1 ? abi.encodeFunctionResult("coins", [coin1]) : "0x",
           provenance: { kind: "local-fixture" as const, fingerprint: toBeHex(1, 32) },
         };
       }),

@@ -1,0 +1,26 @@
+{
+  "format": "identity-options/v1",
+  "selector": "0xfad3cc4b",
+  "signature": "function deposit(uint256, uint256, uint256, address) returns (uint256)",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_FAD3CC4B_ENABLED"
+  },
+  "options": [
+    {
+      "id": "deposit",
+      "tokenIn": "function ASSET_TOKEN() view returns (address)",
+      "tokenOut": "$target",
+      "checks": [
+        {
+          "call": "function STABLECOIN() view returns (address)",
+          "equals": "0xf939e0a03fb07f59a73314e73794be0e57ac1b4e"
+        },
+        {
+          "call": "function is_killed() view returns (bool)",
+          "equals": false
+        }
+      ]
+    }
+  ]
+}

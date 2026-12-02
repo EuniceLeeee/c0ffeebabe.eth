@@ -20,6 +20,7 @@ test("every swap/protocol selector family with discover.mjs + edge-discovery.jso
   const discoveredSwapProtocol: string[] = [];
   const discoveredCredit: string[] = [];
   const expectedPrograms: Record<string, number> = {
+    "selector-022c0d9f-family": 10,
     "selector-029b2f34-family": 2,
     "selector-07329bcd-family": 6,
     "selector-081579a5-family": 6,
@@ -28,15 +29,23 @@ test("every swap/protocol selector family with discover.mjs + edge-discovery.jso
     "selector-0e08bda6-family": 6,
     "selector-0fbcee6e-family": 3,
     "selector-128acb08-family": 2,
-    "selector-1a4d01d2-family": 3,
+    "selector-1a4d01d2-family": 7,
     "selector-24b31a0c-family": 2,
-    "selector-3df02124-family": 8,
-    "selector-44ee1986-family": 7,
+    "selector-3df02124-family": 10,
+    "selector-44ee1986-family": 8,
     "selector-4515cef3-family": 2,
+    "selector-65b2489b-family": 2,
     "selector-75b96abc-family": 2,
-    "selector-a6417ed6-family": 7,
-    "selector-a7256d09-family": 7,
-    "selector-b72df5de-family": 2,
+    "selector-7e3db030-family": 7,
+    "selector-a6417ed6-family": 8,
+    "selector-a7256d09-family": 9,
+    "selector-afb43012-family": 7,
+    "selector-b72df5de-family": 8,
+    "selector-ce7d6503-family": 2,
+    "selector-ddc1f59d-family": 7,
+    "selector-de0e9a3e-family": 2,
+    "selector-e2ad025a-family": 2,
+    "selector-ea598cb0-family": 2,
     "selector-f1dc3cc9-family": 3,
   };
   let multiProgramCount = 0;
@@ -94,7 +103,7 @@ test("every swap/protocol selector family with discover.mjs + edge-discovery.jso
     assert(idPrograms.length >= 1, `${dirName} must compile at least one independentIdentity program`);
   }
 
-  assert.equal(multiProgramCount, 18, `expected 18 multi-program families, found ${multiProgramCount}`);
+  assert.equal(multiProgramCount, 27, `expected 27 multi-program families, found ${multiProgramCount}`);
   assert.deepEqual(discoveredCredit, ["032d2276"]);
-  assert.equal(discoveredSwapProtocol.length, 64);
+  assert.equal(discoveredSwapProtocol.length, 77);
 });

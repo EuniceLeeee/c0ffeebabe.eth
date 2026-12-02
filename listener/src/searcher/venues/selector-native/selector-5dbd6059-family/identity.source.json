@@ -8,6 +8,21 @@
       "id": "unwrap-to",
       "tokenIn": "$target",
       "tokenOut": "function token() view returns (address)"
+    },
+    {
+      "id": "unwrap-to-wsteth",
+      "tokenIn": "$target",
+      "tokenOut": "function stETH() view returns (address)"
+    },
+    {
+      "id": "unwrap-to-underlying",
+      "tokenIn": "$target",
+      "tokenOut": "function underlying() view returns (address)"
+    },
+    {
+      "id": "unwrap-to-asset",
+      "tokenIn": "$target",
+      "tokenOut": "function asset() view returns (address)"
     }
   ]
 }

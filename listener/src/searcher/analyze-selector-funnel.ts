@@ -1,22 +1,18 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { closeSync, createReadStream, existsSync, openSync, readFileSync, readSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, readSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { StringDecoder } from "node:string_decoder";
-import { pathToFileURL } from "node:url";
 import { deserialize } from "node:v8";
-import { createGunzip } from "node:zlib";
 import { GENERATED_PRODUCTION_FAMILY_ENTRIES } from "./generated/production-family-entries.generated.js";
-import { readSelectorProgramSourcesSync } from "./build-selector-execution-source.js";
 import { sqlSourceTemplateVariantId } from "./sql-trial-variant.js";
 import type { SqlPriceEdge } from "./sql-edge-price-index.js";
 import type { CanonicalSource } from "./venues/adapter-request-program.js";
 import type { SelectorNativeExecutionDefinition } from "./venues/selector-native-definition.js";
-import { findExecutionProgram, selectExecutionPrograms } from "./venues/selector-program-role.js";
+import { selectExecutionPrograms } from "./venues/selector-program-role.js";
 import { selectorSourceGraphNomination } from "./venues/selector-source-graph.js";
 import { issueDirectSelectorSourceIdentity } from "./venues/selector-source-identity.js";
-import { streamUpstreamObservationsBySelector } from "./selector-discovery-parity-gate.js";
 
 export interface RealTxTraceFrame {
   readonly path: string;
@@ -48,8 +44,11 @@ export interface ExternalSelectorTxCounts {
   readonly selectorTxCount?: number;
   readonly coveredTxCount?: number;
   readonly fullyCoveredTxCount?: number;
+  readonly classifiedExcludedTxCount?: number;
   readonly selectorCallCount?: number;
   readonly preDedupDiscoveredCallCount?: number;
+  readonly classifiedExcludedCallCount?: number;
+  readonly classifiedExcludedByReason?: Readonly<Record<string, number>>;
   readonly uncoveredTargets?: readonly { readonly target: string; readonly count: number }[];
 }
 
@@ -89,9 +88,12 @@ export interface SelectorFunnelRow {
   readonly selectorTxCount: number | null;
   readonly coveredTxCount: number | null;
   readonly fullyCoveredTxCount: number | null;
+  readonly classifiedExcludedTxCount: number | null;
   readonly txCoveragePct: number | null;
   readonly selectorCallCount: number | null;
   readonly preDedupDiscoveredCallCount: number | null;
+  readonly classifiedExcludedCallCount: number | null;
+  readonly classifiedExcludedByReason: Readonly<Record<string, number>> | null;
   readonly callCoveragePct: number | null;
   readonly upstreamObservations: number | null;
   readonly preDedupParityOk: boolean | null;
@@ -117,9 +119,11 @@ export interface SelectorFunnelReport {
   readonly totals: {
     readonly selectorTxCount: number | null;
     readonly coveredTxCount: number | null;
+    readonly classifiedExcludedTxCount: number | null;
     readonly txCoveragePct: number | null;
     readonly selectorCallCount: number | null;
     readonly preDedupDiscoveredCallCount: number | null;
+    readonly classifiedExcludedCallCount: number | null;
     readonly callCoveragePct: number | null;
     readonly upstreamObservations: number | null;
     readonly upstreamEdges: number | null;
@@ -449,28 +453,36 @@ export function buildSelectorFunnelReport(input: {
     const selectorTxCount = txCov?.selectorTxCount ?? null;
     const coveredTxCount = txCov?.coveredTxCount ?? null;
     const fullyCoveredTxCount = txCov?.fullyCoveredTxCount ?? coveredTxCount;
+    const classifiedExcludedTxCount = txCov?.classifiedExcludedTxCount ?? null;
     if (selectorTxCount !== null && coveredTxCount !== null) {
-      assert(selectorTxCount >= coveredTxCount,
-        `Segment A violated on ${sel}: coveredTxCount (${coveredTxCount}) > selectorTxCount (${selectorTxCount})`);
+      assert(selectorTxCount >= coveredTxCount + (classifiedExcludedTxCount ?? 0),
+        `Segment A violated on ${sel}: coveredTxCount (${coveredTxCount}) + excluded (${classifiedExcludedTxCount ?? 0}) > selectorTxCount (${selectorTxCount})`);
     }
+    const txDenom = selectorTxCount !== null ? Math.max(0, selectorTxCount - (classifiedExcludedTxCount ?? 0)) : null;
     const txCoveragePct = selectorTxCount !== null && coveredTxCount !== null
-      ? (selectorTxCount > 0 ? Number(((coveredTxCount / selectorTxCount) * 100).toFixed(2)) : 100)
+      ? (selectorTxCount === 0 || txDenom === 0 ? 100 : Number(((coveredTxCount / txDenom!) * 100).toFixed(2)))
       : null;
 
     const upstreamObservations = input.upstreamObservationsBySelector?.get(sel) ?? null;
     const selectorCallCount = txCov?.selectorCallCount ?? null;
     const preDedupDiscoveredCallCount = txCov?.preDedupDiscoveredCallCount ?? upstreamObservations ?? null;
+    const classifiedExcludedCallCount = txCov?.classifiedExcludedCallCount ?? null;
+    const classifiedExcludedByReason = txCov?.classifiedExcludedByReason ?? null;
+    const callDenom = selectorCallCount !== null ? Math.max(0, selectorCallCount - (classifiedExcludedCallCount ?? 0)) : null;
     const callCoveragePct = selectorCallCount !== null && preDedupDiscoveredCallCount !== null
-      ? (selectorCallCount > 0 ? Number(((preDedupDiscoveredCallCount / selectorCallCount) * 100).toFixed(2)) : 100)
+      ? (selectorCallCount === 0 || callDenom === 0 ? 100 : Number(((preDedupDiscoveredCallCount / callDenom!) * 100).toFixed(2)))
       : null;
 
     let preDedupParityOk: boolean | null = null;
     if (selectorCallCount !== null && preDedupDiscoveredCallCount !== null && selectorTxCount !== null && coveredTxCount !== null) {
-      preDedupParityOk = preDedupDiscoveredCallCount >= selectorCallCount && coveredTxCount === selectorTxCount;
+      preDedupParityOk =
+        preDedupDiscoveredCallCount + (classifiedExcludedCallCount ?? 0) >= selectorCallCount &&
+        coveredTxCount + (classifiedExcludedTxCount ?? 0) === selectorTxCount &&
+        (fullyCoveredTxCount ?? coveredTxCount) + (classifiedExcludedTxCount ?? 0) === selectorTxCount;
     } else if (selectorCallCount !== null && preDedupDiscoveredCallCount !== null) {
-      preDedupParityOk = preDedupDiscoveredCallCount >= selectorCallCount;
+      preDedupParityOk = preDedupDiscoveredCallCount + (classifiedExcludedCallCount ?? 0) >= selectorCallCount;
     } else if (selectorTxCount !== null && coveredTxCount !== null) {
-      preDedupParityOk = coveredTxCount === selectorTxCount;
+      preDedupParityOk = coveredTxCount + (classifiedExcludedTxCount ?? 0) === selectorTxCount;
     }
 
     const topUncoveredTargets = (txCov?.uncoveredTargets ?? [])
@@ -559,9 +571,12 @@ export function buildSelectorFunnelReport(input: {
       selectorTxCount,
       coveredTxCount,
       fullyCoveredTxCount,
+      classifiedExcludedTxCount,
       txCoveragePct,
       selectorCallCount,
       preDedupDiscoveredCallCount,
+      classifiedExcludedCallCount,
+      classifiedExcludedByReason,
       callCoveragePct,
       upstreamObservations,
       preDedupParityOk,
@@ -582,13 +597,19 @@ export function buildSelectorFunnelReport(input: {
   const hasAllTx = rows.length > 0 && rows.every(r => r.selectorTxCount !== null && r.coveredTxCount !== null);
   const hasAllCalls = rows.length > 0 && rows.every(r => r.selectorCallCount !== null && r.preDedupDiscoveredCallCount !== null);
   const hasAllPreDedupObs = rows.length > 0 && rows.every(r => r.preDedupDiscoveredCallCount !== null);
+  const hasAnyExcludedTx = rows.some(r => r.classifiedExcludedTxCount !== null);
+  const hasAnyExcludedCalls = rows.some(r => r.classifiedExcludedCallCount !== null);
   const hasUpstreamObs = rows.length > 0 && rows.every(r => r.upstreamObservations !== null);
   const hasUpstream = rows.length > 0 && rows.every(r => r.upstreamEdges !== null);
   const sum = (fn: (r: SelectorFunnelRow) => number) => rows.reduce((acc, r) => acc + fn(r), 0);
   const totalTx = hasAllTx ? sum(r => r.selectorTxCount ?? 0) : null;
   const totalCov = hasAllTx ? sum(r => r.coveredTxCount ?? 0) : null;
+  const totalExcludedTx = hasAllTx && hasAnyExcludedTx ? sum(r => r.classifiedExcludedTxCount ?? 0) : null;
   const totalCalls = hasAllCalls ? sum(r => r.selectorCallCount ?? 0) : null;
   const totalPreDedupDiscovered = hasAllPreDedupObs ? sum(r => r.preDedupDiscoveredCallCount ?? 0) : null;
+  const totalExcludedCalls = hasAllCalls && hasAnyExcludedCalls ? sum(r => r.classifiedExcludedCallCount ?? 0) : null;
+  const totalTxDenom = totalTx !== null ? Math.max(0, totalTx - (totalExcludedTx ?? 0)) : null;
+  const totalCallDenom = totalCalls !== null ? Math.max(0, totalCalls - (totalExcludedCalls ?? 0)) : null;
   const discoveredEdges = sum(r => r.discoveredEdges);
   const fundedEdges = sum(r => r.fundedEdges);
   const boundEdges = sum(r => r.boundEdges);
@@ -604,12 +625,14 @@ export function buildSelectorFunnelReport(input: {
     totals: {
       selectorTxCount: totalTx,
       coveredTxCount: totalCov,
+      classifiedExcludedTxCount: totalExcludedTx,
       txCoveragePct: totalTx !== null && totalCov !== null
-        ? (totalTx > 0 ? Number(((totalCov / totalTx) * 100).toFixed(2)) : 100) : null,
+        ? (totalTx === 0 || totalTxDenom === 0 ? 100 : Number(((totalCov / totalTxDenom!) * 100).toFixed(2))) : null,
       selectorCallCount: totalCalls,
       preDedupDiscoveredCallCount: totalPreDedupDiscovered,
+      classifiedExcludedCallCount: totalExcludedCalls,
       callCoveragePct: totalCalls !== null && totalPreDedupDiscovered !== null
-        ? (totalCalls > 0 ? Number(((totalPreDedupDiscovered / totalCalls) * 100).toFixed(2)) : 100) : null,
+        ? (totalCalls === 0 || totalCallDenom === 0 ? 100 : Number(((totalPreDedupDiscovered / totalCallDenom!) * 100).toFixed(2))) : null,
       upstreamObservations: hasUpstreamObs ? sum(r => r.upstreamObservations ?? 0) : null,
       upstreamEdges: hasUpstream ? sum(r => r.upstreamEdges ?? 0) : null,
       discoveredEdges,
@@ -694,10 +717,14 @@ async function computeCorpusTxCoverage(
   return result;
 }
 
-function loadOptionalSelectorTxCounts(exportDir: string): Map<string, ExternalSelectorTxCounts> {
-  const p = join(exportDir, "selector-tx-counts.json");
+function loadOptionalSelectorTxCounts(exportDir: string, overridePath?: string): Map<string, ExternalSelectorTxCounts> {
+  const p = overridePath ?? join(exportDir, "selector-tx-counts.json");
   const out = new Map<string, ExternalSelectorTxCounts>();
-  if (!existsSync(p)) return out;
+  if (overridePath) {
+    assert(existsSync(p), `missing tx-counts file: ${p}`);
+  } else if (!existsSync(p)) {
+    return out;
+  }
   const raw = JSON.parse(readFileSync(p, "utf8")) as Record<string, ExternalSelectorTxCounts>;
   for (const [k, v] of Object.entries(raw)) out.set(k.toLowerCase(), v);
   return out;
@@ -714,13 +741,17 @@ export function formatSelectorFunnelReport(report: SelectorFunnelReport): string
   );
   lines.push("-".repeat(127));
   for (const r of report.rows) {
-    const txFlag = r.selectorTxCount !== null && r.coveredTxCount !== null && r.coveredTxCount < r.selectorTxCount ? "!" : "";
+    const exTx = r.classifiedExcludedTxCount ?? 0;
+    const txFlag = r.selectorTxCount !== null && r.coveredTxCount !== null && r.coveredTxCount + exTx < r.selectorTxCount ? "!" : "";
+    const txExSuffix = exTx > 0 ? `+${exTx}ex` : "";
     const txPart = r.selectorTxCount !== null && r.coveredTxCount !== null
-      ? `${r.coveredTxCount}/${r.selectorTxCount} (${(r.txCoveragePct ?? 100).toFixed(0)}%)${txFlag}`.padEnd(16)
+      ? `${r.coveredTxCount}${txExSuffix}/${r.selectorTxCount} (${(r.txCoveragePct ?? 100).toFixed(0)}%)${txFlag}`.padEnd(16)
       : "n/a".padEnd(16);
-    const callFlag = r.selectorCallCount !== null && r.preDedupDiscoveredCallCount !== null && r.preDedupDiscoveredCallCount < r.selectorCallCount ? "!" : "";
+    const exCalls = r.classifiedExcludedCallCount ?? 0;
+    const callFlag = r.selectorCallCount !== null && r.preDedupDiscoveredCallCount !== null && r.preDedupDiscoveredCallCount + exCalls < r.selectorCallCount ? "!" : "";
+    const callExSuffix = exCalls > 0 ? `+${exCalls}ex` : "";
     const callPart = r.selectorCallCount !== null && r.preDedupDiscoveredCallCount !== null
-      ? `${r.preDedupDiscoveredCallCount}/${r.selectorCallCount} (${(r.callCoveragePct ?? 100).toFixed(0)}%)${callFlag}`.padEnd(18)
+      ? `${r.preDedupDiscoveredCallCount}${callExSuffix}/${r.selectorCallCount} (${(r.callCoveragePct ?? 100).toFixed(0)}%)${callFlag}`.padEnd(18)
       : r.preDedupDiscoveredCallCount !== null
         ? `obs=${r.preDedupDiscoveredCallCount}`.padEnd(18)
         : "n/a".padEnd(18);
@@ -735,11 +766,13 @@ export function formatSelectorFunnelReport(report: SelectorFunnelReport): string
   }
   lines.push("-".repeat(127));
   const t = report.totals;
+  const totTxEx = (t.classifiedExcludedTxCount ?? 0) > 0 ? `+${t.classifiedExcludedTxCount}ex` : "";
   const totTx = t.selectorTxCount !== null && t.coveredTxCount !== null
-    ? `${t.coveredTxCount}/${t.selectorTxCount} (${(t.txCoveragePct ?? 100).toFixed(1)}%)`.padEnd(16)
+    ? `${t.coveredTxCount}${totTxEx}/${t.selectorTxCount} (${(t.txCoveragePct ?? 100).toFixed(1)}%)`.padEnd(16)
     : "n/a".padEnd(16);
+  const totCallEx = (t.classifiedExcludedCallCount ?? 0) > 0 ? `+${t.classifiedExcludedCallCount}ex` : "";
   const totCall = t.selectorCallCount !== null && t.preDedupDiscoveredCallCount !== null
-    ? `${t.preDedupDiscoveredCallCount}/${t.selectorCallCount} (${(t.callCoveragePct ?? 100).toFixed(1)}%)`.padEnd(18)
+    ? `${t.preDedupDiscoveredCallCount}${totCallEx}/${t.selectorCallCount} (${(t.callCoveragePct ?? 100).toFixed(1)}%)`.padEnd(18)
     : t.preDedupDiscoveredCallCount !== null
       ? `obs=${t.preDedupDiscoveredCallCount}`.padEnd(18)
       : "n/a".padEnd(18);
@@ -758,10 +791,12 @@ export function formatSelectorFunnelReport(report: SelectorFunnelReport): string
     for (const r of parityWarnings) {
       const details: string[] = [];
       if (r.selectorTxCount !== null && r.coveredTxCount !== null) {
-        details.push(`tx=${r.coveredTxCount}/${r.selectorTxCount} (${(r.txCoveragePct ?? 0).toFixed(1)}%)`);
+        const ex = (r.classifiedExcludedTxCount ?? 0) > 0 ? `+${r.classifiedExcludedTxCount}excl` : "";
+        details.push(`tx=${r.coveredTxCount}${ex}/${r.selectorTxCount} (${(r.txCoveragePct ?? 0).toFixed(1)}%)`);
       }
       if (r.selectorCallCount !== null && r.preDedupDiscoveredCallCount !== null) {
-        details.push(`calls=${r.preDedupDiscoveredCallCount}/${r.selectorCallCount} (${(r.callCoveragePct ?? 0).toFixed(1)}%)`);
+        const ex = (r.classifiedExcludedCallCount ?? 0) > 0 ? `+${r.classifiedExcludedCallCount}excl` : "";
+        details.push(`calls=${r.preDedupDiscoveredCallCount}${ex}/${r.selectorCallCount} (${(r.callCoveragePct ?? 0).toFixed(1)}%)`);
       } else if (r.upstreamObservations !== null) {
         details.push(`obs=${r.upstreamObservations}`);
       }
@@ -782,127 +817,4 @@ export function formatSelectorFunnelReport(report: SelectorFunnelReport): string
     }
   }
   return lines.join("\n");
-}
-
-function parseCliArgs(argv: readonly string[]) {
-  let exportDir = "/var/lib/mev-jsonall-five-dry250-inputs/export-groupa-20261128-r2";
-  let runDir: string | undefined;
-  let continuationDir: string | undefined;
-  let liveLogPath: string | undefined;
-  let realTxCorpus: string | undefined;
-  let jsonOut: string | undefined;
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i]!;
-    const next = () => {
-      const val = argv[++i];
-      if (!val) throw new Error(`missing argument for ${arg}`);
-      return val;
-    };
-    if (arg === "--export-dir") exportDir = next();
-    else if (arg === "--run-dir") runDir = next();
-    else if (arg === "--continuation-dir") continuationDir = next();
-    else if (arg === "--live-log") liveLogPath = next();
-    else if (arg === "--real-tx-corpus") realTxCorpus = next();
-    else if (arg === "--json-out") jsonOut = next();
-    else throw new Error(`unknown option: ${arg}`);
-  }
-  const resolvedContinuationDir = continuationDir ?? (runDir ? join(runDir, "output/continuation") : null);
-  return {
-    exportDir,
-    continuationDir: resolvedContinuationDir,
-    runDir: runDir ?? null,
-    liveLogPath: liveLogPath ?? null,
-    realTxCorpus,
-    jsonOut,
-  };
-}
-
-async function runCli(): Promise<void> {
-  const args = parseCliArgs(process.argv.slice(2));
-  const candPath = join(args.exportDir, "runtime-input/candidate-instances.ndjson.gz");
-  assert(existsSync(candPath), `missing candidate instances file: ${candPath}`);
-
-  const candidateEdges: SqlPriceEdge[] = [];
-  const rl = createInterface({ input: createReadStream(candPath).pipe(createGunzip()), crlfDelay: Infinity });
-  for await (const line of rl) {
-    if (line.trim()) candidateEdges.push(JSON.parse(line) as SqlPriceEdge);
-  }
-
-  const definitions = new Map<string, SelectorNativeExecutionDefinition>();
-  const programIdsBySelector = new Map<string, ReadonlyMap<string, string>>();
-  const nativeRoot = new URL("./venues/selector-native/", import.meta.url);
-  for (const entry of GENERATED_PRODUCTION_FAMILY_ENTRIES) {
-    const def = entry.module.selectorFamilyModule.definition;
-    if ((def.domain === "swap" || def.domain === "protocol") && def.directState &&
-        findExecutionProgram !== undefined && entry.module.selectorFamilyModule.activation.enabled) {
-      const sel = def.selector.toLowerCase();
-      definitions.set(sel, def);
-      try {
-        const familyDir = new URL(`selector-${sel.slice(2)}-family/`, nativeRoot);
-        if (existsSync(new URL("programs/", familyDir))) {
-          const sources = readSelectorProgramSourcesSync(familyDir).filter(p => p.enabled !== false);
-          const execEntries = selectExecutionPrograms(def);
-          if (sources.length === execEntries.length) {
-            programIdsBySelector.set(sel, new Map(execEntries.map((e, i) => [e.programKey, String(sources[i]!.id)])));
-          }
-        }
-      } catch { /* Fall back to programKey prefix if sources dir is unavailable. */ }
-    }
-  }
-
-  const summaryPath = join(args.exportDir, "summary.json");
-  const upstreamCountsBySelector = existsSync(summaryPath)
-    ? (() => {
-        const s = JSON.parse(readFileSync(summaryPath, "utf8")) as { selectorCounts?: Record<string, number> };
-        const m = new Map<string, number>();
-        for (const [k, v] of Object.entries(s.selectorCounts ?? {})) m.set(k.toLowerCase(), v);
-        return m;
-      })()
-    : undefined;
-
-  const upstreamEdgesPath = join(args.exportDir, "upstream/edges.json");
-  const projectedUpstreamEdgesPath = join(args.exportDir, "projected/upstream-edges.json");
-  const upstreamObservationsBySelector = existsSync(upstreamEdgesPath)
-    ? await streamUpstreamObservationsBySelector(upstreamEdgesPath)
-    : existsSync(projectedUpstreamEdgesPath)
-      ? await streamUpstreamObservationsBySelector(projectedUpstreamEdgesPath)
-      : undefined;
-
-  const txCoverageBySelector = loadOptionalSelectorTxCounts(args.exportDir);
-  if (args.realTxCorpus && existsSync(args.realTxCorpus)) {
-    const corpusStats = await computeCorpusTxCoverage(args.realTxCorpus, [...definitions.keys()]);
-    for (const [sel, stats] of corpusStats) {
-      if (!txCoverageBySelector.has(sel)) txCoverageBySelector.set(sel, stats);
-    }
-  }
-
-  const continuation = args.continuationDir ? loadContinuationStateOffline(args.continuationDir) : null;
-  const liveLogPath = args.liveLogPath ?? resolveLiveLogPath(args.continuationDir, args.runDir);
-  const report = buildSelectorFunnelReport({
-    exportDir: args.exportDir,
-    continuationDir: args.continuationDir,
-    definitions,
-    candidateEdges,
-    upstreamCountsBySelector,
-    upstreamObservationsBySelector:
-      upstreamObservationsBySelector && upstreamObservationsBySelector.size > 0
-        ? upstreamObservationsBySelector
-        : undefined,
-    txCoverageBySelector: txCoverageBySelector.size > 0 ? txCoverageBySelector : undefined,
-    programIdsBySelector,
-    continuation,
-    liveLogPath,
-  });
-
-  if (args.jsonOut) {
-    writeFileSync(args.jsonOut, JSON.stringify(report, null, 2) + "\n");
-  }
-  process.stdout.write(formatSelectorFunnelReport(report) + "\n");
-}
-
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  runCli().catch(err => {
-    console.error(err instanceof Error ? err.stack ?? err.message : String(err));
-    process.exit(1);
-  });
 }

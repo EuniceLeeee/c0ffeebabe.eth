@@ -16,7 +16,7 @@ import {selectorFundingInstanceKey} from "../venues/selector-native-funding-defi
 import {selectorAssetOfferKey} from "../venues/selector-execution-keys.js";
 import {compileSqlExecutionParamPlan} from "../venues/selector-native-execution-param-plan.js";
 import {isEnabledSqlExecutionLeg} from "../sql-execution-selectors.js";
-import {sqlSelectorRepresentatives,assertSqlSourcePricePublication} from "../sql-selector-startup-check.js";
+import {assertSqlSourcePricePublication} from "../sql-selector-startup-check.js";
 import {guardSqlSelectedAuthority} from "../sql-live-selected-authority.js";
 import {createBlockScanPriceRuntime,resolveBlockScanCoreConfig} from "../main.js";
 import {createBlockScanStartupExecutionPreflight} from "../blockscan-startup-execution-preflight.js";
@@ -90,7 +90,7 @@ test("only a digest-bound pair of raw SQL inputs can be sealed; no price or paid
 });
 test("SQL startup projects candidate topology with zero RPC, then binds reachable pools lazily via guardSqlSelectedAuthority",async t=>{
   const {env,records}=await makeFiles(), blob=loadBotVmRuntimeCode(identity.transactionOrigin).code;
-  const sample=sqlSelectorRepresentatives(records as SqlPriceEdge[])[0]!,other=records.slice(0,2).find(e=>e.poolAddress!==sample.poolAddress)!;
+  const other=records[1]!;
   const abi=AbiCoder.defaultAbiCoder(),field=new Map([["token0()","address",usdc],["token1()","address",weth]]
     .map(([s,type,value])=>[id(String(s)).slice(0,10),abi.encode([String(type)],[value])]));
   const wires:any[][]=[];
@@ -113,8 +113,7 @@ test("SQL startup projects candidate topology with zero RPC, then binds reachabl
   assert.deepEqual(headers.map(x=>x[0]),["0x65","0x66","0x65","0x66"]);
   assert.equal(r.lineage.cutoffNumber,102);assert.equal(r.lineage.appliedThroughHash,head);
   assert.equal(r.inputSummary.trialDirections,2);assert.equal(r.inputSummary.boundDirections,0);
-  assert.equal(r.inputSummary.privateRecipes,0);assert.equal(r.sqlSelectorSamples.length,1);
-  assert.equal(r.sqlSelectorSamples[0]!.edgeId,sample.candidateInstanceKey);assert.equal(wires.length,0);
+  assert.equal(r.inputSummary.privateRecipes,0);assert.equal(wires.length,0);
   const invocations:StartupNodeInvocation[]=[],p=2000000000000000n;
   const simulate=Object.assign(async(q:StartupNodeInvocation)=>{
     invocations.push(q);assert.equal(q.amount,p);
@@ -140,7 +139,7 @@ test("SQL startup projects candidate topology with zero RPC, then binds reachabl
     pricingCallBackend:{call:async()=>assert.fail("unexpected coarse getter")}});
   for(const e of records.slice(0,2))assert.equal(published.snapshot?.effectiveMids?.rows.get(e.candidateInstanceKey)?.status,"quoted");
   assert.equal(wires.length,0,"0-RPC direct execution must make zero identity/getCode RPC calls");
-  assert.deepEqual(invocations.map(q=>q.legs.length),[1,2]);
+  assert.deepEqual(invocations.map(q=>q.legs.length),[1,1,2,2]);
   assert.deepEqual(r.runtimeRoot.pricingIndex().perBlockRefreshStateKeys,[]);
   for(const edgeObj of r.graph){
     const row=published.snapshot!.effectiveMids!.rows.get(edgeObj.canonicalEdgeId!)!;
@@ -155,7 +154,7 @@ test("SQL startup projects candidate topology with zero RPC, then binds reachabl
   const pub104=await currentRuntimeCoordinator.prepareCoarsePricing({graph:graph104,deadlineAtMs:Date.now()+30000,
     pricingCallBackend:{call:async()=>assert.fail("unexpected coarse getter")},
     canonicalActivity:{source:{number:104,hash:b104,generation:104},parentHash:cutoff,previousSource:{number:103,hash:cutoff},touchedStateKeys:touched104,complete:true}});
-  assert.equal(invocations.length,2,"untouched block must carry lazy source prices with zero simulations");
+  assert.equal(invocations.length,4,"untouched block must carry lazy source prices with zero simulations");
   for(const edgeObj of pub104.snapshot!.graph.edges)assert.ok(effectiveHistoricalRankingHint(pub104.snapshot!.effectiveMids!,edgeObj),"untouched lazy source direction retains historical ranking hint");
   const touched105=await readBlockTouchedStateKeys({getLogs:async()=>[{address:other.poolAddress,topics:[id("Swap(address,address,int256,int256,uint160,uint128,int24)")],data:"0x",blockHash:b105}],send:async()=>{throw Error("offline");}},
     105,v4Mgr,{hash:b105,parentHash:b104,transactionHashes:[],passiveTouchedAddresses:[]},
@@ -164,7 +163,7 @@ test("SQL startup projects candidate topology with zero RPC, then binds reachabl
   const pub105=await currentRuntimeCoordinator.prepareCoarsePricing({graph:graph105,deadlineAtMs:Date.now()+30000,
     pricingCallBackend:{call:async()=>assert.fail("unexpected coarse getter")},
     canonicalActivity:{source:{number:105,hash:b105,generation:105},parentHash:b104,previousSource:{number:104,hash:b104},touchedStateKeys:touched105,complete:true}});
-  assert.equal(invocations.length,3,"touching one pool refreshes only that pool, not untouched pools");
+  assert.equal(invocations.length,5,"touching one pool refreshes only that pool's bound winning program, not untouched pools");
   assert.equal(pub105.snapshot?.effectiveMids?.rows.get(other.candidateInstanceKey)?.status,"quoted");
   const visible=[0,1].map(i=>records[i]!.candidateInstanceKey);
   assert.deepEqual(r.graph.map(e=>e.canonicalEdgeId),visible);

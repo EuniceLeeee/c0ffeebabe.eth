@@ -65,10 +65,16 @@ test('source-authored 0x1a4d01d2 compiles to runtime-coin redemption legs and le
   const lp='0x02950460e2b9529d0e00284a5fa2d7bdf3fa4d72',usdc='0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48';
   const cur=fixture('0x1a4d01d2',{chainId:1,selector:'0x1a4d01d2',poolAddress:lp,tokenIn:lp,tokenOut:usdc});
   const compiledCur=compileSqlTrialLegs(cur);
-  assert.equal(compiledCur.complete,true,compiledCur.issues.join('; '));
+  const stdProgs=selectExecutionPrograms(cur.definition).filter(e=>!JSON.stringify(e.program).includes('external-LP'));
+  const extProgs=selectExecutionPrograms(cur.definition).filter(e=>JSON.stringify(e.program).includes('external-LP'));
+  assert.equal(compiledCur.complete,false);
+  assert.equal(compiledCur.legs.length,stdProgs.length);
   assert.deepEqual(compiledCur.legs.map(l=>[l.programKey,l.tokenIn,l.tokenOut]),
-    selectExecutionPrograms(cur.definition).map(e=>[e.programKey,lp,usdc]));
-  assert.equal(compileSqlTrialLegs({...cur,edge:{...cur.edge,tokenIn:coin0}}).legs.length,0);
+    stdProgs.map(e=>[e.programKey,lp,usdc]));
+  const compiledExt=compileSqlTrialLegs({...cur,edge:{...cur.edge,tokenIn:coin0}});
+  assert.deepEqual(compiledExt.legs.map(l=>[l.programKey,l.tokenIn,l.tokenOut]),
+    extProgs.map(e=>[e.programKey,coin0,usdc]));
+  assert.equal(compileSqlTrialLegs({...cur,edge:{...cur.edge,tokenIn:ZeroAddress}}).legs.length,0);
   assert.equal(compileSqlTrialLegs({...cur,edge:{...cur.edge,tokenOut:ZeroAddress}}).legs.length,0);
 
   const migratedF1=fixture('0xf1dc3cc9',{chainId:1,selector:'0xf1dc3cc9',poolAddress:lp,tokenIn:lp,tokenOut:usdc});
@@ -112,7 +118,8 @@ test('source-funded V2 single 25bps template compiles cleanly without binding to
   const s='0x022c0d9f',x=fixture(s,pair(s)),result=compileSqlTrialLegs(x);
   assert.equal(result.complete,true,result.issues.join('; '));
   assert.equal(result.issues.length,0);
-  assert.deepEqual(result.legs.map(r=>r.programKey),[selectSingleExecution(x.definition).programKey]);
+  assert.equal(result.legs.length,10);
+  assert.deepEqual(result.legs.map(r=>r.programKey),selectExecutionPrograms(x.definition).map(e=>e.programKey));
   let reads=0;const old=await issueSqlFamilyAlternatives({...x,catalog,readCode:async()=>{reads++;throw Error('unexpected old read');},
     read:async()=>{reads++;throw Error('unexpected old getter');}});
   assert.equal(old.alternatives.length,0,'SQL trial output alone is not source-call authority');assert.equal(reads,0);

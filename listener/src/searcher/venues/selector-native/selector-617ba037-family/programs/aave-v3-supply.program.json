@@ -1,0 +1,154 @@
+{
+  "format": "selector-program/v1",
+  "id": "aave-v3-supply",
+  "route": {
+    "id": "aave-v3-supply",
+    "protocolAction": "wrap"
+  },
+  "directOutput": true,
+  "debitMaximum": {
+    "runtime": "amountIn"
+  },
+  "unchangedNative": true,
+  "unchangedExternalTokens": true,
+  "steps": [
+    {
+      "id": "underlying",
+      "static": true,
+      "call": {
+        "target": "$route.tokenOut",
+        "signature": "function UNDERLYING_ASSET_ADDRESS() view returns (address)",
+        "args": [],
+        "save": {
+          "underlyingAddr": 0
+        }
+      }
+    },
+    {
+      "id": "pool",
+      "static": true,
+      "call": {
+        "target": "$route.tokenOut",
+        "signature": "function POOL() view returns (address)",
+        "args": [],
+        "save": {
+          "poolAddr": 0
+        }
+      }
+    },
+    {
+      "id": "verifyPair",
+      "math": {
+        "model": "verifyAavePair",
+        "inputs": {
+          "underlyingAddr": {
+            "runtime": "underlyingAddr"
+          },
+          "expectedUnderlying": {
+            "op": "uint",
+            "args": [
+              "$route.tokenIn"
+            ]
+          },
+          "poolAddr": {
+            "runtime": "poolAddr"
+          },
+          "expectedPool": {
+            "op": "uint",
+            "args": [
+              "$target"
+            ]
+          }
+        },
+        "outputs": {
+          "okU": "okU",
+          "okP": "okP"
+        },
+        "checks": [
+          {
+            "left": {
+              "runtime": "okU"
+            },
+            "operator": "eq",
+            "right": 1
+          },
+          {
+            "left": {
+              "runtime": "okP"
+            },
+            "operator": "eq",
+            "right": 1
+          }
+        ]
+      }
+    },
+    {
+      "id": "supply",
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "verifyAllowance": true
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function supply(address, uint256, address, uint16)",
+        "args": [
+          "$route.tokenIn",
+          {
+            "runtime": "amountIn"
+          },
+          "$recipient",
+          0
+        ]
+      }
+    }
+  ],
+  "runtimeMath": {
+    "version": 1,
+    "entries": {
+      "verifyAavePair": {
+        "model": "aave:verify-pair",
+        "version": 1
+      }
+    },
+    "models": [
+      {
+        "id": "aave:verify-pair",
+        "version": 1,
+        "inputs": [
+          "underlyingAddr",
+          "expectedUnderlying",
+          "poolAddr",
+          "expectedPool"
+        ],
+        "outputs": [
+          "okU",
+          "okP"
+        ],
+        "operations": [
+          {
+            "name": "okU",
+            "op": "eq",
+            "left": {
+              "input": "underlyingAddr"
+            },
+            "right": {
+              "input": "expectedUnderlying"
+            }
+          },
+          {
+            "name": "okP",
+            "op": "eq",
+            "left": {
+              "input": "poolAddr"
+            },
+            "right": {
+              "input": "expectedPool"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

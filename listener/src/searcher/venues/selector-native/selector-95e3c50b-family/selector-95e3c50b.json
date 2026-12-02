@@ -20,18 +20,11 @@
       "asset-transfer-endpoint"
     ],
     "unclassifiedWatch": "each-block",
-    "discoveryRuleHash": "f41d977077ecc39d75b3fef549dfdf01ac626e1ea4864e211a8c1840c6cf04d3"
+    "discoveryRuleHash": "138c147a1b8fd2b5584c66ecebcf84c5f1c49fd9cf1613eca27d680dd824763c"
   },
   "programs": [
     {
       "type": "independentIdentity",
-      "values": {
-        "abi": {
-          "endpointRead0": [
-            "function tokenAddress() view returns (address)"
-          ]
-        }
-      },
       "binding": {
         "flow": {
           "version": 1,
@@ -40,53 +33,44 @@
               "id": "identity",
               "requirements": {
                 "transports": [
-                  "eth-call"
+                  "get-storage"
                 ]
               },
               "requests": [
                 {
-                  "id": "identity:ep0",
-                  "kind": "eth-call",
-                  "to": "$target",
-                  "data": {
-                    "op": "encode",
-                    "args": [
-                      "endpointRead0",
-                      "tokenAddress()",
-                      []
-                    ]
-                  },
-                  "completion": "return-data"
+                  "id": "identity:slot0",
+                  "kind": "get-storage",
+                  "address": "$target",
+                  "slot": "0x0000000000000000000000000000000000000000000000000000000000000006"
                 }
               ],
               "decode": [
                 {
                   "let": "r",
                   "value": {
-                    "ep0": {
+                    "slot0": {
                       "op": "lower",
                       "args": [
                         {
                           "op": "address",
                           "args": [
                             {
-                              "op": "decodeCanonical",
+                              "op": "bytes",
                               "args": [
-                                "endpointRead0",
-                                "tokenAddress()",
                                 {
                                   "op": "get",
                                   "args": [
                                     {
                                       "op": "returned",
                                       "args": [
-                                        "identity:ep0"
+                                        "identity:slot0"
                                       ]
                                     },
                                     "data"
                                   ]
                                 },
-                                0
+                                12,
+                                20
                               ]
                             }
                           ]
@@ -98,7 +82,7 @@
                 {
                   "return": {
                     "direction": "sell",
-                    "tokenIn": "$r.ep0",
+                    "tokenIn": "$r.slot0",
                     "tokenOut": "0x0000000000000000000000000000000000000000"
                   }
                 }

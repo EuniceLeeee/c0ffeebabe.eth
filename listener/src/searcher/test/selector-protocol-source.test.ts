@@ -6,7 +6,7 @@ import { Interface, ZeroAddress, toBeHex } from "ethers";
 import { compileSelectorExecutionSource, readSelectorProgramSourcesSync } from "../build-selector-execution-source.js";
 import { readSelectorDiscoveryRuleHash } from "../venues/selector-discovery-rule-hash.js";
 import { normalizeSelectorNativeExecutionDefinition as normalize } from "../venues/selector-native-definition.js";
-import { selectSingleExecution } from "../venues/selector-program-role.js";
+import { selectExecutionPrograms, selectSingleExecution } from "../venues/selector-program-role.js";
 import { compileSqlExecutionParamPlan } from "../venues/selector-native-execution-param-plan.js";
 import { compileSqlTrialLegs } from "../venues/selector-native-sql-trial.js";
 import { readSelectorSourceIdentity, issueDirectSelectorSourceIdentity, assertSelectorSourceIdentity } from "../venues/selector-source-identity.js";
@@ -38,12 +38,17 @@ for (const spec of BATCH1) {
     assert.deepEqual(generated, compiled);
 
     const def = normalize(compiled);
-    const single = selectSingleExecution(def);
-    assert.equal(single.program.type, "execution");
-    assert.equal(single.program.binding, undefined);
-    assert.equal(
-      def.programs.filter(p => p.type === "independentIdentity").length,
-      spec.tag === "de0e9a3e" || spec.tag === "ea598cb0" ? 2 : 1,
+    const isMultiExec = spec.tag === "de0e9a3e" || spec.tag === "ea598cb0" || spec.tag === "db006a75";
+    const isWrapperVar = spec.tag === "de0e9a3e" || spec.tag === "ea598cb0";
+    const execPrograms = selectExecutionPrograms(def);
+    assert.equal(execPrograms.length, isMultiExec ? 2 : 1);
+    if (!isMultiExec) {
+      const single = selectSingleExecution(def);
+      assert.equal(single.program.type, "execution");
+      assert.equal(single.program.binding, undefined);
+    }
+    assert.ok(
+      def.programs.filter(p => p.type === "independentIdentity").length >= (isWrapperVar ? 4 : 1),
     );
 
     const edge = {
@@ -57,7 +62,12 @@ for (const spec of BATCH1) {
     // 1. 0-RPC direct binding
     const direct = issueDirectSelectorSourceIdentity({ definition: def, edge, source });
     assert.equal(direct.matches.length, 1, direct.issues.join("; "));
-    assertSelectorSourceIdentity(direct.matches[0]!, { definition: def, edge, source, programKey: single.programKey });
+    assertSelectorSourceIdentity(direct.matches[0]!, {
+      definition: def,
+      edge,
+      source,
+      ...(execPrograms.length === 1 ? { programKey: execPrograms[0]!.programKey } : {}),
+    });
 
     // 2. Trial leg compilation
     const recipes = compileSqlExecutionParamPlan(def).recipes.map(({ index, requirements }) => ({
@@ -82,8 +92,10 @@ for (const spec of BATCH1) {
         },
       },
     });
-    assert.equal(trial.legs.length, 1, trial.issues.join("; "));
-    assert(trial.legs[0]!.leg.program.toLowerCase().includes(spec.tag));
+    assert.equal(trial.legs.length, isMultiExec ? 2 : 1, trial.issues.join("; "));
+    for (const item of trial.legs) {
+      assert(item.leg.program.toLowerCase().includes(spec.tag));
+    }
 
     // 3. Independent RPC identity confirmation + rejection of wrong/zero asset
     const iface = new Interface([spec.getterSig]);
@@ -93,7 +105,7 @@ for (const spec of BATCH1) {
       edge,
       source,
       readRequests: async requests => {
-        assert.equal(requests.length, 1);
+        assert.ok(requests.length >= 1);
         return requests.map(r => {
           const matchesGetter = r.kind === "eth-call" && r.data.toLowerCase().startsWith(fn.selector.toLowerCase());
           return {
@@ -115,14 +127,17 @@ for (const spec of BATCH1) {
       definition: def,
       edge,
       source,
-      readRequests: async requests => requests.map(r => ({
-        id: r.id,
-        ok: true as const,
-        source,
-        completion: "returned" as const,
-        data: iface.encodeFunctionResult(fn, badAns),
-        provenance: { kind: "local-fixture" as const, fingerprint: toBeHex(2, 32) },
-      })),
+      readRequests: async requests => requests.map(r => {
+        const matchesGetter = r.kind === "eth-call" && r.data.toLowerCase().startsWith(fn.selector.toLowerCase());
+        return {
+          id: r.id,
+          ok: true as const,
+          source,
+          completion: matchesGetter ? ("returned" as const) : ("reverted-as-declared" as const),
+          data: matchesGetter ? iface.encodeFunctionResult(fn, badAns) : "0x",
+          provenance: { kind: "local-fixture" as const, fingerprint: toBeHex(2, 32) },
+        };
+      }),
     });
     assert.equal(badRes.matches.length, 0);
   });

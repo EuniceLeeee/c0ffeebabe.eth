@@ -2,12 +2,13 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { spawnSync } from 'node:child_process';
-import { closeSync, ftruncateSync, mkdtempSync, openSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, ftruncateSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer } from 'node:http';
 import { RunWindow, makeRunConfig, parseArguments, shaFile, classifyStopReason, failureEvidence,
-  readWalletBalance } from './bounded-live-launcher.mjs';
+  readWalletBalance, verifyLaunchProtocolAcceptance } from './bounded-live-launcher.mjs';
+import { computeFamilySemanticDigest, writeAcceptanceReceiptAtomic } from './protocol-acceptance-guard.mjs';
 import { parseClientArgs } from './cloud-live.mjs';
 import { captureBoundedLiveSession } from '../listener/src/shared/bounded-live-session.ts';
 
@@ -316,4 +317,202 @@ test('scoped resume uses a run-local price journal and keeps submission pending 
   const result = log('[searcher/blockscan-family]', tick);
   assert.deepEqual(result, { activated: true, from: 101, to: 600, count: 500 });
   assert.equal(window.permit.status, 'active');
+});
+
+function createLauncherAcceptanceFixture(dir) {
+  const release = join(dir, 'release');
+  const venuesRoot = join(dir, 'venues');
+  const acceptanceRoot = join(dir, 'acceptance');
+  mkdirSync(release, { recursive: true });
+  writeFileSync(join(release, 'release.json'), JSON.stringify({ config: {} }) + '\n');
+
+  const writeFamily = (hex, enabled) => {
+    const fDir = join(venuesRoot, `selector-${hex}-family`);
+    mkdirSync(join(fDir, 'programs'), { recursive: true });
+    writeFileSync(
+      join(fDir, `selector-${hex}.json`),
+      JSON.stringify({ selector: `0x${hex}`, activation: { enabled, envKey: `ENV_${hex.toUpperCase()}` } }) + '\n',
+    );
+    writeFileSync(join(fDir, 'edge-discovery.json'), JSON.stringify({ version: 1, selector: `0x${hex}` }) + '\n');
+    writeFileSync(join(fDir, 'programs', 'p0.program.json'), JSON.stringify({ id: `p0-${hex}`, instructions: [] }) + '\n');
+    return fDir;
+  };
+
+  const activeDir = writeFamily('aaaaaaaa', true);
+  const candidateDir = writeFamily('bbbbbbbb', false);
+  return { release, venuesRoot, acceptanceRoot, activeDir, candidateDir };
+}
+
+test('verifyLaunchProtocolAcceptance allows valid PASS active families in ~1ms and ignores failing inactive candidates', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'launcher-acceptance-pass-'));
+  try {
+    const { release, venuesRoot, acceptanceRoot, activeDir, candidateDir } = createLauncherAcceptanceFixture(dir);
+    const activeDigest = computeFamilySemanticDigest(activeDir);
+    const candidateDigest = computeFamilySemanticDigest(candidateDir);
+    const receiptPath = join(acceptanceRoot, 'protocol-acceptance-receipt.json');
+    writeAcceptanceReceiptAtomic(receiptPath, {
+      schemaVersion: 1,
+      tableAnchorBlock: 22_000_000,
+      tableAnchorBlockHash: '0x' + '1'.repeat(64),
+      tableUpdatedAtMs: Date.now(),
+      refreshIntervalBlocks: 7200,
+      families: {
+        '0xaaaaaaaa': {
+          selector: '0xaaaaaaaa',
+          status: 'PASS',
+          semanticDigest: activeDigest,
+          verifiedAtMs: Date.now(),
+          anchorBlock: 22_000_000,
+          metrics: {
+            selectorTxCount: 100,
+            physicalExcludedTxCount: 0,
+            validSelectorTxCount: 100,
+            coveredTxCount: 100,
+            txDiscoveryPct: 100,
+            discoveredEdges: 10,
+            objectiveExcludedEdges: 0,
+            effectiveQuotableEdges: 10,
+            quotedEdges: 10,
+            effectiveQuotedPct: 100,
+            allProgramsVerified: true,
+          },
+          programs: [{ programId: 'p0-aaaaaaaa', programKey: 'p0', quotedEdges: 10, backrunReplayOk: true, witnessTxHash: '0x' + '2'.repeat(64), preStateExactMatch: true, postVictimBackrunOk: true }],
+          failureReasons: [],
+        },
+        '0xbbbbbbbb': {
+          selector: '0xbbbbbbbb',
+          status: 'FAIL',
+          semanticDigest: candidateDigest,
+          verifiedAtMs: Date.now(),
+          anchorBlock: 22_000_000,
+          metrics: {
+            selectorTxCount: 10,
+            physicalExcludedTxCount: 0,
+            validSelectorTxCount: 10,
+            coveredTxCount: 5,
+            txDiscoveryPct: 50,
+            discoveredEdges: 10,
+            objectiveExcludedEdges: 0,
+            effectiveQuotableEdges: 10,
+            quotedEdges: 0,
+            effectiveQuotedPct: 0,
+            allProgramsVerified: false,
+          },
+          programs: [],
+          failureReasons: ['Rule 1 FAIL'],
+        },
+      },
+    });
+
+    const testProfile = { ...profile, release, venuesRoot, acceptanceRoot };
+    const t0 = performance.now();
+    const res = verifyLaunchProtocolAcceptance(testProfile, 22_008_400);
+    const dtMs = performance.now() - t0;
+    assert.equal(res.passed, true);
+    assert.equal(res.activeCount, 1);
+    assert(dtMs < 100, `expected local receipt check in a few ms, took ${dtMs.toFixed(2)}ms`);
+
+    // Flipping candidate PASS promotion via activation.enabled keeps the exact same semanticDigest.
+    writeAcceptanceReceiptAtomic(receiptPath, {
+      schemaVersion: 1,
+      tableAnchorBlock: 22_000_000,
+      tableAnchorBlockHash: '0x' + '1'.repeat(64),
+      tableUpdatedAtMs: Date.now(),
+      refreshIntervalBlocks: 7200,
+      families: {
+        '0xaaaaaaaa': {
+          selector: '0xaaaaaaaa',
+          status: 'PASS',
+          semanticDigest: activeDigest,
+          verifiedAtMs: Date.now(),
+          anchorBlock: 22_000_000,
+          metrics: {
+            selectorTxCount: 100, physicalExcludedTxCount: 0, validSelectorTxCount: 100, coveredTxCount: 100, txDiscoveryPct: 100,
+            discoveredEdges: 10, objectiveExcludedEdges: 0, effectiveQuotableEdges: 10, quotedEdges: 10, effectiveQuotedPct: 100, allProgramsVerified: true,
+          },
+          programs: [{ programId: 'p0-aaaaaaaa', programKey: 'p0', quotedEdges: 10, backrunReplayOk: true, witnessTxHash: '0x' + '2'.repeat(64), preStateExactMatch: true, postVictimBackrunOk: true }],
+          failureReasons: [],
+        },
+        '0xbbbbbbbb': {
+          selector: '0xbbbbbbbb',
+          status: 'PASS',
+          semanticDigest: candidateDigest,
+          verifiedAtMs: Date.now(),
+          anchorBlock: 22_000_000,
+          metrics: {
+            selectorTxCount: 100, physicalExcludedTxCount: 0, validSelectorTxCount: 100, coveredTxCount: 100, txDiscoveryPct: 100,
+            discoveredEdges: 10, objectiveExcludedEdges: 0, effectiveQuotableEdges: 10, quotedEdges: 10, effectiveQuotedPct: 100, allProgramsVerified: true,
+          },
+          programs: [{ programId: 'p0-bbbbbbbb', programKey: 'p0', quotedEdges: 10, backrunReplayOk: true, witnessTxHash: '0x' + '3'.repeat(64), preStateExactMatch: true, postVictimBackrunOk: true }],
+          failureReasons: [],
+        },
+      },
+    });
+    writeFileSync(
+      join(candidateDir, 'selector-bbbbbbbb.json'),
+      JSON.stringify({ selector: '0xbbbbbbbb', activation: { enabled: true, envKey: 'ENV_BBBBBBBB' } }) + '\n',
+    );
+    const promoted = verifyLaunchProtocolAcceptance(testProfile, 22_001_000);
+    assert.equal(promoted.activeCount, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('verifyLaunchProtocolAcceptance blocks launch on missing, failed, expired (>8400 blocks), or digest-drifted active family', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'launcher-acceptance-block-'));
+  try {
+    const { release, venuesRoot, acceptanceRoot, activeDir, candidateDir } = createLauncherAcceptanceFixture(dir);
+    const testProfile = { ...profile, release, venuesRoot, acceptanceRoot };
+
+    assert.throws(() => verifyLaunchProtocolAcceptance(testProfile, 22_000_000), /missing receipt/);
+
+    const receiptPath = join(acceptanceRoot, 'protocol-acceptance-receipt.json');
+    const activeDigest = computeFamilySemanticDigest(activeDir);
+    writeAcceptanceReceiptAtomic(receiptPath, {
+      schemaVersion: 1,
+      tableAnchorBlock: 22_000_000,
+      tableAnchorBlockHash: '0x' + '1'.repeat(64),
+      tableUpdatedAtMs: Date.now(),
+      refreshIntervalBlocks: 7200,
+      families: {
+        '0xaaaaaaaa': {
+          selector: '0xaaaaaaaa',
+          status: 'PASS',
+          semanticDigest: activeDigest,
+          verifiedAtMs: Date.now(),
+          anchorBlock: 22_000_000,
+          metrics: {
+            selectorTxCount: 100, physicalExcludedTxCount: 0, validSelectorTxCount: 100, coveredTxCount: 100, txDiscoveryPct: 100,
+            discoveredEdges: 10, objectiveExcludedEdges: 0, effectiveQuotableEdges: 10, quotedEdges: 10, effectiveQuotedPct: 100, allProgramsVerified: true,
+          },
+          programs: [{ programId: 'p0-aaaaaaaa', programKey: 'p0', quotedEdges: 10, backrunReplayOk: true, witnessTxHash: '0x' + '2'.repeat(64), preStateExactMatch: true, postVictimBackrunOk: true }],
+          failureReasons: [],
+        },
+        '0xbbbbbbbb': {
+          selector: '0xbbbbbbbb',
+          status: 'FAIL',
+          semanticDigest: computeFamilySemanticDigest(candidateDir),
+          verifiedAtMs: Date.now(),
+          anchorBlock: 22_000_000,
+          metrics: {
+            selectorTxCount: 10, physicalExcludedTxCount: 0, validSelectorTxCount: 10, coveredTxCount: 0, txDiscoveryPct: 0,
+            discoveredEdges: 0, objectiveExcludedEdges: 0, effectiveQuotableEdges: 0, quotedEdges: 0, effectiveQuotedPct: null, allProgramsVerified: false,
+          },
+          programs: [],
+          failureReasons: ['Rule 1 FAIL'],
+        },
+      },
+    });
+
+    // Expired (> 8400 blocks)
+    assert.throws(() => verifyLaunchProtocolAcceptance(testProfile, 22_008_401), /expired/);
+    // Promoting failing candidate blocks immediately
+    assert.throws(() => verifyLaunchProtocolAcceptance(testProfile, 22_000_100, { ENV_BBBBBBBB: '1' }), /status=FAIL/);
+    // Editing .program.json without re-running acceptance blocks via semanticDigest drift
+    writeFileSync(join(activeDir, 'programs', 'p0.program.json'), JSON.stringify({ id: 'p0-aaaaaaaa', instructions: [{ op: 'nop' }] }) + '\n');
+    assert.throws(() => verifyLaunchProtocolAcceptance(testProfile, 22_000_100), /semanticDigest changed/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -9,7 +9,7 @@
   "options": [
     {
       "id": "redeem-coin0",
-      "tokenIn": "$target",
+      "tokenIn": "$scope.tokenIn",
       "tokenOut": {
         "call": "function coins(uint256) view returns (address)",
         "args": [
@@ -19,11 +19,71 @@
     },
     {
       "id": "redeem-coin1",
-      "tokenIn": "$target",
+      "tokenIn": "$scope.tokenIn",
       "tokenOut": {
         "call": "function coins(uint256) view returns (address)",
         "args": [
           1
+        ]
+      }
+    },
+    {
+      "id": "redeem-coin2",
+      "tokenIn": "$scope.tokenIn",
+      "tokenOut": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          2
+        ]
+      }
+    },
+    {
+      "id": "redeem-coin3",
+      "tokenIn": "$scope.tokenIn",
+      "tokenOut": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          3
+        ]
+      }
+    },
+    {
+      "id": "redeem-int128-coin0",
+      "tokenIn": "$scope.tokenIn",
+      "tokenOut": {
+        "call": "function coins(int128) view returns (address)",
+        "args": [
+          0
+        ]
+      }
+    },
+    {
+      "id": "redeem-int128-coin1",
+      "tokenIn": "$scope.tokenIn",
+      "tokenOut": {
+        "call": "function coins(int128) view returns (address)",
+        "args": [
+          1
+        ]
+      }
+    },
+    {
+      "id": "redeem-int128-coin2",
+      "tokenIn": "$scope.tokenIn",
+      "tokenOut": {
+        "call": "function coins(int128) view returns (address)",
+        "args": [
+          2
+        ]
+      }
+    },
+    {
+      "id": "redeem-int128-coin3",
+      "tokenIn": "$scope.tokenIn",
+      "tokenOut": {
+        "call": "function coins(int128) view returns (address)",
+        "args": [
+          3
         ]
       }
     }

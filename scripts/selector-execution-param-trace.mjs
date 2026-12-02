@@ -72,9 +72,10 @@ function atPath(args,path){
     params=type.components;
   }
 }
-const primitive=t=>t==='address'||t==='bool'||/^u?int(?:8|16|24|32|40|48|56|64|72|80|88|96|104|112|120|128|136|144|152|160|168|176|184|192|200|208|216|224|232|240|248|256)$/.test(t);
+const primitive=t=>t==='address'||t==='bool'||t==='bytes32'||/^u?int(?:8|16|24|32|40|48|56|64|72|80|88|96|104|112|120|128|136|144|152|160|168|176|184|192|200|208|216|224|232|240|248|256)$/.test(t);
 function scalar(t,word){
   if(!primitive(t)||word.length!==64)return;
+  if(t==='bytes32')return '0x'+word;
   if(t==='address')return word.startsWith('0'.repeat(24))?'0x'+word.slice(24):undefined;
   const n=BigInt('0x'+word);
   if(t==='bool')return n===0n?false:n===1n?true:undefined;
@@ -103,7 +104,7 @@ function actionFrame(index,edge,signature,at){
   const f=index.paths.get(inner);
   if(f?.kind==='call' && id(f.target)===target && id(f.input).slice(0,10)===current)return f;
 }
-const edgeFields=new Set(['chainId','selector','poolAddress','poolId','poolNamespace','tokenIn','tokenOut','tokenInId','tokenOutId']);
+const edgeFields=new Set(['chainId','selector','poolAddress','poolId','poolNamespace','tokenIn','tokenOut','tokenInId','tokenOutId','hookData']);
 // Two independently authored mirrored route directions. An ABI numeric
 // quantity is a boolean witness here, never a reusable transaction amount.
 function directionAsset(s,index,edge){
@@ -137,7 +138,7 @@ function directionAsset(s,index,edge){
   return edge[a.met?s.yes:s.no];
 }
 function resolveSource(s,index,edge){
-  if(s.kind==='edge')return edgeFields.has(s.field)?edge[s.field]??undefined:undefined;
+  if(s.kind==='edge')return s.field==='hookData'?(edge.hookData??'0x'):edgeFields.has(s.field)?edge[s.field]??undefined:undefined;
   if(s.kind==='direction-asset')return directionAsset(s,index,edge);
   if(s.kind!=='pool-id-tuple' && s.kind!=='argument')return;
   // Only the compiler's explicit bound-scalar role can promote a plain

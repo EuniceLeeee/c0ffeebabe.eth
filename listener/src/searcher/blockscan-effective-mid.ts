@@ -904,43 +904,49 @@ export function createEffectiveQuoteSessions(
   const byEdge = new Map<string, StrictProductionRuntimeSession>();
   let pendingIds: Set<string> | undefined;
   let pendingBatch: Promise<void> | undefined;
-  return {
-    async prepareQuote(requiredEdgeIds: ReadonlySet<string>): Promise<void> {
-      let hasMissing = false;
-      for (const id of requiredEdgeIds) {
-        if (!byEdge.has(id)) {
-          hasMissing = true;
-          break;
-        }
+  const prepareQuote = async (requiredEdgeIds: ReadonlySet<string>): Promise<void> => {
+    let hasMissing = false;
+    for (const id of requiredEdgeIds) {
+      if (!byEdge.has(id)) {
+        hasMissing = true;
+        break;
       }
-      if (!hasMissing) return;
-      if (!pendingIds) {
-        pendingIds = new Set<string>();
-        const batchIds = pendingIds;
-        pendingBatch = new Promise<void>((resolve, reject) => {
-          queueMicrotask(() => {
-            pendingIds = undefined;
-            pendingBatch = undefined;
-            const missing = new Set<string>();
-            for (const id of batchIds) if (!byEdge.has(id)) missing.add(id);
-            if (missing.size === 0) {
+    }
+    if (!hasMissing) return;
+    if (!pendingIds) {
+      pendingIds = new Set<string>();
+      const batchIds = pendingIds;
+      pendingBatch = new Promise<void>((resolve, reject) => {
+        queueMicrotask(() => {
+          pendingIds = undefined;
+          pendingBatch = undefined;
+          const missing = new Set<string>();
+          for (const id of batchIds) if (!byEdge.has(id)) missing.add(id);
+          if (missing.size === 0) {
+            resolve();
+            return;
+          }
+          prepare(missing).then(
+            (session) => {
+              for (const edge of session.edges) byEdge.set(blockScanEdgeKey(edge), session);
               resolve();
-              return;
-            }
-            prepare(missing).then(
-              (session) => {
-                for (const edge of session.edges) byEdge.set(blockScanEdgeKey(edge), session);
-                resolve();
-              },
-              reject,
-            );
-          });
+            },
+            reject,
+          );
         });
-      }
+      });
+    }
+    for (const id of requiredEdgeIds) {
+      if (!byEdge.has(id)) pendingIds.add(id);
+    }
+    await pendingBatch!;
+  };
+  return {
+    prepareQuote,
+    prepareInnerQuote(requiredEdgeIds: ReadonlySet<string>): Promise<void> | void {
       for (const id of requiredEdgeIds) {
-        if (!byEdge.has(id)) pendingIds.add(id);
+        if (!byEdge.has(id)) return prepareQuote(requiredEdgeIds);
       }
-      await pendingBatch!;
     },
     sessionFor(edge: TokenEdge): StrictProductionRuntimeSession {
       const session = byEdge.get(blockScanEdgeKey(edge));
@@ -1565,17 +1571,54 @@ export async function buildEffectiveMids(input: {
   const references = new Map<string, EffectiveAmountReference>([[weth,
     Object.freeze({ amountIn: referenceWethInput, path: Object.freeze([]) })]]);
   const pending = Array.from({ length: samplingDepthLimit + 1 }, () => new Map<string, EffectiveAmountReference>());
-  const sameWaveCandidates = [
-    new Map<string, EffectiveAmountReference[]>(),
-    new Map<string, EffectiveAmountReference[]>(),
-  ] as const;
+  const sameWaveCandidates = Array.from(
+    { length: samplingDepthLimit + 1 },
+    () => new Map<string, EffectiveAmountReference[]>(),
+  );
   const sameWaveFallbacks = new Map<string, readonly EffectiveAmountReference[]>();
-  const deferredRef = new Map<string, EffectiveAmountReference>();
-  const pendingDeferred = Array.from({ length: samplingDepthLimit + 1 }, () => new Map<string, EffectiveAmountReference>());
+  const deferredFallbacks = new Map<string, EffectiveAmountReference[]>();
+  const pendingDeferred = Array.from(
+    { length: samplingDepthLimit + 1 },
+    () => new Map<string, EffectiveAmountReference[]>(),
+  );
   const deferredSelfResource = new Map<string, number[]>();
   const betterReference = (a: EffectiveAmountReference, b: EffectiveAmountReference): boolean =>
     a.amountIn > b.amountIn || (a.amountIn === b.amountIn &&
       a.path.map(row => row.edgeId).join("\n") < b.path.map(row => row.edgeId).join("\n"));
+  const referenceResourceSig = (ref: EffectiveAmountReference): string => {
+    const resSet = new Set<string>();
+    for (let i = 0; i < ref.path.length; i++) {
+      const stepEdge = edges.get(ref.path[i]!.edgeId);
+      const stepRes = stepEdge ? edgeExplicitRes(stepEdge) : null;
+      if (stepRes) for (const r of stepRes) resSet.add(r);
+      else resSet.add(ref.path[i]!.instanceKey);
+    }
+    return [...resSet].sort().join("\0");
+  };
+  const recordDisjointCandidate = (
+    bucket: Map<string, EffectiveAmountReference[]>,
+    token: string,
+    reference: EffectiveAmountReference,
+    maxDistinct = 8,
+  ) => {
+    let list = bucket.get(token);
+    if (!list) {
+      list = [reference];
+      bucket.set(token, list);
+      return;
+    }
+    const sig = referenceResourceSig(reference);
+    const sameSigIdx = list.findIndex(existing => referenceResourceSig(existing) === sig);
+    if (sameSigIdx >= 0) {
+      if (betterReference(reference, list[sameSigIdx]!)) list[sameSigIdx] = reference;
+      return;
+    }
+    list.push(reference);
+    if (list.length > maxDistinct) {
+      list.sort((a, b) => (betterReference(a, b) ? -1 : 1));
+      list.length = maxDistinct;
+    }
+  };
   const offer = (token: string, reference: EffectiveAmountReference) => {
     if (reference.path.length === 0) return;
     const hops = formalInputPathHops(reference.path, weth, entrySet);
@@ -1588,11 +1631,7 @@ export async function buildEffectiveMids(input: {
       if (!prior || betterReference(reference, prior)) {
         candidates.set(token, reference);
       }
-      if (entrySet && (hops === 0 || hops === 1)) {
-        let all = sameWaveCandidates[hops]!.get(token);
-        if (!all) { all = []; sameWaveCandidates[hops]!.set(token, all); }
-        all.push(reference);
-      }
+      recordDisjointCandidate(sameWaveCandidates[hops]!, token, reference);
       return;
     }
     const waiting = deferredSelfResource.get(token);
@@ -1600,11 +1639,7 @@ export async function buildEffectiveMids(input: {
     const primaryHops = formalInputPathHops(primary.path, weth, entrySet);
     if (waiting && waiting.length > 0 && hops > primaryHops) {
       if (waiting.some(idx => !referenceSharesExplicitResource(reference, work[idx]!.edge))) {
-        const candidates = pendingDeferred[hops]!;
-        const prior = candidates.get(token);
-        if (!prior || betterReference(reference, prior)) {
-          candidates.set(token, reference);
-        }
+        recordDisjointCandidate(pendingDeferred[hops]!, token, reference);
       }
     }
   };
@@ -1747,7 +1782,7 @@ export async function buildEffectiveMids(input: {
       let p=proposals.get(token);
       if(p&&referenceSharesExplicitResource(p,work[i]!.edge)){
         const pHops = formalInputPathHops(p.path, weth, entrySet);
-        const minHops = entrySet && pHops <= 1 ? pHops : pHops + 1;
+        const minHops = pHops;
         p=[...(paidChoices.get(token)?.values()??[])]
           .filter(r=>formalInputPathHops(r.path,weth,entrySet)>=minHops && !referenceSharesExplicitResource(r,work[i]!.edge))
           .sort((a,b)=>{
@@ -1837,23 +1872,26 @@ export async function buildEffectiveMids(input: {
           for (const index of workByToken.get(token) ?? []) layer.push(index);
         }
       }
-      if (entrySet && (depth === 0 || depth === 1)) {
-        for (const [token, cands] of sameWaveCandidates[depth]!) {
-          if (cands.length > 1) {
-            const sorted = [...cands].sort((a, b) => betterReference(a, b) ? -1 : 1);
-            const primary = references.get(token);
-            const alts = sorted.filter(c => c !== primary);
-            if (alts.length > 0) sameWaveFallbacks.set(token, alts);
-          }
+      for (const [token, cands] of sameWaveCandidates[depth]!) {
+        if (cands.length > 1) {
+          const sorted = [...cands].sort((a, b) => (betterReference(a, b) ? -1 : 1));
+          const primary = references.get(token);
+          const alts = sorted.filter(c => c !== primary);
+          if (alts.length > 0) sameWaveFallbacks.set(token, alts);
         }
       }
-      for (const [token, crossRef] of pendingDeferred[depth]!) {
-        deferredRef.set(token, crossRef);
+      for (const [token, crossCands] of pendingDeferred[depth]!) {
+        const sortedCross = [...crossCands].sort((a, b) => (betterReference(a, b) ? -1 : 1));
+        const mergedCross = deferredFallbacks.get(token) ?? [];
+        for (const cand of sortedCross) {
+          if (!mergedCross.includes(cand)) mergedCross.push(cand);
+        }
+        deferredFallbacks.set(token, mergedCross);
         const waiting = deferredSelfResource.get(token);
         if (waiting && waiting.length > 0) {
           const stillWaiting: number[] = [];
           for (const idx of waiting) {
-            if (!referenceSharesExplicitResource(crossRef, work[idx]!.edge)) {
+            if (mergedCross.some(crossRef => !referenceSharesExplicitResource(crossRef, work[idx]!.edge))) {
               layer.push(idx);
             } else {
               stillWaiting.push(idx);
@@ -1880,25 +1918,28 @@ export async function buildEffectiveMids(input: {
       let reference: EffectiveAmountReference | undefined = references.get(token) ?? proposedRefByIndex.get(index) ?? proposals.get(token);
       if (!reference || referenceSharesExplicitResource(reference, item.edge)) {
         const baseHops = reference ? formalInputPathHops(reference.path, weth, entrySet) : 0;
-        const sameWaveAlt = reference && entrySet && baseHops <= 1
+        const sameWaveAlt = reference
           ? sameWaveFallbacks.get(token)?.find(cand => !referenceSharesExplicitResource(cand, item.edge))
           : undefined;
-        const crossHop = deferredRef.get(token);
+        const crossHopAlt = deferredFallbacks.get(token)?.find(
+          crossRef =>
+            formalInputPathHops(crossRef.path, weth, entrySet) > baseHops &&
+            !referenceSharesExplicitResource(crossRef, item.edge),
+        );
         const validCrossHop = sameWaveAlt ??
-          (crossHop && formalInputPathHops(crossHop.path, weth, entrySet) > baseHops && !referenceSharesExplicitResource(crossHop, item.edge)
-            ? crossHop
-            : (poolPlan
-              ? [...(paidChoices.get(token)?.values() ?? [])]
-                  .filter(r => {
-                    const rHops = formalInputPathHops(r.path, weth, entrySet);
-                    const minHops = entrySet && baseHops <= 1 ? baseHops : baseHops + 1;
-                    return rHops >= minHops && !referenceSharesExplicitResource(r, item.edge);
-                  })
-                  .sort((a, b) => {
-                    const da = formalInputPathHops(a.path, weth, entrySet), db = formalInputPathHops(b.path, weth, entrySet);
-                    return da - db || (b.amountIn > a.amountIn ? 1 : b.amountIn < a.amountIn ? -1 : 0);
-                  })[0]
-              : undefined));
+          crossHopAlt ??
+          (poolPlan
+            ? [...(paidChoices.get(token)?.values() ?? [])]
+                .filter(r => {
+                  const rHops = formalInputPathHops(r.path, weth, entrySet);
+                  const minHops = baseHops;
+                  return rHops >= minHops && !referenceSharesExplicitResource(r, item.edge);
+                })
+                .sort((a, b) => {
+                  const da = formalInputPathHops(a.path, weth, entrySet), db = formalInputPathHops(b.path, weth, entrySet);
+                  return da - db || (b.amountIn > a.amountIn ? 1 : b.amountIn < a.amountIn ? -1 : 0);
+                })[0]
+            : undefined);
         if (validCrossHop) {
           reference = validCrossHop;
         } else {

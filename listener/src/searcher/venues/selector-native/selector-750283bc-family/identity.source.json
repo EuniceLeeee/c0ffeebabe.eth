@@ -6,6 +6,7 @@
     "enabled": true,
     "envKey": "SEARCHER_FAMILY_SELECTOR_750283BC_ENABLED"
   },
+  "allowNativeToken": true,
   "options": [
     {
       "id": "router-swap",
@@ -13,12 +14,12 @@
       "tokenOut": "$scope.tokenOut",
       "checks": [
         {
-          "call": "function getVault() view returns (address)",
-          "equals": "0xbA1333333333a1BA1108E8412f11850A5C319bA9"
-        },
-        {
           "call": "function getPermit2() view returns (address)",
           "equals": "0x000000000022D473030F116dDEE9F6B43aC78BA3"
+        },
+        {
+          "call": "function getSender() view returns (address)",
+          "equals": "0x0000000000000000000000000000000000000000"
         }
       ]
     }

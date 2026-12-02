@@ -1,0 +1,92 @@
+{
+  "format": "selector-program/v1",
+  "id": "yieldbasis-withdraw-receiver",
+  "route": {
+    "id": "withdraw",
+    "protocolAction": "redeem"
+  },
+  "refreshPolicy": "each-block",
+  "directOutput": true,
+  "protectedAddresses": [
+    "$target",
+    "$route.tokenOut",
+    "0xf939e0a03fb07f59a73314e73794be0e57ac1b4e"
+  ],
+  "steps": [
+    {
+      "id": "withdraw",
+      "call": {
+        "target": "$target",
+        "signature": "function withdraw(uint256, uint256, address) returns (uint256)",
+        "args": [
+          {
+            "runtime": "amountIn"
+          },
+          "$minAmountOut",
+          "$recipient"
+        ],
+        "save": {
+          "output": 0
+        },
+        "checks": [
+          {
+            "left": {
+              "runtime": "output"
+            },
+            "operator": "gte",
+            "right": 1
+          }
+        ]
+      }
+    }
+  ],
+  "effects": [
+    {
+      "kind": "debit",
+      "token": "$route.tokenIn",
+      "account": "$executor",
+      "equals": {
+        "runtime": "amountIn"
+      }
+    },
+    {
+      "kind": "credit",
+      "token": "$route.tokenOut",
+      "account": "$recipient",
+      "equals": {
+        "runtime": "output"
+      },
+      "minimum": "$minAmountOut"
+    },
+    {
+      "kind": "unchanged-token",
+      "token": "$route.tokenIn",
+      "account": "$recipient",
+      "when": "$externalRecipient"
+    },
+    {
+      "kind": "unchanged-token",
+      "token": "$route.tokenOut",
+      "account": "$executor",
+      "when": "$externalRecipient"
+    },
+    {
+      "kind": "unchanged-token",
+      "token": "0xf939e0a03fb07f59a73314e73794be0e57ac1b4e",
+      "account": "$executor"
+    },
+    {
+      "kind": "unchanged-token",
+      "token": "0xf939e0a03fb07f59a73314e73794be0e57ac1b4e",
+      "account": "$recipient",
+      "when": "$externalRecipient"
+    },
+    {
+      "kind": "unchanged-native"
+    }
+  ],
+  "meta": {
+    "sourceFamily": "yieldbasis-lt",
+    "migrationKey": "yieldbasis-lt:withdraw:receiver"
+  }
+}

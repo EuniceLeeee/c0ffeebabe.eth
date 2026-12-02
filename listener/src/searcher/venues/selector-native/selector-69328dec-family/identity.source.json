@@ -1,0 +1,22 @@
+{
+  "format": "identity-options/v1",
+  "selector": "0x69328dec",
+  "signature": "function withdraw(address, uint256, address)",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_69328DEC_ENABLED"
+  },
+  "options": [
+    {
+      "id": "aave-v3-withdraw",
+      "tokenIn": {
+        "call": "function getReserveData(address) view returns ((uint256,uint128,uint128,uint128,uint128,uint128,uint40,uint16,address,address,address,address,uint128,uint128,uint128))",
+        "args": [
+          "$scope.tokenOut"
+        ],
+        "tupleField": 8
+      },
+      "tokenOut": "$scope.tokenOut"
+    }
+  ]
+}

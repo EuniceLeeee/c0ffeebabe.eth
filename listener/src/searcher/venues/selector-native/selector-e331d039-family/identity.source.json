@@ -6,6 +6,7 @@
     "enabled": true,
     "envKey": "SEARCHER_FAMILY_SELECTOR_E331D039_ENABLED"
   },
+  "allowNativeToken": true,
   "options": [
     {
       "id": "token0-to-token1",

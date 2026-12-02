@@ -20,23 +20,6 @@
           "right": 0
         }
       ]
-    },
-    {
-      "target": "$target",
-      "signature": "function creatorFeeBps() view returns (uint256)",
-      "args": [],
-      "save": {
-        "creatorFee": 0
-      },
-      "checks": [
-        {
-          "left": {
-            "runtime": "creatorFee"
-          },
-          "operator": "eq",
-          "right": 0
-        }
-      ]
     }
   ],
   "steps": [

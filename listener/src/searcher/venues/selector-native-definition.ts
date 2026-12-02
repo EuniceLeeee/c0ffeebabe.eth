@@ -2,7 +2,7 @@ import { EventFragment, FunctionFragment, ZeroAddress, getAddress, type ParamTyp
 import { hashCanonical } from "./canonical-value.js";
 import { familyId, type FamilyId } from "./adapter-family-identifiers.js";
 import { selectorFamilyIdentity } from "./selector-execution-keys.js";
-import { validateDeclarativeValue } from "./declarative-values.js";
+import { validateDeclarativeValue } from "./declarative-value-validation.js";
 import { assertModuleData } from "./declarative-modules.js";
 import {selectorExecutionPrograms,selectorProgramProjection} from './selector-program-role.js';
 
@@ -84,7 +84,7 @@ export interface SelectorNativeExecutionDefinition {
   /** Physical manager custody, not an admission rule or a leg program. These
    * events and ERC20 transfers to/from this owner do not change logical pool
    * pricing state. Independent hook/oracle/dependency invalidation still runs. */
-  readonly managerCustody?: { readonly manager: string; readonly erc20Transfers: "settlement-only"; readonly ledgerEvents: readonly string[];
+  readonly managerCustody?: { readonly manager: string; readonly additionalManagers?: readonly string[]; readonly erc20Transfers: "settlement-only"; readonly ledgerEvents: readonly string[];
     /** These canonical manager events name a physical pool independently of trade evidence. */
     readonly physicalPoolEvents?: readonly {readonly signature:string; readonly indexedPoolId:string}[] };
   readonly programs: readonly SelectorNativeProgram[];
@@ -228,10 +228,21 @@ export function normalizeSelectorNativeExecutionDefinition(raw: unknown): Select
   if(!["swap","protocol"].includes(value.domain)) throw new Error("selector-family execution domain");
   if(value.managerCustody!==undefined){
     const c=value.managerCustody;
-    shape(c,["manager","erc20Transfers","ledgerEvents"],["physicalPoolEvents"],"manager custody");
+    shape(c,["manager","erc20Transfers","ledgerEvents"],["physicalPoolEvents","additionalManagers"],"manager custody");
     if(getAddress(c.manager)===ZeroAddress||c.erc20Transfers!=="settlement-only"||!Array.isArray(c.ledgerEvents)||
       !c.ledgerEvents.length||c.ledgerEvents.length>16||c.ledgerEvents.some(s=>typeof s!=="string"||s.length>512||EventFragment.from(s).anonymous))
       throw new Error("selector-native manager custody declaration");
+    if(c.additionalManagers!==undefined){
+      if(!Array.isArray(c.additionalManagers)||!c.additionalManagers.length||c.additionalManagers.length>16)
+        throw new Error("selector-native additionalManagers declaration");
+      const seenManagers=new Set([getAddress(c.manager).toLowerCase()]);
+      for(const m of c.additionalManagers){
+        if(typeof m!=="string")throw new Error("selector-native additionalManagers entry");
+        const norm=getAddress(m).toLowerCase();
+        if(norm===ZeroAddress||seenManagers.has(norm))throw new Error("invalid or duplicate additionalManagers entry");
+        seenManagers.add(norm);
+      }
+    }
     if(new Set(c.ledgerEvents.map(s=>EventFragment.from(s).topicHash)).size!==c.ledgerEvents.length)
       throw new Error("duplicate manager custody event");
     if(c.physicalPoolEvents!==undefined){

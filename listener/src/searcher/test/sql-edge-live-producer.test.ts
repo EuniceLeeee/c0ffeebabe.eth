@@ -1,15 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildSqlEdgeLiveProducer } from "../sql-edge-live-producer.js";
+import { buildSqlEdgeLiveProducer, sqlSelectorModules } from "../sql-edge-live-producer.js";
 import { StrictReadyGraphViewCoordinator } from "../strict-ready-graph-view.js";
 import { PRODUCTION_STRICT_SHADOW_FAMILY_CAPABILITY_CATALOG as catalog } from "../venues/production-family-composition.js";
 import type { CanonicalEdgeId } from "../venues/blockscan-state-capability.js";
 import {createHash} from "node:crypto";
 import { Interface } from "ethers";
-import { runStrictFamilyLifecycle } from "../strict-family-lifecycle-runner.js";
-import { readySelectorCensusFromTransaction } from "../ready-selector-census.js";
+import { issueSelectorCurrentSourceRoutes } from "../venues/selector-source-issued-route.js";
+import { selectExecutionPrograms } from "../venues/selector-program-role.js";
 import { createStrictCentralAdapterRuntime } from "../strict-central-adapter-runtime.js";
-import { selectorFamilyIdentity } from "../venues/selector-execution-keys.js";
 
 const swap = catalog.listAll().find(f => f.plugin.manifest.domain === "swap")!.plugin.manifest;
 const funding = catalog.listAll().find(f => f.plugin.manifest.domain === "funding")!.plugin.manifest;
@@ -61,41 +60,42 @@ test("SQL topology uses the same graph view verifier but cannot consume an old R
 });
 
 test("genuine catalog-issued directions reach the production pricing index; crossing two SQL rows fails", async () => {
-  const signature = "function swap(address,bool,int256,uint160,bytes)", abi = new Interface([signature]);
-  const familyId = selectorFamilyIdentity(signature).familyId, selector = "0x128acb08", poolAddress=addr("3");
-  const tokenIn=addr("4"), tokenOut=addr("5"), owner=addr("6"), executor=addr("7"), txHash="0x"+"01".repeat(32);
-  const data=abi.encodeFunctionData(selector,[owner,true,123n,1n,"0x"]);
-  const census = readySelectorCensusFromTransaction({ chainId:1,from:owner,to:poolAddress,input:data,status:1,
-    blockNumber:source.number,blockHash:source.hash,transactionHash:txHash,transactionIndex:0,logs:[],traces:[] });
+  const selector = "0x128acb08", def = sqlSelectorModules.get(selector)!.definition;
+  assert(def.domain === "swap");
+  const programKey = selectExecutionPrograms(def)[0]!.programKey;
+  const poolAddress=addr("3"), tokenIn=addr("4"), tokenOut=addr("5"), owner=addr("6"), executor=addr("7");
   const neverRead = async ():Promise<never> => { throw Error("fixture must stay offline"); };
   const getters = new Interface(["function token0() view returns(address)","function token1() view returns(address)",
     "function fee() view returns(uint24)","function tickSpacing() view returns(int24)"]);
   const answers: Record<string,string|number> = {token0:tokenIn,token1:tokenOut,fee:500,tickSpacing:10};
-  const runtime = createStrictCentralAdapterRuntime({executor,transactionOrigin:owner,
-    generationFence:{assertCurrent(g,s){assert.equal(g,source.generation);assert.deepEqual(s,source);}},
-    provider:{async call(tx) {
-      assert.equal(tx.to.toLowerCase(),poolAddress);
-      const call=getters.parseTransaction({data:tx.data})!;
-      return getters.encodeFunctionResult(call.fragment,[answers[call.name]]);
-    },getCode:neverRead,getStorage:neverRead}});
-  const published=await runStrictFamilyLifecycle({catalog,familyId,source,runtime,observations:[{kind:"call",source,target:poolAddress,
-    sender:owner,data,transactionHash:txHash,traceAddress:[],opaque:{selectorCensus:census, callId:census.calls[0]!.id} as never}]});
-  assert(published.instances.length,published.outcomes.map(x=>x.reasonCode).join(","));
-  const instance=published.instances[0]!, edges=instance.routes.map(route=>({candidateInstanceKey:sqlId(selector,poolAddress,route.tokenIn.toLowerCase(),route.tokenOut.toLowerCase()),
-    selector,chainId:1,poolAddress,tokenIn:route.tokenIn.toLowerCase(),tokenOut:route.tokenOut.toLowerCase(),
+  const edges = [[tokenIn,tokenOut],[tokenOut,tokenIn]].map(([ti,to]) => ({
+    candidateInstanceKey:sqlId(selector,poolAddress,ti!.toLowerCase(),to!.toLowerCase()),
+    selector,chainId:1,poolAddress,tokenIn:ti!.toLowerCase(),tokenOut:to!.toLowerCase(),
     poolNamespace:null,poolId:null,tokenInId:null,tokenOutId:null}));
-  const materialized=instance.routes.map((route,i)=>{
-    const identity=catalog.forFamily(familyId).plugin.routes.projectGraph({descriptor:instance.descriptor,route}).venueIdentity as { programKey:string };
-    return {sqlEdgeKey:edges[i]!.candidateInstanceKey,instance,routeKey:route.routeKey,programKey:identity.programKey};
-  });
+  const materialized = (await Promise.all(edges.map(async edge => {
+    const issued = await issueSelectorCurrentSourceRoutes({
+      catalog, definition: def, edge, source, executor, transactionOrigin: owner, programKey,
+      readCode: async () => "0x6000",
+      read: async (to, d) => {
+        assert.equal(to.toLowerCase(), poolAddress);
+        const call = getters.parseTransaction({ data: d })!;
+        return getters.encodeFunctionResult(call.fragment, [answers[call.name]]);
+      },
+    });
+    assert.equal(issued.alternatives.length, 1, issued.issues.join("; "));
+    return issued.alternatives.map(a => ({ ...a, sqlEdgeKey: edge.candidateInstanceKey }));
+  }))).flat();
   const args={...fixture(),edges:edges as never,materialized};
   const actual=buildSqlEdgeLiveProducer(args);
   assert.equal(actual.graph.length,edges.length);
   assert.deepEqual(actual.inputSummary,{rows:edges.length,enabledDirections:edges.length,boundDirections:edges.length,issuedLegs:edges.length,
-    privateRecipes:edges.length,trialDirections:0,disabled:0,notConversion:0,unboundDirections:0,reasons:{}});
+    privateRecipes:edges.length,trialDirections:0,disabled:0,notConversion:0,unavailableEnabledDirections:0,retainedUnavailableDirections:0,unboundDirections:0,reasons:{}});
   const id=actual.graph[0]!.canonicalEdgeId!;
   assert.equal(id,edges[0]!.candidateInstanceKey);
   assert(actual.runtimeRoot.pricingIndex().stateKeyByEdgeKey.has(id));
+  const runtime = createStrictCentralAdapterRuntime({executor,transactionOrigin:owner,
+    generationFence:{assertCurrent(){}},
+    provider:{call:neverRead,getCode:neverRead,getStorage:neverRead}});
   const session = await actual.runtimeRoot.createSession({kind:"exact",source,runtime,fundingAssets:[],requiredEdgeIds:new Set([id])});
   const leg = session.buildRuntimeAmountLeg({edge:actual.graph[0]!,executor,runtimeEvidence:[]});
   assert(leg && leg.program.startsWith("0x01"),"the production amount solver must be able to consume the live-issued leg");

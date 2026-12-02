@@ -10,7 +10,9 @@
   "options": [
     {
       "id": "sell",
-      "tokenIn": "function tokenAddress() view returns (address)",
+      "tokenIn": {
+        "storageSlot": "0x0000000000000000000000000000000000000000000000000000000000000006"
+      },
       "tokenOut": "$native"
     }
   ]

@@ -1,0 +1,1331 @@
+{
+  "format": "non-standalone-selectors/v1",
+  "description": "Human-curated classification of auxiliary / non-standalone 4-byte selectors for Stage 0 all-selector discovery analysis. Underlying census counts are NEVER deleted; matching selectors are displayed separately from unadapted standalone protocol candidates.",
+  "entries": {
+    "0xa9059cbb": {
+      "signature": "transfer(address,uint256)",
+      "category": "erc20-transfer",
+      "reason": "ERC20 direct token transfer helper; pairs with pool/settlement calls rather than acting as a standalone AMM swap"
+    },
+    "0x23b872dd": {
+      "signature": "transferFrom(address,address,uint256)",
+      "category": "erc20-transfer",
+      "reason": "ERC20 pull-transfer helper invoked inside routers/vaults rather than standalone pool swap"
+    },
+    "0x095ea7b3": {
+      "signature": "approve(address,uint256)",
+      "category": "allowance-approval",
+      "reason": "ERC20 allowance approval; no conversion execution"
+    },
+    "0xd505accf": {
+      "signature": "permit(address,address,uint256,uint256,uint8,bytes32,bytes32)",
+      "category": "allowance-approval",
+      "reason": "EIP-2612 off-chain signature allowance permit; no conversion execution"
+    },
+    "0x39509351": {
+      "signature": "increaseAllowance(address,uint256)",
+      "category": "allowance-approval",
+      "reason": "ERC20 allowance adjustment; no conversion execution"
+    },
+    "0xa457c2d7": {
+      "signature": "decreaseAllowance(address,uint256)",
+      "category": "allowance-approval",
+      "reason": "ERC20 allowance adjustment; no conversion execution"
+    },
+    "0x87517c45": {
+      "signature": "approve(address,address,uint160,uint48)",
+      "category": "permit2-helper",
+      "reason": "Uniswap Permit2 allowance approval helper"
+    },
+    "0x36c78516": {
+      "signature": "transferFrom(address,address,uint160,address)",
+      "category": "permit2-helper",
+      "reason": "Uniswap Permit2 pull-transfer helper invoked by outer routers"
+    },
+    "0x2b67b570": {
+      "signature": "permit(address,((address,uint160,uint48,uint48),address,uint256),bytes)",
+      "category": "permit2-helper",
+      "reason": "Uniswap Permit2 single permit signature verification"
+    },
+    "0x30f28b7a": {
+      "signature": "permitTransferFrom(((address,uint256),uint256,uint256),(address,uint256),address,bytes)",
+      "category": "permit2-helper",
+      "reason": "Uniswap Permit2 signature transfer helper"
+    },
+    "0xedd9444b": {
+      "signature": "permitTransferFrom(((address,uint256)[],uint256,uint256),(address,uint256)[],address,bytes)",
+      "category": "permit2-helper",
+      "reason": "Uniswap Permit2 batch signature transfer helper"
+    },
+    "0x15dacbea": {
+      "signature": "transferFrom(address,address,address,uint256)",
+      "category": "permit2-helper",
+      "reason": "Allowance/router delegated ERC20 pull-transfer helper; no standalone conversion"
+    },
+    "0x137c29fe": {
+      "signature": "permitWitnessTransferFrom(((address,uint256),uint256,uint256),(address,uint256),address,bytes32,string,bytes)",
+      "category": "permit2-helper",
+      "reason": "Uniswap Permit2 single witness signature transfer helper"
+    },
+    "0xfe8ec1a7": {
+      "signature": "permitWitnessTransferFrom(((address,uint256)[],uint256,uint256),(address,uint256)[],address,bytes32,string,bytes)",
+      "category": "permit2-helper",
+      "reason": "Uniswap Permit2 batch witness signature transfer helper"
+    },
+    "0x42842e0e": {
+      "signature": "safeTransferFrom(address,address,uint256)",
+      "category": "nft-erc721-helper",
+      "reason": "ERC721 NFT transfer helper; not a fungible token conversion"
+    },
+    "0x150b7a02": {
+      "signature": "onERC721Received(address,address,uint256,bytes)",
+      "category": "nft-erc721-helper",
+      "reason": "ERC721 receiver hook callback"
+    },
+    "0xa22cb465": {
+      "signature": "setApprovalForAll(address,bool)",
+      "category": "nft-erc721-helper",
+      "reason": "ERC721/ERC1155 operator approval helper; no conversion execution"
+    },
+    "0x70a08231": {
+      "signature": "balanceOf(address)",
+      "category": "erc20-helper",
+      "reason": "ERC20 balance read invoked via non-static CALL frame; no state conversion"
+    },
+    "0x9dc29fac": {
+      "signature": "burn(address,uint256)",
+      "category": "erc20-helper",
+      "reason": "Privileged token/vault burn helper invoked inside bridges, synths, and routers rather than standalone 1-in-1-out conversion"
+    },
+    "0x42966c68": {
+      "signature": "burn(uint256)",
+      "category": "erc20-helper",
+      "reason": "One-way ERC20 token burn; destroys caller balance without producing an output token"
+    },
+    "0xd0e30db0": {
+      "signature": "deposit()",
+      "category": "weth-wrap",
+      "reason": "Native ETH -> WETH 1:1 wrap (handled natively by searcher Step-0 entry / BotVM)"
+    },
+    "0x2e1a7d4d": {
+      "signature": "withdraw(uint256)",
+      "category": "weth-unwrap",
+      "reason": "WETH -> Native ETH 1:1 unwrap (handled natively by BotVM unwrap)"
+    },
+    "0xac9650d8": {
+      "signature": "multicall(bytes[])",
+      "category": "batch-dispatcher",
+      "reason": "Outer multicall batching wrapper; inner pool calls are already counted at their own trace frames"
+    },
+    "0x5ae401dc": {
+      "signature": "multicall(uint256,bytes[])",
+      "category": "batch-dispatcher",
+      "reason": "Outer deadline multicall wrapper; inner pool calls are already counted at their own trace frames"
+    },
+    "0x1f0464d1": {
+      "signature": "multicall(bytes32,bytes[])",
+      "category": "batch-dispatcher",
+      "reason": "Outer previousBlockhash multicall wrapper"
+    },
+    "0x82ad56cb": {
+      "signature": "aggregate3((address,bool,bytes)[])",
+      "category": "batch-dispatcher",
+      "reason": "Multicall3 batch dispatcher; underlying calls are counted individually"
+    },
+    "0x174dea71": {
+      "signature": "aggregate3Value((address,bool,uint256,bytes)[])",
+      "category": "batch-dispatcher",
+      "reason": "Multicall3 value-forwarding batch dispatcher; underlying calls are counted individually"
+    },
+    "0x252dba42": {
+      "signature": "aggregate((address,bytes)[])",
+      "category": "batch-dispatcher",
+      "reason": "Multicall batch dispatcher; underlying calls are counted individually"
+    },
+    "0xcd6e13f7": {
+      "signature": "multicall((address,bool,uint256,bytes)[],address,address,bytes)",
+      "category": "batch-dispatcher",
+      "reason": "Relay / router multicall dispatcher with residual refund; underlying pool swaps are counted at pool frames"
+    },
+    "0xf9e4bab4": {
+      "signature": "transferAndMulticall(address[],uint256[],(address,bool,uint256,bytes)[],address,address,bytes)",
+      "category": "batch-dispatcher",
+      "reason": "Relay router transfer-and-multicall outer wrapper; inner pool swaps are counted at pool frames"
+    },
+    "0x0a2b8f36": {
+      "signature": "permit2TransferAndMulticall(address,((address,uint256)[],uint256,uint256),(address,bool,uint256,bytes)[],address,address,bytes,bytes)",
+      "category": "batch-dispatcher",
+      "reason": "Relay router Permit2-and-multicall outer wrapper; inner pool swaps are counted at pool frames"
+    },
+    "0x1bc74526": {
+      "signature": "multicall((address,address,bytes,uint256,uint256)[])",
+      "category": "batch-dispatcher",
+      "reason": "Outer batch multicall router wrapper; inner pool calls are counted individually"
+    },
+    "0x91dd7346": {
+      "signature": "unlockCallback(bytes)",
+      "category": "v4-nested-callback",
+      "reason": "Uniswap V4 PoolManager unlock callback; complete V4 swaps are adapted at PoolManager.unlock (0x48c89491)"
+    },
+    "0x0b0d9c09": {
+      "signature": "take(address,address,uint256)",
+      "category": "v4-nested-callback",
+      "reason": "Uniswap V4 PoolManager nested delta settlement inside unlockCallback; adapted via 0x48c89491"
+    },
+    "0x11da60b4": {
+      "signature": "settle()",
+      "category": "v4-nested-callback",
+      "reason": "Uniswap V4 PoolManager nested payment settlement inside unlockCallback; adapted via 0x48c89491"
+    },
+    "0xf3cd914c": {
+      "signature": "swap((address,address,uint24,int24,address),(bool,int256,uint160),bytes)",
+      "category": "v4-nested-callback",
+      "reason": "Uniswap V4 PoolManager inner swap requiring active unlock lock; complete V4 swaps are adapted at 0x48c89491"
+    },
+    "0xa5841194": {
+      "signature": "sync(address)",
+      "category": "v4-nested-callback",
+      "reason": "Uniswap V4 PoolManager nested currency reserve sync before settle; adapted via 0x48c89491"
+    },
+    "0xb47b2fb1": {
+      "signature": "afterSwap(address,(address,address,uint24,int24,address),(bool,int256,uint160),int256,bytes)",
+      "category": "v4-nested-callback",
+      "reason": "Uniswap V4 Hook afterSwap callback invoked by PoolManager during V4 swap"
+    },
+    "0x575e24b4": {
+      "signature": "beforeSwap(address,(address,address,uint24,int24,address),(bool,int256,uint160),bytes)",
+      "category": "v4-nested-callback",
+      "reason": "Uniswap V4 Hook beforeSwap callback invoked by PoolManager during V4 swap"
+    },
+    "0x156e29f6": {
+      "signature": "mint(address,uint256,uint256)",
+      "category": "v4-nested-callback",
+      "reason": "Uniswap V4 PoolManager nested ERC6909 claim mint / liquidity helper inside unlockCallback"
+    },
+    "0x5a6bcfda": {
+      "signature": "modifyLiquidity((address,address,uint24,int24,address),(int24,int24,int256,bytes32),bytes)",
+      "category": "v4-nested-callback",
+      "reason": "Uniswap V4 PoolManager nested LP position modification inside unlockCallback"
+    },
+    "0xdd46508f": {
+      "signature": "modifyLiquidities(bytes,uint256)",
+      "category": "v4-nested-callback",
+      "reason": "Uniswap V4 PositionManager outer LP liquidity management wrapper"
+    },
+    "0xf83d08ba": {
+      "signature": "lock()",
+      "category": "ekubo-nested-callback",
+      "reason": "Ekubo Core lock callback envelope; standalone Ekubo swaps are adapted at Ekubo Router (0xf196187f / 0x1d8a7962)"
+    },
+    "0x3ccfd60b": {
+      "signature": "withdraw()",
+      "category": "ekubo-nested-callback",
+      "reason": "Ekubo Core nested native/token withdrawal inside lock callback"
+    },
+    "0xf9b6a796": {
+      "signature": "startPayments()",
+      "category": "ekubo-nested-callback",
+      "reason": "Ekubo Core nested payment settlement step inside lock callback"
+    },
+    "0x12e103f1": {
+      "signature": "completePayments()",
+      "category": "ekubo-nested-callback",
+      "reason": "Ekubo Core nested payment completion step inside lock callback"
+    },
+    "0xfa461e33": {
+      "signature": "uniswapV3SwapCallback(int256,int256,bytes)",
+      "category": "amm-callback",
+      "reason": "Uniswap V3 Pool swap settlement callback invoked on caller during 0x128acb08 swap"
+    },
+    "0x23a69e75": {
+      "signature": "pancakeV3SwapCallback(int256,int256,bytes)",
+      "category": "amm-callback",
+      "reason": "PancakeSwap V3 Pool swap settlement callback invoked on caller during 0x128acb08 swap"
+    },
+    "0x2c8958f6": {
+      "signature": "algebraSwapCallback(int256,int256,bytes)",
+      "category": "amm-callback",
+      "reason": "Algebra Pool swap settlement callback invoked on caller during 0x24b31a0c swap"
+    },
+    "0x10d1e85c": {
+      "signature": "uniswapV2Call(address,uint256,uint256,bytes)",
+      "category": "amm-callback",
+      "reason": "Uniswap V2 Pair flash-swap callback invoked on caller during 0x022c0d9f swap"
+    },
+    "0xd3487997": {
+      "signature": "uniswapV3MintCallback(uint256,uint256,bytes)",
+      "category": "amm-callback",
+      "reason": "Uniswap V3 Pool LP mint payment callback"
+    },
+    "0x7362ecbe": {
+      "signature": "swapCallback(address,address,int256,address,int256)",
+      "category": "amm-callback",
+      "reason": "Fluid DEX swap payment callback invoked during callback-mode swaps (standalone Fluid DEX is adapted at 0x2668dfaa)"
+    },
+    "0xad207501": {
+      "signature": "liquidityCallback(address,uint256,bytes)",
+      "category": "amm-callback",
+      "reason": "Fluid Liquidity / DEX token pull callback invoked on caller during settlement"
+    },
+    "0xc3251075": {
+      "signature": "metricOmmSwapCallback(int256,int256,bytes)",
+      "category": "amm-callback",
+      "reason": "Metric OMM permissioned pool swap callback"
+    },
+    "0x31f57072": {
+      "signature": "onMorphoFlashLoan(uint256,bytes)",
+      "category": "flashloan-callback",
+      "reason": "Morpho Blue flashLoan callback invoked on borrower"
+    },
+    "0xe0232b42": {
+      "signature": "flashLoan(address,uint256,bytes)",
+      "category": "flashloan-envelope",
+      "reason": "Morpho Blue flashLoan funding envelope; inner swaps are counted at their own venue frames"
+    },
+    "0x6a761202": {
+      "signature": "execTransaction(address,uint256,bytes,uint8,uint256,uint256,uint256,address,address,bytes)",
+      "category": "account-abstraction",
+      "reason": "Safe multisig outer transaction envelope"
+    },
+    "0x1fad948c": {
+      "signature": "handleOps((address,uint256,bytes,bytes,uint256,uint256,uint256,uint256,uint256,bytes,bytes)[],address)",
+      "category": "account-abstraction",
+      "reason": "ERC-4337 EntryPoint outer bundler envelope"
+    },
+    "0x765e827f": {
+      "signature": "handleOps((address,uint256,bytes,bytes,bytes32,uint256,bytes32,bytes,bytes)[],address)",
+      "category": "account-abstraction",
+      "reason": "ERC-4337 v0.7 EntryPoint outer bundler envelope"
+    },
+    "0x19822f7c": {
+      "signature": "validateUserOp((address,uint256,bytes,bytes,bytes32,uint256,bytes32,bytes,bytes),bytes32,uint256)",
+      "category": "account-abstraction",
+      "reason": "ERC-4337 v0.7 Smart Account userOp signature validation callback"
+    },
+    "0x0042dc53": {
+      "signature": "innerHandleOp(bytes,((address,uint256,uint256,uint256,uint256,uint256,uint256,address,uint256,uint256),bytes32,uint256,uint256,uint256),bytes)",
+      "category": "account-abstraction",
+      "reason": "ERC-4337 v0.7 EntryPoint internal self-call execution wrapper"
+    },
+    "0x52b7512c": {
+      "signature": "validatePaymasterUserOp((address,uint256,bytes,bytes,bytes32,uint256,bytes32,bytes,bytes),bytes32,uint256)",
+      "category": "account-abstraction",
+      "reason": "ERC-4337 v0.7 Paymaster gas sponsorship validation callback"
+    },
+    "0xf465c77e": {
+      "signature": "validatePaymasterUserOp((address,uint256,bytes,bytes,uint256,uint256,uint256,uint256,uint256,bytes,bytes),bytes32,uint256)",
+      "category": "account-abstraction",
+      "reason": "ERC-4337 v0.6 Paymaster gas sponsorship validation callback"
+    },
+    "0xb61d27f6": {
+      "signature": "execute(address,uint256,bytes)",
+      "category": "account-abstraction",
+      "reason": "ERC-4337 Smart Account single-call execution envelope"
+    },
+    "0x34fcd5be": {
+      "signature": "executeBatch((address,uint256,bytes)[])",
+      "category": "account-abstraction",
+      "reason": "ERC-4337 Smart Account batch execution envelope"
+    },
+    "0xe9ae5c53": {
+      "signature": "execute(bytes32,bytes)",
+      "category": "account-abstraction",
+      "reason": "ERC-7579 / EIP-7702 modular Smart Account execution envelope"
+    },
+    "0x7c627b21": {
+      "signature": "postOp(uint8,bytes,uint256,uint256)",
+      "category": "account-abstraction",
+      "reason": "ERC-4337 v0.7 Paymaster post-operation gas accounting callback"
+    },
+    "0x2213bc0b": {
+      "signature": "exec(address,address,uint256,address,bytes)",
+      "category": "account-abstraction",
+      "reason": "Smart Account / delegated wallet execution wrapper"
+    },
+    "0x26da7d88": {
+      "signature": "execute4337Ops((address,uint256,bytes)[])",
+      "category": "account-abstraction",
+      "reason": "Smart Account ERC-4337 batch operation dispatcher"
+    },
+    "0x3a871cdd": {
+      "signature": "validateUserOp((address,uint256,bytes,bytes,uint256,uint256,uint256,uint256,uint256,bytes,bytes),bytes32,uint256)",
+      "category": "account-abstraction",
+      "reason": "ERC-4337 v0.6 Smart Account userOp signature validation callback"
+    },
+    "0x1d732756": {
+      "signature": "innerHandleOp(bytes,((address,uint256,uint256,uint256,uint256,address,uint256,uint256),bytes32,uint256,uint256,uint256),bytes)",
+      "category": "account-abstraction",
+      "reason": "ERC-4337 v0.6 EntryPoint internal self-call execution wrapper"
+    },
+    "0x1cff79cd": {
+      "signature": "execute(address,bytes)",
+      "category": "account-abstraction",
+      "reason": "DSProxy / DeFi Saver smart wallet delegatecall execution envelope"
+    },
+    "0xfcfbd33a": {
+      "signature": "executeWithValidator((address,uint256,bytes)[],address,bytes)",
+      "category": "account-abstraction",
+      "reason": "Smart Account validator-gated batch execution envelope"
+    },
+    "0x1485540f": {
+      "signature": "readAndUpdateNonce(address)",
+      "category": "account-abstraction",
+      "reason": "Smart Account nonce manager helper"
+    },
+    "0x2d9fb478": {
+      "signature": "execute(((address,bytes,uint256,bool)[],uint256,uint256),bytes)",
+      "category": "account-abstraction",
+      "reason": "Signed smart-wallet batch execution envelope"
+    },
+    "0xd691c964": {
+      "signature": "executeFromExecutor(bytes32,bytes)",
+      "category": "account-abstraction",
+      "reason": "ERC-7579 Smart Account module execution envelope"
+    },
+    "0x6fadcf72": {
+      "signature": "forward(address,bytes)",
+      "category": "account-abstraction",
+      "reason": "Meta-transaction forwarder outer envelope"
+    },
+    "0x9265bb9d": {
+      "signature": "unknown_9265bb9d()",
+      "category": "account-abstraction",
+      "reason": "Delegated account / automation outer wrapper forwarding into underlying lending/pool calls"
+    },
+    "0x0db39b93": {
+      "signature": "unknown_0db39b93()",
+      "category": "account-abstraction",
+      "reason": "Delegated account policy/validation helper paired with 0x9265bb9d"
+    },
+    "0x3593564c": {
+      "signature": "execute(bytes,bytes[],uint256)",
+      "category": "outer-router",
+      "reason": "Uniswap Universal Router outer command dispatcher; underlying V2/V3/V4 pool swaps are counted at pool frames"
+    },
+    "0x24856bc3": {
+      "signature": "execute(bytes,bytes[])",
+      "category": "outer-router",
+      "reason": "Uniswap Universal Router (no-deadline) outer command dispatcher"
+    },
+    "0x1fff991f": {
+      "signature": "execute((address,address,uint256),bytes[],bytes32)",
+      "category": "outer-router",
+      "reason": "0x Settler outer action dispatcher; underlying pool swaps are counted at pool frames"
+    },
+    "0x09c5eabe": {
+      "signature": "execute(bytes)",
+      "category": "outer-router",
+      "reason": "Outer router / AllowanceHolder execution dispatcher; underlying pool swaps are counted at pool frames"
+    },
+    "0x414bf389": {
+      "signature": "exactInputSingle((address,address,uint24,address,uint256,uint256,uint256,uint160))",
+      "category": "outer-router",
+      "reason": "Uniswap V3 SwapRouter outer wrapper; underlying V3 pool swaps are adapted directly at 0x128acb08"
+    },
+    "0x04e45aaf": {
+      "signature": "exactInputSingle((address,address,uint24,address,uint256,uint256,uint160))",
+      "category": "outer-router",
+      "reason": "Uniswap SwapRouter02 outer wrapper; underlying V3 pool swaps are adapted directly at 0x128acb08"
+    },
+    "0x38ed1739": {
+      "signature": "swapExactTokensForTokens(uint256,uint256,address[],address,uint256)",
+      "category": "outer-router",
+      "reason": "Uniswap V2 Router02 outer wrapper; underlying V2 pair swaps are adapted directly at 0x022c0d9f"
+    },
+    "0x791ac947": {
+      "signature": "swapExactTokensForETHSupportingFeeOnTransferTokens(uint256,uint256,address[],address,uint256)",
+      "category": "outer-router",
+      "reason": "Uniswap V2 Router02 fee-on-transfer outer wrapper; underlying V2 pair swaps are counted at 0x022c0d9f"
+    },
+    "0xe21fd0e9": {
+      "signature": "swap((address,address,bytes,(address,address,address[],uint256[],address[],uint256[],address,uint256,uint256,uint256,bytes),bytes))",
+      "category": "outer-router",
+      "reason": "KyberSwap MetaAggregationRouterV2 outer aggregator swap; underlying pool swaps are counted at pool frames"
+    },
+    "0xd9c45357": {
+      "signature": "callBytes(bytes)",
+      "category": "outer-router",
+      "reason": "KyberSwap / 1inch aggregation executor dispatcher; underlying pool swaps are counted at pool frames"
+    },
+    "0x3ed37eda": {
+      "signature": "unknown_3ed37eda()",
+      "category": "outer-router",
+      "reason": "KyberSwap aggregation executor internal route step helper invoked inside 0xd9c45357"
+    },
+    "0x07ed2379": {
+      "signature": "swap(address,(address,address,address,address,uint256,uint256,uint256),bytes)",
+      "category": "outer-router",
+      "reason": "1inch AggregationRouterV6 outer swap dispatcher; underlying pool swaps are counted at pool frames"
+    },
+    "0x4b64e492": {
+      "signature": "execute(address)",
+      "category": "outer-router",
+      "reason": "1inch AggregationRouterV6 outer execution helper; underlying pool swaps are counted at pool frames"
+    },
+    "0x13d79a0b": {
+      "signature": "settle(address[],uint256[],(uint256,uint256,address,uint256,uint256,uint32,bytes32,uint256,uint256,uint256,bytes)[],(address,uint256,bytes)[][3])",
+      "category": "outer-router",
+      "reason": "CoW Protocol GPv2Settlement solver batch settlement; permissioned to allowlisted CoW solvers and inner AMM legs are counted at pool frames"
+    },
+    "0x7d10d11f": {
+      "signature": "transferFromAccounts((address,address,uint256,bytes32)[])",
+      "category": "outer-router",
+      "reason": "CoW Protocol GPv2VaultRelayer user token pull helper invoked exclusively by GPv2Settlement"
+    },
+    "0x5f575529": {
+      "signature": "swap(string,address,uint256,bytes)",
+      "category": "outer-router",
+      "reason": "MetaMask Swap Router outer aggregator wrapper; underlying DEX swaps are counted at pool frames"
+    },
+    "0xe3547335": {
+      "signature": "swap(address,bytes)",
+      "category": "outer-router",
+      "reason": "MetaMask Swap Router internal adapter dispatcher"
+    },
+    "0x30e6ae31": {
+      "signature": "sellBase(address,address,bytes)",
+      "category": "outer-router",
+      "reason": "OKX DEX Router pool adapter helper; underlying pool swaps are counted at pool frames"
+    },
+    "0x6f7929f2": {
+      "signature": "sellQuote(address,address,bytes)",
+      "category": "outer-router",
+      "reason": "OKX DEX Router pool adapter helper; underlying pool swaps are counted at pool frames"
+    },
+    "0x0c307f76": {
+      "signature": "dagSwapTo(uint256,address,(uint256,address,uint256,uint256,uint256),(address[],address[],uint256[],bytes[],uint256)[])",
+      "category": "outer-router",
+      "reason": "OKX DEX Router outer DAG swap dispatcher"
+    },
+    "0x54d61b9c": {
+      "signature": "swap(address,address,address,address,bytes)",
+      "category": "outer-router",
+      "reason": "DEX aggregator pool adapter helper; underlying pool swaps are counted at pool frames"
+    },
+    "0x4d819a2a": {
+      "signature": "swap((uint8,address,address,address,uint24,int24,address,bytes,address,bytes32)[],address,uint256,uint256,uint256)",
+      "category": "outer-router",
+      "reason": "Multi-hop DEX aggregator router; underlying V2/V3/V4 pool swaps are counted at pool frames"
+    },
+    "0x810c705b": {
+      "signature": "unknown_810c705b()",
+      "category": "outer-router",
+      "reason": "Outer DEX aggregator proxy router (0xb300000b...) delegating into OKX/V3 pool adapters"
+    },
+    "0x985f61a1": {
+      "signature": "executeSwap(bytes)",
+      "category": "outer-router",
+      "reason": "Outer aggregator swap wrapper; underlying pool swaps are counted at pool frames"
+    },
+    "0x0a5ea466": {
+      "signature": "claimTokens(address,address,address,uint256)",
+      "category": "router-helper",
+      "reason": "0x / router allowance pull helper; transfers caller input into router rather than executing a swap"
+    },
+    "0x9bb43718": {
+      "signature": "cleanupErc20s(address[],address[],uint256[],bytes)",
+      "category": "router-helper",
+      "reason": "Relay / router post-swap residual ERC20 sweep helper"
+    },
+    "0xa6bd8c96": {
+      "signature": "cleanupNative(uint256,address,bytes)",
+      "category": "router-helper",
+      "reason": "Relay / router post-swap residual native ETH sweep helper"
+    },
+    "0x73b7bb2f": {
+      "signature": "cleanupErc20sViaCall(address[],address[],bytes[],uint256[])",
+      "category": "router-helper",
+      "reason": "Relay / router post-swap ERC20 cleanup helper"
+    },
+    "0x332d746b": {
+      "signature": "forwardERC20Fees(address,(address,uint256)[])",
+      "category": "router-helper",
+      "reason": "Aggregator router ERC20 fee distribution helper"
+    },
+    "0xa6990946": {
+      "signature": "checkDeadline(uint256)",
+      "category": "router-helper",
+      "reason": "Transaction deadline assertion helper; no token conversion"
+    },
+    "0x8aaa8f3b": {
+      "signature": "transferFrom(address[],address[],address[],uint256[])",
+      "category": "router-helper",
+      "reason": "Batch ERC20 transferFrom pull helper"
+    },
+    "0xfeb336e6": {
+      "signature": "tryPreSettle(address,uint256)",
+      "category": "router-helper",
+      "reason": "Router pre-settlement helper"
+    },
+    "0x3ef13367": {
+      "signature": "flushTokens(address)",
+      "category": "router-helper",
+      "reason": "Deposit forwarder one-way token sweep helper"
+    },
+    "0x4ce34aa2": {
+      "signature": "execute((uint8,address,address,address,uint256,uint256)[])",
+      "category": "seaport-helper",
+      "reason": "OpenSea Seaport Conduit batch ERC20/ERC721/ERC1155 transfer channel"
+    },
+    "0x01e4d72a": {
+      "signature": "authorizeOrder((bytes32,address,address,(uint8,address,uint256,uint256)[],(uint8,address,uint256,uint256,address)[],bytes,bytes32[],uint256,uint256,bytes32))",
+      "category": "seaport-helper",
+      "reason": "Seaport Zone pre-fulfillment order authorization hook"
+    },
+    "0x17b1f942": {
+      "signature": "validateOrder((bytes32,address,address,(uint8,address,uint256,uint256)[],(uint8,address,uint256,uint256,address)[],bytes,bytes32[],uint256,uint256,bytes32))",
+      "category": "seaport-helper",
+      "reason": "Seaport Zone post-fulfillment order validation hook"
+    },
+    "0x64869dad": {
+      "signature": "mintSeaDrop(address,uint256)",
+      "category": "nft-erc721-helper",
+      "reason": "SeaDrop ERC721 NFT public mint"
+    },
+    "0x1249c58b": {
+      "signature": "mint()",
+      "category": "nft-erc721-helper",
+      "reason": "Zero-argument NFT / faucet mint; not a 1-token-in-1-token-out conversion"
+    },
+    "0x49290c1c": {
+      "signature": "depositNative(address,bytes32)",
+      "category": "cross-chain-bridge",
+      "reason": "Cross-chain bridge native ETH deposit; settles asynchronously on destination chain"
+    },
+    "0xe8017952": {
+      "signature": "depositErc20(address,address,uint256,bytes32)",
+      "category": "cross-chain-bridge",
+      "reason": "Cross-chain bridge ERC20 deposit; settles asynchronously on destination chain"
+    },
+    "0x5a1ee3ac": {
+      "signature": "depositErc20(address,address,bytes32)",
+      "category": "cross-chain-bridge",
+      "reason": "Cross-chain bridge ERC20 deposit; settles asynchronously on destination chain"
+    },
+    "0xdeff4b24": {
+      "signature": "fillRelay((bytes32,bytes32,bytes32,bytes32,bytes32,uint256,uint256,uint256,uint256,uint32,uint32,bytes),uint256,bytes32)",
+      "category": "cross-chain-bridge",
+      "reason": "Across SpokePool cross-chain relayer fill; one-way payout against cross-chain deposit"
+    },
+    "0xad5425c6": {
+      "signature": "deposit(bytes32,bytes32,bytes32,bytes32,uint256,uint256,uint256,bytes32,uint32,uint32,uint32,bytes)",
+      "category": "cross-chain-bridge",
+      "reason": "Across SpokePool V3 cross-chain bridge deposit; settles on destination chain"
+    },
+    "0xd9caed12": {
+      "signature": "withdraw(address,address,uint256)",
+      "category": "cross-chain-bridge",
+      "reason": "Bridgers / cross-chain bridge payout withdrawal; permissioned relayer release"
+    },
+    "0xb143044b": {
+      "signature": "execute((uint32,address,bytes,uint256,bytes)[])",
+      "category": "cross-chain-bridge",
+      "reason": "Cross-chain message relayer batch execution envelope"
+    },
+    "0x0223536e": {
+      "signature": "verify(bytes,bytes32,uint64)",
+      "category": "cross-chain-bridge",
+      "reason": "Cross-chain / light-client proof verification helper; no token conversion"
+    },
+    "0x197e1a5a": {
+      "signature": "verifyUpdate(bytes)",
+      "category": "cross-chain-bridge",
+      "reason": "Light-client state update verification helper; no token conversion"
+    },
+    "0x4cfee326": {
+      "signature": "bridge(address,bytes)",
+      "category": "cross-chain-bridge",
+      "reason": "Cross-chain bridge router helper; settles on destination chain"
+    },
+    "0x3ce33bff": {
+      "signature": "bridge(string,address,uint256,bytes)",
+      "category": "cross-chain-bridge",
+      "reason": "MetaMask / aggregator cross-chain bridge outer router"
+    },
+    "0x86598a56": {
+      "signature": "enqueueSequencerMessage(bytes32,uint256,uint256,uint256)",
+      "category": "rollup-bridge",
+      "reason": "Arbitrum SequencerInbox L2 batch posting helper"
+    },
+    "0x7a88b107": {
+      "signature": "submitBatchSpendingReport(address,bytes32)",
+      "category": "rollup-bridge",
+      "reason": "Arbitrum Bridge batch spending report accounting helper"
+    },
+    "0x3e5aa082": {
+      "signature": "addSequencerL2BatchFromBlobs(uint256,uint256,address,uint256,uint256)",
+      "category": "rollup-bridge",
+      "reason": "Arbitrum SequencerInbox EIP-4844 blob batch posting"
+    },
+    "0x57ecfd28": {
+      "signature": "receiveMessage(bytes,bytes)",
+      "category": "cross-chain-bridge",
+      "reason": "Circle CCTP MessageTransmitter cross-chain burn attestation mint"
+    },
+    "0x574da717": {
+      "signature": "transferOut(address,address,uint256,string)",
+      "category": "cross-chain-bridge",
+      "reason": "THORChain router cross-chain vault payout"
+    },
+    "0x44bc937b": {
+      "signature": "depositWithExpiry(address,address,uint256,string,uint256)",
+      "category": "cross-chain-bridge",
+      "reason": "THORChain router cross-chain inbound deposit"
+    },
+    "0x14b157ab": {
+      "signature": "sendMessage(uint32,bytes32,bytes32,uint32,bytes)",
+      "category": "cross-chain-bridge",
+      "reason": "Cross-chain message dispatch helper"
+    },
+    "0x0c0c389e": {
+      "signature": "lzReceive((uint32,bytes32,uint64),address,bytes32,bytes,bytes)",
+      "category": "cross-chain-bridge",
+      "reason": "LayerZero V2 cross-chain message delivery callback"
+    },
+    "0x13137d65": {
+      "signature": "lzReceive((uint32,bytes32,uint64),bytes32,bytes,address,bytes)",
+      "category": "cross-chain-bridge",
+      "reason": "LayerZero V2 OApp cross-chain message receiver"
+    },
+    "0x0894edf1": {
+      "signature": "commitVerification(bytes,bytes32)",
+      "category": "cross-chain-bridge",
+      "reason": "LayerZero V2 ULN packet verification helper"
+    },
+    "0xa825d747": {
+      "signature": "verify((uint32,bytes32,uint64),address,bytes32)",
+      "category": "cross-chain-bridge",
+      "reason": "LayerZero V2 DVN header verification helper"
+    },
+    "0x4f1eb3d8": {
+      "signature": "collect(address,int24,int24,uint128,uint128)",
+      "category": "lp-accounting",
+      "reason": "Uniswap V3 Pool LP fee/principal collection; not a 1-in-1-out swap"
+    },
+    "0xa34123a7": {
+      "signature": "burn(int24,int24,uint128)",
+      "category": "lp-accounting",
+      "reason": "Uniswap V3 Pool concentrated LP liquidity burn; 2-token accounting rather than swap"
+    },
+    "0x3c8a7d8d": {
+      "signature": "mint(address,int24,int24,uint128,bytes)",
+      "category": "lp-accounting",
+      "reason": "Uniswap V3 Pool concentrated LP liquidity mint; 2-token deposit rather than 1-in-1-out conversion"
+    },
+    "0xfc6f7865": {
+      "signature": "collect((uint256,address,uint128,uint128))",
+      "category": "lp-accounting",
+      "reason": "NonfungiblePositionManager LP fee collection"
+    },
+    "0x8f50914d": {
+      "signature": "stake(int128,int24,int24)",
+      "category": "lp-accounting",
+      "reason": "Concentrated liquidity gauge tick-range staking hook"
+    },
+    "0x11f14a52": {
+      "signature": "record(address,(uint128,uint128,uint128,uint128,uint128,uint128,uint128,uint128,int24))",
+      "category": "protocol-hook-helper",
+      "reason": "AMM/gauge state observation recorder hook; no token conversion"
+    },
+    "0x214a6fe2": {
+      "signature": "accumulateReward(uint32)",
+      "category": "protocol-hook-helper",
+      "reason": "Reward accumulator state update hook; no token conversion"
+    },
+    "0x31873e2e": {
+      "signature": "handleAction(address,uint256,uint256)",
+      "category": "protocol-hook-helper",
+      "reason": "Aave IncentivesController transfer hook invoked inside aToken/debtToken transfers"
+    },
+    "0x34dae8d5": {
+      "signature": "checkIsCompliant(address,address)",
+      "category": "protocol-hook-helper",
+      "reason": "Token compliance / sanctions registry check helper; no token conversion"
+    },
+    "0xa2958b83": {
+      "signature": "checkIsCompliant(address)",
+      "category": "protocol-hook-helper",
+      "reason": "Token compliance / sanctions registry check helper; no token conversion"
+    },
+    "0x86900578": {
+      "signature": "credit(address,address,uint256,uint256)",
+      "category": "protocol-hook-helper",
+      "reason": "Internal ledger credit accounting helper; not a standalone conversion"
+    },
+    "0xc4d66de8": {
+      "signature": "initialize(address)",
+      "category": "protocol-hook-helper",
+      "reason": "Clone/proxy contract initialization helper"
+    },
+    "0x05ea04d1": {
+      "signature": "settleGauge(address)",
+      "category": "protocol-hook-helper",
+      "reason": "Concentrated liquidity gauge reward settlement hook"
+    },
+    "0xf7413fef": {
+      "signature": "settleGauge()",
+      "category": "protocol-hook-helper",
+      "reason": "Concentrated liquidity gauge reward settlement hook"
+    },
+    "0xe45e1ed2": {
+      "signature": "record(address,(uint256,uint256))",
+      "category": "protocol-hook-helper",
+      "reason": "Concentrated liquidity gauge observation recorder hook"
+    },
+    "0xfd87ecbd": {
+      "signature": "recordClGaugeTape((uint256,uint256))",
+      "category": "protocol-hook-helper",
+      "reason": "Concentrated liquidity gauge tape recorder hook"
+    },
+    "0xd02641a0": {
+      "signature": "getTokenPrice(address)",
+      "category": "protocol-hook-helper",
+      "reason": "Oracle price lookup helper; no token conversion"
+    },
+    "0xad967e15": {
+      "signature": "operate(address,int256,int256,address,address,bytes)",
+      "category": "protocol-hook-helper",
+      "reason": "Fluid Liquidity internal accounting layer invoked by Fluid DEX/Vaults (standalone Fluid DEX is adapted at 0x2668dfaa)"
+    },
+    "0xbe00bbd8": {
+      "signature": "getApp(bytes32,bytes32)",
+      "category": "protocol-hook-helper",
+      "reason": "App registry lookup helper; no token conversion"
+    },
+    "0xbb35783b": {
+      "signature": "move(address,address,uint256)",
+      "category": "protocol-hook-helper",
+      "reason": "MakerDAO Vat internal rad ledger move; standalone Maker PSM swaps are adapted at buyGem/sellGem"
+    },
+    "0xef693bed": {
+      "signature": "exit(address,uint256)",
+      "category": "protocol-hook-helper",
+      "reason": "MakerDAO DaiJoin internal vat-to-ERC20DAI exit; requires paired Vat accounting (standalone PSM adapted at buyGem/sellGem)"
+    },
+    "0x3b4da69f": {
+      "signature": "join(address,uint256)",
+      "category": "protocol-hook-helper",
+      "reason": "MakerDAO DaiJoin ERC20DAI-to-internal-vat join; credits internal Vat ledger rather than ERC20 output"
+    },
+    "0xa9114b0f": {
+      "signature": "updateState(address,uint256,uint32,uint256[])",
+      "category": "protocol-hook-helper",
+      "reason": "Protocol/oracle state checkpoint update helper"
+    },
+    "0x9451fed4": {
+      "signature": "borrowRate((address,address,address,address,uint256),(uint128,uint128,uint128,uint128,uint128,uint128))",
+      "category": "protocol-hook-helper",
+      "reason": "Morpho Blue IRM stateful borrow-rate calculation helper"
+    },
+    "0xc9e4d9b8": {
+      "signature": "onTransfer(address,address,uint256,uint256,uint256)",
+      "category": "protocol-hook-helper",
+      "reason": "Token transfer accounting hook callback"
+    },
+    "0xfd5773a9": {
+      "signature": "notifyFee(uint256)",
+      "category": "protocol-hook-helper",
+      "reason": "Fee distributor notification hook"
+    },
+    "0xd6bdbf78": {
+      "signature": "tokenBalanceOf()",
+      "category": "protocol-hook-helper",
+      "reason": "Balance query helper; no token conversion"
+    },
+    "0xe4c705e9": {
+      "signature": "unknown_e4c705e9()",
+      "category": "payment-collector",
+      "reason": "One-way ERC20 payment collection proxy (0xee396783...); pulls USDC via transferFrom without output token"
+    },
+    "0x64617461": {
+      "signature": "data:",
+      "category": "inscription-calldata",
+      "reason": "UTF-8 'data:' prefix Ethscriptions calldata payload; no contract conversion"
+    },
+    "0x596f7572": {
+      "signature": "Your",
+      "category": "inscription-calldata",
+      "reason": "UTF-8 'Your...' plain-text message calldata; no contract conversion"
+    },
+    "0x48656c6c": {
+      "signature": "Hell",
+      "category": "inscription-calldata",
+      "reason": "UTF-8 'Hello...' plain-text message calldata; no contract conversion"
+    },
+    "0x00000000": {
+      "signature": "0x00000000",
+      "category": "fallback-selector",
+      "reason": "Zero 4-byte selector / custom gas-mined bot & NFT fallback entrypoint"
+    },
+    "0x9908fc8b": {
+      "signature": "swap(address,address,uint256,uint256,address,uint256)",
+      "category": "permissioned-pmm-rfq",
+      "reason": "Whitelisted PMM pool; verified on-chain to revert for unprivileged callers"
+    },
+    "0x865f5093": {
+      "signature": "exactInputSingle((address,address,address,bool,uint128,uint128,address,uint256,uint128,bytes))",
+      "category": "permissioned-pmm-rfq",
+      "reason": "Metric OMM permissioned router; verified on-chain to revert for unprivileged callers"
+    },
+    "0xe24f0884": {
+      "signature": "swap(address,bool,int128,uint128,bytes,bytes)",
+      "category": "permissioned-pmm-rfq",
+      "reason": "Metric OMM permissioned pool swap; reverts outside whitelisted Metric router"
+    },
+    "0xa991dd8b": {
+      "signature": "afterSwap((address,address,bool,int256,uint160,bytes,uint160,int24),(int256,int256,uint24,bool,uint256,uint128,uint128,uint128,int56,uint128,bool))",
+      "category": "permissioned-pmm-rfq",
+      "reason": "Metric OMM permissioned pool afterSwap hook"
+    },
+    "0xd3e6bf58": {
+      "signature": "beforeSwap((address,address,bool,int256,uint160,bytes,uint160,int24))",
+      "category": "permissioned-pmm-rfq",
+      "reason": "Metric OMM permissioned pool beforeSwap hook"
+    },
+    "0xe6a7bba0": {
+      "signature": "afterSwap(address,address,bool,int128,uint128,uint256,uint256,uint128,uint128,uint128,int128,int128,uint256,bytes)",
+      "category": "permissioned-pmm-rfq",
+      "reason": "Metric OMM permissioned pool afterSwap hook"
+    },
+    "0x3b9009e0": {
+      "signature": "beforeSwap(address,address,bool,int128,uint128,uint256,uint128,uint128,uint128,bytes)",
+      "category": "permissioned-pmm-rfq",
+      "reason": "Metric OMM permissioned pool beforeSwap hook"
+    },
+    "0x171755b1": {
+      "signature": "getQuote()",
+      "category": "permissioned-pmm-rfq",
+      "reason": "Metric OMM permissioned oracle/quote helper"
+    },
+    "0xe3079c1b": {
+      "signature": "price(bytes32,address)",
+      "category": "permissioned-pmm-rfq",
+      "reason": "Metric OMM permissioned price feed helper"
+    },
+    "0x4dcebcba": {
+      "signature": "swapSingle((uint256,address,address,uint256,address,address,uint256,uint256,address,uint256,uint256),(bytes,uint256),uint256)",
+      "category": "permissioned-pmm-rfq",
+      "reason": "Bebop Jam/PMM signed off-chain RFQ quote settlement; requires maker EIP-712 signature bound to taker"
+    },
+    "0xf497df75": {
+      "signature": "fillOrderArgs((uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256),bytes32,bytes32,uint256,uint256,bytes)",
+      "category": "permissioned-pmm-rfq",
+      "reason": "1inch Limit Order Protocol signed off-chain RFQ/order fill; requires off-chain maker order & signature"
+    },
+    "0x771d503f": {
+      "signature": "v3Swap(uint256,address,uint256,uint256,bool,bytes)",
+      "category": "private-mev-bot",
+      "reason": "Owner-gated private MEV/trading bot outer swap entrypoint; reverts for unprivileged callers"
+    },
+    "0x42e3dcf3": {
+      "signature": "swapExactTokensForTokensUniswapV3Hum(uint256,address,uint256,bool,address,uint256)",
+      "category": "private-mev-bot",
+      "reason": "Owner-gated Hum trading bot outer V3 wrapper (0x278d858f...); reverts for unprivileged callers"
+    },
+    "0x70521ae9": {
+      "signature": "swapExactTokensForTokensUniswapV4Hum(((address,address,uint24,int24,address),(bool,int256,uint160)),address,uint256,uint256)",
+      "category": "private-mev-bot",
+      "reason": "Owner-gated Hum trading bot outer V4 wrapper (0x278d858f...); reverts for unprivileged callers"
+    },
+    "0x95435ac9": {
+      "signature": "swapTokensForTokensLimitOrderUniswapV2Hum(uint256,uint256,address,bool,uint256,address,uint256)",
+      "category": "private-mev-bot",
+      "reason": "Owner-gated Hum trading bot outer V2 wrapper (0x278d858f...); reverts for unprivileged callers"
+    },
+    "0x0fe20a3f": {
+      "signature": "unknown_0fe20a3f()",
+      "category": "private-mev-bot",
+      "reason": "Owner-gated private MEV arbitrage bot (0x93c30e6e...) outer V4 entrypoint"
+    },
+    "0x3b60fe0e": {
+      "signature": "unknown_3b60fe0e()",
+      "category": "private-mev-bot",
+      "reason": "Owner-gated private MEV/RFQ router (0x0efef17d...) wrapping V3 pool swaps"
+    },
+    "0x1803b5d6": {
+      "signature": "unknown_1803b5d6()",
+      "category": "private-mev-bot",
+      "reason": "Private MEV/RFQ bot callback handler (0x43f3c246...) invoked inside uniswapV3SwapCallback"
+    },
+    "0x95305e90": {
+      "signature": "f_a0038f21a3a(uint256,address,address,uint8,uint24,int24,address,uint256,uint256,uint160,bytes,uint256)",
+      "category": "private-mev-bot",
+      "reason": "Owner-gated private trading bot (0xeff6cb8b...) outer swap wrapper"
+    },
+    "0x3f0bde25": {
+      "signature": "IceCreamSwap()",
+      "category": "private-mev-bot",
+      "reason": "Owner-gated private MEV/aggregator bot entrypoint"
+    },
+    "0x48c95033": {
+      "signature": "0x48c95033",
+      "category": "aggregator-router",
+      "reason": "1inch / OKX router internal self-call pool-dispatch helper (from === to on 0x11111605...)"
+    },
+    "0xcf6b6faa": {
+      "signature": "0xcf6b6faa",
+      "category": "private-mev-bot",
+      "reason": "Permissioned keeper/bot outer entry on 0x6ddab021... wrapping UniV3 swaps and Chainlink oracle checks"
+    },
+    "0xee63c1e5": {
+      "signature": "swapUniV3()",
+      "category": "aggregator-router",
+      "reason": "Aggregator router internal self-call Uniswap V3 leg helper on 0x11111605..."
+    },
+    "0x744c8c09": {
+      "signature": "chargeFee()",
+      "category": "aggregator-router",
+      "reason": "Router internal fee-skimming helper subcall"
+    },
+    "0xcfc32570": {
+      "signature": "execute302((address,(uint32,bytes32,uint64),bytes32,bytes,bytes,uint256))",
+      "category": "bridge",
+      "reason": "Cross-chain relay / signed intent execution envelope (execute302)"
+    },
+    "0x2da03409": {
+      "signature": "flushForwarderTokens(address,address)",
+      "category": "token-helper",
+      "reason": "Exchange deposit forwarder token-sweep helper (0-token-in administrative sweep)"
+    },
+    "0x462ebde2": {
+      "signature": "postInteraction((uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256),bytes,bytes32,address,uint256,uint256,uint256,bytes)",
+      "category": "amm-callback",
+      "reason": "1inch Limit Order Protocol postInteraction order-settlement callback"
+    },
+    "0x029c1cb7": {
+      "signature": "beforeSwap(address,address,bool,int256,uint160,bool,bytes)",
+      "category": "v4-pool-manager-inner",
+      "reason": "AMM / CLMM hook beforeSwap lifecycle callback"
+    },
+    "0x9cb5a963": {
+      "signature": "afterSwap(address,address,bool,int256,uint160,int256,int256,bytes)",
+      "category": "v4-pool-manager-inner",
+      "reason": "AMM / CLMM hook afterSwap lifecycle callback"
+    },
+    "0xb3f1c93d": {
+      "signature": "mint(address,address,uint256,uint256)",
+      "category": "lending-internal",
+      "reason": "Aave V3 IAToken.mint internal onlyPool helper invoked inside adapted Pool.supply (0x617ba037)"
+    },
+    "0xb18d6afd": {
+      "signature": "burn(address,address,uint256,uint256,uint256)",
+      "category": "lending-internal",
+      "reason": "Aave V3 IAToken.burn internal onlyPool helper invoked inside adapted Pool.withdraw (0x69328dec)"
+    },
+    "0x260595cf": {
+      "signature": "0x260595cf",
+      "category": "bridge",
+      "reason": "Across SpokePool relayer wrapper calling fillRelay (0xdeff4b24)"
+    },
+    "0xd984396a": {
+      "signature": "0xd984396a",
+      "category": "aggregator-router",
+      "reason": "Aggregator swap adapter on 0xbc1d9760... routing into underlying Uniswap V3 pools"
+    },
+    "0xfe0106d5": {
+      "signature": "settleToBlock()",
+      "category": "lp-accounting",
+      "reason": "Concentrated-liquidity gauge / pool reward checkpoint helper (0-in-0-out accounting)"
+    },
+    "0xd6b0bdd5": {
+      "signature": "0xd6b0bdd5",
+      "category": "whitelisted-pmm",
+      "reason": "Permissioned PMM / oracle settlement subcall on 0x0109aa912b58508886a2a707204b0f8c8b164ccc"
+    },
+    "0xacee8aab": {
+      "signature": "0xacee8aab",
+      "category": "oracle",
+      "reason": "Permissioned PMM oracle price update on 0x0109aa912b58508886a2a707204b0f8c8b164ccc (0 token transfers)"
+    },
+    "0xab98c5f8": {
+      "signature": "onCall(address,bytes,uint256)",
+      "category": "bridge",
+      "reason": "Cross-chain gateway onCall message delivery callback"
+    },
+    "0x34d33590": {
+      "signature": "crossTo(int24,bool)",
+      "category": "v4-pool-manager-inner",
+      "reason": "Uniswap V4 / Metric OMM hook internal tick-crossing helper during unlock swap"
+    },
+    "0x15d9d2f9": {
+      "signature": "getPoolStatus(address)",
+      "category": "v4-pool-manager-inner",
+      "reason": "Uniswap V4 / Metric OMM hook internal pool-status helper during unlock swap"
+    },
+    "0xb1dc65a4": {
+      "signature": "transmit(bytes32[3],bytes,bytes32[],bytes32[],bytes32)",
+      "category": "oracle",
+      "reason": "Chainlink OCR2 oracle report transmission (non-swap)"
+    },
+    "0xffc3a769": {
+      "signature": "transfer(address[],uint256[])",
+      "category": "token-helper",
+      "reason": "Multi-recipient ERC-20 batch transfer / disperse helper"
+    },
+    "0x31338374": {
+      "signature": "collect(address,int24,int24,uint128,uint128,address)",
+      "category": "lp-accounting",
+      "reason": "Concentrated-liquidity LP fee / principal collection helper"
+    },
+    "0x6f89244c": {
+      "signature": "burn(int24,int24,uint128,address)",
+      "category": "lp-accounting",
+      "reason": "Concentrated-liquidity LP position burn accounting helper"
+    },
+    "0x0c49ccbe": {
+      "signature": "decreaseLiquidity((uint256,uint128,uint256,uint256,uint256))",
+      "category": "lp-accounting",
+      "reason": "Uniswap V3 NonfungiblePositionManager owner-gated LP position withdrawal"
+    },
+    "0xfd9f1e10": {
+      "signature": "cancel((address,address,(uint8,address,uint256,uint256,uint256)[],(uint8,address,uint256,uint256,uint256,address)[],uint8,uint256,uint256,bytes32,uint256,bytes32,uint256)[])",
+      "category": "nft-marketplace",
+      "reason": "Seaport order cancellation (non-swap)"
+    },
+    "0xe7acab24": {
+      "signature": "fulfillAdvancedOrder(((address,address,(uint8,address,uint256,uint256,uint256)[],(uint8,address,uint256,uint256,uint256,address)[],uint8,uint256,uint256,bytes32,uint256,bytes32,uint256),uint120,uint120,bytes,bytes),(uint256,uint8,uint256,uint256,bytes32[])[],bytes32,address)",
+      "category": "nft-marketplace",
+      "reason": "Seaport signed NFT / consideration order fulfillment"
+    },
+    "0x9ddf93bb": {
+      "signature": "swap(address,string,string,uint256,uint256)",
+      "category": "bridge",
+      "reason": "Cross-chain bridge outbound deposit on 0xc1d13492... (1-token-in, 0-token-out on Ethereum)"
+    },
+    "0xdf2b057e": {
+      "signature": "getFeeOnSend((address,uint32,uint64,address,uint64,uint16),(uint64,uint16,uint128),bytes)",
+      "category": "bridge",
+      "reason": "LayerZero V2 SendUln302 / Executor cross-chain messaging fee helper"
+    },
+    "0xc1723a1d": {
+      "signature": "estimateFeeOnSend(uint32,uint256,uint256)",
+      "category": "bridge",
+      "reason": "LayerZero V2 DVN cross-chain fee estimation helper"
+    },
+    "0x4a393149": {
+      "signature": "onTransfer(address,address,uint256)",
+      "category": "token-helper",
+      "reason": "Token controller onTransfer hook callback during ERC-20 transfer"
+    },
+    "0x95d376d7": {
+      "signature": "assignJob((uint32,bytes,bytes32,uint64,address),bytes)",
+      "category": "bridge",
+      "reason": "LayerZero V2 DVN cross-chain verification job assignment helper"
+    },
+    "0x717e8a42": {
+      "signature": "assignJob(uint32,address,uint256,bytes)",
+      "category": "bridge",
+      "reason": "LayerZero V2 Executor cross-chain job assignment helper"
+    },
+    "0xd51c5486": {
+      "signature": "payFee(address,uint32,uint256,bool)",
+      "category": "bridge",
+      "reason": "LayerZero V2 cross-chain message fee payment helper"
+    },
+    "0x566ef762": {
+      "signature": "getFeeOnSend((address,uint32,address,uint256,uint16),(uint64,uint16,uint128,uint128,uint64),bytes)",
+      "category": "bridge",
+      "reason": "LayerZero V2 Executor fee calculation subcall"
+    },
+    "0x00040000": {
+      "signature": "0x00040000",
+      "category": "private-mev-bot",
+      "reason": "Permissioned private MEV bot compact-opcode entry (0x30a88bf8... / 0x62c22fc5...)"
+    },
+    "0xb25b1c31": {
+      "signature": "genericBridge((uint8,(address,address,bytes,uint256,uint256,bool)[],address,uint256,bool,bool,uint256,uint256),(address,address,uint256,(address,uint256,uint8)[],uint256,uint16,string))",
+      "category": "bridge",
+      "reason": "Cross-chain aggregator genericBridge outbound deposit"
+    },
+    "0x2637a450": {
+      "signature": "send((uint32,bytes32,bytes,bytes,bool),address)",
+      "category": "bridge",
+      "reason": "LayerZero V2 EndpointV2 cross-chain message send"
+    },
+    "0x4389e58f": {
+      "signature": "send((uint64,uint32,address,uint32,bytes32,bytes32,bytes),bytes,bool)",
+      "category": "bridge",
+      "reason": "LayerZero V2 SendUln302 internal cross-chain packet send"
+    },
+    "0x2bb1ae7c": {
+      "signature": "send(bytes)",
+      "category": "bridge",
+      "reason": "Cross-chain messaging packet send helper"
+    },
+    "0x99e1d016": {
+      "signature": "execute(((address,uint256,bytes)[],bool))",
+      "category": "account-abstraction",
+      "reason": "Smart-account batch execution envelope"
+    },
+    "0x6f074e32": {
+      "signature": "batchSend(address[],uint256[],address[],uint256[])",
+      "category": "token-helper",
+      "reason": "Multi-token / multi-recipient batch transfer disperse helper"
+    },
+    "0x7b939232": {
+      "signature": "depositV3(address,address,address,address,uint256,uint256,uint256,address,uint32,uint32,uint32,bytes)",
+      "category": "bridge",
+      "reason": "Across SpokePool depositV3 outbound cross-chain bridge deposit (1-token-in, 0-token-out on L1)"
+    },
+    "0x65309024": {
+      "signature": "triggerBackrun(bytes32,uint112,bool,address,bytes32)",
+      "category": "private-mev-bot",
+      "reason": "Permissioned backrun hook / keeper trigger helper"
+    },
+    "0x4912058e": {
+      "signature": "handleEmissions(address[],uint128[])",
+      "category": "lp-accounting",
+      "reason": "Protocol token emission distribution accounting helper"
+    },
+    "0x9b59131e": {
+      "signature": "mintEmissions(address[],uint128[])",
+      "category": "lp-accounting",
+      "reason": "Protocol token emission minting helper"
+    },
+    "0x0e8ae67f": {
+      "signature": "forwardNativeFees((address,uint256)[])",
+      "category": "bridge",
+      "reason": "Cross-chain / router native fee forwarding helper"
+    },
+    "0xcef6d209": {
+      "signature": "redeemDelegations(bytes[],bytes32[],bytes[])",
+      "category": "account-abstraction",
+      "reason": "MetaMask Delegation Toolkit / EIP-7702 delegation execution envelope"
+    },
+    "0x11cffb67": {
+      "signature": "handleReceiveFinalizedMessage(uint32,bytes32,uint32,bytes)",
+      "category": "bridge",
+      "reason": "Circle CCTP / cross-chain finalized message receiver callback"
+    },
+    "0x414c3e33": {
+      "signature": "beforeAllHook(bytes,bytes,bytes32,bytes,bytes32,address,address)",
+      "category": "account-abstraction",
+      "reason": "Smart-account delegation / caveat enforcer beforeAllHook callback"
+    },
+    "0xa145832a": {
+      "signature": "beforeHook(bytes,bytes,bytes32,bytes,bytes32,address,address)",
+      "category": "account-abstraction",
+      "reason": "Smart-account delegation / caveat enforcer beforeHook callback"
+    },
+    "0xd3eddcc5": {
+      "signature": "afterHook(bytes,bytes,bytes32,bytes,bytes32,address,address)",
+      "category": "account-abstraction",
+      "reason": "Smart-account delegation / caveat enforcer afterHook callback"
+    },
+    "0xed463367": {
+      "signature": "afterAllHook(bytes,bytes,bytes32,bytes,bytes32,address,address)",
+      "category": "account-abstraction",
+      "reason": "Smart-account delegation / caveat enforcer afterAllHook callback"
+    },
+    "0xbb66eb41": {
+      "signature": "0xbb66eb41",
+      "category": "account-abstraction",
+      "reason": "ERC-4337 EntryPoint v0.8 internal account/paymaster helper subcall"
+    },
+    "0x708909ad": {
+      "signature": "0x708909ad",
+      "category": "aggregator-router",
+      "reason": "Outer swap router wrapper on 0x09fc9b75... delegating to Uniswap SwapRouter02 (0x04e45aaf)"
+    },
+    "0x16b3b4c2": {
+      "signature": "swapEth(string,string,uint256)",
+      "category": "bridge",
+      "reason": "Cross-chain native ETH bridge outbound deposit (1-token-in, 0-token-out on Ethereum)"
+    },
+    "0xc3c16ee4": {
+      "signature": "execute((((address,uint256,bytes)[],bool),uint256,bytes32,address,uint256),bytes)",
+      "category": "account-abstraction",
+      "reason": "Signed smart-account batch execution envelope"
+    },
+    "0x7d4945b7": {
+      "signature": "checkAndUpdateRateLimit(uint8,address,bytes32,uint256)",
+      "category": "bridge",
+      "reason": "Cross-chain token bridge rate-limiter check helper"
+    },
+    "0x9ff054df": {
+      "signature": "claimRank(uint256)",
+      "category": "mint-farming",
+      "reason": "XEN Crypto Sybil rank-claiming call (0-in-0-out state registration)"
+    },
+    "0x000000c3": {
+      "signature": "batchRelay_VegK4h(bytes)",
+      "category": "private-mev-bot",
+      "reason": "Permissioned relayer / MEV bot batch execution entry"
+    },
+    "0xe8c7e728": {
+      "signature": "checkIsValidHours()",
+      "category": "token-helper",
+      "reason": "RWA / tokenized-security market-hours compliance gate helper"
+    },
+    "0x7c6c84af": {
+      "signature": "swap(address,address,address,uint256,uint256,address)",
+      "category": "aggregator-router",
+      "reason": "Aggregator internal pool-adapter subcall inside outer router"
+    },
+    "0xf5298aca": {
+      "signature": "burn(address,uint256,uint256)",
+      "category": "token-helper",
+      "reason": "ERC-1155 multi-token burn helper"
+    },
+    "0x5f3bd1c8": {
+      "signature": "snwap(address,uint256,address,address,uint256,address,bytes)",
+      "category": "aggregator-router",
+      "reason": "SushiSwap RedSnwapper outer aggregator router"
+    },
+    "0xadf38ba1": {
+      "signature": "takerInteraction((uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256),bytes,bytes32,address,uint256,uint256,uint256,bytes)",
+      "category": "amm-callback",
+      "reason": "1inch Limit Order Protocol takerInteraction settlement callback"
+    },
+    "0xd54de06f": {
+      "signature": "mint(uint32,bytes32,address,uint256)",
+      "category": "bridge",
+      "reason": "Circle CCTP TokenMinter cross-chain message-gated mint helper"
+    },
+    "0x3a0e3160": {
+      "signature": "beforeAuthorizedTransfer(address,uint256)",
+      "category": "token-helper",
+      "reason": "Compliance-gated token beforeAuthorizedTransfer transfer hook"
+    },
+    "0xb89c4b0d": {
+      "signature": "afterAuthorizedTransfer(address,uint256)",
+      "category": "token-helper",
+      "reason": "Compliance-gated token afterAuthorizedTransfer transfer hook"
+    },
+    "0x1a1da075": {
+      "signature": "batchTransferETH((address,uint256)[],uint256)",
+      "category": "token-helper",
+      "reason": "Multi-recipient native ETH disperse helper"
+    },
+    "0x860a32ec": {
+      "signature": "limited()",
+      "category": "token-helper",
+      "reason": "ERC-20 launch-limit check helper"
+    },
+    "0x7ff36ab5": {
+      "signature": "swapExactETHForTokens(uint256,address[],address,uint256)",
+      "category": "aggregator-router",
+      "reason": "Uniswap V2 Router02 outer multi-hop router wrapping adapted 0x022c0d9f pair swaps"
+    },
+    "0xe3ee160e": {
+      "signature": "transferWithAuthorization(address,address,uint256,uint256,uint256,bytes32,uint8,bytes32,bytes32)",
+      "category": "token-helper",
+      "reason": "EIP-3009 signed ERC-20 transferWithAuthorization helper"
+    },
+    "0xe3ead59e": {
+      "signature": "swapExactAmountIn(address,(address,address,uint256,uint256,uint256,bytes32,address),uint256,bytes,bytes)",
+      "category": "aggregator-router",
+      "reason": "ParaSwap Augustus v6.2 outer aggregator router (0x6a000f20...)"
+    },
+    "0x70000000": {
+      "signature": "arbV3b_0ye3FH(address,bool,int256,uint160,address,uint256,uint256,uint256,uint256,address)",
+      "category": "private-mev-bot",
+      "reason": "Permissioned private MEV arbitrage bot custom entry"
+    },
+    "0xc7c7f5b3": {
+      "signature": "send((uint32,bytes32,uint256,uint256,bytes,bytes,bytes),(uint256,uint256),address)",
+      "category": "bridge",
+      "reason": "LayerZero V2 OFT cross-chain token bridge outbound send (1-token-in, 0-token-out on source chain)"
+    }
+  }
+}

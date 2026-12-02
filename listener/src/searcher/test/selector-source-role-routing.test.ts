@@ -37,7 +37,7 @@ test('identity placement does not change execution indexes, keys, trial bytes or
  assert.equal(isEnabledSqlExecutionLeg({definition:{...withoutExecutionState,programs:[identity]},activation:{enabled:true}} as any),false);
 });
 test('all five generated families separate read-only identity options and single executable template',()=>{
- for(const [selector,count,identityCount] of [['95991276',1,1],['8d7ef9bb',1,1],['022c0d9f',1,2],['128acb08',2,2],['48c89491',1,2]] as const){
+ for(const [selector,count,identityCount] of [['95991276',1,1],['8d7ef9bb',1,1],['022c0d9f',10,2],['128acb08',2,2],['48c89491',1,2]] as const){
   const definition=normalizeSelectorNativeExecutionDefinition(load(selector));
   assert.equal(selectorExecutionPrograms(definition).length,count);
   assert.equal(definition.programs.filter(p=>p.type==='independentIdentity').length,identityCount);

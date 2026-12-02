@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -8,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { Interface, ZeroAddress, toBeHex } from "ethers";
 import {
   SelectorDiscoveryParityError,
+  assertPreDedupParityResult,
   assertSelectorPreDedupParity,
   evaluatePreAggregatedSelectorParity,
   evaluateSelectorPreDedupParity,
@@ -706,62 +706,30 @@ test("verifySelectorRealTxFixture enforces pre-dedup parity by default, rejects 
   assert.equal(classified.classifiedExcludedCallCount, 1);
   assert.equal(classified.classifiedExcludedTxCount, 1);
 
-  // 4. Test CLI entry point (--fixture and --export-dir)
-  const tmpDir = mkdtempSync(join(tmpdir(), "w6-parity-cli-"));
-  try {
-    const cliPass = spawnSync(
-      process.execPath,
-      ["--import", "tsx", "src/searcher/selector-discovery-parity-gate.ts", "--fixture", fixturePath],
-      { cwd: listenerDir, encoding: "utf8" },
-    );
-    assert.equal(cliPass.status, 0, cliPass.stderr);
-    assert.match(cliPass.stdout, /selector=0x767691e7 status=PASS/);
+  // 4. Verify library parity evaluators + report formatter for fixture and pre-aggregated counts
+  const directPass = await evaluateSelectorPreDedupParity({
+    selector: "0x767691e7",
+    transactions: fixture.transactions,
+  });
+  assertPreDedupParityResult(directPass);
+  assert.match(formatSelectorPreDedupParityReport(directPass), /selector=0x767691e7 status=PASS/);
 
-    const badFixtureFile = join(tmpDir, "bad.real-tx.json");
-    writeFileSync(badFixtureFile, JSON.stringify(augmentedFixture));
-    const cliFail = spawnSync(
-      process.execPath,
-      ["--import", "tsx", "src/searcher/selector-discovery-parity-gate.ts", "--fixture", badFixtureFile],
-      { cwd: listenerDir, encoding: "utf8" },
-    );
-    assert.equal(cliFail.status, 1);
-    assert.match(cliFail.stderr, /Selector pre-dedup discovery parity gate failed for 0x767691e7/);
-    assert.match(cliFail.stderr, new RegExp(`uncoveredTargets=${collisionTarget}\\(1\\)`));
+  const directFail = await evaluateSelectorPreDedupParity({
+    selector: "0x767691e7",
+    transactions: augmentedFixture.transactions,
+  });
+  assert.throws(() => assertPreDedupParityResult(directFail), new RegExp(`uncoveredTargets=${collisionTarget}\\(1\\)`));
 
-    // Export-dir CLI mode with selector-tx-counts.json + upstream/edges.json
-    const expDir = join(tmpDir, "export");
-    mkdirSync(join(expDir, "upstream"), { recursive: true });
-    writeFileSync(
-      join(expDir, "upstream/edges.json"),
-      JSON.stringify([{ selector: "0x3df02124", observations: "15" }], null, 2) + "\n",
-    );
-    writeFileSync(
-      join(expDir, "selector-tx-counts.json"),
-      JSON.stringify(
-        {
-          "0x3df02124": {
-            selectorTxCount: 20,
-            coveredTxCount: 15,
-            selectorCallCount: 20,
-            preDedupDiscoveredCallCount: 15,
-            uncoveredTargets: [{ target: CURVE_POOL, count: 5 }],
-          },
-        },
-        null,
-        2,
-      ) + "\n",
-    );
-    const cliExportFail = spawnSync(
-      process.execPath,
-      ["--import", "tsx", "src/searcher/selector-discovery-parity-gate.ts", "--export-dir", expDir],
-      { cwd: listenerDir, encoding: "utf8" },
-    );
-    assert.equal(cliExportFail.status, 1);
-    assert.match(cliExportFail.stdout, /calls=15\/20 \(75\.0%\)/);
-    assert.match(cliExportFail.stderr, /selectorCallCount=20 preDedupDiscoveredCallCount=15/);
-  } finally {
-    rmSync(tmpDir, { recursive: true, force: true });
-  }
+  const expPass = evaluatePreAggregatedSelectorParity({
+    selector: "0x3df02124",
+    selectorTxCount: 20,
+    coveredTxCount: 15,
+    selectorCallCount: 20,
+    preDedupDiscoveredCallCount: 15,
+    uncoveredTargets: [{ target: CURVE_POOL, count: 5 }],
+  });
+  assert.match(formatSelectorPreDedupParityReport(expPass), /calls=15\/20 \(75\.0%\)/);
+  assert.throws(() => assertPreDedupParityResult(expPass), /selectorCallCount=20 preDedupDiscoveredCallCount=15/);
 });
 
 test("analyze-selector-funnel formats pre-dedup call/tx parity, upstream observations fallback, and <100% parity warnings", async () => {

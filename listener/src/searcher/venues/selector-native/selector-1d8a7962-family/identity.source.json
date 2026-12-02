@@ -1,0 +1,26 @@
+{
+  "format": "identity-options/v1",
+  "selector": "0x1d8a7962",
+  "signature": "function swap((address, address, bytes32), bool, int128, uint96, uint256, int256)",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_1D8A7962_ENABLED"
+  },
+  "allowNativeToken": true,
+  "options": [
+    {
+      "id": "token0-in-token1-out",
+      "poolId": "$scope.poolId",
+      "poolKey": "function poolKeys(bytes32) view returns (address token0, address token1, bytes32 config)",
+      "tokenIn": "token0",
+      "tokenOut": "token1"
+    },
+    {
+      "id": "token1-in-token0-out",
+      "poolId": "$scope.poolId",
+      "poolKey": "function poolKeys(bytes32) view returns (address token0, address token1, bytes32 config)",
+      "tokenIn": "token1",
+      "tokenOut": "token0"
+    }
+  ]
+}

@@ -6,7 +6,8 @@
   },
   "protectedAddresses": [
     "$target",
-    "$route.tokenIn"
+    "$route.tokenIn",
+    "$route.tokenOut"
   ],
   "callerOnlyError": "goldx mints to executor",
   "steps": [

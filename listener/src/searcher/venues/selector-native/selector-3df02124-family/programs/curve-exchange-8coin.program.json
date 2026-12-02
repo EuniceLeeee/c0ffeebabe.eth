@@ -762,22 +762,22 @@
         "operations": [
           {
             "name": "uIn5",
-            "op": "div",
+            "op": "eq",
             "left": {
               "input": "indexIn"
             },
             "right": {
-              "constant": "5"
+              "constant": "7"
             }
           },
           {
             "name": "uOut5",
-            "op": "div",
+            "op": "eq",
             "left": {
               "input": "indexOut"
             },
             "right": {
-              "constant": "5"
+              "constant": "7"
             }
           },
           {

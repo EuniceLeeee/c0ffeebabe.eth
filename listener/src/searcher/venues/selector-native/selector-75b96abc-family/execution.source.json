@@ -4,7 +4,7 @@
   "signature": "function add_liquidity(uint256[3], uint256, address)",
   "domain": "protocol",
   "activation": {
-    "enabled": true,
+    "enabled": false,
     "envKey": "SEARCHER_FAMILY_SELECTOR_75B96ABC_ENABLED"
   },
   "state": {

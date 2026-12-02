@@ -118,13 +118,33 @@ export async function exportCachedFunding({api,projectId,manifest,record=()=>{}}
   record('funding-job.json',job);record('funding.json',result);return result;
 }
 async function main(){
-  const {values:v}=parseArgs({options:{'trace-manifest':{type:'string'},out:{type:'string'},'expect-head':{type:'string'}}});
+  const {values:v}=parseArgs({options:{'trace-manifest':{type:'string'},out:{type:'string'},'expect-head':{type:'string'},'parquet-store':{type:'string'}}});
   assert(v['trace-manifest']&&v.out&&/^0x[0-9a-f]{64}$/.test(v['expect-head']??''),'requires --trace-manifest FILE --expect-head HASH --out PARENT');
-  const manifest=load(resolve(v['trace-manifest']));assert.equal(manifest.window.headHash,v['expect-head']);
+  const manifest=load(resolve(v['trace-manifest']));const w=manifest.window??manifest;assert.equal(w.headHash,v['expect-head']);
+  const {DEFAULT_PARQUET_STORE_URI,verifyParquetStoreCoverage,runParquetFundingSources,withColabA100AutoSession}=await import('../listener/src/searcher/parquet-trace-engine.ts');
+  const storeUri=v['parquet-store']??DEFAULT_PARQUET_STORE_URI;
   mkdirSync(v.out,{recursive:true});const dir=mkdtempSync(join(resolve(v.out),'live-funding-'));
   const write=(f,o)=>writeFileSync(join(dir,f),JSON.stringify(o,null,2)+'\n',{flag:'wx',mode:0o600});console.error('Funding artifacts: '+dir);
-  const result=await exportCachedFunding({api:googleApi(),projectId:process.env.SELECTOR_BQ_PROJECT??'eth-token-480803',manifest,record:write});
-  console.log(JSON.stringify({out:join(dir,'funding.json'),sha256:sha(readFileSync(join(dir,'funding.json'))),rows:result.rows.length,
-    job:result.provenance.funding}));
+  const scoped=await withColabA100AutoSession(async()=>{
+    const pinned=await verifyParquetStoreCoverage({storeUri,targetWindow:w});
+    const sql=await renderSqlFundingSources(storeUri,join(root,'listener'),{
+      traceRead:`SELECT tx_hash, block_hash, block_number, transaction_index, receipt_status, from_address, to_address, input, value, trace_rows_present, traces, logs FROM eth_mainnet_raw WHERE block_number BETWEEN ${w.fromBlock} AND ${w.toBlock}`,
+    });
+    const sqlSha256=sha(sql);
+    const fundRes=await runParquetFundingSources({storeUri,fundingSql:sql,winFrom:w.fromBlock,winTo:w.toBlock});
+    return {pinned,sql,sqlSha256,fundRes};
+  });
+  const {pinned,sql,sqlSha256,fundRes}=scoped.result;
+  const colabSession=scoped.colabSession??fundRes.colabSession;
+  const split=splitSqlFundingRows(fundRes.rows,w);
+  const jobId=`parquet_live_funding_${w.fromBlock}_${w.toBlock}_${sqlSha256.slice(0,16)}`;
+  const job={jobId,sqlSha256,storeUri,bytesBilled:'0',elapsedMs:fundRes.elapsedMs,shardCount:fundRes.shardCount,...(colabSession?{colabSession}:{})};
+  write('funding.sql',{sql});
+  write('funding-job.json',job);
+  const result={format:'sql-live-funding/v1',chainId:1,window:w,sourceSnapshotAt:manifest.sourceSnapshotAt??pinned.snapshotAt,
+    sourceCoverage:pinned.coverage,...split,
+    provenance:{trace:{storeUri,snapshotAt:pinned.snapshotAt,coverageJobId:pinned.jobId,coverage:pinned.coverage},funding:job}};
+  write('funding.json',result);
+  console.log(JSON.stringify({out:join(dir,'funding.json'),sha256:sha(readFileSync(join(dir,'funding.json'))),rows:result.rows.length,job}));
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(resolve(process.argv[1])).href)main().catch(e=>{console.error(String(e.message).slice(0,700));process.exitCode=1;});

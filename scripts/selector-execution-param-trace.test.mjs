@@ -18,7 +18,8 @@ const inner='0xf3cd914c' + [
   '0000000000000000000000000000000000000000000000000000000000000120','0000000000000000000000000000000000000000000000000000000000000000'].join('');
 const frames=[frame('',actor,'0x09c5eabe'),frame('0',manager,'0x48c89491'),frame('0,0',actor,'0x91dd7346'),frame('0,0,4',manager,inner)];
 const definition=JSON.parse(readFileSync(new URL('../listener/src/searcher/venues/selector-native/selector-48c89491-family/selector-48c89491.json',import.meta.url)));
-const call=definition.programs[0].execution.steps[0].frame.callback.steps.find(s=>s.call?.signature?.includes('currency0')).call;
+const execProgram=definition.programs.find(p=>p.type==='execution')??definition.programs[0];
+const call=execProgram.execution.steps[0].frame.callback.steps.find(s=>s.call?.signature?.includes('currency0')).call;
 const sig=call.signature,types=['address','address','uint24','int24','address'];
 const src={kind:'pool-id-tuple',signature:sig,path:[0],types,member:2};
 function run(requirements,fs=frames,e=edge){return resolveSqlExecutionTraceParams({edge:e,index:buildSqlExecutionFrameIndex(fs),recipe:{requirements}});}

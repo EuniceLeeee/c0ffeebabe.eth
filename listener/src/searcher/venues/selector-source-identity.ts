@@ -12,15 +12,24 @@ import {assertSource} from './selector-execution-evidence.js';
 import type {AdapterRequest,AdapterRequestResult,CanonicalSource} from './adapter-request-program.js';
 import type {SqlLiveEdgeCoordinates} from './selector-native-sql-live-binding.js';
 import {getEthersCallRpcError} from '../rpc-throttle-guard.js';
+import {
+  assertSelectorSourceIdentity,
+  definitionHashOf,
+  edgeHash,
+  isDirectSelectorSourceIdentity,
+  recordIssuedSelectorSourceIdentity,
+  reissueSelectorSourceIdentityAtSource,
+  type SelectorSourceIdentity,
+} from './selector-source-identity-seal.js';
+
+export {
+  assertSelectorSourceIdentity,
+  isDirectSelectorSourceIdentity,
+  reissueSelectorSourceIdentityAtSource,
+  type SelectorSourceIdentity,
+};
 
 type Data=Record<string,any>;
-export interface SelectorSourceIdentity {
- readonly identityKey:string;
- readonly direction?:string;
- readonly source:CanonicalSource;
- readonly binding:Readonly<Data>;
- readonly descriptor:Readonly<Data>;
-}
 export interface VerifiedV4PoolKeyTuple {
  readonly currency0:string;
  readonly currency1:string;
@@ -28,9 +37,6 @@ export interface VerifiedV4PoolKeyTuple {
  readonly tickSpacing:number|string;
  readonly hooks:string;
 }
-const issued=new WeakMap<object,{definitionHash:string;edgeHash:string}>();
-const directIssued=new WeakSet<SelectorSourceIdentity>();
-const definitionHashCache=new WeakMap<SelectorNativeExecutionDefinition,string>();
 const definitionJsonShaCache=new WeakMap<SelectorNativeExecutionDefinition,string>();
 type DirectRecipeKeySet={readonly allowedKeys:ReadonlySet<string>;readonly tupleKeys:ReadonlySet<string>};
 const tuplePlanCache=new WeakMap<SelectorNativeExecutionDefinition,readonly DirectRecipeKeySet[]>();
@@ -68,13 +74,6 @@ function normalizeDirectTupleParamEvidence(definition:SelectorNativeExecutionDef
   :rawEv.recipes;
  return {...rawEv,definitionSha256:liveSha,recipes};
 }
-function definitionHashOf(definition:SelectorNativeExecutionDefinition):string{
- const hit=definitionHashCache.get(definition);
- if(hit!==undefined)return hit;
- const digest=hashCanonical(definition as any);
- if(Object.isFrozen(definition))definitionHashCache.set(definition,digest);
- return digest;
-}
 function definitionJsonShaOf(definition:SelectorNativeExecutionDefinition):string{
  const hit=definitionJsonShaCache.get(definition);
  if(hit!==undefined)return hit;
@@ -82,18 +81,12 @@ function definitionJsonShaOf(definition:SelectorNativeExecutionDefinition):strin
  if(Object.isFrozen(definition))definitionJsonShaCache.set(definition,digest);
  return digest;
 }
-export function isDirectSelectorSourceIdentity(match:SelectorSourceIdentity):boolean{
- return directIssued.has(match);
-}
 function freeze<T>(x:T):T {if(x&&typeof x==='object'){Object.values(x).forEach(freeze);Object.freeze(x);}return x;}
 function normalizedHookData(hookData:string|null|undefined):string|null{
  if(hookData==null)return null;
  if(typeof hookData!=='string'||hookData.length>8194||!/^0x(?:[0-9a-f]{2})*$/i.test(hookData))throw Error('invalid SQL edge hookData');
  return hookData.toLowerCase();
 }
-function edgeHash(edge:SqlLiveEdgeCoordinates):string{return hashCanonical([edge.chainId,edge.selector,
- getAddress(edge.poolAddress),edge.poolId??null,edge.poolNamespace??null,getAddress(edge.tokenIn),getAddress(edge.tokenOut),
- edge.tokenInId??null,edge.tokenOutId??null,normalizedHookData(edge.hookData)]);}
 const record=(x:unknown):x is Data=>!!x&&typeof x==='object'&&!Array.isArray(x);
 export class SelectorIdentityReadUnavailable extends Error {}
 
@@ -251,40 +244,13 @@ export async function readSelectorSourceIdentity(input:{
    if(program.checks)values.run(program.checks,checksEnv);
    const direction=typeof descriptor.direction==='string'?descriptor.direction:typeof binding.direction==='string'?binding.direction:undefined;
    const match=freeze({identityKey:key,...(direction===undefined?{}:{direction}),source:{...source},binding,descriptor});
-   issued.set(match,{definitionHash:dh,edgeHash:eh});matches.push(match);
+   recordIssuedSelectorSourceIdentity(match,dh,eh,false);matches.push(match);
   }catch(error){issues.push(key+': '+String(error));}
  }
  if(matches.length>1){
   return freeze({matches:[],issues:[...issues,'direction ambiguous']});
  }
  return freeze({matches,issues});
-}
-
-export function reissueSelectorSourceIdentityAtSource(
- identity:SelectorSourceIdentity,
- source:CanonicalSource,
-):SelectorSourceIdentity{
- const proof=issued.get(identity);
- if(!proof)throw Error('cannot reissue unissued selector source identity');
- const next:SelectorSourceIdentity=freeze({
-  ...identity,
-  source:{number:source.number,hash:source.hash,generation:source.generation},
- });
- issued.set(next,proof);
- if(directIssued.has(identity))directIssued.add(next);
- return next;
-}
-
-export function assertSelectorSourceIdentity(match:SelectorSourceIdentity,input:{
- readonly definition:SelectorNativeExecutionDefinition;readonly edge:SqlLiveEdgeCoordinates;readonly source:CanonicalSource;readonly programKey?:string;
-}):void{
- const proof=issued.get(match);
- const execEntries=selectExecutionPrograms(input.definition);
- const matchedExec=input.programKey===undefined?execEntries:execEntries.filter(e=>e.programKey===input.programKey);
- if(!proof||proof.definitionHash!==definitionHashOf(input.definition)||proof.edgeHash!==edgeHash(input.edge)||
-  matchedExec.length===0||(match.identityKey.startsWith('direct:parameters:')&&input.programKey!==undefined&&match.identityKey!==`direct:${input.programKey}`))
-  throw Error('source identity is unissued, foreign or does not match declared execution program');
- assertSource(match.source,input.source);
 }
 
 function collectBindingRefs(node:unknown,out:string[][]=[]):string[][]{
@@ -442,7 +408,8 @@ export function issueDirectSelectorSourceIdentity(input:{
  }
 
  const allowNative=allowNativeByDef&&(edgeIn===ZeroAddress||edgeOut===ZeroAddress||
-  (record(binding.poolKey)&&(binding.poolKey.currency0===ZeroAddress||binding.poolKey.currency1===ZeroAddress)));
+  (record(binding.poolKey)&&(binding.poolKey.currency0===ZeroAddress||binding.poolKey.currency1===ZeroAddress||
+   binding.poolKey.token0===ZeroAddress||binding.poolKey.token1===ZeroAddress)));
  const descriptor:Data={
   tokenIn:edgeIn,
   tokenOut:edgeOut,
@@ -462,7 +429,6 @@ export function issueDirectSelectorSourceIdentity(input:{
   binding: { ...binding },
   descriptor,
  });
- issued.set(match,{definitionHash:dh,edgeHash:eh});
- directIssued.add(match);
+ recordIssuedSelectorSourceIdentity(match,dh,eh,true);
  return freeze({matches:[match],issues:[]});
 }

@@ -56,11 +56,11 @@ async function selectedVariants(root:ReturnType<typeof rootFor>['runtimeRoot'],g
 test('source-only startup issues two directions of one V2 pool without conflicting instances, shares reads and refreshes both',async()=>{
  const edges=[edge('0x022c0d9f',pool,token0,token1),edge('0x022c0d9f',pool,token1,token0)],io=fixture();
  const ready=await prepareSqlSourceStartupInputs({edges,source,executor,transactionOrigin:origin,concurrency:2,...io});
- assert.deepEqual(ready.unavailable,[]);assert.equal(ready.materialized.length,2);assert.equal(ready.trials.ids.size,0);
- assert.notEqual(ready.materialized[0]!.instance.instanceKey,ready.materialized[1]!.instance.instanceKey);
+ assert.deepEqual(ready.unavailable,[]);assert.equal(ready.materialized.length,20);assert.equal(ready.trials.ids.size,0);
+ assert.equal(new Set(ready.materialized.map(m=>m.instance.instanceKey)).size,20);
  assert([...io.reads.values()].every(n=>n===1),'same pinned getter is cached across directions');
  const {runtimeRoot:root,graph}=rootFor(edges,ready);assert.equal(graph.length,2);
- const variants=await selectedVariants(root,graph);assert(variants.every(v=>v.length===1));
+ const variants=await selectedVariants(root,graph);assert(variants.every(v=>v.length===10));
  graph.forEach((g,i)=>assert.deepEqual(new Set(ready.markets.get(g.canonicalEdgeId!)!.variants.keys()),new Set(variants[i])));
  assert.deepEqual(new Set(root.sqlPoolTouches({kind:'call',target:pool,data:'0x022c0d9f'}).legIds),new Set(edges.map(e=>e.candidateInstanceKey)));
  assert.deepEqual(root.sqlPoolTouches({kind:'call',target:token0,data:'0x'}).legIds,[]);
@@ -83,7 +83,7 @@ test('actual startup rejects a pool whose identity tokens are identical or rever
   assert.equal(ready.materialized.length,0);assert.equal(ready.markets.size,0);assert.equal(ready.unavailable.length,2);
   assert(ready.unavailable.every(x=>/identity tokens must be distinct|identity token direction differs/.test(x.reason)));
  }
- const lazy=await prepareSqlSourceStartupInputs({edges:[edge('0x48c89491',manager,ZeroAddress,'0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2',ids[0]!),...edges],source,executor,transactionOrigin:origin,concurrency:2});
+ const lazy=await prepareSqlSourceStartupInputs({edges:[edge('0x48c89491',manager,ZeroAddress,ZeroAddress,ids[0]!),...edges],source,executor,transactionOrigin:origin,concurrency:2});
  assert.equal(lazy.materialized.length,0);
  assert.equal(lazy.markets.size,2);
  assert.equal(lazy.unavailable.length,1);

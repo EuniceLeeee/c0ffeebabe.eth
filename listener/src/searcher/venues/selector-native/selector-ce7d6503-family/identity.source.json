@@ -1,0 +1,162 @@
+{
+  "format": "identity-options/v1",
+  "selector": "0xce7d6503",
+  "signature": "function exchange(uint256, uint256, uint256, uint256, bool, address)",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_CE7D6503_ENABLED"
+  },
+  "allowNativeToken": true,
+  "options": [
+    {
+      "id": "coin0-to-coin1",
+      "tokenIn": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          0
+        ]
+      },
+      "tokenOut": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          1
+        ]
+      }
+    },
+    {
+      "id": "coin1-to-coin0",
+      "tokenIn": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          1
+        ]
+      },
+      "tokenOut": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          0
+        ]
+      }
+    },
+    {
+      "id": "coin0-to-coin2",
+      "tokenIn": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          0
+        ]
+      },
+      "tokenOut": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          2
+        ]
+      }
+    },
+    {
+      "id": "coin2-to-coin0",
+      "tokenIn": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          2
+        ]
+      },
+      "tokenOut": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          0
+        ]
+      }
+    },
+    {
+      "id": "coin1-to-coin2",
+      "tokenIn": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          1
+        ]
+      },
+      "tokenOut": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          2
+        ]
+      }
+    },
+    {
+      "id": "coin2-to-coin1",
+      "tokenIn": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          2
+        ]
+      },
+      "tokenOut": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          1
+        ]
+      }
+    },
+    {
+      "id": "native-to-coin0",
+      "tokenIn": "$native",
+      "tokenOut": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          0
+        ]
+      }
+    },
+    {
+      "id": "coin0-to-native",
+      "tokenIn": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          0
+        ]
+      },
+      "tokenOut": "$native"
+    },
+    {
+      "id": "native-to-coin1",
+      "tokenIn": "$native",
+      "tokenOut": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          1
+        ]
+      }
+    },
+    {
+      "id": "coin1-to-native",
+      "tokenIn": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          1
+        ]
+      },
+      "tokenOut": "$native"
+    },
+    {
+      "id": "native-to-coin2",
+      "tokenIn": "$native",
+      "tokenOut": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          2
+        ]
+      }
+    },
+    {
+      "id": "coin2-to-native",
+      "tokenIn": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          2
+        ]
+      },
+      "tokenOut": "$native"
+    }
+  ]
+}

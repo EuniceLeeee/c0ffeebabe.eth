@@ -112,7 +112,7 @@ function makeUniformEvidence(def: ReturnType<typeof normalizeSelectorNativeExecu
   };
 }
 
-test("all 6 W2 Curve families compile cleanly, match selector-<hex>.json, and omit requireBool across all 25 programs", async () => {
+test("all 6 W2 Curve families compile cleanly, match selector-<hex>.json, and omit requireBool across all 29 programs", async () => {
   const scriptsUrl = new URL("../../../../scripts/", import.meta.url);
   let totalExecPrograms = 0;
 
@@ -182,7 +182,7 @@ test("all 6 W2 Curve families compile cleanly, match selector-<hex>.json, and om
     }
   }
 
-  assert.equal(totalExecPrograms, 25, "expected 25 total Curve execution programs across the 6 families");
+  assert.equal(totalExecPrograms, 31, "expected 31 total Curve execution programs across the 6 families");
 });
 
 test("void-return USDT.approve() succeeds across all 6 Curve families while silent non-approval still fails verifyAllowance", async () => {

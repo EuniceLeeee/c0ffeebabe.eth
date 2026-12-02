@@ -18,14 +18,16 @@
       }
     },
     {
-      "id": "basePool",
+      "id": "metaCoin1",
       "static": true,
       "call": {
         "target": "$target",
-        "signature": "function base_pool() view returns (address)",
-        "args": [],
+        "signature": "function coins(uint256) view returns (address)",
+        "args": [
+          1
+        ],
         "save": {
-          "basePool": 0
+          "metaCoin1": 0
         }
       }
     },
@@ -35,12 +37,12 @@
         "model": "fraxbpMetaIndices",
         "inputs": {
           "basePool": {
-            "runtime": "basePool"
+            "runtime": "metaCoin1"
           },
           "expectedBasePool": {
             "op": "uint",
             "args": [
-              "0xdcef968d416a41cdac0ed8702fac8128a64241a2"
+              "0x3175df0976dfa876431c2e9ee6bc45b65d3473cc"
             ]
           },
           "metaCoin0": {

@@ -29,6 +29,16 @@ import {
   STARTUP_BATCH_MAX_ITEMS_PER_CALL,
   type CompiledStartupBatchItem,
 } from "./startup-prefix-batch-probe.js";
+import {
+  buildSolverBatchItem,
+  buildSolverBatchOwnerCode,
+  decodeSolverBatchReturnData,
+  encodeSolverBatchCalldata,
+  SOLVER_BATCH_ITEM_GAS_CAP,
+  SOLVER_BATCH_MAX_CALLS_PER_SIM,
+  SOLVER_BATCH_MAX_ITEMS_PER_CALL,
+  type CompiledSolverBatchItem,
+} from "./solver-batch-probe.js";
 
 const ERC20 = new Interface(["function balanceOf(address) view returns (uint256)"]);
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
@@ -113,7 +123,11 @@ export type EthSimulateV1SimulationResult = SimulationResult & {
 // An EV consumer may read the pinned fee evidence; only the issuing simulator
 // instance may reuse the complete result instead of executing a finalist.
 const amountEvidence = new WeakMap<SimulationResult, {
-  issuer: EthSimulateV1Simulator; input: EthSimulateV1ExecutionInput; amount: bigint; result: EthSimulateV1SimulationResult;
+  issuer: EthSimulateV1Simulator;
+  input: EthSimulateV1ExecutionInput;
+  amount: bigint;
+  result: EthSimulateV1SimulationResult;
+  batchOnly?: boolean;
 }>();
 
 /** Historical/pinned pricing evidence, NOT a fresh canonical head check. The
@@ -337,6 +351,19 @@ export class EthSimulateV1Simulator {
   private recordedReverts = 0;
   private readonly executorRuntimeCode: BotVmRuntimeCode | undefined;
   private readonly chainExecutorRuntimeCode: BotVmRuntimeCode | undefined;
+  private readonly solverBatchProbeEnabled: boolean;
+  private readonly solverCoalescedGroups = new Map<string, {
+    readonly items: Array<{
+      readonly plan: ResolvedPlan;
+      readonly context: Context;
+      readonly scriptHex: string;
+      readonly amount: bigint;
+      settled: boolean;
+      readonly resolve: (value: EthSimulateV1SimulationResult) => void;
+      readonly reject: (reason: unknown) => void;
+    }>;
+    scheduled: boolean;
+  }>();
   constructor(
     private readonly rpcUrl: string,
     readonly executor: string,
@@ -346,6 +373,7 @@ export class EthSimulateV1Simulator {
     // Caller verifies these owner-bound bytes against chain code once at startup.
     // They are evidence, not a code override; no read or trace is added per sim.
     chainExecutorRuntimeCode?: BotVmRuntimeCode,
+    options?: { readonly solverBatchProbe?: boolean },
   ) {
     validateCaller(executor, owner);
     this.executorRuntimeCode = validateExecutorRuntimeCode(executorRuntimeCode);
@@ -354,6 +382,7 @@ export class EthSimulateV1Simulator {
       throw new Error("invalid verified chain executor diagnostics");
     }
     if (typeof preferRawEntry !== "boolean") throw new Error("invalid final simulation entry preference");
+    this.solverBatchProbeEnabled = options?.solverBatchProbe === true;
   }
 
   /** Opt-in bounded evidence only: exact endpoint-free input and public hex
@@ -403,7 +432,7 @@ export class EthSimulateV1Simulator {
     return input;
   }
 
-  async simulate(plan: ResolvedPlan, context: Context): Promise<EthSimulateV1SimulationResult> {
+  async #simulateSinglePlan(plan: ResolvedPlan, context: Context): Promise<EthSimulateV1SimulationResult> {
     const { captureAmountEvidence, signal, deadlineAtMs, onSimulationTiming } = context;
     const amount = plan.flashAmount;
     const input = this.#preparePlanInput(plan, context);
@@ -422,13 +451,418 @@ export class EthSimulateV1Simulator {
     return measured;
   }
 
+  async simulate(plan: ResolvedPlan, context: Context): Promise<EthSimulateV1SimulationResult> {
+    if (!this.solverBatchProbeEnabled || context.captureAmountEvidence !== true) {
+      return this.#simulateSinglePlan(plan, context);
+    }
+    const { source, header, signal, deadlineAtMs } = context;
+    targetContext(source, header);
+    if (!Number.isSafeInteger(deadlineAtMs) || !signal || !ADDRESS.test(plan.profitToken)) {
+      throw new Error("invalid final simulation control or profit token");
+    }
+    if ([this.owner, this.executor, plan.profitToken].some(address =>
+      [OBSERVER, OBSERVER_SENDER].includes(address.toLowerCase()))) {
+      throw new Error("invalid final simulation observer collision");
+    }
+    if (signal.aborted) throw new StateCallAbortedError("final simulation signal aborted", "signal");
+    if (Date.now() >= deadlineAtMs) throw new StateCallAbortedError("final simulation deadline aborted", "deadline");
+    const compileStart = performance.now();
+    const scriptHex = bytesToHex(compilePlan(plan.root, this.executor));
+    reportPhase(context, { phase: "compile", wallMs: performance.now() - compileStart });
+
+    const groupKey = [
+      source.number,
+      source.hash.toLowerCase(),
+      source.generation,
+      header.timestamp,
+      header.baseFeePerGas!.toString(),
+      header.gasUsed.toString(),
+      header.gasLimit.toString(),
+      header.parentHash.toLowerCase(),
+    ].join(":");
+
+    return new Promise<EthSimulateV1SimulationResult>((resolve, reject) => {
+      let group = this.solverCoalescedGroups.get(groupKey);
+      if (!group) {
+        group = { items: [], scheduled: false };
+        this.solverCoalescedGroups.set(groupKey, group);
+      }
+      group.items.push({
+        plan,
+        context,
+        scriptHex,
+        amount: plan.flashAmount,
+        settled: false,
+        resolve,
+        reject,
+      });
+      if (!group.scheduled) {
+        group.scheduled = true;
+        setImmediate(() => {
+          this.solverCoalescedGroups.delete(groupKey);
+          const all = group!.items;
+          const callsPerSim = Math.max(1, Math.min(SOLVER_BATCH_MAX_CALLS_PER_SIM, Number(header.gasLimit / TX_GAS)));
+          const envCap = callsPerSim * SOLVER_BATCH_MAX_ITEMS_PER_CALL;
+          for (let i = 0; i < all.length; i += envCap) {
+            void this.#runSolverBatchEnvelope(all.slice(i, i + envCap));
+          }
+        });
+      }
+    });
+  }
+
+  async #runSolverBatchEnvelope(items: Array<{
+    readonly plan: ResolvedPlan;
+    readonly context: Context;
+    readonly scriptHex: string;
+    readonly amount: bigint;
+    settled: boolean;
+    readonly resolve: (value: EthSimulateV1SimulationResult) => void;
+    readonly reject: (reason: unknown) => void;
+  }>): Promise<void> {
+    const now = Date.now();
+    const live: typeof items = [];
+    for (const item of items) {
+      if (item.settled) continue;
+      if (item.context.signal.aborted) {
+        item.settled = true;
+        item.reject(new StateCallAbortedError("final simulation signal aborted", "signal"));
+        continue;
+      }
+      if (now >= item.context.deadlineAtMs) {
+        item.settled = true;
+        item.reject(new StateCallAbortedError("final simulation deadline aborted", "deadline"));
+        continue;
+      }
+      live.push(item);
+    }
+    if (live.length === 0) return;
+    if (live.length === 1) {
+      const single = live[0]!;
+      try {
+        const res = await this.#simulateSinglePlan(single.plan, single.context);
+        if (!single.settled) {
+          single.settled = true;
+          single.resolve(res);
+        }
+      } catch (err) {
+        if (!single.settled) {
+          single.settled = true;
+          single.reject(err);
+        }
+      }
+      return;
+    }
+
+    const supportsDiag = Boolean(
+      (this.executorRuntimeCode && supportsHopDiagnostics(this.executorRuntimeCode.code)) ||
+      this.chainExecutorRuntimeCode,
+    );
+    const savedInputs = new Map<number, EthSimulateV1ExecutionInput>();
+    const preparedItems = new Map<number, CompiledSolverBatchItem>();
+    const standaloneIndices: number[] = [];
+    const batchQueue: number[] = [];
+    const batchDiagKey = supportsDiag ? `0x${randomBytes(32).toString("hex")}` : undefined;
+
+    for (let i = 0; i < live.length; i++) {
+      const it = live[i]!;
+      const prepareStart = performance.now();
+      const saved = buildEthSimulateV1ExecutionInput({
+        source: it.context.source,
+        header: it.context.header,
+        executor: this.executor,
+        owner: this.owner,
+        profitToken: it.plan.profitToken,
+        scriptHex: it.scriptHex,
+        ...(this.preferRawEntry && canUseRawExecuteCalldata(getBytes(it.scriptHex)) ? { executionEntry: "raw" as const } : {}),
+        ...(this.executorRuntimeCode === undefined ? {} : { executorRuntimeCode: this.executorRuntimeCode }),
+        ...(this.chainExecutorRuntimeCode ? { chainExecutorRuntimeCode: this.chainExecutorRuntimeCode } : {}),
+        ...(batchDiagKey === undefined ? {} : { diagnosticKey: batchDiagKey }),
+      });
+      reportPhase(it.context, { phase: "prepare", wallMs: performance.now() - prepareStart });
+      savedInputs.set(i, saved);
+      const batchItem = buildSolverBatchItem(saved.profitToken, saved.calldata);
+      if (!batchItem) {
+        standaloneIndices.push(i);
+      } else {
+        preparedItems.set(i, batchItem);
+        batchQueue.push(i);
+      }
+    }
+
+    if (batchQueue.length === 1) {
+      standaloneIndices.push(batchQueue.shift()!);
+    }
+
+    const envController = new AbortController();
+    let activeCount = live.length;
+    const detachFns: Array<() => void> = [];
+    for (const item of live) {
+      const onItemAbort = () => {
+        if (!item.settled) {
+          item.settled = true;
+          item.reject(new StateCallAbortedError("final simulation signal aborted", "signal"));
+        }
+        activeCount--;
+        if (activeCount <= 0 && !envController.signal.aborted) {
+          envController.abort(new StateCallAbortedError("final simulation signal aborted", "signal"));
+        }
+      };
+      item.context.signal.addEventListener("abort", onItemAbort, { once: true });
+      detachFns.push(() => item.context.signal.removeEventListener("abort", onItemAbort));
+    }
+
+    try {
+      const firstHeader = live[0]!.context.header;
+      const maxCallsPerSim = Math.max(
+        1,
+        Math.min(SOLVER_BATCH_MAX_CALLS_PER_SIM, Number(firstHeader.gasLimit / TX_GAS)),
+      );
+      const codeEvidence = this.executorRuntimeCode === undefined
+        ? {}
+        : { counterfactualExecutorCode: { address: this.executor.toLowerCase(), keccak256: this.executorRuntimeCode.keccak256 } };
+
+      while (batchQueue.length > 0) {
+        if (batchQueue.length === 1) {
+          standaloneIndices.push(batchQueue.shift()!);
+          break;
+        }
+        const callChunks: number[][] = [];
+        for (let c = 0; c < maxCallsPerSim && batchQueue.length > 0; c++) {
+          callChunks.push(batchQueue.splice(0, SOLVER_BATCH_MAX_ITEMS_PER_CALL));
+        }
+        const templateSaved = savedInputs.get(callChunks[0]![0]!)!;
+        const block = templateSaved.simulateParams[0].blockStateCalls[0];
+        const stateOverrides: Record<string, unknown> = {
+          [this.owner]: {
+            balance: hex(OWNER_GAS_BALANCE),
+            code: buildSolverBatchOwnerCode(this.executor),
+          },
+          ...(this.executorRuntimeCode || batchDiagKey
+            ? {
+                [this.executor]: {
+                  ...(this.executorRuntimeCode ? { code: this.executorRuntimeCode.code } : {}),
+                  ...(batchDiagKey ? { stateDiff: { [HOP_DIAGNOSTIC_SLOT]: batchDiagKey } } : {}),
+                },
+              }
+            : {}),
+        };
+        const calls = callChunks.map((chunk) => ({
+          from: this.owner,
+          to: this.owner,
+          data: encodeSolverBatchCalldata(
+            chunk.map((idx) => preparedItems.get(idx)!),
+            SOLVER_BATCH_ITEM_GAS_CAP,
+          ),
+          value: "0x0",
+          gas: hex(TX_GAS),
+          gasPrice: block.blockOverrides.baseFeePerGas,
+        }));
+        const params = [
+          {
+            ...templateSaved.simulateParams[0],
+            blockStateCalls: [{ ...block, stateOverrides, calls }],
+          },
+          templateSaved.simulateParams[1],
+        ];
+        const activeChunkDeadlines = callChunks
+          .flat()
+          .filter((idx) => !live[idx]!.settled)
+          .map((idx) => live[idx]!.context.deadlineAtMs);
+        if (activeChunkDeadlines.length === 0) break;
+        const maxDeadline = Math.max(...activeChunkDeadlines);
+        const rpcStartedAt = performance.now();
+        const simBlock = await this.withRpc(
+          { signal: envController.signal, deadlineAtMs: maxDeadline },
+          async (request) =>
+            checkedBlock(
+              await request(1, "eth_simulateV1", params),
+              templateSaved.source.hash,
+              block.blockOverrides,
+              calls.length,
+            ),
+        );
+        const rpcWallMs = performance.now() - rpcStartedAt;
+        for (const idx of callChunks.flat()) {
+          reportPhase(live[idx]!.context, { phase: "rpc", wallMs: rpcWallMs });
+        }
+
+        const retryTail: number[] = [];
+        for (let c = 0; c < callChunks.length; c++) {
+          const chunk = callChunks[c]!;
+          const main = parseCall(simBlock.calls[c], TX_GAS);
+          if (main.status !== "0x1") {
+            for (const idx of chunk) standaloneIndices.push(idx);
+            continue;
+          }
+          const decoded = decodeSolverBatchReturnData(
+            main.returnData as string,
+            chunk.length,
+            SOLVER_BATCH_ITEM_GAS_CAP,
+          );
+          for (let j = 0; j < decoded.length; j++) {
+            const idx = chunk[j]!;
+            const item = live[idx]!;
+            if (item.settled) continue;
+            if (item.context.signal.aborted) {
+              item.settled = true;
+              item.reject(new StateCallAbortedError("final simulation signal aborted", "signal"));
+              continue;
+            }
+            if (Date.now() >= item.context.deadlineAtMs) {
+              item.settled = true;
+              item.reject(new StateCallAbortedError("final simulation deadline aborted", "deadline"));
+              continue;
+            }
+            const out = decoded[j]!;
+            if (out.status === "observer-failed" || out.nearGasCap) {
+              standaloneIndices.push(idx);
+              continue;
+            }
+            const saved = savedInputs.get(idx)!;
+            if (out.status === "revert") {
+              this.recordRevert(saved, {
+                gasUsed: hex(out.gasUsed),
+                returnData: out.returnData,
+                error: { code: 3, data: out.returnData },
+              });
+              const cause = Object.assign(new Error("final simulation transaction reverted"), {
+                kind: "revert",
+                code: "TRANSACTION_REVERTED",
+              });
+              const revResult: EthSimulateV1SimulationResult = {
+                ...codeEvidence,
+                success: false,
+                profitToken: saved.profitToken,
+                grossProfit: 0n,
+                gasUsed: 0n,
+                netProfit: 0n,
+                calldata: saved.calldata,
+                scriptHex: saved.scriptHex,
+                revertReason: cause.message,
+                failure: { kind: "revert", code: "TRANSACTION_REVERTED", cause },
+              };
+              Object.defineProperty(revResult, "revertEvidence", {
+                value: Object.freeze({
+                  executionInput: saved,
+                  returnData: out.returnData,
+                  ...(out.returnData !== "0x" ? { errorData: out.returnData } : {}),
+                  gasUsed: out.gasUsed.toString(),
+                }),
+              });
+              Object.defineProperty(revResult, "traceRevert", {
+                value: (work: Pick<Context, "signal" | "deadlineAtMs">) =>
+                  this.traceRevert(
+                    saved,
+                    { gasUsed: hex(out.gasUsed), returnData: out.returnData, error: { code: 3, data: out.returnData } },
+                    work,
+                  ),
+              });
+              item.settled = true;
+              item.resolve(revResult);
+              continue;
+            }
+            const grossProfit = out.postBalance - out.preBalance;
+            const approxGas = grossProfit > 0n ? out.gasUsed + 21_000n : 0n;
+            const simResult: EthSimulateV1SimulationResult = {
+              ...codeEvidence,
+              success: grossProfit > 0n,
+              profitToken: saved.profitToken,
+              grossProfit,
+              gasUsed: approxGas,
+              netProfit: grossProfit,
+              calldata: saved.calldata,
+              scriptHex: saved.scriptHex,
+            };
+            if (
+              item.amount > 0n &&
+              simResult.success &&
+              simResult.netProfit > 0n &&
+              !item.context.signal.aborted &&
+              Date.now() < item.context.deadlineAtMs
+            ) {
+              const measured = Object.freeze({
+                success: true,
+                profitToken: simResult.profitToken,
+                grossProfit: simResult.grossProfit,
+                netProfit: simResult.netProfit,
+                gasUsed: simResult.gasUsed,
+                scriptHex: saved.scriptHex,
+                calldata: saved.calldata,
+                ...(simResult.counterfactualExecutorCode
+                  ? { counterfactualExecutorCode: Object.freeze({ ...simResult.counterfactualExecutorCode }) }
+                  : {}),
+              });
+              amountEvidence.set(measured, {
+                issuer: this,
+                input: saved,
+                amount: item.amount,
+                result: measured,
+                batchOnly: true,
+              });
+              item.settled = true;
+              item.resolve(measured);
+            } else {
+              item.settled = true;
+              item.resolve(simResult);
+            }
+          }
+          if (decoded.length === 0) {
+            standaloneIndices.push(chunk[0]!);
+            for (let j = 1; j < chunk.length; j++) retryTail.push(chunk[j]!);
+          } else if (decoded.length < chunk.length) {
+            for (let j = decoded.length; j < chunk.length; j++) retryTail.push(chunk[j]!);
+          }
+        }
+        if (retryTail.length > 0) {
+          batchQueue.unshift(...retryTail);
+        }
+      }
+
+      if (standaloneIndices.length > 0) {
+        await Promise.all(
+          standaloneIndices.map(async (idx) => {
+            const item = live[idx]!;
+            if (item.settled) return;
+            try {
+              const res = await this.#simulateSinglePlan(item.plan, item.context);
+              if (!item.settled) {
+                item.settled = true;
+                item.resolve(res);
+              }
+            } catch (err) {
+              if (!item.settled) {
+                item.settled = true;
+                item.reject(err);
+              }
+            }
+          }),
+        );
+      }
+    } catch (err) {
+      for (const item of live) {
+        if (item.settled) continue;
+        item.settled = true;
+        if (item.context.signal.aborted) {
+          item.reject(new StateCallAbortedError("final simulation signal aborted", "signal"));
+        } else if (Date.now() >= item.context.deadlineAtMs) {
+          item.reject(new StateCallAbortedError("final simulation deadline aborted", "deadline"));
+        } else {
+          item.reject(err);
+        }
+      }
+    } finally {
+      for (const detach of detachFns) detach();
+    }
+  }
+
   /** Proves the same whole transaction already ran, not that the head is
    * still current. S5's generation and the post-simulation tip check remain;
    * approved submissions are addressed only to the original target block. */
   reuseAmountSimulation(plan: ResolvedPlan, context: Context, measured: SimulationResult): SimulationResult | null {
     const proof = amountEvidence.get(measured);
-    if (!proof || proof.issuer !== this || proof.amount !== plan.flashAmount || proof.result.netProfit !== plan.netProfit ||
-        proof.result.profitToken !== plan.profitToken) return null;
+    if (!proof || proof.batchOnly === true || proof.issuer !== this || proof.amount !== plan.flashAmount ||
+        proof.result.netProfit !== plan.netProfit || proof.result.profitToken !== plan.profitToken) return null;
     // Rebuild from the *current* plan, actor, source, header, code and entry.
     // The diagnostic nonce is part of the exact executed state override: retain
     // that opaque value only; compare the entire resulting request unchanged.

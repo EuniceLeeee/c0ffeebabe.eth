@@ -312,6 +312,9 @@ function compileRecipe(def:Expr,p:Expr,index:number){
   return {index,requirements:[...requirements.values()].sort((a,b)=>a.key.localeCompare(b.key))};
 }
 export function compileSqlExecutionParamPlan(definition:Expr):ExecutionParamPlan{
-  const active=['swap','protocol'].includes(definition.domain)&&definition.activation?.enabled!==false;
+  const envKey=typeof definition?.activation?.envKey==='string'?definition.activation.envKey:null;
+  const envVal=envKey?process.env[envKey]:undefined;
+  const isEnabled=envVal==='1'?true:envVal==='0'?false:definition.activation?.enabled!==false;
+  const active=['swap','protocol'].includes(definition.domain)&&isEnabled;
   return {selector:definition.selector,recipes:active?(selectorExecutionPrograms(definition)??[]).map((p:Expr,i:number)=>compileRecipe(definition,p,i)):[]};
 }

@@ -33,6 +33,10 @@ const SOURCE = { number: 26_520_000, generation: 26_520_000, hash: "0x" + "33".r
 
 const THREE_CRV = "0x6c3f90f043a72fa612cbac8115ee7e52bde6e490";
 const THREE_POOL_BASE = "0xbebc44782c7db0a1a60cb6fe97d0b483032ff1c7";
+const SBTC_CRV = "0x075b1bb99792c9e1041ba13afef80c91a1e70fb3";
+const REN_BTC = "0xeb4c2781e4eba804ce9a9803c67d0893436bb27d";
+const WBTC = "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599";
+const SBTC = "0xfe18be6b3bd88a2d2a7f928d00292e7a9963cfad";
 const FRAX_BP_LP = "0x3175df0976dfa876431c2e9ee6bc45b65d3473cc";
 const DAI = "0x6b175474e89094c44da98b954eedeac495271d0f";
 const USDC = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
@@ -341,9 +345,9 @@ test("all three Curve families compile every program cleanly without folding and
   const fA = await compileFamilyFromDisk("a6417ed6");
   const f4 = await compileFamilyFromDisk("44ee1986");
 
-  assert.equal(f3.entries.length, 8);
-  assert.equal(fA.entries.length, 7);
-  assert.equal(f4.entries.length, 7);
+  assert.equal(f3.entries.length, 10);
+  assert.equal(fA.entries.length, 8);
+  assert.equal(f4.entries.length, 8);
 
   for (const [tag, family] of [
     ["3df02124", f3],
@@ -536,7 +540,7 @@ test("0x3df02124 extended 2/3/4/5/8-coin uint256 and 3/4-coin int128 programs co
     expectedIndices: [4n, 1n],
   });
 
-  // 8-coin pool: (3,4)->5coin, (0,5)->8coin, (4,6)->8coin, (7,2)->8coin, (5,7)->8coin
+  // 8-coin pool: (3,4)->5coin, (0,5)->6coin, (4,6)->7coin, (7,2)->8coin, (5,7)->8coin
   await solveUnique({
     pool: addr(0x1005),
     tokenIn: coins8[3]!,
@@ -550,7 +554,7 @@ test("0x3df02124 extended 2/3/4/5/8-coin uint256 and 3/4-coin int128 programs co
     tokenIn: coins8[0]!,
     tokenOut: coins8[5]!,
     coinsUint: coins8,
-    expectedId: "curve-exchange-8coin",
+    expectedId: "curve-exchange-6coin",
     expectedIndices: [0n, 5n],
   });
   await solveUnique({
@@ -558,7 +562,7 @@ test("0x3df02124 extended 2/3/4/5/8-coin uint256 and 3/4-coin int128 programs co
     tokenIn: coins8[4]!,
     tokenOut: coins8[6]!,
     coinsUint: coins8,
-    expectedId: "curve-exchange-8coin",
+    expectedId: "curve-exchange-7coin",
     expectedIndices: [4n, 6n],
   });
   await solveUnique({
@@ -839,6 +843,24 @@ test("0xa6417ed6 updates curve-exchange-underlying, replaces base_pool() with co
     expectedIndices: [2n, 1n],
   });
 
+  // 2b. sbtcCrv metapool checked via coins(1) == sbtcCrv
+  await solveUnique({
+    pool: addr(0x2005),
+    tokenIn: metaCoin0,
+    tokenOut: SBTC,
+    coinsUint: [metaCoin0, SBTC_CRV],
+    expectedId: "curve-metapool-sbtc",
+    expectedIndices: [0n, 3n],
+  });
+  await solveUnique({
+    pool: addr(0x2005),
+    tokenIn: WBTC,
+    tokenOut: REN_BTC,
+    coinsUint: [metaCoin0, SBTC_CRV],
+    expectedId: "curve-metapool-sbtc",
+    expectedIndices: [2n, 1n],
+  });
+
   // Verify curve-metapool-underlying rejects if coins(1) != 3Crv (even if base_pool() == THREE_POOL_BASE)
   {
     const progMeta = byId.get("curve-metapool-underlying")!.program;
@@ -1086,6 +1108,16 @@ test("0x44ee1986 updates curve-exchange-underlying, replaces base_pool() with co
     tokenOut: USDC,
     coinsUint: [metaCoin0, THREE_CRV],
     expectedId: "curve-metapool-underlying",
+    expectedIndices: [0n, 2n],
+  });
+
+  // sbtcCrv metapool via coins(1) == sbtcCrv
+  await solveUnique({
+    pool: addr(0x3005),
+    tokenIn: metaCoin0,
+    tokenOut: WBTC,
+    coinsUint: [metaCoin0, SBTC_CRV],
+    expectedId: "curve-metapool-sbtc",
     expectedIndices: [0n, 2n],
   });
 

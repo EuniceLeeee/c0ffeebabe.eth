@@ -26,6 +26,66 @@
         ]
       },
       "tokenOut": "$target"
+    },
+    {
+      "id": "mint-from-coin2",
+      "tokenIn": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          2
+        ]
+      },
+      "tokenOut": "$target"
+    },
+    {
+      "id": "mint-from-coin3",
+      "tokenIn": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          3
+        ]
+      },
+      "tokenOut": "$target"
+    },
+    {
+      "id": "mint-from-coin4",
+      "tokenIn": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          4
+        ]
+      },
+      "tokenOut": "$target"
+    },
+    {
+      "id": "mint-from-coin5",
+      "tokenIn": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          5
+        ]
+      },
+      "tokenOut": "$target"
+    },
+    {
+      "id": "mint-from-coin6",
+      "tokenIn": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          6
+        ]
+      },
+      "tokenOut": "$target"
+    },
+    {
+      "id": "mint-from-coin7",
+      "tokenIn": {
+        "call": "function coins(uint256) view returns (address)",
+        "args": [
+          7
+        ]
+      },
+      "tokenOut": "$target"
     }
   ]
 }

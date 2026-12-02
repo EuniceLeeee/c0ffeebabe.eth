@@ -9,7 +9,7 @@ export interface BlockScanSolverSearchConfig {
 
 const DEFAULT_GRID_HALF_WIDTH = 2;
 const DEFAULT_GSS_MAX_TRIES = 8;
-const DEFAULT_QUOTE_CONCURRENCY = 16;
+const DEFAULT_QUOTE_CONCURRENCY = 40;
 
 /**
  * Block-scan has a smaller search budget than the generic/offline solver.
@@ -85,7 +85,7 @@ function readInteger(
 export function resolveBlockScanSolverFinalSimTopN(
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): number {
-  const defaultTopN = env.SEARCHER_BLOCKSCAN_FINAL_SIM_METHOD === "eth_simulateV1" ? 1 : 3;
+  const defaultTopN = (env.SEARCHER_BLOCKSCAN_FINAL_SIM_METHOD ?? "eth_simulateV1") === "eth_simulateV1" ? 1 : 3;
   return readInteger(
     env.SEARCHER_BLOCKSCAN_SOLVER_FINAL_SIM_TOP_N,
     defaultTopN,
@@ -99,7 +99,7 @@ export function resolveBlockScanSolverParallelCoarse(
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): boolean {
   const raw = env.SEARCHER_BLOCKSCAN_SOLVER_PARALLEL_COARSE;
-  if (raw === undefined) return env.SEARCHER_BLOCKSCAN_FINAL_SIM_METHOD === "eth_simulateV1";
+  if (raw === undefined) return (env.SEARCHER_BLOCKSCAN_FINAL_SIM_METHOD ?? "eth_simulateV1") === "eth_simulateV1";
   if (raw === "1" || raw === "true") return true;
   if (raw === "0" || raw === "false") return false;
   throw new Error("SEARCHER_BLOCKSCAN_SOLVER_PARALLEL_COARSE must be 0, 1, false or true");

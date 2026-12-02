@@ -4,7 +4,6 @@ import {buildEffectiveMids,effectiveAmountReferences,effectiveHistoricalRankingH
  bindVerifiedSqlNativePoolRestore,withEffectiveRowColumns,exportEffectiveMidReplayState,restoreEffectiveMidReplayState,type EffectiveMidSnapshot,type EffectivePricingInput} from '../blockscan-effective-mid.js';
 import {createBlockScanStartupExecutionPreflight} from '../blockscan-startup-execution-preflight.js';
 import {BlockScanSimRejectCache} from '../blockscan-sim-reject-cache.js';import type {TokenEdge} from '../planner/token-graph.js';
-import {assertSqlSelectorSamplePrices} from '../sql-selector-startup-check.js';
 import type {StrictProductionRuntimeSession} from '../strict-production-runtime-session.js';import type {StartupNodeInvocation,StartupNodeSimulation} from '../blockscan-startup-node-simulation.js';
 const w=ADDR.WETH.toLowerCase(),edge=(id:string,tokenIn:string,tokenOut:string):TokenEdge=>Object.freeze({canonicalEdgeId:id as TokenEdge['canonicalEdgeId'],instanceKey:id,
   tokenIn,tokenOut,target:id,adapterId:'fixture',slotKind:'swap',edgeKind:'swap',leavesStandingPosition:false,executionVerification:'startup-simulation'});
@@ -59,10 +58,11 @@ test('first resumed sample replay: only the chosen untouched leg and its embedde
   restoreEffectiveMidReplayState(disk,structuredClone(exportEffectiveMidReplayState(prior)),graph,w);
   if(plan)assert.equal(bindVerifiedSqlNativePoolRestore(disk,graph,disk.source,owns),3);
   h.calls.length=0;h.ss.length=0;
-  const sample={selector:'0x12345678',edgeId:ids(t),poolAddress:t.target,poolId:null,tokenIn:t.tokenIn,tokenOut:t.tokenOut,variantIds:['v'+ids(t)]};
   const now=await h.build(101,disk,plan?[]:undefined,[],false,graph,new Set([ids(t)]),new Set());
   assert.deepEqual(h.calls,[ids(t)]);assert.deepEqual(h.ss,[['0x01','0x03']]);
-  assert.equal(now.rows.get(ids(t))!.amountIn,500n);assertSqlSelectorSamplePrices([sample],now,graph);
+  assert.equal(now.rows.get(ids(t))!.amountIn,500n);
+  assert.equal(now.rows.get(ids(t))!.status,'quoted');
+  assert(effectiveRowExecutionVerified(now,now.rows.get(ids(t))!,t));
   h.calls.length=0;await h.build(102,now,plan?[]:undefined,[],false,graph,undefined,new Set());
   assert.deepEqual(h.calls,[]);
  }

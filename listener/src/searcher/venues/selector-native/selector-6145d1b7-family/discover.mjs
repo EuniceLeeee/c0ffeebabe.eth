@@ -18,7 +18,7 @@ export function discover(n,c,ctx){
   const from=topicAddr(l.topics[1]),to=topicAddr(l.topics[2]),v=uint(word(l.data,0));
   if(!from||!to||from===to||!v)continue;
   if(l.emitter===n.target&&from===n.sender&&to===zero&&v===amtArg)ins.push({log:l,token:n.target,amount:v});
-  if(l.emitter!==n.target&&to===n.sender)outs.push({log:l,token:l.emitter,amount:v});
+  if(l.emitter!==n.target&&from===n.target&&to===n.sender)outs.push({log:l,token:l.emitter,amount:v});
  }
  if(ins.length!==1||outs.length!==1)return;
  const i=ins[0],o=outs[0];

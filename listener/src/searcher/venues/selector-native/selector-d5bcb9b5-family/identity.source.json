@@ -1,0 +1,42 @@
+{
+  "format": "identity-options/v1",
+  "selector": "0xd5bcb9b5",
+  "signature": "function swap(address, address, uint256, uint256, address)",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_D5BCB9B5_ENABLED"
+  },
+  "allowNativeToken": true,
+  "options": [
+    {
+      "id": "token0-to-token1",
+      "tokenIn": {
+        "call": "function tokens(uint256) view returns (address)",
+        "args": [
+          0
+        ]
+      },
+      "tokenOut": {
+        "call": "function tokens(uint256) view returns (address)",
+        "args": [
+          1
+        ]
+      }
+    },
+    {
+      "id": "token1-to-token0",
+      "tokenIn": {
+        "call": "function tokens(uint256) view returns (address)",
+        "args": [
+          1
+        ]
+      },
+      "tokenOut": {
+        "call": "function tokens(uint256) view returns (address)",
+        "args": [
+          0
+        ]
+      }
+    }
+  ]
+}

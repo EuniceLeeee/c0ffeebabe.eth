@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {Interface,id as keccak} from "ethers";
 import {GENERATED_PRODUCTION_FAMILY_ENTRIES as catalogEntries} from "../generated/production-family-entries.generated.js";
 import {PRODUCTION_STRICT_SHADOW_FAMILY_CAPABILITY_CATALOG as catalog} from "../venues/production-family-composition.js";
-import {issueSqlFamilyAlternatives} from "../venues/selector-native-sql-live-materializer.js";
+import {issueSelectorCurrentSourceRoutes} from "../venues/selector-source-issued-route.js";
 import {buildSqlEdgeLiveProducer} from "../sql-edge-live-producer.js";
 import {sqlDirectionId} from "../sql-edge-price-index.js";
 import {createStrictCentralAdapterRuntime} from "../strict-central-adapter-runtime.js";
@@ -19,7 +19,8 @@ for(const selector of ["0x128acb08","0x022c0d9f"])test(selector+" only the ownin
     "function fee() view returns(uint24)","function tickSpacing() view returns(int24)"]);
   const values:Record<string,string|number>={token0:edge.tokenOut,token1:edge.tokenIn,fee:500,tickSpacing:10};
   const definition=catalogEntries.map(e=>e.module.selectorFamilyModule.definition).find(d=>d.selector===edge.selector)!;
-  const alts=await issueSqlFamilyAlternatives({definition,catalog,edge,source:base,executor,transactionOrigin,
+  assert(definition.domain==="swap");
+  const alts=await issueSelectorCurrentSourceRoutes({definition,catalog,edge,source:base,executor,transactionOrigin,
     read:async(target,data)=>{assert.equal(target,edge.poolAddress);const f=abi.parseTransaction({data})!.fragment;return abi.encodeFunctionResult(f,[values[f.name]]);},
     readCode:async()=>"0x6000"});
   const funding=catalog.listAll().find(f=>f.plugin.manifest.domain==="funding")!.plugin.manifest;
@@ -41,7 +42,7 @@ for(const selector of ["0x128acb08","0x022c0d9f"])test(selector+" only the ownin
   const winner=vs.find(v=>policy.isCleanOnTouchReceipt({...leg},key,v));assert(winner);
   if(selector==="0x022c0d9f"){
     const eligible=vs.filter(v=>policy.isCleanOnTouchReceipt(leg,key,v));
-    assert.equal(eligible.length,2,"only the two fixed-fee reserve quote recipes");
+    assert.equal(eligible.length,1,"only the single 30bps constant-product V2 template");
     assert(eligible.length<vs.length,"pool-owned and unknown fee/amount recipes are not exempt");
   }
   assert.equal(policy.isCleanOnTouchReceipt({...leg,tokenIn:leg.tokenOut},key,winner),false);

@@ -10,6 +10,11 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { cleanupOldRunLogs, MANUAL_RUNS } from './bounded-live-run-cleanup.mjs';
 import { prepareRunReady } from './bounded-live-ready.mjs';
+import {
+  assertProtocolAcceptanceLaunchReady,
+  DEFAULT_PROTOCOL_ACCEPTANCE_ROOT,
+  resolveAcceptanceLayout,
+} from './protocol-acceptance-guard.mjs';
 
 const DEFAULT_PROFILE = '/opt/mev-cloud/manual-live/profile.json';
 const UNIT = 'mev-manual-bounded-live.service';
@@ -366,6 +371,21 @@ function assertNoSearcher() {
     assert(!/(?:src|dist)\/searcher\/(?:main|index)\.(?:ts|js)/.test(cmd), 'another searcher is running');
   }
 }
+export function verifyLaunchProtocolAcceptance(profile, currentHead, environment) {
+  const releaseManifestPath = join(profile.release, 'release.json');
+  const releaseEnv = environment ?? (existsSync(releaseManifestPath) ? (json(releaseManifestPath).config ?? {}) : {});
+  const venuesRoot = profile.venuesRoot ?? join(profile.release, 'runtime/listener/src/searcher/venues/selector-native');
+  const receiptPath =
+    profile.acceptanceReceiptPath ??
+    resolveAcceptanceLayout(profile.acceptanceRoot ?? DEFAULT_PROTOCOL_ACCEPTANCE_ROOT).receiptFile;
+  return assertProtocolAcceptanceLaunchReady({
+    venuesRoot,
+    receiptPath,
+    currentHead,
+    environment: releaseEnv,
+  });
+}
+
 async function inspector(profile, scopedResume) {
   privateRegular(profile.rpcFile);
   const endpoint = json(profile.rpcFile).MAINNET_RPC_URL;
@@ -376,6 +396,7 @@ async function inspector(profile, scopedResume) {
   try {
     assert.equal(BigInt(await provider.send('eth_chainId', [])), 1n);
     const head = await provider.getBlock('latest'); assert(head?.hash);
+    verifyLaunchProtocolAcceptance(profile, head.number);
     if (scopedResume) {
       const anchor = await provider.getBlock(scopedResume.sourceBlock);
       assert.equal(anchor?.hash, scopedResume.sourceBlockHash, 'price checkpoint reorged');

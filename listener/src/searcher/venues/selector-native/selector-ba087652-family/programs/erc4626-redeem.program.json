@@ -7,11 +7,30 @@
   "directOutput": true,
   "protectedAddresses": [
     "$target",
+    "$route.tokenIn",
     "$route.tokenOut"
   ],
   "steps": [
     {
       "id": "redeem",
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "verifyAllowance": true,
+        "when": {
+          "op": "not",
+          "args": [
+            {
+              "op": "sameAddress",
+              "args": [
+                "$route.tokenIn",
+                "$target"
+              ]
+            }
+          ]
+        }
+      },
       "call": {
         "target": "$target",
         "signature": "function redeem(uint256, address, address) returns (uint256)",

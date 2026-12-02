@@ -20,7 +20,7 @@
       "asset-transfer-endpoint"
     ],
     "unclassifiedWatch": "each-block",
-    "discoveryRuleHash": "c8f50b7b5dc8ef87823e194ae8beea36f8d51d10077cb900c33f58151413f955"
+    "discoveryRuleHash": "d780c458c5b490029bd1e2ae20875d779678e57733408a2517130585f77beeb9"
   },
   "programs": [
     {
@@ -1728,15 +1728,10 @@
           {
             "id": "exchangeErc20",
             "when": {
-              "op": "not",
+              "op": "sameAddress",
               "args": [
-                {
-                  "op": "sameAddress",
-                  "args": [
-                    "$route.tokenIn",
-                    "0x0000000000000000000000000000000000000000"
-                  ]
-                }
+                "$route.tokenIn",
+                "0xdac17f958d2ee523a2206206994597c13d831ec7"
               ]
             },
             "approval": {
@@ -1760,6 +1755,204 @@
                 },
                 "$minAmountOut"
               ]
+            }
+          },
+          {
+            "id": "approveStandardErc20",
+            "when": {
+              "op": "and",
+              "args": [
+                {
+                  "op": "not",
+                  "args": [
+                    {
+                      "op": "sameAddress",
+                      "args": [
+                        "$route.tokenIn",
+                        "0x0000000000000000000000000000000000000000"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "not",
+                  "args": [
+                    {
+                      "op": "sameAddress",
+                      "args": [
+                        "$route.tokenIn",
+                        "0xdac17f958d2ee523a2206206994597c13d831ec7"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            "call": {
+              "target": "$route.tokenIn",
+              "signature": "function approve(address, uint256)",
+              "args": [
+                "$target",
+                {
+                  "runtime": "amountIn"
+                }
+              ]
+            }
+          },
+          {
+            "id": "verifyAllowanceBefore",
+            "static": true,
+            "when": {
+              "op": "and",
+              "args": [
+                {
+                  "op": "not",
+                  "args": [
+                    {
+                      "op": "sameAddress",
+                      "args": [
+                        "$route.tokenIn",
+                        "0x0000000000000000000000000000000000000000"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "not",
+                  "args": [
+                    {
+                      "op": "sameAddress",
+                      "args": [
+                        "$route.tokenIn",
+                        "0xdac17f958d2ee523a2206206994597c13d831ec7"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            "call": {
+              "target": "$route.tokenIn",
+              "signature": "function allowance(address, address) view returns (uint256)",
+              "args": [
+                "$executor",
+                "$target"
+              ],
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "allowBefore"
+                  },
+                  "operator": "eq",
+                  "right": {
+                    "runtime": "amountIn"
+                  }
+                }
+              ],
+              "save": {
+                "allowBefore": 0
+              }
+            }
+          },
+          {
+            "id": "exchangeStandardErc20",
+            "when": {
+              "op": "and",
+              "args": [
+                {
+                  "op": "not",
+                  "args": [
+                    {
+                      "op": "sameAddress",
+                      "args": [
+                        "$route.tokenIn",
+                        "0x0000000000000000000000000000000000000000"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "not",
+                  "args": [
+                    {
+                      "op": "sameAddress",
+                      "args": [
+                        "$route.tokenIn",
+                        "0xdac17f958d2ee523a2206206994597c13d831ec7"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            "call": {
+              "target": "$target",
+              "signature": "function exchange(uint256, uint256, uint256, uint256)",
+              "args": [
+                {
+                  "runtime": "indexIn"
+                },
+                {
+                  "runtime": "indexOut"
+                },
+                {
+                  "runtime": "amountIn"
+                },
+                "$minAmountOut"
+              ]
+            }
+          },
+          {
+            "id": "verifyAllowanceCleared",
+            "static": true,
+            "when": {
+              "op": "and",
+              "args": [
+                {
+                  "op": "not",
+                  "args": [
+                    {
+                      "op": "sameAddress",
+                      "args": [
+                        "$route.tokenIn",
+                        "0x0000000000000000000000000000000000000000"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "not",
+                  "args": [
+                    {
+                      "op": "sameAddress",
+                      "args": [
+                        "$route.tokenIn",
+                        "0xdac17f958d2ee523a2206206994597c13d831ec7"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            "call": {
+              "target": "$route.tokenIn",
+              "signature": "function allowance(address, address) view returns (uint256)",
+              "args": [
+                "$executor",
+                "$target"
+              ],
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "allowAfter"
+                  },
+                  "operator": "eq",
+                  "right": 0
+                }
+              ],
+              "save": {
+                "allowAfter": 0
+              }
             }
           }
         ],

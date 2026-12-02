@@ -371,6 +371,15 @@ test("writePrettyJsonArray + streamJsonArray match JSON.stringify(items, null, 2
     assert.equal(split.edges[0]!.observations, "12");
     assert.equal(split.edges[0]!.hookDataState, "absent");
     assert.equal(split.census["0x022c0d9f"]?.selectorCallCount, 12);
+
+    const { compileEdgeDuckDbPlan } = await import("../parquet-trace-engine.js");
+    const duckPlan = compileEdgeDuckDbPlan(augmented);
+    assert.equal(duckPlan.hasExecutionParams, true);
+    assert.equal(duckPlan.hasHookData, true);
+    assert(duckPlan.frameStructDuckSql.includes("'path': _f.trace_address"));
+    assert(duckPlan.frameStructDuckSql.includes("'paramInput':"));
+    assert(duckPlan.frameStructDuckSql.includes("'discoveryOutput':"));
+    assert(duckPlan.logStructDuckSql.includes("lower(_l.topics[1]) IN"));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

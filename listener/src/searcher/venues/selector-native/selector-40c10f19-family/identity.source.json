@@ -17,6 +17,17 @@
           "min": 1
         }
       ]
+    },
+    {
+      "id": "infinifi-mint",
+      "tokenIn": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "tokenOut": "0x48f9e38f3070ad8945dfeae3fa70987722e3d89c",
+      "checks": [
+        {
+          "call": "function core() view returns (address)",
+          "equals": "0xf6d48735eccf12bdc1df2674b1ce3fcb3bd25490"
+        }
+      ]
     }
   ]
 }

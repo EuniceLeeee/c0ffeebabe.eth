@@ -1,0 +1,41 @@
+{
+  "format": "selector-execution-template/v1",
+  "selector": "0xf196187f",
+  "signature": "function swap((address, address, bytes32), bool, int128, uint96, uint256, int256, address)",
+  "domain": "swap",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_F196187F_ENABLED"
+  },
+  "state": {
+    "pool": "edge.poolAddress",
+    "poolId": "edge.poolId",
+    "poolNamespace": "contract-pool-id",
+    "assets": [
+      "edge.tokenIn",
+      "edge.tokenOut"
+    ],
+    "watch": "pool-touch",
+    "on": [
+      "pool-id-event"
+    ],
+    "unclassifiedWatch": "each-block"
+  },
+  "managerCustody": {
+    "manager": "0xd26f20001a72a18c002b00e6710000d68700ce00",
+    "additionalManagers": [
+      "0x9995855c00494d039ab6792f18e368e530dff931",
+      "0x0c95ea31e4501b3b879cae2232087e478d44aeab"
+    ],
+    "erc20Transfers": "settlement-only",
+    "physicalPoolEvents": [
+      {
+        "signature": "event PoolInitialized(bytes32 indexed poolId,address token0,address token1,bytes32 config)",
+        "indexedPoolId": "poolId"
+      }
+    ],
+    "ledgerEvents": [
+      "event Transfer(address indexed from,address indexed to,uint256 value)"
+    ]
+  }
+}

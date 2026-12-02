@@ -1,0 +1,434 @@
+{
+  "format": "selector-family/v2",
+  "selector": "0x69328dec",
+  "signature": "function withdraw(address, uint256, address)",
+  "domain": "protocol",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_69328DEC_ENABLED"
+  },
+  "directState": {
+    "pool": "edge.poolAddress",
+    "assets": [
+      "edge.tokenIn",
+      "edge.tokenOut"
+    ],
+    "watch": "pool-touch",
+    "on": [
+      "call-target",
+      "log-emitter",
+      "asset-transfer-endpoint"
+    ],
+    "unclassifiedWatch": "each-block",
+    "discoveryRuleHash": "a8ea5bbbe1d33467d8327fbbb14f6cc7babef5d6933c5a9042e35ced0b1164a6"
+  },
+  "programs": [
+    {
+      "type": "independentIdentity",
+      "values": {
+        "abi": {
+          "endpointRead0": [
+            "function getReserveData(address) view returns ((uint256, uint128, uint128, uint128, uint128, uint128, uint40, uint16, address, address, address, address, uint128, uint128, uint128))"
+          ]
+        }
+      },
+      "binding": {
+        "flow": {
+          "version": 1,
+          "steps": [
+            {
+              "id": "identity",
+              "requirements": {
+                "transports": [
+                  "eth-call"
+                ]
+              },
+              "requests": [
+                {
+                  "id": "identity:ep0",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "endpointRead0",
+                      "getReserveData(address)",
+                      [
+                        "$scope.tokenOut"
+                      ]
+                    ]
+                  },
+                  "completion": "return-data"
+                }
+              ],
+              "decode": [
+                {
+                  "let": "r",
+                  "value": {
+                    "ep0": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            {
+                              "op": "at",
+                              "args": [
+                                {
+                                  "op": "decodeCanonical",
+                                  "args": [
+                                    "endpointRead0",
+                                    "getReserveData(address)",
+                                    {
+                                      "op": "get",
+                                      "args": [
+                                        {
+                                          "op": "returned",
+                                          "args": [
+                                            "identity:ep0"
+                                          ]
+                                        },
+                                        "data"
+                                      ]
+                                    },
+                                    0
+                                  ]
+                                },
+                                8
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "return": {
+                    "direction": "aave-v3-withdraw",
+                    "tokenIn": "$r.ep0",
+                    "tokenOut": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            "$scope.tokenOut"
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                }
+              ]
+            }
+          ],
+          "result": "$steps.identity"
+        },
+        "descriptor": {
+          "direction": "aave-v3-withdraw",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$binding.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$binding.tokenOut"
+            ]
+          }
+        }
+      },
+      "checks": [
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenIn",
+              "$scope.tokenIn"
+            ]
+          },
+          "error": "identity input differs from edge"
+        },
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenOut",
+              "$scope.tokenOut"
+            ]
+          },
+          "error": "identity output differs from edge"
+        }
+      ]
+    },
+    {
+      "type": "execution",
+      "resourceValues": {
+        "inputs": [
+          "sqlEdge"
+        ]
+      },
+      "routes": {
+        "directions": [
+          {
+            "id": "aave-v3-withdraw",
+            "enabled": true,
+            "tokenIn": "$descriptor.tokenIn",
+            "tokenOut": "$descriptor.tokenOut",
+            "taxonomy": {
+              "slotKind": "protocol",
+              "protocolAction": "unwrap"
+            }
+          }
+        ],
+        "resource": {
+          "target": "$descriptor.target"
+        }
+      },
+      "execution": {
+        "version": 2,
+        "requireCanonicalSource": true,
+        "settlement": {
+          "directOutput": true
+        },
+        "protectedAddresses": [
+          "$target",
+          "$route.tokenIn",
+          "$route.tokenOut"
+        ],
+        "steps": [
+          {
+            "id": "underlying",
+            "static": true,
+            "call": {
+              "target": "$route.tokenIn",
+              "signature": "function UNDERLYING_ASSET_ADDRESS() view returns (address)",
+              "args": [],
+              "save": {
+                "underlyingAddr": 0
+              }
+            }
+          },
+          {
+            "id": "pool",
+            "static": true,
+            "call": {
+              "target": "$route.tokenIn",
+              "signature": "function POOL() view returns (address)",
+              "args": [],
+              "save": {
+                "poolAddr": 0
+              }
+            }
+          },
+          {
+            "id": "availBal",
+            "static": true,
+            "call": {
+              "target": "$route.tokenIn",
+              "signature": "function balanceOf(address) view returns (uint256)",
+              "args": [
+                "$executor"
+              ],
+              "save": {
+                "userBal": 0
+              }
+            }
+          },
+          {
+            "id": "verifyAndClamp",
+            "math": {
+              "model": "verifyAndClampWithdraw",
+              "inputs": {
+                "underlyingAddr": {
+                  "runtime": "underlyingAddr"
+                },
+                "expectedUnderlying": {
+                  "op": "uint",
+                  "args": [
+                    "$route.tokenOut"
+                  ]
+                },
+                "poolAddr": {
+                  "runtime": "poolAddr"
+                },
+                "expectedPool": {
+                  "op": "uint",
+                  "args": [
+                    "$target"
+                  ]
+                },
+                "amountIn": {
+                  "runtime": "amountIn"
+                },
+                "userBal": {
+                  "runtime": "userBal"
+                }
+              },
+              "outputs": {
+                "okU": "okU",
+                "okP": "okP",
+                "withdrawAmt": "withdrawAmt"
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "okU"
+                  },
+                  "operator": "eq",
+                  "right": 1
+                },
+                {
+                  "left": {
+                    "runtime": "okP"
+                  },
+                  "operator": "eq",
+                  "right": 1
+                },
+                {
+                  "left": {
+                    "runtime": "withdrawAmt"
+                  },
+                  "operator": "gte",
+                  "right": 1
+                }
+              ]
+            }
+          },
+          {
+            "id": "withdraw",
+            "call": {
+              "target": "$target",
+              "signature": "function withdraw(address, uint256, address) returns (uint256)",
+              "args": [
+                "$route.tokenOut",
+                {
+                  "runtime": "withdrawAmt"
+                },
+                "$recipient"
+              ],
+              "save": {
+                "withdrawn": 0
+              }
+            }
+          }
+        ],
+        "effects": [
+          {
+            "kind": "debit",
+            "token": "$route.tokenIn",
+            "account": "$executor",
+            "maximum": {
+              "runtime": "amountIn"
+            }
+          },
+          {
+            "kind": "credit",
+            "token": "$route.tokenOut",
+            "account": "$recipient",
+            "equals": {
+              "runtime": "withdrawn"
+            },
+            "minimum": "$minAmountOut"
+          },
+          {
+            "kind": "unchanged-token",
+            "token": "$route.tokenOut",
+            "account": "$executor",
+            "when": "$externalRecipient"
+          },
+          {
+            "kind": "unchanged-token",
+            "token": "$route.tokenIn",
+            "account": "$recipient",
+            "when": "$externalRecipient"
+          },
+          {
+            "kind": "unchanged-native"
+          }
+        ]
+      },
+      "runtimeMath": {
+        "version": 1,
+        "entries": {
+          "verifyAndClampWithdraw": {
+            "model": "aave:verify-and-clamp-withdraw",
+            "version": 1
+          }
+        },
+        "models": [
+          {
+            "id": "aave:verify-and-clamp-withdraw",
+            "version": 1,
+            "inputs": [
+              "underlyingAddr",
+              "expectedUnderlying",
+              "poolAddr",
+              "expectedPool",
+              "amountIn",
+              "userBal"
+            ],
+            "outputs": [
+              "okU",
+              "okP",
+              "withdrawAmt"
+            ],
+            "operations": [
+              {
+                "name": "okU",
+                "op": "eq",
+                "left": {
+                  "input": "underlyingAddr"
+                },
+                "right": {
+                  "input": "expectedUnderlying"
+                }
+              },
+              {
+                "name": "okP",
+                "op": "eq",
+                "left": {
+                  "input": "poolAddr"
+                },
+                "right": {
+                  "input": "expectedPool"
+                }
+              },
+              {
+                "name": "withdrawAmt",
+                "op": "min",
+                "left": {
+                  "input": "amountIn"
+                },
+                "right": {
+                  "input": "userBal"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "refreshPolicy": "on-touch",
+      "sourceRefreshPolicy": "on-touch",
+      "projection": {
+        "descriptor": {
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenOut"
+            ]
+          }
+        }
+      }
+    }
+  ]
+}

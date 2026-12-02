@@ -50,9 +50,208 @@ function selectCheckpointReuse(args, out, profile) {
   return { enabled, checkpoint };
 }
 
-export async function main(argv = process.argv.slice(2)) {
+async function runParquetReadyMain(args, out) {
+  const root = resolve(args.root ?? dirname(import.meta.dirname));
+  mkdirSync(out, { recursive: true });
+  const status = (value) => {
+    saveJson(out + '/status.json', { ...value, updatedAt: new Date().toISOString() });
+    console.log(JSON.stringify(value));
+  };
+  if (args['auth-status']) {
+    const st = existsSync(out + '/status.json') ? JSON.parse(readFileSync(out + '/status.json', 'utf8')) : { phase: 'not-started' };
+    console.log(JSON.stringify({ phase: st.phase, rows: st.rows ?? 0, pages: st.pages ?? 0 }));
+    return;
+  }
+  if (existsSync(out + '/status.json') && ['ready', 'candidates', 'raw-complete'].includes(JSON.parse(readFileSync(out + '/status.json', 'utf8')).phase)) {
+    console.log('This Parquet Ready run is complete; no additional round started');
+    return;
+  }
+  if (args.table !== undefined && args['parquet-store'] === undefined) {
+    throw new Error('BigQuery Ready.* non-source tables have been retired; omit --table or pass --parquet-store to read from GCS Parquet via Colab A100.');
+  }
+
+  const {
+    DEFAULT_PARQUET_STORE_URI,
+    readParquetStoreManifest,
+    resolveTraceWindowFromParquetStore,
+    runParquetSqlQuery,
+    withColabA100AutoSession,
+  } = await import('../listener/src/searcher/parquet-trace-engine.ts');
+  const storeUri = args['parquet-store'] ?? DEFAULT_PARQUET_STORE_URI;
+  const pageSize = Number(args['page-size']);
+  assert(Number.isInteger(pageSize) && pageSize > 0 && pageSize <= 10000, 'Invalid page size');
+  const concurrency = Number(args.concurrency);
+  assert(Number.isInteger(concurrency) && concurrency > 0 && concurrency <= 24, 'Invalid concurrency');
+
+  const manifest = await readParquetStoreManifest(storeUri);
+  let window;
+  if (args['from-block'] || args['to-block']) {
+    assert(args['from-block'] && args['to-block'], 'Specify both --from-block and --to-block');
+    window = await resolveTraceWindowFromParquetStore({ storeUri, fromBlock: Number(args['from-block']), toBlock: Number(args['to-block']), manifest });
+  } else if (args['from-day'] || args['to-day']) {
+    assert(args['from-day'] && args['to-day'], 'Specify both --from-day and --to-day');
+    window = await resolveTraceWindowFromParquetStore({ storeUri, fromDay: args['from-day'], throughDay: args['to-day'], manifest });
+  } else {
+    window = manifest.window;
+  }
+
+  if (args['raw-only']) {
+    const scoped = await withColabA100AutoSession(() =>
+      runParquetSqlQuery({
+        name: `ready-parquet-raw ${window.fromBlock}..${window.toBlock}`,
+        storeUri,
+        fromBlock: window.fromBlock,
+        toBlock: window.toBlock,
+        manifest,
+        sql: `SELECT block_number, block_hash, transaction_index, tx_hash, receipt_status, from_address, to_address, input, value, traces, logs
+FROM eth_mainnet_raw_window
+ORDER BY block_number, transaction_index, tx_hash
+LIMIT ${pageSize}`,
+      }),
+    );
+    const colabSession = scoped.colabSession ?? scoped.result.colabSession;
+    saveJson(out + '/raw-preview.json', {
+      window,
+      storeUri,
+      jobId: `parquet_raw_${window.fromBlock}_${window.toBlock}`,
+      totalRows: String(scoped.result.rows.length),
+      rows: scoped.result.rows,
+      moreResults: false,
+      ...(colabSession ? { colabSession } : {}),
+    });
+    status({ phase: 'raw-complete', storeUri, rows: scoped.result.rows.length, window, ...(colabSession ? { colabSession } : {}) });
+    return;
+  }
+
+  const profile = JSON.parse(readFileSync(args.profile, 'utf8'));
+  const reuse = args['candidates-only'] ? { enabled: false, checkpoint: null } : selectCheckpointReuse(args, out, profile);
+  const reuseCheckpoint = reuse.checkpoint;
+  const endpoint = JSON.parse(readFileSync(profile.rpcFile, 'utf8')).MAINNET_RPC_URL;
+  assert(typeof endpoint === 'string' && endpoint, 'Missing configured RPC');
+  Object.assign(process.env, {
+    SEARCHER_DRY_RUN: '1', SEARCHER_BLOCKSCAN_SUBMIT: '0', SEARCHER_TEST_DISABLE_DOTENV: '1',
+    MAINNET_RPC_URL: endpoint, SEARCHER_LIVE_RPC_URL: endpoint,
+    BOTVM_ADDRESS: profile.executor, BOTVM_OWNER: profile.wallet, SEARCHER_REBUILD_REVM_TIMEOUT_MS: '60000',
+  });
+  const configuredActivations = args['live-config'] !== undefined
+    ? applyReadyLiveFamilyFlags(root, JSON.parse(readFileSync(args['live-config'], 'utf8')))
+    : null;
+  const { createRebuildWiring, rebuildFamilyInstanceDedupeKey, readyRuleCompatibilityFor, selectorReadyFamilyIds } = await import(pathToFileURL(root + '/listener/src/searcher/universe-rebuild-production.ts'));
+  const { PRODUCTION_STRICT_SHADOW_FAMILY_CAPABILITY_CATALOG: catalog, PRODUCTION_STRICT_SHADOW_FAMILY_LOAD: load } = await import(pathToFileURL(root + '/listener/src/searcher/venues/production-family-composition.ts'));
+  const familyIds = selectorReadyFamilyIds(), selectedFamilies = new Set(familyIds);
+  const readyFamilies = catalog.listAll().filter((family) => selectedFamilies.has(family.plugin.manifest.familyId));
+  const discoveryCatalog = { listAll: () => readyFamilies, matches: (obs) => catalog.matches(obs).filter((m) => selectedFamilies.has(m.familyId)) };
+  const activations = configuredActivations ?? load.plugins.map((m) => m.activation.envKey).filter(Boolean).sort();
+  const identity = { executor: profile.executor, transactionOrigin: profile.wallet };
+  const wiring = createRebuildWiring({ rpcUrl: endpoint, executionIdentity: identity, familyIds, selectorCensus: [] });
+  wiring.readyThrottle?.limitConcurrency(concurrency);
+
+  const pin = { storeUri, window, rows: window.transactions };
+  saveJson(out + '/input-pin.json', pin);
+
+  const scoped = await withColabA100AutoSession(() =>
+    runParquetSqlQuery({
+      name: `ready-parquet-scan ${window.fromBlock}..${window.toBlock}`,
+      storeUri,
+      fromBlock: window.fromBlock,
+      toBlock: window.toBlock,
+      manifest,
+      sql: `SELECT block_number, block_hash, transaction_index, tx_hash, receipt_status, from_address, to_address, input, value, traces, logs
+FROM eth_mainnet_raw_window
+ORDER BY block_number, transaction_index, tx_hash`,
+    }),
+  );
+  const colabSession = scoped.colabSession ?? scoped.result.colabSession;
+  const allRows = scoped.result.rows;
+
+  const byKey = new Map(), opaque = new Map(), selectorCensusByKey = new Map(), selectorCensusHashes = new Map(), selectorEdgesByKey = new Map();
+  const familySignatures = new Map(readyFamilies.map(({ plugin }) => [plugin.manifest.familyId, plugin.discovery?.callPatterns?.[0]?.signature]));
+  const mergeSelectorEdge = (edge) => {
+    assertReadySelectorEdgeObservation(edge);
+    assert.equal(edge.scope.chainId, 1, 'Selector edge chain differs');
+    const key = readySelectorEdgeKey(edge), prior = selectorEdgesByKey.get(key);
+    if (prior && (prior.blockNumber > edge.blockNumber || (prior.blockNumber === edge.blockNumber && readySelectorEdgeFingerprint(prior) <= readySelectorEdgeFingerprint(edge)))) return null;
+    selectorEdgesByKey.set(key, edge);
+    return key;
+  };
+  const mergeSelectorCensus = (census) => {
+    const key = census.chainId + '|' + census.transactionHash, h = selectorCensusFingerprint(census);
+    assert(!selectorCensusHashes.has(key) || selectorCensusHashes.get(key) === h, 'Conflicting selector census for transaction');
+    if (selectorCensusByKey.has(key)) return null;
+    selectorCensusByKey.set(key, census); selectorCensusHashes.set(key, h);
+    return key;
+  };
+  const mergeCandidate = (candidate) => {
+    const key = rebuildFamilyInstanceDedupeKey(candidate), prior = byKey.get(key);
+    const chosen = prior ? wiring.dedupeFamilyCandidates([{ kind: 'startup-candidate', candidate: prior }, { kind: 'startup-candidate', candidate }])[0] : candidate;
+    if (chosen) byKey.set(key, chosen);
+    return key;
+  };
+  const collectOpaque = createOpaqueNominationCollector(discoveryCatalog);
+  const counts = emptyCounts();
+  const observations = [];
+  for (const row of allRows) {
+    const tx = { ...row, traces: Array.isArray(row.traces) ? row.traces : [], logs: Array.isArray(row.logs) ? row.logs : [] };
+    const selectorCensus = readySelectorCensusFromTransaction(tx, { chainId: 1 });
+    mergeSelectorCensus(selectorCensus);
+    const txObs = observationsFromTx(tx, counts, selectorCensus);
+    observations.push(...txObs);
+    const txCandidates = wiring.dedupeFamilyCandidates(txObs).map((candidate) => ({ kind: 'startup-candidate', candidate }));
+    const edgeNominations = txCandidates.flatMap(({ candidate }) => {
+      const signature = familySignatures.get(candidate.familyId);
+      return signature ? [{ familyId: candidate.familyId, signature, candidate }] : [];
+    });
+    for (const edge of readySelectorEdgesFromCensus(selectorCensus, edgeNominations)) mergeSelectorEdge(edge);
+  }
+  for (const candidate of wiring.dedupeFamilyCandidates(observations)) mergeCandidate(candidate);
+  for (const log of observations) collectOpaque(log).forEach(({ key, log: l }) => {
+    if (!opaque.has(key) || opaque.get(key).blockNumber < l.blockNumber) opaque.set(key, l);
+  });
+
+  saveJson(out + '/selector-edges.json', { window, familyIds, status: 'unverified', selectorEdges: [...selectorEdgesByKey.values()] });
+  if (args['candidates-only']) {
+    saveJson(out + '/nominations.json', {
+      window, familyIds, storeUri, colabSession: colabSession ?? null,
+      candidates: [...byKey.values()].map((c) => wiring.encodeCandidateSnapshot(c)),
+      selectorCensus: [...selectorCensusByKey.values()],
+      selectorEdges: [...selectorEdgesByKey.values()],
+      opaque: [...opaque.entries()],
+    });
+    status({ phase: 'candidates', storeUri, rows: allRows.length, familyIds, candidates: byKey.size, opaqueInstances: opaque.size, ...(colabSession ? { colabSession } : {}) });
+    return;
+  }
+
+  const cutoff = await wiring.freezeCanonicalHead(window.toBlock);
+  assert.equal(cutoff.hash.toLowerCase(), window.headHash.toLowerCase(), 'Input maximum block is not canonical');
+  const reverse = await wiring.reverseBindOpaqueCandidates({ observations: [...opaque.values()], cutoff, knownCandidates: [...byKey.values()] });
+  for (const candidate of reverse) mergeCandidate(candidate);
+  const { rebuildUniverse } = await import(pathToFileURL(root + '/listener/src/searcher/universe-rebuild-runner.ts'));
+  const { UniverseRebuildCheckpointStore } = await import(pathToFileURL(root + '/listener/src/searcher/universe-rebuild-checkpoint.ts'));
+  const store = new UniverseRebuildCheckpointStore({ path: out + '/checkpoint.json' });
+  const runId = 'parquet-ready-' + digest({ storeUri, window }).slice(0, 20);
+  const prior = reuseCheckpoint ? await (await store.load() ?? store.inheritReadyFrom(new UniverseRebuildCheckpointStore({ path: resolve(reuseCheckpoint) }))) : await store.load();
+  const full = createRebuildWiring({
+    rpcUrl: endpoint, executionIdentity: identity, startupCandidates: [...byKey.values()],
+    familyIds, selectorCensus: [...selectorCensusByKey.values()],
+    ruleCompatibility: await readyRuleCompatibilityFor(prior?.readyGeneration?.ruleBindings),
+    readyThrottle: wiring.readyThrottle,
+  });
+  const ready = await rebuildUniverse({
+    ...full, store, runId,
+    observationRange: { fromBlock: window.fromBlock, toBlock: cutoff.number },
+    attestationConcurrency: concurrency,
+    resumeCompletedOutcomes: args.resume === true && prior?.inProgressRun?.runId === runId,
+    log: (text) => console.log(text),
+  });
+  saveJson(out + '/result.json', { input: pin, storeUri, colabSession: colabSession ?? null, read: { rows: allRows.length, counts }, nominatedCandidates: byKey.size, cutoff: ready.cutoff, generation: ready.generation, accounting: ready.candidateAccounting });
+  rememberReady(args.profile, out);
+  status({ phase: 'ready', storeUri, rows: allRows.length, cutoff: ready.cutoff, accounting: ready.candidateAccounting, ...(colabSession ? { colabSession } : {}) });
+}
+
+export async function main(argv = process.argv.slice(2), cliOptions = { fromCli: false }) {
   const { values: args } = parseArgs({ args: argv, options: {
     table: { type: 'string' }, project: { type: 'string' }, location: { type: 'string' },
+    'parquet-store': { type: 'string' },
     out: { type: 'string' }, root: { type: 'string' },
     'profile': { type: 'string', default: '/opt/mev-cloud/manual-live/profile.json' },
     'token-stdin': { type: 'boolean' }, 'auth-status': { type: 'boolean' },
@@ -69,6 +268,9 @@ export async function main(argv = process.argv.slice(2)) {
   } });
   assert(args.out && args.out.startsWith('/'), '--out must be an absolute dedicated run directory');
   const out = resolve(args.out), tokenFile = out + '/bigquery-auth.json';
+  if (cliOptions.fromCli || args['parquet-store'] !== undefined) {
+    return runParquetReadyMain(args, out);
+  }
   if (args['token-stdin']) {
     assert(existsSync(out), 'Run directory missing');
     let token = ''; for await (const chunk of process.stdin) token += chunk;
@@ -425,7 +627,7 @@ export async function main(argv = process.argv.slice(2)) {
 }
 
 if (process.argv[1] && pathToFileURL(realpathSync(process.argv[1])).href === import.meta.url) {
-  main().then(() => process.exit(0)).catch(error => {
+  main(process.argv.slice(2), { fromCli: true }).then(() => process.exit(0)).catch(error => {
     const message = String(error?.message ?? error).replace(/https?:\/\/[^\s"']+/g, '[REDACTED_URL]');
     const index = process.argv.indexOf('--out'), out = index < 0 ? undefined : process.argv[index + 1];
     if (out?.startsWith('/') && existsSync(out + '/input-pin.json')) {

@@ -23,7 +23,8 @@ export type StartupExecutionPreflight = ReturnType<typeof createBlockScanStartup
 /** This narrow capability builds unsigned price simulation input. It is not a
  * StrictProductionRuntimeSession and must never reach Solver or submission. */
 export type StartupQuoteLegSession = Pick<StrictProductionRuntimeSession,
-  "buildRuntimeAmountLeg"|"executionVariantIds"|"confirmExecutionVariant"> & {
+  "buildRuntimeAmountLeg"|"executionVariantIds"> & {
+  confirmExecutionVariant(edge:TokenEdge,variantId:string,unambiguousWinner?:boolean):void;
   ownsExecutionVariant?(edge:TokenEdge,variantId:string):boolean;
   hasUnresolvedVariants?(edge:TokenEdge):boolean;
 };
@@ -116,7 +117,7 @@ export function createBlockScanStartupExecutionPreflight(input: {
     async quoteEffective(work: {
       edge: TokenEdge; amountIn: bigint; source: CanonicalSource; reference: EffectiveAmountReference;
       maxInputPathHops: number; entryTokens?: ReadonlySet<string>; edges: readonly TokenEdge[]; control: AdapterWorkControl;
-      prepareQuote(ids: ReadonlySet<string>): Promise<void>;
+      prepareQuote(ids: ReadonlySet<string>): Promise<void> | void;
       sessionFor(edge: TokenEdge): StartupQuoteLegSession;
     }): Promise<StartupEffectiveQuote | undefined> {
       const maxInputPathHops = effectiveInputPathHops(work.maxInputPathHops);
@@ -161,7 +162,8 @@ export function createBlockScanStartupExecutionPreflight(input: {
         throw startupPriceRevert(work,prior.observation);
       }
       const selected = [...reference.path.map(row => graph.get(row.edgeId)!), edge];
-      await work.prepareQuote(new Set(selected.map(blockScanEdgeKey)));
+      const pendingPrep = work.prepareQuote(new Set(selected.map(blockScanEdgeKey)));
+      if (pendingPrep) await pendingPrep;
       open();
       const compile = (value:TokenEdge, variantId?:string) => {
         const leg = work.sessionFor(value).buildRuntimeAmountLeg({ edge: value, executor: input.executor, runtimeEvidence: [], variantId });
@@ -218,11 +220,13 @@ export function createBlockScanStartupExecutionPreflight(input: {
         }
         if (!runResult.failure) uncertainRevert = true;
       }
+      let unambiguousVariantWinner = variantIds.length === 1;
       if (!prefixOrFundingFailure && variantIds.length > 1 && successes.length > 0) {
         const adjudication = adjudicateProgramTrials(successes, { edgeKey: edgeId });
         if (adjudication.kind !== "none") {
           result = adjudication.winner.result;
           usedVariant = adjudication.winner.variantId;
+          unambiguousVariantWinner = adjudication.kind === "unique" || adjudication.kind === "highest-output";
         }
       }
       uncompiled ||= session.hasUnresolvedVariants?.(edge)===true;
@@ -261,7 +265,7 @@ export function createBlockScanStartupExecutionPreflight(input: {
           executionVerification: rows.at(-1)!.executionVerification!,
           inputReference: Object.freeze({ amountIn: target.amountIn, path: Object.freeze(rows.slice(0, -1)) }) });
       }
-      if(priced && usedVariant!==undefined) session.confirmExecutionVariant(edge,usedVariant);
+      if(priced && usedVariant!==undefined) session.confirmExecutionVariant(edge,usedVariant,unambiguousVariantWinner);
       const observation = Object.freeze({ sourceBlock: source.number, sourceBlockHash: source.hash,
         generation: source.generation, edgeId, instanceKey, mode: "observe-only", filterApplied: false,
         pricingMethod: "startup-simulation", expectedAmountIn: String(work.amountIn), expectedAmountOut: null,

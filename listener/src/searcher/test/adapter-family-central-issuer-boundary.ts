@@ -29,8 +29,6 @@ const LISTENER_ROOT = resolve(HERE, "../../..");
 const FAMILY_DIRECTORIES = [
   resolve(LISTENER_ROOT, "src/searcher/venues/swaps"),
   resolve(LISTENER_ROOT, "src/searcher/venues/protocols"),
-  resolve(LISTENER_ROOT, "src/searcher/venues/funding"),
-  resolve(LISTENER_ROOT, "src/searcher/venues/credit"),
 ] as const;
 const PRODUCTION_ENTRIES = resolve(
   LISTENER_ROOT,

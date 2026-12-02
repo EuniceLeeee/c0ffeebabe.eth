@@ -1,3 +1,4 @@
+import {selectorExecutionPrograms,selectorProgramProjection} from "../listener/src/searcher/venues/selector-program-role.ts";
 // Offline bridge, not a discovery engine or launcher. First run the unmodified
 // independent-trace-edges CLI with --live-selectors-only. Its original receipt
 // and complete edges.json are the evidence; the price table is just a projection.
@@ -16,20 +17,21 @@ import {sealSqlLiveInput} from '../listener/src/searcher/sql-live-input-cli.ts';
 import {loadLiveSqlTables,readSqlFundingRows} from '../listener/src/searcher/sql-live-tables.ts';
 import {poolIdLayouts} from './selector-sql-sources/trace-pool-id.mjs';
 import {assertPinnedFundingWindow} from './selector-live-funding-export.mjs';
-import {enabledConversionDefinitions} from './selector-live-conversions.mjs';
+import {enabledConversionDefinitions,enabledDiscoveryDefinitions} from './selector-live-conversions.mjs';
 import {compileSqlExecutionParamPlan} from './selector-execution-param-plan.mjs';
 
 const sha=data=>createHash('sha256').update(data).digest('hex');
 const json=x=>JSON.stringify(x)+'\n';
 const addr=x=>typeof x==='string'&&/^0x[0-9a-f]{40}$/.test(x);
 const word=x=>typeof x==='string'&&/^0x[0-9a-f]{64}$/.test(x);
+const hexBytes=x=>typeof x==='string'&&x.length<=8194&&/^0x(?:[0-9a-f]{2})*$/.test(x);
 const zero='0x'+'0'.repeat(40);
 const key=r=>JSON.stringify([r.selector,r.poolAddress,r.poolId,r.tokenIn,r.tokenOut]);
 const physical=r=>JSON.stringify([r.selector,r.poolAddress,r.poolId]);
 const sourceRef=x=>({selector:x.selector,poolAddress:x.poolAddress,poolId:x.poolId,tokenIn:x.tokenIn,tokenOut:x.tokenOut});
-const registry = () => new Map(enabledConversionDefinitions().map(definition => [definition.selector, definition]));
+const registry = (discovery=false) => new Map((discovery?enabledDiscoveryDefinitions():enabledConversionDefinitions()).map(definition => [definition.selector, definition]));
 function inspectProgram(p){
-  const n=p.binding?.nomination??{}, s=p.binding?.stateBinding??{}, args=p.parameters??[];
+  const n=selectorProgramProjection(p)?.nomination??{}, s=selectorProgramProjection(p)?.stateBinding??{}, args=p.parameters??[];
   const namespace=[...new Set([n.poolNamespace,s.poolNamespace].filter(Boolean))];
   return {namespace,resourceId:!!(namespace.length||n.poolIdPath||n.poolIdLogs?.length||args.some(a=>a.role==='poolId')),
     assetId:!!(n.tokenInIdPath||n.tokenOutIdPath||args.some(a=>['tokenInId','tokenOutId'].includes(a.role)))};
@@ -58,16 +60,17 @@ function projector(prior,defs,{legacyCoordinates=false}={}){
   function add(r,rowIndex){
     source++;
     const d=defs.get(r.selector);
-    assert(d,'SQL output does not match the current enabled swap/protocol selectors');
+    assert(d,'SQL output does not match the pinned discovery selector registry');
     assert(r.verified===false&&r.observedTargetSelector===true&&r.example&&word(r.example.txHash)&&addr(r.example.selectorTarget)&&
       typeof r.example.callPath==='string'&&Array.isArray(r.evidenceTypes)&&r.evidenceTypes.includes(r.example.evidence),'missing independent discovery evidence');
     const observedAddress=legacyCoordinates?r.poolAddress:r.example.observedPoolAddress;
     const shared=observedSharedEntry(r);
     const target=legacyCoordinates&&shared?r.example.selectorTarget:r.poolAddress;
     const canonical={...r,poolAddress:target};
-    const priorRows=byKey.get(key(canonical))??[],shapes=(d.programs??[]).map(inspectProgram);
+    const priorRows=byKey.get(key(canonical))??[];
     const reject=reason=>rejected.push({rowIndex,...sourceRef(r),reason,priorIds:priorRows.map(p=>p.candidateInstanceKey),
       observations:r.observations,example:r.example}); // rowIndex also links to the untouched source row
+    const shapes=(selectorExecutionPrograms(d)??[]).map(inspectProgram);
     if(!addr(r.poolAddress)||r.poolAddress===zero||!addr(r.tokenIn)||!addr(r.tokenOut)||r.tokenIn===r.tokenOut||
       !(r.poolId===null||word(r.poolId)))return reject('invalid-or-unrepresented-pool-or-asset-coordinates');
     // Legacy shared-pool layouts bound every observation to a single emitter
@@ -107,8 +110,10 @@ function projector(prior,defs,{legacyCoordinates=false}={}){
           aliases.push({previous:p.candidateInstanceKey,current:candidateInstanceKey});
       }
     }
-    const annotations=r.paramConsensus===undefined?{}:
-      {executionParamEvidence:parseSqlExecutionParamEvidence(r,d)};
+    const rawHookData=r.hookData!==undefined?r.hookData:r.example?.hookData;
+    assert(rawHookData===undefined||rawHookData===null||hexBytes(rawHookData),'invalid discovered hookData bytes');
+    const annotations={...(rawHookData!=null?{hookData:rawHookData}:{}),
+      ...(r.paramConsensus===undefined?{}:{executionParamEvidence:parseSqlExecutionParamEvidence(r,d)})};
     accepted.push({candidateInstanceKey,...coords,...annotations});
   }
   return {add,finish(){assert.equal(accepted.length+rejected.length,source);return {accepted,rejected,preserved,aliases};}};
@@ -132,7 +137,7 @@ function parseSqlExecutionParamEvidence(r,definition){
     executionContracts.set(definition,contract);
   }
   assert.equal(p.definitionSha256,contract.digest,'execution JSON differs from the one used by SQL');
-  assert(Array.isArray(p.recipes)&&p.recipes.length===definition.programs.length,'execution recipe count differs');
+  assert(Array.isArray(p.recipes)&&p.recipes.length===selectorExecutionPrograms(definition).length,'execution recipe count differs');
   for(const [i,x] of p.recipes.entries()){
     assert(x.index===i&&Array.isArray(x.observed)&&Array.isArray(x.missing),'invalid execution evidence recipe');
     const keys=new Set();
@@ -148,8 +153,8 @@ function parseSqlExecutionParamEvidence(r,definition){
   assert(word(e.txHash)&&typeof e.callPath==='string','execution evidence lacks a transaction and call path');
   return {consensus,...p,txHash:e.txHash,callPath:e.callPath,innerSwapPath:e.innerSwapPath??null};
 }
-export function projectIndependentRows(rows,prior,defs=registry()){
-  const p=projector(prior,defs),seen=new Set();
+export function projectIndependentRows(rows,prior,defs){
+  const p=projector(prior,defs??registry(true)),seen=new Set();
   for(const [i,r] of rows.entries()){const k=key(r);assert(!seen.has(k),'duplicate upstream discovery key');seen.add(k);p.add(r,i);}
   return p.finish();
 }
@@ -201,11 +206,16 @@ export async function exportIndependentLive({upstream,upstreamSha256,previous,pr
   const mb=await pinned(upstream,upstreamSha256),m=JSON.parse(mb),window=windowOf(m.window);
   const fixedSource=m.sourceSnapshotAt===undefined?undefined:{snapshotAt:m.sourceSnapshotAt};
   const declaredSql=m.filtered?.sqlSha256??m.sqlSha256;
+  const hasFamilyDiscovery=Object.hasOwn(m,'familyDiscoveryVersion');
+  if(hasFamilyDiscovery)assert([1,2].includes(m.familyDiscoveryVersion),'unsupported family discovery version');
+  const familyDiscovery=hasFamilyDiscovery?m.familyDiscoveryVersion:false;
+  if(m.filtered&&Object.hasOwn(m.filtered,'familyDiscoveryVersion'))
+    assert.equal(m.filtered.familyDiscoveryVersion,m.familyDiscoveryVersion,'archived discovery versions differ');
   // Offline re-open of old sealed receipts only. Never use an alternate
   // query or follow-up RPC to upgrade evidence that wasn't in that receipt.
   let sql,legacyCoordinates=false,executionParams=false;
   for(const [params,legacy] of [[!!fixedSource,false],[false,false],[false,true]].filter((v,i,a)=>a.findIndex(x=>x[0]===v[0]&&x[1]===v[1])===i)){
-    const candidate=await renderIndependentTraceEdges(m.window,{liveSelectorsOnly:true,executionParams:params,legacyCoordinates:legacy,fixedSource});
+    const candidate=await renderIndependentTraceEdges(m.window,{liveSelectorsOnly:true,executionParams:params,legacyCoordinates:legacy,fixedSource,familyDiscovery});
     if(sha(candidate)===declaredSql){sql=candidate;executionParams=params;legacyCoordinates=legacy;break;}
   }
   assert(sql,'discovery SQL/registry/activation mismatch');
@@ -213,7 +223,7 @@ export async function exportIndependentLive({upstream,upstreamSha256,previous,pr
   if(archive){
     assert(['all','filtered'].includes(m.mode)&&typeof m.edgeFile==='string'&&m.edgeFile.length,'invalid archive format');
     assert.equal(sha(sql),m.filtered.sqlSha256,'archived filter differs from production SQL/activation');
-    assert.equal(sha(await renderIndependentTraceEdges(m.window,{legacyCoordinates,executionParams,fixedSource})),m.fullSqlSha256,'archived full discovery SQL differs');
+    assert.equal(sha(await renderIndependentTraceEdges(m.window,{legacyCoordinates,executionParams,fixedSource,familyDiscovery})),m.fullSqlSha256,'archived full discovery SQL differs');
   }else{
     assert.equal(m.liveSelectorsOnly,true,'an actual filtered discovery receipt is required');
     assert.equal(sha(sql),m.sqlSha256,'discovery SQL/registry/activation mismatch');
@@ -237,7 +247,9 @@ export async function exportIndependentLive({upstream,upstreamSha256,previous,pr
     assert.equal(doc.sourceSnapshotAt,m.sourceSnapshotAt,'funding and discovery trace snapshots differ');
   }
   const funds=doc&&readSqlFundingRows(doc,window);
-  const defs=registry(),project=projector(prior,defs,{legacyCoordinates});
+  // Export from the same enabled registry as the signed-off query version.
+  // The downstream consumer still owns execution eligibility.
+  const defs=registry(!!familyDiscovery),project=projector(prior,defs,{legacyCoordinates});
   const ah=createHash('sha256'),fh=createHash('sha256');let last='',rawRows=0,source=0,obs=0;
   const rawHash=createHash('sha256'),bytes=createReadStream(raw).compose(new Transform({
     transform(chunk,_encoding,next){rawHash.update(chunk);next(null,chunk);}
@@ -270,6 +282,7 @@ export async function exportIndependentLive({upstream,upstreamSha256,previous,pr
   await save(out,'direction-id-aliases.jsonl.gz',gzipSync(aliases.map(json).join('')));
   await save(out,'rejected.jsonl.gz',gzipSync(rejected.map(json).join('')));
   const result={format:'independent-live-projection/v1',upstreamSha256,sourceName,sourceEdgesSha256:m.edgesSha256,sqlSha256:sha(sql),previousSha256,
+    ...(hasFamilyDiscovery?{familyDiscoveryVersion:m.familyDiscoveryVersion}:{}),
     ...(fixedSource?{sourceSnapshotAt:fixedSource.snapshotAt}:{}),
     fundingSha256,...window,rawRows,keySha256,filteredKeySha256,source,previousDirectionAliases:aliases.length,accepted:accepted.length,rejected:rejected.length,preserved,fundingOffers:funds?.length??null,
     rejectionCounts:Object.fromEntries([...new Set(rejected.map(r=>r.reason))].map(k=>[k,rejected.filter(r=>r.reason===k).length]))};

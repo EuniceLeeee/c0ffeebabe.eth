@@ -1,0 +1,28 @@
+{
+  "format": "selector-program/v1",
+  "id": "unwrap-variable-rate",
+  "route": {
+    "protocolAction": "unwrap"
+  },
+  "protectedAddresses": [
+    "$target",
+    "$route.tokenOut"
+  ],
+  "callerOnlyError": "unwrap pays executor only",
+  "steps": [
+    {
+      "id": "convert",
+      "call": {
+        "target": "$target",
+        "signature": "function unwrap(uint256)",
+        "args": [
+          {
+            "runtime": "amountIn"
+          }
+        ]
+      }
+    }
+  ],
+  "creditAccount": "$recipient",
+  "unchangedNative": true
+}

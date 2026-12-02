@@ -1,0 +1,718 @@
+{
+  "format": "selector-program/v1",
+  "id": "solidly-stable-swap",
+  "resourceValues": null,
+  "projection": {
+    "descriptor": {
+      "pool": {
+        "op": "lower",
+        "args": [
+          {
+            "op": "address",
+            "args": [
+              "$target"
+            ]
+          }
+        ]
+      },
+      "token0": "$binding.token0",
+      "token1": "$binding.token1",
+      "quoteModel": {
+        "kind": "solidly-stable"
+      }
+    }
+  },
+  "routes": {
+    "target": {
+      "op": "get",
+      "args": [
+        "$descriptor",
+        "pool"
+      ]
+    },
+    "directions": [
+      {
+        "id": "zero-for-one",
+        "enabled": true,
+        "tokenIn": {
+          "op": "get",
+          "args": [
+            "$descriptor",
+            "token0"
+          ]
+        },
+        "tokenOut": {
+          "op": "get",
+          "args": [
+            "$descriptor",
+            "token1"
+          ]
+        },
+        "taxonomy": {
+          "slotKind": "swap"
+        },
+        "fields": {
+          "pool": {
+            "op": "get",
+            "args": [
+              "$descriptor",
+              "pool"
+            ]
+          }
+        }
+      },
+      {
+        "id": "one-for-zero",
+        "enabled": true,
+        "tokenIn": {
+          "op": "get",
+          "args": [
+            "$descriptor",
+            "token1"
+          ]
+        },
+        "tokenOut": {
+          "op": "get",
+          "args": [
+            "$descriptor",
+            "token0"
+          ]
+        },
+        "taxonomy": {
+          "slotKind": "swap"
+        },
+        "fields": {
+          "pool": {
+            "op": "get",
+            "args": [
+              "$descriptor",
+              "pool"
+            ]
+          }
+        }
+      }
+    ],
+    "venue": {
+      "kind": "address-pool",
+      "pool": {
+        "op": "lower",
+        "args": [
+          {
+            "op": "address",
+            "args": [
+              {
+                "op": "get",
+                "args": [
+                  "$descriptor",
+                  "pool"
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "checks": [
+      {
+        "assert": {
+          "op": "and",
+          "args": [
+            {
+              "op": "ne",
+              "args": [
+                {
+                  "op": "address",
+                  "args": [
+                    {
+                      "op": "get",
+                      "args": [
+                        "$descriptor",
+                        "pool"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "address",
+                  "args": [
+                    "0x0000000000000000000000000000000000000000"
+                  ]
+                }
+              ]
+            },
+            {
+              "op": "ne",
+              "args": [
+                {
+                  "op": "address",
+                  "args": [
+                    {
+                      "op": "get",
+                      "args": [
+                        "$descriptor",
+                        "token0"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "address",
+                  "args": [
+                    {
+                      "op": "get",
+                      "args": [
+                        "$descriptor",
+                        "token1"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "op": "eq",
+              "args": [
+                {
+                  "op": "get",
+                  "args": [
+                    {
+                      "op": "get",
+                      "args": [
+                        "$descriptor",
+                        "quoteModel"
+                      ]
+                    },
+                    "kind"
+                  ]
+                },
+                "solidly-stable"
+              ]
+            }
+          ]
+        },
+        "error": "solidly incompatible descriptor"
+      }
+    ]
+  },
+  "execution": {
+    "version": 2,
+    "settlement": {
+      "directOutput": true,
+      "settleOutput": {
+        "version": 1,
+        "steps": [
+          {
+            "id": "transferInput",
+            "call": {
+              "target": "$route.tokenIn",
+              "signature": "function transfer(address,uint256) returns(bool)",
+              "args": [
+                "$descriptor.pool",
+                {
+                  "runtime": "amountIn"
+                }
+              ]
+            }
+          },
+          {
+            "id": "deliverDebt",
+            "call": {
+              "target": "$descriptor.pool",
+              "signature": "function swap(uint256,uint256,address,bytes)",
+              "args": [
+                {
+                  "op": "if",
+                  "args": [
+                    {
+                      "op": "eq",
+                      "args": [
+                        "$route.direction",
+                        "zero-for-one"
+                      ]
+                    },
+                    {
+                      "op": "uint",
+                      "args": [
+                        "0"
+                      ]
+                    },
+                    {
+                      "runtime": "settlementDebt"
+                    }
+                  ]
+                },
+                {
+                  "op": "if",
+                  "args": [
+                    {
+                      "op": "eq",
+                      "args": [
+                        "$route.direction",
+                        "zero-for-one"
+                      ]
+                    },
+                    {
+                      "runtime": "settlementDebt"
+                    },
+                    {
+                      "op": "uint",
+                      "args": [
+                        "0"
+                      ]
+                    }
+                  ]
+                },
+                "$recipient",
+                "0x"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "protectedAddresses": {
+      "op": "concat",
+      "args": []
+    },
+    "requireCanonicalSource": true,
+    "contextChecks": [
+      {
+        "condition": {
+          "op": "eq",
+          "args": [
+            "$descriptor.quoteModel.kind",
+            "solidly-stable"
+          ]
+        },
+        "error": "unexpected pair quote model for execution"
+      }
+    ],
+    "steps": [
+      {
+        "id": "checkStable",
+        "static": true,
+        "call": {
+          "target": "$descriptor.pool",
+          "signature": "function stable() view returns (bool)",
+          "args": [],
+          "save": {
+            "isStable": 0
+          },
+          "checks": [
+            {
+              "left": {
+                "runtime": "isStable"
+              },
+              "operator": "eq",
+              "right": 1
+            }
+          ]
+        }
+      },
+      {
+        "id": "balanceBefore",
+        "call": {
+          "target": "$route.tokenIn",
+          "signature": "function balanceOf(address) view returns(uint256)",
+          "args": [
+            "$descriptor.pool"
+          ],
+          "save": {
+            "beforeCredit": 0
+          }
+        },
+        "static": true
+      },
+      {
+        "id": "transferInput",
+        "call": {
+          "target": "$route.tokenIn",
+          "signature": "function transfer(address,uint256) returns(bool)",
+          "args": [
+            "$descriptor.pool",
+            {
+              "runtime": "amountIn"
+            }
+          ]
+        }
+      },
+      {
+        "id": "balanceAfter",
+        "call": {
+          "target": "$route.tokenIn",
+          "signature": "function balanceOf(address) view returns(uint256)",
+          "args": [
+            "$descriptor.pool"
+          ],
+          "save": {
+            "afterCredit": 0
+          }
+        },
+        "static": true
+      },
+      {
+        "id": "credit",
+        "math": {
+          "model": "delta",
+          "inputs": {
+            "before": {
+              "runtime": "beforeCredit"
+            },
+            "after": {
+              "runtime": "afterCredit"
+            }
+          },
+          "outputs": {
+            "delta": "pairCredit"
+          }
+        }
+      },
+      {
+        "id": "quoteStable",
+        "static": true,
+        "call": {
+          "target": "$descriptor.pool",
+          "signature": "function getAmountOut(uint256,address) view returns (uint256)",
+          "args": [
+            {
+              "runtime": "pairCredit"
+            },
+            "$route.tokenIn"
+          ],
+          "save": {
+            "grossOutput": 0
+          },
+          "checks": [
+            {
+              "left": {
+                "runtime": "grossOutput"
+              },
+              "operator": "gte",
+              "right": 1
+            }
+          ]
+        }
+      },
+      {
+        "id": "swapOut",
+        "call": {
+          "target": "$descriptor.pool",
+          "signature": "function swap(uint256,uint256,address,bytes)",
+          "args": [
+            {
+              "op": "if",
+              "args": [
+                {
+                  "op": "eq",
+                  "args": [
+                    "$route.direction",
+                    "zero-for-one"
+                  ]
+                },
+                {
+                  "op": "uint",
+                  "args": [
+                    "0"
+                  ]
+                },
+                {
+                  "runtime": "grossOutput"
+                }
+              ]
+            },
+            {
+              "op": "if",
+              "args": [
+                {
+                  "op": "eq",
+                  "args": [
+                    "$route.direction",
+                    "zero-for-one"
+                  ]
+                },
+                {
+                  "runtime": "grossOutput"
+                },
+                {
+                  "op": "uint",
+                  "args": [
+                    "0"
+                  ]
+                }
+              ]
+            },
+            "$recipient",
+            "0x"
+          ]
+        }
+      }
+    ],
+    "effects": [
+      {
+        "kind": "debit",
+        "token": {
+          "op": "get",
+          "args": [
+            "$route",
+            "tokenIn"
+          ]
+        },
+        "account": "$executor",
+        "equals": {
+          "runtime": "amountIn"
+        }
+      },
+      {
+        "kind": "credit",
+        "token": {
+          "op": "get",
+          "args": [
+            "$route",
+            "tokenOut"
+          ]
+        },
+        "account": "$recipient"
+      },
+      {
+        "kind": "unchanged-native"
+      }
+    ],
+    "framedSettlement": {
+      "version": 1,
+      "recipient": "target",
+      "debtInput": true,
+      "expectedOutput": {
+        "quoteOutput": "amountOut"
+      },
+      "frame": {
+        "call": {
+          "target": "$descriptor.pool",
+          "signature": "function swap(uint256,uint256,address,bytes)",
+          "args": [
+            {
+              "op": "if",
+              "args": [
+                {
+                  "op": "eq",
+                  "args": [
+                    "$route.direction",
+                    "zero-for-one"
+                  ]
+                },
+                {
+                  "op": "uint",
+                  "args": [
+                    "0"
+                  ]
+                },
+                {
+                  "quoteOutput": "poolAmountOut"
+                }
+              ]
+            },
+            {
+              "op": "if",
+              "args": [
+                {
+                  "op": "eq",
+                  "args": [
+                    "$route.direction",
+                    "zero-for-one"
+                  ]
+                },
+                {
+                  "quoteOutput": "poolAmountOut"
+                },
+                {
+                  "op": "uint",
+                  "args": [
+                    "0"
+                  ]
+                }
+              ]
+            },
+            "$executor"
+          ],
+          "dataArgument": 3
+        },
+        "callback": {
+          "signature": "function uniswapV2Call(address,uint256,uint256,bytes)",
+          "dataArgument": 3,
+          "arguments": [
+            {
+              "index": 0,
+              "name": "pairCaller",
+              "encoding": "word",
+              "equals": "$executor"
+            },
+            {
+              "index": 1,
+              "name": "amountZero",
+              "encoding": "word",
+              "equals": {
+                "op": "if",
+                "args": [
+                  {
+                    "op": "eq",
+                    "args": [
+                      "$route.direction",
+                      "zero-for-one"
+                    ]
+                  },
+                  {
+                    "op": "uint",
+                    "args": [
+                      "0"
+                    ]
+                  },
+                  {
+                    "runtime": "grossOutput"
+                  }
+                ]
+              }
+            },
+            {
+              "index": 2,
+              "name": "amountOne",
+              "encoding": "word",
+              "equals": {
+                "op": "if",
+                "args": [
+                  {
+                    "op": "eq",
+                    "args": [
+                      "$route.direction",
+                      "zero-for-one"
+                    ]
+                  },
+                  {
+                    "runtime": "grossOutput"
+                  },
+                  {
+                    "op": "uint",
+                    "args": [
+                      "0"
+                    ]
+                  }
+                ]
+              }
+            }
+          ],
+          "captures": {
+            "grossOutput": {
+              "quoteOutput": "poolAmountOut"
+            },
+            "netReceipt": {
+              "quoteOutput": "amountOut"
+            }
+          },
+          "steps": [
+            {
+              "id": "continuePayment",
+              "continuation": {
+                "debt": {
+                  "runtime": "amountIn"
+                },
+                "output": {
+                  "runtime": "netReceipt"
+                }
+              }
+            }
+          ],
+          "alternativeSignatures": [
+            "function nomiswapCall(address,uint256,uint256,bytes)"
+          ]
+        }
+      }
+    }
+  },
+  "runtimeMath": {
+    "version": 1,
+    "entries": {
+      "delta": {
+        "model": "univ2:received-balance-delta",
+        "version": 1
+      }
+    },
+    "models": [
+      {
+        "id": "univ2:received-balance-delta",
+        "version": 1,
+        "inputs": [
+          "before",
+          "after"
+        ],
+        "outputs": [
+          "delta"
+        ],
+        "operations": [
+          {
+            "name": "delta",
+            "op": "sub",
+            "left": {
+              "input": "after"
+            },
+            "right": {
+              "input": "before"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "quoteOutput": {
+    "version": 1,
+    "steps": [
+      {
+        "id": "checkStable",
+        "static": true,
+        "call": {
+          "target": "$descriptor.pool",
+          "signature": "function stable() view returns (bool)",
+          "args": [],
+          "save": {
+            "isStable": 0
+          },
+          "checks": [
+            {
+              "left": {
+                "runtime": "isStable"
+              },
+              "operator": "eq",
+              "right": 1
+            }
+          ]
+        }
+      },
+      {
+        "id": "amount",
+        "static": true,
+        "call": {
+          "target": "$descriptor.pool",
+          "signature": "function getAmountOut(uint256,address) view returns (uint256)",
+          "args": [
+            {
+              "runtime": "amountIn"
+            },
+            "$route.tokenIn"
+          ],
+          "save": {
+            "amountOut": 0
+          }
+        }
+      }
+    ],
+    "result": {
+      "runtime": "amountOut"
+    },
+    "exports": {
+      "poolAmountOut": {
+        "runtime": "amountOut"
+      },
+      "amountOut": {
+        "runtime": "amountOut"
+      }
+    }
+  },
+  "sourceRefreshPolicy": null
+}

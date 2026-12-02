@@ -7,15 +7,17 @@ import {createHash} from 'node:crypto';
 import {normalizeSelectorNativeExecutionDefinition,freezeSelectorNative} from './selector-native-definition.js';
 import {compileSqlExecutionParamPlan} from './selector-native-execution-param-plan.js';
 
+import {
+  assertVerifiedSelectorSourceCall,
+  coordinateMatch,
+  recordIssuedSelectorSourceCall,
+  type VerifiedSelectorSourceCall,
+} from './selector-source-call-witness-seal.js';
+
+export { assertVerifiedSelectorSourceCall, type VerifiedSelectorSourceCall };
+
 type SourceRpc={send:(method:WitnessMethod|'debug_traceTransaction',params:unknown[],signal?:AbortSignal)=>Promise<unknown>};
 type Locator={readonly txHash:string;readonly callPath:string;readonly edge:Edge;readonly source:CanonicalSource;readonly signal?:AbortSignal};
-export type VerifiedSelectorSourceCall=Readonly<{
-  chainId:1;txHash:string;callPath:string;blockNumber:number;blockHash:string;selector:string;poolAddress:string;poolId:string|null;
-  tokenIn:string;tokenOut:string;actor:string;calldata:string;receiptIndices:readonly number[];amountIn:string;amountOut:string;
-  discoveryRuleHash:string;
-  poolNamespace:string|null;executionParamEvidence:unknown;
-}>;
-const issued=new WeakMap<VerifiedSelectorSourceCall,CanonicalSource>();
 const address=/^0x[0-9a-f]{40}$/, hash=/^0x[0-9a-f]{64}$/, bytes=/^0x(?:[0-9a-f]{2})*$/;
 function need(ok:unknown,reason:string):asserts ok{if(!ok)throw Error('selector source witness: '+reason);}
 function record(v:unknown):Record<string,any>{need(v&&typeof v==='object'&&!Array.isArray(v),'invalid RPC object');return v as Record<string,any>;}
@@ -77,14 +79,6 @@ async function recognizer(selector:string){
 // its requested source below; this cache grants no historical/reorg reuse.
 // Running releases are immutable, and a different release has a new module URL.
 const methods=new Map<string,ReturnType<typeof recognizer>>();
-function coordinateMatch(x:VerifiedSelectorSourceCall,e:Edge){return e.chainId===x.chainId&&e.selector===x.selector&&
-  e.poolAddress===x.poolAddress&&(e.poolId??null)===x.poolId&&(e.poolNamespace==null||e.poolNamespace===x.poolNamespace)&&e.tokenIn===x.tokenIn&&e.tokenOut===x.tokenOut&&e.tokenInId==null&&e.tokenOutId==null;}
-export function assertVerifiedSelectorSourceCall(proof:VerifiedSelectorSourceCall,ref:{edge:Edge;source:CanonicalSource;discoveryRuleHash?:string}){
-  const pin=issued.get(proof);need(pin&&pin.number===ref.source.number&&pin.hash===ref.source.hash&&pin.generation===ref.source.generation&&coordinateMatch(proof,ref.edge),
-    'unissued, mismatched or stale source witness');
-  if(ref.discoveryRuleHash!==undefined)need(/^[0-9a-f]{64}$/.test(ref.discoveryRuleHash)&&proof.discoveryRuleHash===ref.discoveryRuleHash,
-    'source witness uses another Family discovery rule');
-}
 /** The SQL reference only locates a mined transaction. Asset/recipe claims in the row do not enter discovery. */
 export function createSelectorSourceCallWitnessReader(rpc:SourceRpc){
   return async({txHash,callPath,edge,source,signal}:Locator):Promise<VerifiedSelectorSourceCall>=>{
@@ -116,5 +110,5 @@ export function createSelectorSourceCallWitnessReader(rpc:SourceRpc){
   const proof=Object.freeze({chainId:1 as const,txHash,callPath,blockNumber:n,blockHash:String(tx.blockHash),selector:r!.selector,poolAddress:r!.poolAddress,
     poolId:r!.poolId??null,tokenIn:r!.tokenIn,tokenOut:r!.tokenOut,actor:action.sender,calldata:action.input,receiptIndices:Object.freeze(ids),
     amountIn:r!.amountPayerInRaw!,amountOut:r!.amountReceivedOutRaw!,discoveryRuleHash,poolNamespace,executionParamEvidence});
-  need(coordinateMatch(proof,edge),'edge differs from independent action');signal?.throwIfAborted();issued.set(proof,Object.freeze({...source}));return proof;
+  need(coordinateMatch(proof,edge),'edge differs from independent action');signal?.throwIfAborted();return recordIssuedSelectorSourceCall(proof,source);
 };}
