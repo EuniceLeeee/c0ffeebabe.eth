@@ -16,7 +16,7 @@ import { selectorNativeProgramKey, type SelectorNativeExecutionDefinition } from
 import type { CanonicalSource } from "./venues/adapter-request-program.js";
 import { sqlTrialVariantId, sqlSourceTemplateVariantId } from "./sql-trial-variant.js";
 import { issueSelectorCurrentSourceRoutes } from "./venues/selector-source-issued-route.js";
-import { createSelectorIdentityRequestReader } from "./venues/selector-source-identity.js";
+import { createSelectorIdentityRequestReader, issueDirectSelectorSourceIdentity } from "./venues/selector-source-identity.js";
 import { PRODUCTION_STRICT_SHADOW_FAMILY_CAPABILITY_CATALOG as catalog } from "./venues/production-family-composition.js";
 import { buildFamilyRouteGraphView } from "./adapter-family-graph-runtime.js";
 import { selectorSourceGraphNomination } from "./venues/selector-source-graph.js";
@@ -163,13 +163,30 @@ export async function prepareSqlSourceStartupInputs(input: {
       // Any leg declaring immutable static topology RPCs (e.g. Curve coins) or
       // requiring V4 PositionManager.poolKeys fallback stays on selectedAuthority.
       if (topoSpecs.length > 0) return null;
-      const result = compileSqlTrialLegs({
+      const direct = issueDirectSelectorSourceIdentity({
         definition: d,
         edge,
         source: currentSource,
-        executor: input.executor,
-        transactionOrigin: input.transactionOrigin,
+        ...(boundKey === undefined ? {} : { programKey: boundKey }),
       });
+      const result = direct.matches.length === 1
+        ? compileSqlTrialLegs({
+            definition: d,
+            edge,
+            source: currentSource,
+            executor: input.executor,
+            transactionOrigin: input.transactionOrigin,
+            sourceIdentity: direct.matches[0]!,
+            ...(boundKey === undefined ? {} : { programKey: boundKey }),
+          })
+        : compileSqlTrialLegs({
+            definition: d,
+            edge,
+            source: currentSource,
+            executor: input.executor,
+            transactionOrigin: input.transactionOrigin,
+            ...(boundKey === undefined ? {} : { programKey: boundKey }),
+          });
       if (!result.complete || result.legs.length === 0) return null;
       let graph: SqlTrialGraphMetadata | undefined;
       const programs = new Map<string, (typeof result.legs)[number]["leg"]>();
