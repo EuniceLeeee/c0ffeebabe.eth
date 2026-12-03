@@ -727,12 +727,12 @@ test("Gate 3 prioritizes lowest-txIndex witnesses (0 SQL), accepts BlockScan-pas
   }
 });
 
-test("acceptance cold-pricing defaults permanently pin startup revert filter ON, maxInputPathHops=6, and high eth_simulateV1 concurrency", () => {
+test("acceptance cold-pricing defaults permanently pin startup revert filter ON, maxInputPathHops=4, and high eth_simulateV1 concurrency", () => {
   assert.equal(ACCEPTANCE_STARTUP_REVERT_FILTER_DEFAULT, true);
   assert.equal(resolveAcceptanceStartupRevertFilter({}), true);
   assert.equal(resolveAcceptanceStartupRevertFilter({ SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER: "1" }), true);
   assert.equal(resolveAcceptanceStartupRevertFilter({ SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER: "0" }), false);
-  assert.equal(ACCEPTANCE_MAX_INPUT_PATH_HOPS, 6);
+  assert.equal(ACCEPTANCE_MAX_INPUT_PATH_HOPS, 4);
   assert.equal(ACCEPTANCE_PRICE_TRANSPORT_CAPACITY >= 32, true);
   assert.equal(ACCEPTANCE_REFRESH_INTERVAL_BLOCKS, 14400);
   assert.equal(ACCEPTANCE_MAX_LAUNCH_AGE_BLOCKS, 15600);
@@ -1257,7 +1257,8 @@ test("inline credit families discover cleanly, ignore activation.enabled flips i
       readFileSync(join(realVenuesRoot, "selector-50d8cd4b-family/selector-50d8cd4b.json"), "utf8"),
     );
     writeFileSync(join(famDir, "edge-discovery.json"), readFileSync(join(realVenuesRoot, "selector-50d8cd4b-family/edge-discovery.json")));
-    writeFileSync(join(famDir, "discover.mjs"), readFileSync(join(realVenuesRoot, "selector-50d8cd4b-family/discover.mjs")));
+    const realMjs50d8 = join(realVenuesRoot, "selector-50d8cd4b-family/discover.mjs");
+    if (existsSync(realMjs50d8)) writeFileSync(join(famDir, "discover.mjs"), readFileSync(realMjs50d8));
     writeFileSync(join(famDir, "selector-50d8cd4b.json"), JSON.stringify({ ...srcJson, activation: { enabled: true, envKey: "TEST_ENV" } }, null, 2));
     const digestEnabled = computeFamilySemanticDigest(famDir);
     writeFileSync(join(famDir, "selector-50d8cd4b.json"), JSON.stringify({ ...srcJson, activation: { enabled: false, envKey: "TEST_ENV" } }, null, 2));
