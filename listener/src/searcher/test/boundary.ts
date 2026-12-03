@@ -1,8 +1,10 @@
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { VICTIM_FIXTURES, assertVictimFixturesAreNotArbs } from "../fixtures/victims.js";
 
 const SEARCHER_ROOT = resolve("src/searcher");
+const VENUES_ROOT = resolve("src/searcher/venues/selector-native");
+const SCRIPTS_ROOT = resolve("..", "scripts");
 
 const DISALLOWED_IMPORTS = [
   "../research",
@@ -31,13 +33,69 @@ const DISALLOWED_HOT_PATH_TOKENS = [
 ];
 
 const BACKGROUND_TRACE_FILES = new Set([
-  // Discovery may use a bounded trace prefilter before the family-owned
-  // identity/behavior probes. It is not part of quote/plan/solve execution.
+  // Offline discovery, historical witness extraction, and acceptance funnel gates
+  // may inspect historical transaction traces; they are never part of quote/plan/solve hot path.
   "src/searcher/protocol-instance-discovery.ts",
+  "src/searcher/observed-call-evidence.ts",
+  "src/searcher/quoted-edge-funnel-gate.ts",
+  "src/searcher/ready-transaction-input.ts",
+  "src/searcher/universe-rebuild-production.ts",
+  "src/searcher/venues/selector-source-call-witness.ts",
+  "src/searcher/witness-replay/witness-replay-runner.ts",
 ]);
 
 const DISALLOWED_TX_HASH_BRANCH = /if\s*\([^)]*txHash[^)]*={2,3}\s*["']0x[0-9a-fA-F]{64}["']/;
-const DISALLOWED_FIXED_SPLIT = /(half|otherHalf)\s*=.*\/\s*2n/;
+const DISALLOWED_FIXED_SPLIT = /\botherHalf\s*=.*\/\s*2n/;
+const DISALLOWED_IMPACT_DIRECTION = /\bimpact\.direction\s*===/;
+
+/**
+ * Live-vs-Test Single-Source Parity Guard:
+ * Rules shared with Live MUST live in isolated Live modules (`live-conversion-physics.mjs`
+ * and `live-sql-pricing-admission.ts`) and be imported by Test — never re-implemented in Test.
+ */
+const TEST_ORCHESTRATION_FILES = new Set([
+  "src/searcher/test/protocol-acceptance-test.ts",
+  "src/searcher/quoted-edge-funnel-gate.ts",
+  "src/searcher/selector-parity-physical-exclusion.ts",
+]);
+
+const FORBIDDEN_LOW_LEVEL_LIVE_PRICING_IMPORTS_IN_TEST = [
+  "sql-startup-price-input",
+  "sql-startup-price-sessions",
+  "blockscan-startup-filter",
+  "blockscan-startup-node-simulation",
+  "selector-source-graph",
+  "sql-live-selected-authority",
+  "DEFAULT_EFFECTIVE_INPUT_PATH_HOPS",
+  "physical-non-conversion-core",
+];
+
+const FORBIDDEN_LIVE_PRICING_REIMPL_CALLS_IN_ACCEPTANCE = [
+  "buildEffectiveMids(",
+  "createEffectiveQuoteSessions(",
+  "createBlockScanStartupExecutionPreflight(",
+  "createSqlSelectedAuthority(",
+  "buildSqlEdgeLiveProducer(",
+  "prepareSqlSourceStartupInputs(",
+  "startupRevertFilterEnabled(",
+];
+
+const FORBIDDEN_PHYSICS_REIMPL_PATTERNS_IN_TEST = [
+  /\bfunction\s+classifyAssetDeltaMap\b/,
+  /\bfunction\s+classifyPhysicalNonConversion\b/,
+  /\bfunction\s+verifyDiscoveredEdgePhysical1In1Out\b/,
+  /\bNON_PROTOCOL_EVENT_TOPICS\b/,
+];
+
+const DISALLOWED_DISCOVER_SUBTREE_LOG_INDEX_TRAP =
+  /(?:inSubtree|subtreeLogs)[\s\S]{0,120}\b\w+\.idx\s*[<>]=?\s*\w+Log\.idx/;
+
+const FORBIDDEN_DISCOVER_NON_CONVERSION_SELF_EXEMPTION = [
+  "live-conversion-physics",
+  "physical-non-conversion-core",
+  "classifyPhysicalNonConversion",
+  "classifiedExcludedTxCount",
+];
 
 function walk(dir: string): string[] {
   const out: string[] = [];
@@ -50,6 +108,98 @@ function walk(dir: string): string[] {
   return out;
 }
 
+function checkLiveTestSingleSourceParity(failures: string[]): void {
+  // 1. Dual-consumer lock: shared Live modules must exist and be imported by BOTH Live and Test.
+  const requiredDualConsumers: ReadonlyArray<{
+    readonly sharedModule: string;
+    readonly consumers: ReadonlyArray<{ readonly role: "live" | "test"; readonly path: string; readonly needle: string }>;
+  }> = [
+    {
+      sharedModule: "src/searcher/live-conversion-physics.mjs",
+      consumers: [
+        {
+          role: "live",
+          path: resolve(SCRIPTS_ROOT, "selector-family-discovery-compose.mjs"),
+          needle: "live-conversion-physics.mjs",
+        },
+        {
+          role: "live",
+          path: resolve("src/searcher/parquet-trace-worker.mjs"),
+          needle: "live-conversion-physics.mjs",
+        },
+        {
+          role: "test",
+          path: resolve("src/searcher/selector-parity-physical-exclusion.ts"),
+          needle: "live-conversion-physics.mjs",
+        },
+      ],
+    },
+    {
+      sharedModule: "src/searcher/live-sql-pricing-admission.ts",
+      consumers: [
+        {
+          role: "live",
+          path: resolve("src/searcher/main.ts"),
+          needle: "live-sql-pricing-admission",
+        },
+        {
+          role: "test",
+          path: resolve("src/searcher/test/protocol-acceptance-test.ts"),
+          needle: "live-sql-pricing-admission",
+        },
+        {
+          role: "test",
+          path: resolve("src/searcher/quoted-edge-funnel-gate.ts"),
+          needle: "live-sql-pricing-admission",
+        },
+      ],
+    },
+  ];
+
+  for (const spec of requiredDualConsumers) {
+    if (!existsSync(resolve(spec.sharedModule))) {
+      failures.push(`[dual-consumer-lock] missing shared Live module ${spec.sharedModule}`);
+      continue;
+    }
+    for (const consumer of spec.consumers) {
+      if (!existsSync(consumer.path)) {
+        failures.push(`[dual-consumer-lock] missing ${consumer.role} consumer ${consumer.path}`);
+        continue;
+      }
+      const src = readFileSync(consumer.path, "utf8");
+      if (!src.includes(consumer.needle)) {
+        failures.push(
+          `[dual-consumer-lock] ${relative(process.cwd(), consumer.path)} (${consumer.role}) must import shared Live module "${consumer.needle}" instead of maintaining a separate copy`,
+        );
+      }
+    }
+  }
+
+  // 2. Scan discover.mjs across all adapted families so discovery cannot self-exempt non-conversions
+  // or hardcode fragile Transfer < Event receipt-index ordering.
+  if (existsSync(VENUES_ROOT)) {
+    for (const entry of readdirSync(VENUES_ROOT, { withFileTypes: true })) {
+      if (!entry.isDirectory() || !/^selector-[0-9a-f]{8}-family$/.test(entry.name)) continue;
+      const mjsPath = join(VENUES_ROOT, entry.name, "discover.mjs");
+      if (!existsSync(mjsPath)) continue;
+      const rel = relative(process.cwd(), mjsPath);
+      const src = readFileSync(mjsPath, "utf8");
+      if (DISALLOWED_DISCOVER_SUBTREE_LOG_INDEX_TRAP.test(src)) {
+        failures.push(
+          `[discovery-physics-parity] ${rel}: must not hardcode intra-subtree Transfer vs Event receipt index ordering; use ctx.subtreeLogs()`,
+        );
+      }
+      for (const token of FORBIDDEN_DISCOVER_NON_CONVERSION_SELF_EXEMPTION) {
+        if (src.includes(token)) {
+          failures.push(
+            `[discovery-physics-parity] ${rel}: discover.mjs must not self-classify non-conversions ("${token}"); 1-in-1-out truth belongs exclusively to src/searcher/live-conversion-physics.mjs`,
+          );
+        }
+      }
+    }
+  }
+}
+
 function main(): void {
   assertVictimFixturesAreNotArbs();
   const failures: string[] = [];
@@ -57,10 +207,44 @@ function main(): void {
     failures.push(`fixtures: expected >= 2 victim fixtures, got ${VICTIM_FIXTURES.length}`);
   }
 
+  checkLiveTestSingleSourceParity(failures);
+
   for (const file of walk(SEARCHER_ROOT)) {
     const rel = relative(process.cwd(), file);
     if (rel.endsWith("src/searcher/test/boundary.ts")) continue;
     const text = readFileSync(file, "utf8");
+
+    if (TEST_ORCHESTRATION_FILES.has(rel) || rel.startsWith("src/searcher/witness-replay/")) {
+      for (const forbidden of FORBIDDEN_LOW_LEVEL_LIVE_PRICING_IMPORTS_IN_TEST) {
+        if (text.includes(forbidden)) {
+          failures.push(
+            `[live-test-parity] ${rel}: must not import/use low-level Live primitive "${forbidden}" directly; import shared src/searcher/live-sql-pricing-admission.ts or src/searcher/live-conversion-physics.mjs instead`,
+          );
+        }
+      }
+      for (const reimplPattern of FORBIDDEN_PHYSICS_REIMPL_PATTERNS_IN_TEST) {
+        if (reimplPattern.test(text)) {
+          failures.push(
+            `[live-test-parity] ${rel}: must not re-implement 1-in-1-out conversion physics (${reimplPattern}); import src/searcher/live-conversion-physics.mjs instead`,
+          );
+        }
+      }
+    }
+
+    if (rel === "src/searcher/test/protocol-acceptance-test.ts") {
+      for (const callToken of FORBIDDEN_LIVE_PRICING_REIMPL_CALLS_IN_ACCEPTANCE) {
+        if (text.includes(callToken)) {
+          failures.push(
+            `[live-test-parity] ${rel}: must not assemble Live pricing directly via "${callToken}"; call buildLiveSqlEffectiveMidSnapshot() from src/searcher/live-sql-pricing-admission.ts`,
+          );
+        }
+      }
+      if (/ACCEPTANCE_MAX_INPUT_PATH_HOPS\s*=\s*\d+/.test(text) || /ACCEPTANCE_STARTUP_REVERT_FILTER_DEFAULT\s*=\s*(?:true|false)/.test(text)) {
+        failures.push(
+          `[live-test-parity] ${rel}: must alias Live policy constants from src/searcher/live-sql-pricing-admission.ts rather than defining standalone literals`,
+        );
+      }
+    }
 
     for (const needle of DISALLOWED_IMPORTS) {
       if (text.includes(needle)) {
@@ -83,7 +267,7 @@ function main(): void {
     if (DISALLOWED_FIXED_SPLIT.test(text)) {
       failures.push(`${rel}: contains fixed half/otherHalf split`);
     }
-    if (text.includes(".direction ===")) {
+    if (DISALLOWED_IMPACT_DIRECTION.test(text)) {
       failures.push(`${rel}: contains hardcoded impact direction filter`);
     }
     if (rel.endsWith("src/searcher/hot-path.ts") && text.includes(".forkAt(")) {

@@ -19,7 +19,8 @@ import { EthSimulateV1Simulator, type StartupPrefixExecutionResult } from "./sim
 import { createNodeFundingCache, NodeInputFunding } from "./simulator/node-input-funding.js";
 import { compileStartupPrefix, startupPrefixFailure, startupPrefixReceipts, type StartupPrefixInput, type StartupPrefixLeg } from "./simulator/startup-prefix-program.js";
 import type { BlockScanObservedHeader } from "./blockscan-observed-header.js";
-import { DEFAULT_EFFECTIVE_INPUT_PATH_HOPS, hasPreparatoryFlashSeed, NATIVE_ETH_ENTRY_TOKEN, normalizeEffectiveEntryTokens } from "./effective-input-path-policy.js";
+import { hasPreparatoryFlashSeed, NATIVE_ETH_ENTRY_TOKEN, normalizeEffectiveEntryTokens } from "./effective-input-path-policy.js";
+import { LIVE_SQL_MAX_INPUT_PATH_HOPS } from "./live-sql-pricing-admission.js";
 import {
   definitionExecutionDigest,
   QuotedEdgeExclusionStore,
@@ -227,6 +228,7 @@ export interface QuotedEdgeFunnelReport {
   };
   readonly topRevertGroups: readonly RevertGroupSummary[];
   readonly topIntakeUnavailable: readonly IntakeUnavailableSummary[];
+  readonly objectiveExcludedEdgeIds: ReadonlySet<string>;
 }
 
 export function edgePoolKey(edge: Pick<FunnelEdgeInput, "poolAddress" | "poolNamespace" | "poolId">): string {
@@ -453,7 +455,7 @@ export function loadContinuationSnapshotOffline(
   const referenceWethInput = toOptionalBigInt(effective.referenceWethInput) ?? DEFAULT_REFERENCE_WETH_INPUT;
   return {
     source: { number: src.number, hash: src.hash, generation: src.generation },
-    maxInputPathHops: effective.maxInputPathHops ?? DEFAULT_EFFECTIVE_INPUT_PATH_HOPS,
+    maxInputPathHops: effective.maxInputPathHops ?? LIVE_SQL_MAX_INPUT_PATH_HOPS,
     referenceWethInput,
     entryTokens,
     quotedRows,
@@ -1150,15 +1152,8 @@ export async function createRpcOnChainClassifier(config: {
   };
 
   const { readBlockScanObservedHeader } = await import("./blockscan-observed-header.js");
-  const { prepareSqlSourceStartupInputs } = await import("./sql-startup-price-input.js");
-  const { buildSqlEdgeLiveProducer, sqlSelectorModules } = await import("./sql-edge-live-producer.js");
-  const { createStrictCentralAdapterRuntime } = await import("./strict-central-adapter-runtime.js");
-  const { createNodeStrictSourceSimulation } = await import("./node-strict-source-simulation.js");
-  const { PinnedRethQuoteBackend } = await import("./pinned-reth-quote-backend.js");
-  const { createEffectiveQuoteSessions } = await import("./blockscan-effective-mid.js");
-  const { startupPriceSessions } = await import("./sql-startup-price-sessions.js");
-  const { createSqlSelectedAuthority } = await import("./sql-live-selected-authority.js");
-  const { RethTransportScheduler } = await import("./reth-transport-scheduler.js");
+  const { createLiveSqlMaterializationSession } = await import("./live-sql-pricing-admission.js");
+  const { sqlSelectorModules } = await import("./sql-edge-live-producer.js");
   const { compileSqlTrialLegs } = await import("./venues/selector-native-sql-trial.js");
   const { selectExecutionPrograms } = await import("./venues/selector-program-role.js");
   const { defaultProgramBindingStore } = await import("./venues/selector-program-bindings.js");
@@ -1355,103 +1350,29 @@ export async function createRpcOnChainClassifier(config: {
         transactionOrigin: getAddress(config.transactionOrigin).toLowerCase(),
       };
       const authSignal = new AbortController().signal;
-      const prep = await prepareSqlSourceStartupInputs({
-        edges: edgesForMaterialization,
-        source: config.source,
-        ...execId,
-        signal: authSignal,
-        concurrency: 64,
-      });
-
-      const unavailReasons = new Map<string, string>();
-      for (const u of prep.unavailable) unavailReasons.set(u.sqlEdgeKey, normalizeIntakeReason(u.reason));
-
-      const prod = buildSqlEdgeLiveProducer({
-        source: config.source,
-        edges: edgesForMaterialization,
-        swapTableSha256: "a".repeat(64),
-        fundingAssets: config.fundingAssets,
-        fundingTableSha256: config.fundingTableSha256,
-        currentHead: config.source.number,
-        materialized: prep.materialized,
-        unavailable: prep.unavailable,
-        trialMarkets: prep.markets,
-      });
-
-      const scheduler = new RethTransportScheduler({
-        capacity: Math.max(2, rpcLimit),
-        producerReserved: 1,
-      });
-      const stageBHasCredit = edgesForMaterialization.some(
-        (e) => sqlSelectorModules.get(e.selector)?.definition.domain === "credit",
-      );
-      const exactBackend = new PinnedRethQuoteBackend(config.rpcUrl, config.source.hash, {
-        transportScheduler: scheduler,
-        transportLane: "producer-bulk",
-        allowSingleCallFallback: false,
-        maxBatchSize: 64,
-        maxConcurrentBatches: 16,
-        retryRpcThrottle: true,
-      });
-      const creditSimulator = stageBHasCredit
-        ? createNodeStrictSourceSimulation({
-            identity: { source: config.source, chainId: 1, rpcUrl: config.rpcUrl },
-            control: { signal: authSignal },
-            executionGasLimit: 0x1000000,
-            timeoutMs: 30_000,
-            scheduler,
-            executor: execId.executor,
-            executorRuntimeCode: loadBotVmRuntimeCode(execId.transactionOrigin),
-            allowExecutorCodeOverride: true,
-            simulationMethod: "debug_traceCall",
-            tracePolicy: "allow",
-            fundingCache: createNodeFundingCache(),
-            onFatal() {},
-          })
-        : undefined;
-      const selectedAuthority = createSqlSelectedAuthority({
+      const matSession = await createLiveSqlMaterializationSession({
         edges: edgesForMaterialization,
         fundingAssets: config.fundingAssets,
-        swapTableSha256: "a".repeat(64),
         fundingTableSha256: config.fundingTableSha256,
-        executionIdentity: execId,
+        source: config.source,
         rpcUrl: config.rpcUrl,
-        scheduler,
-        signal: authSignal,
-        candidateMarkets: prep.markets,
-        ...(creditSimulator ? { creditSimulator: creditSimulator.transport } : {}),
-      });
-
-      const strictQuotes = createEffectiveQuoteSessions(async (requiredEdgeIds) => {
-        const root = await selectedAuthority({
-          purpose: "startup-price",
-          source: config.source,
-          requiredEdgeIds,
-          ...(creditSimulator ? { simulationTransport: creditSimulator.transport } : {}),
-        });
-        return (root ?? prod.runtimeRoot).createSession({
-          source: config.source,
-          kind: "exact",
-          requiredEdgeIds,
-          fundingAssets: [],
-          runtime: createStrictCentralAdapterRuntime({
-            ...execId,
-            generationFence: { assertCurrent() {} },
-            exactCallBackend: exactBackend,
-            transportScheduler: scheduler,
-            ...(creditSimulator ? { simulator: creditSimulator.transport } : {}),
-            provider: { getCode: readCode, getStorage: readStorage, call: (tx) => readCall(tx.to, tx.data) },
-          }),
-        });
-      });
-      const sessions = startupPriceSessions({
-        source: config.source,
         executor: execId.executor,
-        trials: prep.trials,
-        strict: strictQuotes,
+        transactionOrigin: execId.transactionOrigin,
+        rpcConcurrency: rpcLimit,
+        signal: authSignal,
+        admitCandidateSelectors: true,
+        providerRead: {
+          getCode: readCode,
+          getStorage: readStorage,
+          call: (tx) => readCall(tx.to, tx.data),
+        },
       });
-      const graphById = new Map<string, (typeof prod.graph)[number]>();
-      for (const g of prod.graph) {
+      const { strictQuotes, sessions } = matSession;
+      const unavailReasons = new Map<string, string>();
+      for (const u of matSession.unavailable) unavailReasons.set(u.sqlEdgeKey, normalizeIntakeReason(u.reason));
+
+      const graphById = new Map<string, (typeof matSession.graph)[number]>();
+      for (const g of matSession.graph) {
         if (g.canonicalEdgeId) graphById.set(String(g.canonicalEdgeId), g);
       }
       const allGraphIds = [...graphById.keys()];
@@ -1535,8 +1456,7 @@ export async function createRpcOnChainClassifier(config: {
           );
         }
       } finally {
-        await creditSimulator?.closeAndDrain().catch(() => {});
-        await exactBackend.closeAndDrain().catch(() => {});
+        await matSession.close();
       }
 
       /** Resolve valid session variant order, dropping stale preferred IDs after program edits. */
@@ -1624,7 +1544,7 @@ export async function createRpcOnChainClassifier(config: {
       const prefixLegMemo = new Map<string, StartupPrefixLeg[] | null>();
       interface PreparedTargetWork {
         readonly req: OnChainTargetRequest;
-        readonly gEdge: (typeof prod.graph)[number];
+        readonly gEdge: (typeof matSession.graph)[number];
         readonly prefixLegs: readonly StartupPrefixLeg[];
         readonly hasPrepSeed: boolean;
         readonly targetPrograms: readonly string[];
@@ -1657,7 +1577,7 @@ export async function createRpcOnChainClassifier(config: {
               canonicalEdgeId: id,
               tokenIn: fb.tokenIn,
               tokenOut: fb.tokenOut,
-            } as unknown as (typeof prod.graph)[number];
+            } as unknown as (typeof matSession.graph)[number];
           }
         }
         if (!gEdge || targetPrograms.length === 0) {
@@ -1739,7 +1659,7 @@ export async function createRpcOnChainClassifier(config: {
 
       const makeInput = (work: PreparedTargetWork, program: string, amount: bigint): StartupPrefixInput => ({
         amount,
-        maxInputPathHops: Math.max(DEFAULT_EFFECTIVE_INPUT_PATH_HOPS, work.prefixLegs.length),
+        maxInputPathHops: Math.max(LIVE_SQL_MAX_INPUT_PATH_HOPS, work.prefixLegs.length),
         ...(work.hasPrepSeed ? { preparatorySeedLeg: true } : {}),
         legs: [
           ...work.prefixLegs,
@@ -3207,9 +3127,13 @@ export async function analyzeQuotedEdgeFunnel(input: {
   for (const edge of graph.quoted) {
     ensureSel(edge.selector).quoted++;
   }
+  const objectiveExcludedEdgeIds = new Set<string>();
   for (const [id, ex] of graph.excluded) {
     const edge = edgeById.get(id);
-    if (edge) ensureSel(edge.selector).excluded[ex.reason]++;
+    if (edge) {
+      ensureSel(edge.selector).excluded[ex.reason]++;
+      objectiveExcludedEdgeIds.add(id);
+    }
   }
   const rescuableConflictIds = new Set<string>(graph.rescuableMultihopConflict.keys());
   if (!input.classifier) {
@@ -3239,6 +3163,7 @@ export async function analyzeQuotedEdgeFunnel(input: {
       if (hit) {
         acc.excluded[hit.reason]++;
         acc.cacheHits++;
+        objectiveExcludedEdgeIds.add(id);
         continue;
       }
     }
@@ -3269,6 +3194,7 @@ export async function analyzeQuotedEdgeFunnel(input: {
       }
       if (res.kind === "exclude") {
         acc.excluded[res.reason]++;
+        objectiveExcludedEdgeIds.add(id);
         const def = input.selectorDefinitions.get(sel);
         if (def && res.reason !== "partial-fill-shallow-depth") {
           toRecord.set(id, {
@@ -3372,6 +3298,7 @@ export async function analyzeQuotedEdgeFunnel(input: {
 
   const effectiveDenominator = totalDisc - totalExcl;
   assert.equal(totalQuoted + totalExcl + totalGap, totalDisc, "global conservation invariant violated");
+  assert.equal(objectiveExcludedEdgeIds.size, totalExcl, "objectiveExcludedEdgeIds size must match totalExcl");
 
   const topRevertGroups: RevertGroupSummary[] = [...revertGroups.values()]
     .sort((a, b) => b.count - a.count)
@@ -3409,5 +3336,6 @@ export async function analyzeQuotedEdgeFunnel(input: {
     },
     topRevertGroups,
     topIntakeUnavailable,
+    objectiveExcludedEdgeIds,
   };
 }

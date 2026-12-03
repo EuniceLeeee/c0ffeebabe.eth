@@ -52,6 +52,7 @@ export interface FamilyAcceptanceMetrics {
   readonly selectorTxCount: number;
   readonly physicalExcludedTxCount: number;
   readonly crossFamilyExcludedTxCount?: number;
+  readonly creditUnwindExcludedTxCount?: number;
   readonly validSelectorTxCount: number;
   readonly coveredTxCount: number;
   readonly txDiscoveryPct: number | null;

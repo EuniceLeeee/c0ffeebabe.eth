@@ -62,12 +62,12 @@ export async function renderDirectSqlEdges(window, {liveSelectorsOnly = false, l
   if(familyDiscovery){
     const withHookData=familyDiscovery===true||Number(familyDiscovery)>=2;
     const {familyDiscoveryCatalog}=await import('./selector-family-discovery-sql.mjs');
-    const {rules,methods,topics:extra,outputs,modules}=familyDiscoveryCatalog();
+    const {rules,creditSelectors,methods,topics:extra,outputs,modules}=familyDiscoveryCatalog();
     const registered=Object.entries(modules);
     const source=registered.map(([id,path],i)=>'import {discover as d'+i+'} from '+JSON.stringify(path)+';').join('\n')+
       '\nimport {composeFamilyObservations as compose} from "./scripts/selector-family-discovery-compose.mjs";'+
       '\nconst modules={'+registered.map(([id],i)=>JSON.stringify(id)+':d'+i).join(',')+'};'+
-      '\nexport const composeFamilyObservations=(old,frames,logs,rules)=>compose(old,frames,logs,rules,modules);';
+      '\nexport const composeFamilyObservations=(old,frames,logs,rules,credits)=>compose(old,frames,logs,rules,modules,credits);';
     const family=await build({stdin:{contents:source,resolveDir:fileURLToPath(new URL('../',import.meta.url)),loader:'js'},
       bundle:true,platform:'browser',target:'es2020',format:'iife',globalName:'FamilyDiscovery',minify:true,legalComments:'none',write:false});
     familyFrameType=', discoveryInput STRING, discoveryOutput STRING';
@@ -81,8 +81,9 @@ export async function renderDirectSqlEdges(window, {liveSelectorsOnly = false, l
     }
     topics=quoted([...new Set([...legacyTopics,...extra])]);
     const extraOnly=extra.filter(t=>!legacyTopics.includes(t));
-    const expr='FamilyDiscovery.composeFamilyObservations(Discovery.traceCallFlows(frames, legacyLogs, '+cfg+'),frames,logs,familyRules)';
+    const expr='FamilyDiscovery.composeFamilyObservations(Discovery.traceCallFlows(frames, legacyLogs, '+cfg+'),frames,logs,familyRules,familyCreditSelectors)';
     result=family.outputFiles[0].text+'\nconst familyRules='+JSON.stringify(rules).replaceAll("'",'\\u0027')+';\n'+
+      'const familyCreditSelectors='+JSON.stringify(creditSelectors??[])+';\n'+
       'const extraTopics='+JSON.stringify(extraOnly)+'; const legacyLogs=logs.map(l=>extraTopics.includes(l.topics[0])?{...l,topics:[],data:null}:l);\n'+
       (executionParams?'return ExecutionParams.annotateExecutionParams('+expr+', frames, paramPlans);':'return '+expr+';');
   }

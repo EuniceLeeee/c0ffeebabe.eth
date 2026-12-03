@@ -16,16 +16,25 @@ const sha256Json = (value) => sha256Bytes(Buffer.from(JSON.stringify(value), "ut
 let cachedPhysicalClassifierSha = null;
 function getPhysicalClassifierSha() {
   if (cachedPhysicalClassifierSha !== null) return cachedPhysicalClassifierSha;
-  const p = fileURLToPath(new URL("./physical-non-conversion-core.mjs", import.meta.url));
-  cachedPhysicalClassifierSha = existsSync(p) ? sha256Bytes(readFileSync(p)) : "v2";
+  const p = fileURLToPath(new URL("./live-conversion-physics.mjs", import.meta.url));
+  const fallback = fileURLToPath(new URL("./physical-non-conversion-core.mjs", import.meta.url));
+  cachedPhysicalClassifierSha = existsSync(p)
+    ? sha256Bytes(readFileSync(p))
+    : existsSync(fallback)
+      ? sha256Bytes(readFileSync(fallback))
+      : "v2";
   return cachedPhysicalClassifierSha;
 }
 
 let cachedEventDiscoveryRuntimeSha = null;
 function getEventDiscoveryRuntimeSha() {
   if (cachedEventDiscoveryRuntimeSha !== null) return cachedEventDiscoveryRuntimeSha;
-  const p = fileURLToPath(new URL("../../../scripts/selector-family-event-discovery.mjs", import.meta.url));
-  cachedEventDiscoveryRuntimeSha = existsSync(p) ? sha256Bytes(readFileSync(p)) : "";
+  const eventPath = fileURLToPath(new URL("../../../scripts/selector-family-event-discovery.mjs", import.meta.url));
+  const composePath = fileURLToPath(new URL("../../../scripts/selector-family-discovery-compose.mjs", import.meta.url));
+  const parts = [];
+  if (existsSync(eventPath)) parts.push(sha256Bytes(readFileSync(eventPath)));
+  if (existsSync(composePath)) parts.push(sha256Bytes(readFileSync(composePath)));
+  cachedEventDiscoveryRuntimeSha = parts.length > 0 ? sha256Bytes(Buffer.from(parts.join(":"), "utf8")) : "";
   return cachedEventDiscoveryRuntimeSha;
 }
 

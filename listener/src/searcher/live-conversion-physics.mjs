@@ -10,6 +10,26 @@
  */
 
 export const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
+export const NATIVE_ETH_SENTINEL = "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+export const NATIVE_ETH_SENTINELS = new Set([
+  ZERO_ADDRESS,
+  NATIVE_ETH_SENTINEL,
+]);
+export const DEFAULT_CREDIT_SELECTORS = new Set([
+  "0x032d2276",
+  "0x10259f26",
+  "0x4b3fd148",
+  "0x4b8a3529",
+  "0x50d8cd4b",
+  "0xa415bcad",
+  "0xf3fef3a3",
+]);
+
+export function normalizePhysicalAsset(addr) {
+  if (typeof addr !== "string") return "";
+  const low = addr.toLowerCase();
+  return NATIVE_ETH_SENTINELS.has(low) ? ZERO_ADDRESS : low;
+}
 export const ERC20_TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
 export const ERC20_APPROVAL_TOPIC = "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925";
 export const WETH_DEPOSIT_TOPIC = "0xe1fffcc4923d04b559f4d29a8bfc6cda04eb5b0d3c460751c2402c5c5cc9109c";
@@ -277,6 +297,10 @@ function normalizeAndSortLogs(rawLogs) {
 /** Precompute call tree, log owner bounds, and parsed asset logs once per tx. */
 export function createPhysicalTxContext(frames, logs) {
   const { sortedLogs, parsedLogs } = normalizeAndSortLogs(logs);
+  const emittedTargets = new Set();
+  for (let i = 0; i < sortedLogs.length; i++) {
+    if (sortedLogs[i].emitter) emittedTargets.add(sortedLogs[i].emitter);
+  }
   const hasNativeCallValue = frames.some((f) => parsePositiveCallValue(f.value) > 0n);
   const hasAnyNativeOrAssetLogs = parsedLogs.length > 0 || hasNativeCallValue;
   const txDistinctAssets = new Set();
@@ -292,6 +316,7 @@ export function createPhysicalTxContext(frames, logs) {
       validTree: false,
       hasAnyNativeOrAssetLogs,
       txDistinctAssets,
+      emittedTargets,
       nodes: [],
       byPath: new Map(),
       validTargetCallsByTarget: new Map(),
@@ -414,6 +439,7 @@ export function createPhysicalTxContext(frames, logs) {
     validTree: true,
     hasAnyNativeOrAssetLogs,
     txDistinctAssets,
+    emittedTargets,
     nodes,
     byPath,
     validTargetCallsByTarget,
@@ -725,19 +751,31 @@ export function classifyPhysicalNonConversionFrame(frame, ctx, options = {}) {
     if (subtreeHasNonTransferLog === null) {
       subtreeHasNonTransferLog = false;
       for (
-        let k = lowerBoundSingleOwner(singleLogs, n.order);
-        k < singleLogs.length && singleLogs[k].singleOwnerOrder <= n.subEnd;
+        let k = lowerBoundByNodeOrder(ctx.nativeCalls, n.order);
+        k < ctx.nativeCalls.length && ctx.nativeCalls[k].node.order <= n.subEnd;
         k++
       ) {
-        if (!singleLogs[k].isTransfer) {
+        if (ctx.nativeCalls[k].from === T) {
           subtreeHasNonTransferLog = true;
           break;
+        }
+      }
+      if (!subtreeHasNonTransferLog) {
+        for (
+          let k = lowerBoundSingleOwner(singleLogs, n.order);
+          k < singleLogs.length && singleLogs[k].singleOwnerOrder <= n.subEnd;
+          k++
+        ) {
+          if (!singleLogs[k].isTransfer || singleLogs[k].from === T) {
+            subtreeHasNonTransferLog = true;
+            break;
+          }
         }
       }
       if (!subtreeHasNonTransferLog && ctx.multiOwnerLogs.length > 0) {
         for (let k = 0; k < ctx.multiOwnerLogs.length; k++) {
           const ml = ctx.multiOwnerLogs[k];
-          if (ml.isTransfer) continue;
+          if (ml.isTransfer && ml.from !== T) continue;
           const idx = lowerBoundNums(ml.ownerOrders, n.order);
           if (idx < ml.ownerOrders.length && ml.ownerOrders[idx] <= n.subEnd) {
             subtreeHasNonTransferLog = true;
@@ -894,6 +932,476 @@ export function classifyPhysicalNonConversionFrame(frame, ctx, options = {}) {
   return "one-sided-inflow-only";
 }
 
+/**
+ * Extract coupled split-leg underlying `inAsset|outAsset` pairs for a one-sided outflow frame `n`.
+ * Uses `summary.netByTarget` which already skips 0x0 ERC-20 mints and burns (real reserve assets only).
+ */
+function collectSplitLegConversionPairs(
+  n,
+  subTargets,
+  hasRealReserveOut,
+  ctx,
+  frameOnlyNegAsset,
+  explicitSplitColAddr = null,
+) {
+  const pairs = new Set();
+  if (!hasRealReserveOut) return pairs;
+  const summary = getSplitLegSummary(ctx);
+
+  let hasProtoSignal = false;
+  for (const t of subTargets) {
+    if (summary.protocolEventTargets.has(t) || summary.mintedAssets.has(t)) {
+      hasProtoSignal = true;
+      break;
+    }
+  }
+  if (!hasProtoSignal) return pairs;
+
+  // Case 1: Singleton reserve (Morpho, Comet, Silo)
+  const selfNet = summary.netByTarget.get(n.target);
+  if (selfNet) {
+    const selfCalls = ctx.validTargetCallsByTarget.get(n.target);
+    const hasDisjointSelf = hasDisjointDifferentSelectorCall(ctx, n.target, n);
+    if (classifyAssetDeltaMap(selfNet) === "strict-1in1out") {
+      if ((selfCalls && selfCalls.length === 1) || hasDisjointSelf) {
+        let inAsset = null;
+        let outAsset = null;
+        for (const [asset, v] of selfNet.entries()) {
+          if (v > 0n) inAsset = normalizePhysicalAsset(asset);
+          else if (v < 0n) outAsset = normalizePhysicalAsset(asset);
+        }
+        if (inAsset && outAsset && inAsset !== outAsset) {
+          pairs.add(inAsset + "|" + outAsset);
+        }
+      }
+    } else if (hasDisjointSelf && frameOnlyNegAsset) {
+      for (const [asset, v] of selfNet.entries()) {
+        if (v > 0n) {
+          const inAsset = normalizePhysicalAsset(asset);
+          if (inAsset && inAsset !== frameOnlyNegAsset) {
+            pairs.add(inAsset + "|" + frameOnlyNegAsset);
+          }
+        }
+      }
+    }
+  }
+
+  // Case 2: Dual-reserve coupled vaults (Euler V2 colVault + debtVault, Aave Pool + aTokens)
+  const outReserves = [];
+  for (const r of subTargets) {
+    const net = summary.netByTarget.get(r);
+    if (!net) continue;
+    let negAsset = null;
+    let negCount = 0;
+    let posCount = 0;
+    for (const [asset, v] of net.entries()) {
+      if (v > 0n) posCount++;
+      else if (v < 0n) {
+        negAsset = normalizePhysicalAsset(asset);
+        negCount++;
+      }
+    }
+    if (posCount === 0 && negCount === 1 && negAsset !== null) {
+      outReserves.push({ rOut: r, outAsset: negAsset });
+    }
+  }
+  if (outReserves.length === 0) return pairs;
+
+  const candidateInReserves = new Set(getCoupledTargets(ctx, summary, n.target));
+  if (explicitSplitColAddr && n.parent && summary.activeTargets.has(explicitSplitColAddr)) {
+    const colCalls = ctx.validTargetCallsByTarget.get(explicitSplitColAddr);
+    if (colCalls) {
+      for (let i = 0; i < colCalls.length; i++) {
+        const cc = colCalls[i];
+        if (cc.parent === n.parent && cc.selector !== n.selector && (cc.subEnd < n.order || cc.order > n.subEnd)) {
+          candidateInReserves.add(explicitSplitColAddr);
+          break;
+        }
+      }
+    }
+  }
+  if (candidateInReserves.size === 0) return pairs;
+
+  const ancestorsOfN = new Set();
+  for (let p = n.parent; p; p = p.parent) {
+    if (p.target) ancestorsOfN.add(p.target);
+  }
+  const hasDisjointOnSelf = hasDisjointDifferentSelectorCall(ctx, n.target, n);
+
+  for (const rIn of candidateInReserves) {
+    if (subTargets.has(rIn) || ancestorsOfN.has(rIn)) continue;
+    if (summary.grossOutByTarget.has(rIn)) continue;
+    const inMap = summary.netByTarget.get(rIn);
+    if (!inMap || inMap.size !== 1) continue;
+    let rawInAsset = null;
+    let inVal = 0n;
+    for (const [a, v] of inMap.entries()) {
+      rawInAsset = a;
+      inVal = v;
+    }
+    if (inVal <= 0n || rawInAsset === null || rawInAsset === rIn) continue;
+    if (!summary.protocolEventTargets.has(rIn) && !summary.mintedAssets.has(rIn)) continue;
+    if (!hasDisjointOnSelf && !hasDisjointDifferentSelectorCall(ctx, rIn, n)) continue;
+    const inAsset = normalizePhysicalAsset(rawInAsset);
+    for (let i = 0; i < outReserves.length; i++) {
+      if (outReserves[i].rOut !== rIn && outReserves[i].outAsset !== inAsset) {
+        pairs.add(inAsset + "|" + outReserves[i].outAsset);
+      }
+    }
+  }
+  return pairs;
+}
+
+function extractStrictPairFromDelta(deltaMap, positiveIsIn) {
+  let posAsset = null;
+  let posCount = 0;
+  let negAsset = null;
+  let negCount = 0;
+  for (const [asset, v] of deltaMap.entries()) {
+    if (v > 0n) {
+      posAsset = normalizePhysicalAsset(asset);
+      posCount++;
+    } else if (v < 0n) {
+      negAsset = normalizePhysicalAsset(asset);
+      negCount++;
+    }
+  }
+  if (posCount === 1 && negCount === 1 && posAsset && negAsset && posAsset !== negAsset) {
+    return positiveIsIn ? [posAsset, negAsset] : [negAsset, posAsset];
+  }
+  return null;
+}
+
+function extractSinglePositiveAsset(deltaMap) {
+  let only = null;
+  let count = 0;
+  for (const [asset, v] of deltaMap.entries()) {
+    if (v > 0n) {
+      only = normalizePhysicalAsset(asset);
+      count++;
+    } else if (v < 0n) {
+      return null;
+    }
+  }
+  return count === 1 ? only : null;
+}
+
+function extractSingleNegativeAsset(deltaMap) {
+  let only = null;
+  let count = 0;
+  for (const [asset, v] of deltaMap.entries()) {
+    if (v < 0n) {
+      only = normalizePhysicalAsset(asset);
+      count++;
+    } else if (v > 0n) {
+      return null;
+    }
+  }
+  return count === 1 ? only : null;
+}
+
+/**
+ * Extract all physically proven `inAsset|outAsset` conversion pairs for `frame`.
+ * When `realReserveOnly === true` (`credit` domain), ERC-20 `0x0` mint/burn and self-token share
+ * transfers are excluded so receipt/debt tokens cannot pass as supplied or borrowed reserve assets.
+ */
+export function extractPhysicalFrameConversionPairs(frame, ctx, options = {}) {
+  const empty = { pairs: new Set(), hasProtectedChildSwap: false };
+  if (!ctx || !ctx.validTree) return empty;
+  const n = ctx.byPath.get(frame.path);
+  if (!n || !n.valid || n.kind !== "call" || !ADDR_RE.test(n.target)) return empty;
+
+  const realReserveOnly = Boolean(options.realReserveOnly);
+  const protectedSelectors = options.protectedChildSwapSelectors ?? DEFAULT_PROTECTED_CHILD_SWAP_SELECTORS;
+  let hasProtectedChildSwap = false;
+  if (!realReserveOnly) {
+    if (protectedSelectors === DEFAULT_PROTECTED_CHILD_SWAP_SELECTORS) {
+      const pIdx = lowerBoundNums(ctx.defaultProtectedOrders, n.order + 1);
+      if (pIdx < ctx.defaultProtectedOrders.length && ctx.defaultProtectedOrders[pIdx] <= n.subEnd) {
+        hasProtectedChildSwap = true;
+      }
+    } else {
+      for (let ord = n.order + 1; ord <= n.subEnd; ord++) {
+        const c = ctx.nodes[ord];
+        if (c && c.valid && c.kind === "call" && protectedSelectors.has(c.selector)) {
+          hasProtectedChildSwap = true;
+          break;
+        }
+      }
+    }
+  }
+
+  if (!ctx.hasAnyNativeOrAssetLogs || (ctx.parsedLogs.length > 0 && !ctx.logOwners)) {
+    return { pairs: new Set(), hasProtectedChildSwap };
+  }
+
+  const T = n.target;
+  const movements = [];
+  for (
+    let i = lowerBoundByNodeOrder(ctx.nativeCalls, n.order);
+    i < ctx.nativeCalls.length && ctx.nativeCalls[i].node.order <= n.subEnd;
+    i++
+  ) {
+    const nc = ctx.nativeCalls[i];
+    movements.push({ asset: ZERO_ADDRESS, from: nc.from, to: nc.to, amount: nc.amount });
+  }
+
+  const singleLogs = ctx.singleOwnerLogs;
+  for (
+    let i = lowerBoundSingleOwner(singleLogs, n.order);
+    i < singleLogs.length && singleLogs[i].singleOwnerOrder <= n.subEnd;
+    i++
+  ) {
+    const sl = singleLogs[i];
+    movements.push({ asset: sl.asset, from: sl.from, to: sl.to, amount: sl.amount });
+  }
+
+  let subtreeHasNonTransferLog = null;
+  const touchedTargetsInSubtree = new Set();
+  const venueSubtreeTargets = new Set();
+  for (let ord = n.order + 1; ord <= n.subEnd; ord++) {
+    const c = ctx.nodes[ord];
+    if (c && c.valid && ADDR_RE.test(c.target)) {
+      touchedTargetsInSubtree.add(c.target);
+      const isPassiveEthLeaf =
+        c.kind === "call" &&
+        c.order === c.subEnd &&
+        c.selector === "" &&
+        parsePositiveCallValue(c.value) > 0n &&
+        (!ctx.emittedTargets || !ctx.emittedTargets.has(c.target));
+      if (!isPassiveEthLeaf) venueSubtreeTargets.add(c.target);
+    }
+  }
+  const subtreeTouchesPrepaidAsset = (asset) => {
+    if (asset === ZERO_ADDRESS || asset === T || touchedTargetsInSubtree.has(asset)) return true;
+    if (subtreeHasNonTransferLog === null) {
+      subtreeHasNonTransferLog = false;
+      for (
+        let k = lowerBoundByNodeOrder(ctx.nativeCalls, n.order);
+        k < ctx.nativeCalls.length && ctx.nativeCalls[k].node.order <= n.subEnd;
+        k++
+      ) {
+        if (ctx.nativeCalls[k].from === T) {
+          subtreeHasNonTransferLog = true;
+          break;
+        }
+      }
+      if (!subtreeHasNonTransferLog) {
+        for (
+          let k = lowerBoundSingleOwner(singleLogs, n.order);
+          k < singleLogs.length && singleLogs[k].singleOwnerOrder <= n.subEnd;
+          k++
+        ) {
+          if (!singleLogs[k].isTransfer || singleLogs[k].from === T) {
+            subtreeHasNonTransferLog = true;
+            break;
+          }
+        }
+      }
+      if (!subtreeHasNonTransferLog && ctx.multiOwnerLogs.length > 0) {
+        for (let k = 0; k < ctx.multiOwnerLogs.length; k++) {
+          const ml = ctx.multiOwnerLogs[k];
+          if (ml.isTransfer && ml.from !== T) continue;
+          const idx = lowerBoundNums(ml.ownerOrders, n.order);
+          if (idx < ml.ownerOrders.length && ml.ownerOrders[idx] <= n.subEnd) {
+            subtreeHasNonTransferLog = true;
+            break;
+          }
+        }
+      }
+    }
+    if (subtreeHasNonTransferLog) return true;
+    for (
+      let k = lowerBoundSingleOwner(singleLogs, n.order);
+      k < singleLogs.length && singleLogs[k].singleOwnerOrder <= n.subEnd;
+      k++
+    ) {
+      if (singleLogs[k].asset === asset) return true;
+    }
+    return false;
+  };
+
+  const prepaidMinOrder = n.parent
+    ? Math.max(n.parent.order, n.prevMaxCallSubEndToTarget + 1)
+    : n.order;
+  if (prepaidMinOrder < n.order) {
+    const prepaidSingle = ctx.prepaidSingleByTo.get(T);
+    if (prepaidSingle) {
+      for (
+        let i = lowerBoundSingleOwner(prepaidSingle, prepaidMinOrder);
+        i < prepaidSingle.length && prepaidSingle[i].singleOwnerOrder < n.order;
+        i++
+      ) {
+        const sl = prepaidSingle[i];
+        if (!subtreeTouchesPrepaidAsset(sl.asset)) continue;
+        movements.push({ asset: sl.asset, from: sl.from, to: sl.to, amount: sl.amount });
+      }
+    }
+  }
+
+  if (ctx.multiOwnerLogs.length > 0) {
+    const mOrdIdx = lowerBoundNums(ctx.allMultiOwnerOrders, n.order);
+    const hasMultiInSub =
+      mOrdIdx < ctx.allMultiOwnerOrders.length && ctx.allMultiOwnerOrders[mOrdIdx] <= n.subEnd;
+    if (hasMultiInSub) {
+      const visitedMulti = prepaidMinOrder < n.order ? new Set() : null;
+      for (let i = 0; i < ctx.multiOwnerLogs.length; i++) {
+        const ml = ctx.multiOwnerLogs[i];
+        const idx = lowerBoundNums(ml.ownerOrders, n.order);
+        if (idx < ml.ownerOrders.length && ml.ownerOrders[idx] <= n.subEnd) {
+          movements.push({ asset: ml.asset, from: ml.from, to: ml.to, amount: ml.amount });
+          if (visitedMulti) visitedMulti.add(ml);
+        }
+      }
+      if (prepaidMinOrder < n.order) {
+        const prepaidMulti = ctx.prepaidMultiByTo.get(T);
+        if (prepaidMulti) {
+          for (let i = 0; i < prepaidMulti.length; i++) {
+            const ml = prepaidMulti[i];
+            if (visitedMulti && visitedMulti.has(ml)) continue;
+            const pIdx = lowerBoundNums(ml.ownerOrders, prepaidMinOrder);
+            if (pIdx < ml.ownerOrders.length && ml.ownerOrders[pIdx] < n.order && subtreeTouchesPrepaidAsset(ml.asset)) {
+              movements.push({ asset: ml.asset, from: ml.from, to: ml.to, amount: ml.amount });
+            }
+          }
+        }
+      }
+    } else if (prepaidMinOrder < n.order) {
+      const prepaidMulti = ctx.prepaidMultiByTo.get(T);
+      if (prepaidMulti) {
+        for (let i = 0; i < prepaidMulti.length; i++) {
+          const ml = prepaidMulti[i];
+          const pIdx = lowerBoundNums(ml.ownerOrders, prepaidMinOrder);
+          if (pIdx < ml.ownerOrders.length && ml.ownerOrders[pIdx] < n.order && subtreeTouchesPrepaidAsset(ml.asset)) {
+            movements.push({ asset: ml.asset, from: ml.from, to: ml.to, amount: ml.amount });
+          }
+        }
+      }
+    }
+  }
+
+  const subTargets = new Set([T]);
+  for (const t of touchedTargetsInSubtree) subTargets.add(t);
+
+  const callerSide = new Set();
+  if (n.sender && n.sender !== T) callerSide.add(n.sender);
+  for (let p = n.parent; p; p = p.parent) {
+    if (p.target && p.target !== T) callerSide.add(p.target);
+    if (p.sender && p.sender !== T) callerSide.add(p.sender);
+  }
+  const venueTargets = new Set([T]);
+  for (const t of venueSubtreeTargets) {
+    if (!callerSide.has(t)) venueTargets.add(t);
+  }
+
+  const deltaP = new Map();
+  const deltaVenue = new Map();
+  const deltaByAcct = new Map();
+  const callerDebits = new Map();
+  const venueCredits = new Map();
+  let hasRealReserveOut = false;
+
+  for (const m of movements) {
+    if (
+      !hasRealReserveOut &&
+      m.from !== ZERO_ADDRESS &&
+      m.to !== ZERO_ADDRESS &&
+      subTargets.has(m.from) &&
+      !subTargets.has(m.to) &&
+      m.asset !== m.from
+    ) {
+      hasRealReserveOut = true;
+    }
+
+    if (realReserveOnly) {
+      if (m.asset !== ZERO_ADDRESS) {
+        if (m.from === ZERO_ADDRESS || m.to === ZERO_ADDRESS) continue;
+        if (m.from === m.asset || m.to === m.asset) continue;
+      } else if (m.from === ZERO_ADDRESS || m.to === ZERO_ADDRESS) {
+        continue;
+      }
+    }
+
+    const fromInP = m.from === T || (!realReserveOnly && m.from === ZERO_ADDRESS);
+    const toInP =
+      m.to === T || (!realReserveOnly && m.to === ZERO_ADDRESS && (m.from === T || m.from === n.sender));
+    if (toInP && !fromInP) addDelta(deltaP, m.asset, m.amount);
+    else if (fromInP && !toInP) addDelta(deltaP, m.asset, -m.amount);
+
+    const fromInV = venueTargets.has(m.from) || (!realReserveOnly && m.from === ZERO_ADDRESS);
+    const toInV =
+      venueTargets.has(m.to) ||
+      (!realReserveOnly && m.to === ZERO_ADDRESS && (venueTargets.has(m.from) || m.from === n.sender));
+    if (toInV && !fromInV) addDelta(deltaVenue, m.asset, m.amount);
+    else if (fromInV && !toInV) addDelta(deltaVenue, m.asset, -m.amount);
+
+    if (callerSide.has(m.from) && !callerSide.has(m.to)) {
+      addDelta(callerDebits, m.asset, m.amount);
+    }
+    if (fromInV && !toInV && m.to !== ZERO_ADDRESS) {
+      addDelta(venueCredits, m.asset, m.amount);
+    }
+
+    addAcctDelta(deltaByAcct, m.to, m.asset, m.amount);
+    addAcctDelta(deltaByAcct, m.from, m.asset, -m.amount);
+  }
+
+  const pairs = new Set();
+  const pPair = extractStrictPairFromDelta(deltaP, true);
+  if (pPair) pairs.add(pPair[0] + "|" + pPair[1]);
+
+  const vPair = extractStrictPairFromDelta(deltaVenue, true);
+  if (vPair) pairs.add(vPair[0] + "|" + vPair[1]);
+
+  const singleCallerIn = extractSinglePositiveAsset(callerDebits);
+  const singleVenueOut = extractSinglePositiveAsset(venueCredits);
+  if (singleCallerIn && singleVenueOut && singleCallerIn !== singleVenueOut) {
+    pairs.add(singleCallerIn + "|" + singleVenueOut);
+  }
+
+  for (const [acct, acctMap] of deltaByAcct.entries()) {
+    const isVenueSide = venueTargets.has(acct);
+    const aPair = extractStrictPairFromDelta(acctMap, isVenueSide);
+    if (aPair) pairs.add(aPair[0] + "|" + aPair[1]);
+  }
+
+  const frameOnlyNegAsset = extractSingleNegativeAsset(deltaVenue);
+  const explicitSplitColAddr =
+    typeof options.splitColAddr === "string" ? options.splitColAddr.toLowerCase() : null;
+  for (const sp of collectSplitLegConversionPairs(
+    n,
+    subTargets,
+    hasRealReserveOut,
+    ctx,
+    frameOnlyNegAsset,
+    explicitSplitColAddr,
+  )) {
+    pairs.add(sp);
+  }
+
+  return { pairs, hasProtectedChildSwap };
+}
+
+/**
+ * Classify `frame` and, when `reason === null` with a unique 1-in-1-out flow,
+ * also return normalized `{ assetIn, assetOut }` for Gate 1 unwind bucket accounting.
+ */
+export function classifyPhysicalNonConversionFrameWithFlow(frame, ctx, options = {}) {
+  const reason = classifyPhysicalNonConversionFrame(frame, ctx, options);
+  if (reason !== null) return { reason, flow: null };
+  const { pairs } = extractPhysicalFrameConversionPairs(frame, ctx, options);
+  if (pairs.size === 1) {
+    let only;
+    for (const p of pairs) only = p;
+    const sep = only.indexOf("|");
+    return {
+      reason: null,
+      flow: { assetIn: only.slice(0, sep), assetOut: only.slice(sep + 1) },
+    };
+  }
+  return { reason: null, flow: null };
+}
+
 /** Single-call classifier implementing `ClassifiedNonSwapExcludeFn`. */
 export function classifyPhysicalNonConversion(frame, tx, options) {
   const ctx = createPhysicalTxContext(tx.frames, tx.logs);
@@ -905,27 +1413,139 @@ function isValidOptionalPositiveRaw(v) {
   return typeof v === "string" && POS_DEC_RE.test(v);
 }
 
+function extractAddressPaddedPoolId(poolId, poolAddr) {
+  if (typeof poolId !== "string") return null;
+  const low = poolId.toLowerCase();
+  if (!WORD_HEX_RE.test(low) || !low.startsWith("0x000000000000000000000000")) return null;
+  const addr = "0x" + low.slice(-40);
+  if (addr === ZERO_ADDRESS || addr === poolAddr) return null;
+  return addr;
+}
+
 /**
- * Live forward 1-in-1-out soundness gate: verifies that a discovered candidate edge
- * corresponds to a valid non-reverted call frame, distinct two-asset conversion coordinates,
- * positive raw amounts, and non-trivial transaction asset movement (preventing a buggy or
- * gaming `discover.mjs` from fabricating edges on 0-value, passthrough, or 1-sided calls).
+ * O(frames + logs) fast-path flow index for instant pre-checks before directed frame-level
+ * 1-in-1-out conversion pair verification (`verifyAgainstFullCtx`).
  */
-export function verifyDiscoveredEdgePhysical1In1Out(edge, ctx) {
-  if (!edge || typeof edge !== "object") return false;
+export function createLightweightTxFlowIndex(frames, logs, existingFullCtx = null) {
+  const validCallSelByPath = new Map();
+  const touchedOrEmitted = new Set();
+  const movedAssets = new Set();
+  const inflowByTarget = new Map();
+  let hasAnyProtocolActivity = false;
+
+  const badPrefixes = [];
+  let treeConsistent = Array.isArray(frames) && frames.length > 0;
+  if (Array.isArray(frames)) {
+    for (let i = 0; i < frames.length; i++) {
+      const f = frames[i];
+      const p = typeof f.path === "string" ? f.path : null;
+      if (p === null || !PATH_RE.test(p) || validCallSelByPath.has(p)) {
+        treeConsistent = false;
+        continue;
+      }
+      const kind = String(f.kind ?? "").toLowerCase();
+      const ok = f.ok === true;
+      let badAncestor = false;
+      if (p !== "") {
+        for (let j = 0; j < badPrefixes.length; j++) {
+          if (p.startsWith(badPrefixes[j])) {
+            badAncestor = true;
+            break;
+          }
+        }
+      }
+      if (!ok || kind === "staticcall" || badAncestor) {
+        if (p !== "") badPrefixes.push(p + ",");
+        continue;
+      }
+      const tgt = typeof f.target === "string" ? f.target.toLowerCase() : "";
+      if (ADDR_RE.test(tgt)) touchedOrEmitted.add(tgt);
+      if (parsePositiveCallValue(f.value) > 0n) {
+        movedAssets.add(ZERO_ADDRESS);
+        hasAnyProtocolActivity = true;
+      }
+      if (kind === "call") {
+        const inp = typeof f.input === "string" ? f.input.toLowerCase() : "";
+        validCallSelByPath.set(p, inp.length >= 10 ? inp.slice(0, 10) : "");
+      }
+    }
+  }
+
+  if (Array.isArray(logs)) {
+    for (let i = 0; i < logs.length; i++) {
+      const l = logs[i];
+      const em = typeof l.emitter === "string" ? l.emitter.toLowerCase() : "";
+      if (!ADDR_RE.test(em) || em === ZERO_ADDRESS) continue;
+      touchedOrEmitted.add(em);
+      const topics = l.topics;
+      const t0 = Array.isArray(topics) && typeof topics[0] === "string" ? topics[0].toLowerCase() : "";
+      if (t0 === ERC20_TRANSFER_TOPIC) {
+        if (topics.length === 3) {
+          const from = topicAddr(topics[1]);
+          const to = topicAddr(topics[2]);
+          const amt = parsePositiveWordUint(l.data);
+          if (from && to && from !== to && amt !== null) {
+            movedAssets.add(em);
+            hasAnyProtocolActivity = true;
+            if (to !== ZERO_ADDRESS) {
+              let s = inflowByTarget.get(to);
+              if (!s) {
+                s = new Set();
+                inflowByTarget.set(to, s);
+              }
+              s.add(em);
+            }
+          }
+        }
+      } else if (t0 === WETH_DEPOSIT_TOPIC || t0 === WETH_WITHDRAWAL_TOPIC) {
+        if (parsePositiveWordUint(l.data) !== null) {
+          movedAssets.add(em);
+          movedAssets.add(ZERO_ADDRESS);
+          hasAnyProtocolActivity = true;
+        }
+      } else if (t0 !== ERC20_APPROVAL_TOPIC) {
+        hasAnyProtocolActivity = true;
+      }
+    }
+  }
+
+  let lazyFullCtx = existingFullCtx;
+  return {
+    __isLightweightFlowIndex: true,
+    treeConsistent,
+    hasAnyProtocolActivity,
+    validCallSelByPath,
+    touchedOrEmitted,
+    movedAssets,
+    inflowByTarget,
+    getFullCtx() {
+      if (!lazyFullCtx) lazyFullCtx = createPhysicalTxContext(frames ?? [], logs ?? []);
+      return lazyFullCtx;
+    },
+  };
+}
+
+/**
+ * Live forward 1-in-1-out soundness gate: returns `null` when physically valid,
+ * or a diagnostic rejection reason string when invalid.
+ */
+export function verifyDiscoveredEdgePhysical1In1Out(edge, ctxOrIndex, options = {}) {
+  if (!edge || typeof edge !== "object") return "invalid-edge-coordinates";
   const sel = typeof edge.selector === "string" ? edge.selector.toLowerCase() : "";
-  if (!SELECTOR_RE.test(sel)) return false;
+  if (!SELECTOR_RE.test(sel)) return "invalid-edge-coordinates";
   const pool = typeof (edge.poolAddress ?? edge.selectorTarget) === "string"
     ? String(edge.poolAddress ?? edge.selectorTarget).toLowerCase()
     : "";
-  if (!ADDR_RE.test(pool) || pool === ZERO_ADDRESS) return false;
-  const tIn = typeof edge.tokenIn === "string" ? edge.tokenIn.toLowerCase() : "";
-  const tOut = typeof edge.tokenOut === "string" ? edge.tokenOut.toLowerCase() : "";
-  if (!ADDR_RE.test(tIn) || !ADDR_RE.test(tOut)) return false;
+  if (!ADDR_RE.test(pool) || pool === ZERO_ADDRESS) return "invalid-edge-coordinates";
+  const rawIn = typeof edge.tokenIn === "string" ? edge.tokenIn.toLowerCase() : "";
+  const rawOut = typeof edge.tokenOut === "string" ? edge.tokenOut.toLowerCase() : "";
+  if (!ADDR_RE.test(rawIn) || !ADDR_RE.test(rawOut)) return "invalid-edge-coordinates";
+  const tIn = normalizePhysicalAsset(rawIn);
+  const tOut = normalizePhysicalAsset(rawOut);
   const hasTokenIds = edge.tokenInId != null || edge.tokenOutId != null;
-  if (!hasTokenIds && tIn === tOut) return false;
+  if (!hasTokenIds && tIn === tOut) return "degenerate-same-asset";
   if (hasTokenIds && tIn === tOut && String(edge.tokenInId ?? "") === String(edge.tokenOutId ?? "")) {
-    return false;
+    return "degenerate-same-asset";
   }
   if (
     !isValidOptionalPositiveRaw(edge.amountVenueInRaw) ||
@@ -933,34 +1553,90 @@ export function verifyDiscoveredEdgePhysical1In1Out(edge, ctx) {
     !isValidOptionalPositiveRaw(edge.amountPoolOutRaw) ||
     !isValidOptionalPositiveRaw(edge.amountReceivedOutRaw)
   ) {
-    return false;
+    return "invalid-raw-amount";
   }
-  if (!ctx) return true;
-  if (!ctx.hasAnyNativeOrAssetLogs) return false;
-  if (ctx.validTree) {
-    const callPath = typeof edge.callPath === "string" ? edge.callPath : "";
-    const n = ctx.byPath.get(callPath);
-    if (!n || !n.valid || n.kind !== "call" || n.selector !== sel) return false;
-    if (!hasTokenIds && ctx.parsedLogs.length > 0) {
-      const reason = classifyPhysicalNonConversionFrame({ path: callPath }, ctx);
-      if (
-        reason === "zero-value-movement" ||
-        reason === "same-asset-passthrough" ||
-        reason === "one-sided-inflow-only" ||
-        reason === "one-sided-outflow-only"
-      ) {
-        if (!ctx.txDistinctAssets.has(tIn) || !ctx.txDistinctAssets.has(tOut)) {
-          return false;
-        }
+  if (!ctxOrIndex) return null;
+
+  const callPath = typeof edge.callPath === "string" ? edge.callPath : "";
+  const rawPoolId = typeof edge.poolId === "string" ? edge.poolId.toLowerCase() : null;
+  const splitColAddr = extractAddressPaddedPoolId(rawPoolId, pool);
+  const isBytes32SingletonPoolId =
+    rawPoolId !== null && WORD_HEX_RE.test(rawPoolId) && splitColAddr === null;
+  const creditSelectors = options.creditSelectors ?? DEFAULT_CREDIT_SELECTORS;
+  const isCredit = creditSelectors.has(sel);
+
+  // Strict directed frame-level (inAsset -> outAsset) pair enforcement across all domains,
+  // with `realReserveOnly: true` for credit families to strip 0x0 receipt/debt token mint/burns.
+  const verifyAgainstFullCtx = (fullCtx) => {
+    if (!fullCtx.hasAnyNativeOrAssetLogs) return "zero-value-movement";
+    if (!fullCtx.validTree) return null;
+    const n = fullCtx.byPath.get(callPath);
+    if (!n || !n.valid || n.kind !== "call" || n.selector !== sel) return "invalid-call-frame";
+    if (hasTokenIds) return null;
+    if (fullCtx.parsedLogs.length > 0 && !fullCtx.logOwners) return null;
+
+    const { pairs, hasProtectedChildSwap } = extractPhysicalFrameConversionPairs(
+      { path: callPath },
+      fullCtx,
+      {
+        protectedChildSwapSelectors: options.protectedChildSwapSelectors,
+        realReserveOnly: isCredit,
+        splitColAddr,
+      },
+    );
+    if (!isCredit && (hasProtectedChildSwap || edge.innerSwapPath != null)) {
+      return null;
+    }
+    if (pairs.has(tIn + "|" + tOut)) return null;
+
+    const reason = classifyPhysicalNonConversionFrame({ path: callPath }, fullCtx, options);
+    if (reason === "zero-value-movement") return "zero-value-movement";
+    if ((isCredit || splitColAddr !== null) && reason === "one-sided-outflow-only") {
+      return "split-leg-missing-collateral-inflow";
+    }
+    if (!fullCtx.txDistinctAssets.has(tIn)) return "unobserved-token-in-flow";
+    if (!fullCtx.txDistinctAssets.has(tOut)) return "unobserved-token-out-flow";
+    return "mismatched-conversion-flow";
+  };
+
+  if (ctxOrIndex.__isLightweightFlowIndex === true) {
+    if (!ctxOrIndex.hasAnyProtocolActivity) return "zero-value-movement";
+    if (ctxOrIndex.treeConsistent) {
+      const actualSel = ctxOrIndex.validCallSelByPath.get(callPath);
+      if (actualSel !== sel) return "invalid-call-frame";
+    }
+    if (hasTokenIds) return null;
+
+    if (!isCredit && !isBytes32SingletonPoolId) {
+      if (tIn !== ZERO_ADDRESS && !ctxOrIndex.touchedOrEmitted.has(tIn)) {
+        return "unobserved-token-in-flow";
+      }
+      if (tOut !== ZERO_ADDRESS && !ctxOrIndex.touchedOrEmitted.has(tOut)) {
+        return "unobserved-token-out-flow";
       }
     }
+
+    return verifyAgainstFullCtx(ctxOrIndex.getFullCtx());
   }
-  return true;
+
+  return verifyAgainstFullCtx(ctxOrIndex);
 }
 
 /** Filter an array of discovered edges through Live's physical 1-in-1-out soundness gate. */
-export function filterPhysicallyValidDiscoveredEdges(edges, frames, logs, existingCtx) {
+export function filterPhysicallyValidDiscoveredEdges(edges, frames, logs, existingCtx, options) {
   if (!Array.isArray(edges) || edges.length === 0) return edges;
-  const ctx = existingCtx ?? createPhysicalTxContext(frames, logs);
-  return edges.filter((e) => verifyDiscoveredEdgePhysical1In1Out(e, ctx));
+  const flowIdx =
+    existingCtx && existingCtx.__isLightweightFlowIndex === true
+      ? existingCtx
+      : createLightweightTxFlowIndex(frames, logs, existingCtx ?? null);
+  let out = null;
+  for (let i = 0; i < edges.length; i++) {
+    const ok = verifyDiscoveredEdgePhysical1In1Out(edges[i], flowIdx, options) === null;
+    if (!ok) {
+      if (out === null) out = edges.slice(0, i);
+    } else if (out !== null) {
+      out.push(edges[i]);
+    }
+  }
+  return out === null ? edges : out;
 }

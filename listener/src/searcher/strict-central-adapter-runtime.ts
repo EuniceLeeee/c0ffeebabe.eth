@@ -328,7 +328,7 @@ export function createStrictCentralAdapterRuntime(input: {
               return result;
             } finally {
               try {
-                if (process.env.SEARCHER_STATE_LATENCY_DIAGNOSTICS === "1" &&
+                if (process.env.SEARCHER_VERBOSE_QUOTE_LOGS === "1" &&
                     (request.kind === "state-override-simulation" || request.kind === "effect-delta-simulation")) {
                   console.log(`[strict-simulation-timing] ${JSON.stringify({
                     sourceBlock: source.number, sourceBlockHash: source.hash, generation: source.generation,

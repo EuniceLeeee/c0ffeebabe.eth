@@ -20,7 +20,7 @@ import { GENERATED_PRODUCTION_FAMILY_ENTRIES } from "./generated/production-fami
 import { selectorExecutionResourceKey } from "./venues/selector-execution-keys.js";
 import type { CanonicalEdgeId } from "./venues/blockscan-state-capability.js";
 import { deriveEdgeTaxonomy } from "./strategy-taxonomy.js";
-import type { PoolActivityRule } from "./pool-leg-refresh.js";
+import { padAssetPoolId, type PoolActivityRule } from "./pool-leg-refresh.js";
 
 export const sqlSelectorModules: ReadonlyMap<string,(typeof GENERATED_PRODUCTION_FAMILY_ENTRIES)[number]["module"]["selectorFamilyModule"]> =
   new Map(GENERATED_PRODUCTION_FAMILY_ENTRIES.map(e => {
@@ -216,18 +216,84 @@ export function buildSqlEdgeLiveProducer(input: {
   assert(graph.length>0,"SQL swap table has no enabled conversion direction");
   const frozenGraph = Object.freeze(graph) as TokenEdge[];
   const sqlPoolActivity=new Map<string,PoolActivityRule>();
+  let mergedExtraTouches:Map<string,SqlExtraPoolTouch[]>|undefined;
+  const ensureExtraTouches=()=>{
+    if(!mergedExtraTouches){
+      mergedExtraTouches=new Map();
+      for(const [k,v] of input.sqlExtraPoolTouches??[])mergedExtraTouches.set(k,[...v]);
+    }
+    return mergedExtraTouches;
+  };
+  const pushExtraTouch=(id:string,touch:SqlExtraPoolTouch)=>{
+    const m=ensureExtraTouches();
+    const list=m.get(id)??[];
+    list.push(touch);
+    m.set(id,list);
+  };
+  const FLUID_LIQUIDITY="0x52aa899454998be5b000ad077a46bbe360f4e497";
+  const NATIVE_ETH="0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+  const nonZeroAddr=(a:string)=>/^0x[0-9a-f]{40}$/i.test(a)&&!/^0x0{40}$/i.test(a);
   for(const edge of edges){
     if(!logicalRoutes.has(edge.candidateInstanceKey))continue;
     const module=sqlSelectorModules.get(edge.selector);
-    if(!module||!checkLeg(module)||module.definition.domain==="credit"||!module.definition.directState)continue;
+    if(!module||!checkLeg(module))continue;
+    if(module.definition.domain==="credit"){
+      const id=edge.candidateInstanceKey;
+      const sel=edge.selector.toLowerCase();
+      const tIn=edge.tokenIn.toLowerCase(),tOut=edge.tokenOut.toLowerCase();
+      if(sel==="0x50d8cd4b"){
+        if(edge.poolId!==null){
+          sqlPoolActivity.set(id,Object.freeze({on:Object.freeze(["pool-id-event"] as const),assets:Object.freeze([tIn,tOut])}));
+        }
+      }else if(sel==="0xa415bcad"||sel==="0xf3fef3a3"||sel==="0x4b8a3529"){
+        const pairAssets=[tIn,tOut].filter(nonZeroAddr);
+        if(pairAssets.length>0){
+          sqlPoolActivity.set(id,Object.freeze({on:Object.freeze(["asset-scoped-pool"] as const),assets:Object.freeze(pairAssets)}));
+        }
+      }else if(sel==="0x4b3fd148"){
+        if(nonZeroAddr(tOut)){
+          sqlPoolActivity.set(id,Object.freeze({on:Object.freeze(["asset-scoped-pool"] as const),assets:Object.freeze([tOut])}));
+        }
+        if(typeof edge.poolId==="string"&&/^0x0{24}[0-9a-f]{40}$/i.test(edge.poolId)){
+          const colVault="0x"+edge.poolId.slice(26).toLowerCase();
+          if(nonZeroAddr(colVault)){
+            pushExtraTouch(id,{
+              poolAddress:colVault,
+              poolId:null,
+              activity:Object.freeze({
+                on:Object.freeze(["call-target","log-emitter","asset-transfer-endpoint"] as const),
+                assets:Object.freeze(nonZeroAddr(tIn)?[tIn]:[]),
+              }),
+            });
+          }
+        }
+      }else if(sel==="0x032d2276"||sel==="0x10259f26"){
+        sqlPoolActivity.set(id,Object.freeze({
+          on:Object.freeze(["call-target","log-emitter","asset-transfer-endpoint"] as const),
+          assets:Object.freeze([tIn,tOut]),
+        }));
+        if(nonZeroAddr(edge.poolAddress)){
+          pushExtraTouch(id,{poolAddress:FLUID_LIQUIDITY,poolId:padAssetPoolId(edge.poolAddress)});
+        }
+        for(const tok of [tIn,tOut]){
+          const fluidTok=/^0x0{40}$/i.test(tok)?NATIVE_ETH:tok;
+          if(nonZeroAddr(fluidTok)){
+            pushExtraTouch(id,{poolAddress:FLUID_LIQUIDITY,poolId:padAssetPoolId(fluidTok)});
+          }
+        }
+      }
+      continue;
+    }
+    if(!module.definition.directState)continue;
     const state=module.definition.directState;
     assert(state.poolId?edge.poolId!==null&&(edge.poolNamespace===null||edge.poolNamespace===state.poolNamespace):
       edge.poolId===null&&edge.poolNamespace===null,"source state differs from the SQL physical pool scope");
     sqlPoolActivity.set(edge.candidateInstanceKey,Object.freeze({on:state.on,assets:Object.freeze([edge.tokenIn,edge.tokenOut])}));
   }
+  const finalExtraPoolTouches=mergedExtraTouches??input.sqlExtraPoolTouches;
   const runtimeRoot = new StrictProductionRuntimeRoot({catalog,poolLogScopes:productionPoolLogScopes(),sqlPoolActivity,historicalAssetLogActors:settlementAssetRankingActors,
     readySource:source,readyGraph:frozenGraph,readyInstances:[...instances.values()],readyFundingAssets:fundingAssets,logicalRoutes,paidAliases,
-    ...(input.sqlExtraPoolTouches?.size?{sqlExtraPoolTouches:input.sqlExtraPoolTouches}:{}),
+    ...(finalExtraPoolTouches?.size?{sqlExtraPoolTouches:finalExtraPoolTouches}:{}),
     ...(trials.size?{sqlTrialMarkets:new Map([...trials].map(([id,m])=>[id,m.variants]))}:{})});
   if (input.runtimeRootOnly) {
     return { runtimeRoot, graph: frozenGraph, graphViewCoordinator: undefined as unknown as StrictReadyGraphViewCoordinator,

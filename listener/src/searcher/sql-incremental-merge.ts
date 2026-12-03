@@ -409,12 +409,19 @@ export function computeSelectorIncrementalFingerprints(
   repoRoot: string,
 ): Map<string, SelectorIncrementalFingerprint> {
   const out = new Map<string, SelectorIncrementalFingerprint>();
-  const physicalCorePath = path.join(repoRoot, "listener/src/searcher/physical-non-conversion-core.mjs");
-  const physicalCoreSha = fs.existsSync(physicalCorePath) ? sha256(fs.readFileSync(physicalCorePath)) : null;
+  const livePhysicsPath = path.join(repoRoot, "listener/src/searcher/live-conversion-physics.mjs");
+  const fallbackPhysicsPath = path.join(repoRoot, "listener/src/searcher/physical-non-conversion-core.mjs");
+  const physicalCoreSha = fs.existsSync(livePhysicsPath)
+    ? sha256(fs.readFileSync(livePhysicsPath))
+    : fs.existsSync(fallbackPhysicsPath)
+      ? sha256(fs.readFileSync(fallbackPhysicsPath))
+      : null;
   const eventDiscRuntimePath = path.join(repoRoot, "scripts/selector-family-event-discovery.mjs");
-  const eventDiscRuntimeSha = fs.existsSync(eventDiscRuntimePath)
-    ? sha256(fs.readFileSync(eventDiscRuntimePath))
-    : null;
+  const composeDiscRuntimePath = path.join(repoRoot, "scripts/selector-family-discovery-compose.mjs");
+  const discRuntimeParts: string[] = [];
+  if (fs.existsSync(eventDiscRuntimePath)) discRuntimeParts.push(sha256(fs.readFileSync(eventDiscRuntimePath)));
+  if (fs.existsSync(composeDiscRuntimePath)) discRuntimeParts.push(sha256(fs.readFileSync(composeDiscRuntimePath)));
+  const eventDiscRuntimeSha = discRuntimeParts.length > 0 ? sha256(discRuntimeParts.join(":")) : null;
   for (const def of [...definitions].sort((a, b) => a.selector.localeCompare(b.selector))) {
     const selector = def.selector.toLowerCase();
     const definitionSha256 = sha256(JSON.stringify(def));
@@ -433,8 +440,8 @@ export function computeSelectorIncrementalFingerprints(
     const edgeDiscPath = path.join(famDir, "edge-discovery.json");
     const discMjsPath = path.join(famDir, "discover.mjs");
     const parts: string[] = [];
-    if (physicalCoreSha !== null) parts.push("physical-core:" + physicalCoreSha);
     if (fs.existsSync(edgeDiscPath)) {
+      if (physicalCoreSha !== null) parts.push("physical-core:" + physicalCoreSha);
       parts.push("edge-discovery:" + sha256(fs.readFileSync(edgeDiscPath)));
       if (eventDiscRuntimeSha !== null) parts.push("event-discovery-runtime:" + eventDiscRuntimeSha);
     }

@@ -288,7 +288,9 @@ export function createBlockScanStartupExecutionPreflight(input: {
         revertDataHash: result.kind === "revert" ? keccak256(result.returnData) : null });
       issued.set(edgeId, { requestKey, sourceKey: sourcePolicyKey(source, maxInputPathHops),
         key: rows && issuedKey(source, maxInputPathHops, rows), observation, result: priced });
-      console.log(`[searcher/startup-prefix-observation] ${JSON.stringify(observation)}`);
+      if (process.env.SEARCHER_VERBOSE_QUOTE_LOGS === "1") {
+        console.log(`[searcher/startup-prefix-observation] ${JSON.stringify(observation)}`);
+      }
       input.onObservation?.(observation);
       if (!priced) throw startupPriceRevert(work,observation);
       return priced;
@@ -325,7 +327,9 @@ export function createBlockScanStartupExecutionPreflight(input: {
           generation: source.generation, edgeId: row.edgeId, instanceKey: row.instanceKey,
           expectedAmountIn: String(row.amountIn), expectedAmountOut: String(row.amountOut),
           mode: "observe-only", filterApplied: false, ...fields });
+        if (process.env.SEARCHER_VERBOSE_QUOTE_LOGS === "1") {
         console.log(`[searcher/startup-prefix-observation] ${JSON.stringify(observation)}`);
+      }
         input.onObservation?.(observation);
         return observation;
       };
@@ -406,7 +410,9 @@ export function createBlockScanStartupExecutionPreflight(input: {
               // only where unchanged dependencies were checked for reuse.
               const observation = Object.freeze({ ...cached.observation, reused: true,
                 reuseCheckedAt: source, reusePolicy: "unchanged-effective-and-prefix-observations" });
-              console.log(`[searcher/startup-prefix-observation] ${JSON.stringify(observation)}`);
+              if (process.env.SEARCHER_VERBOSE_QUOTE_LOGS === "1") {
+        console.log(`[searcher/startup-prefix-observation] ${JSON.stringify(observation)}`);
+      }
               input.onObservation?.(observation);
               verifiedThisRun.push(observation);
               continue;

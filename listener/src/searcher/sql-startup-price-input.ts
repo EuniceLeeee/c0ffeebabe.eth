@@ -62,7 +62,7 @@ export async function prepareSqlSourceStartupInputs(input: {
           entries = execEntries.map(e => ({
             programKey: e.programKey,
             variant: sqlSourceTemplateVariantId(e.programKey),
-            policy: "each-block" as const,
+            policy: e.program.sourceRefreshPolicy ?? e.program.refreshPolicy ?? "on-touch",
           }));
           templateEntries.set(def, entries);
         }
@@ -317,7 +317,7 @@ export async function prepareSqlSourceStartupInputs(input: {
                 })) }).edges;
             assert.equal(projected.length, 1, "expected single projected direction edge");
             commonGraph ??= projected[0]!;
-            const policy = isCredit ? "each-block" : (matchedExec.program.sourceRefreshPolicy ?? matchedExec.program.refreshPolicy ?? "each-block");
+            const policy = matchedExec.program.sourceRefreshPolicy ?? matchedExec.program.refreshPolicy ?? (isCredit ? "on-touch" : "each-block");
             variants.set(projected[0]!.canonicalEdgeId!, policy);
             materialized.push({ sqlEdgeKey: id, ...route });
           }

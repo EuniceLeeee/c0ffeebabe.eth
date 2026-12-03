@@ -33,18 +33,21 @@ import { RuntimeAmountProgram, runtimeProgramScript, withRuntimeHopContext } fro
 import { compileStartupPrefix, startupPrefixReceipts, type StartupPrefixLeg } from "../simulator/startup-prefix-program.js";
 import { compileSelectorExecutionSource, readSelectorProgramSourcesSync } from "../build-selector-execution-source.js";
 import {
-  buildEffectiveMids,
-  createEffectiveQuoteSessions,
-  exportEffectiveMidReplayState,
   restoreEffectiveMidReplayState,
   type EffectiveMidReplayState,
-  type EffectiveMidRow,
   type EffectiveMidSnapshot,
 } from "../blockscan-effective-mid.js";
-import { BlockScanSimRejectCache } from "../blockscan-sim-reject-cache.js";
-import { startupRevertFilterEnabled } from "../blockscan-startup-filter.js";
-import { createBlockScanStartupExecutionPreflight, type StartupContinuationState } from "../blockscan-startup-execution-preflight.js";
-import { createStartupNodeSimulation } from "../blockscan-startup-node-simulation.js";
+import type { StartupContinuationState } from "../blockscan-startup-execution-preflight.js";
+import {
+  LIVE_PRICE_PRODUCER_RESERVED,
+  LIVE_PRICE_TRANSPORT_CAPACITY,
+  LIVE_SQL_MAX_INPUT_PATH_HOPS,
+  LIVE_STARTUP_REVERT_FILTER_DEFAULT,
+  buildLiveSqlEffectiveMidSnapshot,
+  buildPriorTokenEdgesForSnapshotRestore,
+  computeIncrementalPriceRefreshTargets,
+  resolveLiveStartupRevertFilter,
+} from "../live-sql-pricing-admission.js";
 import {
   classifyAllSelectorCensus,
   formatStage0SelectorAnalysisReport,
@@ -87,31 +90,21 @@ import { QuotedEdgeExclusionStore } from "../quoted-edge-exclusion-store.js";
 import { WitnessSourceStore } from "../witness-replay/witness-source-store.js";
 import { selectWitnessCandidates } from "../witness-replay/witness-selector.js";
 import { prepareAndRunAnvilWitnessSession } from "../witness-replay/witness-replay-runner.js";
-import { PinnedRethQuoteBackend } from "../pinned-reth-quote-backend.js";
-import { RethTransportScheduler } from "../reth-transport-scheduler.js";
+import { normalizePhysicalAsset } from "../live-conversion-physics.mjs";
 import { runPhysicalParityParquetScan, type PhysicalSelectorCensusEntry } from "../selector-parity-physical-exclusion.js";
 import { createNodeFundingCache, NodeInputFunding } from "../simulator/node-input-funding.js";
 import type { SqlPriceEdge } from "../sql-edge-price-index.js";
-import type { SqlLiveMaterializedRoute, SqlTrialGraphMetadata, SqlTrialMarket } from "../sql-edge-live-producer.js";
 import { runIncrementalExport, streamJsonArray } from "../sql-incremental-window-cli.js";
-import { createSqlSelectedAuthority } from "../sql-live-selected-authority.js";
-import { startupPriceSessions, type SqlStartupPriceTrials } from "../sql-startup-price-sessions.js";
-import { sqlSourceTemplateVariantId, sqlTrialVariantId } from "../sql-trial-variant.js";
+import { sqlSourceTemplateVariantId } from "../sql-trial-variant.js";
 import { createStrictCentralAdapterRuntime } from "../strict-central-adapter-runtime.js";
 import type { CanonicalSource } from "../venues/adapter-request-program.js";
-import type { CanonicalEdgeId } from "../venues/blockscan-state-capability.js";
-import type { TokenEdge } from "../planner/token-graph.js";
-import { selectorExecutionResourceKey } from "../venues/selector-execution-keys.js";
 import {
   defaultProgramBindingStore,
   SelectorProgramBindingStore,
   withProgramBindingStore,
 } from "../venues/selector-program-bindings.js";
 import {
-  findExecutionProgram,
   selectExecutionPrograms,
-  selectorExecutionPrograms,
-  selectorProgramProjection,
   type SelectedExecutionProgram,
 } from "../venues/selector-program-role.js";
 import { compileSqlTrialLegs } from "../venues/selector-native-sql-trial.js";
@@ -137,7 +130,6 @@ import {
   prepareCreditFamilyRoutes,
 } from "../adapter-credit-runtime.js";
 import { createNodeStrictSourceSimulation } from "../node-strict-source-simulation.js";
-import { selectorSourceGraphNomination } from "../venues/selector-source-graph.js";
 import { issueDirectSelectorSourceIdentity, readSelectorSourceIdentity, type SelectorSourceIdentity } from "../venues/selector-source-identity.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -150,9 +142,7 @@ const sha256Hex = (data: Buffer | string) => createHash("sha256").update(data).d
 
 type LiveSqlModules = {
   readonly loadLiveSqlTables: typeof import("../sql-live-tables.js").loadLiveSqlTables;
-  readonly buildSqlEdgeLiveProducer: typeof import("../sql-edge-live-producer.js").buildSqlEdgeLiveProducer;
   readonly sqlSelectorModules: typeof import("../sql-edge-live-producer.js").sqlSelectorModules;
-  readonly prepareSqlSourceStartupInputs: typeof import("../sql-startup-price-input.js").prepareSqlSourceStartupInputs;
 };
 
 async function withLiveSqlProducerModules<T>(
@@ -169,16 +159,13 @@ async function withLiveSqlProducerModules<T>(
     }
   }
   try {
-    const [tablesMod, producerMod, startupMod] = await Promise.all([
+    const [tablesMod, producerMod] = await Promise.all([
       import("../sql-live-tables.js"),
       import("../sql-edge-live-producer.js"),
-      import("../sql-startup-price-input.js"),
     ]);
     return await fn({
       loadLiveSqlTables: tablesMod.loadLiveSqlTables,
-      buildSqlEdgeLiveProducer: producerMod.buildSqlEdgeLiveProducer,
       sqlSelectorModules: producerMod.sqlSelectorModules,
-      prepareSqlSourceStartupInputs: startupMod.prepareSqlSourceStartupInputs,
     });
   } finally {
     for (const [k, v] of prevEnv) {
@@ -214,6 +201,7 @@ export interface AcceptanceTableBundle {
   readonly refreshedTables: boolean;
   readonly reusedTables: boolean;
   readonly edges: readonly SqlPriceEdge[];
+  readonly deltaNewEdgeIds?: ReadonlySet<string>;
   readonly upstreamWitnesses?: ReadonlyMap<string, UpstreamWitnessExample>;
   readonly txCountsBySelector: ReadonlyMap<string, PhysicalSelectorCensusEntry>;
   readonly allSelectorCensus?: AllSelectorCensusDocument | null;
@@ -610,278 +598,12 @@ function syncAcceptanceProgramBindingsConstantTable(
   programBindings.exportSelectorFiles(layout.programBindingsDir, selectorByEdgeKey);
 }
 
-export const ACCEPTANCE_MAX_INPUT_PATH_HOPS = 6;
-export const ACCEPTANCE_STARTUP_REVERT_FILTER_DEFAULT = true;
-export const ACCEPTANCE_PRICE_TRANSPORT_CAPACITY = 48;
-export const ACCEPTANCE_PRICE_PRODUCER_RESERVED = 4;
-
-export function resolveAcceptanceStartupRevertFilter(
-  env: Readonly<Record<string, string | undefined>> = process.env,
-): boolean {
-  return startupRevertFilterEnabled(
-    env.SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER ?? (ACCEPTANCE_STARTUP_REVERT_FILTER_DEFAULT ? "1" : "0"),
-  );
-}
-
-function prepareWaveLazyAcceptanceStartupInputs(input: {
-  readonly edges: readonly SqlPriceEdge[];
-  readonly source: CanonicalSource;
-  readonly executor: string;
-  readonly transactionOrigin: string;
-  readonly sqlSelectorModules: LiveSqlModules["sqlSelectorModules"];
-}): {
-  readonly trials: SqlStartupPriceTrials;
-  readonly markets: Map<string, SqlTrialMarket>;
-  readonly materialized: SqlLiveMaterializedRoute[];
-  readonly unavailable: Array<{ readonly sqlEdgeKey: string; readonly reason: string }>;
-  readonly prepareWaveTrials: (waveEdgeIds: ReadonlySet<string>) => {
-    readonly newlyDirect: number;
-    readonly newlyAuthority: readonly string[];
-  };
-} {
-  const edgeById = new Map<string, SqlPriceEdge>();
-  const directTrialIds = new Set<string>();
-  const evaluatedIds = new Set<string>();
-  const preparedAuthorityIds = new Set<string>();
-  const compiledProgramsById = new Map<
-    string,
-    {
-      readonly tokenIn: string;
-      readonly tokenOut: string;
-      readonly complete: boolean;
-      readonly programs: ReadonlyMap<string, ReturnType<typeof compileSqlTrialLegs>["legs"][number]["leg"]>;
-    }
-  >();
-  const markets = new Map<string, SqlTrialMarket>();
-  const templateVariants = new Map<string, readonly string[]>();
-  const unavailable: Array<{ readonly sqlEdgeKey: string; readonly reason: string }> = [];
-  const policiesByDef = new Map<SelectorNativeExecutionDefinition, Map<string, "on-touch" | "each-block">>();
-  const templateEntriesByDef = new Map<
-    SelectorNativeExecutionDefinition,
-    ReadonlyArray<{ readonly programKey: string; readonly variant: string; readonly policy: "on-touch" | "each-block" }>
-  >();
-
-  const compileDirect = (edge: SqlPriceEdge, source: CanonicalSource) => {
-    const m = input.sqlSelectorModules.get(edge.selector);
-    assert(m, `unregistered SQL price selector ${edge.selector}`);
-    const d = m.definition as SelectorNativeExecutionDefinition;
-    const execEntries = selectExecutionPrograms(d);
-    const boundKey =
-      execEntries.length > 1
-        ? defaultProgramBindingStore.getValidProgramKey(d, edge.candidateInstanceKey)
-        : undefined;
-    const result = compileSqlTrialLegs({
-      definition: d,
-      edge,
-      source,
-      executor: input.executor,
-      transactionOrigin: input.transactionOrigin,
-      ...(boundKey ? { programKey: boundKey } : {}),
-    });
-    let policyMap = policiesByDef.get(d);
-    if (!policyMap) {
-      policyMap = new Map(
-        selectorExecutionPrograms(d).map((a) => [
-          selectorNativeProgramKey(a),
-          a.refreshPolicy === "on-touch" ? "on-touch" : "each-block",
-        ]),
-      );
-      policiesByDef.set(d, policyMap);
-    }
-    let graph: SqlTrialGraphMetadata | undefined;
-    const programs = new Map<string, (typeof result.legs)[number]["leg"]>();
-    for (const trial of result.legs) {
-      const { tokenIn, tokenOut, poolNamespace, taxonomy } = trial;
-      const g: SqlTrialGraphMetadata = {
-        tokenIn,
-        tokenOut,
-        slotKind: taxonomy.slotKind,
-        ...(taxonomy.protocolAction ? { protocolAction: taxonomy.protocolAction } : {}),
-        stateResourceKey: selectorExecutionResourceKey({
-          chainId: edge.chainId,
-          target: edge.poolAddress,
-          ...(edge.poolId ? { poolId: edge.poolId, poolNamespace: poolNamespace ?? undefined } : {}),
-        }),
-      };
-      const vId = sqlTrialVariantId(trial.programKey, trial.leg.program);
-      if (graph && JSON.stringify(graph) !== JSON.stringify(g)) {
-        return {
-          ...result,
-          complete: false,
-          graph: undefined,
-          programs: new Map<string, (typeof trial)["leg"]>(),
-        };
-      }
-      graph ??= g;
-      programs.set(vId, trial.leg);
-    }
-    return { ...result, graph, programs };
-  };
-
-  // Fast 0.2s upfront graph nomination across all 136k edges (no upfront BotVM bytecode compilation).
-  for (const edge of input.edges) {
-    const id = edge.candidateInstanceKey;
-    edgeById.set(id, edge);
-    const m = input.sqlSelectorModules.get(edge.selector);
-    if (!m) {
-      unavailable.push({ sqlEdgeKey: id, reason: "selector is disabled or has no execution capability" });
-      continue;
-    }
-    if (m.definition.domain === "credit") {
-      const def = sqlExecutionDefinitionForModule(m.definition);
-      let entries = templateEntriesByDef.get(def);
-      if (!entries) {
-        entries = selectExecutionPrograms(def).map((e) => ({
-          programKey: e.programKey,
-          variant: sqlSourceTemplateVariantId(e.programKey),
-          policy: "each-block" as const,
-        }));
-        templateEntriesByDef.set(def, entries);
-      }
-      const boundKey =
-        entries.length > 1 ? defaultProgramBindingStore.getValidProgramKey(def, id) : entries[0]?.programKey;
-      const active = boundKey !== undefined ? entries.filter((e) => e.programKey === boundKey) : entries;
-      if (edge.tokenInId != null || edge.tokenOutId != null) {
-        unavailable.push({ sqlEdgeKey: id, reason: "credit SQL nomination does not support token-id settlement" });
-        continue;
-      }
-      const validEntries = active.filter((e) => {
-        const prog = findExecutionProgram(def, e.programKey)?.program;
-        return (
-          Boolean(prog) &&
-          selectorNativeStateCandidate(
-            def,
-            {
-              chainId: edge.chainId,
-              target: edge.poolAddress,
-              poolId: edge.poolId,
-              poolNamespace: edge.poolNamespace,
-              tokenIn: edge.tokenIn,
-              tokenOut: edge.tokenOut,
-            },
-            e.programKey,
-          ) !== null
-        );
-      });
-      if (validEntries.length === 0) {
-        unavailable.push({ sqlEdgeKey: id, reason: "credit SQL nomination failed physical scope checks" });
-        continue;
-      }
-      const firstProg = findExecutionProgram(def, validEntries[0]!.programKey)!.program;
-      const poolNamespace = selectorProgramProjection(firstProg)?.stateBinding?.poolNamespace;
-      try {
-        const graph: SqlTrialGraphMetadata = {
-          tokenIn: getAddress(edge.tokenIn).toLowerCase(),
-          tokenOut: getAddress(edge.tokenOut).toLowerCase(),
-          slotKind: "lend",
-          stateResourceKey: selectorExecutionResourceKey({
-            chainId: edge.chainId,
-            target: edge.poolAddress,
-            ...(poolNamespace !== undefined ? { poolId: edge.poolId!, poolNamespace } : {}),
-          }),
-        };
-        markets.set(id, { graph, variants: new Map(validEntries.map((e) => [e.variant, e.policy])) });
-      } catch (err) {
-        unavailable.push({ sqlEdgeKey: id, reason: "credit graph nomination unavailable: " + String(err) });
-      }
-      continue;
-    }
-    if (!("directState" in m.definition) || !m.definition.directState) {
-      unavailable.push({ sqlEdgeKey: id, reason: "selector is disabled or has no execution capability" });
-      continue;
-    }
-    const def = m.definition as SelectorNativeExecutionDefinition;
-    let entries = templateEntriesByDef.get(def);
-    if (!entries) {
-      entries = selectExecutionPrograms(def).map((e) => ({
-        programKey: e.programKey,
-        variant: sqlSourceTemplateVariantId(e.programKey),
-        policy: e.program.sourceRefreshPolicy ?? e.program.refreshPolicy ?? "each-block",
-      }));
-      templateEntriesByDef.set(def, entries);
-    }
-    const boundKey =
-      entries.length > 1 ? defaultProgramBindingStore.getValidProgramKey(def, id) : entries[0]?.programKey;
-    const active = boundKey !== undefined ? entries.filter((e) => e.programKey === boundKey) : entries;
-    try {
-      const graph = selectorSourceGraphNomination(def, edge);
-      markets.set(id, { graph, variants: new Map(active.map((e) => [e.variant, e.policy])) });
-      templateVariants.set(id, active.map((e) => e.variant));
-    } catch (err) {
-      unavailable.push({ sqlEdgeKey: id, reason: "source graph nomination unavailable: " + String(err) });
-    }
-  }
-
-  const prepareWaveTrials = (waveEdgeIds: ReadonlySet<string>) => {
-    let newlyDirect = 0;
-    const newlyAuthority: string[] = [];
-    for (const id of waveEdgeIds) {
-      if (!evaluatedIds.has(id)) {
-        evaluatedIds.add(id);
-        const edge = edgeById.get(id);
-        const market = markets.get(id);
-        const mod = edge ? input.sqlSelectorModules.get(edge.selector) : undefined;
-        if (edge && market && mod && mod.definition.domain !== "credit") {
-          const c = compileDirect(edge, input.source);
-          const same = Boolean(c.graph && JSON.stringify(market.graph) === JSON.stringify(c.graph));
-          if (same && c.complete && c.programs.size > 0) {
-            directTrialIds.add(id);
-            compiledProgramsById.set(id, {
-              tokenIn: market.graph.tokenIn,
-              tokenOut: market.graph.tokenOut,
-              complete: true,
-              programs: c.programs,
-            });
-            newlyDirect += 1;
-            continue;
-          }
-        }
-      }
-      if (!directTrialIds.has(id) && !preparedAuthorityIds.has(id) && markets.has(id)) {
-        preparedAuthorityIds.add(id);
-        newlyAuthority.push(id);
-      }
-    }
-    return { newlyDirect, newlyAuthority };
-  };
-
-  const trials: SqlStartupPriceTrials = {
-    ids: directTrialIds,
-    templateVariants,
-    prepareQuote(ids) {
-      prepareWaveTrials(ids);
-    },
-    atSource(id, source) {
-      if (
-        source.number === input.source.number &&
-        source.hash.toLowerCase() === input.source.hash.toLowerCase() &&
-        source.generation === input.source.generation
-      ) {
-        const cached = compiledProgramsById.get(id);
-        if (cached) return cached;
-      }
-      const e = edgeById.get(id);
-      assert(e, `foreign SQL trial edge ${id}`);
-      const m = markets.get(id);
-      const c = m && compileDirect(e, source);
-      const same = Boolean(m && c?.graph && JSON.stringify(m.graph) === JSON.stringify(c.graph));
-      return {
-        tokenIn: m?.graph.tokenIn ?? e.tokenIn,
-        tokenOut: m?.graph.tokenOut ?? e.tokenOut,
-        complete: Boolean(same && c!.complete),
-        programs: same ? c!.programs : new Map(),
-      };
-    },
-  };
-
-  return {
-    trials,
-    markets,
-    materialized: [],
-    unavailable,
-    prepareWaveTrials,
-  };
-}
+export const ACCEPTANCE_MAX_INPUT_PATH_HOPS = LIVE_SQL_MAX_INPUT_PATH_HOPS;
+export const ACCEPTANCE_STARTUP_REVERT_FILTER_DEFAULT = LIVE_STARTUP_REVERT_FILTER_DEFAULT;
+export const ACCEPTANCE_PRICE_TRANSPORT_CAPACITY = LIVE_PRICE_TRANSPORT_CAPACITY;
+export const ACCEPTANCE_PRICE_PRODUCER_RESERVED = LIVE_PRICE_PRODUCER_RESERVED;
+export const resolveAcceptanceStartupRevertFilter = resolveLiveStartupRevertFilter;
+export { buildPriorTokenEdgesForSnapshotRestore };
 
 async function buildLivePricesUsingModules(input: {
   readonly layout: AcceptanceLayout;
@@ -899,370 +621,39 @@ async function buildLivePricesUsingModules(input: {
   readonly changedSelectors?: ReadonlySet<string>;
   readonly selectorDefinitions: ReadonlyMap<string, SelectorNativeExecutionDefinition>;
   readonly programBindings: SelectorProgramBindingStore;
-  readonly liveModules: LiveSqlModules;
 }): Promise<{ readonly snapshot: EffectiveMidSnapshot; readonly replayState: EffectiveMidReplayState }> {
-  return withProgramBindingStore(input.programBindings, () =>
-    input.programBindings.withDeferredFlush(async () => {
-    const provider = new JsonRpcProvider(input.rpcUrl);
-    const transportCapEnv = Number(process.env.MEV_ACCEPTANCE_PRICE_TRANSPORT_CONCURRENCY ?? "");
-    const transportCapacity =
-      Number.isInteger(transportCapEnv) && transportCapEnv >= 8
-        ? transportCapEnv
-        : ACCEPTANCE_PRICE_TRANSPORT_CAPACITY;
-    const scheduler = new RethTransportScheduler({
-      capacity: transportCapacity,
-      producerReserved: Math.min(ACCEPTANCE_PRICE_PRODUCER_RESERVED, transportCapacity - 1),
-      maxRetriesAtOne: 20,
-      maxRetryDelayMs: 8_000,
-    });
-    const simRejects = new BlockScanSimRejectCache();
-    const filterTargetReverts = resolveAcceptanceStartupRevertFilter(process.env);
-    const abort = new AbortController();
-    const buildDeadlineAtMs = Date.now() + 2 * 60 * 60_000;
-    const effectiveControl = { signal: abort.signal, deadlineAtMs: buildDeadlineAtMs };
-    const quoteBackend = new PinnedRethQuoteBackend(input.rpcUrl, input.source.hash, {
-      signal: abort.signal,
-      deadlineAtMs: buildDeadlineAtMs,
-      transportLane: "producer-bulk",
-      scopeLabel: "acceptance-effective-mid",
-      allowSingleCallFallback: false,
-      maxBatchSize: 64,
-      maxConcurrentBatches: 16,
-      retryRpcThrottle: true,
-      transportScheduler: scheduler,
-    });
-    const flashEntryTokens =
-      input.fundingAssets.length > 0
-        ? new Set<string>([
-            WETH_ADDRESS,
-            "0x0000000000000000000000000000000000000000",
-            ...input.fundingAssets.map((f) => f.asset.toLowerCase()),
-          ])
-        : new Set<string>([WETH_ADDRESS]);
+  const effectivePreflightFile = join(input.layout.pricesDir, "effective-preflight.v8");
+  let previousPreflightContinuation: StartupContinuationState | undefined;
+  if (input.previousSnapshot !== undefined && existsSync(effectivePreflightFile)) {
     try {
-      const { trials, markets, materialized, unavailable, prepareWaveTrials } =
-        prepareWaveLazyAcceptanceStartupInputs({
-          edges: input.edges,
-          source: input.source,
-          executor: input.executor,
-          transactionOrigin: input.transactionOrigin,
-          sqlSelectorModules: input.liveModules.sqlSelectorModules,
-        });
-      console.error(
-        `[accept/prices] Nominated ${markets.size} candidate directions (unavailable=${unavailable.length}, maxHops=${ACCEPTANCE_MAX_INPUT_PATH_HOPS}, filterTargetReverts=${filterTargetReverts}, ethSimulateConcurrency=${transportCapacity})`,
-      );
-      const producer = input.liveModules.buildSqlEdgeLiveProducer({
-        source: input.source,
-        edges: input.edges,
-        swapTableSha256: input.swapTableSha256,
-        fundingAssets: input.fundingAssets,
-        fundingTableSha256: input.fundingTableSha256,
-        currentHead: input.source.number,
-        materialized,
-        unavailable,
-        trialMarkets: markets,
-      });
-      // Freeze graph array so preflight's WeakMap caches 1 shared Map instead of allocating 136k-entry Maps per edge!
-      const frozenGraph = Object.freeze([...producer.graph]);
-      const botVmRuntimeCode = loadBotVmRuntimeCode(input.transactionOrigin);
-      const simulateStandalone = createStartupNodeSimulation({
-        rpcUrl: input.rpcUrl,
-        chainId: 1n,
-        executor: input.executor,
-        transactionOrigin: input.transactionOrigin,
-        executorRuntimeCode: botVmRuntimeCode,
-        scheduler,
-        requestsPerSecond: 200,
-      });
-      const preflight = createBlockScanStartupExecutionPreflight({
-        executor: input.executor,
-        transactionOrigin: input.transactionOrigin,
-        simRejects,
-        concurrency: 64,
-        filterTargetReverts,
-        simulateStandalone,
-      });
-      const effectivePreflightFile = join(input.layout.pricesDir, "effective-preflight.v8");
-      if (input.previousSnapshot !== undefined && existsSync(effectivePreflightFile)) {
-        try {
-          preflight.restoreContinuation(readChecksummedV8<StartupContinuationState>(effectivePreflightFile));
-        } catch {
-          // Ignore stale or corrupted preflight cache and fall back to fresh verification
-        }
-      }
-      const edgeByIdForQuote = new Map(input.edges.map((e) => [e.candidateInstanceKey, e]));
-      const creditFundingCache = createNodeFundingCache();
-      const creditSimulator = createNodeStrictSourceSimulation({
-        identity: { source: input.source, chainId: 1, rpcUrl: input.rpcUrl },
-        control: effectiveControl,
-        executionGasLimit: 0x1000000,
-        timeoutMs: 30_000,
-        scheduler,
-        executor: input.executor,
-        executorRuntimeCode: botVmRuntimeCode,
-        allowExecutorCodeOverride: true,
-        simulationMethod: "debug_traceCall",
-        tracePolicy: "allow",
-        fundingCache: creditFundingCache,
-        onFatal() {},
-      });
-      try {
-      const execId = { chainId: 1, executor: input.executor, transactionOrigin: input.transactionOrigin };
-      const selectedAuthority = createSqlSelectedAuthority({
-        edges: input.edges,
-        fundingAssets: input.fundingAssets,
-        swapTableSha256: input.swapTableSha256,
-        fundingTableSha256: input.fundingTableSha256,
-        executionIdentity: execId,
-        rpcUrl: input.rpcUrl,
-        scheduler,
-        signal: abort.signal,
-        candidateMarkets: markets,
-        creditSimulator: creditSimulator.transport,
-      });
-      const strictQuotes = createEffectiveQuoteSessions(async (requiredEdgeIds) => {
-        const root = await selectedAuthority({
-          purpose: "startup-price",
-          source: input.source,
-          requiredEdgeIds,
-          simulationTransport: creditSimulator.transport,
-        });
-        return (root ?? producer.runtimeRoot).createSession({
-          source: input.source,
-          kind: "exact",
-          requiredEdgeIds,
-          fundingAssets: [],
-          runtime: createStrictCentralAdapterRuntime({
-            ...execId,
-            generationFence: { assertCurrent() {} },
-            exactCallBackend: quoteBackend,
-            transportScheduler: scheduler,
-            simulator: creditSimulator.transport,
-            provider: {
-              getCode: (addr) => provider.getCode(addr, input.source.number),
-              getStorage: (addr, slot) => provider.getStorage(addr, slot, input.source.number),
-              call: (tx) => provider.call({ to: tx.to, data: tx.data, blockTag: input.source.number }),
-            },
-          }),
-        });
-      });
-      const sessions = startupPriceSessions({
-        source: input.source,
-        executor: input.executor,
-        trials,
-        strict: strictQuotes,
-      });
-      const chunkedPrepareQuote = async (requiredEdgeIds: ReadonlySet<string>): Promise<void> => {
-        const { newlyDirect, newlyAuthority } = prepareWaveTrials(requiredEdgeIds);
-        if (newlyDirect > 0 || newlyAuthority.length > 0) {
-          console.error(
-            `[accept/prices-wave] waveSize=${requiredEdgeIds.size} newlyDirect=${newlyDirect} newlyAuthority=${newlyAuthority.length}`,
-          );
-        }
-        for (let i = 0; i < newlyAuthority.length; i += 1500) {
-          await sessions.prepareQuote(new Set(newlyAuthority.slice(i, i + 1500)));
-        }
-      };
-      const buildSnapshotPass = (prev: EffectiveMidSnapshot | undefined, touched: ReadonlySet<string> | undefined) => {
-        let poolDisabledEdgeIds: Set<string> | undefined;
-        for (const edge of frozenGraph) {
-          if (simRejects.hasPool(edge)) {
-            poolDisabledEdgeIds ??= new Set();
-            poolDisabledEdgeIds.add(String(edge.canonicalEdgeId));
-          }
-        }
-        let effectiveTouched: ReadonlySet<string> | undefined = touched;
-        const isFirstIncrementalPass = prev !== undefined && prev === input.previousSnapshot;
-        if (
-          touched !== undefined &&
-          isFirstIncrementalPass &&
-          ((input.requireFreshEdgeIds?.size ?? 0) > 0 || (input.changedSelectors?.size ?? 0) > 0)
-        ) {
-          const expanded = new Set<string>(touched);
-          for (const edge of frozenGraph) {
-            if (
-              input.requireFreshEdgeIds?.has(String(edge.canonicalEdgeId)) ||
-              input.changedSelectors?.has(edge.adapterId.toLowerCase())
-            ) {
-              expanded.add((edge.stateResourceKey ?? edge.target).toLowerCase());
-            }
-          }
-          effectiveTouched = expanded;
-        }
-        return buildEffectiveMids({
-          pricing: {
-            sourceBlock: input.source.number,
-            sourceBlockHash: input.source.hash,
-            generation: input.source.generation,
-            graph: { edges: frozenGraph },
-            coverage: { resolvedEdgeKeys: frozenGraph.map((e) => String(e.canonicalEdgeId)) },
-            mids: new Map(),
-            pricingStateKeyByEdgeKey: new Map(
-              frozenGraph.map((e) => [String(e.canonicalEdgeId), e.stateResourceKey ?? e.target]),
-            ),
-          },
-          previous: prev,
-          touchedStateKeys: effectiveTouched,
-          ...(isFirstIncrementalPass && (input.requireFreshEdgeIds?.size ?? 0) > 0
-            ? { requireFreshEdgeIds: input.requireFreshEdgeIds }
-            : {}),
-          disabledEdgeIds: poolDisabledEdgeIds,
-          weth: WETH_ADDRESS,
-          entryTokens: flashEntryTokens,
-          fixedWethInput: 20_000_000_000_000_000n,
-          maxInputPathHops: ACCEPTANCE_MAX_INPUT_PATH_HOPS,
-          gasCostWei: null,
-          enumerationSpreadBps: 0,
-          control: effectiveControl,
-          concurrency: 512,
-          onProgress: prev !== undefined
-            ? undefined
-            : (progress) => {
-                console.error(`[accept/prices-progress] ${JSON.stringify(progress)}`);
-              },
-          prepareQuote: chunkedPrepareQuote,
-          quote: async (req) => {
-            const callControl = {
-              signal: req.control?.signal ?? abort.signal,
-              deadlineAtMs: req.control?.deadlineAtMs ?? Math.min(buildDeadlineAtMs, Date.now() + 600_000),
-            };
-            const quoted = req.edge.leavesStandingPosition
-              ? undefined
-              : await preflight.quoteEffective({
-                  ...req,
-                  entryTokens: flashEntryTokens,
-                  control: callControl,
-                  edges: frozenGraph,
-                  prepareQuote: chunkedPrepareQuote,
-                  sessionFor: sessions.sessionFor,
-                });
-            if (quoted !== undefined) return quoted;
-            if (req.edge.executionVerification === "startup-simulation") {
-              throw Object.assign(new Error("effective execution simulation unavailable"), {
-                code: "CHAIN_AMOUNT_QUOTE_UNAVAILABLE",
-              });
-            }
-            const quoteSession = strictQuotes.sessionFor(req.edge);
-            const creditDebtBps =
-              req.edge.edgeKind === "credit"
-                ? quoteSession.creditDebtBpsCandidates({ edges: [req.edge] }).find((bps) => bps > 0n)
-                : undefined;
-            let exactQuote: Awaited<ReturnType<typeof quoteSession.issueExact>> | undefined;
-            if (req.edge.edgeKind === "credit" && creditDebtBps !== undefined) {
-              const edgeIdStr = String(req.edge.canonicalEdgeId);
-              const sqlEdge = edgeByIdForQuote.get(edgeIdStr);
-              const sel = sqlEdge?.selector.toLowerCase();
-              const def = sel ? input.selectorDefinitions.get(sel) : undefined;
-              const execEntries = def ? selectExecutionPrograms(def) : [];
-              const ownedEntries = execEntries.filter((entry) =>
-                quoteSession.ownsExecutionVariant(req.edge, sqlSourceTemplateVariantId(entry.programKey)),
-              );
-              const variants = quoteSession.executionVariantIds(req.edge);
-              if (ownedEntries.length > 0) {
-                let bestEntry: (typeof ownedEntries)[number] | undefined;
-                let bestVariant: string | undefined;
-                let firstError: unknown;
-                for (const entry of ownedEntries) {
-                  const aliasVariantId = sqlSourceTemplateVariantId(entry.programKey);
-                  try {
-                    const cand = await quoteSession.issueExact({
-                      ...req,
-                      variantId: aliasVariantId,
-                      creditDebtBps,
-                      executor: input.executor,
-                      runtimeEvidence: [],
-                      control: callControl,
-                    });
-                    if (!exactQuote || cand.amountOut > exactQuote.amountOut) {
-                      exactQuote = cand;
-                      bestEntry = entry;
-                      bestVariant = aliasVariantId;
-                    }
-                  } catch (err) {
-                    firstError ??= err;
-                  }
-                }
-                if (!exactQuote) throw firstError ?? new Error("credit effective quote failed across all variants");
-                if (bestVariant !== undefined) quoteSession.confirmExecutionVariant(req.edge, bestVariant);
-                if (bestEntry && sel && execEntries.length > 1) {
-                  input.programBindings.bind(
-                    edgeIdStr,
-                    bestEntry.programKey,
-                    String((bestEntry.program as { readonly id?: string }).id ?? bestEntry.programKey),
-                    sel,
-                  );
-                }
-              } else if (variants.length > 1) {
-                let bestVariant: string | undefined;
-                let firstError: unknown;
-                for (const variantId of variants) {
-                  try {
-                    const cand = await quoteSession.issueExact({
-                      ...req,
-                      variantId,
-                      creditDebtBps,
-                      executor: input.executor,
-                      runtimeEvidence: [],
-                      control: callControl,
-                    });
-                    if (!exactQuote || cand.amountOut > exactQuote.amountOut) {
-                      exactQuote = cand;
-                      bestVariant = variantId;
-                    }
-                  } catch (err) {
-                    firstError ??= err;
-                  }
-                }
-                if (!exactQuote) throw firstError ?? new Error("credit effective quote failed across all variants");
-                if (bestVariant !== undefined) quoteSession.confirmExecutionVariant(req.edge, bestVariant);
-              }
-            }
-            exactQuote ??= await quoteSession.issueExact({
-              ...req,
-              ...(creditDebtBps === undefined ? {} : { creditDebtBps }),
-              executor: input.executor,
-              runtimeEvidence: [],
-              control: callControl,
-            });
-            const resolvedAmountIn =
-              "amountIn" in exactQuote && typeof exactQuote.amountIn === "bigint"
-                ? exactQuote.amountIn
-                : req.edge.edgeKind === "credit"
-                  ? req.amountIn
-                  : undefined;
-            if (resolvedAmountIn === undefined) throw new Error("effective quote lacks an input amount");
-            return { ...exactQuote, amountIn: resolvedAmountIn, pricingMethod: "exact" as const };
-          },
-        });
-      };
-
-      let snapshot = await buildSnapshotPass(input.previousSnapshot, input.touchedStateKeys);
-      if (
-        await preflight.run({
-          effective: snapshot,
-          edges: frozenGraph,
-          control: effectiveControl,
-          prepareQuote: chunkedPrepareQuote,
-          sessionFor: sessions.sessionFor,
-        })
-      ) {
-        snapshot = await buildSnapshotPass(snapshot, new Set());
-      }
-      const replayState = exportEffectiveMidReplayState(snapshot);
-      writeChecksummedV8(input.layout.effectiveSnapshotFile, snapshot);
-      writeChecksummedV8(input.layout.effectiveReplayFile, replayState);
-      writeChecksummedV8(effectivePreflightFile, preflight.exportContinuation());
-      return { snapshot, replayState };
-      } finally {
-        await creditSimulator.closeAndDrain().catch(() => {});
-      }
-    } finally {
-      abort.abort();
-      await quoteBackend.closeAndDrain().catch(() => {});
-      provider.destroy();
+      previousPreflightContinuation = readChecksummedV8<StartupContinuationState>(effectivePreflightFile);
+    } catch {
+      // Ignore stale or corrupted preflight cache and fall back to fresh verification
     }
-    }),
-  );
+  }
+  const built = await buildLiveSqlEffectiveMidSnapshot({
+    edges: input.edges,
+    fundingAssets: input.fundingAssets,
+    fundingTableSha256: input.fundingTableSha256,
+    swapTableSha256: input.swapTableSha256,
+    source: input.source,
+    rpcUrl: input.rpcUrl,
+    executor: input.executor,
+    transactionOrigin: input.transactionOrigin,
+    previousSnapshot: input.previousSnapshot,
+    previousPreflightContinuation,
+    touchedStateKeys: input.touchedStateKeys,
+    requireFreshEdgeIds: input.requireFreshEdgeIds,
+    changedSelectors: input.changedSelectors,
+    selectorDefinitions: input.selectorDefinitions,
+    programBindings: input.programBindings,
+    admitCandidateSelectors: true,
+    logPrefix: "[accept/prices]",
+  });
+  writeChecksummedV8(input.layout.effectiveSnapshotFile, built.snapshot);
+  writeChecksummedV8(input.layout.effectiveReplayFile, built.replayState);
+  writeChecksummedV8(effectivePreflightFile, built.preflightContinuation);
+  return { snapshot: built.snapshot, replayState: built.replayState };
 }
 
 function createHistoricalBackrunProbe(
@@ -1354,61 +745,6 @@ function createHistoricalBackrunProbe(
   };
 }
 
-/**
- * Reconstruct the exact prior `TokenEdge[]` graph shape matching an on-disk
- * `EffectiveMidSnapshot` / `EffectiveMidReplayState` so `restoreEffectiveMidReplayState`
- * can verify serialized lineage even after incremental discovery adds, removes, or
- * re-classifies (swap -> credit) edges before `buildEffectiveMids` updates the table.
- */
-export function buildPriorTokenEdgesForSnapshotRestore(
-  snapshot: EffectiveMidSnapshot,
-  replayState: EffectiveMidReplayState,
-  edgeById: ReadonlyMap<string, SqlPriceEdge>,
-  isCreditSelector: (selector: string) => boolean,
-): TokenEdge[] {
-  const allPathStepIds = new Set<string>();
-  const simPathStepIds = new Set<string>();
-  for (const ref of replayState.references) {
-    for (const step of ref.path) {
-      allPathStepIds.add(step.edgeId);
-      if (step.executionVerification?.kind === "startup-simulation" || step.pricingMethod === "startup-simulation") {
-        simPathStepIds.add(step.edgeId);
-      }
-    }
-  }
-  const originRows = new Map<string, EffectiveMidRow>();
-  for (const [key, rawOrigin] of replayState.poolOrigins ?? []) {
-    originRows.set(key, rawOrigin);
-  }
-  const priorTokenEdges: TokenEdge[] = [];
-  for (const [edgeId, row] of snapshot.rows) {
-    const e = edgeById.get(edgeId);
-    const originRow = originRows.get(edgeId);
-    const hasSimProof =
-      (row.status === "quoted" &&
-        (row.executionVerification?.kind === "startup-simulation" || row.pricingMethod === "startup-simulation")) ||
-      (originRow?.status === "quoted" &&
-        (originRow.executionVerification?.kind === "startup-simulation" || originRow.pricingMethod === "startup-simulation"));
-    const currentCredit = e ? isCreditSelector(e.selector) : false;
-    const wasCredit = currentCredit && !hasSimProof && !allPathStepIds.has(edgeId);
-    const needsSimVerification = hasSimProof || simPathStepIds.has(edgeId);
-    priorTokenEdges.push({
-      canonicalEdgeId: edgeId as CanonicalEdgeId,
-      instanceKey: row.instanceKey,
-      adapterId: e?.selector ?? "0x00000000",
-      target: e?.poolAddress ?? "0x0000000000000000000000000000000000000000",
-      stateResourceKey: e ? (e.poolId ?? e.poolAddress) : row.instanceKey,
-      tokenIn: row.tokenIn,
-      tokenOut: row.tokenOut,
-      slotKind: wasCredit ? ("lend" as const) : ("swap" as const),
-      edgeKind: wasCredit ? ("credit" as const) : ("swap" as const),
-      leavesStandingPosition: wasCredit,
-      ...(needsSimVerification ? { executionVerification: "startup-simulation" as const } : {}),
-    });
-  }
-  return priorTokenEdges;
-}
-
 export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
   async loadExistingTables(input) {
     return withLiveSqlProducerModules(input.families, async (liveModules) => {
@@ -1417,53 +753,96 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
       let updatedAtMs = input.meta.updatedAtMs;
       let metaDirty = false;
 
-      if (
-        discoveryChanged.length > 0 &&
-        existsSync(join(input.layout.edgesDir, "upstream/manifest.json"))
-      ) {
+      const adaptedSelectorSet = new Set(input.families.map((f) => f.selector.toLowerCase()));
+      let priorEdgeIdSet: Set<string> | null = null;
+      if (existsSync(join(input.layout.edgesDir, "upstream/manifest.json"))) {
         const parquetStoreUri = input.parquetStoreUri ?? DEFAULT_PARQUET_STORE_URI;
         const priorUpstreamManifest = JSON.parse(
           readFileSync(join(input.layout.edgesDir, "upstream/manifest.json"), "utf8"),
         ) as { window: Parameters<typeof runIncrementalExport>[0]["targetWindow"] };
-        const stageDir = join(input.layout.root, "tables", `edges.inc.${process.pid}`);
-        rmSync(stageDir, { recursive: true, force: true });
-        console.error(
-          `[accept/gate1-inc] Gate 1 discoveryHash missing/changed for ${discoveryChanged.length} family(s) [${discoveryChanged.join(", ")}] -> scanning only changed selectors...`,
-        );
-        const prevAllCensusEnv = process.env.MEV_ENABLE_ALL_SELECTOR_CENSUS;
-        const prevStageCacheEnv = process.env.MEV_COLAB_STAGE_CACHE_DIR;
-        if (prevAllCensusEnv === undefined) {
-          process.env.MEV_ENABLE_ALL_SELECTOR_CENSUS = "1";
+        let targetWindow = priorUpstreamManifest.window;
+        let hasParquetDelta = false;
+        const canCheckParquetStore = parquetStoreUri.startsWith("gs://")
+          ? input.rpcUrl !== undefined
+          : existsSync(join(parquetStoreUri, "manifest.json"));
+        if (canCheckParquetStore) {
+          const parquetManifest = await readParquetStoreManifest(parquetStoreUri).catch(() => null);
+          if (parquetManifest && parquetManifest.window.fromBlock <= priorUpstreamManifest.window.fromBlock) {
+            const effectiveToBlock = Math.min(input.currentHead, parquetManifest.window.toBlock);
+            if (effectiveToBlock > priorUpstreamManifest.window.toBlock) {
+              targetWindow = await resolveTraceWindowFromParquetStore({
+                storeUri: parquetStoreUri,
+                fromBlock: priorUpstreamManifest.window.fromBlock,
+                toBlock: effectiveToBlock,
+                manifest: parquetManifest,
+              });
+              hasParquetDelta = true;
+            }
+          }
         }
-        if (prevStageCacheEnv === undefined) {
-          process.env.MEV_COLAB_STAGE_CACHE_DIR = join(input.layout.root, "colab-stage-cache");
-        }
-        try {
-          await runIncrementalExport({
-            priorExportDir: input.layout.edgesDir,
-            outDir: stageDir,
-            targetWindow: priorUpstreamManifest.window,
-            maxBytes: 1_500_000_000_000n,
-            directStateOnly: false,
-            parquetStoreUri,
-          });
-          copyAcceptanceSeedDir(stageDir, input.layout);
-          updatedAtMs = Date.now();
-          metaDirty = true;
-        } finally {
-          if (prevAllCensusEnv === undefined) delete process.env.MEV_ENABLE_ALL_SELECTOR_CENSUS;
-          else process.env.MEV_ENABLE_ALL_SELECTOR_CENSUS = prevAllCensusEnv;
-          if (prevStageCacheEnv === undefined) delete process.env.MEV_COLAB_STAGE_CACHE_DIR;
-          else process.env.MEV_COLAB_STAGE_CACHE_DIR = prevStageCacheEnv;
+
+        if (discoveryChanged.length > 0 || hasParquetDelta) {
+          if (hasParquetDelta && discoveryChanged.length === 0) {
+            const priorOffline = loadEdgesOfflineFromDir(input.layout.edgesDir);
+            priorEdgeIdSet = new Set(
+              priorOffline.edges
+                .filter((e) => adaptedSelectorSet.has(e.selector.toLowerCase()))
+                .map((e) => e.candidateInstanceKey),
+            );
+          }
+          const stageDir = join(input.layout.root, "tables", `edges.inc.${process.pid}`);
           rmSync(stageDir, { recursive: true, force: true });
+          if (hasParquetDelta && discoveryChanged.length > 0) {
+            console.error(
+              `[accept/gate1-inc] Parquet source advanced (${priorUpstreamManifest.window.toBlock} -> ${targetWindow.toBlock}) + discoveryHash changed for ${discoveryChanged.length} family(s) [${discoveryChanged.join(", ")}] -> running incremental delta + changed-selector export...`,
+            );
+          } else if (hasParquetDelta) {
+            console.error(
+              `[accept/gate1-inc] Parquet source advanced (${priorUpstreamManifest.window.toBlock} -> ${targetWindow.toBlock}) with 0 discoveryHash changes -> scanning delta blocks ONLY...`,
+            );
+          } else {
+            console.error(
+              `[accept/gate1-inc] Gate 1 discoveryHash missing/changed for ${discoveryChanged.length} family(s) [${discoveryChanged.join(", ")}] -> scanning only changed selectors...`,
+            );
+          }
+          const prevAllCensusEnv = process.env.MEV_ENABLE_ALL_SELECTOR_CENSUS;
+          const prevStageCacheEnv = process.env.MEV_COLAB_STAGE_CACHE_DIR;
+          if (prevAllCensusEnv === undefined) {
+            process.env.MEV_ENABLE_ALL_SELECTOR_CENSUS = "1";
+          }
+          if (prevStageCacheEnv === undefined) {
+            process.env.MEV_COLAB_STAGE_CACHE_DIR = join(input.layout.root, "colab-stage-cache");
+          }
+          try {
+            await runIncrementalExport({
+              priorExportDir: input.layout.edgesDir,
+              outDir: stageDir,
+              targetWindow,
+              maxBytes: 1_500_000_000_000n,
+              directStateOnly: false,
+              parquetStoreUri,
+            });
+            copyAcceptanceSeedDir(stageDir, input.layout);
+            updatedAtMs = Date.now();
+            metaDirty = true;
+          } finally {
+            if (prevAllCensusEnv === undefined) delete process.env.MEV_ENABLE_ALL_SELECTOR_CENSUS;
+            else process.env.MEV_ENABLE_ALL_SELECTOR_CENSUS = prevAllCensusEnv;
+            if (prevStageCacheEnv === undefined) delete process.env.MEV_COLAB_STAGE_CACHE_DIR;
+            else process.env.MEV_COLAB_STAGE_CACHE_DIR = prevStageCacheEnv;
+            rmSync(stageDir, { recursive: true, force: true });
+          }
         }
       }
 
-      const adaptedSelectorSet = new Set(input.families.map((f) => f.selector.toLowerCase()));
       const sqlInputPath = join(input.layout.edgesDir, "sql-live-input.json");
       const sqlPin = sha256Hex(readFileSync(sqlInputPath));
       const loadedOffline = loadEdgesOfflineFromDir(input.layout.edgesDir);
       const edges = loadedOffline.edges.filter((e) => adaptedSelectorSet.has(e.selector.toLowerCase()));
+      const deltaNewEdgeIds =
+        priorEdgeIdSet !== null
+          ? new Set(edges.filter((e) => !priorEdgeIdSet!.has(e.candidateInstanceKey)).map((e) => e.candidateInstanceKey))
+          : undefined;
       const txCountsBySelector = loadedOffline.txCountsBySelector;
       const edgeById = new Map(edges.map((e) => [e.candidateInstanceKey, e]));
       const selectorDefinitions = loadAdaptedDefinitionsMap(input.families, liveModules.sqlSelectorModules);
@@ -1495,29 +874,9 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
         );
         restoreEffectiveMidReplayState(snapshot, replayState, priorTokenEdges, WETH_ADDRESS);
         const changedSet = new Set(pricingChanged.map((s) => s.toLowerCase()));
-        const quotedProducersByToken = new Map<string, Set<string>>();
-        for (const e of edges) {
-          const row = snapshot.rows.get(e.candidateInstanceKey);
-          if (row?.status !== "quoted") continue;
-          if (liveModules.sqlSelectorModules.get(e.selector.toLowerCase())?.definition.domain === "credit") continue;
-          if (row.amountSpent !== undefined && row.amountIn !== null && row.amountSpent < row.amountIn) continue;
-          const out = e.tokenOut.toLowerCase();
-          let producers = quotedProducersByToken.get(out);
-          if (!producers) {
-            producers = new Set<string>();
-            quotedProducersByToken.set(out, producers);
-          }
-          producers.add((e.poolId ?? e.poolAddress).toLowerCase());
-        }
-        const touchedStateKeys = new Set<string>();
-        const requireFreshEdgeIds = new Set<string>();
-        let newEdgeCount = 0;
-        let recoveredPoisonedCount = 0;
-        for (const e of edges) {
-          const isNewEdge = !snapshot.rows.has(e.candidateInstanceKey);
-          const row = snapshot.rows.get(e.candidateInstanceKey);
+        const isExcludedFn = (e: SqlPriceEdge): boolean => {
           const def = selectorDefinitions.get(e.selector.toLowerCase());
-          const isExcluded = def
+          return def
             ? Boolean(
                 exclusionStore.getValidExclusion(def, e.candidateInstanceKey, {
                   maxAgeBlocks: ACCEPTANCE_REFRESH_INTERVAL_BLOCKS,
@@ -1525,28 +884,57 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
                 }),
               )
             : false;
-          const hasDisjointProducer = (() => {
-            if (row?.status !== "missing-valuation") return false;
-            const pk = (e.poolId ?? e.poolAddress).toLowerCase();
-            const producers = quotedProducersByToken.get(e.tokenIn.toLowerCase());
-            return Boolean(producers && [...producers].some((p) => p !== pk));
-          })();
-          const needsRecovery =
-            !isExcluded &&
-            ((row?.status === "quote-failed" && row.failureEvidence === undefined) ||
-              hasDisjointProducer);
-          if (changedSet.has(e.selector.toLowerCase()) || isNewEdge || needsRecovery) {
-            if (isNewEdge) newEdgeCount += 1;
-            else if (needsRecovery && !changedSet.has(e.selector.toLowerCase())) recoveredPoisonedCount += 1;
-            requireFreshEdgeIds.add(e.candidateInstanceKey);
-            if (changedSet.has(e.selector.toLowerCase()) || isNewEdge) {
-              touchedStateKeys.add((e.poolId ?? e.poolAddress).toLowerCase());
+        };
+        const {
+          touchedStateKeys,
+          requireFreshEdgeIds,
+          newEdgeCount,
+          recoveredPoisonedCount: baseRecoveredCount,
+          removedEdgeCount,
+        } = computeIncrementalPriceRefreshTargets({
+          edges,
+          snapshot,
+          changedSelectors: changedSet,
+          isEdgeExcluded: isExcludedFn,
+        });
+        let recoveredPoisonedCount = baseRecoveredCount;
+        const priorReceiptForPriceHeal = readAcceptanceReceipt(input.layout.receiptFile);
+        if (priorReceiptForPriceHeal && priorReceiptForPriceHeal.tableAnchorBlock === snapshot.source.number) {
+          const g2FailedSels = new Set<string>();
+          for (const [sel, rec] of Object.entries(priorReceiptForPriceHeal.families)) {
+            if (rec.metrics.effectiveQuotedPct !== null && rec.metrics.effectiveQuotedPct <= 95.0) {
+              g2FailedSels.add(sel.toLowerCase());
             }
           }
-        }
-        let removedEdgeCount = 0;
-        for (const id of snapshot.rows.keys()) {
-          if (!edgeById.has(id)) removedEdgeCount += 1;
+          if (g2FailedSels.size > 0) {
+            const starvedTokens = new Set<string>();
+            for (const e of edges) {
+              if (!g2FailedSels.has(e.selector.toLowerCase()) || isExcludedFn(e)) continue;
+              const r = snapshot.rows.get(e.candidateInstanceKey);
+              if (
+                r &&
+                ((r.status === "unsupported" && r.amountIn !== null) || r.status === "missing-valuation")
+              ) {
+                if (!requireFreshEdgeIds.has(e.candidateInstanceKey)) {
+                  requireFreshEdgeIds.add(e.candidateInstanceKey);
+                  recoveredPoisonedCount += 1;
+                }
+                if (r.status === "missing-valuation") {
+                  starvedTokens.add(e.tokenIn.toLowerCase());
+                }
+              }
+            }
+            if (starvedTokens.size > 0) {
+              for (const e of edges) {
+                if (isExcludedFn(e) || !starvedTokens.has(e.tokenOut.toLowerCase())) continue;
+                const r = snapshot.rows.get(e.candidateInstanceKey);
+                if (r && r.status === "unsupported" && r.amountIn !== null && !requireFreshEdgeIds.has(e.candidateInstanceKey)) {
+                  requireFreshEdgeIds.add(e.candidateInstanceKey);
+                  recoveredPoisonedCount += 1;
+                }
+              }
+            }
+          }
         }
         if (input.meta.pricingHashVersion !== PRICING_HASH_SCHEMA_VERSION) {
           metaDirty = true;
@@ -1571,7 +959,6 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
             changedSelectors: changedSet,
             selectorDefinitions,
             programBindings,
-            liveModules,
           });
           continuation = continuationToQuotedRows(rebuilt.snapshot, edgeById);
           syncAcceptanceProgramBindingsConstantTable(
@@ -1635,6 +1022,7 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
         refreshedTables: false,
         reusedTables: true,
         edges,
+        ...(deltaNewEdgeIds ? { deltaNewEdgeIds } : {}),
         upstreamWitnesses,
         txCountsBySelector,
         allSelectorCensus,
@@ -1832,7 +1220,6 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
           transactionOrigin: input.transactionOrigin,
           selectorDefinitions,
           programBindings,
-          liveModules,
         });
         continuation = continuationToQuotedRows(built.snapshot, edgeById);
       }
@@ -2899,12 +2286,12 @@ export const defaultAnvilPrefixReplayer: PrefixReplayerFn = async (input) => {
 
 function resolveProgramKeyForQuotedEdge(
   edge: SqlPriceEdge,
-  row: QuotedRowInfo,
+  row: QuotedRowInfo | undefined,
   definition: SelectorNativeExecutionDefinition,
   execEntries: readonly SelectedExecutionProgram[],
   programBindings: SelectorProgramBindingStore,
 ): string | null {
-  if (row.variantId) {
+  if (row?.variantId) {
     for (const entry of execEntries) {
       const rawHash = entry.programKey.startsWith("parameters:")
         ? entry.programKey.slice("parameters:".length)
@@ -3073,12 +2460,28 @@ export interface QuotedEdgeFactInput {
   readonly programKey?: string | null;
 }
 
+export interface VerifiedCreditPoolFlows {
+  readonly inAssets: ReadonlySet<string>;
+  readonly outAssets: ReadonlySet<string>;
+  readonly forwardPairs: ReadonlySet<string>;
+}
+
+export interface VerifiedCreditEdgeFactInput {
+  readonly selector: string;
+  readonly poolAddress: string;
+  readonly tokenIn: string;
+  readonly tokenOut: string;
+  readonly verifiedForward?: boolean;
+}
+
 export interface AcceptanceFactStore {
   readonly quotedPoolsRevision: number;
   readonly quotedPoolSelectors: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly verifiedCreditPools: ReadonlyMap<string, ReadonlyMap<string, VerifiedCreditPoolFlows>>;
   readonly invalidatedProgramsRevision: number;
   readonly invalidatedPrograms: ReadonlyMap<string, string>;
   publishQuotedEdges(edges: Iterable<QuotedEdgeFactInput>): void;
+  publishVerifiedCreditEdges(edges: Iterable<VerifiedCreditEdgeFactInput>): void;
   invalidateProgram(selector: string, programKey: string, reason: string): void;
 }
 
@@ -3092,6 +2495,8 @@ export function createAcceptanceFactStore(): AcceptanceFactStore {
   let quotedPoolsRevision = 0;
   let quotedPoolSelectors = new Map<string, Set<string>>();
   let quotedFingerprint = "";
+  let verifiedCreditPools = new Map<string, Map<string, VerifiedCreditPoolFlows>>();
+  let creditFingerprint = "";
   let invalidatedProgramsRevision = 0;
   const invalidatedPrograms = new Map<string, string>();
 
@@ -3101,6 +2506,9 @@ export function createAcceptanceFactStore(): AcceptanceFactStore {
     },
     get quotedPoolSelectors() {
       return quotedPoolSelectors;
+    },
+    get verifiedCreditPools() {
+      return verifiedCreditPools;
     },
     get invalidatedProgramsRevision() {
       return invalidatedProgramsRevision;
@@ -3129,6 +2537,52 @@ export function createAcceptanceFactStore(): AcceptanceFactStore {
       if (fp !== quotedFingerprint) {
         quotedFingerprint = fp;
         quotedPoolSelectors = next;
+        quotedPoolsRevision++;
+      }
+    },
+    publishVerifiedCreditEdges(edges) {
+      const mut = new Map<
+        string,
+        Map<string, { inAssets: Set<string>; outAssets: Set<string>; forwardPairs: Set<string> }>
+      >();
+      for (const e of edges) {
+        const sel = e.selector.toLowerCase();
+        const addr = e.poolAddress.toLowerCase();
+        const tIn = normalizePhysicalAsset(e.tokenIn);
+        const tOut = normalizePhysicalAsset(e.tokenOut);
+        if (!tIn || !tOut || tIn === tOut) continue;
+        let byPool = mut.get(sel);
+        if (!byPool) {
+          byPool = new Map();
+          mut.set(sel, byPool);
+        }
+        let info = byPool.get(addr);
+        if (!info) {
+          info = { inAssets: new Set(), outAssets: new Set(), forwardPairs: new Set() };
+          byPool.set(addr, info);
+        }
+        info.inAssets.add(tIn);
+        info.outAssets.add(tOut);
+        if (e.verifiedForward !== false) {
+          info.forwardPairs.add(`${tIn}>${tOut}`);
+        }
+      }
+      const fp = [...mut.entries()]
+        .sort((a, b) => a[0].localeCompare(b[0]))
+        .map(([sel, byPool]) => {
+          const pStr = [...byPool.entries()]
+            .sort((a, b) => a[0].localeCompare(b[0]))
+            .map(
+              ([addr, info]) =>
+                `${addr}(${[...info.inAssets].sort().join(",")}|${[...info.outAssets].sort().join(",")}|${[...info.forwardPairs].sort().join(",")})`,
+            )
+            .join(",");
+          return `${sel}:[${pStr}]`;
+        })
+        .join(";");
+      if (fp !== creditFingerprint) {
+        creditFingerprint = fp;
+        verifiedCreditPools = mut;
         quotedPoolsRevision++;
       }
     },
@@ -3173,18 +2627,22 @@ export async function runAcceptanceGatePipeline(
  * counts uncovered txs on `selector` whose every required uncovered call was covered
  * by a pool `(address, poolId)` proven quotable under another family `S2 != selector` in `facts`.
  */
-export function computeCrossFamilyBucketExclusion(
+export function computeGate1BucketExclusions(
   selector: string,
+  domain: string | undefined,
   buckets: Readonly<Record<string, number>> | undefined,
   quotedPoolSelectors: ReadonlyMap<string, ReadonlySet<string>>,
-): number {
-  if (!buckets) return 0;
+  verifiedCreditPoolsForSelector?: ReadonlyMap<string, VerifiedCreditPoolFlows>,
+): { readonly crossFamilyExcludedTxCount: number; readonly creditUnwindExcludedTxCount: number } {
+  if (!buckets) return { crossFamilyExcludedTxCount: 0, creditUnwindExcludedTxCount: 0 };
   const selfSel = selector.toLowerCase();
-  const isAltSatisfied = (alt: string): boolean => {
+
+  const isCrossFamilyAltSatisfied = (alt: string): boolean => {
     const parts = alt.split("|");
     if (parts.length !== 3) return false;
     const addr = parts[0]!.toLowerCase();
     const pid = parts[1]!.toLowerCase();
+    if (pid === "~flow") return false;
     const wantSel = parts[2]!.toLowerCase();
     const quotedSels = quotedPoolSelectors.get(`${addr}|${pid}`);
     if (!quotedSels || quotedSels.size === 0) return false;
@@ -3197,17 +2655,60 @@ export function computeCrossFamilyBucketExclusion(
     return wantSel !== selfSel && quotedSels.has(wantSel);
   };
 
-  let excluded = 0;
+  const isCreditUnwindAltSatisfied = (alt: string): boolean => {
+    if (domain !== "credit" || !verifiedCreditPoolsForSelector) return false;
+    const parts = alt.split("|");
+    if (parts.length !== 3 || parts[1] !== "~flow") return false;
+    const addr = parts[0]!.toLowerCase();
+    const flowParts = parts[2]!.split(">");
+    if (flowParts.length !== 2) return false;
+    const inAsset = normalizePhysicalAsset(flowParts[0]!);
+    const outAsset = normalizePhysicalAsset(flowParts[1]!);
+    const poolInfo = verifiedCreditPoolsForSelector.get(addr);
+    if (!poolInfo) return false;
+    // Unidirectional vault constraint: single fixed debt asset and disjoint collateral/debt sets
+    if (poolInfo.outAssets.size !== 1) return false;
+    for (const d of poolInfo.outAssets) {
+      if (poolInfo.inAssets.has(d)) return false;
+    }
+    // Exact reverse flow: uncovered call moved inAsset(repay) -> outAsset(withdraw); forward must verify outAsset -> inAsset
+    return poolInfo.forwardPairs.has(`${outAsset}>${inAsset}`);
+  };
+
+  let crossFamilyExcludedTxCount = 0;
+  let creditUnwindExcludedTxCount = 0;
   for (const [comboKey, count] of Object.entries(buckets)) {
     if (!(count > 0)) continue;
     const clauses = comboKey.split("&").filter(Boolean);
     if (clauses.length === 0) continue;
-    const allSatisfied = clauses.every((clause) =>
-      clause.split(";").filter(Boolean).some(isAltSatisfied),
+    const crossSatisfied = clauses.every((clause) =>
+      clause.split(";").filter(Boolean).some(isCrossFamilyAltSatisfied),
     );
-    if (allSatisfied) excluded += count;
+    if (crossSatisfied) {
+      crossFamilyExcludedTxCount += count;
+      continue;
+    }
+    if (domain === "credit") {
+      const combinedSatisfied = clauses.every((clause) =>
+        clause
+          .split(";")
+          .filter(Boolean)
+          .some((alt) => isCrossFamilyAltSatisfied(alt) || isCreditUnwindAltSatisfied(alt)),
+      );
+      if (combinedSatisfied) {
+        creditUnwindExcludedTxCount += count;
+      }
+    }
   }
-  return excluded;
+  return { crossFamilyExcludedTxCount, creditUnwindExcludedTxCount };
+}
+
+export function computeCrossFamilyBucketExclusion(
+  selector: string,
+  buckets: Readonly<Record<string, number>> | undefined,
+  quotedPoolSelectors: ReadonlyMap<string, ReadonlySet<string>>,
+): number {
+  return computeGate1BucketExclusions(selector, undefined, buckets, quotedPoolSelectors).crossFamilyExcludedTxCount;
 }
 
 export async function runUnifiedProtocolAcceptance(
@@ -3320,6 +2821,7 @@ export async function runUnifiedProtocolAcceptance(
       selectorTxCount: number;
       physicalExcludedTxCount: number;
       crossFamilyExcludedTxCount: number;
+      creditUnwindExcludedTxCount: number;
       validSelectorTxCount: number;
       coveredTxCount: number;
       txDiscoveryPct: number | null;
@@ -3351,6 +2853,7 @@ export async function runUnifiedProtocolAcceptance(
         selectorTxCount: 0,
         physicalExcludedTxCount: 0,
         crossFamilyExcludedTxCount: 0,
+        creditUnwindExcludedTxCount: 0,
         validSelectorTxCount: 0,
         coveredTxCount: 0,
         txDiscoveryPct: null,
@@ -3380,18 +2883,21 @@ export async function runUnifiedProtocolAcceptance(
         const selectorTxCount = ctx.census?.selectorTxCount ?? 0;
         const physicalExcludedTxCount = ctx.census?.classifiedExcludedTxCount ?? 0;
         const coveredTxCount = ctx.census?.coveredTxCount ?? 0;
-        const crossFamilyExcludedTxCount = computeCrossFamilyBucketExclusion(
+        const { crossFamilyExcludedTxCount, creditUnwindExcludedTxCount } = computeGate1BucketExclusions(
           ctx.sel,
+          ctx.family.domain ?? ctx.def.domain,
           ctx.census?.crossFamilyCollisionBuckets,
           facts.quotedPoolSelectors,
+          facts.verifiedCreditPools.get(ctx.sel),
         );
         const validSelectorTxCount = Math.max(
           coveredTxCount,
-          selectorTxCount - physicalExcludedTxCount - crossFamilyExcludedTxCount,
+          selectorTxCount - physicalExcludedTxCount - crossFamilyExcludedTxCount - creditUnwindExcludedTxCount,
         );
         ctx.selectorTxCount = selectorTxCount;
         ctx.physicalExcludedTxCount = physicalExcludedTxCount;
         ctx.crossFamilyExcludedTxCount = crossFamilyExcludedTxCount;
+        ctx.creditUnwindExcludedTxCount = creditUnwindExcludedTxCount;
         ctx.coveredTxCount = coveredTxCount;
         ctx.validSelectorTxCount = validSelectorTxCount;
         ctx.dormantZeroTx = validSelectorTxCount === 0 && coveredTxCount === 0 && ctx.selEdges.length === 0;
@@ -3417,21 +2923,58 @@ export async function runUnifiedProtocolAcceptance(
     let gate2SeenInvalidProgRev = -1;
     const recomputeGate2BindingsAndFacts = (facts: AcceptanceFactStore): boolean => {
       const verifiedQuotedFacts: QuotedEdgeFactInput[] = [];
+      const verifiedCreditFacts: VerifiedCreditEdgeFactInput[] = [];
       for (const ctx of familyContexts) {
         const fRow = rawFunnelRowBySelector.get(ctx.sel);
         const discoveredEdges = fRow?.discovered ?? 0;
         const objectiveExcludedEdges = fRow?.objectiveExcluded ?? 0;
         const effectiveQuotableEdges = fRow?.effectiveDenominator ?? 0;
+        const isCreditFamily = (ctx.family.domain ?? ctx.def.domain) === "credit";
 
         const byProg = new Map<string, SqlPriceEdge[]>();
         let validQuotedCount = 0;
         let invalidatedEdgeCount = 0;
         for (const edge of ctx.selEdges) {
           const quotedRow = bundle.continuation.quotedRows.get(edge.candidateInstanceKey);
-          if (!quotedRow) continue;
+          if (!quotedRow) {
+            if (isCreditFamily) {
+              const pKeyExcl = resolveProgramKeyForQuotedEdge(
+                edge,
+                undefined,
+                ctx.def,
+                ctx.execEntries,
+                bundle.programBindings,
+              );
+              const progInvalid = Boolean(pKeyExcl && facts.invalidatedPrograms.has(`${ctx.sel}:${pKeyExcl}`));
+              const validExcl =
+                !progInvalid &&
+                (funnelReport.objectiveExcludedEdgeIds.has(edge.candidateInstanceKey) ||
+                  bundle.exclusionStore.getValidExclusion(ctx.def, edge.candidateInstanceKey, {
+                    currentBlock: bundle.anchorBlock,
+                    maxAgeBlocks: ACCEPTANCE_REFRESH_INTERVAL_BLOCKS,
+                  }) !== undefined);
+              verifiedCreditFacts.push({
+                selector: ctx.sel,
+                poolAddress: edge.poolAddress,
+                tokenIn: edge.tokenIn,
+                tokenOut: edge.tokenOut,
+                verifiedForward: validExcl,
+              });
+            }
+            continue;
+          }
           const pKey = resolveProgramKeyForQuotedEdge(edge, quotedRow, ctx.def, ctx.execEntries, bundle.programBindings);
           if (pKey && facts.invalidatedPrograms.has(`${ctx.sel}:${pKey}`)) {
             invalidatedEdgeCount++;
+            if (isCreditFamily) {
+              verifiedCreditFacts.push({
+                selector: ctx.sel,
+                poolAddress: edge.poolAddress,
+                tokenIn: edge.tokenIn,
+                tokenOut: edge.tokenOut,
+                verifiedForward: false,
+              });
+            }
             continue;
           }
           validQuotedCount++;
@@ -3447,6 +2990,15 @@ export async function runUnifiedProtocolAcceptance(
             poolId: edge.poolId,
             programKey: pKey,
           });
+          if (isCreditFamily) {
+            verifiedCreditFacts.push({
+              selector: ctx.sel,
+              poolAddress: edge.poolAddress,
+              tokenIn: edge.tokenIn,
+              tokenOut: edge.tokenOut,
+              verifiedForward: true,
+            });
+          }
         }
 
         ctx.discoveredEdges = discoveredEdges;
@@ -3466,12 +3018,14 @@ export async function runUnifiedProtocolAcceptance(
           (fRow?.effectiveUnquotedGap ?? 0) === 0;
       }
       facts.publishQuotedEdges(verifiedQuotedFacts);
+      facts.publishVerifiedCreditEdges(verifiedCreditFacts);
       gate2SeenInvalidProgRev = facts.invalidatedProgramsRevision;
       return true;
     };
 
     const priorReceiptForFunnel = readAcceptanceReceipt(layout.receiptFile);
     const unchangedFunnelSelectors = new Set<string>();
+    const deltaOnlyFunnelSelectors = new Set<string>();
     if (
       bundle.reusedTables &&
       priorReceiptForFunnel &&
@@ -3479,7 +3033,14 @@ export async function runUnifiedProtocolAcceptance(
     ) {
       for (const ctx of familyContexts) {
         const prevRec = priorReceiptForFunnel.families[ctx.sel];
-        if (!prevRec || prevRec.status !== "PASS" || prevRec.anchorBlock !== bundle.anchorBlock) continue;
+        if (!prevRec || prevRec.anchorBlock !== bundle.anchorBlock) continue;
+        const prevGate2Passed =
+          prevRec.metrics.depletedNoViableDepth === true ||
+          (prevRec.metrics.quotedEdges > 0 &&
+            prevRec.metrics.effectiveQuotableEdges > 0 &&
+            prevRec.metrics.effectiveQuotedPct !== null &&
+            prevRec.metrics.effectiveQuotedPct > 95.0);
+        if (!prevGate2Passed) continue;
         const pricingSame =
           prevRec.pricingHashVersion === PRICING_HASH_SCHEMA_VERSION && prevRec.pricingHash
             ? prevRec.pricingHash === ctx.family.pricingHash
@@ -3490,17 +3051,33 @@ export async function runUnifiedProtocolAcceptance(
         for (const e of ctx.selEdges) {
           if (bundle.continuation.quotedRows.has(e.candidateInstanceKey)) currentRawQuoted += 1;
         }
-        if (currentRawQuoted === prevRec.metrics.quotedEdges) {
+        if (
+          ctx.selEdges.length === prevRec.metrics.discoveredEdges &&
+          currentRawQuoted === prevRec.metrics.quotedEdges
+        ) {
           unchangedFunnelSelectors.add(ctx.sel);
+        } else if (
+          bundle.deltaNewEdgeIds !== undefined &&
+          prevRec.discoveryHash !== undefined &&
+          prevRec.discoveryHash === ctx.family.discoveryHash
+        ) {
+          deltaOnlyFunnelSelectors.add(ctx.sel);
         }
       }
     }
 
     const effectiveFunnelClassifier: OnChainClassifier | undefined =
-      bundle.classifier && unchangedFunnelSelectors.size > 0
+      bundle.classifier && (unchangedFunnelSelectors.size > 0 || deltaOnlyFunnelSelectors.size > 0)
         ? {
             async classifyTargets(targets) {
-              const filtered = targets.filter((t) => !unchangedFunnelSelectors.has(t.edge.selector.toLowerCase()));
+              const filtered = targets.filter((t) => {
+                const sel = t.edge.selector.toLowerCase();
+                if (unchangedFunnelSelectors.has(sel)) return false;
+                if (deltaOnlyFunnelSelectors.has(sel) && !bundle.deltaNewEdgeIds!.has(t.edge.candidateInstanceKey)) {
+                  return false;
+                }
+                return true;
+              });
               if (filtered.length === 0) return new Map();
               return bundle.classifier!.classifyTargets(filtered);
             },
@@ -3859,6 +3436,7 @@ export async function runUnifiedProtocolAcceptance(
           selectorTxCount: ctx.selectorTxCount,
           physicalExcludedTxCount: ctx.physicalExcludedTxCount,
           ...(ctx.crossFamilyExcludedTxCount > 0 ? { crossFamilyExcludedTxCount: ctx.crossFamilyExcludedTxCount } : {}),
+          ...(ctx.creditUnwindExcludedTxCount > 0 ? { creditUnwindExcludedTxCount: ctx.creditUnwindExcludedTxCount } : {}),
           validSelectorTxCount: ctx.validSelectorTxCount,
           coveredTxCount: ctx.coveredTxCount,
           txDiscoveryPct: ctx.txDiscoveryPct,

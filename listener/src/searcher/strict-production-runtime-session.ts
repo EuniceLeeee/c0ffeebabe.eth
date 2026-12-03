@@ -3,7 +3,7 @@ import { AmountNotExecutableError } from "./solver/amount-rejection.js";
 import { types as nodeTypes } from "node:util";
 import type { BlockTouchedStateKeyResolver } from "./blockscan-touched-state.js";
 import { physicalRankingScope, sqlPoolPriceActivityScope } from "./blockscan-touched-state.js";
-import { canonicalPhysicalPoolId, observePoolBalanceRefresh, observePoolLegRefresh, PoolLegRefreshIndex, publishedPoolLegIndex, touchedPoolKey, type PoolLegBinding, type PoolLogScopes, type PoolActivityRule } from "./pool-leg-refresh.js";
+import { canonicalPhysicalPoolId, observePoolBalanceRefresh, observePoolLegRefresh, padAssetPoolId, PoolLegRefreshIndex, publishedPoolLegIndex, touchedPoolKey, type PoolLegBinding, type PoolLogScopes, type PoolActivityRule } from "./pool-leg-refresh.js";
 import { PoolTouchCounts, type PhysicalHit } from "./sql-pool-touch-counts.js";
 import { UnadaptedActivityRadar } from "./unadapted-activity-radar.js";
 import type {
@@ -573,19 +573,33 @@ export class StrictProductionRuntimeRoot {
       for(const [id,e] of logical.publicEdges){
         if(!e.stateResourceKey||this.#publishedIndex.stateKeyByEdgeKey.get(id)!==id)
           throw Error("SQL leg lacks its published pricing or pool identity");
-        poolLegs.push({legId:id,stateKey:e.stateResourceKey,poolAddress:e.observationTarget??e.target,
-          poolId:e.observationPoolId??e.poolId??null,activity:input.sqlPoolActivity?.get(id)});
-        const poolKey=touchedPoolKey(e.observationTarget??e.target,e.observationPoolId??e.poolId);
+        const activity=input.sqlPoolActivity?.get(id);
+        const targetAddr=e.observationTarget??e.target;
+        poolLegs.push({legId:id,stateKey:e.stateResourceKey,poolAddress:targetAddr,
+          poolId:e.observationPoolId??e.poolId??null,activity});
+        const isAssetScoped=activity?.on.includes("asset-scoped-pool")===true&&activity.assets.length>0;
+        const assetScopedPoolKeys=isAssetScoped
+          ?activity.assets.map(a=>touchedPoolKey(targetAddr,padAssetPoolId(a)))
+          :undefined;
+        const poolKey=assetScopedPoolKeys?assetScopedPoolKeys[0]!:touchedPoolKey(targetAddr,e.observationPoolId??e.poolId);
         this.#sqlPricePools.set(id,poolKey);
         let poolEdgeIds=this.#sqlEdgeIdsByPoolKey.get(poolKey);
         if(!poolEdgeIds){poolEdgeIds=[];this.#sqlEdgeIdsByPoolKey.set(poolKey,poolEdgeIds);}
         poolEdgeIds.push(id);
         const rawExtras=input.sqlExtraPoolTouches?.get(id);
         let extraPoolKeys:readonly string[]|undefined;
-        if(rawExtras?.length){
+        if((assetScopedPoolKeys&&assetScopedPoolKeys.length>1)||rawExtras?.length){
           const seenExtra=new Set<string>([poolKey]);
           const collectedKeys:string[]=[];
-          for(const extra of rawExtras){
+          for(const ak of assetScopedPoolKeys?.slice(1)??[]){
+            if(seenExtra.has(ak))continue;
+            seenExtra.add(ak);
+            collectedKeys.push(ak);
+            let depEdgeIds=this.#sqlEdgeIdsByPoolKey.get(ak);
+            if(!depEdgeIds){depEdgeIds=[];this.#sqlEdgeIdsByPoolKey.set(ak,depEdgeIds);}
+            if(!depEdgeIds.includes(id))depEdgeIds.push(id);
+          }
+          for(const extra of rawExtras??[]){
             const addr=extra.poolAddress?.toLowerCase();
             if(!addr||!/^0x[0-9a-f]{40}$/.test(addr)||/^0x0{40}$/.test(addr))continue;
             const extraKey=touchedPoolKey(addr,extra.poolId??null);

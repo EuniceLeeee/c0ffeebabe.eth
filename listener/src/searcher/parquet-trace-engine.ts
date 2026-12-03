@@ -1677,6 +1677,7 @@ export async function runParquetCombinedEdgesAndCensus(options: {
           : `parquet-edges+census ${options.winFrom}..${options.winTo}`,
         workerInit,
         tasks,
+        ...(tasks.length >= 64 ? { stageBatchLimit: 32 } : {}),
         ...(options.concurrency !== undefined ? { concurrency: options.concurrency } : {}),
       },
       getGcsToken: (force) => getGcsBearerToken(force),

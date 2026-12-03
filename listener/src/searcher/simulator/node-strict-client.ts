@@ -195,7 +195,13 @@ export class NodeStrictClient {
         } else if (req.trialPrefix) throw new RevmStrictError("validation", "node prefix requires executor frame");
         const input = { rpc: rawRpc, header: h, from, origin, calls: plan, observations, overrides, gas,
           baselineAfterPrefix: !!req.trialPrefix, codeAt, tracePolicy: this.tracePolicy };
-        receipt = await (req.callerMode === "impersonated-call-frame" ? simulateNodeProgramV1(input) : simulateNodeTopLevelV1(input));
+        const useTopLevelForDirectV1 = req.callerMode === "impersonated-call-frame" &&
+          this.tracePolicy === "forbid" &&
+          !req.trialPrefix &&
+          !(plan.at(-1)?.to.toLowerCase() === from && isCanonicalNodeRuntimeCall(plan.at(-1)!.data));
+        receipt = await (req.callerMode === "impersonated-call-frame" && !useTopLevelForDirectV1
+          ? simulateNodeProgramV1(input)
+          : simulateNodeTopLevelV1(input));
       } else if (req.callerMode !== "impersonated-call-frame") {
         if (req.trialPrefix) throw new RevmStrictError("validation", "node prefix requires executor frame");
         receipt = await traceNodeTopLevel({ rpc, block, from, calls: plan, observations, overrides, gas });

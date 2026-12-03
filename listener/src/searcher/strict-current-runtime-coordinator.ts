@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { normalizeStateResourceKeys } from "./venues/route-state-resources.js";
 import { beginPricingPhaseDiagnostics, type PricingPhaseStatus } from "./state-latency-diagnostics.js";
@@ -189,10 +190,99 @@ function effectiveCoverageKeys(cache: EffectiveCoverageKeyCache, kind: keyof Eff
   return cache[kind] = { keys: Object.freeze(keys), hash: exactSetHash(keys) };
 }
 
+const publishedAtomicRuntimeSnapshots = new WeakSet<AdapterRuntimeSnapshot>();
+export function isTrustedPublishedAtomicRuntimeSnapshot(snapshot: AdapterRuntimeSnapshot): boolean {
+  return publishedAtomicRuntimeSnapshots.has(snapshot);
+}
+
+const provenImmutableFamilyMaps = new WeakSet<ReadonlyMap<string, string>>();
+function sealImmutableStringMap(source: ReadonlyMap<string, string>): ReadonlyMap<string, string> {
+  if (provenImmutableFamilyMaps.has(source)) return source;
+  const copy = new Map(source);
+  const reject = () => { throw new Error("immutable pricing map is readonly"); };
+  Object.defineProperties(copy, {
+    set: { value: reject },
+    delete: { value: reject },
+    clear: { value: reject },
+  });
+  Object.freeze(copy);
+  provenImmutableFamilyMaps.add(copy);
+  return copy;
+}
+
+const COVERAGE_OVERLAY_COMPACT = 4096;
+class CoverageOverlayMap<K, V> implements ReadonlyMap<K, V> {
+  readonly #base: ReadonlyMap<K, V>;
+  readonly #sets: ReadonlyMap<K, V>;
+  readonly size: number;
+
+  private constructor(base: ReadonlyMap<K, V>, sets: ReadonlyMap<K, V>, size: number) {
+    this.#base = base;
+    this.#sets = sets;
+    this.size = size;
+    Object.freeze(this);
+  }
+
+  static apply<K, V>(prior: ReadonlyMap<K, V>, updates: readonly (readonly [K, V])[]): ReadonlyMap<K, V> {
+    if (updates.length === 0) return prior;
+    const base = prior instanceof CoverageOverlayMap ? prior.#base : prior;
+    const nextSets = new Map<K, V>(prior instanceof CoverageOverlayMap ? prior.#sets : undefined);
+    let nextSize = prior.size;
+    for (let i = 0; i < updates.length; i++) {
+      const [k, v] = updates[i]!;
+      const existed = nextSets.has(k) || base.has(k);
+      if (base.get(k) === v && base.has(k)) nextSets.delete(k);
+      else nextSets.set(k, v);
+      if (!existed) nextSize++;
+    }
+    if (nextSets.size > COVERAGE_OVERLAY_COMPACT) {
+      const flat = new Map(base);
+      for (const [k, v] of nextSets) flat.set(k, v);
+      return new CoverageOverlayMap(flat, new Map(), flat.size);
+    }
+    return new CoverageOverlayMap(base, nextSets, nextSize);
+  }
+
+  has(key: K): boolean {
+    return this.#sets.has(key) || this.#base.has(key);
+  }
+
+  get(key: K): V | undefined {
+    return this.#sets.has(key) ? this.#sets.get(key) : this.#base.get(key);
+  }
+
+  *entries(): MapIterator<[K, V]> {
+    for (const [k, v] of this.#base) {
+      yield [k, this.#sets.has(k) ? this.#sets.get(k)! : v];
+    }
+    for (const [k, v] of this.#sets) {
+      if (!this.#base.has(k)) yield [k, v];
+    }
+  }
+
+  *keys(): MapIterator<K> {
+    for (const [k] of this.entries()) yield k;
+  }
+
+  *values(): MapIterator<V> {
+    for (const [, v] of this.entries()) yield v;
+  }
+
+  [Symbol.iterator](): MapIterator<[K, V]> {
+    return this.entries();
+  }
+
+  forEach(callbackfn: (value: V, key: K, map: ReadonlyMap<K, V>) => void, thisArg?: unknown): void {
+    for (const [k, v] of this.entries()) callbackfn.call(thisArg, v, k, this);
+  }
+}
+
 interface EffectiveInstanceIndex {
   readonly graphFingerprint: string;
+  readonly familyMapRef?: ReadonlyMap<string, string>;
   readonly bindings: readonly { readonly edgeId: string; readonly familyId: string | undefined }[];
   readonly groups: ReadonlyMap<string, readonly string[]>;
+  readonly groupKeyByEdgeId: ReadonlyMap<string, string>;
   disabledCount: number;
   disabledEdges: ReadonlySet<string>;
 }
@@ -584,20 +674,25 @@ export class StrictCurrentRuntimeCoordinator
     const sessionStartedAtMs = Date.now();
     const previous = this.publishedPricing;
     const rawBasis = this.rawBasisFor(input.graph, previous, input.canonicalActivity);
-    const sessionPromise = Promise.resolve().then(() => this.sessionFor({
-      purpose: rawBasis === null ? "source-n-runtime" : "exact-execution",
-      source,
-      control: controlFor(settleDeadlineAtMs, input.signal),
-      ...(simulationTransport === undefined ? {} : { simulationTransport }),
-      fundingAssets: prefunding === undefined
-        ? input.fundingTokens : EMPTY_FUNDING_ASSETS,
-      ...(rawBasis !== null ? { requiredEdgeIds: new Set<string>() }
-        : this.effectivePricing === undefined && previous !== null && input.touchedPools !== undefined
-          ? { touchedPools: input.touchedPools } : {}),
-      ...(input.pricingCallBackend === undefined
-        ? {}
-        : { pricingCallBackend: input.pricingCallBackend }),
-    }));
+    const sessionPromise = rawBasis !== null && prefunding !== undefined
+      ? prefunding.result.then((settled) => {
+          if (settled.status === "rejected") throw settled.reason;
+          return settled.value;
+        })
+      : Promise.resolve().then(() => this.sessionFor({
+          purpose: rawBasis === null ? "source-n-runtime" : "exact-execution",
+          source,
+          control: controlFor(settleDeadlineAtMs, input.signal),
+          ...(simulationTransport === undefined ? {} : { simulationTransport }),
+          fundingAssets: prefunding === undefined
+            ? input.fundingTokens : EMPTY_FUNDING_ASSETS,
+          ...(rawBasis !== null ? { requiredEdgeIds: new Set<string>() }
+            : this.effectivePricing === undefined && previous !== null && input.touchedPools !== undefined
+              ? { touchedPools: input.touchedPools } : {}),
+          ...(input.pricingCallBackend === undefined
+            ? {}
+            : { pricingCallBackend: input.pricingCallBackend }),
+        }));
     const executionStartedAtMs = Date.now();
     const executionPromise = input.prepareExecution === undefined
       ? Promise.resolve()
@@ -665,6 +760,13 @@ export class StrictCurrentRuntimeCoordinator
     const published = this.publishPricing(built, pricingEpoch);
     const finalSnapshot = published.snapshot === pricing ? snapshot
       : Object.freeze({ ...snapshot, pricing: published.snapshot });
+    if (
+      Object.isFrozen(finalSnapshot) &&
+      Object.isFrozen(finalSnapshot.pricing) &&
+      Object.isFrozen(finalSnapshot.pricing.coverage)
+    ) {
+      publishedAtomicRuntimeSnapshots.add(finalSnapshot);
+    }
     const finishedAtMs = Date.now();
     const timing: AdapterRuntimePrepareTiming = Object.freeze({
       startedAtMs,
@@ -821,25 +923,43 @@ export class StrictCurrentRuntimeCoordinator
   private effectiveInstanceIndexFor(pricing: BlockScanStateSnapshot): EffectiveInstanceIndex {
     // The graph helper caches only proven deeply immutable data. Family maps
     // are ReadonlyMap interfaces, not immutable objects: compare their values
-    // even when the map reference is unchanged. No producer invalidation flags.
+    // unless sealed in provenImmutableFamilyMaps. No producer invalidation flags.
     const graphFingerprint = strictReadyGraphContractFingerprint(pricing.graph.edges);
+    const familyMap = pricing.pricingFamilyIdByEdgeKey;
     const previous = this.effectiveInstanceIndex;
-    if (previous?.graphFingerprint === graphFingerprint && previous.bindings.every(binding =>
-      binding.familyId === pricing.pricingFamilyIdByEdgeKey?.get(binding.edgeId))) return previous;
+    if (previous?.graphFingerprint === graphFingerprint) {
+      if (
+        familyMap !== undefined &&
+        previous.familyMapRef === familyMap &&
+        provenImmutableFamilyMaps.has(familyMap)
+      ) {
+        return previous;
+      }
+      if (previous.bindings.every(binding =>
+        binding.familyId === familyMap?.get(binding.edgeId))) return previous;
+    }
     const bindings: EffectiveInstanceIndex["bindings"][number][] = [];
     const groups = new Map<string, string[]>();
+    const groupKeyByEdgeId = new Map<string, string>();
     for (const edge of pricing.graph.edges) {
       const edgeId = blockScanEdgeKey(edge);
-      const familyId = pricing.pricingFamilyIdByEdgeKey?.get(edgeId);
+      const familyId = familyMap?.get(edgeId);
       bindings.push({ edgeId, familyId });
       if (familyId === undefined) continue;
       const key = JSON.stringify([familyId, edgeInstanceKey(edge)]);
+      groupKeyByEdgeId.set(edgeId, key);
       const edges = groups.get(key);
       if (edges === undefined) groups.set(key, [edgeId]);
       else edges.push(edgeId);
     }
     return this.effectiveInstanceIndex = {
-      graphFingerprint, bindings, groups, disabledCount: -1, disabledEdges: new Set(),
+      graphFingerprint,
+      familyMapRef: familyMap,
+      bindings,
+      groups,
+      groupKeyByEdgeId,
+      disabledCount: -1,
+      disabledEdges: new Set(),
     };
   }
 
@@ -862,9 +982,46 @@ export class StrictCurrentRuntimeCoordinator
     const effective = pricing.effectiveMids;
     if (!effective?.complete) return;
     const index = this.effectiveInstanceIndexFor(pricing);
+    const prevEffective = this.publishedPricing?.effectiveMids;
+    const prevPerBlock = this.publishedPricing?.perBlockRefreshStateKeys;
+    const curPerBlock = pricing.perBlockRefreshStateKeys;
+    const samePerBlock = prevPerBlock === curPerBlock || (
+      (prevPerBlock?.length ?? 0) === (curPerBlock?.length ?? 0) &&
+      (prevPerBlock ?? []).every((k, i) => k === curPerBlock![i])
+    );
+    const nativeDelta =
+      prevEffective !== undefined &&
+      this.publishedPricing?.graph.edges === pricing.graph.edges &&
+      samePerBlock
+        ? effectiveNativeChangesSince(pricing, prevEffective)
+        : undefined;
+    let candidateGroups: Iterable<readonly [string, readonly string[]]>;
+    if (nativeDelta !== undefined) {
+      const touchedGroupKeys = new Set<string>();
+      for (let i = 0; i < nativeDelta.updates.length; i++) {
+        const [edgeId, row] = nativeDelta.updates[i]!;
+        if (
+          row.amountIn !== null &&
+          row.amountIn > 0n &&
+          (row.status === "quote-failed" || row.status === "unsupported" || row.status === "no-output")
+        ) {
+          const gk = index.groupKeyByEdgeId.get(edgeId);
+          if (gk !== undefined && !this.disabledEffectiveInstances.has(gk)) touchedGroupKeys.add(gk);
+        }
+      }
+      if (touchedGroupKeys.size === 0) return;
+      const subset: [string, readonly string[]][] = [];
+      for (const gk of touchedGroupKeys) {
+        const gEdges = index.groups.get(gk);
+        if (gEdges !== undefined) subset.push([gk, gEdges]);
+      }
+      candidateGroups = subset;
+    } else {
+      candidateGroups = index.groups;
+    }
     const perBlockRefresh = new Set(pricing.perBlockRefreshStateKeys ?? []);
     const newlyDisabled: string[] = [];
-    for (const [key, edges] of index.groups) {
+    for (const [key, edges] of candidateGroups) {
       if (this.disabledEffectiveInstances.has(key)) continue;
       // Recheck current rows/policy, but stop at the first non-failure. There
       // is no per-publication full-table identity/AND map to allocate or fill.
@@ -979,8 +1136,117 @@ function matchesReorgActivity(previous: BlockScanStateSnapshot, graph: VerifiedG
     [...proof.touchedStateKeys].every(key => activity.touchedStateKeys.has(key));
 }
 
+const COVERAGE_HASH_CHUNK_SIZE = 256;
+const JSON_OPEN_BRACKET = Buffer.from("[", "utf8");
+const JSON_CLOSE_BRACKET = Buffer.from("]", "utf8");
+const JSON_COMMA = Buffer.from(",", "utf8");
+
+interface ChunkedCoverageBucket {
+  readonly chunkKeys: readonly (readonly string[])[];
+  readonly chunkBufs: readonly (Buffer | null)[];
+  readonly totalCount: number;
+  readonly set: EffectiveCoverageKeySet;
+}
+
+function buildFullChunkedCoverageBucket(
+  codes: Uint8Array,
+  targetCode: number,
+  expectedEdgeKeys: readonly string[],
+  encodedKeyAt: readonly string[],
+): ChunkedCoverageBucket {
+  const numChunks = Math.ceil(expectedEdgeKeys.length / COVERAGE_HASH_CHUNK_SIZE);
+  const chunkKeys: (readonly string[])[] = new Array(numChunks);
+  const chunkBufs: (Buffer | null)[] = new Array(numChunks);
+  let totalCount = 0;
+  for (let c = 0; c < numChunks; c++) {
+    const start = c * COVERAGE_HASH_CHUNK_SIZE;
+    const end = Math.min(start + COVERAGE_HASH_CHUNK_SIZE, expectedEdgeKeys.length);
+    let keys: string[] | undefined;
+    let enc: string[] | undefined;
+    for (let i = start; i < end; i++) {
+      if (codes[i] === targetCode) {
+        (keys ??= []).push(expectedEdgeKeys[i]!);
+        (enc ??= []).push(encodedKeyAt[i]!);
+      }
+    }
+    if (keys && enc) {
+      chunkKeys[c] = keys;
+      chunkBufs[c] = Buffer.from(enc.join(","), "utf8");
+      totalCount += keys.length;
+    } else {
+      chunkKeys[c] = [];
+      chunkBufs[c] = null;
+    }
+  }
+  return finalizeChunkedCoverageBucket(chunkKeys, chunkBufs, totalCount);
+}
+
+function updateChunkedCoverageBucket(
+  prior: ChunkedCoverageBucket,
+  dirtyChunks: ReadonlySet<number>,
+  codes: Uint8Array,
+  targetCode: number,
+  expectedEdgeKeys: readonly string[],
+  encodedKeyAt: readonly string[],
+): ChunkedCoverageBucket {
+  if (dirtyChunks.size === 0) return prior;
+  const chunkKeys = prior.chunkKeys.slice();
+  const chunkBufs = prior.chunkBufs.slice();
+  let totalCount = prior.totalCount;
+  for (const c of dirtyChunks) {
+    totalCount -= chunkKeys[c]!.length;
+    const start = c * COVERAGE_HASH_CHUNK_SIZE;
+    const end = Math.min(start + COVERAGE_HASH_CHUNK_SIZE, expectedEdgeKeys.length);
+    let keys: string[] | undefined;
+    let enc: string[] | undefined;
+    for (let i = start; i < end; i++) {
+      if (codes[i] === targetCode) {
+        (keys ??= []).push(expectedEdgeKeys[i]!);
+        (enc ??= []).push(encodedKeyAt[i]!);
+      }
+    }
+    if (keys && enc) {
+      chunkKeys[c] = keys;
+      chunkBufs[c] = Buffer.from(enc.join(","), "utf8");
+      totalCount += keys.length;
+    } else {
+      chunkKeys[c] = [];
+      chunkBufs[c] = null;
+    }
+  }
+  return finalizeChunkedCoverageBucket(chunkKeys, chunkBufs, totalCount);
+}
+
+function finalizeChunkedCoverageBucket(
+  chunkKeys: readonly (readonly string[])[],
+  chunkBufs: readonly (Buffer | null)[],
+  totalCount: number,
+): ChunkedCoverageBucket {
+  const flat: string[] = new Array(totalCount);
+  let pos = 0;
+  const hasher = createHash("sha256");
+  hasher.update(JSON_OPEN_BRACKET);
+  let first = true;
+  for (let c = 0; c < chunkKeys.length; c++) {
+    const kArr = chunkKeys[c]!;
+    if (kArr.length === 0) continue;
+    for (let j = 0; j < kArr.length; j++) flat[pos++] = kArr[j]!;
+    if (!first) hasher.update(JSON_COMMA);
+    hasher.update(chunkBufs[c]!);
+    first = false;
+  }
+  hasher.update(JSON_CLOSE_BRACKET);
+  return {
+    chunkKeys,
+    chunkBufs,
+    totalCount,
+    set: { keys: Object.freeze(flat), hash: hasher.digest("hex") },
+  };
+}
+
 interface CachedEffectivePricingTopo {
   readonly expectedEdgeKeys: readonly string[];
+  readonly encodedKeyAt: readonly string[];
   readonly expectedSet: ReadonlySet<string>;
   readonly indexByKey: ReadonlyMap<string, number>;
   readonly graphEdges: ReadonlyMap<string, VerifiedGraphView["edges"][number]>;
@@ -990,6 +1256,7 @@ interface CachedEffectivePricingTopo {
   readonly scannerKeyCount: number;
   readonly scannerKeyHash: string;
   readonly allFamilyIds: readonly string[];
+  readonly sealedFamilyIdByEdgeKey: ReadonlyMap<string, string>;
 }
 
 const cachedEffectivePricingTopology = new WeakMap<
@@ -1003,6 +1270,8 @@ interface FastEffectiveCoverageState {
   readonly codes: Uint8Array;
   readonly familyIncompleteCounts: Int32Array;
   readonly resolvedIndices: readonly number[];
+  readonly unavailableBucket: ChunkedCoverageBucket;
+  readonly unresolvedBucket: ChunkedCoverageBucket;
 }
 
 const fastEffectiveCoverageBySnapshot = new WeakMap<BlockScanStateSnapshot, FastEffectiveCoverageState>();
@@ -1024,6 +1293,8 @@ function buildEffectivePricingSnapshot(raw: BlockScanStateSnapshot,
     if (!topo) {
       const expectedKeys = effectiveCoverageKeys(keyCache, "expected", [...index.expectedEdgeKeys].sort());
       const expectedEdgeKeys = expectedKeys.keys;
+      const encodedKeyAt: string[] = new Array(expectedEdgeKeys.length);
+      for (let i = 0; i < expectedEdgeKeys.length; i++) encodedKeyAt[i] = JSON.stringify(expectedEdgeKeys[i]!);
       const expectedSet = new Set(expectedEdgeKeys);
       const indexByKey = new Map<string, number>();
       const graphEdges = new Map(graph.edges.map(edge => [blockScanEdgeKey(edge), edge]));
@@ -1056,6 +1327,7 @@ function buildEffectivePricingSnapshot(raw: BlockScanStateSnapshot,
       for (let i = 0; i < expectedEdgeKeys.length; i++) familyIndexAt[i] = famIdxMap.get(familyIdsAt[i]!)!;
       topo = {
         expectedEdgeKeys,
+        encodedKeyAt: Object.freeze(encodedKeyAt),
         expectedSet,
         indexByKey,
         graphEdges,
@@ -1065,13 +1337,14 @@ function buildEffectivePricingSnapshot(raw: BlockScanStateSnapshot,
         scannerKeyCount: scannerKeys.length,
         scannerKeyHash: scannerHashed.hash,
         allFamilyIds,
+        sealedFamilyIdByEdgeKey: sealImmutableStringMap(index.familyIdByEdgeKey),
       };
       if (Object.isFrozen(graph.edges)) {
         if (!byEdges) { byEdges = new WeakMap(); cachedEffectivePricingTopology.set(index, byEdges); }
         byEdges.set(graph.edges, topo);
       }
     }
-    const { expectedEdgeKeys, expectedSet: expected, indexByKey, edgesAt, familyIdsAt, familyIndexAt, allFamilyIds } = topo;
+    const { expectedEdgeKeys, encodedKeyAt, expectedSet: expected, indexByKey, edgesAt, familyIndexAt, allFamilyIds, sealedFamilyIdByEdgeKey } = topo;
     if (topo.scannerKeyCount !== graph.scannerEdgeCount ||
         topo.scannerKeyHash !== graph.scannerEdgeKeyHash ||
         (effectiveMids.rows.size > expected.size)) {
@@ -1112,11 +1385,13 @@ function buildEffectivePricingSnapshot(raw: BlockScanStateSnapshot,
     };
     const currentRows = effectiveMids.rows;
 
-    let coverageByEdgeKey: Map<string, StateKeyCoverage>;
-    let pricingProvenanceByEdgeKey: Map<string, StrictPricingProvenance>;
+    let coverageByEdgeKey: ReadonlyMap<string, StateKeyCoverage>;
+    let pricingProvenanceByEdgeKey: ReadonlyMap<string, StrictPricingProvenance>;
     let codes: Uint8Array;
     let familyIncompleteCounts: Int32Array;
     let nextResolvedIndices: number[];
+    let unavailableBucket: ChunkedCoverageBucket;
+    let unresolvedBucket: ChunkedCoverageBucket;
     let resolvedSet: EffectiveCoverageKeySet;
     let unavailableSet: EffectiveCoverageKeySet;
     let unresolvedSet: EffectiveCoverageKeySet;
@@ -1141,15 +1416,15 @@ function buildEffectivePricingSnapshot(raw: BlockScanStateSnapshot,
       const provUpdates: [string, StrictPricingProvenance][] = [];
       let refreshedDirty = false;
       let carriedDirty = false;
-      let unavailableDirty = false;
-      let unresolvedDirty = false;
+      const dirtyUnavailableChunks = new Set<number>();
+      const dirtyUnresolvedChunks = new Set<number>();
       nextResolvedIndices = [];
 
-      const markBucketDirty = (code: number) => {
+      const markBucketDirty = (code: number, chunkIdx: number) => {
         if (code === 0) refreshedDirty = true;
         else if (code === 1) carriedDirty = true;
-        else if (code === 2) unavailableDirty = true;
-        else unresolvedDirty = true;
+        else if (code === 2) dirtyUnavailableChunks.add(chunkIdx);
+        else dirtyUnresolvedChunks.add(chunkIdx);
       };
 
       for (let d = 0; d < dirtyIndices.length; d++) {
@@ -1188,8 +1463,9 @@ function buildEffectivePricingSnapshot(raw: BlockScanStateSnapshot,
         }
         if (oldCode !== newCode) {
           codes[i] = newCode;
-          markBucketDirty(oldCode);
-          markBucketDirty(newCode);
+          const chunkIdx = (i / COVERAGE_HASH_CHUNK_SIZE) | 0;
+          markBucketDirty(oldCode, chunkIdx);
+          markBucketDirty(newCode, chunkIdx);
           if (oldCode === 3) familyIncompleteCounts[familyIndexAt[i]!]!--;
           if (newCode === 3) familyIncompleteCounts[familyIndexAt[i]!]!++;
         }
@@ -1207,23 +1483,14 @@ function buildEffectivePricingSnapshot(raw: BlockScanStateSnapshot,
         }
       }
 
-      coverageByEdgeKey = covUpdates.length > 0
-        ? (deltaMap(previous.coverageByEdgeKey, covUpdates, []) as Map<string, StateKeyCoverage>)
-        : (previous.coverageByEdgeKey as Map<string, StateKeyCoverage>);
-      pricingProvenanceByEdgeKey = provUpdates.length > 0
-        ? (deltaMap(previous.pricingProvenanceByEdgeKey!, provUpdates, []) as Map<string, StrictPricingProvenance>)
-        : (previous.pricingProvenanceByEdgeKey as Map<string, StrictPricingProvenance>);
+      coverageByEdgeKey = CoverageOverlayMap.apply(previous.coverageByEdgeKey, covUpdates);
+      pricingProvenanceByEdgeKey = CoverageOverlayMap.apply(previous.pricingProvenanceByEdgeKey!, provUpdates);
 
       for (let f = 0; f < allFamilyIds.length; f++) {
         if (familyIncompleteCounts[f]! > 0) incompleteFamilyIds.push(allFamilyIds[f]!);
       }
 
       diagnostics?.enter("coverage-key-hashes");
-      const collectCode = (target: number): string[] => {
-        const out: string[] = [];
-        for (let i = 0; i < codes.length; i++) if (codes[i] === target) out.push(expectedEdgeKeys[i]!);
-        return out;
-      };
       if (refreshedDirty || carriedDirty) {
         const resolvedArr: string[] = new Array(nextResolvedIndices.length);
         for (let k = 0; k < nextResolvedIndices.length; k++) resolvedArr[k] = expectedEdgeKeys[nextResolvedIndices[k]!]!;
@@ -1237,18 +1504,32 @@ function buildEffectivePricingSnapshot(raw: BlockScanStateSnapshot,
       carriedSet = carriedDirty || previous.coverage.carriedEdgeKeys === undefined || previous.coverage.carriedEdgeKeyHash === undefined
         ? effectiveCoverageKeys(keyCache, "carried", nextResolvedIndices.filter(i => codes[i] === 1).map(i => expectedEdgeKeys[i]!))
         : { keys: previous.coverage.carriedEdgeKeys, hash: previous.coverage.carriedEdgeKeyHash };
-      unavailableSet = unavailableDirty
-        ? effectiveCoverageKeys(keyCache, "unavailable", collectCode(2))
-        : { keys: previous.coverage.unavailableEdgeKeys, hash: previous.coverage.unavailableEdgeKeyHash };
-      unresolvedSet = unresolvedDirty
-        ? effectiveCoverageKeys(keyCache, "unresolved", collectCode(3))
-        : { keys: previous.coverage.unresolvedEdgeKeys, hash: previous.coverage.unresolvedEdgeKeyHash };
+      unavailableBucket = updateChunkedCoverageBucket(
+        prevFast.unavailableBucket,
+        dirtyUnavailableChunks,
+        codes,
+        2,
+        expectedEdgeKeys,
+        encodedKeyAt,
+      );
+      unresolvedBucket = updateChunkedCoverageBucket(
+        prevFast.unresolvedBucket,
+        dirtyUnresolvedChunks,
+        codes,
+        3,
+        expectedEdgeKeys,
+        encodedKeyAt,
+      );
+      unavailableSet = unavailableBucket.set;
+      unresolvedSet = unresolvedBucket.set;
+      keyCache.unavailable = unavailableSet;
+      keyCache.unresolved = unresolvedSet;
     } else {
-      const resolvedEdgeKeys: string[] = [], unavailableEdgeKeys: string[] = [], unresolvedEdgeKeys: string[] = [];
+      const resolvedEdgeKeys: string[] = [];
       const refreshedEdgeKeys: string[] = [], carriedEdgeKeys: string[] = [];
       const priorEffectiveRows = canFastDeltaMaps ? previous!.effectiveMids!.rows : undefined;
-      coverageByEdgeKey = canFastDeltaMaps ? new Map(previous!.coverageByEdgeKey) : new Map<string, StateKeyCoverage>();
-      pricingProvenanceByEdgeKey = canFastDeltaMaps ? new Map(previous!.pricingProvenanceByEdgeKey!) : new Map<string, StrictPricingProvenance>();
+      const mutCoverage = canFastDeltaMaps ? new Map(previous!.coverageByEdgeKey) : new Map<string, StateKeyCoverage>();
+      const mutProvenance = canFastDeltaMaps ? new Map(previous!.pricingProvenanceByEdgeKey!) : new Map<string, StrictPricingProvenance>();
       codes = new Uint8Array(expectedEdgeKeys.length);
       familyIncompleteCounts = new Int32Array(allFamilyIds.length);
       nextResolvedIndices = [];
@@ -1259,10 +1540,8 @@ function buildEffectivePricingSnapshot(raw: BlockScanStateSnapshot,
           const st = row.status;
           if (st === "no-output" || st === "unsupported" || st === "disabled-for-run") {
             codes[i] = 2;
-            unavailableEdgeKeys.push(key);
           } else {
             codes[i] = 3;
-            unresolvedEdgeKeys.push(key);
             familyIncompleteCounts[familyIndexAt[i]!]!++;
           }
           continue;
@@ -1283,29 +1562,33 @@ function buildEffectivePricingSnapshot(raw: BlockScanStateSnapshot,
           const carried = effectiveMidRowCarried(effectiveMids, row);
           codes[i] = carried ? 1 : 0;
           (carried ? carriedEdgeKeys : refreshedEdgeKeys).push(key);
-          pricingProvenanceByEdgeKey.set(key, carried ? "carried" : "refreshed");
-          coverageByEdgeKey.set(key, SHARED_RESOLVED_COVERAGE);
+          mutProvenance.set(key, carried ? "carried" : "refreshed");
+          mutCoverage.set(key, SHARED_RESOLVED_COVERAGE);
         } else if (row?.status === "no-output" || row?.status === "unsupported" || row?.status === "disabled-for-run") {
           codes[i] = 2;
-          unavailableEdgeKeys.push(key);
-          pricingProvenanceByEdgeKey.set(key, "unavailable");
-          coverageByEdgeKey.set(key, failureCoverage("rejected", `effective-${row.status}`));
+          mutProvenance.set(key, "unavailable");
+          mutCoverage.set(key, failureCoverage("rejected", `effective-${row.status}`));
         } else {
           codes[i] = 3;
-          unresolvedEdgeKeys.push(key);
           familyIncompleteCounts[familyIndexAt[i]!]!++;
-          pricingProvenanceByEdgeKey.set(key, "unresolved");
-          coverageByEdgeKey.set(key, failureCoverage("unresolved", row?.status === "quoted"
+          mutProvenance.set(key, "unresolved");
+          mutCoverage.set(key, failureCoverage("unresolved", row?.status === "quoted"
             ? "effective-execution-unverified" : `effective-${row?.status ?? "missing-row"}`));
         }
       }
+      coverageByEdgeKey = CoverageOverlayMap.apply(mutCoverage, []);
+      pricingProvenanceByEdgeKey = CoverageOverlayMap.apply(mutProvenance, []);
       for (let f = 0; f < allFamilyIds.length; f++) {
         if (familyIncompleteCounts[f]! > 0) incompleteFamilyIds.push(allFamilyIds[f]!);
       }
       diagnostics?.enter("coverage-key-hashes");
       resolvedSet = effectiveCoverageKeys(keyCache, "resolved", resolvedEdgeKeys);
-      unavailableSet = effectiveCoverageKeys(keyCache, "unavailable", unavailableEdgeKeys);
-      unresolvedSet = effectiveCoverageKeys(keyCache, "unresolved", unresolvedEdgeKeys);
+      unavailableBucket = buildFullChunkedCoverageBucket(codes, 2, expectedEdgeKeys, encodedKeyAt);
+      unresolvedBucket = buildFullChunkedCoverageBucket(codes, 3, expectedEdgeKeys, encodedKeyAt);
+      unavailableSet = unavailableBucket.set;
+      unresolvedSet = unresolvedBucket.set;
+      keyCache.unavailable = unavailableSet;
+      keyCache.unresolved = unresolvedSet;
       refreshedSet = effectiveCoverageKeys(keyCache, "refreshed", refreshedEdgeKeys);
       carriedSet = effectiveCoverageKeys(keyCache, "carried", carriedEdgeKeys);
     }
@@ -1334,7 +1617,7 @@ function buildEffectivePricingSnapshot(raw: BlockScanStateSnapshot,
       mids: raw.mids, effectiveMids, coverage, coverageByEdgeKey,
       perBlockRefreshStateKeys: index.perBlockRefreshStateKeys,
       pricingStateKeyByEdgeKey: index.stateKeyByEdgeKey,
-      pricingFamilyIdByEdgeKey: index.familyIdByEdgeKey,
+      pricingFamilyIdByEdgeKey: sealedFamilyIdByEdgeKey,
       pricingProvenanceByEdgeKey,
       resolvedFamilyIds: incompleteSet === undefined ? allFamilyIds : Object.freeze(allFamilyIds.filter(id => !incompleteSet.has(id))),
       incompleteFamilyIds: Object.freeze(incompleteFamilyIds),
@@ -1344,6 +1627,8 @@ function buildEffectivePricingSnapshot(raw: BlockScanStateSnapshot,
       codes,
       familyIncompleteCounts,
       resolvedIndices: nextResolvedIndices,
+      unavailableBucket,
+      unresolvedBucket,
     });
     const graphFingerprint = strictGraphPublicationFingerprint(graph);
     const publication: StrictPricingPublication = previous === null

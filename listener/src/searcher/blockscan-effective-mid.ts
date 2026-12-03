@@ -145,6 +145,147 @@ export function isPartialFillQuote(amountIn: bigint | null | undefined, amountSp
 }
 type RankingCause="prefixOnly"|"executionSubscriptionOnly"|"both"|"poolUnchanged";
 interface RankingEntry { readonly hint:EffectiveHistoricalRankingHint; readonly prefix:readonly string[]; readonly edge:TokenEdge; readonly cause:RankingCause }
+const OVERLAY_COMPACT_THRESHOLD = 4096;
+
+/** Immutable Base + Delta ReadonlyMap overlay. Old snapshots remain 100% immutable
+ * across reorg/abort/concurrent reads; compacts to a flat Map once deltas exceed threshold. */
+class OverlayReadonlyMap<K, V> implements ReadonlyMap<K, V> {
+  readonly #base: ReadonlyMap<K, V>;
+  readonly #sets: ReadonlyMap<K, V>;
+  readonly #deletes: ReadonlySet<K>;
+  readonly size: number;
+
+  private constructor(
+    base: ReadonlyMap<K, V>,
+    sets: ReadonlyMap<K, V>,
+    deletes: ReadonlySet<K>,
+    size: number,
+  ) {
+    this.#base = base;
+    this.#sets = sets;
+    this.#deletes = deletes;
+    this.size = size;
+    Object.freeze(this);
+  }
+
+  static from<K, V>(source?: ReadonlyMap<K, V>): ReadonlyMap<K, V> {
+    if (!source) return new OverlayReadonlyMap(new Map(), new Map(), new Set(), 0);
+    if (source instanceof OverlayReadonlyMap) return source;
+    return new OverlayReadonlyMap(source, new Map(), new Set(), source.size);
+  }
+
+  static apply<K, V>(
+    prior: ReadonlyMap<K, V> | undefined,
+    localSets: ReadonlyMap<K, V>,
+    localDeletes: ReadonlySet<K>,
+  ): ReadonlyMap<K, V> {
+    if (!prior) {
+      if (localSets.size === 0) return new OverlayReadonlyMap(new Map(), new Map(), new Set(), 0);
+      const flat = new Map(localSets);
+      return new OverlayReadonlyMap(flat, new Map(), new Set(), flat.size);
+    }
+    if (localSets.size === 0 && localDeletes.size === 0) return prior;
+    const base = prior instanceof OverlayReadonlyMap ? prior.#base : prior;
+    const mergedSets = new Map<K, V>(prior instanceof OverlayReadonlyMap ? prior.#sets : undefined);
+    const mergedDeletes = new Set<K>(prior instanceof OverlayReadonlyMap ? prior.#deletes : undefined);
+    let nextSize = prior.size;
+    for (const k of localDeletes) {
+      const existed = mergedSets.has(k) || (!mergedDeletes.has(k) && base.has(k));
+      mergedSets.delete(k);
+      if (base.has(k)) mergedDeletes.add(k);
+      else mergedDeletes.delete(k);
+      if (existed) nextSize--;
+    }
+    for (const [k, v] of localSets) {
+      const existed = mergedSets.has(k) || (!mergedDeletes.has(k) && base.has(k));
+      mergedDeletes.delete(k);
+      mergedSets.set(k, v);
+      if (!existed) nextSize++;
+    }
+    if (mergedSets.size + mergedDeletes.size > OVERLAY_COMPACT_THRESHOLD) {
+      const flat = new Map(base);
+      for (const k of mergedDeletes) flat.delete(k);
+      for (const [k, v] of mergedSets) flat.set(k, v);
+      return new OverlayReadonlyMap(flat, new Map(), new Set(), flat.size);
+    }
+    return new OverlayReadonlyMap(base, mergedSets, mergedDeletes, nextSize);
+  }
+
+  has(key: K): boolean {
+    if (this.#sets.has(key)) return true;
+    if (this.#deletes.has(key)) return false;
+    return this.#base.has(key);
+  }
+
+  get(key: K): V | undefined {
+    if (this.#sets.has(key)) return this.#sets.get(key);
+    if (this.#deletes.has(key)) return undefined;
+    return this.#base.get(key);
+  }
+
+  *entries(): MapIterator<[K, V]> {
+    for (const [k, v] of this.#base) {
+      if (this.#deletes.has(k) || this.#sets.has(k)) continue;
+      yield [k, v];
+    }
+    for (const entry of this.#sets) yield entry;
+  }
+
+  *keys(): MapIterator<K> {
+    for (const [k] of this.entries()) yield k;
+  }
+
+  *values(): MapIterator<V> {
+    for (const [, v] of this.entries()) yield v;
+  }
+
+  [Symbol.iterator](): MapIterator<[K, V]> {
+    return this.entries();
+  }
+
+  forEach(callbackfn: (value: V, key: K, map: ReadonlyMap<K, V>) => void, thisArg?: unknown): void {
+    for (const [k, v] of this.entries()) callbackfn.call(thisArg, v, k, this);
+  }
+}
+
+/** Immutable Base + Sparse-Override steady row vector. */
+class SteadyRowVector {
+  readonly #base: readonly EffectiveMidRow[];
+  readonly #overrides: ReadonlyMap<number, EffectiveMidRow>;
+  readonly length: number;
+
+  private constructor(base: readonly EffectiveMidRow[], overrides: ReadonlyMap<number, EffectiveMidRow>) {
+    this.#base = base;
+    this.#overrides = overrides;
+    this.length = base.length;
+    Object.freeze(this);
+  }
+
+  static fromArray(rows: readonly EffectiveMidRow[]): SteadyRowVector {
+    return new SteadyRowVector(rows.slice(), new Map());
+  }
+
+  get(index: number): EffectiveMidRow {
+    return this.#overrides.get(index) ?? this.#base[index]!;
+  }
+
+  withOverrides(updates: ReadonlyMap<number, EffectiveMidRow>): SteadyRowVector {
+    if (updates.size === 0) return this;
+    if (this.#overrides.size + updates.size > OVERLAY_COMPACT_THRESHOLD) {
+      const flat = this.#base.slice();
+      for (const [idx, row] of this.#overrides) flat[idx] = row;
+      for (const [idx, row] of updates) flat[idx] = row;
+      return new SteadyRowVector(flat, new Map());
+    }
+    const merged = new Map(this.#overrides);
+    for (const [idx, row] of updates) {
+      if (this.#base[idx] === row) merged.delete(idx);
+      else merged.set(idx, row);
+    }
+    return new SteadyRowVector(this.#base, merged);
+  }
+}
+
 interface RankingState { readonly edges:readonly TokenEdge[]; readonly byId:ReadonlyMap<string,RankingEntry>;
   readonly previousById?:WeakRef<ReadonlyMap<string,RankingEntry>>;
   readonly inspectedEdgeIds?:readonly string[];
@@ -153,7 +294,7 @@ interface RankingState { readonly edges:readonly TokenEdge[]; readonly byId:Read
   /** Last authenticated samples used ONLY to request an entire prefix at another source. Never current lineage. */
   readonly requestedOrigins?:ReadonlyMap<string,EffectiveMidRow>;
   /** Steady-state row vector matching snapshot.rows for O(dirty) carry on subsequent blocks. */
-  readonly steadyRows?:readonly EffectiveMidRow[];
+  readonly steadyRows?:SteadyRowVector;
   readonly steadyByStatus?:Readonly<Record<string,number>>;
   readonly steadyFailedWithRevert?:number;
   readonly activeIndices?:readonly number[];
@@ -161,34 +302,140 @@ interface RankingState { readonly edges:readonly TokenEdge[]; readonly byId:Read
   readonly indexByEdgeId?:ReadonlyMap<string,number>;
   readonly planOwner?:object }
 const rankingState=new WeakMap<EffectiveMidSnapshot,RankingState>();
-type OriginsTokenIndex = Map<string, Map<string, EffectiveMidRow>>;
-const originsTokenIndexes = new WeakMap<ReadonlyMap<string, EffectiveMidRow>, OriginsTokenIndex>();
-function indexOriginRow(idx: OriginsTokenIndex, edgeId: string, row: EffectiveMidRow): void {
-  let inMap = idx.get(row.tokenIn);
-  if (!inMap) { inMap = new Map(); idx.set(row.tokenIn, inMap); }
-  inMap.set(edgeId, row);
-  if (row.tokenOut !== row.tokenIn) {
-    let outMap = idx.get(row.tokenOut);
-    if (!outMap) { outMap = new Map(); idx.set(row.tokenOut, outMap); }
-    outMap.set(edgeId, row);
+
+interface OriginsTokenLookup {
+  valuesForToken(token: string): Iterable<EffectiveMidRow>;
+  applyDelta(
+    sets: ReadonlyMap<string, EffectiveMidRow>,
+    deletes: ReadonlyMap<string, EffectiveMidRow>,
+    nextOrigins: ReadonlyMap<string, EffectiveMidRow>,
+  ): OriginsTokenLookup;
+}
+
+class FlatOriginsTokenIndex implements OriginsTokenLookup {
+  readonly buckets: Map<string, Map<string, EffectiveMidRow>>;
+  constructor(buckets?: Map<string, Map<string, EffectiveMidRow>>) {
+    this.buckets = buckets ?? new Map();
+  }
+  add(edgeId: string, row: EffectiveMidRow): void {
+    let inMap = this.buckets.get(row.tokenIn);
+    if (!inMap) { inMap = new Map(); this.buckets.set(row.tokenIn, inMap); }
+    inMap.set(edgeId, row);
+    if (row.tokenOut !== row.tokenIn) {
+      let outMap = this.buckets.get(row.tokenOut);
+      if (!outMap) { outMap = new Map(); this.buckets.set(row.tokenOut, outMap); }
+      outMap.set(edgeId, row);
+    }
+  }
+  valuesForToken(token: string): Iterable<EffectiveMidRow> {
+    return this.buckets.get(token)?.values() ?? [];
+  }
+  applyDelta(
+    sets: ReadonlyMap<string, EffectiveMidRow>,
+    deletes: ReadonlyMap<string, EffectiveMidRow>,
+    nextOrigins: ReadonlyMap<string, EffectiveMidRow>,
+  ): OriginsTokenLookup {
+    if (sets.size === 0 && deletes.size === 0) return this;
+    return OverlayOriginsTokenIndex.fromBase(this, sets, deletes, nextOrigins);
   }
 }
-function unindexOriginRow(idx: OriginsTokenIndex, edgeId: string, row: EffectiveMidRow): void {
-  idx.get(row.tokenIn)?.delete(edgeId);
-  if (row.tokenOut !== row.tokenIn) idx.get(row.tokenOut)?.delete(edgeId);
+
+class OverlayOriginsTokenIndex implements OriginsTokenLookup {
+  readonly #base: FlatOriginsTokenIndex;
+  readonly #tokenSets: ReadonlyMap<string, ReadonlyMap<string, EffectiveMidRow>>;
+  readonly #tokenDeletes: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly #deltaCount: number;
+
+  private constructor(
+    base: FlatOriginsTokenIndex,
+    tokenSets: ReadonlyMap<string, ReadonlyMap<string, EffectiveMidRow>>,
+    tokenDeletes: ReadonlyMap<string, ReadonlySet<string>>,
+    deltaCount: number,
+  ) {
+    this.#base = base;
+    this.#tokenSets = tokenSets;
+    this.#tokenDeletes = tokenDeletes;
+    this.#deltaCount = deltaCount;
+  }
+
+  static fromBase(
+    prior: FlatOriginsTokenIndex | OverlayOriginsTokenIndex,
+    sets: ReadonlyMap<string, EffectiveMidRow>,
+    deletes: ReadonlyMap<string, EffectiveMidRow>,
+    nextOrigins: ReadonlyMap<string, EffectiveMidRow>,
+  ): OriginsTokenLookup {
+    const base = prior instanceof OverlayOriginsTokenIndex ? prior.#base : prior;
+    const prevCount = prior instanceof OverlayOriginsTokenIndex ? prior.#deltaCount : 0;
+    const nextCount = prevCount + sets.size + deletes.size;
+    if (nextCount > OVERLAY_COMPACT_THRESHOLD) {
+      const rebuilt = new FlatOriginsTokenIndex();
+      for (const [edgeId, row] of nextOrigins) rebuilt.add(edgeId, row);
+      return rebuilt;
+    }
+    const nextSets = new Map<string, Map<string, EffectiveMidRow>>();
+    const nextDeletes = new Map<string, Set<string>>();
+    if (prior instanceof OverlayOriginsTokenIndex) {
+      for (const [t, m] of prior.#tokenSets) nextSets.set(t, new Map(m));
+      for (const [t, s] of prior.#tokenDeletes) nextDeletes.set(t, new Set(s));
+    }
+    const delToken = (token: string, edgeId: string) => {
+      nextSets.get(token)?.delete(edgeId);
+      if (base.buckets.get(token)?.has(edgeId)) {
+        let d = nextDeletes.get(token);
+        if (!d) { d = new Set(); nextDeletes.set(token, d); }
+        d.add(edgeId);
+      }
+    };
+    const setToken = (token: string, edgeId: string, row: EffectiveMidRow) => {
+      nextDeletes.get(token)?.delete(edgeId);
+      let s = nextSets.get(token);
+      if (!s) { s = new Map(); nextSets.set(token, s); }
+      s.set(edgeId, row);
+    };
+    for (const [edgeId, oldRow] of deletes) {
+      delToken(oldRow.tokenIn, edgeId);
+      if (oldRow.tokenOut !== oldRow.tokenIn) delToken(oldRow.tokenOut, edgeId);
+    }
+    for (const [edgeId, newRow] of sets) {
+      setToken(newRow.tokenIn, edgeId, newRow);
+      if (newRow.tokenOut !== newRow.tokenIn) setToken(newRow.tokenOut, edgeId, newRow);
+    }
+    return new OverlayOriginsTokenIndex(base, nextSets, nextDeletes, nextCount);
+  }
+
+  *valuesForToken(token: string): Iterable<EffectiveMidRow> {
+    const baseBucket = this.#base.buckets.get(token);
+    const dels = this.#tokenDeletes.get(token);
+    const sets = this.#tokenSets.get(token);
+    if (baseBucket) {
+      for (const [edgeId, row] of baseBucket) {
+        if (dels?.has(edgeId) || sets?.has(edgeId)) continue;
+        yield row;
+      }
+    }
+    if (sets) {
+      for (const row of sets.values()) yield row;
+    }
+  }
+
+  applyDelta(
+    sets: ReadonlyMap<string, EffectiveMidRow>,
+    deletes: ReadonlyMap<string, EffectiveMidRow>,
+    nextOrigins: ReadonlyMap<string, EffectiveMidRow>,
+  ): OriginsTokenLookup {
+    if (sets.size === 0 && deletes.size === 0) return this;
+    return OverlayOriginsTokenIndex.fromBase(this, sets, deletes, nextOrigins);
+  }
 }
-function getOriginsTokenIndex(origins: ReadonlyMap<string, EffectiveMidRow>): OriginsTokenIndex {
+
+const originsTokenIndexes = new WeakMap<ReadonlyMap<string, EffectiveMidRow>, OriginsTokenLookup>();
+function getOriginsTokenIndex(origins: ReadonlyMap<string, EffectiveMidRow>): OriginsTokenLookup {
   let idx = originsTokenIndexes.get(origins);
   if (idx) return idx;
-  idx = new Map();
-  for (const [edgeId, row] of origins) indexOriginRow(idx, edgeId, row);
-  originsTokenIndexes.set(origins, idx);
-  return idx;
-}
-function cloneOriginsTokenIndex(prior: OriginsTokenIndex): OriginsTokenIndex {
-  const next: OriginsTokenIndex = new Map();
-  for (const [token, m] of prior) next.set(token, new Map(m));
-  return next;
+  const flat = new FlatOriginsTokenIndex();
+  for (const [edgeId, row] of origins) flat.add(edgeId, row);
+  originsTokenIndexes.set(origins, flat);
+  return flat;
 }
 const issuedRankingReceipts=new WeakSet<EffectiveExecutionVerification>();
 // The general replay reader can record what it validated, but cannot enable SQL pool pricing.
@@ -812,12 +1059,12 @@ export function withEffectiveRowColumns(snapshot: EffectiveMidSnapshot,
   const ranking=rankingState.get(snapshot);
   if(ranking){
     if(ranking.steadyRows&&ranking.indexByEdgeId){
-      const nextSteady=ranking.steadyRows.slice();
+      const overrides=new Map<number,EffectiveMidRow>();
       for(const [id,row] of updates){
         const idx=ranking.indexByEdgeId.get(id);
-        if(idx!==undefined)nextSteady[idx]=row;
+        if(idx!==undefined)overrides.set(idx,row);
       }
-      rankingState.set(next,{...ranking,steadyRows:nextSteady});
+      rankingState.set(next,{...ranking,steadyRows:ranking.steadyRows.withOverrides(overrides)});
     }else rankingState.set(next,ranking);
   }
   const changes = nativeChanges.get(snapshot);
@@ -971,58 +1218,104 @@ export function createEffectiveQuoteSessions(
   };
 }
 
-const cachedGraphWorkSpecs = new WeakMap<readonly TokenEdge[], {
-  readonly scannerOnlyKeys: readonly string[];
-  readonly scannerOnlyPresent: ReadonlySet<string>;
+interface GraphWorkEdgeMeta {
+  readonly edgeId: string;
+  readonly edge: TokenEdge;
+  readonly instanceKey: string;
+  readonly tokenIn: string;
+  readonly tokenOut: string;
+}
+
+interface GraphWorkSpec {
+  readonly keys: readonly string[];
+  readonly presentKeysSet: ReadonlySet<string>;
   readonly indexByEdgeId: ReadonlyMap<string, number>;
   readonly nonSimOrStandingIndices: readonly number[];
-  readonly edgeMeta: readonly {
-    readonly edgeId: string;
-    readonly edge: TokenEdge;
-    readonly instanceKey: string;
-    readonly tokenIn: string;
-    readonly tokenOut: string;
-  }[];
+  readonly edgeMeta: readonly GraphWorkEdgeMeta[];
+}
+
+const cachedGraphWorkSpecs = new WeakMap<readonly TokenEdge[], {
+  base?: GraphWorkSpec;
+  byMapRef: WeakMap<ReadonlyMap<string, string>, GraphWorkSpec>;
+  byExtraSig: Map<string, GraphWorkSpec>;
 }>();
 
-function getGraphWorkSpec(graphEdges: readonly TokenEdge[], edges: ReadonlyMap<string, TokenEdge>) {
-  let cached = cachedGraphWorkSpecs.get(graphEdges);
-  if (cached) return cached;
-  const scannerOnlyKeys: string[] = [];
+function buildGraphWorkSpec(
+  edges: ReadonlyMap<string, TokenEdge>,
+  stateKeyMap?: ReadonlyMap<string, string>,
+): GraphWorkSpec {
+  const keys: string[] = [];
   const indexByEdgeId = new Map<string, number>();
   const nonSimOrStandingIndices: number[] = [];
-  const edgeMeta: {
-    readonly edgeId: string;
-    readonly edge: TokenEdge;
-    readonly instanceKey: string;
-    readonly tokenIn: string;
-    readonly tokenOut: string;
-  }[] = [];
+  const edgeMeta: GraphWorkEdgeMeta[] = [];
   for (const [key, edge] of edges) {
-    if (!scannerConsumesEdge(edge)) continue;
-    const idx = scannerOnlyKeys.length;
-    scannerOnlyKeys.push(key);
+    if (!scannerConsumesEdge(edge) && !stateKeyMap?.has(key)) continue;
+    const idx = keys.length;
+    keys.push(key);
     indexByEdgeId.set(key, idx);
     if (edge.leavesStandingPosition || edge.executionVerification !== "startup-simulation") {
       nonSimOrStandingIndices.push(idx);
     }
-    edgeMeta.push({
+    edgeMeta.push(Object.freeze({
       edgeId: key,
       edge,
       instanceKey: edgeInstanceKey(edge),
       tokenIn: edge.tokenIn.toLowerCase(),
       tokenOut: edge.tokenOut.toLowerCase(),
-    });
+    }));
   }
-  const built = {
-    scannerOnlyKeys,
-    scannerOnlyPresent: new Set(scannerOnlyKeys),
+  return Object.freeze({
+    keys: Object.freeze(keys),
+    presentKeysSet: new Set(keys),
     indexByEdgeId,
-    nonSimOrStandingIndices,
-    edgeMeta,
-  };
-  if (graphEdgeIndexes.has(graphEdges)) cachedGraphWorkSpecs.set(graphEdges, built);
-  return built;
+    nonSimOrStandingIndices: Object.freeze(nonSimOrStandingIndices),
+    edgeMeta: Object.freeze(edgeMeta),
+  });
+}
+
+function getGraphWorkSpec(
+  graphEdges: readonly TokenEdge[],
+  edges: ReadonlyMap<string, TokenEdge>,
+  stateKeyMap?: ReadonlyMap<string, string>,
+): { readonly spec: GraphWorkSpec; readonly cacheable: boolean } {
+  const canCacheGraph = graphEdgeIndexes.has(graphEdges);
+  if (!canCacheGraph) {
+    return { spec: buildGraphWorkSpec(edges, stateKeyMap), cacheable: false };
+  }
+  let slot = cachedGraphWorkSpecs.get(graphEdges);
+  if (!slot) {
+    slot = { byMapRef: new WeakMap(), byExtraSig: new Map() };
+    cachedGraphWorkSpecs.set(graphEdges, slot);
+  }
+  if (!stateKeyMap || stateKeyMap.size === 0) {
+    slot.base ??= buildGraphWorkSpec(edges);
+    return { spec: slot.base, cacheable: true };
+  }
+  const refHit = Object.isFrozen(stateKeyMap) ? slot.byMapRef.get(stateKeyMap) : undefined;
+  if (refHit) return { spec: refHit, cacheable: true };
+  slot.base ??= buildGraphWorkSpec(edges);
+  const basePresent = slot.base.presentKeysSet;
+  const extras: string[] = [];
+  for (const k of stateKeyMap.keys()) {
+    if (!basePresent.has(k) && edges.has(k)) extras.push(k);
+  }
+  if (extras.length === 0) {
+    if (Object.isFrozen(stateKeyMap)) slot.byMapRef.set(stateKeyMap, slot.base);
+    return { spec: slot.base, cacheable: true };
+  }
+  extras.sort();
+  const sig = extras.join("\u0000");
+  let spec = slot.byExtraSig.get(sig);
+  if (!spec) {
+    spec = buildGraphWorkSpec(edges, stateKeyMap);
+    if (slot.byExtraSig.size >= 8) {
+      const oldest = slot.byExtraSig.keys().next().value;
+      if (oldest !== undefined) slot.byExtraSig.delete(oldest);
+    }
+    slot.byExtraSig.set(sig, spec);
+  }
+  if (Object.isFrozen(stateKeyMap)) slot.byMapRef.set(stateKeyMap, spec);
+  return { spec, cacheable: true };
 }
 
 /** Forward effective sampling: shortest successful WETH paths first, then the
@@ -1137,34 +1430,40 @@ export async function buildEffectiveMids(input: {
     (pricing.pricingStateKeyByEdgeKey?.get(edgeId) ?? edgeInstanceKey(edge)).toLowerCase();
   // Membership comes from the verified graph, never the availability of a raw
   // mid. In particular, a successful Exact can recover an unpriced direction.
-  const cachedSpec = getGraphWorkSpec(rawGraphEdges, edges);
-  let hasExtraStateKeyEdges = false;
-  if (pricing.pricingStateKeyByEdgeKey && pricing.pricingStateKeyByEdgeKey.size > cachedSpec.scannerOnlyKeys.length) {
-    for (const k of pricing.pricingStateKeyByEdgeKey.keys()) {
-      if (!cachedSpec.scannerOnlyPresent.has(k) && edges.has(k)) { hasExtraStateKeyEdges = true; break; }
-    }
-  } else if (pricing.pricingStateKeyByEdgeKey) {
-    for (const k of pricing.pricingStateKeyByEdgeKey.keys()) {
-      if (!cachedSpec.scannerOnlyPresent.has(k) && edges.has(k)) { hasExtraStateKeyEdges = true; break; }
-    }
-  }
-  const keys = hasExtraStateKeyEdges
-    ? [...edges].filter(([key, edge]) => scannerConsumesEdge(edge) || pricing.pricingStateKeyByEdgeKey?.has(key)).map(([key]) => key)
-    : cachedSpec.scannerOnlyKeys;
-  const presentKeysSet = hasExtraStateKeyEdges ? new Set(keys) : cachedSpec.scannerOnlyPresent;
-  const work = hasExtraStateKeyEdges
-    ? keys.map(edgeId => {
-        const edge = edges.get(edgeId)!;
-        return { edgeId, edge, instanceKey: edgeInstanceKey(edge),
-          tokenIn: edge.tokenIn.toLowerCase(), tokenOut: edge.tokenOut.toLowerCase(),
-          amountIn: null as bigint | null, reference: undefined as EffectiveAmountReference | undefined };
-      })
-    : cachedSpec.edgeMeta.map(m => ({
-        edgeId: m.edgeId, edge: m.edge, instanceKey: m.instanceKey,
-        tokenIn: m.tokenIn, tokenOut: m.tokenOut,
-        amountIn: null as bigint | null, reference: undefined as EffectiveAmountReference | undefined,
-      }));
-  const rows = new Array<EffectiveMidRow>(work.length);
+  const { spec: cachedSpec, cacheable: specCacheable } = getGraphWorkSpec(
+    rawGraphEdges,
+    edges,
+    pricing.pricingStateKeyByEdgeKey,
+  );
+  const keys = cachedSpec.keys;
+  const presentKeysSet = cachedSpec.presentKeysSet;
+  const totalDirections = cachedSpec.edgeMeta.length;
+  const metaAt = (index: number): GraphWorkEdgeMeta => cachedSpec.edgeMeta[index]!;
+  const amountInByIndex = new Map<number, bigint>();
+  const refByIndex = new Map<number, EffectiveAmountReference>();
+  const getAmountIn = (index: number): bigint | null => amountInByIndex.get(index) ?? null;
+  const setAmountIn = (index: number, value: bigint | null) => {
+    if (value === null) amountInByIndex.delete(index);
+    else amountInByIndex.set(index, value);
+  };
+  const getRef = (index: number): EffectiveAmountReference | undefined => refByIndex.get(index);
+  const setRef = (index: number, value: EffectiveAmountReference | undefined) => {
+    if (value === undefined) refByIndex.delete(index);
+    else refByIndex.set(index, value);
+  };
+
+  let steadyBase: SteadyRowVector | undefined;
+  let fullRows: (EffectiveMidRow | undefined)[] | undefined;
+  const sparseRows = new Map<number, EffectiveMidRow | undefined>();
+  const rowAt = (index: number): EffectiveMidRow | undefined =>
+    steadyBase !== undefined
+      ? (sparseRows.has(index) ? sparseRows.get(index) : steadyBase.get(index))
+      : fullRows![index];
+  const setRowSlot = (index: number, row: EffectiveMidRow | undefined) => {
+    if (steadyBase !== undefined) sparseRows.set(index, row);
+    else fullRows![index] = row;
+  };
+
   const byStatus: Record<string, number> = {};
   const reusedIndices = new Set<number>();
   let settledDirections = 0, failedWithRevertEvidence = 0;
@@ -1173,14 +1472,14 @@ export async function buildEffectiveMids(input: {
   let lastProgressAt = Date.now();
   let phase: EffectiveMidProgress["phase"] = "preparing";
   const storeRow = (index: number, row: EffectiveMidRow, reused = false) => {
-    const prior = rows[index];
+    const prior = rowAt(index);
     if (prior) {
       const nextCount = byStatus[prior.status]! - 1;
       if (nextCount === 0) delete byStatus[prior.status];
       else byStatus[prior.status] = nextCount;
       if (prior.failureEvidence === "evm-revert-observed") failedWithRevertEvidence--;
     } else settledDirections++;
-    rows[index] = row;
+    setRowSlot(index, row);
     byStatus[row.status] = (byStatus[row.status] ?? 0) + 1;
     if (row.failureEvidence === "evm-revert-observed") failedWithRevertEvidence++;
     if (reused) reusedIndices.add(index); else reusedIndices.delete(index);
@@ -1192,8 +1491,8 @@ export async function buildEffectiveMids(input: {
     lastProgressAt = now;
     try { input.onProgress(Object.freeze({
       sourceBlock: source.number, sourceBlockHash: source.hash, generation: source.generation, phase,
-      totalDirections: work.length, processedDirections: settledDirections - cancelled,
-      pendingDirections: work.length - settledDirections, cancelledDirections: cancelled,
+      totalDirections, processedDirections: settledDirections - cancelled,
+      pendingDirections: totalDirections - settledDirections, cancelledDirections: cancelled,
       successfulDirections: byStatus.quoted ?? 0, failedWithRevertEvidence,
       otherQuoteFailures: (byStatus["quote-failed"] ?? 0) - failedWithRevertEvidence,
       reusedDirections: reusedIndices.size, quoteCallsStarted, quoteCallsSettled, frontierDirections,
@@ -1207,10 +1506,12 @@ export async function buildEffectiveMids(input: {
   const writeRow = (index: number, result: Pick<EffectiveMidRow,
     "status" | "amountOut" | "effectiveMid" | "quotedAt" | "carried" | "failureEvidence" | "amountSpent" | "pricingMethod" |
     "executionVerification">) => {
-    const { edgeId, instanceKey, tokenIn, tokenOut, amountIn } = work[index]!;
-    storeRow(index, Object.freeze({ edgeId, instanceKey, tokenIn, tokenOut, amountIn, ...result }));
-    const reference = work[index]!.reference;
-    if (reference) rowAmountReferences.set(rows[index]!, reference);
+    const { edgeId, instanceKey, tokenIn, tokenOut } = metaAt(index);
+    const amountIn = getAmountIn(index);
+    const created = Object.freeze({ edgeId, instanceKey, tokenIn, tokenOut, amountIn, ...result });
+    storeRow(index, created);
+    const reference = getRef(index);
+    if (reference) rowAmountReferences.set(created, reference);
   };
   const unavailable = (index: number, status: EffectiveMidRow["status"]) =>
     writeRow(index, { status, amountOut: null, effectiveMid: null });
@@ -1223,9 +1524,9 @@ export async function buildEffectiveMids(input: {
   };
   const accept = (index: number, result: Awaited<ReturnType<EffectiveMidQuote>>) => {
     if (closed()) { unavailable(index, "cancelled"); return; }
-    const item = work[index]!;
+    const item = metaAt(index);
     if (result.inputReference !== undefined) {
-      const prior = item.reference, actual = result.inputReference;
+      const prior = getRef(index), actual = result.inputReference;
       if (!prior || result.pricingMethod !== "startup-simulation" ||
           actual.path.length !== prior.path.length ||
           formalInputPathHops(actual.path, weth, entrySet) > maxInputPathHops ||
@@ -1259,10 +1560,10 @@ export async function buildEffectiveMids(input: {
       if (token !== item.edge.tokenIn.toLowerCase() || actual.amountIn !== amount || result.amountIn !== amount) {
         throw new Error("simulation target budget differs from the prefix output");
       }
-      item.reference = Object.freeze({ amountIn: actual.amountIn, path: Object.freeze(path) });
-      item.amountIn = actual.amountIn;
+      setRef(index, Object.freeze({ amountIn: actual.amountIn, path: Object.freeze(path) }));
+      setAmountIn(index, actual.amountIn);
     }
-    const { amountIn } = item;
+    const amountIn = getAmountIn(index);
     if (amountIn === null || result.source.number !== source.number || result.source.hash.toLowerCase() !== source.hash ||
         result.source.generation !== source.generation || result.amountIn !== amountIn) {
       throw new Error("effective quote changed source or amount");
@@ -1281,7 +1582,7 @@ export async function buildEffectiveMids(input: {
           tokenOut: item.edge.tokenOut.toLowerCase(), amountIn, amountOut, amountSpent: result.amountSpent,
           effectiveMid: rate, status, quotedAt: source, pricingMethod: result.pricingMethod,
           executionVerification: result.executionVerification,
-        }, item.edge, item.reference)) {
+        }, item.edge, getRef(index))) {
       throw new Error("effective quote lacks current execution verification");
     }
     if (closed()) { unavailable(index, "cancelled"); return; }
@@ -1291,7 +1592,7 @@ export async function buildEffectiveMids(input: {
       ...(result.executionVerification === undefined ? {} : { executionVerification: Object.freeze({ ...result.executionVerification }) }),
       ...(status === "quoted" ? { quotedAt: source } : {}) });
     if(status==="quoted"&&item.edge.executionVerification==="startup-simulation"&&result.executionVerification?.variantId)
-      issuedRankingReceipts.add(rows[index]!.executionVerification!);
+      issuedRankingReceipts.add(rowAt(index)!.executionVerification!);
   };
 
   // Classify carry before any quote can yield. Only snapshots built with this
@@ -1313,10 +1614,36 @@ export async function buildEffectiveMids(input: {
     ? input.historicalRankingPolicy:undefined;
   const poolPlan=canReuse && previous.complete && source.number>previous.source.number && !input.cascadeAmountChanges &&
     oldRanking?.edges===graphEdges && graphEdgeIndexes.has(graphEdges) ? input.poolPriceRefreshPlan : undefined;
-  let requestedOrigins: Map<string, EffectiveMidRow> | undefined = poolPlan && oldRanking?.requestedOrigins
-    ? (oldRanking.requestedOrigins as Map<string, EffectiveMidRow>)
-    : (poolPlan ? new Map<string, EffectiveMidRow>() : undefined);
-  let requestedOriginsCloned = !oldRanking?.requestedOrigins;
+  const baseRequestedOrigins: ReadonlyMap<string, EffectiveMidRow> | undefined = poolPlan
+    ? (oldRanking?.requestedOrigins ?? OverlayReadonlyMap.from<string, EffectiveMidRow>())
+    : undefined;
+  const originSets = new Map<string, EffectiveMidRow>();
+  const originDeletedRows = new Map<string, EffectiveMidRow>();
+  const originDeletes = new Set<string>();
+  const getRequestedOrigin = (edgeId: string): EffectiveMidRow | undefined => {
+    if (originSets.has(edgeId)) return originSets.get(edgeId);
+    if (originDeletes.has(edgeId)) return undefined;
+    return baseRequestedOrigins?.get(edgeId);
+  };
+  const setRequestedOrigin = (edgeId: string, sourceRow: EffectiveMidRow) => {
+    const prevBase = baseRequestedOrigins?.get(edgeId);
+    originDeletes.delete(edgeId);
+    if (prevBase === sourceRow) {
+      originSets.delete(edgeId);
+      originDeletedRows.delete(edgeId);
+      return;
+    }
+    if (prevBase !== undefined) originDeletedRows.set(edgeId, prevBase);
+    originSets.set(edgeId, sourceRow);
+  };
+  const deleteRequestedOrigin = (edgeId: string) => {
+    const prevBase = baseRequestedOrigins?.get(edgeId);
+    originSets.delete(edgeId);
+    if (prevBase !== undefined) {
+      originDeletes.add(edgeId);
+      originDeletedRows.set(edgeId, prevBase);
+    }
+  };
   const poolClean=new Set<number>(),poolDirty=new Set<number>();let poolDispatches=0;
   const rankingCandidates=new Map<number,RankingEntry>();
   const forcedRefresh = canReuse && previous?.complete && source.number > previous.source.number
@@ -1347,14 +1674,14 @@ export async function buildEffectiveMids(input: {
     });
   };
   const enabled = (index: number) => {
-    const { edgeId, edge } = work[index]!;
+    const { edgeId, edge } = metaAt(index);
     return !input.disabledEdgeIds?.has(edgeId) &&
       (!edge.leavesStandingPosition || pricing.pricingStateKeyByEdgeKey?.has(edgeId));
   };
   const reuseEmptyTombstone = (
     index: number,
     prior: EffectiveMidRow | undefined,
-    item: (typeof work)[number],
+    item: GraphWorkEdgeMeta,
     status: "disabled-for-run" | "missing-valuation" | "unsupported",
   ): boolean => {
     if (
@@ -1373,35 +1700,9 @@ export async function buildEffectiveMids(input: {
   const previousRowsMap = canReuse ? previous.rows : undefined;
   const hasDisabledEdges = (input.disabledEdgeIds?.size ?? 0) > 0;
   const hasRequireFreshEdges = (input.requireFreshEdgeIds?.size ?? 0) > 0;
-  let originsIdx: OriginsTokenIndex | undefined = requestedOrigins
-    ? originsTokenIndexes.get(requestedOrigins)
-    : undefined;
-  const ensureMutableOrigins = () => {
-    if (!requestedOriginsCloned) {
-      const prevMap = oldRanking?.requestedOrigins;
-      const prevIdx = prevMap ? originsTokenIndexes.get(prevMap) : undefined;
-      requestedOrigins = new Map(prevMap);
-      requestedOriginsCloned = true;
-      if (prevIdx) {
-        originsIdx = cloneOriginsTokenIndex(prevIdx);
-        originsTokenIndexes.set(requestedOrigins, originsIdx);
-      } else {
-        originsIdx = undefined;
-      }
-    }
-  };
-  const setRequestedOrigin = (edgeId: string, sourceRow: EffectiveMidRow) => {
-    ensureMutableOrigins();
-    if (originsIdx) {
-      const prev = requestedOrigins!.get(edgeId);
-      if (prev) unindexOriginRow(originsIdx, edgeId, prev);
-      indexOriginRow(originsIdx, edgeId, sourceRow);
-    }
-    requestedOrigins!.set(edgeId, sourceRow);
-  };
 
   const classifyIndex = (index: number) => {
-    const item = work[index]!;
+    const item = metaAt(index);
     const { edgeId, edge } = item;
     if (hasDisabledEdges && input.disabledEdgeIds!.has(edgeId)) {
       const prior = previousRowsMap?.get(edgeId);
@@ -1428,7 +1729,7 @@ export async function buildEffectiveMids(input: {
         const fromOrphanedBranch = input.reorgCommonAncestorNumber !== undefined &&
           sourceRow?.quotedAt !== undefined &&
           sourceRow.quotedAt.number > input.reorgCommonAncestorNumber;
-        if (verified && !fromOrphanedBranch && requestedOrigins!.get(edgeId) !== sourceRow) {
+        if (verified && !fromOrphanedBranch && getRequestedOrigin(edgeId) !== sourceRow) {
           setRequestedOrigin(edgeId, sourceRow);
         }
         const existing = old?.edge === edge ? old : undefined;
@@ -1500,12 +1801,12 @@ export async function buildEffectiveMids(input: {
   const candidateRefreshIds =
     canReuse &&
     poolPlan &&
-    !hasExtraStateKeyEdges &&
+    specCacheable &&
     !closed() &&
     oldRanking !== undefined &&
     !oldRanking.restoredPoolOrigins &&
     input.reorgCommonAncestorNumber === undefined &&
-    oldRanking.steadyRows?.length === work.length &&
+    oldRanking.steadyRows?.length === totalDirections &&
     oldRanking.steadyByStatus !== undefined &&
     poolPlan.planOwner !== undefined &&
     oldRanking.planOwner === poolPlan.planOwner
@@ -1513,6 +1814,7 @@ export async function buildEffectiveMids(input: {
       : undefined;
 
   let fastPoolCarryIndices: readonly number[] | undefined;
+  let fastDeletedFromRankOnly = 0;
   if (candidateRefreshIds !== undefined && oldRanking !== undefined) {
     const inspectSet = new Set<number>(cachedSpec.nonSimOrStandingIndices);
     for (const idx of oldRanking.activeIndices ?? []) inspectSet.add(idx);
@@ -1544,23 +1846,25 @@ export async function buildEffectiveMids(input: {
     }
     const sortedInspect = [...inspectSet].sort((a, b) => a - b);
     fastPoolCarryIndices = sortedInspect;
-    const prevSteady = oldRanking.steadyRows!;
-    for (let i = 0; i < work.length; i++) rows[i] = prevSteady[i]!;
+    steadyBase = oldRanking.steadyRows!;
     Object.assign(byStatus, oldRanking.steadyByStatus!);
-    settledDirections = work.length;
+    settledDirections = totalDirections;
     failedWithRevertEvidence = oldRanking.steadyFailedWithRevert ?? 0;
     for (const index of sortedInspect) {
-      const priorRow = rows[index];
+      const priorRow = steadyBase.get(index);
       if (priorRow) {
-        byStatus[priorRow.status] = byStatus[priorRow.status]! - 1;
+        const nextCount = byStatus[priorRow.status]! - 1;
+        if (nextCount === 0) delete byStatus[priorRow.status];
+        else byStatus[priorRow.status] = nextCount;
         if (priorRow.failureEvidence === "evm-revert-observed") failedWithRevertEvidence--;
         settledDirections--;
-        rows[index] = undefined as unknown as EffectiveMidRow;
+        sparseRows.set(index, undefined);
       }
       classifyIndex(index);
     }
   } else {
-    for (let index = 0; index < work.length; index++) {
+    fullRows = new Array<EffectiveMidRow | undefined>(totalDirections);
+    for (let index = 0; index < totalDirections; index++) {
       classifyIndex(index);
     }
   }
@@ -1660,7 +1964,7 @@ export async function buildEffectiveMids(input: {
     }
     const waiting = deferredSelfResource.get(token);
     if (waiting && waiting.length > 0 && hops > primaryHops) {
-      if (waiting.some(idx => !referenceSharesExplicitResource(reference, work[idx]!.edge))) {
+      if (waiting.some(idx => !referenceSharesExplicitResource(reference, metaAt(idx).edge))) {
         recordDisjointCandidate(pendingDeferred[hops]!, token, reference);
       }
     }
@@ -1682,7 +1986,8 @@ export async function buildEffectiveMids(input: {
   const bridges=new Set<string>();
   if(!poolPlan && rankingCandidates.size && samplingDepthLimit>0){
     const demanded=new Set<string>();
-    for(const [i,w] of work.entries()){
+    for(let i=0;i<totalDirections;i++){
+      const w=metaAt(i);
       const t=w.edge.tokenIn.toLowerCase();
       if(t!==weth&&enabled(i)&&!reusable.has(i)&&!rankingCandidates.has(i)&&(input.requireFreshEdgeIds?.has(w.edgeId)||input.touchedStateKeys!.has(stateKeyFor(w.edgeId,w.edge))))
         demanded.add(t);
@@ -1692,7 +1997,8 @@ export async function buildEffectiveMids(input: {
       const link=(map:Map<string,Set<string>>,a:string,b:string)=>{
         const list=map.get(a);if(list)list.add(b);else map.set(a,new Set([b]));
       };
-      for(const [i,{edge}] of work.entries()){
+      for(let i=0;i<totalDirections;i++){
+        const {edge}=metaAt(i);
         if(!enabled(i)||edge.leavesStandingPosition)continue;
         const a=edge.tokenIn.toLowerCase(),b=edge.tokenOut.toLowerCase();if(a===b||b===weth)continue;
         link(forward,a,b);link(back,b,a);link(neighbors,a,b);link(neighbors,b,a);
@@ -1728,24 +2034,33 @@ export async function buildEffectiveMids(input: {
       }
     }
   }
-  let fastDeletedFromRankOnly = 0;
-  const rankOnly = fastPoolCarryIndices !== undefined && oldRanking !== undefined
-    ? new Map(oldRanking.byId)
-    : new Map<string, RankingEntry>();
+  const rankBase = fastPoolCarryIndices !== undefined && oldRanking !== undefined
+    ? oldRanking.byId
+    : undefined;
+  const rankSets = new Map<string, RankingEntry>();
+  const rankDeletes = new Set<string>();
+  const setRankOnly = (edgeId: string, entry: RankingEntry) => {
+    rankDeletes.delete(edgeId);
+    rankSets.set(edgeId, entry);
+  };
   if (fastPoolCarryIndices !== undefined && oldRanking !== undefined) {
     for (const index of fastPoolCarryIndices) {
-      if (rankOnly.delete(work[index]!.edgeId)) fastDeletedFromRankOnly++;
+      const id = metaAt(index).edgeId;
+      if (rankBase!.has(id) && !rankDeletes.has(id)) {
+        rankDeletes.add(id);
+        fastDeletedFromRankOnly++;
+      }
     }
   }
   for(const [i,entry] of rankingCandidates){
     if(bridges.has(entry.hint.edgeId))continue;
     if(!poolClean.has(i)){
       const prior = previousRowsMap?.get(entry.hint.edgeId);
-      if (!reuseEmptyTombstone(i, prior, work[i]!, "missing-valuation")) {
+      if (!reuseEmptyTombstone(i, prior, metaAt(i), "missing-valuation")) {
         unavailable(i,"missing-valuation");
       }
     }
-    seededClean.add(i);rankOnly.set(entry.hint.edgeId,entry);
+    seededClean.add(i);setRankOnly(entry.hint.edgeId,entry);
   }
   // Proposals do not enter `references`, `pending`, or verifiedExecutions. Only the normal
   // current-source funded prefix+target simulation can turn them into an observed amount.
@@ -1765,8 +2080,11 @@ export async function buildEffectiveMids(input: {
     }
     return out;
   };
+  let midOrigins: ReadonlyMap<string, EffectiveMidRow> | undefined;
+  let midOriginsIdx: OriginsTokenLookup | undefined;
+  const wanted = new Set<string>();
   if(poolPlan&&poolDirty.size){
-    const wanted=new Set([...poolDirty].map(i=>work[i]!.edge.tokenIn.toLowerCase()));
+    for (const i of poolDirty) wanted.add(metaAt(i).edge.tokenIn.toLowerCase());
     const hasSimpleTokens=(path:readonly EffectiveMidRow[]):boolean=>{
       for(let i=0;i<path.length;i++){
         const t=path[i]!.tokenOut;
@@ -1788,11 +2106,14 @@ export async function buildEffectiveMids(input: {
       const key=planKey(ref),same=choices.get(key);if(!same||ref.amountIn>same.amountIn)choices.set(key,ref);
     };
     if(!oldRanking?.restoredPoolOrigins)for(const [t,ref]of previousState!.references)propose(t,ref);
-    const tokIdx=getOriginsTokenIndex(requestedOrigins!);
+    midOrigins = OverlayReadonlyMap.apply(baseRequestedOrigins, originSets, originDeletes);
+    const baseIdx = baseRequestedOrigins ? getOriginsTokenIndex(baseRequestedOrigins) : undefined;
+    midOriginsIdx = baseIdx
+      ? baseIdx.applyDelta(originSets, originDeletedRows, midOrigins)
+      : getOriginsTokenIndex(midOrigins);
+    originsTokenIndexes.set(midOrigins, midOriginsIdx);
     for(const token of wanted){
-      const bucket=tokIdx.get(token);
-      if(!bucket)continue;
-      for(const r of bucket.values()){
+      for(const r of midOriginsIdx.valuesForToken(token)){
         const ref=rowAmountReferences.get(r)!;
         if(r.tokenIn===token)propose(token,ref);
         if(r.tokenOut===token&&r.amountOut!==null&&formalInputPathHops(ref.path,weth,entrySet)<samplingDepthLimit)
@@ -1800,26 +2121,27 @@ export async function buildEffectiveMids(input: {
       }
     }
     for(const i of poolDirty){
-      const token=work[i]!.tokenIn;
+      const meta = metaAt(i);
+      const token = meta.tokenIn;
       // Fixed route: a dirty direction keeps the input path it was last quoted
       // with (the startup choice, including multi-hop upgrades), persisted across
       // quiet blocks in requestedOrigins / restoredPoolOrigins.
-      const prevRow=previousRowsMap?.get(work[i]!.edgeId);
-      const originRow=(prevRow?.status==="quoted"?prevRow:undefined)??requestedOrigins?.get(work[i]!.edgeId)??oldRanking?.restoredPoolOrigins?.get(work[i]!.edgeId);
+      const prevRow=previousRowsMap?.get(meta.edgeId);
+      const originRow=(prevRow?.status==="quoted"?prevRow:undefined)??getRequestedOrigin(meta.edgeId)??oldRanking?.restoredPoolOrigins?.get(meta.edgeId);
       const own=originRow?.status==="quoted"?rowAmountReferences.get(originRow):undefined;
       if(own&&token!==weth&&own.path.length&&formalInputPathHops(own.path,weth,entrySet)<=samplingDepthLimit&&
         own.path[0]!.tokenIn===weth&&own.path[0]!.amountIn===referenceWethInput&&own.path[own.path.length-1]!.tokenOut===token&&
         own.path.every(s=>edges.has(s.edgeId)&&!input.disabledEdgeIds?.has(s.edgeId)&&!edges.get(s.edgeId)!.leavesStandingPosition)&&
-        hasSimpleTokens(own.path)&&!referenceSharesExplicitResource(own,work[i]!.edge)){
+        hasSimpleTokens(own.path)&&!referenceSharesExplicitResource(own,meta.edge)){
         const choices=paidChoices.get(token)??new Map<string,EffectiveAmountReference>();paidChoices.set(token,choices);
         const key=planKey(own),same=choices.get(key);if(!same||own.amountIn>same.amountIn)choices.set(key,own);
         proposedRefByIndex.set(i,own);proposedAt[0]!.push(i);pinnedOwnReferences++;
         continue;
       }
       let p=proposals.get(token);
-      if(p&&referenceSharesExplicitResource(p,work[i]!.edge)){
+      if(p&&referenceSharesExplicitResource(p,meta.edge)){
         p=[...(paidChoices.get(token)?.values()??[])]
-          .filter(r=>!referenceSharesExplicitResource(r,work[i]!.edge))
+          .filter(r=>!referenceSharesExplicitResource(r,meta.edge))
           .sort((a,b)=>{
             if(a.amountIn!==b.amountIn)return b.amountIn>a.amountIn?1:-1;
             return formalInputPathHops(a.path,weth,entrySet)-formalInputPathHops(b.path,weth,entrySet);
@@ -1837,13 +2159,14 @@ export async function buildEffectiveMids(input: {
     // rather than the current frontier depth, determines shortest-path rank.
     for (const [index, row] of reusable) {
       const reference = rowAmountReferences.get(row);
-      if (!reference || referenceSharesExplicitResource(reference, work[index]!.edge) || !reference.path.every(step => {
+      const meta = metaAt(index);
+      if (!reference || referenceSharesExplicitResource(reference, meta.edge) || !reference.path.every(step => {
         const edge = edges.get(step.edgeId);
         return edge && !edge.leavesStandingPosition && !input.disabledEdgeIds?.has(step.edgeId) &&
           step.instanceKey === edgeInstanceKey(edge) &&
           step.tokenIn === edge.tokenIn.toLowerCase() && step.tokenOut === edge.tokenOut.toLowerCase();
       })) continue;
-      offer(work[index]!.edge.tokenIn.toLowerCase(), reference);
+      offer(meta.edge.tokenIn.toLowerCase(), reference);
       offerOutput(row, reference);
       // Its original input/output candidates are already seeded. Visiting this
       // row in a layer would only store the identical row and offer them again.
@@ -1858,14 +2181,14 @@ export async function buildEffectiveMids(input: {
   if (fastPoolCarryIndices !== undefined) {
     for (const index of fastPoolCarryIndices) {
       if (seededClean.has(index) || !enabled(index)) continue;
-      const token = work[index]!.edge.tokenIn.toLowerCase();
+      const token = metaAt(index).edge.tokenIn.toLowerCase();
       const indices = workByToken.get(token);
       if (indices) indices.push(index); else workByToken.set(token, [index]);
     }
   } else {
-    for (let index = 0; index < work.length; index++) {
+    for (let index = 0; index < totalDirections; index++) {
       if (seededClean.has(index) || !enabled(index)) continue;
-      const token = work[index]!.edge.tokenIn.toLowerCase();
+      const token = metaAt(index).edge.tokenIn.toLowerCase();
       const indices = workByToken.get(token);
       if (indices) indices.push(index); else workByToken.set(token, [index]);
     }
@@ -1876,7 +2199,8 @@ export async function buildEffectiveMids(input: {
   const wethNonPrepIndices: number[] = [];
   if (entrySet && samplingDepthLimit > 0) {
     for (const idx of wethAll) {
-      if (entrySet.has(work[idx]!.tokenOut) && !work[idx]!.edge.leavesStandingPosition) {
+      const meta = metaAt(idx);
+      if (entrySet.has(meta.tokenOut) && !meta.edge.leavesStandingPosition) {
         wethPrepIndices.push(idx);
       } else {
         wethNonPrepIndices.push(idx);
@@ -1884,24 +2208,47 @@ export async function buildEffectiveMids(input: {
     }
   }
   const usePrepStep = wethPrepIndices.length > 0 && (
-    !poolPlan || wethPrepIndices.some(idx => !proposals.has(work[idx]!.tokenOut) || unproposedDirtyTokens.has(work[idx]!.tokenOut))
+    !poolPlan || wethPrepIndices.some(idx => {
+      if (rowAt(idx) !== undefined) return false;
+      const out = metaAt(idx).tokenOut;
+      return wanted.has(out) && (!proposals.has(out) || unproposedDirtyTokens.has(out));
+    })
   );
   const startWave = usePrepStep ? -1 : 0;
+  let earlyProposedWaveNeg1: number[] | undefined;
+  let deferredProposedWave0: number[] | undefined;
+  if (poolPlan && usePrepStep) {
+    const prepOutputs = new Set<string>();
+    for (const idx of wethPrepIndices) {
+      if (rowAt(idx) === undefined) prepOutputs.add(metaAt(idx).tokenOut);
+    }
+    earlyProposedWaveNeg1 = [];
+    deferredProposedWave0 = [];
+    for (const idx of proposedAt[0]!) {
+      if (prepOutputs.has(metaAt(idx).tokenIn)) deferredProposedWave0.push(idx);
+      else earlyProposedWaveNeg1.push(idx);
+    }
+  }
 
   if (diagnostic) diagnostic.setupMs = Math.max(0, performance.now() - diagnostic.startedAt);
   report();
   const progressTimer = input.onProgress ? setInterval(report, 5000) : undefined;
   progressTimer?.unref();
+  let finalRankOnly: ReadonlyMap<string, RankingEntry> | undefined;
   try {
   for (let depth = startWave; depth <= samplingDepthLimit; depth++) {
     const planningStartedAt = diagnostic ? performance.now() : 0;
     let layer: number[];
     let layerHasUpgrades = false;
     if (depth < 0) {
-      layer = [...wethPrepIndices];
-      if (poolPlan) layer = layer.filter(i => !rows[i]);
+      if (poolPlan) {
+        layer = [...new Set([...wethPrepIndices, ...wethNonPrepIndices, ...(earlyProposedWaveNeg1 ?? [])])]
+          .filter(i => rowAt(i) === undefined);
+      } else {
+        layer = [...wethPrepIndices];
+      }
     } else {
-      layer = depth === 0 ? (usePrepStep ? [...wethNonPrepIndices] : [...wethAll]) : [];
+      layer = depth === 0 ? (usePrepStep ? (poolPlan ? [] : [...wethNonPrepIndices]) : [...wethAll]) : [];
       for (const [token, reference] of pending[depth]!) {
         const current = references.get(token);
         if (!current) {
@@ -1925,7 +2272,7 @@ export async function buildEffectiveMids(input: {
           const waiting = deferredSelfResource.get(token);
           if (waiting && waiting.length > 0) {
             for (const cand of cands) {
-              if (waiting.some(idx => !referenceSharesExplicitResource(cand, work[idx]!.edge))) {
+              if (waiting.some(idx => !referenceSharesExplicitResource(cand, metaAt(idx).edge))) {
                 recordDisjointCandidate(pendingDeferred[depth]!, token, cand);
               }
             }
@@ -1950,7 +2297,7 @@ export async function buildEffectiveMids(input: {
         if (waiting && waiting.length > 0) {
           const stillWaiting: number[] = [];
           for (const idx of waiting) {
-            if (mergedCross.some(crossRef => !referenceSharesExplicitResource(crossRef, work[idx]!.edge))) {
+            if (mergedCross.some(crossRef => !referenceSharesExplicitResource(crossRef, metaAt(idx).edge))) {
               layer.push(idx);
             } else {
               stillWaiting.push(idx);
@@ -1961,8 +2308,9 @@ export async function buildEffectiveMids(input: {
         }
       }
       if (poolPlan) {
-        layer = [...new Set([...layer, ...proposedAt[depth]!])].filter(
-          i => !rows[i] || (exhaustedProposalOnly.has(i) && references.has(work[i]!.tokenIn)),
+        const depthProposed = depth === 0 && usePrepStep ? deferredProposedWave0! : proposedAt[depth]!;
+        layer = [...new Set([...layer, ...depthProposed])].filter(
+          i => rowAt(i) === undefined || (exhaustedProposalOnly.has(i) && references.has(metaAt(i).tokenIn)),
         );
       }
     }
@@ -1973,7 +2321,7 @@ export async function buildEffectiveMids(input: {
     const fresh: number[] = [];
     for (const index of layer) {
       exhaustedProposalOnly.delete(index);
-      const item = work[index]!;
+      const item = metaAt(index);
       const token = item.tokenIn;
       let reference: EffectiveAmountReference | undefined = references.get(token) ?? proposedRefByIndex.get(index) ?? proposals.get(token);
       if (!reference || referenceSharesExplicitResource(reference, item.edge)) {
@@ -1998,7 +2346,7 @@ export async function buildEffectiveMids(input: {
         if (validCrossHop) {
           reference = validCrossHop;
         } else {
-          if (rows[index] !== undefined) continue;
+          if (rowAt(index) !== undefined) continue;
           if (!poolPlan && depth < samplingDepthLimit) {
             const waiting = deferredSelfResource.get(token);
             if (waiting) waiting.push(index); else deferredSelfResource.set(token, [index]);
@@ -2009,8 +2357,9 @@ export async function buildEffectiveMids(input: {
           continue;
         }
       }
-      if (rows[index] !== undefined) {
-        if (item.reference && reference.amountIn <= item.reference.amountIn) continue;
+      const existingRef = getRef(index);
+      if (rowAt(index) !== undefined) {
+        if (existingRef && reference.amountIn <= existingRef.amountIn) continue;
         upgradedDirections++;
       } else {
         frontierDirections++;
@@ -2025,16 +2374,16 @@ export async function buildEffectiveMids(input: {
         const out = item.edge.tokenOut.toLowerCase();
         if (references.has(out) || formalInputPathHops(reference.path, weth, entrySet) >= samplingDepthLimit ||
             reference.path.some(step => step.tokenIn === out || step.tokenOut === out)) {
-          rankOnly.set(item.edgeId, bridge);
+          setRankOnly(item.edgeId, bridge);
           unavailable(index, "missing-valuation");
           continue; // No current amount, lineage or receipt on a ranking-only row.
         }
       }
-      item.reference = reference;
-      item.amountIn = item.reference.amountIn;
+      setRef(index, reference);
+      setAmountIn(index, reference.amountIn);
       const prior = reusable.get(index);
       if (prior && prior.amountIn !== null && !referenceSharesExplicitResource(rowAmountReferences.get(prior), item.edge) &&
-          (!input.cascadeAmountChanges || prior.amountIn === item.amountIn)) storeRow(index, prior, true);
+          (!input.cascadeAmountChanges || prior.amountIn === reference.amountIn)) storeRow(index, prior, true);
       else if (closed()) unavailable(index, "cancelled");
       else fresh.push(index);
     }
@@ -2050,7 +2399,7 @@ export async function buildEffectiveMids(input: {
       report();
       const prepareStartedAt = wave ? performance.now() : 0;
       const prepareReportMs = diagnostic?.progressCallbackMs ?? 0;
-      try { await input.prepareQuote(new Set(fresh.map(index => work[index]!.edgeId))); }
+      try { await input.prepareQuote(new Set(fresh.map(index => metaAt(index).edgeId))); }
       finally { if (wave) wave.sessionPrepareMs = Math.max(0, performance.now() - prepareStartedAt -
         (diagnostic!.progressCallbackMs - prepareReportMs)); }
     }
@@ -2066,11 +2415,13 @@ export async function buildEffectiveMids(input: {
         const index = fresh[next++];
         if (index === undefined) return;
         if (closed()) { unavailable(index, "cancelled"); continue; }
-        const item=work[index]!,focused=!!poolPlan&&poolDirty.has(index);
+        const item=metaAt(index),focused=!!poolPlan&&poolDirty.has(index);
         if(focused)poolDispatches++;
         let alternatives:EffectiveAmountReference[]|undefined,blocked:Set<string>|undefined;
         for(;;){
-          const request:EffectiveMidQuoteRequest={edge:item.edge,amountIn:item.amountIn!,reference:item.reference!,control,source,maxInputPathHops,
+          const curAmountIn = getAmountIn(index)!;
+          const curRef = getRef(index)!;
+          const request:EffectiveMidQuoteRequest={edge:item.edge,amountIn:curAmountIn,reference:curRef,control,source,maxInputPathHops,
             ...(input.perBlockRefreshStateKeys?.has(stateKeyFor(item.edgeId,item.edge))?{lane:"each-block" as const}:{})};
           const observation={revertedResults:0};quoteCallsStarted++;
           try {
@@ -2095,9 +2446,9 @@ export async function buildEffectiveMids(input: {
               if(!candidate.path.some((_,i)=>blocked!.has(planKey(candidate,i+1)))){alt=candidate;break;}
             }
             if(!alt){ // The target never ran; do not persist a paid-looking budget or trigger a target failure exclusion.
-              item.reference=undefined;item.amountIn=null;exhaustedProposalOnly.add(index);unavailable(index,closed()?"cancelled":"missing-valuation");break;
+              setRef(index,undefined);setAmountIn(index,null);exhaustedProposalOnly.add(index);unavailable(index,closed()?"cancelled":"missing-valuation");break;
             }
-            item.reference=alt;item.amountIn=alt.amountIn;
+            setRef(index,alt);setAmountIn(index,alt.amountIn);
           } finally {
             quoteCallsSettled++;
             if(Date.now()-lastProgressAt>=5000)report();
@@ -2111,8 +2462,8 @@ export async function buildEffectiveMids(input: {
       (diagnostic!.progressCallbackMs - quoteReportMs)); }
     const propagationStartedAt = wave ? performance.now() : 0;
     for (const index of activeLayer) {
-      const row = rows[index]!;
-      const reference = input.cascadeAmountChanges ? work[index]!.reference : rowAmountReferences.get(row);
+      const row = rowAt(index)!;
+      const reference = input.cascadeAmountChanges ? getRef(index) : rowAmountReferences.get(row);
       if (reference) offerOutput(row, reference);
     }
     if (wave) wave.propagationMs = Math.max(0, performance.now() - propagationStartedAt);
@@ -2120,11 +2471,11 @@ export async function buildEffectiveMids(input: {
   const assemblyStartedAt = diagnostic ? performance.now() : 0;
   if (fastPoolCarryIndices !== undefined) {
     for (const index of fastPoolCarryIndices) {
-      if (rows[index] === undefined) unavailable(index, closed() ? "cancelled" : "missing-valuation");
+      if (rowAt(index) === undefined) unavailable(index, closed() ? "cancelled" : "missing-valuation");
     }
   } else {
-    for (let index = 0; index < work.length; index++) {
-      if (rows[index] === undefined) unavailable(index, closed() ? "cancelled" : "missing-valuation");
+    for (let index = 0; index < totalDirections; index++) {
+      if (rowAt(index) === undefined) unavailable(index, closed() ? "cancelled" : "missing-valuation");
     }
   }
   const previousRows = canReuse ? previous.rows : new Map<string, EffectiveMidRow>();
@@ -2132,13 +2483,13 @@ export async function buildEffectiveMids(input: {
   const updates: (readonly [string, EffectiveMidRow])[] = [];
   if (fastPoolCarryIndices !== undefined) {
     for (const index of fastPoolCarryIndices) {
-      const row = rows[index]!;
+      const row = rowAt(index)!;
       immutableRows &&= Object.isFrozen(row);
       if (previousRows.get(row.edgeId) !== row) updates.push(Object.freeze([row.edgeId, row] as const));
     }
   } else {
-    for (let index = 0; index < rows.length; index++) {
-      const row = rows[index]!;
+    for (let index = 0; index < totalDirections; index++) {
+      const row = rowAt(index)!;
       immutableRows &&= Object.isFrozen(row);
       if (previousRows.get(row.edgeId) !== row) updates.push(Object.freeze([row.edgeId, row] as const));
     }
@@ -2147,8 +2498,8 @@ export async function buildEffectiveMids(input: {
     ? []
     : [...previousRows.keys()].filter(key => !presentKeysSet.has(key));
   const noCancelledRows = fastPoolCarryIndices !== undefined
-    ? fastPoolCarryIndices.every(i => rows[i]!.status !== "cancelled")
-    : rows.every(row => row.status !== "cancelled");
+    ? fastPoolCarryIndices.every(i => rowAt(i)!.status !== "cancelled")
+    : fullRows!.every(row => row!.status !== "cancelled");
   const snapshot: EffectiveMidSnapshot = Object.freeze({ source, maxInputPathHops,
     ...(entryList?.length ? { entryTokens: Object.freeze(entryList) } : {}),
     reference: input.fixedWethInput !== undefined ? "fixed" : gasCostWei === null ? "default" : "gas",
@@ -2158,9 +2509,9 @@ export async function buildEffectiveMids(input: {
   const verifiedExecutions = new Set<string>();
   const previousAuthority = previous !== undefined ? amountReferenceState.get(previous) : undefined;
   const verifyRowAtIndex = (index: number) => {
-    const row = rows[index]!;
+    const row = rowAt(index)!;
     if (row.status !== "quoted") return;
-    const reference = rowAmountReferences.get(row), edge = work[index]!.edge;
+    const reference = rowAmountReferences.get(row), edge = metaAt(index).edge;
     let verified = false;
     if (reusedIndices.has(index) && previous !== undefined && previousAuthority !== undefined &&
         immutableRows && previous.rows.get(row.edgeId) === row &&
@@ -2180,39 +2531,55 @@ export async function buildEffectiveMids(input: {
   if (fastPoolCarryIndices !== undefined) {
     for (const index of fastPoolCarryIndices) verifyRowAtIndex(index);
   } else {
-    for (let index = 0; index < rows.length; index++) verifyRowAtIndex(index);
+    for (let index = 0; index < totalDirections; index++) verifyRowAtIndex(index);
   }
   amountReferenceState.set(snapshot, { source, weth, ...(entrySet ? { entrySet } : {}), references, verifiedExecutions });
   const dirtyUnfunded = canReuse && immutableRows && poolPlan
-    ? [...poolDirty].filter(i => rows[i]?.status === "missing-valuation").map(i => work[i]!.edgeId)
+    ? [...poolDirty].filter(i => rowAt(i)?.status === "missing-valuation").map(i => metaAt(i).edgeId)
     : [];
-  if (dirtyUnfunded.length && requestedOrigins) {
-    ensureMutableOrigins();
-    for (const key of dirtyUnfunded) {
-      if (originsIdx) {
-        const prev = requestedOrigins.get(key);
-        if (prev) unindexOriginRow(originsIdx, key, prev);
+  if (dirtyUnfunded.length && baseRequestedOrigins !== undefined) {
+    for (const key of dirtyUnfunded) deleteRequestedOrigin(key);
+  }
+  finalRankOnly = OverlayReadonlyMap.apply(rankBase, rankSets, rankDeletes);
+  let publishedOrigins: ReadonlyMap<string, EffectiveMidRow> | undefined;
+  if (baseRequestedOrigins !== undefined) {
+    if (midOrigins !== undefined && dirtyUnfunded.length === 0) {
+      publishedOrigins = midOrigins;
+    } else {
+      publishedOrigins = OverlayReadonlyMap.apply(baseRequestedOrigins, originSets, originDeletes);
+      const baseIdx = originsTokenIndexes.get(baseRequestedOrigins);
+      if (baseIdx) {
+        originsTokenIndexes.set(
+          publishedOrigins,
+          baseIdx.applyDelta(originSets, originDeletedRows, publishedOrigins),
+        );
       }
-      requestedOrigins.delete(key);
     }
   }
   if (snapshot.complete && graphEdgeIndexes.has(graphEdges)) {
     let steadyFields: Partial<RankingState> | undefined;
-    if (poolPlan && !hasExtraStateKeyEdges) {
+    if (poolPlan && specCacheable) {
       const active: number[] = [];
-      if (fastPoolCarryIndices !== undefined) {
+      let nextSteady: SteadyRowVector;
+      if (fastPoolCarryIndices !== undefined && steadyBase !== undefined) {
+        const resolvedSparse = new Map<number, EffectiveMidRow>();
         for (const index of fastPoolCarryIndices) {
-          const st = rows[index]!.status;
+          const row = rowAt(index)!;
+          resolvedSparse.set(index, row);
+          const st = row.status;
           if (st !== "missing-valuation" && st !== "disabled-for-run" && st !== "unsupported") active.push(index);
         }
+        nextSteady = steadyBase.withOverrides(resolvedSparse);
       } else {
-        for (let index = 0; index < rows.length; index++) {
-          const st = rows[index]!.status;
+        const finalized = fullRows as EffectiveMidRow[];
+        for (let index = 0; index < totalDirections; index++) {
+          const st = finalized[index]!.status;
           if (st !== "missing-valuation" && st !== "disabled-for-run" && st !== "unsupported") active.push(index);
         }
+        nextSteady = SteadyRowVector.fromArray(finalized);
       }
       steadyFields = {
-        steadyRows: rows.slice(),
+        steadyRows: nextSteady,
         steadyByStatus: { ...byStatus },
         steadyFailedWithRevert: failedWithRevertEvidence,
         activeIndices: active,
@@ -2223,14 +2590,14 @@ export async function buildEffectiveMids(input: {
     }
     rankingState.set(snapshot, {
       edges: graphEdges,
-      byId: rankOnly,
+      byId: finalRankOnly,
       ...(fastPoolCarryIndices !== undefined && oldRanking !== undefined
         ? {
             previousById: new WeakRef(oldRanking.byId),
-            inspectedEdgeIds: Object.freeze(fastPoolCarryIndices.map(i => work[i]!.edgeId)),
+            inspectedEdgeIds: Object.freeze(fastPoolCarryIndices.map(i => metaAt(i).edgeId)),
           }
         : {}),
-      ...(requestedOrigins ? { requestedOrigins } : {}),
+      ...(publishedOrigins ? { requestedOrigins: publishedOrigins } : {}),
       ...steadyFields,
     });
   }
@@ -2250,6 +2617,7 @@ export async function buildEffectiveMids(input: {
     report();
     if (diagnostic) {
       try {
+        const diagRankOnly = finalRankOnly ?? OverlayReadonlyMap.apply(rankBase, rankSets, rankDeletes);
         const wallMs = Math.max(0, performance.now() - diagnostic.startedAt);
         const measuredMs = diagnostic.setupMs + diagnostic.progressCallbackMs + diagnostic.assemblyMs +
           diagnostic.waves.reduce((sum, wave) => sum + wave.planningMs + wave.sessionPrepareMs +
@@ -2263,15 +2631,17 @@ export async function buildEffectiveMids(input: {
         const recordPriorQuoted = (key: string, prior: EffectiveMidRow, i: number | undefined) => {
           carry.priorQuoted++;
           if (i === undefined) { carry.graphOrIdentityChanged++; return; }
-          const item = work[i]!, edge = item.edge;
-          if (rows[i]?.status === "disabled-for-run") carry.disabled++;
-          else if (rows[i]?.status === "cancelled") carry.cancelled++;
-          else if (!rows[i]) carry.interrupted++;
+          const item = metaAt(i), edge = item.edge;
+          const curRow = rowAt(i);
+          if (curRow?.status === "disabled-for-run") carry.disabled++;
+          else if (curRow?.status === "cancelled") carry.cancelled++;
+          else if (!curRow) carry.interrupted++;
           else if (edge.leavesStandingPosition && !pricing.pricingStateKeyByEdgeKey?.has(key)) carry.unsupported++;
           else if (!canReuse) carry.noCompatibleBase++;
           else if (reusedIndices.has(i)) carry.carried++;
           else if (reusable.has(i)) {
-            if (input.cascadeAmountChanges && item.amountIn !== null && prior.amountIn !== item.amountIn) carry.cascadeAmountChanged++;
+            const curAmt = getAmountIn(i);
+            if (input.cascadeAmountChanges && curAmt !== null && prior.amountIn !== curAmt) carry.cascadeAmountChanged++;
             else carry.eligibleNotUsed++;
           } else if (prior.edgeId !== key || prior.instanceKey !== edgeInstanceKey(edge) ||
               prior.tokenIn !== edge.tokenIn.toLowerCase() || prior.tokenOut !== edge.tokenOut.toLowerCase()) carry.graphOrIdentityChanged++;
@@ -2284,14 +2654,12 @@ export async function buildEffectiveMids(input: {
         if (previous) {
           if (fastPoolCarryIndices !== undefined && oldRanking !== undefined) {
             for (const i of fastPoolCarryIndices) {
-              const key = work[i]!.edgeId;
+              const key = metaAt(i).edgeId;
               const prior = previous.rows.get(key);
               if (prior?.status === "quoted") recordPriorQuoted(key, prior, i);
             }
           } else {
-            const positions = hasExtraStateKeyEdges
-              ? new Map(work.map(({ edgeId }, i) => [edgeId, i] as const))
-              : cachedSpec.indexByEdgeId;
+            const positions = cachedSpec.indexByEdgeId;
             for (const [key, prior] of previous.rows) {
               if (prior.status !== "quoted") continue;
               recordPriorQuoted(key, prior, positions.get(key));
@@ -2302,14 +2670,14 @@ export async function buildEffectiveMids(input: {
         if (fastPoolCarryIndices !== undefined && oldRanking !== undefined) {
           rankCauses.retainedHistorical = oldRanking.byId.size - fastDeletedFromRankOnly;
           for (const index of fastPoolCarryIndices) {
-            const id = work[index]!.edgeId;
-            const r = rankOnly.get(id);
+            const id = metaAt(index).edgeId;
+            const r = diagRankOnly.get(id);
             if (!r) continue;
             if (oldRanking.byId.get(id) === r) rankCauses.retainedHistorical++;
             else rankCauses[r.cause]++;
           }
         } else {
-          for(const [id,r] of rankOnly){
+          for(const [id,r] of diagRankOnly){
             if(oldRanking?.byId.get(id)===r)rankCauses.retainedHistorical++;
             else rankCauses[r.cause]++;
           }
@@ -2318,12 +2686,12 @@ export async function buildEffectiveMids(input: {
           sourceBlock: source.number, sourceBlockHash: source.hash, generation: source.generation,
           status: phase, timingModel: "nonoverlapping-wall-includes-io-cpu-gc",
           ...(poolPlan?{poolRefresh:{eligible:poolDirty.size,dispatched:poolDispatches,
-            unfunded:[...poolDirty].filter(i=>rows[i]?.status==="missing-valuation").length}}:{}),
+            unfunded:[...poolDirty].filter(i=>rowAt(i)?.status==="missing-valuation").length}}:{}),
           wallMs, setupMs: diagnostic.setupMs, progressCallbackMs: diagnostic.progressCallbackMs,
           assemblyMs: diagnostic.assemblyMs, unattributedMs: Math.max(0, wallMs - measuredMs),
           referenceUpgrades: { tokens: upgradedTokens, directions: upgradedDirections, pinnedOwn: pinnedOwnReferences },
           waves: diagnostic.waves, carry,
-          historicalRanking:{only:rankOnly.size,...rankCauses,protectedBridges:fastPoolCarryIndices!==undefined?0:rankingCandidates.size-rankOnly.size},
+          historicalRanking:{only:diagRankOnly.size,...rankCauses,protectedBridges:fastPoolCarryIndices!==undefined?0:rankingCandidates.size-diagRankOnly.size},
         })}`);
       } catch { /* Diagnostic output must not alter an effective-price result. */ }
     }

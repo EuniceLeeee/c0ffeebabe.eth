@@ -38,6 +38,7 @@ import {
   ACCEPTANCE_STARTUP_REVERT_FILTER_DEFAULT,
   AdaptiveReplayLimiter,
   computeCrossFamilyBucketExclusion,
+  computeGate1BucketExclusions,
   createAcceptanceFactStore,
   loadFamilyDefinitionFromDisk,
   rankWitnessCandidatesByTxIndex,
@@ -1367,19 +1368,33 @@ test("buildEffectiveMids incremental mode wakes deferredSelfResource targets usi
   ]);
 });
 
-test("Defense 1-3: central split-leg physical veto catches broken discover.mjs, Euler V2 0x4b3fd148 handles Borrow-before-Transfer & EVC batching, and static lint forbids subtree Transfer<Event index traps", async () => {
+test("Live-Test single-source physics & pricing admission: forward 1-in-1-out soundness gate, split-leg physical veto, Euler V2 0x4b3fd148, and shared Live policy constants", async () => {
   const {
     ERC20_TRANSFER_TOPIC,
     ZERO_ADDRESS,
     classifyPhysicalNonConversionFrame,
     createPhysicalTxContext,
-  } = await import("../physical-non-conversion-core.mjs");
+    filterPhysicallyValidDiscoveredEdges,
+    verifyDiscoveredEdgePhysical1In1Out,
+  } = await import("../live-conversion-physics.mjs");
+  const {
+    LIVE_SQL_MAX_INPUT_PATH_HOPS,
+    LIVE_STARTUP_REVERT_FILTER_DEFAULT,
+    resolveLiveSqlInputPathHops,
+    resolveLiveStartupRevertFilter,
+  } = await import("../live-sql-pricing-admission.js");
   // @ts-expect-error untyped mjs script module
   const { discoverFamilyEventEdges } = await import("../../../../scripts/selector-family-event-discovery.mjs");
   const { discover: eulerDiscover } = await import(
     "../venues/selector-native/selector-4b3fd148-family/discover.mjs"
   );
   const { computeSelectorIncrementalFingerprints } = await import("../sql-incremental-merge.js");
+
+  // Shared Live policy constants and functions are directly aliased by Acceptance
+  assert.equal(ACCEPTANCE_MAX_INPUT_PATH_HOPS, LIVE_SQL_MAX_INPUT_PATH_HOPS);
+  assert.equal(ACCEPTANCE_STARTUP_REVERT_FILTER_DEFAULT, LIVE_STARTUP_REVERT_FILTER_DEFAULT);
+  assert.equal(resolveAcceptanceStartupRevertFilter, resolveLiveStartupRevertFilter);
+  assert.equal(resolveLiveSqlInputPathHops({}), 6);
 
   const thisDir = dirname(fileURLToPath(import.meta.url));
   const venuesRootReal = resolve(thisDir, "../venues/selector-native");
@@ -1407,10 +1422,12 @@ test("Defense 1-3: central split-leg physical veto catches broken discover.mjs, 
   const COL_VAULT = "0x313603fa690301b0caeef8069c065862f9162162";
   const DEBT_VAULT = "0x797dd80692c3b2dadabce8e30c07fde5307d48a9";
   const D_TOKEN = "0x071d61491b9f03a1905915e4b3935821dac4667b";
-  const USDT = "0xdac17f958d2ee523a2206206994597c13d831ec7";
+  const USDT = "0xdac17f958d2ee523a22062062994597c13d831ec".slice(0, 42);
+  const USDT_ADDR = "0xdac17f958d2ee523a2206206994597c13d831ec7";
   const USDC = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
   const ROUTER = "0x0bf9244f5f50d79497f58564ee3ab77ef38e28a8";
   const ACCOUNT = "0x0e0c281ff05d34729cd764dcfc4fa999b720407c";
+  void USDT;
   const DEPOSIT_TOPIC = "0xdcbc1c05240f31ff3ad067ef1ee35ce4997762752e3a095284754544f4c709d7";
   const BORROW_TOPIC = "0xcbc04eca7e9da35cb1393a6135a199ca52e450d5e9251cbd99f7847d33a36750";
   const padAddr = (a: string) => "0x" + "0".repeat(24) + a.slice(2).toLowerCase();
@@ -1436,7 +1453,7 @@ test("Defense 1-3: central split-leg physical veto catches broken discover.mjs, 
     { path: "0,1", ok: true, kind: "call", sender: ROUTER, target: COL_VAULT, value: "0", input: depInput },
     { path: "0,1,0", ok: true, kind: "call", sender: COL_VAULT, target: EVC, value: "0", input: "0x1f8b5215" },
     { path: "0,1,0,0", ok: true, kind: "call", sender: EVC, target: COL_VAULT, value: "0", input: depInput },
-    { path: "0,1,0,0,0", ok: true, kind: "call", sender: COL_VAULT, target: USDT, value: "0", input: "0x23b872dd" },
+    { path: "0,1,0,0,0", ok: true, kind: "call", sender: COL_VAULT, target: USDT_ADDR, value: "0", input: "0x23b872dd" },
     { path: "0,1,0,1", ok: true, kind: "call", sender: EVC, target: COL_VAULT, value: "0", input: "0x4b3d1223" },
     // Deferred EVC checkAccountStatus on DEBT_VAULT reading COL_VAULT
     { path: "0,2", ok: true, kind: "staticcall", sender: EVC, target: DEBT_VAULT, value: "0", input: "0xb168c58f" },
@@ -1448,7 +1465,7 @@ test("Defense 1-3: central split-leg physical veto catches broken discover.mjs, 
     { idx: 11, emitter: D_TOKEN, topics: [ERC20_TRANSFER_TOPIC, padAddr(ZERO_ADDRESS), padAddr(ACCOUNT)], data: padUint(debtAmt) },
     { idx: 12, emitter: USDC, topics: [ERC20_TRANSFER_TOPIC, padAddr(DEBT_VAULT), padAddr(ACCOUNT)], data: padUint(debtAmt) },
     // Collateral deposit happens AFTER borrow (idx=20..22), with Deposit emitted at idx=22 right before checkVaultStatus!
-    { idx: 20, emitter: USDT, topics: [ERC20_TRANSFER_TOPIC, padAddr(ROUTER), padAddr(COL_VAULT)], data: padUint(colAmt) },
+    { idx: 20, emitter: USDT_ADDR, topics: [ERC20_TRANSFER_TOPIC, padAddr(ROUTER), padAddr(COL_VAULT)], data: padUint(colAmt) },
     { idx: 21, emitter: COL_VAULT, topics: [ERC20_TRANSFER_TOPIC, padAddr(ZERO_ADDRESS), padAddr(ACCOUNT)], data: padUint(sharesAmt) },
     {
       idx: 22,
@@ -1458,15 +1475,15 @@ test("Defense 1-3: central split-leg physical veto catches broken discover.mjs, 
     },
   ];
 
-  // 1. Defense 1: Even if discover.mjs failed to cover frame "0,0", central physical classifier MUST veto exclusion (`null`, NOT `one-sided-outflow-only`)!
+  // 1. Reverse completeness gate: even if discover.mjs failed to cover frame "0,0", central Live physics MUST veto exclusion (`null`, NOT `one-sided-outflow-only`)!
   const physCtx = createPhysicalTxContext(framesBorrowFirst, logsBorrowFirst);
   assert.equal(
     classifyPhysicalNonConversionFrame({ path: "0,0" }, physCtx),
     null,
-    "Defense 1 must veto one-sided-outflow-only when debtVault.borrow pairs with coupled colVault.deposit",
+    "Live physics must veto one-sided-outflow-only when debtVault.borrow pairs with coupled colVault.deposit",
   );
 
-  // 2. Defense 2: Fixed Euler V2 discover.mjs discovers exact 1-in-1-out edge on "0,0"!
+  // 2. Fixed Euler V2 discover.mjs discovers exact 1-in-1-out edge on "0,0", and Live forward soundness gate accepts it!
   const discovered = discoverFamilyEventEdges(
     framesBorrowFirst,
     logsBorrowFirst,
@@ -1477,19 +1494,35 @@ test("Defense 1-3: central split-leg physical veto catches broken discover.mjs, 
   assert.equal(discovered[0].callPath, "0,0");
   assert.equal(discovered[0].poolAddress, DEBT_VAULT);
   assert.equal(discovered[0].poolId, "0x000000000000000000000000" + COL_VAULT.slice(2));
-  assert.equal(discovered[0].tokenIn, USDT);
+  assert.equal(discovered[0].tokenIn, USDT_ADDR);
   assert.equal(discovered[0].tokenOut, USDC);
   assert.equal(discovered[0].amountVenueInRaw, String(colAmt));
   assert.equal(discovered[0].amountReceivedOutRaw, String(debtAmt));
+  assert.equal(verifyDiscoveredEdgePhysical1In1Out(discovered[0], physCtx), null);
 
-  // 3. Precision check: standalone borrow + staking into UNCOUPLED external ERC4626 vault (`sUSDe`) must STILL be excluded as `one-sided-outflow-only`!
+  // 3. Forward soundness gate in Live (`verifyDiscoveredEdgePhysical1In1Out` / `filterPhysicallyValidDiscoveredEdges`):
+  // rejects fabricated edges emitted by a buggy/cheating discover.mjs on same-asset, unmoved-token, or standalone 1-sided borrow calls!
+  assert.equal(
+    verifyDiscoveredEdgePhysical1In1Out({ ...discovered[0], tokenOut: USDT_ADDR }, physCtx),
+    "degenerate-same-asset",
+  );
+  assert.equal(
+    verifyDiscoveredEdgePhysical1In1Out(
+      { ...discovered[0], tokenIn: "0x000000000000000000000000000000000000dead" },
+      physCtx,
+    ),
+    "unobserved-token-in-flow",
+  );
+
+  // 4. Precision check: standalone borrow + staking into UNCOUPLED external ERC4626 vault (`sUSDe`) must STILL be excluded as `one-sided-outflow-only`,
+  // AND any fake edge emitted on that standalone borrow must be rejected by `filterPhysicallyValidDiscoveredEdges`!
   const UNCOUPLED_VAULT = "0x9d39a5de30e57443bff2a8307a4256c8797a3497";
   const framesStandaloneRefinance = framesBorrowFirst.slice(0, 5).concat([
     { path: "1", ok: true, kind: "call", sender: ROUTER, target: UNCOUPLED_VAULT, value: "0", input: depInput },
-    { path: "1,0", ok: true, kind: "call", sender: UNCOUPLED_VAULT, target: USDT, value: "0", input: "0x23b872dd" },
+    { path: "1,0", ok: true, kind: "call", sender: UNCOUPLED_VAULT, target: USDT_ADDR, value: "0", input: "0x23b872dd" },
   ]);
   const logsStandaloneRefinance = logsBorrowFirst.slice(0, 3).concat([
-    { idx: 20, emitter: USDT, topics: [ERC20_TRANSFER_TOPIC, padAddr(ROUTER), padAddr(UNCOUPLED_VAULT)], data: padUint(colAmt) },
+    { idx: 20, emitter: USDT_ADDR, topics: [ERC20_TRANSFER_TOPIC, padAddr(ROUTER), padAddr(UNCOUPLED_VAULT)], data: padUint(colAmt) },
     { idx: 21, emitter: UNCOUPLED_VAULT, topics: [ERC20_TRANSFER_TOPIC, padAddr(ZERO_ADDRESS), padAddr(ACCOUNT)], data: padUint(sharesAmt) },
     {
       idx: 22,
@@ -1504,8 +1537,18 @@ test("Defense 1-3: central split-leg physical veto catches broken discover.mjs, 
     "one-sided-outflow-only",
     "Standalone borrow + uncoupled external vault staking must stay one-sided-outflow-only",
   );
+  const filteredBogus = filterPhysicallyValidDiscoveredEdges(
+    [discovered[0]],
+    framesStandaloneRefinance,
+    logsStandaloneRefinance,
+  );
+  assert.equal(
+    filteredBogus.length,
+    0,
+    "Forward soundness gate must strip fabricated edges on standalone 1-sided borrow txs where colVault had no inflow",
+  );
 
-  // 4. Defense 3: Incremental fingerprint tracks physical-non-conversion-core.mjs & selector-family-event-discovery.mjs
+  // 5. Incremental fingerprint tracks live-conversion-physics.mjs, selector-family-event-discovery.mjs, & selector-family-discovery-compose.mjs
   const tmpRepo = mkdtempSync(join(tmpdir(), "inc-fp-sync-"));
   try {
     const famSub = join(tmpRepo, "listener/src/searcher/venues/selector-native/selector-4b3fd148-family");
@@ -1513,19 +1556,398 @@ test("Defense 1-3: central split-leg physical veto catches broken discover.mjs, 
     mkdirSync(join(tmpRepo, "scripts"), { recursive: true });
     writeFileSync(join(famSub, "edge-discovery.json"), JSON.stringify(eulerRule));
     writeFileSync(join(famSub, "discover.mjs"), "export function discover() {}");
-    writeFileSync(join(tmpRepo, "listener/src/searcher/physical-non-conversion-core.mjs"), "// v1");
+    writeFileSync(join(tmpRepo, "listener/src/searcher/live-conversion-physics.mjs"), "// v1");
     writeFileSync(join(tmpRepo, "scripts/selector-family-event-discovery.mjs"), "// r1");
+    writeFileSync(join(tmpRepo, "scripts/selector-family-discovery-compose.mjs"), "// c1");
     const eulerDef = loadFamilyDefinitionFromDisk(
       discoverAdaptedSelectorFamilies(venuesRootReal, {}).find((f) => f.selector === "0x4b3fd148")!,
     );
     const fp1 = computeSelectorIncrementalFingerprints([eulerDef], tmpRepo).get("0x4b3fd148")!;
-    writeFileSync(join(tmpRepo, "listener/src/searcher/physical-non-conversion-core.mjs"), "// v2");
+    writeFileSync(join(tmpRepo, "listener/src/searcher/live-conversion-physics.mjs"), "// v2");
     const fp2 = computeSelectorIncrementalFingerprints([eulerDef], tmpRepo).get("0x4b3fd148")!;
     writeFileSync(join(tmpRepo, "scripts/selector-family-event-discovery.mjs"), "// r2");
     const fp3 = computeSelectorIncrementalFingerprints([eulerDef], tmpRepo).get("0x4b3fd148")!;
+    writeFileSync(join(tmpRepo, "scripts/selector-family-discovery-compose.mjs"), "// c2");
+    const fp4 = computeSelectorIncrementalFingerprints([eulerDef], tmpRepo).get("0x4b3fd148")!;
     assert.notEqual(fp1.discoverySha256, fp2.discoverySha256);
     assert.notEqual(fp2.discoverySha256, fp3.discoverySha256);
+    assert.notEqual(fp3.discoverySha256, fp4.discoverySha256);
   } finally {
     rmSync(tmpRepo, { recursive: true, force: true });
+  }
+});
+
+test("Directed frame physics & Gate 1 credit unwind bucket accounting enforce real-reserve credit pairs, 0xeeee native ETH, protocol share mints, and unidirectional unwind exclusion", async () => {
+  const {
+    ERC20_TRANSFER_TOPIC,
+    NATIVE_ETH_SENTINEL,
+    ZERO_ADDRESS,
+    classifyPhysicalNonConversionFrameWithFlow,
+    createLightweightTxFlowIndex,
+    createPhysicalTxContext,
+    normalizePhysicalAsset,
+    verifyDiscoveredEdgePhysical1In1Out,
+  } = await import("../live-conversion-physics.mjs");
+
+  const padAddr = (a: string) => "0x000000000000000000000000" + a.slice(2).toLowerCase();
+  const padUint = (v: bigint) => "0x" + v.toString(16).padStart(64, "0");
+
+  const USER = "0x1111111111111111111111111111111111111111";
+  const PASSIVE_RECIPIENT = "0x2222222222222222222222222222222222222222";
+  const FLUID_VAULT = "0x348ad11db2c90e7fdf8e57420c569f76dbe38a59";
+  const FLUID_LIQ = "0x52aa899454998be5b000ad077a46bbe360f4e497";
+  const WSTETH = "0x7f39c581f595b53c5cb19bd0b3f8da6c935e2ca0";
+  const DEBT_TOKEN = "0x9999999999999999999999999999999999999999";
+  const ERC4626_VAULT = "0x9d39a5de30e57443bff2a8307a4256c8797a3497";
+
+  assert.equal(normalizePhysicalAsset(NATIVE_ETH_SENTINEL), ZERO_ADDRESS);
+
+  // 1. Fluid Vault T1 forward deposit+borrow (`wstETH -> 0xeeee...` with passive ETH recipient contract leaf frame + 0x0 debt mint):
+  // - `wstETH -> 0xeeee...` passes `verifyDiscoveredEdgePhysical1In1Out`
+  // - `wstETH -> DEBT_TOKEN` (0x0 mint) is rejected on `credit` (`0x032d2276`) as `mismatched-conversion-flow`
+  // - reversed `0xeeee... -> wstETH` is rejected as `mismatched-conversion-flow`
+  const fwdFrames = [
+    { path: "", ok: true, kind: "call", sender: USER, target: FLUID_VAULT, value: "0", input: "0x032d2276" },
+    { path: "0", ok: true, kind: "call", sender: FLUID_VAULT, target: FLUID_LIQ, value: "0", input: "0x6945b123" },
+    { path: "0,0", ok: true, kind: "call", sender: FLUID_LIQ, target: WSTETH, value: "0", input: "0x23b872dd" },
+    { path: "0,1", ok: true, kind: "call", sender: FLUID_LIQ, target: PASSIVE_RECIPIENT, value: "500000000000000000", input: "0x" },
+    { path: "0,2", ok: true, kind: "call", sender: FLUID_LIQ, target: DEBT_TOKEN, value: "0", input: "0x40c10f19" },
+  ];
+  const fwdLogs = [
+    { idx: 0, emitter: WSTETH, topics: [ERC20_TRANSFER_TOPIC, padAddr(USER), padAddr(FLUID_LIQ)], data: padUint(10n ** 18n) },
+    { idx: 1, emitter: DEBT_TOKEN, topics: [ERC20_TRANSFER_TOPIC, padAddr(ZERO_ADDRESS), padAddr(USER)], data: padUint(5n * 10n ** 17n) },
+  ];
+  const fwdIdx = createLightweightTxFlowIndex(fwdFrames, fwdLogs);
+  assert.equal(
+    verifyDiscoveredEdgePhysical1In1Out(
+      { selector: "0x032d2276", callPath: "", poolAddress: FLUID_VAULT, tokenIn: WSTETH, tokenOut: NATIVE_ETH_SENTINEL },
+      fwdIdx,
+    ),
+    null,
+  );
+  assert.equal(
+    verifyDiscoveredEdgePhysical1In1Out(
+      { selector: "0x032d2276", callPath: "", poolAddress: FLUID_VAULT, tokenIn: WSTETH, tokenOut: DEBT_TOKEN },
+      fwdIdx,
+    ),
+    "mismatched-conversion-flow",
+  );
+  assert.equal(
+    verifyDiscoveredEdgePhysical1In1Out(
+      { selector: "0x032d2276", callPath: "", poolAddress: FLUID_VAULT, tokenIn: NATIVE_ETH_SENTINEL, tokenOut: WSTETH },
+      fwdIdx,
+    ),
+    "mismatched-conversion-flow",
+  );
+
+  // 2. `protocol` domain (`0x6e553f65` ERC-4626 deposit): accepts `WSTETH -> 0x0-minted ERC4626_VAULT` share token,
+  // but rejects reversed `ERC4626_VAULT -> WSTETH`!
+  const depFrames = [
+    { path: "", ok: true, kind: "call", sender: USER, target: ERC4626_VAULT, value: "0", input: "0x6e553f65" },
+    { path: "0", ok: true, kind: "call", sender: ERC4626_VAULT, target: WSTETH, value: "0", input: "0x23b872dd" },
+  ];
+  const depLogs = [
+    { idx: 0, emitter: WSTETH, topics: [ERC20_TRANSFER_TOPIC, padAddr(USER), padAddr(ERC4626_VAULT)], data: padUint(10n ** 18n) },
+    { idx: 1, emitter: ERC4626_VAULT, topics: [ERC20_TRANSFER_TOPIC, padAddr(ZERO_ADDRESS), padAddr(USER)], data: padUint(9n * 10n ** 17n) },
+  ];
+  const depIdx = createLightweightTxFlowIndex(depFrames, depLogs);
+  assert.equal(
+    verifyDiscoveredEdgePhysical1In1Out(
+      { selector: "0x6e553f65", callPath: "", poolAddress: ERC4626_VAULT, tokenIn: WSTETH, tokenOut: ERC4626_VAULT },
+      depIdx,
+    ),
+    null,
+  );
+  assert.equal(
+    verifyDiscoveredEdgePhysical1In1Out(
+      { selector: "0x6e553f65", callPath: "", poolAddress: ERC4626_VAULT, tokenIn: ERC4626_VAULT, tokenOut: WSTETH },
+      depIdx,
+    ),
+    "mismatched-conversion-flow",
+  );
+
+  // 3. Fluid Vault T1 unwind (`repay ETH + withdraw wstETH` accompanied by 0x0 debt burn) extracts clean `ZERO_ADDRESS -> wstETH` flow
+  const unwindFrames = [
+    { path: "", ok: true, kind: "call", sender: USER, target: FLUID_VAULT, value: "500000000000000000", input: "0x032d2276" },
+    { path: "0", ok: true, kind: "call", sender: FLUID_VAULT, target: FLUID_LIQ, value: "500000000000000000", input: "0x6945b123" },
+    { path: "0,0", ok: true, kind: "call", sender: FLUID_LIQ, target: DEBT_TOKEN, value: "0", input: "0x79cc6790" },
+    { path: "0,1", ok: true, kind: "call", sender: FLUID_LIQ, target: WSTETH, value: "0", input: "0xa9059cbb" },
+  ];
+  const unwindLogs = [
+    { idx: 0, emitter: DEBT_TOKEN, topics: [ERC20_TRANSFER_TOPIC, padAddr(USER), padAddr(ZERO_ADDRESS)], data: padUint(5n * 10n ** 17n) },
+    { idx: 1, emitter: WSTETH, topics: [ERC20_TRANSFER_TOPIC, padAddr(FLUID_LIQ), padAddr(USER)], data: padUint(10n ** 18n) },
+  ];
+  const unwindCtx = createPhysicalTxContext(unwindFrames, unwindLogs);
+  const unwindClassified = classifyPhysicalNonConversionFrameWithFlow(
+    { path: "" },
+    unwindCtx,
+    { realReserveOnly: true },
+  );
+  assert.equal(unwindClassified.reason, null);
+  assert.deepEqual(unwindClassified.flow, { assetIn: ZERO_ADDRESS, assetOut: WSTETH });
+
+  // 4. `computeGate1BucketExclusions` enforces unidirectional vault shape, Gate 2 forward verification, and zero double-counting
+  const facts = createAcceptanceFactStore();
+  const BIDIR_POOL = "0x87870bca3f3fd6335c3f4ce8392d69350b4fa4e2";
+  const OTHER_COL = "0xcd5fe23c85820f7b72d0926fc9b05b43e359b7ee";
+  facts.publishQuotedEdges([
+    { edgeId: "cf1", selector: "0x128acb08", poolAddress: FLUID_VAULT, poolId: null, programKey: "p0" },
+  ]);
+  facts.publishVerifiedCreditEdges([
+    // Fluid unidirectional vault: wstETH -> 0xeeee... verified in Gate 2
+    { selector: "0x032d2276", poolAddress: FLUID_VAULT, tokenIn: WSTETH, tokenOut: NATIVE_ETH_SENTINEL, verifiedForward: true },
+    // Unverified collateral on same Fluid vault (did NOT pass Gate 2!)
+    { selector: "0x032d2276", poolAddress: FLUID_VAULT, tokenIn: OTHER_COL, tokenOut: NATIVE_ETH_SENTINEL, verifiedForward: false },
+    // Bidirectional Aave-like pool where only WSTETH -> ETH passed Gate 2, while ETH -> WSTETH was discovered unquoted
+    { selector: "0x032d2276", poolAddress: BIDIR_POOL, tokenIn: WSTETH, tokenOut: ZERO_ADDRESS, verifiedForward: true },
+    { selector: "0x032d2276", poolAddress: BIDIR_POOL, tokenIn: ZERO_ADDRESS, tokenOut: WSTETH, verifiedForward: false },
+  ]);
+
+  const buckets: Record<string, number> = {
+    // Covered by cross-family AND unwind -> MUST count ONLY in crossFamilyExcludedTxCount (zero double count!)
+    [`${FLUID_VAULT}||*;${FLUID_VAULT}|~flow|${ZERO_ADDRESS}>${WSTETH}`]: 10,
+    // Pure unwind on another pool address not in quotedPoolSelectors:
+    [`0x0c8c77b7ff4c2af7f6cebbe67350a490e3dd6cb3||*;0x0c8c77b7ff4c2af7f6cebbe67350a490e3dd6cb3|~flow|${WSTETH}>${OTHER_COL}`]: 25,
+    // Unverified reverse collateral on Fluid vault (`verifiedForward: false`) -> MUST NOT exclude!
+    [`0x0c8c77b7ff4c2af7f6cebbe67350a490e3dd6cb3||*;${FLUID_VAULT}|~flow|${ZERO_ADDRESS}>${OTHER_COL}`]: 99,
+    // Bidirectional pool unwind -> MUST NOT exclude!
+    [`${BIDIR_POOL}||*;${BIDIR_POOL}|~flow|${ZERO_ADDRESS}>${WSTETH}`]: 50,
+  };
+  // Also publish verified forward edge `OTHER_COL -> WSTETH` on `0x0c8c...`
+  facts.publishVerifiedCreditEdges([
+    { selector: "0x032d2276", poolAddress: FLUID_VAULT, tokenIn: WSTETH, tokenOut: NATIVE_ETH_SENTINEL, verifiedForward: true },
+    { selector: "0x032d2276", poolAddress: FLUID_VAULT, tokenIn: OTHER_COL, tokenOut: NATIVE_ETH_SENTINEL, verifiedForward: false },
+    { selector: "0x032d2276", poolAddress: "0x0c8c77b7ff4c2af7f6cebbe67350a490e3dd6cb3", tokenIn: OTHER_COL, tokenOut: WSTETH, verifiedForward: true },
+    { selector: "0x032d2276", poolAddress: BIDIR_POOL, tokenIn: WSTETH, tokenOut: ZERO_ADDRESS, verifiedForward: true },
+    { selector: "0x032d2276", poolAddress: BIDIR_POOL, tokenIn: ZERO_ADDRESS, tokenOut: WSTETH, verifiedForward: false },
+  ]);
+
+  const exclCredit = computeGate1BucketExclusions(
+    "0x032d2276",
+    "credit",
+    buckets,
+    facts.quotedPoolSelectors,
+    facts.verifiedCreditPools.get("0x032d2276"),
+  );
+  assert.deepEqual(exclCredit, {
+    crossFamilyExcludedTxCount: 10,
+    creditUnwindExcludedTxCount: 25,
+  });
+
+  // Non-credit domain never deducts creditUnwindExcludedTxCount
+  const exclSwap = computeGate1BucketExclusions(
+    "0x032d2276",
+    "swap",
+    buckets,
+    facts.quotedPoolSelectors,
+    facts.verifiedCreditPools.get("0x032d2276"),
+  );
+  assert.deepEqual(exclSwap, {
+    crossFamilyExcludedTxCount: 10,
+    creditUnwindExcludedTxCount: 0,
+  });
+});
+
+test("Layer-1 objectiveExcludedEdgeIds unlock credit unwind accounting and deltaNewEdgeIds probes only newly added delta edges", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mev-accept-l1-delta-"));
+  try {
+    const venuesRoot = join(dir, "venues");
+    const acceptanceRoot = join(dir, "acceptance");
+    const realVenuesRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../venues/selector-native");
+    const famCreditDir = join(venuesRoot, "selector-032d2276-family");
+    mkdirSync(famCreditDir, { recursive: true });
+    for (const f of ["selector-032d2276.json", "edge-discovery.json", "discover.mjs"]) {
+      writeFileSync(join(famCreditDir, f), readFileSync(join(realVenuesRoot, "selector-032d2276-family", f)));
+    }
+
+    const fSwap = writeSyntheticFamily(venuesRoot, SIG_1, {
+      enabled: true,
+      programIds: ["swap-prog"],
+    });
+
+    const discovered = discoverAdaptedSelectorFamilies(venuesRoot);
+    const fCredit = discovered.find((f) => f.selector === "0x032d2276")!;
+    const pKeyCredit = selectExecutionPrograms(loadFamilyDefinitionFromDisk(fCredit))[0]!.programKey;
+    const pKeySwap = fSwap.programKeysById.get("swap-prog")!;
+    const UNREACHABLE_COL = "0x0000000000000000000000000000000000009999";
+    const UNREACHABLE_VAULT = "0x0000000000000000000000000000000000008888";
+
+    // Credit family: 1 quoted edge (WETH -> USDC on POOL_A) + 1 Layer-1 topology-unreachable edge (UNREACHABLE_COL -> USDC on UNREACHABLE_VAULT)
+    const eCreditQuoted = makeEdge("c-quoted", fCredit.selector, POOL_A, true);
+    const eCreditL1Excl: SqlPriceEdge = {
+      ...makeEdge("c-l1-excl", fCredit.selector, UNREACHABLE_VAULT, true),
+      tokenIn: UNREACHABLE_COL,
+      tokenOut: USDC,
+    };
+
+    // Swap family: 25 quoted edges + 1 old unquoted gap edge (96.15% > 95% Gate 2 PASS)
+    const swapQuotedEdges = Array.from({ length: 25 }, (_, i) =>
+      makeEdge(`s-q-${i}`, fSwap.selector, `0x${(0x3000 + i).toString(16).padStart(40, "0")}`, i === 0),
+    );
+    const swapOldGapEdge = makeEdge("s-old-gap", fSwap.selector, "0x0000000000000000000000000000000000007777", false);
+    const swapDeltaNewEdge = makeEdge("s-delta-new", fSwap.selector, "0x0000000000000000000000000000000000006666", false);
+
+    // Credit Gate 1: 98 covered out of 120, with 20 txs in unwind bucket of UNREACHABLE_VAULT (USDC -> UNREACHABLE_COL).
+    // Without Layer-1 objectiveExcludedEdgeIds, valid = 120 -> 98/120 = 81.67% FAIL; with it, valid = 100 -> 98/100 = 98.00% PASS!
+    const creditCensus: PhysicalSelectorCensusEntry = {
+      ...makeCensus(98, 120, 0),
+      crossFamilyCollisionBuckets: {
+        [`${UNREACHABLE_VAULT}||*;${UNREACHABLE_VAULT}|~flow|${USDC}>${UNREACHABLE_COL}`]: 20,
+      },
+    };
+    const swapCensus = makeCensus(100, 100, 0);
+
+    const probedBatchHistory: string[][] = [];
+    let phase: "initial" | "delta" = "initial";
+
+    const provider: AcceptanceTableProvider = {
+      async buildTables(input) {
+        mkdirSync(input.layout.edgesDir, { recursive: true });
+        mkdirSync(input.layout.pricesDir, { recursive: true });
+        writeFileSync(join(input.layout.edgesDir, "sql-live-input.json"), "{}");
+        writeFileSync(join(input.layout.edgesDir, "selector-tx-counts.json"), "{}");
+        writeFileSync(join(input.layout.pricesDir, "current.bin"), "mock");
+        const meta: AcceptanceTableMeta = {
+          schemaVersion: 1,
+          anchorBlock: input.currentHead,
+          anchorBlockHash: `0x${"5".repeat(64)}`,
+          updatedAtMs: Date.now(),
+          familyDigests: Object.fromEntries(input.families.map((f) => [f.selector, f.semanticDigest])),
+          familyDiscoveryHashes: Object.fromEntries(input.families.map((f) => [f.selector, f.discoveryHash])),
+          familyPricingHashes: Object.fromEntries(input.families.map((f) => [f.selector, f.pricingHash])),
+        };
+        writeFileSync(input.layout.priceMetaFile, JSON.stringify(meta, null, 2));
+        return makeBundle(true, false, input.layout, input.currentHead, input.families, undefined);
+      },
+      async loadExistingTables(input) {
+        return makeBundle(
+          false,
+          true,
+          input.layout,
+          input.meta.anchorBlock,
+          input.families,
+          phase === "delta" ? new Set([swapDeltaNewEdge.candidateInstanceKey]) : undefined,
+        );
+      },
+    };
+
+    function makeBundle(
+      refreshedTables: boolean,
+      reusedTables: boolean,
+      layout: ReturnType<typeof resolveAcceptanceLayout>,
+      anchorBlock: number,
+      families: readonly ReturnType<typeof discoverAdaptedSelectorFamilies>[number][],
+      deltaNewEdgeIds: ReadonlySet<string> | undefined,
+    ): AcceptanceTableBundle {
+      const curEdges =
+        phase === "delta"
+          ? [eCreditQuoted, eCreditL1Excl, ...swapQuotedEdges, swapOldGapEdge, swapDeltaNewEdge]
+          : [eCreditQuoted, eCreditL1Excl, ...swapQuotedEdges, swapOldGapEdge];
+      const quotedRows = new Map();
+      const rowStatusByEdgeId = new Map<string, string>();
+      for (const e of curEdges) {
+        const pKey =
+          e.candidateInstanceKey === eCreditQuoted.candidateInstanceKey
+            ? pKeyCredit
+            : e.candidateInstanceKey.startsWith("s-q-")
+              ? pKeySwap
+              : null;
+        if (pKey) {
+          rowStatusByEdgeId.set(e.candidateInstanceKey, "quoted");
+          quotedRows.set(e.candidateInstanceKey, {
+            edgeId: e.candidateInstanceKey,
+            tokenIn: e.tokenIn,
+            tokenOut: e.tokenOut,
+            poolKey: e.poolAddress,
+            amountIn: 20_000_000_000_000_000n,
+            amountOut: 50_000_000n,
+            amountSpent: 20_000_000_000_000_000n,
+            variantId: sqlSourceTemplateVariantId(pKey),
+          });
+        } else {
+          rowStatusByEdgeId.set(e.candidateInstanceKey, "quote-failed");
+        }
+      }
+      const continuation: OfflineContinuationSnapshot = {
+        source: { number: anchorBlock, hash: `0x${"5".repeat(64)}`, generation: anchorBlock },
+        maxInputPathHops: 6,
+        referenceWethInput: 20_000_000_000_000_000n,
+        entryTokens: new Set([WETH]),
+        quotedRows,
+        rowStatusByEdgeId,
+        disabledEdgeIds: new Set(),
+        simRejectPools: new Set(),
+        startupObservations: new Map(),
+      };
+      const classifier: OnChainClassifier = {
+        async classifyTargets(targets) {
+          probedBatchHistory.push(targets.map((t) => t.edge.candidateInstanceKey));
+          const m = new Map();
+          for (const t of targets) {
+            if (t.edge.candidateInstanceKey === swapDeltaNewEdge.candidateInstanceKey) {
+              m.set(t.edge.candidateInstanceKey, { kind: "exclude", reason: "zero-executable-output" });
+            } else {
+              m.set(t.edge.candidateInstanceKey, { kind: "gap", category: "external-call-revert" });
+            }
+          }
+          return m;
+        },
+      };
+      const selectorDefinitions = new Map(families.map((f) => [f.selector, loadFamilyDefinitionFromDisk(f)]));
+      return {
+        anchorBlock,
+        anchorBlockHash: `0x${"5".repeat(64)}`,
+        updatedAtMs: Date.now(),
+        refreshedTables,
+        reusedTables,
+        edges: curEdges,
+        ...(deltaNewEdgeIds ? { deltaNewEdgeIds } : {}),
+        txCountsBySelector: new Map([
+          [fCredit.selector, creditCensus],
+          [fSwap.selector, swapCensus],
+        ]),
+        continuation,
+        selectorDefinitions,
+        programBindings: new SelectorProgramBindingStore({ cacheFile: layout.programBindingsCacheFile }),
+        exclusionStore: new QuotedEdgeExclusionStore({ cacheFile: layout.exclusionsCacheFile }),
+        classifier,
+      };
+    }
+
+    const okReplayer: PrefixReplayerFn = async () => ({
+      passed: true,
+      witnessTxHash: `0x${"a".repeat(63)}1`,
+      preStateExactMatch: true,
+      postVictimBackrunOk: false,
+    });
+
+    // Run 1 (initial build): Layer-1 excluded edge unlocks creditUnwindExcludedTxCount = 20 -> 98.00% PASS!
+    const r1 = await runUnifiedProtocolAcceptance({
+      venuesRoot,
+      acceptanceRoot,
+      currentHead: 26_500_000,
+      tableProvider: provider,
+      prefixReplayer: okReplayer,
+    });
+    assert.equal(r1.receipt.families[fCredit.selector]?.status, "PASS");
+    assert.equal(r1.receipt.families[fCredit.selector]?.metrics.creditUnwindExcludedTxCount, 20);
+    assert.equal(r1.receipt.families[fCredit.selector]?.metrics.txDiscoveryPct, 98);
+    assert.equal(r1.receipt.families[fSwap.selector]?.status, "PASS");
+    assert.deepEqual(probedBatchHistory, [["s-old-gap"]]);
+
+    // Run 2 (delta Parquet arrival at same anchor): ONLY `s-delta-new` is probed; `s-old-gap` is NOT re-probed!
+    phase = "delta";
+    const r2 = await runUnifiedProtocolAcceptance({
+      venuesRoot,
+      acceptanceRoot,
+      currentHead: 26_505_000,
+      tableProvider: provider,
+      prefixReplayer: okReplayer,
+    });
+    assert.equal(r2.receipt.families[fCredit.selector]?.status, "PASS");
+    assert.equal(r2.receipt.families[fSwap.selector]?.status, "PASS");
+    assert.deepEqual(probedBatchHistory, [["s-old-gap"], ["s-delta-new"]]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

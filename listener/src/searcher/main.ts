@@ -12,7 +12,7 @@ import { BlockScanStartupCache, startupCacheNamespace } from "./blockscan-startu
 import { LivePricingContinuationStore, LivePricingContinuationWriter, liveContinuationEnabled, liveContinuationIdentity,
   reconcileContinuationAuxiliaryToReady, validateLiveContinuationAnchors, reviewedNativeSqlResume } from "./blockscan-live-continuation.js";
 import { createBlockScanActivityTransport } from "./blockscan-activity-transport.js";
-import { startupRevertFilterEnabled } from "./blockscan-startup-filter.js";
+import { resolveLiveSqlInputPathHops, resolveLiveStartupRevertFilter } from "./live-sql-pricing-admission.js";
 import { writeEffectiveMidProgress } from "./effective-mid-progress-file.js";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -894,6 +894,7 @@ export function createLiveRuntimeStop({ runtimeAbort, emitFatal, exit }: {
 /** Production dependency factory, separate from the prepared live backend. */
 export function createLiveSourceSimulationFactory(input: {
   readonly tracePolicy?: "allow" | "forbid";
+  readonly simulationMethod?: "debug_traceCall" | "eth_simulateV1";
   readonly rpcUrl: string;
   readonly chainId: number;
   readonly allowExecutorCodeOverride?: boolean;
@@ -920,12 +921,16 @@ export function createLiveSourceSimulationFactory(input: {
       identity: { source, chainId, rpcUrl },
       preserveExecutorCode: !input.allowExecutorCodeOverride,
       ...(input.executorRuntimeCode === undefined ? {} : { executorRuntimeCode: input.executorRuntimeCode }),
+      ...(input.allowExecutorCodeOverride && input.executor && input.executorRuntimeCode !== undefined
+        ? { provisionedExecutor: input.executor }
+        : {}),
       control: { ...control, signal: AbortSignal.any([runtimeAbort.signal, control.signal]) },
       // Explicitly bind the existing engine DEFAULT_GAS_LIMIT (main.rs), not
       // the unrelated profit-cost estimate or a construction-time caller.
       executionGasLimit: 0x1000000,
       createClient: createClient ?? (() => new NodeStrictClient({ timeoutMs, scheduler: input.scheduler,
         executor: input.executor, executorRuntimeCode: input.executorRuntimeCode, allowExecutorCodeOverride: input.allowExecutorCodeOverride,
+        ...(input.simulationMethod === undefined ? {} : { simulationMethod: input.simulationMethod }),
         tracePolicy: configuredTracePolicy ?? "forbid", fundingCache })),
       onFatal(reason) {
         if (reason.kind === "rpc-throttle" && onRpcThrottle !== undefined) {
@@ -1197,7 +1202,7 @@ export function createBlockScanPriceRuntime(input: {
             control: effectiveControl, fundingAssets: [], requiredEdgeIds,
             exactCallBackend: pricingBackend ?? ownedBackend! }));
         const sessions = startupPriceSessions({strict:strictQuotes,trials:input.sqlStartupTrials,source,executor:input.executor});
-        const maxInputPathHops = resolveEffectiveInputPathHops();
+        const maxInputPathHops = input.sqlStartupTrials ? resolveLiveSqlInputPathHops() : resolveEffectiveInputPathHops();
         console.log(`[searcher/effective-mid-start] sourceBlock=${source.number} samplingSource=effective-forward maxInputPathHops=${maxInputPathHops} cascadeAmountChanges=${cascadeAmountChanges}`);
         // Count attempts in this build (including same-source rebuilds); these are
         // logical quote calls, not physical RPCs or submitted transactions.
@@ -1307,7 +1312,7 @@ export function createBlockScanPriceRuntime(input: {
               return { ...quote, amountIn: resolvedAmountIn, pricingMethod: "exact" as const };
             } finally {
               try {
-                if (process.env.SEARCHER_STATE_LATENCY_DIAGNOSTICS === "1" && reuse?.previous !== undefined) {
+                if (process.env.SEARCHER_VERBOSE_QUOTE_LOGS === "1" && reuse?.previous !== undefined) {
                   console.log(`[searcher/effective-quote-timing] ${JSON.stringify({
                     sourceBlock: source.number, sourceBlockHash: source.hash, generation: source.generation,
                     edgeId: blockScanEdgeKey(request.edge), adapterId: request.edge.adapterId,
@@ -2105,6 +2110,7 @@ async function main(): Promise<void> {
   const familySimulationExecutorCode = { code: simulationCode, keccak256: ethers.keccak256(simulationCode) };
   const sourceSimulationFactory = createLiveSourceSimulationFactory({
     rpcUrl: config.rpcUrl, chainId: Number(blockScanChainId),
+    simulationMethod: "eth_simulateV1",
     executor: executionIdentity.executor, scheduler: blockScanRethTransportScheduler ?? undefined,
     executorRuntimeCode: familySimulationExecutorCode,
     allowExecutorCodeOverride: finalSimulationExecutorRuntimeCode !== undefined,
@@ -2119,7 +2125,7 @@ async function main(): Promise<void> {
   let rearmHeadWatchdog: (afterPoll?: boolean) => void = () => {};
   const startupExecutionPreflight = blockScanRethTransportScheduler ? createBlockScanStartupExecutionPreflight({ ...executionIdentity,
     simRejects: blockScanSimRejects, concurrency: 512,
-    filterTargetReverts: startupRevertFilterEnabled(process.env.SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER ?? "1"),
+    filterTargetReverts: resolveLiveStartupRevertFilter(process.env),
     simulateStandalone: createStartupNodeSimulation({ rpcUrl: config.rpcUrl, chainId: blockScanChainId,
       ...executionIdentity, executorRuntimeCode: finalSimulationExecutorRuntimeCode,
       rawExecutionEntry, scheduler: blockScanRethTransportScheduler,
@@ -2485,7 +2491,7 @@ async function main(): Promise<void> {
       ...executionIdentity, executorCode: ethers.keccak256(finalSimulationExecutorRuntimeCode?.code ??
         await provider.getCode(executionIdentity.executor)), rawExecutionEntry,
       fixedWethInput: blockScanStageSettings.fixedEffectiveWethInput?.toString() ?? null,
-      maxInputPathHops: resolveEffectiveInputPathHops(),
+      maxInputPathHops: resolveLiveSqlInputPathHops(),
       spreadBps: blockScanCfg.minSpreadBps,
       cascade: resolveEffectiveAmountCascade(process.env.SEARCHER_BLOCKSCAN_EFFECTIVE_AMOUNT_CASCADE_ENABLED),
       sqlInputFingerprint: sqlProducer.fingerprint,

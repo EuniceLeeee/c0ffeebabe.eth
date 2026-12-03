@@ -50,6 +50,7 @@ export interface ColabCliExecResult {
   readonly exitCode: number;
   readonly stdout: string;
   readonly stderr: string;
+  readonly timedOut?: boolean;
 }
 
 export interface ColabCliTransport {
@@ -757,14 +758,15 @@ def collect_hw_info():
     except Exception:
         pass
     try:
-        out = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"],
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=10,
-        ).strip()
-        if out:
-            hw["gpu"] = out.splitlines()[0]
+        if os.path.exists("/dev/nvidia0"):
+            out = subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=10,
+            ).strip()
+            if out:
+                hw["gpu"] = out.splitlines()[0]
     except Exception:
         pass
     return hw
@@ -783,13 +785,18 @@ def ensure_duckdb():
         os.unlink(tgz)
         os.chmod(cached, 0o755)
         bin_path = cached
-    subprocess.run(
-        [bin_path, "-c", "INSTALL httpfs; LOAD httpfs;"],
-        check=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
+    httpfs_sentinel = os.path.join(TOOLS_DIR, "duckdb", ".httpfs_ready")
+    if not os.path.isfile(httpfs_sentinel):
+        os.makedirs(os.path.dirname(httpfs_sentinel), exist_ok=True)
+        subprocess.run(
+            [bin_path, "-c", "INSTALL httpfs; LOAD httpfs;"],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        with open(httpfs_sentinel, "w", encoding="utf-8") as sf:
+            sf.write("ok")
     return bin_path
 
 def ensure_node():
@@ -821,9 +828,13 @@ def run_sql_stage(spec, gcs_token, duckdb_bin, hw):
     shards = spec["shardUris"]
     if not shards:
         return {"ok": True, "hardware": hw, "rows": []}
-    cached_map = stage_parquet_uris_to_local_cache(shards, gcs_token)
+    user_sql = spec["sql"].strip().rstrip(";")
+    all_uris = list(shards) + [m.group(0) for m in GCS_URI_RE.finditer(user_sql)]
+    cached_map = stage_parquet_uris_to_local_cache(all_uris, gcs_token)
     effective_shards = [cached_map.get(u, u) for u in shards]
-    needs_gcs = any(u.startswith("gs://") for u in effective_shards)
+    if cached_map:
+        user_sql = GCS_URI_RE.sub(lambda m: cached_map.get(m.group(0), m.group(0)), user_sql)
+    needs_gcs = any(u.startswith("gs://") for u in effective_shards) or ("gs://" in user_sql)
     cpus = max(2, int(hw.get("cpus") or 4))
     shards_sql = "[" + ",".join("'" + u.replace("'", "''") + "'" for u in effective_shards) + "]"
     secret_stmt = (
@@ -833,7 +844,6 @@ def run_sql_stage(spec, gcs_token, duckdb_bin, hw):
     httpfs_stmt = "LOAD httpfs;\\n" if needs_gcs else ""
     from_block = int(spec["fromBlock"])
     to_block = int(spec["toBlock"])
-    user_sql = spec["sql"].strip().rstrip(";")
     full_sql = (
         f"{httpfs_stmt}"
         f"SET threads = {cpus};\\n"

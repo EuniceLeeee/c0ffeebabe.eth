@@ -13,6 +13,9 @@ export type PhysicalNonConversionReason =
 
 export interface PhysicalExclusionOptions {
   readonly protectedChildSwapSelectors?: ReadonlySet<string>;
+  readonly creditSelectors?: ReadonlySet<string>;
+  readonly realReserveOnly?: boolean;
+  readonly splitColAddr?: string | null;
 }
 
 export interface TraceNode {
@@ -53,6 +56,7 @@ export interface PhysicalTxContext {
   readonly validTree: boolean;
   readonly hasAnyNativeOrAssetLogs: boolean;
   readonly txDistinctAssets: ReadonlySet<string>;
+  readonly emittedTargets: ReadonlySet<string>;
   readonly nodes: readonly TraceNode[];
   readonly byPath: ReadonlyMap<string, TraceNode>;
   readonly validTargetCallsByTarget: ReadonlyMap<string, readonly TraceNode[]>;
@@ -70,7 +74,9 @@ export interface PhysicalTxContext {
 export interface DiscoveredEdgePhysicalCandidate {
   readonly selector: string;
   readonly callPath?: string | null;
+  readonly innerSwapPath?: string | null;
   readonly poolAddress?: string | null;
+  readonly poolId?: string | null;
   readonly selectorTarget?: string | null;
   readonly tokenIn: string;
   readonly tokenOut: string;
@@ -82,7 +88,32 @@ export interface DiscoveredEdgePhysicalCandidate {
   readonly amountReceivedOutRaw?: string | null;
 }
 
+export type DiscoveredEdgePhysicalRejectReason =
+  | "invalid-edge-coordinates"
+  | "degenerate-same-asset"
+  | "invalid-raw-amount"
+  | "zero-value-movement"
+  | "invalid-call-frame"
+  | "unobserved-token-in-flow"
+  | "unobserved-token-out-flow"
+  | "split-leg-missing-collateral-inflow"
+  | "mismatched-conversion-flow";
+
+export interface LightweightTxFlowIndex {
+  readonly __isLightweightFlowIndex: true;
+  readonly treeConsistent: boolean;
+  readonly hasAnyProtocolActivity: boolean;
+  readonly validCallSelByPath: ReadonlyMap<string, string>;
+  readonly touchedOrEmitted: ReadonlySet<string>;
+  readonly movedAssets: ReadonlySet<string>;
+  readonly inflowByTarget: ReadonlyMap<string, ReadonlySet<string>>;
+  getFullCtx(): PhysicalTxContext;
+}
+
 export declare const ZERO_ADDRESS: string;
+export declare const NATIVE_ETH_SENTINEL: string;
+export declare const NATIVE_ETH_SENTINELS: ReadonlySet<string>;
+export declare const DEFAULT_CREDIT_SELECTORS: ReadonlySet<string>;
 export declare const ERC20_TRANSFER_TOPIC: string;
 export declare const ERC20_APPROVAL_TOPIC: string;
 export declare const WETH_DEPOSIT_TOPIC: string;
@@ -91,16 +122,39 @@ export declare const V4_INNER_SWAP_SELECTOR: string;
 export declare const RELEVANT_PHYSICAL_TOPICS: ReadonlySet<string>;
 export declare const DEFAULT_PROTECTED_CHILD_SWAP_SELECTORS: ReadonlySet<string>;
 
+export declare function normalizePhysicalAsset(addr: string): string;
+
 export declare function createPhysicalTxContext(
   frames: readonly ParityTraceFrame[],
   logs: readonly ParityReceiptLog[],
 ): PhysicalTxContext;
+
+export declare function createLightweightTxFlowIndex(
+  frames: readonly ParityTraceFrame[],
+  logs: readonly ParityReceiptLog[],
+  existingFullCtx?: PhysicalTxContext | null,
+): LightweightTxFlowIndex;
+
+export declare function extractPhysicalFrameConversionPairs(
+  frame: Pick<ParityTraceFrame, "path">,
+  ctx: PhysicalTxContext,
+  options?: PhysicalExclusionOptions,
+): { readonly pairs: ReadonlySet<string>; readonly hasProtectedChildSwap: boolean };
 
 export declare function classifyPhysicalNonConversionFrame(
   frame: Pick<ParityTraceFrame, "path">,
   ctx: PhysicalTxContext,
   options?: PhysicalExclusionOptions,
 ): PhysicalNonConversionReason | null;
+
+export declare function classifyPhysicalNonConversionFrameWithFlow(
+  frame: Pick<ParityTraceFrame, "path">,
+  ctx: PhysicalTxContext,
+  options?: PhysicalExclusionOptions,
+): {
+  readonly reason: PhysicalNonConversionReason | null;
+  readonly flow: { readonly assetIn: string; readonly assetOut: string } | null;
+};
 
 export declare function classifyPhysicalNonConversion(
   frame: ParityTraceFrame,
@@ -110,12 +164,14 @@ export declare function classifyPhysicalNonConversion(
 
 export declare function verifyDiscoveredEdgePhysical1In1Out(
   edge: DiscoveredEdgePhysicalCandidate,
-  ctx?: PhysicalTxContext | null,
-): boolean;
+  ctx?: PhysicalTxContext | LightweightTxFlowIndex | null,
+  options?: PhysicalExclusionOptions,
+): DiscoveredEdgePhysicalRejectReason | null;
 
 export declare function filterPhysicallyValidDiscoveredEdges<T extends DiscoveredEdgePhysicalCandidate>(
   edges: readonly T[],
   frames: readonly ParityTraceFrame[],
   logs: readonly ParityReceiptLog[],
-  existingCtx?: PhysicalTxContext | null,
+  existingCtx?: PhysicalTxContext | LightweightTxFlowIndex | null,
+  options?: PhysicalExclusionOptions,
 ): T[];

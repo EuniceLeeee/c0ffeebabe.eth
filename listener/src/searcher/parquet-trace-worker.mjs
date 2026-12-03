@@ -7,7 +7,10 @@ import { parseArgs } from "node:util";
 import { pathToFileURL } from "node:url";
 import { parentPort, workerData } from "node:worker_threads";
 import {
+  DEFAULT_CREDIT_SELECTORS,
   classifyPhysicalNonConversionFrame,
+  classifyPhysicalNonConversionFrameWithFlow,
+  createLightweightTxFlowIndex,
   createPhysicalTxContext,
   filterPhysicallyValidDiscoveredEdges,
 } from "./live-conversion-physics.mjs";
@@ -255,7 +258,30 @@ export async function runEdgesAndCensusTask(task, workerInit = {}) {
   } = task;
 
   const duckdbBin = task.duckdbBin || workerInit.duckdbBin || defaultDuckdbBin;
-  const traceFlowsFn = resolveTraceFlowsFn(task.udfBody ?? workerInit.udfBody);
+  const rawUdfBody = task.udfBody ?? workerInit.udfBody;
+  const traceFlowsFn = resolveTraceFlowsFn(rawUdfBody);
+  const creditSelectorSet = new Set(DEFAULT_CREDIT_SELECTORS);
+  const extraCredit = task.creditSelectors ?? workerInit.creditSelectors;
+  if (Array.isArray(extraCredit)) {
+    for (const s of extraCredit) creditSelectorSet.add(String(s).toLowerCase());
+  }
+  const creditListMatch = /\bconst familyCreditSelectors=(\[[^\n]+\]);/.exec(String(rawUdfBody ?? ""));
+  if (creditListMatch?.[1]) {
+    try {
+      for (const s of JSON.parse(creditListMatch[1])) {
+        creditSelectorSet.add(String(s).toLowerCase());
+      }
+    } catch {}
+  }
+  const rulesMatch = /\bconst familyRules=(\{[^\n]+\});/.exec(String(rawUdfBody ?? ""));
+  if (rulesMatch?.[1]) {
+    try {
+      const parsedRules = JSON.parse(rulesMatch[1]);
+      for (const [sel, r] of Object.entries(parsedRules)) {
+        if (r?.domain === "credit") creditSelectorSet.add(sel.toLowerCase());
+      }
+    } catch {}
+  }
 
   const sortedSelectors = [...new Set(selectors.map((s) => s.toLowerCase()))].sort();
   const selectorSet = new Set(sortedSelectors);
@@ -325,14 +351,22 @@ export async function runEdgesAndCensusTask(task, workerInit = {}) {
     }
 
     const rawDiscovered = traceFlowsFn(frames, discoveryLogs) || [];
+    let txFlowIdx = null;
     let txPhysicalCtx = null;
     const getTxPhysicalCtx = () => {
-      if (txPhysicalCtx === null) txPhysicalCtx = createPhysicalTxContext(frames, logs);
+      if (txPhysicalCtx === null) {
+        txPhysicalCtx = txFlowIdx ? txFlowIdx.getFullCtx() : createPhysicalTxContext(frames, logs);
+      }
       return txPhysicalCtx;
     };
     const discovered =
       rawDiscovered.length > 0
-        ? filterPhysicallyValidDiscoveredEdges(rawDiscovered, frames, logs, getTxPhysicalCtx())
+        ? (
+            (txFlowIdx = createLightweightTxFlowIndex(frames, logs, null)),
+            filterPhysicallyValidDiscoveredEdges(rawDiscovered, frames, logs, txFlowIdx, {
+              creditSelectors: creditSelectorSet,
+            })
+          )
         : rawDiscovered;
 
     const badPrefixes = [];
@@ -406,14 +440,21 @@ export async function runEdgesAndCensusTask(task, workerInit = {}) {
               c.target,
               (cEntry.rawUncoveredByTarget.get(c.target) ?? 0) + 1,
             );
-            const reason = classifyPhysicalNonConversionFrame({ path: c.path }, physicalCtx);
+            const { reason, flow } = classifyPhysicalNonConversionFrameWithFlow(
+              { path: c.path },
+              physicalCtx,
+              {
+                creditSelectors: creditSelectorSet,
+                realReserveOnly: creditSelectorSet.has(sig),
+              },
+            );
             if (reason !== null) {
               txExcludedCalls += 1;
               cEntry.classifiedExcludedCallCount += 1;
               cEntry.classifiedExcludedByReason[reason] =
                 (cEntry.classifiedExcludedByReason[reason] ?? 0) + 1;
             } else {
-              uncoveredValidCalls.push(c);
+              uncoveredValidCalls.push({ ...c, flow });
               cEntry.uncoveredByTarget.set(
                 c.target,
                 (cEntry.uncoveredByTarget.get(c.target) ?? 0) + 1,
@@ -451,6 +492,9 @@ export async function runEdgesAndCensusTask(task, workerInit = {}) {
           for (let i = 0; i < uncoveredValidCalls.length; i++) {
             const c = uncoveredValidCalls[i];
             const alts = new Set([`${c.target}||*`]);
+            if (c.flow) {
+              alts.add(`${c.target}|~flow|${c.flow.assetIn}>${c.flow.assetOut}`);
+            }
             for (let j = 0; j < discovered.length; j++) {
               const d = discovered[j];
               if (!d || typeof d.selector !== "string") continue;
@@ -576,10 +620,57 @@ export async function runEdgesAndCensusTask(task, workerInit = {}) {
     }
   };
 
-  for (const sqlItem of sqlList) {
-    if (sqlItem) {
-      await streamDuckDbJsonLines(duckdbBin, sqlItem, onTraceRow);
+  const effectiveSqlList = (() => {
+    const nonEmpty = sqlList.filter((s) => typeof s === "string" && s.trim().length > 0);
+    if (nonEmpty.length === 0) return [];
+    if (nonEmpty.some((s) => s.includes("gs://") || s.includes(GCS_SECRET_PLACEHOLDER))) {
+      return nonEmpty;
     }
+    let sharedPreamble = null;
+    let sharedSelect = null;
+    let sharedWhere = null;
+    const allFileTokens = [];
+    const stmtRe = /^SELECT\n([\s\S]*?)\nFROM read_parquet\(\[([^\]]+)\]\)\nWHERE ([\s\S]*?)$/;
+    for (const sqlItem of nonEmpty) {
+      const selPos = sqlItem.indexOf("\nSELECT\n");
+      const startsSel = sqlItem.startsWith("SELECT\n");
+      if (selPos < 0 && !startsSel) return nonEmpty;
+      const pre = startsSel ? "" : sqlItem.slice(0, selPos + 1);
+      const body = startsSel ? sqlItem : sqlItem.slice(selPos + 1);
+      if (sharedPreamble === null) sharedPreamble = pre;
+      else if (sharedPreamble !== pre) return nonEmpty;
+      const parts = body
+        .split(/;\s*(?:\r?\n|$)/)
+        .map((p) => p.trim())
+        .filter(Boolean);
+      if (parts.length === 0) return nonEmpty;
+      for (const p of parts) {
+        const m = stmtRe.exec(p);
+        if (!m) return nonEmpty;
+        if (sharedSelect === null) {
+          sharedSelect = m[1];
+          sharedWhere = m[3];
+        } else if (sharedSelect !== m[1] || sharedWhere !== m[3]) {
+          return nonEmpty;
+        }
+        allFileTokens.push(m[2]);
+      }
+    }
+    if (allFileTokens.length <= 1) return nonEmpty;
+    // Coalesce all tasks into one single DuckDB process while keeping 4 shards per SELECT statement so peak ZSTD buffer stays <1 GiB
+    const mergedStmts = [];
+    const chunksPerStmt = 1;
+    for (let i = 0; i < allFileTokens.length; i += chunksPerStmt) {
+      const joinedFiles = allFileTokens.slice(i, i + chunksPerStmt).join(",");
+      mergedStmts.push(
+        `SELECT\n${sharedSelect}\nFROM read_parquet([${joinedFiles}])\nWHERE ${sharedWhere};`,
+      );
+    }
+    return [`${sharedPreamble}${mergedStmts.join("\n")}\n`];
+  })();
+
+  for (const sqlItem of effectiveSqlList) {
+    await streamDuckDbJsonLines(duckdbBin, sqlItem, onTraceRow);
   }
 
   const censusOut = {};

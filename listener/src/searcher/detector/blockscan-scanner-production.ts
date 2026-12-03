@@ -13,6 +13,7 @@ import {
 } from "../blockscan-effective-mid.js";
 import type { BlockScanStateSnapshot } from "../blockscan-state-coordinator.js";
 import type { TokenEdge } from "../planner/token-graph.js";
+import { isTrustedPublishedAtomicRuntimeSnapshot } from "../strict-current-runtime-coordinator.js";
 import {
   blockScanEdgeKey,
   deterministicHash,
@@ -82,16 +83,32 @@ export interface AtomicBlockScanPricingValidationTiming {
 
 const screenQuoteCache = new WeakMap<object, WeakMap<TokenEdge, ResolvedBlockScanQuote>>();
 const buildIncrementalScreenEthView = createIncrementalBlockScanEthViewBuilder();
-const scannerEdgeMetaCache = new WeakMap<readonly TokenEdge[], readonly {
+type ScannerEdgeMetaItem = {
   readonly edge: TokenEdge;
   readonly id: string;
   readonly tokenIn: string;
   readonly tokenOut: string;
   readonly startupSim: boolean;
   readonly scannerConsumes: boolean;
-}[]>();
+};
 
-function getScannerEdgeMeta(edges: readonly TokenEdge[]) {
+type ScannerEdgeStaticIndex = {
+  readonly indexById: ReadonlyMap<string, number>;
+  readonly indicesByTokenOut: ReadonlyMap<string, readonly number[]>;
+};
+
+const scannerEdgeMetaCache = new WeakMap<readonly TokenEdge[], readonly ScannerEdgeMetaItem[]>();
+const scannerEdgeStaticIndexCache = new WeakMap<readonly ScannerEdgeMetaItem[], ScannerEdgeStaticIndex>();
+const ZERO_PRICING_VALIDATION_TIMING: AtomicBlockScanPricingValidationTiming = Object.freeze({
+  identity: 0,
+  coverage: 0,
+  indexes: 0,
+  mids: 0,
+  graphDigest: 0,
+  total: 0,
+});
+
+function getScannerEdgeMeta(edges: readonly TokenEdge[]): readonly ScannerEdgeMetaItem[] {
   const frozen = Object.isFrozen(edges);
   if (frozen) {
     const hit = scannerEdgeMetaCache.get(edges);
@@ -107,6 +124,26 @@ function getScannerEdgeMeta(edges: readonly TokenEdge[]) {
   }));
   if (frozen && edges.every(e => Object.isFrozen(e))) scannerEdgeMetaCache.set(edges, built);
   return built;
+}
+
+function getScannerEdgeStaticIndex(meta: readonly ScannerEdgeMetaItem[]): ScannerEdgeStaticIndex {
+  let cached = scannerEdgeStaticIndexCache.get(meta);
+  if (cached) return cached;
+  const indexById = new Map<string, number>();
+  const indicesByTokenOut = new Map<string, number[]>();
+  for (let i = 0; i < meta.length; i++) {
+    const m = meta[i]!;
+    if (!indexById.has(m.id)) indexById.set(m.id, i);
+    let bucket = indicesByTokenOut.get(m.tokenOut);
+    if (!bucket) {
+      bucket = [];
+      indicesByTokenOut.set(m.tokenOut, bucket);
+    }
+    bucket.push(i);
+  }
+  cached = { indexById, indicesByTokenOut };
+  scannerEdgeStaticIndexCache.set(meta, cached);
+  return cached;
 }
 
 function getHintScreenQuote(hint: EffectiveHistoricalRankingHint, edge: TokenEdge): ResolvedBlockScanQuote {
@@ -171,7 +208,10 @@ function makeRefStartResolver(
   };
 }
 
+let nextProductionScreenSeq = 0;
+
 let recentProductionScreen: {
+  screenSeq: number;
   edges: readonly TokenEdge[];
   sourceBlock: number;
   sourceBlockHash: string;
@@ -198,6 +238,10 @@ function buildIncrementalProductionScreen(
   startAmounts: Map<string, bigint>;
   changes?: Map<string, RawTokenRate | undefined>;
   visited?: number;
+  screenSeq?: number;
+  prevScreenSeq?: number;
+  dirtySelectionIds?: ReadonlySet<string>;
+  incremental?: boolean;
 } | undefined {
   if (!effective?.complete) return undefined;
   const rankById = Object.isFrozen(edges) ? effectiveHistoricalRankingById(effective, edges) : undefined;
@@ -211,14 +255,18 @@ function buildIncrementalProductionScreen(
         effective.source.hash.toLowerCase() === prev.sourceBlockHash.toLowerCase()));
 
   if (forward && prev) {
+    const prevScreenSeq = prev.screenSeq;
+    const screenSeq = ++nextProductionScreenSeq;
     const { mids, hinted, partialFilled, startAmounts, byId, hintedByToken, refStartByToken } = prev;
     const changes = new Map<string, RawTokenRate | undefined>();
+    const dirtySelectionIds = new Set<string>();
     let visited = 0;
 
     const applyMid = (id: string, nextQuote: ResolvedBlockScanQuote | undefined) => {
       const priorQuote = mids.get(id);
       if (priorQuote === nextQuote) return;
       visited++;
+      dirtySelectionIds.add(id);
       if (!nextQuote) {
         mids.delete(id);
         changes.set(id, undefined);
@@ -231,6 +279,7 @@ function buildIncrementalProductionScreen(
     };
 
     const removeHint = (id: string, tokenIn: string) => {
+      dirtySelectionIds.add(id);
       byId.delete(id);
       hinted.delete(id);
       partialFilled.delete(id);
@@ -241,6 +290,7 @@ function buildIncrementalProductionScreen(
     const upsertHint = (id: string, entry: { readonly hint: EffectiveHistoricalRankingHint; readonly edge: TokenEdge }) => {
       const prior = byId.get(id);
       if (prior?.hint === entry.hint) return;
+      dirtySelectionIds.add(id);
       const tokenIn = entry.hint.tokenIn.toLowerCase();
       if (prior && prior.tokenIn !== tokenIn) {
         hintedByToken.get(prior.tokenIn)?.delete(id);
@@ -323,6 +373,7 @@ function buildIncrementalProductionScreen(
     }
 
     recentProductionScreen = {
+      screenSeq,
       edges,
       sourceBlock: effective.source.number,
       sourceBlockHash: effective.source.hash,
@@ -337,10 +388,24 @@ function buildIncrementalProductionScreen(
       hintedByToken,
       refStartByToken,
     };
-    return hinted.size > 0 ? { mids, hinted, partialFilled, startAmounts, changes, visited } : undefined;
+    return hinted.size > 0
+      ? {
+          mids,
+          hinted,
+          partialFilled,
+          startAmounts,
+          changes,
+          visited,
+          screenSeq,
+          prevScreenSeq,
+          dirtySelectionIds,
+          incremental: true,
+        }
+      : undefined;
   }
 
   // Initial full build from rankById (only ~64.7k hinted entries rather than all 125.9k edges)
+  const screenSeq = ++nextProductionScreenSeq;
   const byId = new Map<string, { hint: EffectiveHistoricalRankingHint; tokenIn: string }>();
   const mids = new Map<string, ResolvedBlockScanQuote>(current);
   const hinted = new Set<string>();
@@ -365,6 +430,7 @@ function buildIncrementalProductionScreen(
   }
 
   recentProductionScreen = {
+    screenSeq,
     edges,
     sourceBlock: effective.source.number,
     sourceBlockHash: effective.source.hash,
@@ -379,7 +445,7 @@ function buildIncrementalProductionScreen(
     hintedByToken,
     refStartByToken,
   };
-  return hinted.size > 0 ? { mids, hinted, partialFilled, startAmounts } : undefined;
+  return hinted.size > 0 ? { mids, hinted, partialFilled, startAmounts, screenSeq, incremental: false } : undefined;
 }
 
 /** Private to opportunity screening: never write into the shared current quote map. */
@@ -445,6 +511,21 @@ export function createBlockScanHistoricalScreen(effective:EffectiveMidSnapshot|u
   return mids?{mids,hinted,partialFilled,startAmounts}:undefined;
 }
 
+let recentEdgeSelection: {
+  graphEdges: readonly TokenEdge[];
+  sourceBlock: number;
+  sourceBlockHash: string;
+  generation: number;
+  screenSeq: number | undefined;
+  hasMarks: boolean;
+  minOutEthWei: bigint;
+  resolvedEdgeKeys: readonly string[];
+  marks: Map<string, RawTokenRate>;
+  includedMask: Uint8Array;
+  selectedEdges: TokenEdge[];
+  dustExcludedSet: Set<string>;
+} | undefined;
+
 /**
  * Strict production boundary: callers cannot independently supply a graph,
  * cache, block number or partial mid map.
@@ -455,7 +536,12 @@ export function detectProductionBlockScanOpportunities(
   const started = performance.now();
   let pricingValidation: AtomicBlockScanPricingValidationTiming | null = null;
   let scanTiming: BlockScanScanTiming | null = null;
-  assertAtomicRuntime(input.runtime, timing => { pricingValidation = timing; });
+  if (isTrustedPublishedAtomicRuntimeSnapshot(input.runtime)) {
+    assertTrustedPublishedAtomicRuntime(input.runtime);
+    pricingValidation = ZERO_PRICING_VALIDATION_TIMING;
+  } else {
+    assertAtomicRuntime(input.runtime, timing => { pricingValidation = timing; });
+  }
   const validated = performance.now();
   const current = effectiveEthPricing(input.runtime.pricing, input.cfg.ethSignalPairsPerToken, input.cfg.allowRepeatedPools);
   const screen=input.allowHistoricalRankingHints
@@ -467,12 +553,10 @@ export function detectProductionBlockScanOpportunities(
     input.cfg.ethSignalPairsPerToken,input.cfg.allowRepeatedPools,current.view,
     screen.changes,screen.visited)}:current;
   const viewed = performance.now();
-  const resolvedEdgeKeys = getFrozenArraySet(
-    input.runtime.pricing.coverage.resolvedEdgeKeys,
-  );
-  const edgeMeta = getScannerEdgeMeta(input.runtime.graph.edges);
-  const edges: TokenEdge[] = [];
-  let dustExcludedIds: Set<string> | undefined;
+  const resolvedEdgeKeysArray = input.runtime.pricing.coverage.resolvedEdgeKeys;
+  const resolvedEdgeKeys = getFrozenArraySet(resolvedEdgeKeysArray);
+  const graphEdges = input.runtime.graph.edges;
+  const edgeMeta = getScannerEdgeMeta(graphEdges);
   const effectiveMids = input.excludeDepletedDustQuotes
     ? input.runtime.pricing.effectiveMids
     : undefined;
@@ -481,27 +565,184 @@ export function detectProductionBlockScanOpportunities(
   const minOutEthWei = checkDust ? refWeth / 1000n : 0n;
   const marks = checkDust ? eth.view.referenceEthPerRaw : undefined;
   const rows = effectiveMids?.rows;
-  for (let i = 0; i < edgeMeta.length; i++) {
-    const m = edgeMeta[i]!;
-    const isHinted = screen?.hinted.has(m.id) === true;
-    if (m.scannerConsumes && !isHinted && !resolvedEdgeKeys.has(m.id)) continue;
-    edges.push(m.edge);
+
+  let edges: TokenEdge[];
+  let dustExcludedIds: ReadonlySet<string> | undefined;
+
+  const frozenGraphEdges = Object.isFrozen(graphEdges) && edgeMeta.length === graphEdges.length;
+  const prevSel = recentEdgeSelection;
+  const canIncrementalSelect =
+    frozenGraphEdges &&
+    prevSel !== undefined &&
+    prevSel.graphEdges === graphEdges &&
+    ((input.runtime.sourceBlock > prevSel.sourceBlock && input.runtime.generation > prevSel.generation) ||
+      (input.runtime.sourceBlock === prevSel.sourceBlock &&
+        input.runtime.generation >= prevSel.generation &&
+        input.runtime.sourceBlockHash.toLowerCase() === prevSel.sourceBlockHash.toLowerCase())) &&
+    prevSel.hasMarks === (marks !== undefined) &&
+    prevSel.minOutEthWei === minOutEthWei &&
+    (screen === undefined
+      ? prevSel.screenSeq === undefined
+      : screen.incremental === true &&
+        screen.screenSeq !== undefined &&
+        screen.prevScreenSeq !== undefined &&
+        screen.prevScreenSeq === prevSel.screenSeq) &&
+    prevSel.resolvedEdgeKeys.length + resolvedEdgeKeysArray.length <= 32_768;
+
+  if (canIncrementalSelect && prevSel !== undefined) {
+    const staticIndex = getScannerEdgeStaticIndex(edgeMeta);
+    const { indexById, indicesByTokenOut } = staticIndex;
+    const dirtySeen = new Uint8Array(edgeMeta.length);
+    const dirtyIndices: number[] = [];
+    const markDirty = (idx: number | undefined) => {
+      if (idx !== undefined && dirtySeen[idx] === 0) {
+        dirtySeen[idx] = 1;
+        dirtyIndices.push(idx);
+      }
+    };
+
+    for (let i = 0; i < prevSel.resolvedEdgeKeys.length; i++) {
+      markDirty(indexById.get(prevSel.resolvedEdgeKeys[i]!));
+    }
+    for (let i = 0; i < resolvedEdgeKeysArray.length; i++) {
+      markDirty(indexById.get(resolvedEdgeKeysArray[i]!));
+    }
+    if (screen?.dirtySelectionIds !== undefined) {
+      for (const id of screen.dirtySelectionIds) {
+        markDirty(indexById.get(id));
+      }
+    }
     if (marks !== undefined) {
-      const quote = eth.mids.get(m.id);
-      if (!quote) continue;
-      const partialFill = isHinted
-        ? screen!.partialFilled.has(m.id)
-        : isPartialFillQuote(quote.quoteAmountIn, rows?.get(m.id)?.amountSpent);
-      let dustOutput = quote.quoteAmountOut <= 0n;
-      if (!dustOutput && minOutEthWei > 0n) {
-        const markOut = marks.get(m.tokenOut);
-        if (markOut !== undefined && markOut.num > 0n && markOut.den > 0n) {
-          dustOutput = quote.quoteAmountOut * markOut.num < minOutEthWei * markOut.den;
+      const changedMarkTokens: string[] = [];
+      for (const [tok, prevRate] of prevSel.marks) {
+        const nextRate = marks.get(tok);
+        if (nextRate === undefined) {
+          prevSel.marks.delete(tok);
+          changedMarkTokens.push(tok);
+        } else if (prevRate.num !== nextRate.num || prevRate.den !== nextRate.den) {
+          prevSel.marks.set(tok, nextRate);
+          changedMarkTokens.push(tok);
         }
       }
-      if (partialFill || dustOutput) {
-        (dustExcludedIds ??= new Set()).add(m.id);
+      for (const [tok, nextRate] of marks) {
+        if (!prevSel.marks.has(tok)) {
+          prevSel.marks.set(tok, nextRate);
+          changedMarkTokens.push(tok);
+        }
       }
+      if (minOutEthWei > 0n) {
+        for (let t = 0; t < changedMarkTokens.length; t++) {
+          const bucket = indicesByTokenOut.get(changedMarkTokens[t]!);
+          if (bucket !== undefined) {
+            for (let k = 0; k < bucket.length; k++) markDirty(bucket[k]);
+          }
+        }
+      }
+    }
+
+    const { includedMask, dustExcludedSet } = prevSel;
+    let includedChanged = false;
+    for (let d = 0; d < dirtyIndices.length; d++) {
+      const idx = dirtyIndices[d]!;
+      const m = edgeMeta[idx]!;
+      const isHinted = screen?.hinted.has(m.id) === true;
+      const nextIncluded = (!m.scannerConsumes || isHinted || resolvedEdgeKeys.has(m.id)) ? 1 : 0;
+      if (includedMask[idx] !== nextIncluded) {
+        includedMask[idx] = nextIncluded;
+        includedChanged = true;
+      }
+      let nextDust = false;
+      if (nextIncluded === 1 && marks !== undefined) {
+        const quote = eth.mids.get(m.id);
+        if (quote !== undefined) {
+          const partialFill = isHinted
+            ? screen!.partialFilled.has(m.id)
+            : isPartialFillQuote(quote.quoteAmountIn, rows?.get(m.id)?.amountSpent);
+          let dustOutput = quote.quoteAmountOut <= 0n;
+          if (!dustOutput && minOutEthWei > 0n) {
+            const markOut = marks.get(m.tokenOut);
+            if (markOut !== undefined && markOut.num > 0n && markOut.den > 0n) {
+              dustOutput = quote.quoteAmountOut * markOut.num < minOutEthWei * markOut.den;
+            }
+          }
+          nextDust = partialFill || dustOutput;
+        }
+      }
+      if (nextDust) dustExcludedSet.add(m.id);
+      else dustExcludedSet.delete(m.id);
+    }
+
+    if (includedChanged) {
+      const rebuilt: TokenEdge[] = [];
+      for (let i = 0; i < edgeMeta.length; i++) {
+        if (includedMask[i] === 1) rebuilt.push(edgeMeta[i]!.edge);
+      }
+      edges = rebuilt;
+    } else {
+      edges = prevSel.selectedEdges;
+    }
+    dustExcludedIds = dustExcludedSet.size > 0 ? dustExcludedSet : undefined;
+    recentEdgeSelection = {
+      graphEdges,
+      sourceBlock: input.runtime.sourceBlock,
+      sourceBlockHash: input.runtime.sourceBlockHash,
+      generation: input.runtime.generation,
+      screenSeq: screen?.screenSeq,
+      hasMarks: marks !== undefined,
+      minOutEthWei,
+      resolvedEdgeKeys: resolvedEdgeKeysArray,
+      marks: prevSel.marks,
+      includedMask,
+      selectedEdges: edges,
+      dustExcludedSet,
+    };
+  } else {
+    const selectedMutable: TokenEdge[] = [];
+    const includedMask = frozenGraphEdges ? new Uint8Array(edgeMeta.length) : undefined;
+    const dustExcludedSet = new Set<string>();
+    for (let i = 0; i < edgeMeta.length; i++) {
+      const m = edgeMeta[i]!;
+      const isHinted = screen?.hinted.has(m.id) === true;
+      if (m.scannerConsumes && !isHinted && !resolvedEdgeKeys.has(m.id)) continue;
+      if (includedMask !== undefined) includedMask[i] = 1;
+      selectedMutable.push(m.edge);
+      if (marks !== undefined) {
+        const quote = eth.mids.get(m.id);
+        if (!quote) continue;
+        const partialFill = isHinted
+          ? screen!.partialFilled.has(m.id)
+          : isPartialFillQuote(quote.quoteAmountIn, rows?.get(m.id)?.amountSpent);
+        let dustOutput = quote.quoteAmountOut <= 0n;
+        if (!dustOutput && minOutEthWei > 0n) {
+          const markOut = marks.get(m.tokenOut);
+          if (markOut !== undefined && markOut.num > 0n && markOut.den > 0n) {
+            dustOutput = quote.quoteAmountOut * markOut.num < minOutEthWei * markOut.den;
+          }
+        }
+        if (partialFill || dustOutput) {
+          dustExcludedSet.add(m.id);
+        }
+      }
+    }
+    edges = selectedMutable;
+    dustExcludedIds = dustExcludedSet.size > 0 ? dustExcludedSet : undefined;
+    if (frozenGraphEdges && (screen === undefined || screen.screenSeq !== undefined)) {
+      recentEdgeSelection = {
+        graphEdges,
+        sourceBlock: input.runtime.sourceBlock,
+        sourceBlockHash: input.runtime.sourceBlockHash,
+        generation: input.runtime.generation,
+        screenSeq: screen?.screenSeq,
+        hasMarks: marks !== undefined,
+        minOutEthWei,
+        resolvedEdgeKeys: resolvedEdgeKeysArray,
+        marks: marks !== undefined ? new Map(marks) : new Map(),
+        includedMask: includedMask!,
+        selectedEdges: edges,
+        dustExcludedSet,
+      };
+    } else {
+      recentEdgeSelection = undefined;
     }
   }
   const selected = performance.now();
@@ -558,6 +799,101 @@ export function assertAtomicBlockScanRuntime(
   runtime: AdapterRuntimeSnapshot,
 ): void {
   assertAtomicRuntime(runtime);
+}
+
+function assertTrustedPublishedAtomicRuntime(runtime: AdapterRuntimeSnapshot): void {
+  const { graph, pricing, funding } = runtime;
+  assertEqualNumber("generation", [
+    runtime.generation,
+    graph.generation,
+    pricing.generation,
+    pricing.graph.generation,
+    funding.generation,
+  ]);
+  assertEqualNumber("source block", [
+    runtime.sourceBlock,
+    graph.sourceBlock,
+    pricing.sourceBlock,
+    pricing.graph.sourceBlock,
+    funding.sourceBlock,
+  ]);
+  assertEqualString("source block hash", [
+    runtime.sourceBlockHash,
+    graph.sourceBlockHash,
+    pricing.sourceBlockHash,
+    pricing.graph.sourceBlockHash,
+    funding.sourceBlockHash,
+  ]);
+  assertEqualString("graph id", [graph.id, pricing.graph.id]);
+  assertEqualString("graph edge hash", [graph.orderedEdgeHash, pricing.graph.orderedEdgeHash]);
+  assertEqualString("graph metadata hash", [graph.metadataHash, pricing.graph.metadataHash]);
+  assertEqualString("graph ownership hash", [graph.ownershipHash, pricing.graph.ownershipHash]);
+
+  const rawSource = pricing.rawMidSource;
+  if (
+    rawSource !== undefined &&
+    (!Number.isSafeInteger(rawSource.number) ||
+      rawSource.number < 0 ||
+      !Number.isSafeInteger(rawSource.generation) ||
+      rawSource.generation < 0 ||
+      !/^0x[0-9a-f]{64}$/i.test(rawSource.hash) ||
+      rawSource.number > pricing.sourceBlock ||
+      rawSource.generation > pricing.generation ||
+      (rawSource.number === pricing.sourceBlock &&
+        rawSource.hash.toLowerCase() !== pricing.sourceBlockHash.toLowerCase()))
+  ) {
+    throw new Error("production scanner rejected invalid startup raw reference source");
+  }
+
+  const coverage = pricing.coverage;
+  if (
+    coverage.expectedStateKeys.length !== coverage.resolvedStateKeys.length + coverage.unresolvedStateKeys.length ||
+    coverage.expectedReadKeys.length !== coverage.resolvedReadKeys.length + coverage.unresolvedReadKeys.length ||
+    coverage.expectedEdgeKeys.length !==
+      coverage.resolvedEdgeKeys.length + coverage.unresolvedEdgeKeys.length + coverage.unavailableEdgeKeys.length
+  ) {
+    throw new Error("production scanner rejected non-partitioned pricing coverage");
+  }
+  if (
+    pricing.coverageByReadKey.size !== coverage.expectedReadKeys.length ||
+    pricing.freshnessByReadKey.size !== coverage.resolvedReadKeys.length
+  ) {
+    throw new Error("production scanner rejected incomplete read-key coverage/freshness");
+  }
+  if (pricing.coverageByEdgeKey.size !== coverage.expectedEdgeKeys.length) {
+    throw new Error("production scanner rejected incomplete edge availability coverage");
+  }
+  const currentEnumMids = rawSource === undefined
+    ? pricing.mids
+    : (publishedEffectiveEnumerationMids(pricing) ?? effectiveEnumerationMids(pricing));
+  if (currentEnumMids.size !== coverage.resolvedEdgeKeys.length) {
+    throw new Error("production scanner rejected non-exact atomic mid coverage");
+  }
+
+  const fundingCoverage = funding.coverage;
+  if (
+    fundingCoverage.expectedKeys.length !== fundingCoverage.resolvedKeys.length + fundingCoverage.unresolvedKeys.length ||
+    funding.coverageByFundingId.size !== fundingCoverage.expectedKeys.length ||
+    funding.freshnessByFundingId.size !== fundingCoverage.resolvedKeys.length ||
+    funding.sources.size > fundingCoverage.resolvedKeys.length
+  ) {
+    throw new Error("production scanner rejected funding coverage/freshness");
+  }
+
+  if (runtime.completeness === "complete") {
+    assertCompleteCoverage("state keys", coverage.unresolvedStateKeys);
+    assertCompleteCoverage("read keys", coverage.unresolvedReadKeys);
+    assertCompleteCoverage("edge keys", coverage.unresolvedEdgeKeys);
+    assertCompleteCoverage("funding keys", fundingCoverage.unresolvedKeys);
+    if (pricing.incompleteFamilyIds.length > 0) {
+      throw new Error("complete runtime contains incomplete pricing families");
+    }
+  } else if (
+    pricing.incompleteFamilyIds.length === 0 &&
+    fundingCoverage.unresolvedKeys.length === 0
+  ) {
+    throw new Error("degraded runtime has no incomplete pricing family");
+  }
 }
 
 function assertAtomicRuntime(runtime: AdapterRuntimeSnapshot,

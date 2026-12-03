@@ -617,11 +617,19 @@ export function publishedEffectiveEnumerationMids(
 }
 
 export function ethViewStatistics(view: BlockScanEthView, thresholdBps: number) {
-  const above = view.signals.filter(s => aboveSpread(s.num, s.den, thresholdBps));
+  let signalPairsAboveThreshold = 0;
+  const tokensAbove = new Set<string>();
+  for (let i = 0; i < view.signals.length; i++) {
+    const s = view.signals[i]!;
+    if (aboveSpread(s.num, s.den, thresholdBps)) {
+      signalPairsAboveThreshold++;
+      tokensAbove.add(s.token);
+    }
+  }
   return { quotedDirections: view.quotes.length, referenceEthTokens: view.referenceEthPerRaw.size,
     incremental: workStats.get(view),
     comparableTokens: view.comparableTokens,
-    tokensAboveThreshold: new Set(above.map(s => s.token)).size,
-    signalPairsPerToken: view.signalPairsPerToken, allowRepeatedPools: view.allowRepeatedPools, signalPairsAboveThreshold: above.length,
+    tokensAboveThreshold: tokensAbove.size,
+    signalPairsPerToken: view.signalPairsPerToken, allowRepeatedPools: view.allowRepeatedPools, signalPairsAboveThreshold,
     thresholdBps, missingBuyReference: view.missingBuyReference, missingSellReference: view.missingSellReference };
 }

@@ -1,12 +1,15 @@
 import {discoverFamilyEventEdges} from './selector-family-event-discovery.mjs';
-import {filterPhysicallyValidDiscoveredEdges} from '../listener/src/searcher/live-conversion-physics.mjs';
+import {DEFAULT_CREDIT_SELECTORS, filterPhysicallyValidDiscoveredEdges} from '../listener/src/searcher/live-conversion-physics.mjs';
 
 const indirect=new Set(['caller-receipt-net-flow','subtree-net-flow','prepaid-and-subtree-net-flow']);
-export function composeFamilyObservations(legacy,frames,logs,rules,modules){
+export function composeFamilyObservations(legacy,frames,logs,rules,modules,extraCreditSelectors){
   if(!frames.some(f=>Object.hasOwn(rules,f.input?.slice(0,10))))return legacy;
   const rawOwned=discoverFamilyEventEdges(frames.map(f=>({...f,input:f.discoveryInput??f.input?.slice(0,10),
     output:f.discoveryOutput??null})),logs,rules,modules);
-  const owned=rawOwned.length>0?filterPhysicallyValidDiscoveredEdges(rawOwned,frames,logs):rawOwned;
+  const creditSelectors=new Set(DEFAULT_CREDIT_SELECTORS);
+  if(Array.isArray(extraCreditSelectors))for(const s of extraCreditSelectors)creditSelectors.add(String(s).toLowerCase());
+  for(const [sel,r] of Object.entries(rules))if(r?.domain==='credit')creditSelectors.add(sel.toLowerCase());
+  const owned=rawOwned.length>0?filterPhysicallyValidDiscoveredEdges(rawOwned,frames,logs,null,{creditSelectors}):rawOwned;
   const keep=legacy.filter(e=>{
     // A registered recognizer is authoritative even when evidence is missing.
     if(Object.hasOwn(rules,e.selector))return false;
