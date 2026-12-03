@@ -21,6 +21,7 @@ import {
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { deserialize } from 'node:v8';
 import {
   DEFAULT_PROTOCOL_ACCEPTANCE_ROOT,
   resolveUnifiedAcceptanceRuntimeInputs,
@@ -182,6 +183,38 @@ export async function fetchChainHead(rpcUrl) {
   return head;
 }
 
+function decodeContinuationFile(filePath) {
+  const bytes = readFileSync(filePath);
+  assert(bytes.length > 65 && bytes[64] === 10, `invalid continuation envelope: ${filePath}`);
+  return deserialize(bytes.subarray(65));
+}
+
+function resolveDiscoveryToBlockEnv({ acceptanceInputs, continuationDir, resumePrices }) {
+  if (resumePrices === '1') {
+    const currentPath = join(continuationDir, 'current.bin');
+    if (existsSync(currentPath)) {
+      const current = decodeContinuationFile(currentPath);
+      const baselineFile = current?.pointer?.baseline?.file;
+      if (typeof baselineFile === 'string' && /^baseline-[A-Za-z0-9._-]+\.bin$/.test(baselineFile)) {
+        const baselinePath = join(continuationDir, baselineFile);
+        if (existsSync(baselinePath)) {
+          const baseline = decodeContinuationFile(baselinePath);
+          const graphId = baseline?.pricing?.raw?.graph?.id;
+          const match = typeof graphId === 'string' ? graphId.match(/^blockscan:sql-edges:(\d+):/) : null;
+          if (match) {
+            return { SEARCHER_DISCOVERY_TO_BLOCK: match[1] };
+          }
+        }
+      }
+    }
+  }
+  const sqlInput = acceptanceInputs?.sqlInputPath ? readJsonSafe(acceptanceInputs.sqlInputPath) : null;
+  const swapsToBlock = Number.isSafeInteger(sqlInput?.swaps?.toBlock) ? sqlInput.swaps.toBlock : 0;
+  const anchorBlock = Number.isSafeInteger(acceptanceInputs?.tableAnchorBlock) ? acceptanceInputs.tableAnchorBlock : 0;
+  const pinned = Math.max(swapsToBlock, anchorBlock);
+  return pinned > 0 ? { SEARCHER_DISCOVERY_TO_BLOCK: String(pinned) } : {};
+}
+
 export function buildDryRunEnvironment({
   acceptanceInputs,
   runDir,
@@ -268,6 +301,11 @@ export function buildDryRunEnvironment({
     SEARCHER_BLOCKSCAN_STARTUP_CATCHUP_SOURCE: 'rpc',
     SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_ENABLED: resumePrices,
     SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR: join(runsDir, 'price-continuation'),
+    ...resolveDiscoveryToBlockEnv({
+      acceptanceInputs,
+      continuationDir: join(runsDir, 'price-continuation'),
+      resumePrices,
+    }),
     SEARCHER_BLOCKSCAN_MID_HISTORY_PATH: '',
     SEARCHER_EVENTS_PATH: join(runDir, 'events.jsonl'),
     SEARCHER_BLOCKSCAN_ROUTE_EVENTS_PATH: join(runDir, 'routes.jsonl'),
