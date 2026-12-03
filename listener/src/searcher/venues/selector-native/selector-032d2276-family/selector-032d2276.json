@@ -46,6 +46,7 @@
     ]
   },
   "binding": {
+    "stateBinding": {},
     "flow": {
       "version": 1,
       "steps": [
@@ -739,6 +740,23 @@
     }
   },
   "routes": {
+    "checks": [
+      {
+        "assert": {
+          "op": "not",
+          "args": [
+            {
+              "op": "sameAddress",
+              "args": [
+                "$descriptor.supplyToken",
+                "$descriptor.borrowToken"
+              ]
+            }
+          ]
+        },
+        "error": "fluid t1 identical tokens"
+      }
+    ],
     "directions": [
       {
         "id": "collateral-debt",
@@ -5820,9 +5838,7 @@
     },
     "risk": {
       "debtBpsCandidates": [
-        "8500",
-        "9500",
-        "10000"
+        "9990"
       ],
       "blocksPrefixInversion": true,
       "evidence": {

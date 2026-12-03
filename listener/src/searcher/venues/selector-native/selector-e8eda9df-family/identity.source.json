@@ -1,0 +1,33 @@
+{
+  "format": "identity-options/v1",
+  "selector": "0xe8eda9df",
+  "signature": "function deposit(address, uint256, address, uint16)",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_E8EDA9DF_ENABLED"
+  },
+  "options": [
+    {
+      "id": "aave-v3-deposit",
+      "tokenIn": "$scope.tokenIn",
+      "tokenOut": {
+        "call": "function getReserveData(address) view returns ((uint256,uint128,uint128,uint128,uint128,uint128,uint40,uint16,address,address,address,address,uint128,uint128,uint128))",
+        "args": [
+          "$scope.tokenIn"
+        ],
+        "tupleField": 8
+      }
+    },
+    {
+      "id": "aave-v2-deposit",
+      "tokenIn": "$scope.tokenIn",
+      "tokenOut": {
+        "call": "function getReserveData(address) view returns ((uint256,uint128,uint128,uint128,uint128,uint128,uint40,address,address,address,address,uint8))",
+        "args": [
+          "$scope.tokenIn"
+        ],
+        "tupleField": 7
+      }
+    }
+  ]
+}

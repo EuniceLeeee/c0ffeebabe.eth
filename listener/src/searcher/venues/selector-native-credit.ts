@@ -4,12 +4,14 @@ import { createCreditCaptureMaterialization } from "./capture-materialization.js
 import { compileDeclarativeCreditDomain } from "./declarative-credit-domain.js";
 import { assertDeclarativeExecutionSource, buildDeclarativeExecutionProgram, createDeclarativeProgramAction } from "./declarative-execution.js";
 import { compileDeclarativeReadFlow } from "./declarative-read-flow.js";
+import { compileDeclarativeValues } from "./declarative-values.js";
 import { projectDeclarativePrices, validateDeclarativePricingProjection } from "./declarative-pricing-projection.js";
 import { compileSelectorNativeExecutionFamily } from "./selector-native-family.js";
 import { createSelectorNativeRuntime, type SelectorNativeBindingProof } from "./selector-native-runtime.js";
 import { freezeSelectorNative } from "./selector-native-definition.js";
 import { normalizeSelectorNativeCreditDefinition, selectorNativeCreditExecutionDefinition, compileSelectorNativeCreditDiscovery } from "./selector-native-credit-definition.js";
 import { assertSource } from "./selector-execution-evidence.js";
+import { bindSelectorNativeMath } from "./selector-native-math.js";
 
 type Data = Record<string, any>;
 const same = (a: string, b: string) => getAddress(a) === getAddress(b);
@@ -29,7 +31,23 @@ export function compileSelectorNativeCreditFamily(raw: unknown): FamilyPlugin<"c
   validateDeclarativePricingProjection(definition.pricing.projection);
   const base = compileSelectorNativeExecutionFamily(executionDefinition) as any;
   const projection = compileSelectorNativeCreditDiscovery(definition), familyId = projection.manifest.familyId;
-  const runtime = createSelectorNativeRuntime(executionDefinition, executionDefinition.programs[0]!);
+  const runtimes = executionDefinition.programs.map(program => createSelectorNativeRuntime(executionDefinition, program));
+  const byKey = new Map(runtimes.map(runtime => [runtime.key, runtime]));
+  const runtimeFor = (descriptor: Data) => byKey.get(descriptor.programKey) ?? runtimes[0]!;
+  const sharedDoc: Record<string, any> = { abi: {}, constants: {}, expressions: {}, programs: {} };
+  for (const program of executionDefinition.programs) {
+    if (!program.values) continue;
+    for (const field of ["abi", "constants", "expressions", "programs"] as const) {
+      Object.assign(sharedDoc[field], program.values[field] ?? {});
+    }
+  }
+  const inputs = [...new Set(executionDefinition.programs.flatMap(p => Array.isArray(p.values?.inputs) ? p.values!.inputs : []))];
+  if (inputs.length) sharedDoc.inputs = inputs;
+  const sharedModels: Record<string, any> = {};
+  for (const program of executionDefinition.programs) {
+    if (program.math) Object.assign(sharedModels, bindSelectorNativeMath(program.math));
+  }
+  const sharedValues = compileDeclarativeValues(sharedDoc as any, {}, sharedModels);
   const policy = definition.credit.risk.proof, fn = FunctionFragment.from(policy.signature), abi = new Interface([fn]);
   if (fn.selector !== definition.selector || fn.format("sighash") !== FunctionFragment.from(definition.signature).format("sighash"))
     throw new Error("Credit position proof must bind the declared entry ABI");
@@ -37,6 +55,7 @@ export function compileSelectorNativeCreditFamily(raw: unknown): FamilyPlugin<"c
 
   function assertActiveBinding(descriptor: Data): void {
     if (checked.has(descriptor)) return;
+    const runtime = runtimeFor(descriptor);
     const proof = descriptor.proof as SelectorNativeBindingProof;
     const routes = base.routes.project({ descriptor }) as readonly Data[];
     if (routes.length !== 1 || routes[0]!.taxonomy.slotKind !== "lend") throw new Error("Credit requires one standing-position direction");
@@ -56,18 +75,58 @@ export function compileSelectorNativeCreditFamily(raw: unknown): FamilyPlugin<"c
         assertSource(result.source, proof.source);
         if (proof.transactionOrigin === undefined ? request.call.executionMode !== undefined && request.call.executionMode !== "top-level"
           : request.call.executionMode !== "impersonated-call-frame") throw new Error("Credit Ready actor mode changed");
-        const args = abi.decodeFunctionData(fn, request.call.data), output = abi.decodeFunctionResult(fn, result.data);
-        const collateral = at(args, policy.call.collateral), debt = at(args, policy.call.debt), position = at(output, policy.returns.position);
-        if (abi.encodeFunctionData(fn, args).toLowerCase() !== request.call.data.toLowerCase() ||
-            abi.encodeFunctionResult(fn, output).toLowerCase() !== result.data.toLowerCase() ||
-            at(args, policy.call.position) !== 0n || typeof collateral !== "bigint" || collateral <= 0n ||
-            typeof debt !== "bigint" || debt <= 0n || typeof position !== "bigint" || position <= 0n ||
-            at(output, policy.returns.collateral) !== collateral || at(output, policy.returns.debt) !== debt ||
-            !same(at(args, policy.call.recipient), actor)) throw new Error("Credit Ready position/amount/recipient mismatch");
+        const args = abi.decodeFunctionData(fn, request.call.data);
+        if (abi.encodeFunctionData(fn, args).toLowerCase() !== request.call.data.toLowerCase())
+          throw new Error("Credit Ready position return ABI mismatch");
+        let output: any = [];
+        if (fn.outputs.length === 0) {
+          if (result.data.toLowerCase() !== "0x") throw new Error("Credit Ready requires empty return data");
+        } else {
+          output = abi.decodeFunctionResult(fn, result.data);
+          if (abi.encodeFunctionResult(fn, output).toLowerCase() !== result.data.toLowerCase())
+            throw new Error("Credit Ready position return ABI mismatch");
+        }
         const balances = request.overrideIntent.tokenBalances;
-        if (request.overrideIntent.nativeBalanceWei !== undefined || balances?.length !== 1 ||
-            !same(balances[0]!.token, route.tokenIn) || balances[0]!.amount !== collateral)
-          throw new Error("Credit Ready collateral preparation mismatch");
+        let collateral: bigint, debt: bigint;
+        if (policy.profile === "new-position-return-and-effects-v1") {
+          collateral = at(args, policy.call.collateral);
+          debt = at(args, policy.call.debt);
+          const position = at(output, policy.returns.position);
+          if (at(args, policy.call.position) !== 0n || typeof collateral !== "bigint" || collateral <= 0n ||
+              typeof debt !== "bigint" || debt <= 0n || typeof position !== "bigint" || position <= 0n ||
+              at(output, policy.returns.collateral) !== collateral || at(output, policy.returns.debt) !== debt ||
+              !same(at(args, policy.call.recipient), actor)) throw new Error("Credit Ready position/amount/recipient mismatch");
+          if (request.overrideIntent.nativeBalanceWei !== undefined || balances?.length !== 1 ||
+              !same(balances[0]!.token, route.tokenIn) || balances[0]!.amount !== collateral)
+            throw new Error("Credit Ready collateral preparation mismatch");
+        } else {
+          if (request.overrideIntent.nativeBalanceWei !== undefined || balances?.length !== 1 ||
+              !same(balances[0]!.token, route.tokenIn) || typeof balances[0]!.amount !== "bigint" || balances[0]!.amount <= 0n)
+            throw new Error("Credit Ready collateral preparation mismatch");
+          collateral = balances[0]!.amount;
+          const outRows = result.effects?.tokenDeltas?.filter(row => same(row.token, route.tokenOut) && same(row.account, actor));
+          const observedDebt = outRows?.length === 1 ? outRows[0]!.delta : undefined;
+          if (typeof observedDebt !== "bigint" || observedDebt <= 0n)
+            throw new Error("Credit Ready standing-borrow requires positive debt receipt");
+          debt = observedDebt;
+          if (policy.call.debt !== undefined) {
+            if (at(args, policy.call.debt) !== debt) throw new Error("Credit Ready borrow calldata debt mismatch");
+          } else if (!policy.call.debtCandidates!.some((path: readonly number[]) => at(args, path) === debt)) {
+            throw new Error("Credit Ready borrow calldata lacks matching debt amount");
+          }
+          if (policy.call.position !== undefined && at(args, policy.call.position) !== 0n)
+            throw new Error("Credit Ready standing-borrow requires position id 0");
+          if (policy.call.recipient !== undefined && !same(at(args, policy.call.recipient), actor))
+            throw new Error("Credit Ready standing-borrow recipient mismatch");
+          if (policy.call.onBehalf !== undefined && !same(at(args, policy.call.onBehalf), actor))
+            throw new Error("Credit Ready standing-borrow onBehalf mismatch");
+          if (policy.returns?.position !== undefined) {
+            const position = at(output, policy.returns.position);
+            if (typeof position !== "bigint" || position <= 0n) throw new Error("Credit Ready position return mismatch");
+          }
+          if (policy.returns?.debt !== undefined && at(output, policy.returns.debt) !== debt)
+            throw new Error("Credit Ready debt return mismatch");
+        }
         for (const [token, delta] of [[route.tokenIn, -collateral], [route.tokenOut, debt]] as const) {
           const rows = result.effects?.tokenDeltas?.filter(row => same(row.token, token) && same(row.account, actor));
           if (!request.observeTokenBalances?.some(row => same(row.token, token) && typeof row.account !== "string" && row.account.kind === "executor") ||
@@ -93,14 +152,15 @@ export function compileSelectorNativeCreditFamily(raw: unknown): FamilyPlugin<"c
       descriptor: { ...input.descriptor.bound.descriptor, instanceKey: input.descriptor.instanceKey },
       route: { ...inner, ...input.route } };
   }
-  const credit = compileDeclarativeCreditDomain(definition.credit, runtime.values, {
-    assertInvocation: input => { mapped(input); }, environment: input => runtime.environment(mapped(input)),
+  const credit = compileDeclarativeCreditDomain(definition.credit, sharedValues, {
+    assertInvocation: input => { mapped(input); },
+    environment: input => runtimeFor(input.descriptor).environment(mapped(input)),
   });
-  const flow = compileDeclarativeReadFlow(definition.pricing.flow, runtime.values);
+  const flow = compileDeclarativeReadFlow(definition.pricing.flow, sharedValues);
   function pricingEnvironment(input: Data): Data {
     const descriptor = input.descriptor.instance, routes = input.routes ?? input.descriptor.routes;
     if (!Array.isArray(routes) || routes.length !== 1) throw new Error("Credit pricing requires one bound direction");
-    return runtime.environment({ ...mapped({ ...input, descriptor, route: routes[0] }), routes });
+    return runtimeFor(descriptor).environment({ ...mapped({ ...input, descriptor, route: routes[0] }), routes });
   }
   const current = {
     requirements: (input: Data) => flow.program.requirements(pricingEnvironment(input) as any),
@@ -117,39 +177,61 @@ export function compileSelectorNativeCreditFamily(raw: unknown): FamilyPlugin<"c
       const env = pricingEnvironment({ ...input, source });
       const snapshot = flow.complete(env as any, input.initialResults, input.dependentEvidence).decode() as Data;
       assertSource(snapshot.source, source);
-      runtime.values.run(definition.pricing.projection.checks, { ...env, snapshot });
+      sharedValues.run(definition.pricing.projection.checks, { ...env, snapshot });
       return freezeSelectorNative(snapshot);
     },
     deriveMids(input: Data) {
       const env = pricingEnvironment(input);
-      runtime.values.run(definition.pricing.projection.checks, env);
+      sharedValues.run(definition.pricing.projection.checks, env);
       const mids = projectDeclarativePrices({ domain: "protocol", routes: input.routes, unavailable: new Map(),
-        rows: runtime.values.evaluate(definition.pricing.projection.rows, env) });
+        rows: sharedValues.evaluate(definition.pricing.projection.rows, env) });
       return new Map([...mids].map(([key, mid]) => [key, { ...mid,
         edges: mid.edges?.map(edge => ({ ...edge, edgeKind: "credit", leavesStandingPosition: true })) }]));
     },
   };
+  const stepSignatures = executionDefinition.programs.flatMap(program =>
+    program.execution?.steps?.flatMap((step: Data) => step.static !== true && typeof step.call?.signature === "string"
+      ? [step.call.signature] : []) ?? []);
+  const traceCalls = [...new Set([definition.signature, ...stepSignatures])].map(signature => ({ signature }));
   const actionId = `${familyId}:call`, action = createDeclarativeProgramAction({ adapterId: actionId,
     lineage: `custom-credit:${familyId}`, edgeKind: "credit", action: "borrow", canSendValue: false,
-    leavesStandingPositionDefault: true } as any, [{ signature: definition.signature }]);
+    leavesStandingPositionDefault: true } as any, traceCalls);
   const { protocol: _protocol, ...shared } = base;
   return { ...shared, manifest: projection.manifest,
     capture: createCreditCaptureMaterialization({ familyId, discovery: base.discovery }),
     identity: { ...base.identity, variants: base.identity.variants.map((variant: Data) => ({ ...variant,
       decide(input: Data) { const decision = variant.decide(input); if (decision.status === "verified") assertActiveBinding(decision.identity.descriptor); return decision; } })) },
-    routes: { ...base.routes, projectGraph(input: Data) {
-      assertActiveBinding(input.descriptor);
-      const { executionVerification: _verification, ...graph } = base.routes.projectGraph(input);
-      return graph;
-    } },
+    routes: {
+      ...base.routes,
+      pricingPools(input: Data) {
+        assertActiveBinding(input.descriptor);
+        base.routes.projectGraph({ descriptor: input.descriptor, route: input.route });
+        const resource = input.route.resource;
+        if (!resource || input.route.resources) {
+          throw new Error("credit route requires a single bound physical resource");
+        }
+        return Object.freeze([Object.freeze({
+          poolAddress: resource.target,
+          resourceKey: input.route.resourceKey,
+          ...(resource.poolId === undefined ? {} : { poolId: resource.poolId }),
+          ...(resource.poolNamespace === undefined ? {} : { poolNamespace: resource.poolNamespace }),
+        })]);
+      },
+      projectGraph(input: Data) {
+        assertActiveBinding(input.descriptor);
+        const { executionVerification: _verification, ...graph } = base.routes.projectGraph(input);
+        return graph;
+      },
+    },
     pricing: { ...base.pricing, refreshPolicy: "each-block", current,
       ...(definition.pricing.liveState === undefined ? {} : { liveStateProjection: { project: (input: Data) =>
-        freezeSelectorNative(runtime.values.evaluate(definition.pricing.liveState, pricingEnvironment(input))) } }) },
+        freezeSelectorNative(sharedValues.evaluate(definition.pricing.liveState, pricingEnvironment(input))) } }) },
     exact: { methods(input: Data) { mapped(input); return []; },
       cacheCompatibilityProjection(input: Data) { mapped(input); return [input.descriptor.bindingFingerprint, "credit-risk-proof"]; } },
     execution: { runtimeProjection: () => ({ allowanceSpender: null, prewarmQuoteCalls: [] }),
       buildFragment(input: Data) {
         const env = mapped(input), evidence = input.exactEvidence;
+        const runtime = runtimeFor(input.descriptor);
         if (!credit.verifyExecutionEvidence(input, evidence)) throw new Error("Credit execution requires issuer-bound risk proof");
         if (input.amountIn <= 0n || input.amountIn > MaxUint256 || input.quotedAmountOut <= 0n || input.quotedAmountOut > MaxUint256 ||
             input.minAmountOut <= 0n || input.minAmountOut > input.quotedAmountOut) throw new Error("Credit execution amount bounds");

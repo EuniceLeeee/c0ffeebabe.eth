@@ -322,8 +322,16 @@ class LogicalRouteIndex {
   }
 }
 
+export interface SqlExtraPoolTouch {
+  readonly poolAddress: string;
+  readonly poolId?: string | null;
+  readonly poolNamespace?: string | null;
+  readonly activity?: PoolActivityRule;
+}
+
 interface OwnedSqlEdgeMeta {
   readonly poolKey: string;
+  readonly extraPoolKeys?: readonly string[];
   readonly trialPolicies: ReadonlyMap<string, "on-touch" | "each-block"> | undefined;
   readonly allEachBlock: boolean;
   readonly periodicPrivate: ReadonlySet<string> | undefined;
@@ -360,7 +368,9 @@ export class StrictProductionRuntimeRoot {
   readonly #instanceIndexesByKey: ReadonlyMap<string, readonly number[]>;
   readonly #pricingIndex: StrictReadyPricingIndex;
   readonly #poolLegs: PoolLegRefreshIndex;
+  readonly #extraSqlPoolLegs?: PoolLegRefreshIndex;
   readonly #sqlPricePools=new Map<string,string>();
+  readonly #sqlExtraPricePools=new Map<string,readonly string[]>();
   readonly #sqlEdgeIdsByPoolKey=new Map<string,string[]>();
   readonly #potentialPerBlockEdgeIds=new Set<string>();
   readonly #verifiedOwnedGraphs=new WeakSet<readonly TokenEdge[]>();
@@ -385,6 +395,7 @@ export class StrictProductionRuntimeRoot {
     readonly paidAliases?: ReadonlyMap<string,ReadonlyMap<string,string>>;
     readonly poolLogScopes?: PoolLogScopes;
     readonly sqlPoolActivity?: ReadonlyMap<string, PoolActivityRule>;
+    readonly sqlExtraPoolTouches?: ReadonlyMap<string, readonly SqlExtraPoolTouch[]>;
     readonly historicalAssetLogActors?:NonNullable<BlockTouchedStateKeyResolver["rankAssetActors"]>;
     readonly readyInstances: readonly PreparedFamilyInstance[];
     readonly readyFundingAssets: readonly StrictReadyFundingAsset[];
@@ -556,6 +567,7 @@ export class StrictProductionRuntimeRoot {
     const radarAssets = new Set<string>();
     const radarPoolBuilders = new Map<string, { readonly selectors: Set<string>; readonly legIds: Set<string> }>();
     if(logical){
+      const extraPoolLegs:PoolLegBinding[]=[];
       for(const [variant,rawKey] of this.#pricingIndex.stateKeyByEdgeKey)
         if(perBlockRefreshStateKeys.has(rawKey))this.#periodicPrivate.add(variant);
       for(const [id,e] of logical.publicEdges){
@@ -568,6 +580,35 @@ export class StrictProductionRuntimeRoot {
         let poolEdgeIds=this.#sqlEdgeIdsByPoolKey.get(poolKey);
         if(!poolEdgeIds){poolEdgeIds=[];this.#sqlEdgeIdsByPoolKey.set(poolKey,poolEdgeIds);}
         poolEdgeIds.push(id);
+        const rawExtras=input.sqlExtraPoolTouches?.get(id);
+        let extraPoolKeys:readonly string[]|undefined;
+        if(rawExtras?.length){
+          const seenExtra=new Set<string>([poolKey]);
+          const collectedKeys:string[]=[];
+          for(const extra of rawExtras){
+            const addr=extra.poolAddress?.toLowerCase();
+            if(!addr||!/^0x[0-9a-f]{40}$/.test(addr)||/^0x0{40}$/.test(addr))continue;
+            const extraKey=touchedPoolKey(addr,extra.poolId??null);
+            if(seenExtra.has(extraKey))continue;
+            seenExtra.add(extraKey);
+            collectedKeys.push(extraKey);
+            extraPoolLegs.push({
+              legId:id,
+              stateKey:e.stateResourceKey,
+              poolAddress:addr,
+              poolId:extra.poolId??null,
+              poolNamespace:extra.poolNamespace??null,
+              activity:extra.poolId!=null?(extra.activity??{on:["pool-id-event"],assets:[]}):extra.activity,
+            });
+            let depEdgeIds=this.#sqlEdgeIdsByPoolKey.get(extraKey);
+            if(!depEdgeIds){depEdgeIds=[];this.#sqlEdgeIdsByPoolKey.set(extraKey,depEdgeIds);}
+            if(!depEdgeIds.includes(id))depEdgeIds.push(id);
+          }
+          if(collectedKeys.length>0){
+            extraPoolKeys=Object.freeze(collectedKeys);
+            this.#sqlExtraPricePools.set(id,extraPoolKeys);
+          }
+        }
         radarAssets.add(e.tokenIn.toLowerCase());
         radarAssets.add(e.tokenOut.toLowerCase());
         const selectorMatch = /^execution:(0x[0-9a-f]{8}):/i.exec(e.adapterId);
@@ -599,9 +640,10 @@ export class StrictProductionRuntimeRoot {
         if(allEachBlock||periodicPrivate!==undefined||(trial!==undefined&&[...trial.values()].some(p=>p==="each-block"))){
           this.#potentialPerBlockEdgeIds.add(id);
         }
-        this.#ownedSqlEdgeMeta.set(e,Object.freeze({poolKey,trialPolicies:trial,allEachBlock,periodicPrivate}));
+        this.#ownedSqlEdgeMeta.set(e,Object.freeze({poolKey,...(extraPoolKeys?{extraPoolKeys}:{}),trialPolicies:trial,allEachBlock,periodicPrivate}));
       }
       this.#poolLegs=publishedPoolLegIndex(poolLegs);
+      if(extraPoolLegs.length>0)this.#extraSqlPoolLegs=new PoolLegRefreshIndex(extraPoolLegs,false);
     } else this.#poolLegs=new PoolLegRefreshIndex(poolLegs);
     this.#poolLogScopes=input.poolLogScopes;
     const fundingAssetsByFamily = new Map<FamilyId, Map<string, StrictReadyFundingAsset>>();
@@ -678,7 +720,11 @@ export class StrictProductionRuntimeRoot {
 
   /** Read-only routing metadata for isolated activity diagnostics. */
   blockTouchedDependencyAddresses(): readonly string[] {
-    return Object.freeze([...new Set([...this.#mutationIndexesByDependency.keys(),...this.#poolLegs.addresses])]);
+    return Object.freeze([...new Set([
+      ...this.#mutationIndexesByDependency.keys(),
+      ...this.#poolLegs.addresses,
+      ...(this.#extraSqlPoolLegs?.addresses ?? []),
+    ])]);
   }
 
   /** Physical pool observations only. A pool may have more than one published
@@ -686,8 +732,22 @@ export class StrictProductionRuntimeRoot {
   sqlPoolTouches(observation: Parameters<BlockTouchedStateKeyResolver>[0]) {
     if(!this.#logical)throw Error("SQL pool touches require a SQL startup graph");
     const h=observePoolLegRefresh(this.#poolLegs,observation,this.#poolLogScopes);
-    return {directPools:h.directPools,poolKeys:h.directStateKeys,touchedPoolKeys:h.touchedPoolKeys,legIds:h.directLegIds,
-      unresolvedManagers:h.fallbackManagers,fallbackLegIds:h.fallbackLegIds};
+    const extra=this.#extraSqlPoolLegs?observePoolLegRefresh(this.#extraSqlPoolLegs,observation,this.#poolLogScopes):undefined;
+    if(!extra||!extra.directLegIds.length){
+      return {directPools:h.directPools,poolKeys:h.directStateKeys,touchedPoolKeys:h.touchedPoolKeys,legIds:h.directLegIds,
+        unresolvedManagers:h.fallbackManagers,fallbackLegIds:h.fallbackLegIds};
+    }
+    const poolMap=new Map<string,{poolAddress:string;poolId?:string}>();
+    for(const p of h.directPools)poolMap.set(touchedPoolKey(p.poolAddress,p.poolId),p);
+    for(const p of extra.directPools)poolMap.set(touchedPoolKey(p.poolAddress,p.poolId),p);
+    return {
+      directPools:[...poolMap.values()],
+      poolKeys:[...new Set([...h.directStateKeys,...extra.directStateKeys])],
+      touchedPoolKeys:[...new Set([...h.touchedPoolKeys,...extra.touchedPoolKeys])],
+      legIds:[...new Set([...h.directLegIds,...extra.directLegIds])],
+      unresolvedManagers:h.fallbackManagers,
+      fallbackLegIds:h.fallbackLegIds,
+    };
   }
 
   /** Stable per Ready root: the reader's derived cache cannot cross this binding. */
@@ -696,11 +756,14 @@ export class StrictProductionRuntimeRoot {
     const address = observation.kind === "log" ? observation.address : observation.target;
     const indexes = this.#mutationIndexesByDependency.get(address.toLowerCase());
     const pool=observePoolLegRefresh(this.#poolLegs,observation,this.#poolLogScopes);
+    const extra=this.#logical&&this.#extraSqlPoolLegs?observePoolLegRefresh(this.#extraSqlPoolLegs,observation,this.#poolLogScopes):undefined;
+    const hitLegIds=extra?.directLegIds.length?[...new Set([...pool.legIds,...extra.directLegIds])]:pool.legIds;
+    const hitPoolKeys=extra?.touchedPoolKeys.length?[...new Set([...pool.touchedPoolKeys,...extra.touchedPoolKeys])]:pool.touchedPoolKeys;
     // The wider set still belongs to Exact/receipt policy. Enumeration's
     // market keys require an actually identified physical pool.
-    physicalHit?.(pool.legIds,pool.touchedPoolKeys);
+    physicalHit?.(hitLegIds,hitPoolKeys);
     countHit?.(pool);
-    if (indexes === undefined && !pool.legIds.length) return [];
+    if (indexes === undefined && !hitLegIds.length) return [];
     const source = Object.freeze({ ...block, generation: this.#readySource.generation });
     assertCanonicalSource(source);
     const currentObservation: UnifiedObservation = { ...observation, source };
@@ -710,7 +773,7 @@ export class StrictProductionRuntimeRoot {
       for (const key of keys) touched.add(key.toLowerCase());
     }
     const published=this.#logical?.translate(touched,"public")??touched;
-    for(const key of this.#logical?pool.legIds:pool.stateKeys)published.add(key);
+    for(const key of this.#logical?hitLegIds:pool.stateKeys)published.add(key);
     return [...published];
     }) as BlockTouchedStateKeyResolver, {
       poolTouchCounts:()=>this.#logical?this.#poolTouchCounts:undefined,
@@ -729,12 +792,17 @@ export class StrictProductionRuntimeRoot {
       passiveStateKeys: (addresses: readonly string[], block: { readonly number: number; readonly hash: string },countHit?:(hit:PhysicalHit)=>void,physicalHit?:(ids:readonly string[],poolKeys?:readonly string[])=>void): readonly string[] => {
         assertCanonicalSource({ ...block, generation: this.#readySource.generation });
         const pool=observePoolBalanceRefresh(this.#poolLegs,addresses);
-        physicalHit?.(pool.legIds,pool.touchedPoolKeys);
+        const extra=this.#logical&&this.#extraSqlPoolLegs
+          ? observePoolBalanceRefresh(this.#extraSqlPoolLegs,addresses.filter(a=>!this.#extraSqlPoolLegs!.isManager(a)))
+          : undefined;
+        const hitLegIds=extra?.directLegIds.length?[...new Set([...pool.legIds,...extra.directLegIds])]:pool.legIds;
+        const hitPoolKeys=extra?.touchedPoolKeys.length?[...new Set([...pool.touchedPoolKeys,...extra.touchedPoolKeys])]:pool.touchedPoolKeys;
+        physicalHit?.(hitLegIds,hitPoolKeys);
         countHit?.(pool);
         const keys = new Set<string>();
         for (const address of addresses) for (const key of this.#passiveStateKeysByDependency.get(address.toLowerCase()) ?? []) keys.add(key);
         const published=this.#logical?.translate(keys,"public")??keys;
-        for(const key of this.#logical?pool.legIds:pool.stateKeys)published.add(key);
+        for(const key of this.#logical?hitLegIds:pool.stateKeys)published.add(key);
         return [...published];
       },
     }));
@@ -1151,7 +1219,7 @@ export class StrictProductionRuntimeRoot {
     const reasonFor=(edge:TokenEdge,verifiedVariant?:string):"pool"|"per-block"|"unverified"|undefined=>{
       const meta=this.#ownedSqlEdgeMeta.get(edge);
       if(meta!==undefined){
-        if(scope.touchedPoolKey(meta.poolKey))return "pool";
+        if(scope.touchedPoolKey(meta.poolKey)||meta.extraPoolKeys?.some(k=>scope.touchedPoolKey(k)))return "pool";
         if(meta.trialPolicies!==undefined){
           if(verifiedVariant===undefined)return meta.allEachBlock?"per-block":undefined;
           const policy=meta.trialPolicies.get(verifiedVariant);
@@ -1164,7 +1232,7 @@ export class StrictProductionRuntimeRoot {
       const id=edge.canonicalEdgeId,owned=id&&logical.publicEdges.get(id),key=id&&this.#sqlPricePools.get(id);
       if(!id||!owned||!key||(owned!==edge&&(edgeBindingFingerprint(owned)!==edgeBindingFingerprint(edge)||
         blockScanEdgeMetadataFingerprint(owned)!==blockScanEdgeMetadataFingerprint(edge))))return "unverified";
-      if(scope.touchedPoolKey(key))return "pool";
+      if(scope.touchedPoolKey(key)||this.#sqlExtraPricePools.get(id)?.some(k=>scope.touchedPoolKey(k)))return "pool";
       const trial=this.#trialMarkets.get(id);
       if(trial){
         if(verifiedVariant===undefined)return [...trial.values()].every(p=>p==="each-block")?"per-block":undefined;
@@ -1203,8 +1271,9 @@ export class StrictProductionRuntimeRoot {
       // Diagnostic only: legacy execution safety may explicitly consider an
       // unallocated manager balance/event. Never report it as a proven pool.
       hasUnscopedPoolEvidence:(edge:TokenEdge)=>{
-        const id=edge.canonicalEdgeId,key=this.#ownedSqlEdgeMeta.get(edge)?.poolKey??(id?this.#sqlPricePools.get(id):undefined);
-        return !!id&&!!key&&scope.poolDirty(id)&&!scope.touchedPoolKey(key);
+        const id=edge.canonicalEdgeId,meta=this.#ownedSqlEdgeMeta.get(edge),key=meta?.poolKey??(id?this.#sqlPricePools.get(id):undefined);
+        const extraKeys=meta?.extraPoolKeys??(id?this.#sqlExtraPricePools.get(id):undefined);
+        return !!id&&!!key&&scope.poolDirty(id)&&!scope.touchedPoolKey(key)&&!extraKeys?.some(k=>scope.touchedPoolKey(k));
       }});
   }
 
@@ -1775,11 +1844,16 @@ export class StrictProductionRuntimeSession {
   creditDebtBpsCandidates(path: { readonly edges: readonly TokenEdge[] }): readonly bigint[] {
     for (const edge of path.edges) {
       if(this.#logical&&!this.blocksPrefixInversion(edge))continue;
-      const route = this.#resolve(edge);
+      let variantId: string | undefined;
+      if (this.#logical) {
+        variantId = this.#selected(edge);
+        if (variantId === undefined) {
+          variantId = this.executionVariantIds(edge)[0];
+          if (variantId === undefined) continue;
+        }
+      }
+      const route = this.#resolve(edge, variantId);
       if (route.kind !== "credit") continue;
-      // Amount-capable Credit uses the same default Exact program as its
-      // effective row. Legacy risk-only Families retain their explicit grid.
-      if (isPricedFamily(route.family)) continue;
       const plugin = route.family.plugin;
       if (plugin.manifest.domain !== "credit") {
         throw new Error("strict Credit binding escaped its domain");
@@ -1788,8 +1862,9 @@ export class StrictProductionRuntimeSession {
         readonly credit: {
           readonly risk: { readonly debtBpsCandidates: readonly bigint[] };
         };
-      }).credit.risk;
-      return Object.freeze([...risk.debtBpsCandidates]);
+      }).credit?.risk;
+      if (isPricedFamily(route.family) && !(risk && risk.debtBpsCandidates.length > 0)) continue;
+      if (risk && risk.debtBpsCandidates.length > 0) return Object.freeze([...risk.debtBpsCandidates]);
     }
     return Object.freeze([0n]);
   }

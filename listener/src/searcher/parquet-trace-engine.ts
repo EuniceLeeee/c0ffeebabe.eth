@@ -24,7 +24,7 @@ export {
 import {
   WETH_DEPOSIT_TOPIC,
   WETH_WITHDRAWAL_TOPIC,
-} from "./physical-non-conversion-core.mjs";
+} from "./live-conversion-physics.mjs";
 import {
   GCS_SECRET_PLACEHOLDER,
   streamDuckDbJsonLines,
@@ -45,7 +45,7 @@ const repoRoot = path.resolve(listenerDir, "..");
 const workerScriptPath = path.join(__dirname, "parquet-trace-worker.mjs");
 
 export const DEFAULT_PARQUET_STORE_URI =
-  process.env.MEV_PARQUET_STORE_URI ?? "gs://contract_yoyo/mev-parquet-store/eth-mainnet-raw";
+  process.env.MEV_PARQUET_STORE_URI ?? "gs://contract_yoyo_use4/mev-parquet-store/eth-mainnet-raw";
 
 const sha256 = (data: string | Buffer): string =>
   createHash("sha256").update(data).digest("hex");
@@ -303,10 +303,10 @@ async function loadSegmentShardIndex(
   seg: ParquetSegmentMeta,
 ): Promise<{ uriPrefix: string; entries: readonly ParquetShardEntry[] }> {
   const isLocalStore = !storeUri.startsWith("gs://");
-  const effectivePrefix = isLocalStore ? path.join(storeUri, seg.id) : seg.uriPrefix;
+  const effectivePrefix = isLocalStore ? path.join(storeUri, seg.id) : joinUri(storeUri, seg.id);
   const effectiveIndexUri = isLocalStore
     ? path.join(effectivePrefix, "_shard-index.json")
-    : seg.indexUri;
+    : joinUri(effectivePrefix, "_shard-index.json");
 
   const cached = shardIndexMemCache.get(seg.indexSha256 + "|" + effectivePrefix);
   if (cached) return { uriPrefix: effectivePrefix, entries: cached };
@@ -1539,6 +1539,7 @@ export async function runParquetCombinedEdgesAndCensus(options: {
   readonly storeUri?: string;
   readonly augmentedEdgeSql: string;
   readonly selectors: readonly string[];
+  readonly edgeSelectors?: readonly string[];
   readonly allSelectors?: boolean;
   readonly winFrom: number;
   readonly winTo: number;
@@ -1567,6 +1568,9 @@ export async function runParquetCombinedEdgesAndCensus(options: {
   const isCloud = isCloudParquetStoreUri(storeUri);
   const allSelectors = options.allSelectors === true;
   const sortedSelectors = [...new Set(options.selectors.map((s) => s.toLowerCase()))].sort();
+  const sortedEdgeSelectors = options.edgeSelectors
+    ? [...new Set(options.edgeSelectors.map((s) => s.toLowerCase()))].sort()
+    : undefined;
   assert(allSelectors || sortedSelectors.length > 0, "runParquetCombinedEdgesAndCensus requires >= 1 selector unless allSelectors=true");
   const uncoveredLimit = options.uncoveredLimit ?? 200;
   const includePhysicalExclusion = options.includePhysicalExclusion ?? true;
@@ -1592,6 +1596,7 @@ export async function runParquetCombinedEdgesAndCensus(options: {
     sortedSelectors.map((s) => [
       s,
       {
+        ...(includePhysicalExclusion ? { censusSchemaVersion: 2 } : {}),
         selectorTxCount: 0,
         coveredTxCount: 0,
         ...(includePhysicalExclusion ? { rawFullyCoveredTxCount: 0 } : {}),
@@ -1653,10 +1658,11 @@ export async function runParquetCombinedEdgesAndCensus(options: {
         selectBodySql,
         whereSql,
         threads: 2,
-        filesPerStatement: 2,
+        filesPerStatement: 4,
         remoteSecretPlaceholder: true,
       }),
       selectors: sortedSelectors,
+      ...(sortedEdgeSelectors !== undefined ? { edgeSelectors: sortedEdgeSelectors } : {}),
       allSelectors,
       uncoveredLimit,
       hasExecutionParams: plan.hasExecutionParams,
@@ -1675,19 +1681,20 @@ export async function runParquetCombinedEdgesAndCensus(options: {
       },
       getGcsToken: (force) => getGcsBearerToken(force),
       config: options.colabConfig,
+      onStageResult: (_stageIdx, st) => {
+        for (const r of st.results ?? []) {
+          foldBatchResult(r as { edges: UpstreamEdgeRow[]; census: Record<string, SelectorTxCensusEntry> });
+        }
+      },
     });
     colabSession = colabRes.colabSession;
-    for (const st of colabRes.stages) {
-      for (const r of st.results ?? []) {
-        foldBatchResult(r as { edges: UpstreamEdgeRow[]; census: Record<string, SelectorTxCensusEntry> });
-      }
-    }
   } else {
     type EdgesTask = {
       batch: readonly string[];
       mode: string;
       duckdbSql?: string;
       selectors: readonly string[];
+      edgeSelectors?: readonly string[];
       allSelectors: boolean;
       uncoveredLimit: number;
       hasExecutionParams: boolean;
@@ -1698,6 +1705,7 @@ export async function runParquetCombinedEdgesAndCensus(options: {
       batch,
       mode: options.censusOnly ? "census_only" : "edges_and_census",
       selectors: sortedSelectors,
+      ...(sortedEdgeSelectors !== undefined ? { edgeSelectors: sortedEdgeSelectors } : {}),
       allSelectors,
       uncoveredLimit,
       hasExecutionParams: plan.hasExecutionParams,

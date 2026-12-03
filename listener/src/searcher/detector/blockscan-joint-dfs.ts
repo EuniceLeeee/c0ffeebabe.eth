@@ -1,6 +1,6 @@
 import { aboveSpread, resolvePairedEnumerationOptions, type DfsQuote,
   type PairedEnumerationInput } from "./blockscan-paired-dfs.js";
-import { selectTopHopTokens } from "./blockscan-hop-quotes.js";
+import { cachedDfsQuoteFloats, selectTopHopTokens } from "./blockscan-hop-quotes.js";
 
 interface IndexedQuote {
   readonly quote: DfsQuote;
@@ -77,8 +77,9 @@ export function enumerateJointDfs(input: PairedEnumerationInput) {
     byId.set(quote.id, edges.length);
     const valNum = quote.value?.num ?? 1n;
     const valDen = quote.value?.den ?? 1n;
-    const valFloat = Number(valNum) / Number(valDen);
-    const quoteFloat = Number(quote.num) / Number(quote.den);
+    const memoFloats = cachedDfsQuoteFloats(quote);
+    const valFloat = quote.value !== null ? memoFloats.val : 1;
+    const quoteFloat = memoFloats.rate;
     edges.push({
       quote,
       from: intern(tokens, quote.tokenIn),

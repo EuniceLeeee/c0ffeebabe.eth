@@ -39,9 +39,10 @@ for (const spec of BATCH1) {
 
     const def = normalize(compiled);
     const isMultiExec = spec.tag === "de0e9a3e" || spec.tag === "ea598cb0" || spec.tag === "db006a75";
+    const expectedExecCount = spec.tag === "db006a75" ? 3 : isMultiExec ? 2 : 1;
     const isWrapperVar = spec.tag === "de0e9a3e" || spec.tag === "ea598cb0";
     const execPrograms = selectExecutionPrograms(def);
-    assert.equal(execPrograms.length, isMultiExec ? 2 : 1);
+    assert.equal(execPrograms.length, expectedExecCount);
     if (!isMultiExec) {
       const single = selectSingleExecution(def);
       assert.equal(single.program.type, "execution");
@@ -92,7 +93,7 @@ for (const spec of BATCH1) {
         },
       },
     });
-    assert.equal(trial.legs.length, isMultiExec ? 2 : 1, trial.issues.join("; "));
+    assert.equal(trial.legs.length, expectedExecCount, trial.issues.join("; "));
     for (const item of trial.legs) {
       assert(item.leg.program.toLowerCase().includes(spec.tag));
     }

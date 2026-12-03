@@ -1,0 +1,16 @@
+{
+  "format": "identity-options/v1",
+  "selector": "0x836a1040",
+  "signature": "function mint(uint256, address, uint256) returns (uint256)",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_836A1040_ENABLED"
+  },
+  "options": [
+    {
+      "id": "ftoken-mint",
+      "tokenIn": "function asset() view returns (address)",
+      "tokenOut": "$target"
+    }
+  ]
+}

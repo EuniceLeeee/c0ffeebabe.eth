@@ -1,0 +1,16 @@
+{
+  "format": "identity-options/v1",
+  "selector": "0xbc157ac1",
+  "signature": "function deposit(uint256, address, uint256) returns (uint256)",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_BC157AC1_ENABLED"
+  },
+  "options": [
+    {
+      "id": "ftoken-deposit",
+      "tokenIn": "function asset() view returns (address)",
+      "tokenOut": "$target"
+    }
+  ]
+}

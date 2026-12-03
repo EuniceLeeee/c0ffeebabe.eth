@@ -1,0 +1,1863 @@
+{
+  "format": "selector-family/v2",
+  "selector": "0x50d8cd4b",
+  "signature": "function borrow((address,address,address,address,uint256),uint256,uint256,address,address) returns(uint256,uint256)",
+  "domain": "credit",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_MORPHO_BLUE_CREDIT_ENABLED"
+  },
+  "meta": {
+    "label": "Morpho Blue same-tx supplyCollateral+borrow"
+  },
+  "values": {
+    "abi": {
+      "morpho": [
+        "function idToMarketParams(bytes32) view returns(address loanToken,address collateralToken,address oracle,address irm,uint256 lltv)",
+        "function market(bytes32) view returns(uint128 totalSupplyAssets,uint128 totalSupplyShares,uint128 totalBorrowAssets,uint128 totalBorrowShares,uint128 lastUpdate,uint128 fee)",
+        "function supplyCollateral((address,address,address,address,uint256),uint256,address,bytes)",
+        "function borrow((address,address,address,address,uint256),uint256,uint256,address,address) returns(uint256,uint256)"
+      ],
+      "oracle": [
+        "function price() view returns(uint256)"
+      ],
+      "erc20": [
+        "function approve(address,uint256) returns(bool)",
+        "function decimals() view returns(uint8)"
+      ]
+    },
+    "constants": {
+      "zero": "0x0000000000000000000000000000000000000000",
+      "ten": "10",
+      "bps": "10000"
+    },
+    "inputs": [
+      "transactionOrigin",
+      "prefix"
+    ]
+  },
+  "math": {
+    "version": 1,
+    "entries": {
+      "morphoMaxBorrow": {
+        "model": "morpho-blue:max-borrow",
+        "version": 1
+      }
+    },
+    "models": [
+      {
+        "id": "morpho-blue:max-borrow",
+        "version": 1,
+        "program": [
+          {
+            "assert": {
+              "op": "eq",
+              "args": [
+                {
+                  "op": "length",
+                  "args": [
+                    "$input"
+                  ]
+                },
+                6
+              ]
+            },
+            "error": "morpho maxBorrow arity"
+          },
+          {
+            "let": "colAmt",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                0
+              ]
+            }
+          },
+          {
+            "let": "price",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                1
+              ]
+            }
+          },
+          {
+            "let": "lltv",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                2
+              ]
+            }
+          },
+          {
+            "let": "totalSupply",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                3
+              ]
+            }
+          },
+          {
+            "let": "totalBorrow",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                4
+              ]
+            }
+          },
+          {
+            "let": "debtBps",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                5
+              ]
+            }
+          },
+          {
+            "assert": {
+              "op": "and",
+              "args": [
+                {
+                  "op": "gt",
+                  "args": [
+                    "$colAmt",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "0"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "gt",
+                  "args": [
+                    "$price",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "0"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "gt",
+                  "args": [
+                    "$lltv",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "0"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "gt",
+                  "args": [
+                    "$debtBps",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "0"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "lte",
+                  "args": [
+                    "$debtBps",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "10000"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "gt",
+                  "args": [
+                    "$totalSupply",
+                    "$totalBorrow"
+                  ]
+                }
+              ]
+            },
+            "error": "morpho maxBorrow params"
+          },
+          {
+            "let": "rawMax",
+            "value": {
+              "op": "div",
+              "args": [
+                {
+                  "op": "mul",
+                  "args": [
+                    {
+                      "op": "mul",
+                      "args": [
+                        {
+                          "op": "div",
+                          "args": [
+                            {
+                              "op": "mul",
+                              "args": [
+                                "$colAmt",
+                                "$price"
+                              ]
+                            },
+                            {
+                              "op": "pow",
+                              "args": [
+                                {
+                                  "op": "uint",
+                                  "args": [
+                                    "10"
+                                  ]
+                                },
+                                36
+                              ]
+                            }
+                          ]
+                        },
+                        "$lltv"
+                      ]
+                    },
+                    "$debtBps"
+                  ]
+                },
+                {
+                  "op": "mul",
+                  "args": [
+                    {
+                      "op": "pow",
+                      "args": [
+                        {
+                          "op": "uint",
+                          "args": [
+                            "10"
+                          ]
+                        },
+                        18
+                      ]
+                    },
+                    {
+                      "op": "uint",
+                      "args": [
+                        "10000"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "let": "safeRaw",
+            "value": {
+              "op": "if",
+              "args": [
+                {
+                  "op": "gt",
+                  "args": [
+                    "$rawMax",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "1"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "sub",
+                  "args": [
+                    "$rawMax",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "1"
+                      ]
+                    }
+                  ]
+                },
+                "$rawMax"
+              ]
+            }
+          },
+          {
+            "let": "avail",
+            "value": {
+              "op": "sub",
+              "args": [
+                "$totalSupply",
+                "$totalBorrow"
+              ]
+            }
+          },
+          {
+            "let": "out",
+            "value": {
+              "op": "min",
+              "args": [
+                "$safeRaw",
+                "$avail"
+              ]
+            }
+          },
+          {
+            "assert": {
+              "op": "gt",
+              "args": [
+                "$out",
+                {
+                  "op": "uint",
+                  "args": [
+                    "0"
+                  ]
+                }
+              ]
+            },
+            "error": "morpho zero borrow"
+          },
+          {
+            "return": "$out"
+          }
+        ]
+      }
+    ]
+  },
+  "binding": {
+    "nomination": {
+      "tokenOutPath": [
+        0,
+        0
+      ],
+      "tokenInPath": [
+        0,
+        1
+      ],
+      "poolNamespace": "morpho-blue-market",
+      "poolIdLogs": [
+        {
+          "topic": "0x570954540bed6b1304a87dfe815a5eda4a648f7097a16240dcd85c9b5fd42a43",
+          "topicIndex": 1,
+          "emitter": "call-target"
+        }
+      ]
+    },
+    "stateBinding": {
+      "poolNamespace": "morpho-blue-market"
+    },
+    "flow": {
+      "version": 1,
+      "steps": [
+        {
+          "id": "market",
+          "requirements": {
+            "transports": [
+              "eth-call"
+            ]
+          },
+          "requests": [
+            {
+              "id": "mp",
+              "kind": "eth-call",
+              "to": "$target",
+              "data": {
+                "op": "encode",
+                "args": [
+                  "morpho",
+                  "idToMarketParams",
+                  [
+                    "$scope.poolId"
+                  ]
+                ]
+              },
+              "completion": "return-data"
+            },
+            {
+              "id": "ms",
+              "kind": "eth-call",
+              "to": "$target",
+              "data": {
+                "op": "encode",
+                "args": [
+                  "morpho",
+                  "market",
+                  [
+                    "$scope.poolId"
+                  ]
+                ]
+              },
+              "completion": "return-data"
+            }
+          ],
+          "decode": [
+            {
+              "assert": {
+                "op": "eq",
+                "args": [
+                  {
+                    "op": "length",
+                    "args": [
+                      "$results"
+                    ]
+                  },
+                  {
+                    "op": "length",
+                    "args": [
+                      "$requests"
+                    ]
+                  }
+                ]
+              },
+              "error": "morpho market count"
+            },
+            {
+              "let": "source",
+              "value": {
+                "op": "source",
+                "args": [
+                  "$results"
+                ]
+              }
+            },
+            {
+              "let": "mp",
+              "value": {
+                "op": "decodeCanonical",
+                "args": [
+                  "morpho",
+                  "idToMarketParams",
+                  {
+                    "op": "get",
+                    "args": [
+                      {
+                        "op": "returned",
+                        "args": [
+                          "mp"
+                        ]
+                      },
+                      "data"
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "let": "ms",
+              "value": {
+                "op": "decodeCanonical",
+                "args": [
+                  "morpho",
+                  "market",
+                  {
+                    "op": "get",
+                    "args": [
+                      {
+                        "op": "returned",
+                        "args": [
+                          "ms"
+                        ]
+                      },
+                      "data"
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "let": "loanToken",
+              "value": {
+                "op": "address",
+                "args": [
+                  {
+                    "op": "at",
+                    "args": [
+                      "$mp",
+                      0
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "let": "colToken",
+              "value": {
+                "op": "address",
+                "args": [
+                  {
+                    "op": "at",
+                    "args": [
+                      "$mp",
+                      1
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "let": "oracle",
+              "value": {
+                "op": "address",
+                "args": [
+                  {
+                    "op": "at",
+                    "args": [
+                      "$mp",
+                      2
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "let": "irm",
+              "value": {
+                "op": "address",
+                "args": [
+                  {
+                    "op": "at",
+                    "args": [
+                      "$mp",
+                      3
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "let": "lltv",
+              "value": {
+                "op": "at",
+                "args": [
+                  "$mp",
+                  4
+                ]
+              }
+            },
+            {
+              "let": "totalSupply",
+              "value": {
+                "op": "at",
+                "args": [
+                  "$ms",
+                  0
+                ]
+              }
+            },
+            {
+              "let": "totalBorrow",
+              "value": {
+                "op": "at",
+                "args": [
+                  "$ms",
+                  2
+                ]
+              }
+            },
+            {
+              "assert": {
+                "op": "and",
+                "args": [
+                  {
+                    "op": "ne",
+                    "args": [
+                      "$loanToken",
+                      "$constants.zero"
+                    ]
+                  },
+                  {
+                    "op": "ne",
+                    "args": [
+                      "$colToken",
+                      "$constants.zero"
+                    ]
+                  },
+                  {
+                    "op": "ne",
+                    "args": [
+                      "$oracle",
+                      "$constants.zero"
+                    ]
+                  },
+                  {
+                    "op": "not",
+                    "args": [
+                      {
+                        "op": "sameAddress",
+                        "args": [
+                          "$loanToken",
+                          "$colToken"
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "op": "gt",
+                    "args": [
+                      "$lltv",
+                      {
+                        "op": "uint",
+                        "args": [
+                          "0"
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "op": "gt",
+                    "args": [
+                      "$totalSupply",
+                      "$totalBorrow"
+                    ]
+                  }
+                ]
+              },
+              "error": "morpho invalid market params"
+            },
+            {
+              "return": {
+                "source": "$source",
+                "morpho": "$target",
+                "marketId": "$scope.poolId",
+                "tokenIn": "$colToken",
+                "tokenOut": "$loanToken",
+                "oracle": "$oracle",
+                "irm": "$irm",
+                "lltv": "$lltv",
+                "marketParams": [
+                  "$loanToken",
+                  "$colToken",
+                  "$oracle",
+                  "$irm",
+                  "$lltv"
+                ],
+                "totalSupply": "$totalSupply",
+                "totalBorrow": "$totalBorrow"
+              }
+            }
+          ]
+        },
+        {
+          "id": "rates",
+          "requirements": {
+            "transports": [
+              "eth-call"
+            ]
+          },
+          "requests": [
+            {
+              "id": "col-dec",
+              "kind": "eth-call",
+              "to": "$steps.market.tokenIn",
+              "data": {
+                "op": "encode",
+                "args": [
+                  "erc20",
+                  "decimals",
+                  []
+                ]
+              },
+              "completion": "return-data"
+            },
+            {
+              "id": "o-price",
+              "kind": "eth-call",
+              "to": "$steps.market.oracle",
+              "data": {
+                "op": "encode",
+                "args": [
+                  "oracle",
+                  "price",
+                  []
+                ]
+              },
+              "completion": "return-data"
+            }
+          ],
+          "decode": [
+            {
+              "assert": {
+                "op": "eq",
+                "args": [
+                  {
+                    "op": "length",
+                    "args": [
+                      "$results"
+                    ]
+                  },
+                  {
+                    "op": "length",
+                    "args": [
+                      "$requests"
+                    ]
+                  }
+                ]
+              },
+              "error": "morpho rates count"
+            },
+            {
+              "evaluate": {
+                "op": "assertSource",
+                "args": [
+                  {
+                    "op": "source",
+                    "args": [
+                      "$results"
+                    ]
+                  },
+                  "$steps.market.source"
+                ]
+              }
+            },
+            {
+              "let": "colDec",
+              "value": {
+                "op": "number",
+                "args": [
+                  {
+                    "op": "decodeCanonical",
+                    "args": [
+                      "erc20",
+                      "decimals",
+                      {
+                        "op": "get",
+                        "args": [
+                          {
+                            "op": "returned",
+                            "args": [
+                              "col-dec"
+                            ]
+                          },
+                          "data"
+                        ]
+                      },
+                      0
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "let": "price",
+              "value": {
+                "op": "decodeCanonical",
+                "args": [
+                  "oracle",
+                  "price",
+                  {
+                    "op": "get",
+                    "args": [
+                      {
+                        "op": "returned",
+                        "args": [
+                          "o-price"
+                        ]
+                      },
+                      "data"
+                    ]
+                  },
+                  0
+                ]
+              }
+            },
+            {
+              "let": "colTest",
+              "value": {
+                "op": "mul",
+                "args": [
+                  {
+                    "op": "uint",
+                    "args": [
+                      "100"
+                    ]
+                  },
+                  {
+                    "op": "pow",
+                    "args": [
+                      {
+                        "op": "uint",
+                        "args": [
+                          "10"
+                        ]
+                      },
+                      "$colDec"
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "let": "debtTest",
+              "value": {
+                "op": "model",
+                "args": [
+                  "morphoMaxBorrow",
+                  [
+                    "$colTest",
+                    "$price",
+                    "$steps.market.lltv",
+                    "$steps.market.totalSupply",
+                    "$steps.market.totalBorrow",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "2500"
+                      ]
+                    }
+                  ]
+                ]
+              }
+            },
+            {
+              "return": {
+                "source": "$steps.market.source",
+                "morpho": "$steps.market.morpho",
+                "marketId": "$steps.market.marketId",
+                "tokenIn": "$steps.market.tokenIn",
+                "tokenOut": "$steps.market.tokenOut",
+                "oracle": "$steps.market.oracle",
+                "lltv": "$steps.market.lltv",
+                "marketParams": "$steps.market.marketParams",
+                "colTest": "$colTest",
+                "debtTest": "$debtTest"
+              }
+            }
+          ]
+        },
+        {
+          "id": "active",
+          "requirements": {
+            "transports": [
+              "effect-delta-simulation"
+            ],
+            "caller": "executor",
+            "effects": [
+              "return-data",
+              "token-delta"
+            ]
+          },
+          "requests": [
+            {
+              "id": "active-morpho-borrow",
+              "kind": "effect-delta-simulation",
+              "preCalls": [
+                {
+                  "caller": {
+                    "kind": "executor"
+                  },
+                  "to": "$steps.rates.tokenIn",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "erc20",
+                      "approve",
+                      [
+                        "$steps.rates.morpho",
+                        "$steps.rates.colTest"
+                      ]
+                    ]
+                  }
+                },
+                {
+                  "caller": {
+                    "kind": "executor"
+                  },
+                  "to": "$steps.rates.morpho",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "morpho",
+                      "supplyCollateral",
+                      [
+                        "$steps.rates.marketParams",
+                        "$steps.rates.colTest",
+                        "$executor",
+                        "0x"
+                      ]
+                    ]
+                  }
+                }
+              ],
+              "call": {
+                "caller": {
+                  "kind": "executor"
+                },
+                "executionMode": {
+                  "op": "if",
+                  "args": [
+                    {
+                      "op": "defined",
+                      "args": [
+                        "$transactionOrigin"
+                      ]
+                    },
+                    "impersonated-call-frame",
+                    "top-level"
+                  ]
+                },
+                "to": "$steps.rates.morpho",
+                "data": {
+                  "op": "encode",
+                  "args": [
+                    "morpho",
+                    "borrow",
+                    [
+                      "$steps.rates.marketParams",
+                      "$steps.rates.debtTest",
+                      {
+                        "op": "uint",
+                        "args": [
+                          "0"
+                        ]
+                      },
+                      "$executor",
+                      "$executor"
+                    ]
+                  ]
+                }
+              },
+              "overrideIntent": {
+                "caller": {
+                  "kind": "executor"
+                },
+                "tokenBalances": [
+                  {
+                    "token": "$steps.rates.tokenIn",
+                    "amount": "$steps.rates.colTest"
+                  }
+                ]
+              },
+              "observe": [
+                "return-data",
+                "token-delta"
+              ],
+              "observeTokenBalances": [
+                {
+                  "token": "$steps.rates.tokenIn",
+                  "account": {
+                    "kind": "executor"
+                  }
+                },
+                {
+                  "token": "$steps.rates.tokenOut",
+                  "account": {
+                    "kind": "executor"
+                  }
+                }
+              ]
+            }
+          ],
+          "decode": [
+            {
+              "assert": {
+                "op": "eq",
+                "args": [
+                  {
+                    "op": "length",
+                    "args": [
+                      "$results"
+                    ]
+                  },
+                  {
+                    "op": "length",
+                    "args": [
+                      "$requests"
+                    ]
+                  }
+                ]
+              },
+              "error": "morpho active sim count"
+            },
+            {
+              "evaluate": {
+                "op": "assertSource",
+                "args": [
+                  {
+                    "op": "source",
+                    "args": [
+                      "$results"
+                    ]
+                  },
+                  "$steps.rates.source"
+                ]
+              }
+            },
+            {
+              "let": "ret",
+              "value": {
+                "op": "decodeCanonical",
+                "args": [
+                  "morpho",
+                  "borrow",
+                  {
+                    "op": "get",
+                    "args": [
+                      {
+                        "op": "returned",
+                        "args": [
+                          "active-morpho-borrow"
+                        ]
+                      },
+                      "data"
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "assert": {
+                "op": "eq",
+                "args": [
+                  {
+                    "op": "at",
+                    "args": [
+                      "$ret",
+                      0
+                    ]
+                  },
+                  "$steps.rates.debtTest"
+                ]
+              },
+              "error": "morpho active return mismatch"
+            },
+            {
+              "let": "collateralDelta",
+              "value": {
+                "op": "tokenDelta",
+                "args": [
+                  {
+                    "result": {
+                      "op": "result",
+                      "args": [
+                        "active-morpho-borrow"
+                      ]
+                    },
+                    "token": "$steps.rates.tokenIn",
+                    "account": "$executor",
+                    "direction": "decrease",
+                    "amount": "$steps.rates.colTest"
+                  }
+                ]
+              }
+            },
+            {
+              "let": "debtDelta",
+              "value": {
+                "op": "tokenDelta",
+                "args": [
+                  {
+                    "result": {
+                      "op": "result",
+                      "args": [
+                        "active-morpho-borrow"
+                      ]
+                    },
+                    "token": "$steps.rates.tokenOut",
+                    "account": "$executor",
+                    "direction": "increase",
+                    "amount": "$steps.rates.debtTest"
+                  }
+                ]
+              }
+            },
+            {
+              "assert": {
+                "op": "and",
+                "args": [
+                  "$collateralDelta",
+                  "$debtDelta"
+                ]
+              },
+              "error": "morpho-active collateral debit or debt receipt mismatch"
+            },
+            {
+              "return": "$steps.rates"
+            }
+          ]
+        }
+      ],
+      "result": "$steps.active"
+    },
+    "facts": {},
+    "descriptor": {
+      "morpho": "$binding.morpho",
+      "marketId": "$binding.marketId",
+      "tokenIn": "$binding.tokenIn",
+      "tokenOut": "$binding.tokenOut",
+      "oracle": "$binding.oracle",
+      "lltv": "$binding.lltv",
+      "marketParams": "$binding.marketParams"
+    }
+  },
+  "routes": {
+    "checks": [
+      {
+        "assert": {
+          "op": "not",
+          "args": [
+            {
+              "op": "sameAddress",
+              "args": [
+                "$descriptor.tokenIn",
+                "$descriptor.tokenOut"
+              ]
+            }
+          ]
+        },
+        "error": "morpho identical tokens"
+      }
+    ],
+    "directions": [
+      {
+        "id": "collateral-debt",
+        "tokenIn": "$descriptor.tokenIn",
+        "tokenOut": "$descriptor.tokenOut",
+        "taxonomy": {
+          "slotKind": "lend"
+        },
+        "fields": {
+          "lifecycle": "standing-position",
+          "marketId": "$descriptor.marketId"
+        }
+      }
+    ]
+  },
+  "execution": {
+    "version": 2,
+    "settlement": {
+      "directOutput": false
+    },
+    "protectedAddresses": [
+      "$descriptor.morpho",
+      "$descriptor.tokenIn",
+      "$descriptor.tokenOut"
+    ],
+    "requireCanonicalSource": true,
+    "steps": [
+      {
+        "id": "supplyCollateral",
+        "approval": {
+          "token": "$route.tokenIn",
+          "spender": "$descriptor.morpho",
+          "mode": "exact-clear",
+          "verifyAllowance": true
+        },
+        "call": {
+          "target": "$descriptor.morpho",
+          "signature": "function supplyCollateral((address,address,address,address,uint256),uint256,address,bytes)",
+          "args": [
+            "$descriptor.marketParams",
+            {
+              "runtime": "amountIn"
+            },
+            "$executor",
+            "0x"
+          ]
+        }
+      },
+      {
+        "id": "borrowDebt",
+        "call": {
+          "target": "$descriptor.morpho",
+          "signature": "function borrow((address,address,address,address,uint256),uint256,uint256,address,address) returns(uint256,uint256)",
+          "args": [
+            "$descriptor.marketParams",
+            "$creditQuote.amountOut",
+            {
+              "op": "uint",
+              "args": [
+                "0"
+              ]
+            },
+            "$executor",
+            "$executor"
+          ]
+        }
+      }
+    ],
+    "effects": [
+      {
+        "kind": "debit",
+        "token": "$route.tokenIn",
+        "account": "$executor",
+        "equals": {
+          "runtime": "amountIn"
+        }
+      },
+      {
+        "kind": "credit",
+        "token": "$route.tokenOut",
+        "account": "$recipient",
+        "equals": "$creditQuote.amountOut",
+        "minimum": "$minAmountOut"
+      },
+      {
+        "kind": "unchanged-native"
+      }
+    ]
+  },
+  "credit": {
+    "version": 1,
+    "activeBehaviorProof": "required",
+    "position": {
+      "lifecycle": "standing-position",
+      "finalSafety": "position-and-repayment-required",
+      "key": {
+        "op": "hash",
+        "args": [
+          {
+            "familyId": "$descriptor.familyId",
+            "instanceKey": "$descriptor.instanceKey",
+            "routeKey": "$route.routeKey",
+            "lifecycle": "standing-position"
+          }
+        ]
+      }
+    },
+    "risk": {
+      "debtBpsCandidates": [
+        "9990"
+      ],
+      "blocksPrefixInversion": true,
+      "inputChecks": [
+        {
+          "assert": {
+            "op": "eq",
+            "args": [
+              {
+                "op": "length",
+                "args": [
+                  {
+                    "op": "coalesce",
+                    "args": [
+                      "$prefix",
+                      []
+                    ]
+                  }
+                ]
+              },
+              0
+            ]
+          },
+          "error": "morpho-blue sequential prefix requires an unimplemented state transition"
+        }
+      ],
+      "evidence": {
+        "version": 1,
+        "steps": [
+          {
+            "id": "state",
+            "requirements": {
+              "transports": [
+                "eth-call"
+              ]
+            },
+            "requests": [
+              {
+                "id": "o-price",
+                "kind": "eth-call",
+                "to": "$descriptor.oracle",
+                "data": {
+                  "op": "encode",
+                  "args": [
+                    "oracle",
+                    "price",
+                    []
+                  ]
+                },
+                "completion": "return-data"
+              },
+              {
+                "id": "ms",
+                "kind": "eth-call",
+                "to": "$descriptor.morpho",
+                "data": {
+                  "op": "encode",
+                  "args": [
+                    "morpho",
+                    "market",
+                    [
+                      "$descriptor.marketId"
+                    ]
+                  ]
+                },
+                "completion": "return-data"
+              }
+            ],
+            "decode": [
+              {
+                "assert": {
+                  "op": "eq",
+                  "args": [
+                    {
+                      "op": "length",
+                      "args": [
+                        "$results"
+                      ]
+                    },
+                    {
+                      "op": "length",
+                      "args": [
+                        "$requests"
+                      ]
+                    }
+                  ]
+                },
+                "error": "morpho risk state count"
+              },
+              {
+                "let": "price",
+                "value": {
+                  "op": "decodeCanonical",
+                  "args": [
+                    "oracle",
+                    "price",
+                    {
+                      "op": "get",
+                      "args": [
+                        {
+                          "op": "returned",
+                          "args": [
+                            "o-price"
+                          ]
+                        },
+                        "data"
+                      ]
+                    },
+                    0
+                  ]
+                }
+              },
+              {
+                "let": "ms",
+                "value": {
+                  "op": "decodeCanonical",
+                  "args": [
+                    "morpho",
+                    "market",
+                    {
+                      "op": "get",
+                      "args": [
+                        {
+                          "op": "returned",
+                          "args": [
+                            "ms"
+                          ]
+                        },
+                        "data"
+                      ]
+                    }
+                  ]
+                }
+              },
+              {
+                "return": {
+                  "source": {
+                    "op": "source",
+                    "args": [
+                      "$results"
+                    ]
+                  },
+                  "price": "$price",
+                  "totalSupply": {
+                    "op": "at",
+                    "args": [
+                      "$ms",
+                      0
+                    ]
+                  },
+                  "totalBorrow": {
+                    "op": "at",
+                    "args": [
+                      "$ms",
+                      2
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "id": "borrow",
+            "requirements": {
+              "transports": [
+                "effect-delta-simulation"
+              ],
+              "caller": "executor",
+              "effects": [
+                "return-data",
+                "token-delta"
+              ]
+            },
+            "requests": [
+              {
+                "id": "credit-exact-borrow",
+                "kind": "effect-delta-simulation",
+                "preCalls": [
+                  {
+                    "caller": {
+                      "kind": "executor"
+                    },
+                    "to": "$descriptor.tokenIn",
+                    "data": {
+                      "op": "encode",
+                      "args": [
+                        "erc20",
+                        "approve",
+                        [
+                          "$descriptor.morpho",
+                          "$collateralAmount"
+                        ]
+                      ]
+                    }
+                  },
+                  {
+                    "caller": {
+                      "kind": "executor"
+                    },
+                    "to": "$descriptor.morpho",
+                    "data": {
+                      "op": "encode",
+                      "args": [
+                        "morpho",
+                        "supplyCollateral",
+                        [
+                          "$descriptor.marketParams",
+                          "$collateralAmount",
+                          "$executor",
+                          "0x"
+                        ]
+                      ]
+                    }
+                  }
+                ],
+                "call": {
+                  "caller": {
+                    "kind": "executor"
+                  },
+                  "executionMode": {
+                    "op": "if",
+                    "args": [
+                      {
+                        "op": "defined",
+                        "args": [
+                          "$transactionOrigin"
+                        ]
+                      },
+                      "impersonated-call-frame",
+                      "top-level"
+                    ]
+                  },
+                  "to": "$descriptor.morpho",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "morpho",
+                      "borrow",
+                      [
+                        "$descriptor.marketParams",
+                        {
+                          "op": "model",
+                          "args": [
+                            "morphoMaxBorrow",
+                            [
+                              "$collateralAmount",
+                              "$steps.state.price",
+                              "$descriptor.lltv",
+                              "$steps.state.totalSupply",
+                              "$steps.state.totalBorrow",
+                              "$debtBps"
+                            ]
+                          ]
+                        },
+                        {
+                          "op": "uint",
+                          "args": [
+                            "0"
+                          ]
+                        },
+                        "$executor",
+                        "$executor"
+                      ]
+                    ]
+                  }
+                },
+                "overrideIntent": {
+                  "caller": {
+                    "kind": "executor"
+                  },
+                  "tokenBalances": [
+                    {
+                      "token": "$descriptor.tokenIn",
+                      "amount": "$collateralAmount"
+                    }
+                  ]
+                },
+                "observe": [
+                  "return-data",
+                  "token-delta"
+                ],
+                "observeTokenBalances": [
+                  {
+                    "token": "$descriptor.tokenIn",
+                    "account": {
+                      "kind": "executor"
+                    }
+                  },
+                  {
+                    "token": "$descriptor.tokenOut",
+                    "account": {
+                      "kind": "executor"
+                    }
+                  }
+                ]
+              }
+            ],
+            "decode": [
+              {
+                "assert": {
+                  "op": "eq",
+                  "args": [
+                    {
+                      "op": "length",
+                      "args": [
+                        "$results"
+                      ]
+                    },
+                    {
+                      "op": "length",
+                      "args": [
+                        "$requests"
+                      ]
+                    }
+                  ]
+                },
+                "error": "morpho exact borrow count"
+              },
+              {
+                "evaluate": {
+                  "op": "assertSource",
+                  "args": [
+                    {
+                      "op": "source",
+                      "args": [
+                        "$results"
+                      ]
+                    },
+                    "$steps.state.source"
+                  ]
+                }
+              },
+              {
+                "let": "requested",
+                "value": {
+                  "op": "model",
+                  "args": [
+                    "morphoMaxBorrow",
+                    [
+                      "$collateralAmount",
+                      "$steps.state.price",
+                      "$descriptor.lltv",
+                      "$steps.state.totalSupply",
+                      "$steps.state.totalBorrow",
+                      "$debtBps"
+                    ]
+                  ]
+                }
+              },
+              {
+                "let": "collateralDelta",
+                "value": {
+                  "op": "tokenDelta",
+                  "args": [
+                    {
+                      "result": {
+                        "op": "result",
+                        "args": [
+                          "credit-exact-borrow"
+                        ]
+                      },
+                      "token": "$descriptor.tokenIn",
+                      "account": "$executor",
+                      "direction": "decrease",
+                      "amount": "$collateralAmount"
+                    }
+                  ]
+                }
+              },
+              {
+                "let": "debtDelta",
+                "value": {
+                  "op": "tokenDelta",
+                  "args": [
+                    {
+                      "result": {
+                        "op": "result",
+                        "args": [
+                          "credit-exact-borrow"
+                        ]
+                      },
+                      "token": "$descriptor.tokenOut",
+                      "account": "$executor",
+                      "direction": "increase",
+                      "amount": "$requested"
+                    }
+                  ]
+                }
+              },
+              {
+                "assert": {
+                  "op": "and",
+                  "args": [
+                    "$collateralDelta",
+                    "$debtDelta"
+                  ]
+                },
+                "error": "morpho-exact collateral debit or debt receipt mismatch"
+              },
+              {
+                "return": "$requested"
+              }
+            ]
+          }
+        ],
+        "result": "$steps.borrow"
+      },
+      "proof": {
+        "profile": "standing-borrow-effects-v1",
+        "step": "borrow",
+        "requestId": "credit-exact-borrow",
+        "signature": "function borrow((address,address,address,address,uint256),uint256,uint256,address,address) returns(uint256,uint256)",
+        "target": "$descriptor.morpho",
+        "call": {
+          "debt": [
+            1
+          ],
+          "onBehalf": [
+            3
+          ],
+          "recipient": [
+            4
+          ]
+        },
+        "returns": {
+          "debt": [
+            0
+          ]
+        }
+      },
+      "quote": {
+        "checks": [
+          {
+            "assert": {
+              "op": "eq",
+              "args": [
+                "$evidence",
+                {
+                  "op": "model",
+                  "args": [
+                    "morphoMaxBorrow",
+                    [
+                      "$collateralAmount",
+                      "$steps.state.price",
+                      "$descriptor.lltv",
+                      "$steps.state.totalSupply",
+                      "$steps.state.totalBorrow",
+                      "$debtBps"
+                    ]
+                  ]
+                }
+              ]
+            },
+            "error": "morpho-blue quote differs from model"
+          },
+          {
+            "assert": {
+              "op": "gt",
+              "args": [
+                "$evidence",
+                {
+                  "op": "uint",
+                  "args": [
+                    "0"
+                  ]
+                }
+              ]
+            },
+            "error": "morpho-blue quote must be positive"
+          }
+        ],
+        "result": "$evidence"
+      }
+    }
+  },
+  "pricing": {
+    "flow": {
+      "version": 1,
+      "steps": [
+        {
+          "id": "rates",
+          "requirements": {
+            "transports": [
+              "eth-call"
+            ]
+          },
+          "requests": [
+            {
+              "id": "o-price",
+              "kind": "eth-call",
+              "to": "$descriptor.oracle",
+              "data": {
+                "op": "encode",
+                "args": [
+                  "oracle",
+                  "price",
+                  []
+                ]
+              },
+              "completion": "return-data"
+            }
+          ],
+          "decode": [
+            {
+              "assert": {
+                "op": "eq",
+                "args": [
+                  {
+                    "op": "length",
+                    "args": [
+                      "$results"
+                    ]
+                  },
+                  {
+                    "op": "length",
+                    "args": [
+                      "$requests"
+                    ]
+                  }
+                ]
+              },
+              "error": "morpho pricing count"
+            },
+            {
+              "return": {
+                "source": {
+                  "op": "source",
+                  "args": [
+                    "$results"
+                  ]
+                },
+                "price": {
+                  "op": "decodeCanonical",
+                  "args": [
+                    "oracle",
+                    "price",
+                    {
+                      "op": "get",
+                      "args": [
+                        {
+                          "op": "returned",
+                          "args": [
+                            "o-price"
+                          ]
+                        },
+                        "data"
+                      ]
+                    },
+                    0
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "result": "$steps.rates"
+    },
+    "projection": {
+      "checks": [
+        {
+          "assert": {
+            "op": "gt",
+            "args": [
+              "$snapshot.price",
+              {
+                "op": "uint",
+                "args": [
+                  "0"
+                ]
+              }
+            ]
+          },
+          "error": "morpho positive price"
+        }
+      ],
+      "rows": {
+        "op": "map",
+        "args": [
+          "$routes",
+          "route",
+          {
+            "routeKey": "$route.routeKey",
+            "numerator": {
+              "op": "mul",
+              "args": [
+                "$snapshot.price",
+                "$descriptor.lltv"
+              ]
+            },
+            "denominator": {
+              "op": "pow",
+              "args": [
+                {
+                  "op": "uint",
+                  "args": [
+                    "10"
+                  ]
+                },
+                54
+              ]
+            },
+            "depth": {
+              "op": "uint",
+              "args": [
+                "1"
+              ]
+            },
+            "feeBps": {
+              "op": "uint",
+              "args": [
+                "0"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "liveState": {
+      "price": "$snapshot.price",
+      "source": {
+        "number": "$snapshot.source.number",
+        "hash": "$snapshot.source.hash",
+        "generation": "$snapshot.source.generation"
+      }
+    }
+  }
+}

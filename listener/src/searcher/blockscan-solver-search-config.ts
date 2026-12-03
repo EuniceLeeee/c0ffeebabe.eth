@@ -40,7 +40,7 @@ export function resolveBlockScanSolverSearchConfig(
       DEFAULT_QUOTE_CONCURRENCY,
       "SEARCHER_BLOCKSCAN_SOLVER_QUOTE_CONCURRENCY",
       1,
-      64,
+      256,
     ),
     // Opt-in for blockscan; independent of legacy percentage settings.
     // Quotes stay unchanged; execution passes the measured +/-1 output onward.

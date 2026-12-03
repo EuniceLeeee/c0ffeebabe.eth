@@ -1,0 +1,16 @@
+{
+  "format": "identity-options/v1",
+  "selector": "0xa318c1a4",
+  "signature": "function withdraw(uint256, address, address, uint256) returns (uint256)",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_A318C1A4_ENABLED"
+  },
+  "options": [
+    {
+      "id": "ftoken-withdraw",
+      "tokenIn": "$target",
+      "tokenOut": "function asset() view returns (address)"
+    }
+  ]
+}

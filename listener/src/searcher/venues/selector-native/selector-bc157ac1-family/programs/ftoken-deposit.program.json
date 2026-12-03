@@ -1,0 +1,46 @@
+{
+  "format": "selector-program/v1",
+  "id": "ftoken-deposit",
+  "route": {
+    "id": "ftoken-deposit",
+    "protocolAction": "wrap"
+  },
+  "directOutput": true,
+  "creditReturn": "sharesOut",
+  "unchangedNative": true,
+  "unchangedExternalTokens": true,
+  "steps": [
+    {
+      "id": "deposit",
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "verifyAllowance": true
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function deposit(uint256, address, uint256) returns (uint256)",
+        "args": [
+          {
+            "runtime": "amountIn"
+          },
+          "$recipient",
+          "$minAmountOut"
+        ],
+        "save": {
+          "sharesOut": 0
+        },
+        "checks": [
+          {
+            "left": {
+              "runtime": "sharesOut"
+            },
+            "operator": "gte",
+            "right": 1
+          }
+        ]
+      }
+    }
+  ]
+}

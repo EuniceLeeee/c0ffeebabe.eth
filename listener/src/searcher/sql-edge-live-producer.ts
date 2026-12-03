@@ -1,17 +1,19 @@
 import assert from "node:assert/strict";
-import { isEnabledSqlExecutionLeg } from "./sql-execution-selectors.js";
+import { isCapableSqlExecutionLeg, isEnabledSqlExecutionLeg } from "./sql-execution-selectors.js";
 import { getAddress } from "ethers";
+import { prepareCreditFamilyRoutes, projectCreditRouteGraph } from "./adapter-credit-runtime.js";
 import { buildFamilyRouteGraphView } from "./adapter-family-graph-runtime.js";
 import type { TokenEdge } from "./planner/token-graph.js";
 import { sqlDirectionId, type SqlPriceEdge } from "./sql-edge-price-index.js";
 import type { CanonicalSource } from "./venues/adapter-request-program.js";
-import { StrictProductionRuntimeRoot, strictReadyGraphContractFingerprint, type StrictReadyFundingAsset } from "./strict-production-runtime-session.js";
+import { StrictProductionRuntimeRoot, strictReadyGraphContractFingerprint, type SqlExtraPoolTouch, type StrictReadyFundingAsset } from "./strict-production-runtime-session.js";
 import { StrictReadyGraphViewCoordinator } from "./strict-ready-graph-view.js";
 import { assertIssuedPreparedFamilyInstance, type PreparedFamilyInstance } from "./venues/adapter-family-runtime.js";
 import { hashCanonical, type CanonicalValue } from "./venues/canonical-value.js";
 import { productionPoolLogScopes } from "./venues/production-pool-log-scopes.js";
 import { settlementAssetRankingActors } from "./venues/settlement-asset-ranking-activity.js";
 import { PRODUCTION_STRICT_SHADOW_FAMILY_CAPABILITY_CATALOG as catalog } from "./venues/production-family-composition.js";
+import { asPricedFamily } from "./venues/family-capability-catalog.js";
 import { assertSqlLiveRouteBinding } from "./venues/selector-native-sql-live-binding.js";
 import { issuedSqlTrialVariant } from "./venues/selector-native-sql-live-materializer.js";
 import { GENERATED_PRODUCTION_FAMILY_ENTRIES } from "./generated/production-family-entries.generated.js";
@@ -31,15 +33,16 @@ assert.equal(sqlSelectorModules.size,GENERATED_PRODUCTION_FAMILY_ENTRIES.length,
  * only where ALL issued recipes agree; the literal SQL id is never re-derived. */
 export type SqlTrialGraphMetadata=Pick<TokenEdge,"tokenIn"|"tokenOut"|"slotKind"|"protocolAction"|"stateResourceKey">;
 export type SqlTrialMarket={readonly graph:SqlTrialGraphMetadata;readonly variants:ReadonlyMap<string,"on-touch"|"each-block">};
-function sqlGraphDirection(sql:SqlPriceEdge, alternatives:readonly TokenEdge[],trial?:SqlTrialGraphMetadata):TokenEdge {
+function sqlGraphDirection(sql:SqlPriceEdge, alternatives:readonly TokenEdge[],trial?:SqlTrialGraphMetadata,admitCandidateSelectors=false):TokenEdge {
   const id=sql.candidateInstanceKey,m=sqlSelectorModules.get(sql.selector);
-  assert(m && isEnabledSqlExecutionLeg(m),"SQL row is not an enabled execution leg");
+  const checkLeg=admitCandidateSelectors?isCapableSqlExecutionLeg:isEnabledSqlExecutionLeg;
+  assert(m && checkLeg(m),"SQL row is not an enabled execution leg");
   assert.equal(id,sqlDirectionId(sql),"SQL leg ID differs from pool, asset or direction");
   const {domain,ownedActionAdapterIds}=m.plugin.manifest;
-  assert((domain==="swap"||domain==="protocol")&&ownedActionAdapterIds.length===1,"SQL direction lacks a unique conversion action owner");
+  assert((domain==="swap"||domain==="protocol"||domain==="credit")&&ownedActionAdapterIds.length===1,"SQL direction lacks a unique conversion action owner");
   const adapterId=ownedActionAdapterIds[0]!, exemplar=alternatives[0]??trial;
   const tokenIn=exemplar?.tokenIn??sql.tokenIn,tokenOut=exemplar?.tokenOut??sql.tokenOut;
-  const slotKind=exemplar?.slotKind??domain,protocolAction=exemplar?.protocolAction;
+  const slotKind=domain==="credit"?"lend":(exemplar?.slotKind??domain),protocolAction=domain==="credit"?undefined:exemplar?.protocolAction;
   const stateResourceKey=exemplar?.stateResourceKey??selectorExecutionResourceKey({chainId:sql.chainId,target:sql.poolAddress,
     ...(sql.poolId===null?{}:{poolId:sql.poolId,...(sql.poolNamespace===null?{}:{poolNamespace:sql.poolNamespace})})});
   for(const e of alternatives){
@@ -50,7 +53,8 @@ function sqlGraphDirection(sql:SqlPriceEdge, alternatives:readonly TokenEdge[],t
   return Object.freeze({canonicalEdgeId:id as CanonicalEdgeId,instanceKey:id,adapterId,
     target:sql.poolAddress,observationTarget:sql.poolAddress,...(sql.poolId===null?{}:{observationPoolId:sql.poolId,poolId:sql.poolId}),
     stateResourceKey,tokenIn,tokenOut,slotKind,...(protocolAction===undefined?{}:{protocolAction}),
-    ...deriveEdgeTaxonomy(slotKind,protocolAction),executionVerification:"startup-simulation"});
+    ...deriveEdgeTaxonomy(slotKind,protocolAction),
+    ...(domain==="credit"?{}:{executionVerification:"startup-simulation" as const})});
 }
 
 /** The issuer, not the SQL row, grants a route capability. The materializer
@@ -78,9 +82,12 @@ export function buildSqlEdgeLiveProducer(input: {
   readonly unavailable: readonly {readonly sqlEdgeKey:string; readonly reason:string}[];
   readonly trialMarkets?:ReadonlyMap<string,SqlTrialMarket>;
   readonly retainedUnavailableMarkets?:ReadonlyMap<string,SqlTrialGraphMetadata>;
+  readonly sqlExtraPoolTouches?:ReadonlyMap<string,readonly SqlExtraPoolTouch[]>;
   readonly runtimeRootOnly?: boolean;
+  readonly admitCandidateSelectors?: boolean;
 }) {
   const { source,edges,swapTableSha256,fundingAssets,fundingTableSha256,materialized,unavailable } = input;
+  const checkLeg = input.admitCandidateSelectors ? isCapableSqlExecutionLeg : isEnabledSqlExecutionLeg;
   assert(Number.isSafeInteger(input.currentHead) && input.currentHead >= source.number, "SQL topology is ahead of the current source");
   assert(/^[a-f0-9]{64}$/.test(swapTableSha256),"missing authenticated SQL swap table");
   assert(/^[a-f0-9]{64}$/.test(fundingTableSha256), "missing authenticated SQL funding table");
@@ -113,7 +120,7 @@ export function buildSqlEdgeLiveProducer(input: {
     assert(inputEdges.has(sqlEdgeKey) && !unavailableKeys.has(sqlEdgeKey), "foreign or excluded SQL live binding");
     seenKeys.add(sqlEdgeKey);
     const family = catalog.forStrictFamily(instance.familyId);
-    assert(["swap","protocol"].includes(family.plugin.manifest.domain), "non-conversion Family in SQL swap table");
+    assert(["swap","protocol","credit"].includes(family.plugin.manifest.domain), "non-conversion Family in SQL swap table");
     const k = JSON.stringify([instance.familyId, instance.instanceKey]), prior = instances.get(k);
     if (!prior) {
       assertIssuedPreparedFamilyInstance({ family, instance, source, generation: source.generation });
@@ -135,20 +142,47 @@ export function buildSqlEdgeLiveProducer(input: {
   const byCanonical = new Map<string,string>();
   const paidAliases = new Map<string,ReadonlyMap<string,string>>();
   for (const [instance, owned] of sqlByRoute) {
-    const family = catalog.forFamily(instance.familyId);
-    const projected = buildFamilyRouteGraphView({routes: instance.routes.map((route, index) => ({
-      family, descriptor: instance.descriptor, route, handle: instance.routeHandles[index]!,
-    }))});
-    assert(owned.size === projected.routes.length, "unobserved or missing direction in SQL Family projection");
-    for (const {handle, edge} of projected.routes) {
+    const strictFamily = catalog.forStrictFamily(instance.familyId);
+    const isCredit = strictFamily.plugin.manifest.domain === "credit";
+    const projectedPairs = isCredit
+      ? buildFamilyRouteGraphView({
+          routes: [],
+          creditRoutes: prepareCreditFamilyRoutes({
+            family: strictFamily,
+            instance,
+            source,
+            generation: source.generation,
+          }).routes.map(route => projectCreditRouteGraph({ family: strictFamily, route })),
+        }).routes.map(({ handle, edge }) => ({
+          handle: instance.routeHandles.find(h => h.routeKey === handle.routeKey)!,
+          edge,
+        }))
+      : (() => {
+          const family = catalog.forFamily(instance.familyId);
+          return buildFamilyRouteGraphView({
+            routes: instance.routes.map((route, index) => ({
+              family, descriptor: instance.descriptor, route, handle: instance.routeHandles[index]!,
+            })),
+          }).routes;
+        })();
+    assert(owned.size === projectedPairs.length, "unobserved or missing direction in SQL Family projection");
+    const pricedFamily = asPricedFamily(strictFamily);
+    for (const {handle, edge} of projectedPairs) {
+      assert(handle, "missing route handle for SQL projection");
       const binding = owned.get(handle.routeKey), sql = binding && inputEdges.get(binding.key);
       assert(binding && sql && !byCanonical.has(edge.canonicalEdgeId), "SQL live projection has no unique source row");
       const key=binding.key;
       const matched = assertSqlLiveRouteBinding({edge:sql, programKey:binding.programKey,
-        source, family, instance, routeKey:handle.routeKey});
+        source, family: pricedFamily, instance, routeKey:handle.routeKey});
       assert.equal(matched,handle,"SQL live graph did not retain its bound handle");
-      assert(!edge.leavesStandingPosition && edge.executionVerification === "startup-simulation", "SQL direction lacks funded execution policy");
-      assert(catalog.ownerOfAction(edge.adapterId) === family.plugin.manifest.familyId, "SQL action ownership changed");
+      if (isCredit) {
+        assert(edge.leavesStandingPosition && edge.edgeKind === "credit" && edge.executionVerification === undefined,
+          "SQL credit direction lacks standing-position policy");
+      } else {
+        assert(!edge.leavesStandingPosition && edge.executionVerification === "startup-simulation",
+          "SQL direction lacks funded execution policy");
+      }
+      assert(catalog.ownerOfAction(edge.adapterId) === strictFamily.plugin.manifest.familyId, "SQL action ownership changed");
       const alternatives=bySql.get(key)??[]; alternatives.push(edge); bySql.set(key,alternatives); byCanonical.set(edge.canonicalEdgeId,key);
       const alias=issuedSqlTrialVariant(instance,handle.routeKey,binding.programKey);
       if(alias){
@@ -164,7 +198,7 @@ export function buildSqlEdgeLiveProducer(input: {
   let disabled=0,notConversion=0,unavailableEnabledDirections=0,retainedUnavailableDirections=0;
   for(const sql of edges){
     const id=sql.candidateInstanceKey,m=sqlSelectorModules.get(sql.selector);
-    if(!m||!isEnabledSqlExecutionLeg(m)){
+    if(!m||!checkLeg(m)){
       assert(unavailableKeys.has(id),"inactive SQL direction acquired an executable recipe");
       if(m&&!m.activation.enabled)disabled++;else notConversion++;
       continue;
@@ -176,7 +210,7 @@ export function buildSqlEdgeLiveProducer(input: {
       retainedUnavailableDirections++;
     }
     const recipes=Object.freeze((bySql.get(id)??[]).sort((a,b)=>a.canonicalEdgeId!<b.canonicalEdgeId!?-1:1));
-    logicalRoutes.set(id,recipes);graph.push(sqlGraphDirection(sql,recipes,trials.get(id)?.graph??retained.get(id)));
+    logicalRoutes.set(id,recipes);graph.push(sqlGraphDirection(sql,recipes,trials.get(id)?.graph??retained.get(id),Boolean(input.admitCandidateSelectors)));
   }
   assert(graph.length===edges.length-disabled-notConversion-unavailableEnabledDirections+retainedUnavailableDirections,"SQL graph does not conserve admitted directions and exclusions");
   assert(graph.length>0,"SQL swap table has no enabled conversion direction");
@@ -185,7 +219,7 @@ export function buildSqlEdgeLiveProducer(input: {
   for(const edge of edges){
     if(!logicalRoutes.has(edge.candidateInstanceKey))continue;
     const module=sqlSelectorModules.get(edge.selector);
-    if(!module||!isEnabledSqlExecutionLeg(module)||!module.definition.directState)continue;
+    if(!module||!checkLeg(module)||module.definition.domain==="credit"||!module.definition.directState)continue;
     const state=module.definition.directState;
     assert(state.poolId?edge.poolId!==null&&(edge.poolNamespace===null||edge.poolNamespace===state.poolNamespace):
       edge.poolId===null&&edge.poolNamespace===null,"source state differs from the SQL physical pool scope");
@@ -193,6 +227,7 @@ export function buildSqlEdgeLiveProducer(input: {
   }
   const runtimeRoot = new StrictProductionRuntimeRoot({catalog,poolLogScopes:productionPoolLogScopes(),sqlPoolActivity,historicalAssetLogActors:settlementAssetRankingActors,
     readySource:source,readyGraph:frozenGraph,readyInstances:[...instances.values()],readyFundingAssets:fundingAssets,logicalRoutes,paidAliases,
+    ...(input.sqlExtraPoolTouches?.size?{sqlExtraPoolTouches:input.sqlExtraPoolTouches}:{}),
     ...(trials.size?{sqlTrialMarkets:new Map([...trials].map(([id,m])=>[id,m.variants]))}:{})});
   if (input.runtimeRootOnly) {
     return { runtimeRoot, graph: frozenGraph, graphViewCoordinator: undefined as unknown as StrictReadyGraphViewCoordinator,

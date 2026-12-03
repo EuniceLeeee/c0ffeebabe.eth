@@ -55,13 +55,13 @@ assert.throws(
   () => resolveBlockScanSolverSearchConfig({
     SEARCHER_BLOCKSCAN_SOLVER_QUOTE_CONCURRENCY: "0",
   }),
-  /SEARCHER_BLOCKSCAN_SOLVER_QUOTE_CONCURRENCY must be an integer in \[1, 64\]/,
+  /SEARCHER_BLOCKSCAN_SOLVER_QUOTE_CONCURRENCY must be an integer in \[1, 256\]/,
 );
 assert.throws(
   () => resolveBlockScanSolverSearchConfig({
-    SEARCHER_BLOCKSCAN_SOLVER_QUOTE_CONCURRENCY: "65",
+    SEARCHER_BLOCKSCAN_SOLVER_QUOTE_CONCURRENCY: "257",
   }),
-  /SEARCHER_BLOCKSCAN_SOLVER_QUOTE_CONCURRENCY must be an integer in \[1, 64\]/,
+  /SEARCHER_BLOCKSCAN_SOLVER_QUOTE_CONCURRENCY must be an integer in \[1, 256\]/,
 );
 
 for (const flag of ["1", "true"]) {

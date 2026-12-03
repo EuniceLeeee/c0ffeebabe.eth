@@ -32,6 +32,8 @@ test("every swap/protocol selector family with discover.mjs + edge-discovery.jso
     "selector-1a4d01d2-family": 7,
     "selector-24b31a0c-family": 2,
     "selector-3df02124-family": 10,
+    "selector-3edd1128-family": 2,
+    "selector-40c10f19-family": 2,
     "selector-44ee1986-family": 8,
     "selector-4515cef3-family": 2,
     "selector-65b2489b-family": 2,
@@ -42,6 +44,7 @@ test("every swap/protocol selector family with discover.mjs + edge-discovery.jso
     "selector-afb43012-family": 7,
     "selector-b72df5de-family": 8,
     "selector-ce7d6503-family": 2,
+    "selector-db006a75-family": 3,
     "selector-ddc1f59d-family": 7,
     "selector-de0e9a3e-family": 2,
     "selector-e2ad025a-family": 2,
@@ -103,7 +106,11 @@ test("every swap/protocol selector family with discover.mjs + edge-discovery.jso
     assert(idPrograms.length >= 1, `${dirName} must compile at least one independentIdentity program`);
   }
 
-  assert.equal(multiProgramCount, 27, `expected 27 multi-program families, found ${multiProgramCount}`);
-  assert.deepEqual(discoveredCredit, ["032d2276"]);
-  assert.equal(discoveredSwapProtocol.length, 77);
+  assert.equal(
+    multiProgramCount,
+    Object.keys(expectedPrograms).length,
+    `expected ${Object.keys(expectedPrograms).length} multi-program families, found ${multiProgramCount}`,
+  );
+  assert.deepEqual(discoveredCredit, ["032d2276", "10259f26", "4b3fd148", "4b8a3529", "50d8cd4b", "a415bcad", "f3fef3a3"]);
+  assert.equal(discoveredSwapProtocol.length, 88);
 });

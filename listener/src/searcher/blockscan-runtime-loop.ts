@@ -4,6 +4,16 @@ import {
   type StateBackend,
   type StateCallControl,
 } from "../shared/state/state-backend.js";
+import {
+  diffAlchemyRpcMeter,
+  formatCumulativeAlchemyRpcMeter,
+  snapshotAlchemyRpcMeter,
+  type AlchemyRpcMeterSnapshot,
+} from "../shared/state/alchemy-rpc-meter.js";
+import {
+  OnTouchMulticallFundingCache,
+  type OnTouchFundingBlockBackend,
+} from "./on-touch-funding-cache.js";
 import { PinnedRethQuoteBackend } from "./pinned-reth-quote-backend.js";
 import type { BlockScanStartupCache } from "./blockscan-startup-cache.js";
 import { isRpcThrottleError, type LiveRpcThrottleObservation } from "./rpc-throttle-guard.js";
@@ -756,6 +766,8 @@ export interface BlockScanRuntimeLoopDependencies {
     BufferedBlockScanBackrunStatePublisher,
     "publish"
   >;
+  /** Funding liquidity holder addresses governed by selector-native directState pool-touch rules. */
+  readonly directStateFundingHolders?: ReadonlySet<string>;
   /** Sole topology authority, frozen from readyGeneration before producer creation. */
   readonly frozenTopology: BlockScanFrozenTopologyDependencies;
   readonly blind: BlockScanBlindDependencies;
@@ -977,6 +989,8 @@ function routeLatestQuoteAnchor(
 
 export class BlockScanRuntimeLoop {
   private readonly stateLatencyDiagnostics: ReturnType<typeof createStateLatencyDiagnostics>;
+  private readonly onTouchFundingCache = new OnTouchMulticallFundingCache();
+  private lastPassRpcMeterSnapshot: AlchemyRpcMeterSnapshot | null = null;
   private readonly untouchedSubGasRoutes = new Map<string, {
     readonly maxQuotedBlock: number;
     readonly maxQuotedHash: string;
@@ -2505,6 +2519,7 @@ export class BlockScanRuntimeLoop {
     // deadline instead of becoming an unreported source of fake speed.
     const passStarted = sourceHead.sourceHeadSeenAtMonotonicMs;
     const passStartedAtMs = sourceHead.sourceHeadSeenAtMs;
+    const passStartRpcSnapshot = snapshotAlchemyRpcMeter();
     const passWorkerStartedAtMs = Date.now();
     const passTimeline = new BlockScanPassTimeline(passStartedAtMs);
     const timing = passTimeline.timing;
@@ -2697,6 +2712,13 @@ export class BlockScanRuntimeLoop {
         (quotePositive > 0
           ? "positive_quote_without_atomic_decision"
           : "no_positive_quote");
+      const endRpcSnapshot = snapshotAlchemyRpcMeter();
+      const windowRpc = diffAlchemyRpcMeter(
+        this.lastPassRpcMeterSnapshot ?? passStartRpcSnapshot,
+        endRpcSnapshot,
+      );
+      const passRpc = diffAlchemyRpcMeter(passStartRpcSnapshot, endRpcSnapshot);
+      this.lastPassRpcMeterSnapshot = endRpcSnapshot;
       const structuredFields = {
         startup_warm: startupWarmAttempt || this.priceCatchupPending,
         source_head_seen_at_ms: passStartedAtMs,
@@ -2713,6 +2735,12 @@ export class BlockScanRuntimeLoop {
           activity_finished_at_ms: activityFinishedAtMs,
           funding_started_at_ms: fundingStartedAtMs,
           funding_finished_at_ms: fundingFinishedAtMs,
+          funding_cache: onTouchFundingBackend?.stats() ?? null,
+        },
+        alchemy_rpc: {
+          window: windowRpc,
+          pass: passRpc,
+          cumulative: formatCumulativeAlchemyRpcMeter(endRpcSnapshot),
         },
         stage_timing_ms: {
           state: stageBoundaries.state.stage_ms,
@@ -2899,6 +2927,7 @@ export class BlockScanRuntimeLoop {
     let exactTransportDrainMs = 0;
     let fundingPreparation: StrictFundingPreparation | undefined;
     let fundingCallBackend: PinnedRethQuoteBackend | undefined;
+    let onTouchFundingBackend: OnTouchFundingBlockBackend | undefined;
     let fundingSettlement: Promise<void> | undefined;
     const activityStartedAtMs = Date.now();
     // Source-N must cover every transition since the last published price
@@ -3208,26 +3237,6 @@ export class BlockScanRuntimeLoop {
           }),
           backend,
         };
-        if (!startupWarmAttempt && !this.priceCatchupPending && !reorgCatchupAttempt) {
-          // Funding has a separate pending queue on the existing priority lane.
-          // The parent backend owns its abort/drain; both share global permits.
-          fundingCallBackend = currentRuntimeCoordinator.startFundingPreparation === undefined
-            ? undefined : backend.criticalCalls();
-          fundingStartedAtMs = currentRuntimeCoordinator.startFundingPreparation === undefined
-            ? null : Date.now();
-          fundingPreparation = currentRuntimeCoordinator.startFundingPreparation?.({
-            graph: graphView,
-            simulationTransport,
-            fundingTokens,
-            deadlineAtMs: runtimeDeadlineAtMs,
-            preparationSettleDeadlineAtMs,
-            signal: passSignal,
-            pricingCallBackend: fundingCallBackend,
-          });
-          fundingSettlement = fundingPreparation?.settle().then(() => {
-            fundingFinishedAtMs = Date.now();
-          });
-        }
       }
       const passTouchedPools = await awaitActivity();
       if(this.deps.reportPhysicalTouches&&!passSignal.aborted){
@@ -3352,6 +3361,37 @@ export class BlockScanRuntimeLoop {
           touchedStateKeys: touchedPools,
           complete: true,
         });
+        if (!startupWarmAttempt && !this.priceCatchupPending && !reorgCatchupAttempt && sourcePricingCalls !== null) {
+          // Launch on-touch incremental Multicall3 funding immediately after eth_getLogs
+          // resolves so dirty-only reads run in parallel with effective pricing / StartupPrefixBatchProbe.
+          fundingCallBackend = currentRuntimeCoordinator.startFundingPreparation === undefined
+            ? undefined : sourcePricingCalls.backend.criticalCalls();
+          onTouchFundingBackend = fundingCallBackend === undefined
+            ? undefined
+            : this.onTouchFundingCache.createBlockBackend({
+                source: sourcePricingCalls.source,
+                canonicalActivity,
+                underlying: fundingCallBackend,
+                seedTarget: sourcePricingCalls.backend,
+                ...(this.deps.directStateFundingHolders === undefined
+                  ? {}
+                  : { directStateHolders: this.deps.directStateFundingHolders }),
+              });
+          fundingStartedAtMs = currentRuntimeCoordinator.startFundingPreparation === undefined
+            ? null : Date.now();
+          fundingPreparation = currentRuntimeCoordinator.startFundingPreparation?.({
+            graph: graphView,
+            simulationTransport,
+            fundingTokens,
+            deadlineAtMs: runtimeDeadlineAtMs,
+            preparationSettleDeadlineAtMs,
+            signal: passSignal,
+            pricingCallBackend: onTouchFundingBackend,
+          });
+          fundingSettlement = fundingPreparation?.settle().then(() => {
+            fundingFinishedAtMs = Date.now();
+          });
+        }
         /*
          * Source-N is also a producer generation. Keep its pricing calls on
          * the same source-hash-pinned producer-bulk transport as N-1; without
@@ -3391,6 +3431,8 @@ export class BlockScanRuntimeLoop {
               familySettleDeadlineAtMs: preparationSettleDeadlineAtMs,
               signal: passSignal, touchedPools, canonicalActivity, pricingCallBackend: sourcePricingBackend,
             });
+            // Price-only publication: advance the Funding view with the same proof.
+            this.onTouchFundingCache.advanceWithActivity(canonicalActivity.source, canonicalActivity);
             finishStage("state", pricing.status === "incomplete" ? "failed" : "ran");
             timing.stateMs = stageBoundaries.state.stage_ms;
             if (reorgRecoveryAttempt && pricing.status !== "incomplete") {
@@ -3445,6 +3487,11 @@ export class BlockScanRuntimeLoop {
               }
               throw error;
             }
+            // prepare() just published pricing for this source and joined the
+            // Funding session. Commit the source-hash-bound Funding reads at the
+            // same point, so a later supersede/abort keeps Funding and pricing on
+            // one source and the next block carries both over the same activity range.
+            onTouchFundingBackend?.commitIfComplete();
           }
         } catch (error) {
           sourcePricingBackend.abort(error);
@@ -4575,6 +4622,7 @@ export class BlockScanRuntimeLoop {
           }
         });
       };
+      let refinedRoutesCount = 0;
       const solvePlan = async (
         index: number,
         solver: Solver,
@@ -4662,9 +4710,19 @@ export class BlockScanRuntimeLoop {
                     ? reusedSim.gasUsed
                     : 220_000n;
                   const estGasWei = gasUnits * minNextBaseFee;
-                  if (wethGross * 20n >= estGasWei * 11n) return true;
+                  if (wethGross * 20n >= estGasWei * 11n) {
+                    if (refinedRoutesCount >= 4 && wethGross * 10n < bestBlockGrossWeth * 9n) {
+                      return false;
+                    }
+                    refinedRoutesCount++;
+                    return true;
+                  }
                   if (this.deps.profitMode === "positive-ev" || preferredSubmissionSeen) return false;
-                  return wethGross * 2n >= bestBlockGrossWeth;
+                  if (wethGross * 2n >= bestBlockGrossWeth) {
+                    refinedRoutesCount++;
+                    return true;
+                  }
+                  return false;
                 },
               } : {}),
               quoteProfitFloorBps: 0n,
@@ -5121,6 +5179,7 @@ export class BlockScanRuntimeLoop {
           priority: quotes => quotes.reduce<bigint | null>((best, quote) =>
             quote.quoteGrossProfitWeth !== null && (best === null || quote.quoteGrossProfitWeth > best)
               ? quote.quoteGrossProfitWeth : best, null),
+          consumerConcurrency: this.deps.blind.enabled ? 1 : Math.min(4, Math.max(1, finalSimulationResources.length)),
           consume: consumePlan,
           onProducersSettled: (completed) => {
             solverWallMs = Math.max(0, performance.now() - solverStartedAt);
@@ -5225,6 +5284,7 @@ export class BlockScanRuntimeLoop {
                     sourceBlock: sourcePricingCalls.source.number,
                     generation: sourcePricingCalls.source.generation,
                     ...fundingCallBackend.stats(),
+                    ...(onTouchFundingBackend ? { onTouchCache: onTouchFundingBackend.stats() } : {}),
                   })}`,
                 );
               }

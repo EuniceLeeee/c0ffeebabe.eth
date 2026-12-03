@@ -1,0 +1,16 @@
+{
+  "format": "identity-options/v1",
+  "selector": "0xc3b35a7e",
+  "signature": "function withdrawTo(address, address, uint256)",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_C3B35A7E_ENABLED"
+  },
+  "options": [
+    {
+      "id": "comet-base-withdraw",
+      "tokenIn": "$target",
+      "tokenOut": "function baseToken() view returns (address)"
+    }
+  ]
+}

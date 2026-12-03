@@ -160,7 +160,9 @@ function extractDirectStateActivation(): {
        for (const e of es) {
          const m = e.module.selectorFamilyModule;
          const d = m.definition;
-         const isDirectTrading = Boolean(d.directState) && m.activation.defaultEnabled && (d.domain === 'swap' || d.domain === 'protocol');
+         const isDirectTrading =
+           m.activation.defaultEnabled &&
+           ((Boolean(d.directState) && (d.domain === 'swap' || d.domain === 'protocol')) || d.domain === 'credit');
          if (isDirectTrading) tradingSelectors.push(d.selector);
          const v = d.domain === 'funding' ? m.activation.defaultEnabled : isDirectTrading;
          const k = m.activation.envKey;
@@ -259,6 +261,7 @@ export interface SelectorTxCensusUncoveredTarget {
 }
 
 export interface SelectorTxCensusEntry {
+  readonly censusSchemaVersion?: number;
   readonly selectorTxCount?: number;
   readonly coveredTxCount?: number;
   readonly rawFullyCoveredTxCount?: number;
@@ -774,6 +777,7 @@ export function mergeSelectorTxCounts(input: {
       const rep = input.replacement?.[rawSel];
       out[rawSel] = rep
         ? {
+            ...(rep.censusSchemaVersion !== undefined ? { censusSchemaVersion: rep.censusSchemaVersion } : {}),
             ...(rep.selectorTxCount !== undefined ? { selectorTxCount: rep.selectorTxCount } : {}),
             ...(rep.coveredTxCount !== undefined ? { coveredTxCount: rep.coveredTxCount } : {}),
             ...(rep.rawFullyCoveredTxCount !== undefined
@@ -794,6 +798,9 @@ export function mergeSelectorTxCounts(input: {
             uncoveredTargets: [...(rep.uncoveredTargets ?? [])].slice(0, limit),
             ...(rep.rawUncoveredTargets !== undefined
               ? { rawUncoveredTargets: [...rep.rawUncoveredTargets].slice(0, Math.min(25, limit)) }
+              : {}),
+            ...(rep.crossFamilyCollisionBuckets && Object.keys(rep.crossFamilyCollisionBuckets).length > 0
+              ? { crossFamilyCollisionBuckets: { ...rep.crossFamilyCollisionBuckets } }
               : {}),
           }
         : {
@@ -872,7 +879,15 @@ export function mergeSelectorTxCounts(input: {
       }
     }
 
+    const mergedSchemaVersion =
+      (p !== undefined || d !== undefined) &&
+      (p === undefined || p.censusSchemaVersion === 2) &&
+      (d === undefined || d.censusSchemaVersion === 2)
+        ? 2
+        : undefined;
+
     out[rawSel] = {
+      ...(mergedSchemaVersion !== undefined ? { censusSchemaVersion: mergedSchemaVersion } : {}),
       ...(hasTx ? { selectorTxCount: (p?.selectorTxCount ?? 0) + (d?.selectorTxCount ?? 0) } : {}),
       ...(hasCov ? { coveredTxCount: (p?.coveredTxCount ?? 0) + (d?.coveredTxCount ?? 0) } : {}),
       ...(hasPhysical && (p?.rawFullyCoveredTxCount !== undefined || d?.rawFullyCoveredTxCount !== undefined)
@@ -1026,7 +1041,13 @@ export async function runIncrementalExport(options: {
     const priorFpMap = new Map(ledger.selectorFingerprints.map((fp) => [fp.selector.toLowerCase(), fp]));
     for (const [sel, curFp] of currentFingerprints.entries()) {
       const prevFp = priorFpMap.get(sel);
-      if (!prevFp || prevFp.definitionSha256 !== curFp.definitionSha256 || prevFp.discoverySha256 !== curFp.discoverySha256) {
+      const discoveryOrParamChanged =
+        !prevFp ||
+        prevFp.discoverySha256 !== curFp.discoverySha256 ||
+        (prevFp.paramPlanSha256 !== undefined
+          ? prevFp.paramPlanSha256 !== curFp.paramPlanSha256
+          : prevFp.definitionSha256 !== curFp.definitionSha256);
+      if (discoveryOrParamChanged) {
         replacedSelectors.add(sel);
       }
     }
@@ -1070,18 +1091,15 @@ export async function runIncrementalExport(options: {
       priorTxCounts[k.toLowerCase()] = v;
     }
   }
-  const hasCompletePriorCensus =
-    unchangedSelectors.length === 0 ||
-    (priorTxCounts !== undefined &&
-      unchangedSelectors.every((s) => {
-        const entry = priorTxCounts![s];
-        return (
-          entry !== undefined &&
-          typeof entry.selectorTxCount === "number" &&
-          typeof entry.coveredTxCount === "number" &&
-          typeof entry.selectorCallCount === "number"
-        );
-      }));
+  const isV2CensusEntry = (entry: SelectorTxCensusEntry | undefined): boolean =>
+    entry !== undefined &&
+    entry.censusSchemaVersion === 2 &&
+    typeof entry.selectorTxCount === "number" &&
+    typeof entry.coveredTxCount === "number" &&
+    typeof entry.selectorCallCount === "number";
+
+  const missingUnchangedCensusSelectors = unchangedSelectors.filter((s) => !isV2CensusEntry(priorTxCounts?.[s]));
+  const hasCompletePriorCensus = missingUnchangedCensusSelectors.length === 0;
 
   let deltaRows: UpstreamEdgeRow[] = [];
   let combinedDeltaCensus: Record<string, SelectorTxCensusEntry> | undefined;
@@ -1112,6 +1130,7 @@ export async function runIncrementalExport(options: {
     winTo: number,
     labelPrefix: string,
     censusOnly = false,
+    edgeSelectors?: readonly string[],
   ): Promise<{
     rows: UpstreamEdgeRow[];
     census: Record<string, SelectorTxCensusEntry>;
@@ -1123,6 +1142,7 @@ export async function runIncrementalExport(options: {
       storeUri: parquetStoreUri,
       augmentedEdgeSql: augmentedSql,
       selectors,
+      ...(edgeSelectors !== undefined ? { edgeSelectors } : {}),
       winFrom,
       winTo,
       censusOnly,
@@ -1302,27 +1322,42 @@ export async function runIncrementalExport(options: {
     }
 
     if (activeReplacedSelectors.length > 0) {
-      console.error(`[4b/6] Refreshing ${activeReplacedSelectors.length} modified selector(s) across full window (single-scan edges+census): ${activeReplacedSelectors.join(", ")}...`);
+      const scanMissingForCensusBackfill = missingUnchangedCensusSelectors.length > 0;
+      const scanSelectors = scanMissingForCensusBackfill
+        ? [...new Set([...activeReplacedSelectors, ...missingUnchangedCensusSelectors])]
+        : activeReplacedSelectors;
+      console.error(
+        scanMissingForCensusBackfill
+          ? `[4b/6] Refreshing ${activeReplacedSelectors.length} modified selector(s) + backfilling V2 census for ${missingUnchangedCensusSelectors.length} missing selector(s) in a single full-window scan...`
+          : `[4b/6] Refreshing ${activeReplacedSelectors.length} modified selector(s) across full window (single-scan edges+census): ${activeReplacedSelectors.join(", ")}...`,
+      );
       const fullBaseSql = await renderIndependentTraceEdges(targetWindow, {
         liveSelectorsOnly: true,
         fixedSource: { snapshotAt },
       });
       const refreshRes = await runParquetCombinedEdgesAndCensusQuery(
         fullBaseSql,
-        activeReplacedSelectors,
+        scanSelectors,
         targetWindow.fromBlock,
         targetWindow.toBlock,
-        "refresh_selectors",
+        scanMissingForCensusBackfill ? "refresh_selectors_and_missing_census" : "refresh_selectors",
         false,
+        scanMissingForCensusBackfill ? activeReplacedSelectors : undefined,
       );
-      replacementRows = refreshRes.rows;
+      const replacedLowerSet = new Set(activeReplacedSelectors.map((s) => s.toLowerCase()));
+      replacementRows = scanMissingForCensusBackfill
+        ? refreshRes.rows.filter((r) => replacedLowerSet.has(r.selector.toLowerCase()))
+        : refreshRes.rows;
       combinedReplacementCensus = refreshRes.census;
+      if (scanMissingForCensusBackfill) {
+        unchangedBackfillCensus = { ...(priorTxCounts ?? {}), ...refreshRes.census };
+      }
       replacementJobId = refreshRes.jobIds.join(",");
     }
 
-    if (!hasCompletePriorCensus && unchangedSelectors.length > 0) {
+    if (!hasCompletePriorCensus && !unchangedBackfillCensus && missingUnchangedCensusSelectors.length > 0) {
       console.error(
-        `[4c/6] Backfilling full-window census + physical exclusion for ${unchangedSelectors.length} unchanged selector(s)...`,
+        `[4c/6] Backfilling full-window census + physical exclusion for ${missingUnchangedCensusSelectors.length} missing unchanged selector(s): ${missingUnchangedCensusSelectors.join(", ")}...`,
       );
       const fullBaseSql = await renderIndependentTraceEdges(targetWindow, {
         liveSelectorsOnly: true,
@@ -1330,13 +1365,13 @@ export async function runIncrementalExport(options: {
       });
       const backfillRes = await runParquetCombinedEdgesAndCensusQuery(
         fullBaseSql,
-        unchangedSelectors,
+        missingUnchangedCensusSelectors,
         targetWindow.fromBlock,
         targetWindow.toBlock,
-        "unchanged_selector_census",
+        "missing_unchanged_selector_census",
         true,
       );
-      unchangedBackfillCensus = backfillRes.census;
+      unchangedBackfillCensus = { ...(priorTxCounts ?? {}), ...backfillRes.census };
     }
 
     if (
@@ -1403,6 +1438,7 @@ export async function runIncrementalExport(options: {
     priorHookStates,
     replacedSelectors,
     replacementRows,
+    currentDefinitionDigests: new Map([...currentFingerprints.entries()].map(([sel, fp]) => [sel, fp.definitionSha256])),
   });
 
   const fullWindowSql = await renderIndependentTraceEdges(targetWindow, {
@@ -1516,10 +1552,11 @@ export async function runIncrementalExport(options: {
     selectorTxCountsDoc = mergeSelectorTxCounts({
       selectors: tradingSelectors,
       prior: unchangedBackfillCensus,
+      delta: combinedDeltaCensus,
       replacedSelectors,
       replacement: combinedReplacementCensus,
     });
-    selectorTxCensusMode = "full-window-backfill";
+    selectorTxCensusMode = "partial-backfill-merged";
   } else {
     const res = await runParquetCombinedEdgesAndCensusQuery(
       fullWindowSql,
@@ -1576,16 +1613,17 @@ export async function runIncrementalExport(options: {
     fileDigests.push({ name, sha256: await fileSha256(dst) });
   }
 
-  const rawText = zlib
-    .gunzipSync(await fsp.readFile(path.join(runtimeInputDir, "candidate-instances.ndjson.gz")))
-    .toString("utf8")
-    .trim();
-  const rawLines = rawText ? rawText.split("\n") : [];
+  const rawBuf = zlib.gunzipSync(await fsp.readFile(path.join(runtimeInputDir, "candidate-instances.ndjson.gz")));
   const bySelector: Record<string, number> = {};
   let v4Total = 0;
   let v4WithHookField = 0;
   let v4NonEmptyHook = 0;
-  for (const line of rawLines) {
+  for (let start = 0; start < rawBuf.length; ) {
+    const nl = rawBuf.indexOf(10, start);
+    const end = nl < 0 ? rawBuf.length : nl;
+    const line = rawBuf.toString("utf8", start, end).trim();
+    start = end + 1;
+    if (!line) continue;
     const r = JSON.parse(line) as { selector: string; hookData?: string };
     bySelector[r.selector] = (bySelector[r.selector] ?? 0) + 1;
     if (r.selector === "0x48c89491") {

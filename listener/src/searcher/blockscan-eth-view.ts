@@ -90,6 +90,16 @@ interface EthViewWork {
   mids: ReadonlyMap<string, ResolvedBlockScanQuote>;
   output?: BlockScanEthView;
   quotePositions: Map<string, number>;
+  rowOrder?: Map<string, number>;
+}
+function builtRowOrder(work: EthViewWork, effective: EffectiveMidSnapshot): Map<string, number> {
+  if (!work.rowOrder || work.rowOrder.size !== effective.rows.size) {
+    const m = new Map<string, number>();
+    let idx = 0;
+    for (const k of effective.rows.keys()) m.set(k, idx++);
+    work.rowOrder = m;
+  }
+  return work.rowOrder;
 }
 // Compare the representation too: preserving exact integer numerators and
 // denominators preserves every tie and the published diagnostic surface.
@@ -556,9 +566,14 @@ export function effectiveEthPricing(pricing: EffectiveEnumerationPricing, signal
       // Map.set appends a recovered direction; restore native table order only
       // on membership additions, without revalidating/repricing unchanged rows.
       if (added) {
-        const ordered = new Map<string, ResolvedBlockScanQuote>();
-        for (const id of effective!.rows.keys()) { const quote = mids.get(id); if (quote) ordered.set(id, quote); }
-        mids = ordered;
+        if (native.removals.length === 0 && builtRowOrder(previous, effective!).size === effective!.rows.size && mids.size * 8 < effective!.rows.size) {
+          const orderMap = builtRowOrder(previous, effective!);
+          mids = new Map([...mids.entries()].sort((a, b) => (orderMap.get(a[0]) ?? 0) - (orderMap.get(b[0]) ?? 0)));
+        } else {
+          const ordered = new Map<string, ResolvedBlockScanQuote>();
+          for (const id of effective!.rows.keys()) { const quote = mids.get(id); if (quote) ordered.set(id, quote); }
+          mids = ordered;
+        }
       }
     } else {
       const full = new Map<string, ResolvedBlockScanQuote>();

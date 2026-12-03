@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { AbiCoder, Interface, getAddress, keccak256 } from "ethers";
 import type { AdapterWorkControl } from "./adapter-work-intent.js";
+import type { StrictSimulationTransport } from "./strict-central-adapter-runtime.js";
 import { buildSqlEdgeLiveProducer, sqlSelectorModules, type SqlLiveMaterializedRoute, type SqlTrialMarket } from "./sql-edge-live-producer.js";
 import type { SqlPriceEdge } from "./sql-edge-price-index.js";
-import { isEnabledSqlExecutionLeg } from "./sql-execution-selectors.js";
+import { isCapableSqlExecutionLeg, isEnabledSqlExecutionLeg } from "./sql-execution-selectors.js";
 import { PinnedRethQuoteBackend } from "./pinned-reth-quote-backend.js";
 import { getEthersCallRpcError } from "./rpc-throttle-guard.js";
 import type { RethTransportScheduler } from "./reth-transport-scheduler.js";
@@ -16,6 +17,7 @@ import { reissueSqlDirectMaterializedInstance } from "./venues/selector-native-s
 import { selectExecutionPrograms, findExecutionProgram } from "./venues/selector-program-role.js";
 import { defaultProgramBindingStore } from "./venues/selector-program-bindings.js";
 import type { SelectorNativeExecutionDefinition } from "./venues/selector-native-definition.js";
+import { sqlExecutionDefinitionForModule } from "./venues/selector-native-credit-definition.js";
 import {
   collectCandidateImmutableTopologyCalls,
   type ImmutableTopologyCallSpec,
@@ -149,7 +151,10 @@ export function createSqlSelectedAuthority(input: {
   scheduler: RethTransportScheduler;
   signal: AbortSignal;
   candidateMarkets: ReadonlyMap<string, SqlTrialMarket>;
+  creditSimulator?: StrictSimulationTransport;
+  admitCandidateSelectors?: boolean;
 }) {
+  const checkLeg = input.admitCandidateSelectors ? isCapableSqlExecutionLeg : isEnabledSqlExecutionLeg;
   const rows = new Map(input.edges.map(e => [e.candidateInstanceKey, e]));
   assert.equal(rows.size, input.edges.length, "duplicate selected SQL identities");
   const nominations = new Map([...input.candidateMarkets].map(([id, market]) => {
@@ -177,7 +182,13 @@ export function createSqlSelectedAuthority(input: {
   const immutableTopologyCalls = new Map<string, Promise<"reverted" | string>>();
   const immutableV4PoolKeys = new Map<string, Promise<VerifiedV4PoolKeyTuple | "unavailable">>();
 
-  return async (request: { purpose?: StrictSessionPurpose; source: CanonicalSource; requiredEdgeIds: ReadonlySet<string>; control?: AdapterWorkControl }) => {
+  return async (request: {
+    purpose?: StrictSessionPurpose;
+    source: CanonicalSource;
+    requiredEdgeIds: ReadonlySet<string>;
+    control?: AdapterWorkControl;
+    simulationTransport?: StrictSimulationTransport;
+  }) => {
     const ids = [...request.requiredEdgeIds];
     if (!ids.some(id => nominations.has(id))) return undefined;
     const selected = ids.map(id => {
@@ -225,11 +236,16 @@ export function createSqlSelectedAuthority(input: {
     const neededTopoSpecs = new Map<string, ImmutableTopologyCallSpec>();
     const neededV4PoolTargets = new Map<string, string>();
     const v4FallbackNeededEdges = new Set<string>();
+    let needCreditRead = false;
     for (const edge of selected) {
       const sqlEdgeKey = edge.candidateInstanceKey;
       if (directEdgeCache.has(sqlEdgeKey)) continue;
       const m = sqlSelectorModules.get(edge.selector);
-      assert(m && isEnabledSqlExecutionLeg(m), "inactive or unregistered selected SQL direction");
+      assert(m && checkLeg(m), "inactive or unregistered selected SQL direction");
+      if (m.definition.domain === "credit") {
+        needCreditRead = true;
+        continue;
+      }
       assert(m.definition.directState, "selected execution requires an authored source definition");
       const execEntries = selectExecutionPrograms(m.definition);
       const boundKey = execEntries.length > 1
@@ -353,8 +369,52 @@ export function createSqlSelectedAuthority(input: {
       checkOpen();
     }
 
+    const creditBackend = needCreditRead
+      ? new PinnedRethQuoteBackend(input.rpcUrl, source.hash, {
+          transportScheduler: input.scheduler,
+          transportLane: "producer-bulk",
+          maxBatchSize: 32,
+          maxConcurrentBatches: Math.min(16, Math.max(1, input.scheduler.snapshot().capacity)),
+          retryRpcThrottle: true,
+          allowSingleCallFallback: false,
+          signal,
+          ...(control?.deadlineAtMs !== undefined ? { deadlineAtMs: control.deadlineAtMs } : {}),
+          scopeLabel: "SQL credit binding",
+        })
+      : undefined;
+    const creditSimulator = request.simulationTransport ?? input.creditSimulator;
+    const readCreditCall = async (to: string, data: string): Promise<string> => {
+      const key = `${to.toLowerCase()}:${data.toLowerCase()}`;
+      let pending = callCache.get(key);
+      if (!pending) {
+        assert(creditBackend, "credit binding read backend missing");
+        pending = creditBackend.call(
+          { to, data },
+          { signal, ...(control?.deadlineAtMs !== undefined ? { deadlineAtMs: control.deadlineAtMs } : {}) },
+        ).then(raw => (typeof raw === "string" ? raw.toLowerCase() : "0x"));
+        callCache.set(key, pending);
+        void pending.catch(() => { if (callCache.get(key) === pending) callCache.delete(key); });
+      }
+      return pending;
+    };
+    const readCreditCode = async (addr: string): Promise<string> => {
+      const key = addr.toLowerCase();
+      let pending = codeCache.get(key);
+      if (!pending) {
+        assert(creditBackend, "credit binding code backend missing");
+        pending = creditBackend.getCode(
+          addr,
+          { signal, ...(control?.deadlineAtMs !== undefined ? { deadlineAtMs: control.deadlineAtMs } : {}) },
+        ).then(raw => (typeof raw === "string" ? raw.toLowerCase() : "0x"));
+        codeCache.set(key, pending);
+        void pending.catch(() => { if (codeCache.get(key) === pending) codeCache.delete(key); });
+      }
+      return pending;
+    };
+
     let cursor = 0, lastYield = performance.now();
     let v4PoolKeysResolved = 0;
+    let skipCacheForMissingCreditSim = false;
     const unavailableBySelector: Record<string, { total: number; staticFold: number; missingBinding: number }> = {};
     const recordNewUnavailable = (selector: string, reason: string) => {
       const sel = selector.toLowerCase();
@@ -373,15 +433,17 @@ export function createSqlSelectedAuthority(input: {
           }
           checkOpen(); const edge = selected[cursor++]; if (!edge) return;
           const sqlEdgeKey = edge.candidateInstanceKey, m = sqlSelectorModules.get(edge.selector);
-          assert(m && isEnabledSqlExecutionLeg(m), "inactive or unregistered selected SQL direction");
-          assert(m.definition.directState, "selected execution requires an authored source definition");
+          assert(m && checkLeg(m), "inactive or unregistered selected SQL direction");
+          const isCredit = m.definition.domain === "credit";
+          if (!isCredit) assert(m.definition.directState, "selected execution requires an authored source definition");
+          const execDef = sqlExecutionDefinitionForModule(m.definition);
           const cachedEdge = directEdgeCache.get(sqlEdgeKey);
           if (cachedEdge) {
             if (cachedEdge.kind === "unavailable") {
               unavailable.push({ sqlEdgeKey, reason: cachedEdge.reason });
             } else {
-              const learnedKey = selectExecutionPrograms(m.definition).length > 1
-                ? defaultProgramBindingStore.getValidProgramKey(m.definition, sqlEdgeKey)
+              const learnedKey = selectExecutionPrograms(execDef).length > 1
+                ? defaultProgramBindingStore.getValidProgramKey(execDef, sqlEdgeKey)
                 : undefined;
               const matching = learnedKey
                 ? cachedEdge.alternatives.filter(a => a.programKey === learnedKey)
@@ -398,9 +460,9 @@ export function createSqlSelectedAuthority(input: {
             }
             continue;
           }
-          const execEntries = selectExecutionPrograms(m.definition);
+          const execEntries = selectExecutionPrograms(execDef);
           const boundKey = execEntries.length > 1
-            ? defaultProgramBindingStore.getValidProgramKey(m.definition, sqlEdgeKey)
+            ? defaultProgramBindingStore.getValidProgramKey(execDef, sqlEdgeKey)
             : execEntries[0]!.programKey;
           const topoSpecs = edgeTopoSpecs.get(sqlEdgeKey);
           const foldedStaticCallResults = topoSpecs && topoSpecs.length > 0
@@ -422,16 +484,22 @@ export function createSqlSelectedAuthority(input: {
           let result;
           try {
             result = await issueCurrent({
-              catalog, definition: m.definition, edge, source, signal, ...input.executionIdentity,
-              directExecution: true,
-              read: noRpc, readCode: noRpc,
+              catalog, definition: execDef, edge, source, signal, ...input.executionIdentity,
+              directExecution: !isCredit,
+              read: isCredit ? readCreditCall : noRpc,
+              readCode: isCredit ? readCreditCode : noRpc,
+              ...(isCredit && creditSimulator !== undefined ? { simulator: creditSimulator } : {}),
               liveOptimization,
               ...(boundKey === undefined ? {} : { programKey: boundKey }),
               ...(verifiedPoolKeyTuple === undefined ? {} : { verifiedPoolKeyTuple }),
             });
           } catch (error) {
             if (error instanceof SelectorSourceRouteUnavailable) {
-              directEdgeCache.set(sqlEdgeKey, { kind: "unavailable", reason: error.message });
+              if (!isCredit || creditSimulator !== undefined) {
+                directEdgeCache.set(sqlEdgeKey, { kind: "unavailable", reason: error.message });
+              } else {
+                skipCacheForMissingCreditSim = true;
+              }
               unavailable.push({ sqlEdgeKey, reason: error.message });
               recordNewUnavailable(edge.selector, error.message);
               continue;
@@ -440,13 +508,17 @@ export function createSqlSelectedAuthority(input: {
           }
           if (result.alternatives.length === 0) {
             const reason = result.issues.join("; ") || "no issued runtime route";
-            directEdgeCache.set(sqlEdgeKey, { kind: "unavailable", reason });
+            if (!isCredit || creditSimulator !== undefined) {
+              directEdgeCache.set(sqlEdgeKey, { kind: "unavailable", reason });
+            } else {
+              skipCacheForMissingCreditSim = true;
+            }
             unavailable.push({ sqlEdgeKey, reason });
             recordNewUnavailable(edge.selector, reason);
           } else {
             if (verifiedPoolKeyTuple !== undefined) v4PoolKeysResolved++;
             const alts = result.alternatives.map(({ instance, routeKey, programKey }) => {
-              assert(findExecutionProgram(m.definition, programKey), "selected route differs from declared execution templates");
+              assert(findExecutionProgram(execDef, programKey), "selected route differs from declared execution templates");
               materialized.push({ sqlEdgeKey, instance, routeKey, programKey });
               return { templateInstance: instance, routeKey, programKey };
             });
@@ -456,8 +528,12 @@ export function createSqlSelectedAuthority(input: {
       } catch (e) { if (!signal.aborted) abort.abort(e); throw e; }
     }
     const startedAtMs = performance.now();
-    const settled = await Promise.allSettled([work()]);
-    for (const s of settled) if (s.status === "rejected") throw s.reason;
+    try {
+      const settled = await Promise.allSettled([work()]);
+      for (const s of settled) if (s.status === "rejected") throw s.reason;
+    } finally {
+      await creditBackend?.closeAndDrain();
+    }
     checkOpen();
     const reasons = new Map<string, number>();
     for (const row of unavailable) reasons.set(row.reason, (reasons.get(row.reason) ?? 0) + 1);
@@ -482,12 +558,15 @@ export function createSqlSelectedAuthority(input: {
       fundingAssets: scopedFundingAssets, fundingTableSha256: input.fundingTableSha256, currentHead: source.number, materialized, unavailable,
       retainedUnavailableMarkets: new Map(unavailable.map(row => [row.sqlEdgeKey, nominations.get(row.sqlEdgeKey)!])),
       runtimeRootOnly: true,
+      admitCandidateSelectors: input.admitCandidateSelectors,
     }).runtimeRoot;
-    if (runtimeRootCache.size >= MAX_RUNTIME_ROOT_CACHE) {
-      const oldestKey = runtimeRootCache.keys().next().value;
-      if (oldestKey !== undefined) runtimeRootCache.delete(oldestKey);
+    if (!skipCacheForMissingCreditSim) {
+      if (runtimeRootCache.size >= MAX_RUNTIME_ROOT_CACHE) {
+        const oldestKey = runtimeRootCache.keys().next().value;
+        if (oldestKey !== undefined) runtimeRootCache.delete(oldestKey);
+      }
+      runtimeRootCache.set(rootCacheKey, builtRoot);
     }
-    runtimeRootCache.set(rootCacheKey, builtRoot);
     return builtRoot;
   };
 }

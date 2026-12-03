@@ -20,7 +20,7 @@
       "asset-transfer-endpoint"
     ],
     "unclassifiedWatch": "each-block",
-    "discoveryRuleHash": "4a6a88c3fd2900467abd154b154832a594267ed4037ff34cafd4e2c549c81c48"
+    "discoveryRuleHash": "a7158928325c5291334d4564801d787f2ac94410fdf38c9bac0f3d601ea53949"
   },
   "programs": [
     {
@@ -526,23 +526,20 @@
           {
             "id": "debtStep1",
             "math": {
-              "model": "relaxedDebtStep",
+              "model": "proportionalDebt",
               "inputs": {
-                "dlp": {
+                "x": {
                   "runtime": "dlp0"
                 },
-                "ammDebt": {
+                "num": {
                   "runtime": "ammDebt"
                 },
-                "ammCollateral": {
+                "den": {
                   "runtime": "ammCollateral"
-                },
-                "prevDebt": {
-                  "runtime": "debt0"
                 }
               },
               "outputs": {
-                "nextDebt": "debt1"
+                "out": "debt1"
               },
               "checks": [
                 {
@@ -595,23 +592,86 @@
           {
             "id": "debtStep2",
             "math": {
-              "model": "relaxedDebtStep",
+              "model": "proportionalDebt",
               "inputs": {
-                "dlp": {
+                "x": {
                   "runtime": "dlp1"
                 },
-                "ammDebt": {
+                "num": {
                   "runtime": "ammDebt"
                 },
-                "ammCollateral": {
+                "den": {
                   "runtime": "ammCollateral"
-                },
-                "prevDebt": {
-                  "runtime": "debt1"
                 }
               },
               "outputs": {
-                "nextDebt": "debt"
+                "out": "debt2"
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "debt2"
+                  },
+                  "operator": "gte",
+                  "right": 1
+                }
+              ]
+            }
+          },
+          {
+            "id": "dlp2",
+            "static": true,
+            "call": {
+              "target": {
+                "op": "expression",
+                "args": [
+                  "cryptopool",
+                  {}
+                ]
+              },
+              "signature": "function calc_token_amount(uint256[2], bool) view returns (uint256)",
+              "args": [
+                [
+                  {
+                    "runtime": "debt2"
+                  },
+                  {
+                    "runtime": "amountIn"
+                  }
+                ],
+                true
+              ],
+              "save": {
+                "dlp2": 0
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "dlp2"
+                  },
+                  "operator": "gte",
+                  "right": 1
+                }
+              ]
+            }
+          },
+          {
+            "id": "debtStep3",
+            "math": {
+              "model": "proportionalDebt",
+              "inputs": {
+                "x": {
+                  "runtime": "dlp2"
+                },
+                "num": {
+                  "runtime": "ammDebt"
+                },
+                "den": {
+                  "runtime": "ammCollateral"
+                }
+              },
+              "outputs": {
+                "out": "debt"
               },
               "checks": [
                 {

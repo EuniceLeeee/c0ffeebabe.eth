@@ -1,0 +1,632 @@
+process.env.SEARCHER_FAMILY_SELECTOR_DF791E50_ENABLED = "1";
+
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import { AbiCoder, Interface, ZeroAddress, id } from "ethers";
+import { ADDR } from "../../shared/constants/addresses.js";
+import type { EffectivePricingInput } from "../blockscan-effective-mid.js";
+import type { StartupNodeInvocation, StartupNodeSimulation } from "../blockscan-startup-node-simulation.js";
+
+const [
+  { compileSelectorExecutionSource, readSelectorOracleSourceSync, readSelectorProgramSourcesSync },
+  { readBlockTouchedStateKeys },
+  { buildEffectiveMids, effectiveRowExecutionVerified },
+  { createBlockScanStartupExecutionPreflight },
+  { BlockScanSimRejectCache },
+  { touchedPoolKey },
+  { buildSqlEdgeLiveProducer, sqlSelectorModules },
+  { sqlDirectionId },
+  { resolveSqlOracleTouchDependencies },
+  { createStrictCentralAdapterRuntime },
+  { PRODUCTION_STRICT_SHADOW_FAMILY_CAPABILITY_CATALOG: catalog },
+  { readSelectorDiscoveryRuleHash },
+  { normalizeSelectorNativeExecutionDefinition },
+  { compileSqlExecutionParamPlan },
+  { validateSqlExecutionParamHints },
+  { selectExecutionPrograms },
+  { issueSelectorCurrentSourceRoutes },
+] = await Promise.all([
+  import("../build-selector-execution-source.js"),
+  import("../blockscan-touched-state.js"),
+  import("../blockscan-effective-mid.js"),
+  import("../blockscan-startup-execution-preflight.js"),
+  import("../blockscan-sim-reject-cache.js"),
+  import("../pool-leg-refresh.js"),
+  import("../sql-edge-live-producer.js"),
+  import("../sql-edge-price-index.js"),
+  import("../sql-oracle-touch-dependencies.js"),
+  import("../strict-central-adapter-runtime.js"),
+  import("../venues/production-family-composition.js"),
+  import("../venues/selector-discovery-rule-hash.js"),
+  import("../venues/selector-native-definition.js"),
+  import("../venues/selector-native-execution-param-plan.js"),
+  import("../venues/selector-native-sql-param-hints.js"),
+  import("../venues/selector-program-role.js"),
+  import("../venues/selector-source-issued-route.js"),
+]);
+
+const abi = AbiCoder.defaultAbiCoder();
+const addr = (n: number) => "0x" + n.toString(16).padStart(40, "0");
+const b32 = (n: number) => "0x" + n.toString(16).padStart(64, "0");
+const padAddr = (a: string) => "0x" + "0".repeat(24) + a.slice(2).toLowerCase();
+
+test("selector directory header 'oracle' method in execution.source.json pairs 1-to-1 with oracle.json in main compiler", async () => {
+  const dirUrl = new URL("../venues/selector-native/selector-df791e50-family/", import.meta.url);
+  const scriptsUrl = new URL("../../../../scripts/", import.meta.url);
+  const execSrc = JSON.parse(readFileSync(new URL("execution.source.json", dirUrl), "utf8"));
+  const idSrc = JSON.parse(readFileSync(new URL("identity.source.json", dirUrl), "utf8"));
+  const oracleSrc = readSelectorOracleSourceSync(dirUrl);
+  const programSources = readSelectorProgramSourcesSync(dirUrl);
+  const generated = JSON.parse(readFileSync(new URL("selector-df791e50.json", dirUrl), "utf8"));
+  const ruleHash = await readSelectorDiscoveryRuleHash(dirUrl, scriptsUrl);
+
+  assert(oracleSrc, "selector-df791e50-family must own oracle.json");
+  assert.deepEqual(execSrc.state.on, ["call-target", "log-emitter", "asset-transfer-endpoint", "oracle"]);
+
+  // 4-arg compilation auto-loads oracle.json when state.on includes 'oracle'
+  const compiledAuto = compileSelectorExecutionSource(execSrc, ruleHash, idSrc, programSources);
+  assert.deepEqual(generated, compiledAuto);
+
+  const normalized = normalizeSelectorNativeExecutionDefinition(compiledAuto);
+  assert.deepEqual(normalized.directState?.on, ["call-target", "log-emitter", "asset-transfer-endpoint", "oracle"]);
+  assert.equal(normalized.oracleTouch?.format, "selector-oracle-touch/v1");
+
+  // Header declares 'oracle' without oracle.json -> rejected
+  assert.throws(
+    () => compileSelectorExecutionSource(execSrc, ruleHash, idSrc, programSources, null),
+    /oracle/,
+  );
+
+  // oracle.json supplied when header omits 'oracle' -> rejected
+  const execWithoutOracle = {
+    ...execSrc,
+    state: { ...execSrc.state, on: ["call-target", "log-emitter", "asset-transfer-endpoint"] },
+  };
+  assert.throws(
+    () => compileSelectorExecutionSource(execWithoutOracle, ruleHash, idSrc, programSources, oracleSrc),
+    /oracle/,
+  );
+
+  // Direct IR normalization also enforces 1-to-1 pairing
+  const { oracleTouch: _omit, ...withoutOracleIr } = generated;
+  assert.throws(() => normalizeSelectorNativeExecutionDefinition(withoutOracleIr), /oracle/);
+  assert.throws(
+    () =>
+      normalizeSelectorNativeExecutionDefinition({
+        ...generated,
+        directState: { ...generated.directState, on: ["call-target", "log-emitter", "asset-transfer-endpoint"] },
+      }),
+    /oracle/,
+  );
+
+  // Uniform SQL param hints accept both current digest and pre-oracle table digest
+  const edge = {
+    chainId: 1,
+    selector: "0xdf791e50",
+    poolAddress: addr(50),
+    tokenIn: addr(51),
+    tokenOut: addr(52),
+    poolId: null,
+    poolNamespace: null,
+  };
+  const { oracleTouch: _omitNorm, ...withoutOracleNorm } = normalized;
+  const baseDef = normalizeSelectorNativeExecutionDefinition({
+    ...withoutOracleNorm,
+    directState: { ...normalized.directState!, on: normalized.directState!.on.filter(k => k !== "oracle") },
+  });
+  const preOracleSha = createHash("sha256").update(JSON.stringify(baseDef)).digest("hex");
+  const currentSha = createHash("sha256").update(JSON.stringify(normalized)).digest("hex");
+  assert.notEqual(preOracleSha, currentSha);
+
+  const plan = compileSqlExecutionParamPlan(normalized);
+  assert.equal(plan.recipes.length, 1);
+  const recipes = plan.recipes.map(({ index, requirements }) => ({
+    index,
+    observed: [],
+    missing: requirements
+      .filter(r => !r.sources.some(s => ["runtime", "edge", "fixed"].includes(s.kind)))
+      .map(r => r.key),
+  }));
+
+  for (const definitionSha256 of [currentSha, preOracleSha]) {
+    const validated = validateSqlExecutionParamHints({
+      definition: normalized,
+      edge,
+      evidence: {
+        consensus: "uniform",
+        definitionSha256,
+        recipes,
+        txHash: b32(77),
+        callPath: "0",
+        innerSwapPath: null,
+      },
+    });
+    assert.equal(validated?.recipes.length, 1);
+  }
+  assert.throws(
+    () =>
+      validateSqlExecutionParamHints({
+        definition: normalized,
+        edge,
+        evidence: {
+          consensus: "uniform",
+          definitionSha256: "0".repeat(64),
+          recipes,
+          txHash: b32(77),
+          callPath: "0",
+          innerSwapPath: null,
+        },
+      }),
+    /SQL parameter evidence/,
+  );
+});
+
+test("resolveSqlOracleTouchDependencies evaluates compiled oracle.json probes across Beefy V2, Beefy V1, and Metronome without binding stateless routers", async () => {
+  const mod = sqlSelectorModules.get("0xdf791e50")!;
+  assert(mod.definition.domain !== "funding" && mod.definition.directState?.on.includes("oracle") && mod.definition.oracleTouch);
+  const decls = new Map([["0xdf791e50", mod.definition.oracleTouch]]);
+
+  const beefyV1 = "0x8d6ce71ab8c98299c1956247ca9aaec080dd2df3";
+  const beefyV2 = "0x0000830df56616d58976a12d19d283b40e25beef";
+  const metronome = "0x3364f53cb866762aef66deef2a6b1a17c1f17f46";
+  const swapRouter02 = "0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45";
+  const curveRouterNg = "0xf0d4c12a5768d806021f80a262b4d39d26c58b8d";
+  const balancerVault = "0xba12222222228d8ba445958a75a0704d566bf2c8";
+
+  const beefyOracle = addr(0x201);
+  const feedProxyA = addr(0x202);
+  const aggregatorA = addr(0x203);
+  const twapPool = addr(0x204);
+  const quoteToken = addr(0x205);
+  const feedProxyQuote = addr(0x206);
+  const aggregatorQuote = addr(0x207);
+  const v3Factory = addr(0x208);
+  const v3Pool = addr(0x209);
+  const curvePool1 = addr(0x20a);
+  const curvePool2 = addr(0x20b);
+  const balPoolAddr = addr(0x20c);
+  const balPoolId = (balPoolAddr + "000200000000000000000123").toLowerCase();
+  const masterOracle = addr(0x20d);
+  const synthOracle = addr(0x20e);
+  const msEthSpotPool = addr(0x20f);
+  const traceAggregator = addr(0x210);
+  const subImpl = addr(0x211);
+
+  const tokA = addr(0x301);
+  const tokB = addr(0x302);
+  const tokC = addr(0x303);
+  const tokD = addr(0x304);
+
+  const oracleIface = new Interface([
+    "function oracle() view returns (address)",
+    "function subOracle(address) view returns (address impl, bytes payload)",
+    "function aggregator() view returns (address)",
+    "function swapInfo(address, address) view returns (address router, bytes data)",
+    "function factory() view returns (address)",
+    "function getPool(address, address, uint24) view returns (address)",
+    "function masterOracle() view returns (address)",
+    "function defaultOracle() view returns (address)",
+    "function oracles(address) view returns (address)",
+    "function quoteSwapIn(address, address, uint256) view returns (uint256, uint256)",
+    "function exactInput((bytes path, address recipient, uint256 amountIn, uint256 amountOutMinimum))",
+    "function swap((bytes32 poolId, uint8 kind, address assetIn, address assetOut, uint256 amount, bytes userData), (address sender, bool fromInternalBalance, address recipient, bool toInternalBalance), uint256 limit, uint256 deadline)",
+  ]);
+
+  const mkEdge = (poolAddress: string, tokenIn: string, tokenOut: string) => {
+    const row = {
+      candidateInstanceKey: "",
+      chainId: 1 as const,
+      selector: "0xdf791e50",
+      poolAddress,
+      poolId: null,
+      poolNamespace: null,
+      tokenIn,
+      tokenOut,
+      tokenInId: null,
+      tokenOutId: null,
+    };
+    row.candidateInstanceKey = sqlDirectionId(row);
+    return row;
+  };
+
+  const edgeV2V3 = mkEdge(beefyV2, tokA, tokB);
+  const edgeV1Curve = mkEdge(beefyV1, tokB, tokC);
+  const edgeV1BalDelegate = mkEdge(beefyV1, tokC, tokD);
+  const edgeMetronome = mkEdge(metronome, ADDR.WETH.toLowerCase(), tokD);
+
+  const v3Path = tokA + "0001f4" + tokB.slice(2);
+  const exactInputData = oracleIface.encodeFunctionData("exactInput", [
+    { path: v3Path, recipient: beefyV2, amountIn: 1n, amountOutMinimum: 0n },
+  ]);
+
+  const curveWords = Array.from({ length: 11 }, (_, idx) =>
+    idx === 1 ? curvePool1 : idx === 3 ? curvePool2 : idx % 2 === 0 ? tokB : ZeroAddress,
+  );
+  const curveCalldata =
+    "0x371dc447" +
+    curveWords.map(w => w.slice(2).padStart(64, "0")).join("") +
+    "0".repeat(64 * 6);
+
+  const delegateData = "0xdf791e50" + abi.encode(["address", "address", "uint256"], [tokC, tokD, 0n]).slice(2);
+  const balSwapData = oracleIface.encodeFunctionData("swap", [
+    { poolId: balPoolId, kind: 0, assetIn: tokC, assetOut: tokD, amount: 1n, userData: "0x" },
+    { sender: beefyV2, fromInternalBalance: false, recipient: beefyV2, toInternalBalance: false },
+    0n,
+    1n,
+  ]);
+
+  const call = async (toRaw: string, dataRaw: string): Promise<string> => {
+    const to = toRaw.toLowerCase();
+    const data = dataRaw.toLowerCase();
+    const sel = data.slice(0, 10);
+
+    if (to === beefyV2 && sel === oracleIface.getFunction("oracle")!.selector) return padAddr(beefyOracle);
+    if (to === beefyOracle && sel === oracleIface.getFunction("subOracle")!.selector) {
+      const [token] = oracleIface.decodeFunctionData("subOracle", data) as unknown as [string];
+      const t = token.toLowerCase();
+      if (t === tokA || t === tokC) {
+        return oracleIface.encodeFunctionResult("subOracle", [subImpl, padAddr(feedProxyA)]);
+      }
+      if (t === tokB || t === tokD) {
+        const twapPayload = abi.encode(["address[]", "address[]", "uint32[]"], [[quoteToken], [twapPool], [1800]]);
+        return oracleIface.encodeFunctionResult("subOracle", [subImpl, twapPayload]);
+      }
+      if (t === quoteToken) {
+        return oracleIface.encodeFunctionResult("subOracle", [subImpl, padAddr(feedProxyQuote)]);
+      }
+    }
+    if (to === feedProxyA && sel === oracleIface.getFunction("aggregator")!.selector) return padAddr(aggregatorA);
+    if (to === feedProxyQuote && sel === oracleIface.getFunction("aggregator")!.selector) return padAddr(aggregatorQuote);
+    if (to === beefyV2 && sel === oracleIface.getFunction("swapInfo")!.selector) {
+      const [inTok, outTok] = oracleIface.decodeFunctionData("swapInfo", data) as unknown as [string, string];
+      if (inTok.toLowerCase() === tokA && outTok.toLowerCase() === tokB) {
+        return oracleIface.encodeFunctionResult("swapInfo", [swapRouter02, exactInputData]);
+      }
+      if (inTok.toLowerCase() === tokC && outTok.toLowerCase() === tokD) {
+        return oracleIface.encodeFunctionResult("swapInfo", [balancerVault, balSwapData]);
+      }
+    }
+    if (to === swapRouter02 && sel === oracleIface.getFunction("factory")!.selector) return padAddr(v3Factory);
+    if (to === v3Factory && sel === oracleIface.getFunction("getPool")!.selector) return padAddr(v3Pool);
+
+    if (to === beefyV1 && sel === oracleIface.getFunction("swapInfo")!.selector) {
+      const [inTok, outTok] = oracleIface.decodeFunctionData("swapInfo", data) as unknown as [string, string];
+      if (inTok.toLowerCase() === tokB && outTok.toLowerCase() === tokC) {
+        return oracleIface.encodeFunctionResult("swapInfo", [curveRouterNg, curveCalldata]);
+      }
+      if (inTok.toLowerCase() === tokC && outTok.toLowerCase() === tokD) {
+        return oracleIface.encodeFunctionResult("swapInfo", [beefyV2, delegateData]);
+      }
+    }
+
+    if (to === metronome && sel === oracleIface.getFunction("masterOracle")!.selector) return padAddr(masterOracle);
+    if (to === masterOracle && sel === oracleIface.getFunction("defaultOracle")!.selector) return padAddr(synthOracle);
+    if (to === synthOracle && sel === "0x2954018c") return padAddr(msEthSpotPool);
+
+    throw new Error("unmocked call");
+  };
+
+  const traceCall = async (toRaw: string, dataRaw: string) => {
+    if (toRaw.toLowerCase() === metronome && dataRaw.toLowerCase().startsWith(oracleIface.getFunction("quoteSwapIn")!.selector)) {
+      return {
+        type: "STATICCALL",
+        to: metronome,
+        input: dataRaw,
+        calls: [
+          { type: "STATICCALL", to: swapRouter02, input: "0x12345678" },
+          { type: "STATICCALL", to: tokD, input: "0x313ce567" },
+          { type: "STATICCALL", to: traceAggregator, input: "0xfeaf968c" },
+        ],
+      };
+    }
+    return null;
+  };
+
+  const resolved = await resolveSqlOracleTouchDependencies({
+    edges: [edgeV2V3, edgeV1Curve, edgeV1BalDelegate, edgeMetronome],
+    declarationsBySelector: decls,
+    call,
+    traceCall,
+  });
+
+  const addrsOf = (k: string) => new Set((resolved.get(k) ?? []).filter(x => !x.poolId).map(x => x.poolAddress));
+
+  const v2Set = addrsOf(edgeV2V3.candidateInstanceKey);
+  for (const expected of [beefyOracle, feedProxyA, aggregatorA, twapPool, feedProxyQuote, aggregatorQuote, v3Pool]) {
+    assert(v2Set.has(expected), `Beefy V2 missing ${expected}`);
+  }
+  assert(!v2Set.has(swapRouter02), "stateless SwapRouter02 must not be bound");
+
+  const v1CurveSet = addrsOf(edgeV1Curve.candidateInstanceKey);
+  assert.deepEqual(v1CurveSet, new Set([curvePool1, curvePool2]));
+  assert(!v1CurveSet.has(curveRouterNg), "stateless CurveRouterNG must not be bound");
+
+  const v1DelTouches = resolved.get(edgeV1BalDelegate.candidateInstanceKey) ?? [];
+  assert(
+    v1DelTouches.some(t => t.poolAddress === balancerVault && t.poolId === balPoolId),
+    "delegated Balancer route must bind (balancerVault, poolId)",
+  );
+  assert(!addrsOf(edgeV1BalDelegate.candidateInstanceKey).has(balancerVault), "BalancerVault must not be bound unscoped");
+  assert(!addrsOf(edgeV1BalDelegate.candidateInstanceKey).has(beefyV2), "delegated BeefyV2 router must stay scoped to edge");
+  assert(addrsOf(edgeV1BalDelegate.candidateInstanceKey).has(balPoolAddr));
+  assert(addrsOf(edgeV1BalDelegate.candidateInstanceKey).has(aggregatorA));
+
+  const metSet = addrsOf(edgeMetronome.candidateInstanceKey);
+  assert.deepEqual(metSet, new Set([masterOracle, synthOracle, msEthSpotPool, traceAggregator]));
+});
+
+test("live SQL producer + refresh plan + buildEffectiveMids isolate oracle/underlying touches per legId on shared 0xdf791e50 contract", async () => {
+  const selector = "0xdf791e50";
+  const def = sqlSelectorModules.get(selector)!.definition;
+  assert(def.domain === "protocol");
+  const programKey = selectExecutionPrograms(def)[0]!.programKey;
+  const funding = catalog.listAll().find(f => f.plugin.manifest.domain === "funding")!.plugin.manifest;
+
+  const weth = ADDR.WETH.toLowerCase();
+  const tokA = addr(0x401);
+  const tokB = addr(0x402);
+  const sharedSwapper = "0x8d6ce71ab8c98299c1956247ca9aaec080dd2df3";
+  const aggLeg1 = addr(0x501);
+  const curveLeg1 = addr(0x502);
+  const balVault = "0xba12222222228d8ba445958a75a0704d566bf2c8";
+  const balPoolIdLeg2 = ("0x" + addr(0x503).slice(2) + "000200000000000000000099").toLowerCase();
+  const balPoolIdOther = ("0x" + addr(0x504).slice(2) + "0002000000000000000000aa").toLowerCase();
+  const statelessRouter = "0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45";
+  const owner = addr(0x601);
+  const executor = addr(0x602);
+  const source100 = { number: 100, generation: 100, hash: b32(100) };
+
+  const mkRow = (ti: string, to: string) => {
+    const row = {
+      candidateInstanceKey: "",
+      chainId: 1 as const,
+      selector,
+      poolAddress: sharedSwapper,
+      poolId: null,
+      poolNamespace: null,
+      tokenIn: ti,
+      tokenOut: to,
+      tokenInId: null,
+      tokenOutId: null,
+    };
+    row.candidateInstanceKey = sqlDirectionId(row);
+    return row;
+  };
+  const edge1 = mkRow(weth, tokA);
+  const edge2 = mkRow(weth, tokB);
+  const edges = [edge1, edge2];
+
+  const synthIface = new Interface(["function doesSyntheticTokenExist(address) view returns (bool)"]);
+  const materialized = (
+    await Promise.all(
+      edges.map(async edge => {
+        const issued = await issueSelectorCurrentSourceRoutes({
+          catalog,
+          definition: def,
+          edge,
+          source: source100,
+          executor,
+          transactionOrigin: owner,
+          programKey,
+          readCode: async () => "0x6000",
+          read: async (_to, data) => {
+            const parsed = synthIface.parseTransaction({ data })!;
+            return synthIface.encodeFunctionResult(parsed.fragment, [true]);
+          },
+        });
+        assert.equal(issued.alternatives.length, 1, issued.issues.join("; "));
+        return issued.alternatives.map(a => ({ ...a, sqlEdgeKey: edge.candidateInstanceKey }));
+      }),
+    )
+  ).flat();
+
+  const sqlExtraPoolTouches = new Map([
+    [
+      edge1.candidateInstanceKey,
+      [{ poolAddress: aggLeg1 }, { poolAddress: curveLeg1 }],
+    ],
+    [
+      edge2.candidateInstanceKey,
+      [{ poolAddress: balVault, poolId: balPoolIdLeg2, activity: { on: ["pool-id-event"] as const, assets: [] } }],
+    ],
+  ]);
+
+  const producer = buildSqlEdgeLiveProducer({
+    source: source100,
+    currentHead: 100,
+    edges,
+    swapTableSha256: "a".repeat(64),
+    fundingAssets: [
+      {
+        familyId: funding.familyId,
+        asset: weth,
+        binding: { chainId: 1, provider: addr(0x701), asset: weth, selector: "0x01020304", signature: "synthetic()" },
+      },
+    ],
+    fundingTableSha256: "0".repeat(64),
+    unavailable: [],
+    materialized,
+    sqlExtraPoolTouches,
+  });
+
+  const root = producer.runtimeRoot;
+  const gEdge1 = producer.graph.find(e => e.canonicalEdgeId === edge1.candidateInstanceKey)!;
+  const gEdge2 = producer.graph.find(e => e.canonicalEdgeId === edge2.candidateInstanceKey)!;
+  assert(gEdge1 && gEdge2);
+  assert.equal(gEdge1.stateResourceKey, gEdge2.stateResourceKey);
+
+  const balEventIface = new Interface([
+    "event Swap(bytes32 indexed poolId, address indexed tokenIn, address indexed tokenOut, uint256 amountIn, uint256 amountOut)",
+  ]);
+  const answerUpdatedTopic = id("AnswerUpdated(int256,uint256,uint256)");
+
+  type LogEntry = { address: string; topics: readonly string[]; data: string };
+  const readTouched = async (blockNum: number, prevSource: { number: number; hash: string; generation: number }, logs: readonly LogEntry[]) => {
+    const blockHash = b32(blockNum);
+    const parentHash = b32(blockNum - 1);
+    const header = { hash: blockHash, parentHash, transactionHashes: [], passiveTouchedAddresses: [] as readonly string[] };
+    const provider = {
+      async getLogs(f: { blockHash: string } | { fromBlock: number; toBlock: number }) {
+        assert("blockHash" in f);
+        return f.blockHash === blockHash ? logs.map(l => ({ ...l, blockHash })) : [];
+      },
+      async send() {
+        throw new Error("offline test");
+      },
+    };
+    return readBlockTouchedStateKeys(
+      provider,
+      blockNum,
+      sharedSwapper,
+      header,
+      { previousSource: prevSource, readHeader: async n => ({ hash: b32(n), parentHash: b32(n - 1), transactionHashes: [], passiveTouchedAddresses: [] }) },
+      root.resolveBlockTouchedStateKeys,
+      { mode: "logs" },
+    );
+  };
+
+  const quotedEdges: string[] = [];
+  const neverRead = async (): Promise<never> => {
+    throw new Error("offline test");
+  };
+  const centralRuntime = createStrictCentralAdapterRuntime({
+    executor,
+    transactionOrigin: owner,
+    generationFence: { assertCurrent() {} },
+    provider: { call: neverRead, getCode: neverRead, getStorage: neverRead },
+  });
+  const sim = Object.assign(
+    async (q: StartupNodeInvocation) => {
+      const mult = BigInt(q.source.number);
+      const out = q.amount * mult;
+      return {
+        kind: "success" as const,
+        receipts: [
+          { hop: -1, amountIn: q.amount, amountSpent: q.amount, amountOut: q.amount },
+          { hop: 0, amountIn: q.amount, amountSpent: q.amount, amountOut: out },
+        ],
+        returnData: "0x",
+        gasUsed: 1n,
+        targetBlock: q.source.number + 1,
+        scriptHash: b32(999),
+        inputFundingMode: "native-prefix" as const,
+        simulationMs: 1,
+        nodeQueueMs: 0,
+      };
+    },
+    { stats: () => ({ requests: 1, retries: 0, simulations: 1, headers: 1, maxCuIn1000Ms: 1 }) },
+  ) as StartupNodeSimulation;
+  const preflight = createBlockScanStartupExecutionPreflight({
+    executor,
+    transactionOrigin: owner,
+    simRejects: new BlockScanSimRejectCache(),
+    concurrency: 1,
+    simulateStandalone: sim,
+  });
+
+  const pricingIndex = root.pricingIndex();
+  const runBlock = async (
+    blockNum: number,
+    prevSnap?: Awaited<ReturnType<typeof buildEffectiveMids>>,
+    touched?: ReadonlySet<string>,
+    plan?: ReturnType<typeof root.sqlPoolPriceRefreshPlan>,
+  ) => {
+    const src = { number: blockNum, hash: b32(blockNum), generation: blockNum };
+    const session = await root.createSession({
+      kind: "exact",
+      source: src,
+      runtime: centralRuntime,
+      fundingAssets: [],
+      requiredEdgeIds: new Set([edge1.candidateInstanceKey, edge2.candidateInstanceKey]),
+    });
+    const pricing: EffectivePricingInput = {
+      sourceBlock: blockNum,
+      sourceBlockHash: src.hash,
+      generation: blockNum,
+      graph: { edges: producer.graph },
+      mids: new Map(),
+      coverage: { resolvedEdgeKeys: [] },
+      pricingStateKeyByEdgeKey: pricingIndex.stateKeyByEdgeKey,
+    };
+    return buildEffectiveMids({
+      pricing,
+      previous: prevSnap,
+      touchedStateKeys: touched,
+      ...(plan ? { poolPriceRefreshPlan: plan } : {}),
+      weth,
+      fixedWethInput: 10n,
+      maxInputPathHops: 4,
+      gasCostWei: null,
+      enumerationSpreadBps: 0,
+      concurrency: 1,
+      control: {},
+      quote: async q => {
+        quotedEdges.push(String(q.edge.canonicalEdgeId));
+        return preflight.quoteEffective({
+          ...q,
+          edges: producer.graph,
+          prepareQuote: async () => {},
+          sessionFor: () => session,
+        });
+      },
+    });
+  };
+
+  // Block 100: cold startup quotes both edges
+  const snap100 = await runBlock(100);
+  assert.equal(quotedEdges.length, 2);
+  quotedEdges.length = 0;
+
+  // Block 101: stateless router log + unrelated Balancer pool Swap -> 0 refreshes!
+  const otherBalSwap = {
+    address: balVault,
+    ...balEventIface.encodeEventLog("Swap", [balPoolIdOther, weth, tokB, 10n, 10n]),
+  };
+  const routerLog = { address: statelessRouter, topics: [id("Routed(uint256)")], data: b32(1) };
+  const touched101 = await readTouched(101, source100, [otherBalSwap, routerLog]);
+  const plan101 = root.sqlPoolPriceRefreshPlan(touched101, source100, { number: 101, hash: b32(101) })!;
+  assert(plan101);
+  assert.equal(plan101.shouldRefresh(gEdge1), false);
+  assert.equal(plan101.shouldRefresh(gEdge2), false);
+  assert.equal(plan101.candidateRefreshEdgeIds!(producer.graph)?.size, 0);
+  const snap101 = await runBlock(101, snap100, touched101, plan101);
+  assert.deepEqual(quotedEdges, []);
+
+  // Block 102: Chainlink AnswerUpdated on aggLeg1 -> refreshes ONLY edge1, NOT edge2!
+  const src101 = { number: 101, hash: b32(101), generation: 101 };
+  const oracleLog = { address: aggLeg1, topics: [answerUpdatedTopic, b32(2000), b32(55)], data: b32(102) };
+  assert.deepEqual(root.sqlPoolTouches({ kind: "log", ...oracleLog }).touchedPoolKeys, [touchedPoolKey(aggLeg1)]);
+  const touched102 = await readTouched(102, src101, [oracleLog]);
+  const plan102 = root.sqlPoolPriceRefreshPlan(touched102, src101, { number: 102, hash: b32(102) })!;
+  assert.equal(plan102.reasonFor(gEdge1), "pool");
+  assert.equal(plan102.shouldRefresh(gEdge1), true);
+  assert.equal(plan102.shouldRefresh(gEdge2), false);
+  assert.deepEqual([...(plan102.candidateRefreshEdgeIds!(producer.graph) ?? [])], [edge1.candidateInstanceKey]);
+  const snap102 = await runBlock(102, snap101, touched102, plan102);
+  assert.deepEqual(quotedEdges, [edge1.candidateInstanceKey]);
+  assert(effectiveRowExecutionVerified(snap102, snap102.rows.get(edge1.candidateInstanceKey)!, gEdge1));
+  assert.equal(snap102.rows.get(edge1.candidateInstanceKey)!.amountOut, 1020n);
+  quotedEdges.length = 0;
+
+  // Block 103: Balancer Swap on balPoolIdLeg2 -> refreshes ONLY edge2, NOT edge1!
+  const src102 = { number: 102, hash: b32(102), generation: 102 };
+  const balSwapLeg2 = {
+    address: balVault,
+    ...balEventIface.encodeEventLog("Swap", [balPoolIdLeg2, weth, tokB, 10n, 10n]),
+  };
+  assert.deepEqual(root.sqlPoolTouches({ kind: "log", ...balSwapLeg2 }).touchedPoolKeys, [
+    touchedPoolKey(balVault, balPoolIdLeg2),
+  ]);
+  const touched103 = await readTouched(103, src102, [balSwapLeg2]);
+  const plan103 = root.sqlPoolPriceRefreshPlan(touched103, src102, { number: 103, hash: b32(103) })!;
+  assert.equal(plan103.reasonFor(gEdge2), "pool");
+  assert.equal(plan103.shouldRefresh(gEdge2), true);
+  assert.equal(plan103.shouldRefresh(gEdge1), false);
+  assert.deepEqual([...(plan103.candidateRefreshEdgeIds!(producer.graph) ?? [])], [edge2.candidateInstanceKey]);
+  const snap103 = await runBlock(103, snap102, touched103, plan103);
+  assert.deepEqual(quotedEdges, [edge2.candidateInstanceKey]);
+  assert(effectiveRowExecutionVerified(snap103, snap103.rows.get(edge2.candidateInstanceKey)!, gEdge2));
+  assert.equal(snap103.rows.get(edge2.candidateInstanceKey)!.amountOut, 1030n);
+});

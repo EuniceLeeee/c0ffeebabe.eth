@@ -1,0 +1,695 @@
+{
+  "format": "selector-family/v2",
+  "selector": "0x3edd1128",
+  "signature": "function deposit(address, uint256, bool) returns (uint256, uint256)",
+  "domain": "protocol",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_3EDD1128_ENABLED"
+  },
+  "directState": {
+    "pool": "edge.poolAddress",
+    "assets": [
+      "edge.tokenIn",
+      "edge.tokenOut"
+    ],
+    "watch": "pool-touch",
+    "on": [
+      "call-target",
+      "log-emitter",
+      "asset-transfer-endpoint"
+    ],
+    "unclassifiedWatch": "each-block",
+    "discoveryRuleHash": "995f80c9f08cec86f3482d67a006ba4e5cd1da90cbd5f296e8f04e8b6b0db582"
+  },
+  "programs": [
+    {
+      "type": "independentIdentity",
+      "values": {
+        "abi": {
+          "endpointRead0": [
+            "function assetStorage(address) view returns (address, address, address, uint256, uint256, uint256)"
+          ]
+        }
+      },
+      "binding": {
+        "flow": {
+          "version": 1,
+          "steps": [
+            {
+              "id": "identity",
+              "requirements": {
+                "transports": [
+                  "eth-call"
+                ]
+              },
+              "requests": [
+                {
+                  "id": "identity:ep0",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "endpointRead0",
+                      "assetStorage(address)",
+                      [
+                        "$scope.tokenIn"
+                      ]
+                    ]
+                  },
+                  "completion": "return-data"
+                }
+              ],
+              "decode": [
+                {
+                  "let": "r",
+                  "value": {
+                    "ep0": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            {
+                              "op": "decodeCanonical",
+                              "args": [
+                                "endpointRead0",
+                                "assetStorage(address)",
+                                {
+                                  "op": "get",
+                                  "args": [
+                                    {
+                                      "op": "returned",
+                                      "args": [
+                                        "identity:ep0"
+                                      ]
+                                    },
+                                    "data"
+                                  ]
+                                },
+                                0
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "return": {
+                    "direction": "silo-v1-deposit-collateral",
+                    "tokenIn": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            "$scope.tokenIn"
+                          ]
+                        }
+                      ]
+                    },
+                    "tokenOut": "$r.ep0"
+                  }
+                }
+              ]
+            }
+          ],
+          "result": "$steps.identity"
+        },
+        "descriptor": {
+          "direction": "silo-v1-deposit-collateral",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$binding.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$binding.tokenOut"
+            ]
+          }
+        }
+      },
+      "checks": [
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenIn",
+              "$scope.tokenIn"
+            ]
+          },
+          "error": "identity input differs from edge"
+        },
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenOut",
+              "$scope.tokenOut"
+            ]
+          },
+          "error": "identity output differs from edge"
+        }
+      ]
+    },
+    {
+      "type": "independentIdentity",
+      "values": {
+        "abi": {
+          "endpointRead0": [
+            "function assetStorage(address) view returns (address, address, address, uint256, uint256, uint256)"
+          ]
+        }
+      },
+      "binding": {
+        "flow": {
+          "version": 1,
+          "steps": [
+            {
+              "id": "identity",
+              "requirements": {
+                "transports": [
+                  "eth-call"
+                ]
+              },
+              "requests": [
+                {
+                  "id": "identity:ep0",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "endpointRead0",
+                      "assetStorage(address)",
+                      [
+                        "$scope.tokenIn"
+                      ]
+                    ]
+                  },
+                  "completion": "return-data"
+                }
+              ],
+              "decode": [
+                {
+                  "let": "r",
+                  "value": {
+                    "ep0": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            {
+                              "op": "decodeCanonical",
+                              "args": [
+                                "endpointRead0",
+                                "assetStorage(address)",
+                                {
+                                  "op": "get",
+                                  "args": [
+                                    {
+                                      "op": "returned",
+                                      "args": [
+                                        "identity:ep0"
+                                      ]
+                                    },
+                                    "data"
+                                  ]
+                                },
+                                1
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "return": {
+                    "direction": "silo-v1-deposit-collateral-only",
+                    "tokenIn": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            "$scope.tokenIn"
+                          ]
+                        }
+                      ]
+                    },
+                    "tokenOut": "$r.ep0"
+                  }
+                }
+              ]
+            }
+          ],
+          "result": "$steps.identity"
+        },
+        "descriptor": {
+          "direction": "silo-v1-deposit-collateral-only",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$binding.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$binding.tokenOut"
+            ]
+          }
+        }
+      },
+      "checks": [
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenIn",
+              "$scope.tokenIn"
+            ]
+          },
+          "error": "identity input differs from edge"
+        },
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenOut",
+              "$scope.tokenOut"
+            ]
+          },
+          "error": "identity output differs from edge"
+        }
+      ]
+    },
+    {
+      "type": "execution",
+      "resourceValues": {
+        "inputs": [
+          "sqlEdge"
+        ]
+      },
+      "routes": {
+        "directions": [
+          {
+            "id": "silo-v1-deposit-collateral-only",
+            "enabled": true,
+            "tokenIn": "$descriptor.tokenIn",
+            "tokenOut": "$descriptor.tokenOut",
+            "taxonomy": {
+              "slotKind": "protocol",
+              "protocolAction": "wrap"
+            }
+          }
+        ],
+        "resource": {
+          "target": "$descriptor.target"
+        }
+      },
+      "execution": {
+        "version": 2,
+        "requireCanonicalSource": true,
+        "settlement": {
+          "directOutput": false
+        },
+        "protectedAddresses": [
+          "$target",
+          "$route.tokenIn",
+          "$route.tokenOut"
+        ],
+        "contextChecks": [
+          {
+            "condition": {
+              "op": "not",
+              "args": [
+                "$externalRecipient"
+              ]
+            },
+            "error": "silo v1 deposit mints shares to executor only"
+          }
+        ],
+        "steps": [
+          {
+            "id": "assetInfo",
+            "static": true,
+            "call": {
+              "target": "$target",
+              "signature": "function assetStorage(address) view returns (address, address, address, uint256, uint256, uint256)",
+              "args": [
+                "$route.tokenIn"
+              ],
+              "save": {
+                "shareAddr": 1
+              }
+            }
+          },
+          {
+            "id": "verifyShare",
+            "math": {
+              "model": "verifySiloShare",
+              "inputs": {
+                "shareAddr": {
+                  "runtime": "shareAddr"
+                },
+                "expectedShare": {
+                  "op": "uint",
+                  "args": [
+                    "$route.tokenOut"
+                  ]
+                }
+              },
+              "outputs": {
+                "okS": "okS"
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "okS"
+                  },
+                  "operator": "eq",
+                  "right": 1
+                }
+              ]
+            }
+          },
+          {
+            "id": "deposit",
+            "approval": {
+              "token": "$route.tokenIn",
+              "spender": "$target",
+              "mode": "exact-clear",
+              "verifyAllowance": true
+            },
+            "call": {
+              "target": "$target",
+              "signature": "function deposit(address, uint256, bool) returns (uint256, uint256)",
+              "args": [
+                "$route.tokenIn",
+                {
+                  "runtime": "amountIn"
+                },
+                true
+              ],
+              "save": {
+                "sharesOut": 1
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "sharesOut"
+                  },
+                  "operator": "gte",
+                  "right": 1
+                }
+              ]
+            }
+          }
+        ],
+        "effects": [
+          {
+            "kind": "debit",
+            "token": "$route.tokenIn",
+            "account": "$executor",
+            "equals": {
+              "runtime": "amountIn"
+            }
+          },
+          {
+            "kind": "credit",
+            "token": "$route.tokenOut",
+            "account": "$recipient",
+            "equals": {
+              "runtime": "sharesOut"
+            },
+            "minimum": "$minAmountOut"
+          },
+          {
+            "kind": "unchanged-native"
+          }
+        ]
+      },
+      "runtimeMath": {
+        "version": 1,
+        "entries": {
+          "verifySiloShare": {
+            "model": "silo:verify-share",
+            "version": 1
+          }
+        },
+        "models": [
+          {
+            "id": "silo:verify-share",
+            "version": 1,
+            "inputs": [
+              "shareAddr",
+              "expectedShare"
+            ],
+            "outputs": [
+              "okS"
+            ],
+            "operations": [
+              {
+                "name": "okS",
+                "op": "eq",
+                "left": {
+                  "input": "shareAddr"
+                },
+                "right": {
+                  "input": "expectedShare"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "refreshPolicy": "on-touch",
+      "sourceRefreshPolicy": "on-touch",
+      "projection": {
+        "descriptor": {
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenOut"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "type": "execution",
+      "resourceValues": {
+        "inputs": [
+          "sqlEdge"
+        ]
+      },
+      "routes": {
+        "directions": [
+          {
+            "id": "silo-v1-deposit-collateral",
+            "enabled": true,
+            "tokenIn": "$descriptor.tokenIn",
+            "tokenOut": "$descriptor.tokenOut",
+            "taxonomy": {
+              "slotKind": "protocol",
+              "protocolAction": "wrap"
+            }
+          }
+        ],
+        "resource": {
+          "target": "$descriptor.target"
+        }
+      },
+      "execution": {
+        "version": 2,
+        "requireCanonicalSource": true,
+        "settlement": {
+          "directOutput": false
+        },
+        "protectedAddresses": [
+          "$target",
+          "$route.tokenIn",
+          "$route.tokenOut"
+        ],
+        "contextChecks": [
+          {
+            "condition": {
+              "op": "not",
+              "args": [
+                "$externalRecipient"
+              ]
+            },
+            "error": "silo v1 deposit mints shares to executor only"
+          }
+        ],
+        "steps": [
+          {
+            "id": "assetInfo",
+            "static": true,
+            "call": {
+              "target": "$target",
+              "signature": "function assetStorage(address) view returns (address, address, address, uint256, uint256, uint256)",
+              "args": [
+                "$route.tokenIn"
+              ],
+              "save": {
+                "shareAddr": 0
+              }
+            }
+          },
+          {
+            "id": "verifyShare",
+            "math": {
+              "model": "verifySiloShare",
+              "inputs": {
+                "shareAddr": {
+                  "runtime": "shareAddr"
+                },
+                "expectedShare": {
+                  "op": "uint",
+                  "args": [
+                    "$route.tokenOut"
+                  ]
+                }
+              },
+              "outputs": {
+                "okS": "okS"
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "okS"
+                  },
+                  "operator": "eq",
+                  "right": 1
+                }
+              ]
+            }
+          },
+          {
+            "id": "deposit",
+            "approval": {
+              "token": "$route.tokenIn",
+              "spender": "$target",
+              "mode": "exact-clear",
+              "verifyAllowance": true
+            },
+            "call": {
+              "target": "$target",
+              "signature": "function deposit(address, uint256, bool) returns (uint256, uint256)",
+              "args": [
+                "$route.tokenIn",
+                {
+                  "runtime": "amountIn"
+                },
+                false
+              ],
+              "save": {
+                "sharesOut": 1
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "sharesOut"
+                  },
+                  "operator": "gte",
+                  "right": 1
+                }
+              ]
+            }
+          }
+        ],
+        "effects": [
+          {
+            "kind": "debit",
+            "token": "$route.tokenIn",
+            "account": "$executor",
+            "equals": {
+              "runtime": "amountIn"
+            }
+          },
+          {
+            "kind": "credit",
+            "token": "$route.tokenOut",
+            "account": "$recipient",
+            "equals": {
+              "runtime": "sharesOut"
+            },
+            "minimum": "$minAmountOut"
+          },
+          {
+            "kind": "unchanged-native"
+          }
+        ]
+      },
+      "runtimeMath": {
+        "version": 1,
+        "entries": {
+          "verifySiloShare": {
+            "model": "silo:verify-share",
+            "version": 1
+          }
+        },
+        "models": [
+          {
+            "id": "silo:verify-share",
+            "version": 1,
+            "inputs": [
+              "shareAddr",
+              "expectedShare"
+            ],
+            "outputs": [
+              "okS"
+            ],
+            "operations": [
+              {
+                "name": "okS",
+                "op": "eq",
+                "left": {
+                  "input": "shareAddr"
+                },
+                "right": {
+                  "input": "expectedShare"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "refreshPolicy": "on-touch",
+      "sourceRefreshPolicy": "on-touch",
+      "projection": {
+        "descriptor": {
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenOut"
+            ]
+          }
+        }
+      }
+    }
+  ]
+}

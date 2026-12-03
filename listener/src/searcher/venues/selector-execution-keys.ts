@@ -70,18 +70,61 @@ function integer(value: unknown, type: string): string {
   return n.toString();
 }
 
+const MAX_ABI_CACHE = 4096;
+const fragmentCache = new Map<string, FunctionFragment>();
+const interfaceCache = new Map<string, { readonly fn: FunctionFragment; readonly abi: Interface }>();
+const paramTypeCache = new Map<string, ParamType>();
+const familyIdentityCache = new Map<string, SelectorFamilyIdentity>();
+
+function cachedFragment(signature: string): FunctionFragment {
+  let fn = fragmentCache.get(signature);
+  if (!fn) {
+    fn = FunctionFragment.from(signature);
+    if (fragmentCache.size >= MAX_ABI_CACHE) fragmentCache.clear();
+    fragmentCache.set(signature, fn);
+  }
+  return fn;
+}
+
+function cachedInterface(signature: string): { readonly fn: FunctionFragment; readonly abi: Interface } {
+  let entry = interfaceCache.get(signature);
+  if (!entry) {
+    const fn = cachedFragment(signature);
+    entry = { fn, abi: new Interface([fn]) };
+    if (interfaceCache.size >= MAX_ABI_CACHE) interfaceCache.clear();
+    interfaceCache.set(signature, entry);
+  }
+  return entry;
+}
+
+function cachedParamType(type: string): ParamType {
+  let pt = paramTypeCache.get(type);
+  if (!pt) {
+    pt = ParamType.from(type);
+    if (paramTypeCache.size >= MAX_ABI_CACHE) paramTypeCache.clear();
+    paramTypeCache.set(type, pt);
+  }
+  return pt;
+}
+
 export function selectorFamilyIdentity(signature: string, selector?: string): SelectorFamilyIdentity {
-  const fn = FunctionFragment.from(signature);
-  const canonical = fn.format("sighash"), expected = fn.selector.toLowerCase();
-  if (selector !== undefined && (typeof selector !== "string" || !/^0x[0-9a-f]{8}$/i.test(selector) || selector.toLowerCase() !== expected))
+  let identity = familyIdentityCache.get(signature);
+  if (!identity) {
+    const fn = cachedFragment(signature);
+    const canonical = fn.format("sighash"), expected = fn.selector.toLowerCase();
+    const abiFingerprint = hashCanonical(canonical);
+    identity = freeze({ familyId: familyId(`execution:${expected}:abi-${abiFingerprint}`),
+      selector: expected, signature: canonical, abiFingerprint });
+    if (familyIdentityCache.size >= MAX_ABI_CACHE) familyIdentityCache.clear();
+    familyIdentityCache.set(signature, identity);
+  }
+  if (selector !== undefined && (typeof selector !== "string" || !/^0x[0-9a-f]{8}$/i.test(selector) || selector.toLowerCase() !== identity.selector))
     fail("selector differs from ABI");
-  const abiFingerprint = hashCanonical(canonical);
-  return freeze({ familyId: familyId(`execution:${expected}:abi-${abiFingerprint}`),
-    selector: expected, signature: canonical, abiFingerprint });
+  return identity;
 }
 
 export function normalizeSelectorAbiParameter(type: string | ParamType, value: unknown): SelectorAbiValue {
-  const parameter = typeof type === "string" ? ParamType.from(type) : type;
+  const parameter = typeof type === "string" ? cachedParamType(type) : type;
   if (parameter.baseType === "array" || parameter.baseType === "tuple") {
     if (!Array.isArray(value)) fail(`${parameter.type} requires an array`);
     for (let i = 0; i < value.length; i++) if (!Object.hasOwn(value, i)) fail("sparse ABI array");
@@ -112,7 +155,7 @@ export function normalizeSelectorAbiParameter(type: string | ParamType, value: u
 }
 
 export function normalizeSelectorAbiArguments(signature: string, arguments_: readonly unknown[]): readonly SelectorAbiValue[] {
-  const fn = FunctionFragment.from(signature);
+  const fn = cachedFragment(signature);
   if (!Array.isArray(arguments_) || arguments_.length !== fn.inputs.length) fail("ABI argument count differs");
   for (let i = 0; i < arguments_.length; i++) if (!Object.hasOwn(arguments_, i)) fail("sparse ABI arguments");
   return Object.freeze(fn.inputs.map((parameter, index) => normalizeSelectorAbiParameter(parameter, arguments_[index])));
@@ -120,7 +163,7 @@ export function normalizeSelectorAbiArguments(signature: string, arguments_: rea
 
 /** Canonical round-trip rejects truncated, aliased and trailing calldata. */
 export function decodeSelectorAbiArguments(signature: string, calldata: string): readonly SelectorAbiValue[] {
-  const identity = selectorFamilyIdentity(signature), fn = FunctionFragment.from(signature), abi = new Interface([fn]);
+  const identity = selectorFamilyIdentity(signature), { fn, abi } = cachedInterface(signature);
   if (typeof calldata !== "string" || !/^0x(?:[0-9a-f]{2}){4,}$/i.test(calldata) ||
       calldata.slice(0, 10).toLowerCase() !== identity.selector) fail("calldata selector differs");
   const decoded = abi.decodeFunctionData(fn, calldata);
@@ -130,7 +173,7 @@ export function decodeSelectorAbiArguments(signature: string, calldata: string):
 
 export function selectorAbiParameterAt(signature: string, arguments_: readonly unknown[], parameterPath: readonly number[]):
   Readonly<{ type: string; value: SelectorAbiValue }> {
-  const indices = path(parameterPath), fn = FunctionFragment.from(signature), args = normalizeSelectorAbiArguments(signature, arguments_);
+  const indices = path(parameterPath), fn = cachedFragment(signature), args = normalizeSelectorAbiArguments(signature, arguments_);
   let parameter: ParamType | undefined = fn.inputs[indices[0]!], value: SelectorAbiValue | undefined = args[indices[0]!];
   if (!parameter || value === undefined) fail("ABI resource path unavailable");
   for (const index of indices.slice(1)) {
@@ -176,7 +219,7 @@ export function selectorExecutionInstanceKey(scope: SelectorExecutionInstanceSco
   if (typeof scope.familyId !== "string" || !/^execution:0x[0-9a-f]{8}:abi-[0-9a-f]{64}$/.test(scope.familyId))
     fail("instance requires a selector ABI family");
   const parameters = (scope.immutableParameters ?? []).map(item => ({ path: path(item.path),
-    type: ParamType.from(item.type).format("sighash"), value: normalizeSelectorAbiParameter(item.type, item.value) })).sort((a,b) => comparePaths(a.path,b.path));
+    type: cachedParamType(item.type).format("sighash"), value: normalizeSelectorAbiParameter(item.type, item.value) })).sort((a,b) => comparePaths(a.path,b.path));
   if (new Set(parameters.map(item => JSON.stringify(item.path))).size !== parameters.length) fail("duplicate immutable ABI path");
   return instanceKey(`execution-instance:${hashCanonical({ family: scope.familyId, resource: resource as unknown as CanonicalValue,
     parameters: parameters as unknown as CanonicalValue })}`);

@@ -1,8 +1,12 @@
-import { findExecutionProgram, selectorExecutionPrograms, selectExecutionPrograms } from "./venues/selector-program-role.js";
+import { findExecutionProgram, selectorExecutionPrograms, selectExecutionPrograms, selectorProgramProjection } from "./venues/selector-program-role.js";
+import { getAddress } from "ethers";
+import { prepareCreditFamilyRoutes, projectCreditRouteGraph } from "./adapter-credit-runtime.js";
+import { sqlExecutionDefinitionForModule } from "./venues/selector-native-credit-definition.js";
+import { selectorNativeStateCandidate } from "./venues/selector-native-discovery.js";
 import { defaultProgramBindingStore } from "./venues/selector-program-bindings.js";
 import assert from "node:assert/strict";
 import { setImmediate as yieldToLive } from "node:timers/promises";
-import { isEnabledSqlExecutionLeg } from "./sql-execution-selectors.js";
+import { isCapableSqlExecutionLeg, isEnabledSqlExecutionLeg } from "./sql-execution-selectors.js";
 import { sqlSelectorModules, type SqlTrialGraphMetadata, type SqlTrialMarket, type SqlLiveMaterializedRoute } from "./sql-edge-live-producer.js";
 import type { SqlStartupPriceTrials } from "./sql-startup-price-sessions.js";
 import type { SqlPriceEdge } from "./sql-edge-price-index.js";
@@ -34,8 +38,10 @@ export async function prepareSqlSourceStartupInputs(input: {
   readCode?: (address: string) => Promise<string>;
   readStorage?: (address: string, slot: string) => Promise<string>;
   concurrency: number;
+  admitCandidateSelectors?: boolean;
   report?: (counts: { processed: number; locallyEncodable: number; unavailable: number }) => void;
 }) {
+  const isAdmittedLeg = input.admitCandidateSelectors ? isCapableSqlExecutionLeg : isEnabledSqlExecutionLeg;
   const materialized: SqlLiveMaterializedRoute[] = [], unavailable: { sqlEdgeKey: string; reason: string }[] = [], markets = new Map<string, SqlTrialMarket>();
   if (!input.read || !input.readCode) {
     const edgeById = new Map<string, SqlPriceEdge>();
@@ -46,8 +52,60 @@ export async function prepareSqlSourceStartupInputs(input: {
       input.signal?.throwIfAborted();
       const id = edge.candidateInstanceKey, m = sqlSelectorModules.get(edge.selector);
       edgeById.set(id, edge);
-      if (!m || !isEnabledSqlExecutionLeg(m)) {
+      if (!m || !isAdmittedLeg(m)) {
         unavailable.push({ sqlEdgeKey: id, reason: "selector is disabled or has no execution capability" });
+      } else if (m.definition.domain === "credit") {
+        const def = sqlExecutionDefinitionForModule(m.definition);
+        const execEntries = selectExecutionPrograms(def);
+        let entries = templateEntries.get(def);
+        if (!entries) {
+          entries = execEntries.map(e => ({
+            programKey: e.programKey,
+            variant: sqlSourceTemplateVariantId(e.programKey),
+            policy: "each-block" as const,
+          }));
+          templateEntries.set(def, entries);
+        }
+        const boundKey = entries.length > 1 ? defaultProgramBindingStore.getValidProgramKey(def, id) : entries[0]!.programKey;
+        const active = boundKey !== undefined ? entries.filter(e => e.programKey === boundKey) : entries;
+        if (edge.tokenInId != null || edge.tokenOutId != null) {
+          unavailable.push({ sqlEdgeKey: id, reason: "credit SQL nomination does not support token-id settlement" });
+        } else {
+          const validEntries = active.filter(e => {
+            const prog = findExecutionProgram(def, e.programKey)?.program;
+            return !!prog && selectorNativeStateCandidate(def, {
+              chainId: edge.chainId,
+              target: edge.poolAddress,
+              poolId: edge.poolId,
+              poolNamespace: edge.poolNamespace,
+              tokenIn: edge.tokenIn,
+              tokenOut: edge.tokenOut,
+            }, e.programKey) !== null;
+          });
+          if (validEntries.length === 0) {
+            unavailable.push({ sqlEdgeKey: id, reason: "credit SQL nomination failed physical scope checks" });
+          } else {
+            const firstProg = findExecutionProgram(def, validEntries[0]!.programKey)!.program;
+            const poolNamespace = selectorProgramProjection(firstProg)?.stateBinding?.poolNamespace;
+            try {
+              const tokenIn = getAddress(edge.tokenIn).toLowerCase();
+              const tokenOut = getAddress(edge.tokenOut).toLowerCase();
+              const graph: SqlTrialGraphMetadata = {
+                tokenIn,
+                tokenOut,
+                slotKind: "lend",
+                stateResourceKey: selectorExecutionResourceKey({
+                  chainId: edge.chainId,
+                  target: edge.poolAddress,
+                  ...(poolNamespace !== undefined ? { poolId: edge.poolId!, poolNamespace } : {}),
+                }),
+              };
+              markets.set(id, { graph, variants: new Map(validEntries.map(e => [e.variant, e.policy])) });
+            } catch (error) {
+              unavailable.push({ sqlEdgeKey: id, reason: "credit graph nomination unavailable: " + String(error) });
+            }
+          }
+        }
       } else {
         const execEntries = selectExecutionPrograms(m.definition);
         assert(m.definition.directState && execEntries.every(e => e.program.type === "execution"),
@@ -89,7 +147,7 @@ export async function prepareSqlSourceStartupInputs(input: {
     const sourcePinKey = (s: CanonicalSource) => `${s.number}:${s.hash.toLowerCase()}:${s.generation}`;
     const compileDirectSourceTemplate = (edge: SqlPriceEdge, currentSource: CanonicalSource) => {
       const m = sqlSelectorModules.get(edge.selector);
-      if (!m || !isEnabledSqlExecutionLeg(m)) return null;
+      if (!m || !isAdmittedLeg(m) || m.definition.domain === "credit") return null;
       const d = m.definition;
       const execEntries = selectExecutionPrograms(d);
       const boundKey = execEntries.length > 1
@@ -204,13 +262,17 @@ export async function prepareSqlSourceStartupInputs(input: {
       for (;;) {
         signal.throwIfAborted(); const edge = input.edges[cursor++]; if (!edge) return;
         const id = edge.candidateInstanceKey, m = sqlSelectorModules.get(edge.selector);
-        if (!m || !isEnabledSqlExecutionLeg(m)) { unavailable.push({ sqlEdgeKey: id, reason: "selector is disabled or has no execution capability" }); processed++; continue; }
-        const execEntries = selectExecutionPrograms(m.definition);
-        assert(m.definition.directState && execEntries.every(e => e.program.type === "execution"),
-          "active SQL selector requires authored execution templates");
-        const boundKey = execEntries.length > 1 ? defaultProgramBindingStore.getValidProgramKey(m.definition, id) : execEntries[0]!.programKey;
+        if (!m || !isAdmittedLeg(m)) { unavailable.push({ sqlEdgeKey: id, reason: "selector is disabled or has no execution capability" }); processed++; continue; }
+        const isCredit = m.definition.domain === "credit";
+        const execDef = sqlExecutionDefinitionForModule(m.definition);
+        const execEntries = selectExecutionPrograms(execDef);
+        if (!isCredit) {
+          assert(m.definition.directState && execEntries.every(e => e.program.type === "execution"),
+            "active SQL selector requires authored execution templates");
+        }
+        const boundKey = execEntries.length > 1 ? defaultProgramBindingStore.getValidProgramKey(execDef, id) : execEntries[0]!.programKey;
         const result = await issueSelectorCurrentSourceRoutes({
-          catalog, definition: m.definition, edge, source: input.source, executor: input.executor, transactionOrigin: input.transactionOrigin,
+          catalog, definition: execDef, edge, source: input.source, executor: input.executor, transactionOrigin: input.transactionOrigin,
           signal, read: rawRead, readCode, readIdentityRequests,
           ...(boundKey === undefined ? {} : { programKey: boundKey }),
         });
@@ -220,14 +282,25 @@ export async function prepareSqlSourceStartupInputs(input: {
           const variants = new Map<string, "on-touch" | "each-block">();
           let commonGraph: ReturnType<typeof buildFamilyRouteGraphView>["edges"][number] | undefined;
           for (const route of result.alternatives) {
-            const matchedExec = findExecutionProgram(m.definition, route.programKey);
+            const matchedExec = findExecutionProgram(execDef, route.programKey);
             assert(matchedExec, "issued route differs from selector declared execution templates");
-            const projected = buildFamilyRouteGraphView({ routes: route.instance.routes.map((r, i) => ({
-              family: catalog.forFamily(route.instance.familyId), descriptor: route.instance.descriptor, route: r, handle: route.instance.routeHandles[i]!,
-            })) }).edges;
+            const strictFamily = catalog.forStrictFamily(route.instance.familyId);
+            const projected = strictFamily.plugin.manifest.domain === "credit"
+              ? buildFamilyRouteGraphView({
+                  routes: [],
+                  creditRoutes: prepareCreditFamilyRoutes({
+                    family: strictFamily,
+                    instance: route.instance,
+                    source: input.source,
+                    generation: input.source.generation,
+                  }).routes.map(r => projectCreditRouteGraph({ family: strictFamily, route: r })),
+                }).edges
+              : buildFamilyRouteGraphView({ routes: route.instance.routes.map((r, i) => ({
+                  family: catalog.forFamily(route.instance.familyId), descriptor: route.instance.descriptor, route: r, handle: route.instance.routeHandles[i]!,
+                })) }).edges;
             assert.equal(projected.length, 1, "expected single projected direction edge");
             commonGraph ??= projected[0]!;
-            const policy = matchedExec.program.sourceRefreshPolicy ?? matchedExec.program.refreshPolicy ?? "each-block";
+            const policy = isCredit ? "each-block" : (matchedExec.program.sourceRefreshPolicy ?? matchedExec.program.refreshPolicy ?? "each-block");
             variants.set(projected[0]!.canonicalEdgeId!, policy);
             materialized.push({ sqlEdgeKey: id, ...route });
           }
@@ -258,6 +331,16 @@ export async function prepareSqlStartupPriceInputs(input: {
   const policies = new Map<SelectorNativeExecutionDefinition, Map<string, "on-touch" | "each-block">>();
   function compile(edge: SqlPriceEdge, source: CanonicalSource) {
     const m = sqlSelectorModules.get(edge.selector); assert(m && isEnabledSqlExecutionLeg(m), "inactive SQL price selector");
+    if (m.definition.domain === "credit") {
+      return {
+        legs: [],
+        issues: ["credit price inputs require current source session"],
+        complete: false,
+        graph: undefined,
+        variants: new Map<string, "on-touch" | "each-block">(),
+        programs: new Map<string, never>(),
+      };
+    }
     const d = m.definition;
     const result = compileSqlTrialLegs({ definition: d, edge, source, executor: input.executor, transactionOrigin: input.transactionOrigin });
     let graph: SqlTrialGraphMetadata | undefined, p = policies.get(d);

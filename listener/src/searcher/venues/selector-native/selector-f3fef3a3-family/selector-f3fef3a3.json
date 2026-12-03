@@ -1,0 +1,2461 @@
+{
+  "format": "selector-family/v2",
+  "selector": "0xf3fef3a3",
+  "signature": "function withdraw(address,uint256)",
+  "domain": "credit",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_COMET_CREDIT_ENABLED"
+  },
+  "meta": {
+    "label": "Compound V3 Comet same-tx supply(col)+withdraw(base)"
+  },
+  "values": {
+    "abi": {
+      "comet": [
+        "function baseToken() view returns(address)",
+        "function baseTokenPriceFeed() view returns(address)",
+        "function baseScale() view returns(uint256)",
+        "function baseBorrowMin() view returns(uint256)",
+        "function getAssetInfoByAddress(address) view returns((uint8,address,address,uint64,uint64,uint64,uint64,uint128))",
+        "function getPrice(address) view returns(uint256)",
+        "function totalsCollateral(address) view returns(uint128 totalSupplyAsset,uint128 _reserved)",
+        "function supply(address,uint256)",
+        "function withdraw(address,uint256)"
+      ],
+      "erc20": [
+        "function approve(address,uint256) returns(bool)",
+        "function balanceOf(address) view returns(uint256)"
+      ]
+    },
+    "constants": {
+      "zero": "0x0000000000000000000000000000000000000000",
+      "ten": "10",
+      "bps": "10000"
+    },
+    "inputs": [
+      "transactionOrigin",
+      "prefix"
+    ]
+  },
+  "math": {
+    "version": 1,
+    "entries": {
+      "cometMaxBorrow": {
+        "model": "comet:max-borrow",
+        "version": 1
+      },
+      "cometTestCol": {
+        "model": "comet:test-col",
+        "version": 1
+      }
+    },
+    "models": [
+      {
+        "id": "comet:max-borrow",
+        "version": 1,
+        "program": [
+          {
+            "assert": {
+              "op": "eq",
+              "args": [
+                {
+                  "op": "length",
+                  "args": [
+                    "$input"
+                  ]
+                },
+                11
+              ]
+            },
+            "error": "comet maxBorrow arity"
+          },
+          {
+            "let": "colAmt",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                0
+              ]
+            }
+          },
+          {
+            "let": "colPrice",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                1
+              ]
+            }
+          },
+          {
+            "let": "basePrice",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                2
+              ]
+            }
+          },
+          {
+            "let": "colScale",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                3
+              ]
+            }
+          },
+          {
+            "let": "baseScale",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                4
+              ]
+            }
+          },
+          {
+            "let": "cf",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                5
+              ]
+            }
+          },
+          {
+            "let": "availCash",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                6
+              ]
+            }
+          },
+          {
+            "let": "supplyCap",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                7
+              ]
+            }
+          },
+          {
+            "let": "totalCol",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                8
+              ]
+            }
+          },
+          {
+            "let": "baseBorrowMin",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                9
+              ]
+            }
+          },
+          {
+            "let": "debtBps",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                10
+              ]
+            }
+          },
+          {
+            "assert": {
+              "op": "and",
+              "args": [
+                {
+                  "op": "gt",
+                  "args": [
+                    "$colAmt",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "0"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "gt",
+                  "args": [
+                    "$colPrice",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "0"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "gt",
+                  "args": [
+                    "$basePrice",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "0"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "gt",
+                  "args": [
+                    "$colScale",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "0"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "gt",
+                  "args": [
+                    "$baseScale",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "0"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "gt",
+                  "args": [
+                    "$cf",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "0"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "gt",
+                  "args": [
+                    "$debtBps",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "0"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "lte",
+                  "args": [
+                    "$debtBps",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "10000"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "lte",
+                  "args": [
+                    {
+                      "op": "add",
+                      "args": [
+                        "$totalCol",
+                        "$colAmt"
+                      ]
+                    },
+                    "$supplyCap"
+                  ]
+                }
+              ]
+            },
+            "error": "comet maxBorrow params or supplyCap"
+          },
+          {
+            "let": "rawMax",
+            "value": {
+              "op": "div",
+              "args": [
+                {
+                  "op": "mul",
+                  "args": [
+                    {
+                      "op": "mul",
+                      "args": [
+                        {
+                          "op": "mul",
+                          "args": [
+                            "$colAmt",
+                            "$colPrice"
+                          ]
+                        },
+                        {
+                          "op": "mul",
+                          "args": [
+                            "$cf",
+                            "$baseScale"
+                          ]
+                        }
+                      ]
+                    },
+                    "$debtBps"
+                  ]
+                },
+                {
+                  "op": "mul",
+                  "args": [
+                    {
+                      "op": "mul",
+                      "args": [
+                        "$colScale",
+                        "$basePrice"
+                      ]
+                    },
+                    {
+                      "op": "mul",
+                      "args": [
+                        {
+                          "op": "pow",
+                          "args": [
+                            {
+                              "op": "uint",
+                              "args": [
+                                "10"
+                              ]
+                            },
+                            18
+                          ]
+                        },
+                        {
+                          "op": "uint",
+                          "args": [
+                            "10000"
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "let": "safeRaw",
+            "value": {
+              "op": "if",
+              "args": [
+                {
+                  "op": "gt",
+                  "args": [
+                    "$rawMax",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "1"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "sub",
+                  "args": [
+                    "$rawMax",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "1"
+                      ]
+                    }
+                  ]
+                },
+                "$rawMax"
+              ]
+            }
+          },
+          {
+            "let": "out",
+            "value": {
+              "op": "min",
+              "args": [
+                "$safeRaw",
+                "$availCash"
+              ]
+            }
+          },
+          {
+            "assert": {
+              "op": "and",
+              "args": [
+                {
+                  "op": "gt",
+                  "args": [
+                    "$out",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "0"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "gte",
+                  "args": [
+                    "$out",
+                    "$baseBorrowMin"
+                  ]
+                }
+              ]
+            },
+            "error": "comet below baseBorrowMin"
+          },
+          {
+            "return": "$out"
+          }
+        ]
+      },
+      {
+        "id": "comet:test-col",
+        "version": 1,
+        "program": [
+          {
+            "assert": {
+              "op": "eq",
+              "args": [
+                {
+                  "op": "length",
+                  "args": [
+                    "$input"
+                  ]
+                },
+                7
+              ]
+            },
+            "error": "comet minTestCol arity"
+          },
+          {
+            "let": "colPrice",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                0
+              ]
+            }
+          },
+          {
+            "let": "basePrice",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                1
+              ]
+            }
+          },
+          {
+            "let": "colScale",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                2
+              ]
+            }
+          },
+          {
+            "let": "baseScale",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                3
+              ]
+            }
+          },
+          {
+            "let": "cf",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                4
+              ]
+            }
+          },
+          {
+            "let": "baseBorrowMin",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                5
+              ]
+            }
+          },
+          {
+            "let": "capRemaining",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                6
+              ]
+            }
+          },
+          {
+            "let": "targetDebt",
+            "value": {
+              "op": "max",
+              "args": [
+                {
+                  "op": "mul",
+                  "args": [
+                    "$baseBorrowMin",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "4"
+                      ]
+                    }
+                  ]
+                },
+                "$baseScale"
+              ]
+            }
+          },
+          {
+            "let": "needed",
+            "value": {
+              "op": "add",
+              "args": [
+                {
+                  "op": "div",
+                  "args": [
+                    {
+                      "op": "mul",
+                      "args": [
+                        {
+                          "op": "mul",
+                          "args": [
+                            "$targetDebt",
+                            "$basePrice"
+                          ]
+                        },
+                        {
+                          "op": "mul",
+                          "args": [
+                            "$colScale",
+                            {
+                              "op": "pow",
+                              "args": [
+                                {
+                                  "op": "uint",
+                                  "args": [
+                                    "10"
+                                  ]
+                                },
+                                18
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "op": "mul",
+                      "args": [
+                        {
+                          "op": "mul",
+                          "args": [
+                            "$baseScale",
+                            "$colPrice"
+                          ]
+                        },
+                        "$cf"
+                      ]
+                    }
+                  ]
+                },
+                "$colScale"
+              ]
+            }
+          },
+          {
+            "let": "out",
+            "value": {
+              "op": "mul",
+              "args": [
+                "$needed",
+                {
+                  "op": "uint",
+                  "args": [
+                    "2"
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "assert": {
+              "op": "and",
+              "args": [
+                {
+                  "op": "gt",
+                  "args": [
+                    "$out",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "0"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "lte",
+                  "args": [
+                    "$out",
+                    "$capRemaining"
+                  ]
+                }
+              ]
+            },
+            "error": "comet test col exceeds supplyCap"
+          },
+          {
+            "return": "$out"
+          }
+        ]
+      }
+    ]
+  },
+  "binding": {
+    "nomination": {
+      "tokenOutPath": [
+        0
+      ],
+      "poolNamespace": "comet-collateral",
+      "poolIdLogs": [
+        {
+          "topic": "0xfa56f7b24f17183d81894d3ac2ee654e3c26388d17a28dbd9549b8114304e1f4",
+          "topicIndex": 3,
+          "emitter": "call-target"
+        }
+      ]
+    },
+    "stateBinding": {
+      "poolNamespace": "comet-collateral"
+    },
+    "flow": {
+      "version": 1,
+      "steps": [
+        {
+          "id": "comet",
+          "requirements": {
+            "transports": [
+              "eth-call"
+            ]
+          },
+          "requests": [
+            {
+              "id": "bt",
+              "kind": "eth-call",
+              "to": "$target",
+              "data": {
+                "op": "encode",
+                "args": [
+                  "comet",
+                  "baseToken",
+                  []
+                ]
+              },
+              "completion": "return-data"
+            },
+            {
+              "id": "bf",
+              "kind": "eth-call",
+              "to": "$target",
+              "data": {
+                "op": "encode",
+                "args": [
+                  "comet",
+                  "baseTokenPriceFeed",
+                  []
+                ]
+              },
+              "completion": "return-data"
+            },
+            {
+              "id": "bs",
+              "kind": "eth-call",
+              "to": "$target",
+              "data": {
+                "op": "encode",
+                "args": [
+                  "comet",
+                  "baseScale",
+                  []
+                ]
+              },
+              "completion": "return-data"
+            },
+            {
+              "id": "bbm",
+              "kind": "eth-call",
+              "to": "$target",
+              "data": {
+                "op": "encode",
+                "args": [
+                  "comet",
+                  "baseBorrowMin",
+                  []
+                ]
+              },
+              "completion": "return-data"
+            },
+            {
+              "id": "ai",
+              "kind": "eth-call",
+              "to": "$target",
+              "data": {
+                "op": "encode",
+                "args": [
+                  "comet",
+                  "getAssetInfoByAddress",
+                  [
+                    {
+                      "op": "address",
+                      "args": [
+                        {
+                          "op": "bytes",
+                          "args": [
+                            "$scope.poolId",
+                            12,
+                            20
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                ]
+              },
+              "completion": "return-data"
+            },
+            {
+              "id": "tc",
+              "kind": "eth-call",
+              "to": "$target",
+              "data": {
+                "op": "encode",
+                "args": [
+                  "comet",
+                  "totalsCollateral",
+                  [
+                    {
+                      "op": "address",
+                      "args": [
+                        {
+                          "op": "bytes",
+                          "args": [
+                            "$scope.poolId",
+                            12,
+                            20
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                ]
+              },
+              "completion": "return-data"
+            }
+          ],
+          "decode": [
+            {
+              "assert": {
+                "op": "eq",
+                "args": [
+                  {
+                    "op": "length",
+                    "args": [
+                      "$results"
+                    ]
+                  },
+                  {
+                    "op": "length",
+                    "args": [
+                      "$requests"
+                    ]
+                  }
+                ]
+              },
+              "error": "comet binding meta count"
+            },
+            {
+              "let": "source",
+              "value": {
+                "op": "source",
+                "args": [
+                  "$results"
+                ]
+              }
+            },
+            {
+              "let": "baseToken",
+              "value": {
+                "op": "address",
+                "args": [
+                  {
+                    "op": "decodeCanonical",
+                    "args": [
+                      "comet",
+                      "baseToken",
+                      {
+                        "op": "get",
+                        "args": [
+                          {
+                            "op": "returned",
+                            "args": [
+                              "bt"
+                            ]
+                          },
+                          "data"
+                        ]
+                      },
+                      0
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "let": "baseFeed",
+              "value": {
+                "op": "address",
+                "args": [
+                  {
+                    "op": "decodeCanonical",
+                    "args": [
+                      "comet",
+                      "baseTokenPriceFeed",
+                      {
+                        "op": "get",
+                        "args": [
+                          {
+                            "op": "returned",
+                            "args": [
+                              "bf"
+                            ]
+                          },
+                          "data"
+                        ]
+                      },
+                      0
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "let": "baseScale",
+              "value": {
+                "op": "decodeCanonical",
+                "args": [
+                  "comet",
+                  "baseScale",
+                  {
+                    "op": "get",
+                    "args": [
+                      {
+                        "op": "returned",
+                        "args": [
+                          "bs"
+                        ]
+                      },
+                      "data"
+                    ]
+                  },
+                  0
+                ]
+              }
+            },
+            {
+              "let": "baseBorrowMin",
+              "value": {
+                "op": "decodeCanonical",
+                "args": [
+                  "comet",
+                  "baseBorrowMin",
+                  {
+                    "op": "get",
+                    "args": [
+                      {
+                        "op": "returned",
+                        "args": [
+                          "bbm"
+                        ]
+                      },
+                      "data"
+                    ]
+                  },
+                  0
+                ]
+              }
+            },
+            {
+              "let": "ai",
+              "value": {
+                "op": "decodeCanonical",
+                "args": [
+                  "comet",
+                  "getAssetInfoByAddress",
+                  {
+                    "op": "get",
+                    "args": [
+                      {
+                        "op": "returned",
+                        "args": [
+                          "ai"
+                        ]
+                      },
+                      "data"
+                    ]
+                  },
+                  0
+                ]
+              }
+            },
+            {
+              "let": "colToken",
+              "value": {
+                "op": "address",
+                "args": [
+                  {
+                    "op": "at",
+                    "args": [
+                      "$ai",
+                      1
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "let": "colFeed",
+              "value": {
+                "op": "address",
+                "args": [
+                  {
+                    "op": "at",
+                    "args": [
+                      "$ai",
+                      2
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "let": "colScale",
+              "value": {
+                "op": "at",
+                "args": [
+                  "$ai",
+                  3
+                ]
+              }
+            },
+            {
+              "let": "cf",
+              "value": {
+                "op": "at",
+                "args": [
+                  "$ai",
+                  4
+                ]
+              }
+            },
+            {
+              "let": "supplyCap",
+              "value": {
+                "op": "at",
+                "args": [
+                  "$ai",
+                  7
+                ]
+              }
+            },
+            {
+              "let": "tc",
+              "value": {
+                "op": "decodeCanonical",
+                "args": [
+                  "comet",
+                  "totalsCollateral",
+                  {
+                    "op": "get",
+                    "args": [
+                      {
+                        "op": "returned",
+                        "args": [
+                          "tc"
+                        ]
+                      },
+                      "data"
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "let": "totalCol",
+              "value": {
+                "op": "at",
+                "args": [
+                  "$tc",
+                  0
+                ]
+              }
+            },
+            {
+              "assert": {
+                "op": "and",
+                "args": [
+                  {
+                    "op": "sameAddress",
+                    "args": [
+                      "$colToken",
+                      {
+                        "op": "address",
+                        "args": [
+                          {
+                            "op": "bytes",
+                            "args": [
+                              "$scope.poolId",
+                              12,
+                              20
+                            ]
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "op": "not",
+                    "args": [
+                      {
+                        "op": "sameAddress",
+                        "args": [
+                          "$colToken",
+                          "$baseToken"
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "op": "gt",
+                    "args": [
+                      "$cf",
+                      {
+                        "op": "uint",
+                        "args": [
+                          "0"
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "op": "gt",
+                    "args": [
+                      "$supplyCap",
+                      "$totalCol"
+                    ]
+                  }
+                ]
+              },
+              "error": "comet invalid asset or cap full"
+            },
+            {
+              "return": {
+                "source": "$source",
+                "comet": "$target",
+                "tokenIn": "$colToken",
+                "tokenOut": "$baseToken",
+                "colFeed": "$colFeed",
+                "baseFeed": "$baseFeed",
+                "colScale": "$colScale",
+                "baseScale": "$baseScale",
+                "cf": "$cf",
+                "supplyCap": "$supplyCap",
+                "capRemaining": {
+                  "op": "sub",
+                  "args": [
+                    "$supplyCap",
+                    "$totalCol"
+                  ]
+                },
+                "totalCol": "$totalCol",
+                "baseBorrowMin": "$baseBorrowMin"
+              }
+            }
+          ]
+        },
+        {
+          "id": "prices",
+          "requirements": {
+            "transports": [
+              "eth-call"
+            ]
+          },
+          "requests": [
+            {
+              "id": "cp",
+              "kind": "eth-call",
+              "to": "$steps.comet.comet",
+              "data": {
+                "op": "encode",
+                "args": [
+                  "comet",
+                  "getPrice",
+                  [
+                    "$steps.comet.colFeed"
+                  ]
+                ]
+              },
+              "completion": "return-data"
+            },
+            {
+              "id": "bp",
+              "kind": "eth-call",
+              "to": "$steps.comet.comet",
+              "data": {
+                "op": "encode",
+                "args": [
+                  "comet",
+                  "getPrice",
+                  [
+                    "$steps.comet.baseFeed"
+                  ]
+                ]
+              },
+              "completion": "return-data"
+            },
+            {
+              "id": "cash",
+              "kind": "eth-call",
+              "to": "$steps.comet.tokenOut",
+              "data": {
+                "op": "encode",
+                "args": [
+                  "erc20",
+                  "balanceOf",
+                  [
+                    "$steps.comet.comet"
+                  ]
+                ]
+              },
+              "completion": "return-data"
+            }
+          ],
+          "decode": [
+            {
+              "assert": {
+                "op": "eq",
+                "args": [
+                  {
+                    "op": "length",
+                    "args": [
+                      "$results"
+                    ]
+                  },
+                  {
+                    "op": "length",
+                    "args": [
+                      "$requests"
+                    ]
+                  }
+                ]
+              },
+              "error": "comet prices count"
+            },
+            {
+              "evaluate": {
+                "op": "assertSource",
+                "args": [
+                  {
+                    "op": "source",
+                    "args": [
+                      "$results"
+                    ]
+                  },
+                  "$steps.comet.source"
+                ]
+              }
+            },
+            {
+              "let": "colPrice",
+              "value": {
+                "op": "decodeCanonical",
+                "args": [
+                  "comet",
+                  "getPrice",
+                  {
+                    "op": "get",
+                    "args": [
+                      {
+                        "op": "returned",
+                        "args": [
+                          "cp"
+                        ]
+                      },
+                      "data"
+                    ]
+                  },
+                  0
+                ]
+              }
+            },
+            {
+              "let": "basePrice",
+              "value": {
+                "op": "decodeCanonical",
+                "args": [
+                  "comet",
+                  "getPrice",
+                  {
+                    "op": "get",
+                    "args": [
+                      {
+                        "op": "returned",
+                        "args": [
+                          "bp"
+                        ]
+                      },
+                      "data"
+                    ]
+                  },
+                  0
+                ]
+              }
+            },
+            {
+              "let": "availCash",
+              "value": {
+                "op": "decodeCanonical",
+                "args": [
+                  "erc20",
+                  "balanceOf",
+                  {
+                    "op": "get",
+                    "args": [
+                      {
+                        "op": "returned",
+                        "args": [
+                          "cash"
+                        ]
+                      },
+                      "data"
+                    ]
+                  },
+                  0
+                ]
+              }
+            },
+            {
+              "let": "colTest",
+              "value": {
+                "op": "model",
+                "args": [
+                  "cometTestCol",
+                  [
+                    "$colPrice",
+                    "$basePrice",
+                    "$steps.comet.colScale",
+                    "$steps.comet.baseScale",
+                    "$steps.comet.cf",
+                    "$steps.comet.baseBorrowMin",
+                    "$steps.comet.capRemaining"
+                  ]
+                ]
+              }
+            },
+            {
+              "let": "debtTest",
+              "value": {
+                "op": "model",
+                "args": [
+                  "cometMaxBorrow",
+                  [
+                    "$colTest",
+                    "$colPrice",
+                    "$basePrice",
+                    "$steps.comet.colScale",
+                    "$steps.comet.baseScale",
+                    "$steps.comet.cf",
+                    "$availCash",
+                    "$steps.comet.supplyCap",
+                    "$steps.comet.totalCol",
+                    "$steps.comet.baseBorrowMin",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "2500"
+                      ]
+                    }
+                  ]
+                ]
+              }
+            },
+            {
+              "return": {
+                "source": "$steps.comet.source",
+                "comet": "$steps.comet.comet",
+                "tokenIn": "$steps.comet.tokenIn",
+                "tokenOut": "$steps.comet.tokenOut",
+                "colFeed": "$steps.comet.colFeed",
+                "baseFeed": "$steps.comet.baseFeed",
+                "colScale": "$steps.comet.colScale",
+                "baseScale": "$steps.comet.baseScale",
+                "cf": "$steps.comet.cf",
+                "supplyCap": "$steps.comet.supplyCap",
+                "baseBorrowMin": "$steps.comet.baseBorrowMin",
+                "colTest": "$colTest",
+                "debtTest": "$debtTest"
+              }
+            }
+          ]
+        },
+        {
+          "id": "active",
+          "requirements": {
+            "transports": [
+              "effect-delta-simulation"
+            ],
+            "caller": "executor",
+            "effects": [
+              "return-data",
+              "token-delta"
+            ]
+          },
+          "requests": [
+            {
+              "id": "active-comet-withdraw",
+              "kind": "effect-delta-simulation",
+              "preCalls": [
+                {
+                  "caller": {
+                    "kind": "executor"
+                  },
+                  "to": "$steps.prices.tokenIn",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "erc20",
+                      "approve",
+                      [
+                        "$steps.prices.comet",
+                        "$steps.prices.colTest"
+                      ]
+                    ]
+                  }
+                },
+                {
+                  "caller": {
+                    "kind": "executor"
+                  },
+                  "to": "$steps.prices.comet",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "comet",
+                      "supply",
+                      [
+                        "$steps.prices.tokenIn",
+                        "$steps.prices.colTest"
+                      ]
+                    ]
+                  }
+                }
+              ],
+              "call": {
+                "caller": {
+                  "kind": "executor"
+                },
+                "executionMode": {
+                  "op": "if",
+                  "args": [
+                    {
+                      "op": "defined",
+                      "args": [
+                        "$transactionOrigin"
+                      ]
+                    },
+                    "impersonated-call-frame",
+                    "top-level"
+                  ]
+                },
+                "to": "$steps.prices.comet",
+                "data": {
+                  "op": "encode",
+                  "args": [
+                    "comet",
+                    "withdraw",
+                    [
+                      "$steps.prices.tokenOut",
+                      "$steps.prices.debtTest"
+                    ]
+                  ]
+                }
+              },
+              "overrideIntent": {
+                "caller": {
+                  "kind": "executor"
+                },
+                "tokenBalances": [
+                  {
+                    "token": "$steps.prices.tokenIn",
+                    "amount": "$steps.prices.colTest"
+                  }
+                ]
+              },
+              "observe": [
+                "return-data",
+                "token-delta"
+              ],
+              "observeTokenBalances": [
+                {
+                  "token": "$steps.prices.tokenIn",
+                  "account": {
+                    "kind": "executor"
+                  }
+                },
+                {
+                  "token": "$steps.prices.tokenOut",
+                  "account": {
+                    "kind": "executor"
+                  }
+                }
+              ]
+            }
+          ],
+          "decode": [
+            {
+              "assert": {
+                "op": "eq",
+                "args": [
+                  {
+                    "op": "length",
+                    "args": [
+                      "$results"
+                    ]
+                  },
+                  {
+                    "op": "length",
+                    "args": [
+                      "$requests"
+                    ]
+                  }
+                ]
+              },
+              "error": "comet active sim count"
+            },
+            {
+              "evaluate": {
+                "op": "assertSource",
+                "args": [
+                  {
+                    "op": "source",
+                    "args": [
+                      "$results"
+                    ]
+                  },
+                  "$steps.prices.source"
+                ]
+              }
+            },
+            {
+              "let": "collateralDelta",
+              "value": {
+                "op": "tokenDelta",
+                "args": [
+                  {
+                    "result": {
+                      "op": "result",
+                      "args": [
+                        "active-comet-withdraw"
+                      ]
+                    },
+                    "token": "$steps.prices.tokenIn",
+                    "account": "$executor",
+                    "direction": "decrease",
+                    "amount": "$steps.prices.colTest"
+                  }
+                ]
+              }
+            },
+            {
+              "let": "debtDelta",
+              "value": {
+                "op": "tokenDelta",
+                "args": [
+                  {
+                    "result": {
+                      "op": "result",
+                      "args": [
+                        "active-comet-withdraw"
+                      ]
+                    },
+                    "token": "$steps.prices.tokenOut",
+                    "account": "$executor",
+                    "direction": "increase",
+                    "amount": "$steps.prices.debtTest"
+                  }
+                ]
+              }
+            },
+            {
+              "assert": {
+                "op": "and",
+                "args": [
+                  "$collateralDelta",
+                  "$debtDelta"
+                ]
+              },
+              "error": "comet-active collateral debit or debt receipt mismatch"
+            },
+            {
+              "return": "$steps.prices"
+            }
+          ]
+        }
+      ],
+      "result": "$steps.active"
+    },
+    "facts": {},
+    "descriptor": {
+      "comet": "$binding.comet",
+      "tokenIn": "$binding.tokenIn",
+      "tokenOut": "$binding.tokenOut",
+      "colFeed": "$binding.colFeed",
+      "baseFeed": "$binding.baseFeed",
+      "colScale": "$binding.colScale",
+      "baseScale": "$binding.baseScale",
+      "cf": "$binding.cf",
+      "supplyCap": "$binding.supplyCap",
+      "baseBorrowMin": "$binding.baseBorrowMin"
+    }
+  },
+  "routes": {
+    "checks": [
+      {
+        "assert": {
+          "op": "not",
+          "args": [
+            {
+              "op": "sameAddress",
+              "args": [
+                "$descriptor.tokenIn",
+                "$descriptor.tokenOut"
+              ]
+            }
+          ]
+        },
+        "error": "comet identical tokens"
+      }
+    ],
+    "directions": [
+      {
+        "id": "collateral-debt",
+        "tokenIn": "$descriptor.tokenIn",
+        "tokenOut": "$descriptor.tokenOut",
+        "taxonomy": {
+          "slotKind": "lend"
+        },
+        "fields": {
+          "lifecycle": "standing-position"
+        }
+      }
+    ]
+  },
+  "execution": {
+    "version": 2,
+    "settlement": {
+      "directOutput": false
+    },
+    "protectedAddresses": [
+      "$descriptor.comet",
+      "$descriptor.tokenIn",
+      "$descriptor.tokenOut"
+    ],
+    "requireCanonicalSource": true,
+    "steps": [
+      {
+        "id": "supplyCollateral",
+        "approval": {
+          "token": "$route.tokenIn",
+          "spender": "$descriptor.comet",
+          "mode": "exact-clear",
+          "verifyAllowance": true
+        },
+        "call": {
+          "target": "$descriptor.comet",
+          "signature": "function supply(address,uint256)",
+          "args": [
+            "$route.tokenIn",
+            {
+              "runtime": "amountIn"
+            }
+          ]
+        }
+      },
+      {
+        "id": "borrowBase",
+        "call": {
+          "target": "$descriptor.comet",
+          "signature": "function withdraw(address,uint256)",
+          "args": [
+            "$route.tokenOut",
+            "$creditQuote.amountOut"
+          ]
+        }
+      }
+    ],
+    "effects": [
+      {
+        "kind": "debit",
+        "token": "$route.tokenIn",
+        "account": "$executor",
+        "equals": {
+          "runtime": "amountIn"
+        }
+      },
+      {
+        "kind": "credit",
+        "token": "$route.tokenOut",
+        "account": "$recipient",
+        "equals": "$creditQuote.amountOut",
+        "minimum": "$minAmountOut"
+      },
+      {
+        "kind": "unchanged-native"
+      }
+    ]
+  },
+  "credit": {
+    "version": 1,
+    "activeBehaviorProof": "required",
+    "position": {
+      "lifecycle": "standing-position",
+      "finalSafety": "position-and-repayment-required",
+      "key": {
+        "op": "hash",
+        "args": [
+          {
+            "familyId": "$descriptor.familyId",
+            "instanceKey": "$descriptor.instanceKey",
+            "routeKey": "$route.routeKey",
+            "lifecycle": "standing-position"
+          }
+        ]
+      }
+    },
+    "risk": {
+      "debtBpsCandidates": [
+        "9990"
+      ],
+      "blocksPrefixInversion": true,
+      "inputChecks": [
+        {
+          "assert": {
+            "op": "eq",
+            "args": [
+              {
+                "op": "length",
+                "args": [
+                  {
+                    "op": "coalesce",
+                    "args": [
+                      "$prefix",
+                      []
+                    ]
+                  }
+                ]
+              },
+              0
+            ]
+          },
+          "error": "comet-credit sequential prefix requires an unimplemented state transition"
+        }
+      ],
+      "evidence": {
+        "version": 1,
+        "steps": [
+          {
+            "id": "state",
+            "requirements": {
+              "transports": [
+                "eth-call"
+              ]
+            },
+            "requests": [
+              {
+                "id": "cp",
+                "kind": "eth-call",
+                "to": "$descriptor.comet",
+                "data": {
+                  "op": "encode",
+                  "args": [
+                    "comet",
+                    "getPrice",
+                    [
+                      "$descriptor.colFeed"
+                    ]
+                  ]
+                },
+                "completion": "return-data"
+              },
+              {
+                "id": "bp",
+                "kind": "eth-call",
+                "to": "$descriptor.comet",
+                "data": {
+                  "op": "encode",
+                  "args": [
+                    "comet",
+                    "getPrice",
+                    [
+                      "$descriptor.baseFeed"
+                    ]
+                  ]
+                },
+                "completion": "return-data"
+              },
+              {
+                "id": "tc",
+                "kind": "eth-call",
+                "to": "$descriptor.comet",
+                "data": {
+                  "op": "encode",
+                  "args": [
+                    "comet",
+                    "totalsCollateral",
+                    [
+                      "$descriptor.tokenIn"
+                    ]
+                  ]
+                },
+                "completion": "return-data"
+              },
+              {
+                "id": "cash",
+                "kind": "eth-call",
+                "to": "$descriptor.tokenOut",
+                "data": {
+                  "op": "encode",
+                  "args": [
+                    "erc20",
+                    "balanceOf",
+                    [
+                      "$descriptor.comet"
+                    ]
+                  ]
+                },
+                "completion": "return-data"
+              }
+            ],
+            "decode": [
+              {
+                "assert": {
+                  "op": "eq",
+                  "args": [
+                    {
+                      "op": "length",
+                      "args": [
+                        "$results"
+                      ]
+                    },
+                    {
+                      "op": "length",
+                      "args": [
+                        "$requests"
+                      ]
+                    }
+                  ]
+                },
+                "error": "comet risk state count"
+              },
+              {
+                "let": "colPrice",
+                "value": {
+                  "op": "decodeCanonical",
+                  "args": [
+                    "comet",
+                    "getPrice",
+                    {
+                      "op": "get",
+                      "args": [
+                        {
+                          "op": "returned",
+                          "args": [
+                            "cp"
+                          ]
+                        },
+                        "data"
+                      ]
+                    },
+                    0
+                  ]
+                }
+              },
+              {
+                "let": "basePrice",
+                "value": {
+                  "op": "decodeCanonical",
+                  "args": [
+                    "comet",
+                    "getPrice",
+                    {
+                      "op": "get",
+                      "args": [
+                        {
+                          "op": "returned",
+                          "args": [
+                            "bp"
+                          ]
+                        },
+                        "data"
+                      ]
+                    },
+                    0
+                  ]
+                }
+              },
+              {
+                "let": "tc",
+                "value": {
+                  "op": "decodeCanonical",
+                  "args": [
+                    "comet",
+                    "totalsCollateral",
+                    {
+                      "op": "get",
+                      "args": [
+                        {
+                          "op": "returned",
+                          "args": [
+                            "tc"
+                          ]
+                        },
+                        "data"
+                      ]
+                    }
+                  ]
+                }
+              },
+              {
+                "let": "availCash",
+                "value": {
+                  "op": "decodeCanonical",
+                  "args": [
+                    "erc20",
+                    "balanceOf",
+                    {
+                      "op": "get",
+                      "args": [
+                        {
+                          "op": "returned",
+                          "args": [
+                            "cash"
+                          ]
+                        },
+                        "data"
+                      ]
+                    },
+                    0
+                  ]
+                }
+              },
+              {
+                "return": {
+                  "source": {
+                    "op": "source",
+                    "args": [
+                      "$results"
+                    ]
+                  },
+                  "colPrice": "$colPrice",
+                  "basePrice": "$basePrice",
+                  "totalCol": {
+                    "op": "at",
+                    "args": [
+                      "$tc",
+                      0
+                    ]
+                  },
+                  "availCash": "$availCash"
+                }
+              }
+            ]
+          },
+          {
+            "id": "withdraw",
+            "requirements": {
+              "transports": [
+                "effect-delta-simulation"
+              ],
+              "caller": "executor",
+              "effects": [
+                "return-data",
+                "token-delta"
+              ]
+            },
+            "requests": [
+              {
+                "id": "credit-exact-withdraw",
+                "kind": "effect-delta-simulation",
+                "preCalls": [
+                  {
+                    "caller": {
+                      "kind": "executor"
+                    },
+                    "to": "$descriptor.tokenIn",
+                    "data": {
+                      "op": "encode",
+                      "args": [
+                        "erc20",
+                        "approve",
+                        [
+                          "$descriptor.comet",
+                          "$collateralAmount"
+                        ]
+                      ]
+                    }
+                  },
+                  {
+                    "caller": {
+                      "kind": "executor"
+                    },
+                    "to": "$descriptor.comet",
+                    "data": {
+                      "op": "encode",
+                      "args": [
+                        "comet",
+                        "supply",
+                        [
+                          "$descriptor.tokenIn",
+                          "$collateralAmount"
+                        ]
+                      ]
+                    }
+                  }
+                ],
+                "call": {
+                  "caller": {
+                    "kind": "executor"
+                  },
+                  "executionMode": {
+                    "op": "if",
+                    "args": [
+                      {
+                        "op": "defined",
+                        "args": [
+                          "$transactionOrigin"
+                        ]
+                      },
+                      "impersonated-call-frame",
+                      "top-level"
+                    ]
+                  },
+                  "to": "$descriptor.comet",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "comet",
+                      "withdraw",
+                      [
+                        "$descriptor.tokenOut",
+                        {
+                          "op": "model",
+                          "args": [
+                            "cometMaxBorrow",
+                            [
+                              "$collateralAmount",
+                              "$steps.state.colPrice",
+                              "$steps.state.basePrice",
+                              "$descriptor.colScale",
+                              "$descriptor.baseScale",
+                              "$descriptor.cf",
+                              "$steps.state.availCash",
+                              "$descriptor.supplyCap",
+                              "$steps.state.totalCol",
+                              "$descriptor.baseBorrowMin",
+                              "$debtBps"
+                            ]
+                          ]
+                        }
+                      ]
+                    ]
+                  }
+                },
+                "overrideIntent": {
+                  "caller": {
+                    "kind": "executor"
+                  },
+                  "tokenBalances": [
+                    {
+                      "token": "$descriptor.tokenIn",
+                      "amount": "$collateralAmount"
+                    }
+                  ]
+                },
+                "observe": [
+                  "return-data",
+                  "token-delta"
+                ],
+                "observeTokenBalances": [
+                  {
+                    "token": "$descriptor.tokenIn",
+                    "account": {
+                      "kind": "executor"
+                    }
+                  },
+                  {
+                    "token": "$descriptor.tokenOut",
+                    "account": {
+                      "kind": "executor"
+                    }
+                  }
+                ]
+              }
+            ],
+            "decode": [
+              {
+                "assert": {
+                  "op": "eq",
+                  "args": [
+                    {
+                      "op": "length",
+                      "args": [
+                        "$results"
+                      ]
+                    },
+                    {
+                      "op": "length",
+                      "args": [
+                        "$requests"
+                      ]
+                    }
+                  ]
+                },
+                "error": "comet exact withdraw count"
+              },
+              {
+                "evaluate": {
+                  "op": "assertSource",
+                  "args": [
+                    {
+                      "op": "source",
+                      "args": [
+                        "$results"
+                      ]
+                    },
+                    "$steps.state.source"
+                  ]
+                }
+              },
+              {
+                "let": "requested",
+                "value": {
+                  "op": "model",
+                  "args": [
+                    "cometMaxBorrow",
+                    [
+                      "$collateralAmount",
+                      "$steps.state.colPrice",
+                      "$steps.state.basePrice",
+                      "$descriptor.colScale",
+                      "$descriptor.baseScale",
+                      "$descriptor.cf",
+                      "$steps.state.availCash",
+                      "$descriptor.supplyCap",
+                      "$steps.state.totalCol",
+                      "$descriptor.baseBorrowMin",
+                      "$debtBps"
+                    ]
+                  ]
+                }
+              },
+              {
+                "let": "collateralDelta",
+                "value": {
+                  "op": "tokenDelta",
+                  "args": [
+                    {
+                      "result": {
+                        "op": "result",
+                        "args": [
+                          "credit-exact-withdraw"
+                        ]
+                      },
+                      "token": "$descriptor.tokenIn",
+                      "account": "$executor",
+                      "direction": "decrease",
+                      "amount": "$collateralAmount"
+                    }
+                  ]
+                }
+              },
+              {
+                "let": "debtDelta",
+                "value": {
+                  "op": "tokenDelta",
+                  "args": [
+                    {
+                      "result": {
+                        "op": "result",
+                        "args": [
+                          "credit-exact-withdraw"
+                        ]
+                      },
+                      "token": "$descriptor.tokenOut",
+                      "account": "$executor",
+                      "direction": "increase",
+                      "amount": "$requested"
+                    }
+                  ]
+                }
+              },
+              {
+                "assert": {
+                  "op": "and",
+                  "args": [
+                    "$collateralDelta",
+                    "$debtDelta"
+                  ]
+                },
+                "error": "comet-exact collateral debit or debt receipt mismatch"
+              },
+              {
+                "return": "$requested"
+              }
+            ]
+          }
+        ],
+        "result": "$steps.withdraw"
+      },
+      "proof": {
+        "profile": "standing-borrow-effects-v1",
+        "step": "withdraw",
+        "requestId": "credit-exact-withdraw",
+        "signature": "function withdraw(address,uint256)",
+        "target": "$descriptor.comet",
+        "call": {
+          "debt": [
+            1
+          ]
+        }
+      },
+      "quote": {
+        "checks": [
+          {
+            "assert": {
+              "op": "eq",
+              "args": [
+                "$evidence",
+                {
+                  "op": "model",
+                  "args": [
+                    "cometMaxBorrow",
+                    [
+                      "$collateralAmount",
+                      "$steps.state.colPrice",
+                      "$steps.state.basePrice",
+                      "$descriptor.colScale",
+                      "$descriptor.baseScale",
+                      "$descriptor.cf",
+                      "$steps.state.availCash",
+                      "$descriptor.supplyCap",
+                      "$steps.state.totalCol",
+                      "$descriptor.baseBorrowMin",
+                      "$debtBps"
+                    ]
+                  ]
+                }
+              ]
+            },
+            "error": "comet quote differs from model"
+          },
+          {
+            "assert": {
+              "op": "gt",
+              "args": [
+                "$evidence",
+                {
+                  "op": "uint",
+                  "args": [
+                    "0"
+                  ]
+                }
+              ]
+            },
+            "error": "comet quote must be positive"
+          }
+        ],
+        "result": "$evidence"
+      }
+    }
+  },
+  "pricing": {
+    "flow": {
+      "version": 1,
+      "steps": [
+        {
+          "id": "rates",
+          "requirements": {
+            "transports": [
+              "eth-call"
+            ]
+          },
+          "requests": [
+            {
+              "id": "cp",
+              "kind": "eth-call",
+              "to": "$descriptor.comet",
+              "data": {
+                "op": "encode",
+                "args": [
+                  "comet",
+                  "getPrice",
+                  [
+                    "$descriptor.colFeed"
+                  ]
+                ]
+              },
+              "completion": "return-data"
+            },
+            {
+              "id": "bp",
+              "kind": "eth-call",
+              "to": "$descriptor.comet",
+              "data": {
+                "op": "encode",
+                "args": [
+                  "comet",
+                  "getPrice",
+                  [
+                    "$descriptor.baseFeed"
+                  ]
+                ]
+              },
+              "completion": "return-data"
+            }
+          ],
+          "decode": [
+            {
+              "assert": {
+                "op": "eq",
+                "args": [
+                  {
+                    "op": "length",
+                    "args": [
+                      "$results"
+                    ]
+                  },
+                  {
+                    "op": "length",
+                    "args": [
+                      "$requests"
+                    ]
+                  }
+                ]
+              },
+              "error": "comet pricing count"
+            },
+            {
+              "return": {
+                "source": {
+                  "op": "source",
+                  "args": [
+                    "$results"
+                  ]
+                },
+                "colPrice": {
+                  "op": "decodeCanonical",
+                  "args": [
+                    "comet",
+                    "getPrice",
+                    {
+                      "op": "get",
+                      "args": [
+                        {
+                          "op": "returned",
+                          "args": [
+                            "cp"
+                          ]
+                        },
+                        "data"
+                      ]
+                    },
+                    0
+                  ]
+                },
+                "basePrice": {
+                  "op": "decodeCanonical",
+                  "args": [
+                    "comet",
+                    "getPrice",
+                    {
+                      "op": "get",
+                      "args": [
+                        {
+                          "op": "returned",
+                          "args": [
+                            "bp"
+                          ]
+                        },
+                        "data"
+                      ]
+                    },
+                    0
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "result": "$steps.rates"
+    },
+    "projection": {
+      "checks": [
+        {
+          "assert": {
+            "op": "and",
+            "args": [
+              {
+                "op": "gt",
+                "args": [
+                  "$snapshot.colPrice",
+                  {
+                    "op": "uint",
+                    "args": [
+                      "0"
+                    ]
+                  }
+                ]
+              },
+              {
+                "op": "gt",
+                "args": [
+                  "$snapshot.basePrice",
+                  {
+                    "op": "uint",
+                    "args": [
+                      "0"
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          "error": "comet positive prices"
+        }
+      ],
+      "rows": {
+        "op": "map",
+        "args": [
+          "$routes",
+          "route",
+          {
+            "routeKey": "$route.routeKey",
+            "numerator": {
+              "op": "mul",
+              "args": [
+                {
+                  "op": "mul",
+                  "args": [
+                    "$snapshot.colPrice",
+                    "$descriptor.cf"
+                  ]
+                },
+                "$descriptor.baseScale"
+              ]
+            },
+            "denominator": {
+              "op": "mul",
+              "args": [
+                {
+                  "op": "mul",
+                  "args": [
+                    "$descriptor.colScale",
+                    "$snapshot.basePrice"
+                  ]
+                },
+                {
+                  "op": "pow",
+                  "args": [
+                    {
+                      "op": "uint",
+                      "args": [
+                        "10"
+                      ]
+                    },
+                    18
+                  ]
+                }
+              ]
+            },
+            "depth": {
+              "op": "uint",
+              "args": [
+                "1"
+              ]
+            },
+            "feeBps": {
+              "op": "uint",
+              "args": [
+                "0"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "liveState": {
+      "colPrice": "$snapshot.colPrice",
+      "basePrice": "$snapshot.basePrice",
+      "source": {
+        "number": "$snapshot.source.number",
+        "hash": "$snapshot.source.hash",
+        "generation": "$snapshot.source.generation"
+      }
+    }
+  }
+}

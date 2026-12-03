@@ -10,8 +10,13 @@ const SOLVER_BATCH_MAGIC = 0xba7c1001n;
  * simulation so zero false OOGs or altered observer verdicts can occur.
  */
 export const SOLVER_BATCH_ITEM_GAS_CAP = 3_500_000n;
-export const SOLVER_BATCH_MAX_ITEMS_PER_CALL = 25;
-export const SOLVER_BATCH_MAX_CALLS_PER_SIM = 3;
+/**
+ * Sized to EIP-7825 per-tx `TX_GAS` (16.77M) minus the 1.6M batch stop reserve:
+ * 3-5 hop RuntimeAmountProgram trials average ~1.2M-1.6M gas, so 9 items fit in a
+ * single outer call without overflowing into sequential `retryTail` round-trips.
+ */
+export const SOLVER_BATCH_MAX_ITEMS_PER_CALL = 4;
+export const SOLVER_BATCH_MAX_CALLS_PER_SIM = 2;
 
 interface AsmBuilder {
   op(...bytes: number[]): AsmBuilder;
@@ -241,6 +246,19 @@ export function buildSolverBatchOwnerCode(executor: string): string {
   return code;
 }
 
+import { addressToBytes, uint256ToBytes } from "../../shared/compiler/encoder.js";
+
+const solverBatchAddrCache = new Map<string, string>();
+function fastSolverChecksum(addr: string): string {
+  const hit = solverBatchAddrCache.get(addr);
+  if (hit !== undefined) return hit;
+  const cs = getAddress(addr);
+  if (solverBatchAddrCache.size >= 4096) solverBatchAddrCache.clear();
+  solverBatchAddrCache.set(addr, cs);
+  solverBatchAddrCache.set(cs, cs);
+  return cs;
+}
+
 export interface CompiledSolverBatchItem {
   readonly profitToken: string;
   readonly executeCalldata: Uint8Array;
@@ -253,7 +271,7 @@ export function buildSolverBatchItem(
   const executeCalldata = getBytes(calldataHex);
   if (68 + executeCalldata.length > 0xfd00) return null;
   return {
-    profitToken: getAddress(profitToken),
+    profitToken: fastSolverChecksum(profitToken),
     executeCalldata,
   };
 }
@@ -262,19 +280,26 @@ export function encodeSolverBatchCalldata(
   items: readonly CompiledSolverBatchItem[],
   gasCap = SOLVER_BATCH_ITEM_GAS_CAP,
 ): string {
-  const chunks: Uint8Array[] = [getBytes("0xba7c1000")];
-  for (const item of items) {
-    chunks.push(
-      getBytes(
-        ABI.encode(
-          ["address", "uint256", "uint256"],
-          [item.profitToken, gasCap, BigInt(item.executeCalldata.length)],
-        ),
-      ),
-    );
-    chunks.push(item.executeCalldata);
+  const gasBytes = uint256ToBytes(gasCap);
+  let totalLen = 4;
+  for (let i = 0; i < items.length; i++) {
+    totalLen += 96 + items[i]!.executeCalldata.length;
   }
-  return concat(chunks);
+  const out = new Uint8Array(totalLen);
+  out[0] = 0xba;
+  out[1] = 0x7c;
+  out[2] = 0x10;
+  out[3] = 0x00;
+  let offset = 4;
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]!;
+    out.set(addressToBytes(item.profitToken), offset + 12);
+    out.set(gasBytes, offset + 32);
+    out.set(uint256ToBytes(BigInt(item.executeCalldata.length)), offset + 64);
+    out.set(item.executeCalldata, offset + 96);
+    offset += 96 + item.executeCalldata.length;
+  }
+  return hexlify(out);
 }
 
 export interface DecodedSolverBatchOutcome {

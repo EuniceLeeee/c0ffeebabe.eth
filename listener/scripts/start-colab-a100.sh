@@ -215,7 +215,26 @@ if (( CLEAN_STALE == 1 )); then
     for name in "${existing_names[@]}"; do
       if [[ "$name" == "__ORPHAN__" ]]; then
         echo "[colab-a100-start] cleaning unnamed/orphaned active Colab session..." >&2
-        "$COLAB_BIN" "${COLAB_GLOBAL_ARGS[@]}" stop </dev/null || true
+        if [[ "$(basename "$COLAB_BIN")" != "fake-colab" && -x "/home/eunice/.local/share/colab-cli-venv/bin/python3" ]]; then
+          printf '%s\n' "$sess_out" | /home/eunice/.local/share/colab-cli-venv/bin/python3 -c '
+import re, sys
+from colab_cli.auth import AuthProvider
+from colab_cli.common import state
+auth_mode = sys.argv[1]
+cfg_path = sys.argv[2]
+state.auth_provider = AuthProvider.ADC if auth_mode == "adc" else AuthProvider.OAUTH2
+if cfg_path:
+    state.config_path = cfg_path
+for line in sys.stdin:
+    m = re.match(r"^\[\?\]\s+(\S+)\s+\|\s+Hardware:", line.strip())
+    if m:
+        try:
+            state.client.unassign(m.group(1))
+        except Exception:
+            pass
+' "$AUTH_MODE" "$CONFIG_PATH" >/dev/null 2>&1 || true
+        fi
+        "$COLAB_BIN" "${COLAB_GLOBAL_ARGS[@]}" stop </dev/null >/dev/null 2>&1 || true
       elif [[ "$name" == "$SESSION_NAME" || "$name" == mev-dql-* ]]; then
         echo "[colab-a100-start] cleaning stale session '${name}' before startup..." >&2
         stop_named_session "$name" >&2 || true
@@ -266,6 +285,9 @@ while (( attempt <= max_attempts )); do
     if (( HIGH_MEM == 1 )); then
       new_args+=(--high-mem)
     fi
+  elif [[ "$GPU_TYPE" == "CPU-HM" ]]; then
+    new_args=(new -s "$SESSION_NAME" --high-mem)
+    max_attempts=1
   elif [[ "$GPU_TYPE" != "A100" ]]; then
     new_args=(new -s "$SESSION_NAME" --gpu "$GPU_TYPE")
     if (( HIGH_MEM == 1 )); then
@@ -273,16 +295,17 @@ while (( attempt <= max_attempts )); do
     fi
     max_attempts=1
   else
+    # Burst priority ladder (pure CPU/RAM DuckDB workload): TPU-V6E1 -> TPU-V5E1 -> L4 -> CPU-HM
     case "$attempt" in
       1)
-        cur_gpu="TPU-V5E1"
-        cur_hm="true"
-        new_args=(new -s "$SESSION_NAME" --tpu v5e1)
-        ;;
-      2)
         cur_gpu="TPU-V6E1"
         cur_hm="true"
         new_args=(new -s "$SESSION_NAME" --tpu v6e1)
+        ;;
+      2)
+        cur_gpu="TPU-V5E1"
+        cur_hm="true"
+        new_args=(new -s "$SESSION_NAME" --tpu v5e1)
         ;;
       3)
         cur_gpu="L4"
@@ -336,9 +359,10 @@ while (( attempt <= max_attempts )); do
     sessions_after="$("$COLAB_BIN" "${COLAB_GLOBAL_ARGS[@]}" sessions </dev/null 2>&1)" || sess_after_rc=$?
     if (( sess_after_rc == 0 )) && session_is_active "$SESSION_NAME" "$sessions_after"; then
       if (( is_fake_colab == 0 )) && [[ "${MEV_COLAB_ALLOW_NON_US:-0}" != "1" ]]; then
+        region_re="${MEV_COLAB_REGION_REGEX:-(^|-)use4[a-z0-9]}"
         session_endpoint="$(printf '%s\n' "$sessions_after" | awk -v target="[${SESSION_NAME}]" '$1 == target { print $2; exit }')"
-        if [[ -n "$session_endpoint" ]] && [[ ! "$session_endpoint" =~ (^|-)(use|usc)[0-9] ]]; then
-          echo "[colab-a100-start] non-US-East/Central endpoint '${session_endpoint}' for '${SESSION_NAME}' (draw ${region_draw}/${max_region_redraws}); stopping and redrawing for use*/usc*..." >&2
+        if [[ -n "$session_endpoint" ]] && [[ ! "$session_endpoint" =~ $region_re ]]; then
+          echo "[colab-a100-start] endpoint '${session_endpoint}' outside target region (${region_re}) for '${SESSION_NAME}' (draw ${region_draw}/${max_region_redraws}); stopping and redrawing for us-east4..." >&2
           "$COLAB_BIN" "${COLAB_GLOBAL_ARGS[@]}" stop -s "$SESSION_NAME" </dev/null >/dev/null 2>&1 || stop_named_session "$SESSION_NAME" >/dev/null 2>&1 || true
           region_draw=$((region_draw + 1))
           continue

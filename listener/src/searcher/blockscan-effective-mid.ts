@@ -146,6 +146,8 @@ export function isPartialFillQuote(amountIn: bigint | null | undefined, amountSp
 type RankingCause="prefixOnly"|"executionSubscriptionOnly"|"both"|"poolUnchanged";
 interface RankingEntry { readonly hint:EffectiveHistoricalRankingHint; readonly prefix:readonly string[]; readonly edge:TokenEdge; readonly cause:RankingCause }
 interface RankingState { readonly edges:readonly TokenEdge[]; readonly byId:ReadonlyMap<string,RankingEntry>;
+  readonly previousById?:WeakRef<ReadonlyMap<string,RankingEntry>>;
+  readonly inspectedEdgeIds?:readonly string[];
   /** One anchored SQL native read only. Never registered in the generic locally issued receipt set. */
   readonly restoredPoolOrigins?:ReadonlyMap<string,EffectiveMidRow>;
   /** Last authenticated samples used ONLY to request an entire prefix at another source. Never current lineage. */
@@ -206,6 +208,16 @@ export function effectiveHistoricalRankingById(
 ): ReadonlyMap<string, { readonly hint: EffectiveHistoricalRankingHint; readonly edge: TokenEdge }> | undefined {
   const state = rankingState.get(snapshot);
   return state?.edges === edges ? state.byId : undefined;
+}
+export function effectiveHistoricalRankingDeltaSince(
+  snapshot: EffectiveMidSnapshot,
+  edges: readonly TokenEdge[],
+  previousRankById: ReadonlyMap<string, { readonly hint: EffectiveHistoricalRankingHint; readonly edge: TokenEdge }>,
+): readonly string[] | undefined {
+  const state = rankingState.get(snapshot);
+  return state?.edges === edges && state.previousById?.deref() === previousRankById
+    ? state.inspectedEdgeIds
+    : undefined;
 }
 
 // Native changes belong to the effective producer, not to a second table scan.
@@ -884,6 +896,9 @@ export type EffectiveMidQuoteRequest = Pick<Parameters<ExactCall>[0],
   readonly source: CanonicalSource;
   readonly reference: EffectiveAmountReference;
   readonly maxInputPathHops: number;
+  /** Transport batching hint only: Family each-block refreshes are coalesced
+   * into their own smaller simulation envelopes. Never changes the quote. */
+  readonly lane?: "each-block";
 };
 export type EffectiveMidQuoteResult = Pick<RouteExactResult, "source" | "amountIn" | "amountOut"> & {
   /** The same simulated prefix can refresh historical quantities. Its route
@@ -1045,6 +1060,9 @@ export async function buildEffectiveMids(input: {
    * bootstrap/full refresh, not an empty block. Pricing references only: no
    * per-method reuse declaration. Amount-change invalidation is opt-in above. */
   readonly touchedStateKeys?: ReadonlySet<string>;
+  /** Family each-block pricing state keys (already included in touchedStateKeys).
+   * Used only to tag their quote requests for separate transport batching. */
+  readonly perBlockRefreshStateKeys?: ReadonlySet<string>;
   /** Issued by the caller only for complete forward canonical activity and
    * on-touch reusable receipts with independently clean target dependencies. */
   readonly historicalRankingPolicy?: {
@@ -1157,7 +1175,9 @@ export async function buildEffectiveMids(input: {
   const storeRow = (index: number, row: EffectiveMidRow, reused = false) => {
     const prior = rows[index];
     if (prior) {
-      byStatus[prior.status] = byStatus[prior.status]! - 1;
+      const nextCount = byStatus[prior.status]! - 1;
+      if (nextCount === 0) delete byStatus[prior.status];
+      else byStatus[prior.status] = nextCount;
       if (prior.failureEvidence === "evm-revert-observed") failedWithRevertEvidence--;
     } else settledDirections++;
     rows[index] = row;
@@ -1582,6 +1602,8 @@ export async function buildEffectiveMids(input: {
     () => new Map<string, EffectiveAmountReference[]>(),
   );
   const deferredSelfResource = new Map<string, number[]>();
+  const allowReferenceUpgrade = !canReuse || input.cascadeAmountChanges === true;
+  let upgradedTokens = 0, upgradedDirections = 0, pinnedOwnReferences = 0;
   const betterReference = (a: EffectiveAmountReference, b: EffectiveAmountReference): boolean =>
     a.amountIn > b.amountIn || (a.amountIn === b.amountIn &&
       a.path.map(row => row.edgeId).join("\n") < b.path.map(row => row.edgeId).join("\n"));
@@ -1623,7 +1645,9 @@ export async function buildEffectiveMids(input: {
     if (reference.path.length === 0) return;
     const hops = formalInputPathHops(reference.path, weth, entrySet);
     if (hops > samplingDepthLimit) return;
-    if (!references.has(token)) {
+    const primary = references.get(token);
+    const primaryHops = primary ? formalInputPathHops(primary.path, weth, entrySet) : Infinity;
+    if (!primary || (allowReferenceUpgrade && token !== weth && hops > primaryHops && reference.amountIn > primary.amountIn)) {
       const candidates = pending[hops]!;
       const prior = candidates.get(token);
       // Equal outputs use the complete edge path, independent of graph ordering
@@ -1632,11 +1656,9 @@ export async function buildEffectiveMids(input: {
         candidates.set(token, reference);
       }
       recordDisjointCandidate(sameWaveCandidates[hops]!, token, reference);
-      return;
+      if (!primary) return;
     }
     const waiting = deferredSelfResource.get(token);
-    const primary = references.get(token)!;
-    const primaryHops = formalInputPathHops(primary.path, weth, entrySet);
     if (waiting && waiting.length > 0 && hops > primaryHops) {
       if (waiting.some(idx => !referenceSharesExplicitResource(reference, work[idx]!.edge))) {
         recordDisjointCandidate(pendingDeferred[hops]!, token, reference);
@@ -1761,7 +1783,7 @@ export async function buildEffectiveMids(input: {
         !hasSimpleTokens(ref.path))return;
       const prior=proposals.get(token);
       const priorHops=prior?formalInputPathHops(prior.path,weth,entrySet):Infinity;
-      if(!prior||refHops<priorHops||(refHops===priorHops&&ref.amountIn>prior.amountIn))proposals.set(token,ref);
+      if(!prior||ref.amountIn>prior.amountIn||(ref.amountIn===prior.amountIn&&(refHops<priorHops||(refHops===priorHops&&betterReference(ref,prior)))))proposals.set(token,ref);
       const choices=paidChoices.get(token)??new Map<string,EffectiveAmountReference>();paidChoices.set(token,choices);
       const key=planKey(ref),same=choices.get(key);if(!same||ref.amountIn>same.amountIn)choices.set(key,ref);
     };
@@ -1779,15 +1801,28 @@ export async function buildEffectiveMids(input: {
     }
     for(const i of poolDirty){
       const token=work[i]!.tokenIn;
+      // Fixed route: a dirty direction keeps the input path it was last quoted
+      // with (the startup choice, including multi-hop upgrades), persisted across
+      // quiet blocks in requestedOrigins / restoredPoolOrigins.
+      const prevRow=previousRowsMap?.get(work[i]!.edgeId);
+      const originRow=(prevRow?.status==="quoted"?prevRow:undefined)??requestedOrigins?.get(work[i]!.edgeId)??oldRanking?.restoredPoolOrigins?.get(work[i]!.edgeId);
+      const own=originRow?.status==="quoted"?rowAmountReferences.get(originRow):undefined;
+      if(own&&token!==weth&&own.path.length&&formalInputPathHops(own.path,weth,entrySet)<=samplingDepthLimit&&
+        own.path[0]!.tokenIn===weth&&own.path[0]!.amountIn===referenceWethInput&&own.path[own.path.length-1]!.tokenOut===token&&
+        own.path.every(s=>edges.has(s.edgeId)&&!input.disabledEdgeIds?.has(s.edgeId)&&!edges.get(s.edgeId)!.leavesStandingPosition)&&
+        hasSimpleTokens(own.path)&&!referenceSharesExplicitResource(own,work[i]!.edge)){
+        const choices=paidChoices.get(token)??new Map<string,EffectiveAmountReference>();paidChoices.set(token,choices);
+        const key=planKey(own),same=choices.get(key);if(!same||own.amountIn>same.amountIn)choices.set(key,own);
+        proposedRefByIndex.set(i,own);proposedAt[0]!.push(i);pinnedOwnReferences++;
+        continue;
+      }
       let p=proposals.get(token);
       if(p&&referenceSharesExplicitResource(p,work[i]!.edge)){
-        const pHops = formalInputPathHops(p.path, weth, entrySet);
-        const minHops = pHops;
         p=[...(paidChoices.get(token)?.values()??[])]
-          .filter(r=>formalInputPathHops(r.path,weth,entrySet)>=minHops && !referenceSharesExplicitResource(r,work[i]!.edge))
+          .filter(r=>!referenceSharesExplicitResource(r,work[i]!.edge))
           .sort((a,b)=>{
-            const da=formalInputPathHops(a.path,weth,entrySet),db=formalInputPathHops(b.path,weth,entrySet);
-            return da-db||(b.amountIn>a.amountIn?1:b.amountIn<a.amountIn?-1:0);
+            if(a.amountIn!==b.amountIn)return b.amountIn>a.amountIn?1:-1;
+            return formalInputPathHops(a.path,weth,entrySet)-formalInputPathHops(b.path,weth,entrySet);
           })[0];
       }
       if(p){proposedRefByIndex.set(i,p);proposedAt[0]!.push(i);}
@@ -1861,21 +1896,44 @@ export async function buildEffectiveMids(input: {
   for (let depth = startWave; depth <= samplingDepthLimit; depth++) {
     const planningStartedAt = diagnostic ? performance.now() : 0;
     let layer: number[];
+    let layerHasUpgrades = false;
     if (depth < 0) {
       layer = [...wethPrepIndices];
       if (poolPlan) layer = layer.filter(i => !rows[i]);
     } else {
       layer = depth === 0 ? (usePrepStep ? [...wethNonPrepIndices] : [...wethAll]) : [];
       for (const [token, reference] of pending[depth]!) {
-        if (!references.has(token)) {
+        const current = references.get(token);
+        if (!current) {
           references.set(token, reference);
+          for (const index of workByToken.get(token) ?? []) layer.push(index);
+        } else if (allowReferenceUpgrade && token !== weth && reference.amountIn > current.amountIn) {
+          recordDisjointCandidate(pendingDeferred[depth]!, token, current);
+          for (const alt of sameWaveFallbacks.get(token) ?? []) {
+            recordDisjointCandidate(pendingDeferred[depth]!, token, alt);
+          }
+          sameWaveFallbacks.delete(token);
+          references.set(token, reference);
+          upgradedTokens++;
+          layerHasUpgrades = true;
           for (const index of workByToken.get(token) ?? []) layer.push(index);
         }
       }
       for (const [token, cands] of sameWaveCandidates[depth]!) {
+        const primary = references.get(token);
+        if (primary && formalInputPathHops(primary.path, weth, entrySet) < depth) {
+          const waiting = deferredSelfResource.get(token);
+          if (waiting && waiting.length > 0) {
+            for (const cand of cands) {
+              if (waiting.some(idx => !referenceSharesExplicitResource(cand, work[idx]!.edge))) {
+                recordDisjointCandidate(pendingDeferred[depth]!, token, cand);
+              }
+            }
+          }
+          continue;
+        }
         if (cands.length > 1) {
           const sorted = [...cands].sort((a, b) => (betterReference(a, b) ? -1 : 1));
-          const primary = references.get(token);
           const alts = sorted.filter(c => c !== primary);
           if (alts.length > 0) sameWaveFallbacks.set(token, alts);
         }
@@ -1886,6 +1944,7 @@ export async function buildEffectiveMids(input: {
         for (const cand of sortedCross) {
           if (!mergedCross.includes(cand)) mergedCross.push(cand);
         }
+        mergedCross.sort((a, b) => (betterReference(a, b) ? -1 : 1));
         deferredFallbacks.set(token, mergedCross);
         const waiting = deferredSelfResource.get(token);
         if (waiting && waiting.length > 0) {
@@ -1908,6 +1967,7 @@ export async function buildEffectiveMids(input: {
       }
     }
     // Preserve graph order within a layer, including preparation/dispatch order.
+    if (layerHasUpgrades) layer = [...new Set(layer)];
     layer.sort((a, b) => a - b);
     const activeLayer: number[] = [];
     const fresh: number[] = [];
@@ -1917,32 +1977,28 @@ export async function buildEffectiveMids(input: {
       const token = item.tokenIn;
       let reference: EffectiveAmountReference | undefined = references.get(token) ?? proposedRefByIndex.get(index) ?? proposals.get(token);
       if (!reference || referenceSharesExplicitResource(reference, item.edge)) {
-        const baseHops = reference ? formalInputPathHops(reference.path, weth, entrySet) : 0;
         const sameWaveAlt = reference
           ? sameWaveFallbacks.get(token)?.find(cand => !referenceSharesExplicitResource(cand, item.edge))
           : undefined;
         const crossHopAlt = deferredFallbacks.get(token)?.find(
           crossRef =>
-            formalInputPathHops(crossRef.path, weth, entrySet) > baseHops &&
+            crossRef !== reference &&
             !referenceSharesExplicitResource(crossRef, item.edge),
         );
         const validCrossHop = sameWaveAlt ??
           crossHopAlt ??
           (poolPlan
             ? [...(paidChoices.get(token)?.values() ?? [])]
-                .filter(r => {
-                  const rHops = formalInputPathHops(r.path, weth, entrySet);
-                  const minHops = baseHops;
-                  return rHops >= minHops && !referenceSharesExplicitResource(r, item.edge);
-                })
+                .filter(r => !referenceSharesExplicitResource(r, item.edge))
                 .sort((a, b) => {
-                  const da = formalInputPathHops(a.path, weth, entrySet), db = formalInputPathHops(b.path, weth, entrySet);
-                  return da - db || (b.amountIn > a.amountIn ? 1 : b.amountIn < a.amountIn ? -1 : 0);
+                  if (a.amountIn !== b.amountIn) return b.amountIn > a.amountIn ? 1 : -1;
+                  return formalInputPathHops(a.path, weth, entrySet) - formalInputPathHops(b.path, weth, entrySet);
                 })[0]
             : undefined);
         if (validCrossHop) {
           reference = validCrossHop;
         } else {
+          if (rows[index] !== undefined) continue;
           if (!poolPlan && depth < samplingDepthLimit) {
             const waiting = deferredSelfResource.get(token);
             if (waiting) waiting.push(index); else deferredSelfResource.set(token, [index]);
@@ -1953,7 +2009,12 @@ export async function buildEffectiveMids(input: {
           continue;
         }
       }
-      frontierDirections++;
+      if (rows[index] !== undefined) {
+        if (item.reference && reference.amountIn <= item.reference.amountIn) continue;
+        upgradedDirections++;
+      } else {
+        frontierDirections++;
+      }
       activeLayer.push(index);
       const bridge = bridges.has(item.edgeId) ? rankingCandidates.get(index) : undefined;
       if (bridge && !closed()) {
@@ -2009,11 +2070,12 @@ export async function buildEffectiveMids(input: {
         if(focused)poolDispatches++;
         let alternatives:EffectiveAmountReference[]|undefined,blocked:Set<string>|undefined;
         for(;;){
-          const request:EffectiveMidQuoteRequest={edge:item.edge,amountIn:item.amountIn!,reference:item.reference!,control,source,maxInputPathHops};
+          const request:EffectiveMidQuoteRequest={edge:item.edge,amountIn:item.amountIn!,reference:item.reference!,control,source,maxInputPathHops,
+            ...(input.perBlockRefreshStateKeys?.has(stateKeyFor(item.edgeId,item.edge))?{lane:"each-block" as const}:{})};
           const observation={revertedResults:0};quoteCallsStarted++;
           try {
             const result=await observeAdapterRequests(observation,()=>input.quote(request));
-            if(focused&&request.reference.path.length&&!result.inputReference)throw new Error("pool refresh lacks current-source prefix receipts");
+            if(focused&&item.edge.executionVerification==="startup-simulation"&&request.reference.path.length&&!result.inputReference)throw new Error("pool refresh lacks current-source prefix receipts");
             accept(index,result);break;
           } catch(error){
             const id=focused&&!closed()&&startupFailedFundingEdge(error,request);
@@ -2023,8 +2085,9 @@ export async function buildEffectiveMids(input: {
             alternatives??=[...(paidChoices.get(item.edge.tokenIn.toLowerCase())?.values()??[])]
               .filter(r=>!referenceSharesExplicitResource(r,item.edge))
               .sort((a,b)=>{
+                if(a.amountIn!==b.amountIn)return a.amountIn>b.amountIn?1:-1;
                 const da=formalInputPathHops(a.path,weth,entrySet),db=formalInputPathHops(b.path,weth,entrySet);
-                return db-da||(a.amountIn>b.amountIn?1:a.amountIn<b.amountIn?-1:0);
+                return db-da||(betterReference(a,b)?1:-1);
               });
             let alt:EffectiveAmountReference|undefined;
             while(alternatives.length&&!closed()){
@@ -2161,6 +2224,12 @@ export async function buildEffectiveMids(input: {
     rankingState.set(snapshot, {
       edges: graphEdges,
       byId: rankOnly,
+      ...(fastPoolCarryIndices !== undefined && oldRanking !== undefined
+        ? {
+            previousById: new WeakRef(oldRanking.byId),
+            inspectedEdgeIds: Object.freeze(fastPoolCarryIndices.map(i => work[i]!.edgeId)),
+          }
+        : {}),
       ...(requestedOrigins ? { requestedOrigins } : {}),
       ...steadyFields,
     });
@@ -2252,6 +2321,7 @@ export async function buildEffectiveMids(input: {
             unfunded:[...poolDirty].filter(i=>rows[i]?.status==="missing-valuation").length}}:{}),
           wallMs, setupMs: diagnostic.setupMs, progressCallbackMs: diagnostic.progressCallbackMs,
           assemblyMs: diagnostic.assemblyMs, unattributedMs: Math.max(0, wallMs - measuredMs),
+          referenceUpgrades: { tokens: upgradedTokens, directions: upgradedDirections, pinnedOwn: pinnedOwnReferences },
           waves: diagnostic.waves, carry,
           historicalRanking:{only:rankOnly.size,...rankCauses,protectedBridges:fastPoolCarryIndices!==undefined?0:rankingCandidates.size-rankOnly.size},
         })}`);

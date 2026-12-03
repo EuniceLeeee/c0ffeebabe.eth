@@ -436,4 +436,10 @@ test("selectSessionVariantOrder prioritizes owned preferred variant and drops su
   assert.deepEqual(selectSessionVariantOrder(["v1", "v2"], "stale-old-key"), ["v1", "v2"]);
   assert.deepEqual(selectSessionVariantOrder([], "stale-old-key"), []);
   assert.deepEqual(selectSessionVariantOrder(undefined, "v1"), [undefined]);
+  const h1 = "1".repeat(64);
+  const h2 = "2".repeat(64);
+  assert.deepEqual(
+    selectSessionVariantOrder([`sql-source-template:v1:${h1}`, `sql-source-template:v1:${h2}`], `sql-trial:v1:${h2}:0xabcd`),
+    [`sql-source-template:v1:${h2}`, `sql-source-template:v1:${h1}`],
+  );
 });

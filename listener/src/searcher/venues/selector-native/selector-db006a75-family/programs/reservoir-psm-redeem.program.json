@@ -1,0 +1,247 @@
+{
+  "format": "selector-program/v1",
+  "id": "reservoir-psm-redeem",
+  "route": {
+    "protocolAction": "redeem"
+  },
+  "callerOnlyError": "reservoir psm redeem pays executor only",
+  "debitMaximum": {
+    "runtime": "amountIn"
+  },
+  "unchangedExternalTokens": true,
+  "unchangedNative": true,
+  "steps": [
+    {
+      "id": "checkRusd",
+      "static": true,
+      "call": {
+        "target": "$target",
+        "signature": "function rusd() view returns (address)",
+        "args": [],
+        "save": {
+          "rusdToken": 0
+        }
+      }
+    },
+    {
+      "id": "readUnderlyingDecimals",
+      "static": true,
+      "call": {
+        "target": "$route.tokenOut",
+        "signature": "function decimals() view returns (uint8)",
+        "args": [],
+        "save": {
+          "underlyingDecimals": 0
+        }
+      }
+    },
+    {
+      "id": "scaleMath",
+      "math": {
+        "model": "psmScale",
+        "inputs": {
+          "amountIn": {
+            "runtime": "amountIn"
+          },
+          "decimals": {
+            "runtime": "underlyingDecimals"
+          }
+        },
+        "outputs": {
+          "validDec": "validDec",
+          "rawAmount": "rawAmount",
+          "usedAmountIn": "usedAmountIn"
+        },
+        "checks": [
+          {
+            "left": {
+              "runtime": "validDec"
+            },
+            "operator": "eq",
+            "right": 1
+          },
+          {
+            "left": {
+              "runtime": "rawAmount"
+            },
+            "operator": "gte",
+            "right": 1
+          }
+        ]
+      }
+    },
+    {
+      "id": "approveRusd",
+      "call": {
+        "target": "$route.tokenIn",
+        "signature": "function approve(address, uint256) returns (bool)",
+        "args": [
+          "$target",
+          {
+            "runtime": "usedAmountIn"
+          }
+        ]
+      }
+    },
+    {
+      "id": "redeem",
+      "call": {
+        "target": "$target",
+        "signature": "function redeem(uint256)",
+        "args": [
+          {
+            "runtime": "rawAmount"
+          }
+        ]
+      }
+    },
+    {
+      "id": "clearRusdApproval",
+      "call": {
+        "target": "$route.tokenIn",
+        "signature": "function approve(address, uint256) returns (bool)",
+        "args": [
+          "$target",
+          0
+        ]
+      }
+    }
+  ],
+  "creditAccount": "$recipient",
+  "runtimeMath": {
+    "version": 1,
+    "entries": {
+      "psmScale": {
+        "model": "reservoir-psm:scale",
+        "version": 1
+      }
+    },
+    "models": [
+      {
+        "id": "reservoir-psm:scale",
+        "version": 1,
+        "inputs": [
+          "amountIn",
+          "decimals"
+        ],
+        "outputs": [
+          "validDec",
+          "rawAmount",
+          "usedAmountIn"
+        ],
+        "operations": [
+          {
+            "name": "is6",
+            "op": "eq",
+            "left": {
+              "input": "decimals"
+            },
+            "right": {
+              "constant": "6"
+            }
+          },
+          {
+            "name": "is8",
+            "op": "eq",
+            "left": {
+              "input": "decimals"
+            },
+            "right": {
+              "constant": "8"
+            }
+          },
+          {
+            "name": "is18",
+            "op": "eq",
+            "left": {
+              "input": "decimals"
+            },
+            "right": {
+              "constant": "18"
+            }
+          },
+          {
+            "name": "v68",
+            "op": "add",
+            "left": {
+              "local": "is6"
+            },
+            "right": {
+              "local": "is8"
+            }
+          },
+          {
+            "name": "validDec",
+            "op": "add",
+            "left": {
+              "local": "v68"
+            },
+            "right": {
+              "local": "is18"
+            }
+          },
+          {
+            "name": "s6",
+            "op": "mul",
+            "left": {
+              "local": "is6"
+            },
+            "right": {
+              "constant": "1000000000000"
+            }
+          },
+          {
+            "name": "s8",
+            "op": "mul",
+            "left": {
+              "local": "is8"
+            },
+            "right": {
+              "constant": "10000000000"
+            }
+          },
+          {
+            "name": "s68",
+            "op": "add",
+            "left": {
+              "local": "s6"
+            },
+            "right": {
+              "local": "s8"
+            }
+          },
+          {
+            "name": "scale",
+            "op": "add",
+            "left": {
+              "local": "s68"
+            },
+            "right": {
+              "local": "is18"
+            }
+          },
+          {
+            "name": "rawAmount",
+            "op": "div",
+            "left": {
+              "input": "amountIn"
+            },
+            "right": {
+              "local": "scale"
+            }
+          },
+          {
+            "name": "usedAmountIn",
+            "op": "mul",
+            "left": {
+              "local": "rawAmount"
+            },
+            "right": {
+              "local": "scale"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

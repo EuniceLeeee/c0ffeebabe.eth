@@ -1,5 +1,5 @@
 import { StateCallAbortedError } from "../shared/state/state-backend.js";
-import { readBlockScanObservedHeader } from "./blockscan-observed-header.js";
+import { readBlockScanObservedHeader, type BlockScanObservedHeader } from "./blockscan-observed-header.js";
 import { RethTransportScheduler, type RethTransportLoad, type RethTransportAttempt,
   type RethTransportRetryState } from "./reth-transport-scheduler.js";
 import { EthSimulateV1Simulator, type StartupPrefixExecutionResult } from "./simulator/eth-simulate-v1.js";
@@ -10,6 +10,8 @@ import type { CanonicalSource } from "./venues/adapter-request-program.js";
 
 export type StartupNodeInvocation = StartupPrefixInput & {
   source: CanonicalSource; control: AdapterWorkControl; callerAuthority: CentralCallerAuthority;
+  /** Batching hint: Family each-block refreshes coalesce into their own smaller envelopes. */
+  lane?: "each-block";
 };
 export type StartupNodeSimulation = ((input: StartupNodeInvocation) => Promise<StartupPrefixExecutionResult & {
   simulationMs: number; nodeQueueMs: number;
@@ -33,6 +35,8 @@ export function createStartupNodeSimulation(input: {
   rpcUrl: string; chainId: bigint; executor: string; transactionOrigin: string;
   executorRuntimeCode?: BotVmRuntimeCode; rawExecutionEntry?: boolean;
   scheduler: RethTransportScheduler; requestsPerSecond?: number;
+  /** Optional reuse of an already hash-verified header observed in this runtime pass. */
+  getVerifiedHeader?: (source: CanonicalSource) => BlockScanObservedHeader | undefined;
   /** A bounded historical caller can account for every physical attempt, including retries. */
   beforeRpc?: (method: "eth_getBlockByNumber" | "eth_simulateV1") => void;
 }): StartupNodeSimulation {
@@ -110,10 +114,39 @@ export function createStartupNodeSimulation(input: {
   const coalescedByKey = new Map<string, CoalescedGroup>();
   const MAX_ENVELOPE_ITEMS = 90;
 
+  const hotItemsPerCallRaw = process.env.SEARCHER_STARTUP_BATCH_HOT_ITEMS_PER_CALL;
+  const hotItemsPerCall =
+    hotItemsPerCallRaw !== undefined && /^[1-9]\d*$/.test(hotItemsPerCallRaw)
+      ? Math.max(2, Math.min(30, Number(hotItemsPerCallRaw)))
+      : undefined;
+  // Family each-block refreshes: own coalescing group, smaller envelopes so the
+  // fixed per-block set fans out across parallel eth_simulateV1 requests.
+  const boundedEnvInt = (raw: string | undefined, fallback: number, min: number, max: number) =>
+    raw !== undefined && /^[1-9]\d*$/.test(raw) ? Math.max(min, Math.min(max, Number(raw))) : fallback;
+  const eachBlockItemsPerCall = boundedEnvInt(process.env.SEARCHER_EACH_BLOCK_BATCH_ITEMS_PER_CALL, 8, 2, 30);
+  const eachBlockCallsPerSim = boundedEnvInt(process.env.SEARCHER_EACH_BLOCK_BATCH_CALLS_PER_SIM, 2, 1, 3);
+  const envelopeDiagnostics = process.env.SEARCHER_STATE_LATENCY_DIAGNOSTICS === "1";
+  const logEnvelope = (lane: string, source: CanonicalSource, items: readonly PendingBatchItem[],
+    perCall: number | undefined, simMs: number, finishedAt: number, ok: boolean) => {
+    if (!envelopeDiagnostics) return;
+    try {
+      let firstStartedAt = Infinity;
+      for (const it of items) if (it.startedAt < firstStartedAt) firstStartedAt = it.startedAt;
+      console.log(`[searcher/startup-batch-envelope] ${JSON.stringify({
+        sourceBlock: source.number, lane, items: items.length,
+        itemsPerCall: perCall ?? null, ok,
+        simulationMs: Math.round(simMs),
+        maxQueueMs: Math.round(Math.max(0, finishedAt - firstStartedAt - simMs)),
+      })}`);
+    } catch { /* Diagnostics never affect simulation results. */ }
+  };
+
   const runEnvelope = async (
     source: CanonicalSource,
     observed: Awaited<ReturnType<typeof readBlockScanObservedHeader>>,
     items: readonly PendingBatchItem[],
+    itemsPerCallOverride?: number,
+    lane = "default",
   ): Promise<void> => {
     const live = items.filter((it) => !it.settled && !it.signal.aborted);
     if (live.length === 0) return;
@@ -145,7 +178,9 @@ export function createStartupNodeSimulation(input: {
           simulationMs: simMs,
           nodeQueueMs: Math.max(0, performance.now() - single.startedAt - simMs),
         });
+        logEnvelope(lane, source, live, undefined, simMs, performance.now(), true);
       } catch (err) {
+        logEnvelope(lane, source, live, undefined, simMs, performance.now(), false);
         if (!single.settled) {
           single.settled = true;
           single.reject(err);
@@ -187,6 +222,7 @@ export function createStartupNodeSimulation(input: {
             inputs,
             { source, header: observed },
             { signal: envController.signal, deadlineAtMs: maxDeadline },
+            itemsPerCallOverride,
           );
         } finally {
           simMs += performance.now() - t0;
@@ -203,7 +239,9 @@ export function createStartupNodeSimulation(input: {
           nodeQueueMs: Math.max(0, finishedAt - item.startedAt - simMs),
         });
       }
+      logEnvelope(lane, source, live, itemsPerCallOverride, simMs, finishedAt, true);
     } catch (err) {
+      logEnvelope(lane, source, live, itemsPerCallOverride, simMs, performance.now(), false);
       for (const item of live) {
         if (item.settled) continue;
         item.settled = true;
@@ -225,10 +263,12 @@ export function createStartupNodeSimulation(input: {
   ): Promise<StartupPrefixExecutionResult & { simulationMs: number; nodeQueueMs: number }> =>
     new Promise((resolve, reject) => {
       signal.throwIfAborted();
-      let group = coalescedByKey.get(key);
+      const eachBlock = invocation.lane === "each-block";
+      const groupKey = eachBlock ? `${key}:each-block` : key;
+      let group = coalescedByKey.get(groupKey);
       if (!group) {
         group = { source, observed, items: [], scheduled: false };
-        coalescedByKey.set(key, group);
+        coalescedByKey.set(groupKey, group);
       }
       const entry: PendingBatchItem = {
         invocation,
@@ -243,16 +283,20 @@ export function createStartupNodeSimulation(input: {
       if (!group.scheduled) {
         group.scheduled = true;
         setImmediate(() => {
-          coalescedByKey.delete(key);
+          coalescedByKey.delete(groupKey);
           const all = group!.items;
-          const callsPerSim = Math.max(1, Math.min(3, Number(group!.observed.gasLimit / 16_777_216n)));
-          const envCap = Math.min(MAX_ENVELOPE_ITEMS, callsPerSim * 30);
+          const gasCalls = Math.max(1, Math.min(3, Number(group!.observed.gasLimit / 16_777_216n)));
+          const callsPerSim = eachBlock ? Math.min(gasCalls, eachBlockCallsPerSim) : gasCalls;
+          const perCall = eachBlock
+            ? eachBlockItemsPerCall
+            : hotItemsPerCall !== undefined && all.length <= 512 ? hotItemsPerCall : 30;
+          const envCap = Math.min(MAX_ENVELOPE_ITEMS, callsPerSim * perCall);
           const envelopes: PendingBatchItem[][] = [];
           for (let i = 0; i < all.length; i += envCap) {
             envelopes.push(all.slice(i, i + envCap));
           }
           for (const env of envelopes) {
-            void runEnvelope(group!.source, group!.observed, env);
+            void runEnvelope(group!.source, group!.observed, env, perCall, eachBlock ? "each-block" : "default");
           }
         });
       }
@@ -277,10 +321,19 @@ export function createStartupNodeSimulation(input: {
       const key = `${source.number}:${source.hash.toLowerCase()}:${source.generation}`;
       if (headerKey !== key || !header) {
         headerKey = key;
-        const current = dispatch(signal, "header", () => readBlockScanObservedHeader(input.rpcUrl, input.chainId, source.number,
-          { signal, deadlineAtMs: control.deadlineAtMs! }));
-        header = current;
-        void current.catch(() => { if (header === current) header = undefined; });
+        const preverified = input.getVerifiedHeader?.(source);
+        if (
+          preverified !== undefined &&
+          preverified.number === source.number &&
+          preverified.hash.toLowerCase() === source.hash.toLowerCase()
+        ) {
+          header = Promise.resolve(preverified);
+        } else {
+          const current = dispatch(signal, "header", () => readBlockScanObservedHeader(input.rpcUrl, input.chainId, source.number,
+            { signal, deadlineAtMs: control.deadlineAtMs! }));
+          header = current;
+          void current.catch(() => { if (header === current) header = undefined; });
+        }
       }
       const observed = await header;
       if (observed.hash.toLowerCase() !== source.hash.toLowerCase()) throw new Error("startup node source header mismatch");

@@ -120,7 +120,7 @@ export function createSelectorNativeRuntime(definition:SelectorNativeExecutionDe
    // The Family discovery boundary also admits the restricted, independently
    // read SQL pair profile. It has no synthetic calldata or candidate fields.
    if(!flow||!program.execution||signed)throw new Error("recipe has no state-bound execution");
-   const physical={target:candidate.target,scope:candidate.scope};
+   const physical={target:candidate.target,scope:candidate.scope,requestedDirection:candidate.requestedDirection};
    const env={...physical,candidate:physical,source,executor,transactionOrigin,
     executionPolicy:{executionRoundingRawUnits},familyId:family,programLineage:lineage};
    return {...env,candidate:spec?.candidate===undefined?physical:values.evaluate(spec.candidate,env)};

@@ -27,15 +27,18 @@ export function normalizeSelectorNativeCreditDefinition(raw: unknown): SelectorN
     throw new Error("selector-family Credit requires credit and pricing declarations");
   const { credit, pricing, ...execution } = author;
   const normalized = normalizeSelectorNativeExecutionDefinition({ ...execution, domain: "protocol" });
-  if (normalized.programs.length !== 1 || normalized.unsupportedReason)
-    throw new Error("selector-family Credit requires one complete position program");
-  if (!normalized.programs[0]!.execution || !normalized.programs[0]!.binding?.flow)
-    throw new Error("selector-family Credit requires explicit position execution and active binding proof");
-  if (Object.hasOwn(normalized.programs[0]!.values?.constants ?? {}, POLICY_BINDING))
-    throw new Error("selector-family Credit policy binding is compiler-owned");
+  if (normalized.programs.length < 1 || normalized.unsupportedReason)
+    throw new Error("selector-family Credit requires at least one complete position program");
+  for (const program of normalized.programs) {
+    if (!program.execution || !program.binding?.flow)
+      throw new Error("selector-family Credit requires explicit position execution and active binding proof");
+    if (Object.hasOwn(program.values?.constants ?? {}, POLICY_BINDING))
+      throw new Error("selector-family Credit policy binding is compiler-owned");
+  }
   if (!credit || credit.version !== 1 || credit.activeBehaviorProof !== "required" ||
       credit.position?.lifecycle !== "standing-position" || credit.position?.finalSafety !== "position-and-repayment-required" ||
-      credit.risk?.blocksPrefixInversion !== true || credit.risk?.proof?.profile !== "new-position-return-and-effects-v1")
+      credit.risk?.blocksPrefixInversion !== true ||
+      !["new-position-return-and-effects-v1", "standing-borrow-effects-v1"].includes(credit.risk?.proof?.profile))
     throw new Error("selector-family Credit requires active position, repayment and risk evidence");
   if (!pricing || typeof pricing !== "object" || Array.isArray(pricing) ||
       !Object.hasOwn(pricing, "flow") || !Object.hasOwn(pricing, "projection") ||
@@ -55,11 +58,23 @@ export const selectorNativeCreditFamilyId = (raw: Pick<SelectorNativeCreditDefin
  * policy digest makes every candidate/route/Ready proof sensitive to actual
  * credit semantics while optional author metadata never enters a digest. */
 export function selectorNativeCreditExecutionDefinition(raw: unknown): SelectorNativeExecutionDefinition {
-  const d = normalizeSelectorNativeCreditDefinition(raw), program = d.programs[0]!;
+  const d = normalizeSelectorNativeCreditDefinition(raw);
+  const policyDigest = hashCanonical({ credit: d.credit, pricing: d.pricing } as any);
   return normalizeSelectorNativeExecutionDefinition({ format: d.format, selector: d.selector, signature: d.signature,
-    domain: "protocol", ...(d.activation ? { activation: d.activation } : {}), programs: [{ ...program,
-      values: { ...program.values, constants: { ...program.values?.constants,
-        [POLICY_BINDING]: hashCanonical({ credit: d.credit, pricing: d.pricing } as any) } } }] });
+    domain: "protocol", ...(d.activation ? { activation: d.activation } : {}),
+    programs: d.programs.map(program => ({ ...program,
+      values: { ...program.values, constants: { ...program.values?.constants, [POLICY_BINDING]: policyDigest } } })) });
+}
+const cachedCreditExecutionDefinitions = new WeakMap<object, SelectorNativeExecutionDefinition>();
+export function sqlExecutionDefinitionForModule(
+  raw: SelectorNativeExecutionDefinition | SelectorNativeCreditDefinition,
+): SelectorNativeExecutionDefinition {
+  if (raw.domain !== "credit") return raw;
+  const cached = cachedCreditExecutionDefinitions.get(raw);
+  if (cached) return cached;
+  const converted = selectorNativeCreditExecutionDefinition(raw);
+  if (Object.isFrozen(raw)) cachedCreditExecutionDefinitions.set(raw, converted);
+  return converted;
 }
 export function compileSelectorNativeCreditDiscovery(raw: unknown) {
   const d = normalizeSelectorNativeCreditDefinition(raw), base = compileSelectorNativeDiscovery(selectorNativeCreditExecutionDefinition(d));

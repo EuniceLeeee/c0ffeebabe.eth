@@ -1,0 +1,441 @@
+{
+  "format": "selector-family/v2",
+  "selector": "0xc3b35a7e",
+  "signature": "function withdrawTo(address, address, uint256)",
+  "domain": "protocol",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_C3B35A7E_ENABLED"
+  },
+  "directState": {
+    "pool": "edge.poolAddress",
+    "assets": [
+      "edge.tokenIn",
+      "edge.tokenOut"
+    ],
+    "watch": "pool-touch",
+    "on": [
+      "call-target",
+      "log-emitter",
+      "asset-transfer-endpoint"
+    ],
+    "unclassifiedWatch": "each-block",
+    "discoveryRuleHash": "1678b6921b39df649356ffe5510480d731f1e4fd4714b519bd70aa0e15f3ed21"
+  },
+  "programs": [
+    {
+      "type": "independentIdentity",
+      "values": {
+        "abi": {
+          "endpointRead0": [
+            "function baseToken() view returns (address)"
+          ]
+        }
+      },
+      "binding": {
+        "flow": {
+          "version": 1,
+          "steps": [
+            {
+              "id": "identity",
+              "requirements": {
+                "transports": [
+                  "eth-call"
+                ]
+              },
+              "requests": [
+                {
+                  "id": "identity:ep0",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "endpointRead0",
+                      "baseToken()",
+                      []
+                    ]
+                  },
+                  "completion": "return-data"
+                }
+              ],
+              "decode": [
+                {
+                  "let": "r",
+                  "value": {
+                    "ep0": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            {
+                              "op": "decodeCanonical",
+                              "args": [
+                                "endpointRead0",
+                                "baseToken()",
+                                {
+                                  "op": "get",
+                                  "args": [
+                                    {
+                                      "op": "returned",
+                                      "args": [
+                                        "identity:ep0"
+                                      ]
+                                    },
+                                    "data"
+                                  ]
+                                },
+                                0
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "return": {
+                    "direction": "comet-base-withdraw",
+                    "tokenIn": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            "$target"
+                          ]
+                        }
+                      ]
+                    },
+                    "tokenOut": "$r.ep0"
+                  }
+                }
+              ]
+            }
+          ],
+          "result": "$steps.identity"
+        },
+        "descriptor": {
+          "direction": "comet-base-withdraw",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$binding.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$binding.tokenOut"
+            ]
+          }
+        }
+      },
+      "checks": [
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenIn",
+              "$scope.tokenIn"
+            ]
+          },
+          "error": "identity input differs from edge"
+        },
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenOut",
+              "$scope.tokenOut"
+            ]
+          },
+          "error": "identity output differs from edge"
+        }
+      ]
+    },
+    {
+      "type": "execution",
+      "resourceValues": {
+        "inputs": [
+          "sqlEdge"
+        ]
+      },
+      "routes": {
+        "directions": [
+          {
+            "id": "comet-base-withdraw",
+            "enabled": true,
+            "tokenIn": "$descriptor.tokenIn",
+            "tokenOut": "$descriptor.tokenOut",
+            "taxonomy": {
+              "slotKind": "protocol",
+              "protocolAction": "unwrap"
+            }
+          }
+        ],
+        "resource": {
+          "target": "$descriptor.target"
+        }
+      },
+      "execution": {
+        "version": 2,
+        "requireCanonicalSource": true,
+        "settlement": {
+          "directOutput": true
+        },
+        "protectedAddresses": [
+          "$target",
+          "$route.tokenIn",
+          "$route.tokenOut"
+        ],
+        "steps": [
+          {
+            "id": "baseCheck",
+            "static": true,
+            "call": {
+              "target": "$target",
+              "signature": "function baseToken() view returns (address)",
+              "args": [],
+              "save": {
+                "baseAddr": 0
+              }
+            }
+          },
+          {
+            "id": "availBal",
+            "static": true,
+            "call": {
+              "target": "$route.tokenIn",
+              "signature": "function balanceOf(address) view returns (uint256)",
+              "args": [
+                "$executor"
+              ],
+              "save": {
+                "userBal": 0
+              }
+            }
+          },
+          {
+            "id": "verifyAndClamp",
+            "math": {
+              "model": "verifyAndClampComet",
+              "inputs": {
+                "baseAddr": {
+                  "runtime": "baseAddr"
+                },
+                "expectedBase": {
+                  "op": "uint",
+                  "args": [
+                    "$route.tokenOut"
+                  ]
+                },
+                "targetAddr": {
+                  "op": "uint",
+                  "args": [
+                    "$target"
+                  ]
+                },
+                "expectedIn": {
+                  "op": "uint",
+                  "args": [
+                    "$route.tokenIn"
+                  ]
+                },
+                "amountIn": {
+                  "runtime": "amountIn"
+                },
+                "userBal": {
+                  "runtime": "userBal"
+                }
+              },
+              "outputs": {
+                "okB": "okB",
+                "okT": "okT",
+                "withdrawAmt": "withdrawAmt"
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "okB"
+                  },
+                  "operator": "eq",
+                  "right": 1
+                },
+                {
+                  "left": {
+                    "runtime": "okT"
+                  },
+                  "operator": "eq",
+                  "right": 1
+                },
+                {
+                  "left": {
+                    "runtime": "withdrawAmt"
+                  },
+                  "operator": "gte",
+                  "right": 1
+                }
+              ]
+            }
+          },
+          {
+            "id": "withdraw",
+            "call": {
+              "target": "$target",
+              "signature": "function withdrawTo(address, address, uint256)",
+              "args": [
+                "$recipient",
+                "$route.tokenOut",
+                {
+                  "runtime": "withdrawAmt"
+                }
+              ]
+            }
+          }
+        ],
+        "effects": [
+          {
+            "kind": "debit",
+            "token": "$route.tokenIn",
+            "account": "$executor",
+            "maximum": {
+              "runtime": "amountIn"
+            }
+          },
+          {
+            "kind": "credit",
+            "token": "$route.tokenOut",
+            "account": "$recipient",
+            "minimum": "$minAmountOut"
+          },
+          {
+            "kind": "unchanged-token",
+            "token": "$route.tokenOut",
+            "account": "$executor",
+            "when": "$externalRecipient"
+          },
+          {
+            "kind": "unchanged-token",
+            "token": "$route.tokenIn",
+            "account": "$recipient",
+            "when": "$externalRecipient"
+          },
+          {
+            "kind": "unchanged-native"
+          }
+        ]
+      },
+      "runtimeMath": {
+        "version": 1,
+        "entries": {
+          "verifyAndClampComet": {
+            "model": "comet:verify-and-clamp-withdraw",
+            "version": 1
+          }
+        },
+        "models": [
+          {
+            "id": "comet:verify-and-clamp-withdraw",
+            "version": 1,
+            "inputs": [
+              "baseAddr",
+              "expectedBase",
+              "targetAddr",
+              "expectedIn",
+              "amountIn",
+              "userBal"
+            ],
+            "outputs": [
+              "okB",
+              "okT",
+              "withdrawAmt"
+            ],
+            "operations": [
+              {
+                "name": "okB",
+                "op": "eq",
+                "left": {
+                  "input": "baseAddr"
+                },
+                "right": {
+                  "input": "expectedBase"
+                }
+              },
+              {
+                "name": "okT",
+                "op": "eq",
+                "left": {
+                  "input": "targetAddr"
+                },
+                "right": {
+                  "input": "expectedIn"
+                }
+              },
+              {
+                "name": "rawMin",
+                "op": "min",
+                "left": {
+                  "input": "amountIn"
+                },
+                "right": {
+                  "input": "userBal"
+                }
+              },
+              {
+                "name": "clampedTwo",
+                "op": "min",
+                "left": {
+                  "local": "rawMin"
+                },
+                "right": {
+                  "constant": "2"
+                }
+              },
+              {
+                "name": "gtOne",
+                "op": "eq",
+                "left": {
+                  "local": "clampedTwo"
+                },
+                "right": {
+                  "constant": "2"
+                }
+              },
+              {
+                "name": "withdrawAmt",
+                "op": "sub",
+                "left": {
+                  "local": "rawMin"
+                },
+                "right": {
+                  "local": "gtOne"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "refreshPolicy": "on-touch",
+      "sourceRefreshPolicy": "on-touch",
+      "projection": {
+        "descriptor": {
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenOut"
+            ]
+          }
+        }
+      }
+    }
+  ]
+}

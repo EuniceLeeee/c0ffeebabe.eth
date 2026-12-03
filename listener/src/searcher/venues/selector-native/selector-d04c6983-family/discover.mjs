@@ -21,11 +21,12 @@ export function discover(n,c,ctx){
   const from=topicAddr(l.topics[1]),to=topicAddr(l.topics[2]),v=uint(word(l.data,0));
   if(!from||!to||from===to||!v)continue;
   if(from===n.sender&&(to===n.target||to===zero)&&v===amtIn)ins.push({log:l,token:l.emitter,amount:v});
-  if((from===n.target||from===zero||(recArg&&recArg!==zero&&to===recArg))&&to!==n.target&&to!==zero&&v===amtOut)outs.push({log:l,token:l.emitter,amount:v});
+  if((from===n.target||from===zero||(recArg&&recArg!==zero&&to===recArg))&&to!==n.target&&to!==zero&&v===amtOut)outs.push({log:l,token:l.emitter,amount:v,from});
  }
  if(ins.length!==1||outs.length!==1||ins[0].token===outs[0].token)return;
  const i=ins[0],o=outs[0];
+ const delegatedOut=o.from!==n.target&&o.from!==zero;
  return {selector:n.selector,callPath:n.path,selectorTarget:n.target,poolAddress:n.target,poolId:null,innerSwapPath:null,
-  tokenIn:i.token,tokenOut:o.token,receiptIndices:[i.log.idx,o.log.idx,ev.idx].join(','),receiptRoles:['in','out','event'],
+  tokenIn:i.token,tokenOut:o.token,receiptIndices:(delegatedOut?[i.log.idx,ev.idx]:[i.log.idx,o.log.idx,ev.idx]).join(','),receiptRoles:delegatedOut?['in','event']:['in','out','event'],
   evidence:'zero1-curve-sell',amountVenueInRaw:String(i.amount),amountPayerInRaw:String(i.amount),amountPoolOutRaw:String(o.amount),amountReceivedOutRaw:String(o.amount)};
 }

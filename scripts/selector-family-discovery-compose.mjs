@@ -1,10 +1,12 @@
 import {discoverFamilyEventEdges} from './selector-family-event-discovery.mjs';
+import {filterPhysicallyValidDiscoveredEdges} from '../listener/src/searcher/live-conversion-physics.mjs';
 
 const indirect=new Set(['caller-receipt-net-flow','subtree-net-flow','prepaid-and-subtree-net-flow']);
 export function composeFamilyObservations(legacy,frames,logs,rules,modules){
   if(!frames.some(f=>Object.hasOwn(rules,f.input?.slice(0,10))))return legacy;
-  const owned=discoverFamilyEventEdges(frames.map(f=>({...f,input:f.discoveryInput??f.input?.slice(0,10),
+  const rawOwned=discoverFamilyEventEdges(frames.map(f=>({...f,input:f.discoveryInput??f.input?.slice(0,10),
     output:f.discoveryOutput??null})),logs,rules,modules);
+  const owned=rawOwned.length>0?filterPhysicallyValidDiscoveredEdges(rawOwned,frames,logs):rawOwned;
   const keep=legacy.filter(e=>{
     // A registered recognizer is authoritative even when evidence is missing.
     if(Object.hasOwn(rules,e.selector))return false;

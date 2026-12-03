@@ -6,6 +6,7 @@ import { selectExecutionPrograms } from "./venues/selector-program-role.js";
 
 export type OnChainObjectiveExclusionReason =
   | "shallow-pool-depth"
+  | "above-reference-notional-floor"
   | "zero-executable-output"
   | "zero-pool-token-holding"
   | "token-transfer-frozen-or-taxed"
@@ -15,6 +16,7 @@ export type OnChainObjectiveExclusionReason =
 
 export const ON_CHAIN_OBJECTIVE_EXCLUSION_REASONS = new Set<OnChainObjectiveExclusionReason>([
   "shallow-pool-depth",
+  "above-reference-notional-floor",
   "zero-executable-output",
   "zero-pool-token-holding",
   "token-transfer-frozen-or-taxed",

@@ -11,6 +11,7 @@ import {
 } from "./adapter-work-intent.js";
 import { deriveEdgeTaxonomy } from "./strategy-taxonomy.js";
 import type { TokenEdge } from "./planner/token-graph.js";
+import { normalizeStateResourceKeys } from "./venues/route-state-resources.js";
 import {
   assertDefinedFamilyPlugin,
   collectRequestProgramResults,
@@ -339,6 +340,10 @@ export function projectCreditRouteGraph(input: {
   const unbound: TokenEdge = {
     instanceKey: record.route.instanceKey,
     executionVariantKey,
+    ...(first.observationTarget === undefined ? {} : { observationTarget: first.observationTarget }),
+    ...(first.observationPoolId === undefined ? {} : { observationPoolId: first.observationPoolId }),
+    ...(first.stateResourceKey === undefined ? {} : { stateResourceKey: first.stateResourceKey }),
+    ...(first.stateResourceKeys === undefined ? {} : { stateResourceKeys: first.stateResourceKeys }),
     adapterId: first.routeActionAdapterId,
     target: first.executionTarget,
     tokenIn: record.route.tokenIn,
@@ -1031,16 +1036,45 @@ function validateGraphProjection(value: FamilyGraphProjection):
   nonempty(value.routeActionAdapterId, "Credit Graph ActionAdapter id");
   canonicalAddress(value.executionTarget, "Credit Graph target");
   if (
+    value.observationTarget !== undefined &&
+    typeof value.observationTarget === "string"
+  ) {
+    canonicalAddress(value.observationTarget, "Credit Graph observation target");
+  } else if (value.observationTarget !== undefined) {
+    throw new Error("Credit Graph observation target must be an address");
+  }
+  if (value.observationPoolId !== undefined) {
+    nonempty(value.observationPoolId, "Credit Graph observation pool ID");
+  }
+  if (value.stateResourceKey !== undefined) {
+    nonempty(value.stateResourceKey, "Credit Graph state resource key");
+  }
+  if (
     value.centralScoreKey !== undefined &&
     value.centralScoreKey.trim().length === 0
   ) {
     throw new Error("Credit Graph score key must be non-empty");
   }
   hashCanonical(value.venueIdentity);
+  const stateResourceKeys = value.stateResourceKeys === undefined
+    ? undefined
+    : normalizeStateResourceKeys(value.stateResourceKeys);
   return Object.freeze({
     routeActionAdapterId: value.routeActionAdapterId,
     executionTarget: value.executionTarget,
+    ...(value.observationTarget === undefined
+      ? {}
+      : { observationTarget: value.observationTarget.toLowerCase() }),
+    ...(value.observationPoolId === undefined
+      ? {}
+      : { observationPoolId: value.observationPoolId }),
     venueIdentity: sealCanonicalValue(value.venueIdentity),
+    ...(value.stateResourceKey === undefined
+      ? {}
+      : { stateResourceKey: value.stateResourceKey }),
+    ...(stateResourceKeys === undefined
+      ? {}
+      : { stateResourceKeys }),
     ...(value.centralScoreKey === undefined
       ? {}
       : { centralScoreKey: value.centralScoreKey }),
@@ -1135,6 +1169,18 @@ function graphFingerprint(graph: FamilyGraphProjection): string {
   return hashCanonical({
     routeActionAdapterId: graph.routeActionAdapterId,
     executionTarget: graph.executionTarget.toLowerCase(),
+    ...(graph.observationTarget === undefined
+      ? {}
+      : { observationTarget: graph.observationTarget.toLowerCase() }),
+    ...(graph.observationPoolId === undefined
+      ? {}
+      : { observationPoolId: graph.observationPoolId }),
+    ...(graph.stateResourceKey === undefined
+      ? {}
+      : { stateResourceKey: graph.stateResourceKey }),
+    ...(graph.stateResourceKeys === undefined
+      ? {}
+      : { stateResourceKeys: graph.stateResourceKeys }),
     venueIdentity: graph.venueIdentity,
     centralScoreKey: graph.centralScoreKey ?? null,
   });

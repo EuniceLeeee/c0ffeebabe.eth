@@ -13,6 +13,11 @@
       "id": "frax-custodian-deposit",
       "tokenIn": "function asset() view returns (address)",
       "tokenOut": "function frxUSD() view returns (address)"
+    },
+    {
+      "id": "external-share-deposit",
+      "tokenIn": "function asset() view returns (address)",
+      "tokenOut": "function share() view returns (address)"
     }
   ]
 }

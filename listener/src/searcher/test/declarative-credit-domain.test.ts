@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { getAddress, Interface, toBeHex } from "ethers";
-import { compileDeclarativeCreditDomain, validateDeclarativeCreditDomain } from "../venues/declarative-credit-domain.js";
+import { compileDeclarativeCreditDomain, CREDIT_FIXED_DEBT_BPS, CREDIT_FIXED_DEBT_BPS_CANDIDATES, CREDIT_FIXED_DEBT_BPS_VALUE, validateDeclarativeCreditDomain } from "../venues/declarative-credit-domain.js";
 import { compileDeclarativeValues } from "../venues/declarative-values.js";
 
 const op = (op: string, ...args: any[]) => ({ op, args });
@@ -165,4 +165,11 @@ test("a trusted transaction origin requires a matching call-frame proof and exec
   assert.equal(c.verifyExecutionEvidence({ ...invocation, amountIn: 1000n, quotedAmountOut: 425n }, e), true);
   assert.throws(() => c.verifyExecutionEvidence({ ...input, amountIn: 1000n, quotedAmountOut: 425n }, e), /actor or collateral/);
   assert.throws(() => proof(compiled(), [...initial(), effect()], invocation), /caller authority/);
+});
+
+test("fixed 9990 bps credit constants are frozen and match single-tier policy", () => {
+  assert.equal(CREDIT_FIXED_DEBT_BPS, "9990");
+  assert.equal(CREDIT_FIXED_DEBT_BPS_VALUE, 9990n);
+  assert.deepEqual(CREDIT_FIXED_DEBT_BPS_CANDIDATES, ["9990"]);
+  assert.equal(Object.isFrozen(CREDIT_FIXED_DEBT_BPS_CANDIDATES), true);
 });

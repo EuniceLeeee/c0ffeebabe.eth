@@ -18,6 +18,7 @@ import { dirname, isAbsolute, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { ethers } from "ethers";
 import { resolveProfitMode, validatePositiveGrossProfitMode, type ProfitMode } from "../shared/profit-mode.js";
+import { recordAlchemyJsonRpcPayload } from "../shared/state/alchemy-rpc-meter.js";
 import "../shared/adapters/index.js";
 import { ADDR } from "../shared/constants/addresses.js";
 import { AnvilStateBackend, StateCallAbortedError, type StateBackend, type StateCallControl } from "../shared/state/state-backend.js";
@@ -75,7 +76,7 @@ import {
   resolveEffectiveInputPathHops, resolveEffectiveAmountCascade, type EffectiveMidSnapshot,
 } from "./blockscan-effective-mid.js";
 import { effectiveEthPricing, organizeEffectivePricing, resolveEthSignalPairsPerToken, ethViewStatistics } from "./blockscan-eth-view.js";
-import { parseBlockScanObservedHeader, readBlockScanObservedHeader } from "./blockscan-observed-header.js";
+import { parseBlockScanObservedHeader, readBlockScanObservedHeader, type BlockScanObservedHeader } from "./blockscan-observed-header.js";
 import { VictimSourceTracker } from "./detector/victim-source-quality.js";
 import { initEvents, emitEvent, emitSubmissionEvidence, makeBlockScanOpportunityId, makeOpportunityId } from "./events.js";
 import { resolveBribeGasBasis } from "../shared/submission-fees.js";
@@ -658,6 +659,15 @@ export function logBlockScanAmountEvent({ source, workerIndex, event }: {
   workerIndex: number;
   event: Record<string, unknown>;
 }): void {
+  const t = event.type;
+  if (
+    process.env.SEARCHER_SIM_AMOUNT_VERBOSE !== "1" &&
+    t !== "amount_search" &&
+    t !== "p_revert_recorded" &&
+    t !== "sim_amount_failure"
+  ) {
+    return;
+  }
   try {
     console.log(`[searcher/sim-amount] ${JSON.stringify({ ...event,
       sourceBlock: source.number, generation: source.generation, workerIndex },
@@ -945,7 +955,7 @@ export function createBlockScanPriceRuntime(input: {
   sqlStartupTrials?:SqlStartupPriceTrials;
   checkStartupPrices?:(effective:EffectiveMidSnapshot,edges:readonly TokenEdge[])=>void;
   requireFreshStartupDirections?:()=>ReadonlySet<string>|undefined;
-  selectedAuthority?:(req:{purpose:StrictSessionRequest["purpose"];source:CanonicalSource;requiredEdgeIds:ReadonlySet<string>;control?:AdapterWorkControl})=>Promise<StrictProductionRuntimeRoot|undefined>;
+  selectedAuthority?:(req:{purpose:StrictSessionRequest["purpose"];source:CanonicalSource;requiredEdgeIds:ReadonlySet<string>;control?:AdapterWorkControl;simulationTransport?:StrictSessionRequest["simulationTransport"]})=>Promise<StrictProductionRuntimeRoot|undefined>;
   blockScanRuntimeAbort: AbortController;
   blockScanRethTransportScheduler?: RethTransportScheduler;
   blockScanCfg: BlockScanCoreConfig | undefined;
@@ -1083,7 +1093,8 @@ export function createBlockScanPriceRuntime(input: {
     // Only a scoped execution request may ask the issuer to bind SQL
     // candidates. Raw pricing/funding and table membership carry no authority.
     const selectRoot=(request.purpose==="exact-execution"||request.purpose==="source-n-runtime"||request.purpose==="startup-price")&&request.requiredEdgeIds?.size&&input.selectedAuthority
-      ? input.selectedAuthority({purpose:request.purpose,source,requiredEdgeIds:request.requiredEdgeIds,control:request.control})
+      ? input.selectedAuthority({purpose:request.purpose,source,requiredEdgeIds:request.requiredEdgeIds,control:request.control,
+          ...(request.simulationTransport===undefined?{}:{simulationTransport:request.simulationTransport})})
       : undefined;
     const created = Promise.resolve(selectRoot).then(root=>(root??strictRuntimeRoot).createSession({
       source,
@@ -1197,6 +1208,7 @@ export function createBlockScanPriceRuntime(input: {
           fixedWethInput: input.fixedEffectiveWethInput,
           cascadeAmountChanges,
           previous, touchedStateKeys, disabledEdgeIds: disabledEdgeIds(),
+          ...(reuse?.perBlockRefreshStateKeys ? { perBlockRefreshStateKeys: reuse.perBlockRefreshStateKeys } : {}),
           requireFreshEdgeIds:previous&&previous===reuse?.previous?input.requireFreshStartupDirections?.():undefined,
           ...(() => {
             const observed = reuse?.actualTouchedBeforeForcedRefresh;
@@ -1244,17 +1256,55 @@ export function createBlockScanPriceRuntime(input: {
                 entryTokens: input.entryTokens,
                 edges: quoteEdges, control: effectiveControl,
                 prepareQuote: sessions.prepareInnerQuote, sessionFor: sessions.sessionFor,
+                ...(request.lane === undefined ? {} : { lane: request.lane }),
               });
               if (simulated !== undefined) { status = "simulated";simulatedReturns++; return simulated; }
               if (request.edge.executionVerification === "startup-simulation") {
                 throw Object.assign(new Error("effective execution simulation unavailable"), { code: "CHAIN_AMOUNT_QUOTE_UNAVAILABLE" });
               }
-              const quote = await strictQuotes.sessionFor(request.edge).issueExact({ ...request,
-                executor: config.botvmAddress, runtimeEvidence: [] });
-              if (!("amountIn" in quote)) throw new Error("effective quote lacks an input amount");
+              const quoteSession = strictQuotes.sessionFor(request.edge);
+              const creditDebtBps = request.edge.edgeKind === "credit"
+                ? quoteSession.creditDebtBpsCandidates({ edges: [request.edge] }).find(bps => bps > 0n)
+                : undefined;
+              let quote: Awaited<ReturnType<StrictProductionRuntimeSession["issueExact"]>> | undefined;
+              if (request.edge.edgeKind === "credit" && creditDebtBps !== undefined) {
+                const variants = quoteSession.executionVariantIds(request.edge);
+                if (variants.length > 1) {
+                  let bestVariant: string | undefined;
+                  let firstError: unknown;
+                  for (const variantId of variants) {
+                    try {
+                      const candidateQuote = await quoteSession.issueExact({
+                        ...request,
+                        variantId,
+                        creditDebtBps,
+                        executor: config.botvmAddress,
+                        runtimeEvidence: [],
+                      });
+                      if (!quote || candidateQuote.amountOut > quote.amountOut) {
+                        quote = candidateQuote;
+                        bestVariant = variantId;
+                      }
+                    } catch (err) {
+                      firstError ??= err;
+                    }
+                  }
+                  if (!quote) throw firstError ?? new Error("credit effective quote failed across all variants");
+                  if (bestVariant !== undefined) quoteSession.confirmExecutionVariant(request.edge, bestVariant);
+                }
+              }
+              quote ??= await quoteSession.issueExact({
+                ...request,
+                ...(creditDebtBps === undefined ? {} : { creditDebtBps }),
+                executor: config.botvmAddress,
+                runtimeEvidence: [],
+              });
+              const resolvedAmountIn = "amountIn" in quote ? quote.amountIn
+                : "collateralAmount" in quote ? quote.collateralAmount : undefined;
+              if (resolvedAmountIn === undefined) throw new Error("effective quote lacks an input amount");
               status = "returned";
               exactReturns++;
-              return { ...quote, pricingMethod: "exact" as const };
+              return { ...quote, amountIn: resolvedAmountIn, pricingMethod: "exact" as const };
             } finally {
               try {
                 if (process.env.SEARCHER_STATE_LATENCY_DIAGNOSTICS === "1" && reuse?.previous !== undefined) {
@@ -1349,6 +1399,11 @@ async function main(): Promise<void> {
   const rpcUrl = liveRpcUrl();
 
   const provider = new ethers.JsonRpcProvider(rpcUrl);
+  const origProviderSend = provider._send.bind(provider);
+  provider._send = (payload) => {
+    recordAlchemyJsonRpcPayload(payload, rpcUrl);
+    return origProviderSend(payload);
+  };
   const config = buildConfig(provider);
   const blockScanActivitySettings = resolveBlockScanActivitySettings(process.env);
   const dryRunBotVmCodeOverride = dryRunBotVmCodeOverrideEnabled(
@@ -1954,12 +2009,30 @@ async function main(): Promise<void> {
   // SQL is the production input, not an alternate execution lane. The objects
   // returned here feed the same head loop, reject cache, solver and final sim.
   if (process.env.SEARCHER_PROTOCOL_ACCEPTANCE_RECEIPT_PATH) {
-    assertProtocolAcceptanceLaunchReady({
+    // Acceptance results gate live submission only. A keyless dry-run may ask
+    // for advisory mode (report, never block); any submit path stays enforced.
+    const enforcement = process.env.SEARCHER_PROTOCOL_ACCEPTANCE_ENFORCEMENT ?? "enforce";
+    if (enforcement !== "enforce" && enforcement !== "advisory") {
+      throw new Error("SEARCHER_PROTOCOL_ACCEPTANCE_ENFORCEMENT must be enforce or advisory");
+    }
+    const submitting = !liveDryRunEnabled(process.env) ||
+      (process.env.SEARCHER_SUBMIT ?? "0") !== "0" || (process.env.SEARCHER_BLOCKSCAN_SUBMIT ?? "0") !== "0";
+    if (enforcement === "advisory" && submitting) {
+      throw new Error("advisory protocol acceptance is dry-run only; live submission requires enforce");
+    }
+    const readiness = assertProtocolAcceptanceLaunchReady({
       venuesRoot: fileURLToPath(new URL("./venues/selector-native", import.meta.url)),
       receiptPath: process.env.SEARCHER_PROTOCOL_ACCEPTANCE_RECEIPT_PATH,
       currentHead: discoveryToBlock,
       environment: process.env,
+      enforcement,
     });
+    if (readiness.violations.length > 0) {
+      console.warn(`[searcher/protocol-acceptance-advisory] ${JSON.stringify({
+        enforcement, violations: readiness.violations.length, ageBlocks: readiness.ageBlocks,
+        detail: readiness.violations.slice(0, 50),
+      })}`);
+    }
   }
   const sqlProducer = await initializeSqlLiveProducer({
     env: process.env, provider, executionIdentity, currentHead: discoveryToBlock,
@@ -2041,12 +2114,16 @@ async function main(): Promise<void> {
   });
   const blockScanSimRejects = new BlockScanSimRejectCache();
   let continuationWriter: LivePricingContinuationWriter | undefined;
+  const verifiedObservedHeaders = new Map<string, BlockScanObservedHeader>();
+  let latestObservedBlockTimestampSec: number | null = null;
+  let rearmHeadWatchdog: (afterPoll?: boolean) => void = () => {};
   const startupExecutionPreflight = blockScanRethTransportScheduler ? createBlockScanStartupExecutionPreflight({ ...executionIdentity,
     simRejects: blockScanSimRejects, concurrency: 512,
     filterTargetReverts: startupRevertFilterEnabled(process.env.SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER ?? "1"),
     simulateStandalone: createStartupNodeSimulation({ rpcUrl: config.rpcUrl, chainId: blockScanChainId,
       ...executionIdentity, executorRuntimeCode: finalSimulationExecutorRuntimeCode,
-      rawExecutionEntry, scheduler: blockScanRethTransportScheduler }) }) : undefined;
+      rawExecutionEntry, scheduler: blockScanRethTransportScheduler,
+      getVerifiedHeader: (source) => verifiedObservedHeaders.get(source.hash.toLowerCase()) }) }) : undefined;
   let samplePricesPublished=false,lastSampleReportSource="",restoredContinuation=false;
   const sampleChecked=new WeakSet<EffectiveMidSnapshot>();
   const checkFirstPrices=(effective:EffectiveMidSnapshot,edges:readonly TokenEdge[])=>{
@@ -2206,19 +2283,23 @@ async function main(): Promise<void> {
     pendingWarmBlock = null;
     scheduleWarm(blockNumber, reason);
   };
+  const wsHeadPrimary = enableBlockScan && !blindProductionAudit && Boolean(config.wsUrl);
+  const onWarmBlockHead = (blockNumber: number): void => {
+    if (blindProductionAudit || warmRecentK <= 0 || !liveBackend.warmHotPools) return;
+    if (busy || warming) {
+      pendingWarmBlock = blockNumber;
+      pendingWarmReason = "block";
+      return;
+    }
+    scheduleWarm(blockNumber, "block");
+  };
   if (
     !blindProductionAudit &&
     warmRecentK > 0 &&
-    liveBackend.warmHotPools
+    liveBackend.warmHotPools &&
+    !wsHeadPrimary
   ) {
-    provider.on("block", (blockNumber: number) => {
-      if (busy || warming) {
-        pendingWarmBlock = blockNumber;
-        pendingWarmReason = "block";
-        return;
-      }
-      scheduleWarm(blockNumber, "block");
-    });
+    provider.on("block", onWarmBlockHead);
   }
 
   const poolRevertEvidenceDir = process.env.SEARCHER_SIM_REVERT_DIAGNOSTICS_PATH
@@ -2262,7 +2343,7 @@ async function main(): Promise<void> {
           } : {}),
         })}`);
         blockScanAmountReference.observeHeader(block);
-        return Object.freeze({
+        const observed: BlockScanObservedHeader = Object.freeze({
           number: block.number,
           hash: block.hash.toLowerCase(),
           parentHash: block.parentHash.toLowerCase(),
@@ -2273,6 +2354,16 @@ async function main(): Promise<void> {
           gasUsed: block.gasUsed,
           gasLimit: block.gasLimit,
         });
+        verifiedObservedHeaders.delete(observed.hash);
+        verifiedObservedHeaders.set(observed.hash, observed);
+        while (verifiedObservedHeaders.size > 16) {
+          const oldest = verifiedObservedHeaders.keys().next().value;
+          if (oldest === undefined) break;
+          verifiedObservedHeaders.delete(oldest);
+        }
+        latestObservedBlockTimestampSec = observed.timestamp;
+        rearmHeadWatchdog(false);
+        return observed;
       }, control);
     },
   });
@@ -2719,6 +2810,7 @@ async function main(): Promise<void> {
       },
     }),
     frozenTopology: frozenProducerTopology,
+    directStateFundingHolders: sqlProducer.directStateFundingHolders,
     blind: {
       enabled: blindProductionAudit,
       activeSource: () => activeBlindSourceHead,
@@ -2780,7 +2872,7 @@ async function main(): Promise<void> {
         if (radar) {
           const includeTopLists = mode === "initial" || (radarBlockCounter++ % 10 === 0);
           console.log(`[searcher/unadapted-activity-radar] ${JSON.stringify(radar.summary(base, target, blockScanActivitySettings.mode, includeTopLists))}`);
-          if (includeTopLists && !blindProductionAudit && !shuttingDown && !blockScanRuntimeAbort.signal.aborted) {
+          if (process.env.SEARCHER_UNADAPTED_RADAR_TX_ENRICH === "1" && includeTopLists && !blindProductionAudit && !shuttingDown && !blockScanRuntimeAbort.signal.aborted) {
             const cands = radar.pendingTxEnrichmentCandidates(2);
             if (cands.length > 0) {
               void Promise.allSettled(cands.map(async ({ contract, txHash }) => {
@@ -3174,48 +3266,96 @@ async function main(): Promise<void> {
   if (config.stateUpdaterEnabled && !enableBlockScan) {
     provider.on("block", (blockNumber: number) => runStateUpdate(blockNumber, "block"));
   }
+  const blockTracker = { latest: 0 };
+  let wsHeadSubscribed = false;
+  let wsWatchdogTimer: ReturnType<typeof setTimeout> | undefined;
+  const clearHeadWatchdog = (): void => {
+    if (wsWatchdogTimer !== undefined) {
+      clearTimeout(wsWatchdogTimer);
+      wsWatchdogTimer = undefined;
+    }
+  };
+  const dispatchObservedHead = (blockNumber: number, hash: string | null, source: "ws" | "http"): void => {
+    submissionFollowup?.noteHead(blockNumber, hash, source);
+    if (hash !== null) blockScanActivityProvider.noteHead(blockNumber, hash);
+    if (blockNumber > blockTracker.latest) blockTracker.latest = blockNumber;
+    submissionCoordinator.onBlock(blockNumber);
+    onWarmBlockHead(blockNumber);
+    if (enableBlockScan) blockScanRuntimeLoop.schedule(blockNumber);
+  };
+  const armWatchdogDelayMs = (afterPoll = false): number => {
+    if (!wsHeadSubscribed) return 2_000;
+    if (latestObservedBlockTimestampSec === null) return 12_800;
+    const expectedNextMs = (latestObservedBlockTimestampSec + 12) * 1_000 + 800;
+    const remainingMs = expectedNextMs - Date.now();
+    return remainingMs >= (afterPoll ? 2_500 : 1_500) ? remainingMs : 2_500;
+  };
+  rearmHeadWatchdog = (afterPoll = false): void => {
+    clearHeadWatchdog();
+    if (!wsHeadPrimary || shuttingDown || blockScanRuntimeAbort.signal.aborted) return;
+    wsWatchdogTimer = setTimeout(() => {
+      wsWatchdogTimer = undefined;
+      if (shuttingDown || blockScanRuntimeAbort.signal.aborted) return;
+      void provider
+        .send("eth_blockNumber", [])
+        .then((raw) => {
+          const latest = Number(raw);
+          if (Number.isSafeInteger(latest) && latest > 0) {
+            dispatchObservedHead(latest, null, "http");
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          rearmHeadWatchdog(true);
+        });
+    }, armWatchdogDelayMs(afterPoll));
+    wsWatchdogTimer.unref?.();
+  };
+
   submissionFollowup?.start();
   if (restoredContinuation) blockScanRuntimeLoop.restoreLiveContinuation();
-  const blockScanHeadFeed = enableBlockScan && !blindProductionAudit
+  const blockScanHeadFeed = wsHeadPrimary
     ? startBlockScanHeadFeed({
       url: config.wsUrl,
       signal: blockScanRuntimeAbort.signal,
       onHead(number, hash) {
-        submissionFollowup?.noteHead(number, hash, "ws");
-        blockScanActivityProvider.noteHead(number, hash);
-        blockScanRuntimeLoop.schedule(number);
+        dispatchObservedHead(number, hash, "ws");
+        rearmHeadWatchdog(false);
       },
-      onStatus(status) { console.log(`[searcher/blockscan-head-feed] ${status}`); },
+      onStatus(status) {
+        wsHeadSubscribed = status === "subscribed";
+        console.log(`[searcher/blockscan-head-feed] ${status}`);
+        rearmHeadWatchdog(false);
+      },
     })
     : undefined;
   if (enableBlockScan && !blindProductionAudit) {
-    // HTTP remains the fallback when WS is unavailable. Both feed the same
-    // latest-head scheduler; a hint cannot authorize a canonical source.
-    provider.on(
-      "block",
-      (blockNumber: number) => {
-        submissionFollowup?.noteHead(blockNumber, null, "http");
-        blockScanRuntimeLoop.schedule(blockNumber);
-      },
-    );
+    if (!wsHeadPrimary) {
+      // HTTP remains the fallback when WS is unavailable. Both feed the same
+      // latest-head scheduler; a hint cannot authorize a canonical source.
+      provider.on(
+        "block",
+        (blockNumber: number) => {
+          dispatchObservedHead(blockNumber, null, "http");
+        },
+      );
+    }
     // Close the listener-registration race and warm from the current canonical
     // head rather than the early startup discovery anchor. The runtime loop
     // owns discovery/CAS and retries fail-closed without taking down backrun.
     const startupHead = await provider.getBlockNumber();
+    if (startupHead > blockTracker.latest) blockTracker.latest = startupHead;
     submissionFollowup?.noteHead(startupHead, null, "startup");
     blockScanRuntimeLoop.schedule(startupHead);
-  }
-
-  // Track the latest mined block from the WS newHeads stream so the per-hint hot
-  // path doesn't issue a redundant eth_blockNumber on every hint — the number is
-  // already being pushed to us. Seed once at startup; WS keeps it fresh.
-  const blockTracker = { latest: await provider.getBlockNumber() };
-  if (!blindProductionAudit) {
-    provider.on("block", (blockNumber: number) => {
-      submissionFollowup?.noteHead(blockNumber, null, "http");
-      if (blockNumber > blockTracker.latest) blockTracker.latest = blockNumber;
-      submissionCoordinator.onBlock(blockNumber);
-    });
+    rearmHeadWatchdog(false);
+  } else {
+    // Track the latest mined block so per-hint backrun paths avoid redundant eth_blockNumber calls.
+    blockTracker.latest = await provider.getBlockNumber();
+    if (!blindProductionAudit) {
+      provider.on("block", (blockNumber: number) => {
+        dispatchObservedHead(blockNumber, null, "http");
+      });
+    }
   }
 
   let stopRuntimePromise: Promise<void> | null = null;
@@ -3226,6 +3366,7 @@ async function main(): Promise<void> {
       shuttingDown = true;
       if (!blockScanRuntimeAbort.signal.aborted) blockScanRuntimeAbort.abort(new Error("searcher shutdown"));
       closeTraceShadow();
+      clearHeadWatchdog();
       blockScanHeadFeed?.close();
       logStageCounters(counters);
       cancelScheduledWarm();
@@ -5034,33 +5175,52 @@ async function readUncachedLatestBlock(
   provider: ethers.JsonRpcProvider,
   blockTag: "latest" | number = "latest",
 ): Promise<{ number: number; hash: string; feeObservation?: EvBlockObservation }> {
-  const block = await provider.send("eth_getBlockByNumber", [
-    blockTag === "latest" ? blockTag : ethers.toQuantity(blockTag), false,
-  ]) as {
-    number?: unknown;
-    hash?: unknown;
-    timestamp?: unknown;
-    baseFeePerGas?: unknown;
-    gasUsed?: unknown;
-    gasLimit?: unknown;
-  } | null;
-  if (
-    typeof block?.number !== "string" ||
-    typeof block.hash !== "string" ||
-    !ethers.isHexString(block.hash, 32)
-  ) {
-    throw new Error("latest block response missing a valid number/hash");
+  const key = blockTag === "latest" ? "latest" : ethers.toQuantity(blockTag);
+  let byTag = inFlightUncachedHeadReads.get(provider);
+  const existing = byTag?.get(key);
+  if (existing !== undefined) return existing;
+  const pending = (async () => {
+    const block = await provider.send("eth_getBlockByNumber", [key, false]) as {
+      number?: unknown;
+      hash?: unknown;
+      timestamp?: unknown;
+      baseFeePerGas?: unknown;
+      gasUsed?: unknown;
+      gasLimit?: unknown;
+    } | null;
+    if (
+      typeof block?.number !== "string" ||
+      typeof block.hash !== "string" ||
+      !ethers.isHexString(block.hash, 32)
+    ) {
+      throw new Error("latest block response missing a valid number/hash");
+    }
+    const number = ethers.toNumber(block.number), hash = block.hash.toLowerCase();
+    const quantity = (value: unknown): bigint | undefined => typeof value === "string" &&
+      /^0x(?:0|[1-9a-fA-F][0-9a-fA-F]{0,63})$/.test(value) ? BigInt(value) : undefined;
+    const timestamp = quantity(block.timestamp);
+    const feeObservation = snapshotEvBlockObservation({ number, hash,
+      timestamp: timestamp === undefined ? undefined : Number(timestamp),
+      baseFeePerGas: quantity(block.baseFeePerGas), gasUsed: quantity(block.gasUsed), gasLimit: quantity(block.gasLimit),
+    }, number, hash);
+    return { number, hash, ...(feeObservation === undefined ? {} : { feeObservation }) };
+  })().finally(() => {
+    const current = inFlightUncachedHeadReads.get(provider);
+    if (current?.get(key) === pending) {
+      current.delete(key);
+    }
+  });
+  if (!byTag) {
+    byTag = new Map();
+    inFlightUncachedHeadReads.set(provider, byTag);
   }
-  const number = ethers.toNumber(block.number), hash = block.hash.toLowerCase();
-  const quantity = (value: unknown): bigint | undefined => typeof value === "string" &&
-    /^0x(?:0|[1-9a-fA-F][0-9a-fA-F]{0,63})$/.test(value) ? BigInt(value) : undefined;
-  const timestamp = quantity(block.timestamp);
-  const feeObservation = snapshotEvBlockObservation({ number, hash,
-    timestamp: timestamp === undefined ? undefined : Number(timestamp),
-    baseFeePerGas: quantity(block.baseFeePerGas), gasUsed: quantity(block.gasUsed), gasLimit: quantity(block.gasLimit),
-  }, number, hash);
-  return { number, hash, ...(feeObservation === undefined ? {} : { feeObservation }) };
+  byTag.set(key, pending);
+  return pending;
 }
+const inFlightUncachedHeadReads = new WeakMap<
+  ethers.JsonRpcProvider,
+  Map<string, Promise<{ number: number; hash: string; feeObservation?: EvBlockObservation }>>
+>();
 
 async function readLatestBlockAnchor(
   provider: ethers.JsonRpcProvider,

@@ -1,0 +1,18 @@
+{
+  "type": "familyModule",
+  "source": {
+    "inputs": [
+      "0x617ba037",
+      "0xa415bcad"
+    ],
+    "outputs": [
+      "0xa415bcad"
+    ],
+    "eventTopic0": "0xb3d084820fb1a9decffb176436bd02558d15fac9b0ddfed8c465bc7359d7dce0",
+    "eventTopics": [
+      "0x2b627736bca15cd5381dcf80b0bf11fd197d01a037c52b927a881a10fb73ba61",
+      "0xb3d084820fb1a9decffb176436bd02558d15fac9b0ddfed8c465bc7359d7dce0"
+    ],
+    "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+  }
+}

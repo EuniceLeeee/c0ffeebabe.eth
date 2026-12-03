@@ -41,12 +41,60 @@ function recorderCode(executor: string): string {
     `5b608060046000377f${STARTUP_RECEIPT_TOPIC.slice(2)}60806000a100`;
 }
 
+const WETH_CHECKSUM = getAddress(ADDR.WETH);
+const DEPOSIT_CALLDATA = getBytes(RUNTIME_WRAP.encodeFunctionData("deposit"));
+const RECORD_CALLDATA_BY_HOP = new Map<number, Uint8Array>();
+function recordCalldataForHop(hop: number): Uint8Array {
+  let cached = RECORD_CALLDATA_BY_HOP.get(hop);
+  if (!cached) {
+    cached = getBytes(RECORD.encodeFunctionData("record", [hop, 0n, 0n, 0n]));
+    if (RECORD_CALLDATA_BY_HOP.size >= 64) RECORD_CALLDATA_BY_HOP.clear();
+    RECORD_CALLDATA_BY_HOP.set(hop, cached);
+  }
+  return cached;
+}
+const startupActorCache = new Map<string, { actor: string; recorderCodeHex: string; balanceCalldata: Uint8Array }>();
+const checksumCache = new Map<string, string>();
+function fastChecksumAddress(addr: string): string {
+  const hit = checksumCache.get(addr);
+  if (hit !== undefined) return hit;
+  const cs = getAddress(addr);
+  if (checksumCache.size >= 8192) checksumCache.clear();
+  checksumCache.set(addr, cs);
+  checksumCache.set(cs, cs);
+  return cs;
+}
+const programHexBytesCache = new Map<string, { hex: string; bytes: Uint8Array }>();
+function normalizedProgram(prog: string): { hex: string; bytes: Uint8Array } {
+  const hit = programHexBytesCache.get(prog);
+  if (hit !== undefined) return hit;
+  const bytes = getBytes(prog);
+  const hex = hexlify(bytes);
+  const entry = { hex, bytes };
+  if (programHexBytesCache.size >= 8192) programHexBytesCache.clear();
+  programHexBytesCache.set(prog, entry);
+  programHexBytesCache.set(hex, entry);
+  return entry;
+}
+
 /** One transaction, using the same Family-issued runtime legs and compiler as
  * live. Each next input is an actual receipt delta, never a quoted amount or
  * the executor's whole token balance. The independent old price table is not
  * mutated. This is an open-path diagnostic, not a profitable closed-loop plan. */
 export function compileStartupPrefix(input: StartupPrefixInput, executor: string) {
-  const actor = getAddress(executor), weth = getAddress(ADDR.WETH);
+  let actorInfo = startupActorCache.get(executor);
+  if (!actorInfo) {
+    const actorCs = getAddress(executor);
+    actorInfo = {
+      actor: actorCs,
+      recorderCodeHex: recorderCode(actorCs),
+      balanceCalldata: getBytes(RUNTIME_ERC20.encodeFunctionData("balanceOf", [actorCs])),
+    };
+    if (startupActorCache.size >= 64) startupActorCache.clear();
+    startupActorCache.set(executor, actorInfo);
+  }
+  const { actor, recorderCodeHex, balanceCalldata } = actorInfo;
+  const weth = WETH_CHECKSUM;
   const maxInputPathHops = effectiveInputPathHops(input.maxInputPathHops);
   const maxAllowedLegs = maxInputPathHops + 1 + (input.preparatorySeedLeg === true ? 1 : 0);
   const fundingContext = input.legs.length;
@@ -55,12 +103,23 @@ export function compileStartupPrefix(input: StartupPrefixInput, executor: string
       input.legs.length > maxAllowedLegs) {
     throw new Error("invalid startup prefix input");
   }
-  const legs = input.legs.map(leg => Object.freeze({ tokenIn: getAddress(leg.tokenIn),
-    tokenOut: getAddress(leg.tokenOut), program: hexlify(getBytes(leg.program)) }));
-  for (const [i, leg] of legs.entries()) {
+  const legsWithBytes = input.legs.map(leg => {
+    const p = normalizedProgram(leg.program);
+    return {
+      leg: Object.freeze({
+        tokenIn: fastChecksumAddress(leg.tokenIn),
+        tokenOut: fastChecksumAddress(leg.tokenOut),
+        program: p.hex,
+      }),
+      bytes: p.bytes,
+    };
+  });
+  const legs = legsWithBytes.map(x => x.leg);
+  for (let i = 0; i < legsWithBytes.length; i++) {
+    const { leg, bytes } = legsWithBytes[i]!;
     if (leg.tokenIn !== (i ? legs[i - 1]!.tokenOut : weth) || leg.tokenIn === leg.tokenOut ||
-        [leg.tokenIn, leg.tokenOut].includes(actor) ||
-        getBytes(leg.program)[0] !== 1 || getBytes(leg.program).length < 2) {
+        leg.tokenIn === actor || leg.tokenOut === actor ||
+        bytes[0] !== 1 || bytes.length < 2) {
       throw new Error("invalid startup prefix continuity or program");
     }
   }
@@ -68,30 +127,44 @@ export function compileStartupPrefix(input: StartupPrefixInput, executor: string
   // Existing deployed executors accept a bounded diagnostic tag. Keep tag zero
   // and authenticate each logical hop with a distinct flow hash instead of
   // requiring new executor code when the price-path policy changes.
+  const flowHashBytes = getBytes(flowHash);
+  const hashBuf = new Uint8Array(64);
+  hashBuf.set(flowHashBytes, 0);
   const diagnosticFlowHashes = Object.freeze([-1, ...legs.map((_, index) => index)]
-    .map(index => keccak256(ABI.encode(["bytes32", "uint256"], [flowHash, index < 0 ? MaxUint256 : BigInt(index)]))));
-  const recorder = getAddress(`0x${keccak256(toUtf8Bytes(`startup-prefix-receipt:${actor}:${flowHash}`)).slice(-40)}`);
-  if ([actor, weth, ...legs.flatMap(leg => [leg.tokenIn, leg.tokenOut])].includes(recorder)) {
+    .map(index => {
+      if (index < 0) {
+        hashBuf.fill(0xff, 32, 64);
+      } else {
+        hashBuf.fill(0, 32, 64);
+        let v = index;
+        for (let pos = 63; v > 0 && pos >= 32; pos--) {
+          hashBuf[pos] = v & 0xff;
+          v >>>= 8;
+        }
+      }
+      return keccak256(hashBuf);
+    }));
+  const recorder = fastChecksumAddress(`0x${keccak256(toUtf8Bytes(`startup-prefix-receipt:${actor}:${flowHash}`)).slice(-40)}`);
+  if (actor === recorder || weth === recorder || legs.some(leg => leg.tokenIn === recorder || leg.tokenOut === recorder)) {
     throw new Error("startup prefix recorder collision");
   }
-  const balance = RUNTIME_ERC20.encodeFunctionData("balanceOf", [actor]);
   const readAssetBalance = (p: RuntimeAmountProgram, asset: string, reg: number) =>
-    asset === ZeroAddress ? p.nativeBalance(reg) : p.call(asset, balance, { static: true }).load(reg, 0);
+    asset === ZeroAddress ? p.nativeBalance(reg) : p.call(asset, balanceCalldata, { static: true }).load(reg, 0);
   const emit = (p: RuntimeAmountProgram, hop: number, inputReg: number, outputReg: number, spentReg: number) => p.call(recorder,
-    RECORD.encodeFunctionData("record", [hop, 0n, 0n, 0n]),
+    recordCalldataForHop(hop),
     { patches: [{ offset: 36, reg: inputReg }, { offset: 68, reg: outputReg }, { offset: 100, reg: spentReg }] });
   const program = new RuntimeAmountProgram().diagnosticHop(0, diagnosticFlowHashes[0]!)
-    .call(weth, balance, { static: true }).load(1, 0)
-    .call(weth, RUNTIME_WRAP.encodeFunctionData("deposit"), { valueReg: 0 })
-    .call(weth, balance, { static: true }).load(2, 0).math("sub", 2, 2, 1).equal(2, 0);
+    .call(weth, balanceCalldata, { static: true }).load(1, 0)
+    .call(weth, DEPOSIT_CALLDATA, { valueReg: 0 })
+    .call(weth, balanceCalldata, { static: true }).load(2, 0).math("sub", 2, 2, 1).equal(2, 0);
   emit(program, fundingContext, 0, 2, 0);
-  legs.forEach((leg, index) => {
+  legsWithBytes.forEach(({ leg, bytes }, index) => {
     const diagnosticFlowHash = diagnosticFlowHashes[index + 1]!;
     const p = new RuntimeAmountProgram().diagnosticHop(0, diagnosticFlowHash);
     readAssetBalance(p, leg.tokenIn, 1).math("sub", 1, 1, 0);
     readAssetBalance(p, leg.tokenOut, 2)
       .constant(7, 0n).math("add", 7, 0, 7)
-      .run(withRuntimeHopContext(0, diagnosticFlowHash, leg.program), 0, 3);
+      .run(withRuntimeHopContext(0, diagnosticFlowHash, bytes), 0, 3);
     readAssetBalance(p, leg.tokenIn, 4).math("sub", 4, 4, 1)
       .math("sub", 5, 7, 4);
     readAssetBalance(p, leg.tokenOut, 4).math("sub", 0, 4, 2);
@@ -100,7 +173,7 @@ export function compileStartupPrefix(input: StartupPrefixInput, executor: string
   });
   return Object.freeze({ amount: input.amount, maxInputPathHops, fundingContext, legs: Object.freeze(legs), flowHash,
     diagnosticFlowHashes, recorder,
-    recorderCode: recorderCode(actor), scriptHex: hexlify(runtimeProgramScript(program.bytes(), input.amount)) });
+    recorderCode: recorderCodeHex, scriptHex: hexlify(runtimeProgramScript(program.bytes(), input.amount)) });
 }
 
 export function startupPrefixReceipts(logs: unknown, compiled: ReturnType<typeof compileStartupPrefix>): readonly StartupPrefixReceipt[] {

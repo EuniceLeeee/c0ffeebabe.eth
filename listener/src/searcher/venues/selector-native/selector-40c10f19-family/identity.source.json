@@ -28,6 +28,28 @@
           "equals": "0xf6d48735eccf12bdc1df2674b1ce3fcb3bd25490"
         }
       ]
+    },
+    {
+      "id": "usdte-mint",
+      "tokenIn": "0xdAC17F958D2ee523a2206206994597C13D831ec7",
+      "tokenOut": "0x6c306fcdc56e172f8d7f6d0ce6c8d14fface23ea",
+      "checks": [
+        {
+          "call": "function decimals() view returns (uint8)",
+          "equals": 6
+        }
+      ]
+    },
+    {
+      "id": "onefuse-mint",
+      "tokenIn": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "tokenOut": "0xbbce03b2e7f53cadca93251ca4c928af01db6404",
+      "checks": [
+        {
+          "call": "function oneTokenFactory() view returns (address)",
+          "equals": "0xD0092632B9Ac5A7856664eeC1abb6E3403a6A36a"
+        }
+      ]
     }
   ]
 }

@@ -10,6 +10,7 @@ import type {
 } from "./reth-transport-scheduler.js";
 import { isRethTransportTimeout } from "./reth-transport-scheduler.js";
 import { StateCallAbortedError } from "../shared/state/state-backend.js";
+import { recordAlchemyJsonRpcPayload } from "../shared/state/alchemy-rpc-meter.js";
 import type {
   BlockSource,
   BlockScanPricingLane,
@@ -2057,6 +2058,7 @@ export class JsonRpcBlockScanStateReadBackend
       wire.abort(new StateCallAbortedError("reth RPC wire timeout", "timeout"));
     }, timeoutMs);
     try {
+      recordAlchemyJsonRpcPayload(body, this.rpcUrl);
       const response = await this.fetchImpl(this.rpcUrl, {
         method: "POST",
         headers: { "content-type": "application/json" },

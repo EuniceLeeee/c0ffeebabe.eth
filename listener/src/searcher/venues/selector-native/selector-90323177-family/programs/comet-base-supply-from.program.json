@@ -1,0 +1,145 @@
+{
+  "format": "selector-program/v1",
+  "id": "comet-base-supply-from",
+  "route": {
+    "id": "comet-base-supply-from",
+    "protocolAction": "wrap"
+  },
+  "directOutput": true,
+  "debitMaximum": {
+    "runtime": "amountIn"
+  },
+  "unchangedNative": true,
+  "unchangedExternalTokens": true,
+  "steps": [
+    {
+      "id": "baseCheck",
+      "static": true,
+      "call": {
+        "target": "$target",
+        "signature": "function baseToken() view returns (address)",
+        "args": [],
+        "save": {
+          "baseAddr": 0
+        }
+      }
+    },
+    {
+      "id": "verifyComet",
+      "math": {
+        "model": "verifyCometBase",
+        "inputs": {
+          "baseAddr": {
+            "runtime": "baseAddr"
+          },
+          "expectedBase": {
+            "op": "uint",
+            "args": [
+              "$route.tokenIn"
+            ]
+          },
+          "targetAddr": {
+            "op": "uint",
+            "args": [
+              "$target"
+            ]
+          },
+          "expectedOut": {
+            "op": "uint",
+            "args": [
+              "$route.tokenOut"
+            ]
+          }
+        },
+        "outputs": {
+          "okB": "okB",
+          "okT": "okT"
+        },
+        "checks": [
+          {
+            "left": {
+              "runtime": "okB"
+            },
+            "operator": "eq",
+            "right": 1
+          },
+          {
+            "left": {
+              "runtime": "okT"
+            },
+            "operator": "eq",
+            "right": 1
+          }
+        ]
+      }
+    },
+    {
+      "id": "supply",
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "verifyAllowance": true
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function supplyFrom(address, address, address, uint256)",
+        "args": [
+          "$executor",
+          "$recipient",
+          "$route.tokenIn",
+          {
+            "runtime": "amountIn"
+          }
+        ]
+      }
+    }
+  ],
+  "runtimeMath": {
+    "version": 1,
+    "entries": {
+      "verifyCometBase": {
+        "model": "comet:verify-base",
+        "version": 1
+      }
+    },
+    "models": [
+      {
+        "id": "comet:verify-base",
+        "version": 1,
+        "inputs": [
+          "baseAddr",
+          "expectedBase",
+          "targetAddr",
+          "expectedOut"
+        ],
+        "outputs": [
+          "okB",
+          "okT"
+        ],
+        "operations": [
+          {
+            "name": "okB",
+            "op": "eq",
+            "left": {
+              "input": "baseAddr"
+            },
+            "right": {
+              "input": "expectedBase"
+            }
+          },
+          {
+            "name": "okT",
+            "op": "eq",
+            "left": {
+              "input": "targetAddr"
+            },
+            "right": {
+              "input": "expectedOut"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

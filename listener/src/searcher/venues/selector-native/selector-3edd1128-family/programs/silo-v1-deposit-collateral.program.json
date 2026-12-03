@@ -1,0 +1,123 @@
+{
+  "format": "selector-program/v1",
+  "id": "silo-v1-deposit-collateral",
+  "route": {
+    "id": "silo-v1-deposit-collateral",
+    "protocolAction": "wrap"
+  },
+  "callerOnlyError": "silo v1 deposit mints shares to executor only",
+  "creditAccount": "$recipient",
+  "creditReturn": "sharesOut",
+  "unchangedNative": true,
+  "steps": [
+    {
+      "id": "assetInfo",
+      "static": true,
+      "call": {
+        "target": "$target",
+        "signature": "function assetStorage(address) view returns (address, address, address, uint256, uint256, uint256)",
+        "args": [
+          "$route.tokenIn"
+        ],
+        "save": {
+          "shareAddr": 0
+        }
+      }
+    },
+    {
+      "id": "verifyShare",
+      "math": {
+        "model": "verifySiloShare",
+        "inputs": {
+          "shareAddr": {
+            "runtime": "shareAddr"
+          },
+          "expectedShare": {
+            "op": "uint",
+            "args": [
+              "$route.tokenOut"
+            ]
+          }
+        },
+        "outputs": {
+          "okS": "okS"
+        },
+        "checks": [
+          {
+            "left": {
+              "runtime": "okS"
+            },
+            "operator": "eq",
+            "right": 1
+          }
+        ]
+      }
+    },
+    {
+      "id": "deposit",
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "verifyAllowance": true
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function deposit(address, uint256, bool) returns (uint256, uint256)",
+        "args": [
+          "$route.tokenIn",
+          {
+            "runtime": "amountIn"
+          },
+          false
+        ],
+        "save": {
+          "sharesOut": 1
+        },
+        "checks": [
+          {
+            "left": {
+              "runtime": "sharesOut"
+            },
+            "operator": "gte",
+            "right": 1
+          }
+        ]
+      }
+    }
+  ],
+  "runtimeMath": {
+    "version": 1,
+    "entries": {
+      "verifySiloShare": {
+        "model": "silo:verify-share",
+        "version": 1
+      }
+    },
+    "models": [
+      {
+        "id": "silo:verify-share",
+        "version": 1,
+        "inputs": [
+          "shareAddr",
+          "expectedShare"
+        ],
+        "outputs": [
+          "okS"
+        ],
+        "operations": [
+          {
+            "name": "okS",
+            "op": "eq",
+            "left": {
+              "input": "shareAddr"
+            },
+            "right": {
+              "input": "expectedShare"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

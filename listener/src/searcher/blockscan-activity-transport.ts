@@ -1,6 +1,7 @@
 import { FetchRequest, JsonRpcProvider, type JsonRpcPayload, type JsonRpcResult, type JsonRpcError } from "ethers";
 import { setTimeout as delay } from "node:timers/promises";
 import { postJsonRpc, StateCallAbortedError, type StateCallControl } from "../shared/state/state-backend.js";
+import { recordAlchemyJsonRpcPayload } from "../shared/state/alchemy-rpc-meter.js";
 import type { BlockTouchedProvider } from "./blockscan-touched-state.js";
 import { isRethTransportTimeout, RethTransientReadError, type RethTransportScheduler, type RethTransportLoad, type RethTransportRetryState } from "./reth-transport-scheduler.js";
 import { isRpcQuotaExhaustedError, isRpcThrottleError } from "./rpc-throttle-guard.js";
@@ -229,7 +230,14 @@ export function createBlockScanActivityTransport(rpcUrl: string, options?: {
   const provider = () => {
     const request = new FetchRequest(rpcUrl);
     request.timeout = 30_000;
-    return options ? new ScheduledActivityProvider(request, options.scheduler, lifetime.signal) : new JsonRpcProvider(request);
+    if (options) return new ScheduledActivityProvider(request, options.scheduler, lifetime.signal);
+    const direct = new JsonRpcProvider(request);
+    const origSend = direct._send.bind(direct);
+    direct._send = (payload) => {
+      recordAlchemyJsonRpcPayload(payload, rpcUrl);
+      return origSend(payload);
+    };
+    return direct;
   };
   const light = provider(), trace = provider();
   const destroy = () => {

@@ -1,0 +1,2912 @@
+{
+  "format": "selector-family/v2",
+  "selector": "0x4b3fd148",
+  "signature": "function borrow(uint256,address) returns(uint256)",
+  "domain": "credit",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_EULER_V2_CREDIT_ENABLED"
+  },
+  "meta": {
+    "label": "Euler V2 EVault same-tx deposit+borrow via EVC"
+  },
+  "values": {
+    "abi": {
+      "vault": [
+        "function EVC() view returns(address)",
+        "function asset() view returns(address)",
+        "function oracle() view returns(address)",
+        "function unitOfAccount() view returns(address)",
+        "function LTVBorrow(address) view returns(uint16)",
+        "function convertToShares(uint256) view returns(uint256)",
+        "function cash() view returns(uint256)",
+        "function totalBorrows() view returns(uint256)",
+        "function caps() view returns(uint16 supplyCap,uint16 borrowCap)",
+        "function deposit(uint256,address) returns(uint256)",
+        "function borrow(uint256,address) returns(uint256)"
+      ],
+      "evc": [
+        "function enableCollateral(address,address)",
+        "function enableController(address,address)"
+      ],
+      "oracle": [
+        "function getQuotes(uint256,address,address) view returns(uint256 bidOutAmount,uint256 askOutAmount)"
+      ],
+      "erc20": [
+        "function approve(address,uint256) returns(bool)",
+        "function decimals() view returns(uint8)"
+      ]
+    },
+    "constants": {
+      "zero": "0x0000000000000000000000000000000000000000",
+      "ten": "10",
+      "maxUint128": "340282366920938463463374607431768211455"
+    },
+    "inputs": [
+      "transactionOrigin",
+      "prefix"
+    ]
+  },
+  "math": {
+    "version": 1,
+    "entries": {
+      "eulerMaxBorrow": {
+        "model": "euler-v2:max-borrow",
+        "version": 1
+      }
+    },
+    "models": [
+      {
+        "id": "euler-v2:max-borrow",
+        "version": 1,
+        "program": [
+          {
+            "assert": {
+              "op": "eq",
+              "args": [
+                {
+                  "op": "length",
+                  "args": [
+                    "$input"
+                  ]
+                },
+                9
+              ]
+            },
+            "error": "euler maxBorrow arity"
+          },
+          {
+            "let": "colQuote",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                0
+              ]
+            }
+          },
+          {
+            "let": "debtQuote",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                1
+              ]
+            }
+          },
+          {
+            "let": "debtScale",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                2
+              ]
+            }
+          },
+          {
+            "let": "ltvBps",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                3
+              ]
+            }
+          },
+          {
+            "let": "cash",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                4
+              ]
+            }
+          },
+          {
+            "let": "totalBorrows",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                5
+              ]
+            }
+          },
+          {
+            "let": "rawBorrowCap",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                6
+              ]
+            }
+          },
+          {
+            "let": "debtBps",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                7
+              ]
+            }
+          },
+          {
+            "let": "maxCapSentinel",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                8
+              ]
+            }
+          },
+          {
+            "assert": {
+              "op": "and",
+              "args": [
+                {
+                  "op": "gt",
+                  "args": [
+                    "$colQuote",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "0"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "gt",
+                  "args": [
+                    "$debtQuote",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "0"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "gt",
+                  "args": [
+                    "$ltvBps",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "0"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "lte",
+                  "args": [
+                    "$ltvBps",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "10000"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "gt",
+                  "args": [
+                    "$debtBps",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "0"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "lte",
+                  "args": [
+                    "$debtBps",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "10000"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            "error": "euler maxBorrow params"
+          },
+          {
+            "let": "rawMax",
+            "value": {
+              "op": "div",
+              "args": [
+                {
+                  "op": "mul",
+                  "args": [
+                    {
+                      "op": "mul",
+                      "args": [
+                        "$colQuote",
+                        "$debtScale"
+                      ]
+                    },
+                    {
+                      "op": "mul",
+                      "args": [
+                        "$ltvBps",
+                        "$debtBps"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "mul",
+                  "args": [
+                    "$debtQuote",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "100000000"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "let": "safeRaw",
+            "value": {
+              "op": "if",
+              "args": [
+                {
+                  "op": "gt",
+                  "args": [
+                    "$rawMax",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "1"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "sub",
+                  "args": [
+                    "$rawMax",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "1"
+                      ]
+                    }
+                  ]
+                },
+                "$rawMax"
+              ]
+            }
+          },
+          {
+            "let": "capExp",
+            "value": {
+              "op": "number",
+              "args": [
+                {
+                  "op": "andUint",
+                  "args": [
+                    "$rawBorrowCap",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "63"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "let": "capMant",
+            "value": {
+              "op": "shrUint",
+              "args": [
+                "$rawBorrowCap",
+                {
+                  "op": "uint",
+                  "args": [
+                    "6"
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "let": "decodedCap",
+            "value": {
+              "op": "div",
+              "args": [
+                {
+                  "op": "mul",
+                  "args": [
+                    "$capMant",
+                    {
+                      "op": "pow",
+                      "args": [
+                        {
+                          "op": "uint",
+                          "args": [
+                            "10"
+                          ]
+                        },
+                        "$capExp"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "uint",
+                  "args": [
+                    "100"
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "let": "capRoom",
+            "value": {
+              "op": "if",
+              "args": [
+                {
+                  "op": "eq",
+                  "args": [
+                    "$rawBorrowCap",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "0"
+                      ]
+                    }
+                  ]
+                },
+                "$maxCapSentinel",
+                {
+                  "op": "if",
+                  "args": [
+                    {
+                      "op": "gt",
+                      "args": [
+                        "$decodedCap",
+                        {
+                          "op": "add",
+                          "args": [
+                            "$totalBorrows",
+                            {
+                              "op": "uint",
+                              "args": [
+                                "1"
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "op": "sub",
+                      "args": [
+                        {
+                          "op": "sub",
+                          "args": [
+                            "$decodedCap",
+                            "$totalBorrows"
+                          ]
+                        },
+                        {
+                          "op": "uint",
+                          "args": [
+                            "1"
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "op": "uint",
+                      "args": [
+                        "0"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "let": "out",
+            "value": {
+              "op": "min",
+              "args": [
+                "$safeRaw",
+                {
+                  "op": "min",
+                  "args": [
+                    "$cash",
+                    "$capRoom"
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "assert": {
+              "op": "gt",
+              "args": [
+                "$out",
+                {
+                  "op": "uint",
+                  "args": [
+                    "0"
+                  ]
+                }
+              ]
+            },
+            "error": "euler zero borrow"
+          },
+          {
+            "return": "$out"
+          }
+        ]
+      }
+    ]
+  },
+  "binding": {
+    "stateBinding": {
+      "poolNamespace": "euler-v2-col-vault"
+    },
+    "flow": {
+      "version": 1,
+      "steps": [
+        {
+          "id": "vaults",
+          "requirements": {
+            "transports": [
+              "eth-call"
+            ]
+          },
+          "requests": [
+            {
+              "id": "evc",
+              "kind": "eth-call",
+              "to": "$target",
+              "data": {
+                "op": "encode",
+                "args": [
+                  "vault",
+                  "EVC",
+                  []
+                ]
+              },
+              "completion": "return-data"
+            },
+            {
+              "id": "d-asset",
+              "kind": "eth-call",
+              "to": "$target",
+              "data": {
+                "op": "encode",
+                "args": [
+                  "vault",
+                  "asset",
+                  []
+                ]
+              },
+              "completion": "return-data"
+            },
+            {
+              "id": "oracle",
+              "kind": "eth-call",
+              "to": "$target",
+              "data": {
+                "op": "encode",
+                "args": [
+                  "vault",
+                  "oracle",
+                  []
+                ]
+              },
+              "completion": "return-data"
+            },
+            {
+              "id": "uoa",
+              "kind": "eth-call",
+              "to": "$target",
+              "data": {
+                "op": "encode",
+                "args": [
+                  "vault",
+                  "unitOfAccount",
+                  []
+                ]
+              },
+              "completion": "return-data"
+            },
+            {
+              "id": "ltv",
+              "kind": "eth-call",
+              "to": "$target",
+              "data": {
+                "op": "encode",
+                "args": [
+                  "vault",
+                  "LTVBorrow",
+                  [
+                    {
+                      "op": "address",
+                      "args": [
+                        {
+                          "op": "bytes",
+                          "args": [
+                            "$scope.poolId",
+                            12,
+                            20
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                ]
+              },
+              "completion": "return-data"
+            },
+            {
+              "id": "c-asset",
+              "kind": "eth-call",
+              "to": {
+                "op": "address",
+                "args": [
+                  {
+                    "op": "bytes",
+                    "args": [
+                      "$scope.poolId",
+                      12,
+                      20
+                    ]
+                  }
+                ]
+              },
+              "data": {
+                "op": "encode",
+                "args": [
+                  "vault",
+                  "asset",
+                  []
+                ]
+              },
+              "completion": "return-data"
+            }
+          ],
+          "decode": [
+            {
+              "assert": {
+                "op": "eq",
+                "args": [
+                  {
+                    "op": "length",
+                    "args": [
+                      "$results"
+                    ]
+                  },
+                  {
+                    "op": "length",
+                    "args": [
+                      "$requests"
+                    ]
+                  }
+                ]
+              },
+              "error": "euler vaults count"
+            },
+            {
+              "let": "colVault",
+              "value": {
+                "op": "address",
+                "args": [
+                  {
+                    "op": "bytes",
+                    "args": [
+                      "$scope.poolId",
+                      12,
+                      20
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "let": "evcAddr",
+              "value": {
+                "op": "address",
+                "args": [
+                  {
+                    "op": "decodeCanonical",
+                    "args": [
+                      "vault",
+                      "EVC",
+                      {
+                        "op": "get",
+                        "args": [
+                          {
+                            "op": "returned",
+                            "args": [
+                              "evc"
+                            ]
+                          },
+                          "data"
+                        ]
+                      },
+                      0
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "let": "debtAsset",
+              "value": {
+                "op": "address",
+                "args": [
+                  {
+                    "op": "decodeCanonical",
+                    "args": [
+                      "vault",
+                      "asset",
+                      {
+                        "op": "get",
+                        "args": [
+                          {
+                            "op": "returned",
+                            "args": [
+                              "d-asset"
+                            ]
+                          },
+                          "data"
+                        ]
+                      },
+                      0
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "let": "oracleAddr",
+              "value": {
+                "op": "address",
+                "args": [
+                  {
+                    "op": "decodeCanonical",
+                    "args": [
+                      "vault",
+                      "oracle",
+                      {
+                        "op": "get",
+                        "args": [
+                          {
+                            "op": "returned",
+                            "args": [
+                              "oracle"
+                            ]
+                          },
+                          "data"
+                        ]
+                      },
+                      0
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "let": "uoaAddr",
+              "value": {
+                "op": "address",
+                "args": [
+                  {
+                    "op": "decodeCanonical",
+                    "args": [
+                      "vault",
+                      "unitOfAccount",
+                      {
+                        "op": "get",
+                        "args": [
+                          {
+                            "op": "returned",
+                            "args": [
+                              "uoa"
+                            ]
+                          },
+                          "data"
+                        ]
+                      },
+                      0
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "let": "ltvBps",
+              "value": {
+                "op": "decodeCanonical",
+                "args": [
+                  "vault",
+                  "LTVBorrow",
+                  {
+                    "op": "get",
+                    "args": [
+                      {
+                        "op": "returned",
+                        "args": [
+                          "ltv"
+                        ]
+                      },
+                      "data"
+                    ]
+                  },
+                  0
+                ]
+              }
+            },
+            {
+              "let": "colAsset",
+              "value": {
+                "op": "address",
+                "args": [
+                  {
+                    "op": "decodeCanonical",
+                    "args": [
+                      "vault",
+                      "asset",
+                      {
+                        "op": "get",
+                        "args": [
+                          {
+                            "op": "returned",
+                            "args": [
+                              "c-asset"
+                            ]
+                          },
+                          "data"
+                        ]
+                      },
+                      0
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "assert": {
+                "op": "and",
+                "args": [
+                  {
+                    "op": "ne",
+                    "args": [
+                      "$evcAddr",
+                      "$constants.zero"
+                    ]
+                  },
+                  {
+                    "op": "ne",
+                    "args": [
+                      "$oracleAddr",
+                      "$constants.zero"
+                    ]
+                  },
+                  {
+                    "op": "ne",
+                    "args": [
+                      "$colAsset",
+                      "$debtAsset"
+                    ]
+                  },
+                  {
+                    "op": "not",
+                    "args": [
+                      {
+                        "op": "sameAddress",
+                        "args": [
+                          "$colVault",
+                          "$target"
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "op": "gt",
+                    "args": [
+                      "$ltvBps",
+                      {
+                        "op": "uint",
+                        "args": [
+                          "0"
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              },
+              "error": "euler invalid vaults or zero LTV"
+            },
+            {
+              "return": {
+                "source": {
+                  "op": "source",
+                  "args": [
+                    "$results"
+                  ]
+                },
+                "evc": "$evcAddr",
+                "colVault": "$colVault",
+                "debtVault": "$target",
+                "tokenIn": "$colAsset",
+                "tokenOut": "$debtAsset",
+                "oracle": "$oracleAddr",
+                "unitOfAccount": "$uoaAddr",
+                "ltvBps": "$ltvBps"
+              }
+            }
+          ]
+        },
+        {
+          "id": "decimals",
+          "requirements": {
+            "transports": [
+              "eth-call"
+            ]
+          },
+          "requests": [
+            {
+              "id": "c-dec",
+              "kind": "eth-call",
+              "to": "$steps.vaults.tokenIn",
+              "data": {
+                "op": "encode",
+                "args": [
+                  "erc20",
+                  "decimals",
+                  []
+                ]
+              },
+              "completion": "return-data"
+            },
+            {
+              "id": "d-dec",
+              "kind": "eth-call",
+              "to": "$steps.vaults.tokenOut",
+              "data": {
+                "op": "encode",
+                "args": [
+                  "erc20",
+                  "decimals",
+                  []
+                ]
+              },
+              "completion": "return-data"
+            }
+          ],
+          "decode": [
+            {
+              "assert": {
+                "op": "eq",
+                "args": [
+                  {
+                    "op": "length",
+                    "args": [
+                      "$results"
+                    ]
+                  },
+                  {
+                    "op": "length",
+                    "args": [
+                      "$requests"
+                    ]
+                  }
+                ]
+              },
+              "error": "euler decimals count"
+            },
+            {
+              "evaluate": {
+                "op": "assertSource",
+                "args": [
+                  {
+                    "op": "source",
+                    "args": [
+                      "$results"
+                    ]
+                  },
+                  "$steps.vaults.source"
+                ]
+              }
+            },
+            {
+              "let": "colDec",
+              "value": {
+                "op": "number",
+                "args": [
+                  {
+                    "op": "decodeCanonical",
+                    "args": [
+                      "erc20",
+                      "decimals",
+                      {
+                        "op": "get",
+                        "args": [
+                          {
+                            "op": "returned",
+                            "args": [
+                              "c-dec"
+                            ]
+                          },
+                          "data"
+                        ]
+                      },
+                      0
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "let": "debtDec",
+              "value": {
+                "op": "number",
+                "args": [
+                  {
+                    "op": "decodeCanonical",
+                    "args": [
+                      "erc20",
+                      "decimals",
+                      {
+                        "op": "get",
+                        "args": [
+                          {
+                            "op": "returned",
+                            "args": [
+                              "d-dec"
+                            ]
+                          },
+                          "data"
+                        ]
+                      },
+                      0
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "let": "colTest",
+              "value": {
+                "op": "mul",
+                "args": [
+                  {
+                    "op": "uint",
+                    "args": [
+                      "100"
+                    ]
+                  },
+                  {
+                    "op": "pow",
+                    "args": [
+                      {
+                        "op": "uint",
+                        "args": [
+                          "10"
+                        ]
+                      },
+                      "$colDec"
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "let": "colScale",
+              "value": {
+                "op": "pow",
+                "args": [
+                  {
+                    "op": "uint",
+                    "args": [
+                      "10"
+                    ]
+                  },
+                  "$colDec"
+                ]
+              }
+            },
+            {
+              "let": "debtScale",
+              "value": {
+                "op": "pow",
+                "args": [
+                  {
+                    "op": "uint",
+                    "args": [
+                      "10"
+                    ]
+                  },
+                  "$debtDec"
+                ]
+              }
+            },
+            {
+              "return": {
+                "source": "$steps.vaults.source",
+                "evc": "$steps.vaults.evc",
+                "colVault": "$steps.vaults.colVault",
+                "debtVault": "$steps.vaults.debtVault",
+                "tokenIn": "$steps.vaults.tokenIn",
+                "tokenOut": "$steps.vaults.tokenOut",
+                "oracle": "$steps.vaults.oracle",
+                "unitOfAccount": "$steps.vaults.unitOfAccount",
+                "ltvBps": "$steps.vaults.ltvBps",
+                "colScale": "$colScale",
+                "debtScale": "$debtScale",
+                "colTest": "$colTest"
+              }
+            }
+          ]
+        },
+        {
+          "id": "shares",
+          "requirements": {
+            "transports": [
+              "eth-call"
+            ]
+          },
+          "requests": [
+            {
+              "id": "c-sh",
+              "kind": "eth-call",
+              "to": "$steps.decimals.colVault",
+              "data": {
+                "op": "encode",
+                "args": [
+                  "vault",
+                  "convertToShares",
+                  [
+                    "$steps.decimals.colTest"
+                  ]
+                ]
+              },
+              "completion": "return-data"
+            },
+            {
+              "id": "cash",
+              "kind": "eth-call",
+              "to": "$steps.decimals.debtVault",
+              "data": {
+                "op": "encode",
+                "args": [
+                  "vault",
+                  "cash",
+                  []
+                ]
+              },
+              "completion": "return-data"
+            },
+            {
+              "id": "tb",
+              "kind": "eth-call",
+              "to": "$steps.decimals.debtVault",
+              "data": {
+                "op": "encode",
+                "args": [
+                  "vault",
+                  "totalBorrows",
+                  []
+                ]
+              },
+              "completion": "return-data"
+            },
+            {
+              "id": "caps",
+              "kind": "eth-call",
+              "to": "$steps.decimals.debtVault",
+              "data": {
+                "op": "encode",
+                "args": [
+                  "vault",
+                  "caps",
+                  []
+                ]
+              },
+              "completion": "return-data"
+            }
+          ],
+          "decode": [
+            {
+              "assert": {
+                "op": "eq",
+                "args": [
+                  {
+                    "op": "length",
+                    "args": [
+                      "$results"
+                    ]
+                  },
+                  {
+                    "op": "length",
+                    "args": [
+                      "$requests"
+                    ]
+                  }
+                ]
+              },
+              "error": "euler shares count"
+            },
+            {
+              "evaluate": {
+                "op": "assertSource",
+                "args": [
+                  {
+                    "op": "source",
+                    "args": [
+                      "$results"
+                    ]
+                  },
+                  "$steps.decimals.source"
+                ]
+              }
+            },
+            {
+              "return": {
+                "source": "$steps.decimals.source",
+                "colShares": {
+                  "op": "decodeCanonical",
+                  "args": [
+                    "vault",
+                    "convertToShares",
+                    {
+                      "op": "get",
+                      "args": [
+                        {
+                          "op": "returned",
+                          "args": [
+                            "c-sh"
+                          ]
+                        },
+                        "data"
+                      ]
+                    },
+                    0
+                  ]
+                },
+                "cash": {
+                  "op": "decodeCanonical",
+                  "args": [
+                    "vault",
+                    "cash",
+                    {
+                      "op": "get",
+                      "args": [
+                        {
+                          "op": "returned",
+                          "args": [
+                            "cash"
+                          ]
+                        },
+                        "data"
+                      ]
+                    },
+                    0
+                  ]
+                },
+                "totalBorrows": {
+                  "op": "decodeCanonical",
+                  "args": [
+                    "vault",
+                    "totalBorrows",
+                    {
+                      "op": "get",
+                      "args": [
+                        {
+                          "op": "returned",
+                          "args": [
+                            "tb"
+                          ]
+                        },
+                        "data"
+                      ]
+                    },
+                    0
+                  ]
+                },
+                "rawBorrowCap": {
+                  "op": "at",
+                  "args": [
+                    {
+                      "op": "decodeCanonical",
+                      "args": [
+                        "vault",
+                        "caps",
+                        {
+                          "op": "get",
+                          "args": [
+                            {
+                              "op": "returned",
+                              "args": [
+                                "caps"
+                              ]
+                            },
+                            "data"
+                          ]
+                        }
+                      ]
+                    },
+                    1
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        {
+          "id": "quotes",
+          "requirements": {
+            "transports": [
+              "eth-call"
+            ]
+          },
+          "requests": [
+            {
+              "id": "cq",
+              "kind": "eth-call",
+              "to": "$steps.decimals.oracle",
+              "data": {
+                "op": "encode",
+                "args": [
+                  "oracle",
+                  "getQuotes",
+                  [
+                    "$steps.shares.colShares",
+                    "$steps.decimals.colVault",
+                    "$steps.decimals.unitOfAccount"
+                  ]
+                ]
+              },
+              "completion": "return-data"
+            },
+            {
+              "id": "dq",
+              "kind": "eth-call",
+              "to": "$steps.decimals.oracle",
+              "data": {
+                "op": "encode",
+                "args": [
+                  "oracle",
+                  "getQuotes",
+                  [
+                    "$steps.decimals.debtScale",
+                    "$steps.decimals.tokenOut",
+                    "$steps.decimals.unitOfAccount"
+                  ]
+                ]
+              },
+              "completion": "return-data"
+            }
+          ],
+          "decode": [
+            {
+              "assert": {
+                "op": "eq",
+                "args": [
+                  {
+                    "op": "length",
+                    "args": [
+                      "$results"
+                    ]
+                  },
+                  {
+                    "op": "length",
+                    "args": [
+                      "$requests"
+                    ]
+                  }
+                ]
+              },
+              "error": "euler quotes count"
+            },
+            {
+              "evaluate": {
+                "op": "assertSource",
+                "args": [
+                  {
+                    "op": "source",
+                    "args": [
+                      "$results"
+                    ]
+                  },
+                  "$steps.decimals.source"
+                ]
+              }
+            },
+            {
+              "let": "colQuote",
+              "value": {
+                "op": "at",
+                "args": [
+                  {
+                    "op": "decodeCanonical",
+                    "args": [
+                      "oracle",
+                      "getQuotes",
+                      {
+                        "op": "get",
+                        "args": [
+                          {
+                            "op": "returned",
+                            "args": [
+                              "cq"
+                            ]
+                          },
+                          "data"
+                        ]
+                      }
+                    ]
+                  },
+                  0
+                ]
+              }
+            },
+            {
+              "let": "debtQuote",
+              "value": {
+                "op": "at",
+                "args": [
+                  {
+                    "op": "decodeCanonical",
+                    "args": [
+                      "oracle",
+                      "getQuotes",
+                      {
+                        "op": "get",
+                        "args": [
+                          {
+                            "op": "returned",
+                            "args": [
+                              "dq"
+                            ]
+                          },
+                          "data"
+                        ]
+                      }
+                    ]
+                  },
+                  1
+                ]
+              }
+            },
+            {
+              "let": "debtTest",
+              "value": {
+                "op": "model",
+                "args": [
+                  "eulerMaxBorrow",
+                  [
+                    "$colQuote",
+                    "$debtQuote",
+                    "$steps.decimals.debtScale",
+                    "$steps.decimals.ltvBps",
+                    "$steps.shares.cash",
+                    "$steps.shares.totalBorrows",
+                    "$steps.shares.rawBorrowCap",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "2500"
+                      ]
+                    },
+                    "$constants.maxUint128"
+                  ]
+                ]
+              }
+            },
+            {
+              "return": {
+                "source": "$steps.decimals.source",
+                "evc": "$steps.decimals.evc",
+                "colVault": "$steps.decimals.colVault",
+                "debtVault": "$steps.decimals.debtVault",
+                "tokenIn": "$steps.decimals.tokenIn",
+                "tokenOut": "$steps.decimals.tokenOut",
+                "oracle": "$steps.decimals.oracle",
+                "unitOfAccount": "$steps.decimals.unitOfAccount",
+                "ltvBps": "$steps.decimals.ltvBps",
+                "colScale": "$steps.decimals.colScale",
+                "debtScale": "$steps.decimals.debtScale",
+                "colTest": "$steps.decimals.colTest",
+                "debtTest": "$debtTest"
+              }
+            }
+          ]
+        },
+        {
+          "id": "active",
+          "requirements": {
+            "transports": [
+              "effect-delta-simulation"
+            ],
+            "caller": "executor",
+            "effects": [
+              "return-data",
+              "token-delta"
+            ]
+          },
+          "requests": [
+            {
+              "id": "active-euler-borrow",
+              "kind": "effect-delta-simulation",
+              "preCalls": [
+                {
+                  "caller": {
+                    "kind": "executor"
+                  },
+                  "to": "$steps.quotes.tokenIn",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "erc20",
+                      "approve",
+                      [
+                        "$steps.quotes.colVault",
+                        "$steps.quotes.colTest"
+                      ]
+                    ]
+                  }
+                },
+                {
+                  "caller": {
+                    "kind": "executor"
+                  },
+                  "to": "$steps.quotes.evc",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "evc",
+                      "enableCollateral",
+                      [
+                        "$executor",
+                        "$steps.quotes.colVault"
+                      ]
+                    ]
+                  }
+                },
+                {
+                  "caller": {
+                    "kind": "executor"
+                  },
+                  "to": "$steps.quotes.evc",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "evc",
+                      "enableController",
+                      [
+                        "$executor",
+                        "$steps.quotes.debtVault"
+                      ]
+                    ]
+                  }
+                },
+                {
+                  "caller": {
+                    "kind": "executor"
+                  },
+                  "to": "$steps.quotes.colVault",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "vault",
+                      "deposit",
+                      [
+                        "$steps.quotes.colTest",
+                        "$executor"
+                      ]
+                    ]
+                  }
+                }
+              ],
+              "call": {
+                "caller": {
+                  "kind": "executor"
+                },
+                "executionMode": {
+                  "op": "if",
+                  "args": [
+                    {
+                      "op": "defined",
+                      "args": [
+                        "$transactionOrigin"
+                      ]
+                    },
+                    "impersonated-call-frame",
+                    "top-level"
+                  ]
+                },
+                "to": "$steps.quotes.debtVault",
+                "data": {
+                  "op": "encode",
+                  "args": [
+                    "vault",
+                    "borrow",
+                    [
+                      "$steps.quotes.debtTest",
+                      "$executor"
+                    ]
+                  ]
+                }
+              },
+              "overrideIntent": {
+                "caller": {
+                  "kind": "executor"
+                },
+                "tokenBalances": [
+                  {
+                    "token": "$steps.quotes.tokenIn",
+                    "amount": "$steps.quotes.colTest"
+                  }
+                ]
+              },
+              "observe": [
+                "return-data",
+                "token-delta"
+              ],
+              "observeTokenBalances": [
+                {
+                  "token": "$steps.quotes.tokenIn",
+                  "account": {
+                    "kind": "executor"
+                  }
+                },
+                {
+                  "token": "$steps.quotes.tokenOut",
+                  "account": {
+                    "kind": "executor"
+                  }
+                }
+              ]
+            }
+          ],
+          "decode": [
+            {
+              "assert": {
+                "op": "eq",
+                "args": [
+                  {
+                    "op": "length",
+                    "args": [
+                      "$results"
+                    ]
+                  },
+                  {
+                    "op": "length",
+                    "args": [
+                      "$requests"
+                    ]
+                  }
+                ]
+              },
+              "error": "euler active sim count"
+            },
+            {
+              "evaluate": {
+                "op": "assertSource",
+                "args": [
+                  {
+                    "op": "source",
+                    "args": [
+                      "$results"
+                    ]
+                  },
+                  "$steps.quotes.source"
+                ]
+              }
+            },
+            {
+              "let": "borrowed",
+              "value": {
+                "op": "decodeCanonical",
+                "args": [
+                  "vault",
+                  "borrow",
+                  {
+                    "op": "get",
+                    "args": [
+                      {
+                        "op": "returned",
+                        "args": [
+                          "active-euler-borrow"
+                        ]
+                      },
+                      "data"
+                    ]
+                  },
+                  0
+                ]
+              }
+            },
+            {
+              "assert": {
+                "op": "eq",
+                "args": [
+                  "$borrowed",
+                  "$steps.quotes.debtTest"
+                ]
+              },
+              "error": "euler active return mismatch"
+            },
+            {
+              "let": "collateralDelta",
+              "value": {
+                "op": "tokenDelta",
+                "args": [
+                  {
+                    "result": {
+                      "op": "result",
+                      "args": [
+                        "active-euler-borrow"
+                      ]
+                    },
+                    "token": "$steps.quotes.tokenIn",
+                    "account": "$executor",
+                    "direction": "decrease",
+                    "amount": "$steps.quotes.colTest"
+                  }
+                ]
+              }
+            },
+            {
+              "let": "debtDelta",
+              "value": {
+                "op": "tokenDelta",
+                "args": [
+                  {
+                    "result": {
+                      "op": "result",
+                      "args": [
+                        "active-euler-borrow"
+                      ]
+                    },
+                    "token": "$steps.quotes.tokenOut",
+                    "account": "$executor",
+                    "direction": "increase",
+                    "amount": "$steps.quotes.debtTest"
+                  }
+                ]
+              }
+            },
+            {
+              "assert": {
+                "op": "and",
+                "args": [
+                  "$collateralDelta",
+                  "$debtDelta"
+                ]
+              },
+              "error": "euler-active collateral debit or debt receipt mismatch"
+            },
+            {
+              "return": "$steps.quotes"
+            }
+          ]
+        }
+      ],
+      "result": "$steps.active"
+    },
+    "facts": {},
+    "descriptor": {
+      "evc": "$binding.evc",
+      "colVault": "$binding.colVault",
+      "debtVault": "$binding.debtVault",
+      "tokenIn": "$binding.tokenIn",
+      "tokenOut": "$binding.tokenOut",
+      "oracle": "$binding.oracle",
+      "unitOfAccount": "$binding.unitOfAccount",
+      "ltvBps": "$binding.ltvBps",
+      "colScale": "$binding.colScale",
+      "debtScale": "$binding.debtScale"
+    }
+  },
+  "routes": {
+    "checks": [
+      {
+        "assert": {
+          "op": "not",
+          "args": [
+            {
+              "op": "sameAddress",
+              "args": [
+                "$descriptor.tokenIn",
+                "$descriptor.tokenOut"
+              ]
+            }
+          ]
+        },
+        "error": "euler identical tokens"
+      }
+    ],
+    "directions": [
+      {
+        "id": "collateral-debt",
+        "tokenIn": "$descriptor.tokenIn",
+        "tokenOut": "$descriptor.tokenOut",
+        "taxonomy": {
+          "slotKind": "lend"
+        },
+        "fields": {
+          "lifecycle": "standing-position",
+          "colVault": "$descriptor.colVault"
+        }
+      }
+    ]
+  },
+  "execution": {
+    "version": 2,
+    "settlement": {
+      "directOutput": false
+    },
+    "protectedAddresses": [
+      "$descriptor.evc",
+      "$descriptor.colVault",
+      "$descriptor.debtVault",
+      "$descriptor.tokenIn",
+      "$descriptor.tokenOut"
+    ],
+    "requireCanonicalSource": true,
+    "steps": [
+      {
+        "id": "enableCollateral",
+        "call": {
+          "target": "$descriptor.evc",
+          "signature": "function enableCollateral(address,address)",
+          "args": [
+            "$executor",
+            "$descriptor.colVault"
+          ]
+        }
+      },
+      {
+        "id": "enableController",
+        "call": {
+          "target": "$descriptor.evc",
+          "signature": "function enableController(address,address)",
+          "args": [
+            "$executor",
+            "$descriptor.debtVault"
+          ]
+        }
+      },
+      {
+        "id": "depositCollateral",
+        "approval": {
+          "token": "$route.tokenIn",
+          "spender": "$descriptor.colVault",
+          "mode": "exact-clear",
+          "verifyAllowance": true
+        },
+        "call": {
+          "target": "$descriptor.colVault",
+          "signature": "function deposit(uint256,address) returns(uint256)",
+          "args": [
+            {
+              "runtime": "amountIn"
+            },
+            "$executor"
+          ]
+        }
+      },
+      {
+        "id": "borrowDebt",
+        "call": {
+          "target": "$descriptor.debtVault",
+          "signature": "function borrow(uint256,address) returns(uint256)",
+          "args": [
+            "$creditQuote.amountOut",
+            "$executor"
+          ]
+        }
+      }
+    ],
+    "effects": [
+      {
+        "kind": "debit",
+        "token": "$route.tokenIn",
+        "account": "$executor",
+        "equals": {
+          "runtime": "amountIn"
+        }
+      },
+      {
+        "kind": "credit",
+        "token": "$route.tokenOut",
+        "account": "$recipient",
+        "equals": "$creditQuote.amountOut",
+        "minimum": "$minAmountOut"
+      },
+      {
+        "kind": "unchanged-native"
+      }
+    ]
+  },
+  "credit": {
+    "version": 1,
+    "activeBehaviorProof": "required",
+    "position": {
+      "lifecycle": "standing-position",
+      "finalSafety": "position-and-repayment-required",
+      "key": {
+        "op": "hash",
+        "args": [
+          {
+            "familyId": "$descriptor.familyId",
+            "instanceKey": "$descriptor.instanceKey",
+            "routeKey": "$route.routeKey",
+            "lifecycle": "standing-position"
+          }
+        ]
+      }
+    },
+    "risk": {
+      "debtBpsCandidates": [
+        "9990"
+      ],
+      "blocksPrefixInversion": true,
+      "inputChecks": [
+        {
+          "assert": {
+            "op": "eq",
+            "args": [
+              {
+                "op": "length",
+                "args": [
+                  {
+                    "op": "coalesce",
+                    "args": [
+                      "$prefix",
+                      []
+                    ]
+                  }
+                ]
+              },
+              0
+            ]
+          },
+          "error": "euler-v2 sequential prefix requires an unimplemented state transition"
+        }
+      ],
+      "evidence": {
+        "version": 1,
+        "steps": [
+          {
+            "id": "shares",
+            "requirements": {
+              "transports": [
+                "eth-call"
+              ]
+            },
+            "requests": [
+              {
+                "id": "c-sh",
+                "kind": "eth-call",
+                "to": "$descriptor.colVault",
+                "data": {
+                  "op": "encode",
+                  "args": [
+                    "vault",
+                    "convertToShares",
+                    [
+                      "$collateralAmount"
+                    ]
+                  ]
+                },
+                "completion": "return-data"
+              }
+            ],
+            "decode": [
+              {
+                "assert": {
+                  "op": "eq",
+                  "args": [
+                    {
+                      "op": "length",
+                      "args": [
+                        "$results"
+                      ]
+                    },
+                    {
+                      "op": "length",
+                      "args": [
+                        "$requests"
+                      ]
+                    }
+                  ]
+                },
+                "error": "euler risk shares count"
+              },
+              {
+                "return": {
+                  "source": {
+                    "op": "source",
+                    "args": [
+                      "$results"
+                    ]
+                  },
+                  "colShares": {
+                    "op": "decodeCanonical",
+                    "args": [
+                      "vault",
+                      "convertToShares",
+                      {
+                        "op": "get",
+                        "args": [
+                          {
+                            "op": "returned",
+                            "args": [
+                              "c-sh"
+                            ]
+                          },
+                          "data"
+                        ]
+                      },
+                      0
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "id": "state",
+            "requirements": {
+              "transports": [
+                "eth-call"
+              ]
+            },
+            "requests": [
+              {
+                "id": "cq",
+                "kind": "eth-call",
+                "to": "$descriptor.oracle",
+                "data": {
+                  "op": "encode",
+                  "args": [
+                    "oracle",
+                    "getQuotes",
+                    [
+                      "$steps.shares.colShares",
+                      "$descriptor.colVault",
+                      "$descriptor.unitOfAccount"
+                    ]
+                  ]
+                },
+                "completion": "return-data"
+              },
+              {
+                "id": "dq",
+                "kind": "eth-call",
+                "to": "$descriptor.oracle",
+                "data": {
+                  "op": "encode",
+                  "args": [
+                    "oracle",
+                    "getQuotes",
+                    [
+                      "$descriptor.debtScale",
+                      "$descriptor.tokenOut",
+                      "$descriptor.unitOfAccount"
+                    ]
+                  ]
+                },
+                "completion": "return-data"
+              },
+              {
+                "id": "cash",
+                "kind": "eth-call",
+                "to": "$descriptor.debtVault",
+                "data": {
+                  "op": "encode",
+                  "args": [
+                    "vault",
+                    "cash",
+                    []
+                  ]
+                },
+                "completion": "return-data"
+              },
+              {
+                "id": "tb",
+                "kind": "eth-call",
+                "to": "$descriptor.debtVault",
+                "data": {
+                  "op": "encode",
+                  "args": [
+                    "vault",
+                    "totalBorrows",
+                    []
+                  ]
+                },
+                "completion": "return-data"
+              },
+              {
+                "id": "caps",
+                "kind": "eth-call",
+                "to": "$descriptor.debtVault",
+                "data": {
+                  "op": "encode",
+                  "args": [
+                    "vault",
+                    "caps",
+                    []
+                  ]
+                },
+                "completion": "return-data"
+              }
+            ],
+            "decode": [
+              {
+                "assert": {
+                  "op": "eq",
+                  "args": [
+                    {
+                      "op": "length",
+                      "args": [
+                        "$results"
+                      ]
+                    },
+                    {
+                      "op": "length",
+                      "args": [
+                        "$requests"
+                      ]
+                    }
+                  ]
+                },
+                "error": "euler risk state count"
+              },
+              {
+                "evaluate": {
+                  "op": "assertSource",
+                  "args": [
+                    {
+                      "op": "source",
+                      "args": [
+                        "$results"
+                      ]
+                    },
+                    "$steps.shares.source"
+                  ]
+                }
+              },
+              {
+                "return": {
+                  "source": "$steps.shares.source",
+                  "colQuote": {
+                    "op": "at",
+                    "args": [
+                      {
+                        "op": "decodeCanonical",
+                        "args": [
+                          "oracle",
+                          "getQuotes",
+                          {
+                            "op": "get",
+                            "args": [
+                              {
+                                "op": "returned",
+                                "args": [
+                                  "cq"
+                                ]
+                              },
+                              "data"
+                            ]
+                          }
+                        ]
+                      },
+                      0
+                    ]
+                  },
+                  "debtQuote": {
+                    "op": "at",
+                    "args": [
+                      {
+                        "op": "decodeCanonical",
+                        "args": [
+                          "oracle",
+                          "getQuotes",
+                          {
+                            "op": "get",
+                            "args": [
+                              {
+                                "op": "returned",
+                                "args": [
+                                  "dq"
+                                ]
+                              },
+                              "data"
+                            ]
+                          }
+                        ]
+                      },
+                      1
+                    ]
+                  },
+                  "cash": {
+                    "op": "decodeCanonical",
+                    "args": [
+                      "vault",
+                      "cash",
+                      {
+                        "op": "get",
+                        "args": [
+                          {
+                            "op": "returned",
+                            "args": [
+                              "cash"
+                            ]
+                          },
+                          "data"
+                        ]
+                      },
+                      0
+                    ]
+                  },
+                  "totalBorrows": {
+                    "op": "decodeCanonical",
+                    "args": [
+                      "vault",
+                      "totalBorrows",
+                      {
+                        "op": "get",
+                        "args": [
+                          {
+                            "op": "returned",
+                            "args": [
+                              "tb"
+                            ]
+                          },
+                          "data"
+                        ]
+                      },
+                      0
+                    ]
+                  },
+                  "rawBorrowCap": {
+                    "op": "at",
+                    "args": [
+                      {
+                        "op": "decodeCanonical",
+                        "args": [
+                          "vault",
+                          "caps",
+                          {
+                            "op": "get",
+                            "args": [
+                              {
+                                "op": "returned",
+                                "args": [
+                                  "caps"
+                                ]
+                              },
+                              "data"
+                            ]
+                          }
+                        ]
+                      },
+                      1
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "id": "borrow",
+            "requirements": {
+              "transports": [
+                "effect-delta-simulation"
+              ],
+              "caller": "executor",
+              "effects": [
+                "return-data",
+                "token-delta"
+              ]
+            },
+            "requests": [
+              {
+                "id": "credit-exact-borrow",
+                "kind": "effect-delta-simulation",
+                "preCalls": [
+                  {
+                    "caller": {
+                      "kind": "executor"
+                    },
+                    "to": "$descriptor.tokenIn",
+                    "data": {
+                      "op": "encode",
+                      "args": [
+                        "erc20",
+                        "approve",
+                        [
+                          "$descriptor.colVault",
+                          "$collateralAmount"
+                        ]
+                      ]
+                    }
+                  },
+                  {
+                    "caller": {
+                      "kind": "executor"
+                    },
+                    "to": "$descriptor.evc",
+                    "data": {
+                      "op": "encode",
+                      "args": [
+                        "evc",
+                        "enableCollateral",
+                        [
+                          "$executor",
+                          "$descriptor.colVault"
+                        ]
+                      ]
+                    }
+                  },
+                  {
+                    "caller": {
+                      "kind": "executor"
+                    },
+                    "to": "$descriptor.evc",
+                    "data": {
+                      "op": "encode",
+                      "args": [
+                        "evc",
+                        "enableController",
+                        [
+                          "$executor",
+                          "$descriptor.debtVault"
+                        ]
+                      ]
+                    }
+                  },
+                  {
+                    "caller": {
+                      "kind": "executor"
+                    },
+                    "to": "$descriptor.colVault",
+                    "data": {
+                      "op": "encode",
+                      "args": [
+                        "vault",
+                        "deposit",
+                        [
+                          "$collateralAmount",
+                          "$executor"
+                        ]
+                      ]
+                    }
+                  }
+                ],
+                "call": {
+                  "caller": {
+                    "kind": "executor"
+                  },
+                  "executionMode": {
+                    "op": "if",
+                    "args": [
+                      {
+                        "op": "defined",
+                        "args": [
+                          "$transactionOrigin"
+                        ]
+                      },
+                      "impersonated-call-frame",
+                      "top-level"
+                    ]
+                  },
+                  "to": "$descriptor.debtVault",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "vault",
+                      "borrow",
+                      [
+                        {
+                          "op": "model",
+                          "args": [
+                            "eulerMaxBorrow",
+                            [
+                              "$steps.state.colQuote",
+                              "$steps.state.debtQuote",
+                              "$descriptor.debtScale",
+                              "$descriptor.ltvBps",
+                              "$steps.state.cash",
+                              "$steps.state.totalBorrows",
+                              "$steps.state.rawBorrowCap",
+                              "$debtBps",
+                              "$constants.maxUint128"
+                            ]
+                          ]
+                        },
+                        "$executor"
+                      ]
+                    ]
+                  }
+                },
+                "overrideIntent": {
+                  "caller": {
+                    "kind": "executor"
+                  },
+                  "tokenBalances": [
+                    {
+                      "token": "$descriptor.tokenIn",
+                      "amount": "$collateralAmount"
+                    }
+                  ]
+                },
+                "observe": [
+                  "return-data",
+                  "token-delta"
+                ],
+                "observeTokenBalances": [
+                  {
+                    "token": "$descriptor.tokenIn",
+                    "account": {
+                      "kind": "executor"
+                    }
+                  },
+                  {
+                    "token": "$descriptor.tokenOut",
+                    "account": {
+                      "kind": "executor"
+                    }
+                  }
+                ]
+              }
+            ],
+            "decode": [
+              {
+                "assert": {
+                  "op": "eq",
+                  "args": [
+                    {
+                      "op": "length",
+                      "args": [
+                        "$results"
+                      ]
+                    },
+                    {
+                      "op": "length",
+                      "args": [
+                        "$requests"
+                      ]
+                    }
+                  ]
+                },
+                "error": "euler exact borrow count"
+              },
+              {
+                "evaluate": {
+                  "op": "assertSource",
+                  "args": [
+                    {
+                      "op": "source",
+                      "args": [
+                        "$results"
+                      ]
+                    },
+                    "$steps.state.source"
+                  ]
+                }
+              },
+              {
+                "let": "requested",
+                "value": {
+                  "op": "model",
+                  "args": [
+                    "eulerMaxBorrow",
+                    [
+                      "$steps.state.colQuote",
+                      "$steps.state.debtQuote",
+                      "$descriptor.debtScale",
+                      "$descriptor.ltvBps",
+                      "$steps.state.cash",
+                      "$steps.state.totalBorrows",
+                      "$steps.state.rawBorrowCap",
+                      "$debtBps",
+                      "$constants.maxUint128"
+                    ]
+                  ]
+                }
+              },
+              {
+                "let": "collateralDelta",
+                "value": {
+                  "op": "tokenDelta",
+                  "args": [
+                    {
+                      "result": {
+                        "op": "result",
+                        "args": [
+                          "credit-exact-borrow"
+                        ]
+                      },
+                      "token": "$descriptor.tokenIn",
+                      "account": "$executor",
+                      "direction": "decrease",
+                      "amount": "$collateralAmount"
+                    }
+                  ]
+                }
+              },
+              {
+                "let": "debtDelta",
+                "value": {
+                  "op": "tokenDelta",
+                  "args": [
+                    {
+                      "result": {
+                        "op": "result",
+                        "args": [
+                          "credit-exact-borrow"
+                        ]
+                      },
+                      "token": "$descriptor.tokenOut",
+                      "account": "$executor",
+                      "direction": "increase",
+                      "amount": "$requested"
+                    }
+                  ]
+                }
+              },
+              {
+                "assert": {
+                  "op": "and",
+                  "args": [
+                    "$collateralDelta",
+                    "$debtDelta"
+                  ]
+                },
+                "error": "euler-exact collateral debit or debt receipt mismatch"
+              },
+              {
+                "return": "$requested"
+              }
+            ]
+          }
+        ],
+        "result": "$steps.borrow"
+      },
+      "proof": {
+        "profile": "standing-borrow-effects-v1",
+        "step": "borrow",
+        "requestId": "credit-exact-borrow",
+        "signature": "function borrow(uint256,address) returns(uint256)",
+        "target": "$descriptor.debtVault",
+        "call": {
+          "debt": [
+            0
+          ],
+          "recipient": [
+            1
+          ]
+        },
+        "returns": {
+          "debt": [
+            0
+          ]
+        }
+      },
+      "quote": {
+        "checks": [
+          {
+            "assert": {
+              "op": "eq",
+              "args": [
+                "$evidence",
+                {
+                  "op": "model",
+                  "args": [
+                    "eulerMaxBorrow",
+                    [
+                      "$steps.state.colQuote",
+                      "$steps.state.debtQuote",
+                      "$descriptor.debtScale",
+                      "$descriptor.ltvBps",
+                      "$steps.state.cash",
+                      "$steps.state.totalBorrows",
+                      "$steps.state.rawBorrowCap",
+                      "$debtBps",
+                      "$constants.maxUint128"
+                    ]
+                  ]
+                }
+              ]
+            },
+            "error": "euler-v2 quote differs from model"
+          },
+          {
+            "assert": {
+              "op": "gt",
+              "args": [
+                "$evidence",
+                {
+                  "op": "uint",
+                  "args": [
+                    "0"
+                  ]
+                }
+              ]
+            },
+            "error": "euler-v2 quote must be positive"
+          }
+        ],
+        "result": "$evidence"
+      }
+    }
+  },
+  "pricing": {
+    "flow": {
+      "version": 1,
+      "steps": [
+        {
+          "id": "unitShares",
+          "requirements": {
+            "transports": [
+              "eth-call"
+            ]
+          },
+          "requests": [
+            {
+              "id": "u-sh",
+              "kind": "eth-call",
+              "to": "$descriptor.colVault",
+              "data": {
+                "op": "encode",
+                "args": [
+                  "vault",
+                  "convertToShares",
+                  [
+                    "$descriptor.colScale"
+                  ]
+                ]
+              },
+              "completion": "return-data"
+            }
+          ],
+          "decode": [
+            {
+              "assert": {
+                "op": "eq",
+                "args": [
+                  {
+                    "op": "length",
+                    "args": [
+                      "$results"
+                    ]
+                  },
+                  {
+                    "op": "length",
+                    "args": [
+                      "$requests"
+                    ]
+                  }
+                ]
+              },
+              "error": "euler pricing shares count"
+            },
+            {
+              "return": {
+                "source": {
+                  "op": "source",
+                  "args": [
+                    "$results"
+                  ]
+                },
+                "unitShares": {
+                  "op": "decodeCanonical",
+                  "args": [
+                    "vault",
+                    "convertToShares",
+                    {
+                      "op": "get",
+                      "args": [
+                        {
+                          "op": "returned",
+                          "args": [
+                            "u-sh"
+                          ]
+                        },
+                        "data"
+                      ]
+                    },
+                    0
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        {
+          "id": "rates",
+          "requirements": {
+            "transports": [
+              "eth-call"
+            ]
+          },
+          "requests": [
+            {
+              "id": "cq",
+              "kind": "eth-call",
+              "to": "$descriptor.oracle",
+              "data": {
+                "op": "encode",
+                "args": [
+                  "oracle",
+                  "getQuotes",
+                  [
+                    "$steps.unitShares.unitShares",
+                    "$descriptor.colVault",
+                    "$descriptor.unitOfAccount"
+                  ]
+                ]
+              },
+              "completion": "return-data"
+            },
+            {
+              "id": "dq",
+              "kind": "eth-call",
+              "to": "$descriptor.oracle",
+              "data": {
+                "op": "encode",
+                "args": [
+                  "oracle",
+                  "getQuotes",
+                  [
+                    "$descriptor.debtScale",
+                    "$descriptor.tokenOut",
+                    "$descriptor.unitOfAccount"
+                  ]
+                ]
+              },
+              "completion": "return-data"
+            }
+          ],
+          "decode": [
+            {
+              "assert": {
+                "op": "eq",
+                "args": [
+                  {
+                    "op": "length",
+                    "args": [
+                      "$results"
+                    ]
+                  },
+                  {
+                    "op": "length",
+                    "args": [
+                      "$requests"
+                    ]
+                  }
+                ]
+              },
+              "error": "euler pricing quotes count"
+            },
+            {
+              "evaluate": {
+                "op": "assertSource",
+                "args": [
+                  {
+                    "op": "source",
+                    "args": [
+                      "$results"
+                    ]
+                  },
+                  "$steps.unitShares.source"
+                ]
+              }
+            },
+            {
+              "return": {
+                "source": "$steps.unitShares.source",
+                "colQuote": {
+                  "op": "at",
+                  "args": [
+                    {
+                      "op": "decodeCanonical",
+                      "args": [
+                        "oracle",
+                        "getQuotes",
+                        {
+                          "op": "get",
+                          "args": [
+                            {
+                              "op": "returned",
+                              "args": [
+                                "cq"
+                              ]
+                            },
+                            "data"
+                          ]
+                        }
+                      ]
+                    },
+                    0
+                  ]
+                },
+                "debtQuote": {
+                  "op": "at",
+                  "args": [
+                    {
+                      "op": "decodeCanonical",
+                      "args": [
+                        "oracle",
+                        "getQuotes",
+                        {
+                          "op": "get",
+                          "args": [
+                            {
+                              "op": "returned",
+                              "args": [
+                                "dq"
+                              ]
+                            },
+                            "data"
+                          ]
+                        }
+                      ]
+                    },
+                    1
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "result": "$steps.rates"
+    },
+    "projection": {
+      "checks": [
+        {
+          "assert": {
+            "op": "and",
+            "args": [
+              {
+                "op": "gt",
+                "args": [
+                  "$snapshot.colQuote",
+                  {
+                    "op": "uint",
+                    "args": [
+                      "0"
+                    ]
+                  }
+                ]
+              },
+              {
+                "op": "gt",
+                "args": [
+                  "$snapshot.debtQuote",
+                  {
+                    "op": "uint",
+                    "args": [
+                      "0"
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          "error": "euler positive quotes"
+        }
+      ],
+      "rows": {
+        "op": "map",
+        "args": [
+          "$routes",
+          "route",
+          {
+            "routeKey": "$route.routeKey",
+            "numerator": {
+              "op": "mul",
+              "args": [
+                {
+                  "op": "mul",
+                  "args": [
+                    "$snapshot.colQuote",
+                    "$descriptor.debtScale"
+                  ]
+                },
+                "$descriptor.ltvBps"
+              ]
+            },
+            "denominator": {
+              "op": "mul",
+              "args": [
+                {
+                  "op": "mul",
+                  "args": [
+                    "$snapshot.debtQuote",
+                    "$descriptor.colScale"
+                  ]
+                },
+                {
+                  "op": "uint",
+                  "args": [
+                    "10000"
+                  ]
+                }
+              ]
+            },
+            "depth": {
+              "op": "uint",
+              "args": [
+                "1"
+              ]
+            },
+            "feeBps": {
+              "op": "uint",
+              "args": [
+                "0"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "liveState": {
+      "colQuote": "$snapshot.colQuote",
+      "debtQuote": "$snapshot.debtQuote",
+      "source": {
+        "number": "$snapshot.source.number",
+        "hash": "$snapshot.source.hash",
+        "generation": "$snapshot.source.generation"
+      }
+    }
+  }
+}

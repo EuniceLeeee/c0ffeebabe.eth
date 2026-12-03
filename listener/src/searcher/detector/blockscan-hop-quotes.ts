@@ -1,7 +1,46 @@
 import type { DfsQuote } from "./blockscan-paired-dfs.js";
 
+export function fastPositiveRatioFloat(num: bigint, den: bigint): number {
+  const n = Number(num);
+  const d = Number(den);
+  if (n > 0 && Number.isFinite(n) && d > 0 && Number.isFinite(d)) {
+    const q = n / d;
+    if (q > 0 && Number.isFinite(q)) return q;
+  }
+  const hexN = num.toString(16);
+  const hexD = den.toString(16);
+  const takeN = Math.min(15, hexN.length);
+  const takeD = Math.min(15, hexD.length);
+  const mantN = Number(BigInt("0x" + hexN.slice(0, takeN)));
+  const mantD = Number(BigInt("0x" + hexD.slice(0, takeD)));
+  const expDiff = (hexN.length - takeN) - (hexD.length - takeD);
+  if (expDiff > 250 || expDiff < -250) return NaN;
+  const q = (mantN / mantD) * Math.pow(16, expDiff);
+  return q > 0 && Number.isFinite(q) ? q : NaN;
+}
+
+const quoteFloatMemo = new WeakMap<DfsQuote, { rate: number; val: number }>();
+export function cachedDfsQuoteFloats(q: DfsQuote): { rate: number; val: number } {
+  let hit = quoteFloatMemo.get(q);
+  if (hit !== undefined) return hit;
+  hit = {
+    rate: fastPositiveRatioFloat(q.num, q.den),
+    val: q.value !== null ? fastPositiveRatioFloat(q.value.num, q.value.den) : NaN,
+  };
+  quoteFloatMemo.set(q, hit);
+  return hit;
+}
+
 /** Best rate first, with ordinary lexical IDs breaking exact ties. */
 function compareQuotes(a: DfsQuote, b: DfsQuote): number {
+  const fa = cachedDfsQuoteFloats(a).rate;
+  const fb = cachedDfsQuoteFloats(b).rate;
+  if (Number.isFinite(fa) && Number.isFinite(fb)) {
+    const diff = fa - fb;
+    const tol = (fa + fb) * 1e-11;
+    if (diff > tol) return -1;
+    if (diff < -tol) return 1;
+  }
   const left = a.num * b.den, right = b.num * a.den;
   if (left !== right) return left > right ? -1 : 1;
   return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
@@ -110,31 +149,49 @@ export function selectTopHopTokens(quotes: readonly DfsQuote[], limit: number): 
     return { forward: new Set(ids), reverse: new Set(ids) };
   }
 
-  type Neighbor = { value: NonNullable<DfsQuote["value"]>; ids: string[] };
+  type Neighbor = { value: NonNullable<DfsQuote["value"]>; valFloat: number; ids: string[] };
   const select = (reverse: boolean): Set<string> => {
     const roots = new Map<string, Map<string, Neighbor>>();
     for (const quote of quotes) {
       if (quote.value === null) continue;
+      const vf = cachedDfsQuoteFloats(quote).val;
       const root = reverse ? quote.tokenOut : quote.tokenIn;
       const neighbor = reverse ? quote.tokenIn : quote.tokenOut;
       let neighbors = roots.get(root);
       if (!neighbors) { neighbors = new Map(); roots.set(root, neighbors); }
       const group = neighbors.get(neighbor);
-      if (!group) neighbors.set(neighbor, { value: quote.value, ids: [quote.id] });
+      if (!group) neighbors.set(neighbor, { value: quote.value, valFloat: vf, ids: [quote.id] });
       else {
         group.ids.push(quote.id);
-        if (quote.value.num * group.value.den > group.value.num * quote.value.den)
+        let better = false;
+        if (Number.isFinite(vf) && Number.isFinite(group.valFloat)) {
+          const diff = vf - group.valFloat;
+          const tol = (vf + group.valFloat) * 1e-11;
+          if (diff > tol) better = true;
+          else if (diff >= -tol) better = quote.value.num * group.value.den > group.value.num * quote.value.den;
+        } else {
+          better = quote.value.num * group.value.den > group.value.num * quote.value.den;
+        }
+        if (better) {
           group.value = quote.value;
+          group.valFloat = vf;
+        }
       }
     }
     const selected = new Set<string>();
     for (const neighbors of roots.values()) {
-      if (neighbors.size === 1) {
+      if (neighbors.size <= limit) {
         for (const group of neighbors.values()) {
           for (const id of group.ids) selected.add(id);
         }
       } else {
         const ranked = topRanked(neighbors, limit, ([a, left], [b, right]) => {
+          if (Number.isFinite(left.valFloat) && Number.isFinite(right.valFloat)) {
+            const diff = left.valFloat - right.valFloat;
+            const tol = (left.valFloat + right.valFloat) * 1e-11;
+            if (diff > tol) return -1;
+            if (diff < -tol) return 1;
+          }
           const l = left.value.num * right.value.den, r = right.value.num * left.value.den;
           if (l !== r) return l > r ? -1 : 1;
           return a < b ? -1 : a > b ? 1 : 0;

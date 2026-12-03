@@ -77,10 +77,12 @@ export function startupPriceSessions(input:{
           executionVariantIds:(e)=>activeVariants(e),
           buildRuntimeAmountLeg:(req)=>{
             const active=activeVariants(req.edge);
-            const fallback=active.length===1?active[0]:(candidateVariants.length===1?candidateVariants[0]:undefined);
+            const targetVariant=req.variantId??(active.length===1?active[0]:undefined);
+            if(targetVariant===undefined)return null;
+            if(underlying.ownsExecutionVariant&&!underlying.ownsExecutionVariant(req.edge,targetVariant))return null;
             return underlying.buildRuntimeAmountLeg({
               ...req,
-              variantId:req.variantId??fallback,
+              variantId:targetVariant,
             });
           },
           confirmExecutionVariant:(e,variant)=>{

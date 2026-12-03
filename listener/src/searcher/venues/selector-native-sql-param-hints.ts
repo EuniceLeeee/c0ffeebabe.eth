@@ -2,7 +2,7 @@ import {selectorExecutionPrograms,selectorProgramProjection} from "./selector-pr
 import {createHash} from 'node:crypto';
 import {AbiCoder, FunctionFragment, Interface, keccak256, type ParamType} from 'ethers';
 import {compileSqlExecutionParamPlan,type ExecutionParamSource} from './selector-native-execution-param-plan.js';
-import {selectorNativeProgramKey,type SelectorNativeExecutionDefinition} from './selector-native-definition.js';
+import {normalizeSelectorNativeExecutionDefinition,selectorNativeProgramKey,type SelectorNativeExecutionDefinition} from './selector-native-definition.js';
 import type {SqlLiveEdgeCoordinates} from './selector-native-sql-live-binding.js';
 
 type Atom=string|boolean;
@@ -47,7 +47,16 @@ function compileContract(def:SelectorNativeExecutionDefinition){
   for(const r of plan.recipes)for(const q of r.requirements)for(const s of q.sources){
     for(const abi of [s.abi,s.signature])if(typeof abi==='string'&&!abis.has(abi)){const f=FunctionFragment.from(abi);abis.set(abi,{f,iface:new Interface([f])});}
   }
-  return {abis,digest:createHash('sha256').update(JSON.stringify(def)).digest('hex'),recipes:plan.recipes.map(r=>({
+  const digest=createHash('sha256').update(JSON.stringify(def)).digest('hex');
+  const preOracleDigest=def.oracleTouch!==undefined&&def.directState?.on.includes('oracle')?(()=>{
+    const {oracleTouch:_omitOracle,...withoutOracle}=def;
+    const baseDef=normalizeSelectorNativeExecutionDefinition({
+      ...withoutOracle,
+      directState:{...def.directState,on:def.directState.on.filter(k=>k!=='oracle')},
+    });
+    return createHash('sha256').update(JSON.stringify(baseDef)).digest('hex');
+  })():undefined;
+  return {abis,digest,preOracleDigest,recipes:plan.recipes.map(r=>({
     programKey:selectorNativeProgramKey(selectorExecutionPrograms(def)[r.index]!),
     scope:selectorProgramProjection(selectorExecutionPrograms(def)[r.index]!)?.stateBinding?.poolNamespace,
     legacyManager:unambiguousScope!==undefined&&selectorProgramProjection(selectorExecutionPrograms(def)[r.index]!)?.stateBinding?.poolNamespace===unambiguousScope&&!def.managerCustody?.additionalManagers?.length
@@ -172,7 +181,7 @@ export function validateSqlExecutionParamHints(input:{
     (e.innerSwapPath===null||readPath(e.innerSwapPath)&&e.innerSwapPath!==e.callPath&&(e.callPath===''||e.innerSwapPath.startsWith(e.callPath+','))),
     'invalid transaction or action path');
   const live=contract(definition);
-  need(e.definitionSha256===live.digest&&Array.isArray(e.recipes)&&e.recipes.length===live.recipes.length,'active declaration or recipe count differs');
+  need((e.definitionSha256===live.digest||(live.preOracleDigest!==undefined&&e.definitionSha256===live.preOracleDigest))&&Array.isArray(e.recipes)&&e.recipes.length===live.recipes.length,'active declaration or recipe count differs');
   const recipes:SqlRecipeParamHints[]=[];
   for(const [i,r] of e.recipes.entries()){
     const {fields,programKey,scope,legacyManager}=live.recipes[i]!;

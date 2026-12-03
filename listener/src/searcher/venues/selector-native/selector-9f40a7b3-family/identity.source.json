@@ -1,0 +1,16 @@
+{
+  "format": "identity-options/v1",
+  "selector": "0x9f40a7b3",
+  "signature": "function redeem(uint256, address, address, uint256) returns (uint256)",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_9F40A7B3_ENABLED"
+  },
+  "options": [
+    {
+      "id": "ftoken-redeem",
+      "tokenIn": "$target",
+      "tokenOut": "function asset() view returns (address)"
+    }
+  ]
+}

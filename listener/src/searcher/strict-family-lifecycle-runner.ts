@@ -12,8 +12,10 @@ import type { CanonicalSource } from
   "./venues/adapter-request-program.js";
 import type { FamilyId } from
   "./venues/adapter-family-identifiers.js";
-import type { FamilyCapabilityCatalog } from
-  "./venues/family-capability-catalog.js";
+import {
+  asPricedFamily,
+  type FamilyCapabilityCatalog,
+} from "./venues/family-capability-catalog.js";
 
 /**
  * Strict production publication pipeline step 1 contract: run one strict
@@ -32,7 +34,7 @@ export async function runStrictFamilyLifecycle(input: {
    * introduce a match, variant, or observation by naming a pattern. */
   readonly matchedPatternId?: string;
 }): Promise<AdapterFamilyPublication> {
-  const family = input.catalog.forFamily(input.familyId);
+  const family = asPricedFamily(input.catalog.forStrictFamily(input.familyId));
   const matches: FamilyLifecycleMatch[] = [];
   for (const observation of input.observations) {
     for (const match of input.catalog.matches(observation)) {

@@ -28,6 +28,16 @@
       "id": "superstate-redeem",
       "tokenIn": "function SUPERSTATE_TOKEN() view returns (address)",
       "tokenOut": "function USDC() view returns (address)"
+    },
+    {
+      "id": "token0-token1-redeem",
+      "tokenIn": "function token0() view returns (address)",
+      "tokenOut": "function token1() view returns (address)"
+    },
+    {
+      "id": "reservoir-psm-redeem",
+      "tokenIn": "function rusd() view returns (address)",
+      "tokenOut": "function underlying() view returns (address)"
     }
   ]
 }

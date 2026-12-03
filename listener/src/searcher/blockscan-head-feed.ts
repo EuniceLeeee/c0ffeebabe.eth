@@ -1,3 +1,5 @@
+import { recordAlchemyWsEvent } from "../shared/state/alchemy-rpc-meter.js";
+
 /** Advisory heads only: source validation, hint retention and scheduling belong to the caller. */
 export type BlockScanHeadFeedStatus = "connecting" | "subscribed" | "reconnecting" | "closed";
 
@@ -76,6 +78,7 @@ export function startBlockScanHeadFeed(input: BlockScanHeadFeedOptions): { close
       requested = true;
       try {
         current.send(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_subscribe", params: ["newHeads"] }));
+        recordAlchemyWsEvent("eth_subscribe", input.url);
       } catch { onFailure(); }
     };
     const onMessage = (event: MessageEvent): void => {
@@ -101,6 +104,7 @@ export function startBlockScanHeadFeed(input: BlockScanHeadFeedOptions): { close
         || typeof hash !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(hash)) return;
       const height = Number(number);
       if (!Number.isSafeInteger(height) || height <= 0) return;
+      recordAlchemyWsEvent("newHeads_push", input.url);
       notify(() => input.onHead(height, hash.toLowerCase()));
     };
     current.addEventListener("open", onOpen);

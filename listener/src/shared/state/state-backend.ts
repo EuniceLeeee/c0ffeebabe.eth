@@ -11,6 +11,7 @@ import {
 } from "node:https";
 import { createServer as createNetServer } from "node:net";
 import { ethers, type JsonRpcError, type JsonRpcPayload } from "ethers";
+import { recordAlchemyJsonRpcPayload } from "./alchemy-rpc-meter.js";
 
 // Anvil forks mainnet, so its chainId is always 1. Pinning a static network
 // stops ethers from running its background "detect network" retry loop, which
@@ -1292,6 +1293,7 @@ export function postJsonRpc(
   if (requestFn === null) {
     return Promise.reject(new Error(`unsupported JSON-RPC protocol ${url.protocol}`));
   }
+  recordAlchemyJsonRpcPayload(payload, endpoint);
   const startedAtMs = onTiming === undefined ? 0 : Date.now();
   const encoded = Buffer.from(JSON.stringify(payload));
 

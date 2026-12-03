@@ -5,7 +5,7 @@ import { FunctionFragment, ZeroAddress, getAddress } from "ethers";
 import { isDeepStrictEqual } from "node:util";
 import { hashCanonical } from "./venues/canonical-value.js";
 import { assertModuleData } from "./venues/declarative-modules.js";
-import { normalizeSelectorNativeExecutionDefinition, validateSelectorDirectState } from "./venues/selector-native-definition.js";
+import { normalizeSelectorNativeExecutionDefinition, validateSelectorDirectState, validateSelectorOracleTouch } from "./venues/selector-native-definition.js";
 
 // Build-time only. Execution compiles 1..16 standalone execution templates per selector;
 // identity compiles declarative direction/pool confirmation options only.
@@ -58,6 +58,16 @@ export function readSelectorProgramSourcesSync(familyDir: string | URL): Data[] 
     need(`${parsed.id}.program.json` === name, `program id ${parsed.id} differs from filename ${name}`);
     return parsed;
   });
+}
+
+export function readSelectorOracleSourceSync(familyDir: string | URL): Data | undefined {
+  const dir = typeof familyDir === "string" ? familyDir : fileURLToPath(familyDir);
+  const oraclePath = join(dir, "oracle.json");
+  if (!existsSync(oraclePath)) return undefined;
+  const parsed = JSON.parse(readFileSync(oraclePath, "utf8"));
+  assertModuleData(parsed);
+  need(obj(parsed), "invalid oracle.json in " + dir);
+  return parsed;
 }
 
 const PROGRAM_V1_ALLOWED = new Set([
@@ -244,15 +254,25 @@ function compileProgramSource(progSource: unknown, header: Data): Data | null {
   };
 }
 
-export function compileExecutionSource(source: unknown, discoveryRuleHash: string, programSources?: readonly unknown[]): Data {
+export function compileExecutionSource(
+  source: unknown,
+  discoveryRuleHash: string,
+  programSources?: readonly unknown[],
+  oracleSource?: unknown,
+): Data {
   assertModuleData(source);
   if (obj(source) && (source.format === "simulated-execution-recipes/v1" || source.format === "selector-execution-template/v1")) {
-    return compileTemplateSource(source, discoveryRuleHash, programSources);
+    return compileTemplateSource(source, discoveryRuleHash, programSources, oracleSource);
   }
   throw Error("selector simulation source: unsupported simulation template (expected selector-execution-template/v1)");
 }
 
-function compileTemplateSource(source: Data, discoveryRuleHash: string, programSources?: readonly unknown[]): Data {
+function compileTemplateSource(
+  source: Data,
+  discoveryRuleHash: string,
+  programSources?: readonly unknown[],
+  oracleSource?: unknown,
+): Data {
   const isSingle = source.format === "selector-execution-template/v1";
   const optional = ["managerCustody", "physicalPoolActivity", "directionSupport"].filter(k => Object.hasOwn(source, k));
   let list: unknown[];
@@ -280,6 +300,10 @@ function compileTemplateSource(source: Data, discoveryRuleHash: string, programS
     need(Array.isArray(list) && list.length === 1, "selector execution source must declare exactly one execution template");
   }
   const state = directStateFromSource(source.state, discoveryRuleHash);
+  const declaresOracle = Array.isArray(state.on) && state.on.includes("oracle");
+  need(declaresOracle === (oracleSource !== undefined),
+    "execution.source.json state.on 'oracle' and oracle.json must be declared together");
+  const oracleTouch = oracleSource === undefined ? undefined : compileOracleTouchSource(oracleSource, { selector: source.selector });
   const fn = FunctionFragment.from(source.signature);
   need(fn.selector === source.selector, "entry selector differs from ABI");
   const allowed = new Set([
@@ -311,6 +335,7 @@ function compileTemplateSource(source: Data, discoveryRuleHash: string, programS
     domain: source.domain,
     activation: source.activation,
     directState: state,
+    ...(oracleTouch === undefined ? {} : { oracleTouch }),
     programs,
     ...Object.fromEntries(optional.map(k => [k, source[k]])),
   };
@@ -690,13 +715,48 @@ function compilePoolKeyIdentityOption(option: Data, config: { poolKeyTarget?: st
   };
 }
 
+export function compileOracleTouchSource(oracleSource: unknown, expected?: { readonly selector?: unknown }): Data {
+  assertModuleData(oracleSource);
+  need(obj(oracleSource), "invalid oracle.json source");
+  const optional = ["statelessRouters"].filter(k => Object.hasOwn(oracleSource, k));
+  keys(oracleSource, ["format", "selector", "probes", ...optional]);
+  if (expected?.selector !== undefined) {
+    need(typeof oracleSource.selector === "string" && oracleSource.selector.toLowerCase() === String(expected.selector).toLowerCase(),
+      "oracle.json selector differs from execution source");
+  }
+  const compiled: Data = {
+    format: oracleSource.format,
+    ...(oracleSource.statelessRouters !== undefined
+      ? { statelessRouters: (oracleSource.statelessRouters as string[]).map(a => getAddress(a).toLowerCase()) }
+      : {}),
+    probes: oracleSource.probes,
+  };
+  validateSelectorOracleTouch(compiled);
+  return compiled;
+}
+
 export function compileSelectorExecutionSource(
   source: unknown,
   discoveryRuleHash: string,
   identitySource?: unknown,
   programSources?: readonly unknown[],
+  oracleSource?: unknown | null,
 ): Data {
-  const raw = compileExecutionSource(source, discoveryRuleHash, programSources);
+  let resolvedOracleSource: unknown = oracleSource === null ? undefined : oracleSource;
+  if (
+    oracleSource === undefined &&
+    obj(source) &&
+    obj(source.state) &&
+    Array.isArray(source.state.on) &&
+    source.state.on.includes("oracle") &&
+    typeof source.selector === "string" &&
+    /^0x[0-9a-fA-F]{8}$/.test(source.selector)
+  ) {
+    resolvedOracleSource = readSelectorOracleSourceSync(
+      new URL(`./venues/selector-native/selector-${source.selector.slice(2).toLowerCase()}-family/`, import.meta.url),
+    );
+  }
+  const raw = compileExecutionSource(source, discoveryRuleHash, programSources, resolvedOracleSource);
   if (identitySource === undefined) return raw;
   const identities = compileIdentitySource(identitySource, raw);
   const merged = { ...raw, programs: [...identities, ...raw.programs] };

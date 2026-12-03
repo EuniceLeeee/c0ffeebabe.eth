@@ -1,0 +1,64 @@
+{
+  "format": "selector-program/v1",
+  "id": "ftoken-redeem",
+  "route": {
+    "id": "ftoken-redeem",
+    "protocolAction": "redeem"
+  },
+  "directOutput": true,
+  "creditReturn": "assetsOut",
+  "protectedAddresses": [
+    "$target",
+    "$route.tokenIn",
+    "$route.tokenOut"
+  ],
+  "unchangedNative": true,
+  "unchangedExternalTokens": true,
+  "steps": [
+    {
+      "id": "redeem",
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "verifyAllowance": true,
+        "when": {
+          "op": "not",
+          "args": [
+            {
+              "op": "sameAddress",
+              "args": [
+                "$route.tokenIn",
+                "$target"
+              ]
+            }
+          ]
+        }
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function redeem(uint256, address, address, uint256) returns (uint256)",
+        "args": [
+          {
+            "runtime": "amountIn"
+          },
+          "$recipient",
+          "$executor",
+          "$minAmountOut"
+        ],
+        "save": {
+          "assetsOut": 0
+        },
+        "checks": [
+          {
+            "left": {
+              "runtime": "assetsOut"
+            },
+            "operator": "gte",
+            "right": 1
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,2427 @@
+{
+  "format": "selector-family/v2",
+  "selector": "0x4b8a3529",
+  "signature": "function borrow(address,uint256) returns(uint256,uint256)",
+  "domain": "credit",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SILO_V1_CREDIT_ENABLED"
+  },
+  "meta": {
+    "label": "Silo Finance V1 same-tx deposit+borrow"
+  },
+  "values": {
+    "abi": {
+      "silo": [
+        "function siloRepository() view returns(address)",
+        "function getAssets() view returns(address[])",
+        "function getAssetsWithState() view returns(address[] assets,(address collateralToken,address collateralOnlyToken,address debtToken,uint256 totalDeposits,uint256 collateralOnlyDeposits,uint256 totalBorrowAmount)[] assetsStorage)",
+        "function deposit(address,uint256,bool) returns(uint256,uint256)",
+        "function borrow(address,uint256) returns(uint256,uint256)"
+      ],
+      "repo": [
+        "function priceProvidersRepository() view returns(address)",
+        "function getMaximumLTV(address,address) view returns(uint256)"
+      ],
+      "ppr": [
+        "function getPrice(address) view returns(uint256)"
+      ],
+      "erc20": [
+        "function approve(address,uint256) returns(bool)",
+        "function decimals() view returns(uint8)"
+      ]
+    },
+    "constants": {
+      "zero": "0x0000000000000000000000000000000000000000",
+      "ten": "10"
+    },
+    "inputs": [
+      "transactionOrigin",
+      "prefix"
+    ]
+  },
+  "math": {
+    "version": 1,
+    "entries": {
+      "siloMaxBorrow": {
+        "model": "silo-v1:max-borrow",
+        "version": 1
+      }
+    },
+    "models": [
+      {
+        "id": "silo-v1:max-borrow",
+        "version": 1,
+        "program": [
+          {
+            "assert": {
+              "op": "eq",
+              "args": [
+                {
+                  "op": "length",
+                  "args": [
+                    "$input"
+                  ]
+                },
+                11
+              ]
+            },
+            "error": "silo maxBorrow arity"
+          },
+          {
+            "let": "colAmt",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                0
+              ]
+            }
+          },
+          {
+            "let": "pCol",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                1
+              ]
+            }
+          },
+          {
+            "let": "pDebt",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                2
+              ]
+            }
+          },
+          {
+            "let": "colScale",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                3
+              ]
+            }
+          },
+          {
+            "let": "debtScale",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                4
+              ]
+            }
+          },
+          {
+            "let": "maxLtv",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                5
+              ]
+            }
+          },
+          {
+            "let": "assets",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                6
+              ]
+            }
+          },
+          {
+            "let": "states",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                7
+              ]
+            }
+          },
+          {
+            "let": "debtIdx",
+            "value": {
+              "op": "number",
+              "args": [
+                {
+                  "op": "at",
+                  "args": [
+                    "$input",
+                    8
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "let": "debtBps",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                9
+              ]
+            }
+          },
+          {
+            "let": "tokenOutUint",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                10
+              ]
+            }
+          },
+          {
+            "assert": {
+              "op": "and",
+              "args": [
+                {
+                  "op": "gt",
+                  "args": [
+                    "$colAmt",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "0"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "gt",
+                  "args": [
+                    "$pCol",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "0"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "gt",
+                  "args": [
+                    "$pDebt",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "0"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "gt",
+                  "args": [
+                    "$maxLtv",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "0"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "gt",
+                  "args": [
+                    "$debtBps",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "0"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "lte",
+                  "args": [
+                    "$debtBps",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "10000"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "eq",
+                  "args": [
+                    {
+                      "op": "uint",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            {
+                              "op": "at",
+                              "args": [
+                                "$assets",
+                                "$debtIdx"
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    "$tokenOutUint"
+                  ]
+                }
+              ]
+            },
+            "error": "silo maxBorrow params or index mismatch"
+          },
+          {
+            "let": "ds",
+            "value": {
+              "op": "at",
+              "args": [
+                "$states",
+                "$debtIdx"
+              ]
+            }
+          },
+          {
+            "let": "totDep",
+            "value": {
+              "op": "at",
+              "args": [
+                "$ds",
+                3
+              ]
+            }
+          },
+          {
+            "let": "totBor",
+            "value": {
+              "op": "at",
+              "args": [
+                "$ds",
+                5
+              ]
+            }
+          },
+          {
+            "assert": {
+              "op": "gt",
+              "args": [
+                "$totDep",
+                "$totBor"
+              ]
+            },
+            "error": "silo no debt liquidity"
+          },
+          {
+            "let": "avail",
+            "value": {
+              "op": "sub",
+              "args": [
+                "$totDep",
+                "$totBor"
+              ]
+            }
+          },
+          {
+            "let": "rawMax",
+            "value": {
+              "op": "div",
+              "args": [
+                {
+                  "op": "mul",
+                  "args": [
+                    {
+                      "op": "mul",
+                      "args": [
+                        {
+                          "op": "mul",
+                          "args": [
+                            "$colAmt",
+                            "$pCol"
+                          ]
+                        },
+                        {
+                          "op": "mul",
+                          "args": [
+                            "$maxLtv",
+                            "$debtScale"
+                          ]
+                        }
+                      ]
+                    },
+                    "$debtBps"
+                  ]
+                },
+                {
+                  "op": "mul",
+                  "args": [
+                    {
+                      "op": "mul",
+                      "args": [
+                        "$colScale",
+                        "$pDebt"
+                      ]
+                    },
+                    {
+                      "op": "mul",
+                      "args": [
+                        {
+                          "op": "pow",
+                          "args": [
+                            {
+                              "op": "uint",
+                              "args": [
+                                "10"
+                              ]
+                            },
+                            18
+                          ]
+                        },
+                        {
+                          "op": "uint",
+                          "args": [
+                            "10000"
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "let": "safeRaw",
+            "value": {
+              "op": "if",
+              "args": [
+                {
+                  "op": "gt",
+                  "args": [
+                    "$rawMax",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "1"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "sub",
+                  "args": [
+                    "$rawMax",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "1"
+                      ]
+                    }
+                  ]
+                },
+                "$rawMax"
+              ]
+            }
+          },
+          {
+            "let": "out",
+            "value": {
+              "op": "min",
+              "args": [
+                "$safeRaw",
+                "$avail"
+              ]
+            }
+          },
+          {
+            "assert": {
+              "op": "gt",
+              "args": [
+                "$out",
+                {
+                  "op": "uint",
+                  "args": [
+                    "0"
+                  ]
+                }
+              ]
+            },
+            "error": "silo zero borrow"
+          },
+          {
+            "return": "$out"
+          }
+        ]
+      }
+    ]
+  },
+  "binding": {
+    "nomination": {
+      "tokenOutPath": [
+        0
+      ],
+      "poolNamespace": "silo-v1-collateral",
+      "poolIdLogs": [
+        {
+          "topic": "0xdd160bb401ec5b5e5ca443d41e8e7182f3fe72d70a04b9c0ba844483d212bcb5",
+          "topicIndex": 1,
+          "emitter": "call-target"
+        }
+      ]
+    },
+    "stateBinding": {
+      "poolNamespace": "silo-v1-collateral"
+    },
+    "flow": {
+      "version": 1,
+      "steps": [
+        {
+          "id": "siloMeta",
+          "requirements": {
+            "transports": [
+              "eth-call"
+            ]
+          },
+          "requests": [
+            {
+              "id": "repo",
+              "kind": "eth-call",
+              "to": "$target",
+              "data": {
+                "op": "encode",
+                "args": [
+                  "silo",
+                  "siloRepository",
+                  []
+                ]
+              },
+              "completion": "return-data"
+            },
+            {
+              "id": "assets",
+              "kind": "eth-call",
+              "to": "$target",
+              "data": {
+                "op": "encode",
+                "args": [
+                  "silo",
+                  "getAssets",
+                  []
+                ]
+              },
+              "completion": "return-data"
+            }
+          ],
+          "decode": [
+            {
+              "assert": {
+                "op": "eq",
+                "args": [
+                  {
+                    "op": "length",
+                    "args": [
+                      "$results"
+                    ]
+                  },
+                  {
+                    "op": "length",
+                    "args": [
+                      "$requests"
+                    ]
+                  }
+                ]
+              },
+              "error": "silo meta count"
+            },
+            {
+              "let": "repoAddr",
+              "value": {
+                "op": "address",
+                "args": [
+                  {
+                    "op": "decodeCanonical",
+                    "args": [
+                      "silo",
+                      "siloRepository",
+                      {
+                        "op": "get",
+                        "args": [
+                          {
+                            "op": "returned",
+                            "args": [
+                              "repo"
+                            ]
+                          },
+                          "data"
+                        ]
+                      },
+                      0
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "let": "assets",
+              "value": {
+                "op": "decodeCanonical",
+                "args": [
+                  "silo",
+                  "getAssets",
+                  {
+                    "op": "get",
+                    "args": [
+                      {
+                        "op": "returned",
+                        "args": [
+                          "assets"
+                        ]
+                      },
+                      "data"
+                    ]
+                  },
+                  0
+                ]
+              }
+            },
+            {
+              "let": "colAsset",
+              "value": {
+                "op": "address",
+                "args": [
+                  {
+                    "op": "bytes",
+                    "args": [
+                      "$scope.poolId",
+                      12,
+                      20
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "let": "debtAsset",
+              "value": {
+                "op": "address",
+                "args": [
+                  {
+                    "op": "coalesce",
+                    "args": [
+                      {
+                        "op": "get",
+                        "args": [
+                          "$candidate.requestedDirection",
+                          "tokenOut"
+                        ]
+                      },
+                      "$scope.tokenOut"
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "assert": {
+                "op": "and",
+                "args": [
+                  {
+                    "op": "ne",
+                    "args": [
+                      "$repoAddr",
+                      "$constants.zero"
+                    ]
+                  },
+                  {
+                    "op": "not",
+                    "args": [
+                      {
+                        "op": "sameAddress",
+                        "args": [
+                          "$colAsset",
+                          "$debtAsset"
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "op": "some",
+                    "args": [
+                      "$assets",
+                      "a",
+                      {
+                        "op": "sameAddress",
+                        "args": [
+                          "$a",
+                          "$colAsset"
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "op": "some",
+                    "args": [
+                      "$assets",
+                      "a",
+                      {
+                        "op": "sameAddress",
+                        "args": [
+                          "$a",
+                          "$debtAsset"
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              },
+              "error": "silo missing asset or identical"
+            },
+            {
+              "let": "debtIdx",
+              "value": {
+                "op": "if",
+                "args": [
+                  {
+                    "op": "sameAddress",
+                    "args": [
+                      {
+                        "op": "at",
+                        "args": [
+                          "$assets",
+                          0
+                        ]
+                      },
+                      "$debtAsset"
+                    ]
+                  },
+                  0,
+                  {
+                    "op": "if",
+                    "args": [
+                      {
+                        "op": "sameAddress",
+                        "args": [
+                          {
+                            "op": "at",
+                            "args": [
+                              "$assets",
+                              1
+                            ]
+                          },
+                          "$debtAsset"
+                        ]
+                      },
+                      1,
+                      2
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "return": {
+                "source": {
+                  "op": "source",
+                  "args": [
+                    "$results"
+                  ]
+                },
+                "silo": "$target",
+                "repo": "$repoAddr",
+                "tokenIn": "$colAsset",
+                "tokenOut": "$debtAsset",
+                "debtIdx": "$debtIdx"
+              }
+            }
+          ]
+        },
+        {
+          "id": "repoInfo",
+          "requirements": {
+            "transports": [
+              "eth-call"
+            ]
+          },
+          "requests": [
+            {
+              "id": "ppr",
+              "kind": "eth-call",
+              "to": "$steps.siloMeta.repo",
+              "data": {
+                "op": "encode",
+                "args": [
+                  "repo",
+                  "priceProvidersRepository",
+                  []
+                ]
+              },
+              "completion": "return-data"
+            },
+            {
+              "id": "ltv",
+              "kind": "eth-call",
+              "to": "$steps.siloMeta.repo",
+              "data": {
+                "op": "encode",
+                "args": [
+                  "repo",
+                  "getMaximumLTV",
+                  [
+                    "$steps.siloMeta.silo",
+                    "$steps.siloMeta.tokenIn"
+                  ]
+                ]
+              },
+              "completion": "return-data"
+            },
+            {
+              "id": "c-dec",
+              "kind": "eth-call",
+              "to": "$steps.siloMeta.tokenIn",
+              "data": {
+                "op": "encode",
+                "args": [
+                  "erc20",
+                  "decimals",
+                  []
+                ]
+              },
+              "completion": "return-data"
+            },
+            {
+              "id": "d-dec",
+              "kind": "eth-call",
+              "to": "$steps.siloMeta.tokenOut",
+              "data": {
+                "op": "encode",
+                "args": [
+                  "erc20",
+                  "decimals",
+                  []
+                ]
+              },
+              "completion": "return-data"
+            }
+          ],
+          "decode": [
+            {
+              "assert": {
+                "op": "eq",
+                "args": [
+                  {
+                    "op": "length",
+                    "args": [
+                      "$results"
+                    ]
+                  },
+                  {
+                    "op": "length",
+                    "args": [
+                      "$requests"
+                    ]
+                  }
+                ]
+              },
+              "error": "silo repo count"
+            },
+            {
+              "evaluate": {
+                "op": "assertSource",
+                "args": [
+                  {
+                    "op": "source",
+                    "args": [
+                      "$results"
+                    ]
+                  },
+                  "$steps.siloMeta.source"
+                ]
+              }
+            },
+            {
+              "let": "pprAddr",
+              "value": {
+                "op": "address",
+                "args": [
+                  {
+                    "op": "decodeCanonical",
+                    "args": [
+                      "repo",
+                      "priceProvidersRepository",
+                      {
+                        "op": "get",
+                        "args": [
+                          {
+                            "op": "returned",
+                            "args": [
+                              "ppr"
+                            ]
+                          },
+                          "data"
+                        ]
+                      },
+                      0
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "let": "maxLtv",
+              "value": {
+                "op": "decodeCanonical",
+                "args": [
+                  "repo",
+                  "getMaximumLTV",
+                  {
+                    "op": "get",
+                    "args": [
+                      {
+                        "op": "returned",
+                        "args": [
+                          "ltv"
+                        ]
+                      },
+                      "data"
+                    ]
+                  },
+                  0
+                ]
+              }
+            },
+            {
+              "let": "colDec",
+              "value": {
+                "op": "number",
+                "args": [
+                  {
+                    "op": "decodeCanonical",
+                    "args": [
+                      "erc20",
+                      "decimals",
+                      {
+                        "op": "get",
+                        "args": [
+                          {
+                            "op": "returned",
+                            "args": [
+                              "c-dec"
+                            ]
+                          },
+                          "data"
+                        ]
+                      },
+                      0
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "let": "debtDec",
+              "value": {
+                "op": "number",
+                "args": [
+                  {
+                    "op": "decodeCanonical",
+                    "args": [
+                      "erc20",
+                      "decimals",
+                      {
+                        "op": "get",
+                        "args": [
+                          {
+                            "op": "returned",
+                            "args": [
+                              "d-dec"
+                            ]
+                          },
+                          "data"
+                        ]
+                      },
+                      0
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "assert": {
+                "op": "and",
+                "args": [
+                  {
+                    "op": "ne",
+                    "args": [
+                      "$pprAddr",
+                      "$constants.zero"
+                    ]
+                  },
+                  {
+                    "op": "gt",
+                    "args": [
+                      "$maxLtv",
+                      {
+                        "op": "uint",
+                        "args": [
+                          "0"
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              },
+              "error": "silo zero ltv or ppr"
+            },
+            {
+              "let": "colScale",
+              "value": {
+                "op": "pow",
+                "args": [
+                  {
+                    "op": "uint",
+                    "args": [
+                      "10"
+                    ]
+                  },
+                  "$colDec"
+                ]
+              }
+            },
+            {
+              "let": "debtScale",
+              "value": {
+                "op": "pow",
+                "args": [
+                  {
+                    "op": "uint",
+                    "args": [
+                      "10"
+                    ]
+                  },
+                  "$debtDec"
+                ]
+              }
+            },
+            {
+              "return": {
+                "source": "$steps.siloMeta.source",
+                "silo": "$steps.siloMeta.silo",
+                "repo": "$steps.siloMeta.repo",
+                "ppr": "$pprAddr",
+                "tokenIn": "$steps.siloMeta.tokenIn",
+                "tokenOut": "$steps.siloMeta.tokenOut",
+                "debtIdx": "$steps.siloMeta.debtIdx",
+                "maxLtv": "$maxLtv",
+                "colScale": "$colScale",
+                "debtScale": "$debtScale",
+                "colTest": {
+                  "op": "mul",
+                  "args": [
+                    {
+                      "op": "uint",
+                      "args": [
+                        "100"
+                      ]
+                    },
+                    "$colScale"
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        {
+          "id": "prices",
+          "requirements": {
+            "transports": [
+              "eth-call"
+            ]
+          },
+          "requests": [
+            {
+              "id": "p-col",
+              "kind": "eth-call",
+              "to": "$steps.repoInfo.ppr",
+              "data": {
+                "op": "encode",
+                "args": [
+                  "ppr",
+                  "getPrice",
+                  [
+                    "$steps.repoInfo.tokenIn"
+                  ]
+                ]
+              },
+              "completion": "return-data"
+            },
+            {
+              "id": "p-debt",
+              "kind": "eth-call",
+              "to": "$steps.repoInfo.ppr",
+              "data": {
+                "op": "encode",
+                "args": [
+                  "ppr",
+                  "getPrice",
+                  [
+                    "$steps.repoInfo.tokenOut"
+                  ]
+                ]
+              },
+              "completion": "return-data"
+            },
+            {
+              "id": "state",
+              "kind": "eth-call",
+              "to": "$steps.repoInfo.silo",
+              "data": {
+                "op": "encode",
+                "args": [
+                  "silo",
+                  "getAssetsWithState",
+                  []
+                ]
+              },
+              "completion": "return-data"
+            }
+          ],
+          "decode": [
+            {
+              "assert": {
+                "op": "eq",
+                "args": [
+                  {
+                    "op": "length",
+                    "args": [
+                      "$results"
+                    ]
+                  },
+                  {
+                    "op": "length",
+                    "args": [
+                      "$requests"
+                    ]
+                  }
+                ]
+              },
+              "error": "silo prices count"
+            },
+            {
+              "evaluate": {
+                "op": "assertSource",
+                "args": [
+                  {
+                    "op": "source",
+                    "args": [
+                      "$results"
+                    ]
+                  },
+                  "$steps.repoInfo.source"
+                ]
+              }
+            },
+            {
+              "let": "pCol",
+              "value": {
+                "op": "decodeCanonical",
+                "args": [
+                  "ppr",
+                  "getPrice",
+                  {
+                    "op": "get",
+                    "args": [
+                      {
+                        "op": "returned",
+                        "args": [
+                          "p-col"
+                        ]
+                      },
+                      "data"
+                    ]
+                  },
+                  0
+                ]
+              }
+            },
+            {
+              "let": "pDebt",
+              "value": {
+                "op": "decodeCanonical",
+                "args": [
+                  "ppr",
+                  "getPrice",
+                  {
+                    "op": "get",
+                    "args": [
+                      {
+                        "op": "returned",
+                        "args": [
+                          "p-debt"
+                        ]
+                      },
+                      "data"
+                    ]
+                  },
+                  0
+                ]
+              }
+            },
+            {
+              "let": "st",
+              "value": {
+                "op": "decodeCanonical",
+                "args": [
+                  "silo",
+                  "getAssetsWithState",
+                  {
+                    "op": "get",
+                    "args": [
+                      {
+                        "op": "returned",
+                        "args": [
+                          "state"
+                        ]
+                      },
+                      "data"
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "let": "debtTest",
+              "value": {
+                "op": "model",
+                "args": [
+                  "siloMaxBorrow",
+                  [
+                    "$steps.repoInfo.colTest",
+                    "$pCol",
+                    "$pDebt",
+                    "$steps.repoInfo.colScale",
+                    "$steps.repoInfo.debtScale",
+                    "$steps.repoInfo.maxLtv",
+                    {
+                      "op": "at",
+                      "args": [
+                        "$st",
+                        0
+                      ]
+                    },
+                    {
+                      "op": "at",
+                      "args": [
+                        "$st",
+                        1
+                      ]
+                    },
+                    "$steps.repoInfo.debtIdx",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "2500"
+                      ]
+                    },
+                    {
+                      "op": "uint",
+                      "args": [
+                        "$steps.repoInfo.tokenOut"
+                      ]
+                    }
+                  ]
+                ]
+              }
+            },
+            {
+              "return": {
+                "source": "$steps.repoInfo.source",
+                "silo": "$steps.repoInfo.silo",
+                "repo": "$steps.repoInfo.repo",
+                "ppr": "$steps.repoInfo.ppr",
+                "tokenIn": "$steps.repoInfo.tokenIn",
+                "tokenOut": "$steps.repoInfo.tokenOut",
+                "debtIdx": "$steps.repoInfo.debtIdx",
+                "maxLtv": "$steps.repoInfo.maxLtv",
+                "colScale": "$steps.repoInfo.colScale",
+                "debtScale": "$steps.repoInfo.debtScale",
+                "colTest": "$steps.repoInfo.colTest",
+                "debtTest": "$debtTest"
+              }
+            }
+          ]
+        },
+        {
+          "id": "active",
+          "requirements": {
+            "transports": [
+              "effect-delta-simulation"
+            ],
+            "caller": "executor",
+            "effects": [
+              "return-data",
+              "token-delta"
+            ]
+          },
+          "requests": [
+            {
+              "id": "active-silo-borrow",
+              "kind": "effect-delta-simulation",
+              "preCalls": [
+                {
+                  "caller": {
+                    "kind": "executor"
+                  },
+                  "to": "$steps.prices.tokenIn",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "erc20",
+                      "approve",
+                      [
+                        "$steps.prices.silo",
+                        "$steps.prices.colTest"
+                      ]
+                    ]
+                  }
+                },
+                {
+                  "caller": {
+                    "kind": "executor"
+                  },
+                  "to": "$steps.prices.silo",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "silo",
+                      "deposit",
+                      [
+                        "$steps.prices.tokenIn",
+                        "$steps.prices.colTest",
+                        false
+                      ]
+                    ]
+                  }
+                }
+              ],
+              "call": {
+                "caller": {
+                  "kind": "executor"
+                },
+                "executionMode": {
+                  "op": "if",
+                  "args": [
+                    {
+                      "op": "defined",
+                      "args": [
+                        "$transactionOrigin"
+                      ]
+                    },
+                    "impersonated-call-frame",
+                    "top-level"
+                  ]
+                },
+                "to": "$steps.prices.silo",
+                "data": {
+                  "op": "encode",
+                  "args": [
+                    "silo",
+                    "borrow",
+                    [
+                      "$steps.prices.tokenOut",
+                      "$steps.prices.debtTest"
+                    ]
+                  ]
+                }
+              },
+              "overrideIntent": {
+                "caller": {
+                  "kind": "executor"
+                },
+                "tokenBalances": [
+                  {
+                    "token": "$steps.prices.tokenIn",
+                    "amount": "$steps.prices.colTest"
+                  }
+                ]
+              },
+              "observe": [
+                "return-data",
+                "token-delta"
+              ],
+              "observeTokenBalances": [
+                {
+                  "token": "$steps.prices.tokenIn",
+                  "account": {
+                    "kind": "executor"
+                  }
+                },
+                {
+                  "token": "$steps.prices.tokenOut",
+                  "account": {
+                    "kind": "executor"
+                  }
+                }
+              ]
+            }
+          ],
+          "decode": [
+            {
+              "assert": {
+                "op": "eq",
+                "args": [
+                  {
+                    "op": "length",
+                    "args": [
+                      "$results"
+                    ]
+                  },
+                  {
+                    "op": "length",
+                    "args": [
+                      "$requests"
+                    ]
+                  }
+                ]
+              },
+              "error": "silo active sim count"
+            },
+            {
+              "evaluate": {
+                "op": "assertSource",
+                "args": [
+                  {
+                    "op": "source",
+                    "args": [
+                      "$results"
+                    ]
+                  },
+                  "$steps.prices.source"
+                ]
+              }
+            },
+            {
+              "let": "ret",
+              "value": {
+                "op": "decodeCanonical",
+                "args": [
+                  "silo",
+                  "borrow",
+                  {
+                    "op": "get",
+                    "args": [
+                      {
+                        "op": "returned",
+                        "args": [
+                          "active-silo-borrow"
+                        ]
+                      },
+                      "data"
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "assert": {
+                "op": "eq",
+                "args": [
+                  {
+                    "op": "at",
+                    "args": [
+                      "$ret",
+                      0
+                    ]
+                  },
+                  "$steps.prices.debtTest"
+                ]
+              },
+              "error": "silo active return mismatch"
+            },
+            {
+              "let": "collateralDelta",
+              "value": {
+                "op": "tokenDelta",
+                "args": [
+                  {
+                    "result": {
+                      "op": "result",
+                      "args": [
+                        "active-silo-borrow"
+                      ]
+                    },
+                    "token": "$steps.prices.tokenIn",
+                    "account": "$executor",
+                    "direction": "decrease",
+                    "amount": "$steps.prices.colTest"
+                  }
+                ]
+              }
+            },
+            {
+              "let": "debtDelta",
+              "value": {
+                "op": "tokenDelta",
+                "args": [
+                  {
+                    "result": {
+                      "op": "result",
+                      "args": [
+                        "active-silo-borrow"
+                      ]
+                    },
+                    "token": "$steps.prices.tokenOut",
+                    "account": "$executor",
+                    "direction": "increase",
+                    "amount": "$steps.prices.debtTest"
+                  }
+                ]
+              }
+            },
+            {
+              "assert": {
+                "op": "and",
+                "args": [
+                  "$collateralDelta",
+                  "$debtDelta"
+                ]
+              },
+              "error": "silo-active collateral debit or debt receipt mismatch"
+            },
+            {
+              "return": "$steps.prices"
+            }
+          ]
+        }
+      ],
+      "result": "$steps.active"
+    },
+    "facts": {},
+    "descriptor": {
+      "silo": "$binding.silo",
+      "repo": "$binding.repo",
+      "ppr": "$binding.ppr",
+      "tokenIn": "$binding.tokenIn",
+      "tokenOut": "$binding.tokenOut",
+      "debtIdx": "$binding.debtIdx",
+      "maxLtv": "$binding.maxLtv",
+      "colScale": "$binding.colScale",
+      "debtScale": "$binding.debtScale"
+    }
+  },
+  "routes": {
+    "checks": [
+      {
+        "assert": {
+          "op": "not",
+          "args": [
+            {
+              "op": "sameAddress",
+              "args": [
+                "$descriptor.tokenIn",
+                "$descriptor.tokenOut"
+              ]
+            }
+          ]
+        },
+        "error": "silo identical tokens"
+      }
+    ],
+    "directions": [
+      {
+        "id": "collateral-debt",
+        "tokenIn": "$descriptor.tokenIn",
+        "tokenOut": "$descriptor.tokenOut",
+        "taxonomy": {
+          "slotKind": "lend"
+        },
+        "fields": {
+          "lifecycle": "standing-position"
+        }
+      }
+    ]
+  },
+  "execution": {
+    "version": 2,
+    "settlement": {
+      "directOutput": false
+    },
+    "protectedAddresses": [
+      "$descriptor.silo",
+      "$descriptor.tokenIn",
+      "$descriptor.tokenOut"
+    ],
+    "requireCanonicalSource": true,
+    "steps": [
+      {
+        "id": "depositCollateral",
+        "approval": {
+          "token": "$route.tokenIn",
+          "spender": "$descriptor.silo",
+          "mode": "exact-clear",
+          "verifyAllowance": true
+        },
+        "call": {
+          "target": "$descriptor.silo",
+          "signature": "function deposit(address,uint256,bool) returns(uint256,uint256)",
+          "args": [
+            "$route.tokenIn",
+            {
+              "runtime": "amountIn"
+            },
+            false
+          ]
+        }
+      },
+      {
+        "id": "borrowDebt",
+        "call": {
+          "target": "$descriptor.silo",
+          "signature": "function borrow(address,uint256) returns(uint256,uint256)",
+          "args": [
+            "$route.tokenOut",
+            "$creditQuote.amountOut"
+          ]
+        }
+      }
+    ],
+    "effects": [
+      {
+        "kind": "debit",
+        "token": "$route.tokenIn",
+        "account": "$executor",
+        "equals": {
+          "runtime": "amountIn"
+        }
+      },
+      {
+        "kind": "credit",
+        "token": "$route.tokenOut",
+        "account": "$recipient",
+        "equals": "$creditQuote.amountOut",
+        "minimum": "$minAmountOut"
+      },
+      {
+        "kind": "unchanged-native"
+      }
+    ]
+  },
+  "credit": {
+    "version": 1,
+    "activeBehaviorProof": "required",
+    "position": {
+      "lifecycle": "standing-position",
+      "finalSafety": "position-and-repayment-required",
+      "key": {
+        "op": "hash",
+        "args": [
+          {
+            "familyId": "$descriptor.familyId",
+            "instanceKey": "$descriptor.instanceKey",
+            "routeKey": "$route.routeKey",
+            "lifecycle": "standing-position"
+          }
+        ]
+      }
+    },
+    "risk": {
+      "debtBpsCandidates": [
+        "9990"
+      ],
+      "blocksPrefixInversion": true,
+      "inputChecks": [
+        {
+          "assert": {
+            "op": "eq",
+            "args": [
+              {
+                "op": "length",
+                "args": [
+                  {
+                    "op": "coalesce",
+                    "args": [
+                      "$prefix",
+                      []
+                    ]
+                  }
+                ]
+              },
+              0
+            ]
+          },
+          "error": "silo-v1 sequential prefix requires an unimplemented state transition"
+        }
+      ],
+      "evidence": {
+        "version": 1,
+        "steps": [
+          {
+            "id": "state",
+            "requirements": {
+              "transports": [
+                "eth-call"
+              ]
+            },
+            "requests": [
+              {
+                "id": "p-col",
+                "kind": "eth-call",
+                "to": "$descriptor.ppr",
+                "data": {
+                  "op": "encode",
+                  "args": [
+                    "ppr",
+                    "getPrice",
+                    [
+                      "$descriptor.tokenIn"
+                    ]
+                  ]
+                },
+                "completion": "return-data"
+              },
+              {
+                "id": "p-debt",
+                "kind": "eth-call",
+                "to": "$descriptor.ppr",
+                "data": {
+                  "op": "encode",
+                  "args": [
+                    "ppr",
+                    "getPrice",
+                    [
+                      "$descriptor.tokenOut"
+                    ]
+                  ]
+                },
+                "completion": "return-data"
+              },
+              {
+                "id": "ltv",
+                "kind": "eth-call",
+                "to": "$descriptor.repo",
+                "data": {
+                  "op": "encode",
+                  "args": [
+                    "repo",
+                    "getMaximumLTV",
+                    [
+                      "$descriptor.silo",
+                      "$descriptor.tokenIn"
+                    ]
+                  ]
+                },
+                "completion": "return-data"
+              },
+              {
+                "id": "st",
+                "kind": "eth-call",
+                "to": "$descriptor.silo",
+                "data": {
+                  "op": "encode",
+                  "args": [
+                    "silo",
+                    "getAssetsWithState",
+                    []
+                  ]
+                },
+                "completion": "return-data"
+              }
+            ],
+            "decode": [
+              {
+                "assert": {
+                  "op": "eq",
+                  "args": [
+                    {
+                      "op": "length",
+                      "args": [
+                        "$results"
+                      ]
+                    },
+                    {
+                      "op": "length",
+                      "args": [
+                        "$requests"
+                      ]
+                    }
+                  ]
+                },
+                "error": "silo risk state count"
+              },
+              {
+                "let": "st",
+                "value": {
+                  "op": "decodeCanonical",
+                  "args": [
+                    "silo",
+                    "getAssetsWithState",
+                    {
+                      "op": "get",
+                      "args": [
+                        {
+                          "op": "returned",
+                          "args": [
+                            "st"
+                          ]
+                        },
+                        "data"
+                      ]
+                    }
+                  ]
+                }
+              },
+              {
+                "return": {
+                  "source": {
+                    "op": "source",
+                    "args": [
+                      "$results"
+                    ]
+                  },
+                  "pCol": {
+                    "op": "decodeCanonical",
+                    "args": [
+                      "ppr",
+                      "getPrice",
+                      {
+                        "op": "get",
+                        "args": [
+                          {
+                            "op": "returned",
+                            "args": [
+                              "p-col"
+                            ]
+                          },
+                          "data"
+                        ]
+                      },
+                      0
+                    ]
+                  },
+                  "pDebt": {
+                    "op": "decodeCanonical",
+                    "args": [
+                      "ppr",
+                      "getPrice",
+                      {
+                        "op": "get",
+                        "args": [
+                          {
+                            "op": "returned",
+                            "args": [
+                              "p-debt"
+                            ]
+                          },
+                          "data"
+                        ]
+                      },
+                      0
+                    ]
+                  },
+                  "maxLtv": {
+                    "op": "decodeCanonical",
+                    "args": [
+                      "repo",
+                      "getMaximumLTV",
+                      {
+                        "op": "get",
+                        "args": [
+                          {
+                            "op": "returned",
+                            "args": [
+                              "ltv"
+                            ]
+                          },
+                          "data"
+                        ]
+                      },
+                      0
+                    ]
+                  },
+                  "assets": {
+                    "op": "at",
+                    "args": [
+                      "$st",
+                      0
+                    ]
+                  },
+                  "states": {
+                    "op": "at",
+                    "args": [
+                      "$st",
+                      1
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "id": "borrow",
+            "requirements": {
+              "transports": [
+                "effect-delta-simulation"
+              ],
+              "caller": "executor",
+              "effects": [
+                "return-data",
+                "token-delta"
+              ]
+            },
+            "requests": [
+              {
+                "id": "credit-exact-borrow",
+                "kind": "effect-delta-simulation",
+                "preCalls": [
+                  {
+                    "caller": {
+                      "kind": "executor"
+                    },
+                    "to": "$descriptor.tokenIn",
+                    "data": {
+                      "op": "encode",
+                      "args": [
+                        "erc20",
+                        "approve",
+                        [
+                          "$descriptor.silo",
+                          "$collateralAmount"
+                        ]
+                      ]
+                    }
+                  },
+                  {
+                    "caller": {
+                      "kind": "executor"
+                    },
+                    "to": "$descriptor.silo",
+                    "data": {
+                      "op": "encode",
+                      "args": [
+                        "silo",
+                        "deposit",
+                        [
+                          "$descriptor.tokenIn",
+                          "$collateralAmount",
+                          false
+                        ]
+                      ]
+                    }
+                  }
+                ],
+                "call": {
+                  "caller": {
+                    "kind": "executor"
+                  },
+                  "executionMode": {
+                    "op": "if",
+                    "args": [
+                      {
+                        "op": "defined",
+                        "args": [
+                          "$transactionOrigin"
+                        ]
+                      },
+                      "impersonated-call-frame",
+                      "top-level"
+                    ]
+                  },
+                  "to": "$descriptor.silo",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "silo",
+                      "borrow",
+                      [
+                        "$descriptor.tokenOut",
+                        {
+                          "op": "model",
+                          "args": [
+                            "siloMaxBorrow",
+                            [
+                              "$collateralAmount",
+                              "$steps.state.pCol",
+                              "$steps.state.pDebt",
+                              "$descriptor.colScale",
+                              "$descriptor.debtScale",
+                              "$steps.state.maxLtv",
+                              "$steps.state.assets",
+                              "$steps.state.states",
+                              "$descriptor.debtIdx",
+                              "$debtBps",
+                              {
+                                "op": "uint",
+                                "args": [
+                                  "$descriptor.tokenOut"
+                                ]
+                              }
+                            ]
+                          ]
+                        }
+                      ]
+                    ]
+                  }
+                },
+                "overrideIntent": {
+                  "caller": {
+                    "kind": "executor"
+                  },
+                  "tokenBalances": [
+                    {
+                      "token": "$descriptor.tokenIn",
+                      "amount": "$collateralAmount"
+                    }
+                  ]
+                },
+                "observe": [
+                  "return-data",
+                  "token-delta"
+                ],
+                "observeTokenBalances": [
+                  {
+                    "token": "$descriptor.tokenIn",
+                    "account": {
+                      "kind": "executor"
+                    }
+                  },
+                  {
+                    "token": "$descriptor.tokenOut",
+                    "account": {
+                      "kind": "executor"
+                    }
+                  }
+                ]
+              }
+            ],
+            "decode": [
+              {
+                "assert": {
+                  "op": "eq",
+                  "args": [
+                    {
+                      "op": "length",
+                      "args": [
+                        "$results"
+                      ]
+                    },
+                    {
+                      "op": "length",
+                      "args": [
+                        "$requests"
+                      ]
+                    }
+                  ]
+                },
+                "error": "silo exact borrow count"
+              },
+              {
+                "evaluate": {
+                  "op": "assertSource",
+                  "args": [
+                    {
+                      "op": "source",
+                      "args": [
+                        "$results"
+                      ]
+                    },
+                    "$steps.state.source"
+                  ]
+                }
+              },
+              {
+                "let": "requested",
+                "value": {
+                  "op": "model",
+                  "args": [
+                    "siloMaxBorrow",
+                    [
+                      "$collateralAmount",
+                      "$steps.state.pCol",
+                      "$steps.state.pDebt",
+                      "$descriptor.colScale",
+                      "$descriptor.debtScale",
+                      "$steps.state.maxLtv",
+                      "$steps.state.assets",
+                      "$steps.state.states",
+                      "$descriptor.debtIdx",
+                      "$debtBps",
+                      {
+                        "op": "uint",
+                        "args": [
+                          "$descriptor.tokenOut"
+                        ]
+                      }
+                    ]
+                  ]
+                }
+              },
+              {
+                "let": "collateralDelta",
+                "value": {
+                  "op": "tokenDelta",
+                  "args": [
+                    {
+                      "result": {
+                        "op": "result",
+                        "args": [
+                          "credit-exact-borrow"
+                        ]
+                      },
+                      "token": "$descriptor.tokenIn",
+                      "account": "$executor",
+                      "direction": "decrease",
+                      "amount": "$collateralAmount"
+                    }
+                  ]
+                }
+              },
+              {
+                "let": "debtDelta",
+                "value": {
+                  "op": "tokenDelta",
+                  "args": [
+                    {
+                      "result": {
+                        "op": "result",
+                        "args": [
+                          "credit-exact-borrow"
+                        ]
+                      },
+                      "token": "$descriptor.tokenOut",
+                      "account": "$executor",
+                      "direction": "increase",
+                      "amount": "$requested"
+                    }
+                  ]
+                }
+              },
+              {
+                "assert": {
+                  "op": "and",
+                  "args": [
+                    "$collateralDelta",
+                    "$debtDelta"
+                  ]
+                },
+                "error": "silo-exact collateral debit or debt receipt mismatch"
+              },
+              {
+                "return": "$requested"
+              }
+            ]
+          }
+        ],
+        "result": "$steps.borrow"
+      },
+      "proof": {
+        "profile": "standing-borrow-effects-v1",
+        "step": "borrow",
+        "requestId": "credit-exact-borrow",
+        "signature": "function borrow(address,uint256) returns(uint256,uint256)",
+        "target": "$descriptor.silo",
+        "call": {
+          "debt": [
+            1
+          ]
+        },
+        "returns": {
+          "debt": [
+            0
+          ]
+        }
+      },
+      "quote": {
+        "checks": [
+          {
+            "assert": {
+              "op": "eq",
+              "args": [
+                "$evidence",
+                {
+                  "op": "model",
+                  "args": [
+                    "siloMaxBorrow",
+                    [
+                      "$collateralAmount",
+                      "$steps.state.pCol",
+                      "$steps.state.pDebt",
+                      "$descriptor.colScale",
+                      "$descriptor.debtScale",
+                      "$steps.state.maxLtv",
+                      "$steps.state.assets",
+                      "$steps.state.states",
+                      "$descriptor.debtIdx",
+                      "$debtBps",
+                      {
+                        "op": "uint",
+                        "args": [
+                          "$descriptor.tokenOut"
+                        ]
+                      }
+                    ]
+                  ]
+                }
+              ]
+            },
+            "error": "silo-v1 quote differs from model"
+          },
+          {
+            "assert": {
+              "op": "gt",
+              "args": [
+                "$evidence",
+                {
+                  "op": "uint",
+                  "args": [
+                    "0"
+                  ]
+                }
+              ]
+            },
+            "error": "silo-v1 quote must be positive"
+          }
+        ],
+        "result": "$evidence"
+      }
+    }
+  },
+  "pricing": {
+    "flow": {
+      "version": 1,
+      "steps": [
+        {
+          "id": "rates",
+          "requirements": {
+            "transports": [
+              "eth-call"
+            ]
+          },
+          "requests": [
+            {
+              "id": "p-col",
+              "kind": "eth-call",
+              "to": "$descriptor.ppr",
+              "data": {
+                "op": "encode",
+                "args": [
+                  "ppr",
+                  "getPrice",
+                  [
+                    "$descriptor.tokenIn"
+                  ]
+                ]
+              },
+              "completion": "return-data"
+            },
+            {
+              "id": "p-debt",
+              "kind": "eth-call",
+              "to": "$descriptor.ppr",
+              "data": {
+                "op": "encode",
+                "args": [
+                  "ppr",
+                  "getPrice",
+                  [
+                    "$descriptor.tokenOut"
+                  ]
+                ]
+              },
+              "completion": "return-data"
+            }
+          ],
+          "decode": [
+            {
+              "assert": {
+                "op": "eq",
+                "args": [
+                  {
+                    "op": "length",
+                    "args": [
+                      "$results"
+                    ]
+                  },
+                  {
+                    "op": "length",
+                    "args": [
+                      "$requests"
+                    ]
+                  }
+                ]
+              },
+              "error": "silo pricing count"
+            },
+            {
+              "return": {
+                "source": {
+                  "op": "source",
+                  "args": [
+                    "$results"
+                  ]
+                },
+                "pCol": {
+                  "op": "decodeCanonical",
+                  "args": [
+                    "ppr",
+                    "getPrice",
+                    {
+                      "op": "get",
+                      "args": [
+                        {
+                          "op": "returned",
+                          "args": [
+                            "p-col"
+                          ]
+                        },
+                        "data"
+                      ]
+                    },
+                    0
+                  ]
+                },
+                "pDebt": {
+                  "op": "decodeCanonical",
+                  "args": [
+                    "ppr",
+                    "getPrice",
+                    {
+                      "op": "get",
+                      "args": [
+                        {
+                          "op": "returned",
+                          "args": [
+                            "p-debt"
+                          ]
+                        },
+                        "data"
+                      ]
+                    },
+                    0
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "result": "$steps.rates"
+    },
+    "projection": {
+      "checks": [
+        {
+          "assert": {
+            "op": "and",
+            "args": [
+              {
+                "op": "gt",
+                "args": [
+                  "$snapshot.pCol",
+                  {
+                    "op": "uint",
+                    "args": [
+                      "0"
+                    ]
+                  }
+                ]
+              },
+              {
+                "op": "gt",
+                "args": [
+                  "$snapshot.pDebt",
+                  {
+                    "op": "uint",
+                    "args": [
+                      "0"
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          "error": "silo positive prices"
+        }
+      ],
+      "rows": {
+        "op": "map",
+        "args": [
+          "$routes",
+          "route",
+          {
+            "routeKey": "$route.routeKey",
+            "numerator": {
+              "op": "mul",
+              "args": [
+                {
+                  "op": "mul",
+                  "args": [
+                    "$snapshot.pCol",
+                    "$descriptor.maxLtv"
+                  ]
+                },
+                "$descriptor.debtScale"
+              ]
+            },
+            "denominator": {
+              "op": "mul",
+              "args": [
+                {
+                  "op": "mul",
+                  "args": [
+                    "$descriptor.colScale",
+                    "$snapshot.pDebt"
+                  ]
+                },
+                {
+                  "op": "pow",
+                  "args": [
+                    {
+                      "op": "uint",
+                      "args": [
+                        "10"
+                      ]
+                    },
+                    18
+                  ]
+                }
+              ]
+            },
+            "depth": {
+              "op": "uint",
+              "args": [
+                "1"
+              ]
+            },
+            "feeBps": {
+              "op": "uint",
+              "args": [
+                "0"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "liveState": {
+      "pCol": "$snapshot.pCol",
+      "pDebt": "$snapshot.pDebt",
+      "source": {
+        "number": "$snapshot.source.number",
+        "hash": "$snapshot.source.hash",
+        "generation": "$snapshot.source.generation"
+      }
+    }
+  }
+}

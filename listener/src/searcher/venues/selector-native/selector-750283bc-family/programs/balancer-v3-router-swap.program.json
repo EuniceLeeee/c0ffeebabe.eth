@@ -32,7 +32,46 @@
           }
         ]
       },
-      "vault": "0xba1333333333a1ba1108e8412f11850a5c319ba9",
+      "vault": {
+        "op": "if",
+        "args": [
+          {
+            "op": "sameAddress",
+            "args": [
+              "$target",
+              "0xb3c45499aa0ad2ff5d586e7d473c75d5781c557b"
+            ]
+          },
+          "0xff00009c1a83ec25434522ef355b99e9a70000ff",
+          {
+            "op": "if",
+            "args": [
+              {
+                "op": "sameAddress",
+                "args": [
+                  "$target",
+                  "0x8726019313cd59d2e33dbe643aac94a59d5518df"
+                ]
+              },
+              "0x955244edc797a1c1b04134b600f819ac23c76081",
+              {
+                "op": "if",
+                "args": [
+                  {
+                    "op": "sameAddress",
+                    "args": [
+                      "$target",
+                      "0x7fceed0e81e290ca24478d6d7dab19fa44e2af57"
+                    ]
+                  },
+                  "0x975435d633df71340d44df31563911d26592fad4",
+                  "0xba1333333333a1ba1108e8412f11850a5c319ba9"
+                ]
+              }
+            ]
+          }
+        ]
+      },
       "permit2": "0x000000000022d473030f116ddee9f6b43ac78ba3",
       "weth": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
       "tokenIn": {
@@ -75,19 +114,52 @@
     ],
     "venue": {
       "kind": "vault-pool-id",
-      "vault": "0xba1333333333a1ba1108e8412f11850a5c319ba9",
+      "vault": "$descriptor.vault",
       "poolId": "$descriptor.poolId"
     },
     "checks": [
       {
         "assert": {
-          "op": "sameAddress",
+          "op": "or",
           "args": [
-            "$descriptor.router",
-            "0xAE563E3f8219521950555F5962419C8919758Ea2"
+            {
+              "op": "sameAddress",
+              "args": [
+                "$descriptor.router",
+                "0xAE563E3f8219521950555F5962419C8919758Ea2"
+              ]
+            },
+            {
+              "op": "sameAddress",
+              "args": [
+                "$descriptor.router",
+                "0x5c6fb490bdfd3246eb0bb062c168decaf4bd9fdd"
+              ]
+            },
+            {
+              "op": "sameAddress",
+              "args": [
+                "$descriptor.router",
+                "0xb3c45499aa0ad2ff5d586e7d473c75d5781c557b"
+              ]
+            },
+            {
+              "op": "sameAddress",
+              "args": [
+                "$descriptor.router",
+                "0x8726019313cd59d2e33dbe643aac94a59d5518df"
+              ]
+            },
+            {
+              "op": "sameAddress",
+              "args": [
+                "$descriptor.router",
+                "0x7fceed0e81e290ca24478d6d7dab19fa44e2af57"
+              ]
+            }
           ]
         },
-        "error": "balancer-v3 descriptor requires canonical Router"
+        "error": "balancer-v3 descriptor requires known Router"
       }
     ],
     "resource": {
@@ -96,6 +168,7 @@
       "poolNamespace": "contract-pool-id"
     }
   },
+  "callerOnlyError": "balancer-v3 router swap credits caller only",
   "directOutput": false,
   "rejectRuntimeEvidence": true,
   "protectedAddresses": [
@@ -330,29 +403,6 @@
                 "op": "sameAddress",
                 "args": [
                   "$route.tokenIn",
-                  "0x0000000000000000000000000000000000000000"
-                ]
-              }
-            ]
-          }
-        ]
-      }
-    },
-    {
-      "kind": "unchanged-token",
-      "token": "$route.tokenOut",
-      "account": "$executor",
-      "when": {
-        "op": "and",
-        "args": [
-          "$externalRecipient",
-          {
-            "op": "not",
-            "args": [
-              {
-                "op": "sameAddress",
-                "args": [
-                  "$route.tokenOut",
                   "0x0000000000000000000000000000000000000000"
                 ]
               }

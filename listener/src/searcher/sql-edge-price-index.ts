@@ -35,8 +35,8 @@ export type SqlPricePoolTouch =
   | { readonly poolAddress: string; readonly poolId?: null; readonly poolNamespace?: null }
   | SqlPriceLogicalTouch;
 
-const maxBytes = 256 * 1024 * 1024;
-const maxRows = 2_000_000;
+const maxBytes = 1024 * 1024 * 1024;
+const maxRows = 4_000_000;
 const zeroAddress = "0x" + "0".repeat(40);
 const isHash = (x: unknown): x is string => typeof x === "string" && /^[0-9a-f]{64}$/.test(x);
 const isAddress = (x: unknown): x is string => typeof x === "string" && /^0x[0-9a-f]{40}$/.test(x);

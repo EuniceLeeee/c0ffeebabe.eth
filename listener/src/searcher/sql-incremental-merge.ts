@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { SelectorNativeExecutionDefinition } from "./venues/selector-native-definition.js";
+import { compileSqlExecutionParamPlan } from "./venues/selector-native-execution-param-plan.js";
 
 const sha256 = (data: string | Buffer): string =>
   createHash("sha256").update(data).digest("hex");
@@ -53,6 +54,7 @@ export interface SelectorIncrementalFingerprint {
   readonly selector: string;
   readonly definitionSha256: string;
   readonly discoverySha256: string;
+  readonly paramPlanSha256?: string;
 }
 
 export interface IncrementalLedgerEntry {
@@ -117,11 +119,34 @@ function mergeHookData(
   return { hookData: null, hookDataState: "nonuniform" };
 }
 
+function rewriteUniformExecutionParamsDigest(
+  rawParams: string | null | undefined,
+  targetDigest: string | undefined,
+): string | null | undefined {
+  if (typeof rawParams !== "string" || !targetDigest) return rawParams;
+  try {
+    const parsed = JSON.parse(rawParams) as Record<string, unknown> | null;
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      !Array.isArray(parsed) &&
+      typeof parsed.definitionSha256 === "string" &&
+      parsed.definitionSha256 !== targetDigest
+    ) {
+      return JSON.stringify({ ...parsed, definitionSha256: targetDigest });
+    }
+  } catch {
+    // Preserve unparseable raw strings so downstream assertions catch corruption
+  }
+  return rawParams;
+}
+
 function mergeParamEvidence(
   aConsensus: ParamConsensus | undefined,
   aParams: string | null | undefined,
   bConsensus: ParamConsensus | undefined,
   bParams: string | null | undefined,
+  targetDigest?: string,
 ): { paramConsensus?: ParamConsensus; executionParams?: string | null } {
   if (aConsensus === undefined && bConsensus === undefined) return {};
   const ac: ParamConsensus = aConsensus ?? "not-declared";
@@ -131,8 +156,10 @@ function mergeParamEvidence(
   }
   if (ac === "uniform" && bc === "uniform") {
     assert(typeof aParams === "string" && typeof bParams === "string", "uniform paramConsensus requires executionParams JSON");
-    if (sha256(aParams) === sha256(bParams)) {
-      return { paramConsensus: "uniform", executionParams: aParams };
+    const normA = rewriteUniformExecutionParamsDigest(aParams, targetDigest) ?? aParams;
+    const normB = rewriteUniformExecutionParamsDigest(bParams, targetDigest) ?? bParams;
+    if (sha256(normA) === sha256(normB)) {
+      return { paramConsensus: "uniform", executionParams: normA };
     }
     return { paramConsensus: "nonuniform", executionParams: null };
   }
@@ -165,6 +192,7 @@ export function mergeUpstreamEdgeRows(input: {
   readonly priorHookStates?: ReadonlyMap<string, HookDataState>;
   readonly replacedSelectors?: ReadonlySet<string>;
   readonly replacementRows?: readonly UpstreamEdgeRow[];
+  readonly currentDefinitionDigests?: ReadonlyMap<string, string>;
 }): {
   readonly edges: readonly Omit<UpstreamEdgeRow, "hookDataState">[];
   readonly hookStates: Map<string, HookDataState>;
@@ -213,7 +241,8 @@ export function mergeUpstreamEdgeRows(input: {
         ? a.callTarget.toLowerCase()
         : null;
     const { hookData, hookDataState } = mergeHookData(a.hookData, existing.hookState, d.hookData, dHookState);
-    const paramMerged = mergeParamEvidence(a.paramConsensus, a.executionParams, d.paramConsensus, d.executionParams);
+    const targetDefDigest = input.currentDefinitionDigests?.get(a.selector.toLowerCase());
+    const paramMerged = mergeParamEvidence(a.paramConsensus, a.executionParams, d.paramConsensus, d.executionParams, targetDefDigest);
     const evidenceTypes = [...new Set([...a.evidenceTypes, ...d.evidenceTypes])].sort();
     const example = compareExamples(a.example, d.example) <= 0 ? a.example : d.example;
 
@@ -250,8 +279,14 @@ export function mergeUpstreamEdgeRows(input: {
   let totalObservations = 0;
   for (const [k, { row, hookState }] of sortedEntries) {
     hookStates.set(k, hookState);
+    const targetDefDigest = input.currentDefinitionDigests?.get(row.selector.toLowerCase());
+    const syncedExecutionParams =
+      row.paramConsensus === "uniform" && targetDefDigest
+        ? rewriteUniformExecutionParamsDigest(row.executionParams, targetDefDigest)
+        : row.executionParams;
     const clean = stripLedgerFields({
       ...row,
+      ...(row.executionParams !== undefined ? { executionParams: syncedExecutionParams } : {}),
       observations: String(row.observations),
     });
     totalObservations += Number(clean.observations);
@@ -374,9 +409,22 @@ export function computeSelectorIncrementalFingerprints(
   repoRoot: string,
 ): Map<string, SelectorIncrementalFingerprint> {
   const out = new Map<string, SelectorIncrementalFingerprint>();
+  const physicalCorePath = path.join(repoRoot, "listener/src/searcher/physical-non-conversion-core.mjs");
+  const physicalCoreSha = fs.existsSync(physicalCorePath) ? sha256(fs.readFileSync(physicalCorePath)) : null;
+  const eventDiscRuntimePath = path.join(repoRoot, "scripts/selector-family-event-discovery.mjs");
+  const eventDiscRuntimeSha = fs.existsSync(eventDiscRuntimePath)
+    ? sha256(fs.readFileSync(eventDiscRuntimePath))
+    : null;
   for (const def of [...definitions].sort((a, b) => a.selector.localeCompare(b.selector))) {
     const selector = def.selector.toLowerCase();
     const definitionSha256 = sha256(JSON.stringify(def));
+    const {
+      programs: _omitPrograms,
+      activation: _omitActivation,
+      ...discoveryDefMeta
+    } = def as unknown as Record<string, unknown>;
+    const paramPlan = compileSqlExecutionParamPlan(def);
+    const paramPlanSha256 = sha256(JSON.stringify({ meta: discoveryDefMeta, recipes: paramPlan.recipes }));
     const famDir = path.join(
       repoRoot,
       "listener/src/searcher/venues/selector-native",
@@ -385,10 +433,14 @@ export function computeSelectorIncrementalFingerprints(
     const edgeDiscPath = path.join(famDir, "edge-discovery.json");
     const discMjsPath = path.join(famDir, "discover.mjs");
     const parts: string[] = [];
-    if (fs.existsSync(edgeDiscPath)) parts.push("edge-discovery:" + sha256(fs.readFileSync(edgeDiscPath)));
+    if (physicalCoreSha !== null) parts.push("physical-core:" + physicalCoreSha);
+    if (fs.existsSync(edgeDiscPath)) {
+      parts.push("edge-discovery:" + sha256(fs.readFileSync(edgeDiscPath)));
+      if (eventDiscRuntimeSha !== null) parts.push("event-discovery-runtime:" + eventDiscRuntimeSha);
+    }
     if (fs.existsSync(discMjsPath)) parts.push("discover.mjs:" + sha256(fs.readFileSync(discMjsPath)));
     const discoverySha256 = sha256(parts.join("|"));
-    out.set(selector, { selector, definitionSha256, discoverySha256 });
+    out.set(selector, { selector, definitionSha256, discoverySha256, paramPlanSha256 });
   }
   return out;
 }

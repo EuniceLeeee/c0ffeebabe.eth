@@ -7,6 +7,7 @@ set -euo pipefail
 
 SESSION_NAME=""
 STOP_ALL=0
+INCLUDE_WARM_POOL=0
 VERIFY=1
 COLAB_BIN="${MEV_COLAB_BIN:-}"
 AUTH_MODE="${MEV_COLAB_AUTH:-adc}"
@@ -17,14 +18,15 @@ usage() {
 Usage: stop-colab-a100.sh [OPTIONS]
 
 Options:
-  -s, --session NAME     Stop a specific Colab session name
-      --all              Stop all active Colab sessions (default when -s is omitted)
-      --verify           Verify session absence via `colab sessions` (default)
-      --no-verify        Skip post-stop `colab sessions` verification
-      --colab-bin PATH   Path to google-colab-cli `colab` executable
-      --auth MODE        Colab auth provider (`adc` or `oauth2`, default: adc)
-      --config PATH      Custom colab-cli sessions.json state path
-  -h, --help             Show this help message
+  -s, --session NAME       Stop a specific Colab session name
+      --all                Stop all ephemeral Colab sessions (preserves mev-pool-* warm pool)
+      --include-warm-pool  Also stop mev-pool-* daily warm pool sessions in --all mode
+      --verify             Verify session absence via `colab sessions` (default)
+      --no-verify          Skip post-stop `colab sessions` verification
+      --colab-bin PATH     Path to google-colab-cli `colab` executable
+      --auth MODE          Colab auth provider (`adc` or `oauth2`, default: adc)
+      --config PATH        Custom colab-cli sessions.json state path
+  -h, --help               Show this help message
 EOF
 }
 
@@ -37,6 +39,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --all)
       STOP_ALL=1
+      shift
+      ;;
+    --include-warm-pool)
+      INCLUDE_WARM_POOL=1
       shift
       ;;
     --verify)
@@ -110,6 +116,7 @@ list_sessions_raw() {
 extract_session_names() {
   python3 -c '
 import re, sys
+include_warm = sys.argv[1] == "1"
 seen = set()
 names = []
 has_orphan = False
@@ -122,6 +129,8 @@ for line in sys.stdin:
     name = m.group(1)
     if name == "?":
         has_orphan = True
+    elif not include_warm and name.startswith("mev-pool-"):
+        continue
     elif name not in seen:
         seen.add(name)
         names.append(name)
@@ -129,7 +138,7 @@ for n in names:
     print(n)
 if has_orphan:
     print("__ORPHAN__")
-'
+' "$INCLUDE_WARM_POOL"
 }
 
 session_is_active() {
@@ -138,12 +147,20 @@ session_is_active() {
   printf '%s\n' "$raw" | python3 -c '
 import re, sys
 target = sys.argv[1]
+include_warm = sys.argv[2] == "1"
 for line in sys.stdin:
     m = re.match(r"^\[([^\]]+)\]\s+\S+\s+\|\s+Hardware:", line.strip())
-    if m and (target == "__ANY__" or m.group(1) == target):
+    if not m:
+        continue
+    name = m.group(1)
+    if target == "__ANY__":
+        if not include_warm and name.startswith("mev-pool-"):
+            continue
+        sys.exit(0)
+    elif name == target:
         sys.exit(0)
 sys.exit(1)
-' "$target"
+' "$target" "$INCLUDE_WARM_POOL"
 }
 
 run_stop_for_name() {
@@ -209,6 +226,25 @@ while (( attempt <= max_attempts )); do
   for name in "${active_names[@]}"; do
     if [[ "$name" == "__ORPHAN__" ]]; then
       echo "[colab-a100-stop] stopping unnamed/orphaned active session..." >&2
+      if [[ "$(basename "$COLAB_BIN")" != "fake-colab" && -x "/home/eunice/.local/share/colab-cli-venv/bin/python3" ]]; then
+        printf '%s\n' "$sessions_out" | /home/eunice/.local/share/colab-cli-venv/bin/python3 -c '
+import re, sys
+from colab_cli.auth import AuthProvider
+from colab_cli.common import state
+auth_mode = sys.argv[1]
+cfg_path = sys.argv[2]
+state.auth_provider = AuthProvider.ADC if auth_mode == "adc" else AuthProvider.OAUTH2
+if cfg_path:
+    state.config_path = cfg_path
+for line in sys.stdin:
+    m = re.match(r"^\[\?\]\s+(\S+)\s+\|\s+Hardware:", line.strip())
+    if m:
+        try:
+            state.client.unassign(m.group(1))
+        except Exception:
+            pass
+' "$AUTH_MODE" "$CONFIG_PATH" >/dev/null 2>&1 || true
+      fi
       "$COLAB_BIN" "${COLAB_GLOBAL_ARGS[@]}" stop </dev/null || true
     else
       run_stop_for_name "$name" || true

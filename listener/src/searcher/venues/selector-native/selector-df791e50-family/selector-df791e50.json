@@ -17,10 +17,128 @@
     "on": [
       "call-target",
       "log-emitter",
-      "asset-transfer-endpoint"
+      "asset-transfer-endpoint",
+      "oracle"
     ],
     "unclassifiedWatch": "each-block",
-    "discoveryRuleHash": "808886370d88185d785a875c9b493cdd9d672ad25ccf1a2aab10466aaf9bfe06"
+    "discoveryRuleHash": "f626f4049e084321fcb181046d5b120e44ce7041a9fd9c9392c40df9f3bf17b8"
+  },
+  "oracleTouch": {
+    "format": "selector-oracle-touch/v1",
+    "statelessRouters": [
+      "0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45",
+      "0xe592427a0aece92de3edee1f18e0157c05861564",
+      "0x9ee35bf1bd69a03c6f0393582030fce8bb93d418",
+      "0x45312ea0eff7e09c83cbe249fa1d7598c4c8cd4e",
+      "0xf0d4c12a5768d806021f80a262b4d39d26c58b8d",
+      "0x888888888889758f76e7103c6cbf23abbf58f946",
+      "0xba12222222228d8ba445958a75a0704d566bf2c8",
+      "0x7a250d5630b4cf539739df2c5dacb4c659f2488d",
+      "0xd9e1ce17f2641f24ae83637ab66a2cca9c378b9f",
+      "0x0000830df56616d58976a12d19d283b40e25beef"
+    ],
+    "probes": [
+      {
+        "id": "sub-oracle-feed",
+        "kind": "sub-oracle",
+        "oracleCall": "function oracle() view returns (address)",
+        "subOracleCall": "function subOracle(address) view returns (address impl, bytes payload)",
+        "aggregatorCall": "function aggregator() view returns (address)",
+        "freshPriceTraceCall": "function getFreshPrice(address)",
+        "tokens": [
+          "$tokenIn",
+          "$tokenOut"
+        ]
+      },
+      {
+        "id": "master-oracle-tree",
+        "kind": "oracle-getters",
+        "rootCalls": [
+          {
+            "to": "$pool",
+            "call": "function masterOracle() view returns (address)"
+          },
+          {
+            "to": "$pool",
+            "call": "function poolRegistry() view returns (address)"
+          }
+        ],
+        "childCalls": [
+          {
+            "call": "function defaultOracle() view returns (address)"
+          },
+          {
+            "call": "function oracles(address) view returns (address)",
+            "args": [
+              "$tokenIn"
+            ]
+          },
+          {
+            "call": "function oracles(address) view returns (address)",
+            "args": [
+              "$tokenOut"
+            ]
+          },
+          {
+            "call": "function aggregator() view returns (address)"
+          },
+          {
+            "selector": "0x2954018c"
+          }
+        ],
+        "traceCalls": [
+          {
+            "to": "$pool",
+            "call": "function quoteSwapIn(address, address, uint256) view returns (uint256, uint256)",
+            "args": [
+              "$tokenIn",
+              "$tokenOut",
+              "1000000000000000"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "swap-info-underlying-pools",
+        "kind": "swap-route-info",
+        "call": "function swapInfo(address, address) view returns (address router, bytes data)",
+        "args": [
+          "$tokenIn",
+          "$tokenOut"
+        ],
+        "delegateSelectors": [
+          "0xdf791e50"
+        ],
+        "uniV3ExactInputSelectors": [
+          "0xb858183f",
+          "0xc04b8d59"
+        ],
+        "curveRouteSelectors": [
+          "0x371dc447",
+          "0x5c9c18e2"
+        ],
+        "balancerVaultSwapSelectors": [
+          "0x52bbbe29",
+          "0x945bcec9"
+        ],
+        "pendleSwapSelectors": [
+          "0x12599ac6"
+        ],
+        "uniV2PathSelectors": [
+          "0x38ed1739",
+          "0xb18834aa",
+          "0x3f3e37e4"
+        ],
+        "firstWordPoolSelectors": [
+          "0x1144126a",
+          "0xfd9de631",
+          "0xa3185179"
+        ],
+        "factoryCall": "function factory() view returns (address)",
+        "v3GetPoolCall": "function getPool(address, address, uint24) view returns (address)",
+        "v2GetPairCall": "function getPair(address, address) view returns (address)"
+      }
+    ]
   },
   "programs": [
     {

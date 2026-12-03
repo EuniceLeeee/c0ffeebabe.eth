@@ -2,6 +2,7 @@ import { isRpcThrottleError } from "./rpc-throttle-guard.js";
 import type { PhysicalHit, PoolTouchCounts } from "./sql-pool-touch-counts.js";
 import type { UnadaptedActivityRadar } from "./unadapted-activity-radar.js";
 import type { UnifiedObservation } from "./venues/adapter-family-plugin.js";
+import { settlementAssetRankingActors } from "./venues/settlement-asset-ranking-activity.js";
 
 export type BlockTouchedObservation =
   | Omit<Extract<UnifiedObservation, { kind: "log" }>, "source">
@@ -39,9 +40,36 @@ export type BlockTouchedStateKeyResolver = ((
 
 type Height={readonly number:number;readonly hash:string};
 type RankBlock={readonly blocked:ReadonlySet<string>;readonly poolKeys:ReadonlySet<string>;readonly changed:ReadonlySet<string>;readonly ownerPairs:ReadonlySet<string>;readonly uncertainAssets:ReadonlySet<string>;readonly possibleSupply:ReadonlySet<string>};
+interface DirectStateHolderFacts {
+  readonly ownerPairs: ReadonlySet<string>;
+  readonly uncertainAssets: ReadonlySet<string>;
+}
+const EMPTY_HOLDER_FACTS: DirectStateHolderFacts = Object.freeze({
+  ownerPairs: new Set<string>(),
+  uncertainAssets: new Set<string>(),
+});
 // Input authority belongs to the same validated result as the existing activity reader.
 // A copied/restored/indexed/partial set cannot obtain a packet by supplying a hash.
 const rankedInputs=new WeakMap<ReadonlySet<string>,{resolver:BlockTouchedStateKeyResolver;base:Height;target:Height;data:RankBlock}>();
+const directStateHolderFactsBySet = new WeakMap<ReadonlySet<string>, DirectStateHolderFacts>();
+
+/**
+ * Returns verified per-block `(asset, holder)` activity derived from canonical block logs
+ * (`Transfer`/`Approval`/`Deposit`/`Withdrawal` + `unclassifiedWatch` fail-closed tracking).
+ */
+export function readDirectStateAssetHolderActivity(touched: ReadonlySet<string>): {
+  isAssetHolderDirty(asset: string, holder: string): boolean;
+} | undefined {
+  const facts = directStateHolderFactsBySet.get(touched);
+  if (!facts) return undefined;
+  return {
+    isAssetHolderDirty(asset: string, holder: string): boolean {
+      const a = asset.toLowerCase();
+      const h = holder.toLowerCase();
+      return facts.uncertainAssets.has(a) || facts.ownerPairs.has(`${a}/${h}`);
+    },
+  };
+}
 type PoolFacts=Pick<RankBlock,"poolKeys"|"blocked">;
 type PoolSpan={readonly resolver:BlockTouchedStateKeyResolver;readonly base:Height;readonly target:Height;readonly facts:PoolFacts;
   readonly interpretation:object;readonly current:()=>boolean};
@@ -208,6 +236,7 @@ interface CompletedBlockActivity {
   readonly anchor: BlockTouchedCanonicalAnchor;
   readonly touchedKeys: readonly string[];
   readonly rank?:RankBlock;
+  readonly holderFacts?: DirectStateHolderFacts;
 }
 // Completed data only, scoped to the existing reader's provider. A cancelled
 // range keeps its settled blocks, never promises, failed children or quote authority.
@@ -250,6 +279,9 @@ export async function readRetainedBlockTouchedStateKeys(
     if (found.number !== blockNumber || !sameAnchor(found.anchor, pinned))
       throw new BlockActivityRangeInvalidatedError("retained activity anchor mismatch");
     const out = new Set(found.touchedKeys);
+    if (found.holderFacts) {
+      directStateHolderFactsBySet.set(out, found.holderFacts);
+    }
     if (found.rank && resolver && memo) {
       rankedInputs.set(out, {
         resolver,
@@ -332,6 +364,7 @@ export async function readBlockTouchedStateKeys(
   const touched = new Set<string>();
   if (transitions === 0) {
     if (previousHash !== pinned.hash) throw new Error("same-height activity range source hash mismatch");
+    directStateHolderFactsBySet.set(touched, EMPTY_HOLDER_FACTS);
     return touched;
   }
   const poolManager = uniswapV4PoolManager.toLowerCase();
@@ -359,6 +392,9 @@ export async function readBlockTouchedStateKeys(
   const seenHashes = new Set([previousHash]);
   let rankCovered=resolver?.supportsPhysicalRankingScope?.()===true||resolver?.supportsSqlPoolPriceScope?.()===true;
   const poolKeys=new Set<string>(),blocked=new Set<string>(),changed=new Set<string>(),ownerPairs=new Set<string>(),uncertainAssets=new Set<string>(),possibleSupply=new Set<string>();
+  let holderCovered = true;
+  const holderOwnerPairs = new Set<string>();
+  const holderUncertainAssets = new Set<string>();
   let lastHash = previousHash;
   for (let number = previousNumber + 1; number <= blockNumber; number++) {
     assertOpen();
@@ -377,7 +413,12 @@ export async function readBlockTouchedStateKeys(
     if (observation === undefined) {
       const blockTouched = await readTouchedBlock(provider, number, uniswapV4PoolManager, header, assertOpen, resolver, options);
       assertOpen();
-      observation = Object.freeze({ anchor: header, touchedKeys: Object.freeze([...blockTouched]),rank:rankedInputs.get(blockTouched)?.data });
+      observation = Object.freeze({
+        anchor: header,
+        touchedKeys: Object.freeze([...blockTouched]),
+        rank: rankedInputs.get(blockTouched)?.data,
+        holderFacts: directStateHolderFactsBySet.get(blockTouched),
+      });
       const concurrent = completed.get(number);
       if (concurrent !== undefined && !sameAnchor(concurrent.anchor, header)) {
         rejectChain("cached activity concurrent block anchor mismatch");
@@ -386,6 +427,12 @@ export async function readBlockTouchedStateKeys(
       while (completed.size > MAX_ACTIVITY_TRANSITIONS) completed.delete(completed.keys().next().value!);
     }
     for (const key of observation.touchedKeys) touched.add(key);
+    if (!observation.holderFacts) {
+      holderCovered = false;
+    } else if (holderCovered) {
+      for (const pair of observation.holderFacts.ownerPairs) holderOwnerPairs.add(pair);
+      for (const asset of observation.holderFacts.uncertainAssets) holderUncertainAssets.add(asset);
+    }
     if(rankCovered){if(!observation.rank)rankCovered=false;else {
       for(const key of observation.rank.poolKeys)poolKeys.add(key);
       for(const id of observation.rank.blocked)blocked.add(id);
@@ -398,6 +445,12 @@ export async function readBlockTouchedStateKeys(
     lastHash = header.hash;
   }
   assertOpen();
+  if (holderCovered) {
+    directStateHolderFactsBySet.set(touched, Object.freeze({
+      ownerPairs: holderOwnerPairs,
+      uncertainAssets: holderUncertainAssets,
+    }));
+  }
   // Only a whole chain reaching the supplied target returns the shared union.
   // Cached blocks cannot silently relabel a fork. Each caller gets a fresh Set.
   if(rankCovered&&resolver){
@@ -488,6 +541,12 @@ async function readTouchedBlockActivity(
   const touched = new Set<string>();
   const rank=pinned?.passiveTouchedAddresses!==undefined&&(resolver?.supportsPhysicalRankingScope?.()===true||resolver?.supportsSqlPoolPriceScope?.()===true)
     ?{blocked:new Set<string>(),poolKeys:new Set<string>(),changed:new Set<string>(),ownerPairs:new Set<string>(),uncertainAssets:new Set(pinned.passiveTouchedAddresses),possibleSupply:new Set<string>()}:undefined;
+  const holderFacts = pinned !== undefined
+    ? Object.freeze({
+        ownerPairs: new Set<string>(),
+        uncertainAssets: new Set<string>(pinned.passiveTouchedAddresses ?? []),
+      })
+    : undefined;
   const observed=rank?(ids:readonly string[],poolKeys?:readonly string[])=>{
     for(const id of ids)rank.blocked.add(id);for(const key of poolKeys??[])rank.poolKeys.add(key);
   }:undefined;
@@ -524,6 +583,32 @@ async function readTouchedBlockActivity(
       }
       // Pool-manager logs also change their emitter; poolIds are not addresses.
       touched.add(log.address.toLowerCase());
+      if (holderFacts) {
+        const logAddr = log.address.toLowerCase();
+        try {
+          const actors = settlementAssetRankingActors({
+            address: logAddr,
+            topics: log.topics,
+            data: typeof log.data === "string" ? log.data : "0x",
+          });
+          if (actors === null) {
+            holderFacts.uncertainAssets.add(logAddr);
+          } else if ("possibleSupplyHolder" in actors) {
+            const holder = actors.possibleSupplyHolder.toLowerCase();
+            if (ADDRESS_RE.test(holder) && !/^0x0{40}$/.test(holder)) {
+              holderFacts.ownerPairs.add(`${logAddr}/${holder}`);
+            } else {
+              holderFacts.uncertainAssets.add(logAddr);
+            }
+          } else {
+            for (const owner of actors) {
+              holderFacts.ownerPairs.add(`${logAddr}/${owner.toLowerCase()}`);
+            }
+          }
+        } catch {
+          holderFacts.uncertainAssets.add(logAddr);
+        }
+      }
     }
     if (log.address.toLowerCase() === manager) {
       const poolId = log.topics[1];
@@ -551,7 +636,12 @@ async function readTouchedBlockActivity(
   }
 
   if (mode === "trace") {
-    for (const key of collectTraceTouchedStateKeys(traces, blockNumber, pinned, resolver, assertOpen,measured?.hit,observed,rank?.uncertainAssets)) touched.add(key);
+    const traceUncertain = new Set<string>();
+    for (const key of collectTraceTouchedStateKeys(traces, blockNumber, pinned, resolver, assertOpen,measured?.hit,observed,traceUncertain)) touched.add(key);
+    for (const target of traceUncertain) {
+      rank?.uncertainAssets.add(target);
+      holderFacts?.uncertainAssets.add(target);
+    }
   }
 
   for (const address of pinned?.passiveTouchedAddresses ?? []) touched.add(address);
@@ -571,10 +661,13 @@ async function readTouchedBlockActivity(
     for(const key of touched)if(ADDRESS_RE.test(key))rank.changed.add(key);
     rankedInputs.set(touched,{resolver,base:{number:blockNumber-1,hash:pinned.parentHash},target:{number:blockNumber,hash:pinned.hash},data:rank});
   }
+  if (holderFacts) {
+    directStateHolderFactsBySet.set(touched, holderFacts);
+  }
   if (pinned !== undefined && retained !== undefined && retainedByProvider.get(provider) === retained) {
     const observedKeys = Object.freeze([...touched]);
     retained.blocks.set(pinned.hash, Object.freeze({ number: blockNumber, anchor: pinned,
-      touchedKeys: observedKeys, rank }));
+      touchedKeys: observedKeys, rank, ...(holderFacts ? { holderFacts } : {}) }));
     if (rank && resolver?.supportsSqlPoolPriceScope?.() === true) {
       const currentRetained = retained;
       retainedPoolBlocks.set(touched, {

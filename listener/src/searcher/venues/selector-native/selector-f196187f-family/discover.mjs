@@ -47,15 +47,29 @@ export function discover(n,c,ctx){
  if(!t0||!t1||!cfg||!/^[0-9a-f]{64}$/.test(cfg)||BigInt(t0)>=BigInt(t1))return;
  if(isTok1Word!=='0'.repeat(64)&&isTok1Word!=='0'.repeat(63)+'1')return;
  const isToken1=isTok1Word.endsWith('1');
- if(amt===undefined||amt<=0n||amt>=(1n<<127n))return;
- if(!n.output||n.output.length!==66)return;
- const packed=uint(word(n.output,0));
- if(packed===undefined)return;
- const delta0=BigInt.asIntN(128,packed>>128n),delta1=BigInt.asIntN(128,packed&((1n<<128n)-1n));
- if(isToken1?(delta1!==amt||delta0>=0n):(delta0!==amt||delta1>=0n))return;
- const amountIn=isToken1?delta1:delta0,amountOut=-(isToken1?delta0:delta1);
- const tokenIn=isToken1?t1:t0,tokenOut=isToken1?t0:t1;
- if(tokenIn===tokenOut||amountOut<=0n)return;
+ if(amt===undefined||amt===0n||amt>=(1n<<127n)||amt<=-(1n<<127n))return;
+ if(!n.output||(n.output.length!==66&&n.output.length!==130))return;
+ let delta0,delta1;
+ if(n.output.length===66){
+  const packed=uint(word(n.output,0));
+  if(packed===undefined)return;
+  delta0=BigInt.asIntN(128,packed>>128n);delta1=BigInt.asIntN(128,packed&((1n<<128n)-1n));
+ }else{
+  const w0=sint(word(n.output,0)),w1=sint(word(n.output,1));
+  if(w0===undefined||w1===undefined||BigInt.asIntN(128,w0)!==w0||BigInt.asIntN(128,w1)!==w1)return;
+  delta0=w0;delta1=w1;
+ }
+ let amountIn,amountOut,tokenIn,tokenOut;
+ if(amt>0n){
+  if(isToken1?(delta1!==amt||delta0>=0n):(delta0!==amt||delta1>=0n))return;
+  amountIn=isToken1?delta1:delta0;amountOut=-(isToken1?delta0:delta1);
+  tokenIn=isToken1?t1:t0;tokenOut=isToken1?t0:t1;
+ }else{
+  if(isToken1?(delta1!==amt||delta0<=0n):(delta0!==amt||delta1<=0n))return;
+  amountOut=-(isToken1?delta1:delta0);amountIn=isToken1?delta0:delta1;
+  tokenIn=isToken1?t0:t1;tokenOut=isToken1?t1:t0;
+ }
+ if(tokenIn===tokenOut||amountIn<=0n||amountOut<=0n)return;
  const poolId=keccakHex96(n.input.slice(10,10+3*64).toLowerCase());
  const inSubtree=l=>{const os=ctx.owners?.get(l);if(!os)return false;for(const o of os)if(isSub(n.path,o.path))return true;return false;};
  const ins=[],outs=[];
@@ -68,7 +82,9 @@ export function discover(n,c,ctx){
  }
  const ids=[],roles=[];
  if(tokenIn===zero){
-  if(ins.length!==0||parseVal(n.value)<amountIn)return;
+  if(ins.length!==0)return;
+  const nativeInOk=parseVal(n.value)>=amountIn||ctx.nodes.some(x=>x.valid&&x.kind==='call'&&isSub(n.path,x.path)&&x.target===core&&parseVal(x.value)>=amountIn);
+  if(!nativeInOk)return;
  }else{
   if(ins.length!==1)return;
   ids.push(ins[0].log.idx);roles.push('in');

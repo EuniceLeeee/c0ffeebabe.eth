@@ -7,7 +7,7 @@ export interface PoolLegBinding {
 }
 /** A Family's state declaration, not a token-to-all-pools dependency. */
 export interface PoolActivityRule {
-  readonly on: readonly ("call-target"|"log-emitter"|"asset-transfer-endpoint"|"pool-id-event")[];
+  readonly on: readonly ("call-target"|"log-emitter"|"asset-transfer-endpoint"|"pool-id-event"|"oracle")[];
   readonly assets: readonly string[];
 }
 export interface PoolLegSelection { readonly legIds: readonly string[]; readonly stateKeys: readonly string[] }
@@ -52,9 +52,12 @@ export class PoolLegRefreshIndex {
       if(!address(addr)||!row.legId||!row.stateKey||(id!==null&&!opaque(id))||(ns!==null&&(!opaque(ns)||id===null)))throw Error("invalid pool to leg binding");
       addresses.add(addr);add(JSON.stringify([addr,id,ns]),row);
       const activity=this.#activity.get(addr)??[];
-      if(row.activity&&(!row.activity.on.length||
-        (id!==null? row.activity.on.length!==1||row.activity.on[0]!=="pool-id-event":
-          row.activity.on.some(k=>!["call-target","log-emitter","asset-transfer-endpoint"].includes(k)))||
+      const directOn=row.activity?.on.filter(k=>k!=="oracle");
+      if(row.activity&&(
+        new Set(row.activity.on).size!==row.activity.on.length||
+        !directOn?.length||
+        (id!==null? directOn.length!==1||directOn[0]!=="pool-id-event":
+          directOn.some(k=>!["call-target","log-emitter","asset-transfer-endpoint"].includes(k)))||
         row.activity.assets.some(t=>!/^0x[0-9a-f]{40}$/i.test(t))))throw Error("invalid declared pool activity");
       activity.push(row.activity?Object.freeze({on:Object.freeze([...row.activity.on]),
         assets:Object.freeze(row.activity.assets.map(t=>t.toLowerCase()))}):undefined);

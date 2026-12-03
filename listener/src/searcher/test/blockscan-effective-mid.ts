@@ -309,7 +309,7 @@ test("effective leaves original Exact method selection unset and preserves its r
   }
 });
 
-test("shortest forward layer wins; same-layer maximum and deterministic ties ignore raw marks", async () => {
+test("shortest forward layer is kept unless one hop deeper is larger; same-layer maximum and deterministic ties ignore raw marks", async () => {
   const direct = edge(W, U, "a-direct", "one");
   const rows: PriceRow[] = [
     [direct, 1e-300], [edge(W, U, "z-tie", "one"), 1e100],
@@ -321,8 +321,9 @@ test("shortest forward layer wins; same-layer maximum and deterministic ties ign
     const snapshot = await build(pricing(ordered), {
       quote: async ({ edge: e, amountIn }) => {
         if (e.target === "u-failed") throw new Error("finite amount unavailable");
+        // The deeper path delivers less than the shortest one: no replacement.
         const amountOut = e.target === "u-smaller" ? 5n
-          : e.target === "longer" ? 10n ** 25n
+          : e.target === "longer" ? 9n
           : e.tokenIn === W ? 10n : amountIn * 11n;
         return { source: SOURCE, amountIn, amountOut };
       },
@@ -337,6 +338,71 @@ test("shortest forward layer wins; same-layer maximum and deterministic ties ign
     assert.equal(row(snapshot, rows[7]![0]).amountIn, 110n);
     noQuote(row(snapshot, rows[3]![0]), "quote-failed");
   }
+});
+
+test("a larger one-hop-deeper input replaces the shortest reference and re-quotes outgoing directions", async () => {
+  const rows: PriceRow[] = [
+    [edge(W, U, "a-direct", "one"), 1], [edge(W, U, "z-tie", "one"), 1],
+    [edge(W, "x", "x-direct"), 100], [edge("x", U, "longer"), 100],
+    [edge(U, "linked", "u-linked"), 2], [edge("linked", W, "cycle"), 2],
+  ];
+  const big = 10n ** 25n;
+  for (const ordered of [rows, [...rows].reverse()]) {
+    const calls: { target: string; amountIn: bigint }[] = [];
+    const snapshot = await build(pricing(ordered), {
+      quote: async ({ edge: e, amountIn }) => {
+        calls.push({ target: e.target, amountIn });
+        const amountOut = e.target === "longer" ? big : e.tokenIn === W ? 10n : amountIn * 11n;
+        return { source: SOURCE, amountIn, amountOut };
+      },
+    });
+    const references = effectiveAmountReferences(snapshot)!;
+    assert.equal(references.get(U)!.amountIn, big);
+    assert.deepEqual(references.get(U)!.path.map(r => r.edgeId), ["x-direct", "longer"]);
+    assert.equal(row(snapshot, rows[4]![0]).amountIn, big, "outgoing direction re-quoted at the deeper input");
+    assert.equal(row(snapshot, rows[4]![0]).amountOut, big * 11n);
+    assert.deepEqual(references.get("linked")!.path.map(r => r.edgeId), ["x-direct", "longer", "u-linked"],
+      "downstream reference cascades one hop deeper as well");
+    assert.equal(row(snapshot, rows[5]![0]).amountIn, big * 11n);
+    assert.equal(references.get(W)!.path.length, 0);
+    // Shortest quote first, then exactly one re-quote per upgraded outgoing direction.
+    assert.deepEqual(calls.filter(c => c.target === "u-linked").map(c => c.amountIn), [10n, big]);
+    assert.deepEqual(calls.filter(c => c.target === "cycle").map(c => c.amountIn), [110n, big * 11n]);
+    const stats = effectiveMidPairStatistics(snapshot);
+    assert.equal(stats.byStatus.quoted, rows.length);
+    const replay = structuredClone(exportEffectiveMidReplayState(snapshot));
+    const disk = structuredClone(snapshot);
+    restoreEffectiveMidReplayState(disk, replay, ordered.map(([e]) => e), W);
+    assert.deepEqual(effectiveAmountReferences(disk)!.get(U)!.path.map(r => r.edgeId), ["x-direct", "longer"]);
+    assert.equal(effectiveRowAmountReference(row(disk, rows[4]![0]))!.amountIn, big);
+  }
+});
+
+test("multi-hop upgrade spans two-plus hops and preserves disjoint shorter quotes on shared-resource edges", async () => {
+  const sharedRes = "pool:shared";
+  const d1 = edge(W, U, "d1");
+  const h1 = edge(W, "m1", "h1");
+  const h2 = edge("m1", "m2", "h2");
+  const h3 = { ...edge("m2", U, "h3"), stateResourceKey: sharedRes };
+  const outFree = edge(U, "out-a", "out-free");
+  const outShared = { ...edge(U, "out-b", "out-shared"), stateResourceKey: sharedRes };
+  const rows: PriceRow[] = [[d1, 1], [h1, 1], [h2, 1], [h3, 1], [outFree, 1], [outShared, 1]];
+  const calls: { target: string; amountIn: bigint }[] = [];
+  const snapshot = await build(pricing(rows), {
+    quote: async ({ edge: e, amountIn }) => {
+      calls.push({ target: e.target, amountIn });
+      const amountOut = e.target === "d1" ? 10n : e.target === "h3" ? 5000n : amountIn * 2n;
+      return { source: SOURCE, amountIn, amountOut };
+    },
+  });
+  const references = effectiveAmountReferences(snapshot)!;
+  assert.equal(references.get(U)!.amountIn, 5000n);
+  assert.deepEqual(references.get(U)!.path.map(r => r.edgeId), ["h1", "h2", "h3"]);
+  assert.equal(row(snapshot, outFree).amountIn, 5000n);
+  assert.equal(row(snapshot, outShared).status, "quoted");
+  assert.equal(row(snapshot, outShared).amountIn, 10n, "shared-resource edge retains its valid disjoint shorter quote");
+  assert.deepEqual(calls.filter(c => c.target === "out-shared").map(c => c.amountIn), [10n]);
+  assert.deepEqual(calls.filter(c => c.target === "out-free").map(c => c.amountIn), [10n, 5000n]);
 });
 
 test("unresolved, invalid, absent and standing-position marks cannot manufacture valuations", async () => {

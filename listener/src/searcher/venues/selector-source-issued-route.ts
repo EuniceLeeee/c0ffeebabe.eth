@@ -12,6 +12,7 @@ import {
 import { selectExecutionPrograms, findExecutionProgram } from './selector-program-role.js';
 import { hashCanonical } from './canonical-value.js';
 import { buildFamilyRouteGraphView } from '../adapter-family-graph-runtime.js';
+import { prepareCreditFamilyRoutes, projectCreditRouteGraph } from '../adapter-credit-runtime.js';
 import { selectorSourceGraphNomination, assertSelectorSourceGraphMatches } from './selector-source-graph.js';
 import type { LiveCandidateExecutionOptimization } from './declarative-immutable-topology.js';
 
@@ -121,7 +122,7 @@ export async function issueSelectorCurrentSourceRoutes(input: Parameters<typeof 
   } else if (!hasIdentity) {
     result = await issueSqlFamilyAlternatives({
       ...input,
-      directSourceEdge: true,
+      ...(input.definition.directState ? { directSourceEdge: true } : {}),
       sourceIdentity: undefined,
       sourceWitness: undefined,
       matchPriceTrial: false,
@@ -169,12 +170,25 @@ export async function issueSelectorCurrentSourceRoutes(input: Parameters<typeof 
       throw Error('source issuer returned non-requested execution template');
     }
     seenKeys.add(route.programKey);
-    const family = input.catalog.forFamily(route.instance.familyId);
-    const graph = buildFamilyRouteGraphView({
-      routes: route.instance.routes.map((r, i) => ({
-        family, descriptor: route.instance.descriptor, route: r, handle: route.instance.routeHandles[i]!,
-      })),
-    }).edges;
+    const strictFamily = input.catalog.forStrictFamily(route.instance.familyId);
+    const graph = strictFamily.plugin.manifest.domain === 'credit'
+      ? buildFamilyRouteGraphView({
+          routes: [],
+          creditRoutes: prepareCreditFamilyRoutes({
+            family: strictFamily,
+            instance: route.instance,
+            source: input.source,
+            generation: input.source.generation,
+          }).routes.map(r => projectCreditRouteGraph({ family: strictFamily, route: r })),
+        }).edges
+      : (() => {
+          const family = input.catalog.forFamily(route.instance.familyId);
+          return buildFamilyRouteGraphView({
+            routes: route.instance.routes.map((r, i) => ({
+              family, descriptor: route.instance.descriptor, route: r, handle: route.instance.routeHandles[i]!,
+            })),
+          }).edges;
+        })();
     if (graph.length !== 1) throw new SelectorSourceRouteUnavailable('source execution did not produce one direction');
     if (input.definition.directState) {
       try { assertSelectorSourceGraphMatches(selectorSourceGraphNomination(input.definition, input.edge), graph[0]!); }

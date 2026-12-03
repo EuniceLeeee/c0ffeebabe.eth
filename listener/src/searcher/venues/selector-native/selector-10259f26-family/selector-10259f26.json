@@ -1,0 +1,2361 @@
+{
+  "format": "selector-family/v2",
+  "selector": "0x10259f26",
+  "signature": "function operate(uint256,int256,int256,int256,int256,address) payable returns(uint256,int256,int256)",
+  "domain": "credit",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_FLUID_T2_CREDIT_ENABLED"
+  },
+  "meta": {
+    "label": "Fluid Smart Vault T2 collateral/debt position"
+  },
+  "values": {
+    "abi": {
+      "vault": [
+        "function operate(uint256,int256,int256,int256,int256,address) payable returns(uint256,int256,int256)"
+      ],
+      "resolver": [
+        "function getVaultEntireData(address) view returns(bytes)"
+      ],
+      "erc20": [
+        "function approve(address,uint256) returns(bool)",
+        "function decimals() view returns(uint8)",
+        "function balanceOf(address) view returns(uint256)"
+      ]
+    },
+    "constants": {
+      "zero": "0x0000000000000000000000000000000000000000",
+      "nativeSentinel": "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "smartResolver": "0xA5C3E16523eeeDDcC34706b0E6bE88b4c6EA95cC",
+      "ten": "10",
+      "minDebt": "10000",
+      "bps": "10000",
+      "priceDenom": "10000000000000000000000000000000"
+    },
+    "inputs": [
+      "transactionOrigin",
+      "prefix"
+    ]
+  },
+  "math": {
+    "version": 1,
+    "entries": {
+      "t2MaxBorrow": {
+        "model": "fluid-t2:max-borrow",
+        "version": 1
+      }
+    },
+    "models": [
+      {
+        "id": "fluid-t2:max-borrow",
+        "version": 1,
+        "program": [
+          {
+            "assert": {
+              "op": "eq",
+              "args": [
+                {
+                  "op": "length",
+                  "args": [
+                    "$input"
+                  ]
+                },
+                7
+              ]
+            },
+            "error": "t2 maxBorrow arity"
+          },
+          {
+            "let": "colShares",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                0
+              ]
+            }
+          },
+          {
+            "let": "oracleRate",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                1
+              ]
+            }
+          },
+          {
+            "let": "cfBps",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                2
+              ]
+            }
+          },
+          {
+            "let": "feeBps",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                3
+              ]
+            }
+          },
+          {
+            "let": "availCash",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                4
+              ]
+            }
+          },
+          {
+            "let": "debtBps",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                5
+              ]
+            }
+          },
+          {
+            "let": "minDebt",
+            "value": {
+              "op": "at",
+              "args": [
+                "$input",
+                6
+              ]
+            }
+          },
+          {
+            "assert": {
+              "op": "and",
+              "args": [
+                {
+                  "op": "gt",
+                  "args": [
+                    "$colShares",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "0"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "gt",
+                  "args": [
+                    "$oracleRate",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "0"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "gt",
+                  "args": [
+                    "$cfBps",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "0"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "lte",
+                  "args": [
+                    "$cfBps",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "10000"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "lte",
+                  "args": [
+                    "$feeBps",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "2000"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "gt",
+                  "args": [
+                    "$debtBps",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "0"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "lte",
+                  "args": [
+                    "$debtBps",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "10000"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            "error": "t2 maxBorrow params"
+          },
+          {
+            "let": "rawMax",
+            "value": {
+              "op": "div",
+              "args": [
+                {
+                  "op": "mul",
+                  "args": [
+                    {
+                      "op": "mul",
+                      "args": [
+                        {
+                          "op": "div",
+                          "args": [
+                            {
+                              "op": "mul",
+                              "args": [
+                                "$colShares",
+                                "$oracleRate"
+                              ]
+                            },
+                            {
+                              "op": "pow",
+                              "args": [
+                                {
+                                  "op": "uint",
+                                  "args": [
+                                    "10"
+                                  ]
+                                },
+                                27
+                              ]
+                            }
+                          ]
+                        },
+                        "$cfBps"
+                      ]
+                    },
+                    {
+                      "op": "mul",
+                      "args": [
+                        {
+                          "op": "sub",
+                          "args": [
+                            {
+                              "op": "uint",
+                              "args": [
+                                "10000"
+                              ]
+                            },
+                            "$feeBps"
+                          ]
+                        },
+                        "$debtBps"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "uint",
+                  "args": [
+                    "1000000000000"
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "let": "buffered",
+            "value": {
+              "op": "if",
+              "args": [
+                {
+                  "op": "gt",
+                  "args": [
+                    "$rawMax",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "2"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "sub",
+                  "args": [
+                    "$rawMax",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "2"
+                      ]
+                    }
+                  ]
+                },
+                "$rawMax"
+              ]
+            }
+          },
+          {
+            "let": "out",
+            "value": {
+              "op": "min",
+              "args": [
+                "$buffered",
+                "$availCash"
+              ]
+            }
+          },
+          {
+            "assert": {
+              "op": "gte",
+              "args": [
+                "$out",
+                "$minDebt"
+              ]
+            },
+            "error": "t2 below minDebt"
+          },
+          {
+            "return": "$out"
+          }
+        ]
+      }
+    ]
+  },
+  "binding": {
+    "stateBinding": {},
+    "flow": {
+      "version": 1,
+      "steps": [
+        {
+          "id": "meta",
+          "requirements": {
+            "transports": [
+              "eth-call"
+            ]
+          },
+          "requests": [
+            {
+              "id": "smart-data",
+              "kind": "eth-call",
+              "to": "$constants.smartResolver",
+              "data": {
+                "op": "encode",
+                "args": [
+                  "resolver",
+                  "getVaultEntireData",
+                  [
+                    "$target"
+                  ]
+                ]
+              },
+              "completion": "return-data"
+            }
+          ],
+          "decode": [
+            {
+              "assert": {
+                "op": "eq",
+                "args": [
+                  {
+                    "op": "length",
+                    "args": [
+                      "$results"
+                    ]
+                  },
+                  {
+                    "op": "length",
+                    "args": [
+                      "$requests"
+                    ]
+                  }
+                ]
+              },
+              "error": "t2 resolver count"
+            },
+            {
+              "let": "source",
+              "value": {
+                "op": "source",
+                "args": [
+                  "$results"
+                ]
+              }
+            },
+            {
+              "let": "raw",
+              "value": {
+                "op": "get",
+                "args": [
+                  {
+                    "op": "returned",
+                    "args": [
+                      "smart-data"
+                    ]
+                  },
+                  "data"
+                ]
+              }
+            },
+            {
+              "assert": {
+                "op": "gte",
+                "args": [
+                  {
+                    "op": "length",
+                    "args": [
+                      "$raw"
+                    ]
+                  },
+                  2562
+                ]
+              },
+              "error": "t2 resolver short payload"
+            },
+            {
+              "let": "liquidity",
+              "value": {
+                "op": "address",
+                "args": [
+                  {
+                    "op": "bytes",
+                    "args": [
+                      "$raw",
+                      332,
+                      20
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "let": "s0",
+              "value": {
+                "op": "address",
+                "args": [
+                  {
+                    "op": "bytes",
+                    "args": [
+                      "$raw",
+                      364,
+                      20
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "let": "s1",
+              "value": {
+                "op": "address",
+                "args": [
+                  {
+                    "op": "bytes",
+                    "args": [
+                      "$raw",
+                      396,
+                      20
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "let": "b0",
+              "value": {
+                "op": "address",
+                "args": [
+                  {
+                    "op": "bytes",
+                    "args": [
+                      "$raw",
+                      428,
+                      20
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "let": "vaultType",
+              "value": {
+                "op": "word",
+                "args": [
+                  {
+                    "op": "bytes",
+                    "args": [
+                      "$raw",
+                      512,
+                      32
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "let": "cfBps",
+              "value": {
+                "op": "word",
+                "args": [
+                  {
+                    "op": "bytes",
+                    "args": [
+                      "$raw",
+                      736,
+                      32
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "let": "feeBps",
+              "value": {
+                "op": "word",
+                "args": [
+                  {
+                    "op": "bytes",
+                    "args": [
+                      "$raw",
+                      896,
+                      32
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "let": "oracle",
+              "value": {
+                "op": "address",
+                "args": [
+                  {
+                    "op": "bytes",
+                    "args": [
+                      "$raw",
+                      940,
+                      20
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "let": "oracleRate",
+              "value": {
+                "op": "word",
+                "args": [
+                  {
+                    "op": "bytes",
+                    "args": [
+                      "$raw",
+                      960,
+                      32
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "let": "tokenIn",
+              "value": {
+                "op": "address",
+                "args": [
+                  {
+                    "op": "coalesce",
+                    "args": [
+                      {
+                        "op": "get",
+                        "args": [
+                          "$candidate.requestedDirection",
+                          "tokenIn"
+                        ]
+                      },
+                      "$scope.tokenIn"
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "let": "tokenOut",
+              "value": {
+                "op": "address",
+                "args": [
+                  {
+                    "op": "coalesce",
+                    "args": [
+                      {
+                        "op": "get",
+                        "args": [
+                          "$candidate.requestedDirection",
+                          "tokenOut"
+                        ]
+                      },
+                      "$scope.tokenOut"
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "let": "isToken0",
+              "value": {
+                "op": "sameAddress",
+                "args": [
+                  "$tokenIn",
+                  "$s0"
+                ]
+              }
+            },
+            {
+              "let": "isToken1",
+              "value": {
+                "op": "sameAddress",
+                "args": [
+                  "$tokenIn",
+                  "$s1"
+                ]
+              }
+            },
+            {
+              "assert": {
+                "op": "and",
+                "args": [
+                  {
+                    "op": "eq",
+                    "args": [
+                      "$vaultType",
+                      {
+                        "op": "uint",
+                        "args": [
+                          "20000"
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "op": "gt",
+                    "args": [
+                      "$cfBps",
+                      {
+                        "op": "uint",
+                        "args": [
+                          "0"
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "op": "gt",
+                    "args": [
+                      "$oracleRate",
+                      {
+                        "op": "uint",
+                        "args": [
+                          "0"
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "op": "not",
+                    "args": [
+                      {
+                        "op": "sameAddress",
+                        "args": [
+                          "$tokenIn",
+                          "$constants.zero"
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "op": "not",
+                    "args": [
+                      {
+                        "op": "sameAddress",
+                        "args": [
+                          "$tokenIn",
+                          "$constants.nativeSentinel"
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "op": "not",
+                    "args": [
+                      {
+                        "op": "sameAddress",
+                        "args": [
+                          "$tokenOut",
+                          "$constants.zero"
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "op": "not",
+                    "args": [
+                      {
+                        "op": "sameAddress",
+                        "args": [
+                          "$tokenOut",
+                          "$constants.nativeSentinel"
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "op": "not",
+                    "args": [
+                      {
+                        "op": "sameAddress",
+                        "args": [
+                          "$tokenIn",
+                          "$tokenOut"
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "op": "or",
+                    "args": [
+                      "$isToken0",
+                      "$isToken1"
+                    ]
+                  },
+                  {
+                    "op": "sameAddress",
+                    "args": [
+                      "$tokenOut",
+                      "$b0"
+                    ]
+                  }
+                ]
+              },
+              "error": "t2 invalid vault type or assets"
+            },
+            {
+              "return": {
+                "source": "$source",
+                "vault": "$target",
+                "liquidity": "$liquidity",
+                "oracle": "$oracle",
+                "tokenIn": "$tokenIn",
+                "tokenOut": "$tokenOut",
+                "isToken0": "$isToken0"
+              }
+            }
+          ]
+        },
+        {
+          "id": "decimals",
+          "requirements": {
+            "transports": [
+              "eth-call"
+            ]
+          },
+          "requests": [
+            {
+              "id": "col-dec",
+              "kind": "eth-call",
+              "to": "$steps.meta.tokenIn",
+              "data": {
+                "op": "encode",
+                "args": [
+                  "erc20",
+                  "decimals",
+                  []
+                ]
+              },
+              "completion": "return-data"
+            },
+            {
+              "id": "debt-dec",
+              "kind": "eth-call",
+              "to": "$steps.meta.tokenOut",
+              "data": {
+                "op": "encode",
+                "args": [
+                  "erc20",
+                  "decimals",
+                  []
+                ]
+              },
+              "completion": "return-data"
+            }
+          ],
+          "decode": [
+            {
+              "assert": {
+                "op": "eq",
+                "args": [
+                  {
+                    "op": "length",
+                    "args": [
+                      "$results"
+                    ]
+                  },
+                  {
+                    "op": "length",
+                    "args": [
+                      "$requests"
+                    ]
+                  }
+                ]
+              },
+              "error": "t2 decimals count"
+            },
+            {
+              "evaluate": {
+                "op": "assertSource",
+                "args": [
+                  {
+                    "op": "source",
+                    "args": [
+                      "$results"
+                    ]
+                  },
+                  "$steps.meta.source"
+                ]
+              }
+            },
+            {
+              "let": "colDec",
+              "value": {
+                "op": "number",
+                "args": [
+                  {
+                    "op": "decodeCanonical",
+                    "args": [
+                      "erc20",
+                      "decimals",
+                      {
+                        "op": "get",
+                        "args": [
+                          {
+                            "op": "returned",
+                            "args": [
+                              "col-dec"
+                            ]
+                          },
+                          "data"
+                        ]
+                      },
+                      0
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "let": "debtDec",
+              "value": {
+                "op": "number",
+                "args": [
+                  {
+                    "op": "decodeCanonical",
+                    "args": [
+                      "erc20",
+                      "decimals",
+                      {
+                        "op": "get",
+                        "args": [
+                          {
+                            "op": "returned",
+                            "args": [
+                              "debt-dec"
+                            ]
+                          },
+                          "data"
+                        ]
+                      },
+                      0
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "assert": {
+                "op": "and",
+                "args": [
+                  {
+                    "op": "lte",
+                    "args": [
+                      "$colDec",
+                      36
+                    ]
+                  },
+                  {
+                    "op": "lte",
+                    "args": [
+                      "$debtDec",
+                      36
+                    ]
+                  }
+                ]
+              },
+              "error": "t2 decimals"
+            },
+            {
+              "let": "colTest",
+              "value": {
+                "op": "mul",
+                "args": [
+                  {
+                    "op": "uint",
+                    "args": [
+                      "100"
+                    ]
+                  },
+                  {
+                    "op": "pow",
+                    "args": [
+                      {
+                        "op": "uint",
+                        "args": [
+                          "10"
+                        ]
+                      },
+                      "$colDec"
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "return": {
+                "source": "$steps.meta.source",
+                "vault": "$steps.meta.vault",
+                "liquidity": "$steps.meta.liquidity",
+                "oracle": "$steps.meta.oracle",
+                "tokenIn": "$steps.meta.tokenIn",
+                "tokenOut": "$steps.meta.tokenOut",
+                "isToken0": "$steps.meta.isToken0",
+                "colTest": "$colTest",
+                "debtTest": {
+                  "op": "uint",
+                  "args": [
+                    "10000"
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        {
+          "id": "active",
+          "requirements": {
+            "transports": [
+              "effect-delta-simulation"
+            ],
+            "caller": "executor",
+            "effects": [
+              "return-data",
+              "token-delta"
+            ]
+          },
+          "requests": [
+            {
+              "id": "active-t2-operate",
+              "kind": "effect-delta-simulation",
+              "preCalls": [
+                {
+                  "caller": {
+                    "kind": "executor"
+                  },
+                  "to": "$steps.decimals.tokenIn",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "erc20",
+                      "approve",
+                      [
+                        "$steps.decimals.vault",
+                        "$steps.decimals.colTest"
+                      ]
+                    ]
+                  }
+                }
+              ],
+              "call": {
+                "caller": {
+                  "kind": "executor"
+                },
+                "executionMode": {
+                  "op": "if",
+                  "args": [
+                    {
+                      "op": "defined",
+                      "args": [
+                        "$transactionOrigin"
+                      ]
+                    },
+                    "impersonated-call-frame",
+                    "top-level"
+                  ]
+                },
+                "to": "$steps.decimals.vault",
+                "data": {
+                  "op": "encode",
+                  "args": [
+                    "vault",
+                    "operate",
+                    [
+                      {
+                        "op": "uint",
+                        "args": [
+                          "0"
+                        ]
+                      },
+                      {
+                        "op": "if",
+                        "args": [
+                          "$steps.decimals.isToken0",
+                          "$steps.decimals.colTest",
+                          {
+                            "op": "uint",
+                            "args": [
+                              "0"
+                            ]
+                          }
+                        ]
+                      },
+                      {
+                        "op": "if",
+                        "args": [
+                          "$steps.decimals.isToken0",
+                          {
+                            "op": "uint",
+                            "args": [
+                              "0"
+                            ]
+                          },
+                          "$steps.decimals.colTest"
+                        ]
+                      },
+                      {
+                        "op": "uint",
+                        "args": [
+                          "1"
+                        ]
+                      },
+                      "$steps.decimals.debtTest",
+                      "$executor"
+                    ]
+                  ]
+                }
+              },
+              "overrideIntent": {
+                "caller": {
+                  "kind": "executor"
+                },
+                "tokenBalances": [
+                  {
+                    "token": "$steps.decimals.tokenIn",
+                    "amount": "$steps.decimals.colTest"
+                  }
+                ]
+              },
+              "observe": [
+                "return-data",
+                "token-delta"
+              ],
+              "observeTokenBalances": [
+                {
+                  "token": "$steps.decimals.tokenIn",
+                  "account": {
+                    "kind": "executor"
+                  }
+                },
+                {
+                  "token": "$steps.decimals.tokenOut",
+                  "account": {
+                    "kind": "executor"
+                  }
+                }
+              ]
+            }
+          ],
+          "decode": [
+            {
+              "assert": {
+                "op": "eq",
+                "args": [
+                  {
+                    "op": "length",
+                    "args": [
+                      "$results"
+                    ]
+                  },
+                  {
+                    "op": "length",
+                    "args": [
+                      "$requests"
+                    ]
+                  }
+                ]
+              },
+              "error": "t2 active sim count"
+            },
+            {
+              "evaluate": {
+                "op": "assertSource",
+                "args": [
+                  {
+                    "op": "source",
+                    "args": [
+                      "$results"
+                    ]
+                  },
+                  "$steps.decimals.source"
+                ]
+              }
+            },
+            {
+              "let": "ret",
+              "value": {
+                "op": "decodeCanonical",
+                "args": [
+                  "vault",
+                  "operate",
+                  {
+                    "op": "get",
+                    "args": [
+                      {
+                        "op": "returned",
+                        "args": [
+                          "active-t2-operate"
+                        ]
+                      },
+                      "data"
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "assert": {
+                "op": "and",
+                "args": [
+                  {
+                    "op": "gt",
+                    "args": [
+                      {
+                        "op": "at",
+                        "args": [
+                          "$ret",
+                          0
+                        ]
+                      },
+                      {
+                        "op": "uint",
+                        "args": [
+                          "0"
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "op": "gt",
+                    "args": [
+                      {
+                        "op": "at",
+                        "args": [
+                          "$ret",
+                          1
+                        ]
+                      },
+                      {
+                        "op": "uint",
+                        "args": [
+                          "0"
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "op": "eq",
+                    "args": [
+                      {
+                        "op": "at",
+                        "args": [
+                          "$ret",
+                          2
+                        ]
+                      },
+                      "$steps.decimals.debtTest"
+                    ]
+                  }
+                ]
+              },
+              "error": "t2 active operate return mismatch"
+            },
+            {
+              "let": "collateralDelta",
+              "value": {
+                "op": "tokenDelta",
+                "args": [
+                  {
+                    "result": {
+                      "op": "result",
+                      "args": [
+                        "active-t2-operate"
+                      ]
+                    },
+                    "token": "$steps.decimals.tokenIn",
+                    "account": "$executor",
+                    "direction": "decrease",
+                    "amount": "$steps.decimals.colTest"
+                  }
+                ]
+              }
+            },
+            {
+              "let": "debtDelta",
+              "value": {
+                "op": "tokenDelta",
+                "args": [
+                  {
+                    "result": {
+                      "op": "result",
+                      "args": [
+                        "active-t2-operate"
+                      ]
+                    },
+                    "token": "$steps.decimals.tokenOut",
+                    "account": "$executor",
+                    "direction": "increase",
+                    "amount": "$steps.decimals.debtTest"
+                  }
+                ]
+              }
+            },
+            {
+              "assert": {
+                "op": "and",
+                "args": [
+                  "$collateralDelta",
+                  "$debtDelta"
+                ]
+              },
+              "error": "t2-active collateral debit or debt receipt mismatch"
+            },
+            {
+              "return": "$steps.decimals"
+            }
+          ]
+        }
+      ],
+      "result": "$steps.active"
+    },
+    "facts": {},
+    "descriptor": {
+      "vault": "$binding.vault",
+      "liquidity": "$binding.liquidity",
+      "oracle": "$binding.oracle",
+      "tokenIn": "$binding.tokenIn",
+      "tokenOut": "$binding.tokenOut",
+      "isToken0": "$binding.isToken0"
+    }
+  },
+  "routes": {
+    "checks": [
+      {
+        "assert": {
+          "op": "not",
+          "args": [
+            {
+              "op": "sameAddress",
+              "args": [
+                "$descriptor.tokenIn",
+                "$descriptor.tokenOut"
+              ]
+            }
+          ]
+        },
+        "error": "t2 identical tokens"
+      }
+    ],
+    "directions": [
+      {
+        "id": "collateral-debt",
+        "tokenIn": "$descriptor.tokenIn",
+        "tokenOut": "$descriptor.tokenOut",
+        "taxonomy": {
+          "slotKind": "lend"
+        },
+        "fields": {
+          "lifecycle": "standing-position"
+        }
+      }
+    ]
+  },
+  "execution": {
+    "version": 1,
+    "settlement": {
+      "directOutput": false
+    },
+    "protectedAddresses": [
+      "$descriptor.vault",
+      "$descriptor.tokenIn",
+      "$descriptor.tokenOut"
+    ],
+    "requireCanonicalSource": true,
+    "approval": {
+      "token": "$route.tokenIn",
+      "spender": "$descriptor.vault",
+      "mode": "exact-clear",
+      "verifyAllowance": true
+    },
+    "call": {
+      "target": "$descriptor.vault",
+      "signature": "function operate(uint256,int256,int256,int256,int256,address) returns(uint256,int256,int256)",
+      "args": [
+        {
+          "op": "uint",
+          "args": [
+            "0"
+          ]
+        },
+        {
+          "op": "if",
+          "args": [
+            "$descriptor.isToken0",
+            {
+              "runtime": "amountIn"
+            },
+            {
+              "op": "uint",
+              "args": [
+                "0"
+              ]
+            }
+          ]
+        },
+        {
+          "op": "if",
+          "args": [
+            "$descriptor.isToken0",
+            {
+              "op": "uint",
+              "args": [
+                "0"
+              ]
+            },
+            {
+              "runtime": "amountIn"
+            }
+          ]
+        },
+        {
+          "op": "uint",
+          "args": [
+            "1"
+          ]
+        },
+        "$creditQuote.amountOut",
+        "$executor"
+      ]
+    },
+    "effects": [
+      {
+        "kind": "debit",
+        "token": "$route.tokenIn",
+        "account": "$executor",
+        "equals": {
+          "runtime": "amountIn"
+        }
+      },
+      {
+        "kind": "credit",
+        "token": "$route.tokenOut",
+        "account": "$recipient",
+        "equals": "$creditQuote.amountOut",
+        "minimum": "$minAmountOut"
+      },
+      {
+        "kind": "unchanged-native"
+      }
+    ]
+  },
+  "credit": {
+    "version": 1,
+    "activeBehaviorProof": "required",
+    "position": {
+      "lifecycle": "standing-position",
+      "finalSafety": "position-and-repayment-required",
+      "key": {
+        "op": "hash",
+        "args": [
+          {
+            "familyId": "$descriptor.familyId",
+            "instanceKey": "$descriptor.instanceKey",
+            "routeKey": "$route.routeKey",
+            "lifecycle": "standing-position"
+          }
+        ]
+      }
+    },
+    "risk": {
+      "debtBpsCandidates": [
+        "9990"
+      ],
+      "blocksPrefixInversion": true,
+      "inputChecks": [
+        {
+          "assert": {
+            "op": "eq",
+            "args": [
+              {
+                "op": "length",
+                "args": [
+                  {
+                    "op": "coalesce",
+                    "args": [
+                      "$prefix",
+                      []
+                    ]
+                  }
+                ]
+              },
+              0
+            ]
+          },
+          "error": "fluid-t2 sequential prefix requires an unimplemented state transition"
+        }
+      ],
+      "evidence": {
+        "version": 1,
+        "steps": [
+          {
+            "id": "state",
+            "requirements": {
+              "transports": [
+                "eth-call"
+              ]
+            },
+            "requests": [
+              {
+                "id": "smart-data",
+                "kind": "eth-call",
+                "to": "$constants.smartResolver",
+                "data": {
+                  "op": "encode",
+                  "args": [
+                    "resolver",
+                    "getVaultEntireData",
+                    [
+                      "$descriptor.vault"
+                    ]
+                  ]
+                },
+                "completion": "return-data"
+              },
+              {
+                "id": "cash",
+                "kind": "eth-call",
+                "to": "$descriptor.tokenOut",
+                "data": {
+                  "op": "encode",
+                  "args": [
+                    "erc20",
+                    "balanceOf",
+                    [
+                      "$descriptor.liquidity"
+                    ]
+                  ]
+                },
+                "completion": "return-data"
+              }
+            ],
+            "decode": [
+              {
+                "assert": {
+                  "op": "eq",
+                  "args": [
+                    {
+                      "op": "length",
+                      "args": [
+                        "$results"
+                      ]
+                    },
+                    {
+                      "op": "length",
+                      "args": [
+                        "$requests"
+                      ]
+                    }
+                  ]
+                },
+                "error": "t2 risk state count"
+              },
+              {
+                "let": "source",
+                "value": {
+                  "op": "source",
+                  "args": [
+                    "$results"
+                  ]
+                }
+              },
+              {
+                "let": "raw",
+                "value": {
+                  "op": "get",
+                  "args": [
+                    {
+                      "op": "returned",
+                      "args": [
+                        "smart-data"
+                      ]
+                    },
+                    "data"
+                  ]
+                }
+              },
+              {
+                "let": "availCash",
+                "value": {
+                  "op": "decodeCanonical",
+                  "args": [
+                    "erc20",
+                    "balanceOf",
+                    {
+                      "op": "get",
+                      "args": [
+                        {
+                          "op": "returned",
+                          "args": [
+                            "cash"
+                          ]
+                        },
+                        "data"
+                      ]
+                    },
+                    0
+                  ]
+                }
+              },
+              {
+                "return": {
+                  "source": "$source",
+                  "oracleRate": {
+                    "op": "word",
+                    "args": [
+                      {
+                        "op": "bytes",
+                        "args": [
+                          "$raw",
+                          960,
+                          32
+                        ]
+                      }
+                    ]
+                  },
+                  "cfBps": {
+                    "op": "word",
+                    "args": [
+                      {
+                        "op": "bytes",
+                        "args": [
+                          "$raw",
+                          736,
+                          32
+                        ]
+                      }
+                    ]
+                  },
+                  "feeBps": {
+                    "op": "word",
+                    "args": [
+                      {
+                        "op": "bytes",
+                        "args": [
+                          "$raw",
+                          896,
+                          32
+                        ]
+                      }
+                    ]
+                  },
+                  "availCash": "$availCash"
+                }
+              }
+            ]
+          },
+          {
+            "id": "probe",
+            "requirements": {
+              "transports": [
+                "effect-delta-simulation"
+              ],
+              "caller": "executor",
+              "effects": [
+                "return-data",
+                "token-delta"
+              ]
+            },
+            "requests": [
+              {
+                "id": "credit-probe-shares",
+                "kind": "effect-delta-simulation",
+                "preCalls": [
+                  {
+                    "caller": {
+                      "kind": "executor"
+                    },
+                    "to": "$descriptor.tokenIn",
+                    "data": {
+                      "op": "encode",
+                      "args": [
+                        "erc20",
+                        "approve",
+                        [
+                          "$descriptor.vault",
+                          "$collateralAmount"
+                        ]
+                      ]
+                    }
+                  }
+                ],
+                "call": {
+                  "caller": {
+                    "kind": "executor"
+                  },
+                  "executionMode": {
+                    "op": "if",
+                    "args": [
+                      {
+                        "op": "defined",
+                        "args": [
+                          "$transactionOrigin"
+                        ]
+                      },
+                      "impersonated-call-frame",
+                      "top-level"
+                    ]
+                  },
+                  "to": "$descriptor.vault",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "vault",
+                      "operate",
+                      [
+                        {
+                          "op": "uint",
+                          "args": [
+                            "0"
+                          ]
+                        },
+                        {
+                          "op": "if",
+                          "args": [
+                            "$descriptor.isToken0",
+                            "$collateralAmount",
+                            {
+                              "op": "uint",
+                              "args": [
+                                "0"
+                              ]
+                            }
+                          ]
+                        },
+                        {
+                          "op": "if",
+                          "args": [
+                            "$descriptor.isToken0",
+                            {
+                              "op": "uint",
+                              "args": [
+                                "0"
+                              ]
+                            },
+                            "$collateralAmount"
+                          ]
+                        },
+                        {
+                          "op": "uint",
+                          "args": [
+                            "1"
+                          ]
+                        },
+                        {
+                          "op": "uint",
+                          "args": [
+                            "10000"
+                          ]
+                        },
+                        "$executor"
+                      ]
+                    ]
+                  }
+                },
+                "overrideIntent": {
+                  "caller": {
+                    "kind": "executor"
+                  },
+                  "tokenBalances": [
+                    {
+                      "token": "$descriptor.tokenIn",
+                      "amount": "$collateralAmount"
+                    }
+                  ]
+                },
+                "observe": [
+                  "return-data",
+                  "token-delta"
+                ],
+                "observeTokenBalances": [
+                  {
+                    "token": "$descriptor.tokenIn",
+                    "account": {
+                      "kind": "executor"
+                    }
+                  },
+                  {
+                    "token": "$descriptor.tokenOut",
+                    "account": {
+                      "kind": "executor"
+                    }
+                  }
+                ]
+              }
+            ],
+            "decode": [
+              {
+                "assert": {
+                  "op": "eq",
+                  "args": [
+                    {
+                      "op": "length",
+                      "args": [
+                        "$results"
+                      ]
+                    },
+                    {
+                      "op": "length",
+                      "args": [
+                        "$requests"
+                      ]
+                    }
+                  ]
+                },
+                "error": "t2 probe sim count"
+              },
+              {
+                "evaluate": {
+                  "op": "assertSource",
+                  "args": [
+                    {
+                      "op": "source",
+                      "args": [
+                        "$results"
+                      ]
+                    },
+                    "$steps.state.source"
+                  ]
+                }
+              },
+              {
+                "let": "ret",
+                "value": {
+                  "op": "decodeCanonical",
+                  "args": [
+                    "vault",
+                    "operate",
+                    {
+                      "op": "get",
+                      "args": [
+                        {
+                          "op": "returned",
+                          "args": [
+                            "credit-probe-shares"
+                          ]
+                        },
+                        "data"
+                      ]
+                    }
+                  ]
+                }
+              },
+              {
+                "let": "colShares",
+                "value": {
+                  "op": "at",
+                  "args": [
+                    "$ret",
+                    1
+                  ]
+                }
+              },
+              {
+                "assert": {
+                  "op": "gt",
+                  "args": [
+                    "$colShares",
+                    {
+                      "op": "uint",
+                      "args": [
+                        "0"
+                      ]
+                    }
+                  ]
+                },
+                "error": "t2 probe colShares non-positive"
+              },
+              {
+                "return": {
+                  "source": "$steps.state.source",
+                  "colShares": "$colShares"
+                }
+              }
+            ]
+          },
+          {
+            "id": "operate",
+            "requirements": {
+              "transports": [
+                "effect-delta-simulation"
+              ],
+              "caller": "executor",
+              "effects": [
+                "return-data",
+                "token-delta"
+              ]
+            },
+            "requests": [
+              {
+                "id": "credit-exact-operate",
+                "kind": "effect-delta-simulation",
+                "preCalls": [
+                  {
+                    "caller": {
+                      "kind": "executor"
+                    },
+                    "to": "$descriptor.tokenIn",
+                    "data": {
+                      "op": "encode",
+                      "args": [
+                        "erc20",
+                        "approve",
+                        [
+                          "$descriptor.vault",
+                          "$collateralAmount"
+                        ]
+                      ]
+                    }
+                  }
+                ],
+                "call": {
+                  "caller": {
+                    "kind": "executor"
+                  },
+                  "executionMode": {
+                    "op": "if",
+                    "args": [
+                      {
+                        "op": "defined",
+                        "args": [
+                          "$transactionOrigin"
+                        ]
+                      },
+                      "impersonated-call-frame",
+                      "top-level"
+                    ]
+                  },
+                  "to": "$descriptor.vault",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "vault",
+                      "operate",
+                      [
+                        {
+                          "op": "uint",
+                          "args": [
+                            "0"
+                          ]
+                        },
+                        {
+                          "op": "if",
+                          "args": [
+                            "$descriptor.isToken0",
+                            "$collateralAmount",
+                            {
+                              "op": "uint",
+                              "args": [
+                                "0"
+                              ]
+                            }
+                          ]
+                        },
+                        {
+                          "op": "if",
+                          "args": [
+                            "$descriptor.isToken0",
+                            {
+                              "op": "uint",
+                              "args": [
+                                "0"
+                              ]
+                            },
+                            "$collateralAmount"
+                          ]
+                        },
+                        {
+                          "op": "uint",
+                          "args": [
+                            "1"
+                          ]
+                        },
+                        {
+                          "op": "model",
+                          "args": [
+                            "t2MaxBorrow",
+                            [
+                              "$steps.probe.colShares",
+                              "$steps.state.oracleRate",
+                              "$steps.state.cfBps",
+                              "$steps.state.feeBps",
+                              "$steps.state.availCash",
+                              "$debtBps",
+                              "$constants.minDebt"
+                            ]
+                          ]
+                        },
+                        "$executor"
+                      ]
+                    ]
+                  }
+                },
+                "overrideIntent": {
+                  "caller": {
+                    "kind": "executor"
+                  },
+                  "tokenBalances": [
+                    {
+                      "token": "$descriptor.tokenIn",
+                      "amount": "$collateralAmount"
+                    }
+                  ]
+                },
+                "observe": [
+                  "return-data",
+                  "token-delta"
+                ],
+                "observeTokenBalances": [
+                  {
+                    "token": "$descriptor.tokenIn",
+                    "account": {
+                      "kind": "executor"
+                    }
+                  },
+                  {
+                    "token": "$descriptor.tokenOut",
+                    "account": {
+                      "kind": "executor"
+                    }
+                  }
+                ]
+              }
+            ],
+            "decode": [
+              {
+                "assert": {
+                  "op": "eq",
+                  "args": [
+                    {
+                      "op": "length",
+                      "args": [
+                        "$results"
+                      ]
+                    },
+                    {
+                      "op": "length",
+                      "args": [
+                        "$requests"
+                      ]
+                    }
+                  ]
+                },
+                "error": "t2 exact operate count"
+              },
+              {
+                "evaluate": {
+                  "op": "assertSource",
+                  "args": [
+                    {
+                      "op": "source",
+                      "args": [
+                        "$results"
+                      ]
+                    },
+                    "$steps.state.source"
+                  ]
+                }
+              },
+              {
+                "let": "requested",
+                "value": {
+                  "op": "model",
+                  "args": [
+                    "t2MaxBorrow",
+                    [
+                      "$steps.probe.colShares",
+                      "$steps.state.oracleRate",
+                      "$steps.state.cfBps",
+                      "$steps.state.feeBps",
+                      "$steps.state.availCash",
+                      "$debtBps",
+                      "$constants.minDebt"
+                    ]
+                  ]
+                }
+              },
+              {
+                "let": "collateralDelta",
+                "value": {
+                  "op": "tokenDelta",
+                  "args": [
+                    {
+                      "result": {
+                        "op": "result",
+                        "args": [
+                          "credit-exact-operate"
+                        ]
+                      },
+                      "token": "$descriptor.tokenIn",
+                      "account": "$executor",
+                      "direction": "decrease",
+                      "amount": "$collateralAmount"
+                    }
+                  ]
+                }
+              },
+              {
+                "let": "debtDelta",
+                "value": {
+                  "op": "tokenDelta",
+                  "args": [
+                    {
+                      "result": {
+                        "op": "result",
+                        "args": [
+                          "credit-exact-operate"
+                        ]
+                      },
+                      "token": "$descriptor.tokenOut",
+                      "account": "$executor",
+                      "direction": "increase",
+                      "amount": "$requested"
+                    }
+                  ]
+                }
+              },
+              {
+                "assert": {
+                  "op": "and",
+                  "args": [
+                    "$collateralDelta",
+                    "$debtDelta"
+                  ]
+                },
+                "error": "t2-exact collateral debit or debt receipt mismatch"
+              },
+              {
+                "return": "$requested"
+              }
+            ]
+          }
+        ],
+        "result": "$steps.operate"
+      },
+      "proof": {
+        "profile": "standing-borrow-effects-v1",
+        "step": "operate",
+        "requestId": "credit-exact-operate",
+        "signature": "function operate(uint256,int256,int256,int256,int256,address) returns(uint256,int256,int256)",
+        "target": "$descriptor.vault",
+        "call": {
+          "position": [
+            0
+          ],
+          "debt": [
+            4
+          ],
+          "recipient": [
+            5
+          ]
+        },
+        "returns": {
+          "position": [
+            0
+          ],
+          "debt": [
+            2
+          ]
+        }
+      },
+      "quote": {
+        "checks": [
+          {
+            "assert": {
+              "op": "eq",
+              "args": [
+                "$evidence",
+                {
+                  "op": "model",
+                  "args": [
+                    "t2MaxBorrow",
+                    [
+                      "$steps.probe.colShares",
+                      "$steps.state.oracleRate",
+                      "$steps.state.cfBps",
+                      "$steps.state.feeBps",
+                      "$steps.state.availCash",
+                      "$debtBps",
+                      "$constants.minDebt"
+                    ]
+                  ]
+                }
+              ]
+            },
+            "error": "fluid-t2 quote differs from model"
+          },
+          {
+            "assert": {
+              "op": "gt",
+              "args": [
+                "$evidence",
+                {
+                  "op": "uint",
+                  "args": [
+                    "0"
+                  ]
+                }
+              ]
+            },
+            "error": "fluid-t2 quote must be positive"
+          }
+        ],
+        "result": "$evidence"
+      }
+    }
+  },
+  "pricing": {
+    "flow": {
+      "version": 1,
+      "steps": [
+        {
+          "id": "rates",
+          "requirements": {
+            "transports": [
+              "eth-call"
+            ]
+          },
+          "requests": [
+            {
+              "id": "smart-data",
+              "kind": "eth-call",
+              "to": "$constants.smartResolver",
+              "data": {
+                "op": "encode",
+                "args": [
+                  "resolver",
+                  "getVaultEntireData",
+                  [
+                    "$descriptor.vault"
+                  ]
+                ]
+              },
+              "completion": "return-data"
+            }
+          ],
+          "decode": [
+            {
+              "assert": {
+                "op": "eq",
+                "args": [
+                  {
+                    "op": "length",
+                    "args": [
+                      "$results"
+                    ]
+                  },
+                  {
+                    "op": "length",
+                    "args": [
+                      "$requests"
+                    ]
+                  }
+                ]
+              },
+              "error": "t2 pricing count"
+            },
+            {
+              "let": "raw",
+              "value": {
+                "op": "get",
+                "args": [
+                  {
+                    "op": "returned",
+                    "args": [
+                      "smart-data"
+                    ]
+                  },
+                  "data"
+                ]
+              }
+            },
+            {
+              "return": {
+                "source": {
+                  "op": "source",
+                  "args": [
+                    "$results"
+                  ]
+                },
+                "oracleRate": {
+                  "op": "word",
+                  "args": [
+                    {
+                      "op": "bytes",
+                      "args": [
+                        "$raw",
+                        960,
+                        32
+                      ]
+                    }
+                  ]
+                },
+                "cfBps": {
+                  "op": "word",
+                  "args": [
+                    {
+                      "op": "bytes",
+                      "args": [
+                        "$raw",
+                        736,
+                        32
+                      ]
+                    }
+                  ]
+                },
+                "feeBps": {
+                  "op": "word",
+                  "args": [
+                    {
+                      "op": "bytes",
+                      "args": [
+                        "$raw",
+                        896,
+                        32
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "result": "$steps.rates"
+    },
+    "projection": {
+      "checks": [
+        {
+          "assert": {
+            "op": "gt",
+            "args": [
+              "$snapshot.cfBps",
+              {
+                "op": "uint",
+                "args": [
+                  "0"
+                ]
+              }
+            ]
+          },
+          "error": "t2 price requires positive cf"
+        }
+      ],
+      "rows": {
+        "op": "map",
+        "args": [
+          "$routes",
+          "route",
+          {
+            "routeKey": "$route.routeKey",
+            "numerator": {
+              "op": "mul",
+              "args": [
+                "$snapshot.oracleRate",
+                "$snapshot.cfBps"
+              ]
+            },
+            "denominator": {
+              "op": "uint",
+              "args": [
+                "$constants.priceDenom"
+              ]
+            },
+            "depth": {
+              "op": "uint",
+              "args": [
+                "1"
+              ]
+            },
+            "feeBps": "$snapshot.feeBps"
+          }
+        ]
+      }
+    },
+    "liveState": {
+      "oracleRate": "$snapshot.oracleRate",
+      "cfBps": "$snapshot.cfBps",
+      "feeBps": "$snapshot.feeBps",
+      "source": {
+        "number": "$snapshot.source.number",
+        "hash": "$snapshot.source.hash",
+        "generation": "$snapshot.source.generation"
+      }
+    }
+  }
+}

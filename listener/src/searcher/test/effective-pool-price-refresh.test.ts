@@ -9,8 +9,8 @@ const w=ADDR.WETH.toLowerCase(),edge=(id:string,tokenIn:string,tokenOut:string):
   tokenIn,tokenOut,target:id,adapterId:'fixture',slotKind:'swap',edgeKind:'swap',leavesStandingPosition:false,executionVerification:'startup-simulation'});
 const h1=edge('fund-A',w,'x'),h2=edge('fund-B',w,'x'),t=edge('market','x','y'),remote=edge('orphan','no-source','suffix');
 const graph=Object.freeze([h1,h2,t,remote]),ids=(e:TokenEdge)=>String(e.canonicalEdgeId);
-function harness(fault?:(programs:string[],number:number)=>number|undefined,codes?:ReadonlyMap<string,string>){const calls:string[]=[],ss:string[][]=[];let omit=false;
- const sim=Object.assign(async(q:StartupNodeInvocation)=>{const programs=q.legs.map(z=>z.program);ss.push(programs);let amt=q.amount;
+function harness(fault?:(programs:string[],number:number)=>number|undefined,codes?:ReadonlyMap<string,string>){const calls:string[]=[],ss:string[][]=[],lanes:string[]=[];let omit=false;
+ const sim=Object.assign(async(q:StartupNodeInvocation)=>{const programs=q.legs.map(z=>z.program);ss.push(programs);lanes.push(q.lane??'default');let amt=q.amount;
    const hop=q.source.number>100?fault?.(programs,q.source.number):undefined;
    if(hop!==undefined)return {kind:'revert' as const,failure:{hop,reason:'0x'},receipts:[],returnData:'0x',gasUsed:1n,targetBlock:q.source.number+1,
      scriptHash:`0x${'4'.repeat(64)}`,inputFundingMode:'native-prefix' as const,simulationMs:1,nodeQueueMs:0};
@@ -21,14 +21,14 @@ function harness(fault?:(programs:string[],number:number)=>number|undefined,code
  const pre=createBlockScanStartupExecutionPreflight({executor:`0x${'1'.repeat(40)}`,transactionOrigin:`0x${'2'.repeat(40)}`,simRejects:new BlockScanSimRejectCache(),concurrency:1,simulateStandalone:sim});
  const sessionFor=()=>({executionVariantIds:(e:TokenEdge)=>['v'+ids(e)],confirmExecutionVariant(){},buildRuntimeAmountLeg:({edge:e}:{edge:TokenEdge})=>({program:codes?.get(ids(e))??(e===h1?'0x01':e===h2?'0x02':'0x03')})}) as unknown as StrictProductionRuntimeSession;
  const opt=(n:number,prev?:EffectiveMidSnapshot,choose?:string[],disabled:string[]=[],cascade=false,edges:readonly TokenEdge[]=graph,
-   requireFreshEdgeIds?:ReadonlySet<string>,touchedStateKeys:ReadonlySet<string>=new Set(edges.map(ids)))=>{
+   requireFreshEdgeIds?:ReadonlySet<string>,touchedStateKeys:ReadonlySet<string>=new Set(edges.map(ids)),perBlock?:ReadonlySet<string>)=>{
  const at={number:n,hash:`0x${n.toString(16).padStart(64,'0')}`,generation:n-99},pricing:EffectivePricingInput={sourceBlock:n,sourceBlockHash:at.hash,generation:at.generation,
   graph:{edges},mids:new Map(),coverage:{resolvedEdgeKeys:[]},pricingStateKeyByEdgeKey:new Map(edges.map(e=>[ids(e),ids(e)]))};
- return buildEffectiveMids({pricing,previous:prev,touchedStateKeys:prev?touchedStateKeys:undefined,cascadeAmountChanges:cascade,requireFreshEdgeIds,
+ return buildEffectiveMids({pricing,previous:prev,touchedStateKeys:prev?touchedStateKeys:undefined,cascadeAmountChanges:cascade,requireFreshEdgeIds,...(perBlock?{perBlockRefreshStateKeys:perBlock}:{}),
  ...(choose?{poolPriceRefreshPlan:{shouldRefresh:(e,variant)=>{if(n===101&&e!==remote)assert.equal(variant,'v'+ids(e));return choose.includes(ids(e));}}}:{}),
  weth:w,fixedWethInput:100n,maxInputPathHops:4,gasCostWei:null,enumerationSpreadBps:0,concurrency:1,control:{},disabledEdgeIds:new Set(disabled),
  quote:async q=>{calls.push(ids(q.edge));const r=await pre.quoteEffective({...q,edges,prepareQuote:async()=>{},sessionFor});assert(r);return omit?{...r,inputReference:undefined}:r;}});};
- return {calls,ss,build:opt,omit:()=>{omit=true;}};}
+ return {calls,ss,lanes,build:opt,omit:()=>{omit=true;}};}
 test('one pool decision: broad touched keys cannot dispatch clean legs, paid hints retain their original identity over multiple blocks',async()=>{
  const h=harness(),a=await h.build(100);h.calls.length=0;const b=await h.build(101,a,[]),c=await h.build(102,b,[]);
  assert.deepEqual(h.calls,[]);for(const e of [h1,h2,t]){const hint=effectiveHistoricalRankingHint(c,e)!;assert.equal(hint,effectiveHistoricalRankingHint(b,e));assert.equal(hint.quotedAt.number,100);
@@ -139,4 +139,38 @@ test('multi-block pool-plan demotions retain verified poolOrigins across export/
  assert.equal(effectiveHistoricalRankingHint(b103,t)?.quotedAt.number,102);
  h.calls.length=0;const b104=await h.build(104,b103,['market']);assert.deepEqual(h.calls,['market']);
  assert.equal(b104.rows.get('market')!.amountIn,500n);
+});
+test('startup takes a larger multi-hop input and live refresh keeps that fixed route across quiet blocks, restore, and fallback',async()=>{
+ const d1=edge('D1',w,'x'),p1=edge('P1',w,'m1'),p2=edge('P2','m1','m2'),p3=edge('P3','m2','x'),target=edge('T','x','y');
+ const es=Object.freeze([d1,p1,p2,p3,target]),codes=new Map([['D1','0x13'],['P1','0x11'],['P2','0x12'],['P3','0x15'],['T','0x14']]);
+ const ownsEs=(e:TokenEdge,v:string)=>es.includes(e)&&v==='v'+ids(e);
+ const h=harness((progs,num)=>num===105&&progs[0]==='0x11'?0:undefined,codes),a=await h.build(100,undefined,undefined,[],false,es);
+ const cold=a.rows.get('T')!;assert.equal(cold.amountIn,800n,'w->m1->m2->x delivers 800 x versus 200 via shortest D1');
+ assert.deepEqual(effectiveRowAmountReference(cold)?.path.map(s=>s.edgeId),['P1','P2','P3']);
+ assert.deepEqual(effectiveAmountReferences(a)!.get('x')!.path.map(s=>s.edgeId),['P1','P2','P3']);
+ assert.deepEqual(h.ss.filter(p=>p.at(-1)==='0x14'),[['0x13','0x14'],['0x11','0x12','0x15','0x14']],'shortest first, then one 3-hop re-quote');
+ // Block 101: quiet block where T is clean (rows.get('T') demotes to missing-valuation).
+ h.ss.length=0;const b101=await h.build(101,a,[],[],false,es);
+ assert.deepEqual(h.ss,[]);assert.equal(b101.rows.get('T')!.status,'missing-valuation');
+ // Block 102: T is touched after a quiet block — must still keep fixed 3-hop route P1->P2->P3!
+ const b102=await h.build(102,b101,['T'],[],false,es);
+ assert.deepEqual(h.ss,[['0x11','0x12','0x15','0x14']],'live refresh after quiet block keeps fixed 3-hop route');
+ assert.deepEqual(effectiveRowAmountReference(b102.rows.get('T')!)?.path.map(s=>s.edgeId),['P1','P2','P3']);
+ // Block 103 -> restore -> Block 104: continuation restore also preserves fixed 3-hop route.
+ const b103=await h.build(103,b102,[],[],false,es);
+ const state=structuredClone(exportEffectiveMidReplayState(b103)),disk=structuredClone(b103);
+ restoreEffectiveMidReplayState(disk,state,es,w);
+ assert.equal(bindVerifiedSqlNativePoolRestore(disk,es,disk.source,ownsEs),5);
+ h.ss.length=0;const b104=await h.build(104,disk,['T'],[],false,es);
+ assert.deepEqual(h.ss,[['0x11','0x12','0x15','0x14']]);
+ // Block 105: P1 reverts on-chain -> falls back to the recorded D1 option cleanly.
+ h.ss.length=0;const b105=await h.build(105,b104,['T'],[],false,es);
+ assert.deepEqual(h.ss,[['0x11','0x12','0x15','0x14'],['0x13','0x14']]);
+ assert.equal(b105.rows.get('T')!.amountIn,200n);
+});
+test('each-block state keys tag only their own quote requests for separate transport batching',async()=>{
+ const h=harness(),a=await h.build(100);h.lanes.length=0;h.calls.length=0;
+ await h.build(101,a,['market','fund-A'],[],false,graph,undefined,new Set(graph.map(ids)),new Set(['market']));
+ assert.deepEqual(h.calls.length,h.lanes.length);
+ assert.deepEqual(h.calls.map((c,i)=>[c,h.lanes[i]]).sort(),[['fund-A','default'],['market','each-block']]);
 });

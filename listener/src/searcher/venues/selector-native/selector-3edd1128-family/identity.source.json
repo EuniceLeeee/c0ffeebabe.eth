@@ -1,0 +1,33 @@
+{
+  "format": "identity-options/v1",
+  "selector": "0x3edd1128",
+  "signature": "function deposit(address, uint256, bool) returns (uint256, uint256)",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_3EDD1128_ENABLED"
+  },
+  "options": [
+    {
+      "id": "silo-v1-deposit-collateral",
+      "tokenIn": "$scope.tokenIn",
+      "tokenOut": {
+        "call": "function assetStorage(address) view returns (address,address,address,uint256,uint256,uint256)",
+        "args": [
+          "$scope.tokenIn"
+        ],
+        "output": 0
+      }
+    },
+    {
+      "id": "silo-v1-deposit-collateral-only",
+      "tokenIn": "$scope.tokenIn",
+      "tokenOut": {
+        "call": "function assetStorage(address) view returns (address,address,address,uint256,uint256,uint256)",
+        "args": [
+          "$scope.tokenIn"
+        ],
+        "output": 1
+      }
+    }
+  ]
+}

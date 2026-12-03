@@ -223,6 +223,32 @@ export function prepaidExchange(n,c,ctx){
     amountPoolOutRaw:String(uint(dy)),amountReceivedOutRaw:String(uint(dy))};
 }
 
+function subtreeLogs(ctx,n,topic,pred){
+  const out=[];
+  for(const l of ctx.byTopic.get(topic)??[]){
+    const os=ctx.owners.get(l);
+    if(!os)continue;
+    let inSub=false;
+    for(const o of os){if(o===n||sub(o,n)){inSub=true;break;}}
+    if(inSub&&(!pred||pred(l)===true))out.push(l);
+  }
+  return out;
+}
+function isInnermostSameCall(ctx,n){
+  return !ctx.nodes.some(c=>c.valid&&c.kind==='call'&&c.target===n.target&&c.selector===n.selector&&sub(c,n));
+}
+function uniqueInnermostLog(ctx,n,topic,allowedSelectors,ignoredSelectors,checkCallAndLog){
+  if(!isInnermostSameCall(ctx,n))return undefined;
+  return uniqueLog(ctx,n,topic,(f,l)=>{
+    if(f===n)return checkCallAndLog(f,l)===true;
+    if(f.kind!=='call')return undefined;
+    if(ignoredSelectors?.has(f.selector))return false;
+    if(f.target===n.target&&f.selector===n.selector&&sub(n,f))return false;
+    if(allowedSelectors?.has(f.selector))return checkCallAndLog(f,l)===true;
+    return undefined;
+  });
+}
+
 export function discoverFamilyEventEdges(frames,logs,rules,modules={}) {
   if(!frames.some(f=>f.kind==='call'&&f.ok===true&&entry(rules,f.input?.slice(0,10))))return [];
   const nodes=tree(frames);if(!nodes)return [];
@@ -239,6 +265,9 @@ export function discoverFamilyEventEdges(frames,logs,rules,modules={}) {
   const owners=new Map();for(const [l,range] of model.placements)owners.set(l,possibleReceiptOwners(range));
   const ctx={byTopic,owners,nodes,model},rows=[],seen=new Map();
   ctx.uniqueLog=(n,t,match)=>uniqueLog(ctx,n,t,match);
+  ctx.subtreeLogs=(n,t,pred)=>subtreeLogs(ctx,n,t,pred);
+  ctx.isInnermostSameCall=n=>isInnermostSameCall(ctx,n);
+  ctx.uniqueInnermostLog=(n,t,allowed,ignored,check)=>uniqueInnermostLog(ctx,n,t,allowed,ignored,check);
   ctx.transfers=(n,c)=>transfers(n,c,ctx);
   ctx.prepaidExchange=(n,c)=>prepaidExchange(n,c,ctx);
   ctx.indexed=(n,c)=>indexed(n,c,ctx);

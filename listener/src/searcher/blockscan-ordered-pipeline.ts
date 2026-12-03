@@ -13,6 +13,8 @@ export async function runOrderedBlockScanPipeline<Worker, Result>(input: {
   /** Higher absolute values first among completed plans. Null stays eligible,
    * after priced results. Ties use original plan order; no admission change. */
   readonly priority?: (result: Result, index: number) => bigint | null;
+  /** Optional bounded concurrency for priority-mode consumers (defaults to 1). */
+  readonly consumerConcurrency?: number;
   /** false ends the pass after an admitted submission; outstanding producers are drained. */
   readonly consume: (index: number, result: Result, signal: AbortSignal) => Promise<void | boolean>;
   readonly onProducersSettled?: (completed: boolean) => void;
@@ -59,11 +61,11 @@ export async function runOrderedBlockScanPipeline<Worker, Result>(input: {
   let cursor = 0;
   let produced = 0;
   let producersDone = false;
-  let wake: (() => void) | undefined;
+  const waiters: Array<() => void> = [];
   const notify = () => {
-    const pending = wake;
-    wake = undefined;
-    pending?.();
+    while (waiters.length > 0) {
+      waiters.shift()!();
+    }
   };
   const assertActive = () => {
     if (signal.aborted) throw signal.reason;
@@ -108,22 +110,66 @@ export async function runOrderedBlockScanPipeline<Worker, Result>(input: {
   // Observe callback failures immediately even if the consumer is still busy.
   void producers.catch(stop);
   try {
-    for (let consumed = 0; consumed < input.count; consumed++) {
-      while (input.priority ? ready.length === 0 : !slots.has(consumed)) {
+    const cConcurrency = input.priority && input.consumerConcurrency !== undefined && input.consumerConcurrency > 1
+      ? Math.min(16, Math.floor(input.consumerConcurrency))
+      : 1;
+    if (cConcurrency === 1) {
+      for (let consumed = 0; consumed < input.count; consumed++) {
+        while (input.priority ? ready.length === 0 : !slots.has(consumed)) {
+          assertActive();
+          if (producersDone) throw new Error("ordered block-scan pipeline missing result");
+          await new Promise<void>((resolve) => { waiters.push(resolve); });
+        }
         assertActive();
-        if (producersDone) throw new Error("ordered block-scan pipeline missing result");
-        await new Promise<void>((resolve) => { wake = resolve; });
+        const index = input.priority ? popReady() : consumed;
+        const result = slots.get(index)!;
+        slots.delete(index);
+        const keepGoing = await input.consume(index, result, signal);
+        if (keepGoing === false) {
+          stop(new Error("ordered candidate pipeline completed early"));
+          await producers;
+          return false;
+        }
       }
+      await producers;
       assertActive();
-      const index = input.priority ? popReady() : consumed;
-      const result = slots.get(index)!;
-      slots.delete(index);
-      const keepGoing = await input.consume(index, result, signal);
-      if (keepGoing === false) {
-        stop(new Error("ordered candidate pipeline completed early"));
-        await producers;
-        return false;
+      return true;
+    }
+
+    let claimed = 0;
+    let earlyStopped = false;
+    const consumers = Array.from({ length: Math.min(cConcurrency, Math.max(1, input.count)) }, async () => {
+      for (;;) {
+        while (ready.length === 0) {
+          if (earlyStopped) return;
+          assertActive();
+          if (claimed >= input.count) return;
+          if (producersDone) throw new Error("ordered block-scan pipeline missing result");
+          await new Promise<void>((resolve) => { waiters.push(resolve); });
+        }
+        if (earlyStopped) return;
+        assertActive();
+        if (claimed >= input.count) return;
+        const index = popReady();
+        claimed++;
+        const result = slots.get(index)!;
+        slots.delete(index);
+        const keepGoing = await input.consume(index, result, signal);
+        if (keepGoing === false) {
+          earlyStopped = true;
+          stop(new Error("ordered candidate pipeline completed early"));
+          return;
+        }
+        if (claimed >= input.count) {
+          notify();
+          return;
+        }
       }
+    });
+    await Promise.all(consumers);
+    if (earlyStopped) {
+      await producers;
+      return false;
     }
     await producers;
     assertActive();

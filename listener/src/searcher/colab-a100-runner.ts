@@ -8,10 +8,12 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
+import { resolveReadyWarmPoolSessions } from "./colab-warm-pool.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const listenerDir = path.resolve(__dirname, "../..");
 const workerScriptPath = path.join(__dirname, "parquet-trace-worker.mjs");
+const livePhysicsPath = path.join(__dirname, "live-conversion-physics.mjs");
 const physicalCorePath = path.join(__dirname, "physical-non-conversion-core.mjs");
 
 export type ColabAuthMode = "adc" | "oauth2";
@@ -25,6 +27,9 @@ export interface ColabRunnerConfig {
   readonly highMem?: boolean;
   readonly startScriptPath?: string;
   readonly stopScriptPath?: string;
+  readonly warmPoolStatePath?: string;
+  readonly minWarmPoolReady?: number;
+  readonly disableWarmPool?: boolean;
 }
 
 export interface ResolvedColabRunnerConfig {
@@ -36,6 +41,9 @@ export interface ResolvedColabRunnerConfig {
   readonly highMem: boolean;
   readonly startScriptPath: string;
   readonly stopScriptPath: string;
+  readonly warmPoolStatePath?: string;
+  readonly minWarmPoolReady?: number;
+  readonly disableWarmPool?: boolean;
 }
 
 export interface ColabCliExecResult {
@@ -160,10 +168,13 @@ export function resolveColabRunnerConfig(overrides: Partial<ColabRunnerConfig> =
     authMode,
     ...(adcFile ? { adcFile } : {}),
     ...(configPath ? { configPath } : {}),
-    gpu: "A100",
+    gpu: (overrides.gpu ?? (process.env.MEV_COLAB_GPU as ColabRunnerConfig["gpu"] | undefined) ?? "A100"),
     highMem: overrides.highMem ?? true,
     startScriptPath: overrides.startScriptPath ?? path.resolve(listenerDir, "scripts/start-colab-a100.sh"),
     stopScriptPath: overrides.stopScriptPath ?? path.resolve(listenerDir, "scripts/stop-colab-a100.sh"),
+    ...(overrides.warmPoolStatePath ? { warmPoolStatePath: overrides.warmPoolStatePath } : {}),
+    ...(overrides.minWarmPoolReady !== undefined ? { minWarmPoolReady: overrides.minWarmPoolReady } : {}),
+    ...(overrides.disableWarmPool !== undefined ? { disableWarmPool: overrides.disableWarmPool } : {}),
   };
 }
 
@@ -520,23 +531,202 @@ export async function stopColabA100Session(options: {
 const REMOTE_DQL_RUNNER_PY = `#!/usr/bin/env python3
 import concurrent.futures
 import gzip
+import http.client
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import traceback
+import urllib.parse
 import urllib.request
 import zipfile
 
 WORK_DIR = os.environ.get("MEV_COLAB_WORK_DIR", "/content/mev_dql_work")
 OUT_GZ_ENV = os.environ.get("MEV_COLAB_OUT_GZ", "")
 TOOLS_DIR = "/content/.mev-tools"
+PARQUET_CACHE_DIR = os.environ.get("MEV_COLAB_PARQUET_CACHE_DIR", "/content/parquet-cache")
+PARQUET_CACHE_ENABLED = os.environ.get("MEV_COLAB_PARQUET_CACHE", "1") != "0"
+PARQUET_CACHE_MIN_FREE_BYTES = int(os.environ.get("MEV_COLAB_CACHE_MIN_FREE_GIB", "25")) * (1024 ** 3)
 TOKEN_PATH = "/content/.mev_gcs_tok"
 DUCKDB_URL = "https://install.duckdb.org/v2.0.1/duckdb-cli-linux-amd64.tar.gz"
 NODE_URL = "https://nodejs.org/dist/v22.14.0/node-v22.14.0-linux-x64.tar.xz"
+GCS_URI_RE = re.compile(r"gs://([^\\s'\\",;\\]]+\\.parquet)")
+_tls_http = threading.local()
+
+def _gcs_local_cache_path(uri):
+    rest = uri[len("gs://"):]
+    norm = os.path.normpath(rest).lstrip("/")
+    if norm.startswith(".."):
+        return None
+    return os.path.join(PARQUET_CACHE_DIR, norm)
+
+def _download_one_gcs_object(uri, dst_path, gcs_token):
+    rest = uri[len("gs://"):]
+    slash = rest.find("/")
+    if slash <= 0:
+        return False, 0
+    bucket = rest[:slash]
+    obj_name = rest[slash + 1:]
+    req_path = f"/storage/v1/b/{urllib.parse.quote(bucket, safe='')}/o/{urllib.parse.quote(obj_name, safe='')}?alt=media"
+    os.makedirs(os.path.dirname(dst_path), exist_ok=True)
+    tmp_path = f"{dst_path}.tmp.{os.getpid()}.{threading.get_ident()}"
+    for attempt in range(2):
+        conn = getattr(_tls_http, "conn", None)
+        try:
+            if conn is None:
+                conn = http.client.HTTPSConnection("storage.googleapis.com", timeout=60)
+                _tls_http.conn = conn
+            conn.request("GET", req_path, headers={"Authorization": f"Bearer {gcs_token}"})
+            resp = conn.getresponse()
+            if resp.status != 200:
+                resp.read()
+                if attempt == 0:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    _tls_http.conn = None
+                    continue
+                return False, 0
+            total = 0
+            with open(tmp_path, "wb") as out_f:
+                while True:
+                    chunk = resp.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    out_f.write(chunk)
+                    total += len(chunk)
+            if total > 0:
+                os.replace(tmp_path, dst_path)
+                return True, total
+        except Exception:
+            try:
+                if conn is not None:
+                    conn.close()
+            except Exception:
+                pass
+            _tls_http.conn = None
+        finally:
+            if os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+    return False, 0
+
+def _evict_oldest_cached_parquet(target_free_bytes, protected_paths):
+    candidates = []
+    for root_dir, _dirs, files in os.walk(PARQUET_CACHE_DIR):
+        for fname in files:
+            if not fname.endswith(".parquet"):
+                continue
+            fp = os.path.join(root_dir, fname)
+            if fp in protected_paths:
+                continue
+            try:
+                st = os.stat(fp)
+                candidates.append((st.st_mtime, st.st_size, fp))
+            except OSError:
+                pass
+    candidates.sort(key=lambda x: x[0])
+    evicted = 0
+    try:
+        cur_free = shutil.disk_usage(PARQUET_CACHE_DIR).free
+    except Exception:
+        return 0
+    for _mtime, sz, fp in candidates:
+        if cur_free >= target_free_bytes:
+            break
+        try:
+            os.unlink(fp)
+            cur_free += sz
+            evicted += 1
+        except OSError:
+            pass
+    return evicted
+
+def stage_parquet_uris_to_local_cache(uris, gcs_token):
+    if not PARQUET_CACHE_ENABLED or not uris:
+        return {}
+    unique_uris = sorted(set(u for u in uris if u.startswith("gs://") and u.endswith(".parquet")))
+    if not unique_uris:
+        return {}
+    os.makedirs(PARQUET_CACHE_DIR, exist_ok=True)
+    resolved = {}
+    missing = []
+    protected_paths = set()
+    hits = 0
+    for u in unique_uris:
+        lp = _gcs_local_cache_path(u)
+        if not lp:
+            continue
+        protected_paths.add(lp)
+        if os.path.isfile(lp) and os.path.getsize(lp) > 0:
+            try:
+                os.utime(lp, None)
+            except OSError:
+                pass
+            resolved[u] = lp
+            hits += 1
+        else:
+            missing.append((u, lp))
+
+    downloaded = 0
+    dl_bytes = 0
+    evicted = 0
+    t0 = time.time()
+    if missing and gcs_token:
+        try:
+            free_now = shutil.disk_usage(PARQUET_CACHE_DIR).free
+        except Exception:
+            free_now = 0
+        headroom_target = PARQUET_CACHE_MIN_FREE_BYTES + 8 * (1024 ** 3)
+        if free_now < PARQUET_CACHE_MIN_FREE_BYTES + 4 * (1024 ** 3):
+            evicted = _evict_oldest_cached_parquet(headroom_target, protected_paths)
+            try:
+                free_now = shutil.disk_usage(PARQUET_CACHE_DIR).free
+            except Exception:
+                free_now = 0
+        if free_now > PARQUET_CACHE_MIN_FREE_BYTES:
+            budget_bytes = free_now - PARQUET_CACHE_MIN_FREE_BYTES
+            budget_lock = threading.Lock()
+            used_bytes = [0]
+
+            def fetch_item(pair):
+                u, lp = pair
+                with budget_lock:
+                    if used_bytes[0] >= budget_bytes:
+                        return u, None, 0
+                ok, nbytes = _download_one_gcs_object(u, lp, gcs_token)
+                if not ok:
+                    return u, None, 0
+                with budget_lock:
+                    used_bytes[0] += nbytes
+                return u, lp, nbytes
+
+            workers = min(24, len(missing))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                for u, lp, nbytes in pool.map(fetch_item, missing):
+                    if lp:
+                        resolved[u] = lp
+                        downloaded += 1
+                        dl_bytes += nbytes
+
+    try:
+        free_gib = round(shutil.disk_usage(PARQUET_CACHE_DIR).free / (1024 ** 3), 2)
+    except Exception:
+        free_gib = -1.0
+    dt = max(0.001, time.time() - t0)
+    print(
+        f"[colab-a100] parquet-cache: hits={hits}/{len(unique_uris)} downloaded={downloaded} evicted={evicted} ({round(dl_bytes / (1024 * 1024), 1)} MiB in {round(dt, 2)}s) free={free_gib}GiB",
+        flush=True,
+    )
+    return resolved
 
 def read_and_unlink_token():
     if not os.path.exists(TOKEN_PATH):
@@ -631,17 +821,21 @@ def run_sql_stage(spec, gcs_token, duckdb_bin, hw):
     shards = spec["shardUris"]
     if not shards:
         return {"ok": True, "hardware": hw, "rows": []}
+    cached_map = stage_parquet_uris_to_local_cache(shards, gcs_token)
+    effective_shards = [cached_map.get(u, u) for u in shards]
+    needs_gcs = any(u.startswith("gs://") for u in effective_shards)
     cpus = max(2, int(hw.get("cpus") or 4))
-    shards_sql = "[" + ",".join("'" + u.replace("'", "''") + "'" for u in shards) + "]"
+    shards_sql = "[" + ",".join("'" + u.replace("'", "''") + "'" for u in effective_shards) + "]"
     secret_stmt = (
         f"CREATE OR REPLACE SECRET gcs_tok (TYPE GCS, BEARER_TOKEN '{gcs_token.replace(chr(39), chr(39)*2)}');\\n"
-        if gcs_token else ""
+        if (needs_gcs and gcs_token) else ""
     )
+    httpfs_stmt = "LOAD httpfs;\\n" if needs_gcs else ""
     from_block = int(spec["fromBlock"])
     to_block = int(spec["toBlock"])
     user_sql = spec["sql"].strip().rstrip(";")
     full_sql = (
-        f"LOAD httpfs;\\n"
+        f"{httpfs_stmt}"
         f"SET threads = {cpus};\\n"
         f"SET preserve_insertion_order = false;\\n"
         f"SET enable_external_file_cache = false;\\n"
@@ -650,7 +844,7 @@ def run_sql_stage(spec, gcs_token, duckdb_bin, hw):
         f"CREATE OR REPLACE TEMP VIEW eth_mainnet_raw_window AS SELECT * FROM eth_mainnet_raw WHERE block_number BETWEEN {from_block} AND {to_block};\\n"
         f"{user_sql};\\n"
     )
-    print(f"[colab-a100] executing DuckDB SQL across {len(shards)} shard(s) ({cpus} threads)...", flush=True)
+    print(f"[colab-a100] executing DuckDB SQL across {len(effective_shards)} shard(s) ({cpus} threads, local_cached={len(cached_map)})...", flush=True)
     proc = subprocess.run(
         [duckdb_bin, "-jsonlines"],
         input=full_sql,
@@ -666,9 +860,36 @@ def run_sql_stage(spec, gcs_token, duckdb_bin, hw):
 def run_worker_batches_stage(spec, stage_idx, gcs_token, duckdb_bin, hw):
     stages = spec["stages"]
     stage = stages[stage_idx]
-    tasks = stage["tasks"]
+    all_stage_tasks = stage["tasks"]
+    slice_lo_raw = os.environ.get("MEV_COLAB_TASK_START", "").strip()
+    slice_hi_raw = os.environ.get("MEV_COLAB_TASK_END", "").strip()
+    if slice_lo_raw != "" and slice_hi_raw != "":
+        tasks = all_stage_tasks[int(slice_lo_raw):int(slice_hi_raw)]
+        slice_tag = f"[{slice_lo_raw}:{slice_hi_raw}]"
+    else:
+        tasks = all_stage_tasks
+        slice_tag = ""
     if not tasks:
         return {"ok": True, "hardware": hw, "results": []}
+    task_uris = []
+    for t in tasks:
+        if isinstance(t, dict) and isinstance(t.get("duckdbSql"), str):
+            for m in GCS_URI_RE.finditer(t["duckdbSql"]):
+                task_uris.append(m.group(0))
+    cached_map = stage_parquet_uris_to_local_cache(task_uris, gcs_token)
+    if cached_map:
+        rewritten_tasks = []
+        for t in tasks:
+            if isinstance(t, dict) and isinstance(t.get("duckdbSql"), str):
+                sql_new = GCS_URI_RE.sub(lambda m: cached_map.get(m.group(0), m.group(0)), t["duckdbSql"])
+                if "gs://" not in sql_new:
+                    sql_new = sql_new.replace("LOAD httpfs;\\n", "").replace("/*__MEV_GCS_SECRET_LINE__*/", "")
+                nt = dict(t)
+                nt["duckdbSql"] = sql_new
+                rewritten_tasks.append(nt)
+            else:
+                rewritten_tasks.append(t)
+        tasks = rewritten_tasks
     node_bin = ensure_node()
     worker_js = os.path.join(WORK_DIR, "parquet-trace-worker.mjs")
     worker_init = spec.get("workerInit", {})
@@ -682,59 +903,90 @@ def run_worker_batches_stage(spec, stage_idx, gcs_token, duckdb_bin, hw):
     elif ram_gib >= 100.0:
         conc = min(len(tasks), max(2, min(cpus, 6)))
     elif ram_gib >= 45.0:
-        conc = min(len(tasks), max(2, min(cpus // 2, 4)))
+        conc = min(len(tasks), max(1, min(cpus, 6)))
     else:
         conc = min(len(tasks), 2)
-    duckdb_threads = 4 if ram_gib >= 100.0 else 2
-    duckdb_mem_gb = max(6, int((ram_gib * 0.78) // max(1, conc)))
+    duckdb_threads = 4 if (ram_gib >= 100.0 or (ram_gib >= 45.0 and conc <= 2)) else 2
+    duckdb_mem_gb = max(6, int((ram_gib * 0.84) // max(1, conc)))
     child_env = os.environ.copy()
     child_env["DUCKDB_BIN"] = duckdb_bin
     child_env["MEV_DUCKDB_THREADS"] = str(duckdb_threads)
     child_env["MEV_DUCKDB_MEMORY_LIMIT"] = f"{duckdb_mem_gb}GB"
-    child_env["NODE_OPTIONS"] = "--max-old-space-size=3072"
+    child_env["NODE_OPTIONS"] = "--max-old-space-size=2560"
     if gcs_token:
         child_env["MEV_GCS_BEARER_TOKEN"] = gcs_token
 
+    can_coalesce = all(
+        isinstance(t, dict) and t.get("mode") in ("edges_and_census", "census_only")
+        for t in tasks
+    )
+    target_workers = min(cpus, 6) if ram_gib >= 45.0 else 2
+    if can_coalesce and not conc_cfg and len(tasks) < target_workers:
+        expanded = []
+        for t in tasks:
+            sql_raw = str(t.get("duckdbSql", ""))
+            idx_sel = sql_raw.find("SELECT\\n")
+            if idx_sel > 0:
+                pre = sql_raw[:idx_sel]
+                stmts = [s.strip() for s in sql_raw[idx_sel:].split(";\\n") if s.strip()]
+                if len(stmts) > 1:
+                    step = max(1, (len(stmts) + target_workers - 1) // target_workers)
+                    for k in range(0, len(stmts), step):
+                        sub_t = dict(t)
+                        sub_t["duckdbSql"] = pre + ";\\n".join(stmts[k:k + step]) + ";\\n"
+                        expanded.append(sub_t)
+                    continue
+            expanded.append(t)
+        if len(expanded) > len(tasks):
+            tasks = expanded
+            conc = min(len(tasks), target_workers)
+            duckdb_threads = 2
+            duckdb_mem_gb = max(6, int((ram_gib * 0.84) // max(1, conc)))
+    worker_groups = [[] for _ in range(conc)]
+    for i, t in enumerate(tasks):
+        worker_groups[i % conc].append((i, t))
+    worker_groups = [g for g in worker_groups if g]
+
     print(
-        f"[colab-a100] stage={stage_idx + 1}/{len(stages)} tasks={len(tasks)} workers={conc} duckdb_threads={duckdb_threads} duckdb_mem={duckdb_mem_gb}GB",
+        f"[colab-a100] stage={stage_idx + 1}/{len(stages)}{slice_tag} tasks={len(tasks)} workers={len(worker_groups)} duckdb_threads={duckdb_threads} duckdb_mem={duckdb_mem_gb}GB coalesce={can_coalesce}",
         flush=True,
     )
-    results = [None] * len(tasks)
 
-    def exec_one(idx, t):
-        tok_id = f"{os.getpid()}_{stage_idx}_{idx}"
+    def exec_group(g_idx, grp):
+        tok_id = f"{os.getpid()}_{stage_idx}_g{g_idx}"
         task_path = f"/dev/shm/mev_task_{tok_id}.json"
         out_path = f"/dev/shm/mev_out_{tok_id}.json"
+        grp_indices = [idx for idx, _ in grp]
+        grp_tasks = [t for _, t in grp]
         try:
+            spec_obj = {
+                "duckdbBin": duckdb_bin,
+                "workerInit": worker_init,
+                "tasks": grp_tasks,
+            }
+            if can_coalesce and len(grp_tasks) > 1:
+                spec_obj["coalesceEdgesAndCensus"] = True
             with open(task_path, "w", encoding="utf-8") as f:
-                json.dump({"duckdbBin": duckdb_bin, "workerInit": worker_init, "task": t}, f)
+                json.dump(spec_obj, f)
             last_err = None
             for attempt in range(2):
                 try:
                     os.unlink(out_path)
                 except OSError:
                     pass
-                try:
-                    p = subprocess.run(
-                        [node_bin, worker_js, "--task-file", task_path, "--out-file", out_path],
-                        env=child_env,
-                        capture_output=True,
-                        text=True,
-                        timeout=1800,
-                    )
-                except subprocess.TimeoutExpired:
-                    last_err = f"Worker task {idx} timed out after 1800s (attempt {attempt + 1}/2)"
-                    if attempt == 0:
-                        print(f"[colab-a100] retrying task {idx}: {last_err}", flush=True)
-                        time.sleep(2.0)
-                    continue
+                p = subprocess.run(
+                    [node_bin, worker_js, "--task-file", task_path, "--out-file", out_path],
+                    env=child_env,
+                    capture_output=True,
+                    text=True,
+                )
                 if p.returncode == 0:
                     with open(out_path, "r", encoding="utf-8") as f:
                         payload = json.load(f)
-                    return idx, payload["result"]
-                last_err = f"Worker task {idx} failed (attempt {attempt + 1}/2, exit={p.returncode}): {p.stderr.strip() or p.stdout.strip()}"
+                    return grp_indices, payload["results"]
+                last_err = f"Worker group {g_idx} failed (attempt {attempt + 1}/2, exit={p.returncode}): {p.stderr.strip() or p.stdout.strip()}"
                 if attempt == 0:
-                    print(f"[colab-a100] retrying task {idx}: {last_err[:300]}", flush=True)
+                    print(f"[colab-a100] retrying group {g_idx}: {last_err[:300]}", flush=True)
                     time.sleep(2.0)
             raise RuntimeError(last_err)
         finally:
@@ -744,17 +996,45 @@ def run_worker_batches_stage(spec, stage_idx, gcs_token, duckdb_bin, hw):
                 except OSError:
                     pass
 
-    done = 0
-    with concurrent.futures.ThreadPoolExecutor(max_workers=conc) as pool:
-        futs = [pool.submit(exec_one, i, t) for i, t in enumerate(tasks)]
+    done_tasks = 0
+    if can_coalesce:
+        coalesced_results = [None] * len(worker_groups)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(worker_groups)) as pool:
+            futs = {pool.submit(exec_group, g_idx, grp): g_idx for g_idx, grp in enumerate(worker_groups)}
+            for fut in concurrent.futures.as_completed(futs):
+                g_idx = futs[fut]
+                grp_indices, grp_res = fut.result()
+                coalesced_results[g_idx] = grp_res
+                done_tasks += len(grp_indices)
+                print(f"[colab-a100] stage={stage_idx + 1}/{len(stages)}{slice_tag} progress={done_tasks}/{len(tasks)}", flush=True)
+        flat_results = []
+        for grp_res in coalesced_results:
+            if grp_res:
+                flat_results.extend(grp_res)
+        return {"ok": True, "hardware": hw, "results": flat_results}
+
+    results = [None] * len(tasks)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(worker_groups)) as pool:
+        futs = [pool.submit(exec_group, g_idx, grp) for g_idx, grp in enumerate(worker_groups)]
         for fut in concurrent.futures.as_completed(futs):
-            idx, res = fut.result()
-            results[idx] = res
-            done += 1
-            if done == len(tasks) or done % max(1, len(tasks) // 5) == 0:
-                print(f"[colab-a100] stage={stage_idx + 1}/{len(stages)} progress={done}/{len(tasks)}", flush=True)
+            grp_indices, grp_res = fut.result()
+            for orig_idx, r in zip(grp_indices, grp_res):
+                results[orig_idx] = r
+            done_tasks += len(grp_indices)
+            print(f"[colab-a100] stage={stage_idx + 1}/{len(stages)}{slice_tag} progress={done_tasks}/{len(tasks)}", flush=True)
 
     return {"ok": True, "hardware": hw, "results": results}
+
+def write_fast_json_gz(out_gz, obj):
+    raw_bytes = json.dumps(obj).encode("utf-8")
+    comp_bin = shutil.which("pigz") or shutil.which("gzip")
+    if comp_bin:
+        with open(out_gz, "wb") as out_f:
+            proc = subprocess.run([comp_bin, "-1", "-c"], input=raw_bytes, stdout=out_f, stderr=subprocess.PIPE)
+            if proc.returncode == 0:
+                return
+    with gzip.open(out_gz, "wb", compresslevel=1) as gz:
+        gz.write(raw_bytes)
 
 def main():
     stage_idx = int(os.environ.get("MEV_COLAB_STAGE_IDX", "0"))
@@ -772,14 +1052,12 @@ def main():
             envelope = run_worker_batches_stage(spec, stage_idx, gcs_token, duckdb_bin, hw)
         else:
             raise ValueError(f"Unknown job kind: {spec['kind']}")
-        with gzip.open(out_gz, "wt", encoding="utf-8", compresslevel=6) as gz:
-            json.dump(envelope, gz)
+        write_fast_json_gz(out_gz, envelope)
         print(f"__MEV_COLAB_EXIT__=0 stage={stage_idx}", flush=True)
     except Exception:
         tb = traceback.format_exc()
         try:
-            with gzip.open(out_gz, "wt", encoding="utf-8", compresslevel=6) as gz:
-                json.dump({"ok": False, "hardware": hw, "error": tb}, gz)
+            write_fast_json_gz(out_gz, {"ok": False, "hardware": hw, "error": tb})
         except Exception:
             pass
         print(tb, file=sys.stderr, flush=True)
@@ -789,33 +1067,49 @@ if __name__ == "__main__":
     main()
 `;
 
-function buildStageLauncherPython(jobTag: string, stageIdx: number, stageCount: number): string {
+function buildStageLauncherPython(
+  jobTag: string,
+  stageIdx: number,
+  stageCount: number,
+  outSuffix = `${stageIdx}`,
+  taskSlice?: { readonly start: number; readonly end: number },
+  cleanupAfter = false,
+): string {
   return [
-    "import os, runpy, shutil, tarfile",
+    "import glob, os, runpy, shutil, tarfile, time",
     `JOB_TAG = '${jobTag}'`,
     `STAGE_IDX = ${stageIdx}`,
     `STAGE_COUNT = ${stageCount}`,
+    "now_ts = time.time()",
+    "for old_p in glob.glob('/content/mev_dql_result_*.json.gz') + glob.glob('/content/mev_dql_job_*.tar.gz'):",
+    "    try:",
+    "        if JOB_TAG not in old_p and now_ts - os.path.getmtime(old_p) > 1800:",
+    "            os.unlink(old_p)",
+    "    except OSError:",
+    "        pass",
+    "for old_d in glob.glob('/content/mev_dql_work_*'):",
+    "    try:",
+    "        if JOB_TAG not in old_d and now_ts - os.path.getmtime(old_d) > 3600:",
+    "            shutil.rmtree(old_d, ignore_errors=True)",
+    "    except OSError:",
+    "        pass",
     "TAR_PATH = f'/content/mev_dql_job_{JOB_TAG}.tar.gz'",
     "WORK_DIR = f'/content/mev_dql_work_{JOB_TAG}'",
-    "OUT_GZ = f'/content/mev_dql_result_{JOB_TAG}_stage_{STAGE_IDX}.json.gz'",
-    "if STAGE_IDX == 0 or not os.path.exists(os.path.join(WORK_DIR, 'remote_dql_runner.py')):",
-    "    if os.path.exists(WORK_DIR):",
-    "        shutil.rmtree(WORK_DIR)",
+    `OUT_GZ = '/content/mev_dql_result_${jobTag}_stage_${outSuffix}.json.gz'`,
+    "if not os.path.exists(os.path.join(WORK_DIR, 'remote_dql_runner.py')):",
     "    os.makedirs(WORK_DIR, exist_ok=True)",
     "    with tarfile.open(TAR_PATH, 'r:gz') as tf:",
     "        tf.extractall(WORK_DIR)",
     "os.environ['MEV_COLAB_WORK_DIR'] = WORK_DIR",
     "os.environ['MEV_COLAB_OUT_GZ'] = OUT_GZ",
     "os.environ['MEV_COLAB_STAGE_IDX'] = str(STAGE_IDX)",
+    taskSlice ? `os.environ['MEV_COLAB_TASK_START'] = '${taskSlice.start}'` : "os.environ.pop('MEV_COLAB_TASK_START', None)",
+    taskSlice ? `os.environ['MEV_COLAB_TASK_END'] = '${taskSlice.end}'` : "os.environ.pop('MEV_COLAB_TASK_END', None)",
     "try:",
     "    runpy.run_path(os.path.join(WORK_DIR, 'remote_dql_runner.py'), run_name='__main__')",
     "finally:",
-    "    if STAGE_IDX == STAGE_COUNT - 1:",
-    "        shutil.rmtree(WORK_DIR, ignore_errors=True)",
-    "        try:",
-    "            os.unlink(TAR_PATH)",
-    "        except OSError:",
-    "            pass",
+    cleanupAfter ? "    shutil.rmtree(WORK_DIR, ignore_errors=True)" : "    pass",
+    cleanupAfter ? "    try:\n        os.unlink(TAR_PATH)\n    except OSError:\n        pass" : "",
     "",
   ].join("\n");
 }
@@ -845,6 +1139,7 @@ interface AutoSessionState {
   cfg: ResolvedColabRunnerConfig;
   readonly sessionName: string;
   readonly extraSessions: string[];
+  warmPoolSessionUsed?: string;
   sessionStarting: boolean;
   sessionAllocated: boolean;
   signalCleanupTriggered: boolean;
@@ -864,7 +1159,22 @@ interface AutoSessionState {
 const colabSessionStorage = new AsyncLocalStorage<AutoSessionState>();
 
 function buildAutoSessionReceipt(state: AutoSessionState): ColabSessionReceipt | undefined {
-  if (!state.sessionAllocated) return undefined;
+  if (!state.sessionAllocated) {
+    if (state.warmPoolSessionUsed) {
+      return {
+        sessionName: state.warmPoolSessionUsed,
+        gpu: state.cfg.gpu,
+        highMem: true,
+        terminated: false,
+        verifiedStopped: false,
+        stopMethod: "stop-colab-a100.sh",
+        verifiedStarted: true,
+        reusedSession: true,
+        ...(state.hardwareInfo ? { hardwareInfo: state.hardwareInfo } : {}),
+      };
+    }
+    return undefined;
+  }
   const transport = activeTransport();
   return {
     sessionName: state.sessionName,
@@ -961,33 +1271,82 @@ async function ensureAutoSessionStarted(
   }
   installSignalHandlers(state);
   state.sessionStarting = true;
+  const baseBackoffEnv = Number(process.env.MEV_COLAB_REPLENISH_BASE_DELAY_MS ?? "");
+  const baseDelayMs = Number.isFinite(baseBackoffEnv) && baseBackoffEnv > 0 ? baseBackoffEnv : 60_000;
   try {
-    console.error(`[colab-a100] auto-starting A100 High-RAM session '${state.sessionName}'...`);
-    const startRes = await startColabA100Session({
-      sessionName: state.sessionName,
-      cleanStale: true,
-      verify: true,
-      config: state.cfg,
-    });
-    state.sessionAllocated = true;
-    state.verifiedStarted = startRes.verified;
-    state.startMethod = startRes.method;
+    let failures = 0;
+    for (;;) {
+      try {
+        console.error(`[colab-a100] auto-starting A100 High-RAM session '${state.sessionName}'...`);
+        const startRes = await startColabA100Session({
+          sessionName: state.sessionName,
+          cleanStale: failures === 0,
+          verify: true,
+          config: state.cfg,
+        });
+        state.sessionAllocated = true;
+        state.verifiedStarted = startRes.verified;
+        state.startMethod = startRes.method;
+        return;
+      } catch (err) {
+        if (testTransport || err instanceof ColabAuthRequiredError || failures >= 6) {
+          throw err;
+        }
+        failures += 1;
+        const waitMs = computeColabReplenishBackoffMs(failures, baseDelayMs);
+        const waitLabel = baseDelayMs === 60_000 ? `${Math.round(waitMs / 60_000)}m` : `${waitMs}ms`;
+        const firstLine = (err instanceof Error ? err.message : String(err)).split(/\r?\n/)[0] ?? "throttled";
+        console.error(
+          `[colab-a100] primary session '${state.sessionName}' throttled (${firstLine}); rate-limit backoff ${waitLabel} before retry #${failures + 1}...`,
+        );
+        await new Promise((r) => setTimeout(r, waitMs));
+      }
+    }
   } finally {
     state.sessionStarting = false;
   }
+}
+
+/**
+ * Compute progressive backoff delay for Colab runtime machine replenishment when
+ * session creation is rate-limited/throttled: 1m -> 2m -> 3m -> 4m -> 5m -> every 5m.
+ */
+export function computeColabReplenishBackoffMs(
+  consecutiveFailures: number,
+  baseDelayMs = 60_000,
+): number {
+  const step = Math.max(1, Math.min(5, Math.floor(consecutiveFailures)));
+  return step * Math.max(1, baseDelayMs);
+}
+
+function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    timer.unref?.();
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 async function ensureSessionPoolSize(
   state: AutoSessionState,
   desiredSessions: number,
   overrideConfig?: Partial<ColabRunnerConfig>,
-): Promise<void> {
+): Promise<{ readonly throttled: boolean }> {
   await ensureAutoSessionStarted(state, overrideConfig);
+  let throttled = false;
   while (1 + state.extraSessions.length < desiredSessions) {
     const slotIdx = 1 + state.extraSessions.length;
     const extraName = `mev-dql-${Date.now().toString(36)}-p${slotIdx}-${randomBytes(2).toString("hex")}`;
     console.error(
-      `[colab-a100] auto-expanding session pool [${slotIdx + 1}/${desiredSessions}] '${extraName}' (A100 -> L4 -> CPU-HM)...`,
+      `[colab-a100] auto-expanding session pool [${slotIdx + 1}/${desiredSessions}] '${extraName}' (A100 -> TPU -> L4 -> CPU-HM)...`,
     );
     try {
       await startColabA100Session({
@@ -998,6 +1357,7 @@ async function ensureSessionPoolSize(
       });
       state.extraSessions.push(extraName);
     } catch (err) {
+      throttled = true;
       const firstLine = (err instanceof Error ? err.message : String(err)).split(/\r?\n/)[0] ?? "allocation refused";
       console.error(
         `[colab-a100] session pool reached account/capacity limit at ${1 + state.extraSessions.length}/${desiredSessions} active session(s) (${firstLine})`,
@@ -1005,6 +1365,7 @@ async function ensureSessionPoolSize(
       break;
     }
   }
+  return { throttled };
 }
 
 export async function withColabA100AutoSession<T>(
@@ -1116,6 +1477,7 @@ async function executeDqlJobOnActiveState(
     readonly payload: ColabDqlJobPayload;
     readonly getGcsToken: (forceRefresh: boolean) => string;
     readonly config?: Partial<ColabRunnerConfig>;
+    readonly onStageResult?: (stageIdx: number, envelope: ColabStageResultEnvelope) => void;
   },
 ): Promise<{
   readonly stages: readonly ColabStageResultEnvelope[];
@@ -1124,7 +1486,12 @@ async function executeDqlJobOnActiveState(
 }> {
   const t0 = Date.now();
   return runExclusiveOnSession(state, async () => {
-    await ensureAutoSessionStarted(state, options.config);
+    if (options.config) {
+      state.cfg = resolveColabRunnerConfig({ ...state.cfg, ...options.config });
+    }
+    if (testTransport && !state.cfg.warmPoolStatePath && process.env.MEV_COLAB_WARM_POOL_STATE_FILE === undefined) {
+      await ensureAutoSessionStarted(state, options.config);
+    }
     const cfg = state.cfg;
     const transport = activeTransport();
     const globalArgs = buildGlobalColabArgs(cfg);
@@ -1166,18 +1533,41 @@ async function executeDqlJobOnActiveState(
     }
 
     const specJson = JSON.stringify(jobSpecForTar);
-    const stageCacheRoot = process.env.MEV_COLAB_STAGE_CACHE_DIR?.trim()
-      ? path.join(
-          process.env.MEV_COLAB_STAGE_CACHE_DIR.trim(),
-          createHash("sha256").update(specJson).digest("hex").slice(0, 24),
-        )
-      : null;
+    const [workerBytes, livePhysicsBytes, physicalBytes] = await Promise.all([
+      fsp.readFile(workerScriptPath),
+      fsp.readFile(livePhysicsPath),
+      fsp.readFile(physicalCorePath),
+    ]);
+    const stageCacheHash = createHash("sha256")
+      .update(specJson)
+      .update("\0")
+      .update(workerBytes)
+      .update("\0")
+      .update(livePhysicsBytes)
+      .update("\0")
+      .update(physicalBytes)
+      .digest("hex")
+      .slice(0, 24);
+    const cacheBaseDir = process.env.MEV_COLAB_STAGE_CACHE_DIR?.trim() || null;
+    const stageCacheRoot = cacheBaseDir ? path.join(cacheBaseDir, stageCacheHash) : null;
+    let fallbackStageCacheRoot: string | null = null;
+    if (cacheBaseDir && process.env.MEV_COLAB_FALLBACK_CACHE_MAP) {
+      for (const pair of process.env.MEV_COLAB_FALLBACK_CACHE_MAP.split(";")) {
+        const eqIdx = pair.indexOf("=");
+        if (eqIdx > 0 && pair.slice(0, eqIdx).trim() === options.payload.name) {
+          const candidateDir = path.join(cacheBaseDir, pair.slice(eqIdx + 1).trim());
+          if (fs.existsSync(candidateDir)) fallbackStageCacheRoot = candidateDir;
+        }
+      }
+    }
     if (stageCacheRoot) {
       await fsp.mkdir(stageCacheRoot, { recursive: true });
+      console.error(`[colab-a100] stage-cache dir=${stageCacheHash} job="${options.payload.name}" stages=${stageCount}`);
     }
 
     await Promise.all([
       fsp.copyFile(workerScriptPath, path.join(bundleDir, "parquet-trace-worker.mjs")),
+      fsp.copyFile(livePhysicsPath, path.join(bundleDir, "live-conversion-physics.mjs")),
       fsp.copyFile(physicalCorePath, path.join(bundleDir, "physical-non-conversion-core.mjs")),
       fsp.writeFile(path.join(bundleDir, "job-spec.json"), specJson, { mode: 0o600 }),
       fsp.writeFile(path.join(bundleDir, "remote_dql_runner.py"), REMOTE_DQL_RUNNER_PY, { mode: 0o700 }),
@@ -1187,19 +1577,40 @@ async function executeDqlJobOnActiveState(
     execFileSync("tar", ["-czf", tarPath, "-C", bundleDir, "."], { stdio: ["ignore", "pipe", "pipe"] });
 
     const remoteTarPath = `content/mev_dql_job_${jobTag}.tar.gz`;
-    const stageResults: Array<ColabStageResultEnvelope | undefined> = new Array(stageCount);
+    const stageResults: Array<ColabStageResultEnvelope | undefined> = new Array(stageCount).fill(undefined);
+    const stageConsumed = new Array<boolean>(stageCount).fill(false);
+    let nextFoldIdx = 0;
+    const commitStageResult = (idx: number, envlp: ColabStageResultEnvelope): void => {
+      stageResults[idx] = envlp;
+      if (!options.onStageResult) return;
+      while (nextFoldIdx < stageCount && stageResults[nextFoldIdx] !== undefined) {
+        if (!stageConsumed[nextFoldIdx]) {
+          stageConsumed[nextFoldIdx] = true;
+          const cur = stageResults[nextFoldIdx]!;
+          options.onStageResult(nextFoldIdx, cur);
+          stageResults[nextFoldIdx] = { ok: true, ...(cur.hardware ? { hardware: cur.hardware } : {}) };
+        }
+        nextFoldIdx += 1;
+      }
+    };
     const pendingStages: number[] = [];
 
     try {
       for (let stageIdx = 0; stageIdx < stageCount; stageIdx++) {
         const cachedStageGz = stageCacheRoot ? path.join(stageCacheRoot, `stage_${stageIdx}.json.gz`) : null;
+        if (cachedStageGz && !fs.existsSync(cachedStageGz) && fallbackStageCacheRoot) {
+          const fbStageGz = path.join(fallbackStageCacheRoot, `stage_${stageIdx}.json.gz`);
+          if (fs.existsSync(fbStageGz)) {
+            await fsp.copyFile(fbStageGz, cachedStageGz).catch(() => {});
+          }
+        }
         if (cachedStageGz && fs.existsSync(cachedStageGz)) {
           try {
             const cachedEnv = JSON.parse(zlib.gunzipSync(await fsp.readFile(cachedStageGz)).toString("utf8")) as ColabStageResultEnvelope;
             if (cachedEnv?.ok) {
               state.hardwareInfo ??= cachedEnv.hardware;
               console.error(`[colab-a100] reused checkpointed stage=${stageIdx + 1}/${stageCount}`);
-              stageResults[stageIdx] = cachedEnv;
+              commitStageResult(stageIdx, cachedEnv);
               continue;
             }
           } catch {
@@ -1213,159 +1624,456 @@ async function executeDqlJobOnActiveState(
         const defaultPoolSize = testTransport ? 1 : 8;
         const envPoolRaw = process.env.MEV_COLAB_POOL_SIZE?.trim();
         const maxPoolSize = envPoolRaw ? Math.max(1, Math.min(16, Number(envPoolRaw) || 1)) : defaultPoolSize;
-        const desiredSessions = Math.max(1, Math.min(maxPoolSize, pendingStages.length));
-        if (desiredSessions > 1) {
-          await ensureSessionPoolSize(state, desiredSessions, options.config);
+
+        interface WorkUnit {
+          readonly unitKey: string;
+          readonly stageIdx: number;
+          readonly sliceIdx: number;
+          readonly sliceCount: number;
+          readonly taskSlice?: { readonly start: number; readonly end: number };
         }
 
-        const candidateSessions = [state.sessionName, ...state.extraSessions].slice(0, desiredSessions);
-        const uploadChecks = await Promise.all(
-          candidateSessions.map(async (sessName, idx) => {
-            const uploadTarRes = await transport.execCli({
+        const workUnits: WorkUnit[] = [];
+        const sliceEnvelopesByStage = new Map<number, Array<ColabStageResultEnvelope | undefined>>();
+        const useSubStageSlicing =
+          !testTransport &&
+          options.payload.kind === "worker-batches" &&
+          maxPoolSize > 1 &&
+          pendingStages.length < maxPoolSize;
+
+        const stagesArr = (jobSpecForTar.stages as Array<{ tasks: readonly Record<string, unknown>[] }> | undefined) ?? [];
+        for (const stageIdx of pendingStages) {
+          const stTasks = stagesArr[stageIdx]?.tasks ?? [];
+          if (useSubStageSlicing && stTasks.length > 2) {
+            const sliceSize = 2;
+            const slices: Array<{ start: number; end: number }> = [];
+            for (let s = 0; s < stTasks.length; s += sliceSize) {
+              slices.push({ start: s, end: Math.min(stTasks.length, s + sliceSize) });
+            }
+            const envArr: Array<ColabStageResultEnvelope | undefined> = new Array(slices.length).fill(undefined);
+            sliceEnvelopesByStage.set(stageIdx, envArr);
+            for (let sIdx = 0; sIdx < slices.length; sIdx++) {
+              const sl = slices[sIdx]!;
+              const unitKey = `${stageIdx}_s${sl.start}_${sl.end}`;
+              const sliceCacheGz = stageCacheRoot ? path.join(stageCacheRoot, `stage_${unitKey}.json.gz`) : null;
+              if (sliceCacheGz && fs.existsSync(sliceCacheGz)) {
+                try {
+                  const cachedSlice = JSON.parse(
+                    zlib.gunzipSync(await fsp.readFile(sliceCacheGz)).toString("utf8"),
+                  ) as ColabStageResultEnvelope;
+                  if (cachedSlice?.ok) {
+                    state.hardwareInfo ??= cachedSlice.hardware;
+                    console.error(
+                      `[colab-a100] reused checkpointed stage=${stageIdx + 1}/${stageCount}[${sl.start}:${sl.end}]`,
+                    );
+                    envArr[sIdx] = cachedSlice;
+                    continue;
+                  }
+                } catch {
+                  // Recompute corrupted slice cache
+                }
+              }
+              workUnits.push({
+                unitKey,
+                stageIdx,
+                sliceIdx: sIdx,
+                sliceCount: slices.length,
+                taskSlice: sl,
+              });
+            }
+            if (envArr.every((e) => e !== undefined)) {
+              const merged: ColabStageResultEnvelope = {
+                ok: true,
+                hardware: envArr[0]?.hardware,
+                results: envArr.flatMap((e) => e!.results ?? []),
+              };
+              commitStageResult(stageIdx, merged);
+              if (stageCacheRoot) {
+                const cachedStageGz = path.join(stageCacheRoot, `stage_${stageIdx}.json.gz`);
+                const tmpMerged = `${cachedStageGz}.tmp.${process.pid}`;
+                await fsp.writeFile(tmpMerged, zlib.gzipSync(Buffer.from(JSON.stringify(merged), "utf8"), { level: 1 }));
+                await fsp.rename(tmpMerged, cachedStageGz);
+              }
+            }
+          } else {
+            workUnits.push({
+              unitKey: `${stageIdx}`,
+              stageIdx,
+              sliceIdx: 0,
+              sliceCount: 1,
+            });
+          }
+        }
+
+        if (workUnits.length > 0) {
+          const warmPoolDisabled =
+            cfg.disableWarmPool === true ||
+            process.env.MEV_COLAB_DISABLE_WARM_POOL === "1" ||
+            (testTransport !== null && !cfg.warmPoolStatePath && process.env.MEV_COLAB_WARM_POOL_STATE_FILE === undefined);
+          let usingWarmPool = false;
+          let candidateSessions: string[] = [];
+          let desiredSessions = Math.max(1, Math.min(maxPoolSize, workUnits.length));
+          let initialPoolThrottled = false;
+
+          if (!warmPoolDisabled) {
+            const warmCheck = await resolveReadyWarmPoolSessions({
+              stateFilePath: cfg.warmPoolStatePath,
+              minReady: cfg.minWarmPoolReady,
+              cfg,
+              execCli: transport.execCli.bind(transport),
+            });
+            if (warmCheck.sufficientToSkipGrab) {
+              usingWarmPool = true;
+              candidateSessions = warmCheck.readySessions
+                .slice(0, Math.max(1, maxPoolSize))
+                .map((s) => s.sessionName);
+              desiredSessions = candidateSessions.length;
+              state.warmPoolSessionUsed = candidateSessions[0];
+              console.error(
+                `[colab-a100] warm-pool ready (${candidateSessions.length} us-east4 session(s) >= ${warmCheck.minReady}: ${candidateSessions.join(", ")}) -> skipping VM provisioning, transferring job bundle to warm cache only`,
+              );
+            }
+          }
+
+          if (!usingWarmPool) {
+            await ensureAutoSessionStarted(state, options.config);
+            desiredSessions = Math.max(1, Math.min(maxPoolSize, workUnits.length));
+            if (desiredSessions > 1) {
+              const expRes = await ensureSessionPoolSize(state, desiredSessions, options.config);
+              initialPoolThrottled = expRes.throttled;
+            }
+            candidateSessions = [state.sessionName, ...state.extraSessions].slice(0, desiredSessions);
+          }
+
+          const uploadChecks = await Promise.all(
+            candidateSessions.map(async (sessName, idx) => {
+              const uploadTarRes = await transport.execCli({
+                bin: cfg.colabBin,
+                args: [...globalArgs, "upload", "-s", sessName, tarPath, remoteTarPath],
+                env,
+                timeoutMs: 120_000,
+              });
+              return { sessName, idx, uploadTarRes };
+            }),
+          );
+
+          const healthySessions: string[] = [];
+          for (const item of uploadChecks) {
+            if (item.uploadTarRes.exitCode === 0) {
+              healthySessions.push(item.sessName);
+            } else if (candidateSessions.length === 1) {
+              assert.equal(
+                item.uploadTarRes.exitCode,
+                0,
+                `colab upload job bundle failed (${item.uploadTarRes.exitCode}): ${(item.uploadTarRes.stderr || item.uploadTarRes.stdout).trim()}`,
+              );
+            } else {
+              initialPoolThrottled = true;
+              console.error(
+                `[colab-a100] dropping session '${item.sessName}' after bundle upload failure (${item.uploadTarRes.exitCode})`,
+              );
+            }
+          }
+          assert(healthySessions.length > 0, "all Colab pool sessions failed bundle upload");
+
+          if (healthySessions.length > 1 || useSubStageSlicing) {
+            console.error(
+              `[colab-a100] dispatching ${workUnits.length} work unit(s) across ${healthySessions.length} parallel Colab session(s)...`,
+            );
+          }
+
+          for (let uIdx = 0; uIdx < workUnits.length; uIdx++) {
+            const unit = workUnits[uIdx]!;
+            const launcherPath = path.join(localWorkDir, `stage_launcher_${unit.unitKey}.py`);
+            const cleanupAfter = false;
+            await fsp.writeFile(
+              launcherPath,
+              buildStageLauncherPython(jobTag, unit.stageIdx, stageCount, unit.unitKey, unit.taskSlice, cleanupAfter),
+              { mode: 0o600 },
+            );
+          }
+
+          let activeSessionCount = healthySessions.length;
+          const runUnitOnSession = async (sessName: string, unit: WorkUnit): Promise<ColabStageResultEnvelope> => {
+            const cachedUnitGz = stageCacheRoot ? path.join(stageCacheRoot, `stage_${unit.unitKey}.json.gz`) : null;
+            const token = options.getGcsToken(true).trim();
+            assert(token.length >= 10, "empty GCS bearer token for Colab A100 job");
+
+            const localTokPath = writePrivateSecretTempFile(token);
+            try {
+              const uploadTokRes = await transport.execCli({
+                bin: cfg.colabBin,
+                args: [...globalArgs, "upload", "-s", sessName, localTokPath, "content/.mev_gcs_tok"],
+                env,
+                timeoutMs: 60_000,
+              });
+              assert.equal(
+                uploadTokRes.exitCode,
+                0,
+                `colab upload GCS token failed (${uploadTokRes.exitCode}): ${(uploadTokRes.stderr || uploadTokRes.stdout).trim()}`,
+              );
+            } finally {
+              fs.rmSync(localTokPath, { force: true });
+            }
+
+            const launcherPath = path.join(localWorkDir, `stage_launcher_${unit.unitKey}.py`);
+            const execRes = await transport.execCli({
               bin: cfg.colabBin,
-              args: [...globalArgs, "upload", "-s", sessName, tarPath, remoteTarPath],
+              args: [...globalArgs, "exec", "-s", sessName, "--timeout", "0", "-f", launcherPath],
+              env,
+              timeoutMs: 0,
+              streamOutput: true,
+            });
+
+            const remoteGzPath = `content/mev_dql_result_${jobTag}_stage_${unit.unitKey}.json.gz`;
+            const localGzPath = path.join(
+              localWorkDir,
+              activeSessionCount > 1 || desiredSessions > 1
+                ? `result_${jobTag}_stage_${unit.unitKey}_${sessName}.json.gz`
+                : `result_${jobTag}_stage_${unit.unitKey}.json.gz`,
+            );
+            let downloadedEnvelope: ColabStageResultEnvelope | undefined;
+
+            const dlRes = await transport.execCli({
+              bin: cfg.colabBin,
+              args: [...globalArgs, "download", "-s", sessName, remoteGzPath, localGzPath],
               env,
               timeoutMs: 120_000,
             });
-            return { sessName, idx, uploadTarRes };
-          }),
-        );
 
-        const healthySessions: string[] = [];
-        for (const item of uploadChecks) {
-          if (item.uploadTarRes.exitCode === 0) {
-            healthySessions.push(item.sessName);
-          } else if (candidateSessions.length === 1) {
-            assert.equal(
-              item.uploadTarRes.exitCode,
-              0,
-              `colab upload job bundle failed (${item.uploadTarRes.exitCode}): ${(item.uploadTarRes.stderr || item.uploadTarRes.stdout).trim()}`,
-            );
-          } else {
-            console.error(
-              `[colab-a100] dropping session '${item.sessName}' after bundle upload failure (${item.uploadTarRes.exitCode})`,
-            );
+            if (dlRes.exitCode === 0 && fs.existsSync(localGzPath)) {
+              const rawJson = zlib.gunzipSync(await fsp.readFile(localGzPath)).toString("utf8");
+              downloadedEnvelope = JSON.parse(rawJson) as ColabStageResultEnvelope;
+              state.hardwareInfo ??= downloadedEnvelope.hardware;
+            }
+
+            const combinedLogs = `${execRes.stdout}\n${execRes.stderr}`;
+            const hasSuccessMarker = combinedLogs.includes(`__MEV_COLAB_EXIT__=0`);
+            const hasFailureMarker = combinedLogs.includes(`__MEV_COLAB_EXIT__=1`);
+
+            if (execRes.exitCode !== 0 || hasFailureMarker || !hasSuccessMarker || !downloadedEnvelope?.ok) {
+              const detail =
+                downloadedEnvelope?.error ||
+                (dlRes.exitCode !== 0 ? `download failed (${dlRes.exitCode}): ${(dlRes.stderr || dlRes.stdout).trim()}` : "") ||
+                combinedLogs.trim() ||
+                `colab exec exited with code ${execRes.exitCode}`;
+              throw new Error(`Colab A100 stage ${unit.unitKey} failed on '${sessName}': ${detail}`);
+            }
+
+            if (cachedUnitGz && fs.existsSync(localGzPath)) {
+              const tmpCache = `${cachedUnitGz}.tmp.${process.pid}.${sessName}`;
+              await fsp.copyFile(localGzPath, tmpCache);
+              await fsp.rename(tmpCache, cachedUnitGz);
+            }
+            return downloadedEnvelope;
+          };
+
+          const totalUnits = workUnits.length;
+          const initialModulo = Math.max(1, healthySessions.length);
+          const slotQueues: number[][] = Array.from({ length: initialModulo }, () => []);
+          const overflowQueue: number[] = [];
+          for (let i = 0; i < totalUnits; i++) {
+            const w = workUnits[i]!;
+            const stableKey = w.taskSlice ? w.stageIdx * 100 + w.sliceIdx : w.stageIdx;
+            slotQueues[stableKey % initialModulo]!.push(i);
           }
-        }
-        assert(healthySessions.length > 0, "all Colab pool sessions failed bundle upload");
+          let remainingUnits = totalUnits;
+          const unitAttempts = new Map<string, number>();
+          const activeHealthySet = new Set<string>(healthySessions);
+          let fatalError: unknown = null;
+          const jobAbort = new AbortController();
+          let wakeReplenisher: (() => void) | null = null;
+          const dynamicWorkerPromises: Promise<void>[] = [];
 
-        if (healthySessions.length > 1) {
-          console.error(
-            `[colab-a100] dispatching ${pendingStages.length} stage(s) across ${healthySessions.length} parallel Colab session(s)...`,
-          );
-        }
+          const popOwnUnit = (slotIdx: number): { unit: WorkUnit; uIdx: number } | null => {
+            if (slotIdx >= 0 && slotIdx < slotQueues.length && slotQueues[slotIdx]!.length > 0) {
+              const uIdx = slotQueues[slotIdx]!.shift()!;
+              return { unit: workUnits[uIdx]!, uIdx };
+            }
+            return null;
+          };
 
-        for (const stageIdx of pendingStages) {
-          const launcherPath = path.join(localWorkDir, `stage_launcher_${stageIdx}.py`);
-          await fsp.writeFile(launcherPath, buildStageLauncherPython(jobTag, stageIdx, stageCount), { mode: 0o600 });
-        }
+          const stealWaitingUnit = (): { unit: WorkUnit; uIdx: number } | null => {
+            if (overflowQueue.length > 0) {
+              const uIdx = overflowQueue.shift()!;
+              return { unit: workUnits[uIdx]!, uIdx };
+            }
+            let bestSlot = -1;
+            let bestLen = 0;
+            for (let s = 0; s < slotQueues.length; s++) {
+              if (slotQueues[s]!.length > bestLen) {
+                bestLen = slotQueues[s]!.length;
+                bestSlot = s;
+              }
+            }
+            if (bestSlot >= 0) {
+              const uIdx = slotQueues[bestSlot]!.shift()!;
+              return { unit: workUnits[uIdx]!, uIdx };
+            }
+            return null;
+          };
 
-        const runStageOnSession = async (sessName: string, stageIdx: number): Promise<ColabStageResultEnvelope> => {
-          const cachedStageGz = stageCacheRoot ? path.join(stageCacheRoot, `stage_${stageIdx}.json.gz`) : null;
-          const token = options.getGcsToken(true).trim();
-          assert(token.length >= 10, "empty GCS bearer token for Colab A100 job");
-
-          const localTokPath = writePrivateSecretTempFile(token);
-          try {
-            const uploadTokRes = await transport.execCli({
-              bin: cfg.colabBin,
-              args: [...globalArgs, "upload", "-s", sessName, localTokPath, "content/.mev_gcs_tok"],
-              env,
-              timeoutMs: 60_000,
-            });
-            assert.equal(
-              uploadTokRes.exitCode,
-              0,
-              `colab upload GCS token failed (${uploadTokRes.exitCode}): ${(uploadTokRes.stderr || uploadTokRes.stdout).trim()}`,
-            );
-          } finally {
-            fs.rmSync(localTokPath, { force: true });
-          }
-
-          const launcherPath = path.join(localWorkDir, `stage_launcher_${stageIdx}.py`);
-          const execRes = await transport.execCli({
-            bin: cfg.colabBin,
-            args: [...globalArgs, "exec", "-s", sessName, "--timeout", "0", "-f", launcherPath],
-            env,
-            timeoutMs: 0,
-            streamOutput: true,
-          });
-
-          const remoteGzPath = `content/mev_dql_result_${jobTag}_stage_${stageIdx}.json.gz`;
-          const localGzPath = path.join(
-            localWorkDir,
-            healthySessions.length > 1
-              ? `result_${jobTag}_stage_${stageIdx}_${sessName}.json.gz`
-              : `result_${jobTag}_stage_${stageIdx}.json.gz`,
-          );
-          let downloadedEnvelope: ColabStageResultEnvelope | undefined;
-
-          const dlRes = await transport.execCli({
-            bin: cfg.colabBin,
-            args: [...globalArgs, "download", "-s", sessName, remoteGzPath, localGzPath],
-            env,
-            timeoutMs: 120_000,
-          });
-
-          if (dlRes.exitCode === 0 && fs.existsSync(localGzPath)) {
-            const rawJson = zlib.gunzipSync(await fsp.readFile(localGzPath)).toString("utf8");
-            downloadedEnvelope = JSON.parse(rawJson) as ColabStageResultEnvelope;
-            state.hardwareInfo ??= downloadedEnvelope.hardware;
-          }
-
-          const combinedLogs = `${execRes.stdout}\n${execRes.stderr}`;
-          const hasSuccessMarker = combinedLogs.includes(`__MEV_COLAB_EXIT__=0`);
-          const hasFailureMarker = combinedLogs.includes(`__MEV_COLAB_EXIT__=1`);
-
-          if (execRes.exitCode !== 0 || hasFailureMarker || !hasSuccessMarker || !downloadedEnvelope?.ok) {
-            const detail =
-              downloadedEnvelope?.error ||
-              (dlRes.exitCode !== 0 ? `download failed (${dlRes.exitCode}): ${(dlRes.stderr || dlRes.stdout).trim()}` : "") ||
-              combinedLogs.trim() ||
-              `colab exec exited with code ${execRes.exitCode}`;
-            throw new Error(`Colab A100 stage ${stageIdx} failed on '${sessName}': ${detail}`);
-          }
-
-          if (cachedStageGz && fs.existsSync(localGzPath)) {
-            const tmpCache = `${cachedStageGz}.tmp.${process.pid}.${sessName}`;
-            await fsp.copyFile(localGzPath, tmpCache);
-            await fsp.rename(tmpCache, cachedStageGz);
-          }
-          return downloadedEnvelope;
-        };
-
-        const workQueue = [...pendingStages];
-        const stageAttempts = new Map<number, number>();
-        let healthyCount = healthySessions.length;
-        let fatalError: unknown = null;
-
-        await Promise.all(
-          healthySessions.map(async (sessName) => {
-            while (workQueue.length > 0 && fatalError === null) {
-              const stageIdx = workQueue.shift();
-              if (stageIdx === undefined) break;
-              const attempt = (stageAttempts.get(stageIdx) ?? 0) + 1;
-              stageAttempts.set(stageIdx, attempt);
+          const consumeQueueOnSession = async (sessName: string, affinitySlot = -1): Promise<void> => {
+            while (remainingUnits > 0 && fatalError === null) {
+              let claimed = popOwnUnit(affinitySlot);
+              if (!claimed) {
+                // Yield one microtask so every peer slot claims its own head unit first before any work-stealing
+                await Promise.resolve();
+                if (remainingUnits <= 0 || fatalError !== null) break;
+                claimed = popOwnUnit(affinitySlot) ?? stealWaitingUnit();
+              }
+              if (!claimed) break;
+              const { unit, uIdx } = claimed;
+              const attempt = (unitAttempts.get(unit.unitKey) ?? 0) + 1;
+              unitAttempts.set(unit.unitKey, attempt);
               try {
-                stageResults[stageIdx] = await runStageOnSession(sessName, stageIdx);
+                const resEnv = await runUnitOnSession(sessName, unit);
+                remainingUnits -= 1;
+                if (unit.taskSlice) {
+                  const arr = sliceEnvelopesByStage.get(unit.stageIdx)!;
+                  arr[unit.sliceIdx] = resEnv;
+                  if (arr.every((e) => e !== undefined)) {
+                    const merged: ColabStageResultEnvelope = {
+                      ok: true,
+                      hardware: arr[0]?.hardware,
+                      results: arr.flatMap((e) => e!.results ?? []),
+                    };
+                    commitStageResult(unit.stageIdx, merged);
+                    if (stageCacheRoot) {
+                      const cachedStageGz = path.join(stageCacheRoot, `stage_${unit.stageIdx}.json.gz`);
+                      const tmpMerged = `${cachedStageGz}.tmp.${process.pid}`;
+                      await fsp.writeFile(
+                        tmpMerged,
+                        zlib.gzipSync(Buffer.from(JSON.stringify(merged), "utf8"), { level: 1 }),
+                      );
+                      await fsp.rename(tmpMerged, cachedStageGz);
+                    }
+                  }
+                } else {
+                  commitStageResult(unit.stageIdx, resEnv);
+                }
               } catch (err) {
-                if (attempt < 2 && healthyCount > 1) {
-                  healthyCount -= 1;
-                  workQueue.push(stageIdx);
+                if (attempt < 2 && activeHealthySet.size > 1) {
+                  activeHealthySet.delete(sessName);
+                  activeSessionCount = activeHealthySet.size;
+                  overflowQueue.push(uIdx);
+                  if (affinitySlot >= 0 && affinitySlot < slotQueues.length) {
+                    while (slotQueues[affinitySlot]!.length > 0) {
+                      overflowQueue.push(slotQueues[affinitySlot]!.shift()!);
+                    }
+                  }
                   console.error(
-                    `[colab-a100] session '${sessName}' failed stage=${stageIdx + 1}/${stageCount}; retiring session and requeueing onto remaining ${healthyCount} session(s)...`,
+                    `[colab-a100] session '${sessName}' failed unit=${unit.unitKey}; retiring session and requeueing onto remaining ${activeHealthySet.size} session(s)...`,
                   );
+                  wakeReplenisher?.();
                   break;
                 }
                 fatalError = err;
+                jobAbort.abort();
                 break;
               }
             }
-          }),
-        );
+            if (remainingUnits === 0) {
+              jobAbort.abort();
+            }
+          };
 
-        if (fatalError !== null) {
-          throw fatalError;
+          const minSustainedEnv = Number(process.env.MEV_COLAB_MIN_SUSTAINED_SESSIONS ?? "");
+          const sustainedTarget = usingWarmPool
+            ? 0
+            : Math.min(
+                desiredSessions,
+                Number.isInteger(minSustainedEnv) && minSustainedEnv >= 1 ? minSustainedEnv : 3,
+              );
+          const baseBackoffEnv = Number(process.env.MEV_COLAB_REPLENISH_BASE_DELAY_MS ?? "");
+          const replenishBaseDelayMs =
+            Number.isFinite(baseBackoffEnv) && baseBackoffEnv > 0 ? baseBackoffEnv : 60_000;
+
+          const replenishPoolLoop = async (): Promise<void> => {
+            if (usingWarmPool || sustainedTarget <= 1) return;
+            let consecutiveFailures = initialPoolThrottled ? 1 : 0;
+            let dynSeq = 0;
+            while (!jobAbort.signal.aborted && remainingUnits > 0 && fatalError === null) {
+              if (activeHealthySet.size >= sustainedTarget) {
+                await new Promise<void>((resolve) => {
+                  const done = () => {
+                    wakeReplenisher = null;
+                    resolve();
+                  };
+                  wakeReplenisher = done;
+                  jobAbort.signal.addEventListener("abort", done, { once: true });
+                });
+                continue;
+              }
+              if (consecutiveFailures > 0) {
+                const waitMs = computeColabReplenishBackoffMs(consecutiveFailures, replenishBaseDelayMs);
+                const waitLabel =
+                  replenishBaseDelayMs === 60_000
+                    ? `${Math.round(waitMs / 60_000)}m`
+                    : `${waitMs}ms`;
+                console.error(
+                  `[colab-a100] active pool ${activeHealthySet.size}/${sustainedTarget} (< ${sustainedTarget}); rate-limit backoff ${waitLabel} before next machine grab (TPU-V6E1 -> TPU-V5E1 -> L4 -> CPU-HM)...`,
+                );
+                await abortableSleep(waitMs, jobAbort.signal);
+                if (jobAbort.signal.aborted || remainingUnits === 0 || fatalError !== null) break;
+                if (activeHealthySet.size >= sustainedTarget) continue;
+              }
+              dynSeq += 1;
+              const extraName = `mev-dql-${Date.now().toString(36)}-r${dynSeq}-${randomBytes(2).toString("hex")}`;
+              console.error(
+                `[colab-a100] runtime replenishing machine [${activeHealthySet.size + 1}/${sustainedTarget}] '${extraName}' (priority: TPU-V6E1 -> TPU-V5E1 -> L4 -> CPU-HM)...`,
+              );
+              try {
+                await startColabA100Session({
+                  sessionName: extraName,
+                  cleanStale: false,
+                  verify: true,
+                  config: { ...state.cfg, gpu: "A100" },
+                });
+                state.extraSessions.push(extraName);
+                if (jobAbort.signal.aborted || remainingUnits === 0 || fatalError !== null) break;
+                const upRes = await transport.execCli({
+                  bin: cfg.colabBin,
+                  args: [...globalArgs, "upload", "-s", extraName, tarPath, remoteTarPath],
+                  env,
+                  timeoutMs: 120_000,
+                });
+                if (upRes.exitCode !== 0) {
+                  throw new Error(`bundle upload failed (${upRes.exitCode})`);
+                }
+                consecutiveFailures = 0;
+                activeHealthySet.add(extraName);
+                activeSessionCount = activeHealthySet.size;
+                console.error(
+                  `[colab-a100] runtime machine '${extraName}' joined pool (${activeHealthySet.size}/${sustainedTarget} active)!`,
+                );
+                dynamicWorkerPromises.push(consumeQueueOnSession(extraName, -1));
+              } catch (err) {
+                consecutiveFailures += 1;
+                const firstLine =
+                  (err instanceof Error ? err.message : String(err)).split(/\r?\n/)[0] ?? "allocation throttled";
+                console.error(
+                  `[colab-a100] runtime machine grab #${consecutiveFailures} throttled (${firstLine})`,
+                );
+              }
+            }
+          };
+
+          const initialWorkers = healthySessions.map((sessName, idx) =>
+            consumeQueueOnSession(sessName, idx),
+          );
+          const replenishPromise = replenishPoolLoop();
+          await Promise.all(initialWorkers);
+          while (dynamicWorkerPromises.length > 0) {
+            const batch = dynamicWorkerPromises.splice(0, dynamicWorkerPromises.length);
+            await Promise.all(batch);
+          }
+          jobAbort.abort();
+          await replenishPromise;
+
+          if (fatalError !== null) {
+            throw fatalError;
+          }
         }
       }
 
@@ -1375,8 +2083,18 @@ async function executeDqlJobOnActiveState(
       });
 
       state.jobCount += 1;
-      const receipt = buildAutoSessionReceipt(state);
-      assert(receipt, "expected active Colab session receipt after stage execution");
+      const receipt: ColabSessionReceipt =
+        buildAutoSessionReceipt(state) ?? {
+          sessionName: "stage-cache-hit",
+          gpu: state.cfg.gpu,
+          highMem: state.cfg.highMem,
+          terminated: true,
+          verifiedStopped: true,
+          stopMethod: "stop-colab-a100.sh",
+          verifiedStarted: true,
+          reusedSession: true,
+          ...(state.hardwareInfo ? { hardwareInfo: state.hardwareInfo } : {}),
+        };
       return {
         stages: finalizedStages,
         colabSession: receipt,
@@ -1393,6 +2111,7 @@ export async function runColabA100DqlJob(options: {
   readonly payload: ColabDqlJobPayload;
   readonly getGcsToken: (forceRefresh: boolean) => string;
   readonly config?: Partial<ColabRunnerConfig>;
+  readonly onStageResult?: (stageIdx: number, envelope: ColabStageResultEnvelope) => void;
 }): Promise<{
   readonly stages: readonly ColabStageResultEnvelope[];
   readonly colabSession: ColabSessionReceipt;

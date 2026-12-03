@@ -11,6 +11,13 @@ export interface SelectorFundingRead {
   readonly args: readonly Value[];
   readonly result: number;
 }
+export interface SelectorFundingDirectState {
+  readonly pool: "$provider";
+  readonly assets: readonly ["$tokenIn"];
+  readonly watch: "pool-touch";
+  readonly on: readonly ["call-target", "log-emitter", "asset-transfer-endpoint"];
+  readonly unclassifiedWatch: "each-block";
+}
 export interface SelectorNativeFundingDefinition {
   readonly format: "selector-family/v2";
   readonly selector: string;
@@ -28,6 +35,7 @@ export interface SelectorNativeFundingDefinition {
       readonly kind: "rate"; readonly reads: readonly SelectorFundingRead[]; readonly scale: string; readonly rounding: "ceil" };
     readonly priority?: { readonly planning: number; readonly liquidity: number };
     readonly scope?: { readonly poolIdPath?: readonly number[]; readonly poolNamespace?: string };
+    readonly directState?: SelectorFundingDirectState;
   };
 }
 export interface SelectorNativeFundingCandidate extends FundingTokenCandidate {
@@ -42,6 +50,17 @@ export interface SelectorNativeFundingCandidate extends FundingTokenCandidate {
   readonly callId: string;
 }
 const canonical = (v: unknown) => v as CanonicalValue;
+const fundingAbiCache = new Map<string, { readonly fn: FunctionFragment; readonly abi: Interface }>();
+function cachedFundingAbi(signature: string): { readonly fn: FunctionFragment; readonly abi: Interface } {
+  let entry = fundingAbiCache.get(signature);
+  if (!entry) {
+    const fn = FunctionFragment.from(signature);
+    entry = { fn, abi: new Interface([fn]) };
+    if (fundingAbiCache.size >= 1024) fundingAbiCache.clear();
+    fundingAbiCache.set(signature, entry);
+  }
+  return entry;
+}
 function fail(message: string): never { throw new Error(`selector funding: ${message}`); }
 export function freezeFundingData<T>(value: T): T {
   if (value && typeof value === "object") { Object.values(value).forEach(freezeFundingData); Object.freeze(value); }
@@ -79,13 +98,22 @@ function abiPath(p: unknown): asserts p is readonly number[] {
   if(!Array.isArray(p) || !p.length || p.length>16 || p.some(i=>!Number.isSafeInteger(i)||i<0)) fail("ABI path");
 }
 function parameterType(signature: string, path: readonly number[]): ParamType {
-  let type: ParamType | undefined = FunctionFragment.from(signature).inputs[path[0]!];
+  let type: ParamType | undefined = cachedFundingAbi(signature).fn.inputs[path[0]!];
   for (const index of path.slice(1)) {
     if (type?.baseType === "tuple") type = type.components?.[index];
     else if (type?.baseType === "array" && (type.arrayLength === -1 || index < type.arrayLength!)) type = type.arrayChildren ?? undefined;
     else type = undefined;
   }
   return type ?? fail("parameter path exceeds ABI");
+}
+function validateDirectState(value: unknown): void {
+  record(value,["pool","assets","watch","on","unclassifiedWatch"],[],"directState");
+  const d=value as Record<string,unknown>;
+  const tuple=(actual:unknown,expected:readonly string[])=>Array.isArray(actual)&&actual.length===expected.length&&expected.every((x,i)=>x===actual[i]);
+  if(d.pool!=="$provider"||!tuple(d.assets,["$tokenIn"])||d.watch!=="pool-touch"||
+     !tuple(d.on,["call-target","log-emitter","asset-transfer-endpoint"])||d.unclassifiedWatch!=="each-block"){
+    fail("invalid funding directState");
+  }
 }
 function validateDefinition(raw: unknown): asserts raw is SelectorNativeFundingDefinition {
   record(raw,["format","selector","signature","domain","parameters","execution","funding"],["activation"],"definition");
@@ -123,7 +151,7 @@ function validateDefinition(raw: unknown): asserts raw is SelectorNativeFundingD
       cb.args[cb.dataArgument]!=="$children" || cb.args.filter((v:unknown)=>v==="$children").length!==1) fail("callback ABI/payload");
   cb.args.forEach(value);
   record(raw.execution.repayment,["mode"],[],"repayment");if(!["transfer","approve-pull"].includes(raw.execution.repayment.mode))fail("repayment mode");
-  record(raw.funding,["liquidity","fee"],["priority","scope"],"funding");read(raw.funding.liquidity);
+  record(raw.funding,["liquidity","fee"],["priority","scope","directState"],"funding");read(raw.funding.liquidity);
   const fee=raw.funding.fee;
   record(fee,["kind"],fee?.kind==="constant"?["amount"]:["reads","scale","rounding"],"fee");
   if(fee.kind==="constant") fundingUint(fee.amount,"fee");
@@ -133,6 +161,7 @@ function validateDefinition(raw: unknown): asserts raw is SelectorNativeFundingD
   if(raw.funding.priority!==undefined) {record(raw.funding.priority,["planning","liquidity"],[],"priority");if(!Number.isSafeInteger(raw.funding.priority.planning)||!Number.isSafeInteger(raw.funding.priority.liquidity)) fail("priority");}
   if(raw.funding.scope!==undefined){const scope=raw.funding.scope;record(scope,[],["poolIdPath","poolNamespace"],"scope");if(scope.poolIdPath)abiPath(scope.poolIdPath);
     if(scope.poolNamespace!==undefined && (typeof scope.poolNamespace!=="string" || !scope.poolNamespace || !scope.poolIdPath))fail("pool namespace");}
+  if(raw.funding.directState!==undefined) validateDirectState(raw.funding.directState);
 }
 export function normalizeSelectorNativeFundingDefinition(raw: unknown): SelectorNativeFundingDefinition {
   json(raw);record(raw,["selector","signature","domain","parameters","execution","funding"],["format","activation","meta"],"definition");
@@ -162,7 +191,7 @@ export function selectorFundingParameterProjection(definition:SelectorNativeFund
 /** The shared role map selects current amount/actor/asset. Only bound paths
  * retain historical arguments; array funding always executes one chosen asset. */
 export function selectorFundingCallArguments(definition:SelectorNativeFundingDefinition,environment:Readonly<Record<string,unknown>>):readonly unknown[] {
-  const fn=FunctionFragment.from(definition.signature);
+  const { fn, abi } = cachedFundingAbi(definition.signature);
   const args:any[]=JSON.parse(JSON.stringify(environment.args??fn.inputs.map(()=>null)));
   for(const parameter of definition.parameters){
     if(parameter.role==="bound")continue;
@@ -172,15 +201,15 @@ export function selectorFundingCallArguments(definition:SelectorNativeFundingDef
     parent[parameter.path.at(-1)!]=replacement;
   }
   // Round-trip now, so malformed retained bound arguments never reach the VM.
-  const abi=new Interface([definition.signature]),encoded=abi.encodeFunctionData(fn,args);
+  const encoded=abi.encodeFunctionData(fn,args);
   return abi.decodeFunctionData(fn,encoded).toArray(true);
 }
 export function selectorFundingReadCall(read: SelectorFundingRead, environment: Readonly<Record<string,unknown>>) {
-  const abi=new Interface([read.signature]);
-  return {to:getAddress(selectorFundingValue(read.target,environment)),data:abi.encodeFunctionData(FunctionFragment.from(read.signature),read.args.map(x=>selectorFundingValue(x,environment)))};
+  const { fn, abi } = cachedFundingAbi(read.signature);
+  return {to:getAddress(selectorFundingValue(read.target,environment)),data:abi.encodeFunctionData(fn,read.args.map(x=>selectorFundingValue(x,environment)))};
 }
 export function decodeSelectorFundingRead(read: SelectorFundingRead, data: string): readonly unknown[] {
-  const abi=new Interface([read.signature]), fn=FunctionFragment.from(read.signature), result=abi.decodeFunctionResult(fn,data);
+  const { fn, abi } = cachedFundingAbi(read.signature), result=abi.decodeFunctionResult(fn,data);
   if(abi.encodeFunctionResult(fn,result).toLowerCase()!==data.toLowerCase()) fail("noncanonical read return");return [...result];
 }
 export function selectorFundingInstanceKey(binding: FundingExecutionBinding) {

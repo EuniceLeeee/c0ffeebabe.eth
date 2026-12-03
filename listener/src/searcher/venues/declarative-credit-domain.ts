@@ -15,7 +15,10 @@ type Path = readonly number[];
 // four dependent rounds. This is a shared-runtime limit, not a protocol's
 // prescribed call sequence; the JSON still owns all steps within that budget.
 const CREDIT_ISSUER_MAX_READ_STEPS = 5;
-interface Proof {
+export const CREDIT_FIXED_DEBT_BPS = "9990";
+export const CREDIT_FIXED_DEBT_BPS_VALUE = 9990n;
+export const CREDIT_FIXED_DEBT_BPS_CANDIDATES: readonly [string] = Object.freeze([CREDIT_FIXED_DEBT_BPS]);
+interface NewPositionReturnProof {
   readonly profile: "new-position-return-and-effects-v1";
   readonly step: string;
   readonly requestId: string;
@@ -24,6 +27,22 @@ interface Proof {
   readonly call: { readonly position: Path; readonly collateral: Path; readonly debt: Path; readonly recipient: Path };
   readonly returns: { readonly position: Path; readonly collateral: Path; readonly debt: Path };
 }
+interface StandingBorrowEffectsProof {
+  readonly profile: "standing-borrow-effects-v1";
+  readonly step: string;
+  readonly requestId: string;
+  readonly signature: string;
+  readonly target: unknown;
+  readonly call: {
+    readonly debt?: Path;
+    readonly debtCandidates?: readonly Path[];
+    readonly recipient?: Path;
+    readonly onBehalf?: Path;
+    readonly position?: Path;
+  };
+  readonly returns?: { readonly position?: Path; readonly debt?: Path };
+}
+type Proof = NewPositionReturnProof | StandingBorrowEffectsProof;
 export interface DeclarativeCreditDomain {
   readonly version: 1;
   readonly activeBehaviorProof: "required";
@@ -97,16 +116,42 @@ export function validateDeclarativeCreditDomain(raw: unknown): asserts raw is De
   if (d.risk.evidence.steps.length > CREDIT_ISSUER_MAX_READ_STEPS)
     throw new Error("Credit evidence exceeds the current issuer read-round budget");
   const p = d.risk.proof;
-  shape(p, ["profile", "step", "requestId", "signature", "target", "call", "returns"]);
-  shape(p.call, ["position", "collateral", "debt", "recipient"]); shape(p.returns, ["position", "collateral", "debt"]);
-  if (p.profile !== "new-position-return-and-effects-v1" || typeof p.requestId !== "string" || !p.requestId.trim() ||
-      typeof p.signature !== "string" || !d.risk.evidence.steps.some(step => step.id === p.step)) throw new Error("unsupported Credit proof profile or step");
-  const fn = FunctionFragment.from(p.signature);
-  parameter(fn.inputs, p.call.position, "position"); parameter(fn.inputs, p.call.collateral, "amount");
-  parameter(fn.inputs, p.call.debt, "amount"); parameter(fn.inputs, p.call.recipient, "address");
-  parameter(fn.outputs, p.returns.position, "position"); parameter(fn.outputs, p.returns.collateral, "amount"); parameter(fn.outputs, p.returns.debt, "amount");
-  for (const paths of [Object.values(p.call), Object.values(p.returns)])
-    if (new Set(paths.map(path => JSON.stringify(path))).size !== paths.length) throw new Error("Credit proof fields must be distinct");
+  if (p.profile === "new-position-return-and-effects-v1") {
+    shape(p, ["profile", "step", "requestId", "signature", "target", "call", "returns"]);
+    shape(p.call, ["position", "collateral", "debt", "recipient"]); shape(p.returns, ["position", "collateral", "debt"]);
+    if (typeof p.requestId !== "string" || !p.requestId.trim() || typeof p.signature !== "string" ||
+        !d.risk.evidence.steps.some(step => step.id === p.step)) throw new Error("unsupported Credit proof profile or step");
+    const fn = FunctionFragment.from(p.signature);
+    parameter(fn.inputs, p.call.position, "position"); parameter(fn.inputs, p.call.collateral, "amount");
+    parameter(fn.inputs, p.call.debt, "amount"); parameter(fn.inputs, p.call.recipient, "address");
+    parameter(fn.outputs, p.returns.position, "position"); parameter(fn.outputs, p.returns.collateral, "amount"); parameter(fn.outputs, p.returns.debt, "amount");
+    for (const paths of [Object.values(p.call), Object.values(p.returns)])
+      if (new Set(paths.map(path => JSON.stringify(path))).size !== paths.length) throw new Error("Credit proof fields must be distinct");
+  } else if (p.profile === "standing-borrow-effects-v1") {
+    shape(p, ["profile", "step", "requestId", "signature", "target", "call"], ["returns"]);
+    shape(p.call, [], ["debt", "debtCandidates", "recipient", "onBehalf", "position"]);
+    if (typeof p.requestId !== "string" || !p.requestId.trim() || typeof p.signature !== "string" ||
+        !d.risk.evidence.steps.some(step => step.id === p.step)) throw new Error("unsupported Credit proof profile or step");
+    if ((p.call.debt !== undefined) === (p.call.debtCandidates !== undefined))
+      throw new Error("standing Credit proof requires debt or debtCandidates");
+    const fn = FunctionFragment.from(p.signature);
+    if (p.call.debt !== undefined) parameter(fn.inputs, p.call.debt, "amount");
+    if (p.call.debtCandidates !== undefined) {
+      if (!Array.isArray(p.call.debtCandidates) || !p.call.debtCandidates.length || p.call.debtCandidates.length > 4)
+        throw new Error("standing Credit debtCandidates bounds");
+      p.call.debtCandidates.forEach(path => parameter(fn.inputs, path, "amount"));
+      if (new Set(p.call.debtCandidates.map(path => JSON.stringify(path))).size !== p.call.debtCandidates.length)
+        throw new Error("Credit proof debtCandidates must be distinct");
+    }
+    if (p.call.position !== undefined) parameter(fn.inputs, p.call.position, "position");
+    if (p.call.recipient !== undefined) parameter(fn.inputs, p.call.recipient, "address");
+    if (p.call.onBehalf !== undefined) parameter(fn.inputs, p.call.onBehalf, "address");
+    if (p.returns !== undefined) {
+      shape(p.returns, [], ["position", "debt"]);
+      if (p.returns.position !== undefined) parameter(fn.outputs, p.returns.position, "position");
+      if (p.returns.debt !== undefined) parameter(fn.outputs, p.returns.debt, "amount");
+    }
+  } else throw new Error("unsupported Credit proof profile or step");
   shape(d.risk.quote, ["checks", "result"]);
   validateDeclarativeStatements(d.risk.inputChecks ?? []); validateDeclarativeStatements(d.risk.quote.checks);
   if (!d.risk.quote.checks.length) throw new Error("Credit quote must declare its risk-model checks");
@@ -179,16 +224,48 @@ export function compileDeclarativeCreditDomain(raw: unknown, values: ReadFlowVal
       ? request.call.executionMode !== undefined && request.call.executionMode !== "top-level"
       : request.call.executionMode !== "impersonated-call-frame")
       throw new Error("Credit proof execution mode does not match caller authority");
-    const args = abi.decodeFunctionData(fn, request.call.data), returned = abi.decodeFunctionResult(fn, result.data);
-    if (abi.encodeFunctionData(fn, args).toLowerCase() !== request.call.data.toLowerCase() ||
-        abi.encodeFunctionResult(fn, returned).toLowerCase() !== result.data.toLowerCase()) throw new Error("Credit proof requires canonical ABI encoding");
-    const debt = valueAt(args, spec.call.debt), position = valueAt(returned, spec.returns.position);
-    if (valueAt(args, spec.call.position) !== 0n || valueAt(args, spec.call.collateral) !== input.collateralAmount ||
-        typeof debt !== "bigint" || debt <= 0n || debt > MaxUint256 || typeof position !== "bigint" || position <= 0n ||
-        !same(valueAt(args, spec.call.recipient) as string, input.executor) ||
-        valueAt(returned, spec.returns.collateral) !== input.collateralAmount || valueAt(returned, spec.returns.debt) !== debt)
-      throw new Error("Credit return does not prove the requested new position, collateral and debt");
-    for (const [token, expected] of [[input.route.tokenIn, -input.collateralAmount], [input.route.tokenOut, debt]] as const) {
+    const args = abi.decodeFunctionData(fn, request.call.data);
+    if (abi.encodeFunctionData(fn, args).toLowerCase() !== request.call.data.toLowerCase()) throw new Error("Credit proof requires canonical ABI encoding");
+    let returned: any = [];
+    if (fn.outputs.length === 0) {
+      if (result.data.toLowerCase() !== "0x") throw new Error("Credit proof requires empty return data");
+    } else {
+      returned = abi.decodeFunctionResult(fn, result.data);
+      if (abi.encodeFunctionResult(fn, returned).toLowerCase() !== result.data.toLowerCase()) throw new Error("Credit proof requires canonical ABI encoding");
+    }
+    let debt: unknown;
+    if (spec.profile === "new-position-return-and-effects-v1") {
+      debt = valueAt(args, spec.call.debt);
+      const position = valueAt(returned, spec.returns.position);
+      if (valueAt(args, spec.call.position) !== 0n || valueAt(args, spec.call.collateral) !== input.collateralAmount ||
+          typeof debt !== "bigint" || debt <= 0n || debt > MaxUint256 || typeof position !== "bigint" || position <= 0n ||
+          !same(valueAt(args, spec.call.recipient) as string, input.executor) ||
+          valueAt(returned, spec.returns.collateral) !== input.collateralAmount || valueAt(returned, spec.returns.debt) !== debt)
+        throw new Error("Credit return does not prove the requested new position, collateral and debt");
+    } else {
+      const outRows = result.effects?.tokenDeltas?.filter(row => same(row.token, input.route.tokenOut) && same(row.account, input.executor));
+      debt = outRows?.length === 1 ? outRows[0]!.delta : undefined;
+      if (typeof debt !== "bigint" || debt <= 0n || debt > MaxUint256)
+        throw new Error("Credit standing-borrow proof requires positive debt receipt");
+      if (spec.call.debt !== undefined) {
+        if (valueAt(args, spec.call.debt) !== debt) throw new Error("Credit borrow calldata debt differs from actual receipt");
+      } else if (!spec.call.debtCandidates!.some(path => valueAt(args, path) === debt)) {
+        throw new Error("Credit borrow calldata lacks matching requested debt amount");
+      }
+      if (spec.call.position !== undefined && valueAt(args, spec.call.position) !== 0n)
+        throw new Error("Credit standing-borrow requires new position id 0");
+      if (spec.call.recipient !== undefined && !same(valueAt(args, spec.call.recipient) as string, input.executor))
+        throw new Error("Credit standing-borrow recipient must equal executor");
+      if (spec.call.onBehalf !== undefined && !same(valueAt(args, spec.call.onBehalf) as string, input.executor))
+        throw new Error("Credit standing-borrow onBehalf must equal executor");
+      if (spec.returns?.position !== undefined) {
+        const position = valueAt(returned, spec.returns.position);
+        if (typeof position !== "bigint" || position <= 0n) throw new Error("Credit standing-borrow position return must be positive");
+      }
+      if (spec.returns?.debt !== undefined && valueAt(returned, spec.returns.debt) !== debt)
+        throw new Error("Credit standing-borrow debt return differs from actual receipt");
+    }
+    for (const [token, expected] of [[input.route.tokenIn, -input.collateralAmount], [input.route.tokenOut, debt as bigint]] as const) {
       if (!request.observeTokenBalances?.some(row => same(row.token, token) && typeof row.account !== "string" && row.account.kind === "executor"))
         throw new Error("Credit effects need symbolic executor observations");
       const rows = result.effects?.tokenDeltas?.filter(row => same(row.token, token) && same(row.account, input.executor));

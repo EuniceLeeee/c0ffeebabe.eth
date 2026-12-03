@@ -26,6 +26,12 @@ import {
   type OnChainObjectiveExclusionReason,
   type QuotedEdgeExclusionEntry,
 } from "./quoted-edge-exclusion-store.js";
+import { WitnessSourceStore } from "./witness-replay/witness-source-store.js";
+import {
+  findWitnessTokenHolderAtBlock,
+  loadOrFetchStageFWitnessSource,
+  runStageFCallerDifferentialProbes,
+} from "./witness-replay/witness-replay-runner.js";
 import type { SqlPriceEdge } from "./sql-edge-price-index.js";
 import { isRpcQuotaExhaustedError, isRpcThrottleError } from "./rpc-throttle-guard.js";
 import type { CanonicalSource } from "./venues/adapter-request-program.js";
@@ -52,6 +58,7 @@ export const ALL_EXCLUSION_REASONS: readonly ObjectiveExclusionReason[] = [
   "cut-pool-self-conflict",
   "partial-fill-shallow-depth",
   "shallow-pool-depth",
+  "above-reference-notional-floor",
   "zero-executable-output",
   "zero-pool-token-holding",
   "token-transfer-frozen-or-taxed",
@@ -233,6 +240,7 @@ function emptyExclusionCounts(): Record<ObjectiveExclusionReason, number> {
     "cut-pool-self-conflict": 0,
     "partial-fill-shallow-depth": 0,
     "shallow-pool-depth": 0,
+    "above-reference-notional-floor": 0,
     "zero-executable-output": 0,
     "zero-pool-token-holding": 0,
     "token-transfer-frozen-or-taxed": 0,
@@ -460,6 +468,12 @@ function compareOutputDesc(a: bigint, b: bigint): number {
   return a > b ? -1 : a < b ? 1 : 0;
 }
 
+function extractVariantProgramHash(variantId: string | undefined): string | null {
+  if (!variantId) return null;
+  const m = /^(?:sql-trial:v1:|sql-source-template:v1:|parameters:)([0-9a-f]{64})(?::|$)/i.exec(variantId);
+  return m ? m[1]!.toLowerCase() : null;
+}
+
 /** Order session variants with preferred first only if still owned by the current session. */
 export function selectSessionVariantOrder(
   declaredVariantIds: readonly (string | undefined)[] | undefined,
@@ -469,6 +483,13 @@ export function selectSessionVariantOrder(
   if (available.length === 0) return [];
   if (preferredVariantId && available.includes(preferredVariantId)) {
     return [preferredVariantId, ...available.filter((v) => v !== preferredVariantId)];
+  }
+  const prefHash = extractVariantProgramHash(preferredVariantId);
+  if (prefHash) {
+    const matched = available.find((v) => extractVariantProgramHash(v) === prefHash);
+    if (matched !== undefined) {
+      return [matched, ...available.filter((v) => v !== matched)];
+    }
   }
   return available;
 }
@@ -814,18 +835,42 @@ function createSemaphore(limit: number) {
   };
 }
 
-function isTransientRpcFailure(err: unknown): boolean {
+export function isTransientRpcFailure(err: unknown): boolean {
   if (!err || typeof err !== "object") return false;
-  const rec = err as { statusCode?: unknown; code?: unknown; message?: unknown };
+  const rec = err as { statusCode?: unknown; status?: unknown; code?: unknown; message?: unknown };
   if (isRpcQuotaExhaustedError(err)) return false;
   if (isRpcThrottleError(err)) return true;
-  if (typeof rec.statusCode === "number" && (rec.statusCode === 429 || rec.statusCode >= 500)) return true;
-  const msg = String(rec.message ?? "");
-  return msg.includes("429") || msg.includes("rate limit") || msg.includes("ETIMEDOUT") || msg.includes("ECONNRESET");
+  const sc = Number(rec.statusCode ?? rec.status ?? 0);
+  if (sc === 429 || sc >= 500) return true;
+  const msg = String(rec.message ?? "").toLowerCase();
+  return (
+    msg.includes("429") ||
+    msg.includes("compute units") ||
+    msg.includes("rate limit") ||
+    msg.includes("too many requests") ||
+    msg.includes("etimedout") ||
+    msg.includes("econnreset") ||
+    msg.includes("socket hang up") ||
+    msg.includes("timeout") ||
+    msg.includes("final simulation transport failed") ||
+    msg.includes("final simulation response contained invalid json") ||
+    msg.includes("invalid final simulation json-rpc envelope") ||
+    msg.includes("final simulation deadline aborted") ||
+    msg.includes("fetch failed") ||
+    msg.includes("econnrefused") ||
+    msg.includes("epipe") ||
+    msg.includes("enotfound") ||
+    msg.includes("eai_again") ||
+    msg.includes("bad gateway") ||
+    msg.includes("service unavailable") ||
+    msg.includes("gateway timeout") ||
+    msg.includes("connection reset") ||
+    msg.includes("socket closed")
+  );
 }
 
 async function withGentleRetry<T>(fn: () => Promise<T>): Promise<T> {
-  const delays = [600, 1800, 4000];
+  const delays = [500, 1200, 2500, 5000, 9000, 15000];
   let lastErr: unknown;
   for (let attempt = 0; attempt <= delays.length; attempt++) {
     try {
@@ -833,7 +878,8 @@ async function withGentleRetry<T>(fn: () => Promise<T>): Promise<T> {
     } catch (err) {
       lastErr = err;
       if (attempt === delays.length || !isTransientRpcFailure(err)) throw err;
-      await new Promise((r) => setTimeout(r, delays[attempt]));
+      const jitter = Math.floor(Math.random() * 250);
+      await new Promise((r) => setTimeout(r, delays[attempt]! + jitter));
     }
   }
   throw lastErr;
@@ -1060,12 +1106,13 @@ export async function createRpcOnChainClassifier(config: {
   readonly runHistoricalBackrun?: HistoricalBackrunProbeFn;
   readonly fundingAssets: any;
   readonly fundingTableSha256: string;
+  readonly witnessSourceStore?: WitnessSourceStore;
   readonly rpcConcurrency?: number;
   readonly simConcurrency?: number;
   readonly progress?: (msg: string) => void;
 }): Promise<{ classifier: OnChainClassifier; destroy: () => void }> {
-  const rpcLimit = Math.max(1, Math.min(4, config.rpcConcurrency ?? 4));
-  const simLimit = Math.max(1, Math.min(3, config.simConcurrency ?? 2));
+  const rpcLimit = Math.max(1, Math.min(16, config.rpcConcurrency ?? 12));
+  const simLimit = Math.max(1, Math.min(8, config.simConcurrency ?? 6));
   const rpcSem = createSemaphore(rpcLimit);
   const simSem = createSemaphore(simLimit);
 
@@ -1104,12 +1151,17 @@ export async function createRpcOnChainClassifier(config: {
 
   const { readBlockScanObservedHeader } = await import("./blockscan-observed-header.js");
   const { prepareSqlSourceStartupInputs } = await import("./sql-startup-price-input.js");
-  const { buildSqlEdgeLiveProducer } = await import("./sql-edge-live-producer.js");
+  const { buildSqlEdgeLiveProducer, sqlSelectorModules } = await import("./sql-edge-live-producer.js");
   const { createStrictCentralAdapterRuntime } = await import("./strict-central-adapter-runtime.js");
+  const { createNodeStrictSourceSimulation } = await import("./node-strict-source-simulation.js");
+  const { PinnedRethQuoteBackend } = await import("./pinned-reth-quote-backend.js");
   const { createEffectiveQuoteSessions } = await import("./blockscan-effective-mid.js");
   const { startupPriceSessions } = await import("./sql-startup-price-sessions.js");
   const { createSqlSelectedAuthority } = await import("./sql-live-selected-authority.js");
   const { RethTransportScheduler } = await import("./reth-transport-scheduler.js");
+  const { compileSqlTrialLegs } = await import("./venues/selector-native-sql-trial.js");
+  const { selectExecutionPrograms } = await import("./venues/selector-program-role.js");
+  const { defaultProgramBindingStore } = await import("./venues/selector-program-bindings.js");
 
   const header: BlockScanObservedHeader = await rpcSem(() =>
     withGentleRetry(() =>
@@ -1231,28 +1283,51 @@ export async function createRpcOnChainClassifier(config: {
       const outcomes = new Map<string, OnChainProbeOutcome>();
       if (targets.length === 0) return outcomes;
 
-      // Stage A: Standalone pool `tokenOut` zero holding pre-screen.
+      // Stage A: Pool `tokenOut` zero holding & empty-code pre-screen.
       const standaloneBalancePairs: { account: string; token: string }[] = [];
-      const standaloneEdges: OnChainTargetRequest[] = [];
+      const uniqueTargetPools = new Set<string>();
       for (const req of targets) {
         const e = req.edge;
-        if (e.poolId === null && e.poolNamespace === null && e.tokenOut.toLowerCase() !== e.poolAddress.toLowerCase()) {
-          standaloneEdges.push(req);
+        uniqueTargetPools.add(e.poolAddress.toLowerCase());
+        if (e.tokenOut.toLowerCase() !== e.poolAddress.toLowerCase()) {
           standaloneBalancePairs.push({ account: e.poolAddress, token: e.tokenOut });
         }
       }
-      config.progress?.(`Stage A: checking ${standaloneBalancePairs.length} standalone pool tokenOut balances...`);
-      const poolBalances = await batchReadBalances(standaloneBalancePairs);
+      config.progress?.(`Stage A: checking ${standaloneBalancePairs.length} pool tokenOut balances & ${uniqueTargetPools.size} pool codes...`);
+      const [poolBalances, poolCodeEntries] = await Promise.all([
+        batchReadBalances(standaloneBalancePairs),
+        Promise.all(
+          [...uniqueTargetPools].map(async (addr) => {
+            try {
+              const code = await readCode(addr);
+              return [addr, code] as const;
+            } catch {
+              return [addr, null] as const;
+            }
+          }),
+        ),
+      ]);
+      const poolCodeByAddr = new Map<string, string | null>(poolCodeEntries);
       const remainingTargets: OnChainTargetRequest[] = [];
       for (const req of targets) {
         const e = req.edge;
-        if (e.poolId === null && e.poolNamespace === null && e.tokenOut.toLowerCase() !== e.poolAddress.toLowerCase()) {
-          const bal = poolBalances.get(`${e.tokenOut.toLowerCase()}:${e.poolAddress.toLowerCase()}`);
+        const poolLower = e.poolAddress.toLowerCase();
+        const code = poolCodeByAddr.get(poolLower);
+        if (code === "0x") {
+          outcomes.set(e.candidateInstanceKey, {
+            kind: "exclude",
+            reason: "pool-inactive-at-anchor",
+            detail: "target contract has empty code at anchor",
+          });
+          continue;
+        }
+        if (e.tokenOut.toLowerCase() !== poolLower) {
+          const bal = poolBalances.get(`${e.tokenOut.toLowerCase()}:${poolLower}`);
           if (bal === 0n) {
             outcomes.set(e.candidateInstanceKey, {
               kind: "exclude",
               reason: "zero-pool-token-holding",
-              detail: "standalone pool tokenOut balanceOf == 0",
+              detail: e.poolId === null ? "standalone pool tokenOut balanceOf == 0" : "singleton custodian tokenOut balanceOf == 0",
             });
             continue;
           }
@@ -1307,6 +1382,33 @@ export async function createRpcOnChainClassifier(config: {
         capacity: Math.max(2, rpcLimit),
         producerReserved: 1,
       });
+      const stageBHasCredit = edgesForMaterialization.some(
+        (e) => sqlSelectorModules.get(e.selector)?.definition.domain === "credit",
+      );
+      const exactBackend = new PinnedRethQuoteBackend(config.rpcUrl, config.source.hash, {
+        transportScheduler: scheduler,
+        transportLane: "producer-bulk",
+        allowSingleCallFallback: false,
+        maxBatchSize: 64,
+        maxConcurrentBatches: 16,
+        retryRpcThrottle: true,
+      });
+      const creditSimulator = stageBHasCredit
+        ? createNodeStrictSourceSimulation({
+            identity: { source: config.source, chainId: 1, rpcUrl: config.rpcUrl },
+            control: { signal: authSignal },
+            executionGasLimit: 0x1000000,
+            timeoutMs: 30_000,
+            scheduler,
+            executor: execId.executor,
+            executorRuntimeCode: loadBotVmRuntimeCode(execId.transactionOrigin),
+            allowExecutorCodeOverride: true,
+            simulationMethod: "debug_traceCall",
+            tracePolicy: "allow",
+            fundingCache: createNodeFundingCache(),
+            onFatal() {},
+          })
+        : undefined;
       const selectedAuthority = createSqlSelectedAuthority({
         edges: edgesForMaterialization,
         fundingAssets: config.fundingAssets,
@@ -1317,6 +1419,7 @@ export async function createRpcOnChainClassifier(config: {
         scheduler,
         signal: authSignal,
         candidateMarkets: prep.markets,
+        ...(creditSimulator ? { creditSimulator: creditSimulator.transport } : {}),
       });
 
       const strictQuotes = createEffectiveQuoteSessions(async (requiredEdgeIds) => {
@@ -1324,6 +1427,7 @@ export async function createRpcOnChainClassifier(config: {
           purpose: "startup-price",
           source: config.source,
           requiredEdgeIds,
+          ...(creditSimulator ? { simulationTransport: creditSimulator.transport } : {}),
         });
         return (root ?? prod.runtimeRoot).createSession({
           source: config.source,
@@ -1333,6 +1437,9 @@ export async function createRpcOnChainClassifier(config: {
           runtime: createStrictCentralAdapterRuntime({
             ...execId,
             generationFence: { assertCurrent() {} },
+            exactCallBackend: exactBackend,
+            transportScheduler: scheduler,
+            ...(creditSimulator ? { simulator: creditSimulator.transport } : {}),
             provider: { getCode: readCode, getStorage: readStorage, call: (tx) => readCall(tx.to, tx.data) },
           }),
         });
@@ -1348,10 +1455,88 @@ export async function createRpcOnChainClassifier(config: {
         if (g.canonicalEdgeId) graphById.set(String(g.canonicalEdgeId), g);
       }
       const allGraphIds = [...graphById.keys()];
-      for (let i = 0; i < allGraphIds.length; i += 5000) {
-        const end = Math.min(allGraphIds.length, i + 5000);
-        config.progress?.(`Stage B: preparing lazy-direct authority batch ${i}..${end} of ${allGraphIds.length}...`);
-        await sessions.prepareQuote(new Set(allGraphIds.slice(i, end)));
+      try {
+        for (let i = 0; i < allGraphIds.length; i += 5000) {
+          const end = Math.min(allGraphIds.length, i + 5000);
+          config.progress?.(`Stage B: preparing lazy-direct authority batch ${i}..${end} of ${allGraphIds.length}...`);
+          await sessions.prepareQuote(new Set(allGraphIds.slice(i, end)));
+        }
+
+        // Classify unquoted credit targets while creditSimulator & exactBackend are still open.
+        const creditTargets = remainingTargets.filter(
+          (req) => graphById.get(req.edge.candidateInstanceKey)?.edgeKind === "credit",
+        );
+        if (creditTargets.length > 0) {
+          config.progress?.(`Stage B/C: probing ${creditTargets.length} unquoted credit target(s)...`);
+          await Promise.all(
+            creditTargets.map((req) =>
+              rpcSem(async () => {
+                const id = req.edge.candidateInstanceKey;
+                const gEdge = graphById.get(id)!;
+                const qs = strictQuotes.sessionFor(gEdge);
+                const vars = qs.executionVariantIds(gEdge);
+                if (vars.length === 0) {
+                  if (req.selectorQuotedCount > 0) {
+                    outcomes.set(id, {
+                      kind: "exclude",
+                      reason: "pool-inactive-at-anchor",
+                      detail: unavailReasons.get(id) ?? "credit reserve/oracle/borrow-cap inactive at anchor",
+                    });
+                  }
+                  return;
+                }
+                const lastPrefixOut = req.prefixPath.length > 0 ? req.prefixPath[req.prefixPath.length - 1]!.amountOut : 0n;
+                const baseAmt = lastPrefixOut > 0n ? lastPrefixOut : config.referenceWethInput;
+                const creditDebtBps = qs.creditDebtBpsCandidates({ edges: [gEdge] }).find((b) => b > 0n);
+                if (creditDebtBps === undefined || creditDebtBps <= 0n) return;
+                const probeAmts = [baseAmt / 100n, baseAmt / 10_000n, baseAmt * 100n].filter(
+                  (a, idx, arr) => a > 0n && a !== baseAmt && arr.indexOf(a) === idx,
+                );
+                for (const probeAmt of probeAmts) {
+                  let classified = false;
+                  for (const variantId of vars) {
+                    try {
+                      const q = await qs.issueExact({
+                        edge: gEdge,
+                        amountIn: probeAmt,
+                        source: config.source,
+                        variantId,
+                        creditDebtBps,
+                        executor: execId.executor,
+                        runtimeEvidence: [],
+                        control: { signal: authSignal, deadlineAtMs: Date.now() + 30_000 },
+                      });
+                      if (q.amountOut > 0n) {
+                        outcomes.set(id, {
+                          kind: "exclude",
+                          reason: probeAmt < baseAmt ? "shallow-pool-depth" : "above-reference-notional-floor",
+                          detail:
+                            probeAmt < baseAmt
+                              ? `credit down-scale quote ok (amt=${probeAmt})`
+                              : `credit up-scale quote ok (amt=${probeAmt})`,
+                        });
+                      } else {
+                        outcomes.set(id, {
+                          kind: "exclude",
+                          reason: "zero-executable-output",
+                          detail: "credit quote returned 0 output",
+                        });
+                      }
+                      classified = true;
+                      break;
+                    } catch {
+                      // Try next variant or scaled notional
+                    }
+                  }
+                  if (classified) break;
+                }
+              }),
+            ),
+          );
+        }
+      } finally {
+        await creditSimulator?.closeAndDrain().catch(() => {});
+        await exactBackend.closeAndDrain().catch(() => {});
       }
 
       /** Resolve valid session variant order, dropping stale preferred IDs after program edits. */
@@ -1360,25 +1545,78 @@ export async function createRpcOnChainClassifier(config: {
         preferred?: string,
       ) => selectSessionVariantOrder(declared, preferred);
 
+      const { sqlExecutionDefinitionForModule } = await import("./venues/selector-native-credit-definition.js");
+      const fallbackCompileTrialPrograms = (
+        edgeId: string,
+        preferredVariantId?: string,
+      ): { readonly tokenIn: string; readonly tokenOut: string; readonly programs: readonly string[] } | null => {
+        const fullEdge = fullEdgeById.get(edgeId);
+        if (!fullEdge) return null;
+        const m = sqlSelectorModules.get(fullEdge.selector);
+        if (!m) return null;
+        if (
+          m.definition.domain !== "credit" &&
+          (!m.definition.directState || (m.definition.domain !== "swap" && m.definition.domain !== "protocol"))
+        ) {
+          return null;
+        }
+        const def = sqlExecutionDefinitionForModule(m.definition);
+        const execEntries = selectExecutionPrograms(def);
+        const prefHash = extractVariantProgramHash(preferredVariantId);
+        const prefProgramKey = prefHash
+          ? execEntries.find((e) => e.programKey === `parameters:${prefHash}` || e.programKey === prefHash)?.programKey
+          : undefined;
+        const boundKey =
+          prefProgramKey ??
+          (execEntries.length > 1 ? defaultProgramBindingStore.getValidProgramKey(def, edgeId) : execEntries[0]?.programKey);
+        try {
+          const res = compileSqlTrialLegs({
+            definition: def,
+            edge: fullEdge,
+            source: config.source,
+            executor: execId.executor,
+            transactionOrigin: execId.transactionOrigin,
+            ...(boundKey ? { programKey: boundKey } : {}),
+          });
+          if (!res.complete || res.legs.length === 0) return null;
+          return {
+            tokenIn: res.legs[0]!.tokenIn,
+            tokenOut: res.legs[0]!.tokenOut,
+            programs: res.legs.map((l) => l.leg.program),
+          };
+        } catch {
+          return null;
+        }
+      };
+
       const compilePrefixLegs = (prefixPath: readonly QuotedRowInfo[]): StartupPrefixLeg[] | null => {
         const legs: StartupPrefixLeg[] = [];
         for (const step of prefixPath) {
           const gEdge = graphById.get(step.edgeId);
-          if (!gEdge) return null;
-          const sess = sessions.sessionFor(gEdge);
-          const vIds = selectVariants(sess.executionVariantIds?.(gEdge), step.variantId);
-          if (vIds.length === 0) return null;
-          let leg = null;
-          for (const vId of vIds) {
-            try {
-              leg = sess.buildRuntimeAmountLeg({ edge: gEdge, executor: execId.executor, runtimeEvidence: [], variantId: vId });
-            } catch {
-              leg = null;
+          let resolvedLeg: StartupPrefixLeg | null = null;
+          if (gEdge) {
+            const sess = sessions.sessionFor(gEdge);
+            const vIds = selectVariants(sess.executionVariantIds?.(gEdge), step.variantId);
+            for (const vId of vIds) {
+              try {
+                const leg = sess.buildRuntimeAmountLeg({ edge: gEdge, executor: execId.executor, runtimeEvidence: [], variantId: vId });
+                if (leg) {
+                  resolvedLeg = { tokenIn: gEdge.tokenIn, tokenOut: gEdge.tokenOut, program: leg.program };
+                  break;
+                }
+              } catch {
+                // try next or fallback below
+              }
             }
-            if (leg) break;
           }
-          if (!leg) return null;
-          legs.push({ tokenIn: gEdge.tokenIn, tokenOut: gEdge.tokenOut, program: leg.program });
+          if (!resolvedLeg) {
+            const fb = fallbackCompileTrialPrograms(step.edgeId, step.variantId);
+            if (fb && fb.programs.length > 0) {
+              resolvedLeg = { tokenIn: fb.tokenIn, tokenOut: fb.tokenOut, program: fb.programs[0]! };
+            }
+          }
+          if (!resolvedLeg) return null;
+          legs.push(resolvedLeg);
         }
         return legs;
       };
@@ -1392,16 +1630,45 @@ export async function createRpcOnChainClassifier(config: {
         readonly targetPrograms: readonly string[];
       }
       const preparedWork: PreparedTargetWork[] = [];
+      const intakeStageFCandidates: OnChainTargetRequest[] = [];
 
       for (const req of remainingTargets) {
         const id = req.edge.candidateInstanceKey;
-        const gEdge = graphById.get(id);
-        if (!gEdge) {
+        if (outcomes.get(id)?.kind === "exclude") continue;
+        let gEdge = graphById.get(id);
+        let targetPrograms: string[] = [];
+        if (gEdge) {
+          const sess = sessions.sessionFor(gEdge);
+          const vIds = selectVariants(sess.executionVariantIds?.(gEdge));
+          for (const vId of vIds) {
+            try {
+              const leg = sess.buildRuntimeAmountLeg({ edge: gEdge, executor: execId.executor, runtimeEvidence: [], variantId: vId });
+              if (leg) targetPrograms.push(leg.program);
+            } catch {
+              // Skip unowned or superseded variant cleanly.
+            }
+          }
+        }
+        if (targetPrograms.length === 0) {
+          const fb = fallbackCompileTrialPrograms(id);
+          if (fb && fb.programs.length > 0) {
+            targetPrograms = [...fb.programs];
+            gEdge ??= {
+              canonicalEdgeId: id,
+              tokenIn: fb.tokenIn,
+              tokenOut: fb.tokenOut,
+            } as unknown as (typeof prod.graph)[number];
+          }
+        }
+        if (!gEdge || targetPrograms.length === 0) {
           outcomes.set(id, {
             kind: "gap",
             category: "intake-unavailable",
-            detail: unavailReasons.get(id) ?? "unmaterialized",
+            detail: unavailReasons.get(id) ?? (!gEdge ? "unmaterialized" : "no-target-runtime-leg"),
           });
+          if (req.selectorQuotedCount > 0) {
+            intakeStageFCandidates.push(req);
+          }
           continue;
         }
         const prefixKey = req.prefixPath.map((p) => `${p.edgeId}:${p.variantId ?? ""}`).join("|");
@@ -1416,6 +1683,9 @@ export async function createRpcOnChainClassifier(config: {
             category: "intake-unavailable",
             detail: "prefix-leg-unmaterialized",
           });
+          if (req.selectorQuotedCount > 0) {
+            intakeStageFCandidates.push(req);
+          }
           continue;
         }
         const expectedFirstTokenIn = pLegs.length > 0 ? pLegs[0]!.tokenIn.toLowerCase() : gEdge.tokenIn.toLowerCase();
@@ -1425,25 +1695,9 @@ export async function createRpcOnChainClassifier(config: {
             category: "intake-unavailable",
             detail: "non-weth-root-prefix",
           });
-          continue;
-        }
-        const sess = sessions.sessionFor(gEdge);
-        const vIds = selectVariants(sess.executionVariantIds?.(gEdge));
-        const targetPrograms: string[] = [];
-        for (const vId of vIds) {
-          try {
-            const leg = sess.buildRuntimeAmountLeg({ edge: gEdge, executor: execId.executor, runtimeEvidence: [], variantId: vId });
-            if (leg) targetPrograms.push(leg.program);
-          } catch {
-            // Skip unowned or superseded variant cleanly.
+          if (req.selectorQuotedCount > 0) {
+            intakeStageFCandidates.push(req);
           }
-        }
-        if (targetPrograms.length === 0) {
-          outcomes.set(id, {
-            kind: "gap",
-            category: "intake-unavailable",
-            detail: unavailReasons.get(id) ?? "no-target-runtime-leg",
-          });
           continue;
         }
         const hasPrepSeed = hasPreparatoryFlashSeed(req.prefixPath, WETH_ADDRESS, config.entryTokens);
@@ -1649,22 +1903,43 @@ export async function createRpcOnChainClassifier(config: {
         }
       }
 
-      // Direct single-leg `NodeInputFunding` probe for normal ERC-20 `tokenIn` that still reverted on multi-hop `p_min`
-      // (e.g. 6-decimal upstream hop rounding to 0 at 1e10 wei WETH; aTokens naturally skip if NodeInputFunding declines).
+      // Direct single-leg `NodeInputFunding` / sub-nano probe for edges that still reverted in BatchProbe
+      // (including direct WETH / native edges and sub-nano dust pools like Balancer V2 BAL#304 MAX_IN_RATIO).
       const directFundingCache = createNodeFundingCache();
-      const anchorRpcSend = async (method: string, params: readonly unknown[]): Promise<unknown> => {
-        const resp = await postJsonRpc(
-          config.rpcUrl,
-          { jsonrpc: "2.0", id: 1, method, params },
-          AbortSignal.timeout(20_000),
+      const anchorRpcSend = async (method: string, params: readonly unknown[]): Promise<unknown> =>
+        rpcSem(() =>
+          withGentleRetry(async () => {
+            const resp = await postJsonRpc(
+              config.rpcUrl,
+              { jsonrpc: "2.0", id: 1, method, params },
+              AbortSignal.timeout(25_000),
+            );
+            const body = resp.body as any;
+            if (resp.statusCode === 429 || resp.statusCode >= 500 || isRpcThrottleError(body?.error)) {
+              throw Object.assign(new Error(String(body?.error?.message ?? `HTTP ${resp.statusCode}`)), {
+                statusCode: resp.statusCode,
+              });
+            }
+            if (resp.statusCode < 200 || resp.statusCode >= 300 || body?.error) {
+              throw new Error(String(body?.error?.message ?? `${method} HTTP ${resp.statusCode}`));
+            }
+            return body?.result;
+          }),
         );
-        const body = resp.body as any;
-        if (body?.error) throw new Error(String(body.error.message ?? method));
-        return body?.result;
+      const lookupWitnessEarly = (e: FunnelEdgeInput): FunnelWitnessInfo | undefined => {
+        const direct = config.upstreamWitnesses?.get(e.candidateInstanceKey);
+        if (direct) return direct;
+        const parts = [
+          e.selector.toLowerCase(),
+          e.poolAddress.toLowerCase(),
+          e.poolId == null ? "" : e.poolId.toLowerCase(),
+          e.tokenIn.toLowerCase(),
+          e.tokenOut.toLowerCase(),
+        ];
+        return config.upstreamWitnesses?.get(parts.join("|")) ?? config.upstreamWitnesses?.get(parts.join("\t"));
       };
-      const stillRevertingMultiHop = unresolvedIndices.filter((wi) => {
+      const stillRevertingDirect = unresolvedIndices.filter((wi) => {
         const work = preparedWork[wi]!;
-        if (work.prefixLegs.length === 0) return false;
         const check = classifyBatchProbeResults({
           selectorQuotedCount: work.req.selectorQuotedCount,
           targetHop: work.prefixLegs.length,
@@ -1672,77 +1947,118 @@ export async function createRpcOnChainClassifier(config: {
         });
         return check.resolved?.kind !== "exclude" && !check.hitGasCap;
       });
-      if (stillRevertingMultiHop.length > 0) {
+      if (stillRevertingDirect.length > 0) {
+        const directSem = createSemaphore(12);
         await Promise.all(
-          stillRevertingMultiHop.map(async (wi) => {
-            const work = preparedWork[wi]!;
-            const id = work.req.edge.candidateInstanceKey;
-            const tokIn = work.gEdge.tokenIn.toLowerCase();
-            const tokOut = work.gEdge.tokenOut.toLowerCase();
-            if (tokIn === ZERO_ADDRESS || tokIn === WETH_ADDRESS) return;
-            const lastPrefixOut = work.req.prefixPath.at(-1)?.amountOut ?? 1_000_000n;
-            const probeAmts = [...new Set([
-              bigintSqrt(lastPrefixOut > 100n ? lastPrefixOut * 100n : lastPrefixOut),
-              lastPrefixOut > 10_000n ? lastPrefixOut / 10_000n : 100n,
-            ])].filter((x) => x > 0n && x < lastPrefixOut);
-            for (const testAmt of probeAmts) {
-              let overrides: Record<string, unknown>;
-              try {
-                const prepared = await rpcSem(() =>
-                  new NodeInputFunding(
-                    anchorRpcSend,
-                    { blockHash: config.source.hash, requireCanonical: true },
-                    directFundingCache,
-                  ).prepare([{ token: tokIn, to: execId.executor, amount: testAmt.toString() }]),
-                );
-                overrides = prepared.overrides as Record<string, unknown>;
-              } catch {
-                // e.g. scaled-balance aToken: already tested via real WETH -> supply -> aToken prefix route above.
-                return;
-              }
-              const isNatOut = tokOut === ZERO_ADDRESS;
-              const balTarget = isNatOut ? MULTICALL3_ADDRESS : tokOut;
-              const balData = isNatOut
-                ? MULTICALL3_IFACE.encodeFunctionData("getEthBalance", [execId.executor])
-                : ERC20_IFACE.encodeFunctionData("balanceOf", [execId.executor]);
-              for (const prog of work.targetPrograms) {
-                try {
-                  const fh = keccak256(toUtf8Bytes(`funnel-direct:${id}:${testAmt}`));
-                  const rtProg = new RuntimeAmountProgram().run(withRuntimeHopContext(0, fh, prog), 0, 1);
-                  const callHex = buildExecuteCalldata(runtimeProgramScript(rtProg.bytes(), testAmt));
-                  const res = await simRawCalls(
-                    [
-                      { from: execId.transactionOrigin, to: balTarget, data: balData, gas: "0x30d40", gasPrice: "0x0" },
-                      { from: execId.transactionOrigin, to: execId.executor, data: callHex, gas: "0x4c4b40", gasPrice: "0x0" },
-                      { from: execId.transactionOrigin, to: balTarget, data: balData, gas: "0x30d40", gasPrice: "0x0" },
-                    ],
-                    {
-                      ...overrides,
-                      [execId.transactionOrigin]: { balance: "0x21e19e0c9bab2400000" },
-                      [execId.executor]: {
-                        ...((overrides[execId.executor] as Record<string, unknown> | undefined) ?? {}),
-                        balance: "0x0",
-                        code: executorRuntimeCode.code,
+          stillRevertingDirect.map((wi) =>
+            directSem(async () => {
+              const work = preparedWork[wi]!;
+              const id = work.req.edge.candidateInstanceKey;
+              const tokIn = work.gEdge.tokenIn.toLowerCase();
+              const tokOut = work.gEdge.tokenOut.toLowerCase();
+              const isNatIn = tokIn === ZERO_ADDRESS;
+              const isWethDirect = work.prefixLegs.length === 0 && (tokIn === WETH_ADDRESS || isNatIn);
+              const upperBound = isWethDirect
+                ? MICRO_DIRECT_WETH_INPUT
+                : (work.req.prefixPath.at(-1)?.amountOut ?? 1_000_000n);
+              const wInfo = lookupWitnessEarly(work.req.edge);
+              const witnessAmt =
+                wInfo?.amountPayerInRaw && /^\d+$/.test(wInfo.amountPayerInRaw) && BigInt(wInfo.amountPayerInRaw) > 0n
+                  ? BigInt(wInfo.amountPayerInRaw)
+                  : null;
+              const candidates = [
+                ...(isWethDirect
+                  ? []
+                  : [
+                      bigintSqrt(upperBound > 100n ? upperBound * 100n : upperBound),
+                      upperBound > 10_000n ? upperBound / 10_000n : 100n,
+                    ]),
+                10_000n,
+                100n,
+                10n,
+                ...(witnessAmt && witnessAmt < upperBound ? [witnessAmt] : []),
+              ];
+              const probeAmts = [...new Set(candidates)].filter((x) => x > 0n && x < upperBound);
+              for (const testAmt of probeAmts) {
+                let overrides: Record<string, unknown> = {};
+                if (!isNatIn) {
+                  try {
+                    const prepared = await new NodeInputFunding(
+                      anchorRpcSend,
+                      { blockHash: config.source.hash, requireCanonical: true },
+                      directFundingCache,
+                    ).prepare([{ token: tokIn, to: execId.executor, amount: testAmt.toString() }]);
+                    overrides = prepared.overrides as Record<string, unknown>;
+                  } catch (fundErr) {
+                    if (isTransientRpcFailure(fundErr)) continue;
+                    // e.g. scaled-balance aToken: already tested via real WETH -> supply -> aToken prefix route above.
+                    return;
+                  }
+                }
+                const isNatOut = tokOut === ZERO_ADDRESS;
+                const balTarget = isNatOut ? MULTICALL3_ADDRESS : tokOut;
+                const balData = isNatOut
+                  ? MULTICALL3_IFACE.encodeFunctionData("getEthBalance", [execId.executor])
+                  : ERC20_IFACE.encodeFunctionData("balanceOf", [execId.executor]);
+                for (const prog of work.targetPrograms) {
+                  try {
+                    const fh = keccak256(toUtf8Bytes(`funnel-direct:${id}:${testAmt}`));
+                    const rtProg = new RuntimeAmountProgram().run(withRuntimeHopContext(0, fh, prog), 0, 1);
+                    const callHex = buildExecuteCalldata(runtimeProgramScript(rtProg.bytes(), testAmt));
+                    const res = await simRawCalls(
+                      [
+                        { from: execId.transactionOrigin, to: balTarget, data: balData, gas: "0x30d40", gasPrice: "0x0" },
+                        { from: execId.transactionOrigin, to: execId.executor, data: callHex, gas: "0x4c4b40", gasPrice: "0x0" },
+                        { from: execId.transactionOrigin, to: balTarget, data: balData, gas: "0x30d40", gasPrice: "0x0" },
+                      ],
+                      {
+                        ...overrides,
+                        [execId.transactionOrigin]: { balance: "0x21e19e0c9bab2400000" },
+                        [execId.executor]: {
+                          ...((overrides[execId.executor] as Record<string, unknown> | undefined) ?? {}),
+                          balance: isNatIn ? toBeHex(testAmt) : "0x0",
+                          code: executorRuntimeCode.code,
+                        },
                       },
-                    },
-                  );
-                  if (res[0]?.status === "0x1" && res[1]?.status === "0x1" && res[2]?.status === "0x1") {
-                    const outDelta = BigInt(res[2]!.returnData) - BigInt(res[0]!.returnData);
-                    if (outDelta > 0n) {
+                    );
+                    if (res[0]?.status === "0x1" && res[1]?.status === "0x1" && res[2]?.status === "0x1") {
+                      const outDelta = BigInt(res[2]!.returnData) - BigInt(res[0]!.returnData);
+                      if (outDelta > 0n) {
+                        outcomes.set(id, {
+                          kind: "exclude",
+                          reason: "shallow-pool-depth",
+                          detail: `direct tokenIn down-scale ok (amt=${testAmt})`,
+                        });
+                        return;
+                      }
+                      if (work.req.selectorQuotedCount > 0 && outDelta === 0n) {
+                        outcomes.set(id, {
+                          kind: "exclude",
+                          reason: "zero-executable-output",
+                          detail: `direct tokenIn down-scale returned 0 (amt=${testAmt})`,
+                        });
+                        return;
+                      }
+                    } else if (
+                      res[1]?.status !== "0x1" &&
+                      work.req.selectorQuotedCount > 0 &&
+                      typeof res[1]?.returnData === "string" &&
+                      decodeRevertSummary(res[1].returnData).isZeroOutputGuard
+                    ) {
                       outcomes.set(id, {
                         kind: "exclude",
-                        reason: "shallow-pool-depth",
-                        detail: `direct tokenIn down-scale ok (amt=${testAmt})`,
+                        reason: "zero-executable-output",
+                        detail: `direct tokenIn down-scale hit zero-output floor (amt=${testAmt})`,
                       });
                       return;
                     }
+                  } catch {
+                    // continue
                   }
-                } catch {
-                  // continue
                 }
               }
-            }
-          }),
+            }),
+          ),
         );
       }
 
@@ -1895,10 +2211,16 @@ export async function createRpcOnChainClassifier(config: {
         );
       }
 
-      // Stage E: Universal ERC-20.transfer probe on remaining reverted edges (excluding already resolved).
+      // Stage E: Universal ERC-20.transfer probe on remaining reverted edges and intake-unmaterialized candidates.
+      const stageFIndices: number[] = [];
       const stageEIndices = residualIndices.filter((wi) => !outcomes.has(preparedWork[wi]!.req.edge.candidateInstanceKey));
-      if (stageEIndices.length > 0) {
-        config.progress?.(`Stage E: testing standard ERC-20 transferability on ${stageEIndices.length} residual reverted edges...`);
+      const stageEEdges: FunnelEdgeInput[] = [
+        ...stageEIndices.map((wi) => preparedWork[wi]!.req.edge),
+        ...intakeStageFCandidates.map((req) => req.edge),
+      ];
+      let residualIntakeStageFCandidates = intakeStageFCandidates;
+      if (stageEEdges.length > 0) {
+        config.progress?.(`Stage E: testing standard ERC-20 transferability on ${stageEEdges.length} residual/unmaterialized edges...`);
         const tokenInHolderLookup = new Map<string, string>();
         const assignHolders = (onlyQuoted: boolean) => {
           for (const edge of config.allEdges) {
@@ -1918,8 +2240,7 @@ export async function createRpcOnChainClassifier(config: {
         assignHolders(false);
 
         const extraHolderPairs: { account: string; token: string }[] = [];
-        for (const wi of stageEIndices) {
-          const e = preparedWork[wi]!.req.edge;
+        for (const e of stageEEdges) {
           const tIn = e.tokenIn.toLowerCase();
           if (tIn !== ZERO_ADDRESS && tIn !== WETH_ADDRESS) {
             const h = tokenInHolderLookup.get(tIn);
@@ -1936,16 +2257,41 @@ export async function createRpcOnChainClassifier(config: {
           readonly toSink: string;
           readonly testAmount: bigint;
           readonly side: "tokenOut" | "tokenIn";
+          readonly stateOverrides?: Record<string, unknown>;
         }
         const testsByPair = new Map<string, TransferTestItem>();
+        const fundedHolderByToken = new Map<string, Promise<{ readonly holder: string; readonly overrides: Record<string, unknown> } | null>>();
         let sinkSeq = 1;
+        let fundHolderSeq = 1;
 
-        for (const wi of stageEIndices) {
-          const e = preparedWork[wi]!.req.edge;
+        const getFundedTokenInHolder = (token: string): Promise<{ readonly holder: string; readonly overrides: Record<string, unknown> } | null> => {
+          let pending = fundedHolderByToken.get(token);
+          if (!pending) {
+            const holder = `0x0000000000000000000000000000f00d${(fundHolderSeq++).toString(16).padStart(8, "0")}`;
+            pending = (async () => {
+              try {
+                const prepFund = await new NodeInputFunding(
+                  anchorRpcSend,
+                  { blockHash: config.source.hash, requireCanonical: true },
+                  directFundingCache,
+                ).prepare([{ token, to: holder, amount: "100" }]);
+                return { holder, overrides: prepFund.overrides as Record<string, unknown> };
+              } catch (err) {
+                if (isTransientRpcFailure(err)) throw err;
+                return null;
+              }
+            })();
+            fundedHolderByToken.set(token, pending);
+          }
+          return pending;
+        };
+
+        const syntheticTokenInEdges: Array<{ readonly id: string; readonly tIn: string }> = [];
+        for (const e of stageEEdges) {
           const id = e.candidateInstanceKey;
           const tOut = e.tokenOut.toLowerCase();
           const tIn = e.tokenIn.toLowerCase();
-          if (e.poolId === null && e.poolNamespace === null && tOut !== ZERO_ADDRESS && tOut !== e.poolAddress.toLowerCase()) {
+          if (tOut !== ZERO_ADDRESS && tOut !== e.poolAddress.toLowerCase()) {
             const outBal = poolBalances.get(`${tOut}:${e.poolAddress.toLowerCase()}`) ?? 0n;
             if (outBal > 0n) {
               const pairKey = `out:${tOut}:${e.poolAddress.toLowerCase()}`;
@@ -1971,7 +2317,36 @@ export async function createRpcOnChainClassifier(config: {
                 testsByPair.set(pairKey, item);
               }
               item.edgeIds.push(id);
+            } else {
+              syntheticTokenInEdges.push({ id, tIn });
             }
+          }
+        }
+
+        if (syntheticTokenInEdges.length > 0) {
+          const uniqueSynTokens = [...new Set(syntheticTokenInEdges.map((x) => x.tIn))];
+          const fundSem = createSemaphore(8);
+          await Promise.all(uniqueSynTokens.map((tok) => fundSem(() => getFundedTokenInHolder(tok))));
+          for (const { id, tIn } of syntheticTokenInEdges) {
+            const funded = await getFundedTokenInHolder(tIn);
+            if (!funded) continue;
+            const pairKey = `in-funded:${tIn}`;
+            let item = testsByPair.get(pairKey);
+            if (!item) {
+              const sink = `0x000000000000000000000000000000feed${(sinkSeq++).toString(16).padStart(6, "0")}`;
+              item = {
+                edgeIds: [],
+                token: tIn,
+                fromHolder: funded.holder,
+                availableBalance: 100n,
+                toSink: sink,
+                testAmount: 100n,
+                side: "tokenIn",
+                stateOverrides: funded.overrides,
+              };
+              testsByPair.set(pairKey, item);
+            }
+            item.edgeIds.push(id);
           }
         }
 
@@ -2000,9 +2375,25 @@ export async function createRpcOnChainClassifier(config: {
         }
         for (const slice of testChunks) {
           const calls: Array<Record<string, unknown>> = [];
-          const overrides: Record<string, unknown> = {};
+          const overrides: Record<string, any> = {};
           for (const t of slice) {
-            overrides[t.fromHolder] = { balance: "0xde0b6b3a7640000" };
+            if (t.stateOverrides) {
+              for (const [addr, val] of Object.entries(t.stateOverrides)) {
+                const prev = overrides[addr];
+                if (prev && typeof prev === "object" && val && typeof val === "object") {
+                  overrides[addr] = {
+                    ...prev,
+                    ...(val as Record<string, unknown>),
+                    ...(prev.stateDiff || (val as any).stateDiff
+                      ? { stateDiff: { ...(prev.stateDiff ?? {}), ...((val as any).stateDiff ?? {}) } }
+                      : {}),
+                  };
+                } else {
+                  overrides[addr] = val;
+                }
+              }
+            }
+            overrides[t.fromHolder] = { ...(overrides[t.fromHolder] ?? {}), balance: "0xde0b6b3a7640000" };
             calls.push({
               from: ZERO_ADDRESS,
               to: t.token,
@@ -2063,28 +2454,694 @@ export async function createRpcOnChainClassifier(config: {
               detail: frozenDetail,
             });
           } else {
-            const stageDReason = stageDRevertReasonById.get(id);
-            if (stageDReason) {
-              outcomes.set(id, {
-                kind: "gap",
-                category: "external-call-revert",
-                revertSummary: stageDReason,
-                detail: stageDReason,
-              });
-            } else {
-              const finalCheck = classifyBatchProbeResults({
-                selectorQuotedCount: preparedWork[wi]!.req.selectorQuotedCount,
-                targetHop: preparedWork[wi]!.prefixLegs.length,
-                variantOutcomes: variantsByWork.get(wi) ?? [],
-              });
-              outcomes.set(
-                id,
-                finalCheck.resolved?.kind === "gap"
-                  ? finalCheck.resolved
-                  : { kind: "gap", category: "external-call-revert", revertSummary: "unattributed-revert", detail: "unattributed-revert" },
-              );
+            stageFIndices.push(wi);
+          }
+        }
+        residualIntakeStageFCandidates = intakeStageFCandidates.filter((req) => {
+          const id = req.edge.candidateInstanceKey;
+          const frozenDetail = tokenFrozenEdges.get(id);
+          if (frozenDetail) {
+            outcomes.set(id, {
+              kind: "exclude",
+              reason: "token-transfer-frozen-or-taxed",
+              detail: frozenDetail,
+            });
+            return false;
+          }
+          return true;
+        });
+      }
+
+      // Layer 3 (Stage F — heavy fallbacks ONLY on tiny residual edges failing Layer 1 + Layer 2 + Stage D + Stage E):
+      //   1) Historical active block B_hist BotVM (5A pre-state + 5B Backrun) -> `pool-inactive-at-anchor`
+      //   2) B_hist caller-identity differential probe (EOA vs contract -> `eoa-only-target`, witness.sender vs fresh -> `caller-allowlisted-or-privileged`)
+      if ((stageFIndices.length > 0 || residualIntakeStageFCandidates.length > 0) && config.upstreamWitnesses && config.upstreamWitnesses.size > 0) {
+        const STAGE_F_MAX_RESIDUAL_PER_SELECTOR = 10_000;
+        const unresolvedBySel = new Map<string, number>();
+        for (const wi of stageFIndices) {
+          const s = preparedWork[wi]!.req.edge.selector.toLowerCase();
+          unresolvedBySel.set(s, (unresolvedBySel.get(s) ?? 0) + 1);
+        }
+        for (const req of residualIntakeStageFCandidates) {
+          const s = req.edge.selector.toLowerCase();
+          unresolvedBySel.set(s, (unresolvedBySel.get(s) ?? 0) + 1);
+        }
+        const activeStageFIndices = stageFIndices.filter(
+          (wi) => (unresolvedBySel.get(preparedWork[wi]!.req.edge.selector.toLowerCase()) ?? 0) <= STAGE_F_MAX_RESIDUAL_PER_SELECTOR,
+        );
+        const activeIntakeStageF = residualIntakeStageFCandidates.filter(
+          (req) => (unresolvedBySel.get(req.edge.selector.toLowerCase()) ?? 0) <= STAGE_F_MAX_RESIDUAL_PER_SELECTOR,
+        );
+        const skippedBulkCount =
+          stageFIndices.length - activeStageFIndices.length + (residualIntakeStageFCandidates.length - activeIntakeStageF.length);
+        config.progress?.(
+          `Stage F (Layer 3): historical B_hist BotVM & caller-identity check on ${activeStageFIndices.length} residual + ${activeIntakeStageF.length} intake-unmaterialized edges (${skippedBulkCount} bulk-revert edges skipped)...`,
+        );
+        const histSem = createSemaphore(12);
+        const traceMemo = new Map<string, Promise<any>>();
+        const txMemo = new Map<string, Promise<Awaited<ReturnType<typeof provider.getTransaction>>>>();
+        const blockMemo = new Map<number, Promise<Awaited<ReturnType<typeof provider.getBlock>>>>();
+        const getTxCached = (txHash: string) => {
+          const k = txHash.toLowerCase();
+          let p = txMemo.get(k);
+          if (!p) {
+            p = rpcSem(() => withGentleRetry(() => provider.getTransaction(k)));
+            txMemo.set(k, p);
+            void p.catch(() => {
+              if (txMemo.get(k) === p) txMemo.delete(k);
+            });
+          }
+          return p;
+        };
+        const getBlockCached = (blockNum: number) => {
+          let p = blockMemo.get(blockNum);
+          if (!p) {
+            p = rpcSem(() => withGentleRetry(() => provider.getBlock(blockNum)));
+            blockMemo.set(blockNum, p);
+            void p.catch(() => {
+              if (blockMemo.get(blockNum) === p) blockMemo.delete(blockNum);
+            });
+          }
+          return p;
+        };
+        const fetchCallTrace = (txHash: string): Promise<any> => {
+          const k = txHash.toLowerCase();
+          let p = traceMemo.get(k);
+          if (!p) {
+            p = rpcSem(() =>
+              withGentleRetry(async () => {
+                const r = await postJsonRpc(
+                  config.rpcUrl,
+                  { jsonrpc: "2.0", id: 1, method: "debug_traceTransaction", params: [k, { tracer: "callTracer" }] },
+                  AbortSignal.timeout(35_000),
+                );
+                const body = r.body as any;
+                if (r.statusCode === 429 || r.statusCode >= 500 || isRpcThrottleError(body?.error)) {
+                  throw Object.assign(new Error(String(body?.error?.message ?? `HTTP ${r.statusCode}`)), {
+                    statusCode: r.statusCode,
+                  });
+                }
+                if (r.statusCode < 200 || r.statusCode >= 300 || body?.error) {
+                  throw new Error(String(body?.error?.message ?? `debug_traceTransaction HTTP ${r.statusCode}`));
+                }
+                return body?.result ?? null;
+              }),
+            );
+            traceMemo.set(k, p);
+            void p.catch(() => {
+              if (traceMemo.get(k) === p) traceMemo.delete(k);
+            });
+          }
+          return p;
+        };
+        const lookupWitness = lookupWitnessEarly;
+        const mapCallerDifferentialOutcome = (
+          id: string,
+          bHist: number,
+          tel: Awaited<ReturnType<typeof runStageFCallerDifferentialProbes>>,
+        ): boolean => {
+          if (!tel.frameResolved) return false;
+          if (tel.eoaOkAtHist && !tel.forwarderOkAtHist) {
+            outcomes.set(id, {
+              kind: "exclude",
+              reason: "eoa-only-target",
+              detail: `fresh EOA succeeded while contract forwarder reverted at block ${bHist}`,
+            });
+            return true;
+          }
+          if (tel.witnessSenderOkAtHist && tel.frameSender) {
+            outcomes.set(id, {
+              kind: "exclude",
+              reason: "caller-allowlisted-or-privileged",
+              detail: `witness sender ${tel.frameSender.slice(0, 10)} succeeded while fresh caller reverted at block ${bHist}`,
+            });
+            return true;
+          }
+          if (tel.forwarderOkAtHist && tel.forwarderOkAtAnchor === false) {
+            outcomes.set(id, {
+              kind: "exclude",
+              reason: "pool-inactive-at-anchor",
+              detail: `contract forwarder succeeded at block ${bHist} and reverted at anchor ${config.source.number}`,
+            });
+            return true;
+          }
+          return false;
+        };
+
+        const runCallerDifferentialAtHist = async (
+          e: FunnelEdgeInput,
+          witness: FunnelWitnessInfo,
+          src: NonNullable<Awaited<ReturnType<typeof loadOrFetchStageFWitnessSource>>>,
+          simAtPreBlock: (
+            calls: readonly Record<string, unknown>[],
+            stateOverrides?: Record<string, unknown>,
+          ) => Promise<Array<{ status: string; returnData: string; logs?: any[] }>>,
+          histFundingCache: ReturnType<typeof createNodeFundingCache>,
+          tokIn: string,
+          histAmtIn: bigint,
+          checkInactiveVsAnchor: boolean,
+        ): Promise<boolean> => {
+          let callTrace = src.callTrace;
+          if (witness.callPath !== "" && callTrace === undefined) {
+            const withTrace = await loadOrFetchStageFWitnessSource({
+              txHash: witness.txHash,
+              needCallTrace: true,
+              sourceStore: config.witnessSourceStore,
+              fetchTx: getTxCached,
+              fetchBlock: getBlockCached,
+              fetchCallTrace,
+            });
+            callTrace = withTrace?.callTrace;
+          }
+          const tel = await runStageFCallerDifferentialProbes({
+            selector: e.selector,
+            poolAddress: e.poolAddress,
+            callPath: witness.callPath,
+            tx: src.tx,
+            preHash: src.blockContext.parentBlockHash,
+            anchorHash: config.source.hash,
+            tokIn,
+            histAmtIn,
+            callTrace,
+            rpcSend: anchorRpcSend,
+            simAtPreBlock,
+            simAtAnchor: simRawCalls,
+            histFundingCache,
+            anchorFundingCache: directFundingCache,
+            isTransientRpcError: isTransientRpcFailure,
+            checkAnchorIfForwarderOk: checkInactiveVsAnchor,
+          });
+          return mapCallerDifferentialOutcome(e.candidateInstanceKey, src.bHist, tel);
+        };
+
+        let stageFSettled = 0;
+        const totalStageFJobs = activeStageFIndices.length + activeIntakeStageF.length;
+        const markStageFDone = () => {
+          stageFSettled++;
+          if (stageFSettled % 50 === 0 || stageFSettled === totalStageFJobs) {
+            config.progress?.(`Stage F: ${stageFSettled}/${totalStageFJobs} historical checks done`);
+          }
+        };
+
+        const fallbackPoolHoldersByToken = new Map<string, Set<string>>();
+        const recordFallbackPoolHolders = (onlyQuoted: boolean) => {
+          for (const edge of config.allEdges) {
+            if (edge.poolId !== null || edge.poolNamespace !== null) continue;
+            if (onlyQuoted && config.quotedEdgeIds && !config.quotedEdgeIds.has(edge.candidateInstanceKey)) continue;
+            const pool = edge.poolAddress.toLowerCase();
+            for (const tok of [edge.tokenIn.toLowerCase(), edge.tokenOut.toLowerCase()]) {
+              if (tok === ZERO_ADDRESS || tok === pool) continue;
+              let holders = fallbackPoolHoldersByToken.get(tok);
+              if (!holders) {
+                holders = new Set<string>();
+                fallbackPoolHoldersByToken.set(tok, holders);
+              }
+              holders.add(pool);
             }
           }
+        };
+        recordFallbackPoolHolders(true);
+        recordFallbackPoolHolders(false);
+        const findGraphPoolHolderCandidate = (tokInLower: string, excludePoolLower: string): string | undefined => {
+          const holders = fallbackPoolHoldersByToken.get(tokInLower);
+          if (!holders) return undefined;
+          for (const h of holders) {
+            if (h !== excludePoolLower) return h;
+          }
+          return undefined;
+        };
+
+        await Promise.all([
+          ...activeStageFIndices.map((wi) =>
+            histSem(async () => {
+              try {
+                const work = preparedWork[wi]!;
+                const e = work.req.edge;
+                const id = e.candidateInstanceKey;
+                const witness = lookupWitness(e);
+                if (!witness?.txHash) return;
+
+                const src = await loadOrFetchStageFWitnessSource({
+                  txHash: witness.txHash,
+                  needCallTrace: false,
+                  sourceStore: config.witnessSourceStore,
+                  fetchTx: getTxCached,
+                  fetchBlock: getBlockCached,
+                  fetchCallTrace,
+                });
+                if (!src) return;
+                const bHist = src.bHist;
+                const preHash = src.blockContext.parentBlockHash;
+                const preTs = src.blockContext.parentTimestamp ?? 0;
+                const preGasLim = BigInt(src.blockContext.parentGasLimit ?? "30000000");
+                const preBaseFee = BigInt(src.blockContext.parentBaseFeePerGas ?? "1000000000");
+                const histBlockOverrides = {
+                  number: `0x${bHist.toString(16)}`,
+                  time: `0x${(preTs + 12).toString(16)}`,
+                  gasLimit: `0x${(preGasLim > 0n ? preGasLim : 30_000_000n).toString(16)}`,
+                  baseFeePerGas: `0x${(preBaseFee > 0n ? preBaseFee : 1_000_000_000n).toString(16)}`,
+                };
+                const simAtBlockHash = async (
+                  blockHash: string,
+                  blockNum: number,
+                  blockTime: number,
+                  calls: readonly Record<string, unknown>[],
+                  stateOverrides?: Record<string, unknown>,
+                ): Promise<Array<{ status: string; returnData: string; logs?: any[] }>> => {
+                  const resp = await simSem(() =>
+                    withGentleRetry(async () => {
+                      const r = await postJsonRpc(
+                        config.rpcUrl,
+                        {
+                          jsonrpc: "2.0",
+                          id: 1,
+                          method: "eth_simulateV1",
+                          params: [
+                            {
+                              blockStateCalls: [
+                                {
+                                  blockOverrides: {
+                                    ...histBlockOverrides,
+                                    number: `0x${blockNum.toString(16)}`,
+                                    time: `0x${blockTime.toString(16)}`,
+                                  },
+                                  ...(stateOverrides ? { stateOverrides } : {}),
+                                  calls,
+                                },
+                              ],
+                              validation: false,
+                              traceTransfers: false,
+                              returnFullTransactions: false,
+                            },
+                            { blockHash, requireCanonical: true },
+                          ],
+                        },
+                        AbortSignal.timeout(30_000),
+                      );
+                      const body = r.body as any;
+                      if (r.statusCode === 429 || r.statusCode >= 500 || isRpcThrottleError(body?.error)) {
+                        throw Object.assign(new Error(String(body?.error?.message ?? `HTTP ${r.statusCode}`)), {
+                          statusCode: r.statusCode,
+                        });
+                      }
+                      if (r.statusCode < 200 || r.statusCode >= 300 || body?.error) {
+                        throw new Error(String(body?.error?.message ?? `eth_simulateV1 HTTP ${r.statusCode}`));
+                      }
+                      return r;
+                    }),
+                  );
+                  return ((resp.body as any)?.result?.[0]?.calls ?? []) as Array<{ status: string; returnData: string; logs?: any[] }>;
+                };
+                const simAtPreBlock = (calls: readonly Record<string, unknown>[], stateOverrides?: Record<string, unknown>) =>
+                  simAtBlockHash(preHash, bHist, preTs + 12, calls, stateOverrides);
+
+                const tokIn = work.gEdge.tokenIn.toLowerCase();
+                const tokOut = work.gEdge.tokenOut.toLowerCase();
+                const isNatIn = tokIn === ZERO_ADDRESS;
+                const isNatOut = tokOut === ZERO_ADDRESS;
+                const histAmtIn =
+                  witness.amountPayerInRaw && /^\d+$/.test(witness.amountPayerInRaw) && BigInt(witness.amountPayerInRaw) > 0n
+                    ? BigInt(witness.amountPayerInRaw)
+                    : 1_000_000n;
+                const histFundingCache = createNodeFundingCache();
+                const balTarget = isNatOut ? MULTICALL3_ADDRESS : tokOut;
+                const balData = isNatOut
+                  ? MULTICALL3_IFACE.encodeFunctionData("getEthBalance", [execId.executor])
+                  : ERC20_IFACE.encodeFunctionData("balanceOf", [execId.executor]);
+
+                let cachedCallTrace: unknown = src.callTrace;
+                let callTraceLoaded = src.callTrace !== undefined;
+                const ensureWitnessCallTrace = async (): Promise<unknown> => {
+                  if (callTraceLoaded) return cachedCallTrace;
+                  callTraceLoaded = true;
+                  if (witness.callPath !== "") {
+                    const withTrace = await loadOrFetchStageFWitnessSource({
+                      txHash: witness.txHash,
+                      needCallTrace: true,
+                      sourceStore: config.witnessSourceStore,
+                      fetchTx: getTxCached,
+                      fetchBlock: getBlockCached,
+                      fetchCallTrace,
+                    });
+                    cachedCallTrace = withTrace?.callTrace;
+                  }
+                  return cachedCallTrace;
+                };
+
+                const poolCand = isNatIn ? undefined : findGraphPoolHolderCandidate(tokIn, e.poolAddress.toLowerCase());
+                const prepareStageFBotVmFunding = async (
+                  blockHash: string,
+                  amt: bigint,
+                  cache: ReturnType<typeof createNodeFundingCache>,
+                ): Promise<{ overrides: Record<string, unknown>; prependCalls: Record<string, unknown>[] } | null> => {
+                  if (isNatIn) return { overrides: {}, prependCalls: [] };
+                  try {
+                    const prepared = await new NodeInputFunding(
+                      anchorRpcSend,
+                      { blockHash, requireCanonical: true },
+                      cache,
+                    ).prepare([{ token: tokIn, to: execId.executor, amount: amt.toString() }]);
+                    return { overrides: prepared.overrides as Record<string, unknown>, prependCalls: [] };
+                  } catch (err) {
+                    if (isTransientRpcFailure(err)) throw err;
+                  }
+                  const trace = await ensureWitnessCallTrace();
+                  const found = await findWitnessTokenHolderAtBlock({
+                    blockHash,
+                    tokIn,
+                    requiredAmounts: [amt],
+                    tx: src.tx,
+                    callTrace: trace,
+                    excludeAddresses: [e.poolAddress, execId.executor, execId.transactionOrigin],
+                    extraCandidates: poolCand ? [poolCand] : [],
+                    rpcSend: anchorRpcSend,
+                    isTransientRpcError: isTransientRpcFailure,
+                  });
+                  if (!found) return null;
+                  return {
+                    overrides: { [found.holder]: { balance: "0xde0b6b3a7640000" } },
+                    prependCalls: [
+                      {
+                        from: found.holder,
+                        to: tokIn,
+                        data: ERC20_IFACE.encodeFunctionData("transfer", [execId.executor, found.amount]),
+                        gas: "0x7a120",
+                        gasPrice: "0x0",
+                      },
+                    ],
+                  };
+                };
+
+                const verifyAnchorBotVmAtAmount = async (prog: string, amt: bigint): Promise<boolean> => {
+                  const ancFund = await prepareStageFBotVmFunding(config.source.hash, amt, directFundingCache);
+                  if (ancFund === null) return false;
+                  const fhAnc = keccak256(toUtf8Bytes(`funnel-anc-check:${id}:${amt}`));
+                  const rtAnc = new RuntimeAmountProgram().run(withRuntimeHopContext(0, fhAnc, prog), 0, 1);
+                  const callAnc = buildExecuteCalldata(runtimeProgramScript(rtAnc.bytes(), amt));
+                  const rAnc = await simRawCalls(
+                    [
+                      { from: execId.transactionOrigin, to: balTarget, data: balData, gas: "0x30d40", gasPrice: "0x0" },
+                      ...ancFund.prependCalls,
+                      { from: execId.transactionOrigin, to: execId.executor, data: callAnc, gas: "0x989680", gasPrice: "0x0" },
+                      { from: execId.transactionOrigin, to: balTarget, data: balData, gas: "0x30d40", gasPrice: "0x0" },
+                    ],
+                    {
+                      ...ancFund.overrides,
+                      [execId.transactionOrigin]: { balance: "0x21e19e0c9bab2400000" },
+                      [execId.executor]: {
+                        ...((ancFund.overrides[execId.executor] as Record<string, unknown> | undefined) ?? {}),
+                        balance: isNatIn ? toBeHex(amt) : "0x0",
+                        code: executorRuntimeCode.code,
+                      },
+                    },
+                  );
+                  return (
+                    rAnc.length >= 3 &&
+                    rAnc.every((c) => c?.status === "0x1") &&
+                    BigInt(rAnc.at(-1)!.returnData) - BigInt(rAnc[0]!.returnData) > 0n
+                  );
+                };
+
+                // Step 3.1a & 3.1b: BotVM 5A at B_hist - 1 AND post-block B_hist via lightweight eth_simulateV1 (0 Anvil spawns!)
+                const testHistAmounts = histAmtIn > 1000n ? [histAmtIn, histAmtIn / 100n] : [histAmtIn];
+                for (const testInAmt of testHistAmounts) {
+                  const histFund = await prepareStageFBotVmFunding(preHash, testInAmt, histFundingCache);
+                  if (histFund === null) continue;
+                  for (const prog of work.targetPrograms) {
+                    const fh = keccak256(toUtf8Bytes(`funnel-hist5a:${id}:${witness.txHash}:${testInAmt}`));
+                    const rtProg = new RuntimeAmountProgram().run(withRuntimeHopContext(0, fh, prog), 0, 1);
+                    const callHex = buildExecuteCalldata(runtimeProgramScript(rtProg.bytes(), testInAmt));
+                    const r5a = await simAtPreBlock(
+                      [
+                        { from: execId.transactionOrigin, to: balTarget, data: balData, gas: "0x30d40", gasPrice: "0x0" },
+                        ...histFund.prependCalls,
+                        { from: execId.transactionOrigin, to: execId.executor, data: callHex, gas: "0x989680", gasPrice: "0x0" },
+                        { from: execId.transactionOrigin, to: balTarget, data: balData, gas: "0x30d40", gasPrice: "0x0" },
+                      ],
+                      {
+                        ...histFund.overrides,
+                        [execId.transactionOrigin]: { balance: "0x21e19e0c9bab2400000" },
+                        [execId.executor]: {
+                          ...((histFund.overrides[execId.executor] as Record<string, unknown> | undefined) ?? {}),
+                          balance: isNatIn ? toBeHex(testInAmt) : "0x0",
+                          code: executorRuntimeCode.code,
+                        },
+                      },
+                    );
+                    if (r5a.length >= 3 && r5a.every((c) => c?.status === "0x1")) {
+                      const outDelta = BigInt(r5a.at(-1)!.returnData) - BigInt(r5a[0]!.returnData);
+                      if (outDelta > 0n) {
+                        const anchorAlsoOk = await verifyAnchorBotVmAtAmount(prog, testInAmt);
+                        outcomes.set(
+                          id,
+                          anchorAlsoOk
+                            ? {
+                                kind: "exclude",
+                                reason: "above-reference-notional-floor",
+                                detail: `BotVM succeeded at anchor at higher notional ${testInAmt} (> 0.02 WETH reference)`,
+                              }
+                            : {
+                                kind: "exclude",
+                                reason: "pool-inactive-at-anchor",
+                                detail: `BotVM 5A passed at historical block ${bHist} (${witness.txHash.slice(0, 10)})`,
+                              },
+                        );
+                        return;
+                      }
+                    }
+                  }
+                }
+                if (!outcomes.has(id) && work.prefixLegs.length > 0) {
+                  for (const prog of work.targetPrograms) {
+                    const inp = makeInput(work, prog, stepSchedules[wi]!.round1);
+                    const comp = compileStartupPrefix(inp, execId.executor);
+                    const scriptBytes = getBytes(comp.scriptHex);
+                    const calldata = canUseRawExecuteCalldata(scriptBytes)
+                      ? buildRawExecuteCalldata(scriptBytes)
+                      : buildExecuteCalldata(scriptBytes);
+                    const rPref = await simAtPreBlock(
+                      [{ from: execId.transactionOrigin, to: execId.executor, data: calldata, gas: "0x989680", gasPrice: "0x0" }],
+                      {
+                        [execId.transactionOrigin]: { balance: "0x21e19e0c9bab2400000" },
+                        [execId.executor]: { balance: "0x21e19e0c9bab2400000", code: executorRuntimeCode.code },
+                        [comp.recorder]: { code: comp.recorderCode },
+                      },
+                    );
+                    if (rPref[0]?.status === "0x1") {
+                      try {
+                        const recs = startupPrefixReceipts(rPref[0].logs ?? [], comp);
+                        if ((recs.at(-1)?.amountOut ?? 0n) > 0n) {
+                          outcomes.set(id, {
+                            kind: "exclude",
+                            reason: "pool-inactive-at-anchor",
+                            detail: `BotVM prefix 5A passed at historical block ${bHist}`,
+                          });
+                          return;
+                        }
+                      } catch {}
+                    }
+                  }
+                }
+
+                // Post-block B_hist eth_simulateV1 fallback (handles intra-block liquidity addition without spawning Anvil!)
+                const srcPost = await loadOrFetchStageFWitnessSource({
+                  txHash: witness.txHash,
+                  needCallTrace: false,
+                  needPostBlock: true,
+                  sourceStore: config.witnessSourceStore,
+                  fetchTx: getTxCached,
+                  fetchBlock: getBlockCached,
+                  fetchCallTrace,
+                });
+                const postHash = srcPost?.blockContext.blockHash;
+                const postTs = srcPost?.blockContext.timestamp ?? preTs + 12;
+                if (postHash) {
+                  const postAmt = histAmtIn > 1000n ? histAmtIn / 100n : histAmtIn;
+                  const postFund = await prepareStageFBotVmFunding(postHash, postAmt, createNodeFundingCache());
+                  if (postFund !== null) {
+                    for (const prog of work.targetPrograms) {
+                      const fh = keccak256(toUtf8Bytes(`funnel-hist5b:${id}:${witness.txHash}`));
+                      const rtProg = new RuntimeAmountProgram().run(withRuntimeHopContext(0, fh, prog), 0, 1);
+                      const callHex = buildExecuteCalldata(runtimeProgramScript(rtProg.bytes(), postAmt));
+                      const r5b = await simAtBlockHash(
+                        postHash,
+                        bHist + 1,
+                        postTs + 12,
+                        [
+                          { from: execId.transactionOrigin, to: balTarget, data: balData, gas: "0x30d40", gasPrice: "0x0" },
+                          ...postFund.prependCalls,
+                          { from: execId.transactionOrigin, to: execId.executor, data: callHex, gas: "0x989680", gasPrice: "0x0" },
+                          { from: execId.transactionOrigin, to: balTarget, data: balData, gas: "0x30d40", gasPrice: "0x0" },
+                        ],
+                        {
+                          ...postFund.overrides,
+                          [execId.transactionOrigin]: { balance: "0x21e19e0c9bab2400000" },
+                          [execId.executor]: {
+                            ...((postFund.overrides[execId.executor] as Record<string, unknown> | undefined) ?? {}),
+                            balance: isNatIn ? toBeHex(postAmt) : "0x0",
+                            code: executorRuntimeCode.code,
+                          },
+                        },
+                      );
+                      if (r5b.length >= 3 && r5b.every((c) => c?.status === "0x1")) {
+                        if (BigInt(r5b.at(-1)!.returnData) - BigInt(r5b[0]!.returnData) > 0n) {
+                          const anchorAlsoOk = await verifyAnchorBotVmAtAmount(prog, postAmt);
+                          outcomes.set(
+                            id,
+                            anchorAlsoOk
+                              ? {
+                                  kind: "exclude",
+                                  reason: "above-reference-notional-floor",
+                                  detail: `BotVM succeeded at anchor at higher notional ${postAmt} (> 0.02 WETH reference)`,
+                                }
+                              : {
+                                  kind: "exclude",
+                                  reason: "pool-inactive-at-anchor",
+                                  detail: `BotVM post-block passed at historical block ${bHist} (${witness.txHash.slice(0, 10)})`,
+                                },
+                          );
+                          return;
+                        }
+                      }
+                    }
+                  }
+                }
+
+                // Step 3.2: B_hist Caller-Identity Differential Probe
+                await runCallerDifferentialAtHist(
+                  e,
+                  witness,
+                  srcPost ?? src,
+                  simAtPreBlock,
+                  histFundingCache,
+                  tokIn,
+                  histAmtIn,
+                  true,
+                );
+              } catch {
+                // Leave unresolved -> strict FAIL gap below
+              } finally {
+                markStageFDone();
+              }
+            }),
+          ),
+          ...activeIntakeStageF.map((req) =>
+            histSem(async () => {
+              try {
+                const e = req.edge;
+                const witness = lookupWitness(e);
+                if (!witness?.txHash) return;
+                const src = await loadOrFetchStageFWitnessSource({
+                  txHash: witness.txHash,
+                  needCallTrace: witness.callPath !== "",
+                  sourceStore: config.witnessSourceStore,
+                  fetchTx: getTxCached,
+                  fetchBlock: getBlockCached,
+                  fetchCallTrace,
+                });
+                if (!src) return;
+                const bHist = src.bHist;
+                const preHash = src.blockContext.parentBlockHash;
+                const preTs = src.blockContext.parentTimestamp ?? 0;
+                const preGasLim = BigInt(src.blockContext.parentGasLimit ?? "30000000");
+                const preBaseFee = BigInt(src.blockContext.parentBaseFeePerGas ?? "1000000000");
+                const histBlockOverrides = {
+                  number: `0x${bHist.toString(16)}`,
+                  time: `0x${(preTs + 12).toString(16)}`,
+                  gasLimit: `0x${(preGasLim > 0n ? preGasLim : 30_000_000n).toString(16)}`,
+                  baseFeePerGas: `0x${(preBaseFee > 0n ? preBaseFee : 1_000_000_000n).toString(16)}`,
+                };
+                const simAtPreBlock = async (
+                  calls: readonly Record<string, unknown>[],
+                  stateOverrides?: Record<string, unknown>,
+                ): Promise<Array<{ status: string; returnData: string; logs?: any[] }>> => {
+                  const resp = await simSem(() =>
+                    withGentleRetry(async () => {
+                      const r = await postJsonRpc(
+                        config.rpcUrl,
+                        {
+                          jsonrpc: "2.0",
+                          id: 1,
+                          method: "eth_simulateV1",
+                          params: [
+                            {
+                              blockStateCalls: [
+                                {
+                                  blockOverrides: histBlockOverrides,
+                                  ...(stateOverrides ? { stateOverrides } : {}),
+                                  calls,
+                                },
+                              ],
+                              validation: false,
+                              traceTransfers: false,
+                              returnFullTransactions: false,
+                            },
+                            { blockHash: preHash, requireCanonical: true },
+                          ],
+                        },
+                        AbortSignal.timeout(30_000),
+                      );
+                      const body = r.body as any;
+                      if (r.statusCode === 429 || r.statusCode >= 500 || isRpcThrottleError(body?.error)) {
+                        throw Object.assign(new Error(String(body?.error?.message ?? `HTTP ${r.statusCode}`)), {
+                          statusCode: r.statusCode,
+                        });
+                      }
+                      if (r.statusCode < 200 || r.statusCode >= 300 || body?.error) {
+                        throw new Error(String(body?.error?.message ?? `eth_simulateV1 HTTP ${r.statusCode}`));
+                      }
+                      return r;
+                    }),
+                  );
+                  return ((resp.body as any)?.result?.[0]?.calls ?? []) as Array<{ status: string; returnData: string; logs?: any[] }>;
+                };
+                const histAmtIn =
+                  witness.amountPayerInRaw && /^\d+$/.test(witness.amountPayerInRaw) && BigInt(witness.amountPayerInRaw) > 0n
+                    ? BigInt(witness.amountPayerInRaw)
+                    : 1_000_000n;
+                await runCallerDifferentialAtHist(
+                  e,
+                  witness,
+                  src,
+                  simAtPreBlock,
+                  createNodeFundingCache(),
+                  e.tokenIn.toLowerCase(),
+                  histAmtIn,
+                  true,
+                );
+              } catch {
+                // Keep default intake-unavailable gap
+              } finally {
+                markStageFDone();
+              }
+            }),
+          ),
+        ]);
+      }
+
+      for (const wi of stageFIndices) {
+        const id = preparedWork[wi]!.req.edge.candidateInstanceKey;
+        if (outcomes.has(id)) continue;
+        const stageDReason = stageDRevertReasonById.get(id);
+        if (stageDReason) {
+          outcomes.set(id, {
+            kind: "gap",
+            category: "external-call-revert",
+            revertSummary: stageDReason,
+            detail: stageDReason,
+          });
+        } else {
+          const finalCheck = classifyBatchProbeResults({
+            selectorQuotedCount: preparedWork[wi]!.req.selectorQuotedCount,
+            targetHop: preparedWork[wi]!.prefixLegs.length,
+            variantOutcomes: variantsByWork.get(wi) ?? [],
+          });
+          outcomes.set(
+            id,
+            finalCheck.resolved?.kind === "gap"
+              ? finalCheck.resolved
+              : { kind: "gap", category: "external-call-revert", revertSummary: "unattributed-revert", detail: "unattributed-revert" },
+          );
         }
       }
 
@@ -2154,14 +3211,21 @@ export async function analyzeQuotedEdgeFunnel(input: {
     const edge = edgeById.get(id);
     if (edge) ensureSel(edge.selector).excluded[ex.reason]++;
   }
-  for (const id of graph.rescuableMultihopConflict.keys()) {
-    const edge = edgeById.get(id);
-    if (edge) ensureSel(edge.selector).gap["rescuable-multihop-conflict"]++;
+  const rescuableConflictIds = new Set<string>(graph.rescuableMultihopConflict.keys());
+  if (!input.classifier) {
+    for (const id of rescuableConflictIds) {
+      const edge = edgeById.get(id);
+      if (edge) ensureSel(edge.selector).gap["rescuable-multihop-conflict"]++;
+    }
   }
 
   const startedCache = performance.now();
   const uncachedRequests: OnChainTargetRequest[] = [];
-  for (const [id, { prefixPath }] of graph.fundedTargets) {
+  const candidateProbeTargets: ReadonlyArray<readonly [string, { readonly prefixPath: readonly QuotedRowInfo[] }]> =
+    input.classifier
+      ? [...graph.fundedTargets.entries(), ...graph.rescuableMultihopConflict.entries()]
+      : [...graph.fundedTargets.entries()];
+  for (const [id, { prefixPath }] of candidateProbeTargets) {
     const edge = edgeById.get(id)!;
     const sel = edge.selector.toLowerCase();
     const acc = ensureSel(sel);
@@ -2200,7 +3264,7 @@ export async function analyzeQuotedEdgeFunnel(input: {
       acc.freshProbed++;
       const res = probeResults.get(id);
       if (!res) {
-        acc.gap["external-call-revert"]++;
+        acc.gap[rescuableConflictIds.has(id) ? "rescuable-multihop-conflict" : "external-call-revert"]++;
         continue;
       }
       if (res.kind === "exclude") {
@@ -2217,7 +3281,11 @@ export async function analyzeQuotedEdgeFunnel(input: {
           });
         }
       } else {
-        acc.gap[res.category]++;
+        const mappedCat: GapCategory =
+          rescuableConflictIds.has(id) && res.category === "transient-recovered"
+            ? "rescuable-multihop-conflict"
+            : res.category;
+        acc.gap[mappedCat]++;
         if (res.category === "external-call-revert") {
           const rs = res.revertSummary ?? res.detail ?? "unattributed-revert";
           const gk = `${sel}|${rs}`;
@@ -2272,9 +3340,11 @@ export async function analyzeQuotedEdgeFunnel(input: {
     const status: SelectorFunnelGateRow["status"] =
       acc.discovered === 0
         ? "EMPTY"
-        : acc.quoted > 0 && effectiveDenominator > 0 && (effectiveQuotedPct ?? 0) > 95.0
-          ? "PASS"
-          : "FAIL";
+        : acc.quoted === 0 && effectiveDenominator === 0 && effectiveUnquotedGap === 0
+          ? "DEPLETED"
+          : acc.quoted > 0 && effectiveDenominator > 0 && (effectiveQuotedPct ?? 0) > 95.0
+            ? "PASS"
+            : "FAIL";
     rows.push({
       selector,
       discovered: acc.discovered,

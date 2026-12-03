@@ -272,14 +272,13 @@
     {
       "id": "debtStep1",
       "math": {
-        "model": "relaxedDebtStep",
+        "model": "proportionalDebt",
         "inputs": {
-          "dlp": { "runtime": "dlp0" },
-          "ammDebt": { "runtime": "ammDebt" },
-          "ammCollateral": { "runtime": "ammCollateral" },
-          "prevDebt": { "runtime": "debt0" }
+          "x": { "runtime": "dlp0" },
+          "num": { "runtime": "ammDebt" },
+          "den": { "runtime": "ammCollateral" }
         },
-        "outputs": { "nextDebt": "debt1" },
+        "outputs": { "out": "debt1" },
         "checks": [{ "left": { "runtime": "debt1" }, "operator": "gte", "right": 1 }]
       }
     },
@@ -300,14 +299,40 @@
     {
       "id": "debtStep2",
       "math": {
-        "model": "relaxedDebtStep",
+        "model": "proportionalDebt",
         "inputs": {
-          "dlp": { "runtime": "dlp1" },
-          "ammDebt": { "runtime": "ammDebt" },
-          "ammCollateral": { "runtime": "ammCollateral" },
-          "prevDebt": { "runtime": "debt1" }
+          "x": { "runtime": "dlp1" },
+          "num": { "runtime": "ammDebt" },
+          "den": { "runtime": "ammCollateral" }
         },
-        "outputs": { "nextDebt": "debt" },
+        "outputs": { "out": "debt2" },
+        "checks": [{ "left": { "runtime": "debt2" }, "operator": "gte", "right": 1 }]
+      }
+    },
+    {
+      "id": "dlp2",
+      "static": true,
+      "call": {
+        "target": { "op": "expression", "args": ["cryptopool", {}] },
+        "signature": "function calc_token_amount(uint256[2], bool) view returns (uint256)",
+        "args": [
+          [{ "runtime": "debt2" }, { "runtime": "amountIn" }],
+          true
+        ],
+        "save": { "dlp2": 0 },
+        "checks": [{ "left": { "runtime": "dlp2" }, "operator": "gte", "right": 1 }]
+      }
+    },
+    {
+      "id": "debtStep3",
+      "math": {
+        "model": "proportionalDebt",
+        "inputs": {
+          "x": { "runtime": "dlp2" },
+          "num": { "runtime": "ammDebt" },
+          "den": { "runtime": "ammCollateral" }
+        },
+        "outputs": { "out": "debt" },
         "checks": [{ "left": { "runtime": "debt" }, "operator": "gte", "right": 1 }]
       }
     },

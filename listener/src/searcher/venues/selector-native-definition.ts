@@ -71,8 +71,52 @@ export interface SelectorDirectState {
   readonly poolNamespace?:string;
   readonly assets:readonly ["edge.tokenIn","edge.tokenOut"];
   readonly watch:"pool-touch";
-  readonly on:readonly ("call-target"|"log-emitter"|"asset-transfer-endpoint"|"pool-id-event")[];
+  readonly on:readonly ("call-target"|"log-emitter"|"asset-transfer-endpoint"|"pool-id-event"|"oracle")[];
   readonly unclassifiedWatch:"each-block";
+}
+export interface SelectorOracleGetterCallSpec {
+  readonly to?: string;
+  readonly call?: string;
+  readonly selector?: string;
+  readonly args?: readonly string[];
+}
+export type SelectorOracleTouchProbe =
+  | {
+      readonly id: string;
+      readonly kind: "oracle-getters";
+      readonly rootCalls: readonly SelectorOracleGetterCallSpec[];
+      readonly childCalls?: readonly SelectorOracleGetterCallSpec[];
+      readonly traceCalls?: readonly SelectorOracleGetterCallSpec[];
+    }
+  | {
+      readonly id: string;
+      readonly kind: "sub-oracle";
+      readonly oracleCall: string;
+      readonly subOracleCall: string;
+      readonly aggregatorCall?: string;
+      readonly freshPriceTraceCall?: string;
+      readonly tokens: readonly ("$tokenIn" | "$tokenOut")[];
+    }
+  | {
+      readonly id: string;
+      readonly kind: "swap-route-info";
+      readonly call: string;
+      readonly args: readonly string[];
+      readonly delegateSelectors?: readonly string[];
+      readonly uniV3ExactInputSelectors?: readonly string[];
+      readonly curveRouteSelectors?: readonly string[];
+      readonly balancerVaultSwapSelectors?: readonly string[];
+      readonly pendleSwapSelectors?: readonly string[];
+      readonly uniV2PathSelectors?: readonly string[];
+      readonly firstWordPoolSelectors?: readonly string[];
+      readonly factoryCall?: string;
+      readonly v3GetPoolCall?: string;
+      readonly v2GetPairCall?: string;
+    };
+export interface SelectorOracleTouchDeclaration {
+  readonly format: "selector-oracle-touch/v1";
+  readonly statelessRouters?: readonly string[];
+  readonly probes: readonly SelectorOracleTouchProbe[];
 }
 export interface SelectorNativeExecutionDefinition {
   readonly format: "selector-family/v2";
@@ -81,6 +125,7 @@ export interface SelectorNativeExecutionDefinition {
   readonly domain: "swap" | "protocol";
   readonly activation?: { readonly enabled: boolean; readonly envKey: string };
   readonly directState?:SelectorDirectState;
+  readonly oracleTouch?: SelectorOracleTouchDeclaration;
   /** Physical manager custody, not an admission rule or a leg program. These
    * events and ERC20 transfers to/from this owner do not change logical pool
    * pricing state. Independent hook/oracle/dependency invalidation still runs. */
@@ -97,6 +142,97 @@ function shape(value: any, required: readonly string[], optional: readonly strin
   if (!value || typeof value !== "object" || Array.isArray(value) || required.some(key => !Object.hasOwn(value,key)) ||
       Object.keys(value).some(key => !required.includes(key) && !optional.includes(key))) throw new Error(`selector-native ${label} fields`);
 }
+export function validateSelectorOracleTouch(value: unknown): asserts value is SelectorOracleTouchDeclaration {
+  shape(value, ["format", "probes"], ["statelessRouters"], "oracle touch declaration");
+  const d = value as Record<string, any>;
+  if (d.format !== "selector-oracle-touch/v1") throw new Error("invalid selector oracle touch format");
+  if (d.statelessRouters !== undefined) {
+    if (!Array.isArray(d.statelessRouters) || d.statelessRouters.length > 64) {
+      throw new Error("invalid selector oracle statelessRouters");
+    }
+    for (const r of d.statelessRouters) {
+      if (typeof r !== "string" || getAddress(r) === ZeroAddress) {
+        throw new Error("invalid selector oracle statelessRouter address");
+      }
+    }
+  }
+  if (!Array.isArray(d.probes) || d.probes.length < 1 || d.probes.length > 16) {
+    throw new Error("selector oracle touch requires 1..16 probes");
+  }
+  const checkSelList = (list: unknown, label: string) => {
+    if (list === undefined) return;
+    if (!Array.isArray(list) || list.some(s => typeof s !== "string" || !/^0x[0-9a-fA-F]{8}$/.test(s))) {
+      throw new Error(`invalid selector oracle ${label}`);
+    }
+  };
+  const checkCallSpec = (spec: unknown, requireTo: boolean) => {
+    shape(spec, requireTo ? ["to"] : [], ["to", "call", "selector", "args"], "oracle getter call");
+    const c = spec as Record<string, any>;
+    if (c.to !== undefined && c.to !== "$pool" && (typeof c.to !== "string" || getAddress(c.to) === ZeroAddress)) {
+      throw new Error("invalid oracle getter target");
+    }
+    if ((c.call === undefined) === (c.selector === undefined)) {
+      throw new Error("oracle getter call must declare exactly one of call or selector");
+    }
+    if (c.call !== undefined) FunctionFragment.from(String(c.call));
+    if (c.selector !== undefined && (typeof c.selector !== "string" || !/^0x[0-9a-fA-F]{8}$/.test(c.selector))) {
+      throw new Error("invalid oracle getter selector");
+    }
+    if (c.args !== undefined && (!Array.isArray(c.args) || c.args.some((a: unknown) => typeof a !== "string"))) {
+      throw new Error("invalid oracle getter args");
+    }
+  };
+  const seenIds = new Set<string>();
+  for (const probe of d.probes) {
+    if (!probe || typeof probe !== "object" || Array.isArray(probe)) throw new Error("invalid oracle touch probe");
+    const p = probe as Record<string, any>;
+    if (typeof p.id !== "string" || !/^[a-z][a-z0-9-]{0,79}$/.test(p.id) || seenIds.has(p.id)) {
+      throw new Error("invalid or duplicate oracle touch probe id");
+    }
+    seenIds.add(p.id);
+    if (p.kind === "oracle-getters") {
+      shape(p, ["id", "kind", "rootCalls"], ["childCalls", "traceCalls"], "oracle-getters probe");
+      if (!Array.isArray(p.rootCalls) || p.rootCalls.length < 1 || p.rootCalls.length > 16) {
+        throw new Error("oracle-getters requires 1..16 rootCalls");
+      }
+      for (const rc of p.rootCalls) checkCallSpec(rc, true);
+      for (const cc of p.childCalls ?? []) checkCallSpec(cc, false);
+      for (const tc of p.traceCalls ?? []) checkCallSpec(tc, true);
+    } else if (p.kind === "sub-oracle") {
+      shape(p, ["id", "kind", "oracleCall", "subOracleCall", "tokens"], ["aggregatorCall", "freshPriceTraceCall"], "sub-oracle probe");
+      FunctionFragment.from(String(p.oracleCall));
+      FunctionFragment.from(String(p.subOracleCall));
+      if (p.aggregatorCall !== undefined) FunctionFragment.from(String(p.aggregatorCall));
+      if (p.freshPriceTraceCall !== undefined) FunctionFragment.from(String(p.freshPriceTraceCall));
+      if (!Array.isArray(p.tokens) || p.tokens.length < 1 || p.tokens.some((t: unknown) => t !== "$tokenIn" && t !== "$tokenOut")) {
+        throw new Error("invalid sub-oracle tokens");
+      }
+    } else if (p.kind === "swap-route-info") {
+      shape(p, ["id", "kind", "call", "args"], [
+        "delegateSelectors", "uniV3ExactInputSelectors", "curveRouteSelectors",
+        "balancerVaultSwapSelectors", "pendleSwapSelectors", "uniV2PathSelectors",
+        "firstWordPoolSelectors", "factoryCall", "v3GetPoolCall", "v2GetPairCall",
+      ], "swap-route-info probe");
+      FunctionFragment.from(String(p.call));
+      if (!Array.isArray(p.args) || p.args.some((a: unknown) => typeof a !== "string")) {
+        throw new Error("invalid swap-route-info args");
+      }
+      checkSelList(p.delegateSelectors, "delegateSelectors");
+      checkSelList(p.uniV3ExactInputSelectors, "uniV3ExactInputSelectors");
+      checkSelList(p.curveRouteSelectors, "curveRouteSelectors");
+      checkSelList(p.balancerVaultSwapSelectors, "balancerVaultSwapSelectors");
+      checkSelList(p.pendleSwapSelectors, "pendleSwapSelectors");
+      checkSelList(p.uniV2PathSelectors, "uniV2PathSelectors");
+      checkSelList(p.firstWordPoolSelectors, "firstWordPoolSelectors");
+      if (p.factoryCall !== undefined) FunctionFragment.from(String(p.factoryCall));
+      if (p.v3GetPoolCall !== undefined) FunctionFragment.from(String(p.v3GetPoolCall));
+      if (p.v2GetPairCall !== undefined) FunctionFragment.from(String(p.v2GetPairCall));
+    } else {
+      throw new Error(`unsupported selector oracle touch probe kind: ${String(p.kind)}`);
+    }
+  }
+}
+
 export function validateSelectorDirectState(value:unknown):asserts value is SelectorDirectState {
   shape(value,["pool","assets","watch","on","unclassifiedWatch","discoveryRuleHash"],["poolId","poolNamespace"],"direct execution state");
   const s=value as SelectorDirectState;
@@ -106,8 +242,8 @@ export function validateSelectorDirectState(value:unknown):asserts value is Sele
   if(typeof s.discoveryRuleHash!=="string"||!/^[a-f0-9]{64}$/.test(s.discoveryRuleHash)||
     s.pool!=="edge.poolAddress"||s.watch!=="pool-touch"||s.unclassifiedWatch!=="each-block"||
     !tuple(s.assets,["edge.tokenIn","edge.tokenOut"])||
-    (s.poolId===undefined? s.poolNamespace!==undefined||!tuple(s.on,["call-target","log-emitter","asset-transfer-endpoint"]):
-      s.poolId!=="edge.poolId"||typeof s.poolNamespace!=="string"||!/^[a-z0-9][a-z0-9:._-]{0,127}$/.test(s.poolNamespace)||!tuple(s.on,["pool-id-event"])))
+    (s.poolId===undefined? s.poolNamespace!==undefined||(!tuple(s.on,["call-target","log-emitter","asset-transfer-endpoint"])&&!tuple(s.on,["call-target","log-emitter","asset-transfer-endpoint","oracle"])):
+      s.poolId!=="edge.poolId"||typeof s.poolNamespace!=="string"||!/^[a-z0-9][a-z0-9:._-]{0,127}$/.test(s.poolNamespace)||(!tuple(s.on,["pool-id-event"])&&!tuple(s.on,["pool-id-event","oracle"]))))
     throw Error("invalid selector direct execution state");
 }
 function validateParameters(signature:string,program:SelectorNativeProgram):void {
@@ -201,9 +337,10 @@ export function normalizeSelectorNativeExecutionDefinition(raw: unknown): Select
     if (hit !== undefined) return hit;
   }
   assertModuleData(raw);
-  shape(raw,["selector","signature"],["format","domain","programs","activation","managerCustody","physicalPoolActivity","unsupportedReason","meta","directionSupport","directState",...PROGRAM_FIELDS],"definition");
+  shape(raw,["selector","signature"],["format","domain","programs","activation","managerCustody","physicalPoolActivity","unsupportedReason","meta","directionSupport","directState","oracleTouch",...PROGRAM_FIELDS],"definition");
   const author=raw as Record<string,any>;
   if(Object.hasOwn(author,"directState"))validateSelectorDirectState(author.directState);
+  if(Object.hasOwn(author,"oracleTouch")&&author.oracleTouch!==undefined)validateSelectorOracleTouch(author.oracleTouch);
   if(author.format!==undefined&&author.format!=="selector-family/v2")throw new Error("selector-family requires v2; legacy execution formats are not supported");
   const inline=PROGRAM_FIELDS.filter(field=>Object.hasOwn(author,field));
   if(Object.hasOwn(author,'programs')&&inline.length)throw new Error('selector-family cannot mix top-level execution fields with programs');
@@ -214,6 +351,7 @@ export function normalizeSelectorNativeExecutionDefinition(raw: unknown): Select
     ...(author.managerCustody===undefined?{}:{managerCustody:author.managerCustody}),
     ...(author.directionSupport===undefined?{}:{directionSupport:author.directionSupport}),
     ...(author.directState===undefined?{}:{directState:author.directState}),
+    ...(author.oracleTouch===undefined?{}:{oracleTouch:author.oracleTouch}),
     programs:programs.map((program:unknown)=>{
       shape(program,[],[...PROGRAM_FIELDS,'meta'],'program');
       const {meta:_meta,...semantic}=program as Record<string,any>;
@@ -270,6 +408,8 @@ export function normalizeSelectorNativeExecutionDefinition(raw: unknown): Select
     if(execCount<1||execCount>16)
       throw Error('selector source definition requires 1..16 execution programs');
   }
+  if(Boolean(value.directState?.on.includes("oracle"))!==(value.oracleTouch!==undefined))
+    throw Error("selector directState 'oracle' method must pair with oracle.json");
   if(value.directState){
     const state=value.directState;
     const executable=selectorExecutionPrograms(value);

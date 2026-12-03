@@ -1,0 +1,209 @@
+{
+  "format": "selector-program/v1",
+  "id": "comet-base-withdraw",
+  "route": {
+    "id": "comet-base-withdraw",
+    "protocolAction": "unwrap"
+  },
+  "directOutput": true,
+  "debitMaximum": {
+    "runtime": "amountIn"
+  },
+  "unchangedNative": true,
+  "unchangedExternalTokens": true,
+  "steps": [
+    {
+      "id": "baseCheck",
+      "static": true,
+      "call": {
+        "target": "$target",
+        "signature": "function baseToken() view returns (address)",
+        "args": [],
+        "save": {
+          "baseAddr": 0
+        }
+      }
+    },
+    {
+      "id": "availBal",
+      "static": true,
+      "call": {
+        "target": "$route.tokenIn",
+        "signature": "function balanceOf(address) view returns (uint256)",
+        "args": [
+          "$executor"
+        ],
+        "save": {
+          "userBal": 0
+        }
+      }
+    },
+    {
+      "id": "verifyAndClamp",
+      "math": {
+        "model": "verifyAndClampComet",
+        "inputs": {
+          "baseAddr": {
+            "runtime": "baseAddr"
+          },
+          "expectedBase": {
+            "op": "uint",
+            "args": [
+              "$route.tokenOut"
+            ]
+          },
+          "targetAddr": {
+            "op": "uint",
+            "args": [
+              "$target"
+            ]
+          },
+          "expectedIn": {
+            "op": "uint",
+            "args": [
+              "$route.tokenIn"
+            ]
+          },
+          "amountIn": {
+            "runtime": "amountIn"
+          },
+          "userBal": {
+            "runtime": "userBal"
+          }
+        },
+        "outputs": {
+          "okB": "okB",
+          "okT": "okT",
+          "withdrawAmt": "withdrawAmt"
+        },
+        "checks": [
+          {
+            "left": {
+              "runtime": "okB"
+            },
+            "operator": "eq",
+            "right": 1
+          },
+          {
+            "left": {
+              "runtime": "okT"
+            },
+            "operator": "eq",
+            "right": 1
+          },
+          {
+            "left": {
+              "runtime": "withdrawAmt"
+            },
+            "operator": "gte",
+            "right": 1
+          }
+        ]
+      }
+    },
+    {
+      "id": "withdraw",
+      "call": {
+        "target": "$target",
+        "signature": "function withdrawTo(address, address, uint256)",
+        "args": [
+          "$recipient",
+          "$route.tokenOut",
+          {
+            "runtime": "withdrawAmt"
+          }
+        ]
+      }
+    }
+  ],
+  "runtimeMath": {
+    "version": 1,
+    "entries": {
+      "verifyAndClampComet": {
+        "model": "comet:verify-and-clamp-withdraw",
+        "version": 1
+      }
+    },
+    "models": [
+      {
+        "id": "comet:verify-and-clamp-withdraw",
+        "version": 1,
+        "inputs": [
+          "baseAddr",
+          "expectedBase",
+          "targetAddr",
+          "expectedIn",
+          "amountIn",
+          "userBal"
+        ],
+        "outputs": [
+          "okB",
+          "okT",
+          "withdrawAmt"
+        ],
+        "operations": [
+          {
+            "name": "okB",
+            "op": "eq",
+            "left": {
+              "input": "baseAddr"
+            },
+            "right": {
+              "input": "expectedBase"
+            }
+          },
+          {
+            "name": "okT",
+            "op": "eq",
+            "left": {
+              "input": "targetAddr"
+            },
+            "right": {
+              "input": "expectedIn"
+            }
+          },
+          {
+            "name": "rawMin",
+            "op": "min",
+            "left": {
+              "input": "amountIn"
+            },
+            "right": {
+              "input": "userBal"
+            }
+          },
+          {
+            "name": "clampedTwo",
+            "op": "min",
+            "left": {
+              "local": "rawMin"
+            },
+            "right": {
+              "constant": "2"
+            }
+          },
+          {
+            "name": "gtOne",
+            "op": "eq",
+            "left": {
+              "local": "clampedTwo"
+            },
+            "right": {
+              "constant": "2"
+            }
+          },
+          {
+            "name": "withdrawAmt",
+            "op": "sub",
+            "left": {
+              "local": "rawMin"
+            },
+            "right": {
+              "local": "gtOne"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

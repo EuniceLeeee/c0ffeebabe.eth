@@ -73,7 +73,7 @@ export async function renderDirectSqlEdges(window, {liveSelectorsOnly = false, l
     familyFrameType=', discoveryInput STRING, discoveryOutput STRING';
     const eligible=methods.length?'LEFT(f.input,10) IN ('+quoted(methods)+')':'FALSE';
     familyFrameInput=',\n      IF('+eligible+' AND LENGTH(f.input)<=131074,f.input,NULL),'+
-      '\n      IF('+(outputs.length?'LEFT(f.input,10) IN ('+quoted(outputs)+')':'FALSE')+' AND LENGTH(f.output)=66,f.output,NULL)';
+      '\n      IF('+(outputs.length?'LEFT(f.input,10) IN ('+quoted(outputs)+')':'FALSE')+' AND LENGTH(f.output) IN (66,130),f.output,NULL)';
     if(withHookData){
       hookDataReturn=', hookData STRING';
       hookDataSelect='\n  IF(COUNTIF(hookData IS NOT NULL)>0 AND MIN(hookData)=MAX(hookData), MIN(hookData), NULL) AS hookData,';

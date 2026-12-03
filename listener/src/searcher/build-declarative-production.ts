@@ -107,7 +107,9 @@ export async function syncDeclarativeProductionEntries(input: {
     const definitionFile = resolve(registry, item.name, `${item.name.slice(0,-7)}.json`);
     const authorFile=resolve(dirname(definitionFile),"execution.source.json");
     const identityFile=resolve(dirname(definitionFile),"identity.source.json");
+    const oracleFile=resolve(dirname(definitionFile),"oracle.json");
     const hasIdentity=await regularIfPresent(identityFile);
+    const hasOracle=await regularIfPresent(oracleFile);
     let document:unknown;
     if(await regularIfPresent(authorFile)){
       if(await regularIfPresent(resolve(dirname(definitionFile),"execution.binding.json")))
@@ -137,12 +139,25 @@ export async function syncDeclarativeProductionEntries(input: {
         throw Error("authored execution.source.json requires programs/*.program.json directory: "+dir);
       }
       const ruleHash=await readSelectorDiscoveryRuleHash(pathToFileURL(dir+sep),pathToFileURL(resolve(root,"../scripts")+sep));
-      const built=compileSelectorExecutionSource(JSON.parse(await readFile(authorFile,"utf8")),ruleHash,
-        hasIdentity?JSON.parse(await readFile(identityFile,"utf8")):undefined,programSources);
+      const execSrc=JSON.parse(await readFile(authorFile,"utf8"));
+      const declaresOracle=Array.isArray(execSrc?.state?.on)&&execSrc.state.on.includes("oracle");
+      if(hasOracle!==declaresOracle)
+        throw Error("selector oracle.json presence differs from execution.source.json state.on 'oracle': "+dir);
+      const built=compileSelectorExecutionSource(execSrc,ruleHash,
+        hasIdentity?JSON.parse(await readFile(identityFile,"utf8")):undefined,
+        programSources,
+        hasOracle?JSON.parse(await readFile(oracleFile,"utf8")):null);
       if(item.name!=="selector-"+built.selector.slice(2)+"-family")throw Error("selector execution.source.json directory differs from selector");
       const present=await regularIfPresent(definitionFile);
       const existing=present?JSON.parse(await readFile(definitionFile,"utf8")):undefined;
-      const normalizedMismatch=present&&JSON.stringify(normalizeSelectorFamilyDefinition(existing))!==JSON.stringify(normalizeSelectorFamilyDefinition(built));
+      let normalizedMismatch=false;
+      if(present){
+        try{
+          normalizedMismatch=JSON.stringify(normalizeSelectorFamilyDefinition(existing))!==JSON.stringify(normalizeSelectorFamilyDefinition(built));
+        }catch{
+          normalizedMismatch=true;
+        }
+      }
       if(!isDeepStrictEqual(existing,built)||normalizedMismatch){
         if(input.mode==="check")throw Error("selector generated execution IR is stale or missing: "+definitionFile);
         pendingIr.set(definitionFile,{bytes:JSON.stringify(built,null,2)+"\n",missing:!present});
@@ -150,10 +165,12 @@ export async function syncDeclarativeProductionEntries(input: {
       document=built;
     }else{
       if(hasIdentity)throw Error("identity.source.json requires its matching execution.source.json");
+      if(hasOracle)throw Error("oracle.json requires its matching execution.source.json with state.on 'oracle'");
       await regular(definitionFile);
-      document=JSON.parse(await readFile(definitionFile,"utf8"));
-      if((document as any)?.directState||(document as any)?.programs?.some((p:any)=>p.type!==undefined))
+      const rawDoc=JSON.parse(await readFile(definitionFile,"utf8"));
+      if((rawDoc as any)?.directState||(rawDoc as any)?.programs?.some((p:any)=>p.type!==undefined))
         throw Error('source-owned generated programs cannot replace missing authored source files');
+      document=rawDoc;
     }
     const entry = renderDeclarativeProductionEntry({ rootDirectory: root, productionDirectory: production,
       definitionFile, document });

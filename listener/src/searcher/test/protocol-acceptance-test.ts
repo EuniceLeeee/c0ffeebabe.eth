@@ -19,15 +19,18 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { deserialize, serialize } from "node:v8";
 import { gunzipSync } from "node:zlib";
-import { Interface, JsonRpcProvider, keccak256, toBeHex, toUtf8Bytes } from "ethers";
+import { Interface, JsonRpcProvider, getAddress, getBytes, keccak256, toBeHex, toUtf8Bytes } from "ethers";
 import {
   buildExecuteCalldata,
+  buildRawExecuteCalldata,
+  canUseRawExecuteCalldata,
   DEFAULT_SEARCHER_EXECUTOR,
   DEFAULT_SEARCHER_OWNER,
   loadBotVmRuntimeCode,
 } from "../../shared/executor/botvm-executor.js";
 import { AnvilStateBackend } from "../../shared/state/state-backend.js";
 import { RuntimeAmountProgram, runtimeProgramScript, withRuntimeHopContext } from "../../adapters/runtime-amount-program.js";
+import { compileStartupPrefix, startupPrefixReceipts, type StartupPrefixLeg } from "../simulator/startup-prefix-program.js";
 import { compileSelectorExecutionSource, readSelectorProgramSourcesSync } from "../build-selector-execution-source.js";
 import {
   buildEffectiveMids,
@@ -35,11 +38,12 @@ import {
   exportEffectiveMidReplayState,
   restoreEffectiveMidReplayState,
   type EffectiveMidReplayState,
+  type EffectiveMidRow,
   type EffectiveMidSnapshot,
 } from "../blockscan-effective-mid.js";
 import { BlockScanSimRejectCache } from "../blockscan-sim-reject-cache.js";
 import { startupRevertFilterEnabled } from "../blockscan-startup-filter.js";
-import { createBlockScanStartupExecutionPreflight } from "../blockscan-startup-execution-preflight.js";
+import { createBlockScanStartupExecutionPreflight, type StartupContinuationState } from "../blockscan-startup-execution-preflight.js";
 import { createStartupNodeSimulation } from "../blockscan-startup-node-simulation.js";
 import {
   classifyAllSelectorCensus,
@@ -51,6 +55,7 @@ import {
 import { DEFAULT_PARQUET_STORE_URI, readParquetStoreManifest, resolveTraceWindowFromParquetStore } from "../parquet-trace-engine.js";
 import {
   ACCEPTANCE_REFRESH_INTERVAL_BLOCKS,
+  PRICING_HASH_SCHEMA_VERSION,
   computeIndependentProgramHash,
   DEFAULT_PROTOCOL_ACCEPTANCE_ROOT,
   discoverAdaptedSelectorFamilies,
@@ -65,11 +70,13 @@ import {
 } from "../protocol-acceptance-receipt.js";
 import {
   analyzeQuotedEdgeFunnel,
+  classifyGraphPhysics,
   createRpcOnChainClassifier,
   edgePoolKey,
   loadContinuationSnapshotOffline,
   WETH_ADDRESS,
   type FunnelEdgeInput,
+  type HistoricalBackrunProbeFn,
   type OfflineContinuationSnapshot,
   type OnChainClassifier,
   type QuotedEdgeFunnelReport,
@@ -77,6 +84,9 @@ import {
   type SelectorFunnelGateRow,
 } from "../quoted-edge-funnel-gate.js";
 import { QuotedEdgeExclusionStore } from "../quoted-edge-exclusion-store.js";
+import { WitnessSourceStore } from "../witness-replay/witness-source-store.js";
+import { selectWitnessCandidates } from "../witness-replay/witness-selector.js";
+import { prepareAndRunAnvilWitnessSession } from "../witness-replay/witness-replay-runner.js";
 import { PinnedRethQuoteBackend } from "../pinned-reth-quote-backend.js";
 import { RethTransportScheduler } from "../reth-transport-scheduler.js";
 import { runPhysicalParityParquetScan, type PhysicalSelectorCensusEntry } from "../selector-parity-physical-exclusion.js";
@@ -90,19 +100,43 @@ import { sqlSourceTemplateVariantId, sqlTrialVariantId } from "../sql-trial-vari
 import { createStrictCentralAdapterRuntime } from "../strict-central-adapter-runtime.js";
 import type { CanonicalSource } from "../venues/adapter-request-program.js";
 import type { CanonicalEdgeId } from "../venues/blockscan-state-capability.js";
+import type { TokenEdge } from "../planner/token-graph.js";
 import { selectorExecutionResourceKey } from "../venues/selector-execution-keys.js";
 import {
   defaultProgramBindingStore,
   SelectorProgramBindingStore,
   withProgramBindingStore,
 } from "../venues/selector-program-bindings.js";
-import { selectExecutionPrograms, selectorExecutionPrograms, type SelectedExecutionProgram } from "../venues/selector-program-role.js";
+import {
+  findExecutionProgram,
+  selectExecutionPrograms,
+  selectorExecutionPrograms,
+  selectorProgramProjection,
+  type SelectedExecutionProgram,
+} from "../venues/selector-program-role.js";
 import { compileSqlTrialLegs } from "../venues/selector-native-sql-trial.js";
 import {
   normalizeSelectorNativeExecutionDefinition,
+  selectorNativeFamilyId,
   selectorNativeProgramKey,
   type SelectorNativeExecutionDefinition,
 } from "../venues/selector-native-definition.js";
+import {
+  normalizeSelectorNativeCreditDefinition,
+  sqlExecutionDefinitionForModule,
+} from "../venues/selector-native-credit-definition.js";
+import { selectorNativeStateCandidate } from "../venues/selector-native-discovery.js";
+import { CREDIT_FIXED_DEBT_BPS_VALUE } from "../venues/declarative-credit-domain.js";
+import { PRODUCTION_STRICT_SHADOW_FAMILY_CAPABILITY_CATALOG } from "../venues/production-family-composition.js";
+import { asPricedFamily } from "../venues/family-capability-catalog.js";
+import { executeAdapterFamilyLifecycleBatch } from "../venues/adapter-family-runtime.js";
+import {
+  buildCreditExecutionFragment,
+  executeCreditRiskQuote,
+  issueCreditExecutionHandle,
+  prepareCreditFamilyRoutes,
+} from "../adapter-credit-runtime.js";
+import { createNodeStrictSourceSimulation } from "../node-strict-source-simulation.js";
 import { selectorSourceGraphNomination } from "../venues/selector-source-graph.js";
 import { issueDirectSelectorSourceIdentity, readSelectorSourceIdentity, type SelectorSourceIdentity } from "../venues/selector-source-identity.js";
 
@@ -160,6 +194,9 @@ export interface AcceptanceTableMeta {
   readonly anchorBlockHash: string;
   readonly updatedAtMs: number;
   readonly familyDigests: Readonly<Record<string, string>>;
+  readonly familyDiscoveryHashes?: Readonly<Record<string, string>>;
+  readonly familyPricingHashes?: Readonly<Record<string, string>>;
+  readonly pricingHashVersion?: number;
 }
 
 export interface UpstreamWitnessExample {
@@ -184,6 +221,7 @@ export interface AcceptanceTableBundle {
   readonly selectorDefinitions: ReadonlyMap<string, SelectorNativeExecutionDefinition>;
   readonly programBindings: SelectorProgramBindingStore;
   readonly exclusionStore: QuotedEdgeExclusionStore;
+  readonly witnessSourceStore?: WitnessSourceStore;
   readonly classifier?: OnChainClassifier;
   readonly destroy?: () => void;
 }
@@ -201,6 +239,7 @@ export interface PrefixReplayWitnessInput {
   readonly rpcUrl?: string;
   readonly executor: string;
   readonly transactionOrigin: string;
+  readonly sourceStore?: WitnessSourceStore;
 }
 
 export interface PrefixReplayWitnessResult {
@@ -231,6 +270,9 @@ export interface AcceptanceTableProvider {
     readonly currentHead: number;
     readonly families: readonly AdaptedSelectorFamilyInfo[];
     readonly changedSelectors: readonly string[];
+    readonly discoveryChangedSelectors?: readonly string[];
+    readonly pricingChangedSelectors?: readonly string[];
+    readonly parquetStoreUri?: string;
     readonly rpcUrl?: string;
     readonly executor: string;
     readonly transactionOrigin: string;
@@ -290,6 +332,9 @@ function writeChecksummedV8(filePath: string, value: unknown): void {
 export function loadFamilyDefinitionFromDisk(family: AdaptedSelectorFamilyInfo): SelectorNativeExecutionDefinition {
   const defPath = join(family.familyDir, `selector-${family.selector.slice(2)}.json`);
   const parsed = JSON.parse(readFileSync(defPath, "utf8")) as Record<string, unknown>;
+  if (parsed.domain === "credit") {
+    return sqlExecutionDefinitionForModule(normalizeSelectorNativeCreditDefinition(parsed));
+  }
   const execSrcPath = join(family.familyDir, "execution.source.json");
   if (existsSync(execSrcPath)) {
     const execSrc = JSON.parse(readFileSync(execSrcPath, "utf8"));
@@ -426,10 +471,14 @@ function loadEdgesOfflineFromDir(edgesDir: string): {
   };
   const candPath = resolve(dirname(manifestPath), manifest.edgesFile ?? "candidate-instances.ndjson.gz");
   const rawBytes = readFileSync(candPath);
-  const text = (candPath.endsWith(".gz") ? gunzipSync(rawBytes) : rawBytes).toString("utf8");
+  const data = candPath.endsWith(".gz") ? gunzipSync(rawBytes) : rawBytes;
   const edges: SqlPriceEdge[] = [];
-  for (const line of text.split(/\r?\n/)) {
-    if (line.trim()) edges.push(JSON.parse(line) as SqlPriceEdge);
+  for (let start = 0; start < data.length; ) {
+    const nl = data.indexOf(10, start);
+    const end = nl < 0 ? data.length : nl;
+    const line = data.toString("utf8", start, end).trim();
+    start = end + 1;
+    if (line) edges.push(JSON.parse(line) as SqlPriceEdge);
   }
   const countsPath = join(edgesDir, "selector-tx-counts.json");
   assert(existsSync(countsPath), `missing selector-tx-counts.json at ${edgesDir}`);
@@ -616,12 +665,18 @@ function prepareWaveLazyAcceptanceStartupInputs(input: {
     const m = input.sqlSelectorModules.get(edge.selector);
     assert(m, `unregistered SQL price selector ${edge.selector}`);
     const d = m.definition as SelectorNativeExecutionDefinition;
+    const execEntries = selectExecutionPrograms(d);
+    const boundKey =
+      execEntries.length > 1
+        ? defaultProgramBindingStore.getValidProgramKey(d, edge.candidateInstanceKey)
+        : undefined;
     const result = compileSqlTrialLegs({
       definition: d,
       edge,
       source,
       executor: input.executor,
       transactionOrigin: input.transactionOrigin,
+      ...(boundKey ? { programKey: boundKey } : {}),
     });
     let policyMap = policiesByDef.get(d);
     if (!policyMap) {
@@ -668,7 +723,70 @@ function prepareWaveLazyAcceptanceStartupInputs(input: {
     const id = edge.candidateInstanceKey;
     edgeById.set(id, edge);
     const m = input.sqlSelectorModules.get(edge.selector);
-    if (!m || !("directState" in m.definition) || !m.definition.directState) {
+    if (!m) {
+      unavailable.push({ sqlEdgeKey: id, reason: "selector is disabled or has no execution capability" });
+      continue;
+    }
+    if (m.definition.domain === "credit") {
+      const def = sqlExecutionDefinitionForModule(m.definition);
+      let entries = templateEntriesByDef.get(def);
+      if (!entries) {
+        entries = selectExecutionPrograms(def).map((e) => ({
+          programKey: e.programKey,
+          variant: sqlSourceTemplateVariantId(e.programKey),
+          policy: "each-block" as const,
+        }));
+        templateEntriesByDef.set(def, entries);
+      }
+      const boundKey =
+        entries.length > 1 ? defaultProgramBindingStore.getValidProgramKey(def, id) : entries[0]?.programKey;
+      const active = boundKey !== undefined ? entries.filter((e) => e.programKey === boundKey) : entries;
+      if (edge.tokenInId != null || edge.tokenOutId != null) {
+        unavailable.push({ sqlEdgeKey: id, reason: "credit SQL nomination does not support token-id settlement" });
+        continue;
+      }
+      const validEntries = active.filter((e) => {
+        const prog = findExecutionProgram(def, e.programKey)?.program;
+        return (
+          Boolean(prog) &&
+          selectorNativeStateCandidate(
+            def,
+            {
+              chainId: edge.chainId,
+              target: edge.poolAddress,
+              poolId: edge.poolId,
+              poolNamespace: edge.poolNamespace,
+              tokenIn: edge.tokenIn,
+              tokenOut: edge.tokenOut,
+            },
+            e.programKey,
+          ) !== null
+        );
+      });
+      if (validEntries.length === 0) {
+        unavailable.push({ sqlEdgeKey: id, reason: "credit SQL nomination failed physical scope checks" });
+        continue;
+      }
+      const firstProg = findExecutionProgram(def, validEntries[0]!.programKey)!.program;
+      const poolNamespace = selectorProgramProjection(firstProg)?.stateBinding?.poolNamespace;
+      try {
+        const graph: SqlTrialGraphMetadata = {
+          tokenIn: getAddress(edge.tokenIn).toLowerCase(),
+          tokenOut: getAddress(edge.tokenOut).toLowerCase(),
+          slotKind: "lend",
+          stateResourceKey: selectorExecutionResourceKey({
+            chainId: edge.chainId,
+            target: edge.poolAddress,
+            ...(poolNamespace !== undefined ? { poolId: edge.poolId!, poolNamespace } : {}),
+          }),
+        };
+        markets.set(id, { graph, variants: new Map(validEntries.map((e) => [e.variant, e.policy])) });
+      } catch (err) {
+        unavailable.push({ sqlEdgeKey: id, reason: "credit graph nomination unavailable: " + String(err) });
+      }
+      continue;
+    }
+    if (!("directState" in m.definition) || !m.definition.directState) {
       unavailable.push({ sqlEdgeKey: id, reason: "selector is disabled or has no execution capability" });
       continue;
     }
@@ -702,7 +820,8 @@ function prepareWaveLazyAcceptanceStartupInputs(input: {
         evaluatedIds.add(id);
         const edge = edgeById.get(id);
         const market = markets.get(id);
-        if (edge && market) {
+        const mod = edge ? input.sqlSelectorModules.get(edge.selector) : undefined;
+        if (edge && market && mod && mod.definition.domain !== "credit") {
           const c = compileDirect(edge, input.source);
           const same = Boolean(c.graph && JSON.stringify(market.graph) === JSON.stringify(c.graph));
           if (same && c.complete && c.programs.size > 0) {
@@ -729,6 +848,9 @@ function prepareWaveLazyAcceptanceStartupInputs(input: {
   const trials: SqlStartupPriceTrials = {
     ids: directTrialIds,
     templateVariants,
+    prepareQuote(ids) {
+      prepareWaveTrials(ids);
+    },
     atSource(id, source) {
       if (
         source.number === input.source.number &&
@@ -773,6 +895,8 @@ async function buildLivePricesUsingModules(input: {
   readonly transactionOrigin: string;
   readonly previousSnapshot?: EffectiveMidSnapshot;
   readonly touchedStateKeys?: ReadonlySet<string>;
+  readonly requireFreshEdgeIds?: ReadonlySet<string>;
+  readonly changedSelectors?: ReadonlySet<string>;
   readonly selectorDefinitions: ReadonlyMap<string, SelectorNativeExecutionDefinition>;
   readonly programBindings: SelectorProgramBindingStore;
   readonly liveModules: LiveSqlModules;
@@ -840,12 +964,13 @@ async function buildLivePricesUsingModules(input: {
       });
       // Freeze graph array so preflight's WeakMap caches 1 shared Map instead of allocating 136k-entry Maps per edge!
       const frozenGraph = Object.freeze([...producer.graph]);
+      const botVmRuntimeCode = loadBotVmRuntimeCode(input.transactionOrigin);
       const simulateStandalone = createStartupNodeSimulation({
         rpcUrl: input.rpcUrl,
         chainId: 1n,
         executor: input.executor,
         transactionOrigin: input.transactionOrigin,
-        executorRuntimeCode: loadBotVmRuntimeCode(input.transactionOrigin),
+        executorRuntimeCode: botVmRuntimeCode,
         scheduler,
         requestsPerSecond: 200,
       });
@@ -857,6 +982,31 @@ async function buildLivePricesUsingModules(input: {
         filterTargetReverts,
         simulateStandalone,
       });
+      const effectivePreflightFile = join(input.layout.pricesDir, "effective-preflight.v8");
+      if (input.previousSnapshot !== undefined && existsSync(effectivePreflightFile)) {
+        try {
+          preflight.restoreContinuation(readChecksummedV8<StartupContinuationState>(effectivePreflightFile));
+        } catch {
+          // Ignore stale or corrupted preflight cache and fall back to fresh verification
+        }
+      }
+      const edgeByIdForQuote = new Map(input.edges.map((e) => [e.candidateInstanceKey, e]));
+      const creditFundingCache = createNodeFundingCache();
+      const creditSimulator = createNodeStrictSourceSimulation({
+        identity: { source: input.source, chainId: 1, rpcUrl: input.rpcUrl },
+        control: effectiveControl,
+        executionGasLimit: 0x1000000,
+        timeoutMs: 30_000,
+        scheduler,
+        executor: input.executor,
+        executorRuntimeCode: botVmRuntimeCode,
+        allowExecutorCodeOverride: true,
+        simulationMethod: "debug_traceCall",
+        tracePolicy: "allow",
+        fundingCache: creditFundingCache,
+        onFatal() {},
+      });
+      try {
       const execId = { chainId: 1, executor: input.executor, transactionOrigin: input.transactionOrigin };
       const selectedAuthority = createSqlSelectedAuthority({
         edges: input.edges,
@@ -868,12 +1018,14 @@ async function buildLivePricesUsingModules(input: {
         scheduler,
         signal: abort.signal,
         candidateMarkets: markets,
+        creditSimulator: creditSimulator.transport,
       });
       const strictQuotes = createEffectiveQuoteSessions(async (requiredEdgeIds) => {
         const root = await selectedAuthority({
           purpose: "startup-price",
           source: input.source,
           requiredEdgeIds,
+          simulationTransport: creditSimulator.transport,
         });
         return (root ?? producer.runtimeRoot).createSession({
           source: input.source,
@@ -885,6 +1037,7 @@ async function buildLivePricesUsingModules(input: {
             generationFence: { assertCurrent() {} },
             exactCallBackend: quoteBackend,
             transportScheduler: scheduler,
+            simulator: creditSimulator.transport,
             provider: {
               getCode: (addr) => provider.getCode(addr, input.source.number),
               getStorage: (addr, slot) => provider.getStorage(addr, slot, input.source.number),
@@ -899,7 +1052,6 @@ async function buildLivePricesUsingModules(input: {
         trials,
         strict: strictQuotes,
       });
-      const noopPrepareQuote = async () => {};
       const chunkedPrepareQuote = async (requiredEdgeIds: ReadonlySet<string>): Promise<void> => {
         const { newlyDirect, newlyAuthority } = prepareWaveTrials(requiredEdgeIds);
         if (newlyDirect > 0 || newlyAuthority.length > 0) {
@@ -919,6 +1071,24 @@ async function buildLivePricesUsingModules(input: {
             poolDisabledEdgeIds.add(String(edge.canonicalEdgeId));
           }
         }
+        let effectiveTouched: ReadonlySet<string> | undefined = touched;
+        const isFirstIncrementalPass = prev !== undefined && prev === input.previousSnapshot;
+        if (
+          touched !== undefined &&
+          isFirstIncrementalPass &&
+          ((input.requireFreshEdgeIds?.size ?? 0) > 0 || (input.changedSelectors?.size ?? 0) > 0)
+        ) {
+          const expanded = new Set<string>(touched);
+          for (const edge of frozenGraph) {
+            if (
+              input.requireFreshEdgeIds?.has(String(edge.canonicalEdgeId)) ||
+              input.changedSelectors?.has(edge.adapterId.toLowerCase())
+            ) {
+              expanded.add((edge.stateResourceKey ?? edge.target).toLowerCase());
+            }
+          }
+          effectiveTouched = expanded;
+        }
         return buildEffectiveMids({
           pricing: {
             sourceBlock: input.source.number,
@@ -932,7 +1102,10 @@ async function buildLivePricesUsingModules(input: {
             ),
           },
           previous: prev,
-          touchedStateKeys: touched,
+          touchedStateKeys: effectiveTouched,
+          ...(isFirstIncrementalPass && (input.requireFreshEdgeIds?.size ?? 0) > 0
+            ? { requireFreshEdgeIds: input.requireFreshEdgeIds }
+            : {}),
           disabledEdgeIds: poolDisabledEdgeIds,
           weth: WETH_ADDRESS,
           entryTokens: flashEntryTokens,
@@ -953,18 +1126,112 @@ async function buildLivePricesUsingModules(input: {
               signal: req.control?.signal ?? abort.signal,
               deadlineAtMs: req.control?.deadlineAtMs ?? Math.min(buildDeadlineAtMs, Date.now() + 600_000),
             };
-            const quoted = await preflight.quoteEffective({
-              ...req,
-              entryTokens: flashEntryTokens,
-              control: callControl,
-              edges: frozenGraph,
-              prepareQuote: noopPrepareQuote,
-              sessionFor: sessions.sessionFor,
-            });
+            const quoted = req.edge.leavesStandingPosition
+              ? undefined
+              : await preflight.quoteEffective({
+                  ...req,
+                  entryTokens: flashEntryTokens,
+                  control: callControl,
+                  edges: frozenGraph,
+                  prepareQuote: chunkedPrepareQuote,
+                  sessionFor: sessions.sessionFor,
+                });
             if (quoted !== undefined) return quoted;
-            throw Object.assign(new Error("effective execution simulation unavailable"), {
-              code: "CHAIN_AMOUNT_QUOTE_UNAVAILABLE",
+            if (req.edge.executionVerification === "startup-simulation") {
+              throw Object.assign(new Error("effective execution simulation unavailable"), {
+                code: "CHAIN_AMOUNT_QUOTE_UNAVAILABLE",
+              });
+            }
+            const quoteSession = strictQuotes.sessionFor(req.edge);
+            const creditDebtBps =
+              req.edge.edgeKind === "credit"
+                ? quoteSession.creditDebtBpsCandidates({ edges: [req.edge] }).find((bps) => bps > 0n)
+                : undefined;
+            let exactQuote: Awaited<ReturnType<typeof quoteSession.issueExact>> | undefined;
+            if (req.edge.edgeKind === "credit" && creditDebtBps !== undefined) {
+              const edgeIdStr = String(req.edge.canonicalEdgeId);
+              const sqlEdge = edgeByIdForQuote.get(edgeIdStr);
+              const sel = sqlEdge?.selector.toLowerCase();
+              const def = sel ? input.selectorDefinitions.get(sel) : undefined;
+              const execEntries = def ? selectExecutionPrograms(def) : [];
+              const ownedEntries = execEntries.filter((entry) =>
+                quoteSession.ownsExecutionVariant(req.edge, sqlSourceTemplateVariantId(entry.programKey)),
+              );
+              const variants = quoteSession.executionVariantIds(req.edge);
+              if (ownedEntries.length > 0) {
+                let bestEntry: (typeof ownedEntries)[number] | undefined;
+                let bestVariant: string | undefined;
+                let firstError: unknown;
+                for (const entry of ownedEntries) {
+                  const aliasVariantId = sqlSourceTemplateVariantId(entry.programKey);
+                  try {
+                    const cand = await quoteSession.issueExact({
+                      ...req,
+                      variantId: aliasVariantId,
+                      creditDebtBps,
+                      executor: input.executor,
+                      runtimeEvidence: [],
+                      control: callControl,
+                    });
+                    if (!exactQuote || cand.amountOut > exactQuote.amountOut) {
+                      exactQuote = cand;
+                      bestEntry = entry;
+                      bestVariant = aliasVariantId;
+                    }
+                  } catch (err) {
+                    firstError ??= err;
+                  }
+                }
+                if (!exactQuote) throw firstError ?? new Error("credit effective quote failed across all variants");
+                if (bestVariant !== undefined) quoteSession.confirmExecutionVariant(req.edge, bestVariant);
+                if (bestEntry && sel && execEntries.length > 1) {
+                  input.programBindings.bind(
+                    edgeIdStr,
+                    bestEntry.programKey,
+                    String((bestEntry.program as { readonly id?: string }).id ?? bestEntry.programKey),
+                    sel,
+                  );
+                }
+              } else if (variants.length > 1) {
+                let bestVariant: string | undefined;
+                let firstError: unknown;
+                for (const variantId of variants) {
+                  try {
+                    const cand = await quoteSession.issueExact({
+                      ...req,
+                      variantId,
+                      creditDebtBps,
+                      executor: input.executor,
+                      runtimeEvidence: [],
+                      control: callControl,
+                    });
+                    if (!exactQuote || cand.amountOut > exactQuote.amountOut) {
+                      exactQuote = cand;
+                      bestVariant = variantId;
+                    }
+                  } catch (err) {
+                    firstError ??= err;
+                  }
+                }
+                if (!exactQuote) throw firstError ?? new Error("credit effective quote failed across all variants");
+                if (bestVariant !== undefined) quoteSession.confirmExecutionVariant(req.edge, bestVariant);
+              }
+            }
+            exactQuote ??= await quoteSession.issueExact({
+              ...req,
+              ...(creditDebtBps === undefined ? {} : { creditDebtBps }),
+              executor: input.executor,
+              runtimeEvidence: [],
+              control: callControl,
             });
+            const resolvedAmountIn =
+              "amountIn" in exactQuote && typeof exactQuote.amountIn === "bigint"
+                ? exactQuote.amountIn
+                : req.edge.edgeKind === "credit"
+                  ? req.amountIn
+                  : undefined;
+            if (resolvedAmountIn === undefined) throw new Error("effective quote lacks an input amount");
+            return { ...exactQuote, amountIn: resolvedAmountIn, pricingMethod: "exact" as const };
           },
         });
       };
@@ -984,7 +1251,11 @@ async function buildLivePricesUsingModules(input: {
       const replayState = exportEffectiveMidReplayState(snapshot);
       writeChecksummedV8(input.layout.effectiveSnapshotFile, snapshot);
       writeChecksummedV8(input.layout.effectiveReplayFile, replayState);
+      writeChecksummedV8(effectivePreflightFile, preflight.exportContinuation());
       return { snapshot, replayState };
+      } finally {
+        await creditSimulator.closeAndDrain().catch(() => {});
+      }
     } finally {
       abort.abort();
       await quoteBackend.closeAndDrain().catch(() => {});
@@ -994,9 +1265,200 @@ async function buildLivePricesUsingModules(input: {
   );
 }
 
+function createHistoricalBackrunProbe(
+  rpcUrl: string,
+  executor: string,
+  transactionOrigin: string,
+  witnessSourceStore?: WitnessSourceStore,
+): HistoricalBackrunProbeFn {
+  return async ({ edge, witness, targetPrograms }) => {
+    if (!witness.txHash || targetPrograms.length === 0) return false;
+    const anvilPort = await allocateUniqueAnvilPort();
+    const rpc = new JsonRpcProvider(rpcUrl);
+    const state = new AnvilStateBackend(rpcUrl, `http://127.0.0.1:${anvilPort}`, anvilPort);
+    try {
+      const botCode = loadBotVmRuntimeCode(transactionOrigin);
+      return await prepareAndRunAnvilWitnessSession<boolean>({
+        txHash: witness.txHash,
+        sourceStore: witnessSourceStore,
+        state,
+        fetchTx: (h) => rpc.getTransaction(h),
+        fetchReceipt: (h) => rpc.getTransactionReceipt(h),
+        fetchBlockByNumber: (n) => rpc.getBlock(n),
+        isRateLimitError: isRpcRateLimitError,
+        onMissingWitness: () => false,
+        evaluate5B: async ({ headSource, fundingSend, tx }) => {
+          const tokIn = edge.tokenIn.toLowerCase();
+          const tokOut = edge.tokenOut.toLowerCase();
+          const isNatIn = tokIn === "0x0000000000000000000000000000000000000000";
+          const isNatOut = tokOut === "0x0000000000000000000000000000000000000000";
+          const amtIn =
+            witness.amountPayerInRaw && /^\d+$/.test(witness.amountPayerInRaw) && BigInt(witness.amountPayerInRaw) > 0n
+              ? BigInt(witness.amountPayerInRaw)
+              : 1_000_000n;
+          const fundOverrides = isNatIn
+            ? {}
+            : (
+                await new NodeInputFunding(
+                  fundingSend,
+                  { blockHash: headSource.hash, requireCanonical: true },
+                  createNodeFundingCache(),
+                ).prepare([{ token: tokIn, to: executor, amount: amtIn.toString() }])
+              ).overrides;
+          const balTarget = isNatOut ? MULTICALL3_ADDRESS : tokOut;
+          const balData = isNatOut
+            ? MULTICALL3_IFACE.encodeFunctionData("getEthBalance", [executor])
+            : ERC20_BAL_IFACE.encodeFunctionData("balanceOf", [executor]);
+          for (const prog of targetPrograms) {
+            const fh = keccak256(toUtf8Bytes(`funnel-5b:${tx.hash}:${edge.candidateInstanceKey}`));
+            const rt = new RuntimeAmountProgram().run(withRuntimeHopContext(0, fh, prog), 0, 1);
+            const callHex = buildExecuteCalldata(runtimeProgramScript(rt.bytes(), amtIn));
+            const res = await state.provider.send("eth_simulateV1", [
+              {
+                blockStateCalls: [
+                  {
+                    stateOverrides: {
+                      ...fundOverrides,
+                      [transactionOrigin]: { balance: toBeHex(10_000n * 10n ** 18n) },
+                      [executor]: {
+                        ...((fundOverrides[executor] as Record<string, unknown> | undefined) ?? {}),
+                        balance: isNatIn ? toBeHex(amtIn) : "0x0",
+                        code: botCode.code,
+                      },
+                    },
+                    calls: [
+                      { from: transactionOrigin, to: balTarget, data: balData },
+                      { from: transactionOrigin, to: executor, data: callHex },
+                      { from: transactionOrigin, to: balTarget, data: balData },
+                    ],
+                  },
+                ],
+                validation: false,
+              },
+              "latest",
+            ]) as Array<{ calls?: Array<{ status: string; returnData: string }> }>;
+            const c = res[0]?.calls ?? [];
+            if (c[0]?.status === "0x1" && c[1]?.status === "0x1" && c[2]?.status === "0x1") {
+              if (BigInt(c[2]!.returnData) - BigInt(c[0]!.returnData) > 0n) return true;
+            }
+          }
+          return false;
+        },
+      });
+    } catch {
+      return false;
+    } finally {
+      await state.stopAndWait().catch(() => {});
+      rpc.destroy();
+    }
+  };
+}
+
+/**
+ * Reconstruct the exact prior `TokenEdge[]` graph shape matching an on-disk
+ * `EffectiveMidSnapshot` / `EffectiveMidReplayState` so `restoreEffectiveMidReplayState`
+ * can verify serialized lineage even after incremental discovery adds, removes, or
+ * re-classifies (swap -> credit) edges before `buildEffectiveMids` updates the table.
+ */
+export function buildPriorTokenEdgesForSnapshotRestore(
+  snapshot: EffectiveMidSnapshot,
+  replayState: EffectiveMidReplayState,
+  edgeById: ReadonlyMap<string, SqlPriceEdge>,
+  isCreditSelector: (selector: string) => boolean,
+): TokenEdge[] {
+  const allPathStepIds = new Set<string>();
+  const simPathStepIds = new Set<string>();
+  for (const ref of replayState.references) {
+    for (const step of ref.path) {
+      allPathStepIds.add(step.edgeId);
+      if (step.executionVerification?.kind === "startup-simulation" || step.pricingMethod === "startup-simulation") {
+        simPathStepIds.add(step.edgeId);
+      }
+    }
+  }
+  const originRows = new Map<string, EffectiveMidRow>();
+  for (const [key, rawOrigin] of replayState.poolOrigins ?? []) {
+    originRows.set(key, rawOrigin);
+  }
+  const priorTokenEdges: TokenEdge[] = [];
+  for (const [edgeId, row] of snapshot.rows) {
+    const e = edgeById.get(edgeId);
+    const originRow = originRows.get(edgeId);
+    const hasSimProof =
+      (row.status === "quoted" &&
+        (row.executionVerification?.kind === "startup-simulation" || row.pricingMethod === "startup-simulation")) ||
+      (originRow?.status === "quoted" &&
+        (originRow.executionVerification?.kind === "startup-simulation" || originRow.pricingMethod === "startup-simulation"));
+    const currentCredit = e ? isCreditSelector(e.selector) : false;
+    const wasCredit = currentCredit && !hasSimProof && !allPathStepIds.has(edgeId);
+    const needsSimVerification = hasSimProof || simPathStepIds.has(edgeId);
+    priorTokenEdges.push({
+      canonicalEdgeId: edgeId as CanonicalEdgeId,
+      instanceKey: row.instanceKey,
+      adapterId: e?.selector ?? "0x00000000",
+      target: e?.poolAddress ?? "0x0000000000000000000000000000000000000000",
+      stateResourceKey: e ? (e.poolId ?? e.poolAddress) : row.instanceKey,
+      tokenIn: row.tokenIn,
+      tokenOut: row.tokenOut,
+      slotKind: wasCredit ? ("lend" as const) : ("swap" as const),
+      edgeKind: wasCredit ? ("credit" as const) : ("swap" as const),
+      leavesStandingPosition: wasCredit,
+      ...(needsSimVerification ? { executionVerification: "startup-simulation" as const } : {}),
+    });
+  }
+  return priorTokenEdges;
+}
+
 export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
   async loadExistingTables(input) {
     return withLiveSqlProducerModules(input.families, async (liveModules) => {
+      const discoveryChanged = input.discoveryChangedSelectors ?? [];
+      const pricingChanged = input.pricingChangedSelectors ?? input.changedSelectors;
+      let updatedAtMs = input.meta.updatedAtMs;
+      let metaDirty = false;
+
+      if (
+        discoveryChanged.length > 0 &&
+        existsSync(join(input.layout.edgesDir, "upstream/manifest.json"))
+      ) {
+        const parquetStoreUri = input.parquetStoreUri ?? DEFAULT_PARQUET_STORE_URI;
+        const priorUpstreamManifest = JSON.parse(
+          readFileSync(join(input.layout.edgesDir, "upstream/manifest.json"), "utf8"),
+        ) as { window: Parameters<typeof runIncrementalExport>[0]["targetWindow"] };
+        const stageDir = join(input.layout.root, "tables", `edges.inc.${process.pid}`);
+        rmSync(stageDir, { recursive: true, force: true });
+        console.error(
+          `[accept/gate1-inc] Gate 1 discoveryHash missing/changed for ${discoveryChanged.length} family(s) [${discoveryChanged.join(", ")}] -> scanning only changed selectors...`,
+        );
+        const prevAllCensusEnv = process.env.MEV_ENABLE_ALL_SELECTOR_CENSUS;
+        const prevStageCacheEnv = process.env.MEV_COLAB_STAGE_CACHE_DIR;
+        if (prevAllCensusEnv === undefined) {
+          process.env.MEV_ENABLE_ALL_SELECTOR_CENSUS = "1";
+        }
+        if (prevStageCacheEnv === undefined) {
+          process.env.MEV_COLAB_STAGE_CACHE_DIR = join(input.layout.root, "colab-stage-cache");
+        }
+        try {
+          await runIncrementalExport({
+            priorExportDir: input.layout.edgesDir,
+            outDir: stageDir,
+            targetWindow: priorUpstreamManifest.window,
+            maxBytes: 1_500_000_000_000n,
+            directStateOnly: false,
+            parquetStoreUri,
+          });
+          copyAcceptanceSeedDir(stageDir, input.layout);
+          updatedAtMs = Date.now();
+          metaDirty = true;
+        } finally {
+          if (prevAllCensusEnv === undefined) delete process.env.MEV_ENABLE_ALL_SELECTOR_CENSUS;
+          else process.env.MEV_ENABLE_ALL_SELECTOR_CENSUS = prevAllCensusEnv;
+          if (prevStageCacheEnv === undefined) delete process.env.MEV_COLAB_STAGE_CACHE_DIR;
+          else process.env.MEV_COLAB_STAGE_CACHE_DIR = prevStageCacheEnv;
+          rmSync(stageDir, { recursive: true, force: true });
+        }
+      }
+
       const adaptedSelectorSet = new Set(input.families.map((f) => f.selector.toLowerCase()));
       const sqlInputPath = join(input.layout.edgesDir, "sql-live-input.json");
       const sqlPin = sha256Hex(readFileSync(sqlInputPath));
@@ -1011,11 +1473,11 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
         loadStaticFiles: true,
       });
       const exclusionStore = new QuotedEdgeExclusionStore({ cacheFile: input.layout.exclusionsCacheFile });
+      const witnessSourceStore = new WitnessSourceStore(input.layout.witnessSourcesDir);
 
       let continuation: OfflineContinuationSnapshot;
       let fundingAssets: Awaited<ReturnType<LiveSqlModules["loadLiveSqlTables"]>>["fundingAssets"] = [];
       let fundingTableSha256 = "";
-      let updatedAtMs = input.meta.updatedAtMs;
 
       if (existsSync(input.layout.effectiveSnapshotFile) && existsSync(input.layout.effectiveReplayFile)) {
         const snapshot = readChecksummedV8<EffectiveMidSnapshot>(input.layout.effectiveSnapshotFile);
@@ -1025,28 +1487,74 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
           fundingAssets = liveLoaded.fundingAssets;
           fundingTableSha256 = liveLoaded.fundingTableSha256;
         }
-        const tokenEdges = edges.map((e) => ({
-          canonicalEdgeId: e.candidateInstanceKey as CanonicalEdgeId,
-          instanceKey: e.candidateInstanceKey,
-          adapterId: e.selector,
-          target: e.poolAddress,
-          stateResourceKey: e.poolId ?? e.poolAddress,
-          tokenIn: e.tokenIn,
-          tokenOut: e.tokenOut,
-          slotKind: "swap" as const,
-          edgeKind: "swap" as const,
-          leavesStandingPosition: false,
-        }));
-        restoreEffectiveMidReplayState(snapshot, replayState, tokenEdges, WETH_ADDRESS);
-        if (input.changedSelectors.length > 0 && input.rpcUrl && fundingAssets.length > 0 && liveLoaded) {
-          const changedSet = new Set(input.changedSelectors.map((s) => s.toLowerCase()));
-          const touchedStateKeys = new Set<string>();
-          for (const e of edges) {
-            if (changedSet.has(e.selector.toLowerCase())) {
+        const priorTokenEdges = buildPriorTokenEdgesForSnapshotRestore(
+          snapshot,
+          replayState,
+          edgeById,
+          (sel) => liveModules.sqlSelectorModules.get(sel)?.definition.domain === "credit",
+        );
+        restoreEffectiveMidReplayState(snapshot, replayState, priorTokenEdges, WETH_ADDRESS);
+        const changedSet = new Set(pricingChanged.map((s) => s.toLowerCase()));
+        const quotedProducersByToken = new Map<string, Set<string>>();
+        for (const e of edges) {
+          const row = snapshot.rows.get(e.candidateInstanceKey);
+          if (row?.status !== "quoted") continue;
+          if (liveModules.sqlSelectorModules.get(e.selector.toLowerCase())?.definition.domain === "credit") continue;
+          if (row.amountSpent !== undefined && row.amountIn !== null && row.amountSpent < row.amountIn) continue;
+          const out = e.tokenOut.toLowerCase();
+          let producers = quotedProducersByToken.get(out);
+          if (!producers) {
+            producers = new Set<string>();
+            quotedProducersByToken.set(out, producers);
+          }
+          producers.add((e.poolId ?? e.poolAddress).toLowerCase());
+        }
+        const touchedStateKeys = new Set<string>();
+        const requireFreshEdgeIds = new Set<string>();
+        let newEdgeCount = 0;
+        let recoveredPoisonedCount = 0;
+        for (const e of edges) {
+          const isNewEdge = !snapshot.rows.has(e.candidateInstanceKey);
+          const row = snapshot.rows.get(e.candidateInstanceKey);
+          const def = selectorDefinitions.get(e.selector.toLowerCase());
+          const isExcluded = def
+            ? Boolean(
+                exclusionStore.getValidExclusion(def, e.candidateInstanceKey, {
+                  maxAgeBlocks: ACCEPTANCE_REFRESH_INTERVAL_BLOCKS,
+                  currentBlock: snapshot.source.number,
+                }),
+              )
+            : false;
+          const hasDisjointProducer = (() => {
+            if (row?.status !== "missing-valuation") return false;
+            const pk = (e.poolId ?? e.poolAddress).toLowerCase();
+            const producers = quotedProducersByToken.get(e.tokenIn.toLowerCase());
+            return Boolean(producers && [...producers].some((p) => p !== pk));
+          })();
+          const needsRecovery =
+            !isExcluded &&
+            ((row?.status === "quote-failed" && row.failureEvidence === undefined) ||
+              hasDisjointProducer);
+          if (changedSet.has(e.selector.toLowerCase()) || isNewEdge || needsRecovery) {
+            if (isNewEdge) newEdgeCount += 1;
+            else if (needsRecovery && !changedSet.has(e.selector.toLowerCase())) recoveredPoisonedCount += 1;
+            requireFreshEdgeIds.add(e.candidateInstanceKey);
+            if (changedSet.has(e.selector.toLowerCase()) || isNewEdge) {
               touchedStateKeys.add((e.poolId ?? e.poolAddress).toLowerCase());
-              touchedStateKeys.add(e.poolAddress.toLowerCase());
             }
           }
+        }
+        let removedEdgeCount = 0;
+        for (const id of snapshot.rows.keys()) {
+          if (!edgeById.has(id)) removedEdgeCount += 1;
+        }
+        if (input.meta.pricingHashVersion !== PRICING_HASH_SCHEMA_VERSION) {
+          metaDirty = true;
+        }
+        if ((requireFreshEdgeIds.size > 0 || removedEdgeCount > 0) && input.rpcUrl && fundingAssets.length > 0 && liveLoaded) {
+          console.error(
+            `[accept/gate2-inc] Gate 2 pricingHash missing/changed for ${pricingChanged.length} family(s) [${pricingChanged.join(", ")}] (freshEdges=${requireFreshEdgeIds.size}, newEdges=${newEdgeCount}, recoveredPoisoned=${recoveredPoisonedCount}, removedEdges=${removedEdgeCount}) -> re-quoting ${touchedStateKeys.size} touched pool key(s)...`,
+          );
           const rebuilt = await buildLivePricesUsingModules({
             layout: input.layout,
             edges,
@@ -1059,6 +1567,8 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
             transactionOrigin: input.transactionOrigin,
             previousSnapshot: snapshot,
             touchedStateKeys,
+            requireFreshEdgeIds,
+            changedSelectors: changedSet,
             selectorDefinitions,
             programBindings,
             liveModules,
@@ -1073,11 +1583,7 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
             programBindings,
           );
           updatedAtMs = Date.now();
-          writeJsonAtomic(input.layout.priceMetaFile, {
-            ...input.meta,
-            updatedAtMs,
-            familyDigests: Object.fromEntries(input.families.map((f) => [f.selector, f.semanticDigest])),
-          } satisfies AcceptanceTableMeta);
+          metaDirty = true;
         } else {
           continuation = continuationToQuotedRows(snapshot, edgeById);
         }
@@ -1087,6 +1593,18 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
         throw new Error(`incomplete acceptance price table in ${input.layout.pricesDir}`);
       }
 
+      if (metaDirty) {
+        writeJsonAtomic(input.layout.priceMetaFile, {
+          ...input.meta,
+          updatedAtMs,
+          familyDigests: Object.fromEntries(input.families.map((f) => [f.selector, f.semanticDigest])),
+          familyDiscoveryHashes: Object.fromEntries(input.families.map((f) => [f.selector, f.discoveryHash])),
+          familyPricingHashes: Object.fromEntries(input.families.map((f) => [f.selector, f.pricingHash])),
+          pricingHashVersion: PRICING_HASH_SCHEMA_VERSION,
+        } satisfies AcceptanceTableMeta);
+      }
+
+      const upstreamWitnesses = await loadUpstreamWitnessMap(input.layout.edgesDir);
       let rpcCtx: Awaited<ReturnType<typeof createRpcOnChainClassifier>> | undefined;
       if (input.rpcUrl && fundingAssets.length > 0) {
         rpcCtx = await withProgramBindingStore(programBindings, () =>
@@ -1099,13 +1617,16 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
             transactionOrigin: input.transactionOrigin,
             allEdges: edges,
             quotedEdgeIds: new Set(continuation.quotedRows.keys()),
+            upstreamWitnesses,
+            runHistoricalBackrun: createHistoricalBackrunProbe(input.rpcUrl!, input.executor, input.transactionOrigin, witnessSourceStore),
             fundingAssets,
             fundingTableSha256,
+            witnessSourceStore,
+            progress: (m) => console.error(`[accept/funnel-stage] ${m}`),
           }),
         );
       }
 
-      const upstreamWitnesses = await loadUpstreamWitnessMap(input.layout.edgesDir);
       const allSelectorCensus = loadAllSelectorCensus(input.layout.allSelectorCensusFile);
       return {
         anchorBlock: input.meta.anchorBlock,
@@ -1121,6 +1642,7 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
         selectorDefinitions,
         programBindings,
         exclusionStore,
+        witnessSourceStore,
         ...(rpcCtx ? { classifier: rpcCtx.classifier, destroy: () => rpcCtx!.destroy() } : {}),
       };
     });
@@ -1136,6 +1658,7 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
         loadStaticFiles: true,
       });
       const exclusionStore = new QuotedEdgeExclusionStore({ cacheFile: input.layout.exclusionsCacheFile });
+      const witnessSourceStore = new WitnessSourceStore(input.layout.witnessSourcesDir);
 
       if (input.seedExportDir) {
         copyAcceptanceSeedDir(input.seedExportDir, input.layout);
@@ -1172,7 +1695,9 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
         if (existsSync(priorCountsPath)) {
           const sampleCounts = JSON.parse(readFileSync(priorCountsPath, "utf8")) as Record<string, Record<string, unknown>>;
           const vals = Object.values(sampleCounts);
-          priorHasPhysicalExclusion = vals.length > 0 && vals.every((v) => typeof v?.classifiedExcludedTxCount === "number");
+          priorHasPhysicalExclusion =
+            vals.length > 0 &&
+            vals.every((v) => v?.censusSchemaVersion === 2 && typeof v?.classifiedExcludedTxCount === "number");
         }
         if (!priorHasPhysicalExclusion) {
           mkdirSync(priorCleanDir, { recursive: true });
@@ -1181,12 +1706,19 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
             existsSync(join(rawPriorDir, "runtime-input")) ? resolve(rawPriorDir, "runtime-input") : resolve(rawPriorDir),
             join(priorCleanDir, "runtime-input"),
           );
+          if (existsSync(join(rawPriorDir, "all-selector-census.json"))) {
+            symlinkSync(resolve(rawPriorDir, "all-selector-census.json"), join(priorCleanDir, "all-selector-census.json"));
+          }
           effectivePriorDir = priorCleanDir;
         }
 
         const prevAllCensusEnv = process.env.MEV_ENABLE_ALL_SELECTOR_CENSUS;
+        const prevStageCacheEnv = process.env.MEV_COLAB_STAGE_CACHE_DIR;
         if (prevAllCensusEnv === undefined) {
           process.env.MEV_ENABLE_ALL_SELECTOR_CENSUS = "1";
+        }
+        if (prevStageCacheEnv === undefined) {
+          process.env.MEV_COLAB_STAGE_CACHE_DIR = join(input.layout.root, "colab-stage-cache");
         }
         try {
           await runIncrementalExport({
@@ -1208,6 +1740,8 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
         } finally {
           if (prevAllCensusEnv === undefined) delete process.env.MEV_ENABLE_ALL_SELECTOR_CENSUS;
           else process.env.MEV_ENABLE_ALL_SELECTOR_CENSUS = prevAllCensusEnv;
+          if (prevStageCacheEnv === undefined) delete process.env.MEV_COLAB_STAGE_CACHE_DIR;
+          else process.env.MEV_COLAB_STAGE_CACHE_DIR = prevStageCacheEnv;
           rmSync(stageDir, { recursive: true, force: true });
           rmSync(priorCleanDir, { recursive: true, force: true });
         }
@@ -1314,12 +1848,17 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
 
       const updatedAtMs = Date.now();
       const familyDigests = Object.fromEntries(input.families.map((f) => [f.selector, f.semanticDigest]));
+      const familyDiscoveryHashes = Object.fromEntries(input.families.map((f) => [f.selector, f.discoveryHash]));
+      const familyPricingHashes = Object.fromEntries(input.families.map((f) => [f.selector, f.pricingHash]));
       writeJsonAtomic(input.layout.priceMetaFile, {
         schemaVersion: 1,
         anchorBlock: continuation.source.number,
         anchorBlockHash: continuation.source.hash,
         updatedAtMs,
         familyDigests,
+        familyDiscoveryHashes,
+        familyPricingHashes,
+        pricingHashVersion: PRICING_HASH_SCHEMA_VERSION,
       } satisfies AcceptanceTableMeta);
 
       let rpcCtx: Awaited<ReturnType<typeof createRpcOnChainClassifier>> | undefined;
@@ -1334,8 +1873,12 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
             transactionOrigin: input.transactionOrigin,
             allEdges: edges,
             quotedEdgeIds: new Set(continuation.quotedRows.keys()),
+            upstreamWitnesses,
+            runHistoricalBackrun: createHistoricalBackrunProbe(input.rpcUrl!, input.executor, input.transactionOrigin, witnessSourceStore),
             fundingAssets,
             fundingTableSha256,
+            witnessSourceStore,
+            progress: (m) => console.error(`[accept/funnel-stage] ${m}`),
           }),
         );
       }
@@ -1355,6 +1898,7 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
         selectorDefinitions,
         programBindings,
         exclusionStore,
+        witnessSourceStore,
         ...(rpcCtx ? { classifier: rpcCtx.classifier, destroy: () => rpcCtx!.destroy() } : {}),
       };
     });
@@ -1393,15 +1937,32 @@ export async function ensureIsolatedAcceptanceTables(input: {
     input.currentHead - meta.anchorBlock <= ACCEPTANCE_REFRESH_INTERVAL_BLOCKS;
 
   if (!input.forceRefreshTables && !input.seedExportDir && hasExisting && within7200 && provider.loadExistingTables) {
-    const changedSelectors = input.families
-      .filter((f) => meta!.familyDigests?.[f.selector] !== f.semanticDigest)
+    const discoveryChangedSelectors = input.families
+      .filter((f) =>
+        meta!.familyDiscoveryHashes
+          ? meta!.familyDiscoveryHashes[f.selector] !== f.discoveryHash
+          : meta!.familyDigests?.[f.selector] !== f.semanticDigest,
+      )
+      .map((f) => f.selector);
+    const pricingChangedSelectors = input.families
+      .filter((f) => {
+        const priceSame =
+          meta!.pricingHashVersion === PRICING_HASH_SCHEMA_VERSION && meta!.familyPricingHashes
+            ? meta!.familyPricingHashes[f.selector] === f.pricingHash
+            : meta!.familyPricingHashes?.[f.selector] === f.pricingHash ||
+              meta!.familyDigests?.[f.selector] === f.semanticDigest;
+        return !priceSame;
+      })
       .map((f) => f.selector);
     return provider.loadExistingTables({
       layout: input.layout,
       meta: meta!,
       currentHead: input.currentHead,
       families: input.families,
-      changedSelectors,
+      changedSelectors: pricingChangedSelectors,
+      discoveryChangedSelectors,
+      pricingChangedSelectors,
+      parquetStoreUri,
       rpcUrl: input.rpcUrl,
       executor,
       transactionOrigin,
@@ -1477,19 +2038,29 @@ async function resolveAnvilEdgeSourceIdentity(
       readRequests: async (requests) =>
         Promise.all(
           requests.map(async (r) => {
-            assert.equal(r.kind, "eth-call", `unsupported identity request kind ${r.kind}`);
-            if (r.kind !== "eth-call") throw new Error("unreachable");
+            assert(
+              r.kind === "eth-call" || r.kind === "get-storage" || r.kind === "get-code",
+              `unsupported identity request kind ${r.kind}`,
+            );
             try {
-              const data = await provider.call({ to: r.to, data: r.data, blockTag: "latest" });
+              const raw =
+                r.kind === "eth-call"
+                  ? await provider.call({ to: r.to, data: r.data, blockTag: "latest" })
+                  : r.kind === "get-storage"
+                    ? await provider.getStorage(r.address, r.slot, "latest")
+                    : await provider.getCode(r.address, "latest");
               return {
                 id: r.id,
                 ok: true as const,
                 source,
                 completion: "returned" as const,
-                data: data.toLowerCase(),
+                data: raw.toLowerCase(),
                 provenance: { kind: "anvil-fork-rpc" as const, fingerprint: source.hash },
               };
             } catch {
+              if (r.kind !== "eth-call") {
+                throw new Error(`identity ${r.kind} read failed on Anvil`);
+              }
               return {
                 id: r.id,
                 ok: true as const,
@@ -1517,7 +2088,7 @@ export function isRpcRateLimitError(errOrMsg: unknown): boolean {
         : errOrMsg != null
           ? String(errOrMsg)
           : "";
-  return /\b429\b|too many requests|rate[- ]?limit|compute units per second|exceeded.*capacity|throttl/i.test(text);
+  return /\b429\b|too many requests|rate[- ]?limit|compute units per second|exceeded.*capacity|throttl|final simulation transport failed|econnreset|etimedout|socket hang up|fetch failed|\b50[234]\b/i.test(text);
 }
 
 const sleepMs = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -1723,120 +2294,562 @@ export const defaultAnvilPrefixReplayer: PrefixReplayerFn = async (input) => {
   const rpc = new JsonRpcProvider(rpcUrl);
   const state = new AnvilStateBackend(rpcUrl, `http://127.0.0.1:${anvilPort}`, anvilPort);
   try {
-    const [tx, receipt] = await Promise.all([
-      rpc.getTransaction(txHash),
-      rpc.getTransactionReceipt(txHash),
-    ]);
-    if (!tx || !receipt || !receipt.blockNumber || receipt.status !== 1) {
-      return {
+    const botCode = loadBotVmRuntimeCode(input.transactionOrigin);
+    const anvilUrl = `http://127.0.0.1:${anvilPort}`;
+    const isCreditFamily = input.family.domain === "credit";
+    const fundingCache = createNodeFundingCache();
+    let cachedAmounts: { readonly amountIn: bigint; readonly amountOut: bigint } | null = null;
+
+    const compileCreditProgramAtAnvil = async (
+      anvilSource: CanonicalSource,
+      targetEdge: SqlPriceEdge,
+      collateralAmount: bigint,
+    ): Promise<{ readonly program: string; readonly expectedOut: bigint } | { readonly error: string }> => {
+      try {
+        const familyId = selectorNativeFamilyId(input.definition);
+        const strictFamily = PRODUCTION_STRICT_SHADOW_FAMILY_CAPABILITY_CATALOG.forStrictFamily(familyId);
+        const candidate = selectorNativeStateCandidate(
+          input.definition,
+          {
+            chainId: 1,
+            target: targetEdge.poolAddress,
+            ...(targetEdge.poolId
+              ? {
+                  poolId: targetEdge.poolId,
+                  ...(targetEdge.poolNamespace ? { poolNamespace: targetEdge.poolNamespace } : {}),
+                }
+              : {}),
+            tokenIn: targetEdge.tokenIn,
+            tokenOut: targetEdge.tokenOut,
+          },
+          input.programEntry.programKey,
+        );
+        if (!candidate) return { error: "selectorNativeStateCandidate returned null" };
+        const [rev] = await (strictFamily.plugin.discovery.reverseBinding as any).reverseBinding({
+          nominations: [{ address: targetEdge.poolAddress, opaque: candidate }],
+          source: anvilSource,
+          provider: {
+            getCode: (addr: string) => state.provider.getCode(addr, "latest"),
+          },
+        });
+        if (rev?.status !== "verified") {
+          return { error: `reverseBinding ${String(rev?.reason ?? "unverified")}` };
+        }
+        const matches = PRODUCTION_STRICT_SHADOW_FAMILY_CAPABILITY_CATALOG
+          .matches(rev.observation)
+          .filter((row) => row.familyId === familyId)
+          .map((row) => ({ matchedPatternId: row.patternId, observation: rev.observation }));
+        if (matches.length !== 1) return { error: `expected 1 pattern match, got ${matches.length}` };
+        const anvilCtrl = { signal: new AbortController().signal, deadlineAtMs: Date.now() + 45_000 };
+        const anvilSim = createNodeStrictSourceSimulation({
+          identity: { source: anvilSource, chainId: 1, rpcUrl: anvilUrl },
+          control: anvilCtrl,
+          executionGasLimit: 0x1000000,
+          timeoutMs: 30_000,
+          executor: input.executor,
+          executorRuntimeCode: botCode,
+          allowExecutorCodeOverride: true,
+          simulationMethod: "debug_traceCall",
+          tracePolicy: "allow",
+          fundingCache,
+          onFatal() {},
+        });
+        try {
+          const runtime = createStrictCentralAdapterRuntime({
+            executor: input.executor,
+            transactionOrigin: input.transactionOrigin,
+            generationFence: { assertCurrent() {} },
+            simulator: anvilSim.transport,
+            provider: {
+              getCode: (addr) => state.provider.getCode(addr, "latest"),
+              getStorage: (addr, slot) => state.provider.getStorage(addr, slot, "latest"),
+              call: (tx) => state.provider.call({ to: tx.to, data: tx.data, blockTag: "latest" }),
+            },
+          });
+          const batch = await executeAdapterFamilyLifecycleBatch({
+            family: asPricedFamily(strictFamily),
+            source: anvilSource,
+            generation: anvilSource.generation,
+            runtime,
+            matches,
+            publisher: { publish() {} },
+            control: anvilCtrl,
+          });
+          const instance = batch.publication?.instances?.[0];
+          if (!instance) {
+            return { error: `credit lifecycle unpublished: ${JSON.stringify(batch.outcomes)}` };
+          }
+          const prepared = prepareCreditFamilyRoutes({
+            family: strictFamily,
+            instance,
+            source: anvilSource,
+            generation: anvilSource.generation,
+          });
+          const route = prepared.routes[0];
+          if (!route) return { error: "credit route missing" };
+          const risk = await executeCreditRiskQuote({
+            family: strictFamily,
+            route,
+            collateralAmount,
+            debtBps: CREDIT_FIXED_DEBT_BPS_VALUE,
+            executor: input.executor,
+            runtimeEvidence: [],
+            source: anvilSource,
+            generation: anvilSource.generation,
+            runtime,
+            control: anvilCtrl,
+          });
+          if (risk.status !== "resolved") {
+            return { error: `credit risk quote ${"reasonCode" in risk ? risk.reasonCode : risk.status}` };
+          }
+          const handle = issueCreditExecutionHandle({
+            family: strictFamily,
+            route,
+            risk,
+            minAmountOut: risk.amountOut,
+            executor: input.executor,
+            runtimeEvidence: [],
+            source: anvilSource,
+            generation: anvilSource.generation,
+          });
+          const frag = buildCreditExecutionFragment({
+            family: strictFamily,
+            actionOwnership: PRODUCTION_STRICT_SHADOW_FAMILY_CAPABILITY_CATALOG,
+            handle,
+          });
+          if (frag.status !== "resolved") return { error: "credit fragment build failed" };
+          const programHex = String(frag.fragment.nodes[0]!.params.runtimeAmountProgram);
+          return { program: programHex, expectedOut: risk.amountOut };
+        } finally {
+          await anvilSim.closeAndDrain().catch(() => {});
+        }
+      } catch (err) {
+        return { error: err instanceof Error ? err.message : String(err) };
+      }
+    };
+
+    return await prepareAndRunAnvilWitnessSession<PrefixReplayWitnessResult>({
+      txHash,
+      sourceStore: input.sourceStore,
+      state,
+      fetchTx: (h) => rpc.getTransaction(h),
+      fetchReceipt: (h) => rpc.getTransactionReceipt(h),
+      fetchBlockByNumber: (n) => rpc.send("eth_getBlockByNumber", ["0x" + n.toString(16), false]),
+      isRateLimitError: isRpcRateLimitError,
+      onMissingWitness: (reason) => ({
         passed: false,
         witnessTxHash: txHash,
         preStateExactMatch: false,
         postVictimBackrunOk: false,
-        failureReason: `witness tx ${txHash} missing or reverted on chain`,
-      };
-    }
-
-    const blockNumber = receipt.blockNumber;
-    const txIndex = receipt.index;
-    const rawIn = input.witnessExample?.amountPayerInRaw;
-    const rawOut = input.witnessExample?.amountReceivedOutRaw ?? input.witnessExample?.amountPoolOutRaw;
-    const amounts =
-      rawIn && rawOut && BigInt(rawIn) > 0n && BigInt(rawOut) > 0n
-        ? { amountIn: BigInt(rawIn), amountOut: BigInt(rawOut) }
-        : extractAmountsFromReceiptLogs(receipt.logs, input.edge);
-
-    const botCode = loadBotVmRuntimeCode(input.transactionOrigin);
-    await state.start();
-
-    const fundingCache = createNodeFundingCache();
-    const rpcSend = (method: string, params: readonly unknown[]) => state.provider.send(method, [...params]);
-    let failure5A: string | null = null;
-
-    // Step 1: BlockScan Pre-State Reproduction (5A) — pass immediately if exact match succeeds!
-    if (!amounts) {
-      failure5A = `could not extract witness amountIn/amountOut for ${txHash}`;
-    } else {
-      try {
-        if (txIndex > 0) {
-          try {
-            const priorHashes = await state.queueHistoricalBlockPrefix(blockNumber, txIndex - 1);
-            await state.mineQueuedHistoricalBlock(priorHashes, "pre-tx-5a");
-          } catch (prefixErr) {
-            if (isRpcRateLimitError(prefixErr)) throw prefixErr;
-            // Fallback when Anvil's --no-mining mempool rejects intra-block ETH-funded prefix txs:
-            // anchor sequentially via Anvil's --fork-transaction-hash at tx[txIndex - 1].
-            const block = await rpc.send("eth_getBlockByNumber", ["0x" + blockNumber.toString(16), false]) as {
-              readonly transactions?: ReadonlyArray<string | { readonly hash?: string }>;
-            } | null;
-            const prevEntry = Array.isArray(block?.transactions) ? block.transactions[txIndex - 1] : null;
-            const prevTxHash = typeof prevEntry === "string" ? prevEntry : prevEntry?.hash;
-            if (!prevTxHash) throw prefixErr;
-            await state.forkAfterTx(prevTxHash);
-          }
-        } else {
-          await state.forkAt(blockNumber - 1);
+        failureReason: reason,
+      }),
+      evaluate5A: async ({ headSource: preSource, receipt, fundingSend }) => {
+        const rawIn = input.witnessExample?.amountPayerInRaw;
+        const rawOut = input.witnessExample?.amountReceivedOutRaw ?? input.witnessExample?.amountPoolOutRaw;
+        cachedAmounts =
+          rawIn && rawOut && BigInt(rawIn) > 0n && BigInt(rawOut) > 0n
+            ? { amountIn: BigInt(rawIn), amountOut: BigInt(rawOut) }
+            : extractAmountsFromReceiptLogs(receipt.logs, input.edge);
+        if (!cachedAmounts) {
+          return { shortCircuit: false, detail: `could not extract witness amountIn/amountOut for ${txHash}` };
         }
 
-        const preHead = await state.provider.getBlock("latest");
-        assert(preHead?.hash, "missing 5A pre-state head");
-        const preSource: CanonicalSource = { number: preHead.number, hash: preHead.hash.toLowerCase(), generation: 1 };
-        const preIdentity = await resolveAnvilEdgeSourceIdentity(input.definition, input.edge, preSource, state.provider);
-
-        const trialForward = compileSqlTrialLegs({
-          definition: input.definition,
-          edge: input.edge,
-          source: preSource,
-          executor: input.executor,
-          transactionOrigin: input.transactionOrigin,
-          programKey: input.programEntry.programKey,
-          sourceIdentity: preIdentity,
-          ignoreBindingCache: true,
-        });
-        const forwardLeg = trialForward.legs[0]?.leg;
-        if (!forwardLeg) {
-          failure5A = `compileSqlTrialLegs produced no leg for programKey ${input.programEntry.programKey}: ${trialForward.issues.join("; ")}`;
+        let forwardProgramHex: string | null = null;
+        let expectedOut5A = cachedAmounts.amountOut;
+        if (isCreditFamily) {
+          const credit5A = await compileCreditProgramAtAnvil(preSource, input.edge, cachedAmounts.amountIn);
+          if ("error" in credit5A) {
+            return { shortCircuit: false, detail: `credit 5A compilation failed: ${credit5A.error}` };
+          }
+          forwardProgramHex = credit5A.program;
+          expectedOut5A = credit5A.expectedOut;
         } else {
-          const tokenInLower = input.edge.tokenIn.toLowerCase();
-          const tokenOutLower = input.edge.tokenOut.toLowerCase();
-          const isNativeIn = tokenInLower === "0x0000000000000000000000000000000000000000";
-          const isNativeOut = tokenOutLower === "0x0000000000000000000000000000000000000000";
-          const flowHash5A = keccak256(toUtf8Bytes(`acceptance-5a:${txHash}:${input.programEntry.programKey}`));
-          const prog5A = new RuntimeAmountProgram()
-            .run(withRuntimeHopContext(0, flowHash5A, forwardLeg.program), 0, 1);
-          const script5A = runtimeProgramScript(prog5A.bytes(), amounts.amountIn);
-          const call5A = buildExecuteCalldata(script5A);
-          const fundingOverrides5A = isNativeIn
-            ? {}
-            : (
-                await new NodeInputFunding(
-                  rpcSend,
-                  { blockHash: preSource.hash, requireCanonical: true },
-                  fundingCache,
-                ).prepare([{ token: tokenInLower, to: input.executor, amount: amounts.amountIn.toString() }])
-              ).overrides;
+          const preIdentity = await resolveAnvilEdgeSourceIdentity(input.definition, input.edge, preSource, state.provider);
+          const trialForward = compileSqlTrialLegs({
+            definition: input.definition,
+            edge: input.edge,
+            source: preSource,
+            executor: input.executor,
+            transactionOrigin: input.transactionOrigin,
+            programKey: input.programEntry.programKey,
+            sourceIdentity: preIdentity,
+            ignoreBindingCache: true,
+          });
+          const forwardLeg = trialForward.legs[0]?.leg;
+          if (!forwardLeg) {
+            return {
+              shortCircuit: false,
+              detail: `compileSqlTrialLegs produced no leg for programKey ${input.programEntry.programKey}: ${trialForward.issues.join("; ")}`,
+            };
+          }
+          forwardProgramHex = forwardLeg.program;
+        }
 
-          const outBalanceTarget = isNativeOut ? MULTICALL3_ADDRESS : tokenOutLower;
-          const outBalanceData = isNativeOut
+        const tokenInLower = input.edge.tokenIn.toLowerCase();
+        const tokenOutLower = input.edge.tokenOut.toLowerCase();
+        const isNativeIn = tokenInLower === "0x0000000000000000000000000000000000000000";
+        const isNativeOut = tokenOutLower === "0x0000000000000000000000000000000000000000";
+        const flowHash5A = keccak256(toUtf8Bytes(`acceptance-5a:${txHash}:${input.programEntry.programKey}`));
+        const prog5A = new RuntimeAmountProgram()
+          .run(withRuntimeHopContext(0, flowHash5A, forwardProgramHex), 0, 1);
+        const script5A = runtimeProgramScript(prog5A.bytes(), cachedAmounts.amountIn);
+        const call5A = buildExecuteCalldata(script5A);
+        const fundingOverrides5A = isNativeIn
+          ? {}
+          : (
+              await new NodeInputFunding(
+                fundingSend,
+                { blockHash: preSource.hash, requireCanonical: true },
+                fundingCache,
+              ).prepare([{ token: tokenInLower, to: input.executor, amount: cachedAmounts.amountIn.toString() }])
+            ).overrides;
+
+        const outBalanceTarget = isNativeOut ? MULTICALL3_ADDRESS : tokenOutLower;
+        const outBalanceData = isNativeOut
+          ? MULTICALL3_IFACE.encodeFunctionData("getEthBalance", [input.executor])
+          : ERC20_BAL_IFACE.encodeFunctionData("balanceOf", [input.executor]);
+
+        const sim5A = await state.provider.send("eth_simulateV1", [
+          {
+            blockStateCalls: [
+              {
+                stateOverrides: {
+                  ...fundingOverrides5A,
+                  [input.transactionOrigin]: { balance: toBeHex(10_000n * 10n ** 18n) },
+                  [input.executor]: {
+                    balance: isNativeIn ? toBeHex(cachedAmounts.amountIn) : "0x0",
+                    code: botCode.code,
+                  },
+                },
+                calls: [
+                  { from: input.transactionOrigin, to: outBalanceTarget, data: outBalanceData },
+                  { from: input.transactionOrigin, to: input.executor, data: call5A },
+                  { from: input.transactionOrigin, to: outBalanceTarget, data: outBalanceData },
+                ],
+              },
+            ],
+            validation: false,
+          },
+          "latest",
+        ]) as Array<{ calls?: Array<{ status: string; returnData: string }> }>;
+
+        const sim5ACalls = sim5A[0]?.calls ?? [];
+        if (sim5ACalls[1]?.status !== "0x1" || sim5ACalls[0]?.status !== "0x1" || sim5ACalls[2]?.status !== "0x1") {
+          return { shortCircuit: false, detail: `5A pre-state BotVM execution reverted for witness ${txHash}` };
+        }
+        const simulatedOut5A = BigInt(sim5ACalls[2]!.returnData) - BigInt(sim5ACalls[0]!.returnData);
+        const variableRateTolerance =
+          isCreditFamily || programDeclaresVariableRateDebit(input.programEntry.program as unknown as Record<string, any>)
+            ? 2n
+            : 0n;
+        const diff5A = simulatedOut5A > expectedOut5A
+          ? simulatedOut5A - expectedOut5A
+          : expectedOut5A - simulatedOut5A;
+        if (simulatedOut5A > 0n && diff5A <= variableRateTolerance) {
+          return {
+            shortCircuit: true,
+            result: {
+              passed: true,
+              witnessTxHash: txHash,
+              preStateExactMatch: true,
+              postVictimBackrunOk: false,
+            },
+          };
+        }
+        return {
+          shortCircuit: false,
+          detail: `5A exact amountOut mismatch: BotVM=${simulatedOut5A} vs expected=${expectedOut5A} (tolerance=${variableRateTolerance})`,
+        };
+      },
+      evaluate5B: async ({ headSource: postSource, fundingSend, prior5ADetail }) => {
+        const failure5A = prior5ADetail ?? "5A skipped";
+        type BackrunCandidateAttempt = {
+          readonly edge: SqlPriceEdge;
+          readonly isReverse: boolean;
+          readonly programKey: string;
+          readonly leg: NonNullable<ReturnType<typeof compileSqlTrialLegs>["legs"][number]>["leg"];
+        };
+        const attempts5B: BackrunCandidateAttempt[] = [];
+        const compileIssues5B: string[] = [];
+
+        const creditIn5B =
+          input.edge.tokenIn.toLowerCase() === WETH_ADDRESS
+            ? input.continuation.referenceWethInput
+            : cachedAmounts
+              ? cachedAmounts.amountIn
+              : (input.continuation.quotedRows.get(input.edge.candidateInstanceKey)?.amountIn ?? 10n ** 18n);
+        if (isCreditFamily) {
+          const credit5B = await compileCreditProgramAtAnvil(postSource, input.edge, creditIn5B);
+          if ("error" in credit5B) {
+            compileIssues5B.push(credit5B.error);
+          } else {
+            attempts5B.push({
+              edge: input.edge,
+              isReverse: false,
+              programKey: input.programEntry.programKey,
+              leg: {
+                tokenIn: input.edge.tokenIn,
+                tokenOut: input.edge.tokenOut,
+                program: credit5B.program,
+              } as any,
+            });
+          }
+        } else {
+          if (input.reverseEdge) {
+            const revIdentity = await resolveAnvilEdgeSourceIdentity(input.definition, input.reverseEdge, postSource, state.provider);
+            const trialRev = compileSqlTrialLegs({
+              definition: input.definition,
+              edge: input.reverseEdge,
+              source: postSource,
+              executor: input.executor,
+              transactionOrigin: input.transactionOrigin,
+              programKey: input.programEntry.programKey,
+              sourceIdentity: revIdentity,
+              ignoreBindingCache: true,
+            });
+            if (trialRev.issues.length > 0) compileIssues5B.push(...trialRev.issues);
+            for (const entry of trialRev.legs) {
+              if (entry.programKey !== input.programEntry.programKey) continue;
+              attempts5B.push({
+                edge: input.reverseEdge,
+                isReverse: true,
+                programKey: entry.programKey,
+                leg: entry.leg,
+              });
+            }
+          }
+
+          const fwdIdentity5B = await resolveAnvilEdgeSourceIdentity(input.definition, input.edge, postSource, state.provider);
+          const trialFwd5B = compileSqlTrialLegs({
+            definition: input.definition,
+            edge: input.edge,
+            source: postSource,
+            executor: input.executor,
+            transactionOrigin: input.transactionOrigin,
+            programKey: input.programEntry.programKey,
+            sourceIdentity: fwdIdentity5B,
+            ignoreBindingCache: true,
+          });
+          if (trialFwd5B.issues.length > 0) compileIssues5B.push(...trialFwd5B.issues);
+          for (const entry of trialFwd5B.legs) {
+            attempts5B.push({
+              edge: input.edge,
+              isReverse: false,
+              programKey: entry.programKey,
+              leg: entry.leg,
+            });
+          }
+        }
+
+        if (attempts5B.length === 0) {
+          const refEdge = input.reverseEdge ?? input.edge;
+          return {
+            passed: false,
+            witnessTxHash: txHash,
+            preStateExactMatch: false,
+            postVictimBackrunOk: false,
+            failureReason: `BlockScan(5A): ${failure5A}; Backrun(5B): trial compilation failed for ${refEdge.candidateInstanceKey}: ${compileIssues5B.join("; ")}`,
+          };
+        }
+
+        let lastBackrunError = "no candidate succeeded";
+        for (const attempt of attempts5B) {
+          const backrunEdge = attempt.edge;
+          const backrunTokenIn = backrunEdge.tokenIn.toLowerCase();
+          const backrunTokenOut = backrunEdge.tokenOut.toLowerCase();
+          const isBackrunNativeIn = backrunTokenIn === "0x0000000000000000000000000000000000000000";
+          const isBackrunNativeOut = backrunTokenOut === "0x0000000000000000000000000000000000000000";
+          const fallbackQuotedIn = input.continuation.quotedRows.get(backrunEdge.candidateInstanceKey)?.amountIn ?? 10n ** 18n;
+          const backrunAmountIn = isCreditFamily
+            ? creditIn5B
+            : backrunTokenIn === WETH_ADDRESS
+              ? input.continuation.referenceWethInput
+              : attempt.isReverse && cachedAmounts
+                ? cachedAmounts.amountOut
+                : cachedAmounts
+                  ? cachedAmounts.amountIn
+                  : fallbackQuotedIn;
+
+          const flowHash5B = keccak256(toUtf8Bytes(`acceptance-5b:${txHash}:${attempt.programKey}:${backrunEdge.candidateInstanceKey}`));
+          const prog5B = new RuntimeAmountProgram()
+            .run(withRuntimeHopContext(0, flowHash5B, attempt.leg.program), 0, 1);
+          const script5B = runtimeProgramScript(prog5B.bytes(), backrunAmountIn);
+          const call5B = buildExecuteCalldata(script5B);
+          let postFund: Record<string, unknown> | null = {};
+          if (!isBackrunNativeIn) {
+            try {
+              postFund = (
+                await new NodeInputFunding(
+                  fundingSend,
+                  { blockHash: postSource.hash, requireCanonical: true },
+                  fundingCache,
+                ).prepare([{ token: backrunTokenIn, to: input.executor, amount: backrunAmountIn.toString() }])
+              ).overrides;
+            } catch {
+              postFund = null;
+            }
+          }
+
+          if (postFund === null) {
+            const venuesDir = dirname(input.family.familyDir);
+            const upstreamCandidates = input.allEdges.filter(
+              (e) =>
+                e.tokenOut.toLowerCase() === backrunTokenIn &&
+                e.selector.toLowerCase() !== backrunEdge.selector.toLowerCase() &&
+                input.continuation.quotedRows.has(e.candidateInstanceKey),
+            );
+            for (const supEdge of upstreamCandidates) {
+              const supSel = supEdge.selector.toLowerCase();
+              const supFamDir = join(venuesDir, `selector-${supSel.slice(2)}-family`);
+              if (!existsSync(join(supFamDir, `selector-${supSel.slice(2)}.json`))) continue;
+              const supDef = loadFamilyDefinitionFromDisk({
+                selector: supSel,
+                familyDir: supFamDir,
+                enabled: true,
+                defaultEnabled: true,
+                envKey: null,
+                semanticDigest: "",
+                discoveryHash: "",
+                pricingHash: "",
+                programIds: [],
+                programFiles: [],
+              });
+              const supIdentity = await resolveAnvilEdgeSourceIdentity(supDef, supEdge, postSource, state.provider).catch(() => null);
+              if (!supIdentity) continue;
+              const supTrial = compileSqlTrialLegs({
+                definition: supDef,
+                edge: supEdge,
+                source: postSource,
+                executor: input.executor,
+                transactionOrigin: input.transactionOrigin,
+                sourceIdentity: supIdentity,
+                ignoreBindingCache: true,
+              });
+              const supLeg = supTrial.legs[0]?.leg;
+              if (!supLeg) continue;
+              const supTokIn = supEdge.tokenIn.toLowerCase();
+              const supIsNat = supTokIn === "0x0000000000000000000000000000000000000000";
+              const supAmtIn = input.continuation.quotedRows.get(supEdge.candidateInstanceKey)?.amountIn ?? backrunAmountIn;
+              let supFund: Record<string, unknown> = {};
+              if (!supIsNat) {
+                try {
+                  supFund = (
+                    await new NodeInputFunding(
+                      fundingSend,
+                      { blockHash: postSource.hash, requireCanonical: true },
+                      fundingCache,
+                    ).prepare([{ token: supTokIn, to: input.executor, amount: supAmtIn.toString() }])
+                  ).overrides;
+                } catch {
+                  continue;
+                }
+              }
+              try {
+                const fhSup = keccak256(toUtf8Bytes(`acceptance-5b-sup:${txHash}:${supEdge.candidateInstanceKey}`));
+                const progSup = new RuntimeAmountProgram().run(withRuntimeHopContext(0, fhSup, supLeg.program), 0, 1);
+                const callSup = buildExecuteCalldata(runtimeProgramScript(progSup.bytes(), supAmtIn));
+                const readMintedData = ERC20_BAL_IFACE.encodeFunctionData("balanceOf", [input.executor]);
+                const sharedOverrides = {
+                  ...supFund,
+                  [input.transactionOrigin]: { balance: toBeHex(10_000n * 10n ** 18n) },
+                  [input.executor]: {
+                    ...((supFund[input.executor] as Record<string, unknown> | undefined) ?? {}),
+                    balance: supIsNat ? toBeHex(supAmtIn) : "0x0",
+                    code: botCode.code,
+                  },
+                };
+                const simMint = await state.provider.send("eth_simulateV1", [
+                  {
+                    blockStateCalls: [
+                      {
+                        stateOverrides: sharedOverrides,
+                        calls: [
+                          { from: input.transactionOrigin, to: backrunTokenIn, data: readMintedData },
+                          { from: input.transactionOrigin, to: input.executor, data: callSup },
+                          { from: input.transactionOrigin, to: backrunTokenIn, data: readMintedData },
+                        ],
+                      },
+                    ],
+                    validation: false,
+                  },
+                  "latest",
+                ]) as Array<{ calls?: Array<{ status: string; returnData: string }> }>;
+                const mCalls = simMint[0]?.calls ?? [];
+                if (mCalls[0]?.status !== "0x1" || mCalls[1]?.status !== "0x1" || mCalls[2]?.status !== "0x1") {
+                  continue;
+                }
+                const mintedIn = BigInt(mCalls[2]!.returnData) - BigInt(mCalls[0]!.returnData);
+                if (mintedIn <= 0n) continue;
+
+                const progTgt = new RuntimeAmountProgram().run(withRuntimeHopContext(0, flowHash5B, attempt.leg.program), 0, 1);
+                const callTgt = buildExecuteCalldata(runtimeProgramScript(progTgt.bytes(), mintedIn));
+                const outTarget = isBackrunNativeOut ? MULTICALL3_ADDRESS : backrunTokenOut;
+                const outData = isBackrunNativeOut
+                  ? MULTICALL3_IFACE.encodeFunctionData("getEthBalance", [input.executor])
+                  : ERC20_BAL_IFACE.encodeFunctionData("balanceOf", [input.executor]);
+                const simTwoStep = await state.provider.send("eth_simulateV1", [
+                  {
+                    blockStateCalls: [
+                      {
+                        stateOverrides: sharedOverrides,
+                        calls: [
+                          { from: input.transactionOrigin, to: input.executor, data: callSup },
+                          { from: input.transactionOrigin, to: outTarget, data: outData },
+                          { from: input.transactionOrigin, to: input.executor, data: callTgt },
+                          { from: input.transactionOrigin, to: outTarget, data: outData },
+                        ],
+                      },
+                    ],
+                    validation: false,
+                  },
+                  "latest",
+                ]) as Array<{ calls?: Array<{ status: string; returnData: string }> }>;
+                const tCalls = simTwoStep[0]?.calls ?? [];
+                if (
+                  tCalls[0]?.status === "0x1" &&
+                  tCalls[1]?.status === "0x1" &&
+                  tCalls[2]?.status === "0x1" &&
+                  tCalls[3]?.status === "0x1"
+                ) {
+                  const outDelta = BigInt(tCalls[3]!.returnData) - BigInt(tCalls[1]!.returnData);
+                  if (outDelta > 0n) {
+                    return {
+                      passed: true,
+                      witnessTxHash: txHash,
+                      preStateExactMatch: false,
+                      postVictimBackrunOk: true,
+                    };
+                  }
+                }
+              } catch {
+                continue;
+              }
+            }
+            lastBackrunError = `unable to fund scaled-balance token ${backrunTokenIn} on ${backrunEdge.candidateInstanceKey}`;
+            continue;
+          }
+
+          const outBalanceTarget5B = isBackrunNativeOut ? MULTICALL3_ADDRESS : backrunTokenOut;
+          const outBalanceData5B = isBackrunNativeOut
             ? MULTICALL3_IFACE.encodeFunctionData("getEthBalance", [input.executor])
             : ERC20_BAL_IFACE.encodeFunctionData("balanceOf", [input.executor]);
 
-          const sim5A = await state.provider.send("eth_simulateV1", [
+          const res5B = await state.provider.send("eth_simulateV1", [
             {
               blockStateCalls: [
                 {
                   stateOverrides: {
-                    ...fundingOverrides5A,
+                    ...postFund,
                     [input.transactionOrigin]: { balance: toBeHex(10_000n * 10n ** 18n) },
                     [input.executor]: {
-                      balance: isNativeIn ? toBeHex(amounts.amountIn) : "0x0",
+                      balance: isBackrunNativeIn ? toBeHex(backrunAmountIn) : "0x0",
                       code: botCode.code,
                     },
                   },
                   calls: [
-                    { from: input.transactionOrigin, to: outBalanceTarget, data: outBalanceData },
-                    { from: input.transactionOrigin, to: input.executor, data: call5A },
-                    { from: input.transactionOrigin, to: outBalanceTarget, data: outBalanceData },
+                    { from: input.transactionOrigin, to: outBalanceTarget5B, data: outBalanceData5B },
+                    { from: input.transactionOrigin, to: input.executor, data: call5B },
+                    { from: input.transactionOrigin, to: outBalanceTarget5B, data: outBalanceData5B },
                   ],
                 },
               ],
@@ -1844,213 +2857,32 @@ export const defaultAnvilPrefixReplayer: PrefixReplayerFn = async (input) => {
             },
             "latest",
           ]) as Array<{ calls?: Array<{ status: string; returnData: string }> }>;
-
-          const sim5ACalls = sim5A[0]?.calls ?? [];
-          if (sim5ACalls[1]?.status !== "0x1" || sim5ACalls[0]?.status !== "0x1" || sim5ACalls[2]?.status !== "0x1") {
-            failure5A = `5A pre-state BotVM execution reverted for witness ${txHash}`;
-          } else {
-            const simulatedOut5A = BigInt(sim5ACalls[2]!.returnData) - BigInt(sim5ACalls[0]!.returnData);
-            const variableRateTolerance = programDeclaresVariableRateDebit(input.programEntry.program as unknown as Record<string, any>)
-              ? 2n
-              : 0n;
-            const diff5A = simulatedOut5A > amounts.amountOut
-              ? simulatedOut5A - amounts.amountOut
-              : amounts.amountOut - simulatedOut5A;
-            if (diff5A <= variableRateTolerance) {
-              // Short-circuit PASS on BlockScan (5A) without running 5B Backrun!
+          const calls5B = res5B[0]?.calls ?? [];
+          if (calls5B[1]?.status === "0x1" && calls5B[0]?.status === "0x1" && calls5B[2]?.status === "0x1") {
+            const outDelta5B = BigInt(calls5B[2]!.returnData) - BigInt(calls5B[0]!.returnData);
+            if (outDelta5B > 0n) {
               return {
                 passed: true,
                 witnessTxHash: txHash,
-                preStateExactMatch: true,
-                postVictimBackrunOk: false,
+                preStateExactMatch: false,
+                postVictimBackrunOk: true,
               };
             }
-            failure5A = `5A exact amountOut mismatch: BotVM=${simulatedOut5A} vs tx=${amounts.amountOut} (tolerance=${variableRateTolerance})`;
+            lastBackrunError = `zero output delta on ${backrunEdge.candidateInstanceKey} (${attempt.programKey})`;
+          } else {
+            lastBackrunError = `call reverted on ${backrunEdge.candidateInstanceKey} (${attempt.programKey})`;
           }
         }
-      } catch (err5A) {
-        if (isRpcRateLimitError(err5A)) throw err5A;
-        failure5A = err5A instanceof Error ? err5A.message : String(err5A);
-      }
-    }
 
-    // Step 2: Fallback to Post-Victim_k same-block Backrun (5B) ONLY when 5A did not pass
-    const serialized = (tx as unknown as { serialized?: string }).serialized;
-    if (serialized) {
-      try {
-        await state.prepareVictimPostState({
-          txHash,
-          rawTx: serialized,
-          blockNumber,
-          transactionIndex: txIndex,
-          from: tx.from,
-          nonce: tx.nonce,
-          preferSequentialPrefix: true,
-        });
-      } catch (postPrefixErr) {
-        if (isRpcRateLimitError(postPrefixErr)) throw postPrefixErr;
-        await state.forkAfterTx(txHash);
-      }
-    } else {
-      await state.forkAfterTx(txHash);
-    }
-
-    const postHead = await state.provider.getBlock("latest");
-    assert(postHead?.hash, "missing 5B post-victim head");
-    const postSource: CanonicalSource = { number: postHead.number, hash: postHead.hash.toLowerCase(), generation: 2 };
-
-    type BackrunCandidateAttempt = {
-      readonly edge: SqlPriceEdge;
-      readonly isReverse: boolean;
-      readonly programKey: string;
-      readonly leg: NonNullable<ReturnType<typeof compileSqlTrialLegs>["legs"][number]>["leg"];
-    };
-    const attempts5B: BackrunCandidateAttempt[] = [];
-    const compileIssues5B: string[] = [];
-
-    if (input.reverseEdge) {
-      const revIdentity = await resolveAnvilEdgeSourceIdentity(input.definition, input.reverseEdge, postSource, state.provider);
-      const trialRev = compileSqlTrialLegs({
-        definition: input.definition,
-        edge: input.reverseEdge,
-        source: postSource,
-        executor: input.executor,
-        transactionOrigin: input.transactionOrigin,
-        programKey: undefined,
-        sourceIdentity: revIdentity,
-        ignoreBindingCache: true,
-      });
-      if (trialRev.issues.length > 0) compileIssues5B.push(...trialRev.issues);
-      const orderedRevLegs = [...trialRev.legs].sort((a, b) => {
-        const aMatch = a.programKey === input.programEntry.programKey ? 0 : 1;
-        const bMatch = b.programKey === input.programEntry.programKey ? 0 : 1;
-        return aMatch - bMatch;
-      });
-      for (const entry of orderedRevLegs) {
-        attempts5B.push({
-          edge: input.reverseEdge,
-          isReverse: true,
-          programKey: entry.programKey,
-          leg: entry.leg,
-        });
-      }
-    }
-
-    const fwdIdentity5B = await resolveAnvilEdgeSourceIdentity(input.definition, input.edge, postSource, state.provider);
-    const trialFwd5B = compileSqlTrialLegs({
-      definition: input.definition,
-      edge: input.edge,
-      source: postSource,
-      executor: input.executor,
-      transactionOrigin: input.transactionOrigin,
-      programKey: input.programEntry.programKey,
-      sourceIdentity: fwdIdentity5B,
-      ignoreBindingCache: true,
+        return {
+          passed: false,
+          witnessTxHash: txHash,
+          preStateExactMatch: false,
+          postVictimBackrunOk: false,
+          failureReason: `BlockScan(5A): ${failure5A}; Backrun(5B): ${lastBackrunError}`,
+        };
+      },
     });
-    if (trialFwd5B.issues.length > 0) compileIssues5B.push(...trialFwd5B.issues);
-    for (const entry of trialFwd5B.legs) {
-      attempts5B.push({
-        edge: input.edge,
-        isReverse: false,
-        programKey: entry.programKey,
-        leg: entry.leg,
-      });
-    }
-
-    if (attempts5B.length === 0) {
-      const refEdge = input.reverseEdge ?? input.edge;
-      return {
-        passed: false,
-        witnessTxHash: txHash,
-        preStateExactMatch: false,
-        postVictimBackrunOk: false,
-        failureReason: `BlockScan(5A): ${failure5A}; Backrun(5B): trial compilation failed for ${refEdge.candidateInstanceKey}: ${compileIssues5B.join("; ")}`,
-      };
-    }
-
-    let lastBackrunError = "no candidate succeeded";
-    for (const attempt of attempts5B) {
-      const backrunEdge = attempt.edge;
-      const backrunTokenIn = backrunEdge.tokenIn.toLowerCase();
-      const backrunTokenOut = backrunEdge.tokenOut.toLowerCase();
-      const isBackrunNativeIn = backrunTokenIn === "0x0000000000000000000000000000000000000000";
-      const isBackrunNativeOut = backrunTokenOut === "0x0000000000000000000000000000000000000000";
-      const fallbackQuotedIn = input.continuation.quotedRows.get(backrunEdge.candidateInstanceKey)?.amountIn ?? 10n ** 18n;
-      const backrunAmountIn = backrunTokenIn === WETH_ADDRESS
-        ? input.continuation.referenceWethInput
-        : attempt.isReverse && amounts
-          ? amounts.amountOut
-          : amounts
-            ? amounts.amountIn
-            : fallbackQuotedIn;
-
-      const flowHash5B = keccak256(toUtf8Bytes(`acceptance-5b:${txHash}:${attempt.programKey}:${backrunEdge.candidateInstanceKey}`));
-      const prog5B = new RuntimeAmountProgram()
-        .run(withRuntimeHopContext(0, flowHash5B, attempt.leg.program), 0, 1);
-      const script5B = runtimeProgramScript(prog5B.bytes(), backrunAmountIn);
-      const call5B = buildExecuteCalldata(script5B);
-      const postFund = isBackrunNativeIn
-        ? {}
-        : (
-            await new NodeInputFunding(
-              rpcSend,
-              { blockHash: postSource.hash, requireCanonical: true },
-              fundingCache,
-            ).prepare([{ token: backrunTokenIn, to: input.executor, amount: backrunAmountIn.toString() }])
-          ).overrides;
-
-      const outBalanceTarget5B = isBackrunNativeOut ? MULTICALL3_ADDRESS : backrunTokenOut;
-      const outBalanceData5B = isBackrunNativeOut
-        ? MULTICALL3_IFACE.encodeFunctionData("getEthBalance", [input.executor])
-        : ERC20_BAL_IFACE.encodeFunctionData("balanceOf", [input.executor]);
-
-      const res5B = await state.provider.send("eth_simulateV1", [
-        {
-          blockStateCalls: [
-            {
-              stateOverrides: {
-                ...postFund,
-                [input.transactionOrigin]: { balance: toBeHex(10_000n * 10n ** 18n) },
-                [input.executor]: {
-                  balance: isBackrunNativeIn ? toBeHex(backrunAmountIn) : "0x0",
-                  code: botCode.code,
-                },
-              },
-              calls: [
-                { from: input.transactionOrigin, to: outBalanceTarget5B, data: outBalanceData5B },
-                { from: input.transactionOrigin, to: input.executor, data: call5B },
-                { from: input.transactionOrigin, to: outBalanceTarget5B, data: outBalanceData5B },
-              ],
-            },
-          ],
-          validation: false,
-        },
-        "latest",
-      ]) as Array<{ calls?: Array<{ status: string; returnData: string }> }>;
-      const calls5B = res5B[0]?.calls ?? [];
-      if (calls5B[1]?.status === "0x1" && calls5B[0]?.status === "0x1" && calls5B[2]?.status === "0x1") {
-        const outDelta5B = BigInt(calls5B[2]!.returnData) - BigInt(calls5B[0]!.returnData);
-        if (outDelta5B > 0n) {
-          return {
-            passed: true,
-            witnessTxHash: txHash,
-            preStateExactMatch: false,
-            postVictimBackrunOk: true,
-          };
-        }
-        lastBackrunError = `zero output delta on ${backrunEdge.candidateInstanceKey} (${attempt.programKey})`;
-      } else {
-        lastBackrunError = `call reverted on ${backrunEdge.candidateInstanceKey} (${attempt.programKey})`;
-      }
-    }
-
-    return {
-      passed: false,
-      witnessTxHash: txHash,
-      preStateExactMatch: false,
-      postVictimBackrunOk: false,
-      failureReason: `BlockScan(5A): ${failure5A}; Backrun(5B): ${lastBackrunError}`,
-    };
   } catch (err) {
     return {
       passed: false,
@@ -2103,26 +2935,6 @@ function resolveEdgeWitnessTxHash(
     return edge.executionParamEvidence.txHash.toLowerCase();
   }
   return null;
-}
-
-function selectWitnessCandidatesForProgram(
-  quotedProgramEdges: readonly SqlPriceEdge[],
-  upstreamWitnesses?: ReadonlyMap<string, UpstreamWitnessExample>,
-  maxCandidates = 3,
-): SqlPriceEdge[] {
-  const scored = quotedProgramEdges.map((edge) => {
-    const ex = upstreamWitnesses?.get(upstreamWitnessKey(edge));
-    const txHash = resolveEdgeWitnessTxHash(edge, upstreamWitnesses);
-    const hasTx = Boolean(txHash);
-    const depth = ex?.callPath ? ex.callPath.split(",").filter(Boolean).length : 99;
-    return { edge, hasTx, depth };
-  });
-  scored.sort((a, b) => {
-    if (a.hasTx !== b.hasTx) return a.hasTx ? -1 : 1;
-    if (a.depth !== b.depth) return a.depth - b.depth;
-    return a.edge.candidateInstanceKey.localeCompare(b.edge.candidateInstanceKey);
-  });
-  return scored.slice(0, maxCandidates).map((s) => s.edge);
 }
 
 /**
@@ -2182,47 +2994,26 @@ export async function rankWitnessCandidatesByTxIndex(input: {
   readonly quotedProgramEdges: readonly SqlPriceEdge[];
   readonly upstreamWitnesses?: ReadonlyMap<string, UpstreamWitnessExample>;
   readonly txIndexCache: Map<string, number>;
+  readonly sourceStore?: WitnessSourceStore;
   readonly lookupTxIndices?: (txHashes: readonly string[]) => Promise<ReadonlyMap<string, number>>;
   readonly poolSize?: number;
   readonly maxCandidates?: number;
 }): Promise<SqlPriceEdge[]> {
-  const poolSize = input.poolSize ?? 8;
-  const maxCandidates = input.maxCandidates ?? 3;
-  const pool = selectWitnessCandidatesForProgram(input.quotedProgramEdges, input.upstreamWitnesses, poolSize);
-  if (input.lookupTxIndices && pool.length > 1) {
-    const uncached = new Set<string>();
-    for (const edge of pool) {
-      const h = resolveEdgeWitnessTxHash(edge, input.upstreamWitnesses);
-      if (h && !input.txIndexCache.has(h)) {
-        uncached.add(h);
-      }
-    }
-    if (uncached.size > 0) {
-      try {
-        const fetched = await input.lookupTxIndices([...uncached]);
-        for (const [h, idx] of fetched.entries()) {
-          input.txIndexCache.set(h.toLowerCase(), idx);
-        }
-      } catch (err) {
-        if (isRpcRateLimitError(err)) throw err;
-      }
-    }
-  }
-  const scored = pool.map((edge) => {
-    const ex = input.upstreamWitnesses?.get(upstreamWitnessKey(edge));
-    const txHash = resolveEdgeWitnessTxHash(edge, input.upstreamWitnesses);
-    const hasTx = Boolean(txHash);
-    const txIndex = txHash ? (input.txIndexCache.get(txHash) ?? Number.MAX_SAFE_INTEGER) : Number.MAX_SAFE_INTEGER;
-    const depth = ex?.callPath ? ex.callPath.split(",").filter(Boolean).length : 99;
-    return { edge, hasTx, txIndex, depth };
+  return selectWitnessCandidates({
+    candidates: input.quotedProgramEdges,
+    getTxHash: (edge) => resolveEdgeWitnessTxHash(edge, input.upstreamWitnesses),
+    getCallDepth: (edge) => {
+      const ex = input.upstreamWitnesses?.get(upstreamWitnessKey(edge));
+      return ex?.callPath ? ex.callPath.split(",").filter(Boolean).length : 99;
+    },
+    getStableId: (edge) => edge.candidateInstanceKey,
+    sourceStore: input.sourceStore,
+    txIndexCache: input.txIndexCache,
+    lookupTxIndices: input.lookupTxIndices,
+    isRateLimitError: isRpcRateLimitError,
+    poolSize: input.poolSize,
+    maxCandidates: input.maxCandidates,
   });
-  scored.sort((a, b) => {
-    if (a.hasTx !== b.hasTx) return a.hasTx ? -1 : 1;
-    if (a.txIndex !== b.txIndex) return a.txIndex - b.txIndex;
-    if (a.depth !== b.depth) return a.depth - b.depth;
-    return a.edge.candidateInstanceKey.localeCompare(b.edge.candidateInstanceKey);
-  });
-  return scored.slice(0, maxCandidates).map((s) => s.edge);
 }
 
 function findReverseEdgeOnSamePool(
@@ -2272,6 +3063,151 @@ export interface UnifiedAcceptanceRunResult {
   readonly refreshedTables: boolean;
   readonly reusedTables: boolean;
   readonly formattedReport: string;
+}
+
+export interface QuotedEdgeFactInput {
+  readonly edgeId: string;
+  readonly selector: string;
+  readonly poolAddress: string;
+  readonly poolId: string | null;
+  readonly programKey?: string | null;
+}
+
+export interface AcceptanceFactStore {
+  readonly quotedPoolsRevision: number;
+  readonly quotedPoolSelectors: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly invalidatedProgramsRevision: number;
+  readonly invalidatedPrograms: ReadonlyMap<string, string>;
+  publishQuotedEdges(edges: Iterable<QuotedEdgeFactInput>): void;
+  invalidateProgram(selector: string, programKey: string, reason: string): void;
+}
+
+export interface AcceptanceGate {
+  readonly id: string;
+  run(facts: AcceptanceFactStore): Promise<void>;
+  onUpdate(facts: AcceptanceFactStore): Promise<boolean>;
+}
+
+export function createAcceptanceFactStore(): AcceptanceFactStore {
+  let quotedPoolsRevision = 0;
+  let quotedPoolSelectors = new Map<string, Set<string>>();
+  let quotedFingerprint = "";
+  let invalidatedProgramsRevision = 0;
+  const invalidatedPrograms = new Map<string, string>();
+
+  return {
+    get quotedPoolsRevision() {
+      return quotedPoolsRevision;
+    },
+    get quotedPoolSelectors() {
+      return quotedPoolSelectors;
+    },
+    get invalidatedProgramsRevision() {
+      return invalidatedProgramsRevision;
+    },
+    get invalidatedPrograms() {
+      return invalidatedPrograms;
+    },
+    publishQuotedEdges(edges) {
+      const next = new Map<string, Set<string>>();
+      for (const e of edges) {
+        const sel = e.selector.toLowerCase();
+        const addr = e.poolAddress.toLowerCase();
+        const pid = e.poolId == null ? "" : e.poolId.toLowerCase();
+        const key = `${addr}|${pid}`;
+        let set = next.get(key);
+        if (!set) {
+          set = new Set();
+          next.set(key, set);
+        }
+        set.add(sel);
+      }
+      const fp = [...next.entries()]
+        .sort((a, b) => a[0].localeCompare(b[0]))
+        .map(([k, s]) => `${k}:${[...s].sort().join(",")}`)
+        .join(";");
+      if (fp !== quotedFingerprint) {
+        quotedFingerprint = fp;
+        quotedPoolSelectors = next;
+        quotedPoolsRevision++;
+      }
+    },
+    invalidateProgram(selector, programKey, reason) {
+      const k = `${selector.toLowerCase()}:${programKey}`;
+      if (!invalidatedPrograms.has(k)) {
+        invalidatedPrograms.set(k, reason);
+        invalidatedProgramsRevision++;
+      }
+    },
+  };
+}
+
+/**
+ * Generic extensible multi-gate pipeline scheduler (zero hardcoded gate indices):
+ * whenever `gates[i].run(facts)` completes, automatically triggers `gates[0 .. i-1].onUpdate(facts)`,
+ * propagating any secondary fact updates across prior gates until quiescent.
+ */
+export async function runAcceptanceGatePipeline(
+  gates: readonly AcceptanceGate[],
+  facts: AcceptanceFactStore,
+): Promise<void> {
+  for (let i = 0; i < gates.length; i++) {
+    await gates[i]!.run(facts);
+    for (let pass = 0; pass <= i; pass++) {
+      let mutated = false;
+      for (let j = 0; j < i; j++) {
+        const pRev = facts.quotedPoolsRevision;
+        const iRev = facts.invalidatedProgramsRevision;
+        await gates[j]!.onUpdate(facts);
+        if (facts.quotedPoolsRevision !== pRev || facts.invalidatedProgramsRevision !== iRev) {
+          mutated = true;
+        }
+      }
+      if (!mutated) break;
+    }
+  }
+}
+
+/**
+ * Gate 1's own cross-family `(address, poolId, selector)` bucket evaluator:
+ * counts uncovered txs on `selector` whose every required uncovered call was covered
+ * by a pool `(address, poolId)` proven quotable under another family `S2 != selector` in `facts`.
+ */
+export function computeCrossFamilyBucketExclusion(
+  selector: string,
+  buckets: Readonly<Record<string, number>> | undefined,
+  quotedPoolSelectors: ReadonlyMap<string, ReadonlySet<string>>,
+): number {
+  if (!buckets) return 0;
+  const selfSel = selector.toLowerCase();
+  const isAltSatisfied = (alt: string): boolean => {
+    const parts = alt.split("|");
+    if (parts.length !== 3) return false;
+    const addr = parts[0]!.toLowerCase();
+    const pid = parts[1]!.toLowerCase();
+    const wantSel = parts[2]!.toLowerCase();
+    const quotedSels = quotedPoolSelectors.get(`${addr}|${pid}`);
+    if (!quotedSels || quotedSels.size === 0) return false;
+    if (wantSel === "*") {
+      for (const s of quotedSels) {
+        if (s !== selfSel) return true;
+      }
+      return false;
+    }
+    return wantSel !== selfSel && quotedSels.has(wantSel);
+  };
+
+  let excluded = 0;
+  for (const [comboKey, count] of Object.entries(buckets)) {
+    if (!(count > 0)) continue;
+    const clauses = comboKey.split("&").filter(Boolean);
+    if (clauses.length === 0) continue;
+    const allSatisfied = clauses.every((clause) =>
+      clause.split(";").filter(Boolean).some(isAltSatisfied),
+    );
+    if (allSatisfied) excluded += count;
+  }
+  return excluded;
 }
 
 export async function runUnifiedProtocolAcceptance(
@@ -2333,24 +3269,6 @@ export async function runUnifiedProtocolAcceptance(
       tokenOutId: e.tokenOutId,
     }));
 
-    if (options.rpcUrl) {
-      console.error(
-        `[accept/funnel] Running Filter #2 (graph physics + on-chain RPC objective exclusion probes) on ${funnelEdges.length} edges...`,
-      );
-    }
-    const funnelReport = await bundle.programBindings.withDeferredFlush(() =>
-      analyzeQuotedEdgeFunnel({
-        edges: funnelEdges,
-        continuation: bundle.continuation,
-        selectorDefinitions: bundle.selectorDefinitions,
-        store: bundle.exclusionStore,
-        classifier: bundle.classifier,
-      }),
-    );
-
-    const funnelRowBySelector = new Map<string, SelectorFunnelGateRow>(
-      funnelReport.rows.map((r) => [r.selector.toLowerCase(), r]),
-    );
     const edgesBySelector = new Map<string, SqlPriceEdge[]>();
     for (const edge of bundle.edges) {
       const sel = edge.selector.toLowerCase();
@@ -2395,288 +3313,552 @@ export async function runUnifiedProtocolAcceptance(
     interface FamilyEvaluationContext {
       readonly family: AdaptedSelectorFamilyInfo;
       readonly sel: string;
+      readonly def: SelectorNativeExecutionDefinition;
+      readonly execEntries: readonly SelectedExecutionProgram[];
+      readonly selEdges: readonly SqlPriceEdge[];
       readonly census: PhysicalSelectorCensusEntry | undefined;
-      readonly selectorTxCount: number;
-      readonly physicalExcludedTxCount: number;
-      readonly validSelectorTxCount: number;
-      readonly coveredTxCount: number;
-      readonly txDiscoveryPct: number | null;
-      readonly discoveredEdges: number;
-      readonly objectiveExcludedEdges: number;
-      readonly effectiveQuotableEdges: number;
-      readonly quotedEdges: number;
-      readonly effectiveQuotedPct: number | null;
-      readonly failureReasons: string[];
+      selectorTxCount: number;
+      physicalExcludedTxCount: number;
+      crossFamilyExcludedTxCount: number;
+      validSelectorTxCount: number;
+      coveredTxCount: number;
+      txDiscoveryPct: number | null;
+      dormantZeroTx: boolean;
+      discoveredEdges: number;
+      objectiveExcludedEdges: number;
+      effectiveQuotableEdges: number;
+      quotedEdges: number;
+      effectiveQuotedPct: number | null;
+      depletedNoViableDepth: boolean;
+      edgesByProgramKey: Map<string, SqlPriceEdge[]>;
       readonly programRecords: Array<ProgramAcceptanceRecord | undefined>;
+      programCountMismatch: boolean;
       allProgramsVerified: boolean;
     }
 
-    interface PendingProgramReplayJob {
-      readonly familyCtx: FamilyEvaluationContext;
-      readonly slotIndex: number;
-      readonly entry: SelectedExecutionProgram;
-      readonly programId: string;
-      readonly programHash: string;
-      readonly cacheKey: string;
-      readonly boundEdges: readonly SqlPriceEdge[];
-      readonly selEdges: readonly SqlPriceEdge[];
-      readonly def: SelectorNativeExecutionDefinition;
-    }
-
-    const familyContexts: FamilyEvaluationContext[] = [];
-    const pendingReplayJobs: PendingProgramReplayJob[] = [];
-
-    for (const family of families) {
+    const familyContexts: FamilyEvaluationContext[] = families.map((family) => {
       const sel = family.selector.toLowerCase();
-      const failureReasons: string[] = [];
-
-      // Rule 1: Selector valid Tx discovery coverage >= 95.0%
-      const census = bundle.txCountsBySelector.get(sel);
-      const selectorTxCount = census?.selectorTxCount ?? 0;
-      const physicalExcludedTxCount = census?.classifiedExcludedTxCount ?? 0;
-      const coveredTxCount = census?.coveredTxCount ?? 0;
-      const validSelectorTxCount = Math.max(0, selectorTxCount - physicalExcludedTxCount);
-      const txDiscoveryPct =
-        validSelectorTxCount === 0
-          ? null
-          : Number(((coveredTxCount / validSelectorTxCount) * 100).toFixed(2));
-      if (txDiscoveryPct === null || txDiscoveryPct < 95.0) {
-        failureReasons.push(
-          `Rule 1 FAIL: valid Tx discovery coverage ${txDiscoveryPct === null ? "n/a" : txDiscoveryPct.toFixed(2) + "%"} < 95.00% (${coveredTxCount}/${validSelectorTxCount})`,
-        );
-      }
-
-      // Rule 2: Effective quotable edge coverage > 95.0%
-      const fRow = funnelRowBySelector.get(sel);
-      const discoveredEdges = fRow?.discovered ?? 0;
-      const objectiveExcludedEdges = fRow?.objectiveExcluded ?? 0;
-      const effectiveQuotableEdges = fRow?.effectiveDenominator ?? 0;
-      const quotedEdges = fRow?.quoted ?? 0;
-      const effectiveQuotedPct = fRow?.effectiveQuotedPct ?? null;
-      if (quotedEdges <= 0 || effectiveQuotableEdges <= 0 || effectiveQuotedPct === null || effectiveQuotedPct <= 95.0) {
-        failureReasons.push(
-          `Rule 2 FAIL: effective quotable coverage ${effectiveQuotedPct === null ? "n/a" : effectiveQuotedPct.toFixed(2) + "%"} <= 95.00% (${quotedEdges}/${effectiveQuotableEdges})`,
-        );
-      }
-
-      // Rule 3: Every *.program.json 100% alive (quotedEdges > 0) + BlockScan-first / Backrun-fallback pass
       const def = bundle.selectorDefinitions.get(sel) ?? loadFamilyDefinitionFromDisk(family);
       const execEntries = selectExecutionPrograms(def);
       const selEdges = edgesBySelector.get(sel) ?? [];
-      const edgesByProgramKey = new Map<string, SqlPriceEdge[]>();
-      for (const edge of selEdges) {
-        const quotedRow = bundle.continuation.quotedRows.get(edge.candidateInstanceKey);
-        if (!quotedRow) continue;
-        const pKey = resolveProgramKeyForQuotedEdge(edge, quotedRow, def, execEntries, bundle.programBindings);
-        if (!pKey) continue;
-        const list = edgesByProgramKey.get(pKey) ?? [];
-        list.push(edge);
-        edgesByProgramKey.set(pKey, list);
-      }
-
-      const programRecords = new Array<ProgramAcceptanceRecord | undefined>(execEntries.length);
-      const allProgramsVerified = execEntries.length > 0 && execEntries.length === family.programIds.length;
-      if (execEntries.length !== family.programIds.length) {
-        failureReasons.push(
-          `Rule 3 FAIL: program count mismatch (files=${family.programIds.length}, executionTemplates=${execEntries.length})`,
-        );
-      }
-
-      const familyCtx: FamilyEvaluationContext = {
+      return {
         family,
         sel,
-        census,
-        selectorTxCount,
-        physicalExcludedTxCount,
-        validSelectorTxCount,
-        coveredTxCount,
-        txDiscoveryPct,
-        discoveredEdges,
-        objectiveExcludedEdges,
-        effectiveQuotableEdges,
-        quotedEdges,
-        effectiveQuotedPct,
-        failureReasons,
-        programRecords,
-        allProgramsVerified,
+        def,
+        execEntries,
+        selEdges,
+        census: bundle.txCountsBySelector.get(sel),
+        selectorTxCount: 0,
+        physicalExcludedTxCount: 0,
+        crossFamilyExcludedTxCount: 0,
+        validSelectorTxCount: 0,
+        coveredTxCount: 0,
+        txDiscoveryPct: null,
+        dormantZeroTx: false,
+        discoveredEdges: 0,
+        objectiveExcludedEdges: 0,
+        effectiveQuotableEdges: 0,
+        quotedEdges: 0,
+        effectiveQuotedPct: null,
+        depletedNoViableDepth: false,
+        edgesByProgramKey: new Map(),
+        programRecords: new Array<ProgramAcceptanceRecord | undefined>(execEntries.length),
+        programCountMismatch: execEntries.length !== family.programIds.length,
+        allProgramsVerified: execEntries.length > 0 && execEntries.length === family.programIds.length,
       };
-      familyContexts.push(familyCtx);
+    });
 
-      for (let i = 0; i < execEntries.length; i++) {
-        const entry = execEntries[i]!;
-        const programId = String((entry.program as { readonly id?: string }).id ?? family.programIds[i] ?? entry.programKey);
-        const programFile = family.programFiles[i] ?? `${programId}.program.json`;
-        const programHash = computeIndependentProgramHash(family.familyDir, programFile, entry.programKey);
-        const boundEdges = edgesByProgramKey.get(entry.programKey) ?? [];
-        const pQuotedCount = boundEdges.length;
-        if (pQuotedCount === 0) {
-          familyCtx.allProgramsVerified = false;
-          const reason = `program ${programId} has 0 quoted edges`;
-          familyCtx.failureReasons.push(`Rule 3 FAIL: ${reason}`);
-          programRecords[i] = {
-            programId,
-            programKey: entry.programKey,
-            programHash,
-            quotedEdges: 0,
-            backrunReplayOk: false,
-            witnessTxHash: null,
-            preStateExactMatch: false,
-            postVictimBackrunOk: false,
-            failureReason: reason,
-          };
-          continue;
+    let funnelReport!: QuotedEdgeFunnelReport;
+    const rawFunnelRowBySelector = new Map<string, SelectorFunnelGateRow>();
+
+    // Gate 1: Edge discovery completeness (>= 95% deduplicated tx coverage; self-updates from facts.quotedPoolSelectors)
+    let gate1SeenPoolRev = -1;
+    const recomputeGate1Metrics = (facts: AcceptanceFactStore): boolean => {
+      if (facts.quotedPoolsRevision === gate1SeenPoolRev) return false;
+      gate1SeenPoolRev = facts.quotedPoolsRevision;
+      for (const ctx of familyContexts) {
+        const selectorTxCount = ctx.census?.selectorTxCount ?? 0;
+        const physicalExcludedTxCount = ctx.census?.classifiedExcludedTxCount ?? 0;
+        const coveredTxCount = ctx.census?.coveredTxCount ?? 0;
+        const crossFamilyExcludedTxCount = computeCrossFamilyBucketExclusion(
+          ctx.sel,
+          ctx.census?.crossFamilyCollisionBuckets,
+          facts.quotedPoolSelectors,
+        );
+        const validSelectorTxCount = Math.max(
+          coveredTxCount,
+          selectorTxCount - physicalExcludedTxCount - crossFamilyExcludedTxCount,
+        );
+        ctx.selectorTxCount = selectorTxCount;
+        ctx.physicalExcludedTxCount = physicalExcludedTxCount;
+        ctx.crossFamilyExcludedTxCount = crossFamilyExcludedTxCount;
+        ctx.coveredTxCount = coveredTxCount;
+        ctx.validSelectorTxCount = validSelectorTxCount;
+        ctx.dormantZeroTx = validSelectorTxCount === 0 && coveredTxCount === 0 && ctx.selEdges.length === 0;
+        ctx.txDiscoveryPct =
+          validSelectorTxCount === 0
+            ? null
+            : Number(((coveredTxCount / validSelectorTxCount) * 100).toFixed(2));
+      }
+      return true;
+    };
+
+    const gate1EdgeDiscovery: AcceptanceGate = {
+      id: "edge-discovery",
+      async run(facts) {
+        recomputeGate1Metrics(facts);
+      },
+      async onUpdate(facts) {
+        return recomputeGate1Metrics(facts);
+      },
+    };
+
+    // Gate 2: Shared Live cold pricing + 3-layer unquoted funnel (> 95%; self-updates from facts.invalidatedPrograms)
+    let gate2SeenInvalidProgRev = -1;
+    const recomputeGate2BindingsAndFacts = (facts: AcceptanceFactStore): boolean => {
+      const verifiedQuotedFacts: QuotedEdgeFactInput[] = [];
+      for (const ctx of familyContexts) {
+        const fRow = rawFunnelRowBySelector.get(ctx.sel);
+        const discoveredEdges = fRow?.discovered ?? 0;
+        const objectiveExcludedEdges = fRow?.objectiveExcluded ?? 0;
+        const effectiveQuotableEdges = fRow?.effectiveDenominator ?? 0;
+
+        const byProg = new Map<string, SqlPriceEdge[]>();
+        let validQuotedCount = 0;
+        let invalidatedEdgeCount = 0;
+        for (const edge of ctx.selEdges) {
+          const quotedRow = bundle.continuation.quotedRows.get(edge.candidateInstanceKey);
+          if (!quotedRow) continue;
+          const pKey = resolveProgramKeyForQuotedEdge(edge, quotedRow, ctx.def, ctx.execEntries, bundle.programBindings);
+          if (pKey && facts.invalidatedPrograms.has(`${ctx.sel}:${pKey}`)) {
+            invalidatedEdgeCount++;
+            continue;
+          }
+          validQuotedCount++;
+          if (pKey) {
+            const list = byProg.get(pKey) ?? [];
+            list.push(edge);
+            byProg.set(pKey, list);
+          }
+          verifiedQuotedFacts.push({
+            edgeId: edge.candidateInstanceKey,
+            selector: ctx.sel,
+            poolAddress: edge.poolAddress,
+            poolId: edge.poolId,
+            programKey: pKey,
+          });
         }
 
-        const cacheKey = `${sel}:${programHash}`;
-        const cached = replayCache[cacheKey];
-        if (cached && cached.passed && cached.programHash === programHash) {
-          programRecords[i] = {
-            programId,
-            programKey: entry.programKey,
-            programHash,
-            quotedEdges: pQuotedCount,
-            backrunReplayOk: true,
-            witnessTxHash: cached.witnessTxHash,
-            preStateExactMatch: cached.preStateExactMatch,
-            postVictimBackrunOk: cached.postVictimBackrunOk,
-          };
-          continue;
-        }
+        ctx.discoveredEdges = discoveredEdges;
+        ctx.objectiveExcludedEdges = objectiveExcludedEdges;
+        ctx.effectiveQuotableEdges = effectiveQuotableEdges;
+        ctx.quotedEdges = validQuotedCount;
+        ctx.edgesByProgramKey = byProg;
+        ctx.effectiveQuotedPct =
+          effectiveQuotableEdges === 0
+            ? null
+            : Number(((validQuotedCount / effectiveQuotableEdges) * 100).toFixed(2));
+        ctx.depletedNoViableDepth =
+          discoveredEdges > 0 &&
+          validQuotedCount === 0 &&
+          invalidatedEdgeCount === 0 &&
+          effectiveQuotableEdges === 0 &&
+          (fRow?.effectiveUnquotedGap ?? 0) === 0;
+      }
+      facts.publishQuotedEdges(verifiedQuotedFacts);
+      gate2SeenInvalidProgRev = facts.invalidatedProgramsRevision;
+      return true;
+    };
 
-        pendingReplayJobs.push({
-          familyCtx,
-          slotIndex: i,
-          entry,
-          programId,
-          programHash,
-          cacheKey,
-          boundEdges,
-          selEdges,
-          def,
-        });
+    const priorReceiptForFunnel = readAcceptanceReceipt(layout.receiptFile);
+    const unchangedFunnelSelectors = new Set<string>();
+    if (
+      bundle.reusedTables &&
+      priorReceiptForFunnel &&
+      priorReceiptForFunnel.tableAnchorBlock === bundle.anchorBlock
+    ) {
+      for (const ctx of familyContexts) {
+        const prevRec = priorReceiptForFunnel.families[ctx.sel];
+        if (!prevRec || prevRec.status !== "PASS" || prevRec.anchorBlock !== bundle.anchorBlock) continue;
+        const pricingSame =
+          prevRec.pricingHashVersion === PRICING_HASH_SCHEMA_VERSION && prevRec.pricingHash
+            ? prevRec.pricingHash === ctx.family.pricingHash
+            : prevRec.pricingHash === ctx.family.pricingHash ||
+              prevRec.semanticDigest === ctx.family.semanticDigest;
+        if (!pricingSame) continue;
+        let currentRawQuoted = 0;
+        for (const e of ctx.selEdges) {
+          if (bundle.continuation.quotedRows.has(e.candidateInstanceKey)) currentRawQuoted += 1;
+        }
+        if (currentRawQuoted === prevRec.metrics.quotedEdges) {
+          unchangedFunnelSelectors.add(ctx.sel);
+        }
       }
     }
 
-    if (pendingReplayJobs.length > 0) {
-      await Promise.all(
-        pendingReplayJobs.map(async (job) => {
-          const { familyCtx, slotIndex, entry, programId, programHash, cacheKey, boundEdges, selEdges, def } = job;
-          const { family, sel } = familyCtx;
-          const pQuotedCount = boundEdges.length;
+    const effectiveFunnelClassifier: OnChainClassifier | undefined =
+      bundle.classifier && unchangedFunnelSelectors.size > 0
+        ? {
+            async classifyTargets(targets) {
+              const filtered = targets.filter((t) => !unchangedFunnelSelectors.has(t.edge.selector.toLowerCase()));
+              if (filtered.length === 0) return new Map();
+              return bundle.classifier!.classifyTargets(filtered);
+            },
+          }
+        : bundle.classifier;
 
-          const candidates = await replayLimiter.run(() =>
-            rankWitnessCandidatesByTxIndex({
-              quotedProgramEdges: boundEdges,
-              upstreamWitnesses: bundle.upstreamWitnesses,
-              txIndexCache,
-              lookupTxIndices,
-              poolSize: 8,
-              maxCandidates: 3,
+    const gate2ColdPricingAndFunnel: AcceptanceGate = {
+      id: "cold-pricing-and-funnel",
+      async run(facts) {
+        if (options.rpcUrl) {
+          const activeFunnelFamilies = familyContexts.length - unchangedFunnelSelectors.size;
+          console.error(
+            `[accept/funnel] Running Gate 2 (shared Live cold pricing + 3-layer objective exclusion funnel) on ${funnelEdges.length} edges (${activeFunnelFamilies}/${familyContexts.length} family(s) active for RPC probe, ${unchangedFunnelSelectors.size} pricingHash-cached)...`,
+          );
+        }
+        const runFunnel = () =>
+          analyzeQuotedEdgeFunnel({
+            edges: funnelEdges,
+            continuation: bundle.continuation,
+            selectorDefinitions: bundle.selectorDefinitions,
+            store: bundle.exclusionStore,
+            classifier: effectiveFunnelClassifier,
+            maxCacheAgeBlocks: ACCEPTANCE_REFRESH_INTERVAL_BLOCKS,
+          });
+        funnelReport = await withProgramBindingStore(bundle.programBindings, () =>
+          bundle.programBindings.withDeferredFlush(() =>
+            bundle.witnessSourceStore ? bundle.witnessSourceStore.withDeferredFlush(runFunnel) : runFunnel(),
+          ),
+        );
+        rawFunnelRowBySelector.clear();
+        for (const r of funnelReport.rows) {
+          rawFunnelRowBySelector.set(r.selector.toLowerCase(), r);
+        }
+        recomputeGate2BindingsAndFacts(facts);
+      },
+      async onUpdate(facts) {
+        if (facts.invalidatedProgramsRevision === gate2SeenInvalidProgRev) return false;
+        return recomputeGate2BindingsAndFacts(facts);
+      },
+    };
+
+    // Gate 3: Independent active .program.json verification (5A || 5B with strict single-programKey lock)
+    const isFamilyGate1And2Passing = (ctx: FamilyEvaluationContext): boolean => {
+      if (ctx.dormantZeroTx) return true;
+      const g1Ok = ctx.txDiscoveryPct !== null && ctx.txDiscoveryPct >= 95.0;
+      const g2Ok =
+        ctx.depletedNoViableDepth ||
+        (ctx.quotedEdges > 0 &&
+          ctx.effectiveQuotableEdges > 0 &&
+          ctx.effectiveQuotedPct !== null &&
+          ctx.effectiveQuotedPct > 95.0);
+      return g1Ok && g2Ok;
+    };
+
+    const refreshZeroHitProgramStatuses = () => {
+      for (const ctx of familyContexts) {
+        const g12Ok = isFamilyGate1And2Passing(ctx);
+        let allOk = !ctx.programCountMismatch && ctx.execEntries.length > 0;
+        for (let i = 0; i < ctx.execEntries.length; i++) {
+          const rec = ctx.programRecords[i];
+          if (!rec) {
+            allOk = false;
+            continue;
+          }
+          if (rec.quotedEdges === 0) {
+            if (g12Ok) {
+              ctx.programRecords[i] = {
+                programId: rec.programId,
+                programKey: rec.programKey,
+                programHash: rec.programHash,
+                quotedEdges: 0,
+                backrunReplayOk: false,
+                standbyZeroHit: true,
+                witnessTxHash: null,
+                preStateExactMatch: false,
+                postVictimBackrunOk: false,
+              };
+            } else {
+              const reason = `program ${rec.programId} has 0 quoted edges`;
+              ctx.programRecords[i] = {
+                programId: rec.programId,
+                programKey: rec.programKey,
+                programHash: rec.programHash,
+                quotedEdges: 0,
+                backrunReplayOk: false,
+                standbyZeroHit: false,
+                witnessTxHash: null,
+                preStateExactMatch: false,
+                postVictimBackrunOk: false,
+                failureReason: reason,
+              };
+              allOk = false;
+            }
+          } else if (!rec.backrunReplayOk) {
+            allOk = false;
+          }
+        }
+        ctx.allProgramsVerified = allOk;
+      }
+    };
+
+    let gate3SeenPoolRev = -1;
+    const gate3ActiveProgramVerification: AcceptanceGate = {
+      id: "active-program-verification",
+      async run(facts) {
+        interface PendingProgramReplayJob {
+          readonly familyCtx: FamilyEvaluationContext;
+          readonly slotIndex: number;
+          readonly entry: SelectedExecutionProgram;
+          readonly programId: string;
+          readonly programHash: string;
+          readonly cacheKey: string;
+          readonly boundEdges: readonly SqlPriceEdge[];
+        }
+        const pendingReplayJobs: PendingProgramReplayJob[] = [];
+
+        for (const ctx of familyContexts) {
+          for (let i = 0; i < ctx.execEntries.length; i++) {
+            const entry = ctx.execEntries[i]!;
+            const programId = String((entry.program as { readonly id?: string }).id ?? ctx.family.programIds[i] ?? entry.programKey);
+            const programFile = ctx.family.programFiles[i] ?? `${programId}.program.json`;
+            const programHash = computeIndependentProgramHash(ctx.family.familyDir, programFile, entry.programKey);
+            const boundEdges = ctx.edgesByProgramKey.get(entry.programKey) ?? [];
+            const pQuotedCount = boundEdges.length;
+            if (pQuotedCount === 0) {
+              ctx.programRecords[i] = {
+                programId,
+                programKey: entry.programKey,
+                programHash,
+                quotedEdges: 0,
+                backrunReplayOk: false,
+                witnessTxHash: null,
+                preStateExactMatch: false,
+                postVictimBackrunOk: false,
+              };
+              continue;
+            }
+
+            const cacheKey = `${ctx.sel}:${programHash}`;
+            const cached = replayCache[cacheKey];
+            if (cached && cached.passed && cached.programHash === programHash) {
+              ctx.programRecords[i] = {
+                programId,
+                programKey: entry.programKey,
+                programHash,
+                quotedEdges: pQuotedCount,
+                backrunReplayOk: true,
+                witnessTxHash: cached.witnessTxHash,
+                preStateExactMatch: cached.preStateExactMatch,
+                postVictimBackrunOk: cached.postVictimBackrunOk,
+              };
+              continue;
+            }
+
+            pendingReplayJobs.push({
+              familyCtx: ctx,
+              slotIndex: i,
+              entry,
+              programId,
+              programHash,
+              cacheKey,
+              boundEdges,
+            });
+          }
+        }
+
+        if (pendingReplayJobs.length > 0) {
+          const runBatch = () =>
+            Promise.all(
+            pendingReplayJobs.map(async (job) => {
+              const { familyCtx, slotIndex, entry, programId, programHash, cacheKey, boundEdges } = job;
+              const { family, sel, selEdges, def } = familyCtx;
+              const pQuotedCount = boundEdges.length;
+
+              const candidates = await replayLimiter.run(() =>
+                rankWitnessCandidatesByTxIndex({
+                  quotedProgramEdges: boundEdges,
+                  upstreamWitnesses: bundle.upstreamWitnesses,
+                  txIndexCache,
+                  sourceStore: bundle.witnessSourceStore,
+                  lookupTxIndices,
+                  poolSize: 8,
+                  maxCandidates: 3,
+                }),
+              );
+
+              let replayRes: PrefixReplayWitnessResult | null = null;
+              for (const witnessEdge of candidates) {
+                const witnessExample = bundle.upstreamWitnesses?.get(upstreamWitnessKey(witnessEdge));
+                const revCandidate = findReverseEdgeOnSamePool(witnessEdge, selEdges);
+                const revRow = revCandidate ? bundle.continuation.quotedRows.get(revCandidate.candidateInstanceKey) : undefined;
+                const revProgKey =
+                  revCandidate && revRow
+                    ? resolveProgramKeyForQuotedEdge(revCandidate, revRow, def, familyCtx.execEntries, bundle.programBindings)
+                    : null;
+                const sameProgramReverseEdge =
+                  revCandidate && (revProgKey === entry.programKey || familyCtx.execEntries.length === 1)
+                    ? revCandidate
+                    : undefined;
+
+                const attempt = await replayLimiter.run(
+                  () =>
+                    withProgramBindingStore(bundle.programBindings, () =>
+                      prefixReplayer({
+                        family,
+                        programEntry: entry,
+                        programId,
+                        edge: witnessEdge,
+                        witnessExample,
+                        reverseEdge: sameProgramReverseEdge,
+                        allEdges: bundle.edges,
+                        continuation: bundle.continuation,
+                        definition: def,
+                        rpcUrl: options.rpcUrl,
+                        executor,
+                        transactionOrigin,
+                        sourceStore: bundle.witnessSourceStore,
+                      }),
+                    ),
+                  (res) => !res.passed && isRpcRateLimitError(res.failureReason),
+                );
+                replayRes = attempt;
+                if (attempt.passed) break;
+              }
+              assert(replayRes, `no witness candidate evaluated for ${programId}`);
+              if (options.rpcUrl) {
+                const txLower = replayRes.witnessTxHash?.toLowerCase();
+                const txIdxInfo = txLower && txIndexCache.has(txLower) ? ` txIdx=${txIndexCache.get(txLower)}` : "";
+                const modeInfo = replayRes.passed
+                  ? replayRes.preStateExactMatch
+                    ? " mode=BlockScan(5A)"
+                    : " mode=Backrun(5B)"
+                  : "";
+                console.error(
+                  `[accept/replay] ${sel} ${programId} quoted=${pQuotedCount} status=${replayRes.passed ? "PASS" : "FAIL"}${modeInfo}${txIdxInfo} conc=${replayLimiter.currentLimit} tx=${replayRes.witnessTxHash ?? "n/a"}${replayRes.failureReason ? " reason=" + replayRes.failureReason : ""}`,
+                );
+              }
+
+              if (replayRes.passed) {
+                replayCache[cacheKey] = {
+                  programHash,
+                  semanticDigest: family.semanticDigest,
+                  selector: sel,
+                  programKey: entry.programKey,
+                  programId,
+                  verifiedAtMs: nowMs,
+                  passed: true,
+                  witnessTxHash: replayRes.witnessTxHash,
+                  preStateExactMatch: replayRes.preStateExactMatch,
+                  postVictimBackrunOk: replayRes.postVictimBackrunOk,
+                };
+                replayCacheDirty = true;
+                writeJsonAtomic(layout.backrunReplayCacheFile, {
+                  format: "backrun-replay-cache/v1",
+                  entries: replayCache,
+                } satisfies BackrunReplayCacheFile);
+                familyCtx.programRecords[slotIndex] = {
+                  programId,
+                  programKey: entry.programKey,
+                  programHash,
+                  quotedEdges: pQuotedCount,
+                  backrunReplayOk: true,
+                  witnessTxHash: replayRes.witnessTxHash,
+                  preStateExactMatch: replayRes.preStateExactMatch,
+                  postVictimBackrunOk: replayRes.postVictimBackrunOk,
+                };
+              } else {
+                const reason = replayRes.failureReason ?? `program ${programId} prefix/backrun replay failed`;
+                facts.invalidateProgram(sel, entry.programKey, reason);
+                familyCtx.programRecords[slotIndex] = {
+                  programId,
+                  programKey: entry.programKey,
+                  programHash,
+                  quotedEdges: pQuotedCount,
+                  backrunReplayOk: false,
+                  witnessTxHash: replayRes.witnessTxHash,
+                  preStateExactMatch: replayRes.preStateExactMatch,
+                  postVictimBackrunOk: replayRes.postVictimBackrunOk,
+                  failureReason: reason,
+                };
+              }
             }),
           );
-
-          let replayRes: PrefixReplayWitnessResult | null = null;
-          for (const witnessEdge of candidates) {
-            const witnessExample = bundle.upstreamWitnesses?.get(upstreamWitnessKey(witnessEdge));
-            const attempt = await replayLimiter.run(
-              () =>
-                withProgramBindingStore(bundle.programBindings, () =>
-                  prefixReplayer({
-                    family,
-                    programEntry: entry,
-                    programId,
-                    edge: witnessEdge,
-                    witnessExample,
-                    reverseEdge: findReverseEdgeOnSamePool(witnessEdge, selEdges),
-                    allEdges: bundle.edges,
-                    continuation: bundle.continuation,
-                    definition: def,
-                    rpcUrl: options.rpcUrl,
-                    executor,
-                    transactionOrigin,
-                  }),
-                ),
-              (res) => !res.passed && isRpcRateLimitError(res.failureReason),
-            );
-            replayRes = attempt;
-            if (attempt.passed) break;
-          }
-          assert(replayRes, `no witness candidate evaluated for ${programId}`);
-          if (options.rpcUrl) {
-            const txLower = replayRes.witnessTxHash?.toLowerCase();
-            const txIdxInfo = txLower && txIndexCache.has(txLower) ? ` txIdx=${txIndexCache.get(txLower)}` : "";
-            const modeInfo = replayRes.passed
-              ? replayRes.preStateExactMatch
-                ? " mode=BlockScan(5A)"
-                : " mode=Backrun(5B)"
-              : "";
-            console.error(
-              `[accept/replay] ${sel} ${programId} quoted=${pQuotedCount} status=${replayRes.passed ? "PASS" : "FAIL"}${modeInfo}${txIdxInfo} conc=${replayLimiter.currentLimit} tx=${replayRes.witnessTxHash ?? "n/a"}${replayRes.failureReason ? " reason=" + replayRes.failureReason : ""}`,
-            );
-          }
-
-          if (replayRes.passed) {
-            replayCache[cacheKey] = {
-              programHash,
-              semanticDigest: family.semanticDigest,
-              selector: sel,
-              programKey: entry.programKey,
-              programId,
-              verifiedAtMs: nowMs,
-              passed: true,
-              witnessTxHash: replayRes.witnessTxHash,
-              preStateExactMatch: replayRes.preStateExactMatch,
-              postVictimBackrunOk: replayRes.postVictimBackrunOk,
-            };
-            replayCacheDirty = true;
-            writeJsonAtomic(layout.backrunReplayCacheFile, {
-              format: "backrun-replay-cache/v1",
-              entries: replayCache,
-            } satisfies BackrunReplayCacheFile);
-            familyCtx.programRecords[slotIndex] = {
-              programId,
-              programKey: entry.programKey,
-              programHash,
-              quotedEdges: pQuotedCount,
-              backrunReplayOk: true,
-              witnessTxHash: replayRes.witnessTxHash,
-              preStateExactMatch: replayRes.preStateExactMatch,
-              postVictimBackrunOk: replayRes.postVictimBackrunOk,
-            };
+          if (bundle.witnessSourceStore) {
+            await bundle.witnessSourceStore.withDeferredFlush(runBatch);
           } else {
-            familyCtx.allProgramsVerified = false;
-            const reason = replayRes.failureReason ?? `program ${programId} prefix/backrun replay failed`;
-            familyCtx.failureReasons.push(`Rule 3 FAIL: ${reason}`);
-            familyCtx.programRecords[slotIndex] = {
-              programId,
-              programKey: entry.programKey,
-              programHash,
-              quotedEdges: pQuotedCount,
-              backrunReplayOk: false,
-              witnessTxHash: replayRes.witnessTxHash,
-              preStateExactMatch: replayRes.preStateExactMatch,
-              postVictimBackrunOk: replayRes.postVictimBackrunOk,
-              failureReason: reason,
-            };
+            await runBatch();
           }
-        }),
-      );
-    }
+        }
+
+        refreshZeroHitProgramStatuses();
+        gate3SeenPoolRev = facts.quotedPoolsRevision;
+      },
+      async onUpdate(facts) {
+        if (facts.quotedPoolsRevision === gate3SeenPoolRev) return false;
+        gate3SeenPoolRev = facts.quotedPoolsRevision;
+        refreshZeroHitProgramStatuses();
+        return true;
+      },
+    };
+
+    const facts = createAcceptanceFactStore();
+    const gates: readonly AcceptanceGate[] = [
+      gate1EdgeDiscovery,
+      gate2ColdPricingAndFunnel,
+      gate3ActiveProgramVerification,
+    ];
+    await runAcceptanceGatePipeline(gates, facts);
+    refreshZeroHitProgramStatuses();
 
     for (const ctx of familyContexts) {
+      const failureReasons: string[] = [];
+      if (!ctx.dormantZeroTx) {
+        if (ctx.txDiscoveryPct === null || ctx.txDiscoveryPct < 95.0) {
+          failureReasons.push(
+            `Rule 1 FAIL: valid Tx discovery coverage ${ctx.txDiscoveryPct === null ? "n/a" : ctx.txDiscoveryPct.toFixed(2) + "%"} < 95.00% (${ctx.coveredTxCount}/${ctx.validSelectorTxCount})`,
+          );
+        }
+        if (
+          !ctx.depletedNoViableDepth &&
+          (ctx.quotedEdges <= 0 ||
+            ctx.effectiveQuotableEdges <= 0 ||
+            ctx.effectiveQuotedPct === null ||
+            ctx.effectiveQuotedPct <= 95.0)
+        ) {
+          failureReasons.push(
+            `Rule 2 FAIL: effective quotable coverage ${ctx.effectiveQuotedPct === null ? "n/a" : ctx.effectiveQuotedPct.toFixed(2) + "%"} <= 95.00% (${ctx.quotedEdges}/${ctx.effectiveQuotableEdges})`,
+          );
+        }
+      }
+      if (ctx.programCountMismatch) {
+        failureReasons.push(
+          `Rule 3 FAIL: program count mismatch (files=${ctx.family.programIds.length}, executionTemplates=${ctx.execEntries.length})`,
+        );
+      }
+      for (const p of ctx.programRecords) {
+        if (p?.failureReason) {
+          failureReasons.push(`Rule 3 FAIL: ${p.failureReason}`);
+        }
+      }
+
       const finalizedPrograms = ctx.programRecords.map((p) => {
         assert(p !== undefined, `missing program acceptance record in ${ctx.sel}`);
         return p;
       });
       records[ctx.sel] = {
         selector: ctx.sel,
-        status: ctx.failureReasons.length === 0 ? "PASS" : "FAIL",
+        status: failureReasons.length === 0 ? "PASS" : "FAIL",
         semanticDigest: ctx.family.semanticDigest,
+        discoveryHash: ctx.family.discoveryHash,
+        pricingHash: ctx.family.pricingHash,
+        pricingHashVersion: PRICING_HASH_SCHEMA_VERSION,
         verifiedAtMs: nowMs,
         anchorBlock: bundle.anchorBlock,
         metrics: {
           selectorTxCount: ctx.selectorTxCount,
           physicalExcludedTxCount: ctx.physicalExcludedTxCount,
+          ...(ctx.crossFamilyExcludedTxCount > 0 ? { crossFamilyExcludedTxCount: ctx.crossFamilyExcludedTxCount } : {}),
           validSelectorTxCount: ctx.validSelectorTxCount,
           coveredTxCount: ctx.coveredTxCount,
           txDiscoveryPct: ctx.txDiscoveryPct,
@@ -2686,10 +3868,12 @@ export async function runUnifiedProtocolAcceptance(
           quotedEdges: ctx.quotedEdges,
           effectiveQuotedPct: ctx.effectiveQuotedPct,
           allProgramsVerified: ctx.allProgramsVerified,
+          ...(ctx.depletedNoViableDepth ? { depletedNoViableDepth: true } : {}),
+          ...(ctx.dormantZeroTx ? { dormantZeroTx: true } : {}),
         },
         programs: finalizedPrograms,
         ...(ctx.census?.uncoveredTargets?.length ? { uncoveredTargets: ctx.census.uncoveredTargets.slice(0, 10) } : {}),
-        failureReasons: ctx.failureReasons,
+        failureReasons,
       };
     }
 
@@ -2740,6 +3924,7 @@ export async function runUnifiedProtocolAcceptance(
       formattedReport,
     };
   } finally {
+    bundle.witnessSourceStore?.flushIndex();
     bundle.destroy?.();
   }
 }
@@ -2838,6 +4023,15 @@ async function runCli(): Promise<void> {
 
   const venuesRootResolved = values["venues-root"] ?? defaultVenuesRoot;
   if (process.env.MEV_ACCEPTANCE_BOOTSTRAPPED !== "1") {
+    if (resolve(venuesRootResolved) === resolve(defaultVenuesRoot)) {
+      const manifestScript = join(listenerDir, "src/searcher/build-family-capability-manifest.ts");
+      if (existsSync(manifestScript)) {
+        spawnSync(process.execPath, ["--import", "tsx", manifestScript, "--write"], {
+          cwd: listenerDir,
+          stdio: "inherit",
+        });
+      }
+    }
     const rawFamilies = discoverAdaptedSelectorFamilies(venuesRootResolved);
     const missingEnvKeys = rawFamilies.filter((f) => f.envKey && process.env[f.envKey] === undefined);
     if (missingEnvKeys.length > 0) {

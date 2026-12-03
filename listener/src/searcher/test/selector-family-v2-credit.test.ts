@@ -3,6 +3,7 @@ import test from "node:test";
 import { readFileSync } from "node:fs";
 import { Interface, id, keccak256, toBeHex } from "ethers";
 import { normalizeSelectorNativeCreditDefinition, compileSelectorNativeCreditDiscovery } from "../venues/selector-native-credit-definition.js";
+import { CREDIT_FIXED_DEBT_BPS_CANDIDATES, CREDIT_FIXED_DEBT_BPS_VALUE } from "../venues/declarative-credit-domain.js";
 import { compileSelectorNativeCreditFamily } from "../venues/selector-native-credit.js";
 import { bindSelectorNativeMath } from "../venues/selector-native-math.js";
 import { defineCreditFamily, definedFamilyPluginContractSummary } from "../venues/adapter-family-plugin.js";
@@ -99,10 +100,16 @@ test("v2 credit Ready uses current executor effects, publishes credit price and 
   const graph = projectCreditRouteGraph({ family: f.family, route });
   assert.equal(graph.edge.edgeKind, "credit"); assert.equal(graph.edge.leavesStandingPosition, true); assert.equal(graph.graph.executionVerification, undefined);
   assert.equal(f.plugin.credit.position.finalSafety, "position-and-repayment-required"); assert.equal(f.plugin.execution.buildRuntimeLeg, undefined);
-  const risk = await executeCreditRiskQuote({ family: f.family, route, collateralAmount: 1000000n, debtBps: 10000n, executor,
+  assert.deepEqual(f.plugin.credit.risk.debtBpsCandidates, [CREDIT_FIXED_DEBT_BPS_VALUE]);
+  const risk = await executeCreditRiskQuote({ family: f.family, route, collateralAmount: 1000000n, debtBps: CREDIT_FIXED_DEBT_BPS_VALUE, executor,
     runtimeEvidence: [], source, generation: source.generation, runtime: f.runtime });
   assert.equal(risk.status, "resolved", "reasonCode" in risk ? risk.reasonCode : ""); if (risk.status !== "resolved") return;
-  assert.equal(risk.amountOut, 798250n); assert.equal(risk.blocksPrefixInversion, true); assert.equal(f.sims.length, 2);
+  assert.equal(risk.amountOut, 797451n); assert.equal(risk.blocksPrefixInversion, true); assert.equal(f.sims.length, 2);
+  for (const droppedBps of [8500n, 9500n, 9900n, 10000n]) {
+    const rejected = await executeCreditRiskQuote({ family: f.family, route, collateralAmount: 1000000n, debtBps: droppedBps, executor,
+      runtimeEvidence: [], source, generation: source.generation, runtime: f.runtime });
+    assert.notEqual(rejected.status, "resolved");
+  }
   const handle = issueCreditExecutionHandle({ family: f.family, route, risk, minAmountOut: risk.amountOut, executor, runtimeEvidence: [], source, generation: source.generation });
   const result = buildCreditExecutionFragment({ family: f.family, actionOwnership: f.catalog, handle });
   assert.equal(result.status, "resolved", "reasonCode" in result ? result.reasonCode : ""); if (result.status !== "resolved") return;
@@ -116,7 +123,7 @@ test("credit Ready and risk remain unverified when actual token effects disagree
   await assert.rejects(fixture({ badReady: true }).publish(), /did not publish/);
   const f = fixture({ badRisk: true }), publication = await f.publish();
   const route = prepareCreditFamilyRoutes({ family: f.family, instance: publication.instances[0]!, source, generation: source.generation }).routes[0]!;
-  const result = await executeCreditRiskQuote({ family: f.family, route, collateralAmount: 1000000n, debtBps: 10000n, executor,
+  const result = await executeCreditRiskQuote({ family: f.family, route, collateralAmount: 1000000n, debtBps: CREDIT_FIXED_DEBT_BPS_VALUE, executor,
     runtimeEvidence: [], source, generation: source.generation, runtime: f.runtime });
   assert.notEqual(result.status, "resolved");
   const withoutActive = raw(); withoutActive.binding.flow.steps.pop(); withoutActive.binding.flow.result = "$steps.assets";
@@ -149,13 +156,13 @@ test("historical Credit harness resolves selector ownership and the full credit 
   const routes = await transactionReadyRoutes(envelope, { source, executor, owner: sender });
   assert.equal(routes.length, 1); assert.equal(routes[0]!.execution?.domain, "credit");
   const expected = { id: "credit-selector-reference", familyId: "retired:credit-label", domain: "credit" as const, source: { number: source.number, hash: source.hash }, instanceKey: target,
-    tokenIn: collateral, tokenOut: debt, amountIn: "1000000", amountScope: "test", credit: { debtBps: 10000 }, actors: { executor, owner: sender } };
+    tokenIn: collateral, tokenOut: debt, amountIn: "1000000", amountScope: "test", credit: { debtBps: Number(CREDIT_FIXED_DEBT_BPS_VALUE) }, actors: { executor, owner: sender } };
   const transaction = { version: 1 as const, chainId: 1 as const, transactionHash: h(500), legs: [expected] };
   const evidence: any = { method: "debug_traceTransaction", receipt: { transactionHash: h(500), blockNumber: source.number, blockHash: source.hash, transactionIndex: 0, status: 1, logs: [] },
     rawTrace: { type: "CALL", from: sender, to: target, input: f.observation.data, gas: "0xffff", value: "0x0", output: "0x", gasUsed: "0x1" } };
   const binding = resolveTransactionCaseBinding({ transactionHash: h(500), evidence, routes, expected, familyBinding: "selector" });
   assert.equal(binding.selection, "selector-call"); assert.equal(binding.resolved.familyId, publication.familyId); assert.equal(binding.resolved.domain, "credit");
   const sample = transactionSimulationCase(transaction, expected, undefined, binding.resolved), selected = await assertAcceptanceReadyTarget(envelope, sample);
-  assert.equal(selected.edges.length, 1); assert.equal(selected.edges[0]!.edgeKind, "credit"); assert.equal(sample.trials[0]!.credit?.debtBps, 10000);
+  assert.equal(selected.edges.length, 1); assert.equal(selected.edges[0]!.edgeKind, "credit"); assert.equal(sample.trials[0]!.credit?.debtBps, Number(CREDIT_FIXED_DEBT_BPS_VALUE));
   assert.throws(() => resolveTransactionCaseBinding({ transactionHash: h(500), evidence, routes, expected: { ...expected, domain: "protocol", credit: undefined }, familyBinding: "selector" }), /absent or unsupported/);
 });

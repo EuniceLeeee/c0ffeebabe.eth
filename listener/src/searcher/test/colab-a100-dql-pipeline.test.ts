@@ -10,11 +10,16 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import zlib from "node:zlib";
 import {
   ColabAuthRequiredError,
+  computeColabReplenishBackoffMs,
   runColabA100DqlJob,
   setColabCliTransportForTest,
   withColabA100AutoSession,
   type ColabCliTransport,
 } from "../colab-a100-runner.js";
+import {
+  reconcileWarmPoolOnce,
+  writeWarmPoolStateAtomic,
+} from "../colab-warm-pool.js";
 import { main as parquetDqlCliMain } from "../parquet-dql-cli.js";
 import {
   GCS_SECRET_PLACEHOLDER,
@@ -1206,5 +1211,348 @@ COPY (
     if (prevAllowLocal === undefined) delete process.env.MEV_ALLOW_LOCAL_PARQUET_FIXTURE_FOR_TEST;
     else process.env.MEV_ALLOW_LOCAL_PARQUET_FIXTURE_FOR_TEST = prevAllowLocal;
     await fsp.rm(storeDir, { recursive: true, force: true });
+  }
+});
+
+test("runtime pool replenishment enforces 1m -> 2m -> 3m -> 4m -> 5m -> 5m backoff and scales up to 3 machines", async () => {
+  assert.equal(computeColabReplenishBackoffMs(1, 60_000), 60_000);
+  assert.equal(computeColabReplenishBackoffMs(2, 60_000), 120_000);
+  assert.equal(computeColabReplenishBackoffMs(3, 60_000), 180_000);
+  assert.equal(computeColabReplenishBackoffMs(4, 60_000), 240_000);
+  assert.equal(computeColabReplenishBackoffMs(5, 60_000), 300_000);
+  assert.equal(computeColabReplenishBackoffMs(6, 60_000), 300_000);
+  assert.equal(computeColabReplenishBackoffMs(99, 60_000), 300_000);
+
+  const prevPool = process.env.MEV_COLAB_POOL_SIZE;
+  const prevSustained = process.env.MEV_COLAB_MIN_SUSTAINED_SESSIONS;
+  const prevBaseDelay = process.env.MEV_COLAB_REPLENISH_BASE_DELAY_MS;
+  process.env.MEV_COLAB_POOL_SIZE = "4";
+  process.env.MEV_COLAB_MIN_SUSTAINED_SESSIONS = "3";
+  process.env.MEV_COLAB_REPLENISH_BASE_DELAY_MS = "15";
+
+  const startedSessions: string[] = [];
+  const stoppedSessions: string[] = [];
+  let startAttempt = 0;
+
+  const mockTransport: ColabCliTransport = {
+    async execCli({ args }) {
+      if (args.includes("whoami")) {
+        return {
+          exitCode: 0,
+          stdout: [
+            "Email: tester@example.com",
+            "Scopes:",
+            "  - https://www.googleapis.com/auth/userinfo.email",
+            "  - https://www.googleapis.com/auth/colaboratory",
+          ].join("\n"),
+          stderr: "",
+        };
+      }
+      if (args.includes("sessions")) return { exitCode: 0, stdout: "", stderr: "" };
+      if (args.includes("upload")) return { exitCode: 0, stdout: "Uploaded\n", stderr: "" };
+      if (args.includes("exec")) {
+        await new Promise((r) => setTimeout(r, 40));
+        return { exitCode: 0, stdout: "__MEV_COLAB_EXIT__=0 stage=0\n", stderr: "" };
+      }
+      if (args.includes("download")) {
+        const localGz = args[args.length - 1]!;
+        const gz = zlib.gzipSync(
+          Buffer.from(
+            JSON.stringify({
+              ok: true,
+              hardware: { gpu: "NVIDIA A100-SXM4-40GB", cpus: 12, ramGiB: 83.48 },
+              results: [{ ok: true }],
+            }),
+          ),
+        );
+        await fsp.writeFile(localGz, gz);
+        return { exitCode: 0, stdout: "Downloaded\n", stderr: "" };
+      }
+      throw new Error(`Unexpected args: ${args.join(" ")}`);
+    },
+    async startSessionScript({ args }) {
+      startAttempt += 1;
+      const sess = args[args.indexOf("--session") + 1]!;
+      const gpuArg = args[args.indexOf("--gpu") + 1];
+      assert.equal(gpuArg, "A100", "must request top-priority A100 tier ladder");
+      // 1st start succeeds; 2nd & 3rd get throttled; 4th & 5th succeed dynamically -> reaches 3 machines!
+      if (startAttempt === 2 || startAttempt === 3) {
+        return { exitCode: 1, stdout: "", stderr: "throttled\n" };
+      }
+      startedSessions.push(sess);
+      return { exitCode: 0, stdout: "[colab-a100-start] verified=true\n", stderr: "" };
+    },
+    async stopSessionScript({ args }) {
+      const sess = args[args.indexOf("--session") + 1]!;
+      stoppedSessions.push(sess);
+      return { exitCode: 0, stdout: "[colab-a100-stop] verified=true\n", stderr: "" };
+    },
+  };
+
+  try {
+    setColabCliTransportForTest(mockTransport);
+    const tasks = Array.from({ length: 6 * 16 }, (_, idx) => ({ id: idx }));
+    const res = await runColabA100DqlJob({
+      payload: {
+        kind: "worker-batches",
+        name: "replenish-unit",
+        workerInit: {},
+        tasks,
+        stageBatchLimit: 16,
+      },
+      getGcsToken: () => "tok-secret-1234567890",
+    });
+    assert.equal(res.stages.length, 6);
+    assert.equal(startedSessions.length, 3, "should replenish dynamically up to 3 active machines");
+    assert.deepEqual([...stoppedSessions].sort(), [...startedSessions].sort(), "all 3 machines must stop on finish");
+  } finally {
+    setColabCliTransportForTest(null);
+    if (prevPool === undefined) delete process.env.MEV_COLAB_POOL_SIZE;
+    else process.env.MEV_COLAB_POOL_SIZE = prevPool;
+    if (prevSustained === undefined) delete process.env.MEV_COLAB_MIN_SUSTAINED_SESSIONS;
+    else process.env.MEV_COLAB_MIN_SUSTAINED_SESSIONS = prevSustained;
+    if (prevBaseDelay === undefined) delete process.env.MEV_COLAB_REPLENISH_BASE_DELAY_MS;
+    else process.env.MEV_COLAB_REPLENISH_BASE_DELAY_MS = prevBaseDelay;
+  }
+});
+
+test("standalone us-east4 CPU-HM warm pool cleans [?]/non-use4 draws, reaps idle burst TPUs, and skips VM grabs when >= 2 warm VMs ready", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "mev-test-warm-pool-"));
+  try {
+    const stateFile = path.join(tmpDir, "pool-state.json");
+    const unassignedEndpoints: string[] = [];
+    const stoppedNames: string[] = [];
+    let nowClock = 1_700_000_000_000;
+    let newDrawIdx = 0;
+
+    // Seed initial state with an idle burst TPU session (idle 20m >= 15m)
+    await writeWarmPoolStateAtomic(stateFile, {
+      schemaVersion: 1,
+      updatedAtMs: nowClock - 20 * 60_000,
+      targetCount: 3,
+      minReadyToSkipGrab: 2,
+      regionPrefix: "use4",
+      consecutiveRateLimitFailures: 0,
+      nextRetryNotBeforeMs: 0,
+      sessions: [],
+      burstLeases: [
+        {
+          sessionName: "mev-burst-tpu1",
+          endpoint: "tpu-v6e1-use4a0-old",
+          hardware: "V6E1",
+          createdAtMs: nowClock - 30 * 60_000,
+          lastActiveAtMs: nowClock - 20 * 60_000,
+        },
+      ],
+    });
+
+    const liveMap = new Map<string, { endpoint: string; hardware: string; shape: string; variant: string }>([
+      ["?", { endpoint: "tpu-v5e1-usw4a0-orphan", hardware: "V5E1", shape: "Standard", variant: "TPU" }],
+      ["mev-burst-tpu1", { endpoint: "tpu-v6e1-use4a0-old", hardware: "V6E1", shape: "Standard", variant: "TPU" }],
+    ]);
+
+    const poolTransport: ColabCliTransport = {
+      async execCli({ args }) {
+        if (args.includes("sessions")) {
+          if (liveMap.size === 0) return { exitCode: 0, stdout: "[colab] No active sessions found on server.\n", stderr: "" };
+          const lines = [...liveMap.entries()].map(
+            ([n, v]) => `[${n}] ${v.endpoint} | Hardware: ${v.hardware} | Shape: ${v.shape} | Variant: ${v.variant}`,
+          );
+          return { exitCode: 0, stdout: lines.join("\n") + "\n", stderr: "" };
+        }
+        if (args.includes("new")) {
+          assert(args.includes("--high-mem") && !args.includes("--gpu"), "warm pool must request CPU-HM only");
+          const sName = args[args.indexOf("-s") + 1]!;
+          newDrawIdx += 1;
+          if (newDrawIdx === 1) {
+            // 1st draw lands in wrong region usc1 -> must be immediately closed and redrawn!
+            liveMap.set(sName, { endpoint: "m-hm-usc1a0-wrong", hardware: "CPU", shape: "High-RAM", variant: "DEFAULT" });
+            return { exitCode: 0, stdout: "[colab] Session READY.\n", stderr: "" };
+          }
+          if (newDrawIdx === 2 || newDrawIdx === 3) {
+            // Draws 2 & 3 land in use4 -> slot 1 and slot 2 succeed!
+            liveMap.set(sName, {
+              endpoint: `m-hm-use4b0-good${newDrawIdx}`,
+              hardware: "CPU",
+              shape: "High-RAM",
+              variant: "DEFAULT",
+            });
+            return { exitCode: 0, stdout: "[colab] Session READY.\n", stderr: "" };
+          }
+          // Draw 4 hits Colab 412 rate limit -> must trigger 1m backoff
+          return { exitCode: 1, stdout: "", stderr: "[colab] Allocation refused (precondition failed).\n" };
+        }
+        if (args.includes("stop")) {
+          const sIdx = args.indexOf("-s");
+          if (sIdx >= 0) {
+            const target = args[sIdx + 1]!;
+            stoppedNames.push(target);
+            liveMap.delete(target);
+          } else {
+            liveMap.delete("?");
+          }
+          return { exitCode: 0, stdout: "[colab] Session terminated.\n", stderr: "" };
+        }
+        if (args.includes("exec")) {
+          return {
+            exitCode: 0,
+            stdout:
+              '__MEV_WARM_BOOTSTRAP_JSON__={"hostname":"use4-vm","cpus":8,"freeDiskGiB":192.5}\n__MEV_WARM_HEARTBEAT_JSON__={"ok":true,"freeDiskGiB":192.5}\n',
+            stderr: "",
+          };
+        }
+        throw new Error(`Unexpected pool CLI call: ${args.join(" ")}`);
+      },
+    };
+
+    const stateAfterTick = await reconcileWarmPoolOnce({
+      stateFilePath: stateFile,
+      targetCount: 3,
+      minReadyToSkipGrab: 2,
+      baseBackoffMs: 60_000,
+      nonTargetRedrawPauseMs: 1,
+      transport: poolTransport,
+      unassignEndpointFn: async (ep) => {
+        unassignedEndpoints.push(ep);
+        for (const [k, v] of liveMap.entries()) {
+          if (v.endpoint === ep) liveMap.delete(k);
+        }
+      },
+      nowFn: () => nowClock,
+    });
+
+    assert(unassignedEndpoints.includes("tpu-v5e1-usw4a0-orphan"), "must unassign [?] orphan endpoint");
+    assert(unassignedEndpoints.includes("m-hm-usc1a0-wrong"), "must unassign non-use4 draw immediately");
+    assert(stoppedNames.includes("mev-burst-tpu1"), "must auto-stop idle burst TPU session");
+    assert.equal(stateAfterTick.sessions.length, 2, "2 us-east4 CPU-HM slots ready before rate limit");
+    assert.deepEqual(
+      stateAfterTick.sessions.map((s) => s.sessionName),
+      ["mev-pool-use4-1", "mev-pool-use4-2"],
+    );
+    assert.equal(stateAfterTick.consecutiveRateLimitFailures, 1);
+    assert.equal(stateAfterTick.nextRetryNotBeforeMs, nowClock + 60_000, "1st rate limit backs off 1m");
+
+    // Now run a multi-stage DQL job while warm pool already has 2 ready us-east4 sessions (>= 2)!
+    let startScriptCalls = 0;
+    let stopScriptCalls = 0;
+    const dispatchedBySession = new Map<string, string[]>();
+
+    const jobTransport: ColabCliTransport = {
+      async startSessionScript() {
+        startScriptCalls += 1;
+        throw new Error("must NEVER start new sessions when warm pool already has >= 2 machines");
+      },
+      async stopSessionScript() {
+        stopScriptCalls += 1;
+        throw new Error("must NEVER stop warm-pool sessions after job completion");
+      },
+      async execCli({ args }) {
+        if (args.includes("sessions")) {
+          return poolTransport.execCli({ bin: "colab", args });
+        }
+        if (args.includes("upload")) {
+          return { exitCode: 0, stdout: "Uploaded\n", stderr: "" };
+        }
+        if (args.includes("exec")) {
+          const sName = args[args.indexOf("-s") + 1]!;
+          const launcherFile = args[args.indexOf("-f") + 1]!;
+          const src = await fsp.readFile(launcherFile, "utf8");
+          const stMatch = /STAGE_IDX = (\d+)/.exec(src);
+          const list = dispatchedBySession.get(sName) ?? [];
+          list.push(stMatch?.[1] ?? "?");
+          dispatchedBySession.set(sName, list);
+          return { exitCode: 0, stdout: "__MEV_COLAB_EXIT__=0 stage=0\n", stderr: "" };
+        }
+        if (args.includes("download")) {
+          const localGz = args[args.length - 1]!;
+          const gz = zlib.gzipSync(
+            Buffer.from(
+              JSON.stringify({
+                ok: true,
+                hardware: { gpu: null, cpus: 8, ramGiB: 51.0 },
+                results: [{ ok: true }],
+              }),
+            ),
+          );
+          await fsp.writeFile(localGz, gz);
+          return { exitCode: 0, stdout: "Downloaded\n", stderr: "" };
+        }
+        throw new Error(`Unexpected job CLI call: ${args.join(" ")}`);
+      },
+    };
+
+    const prevPool = process.env.MEV_COLAB_POOL_SIZE;
+    process.env.MEV_COLAB_POOL_SIZE = "4";
+    try {
+      setColabCliTransportForTest(jobTransport);
+      const tasks = Array.from({ length: 4 * 16 }, (_, idx) => ({ id: idx }));
+      const jobRes = await runColabA100DqlJob({
+        payload: {
+          kind: "worker-batches",
+          name: "warm-pool-zero-grab-unit",
+          workerInit: {},
+          tasks,
+          stageBatchLimit: 16,
+        },
+        getGcsToken: () => "tok-secret-warm-pool-test",
+        config: {
+          warmPoolStatePath: stateFile,
+          minWarmPoolReady: 2,
+        },
+      });
+      assert.equal(jobRes.stages.length, 4);
+      assert.equal(startScriptCalls, 0, "0 new VMs grabbed when warm pool >= 2");
+      assert.equal(stopScriptCalls, 0, "0 warm VMs stopped after job");
+      assert.equal(jobRes.colabSession.reusedSession, true);
+      assert.equal(jobRes.colabSession.terminated, false);
+      assert.deepEqual(dispatchedBySession.get("mev-pool-use4-1"), ["0", "2"], "slot 1 gets deterministic even stages");
+      assert.deepEqual(dispatchedBySession.get("mev-pool-use4-2"), ["1", "3"], "slot 2 gets deterministic odd stages");
+
+      // Verify zero affinity drift when stage_0 is already cached in stageCacheDir (`pendingStages = [1, 2, 3]`)
+      const stageCacheDir = path.join(tmpDir, "stage-cache");
+      const prevCacheEnv = process.env.MEV_COLAB_STAGE_CACHE_DIR;
+      process.env.MEV_COLAB_STAGE_CACHE_DIR = stageCacheDir;
+      try {
+        await runColabA100DqlJob({
+          payload: {
+            kind: "worker-batches",
+            name: "warm-pool-no-drift",
+            workerInit: {},
+            tasks,
+            stageBatchLimit: 16,
+          },
+          getGcsToken: () => "tok-secret-warm-pool-test",
+          config: { warmPoolStatePath: stateFile, minWarmPoolReady: 2 },
+        });
+        const cacheSubdirs = await fsp.readdir(stageCacheDir);
+        assert.equal(cacheSubdirs.length, 1);
+        const subCache = path.join(stageCacheDir, cacheSubdirs[0]!);
+        // Delete ONLY stage_1 so pending = [1] (queue index i=0, but stageIdx=1 -> MUST go to slot 2, NOT slot 1!)
+        await fsp.rm(path.join(subCache, "stage_1.json.gz"), { force: true });
+        dispatchedBySession.clear();
+        await runColabA100DqlJob({
+          payload: {
+            kind: "worker-batches",
+            name: "warm-pool-no-drift",
+            workerInit: {},
+            tasks,
+            stageBatchLimit: 16,
+          },
+          getGcsToken: () => "tok-secret-warm-pool-test",
+          config: { warmPoolStatePath: stateFile, minWarmPoolReady: 2 },
+        });
+        assert.equal(dispatchedBySession.get("mev-pool-use4-1"), undefined, "slot 1 must NOT steal single odd stage_1");
+        assert.deepEqual(dispatchedBySession.get("mev-pool-use4-2"), ["1"], "stage_1 stays pinned to slot 2 despite stage_0 cache skip");
+      } finally {
+        if (prevCacheEnv === undefined) delete process.env.MEV_COLAB_STAGE_CACHE_DIR;
+        else process.env.MEV_COLAB_STAGE_CACHE_DIR = prevCacheEnv;
+      }
+    } finally {
+      setColabCliTransportForTest(null);
+      if (prevPool === undefined) delete process.env.MEV_COLAB_POOL_SIZE;
+      else process.env.MEV_COLAB_POOL_SIZE = prevPool;
+    }
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
   }
 });

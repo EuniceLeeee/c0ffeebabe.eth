@@ -1,0 +1,16 @@
+{
+  "format": "identity-options/v1",
+  "selector": "0x90323177",
+  "signature": "function supplyFrom(address, address, address, uint256)",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_90323177_ENABLED"
+  },
+  "options": [
+    {
+      "id": "comet-base-supply-from",
+      "tokenIn": "function baseToken() view returns (address)",
+      "tokenOut": "$target"
+    }
+  ]
+}

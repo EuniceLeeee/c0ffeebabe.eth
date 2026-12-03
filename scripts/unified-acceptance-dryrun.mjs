@@ -211,6 +211,8 @@ export function buildDryRunEnvironment({
 
     // Unified protocol acceptance artifacts
     SEARCHER_PROTOCOL_ACCEPTANCE_RECEIPT_PATH: acceptanceInputs.receiptPath,
+    // Dry-run never gates on acceptance results (advisory); live stays enforced.
+    SEARCHER_PROTOCOL_ACCEPTANCE_ENFORCEMENT: acceptanceInputs.enforcement ?? 'enforce',
     SEARCHER_SQL_LIVE_INPUT_PATH: acceptanceInputs.sqlInputPath,
     SEARCHER_SQL_LIVE_INPUT_SHA256: acceptanceInputs.sqlInputSha256,
     SEARCHER_PROGRAM_BINDINGS_STATIC_DIR: acceptanceInputs.programBindingsDir,
@@ -224,13 +226,14 @@ export function buildDryRunEnvironment({
     SEARCHER_EAGER_STATE_BACKEND: '0',
     SEARCHER_BLOCKSCAN_EAGER_STATE_BACKEND: '0',
     SEARCHER_STARTUP_BATCH_PROBE: '1',
+    SEARCHER_STARTUP_BATCH_HOT_ITEMS_PER_CALL: '10',
     SEARCHER_SOLVER_BATCH_PROBE: '1',
-    SEARCHER_BLOCKSCAN_SOLVER_PARALLEL_COARSE: '1',
+    SEARCHER_BLOCKSCAN_SOLVER_PARALLEL_COARSE: '0',
     SEARCHER_BLOCKSCAN_STATE_RPC_BATCH_CONCURRENCY: '8',
     SEARCHER_BLOCKSCAN_EXACT_RPC_BATCH_CONCURRENCY: '36',
     SEARCHER_RPC_TRANSPORT_MAX_CONCURRENCY: '44',
     SEARCHER_BLOCKSCAN_SOLVE_CONCURRENCY: '8',
-    SEARCHER_BLOCKSCAN_SOLVER_QUOTE_CONCURRENCY: '40',
+    SEARCHER_BLOCKSCAN_SOLVER_QUOTE_CONCURRENCY: '160',
     SEARCHER_BLOCKSCAN_FINAL_SIM_CONCURRENCY: '8',
 
     // Prior live baseline parameters
@@ -244,7 +247,7 @@ export function buildDryRunEnvironment({
     SEARCHER_BLOCKSCAN_EFFECTIVE_WETH_INPUT: wethInput,
     SEARCHER_BLOCKSCAN_EFFECTIVE_AMOUNT_CASCADE_ENABLED: '0',
     SEARCHER_BLOCKSCAN_N_MINUS_ONE_FALLBACK: '0',
-    SEARCHER_BLOCKSCAN_MAX_CANDIDATES: '10',
+    SEARCHER_BLOCKSCAN_MAX_CANDIDATES: '32',
     SEARCHER_BLOCKSCAN_REFINE_CANDIDATES: '512',
     SEARCHER_BLOCKSCAN_SINGLE_FUNDING_ENABLED: '1',
     SEARCHER_BLOCKSCAN_MIN_SPREAD_BPS: '10',
@@ -322,6 +325,10 @@ export function createDryRunMonitor({ blockLimit, startedAtMs = Date.now(), onTa
   let pricePublication = null;
   let warmPasses = 0;
   let latestWarmPass = null;
+  let startupAlchemyRpc = null;
+  let latestCumulativeAlchemyRpc = null;
+  let formalWindowCuTotal = 0;
+  const formalWindowCuSamples = [];
   let formalPassesObserved = 0;
   let formalCompletedCount = 0;
   let fatalError = null;
@@ -384,13 +391,27 @@ export function createDryRunMonitor({ blockLimit, startedAtMs = Date.now(), onTa
           solverPlans: v.planner_solver_detail?.solverPlans ?? 0,
           solverAmountPoints: v.planner_solver_detail?.solverAmountPoints ?? 0,
           stageTimingMs: v.stage_timing_ms ?? null,
+          alchemyWindowCu: v.alchemy_rpc?.window?.cu ?? null,
+          alchemyWindowHttp: v.alchemy_rpc?.window?.http_requests ?? null,
+          alchemyByMethod: v.alchemy_rpc?.window?.by_method ?? null,
+          fundingCache: v.state_preparation_detail?.funding_cache ?? null,
         };
+        if (v.alchemy_rpc?.cumulative) {
+          latestCumulativeAlchemyRpc = v.alchemy_rpc.cumulative;
+        }
         if (v.startup_warm) {
           warmPasses++;
           latestWarmPass = summary;
+          if (v.alchemy_rpc?.cumulative) {
+            startupAlchemyRpc = v.alchemy_rpc.cumulative;
+          }
           return;
         }
         formalPassesObserved++;
+        if (typeof summary.alchemyWindowCu === 'number' && Number.isFinite(summary.alchemyWindowCu)) {
+          formalWindowCuTotal += summary.alchemyWindowCu;
+          formalWindowCuSamples.push(summary.alchemyWindowCu);
+        }
         outcomes[summary.outcome] = (outcomes[summary.outcome] ?? 0) + 1;
         recentFormalBlocks.push(summary);
         if (recentFormalBlocks.length > 20) recentFormalBlocks.shift();
@@ -411,6 +432,15 @@ export function createDryRunMonitor({ blockLimit, startedAtMs = Date.now(), onTa
     readLine,
     snapshot(childPid = null) {
       const rssBytes = readChildRssBytes(childPid);
+      let formalWindowCuP50 = null;
+      if (formalWindowCuSamples.length > 0) {
+        const sortedCu = [...formalWindowCuSamples].sort((a, b) => a - b);
+        formalWindowCuP50 = sortedCu[Math.floor((sortedCu.length - 1) / 2)];
+      }
+      const formalWindowCuAvg =
+        formalWindowCuSamples.length > 0
+          ? Math.round((formalWindowCuTotal / formalWindowCuSamples.length) * 100) / 100
+          : null;
       return {
         startedAtMs,
         updatedAtMs: Date.now(),
@@ -427,6 +457,14 @@ export function createDryRunMonitor({ blockLimit, startedAtMs = Date.now(), onTa
         formalCompletedCount,
         outcomes: { ...outcomes },
         recentFormalBlocks: [...recentFormalBlocks],
+        alchemySummary: {
+          startup: startupAlchemyRpc,
+          formalMeasuredBlocks: formalWindowCuSamples.length,
+          formalWindowCuTotal,
+          formalWindowCuAvg,
+          formalWindowCuP50,
+          cumulative: latestCumulativeAlchemyRpc,
+        },
         fatalError,
         childPid,
         childRssBytes: rssBytes,
@@ -452,6 +490,8 @@ export async function runPreflight(options) {
     venuesRoot: options.venuesRoot,
     acceptanceRoot: options.acceptanceRoot,
     currentHead,
+    // Keyless dry-run: every adapted family runs; receipt problems are warnings.
+    enforcement: 'advisory',
   });
   const diskTarget = existingParentDir(options.runsDir);
   const disk = statfsSync(diskTarget);
@@ -472,9 +512,14 @@ export async function runPreflight(options) {
       tableAnchorBlock: acceptanceInputs.tableAnchorBlock,
       ageBlocks: acceptanceInputs.ageBlocks,
       activeConversionFamilies: acceptanceInputs.activeSelectors.length,
+      activeCreditFamilies: acceptanceInputs.creditSelectors.length,
       activeSelectors: acceptanceInputs.activeSelectors,
+      creditSelectors: acceptanceInputs.creditSelectors,
       infraSelectors: acceptanceInputs.infraSelectors,
       disabledConversionFamilies: acceptanceInputs.disabledSelectors.length,
+      acceptanceEnforcement: acceptanceInputs.enforcement,
+      acceptanceViolations: acceptanceInputs.acceptanceViolations?.length ?? 0,
+      acceptanceViolationDetail: (acceptanceInputs.acceptanceViolations ?? []).slice(0, 50),
       sqlInputPath: acceptanceInputs.sqlInputPath,
       sqlInputSha256: acceptanceInputs.sqlInputSha256,
       programBindingsDir: acceptanceInputs.programBindingsDir,
@@ -514,9 +559,13 @@ async function runStart(options) {
       tableAnchorBlock: acceptanceInputs.tableAnchorBlock,
       ageBlocksAtStart: acceptanceInputs.ageBlocks,
       activeConversionFamilies: acceptanceInputs.activeSelectors.length,
+      activeCreditFamilies: acceptanceInputs.creditSelectors.length,
       activeSelectors: acceptanceInputs.activeSelectors,
+      creditSelectors: acceptanceInputs.creditSelectors,
       infraSelectors: acceptanceInputs.infraSelectors,
       disabledConversionFamilies: acceptanceInputs.disabledSelectors.length,
+      acceptanceEnforcement: acceptanceInputs.enforcement,
+      acceptanceViolations: acceptanceInputs.acceptanceViolations ?? [],
       sqlInputPath: acceptanceInputs.sqlInputPath,
       sqlInputSha256: acceptanceInputs.sqlInputSha256,
     },
@@ -598,6 +647,8 @@ async function runStart(options) {
         tableAnchorBlock: report.tableAnchorBlock,
         ageBlocks: report.ageBlocks,
         activeConversionFamilies: report.activeConversionFamilies,
+        activeCreditFamilies: report.activeCreditFamilies,
+        creditSelectors: report.creditSelectors,
         infraSelectors: report.infraSelectors,
         sqlInputSha256: report.sqlInputSha256,
       }) + '\n',

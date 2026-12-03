@@ -3,14 +3,14 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
-import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
 import { pathToFileURL } from "node:url";
 import { parentPort, workerData } from "node:worker_threads";
 import {
   classifyPhysicalNonConversionFrame,
   createPhysicalTxContext,
-} from "./physical-non-conversion-core.mjs";
+  filterPhysicallyValidDiscoveredEdges,
+} from "./live-conversion-physics.mjs";
 
 const sha256Hex = (s) => createHash("sha256").update(s).digest("hex");
 
@@ -138,21 +138,66 @@ export async function streamDuckDbJsonLines(bin, sql, onRow) {
     });
     child.stdin.end(effectiveSql);
 
-    const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    child.stdout.setEncoding("utf8");
     let rowError = null;
     let killedByWorker = false;
-    try {
-      for await (const line of rl) {
-        if (!line) continue;
-        onRow(JSON.parse(line));
-      }
-    } catch (err) {
+    let remainder = "";
+    const abortOnRowError = (err) => {
       rowError = err;
       if (child.exitCode === null && child.signalCode === null) {
         killedByWorker = true;
         child.kill("SIGTERM");
       }
-    }
+    };
+    child.stdout.on("data", (chunk) => {
+      if (rowError) return;
+      let start = 0;
+      let nl = chunk.indexOf("\n", start);
+      if (nl === -1) {
+        remainder += chunk;
+        return;
+      }
+      const firstLine = remainder ? remainder + chunk.slice(0, nl) : chunk.slice(0, nl);
+      remainder = "";
+      if (firstLine) {
+        const cleanFirst = firstLine.endsWith("\r") ? firstLine.slice(0, -1) : firstLine;
+        if (cleanFirst) {
+          try {
+            onRow(JSON.parse(cleanFirst));
+          } catch (err) {
+            abortOnRowError(err);
+            return;
+          }
+        }
+      }
+      start = nl + 1;
+      while ((nl = chunk.indexOf("\n", start)) !== -1) {
+        const rawLine = chunk.slice(start, nl);
+        start = nl + 1;
+        const clean = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+        if (!clean) continue;
+        try {
+          onRow(JSON.parse(clean));
+        } catch (err) {
+          abortOnRowError(err);
+          return;
+        }
+      }
+      if (start < chunk.length) {
+        remainder = chunk.slice(start);
+      }
+    });
+    child.stdout.on("end", () => {
+      if (rowError || !remainder) return;
+      const clean = remainder.endsWith("\r") ? remainder.slice(0, -1) : remainder;
+      remainder = "";
+      if (!clean) return;
+      try {
+        onRow(JSON.parse(clean));
+      } catch (err) {
+        rowError = err;
+      }
+    });
 
     const { code: exitCode, signal: exitSignal } = await new Promise((resolve, reject) => {
       child.on("error", reject);
@@ -197,7 +242,9 @@ function isSameCallSubtree(a, b) {
 export async function runEdgesAndCensusTask(task, workerInit = {}) {
   const {
     duckdbSql,
+    duckdbSqls,
     selectors = [],
+    edgeSelectors,
     allSelectors = false,
     censusOnly = false,
     uncoveredLimit = 200,
@@ -212,6 +259,11 @@ export async function runEdgesAndCensusTask(task, workerInit = {}) {
 
   const sortedSelectors = [...new Set(selectors.map((s) => s.toLowerCase()))].sort();
   const selectorSet = new Set(sortedSelectors);
+  const edgeSelectorSet = Array.isArray(edgeSelectors)
+    ? new Set(edgeSelectors.map((s) => String(s).toLowerCase()))
+    : selectorSet;
+  const skipEdges = censusOnly || (!allSelectors && edgeSelectorSet.size === 0);
+  const sqlList = Array.isArray(duckdbSqls) && duckdbSqls.length > 0 ? duckdbSqls : [duckdbSql];
   const allowedTopicSet =
     Array.isArray(allowedDiscoveryTopics) && allowedDiscoveryTopics.length > 0
       ? new Set(allowedDiscoveryTopics.map((t) => String(t).toLowerCase()))
@@ -238,7 +290,7 @@ export async function runEdgesAndCensusTask(task, workerInit = {}) {
   const edgeAcc = new Map();
   const addrRe = /^0x[0-9a-f]{40}$/;
 
-  await streamDuckDbJsonLines(duckdbBin, duckdbSql, (row) => {
+  const onTraceRow = (row) => {
     if (!Array.isArray(row.frames)) return;
     const txHash = row.txHash;
     const frames = row.frames;
@@ -272,7 +324,16 @@ export async function runEdgesAndCensusTask(task, workerInit = {}) {
       }
     }
 
-    const discovered = traceFlowsFn(frames, discoveryLogs) || [];
+    const rawDiscovered = traceFlowsFn(frames, discoveryLogs) || [];
+    let txPhysicalCtx = null;
+    const getTxPhysicalCtx = () => {
+      if (txPhysicalCtx === null) txPhysicalCtx = createPhysicalTxContext(frames, logs);
+      return txPhysicalCtx;
+    };
+    const discovered =
+      rawDiscovered.length > 0
+        ? filterPhysicallyValidDiscoveredEdges(rawDiscovered, frames, logs, getTxPhysicalCtx())
+        : rawDiscovered;
 
     const badPrefixes = [];
     for (let i = 0; i < frames.length; i++) {
@@ -326,7 +387,7 @@ export async function runEdgesAndCensusTask(task, workerInit = {}) {
 
     if (perTxBySel) {
       const physicalCtx =
-        includePhysicalExclusion && hasAnyUncovered ? createPhysicalTxContext(frames, logs) : null;
+        includePhysicalExclusion && hasAnyUncovered ? getTxPhysicalCtx() : null;
 
       for (const [sig, calls] of perTxBySel.entries()) {
         const cEntry = censusAcc.get(sig);
@@ -402,9 +463,9 @@ export async function runEdgesAndCensusTask(task, workerInit = {}) {
                 alts.add(`${dPoolAddr}|${dPoolId}|${dSel}`);
               }
             }
-            txClauses.add([...alts].sort().join("||"));
+            txClauses.add([...alts].sort().join(";"));
           }
-          const comboKey = [...txClauses].sort().join("&&");
+          const comboKey = [...txClauses].sort().join("&");
           cEntry.crossFamilyCollisionBuckets.set(
             comboKey,
             (cEntry.crossFamilyCollisionBuckets.get(comboKey) ?? 0) + 1,
@@ -413,11 +474,11 @@ export async function runEdgesAndCensusTask(task, workerInit = {}) {
       }
     }
 
-    if (censusOnly) return;
+    if (skipEdges) return;
 
     for (let i = 0; i < discovered.length; i++) {
       const e = discovered[i];
-      if (!e || (!allSelectors && !selectorSet.has(e.selector))) continue;
+      if (!e || (!allSelectors && !edgeSelectorSet.has(e.selector))) continue;
 
       const observedPoolAddress = e.poolAddress ?? null;
       const poolId = e.poolId ?? null;
@@ -513,11 +574,18 @@ export async function runEdgesAndCensusTask(task, workerInit = {}) {
         }
       }
     }
-  });
+  };
+
+  for (const sqlItem of sqlList) {
+    if (sqlItem) {
+      await streamDuckDbJsonLines(duckdbBin, sqlItem, onTraceRow);
+    }
+  }
 
   const censusOut = {};
   for (const [sel, c] of censusAcc.entries()) {
     censusOut[sel] = {
+      ...(includePhysicalExclusion ? { censusSchemaVersion: 2 } : {}),
       selectorTxCount: c.selectorTxCount,
       coveredTxCount: c.coveredTxCount,
       ...(includePhysicalExclusion ? { rawFullyCoveredTxCount: c.rawFullyCoveredTxCount } : {}),
@@ -544,7 +612,7 @@ export async function runEdgesAndCensusTask(task, workerInit = {}) {
   }
 
   const edgesOut = [];
-  if (!censusOnly) {
+  if (!skipEdges) {
     for (const g of edgeAcc.values()) {
       const callTarget = g.targetNonNull > 0 && g.minTarget === g.maxTarget ? g.minTarget : null;
       const hookDataState =
@@ -809,9 +877,23 @@ async function runCliMain() {
   const spec = JSON.parse(await fsp.readFile(values["task-file"], "utf8"));
   const workerInit = spec.workerInit ?? {};
   const tasks = Array.isArray(spec.tasks) ? spec.tasks : [spec.task];
-  const results = [];
-  for (const t of tasks) {
-    results.push(await dispatchWorkerTask(t, workerInit));
+  let results;
+  if (
+    spec.coalesceEdgesAndCensus === true &&
+    Array.isArray(spec.tasks) &&
+    tasks.length > 1 &&
+    tasks.every((t) => t && (t.mode === "edges_and_census" || t.mode === "census_only"))
+  ) {
+    const mergedTask = {
+      ...tasks[0],
+      duckdbSqls: tasks.map((t) => t.duckdbSql),
+    };
+    results = [await dispatchWorkerTask(mergedTask, workerInit)];
+  } else {
+    results = [];
+    for (const t of tasks) {
+      results.push(await dispatchWorkerTask(t, workerInit));
+    }
   }
   const outPayload = Array.isArray(spec.tasks) ? { results } : { result: results[0] };
   const tmpOut = `${values["out-file"]}.tmp-${process.pid}`;

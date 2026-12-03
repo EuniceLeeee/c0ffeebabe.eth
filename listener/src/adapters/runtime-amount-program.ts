@@ -257,15 +257,62 @@ export type RuntimeSettlementRequest =
   | { readonly kind: "deferred-input"; readonly paymentProgram: string; readonly paymentAmount: bigint;
       readonly paymentInput?: "debt" };
 
+const settlementFlowTailCache = new Map<string, Uint8Array>();
+
 /** This route witness excludes its own diagnostic tags. The simulator also
  * checks the complete compiled execution input before trusting an envelope. */
 export function runtimeSettlementFlowHash(amount: bigint, minimumReturn: bigint,
   legs: readonly { tokenIn: string; tokenOut: string; program: string }[]): string {
+  if (amount >= 0n && amount <= ethers.MaxUint256 && minimumReturn >= 0n && minimumReturn <= ethers.MaxUint256) {
+    let key = "";
+    for (let i = 0; i < legs.length; i++) {
+      const l = legs[i]!;
+      key += `${l.tokenIn.toLowerCase()}|${l.tokenOut.toLowerCase()}|${l.program.toLowerCase()};`;
+    }
+    let tail = settlementFlowTailCache.get(key);
+    if (!tail) {
+      const full = ethers.getBytes(ethers.AbiCoder.defaultAbiCoder().encode(
+        ["uint256", "uint256", "tuple(address tokenIn,address tokenOut,bytes program)[]"],
+        [0n, 0n, legs],
+      ));
+      tail = full.slice(64);
+      if (settlementFlowTailCache.size >= 4096) settlementFlowTailCache.clear();
+      settlementFlowTailCache.set(key, tail);
+    }
+    const buf = new Uint8Array(64 + tail.length);
+    buf.set(uint256ToBytes(amount), 0);
+    buf.set(uint256ToBytes(minimumReturn), 32);
+    buf.set(tail, 64);
+    return ethers.keccak256(buf);
+  }
   return ethers.keccak256(ethers.AbiCoder.defaultAbiCoder().encode(
     ["uint256", "uint256", "tuple(address tokenIn,address tokenOut,bytes program)[]"],
     [amount, minimumReturn, legs],
   ));
 }
+interface CachedRuntimeFlowTemplate {
+  readonly legs: readonly {
+    readonly tokenIn: string;
+    readonly tokenOut: string;
+    readonly tokenInChecksum: string;
+    readonly tokenOutChecksum: string;
+    readonly tokenInLower: string;
+    readonly tokenOutLower: string;
+    readonly program: string;
+    readonly inputMode?: "maximum";
+  }[];
+  readonly maximumInputMask: number;
+  readonly prefixRecords: readonly Uint8Array[];
+  readonly lastAddrIn: Uint8Array;
+  readonly lastAddrOut: Uint8Array;
+  readonly lastLenBytes: Uint8Array;
+  readonly lastProgBytes: Uint8Array;
+  readonly touchesNativeEth: boolean;
+  readonly routeTokens: readonly string[];
+  readonly routeTokenChecksums: readonly string[];
+}
+const runtimeFlowTemplateCache = new Map<string, CachedRuntimeFlowTemplate>();
+
 export const runtimeAmountFlowAdapter: ActionAdapter = {
   id: "runtime-amount-flow", isWrapper: false, field2Offset: null,
   descriptor: { adapterId: "runtime-amount-flow", lineage: "erc20-infra", edgeKind: null,
@@ -276,25 +323,78 @@ export const runtimeAmountFlowAdapter: ActionAdapter = {
     const tolerance = node.params.quoteToleranceRawUnits ?? 0n;
     if (typeof tolerance !== "bigint") throw new Error("runtime flow tolerance type");
     assertExecutionRounding(tolerance);
-    const legs = JSON.parse(node.params.legs) as { tokenIn: string; tokenOut: string; program: string; inputMode?: "maximum" }[];
-    if (!Array.isArray(legs) || !legs.length || legs.length > 6) throw new Error("runtime flow length");
-    let token = node.tokenIn.toLowerCase();
+    const tokenInLower = node.tokenIn.toLowerCase();
+    const tokenOutLower = node.tokenOut.toLowerCase();
+    const cacheKey = `${tokenInLower}|${tokenOutLower}|${node.params.legs}`;
     const minimumReturn = node.params.minimumReturn;
-    if (typeof minimumReturn !== "bigint" || minimumReturn < node.amount || minimumReturn > ethers.MaxUint256) {
-      throw new Error("runtime flow return constraint");
+    let template = runtimeFlowTemplateCache.get(cacheKey);
+    if (!template) {
+      const rawLegs = JSON.parse(node.params.legs) as { tokenIn: string; tokenOut: string; program: string; inputMode?: "maximum" }[];
+      if (!Array.isArray(rawLegs) || !rawLegs.length || rawLegs.length > 6) throw new Error("runtime flow length");
+      if (typeof minimumReturn !== "bigint" || minimumReturn < node.amount || minimumReturn > ethers.MaxUint256) {
+        throw new Error("runtime flow return constraint");
+      }
+      let token = tokenInLower;
+      let maximumInputMask = 0;
+      const prefixRecords: Uint8Array[] = [];
+      let lastAddrIn!: Uint8Array, lastAddrOut!: Uint8Array, lastLenBytes!: Uint8Array, lastProgBytes!: Uint8Array;
+      const zero = ethers.ZeroAddress.toLowerCase();
+      let touchesNativeEth = false;
+      const normalizedLegs = rawLegs.map((leg, index) => {
+        if (leg.inputMode !== undefined && leg.inputMode !== "maximum") throw new Error("runtime input mode");
+        if (leg.inputMode === "maximum") maximumInputMask |= 1 << index;
+        if (leg.tokenIn.toLowerCase() !== token || leg.tokenOut.toLowerCase() === token) throw new Error("runtime flow continuity");
+        token = leg.tokenOut.toLowerCase();
+        const bytes = ethers.getBytes(leg.program);
+        if (!bytes.length || bytes.length > 65536) throw new Error("runtime flow program bounds");
+        const addrIn = addressToBytes(leg.tokenIn);
+        const addrOut = addressToBytes(leg.tokenOut);
+        const lenBytes = uint24ToBytes(bytes.length);
+        if (index < rawLegs.length - 1) {
+          prefixRecords.push(concatBytes(addrIn, addrOut, uint256ToBytes(1n), lenBytes, bytes));
+        } else {
+          lastAddrIn = addrIn;
+          lastAddrOut = addrOut;
+          lastLenBytes = lenBytes;
+          lastProgBytes = bytes;
+        }
+        const inCs = ethers.getAddress(leg.tokenIn), outCs = ethers.getAddress(leg.tokenOut);
+        const inLow = inCs.toLowerCase(), outLow = outCs.toLowerCase();
+        if (inLow === zero || outLow === zero) touchesNativeEth = true;
+        return {
+          tokenIn: leg.tokenIn,
+          tokenOut: leg.tokenOut,
+          tokenInChecksum: inCs,
+          tokenOutChecksum: outCs,
+          tokenInLower: inLow,
+          tokenOutLower: outLow,
+          program: leg.program,
+          ...(leg.inputMode === undefined ? {} : { inputMode: leg.inputMode }),
+        };
+      });
+      if (token !== tokenInLower || token !== tokenOutLower) throw new Error("runtime flow not closed");
+      const routeTokens = [...new Set(normalizedLegs.map(l => l.tokenInLower))];
+      const routeTokenChecksums = routeTokens.map(t => ethers.getAddress(t));
+      template = {
+        legs: normalizedLegs,
+        maximumInputMask,
+        prefixRecords,
+        lastAddrIn,
+        lastAddrOut,
+        lastLenBytes,
+        lastProgBytes,
+        touchesNativeEth,
+        routeTokens,
+        routeTokenChecksums,
+      };
+      if (runtimeFlowTemplateCache.size >= 1024) runtimeFlowTemplateCache.clear();
+      runtimeFlowTemplateCache.set(cacheKey, template);
+    } else {
+      if (typeof minimumReturn !== "bigint" || minimumReturn < node.amount || minimumReturn > ethers.MaxUint256) {
+        throw new Error("runtime flow return constraint");
+      }
     }
-    let maximumInputMask = 0;
-    const records = legs.map((leg, index) => {
-      if (leg.inputMode !== undefined && leg.inputMode !== "maximum") throw new Error("runtime input mode");
-      if (leg.inputMode === "maximum") maximumInputMask |= 1 << index;
-      if (leg.tokenIn.toLowerCase() !== token || leg.tokenOut.toLowerCase() === token) throw new Error("runtime flow continuity");
-      token = leg.tokenOut.toLowerCase();
-      const bytes = ethers.getBytes(leg.program);
-      if (!bytes.length || bytes.length > 65536) throw new Error("runtime flow program bounds");
-      return concatBytes(addressToBytes(leg.tokenIn), addressToBytes(leg.tokenOut),
-        uint256ToBytes(index === legs.length - 1 ? minimumReturn : 1n), uint24ToBytes(bytes.length), bytes);
-    });
-    if (token !== node.tokenIn.toLowerCase() || token !== node.tokenOut.toLowerCase()) throw new Error("runtime flow not closed");
+    const { legs, maximumInputMask } = template;
     if (node.params.settlementProgram !== undefined) {
       if (typeof node.params.settlementProgram !== "string") throw new Error("runtime settlement program shape");
       const program = ethers.getBytes(node.params.settlementProgram);
@@ -309,24 +409,24 @@ export const runtimeAmountFlowAdapter: ActionAdapter = {
     // When any hop touches native ETH (ZeroAddress), emit a 0x0e RuntimeAmountProgram
     // using opcode 5 (nativeBalance) so the deployed RuntimeAmountKernel executes it natively.
     const zero = ethers.ZeroAddress.toLowerCase();
-    if (legs.some(leg => ethers.getAddress(leg.tokenIn).toLowerCase() === zero || ethers.getAddress(leg.tokenOut).toLowerCase() === zero)) {
+    if (template.touchesNativeEth) {
       const actor = ethers.getAddress(executor);
       const balanceCalldata = BALANCE.encodeFunctionData("balanceOf", [actor]);
-      const routeTokens = [...new Set(legs.map(leg => ethers.getAddress(leg.tokenIn).toLowerCase()))];
-      const slotOf = (asset: string) => routeTokens.indexOf(ethers.getAddress(asset).toLowerCase()) + 1;
-      const readBal = (p: RuntimeAmountProgram, asset: string, dst: number) =>
-        ethers.getAddress(asset).toLowerCase() === zero
+      const { routeTokens, routeTokenChecksums } = template;
+      const slotOf = (assetLower: string) => routeTokens.indexOf(assetLower) + 1;
+      const readBal = (p: RuntimeAmountProgram, assetLower: string, assetChecksum: string, dst: number) =>
+        assetLower === zero
           ? p.nativeBalance(dst)
-          : p.call(ethers.getAddress(asset), balanceCalldata, { static: true }).load(dst, 0);
+          : p.call(assetChecksum, balanceCalldata, { static: true }).load(dst, 0);
       const flowHash = runtimeSettlementFlowHash(node.amount, minimumReturn, legs);
       const p = new RuntimeAmountProgram();
-      routeTokens.forEach((asset, idx) => readBal(p, asset, idx + 1));
+      routeTokens.forEach((assetLower, idx) => readBal(p, assetLower, routeTokenChecksums[idx]!, idx + 1));
       // r7 = beforeInput (starts at routeBalances[0]), routeBalances[0] -= amount (r0)
       p.constant(14, 0n).constant(15, 1n).math("add", 7, 1, 14).math("sub", 1, 1, 0);
       legs.forEach((leg, i) => {
-        const inSlot = slotOf(leg.tokenIn), outSlot = slotOf(leg.tokenOut);
+        const inSlot = slotOf(leg.tokenInLower), outSlot = slotOf(leg.tokenOutLower);
         p.run(withRuntimeHopContext(i, flowHash, leg.program), 0, 8);
-        readBal(p, leg.tokenIn, 8);
+        readBal(p, leg.tokenInLower, leg.tokenInChecksum, 8);
         // spent (r9) = beforeInput (r7) - afterInput (r8); require spent >= 1 and spent <= amount (r0)
         p.math("sub", 9, 7, 8).math("sub", 10, 9, 15).math("sub", 10, 0, 9);
         if ((maximumInputMask & (1 << i)) === 0) {
@@ -336,21 +436,22 @@ export const runtimeAmountFlowAdapter: ActionAdapter = {
         // Protect unspent input (r10 = amount - spent) inside routeBalances[inSlot]
         p.math("add", inSlot, inSlot, 10);
         // Measure receipt: r0 = afterOut (r8) - routeBalances[outSlot]; beforeInput (r7) = afterOut (r8)
-        readBal(p, leg.tokenOut, 8).math("sub", 0, 8, outSlot).math("add", 7, 8, 14);
+        readBal(p, leg.tokenOutLower, leg.tokenOutChecksum, 8).math("sub", 0, 8, outSlot).math("add", 7, 8, 14);
         const floor = i === legs.length - 1 ? minimumReturn : 1n;
         if (floor === 1n) p.math("sub", 11, 0, 15);
         else p.constant(11, floor).math("sub", 11, 0, 11);
       });
       for (let idx = 1; idx < routeTokens.length; idx++) {
-        readBal(p, routeTokens[idx]!, 8).math("sub", 9, 8, idx + 1);
+        readBal(p, routeTokens[idx]!, routeTokenChecksums[idx]!, 8).math("sub", 9, 8, idx + 1);
         if (tolerance === 0n) p.equal(9, 14);
         else p.constant(11, tolerance).math("sub", 11, 11, 9);
       }
       return runtimeProgramScript(p.bytes(), node.amount);
     }
+    const lastRecord = concatBytes(template.lastAddrIn, template.lastAddrOut, uint256ToBytes(minimumReturn), template.lastLenBytes, template.lastProgBytes);
     const data = concatBytes(uint256ToBytes(node.amount),
       new Uint8Array([legs.length | (Number(tolerance) << 7) | (maximumInputMask ? 0x40 : 0)]),
-      maximumInputMask ? new Uint8Array([maximumInputMask]) : new Uint8Array(), ...records);
+      maximumInputMask ? new Uint8Array([maximumInputMask]) : new Uint8Array(), ...template.prefixRecords, lastRecord);
     return concatBytes(new Uint8Array([0x0c]), uint24ToBytes(data.length), data);
   },
 };

@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import { getAddress, keccak256 } from "ethers";
 import { loadBotVmRuntimeCode } from "../shared/executor/botvm-executor.js";
 import { loadLiveSqlTables } from "./sql-live-tables.js";
-import { buildSqlEdgeLiveProducer } from "./sql-edge-live-producer.js";
+import { buildSqlEdgeLiveProducer, sqlSelectorModules } from "./sql-edge-live-producer.js";
+import { resolveSqlOracleTouchDependencies } from "./sql-oracle-touch-dependencies.js";
 import { prepareSqlSourceStartupInputs } from "./sql-startup-price-input.js";
+import type { SelectorOracleTouchDeclaration } from "./venues/selector-native-definition.js";
 import { createSqlSelectedAuthority } from "./sql-live-selected-authority.js";
 import { PinnedRethQuoteBackend } from "./pinned-reth-quote-backend.js";
 import type { RethTransportScheduler } from "./reth-transport-scheduler.js";
@@ -63,9 +65,56 @@ export async function initializeSqlLiveProducer(input: {
       })),
     });
     await checkSources();
+    const oracleDeclarations = new Map<string, SelectorOracleTouchDeclaration>();
+    for (const [sel, mod] of sqlSelectorModules) {
+      if (
+        mod.definition.domain !== "funding" &&
+        mod.definition.domain !== "credit" &&
+        mod.definition.directState?.on.includes("oracle") &&
+        mod.definition.oracleTouch
+      ) {
+        oracleDeclarations.set(sel.toLowerCase(), mod.definition.oracleTouch);
+      }
+    }
+    const materializedKeys = new Set(materialized.map(m => m.sqlEdgeKey));
+    const oracleTouchEdges = oracleDeclarations.size > 0
+      ? edges.filter(
+          e => oracleDeclarations.has(e.selector.toLowerCase()) &&
+            (markets.has(e.candidateInstanceKey) || materializedKeys.has(e.candidateInstanceKey)),
+        )
+      : [];
+    const sqlExtraPoolTouches = oracleTouchEdges.length > 0
+      ? await resolveSqlOracleTouchDependencies({
+          edges: oracleTouchEdges,
+          declarationsBySelector: oracleDeclarations,
+          call: (to, data) => { signal.throwIfAborted(); return backend.call({ to, data }); },
+          traceCall: (to, data, from) => {
+            signal.throwIfAborted();
+            return provider.send("debug_traceCall", [
+              { ...(from ? { from } : {}), to, data },
+              source.hash,
+              { tracer: "callTracer" },
+            ]);
+          },
+          signal,
+        })
+      : undefined;
+    if (oracleTouchEdges.length > 0) {
+      let totalExtraTouches = 0;
+      for (const list of sqlExtraPoolTouches?.values() ?? []) totalExtraTouches += list.length;
+      const activeSelectors = [...new Set(oracleTouchEdges.map(e => e.selector.toLowerCase()))].sort();
+      console.log("[searcher/sql-oracle-touch-bindings] " + JSON.stringify({
+        sourceBlock: source.number,
+        selectors: activeSelectors,
+        edges: oracleTouchEdges.length,
+        boundEdges: sqlExtraPoolTouches?.size ?? 0,
+        totalExtraTouches,
+      }));
+    }
     const producer = buildSqlEdgeLiveProducer({
       source, edges, swapTableSha256: manifest.edgeSha256, fundingAssets, fundingTableSha256,
       currentHead: source.number, materialized, unavailable, trialMarkets: markets,
+      ...(sqlExtraPoolTouches?.size ? { sqlExtraPoolTouches } : {}),
     });
     const selectedAuthority = createSqlSelectedAuthority({
       edges, swapTableSha256: manifest.edgeSha256, fundingAssets, fundingTableSha256,
@@ -83,6 +132,16 @@ export async function initializeSqlLiveProducer(input: {
       sourceBound: materialized.length, candidateDirections: markets.size, unavailable: unavailable.length,
       identityMode: "source-lazy-on-quote",
     }));
-    return { ...producer, unavailable, trials, selectedAuthority };
+    const directStateFundingHolders = new Set<string>();
+    for (const entry of fundingAssets) {
+      const selector = entry.binding?.selector?.toLowerCase();
+      if (!selector) continue;
+      const mod = sqlSelectorModules.get(selector);
+      const directState = mod && mod.definition.domain === "funding" ? mod.definition.funding.directState : undefined;
+      if (directState?.watch === "pool-touch" && directState.pool === "$provider" && entry.binding?.provider) {
+        directStateFundingHolders.add(getAddress(entry.binding.provider).toLowerCase());
+      }
+    }
+    return { ...producer, unavailable, trials, selectedAuthority, directStateFundingHolders: directStateFundingHolders as ReadonlySet<string> };
   } finally { await backend.closeAndDrain(); }
 }

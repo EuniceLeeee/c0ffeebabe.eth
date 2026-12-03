@@ -12,6 +12,37 @@ const abs=x=>x<0n?-x:x;
 const uval=v=>typeof v==='string'&&/^(?:0x[0-9a-fA-F]+|\d+)$/.test(v)?BigInt(v):0n;
 const isDescendant=(parent,child)=>child.path!==parent.path&&(parent.path===''?child.path!=='':child.path.startsWith(parent.path+','));
 
+const M64=(1n<<64n)-1n;
+const RC=[1n,0x8082n,0x800000000000808an,0x8000000080008000n,0x808bn,0x80000001n,0x8000000080008081n,0x8000000000008009n,0x8an,0x88n,0x80008009n,0x8000000an,0x8000808bn,0x800000000000008bn,0x8000000000008089n,0x8000000000008003n,0x8000000000008002n,0x8000000000000080n,0x800an,0x800000008000000an,0x8000000080008081n,0x8000000000008080n,0x80000001n,0x8000000080008008n];
+const ROT=[0,1,62,28,27,36,44,6,55,20,3,10,43,25,39,41,45,15,21,8,18,2,61,56,14];
+const PI=[0,10,20,5,15,16,1,11,21,6,7,17,2,12,22,23,8,18,3,13,14,24,9,19,4];
+function keccakHex(hex){
+ const len=hex.length>>1;
+ const pad=((136-((len+1)%136))%136)+1;
+ const bytes=new Uint8Array(len+pad);
+ for(let i=0;i<len;i++)bytes[i]=parseInt(hex.slice(i*2,i*2+2),16);
+ bytes[len]^=0x01;
+ bytes[bytes.length-1]^=0x80;
+ const st=new Array(25).fill(0n),B=new Array(25);
+ for(let off=0;off<bytes.length;off+=136){
+  for(let i=0;i<17;i++){
+   let w=0n;
+   for(let j=0;j<8;j++)w|=BigInt(bytes[off+i*8+j])<<BigInt(8*j);
+   st[i]^=w;
+  }
+  for(let r=0;r<24;r++){
+   const C=[st[0]^st[5]^st[10]^st[15]^st[20],st[1]^st[6]^st[11]^st[16]^st[21],st[2]^st[7]^st[12]^st[17]^st[22],st[3]^st[8]^st[13]^st[18]^st[23],st[4]^st[9]^st[14]^st[19]^st[24]];
+   for(let x=0;x<5;x++){const d=C[(x+4)%5]^(((C[(x+1)%5]<<1n)|(C[(x+1)%5]>>63n))&M64);for(let y=0;y<25;y+=5)st[x+y]^=d;}
+   for(let i=0;i<25;i++){const s=ROT[i],v=st[i];B[PI[i]]=s?(((v<<BigInt(s))|(v>>BigInt(64-s)))&M64):v;}
+   for(let y=0;y<25;y+=5)for(let x=0;x<5;x++)st[y+x]=B[y+x]^((~B[y+(x+1)%5]&M64)&B[y+(x+2)%5]);
+   st[0]^=RC[r];
+  }
+ }
+ let out='0x';
+ for(let i=0;i<4;i++){const w=st[i];for(let j=0;j<8;j++)out+=Number((w>>BigInt(8*j))&0xffn).toString(16).padStart(2,'0');}
+ return out;
+}
+
 function decodeSwapCall(input){
  if(typeof input!=='string'||!input.toLowerCase().startsWith(swapSelector))return;
  const data=input.slice(10).toLowerCase();
@@ -28,7 +59,8 @@ function decodeSwapCall(input){
  if(at+64>data.length)return;
  const length=Number(BigInt('0x'+data.slice(at,at+64)));
  if(!Number.isSafeInteger(length)||length<0||at+64+length*2>data.length)return;
- return {currency0,currency1,zeroForOne,hookData:'0x'+data.slice(at+64,at+64+length*2)};
+ const poolId=keccakHex(data.slice(0,5*64));
+ return {poolId,currency0,currency1,zeroForOne,hookData:'0x'+data.slice(at+64,at+64+length*2)};
 }
 
 export function discover(n,c,ctx){
@@ -41,6 +73,8 @@ export function discover(n,c,ctx){
  };
  let swapEvent=ctx.uniqueLog(n,eventTopic0,(f,l)=>f===n&&l.emitter===n.target&&l.topics.length===3&&l.data?.length===2+6*64);
  const candidateSwaps=ctx.nodes.filter(x=>x.valid&&x.kind==='call'&&x.target===n.target&&x.selector===swapSelector&&isDescendant(n,x));
+ const decodedSwaps=new Map();
+ for(const cs of candidateSwaps){const p=decodeSwapCall(cs.input);if(p)decodedSwaps.set(cs,p);}
  if(!swapEvent){
   const swapEvents=(ctx.byTopic.get(eventTopic0)??[]).filter(l=>l.emitter===n.target&&l.topics.length===3&&l.data?.length===2+6*64&&inSubtree(l)).sort((a,b)=>a.idx-b.idx);
   if(swapEvents.length===1){
@@ -53,14 +87,15 @@ export function discover(n,c,ctx){
    const ev=swapEvents[k];
    const a0=sint(word(ev.data,0)),a1=sint(word(ev.data,1));
    if(a0===undefined||a1===undefined||a0===0n||a1===0n||(a0>0n)===(a1>0n))continue;
-   const owners=ctx.owners?.get(ev);
-   const owned=owners?candidateSwaps.filter(x=>owners.has(x)):[];
-   const inner=owned.length===1?owned[0]:(candidateSwaps.length===swapEvents.length?candidateSwaps[k]:undefined);
-   if(!inner||usedInners.has(inner))continue;
-   const parsed=decodeSwapCall(inner.input);
-   if(!parsed||(parsed.zeroForOne?!(a0<0n&&a1>0n):!(a1<0n&&a0>0n)))continue;
-   usedInners.add(inner);
    const poolId=ev.topics[1].toLowerCase();
+   const owners=ctx.owners?.get(ev);
+   const poolMatched=candidateSwaps.filter(x=>!usedInners.has(x)&&decodedSwaps.get(x)?.poolId===poolId);
+   const ownedPoolMatched=owners?poolMatched.filter(x=>owners.has(x)):poolMatched;
+   const inner=ownedPoolMatched.length===1?ownedPoolMatched[0]:(poolMatched.length>=1?poolMatched[0]:undefined);
+   if(!inner||usedInners.has(inner))continue;
+   const parsed=decodedSwaps.get(inner);
+   if(!parsed||parsed.poolId!==poolId||(parsed.zeroForOne?!(a0<0n&&a1>0n):!(a1<0n&&a0>0n)))continue;
+   usedInners.add(inner);
    const tokenIn=parsed.zeroForOne?parsed.currency0:parsed.currency1;
    const tokenOut=parsed.zeroForOne?parsed.currency1:parsed.currency0;
    const amountIn=abs(parsed.zeroForOne?a0:a1);
@@ -90,12 +125,13 @@ export function discover(n,c,ctx){
  if(a0===undefined||a1===undefined||a0===0n||a1===0n||(a0>0n)===(a1>0n))return;
  const poolId=swapEvent.topics[1].toLowerCase();
  const owners=ctx.owners?.get(swapEvent);
- const ownedSwaps=owners?candidateSwaps.filter(x=>owners.has(x)):candidateSwaps;
- const inner=ownedSwaps.length===1?ownedSwaps[0]:candidateSwaps.length===1?candidateSwaps[0]:undefined;
+ const poolMatched=candidateSwaps.filter(x=>decodedSwaps.get(x)?.poolId===poolId);
+ const ownedSwaps=owners?poolMatched.filter(x=>owners.has(x)):poolMatched;
+ const inner=ownedSwaps.length===1?ownedSwaps[0]:poolMatched.length===1?poolMatched[0]:undefined;
 
  if(inner){
-  const parsed=decodeSwapCall(inner.input);
-  if(!parsed)return;
+  const parsed=decodedSwaps.get(inner);
+  if(!parsed||parsed.poolId!==poolId)return;
   if(parsed.zeroForOne?!(a0<0n&&a1>0n):!(a1<0n&&a0>0n))return;
   const tokenIn=parsed.zeroForOne?parsed.currency0:parsed.currency1;
   const tokenOut=parsed.zeroForOne?parsed.currency1:parsed.currency0;

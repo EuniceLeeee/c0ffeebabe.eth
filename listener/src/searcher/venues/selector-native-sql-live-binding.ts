@@ -41,8 +41,9 @@ export function assertSqlLiveRouteBinding(input: {
   requireBinding(identity && typeof identity.signature === 'string' && identity.selector === edge.selector &&
     selectorFamilyIdentity(identity.signature, edge.selector).familyId === instance.familyId &&
     (edge.familyIds === undefined || edge.familyIds.includes(instance.familyId)), 'selector/ABI owner differs');
+  const expectedVerification = family.plugin.manifest.domain === 'credit' ? undefined : 'startup-simulation';
   requireBinding(/^parameters:[a-f0-9]{64}$/.test(programKey) && identity.programKey === programKey &&
-    projection.executionVerification === 'startup-simulation', 'winning execution recipe differs');
+    projection.executionVerification === expectedVerification, 'winning execution recipe differs');
   const resource = obj(identity.resource), scope = obj(identity.scope);
   requireBinding(edge.chainId === 1 && scope?.chainId === edge.chainId && resource?.chainId === edge.chainId &&
     identity.resources === undefined && addrEqual(resource.target, edge.poolAddress) &&

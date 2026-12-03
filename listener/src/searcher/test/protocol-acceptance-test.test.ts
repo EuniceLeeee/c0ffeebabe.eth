@@ -1,20 +1,32 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { FunctionFragment } from "ethers";
 import {
   ACCEPTANCE_MAX_LAUNCH_AGE_BLOCKS,
   ACCEPTANCE_REFRESH_INTERVAL_BLOCKS,
   assertProtocolAcceptanceLaunchReady,
+  computeFamilyDiscoveryHash,
+  computeFamilyPricingHash,
   computeFamilySemanticDigest,
+  diffAcceptanceWork,
   discoverAdaptedSelectorFamilies,
   readAcceptanceReceipt,
   resolveAcceptanceLayout,
+  resolveUnifiedAcceptanceRuntimeInputs,
 } from "../protocol-acceptance-receipt.js";
 import type { SqlPriceEdge } from "../sql-edge-price-index.js";
-import type { OfflineContinuationSnapshot, OnChainClassifier } from "../quoted-edge-funnel-gate.js";
+import {
+  computeLogBinarySearchSteps,
+  type OfflineContinuationSnapshot,
+  type OnChainClassifier,
+} from "../quoted-edge-funnel-gate.js";
+import { buildEffectiveMids } from "../blockscan-effective-mid.js";
+import type { TokenEdge } from "../planner/token-graph.js";
+import type { CanonicalEdgeId } from "../venues/blockscan-state-capability.js";
 import { QuotedEdgeExclusionStore } from "../quoted-edge-exclusion-store.js";
 import type { PhysicalSelectorCensusEntry } from "../selector-parity-physical-exclusion.js";
 import { SelectorProgramBindingStore } from "../venues/selector-program-bindings.js";
@@ -25,10 +37,14 @@ import {
   ACCEPTANCE_PRICE_TRANSPORT_CAPACITY,
   ACCEPTANCE_STARTUP_REVERT_FILTER_DEFAULT,
   AdaptiveReplayLimiter,
+  computeCrossFamilyBucketExclusion,
+  createAcceptanceFactStore,
   loadFamilyDefinitionFromDisk,
   rankWitnessCandidatesByTxIndex,
   resolveAcceptanceStartupRevertFilter,
+  runAcceptanceGatePipeline,
   runUnifiedProtocolAcceptance,
+  type AcceptanceGate,
   type AcceptanceTableBundle,
   type AcceptanceTableMeta,
   type AcceptanceTableProvider,
@@ -179,6 +195,8 @@ function buildMockProvider(spec: {
         anchorBlockHash: `0x${"5".repeat(64)}`,
         updatedAtMs: Date.now(),
         familyDigests: Object.fromEntries(input.families.map((f) => [f.selector, f.semanticDigest])),
+        familyDiscoveryHashes: Object.fromEntries(input.families.map((f) => [f.selector, f.discoveryHash])),
+        familyPricingHashes: Object.fromEntries(input.families.map((f) => [f.selector, f.pricingHash])),
       };
       writeFileSync(input.layout.priceMetaFile, JSON.stringify(meta, null, 2));
       return buildBundle(true, false, input.layout, input.currentHead);
@@ -494,28 +512,31 @@ test("ensureReleaseProtocolAcceptance skips clean receipts, auto-reruns on activ
     assert.equal(res2.reran, true);
     assert.equal(runCount, 2);
 
-    // Within 7200 blocks -> no rerun
-    const res3 = await ensureReleaseProtocolAcceptance({ venuesRoot, acceptanceRoot, currentHead: 22_007_200, runAcceptance });
+    // Within refreshIntervalBlocks (14400 blocks from anchor 22_000_000) -> no rerun
+    const withinHead = 22_000_000 + ACCEPTANCE_REFRESH_INTERVAL_BLOCKS;
+    const res3 = await ensureReleaseProtocolAcceptance({ venuesRoot, acceptanceRoot, currentHead: withinHead, runAcceptance });
     assert.equal(res3.reran, false);
     assert.equal(runCount, 2);
 
-    // Exceeding 7200 blocks -> auto-refreshes
-    const res4 = await ensureReleaseProtocolAcceptance({ venuesRoot, acceptanceRoot, currentHead: 22_007_801, runAcceptance });
+    // Exceeding refreshIntervalBlocks (14400 blocks from anchor 22_000_000) -> auto-refreshes
+    const refreshedHead = 22_000_000 + ACCEPTANCE_REFRESH_INTERVAL_BLOCKS + 1;
+    const res4 = await ensureReleaseProtocolAcceptance({ venuesRoot, acceptanceRoot, currentHead: refreshedHead, runAcceptance });
     assert.equal(res4.reran, true);
     assert.equal(runCount, 3);
 
-    // 1ms read-only launcher gate works within 8400 blocks and throws beyond 8400
+    // 1ms read-only launcher gate works within ACCEPTANCE_MAX_LAUNCH_AGE_BLOCKS (15600) from anchor and throws beyond
     const receiptPath = resolveAcceptanceLayout(acceptanceRoot).receiptFile;
+    const latestReceipt = readAcceptanceReceipt(receiptPath)!;
     assert.equal(
       assertProtocolAcceptanceLaunchReady({
         venuesRoot,
         receiptPath,
-        currentHead: 22_007_801 + ACCEPTANCE_MAX_LAUNCH_AGE_BLOCKS,
+        currentHead: latestReceipt.tableAnchorBlock + ACCEPTANCE_MAX_LAUNCH_AGE_BLOCKS,
       }).passed,
       true,
     );
     assert.throws(
-      () => assertProtocolAcceptanceLaunchReady({ venuesRoot, receiptPath, currentHead: 22_007_801 + ACCEPTANCE_MAX_LAUNCH_AGE_BLOCKS + 1 }),
+      () => assertProtocolAcceptanceLaunchReady({ venuesRoot, receiptPath, currentHead: latestReceipt.tableAnchorBlock + ACCEPTANCE_MAX_LAUNCH_AGE_BLOCKS + 1 }),
       /expired/,
     );
   } finally {
@@ -712,4 +733,799 @@ test("acceptance cold-pricing defaults permanently pin startup revert filter ON,
   assert.equal(resolveAcceptanceStartupRevertFilter({ SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER: "0" }), false);
   assert.equal(ACCEPTANCE_MAX_INPUT_PATH_HOPS, 6);
   assert.equal(ACCEPTANCE_PRICE_TRANSPORT_CAPACITY >= 32, true);
+  assert.equal(ACCEPTANCE_REFRESH_INTERVAL_BLOCKS, 14400);
+  assert.equal(ACCEPTANCE_MAX_LAUNCH_AGE_BLOCKS, 15600);
+});
+
+test("generic AcceptanceGate pipeline triggers prior gates without hardcoded indices and reconciles cross-family (address, poolId, selector) buckets", async () => {
+  // 1. Generic 4-gate chain triggers [0], [0,1], [0,1,2] and cascades secondary fact updates
+  const events: string[] = [];
+  const facts = createAcceptanceFactStore();
+  const makeTestGate = (id: string, onRun?: () => void, onUpd?: () => boolean): AcceptanceGate => ({
+    id,
+    async run() {
+      events.push(`run:${id}`);
+      onRun?.();
+    },
+    async onUpdate() {
+      events.push(`upd:${id}`);
+      return onUpd ? onUpd() : false;
+    },
+  });
+
+  let g2Cascaded = false;
+  const g1 = makeTestGate("g1");
+  const g2 = makeTestGate(
+    "g2",
+    () => facts.publishQuotedEdges([{ edgeId: "e2", selector: SEL_2, poolAddress: POOL_A, poolId: null, programKey: "pk2" }]),
+    () => {
+      if (!g2Cascaded && facts.invalidatedPrograms.has(`${SEL_2}:pk2`)) {
+        g2Cascaded = true;
+        facts.publishQuotedEdges([]); // Withdraw invalidated pool -> bumps quotedPoolsRevision!
+        return true;
+      }
+      return false;
+    },
+  );
+  const g3 = makeTestGate("g3", () => facts.invalidateProgram(SEL_2, "pk2", "replay failed"));
+  const g4 = makeTestGate("g4");
+  await runAcceptanceGatePipeline([g1, g2, g3, g4], facts);
+  assert.deepEqual(events, [
+    "run:g1",
+    "run:g2",
+    "upd:g1",
+    "run:g3",
+    "upd:g1",
+    "upd:g2", // mutates quotedPoolSelectors -> triggers quiescent pass!
+    "upd:g1",
+    "upd:g2",
+    "run:g4",
+    "upd:g1",
+    "upd:g2",
+    "upd:g3",
+  ]);
+
+  // 2. End-to-end Gate 2 -> Gate 1 cross-family collision bucket deduction AND Gate 3 failure rollback!
+  const dir = mkdtempSync(join(tmpdir(), "accept-v2-reconcile-"));
+  try {
+    const venuesRoot = join(dir, "venues");
+    const acceptanceRoot = join(dir, "acceptance");
+    const f1 = writeSyntheticFamily(venuesRoot, SIG_1, { enabled: true, programIds: ["p0"] });
+    const f2 = writeSyntheticFamily(venuesRoot, SIG_2, { enabled: true, programIds: ["q0", "q1"] });
+
+    // SEL_1 has 90 covered / 100 total (90% initially < 95%), with 8 uncovered txs colliding on POOL_B covered by SEL_2!
+    // Once SEL_2 quotes POOL_B in Gate 2, SEL_1 validTx becomes 100 - 8 = 92 -> 90/92 = 97.83% >= 95% (PASS)!
+    // Meanwhile f2 has q0 (quoted on POOL_B) and q1 (0 quoted edges -> standbyZeroHit = true when f2 passes!).
+    const edges = [makeEdge("e1", SEL_1, POOL_A), makeEdge("e2", SEL_2, POOL_B)];
+    const quoted = new Map([
+      ["e1", f1.programKeysById.get("p0")!],
+      ["e2", f2.programKeysById.get("q0")!],
+    ]);
+    const txCounts = new Map<string, PhysicalSelectorCensusEntry>([
+      [
+        SEL_1,
+        {
+          ...makeCensus(90, 100),
+          crossFamilyCollisionBuckets: {
+            [`${POOL_B}||${SEL_2}`]: 8,
+            "0x0000000000000000000000000000000000009999||*": 2, // unadapted contract -> NOT deducted!
+          },
+        },
+      ],
+      [SEL_2, makeCensus(98, 100)],
+    ]);
+
+    const passRes = await runUnifiedProtocolAcceptance({
+      venuesRoot,
+      acceptanceRoot,
+      currentHead: 22_000_000,
+      tableProvider: buildMockProvider({ anchorBlock: 22_000_000, edges, quotedProgramKeyByEdgeId: quoted, txCountsBySelector: txCounts }),
+      prefixReplayer: async () => ({ passed: true, witnessTxHash: `0x${"5".repeat(64)}`, preStateExactMatch: true, postVictimBackrunOk: false }),
+    });
+    assert.equal(passRes.receipt.families[SEL_1]?.status, "PASS");
+    assert.equal(passRes.receipt.families[SEL_1]?.metrics.crossFamilyExcludedTxCount, 8);
+    assert.equal(passRes.receipt.families[SEL_1]?.metrics.validSelectorTxCount, 92);
+    assert.equal(passRes.receipt.families[SEL_1]?.metrics.txDiscoveryPct, 97.83);
+    assert.equal(passRes.receipt.families[SEL_2]?.status, "PASS");
+    assert.equal(passRes.receipt.families[SEL_2]?.programs.find((p) => p.programId === "q1")?.standbyZeroHit, true);
+
+    // Now if SEL_2's q0 FAILS Gate 3 replay -> Gate 2 withdraws POOL_B from quotedPools -> Gate 1 withdraws the 8-tx deduction -> SEL_1 drops back to 90% FAIL!
+    const acceptanceRootFail = join(dir, "acceptance-fail");
+    const failRes = await runUnifiedProtocolAcceptance({
+      venuesRoot,
+      acceptanceRoot: acceptanceRootFail,
+      currentHead: 22_000_000,
+      tableProvider: buildMockProvider({ anchorBlock: 22_000_000, edges, quotedProgramKeyByEdgeId: quoted, txCountsBySelector: txCounts }),
+      prefixReplayer: async ({ family }) =>
+        family.selector === SEL_2
+          ? { passed: false, witnessTxHash: `0x${"6".repeat(64)}`, preStateExactMatch: false, postVictimBackrunOk: false, failureReason: "bad q0" }
+          : { passed: true, witnessTxHash: `0x${"5".repeat(64)}`, preStateExactMatch: true, postVictimBackrunOk: false },
+    });
+    assert.equal(failRes.receipt.families[SEL_2]?.status, "FAIL");
+    assert.equal(failRes.receipt.families[SEL_1]?.status, "FAIL");
+    assert.equal(failRes.receipt.families[SEL_1]?.metrics.validSelectorTxCount, 100);
+    assert.equal(failRes.receipt.families[SEL_1]?.metrics.txDiscoveryPct, 90);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("computeLogBinarySearchSteps & depleted family classification pass acceptance while disabling depleted family in Live runtime", async () => {
+  const steps = computeLogBinarySearchSteps(20_000_000_000_000_000n, 1_000_000_000n);
+  assert.ok(steps.round1 > 1_000_000_000n && steps.round1 < 20_000_000_000_000_000n);
+  assert.equal(steps.round2.length, 2);
+  assert.ok(steps.round2[0]! > steps.round1 && steps.round2[1]! < steps.round1);
+  assert.equal(steps.round3, 1_000_000_000n);
+
+  const dir = mkdtempSync(join(tmpdir(), "accept-depleted-"));
+  try {
+    const venuesRoot = join(dir, "venues");
+    const acceptanceRoot = join(dir, "acceptance");
+    const fActive = writeSyntheticFamily(venuesRoot, SIG_1, { enabled: true, programIds: ["p0"] });
+    const fDepleted = writeSyntheticFamily(venuesRoot, SIG_2, { enabled: true, programIds: ["q0"] });
+
+    const edges = [makeEdge("e1", SEL_1, POOL_A), makeEdge("e2", SEL_2, POOL_B)];
+    const quoted = new Map([["e1", fActive.programKeysById.get("p0")!]]);
+    const txCounts = new Map<string, PhysicalSelectorCensusEntry>([
+      [SEL_1, makeCensus(20, 20)],
+      [SEL_2, makeCensus(20, 20)],
+    ]);
+    const shallowClassifier: OnChainClassifier = {
+      async classifyTargets(targets) {
+        return new Map(targets.map((t) => [t.edge.candidateInstanceKey, { kind: "exclude" as const, reason: "shallow-pool-depth" as const }]));
+      },
+    };
+    const baseProvider = buildMockProvider({ anchorBlock: 22_000_000, edges, quotedProgramKeyByEdgeId: quoted, txCountsBySelector: txCounts });
+    const provider: AcceptanceTableProvider = {
+      async buildTables(inp) {
+        const b = await baseProvider.buildTables(inp);
+        return { ...b, classifier: shallowClassifier };
+      },
+    };
+
+    const res = await runUnifiedProtocolAcceptance({
+      venuesRoot,
+      acceptanceRoot,
+      currentHead: 22_000_000,
+      tableProvider: provider,
+      prefixReplayer: async () => ({ passed: true, witnessTxHash: `0x${"7".repeat(64)}`, preStateExactMatch: true, postVictimBackrunOk: false }),
+    });
+    assert.equal(res.receipt.families[SEL_2]?.status, "PASS");
+    assert.equal(res.receipt.families[SEL_2]?.metrics.depletedNoViableDepth, true);
+    assert.equal(res.receipt.families[SEL_2]?.programs[0]?.standbyZeroHit, true);
+
+    const layout = resolveAcceptanceLayout(acceptanceRoot);
+    mkdirSync(layout.edgesDir, { recursive: true });
+    mkdirSync(layout.programBindingsDir, { recursive: true });
+    writeFileSync(join(layout.edgesDir, "sql-live-input.json"), "{}\n");
+
+    const liveInputs = resolveUnifiedAcceptanceRuntimeInputs({
+      venuesRoot,
+      acceptanceRoot,
+      currentHead: 22_000_100,
+    });
+    assert.deepEqual(liveInputs.activeSelectors, [SEL_1]);
+    assert.ok(liveInputs.disabledSelectors.includes(SEL_2), "depleted family must be auto-disabled in Live runtime");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("shared buildEffectiveMids falls back to secondary disjoint external pool at hops >= 2 and leaves truly isolated tokens unquoted", async () => {
+  const APE = "0x4d224452801aced8b2f0aebe155379bb5d594381";
+  const FW_APE = "0x000000000000000000000000000000000000f0a1";
+  const AIRDROP = "0x000000000000000000000000000000000000a1d0";
+  const src = { number: 26500000, hash: `0x${"ab".repeat(32)}`, generation: 1 };
+  const mkEdge = (id: string, tokenIn: string, tokenOut: string, resourceKey: string) =>
+    Object.freeze({
+      canonicalEdgeId: id as any,
+      instanceKey: id,
+      executionVariantKey: id,
+      adapterId: "execution:0x022c0d9f:test",
+      target: POOL_A,
+      observationTarget: POOL_A,
+      stateResourceKey: resourceKey,
+      tokenIn: tokenIn.toLowerCase(),
+      tokenOut: tokenOut.toLowerCase(),
+      slotKind: "swap" as const,
+      edgeKind: "swap" as const,
+      leavesStandingPosition: false,
+      executionVerification: "none" as const,
+    });
+
+  const graphEdges = [
+    mkEdge("weth-ape", WETH, APE, "pool:dex-weth-ape"),
+    mkEdge("weth-usdc", WETH, USDC, "pool:dex-weth-usdc"),
+    // Primary hop-2 path to FW_APE uses pool:fewwrap (higher output 1000)
+    mkEdge("few-wrap", APE, FW_APE, "pool:fewwrap"),
+    // Secondary hop-2 path to FW_APE uses disjoint external DEX pool:dex-usdc-fwape (output 900)
+    mkEdge("dex-buy-fwape", USDC, FW_APE, "pool:dex-usdc-fwape"),
+    // Target unwrap on pool:fewwrap -> MUST fall back to dex-buy-fwape instead of missing-valuation!
+    mkEdge("few-unwrap", FW_APE, APE, "pool:fewwrap"),
+    // Isolated token with ONLY self-conflicting pool:airdrop -> MUST stay missing-valuation!
+    mkEdge("airdrop-mint", APE, AIRDROP, "pool:airdrop"),
+    mkEdge("airdrop-burn", AIRDROP, APE, "pool:airdrop"),
+  ];
+
+  const pricing = {
+    sourceBlock: src.number,
+    sourceBlockHash: src.hash,
+    generation: src.generation,
+    graph: { edges: graphEdges },
+    pricingStateKeyByEdgeKey: new Map(graphEdges.map((e) => [String(e.canonicalEdgeId), e.stateResourceKey])),
+    mids: new Map(),
+    coverage: { resolvedEdgeKeys: graphEdges.map((e) => String(e.canonicalEdgeId)) },
+  };
+
+  const snap = await buildEffectiveMids({
+    pricing: pricing as any,
+    weth: WETH,
+    fixedWethInput: 20_000_000_000_000_000n,
+    maxInputPathHops: 6,
+    gasCostWei: null,
+    enumerationSpreadBps: 0,
+    concurrency: 2,
+    control: {},
+    quote: async ({ edge, amountIn }) => ({
+      source: src,
+      amountIn,
+      amountOut: edge.instanceKey === "few-wrap" ? 1000n : edge.instanceKey === "dex-buy-fwape" ? 900n : amountIn,
+    }),
+  });
+
+  assert.equal(snap.rows.get("few-unwrap")?.status, "quoted");
+  assert.equal(snap.rows.get("few-unwrap")?.amountIn, 900n, "few-unwrap must use secondary disjoint DEX pool at hop 2");
+  assert.equal(snap.rows.get("airdrop-burn")?.status, "missing-valuation", "isolated token with no secondary pool stays missing-valuation");
+});
+
+test("independent Gate 1 (discoveryHash), Gate 2 (pricingHash), and Gate 3 (programHash) scope incremental re-testing strictly to changed layers and families", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "accept-3hash-test-"));
+  try {
+    const venuesRoot = join(tmp, "venues");
+    const acceptRoot = join(tmp, "accept");
+    const fam1 = writeSyntheticFamily(venuesRoot, SIG_1, { enabled: true, programIds: ["prog-a", "prog-b"] });
+    const fam2 = writeSyntheticFamily(venuesRoot, SIG_2, { enabled: true, programIds: ["prog-c"] });
+
+    const observedLoadCalls: Array<{
+      discoveryChanged: readonly string[];
+      pricingChanged: readonly string[];
+    }> = [];
+    const funnelClassifierCalls: string[][] = [];
+    const replayedPrograms: string[] = [];
+
+    const makeDynamicProvider = (): AcceptanceTableProvider => {
+      const buildSnapshotBundle = (
+        refreshed: boolean,
+        reused: boolean,
+        layout: ReturnType<typeof resolveAcceptanceLayout>,
+        anchorBlock: number,
+        families: ReturnType<typeof discoverAdaptedSelectorFamilies>,
+      ): AcceptanceTableBundle => {
+        const defs = new Map(families.map((f) => [f.selector, loadFamilyDefinitionFromDisk(f)]));
+        const edges: SqlPriceEdge[] = [];
+        const quotedRows = new Map();
+        const rowStatusByEdgeId = new Map<string, string>();
+        const txCountsBySelector = new Map<string, PhysicalSelectorCensusEntry>();
+
+        for (const f of families) {
+          const execProgs = selectExecutionPrograms(defs.get(f.selector)!);
+          txCountsBySelector.set(f.selector, makeCensus(100, 100));
+          // 20 quoted edges per program + 1 genuine unquoted gap edge (still 40/41 = 97.56% > 95%!)
+          let edgeSeq = 0;
+          for (const ep of execProgs) {
+            for (let k = 0; k < 20; k++) {
+              const id = `${f.selector}-q-${++edgeSeq}`;
+              const e = makeEdge(id, f.selector, POOL_A);
+              edges.push(e);
+              rowStatusByEdgeId.set(id, "quoted");
+              quotedRows.set(id, {
+                edgeId: id,
+                tokenIn: e.tokenIn,
+                tokenOut: e.tokenOut,
+                poolKey: e.poolAddress,
+                amountIn: 20_000_000_000_000_000n,
+                amountOut: 50_000_000n,
+                amountSpent: 20_000_000_000_000_000n,
+                variantId: sqlSourceTemplateVariantId(ep.programKey),
+              });
+            }
+          }
+          const gapId = `${f.selector}-unquoted-gap`;
+          edges.push(makeEdge(gapId, f.selector, POOL_B));
+          rowStatusByEdgeId.set(gapId, "quote-failed");
+        }
+
+        return {
+          anchorBlock,
+          anchorBlockHash: `0x${"7".repeat(64)}`,
+          updatedAtMs: Date.now(),
+          refreshedTables: refreshed,
+          reusedTables: reused,
+          edges,
+          txCountsBySelector,
+          continuation: {
+            source: { number: anchorBlock, hash: `0x${"7".repeat(64)}`, generation: anchorBlock },
+            maxInputPathHops: 6,
+            referenceWethInput: 20_000_000_000_000_000n,
+            entryTokens: new Set([WETH]),
+            quotedRows,
+            rowStatusByEdgeId,
+            disabledEdgeIds: new Set(),
+            simRejectPools: new Set(),
+            startupObservations: new Map(),
+          },
+          selectorDefinitions: defs,
+          programBindings: new SelectorProgramBindingStore({
+            cacheFile: layout.programBindingsCacheFile,
+            nativeRoot: layout.programBindingsDir,
+            loadStaticFiles: true,
+          }),
+          exclusionStore: new QuotedEdgeExclusionStore({ cacheFile: layout.exclusionsCacheFile }),
+          classifier: {
+            async classifyTargets(targets) {
+              funnelClassifierCalls.push(targets.map((t) => t.edge.selector.toLowerCase()));
+              return new Map();
+            },
+          },
+        };
+      };
+
+      return {
+        async buildTables(input) {
+          mkdirSync(input.layout.edgesDir, { recursive: true });
+          mkdirSync(input.layout.pricesDir, { recursive: true });
+          writeFileSync(join(input.layout.edgesDir, "sql-live-input.json"), "{}");
+          writeFileSync(join(input.layout.edgesDir, "selector-tx-counts.json"), "{}");
+          writeFileSync(join(input.layout.pricesDir, "current.bin"), "mock");
+          const meta: AcceptanceTableMeta = {
+            schemaVersion: 1,
+            anchorBlock: input.currentHead,
+            anchorBlockHash: `0x${"7".repeat(64)}`,
+            updatedAtMs: Date.now(),
+            familyDigests: Object.fromEntries(input.families.map((f) => [f.selector, f.semanticDigest])),
+            familyDiscoveryHashes: Object.fromEntries(input.families.map((f) => [f.selector, f.discoveryHash])),
+            familyPricingHashes: Object.fromEntries(input.families.map((f) => [f.selector, f.pricingHash])),
+          };
+          writeFileSync(input.layout.priceMetaFile, JSON.stringify(meta, null, 2));
+          return buildSnapshotBundle(true, false, input.layout, input.currentHead, input.families);
+        },
+        async loadExistingTables(input) {
+          observedLoadCalls.push({
+            discoveryChanged: input.discoveryChangedSelectors ?? [],
+            pricingChanged: input.pricingChangedSelectors ?? [],
+          });
+          const meta: AcceptanceTableMeta = {
+            ...input.meta,
+            updatedAtMs: Date.now(),
+            familyDigests: Object.fromEntries(input.families.map((f) => [f.selector, f.semanticDigest])),
+            familyDiscoveryHashes: Object.fromEntries(input.families.map((f) => [f.selector, f.discoveryHash])),
+            familyPricingHashes: Object.fromEntries(input.families.map((f) => [f.selector, f.pricingHash])),
+          };
+          writeFileSync(input.layout.priceMetaFile, JSON.stringify(meta, null, 2));
+          return buildSnapshotBundle(false, true, input.layout, input.meta.anchorBlock, input.families);
+        },
+      };
+    };
+
+    const replayer: PrefixReplayerFn = async ({ family, programId }) => {
+      replayedPrograms.push(`${family.selector}:${programId}`);
+      return {
+        passed: true,
+        witnessTxHash: `0x${"9".repeat(64)}`,
+        preStateExactMatch: true,
+        postVictimBackrunOk: false,
+      };
+    };
+
+    // Run 1: Baseline across fam1 (prog-a, prog-b) and fam2 (prog-c)
+    const run1 = await runUnifiedProtocolAcceptance({
+      venuesRoot,
+      acceptanceRoot: acceptRoot,
+      currentHead: 26_500_000,
+      tableProvider: makeDynamicProvider(),
+      prefixReplayer: replayer,
+    });
+    assert.equal(run1.receipt.families[SEL_1]?.status, "PASS");
+    assert.equal(run1.receipt.families[SEL_2]?.status, "PASS");
+    assert.equal(replayedPrograms.length, 3);
+    replayedPrograms.length = 0;
+    funnelClassifierCalls.length = 0;
+
+    // Run 2: Edit ONLY `prog-b.program.json` in fam1 (no change to edge-discovery.json or discover.mjs!)
+    const discBeforeProgEdit = computeFamilyDiscoveryHash(fam1.familyDir);
+    const priceBeforeProgEdit = computeFamilyPricingHash(fam1.familyDir);
+    writeFileSync(
+      join(fam1.familyDir, "programs", "prog-b.program.json"),
+      JSON.stringify({ id: "prog-b", ...makeProgramSpec(99) }, null, 2) + "\n",
+    );
+    writeFileSync(
+      join(fam1.familyDir, `selector-${HEX_1}.json`),
+      JSON.stringify(
+        {
+          format: "selector-family/v2",
+          selector: SEL_1,
+          signature: SIG_1,
+          domain: "swap",
+          activation: { enabled: true, envKey: `SEARCHER_FAMILY_SELECTOR_${HEX_1.toUpperCase()}_ENABLED` },
+          directState: {
+            discoveryRuleHash: "a".repeat(64),
+            pool: "edge.poolAddress",
+            assets: ["edge.tokenIn", "edge.tokenOut"],
+            watch: "pool-touch",
+            on: ["call-target", "log-emitter", "asset-transfer-endpoint"],
+            unclassifiedWatch: "each-block",
+          },
+          programs: [makeProgramSpec(0), makeProgramSpec(99)],
+        },
+        null,
+        2,
+      ) + "\n",
+    );
+    assert.equal(computeFamilyDiscoveryHash(fam1.familyDir), discBeforeProgEdit, "Gate 1 discoveryHash must NOT change on .program.json edit");
+    assert.notEqual(computeFamilyPricingHash(fam1.familyDir), priceBeforeProgEdit, "Gate 2 pricingHash MUST change on .program.json edit");
+
+    await runUnifiedProtocolAcceptance({
+      venuesRoot,
+      acceptanceRoot: acceptRoot,
+      currentHead: 26_500_100,
+      tableProvider: makeDynamicProvider(),
+      prefixReplayer: replayer,
+    });
+    assert.equal(observedLoadCalls.length, 1);
+    assert.deepEqual(observedLoadCalls[0]!.discoveryChanged, [], "Gate 1 must NOT re-scan any family when only .program.json changed");
+    assert.deepEqual(observedLoadCalls[0]!.pricingChanged, [SEL_1], "Gate 2 must re-price ONLY SEL_1");
+    assert.deepEqual(funnelClassifierCalls, [[SEL_1]], "Gate 2 funnel RPC must probe ONLY SEL_1, skipping unchanged SEL_2");
+    assert.deepEqual(replayedPrograms, [`${SEL_1}:prog-b`], "Gate 3 must replay ONLY edited prog-b, skipping sibling prog-a and SEL_2:prog-c");
+
+    replayedPrograms.length = 0;
+    funnelClassifierCalls.length = 0;
+    observedLoadCalls.length = 0;
+
+    // Run 3: Edit `edge-discovery.json` AND `discover.mjs` in fam1 (programs untouched!)
+    const discBeforeEdgeEdit = computeFamilyDiscoveryHash(fam1.familyDir);
+    writeFileSync(join(fam1.familyDir, "edge-discovery.json"), JSON.stringify({ version: 2, selector: SEL_1, rules: ["r2"] }) + "\n");
+    const discAfterJsonEdit = computeFamilyDiscoveryHash(fam1.familyDir);
+    assert.notEqual(discAfterJsonEdit, discBeforeEdgeEdit, "edge-discovery.json edit MUST change Gate 1 discoveryHash");
+    writeFileSync(join(fam1.familyDir, "discover.mjs"), `export const version = 2;\n`);
+    assert.notEqual(computeFamilyDiscoveryHash(fam1.familyDir), discAfterJsonEdit, "discover.mjs edit MUST also change Gate 1 discoveryHash");
+
+    await runUnifiedProtocolAcceptance({
+      venuesRoot,
+      acceptanceRoot: acceptRoot,
+      currentHead: 26_500_200,
+      tableProvider: makeDynamicProvider(),
+      prefixReplayer: replayer,
+    });
+    assert.deepEqual(observedLoadCalls[0]!.discoveryChanged, [SEL_1], "Gate 1 scans ONLY SEL_1");
+    assert.deepEqual(observedLoadCalls[0]!.pricingChanged, [SEL_1], "Gate 2 re-prices ONLY SEL_1");
+    assert.deepEqual(funnelClassifierCalls, [[SEL_1]], "Gate 2 funnel probes ONLY SEL_1");
+    assert.deepEqual(replayedPrograms, [], "Gate 3 skips all programs because no .program.json changed");
+
+    replayedPrograms.length = 0;
+    funnelClassifierCalls.length = 0;
+    observedLoadCalls.length = 0;
+
+    // Run 4: Supplement a brand-new adapted family SEL_3 while SEL_1 and SEL_2 are unchanged
+    const sig3 = "function redeem(uint256,address)";
+    const fam3 = writeSyntheticFamily(venuesRoot, sig3, { enabled: false, programIds: ["prog-new"] });
+    const diffBeforeRun4 = diffAcceptanceWork({
+      venuesRoot,
+      receipt: readAcceptanceReceipt(resolveAcceptanceLayout(acceptRoot).receiptFile),
+      currentHead: 26_500_300,
+    });
+    assert.deepEqual(diffBeforeRun4.discoveryChangedSelectors, [fam3.selector]);
+    assert.deepEqual(diffBeforeRun4.pricingChangedSelectors, [fam3.selector]);
+
+    await runUnifiedProtocolAcceptance({
+      venuesRoot,
+      acceptanceRoot: acceptRoot,
+      currentHead: 26_500_300,
+      tableProvider: makeDynamicProvider(),
+      prefixReplayer: replayer,
+    });
+    assert.deepEqual(observedLoadCalls[0]!.discoveryChanged, [fam3.selector], "Gate 1 supplements ONLY newly added family");
+    assert.deepEqual(observedLoadCalls[0]!.pricingChanged, [fam3.selector], "Gate 2 prices ONLY newly added family");
+    assert.deepEqual(funnelClassifierCalls, [[fam3.selector]], "Gate 2 funnel probes ONLY newly added family");
+    assert.deepEqual(replayedPrograms, [`${fam3.selector}:prog-new`], "Gate 3 replays ONLY newly added family's program");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("inline credit families discover cleanly, ignore activation.enabled flips in semanticDigest, and load via shared execution definition", async () => {
+  const realVenuesRoot = join(process.cwd(), "src/searcher/venues/selector-native");
+  const allAdapted = discoverAdaptedSelectorFamilies(realVenuesRoot);
+  const creditFamilies = allAdapted.filter((f) => f.domain === "credit");
+  assert.deepEqual(
+    creditFamilies.map((f) => f.selector),
+    ["0x032d2276", "0x10259f26", "0x4b3fd148", "0x4b8a3529", "0x50d8cd4b", "0xa415bcad", "0xf3fef3a3"],
+  );
+  for (const cf of creditFamilies) {
+    const def = loadFamilyDefinitionFromDisk(cf);
+    assert.ok(def.programs.length === cf.programIds.length, `${cf.selector} program count matches`);
+  }
+  const aaveBorrow = creditFamilies.find((f) => f.selector === "0xa415bcad")!;
+  assert.ok(aaveBorrow.programIds.length >= 2, "0xa415bcad exposes base and eMode inline credit programs");
+
+  // Copy 0x50d8cd4b into a temp dir and verify flipping activation.enabled preserves semanticDigest
+  const tmp = mkdtempSync(join(tmpdir(), "credit-accept-test-"));
+  try {
+    const famDir = join(tmp, "selector-50d8cd4b-family");
+    mkdirSync(famDir, { recursive: true });
+    const srcJson = JSON.parse(
+      readFileSync(join(realVenuesRoot, "selector-50d8cd4b-family/selector-50d8cd4b.json"), "utf8"),
+    );
+    writeFileSync(join(famDir, "edge-discovery.json"), readFileSync(join(realVenuesRoot, "selector-50d8cd4b-family/edge-discovery.json")));
+    writeFileSync(join(famDir, "discover.mjs"), readFileSync(join(realVenuesRoot, "selector-50d8cd4b-family/discover.mjs")));
+    writeFileSync(join(famDir, "selector-50d8cd4b.json"), JSON.stringify({ ...srcJson, activation: { enabled: true, envKey: "TEST_ENV" } }, null, 2));
+    const digestEnabled = computeFamilySemanticDigest(famDir);
+    writeFileSync(join(famDir, "selector-50d8cd4b.json"), JSON.stringify({ ...srcJson, activation: { enabled: false, envKey: "TEST_ENV" } }, null, 2));
+    const digestDisabled = computeFamilySemanticDigest(famDir);
+    assert.equal(digestEnabled, digestDisabled, "credit semanticDigest must not change when activation.enabled flips");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("buildEffectiveMids incremental mode wakes deferredSelfResource targets using carried deeper-hop disjoint producers", async () => {
+  const MID = "0x000000000000000000000000000000000000aaa1";
+  const TOK = "0x000000000000000000000000000000000000bbb2";
+  const POOL_C = "0x0000000000000000000000000000000000003003";
+  const source = { number: 26_541_689, hash: `0x${"9".repeat(64)}`, generation: 26_541_689 };
+
+  const mkEdge = (id: string, pool: string, tokenIn: string, tokenOut: string): TokenEdge => ({
+    canonicalEdgeId: id as CanonicalEdgeId,
+    instanceKey: id,
+    adapterId: "0xdb006a75",
+    target: pool,
+    stateResourceKey: pool,
+    tokenIn,
+    tokenOut,
+    slotKind: "swap",
+    edgeKind: "swap",
+    leavesStandingPosition: false,
+  });
+
+  const edgeWethToMid = mkEdge("edge-weth-mid", POOL_C, WETH, MID);
+  const edgeMidToTok = mkEdge("edge-mid-tok", POOL_B, MID, TOK);
+  const edgeWethToTokSelf = mkEdge("edge-weth-tok-self", POOL_A, WETH, TOK);
+  const edgeTokToUsdcSelf = mkEdge("edge-tok-usdc-self", POOL_A, TOK, USDC);
+  const graphEdges = Object.freeze([edgeWethToMid, edgeMidToTok, edgeWethToTokSelf, edgeTokToUsdcSelf]);
+
+  const snap1 = await buildEffectiveMids({
+    pricing: {
+      sourceBlock: source.number,
+      sourceBlockHash: source.hash,
+      generation: source.generation,
+      graph: { edges: graphEdges },
+      coverage: { resolvedEdgeKeys: graphEdges.map((e) => e.canonicalEdgeId) },
+      mids: new Map(),
+      pricingStateKeyByEdgeKey: new Map(graphEdges.map((e) => [e.canonicalEdgeId, e.stateResourceKey!])),
+    },
+    disabledEdgeIds: new Set(["edge-tok-usdc-self"]),
+    weth: WETH,
+    fixedWethInput: 20_000_000_000_000_000n,
+    maxInputPathHops: 4,
+    gasCostWei: null,
+    enumerationSpreadBps: 0,
+    concurrency: 4,
+    control: {},
+    quote: async ({ amountIn }) => ({
+      source,
+      amountIn,
+      amountOut: amountIn * 2n,
+      pricingMethod: "exact" as const,
+    }),
+  });
+
+  assert.equal(snap1.rows.get("edge-weth-mid")?.status, "quoted");
+  assert.equal(snap1.rows.get("edge-mid-tok")?.status, "quoted");
+  assert.equal(snap1.rows.get("edge-weth-tok-self")?.status, "quoted");
+  assert.equal(snap1.rows.get("edge-tok-usdc-self")?.status, "disabled-for-run");
+
+  // Incremental run: reuse clean snapshot, force only `edge-tok-usdc-self` fresh via requireFreshEdgeIds.
+  // Before fix: `edge-mid-tok` (hops=2) sat in `sameWaveCandidates[2]` while `edge-weth-tok-self` (hops=1)
+  // held `references.get(TOK)`, starving `deferredSelfResource` for `edge-tok-usdc-self`.
+  const freshCalls: Array<{ edgeId: string; pathIds: string[] }> = [];
+  const snap2 = await buildEffectiveMids({
+    pricing: {
+      sourceBlock: source.number,
+      sourceBlockHash: source.hash,
+      generation: source.generation,
+      graph: { edges: graphEdges },
+      coverage: { resolvedEdgeKeys: graphEdges.map((e) => e.canonicalEdgeId) },
+      mids: new Map(),
+      pricingStateKeyByEdgeKey: new Map(graphEdges.map((e) => [e.canonicalEdgeId, e.stateResourceKey!])),
+    },
+    previous: snap1,
+    touchedStateKeys: new Set(),
+    requireFreshEdgeIds: new Set(["edge-tok-usdc-self"]),
+    weth: WETH,
+    fixedWethInput: 20_000_000_000_000_000n,
+    maxInputPathHops: 4,
+    gasCostWei: null,
+    enumerationSpreadBps: 0,
+    concurrency: 4,
+    control: {},
+    quote: async ({ edge, amountIn, reference }) => {
+      freshCalls.push({
+        edgeId: String(edge.canonicalEdgeId),
+        pathIds: reference.path.map((s) => s.edgeId),
+      });
+      return {
+        source,
+        amountIn,
+        amountOut: amountIn + 1n,
+        pricingMethod: "exact" as const,
+      };
+    },
+  });
+
+  assert.equal(snap2.rows.get("edge-tok-usdc-self")?.status, "quoted");
+  assert.deepEqual(freshCalls, [
+    { edgeId: "edge-tok-usdc-self", pathIds: ["edge-weth-mid", "edge-mid-tok"] },
+  ]);
+});
+
+test("Defense 1-3: central split-leg physical veto catches broken discover.mjs, Euler V2 0x4b3fd148 handles Borrow-before-Transfer & EVC batching, and static lint forbids subtree Transfer<Event index traps", async () => {
+  const {
+    ERC20_TRANSFER_TOPIC,
+    ZERO_ADDRESS,
+    classifyPhysicalNonConversionFrame,
+    createPhysicalTxContext,
+  } = await import("../physical-non-conversion-core.mjs");
+  // @ts-expect-error untyped mjs script module
+  const { discoverFamilyEventEdges } = await import("../../../../scripts/selector-family-event-discovery.mjs");
+  const { discover: eulerDiscover } = await import(
+    "../venues/selector-native/selector-4b3fd148-family/discover.mjs"
+  );
+  const { computeSelectorIncrementalFingerprints } = await import("../sql-incremental-merge.js");
+
+  const thisDir = dirname(fileURLToPath(import.meta.url));
+  const venuesRootReal = resolve(thisDir, "../venues/selector-native");
+  const eulerRule = JSON.parse(
+    readFileSync(join(venuesRootReal, "selector-4b3fd148-family/edge-discovery.json"), "utf8"),
+  );
+
+  // Static lint across all adapted selector-*-family/discover.mjs modules:
+  // forbid comparing a subtree Transfer log's receipt index against the same frame's custom event index
+  // (e.g. `inSubtree(...) && l.idx < bLog.idx`), which silently zeroes discovery when events precede transfers.
+  const familyDirs = readdirSync(venuesRootReal).filter((d) => /^selector-[0-9a-f]{8}-family$/.test(d));
+  assert.ok(familyDirs.length >= 90);
+  for (const fam of familyDirs) {
+    const mjsPath = join(venuesRootReal, fam, "discover.mjs");
+    if (!existsSync(mjsPath)) continue;
+    const src = readFileSync(mjsPath, "utf8");
+    assert.equal(
+      /(?:inSubtree|subtreeLogs)[\s\S]{0,120}\b\w+\.idx\s*[<>]=?\s*\w+Log\.idx/.test(src),
+      false,
+      `${fam}/discover.mjs must not hardcode intra-subtree Transfer vs Event log index ordering`,
+    );
+  }
+
+  const EVC = "0x0c9a3dd6b8f28529d72d7f9ce918d493519ee383";
+  const COL_VAULT = "0x313603fa690301b0caeef8069c065862f9162162";
+  const DEBT_VAULT = "0x797dd80692c3b2dadabce8e30c07fde5307d48a9";
+  const D_TOKEN = "0x071d61491b9f03a1905915e4b3935821dac4667b";
+  const USDT = "0xdac17f958d2ee523a2206206994597c13d831ec7";
+  const USDC = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
+  const ROUTER = "0x0bf9244f5f50d79497f58564ee3ab77ef38e28a8";
+  const ACCOUNT = "0x0e0c281ff05d34729cd764dcfc4fa999b720407c";
+  const DEPOSIT_TOPIC = "0xdcbc1c05240f31ff3ad067ef1ee35ce4997762752e3a095284754544f4c709d7";
+  const BORROW_TOPIC = "0xcbc04eca7e9da35cb1393a6135a199ca52e450d5e9251cbd99f7847d33a36750";
+  const padAddr = (a: string) => "0x" + "0".repeat(24) + a.slice(2).toLowerCase();
+  const padUint = (v: bigint) => "0x" + v.toString(16).padStart(64, "0");
+
+  const colAmt = 965_614_982n;
+  const sharesAmt = 846_265_778n;
+  const debtAmt = 964_003_990n;
+
+  // Case A: EVC batch with borrow BEFORE deposit (`dLog.idx > bLog.idx`), `Borrow` emitted BEFORE `USDC.Transfer` (`l.idx > bLog.idx`),
+  // EVC pass-through wrapper (`colVault.deposit -> EVC.call -> colVault.deposit` + `checkVaultStatus` 0x4b3d1223), AND `receiver = address(0)`!
+  const borInputZeroRecv =
+    "0x4b3fd148" + debtAmt.toString(16).padStart(64, "0") + "0".repeat(64);
+  const depInput =
+    "0x6e553f65" + colAmt.toString(16).padStart(64, "0") + "0".repeat(24) + ACCOUNT.slice(2);
+
+  const framesBorrowFirst = [
+    { path: "", ok: true, kind: "call", sender: ACCOUNT, target: ROUTER, value: "0", input: "0x12345678" },
+    { path: "0", ok: true, kind: "call", sender: ROUTER, target: EVC, value: "0", input: "0x1f8b5215" },
+    { path: "0,0", ok: true, kind: "call", sender: EVC, target: DEBT_VAULT, value: "0", input: borInputZeroRecv, output: padUint(debtAmt) },
+    { path: "0,0,0", ok: true, kind: "call", sender: DEBT_VAULT, target: D_TOKEN, value: "0", input: "0x40c10f19" },
+    { path: "0,0,1", ok: true, kind: "call", sender: DEBT_VAULT, target: USDC, value: "0", input: "0xa9059cbb" },
+    { path: "0,1", ok: true, kind: "call", sender: ROUTER, target: COL_VAULT, value: "0", input: depInput },
+    { path: "0,1,0", ok: true, kind: "call", sender: COL_VAULT, target: EVC, value: "0", input: "0x1f8b5215" },
+    { path: "0,1,0,0", ok: true, kind: "call", sender: EVC, target: COL_VAULT, value: "0", input: depInput },
+    { path: "0,1,0,0,0", ok: true, kind: "call", sender: COL_VAULT, target: USDT, value: "0", input: "0x23b872dd" },
+    { path: "0,1,0,1", ok: true, kind: "call", sender: EVC, target: COL_VAULT, value: "0", input: "0x4b3d1223" },
+    // Deferred EVC checkAccountStatus on DEBT_VAULT reading COL_VAULT
+    { path: "0,2", ok: true, kind: "staticcall", sender: EVC, target: DEBT_VAULT, value: "0", input: "0xb168c58f" },
+    { path: "0,2,0", ok: true, kind: "staticcall", sender: DEBT_VAULT, target: COL_VAULT, value: "0", input: "0x70a08231" },
+  ];
+  const logsBorrowFirst = [
+    // Borrow emitted at idx=10 BEFORE dToken mint (idx=11) and USDC transfer (idx=12)!
+    { idx: 10, emitter: DEBT_VAULT, topics: [BORROW_TOPIC, padAddr(ACCOUNT)], data: padUint(debtAmt) },
+    { idx: 11, emitter: D_TOKEN, topics: [ERC20_TRANSFER_TOPIC, padAddr(ZERO_ADDRESS), padAddr(ACCOUNT)], data: padUint(debtAmt) },
+    { idx: 12, emitter: USDC, topics: [ERC20_TRANSFER_TOPIC, padAddr(DEBT_VAULT), padAddr(ACCOUNT)], data: padUint(debtAmt) },
+    // Collateral deposit happens AFTER borrow (idx=20..22), with Deposit emitted at idx=22 right before checkVaultStatus!
+    { idx: 20, emitter: USDT, topics: [ERC20_TRANSFER_TOPIC, padAddr(ROUTER), padAddr(COL_VAULT)], data: padUint(colAmt) },
+    { idx: 21, emitter: COL_VAULT, topics: [ERC20_TRANSFER_TOPIC, padAddr(ZERO_ADDRESS), padAddr(ACCOUNT)], data: padUint(sharesAmt) },
+    {
+      idx: 22,
+      emitter: COL_VAULT,
+      topics: [DEPOSIT_TOPIC, padAddr(ROUTER), padAddr(ACCOUNT)],
+      data: "0x" + colAmt.toString(16).padStart(64, "0") + sharesAmt.toString(16).padStart(64, "0"),
+    },
+  ];
+
+  // 1. Defense 1: Even if discover.mjs failed to cover frame "0,0", central physical classifier MUST veto exclusion (`null`, NOT `one-sided-outflow-only`)!
+  const physCtx = createPhysicalTxContext(framesBorrowFirst, logsBorrowFirst);
+  assert.equal(
+    classifyPhysicalNonConversionFrame({ path: "0,0" }, physCtx),
+    null,
+    "Defense 1 must veto one-sided-outflow-only when debtVault.borrow pairs with coupled colVault.deposit",
+  );
+
+  // 2. Defense 2: Fixed Euler V2 discover.mjs discovers exact 1-in-1-out edge on "0,0"!
+  const discovered = discoverFamilyEventEdges(
+    framesBorrowFirst,
+    logsBorrowFirst,
+    { "0x4b3fd148": eulerRule },
+    { "0x4b3fd148": eulerDiscover },
+  );
+  assert.equal(discovered.length, 1);
+  assert.equal(discovered[0].callPath, "0,0");
+  assert.equal(discovered[0].poolAddress, DEBT_VAULT);
+  assert.equal(discovered[0].poolId, "0x000000000000000000000000" + COL_VAULT.slice(2));
+  assert.equal(discovered[0].tokenIn, USDT);
+  assert.equal(discovered[0].tokenOut, USDC);
+  assert.equal(discovered[0].amountVenueInRaw, String(colAmt));
+  assert.equal(discovered[0].amountReceivedOutRaw, String(debtAmt));
+
+  // 3. Precision check: standalone borrow + staking into UNCOUPLED external ERC4626 vault (`sUSDe`) must STILL be excluded as `one-sided-outflow-only`!
+  const UNCOUPLED_VAULT = "0x9d39a5de30e57443bff2a8307a4256c8797a3497";
+  const framesStandaloneRefinance = framesBorrowFirst.slice(0, 5).concat([
+    { path: "1", ok: true, kind: "call", sender: ROUTER, target: UNCOUPLED_VAULT, value: "0", input: depInput },
+    { path: "1,0", ok: true, kind: "call", sender: UNCOUPLED_VAULT, target: USDT, value: "0", input: "0x23b872dd" },
+  ]);
+  const logsStandaloneRefinance = logsBorrowFirst.slice(0, 3).concat([
+    { idx: 20, emitter: USDT, topics: [ERC20_TRANSFER_TOPIC, padAddr(ROUTER), padAddr(UNCOUPLED_VAULT)], data: padUint(colAmt) },
+    { idx: 21, emitter: UNCOUPLED_VAULT, topics: [ERC20_TRANSFER_TOPIC, padAddr(ZERO_ADDRESS), padAddr(ACCOUNT)], data: padUint(sharesAmt) },
+    {
+      idx: 22,
+      emitter: UNCOUPLED_VAULT,
+      topics: [DEPOSIT_TOPIC, padAddr(ROUTER), padAddr(ACCOUNT)],
+      data: "0x" + colAmt.toString(16).padStart(64, "0") + sharesAmt.toString(16).padStart(64, "0"),
+    },
+  ]);
+  const standaloneCtx = createPhysicalTxContext(framesStandaloneRefinance, logsStandaloneRefinance);
+  assert.equal(
+    classifyPhysicalNonConversionFrame({ path: "0,0" }, standaloneCtx),
+    "one-sided-outflow-only",
+    "Standalone borrow + uncoupled external vault staking must stay one-sided-outflow-only",
+  );
+
+  // 4. Defense 3: Incremental fingerprint tracks physical-non-conversion-core.mjs & selector-family-event-discovery.mjs
+  const tmpRepo = mkdtempSync(join(tmpdir(), "inc-fp-sync-"));
+  try {
+    const famSub = join(tmpRepo, "listener/src/searcher/venues/selector-native/selector-4b3fd148-family");
+    mkdirSync(famSub, { recursive: true });
+    mkdirSync(join(tmpRepo, "scripts"), { recursive: true });
+    writeFileSync(join(famSub, "edge-discovery.json"), JSON.stringify(eulerRule));
+    writeFileSync(join(famSub, "discover.mjs"), "export function discover() {}");
+    writeFileSync(join(tmpRepo, "listener/src/searcher/physical-non-conversion-core.mjs"), "// v1");
+    writeFileSync(join(tmpRepo, "scripts/selector-family-event-discovery.mjs"), "// r1");
+    const eulerDef = loadFamilyDefinitionFromDisk(
+      discoverAdaptedSelectorFamilies(venuesRootReal, {}).find((f) => f.selector === "0x4b3fd148")!,
+    );
+    const fp1 = computeSelectorIncrementalFingerprints([eulerDef], tmpRepo).get("0x4b3fd148")!;
+    writeFileSync(join(tmpRepo, "listener/src/searcher/physical-non-conversion-core.mjs"), "// v2");
+    const fp2 = computeSelectorIncrementalFingerprints([eulerDef], tmpRepo).get("0x4b3fd148")!;
+    writeFileSync(join(tmpRepo, "scripts/selector-family-event-discovery.mjs"), "// r2");
+    const fp3 = computeSelectorIncrementalFingerprints([eulerDef], tmpRepo).get("0x4b3fd148")!;
+    assert.notEqual(fp1.discoverySha256, fp2.discoverySha256);
+    assert.notEqual(fp2.discoverySha256, fp3.discoverySha256);
+  } finally {
+    rmSync(tmpRepo, { recursive: true, force: true });
+  }
 });

@@ -17,7 +17,8 @@
     "on": [
       "call-target",
       "log-emitter",
-      "asset-transfer-endpoint"
+      "asset-transfer-endpoint",
+      "oracle"
     ],
     "unclassifiedWatch": "each-block"
   }

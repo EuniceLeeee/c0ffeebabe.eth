@@ -119,6 +119,8 @@ export function createBlockScanStartupExecutionPreflight(input: {
       maxInputPathHops: number; entryTokens?: ReadonlySet<string>; edges: readonly TokenEdge[]; control: AdapterWorkControl;
       prepareQuote(ids: ReadonlySet<string>): Promise<void> | void;
       sessionFor(edge: TokenEdge): StartupQuoteLegSession;
+      /** Transport batching hint for Family each-block refreshes. */
+      lane?: "each-block";
     }): Promise<StartupEffectiveQuote | undefined> {
       const maxInputPathHops = effectiveInputPathHops(work.maxInputPathHops);
       usePolicy(maxInputPathHops);
@@ -166,7 +168,9 @@ export function createBlockScanStartupExecutionPreflight(input: {
       if (pendingPrep) await pendingPrep;
       open();
       const compile = (value:TokenEdge, variantId?:string) => {
-        const leg = work.sessionFor(value).buildRuntimeAmountLeg({ edge: value, executor: input.executor, runtimeEvidence: [], variantId });
+        const s = work.sessionFor(value);
+        if (variantId !== undefined && s.ownsExecutionVariant && !s.ownsExecutionVariant(value, variantId)) return null;
+        const leg = s.buildRuntimeAmountLeg({ edge: value, executor: input.executor, runtimeEvidence: [], variantId });
         return leg && { tokenIn: value.tokenIn, tokenOut: value.tokenOut, program: leg.program };
       };
       const prefix = selected.slice(0,-1).map((value,i)=>compile(value,reference.path[i]!.executionVerification?.variantId));
@@ -195,6 +199,7 @@ export function createBlockScanStartupExecutionPreflight(input: {
           callerAuthority: { executor: input.executor, transactionOrigin: input.transactionOrigin },
           amount: rootAmount,
           legs: [...prefixLegs, targetLeg],
+          ...(work.lane === undefined ? {} : { lane: work.lane }),
         });
       const trialRuns = compiledTrials.length === 0
         ? []
@@ -302,7 +307,9 @@ export function createBlockScanStartupExecutionPreflight(input: {
       const graph = graphFor(work.edges);
       const priced = effectiveEnumerationMids({ sourceBlock: source.number, sourceBlockHash: source.hash,
         generation: source.generation, graph: { edges: work.edges }, effectiveMids: work.effective });
-      const pending = [...priced.keys()].map(id => work.effective.rows.get(id)!);
+      const pending = [...priced.keys()]
+        .filter(id => !graph.get(id)?.leavesStandingPosition)
+        .map(id => work.effective.rows.get(id)!);
       const verifiedThisRun: StartupPrefixObservation[] = [...issued.values()]
         .filter(value => value.sourceKey === sourceKey && !value.result).map(value => value.observation);
       const started = Date.now();
@@ -428,8 +435,11 @@ export function createBlockScanStartupExecutionPreflight(input: {
                   const cacheKey=JSON.stringify([step.edgeId,variantId??null]);
                   if (!programs.has(cacheKey)) {
                     const edge = graph.get(step.edgeId)!;
-                    programs.set(cacheKey, work.sessionFor(edge).buildRuntimeAmountLeg({ edge,
-                      executor: input.executor, runtimeEvidence: [],variantId })?.program ?? null);
+                    const s = work.sessionFor(edge);
+                    const leg = variantId !== undefined && s.ownsExecutionVariant && !s.ownsExecutionVariant(edge, variantId)
+                      ? null
+                      : s.buildRuntimeAmountLeg({ edge, executor: input.executor, runtimeEvidence: [], variantId });
+                    programs.set(cacheKey, leg?.program ?? null);
                   }
                   return { tokenIn: step.tokenIn, tokenOut: step.tokenOut, program: programs.get(cacheKey) };
                 });

@@ -2,10 +2,10 @@ import {selectorExecutionPrograms,selectorProgramProjection,selectExecutionProgr
 import { defaultProgramBindingStore, sqlEdgeBindingKey, type SelectorProgramBindingStore } from "./selector-program-bindings.js";
 import { keccak256 } from 'ethers';
 import { runStrictFamilyLifecycle } from '../strict-family-lifecycle-runner.js';
-import { createStrictCentralAdapterRuntime } from '../strict-central-adapter-runtime.js';
+import { createStrictCentralAdapterRuntime, type StrictSimulationTransport } from '../strict-central-adapter-runtime.js';
 import { buildFamilyRuntimeAmountLeg, reissuePreparedInstanceRouteHandles, type PreparedFamilyInstance } from './adapter-family-runtime.js';
 import type { CanonicalSource } from './adapter-request-program.js';
-import type { FamilyCapabilityCatalog } from './family-capability-catalog.js';
+import { asPricedFamily, type FamilyCapabilityCatalog } from './family-capability-catalog.js';
 import type { CanonicalValue } from './canonical-value.js';
 import { selectorNativeStateCandidate, selectorNativeSourceCandidate,selectorNativeSourceIdentityCandidate } from './selector-native-discovery.js';
 import {assertSelectorSourceIdentity,type SelectorSourceIdentity} from './selector-source-identity.js';
@@ -38,7 +38,7 @@ export function reissueSqlDirectMaterializedInstance(input: {
   readonly templateInstance: PreparedFamilyInstance;
   readonly source: CanonicalSource;
 }): PreparedFamilyInstance {
-  const family = input.catalog.forFamily(input.templateInstance.familyId);
+  const family = asPricedFamily(input.catalog.forStrictFamily(input.templateInstance.familyId));
   const reissued = reissuePreparedInstanceRouteHandles({
     family,
     instance: input.templateInstance,
@@ -57,7 +57,7 @@ const address=/^0x[0-9a-f]{40}$/,calldata=/^0x[0-9a-f]{8}(?:[0-9a-f]{2})*$/;
 const validReturn=(s:string)=>typeof s==="string"&&s.length<=65538&&/^0x(?:[0-9a-f]{2})*$/.test(s);
 const noTransport=async():Promise<never>=>{throw Error("no declared SQL binding transport for this read");};
 type Base={readonly catalog:FamilyCapabilityCatalog;readonly definition:SelectorNativeExecutionDefinition;readonly edge:SqlLiveEdgeCoordinates;
-  readonly source:CanonicalSource;readonly executor:string;readonly transactionOrigin:string;readonly signal?:AbortSignal};
+  readonly source:CanonicalSource;readonly executor:string;readonly transactionOrigin:string;readonly signal?:AbortSignal;readonly simulator?:StrictSimulationTransport};
 type SourceReads={readonly read:(to:string,data:string)=>Promise<string>;readonly readCode:(at:string)=>Promise<string>};
 function providerFor(source:CanonicalSource,{read,readCode}:SourceReads){
   return {getCode:(a:string,tag?:number)=>{need(tag===source.number,'unpinned code read');return readCode(a.toLowerCase());},
@@ -90,12 +90,13 @@ function missingRecipeInput(def:SelectorNativeExecutionDefinition,p:SelectorNati
 }
 async function issue(input:Base,programKey:string,reads:SourceReads,historical?:()=>Promise<UnifiedObservation>,
   reportUnowned?:(hash:string)=>void,sourceWitness?:VerifiedSelectorSourceCall,sourceIdentity?:SelectorSourceIdentity,directSourceEdge?:boolean,liveOptimization?:LiveCandidateExecutionOptimization) {
-  const {catalog,definition,edge,source,executor,transactionOrigin,signal}=input;
+  const {catalog,definition,edge,source,executor,transactionOrigin,signal,simulator}=input;
   signal?.throwIfAborted();
-  const familyId=selectorNativeFamilyId(definition),family=catalog.forFamily(familyId);
+  const familyId=selectorNativeFamilyId(definition),strictFamily=catalog.forStrictFamily(familyId),family=asPricedFamily(strictFamily);
+  const isCredit=strictFamily.plugin.manifest.domain==='credit';
   const candidate=directSourceEdge?selectorNativeSourceIdentityCandidate(definition,null,edge,source,programKey):sourceIdentity?selectorNativeSourceIdentityCandidate(definition,sourceIdentity,edge,source,programKey):sourceWitness?selectorNativeSourceCandidate(definition,sourceWitness,source,programKey):selectorNativeStateCandidate(definition,{chainId:edge.chainId,target:edge.poolAddress.toLowerCase(),poolId:edge.poolId,
     poolNamespace:edge.poolNamespace,tokenIn:edge.tokenIn.toLowerCase(),tokenOut:edge.tokenOut.toLowerCase()},programKey);
-  const capture=family.plugin.discovery.reverseBinding;
+  const capture=strictFamily.plugin.discovery.reverseBinding;
   if(!candidate&&!historical){
     const p=selectorExecutionPrograms(definition).find(p=>programKeyOf(p)===programKey);
     throw Error("quote-unavailable: "+(p?missingRecipeInput(definition,p,edge):"unknown encoding recipe"));
@@ -112,13 +113,13 @@ async function issue(input:Base,programKey:string,reads:SourceReads,historical?:
   }else{
     observation=await historical!();
     const matches=catalog.matches(observation).filter(m=>m.familyId===familyId&&
-      (family.plugin.discovery.decodeCandidate({observation,matchedPatternId:m.patternId}) as {programKey?:string}|null)?.programKey===programKey);
+      (strictFamily.plugin.discovery.decodeCandidate({observation,matchedPatternId:m.patternId}) as {programKey?:string}|null)?.programKey===programKey);
     need(matches.length===1,'no unique Family match for the observed program');matchedPatternId=matches[0]!.patternId;
     // Discovery returned an actual mined call, not a current deployment
     // attestation. Check current code and run the original pinned lifecycle.
     need(nonemptyCode(await provider.getCode(edge.poolAddress,source.number)),'observed call target no longer deployed');
   }
-  const runtime=createStrictCentralAdapterRuntime({executor,transactionOrigin,provider,generationFence:{
+  const runtime=createStrictCentralAdapterRuntime({executor,transactionOrigin,provider,...(simulator===undefined?{}:{simulator}),generationFence:{
     assertCurrent(g,s){signal?.throwIfAborted();need(g===source.generation&&sameSource(s,source),'read escaped source');}
   }});
   const publication=await runStrictFamilyLifecycle({catalog,familyId,source,runtime,observations:[observation],matchedPatternId});
@@ -134,15 +135,20 @@ async function issue(input:Base,programKey:string,reads:SourceReads,historical?:
   catch(e){
     // A hash from the authentic issued program diagnoses a missing ownership
     // declaration; never publish/register the rejected route or its handle.
-    if(!candidate&&reportUnowned&&e instanceof MissingSqlPricingPoolOwner){
+    if(!isCredit&&!candidate&&reportUnowned&&e instanceof MissingSqlPricingPoolOwner){
       const issued=instance.routeHandles.find(v=>v.routeKey===routeKey);
-      if(issued){const leg=buildFamilyRuntimeAmountLeg({family,route:issued,source,runtime,executor,runtimeEvidence:[],actionOwnership:catalog});
+      if(issued){const leg=buildFamilyRuntimeAmountLeg({family:catalog.forFamily(familyId),route:issued,source,runtime,executor,runtimeEvidence:[],actionOwnership:catalog});
         if(leg?.program)reportUnowned(keccak256(leg.program));}
     }throw e;
   }
-  const leg=buildFamilyRuntimeAmountLeg({family,route,source,runtime,executor,runtimeEvidence:[],actionOwnership:catalog});
-  need(leg?.program,'formal runtime declined the selected execution leg');signal?.throwIfAborted();
-  return {instance,routeKey,program:leg.program,programKey};
+  let program='';
+  if(!isCredit){
+    const leg=buildFamilyRuntimeAmountLeg({family:catalog.forFamily(familyId),route,source,runtime,executor,runtimeEvidence:[],actionOwnership:catalog});
+    need(leg?.program,'formal runtime declined the selected execution leg');
+    program=leg.program;
+  }
+  signal?.throwIfAborted();
+  return {instance,routeKey,program,programKey};
 }
 function isContractRevert(err:unknown) {
   const e=(getEthersCallRpcError(err)??err) as {code?:number|string;message?:string;data?:string;status?:number;statusCode?:number;cause?:unknown};
@@ -241,7 +247,7 @@ export async function issueSqlFamilyAlternatives(input:Base&SourceReads&{edge:Sq
         programHash=>ownershipRejected.push({programKey:key,programHash}),input.sourceWitness,input.sourceIdentity,input.directSourceEdge,input.liveOptimization);
       if(transportFailure)throw transportFailure.value;
       if(input.matchPriceTrial)issuedTrialIds.set(result.instance,{routeKey:result.routeKey,programKey:key,alias:sqlTrialVariantId(key,result.program)});
-      else if(isSourceMode)issuedTrialIds.set(result.instance,{routeKey:result.routeKey,programKey:key,alias:sqlSourceTemplateVariantId(key)});
+      else if(isSourceMode||result.program==='')issuedTrialIds.set(result.instance,{routeKey:result.routeKey,programKey:key,alias:sqlSourceTemplateVariantId(key)});
       alternatives.push(result);
     }catch(e){input.signal?.throwIfAborted();if(transportFailure)throw transportFailure.value;
       issues.push(key+": "+(e instanceof Error?e.message:"Family did not issue the nominated direction"));}

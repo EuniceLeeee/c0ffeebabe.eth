@@ -368,6 +368,51 @@ export class PinnedRethQuoteBackend
     return cached;
   }
 
+  /**
+   * Populates same-source callMemo entries verified via Multicall3 or on-touch
+   * carry-forward so cross-stage Solver callCached() hits without duplicate RPCs.
+   */
+  seedVerifiedEthCalls(
+    sourceBlockHash: string,
+    entries: Iterable<{
+      readonly to: string;
+      readonly data: string;
+      readonly from?: string;
+      readonly returnData: string;
+    }>,
+  ): void {
+    if (
+      this.closed ||
+      this.scopeController.signal.aborted ||
+      sourceBlockHash.toLowerCase() !== this.blockSpecifier.blockHash
+    ) {
+      return;
+    }
+    const buffer: Array<{
+      readonly to: string;
+      readonly data: string;
+      readonly from?: string;
+      readonly returnData: string;
+    }> = [];
+    for (const entry of entries) {
+      if (typeof entry.returnData !== "string" || !/^0x(?:[0-9a-fA-F]{2})*$/.test(entry.returnData)) {
+        continue;
+      }
+      const identity = persistentCallIdentity(this.blockSpecifier.blockHash, {
+        to: entry.to,
+        data: entry.data,
+        ...(entry.from ? { from: entry.from } : {}),
+      });
+      if (!this.callMemo.has(identity.key)) {
+        this.callMemo.set(identity.key, Promise.resolve(entry.returnData));
+      }
+      if (this.ownerBackend !== undefined) buffer.push(entry);
+    }
+    if (this.ownerBackend !== undefined && buffer.length > 0) {
+      this.ownerBackend.seedVerifiedEthCalls(sourceBlockHash, buffer);
+    }
+  }
+
   /** Durable attempt boundary without retiring the shared startup backend. */
   async checkpoint(): Promise<void> {
     await this.persistentCallCache?.closeAndDrain();

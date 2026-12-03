@@ -23,6 +23,12 @@
   },
   "managerCustody": {
     "manager": "0xAE563E3f8219521950555F5962419C8919758Ea2",
+    "additionalManagers": [
+      "0x5c6fb490bdfd3246eb0bb062c168decaf4bd9fdd",
+      "0xb3c45499aa0ad2ff5d586e7d473c75d5781c557b",
+      "0x8726019313cd59d2e33dbe643aac94a59d5518df",
+      "0x7fceed0e81e290ca24478d6d7dab19fa44e2af57"
+    ],
     "erc20Transfers": "settlement-only",
     "physicalPoolEvents": [
       {

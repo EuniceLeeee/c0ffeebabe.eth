@@ -137,7 +137,7 @@ function parseSqlExecutionParamEvidence(r,definition){
     executionContracts.set(definition,contract);
   }
   assert.equal(p.definitionSha256,contract.digest,'execution JSON differs from the one used by SQL');
-  assert(Array.isArray(p.recipes)&&p.recipes.length===selectorExecutionPrograms(definition).length,'execution recipe count differs');
+  assert(Array.isArray(p.recipes)&&p.recipes.length===contract.recipes.length,'execution recipe count differs');
   for(const [i,x] of p.recipes.entries()){
     assert(x.index===i&&Array.isArray(x.observed)&&Array.isArray(x.missing),'invalid execution evidence recipe');
     const keys=new Set();
@@ -287,7 +287,7 @@ export async function exportIndependentLive({upstream,upstreamSha256,previous,pr
     fundingSha256,...window,rawRows,keySha256,filteredKeySha256,source,previousDirectionAliases:aliases.length,accepted:accepted.length,rejected:rejected.length,preserved,fundingOffers:funds?.length??null,
     rejectionCounts:Object.fromEntries([...new Set(rejected.map(r=>r.reason))].map(k=>[k,rejected.filter(r=>r.reason===k).length]))};
   if(accepted.length){
-    const edgeFile='candidate-instances.ndjson.gz',content=gzipSync(accepted.map(json).join(''));
+    const edgeFile='candidate-instances.ndjson.gz',content=gzipSync(Buffer.concat(accepted.map(r=>Buffer.from(json(r),'utf8'))));
     await save(out,edgeFile,content);
     const manifest=join(out,'fixed-edge-manifest.json');
     await save(out,'fixed-edge-manifest.json',json({format:'ready-fixed-edges/v1',edgeFile,edgeSha256:sha(content),rows:accepted.length,...window}));

@@ -24,7 +24,7 @@ import {
   type PhysicalNonConversionReason,
   type PhysicalTxContext,
   type TraceNode,
-} from "./physical-non-conversion-core.mjs";
+} from "./live-conversion-physics.mjs";
 import {
   mergeSelectorTxCounts,
   type SelectorTxCensusEntry,
@@ -45,6 +45,7 @@ export {
 };
 
 export interface PhysicalSelectorCensusEntry {
+  readonly censusSchemaVersion?: number;
   readonly selectorTxCount: number;
   readonly coveredTxCount: number;
   readonly rawFullyCoveredTxCount: number;
@@ -91,7 +92,9 @@ function extractDirectStateActivationInSubprocess(): {
        for (const e of es) {
          const m = e.module.selectorFamilyModule;
          const d = m.definition;
-         const isDirectTrading = Boolean(d.directState) && m.activation.defaultEnabled && (d.domain === 'swap' || d.domain === 'protocol');
+         const isDirectTrading =
+           m.activation.defaultEnabled &&
+           ((Boolean(d.directState) && (d.domain === 'swap' || d.domain === 'protocol')) || d.domain === 'credit');
          if (isDirectTrading) tradingSelectors.push(d.selector.toLowerCase());
          const v = d.domain === 'funding' ? m.activation.defaultEnabled : isDirectTrading;
          envMap[m.activation.envKey] = v ? '1' : '0';

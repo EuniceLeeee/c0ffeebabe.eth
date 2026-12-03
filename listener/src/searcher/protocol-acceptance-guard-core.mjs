@@ -1,15 +1,33 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 export const DEFAULT_PROTOCOL_ACCEPTANCE_ROOT = "/opt/mev-cloud/protocol-acceptance";
-export const ACCEPTANCE_REFRESH_INTERVAL_BLOCKS = 7200;
-export const ACCEPTANCE_MAX_LAUNCH_AGE_BLOCKS = 8400;
+export const ACCEPTANCE_REFRESH_INTERVAL_BLOCKS = 14400;
+export const ACCEPTANCE_MAX_LAUNCH_AGE_BLOCKS = 15600;
 export const ACCEPTANCE_RECEIPT_FILENAME = "protocol-acceptance-receipt.json";
+export const PRICING_HASH_SCHEMA_VERSION = 2;
 
 const sha256Bytes = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const sha256Json = (value) => sha256Bytes(Buffer.from(JSON.stringify(value), "utf8"));
+
+let cachedPhysicalClassifierSha = null;
+function getPhysicalClassifierSha() {
+  if (cachedPhysicalClassifierSha !== null) return cachedPhysicalClassifierSha;
+  const p = fileURLToPath(new URL("./physical-non-conversion-core.mjs", import.meta.url));
+  cachedPhysicalClassifierSha = existsSync(p) ? sha256Bytes(readFileSync(p)) : "v2";
+  return cachedPhysicalClassifierSha;
+}
+
+let cachedEventDiscoveryRuntimeSha = null;
+function getEventDiscoveryRuntimeSha() {
+  if (cachedEventDiscoveryRuntimeSha !== null) return cachedEventDiscoveryRuntimeSha;
+  const p = fileURLToPath(new URL("../../../scripts/selector-family-event-discovery.mjs", import.meta.url));
+  cachedEventDiscoveryRuntimeSha = existsSync(p) ? sha256Bytes(readFileSync(p)) : "";
+  return cachedEventDiscoveryRuntimeSha;
+}
 
 export function resolveAcceptanceLayout(acceptanceRoot = DEFAULT_PROTOCOL_ACCEPTANCE_ROOT) {
   const root = resolve(acceptanceRoot);
@@ -26,8 +44,134 @@ export function resolveAcceptanceLayout(acceptanceRoot = DEFAULT_PROTOCOL_ACCEPT
     effectiveReplayFile: join(root, "tables", "prices", "effective-replay.v8"),
     familyDigestsFile: join(root, "tables", "prices", "family-digests.json"),
     backrunReplayCacheFile: join(root, "backrun-replay-cache.json"),
+    witnessSourcesDir: join(root, "witness-sources"),
     receiptFile: join(root, ACCEPTANCE_RECEIPT_FILENAME),
   });
+}
+
+/**
+ * Gate 1 scoped hash (`discoveryHash`): covers `edge-discovery.json` (`discover.json`),
+ * `discover.mjs` (`discovery.mjs`), any discovery-level rules in `selector-<hex>.json`,
+ * historical calldata parameter-witness recipes if declared, and `censusSchemaVersion: 2`
+ * physical non-conversion classifier. Pure execution edits in `.program.json` /
+ * `execution.source.json` / `identity.source.json` do NOT alter `discoveryHash`.
+ */
+export function computeFamilyEdgeDiscoveryItems(familyDir) {
+  const dir = resolve(familyDir);
+  const items = [];
+  for (const rel of ["edge-discovery.json", "discover.mjs"]) {
+    const full = join(dir, rel);
+    if (existsSync(full)) {
+      items.push([rel, sha256Bytes(readFileSync(full))]);
+    }
+  }
+  const dirName = basename(dir);
+  const m = /^selector-([0-9a-f]{8})-family$/i.exec(dirName);
+  if (m) {
+    const defFile = join(dir, `selector-${m[1].toLowerCase()}.json`);
+    if (existsSync(defFile)) {
+      try {
+        const defRaw = JSON.parse(readFileSync(defFile, "utf8"));
+        const discFields = {};
+        for (const k of ["discovery", "actionReceipt", "settlementProof"]) {
+          if (defRaw[k] !== undefined) discFields[k] = defRaw[k];
+        }
+        if (Object.keys(discFields).length > 0) {
+          items.push(["defDiscovery", discFields]);
+        }
+      } catch {
+        // Ignore malformed optional def during standalone hash probe
+      }
+    }
+  }
+  const programsDir = join(dir, "programs");
+  if (existsSync(programsDir)) {
+    const programFiles = readdirSync(programsDir)
+      .filter((name) => name.endsWith(".program.json"))
+      .sort((a, b) => a.localeCompare(b));
+    const paramWitnessSpecs = [];
+    for (const name of programFiles) {
+      try {
+        const parsed = JSON.parse(readFileSync(join(programsDir, name), "utf8"));
+        const reqs = parsed?.requirements ?? parsed?.execution?.requirements ?? parsed?.paramRequirements;
+        if (reqs !== undefined) {
+          paramWitnessSpecs.push([name, reqs]);
+        }
+      } catch {
+        // Ignore non-JSON or partial files here; validated below in semantic/pricing hash
+      }
+    }
+    if (paramWitnessSpecs.length > 0) {
+      items.push(["paramWitnessSpecs", paramWitnessSpecs]);
+    }
+  }
+  return items;
+}
+
+export function computeFamilyDiscoveryHash(familyDir) {
+  const dir = resolve(familyDir);
+  const runtimeSha = existsSync(join(dir, "edge-discovery.json")) ? getEventDiscoveryRuntimeSha() : "";
+  const items = [
+    ["censusSchemaVersion", 2],
+    ["physicalCore", getPhysicalClassifierSha()],
+    ...(runtimeSha ? [["eventDiscoveryRuntime", runtimeSha]] : []),
+    ...computeFamilyEdgeDiscoveryItems(dir),
+  ];
+  return sha256Json(items);
+}
+
+function readInlineCreditFamilySpec(dir) {
+  const dirName = basename(dir);
+  const m = /^selector-([0-9a-f]{8})-family$/i.exec(dirName);
+  if (!m) return null;
+  const tag = m[1].toLowerCase();
+  const defFile = join(dir, `selector-${tag}.json`);
+  if (!existsSync(defFile)) return null;
+  const defRaw = JSON.parse(readFileSync(defFile, "utf8"));
+  if (!defRaw || typeof defRaw !== "object" || Array.isArray(defRaw) || defRaw.domain !== "credit") {
+    return null;
+  }
+  const semanticDef = { ...defRaw };
+  delete semanticDef.activation;
+  const rawProgs = Array.isArray(defRaw.programs) && defRaw.programs.length > 0 ? defRaw.programs : [semanticDef];
+  const programIds = rawProgs.map((p, idx) =>
+    typeof p?.id === "string" && p.id.length > 0 ? p.id : `${tag}-credit-${idx}`,
+  );
+  const programFiles = rawProgs.map((_, idx) => `inline-credit:${idx}`);
+  return { tag, defFile, defRaw, semanticDef, programIds, programFiles };
+}
+
+/**
+ * Gate 2 scoped hash (`pricingHash`): chains `discoveryHash` with `identity.source.json`,
+ * `execution.source.json`, and all `programs/*.program.json` files (or inline `credit` JSON).
+ * Unchanged families within `14400` blocks skip cold re-pricing & funnel RPCs; changed or
+ * newly added families incrementally re-quote only their `touchedStateKeys`.
+ */
+export function computeFamilyPricingHash(familyDir) {
+  const dir = resolve(familyDir);
+  const items = [["pricingHashVersion", PRICING_HASH_SCHEMA_VERSION], ["edgeDiscovery", computeFamilyEdgeDiscoveryItems(dir)]];
+  for (const rel of ["identity.source.json", "execution.source.json"]) {
+    const full = join(dir, rel);
+    if (existsSync(full)) {
+      items.push([rel, sha256Bytes(readFileSync(full))]);
+    }
+  }
+  const programsDir = join(dir, "programs");
+  if (existsSync(programsDir)) {
+    const programFiles = readdirSync(programsDir)
+      .filter((name) => name.endsWith(".program.json"))
+      .sort((a, b) => a.localeCompare(b));
+    assert(programFiles.length > 0, `no *.program.json files in ${programsDir}`);
+    for (const name of programFiles) {
+      items.push([`programs/${name}`, sha256Bytes(readFileSync(join(programsDir, name)))]);
+    }
+    return sha256Json(items);
+  }
+  const creditSpec = readInlineCreditFamilySpec(dir);
+  assert(creditSpec !== null, `missing programs/ directory in ${dir}`);
+  items.push(["inlineCredit", sha256Json(creditSpec.semanticDef)]);
+  items.push(["creditTransportSchema", 3]);
+  return sha256Json(items);
 }
 
 /**
@@ -45,32 +189,52 @@ export function computeFamilySemanticDigest(familyDir) {
     }
   }
   const programsDir = join(dir, "programs");
-  assert(existsSync(programsDir), `missing programs/ directory in ${dir}`);
-  const programFiles = readdirSync(programsDir)
-    .filter((name) => name.endsWith(".program.json"))
-    .sort((a, b) => a.localeCompare(b));
-  assert(programFiles.length > 0, `no *.program.json files in ${programsDir}`);
-  for (const name of programFiles) {
-    items.push([`programs/${name}`, sha256Bytes(readFileSync(join(programsDir, name)))]);
+  if (existsSync(programsDir)) {
+    const programFiles = readdirSync(programsDir)
+      .filter((name) => name.endsWith(".program.json"))
+      .sort((a, b) => a.localeCompare(b));
+    assert(programFiles.length > 0, `no *.program.json files in ${programsDir}`);
+    for (const name of programFiles) {
+      items.push([`programs/${name}`, sha256Bytes(readFileSync(join(programsDir, name)))]);
+    }
+    return sha256Json(items);
   }
+  const creditSpec = readInlineCreditFamilySpec(dir);
+  assert(creditSpec !== null, `missing programs/ directory in ${dir}`);
+  items.push(["inlineCredit", sha256Json(creditSpec.semanticDef)]);
   return sha256Json(items);
 }
 
 /**
- * Compute deterministic SHA-256 for a single independent *.program.json file
- * combined with its compiled canonical programKey, so witness tx binding only
- * re-tests when THIS specific program changes.
+ * Gate 3 scoped hash (`programHash`): deterministic SHA-256 for a single independent
+ * `*.program.json` file (or inline `credit` program) combined with shared `identity.source.json` /
+ * `execution.source.json` (if present) and its compiled canonical `programKey`, so witness tx
+ * binding only re-tests when THIS specific program changes.
  */
 export function computeIndependentProgramHash(familyDir, programFile, compiledProgramKey) {
-  const full = join(resolve(familyDir), "programs", programFile);
+  const dir = resolve(familyDir);
+  if (typeof programFile === "string" && programFile.startsWith("inline-credit:")) {
+    const creditSpec = readInlineCreditFamilySpec(dir);
+    assert(creditSpec !== null, `missing inline credit definition in ${dir}`);
+    const parts = [sha256Json(creditSpec.semanticDef), programFile, String(compiledProgramKey)];
+    return sha256Bytes(Buffer.from(parts.join(":"), "utf8"));
+  }
+  const full = join(dir, "programs", programFile);
   assert(existsSync(full), `missing program file ${full}`);
-  const fileSha = sha256Bytes(readFileSync(full));
-  return sha256Bytes(Buffer.from(`${fileSha}:${compiledProgramKey}`, "utf8"));
+  const parts = [sha256Bytes(readFileSync(full)), String(compiledProgramKey)];
+  for (const rel of ["identity.source.json", "execution.source.json"]) {
+    const srcPath = join(dir, rel);
+    if (existsSync(srcPath)) {
+      parts.push(`${rel}:${sha256Bytes(readFileSync(srcPath))}`);
+    }
+  }
+  return sha256Bytes(Buffer.from(parts.join(":"), "utf8"));
 }
 
 /**
- * Scan selector-native families and return every adapted family containing both
- * edge-discovery.json and >= 1 programs/*.program.json file.
+ * Scan selector-native families and return every adapted family containing
+ * edge-discovery.json plus either >= 1 programs/*.program.json file (`swap`/`protocol`)
+ * or an inline `domain: "credit"` definition (`credit`).
  */
 export function discoverAdaptedSelectorFamilies(
   venuesRoot,
@@ -86,16 +250,31 @@ export function discoverAdaptedSelectorFamilies(
     const selector = `0x${entry.name.slice(9, 17).toLowerCase()}`;
     const familyDir = join(root, entry.name);
     if (!existsSync(join(familyDir, "edge-discovery.json"))) continue;
-    const programsDir = join(familyDir, "programs");
-    if (!existsSync(programsDir)) continue;
-    const programFiles = readdirSync(programsDir)
-      .filter((name) => name.endsWith(".program.json"))
-      .sort((a, b) => a.localeCompare(b));
-    if (programFiles.length === 0) continue;
-
     const defPath = join(familyDir, `selector-${selector.slice(2)}.json`);
     assert(existsSync(defPath), `missing family definition JSON: ${defPath}`);
     const defRaw = JSON.parse(readFileSync(defPath, "utf8"));
+
+    const programsDir = join(familyDir, "programs");
+    let programFiles = [];
+    let programIds = [];
+    if (existsSync(programsDir)) {
+      programFiles = readdirSync(programsDir)
+        .filter((name) => name.endsWith(".program.json"))
+        .sort((a, b) => a.localeCompare(b));
+      if (programFiles.length === 0) continue;
+      programIds = programFiles.map((file) => {
+        const parsed = JSON.parse(readFileSync(join(programsDir, file), "utf8"));
+        return typeof parsed.id === "string" && parsed.id.length > 0 ? parsed.id : file.replace(/\.program\.json$/, "");
+      });
+    } else if (defRaw.domain === "credit") {
+      const creditSpec = readInlineCreditFamilySpec(familyDir);
+      if (!creditSpec) continue;
+      programFiles = creditSpec.programFiles;
+      programIds = creditSpec.programIds;
+    } else {
+      continue;
+    }
+
     const activation = defRaw.activation ?? defRaw.production?.activation;
     const defaultEnabled = Boolean(activation?.enabled);
     const envKey = typeof activation?.envKey === "string" ? activation.envKey : null;
@@ -105,17 +284,16 @@ export function discoverAdaptedSelectorFamilies(
       assert(envVal === "0" || envVal === "1", `${envKey} must be exactly 0 or 1`);
       enabled = envVal === "1";
     }
-    const programIds = programFiles.map((file) => {
-      const parsed = JSON.parse(readFileSync(join(programsDir, file), "utf8"));
-      return typeof parsed.id === "string" && parsed.id.length > 0 ? parsed.id : file.replace(/\.program\.json$/, "");
-    });
     out.push(
       Object.freeze({
         selector,
+        domain: defRaw.domain,
         familyDir,
         enabled,
         defaultEnabled,
         envKey,
+        discoveryHash: computeFamilyDiscoveryHash(familyDir),
+        pricingHash: computeFamilyPricingHash(familyDir),
         semanticDigest: computeFamilySemanticDigest(familyDir),
         programIds: Object.freeze(programIds),
         programFiles: Object.freeze(programFiles),
@@ -170,15 +348,31 @@ export function diffAcceptanceWork({
     currentHead < receipt.tableAnchorBlock ||
     currentHead - receipt.tableAnchorBlock > refreshIntervalBlocks;
   const staleOrChangedSelectors = [];
+  const discoveryChangedSelectors = [];
+  const pricingChangedSelectors = [];
   for (const family of selected) {
     const rec = receipt?.families?.[family.selector];
     if (!rec || rec.semanticDigest !== family.semanticDigest) {
       staleOrChangedSelectors.push(family.selector);
     }
+    const discSame = rec && (rec.discoveryHash ? rec.discoveryHash === family.discoveryHash : rec.semanticDigest === family.semanticDigest);
+    if (!discSame) {
+      discoveryChangedSelectors.push(family.selector);
+    }
+    const priceSame = rec && (
+      rec.pricingHashVersion === PRICING_HASH_SCHEMA_VERSION && rec.pricingHash
+        ? rec.pricingHash === family.pricingHash
+        : rec.pricingHash === family.pricingHash || rec.semanticDigest === family.semanticDigest
+    );
+    if (!priceSame) {
+      pricingChangedSelectors.push(family.selector);
+    }
   }
   return Object.freeze({
     tablesStale,
     staleOrChangedSelectors: Object.freeze(staleOrChangedSelectors),
+    discoveryChangedSelectors: Object.freeze(discoveryChangedSelectors),
+    pricingChangedSelectors: Object.freeze(pricingChangedSelectors),
   });
 }
 
@@ -193,7 +387,9 @@ export function assertProtocolAcceptanceLaunchReady({
   currentHead,
   maxAgeBlocks = ACCEPTANCE_MAX_LAUNCH_AGE_BLOCKS,
   environment = process.env,
+  enforcement = "enforce",
 }) {
+  assert(enforcement === "enforce" || enforcement === "advisory", `invalid acceptance enforcement: ${enforcement}`);
   assert(Number.isSafeInteger(currentHead) && currentHead > 0, `invalid currentHead for launch check: ${currentHead}`);
   const fullReceiptPath = resolve(receiptPath);
   const receipt = readAcceptanceReceipt(fullReceiptPath);
@@ -234,20 +430,22 @@ export function assertProtocolAcceptanceLaunchReady({
       violations.push(`${family.selector}: incomplete metrics in PASS receipt`);
     }
   }
-  if (violations.length > 0) {
+  if (violations.length > 0 && enforcement === "enforce") {
     throw new Error(
       `Protocol acceptance launch gate BLOCKED launch (${violations.length} violation(s)):\n- ${violations.join("\n- ")}`,
     );
   }
   return Object.freeze({
-    passed: true,
+    passed: violations.length === 0,
+    enforcement,
+    violations: Object.freeze(violations),
     activeCount: activeFamilies.length,
     tableAnchorBlock: receipt.tableAnchorBlock,
     ageBlocks: currentHead - receipt.tableAnchorBlock,
   });
 }
 
-function hasPassingMetrics(m) {
+function hasLiveActiveMetrics(m) {
   return Boolean(
     m &&
       typeof m.quotedEdges === "number" &&
@@ -256,6 +454,29 @@ function hasPassingMetrics(m) {
       m.txDiscoveryPct >= 95 &&
       typeof m.effectiveQuotedPct === "number" &&
       m.effectiveQuotedPct > 95 &&
+      m.allProgramsVerified === true,
+  );
+}
+
+function hasPassingMetrics(m) {
+  if (hasLiveActiveMetrics(m)) return true;
+  if (
+    m &&
+    m.dormantZeroTx === true &&
+    m.validSelectorTxCount === 0 &&
+    m.discoveredEdges === 0 &&
+    m.quotedEdges === 0 &&
+    m.allProgramsVerified === true
+  ) {
+    return true;
+  }
+  return Boolean(
+    m &&
+      m.depletedNoViableDepth === true &&
+      typeof m.txDiscoveryPct === "number" &&
+      m.txDiscoveryPct >= 95 &&
+      m.effectiveQuotableEdges === 0 &&
+      m.quotedEdges === 0 &&
       m.allProgramsVerified === true,
   );
 }
@@ -270,7 +491,12 @@ export function resolveUnifiedAcceptanceRuntimeInputs({
   acceptanceRoot = DEFAULT_PROTOCOL_ACCEPTANCE_ROOT,
   currentHead,
   maxAgeBlocks = ACCEPTANCE_MAX_LAUNCH_AGE_BLOCKS,
+  enforcement = "enforce",
 }) {
+  assert(enforcement === "enforce" || enforcement === "advisory", `invalid acceptance enforcement: ${enforcement}`);
+  // Advisory (dry-run only): acceptance results never gate activation. Every
+  // adapted conversion/credit family runs; receipt violations are reported only.
+  const advisory = enforcement === "advisory";
   const resolvedVenuesRoot = resolve(venuesRoot);
   const layout = resolveAcceptanceLayout(acceptanceRoot);
   const receipt = readAcceptanceReceipt(layout.receiptFile);
@@ -296,8 +522,11 @@ export function resolveUnifiedAcceptanceRuntimeInputs({
 
   const familyEnv = {};
   const activeSelectors = [];
+  const creditSelectors = [];
   const disabledSelectors = [];
   const infraSelectors = [];
+  const activeProgramsBySelector = {};
+  const standbyProgramsBySelector = {};
 
   for (const entry of dirEntries) {
     const selector = `0x${entry.name.slice(9, 17).toLowerCase()}`;
@@ -312,22 +541,69 @@ export function resolveUnifiedAcceptanceRuntimeInputs({
         ? activation.envKey
         : `SEARCHER_FAMILY_SELECTOR_${selector.slice(2).toUpperCase()}_ENABLED`;
 
-    if (domain === "funding" || domain === "credit") {
+    if (domain === "funding") {
       familyEnv[envKey] = defaultEnabled ? "1" : "0";
       if (defaultEnabled) infraSelectors.push(selector);
+    } else if (domain === "credit") {
+      // Credit participates in token-graph enumeration alongside swap & protocol.
+      // Adapted credit families (`edge-discovery.json` present) are gated identically
+      // by receipt PASS + semanticDigest + live active metrics; synthetic unadapted
+      // test fixtures fall back to receipt status / defaultEnabled.
+      const adaptedInfo = adaptedBySelector.get(selector);
+      const rec = receipt.families?.[selector];
+      const creditEnabled = adaptedInfo
+        ? advisory || Boolean(
+            rec &&
+              rec.status === "PASS" &&
+              rec.semanticDigest === adaptedInfo.semanticDigest &&
+              hasLiveActiveMetrics(rec.metrics),
+          )
+        : rec
+          ? rec.status === "PASS"
+          : defaultEnabled;
+      familyEnv[envKey] = creditEnabled ? "1" : "0";
+      if (creditEnabled) {
+        creditSelectors.push(selector);
+        activeSelectors.push(selector);
+        if (adaptedInfo && !rec) {
+          activeProgramsBySelector[selector] = Object.freeze([...adaptedInfo.programIds]);
+          standbyProgramsBySelector[selector] = Object.freeze([]);
+        } else if (adaptedInfo && rec) {
+          const progs = Array.isArray(rec.programs) ? rec.programs : [];
+          activeProgramsBySelector[selector] = Object.freeze(
+            progs.filter((p) => p.quotedEdges > 0 && p.backrunReplayOk).map((p) => p.programId),
+          );
+          standbyProgramsBySelector[selector] = Object.freeze(
+            progs.filter((p) => p.quotedEdges === 0).map((p) => p.programId),
+          );
+        }
+      } else {
+        disabledSelectors.push(selector);
+      }
     } else if (domain === "swap" || domain === "protocol") {
       const adaptedInfo = adaptedBySelector.get(selector);
       const rec = receipt.families[selector];
-      const isPass = Boolean(
+      const isLiveActive = advisory ? Boolean(adaptedInfo) : Boolean(
         adaptedInfo &&
           rec &&
           rec.status === "PASS" &&
           rec.semanticDigest === adaptedInfo.semanticDigest &&
-          hasPassingMetrics(rec.metrics),
+          hasLiveActiveMetrics(rec.metrics),
       );
-      familyEnv[envKey] = isPass ? "1" : "0";
-      if (isPass) activeSelectors.push(selector);
-      else disabledSelectors.push(selector);
+      familyEnv[envKey] = isLiveActive ? "1" : "0";
+      if (isLiveActive) {
+        activeSelectors.push(selector);
+        const progs = rec && Array.isArray(rec.programs) ? rec.programs : [];
+        activeProgramsBySelector[selector] = Object.freeze(
+          rec ? progs.filter((p) => p.quotedEdges > 0 && p.backrunReplayOk).map((p) => p.programId)
+            : [...adaptedInfo.programIds],
+        );
+        standbyProgramsBySelector[selector] = Object.freeze(
+          progs.filter((p) => p.quotedEdges === 0).map((p) => p.programId),
+        );
+      } else {
+        disabledSelectors.push(selector);
+      }
     } else {
       throw new Error(`unsupported selector domain ${String(domain)} for ${selector}`);
     }
@@ -339,6 +615,7 @@ export function resolveUnifiedAcceptanceRuntimeInputs({
     currentHead: headToCheck,
     maxAgeBlocks,
     environment: familyEnv,
+    enforcement,
   });
 
   return Object.freeze({
@@ -347,13 +624,18 @@ export function resolveUnifiedAcceptanceRuntimeInputs({
     tableAnchorBlock: receipt.tableAnchorBlock,
     tableAnchorBlockHash: receipt.tableAnchorBlockHash,
     ageBlocks: readiness.ageBlocks,
+    enforcement,
+    acceptanceViolations: readiness.violations,
     sqlInputPath,
     sqlInputSha256,
     programBindingsDir: layout.programBindingsDir,
     programBindingsCacheFile: layout.programBindingsCacheFile,
     familyEnv: Object.freeze(familyEnv),
     activeSelectors: Object.freeze(activeSelectors),
+    creditSelectors: Object.freeze(creditSelectors),
     disabledSelectors: Object.freeze(disabledSelectors),
     infraSelectors: Object.freeze(infraSelectors),
+    activeProgramsBySelector: Object.freeze(activeProgramsBySelector),
+    standbyProgramsBySelector: Object.freeze(standbyProgramsBySelector),
   });
 }

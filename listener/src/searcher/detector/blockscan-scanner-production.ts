@@ -5,6 +5,7 @@ import {
   effectiveAmountReferences,
   effectiveEnumerationMids,
   effectiveHistoricalRankingById,
+  effectiveHistoricalRankingDeltaSince,
   effectiveHistoricalRankingHint,
   isPartialFillQuote,
   type EffectiveHistoricalRankingHint,
@@ -175,6 +176,7 @@ let recentProductionScreen: {
   sourceBlock: number;
   sourceBlockHash: string;
   generation: number;
+  rankById: ReadonlyMap<string, { readonly hint: EffectiveHistoricalRankingHint; readonly edge: TokenEdge }>;
   byId: Map<string, { hint: EffectiveHistoricalRankingHint; tokenIn: string }>;
   currentQuotes: Map<string, ResolvedBlockScanQuote>;
   mids: Map<string, ResolvedBlockScanQuote>;
@@ -209,13 +211,7 @@ function buildIncrementalProductionScreen(
         effective.source.hash.toLowerCase() === prev.sourceBlockHash.toLowerCase()));
 
   if (forward && prev) {
-    const mids = new Map(prev.mids);
-    const hinted = new Set(prev.hinted);
-    const partialFilled = new Set(prev.partialFilled);
-    const startAmounts = new Map(prev.startAmounts);
-    const byId = prev.byId;
-    const hintedByToken = prev.hintedByToken;
-    const refStartByToken = prev.refStartByToken;
+    const { mids, hinted, partialFilled, startAmounts, byId, hintedByToken, refStartByToken } = prev;
     const changes = new Map<string, RawTokenRate | undefined>();
     let visited = 0;
 
@@ -242,27 +238,9 @@ function buildIncrementalProductionScreen(
       hintedByToken.get(tokenIn)?.delete(id);
     };
 
-    for (const id of prev.currentQuotes.keys()) {
-      if (!current.has(id) && !rankById.has(id)) {
-        applyMid(id, undefined);
-      }
-    }
-    for (const [id, quote] of current) {
-      const priorHint = byId.get(id);
-      if (priorHint !== undefined) removeHint(id, priorHint.tokenIn);
-      applyMid(id, quote);
-    }
-    for (const [id, priorHint] of [...byId.entries()]) {
-      if (!rankById.has(id)) {
-        removeHint(id, priorHint.tokenIn);
-        if (!current.has(id)) applyMid(id, undefined);
-      }
-    }
-    for (const [id, entry] of rankById) {
-      if (current.has(id)) continue;
-      if (entry.edge.executionVerification !== "startup-simulation") continue;
+    const upsertHint = (id: string, entry: { readonly hint: EffectiveHistoricalRankingHint; readonly edge: TokenEdge }) => {
       const prior = byId.get(id);
-      if (prior?.hint === entry.hint) continue;
+      if (prior?.hint === entry.hint) return;
       const tokenIn = entry.hint.tokenIn.toLowerCase();
       if (prior && prior.tokenIn !== tokenIn) {
         hintedByToken.get(prior.tokenIn)?.delete(id);
@@ -279,6 +257,53 @@ function buildIncrementalProductionScreen(
       if (rs !== null) startAmounts.set(id, rs);
       else startAmounts.delete(id);
       applyMid(id, getHintScreenQuote(entry.hint, entry.edge));
+    };
+
+    const deltaIds = effectiveHistoricalRankingDeltaSince(effective, edges, prev.rankById);
+
+    for (const id of prev.currentQuotes.keys()) {
+      if (!current.has(id)) {
+        const entry = rankById.get(id);
+        if (entry && entry.edge.executionVerification === "startup-simulation") {
+          upsertHint(id, entry);
+        } else {
+          const priorHint = byId.get(id);
+          if (priorHint !== undefined) removeHint(id, priorHint.tokenIn);
+          applyMid(id, undefined);
+        }
+      }
+    }
+    for (const [id, quote] of current) {
+      const priorHint = byId.get(id);
+      if (priorHint !== undefined) removeHint(id, priorHint.tokenIn);
+      applyMid(id, quote);
+    }
+
+    if (deltaIds !== undefined) {
+      for (let i = 0; i < deltaIds.length; i++) {
+        const id = deltaIds[i]!;
+        if (current.has(id)) continue;
+        const entry = rankById.get(id);
+        if (!entry || entry.edge.executionVerification !== "startup-simulation") {
+          const priorHint = byId.get(id);
+          if (priorHint !== undefined) removeHint(id, priorHint.tokenIn);
+          applyMid(id, undefined);
+        } else {
+          upsertHint(id, entry);
+        }
+      }
+    } else {
+      for (const [id, priorHint] of [...byId.entries()]) {
+        if (!rankById.has(id)) {
+          removeHint(id, priorHint.tokenIn);
+          if (!current.has(id)) applyMid(id, undefined);
+        }
+      }
+      for (const [id, entry] of rankById) {
+        if (current.has(id)) continue;
+        if (entry.edge.executionVerification !== "startup-simulation") continue;
+        upsertHint(id, entry);
+      }
     }
     for (const [tokenIn, ids] of hintedByToken) {
       if (ids.size === 0) {
@@ -302,6 +327,7 @@ function buildIncrementalProductionScreen(
       sourceBlock: effective.source.number,
       sourceBlockHash: effective.source.hash,
       generation: effective.source.generation,
+      rankById,
       byId,
       currentQuotes: new Map(current),
       mids,
@@ -343,6 +369,7 @@ function buildIncrementalProductionScreen(
     sourceBlock: effective.source.number,
     sourceBlockHash: effective.source.hash,
     generation: effective.source.generation,
+    rankById,
     byId,
     currentQuotes: new Map(current),
     mids,

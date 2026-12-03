@@ -59,6 +59,19 @@
     "priority": {
       "planning": 0,
       "liquidity": 1
+    },
+    "directState": {
+      "pool": "$provider",
+      "assets": [
+        "$tokenIn"
+      ],
+      "watch": "pool-touch",
+      "on": [
+        "call-target",
+        "log-emitter",
+        "asset-transfer-endpoint"
+      ],
+      "unclassifiedWatch": "each-block"
     }
   }
 }

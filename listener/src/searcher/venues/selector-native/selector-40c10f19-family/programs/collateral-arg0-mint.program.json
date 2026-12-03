@@ -1,0 +1,35 @@
+{
+  "format": "selector-program/v1",
+  "id": "collateral-arg0-mint",
+  "route": {
+    "id": "mint"
+  },
+  "protectedAddresses": [
+    "$target",
+    "$route.tokenIn",
+    "$route.tokenOut"
+  ],
+  "callerOnlyError": "collateral arg0 mint credits caller only",
+  "steps": [
+    {
+      "id": "mint",
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "verifyAllowance": true
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function mint(address, uint256)",
+        "args": [
+          "$route.tokenIn",
+          {
+            "runtime": "amountIn"
+          }
+        ]
+      }
+    }
+  ],
+  "unchangedNative": true
+}
