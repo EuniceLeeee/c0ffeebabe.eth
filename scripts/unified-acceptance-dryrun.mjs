@@ -323,13 +323,77 @@ export function buildDryRunEnvironment({
   return Object.freeze(config);
 }
 
-export function prepareRunDirectory({ runDir, runsDir, acceptanceInputs }) {
+function seedBindingsCacheFromContinuation(continuationDir, destBindingsCache) {
+  const currentPath = join(continuationDir, 'current.bin');
+  if (!existsSync(currentPath)) return;
+  const current = decodeContinuationFile(currentPath);
+  const pointer = current?.pointer;
+  if (!pointer?.baseline?.file) return;
+  const baselinePath = join(continuationDir, pointer.baseline.file);
+  if (!existsSync(baselinePath)) return;
+
+  const merged = new Map();
+  if (existsSync(destBindingsCache)) {
+    const prior = readJsonSafe(destBindingsCache);
+    if (prior?.format === 'selector-program-bindings-cache/v1' && prior.bindings && typeof prior.bindings === 'object') {
+      for (const [k, v] of Object.entries(prior.bindings)) {
+        if (v && typeof v.programKey === 'string') merged.set(k, v);
+      }
+    }
+  }
+
+  const recordRow = (edgeId, row) => {
+    const v = row?.executionVerification?.variantId;
+    if (typeof edgeId === 'string' && typeof v === 'string' && v.startsWith('sql-source-template:v1:')) {
+      const programKey = `parameters:${v.slice('sql-source-template:v1:'.length)}`;
+      const prev = merged.get(edgeId);
+      if (!prev || prev.programKey !== programKey) {
+        merged.set(edgeId, prev?.programId !== undefined ? { programKey, programId: prev.programId } : { programKey });
+      }
+    }
+  };
+
+  const baseline = decodeContinuationFile(baselinePath);
+  const baseRows = baseline?.pricing?.pricing?.effectiveMids?.rows;
+  if (baseRows && typeof baseRows[Symbol.iterator] === 'function') {
+    for (const [edgeId, row] of baseRows) recordRow(edgeId, row);
+  }
+
+  const chain = [];
+  let head = pointer.head;
+  while (head && typeof head.file === 'string') {
+    const deltaPath = join(continuationDir, head.file);
+    if (!existsSync(deltaPath)) break;
+    const rec = decodeContinuationFile(deltaPath);
+    chain.push(rec);
+    head = rec?.previous ?? null;
+  }
+  for (const rec of chain.reverse()) {
+    for (const item of rec?.delta?.effective?.updates ?? []) {
+      if (Array.isArray(item) && item.length >= 2) recordRow(item[0], item[1]);
+    }
+  }
+
+  if (merged.size > 0) {
+    const sorted = Object.fromEntries([...merged.entries()].sort(([a], [b]) => a.localeCompare(b)));
+    writeJsonAtomic(destBindingsCache, {
+      format: 'selector-program-bindings-cache/v1',
+      bindings: sorted,
+    });
+  }
+}
+
+export function prepareRunDirectory({ runDir, runsDir, acceptanceInputs, resumePrices = '0' }) {
   mkdirSync(runsDir, { recursive: true, mode: 0o700 });
   mkdirSync(runDir, { recursive: true, mode: 0o700 });
-  mkdirSync(join(runsDir, 'price-continuation'), { recursive: true, mode: 0o700 });
+  const continuationDir = join(runsDir, 'price-continuation');
+  mkdirSync(continuationDir, { recursive: true, mode: 0o700 });
   const destBindingsCache = join(runDir, 'program-bindings-cache.json');
   if (acceptanceInputs.programBindingsCacheFile && existsSync(acceptanceInputs.programBindingsCacheFile)) {
     copyFileSync(acceptanceInputs.programBindingsCacheFile, destBindingsCache);
+  }
+  if (resumePrices === '1') {
+    seedBindingsCacheFromContinuation(continuationDir, destBindingsCache);
   }
   return Object.freeze({ destBindingsCache });
 }
@@ -573,7 +637,7 @@ async function runStart(options) {
   const isoSlug = new Date().toISOString().replace(/[:.]/g, '-');
   const runId = `dryrun-${isoSlug}-${randomUUID().slice(0, 8)}`;
   const runDir = join(options.runsDir, runId);
-  prepareRunDirectory({ runDir, runsDir: options.runsDir, acceptanceInputs });
+  prepareRunDirectory({ runDir, runsDir: options.runsDir, acceptanceInputs, resumePrices: options.resumePrices });
 
   const nodeBin = existsSync(DEFAULT_NODE_BIN) ? DEFAULT_NODE_BIN : process.execPath;
   const config = buildDryRunEnvironment({
