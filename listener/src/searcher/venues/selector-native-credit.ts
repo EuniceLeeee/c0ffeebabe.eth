@@ -2,7 +2,7 @@ import { FunctionFragment, Interface, MaxUint256, getAddress, hexlify } from "et
 import type { FamilyPlugin } from "./adapter-family-plugin.js";
 import { createCreditCaptureMaterialization } from "./capture-materialization.js";
 import { compileDeclarativeCreditDomain } from "./declarative-credit-domain.js";
-import { assertDeclarativeExecutionSource, buildDeclarativeExecutionProgram, createDeclarativeProgramAction } from "./declarative-execution.js";
+import { assertDeclarativeExecutionSource, buildDeclarativeExecutionProgram, createDeclarativeProgramAction, registerCreditRuntimeLegBuilder } from "./declarative-execution.js";
 import { compileDeclarativeReadFlow } from "./declarative-read-flow.js";
 import { compileDeclarativeValues } from "./declarative-values.js";
 import { projectDeclarativePrices, validateDeclarativePricingProjection } from "./declarative-pricing-projection.js";
@@ -15,6 +15,16 @@ import { bindSelectorNativeMath } from "./selector-native-math.js";
 
 type Data = Record<string, any>;
 const same = (a: string, b: string) => getAddress(a) === getAddress(b);
+const gcdBigInt = (a: bigint, b: bigint): bigint => {
+  let x = a < 0n ? -a : a;
+  let y = b < 0n ? -b : b;
+  while (y !== 0n) {
+    const t = x % y;
+    x = y;
+    y = t;
+  }
+  return x;
+};
 const at = (value: any, path: readonly number[]): any => path.reduce((row, index) => row?.[index], value);
 const deeplyFrozen = (value: any, seen = new WeakSet<object>()): boolean => {
   if (!value || typeof value !== "object" || seen.has(value)) return true;
@@ -197,7 +207,7 @@ export function compileSelectorNativeCreditFamily(raw: unknown): FamilyPlugin<"c
     lineage: `custom-credit:${familyId}`, edgeKind: "credit", action: "borrow", canSendValue: false,
     leavesStandingPositionDefault: true } as any, traceCalls);
   const { protocol: _protocol, ...shared } = base;
-  return { ...shared, manifest: projection.manifest,
+  const plugin = { ...shared, manifest: projection.manifest,
     capture: createCreditCaptureMaterialization({ familyId, discovery: base.discovery }),
     identity: { ...base.identity, variants: base.identity.variants.map((variant: Data) => ({ ...variant,
       decide(input: Data) { const decision = variant.decide(input); if (decision.status === "verified") assertActiveBinding(decision.identity.descriptor); return decision; } })) },
@@ -248,4 +258,39 @@ export function compileSelectorNativeCreditFamily(raw: unknown): FamilyPlugin<"c
       ]; } },
     credit: credit.definition, actionAdapters: [action],
   } as FamilyPlugin<"credit">;
+  registerCreditRuntimeLegBuilder(plugin, (input: Data) => {
+    const rate = input.creditRuntimeRate as { readonly amountIn: bigint; readonly amountOut: bigint } | undefined;
+    if (!rate) return null;
+    if (typeof rate.amountIn !== "bigint" || typeof rate.amountOut !== "bigint" ||
+        rate.amountIn <= 0n || rate.amountOut <= 0n || rate.amountIn > MaxUint256 || rate.amountOut > MaxUint256) {
+      return null;
+    }
+    const env = mapped(input);
+    const runtime = runtimeFor(input.descriptor);
+    const g = gcdBigInt(rate.amountOut, rate.amountIn);
+    let num = rate.amountOut / g;
+    let den = rate.amountIn / g;
+    // Bound num <= 2^120 so amountIn * num stays well below 2^256; round ratio strictly DOWN so debt never exceeds LTV.
+    if (num > (1n << 120n)) {
+      const shift = BigInt(num.toString(2).length - 120);
+      num >>= shift;
+      den = (den >> shift) + 1n;
+      if (num <= 0n) return null;
+    }
+    const program = buildDeclarativeExecutionProgram(
+      runtime.execution(input.descriptor.candidate),
+      runtime.environment({
+        ...env,
+        source: input.source,
+        recipient: input.executor,
+        settlementRequested: false,
+        minAmountOut: 1n,
+        creditQuote: { amountOut: { runtime: "creditAmountOut" } },
+      }),
+      runtime.values,
+      { creditRuntimeRate: { num, den } },
+    );
+    return { actionAdapterId: actionId, program: hexlify(program.bytes()) };
+  });
+  return plugin;
 }

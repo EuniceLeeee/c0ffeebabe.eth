@@ -39,7 +39,7 @@ export function parseClientArgs(args) {
       catchupSource = value;
     } else throw new Error('unknown option');
   }
-  assert(Number.isSafeInteger(blocks) && blocks >= 1 && blocks <= 2500);
+  assert(Number.isSafeInteger(blocks) && blocks >= 1 && blocks <= 3000);
   assert(resumePrices === undefined || ['check', 'broadcast'].includes(mode), 'resume-prices is a start/check option');
   assert(profitMode === undefined || ['check', 'broadcast'].includes(mode), 'profit-mode is a start/check option');
   assert(catchupSource === undefined || ['check', 'broadcast'].includes(mode), 'catchup-source is a start/check option');

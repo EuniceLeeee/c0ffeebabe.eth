@@ -416,11 +416,19 @@ export function computeSelectorIncrementalFingerprints(
     : fs.existsSync(fallbackPhysicsPath)
       ? sha256(fs.readFileSync(fallbackPhysicsPath))
       : null;
-  const eventDiscRuntimePath = path.join(repoRoot, "scripts/selector-family-event-discovery.mjs");
-  const composeDiscRuntimePath = path.join(repoRoot, "scripts/selector-family-discovery-compose.mjs");
+  const discRuntimeRelPaths = [
+    "scripts/selector-family-event-discovery.mjs",
+    "scripts/selector-discovery/hex.mjs",
+    "scripts/selector-discovery/settlement.mjs",
+    "scripts/selector-discovery/engines.mjs",
+    "scripts/selector-direct-f3/receipt-call-owners.mjs",
+    "scripts/selector-family-discovery-compose.mjs",
+  ];
   const discRuntimeParts: string[] = [];
-  if (fs.existsSync(eventDiscRuntimePath)) discRuntimeParts.push(sha256(fs.readFileSync(eventDiscRuntimePath)));
-  if (fs.existsSync(composeDiscRuntimePath)) discRuntimeParts.push(sha256(fs.readFileSync(composeDiscRuntimePath)));
+  for (const rel of discRuntimeRelPaths) {
+    const p = path.join(repoRoot, rel);
+    if (fs.existsSync(p)) discRuntimeParts.push(sha256(fs.readFileSync(p)));
+  }
   const eventDiscRuntimeSha = discRuntimeParts.length > 0 ? sha256(discRuntimeParts.join(":")) : null;
   for (const def of [...definitions].sort((a, b) => a.selector.localeCompare(b.selector))) {
     const selector = def.selector.toLowerCase();

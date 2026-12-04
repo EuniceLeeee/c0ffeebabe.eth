@@ -1,7 +1,6 @@
 {
-  "type": "familyModule",
+  "type": "vaultMintBurn",
   "source": {
-    "eventTopic0": "0xfbde797d201c681b91056529119e0b02407c7bb96a4a2c75c01fc9667232c8db",
     "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
     "inputs": [
       "0xfea53be1",
@@ -10,6 +9,49 @@
     ],
     "outputs": [
       "0xfea53be1"
-    ]
+    ],
+    "call": {
+      "addrArgs": {
+        "payoutArg": {
+          "index": 0,
+          "notTarget": true
+        },
+        "receiverArg": 2
+      },
+      "uintArgs": {
+        "sharesArg": 1
+      }
+    },
+    "event": {
+      "topic0": "0xfbde797d201c681b91056529119e0b02407c7bb96a4a2c75c01fc9667232c8db",
+      "topicCount": 4,
+      "dataWords": 2,
+      "uintFields": {
+        "shares": "data1"
+      },
+      "checks": [
+        {
+          "left": "$shares",
+          "op": "==",
+          "right": "$sharesArg"
+        }
+      ]
+    },
+    "settlement": {
+      "in": {
+        "scope": "subtree",
+        "forbidZeroEmitter": false,
+        "token": "$target",
+        "to": "$zero",
+        "amount": "$shares"
+      },
+      "out": {
+        "scope": "subtree",
+        "forbidZeroEmitter": false,
+        "token": "$payoutArg",
+        "to": "$receiverArg"
+      }
+    },
+    "evidence": "erc4626-silo-redeem"
   }
 }

@@ -1,6 +1,7 @@
 import {selectorExecutionPrograms,selectorProgramProjection,selectExecutionPrograms} from "./selector-program-role.js";
 import { defaultProgramBindingStore, sqlEdgeBindingKey, type SelectorProgramBindingStore } from "./selector-program-bindings.js";
-import {getAddress, ZeroAddress} from 'ethers';
+import { ZeroAddress } from 'ethers';
+import { fastLowerAddress } from './address-fast.js';
 import type {RuntimeAmountLeg} from '../../adapters/runtime-amount-program.js';
 import {assertExecutionRounding,MAX_EXECUTION_ROUNDING_RAW_UNITS} from '../../shared/executor/amount-rounding.js';
 import {applyRuntimeAssetBoundary} from '../execution-asset-boundary.js';
@@ -24,7 +25,7 @@ type Input={readonly definition:SelectorNativeExecutionDefinition;readonly edge:
 export type SqlQuoteTrialLeg=Readonly<{kind:'sql-quote-trial';programKey:string;leg:RuntimeAmountLeg;
   tokenIn:string;tokenOut:string;poolNamespace:string|null;direction:string;taxonomy:Readonly<AllowedTaxonomy>}>;
 export type SqlQuoteTrialResult={legs:readonly SqlQuoteTrialLeg[];issues:readonly string[];complete:boolean};
-const addr=(v:string)=>getAddress(v).toLowerCase();
+const addr=fastLowerAddress;
 const own=(v:any,k:string)=>v!=null&&Object.hasOwn(v,k);
 const dic=(v:any):v is Data=>v!==null&&typeof v==='object'&&!Array.isArray(v);
 const forbidden=new Set(['__proto__','constructor','prototype']);

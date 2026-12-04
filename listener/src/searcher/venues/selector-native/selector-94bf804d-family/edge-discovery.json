@@ -1,1 +1,97 @@
-{"type":"familyModule","source":{"eventTopic0":"0xdcbc1c05240f31ff3ad067ef1ee35ce4997762752e3a095284754544f4c709d7","transferTopic":"0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef","inputs":["0x94bf804d","0x23b872dd","0xa9059cbb"],"outputs":["0x94bf804d"]}}
+{
+  "type": "vaultMintBurn",
+  "source": {
+    "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+    "inputs": [
+      "0x94bf804d",
+      "0x23b872dd",
+      "0xa9059cbb"
+    ],
+    "outputs": [
+      "0x94bf804d"
+    ],
+    "event": {
+      "topic0": "0xdcbc1c05240f31ff3ad067ef1ee35ce4997762752e3a095284754544f4c709d7",
+      "topicCount": 3,
+      "dataWords": 2,
+      "addrFields": {
+        "caller": {
+          "ref": "topic1",
+          "allowZero": true
+        },
+        "owner": {
+          "ref": "topic2",
+          "allowZero": true
+        }
+      },
+      "uintFields": {
+        "assets": "data0",
+        "shares": "data1"
+      }
+    },
+    "settlement": {
+      "in": {
+        "scope": "subtree",
+        "tiers": [
+          {
+            "forbidZeroEmitter": false,
+            "notTokens": [
+              "$target"
+            ],
+            "from": "$caller",
+            "notFrom": "$zero",
+            "to": "$target",
+            "amount": "$assets",
+            "pick": "last"
+          },
+          {
+            "forbidZeroEmitter": false,
+            "notTokens": [
+              "$target"
+            ],
+            "notFrom": "$zero",
+            "to": "$target",
+            "amount": "$assets",
+            "pick": "first"
+          },
+          {
+            "forbidZeroEmitter": false,
+            "notTokens": [
+              "$target"
+            ],
+            "from": "$caller",
+            "notFrom": "$zero",
+            "notTo": "$zero",
+            "amount": "$assets",
+            "pick": "first"
+          }
+        ]
+      },
+      "out": {
+        "scope": "subtree",
+        "tiers": [
+          {
+            "forbidZeroEmitter": false,
+            "token": "$target",
+            "from": "$zero",
+            "amount": "$shares",
+            "pick": "last"
+          },
+          {
+            "forbidZeroEmitter": false,
+            "notTokens": [
+              "$target"
+            ],
+            "notOtherToken": true,
+            "from": "$zero",
+            "to": "$owner",
+            "notTo": "$zero",
+            "amount": "$shares",
+            "pick": "first"
+          }
+        ]
+      }
+    },
+    "evidence": "erc4626-deposit"
+  }
+}

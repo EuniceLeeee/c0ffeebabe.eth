@@ -1,7 +1,6 @@
 {
-  "type": "familyModule",
+  "type": "eventSwap",
   "source": {
-    "eventTopic0": "0xcd60aa75dea3072fbc07ae6d7d856b5dc5f4eee88854f5b4abf7b680ef8bc50f",
     "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
     "inputs": [
       "0xf39b5b9b",
@@ -10,6 +9,31 @@
     ],
     "outputs": [
       "0xf39b5b9b"
-    ]
+    ],
+    "event": {
+      "topic0": "0xcd60aa75dea3072fbc07ae6d7d856b5dc5f4eee88854f5b4abf7b680ef8bc50f",
+      "topicCount": 4,
+      "dataWords": 0,
+      "uintFields": {
+        "ethSold": "topic2",
+        "tokensBought": "topic3"
+      }
+    },
+    "settlement": {
+      "in": {
+        "mode": "nativeOnly",
+        "amount": "$ethSold"
+      },
+      "out": {
+        "scope": "subtree",
+        "forbidZeroEmitter": false,
+        "notTokens": [
+          "$weth"
+        ],
+        "from": "$target",
+        "amount": "$tokensBought"
+      }
+    },
+    "evidence": "univ1-token-purchase-swap"
   }
 }

@@ -1066,6 +1066,7 @@ export class EthSimulateV1Simulator {
     }
     const results = new Array<StartupPrefixExecutionResult | undefined>(inputs.length);
     const prepared = new Map<number, CompiledStartupBatchItem>();
+    const upfrontStandaloneIndices: number[] = [];
     const standaloneIndices: number[] = [];
     const batchQueue: number[] = [];
     const forbiddenRecorders = new Set(
@@ -1079,12 +1080,22 @@ export class EthSimulateV1Simulator {
       }
       const batchItem = buildStartupBatchItem(compiled, this.preferRawEntry);
       if (!batchItem) {
-        standaloneIndices.push(i);
+        upfrontStandaloneIndices.push(i);
       } else {
         prepared.set(i, batchItem);
         batchQueue.push(i);
       }
     }
+
+    const upfrontStandalonePromise =
+      upfrontStandaloneIndices.length > 0
+        ? Promise.all(
+            upfrontStandaloneIndices.map(async (idx) => {
+              results[idx] = await this.simulateStartupPrefix({ ...inputs[idx]!, ...context }, control);
+            }),
+          )
+        : undefined;
+    upfrontStandalonePromise?.catch(() => {});
 
     const maxCallsPerSim = Math.max(
       1,
@@ -1226,12 +1237,13 @@ export class EthSimulateV1Simulator {
       }
     }
 
-    if (standaloneIndices.length > 0) {
-      await Promise.all(
-        standaloneIndices.map(async (idx) => {
+    if (standaloneIndices.length > 0 || upfrontStandalonePromise !== undefined) {
+      await Promise.all([
+        ...(upfrontStandalonePromise ? [upfrontStandalonePromise] : []),
+        ...standaloneIndices.map(async (idx) => {
           results[idx] = await this.simulateStartupPrefix({ ...inputs[idx]!, ...context }, control);
         }),
-      );
+      ]);
     }
     return results.map((r) => {
       if (!r) throw new Error("missing batch startup prefix simulation result");

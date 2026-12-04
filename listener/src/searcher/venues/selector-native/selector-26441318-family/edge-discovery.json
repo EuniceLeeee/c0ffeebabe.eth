@@ -1,6 +1,7 @@
 {
-  "type": "familyModule",
+  "type": "vaultMintBurn",
   "source": {
+    "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
     "inputs": [
       "0x26441318",
       "0xa9059cbb"
@@ -8,10 +9,53 @@
     "outputs": [
       "0x26441318"
     ],
-    "eventTopic0": "0x9b1bfa7fa9ee420a16e124f794c35ac9f90472acc99140eb2f6447c714cad8eb",
-    "eventTopics": [
-      "0x9b1bfa7fa9ee420a16e124f794c35ac9f90472acc99140eb2f6447c714cad8eb"
-    ],
-    "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+    "call": {
+      "minArgs": 4,
+      "addrArgs": {
+        "srcArg": 0,
+        "toArg": 1,
+        "asset": {
+          "index": 2,
+          "notTarget": true
+        }
+      },
+      "uintArgs": {
+        "amt": 3
+      }
+    },
+    "event": {
+      "topic0": "0x9b1bfa7fa9ee420a16e124f794c35ac9f90472acc99140eb2f6447c714cad8eb",
+      "topicCount": 3,
+      "dataWords": 1,
+      "matchAddr": {
+        "topic1": "$srcArg",
+        "topic2": "$toArg"
+      },
+      "matchUint": {
+        "data0": "$amt"
+      }
+    },
+    "settlement": {
+      "in": {
+        "scope": "subtree",
+        "afterEvent": true,
+        "placeOnNode": true,
+        "token": "$target",
+        "from": "$srcArg",
+        "to": "$zero",
+        "amount": "$amt",
+        "tolerance": "2"
+      },
+      "out": {
+        "scope": "subtree",
+        "beforeEvent": true,
+        "placeOnTokenOwner": true,
+        "token": "$asset",
+        "from": "$target",
+        "to": "$toArg",
+        "amount": "$amt"
+      }
+    },
+    "evidence": "comet-base-withdraw-from"
   }
 }

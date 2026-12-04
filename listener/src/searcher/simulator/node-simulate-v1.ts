@@ -5,6 +5,13 @@ import type { NodeTracePolicy, PinnedNodeRpc } from "./node-input-funding.js";
 import { buildNodeProgramQuote, isCanonicalNodeRuntimeCall, type NodeObservation } from "./node-program-quote.js";
 import { assertCallTrace, nodeNestedHalt, successfulTraceLogs, traceNodeTopLevel } from "./node-trace-simulation.js";
 import { checkedEthSimulateV1Block, checkedEthSimulateV1Call } from "./eth-simulate-v1.js";
+import {
+  CREDIT_BATCH_ITEM_GAS_CAP,
+  CREDIT_BATCH_TX_GAS,
+  buildCreditBatchExecutorCode,
+  decodeCreditBatchReturnData,
+  encodeCreditBatchCalldata,
+} from "./credit-batch-probe.js";
 
 const ZERO = "0x" + "00".repeat(20), ZERO_HASH = "0x" + "00".repeat(32);
 const END = "0x00000002", hex = (value: bigint | number) => `0x${value.toString(16)}`;
@@ -141,6 +148,10 @@ type Input = {
   overrides: Record<string, any>; gas: number; baselineAfterPrefix?: boolean;
   tracePolicy?: NodeTracePolicy;
   codeAt: (address: string, reuse?: boolean) => Promise<string>;
+  preferredRecorder?: string;
+  preferredObserver?: string;
+  preferredSender?: string;
+  expectedBefore?: readonly { readonly index: number; readonly balance: bigint }[];
 };
 /** Execute the existing BotVM observation program, then read its isolated
  * recorder in the same simulated block. Receipts contain EVM-read values only. */
@@ -154,10 +165,15 @@ export async function simulateNodeProgramV1(input: Input): Promise<Receipt> {
   const used = new Set([from, origin, ...Object.keys(input.overrides).map(x => x.toLowerCase()), ...calls.map(c => c.to.toLowerCase()),
     ...observations.flatMap(o => o.kind === "supply" ? [o.token] : o.kind === "native" ? [o.account] : [o.token, o.account])]);
   const make = async (words: number) => {
+    const candidateRecorder = input.preferredRecorder && !used.has(input.preferredRecorder.toLowerCase())
+      ? input.preferredRecorder.toLowerCase()
+      : undefined;
     const quote = buildNodeProgramQuote({ executor: from, calls, observations,
       baselineAfterPrefix: input.baselineAfterPrefix, terminalRevert: false, persistent: true, outputWords: words,
-      prefixLogBoundary: input.tracePolicy === "forbid" && input.baselineAfterPrefix });
-    if (used.has(quote.recorder) || await input.codeAt(quote.recorder, false) !== "0x") throw new Error("simulateV1 recorder occupied");
+      prefixLogBoundary: input.tracePolicy === "forbid" && input.baselineAfterPrefix,
+      ...(candidateRecorder ? { recorder: candidateRecorder } : {}) });
+    if (used.has(quote.recorder) || await input.codeAt(quote.recorder, candidateRecorder !== undefined) !== "0x")
+      throw new Error("simulateV1 recorder occupied");
     const overrides = { ...input.overrides, [quote.recorder]: { code: quote.code, state: {} },
       [from]: { ...input.overrides[from], stateDiff: { ...input.overrides[from]?.stateDiff, [quote.diagnosticSlot]: quote.key } } };
     const tx = { from: origin, to: from, data: quote.data, gas: hex(input.gas), gasPrice: "0x0" };
@@ -239,10 +255,21 @@ export async function simulateNodeTopLevelV1(input: Input): Promise<Receipt> {
   if (input.tracePolicy !== undefined && input.tracePolicy !== "allow" && input.tracePolicy !== "forbid")
     throw new Error("invalid simulateV1 trace policy");
   const env = nodeSimulateV1Environment(input.header), block = { blockHash: env.base.hash, requireCanonical: true };
-  const observer = hexlify(randomBytes(20)), sender = hexlify(randomBytes(20));
   const used = new Set([input.from, ...Object.keys(input.overrides), ...input.calls.map(c => c.to),
     ...input.observations.flatMap(o => o.kind === "supply" ? [o.token] : o.kind === "native" ? [o.account] : [o.token, o.account])].map(x => x.toLowerCase()));
-  if (observer === sender || used.has(observer) || used.has(sender) || await input.codeAt(observer, false) !== "0x" || await input.codeAt(sender, false) !== "0x")
+  const prefObs = input.preferredObserver?.toLowerCase();
+  const reuseObserver = prefObs !== undefined && !used.has(prefObs);
+  const observer = reuseObserver ? prefObs : hexlify(randomBytes(20));
+  const prefSnd = input.preferredSender?.toLowerCase();
+  const reuseSender = prefSnd !== undefined && prefSnd !== observer && !used.has(prefSnd);
+  const sender = reuseSender ? prefSnd : hexlify(randomBytes(20));
+  if (observer === sender || used.has(observer) || used.has(sender))
+    throw new Error("simulateV1 observer occupied");
+  const [observerCode, senderCode] = await Promise.all([
+    input.codeAt(observer, reuseObserver),
+    input.codeAt(sender, reuseSender),
+  ]);
+  if (observerCode !== "0x" || senderCode !== "0x")
     throw new Error("simulateV1 observer occupied");
   const push = (n: number) => "61" + n.toString(16).padStart(4, "0");
   let code = "";
@@ -268,6 +295,13 @@ export async function simulateNodeTopLevelV1(input: Input): Promise<Receipt> {
     return input.observations.map((_, i) => BigInt("0x" + (c.returnData as string).slice(2 + i * 64, 66 + i * 64)));
   };
   const before = read(result[0]!), mains = result.slice(1, -1), failed = mains.findIndex(c => c.status === "0x0");
+  if (input.expectedBefore) {
+    for (const check of input.expectedBefore) {
+      if (before[check.index] !== check.balance) {
+        throw new RevmStrictError("observation", "node funded balance differs for execution caller");
+      }
+    }
+  }
   if (failed >= 0) {
     if (input.tracePolicy === "forbid") throw new RevmStrictError("observation",
       "trace-free simulateV1 top-level revert and nested halt are unproven");
@@ -278,4 +312,101 @@ export async function simulateNodeTopLevelV1(input: Input): Promise<Receipt> {
   }
   return { before, after: read(result.at(-1)!), output: mains.at(-1)!.returnData as string,
     gasUsed: mains.reduce((n, c) => n + quantity(c.gasUsed), 0n), logs: mains.flatMap(c => logs(c.logs)) };
+}
+
+export interface TopLevelV1BatchItem {
+  readonly calls: readonly { readonly to: string; readonly data: string }[];
+  readonly observations: readonly NodeObservation[];
+  readonly expectedBefore?: readonly { readonly index: number; readonly balance: bigint }[];
+  readonly gasCap?: bigint;
+}
+
+export type TopLevelV1BatchItemOutcome =
+  | { readonly kind: "receipt"; readonly receipt: Receipt }
+  | { readonly kind: "error"; readonly error: Error }
+  | { readonly kind: "fallback" };
+
+/**
+ * Execute multiple isolated top-level direct V1 probes in ONE `eth_simulateV1`
+ * call using the stateless revert-rollback harness installed at `from` (`executor`)
+ * inside `stateOverrides`. Every item preserves `msg.sender == from` and
+ * `tx.origin == origin`, rolls back 100% of state between items, and verifies
+ * `expectedBefore` even when a main call reverts. Any item hitting OOG or
+ * harness mismatch cleanly returns `{ kind: "fallback" }` for standalone retry.
+ */
+export async function simulateNodeTopLevelV1Batch(input: {
+  readonly rpc: PinnedNodeRpc;
+  readonly header: NodeSimulateV1Header;
+  readonly from: string;
+  readonly origin: string;
+  readonly mergedOverrides: Record<string, any>;
+  readonly tracePolicy?: NodeTracePolicy;
+  readonly items: readonly TopLevelV1BatchItem[];
+}): Promise<TopLevelV1BatchItemOutcome[]> {
+  if (input.tracePolicy !== undefined && input.tracePolicy !== "allow" && input.tracePolicy !== "forbid")
+    throw new Error("invalid simulateV1 trace policy");
+  if (input.items.length === 0) return [];
+  const env = nodeSimulateV1Environment(input.header);
+  const blockGasLimit = quantity(env.blockOverrides.gasLimit);
+  const txGas = blockGasLimit < CREDIT_BATCH_TX_GAS ? blockGasLimit : CREDIT_BATCH_TX_GAS;
+  const fromLower = input.from.toLowerCase();
+  const overrides: Record<string, any> = {
+    ...input.mergedOverrides,
+    [fromLower]: {
+      ...(input.mergedOverrides[fromLower] ?? {}),
+      code: buildCreditBatchExecutorCode(),
+    },
+  };
+  const calldata = encodeCreditBatchCalldata(input.items);
+  const result = await callsAt(
+    input.rpc,
+    env,
+    [{ from: input.origin, to: fromLower, data: calldata, gas: hex(txGas), gasPrice: "0x0" }],
+    overrides,
+  );
+  const outer = result[0]!;
+  if (outer.status !== "0x1" || !bytes(outer.returnData)) {
+    return input.items.map(() => ({ kind: "fallback" }));
+  }
+  let decoded;
+  try {
+    decoded = decodeCreditBatchReturnData(outer.returnData as string, input.items);
+  } catch {
+    return input.items.map(() => ({ kind: "fallback" }));
+  }
+  return decoded.map((entry, idx): TopLevelV1BatchItemOutcome => {
+    const item = input.items[idx]!;
+    if (entry.kind === "fallback") return { kind: "fallback" };
+    if (item.expectedBefore) {
+      for (const check of item.expectedBefore) {
+        if (entry.before[check.index] !== check.balance) {
+          return {
+            kind: "error",
+            error: new RevmStrictError("observation", "node funded balance differs for execution caller"),
+          };
+        }
+      }
+    }
+    if (entry.kind === "ok") {
+      return {
+        kind: "receipt",
+        receipt: {
+          before: entry.before,
+          after: entry.after,
+          output: entry.output,
+          gasUsed: entry.gasUsed,
+          logs: [],
+        },
+      };
+    }
+    // Reverted item: if near per-item gas cap or trace fallback allowed, retry standalone.
+    const cap = item.gasCap ?? CREDIT_BATCH_ITEM_GAS_CAP;
+    if (input.tracePolicy !== "forbid" || entry.gasUsed >= cap - 200_000n) {
+      return { kind: "fallback" };
+    }
+    return {
+      kind: "error",
+      error: new RevmStrictError("observation", "trace-free simulateV1 top-level revert and nested halt are unproven"),
+    };
+  });
 }

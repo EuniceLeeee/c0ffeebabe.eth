@@ -1,1 +1,41 @@
-{"type":"familyModule","source":{"eventTopic0":"0x993597fdd4cbd87389cb9843bad4e114afb2fafa9811ac902e20896c4d1f8831","transferTopic":"0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef","inputs":["0x2ebe07c8","0x23b872dd","0xa9059cbb"],"outputs":["0x2ebe07c8"]}}
+{
+  "type": "vaultMintBurn",
+  "source": {
+    "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+    "inputs": [
+      "0x2ebe07c8",
+      "0x23b872dd",
+      "0xa9059cbb"
+    ],
+    "outputs": [
+      "0x2ebe07c8"
+    ],
+    "event": {
+      "topic0": "0x993597fdd4cbd87389cb9843bad4e114afb2fafa9811ac902e20896c4d1f8831",
+      "topicCount": 4,
+      "dataWords": 3,
+      "uintFields": {
+        "amount": "data0"
+      }
+    },
+    "settlement": {
+      "in": {
+        "scope": "tx",
+        "forbidZeroEmitter": false,
+        "to": "$target",
+        "amount": "$amount",
+        "pick": "last"
+      },
+      "out": {
+        "scope": "tx",
+        "forbidZeroEmitter": false,
+        "notTokens": [
+          "$target"
+        ],
+        "from": "$zero",
+        "pick": "last"
+      }
+    },
+    "evidence": "vault-deposit-asset"
+  }
+}

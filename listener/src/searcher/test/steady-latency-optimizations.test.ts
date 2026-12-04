@@ -4,14 +4,31 @@ import { test } from "node:test";
 import { AbiCoder, EventFragment, Interface, ZeroAddress, keccak256, toBeHex } from "ethers";
 import { ADDR } from "../../shared/constants/addresses.js";
 import { prepareSqlSourceStartupInputs } from "../sql-startup-price-input.js";
-import { buildSqlEdgeLiveProducer } from "../sql-edge-live-producer.js";
+import { buildSqlEdgeLiveProducer, sqlSelectorModules } from "../sql-edge-live-producer.js";
+import { selectExecutionPrograms } from "../venues/selector-program-role.js";
 import { sqlDirectionId, type SqlPriceEdge } from "../sql-edge-price-index.js";
 import { readBlockTouchedStateKeys } from "../blockscan-touched-state.js";
 import { PoolLegRefreshIndex, observePoolLegRefresh, padAssetPoolId } from "../pool-leg-refresh.js";
 import { productionPoolLogScopes } from "../venues/production-pool-log-scopes.js";
 import { PRODUCTION_STRICT_SHADOW_FAMILY_CAPABILITY_CATALOG as catalog } from "../venues/production-family-composition.js";
 import { NodeStrictClient } from "../simulator/node-strict-client.js";
+import { createNodeFundingCache } from "../simulator/node-input-funding.js";
 import { nodeSimulateV1Environment } from "../simulator/node-simulate-v1.js";
+import {
+  CREDIT_BATCH_MAGIC,
+  CREDIT_BATCH_RUN_SELECTOR,
+  buildCreditBatchExecutorCode,
+  decodeCreditBatchReturnData,
+  encodeCreditBatchCalldata,
+  partitionCreditBatchItems,
+} from "../simulator/credit-batch-probe.js";
+import { PinnedRethQuoteBackend } from "../pinned-reth-quote-backend.js";
+import { createBlockScanSimAmountSelector } from "../simulator/blockscan-sim-amount-selector.js";
+import { RuntimeAmountProgram, runtimeAmountFlowAdapter } from "../../adapters/runtime-amount-program.js";
+import { buildDeclarativeExecutionProgram, resolveCreditRuntimeLegBuilder } from "../venues/declarative-execution.js";
+import { compileDeclarativeValues } from "../venues/declarative-values.js";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import type { StrictSimulateRequest } from "../revm-sim-client.js";
 import {
   buildEffectiveMids,
@@ -20,9 +37,16 @@ import {
   effectiveHistoricalRankingById,
   effectiveHistoricalRankingDeltaSince,
   effectiveHistoricalRankingHint,
+  effectiveMidPairStatistics,
+  effectiveMidStatusCounts,
   type EffectiveMidSnapshot,
   type EffectivePricingInput,
 } from "../blockscan-effective-mid.js";
+import {
+  DirectedRateReferenceIndex,
+  tokenToWethReferencesFromRates,
+  type RawTokenRate,
+} from "../blockscan-amount-reference.js";
 import { createBlockScanStartupExecutionPreflight } from "../blockscan-startup-execution-preflight.js";
 import { BlockScanSimRejectCache } from "../blockscan-sim-reject-cache.js";
 import type { StartupNodeInvocation, StartupNodeSimulation } from "../blockscan-startup-node-simulation.js";
@@ -1161,9 +1185,23 @@ test("StrictCurrentRuntimeCoordinator multi-chunk coverage hashes, CoverageOverl
   const cov11 = snap11.pricing.coverage;
   assert.equal(cov11.expectedEdgeKeyHash, exactSetHash(cov11.expectedEdgeKeys));
   assert.equal(cov11.resolvedEdgeKeyHash, exactSetHash(cov11.resolvedEdgeKeys));
+  assert.equal(cov11.carriedEdgeKeyHash, exactSetHash(cov11.carriedEdgeKeys ?? []));
+  assert.equal(cov11.refreshedEdgeKeyHash, exactSetHash(cov11.refreshedEdgeKeys ?? []));
   assert.equal(cov11.unresolvedEdgeKeyHash, exactSetHash(cov11.unresolvedEdgeKeys));
   assert.equal(cov11.unavailableEdgeKeyHash, exactSetHash(cov11.unavailableEdgeKeys));
   assert.doesNotThrow(() => assertAtomicBlockScanRuntime(snap11));
+
+  // O(dirty) effectiveMidStatusCounts matches full effectiveMidPairStatistics counts!
+  const fastCounts10 = effectiveMidStatusCounts(pub10.snapshot!.pricing.effectiveMids!);
+  const fullCounts10 = effectiveMidPairStatistics(pub10.snapshot!.pricing.effectiveMids!);
+  assert.equal(fastCounts10.directions, fullCounts10.directions);
+  assert.equal(fastCounts10.quoted, fullCounts10.quoted);
+  assert.deepEqual(fastCounts10.byStatus, fullCounts10.byStatus);
+  const fastCounts11 = effectiveMidStatusCounts(snap11.pricing.effectiveMids!);
+  const fullCounts11 = effectiveMidPairStatistics(snap11.pricing.effectiveMids!);
+  assert.equal(fastCounts11.directions, fullCounts11.directions);
+  assert.equal(fastCounts11.quoted, fullCounts11.quoted);
+  assert.deepEqual(fastCounts11.byStatus, fullCounts11.byStatus);
 
   // Incremental scanner run at block 11
   const inc11 = detectProductionBlockScanOpportunities({
@@ -1204,4 +1242,1196 @@ test("StrictCurrentRuntimeCoordinator multi-chunk coverage hashes, CoverageOverl
     effectiveEnumerationMids(snap11.pricing).size,
     cov11.resolvedEdgeKeys.length,
   );
+});
+
+test("Round-2: DirectedRateReferenceIndex avoids hub shadow-edge removal contagion and BlockScanSimRejectCache tracks poolVersion", () => {
+  const weth = ADDR.WETH.toLowerCase();
+  const usdt = addr(0xdac17f);
+  const edges: TokenEdge[] = [];
+  const mkEdge = (from: string, to: string, idx: number): TokenEdge =>
+    Object.freeze({
+      tokenIn: from,
+      tokenOut: to,
+      adapterId: `test-adapter-${idx}`,
+      target: addr(0x5000 + idx),
+      instanceKey: `inst-${idx}`,
+      executionVariantKey: `var-${idx}`,
+      canonicalEdgeId: `edge-${idx}`,
+      slotKind: "swap",
+      edgeKind: "swap",
+      capitalMechanism: "none",
+      leavesStandingPosition: false,
+      requiresRuntimeEvidence: false,
+    });
+
+  // Best pool on USDT -> WETH (rate 3/1000) and inferior shadow pool (rate 2/1000)
+  const bestHubEdge = mkEdge(usdt, weth, 1);
+  const inferiorHubEdge = mkEdge(usdt, weth, 2);
+  edges.push(bestHubEdge, inferiorHubEdge);
+
+  // 400 upstream tokens feeding into USDT and 2-hop upstream into those
+  for (let i = 0; i < 200; i++) {
+    const t1 = addr(0x10000 + i);
+    const t2 = addr(0x20000 + i);
+    edges.push(mkEdge(t1, usdt, 100 + i * 2));
+    edges.push(mkEdge(t2, t1, 101 + i * 2));
+  }
+
+  const rates = new Map<string, RawTokenRate>();
+  for (const e of edges) rates.set(blockScanEdgeKey(e), { num: 1n, den: 1n });
+  rates.set(blockScanEdgeKey(bestHubEdge), { num: 3n, den: 1000n });
+  rates.set(blockScanEdgeKey(inferiorHubEdge), { num: 2n, den: 1000n });
+
+  const index = new DirectedRateReferenceIndex(edges, (k) => rates.get(k), weth);
+  assert.deepEqual(
+    [...index.marks].sort(),
+    [...tokenToWethReferencesFromRates(edges, (k) => rates.get(k), weth)].sort(),
+  );
+
+  // Inferior pool on USDT -> WETH fails/reverts: USDT -> WETH winning rate & order DO NOT change!
+  rates.delete(blockScanEdgeKey(inferiorHubEdge));
+  const shadowRemoval = index.update(new Map([[blockScanEdgeKey(inferiorHubEdge), undefined]]), "dependencies");
+  assert.equal(shadowRemoval.recomputedTokens, 0, "inferior shadow edge removal on hub pair must recompute 0 tokens");
+  assert.deepEqual(
+    [...index.marks].sort(),
+    [...tokenToWethReferencesFromRates(edges, (k) => rates.get(k), weth)].sort(),
+  );
+
+  // Winning pool on USDT -> WETH fails/reverts: falls back to 0 (or new rate) and propagates accurately!
+  rates.set(blockScanEdgeKey(inferiorHubEdge), { num: 2n, den: 1000n });
+  index.update(new Map([[blockScanEdgeKey(inferiorHubEdge), { num: 2n, den: 1000n }]]), "dependencies");
+  rates.delete(blockScanEdgeKey(bestHubEdge));
+  const winnerRemoval = index.update(new Map([[blockScanEdgeKey(bestHubEdge), undefined]]), "dependencies");
+  assert(winnerRemoval.changedTokens.size > 0);
+  assert.deepEqual(
+    [...index.marks].sort(),
+    [...tokenToWethReferencesFromRates(edges, (k) => rates.get(k), weth)].sort(),
+  );
+
+  // BlockScanSimRejectCache poolVersion tracking
+  const cache = new BlockScanSimRejectCache();
+  assert.equal(cache.poolVersion, 0);
+  const revertSim: any = {
+    success: false,
+    failure: { kind: "revert", code: "TRANSACTION_REVERTED" },
+  };
+  assert.equal(cache.record("route-1", revertSim, { amount: 10n, p: 10n }), true);
+  assert.equal(cache.poolVersion, 0, "route-only rejection must not bump poolVersion");
+  assert.equal(cache.recordPool(bestHubEdge, revertSim, { amount: 10n, p: 10n }), true);
+  assert.equal(cache.poolVersion, 1);
+  assert.equal(cache.recordPool(bestHubEdge, revertSim, { amount: 10n, p: 10n }), true);
+  assert.equal(cache.poolVersion, 1, "idempotent pool rejection must not bump poolVersion");
+  assert.equal(cache.reopenPools([bestHubEdge]), 1);
+  assert.equal(cache.poolVersion, 2);
+});
+
+test("Iteration-2: prepareSqlSourceStartupInputs caches trials.atSource across blocks and invalidates on program binding", async () => {
+  const multiModule = [...sqlSelectorModules.values()].find(
+    (m) => m.definition.domain !== "credit" && m.definition.directState && selectExecutionPrograms(m.definition).length > 1,
+  );
+  // Also test a standard V2 0x022c0d9f direct-source edge
+  const v2Edge = {
+    candidateInstanceKey: "candidate-edge:v1:000000000000000000000000000000000000000000000000000000000000a001",
+    chainId: 1,
+    selector: "0x022c0d9f",
+    poolAddress: "0x0d4a11d5eeaac28ec3f61d100daf4d40471f1852",
+    poolId: null,
+    poolNamespace: null,
+    tokenIn: ADDR.WETH.toLowerCase(),
+    tokenOut: "0xdac17f958d2ee523a2206206994597c13d831ec7",
+    tokenInId: null,
+    tokenOutId: null,
+  };
+  const srcA = { number: 26551000, hash: toBeHex(0xa001, 32), generation: 1 };
+  const srcB = { number: 26551001, hash: toBeHex(0xa002, 32), generation: 2 };
+  const edgesToTest = [v2Edge as any];
+  let multiEdgeId: string | undefined;
+  let multiWinnerKey: string | undefined;
+  let multiSelector: string | undefined;
+  if (multiModule && multiModule.definition.domain !== "credit") {
+    const programs = selectExecutionPrograms(multiModule.definition);
+    const hasNoTopo = programs.every((p) => (p.program.immutableTopologyCalls?.length ?? 0) === 0);
+    const usesPoolId = programs.some((p) => Boolean((p.program.projection ?? p.program.binding)?.stateBinding?.poolNamespace));
+    if (hasNoTopo && !usesPoolId) {
+      multiEdgeId = "candidate-edge:v1:000000000000000000000000000000000000000000000000000000000000a002";
+      multiWinnerKey = programs[0]!.programKey;
+      multiSelector = multiModule.definition.selector;
+      edgesToTest.push({
+        candidateInstanceKey: multiEdgeId,
+        chainId: 1,
+        selector: multiSelector,
+        poolAddress: "0x1111111111111111111111111111111111111111",
+        poolId: null,
+        poolNamespace: null,
+        tokenIn: ADDR.WETH.toLowerCase(),
+        tokenOut: "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        tokenInId: null,
+        tokenOutId: null,
+      });
+    }
+  }
+  const prep = await prepareSqlSourceStartupInputs({
+    edges: edgesToTest,
+    source: srcA,
+    executor: addr(0xbeef),
+    transactionOrigin: addr(0xcafe),
+    concurrency: 4,
+    admitCandidateSelectors: true,
+  });
+  prep.trials.prepareQuote?.(edgesToTest.map((e) => e.candidateInstanceKey), srcA);
+  assert(prep.trials.ids.has(v2Edge.candidateInstanceKey));
+  const outA = prep.trials.atSource(v2Edge.candidateInstanceKey, srcA);
+  const outB = prep.trials.atSource(v2Edge.candidateInstanceKey, srcB);
+  assert.equal(outA, outB, "atSource must reuse cached compiled trial template across blocks when binding is unchanged");
+  assert.equal(outB.complete, true);
+  if (multiEdgeId && multiWinnerKey && multiSelector && prep.trials.ids.has(multiEdgeId)) {
+    const beforeBind = prep.trials.atSource(multiEdgeId, srcA);
+    assert(beforeBind.programs.size >= 2);
+    const { defaultProgramBindingStore } = await import("../venues/selector-program-bindings.js");
+    defaultProgramBindingStore.withDeferredFlush(() => {
+      defaultProgramBindingStore.bind(multiEdgeId!, multiWinnerKey!, undefined, multiSelector);
+    });
+    const afterBind = prep.trials.atSource(multiEdgeId, srcB);
+    assert.notEqual(afterBind, beforeBind, "binding change must invalidate cached trial template");
+    assert.equal(afterBind.programs.size, 1, "recompiled template after binding must narrow to winning program");
+  }
+});
+
+test("Iteration-4: untouched standing credit edges carry across swap-prefix touches and poolClean blocks, and dirty credit edges dispatch in wave[0]", async () => {
+  const WETH = ADDR.WETH.toLowerCase();
+  const USDC = addr(0x701);
+  const WBTC = addr(0x702);
+  const b32 = (n: number) => toBeHex(n, 32).toLowerCase();
+
+  const swapWethUsdc = Object.freeze({
+    canonicalEdgeId: "swap-weth-usdc" as TokenEdge["canonicalEdgeId"],
+    instanceKey: "swap-weth-usdc",
+    tokenIn: WETH,
+    tokenOut: USDC,
+    target: addr(0x710),
+    adapterId: "fixture",
+    slotKind: "swap" as const,
+    edgeKind: "swap" as const,
+    leavesStandingPosition: false,
+    executionVerification: "startup-simulation" as const,
+  });
+  const creditUsdcWbtc = Object.freeze({
+    canonicalEdgeId: "credit-usdc-wbtc" as TokenEdge["canonicalEdgeId"],
+    instanceKey: "credit-usdc-wbtc",
+    tokenIn: USDC,
+    tokenOut: WBTC,
+    target: addr(0x711),
+    adapterId: "fixture-credit",
+    slotKind: "lend" as const,
+    edgeKind: "credit" as const,
+    leavesStandingPosition: true,
+    executionVerification: undefined,
+  });
+  const edges = Object.freeze([swapWethUsdc, creditUsdcWbtc]);
+  const stateKeys = Object.freeze(new Map(edges.map((e) => [blockScanEdgeKey(e), String(e.canonicalEdgeId)])));
+
+  const sim = Object.assign(
+    async (q: StartupNodeInvocation) => {
+      let amt = q.amount;
+      const receipts = [{ hop: -1, amountIn: amt, amountSpent: amt, amountOut: amt }];
+      q.legs.forEach((_l, hop) => {
+        const out = amt * 2n;
+        receipts.push({ hop, amountIn: amt, amountSpent: amt, amountOut: out });
+        amt = out;
+      });
+      return {
+        kind: "success" as const,
+        receipts,
+        returnData: "0x",
+        gasUsed: 1n,
+        targetBlock: q.source.number + 1,
+        scriptHash: b32(0x999),
+        inputFundingMode: "native-prefix" as const,
+        simulationMs: 0,
+        nodeQueueMs: 0,
+      };
+    },
+    { stats: () => ({ requests: 0, retries: 0, simulations: 0, headers: 1, maxCuIn1000Ms: 1 }) },
+  ) as StartupNodeSimulation;
+  const pre = createBlockScanStartupExecutionPreflight({
+    executor: addr(0x1),
+    transactionOrigin: addr(0x2),
+    simRejects: new BlockScanSimRejectCache(),
+    concurrency: 8,
+    simulateStandalone: sim,
+  });
+  const sessionFor = () =>
+    ({
+      executionVariantIds: (e: TokenEdge) => [`v:${e.canonicalEdgeId}`],
+      confirmExecutionVariant() {},
+      buildRuntimeAmountLeg: ({ edge }: { edge: TokenEdge }) => ({
+        program: "0x" + Buffer.from(String(edge.canonicalEdgeId)).toString("hex").slice(0, 16),
+      }),
+    }) as unknown as StrictProductionRuntimeSession;
+
+  let creditQuotes = 0;
+  let maxConcurrentInWave = 0;
+  let inFlight = 0;
+  const planOwner = {};
+  const runBlock = (block: number, generation: number, previous: EffectiveMidSnapshot | undefined, dirty: Set<string>) =>
+    buildEffectiveMids({
+      pricing: {
+        sourceBlock: block,
+        sourceBlockHash: b32(block),
+        generation,
+        graph: { edges },
+        mids: new Map(),
+        coverage: { resolvedEdgeKeys: [] },
+        pricingStateKeyByEdgeKey: stateKeys,
+      },
+      previous,
+      touchedStateKeys: previous ? dirty : undefined,
+      ...(previous
+        ? {
+            poolPriceRefreshPlan: {
+              planOwner,
+              shouldRefresh: (edge: TokenEdge) => dirty.has(String(edge.canonicalEdgeId)),
+              candidateRefreshEdgeIds: () => [...dirty],
+            },
+          }
+        : {}),
+      cascadeAmountChanges: false,
+      weth: WETH,
+      fixedWethInput: 100n,
+      maxInputPathHops: 4,
+      gasCostWei: null,
+      enumerationSpreadBps: 0,
+      concurrency: 8,
+      control: {},
+      quote: async (req) => {
+        inFlight++;
+        maxConcurrentInWave = Math.max(maxConcurrentInWave, inFlight);
+        try {
+          await new Promise<void>((r) => setImmediate(r));
+          if (req.edge.leavesStandingPosition) {
+            creditQuotes++;
+            return {
+              source: req.source,
+              amountIn: req.amountIn,
+              amountOut: req.amountIn * 3n,
+              pricingMethod: "exact" as const,
+            };
+          }
+          const r = await pre.quoteEffective({
+            ...req,
+            control: req.control ?? {},
+            edges,
+            prepareQuote: async () => {},
+            sessionFor,
+          });
+          assert(r);
+          return r;
+        } finally {
+          inFlight--;
+        }
+      },
+    });
+
+  // Cold block 100: both swap and credit quote once
+  const snap100 = await runBlock(100, 1, undefined, new Set());
+  assert.equal(creditQuotes, 1);
+  assert.equal(snap100.rows.get("credit-usdc-wbtc")?.status, "quoted");
+
+  // Block 101: upstream swap-weth-usdc IS touched, credit-usdc-wbtc is NOT touched -> credit carries with 0 new quotes!
+  const snap101 = await runBlock(101, 2, snap100, new Set(["swap-weth-usdc"]));
+  assert.equal(creditQuotes, 1, "untouched credit edge must carry even when upstream swap prefix is touched");
+  assert.strictEqual(snap101.rows.get("credit-usdc-wbtc"), snap100.rows.get("credit-usdc-wbtc"));
+
+  // Blocks 102 & 103: swap-weth-usdc goes into poolClean (quiet for 2 consecutive blocks) -> credit still carries without 2-block ping-pong!
+  const snap102 = await runBlock(102, 3, snap101, new Set());
+  const snap103 = await runBlock(103, 4, snap102, new Set());
+  assert.equal(creditQuotes, 1, "untouched credit edge must not fail verification after upstream swap enters poolClean");
+  assert.strictEqual(snap103.rows.get("credit-usdc-wbtc"), snap100.rows.get("credit-usdc-wbtc"));
+
+  // Block 104: BOTH swap-weth-usdc and credit-usdc-wbtc are touched -> both dispatch concurrently in wave[0]!
+  maxConcurrentInWave = 0;
+  const snap104 = await runBlock(104, 5, snap103, new Set(["swap-weth-usdc", "credit-usdc-wbtc"]));
+  assert.equal(creditQuotes, 2, "touched credit edge must refresh immediately");
+  assert.equal(maxConcurrentInWave, 2, "dirty swap and dirty credit must execute concurrently in wave[0]");
+  assert.equal(snap104.rows.get("credit-usdc-wbtc")?.quotedAt?.number, 104);
+});
+
+test("Iteration-7: DirectedRateReferenceIndex skips unquoted incoming/outgoing edges during constructor and dependencies update", () => {
+  const weth = ADDR.WETH.toLowerCase();
+  const usdc = addr(0x801);
+  const wbtc = addr(0x802);
+  const dai = addr(0x803);
+  const mkEdge = (id: string, tokenIn: string, tokenOut: string, target: string): TokenEdge =>
+    Object.freeze({
+      canonicalEdgeId: id as TokenEdge["canonicalEdgeId"],
+      instanceKey: id,
+      tokenIn,
+      tokenOut,
+      target,
+      adapterId: "fixture",
+      slotKind: "swap" as const,
+      edgeKind: "swap" as const,
+      leavesStandingPosition: false,
+    });
+
+  const activeUsdcWeth = mkEdge("active-usdc-weth", usdc, weth, addr(0x901));
+  const activeWbtcUsdc = mkEdge("active-wbtc-usdc", wbtc, usdc, addr(0x902));
+  const activeDaiWbtc = mkEdge("active-dai-wbtc", dai, wbtc, addr(0x903));
+  const edges: TokenEdge[] = [activeUsdcWeth, activeWbtcUsdc, activeDaiWbtc];
+  for (let i = 0; i < 5000; i++) {
+    const deadTok = addr(0x10000 + i);
+    edges.push(mkEdge(`dead-in-${i}`, deadTok, usdc, addr(0x20000 + i)));
+    edges.push(mkEdge(`dead-out-${i}`, usdc, deadTok, addr(0x30000 + i)));
+  }
+
+  const rates = new Map<string, { num: bigint; den: bigint }>([
+    [blockScanEdgeKey(activeUsdcWeth), { num: 1n, den: 2000n }],
+    [blockScanEdgeKey(activeWbtcUsdc), { num: 60000n, den: 1n }],
+    [blockScanEdgeKey(activeDaiWbtc), { num: 1n, den: 60000n }],
+  ]);
+
+  const idx = new DirectedRateReferenceIndex(edges, (k) => rates.get(k), weth);
+  assert.deepEqual(
+    [...idx.marks].sort(),
+    [...tokenToWethReferencesFromRates(edges, (k) => rates.get(k), weth)].sort(),
+  );
+
+  // Reprice USDC -> WETH: 5,000 unquoted deadTok -> USDC edges must NOT be recomputed!
+  rates.set(blockScanEdgeKey(activeUsdcWeth), { num: 1n, den: 2100n });
+  const upd = idx.update(new Map([[blockScanEdgeKey(activeUsdcWeth), { num: 1n, den: 2100n }]]), "dependencies");
+  assert(upd.recomputedTokens <= 15, `expected <= 15 recomputedTokens, got ${upd.recomputedTokens}`);
+  assert.deepEqual(
+    [...idx.marks].sort(),
+    [...tokenToWethReferencesFromRates(edges, (k) => rates.get(k), weth)].sort(),
+  );
+
+  // Activate one previously unquoted edge and remove another: exact parity maintained
+  const newlyActiveKey = blockScanEdgeKey(edges[3]!);
+  rates.set(newlyActiveKey, { num: 5n, den: 1n });
+  rates.delete(blockScanEdgeKey(activeDaiWbtc));
+  idx.update(
+    new Map([
+      [newlyActiveKey, { num: 5n, den: 1n }],
+      [blockScanEdgeKey(activeDaiWbtc), undefined],
+    ]),
+    "dependencies",
+  );
+  assert.deepEqual(
+    [...idx.marks].sort(),
+    [...tokenToWethReferencesFromRates(edges, (k) => rates.get(k), weth)].sort(),
+  );
+});
+
+test("Iteration-12: process-scoped funding slot binding reuses (slot, mask) across blocks via 1 eth_getStorageAt, auto-refreshes on mid-run slot migration, and reuses observer/sender getCode", async () => {
+  const executor = addr(0x1111);
+  const origin = addr(0x5555);
+  const target = addr(0x2222);
+  const tokenIn = addr(0x3333);
+  const tokenOut = addr(0x4444);
+  const code = { code: "0x6000", keccak256: keccak256("0x6000") };
+
+  const sharedSlot = b32(0x1);
+  const slotOld = b32(0x10);
+  const slotNew = b32(0x70);
+  const witnessSlot = b32(0x20);
+  const PACKED_MASK = (1n << 128n) - 1n;
+  const HIGH_FLAGS = 0xfeedfacecafebeefn << 128n;
+
+  type BlockState = {
+    number: number;
+    hash: string;
+    parentHash: string;
+    stateRoot: string;
+    activeSlot: string;
+    activeMask: bigint;
+    baseBalance: bigint;
+    highFlags: bigint;
+  };
+
+  const blocks = new Map<number, BlockState>([
+    [100, { number: 100, hash: b32(0x100), parentHash: b32(0xff), stateRoot: b32(0x9100), activeSlot: slotOld, activeMask: PACKED_MASK, baseBalance: 50n, highFlags: HIGH_FLAGS }],
+    [101, { number: 101, hash: b32(0x101), parentHash: b32(0x100), stateRoot: b32(0x9101), activeSlot: slotOld, activeMask: PACKED_MASK, baseBalance: 120n, highFlags: HIGH_FLAGS }],
+    // Block 102 simulates an in-flight proxy upgrade moving balances from slotOld (packed 128-bit) to slotNew (full 256-bit)
+    [102, { number: 102, hash: b32(0x102), parentHash: b32(0x101), stateRoot: b32(0x9102), activeSlot: slotNew, activeMask: (1n << 256n) - 1n, baseBalance: 30n, highFlags: 0n }],
+    [103, { number: 103, hash: b32(0x103), parentHash: b32(0x102), stateRoot: b32(0x9103), activeSlot: slotNew, activeMask: (1n << 256n) - 1n, baseBalance: 80n, highFlags: 0n }],
+  ]);
+
+  const headerFor = (st: BlockState) => ({
+    number: `0x${st.number.toString(16)}`,
+    hash: st.hash,
+    parentHash: st.parentHash,
+    stateRoot: st.stateRoot,
+    timestamp: `0x${(1000 + st.number * 12).toString(16)}`,
+    gasLimit: "0x2625a00",
+  });
+
+  const blockBySelector = (sel: any): BlockState => {
+    if (typeof sel === "string") {
+      if (sel.length === 66) {
+        for (const st of blocks.values()) if (st.hash === sel.toLowerCase()) return st;
+      } else {
+        const st = blocks.get(Number(BigInt(sel)));
+        if (st) return st;
+      }
+    } else if (sel && typeof sel === "object" && typeof sel.blockHash === "string") {
+      for (const st of blocks.values()) if (st.hash === sel.blockHash.toLowerCase()) return st;
+    }
+    throw new Error(`unknown block selector: ${JSON.stringify(sel)}`);
+  };
+
+  let counts: Record<string, number> = {};
+  const getCodeAddresses: string[] = [];
+  const resetCounts = () => {
+    counts = {};
+    getCodeAddresses.length = 0;
+  };
+
+  const readTokenSlot = (st: BlockState, slot: string, stateDiff?: Record<string, string>): bigint => {
+    const norm = slot.toLowerCase();
+    if (stateDiff && stateDiff[norm] !== undefined) return BigInt(stateDiff[norm]!);
+    if (norm === st.activeSlot) return st.highFlags | st.baseBalance;
+    if (norm === witnessSlot) return 777n;
+    if (norm === sharedSlot) return 999999n;
+    return 0n;
+  };
+
+  const evalBalanceOf = (st: BlockState, owner: string, stateDiff?: Record<string, string>): bigint => {
+    const o = owner.toLowerCase();
+    if (o === executor) {
+      return readTokenSlot(st, st.activeSlot, stateDiff) & st.activeMask;
+    }
+    if (o === tokenIn) {
+      return readTokenSlot(st, witnessSlot, stateDiff);
+    }
+    return 0n;
+  };
+
+  const rpcServer = createServer((req, res) => {
+    let body = "";
+    req.on("data", chunk => { body += chunk; });
+    req.on("end", () => {
+      const parsed = JSON.parse(body);
+      const items = Array.isArray(parsed) ? parsed : [parsed];
+      const replies = items.map((item: any) => {
+        const method: string = item.method;
+        counts[method] = (counts[method] ?? 0) + 1;
+        if (method.startsWith("debug_") || method.startsWith("trace_")) {
+          return { jsonrpc: "2.0", id: item.id, error: { code: -32601, message: "trace forbidden" } };
+        }
+        if (method === "eth_chainId") return { jsonrpc: "2.0", id: item.id, result: "0x1" };
+        if (method === "eth_getBlockByHash" || method === "eth_getBlockByNumber") {
+          return { jsonrpc: "2.0", id: item.id, result: headerFor(blockBySelector(item.params[0])) };
+        }
+        if (method === "eth_getCode") {
+          const who = item.params[0].toLowerCase();
+          getCodeAddresses.push(who);
+          return { jsonrpc: "2.0", id: item.id, result: who === executor ? code.code : who === target ? "0x6001" : "0x" };
+        }
+        if (method === "eth_createAccessList") {
+          const call = item.params[0];
+          const st = blockBySelector(item.params[1]);
+          const owner = ("0x" + String(call.data).slice(-40)).toLowerCase();
+          const storageKeys = owner === executor ? [sharedSlot, st.activeSlot] : [sharedSlot, witnessSlot];
+          return {
+            jsonrpc: "2.0",
+            id: item.id,
+            result: { accessList: [{ address: tokenIn, storageKeys }], gasUsed: "0x5208" },
+          };
+        }
+        if (method === "eth_getStorageAt") {
+          const st = blockBySelector(item.params[2]);
+          const word = readTokenSlot(st, item.params[1]);
+          return { jsonrpc: "2.0", id: item.id, result: toBeHex(word, 32) };
+        }
+        if (method === "eth_simulateV1") {
+          const payload = item.params[0].blockStateCalls[0];
+          const st = blockBySelector(item.params[1]);
+          const env = nodeSimulateV1Environment(headerFor(st));
+          const calls = payload.calls;
+          const tokenDiff = payload.stateOverrides?.[tokenIn]?.stateDiff as Record<string, string> | undefined;
+
+          // Single balanceOf proof read
+          if (calls.length === 1 && String(calls[0].to).toLowerCase() === tokenIn && String(calls[0].data).startsWith("0x70a08231")) {
+            const owner = ("0x" + String(calls[0].data).slice(-40)).toLowerCase();
+            const bal = evalBalanceOf(st, owner, tokenDiff);
+            return {
+              jsonrpc: "2.0",
+              id: item.id,
+              result: [{
+                parentHash: st.hash,
+                number: env.blockOverrides.number,
+                timestamp: env.blockOverrides.time,
+                gasLimit: headerFor(st).gasLimit,
+                baseFeePerGas: "0x0",
+                calls: [{ status: "0x1", returnData: toBeHex(bal, 32), gasUsed: "0x5208", logs: [] }],
+              }],
+            };
+          }
+
+          // Direct top-level V1 execution: [beforeProbe, targetCall, afterProbe]
+          assert.equal(calls.length, 3);
+          const beforeIn = evalBalanceOf(st, executor, tokenDiff);
+          const requiredAmount = 500n;
+          // If funding wrote to a stale slot, high flags on active slot stay intact, beforeIn < requiredAmount, AND main call reverts!
+          const mainOk = beforeIn >= requiredAmount;
+          // Verify high-bit flags were preserved whenever active slot was patched
+          if (st.highFlags > 0n && tokenDiff?.[st.activeSlot] !== undefined) {
+            const patchedWord = BigInt(tokenDiff[st.activeSlot]!);
+            assert.equal(patchedWord & ~st.activeMask, st.highFlags, "packed high-bit flags must be preserved");
+          }
+          return {
+            jsonrpc: "2.0",
+            id: item.id,
+            result: [{
+              parentHash: st.hash,
+              number: env.blockOverrides.number,
+              timestamp: env.blockOverrides.time,
+              gasLimit: headerFor(st).gasLimit,
+              baseFeePerGas: "0x0",
+              calls: [
+                { status: "0x1", returnData: ABI.encode(["uint256", "uint256"], [beforeIn, 0n]), gasUsed: "0x5208", logs: [] },
+                mainOk
+                  ? { status: "0x1", returnData: toBeHex(beforeIn * 2n, 32), gasUsed: "0x9000", logs: [] }
+                  : { status: "0x0", returnData: "0x08c379a0", gasUsed: "0x6000", logs: [], error: { code: 3, message: "execution reverted", data: "0x08c379a0" } },
+                { status: "0x1", returnData: ABI.encode(["uint256", "uint256"], [mainOk ? beforeIn - requiredAmount : beforeIn, mainOk ? 1234n : 0n]), gasUsed: "0x5208", logs: [] },
+              ],
+            }],
+          };
+        }
+        throw new Error(`unexpected RPC method: ${method}`);
+      });
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(Array.isArray(parsed) ? replies : replies[0]));
+    });
+  });
+
+  await new Promise<void>(resolve => rpcServer.listen(0, "127.0.0.1", resolve));
+  const port = (rpcServer.address() as { port: number }).port;
+  const rpcUrl = `http://127.0.0.1:${port}`;
+  const fundingCache = createNodeFundingCache({ reuseBindingsAcrossBlocks: true });
+
+  const makeClient = () => new NodeStrictClient({
+    timeoutMs: 5_000,
+    executor,
+    executorRuntimeCode: code,
+    simulationMethod: "eth_simulateV1",
+    tracePolicy: "forbid",
+    fundingCache,
+  });
+
+  const makeReq = (blockNumber: number, amount: string): StrictSimulateRequest => {
+    const st = blocks.get(blockNumber)!;
+    return {
+      rpcUrl,
+      blockNumber,
+      sourcePin: { blockHash: st.hash, chainId: 1, stateRoot: st.stateRoot },
+      from: executor,
+      to: target,
+      data: "0x12345678" + "00".repeat(32),
+      callerMode: "impersonated-call-frame",
+      transactionOrigin: origin,
+      tokenDeals: [{ token: tokenIn, to: executor, amount }],
+      observeTokenBalances: [
+        { token: tokenIn, account: executor },
+        { token: tokenOut, account: executor },
+      ],
+    };
+  };
+
+  try {
+    // 1. Block 100 (cold startup): full prove() discovers packed (slotOld, PACKED_MASK) + preserves high flags
+    resetCounts();
+    const c100 = makeClient();
+    const res100a = await c100.strictSimulate(makeReq(100, "500"));
+    assert.equal(res100a.success, true);
+    assert.equal(res100a.output, toBeHex(550n * 2n, 32));
+    assert.equal(counts.eth_createAccessList, 2, "cold startup must run 2 access-list proofs");
+    assert.equal(fundingCache.bindings?.get(`${tokenIn}:${executor}`)?.slot, slotOld);
+    assert.equal(fundingCache.bindings?.get(`${tokenIn}:${executor}`)?.mask, PACKED_MASK);
+
+    // Second direct call on the SAME block client reuses observer & sender getCode (0 new eth_getCode!)
+    const getCodeBeforeSecond = getCodeAddresses.length;
+    const res100b = await c100.strictSimulate(makeReq(100, "600"));
+    assert.equal(res100b.success, true);
+    assert.equal(getCodeAddresses.length, getCodeBeforeSecond, "same-block second top-level call must reuse observer/sender/executor/origin getCode");
+    await c100.closeAndDrain();
+
+    // 2. Block 101 (steady state, fresh NodeStrictClient sharing process fundingCache):
+    //    0 eth_createAccessList, 1 eth_getStorageAt, 1 eth_simulateV1 (execution only!)
+    resetCounts();
+    const c101 = makeClient();
+    const res101 = await c101.strictSimulate(makeReq(101, "500"));
+    assert.equal(res101.success, true);
+    assert.equal(res101.output, toBeHex(620n * 2n, 32));
+    assert.equal(counts.eth_createAccessList ?? 0, 0, "steady-state block must skip eth_createAccessList");
+    assert.equal(counts.eth_getStorageAt, 1, "steady-state block must read only 1 pinned storage word");
+    assert.equal(counts.eth_simulateV1, 1, "steady-state block must run only the execution eth_simulateV1");
+    await c101.closeAndDrain();
+
+    // 3. Block 102 (mid-run proxy upgrade moves balance from slotOld -> slotNew, causing before mismatch + main revert):
+    //    NodeStrictClient catches mismatch BEFORE main revert, invalidates stale slotOld, re-proves slotNew, and succeeds!
+    resetCounts();
+    const c102 = makeClient();
+    const res102 = await c102.strictSimulate(makeReq(102, "500"));
+    assert.equal(res102.success, true);
+    assert.equal(res102.output, toBeHex(530n * 2n, 32));
+    assert.equal(counts.eth_createAccessList, 2, "stale slot mismatch must trigger automatic full re-proof");
+    assert.equal(fundingCache.bindings?.get(`${tokenIn}:${executor}`)?.slot, slotNew);
+    assert.equal(fundingCache.bindings?.get(`${tokenIn}:${executor}`)?.mask, (1n << 256n) - 1n);
+    await c102.closeAndDrain();
+
+    // 4. Block 103 (post-refresh steady state): reuses refreshed slotNew with 0 accessList + 1 getStorageAt + 1 simulateV1!
+    resetCounts();
+    const c103 = makeClient();
+    const res103 = await c103.strictSimulate(makeReq(103, "500"));
+    assert.equal(res103.success, true);
+    assert.equal(res103.output, toBeHex(580n * 2n, 32));
+    assert.equal(counts.eth_createAccessList ?? 0, 0, "post-refresh block must reuse new binding");
+    assert.equal(counts.eth_getStorageAt, 1);
+    assert.equal(counts.eth_simulateV1, 1);
+    await c103.closeAndDrain();
+  } finally {
+    await new Promise<void>(resolve => rpcServer.close(() => resolve()));
+  }
+});
+
+test("Iteration-13: Credit runtime-actual leg compiles Fluid v1 & Morpho v2 with linear debt scaling and runs 6-hop Fluid route via runtime-amount-flow with 0 hopExactCalls", async () => {
+  const executor = addr(0x1111);
+  const vault = addr(0x2222);
+  const dola = addr(0x6001);
+  const usr = addr(0x6002);
+  const usdt = "0xdac17f958d2ee523a2206206994597c13d831ec7";
+  const source = { number: 26553833, hash: b32(0x26553833), generation: 1 };
+
+  // 1. Verify production Credit plugins keep execution.buildRuntimeLeg === undefined while registering a credit runtime leg builder
+  const creditFamilies = catalog.listAll().filter(f => f.plugin.manifest.domain === "credit");
+  assert(creditFamilies.length >= 7, `expected >= 7 credit families, got ${creditFamilies.length}`);
+  for (const fam of creditFamilies) {
+    assert.equal(fam.plugin.execution.buildRuntimeLeg, undefined, `${fam.plugin.manifest.familyId} must preserve quote-free buildRuntimeLeg === undefined`);
+    assert.equal(typeof resolveCreditRuntimeLegBuilder(fam.plugin), "function", `${fam.plugin.manifest.familyId} must register credit runtime leg builder`);
+  }
+
+  // 2. Compile real Fluid T1 (v1, 0x032d2276) and Morpho Blue (v2, 0x50d8cd4b) execution JSONs with creditRuntimeRate
+  const fluidJson = JSON.parse(
+    readFileSync(fileURLToPath(new URL("../venues/selector-native/selector-032d2276-family/selector-032d2276.json", import.meta.url)), "utf8"),
+  );
+  const fluidValues = compileDeclarativeValues({ abi: {}, constants: {}, expressions: {}, ...(fluidJson.values ?? {}) });
+  const fluidProgram = buildDeclarativeExecutionProgram(
+    fluidJson.execution,
+    {
+      source,
+      executor,
+      recipient: executor,
+      settlementRequested: false,
+      minAmountOut: 1n,
+      descriptor: { vault, supplyToken: usr, borrowToken: usdt },
+      route: { target: vault, tokenIn: usr, tokenOut: usdt },
+      creditQuote: { amountOut: { runtime: "creditAmountOut" } },
+    },
+    fluidValues,
+    { creditRuntimeRate: { num: 49_450_500n, den: 50n * 10n ** 18n } },
+  );
+  const fluidHex = Buffer.from(fluidProgram.bytes()).toString("hex");
+  assert(fluidHex.startsWith("01"), "Fluid runtime leg must start with RuntimeAmountProgram v1 header");
+  assert(fluidHex.includes("032d2276"), "Fluid runtime leg must call operate(uint256,int256,int256,address)");
+
+  const morphoJson = JSON.parse(
+    readFileSync(fileURLToPath(new URL("../venues/selector-native/selector-50d8cd4b-family/selector-50d8cd4b.json", import.meta.url)), "utf8"),
+  );
+  const morphoValues = compileDeclarativeValues({ abi: {}, constants: {}, expressions: {}, ...(morphoJson.values ?? {}) });
+  const morphoProgram = buildDeclarativeExecutionProgram(
+    morphoJson.execution,
+    {
+      source,
+      executor,
+      recipient: executor,
+      settlementRequested: false,
+      minAmountOut: 1n,
+      descriptor: {
+        morpho: MORPHO_BLUE,
+        tokenIn: usr,
+        tokenOut: usdt,
+        marketParams: [usdt, usr, addr(0x7771), addr(0x7772), 860000000000000000n],
+      },
+      route: { target: MORPHO_BLUE, tokenIn: usr, tokenOut: usdt },
+      creditQuote: { amountOut: { runtime: "creditAmountOut" } },
+    },
+    morphoValues,
+    { creditRuntimeRate: { num: 85n * 10n ** 6n, den: 100n * 10n ** 18n } },
+  );
+  const morphoHex = Buffer.from(morphoProgram.bytes()).toString("hex");
+  assert(morphoHex.startsWith("01"), "Morpho runtime leg must start with RuntimeAmountProgram v1 header");
+  assert(morphoHex.includes("50d8cd4b"), "Morpho runtime leg must call borrow(...)");
+
+  // 3. Drive createBlockScanSimAmountSelector on a 6-hop Fluid credit cycle:
+  //    WETH -> DOLA -> USR -> USDT (Fluid#111 credit) -> USDC -> DAI -> WETH
+  const mkEdge = (id: string, tokenIn: string, tokenOut: string, target: string, isCredit = false): TokenEdge =>
+    Object.freeze({
+      canonicalEdgeId: id as TokenEdge["canonicalEdgeId"],
+      instanceKey: id,
+      tokenIn,
+      tokenOut,
+      target,
+      adapterId: isCredit ? "execution:0x032d2276:call" : "execution:swap:call",
+      slotKind: isCredit ? ("lend" as const) : ("swap" as const),
+      edgeKind: isCredit ? ("credit" as const) : ("swap" as const),
+      leavesStandingPosition: isCredit,
+    });
+  const edges = [
+    mkEdge("hop0-weth-dola", WETH, dola, addr(0x8001)),
+    mkEdge("hop1-dola-usr", dola, usr, addr(0x8002)),
+    mkEdge("hop2-usr-usdt-fluid111", usr, usdt, vault, true),
+    mkEdge("hop3-usdt-usdc", usdt, USDC, addr(0x8004)),
+    mkEdge("hop4-usdc-dai", USDC, DAI, addr(0x8005)),
+    mkEdge("hop5-dai-weth", DAI, WETH, addr(0x8006)),
+  ];
+  const dummySwapProg = "0x" + Buffer.from(new RuntimeAmountProgram().constant(1, 1n).bytes()).toString("hex");
+  const fluidProgHex = "0x" + fluidHex;
+
+  const receivedCreditRates: Array<{ edgeId: string; rate?: { amountIn: bigint; amountOut: bigint } }> = [];
+  const recordedEvents: Array<Record<string, unknown>> = [];
+  const simulatedRoots: Array<{ flashAmount: bigint; bytecodeHex: string }> = [];
+
+  const mockSession = {
+    source,
+    blocksPrefixInversion: (edge: TokenEdge) => edge.edgeKind === "credit",
+    needsPublishedExecutionVariant: () => false,
+    creditDebtBpsCandidates: () => [9990n],
+    buildRuntimeAmountLeg(req: {
+      edge: TokenEdge;
+      creditRuntimeRate?: { amountIn: bigint; amountOut: bigint };
+    }) {
+      if (req.edge.edgeKind === "credit") {
+        receivedCreditRates.push({ edgeId: String(req.edge.canonicalEdgeId), rate: req.creditRuntimeRate });
+        if (!req.creditRuntimeRate) return null;
+        return { actionAdapterId: "execution:0x032d2276:call", program: fluidProgHex };
+      }
+      return { actionAdapterId: "execution:swap:call", program: dummySwapProg };
+    },
+    fundingChoices: () => [{ actionAdapterId: "mock-flash", fundingId: "mock-flash-1" }],
+    buildFundingRoot: (req: { amount: bigint; children: readonly any[] }) => ({
+      adapterId: "runtime-amount-flow",
+      target: executor,
+      tokenIn: WETH,
+      tokenOut: WETH,
+      amount: req.amount,
+      params: req.children[0].params,
+      children: [],
+    }),
+    issueExact: async () => {
+      throw new Error("issueExact must NOT be called when 6-hop Fluid route runs in runtime-actual mode");
+    },
+  } as unknown as StrictProductionRuntimeSession;
+
+  const effectiveMids: EffectiveMidSnapshot = {
+    source,
+    reference: "fixed",
+    referenceWethInput: 20_000_000_000_000_000n,
+    complete: true,
+    rows: new Map([
+      [
+        "hop2-usr-usdt-fluid111",
+        {
+          edgeKey: "hop2-usr-usdt-fluid111",
+          tokenIn: usr,
+          tokenOut: usdt,
+          amountIn: 50n * 10n ** 18n,
+          amountOut: 49_450_500n,
+          effectiveMid: 0.989,
+          status: "quoted",
+        },
+      ],
+    ]),
+  } as unknown as EffectiveMidSnapshot;
+
+  const selector = createBlockScanSimAmountSelector({
+    source,
+    effectiveMids,
+    executor,
+    record: (ev) => recordedEvents.push(ev),
+    simulate: async (candidate) => {
+      const compiled = runtimeAmountFlowAdapter.encode(candidate.root, executor, new Uint8Array());
+      simulatedRoots.push({
+        flashAmount: candidate.flashAmount,
+        bytecodeHex: "0x" + Buffer.from(compiled).toString("hex"),
+      });
+      const profit = candidate.flashAmount === 20_000_000_000_000_000n ? 5_000_000_000_000_000n : 2_000_000_000_000_000n;
+      return {
+        success: true,
+        profitToken: WETH,
+        grossProfit: profit,
+        netProfit: profit,
+        gasUsed: 450_000n,
+      };
+    },
+  });
+
+  const timing = { quoteMs: 0, planBuildMs: 0, simMs: 0, amountPoints: 0, gssPoints: 0, hopExactCalls: 0 };
+  const plan = {
+    templateName: "6hop-fluid-credit",
+    maxFlashAmount: 100n * 10n ** 18n,
+    tokenPath: { tokens: [WETH, dola, usr, usdt, USDC, DAI, WETH], edges },
+    opportunity: {
+      kind: "block-scan-arb" as const,
+      startToken: WETH,
+      flashToken: WETH,
+      profitToken: WETH,
+      targetNetProfit: 1n,
+      leavesStandingPosition: true,
+      searchSeed: { searchCenter: 20_000_000_000_000_000n },
+    },
+  };
+  const ac = new AbortController();
+  const solved = await selector.solve(
+    plan as any,
+    { call: async () => "0x", getStorageAt: async () => b32(0), getCode: async () => "0x" } as any,
+    { executor } as any,
+    {
+      strictSession: mockSession,
+      deferPhase2Sim: true,
+      quoteToleranceRawUnits: 0n,
+      timing,
+      signal: ac.signal,
+      deadlineMs: 5_000,
+    } as any,
+  );
+
+  assert(solved, "6-hop Fluid route must solve via runtime-actual");
+  assert.equal(timing.hopExactCalls, 0, "6-hop Fluid route must execute 0 hopExactCalls (no serial issueExact fallback)");
+  assert.equal(receivedCreditRates.length, 1);
+  assert.deepEqual(receivedCreditRates[0]!.rate, { amountIn: 50n * 10n ** 18n, amountOut: 49_450_500n });
+  assert(simulatedRoots.length >= 1, "must invoke SolverBatchProbe simulate directly");
+  assert(simulatedRoots[0]!.bytecodeHex.startsWith("0x0c"), "6-hop Fluid route must compile to 0x0c runtime-amount-flow bytecode");
+  const construction = recordedEvents.find(e => e.type === "sim_amount_construction");
+  assert.equal(construction?.mode, "runtime-actual", "6-hop Fluid route must construct in runtime-actual mode");
+  assert.equal(construction?.unsupportedLegs, 0);
+});
+
+test("Iteration-14a: PinnedRethQuoteBackend Multicall3.aggregate3 chunks <=36 calls in parallel, preserves revert returnData with 0 extra RTTs, bypasses custom from, and falls back losslessly on outer failure", async () => {
+  const MULTICALL3 = "0xca11bde05977b3631167028862be2a173976ca11";
+  const mcIface = new Interface([
+    "function aggregate3((address target,bool allowFailure,bytes callData)[] calls) view returns ((bool success,bytes returnData)[] returnData)",
+  ]);
+  const blockHash = b32(0x14a);
+  const revertTargetA = addr(0x9a01);
+  const revertTargetB = addr(0x9a02);
+  const customFrom = addr(0x9f01);
+  const revertBytes = "0x08c379a0" + toBeHex(0x20n, 32).slice(2) + toBeHex(4n, 32).slice(2) + "deadbeef".padEnd(64, "0");
+
+  let failOuterMulticall = false;
+  const multicallChunkSizes: number[] = [];
+  const directCallTargets: string[] = [];
+
+  const server = createServer((req, res) => {
+    let body = "";
+    req.on("data", c => { body += c; });
+    req.on("end", () => {
+      const parsed = JSON.parse(body);
+      const items = Array.isArray(parsed) ? parsed : [parsed];
+      const replies = items.map((item: any) => {
+        assert.equal(item.method, "eth_call");
+        const call = item.params[0];
+        const to = String(call.to).toLowerCase();
+        if (to === MULTICALL3) {
+          if (failOuterMulticall) {
+            return { jsonrpc: "2.0", id: item.id, error: { code: -32000, message: "out of gas" } };
+          }
+          const [calls] = mcIface.decodeFunctionData("aggregate3", call.data) as [Array<{ target: string; allowFailure: boolean; callData: string }>];
+          multicallChunkSizes.push(calls.length);
+          const out = calls.map((sub) => {
+            const subTo = sub.target.toLowerCase();
+            assert.equal(sub.allowFailure, true);
+            if (subTo === revertTargetA || subTo === revertTargetB) {
+              return { success: false, returnData: revertBytes };
+            }
+            return { success: true, returnData: toBeHex(BigInt(subTo) ^ BigInt(sub.callData), 32) };
+          });
+          return { jsonrpc: "2.0", id: item.id, result: mcIface.encodeFunctionResult("aggregate3", [out]) };
+        }
+        directCallTargets.push(to);
+        if (to === revertTargetA || to === revertTargetB) {
+          return { jsonrpc: "2.0", id: item.id, error: { code: 3, message: "execution reverted", data: revertBytes } };
+        }
+        return { jsonrpc: "2.0", id: item.id, result: toBeHex(BigInt(to) ^ BigInt(call.data), 32) };
+      });
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(Array.isArray(parsed) ? replies : replies[0]));
+    });
+  });
+
+  await new Promise<void>(r => server.listen(0, "127.0.0.1", r));
+  const rpcUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+  try {
+    // 1. 78 eligible calls (2 reverting + 76 ok) + 2 custom-from calls -> 3 Multicall3 chunks (36+36+6) + 1 direct batch of 2!
+    const backend = new PinnedRethQuoteBackend(rpcUrl, blockHash, {
+      maxBatchSize: 100,
+      maxConcurrentBatches: 8,
+      transportLane: "producer-bulk",
+      allowSingleCallFallback: false,
+      multicall3: true,
+      multicall3ChunkSize: 36,
+    });
+    const promises: Promise<any>[] = [];
+    for (let i = 0; i < 76; i++) {
+      const target = addr(0xa000 + i);
+      const data = toBeHex(0x1000n + BigInt(i), 4);
+      promises.push(backend.call({ to: target, data }).then(v => ({ kind: "ok", target, data, v })));
+    }
+    promises.push(
+      backend.call({ to: revertTargetA, data: "0x11111111" }).then(
+        () => ({ kind: "unexpected-ok" }),
+        (err) => ({ kind: "err", code: err.code, data: err.data }),
+      ),
+      backend.call({ to: revertTargetB, data: "0x22222222" }).then(
+        () => ({ kind: "unexpected-ok" }),
+        (err) => ({ kind: "err", code: err.code, data: err.data }),
+      ),
+      backend.call({ to: addr(0xb001), data: "0x33333333", from: customFrom }).then(v => ({ kind: "custom", v })),
+      backend.call({ to: addr(0xb002), data: "0x44444444", from: customFrom }).then(v => ({ kind: "custom", v })),
+    );
+    const results = await Promise.all(promises);
+    await backend.closeAndDrain();
+
+    assert.deepEqual([...multicallChunkSizes].sort((a, b) => b - a), [36, 36, 6], "78 eligible calls must chunk into [36, 36, 6]");
+    assert.deepEqual([...directCallTargets].sort(), [addr(0xb001), addr(0xb002)], "only custom-from calls must bypass Multicall3 (0 extra RTT for reverted subcalls)");
+    for (let i = 0; i < 76; i++) {
+      const r = results[i]!;
+      assert.equal(r.kind, "ok");
+      assert.equal(BigInt(r.v), BigInt(r.target) ^ BigInt(r.data));
+    }
+    assert.deepEqual(results[76], { kind: "err", code: 3, data: revertBytes });
+    assert.deepEqual(results[77], { kind: "err", code: 3, data: revertBytes });
+    assert.equal(results[78].kind, "custom");
+    assert.equal(results[79].kind, "custom");
+
+    // 2. Outer aggregate3 failure -> lossless automatic fallback to native eth_call batch
+    failOuterMulticall = true;
+    directCallTargets.length = 0;
+    const backend2 = new PinnedRethQuoteBackend(rpcUrl, blockHash, {
+      maxBatchSize: 64,
+      maxConcurrentBatches: 4,
+      transportLane: "producer-bulk",
+      allowSingleCallFallback: false,
+      multicall3: true,
+      multicall3ChunkSize: 36,
+    });
+    const fallbackOut = await Promise.all([
+      backend2.call({ to: addr(0xc001), data: "0x55555555" }),
+      backend2.call({ to: addr(0xc002), data: "0x66666666" }),
+      backend2.call({ to: addr(0xc003), data: "0x77777777" }),
+    ]);
+    await backend2.closeAndDrain();
+    assert.equal(fallbackOut.length, 3);
+    assert.deepEqual([...directCallTargets].sort(), [addr(0xc001), addr(0xc002), addr(0xc003)]);
+  } finally {
+    await new Promise<void>(r => server.close(() => r()));
+  }
+});
+
+test("Iteration-14b: CreditBatchProbe partitions conflicting overrides, coalesces concurrent NodeStrictClient direct V1 probes into 1 eth_simulateV1, and falls back only sentinel items", async () => {
+  const executor = addr(0x1111);
+  const origin = addr(0x5555);
+  const targetA = addr(0x2201);
+  const targetB = addr(0x2202);
+  const targetC = addr(0x2203);
+  const tokenIn1 = addr(0x3301);
+  const tokenIn2 = addr(0x3302);
+  const tokenOut = addr(0x4401);
+  const slot1 = b32(0x11);
+  const slot2 = b32(0x22);
+  const code = { code: "0x6000", keccak256: keccak256("0x6000") };
+  const blockHash = b32(0x14b);
+  const stateRoot = b32(0x914b);
+  const header = {
+    number: "0x64",
+    hash: blockHash,
+    parentHash: b32(0x14a),
+    stateRoot,
+    timestamp: "0x3e8",
+    gasLimit: "0x2625a00",
+  };
+  const env = nodeSimulateV1Environment(header);
+
+  // 1. Partitioning: compatible overrides merge; conflicting (token, slot) split cleanly
+  const parts = partitionCreditBatchItems([
+    { id: 1, from: executor, origin, overrides: { [tokenIn1]: { stateDiff: { [slot1]: toBeHex(100n, 32) } } } },
+    { id: 2, from: executor, origin, overrides: { [tokenIn1]: { stateDiff: { [slot1]: toBeHex(100n, 32) } } } },
+    { id: 3, from: executor, origin, overrides: { [tokenIn2]: { stateDiff: { [slot2]: toBeHex(200n, 32) } } } },
+    { id: 4, from: executor, origin, overrides: { [tokenIn1]: { stateDiff: { [slot1]: toBeHex(999n, 32) } } } },
+  ], 12);
+  assert.equal(parts.length, 2, "compatible items 1,2,3 merge; conflicting item 4 splits");
+  assert.deepEqual(parts[0]!.items.map(x => x.id), [1, 2, 3]);
+  assert.deepEqual(parts[1]!.items.map(x => x.id), [4]);
+
+  // 2. Encode / decode roundtrip check + valid assembled bytecode
+  const harnessCode = buildCreditBatchExecutorCode();
+  assert(harnessCode.startsWith("0x") && harnessCode.length > 200);
+  const sampleItems = [
+    { calls: [{ to: targetA, data: "0x12345678" }], observations: [{ kind: "token" as const, token: tokenIn1, account: executor }] },
+  ];
+  const encodedCall = encodeCreditBatchCalldata(sampleItems);
+  assert(encodedCall.startsWith(toBeHex(CREDIT_BATCH_RUN_SELECTOR, 4)));
+  const pkt = Buffer.concat([
+    Buffer.from(toBeHex(CREDIT_BATCH_MAGIC, 32).slice(2), "hex"),
+    Buffer.from(toBeHex(1n, 32).slice(2), "hex"),
+    Buffer.from(toBeHex(0n, 32).slice(2), "hex"),
+    Buffer.from(toBeHex(55000n, 32).slice(2), "hex"),
+    Buffer.from(toBeHex(1n, 32).slice(2), "hex"),
+    Buffer.from(toBeHex(1000n, 32).slice(2), "hex"),
+    Buffer.from(toBeHex(900n, 32).slice(2), "hex"),
+    Buffer.from(toBeHex(32n, 32).slice(2), "hex"),
+    Buffer.from(toBeHex(7777n, 32).slice(2), "hex"),
+  ]);
+  const fullRet = "0x" + Buffer.concat([
+    Buffer.from(toBeHex(1n, 32).slice(2), "hex"),
+    Buffer.from(toBeHex(pkt.length, 32).slice(2), "hex"),
+    pkt,
+  ]).toString("hex");
+  const dec = decodeCreditBatchReturnData(fullRet, sampleItems);
+  assert.equal(dec[0]!.kind, "ok");
+  if (dec[0]!.kind === "ok") {
+    assert.deepEqual(dec[0]!.before, [1000n]);
+    assert.deepEqual(dec[0]!.after, [900n]);
+    assert.equal(dec[0]!.output, toBeHex(7777n, 32));
+  }
+
+  // 3. End-to-end NodeStrictClient coalescing: 3 concurrent direct top-level V1 calls -> 1 batched eth_simulateV1
+  //    (with item #2 emitting sentinel len=0 so ONLY item #2 falls back to standalone simulateNodeTopLevelV1!)
+  let batchedSimCalls = 0;
+  let standaloneSimCalls = 0;
+  const rpcServer = createServer((req, res) => {
+    let body = "";
+    req.on("data", c => { body += c; });
+    req.on("end", () => {
+      const parsed = JSON.parse(body);
+      const items = Array.isArray(parsed) ? parsed : [parsed];
+      const replies = items.map((item: any) => {
+        const method: string = item.method;
+        if (method === "eth_chainId") return { jsonrpc: "2.0", id: item.id, result: "0x1" };
+        if (method === "eth_getBlockByHash" || method === "eth_getBlockByNumber") {
+          return { jsonrpc: "2.0", id: item.id, result: header };
+        }
+        if (method === "eth_getCode") {
+          const who = item.params[0].toLowerCase();
+          return { jsonrpc: "2.0", id: item.id, result: who === executor ? code.code : "0x" };
+        }
+        if (method === "eth_getStorageAt") {
+          return { jsonrpc: "2.0", id: item.id, result: toBeHex(50n, 32) };
+        }
+        if (method === "eth_simulateV1") {
+          const bsc = item.params[0].blockStateCalls[0];
+          const calls = bsc.calls;
+          if (calls.length === 1 && String(calls[0].data).startsWith(toBeHex(CREDIT_BATCH_RUN_SELECTOR, 4))) {
+            batchedSimCalls++;
+            assert.equal(bsc.stateOverrides[executor].code, harnessCode);
+            const mkOk = (beforeIn: bigint, outVal: bigint) => Buffer.concat([
+              Buffer.from(toBeHex(CREDIT_BATCH_MAGIC, 32).slice(2), "hex"),
+              Buffer.from(toBeHex(1n, 32).slice(2), "hex"),
+              Buffer.from(toBeHex(0n, 32).slice(2), "hex"),
+              Buffer.from(toBeHex(65000n, 32).slice(2), "hex"),
+              Buffer.from(toBeHex(2n, 32).slice(2), "hex"),
+              Buffer.from(toBeHex(beforeIn, 32).slice(2), "hex"),
+              Buffer.from(toBeHex(0n, 32).slice(2), "hex"),
+              Buffer.from(toBeHex(beforeIn - 500n, 32).slice(2), "hex"),
+              Buffer.from(toBeHex(outVal, 32).slice(2), "hex"),
+              Buffer.from(toBeHex(32n, 32).slice(2), "hex"),
+              Buffer.from(toBeHex(outVal, 32).slice(2), "hex"),
+            ]);
+            const p0 = mkOk(550n, 1111n);
+            const p2 = mkOk(550n, 3333n);
+            const retHex = "0x" + Buffer.concat([
+              Buffer.from(toBeHex(3n, 32).slice(2), "hex"),
+              Buffer.from(toBeHex(p0.length, 32).slice(2), "hex"), p0,
+              Buffer.from(toBeHex(0n, 32).slice(2), "hex"), // sentinel fallback for item #1!
+              Buffer.from(toBeHex(p2.length, 32).slice(2), "hex"), p2,
+            ]).toString("hex");
+            return {
+              jsonrpc: "2.0",
+              id: item.id,
+              result: [{
+                parentHash: blockHash,
+                number: env.blockOverrides.number,
+                timestamp: env.blockOverrides.time,
+                gasLimit: header.gasLimit,
+                baseFeePerGas: "0x0",
+                calls: [{ status: "0x1", returnData: retHex, gasUsed: "0x30000", logs: [] }],
+              }],
+            };
+          }
+          // Standalone fallback for item #1
+          standaloneSimCalls++;
+          assert.equal(calls.length, 3);
+          return {
+            jsonrpc: "2.0",
+            id: item.id,
+            result: [{
+              parentHash: blockHash,
+              number: env.blockOverrides.number,
+              timestamp: env.blockOverrides.time,
+              gasLimit: header.gasLimit,
+              baseFeePerGas: "0x0",
+              calls: [
+                { status: "0x1", returnData: ABI.encode(["uint256", "uint256"], [550n, 0n]), gasUsed: "0x5208", logs: [] },
+                { status: "0x1", returnData: toBeHex(2222n, 32), gasUsed: "0x9000", logs: [] },
+                { status: "0x1", returnData: ABI.encode(["uint256", "uint256"], [50n, 2222n]), gasUsed: "0x5208", logs: [] },
+              ],
+            }],
+          };
+        }
+        throw new Error(`unexpected method ${method}`);
+      });
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(Array.isArray(parsed) ? replies : replies[0]));
+    });
+  });
+
+  await new Promise<void>(r => rpcServer.listen(0, "127.0.0.1", r));
+  const rpcUrl = `http://127.0.0.1:${(rpcServer.address() as { port: number }).port}`;
+  const fundingCache = createNodeFundingCache({ reuseBindingsAcrossBlocks: true });
+  fundingCache.bindings!.set(`${tokenIn1}:${executor}`, { slot: slot1, mask: (1n << 256n) - 1n });
+
+  const client = new NodeStrictClient({
+    timeoutMs: 5_000,
+    executor,
+    executorRuntimeCode: code,
+    simulationMethod: "eth_simulateV1",
+    tracePolicy: "forbid",
+    fundingCache,
+    batchTopLevelV1: true,
+  });
+
+  try {
+    const mkReq = (target: string): StrictSimulateRequest => ({
+      rpcUrl,
+      blockNumber: 100,
+      sourcePin: { blockHash, chainId: 1, stateRoot },
+      from: executor,
+      to: target,
+      data: "0x12345678",
+      callerMode: "impersonated-call-frame",
+      transactionOrigin: origin,
+      tokenDeals: [{ token: tokenIn1, to: executor, amount: "500" }],
+      observeTokenBalances: [
+        { token: tokenIn1, account: executor },
+        { token: tokenOut, account: executor },
+      ],
+    });
+    const [rA, rB, rC] = await Promise.all([
+      client.strictSimulate(mkReq(targetA)),
+      client.strictSimulate(mkReq(targetB)),
+      client.strictSimulate(mkReq(targetC)),
+    ]);
+    assert.equal(rA.success, true);
+    assert.equal(rA.output, toBeHex(1111n, 32));
+    assert.equal(rB.success, true);
+    assert.equal(rB.output, toBeHex(2222n, 32));
+    assert.equal(rC.success, true);
+    assert.equal(rC.output, toBeHex(3333n, 32));
+    assert.equal(batchedSimCalls, 1, "all 3 compatible concurrent credit probes must coalesce into 1 batched eth_simulateV1");
+    assert.equal(standaloneSimCalls, 1, "only the 1 sentinel item must fall back to standalone simulateNodeTopLevelV1");
+  } finally {
+    await client.closeAndDrain();
+    await new Promise<void>(r => rpcServer.close(() => r()));
+  }
 });

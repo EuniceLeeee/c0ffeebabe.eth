@@ -269,7 +269,7 @@ async function main(): Promise<void> {
       [{ executor: WALLET }, "identity-mismatch"],
       [{ firstTargetBlock: 102, lastTargetBlock: 351 }, "target-outside-window"],
       [{ lastTargetBlock: 351 }, "invalid-permit"],
-      [{ maxBlocks: 2501, lastTargetBlock: 2601 }, "invalid-permit"],
+      [{ maxBlocks: 3001, lastTargetBlock: 3101 }, "invalid-permit"],
       [{ startedAtMs: NOW + 1 }, "expired"],
       [{ deadlineAtMs: NOW }, "expired"],
       [{ deadlineAtMs: NOW + 12 * 60 * 60 * 1000 }, "invalid-permit"],

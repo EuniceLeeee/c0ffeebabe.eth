@@ -1,7 +1,6 @@
 {
-  "type": "familyModule",
+  "type": "vaultMintBurn",
   "source": {
-    "eventTopic0": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
     "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
     "inputs": [
       "0x6145d1b7",
@@ -10,6 +9,31 @@
     ],
     "outputs": [
       "0x6145d1b7"
-    ]
+    ],
+    "call": {
+      "uintArgs": {
+        "amtArg": 0
+      }
+    },
+    "settlement": {
+      "in": {
+        "scope": "subtree",
+        "forbidZeroEmitter": false,
+        "token": "$target",
+        "from": "$sender",
+        "to": "$zero",
+        "amount": "$amtArg"
+      },
+      "out": {
+        "scope": "subtree",
+        "forbidZeroEmitter": false,
+        "notTokens": [
+          "$target"
+        ],
+        "from": "$target",
+        "to": "$sender"
+      }
+    },
+    "evidence": "xwin-withdraw"
   }
 }

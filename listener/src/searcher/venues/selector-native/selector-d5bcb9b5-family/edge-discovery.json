@@ -1,11 +1,6 @@
 {
-  "type": "familyModule",
+  "type": "eventSwap",
   "source": {
-    "eventTopic0": "0xbd99c6719f088aa0abd9e7b7a4a635d1f931601e9f304b538dc42be25d8c65c6",
-    "eventTopics": [
-      "0xbd99c6719f088aa0abd9e7b7a4a635d1f931601e9f304b538dc42be25d8c65c6",
-      "0x86c49b5d8577da08444947f1427d23ef191cfabf2c0788f93324d79e926a9302"
-    ],
     "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
     "inputs": [
       "0xd5bcb9b5",
@@ -14,6 +9,77 @@
     ],
     "outputs": [
       "0xd5bcb9b5"
-    ]
+    ],
+    "variantMode": "first",
+    "eventVariants": [
+      {
+        "topic0": "0xbd99c6719f088aa0abd9e7b7a4a635d1f931601e9f304b538dc42be25d8c65c6",
+        "topicCount": 4,
+        "dataWords": 6,
+        "addrFields": {
+          "srcTok": {
+            "ref": "topic3",
+            "allowZero": true
+          },
+          "dstTok": {
+            "ref": "data0",
+            "allowZero": true
+          }
+        },
+        "uintFields": {
+          "amountIn": "data1",
+          "amountOut": "data2"
+        },
+        "checks": [
+          {
+            "left": "$srcTok",
+            "op": "!=",
+            "right": "$dstTok"
+          }
+        ]
+      },
+      {
+        "topic0": "0x86c49b5d8577da08444947f1427d23ef191cfabf2c0788f93324d79e926a9302",
+        "topicCount": 4,
+        "dataWords": 6,
+        "addrFields": {
+          "srcTok": {
+            "ref": "topic2",
+            "allowZero": true
+          },
+          "dstTok": {
+            "ref": "topic3",
+            "allowZero": true
+          }
+        },
+        "uintFields": {
+          "amountIn": "data0",
+          "amountOut": "data1"
+        },
+        "checks": [
+          {
+            "left": "$srcTok",
+            "op": "!=",
+            "right": "$dstTok"
+          }
+        ]
+      }
+    ],
+    "settlement": {
+      "in": {
+        "scope": "subtree",
+        "token": "$srcTok",
+        "to": "$target",
+        "amount": "$amountIn"
+      },
+      "out": {
+        "scope": "subtree",
+        "token": "$dstTok",
+        "from": "$target",
+        "amount": "$amountOut",
+        "ethOutMode": "descendantGte"
+      }
+    },
+    "evidence": "mooniswap-swapped"
   }
 }

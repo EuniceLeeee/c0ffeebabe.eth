@@ -1,6 +1,7 @@
 import { ethers } from "ethers";
 import { RuntimeAmountProgram, type RuntimeAmountLeg } from "../../adapters/runtime-amount-program.js";
 import type { FamilyRouteDescriptor } from "./adapter-family-plugin.js";
+import { fastGetAddress, fastSameAddress } from "./address-fast.js";
 import { hashCanonical, type CanonicalValue } from "./canonical-value.js";
 
 export const RUNTIME_ERC20 = new ethers.Interface([
@@ -11,11 +12,12 @@ export const RUNTIME_ERC20 = new ethers.Interface([
 export const RUNTIME_WRAP = new ethers.Interface(["function withdraw(uint256)", "function deposit() payable"]);
 
 export function runtimeLeg(actionAdapterId: string, program: RuntimeAmountProgram): RuntimeAmountLeg {
-  return { actionAdapterId, program: ethers.hexlify(program.bytes()) };
+  const bytes = program.bytes();
+  return { actionAdapterId, program: `0x${Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("hex")}` };
 }
 export function runtimeExecutor(executor: string, ...forbidden: string[]): string {
-  const actor = ethers.getAddress(executor);
-  if (actor === ethers.ZeroAddress || forbidden.some(x => ethers.getAddress(x) === actor)) {
+  const actor = fastGetAddress(executor);
+  if (actor === ethers.ZeroAddress || forbidden.some(x => fastSameAddress(x, actor))) {
     throw new Error("runtime invalid executor");
   }
   return actor;

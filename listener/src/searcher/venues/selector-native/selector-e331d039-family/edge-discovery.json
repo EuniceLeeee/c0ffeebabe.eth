@@ -1,7 +1,6 @@
 {
-  "type": "familyModule",
+  "type": "eventSwap",
   "source": {
-    "eventTopic0": "0xbd99c6719f088aa0abd9e7b7a4a635d1f931601e9f304b538dc42be25d8c65c6",
     "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
     "inputs": [
       "0xe331d039",
@@ -10,6 +9,50 @@
     ],
     "outputs": [
       "0xe331d039"
-    ]
+    ],
+    "event": {
+      "topic0": "0xbd99c6719f088aa0abd9e7b7a4a635d1f931601e9f304b538dc42be25d8c65c6",
+      "topicCount": 4,
+      "dataWords": 6,
+      "addrFields": {
+        "srcTok": {
+          "ref": "topic3",
+          "allowZero": true
+        },
+        "dstTok": {
+          "ref": "data0",
+          "allowZero": true
+        }
+      },
+      "uintFields": {
+        "amountIn": "data1",
+        "amountOut": "data2"
+      },
+      "checks": [
+        {
+          "left": "$srcTok",
+          "op": "!=",
+          "right": "$dstTok"
+        }
+      ]
+    },
+    "settlement": {
+      "in": {
+        "scope": "subtree",
+        "token": "$srcTok",
+        "to": "$target",
+        "amount": "$amountIn",
+        "tolerance": "2"
+      },
+      "out": {
+        "scope": "subtree",
+        "token": "$dstTok",
+        "from": "$target",
+        "amount": "$amountOut",
+        "tolerance": "2",
+        "ethOutMode": "descendantGte"
+      }
+    },
+    "evidence": "mooniswap-swapped"
   }
 }

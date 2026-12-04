@@ -378,12 +378,27 @@ export class LivePricingContinuationStore {
   private pointer: JournalPointer | null = null;
   private source: EffectiveMidSnapshot["source"] | null = null;
   private readonly acceptedIdentities: ReadonlySet<string>;
+  private readonly allowCrossIdentityRead: boolean;
   constructor(private readonly directory: string, readonly identity: string,
-    compatibleIdentity?: string | readonly string[]) {
+    compatibleIdentity?: string | readonly string[] | { readonly allowCrossIdentityRead?: boolean },
+    options?: { readonly allowCrossIdentityRead?: boolean }) {
     assert(isAbsolute(directory) && /^[a-f0-9]{64}$/.test(identity), "invalid live continuation location");
-    const previous = typeof compatibleIdentity === "string" ? [compatibleIdentity] : compatibleIdentity ?? [];
+    const isCompatOptions =
+      compatibleIdentity !== undefined &&
+      typeof compatibleIdentity !== "string" &&
+      !Array.isArray(compatibleIdentity);
+    const compatList = isCompatOptions ? undefined : (compatibleIdentity as string | readonly string[] | undefined);
+    const resolvedOptions = isCompatOptions
+      ? (compatibleIdentity as { readonly allowCrossIdentityRead?: boolean })
+      : options;
+    const previous = typeof compatList === "string" ? [compatList] : compatList ?? [];
     assert(previous.every(value => /^[a-f0-9]{64}$/.test(value)), "invalid compatible continuation identity");
     this.acceptedIdentities = new Set([identity, ...previous]);
+    this.allowCrossIdentityRead = resolvedOptions?.allowCrossIdentityRead === true;
+  }
+  private acceptsIdentity(candidate: unknown): candidate is string {
+    return typeof candidate === "string" && /^[a-f0-9]{64}$/.test(candidate) &&
+      (this.allowCrossIdentityRead || this.acceptedIdentities.has(candidate));
   }
   private async privatePath(path: string, directory: boolean) {
     const stat = await lstat(path);
@@ -443,7 +458,7 @@ export class LivePricingContinuationStore {
       assert(current.version === 2, "invalid continuation pointer version");
       pointer = current.pointer;
       if (!pointer) return null; // Explicit fresh round, even if an old v1 file remains.
-      assert(pointer.version === 2 && this.acceptedIdentities.has(pointer.identity), "live continuation is incompatible");
+      assert(pointer.version === 2 && this.acceptsIdentity(pointer.identity), "live continuation is incompatible");
     } else {
       if (!await this.exists("latest.bin")) return null;
       const old = await this.decode("latest.bin");
@@ -463,7 +478,7 @@ export class LivePricingContinuationStore {
       data = { ...seed, pricing: baseline.pricing };
     } else data = legacy ?? (await this.decode(pointer.baseline.file, pointer.baseline.digest)).value;
     assert(data.version === 1 && data.identity === pointer.baseline.identity &&
-      this.acceptedIdentities.has(data.identity),
+      this.acceptsIdentity(data.identity),
       "live continuation is incompatible; use fresh-prices explicitly");
     assert(data.pricing.pricing.effectiveMids?.complete && data.startup.version === 1 && data.simRejects?.version === 1,
       "live continuation is incomplete");
@@ -475,7 +490,7 @@ export class LivePricingContinuationStore {
     while (head) {
       assert(Number.isSafeInteger(head.sequence) && head.sequence > 0, "invalid continuation sequence");
       const record = (await this.decode(head.file, head.digest)).value;
-      assert(record.version === 2 && this.acceptedIdentities.has(record.identity) && record.sequence === head.sequence &&
+      assert(record.version === 2 && this.acceptsIdentity(record.identity) && record.sequence === head.sequence &&
         (chain.length !== 0 || record.identity === pointer.identity) &&
         record.baseline === sha(JSON.stringify(pointer.baseline)) &&
         (record.previous === null ? head.sequence === 1 : record.previous.sequence === head.sequence - 1),

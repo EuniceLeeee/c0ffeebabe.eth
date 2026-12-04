@@ -259,7 +259,11 @@ export function buildDryRunEnvironment({
     SEARCHER_EAGER_STATE_BACKEND: '0',
     SEARCHER_BLOCKSCAN_EAGER_STATE_BACKEND: '0',
     SEARCHER_STARTUP_BATCH_PROBE: '1',
-    SEARCHER_STARTUP_BATCH_HOT_ITEMS_PER_CALL: '10',
+    SEARCHER_STARTUP_BATCH_HOT_ITEMS_PER_CALL: '14',
+    SEARCHER_STARTUP_BATCH_HOT_CALLS_PER_SIM: '1',
+    SEARCHER_STARTUP_BATCH_COLD_ITEMS_PER_CALL: '18',
+    SEARCHER_STARTUP_BATCH_COLD_CALLS_PER_SIM: '2',
+    SEARCHER_SQL_TOPOLOGY_CACHE_FILE: join(runsDir, 'price-continuation', 'topology-fold-cache.json'),
     SEARCHER_SOLVER_BATCH_PROBE: '1',
     SEARCHER_BLOCKSCAN_SOLVER_PARALLEL_COARSE: '0',
     SEARCHER_BLOCKSCAN_STATE_RPC_BATCH_CONCURRENCY: '8',
@@ -280,7 +284,7 @@ export function buildDryRunEnvironment({
     SEARCHER_BLOCKSCAN_EFFECTIVE_WETH_INPUT: wethInput,
     SEARCHER_BLOCKSCAN_EFFECTIVE_AMOUNT_CASCADE_ENABLED: '0',
     SEARCHER_BLOCKSCAN_N_MINUS_ONE_FALLBACK: '0',
-    SEARCHER_BLOCKSCAN_MAX_CANDIDATES: '32',
+    SEARCHER_BLOCKSCAN_MAX_CANDIDATES: '100',
     SEARCHER_BLOCKSCAN_REFINE_CANDIDATES: '512',
     SEARCHER_BLOCKSCAN_SINGLE_FUNDING_ENABLED: '1',
     SEARCHER_BLOCKSCAN_MIN_SPREAD_BPS: '10',
@@ -383,6 +387,50 @@ function seedBindingsCacheFromContinuation(continuationDir, destBindingsCache) {
   }
 }
 
+function seedBindingsCacheFromPriorRunCaches(runsDir, destBindingsCache) {
+  let entries;
+  try {
+    entries = readdirSync(runsDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  const priorRunDirs = entries
+    .filter((e) => e.isDirectory() && e.name.startsWith('dryrun-'))
+    .map((e) => e.name)
+    .sort();
+  if (priorRunDirs.length === 0) return;
+  const merged = new Map();
+  if (existsSync(destBindingsCache)) {
+    const base = readJsonSafe(destBindingsCache);
+    if (base?.format === 'selector-program-bindings-cache/v1' && base.bindings && typeof base.bindings === 'object') {
+      for (const [k, v] of Object.entries(base.bindings)) {
+        if (v && typeof v.programKey === 'string') merged.set(k, v);
+      }
+    }
+  }
+  let added = false;
+  for (const name of priorRunDirs.slice(-6)) {
+    const candidatePath = join(runsDir, name, 'program-bindings-cache.json');
+    if (candidatePath === destBindingsCache || !existsSync(candidatePath)) continue;
+    const doc = readJsonSafe(candidatePath);
+    if (doc?.format === 'selector-program-bindings-cache/v1' && doc.bindings && typeof doc.bindings === 'object') {
+      for (const [k, v] of Object.entries(doc.bindings)) {
+        if (v && typeof v.programKey === 'string') {
+          merged.set(k, v);
+          added = true;
+        }
+      }
+    }
+  }
+  if (added && merged.size > 0) {
+    const sorted = Object.fromEntries([...merged.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+    writeJsonAtomic(destBindingsCache, {
+      format: 'selector-program-bindings-cache/v1',
+      bindings: sorted,
+    });
+  }
+}
+
 export function prepareRunDirectory({ runDir, runsDir, acceptanceInputs, resumePrices = '0' }) {
   mkdirSync(runsDir, { recursive: true, mode: 0o700 });
   mkdirSync(runDir, { recursive: true, mode: 0o700 });
@@ -392,9 +440,8 @@ export function prepareRunDirectory({ runDir, runsDir, acceptanceInputs, resumeP
   if (acceptanceInputs.programBindingsCacheFile && existsSync(acceptanceInputs.programBindingsCacheFile)) {
     copyFileSync(acceptanceInputs.programBindingsCacheFile, destBindingsCache);
   }
-  if (resumePrices === '1') {
-    seedBindingsCacheFromContinuation(continuationDir, destBindingsCache);
-  }
+  seedBindingsCacheFromPriorRunCaches(runsDir, destBindingsCache);
+  seedBindingsCacheFromContinuation(continuationDir, destBindingsCache);
   return Object.freeze({ destBindingsCache });
 }
 

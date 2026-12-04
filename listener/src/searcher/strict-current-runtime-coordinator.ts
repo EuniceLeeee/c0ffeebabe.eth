@@ -426,6 +426,7 @@ export class StrictCurrentRuntimeCoordinator
       readonly force?: boolean;
       readonly entryTokens?: ReadonlySet<string>;
       readonly ownsPaidVariant: (edge: VerifiedGraphView["edges"][number], variantId: string) => boolean;
+      readonly retainUnquotedUnchangedEdge?: (edge: VerifiedGraphView["edges"][number]) => boolean;
     };
   }): Promise<{
     readonly readyReconciled: boolean;
@@ -496,6 +497,9 @@ export class StrictCurrentRuntimeCoordinator
       weth: input.weth,
       entryTokens: input.reconcileReady.entryTokens,
       ownsPaidVariant: input.reconcileReady.ownsPaidVariant,
+      ...(input.reconcileReady.retainUnquotedUnchangedEdge
+        ? { retainUnquotedUnchangedEdge: input.reconcileReady.retainUnquotedUnchangedEdge }
+        : {}),
     });
     input.onVerifiedEffectiveRestore?.(reconciled.snapshot, graph);
     const built = buildEffectivePricingSnapshot(restoredRaw, graph, index, reconciled.snapshot, null, this.effectiveCoverageKeyCache);
@@ -1150,7 +1154,7 @@ interface ChunkedCoverageBucket {
 
 function buildFullChunkedCoverageBucket(
   codes: Uint8Array,
-  targetCode: number,
+  targetCode: number | "resolved",
   expectedEdgeKeys: readonly string[],
   encodedKeyAt: readonly string[],
 ): ChunkedCoverageBucket {
@@ -1164,7 +1168,8 @@ function buildFullChunkedCoverageBucket(
     let keys: string[] | undefined;
     let enc: string[] | undefined;
     for (let i = start; i < end; i++) {
-      if (codes[i] === targetCode) {
+      const code = codes[i]!;
+      if (targetCode === "resolved" ? code <= 1 : code === targetCode) {
         (keys ??= []).push(expectedEdgeKeys[i]!);
         (enc ??= []).push(encodedKeyAt[i]!);
       }
@@ -1185,7 +1190,7 @@ function updateChunkedCoverageBucket(
   prior: ChunkedCoverageBucket,
   dirtyChunks: ReadonlySet<number>,
   codes: Uint8Array,
-  targetCode: number,
+  targetCode: number | "resolved",
   expectedEdgeKeys: readonly string[],
   encodedKeyAt: readonly string[],
 ): ChunkedCoverageBucket {
@@ -1200,7 +1205,8 @@ function updateChunkedCoverageBucket(
     let keys: string[] | undefined;
     let enc: string[] | undefined;
     for (let i = start; i < end; i++) {
-      if (codes[i] === targetCode) {
+      const code = codes[i]!;
+      if (targetCode === "resolved" ? code <= 1 : code === targetCode) {
         (keys ??= []).push(expectedEdgeKeys[i]!);
         (enc ??= []).push(encodedKeyAt[i]!);
       }
@@ -1269,7 +1275,9 @@ interface FastEffectiveCoverageState {
   /** 0 = refreshed, 1 = carried, 2 = unavailable, 3 = unresolved */
   readonly codes: Uint8Array;
   readonly familyIncompleteCounts: Int32Array;
-  readonly resolvedIndices: readonly number[];
+  readonly refreshedIndices: readonly number[];
+  readonly resolvedBucket: ChunkedCoverageBucket;
+  readonly carriedBucket: ChunkedCoverageBucket;
   readonly unavailableBucket: ChunkedCoverageBucket;
   readonly unresolvedBucket: ChunkedCoverageBucket;
 }
@@ -1361,7 +1369,17 @@ function buildEffectivePricingSnapshot(raw: BlockScanStateSnapshot,
       previous.effectiveMids !== undefined &&
       previous.coverageByEdgeKey.size === expectedEdgeKeys.length &&
       previous.pricingProvenanceByEdgeKey?.size === expectedEdgeKeys.length;
-    const prevFast = canFastDeltaMaps && previous !== null ? fastEffectiveCoverageBySnapshot.get(previous) : undefined;
+    const forwardOrSameEffectiveSource =
+      previous?.effectiveMids !== undefined &&
+      (effectiveMids.source.number > previous.effectiveMids.source.number ||
+        (effectiveMids.source.number === previous.effectiveMids.source.number &&
+          effectiveMids.source.hash.toLowerCase() === previous.effectiveMids.source.hash.toLowerCase())) &&
+      effectiveMids.maxInputPathHops === previous.effectiveMids.maxInputPathHops &&
+      (effectiveMids.entryTokens?.length ?? 0) === (previous.effectiveMids.entryTokens?.length ?? 0) &&
+      (effectiveMids.entryTokens ?? []).every((t, idx) => t === previous.effectiveMids!.entryTokens![idx]);
+    const prevFast = canFastDeltaMaps && forwardOrSameEffectiveSource && previous !== null
+      ? fastEffectiveCoverageBySnapshot.get(previous)
+      : undefined;
     const nativeDelta = prevFast && prevFast.topo === topo && previous?.effectiveMids !== undefined
       ? effectiveNativeChangesSince(
           {
@@ -1389,7 +1407,9 @@ function buildEffectivePricingSnapshot(raw: BlockScanStateSnapshot,
     let pricingProvenanceByEdgeKey: ReadonlyMap<string, StrictPricingProvenance>;
     let codes: Uint8Array;
     let familyIncompleteCounts: Int32Array;
-    let nextResolvedIndices: number[];
+    let nextRefreshedIndices: number[];
+    let resolvedBucket: ChunkedCoverageBucket;
+    let carriedBucket: ChunkedCoverageBucket;
     let unavailableBucket: ChunkedCoverageBucket;
     let unresolvedBucket: ChunkedCoverageBucket;
     let resolvedSet: EffectiveCoverageKeySet;
@@ -1402,7 +1422,7 @@ function buildEffectivePricingSnapshot(raw: BlockScanStateSnapshot,
     if (prevFast && nativeDelta !== undefined && previous !== null) {
       codes = prevFast.codes.slice();
       familyIncompleteCounts = prevFast.familyIncompleteCounts.slice();
-      const dirtyIndexSet = new Set<number>(prevFast.resolvedIndices);
+      const dirtyIndexSet = new Set<number>(prevFast.refreshedIndices);
       for (let u = 0; u < nativeDelta.updates.length; u++) {
         const idx = indexByKey.get(nativeDelta.updates[u]![0]);
         if (idx !== undefined) dirtyIndexSet.add(idx);
@@ -1414,18 +1434,11 @@ function buildEffectivePricingSnapshot(raw: BlockScanStateSnapshot,
       const dirtyIndices = [...dirtyIndexSet].sort((a, b) => a - b);
       const covUpdates: [string, StateKeyCoverage][] = [];
       const provUpdates: [string, StrictPricingProvenance][] = [];
-      let refreshedDirty = false;
-      let carriedDirty = false;
+      const dirtyResolvedChunks = new Set<number>();
+      const dirtyCarriedChunks = new Set<number>();
       const dirtyUnavailableChunks = new Set<number>();
       const dirtyUnresolvedChunks = new Set<number>();
-      nextResolvedIndices = [];
-
-      const markBucketDirty = (code: number, chunkIdx: number) => {
-        if (code === 0) refreshedDirty = true;
-        else if (code === 1) carriedDirty = true;
-        else if (code === 2) dirtyUnavailableChunks.add(chunkIdx);
-        else dirtyUnresolvedChunks.add(chunkIdx);
-      };
+      nextRefreshedIndices = [];
 
       for (let d = 0; d < dirtyIndices.length; d++) {
         const i = dirtyIndices[d]!;
@@ -1450,7 +1463,7 @@ function buildEffectivePricingSnapshot(raw: BlockScanStateSnapshot,
           newCode = carried ? 1 : 0;
           nextProv = carried ? "carried" : "refreshed";
           nextCov = SHARED_RESOLVED_COVERAGE;
-          nextResolvedIndices.push(i);
+          if (!carried) nextRefreshedIndices.push(i);
         } else if (row?.status === "no-output" || row?.status === "unsupported" || row?.status === "disabled-for-run") {
           newCode = 2;
           nextProv = "unavailable";
@@ -1464,8 +1477,10 @@ function buildEffectivePricingSnapshot(raw: BlockScanStateSnapshot,
         if (oldCode !== newCode) {
           codes[i] = newCode;
           const chunkIdx = (i / COVERAGE_HASH_CHUNK_SIZE) | 0;
-          markBucketDirty(oldCode, chunkIdx);
-          markBucketDirty(newCode, chunkIdx);
+          if ((oldCode <= 1) !== (newCode <= 1)) dirtyResolvedChunks.add(chunkIdx);
+          if ((oldCode === 1) !== (newCode === 1)) dirtyCarriedChunks.add(chunkIdx);
+          if ((oldCode === 2) !== (newCode === 2)) dirtyUnavailableChunks.add(chunkIdx);
+          if ((oldCode === 3) !== (newCode === 3)) dirtyUnresolvedChunks.add(chunkIdx);
           if (oldCode === 3) familyIncompleteCounts[familyIndexAt[i]!]!--;
           if (newCode === 3) familyIncompleteCounts[familyIndexAt[i]!]!++;
         }
@@ -1491,19 +1506,22 @@ function buildEffectivePricingSnapshot(raw: BlockScanStateSnapshot,
       }
 
       diagnostics?.enter("coverage-key-hashes");
-      if (refreshedDirty || carriedDirty) {
-        const resolvedArr: string[] = new Array(nextResolvedIndices.length);
-        for (let k = 0; k < nextResolvedIndices.length; k++) resolvedArr[k] = expectedEdgeKeys[nextResolvedIndices[k]!]!;
-        resolvedSet = effectiveCoverageKeys(keyCache, "resolved", resolvedArr);
-      } else {
-        resolvedSet = { keys: previous.coverage.resolvedEdgeKeys, hash: previous.coverage.resolvedEdgeKeyHash };
-      }
-      refreshedSet = refreshedDirty || previous.coverage.refreshedEdgeKeys === undefined || previous.coverage.refreshedEdgeKeyHash === undefined
-        ? effectiveCoverageKeys(keyCache, "refreshed", nextResolvedIndices.filter(i => codes[i] === 0).map(i => expectedEdgeKeys[i]!))
-        : { keys: previous.coverage.refreshedEdgeKeys, hash: previous.coverage.refreshedEdgeKeyHash };
-      carriedSet = carriedDirty || previous.coverage.carriedEdgeKeys === undefined || previous.coverage.carriedEdgeKeyHash === undefined
-        ? effectiveCoverageKeys(keyCache, "carried", nextResolvedIndices.filter(i => codes[i] === 1).map(i => expectedEdgeKeys[i]!))
-        : { keys: previous.coverage.carriedEdgeKeys, hash: previous.coverage.carriedEdgeKeyHash };
+      resolvedBucket = updateChunkedCoverageBucket(
+        prevFast.resolvedBucket,
+        dirtyResolvedChunks,
+        codes,
+        "resolved",
+        expectedEdgeKeys,
+        encodedKeyAt,
+      );
+      carriedBucket = updateChunkedCoverageBucket(
+        prevFast.carriedBucket,
+        dirtyCarriedChunks,
+        codes,
+        1,
+        expectedEdgeKeys,
+        encodedKeyAt,
+      );
       unavailableBucket = updateChunkedCoverageBucket(
         prevFast.unavailableBucket,
         dirtyUnavailableChunks,
@@ -1520,19 +1538,27 @@ function buildEffectivePricingSnapshot(raw: BlockScanStateSnapshot,
         expectedEdgeKeys,
         encodedKeyAt,
       );
+      resolvedSet = resolvedBucket.set;
+      carriedSet = carriedBucket.set;
       unavailableSet = unavailableBucket.set;
       unresolvedSet = unresolvedBucket.set;
+      keyCache.resolved = resolvedSet;
+      keyCache.carried = carriedSet;
       keyCache.unavailable = unavailableSet;
       keyCache.unresolved = unresolvedSet;
+      refreshedSet = effectiveCoverageKeys(
+        keyCache,
+        "refreshed",
+        nextRefreshedIndices.map(i => expectedEdgeKeys[i]!),
+      );
     } else {
-      const resolvedEdgeKeys: string[] = [];
-      const refreshedEdgeKeys: string[] = [], carriedEdgeKeys: string[] = [];
+      const refreshedEdgeKeys: string[] = [];
       const priorEffectiveRows = canFastDeltaMaps ? previous!.effectiveMids!.rows : undefined;
       const mutCoverage = canFastDeltaMaps ? new Map(previous!.coverageByEdgeKey) : new Map<string, StateKeyCoverage>();
       const mutProvenance = canFastDeltaMaps ? new Map(previous!.pricingProvenanceByEdgeKey!) : new Map<string, StrictPricingProvenance>();
       codes = new Uint8Array(expectedEdgeKeys.length);
       familyIncompleteCounts = new Int32Array(allFamilyIds.length);
-      nextResolvedIndices = [];
+      nextRefreshedIndices = [];
       for (let i = 0; i < expectedEdgeKeys.length; i++) {
         const key = expectedEdgeKeys[i]!;
         const row = currentRows.get(key);
@@ -1557,11 +1583,12 @@ function buildEffectivePricingSnapshot(raw: BlockScanStateSnapshot,
               row.effectiveMid === null || !Number.isFinite(row.effectiveMid) || row.effectiveMid <= 0) {
             throw new Error(`invalid effective pricing row: ${key}`);
           }
-          resolvedEdgeKeys.push(key);
-          nextResolvedIndices.push(i);
           const carried = effectiveMidRowCarried(effectiveMids, row);
           codes[i] = carried ? 1 : 0;
-          (carried ? carriedEdgeKeys : refreshedEdgeKeys).push(key);
+          if (!carried) {
+            nextRefreshedIndices.push(i);
+            refreshedEdgeKeys.push(key);
+          }
           mutProvenance.set(key, carried ? "carried" : "refreshed");
           mutCoverage.set(key, SHARED_RESOLVED_COVERAGE);
         } else if (row?.status === "no-output" || row?.status === "unsupported" || row?.status === "disabled-for-run") {
@@ -1582,15 +1609,19 @@ function buildEffectivePricingSnapshot(raw: BlockScanStateSnapshot,
         if (familyIncompleteCounts[f]! > 0) incompleteFamilyIds.push(allFamilyIds[f]!);
       }
       diagnostics?.enter("coverage-key-hashes");
-      resolvedSet = effectiveCoverageKeys(keyCache, "resolved", resolvedEdgeKeys);
+      resolvedBucket = buildFullChunkedCoverageBucket(codes, "resolved", expectedEdgeKeys, encodedKeyAt);
+      carriedBucket = buildFullChunkedCoverageBucket(codes, 1, expectedEdgeKeys, encodedKeyAt);
       unavailableBucket = buildFullChunkedCoverageBucket(codes, 2, expectedEdgeKeys, encodedKeyAt);
       unresolvedBucket = buildFullChunkedCoverageBucket(codes, 3, expectedEdgeKeys, encodedKeyAt);
+      resolvedSet = resolvedBucket.set;
+      carriedSet = carriedBucket.set;
       unavailableSet = unavailableBucket.set;
       unresolvedSet = unresolvedBucket.set;
+      keyCache.resolved = resolvedSet;
+      keyCache.carried = carriedSet;
       keyCache.unavailable = unavailableSet;
       keyCache.unresolved = unresolvedSet;
       refreshedSet = effectiveCoverageKeys(keyCache, "refreshed", refreshedEdgeKeys);
-      carriedSet = effectiveCoverageKeys(keyCache, "carried", carriedEdgeKeys);
     }
 
     diagnostics?.enter("snapshot-publication");
@@ -1626,7 +1657,9 @@ function buildEffectivePricingSnapshot(raw: BlockScanStateSnapshot,
       topo,
       codes,
       familyIncompleteCounts,
-      resolvedIndices: nextResolvedIndices,
+      refreshedIndices: nextRefreshedIndices,
+      resolvedBucket,
+      carriedBucket,
       unavailableBucket,
       unresolvedBucket,
     });

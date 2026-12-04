@@ -121,6 +121,8 @@ export function createBlockScanStartupExecutionPreflight(input: {
       sessionFor(edge: TokenEdge): StartupQuoteLegSession;
       /** Transport batching hint for Family each-block refreshes. */
       lane?: "each-block";
+      /** True during steady-state incremental block refreshes; false/omitted during cold prewarm. */
+      steadyState?: boolean;
     }): Promise<StartupEffectiveQuote | undefined> {
       const maxInputPathHops = effectiveInputPathHops(work.maxInputPathHops);
       usePolicy(maxInputPathHops);
@@ -200,6 +202,7 @@ export function createBlockScanStartupExecutionPreflight(input: {
           amount: rootAmount,
           legs: [...prefixLegs, targetLeg],
           ...(work.lane === undefined ? {} : { lane: work.lane }),
+          ...(work.steadyState === true ? { steadyState: true } : {}),
         });
       const trialRuns = compiledTrials.length === 0
         ? []

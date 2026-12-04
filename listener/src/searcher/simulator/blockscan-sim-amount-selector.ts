@@ -68,6 +68,7 @@ export function createBlockScanSimAmountSelector(input: {
   const routes = new WeakMap<object, {
     legs: Array<import("../../adapters/runtime-amount-program.js").RuntimeAmountLeg & { tokenIn: string; tokenOut: string }> | null;
     legsJson: string; unsupported: number | null;
+    recipes: readonly (string | undefined)[];
     settlement: ReturnType<typeof prepareRuntimeSettlement>;
     callbackRejectedAtSeed: boolean;
     hintTrial: boolean;
@@ -114,13 +115,34 @@ export function createBlockScanSimAmountSelector(input: {
             };
             const recipes=plan.tokenPath.edges.map(recipeFor);
             const legs = input.runtimeAmounts === false || !session.buildRuntimeAmountLeg ? null : plan.tokenPath.edges.map((edge,index) => {
+              let creditRuntimeRate: { readonly amountIn: bigint; readonly amountOut: bigint } | undefined;
+              if (edge.edgeKind === "credit" || edge.leavesStandingPosition) {
+                const snap = input.effectiveMids;
+                const row = edge.canonicalEdgeId && snap?.complete && isDeepStrictEqual(snap.source, input.source)
+                  ? snap.rows.get(edge.canonicalEdgeId)
+                  : undefined;
+                if (row?.status === "quoted" && typeof row.amountIn === "bigint" && row.amountIn > 0n &&
+                    typeof row.amountOut === "bigint" && row.amountOut > 0n) {
+                  creditRuntimeRate = { amountIn: row.amountIn, amountOut: row.amountOut };
+                }
+              }
               const leg = session.buildRuntimeAmountLeg({ edge, executor: input.executor, runtimeEvidence: opts.runtimeEvidence ?? [],
-                variantId:recipes[index] });
+                variantId:recipes[index],
+                ...(creditRuntimeRate === undefined ? {} : { creditRuntimeRate }) });
               return leg === null ? null : { ...leg, tokenIn: edge.tokenIn, tokenOut: edge.tokenOut };
             });
             const runtimeLegs = legs !== null && legs.every(leg => leg !== null) ? legs : null;
-            if(hintTrial&&!runtimeLegs)throw Error("historical screen requires current runtime amount legs");
+            const creditOnlyRuntimeGap =
+              legs !== null &&
+              plan.tokenPath.edges.some((edge) => edge.edgeKind === "credit" || edge.leavesStandingPosition) &&
+              plan.tokenPath.edges.every(
+                (edge, index) => legs[index] !== null || edge.edgeKind === "credit" || edge.leavesStandingPosition,
+              );
+            if (hintTrial && !runtimeLegs && !creditOnlyRuntimeGap) {
+              throw Error("historical screen requires current runtime amount legs");
+            }
             prepared = { callbackRejectedAtSeed: false, hintTrial, legs: runtimeLegs, legsJson: JSON.stringify(runtimeLegs), unsupported: legs?.filter(leg => leg === null).length ?? null,
+              recipes,
               settlement: hintTrial || input.callbackSettlement === false || !runtimeLegs ||
                 !runtimeLegs.at(-1)?.settlement?.deferredInput ||
                 plan.tokenPath.edges.some(edge => session.blocksPrefixInversion(edge)) ? null : prepareRuntimeSettlement({
@@ -137,10 +159,14 @@ export function createBlockScanSimAmountSelector(input: {
           input.record?.({ type: "sim_amount_construction", mode: runtimeLegs ? "runtime-actual" : "quoted",
             ...identity,
             hops: plan.tokenPath.edges.length, unsupportedLegs: prepared.unsupported, preparedHit, callbackRejectedAtSeed: prepared.callbackRejectedAtSeed, queueMs, preparationMs: performance.now() - quoteStart });
+          const creditDebtBps = session.creditDebtBpsCandidates?.({ edges: plan.tokenPath.edges }).find((bps) => bps > 0n);
           const propagated = runtimeLegs ? null : await propagateAmountsWithRawOutputs(plan.tokenPath, amount, controlledState, {
             executor: input.executor, strictSession: session, runtimeEvidence: opts.runtimeEvidence ?? [],
-            executionVariantForEdge:edge=>session.needsPublishedExecutionVariant?.(edge)?
-              publishedSolverVariant(input.effectiveMids,input.source,edge):undefined,
+            ...(creditDebtBps !== undefined ? { fluidDebtBps: creditDebtBps } : {}),
+            executionVariantForEdge: (edge, index) =>
+              session.needsPublishedExecutionVariant?.(edge)
+                ? (prepared.recipes[index] ?? publishedSolverVariant(input.effectiveMids, input.source, edge))
+                : undefined,
             adapterWorkControl: control, safetyBps: opts.quoteSafetyBps ?? 10000n,
             toleranceRawUnits: tolerance, shouldStop: () => control.signal.aborted,
             onExactCall: () => { if (opts.timing) opts.timing.hopExactCalls++; },

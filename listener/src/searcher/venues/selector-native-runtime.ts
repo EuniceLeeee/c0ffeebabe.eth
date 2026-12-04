@@ -1,5 +1,6 @@
 import {selectorExecutionPrograms,selectorProgramProjection,findExecutionProgram} from "./selector-program-role.js";
-import { FunctionFragment, Interface, getAddress, MaxUint256, ZeroAddress } from "ethers";
+import { FunctionFragment, Interface, MaxUint256, ZeroAddress } from "ethers";
+import { fastGetAddress, fastLowerAddress, fastSameAddress } from "./address-fast.js";
 import { assertExecutionRounding } from "../../shared/executor/amount-rounding.js";
 import { compileDeclarativeReadFlow } from "./declarative-read-flow.js";
 import { compileDeclarativeValues, validateDeclarativeStatements } from "./declarative-values.js";
@@ -31,7 +32,18 @@ export interface SelectorNativeBindingProof {
  readonly stage:"binding"|"complete"|"unavailable";
  readonly bound?:Data;readonly reason?:string;
 }
-const same=(a:string,b:string)=>getAddress(a)===getAddress(b);
+const same=fastSameAddress;
+const fragmentMetaCache=new Map<string,{readonly selector:string;readonly sighash:string}>();
+function cachedFragmentMeta(signature:string):{readonly selector:string;readonly sighash:string}{
+ let meta=fragmentMetaCache.get(signature);
+ if(!meta){
+  const fn=FunctionFragment.from(signature);
+  meta={selector:fn.selector,sighash:fn.format('sighash')};
+  if(fragmentMetaCache.size>=4096)fragmentMetaCache.clear();
+  fragmentMetaCache.set(signature,meta);
+ }
+ return meta;
+}
 const cleanFrozen=new WeakSet<object>();
 const clean=(v:any):any=>{
  if(!v||typeof v!=='object')return v;
@@ -60,7 +72,7 @@ const hash=(v:any)=>hashCanonical(clean(v));
  * require balance observations which the ERC20 execution backend cannot prove. */
 export function selectorNativeHasNonFungibleFlow(candidate:SelectorNativeBindingCandidate,assets:Data=candidate.scope):boolean {
  if(candidate.candidateKind!=="selector-native-execution")return false;
- const tokens=[assets.tokenIn,assets.tokenOut].filter((v):v is string=>typeof v==='string').map(v=>getAddress(v).toLowerCase());
+ const tokens=[assets.tokenIn,assets.tokenOut].filter((v):v is string=>typeof v==='string').map(v=>fastLowerAddress(v));
  return candidate.census.tokenFlows.some(flow=>flow.standard!=='erc20'&&tokens.includes(flow.token.toLowerCase())&&BigInt(flow.amount)>0n);
 }
 function valueDocument(...sources:readonly (Data|undefined)[]):Data {
@@ -87,10 +99,16 @@ export function createSelectorNativeRuntime(definition:SelectorNativeExecutionDe
  const options=runtimeMath?{math:runtimeMath}:{};
  const signed=program.runtimeEvidence?compileSignedBlockEvidence(family,program.runtimeEvidence,values):undefined;
  const abi=new Interface([definition.signature]);
+ const defSignatureSighash=cachedFragmentMeta(definition.signature).sighash;
+ const staticExecution:DeclarativeConversionExecution|undefined=program.execution
+  ?(program.quoteOutput
+    ?Object.freeze({...program.execution,quoteOutput:program.quoteOutput}) as DeclarativeConversionExecution
+    :program.execution as DeclarativeConversionExecution)
+  :undefined;
  function bindingEnvironment(candidate:SelectorNativeBindingCandidate,source:CanonicalSource,executor:string,transactionOrigin?:string,executionRoundingRawUnits=0n):Data {
-  assertDeclarativeExecutionSource(source);getAddress(executor);
+  assertDeclarativeExecutionSource(source);fastGetAddress(executor);
   assertExecutionRounding(executionRoundingRawUnits);
-  if(transactionOrigin!==undefined)getAddress(transactionOrigin);
+  if(transactionOrigin!==undefined)fastGetAddress(transactionOrigin);
   if(candidate.candidateKind==='selector-native-source-identity'){
    if(!definition.directState||!program.execution||flow||stateAuthority||signed||instanceReads)throw Error('source identity execution cannot run legacy binding');
    if(!findExecutionProgram(definition,key))throw Error('source identity execution must target declared execution program');
@@ -150,7 +168,7 @@ export function createSelectorNativeRuntime(definition:SelectorNativeExecutionDe
    // neither is permission to silently replace the other's asset identity.
    for(const side of ['tokenIn','tokenOut'] as const){
     if(scope[side]!==undefined&&explicit[side]!==undefined&&!same(scope[side],explicit[side]))throw new Error('observed token differs from execution parameter binding');
-    if(descriptor[side]!==undefined)descriptor[side]=getAddress(descriptor[side]).toLowerCase();
+    if(descriptor[side]!==undefined)descriptor[side]=fastLowerAddress(descriptor[side]);
     const idKey=`${side}Id` as 'tokenInId'|'tokenOutId';
     const ids=[scope[idKey],explicit[idKey]].filter(v=>v!==undefined).map(v=>normalizeSelectorExecutionAsset({address:descriptor[side]??candidate.target,id:v}).id!);
     if(new Set(ids).size>1)throw new Error('observed token id differs from execution parameter binding');
@@ -160,7 +178,7 @@ export function createSelectorNativeRuntime(definition:SelectorNativeExecutionDe
     if(scope[field]!==undefined&&explicit[field]!==undefined&&String(scope[field])!==String(explicit[field]))throw new Error(`observed ${field} differs from execution parameter binding`);
     if(descriptor[field]!==undefined)descriptor[field]=String(descriptor[field]);
    }
-   descriptor.target=getAddress(descriptor.target).toLowerCase();
+   descriptor.target=fastLowerAddress(descriptor.target);
    return descriptor;
   }
   const factsValue=values.evaluate(projection?.facts??{}, {...env,binding});
@@ -178,7 +196,7 @@ export function createSelectorNativeRuntime(definition:SelectorNativeExecutionDe
  function progress(candidate:SelectorNativeBindingCandidate,source:CanonicalSource,executor:string,transactionOrigin:string|undefined,rounds:readonly (readonly AdapterRequestResult[])[],executionRoundingRawUnits=0n):Data {
   const env=bindingEnvironment(candidate,source,executor,transactionOrigin,executionRoundingRawUnits);let binding:unknown=env.sourceParameters??{},used=0;
   const dependencies=new Set<string>([candidate.target]);
-  const note=(requests:readonly AdapterRequest[])=>requests.forEach(request=>{if('to'in request&&typeof request.to==='string')dependencies.add(getAddress(request.to).toLowerCase());if('address'in request&&typeof request.address==='string')dependencies.add(getAddress(request.address).toLowerCase());});
+  const note=(requests:readonly AdapterRequest[])=>requests.forEach(request=>{if('to'in request&&typeof request.to==='string')dependencies.add(fastLowerAddress(request.to));if('address'in request&&typeof request.address==='string')dependencies.add(fastLowerAddress(request.address));});
   function readFlow(compiled:NonNullable<typeof flow>,scope:Data,requireRead:boolean,trackPricingDependencies=true):Data{
    const bound=compiled.start(scope as any);if(trackPricingDependencies)note(bound.requests);
    if(requireRead&&!bound.requests.some(request=>request.required!==false))
@@ -232,7 +250,7 @@ export function createSelectorNativeRuntime(definition:SelectorNativeExecutionDe
   const current=progress(candidate,source,executor,transactionOrigin,rounds,executionRoundingRawUnits);
   const proof=(more:readonly (readonly AdapterRequestResult[])[]):SelectorNativeBindingProof=>{
    const state=progress(candidate,source,executor,transactionOrigin,more,executionRoundingRawUnits);
-   return freezeSelectorNative({source,executor:getAddress(executor).toLowerCase(),...(transactionOrigin?{transactionOrigin:getAddress(transactionOrigin).toLowerCase()}:{}),executionRoundingRawUnits,rounds:more,
+   return freezeSelectorNative({source,executor:fastLowerAddress(executor),...(transactionOrigin?{transactionOrigin:fastLowerAddress(transactionOrigin)}:{}),executionRoundingRawUnits,rounds:more,
     stage:state.bound?'complete':'binding',...(state.bound?{bound:state.bound}:{})});
   };
   if(current.bound)return {requirements:{transports:[]} as RequestRequirements,requests:[] as readonly AdapterRequest[],decode(results:readonly AdapterRequestResult[]){if(results.length)throw new Error('unexpected static binding evidence');return proof(rounds);}};
@@ -253,7 +271,7 @@ export function createSelectorNativeRuntime(definition:SelectorNativeExecutionDe
   for(const d of rows){
    if(program.routes?.allowedDirections&&!program.routes.allowedDirections.includes(d.id))continue;
    if(d.enabled!==undefined&&resources.evaluate(d.enabled,env)!==true)continue;
-   const tokenIn=getAddress(resources.evaluate(d.tokenIn,env)),tokenOut=getAddress(resources.evaluate(d.tokenOut,env));
+   const tokenIn=fastGetAddress(resources.evaluate(d.tokenIn,env)),tokenOut=fastGetAddress(resources.evaluate(d.tokenOut,env));
    if(same(tokenIn,tokenOut))throw new Error('execution route has identical assets');
    const executionAssets=d.executionAssets?resources.evaluate(d.executionAssets,env):undefined;
    const matchesSide=(descToken:unknown,graphToken:string,assetKind:unknown)=>
@@ -309,7 +327,7 @@ export function createSelectorNativeRuntime(definition:SelectorNativeExecutionDe
   if(new Set(result.map(r=>r.direction)).size!==result.length)throw new Error('duplicate execution direction');return result;
  }
  function execution(candidate?:SelectorNativeBindingCandidate):DeclarativeConversionExecution {
-  if(program.execution)return {...program.execution,...(program.quoteOutput?{quoteOutput:program.quoteOutput}:{})} as DeclarativeConversionExecution;
+  if(staticExecution)return staticExecution;
   if(!candidate||candidate.candidateKind!=="selector-native-execution")throw new Error('parameter execution requires an observed call binding');
   const args:Data[]=JSON.parse(JSON.stringify(candidate.arguments));
   for(const parameter of program.parameters??[]){
@@ -329,12 +347,13 @@ export function createSelectorNativeRuntime(definition:SelectorNativeExecutionDe
   assertExecutionEntry(env,execution(candidate),candidate.target);
  }
  function assertExecutionEntry(env:Data,decl:DeclarativeConversionExecution,target:string):void {
-  const matches=new Set<string>(),signature=FunctionFragment.from(definition.signature).format('sighash');
+  const matches=new Set<string>(),signature=defSignatureSighash;
   const context={...env,recipient:env.executor,minAmountOut:1n,directSettlement:false,externalRecipient:false,fundedSettlement:true,deferredSettlement:false};
-  function visit(v:any):void {if(!v||typeof v!=='object')return;if(Array.isArray(v)){v.forEach(visit);return;}if(v.op){visit(values.evaluate(v,context));return;}
+  function visit(v:any):void {if(!v||typeof v!=='object')return;if(Array.isArray(v)){for(let i=0;i<v.length;i++)visit(v[i]);return;}if(v.op){visit(values.evaluate(v,context));return;}
    if(v.when!==undefined&&values.evaluate(v.when,context)!==true)return;
-   if(v.signature!==undefined&&v.target!==undefined&&v.static!==true){const fn=FunctionFragment.from(values.evaluate(v.signature,context));if(fn.selector===definition.selector&&fn.format('sighash')===signature)matches.add(getAddress(values.evaluate(v.target,context)));}
-   for(const[field,child]of Object.entries(v))if(!['preflight','quoteOutput','callback','settlement','effects'].includes(field)&&v.static!==true)visit(child);
+   if(v.signature!==undefined&&v.target!==undefined&&v.static!==true){const fn=cachedFragmentMeta(values.evaluate(v.signature,context));if(fn.selector===definition.selector&&fn.sighash===signature)matches.add(fastLowerAddress(values.evaluate(v.target,context)));}
+   if(v.static===true)return;
+   for(const field in v){if(Object.hasOwn(v,field)&&field!=='preflight'&&field!=='quoteOutput'&&field!=='callback'&&field!=='settlement'&&field!=='effects')visit(v[field]);}
   }
   visit(decl.version===1?{call:decl.call}:{steps:decl.steps});
   if(matches.size!==1||!same([...matches][0]!,target))throw new Error('observed execution entry target/signature differs from parameter program');
@@ -370,7 +389,7 @@ export function createSelectorNativeRuntime(definition:SelectorNativeExecutionDe
  }
  return {key,lineage,actionId,program,values,resources,signed,requirements,environment,step,verify,execution,assertExecutionEntry,
   requiredReadRounds:(flow?.stepIds.length??0)+(stateAuthority?.stepIds.length??0)+(instanceReads?1:0)+1,simulation,decodeSimulation,ethCall,decodeEthCall,
-  dependencies(input:Data):readonly string[]{if(program.dependencies===undefined)return [];const rows=values.evaluate(program.dependencies,environment(input));if(!Array.isArray(rows))throw new Error('execution dependencies must be addresses');return rows.map((row:any)=>getAddress(row).toLowerCase());},
+  dependencies(input:Data):readonly string[]{if(program.dependencies===undefined)return [];const rows=values.evaluate(program.dependencies,environment(input));if(!Array.isArray(rows))throw new Error('execution dependencies must be addresses');return rows.map((row:any)=>fastLowerAddress(row));},
   buildRuntimeLeg:(() => {
     const memo=new WeakMap<object,Map<string,{readonly liveOpt:LiveCandidateExecutionOptimization|undefined;readonly leg:ReturnType<typeof buildDeclarativeRuntimeLeg>}>>();
     return function buildRuntimeLeg(input:Data){
@@ -379,7 +398,7 @@ export function createSelectorNativeRuntime(definition:SelectorNativeExecutionDe
       if(input.descriptor&&typeof input.descriptor==='object'&&Object.isFrozen(input.descriptor)&&
           input.settlement===undefined&&(!input.runtimeEvidence||input.runtimeEvidence.length===0)&&!program.runtimeEvidence){
         assertDeclarativeExecutionSource(input.source);
-        const key=`${String(input.route?.routeKey??'')}:${getAddress(input.executor).toLowerCase()}:${input.transactionOrigin?getAddress(input.transactionOrigin).toLowerCase():''}`;
+        const key=`${String(input.route?.routeKey??'')}:${fastLowerAddress(input.executor)}:${input.transactionOrigin?fastLowerAddress(input.transactionOrigin):''}`;
         let byKey=memo.get(input.descriptor);
         const hit=byKey?.get(key);
         if(hit&&hit.liveOpt===liveOpt)return hit.leg;

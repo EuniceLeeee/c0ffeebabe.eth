@@ -1,4 +1,5 @@
-import { FunctionFragment, Interface, ParamType, getAddress } from "ethers";
+import { FunctionFragment, Interface, ParamType } from "ethers";
+import { fastLowerAddress } from "./address-fast.js";
 import { familyId, instanceKey, routeKey, type FamilyId, type InstanceKey, type RouteKey } from "./adapter-family-identifiers.js";
 import { hashCanonical, type CanonicalValue } from "./canonical-value.js";
 
@@ -46,7 +47,7 @@ function freeze<T>(value: T): T {
 }
 function address(value: string): string {
   if (typeof value !== "string" || !/^0x[0-9a-f]{40}$/i.test(value)) fail("invalid address");
-  try { return getAddress(value).toLowerCase(); } catch { return fail("invalid address"); }
+  try { return fastLowerAddress(value); } catch { return fail("invalid address"); }
 }
 function opaque(value: unknown, field: string): string {
   if (typeof value !== "string" || value.length === 0 || value.trim() !== value || /[\u0000-\u001f]/.test(value))

@@ -1,7 +1,6 @@
 {
-  "type": "familyModule",
+  "type": "eventSwap",
   "source": {
-    "eventTopic0": "0x0874b2d545cb271cdbda4e093020c452328b24af12382ed62c4d00f5c26709db",
     "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
     "inputs": [
       "0x93316212",
@@ -11,6 +10,66 @@
     "outputs": [
       "0x93316212",
       "0xa9059cbb"
-    ]
+    ],
+    "call": {
+      "exactArgs": 3,
+      "addrArgs": {
+        "tokIn": 0,
+        "tokOut": 1,
+        "receiver": 2
+      },
+      "checks": []
+    },
+    "event": {
+      "topic0": "0x0874b2d545cb271cdbda4e093020c452328b24af12382ed62c4d00f5c26709db",
+      "topicCount": 1,
+      "dataWords": 7,
+      "matchAddr": {
+        "data0": "$receiver",
+        "data1": "$tokIn",
+        "data2": "$tokOut"
+      },
+      "uintFields": {
+        "amountIn": "data3",
+        "amountOut": "data5"
+      },
+      "checks": [
+        {
+          "left": "$tokIn",
+          "op": "!=",
+          "right": "$tokOut"
+        }
+      ]
+    },
+    "outputCheck": {
+      "equals": "$amountOut"
+    },
+    "settlement": {
+      "resolveOrder": "outFirst",
+      "afterPrevEvent": true,
+      "order": "inBeforeOutBeforeEvent",
+      "in": {
+        "scope": "tx",
+        "afterPrevEvent": true,
+        "beforeOut": true,
+        "token": "$tokIn",
+        "notFrom": [
+          "$zero",
+          "$target"
+        ],
+        "to": "$target",
+        "amount": "$amountIn"
+      },
+      "out": {
+        "scope": "subtree",
+        "afterPrevEvent": true,
+        "beforeEvent": true,
+        "token": "$tokOut",
+        "from": "$target",
+        "to": "$receiver",
+        "amount": "$amountOut"
+      }
+    },
+    "evidence": "vault-spot-prepaid-swap"
   }
 }

@@ -77,6 +77,15 @@ test('RPC catchup choice is forwarded without changing trading confirmation or l
   assert.equal(result.error, undefined);
   assert(result.commands[0].argv.join(' ').includes('--broadcast --blocks 500 --resume-prices 1 --catchup-source rpc'));
 });
+test('3000-block continuation requires the exact human confirmation', async () => {
+  const args = ['--broadcast', '--blocks', '3000', '--resume-prices', '1', '--catchup-source', 'rpc'];
+  const cancelled = await runMock({ args, answer: 'START 2500', envReadable: false });
+  assert(cancelled.error);
+  assert.equal(cancelled.commands.length, 0);
+  const started = await runMock({ args, answer: 'START 3000' });
+  assert.equal(started.error, undefined);
+  assert(started.commands[0].argv.join(' ').includes('--broadcast --blocks 3000 --resume-prices 1 --catchup-source rpc'));
+});
 test('noninteractive start cannot read credentials or connect', async () => {
   const result = await runMock({ args: ['--broadcast'], tty: false, envReadable: false });
   assert(result.error); assert.equal(result.commands.length, 0); assert.equal(result.reads.length, 1);

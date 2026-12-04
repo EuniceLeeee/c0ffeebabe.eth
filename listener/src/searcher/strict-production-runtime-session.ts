@@ -22,6 +22,7 @@ import {
 } from "./adapter-funding-runtime.js";
 import {
   buildCreditExecutionFragment,
+  buildCreditRuntimeAmountLeg,
   executeCreditRiskQuote,
   issueCreditExecutionHandle,
   prepareCreditFamilyRoutes,
@@ -729,6 +730,14 @@ export class StrictProductionRuntimeRoot {
       for (const id of quotedEdgeIds) next.add(id);
       this.#radarQuotedEdgeIds.clear();
       for (const id of next) this.#radarQuotedEdgeIds.add(id);
+    } catch { /* Diagnostic only. */ }
+  }
+
+  /** Incremental O(dirty) update of quoted SQL edge IDs for the activity radar. */
+  applyRadarQuotedEdgeDelta(added: Iterable<string>, removed: Iterable<string>): void {
+    try {
+      for (const id of removed) this.#radarQuotedEdgeIds.delete(id);
+      for (const id of added) this.#radarQuotedEdgeIds.add(id);
     } catch { /* Diagnostic only. */ }
   }
 
@@ -2016,11 +2025,33 @@ export class StrictProductionRuntimeSession {
     readonly executor: string;
     readonly runtimeEvidence: readonly RuntimeEvidence[];
     readonly settlement?: import("../adapters/runtime-amount-program.js").RuntimeSettlementRequest;
+    readonly creditRuntimeRate?: { readonly amountIn: bigint; readonly amountOut: bigint };
   }): import("../adapters/runtime-amount-program.js").RuntimeAmountLeg | null {
     this.#runtime.generationFence.assertCurrent(this.source.generation, this.source);
-    if(this.#logical&&input.variantId===undefined&&this.#logical.recipes.get(this.#logical.checked(input.edge))?.length!==1)return null;
-    const route = this.#resolve(input.edge,input.variantId);
-    if (route.kind === "credit") return null;
+    let variantId = input.variantId;
+    if (this.#logical && variantId === undefined) {
+      const selected = this.#selected(input.edge);
+      if (selected !== undefined) {
+        variantId = selected;
+      } else if (this.#logical.recipes.get(this.#logical.checked(input.edge))?.length !== 1) {
+        return null;
+      }
+    }
+    const route = this.#resolve(input.edge, variantId);
+    if (route.kind === "credit") {
+      if (input.creditRuntimeRate === undefined) return null;
+      return buildCreditRuntimeAmountLeg({
+        family: route.family,
+        route: route.handle,
+        source: this.source,
+        runtime: this.#runtime,
+        executor: input.executor,
+        runtimeEvidence: input.runtimeEvidence,
+        actionOwnership: this.#catalog,
+        creditRuntimeRate: input.creditRuntimeRate,
+        ...(input.settlement === undefined ? {} : { settlement: input.settlement }),
+      });
+    }
     return buildFamilyRuntimeAmountLeg({ family: route.family, route: route.handle,
       source: this.source, runtime: this.#runtime, executor: input.executor,
       runtimeEvidence: input.runtimeEvidence, settlement: input.settlement, actionOwnership: this.#catalog });
@@ -2085,7 +2116,7 @@ export class StrictProductionRuntimeSession {
   /** Candidate identifiers are implementation-private; their existence is not proof of settlement. */
   needsPublishedExecutionVariant(edge: TokenEdge): boolean {
     if(!this.#logical)return false;
-    this.#logical.checked(edge);return true;
+    this.#logical.checked(edge);return edge.executionVerification === "startup-simulation";
   }
   executionVariantIds(edge:TokenEdge):readonly string[]{
     if(!this.#logical){this.#resolve(edge);return [requiredCanonicalEdgeId(edge)];}

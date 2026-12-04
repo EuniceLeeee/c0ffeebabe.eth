@@ -12,6 +12,8 @@ export type StartupNodeInvocation = StartupPrefixInput & {
   source: CanonicalSource; control: AdapterWorkControl; callerAuthority: CentralCallerAuthority;
   /** Batching hint: Family each-block refreshes coalesce into their own smaller envelopes. */
   lane?: "each-block";
+  /** True during steady-state incremental block refreshes; false/omitted during cold prewarm. */
+  steadyState?: boolean;
 };
 export type StartupNodeSimulation = ((input: StartupNodeInvocation) => Promise<StartupPrefixExecutionResult & {
   simulationMs: number; nodeQueueMs: number;
@@ -114,17 +116,16 @@ export function createStartupNodeSimulation(input: {
   const coalescedByKey = new Map<string, CoalescedGroup>();
   const MAX_ENVELOPE_ITEMS = 90;
 
-  const hotItemsPerCallRaw = process.env.SEARCHER_STARTUP_BATCH_HOT_ITEMS_PER_CALL;
-  const hotItemsPerCall =
-    hotItemsPerCallRaw !== undefined && /^[1-9]\d*$/.test(hotItemsPerCallRaw)
-      ? Math.max(2, Math.min(30, Number(hotItemsPerCallRaw)))
-      : undefined;
-  // Family each-block refreshes: own coalescing group, smaller envelopes so the
-  // fixed per-block set fans out across parallel eth_simulateV1 requests.
   const boundedEnvInt = (raw: string | undefined, fallback: number, min: number, max: number) =>
     raw !== undefined && /^[1-9]\d*$/.test(raw) ? Math.max(min, Math.min(max, Number(raw))) : fallback;
-  const eachBlockItemsPerCall = boundedEnvInt(process.env.SEARCHER_EACH_BLOCK_BATCH_ITEMS_PER_CALL, 8, 2, 30);
-  const eachBlockCallsPerSim = boundedEnvInt(process.env.SEARCHER_EACH_BLOCK_BATCH_CALLS_PER_SIM, 2, 1, 3);
+  const hotItemsPerCall = boundedEnvInt(process.env.SEARCHER_STARTUP_BATCH_HOT_ITEMS_PER_CALL, 12, 2, 30);
+  const hotCallsPerSim = boundedEnvInt(process.env.SEARCHER_STARTUP_BATCH_HOT_CALLS_PER_SIM, 2, 1, 3);
+  const coldItemsPerCall = boundedEnvInt(process.env.SEARCHER_STARTUP_BATCH_COLD_ITEMS_PER_CALL, 30, 2, 30);
+  const coldCallsPerSim = boundedEnvInt(process.env.SEARCHER_STARTUP_BATCH_COLD_CALLS_PER_SIM, 3, 1, 3);
+  // Family each-block refreshes: own coalescing group, smaller envelopes so the
+  // fixed per-block set fans out across parallel eth_simulateV1 requests.
+  const eachBlockItemsPerCall = boundedEnvInt(process.env.SEARCHER_EACH_BLOCK_BATCH_ITEMS_PER_CALL, 5, 2, 30);
+  const eachBlockCallsPerSim = boundedEnvInt(process.env.SEARCHER_EACH_BLOCK_BATCH_CALLS_PER_SIM, 1, 1, 3);
   const envelopeDiagnostics = process.env.SEARCHER_STATE_LATENCY_DIAGNOSTICS === "1";
   const logEnvelope = (lane: string, source: CanonicalSource, items: readonly PendingBatchItem[],
     perCall: number | undefined, simMs: number, finishedAt: number, ok: boolean) => {
@@ -286,10 +287,20 @@ export function createStartupNodeSimulation(input: {
           coalescedByKey.delete(groupKey);
           const all = group!.items;
           const gasCalls = Math.max(1, Math.min(3, Number(group!.observed.gasLimit / 16_777_216n)));
-          const callsPerSim = eachBlock ? Math.min(gasCalls, eachBlockCallsPerSim) : gasCalls;
+          const isHotBatch =
+            !eachBlock &&
+            all.some((it) => it.invocation.steadyState === true) &&
+            all.length <= 512;
+          const callsPerSim = eachBlock
+            ? Math.min(gasCalls, eachBlockCallsPerSim)
+            : isHotBatch
+              ? Math.min(gasCalls, hotCallsPerSim)
+              : Math.min(gasCalls, coldCallsPerSim);
           const perCall = eachBlock
             ? eachBlockItemsPerCall
-            : hotItemsPerCall !== undefined && all.length <= 512 ? hotItemsPerCall : 30;
+            : isHotBatch
+              ? hotItemsPerCall
+              : coldItemsPerCall;
           const envCap = Math.min(MAX_ENVELOPE_ITEMS, callsPerSim * perCall);
           const envelopes: PendingBatchItem[][] = [];
           for (let i = 0; i < all.length; i += envCap) {

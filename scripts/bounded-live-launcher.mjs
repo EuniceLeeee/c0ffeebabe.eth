@@ -22,6 +22,7 @@ const MARKER = '/opt/MEV/.deploy-live';
 const MAX_WALLET = 200000000000000000n;
 const RESERVE = 500000000000000n;
 const WALL_MS = 12 * 60 * 60 * 1000;
+const MAX_SOURCE_BLOCKS = 3000;
 export const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 export function shaFile(file) {
   const hash = createHash('sha256'), fd = openSync(file, 'r'), chunk = Buffer.allocUnsafe(1024 * 1024);
@@ -161,7 +162,7 @@ export function parseArguments(args) {
     else if (key === '--run') run = args[++i];
     else throw new Error('unknown option');
   }
-  assert(Number.isSafeInteger(blocks) && blocks >= 1 && blocks <= 2500, 'block limit must be 1..2500');
+  assert(Number.isSafeInteger(blocks) && blocks >= 1 && blocks <= MAX_SOURCE_BLOCKS, 'block limit must be 1..3000');
   assert(typeof profile === 'string' && isAbsolute(profile), 'absolute profile required');
   assert(mode === 'supervise' ? typeof run === 'string' && isAbsolute(run) : run === undefined, 'invalid run option');
   assert(resumePrices === undefined || ['check', 'broadcast'].includes(mode), 'resume-prices is a start/check option');
@@ -235,7 +236,7 @@ export function makeRunConfig(base, profile, run, resumePrices, profitMode = 'po
 
 export class RunWindow {
   constructor({ runId, profile, blocks, balance, now, profitMode = 'positive-ev', scopedResume }) {
-    assert(Number.isSafeInteger(blocks) && blocks >= 1 && blocks <= 2500);
+    assert(Number.isSafeInteger(blocks) && blocks >= 1 && blocks <= MAX_SOURCE_BLOCKS);
     assert(['positive-ev', 'positive-gross-profit'].includes(profitMode), 'invalid profit mode');
     assert(balance > 2n * RESERVE && balance <= MAX_WALLET, 'wallet outside bounded range');
     this.blocks = blocks; this.first = null; this.last = null;

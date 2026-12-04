@@ -3,11 +3,18 @@
   "source": {
     "eventTopic0": "0xe5b754fb1abb7f01b499791d0b820ae3b6af3424ac1c59768edb53f4ec31a929",
     "eventTopics": [
+      "0xe5b754fb1abb7f01b499791d0b820ae3b6af3424ac1c59768edb53f4ec31a929",
       "0x3f693fff038bb8a046aa76d9516190ac7444f7d69cf952c4cbdc086fdef2d6fc",
       "0xbd5034ffbd47e4e72a94baa2cdb74c6fad73cb3bcdc13036b72ec8306f5a7646"
     ],
     "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
-    "inputs": ["0xdb006a75", "0x23b872dd", "0xa9059cbb"],
-    "outputs": ["0xdb006a75"]
+    "inputs": [
+      "0xdb006a75",
+      "0x23b872dd",
+      "0xa9059cbb"
+    ],
+    "outputs": [
+      "0xdb006a75"
+    ]
   }
 }

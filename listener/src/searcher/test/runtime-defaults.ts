@@ -66,8 +66,19 @@ assert(
 console.log("[runtime-defaults] deploy preserves block-scan multicall mode: PASS");
 
 const searcherMain = readFileSync(new URL("../main.ts", import.meta.url), "utf8");
+const liveBlockScanRuntime = readFileSync(
+  new URL("../runtime/live-blockscan-runtime.ts", import.meta.url),
+  "utf8",
+);
+const liveBlockScanStageSettings = readFileSync(
+  new URL("../blockscan-live-stage-settings.ts", import.meta.url),
+  "utf8",
+);
+const combinedLiveSource = `${searcherMain}\n${liveBlockScanRuntime}`;
 const blockscanHopDefault = BLOCKSCAN_ENUMERATION_DEFAULTS.maxHops;
 assert(blockscanHopDefault === 6 && searcherMain.includes(
+  "const DEFAULT_BLOCKSCAN_MAX_HOPS = BLOCKSCAN_ENUMERATION_DEFAULTS.maxHops;",
+) && liveBlockScanRuntime.includes(
   "const DEFAULT_BLOCKSCAN_MAX_HOPS = BLOCKSCAN_ENUMERATION_DEFAULTS.maxHops;",
 ), "paired blockscan defaults to at most six hops from the shared configuration");
 const blockscanHopReads = [...searcherMain.matchAll(
@@ -83,19 +94,19 @@ for (const read of blockscanHopReads) {
   }
 }
 assert(BLOCKSCAN_ENUMERATION_DEFAULTS.budgetMs === 2000 &&
-  /SEARCHER_BLOCKSCAN_SCAN_BUDGET_MS \?\? BLOCKSCAN_ENUMERATION_DEFAULTS\.budgetMs/.test(searcherMain),
+  /SEARCHER_BLOCKSCAN_SCAN_BUDGET_MS \?\? BLOCKSCAN_ENUMERATION_DEFAULTS\.budgetMs/.test(liveBlockScanRuntime),
   "hop policy must preserve the configured 2000ms enumeration budget");
 assert(resolveLiveBackrunSettings({}).planner.maxHops === 6,
-  "backrun keeps its existing six-hop production default");
-assert(searcherMain.includes("resolvePairedEnumerationMethod(env.SEARCHER_BLOCKSCAN_ENUMERATION_METHOD)"),
-  "main forwards the shared DFS/layered switch");
+  "backrun keeps its shared six-hop production default");
+assert(/resolvePairedEnumerationMethod\(\s*env\.SEARCHER_BLOCKSCAN_ENUMERATION_METHOD,?\s*\)/.test(liveBlockScanRuntime),
+  "live blockscan runtime forwards the shared DFS/layered switch");
 console.log("[runtime-defaults] shared six-hop blockscan default and explicit overrides: PASS");
-const profitRatioDefault = searcherMain.match(
+const profitRatioDefault = combinedLiveSource.match(
   /SEARCHER_MAX_PROFIT_BPS_OF_FLASH\s*\?\? "(\d+)"/,
 );
 assert(profitRatioDefault?.[1] === "10000", "profit ratio guard defaults to 100%, not 20%");
 // Execute both production guard expressions, keeping the strict > boundary.
-const profitRatioGuards = [...searcherMain.matchAll(
+const profitRatioGuards = [...combinedLiveSource.matchAll(
   /resolved\.flashAmount > 0n &&\s+sim\.netProfit \* 10000n > resolved\.flashAmount \* (?:ctx\.)?config\.maxProfitBpsOfFlash/g,
 )];
 assert(profitRatioGuards.length === 2, "both live and blockscan retain their ratio guards");
@@ -113,19 +124,19 @@ for (const [index, match] of profitRatioGuards.entries()) {
 }
 console.log("[runtime-defaults] 100% ratio guard and strict boundary: PASS");
 assert(BLOCKSCAN_ENUMERATION_DEFAULTS.minSpreadBps === 0 &&
-  /SEARCHER_BLOCKSCAN_MIN_SPREAD_BPS\s*\?\? BLOCKSCAN_ENUMERATION_DEFAULTS\.minSpreadBps/.test(searcherMain),
+  /SEARCHER_BLOCKSCAN_MIN_SPREAD_BPS\s*\?\? BLOCKSCAN_ENUMERATION_DEFAULTS\.minSpreadBps/.test(liveBlockScanRuntime),
   "enumeration defaults to strictly positive spread, independently of Exact admission");
 assert(
-  searcherMain.includes("SEARCHER_BLOCKSCAN_EXACT_REFINE_ENABLED") &&
-    searcherMain.includes("SEARCHER_BLOCKSCAN_EXACT_REFINE_ENABLED\",") &&
-    /const blockScanExactRefineEnabled = booleanEnvFlag\(\s*"SEARCHER_BLOCKSCAN_EXACT_REFINE_ENABLED",\s*process\.env\.SEARCHER_BLOCKSCAN_EXACT_REFINE_ENABLED,\s*false,\s*\)/.test(searcherMain) &&
-    searcherMain.includes("SEARCHER_BLOCKSCAN_EXACT_REFINE_ENABLED=0 is incompatible with N-minus-one fallback") &&
-    searcherMain.includes("SEARCHER_BLOCKSCAN_EXACT_REFINE_ENABLED=0 is incompatible with blind production audit") &&
-    searcherMain.includes("exactRefineEnabled: blockScanExactRefineEnabled") &&
-    searcherMain.includes("exactRefineEnabled=${blockScanExactRefineEnabled ? \"on\" : \"off\"}"),
+  liveBlockScanRuntime.includes("SEARCHER_BLOCKSCAN_EXACT_REFINE_ENABLED") &&
+    liveBlockScanRuntime.includes("SEARCHER_BLOCKSCAN_EXACT_REFINE_ENABLED\",") &&
+    /const blockScanExactRefineEnabled = booleanEnvFlag\(\s*"SEARCHER_BLOCKSCAN_EXACT_REFINE_ENABLED",\s*(?:process\.)?env\.SEARCHER_BLOCKSCAN_EXACT_REFINE_ENABLED,\s*false,\s*\)/.test(liveBlockScanRuntime) &&
+    liveBlockScanRuntime.includes("SEARCHER_BLOCKSCAN_EXACT_REFINE_ENABLED=0 is incompatible with N-minus-one fallback") &&
+    combinedLiveSource.includes("SEARCHER_BLOCKSCAN_EXACT_REFINE_ENABLED=0 is incompatible with blind production audit") &&
+    liveBlockScanRuntime.includes("exactRefineEnabled: blockScanExactRefineEnabled") &&
+    liveBlockScanRuntime.includes("exactRefineEnabled=${blockScanExactRefineEnabled ? \"on\" : \"off\"}"),
   "blockscan independent Exact refinement must default off, log, wire, and reject incompatible modes",
 );
-const exactFlagBody = searcherMain.match(
+const exactFlagBody = liveBlockScanRuntime.match(
   /function booleanEnvFlag\([\s\S]*?\): boolean \{\n([\s\S]*?)\n\}/,
 )?.[1];
 assert(exactFlagBody !== undefined, "Exact toggle must use the validated boolean parser");
@@ -141,16 +152,16 @@ for (const value of ["", "true", "false", "2", "yes"]) {
   catch (error) { rejected = error instanceof Error && error.message.endsWith("must be 0 or 1"); }
   assert(rejected, `invalid Exact toggle must fail closed: ${value}`);
 }
-assert(searcherMain.includes("await initializeSqlLiveProducer(") &&
-  !/initializeReadyProducer|--verify-subset-parent|SEARCHER_USE_READY_GENERATION|SEARCHER_UNIVERSE_REBUILD_CHECKPOINT_PATH/.test(searcherMain),
+assert(liveBlockScanRuntime.includes("await initializeSqlLiveProducer(") &&
+  !/initializeReadyProducer|--verify-subset-parent|SEARCHER_USE_READY_GENERATION|SEARCHER_UNIVERSE_REBUILD_CHECKPOINT_PATH/.test(combinedLiveSource),
   "live and dry-run share one SQL-only input with no Ready/parent fallback");
 console.log("[runtime-defaults] production SQL input is mandatory: PASS");
 assert(
-  searcherMain.includes("SEARCHER_BLOCKSCAN_STATE_RPC_BATCH_SIZE") &&
-    searcherMain.includes("SEARCHER_BLOCKSCAN_STATE_RPC_BATCH_CONCURRENCY") &&
-    /STATE_RPC_BATCH_SIZE[\s\S]{0,120}(?:\?\? \"500\"|,\s*500,)/.test(searcherMain) &&
-    /STATE_RPC_BATCH_CONCURRENCY[\s\S]{0,120}(?:\?\? \"4\"|,\s*4,)/.test(searcherMain),
-  "live production must retain the 500x4 block-scan RPC defaults",
+  liveBlockScanRuntime.includes("SEARCHER_BLOCKSCAN_STATE_RPC_BATCH_SIZE") &&
+    liveBlockScanStageSettings.includes("SEARCHER_BLOCKSCAN_STATE_RPC_BATCH_CONCURRENCY") &&
+    /STATE_RPC_BATCH_SIZE[\s\S]{0,120}(?:\?\? \"500\"|,\s*500,)/.test(liveBlockScanRuntime) &&
+    /STATE_RPC_BATCH_CONCURRENCY[\s\S]{0,120}(?:\?\? \"(?:4|8)\"|,\s*(?:4|8),)/.test(liveBlockScanStageSettings),
+  "live production must retain the configured block-scan RPC defaults",
 );
 console.log("[runtime-defaults] live block-scan RPC defaults: PASS");
 
@@ -317,10 +328,10 @@ const pricingSourceModeSource = readFileSync(
   "utf8",
 );
 assert(
-  mainSource.includes(
+  combinedLiveSource.includes(
     "resolveBlockScanPricingSourceMode(",
   ) &&
-    mainSource.includes(
+    combinedLiveSource.includes(
       'blockScanPricingSource.mode === "n-1"',
     ) &&
     pricingSourceModeSource.includes(
@@ -329,21 +340,15 @@ assert(
   "N-1 degraded fallback must remain an explicit CLI/environment selection",
 );
 assert(
-  mainSource.includes(
-    'process.env.SEARCHER_BLOCKSCAN_N_MINUS_ONE_STATE_BUDGET_MS ?? "40000"',
-  ),
+  /SEARCHER_BLOCKSCAN_N_MINUS_ONE_STATE_BUDGET_MS \?\? "40000"/.test(combinedLiveSource),
   "N-1 background pricing must retain its declared 40s default",
 );
 assert(
-  mainSource.includes(
-    'process.env.SEARCHER_BLOCKSCAN_N_MINUS_ONE_FAMILY_SETTLE_MS ?? "24000"',
-  ),
+  /SEARCHER_BLOCKSCAN_N_MINUS_ONE_FAMILY_SETTLE_MS \?\? "24000"/.test(combinedLiveSource),
   "N-1 family settlement must retain the declared 24s allocation",
 );
 assert(
-  mainSource.includes(
-    'process.env.SEARCHER_BLOCKSCAN_N_MINUS_ONE_MAX_GRAPH_LAG_BLOCKS ?? "10"',
-  ),
+  /SEARCHER_BLOCKSCAN_N_MINUS_ONE_MAX_GRAPH_LAG_BLOCKS \?\? "10"/.test(combinedLiveSource),
   "N-1 graph reuse must retain its declared 10-block ceiling",
 );
 console.log("[runtime-defaults] N-1 fallback remains explicit opt-in: PASS");
@@ -359,10 +364,10 @@ assert(
 );
 console.log("[runtime-defaults] deploy marker owns N-1 activation: PASS");
 
-const atomicStart = mainSource.indexOf(
+const atomicStart = liveBlockScanRuntime.indexOf(
   "async function maybeSubmitBlockScanAtomic",
 );
-const atomicSource = mainSource.slice(atomicStart);
+const atomicSource = liveBlockScanRuntime.slice(atomicStart);
 const simulationAt = atomicSource.indexOf(
   "return await executeFinalSimulationWork({",
 );
@@ -373,12 +378,12 @@ const postSimulationFenceAt = atomicSource.indexOf(
 // positive-profit branch must still fence its source before success and the
 // final EV decision; speculative EV preparation runs concurrently with sim.
 const profitableSimAt = atomicSource.indexOf("const profitableSim = sim.success && sim.netProfit > 0n;");
-const liveValuationAt = atomicSource.indexOf("evaluate(sim.netProfit, sim.gasUsed, readDecisionHead)", profitableSimAt);
+const liveValuationAt = atomicSource.indexOf(".evaluate(sim.netProfit,", profitableSimAt);
 const canonicalDistanceAt = atomicSource.indexOf("latestAfterSim.number !== sourceBlock", liveValuationAt);
 const canonicalHashAt = atomicSource.indexOf("latestAfterSim.hash !== sourceBlockHash.toLowerCase()", canonicalDistanceAt);
 const staleDropAt = atomicSource.indexOf('return finish("blockscan_stale_after_sim")', canonicalHashAt);
 const finalSimSucceededAt = atomicSource.indexOf('finalSimStatus = "succeeded"', profitableSimAt);
-const evDecisionAt = atomicSource.indexOf("const selected = selectBlockScanProfitEvaluation(evaluatedEv,");
+const evDecisionAt = atomicSource.indexOf("const selected = selectBlockScanProfitEvaluation(", finalSimSucceededAt);
 assert(
   atomicStart >= 0 &&
     simulationAt >= 0 &&

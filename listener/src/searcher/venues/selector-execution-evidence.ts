@@ -1,4 +1,5 @@
-import { ethers } from "ethers";
+import type { ethers } from "ethers";
+import { fastGetAddress, fastLowerAddress, fastSameAddress } from "./address-fast.js";
 import type { AdapterRequest, AdapterRequestResult, CallerRef, CanonicalSource } from "./adapter-request-program.js";
 import type { CanonicalValue } from "./canonical-value.js";
 
@@ -31,15 +32,15 @@ export function effectsProjection(
 }
 
 export function canonicalAddress(value: string): string {
-  return ethers.getAddress(value);
+  return fastGetAddress(value);
 }
 
 export function lowerAddress(value: string): string {
-  return canonicalAddress(value).toLowerCase();
+  return fastLowerAddress(value);
 }
 
 export function sameAddress(left: string, right: string): boolean {
-  return lowerAddress(left) === lowerAddress(right);
+  return fastSameAddress(left, right);
 }
 
 export function callRequest(

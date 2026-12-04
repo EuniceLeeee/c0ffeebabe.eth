@@ -1,7 +1,6 @@
 {
-  "type": "familyModule",
+  "type": "vaultMintBurn",
   "source": {
-    "eventTopic0": "0xeb5580a0908e96b78bdcb1a3c5638793b491a6073c3ff56061a069cb20581773",
     "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
     "inputs": [
       "0x26599850",
@@ -10,6 +9,33 @@
     ],
     "outputs": [
       "0x26599850"
-    ]
+    ],
+    "event": {
+      "topic0": "0xeb5580a0908e96b78bdcb1a3c5638793b491a6073c3ff56061a069cb20581773",
+      "topicCount": 3,
+      "dataWords": 1,
+      "uintFields": {
+        "amount": "data0"
+      }
+    },
+    "settlement": {
+      "in": {
+        "scope": "subtree",
+        "forbidZeroEmitter": false,
+        "notTokens": [
+          "$target"
+        ],
+        "to": "$target",
+        "amount": "$amount"
+      },
+      "out": {
+        "scope": "subtree",
+        "forbidZeroEmitter": false,
+        "token": "$target",
+        "from": "$zero",
+        "amount": "$amount"
+      }
+    },
+    "evidence": "wrapper-wrap-to"
   }
 }

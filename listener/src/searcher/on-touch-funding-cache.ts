@@ -23,6 +23,7 @@ export interface SeedVerifiedEthCallTarget {
 }
 
 export interface OnTouchFundingUnderlyingBackend extends Pick<StateBackend, "call"> {
+  getCode?(address: string, control?: StateCallControl): Promise<string>;
   quoteBackendOwner?(): unknown;
 }
 
@@ -93,6 +94,7 @@ export interface OnTouchFundingBlockStats {
 }
 
 export interface OnTouchFundingBlockBackend extends Pick<StateBackend, "call"> {
+  getCode?(address: string, control?: StateCallControl): Promise<string>;
   quoteBackendOwner(): unknown;
   commitIfComplete(): boolean;
   stats(): OnTouchFundingBlockStats;
@@ -115,6 +117,7 @@ interface VerifiedFundingSnapshot {
   readonly source: { readonly number: number; readonly hash: string };
   readonly reads: ReadonlyMap<string, CachedFundingRead>;
   readonly dependentCalls: readonly CachedFundingRead[];
+  readonly codes?: ReadonlyMap<string, string>;
 }
 
 function isBalanceOfCalldata(data: string): boolean {
@@ -278,10 +281,18 @@ export class OnTouchMulticallFundingCache {
     for (const entry of nextReads.values()) {
       if (entry.isDependent) dependentCalls.push(entry);
     }
+    let nextCodes: Map<string, string> | undefined;
+    if (prev.codes) {
+      nextCodes = new Map();
+      for (const [addr, code] of prev.codes) {
+        if (!touched.has(addr)) nextCodes.set(addr, code);
+      }
+    }
     this.lastVerified = {
       source: Object.freeze({ number: source.number, hash: sourceHash }),
       reads: nextReads,
       dependentCalls: Object.freeze(dependentCalls),
+      ...(nextCodes ? { codes: nextCodes } : {}),
     };
     return true;
   }
@@ -303,7 +314,9 @@ export class OnTouchMulticallFundingCache {
     const prevDependentCalls = prev?.dependentCalls ?? [];
 
     const inFlightOrResolved = new Map<string, Promise<string>>();
+    const inFlightOrResolvedCode = new Map<string, Promise<string>>();
     const verifiedThisBlock = new Map<string, CachedFundingRead>();
+    const verifiedCodesThisBlock = new Map<string, string>();
     const pendingBatch: PendingFundingCall[] = [];
     let flushScheduled = false;
     let flushCount = 0;
@@ -520,6 +533,45 @@ export class OnTouchMulticallFundingCache {
 
     return {
       quoteBackendOwner: () => input.underlying,
+      ...(typeof input.underlying.getCode === "function"
+        ? {
+            getCode: (address: string, control?: StateCallControl): Promise<string> => {
+              if (!enabled || !ethers.isAddress(address)) {
+                return input.underlying.getCode!(address, control);
+              }
+              if (
+                control?.signal?.aborted ||
+                (control?.deadlineAtMs !== undefined && control.deadlineAtMs <= Date.now())
+              ) {
+                return input.underlying.getCode!(address, control);
+              }
+              const addr = ethers.getAddress(address).toLowerCase();
+              const existing = inFlightOrResolvedCode.get(addr);
+              if (existing !== undefined) return existing;
+              const cachedCode = carryAllowed ? prev?.codes?.get(addr) : undefined;
+              if (cachedCode !== undefined && !touched.has(addr)) {
+                carriedHits += 1;
+                verifiedCodesThisBlock.set(addr, cachedCode);
+                const resolved = Promise.resolve(cachedCode);
+                inFlightOrResolvedCode.set(addr, resolved);
+                return resolved;
+              }
+              const pending = input.underlying.getCode!(addr, control).then((code) => {
+                if (typeof code === "string" && HEX_BYTES_RE.test(code)) {
+                  verifiedCodesThisBlock.set(addr, code);
+                }
+                return code;
+              });
+              inFlightOrResolvedCode.set(addr, pending);
+              void pending.catch(() => {
+                if (inFlightOrResolvedCode.get(addr) === pending) {
+                  inFlightOrResolvedCode.delete(addr);
+                }
+              });
+              return pending;
+            },
+          }
+        : {}),
       call: (req: { to: string; data: string; from?: string }, control?: StateCallControl): Promise<string> => {
         if (!enabled || req.from !== undefined || !ethers.isAddress(req.to)) {
           return input.underlying.call(req, control);
@@ -614,7 +666,7 @@ export class OnTouchMulticallFundingCache {
         return promise;
       },
       commitIfComplete: (): boolean => {
-        if (!enabled || committed || verifiedThisBlock.size === 0) return false;
+        if (!enabled || committed || (verifiedThisBlock.size === 0 && verifiedCodesThisBlock.size === 0)) return false;
         committed = true;
         const nextReads = new Map<string, CachedFundingRead>();
         if (carryAllowed && prev !== null) {
@@ -627,6 +679,15 @@ export class OnTouchMulticallFundingCache {
         for (const [k, v] of verifiedThisBlock) {
           nextReads.set(k, v);
         }
+        const nextCodes = new Map<string, string>();
+        if (carryAllowed && prev?.codes) {
+          for (const [addr, code] of prev.codes) {
+            if (!touched.has(addr)) nextCodes.set(addr, code);
+          }
+        }
+        for (const [addr, code] of verifiedCodesThisBlock) {
+          nextCodes.set(addr, code);
+        }
         const dependentCalls: CachedFundingRead[] = [];
         for (const entry of nextReads.values()) {
           if (entry.isDependent) dependentCalls.push(entry);
@@ -635,6 +696,7 @@ export class OnTouchMulticallFundingCache {
           source: Object.freeze({ number: input.source.number, hash: sourceHash }),
           reads: nextReads,
           dependentCalls: Object.freeze(dependentCalls),
+          codes: nextCodes,
         };
         return true;
       },

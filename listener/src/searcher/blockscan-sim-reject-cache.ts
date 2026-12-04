@@ -27,6 +27,9 @@ export class BlockScanSimRejectCache {
   private readonly revertedRoutes = new Set<string>();
   private readonly revertedPools = new Set<string>();
   private changes: { reset: boolean; routes: string[]; pools: string[] } = { reset: false, routes: [], pools: [] };
+  private poolMutationVersion = 0;
+
+  get poolVersion(): number { return this.poolMutationVersion; }
 
   takeContinuationDelta() {
     const changes = this.changes;
@@ -51,6 +54,7 @@ export class BlockScanSimRejectCache {
     "sim rejection continuation differs from Ready");
     for (const id of state.routes) this.revertedRoutes.add(id);
     for (const id of state.pools) this.revertedPools.add(id);
+    if (state.pools.length > 0) this.poolMutationVersion++;
   }
 
   record(routeId: string, sim: SimulationResult, input: PRevertAmount): boolean {
@@ -66,8 +70,11 @@ export class BlockScanSimRejectCache {
   recordPool(edge: TokenEdge, sim: SimulationResult, input: PRevertAmount): boolean {
     if (!isPRevert(sim, input)) return false;
     const key = poolKey(edge);
-    if (!this.revertedPools.has(key)) this.changes.pools.push(key);
-    this.revertedPools.add(key);
+    if (!this.revertedPools.has(key)) {
+      this.changes.pools.push(key);
+      this.revertedPools.add(key);
+      this.poolMutationVersion++;
+    }
     return true;
   }
 
@@ -77,6 +84,7 @@ export class BlockScanSimRejectCache {
       if (this.revertedPools.delete(poolKey(edge))) removed++;
     }
     if (removed > 0) {
+      this.poolMutationVersion++;
       this.changes = { reset: true, routes: [...this.revertedRoutes], pools: [...this.revertedPools] };
     }
     return removed;
@@ -84,7 +92,9 @@ export class BlockScanSimRejectCache {
 
   /** Isolated replay attempts and explicitly new live rounds start fresh. */
   clear(): void {
+    const hadPools = this.revertedPools.size > 0;
     this.revertedRoutes.clear(); this.revertedPools.clear();
+    if (hadPools) this.poolMutationVersion++;
     this.changes = { reset: true, routes: [], pools: [] };
   }
 }

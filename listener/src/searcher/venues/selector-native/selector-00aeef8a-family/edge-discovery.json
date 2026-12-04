@@ -1,7 +1,6 @@
 {
-  "type": "familyModule",
+  "type": "vaultMintBurn",
   "source": {
-    "eventTopic0": "0xdcbc1c05240f31ff3ad067ef1ee35ce4997762752e3a095284754544f4c709d7",
     "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
     "inputs": [
       "0x00aeef8a",
@@ -10,6 +9,78 @@
     ],
     "outputs": [
       "0x00aeef8a"
-    ]
+    ],
+    "call": {
+      "exactArgs": 3,
+      "nonZeroSender": true,
+      "forbidTargets": [
+        "0xf939e0a03fb07f59a73314e73794be0e57ac1b4e"
+      ],
+      "uintArgs": {
+        "assetsArg": 0,
+        "debtArg": {
+          "index": 1,
+          "allowZero": true
+        },
+        "minShares": {
+          "index": 2,
+          "allowZero": true
+        }
+      }
+    },
+    "event": {
+      "topic0": "0xdcbc1c05240f31ff3ad067ef1ee35ce4997762752e3a095284754544f4c709d7",
+      "topicCount": 3,
+      "dataWords": 2,
+      "matchAddr": {
+        "topic1": "$sender",
+        "topic2": "$sender"
+      },
+      "uintFields": {
+        "assets": "data0",
+        "shares": "data1"
+      },
+      "checks": [
+        {
+          "left": "$assets",
+          "op": "==",
+          "right": "$assetsArg"
+        },
+        {
+          "left": "$shares",
+          "op": ">=",
+          "right": "$minShares"
+        }
+      ]
+    },
+    "outputCheck": {
+      "equals": "$shares"
+    },
+    "settlement": {
+      "afterPrevEvent": true,
+      "order": "transfersBeforeEvent",
+      "in": {
+        "scope": "subtree",
+        "afterPrevEvent": true,
+        "beforeEvent": true,
+        "notTokens": [
+          "$target",
+          "0xf939e0a03fb07f59a73314e73794be0e57ac1b4e"
+        ],
+        "from": "$sender",
+        "to": "$target",
+        "amount": "$assets"
+      },
+      "out": {
+        "scope": "subtree",
+        "afterPrevEvent": true,
+        "beforeEvent": true,
+        "token": "$target",
+        "from": "$zero",
+        "to": "$sender",
+        "amount": "$shares"
+      }
+    },
+    "evidence": "yieldbasis-lt-deposit"
   }
 }

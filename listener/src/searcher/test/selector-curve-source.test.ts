@@ -224,7 +224,7 @@ test("curve crypto 0x5b41b908/0x65b2489b/0x767691e7/0xe2ad025a discover both v1 
   for (const item of cryptoTags) {
     const dirUrl = new URL(`../venues/selector-native/selector-${item.tag}-family/`, import.meta.url);
     const rule = JSON.parse(readFileSync(new URL("edge-discovery.json", dirUrl), "utf8"));
-    const mod = await import(new URL("discover.mjs", dirUrl).href);
+    const mod = rule.type === "familyModule" ? await import(new URL("discover.mjs", dirUrl).href) : undefined;
     const sel = `0x${item.tag}`;
     const callAbi = new Interface([item.sig]);
     const callData = callAbi.encodeFunctionData(callAbi.fragments[0] as any, item.args);
@@ -261,7 +261,7 @@ test("curve crypto 0x5b41b908/0x65b2489b/0x767691e7/0xe2ad025a discover both v1 
         { idx: 12, emitter: pool, topics: evEncoded.topics, data: evEncoded.data },
       ];
       // Verify single-rule witness/discovery mode has both v1 and NG topics registered!
-      const edges = discoverFamilyEventEdges(frames, logs, { [sel]: rule }, { [sel]: mod.discover });
+      const edges = discoverFamilyEventEdges(frames, logs, { [sel]: rule }, mod ? { [sel]: mod.discover } : {});
       assert.equal(edges.length, 1, `expected 1 discovered edge for ${sel} isNg=${isNg}`);
       assert.equal(edges[0]!.tokenIn, coin0);
       assert.equal(edges[0]!.tokenOut, coin2);

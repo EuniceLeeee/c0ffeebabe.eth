@@ -397,15 +397,72 @@ test("QuotedEdgeExclusionStore standing cache persists, hits with 0 probes, prun
 
   const staticStore = new QuotedEdgeExclusionStore({ staticRoot: staticDir });
   assert.equal(staticStore.getValidExclusion(defA, "uShallow")?.reason, "shallow-pool-depth");
-  // Newer lastTouchBlock invalidates entry
+  // Newer lastTouchBlock invalidates anchor-state entry
   assert.equal(staticStore.getValidExclusion(defA, "uShallow", { lastTouchBlock: 26527844 }), undefined);
-  // maxAgeBlocks invalidates expired entry
+  // maxAgeBlocks invalidates expired anchor-state entry
   assert.equal(staticStore.getValidExclusion(defA, "uShallow", { currentBlock: 26527900, maxAgeBlocks: 10 }), undefined);
+
+  // Stage F immutable B_hist proofs stay reusable across maxAgeBlocks / anchor shifts as long as program digest is unchanged
+  // and edge remains unquoted, while still invalidating on program edits or when the edge becomes quoted!
+  const histStore = new QuotedEdgeExclusionStore();
+  histStore.recordBatch([
+    [
+      "uHistInactive",
+      {
+        selector: selA,
+        reason: "pool-inactive-at-anchor",
+        definitionDigest: definitionExecutionDigest(defA),
+        verifiedBlock: 26500000,
+      },
+    ],
+    [
+      "uHistEoa",
+      {
+        selector: selA,
+        reason: "eoa-only-target",
+        definitionDigest: definitionExecutionDigest(defA),
+        verifiedBlock: 26500000,
+      },
+    ],
+    [
+      "uHistPriv",
+      {
+        selector: selA,
+        reason: "caller-allowlisted-or-privileged",
+        definitionDigest: definitionExecutionDigest(defA),
+        verifiedBlock: 26500000,
+      },
+    ],
+  ]);
+  for (const [id, reason] of [
+    ["uHistInactive", "pool-inactive-at-anchor"],
+    ["uHistEoa", "eoa-only-target"],
+    ["uHistPriv", "caller-allowlisted-or-privileged"],
+  ] as const) {
+    assert.equal(
+      histStore.getValidExclusion(defA, id, {
+        isCurrentlyQuoted: false,
+        lastTouchBlock: 26600000,
+        currentBlock: 26600000,
+        maxAgeBlocks: 14400,
+      })?.reason,
+      reason,
+      `${reason} must reuse across anchor/TTL when program digest is unchanged`,
+    );
+    assert.equal(
+      histStore.getValidExclusion(defA, id, { isCurrentlyQuoted: true }),
+      undefined,
+      `${reason} must still self-heal immediately once edge becomes quoted`,
+    );
+  }
 
   // Editing selector A's execution program self-heals ONLY selector A while keeping selector B valid!
   const editedDefA = buildRealFamilyDef(selA, "each-block");
   assert.notEqual(definitionExecutionDigest(editedDefA), definitionExecutionDigest(defA));
   assert.equal(staticStore.getValidExclusion(editedDefA, "uShallow"), undefined);
+  assert.equal(histStore.getValidExclusion(editedDefA, "uHistInactive"), undefined);
+  assert.equal(histStore.getValidExclusion(editedDefA, "uHistEoa"), undefined);
+  assert.equal(histStore.getValidExclusion(editedDefA, "uHistPriv"), undefined);
   assert.equal(staticStore.getValidExclusion(defB, "uZeroBal")?.reason, "zero-pool-token-holding");
 
   // Once uShallow becomes quoted in continuation, pruneQuoted removes it and keeps live quote!

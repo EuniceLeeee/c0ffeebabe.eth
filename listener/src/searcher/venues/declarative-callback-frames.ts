@@ -1,7 +1,8 @@
-import { AbiCoder, Interface, MaxUint256, ZeroAddress, getAddress, getBytes, hexlify, type ParamType } from "ethers";
+import { AbiCoder, MaxUint256, getBytes, type ParamType } from "ethers";
 import { runtimeProgramScript, type RuntimeAmountProgram, type RuntimeSettlementRequest } from "../../adapters/runtime-amount-program.js";
 import { concatBytes, encodeReturn } from "../../encoder.js";
-import { assertPublicRuntimeCaptureName, encodeDeclarativeCall } from "./declarative-call-codec.js";
+import { assertPublicRuntimeCaptureName, compiledCallSignature, encodeDeclarativeCall } from "./declarative-call-codec.js";
+import { fastBalanceOfCalldata, fastSameAddress, isZeroAddressString } from "./address-fast.js";
 import type { BoundRuntimeMath, ExpandedRuntimeMathOperation } from "./declarative-runtime-math.js";
 import { encodeCallbackPayload, validateCallbackPayloadLayout, type CallbackPayloadLayout } from "./declarative-byte-layout.js";
 
@@ -88,10 +89,18 @@ function name(value: unknown): asserts value is string {
   if (typeof value !== "string" || !/^[a-zA-Z][a-zA-Z0-9]*$/.test(value) || (forbidden.has(value) || value.startsWith("frame"))) throw new Error("invalid callback capture name");
 }
 function iface(signature: string) {
-  const abi = new Interface([signature]), fs = abi.fragments.filter(f => f.type === "function");
-  if (fs.length !== 1) throw new Error("callback frame requires one function");
-  return { abi, fn: abi.getFunction(fs[0]!.format("sighash"))! };
+  try {
+    return compiledCallSignature(signature);
+  } catch (err) {
+    if (err instanceof Error && err.message === "declared call requires one function") {
+      throw new Error("callback frame requires one function");
+    }
+    throw err;
+  }
 }
+const callbackSelectorsCache = new Map<string, readonly bigint[]>();
+const validatedCallbackFrames = new WeakMap<object, number>();
+const MAX_CALLBACK_SELECTORS_CACHE = 2048;
 function scalar(type: ParamType): boolean { return /^(?:u?int(?:[0-9]+)?|address|bool|bytes32)$/.test(type.type); }
 function dynamic(type: ParamType): boolean {
   if (type.baseType === "tuple") return type.components!.some(dynamic);
@@ -116,14 +125,30 @@ function dummy(type: ParamType): unknown {
   if (type.type.startsWith("bytes")) return `0x${"00".repeat(Number(type.type.slice(5)))}`;
   return 0n;
 }
+const incomingBaseOffsetCache = new Map<string, number>();
+
 function payloadOffset(signature: string, index: number, data: string): number {
-  const { fn } = bytesArgument(signature, index), bytes = getBytes(data);
+  const { fn } = bytesArgument(signature, index);
   const at = 4 + fn.inputs.slice(0, index).reduce((n, type) => n + head(type), 0);
-  const offset = BigInt(hexlify(bytes.slice(at, at + 32)));
-  if (offset > BigInt(bytes.length)) throw new Error("callback payload offset bounds");
+  const byteLen = (data.length - 2) / 2;
+  const wordStart = 2 + at * 2;
+  if (wordStart + 64 > data.length) throw new Error("callback payload offset bounds");
+  const offset = BigInt(`0x${data.slice(wordStart, wordStart + 64)}`);
+  if (offset > BigInt(byteLen)) throw new Error("callback payload offset bounds");
   const start = 4 + Number(offset) + 32;
-  if (start > bytes.length) throw new Error("callback payload bounds");
+  if (start > byteLen) throw new Error("callback payload bounds");
   return start;
+}
+
+function incomingBaseOffset(signature: string, dataArgument: number, incoming: ReturnType<typeof bytesArgument>): number {
+  const key = `${dataArgument}\0${signature}`;
+  const cached = incomingBaseOffsetCache.get(key);
+  if (cached !== undefined) return cached;
+  const callbackArgs = incoming.fn.inputs.map((type, index) => index === dataArgument ? "0x" : dummy(type));
+  const base = payloadOffset(signature, dataArgument, incoming.abi.encodeFunctionData(incoming.fn, callbackArgs));
+  if (incomingBaseOffsetCache.size >= MAX_CALLBACK_SELECTORS_CACHE) incomingBaseOffsetCache.clear();
+  incomingBaseOffsetCache.set(key, base);
+  return base;
 }
 function refs(value: unknown, names: ReadonlySet<string>): void {
   if (value && typeof value === "object") {
@@ -159,9 +184,16 @@ function call(raw: unknown, names: Set<string>, staticCall: boolean, frameCall =
 
 /** Alternate callback names retain the same ABI layout and the same authenticated
  * caller, payload, balance and argument checks. Each selector is checked in the VM. */
-function callbackSelectors(callback: DeclarativeCallbackFrame["callback"]): bigint[] {
-  const main = bytesArgument(callback.signature, callback.dataArgument).fn;
+function callbackSelectors(callback: DeclarativeCallbackFrame["callback"]): readonly bigint[] {
   const alternatives = callback.alternativeSignatures ?? [];
+  const cacheKey = Array.isArray(alternatives) && alternatives.every(s => typeof s === "string")
+    ? `${callback.dataArgument}\0${callback.signature}\0${alternatives.join("\0")}`
+    : undefined;
+  if (cacheKey !== undefined) {
+    const cached = callbackSelectorsCache.get(cacheKey);
+    if (cached !== undefined) return cached;
+  }
+  const main = bytesArgument(callback.signature, callback.dataArgument).fn;
   if (!Array.isArray(alternatives) || alternatives.length > 7) throw new Error("callback signature alternatives");
   const layout = main.inputs.map(p => p.format("sighash")).join(",");
   const selectors = [main.selector, ...alternatives.map(signature => {
@@ -173,13 +205,22 @@ function callbackSelectors(callback: DeclarativeCallbackFrame["callback"]): bigi
     return alternate.selector;
   })];
   if (new Set(selectors).size !== selectors.length) throw new Error("duplicate callback selector");
-  return selectors.map(selector => BigInt(selector));
+  const out = Object.freeze(selectors.map(selector => BigInt(selector)));
+  if (cacheKey !== undefined) {
+    if (callbackSelectorsCache.size >= MAX_CALLBACK_SELECTORS_CACHE) callbackSelectorsCache.clear();
+    callbackSelectorsCache.set(cacheKey, out);
+  }
+  return out;
 }
 
 /** Structural validation is registration-time and pure. ABI declarations never
  * supply caller authority, byte offsets, register numbers, or executable bytes. */
 export function validateDeclarativeCallbackFrame(raw: unknown, depth = 0): asserts raw is DeclarativeCallbackFrame {
   if (depth > 4) throw new Error("callback frame nesting budget");
+  if (raw && typeof raw === "object") {
+    const validatedAt = validatedCallbackFrames.get(raw);
+    if (validatedAt !== undefined && validatedAt >= depth) return;
+  }
   record(raw, ["call", "callback"], [], "definition");
   record(raw.call, ["target", "signature", "args", "dataArgument"], ["value", "save", "checks", "dataLayout"], "outer call");
   validateCallbackPayloadLayout(raw.call.dataLayout);
@@ -254,6 +295,10 @@ export function validateDeclarativeCallbackFrame(raw: unknown, depth = 0): asser
     ensureStatic(cb.returns.values);
     if (getBytes(AbiCoder.defaultAbiCoder().encode(cb.returns.types, cb.returns.values)).length > 4096) throw new Error("callback return size budget");
   }
+  if (Object.isFrozen(raw)) {
+    const prev = validatedCallbackFrames.get(raw);
+    if (prev === undefined || depth > prev) validatedCallbackFrames.set(raw, depth);
+  }
 }
 function runtimeValue(value: FrameValue): bigint | { readonly runtime: string } {
   if (typeof value === "object") return value;
@@ -272,8 +317,8 @@ function wordKey(value: FrameValue): string {
  * full debit/receipt/native inventory checks. No settlement capability is
  * inferred merely from the existence of a callback. */
 export function emitDeclarativeCallbackFrame(spec: DeclarativeCallbackFrame, emit: CallbackFrameEmitter,
-  math?: BoundRuntimeMath, depth = 0, settlement?: FramedSettlementContext): void {
-  validateDeclarativeCallbackFrame(spec, depth);
+  math?: BoundRuntimeMath, depth = 0, settlement?: FramedSettlementContext, alreadyValidated = false): void {
+  if (!alreadyValidated) validateDeclarativeCallbackFrame(spec, depth);
   const cb = spec.callback, incoming = bytesArgument(cb.signature, cb.dataArgument);
   const ops: CallbackFrameOperation[] = [];
   const ref = (runtime: string) => ({ runtime });
@@ -387,8 +432,7 @@ export function emitDeclarativeCallbackFrame(spec: DeclarativeCallbackFrame, emi
   const args = [...spec.call.args]; args.splice(spec.call.dataArgument, 0, outgoingPayload.data);
   const encoded = encodeDeclarativeCall(spec.call.signature, args);
   const outgoingOffset = payloadOffset(spec.call.signature, spec.call.dataArgument, encoded.data) + outgoingPayload.payloadOffset;
-  const callbackArgs = incoming.fn.inputs.map((type, index) => index === cb.dataArgument ? incomingPayload.data : dummy(type));
-  const incomingOffset = payloadOffset(cb.signature, cb.dataArgument, incoming.abi.encodeFunctionData(incoming.fn, callbackArgs)) + incomingPayload.payloadOffset;
+  const incomingOffset = incomingBaseOffset(cb.signature, cb.dataArgument, incoming) + incomingPayload.payloadOffset;
   const held = [emit.word(ref("amountIn")), ...seeds.map(seed => emit.word(seed.value))];
   emit.call({ ...outerCall, args }, { callback: { incomingOffset, outgoingOffset }, patches: [
     { offset: outgoingOffset + 1, reg: held[0]!.reg },
@@ -426,7 +470,6 @@ export function emitDeclarativeCallbackFrame(spec: DeclarativeCallbackFrame, emi
   }
 }
 
-const BALANCE = new Interface(["function balanceOf(address) view returns(uint256)"]);
 /** A continuation is centrally issued code, never JSON-provided script bytes.
  * Receipt, debt and inventory checks remain here for every declaring Family. */
 export function emitCallbackContinuation(program: RuntimeAmountProgram, spec: FrameContinuation,
@@ -439,11 +482,11 @@ export function emitCallbackContinuation(program: RuntimeAmountProgram, spec: Fr
   const recipientBefore = word({ runtime: "frameRecipientBefore" });
   const scratch = temp(), other = temp(), amount = word(context.request.paymentAmount);
   const balance = (token: string, account: string, register: number) => {
-    if (getAddress(token) === ZeroAddress) {
-      if (getAddress(account) !== getAddress(context.executor)) throw new Error("native callback continuation requires executor balance");
+    if (isZeroAddressString(token)) {
+      if (!fastSameAddress(account, context.executor)) throw new Error("native callback continuation requires executor balance");
       return program.nativeBalance(register);
     }
-    return program.call(token, BALANCE.encodeFunctionData("balanceOf", [account]), { static: true }).load(register, 0);
+    return program.call(token, fastBalanceOfCalldata(account), { static: true }).load(register, 0);
   };
   if (!after) {
     const one = word(1n), minimum = word(context.minimum > 0n ? context.minimum : 1n);

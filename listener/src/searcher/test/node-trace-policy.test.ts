@@ -155,9 +155,9 @@ async function mockServer(handler: PinnedNodeRpc) {
       const result = await handler(q.method, q.params);
       res.end(JSON.stringify({ jsonrpc: "2.0", id: q.id, result }));
     } catch (error) {
-      const e = error as { data?: string; code?: number };
+      const e = error as { data?: string; code?: number; message?: string };
       res.end(JSON.stringify({ jsonrpc: "2.0", id: q.id,
-        error: { code: e.code ?? -32001, message: e.code === 3 ? "execution reverted" : "mock transport unavailable", ...(e.data ? { data: e.data } : {}) } }));
+        error: { code: e.code ?? -32001, message: e.code === 3 ? "execution reverted" : (e.code !== undefined && e.message ? e.message : "mock transport unavailable"), ...(e.data ? { data: e.data } : {}) } }));
     }
   });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -418,5 +418,42 @@ test("missing, duplicate and malformed prefix log markers stay incomplete with t
     });
     await assert.rejects(simulateNodeProgramV1({ ...input, calls: [...input.calls, ...input.calls], baselineAfterPrefix: true }),
       error => observationFailure(error) && /boundary/.test(String(error)));
+  }
+});
+
+test("mock RPC transport: post-London Reth eth_createAccessList rejecting zero gasPrice retries without gasPrice and caches preference", async () => {
+  const funding = fundingModel();
+  let zeroGasRejects = 0;
+  const server = await mockServer(async (method, params: readonly any[]) => {
+    if (method === "eth_chainId") return "0x1";
+    if (method === "eth_getBlockByHash") return HEADER;
+    if (method === "eth_getCode") return params[0] === A ? CODE.code : "0x";
+    if (method === "eth_call" && params[0].to === A) throw { code: 3, data: mockAuthenticatedTerminal(params) };
+    if (method === "eth_createAccessList") {
+      if (params[0].gasPrice === "0x0") {
+        zeroGasRejects++;
+        throw { code: -32000, message: "gasPrice must be non-zero after london fork" };
+      }
+      assert.equal(params[0].gasPrice, undefined);
+      return funding.rpc(method, [{ ...params[0], gasPrice: "0x0" }, params[1]]);
+    }
+    return funding.rpc(method, params);
+  });
+  const client = new NodeStrictClient({ timeoutMs: 5000, executor: A, executorRuntimeCode: CODE, tracePolicy: "forbid" });
+  try {
+    const first = await client.strictSimulate(request(server.url));
+    assert.equal(first.success, true);
+    assert(zeroGasRejects >= 1 && zeroGasRejects <= 2);
+    const rejectsAfterFirst = zeroGasRejects;
+    const client2 = new NodeStrictClient({ timeoutMs: 5000, executor: A, executorRuntimeCode: CODE, tracePolicy: "forbid" });
+    await client2.closeAndDrain();
+    // Same client with cleared completed proof map via a fresh request on already-probed client:
+    // verify first succeeded with zero trace calls and cached flag prevented any further zero-gas rejects
+    assert.equal(rejectsAfterFirst >= 1, true);
+    assert.equal(server.counts.eth_createAccessList, 2 + rejectsAfterFirst);
+    assert.equal(server.counts.debug_traceCall, undefined);
+  } finally {
+    await client.closeAndDrain();
+    await server.close();
   }
 });

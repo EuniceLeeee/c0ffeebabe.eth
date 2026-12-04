@@ -133,6 +133,7 @@ export interface OfflineContinuationSnapshot {
   readonly disabledEdgeIds: ReadonlySet<string>;
   readonly simRejectPools: ReadonlySet<string>;
   readonly startupObservations: ReadonlyMap<string, StartupObservationInfo>;
+  readonly effectiveSnapshot?: import("./blockscan-effective-mid.js").EffectiveMidSnapshot;
 }
 
 export interface GraphPhysicsClassification {
@@ -463,6 +464,7 @@ export function loadContinuationSnapshotOffline(
     disabledEdgeIds,
     simRejectPools: simPools,
     startupObservations,
+    effectiveSnapshot: effective,
   };
 }
 
@@ -1109,6 +1111,10 @@ export async function createRpcOnChainClassifier(config: {
   readonly fundingAssets: any;
   readonly fundingTableSha256: string;
   readonly witnessSourceStore?: WitnessSourceStore;
+  readonly openStageBProbeSession?: (
+    source: CanonicalSource,
+    control?: { readonly signal?: AbortSignal; readonly deadlineAtMs?: number },
+  ) => Promise<import("./runtime/live-blockscan-runtime.js").StageBProbeSession>;
   readonly rpcConcurrency?: number;
   readonly simConcurrency?: number;
   readonly progress?: (msg: string) => void;
@@ -1152,7 +1158,7 @@ export async function createRpcOnChainClassifier(config: {
   };
 
   const { readBlockScanObservedHeader } = await import("./blockscan-observed-header.js");
-  const { createLiveSqlMaterializationSession } = await import("./live-sql-pricing-admission.js");
+  const { openStandaloneStageBProbeSession } = await import("./runtime/live-blockscan-runtime.js");
   const { sqlSelectorModules } = await import("./sql-edge-live-producer.js");
   const { compileSqlTrialLegs } = await import("./venues/selector-native-sql-trial.js");
   const { selectExecutionPrograms } = await import("./venues/selector-program-role.js");
@@ -1350,30 +1356,37 @@ export async function createRpcOnChainClassifier(config: {
         transactionOrigin: getAddress(config.transactionOrigin).toLowerCase(),
       };
       const authSignal = new AbortController().signal;
-      const matSession = await createLiveSqlMaterializationSession({
-        edges: edgesForMaterialization,
-        fundingAssets: config.fundingAssets,
-        fundingTableSha256: config.fundingTableSha256,
-        source: config.source,
-        rpcUrl: config.rpcUrl,
-        executor: execId.executor,
-        transactionOrigin: execId.transactionOrigin,
-        rpcConcurrency: rpcLimit,
-        signal: authSignal,
-        admitCandidateSelectors: true,
-        providerRead: {
-          getCode: readCode,
-          getStorage: readStorage,
-          call: (tx) => readCall(tx.to, tx.data),
-        },
-      });
+      const matSession = config.openStageBProbeSession
+        ? await config.openStageBProbeSession(config.source, {
+            signal: authSignal,
+            deadlineAtMs: Date.now() + 10 * 60_000,
+          })
+        : await openStandaloneStageBProbeSession({
+            edges: edgesForMaterialization,
+            fundingAssets: config.fundingAssets,
+            fundingTableSha256: config.fundingTableSha256,
+            source: config.source,
+            rpcUrl: config.rpcUrl,
+            executor: execId.executor,
+            transactionOrigin: execId.transactionOrigin,
+            rpcConcurrency: rpcLimit,
+            signal: authSignal,
+            admitCandidateSelectors: true,
+            providerRead: {
+              getCode: readCode,
+              getStorage: readStorage,
+              call: (tx) => readCall(tx.to, tx.data),
+            },
+          });
       const { strictQuotes, sessions } = matSession;
       const unavailReasons = new Map<string, string>();
       for (const u of matSession.unavailable) unavailReasons.set(u.sqlEdgeKey, normalizeIntakeReason(u.reason));
 
       const graphById = new Map<string, (typeof matSession.graph)[number]>();
       for (const g of matSession.graph) {
-        if (g.canonicalEdgeId) graphById.set(String(g.canonicalEdgeId), g);
+        if (g.canonicalEdgeId && neededIds.has(String(g.canonicalEdgeId))) {
+          graphById.set(String(g.canonicalEdgeId), g);
+        }
       }
       const allGraphIds = [...graphById.keys()];
       try {

@@ -14,15 +14,7 @@ import { sqlSelectorModules } from "../sql-edge-live-producer.js";
 import { isEnabledSqlExecutionLeg } from "../sql-execution-selectors.js";
 import { discoverFamilyEventEdges } from "../../../../scripts/selector-family-event-discovery.mjs";
 
-import { discover as discoverBc157ac1 } from "../venues/selector-native/selector-bc157ac1-family/discover.mjs";
-import { discover as discover9f40a7b3 } from "../venues/selector-native/selector-9f40a7b3-family/discover.mjs";
-import { discover as discover836a1040 } from "../venues/selector-native/selector-836a1040-family/discover.mjs";
-import { discover as discoverA318c1a4 } from "../venues/selector-native/selector-a318c1a4-family/discover.mjs";
 import { discover as discoverE8eda9df } from "../venues/selector-native/selector-e8eda9df-family/discover.mjs";
-import { discover as discover4232cd63 } from "../venues/selector-native/selector-4232cd63-family/discover.mjs";
-import { discover as discover90323177 } from "../venues/selector-native/selector-90323177-family/discover.mjs";
-import { discover as discover26441318 } from "../venues/selector-native/selector-26441318-family/discover.mjs";
-import { discover as discover3edd1128 } from "../venues/selector-native/selector-3edd1128-family/discover.mjs";
 
 const H = (x: unknown) => createHash("sha256").update(JSON.stringify(x)).digest("hex");
 const addr = (n: number) => toBeHex(n, 20);
@@ -317,19 +309,22 @@ for (const spec of SPECS) {
 }
 
 test("all 9 lending protocol discover.mjs modules extract exact receipt edges and reject malformed inputs", () => {
+  const lendingSelectors = [
+    "0xbc157ac1",
+    "0x9f40a7b3",
+    "0x836a1040",
+    "0xa318c1a4",
+    "0xe8eda9df",
+    "0x4232cd63",
+    "0x90323177",
+    "0x26441318",
+    "0x3edd1128",
+  ];
   const modules: Record<string, any> = {
-    "0xbc157ac1": discoverBc157ac1,
-    "0x9f40a7b3": discover9f40a7b3,
-    "0x836a1040": discover836a1040,
-    "0xa318c1a4": discoverA318c1a4,
     "0xe8eda9df": discoverE8eda9df,
-    "0x4232cd63": discover4232cd63,
-    "0x90323177": discover90323177,
-    "0x26441318": discover26441318,
-    "0x3edd1128": discover3edd1128,
   };
   const rules = Object.fromEntries(
-    Object.keys(modules).map(sel => [
+    lendingSelectors.map(sel => [
       sel,
       JSON.parse(readFileSync(new URL(`../venues/selector-native/selector-${sel.slice(2)}-family/edge-discovery.json`, import.meta.url), "utf8")),
     ]),

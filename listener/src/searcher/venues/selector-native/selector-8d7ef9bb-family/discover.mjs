@@ -43,7 +43,7 @@ function orderedBuyEvents(c, ctx, target, selector) {
   if (ctx.model.canPlace(bindings)) return new Map(Array.from(bindings, ([l, op]) => [op, l]));
 }
 function orderedTokenRecords(c, ctx, target) {
-  const a = c.allowance;
+  const a = c.approval;
   if (!a) return;
   const records = [...(ctx.byTopic.get(c.transferTopic) ?? []), ...(ctx.byTopic.get(a.eventTopic0) ?? [])]
     .filter(l => l.emitter === target).sort((x, y) => x.idx - y.idx);

@@ -1,7 +1,6 @@
 {
-  "type": "familyModule",
+  "type": "eventSwap",
   "source": {
-    "eventTopic0": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
     "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
     "inputs": [
       "0xdf791e50",
@@ -10,6 +9,31 @@
     ],
     "outputs": [
       "0xdf791e50"
-    ]
+    ],
+    "call": {
+      "addrArgs": {
+        "tokIn": 0,
+        "tokOut": 1
+      },
+      "uintArgs": {
+        "amtArg": 2
+      }
+    },
+    "settlement": {
+      "in": {
+        "scope": "subtree",
+        "forbidZeroEmitter": false,
+        "token": "$tokIn",
+        "from": "$sender",
+        "amount": "$amtArg"
+      },
+      "out": {
+        "scope": "subtree",
+        "forbidZeroEmitter": false,
+        "token": "$tokOut",
+        "to": "$sender"
+      }
+    },
+    "evidence": "metronome-synth-swap"
   }
 }

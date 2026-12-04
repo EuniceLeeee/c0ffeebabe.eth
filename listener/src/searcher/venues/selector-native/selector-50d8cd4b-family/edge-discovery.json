@@ -1,6 +1,11 @@
 {
-  "type": "familyModule",
+  "type": "sameTxCreditPair",
   "source": {
+    "pairEventTopics": [
+      "0xa3b9472a1399e17e123f3c2e6586c23e504184d504de59cdaa2b375e880c6184",
+      "0x570954540bed6b1304a87dfe815a5eda4a648f7097a16240dcd85c9b5fd42a43"
+    ],
+    "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
     "inputs": [
       "0x238d6579",
       "0x50d8cd4b"
@@ -8,11 +13,59 @@
     "outputs": [
       "0x50d8cd4b"
     ],
-    "eventTopic0": "0x570954540bed6b1304a87dfe815a5eda4a648f7097a16240dcd85c9b5fd42a43",
-    "eventTopics": [
-      "0xa3b9472a1399e17e123f3c2e6586c23e504184d504de59cdaa2b375e880c6184",
-      "0x570954540bed6b1304a87dfe815a5eda4a648f7097a16240dcd85c9b5fd42a43"
-    ],
-    "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+    "debt": {
+      "minArgs": 9,
+      "asset": "arg0",
+      "colAssetFromDebt": "arg1",
+      "account": "arg7",
+      "forbidSelfAsset": false,
+      "extraAddrNonZero": [
+        "arg8"
+      ],
+      "extraEnvAddr": {
+        "receiver": "arg8"
+      },
+      "amountFromEvent": "data1",
+      "nonZeroTopic1": true,
+      "event": {
+        "topic0": "0x570954540bed6b1304a87dfe815a5eda4a648f7097a16240dcd85c9b5fd42a43",
+        "topicCount": 4,
+        "dataWords": 3,
+        "bindAddr": {
+          "topic2": "$account",
+          "topic3": "$receiver"
+        },
+        "positiveDataWord": 1
+      }
+    },
+    "collateral": {
+      "variants": [
+        {
+          "selector": "0x238d6579",
+          "minArgs": 8,
+          "matchInputPrefixWords": 5,
+          "asset": "$debtColAsset",
+          "forbidSelfAsset": false,
+          "amount": "arg5",
+          "account": "arg6",
+          "event": {
+            "topic0": "0xa3b9472a1399e17e123f3c2e6586c23e504184d504de59cdaa2b375e880c6184",
+            "topicCount": 4,
+            "dataWords": 1,
+            "bindRaw": {
+              "topic1": "$debtTopic1"
+            },
+            "bindAddr": {
+              "topic3": "$account"
+            },
+            "bindUint": {
+              "data0": "$colAmount"
+            }
+          }
+        }
+      ]
+    },
+    "poolId": "debtTopic1",
+    "evidence": "family-morpho-same-tx-supply-borrow"
   }
 }

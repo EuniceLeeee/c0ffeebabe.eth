@@ -2,6 +2,10 @@
   "type": "familyModule",
   "source": {
     "eventTopic0": "0xef75f5a47cc9a929968796ceb84f19e7541617b4577f2c228ea95200e1572081",
+    "eventTopics": [
+      "0xef75f5a47cc9a929968796ceb84f19e7541617b4577f2c228ea95200e1572081",
+      "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925"
+    ],
     "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
     "topicCount": 2,
     "dataWords": 2,
@@ -13,7 +17,7 @@
     "amountIn": "arg1",
     "inputSelector": "0x23b872dd",
     "outputSelector": "0xa9059cbb",
-    "allowance": {
+    "approval": {
       "callSelector": "0x095ea7b3",
       "eventTopic0": "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925",
       "topicCount": 3,

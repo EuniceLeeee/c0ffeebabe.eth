@@ -79,14 +79,34 @@ async function accessListSlots(rpc: PinnedNodeRpc, call: Record<string, string>,
     return read.value;
   }));
 }
-export type NodeFundingProof = { slot: string; balance: bigint; mask: bigint; word: bigint };
+export type NodeFundingProof = {
+  slot: string;
+  balance: bigint;
+  mask: bigint;
+  word: bigint;
+  reusedBinding?: NodeFundingSlotBinding;
+};
 export type NodeFundingProofResolver = (key: string,
   prove: (rpc: PinnedNodeRpc, candidateRpc?: PinnedNodeRpc) => Promise<NodeFundingProof>) => Promise<NodeFundingProof>;
-export interface NodeFundingCache {
-  /** Hints only. Every new source must re-observe and re-prove account isolation. */
-  readonly slots: Map<string, string>;
+export interface NodeFundingSlotBinding {
+  readonly slot: string;
+  readonly mask: bigint;
 }
-export function createNodeFundingCache(): NodeFundingCache { return { slots: new Map() }; }
+export interface NodeFundingCache {
+  /** Hints only. Every new source must re-observe and re-prove account isolation unless reuseBindingsAcrossBlocks is enabled. */
+  readonly slots: Map<string, string>;
+  /** Process-local proven (slot, mask) bindings, never persisted across restarts. */
+  readonly bindings?: Map<string, NodeFundingSlotBinding>;
+  /** When true, reuse proven (slot, mask) across blocks in this process via one pinned eth_getStorageAt read and auto-refresh on mismatch. */
+  readonly reuseBindingsAcrossBlocks?: boolean;
+}
+export function createNodeFundingCache(options?: { readonly reuseBindingsAcrossBlocks?: boolean }): NodeFundingCache {
+  return {
+    slots: new Map(),
+    bindings: new Map(),
+    ...(options?.reuseBindingsAcrossBlocks ? { reuseBindingsAcrossBlocks: true } : {}),
+  };
+}
 function uint(data: unknown): bigint {
   if (typeof data !== "string" || !WORD.test(data)) throw new RevmStrictError("observation", "node input balance unavailable");
   return BigInt(data);
@@ -115,35 +135,60 @@ export class NodeInputFunding {
 
   async prepare(deals: readonly { token: string; to: string; amount: string }[]) {
     const writes: Record<string, { stateDiff: Record<string, string> }> = {};
-    const expected: { token: string; account: string; balance: bigint }[] = [];
+    const expected: { token: string; account: string; balance: bigint; slot: string; reusedBinding?: NodeFundingSlotBinding }[] = [];
     for (const deal of deals) {
       const token = deal.token.toLowerCase(), account = deal.to.toLowerCase(), amount = BigInt(deal.amount);
       if (!ADDRESS.test(token) || !ADDRESS.test(account) || amount < 0n || amount >= UINT || token === account)
         throw new RevmStrictError("observation", "invalid node input funding");
       const key = `${token}:${account}`;
-      let proof = this.proofs.get(key);
-      if (!proof) {
-        proof = this.completed.has(key) ? Promise.resolve(this.completed.get(key)!)
-          : this.resolveProof ? this.resolveProof(key, (rpc, candidates) => this.prove(token, account, key, rpc, candidates))
-          : this.prove(token, account, key);
-        this.proofs.set(key, proof);
-        void proof.catch(() => { if (this.proofs.get(key) === proof) this.proofs.delete(key); });
+      const resolveForKey = (): Promise<NodeFundingProof> => {
+        let proof = this.proofs.get(key);
+        if (!proof) {
+          proof = this.completed.has(key) ? Promise.resolve(this.completed.get(key)!)
+            : this.resolveProof ? this.resolveProof(key, (rpc, candidates) => this.prove(token, account, key, rpc, candidates))
+            : this.prove(token, account, key);
+          this.proofs.set(key, proof);
+          void proof.catch(() => { if (this.proofs.get(key) === proof) this.proofs.delete(key); });
+        }
+        return proof;
+      };
+      let proved = await resolveForKey();
+      if (proved.reusedBinding && proved.balance + amount > proved.mask) {
+        if (this.cache.bindings?.get(key) === proved.reusedBinding) this.cache.bindings.delete(key);
+        if (this.cache.slots.get(key) === proved.slot) this.cache.slots.delete(key);
+        if (this.completed.get(key)?.reusedBinding === proved.reusedBinding) this.completed.delete(key);
+        this.proofs.delete(key);
+        proved = await resolveForKey();
       }
-      const proved = await proof;
-      const { slot, balance, mask, word } = proved;
+      const { slot, balance, mask, word, reusedBinding } = proved;
       this.completed.set(key, proved);
       const funded = balance + amount;
       if (funded > mask) throw new RevmStrictError("observation", "node input funding overflow");
       const row = writes[token] ??= { stateDiff: {} };
       if (row.stateDiff[slot] !== undefined) throw new RevmStrictError("observation", "duplicate node input funding slot");
       row.stateDiff[slot] = toBeHex((word & ~mask) | funded, 32);
-      expected.push({ token, account, balance: funded });
+      expected.push({ token, account, balance: funded, slot, ...(reusedBinding ? { reusedBinding } : {}) });
     }
     return { overrides: writes as InputFundingOverrides, expected };
   }
 
   private async prove(token: string, account: string, key: string, rpc = this.rpc,
     candidateRpc = this.candidateRpc ?? rpc) {
+    if (this.cache.reuseBindingsAcrossBlocks === true) {
+      const bound = this.cache.bindings?.get(key);
+      if (bound !== undefined) {
+        try {
+          const word = uint(await candidateRpc("eth_getStorageAt", [token, bound.slot, this.block]));
+          const balance = word & bound.mask;
+          return { slot: bound.slot, balance, mask: bound.mask, word, reusedBinding: bound };
+        } catch (error) {
+          if (error instanceof RevmFatalError) throw error;
+          if (!(error instanceof RevmStrictError && error.kind === "observation")) throw error;
+          if (this.cache.bindings?.get(key) === bound) this.cache.bindings.delete(key);
+          if (this.cache.slots.get(key) === bound.slot) this.cache.slots.delete(key);
+        }
+      }
+    }
     const call = (owner: string) => ({ to: token, data: ERC20.encodeFunctionData("balanceOf", [owner]), gas: "0x30d40",
       // Explicit zero fees avoid createAccessList fee defaults and use the
       // same zero-price execution context for its matching balance reads.
@@ -193,12 +238,28 @@ export class NodeInputFunding {
       // Isolated writes only: changing all traced keys together can corrupt a
       // proxy or a global parameter. The odd difference keeps the two values
       // distinct for every nonzero contiguous low-bit mask, including one bit.
-      for (const probe of [SENTINEL, SENTINEL + 0x123456789abcdefn]) {
-        const value = probe & mask;
-        const stateDiff = { [slot]: toBeHex((word & ~mask) | value, 32) };
-        if (await read(account, stateDiff) !== value || await read(witness, stateDiff) !== witnessBalance) return false;
+      const v1 = SENTINEL & mask;
+      const v2 = (SENTINEL + 0x123456789abcdefn) & mask;
+      const s1 = { [slot]: toBeHex((word & ~mask) | v1, 32) };
+      const s2 = { [slot]: toBeHex((word & ~mask) | v2, 32) };
+      if (await read(account, s1) !== v1) return false;
+      const checks = await Promise.allSettled([
+        read(witness, s1),
+        read(account, s2),
+        read(witness, s2),
+      ] as const);
+      for (const r of checks) {
+        if (r.status === "rejected" && r.reason instanceof RevmFatalError) throw r.reason;
       }
-      return true;
+      for (const r of checks) {
+        if (r.status === "rejected") throw r.reason;
+      }
+      const [w1, a2, w2] = checks as [
+        PromiseFulfilledResult<bigint>,
+        PromiseFulfilledResult<bigint>,
+        PromiseFulfilledResult<bigint>,
+      ];
+      return w1.value === witnessBalance && a2.value === v2 && w2.value === witnessBalance;
     };
     const proven: NodeFundingProof[] = [];
     for (const slot of slots) {
@@ -222,6 +283,10 @@ export class NodeInputFunding {
     const proof = proven[0]!;
     this.cache.slots.set(key, proof.slot);
     if (this.cache.slots.size > CACHE_LIMIT) this.cache.slots.delete(this.cache.slots.keys().next().value!);
+    if (this.cache.bindings) {
+      this.cache.bindings.set(key, { slot: proof.slot, mask: proof.mask });
+      if (this.cache.bindings.size > CACHE_LIMIT) this.cache.bindings.delete(this.cache.bindings.keys().next().value!);
+    }
     return proof;
   }
 }

@@ -1,7 +1,6 @@
 {
-  "type": "familyModule",
+  "type": "vaultMintBurn",
   "source": {
-    "eventTopic0": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
     "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
     "inputs": [
       "0x4515cef3",
@@ -10,6 +9,35 @@
     ],
     "outputs": [
       "0x4515cef3"
-    ]
+    ],
+    "call": {
+      "minArgs": 4,
+      "nonZeroSender": true,
+      "singleNonZeroCoin": {
+        "count": 3,
+        "startArg": 0
+      },
+      "uintArgs": {
+        "minMint": {
+          "index": 3,
+          "allowZero": true
+        }
+      }
+    },
+    "settlement": {
+      "in": {
+        "scope": "subtree",
+        "from": "$sender",
+        "to": "$target",
+        "maxAmount": "$reqAmt"
+      },
+      "out": {
+        "scope": "subtree",
+        "from": "$zero",
+        "to": "$sender",
+        "minAmount": "$minMint"
+      }
+    },
+    "evidence": "curve-add-liquidity"
   }
 }

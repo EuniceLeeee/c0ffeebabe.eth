@@ -1,7 +1,6 @@
 {
-  "type": "familyModule",
+  "type": "vaultMintBurn",
   "source": {
-    "eventTopic0": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
     "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
     "inputs": [
       "0x7328333b",
@@ -10,6 +9,69 @@
     ],
     "outputs": [
       "0x7328333b"
-    ]
+    ],
+    "call": {
+      "exactArgs": 5,
+      "nonZeroSender": true,
+      "singleNonZeroCoin": {
+        "count": 2,
+        "startArg": 0
+      },
+      "uintArgs": {
+        "minMint": {
+          "index": 2,
+          "allowZero": true
+        },
+        "useEth": {
+          "index": 3,
+          "allowZero": true,
+          "oneOf": [
+            "0",
+            "1"
+          ]
+        }
+      },
+      "addrArgs": {
+        "receiver": {
+          "index": 4,
+          "zeroFallbackToSender": true
+        }
+      }
+    },
+    "outputCheck": {
+      "equals": "$settledOut"
+    },
+    "settlement": {
+      "resolveOrder": "outFirst",
+      "in": {
+        "scope": "subtree",
+        "from": "$sender",
+        "to": "$target",
+        "amount": "$reqAmt",
+        "tiers": [
+          {
+            "from": "$sender",
+            "to": "$target",
+            "maxAmount": "$reqAmt"
+          }
+        ],
+        "allowNativeEth": true,
+        "allowWethWrap": true,
+        "nativeFlagEquals": {
+          "ref": "$useEth",
+          "value": "1"
+        }
+      },
+      "out": {
+        "scope": "subtree",
+        "from": "$zero",
+        "to": "$receiver",
+        "minAmount": "$minMint",
+        "allowWethWrap": true,
+        "nativeInAmount": "$reqAmt"
+      }
+    },
+    "evidence": "curve-crypto-add-liquidity",
+    "evidenceByNativeIn": "curve-crypto-add-liquidity-native"
   }
 }

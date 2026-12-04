@@ -113,20 +113,28 @@ export function tokenToWethReferencesFromRates(
   return marks;
 }
 
+type DirectedPairEntry = {
+  from: string;
+  to: string;
+  keys: { key: string; instance: string; order: number }[];
+  rate?: RawTokenRate;
+  order: number;
+};
+
 /** Consumer-owned index of validated amount ratios. No raw mids, fees or RPC.
  * Topology is fixed for this index; callers rebuild it when topology changes. */
 export class DirectedRateReferenceIndex {
-  private readonly pairs = new Map<string, {
-    from: string; to: string; keys: { key: string; instance: string; order: number }[];
-    rate?: RawTokenRate; order: number;
-  }>();
+  private readonly pairs = new Map<string, DirectedPairEntry>();
   private readonly pairByEdge = new Map<string, string>();
-  private readonly outgoing = new Map<string, string[]>();
   private readonly incoming = new Map<string, Set<string>>();
+  private readonly activeOutgoing = new Map<string, Set<DirectedPairEntry>>();
+  private readonly activeOutgoingSorted = new Map<string, DirectedPairEntry[]>();
+  private readonly activeIncoming = new Map<string, Set<string>>();
   private readonly rates = new Map<string, RawTokenRate>();
   private readonly layers: Map<string, RawTokenRate>[];
   private view: ReadonlyMap<string, RawTokenRate>;
   private readonly weth: string;
+  private dirtyDirect = false;
 
   constructor(edges: readonly TokenEdge[], rateFor: (key: string) => RawTokenRate | undefined, weth: string) {
     this.weth = weth.toLowerCase();
@@ -139,8 +147,6 @@ export class DirectedRateReferenceIndex {
       if (!pair) {
         pair = { from, to, keys: [], order };
         this.pairs.set(id, pair);
-        const outgoing = this.outgoing.get(from) ?? [];
-        outgoing.push(id); this.outgoing.set(from, outgoing);
         const incoming = this.incoming.get(to) ?? new Set<string>();
         incoming.add(from); this.incoming.set(to, incoming);
       }
@@ -150,7 +156,7 @@ export class DirectedRateReferenceIndex {
       if (rate) this.rates.set(key, rate);
     }
     for (const id of this.pairs.keys()) this.reprice(id);
-    for (let hop = 1; hop <= 3; hop++) for (const token of this.outgoing.keys()) {
+    for (let hop = 1; hop <= 3; hop++) for (const token of this.activeOutgoing.keys()) {
       const value = this.mark(token, hop);
       if (value) this.layers[hop]!.set(token, value);
     }
@@ -160,11 +166,12 @@ export class DirectedRateReferenceIndex {
   get marks(): ReadonlyMap<string, RawTokenRate> { return this.view; }
 
   update(changes: ReadonlyMap<string, RawTokenRate | undefined>, mode: "direct" | "dependencies") {
+    if (mode === "direct") this.dirtyDirect = true;
     const pairs = new Set<string>(), removedSources = new Set<string>();
     for (const [key, rate] of changes) {
       const id = this.pairByEdge.get(key);
       if (!id) continue;
-      if (!rate && this.rates.has(key)) removedSources.add(this.pairs.get(id)!.from);
+      if (this.dirtyDirect && !rate && this.rates.has(key)) removedSources.add(this.pairs.get(id)!.from);
       if (rate) this.rates.set(key, rate); else this.rates.delete(key);
       pairs.add(id);
     }
@@ -175,23 +182,31 @@ export class DirectedRateReferenceIndex {
       this.reprice(id);
       if (!sameExactRate(prior, pair.rate) || order !== pair.order) sources.add(pair.from);
     }
-    // Even direct mode propagates loss of a usable edge. A cached conversion
-    // path must not survive a run exclusion / failed quote / removal.
-    const forced = new Set(removedSources);
-    let frontier = removedSources;
-    for (let hop = 1; hop < 3; hop++) {
-      const next = new Set<string>();
-      for (const token of frontier) for (const parent of this.incoming.get(token) ?? []) {
-        forced.add(parent); next.add(parent);
+    // In direct mode (where prior non-removal updates deliberately skipped indirect
+    // propagation), edge removals must force 2-hop incoming re-evaluation so stale
+    // cached paths cannot survive. In pure dependencies mode, every layer[1..3] is
+    // already at exact fixed-point equilibrium, so changes propagate strictly from
+    // repriced sources and active incoming parents of tokens whose layer[hop - 1] mark changed.
+    let forced: Set<string> | undefined;
+    if (this.dirtyDirect && removedSources.size > 0) {
+      forced = new Set(removedSources);
+      let frontier = removedSources;
+      for (let hop = 1; hop < 3; hop++) {
+        const next = new Set<string>();
+        for (const token of frontier) for (const parent of this.incoming.get(token) ?? []) {
+          forced.add(parent); next.add(parent);
+        }
+        frontier = next;
       }
-      frontier = next;
     }
     let changed = new Set<string>(), recomputedTokens = 0;
     for (let hop = 1; hop <= 3; hop++) {
-      const affected = new Set([...sources, ...forced]);
+      const affected = new Set(sources);
+      if (forced) for (const token of forced) affected.add(token);
       if (mode === "dependencies") for (const token of changed) {
         affected.add(token);
-        for (const parent of this.incoming.get(token) ?? []) affected.add(parent);
+        const parents = this.dirtyDirect ? this.incoming.get(token) : this.activeIncoming.get(token);
+        for (const parent of parents ?? []) affected.add(parent);
       }
       const nextChanged = new Set<string>();
       for (const token of affected) {
@@ -209,6 +224,7 @@ export class DirectedRateReferenceIndex {
 
   private reprice(id: string): void {
     const pair = this.pairs.get(id)!, instances = new Map<string, RawTokenRate>();
+    const wasActive = pair.rate !== undefined, priorOrder = pair.order;
     pair.order = Infinity;
     for (const { key, instance, order } of pair.keys) {
       const rate = this.rates.get(key);
@@ -218,19 +234,54 @@ export class DirectedRateReferenceIndex {
       if (!prior || compareRates(rate, prior) > 0) instances.set(instance, rate);
     }
     pair.rate = instances.size ? bestRate([...instances.values()]) : undefined;
+    const isActive = pair.rate !== undefined;
+    if (!wasActive && isActive) {
+      let out = this.activeOutgoing.get(pair.from);
+      if (!out) { out = new Set(); this.activeOutgoing.set(pair.from, out); }
+      out.add(pair);
+      this.activeOutgoingSorted.delete(pair.from);
+      let inc = this.activeIncoming.get(pair.to);
+      if (!inc) { inc = new Set(); this.activeIncoming.set(pair.to, inc); }
+      inc.add(pair.from);
+    } else if (wasActive && !isActive) {
+      const out = this.activeOutgoing.get(pair.from);
+      if (out) {
+        out.delete(pair);
+        if (out.size === 0) this.activeOutgoing.delete(pair.from);
+      }
+      this.activeOutgoingSorted.delete(pair.from);
+      const inc = this.activeIncoming.get(pair.to);
+      if (inc) {
+        inc.delete(pair.from);
+        if (inc.size === 0) this.activeIncoming.delete(pair.to);
+      }
+    } else if (isActive && priorOrder !== pair.order) {
+      this.activeOutgoingSorted.delete(pair.from);
+    }
+  }
+
+  private getActiveOutgoing(token: string): readonly DirectedPairEntry[] | undefined {
+    const set = this.activeOutgoing.get(token);
+    if (!set || set.size === 0) return undefined;
+    let sorted = this.activeOutgoingSorted.get(token);
+    if (!sorted) {
+      sorted = [...set].sort((a, b) => a.order - b.order);
+      this.activeOutgoingSorted.set(token, sorted);
+    }
+    return sorted;
   }
 
   private mark(token: string, hop: number): RawTokenRate | undefined {
     const previous = this.layers[hop - 1]!, shorter = previous.get(token);
     if (shorter) return shorter;
+    const pairs = this.getActiveOutgoing(token);
+    if (!pairs) return undefined;
     let best: RawTokenRate | undefined;
-    // Graph-order ties match the full builder, including newly available pairs.
-    const pairs = (this.outgoing.get(token) ?? []).map(id => this.pairs.get(id)!)
-      .sort((a, b) => a.order - b.order);
-    for (const pair of pairs) {
+    for (let i = 0; i < pairs.length; i++) {
+      const pair = pairs[i]!;
       const tail = previous.get(pair.to);
-      if (!pair.rate || !tail) continue;
-      const value = multiply(pair.rate, tail);
+      if (!tail) continue;
+      const value = multiply(pair.rate!, tail);
       if (!best || compareRates(value, best) > 0) best = value;
     }
     return best;

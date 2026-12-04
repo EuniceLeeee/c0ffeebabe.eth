@@ -67,7 +67,7 @@ test('source generator supports 0..N identity options, checks mismatches and rej
  await mkdir(dir,{recursive:true});await writeFile(join(root,'src/searcher/venues/selector-family-module.ts'),'export {};');
  const family=new URL('../venues/selector-native/selector-95991276-family/',import.meta.url),scripts=new URL('../../../../scripts/',import.meta.url);
  for(const [dest,from,names] of [[dir,family,['edge-discovery.json','discover.mjs','programs/sell-gem.program.json']],
-   [join(temp,'scripts'),scripts,['selector-family-event-discovery.mjs','selector-direct-f3/receipt-call-owners.mjs']]] as const)
+   [join(temp,'scripts'),scripts,['selector-family-event-discovery.mjs','selector-discovery/hex.mjs','selector-discovery/settlement.mjs','selector-discovery/engines.mjs','selector-direct-f3/receipt-call-owners.mjs']]] as const)
   for(const name of names){const file=join(dest,name);await mkdir(dirname(file),{recursive:true});await writeFile(file,await readFile(new URL(name,from)));}
  const ef=join(dir,'execution.source.json'),idf=join(dir,'identity.source.json'),ir=join(dir,'selector-95991276.json');
  await writeFile(ef,JSON.stringify(exec));await writeFile(idf,JSON.stringify(identity));
@@ -79,4 +79,41 @@ test('source generator supports 0..N identity options, checks mismatches and rej
  assert.deepEqual(JSON.parse(await readFile(ir,'utf8')).programs.map((p:any)=>p.type),['execution']);
  await writeFile(idf,JSON.stringify(identity));await rm(ef);await assert.rejects(sync({rootDirectory:root,mode:'write'}),/requires its matching/);
  await rm(idf);await assert.rejects(sync({rootDirectory:root,mode:'write'}),/cannot replace missing authored/);
+});
+
+test('selector-source-discovery/v2 seal enforces selfContained imports, forbids allowance smuggling, and forbids orphan discover.mjs',async t=>{
+ const {readSelectorDiscoveryRuleHash}=await import('../venues/selector-discovery-rule-hash.js');
+ const {pathToFileURL}=await import('node:url');
+ const temp=await mkdtemp(join(tmpdir(),'selector-v2-seal-'));t.after(()=>rm(temp,{recursive:true,force:true}));
+ const scriptsSrc=new URL('../../../../scripts/',import.meta.url);
+ const scriptsDir=join(temp,'scripts');
+ for(const name of ['selector-family-event-discovery.mjs','selector-discovery/hex.mjs','selector-discovery/settlement.mjs','selector-discovery/engines.mjs','selector-direct-f3/receipt-call-owners.mjs']){
+  const dest=join(scriptsDir,name);await mkdir(dirname(dest),{recursive:true});await writeFile(dest,await readFile(new URL(name,scriptsSrc)));
+ }
+ const famDir=join(temp,'fam');await mkdir(famDir,{recursive:true});
+ const scriptsUrl=pathToFileURL(scriptsDir+'/'),famUrl=pathToFileURL(famDir+'/');
+
+ // 1. Valid declarative eventSwap (0 discover.mjs) succeeds
+ await writeFile(join(famDir,'edge-discovery.json'),JSON.stringify({type:'eventSwap',source:{inputs:['0x022c0d9f'],outputs:['0x022c0d9f']}}));
+ const h1=await readSelectorDiscoveryRuleHash(famUrl,scriptsUrl);
+ assert.match(h1,/^[0-9a-f]{64}$/);
+
+ // 2. Orphan discover.mjs alongside declarative rule fails closed
+ await writeFile(join(famDir,'discover.mjs'),'export function discover(){}\n');
+ await assert.rejects(readSelectorDiscoveryRuleHash(famUrl,scriptsUrl),/orphan discover\.mjs/);
+
+ // 3. Unsealed import in familyModule discover.mjs fails closed
+ await writeFile(join(famDir,'edge-discovery.json'),JSON.stringify({type:'familyModule',source:{inputs:['0x022c0d9f'],outputs:['0x022c0d9f']}}));
+ await writeFile(join(famDir,'discover.mjs'),'import fs from "node:fs"; export function discover(){return fs;}\n');
+ await assert.rejects(readSelectorDiscoveryRuleHash(famUrl,scriptsUrl),/unsealed selector discovery module dependency/);
+
+ // 4. allowance smuggling fails closed
+ await writeFile(join(famDir,'discover.mjs'),'export function discover(){}\n');
+ await writeFile(join(famDir,'edge-discovery.json'),JSON.stringify({type:'familyModule',source:{allowance:{eventTopic0:'0x'+'11'.repeat(32)},inputs:['0x022c0d9f'],outputs:['0x022c0d9f']}}));
+ await assert.rejects(readSelectorDiscoveryRuleHash(famUrl,scriptsUrl),/allowance smuggling is forbidden/);
+
+ // 5. Unallowlisted import inside kernel module fails closed
+ await writeFile(join(famDir,'edge-discovery.json'),JSON.stringify({type:'familyModule',source:{inputs:['0x022c0d9f'],outputs:['0x022c0d9f']}}));
+ await writeFile(join(scriptsDir,'selector-discovery/hex.mjs'),'import crypto from "node:crypto";\nexport const x = crypto;\n');
+ await assert.rejects(readSelectorDiscoveryRuleHash(famUrl,scriptsUrl),/unsealed selector discovery module dependency/);
 });

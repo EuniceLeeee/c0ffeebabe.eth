@@ -3,6 +3,15 @@ import { addressToBytes, concatBytes, uint24ToBytes, uint256ToBytes } from "../e
 import type { ActionAdapter, ResolvedPlanNode } from "../types.js";
 import { assertExecutionRounding } from "../shared/executor/amount-rounding.js";
 
+const HEX_DATA_RE = /^0x(?:[0-9a-fA-F]{2})*$/;
+function fastBytes(data: string | Uint8Array): Uint8Array {
+  if (data instanceof Uint8Array) return data;
+  if (typeof data === "string" && HEX_DATA_RE.test(data)) {
+    return Buffer.from(data.slice(2), "hex");
+  }
+  return ethers.getBytes(data);
+}
+
 /** Bounded protocol-neutral register program. r0 is the current leg's input.
  * Family modules own calldata, arithmetic and callback layout. No quote results
  * or amount-dependent off-chain reads are inputs to this format. */
@@ -24,7 +33,7 @@ export class RuntimeAmountProgram {
   /** Explicit new-runtime encoding of an ordinary CALL, with no value,
    * register patches or callback frame. The default call() ABI is unchanged. */
   directCall(target: string, data: string | Uint8Array): this {
-    const bytes = ethers.getBytes(data);
+    const bytes = fastBytes(data);
     return this.push(new Uint8Array([10]), addressToBytes(target), uint24ToBytes(bytes.length), bytes);
   }
   /** Check a returned unsigned word, or the magnitude of a negative signed
@@ -60,7 +69,7 @@ export class RuntimeAmountProgram {
      * callback is permitted; the Family validates the returned ABI bytes. */
     revertBytes?: number;
   } = {}): this {
-    const bytes = ethers.getBytes(data), patches = input.patches ?? [];
+    const bytes = fastBytes(data), patches = input.patches ?? [];
     if (patches.length > 255 || patches.some(p => !Number.isSafeInteger(p.offset) || p.offset < 4 || p.offset + 32 > bytes.length)) {
       throw new Error("runtime call patch bounds");
     }

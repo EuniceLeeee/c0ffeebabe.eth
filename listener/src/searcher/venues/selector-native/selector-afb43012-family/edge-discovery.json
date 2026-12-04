@@ -1,1 +1,39 @@
-{"type":"familyModule","source":{"eventTopic0":"0x8b3e96f2b889fa771c53c981b40daf005f63f637f1869f707052d15a3dd97140","transferTopic":"0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef","inputs":["0xafb43012","0x23b872dd","0xa9059cbb"],"outputs":["0xafb43012"]}}
+{
+  "type": "eventSwap",
+  "source": {
+    "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+    "inputs": [
+      "0xafb43012",
+      "0x23b872dd",
+      "0xa9059cbb"
+    ],
+    "outputs": [
+      "0xafb43012"
+    ],
+    "event": {
+      "topic0": "0x8b3e96f2b889fa771c53c981b40daf005f63f637f1869f707052d15a3dd97140",
+      "topicCount": 2,
+      "dataWords": 4,
+      "uintFields": {
+        "amountIn": "data1",
+        "amountOut": "data3"
+      }
+    },
+    "settlement": {
+      "order": "transfersBeforeEvent",
+      "in": {
+        "scope": "tx",
+        "forbidZeroEmitter": false,
+        "to": "$target",
+        "amount": "$amountIn"
+      },
+      "out": {
+        "scope": "tx",
+        "forbidZeroEmitter": false,
+        "from": "$target",
+        "amount": "$amountOut"
+      }
+    },
+    "evidence": "curve-token-exchange"
+  }
+}

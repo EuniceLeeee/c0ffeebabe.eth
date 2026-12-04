@@ -110,8 +110,8 @@ async function loadFamily(tag: W5Tag) {
   const idSrc = JSON.parse(readFileSync(join(familyDir, "identity.source.json"), "utf8"));
   const generated = JSON.parse(readFileSync(join(familyDir, `selector-${tag}.json`), "utf8"));
   const rule = JSON.parse(readFileSync(join(familyDir, "edge-discovery.json"), "utf8"));
-  const discoverRaw = readFileSync(join(familyDir, "discover.mjs"), "utf8");
-  const discoverMod = await import(new URL("discover.mjs", familyUrl).href);
+  const discoverRaw = rule.type === "familyModule" ? readFileSync(join(familyDir, "discover.mjs"), "utf8") : "";
+  const discoverMod = rule.type === "familyModule" ? await import(new URL("discover.mjs", familyUrl).href) : undefined;
 
   const programFiles = readdirSync(join(familyDir, "programs")).sort();
   assert(programFiles.length >= 1 && programFiles.length <= 16, `${tag}: programs/ count out of 1..16`);
@@ -141,7 +141,7 @@ async function loadFamily(tag: W5Tag) {
     programSources,
     rule,
     discoverRaw,
-    discover: discoverMod.discover as (...args: unknown[]) => unknown,
+    discover: discoverMod?.discover as ((...args: unknown[]) => unknown) | undefined,
     ruleHash,
     rawExec,
     def,

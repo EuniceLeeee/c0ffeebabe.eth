@@ -35,7 +35,7 @@ export function startupPriceSessions(input:{
   const directSessions=new Map<string,StartupQuoteLegSession>();
   const templateSessions=new Map<string,StartupQuoteLegSession>();
   const preparedStrictIds=new Set<string>();
-  const AUTHORITY_CHUNK_SIZE=1500;
+  const AUTHORITY_CHUNK_SIZE=4000;
   const prepareQuote=async(ids:ReadonlySet<string>):Promise<void>=>{
     const prep=trials.prepareQuote?.(ids,input.source);
     if(prep&&typeof (prep as Promise<void>).then==="function")await prep;

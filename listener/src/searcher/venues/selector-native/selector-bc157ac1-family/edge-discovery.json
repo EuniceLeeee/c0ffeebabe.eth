@@ -1,7 +1,6 @@
 {
-  "type": "familyModule",
+  "type": "vaultMintBurn",
   "source": {
-    "eventTopic0": "0xdcbc1c05240f31ff3ad067ef1ee35ce4997762752e3a095284754544f4c709d7",
     "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
     "inputs": [
       "0xbc157ac1",
@@ -10,6 +9,96 @@
     ],
     "outputs": [
       "0xbc157ac1"
-    ]
+    ],
+    "call": {
+      "minArgs": 3,
+      "uintArgs": {
+        "assetsArg": 0,
+        "minOutArg": {
+          "index": 2,
+          "allowZero": true
+        }
+      },
+      "addrArgs": {
+        "receiverArg": 1
+      }
+    },
+    "event": {
+      "topic0": "0xdcbc1c05240f31ff3ad067ef1ee35ce4997762752e3a095284754544f4c709d7",
+      "topicCount": 3,
+      "dataWords": 2,
+      "addrFields": {
+        "caller": {
+          "ref": "topic1",
+          "allowZero": true
+        },
+        "owner": "topic2"
+      },
+      "uintFields": {
+        "assets": "data0",
+        "shares": "data1"
+      },
+      "checks": [
+        {
+          "left": "$assets",
+          "op": "==",
+          "right": "$assetsArg"
+        },
+        {
+          "left": "$owner",
+          "op": "==",
+          "right": "$receiverArg"
+        }
+      ]
+    },
+    "settlement": {
+      "in": {
+        "scope": "subtree",
+        "tiers": [
+          {
+            "forbidZeroEmitter": false,
+            "notTokens": [
+              "$target"
+            ],
+            "from": "$caller",
+            "notFrom": "$zero",
+            "to": "$target",
+            "amount": "$assets",
+            "pick": "last"
+          },
+          {
+            "forbidZeroEmitter": false,
+            "notTokens": [
+              "$target"
+            ],
+            "notFrom": "$zero",
+            "to": "$target",
+            "amount": "$assets",
+            "pick": "first"
+          },
+          {
+            "forbidZeroEmitter": false,
+            "notTokens": [
+              "$target"
+            ],
+            "from": "$caller",
+            "notFrom": "$zero",
+            "notTo": "$zero",
+            "amount": "$assets",
+            "pick": "first"
+          }
+        ]
+      },
+      "out": {
+        "scope": "subtree",
+        "forbidZeroEmitter": false,
+        "token": "$target",
+        "from": "$zero",
+        "to": "$receiverArg",
+        "amount": "$shares",
+        "pick": "last"
+      }
+    },
+    "evidence": "ftoken-deposit-min-out"
   }
 }

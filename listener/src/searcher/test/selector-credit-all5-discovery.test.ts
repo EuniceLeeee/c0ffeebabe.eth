@@ -7,14 +7,7 @@ import { composeFamilyObservations } from '../../../../scripts/selector-family-d
 import { familyDiscoveryCatalogFromEntries } from '../../../../scripts/selector-family-discovery-sql.mjs';
 import { discover as fluidT2Discover } from '../venues/selector-native/selector-10259f26-family/discover.mjs';
 import { discover as aaveSupplyDiscover } from '../venues/selector-native/selector-617ba037-family/discover.mjs';
-import { discover as aaveBorrowDiscover } from '../venues/selector-native/selector-a415bcad-family/discover.mjs';
-import { discover as morphoBorrowDiscover } from '../venues/selector-native/selector-50d8cd4b-family/discover.mjs';
-import { discover as cometSupplyDiscover } from '../venues/selector-native/selector-f2b9fdb8-family/discover.mjs';
-import { discover as cometWithdrawToDiscover } from '../venues/selector-native/selector-c3b35a7e-family/discover.mjs';
-import { discover as cometBorrowDiscover } from '../venues/selector-native/selector-f3fef3a3-family/discover.mjs';
-import { discover as erc4626DepositDiscover } from '../venues/selector-native/selector-6e553f65-family/discover.mjs';
 import { discover as eulerBorrowDiscover } from '../venues/selector-native/selector-4b3fd148-family/discover.mjs';
-import { discover as siloBorrowDiscover } from '../venues/selector-native/selector-4b8a3529-family/discover.mjs';
 
 const SELECTORS = [
   '0x10259f26',
@@ -47,14 +40,7 @@ const rules = {
 const modules = {
   '0x10259f26': fluidT2Discover,
   '0x617ba037': aaveSupplyDiscover,
-  '0xa415bcad': aaveBorrowDiscover,
-  '0x50d8cd4b': morphoBorrowDiscover,
-  '0xf2b9fdb8': cometSupplyDiscover,
-  '0xc3b35a7e': cometWithdrawToDiscover,
-  '0xf3fef3a3': cometBorrowDiscover,
-  '0x6e553f65': erc4626DepositDiscover,
   '0x4b3fd148': eulerBorrowDiscover,
-  '0x4b8a3529': siloBorrowDiscover,
 };
 
 const A = (n) => '0x' + n.toString(16).padStart(40, '0');

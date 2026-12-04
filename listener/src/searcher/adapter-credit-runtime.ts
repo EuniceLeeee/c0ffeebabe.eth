@@ -10,6 +10,8 @@ import {
   type CentralCallerAuthorityInput,
 } from "./adapter-work-intent.js";
 import { deriveEdgeTaxonomy } from "./strategy-taxonomy.js";
+import { applyRuntimeAssetBoundary, executionNativeSides } from "./execution-asset-boundary.js";
+import { resolveCreditRuntimeLegBuilder } from "./venues/declarative-execution.js";
 import type { TokenEdge } from "./planner/token-graph.js";
 import { normalizeStateResourceKeys } from "./venues/route-state-resources.js";
 import {
@@ -708,6 +710,116 @@ export function issueCreditExecutionHandle(input: {
     generation: input.generation,
   }));
   return handle;
+}
+
+/** Synchronous Credit runtime-amount leg compiled from current-source strict
+ * route authority and its current-source verified collateral->debt rate. */
+export function buildCreditRuntimeAmountLeg(input: {
+  readonly family: LoadedFamilyBox;
+  readonly route: CreditRouteRuntimeHandle;
+  readonly source: CanonicalSource;
+  readonly runtime: CentralAdapterRuntime;
+  readonly executor: string;
+  readonly runtimeEvidence: readonly RuntimeEvidence[];
+  readonly actionOwnership: Pick<FamilyCapabilityCatalog, "ownerOfAction">;
+  readonly creditRuntimeRate: { readonly amountIn: bigint; readonly amountOut: bigint };
+  readonly settlement?: import("../adapters/runtime-amount-program.js").RuntimeSettlementRequest;
+}): import("../adapters/runtime-amount-program.js").RuntimeAmountLeg | null {
+  if (input.settlement !== undefined) return null;
+  const plugin = resolveCreditPlugin(input.family);
+  const routeRecord = resolveCreditRouteHandle(input.family, input.route);
+  assertSource(input.source, input.source.generation);
+  if (
+    !sameSource(routeRecord.source, input.source) ||
+    routeRecord.generation !== input.source.generation
+  ) {
+    throw new Error("Credit runtime leg source differs from route handle");
+  }
+  const executor = canonicalAddress(input.executor, "Credit runtime executor");
+  const evidence = sealRuntimeEvidence(
+    input.runtimeEvidence,
+    input.family.plugin.manifest.familyId,
+    routeRecord.route.instanceKey,
+    input.source,
+  );
+  const subject = Object.freeze({
+    familyId: input.family.plugin.manifest.familyId,
+    instanceKey: routeRecord.route.instanceKey,
+    routeKey: routeRecord.route.routeKey,
+  });
+  const binding = {
+    stage: "exact-refine" as const,
+    familyId: subject.familyId,
+    subject,
+    subjectKey: adapterWorkSubjectKey(subject),
+    source: input.source,
+    callerRole: "executor" as const,
+  };
+  const caller = snapshotCentralCallerAuthority(
+    input.runtime.callerAuthority.bind(binding),
+  );
+  if (caller.executor !== executor) {
+    throw new Error("Credit runtime execution caller mismatch");
+  }
+  input.runtime.generationFence.assertCurrent(
+    input.source.generation,
+    input.source,
+  );
+  const builder = resolveCreditRuntimeLegBuilder(plugin);
+  if (!builder) return null;
+  executionNativeSides(routeRecord.route);
+  const leg = builder(
+    Object.freeze({
+      descriptor: routeRecord.descriptor,
+      route: routeRecord.route,
+      source: freezeSource(input.source),
+      executor: input.executor,
+      runtimeEvidence: evidence,
+      creditRuntimeRate: Object.freeze({
+        amountIn: input.creditRuntimeRate.amountIn,
+        amountOut: input.creditRuntimeRate.amountOut,
+      }),
+      ...(caller.transactionOrigin === undefined
+        ? {}
+        : { transactionOrigin: caller.transactionOrigin }),
+    }),
+  );
+  input.runtime.generationFence.assertCurrent(
+    input.source.generation,
+    input.source,
+  );
+  const current = snapshotCentralCallerAuthority(
+    input.runtime.callerAuthority.bind(binding),
+  );
+  if (
+    current.executor !== caller.executor ||
+    current.transactionOrigin !== caller.transactionOrigin
+  ) {
+    throw new Error("Credit runtime execution caller changed");
+  }
+  if (leg === null) return null;
+  if (
+    !input.family.plugin.manifest.ownedActionAdapterIds.includes(
+      leg.actionAdapterId,
+    ) ||
+    input.actionOwnership.ownerOfAction(leg.actionAdapterId) !==
+      input.family.plugin.manifest.familyId ||
+    (leg.inputMode !== undefined && leg.inputMode !== "maximum") ||
+    typeof leg.program !== "string" ||
+    !/^0x01(?:[a-fA-F0-9]{2})+$/.test(leg.program) ||
+    leg.program.length > 131074
+  ) {
+    throw new Error("Credit runtime execution program ownership or bounds");
+  }
+  return applyRuntimeAssetBoundary({
+    route: routeRecord.route,
+    executor: input.executor,
+    leg: Object.freeze({
+      actionAdapterId: leg.actionAdapterId,
+      program: leg.program,
+      ...(leg.inputMode === undefined ? {} : { inputMode: leg.inputMode }),
+    }),
+  });
 }
 
 /** Synchronous Credit execution; only the issuer-bound execution handle is accepted. */

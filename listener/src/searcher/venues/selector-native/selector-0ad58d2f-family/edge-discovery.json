@@ -1,7 +1,6 @@
 {
-  "type": "familyModule",
+  "type": "vaultMintBurn",
   "source": {
-    "eventTopic0": "0xfbde797d201c681b91056529119e0b02407c7bb96a4a2c75c01fc9667232c8db",
     "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
     "inputs": [
       "0x0ad58d2f"
@@ -9,6 +8,78 @@
     "outputs": [
       "0x0ad58d2f",
       "0xa9059cbb"
-    ]
+    ],
+    "call": {
+      "exactArgs": 3,
+      "nonZeroSender": true,
+      "forbidTargets": [
+        "0xf939e0a03fb07f59a73314e73794be0e57ac1b4e"
+      ],
+      "uintArgs": {
+        "sharesArg": 0,
+        "minAssets": {
+          "index": 1,
+          "allowZero": true
+        }
+      },
+      "addrArgs": {
+        "receiver": 2
+      }
+    },
+    "event": {
+      "topic0": "0xfbde797d201c681b91056529119e0b02407c7bb96a4a2c75c01fc9667232c8db",
+      "topicCount": 4,
+      "dataWords": 2,
+      "matchAddr": {
+        "topic1": "$sender",
+        "topic2": "$receiver",
+        "topic3": "$sender"
+      },
+      "uintFields": {
+        "assets": "data0",
+        "shares": "data1"
+      },
+      "checks": [
+        {
+          "left": "$shares",
+          "op": "==",
+          "right": "$sharesArg"
+        },
+        {
+          "left": "$assets",
+          "op": ">=",
+          "right": "$minAssets"
+        }
+      ]
+    },
+    "outputCheck": {
+      "equals": "$assets"
+    },
+    "settlement": {
+      "afterPrevEvent": true,
+      "order": "transfersBeforeEvent",
+      "in": {
+        "scope": "subtree",
+        "afterPrevEvent": true,
+        "beforeEvent": true,
+        "token": "$target",
+        "from": "$sender",
+        "to": "$zero",
+        "amount": "$shares"
+      },
+      "out": {
+        "scope": "subtree",
+        "afterPrevEvent": true,
+        "beforeEvent": true,
+        "notTokens": [
+          "$target",
+          "0xf939e0a03fb07f59a73314e73794be0e57ac1b4e"
+        ],
+        "from": "$target",
+        "to": "$receiver",
+        "amount": "$assets"
+      }
+    },
+    "evidence": "yieldbasis-lt-withdraw-receiver"
   }
 }

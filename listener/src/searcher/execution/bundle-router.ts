@@ -85,11 +85,16 @@ export class DryRunBundleRouter implements BundleRouter {
   constructor(
     private readonly botvmAddress?: string,
     private readonly defaultGasUsed = 12_000_000,
+    private readonly enforceProductionEconomics = false,
   ) {}
 
   async submit(bundle: BundleSubmission): Promise<SubmitResult[]> {
     const safetyReject = standingPositionSafetyReject(bundle);
     if (safetyReject) return [safetyReject];
+    if (this.enforceProductionEconomics) {
+      const economicsReject = productionEconomicsSafetyReject(bundle);
+      if (economicsReject) return [economicsReject];
+    }
     this.submissions.push(bundle);
     return [{
       builder: "dry-run",
@@ -217,12 +222,19 @@ export function createBundleRouter(input: {
   bribePaymentMode?: BribePaymentMode;
   evidence?: BuilderEvidenceSink;
   dryRun: boolean;
+  enforceDryRunEconomics?: boolean;
   wallet: ethers.Wallet | ethers.VoidSigner;
   provider: ethers.JsonRpcProvider;
   botvmAddress: string;
   defaultGasUsed: number;
 }): BundleRouter {
-  if (input.dryRun) return new DryRunBundleRouter(input.botvmAddress, input.defaultGasUsed);
+  if (input.dryRun) {
+    return new DryRunBundleRouter(
+      input.botvmAddress,
+      input.defaultGasUsed,
+      input.enforceDryRunEconomics ?? false,
+    );
+  }
   if (input.wallet instanceof ethers.VoidSigner) throw new Error("live submission requires a signing wallet");
   return new ProductionBundleRouter(
       input.wallet,

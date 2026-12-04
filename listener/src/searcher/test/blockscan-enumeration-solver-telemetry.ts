@@ -15,6 +15,8 @@ import test from "node:test";
 import { Worker } from "node:worker_threads";
 import type { BlockScanOpportunity } from "../detector/detector.js";
 import { prepareBlockScanCandidatesWithoutExactRefinement } from "../detector/blockscan-candidate-refinement.js";
+import { blockScanGridWinnerPassesRefinementGasFloor } from "../blockscan-runtime-loop.js";
+import { resolveBlockScanCoreConfig } from "../runtime/live-blockscan-runtime.js";
 import type { TokenEdge } from "../planner/token-graph.js";
 import {
   blockScanRouteId,
@@ -79,6 +81,36 @@ test("route retention defaults to 10 GiB without changing price or disk reserves
       await sink.shutdown(5_000);
     }
   }
+});
+
+test("coarse grid requires strictly above 0.8 times estimated gas to refine", () => {
+  assert.equal(blockScanGridWinnerPassesRefinementGasFloor(55n, 100n), false);
+  assert.equal(blockScanGridWinnerPassesRefinementGasFloor(79n, 100n), false);
+  assert.equal(blockScanGridWinnerPassesRefinementGasFloor(80n, 100n), false);
+  assert.equal(blockScanGridWinnerPassesRefinementGasFloor(81n, 100n), true);
+  assert.equal(blockScanGridWinnerPassesRefinementGasFloor(4n, 6n), false);
+  assert.equal(blockScanGridWinnerPassesRefinementGasFloor(5n, 6n), true);
+  assert.equal(blockScanGridWinnerPassesRefinementGasFloor(100n, 0n), false);
+});
+
+test("the production config forwards the first 100 eligible enumeration ranks for planning", () => {
+  const config = resolveBlockScanCoreConfig({ SEARCHER_BLOCKSCAN_MAX_CANDIDATES: "100" });
+  const candidates = Array.from({ length: 102 }, (_, n) => ({
+    ...opportunity(100, [
+      edge("adapter-a", address(n * 2 + 101), address(1), address(2)),
+      edge("adapter-b", address(n * 2 + 102), address(2), address(1)),
+    ]),
+    cycleId: String(n + 1),
+    searchSeed: { startToken: address(1), searchCenter: 100n, maxInput: 100n },
+  }));
+  const prepared = prepareBlockScanCandidatesWithoutExactRefinement(candidates, config.maxCandidates, {
+    probeAmountsByOpportunity: new Map(candidates.map(candidate => [candidate, 100n])),
+  });
+  assert.deepEqual(
+    prepared.opportunities.map(candidate => candidate.cycleId),
+    candidates.slice(0, 100).map(candidate => candidate.cycleId),
+  );
+  assert.equal(prepared.disabled.eligibleNotSelected, 2);
 });
 
 test("Exact OFF preserves the complete real telemetry record with exact=null", async () => {

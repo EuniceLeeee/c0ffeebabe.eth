@@ -54,6 +54,7 @@ const DISALLOWED_IMPACT_DIRECTION = /\bimpact\.direction\s*===/;
  * and `live-sql-pricing-admission.ts`) and be imported by Test — never re-implemented in Test.
  */
 const TEST_ORCHESTRATION_FILES = new Set([
+  "src/searcher/test/protocol-acceptance-cli.ts",
   "src/searcher/test/protocol-acceptance-test.ts",
   "src/searcher/quoted-edge-funnel-gate.ts",
   "src/searcher/selector-parity-physical-exclusion.ts",
@@ -78,6 +79,8 @@ const FORBIDDEN_LIVE_PRICING_REIMPL_CALLS_IN_ACCEPTANCE = [
   "buildSqlEdgeLiveProducer(",
   "prepareSqlSourceStartupInputs(",
   "startupRevertFilterEnabled(",
+  "buildLiveSqlEffectiveMidSnapshot(",
+  "createLiveSqlMaterializationSession(",
 ];
 
 const FORBIDDEN_PHYSICS_REIMPL_PATTERNS_IN_TEST = [
@@ -143,6 +146,11 @@ function checkLiveTestSingleSourceParity(failures: string[]): void {
           needle: "live-sql-pricing-admission",
         },
         {
+          role: "live",
+          path: resolve("src/searcher/runtime/live-blockscan-runtime.ts"),
+          needle: "live-sql-pricing-admission",
+        },
+        {
           role: "test",
           path: resolve("src/searcher/test/protocol-acceptance-test.ts"),
           needle: "live-sql-pricing-admission",
@@ -151,6 +159,31 @@ function checkLiveTestSingleSourceParity(failures: string[]): void {
           role: "test",
           path: resolve("src/searcher/quoted-edge-funnel-gate.ts"),
           needle: "live-sql-pricing-admission",
+        },
+      ],
+    },
+    {
+      sharedModule: "src/searcher/runtime/live-blockscan-runtime.ts",
+      consumers: [
+        {
+          role: "live",
+          path: resolve("src/searcher/main.ts"),
+          needle: "assembleLiveBlockScanRuntime",
+        },
+        {
+          role: "live",
+          path: resolve("src/searcher/live-dryrun-replay-cli.ts"),
+          needle: "assembleLiveBlockScanRuntime",
+        },
+        {
+          role: "test",
+          path: resolve("src/searcher/test/protocol-acceptance-test.ts"),
+          needle: "assembleLiveBlockScanRuntime",
+        },
+        {
+          role: "test",
+          path: resolve("src/searcher/quoted-edge-funnel-gate.ts"),
+          needle: "live-blockscan-runtime",
         },
       ],
     },
@@ -235,7 +268,7 @@ function main(): void {
       for (const callToken of FORBIDDEN_LIVE_PRICING_REIMPL_CALLS_IN_ACCEPTANCE) {
         if (text.includes(callToken)) {
           failures.push(
-            `[live-test-parity] ${rel}: must not assemble Live pricing directly via "${callToken}"; call buildLiveSqlEffectiveMidSnapshot() from src/searcher/live-sql-pricing-admission.ts`,
+            `[live-test-parity] ${rel}: must not assemble Live pricing directly via "${callToken}"; call assembleLiveBlockScanRuntime() from src/searcher/runtime/live-blockscan-runtime.ts`,
           );
         }
       }

@@ -1,7 +1,6 @@
 {
-  "type": "familyModule",
+  "type": "eventSwap",
   "source": {
-    "eventTopic0": "0xdc004dbca4ef9c966218431ee5d9133d337ad018dd5b5c5493722803f75c64f7",
     "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
     "inputs": [
       "0x2668dfaa",
@@ -10,6 +9,37 @@
     ],
     "outputs": [
       "0x2668dfaa"
-    ]
+    ],
+    "event": {
+      "topic0": "0xdc004dbca4ef9c966218431ee5d9133d337ad018dd5b5c5493722803f75c64f7",
+      "topicCount": 1,
+      "dataWords": 4,
+      "uintFields": {
+        "amountIn": "data1",
+        "amountOut": "data2"
+      },
+      "addrFields": {
+        "toEvt": "data3"
+      }
+    },
+    "settlement": {
+      "forbidEthWethPair": true,
+      "in": {
+        "scope": "subtree",
+        "forbidZeroEmitter": false,
+        "from": "$sender",
+        "amount": "$amountIn",
+        "allowNativeEth": true
+      },
+      "out": {
+        "scope": "subtree",
+        "forbidZeroEmitter": false,
+        "to": "$toEvt",
+        "amount": "$amountOut",
+        "allowNativeEth": true,
+        "ethOutMode": "implicit"
+      }
+    },
+    "evidence": "fluid-dex-swap-in"
   }
 }

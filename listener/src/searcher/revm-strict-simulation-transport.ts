@@ -1,4 +1,5 @@
 import { getBytes, keccak256 } from "ethers";
+import { isStateCallAbortedError } from "../shared/state/state-backend.js";
 import { applyStrictAssetBoundary, type StrictExecutionAssetBoundary } from "./execution-asset-boundary.js";
 import { buildSubscriptCalldata, assertSubscriptCalldata } from "../shared/executor/botvm-program-entry.js";
 import { EthSimulateV1Simulator } from "./simulator/eth-simulate-v1.js";
@@ -93,8 +94,14 @@ export function createRevmStrictSimulationTransport(input: {
       if (error instanceof RevmFatalError) fatal(error.fatal);
       open(control);
       const message = error instanceof Error ? error.message : undefined;
-      const safeMessage = message === "revm-sim request deadline timed out" ? "strict simulation deadline reached"
-        : message === "revm-sim request aborted" ? "strict simulation cancelled"
+      const safeMessage =
+        message === "revm-sim request deadline timed out" ||
+        message === "node simulation deadline" ||
+        (isStateCallAbortedError(error) && error.kind === "deadline")
+          ? "strict simulation deadline reached"
+        : message === "revm-sim request aborted" ||
+          (isStateCallAbortedError(error) && error.kind === "signal")
+          ? "strict simulation cancelled"
         : message !== undefined && SAFE_NODE_FUNDING_ERRORS.has(message) ? message
         : "strict simulation transport failed";
       throw new RevmStrictError(error instanceof RevmStrictError ? error.kind : "execution",
@@ -234,6 +241,38 @@ export function createRevmStrictSimulationTransport(input: {
       }
       return freeze({ data: checked.data, ...(checked.reportEffects ? { effects: checked.effects } : {}),
         completion: checked.kind === "Success" ? "returned" as const : "reverted-as-declared" as const });
+    },
+    async prewarmInputFunding(invocation: {
+      readonly source: CanonicalSource;
+      readonly control?: AdapterWorkControl;
+      readonly callerAuthority: CentralCallerAuthority;
+      readonly inputToken: string;
+    }) {
+      open();
+      const source = sourceSnapshot(invocation.source), control = controlSnapshot(invocation.control);
+      const authority = snapshotCentralCallerAuthority(invocation.callerAuthority);
+      if (!authority.transactionOrigin) invalid();
+      const executor = address(authority.executor), inputToken = address(invocation.inputToken);
+      if (/^0x0{40}$/.test(executor) || /^0x0{40}$/.test(inputToken)) return;
+      await execute({
+        source,
+        control,
+        callerAuthority: authority,
+        prefix: {
+          executor,
+          calldata: buildSubscriptCalldata(new Uint8Array([0])),
+          inputToken,
+          inputAmount: 1n,
+        },
+        request: {
+          id: "prewarm-input",
+          kind: "eth-call",
+          to: executor,
+          data: "0x",
+          caller: { kind: "executor" },
+          completion: "return-data",
+        },
+      }, true, true);
     },
   });
 }

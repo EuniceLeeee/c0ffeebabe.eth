@@ -58,6 +58,16 @@ import {
 } from "../shared/coinbase-bribe.js";
 import { blockScanGrossProfitWeth } from "./blockscan-profit-priority.js";
 import { createScannedProfitTokenValuation } from "./scanned-profit-token-valuation.js";
+
+function parseOptionalPositiveIntEnv(name: string, fallback: number, max: number): number {
+  const raw = process.env[name]?.trim();
+  if (!raw) return fallback;
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > max) {
+    throw new Error(`${name} must be an integer in [1, ${max}] (got ${raw})`);
+  }
+  return parsed;
+}
 import type { ProfitTokenValuation } from "./profit-token-valuation.js";
 import { effectiveEthPricing } from "./blockscan-eth-view.js";
 import { ADDR } from "../shared/constants/addresses.js";
@@ -3204,13 +3214,17 @@ export class BlockScanRuntimeLoop {
             ...(resumableStartupWarm
               ? { signal: this.deps.runtimeAbort.signal }
               : { signal: passSignal, deadlineAtMs: transportDeadlineAtMs(runtimeDeadlineAtMs) }),
-            // Keep cold startup unchanged. Only steady source-N pricing uses
-            // wider batches, within the configured provider's 1,000-item cap.
-            maxBatchSize: startupWarmAttempt ? 64 : 1000,
-            // Bootstrap state preparation is the only phase that re-reads the
-            // whole Ready surface, so it runs at half the steady batch
-            // concurrency; the steady source-N path keeps 8.
-            maxConcurrentBatches: startupWarmAttempt ? 4 : 8,
+            // Startup warm uses bounded batches with throttle auto-backoff.
+            // Steady source-N pricing uses wider batches within the provider's 1,000-item cap.
+            maxBatchSize: startupWarmAttempt
+              ? parseOptionalPositiveIntEnv("SEARCHER_BLOCKSCAN_STARTUP_RPC_BATCH_SIZE", 64, 1000)
+              : 1000,
+            // Bootstrap state preparation re-reads the full Ready surface; run at the
+            // full 8-batch baseline (matching steady source-N), or a caller-configured cap
+            // bounded by the shared transport scheduler and throttle auto-backoff.
+            maxConcurrentBatches: startupWarmAttempt
+              ? parseOptionalPositiveIntEnv("SEARCHER_BLOCKSCAN_STARTUP_RPC_BATCH_CONCURRENCY", 8, 32)
+              : 8,
             ...(resumableStartupWarm && this.deps.startupWarmCache !== undefined ? {
               persistentEthCallCachePath: this.deps.startupWarmCache.begin({
                 number: graphView.sourceBlock, hash: graphView.sourceBlockHash.toLowerCase(),
@@ -4054,13 +4068,13 @@ export class BlockScanRuntimeLoop {
         ) {
           return rawCandidateOpportunities;
         }
-        const freshlyTouched: BlockScanOpportunity[] = [];
-        const untouchedCarry: BlockScanOpportunity[] = [];
-        let bestUntouchedSubGas: { opp: BlockScanOpportunity; gross: bigint } | null = null;
+        // Keep enumeration rank when admitting the Solver's top candidates.
+        const eligible: BlockScanOpportunity[] = [];
+        let bestUntouchedSubGas: { opp: BlockScanOpportunity; gross: bigint; rank: number } | null = null;
         for (const opp of rawCandidateOpportunities) {
           const anchor = routeLatestQuoteAnchor(effectiveMidsForFilter, opp.seedEdges);
           if (anchor === null || anchor.number >= exactSource.number) {
-            freshlyTouched.push(opp);
+            eligible.push(opp);
             continue;
           }
           const routeId = this.deps.formatRouteKey(opp);
@@ -4082,7 +4096,7 @@ export class BlockScanRuntimeLoop {
             if (cached.peakGrossWeth > 0n && this.deps.profitMode !== "positive-ev") {
               if (bestUntouchedSubGas === null || cached.peakGrossWeth > bestUntouchedSubGas.gross) {
                 if (bestUntouchedSubGas !== null) untouchedSubGasSkipped++;
-                bestUntouchedSubGas = { opp, gross: cached.peakGrossWeth };
+                bestUntouchedSubGas = { opp, gross: cached.peakGrossWeth, rank: eligible.length };
               } else {
                 untouchedSubGasSkipped++;
               }
@@ -4091,12 +4105,12 @@ export class BlockScanRuntimeLoop {
             }
             continue;
           }
-          untouchedCarry.push(opp);
+          eligible.push(opp);
         }
         if (bestUntouchedSubGas !== null) {
-          untouchedCarry.push(bestUntouchedSubGas.opp);
+          eligible.splice(bestUntouchedSubGas.rank, 0, bestUntouchedSubGas.opp);
         }
-        return [...freshlyTouched, ...untouchedCarry];
+        return eligible;
       })();
       console.log(`[searcher/blockscan-candidate-filter] ${JSON.stringify({
         block: blockNumber, coarseCandidates: coarse.opportunities.length,
@@ -4703,14 +4717,14 @@ export class BlockScanRuntimeLoop {
                     winnerPlan.netProfit,
                     profitReferences,
                   );
-                  if (wethGross === null) return true;
+                  if (wethGross === null) return this.deps.profitMode !== "positive-ev";
                   if (wethGross > bestBlockGrossWeth) bestBlockGrossWeth = wethGross;
                   const reusedSim = selectedBlockScanAmountSimulation(winnerPlan);
                   const gasUnits = reusedSim?.success && reusedSim.gasUsed > 120_000n
                     ? reusedSim.gasUsed
                     : 220_000n;
                   const estGasWei = gasUnits * minNextBaseFee;
-                  if (wethGross * 20n >= estGasWei * 11n) {
+                  if (blockScanGridWinnerPassesRefinementGasFloor(wethGross, estGasWei)) {
                     if (refinedRoutesCount >= 4 && wethGross * 10n < bestBlockGrossWeth * 9n) {
                       return false;
                     }
@@ -4724,6 +4738,8 @@ export class BlockScanRuntimeLoop {
                   }
                   return false;
                 },
+              } : this.deps.profitMode === "positive-ev" ? {
+                shouldRefineSimWinner: () => false,
               } : {}),
               quoteProfitFloorBps: 0n,
               quoteToleranceRawUnits: this.deps.solverQuoteToleranceRawUnits ?? 0n,
@@ -5595,6 +5611,14 @@ async function waitForTaskUntil(
       (error) => finish(undefined, error),
     );
   });
+}
+
+/** The coarse winner must earn strictly more than 80% of its estimated gas. */
+export function blockScanGridWinnerPassesRefinementGasFloor(
+  grossWethWei: bigint,
+  estimatedGasWei: bigint,
+): boolean {
+  return estimatedGasWei > 0n && grossWethWei * 5n > estimatedGasWei * 4n;
 }
 
 /** Resolve the exact-stage deadline without extending the outer pass budget. */

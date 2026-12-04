@@ -1,7 +1,6 @@
 {
-  "type": "familyModule",
+  "type": "eventSwap",
   "source": {
-    "eventTopic0": "0xc2c0245e056d5fb095f04cd6373bc770802ebd1e6c918eb78fdef843cdb37b0f",
     "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
     "inputs": [
       "0xdd93f59a",
@@ -10,6 +9,51 @@
     ],
     "outputs": [
       "0xdd93f59a"
-    ]
+    ],
+    "event": {
+      "topic0": "0xc2c0245e056d5fb095f04cd6373bc770802ebd1e6c918eb78fdef843cdb37b0f",
+      "topicCount": 1,
+      "dataWords": 6,
+      "addrFields": {
+        "fromTok": "data0",
+        "toTok": "data1"
+      },
+      "uintFields": {
+        "fromAmt": "data2",
+        "toAmt": "data3"
+      },
+      "checks": [
+        {
+          "left": "$fromTok",
+          "op": "!=",
+          "right": "$toTok"
+        }
+      ]
+    },
+    "settlement": {
+      "resolveOrder": "outFirst",
+      "afterPrevEvent": true,
+      "prevEventTopicCount": 1,
+      "prevEventDataLength": 386,
+      "order": "inBeforeOutBeforeEvent",
+      "in": {
+        "scope": "tx",
+        "afterPrevEvent": true,
+        "beforeOut": true,
+        "beforeEvent": true,
+        "token": "$fromTok",
+        "to": "$target",
+        "amount": "$fromAmt",
+        "pick": "subtreeElseLast"
+      },
+      "out": {
+        "scope": "subtree",
+        "beforeEvent": true,
+        "token": "$toTok",
+        "from": "$target",
+        "amount": "$toAmt"
+      }
+    },
+    "evidence": "dodo-v2-sell-quote"
   }
 }

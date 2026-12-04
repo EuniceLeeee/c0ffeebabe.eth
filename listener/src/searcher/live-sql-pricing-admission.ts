@@ -1,49 +1,295 @@
-import { JsonRpcProvider } from "ethers";
-import { loadBotVmRuntimeCode } from "../shared/executor/botvm-executor.js";
 import {
-  buildEffectiveMids,
-  createEffectiveQuoteSessions,
-  exportEffectiveMidReplayState,
+  rawExecutionEntryEnabled,
+  type BotVmRuntimeCode,
+} from "../shared/executor/botvm-executor.js";
+import type { AdapterWorkControl } from "./adapter-work-intent.js";
+import {
+  type createEffectiveQuoteSessions,
+  type EffectiveMidQuote,
   type EffectiveMidReplayState,
   type EffectiveMidRow,
   type EffectiveMidSnapshot,
 } from "./blockscan-effective-mid.js";
-import { BlockScanSimRejectCache } from "./blockscan-sim-reject-cache.js";
+import type { BlockScanObservedHeader } from "./blockscan-observed-header.js";
+import type { BlockScanSimRejectCache } from "./blockscan-sim-reject-cache.js";
 import { startupRevertFilterEnabled } from "./blockscan-startup-filter.js";
 import {
   createBlockScanStartupExecutionPreflight,
-  type StartupContinuationState,
+  type StartupExecutionPreflight,
 } from "./blockscan-startup-execution-preflight.js";
 import { createStartupNodeSimulation } from "./blockscan-startup-node-simulation.js";
 import { NATIVE_ETH_ENTRY_TOKEN, resolveEffectiveInputPathHops } from "./effective-input-path-policy.js";
-import { createNodeStrictSourceSimulation } from "./node-strict-source-simulation.js";
-import { PinnedRethQuoteBackend } from "./pinned-reth-quote-backend.js";
 import type { TokenEdge } from "./planner/token-graph.js";
-import { RethTransportScheduler } from "./reth-transport-scheduler.js";
-import { createNodeFundingCache } from "./simulator/node-input-funding.js";
-import { buildSqlEdgeLiveProducer, sqlSelectorModules } from "./sql-edge-live-producer.js";
+import type { RethTransportScheduler } from "./reth-transport-scheduler.js";
+import { RevmFatalError } from "./revm-sim-client.js";
+import { sqlSelectorModules } from "./sql-edge-live-producer.js";
 import type { SqlPriceEdge } from "./sql-edge-price-index.js";
-import { createSqlSelectedAuthority } from "./sql-live-selected-authority.js";
-import { prepareSqlSourceStartupInputs } from "./sql-startup-price-input.js";
-import { startupPriceSessions } from "./sql-startup-price-sessions.js";
+import type { startupPriceSessions } from "./sql-startup-price-sessions.js";
 import { sqlSourceTemplateVariantId } from "./sql-trial-variant.js";
-import { createStrictCentralAdapterRuntime } from "./strict-central-adapter-runtime.js";
 import type { StrictReadyFundingAsset } from "./strict-production-runtime-session.js";
 import type { CanonicalSource } from "./venues/adapter-request-program.js";
-import type { CanonicalEdgeId } from "./venues/blockscan-state-capability.js";
-import type { SelectorNativeExecutionDefinition } from "./venues/selector-native-definition.js";
-import {
-  SelectorProgramBindingStore,
-  withProgramBindingStore,
-} from "./venues/selector-program-bindings.js";
+import { blockScanEdgeKey, type CanonicalEdgeId } from "./venues/blockscan-state-capability.js";
+import { sqlExecutionDefinitionForModule } from "./venues/selector-native-credit-definition.js";
+import { defaultProgramBindingStore } from "./venues/selector-program-bindings.js";
 import { selectExecutionPrograms } from "./venues/selector-program-role.js";
 
 export const LIVE_WETH_ADDRESS = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
 export const LIVE_SQL_MAX_INPUT_PATH_HOPS = 4;
 export const LIVE_STARTUP_REVERT_FILTER_DEFAULT = true;
-export const LIVE_PRICE_TRANSPORT_CAPACITY = 48;
+export const LIVE_STARTUP_PREFLIGHT_CONCURRENCY = 512;
+export const LIVE_EFFECTIVE_MID_CONCURRENCY = 1024;
+export const LIVE_PRICE_TRANSPORT_CAPACITY = 44;
 export const LIVE_PRICE_PRODUCER_RESERVED = 4;
 export const LIVE_FIXED_WETH_REFERENCE_INPUT = 20_000_000_000_000_000n;
+
+export interface MultiCreditProgramAlias {
+  readonly selector: string;
+  readonly programKey: string;
+  readonly programId: string | undefined;
+  readonly alias: string;
+}
+
+export function buildMultiCreditProgramAliases(): readonly MultiCreditProgramAlias[] {
+  return [...sqlSelectorModules.values()].flatMap((m) => {
+    if (m.definition.domain !== "credit") return [];
+    const execDef = sqlExecutionDefinitionForModule(m.definition);
+    const entries = selectExecutionPrograms(execDef);
+    if (entries.length <= 1) return [];
+    const selector = execDef.selector.toLowerCase();
+    return entries.map((e) => {
+      const rawMeta = e.program as unknown as { id?: unknown; meta?: { label?: unknown } };
+      const programId =
+        typeof rawMeta.id === "string"
+          ? rawMeta.id
+          : typeof rawMeta.meta?.label === "string"
+            ? rawMeta.meta.label
+            : undefined;
+      return {
+        selector,
+        programKey: e.programKey,
+        programId,
+        alias: sqlSourceTemplateVariantId(e.programKey),
+      };
+    });
+  });
+}
+
+/** Canonical Live + Acceptance startup execution preflight & BatchProbe factory. */
+export function createLiveStartupExecutionPreflight(input: {
+  readonly rpcUrl: string;
+  readonly chainId: bigint;
+  readonly executor: string;
+  readonly transactionOrigin: string;
+  readonly executorRuntimeCode?: BotVmRuntimeCode;
+  readonly rawExecutionEntry?: boolean;
+  readonly scheduler: RethTransportScheduler;
+  readonly simRejects: BlockScanSimRejectCache;
+  readonly environment?: Readonly<Record<string, string | undefined>>;
+  readonly getVerifiedHeader?: (source: CanonicalSource) => BlockScanObservedHeader | undefined;
+}): StartupExecutionPreflight {
+  const env = input.environment ?? process.env;
+  const rawExecutionEntry =
+    input.rawExecutionEntry ?? rawExecutionEntryEnabled(env.SEARCHER_BOTVM_RAW_ENTRY);
+  return createBlockScanStartupExecutionPreflight({
+    executor: input.executor,
+    transactionOrigin: input.transactionOrigin,
+    simRejects: input.simRejects,
+    concurrency: LIVE_STARTUP_PREFLIGHT_CONCURRENCY,
+    filterTargetReverts: resolveLiveStartupRevertFilter(env),
+    simulateStandalone: createStartupNodeSimulation({
+      rpcUrl: input.rpcUrl,
+      chainId: input.chainId,
+      executor: input.executor,
+      transactionOrigin: input.transactionOrigin,
+      executorRuntimeCode: input.executorRuntimeCode,
+      rawExecutionEntry,
+      scheduler: input.scheduler,
+      getVerifiedHeader: input.getVerifiedHeader,
+    }),
+  });
+}
+
+/**
+ * Single shared per-direction effective-mid quote & multi-variant credit selector
+ * used identically by Live (`createBlockScanPriceRuntime`) and Acceptance (`warm()`).
+ */
+export async function quoteLiveEffectiveDirection(input: {
+  readonly request: Parameters<EffectiveMidQuote>[0];
+  readonly source: CanonicalSource;
+  readonly maxInputPathHops: number;
+  readonly entryTokens: ReadonlySet<string> | undefined;
+  readonly quoteEdges: readonly TokenEdge[];
+  readonly control: AdapterWorkControl;
+  readonly executor: string;
+  readonly steadyState?: boolean;
+  readonly startupExecutionPreflight?: Partial<Pick<StartupExecutionPreflight, "quoteEffective">>;
+  readonly sessions: ReturnType<typeof startupPriceSessions>;
+  readonly strictQuotes: ReturnType<typeof createEffectiveQuoteSessions>;
+  readonly multiCreditProgramAliases?: readonly MultiCreditProgramAlias[];
+  readonly onResultKind?: (kind: "simulated" | "exact") => void;
+}): Promise<Awaited<ReturnType<EffectiveMidQuote>>> {
+  const { request, source, maxInputPathHops, control, sessions, strictQuotes } = input;
+  const simulated = request.edge.leavesStandingPosition
+    ? undefined
+    : await input.startupExecutionPreflight?.quoteEffective?.({
+        edge: request.edge,
+        amountIn: request.amountIn,
+        source,
+        reference: request.reference,
+        maxInputPathHops,
+        entryTokens: input.entryTokens,
+        edges: input.quoteEdges,
+        control,
+        prepareQuote: sessions.prepareInnerQuote,
+        sessionFor: sessions.sessionFor,
+        ...(request.lane === undefined ? {} : { lane: request.lane }),
+        ...(input.steadyState ? { steadyState: true } : {}),
+      });
+  if (simulated !== undefined) {
+    input.onResultKind?.("simulated");
+    return simulated;
+  }
+  if (request.edge.executionVerification === "startup-simulation") {
+    throw Object.assign(new Error("effective execution simulation unavailable"), {
+      code: "CHAIN_AMOUNT_QUOTE_UNAVAILABLE",
+    });
+  }
+  const quoteSession = strictQuotes.sessionFor(request.edge);
+  const creditDebtBps =
+    request.edge.edgeKind === "credit"
+      ? quoteSession.creditDebtBpsCandidates({ edges: [request.edge] }).find((bps) => bps > 0n)
+      : undefined;
+  let quote: Awaited<ReturnType<typeof quoteSession.issueExact>> | undefined;
+  if (request.edge.edgeKind === "credit" && creditDebtBps !== undefined) {
+    const variants = quoteSession.executionVariantIds(request.edge);
+    if (variants.length > 1) {
+      const creditAliases = input.multiCreditProgramAliases ?? buildMultiCreditProgramAliases();
+      const rawOwnedCreditEntries = quoteSession.ownsExecutionVariant
+        ? creditAliases.filter((e) => quoteSession.ownsExecutionVariant(request.edge, e.alias))
+        : [];
+      const creditEdgeKey = blockScanEdgeKey(request.edge);
+      const learnedCreditEntries =
+        rawOwnedCreditEntries.length > 1 && creditEdgeKey.startsWith("candidate-edge:v1:")
+          ? rawOwnedCreditEntries.filter((e) => {
+              const learned = defaultProgramBindingStore.getEntry(e.selector, creditEdgeKey);
+              return learned !== undefined && learned.programKey === e.programKey;
+            })
+          : [];
+      const ownedCreditEntries =
+        learnedCreditEntries.length === 1 ? learnedCreditEntries : rawOwnedCreditEntries;
+      if (ownedCreditEntries.length === 1) {
+        const sole = ownedCreditEntries[0]!;
+        quote = await quoteSession.issueExact({
+          ...request,
+          variantId: sole.alias,
+          creditDebtBps,
+          executor: input.executor,
+          runtimeEvidence: [],
+          control,
+        });
+        quoteSession.confirmExecutionVariant(request.edge, sole.alias);
+      } else if (ownedCreditEntries.length > 1) {
+        const settled = await Promise.allSettled(
+          ownedCreditEntries.map((entry) =>
+            quoteSession.issueExact({
+              ...request,
+              variantId: entry.alias,
+              creditDebtBps,
+              executor: input.executor,
+              runtimeEvidence: [],
+              control,
+            }),
+          ),
+        );
+        let bestEntry: MultiCreditProgramAlias | undefined;
+        let firstError: unknown;
+        for (let i = 0; i < settled.length; i++) {
+          const res = settled[i]!;
+          if (res.status === "rejected" && res.reason instanceof RevmFatalError) {
+            throw res.reason;
+          }
+          if (res.status === "fulfilled") {
+            if (!quote || res.value.amountOut > quote.amountOut) {
+              quote = res.value;
+              bestEntry = ownedCreditEntries[i]!;
+            }
+          } else {
+            firstError ??= res.reason;
+          }
+        }
+        if (!quote) {
+          throw firstError ?? new Error("credit effective quote failed across all variants");
+        }
+        if (bestEntry !== undefined) {
+          quoteSession.confirmExecutionVariant(request.edge, bestEntry.alias);
+          if (creditEdgeKey.startsWith("candidate-edge:v1:")) {
+            defaultProgramBindingStore.bind(
+              creditEdgeKey,
+              bestEntry.programKey,
+              bestEntry.programId,
+              bestEntry.selector,
+            );
+          }
+        }
+      } else {
+        const settled = await Promise.allSettled(
+          variants.map((variantId) =>
+            quoteSession.issueExact({
+              ...request,
+              variantId,
+              creditDebtBps,
+              executor: input.executor,
+              runtimeEvidence: [],
+              control,
+            }),
+          ),
+        );
+        let bestVariant: string | undefined;
+        let firstError: unknown;
+        for (let i = 0; i < settled.length; i++) {
+          const res = settled[i]!;
+          if (res.status === "rejected" && res.reason instanceof RevmFatalError) {
+            throw res.reason;
+          }
+          if (res.status === "fulfilled") {
+            if (!quote || res.value.amountOut > quote.amountOut) {
+              quote = res.value;
+              bestVariant = variants[i]!;
+            }
+          } else {
+            firstError ??= res.reason;
+          }
+        }
+        if (!quote) {
+          throw firstError ?? new Error("credit effective quote failed across all variants");
+        }
+        if (bestVariant !== undefined) {
+          quoteSession.confirmExecutionVariant(request.edge, bestVariant);
+        }
+      }
+    }
+  }
+  quote ??= await quoteSession.issueExact({
+    ...request,
+    ...(creditDebtBps === undefined ? {} : { creditDebtBps }),
+    executor: input.executor,
+    runtimeEvidence: [],
+    control,
+  });
+  const resolvedAmountIn =
+    "amountIn" in quote && typeof quote.amountIn === "bigint"
+      ? quote.amountIn
+      : "collateralAmount" in quote && typeof quote.collateralAmount === "bigint"
+        ? quote.collateralAmount
+        : request.edge.edgeKind === "credit"
+          ? request.amountIn
+          : undefined;
+  if (resolvedAmountIn === undefined) {
+    throw new Error("effective quote lacks an input amount");
+  }
+  input.onResultKind?.("exact");
+  return { ...quote, amountIn: resolvedAmountIn, pricingMethod: "exact" as const };
+}
 
 /** Canonical Live + Acceptance startup target-revert filter policy. */
 export function resolveLiveStartupRevertFilter(
@@ -212,530 +458,5 @@ export function computeIncrementalPriceRefreshTargets(input: {
     newEdgeCount,
     recoveredPoisonedCount,
     removedEdgeCount,
-  };
-}
-
-/**
- * Shared Live SQL cold/incremental effective-mid builder.
- * Uses Live's exact `prepareSqlSourceStartupInputs`, `buildSqlEdgeLiveProducer`,
- * `createBlockScanStartupExecutionPreflight`, `createSqlSelectedAuthority`,
- * `startupPriceSessions`, and `buildEffectiveMids` without any test-side forks.
- */
-export async function buildLiveSqlEffectiveMidSnapshot(input: {
-  readonly edges: readonly SqlPriceEdge[];
-  readonly fundingAssets: readonly StrictReadyFundingAsset[];
-  readonly fundingTableSha256: string;
-  readonly swapTableSha256: string;
-  readonly source: CanonicalSource;
-  readonly rpcUrl: string;
-  readonly executor: string;
-  readonly transactionOrigin: string;
-  readonly previousSnapshot?: EffectiveMidSnapshot;
-  readonly previousPreflightContinuation?: StartupContinuationState;
-  readonly touchedStateKeys?: ReadonlySet<string>;
-  readonly requireFreshEdgeIds?: ReadonlySet<string>;
-  readonly changedSelectors?: ReadonlySet<string>;
-  readonly selectorDefinitions: ReadonlyMap<string, SelectorNativeExecutionDefinition>;
-  readonly programBindings: SelectorProgramBindingStore;
-  readonly admitCandidateSelectors?: boolean;
-  readonly environment?: Readonly<Record<string, string | undefined>>;
-  readonly logPrefix?: string;
-}): Promise<{
-  readonly snapshot: EffectiveMidSnapshot;
-  readonly replayState: EffectiveMidReplayState;
-  readonly preflightContinuation: StartupContinuationState;
-}> {
-  const env = input.environment ?? process.env;
-  const logTag = input.logPrefix ?? "[live-sql/prices]";
-  return withProgramBindingStore(input.programBindings, () =>
-    input.programBindings.withDeferredFlush(async () => {
-      const provider = new JsonRpcProvider(input.rpcUrl);
-      const transportCapEnv = Number(env.MEV_ACCEPTANCE_PRICE_TRANSPORT_CONCURRENCY ?? "");
-      const transportCapacity =
-        Number.isInteger(transportCapEnv) && transportCapEnv >= 8
-          ? transportCapEnv
-          : LIVE_PRICE_TRANSPORT_CAPACITY;
-      const scheduler = new RethTransportScheduler({
-        capacity: transportCapacity,
-        producerReserved: Math.min(LIVE_PRICE_PRODUCER_RESERVED, transportCapacity - 1),
-        maxRetriesAtOne: 20,
-        maxRetryDelayMs: 8_000,
-      });
-      const simRejects = new BlockScanSimRejectCache();
-      const filterTargetReverts = resolveLiveStartupRevertFilter(env);
-      const maxInputPathHops = resolveLiveSqlInputPathHops(env);
-      const abort = new AbortController();
-      const buildDeadlineAtMs = Date.now() + 2 * 60 * 60_000;
-      const effectiveControl = { signal: abort.signal, deadlineAtMs: buildDeadlineAtMs };
-      const quoteBackend = new PinnedRethQuoteBackend(input.rpcUrl, input.source.hash, {
-        signal: abort.signal,
-        deadlineAtMs: buildDeadlineAtMs,
-        transportLane: "producer-bulk",
-        scopeLabel: "live-sql-effective-mid",
-        allowSingleCallFallback: false,
-        maxBatchSize: 64,
-        maxConcurrentBatches: 16,
-        retryRpcThrottle: true,
-        transportScheduler: scheduler,
-      });
-      const flashEntryTokens = resolveLiveFlashEntryTokens(input.fundingAssets, LIVE_WETH_ADDRESS);
-      try {
-        const { trials, markets, materialized, unavailable } = await prepareSqlSourceStartupInputs({
-          edges: input.edges,
-          source: input.source,
-          executor: input.executor,
-          transactionOrigin: input.transactionOrigin,
-          signal: abort.signal,
-          concurrency: transportCapacity * 32,
-          admitCandidateSelectors: input.admitCandidateSelectors,
-        });
-        console.error(
-          `${logTag} Nominated ${markets.size} candidate directions (unavailable=${unavailable.length}, maxHops=${maxInputPathHops}, filterTargetReverts=${filterTargetReverts}, ethSimulateConcurrency=${transportCapacity})`,
-        );
-        const producer = buildSqlEdgeLiveProducer({
-          source: input.source,
-          edges: input.edges,
-          swapTableSha256: input.swapTableSha256,
-          fundingAssets: input.fundingAssets,
-          fundingTableSha256: input.fundingTableSha256,
-          currentHead: input.source.number,
-          materialized,
-          unavailable,
-          trialMarkets: markets,
-          admitCandidateSelectors: input.admitCandidateSelectors,
-        });
-        const frozenGraph = Object.freeze([...producer.graph]);
-        const botVmRuntimeCode = loadBotVmRuntimeCode(input.transactionOrigin);
-        const simulateStandalone = createStartupNodeSimulation({
-          rpcUrl: input.rpcUrl,
-          chainId: 1n,
-          executor: input.executor,
-          transactionOrigin: input.transactionOrigin,
-          executorRuntimeCode: botVmRuntimeCode,
-          scheduler,
-          requestsPerSecond: 200,
-        });
-        const preflight = createBlockScanStartupExecutionPreflight({
-          executor: input.executor,
-          transactionOrigin: input.transactionOrigin,
-          simRejects,
-          concurrency: 64,
-          filterTargetReverts,
-          simulateStandalone,
-        });
-        if (input.previousSnapshot !== undefined && input.previousPreflightContinuation !== undefined) {
-          try {
-            preflight.restoreContinuation(input.previousPreflightContinuation);
-          } catch {
-            // Ignore stale or incompatible preflight cache and fall back to fresh verification
-          }
-        }
-        const edgeByIdForQuote = new Map(input.edges.map((e) => [e.candidateInstanceKey, e]));
-        const creditFundingCache = createNodeFundingCache();
-        const creditSimulator = createNodeStrictSourceSimulation({
-          identity: { source: input.source, chainId: 1, rpcUrl: input.rpcUrl },
-          control: effectiveControl,
-          executionGasLimit: 0x1000000,
-          timeoutMs: 180_000,
-          scheduler,
-          executor: input.executor,
-          executorRuntimeCode: botVmRuntimeCode,
-          allowExecutorCodeOverride: true,
-          simulationMethod: "eth_simulateV1",
-          tracePolicy: "forbid",
-          fundingCache: creditFundingCache,
-          onFatal() {},
-        });
-        try {
-          const execId = {
-            chainId: 1,
-            executor: input.executor,
-            transactionOrigin: input.transactionOrigin,
-          };
-          const selectedAuthority = createSqlSelectedAuthority({
-            edges: input.edges,
-            fundingAssets: input.fundingAssets,
-            swapTableSha256: input.swapTableSha256,
-            fundingTableSha256: input.fundingTableSha256,
-            executionIdentity: execId,
-            rpcUrl: input.rpcUrl,
-            scheduler,
-            signal: abort.signal,
-            candidateMarkets: markets,
-            creditSimulator: creditSimulator.transport,
-            admitCandidateSelectors: input.admitCandidateSelectors,
-          });
-          const strictQuotes = createEffectiveQuoteSessions(async (requiredEdgeIds) => {
-            const root = await selectedAuthority({
-              purpose: "startup-price",
-              source: input.source,
-              requiredEdgeIds,
-              simulationTransport: creditSimulator.transport,
-            });
-            return (root ?? producer.runtimeRoot).createSession({
-              source: input.source,
-              kind: "exact",
-              requiredEdgeIds,
-              fundingAssets: [],
-              runtime: createStrictCentralAdapterRuntime({
-                ...execId,
-                generationFence: { assertCurrent() {} },
-                exactCallBackend: quoteBackend,
-                transportScheduler: scheduler,
-                simulator: creditSimulator.transport,
-                provider: {
-                  getCode: (addr) => provider.getCode(addr, input.source.number),
-                  getStorage: (addr, slot) => provider.getStorage(addr, slot, input.source.number),
-                  call: (tx) => provider.call({ to: tx.to, data: tx.data, blockTag: input.source.number }),
-                },
-              }),
-            });
-          });
-          const sessions = startupPriceSessions({
-            source: input.source,
-            executor: input.executor,
-            trials,
-            strict: strictQuotes,
-          });
-
-          const buildSnapshotPass = (
-            prev: EffectiveMidSnapshot | undefined,
-            touched: ReadonlySet<string> | undefined,
-          ) => {
-            let poolDisabledEdgeIds: Set<string> | undefined;
-            for (const edge of frozenGraph) {
-              if (simRejects.hasPool(edge)) {
-                poolDisabledEdgeIds ??= new Set();
-                poolDisabledEdgeIds.add(String(edge.canonicalEdgeId));
-              }
-            }
-            let effectiveTouched: ReadonlySet<string> | undefined = touched;
-            const isFirstIncrementalPass = prev !== undefined && prev === input.previousSnapshot;
-            if (
-              touched !== undefined &&
-              isFirstIncrementalPass &&
-              (input.changedSelectors?.size ?? 0) > 0
-            ) {
-              const expanded = new Set<string>(touched);
-              for (const edge of frozenGraph) {
-                if (input.changedSelectors?.has(edge.adapterId.toLowerCase())) {
-                  expanded.add((edge.stateResourceKey ?? edge.target).toLowerCase());
-                }
-              }
-              effectiveTouched = expanded;
-            }
-            return buildEffectiveMids({
-              pricing: {
-                sourceBlock: input.source.number,
-                sourceBlockHash: input.source.hash,
-                generation: input.source.generation,
-                graph: { edges: frozenGraph },
-                coverage: { resolvedEdgeKeys: frozenGraph.map((e) => String(e.canonicalEdgeId)) },
-                mids: new Map(),
-                pricingStateKeyByEdgeKey: new Map(
-                  frozenGraph.map((e) => [String(e.canonicalEdgeId), e.stateResourceKey ?? e.target]),
-                ),
-              },
-              previous: prev,
-              touchedStateKeys: effectiveTouched,
-              ...(isFirstIncrementalPass && (input.requireFreshEdgeIds?.size ?? 0) > 0
-                ? { requireFreshEdgeIds: input.requireFreshEdgeIds }
-                : {}),
-              disabledEdgeIds: poolDisabledEdgeIds,
-              weth: LIVE_WETH_ADDRESS,
-              entryTokens: flashEntryTokens,
-              fixedWethInput: LIVE_FIXED_WETH_REFERENCE_INPUT,
-              maxInputPathHops,
-              gasCostWei: null,
-              enumerationSpreadBps: 0,
-              control: effectiveControl,
-              concurrency: 512,
-              onProgress:
-                prev !== undefined
-                  ? undefined
-                  : (progress) => {
-                      console.error(`${logTag}-progress ${JSON.stringify(progress)}`);
-                    },
-              prepareQuote: sessions.prepareQuote,
-              quote: async (req) => {
-                const callControl = {
-                  signal: req.control?.signal ?? abort.signal,
-                  deadlineAtMs: req.control?.deadlineAtMs ?? Math.min(buildDeadlineAtMs, Date.now() + 600_000),
-                };
-                const quoted = req.edge.leavesStandingPosition
-                  ? undefined
-                  : await preflight.quoteEffective({
-                      ...req,
-                      entryTokens: flashEntryTokens,
-                      control: callControl,
-                      edges: frozenGraph,
-                      prepareQuote: sessions.prepareQuote,
-                      sessionFor: sessions.sessionFor,
-                    });
-                if (quoted !== undefined) return quoted;
-                if (req.edge.executionVerification === "startup-simulation") {
-                  throw Object.assign(new Error("effective execution simulation unavailable"), {
-                    code: "CHAIN_AMOUNT_QUOTE_UNAVAILABLE",
-                  });
-                }
-                const quoteSession = strictQuotes.sessionFor(req.edge);
-                const creditDebtBps =
-                  req.edge.edgeKind === "credit"
-                    ? quoteSession.creditDebtBpsCandidates({ edges: [req.edge] }).find((bps) => bps > 0n)
-                    : undefined;
-                let exactQuote: Awaited<ReturnType<typeof quoteSession.issueExact>> | undefined;
-                if (req.edge.edgeKind === "credit" && creditDebtBps !== undefined) {
-                  const edgeIdStr = String(req.edge.canonicalEdgeId);
-                  const sqlEdge = edgeByIdForQuote.get(edgeIdStr);
-                  const sel = sqlEdge?.selector.toLowerCase();
-                  const def = sel ? input.selectorDefinitions.get(sel) : undefined;
-                  const execEntries = def ? selectExecutionPrograms(def) : [];
-                  const ownedEntries = execEntries.filter((entry) =>
-                    quoteSession.ownsExecutionVariant(req.edge, sqlSourceTemplateVariantId(entry.programKey)),
-                  );
-                  const variants = quoteSession.executionVariantIds(req.edge);
-                  if (ownedEntries.length > 0) {
-                    let bestEntry: (typeof ownedEntries)[number] | undefined;
-                    let bestVariant: string | undefined;
-                    let firstError: unknown;
-                    for (const entry of ownedEntries) {
-                      const aliasVariantId = sqlSourceTemplateVariantId(entry.programKey);
-                      try {
-                        const cand = await quoteSession.issueExact({
-                          ...req,
-                          variantId: aliasVariantId,
-                          creditDebtBps,
-                          executor: input.executor,
-                          runtimeEvidence: [],
-                          control: callControl,
-                        });
-                        if (!exactQuote || cand.amountOut > exactQuote.amountOut) {
-                          exactQuote = cand;
-                          bestEntry = entry;
-                          bestVariant = aliasVariantId;
-                        }
-                      } catch (err) {
-                        firstError ??= err;
-                      }
-                    }
-                    if (!exactQuote) {
-                      throw firstError ?? new Error("credit effective quote failed across all variants");
-                    }
-                    if (bestVariant !== undefined) quoteSession.confirmExecutionVariant(req.edge, bestVariant);
-                    if (bestEntry && sel && execEntries.length > 1) {
-                      input.programBindings.bind(
-                        edgeIdStr,
-                        bestEntry.programKey,
-                        String((bestEntry.program as { readonly id?: string }).id ?? bestEntry.programKey),
-                        sel,
-                      );
-                    }
-                  } else if (variants.length > 1) {
-                    let bestVariant: string | undefined;
-                    let firstError: unknown;
-                    for (const variantId of variants) {
-                      try {
-                        const cand = await quoteSession.issueExact({
-                          ...req,
-                          variantId,
-                          creditDebtBps,
-                          executor: input.executor,
-                          runtimeEvidence: [],
-                          control: callControl,
-                        });
-                        if (!exactQuote || cand.amountOut > exactQuote.amountOut) {
-                          exactQuote = cand;
-                          bestVariant = variantId;
-                        }
-                      } catch (err) {
-                        firstError ??= err;
-                      }
-                    }
-                    if (!exactQuote) {
-                      throw firstError ?? new Error("credit effective quote failed across all variants");
-                    }
-                    if (bestVariant !== undefined) quoteSession.confirmExecutionVariant(req.edge, bestVariant);
-                  }
-                }
-                exactQuote ??= await quoteSession.issueExact({
-                  ...req,
-                  ...(creditDebtBps === undefined ? {} : { creditDebtBps }),
-                  executor: input.executor,
-                  runtimeEvidence: [],
-                  control: callControl,
-                });
-                const resolvedAmountIn =
-                  "amountIn" in exactQuote && typeof exactQuote.amountIn === "bigint"
-                    ? exactQuote.amountIn
-                    : req.edge.edgeKind === "credit"
-                      ? req.amountIn
-                      : undefined;
-                if (resolvedAmountIn === undefined) throw new Error("effective quote lacks an input amount");
-                return { ...exactQuote, amountIn: resolvedAmountIn, pricingMethod: "exact" as const };
-              },
-            });
-          };
-
-          let snapshot = await buildSnapshotPass(input.previousSnapshot, input.touchedStateKeys);
-          if (
-            await preflight.run({
-              effective: snapshot,
-              edges: frozenGraph,
-              control: effectiveControl,
-              prepareQuote: sessions.prepareQuote,
-              sessionFor: sessions.sessionFor,
-            })
-          ) {
-            snapshot = await buildSnapshotPass(snapshot, new Set());
-          }
-          const replayState = exportEffectiveMidReplayState(snapshot);
-          return {
-            snapshot,
-            replayState,
-            preflightContinuation: preflight.exportContinuation(),
-          };
-        } finally {
-          await creditSimulator.closeAndDrain().catch(() => {});
-        }
-      } finally {
-        abort.abort();
-        await quoteBackend.closeAndDrain().catch(() => {});
-        provider.destroy();
-      }
-    }),
-  );
-}
-
-/**
- * Shared Live SQL edge materialization & quote-session builder for on-chain funnel classification,
- * ensuring Stage B/C target & prefix leg compilation uses 100% Live's nomination and authority logic.
- */
-export async function createLiveSqlMaterializationSession(input: {
-  readonly edges: readonly SqlPriceEdge[];
-  readonly fundingAssets: readonly StrictReadyFundingAsset[];
-  readonly fundingTableSha256: string;
-  readonly swapTableSha256?: string;
-  readonly source: CanonicalSource;
-  readonly rpcUrl: string;
-  readonly executor: string;
-  readonly transactionOrigin: string;
-  readonly rpcConcurrency?: number;
-  readonly signal?: AbortSignal;
-  readonly admitCandidateSelectors?: boolean;
-  readonly providerRead: {
-    getCode: (addr: string) => Promise<string>;
-    getStorage: (addr: string, slot: string) => Promise<string>;
-    call: (tx: { to: string; data: string }) => Promise<string>;
-  };
-}) {
-  const authSignal = input.signal ?? new AbortController().signal;
-  const execId = {
-    chainId: 1,
-    executor: input.executor.toLowerCase(),
-    transactionOrigin: input.transactionOrigin.toLowerCase(),
-  };
-  const swapSha = input.swapTableSha256 ?? "a".repeat(64);
-  const prep = await prepareSqlSourceStartupInputs({
-    edges: input.edges,
-    source: input.source,
-    executor: execId.executor,
-    transactionOrigin: execId.transactionOrigin,
-    signal: authSignal,
-    concurrency: 64,
-    admitCandidateSelectors: input.admitCandidateSelectors,
-  });
-  const prod = buildSqlEdgeLiveProducer({
-    source: input.source,
-    edges: input.edges,
-    swapTableSha256: swapSha,
-    fundingAssets: input.fundingAssets,
-    fundingTableSha256: input.fundingTableSha256,
-    currentHead: input.source.number,
-    materialized: prep.materialized,
-    unavailable: prep.unavailable,
-    trialMarkets: prep.markets,
-    admitCandidateSelectors: input.admitCandidateSelectors,
-  });
-  const scheduler = new RethTransportScheduler({
-    capacity: Math.max(2, input.rpcConcurrency ?? 16),
-    producerReserved: 1,
-  });
-  const hasCredit = input.edges.some(
-    (e) => sqlSelectorModules.get(e.selector.toLowerCase())?.definition.domain === "credit",
-  );
-  const exactBackend = new PinnedRethQuoteBackend(input.rpcUrl, input.source.hash, {
-    transportScheduler: scheduler,
-    transportLane: "producer-bulk",
-    allowSingleCallFallback: false,
-    maxBatchSize: 64,
-    maxConcurrentBatches: 16,
-    retryRpcThrottle: true,
-  });
-  const creditSimulator = hasCredit
-    ? createNodeStrictSourceSimulation({
-        identity: { source: input.source, chainId: 1, rpcUrl: input.rpcUrl },
-        control: { signal: authSignal },
-        executionGasLimit: 0x1000000,
-        timeoutMs: 30_000,
-        scheduler,
-        executor: execId.executor,
-        executorRuntimeCode: loadBotVmRuntimeCode(execId.transactionOrigin),
-        allowExecutorCodeOverride: true,
-        simulationMethod: "eth_simulateV1",
-        tracePolicy: "forbid",
-        fundingCache: createNodeFundingCache(),
-        onFatal() {},
-      })
-    : undefined;
-  const selectedAuthority = createSqlSelectedAuthority({
-    edges: input.edges,
-    fundingAssets: input.fundingAssets,
-    swapTableSha256: swapSha,
-    fundingTableSha256: input.fundingTableSha256,
-    executionIdentity: execId,
-    rpcUrl: input.rpcUrl,
-    scheduler,
-    signal: authSignal,
-    candidateMarkets: prep.markets,
-    admitCandidateSelectors: input.admitCandidateSelectors,
-    ...(creditSimulator ? { creditSimulator: creditSimulator.transport } : {}),
-  });
-  const strictQuotes = createEffectiveQuoteSessions(async (requiredEdgeIds) => {
-    const root = await selectedAuthority({
-      purpose: "startup-price",
-      source: input.source,
-      requiredEdgeIds,
-      ...(creditSimulator ? { simulationTransport: creditSimulator.transport } : {}),
-    });
-    return (root ?? prod.runtimeRoot).createSession({
-      source: input.source,
-      kind: "exact",
-      requiredEdgeIds,
-      fundingAssets: [],
-      runtime: createStrictCentralAdapterRuntime({
-        ...execId,
-        generationFence: { assertCurrent() {} },
-        exactCallBackend: exactBackend,
-        transportScheduler: scheduler,
-        ...(creditSimulator ? { simulator: creditSimulator.transport } : {}),
-        provider: input.providerRead,
-      }),
-    });
-  });
-  const sessions = startupPriceSessions({
-    source: input.source,
-    executor: execId.executor,
-    trials: prep.trials,
-    strict: strictQuotes,
-  });
-  return {
-    unavailable: prep.unavailable,
-    graph: prod.graph,
-    strictQuotes,
-    sessions,
-    async close(): Promise<void> {
-      await creditSimulator?.closeAndDrain().catch(() => {});
-      await exactBackend.closeAndDrain().catch(() => {});
-    },
   };
 }

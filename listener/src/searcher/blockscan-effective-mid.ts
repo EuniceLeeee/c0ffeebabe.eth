@@ -874,6 +874,7 @@ export function reconcileEffectiveMidSnapshotToReady(input: {
   readonly weth: string;
   readonly entryTokens?: ReadonlySet<string>;
   readonly ownsPaidVariant: (edge: TokenEdge, variantId: string) => boolean;
+  readonly retainUnquotedUnchangedEdge?: (edge: TokenEdge) => boolean;
 }): {
   readonly snapshot: EffectiveMidSnapshot;
   readonly retainedBoundEdgeIds: ReadonlySet<string>;
@@ -884,6 +885,7 @@ export function reconcileEffectiveMidSnapshotToReady(input: {
   const priorReplayOrigins = restoredReplayPoolOrigins.get(input.priorSnapshot);
   anchoredReplayGraphs.delete(input.priorSnapshot);
   restoredReplayPoolOrigins.delete(input.priorSnapshot);
+  const priorIndex = input.retainUnquotedUnchangedEdge ? graphEdgeIndex(input.priorEdges) : undefined;
   const nextIndex = graphEdgeIndex(input.nextEdges);
   const maxInputPathHops = effectiveInputPathHops(input.priorSnapshot.maxInputPathHops);
   const entryList = normalizeEffectiveEntryTokens([
@@ -941,9 +943,28 @@ export function reconcileEffectiveMidSnapshotToReady(input: {
         nextReplayOrigins.set(id, candidate!);
       }
     } else {
-      unboundEdgeIds.add(id);
-      nextRows.set(id, Object.freeze({ edgeId: id, instanceKey, tokenIn, tokenOut,
-        amountIn: null, amountOut: null, effectiveMid: null, status: "missing-valuation" }));
+      const priorEdge = priorIndex?.get(id);
+      const keepUnquotedUnchanged =
+        input.retainUnquotedUnchangedEdge !== undefined &&
+        rawRow !== undefined &&
+        rawRow.status !== "quoted" &&
+        priorEdge !== undefined &&
+        priorEdge.adapterId === edge.adapterId &&
+        edgeInstanceKey(priorEdge) === instanceKey &&
+        priorEdge.tokenIn.toLowerCase() === tokenIn &&
+        priorEdge.tokenOut.toLowerCase() === tokenOut &&
+        priorEdge.stateResourceKey === edge.stateResourceKey &&
+        Boolean(priorEdge.leavesStandingPosition) === Boolean(edge.leavesStandingPosition) &&
+        priorEdge.executionVerification === edge.executionVerification &&
+        input.retainUnquotedUnchangedEdge(edge);
+      if (keepUnquotedUnchanged) {
+        retainedBoundEdgeIds.add(id);
+        nextRows.set(id, rawRow);
+      } else {
+        unboundEdgeIds.add(id);
+        nextRows.set(id, Object.freeze({ edgeId: id, instanceKey, tokenIn, tokenOut,
+          amountIn: null, amountOut: null, effectiveMid: null, status: "missing-valuation" }));
+      }
     }
   }
   const wethRoot = priorState.references.get(priorState.weth) ??
@@ -1069,6 +1090,8 @@ export function withEffectiveRowColumns(snapshot: EffectiveMidSnapshot,
   }
   const changes = nativeChanges.get(snapshot);
   if (changes) nativeChanges.set(next, changes);
+  const statusCounts = cachedStatusCounts.get(snapshot);
+  if (statusCounts) cachedStatusCounts.set(next, statusCounts);
   return next;
 }
 export function effectiveEnumerationMids(pricing: EffectiveEnumerationPricing): ReadonlyMap<string, ResolvedBlockScanQuote> {
@@ -1658,12 +1681,20 @@ export async function buildEffectiveMids(input: {
       row.status !== "quoted" || row.pricingMethod !== "startup-simulation" || !variant ||
       !rule.isOnTouchVariant(edge, key, variant);
   };
-  const referenceCanCarry = (reference: EffectiveAmountReference | undefined, requireExecution: boolean, diagnosticIndex?: number) => {
+  const referenceCanCarry = (
+    reference: EffectiveAmountReference | undefined,
+    requireExecution: boolean,
+    diagnosticIndex?: number,
+    allowHistoricalPrefix = false,
+  ) => {
     if (!reference) return !requireExecution;
-    const required = requireExecution || reference.path.some(row => edges.get(row.edgeId)?.executionVerification === "startup-simulation");
+    const required =
+      requireExecution ||
+      (!allowHistoricalPrefix &&
+        reference.path.some(row => edges.get(row.edgeId)?.executionVerification === "startup-simulation"));
     return reference.path.every((row, i) => {
       const bound = edges.get(row.edgeId);
-      if (!bound || (forcedRefresh && input.disabledEdgeIds?.has(row.edgeId))) return false;
+      if (!bound || ((forcedRefresh || allowHistoricalPrefix) && input.disabledEdgeIds?.has(row.edgeId))) return false;
       if (!required) return true;
       if (!previous) return false;
       if (stateRejectsReceipt(stateKeyFor(row.edgeId, bound), row, bound)) {
@@ -1757,10 +1788,24 @@ export async function buildEffectiveMids(input: {
       }
       if (hasRequireFreshEdges && input.requireFreshEdgeIds!.has(edgeId)) return;
       const stateKey = stateKeyFor(edgeId, edge);
-      if (prior && (prior.status === "quoted" || (previous!.complete && prior.status !== "cancelled")) && prior.edgeId === edgeId &&
+      const fromOrphanedBranch =
+        input.reorgCommonAncestorNumber !== undefined &&
+        prior?.quotedAt !== undefined &&
+        prior.quotedAt.number > input.reorgCommonAncestorNumber;
+      const allowStandingHistoricalPrefix =
+        edge.leavesStandingPosition &&
+        edge.executionVerification !== "startup-simulation" &&
+        !input.cascadeAmountChanges;
+      if (prior && !fromOrphanedBranch && (prior.status === "quoted" || (previous!.complete && prior.status !== "cancelled")) && prior.edgeId === edgeId &&
           prior.instanceKey === item.instanceKey &&
           prior.tokenIn === item.tokenIn && prior.tokenOut === item.tokenOut &&
-          !stateRejectsReceipt(stateKey, prior, edge) && referenceCanCarry(rowAmountReferences.get(prior), edge.executionVerification === "startup-simulation", index) &&
+          !stateRejectsReceipt(stateKey, prior, edge) &&
+          referenceCanCarry(
+            rowAmountReferences.get(prior),
+            edge.executionVerification === "startup-simulation",
+            index,
+            allowStandingHistoricalPrefix,
+          ) &&
           (edge.executionVerification !== "startup-simulation" ||
             effectiveRowExecutionVerified(previous!, prior, edge))) {
         reusable.set(index, prior);
@@ -2083,8 +2128,25 @@ export async function buildEffectiveMids(input: {
   let midOrigins: ReadonlyMap<string, EffectiveMidRow> | undefined;
   let midOriginsIdx: OriginsTokenLookup | undefined;
   const wanted = new Set<string>();
-  if(poolPlan&&poolDirty.size){
+  const dirtyStanding: number[] = [];
+  if (poolPlan) {
+    for (const i of cachedSpec.nonSimOrStandingIndices) {
+      const m = metaAt(i);
+      if (
+        m.edge.leavesStandingPosition &&
+        m.edge.executionVerification !== "startup-simulation" &&
+        m.tokenIn !== weth &&
+        enabled(i) &&
+        rowAt(i) === undefined &&
+        !reusable.has(i)
+      ) {
+        dirtyStanding.push(i);
+      }
+    }
+  }
+  if(poolPlan&&(poolDirty.size||dirtyStanding.length)){
     for (const i of poolDirty) wanted.add(metaAt(i).edge.tokenIn.toLowerCase());
+    for (const i of dirtyStanding) wanted.add(metaAt(i).tokenIn);
     const hasSimpleTokens=(path:readonly EffectiveMidRow[]):boolean=>{
       for(let i=0;i<path.length;i++){
         const t=path[i]!.tokenOut;
@@ -2112,6 +2174,7 @@ export async function buildEffectiveMids(input: {
       ? baseIdx.applyDelta(originSets, originDeletedRows, midOrigins)
       : getOriginsTokenIndex(midOrigins);
     originsTokenIndexes.set(midOrigins, midOriginsIdx);
+    const restoredIdx = oldRanking?.restoredPoolOrigins ? getOriginsTokenIndex(oldRanking.restoredPoolOrigins) : undefined;
     for(const token of wanted){
       for(const r of midOriginsIdx.valuesForToken(token)){
         const ref=rowAmountReferences.get(r)!;
@@ -2119,8 +2182,18 @@ export async function buildEffectiveMids(input: {
         if(r.tokenOut===token&&r.amountOut!==null&&formalInputPathHops(ref.path,weth,entrySet)<samplingDepthLimit)
           propose(token,{amountIn:r.amountOut,path:[...ref.path,r]});
       }
+      if(restoredIdx){
+        for(const r of restoredIdx.valuesForToken(token)){
+          if(midOrigins.has(r.edgeId))continue;
+          const ref=rowAmountReferences.get(r);
+          if(!ref)continue;
+          if(r.tokenIn===token)propose(token,ref);
+          if(r.tokenOut===token&&r.amountOut!==null&&formalInputPathHops(ref.path,weth,entrySet)<samplingDepthLimit)
+            propose(token,{amountIn:r.amountOut,path:[...ref.path,r]});
+        }
+      }
     }
-    for(const i of poolDirty){
+    const assignDirtyProposal = (i: number) => {
       const meta = metaAt(i);
       const token = meta.tokenIn;
       // Fixed route: a dirty direction keeps the input path it was last quoted
@@ -2136,7 +2209,7 @@ export async function buildEffectiveMids(input: {
         const choices=paidChoices.get(token)??new Map<string,EffectiveAmountReference>();paidChoices.set(token,choices);
         const key=planKey(own),same=choices.get(key);if(!same||own.amountIn>same.amountIn)choices.set(key,own);
         proposedRefByIndex.set(i,own);proposedAt[0]!.push(i);pinnedOwnReferences++;
-        continue;
+        return;
       }
       let p=proposals.get(token);
       if(p&&referenceSharesExplicitResource(p,meta.edge)){
@@ -2149,7 +2222,9 @@ export async function buildEffectiveMids(input: {
       }
       if(p){proposedRefByIndex.set(i,p);proposedAt[0]!.push(i);}
       else if(token!==weth)unproposedDirtyTokens.add(token);
-    }
+    };
+    for (const i of poolDirty) assignDirtyProposal(i);
+    for (const i of dirtyStanding) assignDirtyProposal(i);
   }
   if (!input.cascadeAmountChanges) {
     // With cascading off, clean tuples remain historical samples. Their
@@ -2178,19 +2253,66 @@ export async function buildEffectiveMids(input: {
   // Null-input clean rows stay here: a newly successful upstream quote may make
   // them reachable, even when their own state key was untouched.
   const workByToken = new Map<string, number[]>();
+  const unseededNonStandingOutputs = !allowReferenceUpgrade && samplingDepthLimit > 0 ? new Set<string>() : undefined;
   if (fastPoolCarryIndices !== undefined) {
     for (const index of fastPoolCarryIndices) {
       if (seededClean.has(index) || !enabled(index)) continue;
-      const token = metaAt(index).edge.tokenIn.toLowerCase();
+      const m = metaAt(index);
+      const token = m.edge.tokenIn.toLowerCase();
       const indices = workByToken.get(token);
       if (indices) indices.push(index); else workByToken.set(token, [index]);
+      if (unseededNonStandingOutputs && !m.edge.leavesStandingPosition) {
+        unseededNonStandingOutputs.add(m.tokenOut);
+      }
     }
   } else {
     for (let index = 0; index < totalDirections; index++) {
       if (seededClean.has(index) || !enabled(index)) continue;
-      const token = metaAt(index).edge.tokenIn.toLowerCase();
+      const m = metaAt(index);
+      const token = m.edge.tokenIn.toLowerCase();
       const indices = workByToken.get(token);
       if (indices) indices.push(index); else workByToken.set(token, [index]);
+      if (unseededNonStandingOutputs && !m.edge.leavesStandingPosition) {
+        unseededNonStandingOutputs.add(m.tokenOut);
+      }
+    }
+  }
+  if (unseededNonStandingOutputs) {
+    // When allowReferenceUpgrade is false and no unseeded non-standing edge outputs `token`,
+    // zero new `offer(token, ...)` calls can occur during the wave loop. Promoting its
+    // shortest carried `pending[h]` reference directly into `pending[0]` executes dependent
+    // standing/dirty edges in wave[0] instead of waiting for sequential wave[2]/wave[4],
+    // while producing the exact same final reference and disjoint fallbacks.
+    for (const token of workByToken.keys()) {
+      if (token === weth || unseededNonStandingOutputs.has(token) || pending[0]!.has(token)) continue;
+      let minHop = -1;
+      for (let h = 1; h <= samplingDepthLimit; h++) {
+        if (pending[h]!.has(token)) {
+          minHop = h;
+          break;
+        }
+      }
+      if (minHop < 1) continue;
+      pending[0]!.set(token, pending[minHop]!.get(token)!);
+      pending[minHop]!.delete(token);
+      const sameCands = sameWaveCandidates[minHop]!.get(token);
+      if (sameCands) {
+        sameWaveCandidates[0]!.set(token, sameCands);
+        sameWaveCandidates[minHop]!.delete(token);
+      }
+      for (let h = minHop + 1; h <= samplingDepthLimit; h++) {
+        pending[h]!.delete(token);
+        const higherSame = sameWaveCandidates[h]!.get(token);
+        if (higherSame) {
+          for (const cand of higherSame) recordDisjointCandidate(pendingDeferred[0]!, token, cand);
+          sameWaveCandidates[h]!.delete(token);
+        }
+        const higherDef = pendingDeferred[h]!.get(token);
+        if (higherDef) {
+          for (const cand of higherDef) recordDisjointCandidate(pendingDeferred[0]!, token, cand);
+          pendingDeferred[h]!.delete(token);
+        }
+      }
     }
   }
 
@@ -2533,6 +2655,57 @@ export async function buildEffectiveMids(input: {
   } else {
     for (let index = 0; index < totalDirections; index++) verifyRowAtIndex(index);
   }
+  // A same-block rebuild (e.g. Ready reconciliation, targeted refresh, or startup
+  // preflight invalidation before the first forward pool-plan block) carries
+  // unchanged restored rows without re-simulating them into issuedRankingReceipts.
+  // Preserve their verified restoredPoolOrigins so the next forward block keeps
+  // them as historical-ranking-only hints instead of dropping them to missing-valuation.
+  let carriedRestoredPoolOrigins: ReadonlyMap<string, EffectiveMidRow> | undefined;
+  if (
+    !poolPlan &&
+    canReuse &&
+    snapshot.complete &&
+    previous !== undefined &&
+    previousAuthority !== undefined &&
+    graphEdgeIndexes.has(graphEdges) &&
+    oldRanking?.edges === graphEdges &&
+    oldRanking.restoredPoolOrigins?.size &&
+    source.number === previous.source.number &&
+    source.hash === previous.source.hash.toLowerCase() &&
+    !input.cascadeAmountChanges
+  ) {
+    const kept = new Map<string, EffectiveMidRow>();
+    for (const [edgeId, originRow] of oldRanking.restoredPoolOrigins) {
+      const idx = cachedSpec.indexByEdgeId.get(edgeId);
+      if (idx === undefined) continue;
+      const cur = rowAt(idx);
+      const proof = originRow.executionVerification;
+      const ref = rowAmountReferences.get(originRow);
+      if (!cur || !proof?.variantId || !ref || originRow.status !== "quoted") continue;
+      if (
+        cur === originRow &&
+        cur.status === "quoted" &&
+        reusedIndices.has(idx) &&
+        verifiedExecutions.has(proof.receiptHash)
+      ) {
+        kept.set(edgeId, originRow);
+      } else if (
+        cur.status === "missing-valuation" &&
+        previous.rows.get(edgeId)?.status === "missing-valuation" &&
+        !input.disabledEdgeIds?.has(edgeId) &&
+        !input.requireFreshEdgeIds?.has(edgeId) &&
+        previousAuthority.verifiedExecutions.has(proof.receiptHash) &&
+        !stateRejectsReceipt(stateKeyFor(edgeId, metaAt(idx).edge), originRow, metaAt(idx).edge) &&
+        referenceCanCarry(ref, true)
+      ) {
+        kept.set(edgeId, originRow);
+        for (const step of [...ref.path, originRow]) {
+          if (step.executionVerification) verifiedExecutions.add(step.executionVerification.receiptHash);
+        }
+      }
+    }
+    if (kept.size > 0) carriedRestoredPoolOrigins = kept;
+  }
   amountReferenceState.set(snapshot, { source, weth, ...(entrySet ? { entrySet } : {}), references, verifiedExecutions });
   const dirtyUnfunded = canReuse && immutableRows && poolPlan
     ? [...poolDirty].filter(i => rowAt(i)?.status === "missing-valuation").map(i => metaAt(i).edgeId)
@@ -2598,6 +2771,7 @@ export async function buildEffectiveMids(input: {
           }
         : {}),
       ...(publishedOrigins ? { requestedOrigins: publishedOrigins } : {}),
+      ...(carriedRestoredPoolOrigins ? { restoredPoolOrigins: carriedRestoredPoolOrigins } : {}),
       ...steadyFields,
     });
   }
@@ -2696,6 +2870,95 @@ export async function buildEffectiveMids(input: {
       } catch { /* Diagnostic output must not alter an effective-price result. */ }
     }
   }
+}
+
+const cachedStatusCounts = new WeakMap<
+  EffectiveMidSnapshot,
+  { readonly directions: number; readonly quoted: number; readonly byStatus: Readonly<Record<string, number>> }
+>();
+
+/** O(dirty) status count summary for steady-state telemetry without O(N) pair sorting. */
+export function effectiveMidStatusCounts(snapshot: EffectiveMidSnapshot): {
+  directions: number;
+  quoted: number;
+  byStatus: Readonly<Record<string, number>>;
+} {
+  const existing = cachedStatusCounts.get(snapshot);
+  if (existing) return existing;
+  const changes = nativeChanges.get(snapshot);
+  const priorSnapshot = changes?.previous.deref();
+  const priorCounts = priorSnapshot ? cachedStatusCounts.get(priorSnapshot) : undefined;
+  if (changes && priorSnapshot && priorCounts && ownedRows.has(priorSnapshot.rows) && ownedRows.has(snapshot.rows)) {
+    const byStatus: Record<string, number> = { ...priorCounts.byStatus };
+    let directions = priorCounts.directions;
+    for (let i = 0; i < changes.updates.length; i++) {
+      const [id, nextRow] = changes.updates[i]!;
+      const prevRow = priorSnapshot.rows.get(id);
+      if (prevRow) {
+        if (prevRow.status === nextRow.status) continue;
+        const nextOldCount = (byStatus[prevRow.status] ?? 1) - 1;
+        if (nextOldCount > 0) byStatus[prevRow.status] = nextOldCount;
+        else delete byStatus[prevRow.status];
+      } else {
+        directions++;
+      }
+      byStatus[nextRow.status] = (byStatus[nextRow.status] ?? 0) + 1;
+    }
+    for (let i = 0; i < changes.removals.length; i++) {
+      const id = changes.removals[i]!;
+      const prevRow = priorSnapshot.rows.get(id);
+      if (!prevRow) continue;
+      directions--;
+      const nextOldCount = (byStatus[prevRow.status] ?? 1) - 1;
+      if (nextOldCount > 0) byStatus[prevRow.status] = nextOldCount;
+      else delete byStatus[prevRow.status];
+    }
+    const frozenByStatus = Object.freeze(byStatus);
+    const computed = Object.freeze({
+      directions,
+      quoted: frozenByStatus.quoted ?? 0,
+      byStatus: frozenByStatus,
+    });
+    cachedStatusCounts.set(snapshot, computed);
+    return computed;
+  }
+  const byStatus: Record<string, number> = {};
+  for (const row of snapshot.rows.values()) {
+    byStatus[row.status] = (byStatus[row.status] ?? 0) + 1;
+  }
+  const frozenByStatus = Object.freeze(byStatus);
+  const computed = Object.freeze({
+    directions: snapshot.rows.size,
+    quoted: frozenByStatus.quoted ?? 0,
+    byStatus: frozenByStatus,
+  });
+  cachedStatusCounts.set(snapshot, computed);
+  return computed;
+}
+
+/** O(dirty) quoted-status membership delta between two consecutive owned snapshots. */
+export function effectiveQuotedMembershipChanges(
+  snapshot: EffectiveMidSnapshot,
+  previous: EffectiveMidSnapshot,
+): { readonly added: readonly string[]; readonly removed: readonly string[] } | undefined {
+  const changes = nativeChanges.get(snapshot);
+  if (!changes || changes.previous.deref() !== previous || !ownedRows.has(previous.rows) || !ownedRows.has(snapshot.rows)) {
+    return undefined;
+  }
+  const added: string[] = [];
+  const removed: string[] = [];
+  for (let i = 0; i < changes.updates.length; i++) {
+    const [id, nextRow] = changes.updates[i]!;
+    const wasQuoted = previous.rows.get(id)?.status === "quoted";
+    const isQuoted = nextRow.status === "quoted";
+    if (!wasQuoted && isQuoted) added.push(id);
+    else if (wasQuoted && !isQuoted) removed.push(id);
+  }
+  for (let i = 0; i < changes.removals.length; i++) {
+    const id = changes.removals[i]!;
+    if (previous.rows.get(id)?.status === "quoted") removed.push(id);
+  }
+  return { added, removed };
 }
 
 /** Best two-venue indication at each row's recorded reference amount. Carried

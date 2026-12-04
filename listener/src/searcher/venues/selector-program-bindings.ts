@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdir, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { sqlDirectionId, type SqlPriceEdge } from "../sql-edge-price-index.js";
@@ -98,6 +99,8 @@ export class SelectorProgramBindingStore {
   readonly #selectorsByEdgeKey = new Map<string, string>();
   #deferFlushDepth = 0;
   #dirty = false;
+  #bgFlushTimer: NodeJS.Timeout | undefined;
+  #bgFlushInFlight = false;
 
   constructor(options: {
     readonly cacheFile?: string;
@@ -182,9 +185,34 @@ export class SelectorProgramBindingStore {
   }
 
   flush(): void {
+    if (this.#bgFlushTimer) {
+      clearTimeout(this.#bgFlushTimer);
+      this.#bgFlushTimer = undefined;
+    }
     if (!this.#dirty) return;
     this.#dirty = false;
     this.#flushCacheFile();
+  }
+
+  scheduleBackgroundFlush(): void {
+    if (!this.#dirty || !this.#cacheFile || this.#bgFlushTimer || this.#bgFlushInFlight) return;
+    this.#bgFlushTimer = setTimeout(() => {
+      this.#bgFlushTimer = undefined;
+      void this.#flushCacheFileAsync();
+    }, 2500);
+    this.#bgFlushTimer.unref();
+  }
+
+  async withBackgroundDeferredFlush<T>(fn: () => Promise<T>): Promise<T> {
+    this.#deferFlushDepth++;
+    try {
+      return await fn();
+    } finally {
+      this.#deferFlushDepth--;
+      if (this.#deferFlushDepth === 0 && this.#dirty) {
+        this.scheduleBackgroundFlush();
+      }
+    }
   }
 
   withDeferredFlush<T>(fn: () => T): T {
@@ -216,15 +244,39 @@ export class SelectorProgramBindingStore {
     }
   }
 
+  #serializeCachePayload(): string {
+    const sorted = Object.fromEntries(
+      [...this.#bindings.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+    );
+    return JSON.stringify({
+      format: "selector-program-bindings-cache/v1",
+      bindings: sorted,
+    }, null, 2) + "\n";
+  }
+
+  async #flushCacheFileAsync(): Promise<void> {
+    if (!this.#dirty || !this.#cacheFile || this.#bgFlushInFlight) return;
+    this.#bgFlushInFlight = true;
+    this.#dirty = false;
+    const tmp = `${this.#cacheFile}.tmp.${process.pid}.bg`;
+    try {
+      const payload = this.#serializeCachePayload();
+      await mkdir(dirname(this.#cacheFile), { recursive: true });
+      await writeFile(tmp, payload);
+      await rename(tmp, this.#cacheFile);
+    } catch {
+      this.#dirty = true;
+    } finally {
+      this.#bgFlushInFlight = false;
+      if (this.#dirty) this.scheduleBackgroundFlush();
+    }
+  }
+
   #flushCacheFile(): void {
     if (!this.#cacheFile) return;
     mkdirSync(dirname(this.#cacheFile), { recursive: true });
     const tmp = `${this.#cacheFile}.tmp.${process.pid}`;
-    const sorted = Object.fromEntries([...this.#bindings.entries()].sort(([a], [b]) => a.localeCompare(b)));
-    writeFileSync(tmp, JSON.stringify({
-      format: "selector-program-bindings-cache/v1",
-      bindings: sorted,
-    }, null, 2) + "\n");
+    writeFileSync(tmp, this.#serializeCachePayload());
     renameSync(tmp, this.#cacheFile);
   }
 
@@ -288,6 +340,13 @@ const liveRootProgramBindingStore = new SelectorProgramBindingStore({
       ? join(process.env.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR, "program-bindings-cache.json")
       : undefined),
   nativeRoot: process.env.SEARCHER_PROGRAM_BINDINGS_STATIC_DIR ?? selectorNativeRootDir(),
+});
+process.once("exit", () => {
+  try {
+    liveRootProgramBindingStore.flush();
+  } catch {
+    /* Best-effort exit flush. */
+  }
 });
 
 export function withProgramBindingStore<T>(store: SelectorProgramBindingStore, fn: () => T): T {

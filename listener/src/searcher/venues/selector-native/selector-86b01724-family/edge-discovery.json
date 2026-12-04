@@ -1,7 +1,6 @@
 {
-  "type": "familyModule",
+  "type": "eventSwap",
   "source": {
-    "eventTopic0": "0x1274ee576717576d42e1502258a75b385cd5c0c3aaf74fb3cc5da13c2ad19700",
     "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
     "inputs": [
       "0x86b01724",
@@ -10,6 +9,51 @@
     ],
     "outputs": [
       "0x86b01724"
-    ]
+    ],
+    "event": {
+      "topic0": "0x1274ee576717576d42e1502258a75b385cd5c0c3aaf74fb3cc5da13c2ad19700",
+      "topicCount": 1,
+      "dataWords": 6,
+      "uintFields": {
+        "grossOut": "data1",
+        "amtIn": "data2",
+        "isBuy": {
+          "ref": "data4",
+          "allowZero": true
+        }
+      },
+      "addrFields": {
+        "exch": "data3"
+      },
+      "checks": [
+        {
+          "left": "$exch",
+          "op": "==",
+          "right": "$target"
+        },
+        {
+          "left": "$isBuy",
+          "op": "==",
+          "right": "0"
+        }
+      ]
+    },
+    "settlement": {
+      "in": {
+        "scope": "subtree",
+        "forbidZeroEmitter": false,
+        "notTokens": [
+          "$weth"
+        ],
+        "to": "$target",
+        "amount": "$amtIn"
+      },
+      "out": {
+        "mode": "nativeOnly",
+        "amount": "$grossOut",
+        "ethOutMode": "implicit"
+      }
+    },
+    "evidence": "ella-swap1-sell"
   }
 }

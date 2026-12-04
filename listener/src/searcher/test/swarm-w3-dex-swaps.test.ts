@@ -114,7 +114,7 @@ async function loadFamily(tag: string) {
   const compiled = compileSelectorExecutionSource(execSrc, ruleHash, idSrc, programSources);
   const definition = normalizeSelectorNativeExecutionDefinition(compiled);
   const rule = JSON.parse(readFileSync(new URL("edge-discovery.json", dirUrl), "utf8"));
-  const discoverMod = await import(new URL("discover.mjs", dirUrl).href);
+  const discoverMod = rule.type === "familyModule" ? await import(new URL("discover.mjs", dirUrl).href) : undefined;
   const familyModule = defineSelectorFamilyModule(generated);
   return {
     execSrc,
@@ -125,7 +125,7 @@ async function loadFamily(tag: string) {
     ruleHash,
     definition,
     rule,
-    discover: discoverMod.discover,
+    discover: discoverMod?.discover,
     familyModule,
   };
 }
@@ -201,12 +201,9 @@ test("compilation parity, normalization, activation, and log-scope registration 
   assert.deepEqual(f24b.generated, f24b.compiled, "selector-24b31a0c.json out of sync");
   assert.deepEqual(f750.generated, f750.compiled, "selector-750283bc.json out of sync");
 
-  // 0x128acb08 includes PancakeSwap V3 7-word Swap allowance in edge-discovery + subtree-scoped discover.mjs
-  assert.equal(
-    f128.ruleHash,
-    "6cb3534613c32e6bc3b6932f301a016b1943f1b807d4605fd6ee1d72d1eb3b48",
-    "0x128acb08 discoveryRuleHash mismatch",
-  );
+  // 0x128acb08 uses v2 declarative eventSwap with PancakeSwap V3 7-word Swap variant
+  assert.match(f128.ruleHash, /^[0-9a-f]{64}$/);
+  assert.equal(f128.definition.directState?.discoveryRuleHash, f128.ruleHash);
   assert.equal(f128.definition.activation?.enabled, true);
   assert.deepEqual(
     f128.programSources.map(p => p.id),

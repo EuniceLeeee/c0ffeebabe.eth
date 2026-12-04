@@ -4,6 +4,7 @@ import { permitAllowsProfitMode, resolveProfitMode, type ProfitMode } from "./pr
 
 const MAX_WALLET_WEI = 200_000_000_000_000_000n;
 const MAX_WALL_MS = 12 * 60 * 60 * 1_000;
+const MAX_SOURCE_BLOCKS = 3_000;
 const MAX_HEARTBEAT_MS = 30_000;
 
 interface SessionPermit {
@@ -85,7 +86,7 @@ function readPermit(path: string, status: SessionPermit["status"] = "active"): S
     || typeof p.runId !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(p.runId)
     || !address(p.wallet) || !address(p.executor)
     || !positiveInteger(p.firstTargetBlock) || !positiveInteger(p.lastTargetBlock)
-    || !positiveInteger(p.maxBlocks) || p.maxBlocks > 2_500
+    || !positiveInteger(p.maxBlocks) || p.maxBlocks > MAX_SOURCE_BLOCKS
     || p.lastTargetBlock - p.firstTargetBlock + 1 !== p.maxBlocks
     || !positiveInteger(p.startedAtMs) || !positiveInteger(p.deadlineAtMs)
     || !positiveInteger(p.validUntilMs)

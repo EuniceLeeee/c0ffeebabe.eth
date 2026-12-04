@@ -25,6 +25,20 @@ export const ON_CHAIN_OBJECTIVE_EXCLUSION_REASONS = new Set<OnChainObjectiveExcl
   "caller-allowlisted-or-privileged",
 ]);
 
+/**
+ * Historical B_hist proofs (Stage F): proved against an immutable historical block
+ * under the exact `definitionDigest` (execution `.program.json` hash).
+ * - Still immediately bypassed & pruned if `isCurrentlyQuoted === true` (e.g. pool reactivates).
+ * - Still immediately invalidated if `definitionDigest` changes (execution program edited).
+ * - Exempt from `maxAgeBlocks` / `lastTouchBlock` expiry because immutable B_hist execution
+ *   proofs do not depend on anchor block age or startup max-hop settings (6 -> 4).
+ */
+export const HISTORICAL_IMMUTABLE_EXCLUSION_REASONS = new Set<OnChainObjectiveExclusionReason>([
+  "pool-inactive-at-anchor",
+  "eoa-only-target",
+  "caller-allowlisted-or-privileged",
+]);
+
 export interface QuotedEdgeExclusionEntry {
   readonly selector: string;
   readonly reason: OnChainObjectiveExclusionReason;
@@ -251,6 +265,9 @@ export class QuotedEdgeExclusionStore {
     if (!entry) return undefined;
     if (entry.selector !== definition.selector.toLowerCase()) return undefined;
     if (entry.definitionDigest !== definitionExecutionDigest(definition)) return undefined;
+    if (HISTORICAL_IMMUTABLE_EXCLUSION_REASONS.has(entry.reason)) {
+      return entry;
+    }
     if (context?.lastTouchBlock !== undefined && context.lastTouchBlock > entry.verifiedBlock) {
       return undefined;
     }

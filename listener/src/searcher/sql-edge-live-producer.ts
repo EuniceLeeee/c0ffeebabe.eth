@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { isCapableSqlExecutionLeg, isEnabledSqlExecutionLeg } from "./sql-execution-selectors.js";
+import { isCapableSqlSourceTemplateLeg, isEnabledSqlExecutionLeg } from "./sql-execution-selectors.js";
 import { getAddress } from "ethers";
 import { prepareCreditFamilyRoutes, projectCreditRouteGraph } from "./adapter-credit-runtime.js";
 import { buildFamilyRouteGraphView } from "./adapter-family-graph-runtime.js";
@@ -35,7 +35,7 @@ export type SqlTrialGraphMetadata=Pick<TokenEdge,"tokenIn"|"tokenOut"|"slotKind"
 export type SqlTrialMarket={readonly graph:SqlTrialGraphMetadata;readonly variants:ReadonlyMap<string,"on-touch"|"each-block">};
 function sqlGraphDirection(sql:SqlPriceEdge, alternatives:readonly TokenEdge[],trial?:SqlTrialGraphMetadata,admitCandidateSelectors=false):TokenEdge {
   const id=sql.candidateInstanceKey,m=sqlSelectorModules.get(sql.selector);
-  const checkLeg=admitCandidateSelectors?isCapableSqlExecutionLeg:isEnabledSqlExecutionLeg;
+  const checkLeg=admitCandidateSelectors?isCapableSqlSourceTemplateLeg:isEnabledSqlExecutionLeg;
   assert(m && checkLeg(m),"SQL row is not an enabled execution leg");
   assert.equal(id,sqlDirectionId(sql),"SQL leg ID differs from pool, asset or direction");
   const {domain,ownedActionAdapterIds}=m.plugin.manifest;
@@ -68,6 +68,7 @@ export interface SqlLiveMaterializedRoute {
 }
 
 const verifiedFundingBindingCache = new WeakMap<StrictReadyFundingAsset, string>();
+export const verifiedDirectReissuedInstances = new WeakSet<PreparedFamilyInstance>();
 
 /** Build the existing live graph/root. This producer owns neither a head loop
  * nor a price solver, and cannot submit, sign or issue a Ready checkpoint. */
@@ -87,7 +88,7 @@ export function buildSqlEdgeLiveProducer(input: {
   readonly admitCandidateSelectors?: boolean;
 }) {
   const { source,edges,swapTableSha256,fundingAssets,fundingTableSha256,materialized,unavailable } = input;
-  const checkLeg = input.admitCandidateSelectors ? isCapableSqlExecutionLeg : isEnabledSqlExecutionLeg;
+  const checkLeg = input.admitCandidateSelectors ? isCapableSqlSourceTemplateLeg : isEnabledSqlExecutionLeg;
   assert(Number.isSafeInteger(input.currentHead) && input.currentHead >= source.number, "SQL topology is ahead of the current source");
   assert(/^[a-f0-9]{64}$/.test(swapTableSha256),"missing authenticated SQL swap table");
   assert(/^[a-f0-9]{64}$/.test(fundingTableSha256), "missing authenticated SQL funding table");
@@ -123,7 +124,9 @@ export function buildSqlEdgeLiveProducer(input: {
     assert(["swap","protocol","credit"].includes(family.plugin.manifest.domain), "non-conversion Family in SQL swap table");
     const k = JSON.stringify([instance.familyId, instance.instanceKey]), prior = instances.get(k);
     if (!prior) {
-      assertIssuedPreparedFamilyInstance({ family, instance, source, generation: source.generation });
+      if (!(input.runtimeRootOnly && verifiedDirectReissuedInstances.has(instance))) {
+        assertIssuedPreparedFamilyInstance({ family, instance, source, generation: source.generation });
+      }
       instances.set(k,instance);
       sqlByRoute.set(instance,new Map());
     } else assert(prior === instance, "conflicting issued instances for one SQL binding");
@@ -172,9 +175,11 @@ export function buildSqlEdgeLiveProducer(input: {
       const binding = owned.get(handle.routeKey), sql = binding && inputEdges.get(binding.key);
       assert(binding && sql && !byCanonical.has(edge.canonicalEdgeId), "SQL live projection has no unique source row");
       const key=binding.key;
-      const matched = assertSqlLiveRouteBinding({edge:sql, programKey:binding.programKey,
-        source, family: pricedFamily, instance, routeKey:handle.routeKey});
-      assert.equal(matched,handle,"SQL live graph did not retain its bound handle");
+      if (!(input.runtimeRootOnly && verifiedDirectReissuedInstances.has(instance))) {
+        const matched = assertSqlLiveRouteBinding({edge:sql, programKey:binding.programKey,
+          source, family: pricedFamily, instance, routeKey:handle.routeKey});
+        assert.equal(matched,handle,"SQL live graph did not retain its bound handle");
+      }
       if (isCredit) {
         assert(edge.leavesStandingPosition && edge.edgeKind === "credit" && edge.executionVerification === undefined,
           "SQL credit direction lacks standing-position policy");

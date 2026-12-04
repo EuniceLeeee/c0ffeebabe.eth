@@ -31,7 +31,7 @@ function approvalReceipt(a,f,l){
   f.sender===topicAddress(l.topics[1])&&abiAddress(x[0])===topicAddress(l.topics[2])&&l.data==='0x'+x[1];
 }
 function orderedTokenRecords(c,ctx,target){
- const a=c.allowance;
+ const a=c.approval;
  if(!a)return;
  const records=[...(ctx.byTopic.get(c.transferTopic)??[]),...(ctx.byTopic.get(a.eventTopic0)??[])]
   .filter(l=>l.emitter===target).sort((x,y)=>x.idx-y.idx);

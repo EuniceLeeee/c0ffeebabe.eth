@@ -1,10 +1,19 @@
 import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
+import { mkdir, rename, writeFile } from "node:fs/promises";
+import { dirname } from "node:path";
 import { AbiCoder, Interface, getAddress, keccak256 } from "ethers";
 import type { AdapterWorkControl } from "./adapter-work-intent.js";
 import type { StrictSimulationTransport } from "./strict-central-adapter-runtime.js";
-import { buildSqlEdgeLiveProducer, sqlSelectorModules, type SqlLiveMaterializedRoute, type SqlTrialMarket } from "./sql-edge-live-producer.js";
+import {
+  buildSqlEdgeLiveProducer,
+  sqlSelectorModules,
+  verifiedDirectReissuedInstances,
+  type SqlLiveMaterializedRoute,
+  type SqlTrialMarket,
+} from "./sql-edge-live-producer.js";
 import type { SqlPriceEdge } from "./sql-edge-price-index.js";
-import { isCapableSqlExecutionLeg, isEnabledSqlExecutionLeg } from "./sql-execution-selectors.js";
+import { isCapableSqlSourceTemplateLeg, isEnabledSqlExecutionLeg } from "./sql-execution-selectors.js";
 import { PinnedRethQuoteBackend } from "./pinned-reth-quote-backend.js";
 import { getEthersCallRpcError } from "./rpc-throttle-guard.js";
 import type { RethTransportScheduler } from "./reth-transport-scheduler.js";
@@ -14,7 +23,7 @@ import { PRODUCTION_STRICT_SHADOW_FAMILY_CAPABILITY_CATALOG as catalog } from ".
 import { issueDirectSelectorSourceIdentity, type VerifiedV4PoolKeyTuple } from "./venues/selector-source-identity.js";
 import { createSelectorCurrentSourceRouteCache, SelectorSourceRouteUnavailable } from "./venues/selector-source-issued-route.js";
 import { reissueSqlDirectMaterializedInstance } from "./venues/selector-native-sql-live-materializer.js";
-import { selectExecutionPrograms, findExecutionProgram } from "./venues/selector-program-role.js";
+import { selectExecutionPrograms } from "./venues/selector-program-role.js";
 import { defaultProgramBindingStore } from "./venues/selector-program-bindings.js";
 import type { SelectorNativeExecutionDefinition } from "./venues/selector-native-definition.js";
 import { sqlExecutionDefinitionForModule } from "./venues/selector-native-credit-definition.js";
@@ -112,14 +121,14 @@ function isContractRevertError(err: unknown): boolean {
   if (
     (e.code === -32000 || e.code === -32003 || e.code === -32015) &&
     typeof e.message === "string" &&
-    /^EVM error:\s+[A-Za-z][A-Za-z0-9_]*$/.test(e.message)
+    (
+      /^EVM error:\s+[A-Za-z][A-Za-z0-9_]*$/.test(e.message) ||
+      /^(?:execution reverted|invalid opcode|invalid jump destination|stack (?:underflow|overflow)|out of gas)\b/i.test(e.message)
+    )
   ) {
     return true;
   }
-  return e.code === -32000 && (
-    (typeof e.data === "string" && /^0x(?:[0-9a-f]{2})*$/i.test(e.data)) ||
-    (typeof e.message === "string" && /^execution reverted\b/i.test(e.message))
-  );
+  return e.code === -32000 && typeof e.data === "string" && /^0x(?:[0-9a-f]{2})*$/i.test(e.data);
 }
 
 /** First-table simulations need current pool evidence to create their own
@@ -154,7 +163,7 @@ export function createSqlSelectedAuthority(input: {
   creditSimulator?: StrictSimulationTransport;
   admitCandidateSelectors?: boolean;
 }) {
-  const checkLeg = input.admitCandidateSelectors ? isCapableSqlExecutionLeg : isEnabledSqlExecutionLeg;
+  const checkLeg = input.admitCandidateSelectors ? isCapableSqlSourceTemplateLeg : isEnabledSqlExecutionLeg;
   const rows = new Map(input.edges.map(e => [e.candidateInstanceKey, e]));
   assert.equal(rows.size, input.edges.length, "duplicate selected SQL identities");
   const nominations = new Map([...input.candidateMarkets].map(([id, market]) => {
@@ -162,6 +171,44 @@ export function createSqlSelectedAuthority(input: {
     return [id, Object.freeze({ ...market.graph })] as const;
   }));
   const issueCurrent = createSelectorCurrentSourceRouteCache();
+  type AnyModuleDef = Parameters<typeof sqlExecutionDefinitionForModule>[0];
+  const execDefCache = new WeakMap<AnyModuleDef, SelectorNativeExecutionDefinition>();
+  const execMetaCache = new WeakMap<SelectorNativeExecutionDefinition, {
+    readonly entries: ReturnType<typeof selectExecutionPrograms>;
+    readonly byKey: ReadonlyMap<string, ReturnType<typeof selectExecutionPrograms>[number]>;
+    readonly supportsV4Fallback: boolean;
+  }>();
+  const getExecDef = (def: AnyModuleDef): SelectorNativeExecutionDefinition => {
+    let execDef = execDefCache.get(def);
+    if (!execDef) {
+      execDef = sqlExecutionDefinitionForModule(def);
+      execDefCache.set(def, execDef);
+    }
+    return execDef;
+  };
+  const getExecMeta = (def: SelectorNativeExecutionDefinition) => {
+    let meta = execMetaCache.get(def);
+    if (!meta) {
+      const entries = selectExecutionPrograms(def);
+      const byKey = new Map(entries.map(e => [e.programKey, e] as const));
+      const supportsV4Fallback = def.programs.some(p => typeof p.resourceValues?.constants?.poolKeyFallbackTarget === "string");
+      meta = { entries, byKey, supportsV4Fallback };
+      execMetaCache.set(def, meta);
+    }
+    return meta;
+  };
+  const resolveLearnedProgramKey = (def: SelectorNativeExecutionDefinition, edgeId: string): string | undefined => {
+    const meta = getExecMeta(def);
+    if (meta.entries.length <= 1) return undefined;
+    const entry = defaultProgramBindingStore.getEntry(def.selector, edgeId);
+    return entry && meta.byKey.has(entry.programKey) ? entry.programKey : undefined;
+  };
+  const resolveBoundOrSoleKey = (def: SelectorNativeExecutionDefinition, edgeId: string): string | undefined => {
+    const meta = getExecMeta(def);
+    if (meta.entries.length <= 1) return meta.entries[0]!.programKey;
+    const entry = defaultProgramBindingStore.getEntry(def.selector, edgeId);
+    return entry && meta.byKey.has(entry.programKey) ? entry.programKey : undefined;
+  };
 
   // Pin-scoped contract read & bytecode cache across frontier waves at the exact same source.
   let cachedPinKey = "";
@@ -175,12 +222,91 @@ export function createSqlSelectedAuthority(input: {
     | { readonly kind: "unavailable"; readonly reason: string };
   const directEdgeCache = new Map<string, CachedDirectOutcome>();
   const runtimeRootCache = new Map<string, StrictProductionRuntimeRoot>();
-  const MAX_RUNTIME_ROOT_CACHE = 384;
+  const MAX_RUNTIME_ROOT_CACHE = 512;
+  const currentLearnedKeyForId = (id: string): string | undefined => {
+    const edge = rows.get(id);
+    if (!edge) return undefined;
+    const m = sqlSelectorModules.get(edge.selector);
+    if (!m || m.definition.domain === "funding") return undefined;
+    return resolveLearnedProgramKey(getExecDef(m.definition), id);
+  };
   // Immutable pool topology calls (e.g. Curve coins / MetaRegistry) and
   // Uniswap V4 PositionManager.poolKeys(bytes25) fallbacks are cached across
   // blocks so each pool is fetched at most once.
   const immutableTopologyCalls = new Map<string, Promise<"reverted" | string>>();
   const immutableV4PoolKeys = new Map<string, Promise<VerifiedV4PoolKeyTuple | "unavailable">>();
+  const resolvedTopoDiskMap = new Map<string, "reverted" | string>();
+  const resolvedV4DiskMap = new Map<string, VerifiedV4PoolKeyTuple | "unavailable">();
+  const topologyCacheFile = process.env.SEARCHER_SQL_TOPOLOGY_CACHE_FILE?.trim();
+  let topoFlushTimer: NodeJS.Timeout | undefined;
+  let topoFlushInFlight = false;
+  let topoDirty = false;
+  const scheduleTopologyFlush = () => {
+    if (!topologyCacheFile || topoFlushTimer) return;
+    topoFlushTimer = setTimeout(() => {
+      topoFlushTimer = undefined;
+      if (!topoDirty || topoFlushInFlight) return;
+      topoFlushInFlight = true;
+      topoDirty = false;
+      const payload = JSON.stringify({
+        format: "sql-topology-fold-cache/v1",
+        topo: Object.fromEntries(resolvedTopoDiskMap),
+        v4: Object.fromEntries(resolvedV4DiskMap),
+      });
+      const tmp = `${topologyCacheFile}.tmp.${process.pid}.${Date.now()}`;
+      void mkdir(dirname(topologyCacheFile), { recursive: true })
+        .then(() => writeFile(tmp, payload, "utf8"))
+        .then(() => rename(tmp, topologyCacheFile))
+        .catch(() => {})
+        .finally(() => {
+          topoFlushInFlight = false;
+          if (topoDirty) scheduleTopologyFlush();
+        });
+    }, 2000);
+    topoFlushTimer.unref?.();
+  };
+  if (topologyCacheFile && existsSync(topologyCacheFile)) {
+    try {
+      const raw = JSON.parse(readFileSync(topologyCacheFile, "utf8")) as {
+        format?: unknown;
+        topo?: Record<string, unknown>;
+        v4?: Record<string, unknown>;
+      };
+      if (raw?.format === "sql-topology-fold-cache/v1") {
+        if (raw.topo && typeof raw.topo === "object") {
+          for (const [k, v] of Object.entries(raw.topo)) {
+            if (v === "reverted" || (typeof v === "string" && /^0x[0-9a-f]*$/i.test(v))) {
+              const norm = v === "reverted" ? "reverted" : v.toLowerCase();
+              resolvedTopoDiskMap.set(k, norm);
+              immutableTopologyCalls.set(k, Promise.resolve(norm));
+            }
+          }
+        }
+        if (raw.v4 && typeof raw.v4 === "object") {
+          for (const [poolId, v] of Object.entries(raw.v4)) {
+            if (v === "unavailable") {
+              resolvedV4DiskMap.set(poolId, "unavailable");
+              immutableV4PoolKeys.set(poolId, Promise.resolve("unavailable"));
+            } else if (v && typeof v === "object") {
+              const rec = v as VerifiedV4PoolKeyTuple;
+              if (
+                typeof rec.currency0 === "string" &&
+                typeof rec.currency1 === "string" &&
+                typeof rec.fee === "number" &&
+                typeof rec.tickSpacing === "number" &&
+                typeof rec.hooks === "string"
+              ) {
+                resolvedV4DiskMap.set(poolId, rec);
+                immutableV4PoolKeys.set(poolId, Promise.resolve(rec));
+              }
+            }
+          }
+        }
+      }
+    } catch {
+      /* Corrupt or partial cache file is safely ignored. */
+    }
+  }
 
   return async (request: {
     purpose?: StrictSessionPurpose;
@@ -207,7 +333,8 @@ export function createSqlSelectedAuthority(input: {
     };
     open();
 
-    const rootCacheKey = `${request.purpose === "startup-price" ? "p" : "e"}:${[...ids].sort().join(",")}`;
+    const purposeKey: "p" | "e" = request.purpose === "startup-price" ? "p" : "e";
+    const rootCacheKey = `${purposeKey}:${ids.map((id) => `${id}=${currentLearnedKeyForId(id) ?? ""}`).sort().join(",")}`;
     const cachedRoot = runtimeRootCache.get(rootCacheKey);
     if (cachedRoot) {
       runtimeRootCache.delete(rootCacheKey);
@@ -236,10 +363,19 @@ export function createSqlSelectedAuthority(input: {
     const neededTopoSpecs = new Map<string, ImmutableTopologyCallSpec>();
     const neededV4PoolTargets = new Map<string, string>();
     const v4FallbackNeededEdges = new Set<string>();
+    const uncachedEdges: SqlPriceEdge[] = [];
+    const selectedIdSet = new Set(ids);
     let needCreditRead = false;
+    let lastPrecollectYield = performance.now();
     for (const edge of selected) {
+      if (selected.length > 500 && performance.now() - lastPrecollectYield >= 40) {
+        await new Promise<void>(r => setImmediate(r));
+        lastPrecollectYield = performance.now();
+        checkOpen();
+      }
       const sqlEdgeKey = edge.candidateInstanceKey;
       if (directEdgeCache.has(sqlEdgeKey)) continue;
+      uncachedEdges.push(edge);
       const m = sqlSelectorModules.get(edge.selector);
       assert(m && checkLeg(m), "inactive or unregistered selected SQL direction");
       if (m.definition.domain === "credit") {
@@ -247,10 +383,8 @@ export function createSqlSelectedAuthority(input: {
         continue;
       }
       assert(m.definition.directState, "selected execution requires an authored source definition");
-      const execEntries = selectExecutionPrograms(m.definition);
-      const boundKey = execEntries.length > 1
-        ? defaultProgramBindingStore.getValidProgramKey(m.definition, sqlEdgeKey)
-        : execEntries[0]!.programKey;
+      const meta = getExecMeta(m.definition);
+      const boundKey = resolveBoundOrSoleKey(m.definition, sqlEdgeKey);
       const specs = collectCandidateImmutableTopologyCalls({
         definition: m.definition,
         edge,
@@ -266,7 +400,7 @@ export function createSqlSelectedAuthority(input: {
       }
       const supportsV4Fallback =
         edge.selector.toLowerCase() === "0x48c89491" ||
-        m.definition.programs.some(p => typeof p.resourceValues?.constants?.poolKeyFallbackTarget === "string");
+        meta.supportsV4Fallback;
       if (
         supportsV4Fallback &&
         typeof edge.poolId === "string" &&
@@ -299,7 +433,7 @@ export function createSqlSelectedAuthority(input: {
         topoBackend = new PinnedRethQuoteBackend(input.rpcUrl, source.hash, {
           transportScheduler: input.scheduler,
           transportLane: "producer-bulk",
-          maxBatchSize: 32,
+          maxBatchSize: 128,
           maxConcurrentBatches: Math.min(16, Math.max(1, input.scheduler.snapshot().capacity)),
           retryRpcThrottle: true,
           allowSingleCallFallback: false,
@@ -358,22 +492,32 @@ export function createSqlSelectedAuthority(input: {
         for (const res of topoResults) {
           if (res.status === "rejected") throw res.reason;
           resolvedTopoValues.set(res.value[0], res.value[1]);
+          if (resolvedTopoDiskMap.get(res.value[0]) !== res.value[1]) {
+            resolvedTopoDiskMap.set(res.value[0], res.value[1]);
+            topoDirty = true;
+          }
         }
         for (const res of v4Results) {
           if (res.status === "rejected") throw res.reason;
           resolvedV4PoolKeys.set(res.value[0], res.value[1]);
+          if (resolvedV4DiskMap.get(res.value[0]) !== res.value[1]) {
+            resolvedV4DiskMap.set(res.value[0], res.value[1]);
+            topoDirty = true;
+          }
         }
+        if (topoDirty) scheduleTopologyFlush();
       } finally {
         await topoBackend?.closeAndDrain();
       }
       checkOpen();
     }
 
+    const creditSimulator = request.simulationTransport ?? input.creditSimulator;
     const creditBackend = needCreditRead
       ? new PinnedRethQuoteBackend(input.rpcUrl, source.hash, {
           transportScheduler: input.scheduler,
           transportLane: "producer-bulk",
-          maxBatchSize: 32,
+          maxBatchSize: 128,
           maxConcurrentBatches: Math.min(16, Math.max(1, input.scheduler.snapshot().capacity)),
           retryRpcThrottle: true,
           allowSingleCallFallback: false,
@@ -382,7 +526,6 @@ export function createSqlSelectedAuthority(input: {
           scopeLabel: "SQL credit binding",
         })
       : undefined;
-    const creditSimulator = request.simulationTransport ?? input.creditSimulator;
     const readCreditCall = async (to: string, data: string): Promise<string> => {
       const key = `${to.toLowerCase()}:${data.toLowerCase()}`;
       let pending = callCache.get(key);
@@ -391,7 +534,20 @@ export function createSqlSelectedAuthority(input: {
         pending = creditBackend.call(
           { to, data },
           { signal, ...(control?.deadlineAtMs !== undefined ? { deadlineAtMs: control.deadlineAtMs } : {}) },
-        ).then(raw => (typeof raw === "string" ? raw.toLowerCase() : "0x"));
+        ).then(
+          raw => (typeof raw === "string" ? raw.toLowerCase() : "0x"),
+          err => {
+            if (isContractRevertError(err)) {
+              const norm = err instanceof Error ? err : new Error(String(err));
+              if ((norm as { data?: unknown }).data === undefined) {
+                (norm as { code?: unknown }).code = 3;
+                (norm as { data?: unknown }).data = "0x";
+              }
+              throw norm;
+            }
+            throw err;
+          },
+        );
         callCache.set(key, pending);
         void pending.catch(() => { if (callCache.get(key) === pending) callCache.delete(key); });
       }
@@ -415,6 +571,7 @@ export function createSqlSelectedAuthority(input: {
     let cursor = 0, lastYield = performance.now();
     let v4PoolKeysResolved = 0;
     let skipCacheForMissingCreditSim = false;
+    const newlyIssued = new Map<string, CachedDirectOutcome>();
     const unavailableBySelector: Record<string, { total: number; staticFold: number; missingBinding: number }> = {};
     const recordNewUnavailable = (selector: string, reason: string) => {
       const sel = selector.toLowerCase();
@@ -424,46 +581,20 @@ export function createSqlSelectedAuthority(input: {
       if (cls === "staticFold") bucket.staticFold++;
       else if (cls === "missingBinding") bucket.missingBinding++;
     };
-    async function work() {
+    async function workUncached() {
       try {
         for (;;) {
-          if (selected.length > 64 && performance.now() - lastYield >= 40) {
+          if (uncachedEdges.length > 64 && performance.now() - lastYield >= 40) {
             await new Promise<void>(r => setImmediate(r));
             lastYield = performance.now();
           }
-          checkOpen(); const edge = selected[cursor++]; if (!edge) return;
+          checkOpen(); const edge = uncachedEdges[cursor++]; if (!edge) return;
           const sqlEdgeKey = edge.candidateInstanceKey, m = sqlSelectorModules.get(edge.selector);
           assert(m && checkLeg(m), "inactive or unregistered selected SQL direction");
           const isCredit = m.definition.domain === "credit";
           if (!isCredit) assert(m.definition.directState, "selected execution requires an authored source definition");
-          const execDef = sqlExecutionDefinitionForModule(m.definition);
-          const cachedEdge = directEdgeCache.get(sqlEdgeKey);
-          if (cachedEdge) {
-            if (cachedEdge.kind === "unavailable") {
-              unavailable.push({ sqlEdgeKey, reason: cachedEdge.reason });
-            } else {
-              const learnedKey = selectExecutionPrograms(execDef).length > 1
-                ? defaultProgramBindingStore.getValidProgramKey(execDef, sqlEdgeKey)
-                : undefined;
-              const matching = learnedKey
-                ? cachedEdge.alternatives.filter(a => a.programKey === learnedKey)
-                : cachedEdge.alternatives;
-              const activeAlts = matching.length > 0 ? matching : cachedEdge.alternatives;
-              for (const alt of activeAlts) {
-                const instance = reissueSqlDirectMaterializedInstance({
-                  catalog,
-                  templateInstance: alt.templateInstance,
-                  source,
-                });
-                materialized.push({ sqlEdgeKey, instance, routeKey: alt.routeKey, programKey: alt.programKey });
-              }
-            }
-            continue;
-          }
-          const execEntries = selectExecutionPrograms(execDef);
-          const boundKey = execEntries.length > 1
-            ? defaultProgramBindingStore.getValidProgramKey(execDef, sqlEdgeKey)
-            : execEntries[0]!.programKey;
+          const execDef = getExecDef(m.definition);
+          const boundKey = resolveBoundOrSoleKey(execDef, sqlEdgeKey);
           const topoSpecs = edgeTopoSpecs.get(sqlEdgeKey);
           const foldedStaticCallResults = topoSpecs && topoSpecs.length > 0
             ? new Map(topoSpecs.map(spec => {
@@ -495,46 +626,92 @@ export function createSqlSelectedAuthority(input: {
             });
           } catch (error) {
             if (error instanceof SelectorSourceRouteUnavailable) {
+              const outcome: CachedDirectOutcome = { kind: "unavailable", reason: error.message };
+              newlyIssued.set(sqlEdgeKey, outcome);
               if (!isCredit || creditSimulator !== undefined) {
-                directEdgeCache.set(sqlEdgeKey, { kind: "unavailable", reason: error.message });
+                directEdgeCache.set(sqlEdgeKey, outcome);
               } else {
                 skipCacheForMissingCreditSim = true;
               }
-              unavailable.push({ sqlEdgeKey, reason: error.message });
               recordNewUnavailable(edge.selector, error.message);
+              continue;
+            }
+            if (!selectedIdSet.has(sqlEdgeKey) && !signal.aborted) {
               continue;
             }
             throw error;
           }
           if (result.alternatives.length === 0) {
             const reason = result.issues.join("; ") || "no issued runtime route";
+            const outcome: CachedDirectOutcome = { kind: "unavailable", reason };
+            newlyIssued.set(sqlEdgeKey, outcome);
             if (!isCredit || creditSimulator !== undefined) {
-              directEdgeCache.set(sqlEdgeKey, { kind: "unavailable", reason });
+              directEdgeCache.set(sqlEdgeKey, outcome);
             } else {
               skipCacheForMissingCreditSim = true;
             }
-            unavailable.push({ sqlEdgeKey, reason });
             recordNewUnavailable(edge.selector, reason);
           } else {
             if (verifiedPoolKeyTuple !== undefined) v4PoolKeysResolved++;
             const alts = result.alternatives.map(({ instance, routeKey, programKey }) => {
-              assert(findExecutionProgram(execDef, programKey), "selected route differs from declared execution templates");
-              materialized.push({ sqlEdgeKey, instance, routeKey, programKey });
+              assert(getExecMeta(execDef).byKey.has(programKey), "selected route differs from declared execution templates");
               return { templateInstance: instance, routeKey, programKey };
             });
-            directEdgeCache.set(sqlEdgeKey, { kind: "issued", alternatives: alts });
+            const outcome: CachedDirectOutcome = { kind: "issued", alternatives: alts };
+            newlyIssued.set(sqlEdgeKey, outcome);
+            directEdgeCache.set(sqlEdgeKey, outcome);
           }
         }
       } catch (e) { if (!signal.aborted) abort.abort(e); throw e; }
     }
     const startedAtMs = performance.now();
-    try {
-      const settled = await Promise.allSettled([work()]);
-      for (const s of settled) if (s.status === "rejected") throw s.reason;
-    } finally {
-      await creditBackend?.closeAndDrain();
+    if (uncachedEdges.length > 0) {
+      try {
+        const workerCount = Math.min(32, uncachedEdges.length);
+        const settled = await Promise.allSettled(Array.from({ length: workerCount }, () => workUncached()));
+        for (const s of settled) if (s.status === "rejected") throw s.reason;
+      } finally {
+        await creditBackend?.closeAndDrain();
+      }
+      checkOpen();
     }
-    checkOpen();
+    for (const edge of selected) {
+      const sqlEdgeKey = edge.candidateInstanceKey, m = sqlSelectorModules.get(edge.selector);
+      assert(m && checkLeg(m), "inactive or unregistered selected SQL direction");
+      if (m.definition.domain !== "credit") assert(m.definition.directState, "selected execution requires an authored source definition");
+      const execDef = getExecDef(m.definition);
+      const freshOutcome = newlyIssued.get(sqlEdgeKey);
+      if (freshOutcome) {
+        if (freshOutcome.kind === "unavailable") {
+          unavailable.push({ sqlEdgeKey, reason: freshOutcome.reason });
+        } else {
+          for (const alt of freshOutcome.alternatives) {
+            materialized.push({ sqlEdgeKey, instance: alt.templateInstance, routeKey: alt.routeKey, programKey: alt.programKey });
+          }
+        }
+        continue;
+      }
+      const cachedEdge = directEdgeCache.get(sqlEdgeKey);
+      assert(cachedEdge, "missing directEdgeCache entry after uncached resolution");
+      if (cachedEdge.kind === "unavailable") {
+        unavailable.push({ sqlEdgeKey, reason: cachedEdge.reason });
+      } else {
+        const learnedKey = resolveLearnedProgramKey(execDef, sqlEdgeKey);
+        const matching = learnedKey
+          ? cachedEdge.alternatives.filter(a => a.programKey === learnedKey)
+          : cachedEdge.alternatives;
+        const activeAlts = matching.length > 0 ? matching : cachedEdge.alternatives;
+        for (const alt of activeAlts) {
+          const instance = reissueSqlDirectMaterializedInstance({
+            catalog,
+            templateInstance: alt.templateInstance,
+            source,
+          });
+          verifiedDirectReissuedInstances.add(instance);
+          materialized.push({ sqlEdgeKey, instance, routeKey: alt.routeKey, programKey: alt.programKey });
+        }
+      }
+    }
     const reasons = new Map<string, number>();
     for (const row of unavailable) reasons.set(row.reason, (reasons.get(row.reason) ?? 0) + 1);
     console.log("[searcher/sql-source-lazy-identity] " + JSON.stringify({

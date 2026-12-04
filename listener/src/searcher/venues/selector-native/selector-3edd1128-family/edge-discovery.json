@@ -1,10 +1,6 @@
 {
-  "type": "familyModule",
+  "type": "vaultMintBurn",
   "source": {
-    "eventTopic0": "0xdd160bb401ec5b5e5ca443d41e8e7182f3fe72d70a04b9c0ba844483d212bcb5",
-    "eventTopics": [
-      "0xdd160bb401ec5b5e5ca443d41e8e7182f3fe72d70a04b9c0ba844483d212bcb5"
-    ],
     "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
     "inputs": [
       "0x3edd1128",
@@ -13,6 +9,69 @@
     ],
     "outputs": [
       "0x3edd1128"
-    ]
+    ],
+    "call": {
+      "minArgs": 3,
+      "nonZeroSender": true,
+      "addrArgs": {
+        "assetArg": {
+          "index": 0,
+          "notTarget": true
+        }
+      },
+      "uintArgs": {
+        "amtArg": 1,
+        "colOnlyArg": {
+          "index": 2,
+          "allowZero": true,
+          "oneOf": [
+            "0",
+            "1"
+          ]
+        }
+      }
+    },
+    "event": {
+      "topic0": "0xdd160bb401ec5b5e5ca443d41e8e7182f3fe72d70a04b9c0ba844483d212bcb5",
+      "topicCount": 3,
+      "dataWords": 2,
+      "matchAddr": {
+        "topic1": "$assetArg",
+        "topic2": "$sender"
+      },
+      "matchUint": {
+        "data0": "$amtArg",
+        "data1": "$colOnlyArg"
+      }
+    },
+    "settlement": {
+      "order": "transfersBeforeEvent",
+      "in": {
+        "scope": "subtree",
+        "beforeEvent": true,
+        "placeOnTokenOwner": true,
+        "forbidZeroEmitter": false,
+        "token": "$assetArg",
+        "to": "$target",
+        "amount": "$amtArg"
+      },
+      "out": {
+        "scope": "subtree",
+        "beforeEvent": true,
+        "forbidZeroEmitter": false,
+        "notTokens": [
+          "$assetArg",
+          "$target"
+        ],
+        "from": "$zero",
+        "to": "$sender"
+      }
+    },
+    "evidenceByFlag": {
+      "ref": "$colOnlyArg",
+      "equals": "1",
+      "whenTrue": "silo-v1-deposit-collateral-only",
+      "whenFalse": "silo-v1-deposit-collateral"
+    }
   }
 }

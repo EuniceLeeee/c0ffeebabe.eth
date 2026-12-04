@@ -3,6 +3,9 @@
   "source": {
     "callSelector": "0xad967e15",
     "eventTopic0": "0x4d93b232a24e82b284ced7461bf4deacffe66759d5c24513e6f29e571ad78d15",
+    "eventTopics": [
+      "0x4d93b232a24e82b284ced7461bf4deacffe66759d5c24513e6f29e571ad78d15"
+    ],
     "topicCount": 3,
     "dataWords": 6,
     "assetField": "topic2",

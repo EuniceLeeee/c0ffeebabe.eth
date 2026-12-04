@@ -34,8 +34,8 @@ async function loadFamily(tag: string) {
   const raw = JSON.parse(readFileSync(new URL(`selector-${tag}.json`, dirUrl), "utf8"));
   const definition = normalizeSelectorNativeExecutionDefinition(raw);
   const rule = JSON.parse(readFileSync(new URL("edge-discovery.json", dirUrl), "utf8"));
-  const mod = await import(new URL("discover.mjs", dirUrl).href);
-  return { definition, rule, discover: mod.discover };
+  const mod = rule.type === "familyModule" ? await import(new URL("discover.mjs", dirUrl).href) : undefined;
+  return { definition, rule, discover: mod?.discover };
 }
 
 function uniformEvidence(

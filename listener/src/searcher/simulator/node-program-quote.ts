@@ -75,6 +75,8 @@ export function buildNodeProgramQuote(input: {
   outputWords?: number;
   /** Authenticate the boundary between prefix logs and target observations. */
   prefixLogBoundary?: boolean;
+  /** Optional pre-selected recorder address verified unoccupied at the pinned source. */
+  recorder?: string;
 }) {
   if (!input.calls.length || input.calls.length > 64 || input.observations.length > 64)
     throw new Error("node receipt bounds");
@@ -85,7 +87,9 @@ export function buildNodeProgramQuote(input: {
       input.prefixLogBoundary && (!input.baselineAfterPrefix || !input.persistent)) throw new Error("node receipt output bounds");
   const key = hexlify(randomBytes(32));
   const flowHash = keccak256(toUtf8Bytes(JSON.stringify(input.calls)));
-  const recorder = `0x${keccak256(toUtf8Bytes(`node-program-quote:${input.executor}:${key}`)).slice(-40)}`;
+  const recorder = input.recorder !== undefined && /^0x[0-9a-f]{40}$/i.test(input.recorder)
+    ? input.recorder.toLowerCase()
+    : `0x${keccak256(toUtf8Bytes(`node-program-quote:${input.executor}:${key}`)).slice(-40)}`;
   const prefixLogBoundaryTopic = input.prefixLogBoundary
     ? keccak256(toUtf8Bytes(`node-program-quote:prefix-complete:${key}`)) : undefined;
   const segments: Uint8Array[] = [];

@@ -2,7 +2,8 @@ import { classifyDeclarativeBytecodeGetter } from "./declarative-bytecode.js";
 import { decodeDeclaredGetter } from "./declarative-verified-getter-decode.js";
 import { encodePackedByteSlices } from "./declarative-byte-layout.js";
 import { executorFromObservedSimulation, decodeDeclarativeExecutionSimulationReceipt } from "./declarative-simulation.js";
-import { AbiCoder, Interface, getAddress, getCreate2Address, keccak256, solidityPackedKeccak256, ZeroAddress } from "ethers";
+import { AbiCoder, Interface, getCreate2Address, keccak256, solidityPackedKeccak256, ZeroAddress } from "ethers";
+import { fastGetAddress } from "./address-fast.js";
 import type { AdapterRequestResult } from "./adapter-request-program.js";
 import { RequiredAdapterRequestError } from "./adapter-request-failure.js";
 import { hashCanonical } from "./canonical-value.js";
@@ -74,24 +75,46 @@ export function compileDeclarativeValues(
   Object.keys(doc.programs ?? {}).forEach(name => check("program", name));
   let budget = 0;
   let observations: { requests: readonly any[]; results: readonly AdapterRequestResult[] } = { requests: [], results: [] };
+  const refPathCache = new Map<string, readonly string[]>();
   function evaluateInternal(x: Value, env: Env): Value {
     if (++budget > 100000) throw new Error("declarative expression budget exceeded");
-    if (typeof x === "string" && x.startsWith("$")) {
-      const parts = x.slice(1).split(".");
-      if (!Object.prototype.hasOwnProperty.call(env, parts[0])) throw new Error(`unbound declarative reference ${x}`);
+    if (typeof x === "string") {
+      if (x.charCodeAt(0) !== 36) return x;
+      let parts = refPathCache.get(x);
+      if (parts === undefined) {
+        parts = x.slice(1).split(".");
+        if (refPathCache.size < 4096) refPathCache.set(x, parts);
+      }
+      const root = parts[0]!;
+      if (!Object.prototype.hasOwnProperty.call(env, root)) throw new Error(`unbound declarative reference ${x}`);
       let value: Value = env;
-      for (const part of parts) {
+      const isConst = root === "constants";
+      for (let i = 0; i < parts.length; i++) {
+        const part = parts[i]!;
         if (forbidden.has(part)) throw new Error("forbidden reference");
-        if (parts[0] === "constants" && (value == null || !Object.prototype.hasOwnProperty.call(value, part)))
+        if (isConst && (value == null || !Object.prototype.hasOwnProperty.call(value, part)))
           throw new Error(`unknown declarative constant ${x}`);
         if (value == null) return undefined;
         value = Object.prototype.hasOwnProperty.call(value, part) ? value[part] : undefined;
       }
       return value;
     }
-    if (Array.isArray(x)) return x.map(v => evaluateInternal(v, env));
     if (!x || typeof x !== "object") return x;
-    if (!("op" in x)) return Object.fromEntries(Object.entries(x).map(([k, v]) => [k, evaluateInternal(v, env)]).filter(([, v]) => v !== undefined));
+    if (Array.isArray(x)) {
+      const len = x.length;
+      const arr = new Array(len);
+      for (let i = 0; i < len; i++) arr[i] = evaluateInternal(x[i], env);
+      return arr;
+    }
+    if (!("op" in x)) {
+      const out: Record<string, Value> = {};
+      for (const k in x) {
+        if (!Object.prototype.hasOwnProperty.call(x, k)) continue;
+        const v = evaluateInternal(x[k], env);
+        if (v !== undefined) out[k] = v;
+      }
+      return out;
+    }
     const args = x.args, e = (i: number) => evaluateInternal(args[i], env);
     switch (x.op) {
       case "simulationActor":
@@ -187,7 +210,7 @@ export function compileDeclarativeValues(
       case "sub": return e(0) - e(1);
       case "div": return e(0) / e(1);
       case "min": { const a = e(0), b = e(1); return a < b ? a : b; }
-      case "address": return getAddress(e(0));
+      case "address": return fastGetAddress(e(0));
       case "sameAddress": return sameAddress(e(0), e(1));
       case "hash": return hashCanonical(e(0));
       case "codeHash": return keccak256(e(0));
@@ -251,7 +274,7 @@ export function compileDeclarativeValues(
           } catch { return false; }
         });
       }
-      case "addressWord": { const data = e(0); if (!/^0x0{24}[a-fA-F0-9]{40}$/.test(data)) throw new Error(e(1)?.malformed ?? "malformed address word"); const a = getAddress(`0x${data.slice(-40)}`); if (a === ZeroAddress) throw new Error(e(1)?.zero ?? "zero address word"); return a; }
+      case "addressWord": { const data = e(0); if (!/^0x0{24}[a-fA-F0-9]{40}$/.test(data)) throw new Error(e(1)?.malformed ?? "malformed address word"); const a = fastGetAddress(`0x${data.slice(-40)}`); if (a === ZeroAddress) throw new Error(e(1)?.zero ?? "zero address word"); return a; }
       case "bytes": return `0x${e(0).slice(2 + e(1) * 2, 2 + (e(1) + e(2)) * 2)}`;
       case "maskHash": { let code = e(0); for (const [offset, size] of e(1)) code = code.slice(0, 2 + offset * 2) + "0".repeat(size * 2) + code.slice(2 + (offset + size) * 2); return keccak256(code); }
       case "matches": return new RegExp(e(1)).test(e(0));

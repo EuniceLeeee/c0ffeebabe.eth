@@ -81,7 +81,7 @@ interface EthViewWork {
   references: DirectedRateReferenceIndex;
   /** Alias of the published effective table; never a separately maintained row map. */
   effective: EffectiveMidSnapshot | undefined;
-  byToken: Map<string, Set<string>>;
+  activeByToken: Map<string, Set<string>>;
   byId: Map<string, EthViewWork["topology"][number]>;
   buy: Map<string, Map<string, Offer>>;
   sell: Map<string, Map<string, Offer>>;
@@ -252,7 +252,7 @@ function buildEthView(
         (edge.routeBinding === undefined || Object.isFrozen(edge.routeBinding)) })),
     references: new DirectedRateReferenceIndex(edges, key => {
       const mid = mids.get(key); return mid && quoteRate(mid);
-    }, ADDR.WETH), effective: undefined, byToken: new Map(), byId: new Map(),
+    }, ADDR.WETH), effective: undefined, activeByToken: new Map(), byId: new Map(),
     pairs: new Map(), cols: new Map(), buy: new Map(), sell: new Map(), mids, quotePositions: new Map(),
   };
   const priorOutput = reusable ? work.output : undefined;
@@ -279,18 +279,14 @@ function buildEthView(
         changes.set(item.id, quoteRate(mid));
       }
     }
-    if (!reusable) {
-      if (!work.byId.has(item.id)) work.byId.set(item.id, item);
-      for (const token of [item.tokenIn, item.tokenOut]) {
-        const ids = work.byToken.get(token) ?? new Set<string>();
-        ids.add(item.id); work.byToken.set(token, ids);
-      }
+    if (!reusable && !work.byId.has(item.id)) {
+      work.byId.set(item.id, item);
     }
   }
   const referenceUpdate = reusable ? work.references.update(changes, touchedMode) : undefined;
   const marks = work.references.marks, affected = new Set(changes.keys());
   for (const token of referenceUpdate?.changedTokens ?? [])
-    for (const id of work.byToken.get(token) ?? []) affected.add(id);
+    for (const id of work.activeByToken.get(token) ?? []) affected.add(id);
   const dirtyTokens = new Set<string>();
   const quoteEdits = new Map<string, DfsQuote | undefined>();
   let missingBuyReference = priorOutput?.missingBuyReference ?? 0;
@@ -311,6 +307,10 @@ function buildEthView(
     const rate = mid && quoteRate(mid);
     const mIn = marks.get(tokenIn), mOut = marks.get(tokenOut);
     if (!rate) {
+      const inSet = work.activeByToken.get(tokenIn);
+      if (inSet) { inSet.delete(id); if (inSet.size === 0) work.activeByToken.delete(tokenIn); }
+      const outSet = work.activeByToken.get(tokenOut);
+      if (outSet) { outSet.delete(id); if (outSet.size === 0) work.activeByToken.delete(tokenOut); }
       columns.set(id, undefined);
       if (!effective) work.cols.delete(id);
       replaceContribution(id, old, undefined);
@@ -320,6 +320,12 @@ function buildEthView(
       }
       continue;
     }
+    let inSet = work.activeByToken.get(tokenIn);
+    if (!inSet) { inSet = new Set(); work.activeByToken.set(tokenIn, inSet); }
+    inSet.add(id);
+    let outSet = work.activeByToken.get(tokenOut);
+    if (!outSet) { outSet = new Set(); work.activeByToken.set(tokenOut, outSet); }
+    outSet.add(id);
     const reusableCol = old && old.quote.instance === instance && old.quote.tokenIn === tokenIn &&
       old.quote.tokenOut === tokenOut && sameRate(old.quote, rate) &&
       sameRate(old.markIn, mIn) && sameRate(old.markOut, mOut);
@@ -566,7 +572,13 @@ export function effectiveEthPricing(pricing: EffectiveEnumerationPricing, signal
       // Map.set appends a recovered direction; restore native table order only
       // on membership additions, without revalidating/repricing unchanged rows.
       if (added) {
-        if (native.removals.length === 0 && builtRowOrder(previous, effective!).size === effective!.rows.size && mids.size * 8 < effective!.rows.size) {
+        const sameRowSet =
+          previous.effective !== undefined &&
+          effective !== undefined &&
+          previous.effective.rows.size === effective.rows.size &&
+          mids.size * 8 < effective.rows.size &&
+          native.updates.every(([id]) => previous.effective!.rows.has(id));
+        if (sameRowSet) {
           const orderMap = builtRowOrder(previous, effective!);
           mids = new Map([...mids.entries()].sort((a, b) => (orderMap.get(a[0]) ?? 0) - (orderMap.get(b[0]) ?? 0)));
         } else {

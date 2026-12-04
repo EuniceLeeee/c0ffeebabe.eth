@@ -1,6 +1,11 @@
 {
-  "type": "familyModule",
+  "type": "sameTxCreditPair",
   "source": {
+    "pairEventTopics": [
+      "0xdd160bb401ec5b5e5ca443d41e8e7182f3fe72d70a04b9c0ba844483d212bcb5",
+      "0x312a5e5e1079f5dda4e95dbbd0b908b291fd5b992ef22073643ab691572c5b52"
+    ],
+    "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
     "inputs": [
       "0x3edd1128",
       "0x4b8a3529"
@@ -8,11 +13,55 @@
     "outputs": [
       "0x4b8a3529"
     ],
-    "eventTopic0": "0x312a5e5e1079f5dda4e95dbbd0b908b291fd5b992ef22073643ab691572c5b52",
-    "eventTopics": [
-      "0xdd160bb401ec5b5e5ca443d41e8e7182f3fe72d70a04b9c0ba844483d212bcb5",
-      "0x312a5e5e1079f5dda4e95dbbd0b908b291fd5b992ef22073643ab691572c5b52"
-    ],
-    "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+    "debt": {
+      "minArgs": 2,
+      "asset": "arg0",
+      "amount": "arg1",
+      "account": "sender",
+      "event": {
+        "topic0": "0x312a5e5e1079f5dda4e95dbbd0b908b291fd5b992ef22073643ab691572c5b52",
+        "topicCount": 3,
+        "dataWords": 1,
+        "bindAddr": {
+          "topic1": "$debtAsset",
+          "topic2": "$account"
+        },
+        "bindUint": {
+          "data0": "$debtAmount"
+        }
+      }
+    },
+    "collateral": {
+      "variants": [
+        {
+          "selector": "0x3edd1128",
+          "minArgs": 3,
+          "asset": "arg0",
+          "amount": "arg1",
+          "account": "sender",
+          "argChecks": [
+            {
+              "arg": 2,
+              "equals": "0"
+            }
+          ],
+          "event": {
+            "topic0": "0xdd160bb401ec5b5e5ca443d41e8e7182f3fe72d70a04b9c0ba844483d212bcb5",
+            "topicCount": 3,
+            "dataWords": 2,
+            "bindAddr": {
+              "topic1": "$colAsset",
+              "topic2": "$account"
+            },
+            "bindUint": {
+              "data0": "$colAmount",
+              "data1": "0"
+            }
+          }
+        }
+      ]
+    },
+    "poolId": "padColAsset",
+    "evidence": "family-silo-v1-same-tx-deposit-borrow"
   }
 }

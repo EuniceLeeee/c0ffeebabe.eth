@@ -1,8 +1,16 @@
-import { Interface, MaxUint256, ZeroAddress, getAddress, hexlify, type ParamType } from "ethers";
+import { Interface, MaxUint256, ZeroAddress, hexlify, type ParamType } from "ethers";
 import { RuntimeAmountProgram, encodeRuntimeAmountNode, runtimeProgramScript } from "../../adapters/runtime-amount-program.js";
 import { runtimeExecutor, runtimeLeg } from "./runtime-execution.js";
 import { executionNativeSides, runtimeDeferredAssetBoundary } from "../execution-asset-boundary.js";
-import { assertPublicRuntimeCaptureName, encodeDeclarativeCall } from "./declarative-call-codec.js";
+import { assertPublicRuntimeCaptureName, compiledCallSignature, encodeDeclarativeCall } from "./declarative-call-codec.js";
+import {
+  FAST_TOTAL_SUPPLY_CALLDATA,
+  fastBalanceOfCalldata,
+  fastGetAddress,
+  fastLowerAddress,
+  fastSameAddress,
+  isZeroAddressString,
+} from "./address-fast.js";
 import { isImmutableTopologyStaticCall } from "./declarative-immutable-topology.js";
 import type { BoundRuntimeMath, ExpandedRuntimeMathOperation, RuntimeMathOperator } from "./declarative-runtime-math.js";
 import { emitDeclarativeCallbackFrame, emitCallbackContinuation, validateDeclarativeCallbackFrame, type DeclarativeCallbackFrame, type CallbackFrameOperation, type FrameValue } from "./declarative-callback-frames.js";
@@ -38,6 +46,23 @@ export interface DeclarativeExecutionOptions {
   readonly math?: BoundRuntimeMath;
   readonly foldedStaticCallResults?: ReadonlyMap<string, "reverted" | string>;
   readonly streamlineExactClearApproval?: boolean;
+  readonly creditRuntimeRate?: { readonly num: bigint; readonly den: bigint };
+}
+export type CreditRuntimeLegBuilder = (input: {
+  readonly source: CanonicalSource;
+  readonly descriptor: any;
+  readonly route: any;
+  readonly executor: string;
+  readonly transactionOrigin?: string;
+  readonly runtimeEvidence: readonly any[];
+  readonly creditRuntimeRate: { readonly amountIn: bigint; readonly amountOut: bigint };
+}) => import("../../adapters/runtime-amount-program.js").RuntimeAmountLeg | null;
+const creditRuntimeLegBuilders = new WeakMap<object, CreditRuntimeLegBuilder>();
+export function registerCreditRuntimeLegBuilder(plugin: object, builder: CreditRuntimeLegBuilder): void {
+  creditRuntimeLegBuilders.set(plugin, builder);
+}
+export function resolveCreditRuntimeLegBuilder(plugin: object): CreditRuntimeLegBuilder | undefined {
+  return creditRuntimeLegBuilders.get(plugin);
 }
 export interface DeclarativeQuoteOutput {
   readonly version: 1;
@@ -72,12 +97,7 @@ type Operation =
   | { kind: "allowance"; token: string; spender: string }
   | { kind: "guarded-program"; executor: string; bytes: Uint8Array; amount?: RuntimeValue };
 
-const tokenAbi = new Interface([
-  "function balanceOf(address) view returns(uint256)",
-  "function totalSupply() view returns(uint256)",
-  "function approve(address,uint256) returns(bool)",
-  "function allowance(address,address) view returns(uint256)",
-]);
+const EXEC_SUBSCRIPT_IFACE = new Interface(["function execSubscript(bytes)"]);
 const forbidden = new Set(["__proto__", "constructor", "prototype"]);
 const interfaces = new Map<string, Interface>();
 function callInterface(signature: string): Interface {
@@ -85,6 +105,9 @@ function callInterface(signature: string): Interface {
   if (!abi) { abi = new Interface([signature]); interfaces.set(signature, abi); }
   return abi;
 }
+const staticReturnWordsCache = new WeakMap<readonly ParamType[], readonly ParamType[]>();
+const validatedDefinitionBaseCache = new WeakMap<object, { readonly hasQuoteRef: boolean }>();
+const validatedSettlementCache = new WeakSet<object>();
 const reference = (name: string): { runtime: string } => ({ runtime: name });
 function keys(value: unknown, allowed: readonly string[], label: string): void {
   if (!value || typeof value !== "object" || Array.isArray(value) ||
@@ -138,7 +161,7 @@ function scalarWord(type: ParamType): boolean {
   return /^(uint[0-9]*|int[0-9]*|address|bool|bytes[0-9]+)$/.test(type.type);
 }
 function isZeroToken(value: unknown): boolean {
-  return typeof value === "string" && /^0x[0-9a-fA-F]{40}$/.test(value) && getAddress(value) === ZeroAddress;
+  return isZeroAddressString(value);
 }
 function directNativeSides(route: Value): { input: boolean; output: boolean } | null {
   const legacy = executionNativeSides(route);
@@ -153,6 +176,8 @@ function directNativeSides(route: Value): { input: boolean; output: boolean } | 
  * Dynamic offsets cannot be mistaken for scalar data. The bounded flattening
  * keeps the declaration's real return ABI instead of inventing scalar outputs. */
 export function declarativeStaticReturnWords(outputs: readonly ParamType[]): readonly ParamType[] {
+  const cached = staticReturnWordsCache.get(outputs);
+  if (cached !== undefined) return cached;
   const words: ParamType[] = [];
   function append(type: ParamType): void {
     if (scalarWord(type)) words.push(type);
@@ -164,6 +189,7 @@ export function declarativeStaticReturnWords(outputs: readonly ParamType[]): rea
     if (words.length > 256) throw new Error("declared return word limit");
   }
   outputs.forEach(append);
+  staticReturnWordsCache.set(outputs, words);
   return words;
 }
 
@@ -390,13 +416,36 @@ function resolveEffects(definition: DeclarativeConversionExecution, resolve: (va
   });
 }
 
-function assertNoPrivateQuoteReferences(value: Value): void {
-  if (!value || typeof value !== "object") return;
-  if (dynamic(value) && typeof value.runtime === "string" && value.runtime.startsWith("quoteLocal"))
-    throw new Error("private quote capture requires an explicit export");
-  if (dynamic(value) && typeof value.runtime === "string" && value.runtime.startsWith("guard"))
-    throw new Error("private conservation capture is compiler-owned");
-  Object.values(value).forEach(assertNoPrivateQuoteReferences);
+function scanPrivateAndQuoteReferences(value: Value): boolean {
+  if (!value || typeof value !== "object") return false;
+  if (dynamic(value) && typeof value.runtime === "string") {
+    if (value.runtime.startsWith("quoteLocal")) throw new Error("private quote capture requires an explicit export");
+    if (value.runtime.startsWith("guard")) throw new Error("private conservation capture is compiler-owned");
+  }
+  let hasQuote = Object.hasOwn(value, "quoteOutput");
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      if (scanPrivateAndQuoteReferences(value[i])) hasQuote = true;
+    }
+  } else {
+    for (const k in value) {
+      if (Object.hasOwn(value, k) && scanPrivateAndQuoteReferences(value[k])) hasQuote = true;
+    }
+  }
+  return hasQuote;
+}
+
+function rejectQuotedAmounts(value: unknown): void {
+  if (typeof value === "string" && /^\$(amountIn|quotedAmountOut|exactEvidence)(\.|$)/.test(value)) {
+    throw new Error("execution declarations must use invocation-local runtime amounts");
+  }
+  if (value && typeof value === "object") {
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i++) rejectQuotedAmounts(value[i]);
+    } else {
+      for (const k in value) if (Object.hasOwn(value, k)) rejectQuotedAmounts((value as Record<string, unknown>)[k]);
+    }
+  }
 }
 
 export function assertDeclarativeExecutionSource(value: unknown): asserts value is CanonicalSource {
@@ -416,20 +465,21 @@ export function buildDeclarativeExecutionProgram(
   values: DeclarationValues,
   options: DeclarativeExecutionOptions = {},
 ): RuntimeAmountProgram {
-  keys(definition, ["version", "settlement", "protectedAddresses", "allowZeroMinimum", "contextChecks", "requireCanonicalSource", "rejectRuntimeEvidence", "preflight", "envelopes", "approval", "call", "steps", "deferred", "framedSettlement", "quoteOutput", "effects"], "execution definition");
-  if (definition.allowZeroMinimum !== undefined && definition.allowZeroMinimum !== true) throw new Error("invalid declared minimum-output policy");
-  if (definition.version !== 1 && definition.version !== 2) throw new Error("unsupported declared execution version");
-  if (definition.version === 1 && (Object.hasOwn(definition, "steps") || Object.hasOwn(definition, "deferred") || Object.hasOwn(definition, "framedSettlement") || Object.hasOwn(definition, "quoteOutput")) || definition.version === 2 &&
-      (Object.hasOwn(definition, "call") || Object.hasOwn(definition, "approval"))) throw new Error("mixed execution versions");
-  function rejectQuotedAmounts(value: unknown): void {
-    if (typeof value === "string" && /^\$(amountIn|quotedAmountOut|exactEvidence)(\.|$)/.test(value)) {
-      throw new Error("execution declarations must use invocation-local runtime amounts");
-    }
-    if (value && typeof value === "object") Object.values(value).forEach(rejectQuotedAmounts);
+  const frozenInputDef = Object.isFrozen(definition);
+  let cachedBase = frozenInputDef ? validatedDefinitionBaseCache.get(definition) : undefined;
+  if (!cachedBase) {
+    keys(definition, ["version", "settlement", "protectedAddresses", "allowZeroMinimum", "contextChecks", "requireCanonicalSource", "rejectRuntimeEvidence", "preflight", "envelopes", "approval", "call", "steps", "deferred", "framedSettlement", "quoteOutput", "effects"], "execution definition");
+    if (definition.allowZeroMinimum !== undefined && definition.allowZeroMinimum !== true) throw new Error("invalid declared minimum-output policy");
+    if (definition.version !== 1 && definition.version !== 2) throw new Error("unsupported declared execution version");
+    if (definition.version === 1 && (Object.hasOwn(definition, "steps") || Object.hasOwn(definition, "deferred") || Object.hasOwn(definition, "framedSettlement") || Object.hasOwn(definition, "quoteOutput")) || definition.version === 2 &&
+        (Object.hasOwn(definition, "call") || Object.hasOwn(definition, "approval"))) throw new Error("mixed execution versions");
+    rejectQuotedAmounts(definition);
+    const { quoteOutput: _privateQuote, ...publicDefinition } = definition as DeclarativeConversionExecution & { quoteOutput?: DeclarativeQuoteOutput };
+    const hasQuoteRef = scanPrivateAndQuoteReferences(publicDefinition);
+    cachedBase = { hasQuoteRef };
+    if (frozenInputDef) validatedDefinitionBaseCache.set(definition, cachedBase);
   }
-  rejectQuotedAmounts(definition);
-  const { quoteOutput: _privateQuote, ...publicDefinition } = definition as DeclarativeConversionExecution & { quoteOutput?: DeclarativeQuoteOutput };
-  assertNoPrivateQuoteReferences(publicDefinition);
+  const originalDefinition = definition;
   definition = selectExecutionSteps(definition, input, values);
   if (definition.version === 2 && (!Array.isArray(definition.steps) || !definition.steps.length && input.settlement?.kind !== "quote-output"))
     throw new Error("declared execution steps must be nonempty");
@@ -493,8 +543,8 @@ export function buildDeclarativeExecutionProgram(
     return Object.fromEntries(Object.entries(value).map(([k, item]) => [k, substituteFolded(item)]));
   };
   const resolved = (value: Value) => {
-    const result = values.evaluate(value, env); assertNoPrivateQuoteReferences(result);
-    return resolveQuoteReferences(result);
+    const result = values.evaluate(value, env);
+    return scanPrivateAndQuoteReferences(result) ? resolveQuoteReferences(result) : result;
   };
   const neededExports = new Set<string>();
   function collectQuoteReferences(value: Value): void {
@@ -506,14 +556,21 @@ export function buildDeclarativeExecutionProgram(
     }
     Object.values(value).forEach(collectQuoteReferences);
   }
-  const { quoteOutput: _quoteDefinition, ...active } = definition as DeclarativeConversionExecution & { quoteOutput?: DeclarativeQuoteOutput };
-  // Dormant settlement recipes must not add reads to a normal funded call.
-  const activeDefinition = { ...active, settlement: { directOutput: definition.settlement.directOutput },
-    ...(definition.version === 2 && definition.framedSettlement?.frame && !deferred && { framedSettlement: undefined }) };
-  const hasQuoteReference = (value: Value): boolean => !!value && typeof value === "object" &&
-    (Object.hasOwn(value, "quoteOutput") || Object.values(value).some(hasQuoteReference));
-  if (hasQuoteReference(activeDefinition) || definition.version === 2 && definition.quoteOutput?.exports)
+  const hasQuoteRefInActive = definition === originalDefinition
+    ? cachedBase.hasQuoteRef
+    : (() => {
+        const { quoteOutput: _q, ...rest } = definition as DeclarativeConversionExecution & { quoteOutput?: DeclarativeQuoteOutput };
+        const hasQ = (value: Value): boolean => !!value && typeof value === "object" &&
+          (Object.hasOwn(value, "quoteOutput") || Object.values(value).some(hasQ));
+        return hasQ(rest);
+      })();
+  if (hasQuoteRefInActive || definition.version === 2 && definition.quoteOutput?.exports) {
+    const { quoteOutput: _quoteDefinition, ...active } = definition as DeclarativeConversionExecution & { quoteOutput?: DeclarativeQuoteOutput };
+    // Dormant settlement recipes must not add reads to a normal funded call.
+    const activeDefinition = { ...active, settlement: { directOutput: definition.settlement.directOutput },
+      ...(definition.version === 2 && definition.framedSettlement?.frame && !deferred && { framedSettlement: undefined }) };
     collectQuoteReferences(values.evaluate(activeDefinition, env));
+  }
   const addCall = (call: Call, isStatic: boolean) => {
     const resolvedCall = substituteFolded(call) as Call;
     keys(resolvedCall, ["target", "signature", "args", "save", "checks", "when", ...(definition.version === 2 ? ["value"] : [])], "call");
@@ -531,6 +588,23 @@ export function buildDeclarativeExecutionProgram(
     operations.push({ kind: "check", check: { left, operator, right } });
   // Zero debit cannot masquerade as a successful conversion, in either mode.
   check(reference("amountIn"), "gte", 1n);
+  if (options.creditRuntimeRate !== undefined) {
+    const { num, den } = options.creditRuntimeRate;
+    if (typeof num !== "bigint" || typeof den !== "bigint" || num <= 0n || den <= 0n || num > MaxUint256 || den > MaxUint256) {
+      throw new Error("invalid credit runtime rate");
+    }
+    if (definition.version === 1) {
+      check((1n << 255n) - 1n, "gte", reference("amountIn"));
+    }
+    operations.push(
+      { kind: "math", name: "creditAmountScaled", op: "mul", left: reference("amountIn"), right: num },
+      { kind: "math", name: "creditAmountOut", op: "div", left: reference("creditAmountScaled"), right: den },
+    );
+    check(reference("creditAmountOut"), "gte", 1n);
+    if (definition.version === 1) {
+      check((1n << 255n) - 1n, "gte", reference("creditAmountOut"));
+    }
+  }
   if (debtDelivery) check(reference("settlementDebt"), "gte", 1n);
   if (neededExports.size && (definition.version !== 2 || !definition.quoteOutput))
     throw new Error("execution references an undeclared quote output module");
@@ -557,7 +631,7 @@ export function buildDeclarativeExecutionProgram(
   if (multipleOutputs && (definition.version !== 2 || definition.deferred !== undefined || definition.framedSettlement !== undefined ||
       definition.steps.some((step: Value) => step.frame !== undefined)))
     throw new Error("multiple output effects require plain funded execution");
-  const same = (a: string, b: string) => getAddress(a) === getAddress(b);
+  const same = fastSameAddress;
   const legacyNative = definition.version === 2 ? executionNativeSides(input.route) : null;
   const native = definition.version === 2 ? directNativeSides(input.route) : null;
   if (multipleOutputs && native) throw new Error("multiple output effects require ERC20 asset boundaries");
@@ -593,7 +667,7 @@ export function buildDeclarativeExecutionProgram(
           same(effect.token, input.route.tokenIn) || effect !== credit[0] && same(effect.token, input.route.tokenOut) ||
           effect !== credit[0] && effect.equals === undefined && effect.minimum === undefined)
         throw new Error("multiple output effects require unique assets, owners and explicit side receipt bounds");
-      const asset = getAddress(effect.token);
+      const asset = fastGetAddress(effect.token);
       if (assets.has(asset)) throw new Error("duplicate output asset effect");
       assets.add(asset);
     }
@@ -660,7 +734,7 @@ export function buildDeclarativeExecutionProgram(
   }
   const measuredEffects = deferred ? effects.filter(effect => !["debit", "credit"].includes(effect.kind)) : effects;
   captureEffects(measuredEffects, "effect");
-  function addStep(call: Value, declaredApproval: Value | undefined, isStatic = false) {
+  function addStep(call: Value, declaredApproval: Value | undefined, isStatic = false, callAlreadyResolved = false) {
     const rawApproval = declaredApproval === undefined ? undefined : resolved(declaredApproval);
     if (rawApproval) keys(rawApproval, ["token", "spender", "mode", "requireBool", "verifyAllowance", "when",
       ...(definition.version === 2 ? ["amount"] : [])], "approval");
@@ -669,7 +743,7 @@ export function buildDeclarativeExecutionProgram(
     if (approval && isZeroToken(approval.token)) throw new Error("native ETH cannot use ERC20 approval");
     const approvedAmount = substituteFolded(approval?.amount ?? reference("amountIn"));
     const streamline = options.streamlineExactClearApproval === true && approval?.mode === "exact-clear";
-    const isUsdtApproval = streamline && getAddress(approval.token) === USDT_MAINNET;
+    const isUsdtApproval = streamline && fastSameAddress(approval.token, USDT_MAINNET);
     const exactFullSpend = streamline && fullInput && dynamic(approvedAmount) && approvedAmount.runtime === "amountIn";
     const approvalCall = (actual: boolean, verify = Boolean(approval?.verifyAllowance)) => {
       if (!approval) return;
@@ -696,7 +770,7 @@ export function buildDeclarativeExecutionProgram(
       }
       else throw new Error("unknown declared approval mode");
     }
-    addCall(resolved(call), isStatic);
+    addCall(callAlreadyResolved ? call : resolved(call), isStatic);
     if (approval?.mode === "exact-clear") {
       if (!streamline) approvalCall(false);
       else if (!exactFullSpend || isUsdtApproval) approvalCall(false, false);
@@ -752,7 +826,7 @@ export function buildDeclarativeExecutionProgram(
           throw new Error("conservation envelope requires explicit receipt bounds");
       }
       captureEffects(scopedEffects, "guard");
-      operations.push({ kind: "guarded-program", executor: getAddress(input.executor), bytes: compiled.bytes() });
+      operations.push({ kind: "guarded-program", executor: fastGetAddress(input.executor), bytes: compiled.bytes() });
       assertEffects(scopedEffects, "guard", false, false);
       compiled = emit(operations, 2);
     }
@@ -844,8 +918,9 @@ export function buildDeclarativeExecutionProgram(
       }
       const activeCall = deferred && callback && callback.stepId === step.id ? callback.call : step.call;
       const callbackCall = deferred && callback && callback.stepId === step.id;
-      validateSaves(activeCall, callbackCall);
-      if ((callbackCall ? activeCall : resolved(activeCall)).when !== undefined) throw new Error("execution step calls cannot silently skip on when");
+      const resolvedStepCall = callbackCall ? activeCall : resolved(activeCall);
+      validateSaves(resolvedStepCall, true);
+      if (resolvedStepCall.when !== undefined) throw new Error("execution step calls cannot silently skip on when");
       if (step.static !== undefined && typeof step.static !== "boolean") throw new Error("invalid execution step static flag");
       if (step.effects !== undefined && !Array.isArray(step.effects)) throw new Error("step effects must be an array");
       if (deferred) {
@@ -874,7 +949,7 @@ export function buildDeclarativeExecutionProgram(
       const stepEffects = (step.effects ?? []).map(resolved).filter((effect: Value) => effect.when === undefined || effect.when);
       if (!deferred && step.static === true && step.approval === undefined && stepEffects.length === 0 &&
           step.envelopes === undefined && options.foldedStaticCallResults !== undefined) {
-        const candidateCall = substituteFolded(resolved(step.call)) as Call;
+        const candidateCall = substituteFolded(resolvedStepCall) as Call;
         keys(candidateCall, ["target", "signature", "args", "save", "checks", "when"], "call");
         if (typeof candidateCall.target === "string" && typeof candidateCall.signature === "string" &&
             Array.isArray(candidateCall.args) &&
@@ -882,15 +957,12 @@ export function buildDeclarativeExecutionProgram(
             !Object.values(candidateCall.save ?? {}).some(v => typeof v !== "number")) {
           const encoded = encodeDeclarativeCall(candidateCall.signature, candidateCall.args, { checkedIntegers: true });
           if (encoded.patches.length === 0) {
-            const cacheKey = `${getAddress(candidateCall.target).toLowerCase()}:${encoded.data.toLowerCase()}`;
+            const cacheKey = `${fastLowerAddress(candidateCall.target)}:${encoded.data.toLowerCase()}`;
             const rawHex = options.foldedStaticCallResults.get(cacheKey);
             if (rawHex !== undefined) {
               if (rawHex === "reverted") throw new Error("immutable static topology call reverted on pool");
               if (!/^0x(?:[0-9a-f]{2})*$/i.test(rawHex)) throw new Error("invalid folded static return data");
-              const abi = callInterface(candidateCall.signature);
-              const fragment = abi.fragments.find(item => item.type === "function");
-              const fn = fragment && fragment.type === "function" ? abi.getFunction(fragment.format("sighash")) : null;
-              if (!fn) throw new Error("declared call requires one function");
+              const { abi, fn } = compiledCallSignature(candidateCall.signature);
               const outWords = declarativeStaticReturnWords(fn.outputs);
               const hexBody = rawHex.slice(2);
               if (hexBody.length < outWords.length * 64) throw new Error("short static topology return data");
@@ -912,15 +984,15 @@ export function buildDeclarativeExecutionProgram(
         }
       }
       captureEffects(stepEffects, `stepEffect${index}X`);
-      if (step.envelopes === undefined) addStep(step.call, step.approval, step.static === true);
+      if (step.envelopes === undefined) addStep(resolvedStepCall, step.approval, step.static === true, true);
       else {
         const parentOperations = operations;
         operations = [];
-        addStep(step.call, step.approval);
+        addStep(resolvedStepCall, step.approval, false, true);
         const nested = emit(operations, 2);
         operations = parentOperations;
         const guarded = wrapConservation(nested, step.envelopes);
-        operations.push({ kind: "guarded-program", executor: getAddress(input.executor), bytes: guarded.bytes(),
+        operations.push({ kind: "guarded-program", executor: fastGetAddress(input.executor), bytes: guarded.bytes(),
           amount: resolved(step.input ?? reference("amountIn")) });
       }
       assertEffects(stepEffects, `stepEffect${index}X`, false);
@@ -975,10 +1047,8 @@ function emit(operations: readonly Operation[], version: 1 | 2, frameSeeds?: { o
     patches: readonly { offset: number; reg: number }[];
   }, errorSignature?: string): void {
     const rollback = errorSignature === undefined ? undefined : quoteError(errorSignature);
-    const abi = callInterface(input.signature), fragment = abi.fragments.find(item => item.type === "function");
-    if (!fragment || fragment.type !== "function") throw new Error("declared call requires one function");
-    const fn = abi.getFunction(fragment.format("sighash"));
-    if (!fn || !Array.isArray(input.args) || fn.inputs.length !== input.args.length) throw new Error("declared call arguments");
+    const { abi, fn } = compiledCallSignature(input.signature);
+    if (!Array.isArray(input.args) || fn.inputs.length !== input.args.length) throw new Error("declared call arguments");
     const patches: { offset: number; reg: number }[] = [], temporaries: { reg: number; temporary: boolean }[] = [];
     // v1 retains its original static-word encoding byte for byte. v2 derives
     // nested static/dynamic ABI leaf positions using the shared ABI codec.
@@ -1014,7 +1084,7 @@ function emit(operations: readonly Operation[], version: 1 | 2, frameSeeds?: { o
     }
     const value = input.value === undefined ? undefined : word(input.value);
     if (value) temporaries.push(value);
-    program.call(getAddress(input.target), encoded?.data ?? abi.encodeFunctionData(fn, args),
+    program.call(fastGetAddress(input.target), encoded?.data ?? abi.encodeFunctionData(fn, args),
       { static: isStatic, patches: [...patches, ...(extra?.patches ?? [])], ...(value ? { valueReg: value.reg } : {}),
         ...(extra ? { callback: extra.callback } : {}), ...(rollback && { revertBytes: 36 }) });
     temporaries.forEach(release);
@@ -1049,11 +1119,32 @@ function emit(operations: readonly Operation[], version: 1 | 2, frameSeeds?: { o
       }
     }
   }
-  function references(value: unknown, found = new Set<string>()): Set<string> {
-    if (dynamic(value)) found.add(value.runtime);
-    if (value && typeof value === "object" && "kind" in value && value.kind === "guarded-program") return references((value as { amount?: RuntimeValue }).amount, found);
-    if (value && typeof value === "object") Object.values(value).forEach(item => references(item, found));
-    return found;
+  function markReferences(value: unknown, lastUsed: Map<string, number>, opIndex: number): void {
+    if (!value || typeof value !== "object") return;
+    if (dynamic(value)) { lastUsed.set(value.runtime, opIndex); return; }
+    if ("kind" in value && (value as Operation).kind === "guarded-program") {
+      markReferences((value as { amount?: RuntimeValue }).amount, lastUsed, opIndex);
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i++) markReferences(value[i], lastUsed, opIndex);
+    } else {
+      for (const k in value) {
+        if (Object.hasOwn(value, k)) markReferences((value as Record<string, unknown>)[k], lastUsed, opIndex);
+      }
+    }
+  }
+  const lastUsed = new Map<string, number>();
+  for (let i = 0; i < operations.length; i++) {
+    const op = operations[i]!;
+    markReferences(op, lastUsed, i);
+    if (op.kind === "difference") { lastUsed.set(op.left, i); lastUsed.set(op.right, i); }
+    else if (op.kind === "native-open") lastUsed.set("frameNativeBefore", i);
+    else if (op.kind === "continuation" || op.kind === "continuation-end") {
+      lastUsed.set("frameInputBefore", i);
+      lastUsed.set("frameOutputBefore", i);
+      lastUsed.set("frameRecipientBefore", i);
+    }
   }
   function emitCheck(check: Check): void {
     keys(check, ["left", "operator", "right"], "check");
@@ -1063,7 +1154,8 @@ function emit(operations: readonly Operation[], version: 1 | 2, frameSeeds?: { o
     else throw new Error("unknown declared runtime comparison");
     release(left); release(right);
   }
-  for (const [index, operation] of operations.entries()) {
+  for (let index = 0; index < operations.length; index++) {
+    const operation = operations[index]!;
     if (operation.kind === "seed") {
       if (!frameSeeds) throw new Error("callback seed outside a frame");
       const reg = save(operation.name);
@@ -1091,18 +1183,18 @@ function emit(operations: readonly Operation[], version: 1 | 2, frameSeeds?: { o
         captureNative(name) { program.nativeBalance(save(name)); return reference(name); },
         capture(name, token, account) {
           if (isZeroToken(token)) {
-            if (!operation.settlement || getAddress(account) !== getAddress(operation.settlement.executor)) {
+            if (!operation.settlement || !fastSameAddress(account, operation.settlement.executor)) {
               throw new Error("native callback capture requires executor account");
             }
             program.nativeBalance(save(name));
           } else {
-            program.call(token, tokenAbi.encodeFunctionData("balanceOf", [account]), { static: true }).load(save(name), 0);
+            program.call(token, fastBalanceOfCalldata(account), { static: true }).load(save(name), 0);
           }
           return reference(name);
         },
         call: (declaration, extra) => call(declaration, false, extra),
         compile: (body, seeds) => emit(body, 2, seeds),
-      }, operation.math, operation.depth, operation.settlement);
+      }, operation.math, operation.depth, operation.settlement, true);
     } else if (operation.kind === "native-open") {
       if (!frameSeeds || nativeFrame || !operation.context.native) throw new Error("invalid native callback scope");
       const registers = [take(), take(), take(), take()];
@@ -1141,8 +1233,8 @@ function emit(operations: readonly Operation[], version: 1 | 2, frameSeeds?: { o
     }
     else if (operation.kind === "allowance") program.allowance(operation.token, operation.spender, 0, MaxUint256);
     else if (operation.kind === "guarded-program") {
-      const subscript = new Interface(["function execSubscript(bytes)"]), amount = word(operation.amount ?? reference("amountIn"));
-      program.call(operation.executor, subscript.encodeFunctionData("execSubscript", [runtimeProgramScript(operation.bytes)]),
+      const amount = word(operation.amount ?? reference("amountIn"));
+      program.call(operation.executor, EXEC_SUBSCRIPT_IFACE.encodeFunctionData("execSubscript", [runtimeProgramScript(operation.bytes)]),
         { patches: [{ offset: 69, reg: amount.reg }] });
       release(amount);
     }
@@ -1150,22 +1242,17 @@ function emit(operations: readonly Operation[], version: 1 | 2, frameSeeds?: { o
       const reg = save(operation.name);
       if (operation.native) program.nativeBalance(reg);
       else {
-        const name = operation.supply ? "totalSupply" : "balanceOf";
-        program.call(getAddress(operation.token!), tokenAbi.encodeFunctionData(name, operation.supply ? [] : [operation.account]), { static: true }).load(reg, 0);
+        const calldata = operation.supply ? FAST_TOTAL_SUPPLY_CALLDATA : fastBalanceOfCalldata(operation.account!);
+        program.call(fastGetAddress(operation.token!), calldata, { static: true }).load(reg, 0);
       }
     } else if (operation.kind === "difference") {
       const left = word(reference(operation.left)), right = word(reference(operation.right));
       program.math("sub", save(operation.name), left.reg, right.reg);
     } else if (operation.kind === "check") emitCheck(operation.check);
     else throw new Error("unsupported declared execution operation");
-    const needed = references(operations.slice(index + 1));
-    for (const remaining of operations.slice(index + 1)) {
-      if (remaining.kind === "difference") { needed.add(remaining.left); needed.add(remaining.right); }
-      if (remaining.kind === "native-open") needed.add("frameNativeBefore");
-      if (remaining.kind === "continuation" || remaining.kind === "continuation-end")
-        ["frameInputBefore", "frameOutputBefore", "frameRecipientBefore"].forEach(name => needed.add(name));
+    for (const [name, reg] of slots) {
+      if (reg !== 0 && (lastUsed.get(name) ?? -1) <= index) { slots.delete(name); used.delete(reg); }
     }
-    for (const [name, reg] of slots) if (reg !== 0 && !needed.has(name)) { slots.delete(name); used.delete(reg); }
   }
   return program;
 }
@@ -1206,6 +1293,8 @@ function literalCallbackFrame(frame: Value): boolean {
   return frame !== undefined && !(typeof frame === "string" && frame.startsWith("$")) && !hasExpression(frame);
 }
 function validateSettlementDeclaration(definition: DeclarativeConversionExecution): void {
+  const frozen = Object.isFrozen(definition);
+  if (frozen && validatedSettlementCache.has(definition)) return;
   const publicName = (name: unknown) => {
     assertPublicRuntimeCaptureName(name);
     if (name.startsWith("quoteLocal")) throw new Error("reserved runtime capture");
@@ -1265,6 +1354,7 @@ function validateSettlementDeclaration(definition: DeclarativeConversionExecutio
   if (definition.version === 2 && definition.deferred !== undefined)
     validateDeclarativeDeferredDefinition(definition.deferred, definition.steps);
   if (definition.version === 2 && definition.quoteOutput !== undefined) validateDeclarativeQuoteOutput(definition.quoteOutput);
+  if (frozen) validatedSettlementCache.add(definition);
 }
 function supportsFramedAssets(definition: DeclarativeConversionExecution, input: Environment): boolean {
   if (definition.version !== 2 || !definition.framedSettlement) return false;
@@ -1292,13 +1382,13 @@ export function supportsDeclarativeSettlement(definition: DeclarativeConversionE
     supportsQuoteAssets(definition, input);
   if (input.settlement.kind === "direct-output") return definition.settlement.directOutput &&
     (!(definition.version === 2 && definition.quoteOutput) || supportsQuoteAssets(definition, input)) &&
-    (!native?.output || getAddress(input.settlement.recipient) === getAddress(input.executor));
+    (!native?.output || fastSameAddress(input.settlement.recipient, input.executor));
   if (input.settlement.kind === "deferred-input" && definition.version === 2 && definition.framedSettlement !== undefined)
     return supportsFramedAssets(definition, input) && (input.settlement.paymentInput === undefined ||
       input.settlement.paymentInput === "debt" && definition.framedSettlement.debtInput);
   return input.settlement.kind === "deferred-input" && definition.version === 2 && definition.deferred !== undefined &&
     !native && input.settlement.paymentInput === undefined &&
-    getAddress(input.settlement.recipient ?? input.recipient ?? input.executor) === getAddress(input.executor);
+    fastSameAddress(input.settlement.recipient ?? input.recipient ?? input.executor, input.executor);
 }
 export function declarativeSettlementCapabilities(definition: DeclarativeConversionExecution, input: Environment, values?: DeclarationValues) {
   definition = selectExecutionSteps(definition, input, values);
@@ -1311,10 +1401,10 @@ export function declarativeSettlementCapabilities(definition: DeclarativeConvers
       (!(definition.version === 2 && definition.quoteOutput) || supportsQuoteAssets(definition, input)) ? { directOutput: true as const } : {}),
     ...(definition.version === 2 && definition.quoteOutput !== undefined && supportsQuoteAssets(definition, input) ? { quoteOutput: true as const } : {}),
     ...(definition.version === 2 && definition.framedSettlement !== undefined && supportsFramedAssets(definition, input)
-      ? { deferredInput: getAddress(definition.framedSettlement.recipient === "executor" ? input.executor : input.route.target),
+      ? { deferredInput: fastGetAddress(definition.framedSettlement.recipient === "executor" ? input.executor : input.route.target),
           ...(definition.framedSettlement.debtInput ? { deferredDebtInput: true as const } : {}) } : {}),
     ...(definition.version === 2 && definition.deferred !== undefined && !native
-      ? { deferredInput: getAddress(input.executor) } : {}) };
+      ? { deferredInput: fastGetAddress(input.executor) } : {}) };
 }
 export function buildDeclarativeRuntimeLeg(definition: DeclarativeConversionExecution, input: Environment, values: DeclarationValues,
   options: DeclarativeExecutionOptions = {}) {

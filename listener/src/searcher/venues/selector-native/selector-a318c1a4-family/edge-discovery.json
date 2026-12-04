@@ -1,7 +1,6 @@
 {
-  "type": "familyModule",
+  "type": "vaultMintBurn",
   "source": {
-    "eventTopic0": "0xfbde797d201c681b91056529119e0b02407c7bb96a4a2c75c01fc9667232c8db",
     "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
     "inputs": [
       "0xa318c1a4",
@@ -10,6 +9,89 @@
     ],
     "outputs": [
       "0xa318c1a4"
-    ]
+    ],
+    "call": {
+      "minArgs": 4,
+      "uintArgs": {
+        "assetsArg": 0,
+        "maxBurnArg": 3
+      },
+      "addrArgs": {
+        "receiverArg": 1,
+        "ownerArg": 2
+      }
+    },
+    "event": {
+      "topic0": "0xfbde797d201c681b91056529119e0b02407c7bb96a4a2c75c01fc9667232c8db",
+      "topicCount": 4,
+      "dataWords": 2,
+      "addrFields": {
+        "evReceiver": {
+          "ref": "topic2",
+          "allowZero": true
+        },
+        "evOwner": "topic3"
+      },
+      "uintFields": {
+        "assets": "data0",
+        "shares": "data1"
+      },
+      "checks": [
+        {
+          "left": "$assets",
+          "op": "==",
+          "right": "$assetsArg"
+        },
+        {
+          "left": "$shares",
+          "op": "<=",
+          "right": "$maxBurnArg"
+        },
+        {
+          "left": "$evOwner",
+          "op": "==",
+          "right": "$ownerArg"
+        }
+      ]
+    },
+    "settlement": {
+      "in": {
+        "scope": "subtree",
+        "forbidZeroEmitter": false,
+        "token": "$target",
+        "from": "$ownerArg",
+        "to": "$zero",
+        "amount": "$shares"
+      },
+      "out": {
+        "scope": "subtree",
+        "tiers": [
+          {
+            "forbidZeroEmitter": false,
+            "notTokens": [
+              "$target"
+            ],
+            "notOtherToken": true,
+            "from": [
+              "$target",
+              "$evReceiver"
+            ],
+            "to": "$receiverArg",
+            "amount": "$assets"
+          },
+          {
+            "forbidZeroEmitter": false,
+            "notTokens": [
+              "$target"
+            ],
+            "notOtherToken": true,
+            "notFrom": "$ownerArg",
+            "to": "$receiverArg",
+            "amount": "$assets"
+          }
+        ]
+      }
+    },
+    "evidence": "ftoken-withdraw-max-in"
   }
 }

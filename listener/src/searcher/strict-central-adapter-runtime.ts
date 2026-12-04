@@ -387,11 +387,22 @@ export function createStrictCentralAdapterRuntime(input: {
            * Code/storage reads still use the ordinary central permit.
            */
           const callBatchOwned = callBackend !== undefined;
+          const codeBatchOwned =
+            callBatchOwned &&
+            typeof (callBackend as { getCode?: unknown }).getCode === "function";
           const batchedCalls = callBatchOwned
-            ? rethBound.filter((request) => request.kind === "eth-call")
+            ? rethBound.filter(
+                (request) =>
+                  request.kind === "eth-call" ||
+                  (codeBatchOwned && request.kind === "get-code"),
+              )
             : [];
           const directReth = callBatchOwned
-            ? rethBound.filter((request) => request.kind !== "eth-call")
+            ? rethBound.filter(
+                (request) =>
+                  request.kind !== "eth-call" &&
+                  !(codeBatchOwned && request.kind === "get-code"),
+              )
             : rethBound;
           // Reserve raw source reads before queueing the physical group. Only
           // misses belong to its permit; hits/joiners issue their own results.
@@ -804,8 +815,20 @@ async function executeRequest(
       });
     }
     if (request.kind === "get-code") {
+      const backendGetCode =
+        exactCallBackend !== undefined &&
+        typeof (exactCallBackend as { getCode?: unknown }).getCode === "function"
+          ? (
+              exactCallBackend as unknown as {
+                getCode(address: string, control?: AdapterWorkControl): Promise<string>;
+              }
+            ).getCode.bind(exactCallBackend)
+          : undefined;
       const data = await (sharedSourceRead ?? withRpcRetry(
-        () => provider.getCode(request.address, source.number, control),
+        () =>
+          backendGetCode !== undefined
+            ? backendGetCode(request.address, control)
+            : provider.getCode(request.address, source.number, control),
         control,
       ));
       return issueResult({
@@ -958,6 +981,7 @@ async function executeRequest(
         const message = error instanceof Error ? error.message : String(error);
         const callerModeGap = /RejectCallerWithCode|EIP-3607|sender has deployed code|is not EOA/i
           .test(message);
+        const controlFailure = transportControlFailure(control, error);
         console.warn(
           `[strict-runtime] strict simulation fail-closed: ` + message,
         );
@@ -967,7 +991,12 @@ async function executeRequest(
           source: Object.freeze(source),
           // An incomplete/invalid execution observation includes unproven
           // reverts in trace-free mode. It must never unlock quote fallback.
-          failure: callerModeGap || error instanceof RevmStrictError ? ("aborted" as const) : ("resource-limited" as const),
+          failure:
+            controlFailure === "deadline"
+              ? ("deadline" as const)
+              : callerModeGap || error instanceof RevmStrictError
+                ? ("aborted" as const)
+                : ("resource-limited" as const),
         });
       }
     }
@@ -999,7 +1028,10 @@ function isCallException(error: unknown): boolean {
   if (code === -32000 || code === -32003 || code === -32015) {
     const raw = error as { readonly message?: unknown; readonly cause?: unknown; readonly status?: unknown; readonly statusCode?: unknown };
     return !raw.cause && !(Number(raw.status) >= 400) && !(Number(raw.statusCode) >= 400) &&
-      typeof raw.message === "string" && /^EVM error:\s+[A-Za-z][A-Za-z0-9_]*$/.test(raw.message);
+      typeof raw.message === "string" && (
+        /^EVM error:\s+[A-Za-z][A-Za-z0-9_]*$/.test(raw.message) ||
+        /^(?:execution reverted|invalid opcode|invalid jump destination|stack (?:underflow|overflow)|out of gas)\b/i.test(raw.message)
+      );
   }
   if (code !== "CALL_EXCEPTION") return false;
   const rpc = getEthersCallRpcError(error);
@@ -1008,7 +1040,8 @@ function isCallException(error: unknown): boolean {
   return !isRpcThrottleError(rpc) && (rpc.code === 3 ||
     typeof rpc.message === "string" && (
       /\bexecution revert(?:ed)?\b/i.test(rpc.message) ||
-      /^EVM error:\s+[A-Za-z][A-Za-z0-9_]*$/.test(rpc.message)
+      /^EVM error:\s+[A-Za-z][A-Za-z0-9_]*$/.test(rpc.message) ||
+      /\b(?:invalid opcode|invalid jump destination|stack (?:underflow|overflow)|out of gas)\b/i.test(rpc.message)
     ));
 }
 

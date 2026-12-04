@@ -1,5 +1,6 @@
 import {createHash} from 'node:crypto';
-import {AbiCoder,ZeroAddress,getAddress,keccak256} from 'ethers';
+import {AbiCoder,ZeroAddress,keccak256} from 'ethers';
+import {fastLowerAddress} from './address-fast.js';
 import {compileDeclarativeValues} from './declarative-values.js';
 import {compileDeclarativeReadFlow} from './declarative-read-flow.js';
 import {hashCanonical} from './canonical-value.js';
@@ -92,7 +93,7 @@ export class SelectorIdentityReadUnavailable extends Error {}
 
 function checkCanonicalAddress(value:unknown,label:string,allowZero=false):string{
  if(typeof value!=='string')throw Error(`missing ${label} address`);
- const normalized=getAddress(value).toLowerCase();
+ const normalized=fastLowerAddress(value);
  if(!allowZero&&normalized===ZeroAddress)throw Error(`zero ${label} address`);
  return normalized;
 }
@@ -134,7 +135,7 @@ export function createSelectorIdentityRequestReader(input:{source:CanonicalSourc
    if(r.kind!=='eth-call'&&r.kind!=='get-code'&&r.kind!=='get-storage'||r.kind==='eth-call'&&r.caller!==undefined)
     throw Error('identity reader permits only caller-independent contract reads');
    if(r.kind==='get-storage'&&!input.readStorage)throw new SelectorIdentityReadUnavailable('identity needs unavailable storage read capability');
-   const target=getAddress(r.kind==='eth-call'?r.to:r.address).toLowerCase(),data=r.kind==='eth-call'?r.data.toLowerCase():r.kind==='get-storage'?r.slot.toLowerCase():undefined;
+   const target=fastLowerAddress(r.kind==='eth-call'?r.to:r.address),data=r.kind==='eth-call'?r.data.toLowerCase():r.kind==='get-storage'?r.slot.toLowerCase():undefined;
    const k=JSON.stringify([r.kind,target,data]);let pending=cache.get(k);
    if(!pending){pending=(async()=>{try{
      const value=r.kind==='get-storage'?await input.readStorage!(target,data!):data===undefined?await input.readCode(target):await input.read(target,data);
@@ -356,7 +357,7 @@ export function issueDirectSelectorSourceIdentity(input:{
   ...(edge.poolId==null?{}:{poolId:edge.poolId}),...(edge.poolNamespace==null?{}:{poolNamespace:edge.poolNamespace})};
 
  const binding:Data={};
- if(edge.executionParamEvidence!==undefined){
+ if(edge.executionParamEvidence!==undefined&&directRecipeKeysOf(definition).some(r=>r.tupleKeys.size>0)){
   try{
    const rawEv=edge.executionParamEvidence;
    const liveSha=definitionJsonShaOf(definition);

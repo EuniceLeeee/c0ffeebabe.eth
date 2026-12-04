@@ -29,11 +29,19 @@ function getPhysicalClassifierSha() {
 let cachedEventDiscoveryRuntimeSha = null;
 function getEventDiscoveryRuntimeSha() {
   if (cachedEventDiscoveryRuntimeSha !== null) return cachedEventDiscoveryRuntimeSha;
-  const eventPath = fileURLToPath(new URL("../../../scripts/selector-family-event-discovery.mjs", import.meta.url));
-  const composePath = fileURLToPath(new URL("../../../scripts/selector-family-discovery-compose.mjs", import.meta.url));
+  const runtimeRelUrls = [
+    "../../../scripts/selector-family-event-discovery.mjs",
+    "../../../scripts/selector-discovery/hex.mjs",
+    "../../../scripts/selector-discovery/settlement.mjs",
+    "../../../scripts/selector-discovery/engines.mjs",
+    "../../../scripts/selector-direct-f3/receipt-call-owners.mjs",
+    "../../../scripts/selector-family-discovery-compose.mjs",
+  ];
   const parts = [];
-  if (existsSync(eventPath)) parts.push(sha256Bytes(readFileSync(eventPath)));
-  if (existsSync(composePath)) parts.push(sha256Bytes(readFileSync(composePath)));
+  for (const rel of runtimeRelUrls) {
+    const p = fileURLToPath(new URL(rel, import.meta.url));
+    if (existsSync(p)) parts.push(sha256Bytes(readFileSync(p)));
+  }
   cachedEventDiscoveryRuntimeSha = parts.length > 0 ? sha256Bytes(Buffer.from(parts.join(":"), "utf8")) : "";
   return cachedEventDiscoveryRuntimeSha;
 }

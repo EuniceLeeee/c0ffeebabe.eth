@@ -1,7 +1,6 @@
 {
-  "type": "familyModule",
+  "type": "vaultMintBurn",
   "source": {
-    "eventTopic0": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
     "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
     "inputs": [
       "0x081579a5",
@@ -10,6 +9,52 @@
     ],
     "outputs": [
       "0x081579a5"
-    ]
+    ],
+    "call": {
+      "noValue": true,
+      "exactArgs": 4,
+      "addrArgs": {
+        "recv": {
+          "index": 3,
+          "zeroFallbackToSender": true,
+          "notTarget": true
+        }
+      },
+      "uintArgs": {
+        "burnAmt": 0,
+        "coinIdx": {
+          "index": 1,
+          "allowZero": true,
+          "max": "7"
+        },
+        "minOut": {
+          "index": 2,
+          "allowZero": true
+        }
+      }
+    },
+    "settlement": {
+      "in": {
+        "scope": "sameSelectorExclusive",
+        "forbidZeroEmitter": false,
+        "to": "$zero",
+        "amount": "$burnAmt"
+      },
+      "out": {
+        "scope": "sameSelectorExclusive",
+        "tiers": [
+          {
+            "forbidZeroEmitter": false,
+            "notTokens": [
+              "$target"
+            ],
+            "from": "$target",
+            "to": "$recv",
+            "minAmount": "$minOut"
+          }
+        ]
+      }
+    },
+    "evidence": "curve-remove-liquidity-one"
   }
 }

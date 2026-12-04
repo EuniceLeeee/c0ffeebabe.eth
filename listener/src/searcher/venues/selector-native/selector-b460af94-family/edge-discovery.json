@@ -1,7 +1,6 @@
 {
-  "type": "familyModule",
+  "type": "vaultMintBurn",
   "source": {
-    "eventTopic0": "0xfbde797d201c681b91056529119e0b02407c7bb96a4a2c75c01fc9667232c8db",
     "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
     "inputs": [
       "0xb460af94",
@@ -10,6 +9,75 @@
     ],
     "outputs": [
       "0xb460af94"
-    ]
+    ],
+    "event": {
+      "topic0": "0xfbde797d201c681b91056529119e0b02407c7bb96a4a2c75c01fc9667232c8db",
+      "topicCount": 4,
+      "dataWords": 2,
+      "addrFields": {
+        "receiver": {
+          "ref": "topic2",
+          "allowZero": true
+        },
+        "owner": {
+          "ref": "topic3",
+          "allowZero": true
+        }
+      },
+      "uintFields": {
+        "assets": "data0",
+        "shares": "data1"
+      }
+    },
+    "settlement": {
+      "in": {
+        "scope": "subtree",
+        "tiers": [
+          {
+            "forbidZeroEmitter": false,
+            "token": "$target",
+            "to": "$zero",
+            "amount": "$shares"
+          },
+          {
+            "forbidZeroEmitter": false,
+            "notTokens": [
+              "$target"
+            ],
+            "from": "$owner",
+            "notFrom": "$zero",
+            "to": "$zero",
+            "amount": "$shares"
+          }
+        ]
+      },
+      "out": {
+        "scope": "subtree",
+        "tiers": [
+          {
+            "forbidZeroEmitter": false,
+            "notTokens": [
+              "$target"
+            ],
+            "notOtherToken": true,
+            "from": "$target",
+            "notTo": "$zero",
+            "amount": "$assets"
+          },
+          {
+            "forbidZeroEmitter": false,
+            "notTokens": [
+              "$target"
+            ],
+            "notOtherToken": true,
+            "notFrom": "$owner",
+            "to": "$receiver",
+            "notTo": "$zero",
+            "amount": "$assets"
+          }
+        ]
+      }
+    },
+    "evidence": "erc4626-withdraw"
   }
 }

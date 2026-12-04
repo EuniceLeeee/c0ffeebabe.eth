@@ -1,4 +1,4 @@
-import { getAddress } from "ethers";
+import { fastGetAddress } from "./address-fast.js";
 import { hashCanonical } from "./canonical-value.js";
 import type { CanonicalSource } from "./adapter-request-program.js";
 import type { SqlLiveEdgeCoordinates } from "./selector-native-sql-live-binding.js";
@@ -37,20 +37,29 @@ function normalizedHookData(hookData: string | null | undefined): string | null 
   return hookData.toLowerCase();
 }
 
+const edgeHashCache = new WeakMap<object, string>();
+
 /** Returns the canonical hash identifying a physical edge and its scope coordinates. */
 export function edgeHash(edge: SqlLiveEdgeCoordinates): string {
-  return hashCanonical([
+  const frozen = Object.isFrozen(edge);
+  if (frozen) {
+    const cached = edgeHashCache.get(edge);
+    if (cached !== undefined) return cached;
+  }
+  const digest = hashCanonical([
     edge.chainId,
     edge.selector,
-    getAddress(edge.poolAddress),
+    fastGetAddress(edge.poolAddress),
     edge.poolId ?? null,
     edge.poolNamespace ?? null,
-    getAddress(edge.tokenIn),
-    getAddress(edge.tokenOut),
+    fastGetAddress(edge.tokenIn),
+    fastGetAddress(edge.tokenOut),
     edge.tokenInId ?? null,
     edge.tokenOutId ?? null,
     normalizedHookData(edge.hookData),
   ]);
+  if (frozen) edgeHashCache.set(edge, digest);
+  return digest;
 }
 
 function freeze<T>(x: T): T {

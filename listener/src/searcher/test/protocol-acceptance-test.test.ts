@@ -1395,7 +1395,7 @@ test("Live-Test single-source physics & pricing admission: forward 1-in-1-out so
   assert.equal(ACCEPTANCE_MAX_INPUT_PATH_HOPS, LIVE_SQL_MAX_INPUT_PATH_HOPS);
   assert.equal(ACCEPTANCE_STARTUP_REVERT_FILTER_DEFAULT, LIVE_STARTUP_REVERT_FILTER_DEFAULT);
   assert.equal(resolveAcceptanceStartupRevertFilter, resolveLiveStartupRevertFilter);
-  assert.equal(resolveLiveSqlInputPathHops({}), 6);
+  assert.equal(resolveLiveSqlInputPathHops({}), LIVE_SQL_MAX_INPUT_PATH_HOPS);
 
   const thisDir = dirname(fileURLToPath(import.meta.url));
   const venuesRootReal = resolve(thisDir, "../venues/selector-native");
@@ -1949,6 +1949,294 @@ test("Layer-1 objectiveExcludedEdgeIds unlock credit unwind accounting and delta
     assert.equal(r2.receipt.families[fSwap.selector]?.status, "PASS");
     assert.deepEqual(probedBatchHistory, [["s-old-gap"], ["s-delta-new"]]);
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Acceptance-over-Live runtime unification: retired duplicate builders are absent and LivePricingContinuationStore enforces opt-in cross-identity read", async () => {
+  const admissionMod = await import("../live-sql-pricing-admission.js");
+  assert.equal("buildLiveSqlEffectiveMidSnapshot" in admissionMod, false);
+  assert.equal("createLiveSqlMaterializationSession" in admissionMod, false);
+
+  const runtimeMod = await import("../runtime/live-blockscan-runtime.js");
+  assert.equal(typeof runtimeMod.assembleLiveBlockScanRuntime, "function");
+  assert.equal(typeof runtimeMod.openStandaloneStageBProbeSession, "function");
+
+  const { LivePricingContinuationStore } = await import("../blockscan-live-continuation.js");
+  const dir = mkdtempSync(join(tmpdir(), "cont-cross-id-test-"));
+  try {
+    const storeDir = join(dir, "continuation");
+    mkdirSync(storeDir, { recursive: true, mode: 0o700 });
+    const idA = "a".repeat(64);
+    const idB = "b".repeat(64);
+    const { exportEffectiveMidReplayState } = await import("../blockscan-effective-mid.js");
+    const { loadContinuationSnapshotOffline } = await import("../quoted-edge-funnel-gate.js");
+    const writer = new LivePricingContinuationStore(storeDir, idA);
+    const src = { number: 100, hash: `0x${"1".repeat(64)}`, generation: 100 };
+    const testEdge = {
+      canonicalEdgeId: "e1",
+      instanceKey: "e1",
+      adapterId: "fixture",
+      target: POOL_A,
+      tokenIn: WETH,
+      tokenOut: USDC,
+      slotKind: "swap",
+      edgeKind: "swap",
+      leavesStandingPosition: false,
+    } as TokenEdge;
+    const rawPricing = {
+      sourceBlock: src.number,
+      sourceBlockHash: src.hash,
+      generation: src.generation,
+      graph: { edges: [testEdge] },
+      coverage: { complete: true, compatible: true, resolvedEdgeKeys: ["e1"] },
+      mids: new Map(),
+      pricingStateKeyByEdgeKey: new Map([["e1", "e1"]]),
+    };
+    const snap = await buildEffectiveMids({
+      pricing: rawPricing,
+      weth: WETH,
+      fixedWethInput: 20_000_000_000_000_000n,
+      maxInputPathHops: 4,
+      gasCostWei: null,
+      enumerationSpreadBps: 0,
+      concurrency: 1,
+      control: {},
+      quote: async ({ amountIn }) => ({
+        source: src,
+        amountIn,
+        amountOut: amountIn * 2n,
+      }),
+    });
+    await writer.write({
+      version: 1,
+      identity: idA,
+      pricing: {
+        version: 1,
+        pricing: { ...rawPricing, effectiveMids: snap },
+        raw: rawPricing,
+        disabledInstances: [],
+        lineage: exportEffectiveMidReplayState(snap),
+      },
+      startup: { version: 1, rows: [] },
+      simRejects: { version: 1, routes: [], pools: [] },
+      amounts: { version: 1, headers: [], samples: [] },
+    } as never);
+
+    // Production default rejects mismatched identity
+    const strictReader = new LivePricingContinuationStore(storeDir, idB);
+    await assert.rejects(() => strictReader.read(), /incompatible/);
+
+    // Acceptance opt-in permits cross-identity read while preserving SHA-256 & private permissions
+    const crossReader = new LivePricingContinuationStore(storeDir, idB, {
+      allowCrossIdentityRead: true,
+    });
+    const restored = await crossReader.read();
+    assert.ok(restored !== null);
+    assert.equal(restored.identity, idA);
+    assert.equal(restored.pricing.pricing.sourceBlock, src.number);
+
+    // Offline reader extracts both quotedRows and effectiveSnapshot from Live current.bin
+    const offline = loadContinuationSnapshotOffline(storeDir, new Map());
+    assert.equal(offline.source.number, src.number);
+    assert.equal(offline.quotedRows.get("e1")?.amountOut, 40_000_000_000_000_000n);
+    assert.ok(offline.effectiveSnapshot !== undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Acceptance isolation negative cases: cache-reuse enforces Ready containment/fail-closed, topology cache never leaks to Live env, and post-warm write errors restore env", async () => {
+  const { defaultAcceptanceTableProvider } = await import("./protocol-acceptance-test.js");
+  const dir = mkdtempSync(join(tmpdir(), "accept-iso-neg-"));
+  const prevTopo = process.env.SEARCHER_SQL_TOPOLOGY_CACHE_FILE;
+  try {
+    // 1. [P1 #2] Cache-reuse branch MUST enforce Ready containment and fail-closed on escaping manifest path / bad sha256
+    const accRoot = join(dir, "acceptance");
+    const outsideDir = join(dir, "outside-live");
+    const layout = resolveAcceptanceLayout(accRoot);
+    mkdirSync(layout.edgesDir, { recursive: true });
+    mkdirSync(layout.pricesDir, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+    writeFileSync(join(outsideDir, "fixed-edge-manifest.json"), "{}\n");
+    writeFileSync(join(outsideDir, "funding.json"), "{}\n");
+    writeFileSync(
+      join(layout.edgesDir, "sql-live-input.json"),
+      JSON.stringify({
+        format: "sql-live-input/v2",
+        chainId: 1,
+        swaps: {
+          manifest: "../../../../outside-live/fixed-edge-manifest.json",
+          manifestSha256: "a".repeat(64),
+          edgeSha256: "b".repeat(64),
+          fromBlock: 100,
+          toBlock: 105,
+          cutoffHash: "0x" + "1".repeat(64),
+          rows: 0,
+        },
+        funding: {
+          path: "../../../../outside-live/funding.json",
+          sha256: "c".repeat(64),
+        },
+      }),
+    );
+    writeFileSync(join(layout.edgesDir, "selector-tx-counts.json"), "{}\n");
+
+    const dummyMeta: AcceptanceTableMeta = {
+      schemaVersion: 1,
+      anchorBlock: 105,
+      anchorBlockHash: "0x" + "1".repeat(64),
+      updatedAtMs: Date.now(),
+      familyDigests: {},
+    };
+    await assert.rejects(
+      () =>
+        defaultAcceptanceTableProvider.loadExistingTables({
+          layout,
+          meta: dummyMeta,
+          families: [],
+          currentHead: 105,
+          changedSelectors: [],
+          executor: "0x" + "1".repeat(40),
+          transactionOrigin: "0x" + "2".repeat(40),
+        }),
+      /escapes environment ready directory/,
+    );
+
+    // Tampered manifestSha256 inside edgesDir must also fail closed (never swallowed by .catch(() => null))
+    writeFileSync(
+      join(layout.edgesDir, "fixed-edge-manifest.json"),
+      JSON.stringify({ format: "ready-fixed-edges/v1", edgeFile: "candidate-instances.ndjson.gz" }),
+    );
+    writeFileSync(join(layout.edgesDir, "candidate-instances.ndjson.gz"), "");
+    writeFileSync(join(layout.edgesDir, "funding.json"), "{}");
+    writeFileSync(
+      join(layout.edgesDir, "sql-live-input.json"),
+      JSON.stringify({
+        format: "sql-live-input/v2",
+        chainId: 1,
+        swaps: {
+          manifest: "fixed-edge-manifest.json",
+          manifestSha256: "0".repeat(64),
+          edgeSha256: "0".repeat(64),
+          fromBlock: 100,
+          toBlock: 105,
+          cutoffHash: "0x" + "1".repeat(64),
+          rows: 0,
+        },
+        funding: {
+          path: "funding.json",
+          sha256: "0".repeat(64),
+        },
+      }),
+    );
+    await assert.rejects(
+      () =>
+        defaultAcceptanceTableProvider.loadExistingTables({
+          layout,
+          meta: dummyMeta,
+          families: [],
+          currentHead: 105,
+          changedSelectors: [],
+          executor: "0x" + "1".repeat(40),
+          transactionOrigin: "0x" + "2".repeat(40),
+        }),
+    );
+
+    // 2. [P1 #3] Cache-hit Stage B inside runUnifiedProtocolAcceptance pins SEARCHER_SQL_TOPOLOGY_CACHE_FILE
+    // strictly inside acceptanceRoot (never inheriting external Live path) and restores it cleanly afterward.
+    const liveTopoPath = join(outsideDir, "live-topology-cache.json");
+    process.env.SEARCHER_SQL_TOPOLOGY_CACHE_FILE = liveTopoPath;
+    const venuesRoot = join(dir, "venues");
+    const accRoot2 = join(dir, "acceptance-stageb");
+    const fam = writeSyntheticFamily(venuesRoot, "swapIsoNeg(address,uint256)", {
+      enabled: true,
+      programIds: ["p1"],
+    });
+    const famInfo = discoverAdaptedSelectorFamilies(venuesRoot)[0]!;
+    let observedTopoInLoad: string | undefined;
+    let observedTopoInStageB: string | undefined;
+    const expectedAccTopo = join(accRoot2, "tables", "prices", "live-state", "sql-topology-cache.json");
+    const mockProvider: AcceptanceTableProvider = {
+      async loadExistingTables() {
+        throw new Error("unexpected");
+      },
+      async buildTables(inp) {
+        observedTopoInLoad = process.env.SEARCHER_SQL_TOPOLOGY_CACHE_FILE;
+        const edge: SqlPriceEdge = {
+          chainId: 1,
+          candidateInstanceKey: "e-stageb-1",
+          selector: fam.selector,
+          poolAddress: POOL_A,
+          poolId: null,
+          poolNamespace: null,
+          tokenIn: WETH,
+          tokenOut: USDC,
+          tokenInId: null,
+          tokenOutId: null,
+          observedTxCount: 10,
+          lastObservedBlock: inp.currentHead,
+          executionParamEvidence: null,
+        };
+        return {
+          anchorBlock: inp.currentHead,
+          anchorBlockHash: "0x" + "2".repeat(64),
+          updatedAtMs: Date.now(),
+          refreshedTables: true,
+          reusedTables: false,
+          edges: [edge],
+          txCountsBySelector: new Map([
+            [fam.selector, makeCensus(10, 10)],
+          ]),
+          continuation: {
+            source: { number: inp.currentHead, hash: "0x" + "2".repeat(64), generation: 1 },
+            maxInputPathHops: 4,
+            referenceWethInput: 20_000_000_000_000_000n,
+            entryTokens: new Set([WETH]),
+            quotedRows: new Map(),
+            startupObservations: new Map(),
+            disabledEdgeIds: new Set(),
+            simRejectPools: new Set(),
+            rowStatusByEdgeId: new Map([["e-stageb-1", "quote-failed"]]),
+          },
+          selectorDefinitions: new Map([[fam.selector, loadFamilyDefinitionFromDisk(famInfo)]]),
+          programBindings: new SelectorProgramBindingStore({ loadStaticFiles: false }),
+          exclusionStore: new QuotedEdgeExclusionStore(),
+          classifier: {
+            async classifyTargets() {
+              observedTopoInStageB = process.env.SEARCHER_SQL_TOPOLOGY_CACHE_FILE;
+              return new Map([
+                ["e-stageb-1", { kind: "exclude" as const, reason: "shallow-pool-depth" as const, detail: "mock" }],
+              ]);
+            },
+          },
+        };
+      },
+    };
+    await runUnifiedProtocolAcceptance({
+      venuesRoot,
+      acceptanceRoot: accRoot2,
+      currentHead: 26_500_000,
+      tableProvider: mockProvider,
+      prefixReplayer: async () => ({
+        passed: true,
+        witnessTxHash: "0x" + "a".repeat(64),
+        preStateExactMatch: true,
+        postVictimBackrunOk: false,
+      }),
+    });
+    assert.equal(observedTopoInLoad, expectedAccTopo);
+    assert.equal(observedTopoInStageB, expectedAccTopo);
+    assert.equal(existsSync(liveTopoPath), false);
+    assert.equal(process.env.SEARCHER_SQL_TOPOLOGY_CACHE_FILE, liveTopoPath);
+
+    // 3. [P2 #4] Structural verification that buildTables and loadExistingTables close warmedLive on post-warm errors
+    const accSrc = readFileSync(new URL("./protocol-acceptance-test.ts", import.meta.url), "utf8");
+    const closeInCatchMatches = [...accSrc.matchAll(/catch \(err\) \{\s*try \{\s*rpcCtx\?\.destroy\(\);\s*await warmedLive\?\.close\(\)\.catch\(\(\) => \{\}\);\s*\} finally \{\s*restoreTopologyEnv\(\);\s*\}\s*throw err;\s*\}/g)];
+    assert.equal(closeInCatchMatches.length, 2, "both loadExistingTables and buildTables must close warmedLive/rpcCtx and restore env on post-warm errors");
+  } finally {
+    if (prevTopo === undefined) delete process.env.SEARCHER_SQL_TOPOLOGY_CACHE_FILE;
+    else process.env.SEARCHER_SQL_TOPOLOGY_CACHE_FILE = prevTopo;
     rmSync(dir, { recursive: true, force: true });
   }
 });

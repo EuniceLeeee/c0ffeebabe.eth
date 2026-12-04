@@ -1,6 +1,7 @@
 {
-  "type": "familyModule",
+  "type": "vaultMintBurn",
   "source": {
+    "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
     "inputs": [
       "0x4232cd63",
       "0x23b872dd",
@@ -9,10 +10,51 @@
     "outputs": [
       "0x4232cd63"
     ],
-    "eventTopic0": "0xd1cf3d156d5f8f0d50f6c122ed609cec09d35c9b9fb3fff6ea0959134dae424e",
-    "eventTopics": [
-      "0xd1cf3d156d5f8f0d50f6c122ed609cec09d35c9b9fb3fff6ea0959134dae424e"
-    ],
-    "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+    "call": {
+      "minArgs": 3,
+      "addrArgs": {
+        "dst": 0,
+        "asset": {
+          "index": 1,
+          "notTarget": true
+        }
+      },
+      "uintArgs": {
+        "amt": 2
+      }
+    },
+    "event": {
+      "topic0": "0xd1cf3d156d5f8f0d50f6c122ed609cec09d35c9b9fb3fff6ea0959134dae424e",
+      "topicCount": 3,
+      "dataWords": 1,
+      "matchAddr": {
+        "topic1": "$sender",
+        "topic2": "$dst"
+      },
+      "matchUint": {
+        "data0": "$amt"
+      }
+    },
+    "settlement": {
+      "in": {
+        "scope": "subtree",
+        "beforeEvent": true,
+        "placeOnTokenOwner": true,
+        "token": "$asset",
+        "to": "$target",
+        "amount": "$amt"
+      },
+      "out": {
+        "scope": "subtree",
+        "afterEvent": true,
+        "placeOnNode": true,
+        "token": "$target",
+        "from": "$zero",
+        "to": "$dst",
+        "amount": "$amt",
+        "tolerance": "2"
+      }
+    },
+    "evidence": "comet-base-supply-to"
   }
 }

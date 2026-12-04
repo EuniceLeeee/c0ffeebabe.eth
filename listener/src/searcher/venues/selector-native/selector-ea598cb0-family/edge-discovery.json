@@ -1,1 +1,86 @@
-{"type":"familyModule","source":{"eventTopic0":"0xeb5580a0908e96b78bdcb1a3c5638793b491a6073c3ff56061a069cb20581773","transferTopic":"0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef","inputs":["0xea598cb0","0x23b872dd","0xa9059cbb"],"outputs":["0xea598cb0"]}}
+{
+  "type": "vaultMintBurn",
+  "source": {
+    "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+    "inputs": [
+      "0xea598cb0",
+      "0x23b872dd",
+      "0xa9059cbb"
+    ],
+    "outputs": [
+      "0xea598cb0"
+    ],
+    "event": {
+      "topic0": "0xeb5580a0908e96b78bdcb1a3c5638793b491a6073c3ff56061a069cb20581773",
+      "topicCount": 3,
+      "dataWords": 1,
+      "uintFields": {
+        "amount": "data0"
+      }
+    },
+    "settlement": {
+      "in": {
+        "scope": "tx",
+        "forbidZeroEmitter": false,
+        "notTokens": [
+          "$target"
+        ],
+        "to": "$target",
+        "amount": "$amount",
+        "pick": "last"
+      },
+      "out": {
+        "scope": "tx",
+        "forbidZeroEmitter": false,
+        "token": "$target",
+        "from": "$zero",
+        "amount": "$amount",
+        "pick": "last"
+      }
+    },
+    "evidence": "wrapper-wrap",
+    "fallback": {
+      "call": {
+        "uintArgs": {
+          "arg0": 0
+        }
+      },
+      "outputCheck": {
+        "equals": "$settledOut"
+      },
+      "settlement": {
+        "in": {
+          "scope": "subtree",
+          "notTokens": [
+            "$target"
+          ],
+          "notFrom": "$zero",
+          "to": "$target",
+          "amount": "$arg0",
+          "maxAmount": "$arg0",
+          "tolerance": "2"
+        },
+        "out": {
+          "scope": "subtree",
+          "exclusiveTiers": true,
+          "tiers": [
+            {
+              "token": "$target",
+              "from": "$zero",
+              "notTo": "$zero"
+            },
+            {
+              "notTokens": [
+                "$target"
+              ],
+              "notOtherToken": true,
+              "from": "$target",
+              "to": "$sender"
+            }
+          ]
+        }
+      },
+      "evidence": "wrapper-wrap-transfer"
+    }
+  }
+}

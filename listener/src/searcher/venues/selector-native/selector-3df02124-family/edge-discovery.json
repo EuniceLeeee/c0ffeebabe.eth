@@ -1,1 +1,43 @@
-{"type":"familyModule","source":{"eventTopic0":"0x8b3e96f2b889fa771c53c981b40daf005f63f637f1869f707052d15a3dd97140","transferTopic":"0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef","inputs":["0x3df02124","0x23b872dd","0xa9059cbb"],"outputs":["0x3df02124"]}}
+{
+  "type": "eventSwap",
+  "source": {
+    "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+    "inputs": [
+      "0x3df02124",
+      "0x23b872dd",
+      "0xa9059cbb"
+    ],
+    "outputs": [
+      "0x3df02124"
+    ],
+    "event": {
+      "topic0": "0x8b3e96f2b889fa771c53c981b40daf005f63f637f1869f707052d15a3dd97140",
+      "topicCount": 2,
+      "dataWords": 4,
+      "decode": "curveExchange",
+      "maxCoinIndex": 127
+    },
+    "settlement": {
+      "order": "transfersBeforeEvent",
+      "in": {
+        "scope": "subtree",
+        "beforeEvent": true,
+        "notFrom": "$zero",
+        "to": "$target",
+        "amount": "$amountIn",
+        "allowNativeEth": true
+      },
+      "out": {
+        "scope": "subtree",
+        "beforeEvent": true,
+        "from": "$target",
+        "notTo": "$zero",
+        "amount": "$amountOut",
+        "allowNativeEth": true,
+        "ethOutMode": "uniqueChildExact",
+        "ethExcludeWeth": true
+      }
+    },
+    "evidence": "curve-token-exchange"
+  }
+}

@@ -6,7 +6,7 @@ import { selectorNativeStateCandidate } from "./venues/selector-native-discovery
 import { defaultProgramBindingStore } from "./venues/selector-program-bindings.js";
 import assert from "node:assert/strict";
 import { setImmediate as yieldToLive } from "node:timers/promises";
-import { isCapableSqlExecutionLeg, isEnabledSqlExecutionLeg } from "./sql-execution-selectors.js";
+import { isCapableSqlSourceTemplateLeg, isEnabledSqlExecutionLeg } from "./sql-execution-selectors.js";
 import { sqlSelectorModules, type SqlTrialGraphMetadata, type SqlTrialMarket, type SqlLiveMaterializedRoute } from "./sql-edge-live-producer.js";
 import type { SqlStartupPriceTrials } from "./sql-startup-price-sessions.js";
 import type { SqlPriceEdge } from "./sql-edge-price-index.js";
@@ -41,11 +41,45 @@ export async function prepareSqlSourceStartupInputs(input: {
   admitCandidateSelectors?: boolean;
   report?: (counts: { processed: number; locallyEncodable: number; unavailable: number }) => void;
 }) {
-  const isAdmittedLeg = input.admitCandidateSelectors ? isCapableSqlExecutionLeg : isEnabledSqlExecutionLeg;
+  const isAdmittedLeg = input.admitCandidateSelectors ? isCapableSqlSourceTemplateLeg : isEnabledSqlExecutionLeg;
   const materialized: SqlLiveMaterializedRoute[] = [], unavailable: { sqlEdgeKey: string; reason: string }[] = [], markets = new Map<string, SqlTrialMarket>();
   if (!input.read || !input.readCode) {
     const edgeById = new Map<string, SqlPriceEdge>();
-    const templateEntries = new Map<SelectorNativeExecutionDefinition, readonly { programKey: string; variant: string; policy: "on-touch" | "each-block" }[]>();
+    type CachedExecDefMeta = {
+      readonly execEntries: ReturnType<typeof selectExecutionPrograms>;
+      readonly byKey: ReadonlyMap<string, ReturnType<typeof selectExecutionPrograms>[number]>;
+      readonly entries: readonly { programKey: string; variant: string; policy: "on-touch" | "each-block" }[];
+    };
+    const defMetaCache = new WeakMap<SelectorNativeExecutionDefinition, CachedExecDefMeta>();
+    const creditExecDefCache = new WeakMap<Parameters<typeof sqlExecutionDefinitionForModule>[0], SelectorNativeExecutionDefinition>();
+    const getExecDefMeta = (
+      def: SelectorNativeExecutionDefinition,
+      defaultPolicy: "on-touch" | "each-block",
+      isCredit = false,
+    ): CachedExecDefMeta => {
+      let meta = defMetaCache.get(def);
+      if (!meta) {
+        const execEntries = selectExecutionPrograms(def);
+        if (!isCredit) {
+          assert(def.directState && execEntries.every(e => e.program.type === "execution"),
+            "active SQL selector requires authored execution templates");
+        }
+        const byKey = new Map(execEntries.map(e => [e.programKey, e] as const));
+        const entries = execEntries.map(e => ({
+          programKey: e.programKey,
+          variant: sqlSourceTemplateVariantId(e.programKey),
+          policy: e.program.sourceRefreshPolicy ?? e.program.refreshPolicy ?? defaultPolicy,
+        }));
+        meta = { execEntries, byKey, entries };
+        defMetaCache.set(def, meta);
+      }
+      return meta;
+    };
+    const resolveValidBoundKey = (def: SelectorNativeExecutionDefinition, meta: CachedExecDefMeta, edgeId: string): string | undefined => {
+      if (meta.execEntries.length <= 1) return meta.execEntries[0]?.programKey;
+      const entry = defaultProgramBindingStore.getEntry(def.selector, edgeId);
+      return entry && meta.byKey.has(entry.programKey) ? entry.programKey : undefined;
+    };
     const templateVariants = new Map<string, readonly string[]>();
     let lastYield = performance.now(), lastReport = lastYield;
     for (const [index, edge] of input.edges.entries()) {
@@ -55,24 +89,20 @@ export async function prepareSqlSourceStartupInputs(input: {
       if (!m || !isAdmittedLeg(m)) {
         unavailable.push({ sqlEdgeKey: id, reason: "selector is disabled or has no execution capability" });
       } else if (m.definition.domain === "credit") {
-        const def = sqlExecutionDefinitionForModule(m.definition);
-        const execEntries = selectExecutionPrograms(def);
-        let entries = templateEntries.get(def);
-        if (!entries) {
-          entries = execEntries.map(e => ({
-            programKey: e.programKey,
-            variant: sqlSourceTemplateVariantId(e.programKey),
-            policy: e.program.sourceRefreshPolicy ?? e.program.refreshPolicy ?? "on-touch",
-          }));
-          templateEntries.set(def, entries);
+        let def = creditExecDefCache.get(m.definition);
+        if (!def) {
+          def = sqlExecutionDefinitionForModule(m.definition);
+          creditExecDefCache.set(m.definition, def);
         }
-        const boundKey = entries.length > 1 ? defaultProgramBindingStore.getValidProgramKey(def, id) : entries[0]!.programKey;
+        const meta = getExecDefMeta(def, "on-touch", true);
+        const { entries } = meta;
+        const boundKey = resolveValidBoundKey(def, meta, id);
         const active = boundKey !== undefined ? entries.filter(e => e.programKey === boundKey) : entries;
         if (edge.tokenInId != null || edge.tokenOutId != null) {
           unavailable.push({ sqlEdgeKey: id, reason: "credit SQL nomination does not support token-id settlement" });
         } else {
           const validEntries = active.filter(e => {
-            const prog = findExecutionProgram(def, e.programKey)?.program;
+            const prog = meta.byKey.get(e.programKey)?.program;
             return !!prog && selectorNativeStateCandidate(def, {
               chainId: edge.chainId,
               target: edge.poolAddress,
@@ -85,7 +115,7 @@ export async function prepareSqlSourceStartupInputs(input: {
           if (validEntries.length === 0) {
             unavailable.push({ sqlEdgeKey: id, reason: "credit SQL nomination failed physical scope checks" });
           } else {
-            const firstProg = findExecutionProgram(def, validEntries[0]!.programKey)!.program;
+            const firstProg = meta.byKey.get(validEntries[0]!.programKey)!.program;
             const poolNamespace = selectorProgramProjection(firstProg)?.stateBinding?.poolNamespace;
             try {
               const tokenIn = getAddress(edge.tokenIn).toLowerCase();
@@ -107,19 +137,9 @@ export async function prepareSqlSourceStartupInputs(input: {
           }
         }
       } else {
-        const execEntries = selectExecutionPrograms(m.definition);
-        assert(m.definition.directState && execEntries.every(e => e.program.type === "execution"),
-          "active SQL selector requires authored execution templates");
-        let entries = templateEntries.get(m.definition);
-        if (!entries) {
-          entries = execEntries.map(e => ({
-            programKey: e.programKey,
-            variant: sqlSourceTemplateVariantId(e.programKey),
-            policy: e.program.sourceRefreshPolicy ?? e.program.refreshPolicy ?? "each-block",
-          }));
-          templateEntries.set(m.definition, entries);
-        }
-        const boundKey = entries.length > 1 ? defaultProgramBindingStore.getValidProgramKey(m.definition, id) : entries[0]!.programKey;
+        const meta = getExecDefMeta(m.definition, "each-block");
+        const { entries } = meta;
+        const boundKey = resolveValidBoundKey(m.definition, meta, id);
         const active = boundKey !== undefined ? entries.filter(e => e.programKey === boundKey) : entries;
         try {
           const graph = selectorSourceGraphNomination(m.definition, edge);
@@ -141,18 +161,32 @@ export async function prepareSqlSourceStartupInputs(input: {
 
     const directTrialIds = new Set<string>();
     const evaluatedIds = new Set<string>();
-    let cachedSourceKey = "";
-    let compiledForSource = new Map<string, ReturnType<SqlStartupPriceTrials["atSource"]>>();
+    const compiledById = new Map<string, {
+      readonly boundKey: string | undefined;
+      readonly out: ReturnType<SqlStartupPriceTrials["atSource"]>;
+    }>();
 
-    const sourcePinKey = (s: CanonicalSource) => `${s.number}:${s.hash.toLowerCase()}:${s.generation}`;
-    const compileDirectSourceTemplate = (edge: SqlPriceEdge, currentSource: CanonicalSource) => {
+    const resolveEdgeBoundKey = (edge: SqlPriceEdge): {
+      readonly definition: SelectorNativeExecutionDefinition;
+      readonly boundKey: string | undefined;
+    } | null => {
       const m = sqlSelectorModules.get(edge.selector);
       if (!m || !isAdmittedLeg(m) || m.definition.domain === "credit") return null;
       const d = m.definition;
-      const execEntries = selectExecutionPrograms(d);
-      const boundKey = execEntries.length > 1
-        ? defaultProgramBindingStore.getValidProgramKey(d, edge.candidateInstanceKey)
-        : execEntries[0]?.programKey;
+      const meta = getExecDefMeta(d, "each-block");
+      return {
+        definition: d,
+        boundKey: resolveValidBoundKey(d, meta, edge.candidateInstanceKey),
+      };
+    };
+
+    const compileDirectSourceTemplate = (
+      edge: SqlPriceEdge,
+      currentSource: CanonicalSource,
+      resolved = resolveEdgeBoundKey(edge),
+    ) => {
+      if (!resolved) return null;
+      const { definition: d, boundKey } = resolved;
       const topoSpecs = collectCandidateImmutableTopologyCalls({
         definition: d,
         edge,
@@ -189,6 +223,12 @@ export async function prepareSqlSourceStartupInputs(input: {
           });
       if (!result.complete || result.legs.length === 0) return null;
       let graph: SqlTrialGraphMetadata | undefined;
+      const sameTrialGraph = (a: SqlTrialGraphMetadata, b: SqlTrialGraphMetadata): boolean =>
+        a.tokenIn === b.tokenIn &&
+        a.tokenOut === b.tokenOut &&
+        a.slotKind === b.slotKind &&
+        a.protocolAction === b.protocolAction &&
+        a.stateResourceKey === b.stateResourceKey;
       const programs = new Map<string, (typeof result.legs)[number]["leg"]>();
       for (const trial of result.legs) {
         const { tokenIn, tokenOut, poolNamespace, taxonomy } = trial;
@@ -203,14 +243,14 @@ export async function prepareSqlSourceStartupInputs(input: {
             ...(edge.poolId ? { poolId: edge.poolId, poolNamespace: poolNamespace ?? undefined } : {}),
           }),
         };
-        if (graph && JSON.stringify(graph) !== JSON.stringify(g)) return null;
+        if (graph && !sameTrialGraph(graph, g)) return null;
         graph ??= g;
         const variant = sqlSourceTemplateVariantId(trial.programKey);
         if (programs.has(variant)) return null;
         programs.set(variant, trial.leg);
       }
       const market = markets.get(edge.candidateInstanceKey);
-      if (!market || !graph || JSON.stringify(market.graph) !== JSON.stringify(graph)) return null;
+      if (!market || !graph || !sameTrialGraph(market.graph, graph)) return null;
       for (const variant of programs.keys()) {
         if (!market.variants.has(variant)) return null;
       }
@@ -225,35 +265,34 @@ export async function prepareSqlSourceStartupInputs(input: {
     const trials: SqlStartupPriceTrials = {
       ids: directTrialIds,
       templateVariants,
-      prepareQuote(waveIds, currentSource) {
-        const pin = sourcePinKey(currentSource);
-        if (pin !== cachedSourceKey) {
-          cachedSourceKey = pin;
-          compiledForSource = new Map();
-        }
+      async prepareQuote(waveIds, currentSource) {
+        let lastPrepareYield = performance.now();
         for (const id of waveIds) {
+          input.signal?.throwIfAborted();
           if (evaluatedIds.has(id)) continue;
           evaluatedIds.add(id);
           const edge = edgeById.get(id);
           if (!edge || !markets.has(id)) continue;
-          const compiled = compileDirectSourceTemplate(edge, currentSource);
+          const resolved = resolveEdgeBoundKey(edge);
+          const compiled = compileDirectSourceTemplate(edge, currentSource, resolved);
           if (compiled) {
             directTrialIds.add(id);
-            compiledForSource.set(id, compiled);
+            compiledById.set(id, { boundKey: resolved?.boundKey, out: compiled });
+          }
+          if (performance.now() - lastPrepareYield >= 40) {
+            await yieldToLive();
+            lastPrepareYield = performance.now();
           }
         }
       },
       atSource(id, currentSource) {
-        const pin = sourcePinKey(currentSource);
-        if (pin !== cachedSourceKey) {
-          cachedSourceKey = pin;
-          compiledForSource = new Map();
-        }
-        const hit = compiledForSource.get(id);
-        if (hit) return hit;
         const edge = edgeById.get(id);
         assert(edge && directTrialIds.has(id), "source candidates require the formal current-source quote session");
-        const compiled = compileDirectSourceTemplate(edge, currentSource);
+        const resolved = resolveEdgeBoundKey(edge);
+        const currentBoundKey = resolved?.boundKey;
+        const hit = compiledById.get(id);
+        if (hit && hit.boundKey === currentBoundKey) return hit.out;
+        const compiled = compileDirectSourceTemplate(edge, currentSource, resolved);
         const market = markets.get(id);
         const out = compiled ?? {
           tokenIn: market?.graph.tokenIn ?? edge.tokenIn,
@@ -261,7 +300,7 @@ export async function prepareSqlSourceStartupInputs(input: {
           complete: false,
           programs: new Map(),
         };
-        compiledForSource.set(id, out);
+        compiledById.set(id, { boundKey: currentBoundKey, out });
         return out;
       },
     };

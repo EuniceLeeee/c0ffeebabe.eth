@@ -574,6 +574,9 @@ async function readTouchedBlockActivity(
   };
 
   if (pinned !== undefined && !Array.isArray(logs)) throw new Error("anchored block logs must be an array");
+  const txHashSet = pinned !== undefined
+    ? new Set(pinned.transactionHashes.map(hash => hash.toLowerCase()))
+    : undefined;
   for (const log of logs) {
     if (pinned !== undefined) {
       if (!isRecord(log) || !matches(ADDRESS_RE, log.address) || !matches(HASH_RE, log.blockHash) ||
@@ -581,10 +584,12 @@ async function readTouchedBlockActivity(
           !Array.isArray(log.topics) || Array.from(log.topics).some(topic => !matches(HASH_RE, topic))) {
         throw new Error("anchored block contains malformed or mismatched logs");
       }
+    }
+    const logAddr = log.address.toLowerCase();
+    if (pinned !== undefined) {
       // Pool-manager logs also change their emitter; poolIds are not addresses.
-      touched.add(log.address.toLowerCase());
+      touched.add(logAddr);
       if (holderFacts) {
-        const logAddr = log.address.toLowerCase();
         try {
           const actors = settlementAssetRankingActors({
             address: logAddr,
@@ -610,23 +615,24 @@ async function readTouchedBlockActivity(
         }
       }
     }
-    if (log.address.toLowerCase() === manager) {
+    if (logAddr === manager) {
       const poolId = log.topics[1];
       if (poolId !== undefined) touched.add(poolId.toLowerCase());
     } else {
-      touched.add(log.address.toLowerCase());
+      touched.add(logAddr);
     }
     // A direct token donation changes a pool's balance headroom without a
     // pool call or Sync. Reuse these already-fetched logs; ERC721 Transfer
     // has four topics and must not be interpreted as an ERC20 balance move.
     for (const address of blockTransferEndpoints(log.topics)) touched.add(address);
     if (resolve !== undefined) {
+      const txHashLower = typeof log.transactionHash === "string" ? log.transactionHash.toLowerCase() : undefined;
       if (!matches(BYTES_RE, log.data) || (log.transactionHash !== undefined &&
-          (!matches(HASH_RE, log.transactionHash) || !pinned!.transactionHashes.includes(log.transactionHash.toLowerCase())))) {
+          (txHashLower === undefined || !matches(HASH_RE, log.transactionHash) || !txHashSet!.has(txHashLower)))) {
         throw new Error("activity resolver requires complete canonical log observations");
       }
-      resolve({ kind: "log", address: log.address.toLowerCase(), topics: [...log.topics], data: log.data,
-        ...(log.transactionHash === undefined ? {} : { transactionHash: log.transactionHash.toLowerCase() }) });
+      resolve({ kind: "log", address: logAddr, topics: [...log.topics], data: log.data,
+        ...(txHashLower === undefined ? {} : { transactionHash: txHashLower }) });
     }
   }
   if (pinned !== undefined) {

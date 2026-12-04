@@ -75,7 +75,8 @@ test('default is read-only; explicit bounded block count only', () => {
     assert.equal(parse(['--broadcast']).blocks, 2500);
     assert.equal(parse(['--broadcast', '--blocks', '250']).blocks, 250);
     assert.equal(parse(['--broadcast', '--blocks', '500']).blocks, 500);
-    for (const n of ['0', '-1', '2501', '1.5', '1e3', '2500junk']) assert.throws(() => parse(['--blocks', n]));
+    assert.equal(parse(['--broadcast', '--blocks', '3000']).blocks, 3000);
+    for (const n of ['0', '-1', '3001', '1.5', '1e3', '3000junk']) assert.throws(() => parse(['--blocks', n]));
     assert.throws(() => parse(['--check', '--broadcast']));
     assert.throws(() => parse(['--broadcast', '--broadcast']));
     assert.throws(() => parse(['--whatever']));
@@ -105,6 +106,33 @@ test('fresh 2500 source heights begin AFTER state-ready observation', () => {
   const timing = n => JSON.stringify({ type: 'block_scan_timing', source_block: n });
   assert.equal(window.observe(timing(2599), 6), null);
   assert.deepEqual(window.observe(timing(2600), 6), { completed: true });
+});
+test('3000-height run activates, permits only that target window, and stops at the final source block', () => {
+  const run = mkdtempSync(join(tmpdir(), 'mev-launcher-3000-'));
+  const oldPath = process.env.SEARCHER_LIVE_SESSION_PATH, oldId = process.env.SEARCHER_LIVE_SESSION_ID;
+  const permitPath = join(run, 'permit.json');
+  try {
+    assert.throws(() => fresh('run-3001', 3001));
+    const window = new RunWindow({ runId: 'run-3000', profile, blocks: 3000, balance: baseline, now: Date.now() });
+    process.env.SEARCHER_LIVE_SESSION_PATH = permitPath;
+    process.env.SEARCHER_LIVE_SESSION_ID = 'run-3000';
+    assert.deepEqual(activate(window), { activated: true, from: 101, to: 3100, count: 3000 });
+    const params = { wallet: profile.wallet, executor: profile.executor, chainId: 1, mode: 'standalone' };
+    const save = permit => writeFileSync(permitPath, JSON.stringify(permit), { mode: 0o600 });
+    save(window.permit);
+    assert(captureBoundedLiveSession({ ...params, targetBlock: 102 }));
+    assert(captureBoundedLiveSession({ ...params, targetBlock: 3101 }));
+    assert.throws(() => captureBoundedLiveSession({ ...params, targetBlock: 3102 }));
+    save({ ...window.permit, maxBlocks: 3001, lastTargetBlock: 3102 });
+    assert.throws(() => captureBoundedLiveSession({ ...params, targetBlock: 102 }), /invalid-permit/);
+    const timing = n => JSON.stringify({ type: 'block_scan_timing', source_block: n });
+    assert.equal(window.observe(timing(3099), 6), null);
+    assert.deepEqual(window.observe(timing(3100), 6), { completed: true });
+  } finally {
+    if (oldPath === undefined) delete process.env.SEARCHER_LIVE_SESSION_PATH; else process.env.SEARCHER_LIVE_SESSION_PATH = oldPath;
+    if (oldId === undefined) delete process.env.SEARCHER_LIVE_SESSION_ID; else process.env.SEARCHER_LIVE_SESSION_ID = oldId;
+    rmSync(run, { recursive: true, force: true });
+  }
 });
 test('positive-gross-profit is explicit per run, keeps 99%, and binds the permit', () => {
   for (const parse of [parseArguments, parseClientArgs]) {

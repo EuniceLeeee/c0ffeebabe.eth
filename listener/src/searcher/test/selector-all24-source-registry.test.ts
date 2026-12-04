@@ -59,7 +59,13 @@ test("every swap/protocol selector family with discover.mjs + edge-discovery.jso
     const hasDiscover = existsSync(path.join(fullDir, "discover.mjs"));
     const hasEdgeJson = existsSync(path.join(fullDir, "edge-discovery.json"));
     if (!hasDiscover && !hasEdgeJson) continue;
-    assert.equal(hasDiscover && hasEdgeJson, true, `${dirName} must pair discover.mjs and edge-discovery.json`);
+    assert.equal(hasEdgeJson, true, `${dirName} must own edge-discovery.json`);
+    const edgeRule = JSON.parse(readFileSync(path.join(fullDir, "edge-discovery.json"), "utf8"));
+    assert.equal(
+      hasDiscover,
+      edgeRule.type === "familyModule",
+      `${dirName} discover.mjs presence must match rule.type === "familyModule"`,
+    );
 
     const selectorJsonPath = path.join(fullDir, `selector-${tag}.json`);
     assert.equal(existsSync(selectorJsonPath), true, `missing ${selectorJsonPath}`);

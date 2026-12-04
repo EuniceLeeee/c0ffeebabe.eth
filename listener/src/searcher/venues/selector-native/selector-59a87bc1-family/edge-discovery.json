@@ -1,7 +1,6 @@
 {
-  "type": "familyModule",
+  "type": "eventSwap",
   "source": {
-    "eventTopic0": "0x064fb1933e186be0b289a87e98518dc18cc9856ecbc9f1353d1a138ddf733ec5",
     "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
     "inputs": [
       "0x59a87bc1",
@@ -10,6 +9,41 @@
     ],
     "outputs": [
       "0x59a87bc1"
-    ]
+    ],
+    "event": {
+      "topic0": "0x064fb1933e186be0b289a87e98518dc18cc9856ecbc9f1353d1a138ddf733ec5",
+      "topicCount": 2,
+      "dataWords": 4,
+      "uintFields": {
+        "amtIn": "data0",
+        "amtOut": "data1"
+      }
+    },
+    "settlement": {
+      "in": {
+        "scope": "subtree",
+        "forbidZeroEmitter": false,
+        "from": "$sender",
+        "to": [
+          "$target",
+          "$zero"
+        ],
+        "amount": "$amtIn"
+      },
+      "out": {
+        "scope": "subtree",
+        "forbidZeroEmitter": false,
+        "from": [
+          "$target",
+          "$zero"
+        ],
+        "notTo": [
+          "$target",
+          "$zero"
+        ],
+        "amount": "$amtOut"
+      }
+    },
+    "evidence": "zero1-curve-buy"
   }
 }

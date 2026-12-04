@@ -151,8 +151,8 @@ async function loadW4Family(hex: string) {
   assert.deepEqual(generated, compiled, `selector-${hex}.json differs from split-source compilation`);
   const def = normalizeSelectorNativeExecutionDefinition(compiled);
   const entries = selectExecutionPrograms(def);
-  const discoverMod = await import(new URL("discover.mjs", familyUrl).href);
-  return { execSrc, idSrc, edgeDisc, ruleHash, def, entries, programSources, discover: discoverMod.discover };
+  const discoverMod = edgeDisc.type === "familyModule" ? await import(new URL("discover.mjs", familyUrl).href) : undefined;
+  return { execSrc, idSrc, edgeDisc, ruleHash, def, entries, programSources, discover: discoverMod?.discover };
 }
 
 function makeUniformEvidence(def: ReturnType<typeof normalizeSelectorNativeExecutionDefinition>) {

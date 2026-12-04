@@ -1,1 +1,79 @@
-{"type":"familyModule","source":{"eventTopic0":"0xd013ca23e77a65003c2c659c5442c00c805371b7fc1ebd4c206c41d1536bd90b","transferTopic":"0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef","inputs":["0x44ee1986","0x23b872dd","0xa9059cbb"],"outputs":["0x44ee1986"]}}
+{
+  "type": "eventSwap",
+  "source": {
+    "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+    "inputs": [
+      "0x44ee1986",
+      "0x23b872dd",
+      "0xa9059cbb"
+    ],
+    "outputs": [
+      "0x44ee1986"
+    ],
+    "call": {
+      "uintArgs": {
+        "calldataDx": {
+          "index": 2,
+          "optional": true
+        }
+      },
+      "addrArgs": {
+        "receiver": {
+          "index": 4,
+          "allowZero": true,
+          "optional": true,
+          "defaultRef": "$sender"
+        }
+      }
+    },
+    "event": {
+      "topic0": "0xd013ca23e77a65003c2c659c5442c00c805371b7fc1ebd4c206c41d1536bd90b",
+      "topicCount": 2,
+      "dataWords": 4,
+      "uintFields": {
+        "amountIn": "data1",
+        "amountOut": "data3"
+      }
+    },
+    "settlement": {
+      "order": "transfersBeforeEvent",
+      "in": {
+        "scope": "subtree",
+        "beforeEvent": true,
+        "tiers": [
+          {
+            "notFrom": "$zero",
+            "to": "$target",
+            "amount": "$amountIn"
+          },
+          {
+            "from": "$sender",
+            "to": "$target",
+            "amount": "$calldataDx"
+          }
+        ]
+      },
+      "out": {
+        "scope": "subtree",
+        "beforeEvent": true,
+        "tiers": [
+          {
+            "from": "$target",
+            "notTo": "$zero",
+            "amount": "$amountOut"
+          },
+          {
+            "notFrom": [
+              "$zero",
+              "$receiver"
+            ],
+            "to": "$receiver",
+            "notTo": "$zero",
+            "amount": "$amountOut"
+          }
+        ]
+      }
+    },
+    "evidence": "curve-token-exchange"
+  }
+}

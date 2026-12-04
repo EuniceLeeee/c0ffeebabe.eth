@@ -169,3 +169,109 @@ test('multi-topic eventTopics arrays are indexed in both familyDiscoveryCatalog 
   assert.equal(out[0].receiptIndices,'1');
  }finally{rmSync(tmp,{recursive:true,force:true});}
 });
+
+test('UniV2 0x022c0d9f declarative eventSwap: SHOGUN 3-leg Fee-on-Transfer output conservation separates poolOut vs receivedOut',()=>{
+ const v2Rule=JSON.parse(readFileSync(new URL('../listener/src/searcher/venues/selector-native/selector-022c0d9f-family/edge-discovery.json',import.meta.url),'utf8'));
+ const v2Abi=new Interface([
+  'function swap(uint256,uint256,address,bytes)',
+  'function transfer(address,uint256) returns(bool)',
+  'function transferFrom(address,address,uint256) returns(bool)',
+  'event Swap(address indexed sender,uint256 amount0In,uint256 amount1In,uint256 amount0Out,uint256 amount1Out,address indexed to)',
+  'event Transfer(address indexed from,address indexed to,uint256 amt)',
+ ]);
+ const shogun=A(21),weth=A(22),feeSink=A(23),pool=A(24),recipient=A(25);
+ const swapCall=v2Abi.encodeFunctionData('swap',[0n,1000n,recipient,'0x']);
+ const outTransfer=v2Abi.encodeFunctionData('transfer',[recipient,1000n]);
+ const inTransfer=v2Abi.encodeFunctionData('transfer',[pool,500n]);
+ const frames=[
+  f('',payer,router,'0x38ed1739'),
+  f('0',router,weth,inTransfer),
+  f('1',router,pool,swapCall),
+  f('1,0',pool,shogun,outTransfer),
+ ];
+ const logs=[
+  {idx:10,emitter:weth,...v2Abi.encodeEventLog(v2Abi.getEvent('Transfer'),[router,pool,500n])},
+  {idx:11,emitter:shogun,...v2Abi.encodeEventLog(v2Abi.getEvent('Transfer'),[pool,zero,20n])},
+  {idx:12,emitter:shogun,...v2Abi.encodeEventLog(v2Abi.getEvent('Transfer'),[pool,feeSink,30n])},
+  {idx:13,emitter:shogun,...v2Abi.encodeEventLog(v2Abi.getEvent('Transfer'),[pool,recipient,950n])},
+  {idx:14,emitter:pool,...v2Abi.encodeEventLog(v2Abi.getEvent('Swap'),[router,500n,0n,0n,1000n,recipient])},
+ ];
+ const edges=discoverFamilyEventEdges(frames,logs,{'0x022c0d9f':v2Rule},{});
+ assert.equal(edges.length,1);
+ assert.equal(edges[0].tokenIn,weth);
+ assert.equal(edges[0].tokenOut,shogun);
+ assert.equal(edges[0].amountVenueInRaw,'500');
+ assert.equal(edges[0].amountPayerInRaw,'500');
+ assert.equal(edges[0].amountPoolOutRaw,'1000');
+ assert.equal(edges[0].amountReceivedOutRaw,'950');
+ assert.equal(edges[0].receiptIndices,'10,11,12,13,14');
+});
+
+test('UniV2 0x022c0d9f negative: two swaps on same pool in same tx cannot cross-claim split Transfer logs across different outCall frames',()=>{
+ const v2Rule=JSON.parse(readFileSync(new URL('../listener/src/searcher/venues/selector-native/selector-022c0d9f-family/edge-discovery.json',import.meta.url),'utf8'));
+ const v2Abi=new Interface([
+  'function swap(uint256,uint256,address,bytes)',
+  'function transfer(address,uint256) returns(bool)',
+  'event Swap(address indexed sender,uint256 amount0In,uint256 amount1In,uint256 amount0Out,uint256 amount1Out,address indexed to)',
+  'event Transfer(address indexed from,address indexed to,uint256 amt)',
+ ]);
+ const shogun=A(21),weth=A(22),feeSink=A(23),pool=A(24),recipient=A(25);
+ const swapCall=v2Abi.encodeFunctionData('swap',[0n,1000n,recipient,'0x']);
+ const outTransfer=v2Abi.encodeFunctionData('transfer',[recipient,1000n]);
+ const inTransfer=v2Abi.encodeFunctionData('transfer',[pool,500n]);
+ // Each outCall emits only a partial Transfer (400 in swap1, 600 in swap2); even though 400+600=1000 tx-wide, neither outCall conserves 1000!
+ const frames=[
+  f('',payer,router,'0x38ed1739'),
+  f('0',router,weth,inTransfer),
+  f('1',router,pool,swapCall),
+  f('1,0',pool,shogun,outTransfer),
+  f('2',router,weth,inTransfer),
+  f('3',router,pool,swapCall),
+  f('3,0',pool,shogun,outTransfer),
+ ];
+ const logs=[
+  {idx:10,emitter:weth,...v2Abi.encodeEventLog(v2Abi.getEvent('Transfer'),[router,pool,500n])},
+  {idx:11,emitter:shogun,...v2Abi.encodeEventLog(v2Abi.getEvent('Transfer'),[pool,feeSink,400n])},
+  {idx:12,emitter:pool,...v2Abi.encodeEventLog(v2Abi.getEvent('Swap'),[router,500n,0n,0n,1000n,recipient])},
+  {idx:20,emitter:weth,...v2Abi.encodeEventLog(v2Abi.getEvent('Transfer'),[router,pool,500n])},
+  {idx:21,emitter:shogun,...v2Abi.encodeEventLog(v2Abi.getEvent('Transfer'),[pool,recipient,600n])},
+  {idx:22,emitter:pool,...v2Abi.encodeEventLog(v2Abi.getEvent('Swap'),[router,500n,0n,0n,1000n,recipient])},
+ ];
+ assert.deepEqual(discoverFamilyEventEdges(frames,logs,{'0x022c0d9f':v2Rule},{}),[]);
+});
+
+test('UniV2 0x022c0d9f input Fee-on-Transfer: separates amountVenueInRaw (pool net received) vs amountPayerInRaw (payer gross debit)',()=>{
+ const v2Rule=JSON.parse(readFileSync(new URL('../listener/src/searcher/venues/selector-native/selector-022c0d9f-family/edge-discovery.json',import.meta.url),'utf8'));
+ const v2Abi=new Interface([
+  'function swap(uint256,uint256,address,bytes)',
+  'function transfer(address,uint256) returns(bool)',
+  'function transferFrom(address,address,uint256) returns(bool)',
+  'event Swap(address indexed sender,uint256 amount0In,uint256 amount1In,uint256 amount0Out,uint256 amount1Out,address indexed to)',
+  'event Transfer(address indexed from,address indexed to,uint256 amt)',
+ ]);
+ const fotIn=A(31),weth=A(32),treasury=A(33),pool=A(34),recipient=A(35);
+ const pullIn=v2Abi.encodeFunctionData('transferFrom',[payer,pool,1000n]);
+ const swapCall=v2Abi.encodeFunctionData('swap',[0n,500n,recipient,'0x']);
+ const outTransfer=v2Abi.encodeFunctionData('transfer',[recipient,500n]);
+ const frames=[
+  f('',payer,router,'0x5c11d795'),
+  f('0',router,fotIn,pullIn),
+  f('1',router,pool,swapCall),
+  f('1,0',pool,weth,outTransfer),
+ ];
+ const logs=[
+  {idx:10,emitter:fotIn,...v2Abi.encodeEventLog(v2Abi.getEvent('Transfer'),[payer,treasury,40n])},
+  {idx:11,emitter:fotIn,...v2Abi.encodeEventLog(v2Abi.getEvent('Transfer'),[payer,pool,960n])},
+  {idx:12,emitter:weth,...v2Abi.encodeEventLog(v2Abi.getEvent('Transfer'),[pool,recipient,500n])},
+  {idx:13,emitter:pool,...v2Abi.encodeEventLog(v2Abi.getEvent('Swap'),[router,960n,0n,0n,500n,recipient])},
+ ];
+ const edges=discoverFamilyEventEdges(frames,logs,{'0x022c0d9f':v2Rule},{});
+ assert.equal(edges.length,1);
+ assert.equal(edges[0].tokenIn,fotIn);
+ assert.equal(edges[0].tokenOut,weth);
+ assert.equal(edges[0].amountVenueInRaw,'960');
+ assert.equal(edges[0].amountPayerInRaw,'1000');
+ assert.equal(edges[0].amountPoolOutRaw,'500');
+ assert.equal(edges[0].amountReceivedOutRaw,'500');
+ assert.equal(edges[0].receiptIndices,'11,12,13');
+});

@@ -17,9 +17,9 @@ import { createServer as createNetServer } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import { deserialize, serialize } from "node:v8";
-import { gunzipSync } from "node:zlib";
-import { Interface, JsonRpcProvider, getAddress, getBytes, keccak256, toBeHex, toUtf8Bytes } from "ethers";
+import { deserialize } from "node:v8";
+import { Interface, JsonRpcProvider, VoidSigner, getAddress, getBytes, keccak256, toBeHex, toUtf8Bytes } from "ethers";
+import { recordAlchemyJsonRpcPayload } from "../../shared/state/alchemy-rpc-meter.js";
 import {
   buildExecuteCalldata,
   buildRawExecuteCalldata,
@@ -37,17 +37,28 @@ import {
   type EffectiveMidReplayState,
   type EffectiveMidSnapshot,
 } from "../blockscan-effective-mid.js";
-import type { StartupContinuationState } from "../blockscan-startup-execution-preflight.js";
+import { initEvents } from "../events.js";
+import { createBundleRouter } from "../execution/bundle-router.js";
+import { SubmissionCoordinator } from "../execution/submission-coordinator.js";
 import {
   LIVE_PRICE_PRODUCER_RESERVED,
   LIVE_PRICE_TRANSPORT_CAPACITY,
   LIVE_SQL_MAX_INPUT_PATH_HOPS,
   LIVE_STARTUP_REVERT_FILTER_DEFAULT,
-  buildLiveSqlEffectiveMidSnapshot,
   buildPriorTokenEdgesForSnapshotRestore,
   computeIncrementalPriceRefreshTargets,
   resolveLiveStartupRevertFilter,
 } from "../live-sql-pricing-admission.js";
+import { TemplatePlanner } from "../planner/planner.js";
+import { createProfitTokenValuation } from "../profit-token-valuation.js";
+import {
+  assembleLiveBlockScanRuntime,
+  assertIsolatedRuntimeDirs,
+  resolveBlockScanAtomicPolicy,
+  type AcceptanceIncrementalResumeSpec,
+  type IsolatedRuntimeDirs,
+  type StageBProbeSession,
+} from "../runtime/live-blockscan-runtime.js";
 import {
   classifyAllSelectorCensus,
   formatStage0SelectorAnalysisReport,
@@ -95,6 +106,7 @@ import { runPhysicalParityParquetScan, type PhysicalSelectorCensusEntry } from "
 import { createNodeFundingCache, NodeInputFunding } from "../simulator/node-input-funding.js";
 import type { SqlPriceEdge } from "../sql-edge-price-index.js";
 import { runIncrementalExport, streamJsonArray } from "../sql-incremental-window-cli.js";
+import { assertReadyInputContainedInRoot } from "../sql-live-intake.js";
 import { sqlSourceTemplateVariantId } from "../sql-trial-variant.js";
 import { createStrictCentralAdapterRuntime } from "../strict-central-adapter-runtime.js";
 import type { CanonicalSource } from "../venues/adapter-request-program.js";
@@ -211,7 +223,7 @@ export interface AcceptanceTableBundle {
   readonly exclusionStore: QuotedEdgeExclusionStore;
   readonly witnessSourceStore?: WitnessSourceStore;
   readonly classifier?: OnChainClassifier;
-  readonly destroy?: () => void;
+  readonly destroy?: () => void | Promise<void>;
 }
 
 export interface PrefixReplayWitnessInput {
@@ -306,15 +318,6 @@ function readChecksummedV8<T>(filePath: string): T {
     `acceptance price table checksum mismatch: ${filePath}`,
   );
   return deserialize(bytes.subarray(65)) as T;
-}
-
-function writeChecksummedV8(filePath: string, value: unknown): void {
-  mkdirSync(dirname(filePath), { recursive: true });
-  const payload = serialize(value);
-  const digest = sha256Hex(payload);
-  const tmp = `${filePath}.tmp.${process.pid}.${randomUUID()}`;
-  writeFileSync(tmp, Buffer.concat([Buffer.from(digest + "\n", "utf8"), payload]), { mode: 0o644 });
-  renameSync(tmp, filePath);
 }
 
 export function loadFamilyDefinitionFromDisk(family: AdaptedSelectorFamilyInfo): SelectorNativeExecutionDefinition {
@@ -438,44 +441,21 @@ function loadTxCountsMap(txCountsPath: string): Map<string, PhysicalSelectorCens
   return out;
 }
 
-function loadEdgesOfflineFromDir(edgesDir: string): {
-  readonly edges: readonly SqlPriceEdge[];
-  readonly txCountsBySelector: ReadonlyMap<string, PhysicalSelectorCensusEntry>;
-  readonly fromBlock: number;
-  readonly toBlock: number;
-  readonly cutoffHash: string;
-} {
+async function loadVerifiedAcceptanceSqlTables(
+  edgesDir: string,
+  liveModules: LiveSqlModules,
+) {
   const sqlInputPath = join(edgesDir, "sql-live-input.json");
-  assert(existsSync(sqlInputPath), `missing acceptance edges table sql-live-input.json at ${edgesDir}`);
-  const sqlInput = JSON.parse(readFileSync(sqlInputPath, "utf8")) as {
-    swaps: { manifest: string; fromBlock: number; toBlock: number; cutoffHash: string };
-  };
-  const manifestPath = resolve(edgesDir, sqlInput.swaps.manifest);
-  const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
-    edgesFile?: string;
-    fromBlock: number;
-    toBlock: number;
-    cutoffHash: string;
-  };
-  const candPath = resolve(dirname(manifestPath), manifest.edgesFile ?? "candidate-instances.ndjson.gz");
-  const rawBytes = readFileSync(candPath);
-  const data = candPath.endsWith(".gz") ? gunzipSync(rawBytes) : rawBytes;
-  const edges: SqlPriceEdge[] = [];
-  for (let start = 0; start < data.length; ) {
-    const nl = data.indexOf(10, start);
-    const end = nl < 0 ? data.length : nl;
-    const line = data.toString("utf8", start, end).trim();
-    start = end + 1;
-    if (line) edges.push(JSON.parse(line) as SqlPriceEdge);
-  }
+  assertReadyInputContainedInRoot(sqlInputPath, edgesDir);
+  const sqlPin = sha256Hex(readFileSync(sqlInputPath));
+  const loaded = await liveModules.loadLiveSqlTables(sqlInputPath, sqlPin);
   const countsPath = join(edgesDir, "selector-tx-counts.json");
   assert(existsSync(countsPath), `missing selector-tx-counts.json at ${edgesDir}`);
   return {
-    edges,
+    ...loaded,
+    sqlInputPath,
+    sqlPin,
     txCountsBySelector: loadTxCountsMap(countsPath),
-    fromBlock: manifest.fromBlock ?? sqlInput.swaps.fromBlock,
-    toBlock: manifest.toBlock ?? sqlInput.swaps.toBlock,
-    cutoffHash: (manifest.cutoffHash ?? sqlInput.swaps.cutoffHash).toLowerCase(),
   };
 }
 
@@ -512,7 +492,7 @@ function continuationToQuotedRows(
   }
   return {
     source: snapshot.source,
-    maxInputPathHops: snapshot.maxInputPathHops ?? 6,
+    maxInputPathHops: snapshot.maxInputPathHops ?? ACCEPTANCE_MAX_INPUT_PATH_HOPS,
     referenceWethInput: snapshot.referenceWethInput ?? 20_000_000_000_000_000n,
     entryTokens: new Set((snapshot.entryTokens ?? [WETH_ADDRESS]).map((t) => t.toLowerCase())),
     quotedRows,
@@ -605,55 +585,272 @@ export const ACCEPTANCE_PRICE_PRODUCER_RESERVED = LIVE_PRICE_PRODUCER_RESERVED;
 export const resolveAcceptanceStartupRevertFilter = resolveLiveStartupRevertFilter;
 export { buildPriorTokenEdgesForSnapshotRestore };
 
-async function buildLivePricesUsingModules(input: {
+function resolveAcceptanceLiveDirs(layout: AcceptanceLayout): {
+  readonly dirs: IsolatedRuntimeDirs;
+  readonly continuationDir: string;
+  readonly startupCacheDir: string;
+  readonly emptyStaticBindingsDir: string;
+} {
+  const dirs = assertIsolatedRuntimeDirs({
+    readyDir: resolve(layout.edgesDir),
+    stateDir: resolve(join(layout.pricesDir, "live-state")),
+    logsDir: resolve(join(layout.root, "logs")),
+  });
+  return {
+    dirs,
+    continuationDir: join(dirs.stateDir, "continuation"),
+    startupCacheDir: join(dirs.stateDir, "startup-cache"),
+    emptyStaticBindingsDir: join(dirs.stateDir, "empty-static-bindings"),
+  };
+}
+
+function ensurePrivateDir(dirPath: string): void {
+  mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+  chmodSync(dirPath, 0o700);
+}
+
+interface WarmedAcceptanceLiveHandle {
+  readonly snapshot: EffectiveMidSnapshot;
+  readonly openStageBProbeSession: (
+    source: CanonicalSource,
+    control?: { readonly signal?: AbortSignal; readonly deadlineAtMs?: number },
+  ) => Promise<StageBProbeSession>;
+  close(): Promise<void>;
+}
+
+async function warmAcceptancePricesViaLiveRuntime(input: {
   readonly layout: AcceptanceLayout;
-  readonly edges: readonly SqlPriceEdge[];
-  readonly fundingAssets: Awaited<ReturnType<LiveSqlModules["loadLiveSqlTables"]>>["fundingAssets"];
-  readonly fundingTableSha256: string;
-  readonly swapTableSha256: string;
-  readonly source: CanonicalSource;
+  readonly anchorBlock: number;
   readonly rpcUrl: string;
   readonly executor: string;
   readonly transactionOrigin: string;
-  readonly previousSnapshot?: EffectiveMidSnapshot;
-  readonly touchedStateKeys?: ReadonlySet<string>;
-  readonly requireFreshEdgeIds?: ReadonlySet<string>;
-  readonly changedSelectors?: ReadonlySet<string>;
-  readonly selectorDefinitions: ReadonlyMap<string, SelectorNativeExecutionDefinition>;
   readonly programBindings: SelectorProgramBindingStore;
-}): Promise<{ readonly snapshot: EffectiveMidSnapshot; readonly replayState: EffectiveMidReplayState }> {
-  const effectivePreflightFile = join(input.layout.pricesDir, "effective-preflight.v8");
-  let previousPreflightContinuation: StartupContinuationState | undefined;
-  if (input.previousSnapshot !== undefined && existsSync(effectivePreflightFile)) {
-    try {
-      previousPreflightContinuation = readChecksummedV8<StartupContinuationState>(effectivePreflightFile);
-    } catch {
-      // Ignore stale or corrupted preflight cache and fall back to fresh verification
-    }
+  readonly acceptanceIncrementalResume?: AcceptanceIncrementalResumeSpec;
+}): Promise<WarmedAcceptanceLiveHandle> {
+  const { dirs, continuationDir, startupCacheDir, emptyStaticBindingsDir } =
+    resolveAcceptanceLiveDirs(input.layout);
+  ensurePrivateDir(dirs.logsDir);
+  ensurePrivateDir(dirs.stateDir);
+  ensurePrivateDir(continuationDir);
+  ensurePrivateDir(startupCacheDir);
+  ensurePrivateDir(emptyStaticBindingsDir);
+
+  const sqlInputPath = join(dirs.readyDir, "sql-live-input.json");
+  const sqlPin = sha256Hex(readFileSync(sqlInputPath));
+  const transportCapRaw = Number(process.env.MEV_ACCEPTANCE_PRICE_TRANSPORT_CONCURRENCY ?? "");
+  const transportCap =
+    Number.isInteger(transportCapRaw) && transportCapRaw >= 8
+      ? String(transportCapRaw)
+      : process.env.SEARCHER_RPC_TRANSPORT_MAX_CONCURRENCY ?? String(LIVE_PRICE_TRANSPORT_CAPACITY);
+
+  const eventsPath = join(dirs.logsDir, "events.jsonl");
+  const topologyCachePath = join(dirs.stateDir, "sql-topology-cache.json");
+  const prevProcessEnv = new Map<string, string | undefined>();
+  const scopedProcessOverrides: Record<string, string> = {
+    SEARCHER_DRY_RUN: "1",
+    SEARCHER_SUBMIT: "0",
+    SEARCHER_BLOCKSCAN_SUBMIT: "0",
+    SEARCHER_BLOCKSCAN_FINAL_SIM_METHOD:
+      process.env.SEARCHER_BLOCKSCAN_FINAL_SIM_METHOD ?? "eth_simulateV1",
+    SEARCHER_STARTUP_BATCH_PROBE: process.env.SEARCHER_STARTUP_BATCH_PROBE ?? "1",
+    SEARCHER_STARTUP_BATCH_HOT_ITEMS_PER_CALL:
+      process.env.SEARCHER_STARTUP_BATCH_HOT_ITEMS_PER_CALL ?? "10",
+    SEARCHER_BLOCKSCAN_STARTUP_RPC_BATCH_SIZE:
+      process.env.SEARCHER_BLOCKSCAN_STARTUP_RPC_BATCH_SIZE ?? "256",
+    SEARCHER_BLOCKSCAN_STARTUP_RPC_BATCH_CONCURRENCY:
+      process.env.SEARCHER_BLOCKSCAN_STARTUP_RPC_BATCH_CONCURRENCY ?? "16",
+    SEARCHER_EVENTS_PATH: eventsPath,
+    SEARCHER_SQL_TOPOLOGY_CACHE_FILE: topologyCachePath,
+  };
+  for (const [k, v] of Object.entries(scopedProcessOverrides)) {
+    prevProcessEnv.set(k, process.env[k]);
+    process.env[k] = v;
   }
-  const built = await buildLiveSqlEffectiveMidSnapshot({
-    edges: input.edges,
-    fundingAssets: input.fundingAssets,
-    fundingTableSha256: input.fundingTableSha256,
-    swapTableSha256: input.swapTableSha256,
-    source: input.source,
-    rpcUrl: input.rpcUrl,
-    executor: input.executor,
-    transactionOrigin: input.transactionOrigin,
-    previousSnapshot: input.previousSnapshot,
-    previousPreflightContinuation,
-    touchedStateKeys: input.touchedStateKeys,
-    requireFreshEdgeIds: input.requireFreshEdgeIds,
-    changedSelectors: input.changedSelectors,
-    selectorDefinitions: input.selectorDefinitions,
-    programBindings: input.programBindings,
-    admitCandidateSelectors: true,
-    logPrefix: "[accept/prices]",
+
+  const stateBatchConc = Number(process.env.SEARCHER_BLOCKSCAN_STATE_RPC_BATCH_CONCURRENCY ?? "8");
+  const defaultExactBatchConc = Number(
+    process.env.SEARCHER_BLOCKSCAN_EXACT_RPC_BATCH_CONCURRENCY ?? "36",
+  );
+  const exactBatchConc = String(
+    Math.max(defaultExactBatchConc, Math.max(1, Number(transportCap) - stateBatchConc)),
+  );
+
+  const runEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    SEARCHER_DRY_RUN: "1",
+    SEARCHER_SUBMIT: "0",
+    SEARCHER_BLOCKSCAN_SUBMIT: "0",
+    SEARCHER_DRY_RUN_BOTVM_CODE_OVERRIDE: "1",
+    SEARCHER_ENABLE_BLOCK_SCAN: "1",
+    SEARCHER_ENABLE_BACKRUN: "0",
+    SEARCHER_ENABLE_MEMPOOL: "0",
+    SEARCHER_ENABLE_MEV_SHARE: "0",
+    SEARCHER_ENABLE_HASH_ONLY: "0",
+    SEARCHER_LIVE_BACKEND: process.env.SEARCHER_LIVE_BACKEND ?? "rpc",
+    SEARCHER_BLOCKSCAN_ENUMERATION_BACKEND:
+      process.env.SEARCHER_BLOCKSCAN_ENUMERATION_BACKEND ?? "typescript",
+    SEARCHER_BLOCKSCAN_ENUMERATION_METHOD:
+      process.env.SEARCHER_BLOCKSCAN_ENUMERATION_METHOD ?? "joint-dfs",
+    SEARCHER_BLOCKSCAN_FINAL_SIM_METHOD:
+      process.env.SEARCHER_BLOCKSCAN_FINAL_SIM_METHOD ?? "eth_simulateV1",
+    SEARCHER_EAGER_STATE_BACKEND: process.env.SEARCHER_EAGER_STATE_BACKEND ?? "0",
+    SEARCHER_BLOCKSCAN_EAGER_STATE_BACKEND:
+      process.env.SEARCHER_BLOCKSCAN_EAGER_STATE_BACKEND ?? "0",
+    SEARCHER_BLOCKSCAN_STATE_RPC_BATCH_CONCURRENCY: String(stateBatchConc),
+    SEARCHER_BLOCKSCAN_EXACT_RPC_BATCH_CONCURRENCY: exactBatchConc,
+    SEARCHER_BLOCKSCAN_SINGLE_FUNDING_ENABLED:
+      process.env.SEARCHER_BLOCKSCAN_SINGLE_FUNDING_ENABLED ?? "1",
+    SEARCHER_BLOCKSCAN_ACTIVITY_MODE: process.env.SEARCHER_BLOCKSCAN_ACTIVITY_MODE ?? "logs",
+    SEARCHER_RPC_THROTTLE_RETRIES_AT_ONE:
+      process.env.SEARCHER_RPC_THROTTLE_RETRIES_AT_ONE ?? "20",
+    SEARCHER_RPC_THROTTLE_MAX_DELAY_MS:
+      process.env.SEARCHER_RPC_THROTTLE_MAX_DELAY_MS ?? "8000",
+    SEARCHER_READY_ROOT: dirs.readyDir,
+    SEARCHER_SQL_LIVE_INPUT_PATH: sqlInputPath,
+    SEARCHER_SQL_LIVE_INPUT_SHA256: sqlPin,
+    SEARCHER_DISCOVERY_TO_BLOCK: String(input.anchorBlock),
+    SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER:
+      process.env.SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER ??
+      (LIVE_STARTUP_REVERT_FILTER_DEFAULT ? "1" : "0"),
+    SEARCHER_BLOCKSCAN_STARTUP_PREWARM_BUDGET_MS:
+      process.env.SEARCHER_BLOCKSCAN_STARTUP_PREWARM_BUDGET_MS ?? String(120 * 60 * 1000),
+    SEARCHER_BLOCKSCAN_STARTUP_CATCHUP_SOURCE: "rpc",
+    SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR: continuationDir,
+    SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_ENABLED: input.acceptanceIncrementalResume ? "1" : "0",
+    SEARCHER_BLOCKSCAN_STARTUP_CACHE_DIR: startupCacheDir,
+    SEARCHER_SQL_TOPOLOGY_CACHE_FILE: topologyCachePath,
+    SEARCHER_EVENTS_PATH: eventsPath,
+    SEARCHER_BLOCKSCAN_ROUTE_EVENTS_PATH: join(dirs.logsDir, "routes.jsonl"),
+    SEARCHER_SIM_REVERT_DIAGNOSTICS_PATH: join(dirs.logsDir, "sim-reverts.jsonl"),
+    SEARCHER_RPC_TRANSPORT_MAX_CONCURRENCY: transportCap,
+    SEARCHER_BLOCKSCAN_EFFECTIVE_WETH_INPUT:
+      process.env.SEARCHER_BLOCKSCAN_EFFECTIVE_WETH_INPUT ?? "0.02",
+  };
+  delete runEnv.SEARCHER_PROTOCOL_ACCEPTANCE_RECEIPT_PATH;
+  delete runEnv.SEARCHER_SQL_NATIVE_RESUME_REVIEW;
+  delete runEnv.SEARCHER_SQL_NATIVE_RESUME_REVIEW_SHA256;
+
+  const restoreScopedEnv = () => {
+    for (const [k, v] of prevProcessEnv) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  };
+
+  return withProgramBindingStore(input.programBindings, async () => {
+    const provider = new JsonRpcProvider(input.rpcUrl);
+    const origSend = provider._send.bind(provider);
+    provider._send = (payload) => {
+      recordAlchemyJsonRpcPayload(payload, input.rpcUrl);
+      return origSend(payload);
+    };
+    const wallet = new VoidSigner(getAddress(input.transactionOrigin), provider);
+    const defaultGasUsed = 12_000_000;
+    const atomicPolicy = resolveBlockScanAtomicPolicy(runEnv);
+    const bundleRouter = createBundleRouter({
+      dryRun: true,
+      enforceDryRunEconomics: true,
+      wallet,
+      provider,
+      botvmAddress: getAddress(input.executor),
+      defaultGasUsed,
+      bribePaymentMode: atomicPolicy.bribePaymentMode,
+    });
+    const submissionCoordinator = new SubmissionCoordinator({ blockscanPreemptMarginBps: 0 });
+    const profitTokenValuation = createProfitTokenValuation();
+    const sharedPlanner = new TemplatePlanner();
+    sharedPlanner.setProfitTokenValuation(profitTokenValuation);
+    const eventContext = initEvents(eventsPath);
+    const runtimeAbort = new AbortController();
+    let shuttingDown = false;
+    let fatalReason: unknown = null;
+    const requestRuntimeStop = Object.freeze({
+      fatal(reason: { readonly kind: string }): void {
+        shuttingDown = true;
+        fatalReason ??= new Error(`simulation fatal: ${reason.kind}`);
+        if (!runtimeAbort.signal.aborted) runtimeAbort.abort(fatalReason);
+      },
+      installDrain(): void {},
+      shutdown(): void {
+        shuttingDown = true;
+        if (!runtimeAbort.signal.aborted) runtimeAbort.abort(new Error("acceptance warm shutdown"));
+      },
+      fail(error: Error): void {
+        shuttingDown = true;
+        fatalReason ??= error;
+        if (!runtimeAbort.signal.aborted) runtimeAbort.abort(error);
+      },
+    });
+
+    let runtime: Awaited<ReturnType<typeof assembleLiveBlockScanRuntime>> | undefined;
+    try {
+      runtime = await assembleLiveBlockScanRuntime({
+        env: runEnv,
+        dirs,
+        provider,
+        rpcUrl: input.rpcUrl,
+        botvmAddress: input.executor,
+        walletAddress: wallet.address,
+        defaultGasUsed,
+        atomicPolicy,
+        profitTokenValuation,
+        sharedPlanner,
+        bundleRouter,
+        submissionCoordinator,
+        eventContext,
+        runtimeAbort,
+        requestRuntimeStop,
+        onSimulationFatal: (reason) => requestRuntimeStop.fatal(reason),
+        isShuttingDown: () => shuttingDown,
+        discoveryAnchorBlock: input.anchorBlock,
+        allowDiscoveryWindowAfterAnchor: true,
+        historicalReadOnly: true,
+        dryRunRecordOnly: true,
+        priceWarmOnly: true,
+        admitCandidateSelectors: true,
+        ...(input.acceptanceIncrementalResume
+          ? { acceptanceIncrementalResume: input.acceptanceIncrementalResume }
+          : {}),
+      });
+      const warmSummary = await runtime.warm(input.anchorBlock);
+      if (fatalReason) throw fatalReason;
+      for (const legacyFile of [
+        input.layout.effectiveSnapshotFile,
+        input.layout.effectiveReplayFile,
+        join(input.layout.pricesDir, "effective-preflight.v8"),
+      ]) {
+        rmSync(legacyFile, { force: true });
+      }
+      const activeRuntime = runtime;
+      let closed = false;
+      return {
+        snapshot: warmSummary.effectiveSnapshot,
+        openStageBProbeSession: (source, control) =>
+          withProgramBindingStore(input.programBindings, () =>
+            activeRuntime.openStageBProbeSession(source, control),
+          ),
+        async close(): Promise<void> {
+          if (closed) return;
+          closed = true;
+          shuttingDown = true;
+          if (!runtimeAbort.signal.aborted) runtimeAbort.abort(new Error("acceptance finished"));
+          try {
+            await activeRuntime.shutdown().catch(() => {});
+            provider.destroy();
+          } finally {
+            restoreScopedEnv();
+          }
+        },
+      };
+    } catch (err) {
+      shuttingDown = true;
+      if (!runtimeAbort.signal.aborted) runtimeAbort.abort(err);
+      await runtime?.shutdown().catch(() => {});
+      provider.destroy();
+      restoreScopedEnv();
+      throw err;
+    }
   });
-  writeChecksummedV8(input.layout.effectiveSnapshotFile, built.snapshot);
-  writeChecksummedV8(input.layout.effectiveReplayFile, built.replayState);
-  writeChecksummedV8(effectivePreflightFile, built.preflightContinuation);
-  return { snapshot: built.snapshot, replayState: built.replayState };
 }
 
 function createHistoricalBackrunProbe(
@@ -783,9 +980,9 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
 
         if (discoveryChanged.length > 0 || hasParquetDelta) {
           if (hasParquetDelta && discoveryChanged.length === 0) {
-            const priorOffline = loadEdgesOfflineFromDir(input.layout.edgesDir);
+            const priorVerified = await loadVerifiedAcceptanceSqlTables(input.layout.edgesDir, liveModules);
             priorEdgeIdSet = new Set(
-              priorOffline.edges
+              priorVerified.edges
                 .filter((e) => adaptedSelectorSet.has(e.selector.toLowerCase()))
                 .map((e) => e.candidateInstanceKey),
             );
@@ -835,15 +1032,13 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
         }
       }
 
-      const sqlInputPath = join(input.layout.edgesDir, "sql-live-input.json");
-      const sqlPin = sha256Hex(readFileSync(sqlInputPath));
-      const loadedOffline = loadEdgesOfflineFromDir(input.layout.edgesDir);
-      const edges = loadedOffline.edges.filter((e) => adaptedSelectorSet.has(e.selector.toLowerCase()));
+      const verifiedTables = await loadVerifiedAcceptanceSqlTables(input.layout.edgesDir, liveModules);
+      const edges = verifiedTables.edges.filter((e) => adaptedSelectorSet.has(e.selector.toLowerCase()));
       const deltaNewEdgeIds =
         priorEdgeIdSet !== null
           ? new Set(edges.filter((e) => !priorEdgeIdSet!.has(e.candidateInstanceKey)).map((e) => e.candidateInstanceKey))
           : undefined;
-      const txCountsBySelector = loadedOffline.txCountsBySelector;
+      const txCountsBySelector = verifiedTables.txCountsBySelector;
       const edgeById = new Map(edges.map((e) => [e.candidateInstanceKey, e]));
       const selectorDefinitions = loadAdaptedDefinitionsMap(input.families, liveModules.sqlSelectorModules);
       const programBindings = new SelectorProgramBindingStore({
@@ -855,25 +1050,22 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
       const witnessSourceStore = new WitnessSourceStore(input.layout.witnessSourcesDir);
 
       let continuation: OfflineContinuationSnapshot;
-      let fundingAssets: Awaited<ReturnType<LiveSqlModules["loadLiveSqlTables"]>>["fundingAssets"] = [];
-      let fundingTableSha256 = "";
-
-      if (existsSync(input.layout.effectiveSnapshotFile) && existsSync(input.layout.effectiveReplayFile)) {
-        const snapshot = readChecksummedV8<EffectiveMidSnapshot>(input.layout.effectiveSnapshotFile);
-        const replayState = readChecksummedV8<EffectiveMidReplayState>(input.layout.effectiveReplayFile);
-        const liveLoaded = await liveModules.loadLiveSqlTables(sqlInputPath, sqlPin).catch(() => null);
-        if (liveLoaded) {
-          fundingAssets = liveLoaded.fundingAssets;
-          fundingTableSha256 = liveLoaded.fundingTableSha256;
-        }
-        const priorTokenEdges = buildPriorTokenEdgesForSnapshotRestore(
-          snapshot,
-          replayState,
-          edgeById,
-          (sel) => liveModules.sqlSelectorModules.get(sel)?.definition.domain === "credit",
-        );
-        restoreEffectiveMidReplayState(snapshot, replayState, priorTokenEdges, WETH_ADDRESS);
-        const changedSet = new Set(pricingChanged.map((s) => s.toLowerCase()));
+      const fundingAssets = verifiedTables.fundingAssets;
+      const fundingTableSha256 = verifiedTables.fundingTableSha256;
+      const { continuationDir: liveContinuationDir, dirs: liveDirs } = resolveAcceptanceLiveDirs(input.layout);
+      const prevTopologyCacheFile = process.env.SEARCHER_SQL_TOPOLOGY_CACHE_FILE;
+      process.env.SEARCHER_SQL_TOPOLOGY_CACHE_FILE = join(liveDirs.stateDir, "sql-topology-cache.json");
+      let restoredTopologyEnv = false;
+      const restoreTopologyEnv = () => {
+        if (restoredTopologyEnv) return;
+        restoredTopologyEnv = true;
+        if (prevTopologyCacheFile === undefined) delete process.env.SEARCHER_SQL_TOPOLOGY_CACHE_FILE;
+        else process.env.SEARCHER_SQL_TOPOLOGY_CACHE_FILE = prevTopologyCacheFile;
+      };
+      let warmedLive: WarmedAcceptanceLiveHandle | undefined;
+      let rpcCtx: Awaited<ReturnType<typeof createRpcOnChainClassifier>> | undefined;
+      const changedSet = new Set(pricingChanged.map((s) => s.toLowerCase()));
+      const computeExtraRefreshForSnapshot = (snapshot: EffectiveMidSnapshot) => {
         const isExcludedFn = (e: SqlPriceEdge): boolean => {
           const def = selectorDefinitions.get(e.selector.toLowerCase());
           return def
@@ -885,19 +1077,13 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
               )
             : false;
         };
-        const {
-          touchedStateKeys,
-          requireFreshEdgeIds,
-          newEdgeCount,
-          recoveredPoisonedCount: baseRecoveredCount,
-          removedEdgeCount,
-        } = computeIncrementalPriceRefreshTargets({
+        const base = computeIncrementalPriceRefreshTargets({
           edges,
           snapshot,
           changedSelectors: changedSet,
           isEdgeExcluded: isExcludedFn,
         });
-        let recoveredPoisonedCount = baseRecoveredCount;
+        let recoveredPoisonedCount = base.recoveredPoisonedCount;
         const priorReceiptForPriceHeal = readAcceptanceReceipt(input.layout.receiptFile);
         if (priorReceiptForPriceHeal && priorReceiptForPriceHeal.tableAnchorBlock === snapshot.source.number) {
           const g2FailedSels = new Set<string>();
@@ -915,8 +1101,8 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
                 r &&
                 ((r.status === "unsupported" && r.amountIn !== null) || r.status === "missing-valuation")
               ) {
-                if (!requireFreshEdgeIds.has(e.candidateInstanceKey)) {
-                  requireFreshEdgeIds.add(e.candidateInstanceKey);
+                if (!base.requireFreshEdgeIds.has(e.candidateInstanceKey)) {
+                  base.requireFreshEdgeIds.add(e.candidateInstanceKey);
                   recoveredPoisonedCount += 1;
                 }
                 if (r.status === "missing-valuation") {
@@ -928,111 +1114,182 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
               for (const e of edges) {
                 if (isExcludedFn(e) || !starvedTokens.has(e.tokenOut.toLowerCase())) continue;
                 const r = snapshot.rows.get(e.candidateInstanceKey);
-                if (r && r.status === "unsupported" && r.amountIn !== null && !requireFreshEdgeIds.has(e.candidateInstanceKey)) {
-                  requireFreshEdgeIds.add(e.candidateInstanceKey);
+                if (r && r.status === "unsupported" && r.amountIn !== null && !base.requireFreshEdgeIds.has(e.candidateInstanceKey)) {
+                  base.requireFreshEdgeIds.add(e.candidateInstanceKey);
                   recoveredPoisonedCount += 1;
                 }
               }
             }
           }
         }
+        return {
+          ...base,
+          recoveredPoisonedCount,
+        };
+      };
+
+      try {
         if (input.meta.pricingHashVersion !== PRICING_HASH_SCHEMA_VERSION) {
           metaDirty = true;
         }
-        if ((requireFreshEdgeIds.size > 0 || removedEdgeCount > 0) && input.rpcUrl && fundingAssets.length > 0 && liveLoaded) {
-          console.error(
-            `[accept/gate2-inc] Gate 2 pricingHash missing/changed for ${pricingChanged.length} family(s) [${pricingChanged.join(", ")}] (freshEdges=${requireFreshEdgeIds.size}, newEdges=${newEdgeCount}, recoveredPoisoned=${recoveredPoisonedCount}, removedEdges=${removedEdgeCount}) -> re-quoting ${touchedStateKeys.size} touched pool key(s)...`,
+
+        if (existsSync(join(liveContinuationDir, "current.bin"))) {
+          const offlineCont = loadContinuationSnapshotOffline(liveContinuationDir, edgeById);
+          const effSnap = offlineCont.effectiveSnapshot;
+          const refresh = effSnap ? computeExtraRefreshForSnapshot(effSnap) : null;
+          const needsReprice =
+            changedSet.size > 0 ||
+            (refresh !== null && (refresh.newEdgeCount > 0 || refresh.removedEdgeCount > 0));
+          if (needsReprice && input.rpcUrl && fundingAssets.length > 0) {
+            console.error(
+              `[accept/gate2-inc] Gate 2 pricingHash missing/changed for ${pricingChanged.length} family(s) [${pricingChanged.join(", ")}] ` +
+                `(freshEdges=${refresh?.requireFreshEdgeIds.size ?? 0}, newEdges=${refresh?.newEdgeCount ?? 0}, ` +
+                `recoveredPoisoned=${refresh?.recoveredPoisonedCount ?? 0}, removedEdges=${refresh?.removedEdgeCount ?? 0}) ` +
+                `-> resuming Live runtime at anchor ${offlineCont.source.number}...`,
+            );
+            warmedLive = await warmAcceptancePricesViaLiveRuntime({
+              layout: input.layout,
+              anchorBlock: offlineCont.source.number,
+              rpcUrl: input.rpcUrl,
+              executor: input.executor,
+              transactionOrigin: input.transactionOrigin,
+              programBindings,
+              acceptanceIncrementalResume: {
+                changedSelectors: changedSet,
+                computeExtraRefresh: (restored) => computeExtraRefreshForSnapshot(restored),
+              },
+            });
+            continuation = continuationToQuotedRows(warmedLive.snapshot, edgeById);
+            syncAcceptanceProgramBindingsConstantTable(
+              input.layout,
+              edges,
+              continuation,
+              input.families,
+              selectorDefinitions,
+              programBindings,
+            );
+            updatedAtMs = Date.now();
+            metaDirty = true;
+          } else {
+            continuation = offlineCont;
+          }
+        } else if (existsSync(input.layout.effectiveSnapshotFile) && existsSync(input.layout.effectiveReplayFile)) {
+          const snapshot = readChecksummedV8<EffectiveMidSnapshot>(input.layout.effectiveSnapshotFile);
+          const replayState = readChecksummedV8<EffectiveMidReplayState>(input.layout.effectiveReplayFile);
+          const priorTokenEdges = buildPriorTokenEdgesForSnapshotRestore(
+            snapshot,
+            replayState,
+            edgeById,
+            (sel) => liveModules.sqlSelectorModules.get(sel)?.definition.domain === "credit",
           );
-          const rebuilt = await buildLivePricesUsingModules({
-            layout: input.layout,
-            edges,
-            fundingAssets,
-            fundingTableSha256,
-            swapTableSha256: liveLoaded.manifest.edgeSha256,
-            source: snapshot.source,
-            rpcUrl: input.rpcUrl,
-            executor: input.executor,
-            transactionOrigin: input.transactionOrigin,
-            previousSnapshot: snapshot,
-            touchedStateKeys,
-            requireFreshEdgeIds,
-            changedSelectors: changedSet,
-            selectorDefinitions,
-            programBindings,
-          });
-          continuation = continuationToQuotedRows(rebuilt.snapshot, edgeById);
-          syncAcceptanceProgramBindingsConstantTable(
-            input.layout,
-            edges,
-            continuation,
-            input.families,
-            selectorDefinitions,
-            programBindings,
-          );
-          updatedAtMs = Date.now();
-          metaDirty = true;
+          restoreEffectiveMidReplayState(snapshot, replayState, priorTokenEdges, WETH_ADDRESS);
+          const refresh = computeExtraRefreshForSnapshot(snapshot);
+          if (
+            (refresh.requireFreshEdgeIds.size > 0 || refresh.removedEdgeCount > 0 || changedSet.size > 0) &&
+            input.rpcUrl &&
+            fundingAssets.length > 0
+          ) {
+            console.error(
+              `[accept/gate2-inc] Migrating legacy .v8 price snapshot to Live continuation store at anchor ${snapshot.source.number}...`,
+            );
+            warmedLive = await warmAcceptancePricesViaLiveRuntime({
+              layout: input.layout,
+              anchorBlock: snapshot.source.number,
+              rpcUrl: input.rpcUrl,
+              executor: input.executor,
+              transactionOrigin: input.transactionOrigin,
+              programBindings,
+            });
+            continuation = continuationToQuotedRows(warmedLive.snapshot, edgeById);
+            syncAcceptanceProgramBindingsConstantTable(
+              input.layout,
+              edges,
+              continuation,
+              input.families,
+              selectorDefinitions,
+              programBindings,
+            );
+            updatedAtMs = Date.now();
+            metaDirty = true;
+          } else {
+            continuation = continuationToQuotedRows(snapshot, edgeById);
+          }
+        } else if (existsSync(join(input.layout.pricesDir, "current.bin"))) {
+          continuation = loadContinuationSnapshotOffline(input.layout.pricesDir, edgeById);
         } else {
-          continuation = continuationToQuotedRows(snapshot, edgeById);
+          throw new Error(`incomplete acceptance price table in ${input.layout.pricesDir}`);
         }
-      } else if (existsSync(join(input.layout.pricesDir, "current.bin"))) {
-        continuation = loadContinuationSnapshotOffline(input.layout.pricesDir, edgeById);
-      } else {
-        throw new Error(`incomplete acceptance price table in ${input.layout.pricesDir}`);
-      }
 
-      if (metaDirty) {
-        writeJsonAtomic(input.layout.priceMetaFile, {
-          ...input.meta,
+        if (metaDirty) {
+          writeJsonAtomic(input.layout.priceMetaFile, {
+            ...input.meta,
+            updatedAtMs,
+            familyDigests: Object.fromEntries(input.families.map((f) => [f.selector, f.semanticDigest])),
+            familyDiscoveryHashes: Object.fromEntries(input.families.map((f) => [f.selector, f.discoveryHash])),
+            familyPricingHashes: Object.fromEntries(input.families.map((f) => [f.selector, f.pricingHash])),
+            pricingHashVersion: PRICING_HASH_SCHEMA_VERSION,
+          } satisfies AcceptanceTableMeta);
+        }
+
+        const upstreamWitnesses = await loadUpstreamWitnessMap(input.layout.edgesDir);
+        if (input.rpcUrl && fundingAssets.length > 0) {
+          rpcCtx = await withProgramBindingStore(programBindings, () =>
+            createRpcOnChainClassifier({
+              rpcUrl: input.rpcUrl!,
+              source: continuation.source,
+              referenceWethInput: continuation.referenceWethInput,
+              entryTokens: continuation.entryTokens,
+              executor: input.executor,
+              transactionOrigin: input.transactionOrigin,
+              allEdges: edges,
+              quotedEdgeIds: new Set(continuation.quotedRows.keys()),
+              upstreamWitnesses,
+              runHistoricalBackrun: createHistoricalBackrunProbe(input.rpcUrl!, input.executor, input.transactionOrigin, witnessSourceStore),
+              fundingAssets,
+              fundingTableSha256,
+              witnessSourceStore,
+              ...(warmedLive ? { openStageBProbeSession: warmedLive.openStageBProbeSession } : {}),
+              progress: (m) => console.error(`[accept/funnel-stage] ${m}`),
+            }),
+          );
+        }
+
+        const allSelectorCensus = loadAllSelectorCensus(input.layout.allSelectorCensusFile);
+        return {
+          anchorBlock: input.meta.anchorBlock,
+          anchorBlockHash: input.meta.anchorBlockHash,
           updatedAtMs,
-          familyDigests: Object.fromEntries(input.families.map((f) => [f.selector, f.semanticDigest])),
-          familyDiscoveryHashes: Object.fromEntries(input.families.map((f) => [f.selector, f.discoveryHash])),
-          familyPricingHashes: Object.fromEntries(input.families.map((f) => [f.selector, f.pricingHash])),
-          pricingHashVersion: PRICING_HASH_SCHEMA_VERSION,
-        } satisfies AcceptanceTableMeta);
+          refreshedTables: false,
+          reusedTables: true,
+          edges,
+          ...(deltaNewEdgeIds ? { deltaNewEdgeIds } : {}),
+          upstreamWitnesses,
+          txCountsBySelector,
+          allSelectorCensus,
+          continuation,
+          selectorDefinitions,
+          programBindings,
+          exclusionStore,
+          witnessSourceStore,
+          ...(rpcCtx ? { classifier: rpcCtx.classifier } : {}),
+          destroy: async () => {
+            try {
+              rpcCtx?.destroy();
+              await warmedLive?.close();
+            } finally {
+              restoreTopologyEnv();
+            }
+          },
+        };
+      } catch (err) {
+        try {
+          rpcCtx?.destroy();
+          await warmedLive?.close().catch(() => {});
+        } finally {
+          restoreTopologyEnv();
+        }
+        throw err;
       }
-
-      const upstreamWitnesses = await loadUpstreamWitnessMap(input.layout.edgesDir);
-      let rpcCtx: Awaited<ReturnType<typeof createRpcOnChainClassifier>> | undefined;
-      if (input.rpcUrl && fundingAssets.length > 0) {
-        rpcCtx = await withProgramBindingStore(programBindings, () =>
-          createRpcOnChainClassifier({
-            rpcUrl: input.rpcUrl!,
-            source: continuation.source,
-            referenceWethInput: continuation.referenceWethInput,
-            entryTokens: continuation.entryTokens,
-            executor: input.executor,
-            transactionOrigin: input.transactionOrigin,
-            allEdges: edges,
-            quotedEdgeIds: new Set(continuation.quotedRows.keys()),
-            upstreamWitnesses,
-            runHistoricalBackrun: createHistoricalBackrunProbe(input.rpcUrl!, input.executor, input.transactionOrigin, witnessSourceStore),
-            fundingAssets,
-            fundingTableSha256,
-            witnessSourceStore,
-            progress: (m) => console.error(`[accept/funnel-stage] ${m}`),
-          }),
-        );
-      }
-
-      const allSelectorCensus = loadAllSelectorCensus(input.layout.allSelectorCensusFile);
-      return {
-        anchorBlock: input.meta.anchorBlock,
-        anchorBlockHash: input.meta.anchorBlockHash,
-        updatedAtMs,
-        refreshedTables: false,
-        reusedTables: true,
-        edges,
-        ...(deltaNewEdgeIds ? { deltaNewEdgeIds } : {}),
-        upstreamWitnesses,
-        txCountsBySelector,
-        allSelectorCensus,
-        continuation,
-        selectorDefinitions,
-        programBindings,
-        exclusionStore,
-        witnessSourceStore,
-        ...(rpcCtx ? { classifier: rpcCtx.classifier, destroy: () => rpcCtx!.destroy() } : {}),
-      };
     });
   },
 
@@ -1135,159 +1392,138 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
         }
       }
 
-      const sqlInputPath = join(input.layout.edgesDir, "sql-live-input.json");
-      const sqlPin = sha256Hex(readFileSync(sqlInputPath));
-      const loadedLive = await liveModules.loadLiveSqlTables(sqlInputPath, sqlPin);
-      const manifest = loadedLive.manifest;
-      const edges = loadedLive.edges.filter((e) => adaptedSelectorSet.has(e.selector.toLowerCase()));
-      const fundingAssets = loadedLive.fundingAssets;
-      const fundingTableSha256 = loadedLive.fundingTableSha256;
-      const txCountsBySelector = loadTxCountsMap(join(input.layout.edgesDir, "selector-tx-counts.json"));
+      const verifiedTables = await loadVerifiedAcceptanceSqlTables(input.layout.edgesDir, liveModules);
+      const manifest = verifiedTables.manifest;
+      const edges = verifiedTables.edges.filter((e) => adaptedSelectorSet.has(e.selector.toLowerCase()));
+      const fundingAssets = verifiedTables.fundingAssets;
+      const fundingTableSha256 = verifiedTables.fundingTableSha256;
+      const txCountsBySelector = verifiedTables.txCountsBySelector;
       const upstreamWitnesses = await loadUpstreamWitnessMap(input.layout.edgesDir);
       const edgeById = new Map(edges.map((e) => [e.candidateInstanceKey, e]));
 
+      const { dirs: liveDirs } = resolveAcceptanceLiveDirs(input.layout);
+      const prevTopologyCacheFile = process.env.SEARCHER_SQL_TOPOLOGY_CACHE_FILE;
+      process.env.SEARCHER_SQL_TOPOLOGY_CACHE_FILE = join(liveDirs.stateDir, "sql-topology-cache.json");
+      let restoredTopologyEnv = false;
+      const restoreTopologyEnv = () => {
+        if (restoredTopologyEnv) return;
+        restoredTopologyEnv = true;
+        if (prevTopologyCacheFile === undefined) delete process.env.SEARCHER_SQL_TOPOLOGY_CACHE_FILE;
+        else process.env.SEARCHER_SQL_TOPOLOGY_CACHE_FILE = prevTopologyCacheFile;
+      };
+
       let continuation: OfflineContinuationSnapshot;
-      if (input.seedContinuationDir) {
-        continuation = loadContinuationSnapshotOffline(input.seedContinuationDir, edgeById);
-        const targetCont = input.layout.pricesDir;
-        mkdirSync(targetCont, { recursive: true });
-        for (const name of ["current.bin"]) {
-          if (existsSync(join(input.seedContinuationDir, name))) {
-            copyFileSync(join(input.seedContinuationDir, name), join(targetCont, name));
-          }
-        }
-        const seededSnapshot: EffectiveMidSnapshot = {
-          source: continuation.source,
-          maxInputPathHops: continuation.maxInputPathHops,
-          referenceWethInput: continuation.referenceWethInput,
-          entryTokens: [...continuation.entryTokens],
-          complete: true,
-          rows: new Map(
-            [...continuation.quotedRows.entries()].map(([id, q]) => [
-              id,
-              {
-                edgeId: id,
-                instanceKey: id,
-                tokenIn: q.tokenIn,
-                tokenOut: q.tokenOut,
-                amountIn: q.amountIn,
-                amountOut: q.amountOut,
-                amountSpent: q.amountSpent ?? q.amountIn,
-                effectiveMid: Number(q.amountOut) / Number(q.amountIn),
-                status: "quoted" as const,
-                pricingMethod: "startup-simulation" as const,
-                quotedAt: continuation.source,
-                ...(q.variantId
-                  ? {
-                      executionVerification: {
-                        kind: "startup-simulation" as const,
-                        variantId: q.variantId,
-                        targetBlock: continuation.source.number,
-                        scriptHash: "0x" + "00".repeat(32),
-                        receiptHash: "0x" + "00".repeat(32),
-                      },
-                    }
-                  : {}),
-              },
-            ]),
-          ),
-        } as unknown as EffectiveMidSnapshot;
-        writeChecksummedV8(input.layout.effectiveSnapshotFile, seededSnapshot);
-      } else {
-        assert(input.rpcUrl, "cold price table build without --seed-continuation-dir requires --rpc-url or --rpc-file");
-        const priceAnchorBlock = Math.max(manifest.toBlock, input.currentHead);
-        const provider = new JsonRpcProvider(input.rpcUrl);
-        const block = await provider.getBlock(priceAnchorBlock);
-        provider.destroy();
-        assert(block?.hash, `failed to fetch anchor block header ${priceAnchorBlock}`);
-        const source: CanonicalSource = {
-          number: priceAnchorBlock,
-          hash: block.hash.toLowerCase(),
-          generation: priceAnchorBlock,
-        };
-        console.error(
-          `[accept/prices] Building cold isolated price table at live head ${priceAnchorBlock} (${edges.length} edges across ${input.families.length} families)...`,
-        );
-        const built = await buildLivePricesUsingModules({
-          layout: input.layout,
-          edges,
-          fundingAssets,
-          fundingTableSha256,
-          swapTableSha256: manifest.edgeSha256,
-          source,
-          rpcUrl: input.rpcUrl,
-          executor: input.executor,
-          transactionOrigin: input.transactionOrigin,
-          selectorDefinitions,
-          programBindings,
-        });
-        continuation = continuationToQuotedRows(built.snapshot, edgeById);
-      }
-
-      syncAcceptanceProgramBindingsConstantTable(
-        input.layout,
-        edges,
-        continuation,
-        input.families,
-        selectorDefinitions,
-        programBindings,
-      );
-
-      const updatedAtMs = Date.now();
-      const familyDigests = Object.fromEntries(input.families.map((f) => [f.selector, f.semanticDigest]));
-      const familyDiscoveryHashes = Object.fromEntries(input.families.map((f) => [f.selector, f.discoveryHash]));
-      const familyPricingHashes = Object.fromEntries(input.families.map((f) => [f.selector, f.pricingHash]));
-      writeJsonAtomic(input.layout.priceMetaFile, {
-        schemaVersion: 1,
-        anchorBlock: continuation.source.number,
-        anchorBlockHash: continuation.source.hash,
-        updatedAtMs,
-        familyDigests,
-        familyDiscoveryHashes,
-        familyPricingHashes,
-        pricingHashVersion: PRICING_HASH_SCHEMA_VERSION,
-      } satisfies AcceptanceTableMeta);
-
+      let warmedLive: WarmedAcceptanceLiveHandle | undefined;
       let rpcCtx: Awaited<ReturnType<typeof createRpcOnChainClassifier>> | undefined;
-      if (input.rpcUrl && fundingAssets.length > 0) {
-        rpcCtx = await withProgramBindingStore(programBindings, () =>
-          createRpcOnChainClassifier({
-            rpcUrl: input.rpcUrl!,
-            source: continuation.source,
-            referenceWethInput: continuation.referenceWethInput,
-            entryTokens: continuation.entryTokens,
+      try {
+        if (input.seedContinuationDir) {
+          continuation = loadContinuationSnapshotOffline(input.seedContinuationDir, edgeById);
+          const { continuationDir: targetLiveCont } = resolveAcceptanceLiveDirs(input.layout);
+          rmSync(targetLiveCont, { recursive: true, force: true });
+          cpSync(input.seedContinuationDir, targetLiveCont, { recursive: true });
+          chmodSync(targetLiveCont, 0o700);
+          mkdirSync(input.layout.pricesDir, { recursive: true });
+          if (existsSync(join(input.seedContinuationDir, "current.bin"))) {
+            copyFileSync(join(input.seedContinuationDir, "current.bin"), join(input.layout.pricesDir, "current.bin"));
+          }
+        } else {
+          assert(input.rpcUrl, "cold price table build without --seed-continuation-dir requires --rpc-url or --rpc-file");
+          const priceAnchorBlock = Math.max(manifest.toBlock, input.currentHead);
+          console.error(
+            `[accept/prices] Building cold isolated price table via Live runtime warm(${priceAnchorBlock}) (${edges.length} edges across ${input.families.length} families)...`,
+          );
+          warmedLive = await warmAcceptancePricesViaLiveRuntime({
+            layout: input.layout,
+            anchorBlock: priceAnchorBlock,
+            rpcUrl: input.rpcUrl,
             executor: input.executor,
             transactionOrigin: input.transactionOrigin,
-            allEdges: edges,
-            quotedEdgeIds: new Set(continuation.quotedRows.keys()),
-            upstreamWitnesses,
-            runHistoricalBackrun: createHistoricalBackrunProbe(input.rpcUrl!, input.executor, input.transactionOrigin, witnessSourceStore),
-            fundingAssets,
-            fundingTableSha256,
-            witnessSourceStore,
-            progress: (m) => console.error(`[accept/funnel-stage] ${m}`),
-          }),
-        );
-      }
+            programBindings,
+          });
+          continuation = continuationToQuotedRows(warmedLive.snapshot, edgeById);
+        }
 
-      const allSelectorCensus = loadAllSelectorCensus(input.layout.allSelectorCensusFile);
-      return {
-        anchorBlock: continuation.source.number,
-        anchorBlockHash: continuation.source.hash,
-        updatedAtMs,
-        refreshedTables: true,
-        reusedTables: false,
-        edges,
-        upstreamWitnesses,
-        txCountsBySelector,
-        allSelectorCensus,
-        continuation,
-        selectorDefinitions,
-        programBindings,
-        exclusionStore,
-        witnessSourceStore,
-        ...(rpcCtx ? { classifier: rpcCtx.classifier, destroy: () => rpcCtx!.destroy() } : {}),
-      };
+        syncAcceptanceProgramBindingsConstantTable(
+          input.layout,
+          edges,
+          continuation,
+          input.families,
+          selectorDefinitions,
+          programBindings,
+        );
+
+        const updatedAtMs = Date.now();
+        const familyDigests = Object.fromEntries(input.families.map((f) => [f.selector, f.semanticDigest]));
+        const familyDiscoveryHashes = Object.fromEntries(input.families.map((f) => [f.selector, f.discoveryHash]));
+        const familyPricingHashes = Object.fromEntries(input.families.map((f) => [f.selector, f.pricingHash]));
+        writeJsonAtomic(input.layout.priceMetaFile, {
+          schemaVersion: 1,
+          anchorBlock: continuation.source.number,
+          anchorBlockHash: continuation.source.hash,
+          updatedAtMs,
+          familyDigests,
+          familyDiscoveryHashes,
+          familyPricingHashes,
+          pricingHashVersion: PRICING_HASH_SCHEMA_VERSION,
+        } satisfies AcceptanceTableMeta);
+
+        if (input.rpcUrl && fundingAssets.length > 0) {
+          rpcCtx = await withProgramBindingStore(programBindings, () =>
+            createRpcOnChainClassifier({
+              rpcUrl: input.rpcUrl!,
+              source: continuation.source,
+              referenceWethInput: continuation.referenceWethInput,
+              entryTokens: continuation.entryTokens,
+              executor: input.executor,
+              transactionOrigin: input.transactionOrigin,
+              allEdges: edges,
+              quotedEdgeIds: new Set(continuation.quotedRows.keys()),
+              upstreamWitnesses,
+              runHistoricalBackrun: createHistoricalBackrunProbe(input.rpcUrl!, input.executor, input.transactionOrigin, witnessSourceStore),
+              fundingAssets,
+              fundingTableSha256,
+              witnessSourceStore,
+              ...(warmedLive ? { openStageBProbeSession: warmedLive.openStageBProbeSession } : {}),
+              progress: (m) => console.error(`[accept/funnel-stage] ${m}`),
+            }),
+          );
+        }
+
+        const allSelectorCensus = loadAllSelectorCensus(input.layout.allSelectorCensusFile);
+        return {
+          anchorBlock: continuation.source.number,
+          anchorBlockHash: continuation.source.hash,
+          updatedAtMs,
+          refreshedTables: true,
+          reusedTables: false,
+          edges,
+          upstreamWitnesses,
+          txCountsBySelector,
+          allSelectorCensus,
+          continuation,
+          selectorDefinitions,
+          programBindings,
+          exclusionStore,
+          witnessSourceStore,
+          ...(rpcCtx ? { classifier: rpcCtx.classifier } : {}),
+          destroy: async () => {
+            try {
+              rpcCtx?.destroy();
+              await warmedLive?.close();
+            } finally {
+              restoreTopologyEnv();
+            }
+          },
+        };
+      } catch (err) {
+        try {
+          rpcCtx?.destroy();
+          await warmedLive?.close().catch(() => {});
+        } finally {
+          restoreTopologyEnv();
+        }
+        throw err;
+      }
     });
   },
 };
@@ -1310,13 +1546,16 @@ export async function ensureIsolatedAcceptanceTables(input: {
   const transactionOrigin = input.transactionOrigin ?? DEFAULT_SEARCHER_OWNER;
   const parquetStoreUri = input.parquetStoreUri ?? DEFAULT_PARQUET_STORE_URI;
   const meta = readJsonSafe<AcceptanceTableMeta>(input.layout.priceMetaFile);
+  const { continuationDir: liveContinuationDir } = resolveAcceptanceLiveDirs(input.layout);
 
   const hasExisting =
     meta !== null &&
     meta.schemaVersion === 1 &&
     existsSync(join(input.layout.edgesDir, "sql-live-input.json")) &&
     existsSync(join(input.layout.edgesDir, "selector-tx-counts.json")) &&
-    (existsSync(input.layout.effectiveSnapshotFile) || existsSync(join(input.layout.pricesDir, "current.bin")));
+    (existsSync(join(liveContinuationDir, "current.bin")) ||
+      existsSync(input.layout.effectiveSnapshotFile) ||
+      existsSync(join(input.layout.pricesDir, "current.bin")));
 
   const within7200 =
     meta !== null &&
@@ -2742,23 +2981,30 @@ export async function runUnifiedProtocolAcceptance(
     "currentHead is required when no existing acceptance tables/receipt exist (pass --head or --rpc-url)",
   );
 
-  // Single unified full-run pipeline across ALL adapted families (zero special-case branching).
-  const bundle = await ensureIsolatedAcceptanceTables({
-    layout,
-    families,
-    currentHead,
-    forceRefreshTables: options.forceRefreshTables,
-    seedExportDir: options.seedExportDir,
-    seedContinuationDir: options.seedContinuationDir,
-    rpcUrl: options.rpcUrl,
-    parquetStoreUri: options.parquetStoreUri,
-    executor,
-    transactionOrigin,
-    tableProvider: options.tableProvider,
-  });
-
+  // Pin SQL topology fold cache strictly inside layout for the entire acceptance run
+  // (covering both Live warm and cache-reuse Stage B probes).
+  const prevTopologyCacheFile = process.env.SEARCHER_SQL_TOPOLOGY_CACHE_FILE;
+  process.env.SEARCHER_SQL_TOPOLOGY_CACHE_FILE = join(
+    resolveAcceptanceLiveDirs(layout).dirs.stateDir,
+    "sql-topology-cache.json",
+  );
   try {
-    const funnelEdges: FunnelEdgeInput[] = bundle.edges.map((e) => ({
+    // Single unified full-run pipeline across ALL adapted families (zero special-case branching).
+    const bundle = await ensureIsolatedAcceptanceTables({
+      layout,
+      families,
+      currentHead,
+      forceRefreshTables: options.forceRefreshTables,
+      seedExportDir: options.seedExportDir,
+      seedContinuationDir: options.seedContinuationDir,
+      rpcUrl: options.rpcUrl,
+      parquetStoreUri: options.parquetStoreUri,
+      executor,
+      transactionOrigin,
+      tableProvider: options.tableProvider,
+    });
+    try {
+      const funnelEdges: FunnelEdgeInput[] = bundle.edges.map((e) => ({
       candidateInstanceKey: e.candidateInstanceKey,
       selector: e.selector.toLowerCase(),
       poolAddress: e.poolAddress.toLowerCase(),
@@ -3501,9 +3747,13 @@ export async function runUnifiedProtocolAcceptance(
       reusedTables: bundle.reusedTables,
       formattedReport,
     };
+    } finally {
+      bundle.witnessSourceStore?.flushIndex();
+      await bundle.destroy?.();
+    }
   } finally {
-    bundle.witnessSourceStore?.flushIndex();
-    bundle.destroy?.();
+    if (prevTopologyCacheFile === undefined) delete process.env.SEARCHER_SQL_TOPOLOGY_CACHE_FILE;
+    else process.env.SEARCHER_SQL_TOPOLOGY_CACHE_FILE = prevTopologyCacheFile;
   }
 }
 
@@ -3561,7 +3811,7 @@ function readRpcUrlSafe(rpcFile?: string, rpcUrlArg?: string): string | undefine
   return undefined;
 }
 
-async function runCli(): Promise<void> {
+export async function runProtocolAcceptanceCli(): Promise<void> {
   const { values } = parseArgs({
     args: process.argv.slice(2),
     options: {
@@ -3585,7 +3835,7 @@ async function runCli(): Promise<void> {
   if (values.help) {
     process.stdout.write(
       [
-        "Usage: protocol-acceptance-test.ts [options]",
+        "Usage: protocol-acceptance-cli.ts [options]",
         "  --acceptance-root DIR        Isolated tables & receipt root (default /opt/mev-cloud/protocol-acceptance)",
         "  --selector 0x...             Filter displayed terminal rows (underlying run always executes full suite)",
         "  --head N                     Current head block height",
@@ -3601,34 +3851,17 @@ async function runCli(): Promise<void> {
 
   const venuesRootResolved = values["venues-root"] ?? defaultVenuesRoot;
   if (process.env.MEV_ACCEPTANCE_BOOTSTRAPPED !== "1") {
-    if (resolve(venuesRootResolved) === resolve(defaultVenuesRoot)) {
-      const manifestScript = join(listenerDir, "src/searcher/build-family-capability-manifest.ts");
-      if (existsSync(manifestScript)) {
-        spawnSync(process.execPath, ["--import", "tsx", manifestScript, "--write"], {
-          cwd: listenerDir,
-          stdio: "inherit",
-        });
-      }
-    }
-    const rawFamilies = discoverAdaptedSelectorFamilies(venuesRootResolved);
-    const missingEnvKeys = rawFamilies.filter((f) => f.envKey && process.env[f.envKey] === undefined);
-    if (missingEnvKeys.length > 0) {
-      const origActive = rawFamilies.filter((f) => f.enabled).map((f) => f.selector);
-      const childEnv: Record<string, string | undefined> = {
-        ...process.env,
-        MEV_ACCEPTANCE_BOOTSTRAPPED: "1",
-        MEV_ACCEPTANCE_ORIG_ACTIVE: origActive.join(","),
-      };
-      for (const fam of missingEnvKeys) {
-        childEnv[fam.envKey!] = "1";
-      }
-      const child = spawnSync(process.execPath, [...process.execArgv, ...process.argv.slice(1)], {
-        env: childEnv,
+    const cliBootstrapperPath = resolve(__dirname, "./protocol-acceptance-cli.ts");
+    const child = spawnSync(
+      process.execPath,
+      [...process.execArgv, cliBootstrapperPath, ...process.argv.slice(2)],
+      {
+        env: { ...process.env },
         stdio: "inherit",
-      });
-      process.exitCode = child.status ?? 1;
-      return;
-    }
+      },
+    );
+    process.exitCode = child.status ?? 1;
+    return;
   }
 
   const filterSelectors = (values.selector ?? []).flatMap((s) => s.split(",")).map((s) => s.trim()).filter(Boolean);
@@ -3666,7 +3899,7 @@ async function runCli(): Promise<void> {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  runCli().catch((err) => {
+  runProtocolAcceptanceCli().catch((err) => {
     console.error("[protocol-acceptance-test] FATAL:", err instanceof Error ? err.stack ?? err.message : String(err));
     process.exitCode = 1;
   });

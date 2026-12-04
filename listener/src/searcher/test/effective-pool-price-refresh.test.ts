@@ -21,8 +21,8 @@ function harness(fault?:(programs:string[],number:number)=>number|undefined,code
  const pre=createBlockScanStartupExecutionPreflight({executor:`0x${'1'.repeat(40)}`,transactionOrigin:`0x${'2'.repeat(40)}`,simRejects:new BlockScanSimRejectCache(),concurrency:1,simulateStandalone:sim});
  const sessionFor=()=>({executionVariantIds:(e:TokenEdge)=>['v'+ids(e)],confirmExecutionVariant(){},buildRuntimeAmountLeg:({edge:e}:{edge:TokenEdge})=>({program:codes?.get(ids(e))??(e===h1?'0x01':e===h2?'0x02':'0x03')})}) as unknown as StrictProductionRuntimeSession;
  const opt=(n:number,prev?:EffectiveMidSnapshot,choose?:string[],disabled:string[]=[],cascade=false,edges:readonly TokenEdge[]=graph,
-   requireFreshEdgeIds?:ReadonlySet<string>,touchedStateKeys:ReadonlySet<string>=new Set(edges.map(ids)),perBlock?:ReadonlySet<string>)=>{
- const at={number:n,hash:`0x${n.toString(16).padStart(64,'0')}`,generation:n-99},pricing:EffectivePricingInput={sourceBlock:n,sourceBlockHash:at.hash,generation:at.generation,
+   requireFreshEdgeIds?:ReadonlySet<string>,touchedStateKeys:ReadonlySet<string>=new Set(edges.map(ids)),perBlock?:ReadonlySet<string>,generationOverride?:number)=>{
+ const at={number:n,hash:`0x${n.toString(16).padStart(64,'0')}`,generation:generationOverride??(n-99)},pricing:EffectivePricingInput={sourceBlock:n,sourceBlockHash:at.hash,generation:at.generation,
   graph:{edges},mids:new Map(),coverage:{resolvedEdgeKeys:[]},pricingStateKeyByEdgeKey:new Map(edges.map(e=>[ids(e),ids(e)]))};
  return buildEffectiveMids({pricing,previous:prev,touchedStateKeys:prev?touchedStateKeys:undefined,cascadeAmountChanges:cascade,requireFreshEdgeIds,...(perBlock?{perBlockRefreshStateKeys:perBlock}:{}),
  ...(choose?{poolPriceRefreshPlan:{shouldRefresh:(e,variant)=>{if(n===101&&e!==remote)assert.equal(variant,'v'+ids(e));return choose.includes(ids(e));}}}:{}),
@@ -173,4 +173,44 @@ test('each-block state keys tag only their own quote requests for separate trans
  await h.build(101,a,['market','fund-A'],[],false,graph,undefined,new Set(graph.map(ids)),new Set(['market']));
  assert.deepEqual(h.calls.length,h.lanes.length);
  assert.deepEqual(h.calls.map((c,i)=>[c,h.lanes[i]]).sort(),[['fund-A','default'],['market','each-block']]);
+});
+test('same-block rebuild after native continuation restore preserves restoredPoolOrigins into the next pool-plan block',async()=>{
+ // Case 1: fresh restored baseline (all rows quoted) -> same-block reconcile refresh of one edge -> next block pool-plan
+ const h=harness(),b100=await h.build(100);
+ const disk100=structuredClone(b100);
+ restoreEffectiveMidReplayState(disk100,structuredClone(exportEffectiveMidReplayState(b100)),graph,w);
+ assert.equal(bindVerifiedSqlNativePoolRestore(disk100,graph,disk100.source,owns),3);
+ h.calls.length=0;
+ const sameBlockReconcile=await h.build(100,disk100,undefined,[],false,graph,new Set([ids(t)]),new Set(),undefined,2);
+ assert.deepEqual(h.calls,[ids(t)]);
+ assert.equal(sameBlockReconcile.rows.get(ids(h1))!.status,'quoted');
+ assert.equal(sameBlockReconcile.rows.get(ids(h2))!.status,'quoted');
+ assert.equal(sameBlockReconcile.rows.get(ids(t))!.status,'quoted');
+ h.calls.length=0;
+ const b101=await h.build(101,sameBlockReconcile,[],[],false,graph,undefined,new Set(),undefined,3);
+ assert.deepEqual(h.calls,[]);
+ assert.equal(effectiveHistoricalRankingHint(b101,h1)?.quotedAt.number,100);
+ assert.equal(effectiveHistoricalRankingHint(b101,h2)?.quotedAt.number,100);
+ assert.equal(effectiveHistoricalRankingHint(b101,t)?.quotedAt.number,100);
+ // Second forward block uses fast O(dirty) pool carry and still retains all 3 hints.
+ const b102Fast=await h.build(102,b101,[],[],false,graph,undefined,new Set(),undefined,4);
+ assert.deepEqual(h.calls,[]);
+ assert.equal(effectiveHistoricalRankingHint(b102Fast,h1)?.quotedAt.number,100);
+ assert.equal(effectiveHistoricalRankingHint(b102Fast,h2)?.quotedAt.number,100);
+ assert.equal(effectiveHistoricalRankingHint(b102Fast,t)?.quotedAt.number,100);
+ // Case 2: already-demoted restored baseline (poolOrigins carry) -> same-block rebuild carries untouched quoted 'market'
+ // without re-quoting it, and next pool-plan block retains hints for all 3 directions.
+ const demoted=await h.build(102,b101,['market'],[],false,graph,undefined,new Set([ids(t)]),undefined,4);
+ const disk102=structuredClone(demoted);
+ restoreEffectiveMidReplayState(disk102,structuredClone(exportEffectiveMidReplayState(demoted)),graph,w);
+ assert.equal(bindVerifiedSqlNativePoolRestore(disk102,graph,disk102.source,owns),3);
+ h.calls.length=0;
+ const sameBlockDemoted=await h.build(102,disk102,undefined,[],false,graph,undefined,new Set(),undefined,5);
+ assert.equal(h.calls.includes(ids(t)),false);
+ h.calls.length=0;
+ const b103=await h.build(103,sameBlockDemoted,[],[],false,graph,undefined,new Set(),undefined,6);
+ assert.deepEqual(h.calls,[]);
+ assert.equal(effectiveHistoricalRankingHint(b103,h1)?.quotedAt.number,102);
+ assert.equal(effectiveHistoricalRankingHint(b103,h2)?.quotedAt.number,102);
+ assert.equal(effectiveHistoricalRankingHint(b103,t)?.quotedAt.number,102);
 });

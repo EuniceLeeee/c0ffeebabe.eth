@@ -1,4 +1,5 @@
-import { Interface, ZeroAddress, getBytes, hexlify, type ParamType } from "ethers";
+import { FunctionFragment, Interface, ZeroAddress, getBytes, hexlify, type ParamType } from "ethers";
+import { fastLowerAddress } from "./address-fast.js";
 
 /** Public declaration names cannot address common compiler snapshots. Internal
  * capture allocation deliberately does not use this public-input validator. */
@@ -39,6 +40,202 @@ function scalar(type: ParamType, checkedIntegers: boolean): boolean {
     checkedIntegers && (/^(?:u?int)[0-9]+$/.test(type.type) || type.type === "bool");
 }
 
+type FastParamKind =
+  | { readonly kind: "address" }
+  | { readonly kind: "bool" }
+  | { readonly kind: "uint"; readonly bits: number; readonly max: bigint }
+  | { readonly kind: "int"; readonly bits: number; readonly min: bigint; readonly max: bigint }
+  | { readonly kind: "fixedBytes"; readonly byteLen: number }
+  | { readonly kind: "bytes" };
+
+export interface CompiledCallSignature {
+  readonly abi: Interface;
+  readonly fn: FunctionFragment;
+  readonly selector: string;
+  readonly fastParams: readonly FastParamKind[] | null;
+}
+
+const MAX_SIGNATURE_CACHE = 4096;
+const callSignatureCache = new Map<string, CompiledCallSignature>();
+
+function classifyFastParams(inputs: readonly ParamType[]): readonly FastParamKind[] | null {
+  const out: FastParamKind[] = [];
+  for (const param of inputs) {
+    if (param.type === "address") {
+      out.push({ kind: "address" });
+    } else if (param.type === "bool") {
+      out.push({ kind: "bool" });
+    } else if (param.type === "bytes") {
+      out.push({ kind: "bytes" });
+    } else if (/^uint([0-9]+)$/.test(param.type)) {
+      const bits = Number(param.type.slice(4));
+      if (bits < 8 || bits > 256 || bits % 8 !== 0) return null;
+      out.push({ kind: "uint", bits, max: (1n << BigInt(bits)) - 1n });
+    } else if (/^int([0-9]+)$/.test(param.type)) {
+      const bits = Number(param.type.slice(3));
+      if (bits < 8 || bits > 256 || bits % 8 !== 0) return null;
+      const half = 1n << BigInt(bits - 1);
+      out.push({ kind: "int", bits, min: -half, max: half - 1n });
+    } else if (/^bytes([0-9]+)$/.test(param.type)) {
+      const byteLen = Number(param.type.slice(5));
+      if (byteLen < 1 || byteLen > 32) return null;
+      out.push({ kind: "fixedBytes", byteLen });
+    } else {
+      return null;
+    }
+  }
+  return out;
+}
+
+/** Parse and cache one single-function ABI signature. Shared by declarative
+ * call encoding, execution lowering and callback frame validation. */
+export function compiledCallSignature(signature: string): CompiledCallSignature {
+  const cached = callSignatureCache.get(signature);
+  if (cached !== undefined) return cached;
+  const abi = new Interface([signature]);
+  const functions = abi.fragments.filter(f => f.type === "function");
+  if (functions.length !== 1) throw new Error("declared call requires one function");
+  const fn = abi.getFunction(functions[0]!.format("sighash"))!;
+  const compiled: CompiledCallSignature = {
+    abi,
+    fn,
+    selector: fn.selector.toLowerCase(),
+    fastParams: classifyFastParams(fn.inputs),
+  };
+  if (callSignatureCache.size >= MAX_SIGNATURE_CACHE) callSignatureCache.clear();
+  callSignatureCache.set(signature, compiled);
+  return compiled;
+}
+
+const ZERO_WORD_HEX = "0".repeat(64);
+const HEX_BYTES_RE = /^0x(?:[0-9a-fA-F]{2})*$/;
+const INT_STR_RE = /^-?(?:0|[1-9][0-9]*)$/;
+const HEX_INT_RE = /^-?0x[0-9a-fA-F]+$/;
+
+function parseFastBigInt(value: unknown): bigint | null {
+  if (typeof value === "bigint") return value;
+  if (typeof value === "number") return Number.isSafeInteger(value) ? BigInt(value) : null;
+  if (typeof value === "string") {
+    if (INT_STR_RE.test(value)) return BigInt(value);
+    if (HEX_INT_RE.test(value)) {
+      return value.startsWith("-") ? -BigInt(value.slice(1)) : BigInt(value);
+    }
+  }
+  return null;
+}
+
+function encodeUint256WordHex(n: bigint): string {
+  return n.toString(16).padStart(64, "0");
+}
+
+function tryEncodeFastCall(
+  compiled: CompiledCallSignature,
+  args: readonly unknown[],
+  checkedIntegers: boolean,
+): { readonly data: string; readonly patches: readonly { offset: number; reference: string; signed?: true; bits?: number }[] } | null {
+  const fastParams = compiled.fastParams;
+  if (fastParams === null) return null;
+  const headWords: string[] = new Array(fastParams.length);
+  const dynamicEntries: { readonly index: number; readonly hex: string; readonly byteLen: number }[] = [];
+  const patches: { offset: number; reference: string; signed?: true; bits?: number }[] = [];
+
+  for (let i = 0; i < fastParams.length; i++) {
+    const param = fastParams[i]!;
+    const value = args[i];
+    if (reference(value)) {
+      const type = compiled.fn.inputs[i]!;
+      if (Object.keys(value).length !== 1 || typeof value.runtime !== "string" || !scalar(type, checkedIntegers)) {
+        throw new Error("runtime ABI references require uint256 or bytes32 leaves (full-width int256 also supported)");
+      }
+      headWords[i] = ZERO_WORD_HEX;
+      const bits = param.kind === "bool" ? 1 : param.kind === "uint" || param.kind === "int" ? param.bits : 256;
+      patches.push(Object.freeze({
+        offset: 4 + i * 32,
+        reference: value.runtime,
+        ...(param.kind === "int" ? { signed: true as const } : {}),
+        ...(bits < 256 ? { bits } : {}),
+      }));
+      continue;
+    }
+    switch (param.kind) {
+      case "address": {
+        if (typeof value !== "string") return null;
+        const lower = fastLowerAddress(value);
+        headWords[i] = `000000000000000000000000${lower.slice(2)}`;
+        break;
+      }
+      case "bool": {
+        let boolVal: boolean;
+        if (typeof value === "boolean") {
+          boolVal = value;
+        } else if (typeof value === "bigint") {
+          if (value !== 0n && value !== 1n) throw new Error("declared bool value out of range");
+          boolVal = value === 1n;
+        } else {
+          return null;
+        }
+        headWords[i] = boolVal
+          ? "0000000000000000000000000000000000000000000000000000000000000001"
+          : ZERO_WORD_HEX;
+        break;
+      }
+      case "uint": {
+        const n = parseFastBigInt(value);
+        if (n === null || n < 0n || n > param.max) return null;
+        headWords[i] = encodeUint256WordHex(n);
+        break;
+      }
+      case "int": {
+        const n = parseFastBigInt(value);
+        if (n === null || n < param.min || n > param.max) return null;
+        headWords[i] = encodeUint256WordHex(n < 0n ? BigInt.asUintN(256, n) : n);
+        break;
+      }
+      case "fixedBytes": {
+        if (typeof value !== "string" || value.length !== 2 + param.byteLen * 2 || !HEX_BYTES_RE.test(value)) {
+          return null;
+        }
+        headWords[i] = value.slice(2).toLowerCase().padEnd(64, "0");
+        break;
+      }
+      case "bytes": {
+        let hexBody: string;
+        if (typeof value === "string") {
+          if (!HEX_BYTES_RE.test(value)) return null;
+          hexBody = value.slice(2).toLowerCase();
+        } else if (value instanceof Uint8Array) {
+          hexBody = Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString("hex");
+        } else {
+          return null;
+        }
+        dynamicEntries.push({ index: i, hex: hexBody, byteLen: hexBody.length / 2 });
+        headWords[i] = ZERO_WORD_HEX;
+        break;
+      }
+    }
+  }
+
+  let data = compiled.selector;
+  if (dynamicEntries.length === 0) {
+    for (let i = 0; i < headWords.length; i++) data += headWords[i]!;
+  } else {
+    let tailOffset = fastParams.length * 32;
+    const tailChunks: string[] = [];
+    for (const entry of dynamicEntries) {
+      headWords[entry.index] = encodeUint256WordHex(BigInt(tailOffset));
+      const paddedByteLen = Math.ceil(entry.byteLen / 32) * 32;
+      tailChunks.push(encodeUint256WordHex(BigInt(entry.byteLen)));
+      if (paddedByteLen > 0) {
+        tailChunks.push(entry.hex.padEnd(paddedByteLen * 2, "0"));
+      }
+      tailOffset += 32 + paddedByteLen;
+    }
+    for (let i = 0; i < headWords.length; i++) data += headWords[i]!;
+    for (let i = 0; i < tailChunks.length; i++) data += tailChunks[i]!;
+  }
+  return Object.freeze({ data, patches: Object.freeze(patches) });
+}
+
 /** ABI layout is derived from the ABI encoder's canonical head/tail offsets.
  * Array lengths and dynamic bytes are known when compiling; only fixed-size
  * scalar leaves may be replaced at transaction time. Never patch offset words. */
@@ -47,11 +244,11 @@ export function encodeDeclarativeCall(
   args: readonly unknown[],
   options: { readonly checkedIntegers?: true } = {},
 ): { readonly data: string; readonly patches: readonly { offset: number; reference: string; signed?: true; bits?: number }[] } {
-  const abi = new Interface([signature]);
-  const functions = abi.fragments.filter(f => f.type === "function");
-  if (functions.length !== 1) throw new Error("declared call requires one function");
-  const fn = abi.getFunction(functions[0]!.format("sighash"))!;
+  const compiled = compiledCallSignature(signature);
+  const { abi, fn } = compiled;
   if (!Array.isArray(args) || args.length !== fn.inputs.length) throw new Error("declared call arguments");
+  const fast = tryEncodeFastCall(compiled, args, options.checkedIntegers === true);
+  if (fast !== null) return fast;
   function placeholder(type: ParamType, value: any): any {
     if (reference(value)) {
       if (Object.keys(value).length !== 1 || typeof value.runtime !== "string" || !scalar(type, options.checkedIntegers === true))

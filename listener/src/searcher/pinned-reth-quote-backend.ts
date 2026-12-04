@@ -41,6 +41,12 @@ import {
 } from "./reth-transport-scheduler.js";
 import { isRpcQuotaExhaustedError, isRpcThrottleError } from "./rpc-throttle-guard.js";
 
+const PINNED_MULTICALL3_ADDRESS = "0xca11bde05977b3631167028862be2a173976ca11";
+const PINNED_MULTICALL3_IFACE = new ethers.Interface([
+  "function aggregate3((address target,bool allowFailure,bytes callData)[] calls) view returns ((bool success,bytes returnData)[] returnData)",
+]);
+const DEFAULT_PINNED_MULTICALL3_CHUNK_SIZE = 36;
+
 /**
  * Pass-scoped source-hash pinned quote backend for block-scan producer and
  * exact work.
@@ -104,6 +110,10 @@ export interface PinnedRethQuoteBackendOptions {
    */
   readonly persistentEthCallCachePath?: string;
   readonly onPersistentCacheError?: (error: Error) => void;
+  /** Pack eligible read-only eth_call items (no custom `from`) into Multicall3.aggregate3 chunks. */
+  readonly multicall3?: boolean;
+  /** Max subcalls per Multicall3.aggregate3 eth_call (default 36). */
+  readonly multicall3ChunkSize?: number;
 }
 
 interface SharedPendingCall {
@@ -119,6 +129,8 @@ export class PinnedRethQuoteBackend
 {
   private readonly maxBatchSize: number;
   private readonly maxConcurrentBatches: number;
+  private readonly multicall3: boolean;
+  private readonly multicall3ChunkSize: number;
   private readonly transportScheduler: Pick<RethTransportScheduler, "run">;
   private standaloneScheduler: RethTransportScheduler | undefined;
   private transportLoad: RethTransportLoad | undefined;
@@ -192,6 +204,16 @@ export class PinnedRethQuoteBackend
      */
     this.maxBatchSize = options.maxBatchSize ?? 32;
     this.maxConcurrentBatches = options.maxConcurrentBatches ?? 8;
+    const envMulticall = process.env.SEARCHER_PINNED_QUOTE_MULTICALL3;
+    const isLoopback = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::|\/|$)/i.test(rpcUrl);
+    this.multicall3 = options.multicall3 ?? (envMulticall === "1" || (envMulticall !== "0" && !isLoopback));
+    const configuredChunk = options.multicall3ChunkSize ??
+      (process.env.SEARCHER_PINNED_QUOTE_MULTICALL3_CHUNK_SIZE
+        ? Number(process.env.SEARCHER_PINNED_QUOTE_MULTICALL3_CHUNK_SIZE)
+        : DEFAULT_PINNED_MULTICALL3_CHUNK_SIZE);
+    this.multicall3ChunkSize = Number.isFinite(configuredChunk) && configuredChunk >= 2
+      ? Math.floor(configuredChunk)
+      : DEFAULT_PINNED_MULTICALL3_CHUNK_SIZE;
     this.transportScheduler = options.transportScheduler ?? this.localScheduler();
     this.transportLane = options.transportLane ?? "exact";
     this.scopeLabel = options.scopeLabel ?? "exact quote";
@@ -629,6 +651,8 @@ export class PinnedRethQuoteBackend
       scopeLabel: `${this.scopeLabel} critical preparation`,
       onSourceUnavailable: this.options.onSourceUnavailable,
       onRpcThrottle: this.options.onRpcThrottle,
+      multicall3: this.multicall3,
+      multicall3ChunkSize: this.multicall3ChunkSize,
     });
     view.ownerBackend = this;
     this.criticalBackend = view;
@@ -1168,6 +1192,39 @@ export class PinnedRethQuoteBackend
   }
 
   private async sendCallBatch(items: PendingQuoteItem[], scheduledLimit: number): Promise<void> {
+    if (!this.multicall3 || items.length < 2) {
+      await this.sendDirectCallBatch(items, scheduledLimit);
+      return;
+    }
+    const eligible: PendingQuoteItem[] = [];
+    const direct: PendingQuoteItem[] = [];
+    for (const item of items) {
+      if (!item.req.from && item.req.to.toLowerCase() !== PINNED_MULTICALL3_ADDRESS) {
+        eligible.push(item);
+      } else {
+        direct.push(item);
+      }
+    }
+    if (eligible.length < 2) {
+      await this.sendDirectCallBatch(items, scheduledLimit);
+      return;
+    }
+    const chunks: PendingQuoteItem[][] = [];
+    for (let i = 0; i < eligible.length; i += this.multicall3ChunkSize) {
+      const slice = eligible.slice(i, i + this.multicall3ChunkSize);
+      if (slice.length === 1) {
+        direct.push(slice[0]!);
+      } else {
+        chunks.push(slice);
+      }
+    }
+    await Promise.all([
+      ...chunks.map((chunk) => this.sendMulticall3CallChunk(chunk, scheduledLimit)),
+      ...(direct.length > 0 ? [this.sendDirectCallBatch(direct, scheduledLimit)] : []),
+    ]);
+  }
+
+  private async sendDirectCallBatch(items: PendingQuoteItem[], scheduledLimit: number): Promise<void> {
     const payloads = items.map((item) => ({
       jsonrpc: "2.0",
       id: item.id,
@@ -1182,6 +1239,226 @@ export class PinnedRethQuoteBackend
       ],
     }));
     await this.sendBatchPayloads(payloads, items, "eth_call", scheduledLimit);
+  }
+
+  private async sendMulticall3CallChunk(
+    items: PendingQuoteItem[],
+    scheduledLimit: number,
+  ): Promise<void> {
+    if (this.closed || this.scopeController.signal.aborted) {
+      const error = this.scopeAbortError("eth_call");
+      for (const item of items) this.rejectItem(item, error);
+      return;
+    }
+    const rpcId = this.nextId++;
+    const calldata = PINNED_MULTICALL3_IFACE.encodeFunctionData("aggregate3", [
+      items.map((item) => ({
+        target: item.req.to,
+        allowFailure: true,
+        callData: item.req.data,
+      })),
+    ]);
+    const payload = {
+      jsonrpc: "2.0",
+      id: rpcId,
+      method: "eth_call",
+      params: [
+        { to: PINNED_MULTICALL3_ADDRESS, data: calldata },
+        this.blockSpecifier,
+      ],
+    };
+
+    const controller = new AbortController();
+    const onScopeAbort = (): void => {
+      if (!controller.signal.aborted) {
+        controller.abort(this.scopeAbortError("eth_call"));
+      }
+    };
+    this.scopeController.signal.addEventListener("abort", onScopeAbort, { once: true });
+    const itemSignals = new Set(items.flatMap((item) =>
+      item.control.signal === undefined ? [] : [item.control.signal]
+    ));
+    const abortIfUnused = (): void => {
+      if (items.every((item) => item.settled) && !controller.signal.aborted) {
+        controller.abort(new StateCallAbortedError(
+          "JSON-RPC batch eth_call:multicall3 has no remaining waiters", "signal",
+        ));
+      }
+    };
+    for (const signal of itemSignals) signal.addEventListener("abort", abortIfUnused);
+    abortIfUnused();
+
+    const batchStartedAtMs = Date.now();
+    let response: JsonRpcHttpResponse;
+    try {
+      if (controller.signal.aborted) throw controller.signal.reason;
+      response = await this.runTransport(controller.signal, async (wireSignal, attempt, lease) => {
+        if (items.some(item => item.settled) || items.length > attempt.batchSize || scheduledLimit > attempt.concurrency ||
+            (attempt.batch?.notBeforeMs ?? 0) > Date.now()) {
+          this.pending.unshift(...items.filter(item => !item.settled));
+          throw new QueuedTransportRetry();
+        }
+        this.batchesSent++;
+        this.batchedItems += items.length;
+        this.maxBatchItemsSent = Math.max(this.maxBatchItemsSent, items.length);
+        const wireStartedAtMs = process.env.SEARCHER_STATE_LATENCY_DIAGNOSTICS === "1" ? Date.now() : undefined;
+        const batchId = `${this.diagnosticBackendId}:${this.batchesSent}`;
+        if (wireStartedAtMs !== undefined) {
+          try {
+            console.log(`[searcher/quote-batch-dispatch] ${JSON.stringify({
+              batchId, sourceBlockHash: this.blockSpecifier.blockHash,
+              lane: this.transportLane, scopeLabel: this.scopeLabel, method: "eth_call:multicall3",
+              createdAtMs: batchStartedAtMs, startedAtMs: wireStartedAtMs,
+              permitQueueWaitMs: lease.queueWaitMs, schedulerActiveTotal: lease.activeTotal,
+              schedulerPermitWaitMs: lease.permitWaitMs, schedulerResumeDelayMs: lease.resumeDelayMs,
+              calls: items.map(item => ({
+                rpcId: item.id, target: item.req.to.toLowerCase(),
+                from: null,
+                selector: item.req.data.length >= 10 ? item.req.data.slice(0, 10).toLowerCase() : null,
+                calldataSha256: sha256(Buffer.from(item.req.data.slice(2), "hex")),
+                enqueuedAtMs: item.enqueuedAtMs ?? null,
+              })),
+            })}`);
+          } catch { /* No payload, result body or endpoint belongs in diagnostics. */ }
+        }
+        let httpTiming: JsonRpcHttpTiming | undefined;
+        let wireResponse: JsonRpcHttpResponse | undefined;
+        try {
+          wireResponse = await postJsonRpc(this.rpcUrl, payload as never, wireSignal,
+            wireStartedAtMs === undefined ? undefined : timing => { httpTiming = timing; });
+        } catch (err) {
+          if (
+            this.options.retryRpcThrottle &&
+            !wireSignal.aborted &&
+            err instanceof Error &&
+            ((err as NodeJS.ErrnoException).code === "ECONNRESET" ||
+              (err as NodeJS.ErrnoException).code === "EPIPE")
+          ) {
+            throw new PinnedReadConnectionReset(err);
+          }
+          throw err;
+        } finally {
+          if (wireStartedAtMs !== undefined) {
+            try {
+              console.log(`[searcher/quote-batch-timing] ${JSON.stringify({
+                batchId,
+                sourceBlockHash: this.blockSpecifier.blockHash,
+                lane: this.options.transportLane ?? "exact", scopeLabel: this.options.scopeLabel ?? "exact quote",
+                method: "eth_call:multicall3", items: items.length, startedAtMs: wireStartedAtMs,
+                wallMs: Date.now() - wireStartedAtMs,
+                status: wireResponse === undefined ? "transport-failed" : "returned",
+                statusCode: wireResponse?.statusCode ?? null,
+                permitQueueWaitMs: lease.queueWaitMs,
+                schedulerPermitWaitMs: lease.permitWaitMs, schedulerResumeDelayMs: lease.resumeDelayMs,
+                createdAtMs: batchStartedAtMs,
+                http: httpTiming ?? null,
+              })}`);
+            } catch { /* No diagnostic may change retry, cancellation or quote results. */ }
+          }
+        }
+        const retryInternal = this.options.retryRpcThrottle && this.transportLane === "producer-bulk" &&
+          wireResponse.statusCode >= 200 && wireResponse.statusCode < 300;
+        if (retryInternal && wireResponse.body && !Array.isArray(wireResponse.body)) {
+          const envelope = wireResponse.body as { jsonrpc?: unknown; id?: unknown; error?: unknown; result?: unknown };
+          const r = envelope.error as { code?: unknown; message?: unknown; data?: unknown } | null | undefined;
+          if (r && typeof r.message === "string" && /^internal(?: server| json-rpc)? error[.!]?$/i.test(r.message.trim()) &&
+              envelope.jsonrpc === "2.0" && !Object.hasOwn(envelope, "result") &&
+              (r.code === -32000 || r.code === -32603) && r.data == null) {
+            throw new PinnedRpcInternalReadError(r.message, r.code as number);
+          }
+        }
+        if (attempt.bulkRecovering && wireResponse.statusCode >= 200 && wireResponse.statusCode < 300 &&
+            wireResponse.body && !Array.isArray(wireResponse.body) &&
+            typeof (wireResponse.body as { result?: unknown }).result === "string" &&
+            !wireSignal.aborted && !this.closed &&
+            items.every(item => !item.settled && !this.callControlError(item.control, item.req.to))) {
+          lease.load?.bulkQuotes?.healthy(attempt);
+        }
+        return wireResponse;
+      }, (error, attempt) => this.queueTransportRetry(items, error, attempt) === "queued", items);
+    } catch (transportError) {
+      if (transportError instanceof QueuedTransportRetry) return;
+      if (this.closed || this.scopeController.signal.aborted || controller.signal.aborted) {
+        this.abortedBatches++;
+        const error = this.scopeAbortError("eth_call");
+        for (const item of items) this.rejectItem(item, error);
+        return;
+      }
+      this.batchFailures++;
+      if (isRethTransportTimeout(transportError) || transportError instanceof PinnedReadConnectionReset ||
+          transportError instanceof PinnedRpcInternalReadError) {
+        for (const item of items) this.rejectItem(item, transportError);
+        return;
+      }
+      await this.handleBatchFailure(items, "eth_call", transportError);
+      return;
+    } finally {
+      this.batchLatencyMs += Math.max(0, Date.now() - batchStartedAtMs);
+      this.scopeController.signal.removeEventListener("abort", onScopeAbort);
+      for (const signal of itemSignals) signal.removeEventListener("abort", abortIfUnused);
+    }
+
+    if (response.reusedSocket) this.batchesOnReusedSocket++;
+    else this.batchesOnNewSocket++;
+
+    if (this.scopeController.signal.aborted || this.closed) {
+      this.completedAfterScopeAbort++;
+      const error = this.scopeAbortError("eth_call");
+      for (const item of items) this.rejectItem(item, error);
+      return;
+    }
+
+    const record = response.body && !Array.isArray(response.body)
+      ? response.body as { id?: unknown; result?: unknown; error?: unknown }
+      : null;
+    let decoded: readonly { readonly success: boolean; readonly returnData: string }[] | undefined;
+    if (
+      response.statusCode >= 200 &&
+      response.statusCode < 300 &&
+      record !== null &&
+      record.id === rpcId &&
+      record.error == null &&
+      typeof record.result === "string" &&
+      /^0x(?:[0-9a-f]{2})*$/i.test(record.result)
+    ) {
+      try {
+        const out = PINNED_MULTICALL3_IFACE.decodeFunctionResult("aggregate3", record.result)[0] as
+          readonly { readonly success: boolean; readonly returnData: string }[];
+        if (Array.isArray(out) && out.length === items.length) {
+          decoded = out;
+        }
+      } catch {
+        decoded = undefined;
+      }
+    }
+
+    if (!decoded) {
+      // Lossless fallback: outer aggregate3 call reverted/OOG/malformed; re-run only this chunk via native eth_call batch.
+      const remaining = items.filter((item) => !item.settled);
+      if (remaining.length > 0) {
+        await this.sendDirectCallBatch(remaining, scheduledLimit);
+      }
+      return;
+    }
+
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i]!;
+      if (item.settled) continue;
+      const entry = decoded[i]!;
+      const returnData = typeof entry.returnData === "string" ? entry.returnData : "0x";
+      if (entry.success) {
+        this.resolveItem(item, returnData);
+      } else {
+        this.rejectItem(
+          item,
+          rpcItemError({ to: item.req.to }, {
+            code: 3,
+            message: "execution reverted",
+            data: returnData,
+          }),
+        );
+      }
+    }
   }
 
   private async sendSimulationBatch(

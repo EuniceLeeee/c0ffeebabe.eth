@@ -1,1 +1,71 @@
-{"type":"familyModule","source":{"eventTopic0":"0xd013ca23e77a65003c2c659c5442c00c805371b7fc1ebd4c206c41d1536bd90b","transferTopic":"0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef","inputs":["0xa6417ed6","0x23b872dd","0xa9059cbb"],"outputs":["0xa6417ed6"]}}
+{
+  "type": "eventSwap",
+  "source": {
+    "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+    "inputs": [
+      "0xa6417ed6",
+      "0x23b872dd",
+      "0xa9059cbb"
+    ],
+    "outputs": [
+      "0xa6417ed6"
+    ],
+    "call": {
+      "uintArgs": {
+        "calldataDx": {
+          "index": 2,
+          "optional": true
+        }
+      }
+    },
+    "event": {
+      "topic0": "0xd013ca23e77a65003c2c659c5442c00c805371b7fc1ebd4c206c41d1536bd90b",
+      "topicCount": 2,
+      "dataWords": 4,
+      "uintFields": {
+        "amountIn": "data1",
+        "amountOut": "data3"
+      }
+    },
+    "settlement": {
+      "order": "transfersBeforeEvent",
+      "in": {
+        "scope": "subtree",
+        "beforeEvent": true,
+        "tiers": [
+          {
+            "notFrom": "$zero",
+            "to": "$target",
+            "amount": "$amountIn"
+          },
+          {
+            "from": "$sender",
+            "to": "$target",
+            "amount": "$calldataDx"
+          }
+        ]
+      },
+      "out": {
+        "scope": "subtree",
+        "beforeEvent": true,
+        "tiers": [
+          {
+            "from": "$target",
+            "notTo": "$zero",
+            "amount": "$amountOut"
+          },
+          {
+            "notFrom": [
+              "$zero",
+              "$sender"
+            ],
+            "to": "$sender",
+            "notTo": "$zero",
+            "amount": "$amountOut"
+          }
+        ]
+      }
+    },
+    "evidence": "curve-token-exchange"
+  }
+}
