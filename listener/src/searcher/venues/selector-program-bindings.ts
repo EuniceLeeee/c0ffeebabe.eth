@@ -94,6 +94,7 @@ export class SelectorProgramBindingStore {
   readonly #cacheFile?: string;
   readonly #loadStaticFiles: boolean;
   readonly #nativeRoot: string;
+  readonly #initialBindings?: Readonly<Record<string, ProgramBindingEntry>>;
   readonly #loadedStatic = new Set<string>();
   readonly #bindings = new Map<string, ProgramBindingEntry>();
   readonly #selectorsByEdgeKey = new Map<string, string>();
@@ -111,8 +112,22 @@ export class SelectorProgramBindingStore {
     this.#cacheFile = options.cacheFile;
     this.#loadStaticFiles = options.loadStaticFiles ?? true;
     this.#nativeRoot = options.nativeRoot ?? selectorNativeRootDir();
-    if (options.initialBindings) {
-      for (const [edgeKey, entry] of Object.entries(options.initialBindings)) {
+    this.#initialBindings = options.initialBindings;
+    this.reloadFromCacheFile();
+  }
+
+  /** Reload bindings from `initialBindings` and the on-disk cache file (if present). */
+  reloadFromCacheFile(): void {
+    if (this.#bgFlushTimer) {
+      clearTimeout(this.#bgFlushTimer);
+      this.#bgFlushTimer = undefined;
+    }
+    this.#loadedStatic.clear();
+    this.#selectorsByEdgeKey.clear();
+    this.#bindings.clear();
+    this.#dirty = false;
+    if (this.#initialBindings) {
+      for (const [edgeKey, entry] of Object.entries(this.#initialBindings)) {
         this.#bindings.set(edgeKey, { ...entry });
       }
     }

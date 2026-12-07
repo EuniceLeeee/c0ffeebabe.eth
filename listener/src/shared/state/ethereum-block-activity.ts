@@ -157,22 +157,31 @@ function validTransaction(tx: unknown, blockHash: string, number: bigint, timest
 /** EIP-7702's authority code/nonce write occurs before ordinary traced execution.
  * Recover every well-formed signature, including wrong-chain or stale-nonce tuples:
  * over-invalidation is safe and avoids extra state reads/another execution pipeline.
- * Unrecoverable tuples fail closed rather than treating an unknown authority as clean.
+ * Per EIP-7702 (`core/state_transition.go:applyAuthorization`), a tuple with
+ * invalid/zeroed/unrecoverable signature is skipped before any state or access-list
+ * write, so valid-envelope no-op signatures touch zero authority accounts (`[]`);
+ * malformed JSON-RPC/RLP envelopes still fail closed (`null`).
  */
 function authorizationActivity(value: unknown): readonly string[] | null {
   if (!record(value) || !knownFields(value, AUTHORIZATION_FIELDS) || !matches(ADDRESS, value.address)) return null;
   const chainId = quantity(value.chainId), nonce = quantity(value.nonce, 64);
   const yParity = quantity(value.yParity, 8), r = quantity(value.r), s = quantity(value.s);
-  if (chainId === null || nonce === null || (yParity !== 0n && yParity !== 1n) ||
-      r === null || r === 0n || r >= SECP256K1_ORDER || s === null || s === 0n || s > SECP256K1_ORDER / 2n) return null;
+  if (chainId === null || nonce === null || yParity === null || r === null || s === null) return null;
+  if (yParity > 1n || r === 0n || r >= SECP256K1_ORDER || s === 0n || s > SECP256K1_ORDER / 2n) {
+    return [];
+  }
   const target = value.address.toLowerCase();
-  // ethers hashAuthorization uses integer-to-minimal-bytes RLP: zero is empty,
-  // NOT 0x00. Its digest matches the pinned geth SigHash above.
-  const authority = verifyAuthorization({ chainId, address: target, nonce },
-    { yParity: yParity === 0n ? 0 : 1, r: toBeHex(r, 32), s: toBeHex(s, 32) }).toLowerCase();
-  // Authorization writes the authority's code/nonce, not the delegation target
-  // (including the zero-address revocation target).
-  return [authority];
+  try {
+    // ethers hashAuthorization uses integer-to-minimal-bytes RLP: zero is empty,
+    // NOT 0x00. Its digest matches the pinned geth SigHash above.
+    const authority = verifyAuthorization({ chainId, address: target, nonce },
+      { yParity: yParity === 0n ? 0 : 1, r: toBeHex(r, 32), s: toBeHex(s, 32) }).toLowerCase();
+    // Authorization writes the authority's code/nonce, not the delegation target
+    // (including the zero-address revocation target).
+    return [authority];
+  } catch {
+    return [];
+  }
 }
 
 function record(value: unknown): value is Record<string, unknown> {

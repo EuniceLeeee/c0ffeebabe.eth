@@ -111,12 +111,10 @@ const TEST_ORCHESTRATION_FILES = new Set([
   "src/searcher/quoted-edge-funnel-gate.ts",
   "src/searcher/selector-parity-physical-exclusion.ts",
   "src/searcher/competitor-triage.ts",
-  "src/searcher/competitor-gap-cli.ts",
 ]);
 
 const COMPETITOR_GAP_OUTER_SHELL_FILES = new Set([
   "src/searcher/competitor-triage.ts",
-  "src/searcher/competitor-gap-cli.ts",
 ]);
 
 const FORBIDDEN_INTERNAL_CORE_IMPORTS_IN_OUTER_SHELL = [

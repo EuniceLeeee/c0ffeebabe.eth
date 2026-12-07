@@ -20,7 +20,7 @@
     "start": "node dist/searcher/main.js",
     "dev": "tsx src/searcher/main.ts",
     "searcher:replay-live": "node --import tsx src/searcher/live-dryrun-replay-cli.ts",
-    "searcher:competitor-gap": "node --import tsx src/searcher/competitor-gap-cli.ts",
+    "searcher:competitor-gap": "node --import tsx src/searcher/live-dryrun-replay-cli.ts",
     "legacy:start": "node dist/index.js",
     "legacy:dev": "tsx src/index.ts",
     "builder-stats": "node --import tsx src/builder-stats.ts",

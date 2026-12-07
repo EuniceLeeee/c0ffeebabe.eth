@@ -5008,6 +5008,7 @@ interface CachedSqlTablesSummary {
   readonly fromBlock: number;
   readonly toBlock: number;
   readonly edgesByPoolSelector: Map<string, readonly SqlPriceEdge[]>;
+  readonly edgesByPool: Map<string, readonly SqlPriceEdge[]>;
   readonly fundingAssetsLower: ReadonlySet<string>;
 }
 
@@ -5038,11 +5039,25 @@ async function loadCachedSqlTablesSummary(readyInputPath: string): Promise<Cache
     pending = (async () => {
       const loaded = await loadLiveSqlTables(resolved, sha);
       const edgesByPoolSelector = new Map<string, SqlPriceEdge[]>();
+      const edgesByPool = new Map<string, SqlPriceEdge[]>();
       for (const edge of loaded.edges) {
-        const key = `${edge.poolAddress.toLowerCase()}:${edge.selector.toLowerCase()}`;
+        const poolLower = edge.poolAddress.toLowerCase();
+        const selectorLower = edge.selector.toLowerCase();
+        const key = `${poolLower}:${selectorLower}`;
         const list = edgesByPoolSelector.get(key);
         if (list) list.push(edge);
         else edgesByPoolSelector.set(key, [edge]);
+
+        const edgeMod = sqlSelectorModules.get(selectorLower);
+        if (
+          edgeMod &&
+          edgeMod.definition.domain !== "funding" &&
+          (isCapableSqlSourceTemplateLeg(edgeMod) || isEnabledSqlExecutionLeg(edgeMod))
+        ) {
+          const poolList = edgesByPool.get(poolLower);
+          if (poolList) poolList.push(edge);
+          else edgesByPool.set(poolLower, [edge]);
+        }
       }
       const fundingAssetsLower = new Set<string>(
         loaded.fundingAssets.map((f) => f.asset.toLowerCase()),
@@ -5051,6 +5066,7 @@ async function loadCachedSqlTablesSummary(readyInputPath: string): Promise<Cache
         fromBlock: loaded.manifest.fromBlock,
         toBlock: loaded.manifest.toBlock,
         edgesByPoolSelector,
+        edgesByPool,
         fundingAssetsLower,
       };
     })();
@@ -5080,13 +5096,29 @@ function loadCachedContinuationSummary(continuationDir: string): CachedContinuat
   let sourceBlock = baselineBlock;
 
   const statusByEdgeId = new Map<string, string>();
+  const hasPoolOrigin = new Set<string>();
+  const rawPoolOrigins = baseDoc?.pricing?.lineage?.poolOrigins;
+  if (rawPoolOrigins && typeof (rawPoolOrigins as Iterable<unknown>)[Symbol.iterator] === "function") {
+    for (const entry of rawPoolOrigins as Iterable<unknown>) {
+      if (Array.isArray(entry) && typeof entry[0] === "string") {
+        hasPoolOrigin.add(entry[0]);
+      }
+    }
+  }
   if (rawRows instanceof Map) {
     for (const [edgeId, row] of rawRows) {
-      if (typeof row?.status === "string") statusByEdgeId.set(String(edgeId), row.status);
+      if (typeof row?.status === "string") {
+        const key = String(edgeId);
+        statusByEdgeId.set(key, row.status);
+        if (row.status === "quoted") hasPoolOrigin.add(key);
+      }
     }
   } else if (rawRows && typeof rawRows === "object") {
     for (const [edgeId, row] of Object.entries(rawRows as Record<string, any>)) {
-      if (typeof row?.status === "string") statusByEdgeId.set(edgeId, row.status);
+      if (typeof row?.status === "string") {
+        statusByEdgeId.set(edgeId, row.status);
+        if (row.status === "quoted") hasPoolOrigin.add(edgeId);
+      }
     }
   }
 
@@ -5106,13 +5138,28 @@ function loadCachedContinuationSummary(continuationDir: string): CachedContinuat
     const edit = delta?.effective;
     if (!edit) continue;
     for (const key of edit.removals ?? []) {
-      statusByEdgeId.delete(String(key));
+      const k = String(key);
+      statusByEdgeId.delete(k);
+      hasPoolOrigin.delete(k);
+    }
+    for (const key of edit.dirtyUnfunded ?? []) {
+      hasPoolOrigin.delete(String(key));
     }
     const updates = edit.updates instanceof Map ? [...edit.updates] : (edit.updates ?? []);
     for (const entry of updates) {
       if (!Array.isArray(entry) || entry.length < 2) continue;
       const [key, row] = entry;
-      if (typeof row?.status === "string") statusByEdgeId.set(String(key), row.status);
+      if (typeof row?.status === "string") {
+        const k = String(key);
+        statusByEdgeId.set(k, row.status);
+        if (row.status === "quoted") hasPoolOrigin.add(k);
+        else if (row.status !== "missing-valuation") hasPoolOrigin.delete(k);
+      }
+    }
+  }
+  for (const [edgeId, st] of statusByEdgeId) {
+    if (st === "missing-valuation" && hasPoolOrigin.has(edgeId)) {
+      statusByEdgeId.set(edgeId, "quoted");
     }
   }
 
@@ -5151,24 +5198,72 @@ export async function inspectStaticRouteCoverage(
       results.push(Object.freeze({ ...leg, status: "FUNDING_CALL", matchedEdgeIds: [] }));
       continue;
     }
-    if (!mod || (!isCapableSqlSourceTemplateLeg(mod) && !isEnabledSqlExecutionLeg(mod))) {
-      results.push(Object.freeze({ ...leg, status: "UNADAPTED_SELECTOR", matchedEdgeIds: [] }));
-      continue;
-    }
+    const isAdaptedCapable = Boolean(mod && (isCapableSqlSourceTemplateLeg(mod) || isEnabledSqlExecutionLeg(mod)));
     if (!readySummary) {
-      results.push(Object.freeze({ ...leg, status: "ADAPTED_DISCOVERED", matchedEdgeIds: [] }));
+      results.push(
+        Object.freeze({
+          ...leg,
+          status: isAdaptedCapable ? "ADAPTED_DISCOVERED" : "UNADAPTED_SELECTOR",
+          matchedEdgeIds: [],
+        }),
+      );
       continue;
     }
 
-    const candidates = readySummary.edgesByPoolSelector.get(`${poolLower}:${selectorLower}`) ?? [];
-    const matched = candidates.filter((edge) => {
-      if (leg.poolId && (edge.poolId ?? "").toLowerCase() !== leg.poolId.toLowerCase()) return false;
+    const filterByLegCoords = (edge: SqlPriceEdge): boolean => {
+      if (leg.poolId) {
+        if ((edge.poolId ?? "").toLowerCase() !== leg.poolId.toLowerCase()) return false;
+      } else if (edge.poolId) {
+        return false;
+      }
       if (leg.tokenIn && edge.tokenIn.toLowerCase() !== leg.tokenIn.toLowerCase()) return false;
       if (leg.tokenOut && edge.tokenOut.toLowerCase() !== leg.tokenOut.toLowerCase()) return false;
       return true;
-    });
+    };
+
+    const exactCandidates = isAdaptedCapable
+      ? (readySummary.edgesByPoolSelector.get(`${poolLower}:${selectorLower}`) ?? [])
+      : [];
+    let matched = exactCandidates.filter(filterByLegCoords);
+    let matchedInIds: string[] | null = null;
+    let matchedOutIds: string[] | null = null;
+
     if (matched.length === 0) {
-      results.push(Object.freeze({ ...leg, status: "UNDISCOVERED_EDGE", matchedEdgeIds: [] }));
+      const samePoolEdges = readySummary.edgesByPool.get(poolLower) ?? [];
+      if (isAdaptedCapable || (leg.tokenIn && leg.tokenOut)) {
+        matched = samePoolEdges.filter(filterByLegCoords);
+      }
+      if (matched.length === 0 && leg.tokenIn && leg.tokenOut && !leg.poolId) {
+        const tokenInLower = leg.tokenIn.toLowerCase();
+        const tokenOutLower = leg.tokenOut.toLowerCase();
+        const inEdges = samePoolEdges.filter(
+          (edge) =>
+            !edge.poolId &&
+            edge.tokenIn.toLowerCase() === tokenInLower &&
+            edge.tokenOut.toLowerCase() === poolLower,
+        );
+        const outEdges = samePoolEdges.filter(
+          (edge) =>
+            !edge.poolId &&
+            edge.tokenIn.toLowerCase() === poolLower &&
+            edge.tokenOut.toLowerCase() === tokenOutLower,
+        );
+        if (inEdges.length > 0 && outEdges.length > 0) {
+          matched = [...inEdges, ...outEdges];
+          matchedInIds = inEdges.map((e) => e.candidateInstanceKey);
+          matchedOutIds = outEdges.map((e) => e.candidateInstanceKey);
+        }
+      }
+    }
+
+    if (matched.length === 0) {
+      results.push(
+        Object.freeze({
+          ...leg,
+          status: isAdaptedCapable ? "UNDISCOVERED_EDGE" : "UNADAPTED_SELECTOR",
+          matchedEdgeIds: [],
+        }),
+      );
       continue;
     }
 
@@ -5178,11 +5273,27 @@ export async function inspectStaticRouteCoverage(
       continue;
     }
 
-    const statuses = matchedEdgeIds.map((id) => contSummary.statusByEdgeId.get(id) ?? "missing-valuation");
     let status: StaticLegCoverageStatus;
-    if (statuses.includes("quoted")) status = "ADAPTED_QUOTED";
-    else if (statuses.includes("missing-valuation")) status = "UNQUOTED_MISSING_VALUATION";
-    else status = "UNQUOTED_FAILED";
+    if (matchedInIds && matchedOutIds) {
+      const inStatuses = matchedInIds.map((id) => contSummary.statusByEdgeId.get(id) ?? "missing-valuation");
+      const outStatuses = matchedOutIds.map((id) => contSummary.statusByEdgeId.get(id) ?? "missing-valuation");
+      const inQuoted = inStatuses.includes("quoted");
+      const outQuoted = outStatuses.includes("quoted");
+      if (inQuoted && outQuoted) status = "ADAPTED_QUOTED";
+      else if (
+        (!inQuoted && inStatuses.includes("missing-valuation")) ||
+        (!outQuoted && outStatuses.includes("missing-valuation"))
+      ) {
+        status = "UNQUOTED_MISSING_VALUATION";
+      } else {
+        status = "UNQUOTED_FAILED";
+      }
+    } else {
+      const statuses = matchedEdgeIds.map((id) => contSummary.statusByEdgeId.get(id) ?? "missing-valuation");
+      if (statuses.includes("quoted")) status = "ADAPTED_QUOTED";
+      else if (statuses.includes("missing-valuation")) status = "UNQUOTED_MISSING_VALUATION";
+      else status = "UNQUOTED_FAILED";
+    }
     results.push(Object.freeze({ ...leg, status, matchedEdgeIds }));
   }
 

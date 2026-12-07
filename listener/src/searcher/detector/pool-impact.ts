@@ -1029,17 +1029,16 @@ function ownerFamilyId(
   return group.familyIds.length === 1 ? group.familyIds[0] : null;
 }
 
-/** Shared admission check for receipt impacts against the issued Graph surface. */
+/** Shared admission check for receipt impacts against the issued Graph surface (allows same physical pool across selectors). */
 export function impactMatchesAdmittedEdge(
   impact: PoolImpact,
   graph: readonly TokenEdge[],
 ): boolean {
   return graph.some((edge) =>
-    edge.adapterId === impact.matchedAdapterId &&
     sameAddress(edgeObservationTarget(edge), impact.pool) &&
-    sameAddress(edge.tokenIn, impact.tokenIn) &&
-    sameAddress(edge.tokenOut, impact.tokenOut) &&
-    edgeObservationPoolIdEquals(edge, impact.poolId)
+    edgeObservationPoolIdEquals(edge, impact.poolId) &&
+    ((sameAddress(edge.tokenIn, impact.tokenIn) && sameAddress(edge.tokenOut, impact.tokenOut)) ||
+      (sameAddress(edge.tokenIn, impact.tokenOut) && sameAddress(edge.tokenOut, impact.tokenIn)))
   );
 }
 

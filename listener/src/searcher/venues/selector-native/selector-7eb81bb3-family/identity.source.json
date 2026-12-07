@@ -1,0 +1,16 @@
+{
+  "format": "identity-options/v1",
+  "selector": "0x7eb81bb3",
+  "signature": "function bid(uint32, uint256, bool)",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_7EB81BB3_ENABLED"
+  },
+  "options": [
+    {
+      "id": "frankencoin-bid",
+      "tokenIn": "function zchf() view returns (address)",
+      "tokenOut": "$scope.tokenOut"
+    }
+  ]
+}

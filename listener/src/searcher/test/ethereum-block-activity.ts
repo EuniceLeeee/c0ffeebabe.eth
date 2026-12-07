@@ -207,17 +207,31 @@ for (const change of [{ to: null }, { accessList: undefined }, { maxFeePerGas: u
 const curveN = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
 for (const change of [
   { chainId: "0x01" }, { chainId: quantity(1n << 256n) }, { address: "0x1" },
-  { nonce: "0x00" }, { nonce: quantity(1n << 64n) }, { yParity: "0x2" }, { yParity: "0x1b" },
-  { r: "0x0" }, { r: quantity(curveN) }, { s: "0x0" }, { s: quantity(curveN / 2n + 1n) },
+  { nonce: "0x00" }, { nonce: quantity(1n << 64n) },
+  { yParity: "0x00" }, { yParity: quantity(1n << 8n) },
+  { r: "0x00" }, { r: quantity(1n << 256n) },
+  { s: "0x00" }, { s: quantity(1n << 256n) },
   { unknownFutureAuthorizationField: true }, { [Symbol("unknown")]: true },
-]) rejects("malformed or invalid authorization cannot establish coverage", block([{ ...transaction(4), authorizationList: [{ ...authorization(), ...change }] }]));
+]) rejects("malformed authorization envelope cannot establish coverage", block([{ ...transaction(4), authorizationList: [{ ...authorization(), ...change }] }]));
 for (const field of ["chainId", "address", "nonce", "yParity", "r", "s"]) {
   const missing = authorization(); delete missing[field];
   rejects(`missing authorization ${field}`, block([{ ...transaction(4), authorizationList: [missing] }]));
 }
-// A bad tuple can coexist with an otherwise valid transaction on-chain; refusal
-// means no carry proof, not a claim that the chain rejected the transaction.
-rejects("unrecoverable authorization fails closed", block([{ ...transaction(4), authorizationList: [{ ...authorization(), r: "0x5" }] }]));
+// Per EIP-7702 (`applyAuthorization`), valid RLP tuples with invalid/zeroed/unrecoverable
+// signatures are skipped before touching any authority state or access list.
+const basePassive = [...SYSTEM, ...CURRENT_PRECOMPILES, MINER, WITHDRAWAL].sort();
+for (const noopChange of [
+  { yParity: "0x2" }, { yParity: "0x1b" }, { r: "0x0" }, { r: "0x0", s: "0x0" },
+  { r: quantity(curveN) }, { s: "0x0" }, { s: quantity(curveN / 2n + 1n) }, { r: "0x5" },
+]) {
+  const noopTuple = { ...authorization(), ...noopChange };
+  const noopCov = ethereumBlockActivityCoverage(1n, block([{ ...transaction(4), authorizationList: [noopTuple] }]));
+  assert(noopCov, "EIP-7702 consensus no-op authorization tuple still establishes block coverage");
+  assert.deepEqual(noopCov.passiveTouchedAddresses, basePassive);
+  const mixedCov = ethereumBlockActivityCoverage(1n, block([{ ...transaction(4), authorizationList: [noopTuple, authorization()] }]));
+  assert(mixedCov);
+  assert.deepEqual(mixedCov.passiveTouchedAddresses, [...basePassive, authority].sort());
+}
 for (const change of [{ to: null }, { maxFeePerBlobGas: undefined }, { blobVersionedHashes: [] },
   { blobVersionedHashes: [hash("0")] }, { blobVersionedHashes: Array(1) }]) {
   rejects("malformed blob envelope", block([{ ...transaction(3), ...change }]));

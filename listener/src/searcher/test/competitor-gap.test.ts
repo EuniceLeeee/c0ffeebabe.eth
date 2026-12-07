@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { serialize } from "node:v8";
+import {
+  resolveContinuationHeadBlock,
+  syncCleanMainnetStateToSharedLiveState,
+} from "../live-dryrun-replay-cli.js";
 import {
   buildCausalPredecessorClosure,
   classifyCompetitorNonAtomic,
@@ -11,8 +20,13 @@ import {
   type MinimalReceiptLike,
   type RawLogLike,
 } from "../competitor-triage.js";
+import { Interface } from "ethers";
 import { inspectStaticRouteCoverage } from "../runtime/live-blockscan-runtime.js";
-import { isReadyUsableForTx, planMinimalReadyWindows, selectReadyFromPool, type ReadyPoolEntry } from "../competitor-gap-cli.js";
+import { isReadyUsableForTx, planMinimalReadyWindows, selectReadyFromPool, type ReadyPoolEntry } from "../runtime/sql-ready-builder.js";
+import { sqlDirectionId } from "../sql-edge-price-index.js";
+import { GENERATED_PRODUCTION_FAMILY_ENTRIES } from "../generated/production-family-entries.generated.js";
+import { fundingBindingsFromCall, selectorFundingInstanceKey, type SelectorNativeFundingDefinition } from "../venues/selector-native-funding-definition.js";
+import { selectorAssetOfferKey } from "../venues/selector-execution-keys.js";
 
 const TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
 const WETH = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
@@ -452,6 +466,20 @@ test("extractUncapturedBotCalls surfaces non-swap harvest and ERC-314 transfer-E
     `0xe5f454c8:${harvestContract}`,
     `0xa9059cbb[eth-hook]:${erc314Token}`,
   ]);
+
+  // Verify comma-separated Parity trace paths ("0,1,2" / "0,1,2,0,1") also attribute ETH return hooks.
+  const parityCalls = extractUncapturedBotCalls({
+    actors: new Set([eoa, bot]),
+    legs: [{ pool, selector: "0x128acb08", tokenIn: USDC, tokenOut: WETH }],
+    frames: [
+      { ok: true, kind: "call", sender: bot, target: pool, selector: "0x128acb08", value: "0x0", path: "0,1,1" },
+      { ok: true, kind: "call", sender: bot, target: erc314Token, selector: "0xa9059cbb", value: "0x0", path: "0,1,2" },
+      { ok: true, kind: "call", sender: erc314Token, target: bot, selector: "0x", value: "0x338879fb3de4e4", path: "0,1,2,0,1" },
+    ],
+  });
+  assert.deepEqual(parityCalls, [
+    `0xa9059cbb[eth-hook]:${erc314Token}`,
+  ]);
 });
 
 test("isReadyUsableForTx and selectReadyFromPool enforce unified per-tx [fromBlock, toBlock] containment", () => {
@@ -545,4 +573,458 @@ test("planMinimalReadyWindows enforces exact contiguous [N-7199, N] 7,200-block 
     { fromBlock: 26_568_525, toBlock: 26_575_724, coveredTxCount: 1 },
     { fromBlock: 26_546_925, toBlock: 26_554_124, coveredTxCount: 1 },
   ]);
+});
+
+test("syncCleanMainnetStateToSharedLiveState enforces monotonic forward head, preserves backward deltas, and replaces changed baselines", async () => {
+  const root = await mkdtemp(join(tmpdir(), "shared-live-state-sync-"));
+  const writeSigned = async (dir: string, name: string, value: unknown) => {
+    const payload = serialize(value);
+    const digest = createHash("sha256").update(payload).digest("hex");
+    await writeFile(join(dir, name), Buffer.concat([Buffer.from(digest + "\n"), payload]), { mode: 0o600 });
+  };
+  const makeState = async (
+    name: string,
+    opts: {
+      baselineFile: string;
+      baselineDigest: string;
+      baselineBlock: number;
+      deltas: Array<{ file: string; block: number }>;
+      headFile: string | null;
+      identity: string;
+    },
+  ) => {
+    const stateDir = join(root, name);
+    const contDir = join(stateDir, "continuation");
+    await rm(stateDir, { recursive: true, force: true });
+    await mkdir(contDir, { recursive: true });
+    await writeFile(join(stateDir, "program-bindings.json"), JSON.stringify({ tag: name }));
+    await writeSigned(contDir, opts.baselineFile, {
+      pricing: { pricing: { effectiveMids: { source: { number: opts.baselineBlock } } } },
+    });
+    for (const d of opts.deltas) {
+      await writeSigned(contDir, d.file, {
+        identity: opts.identity,
+        previous: null,
+        delta: { pricing: { effectiveMids: { source: { number: d.block } } } },
+      });
+    }
+    await writeSigned(contDir, "current.bin", {
+      version: 2,
+      pointer: {
+        identity: opts.identity,
+        baseline: { file: opts.baselineFile, digest: opts.baselineDigest, identity: opts.identity },
+        head: opts.headFile ? { file: opts.headFile, digest: `d-${opts.headFile}`, sequence: 1 } : null,
+      },
+    });
+    return stateDir;
+  };
+
+  try {
+    const sharedDir = join(root, "shared-live-state");
+    const state0 = await makeState("s0", {
+      baselineFile: "baseline-100.bin",
+      baselineDigest: "base-v1",
+      baselineBlock: 100,
+      deltas: [],
+      headFile: null,
+      identity: "id-v1",
+    });
+    const res0 = await syncCleanMainnetStateToSharedLiveState(state0, sharedDir);
+    assert.deepEqual(res0, { syncedContinuation: true, headAdvanced: true, headBlock: 100 });
+    assert.equal(resolveContinuationHeadBlock(join(sharedDir, "continuation"))?.headBlock, 100);
+    assert.equal(existsSync(join(sharedDir, "program-bindings.json")), true);
+
+    const stateFwd = await makeState("s1", {
+      baselineFile: "baseline-100.bin",
+      baselineDigest: "base-v1",
+      baselineBlock: 100,
+      deltas: [{ file: "delta-110.bin", block: 110 }],
+      headFile: "delta-110.bin",
+      identity: "id-v1",
+    });
+    const res1 = await syncCleanMainnetStateToSharedLiveState(stateFwd, sharedDir);
+    assert.deepEqual(res1, { syncedContinuation: true, headAdvanced: true, headBlock: 110 });
+    assert.equal(resolveContinuationHeadBlock(join(sharedDir, "continuation"))?.headBlock, 110);
+    assert.equal(existsSync(join(sharedDir, "continuation", "delta-110.bin")), true);
+
+    // Backward run must NOT regress shared headBlock (110 stays 110) while still storing missing delta-105.bin.
+    const stateBack = await makeState("s2", {
+      baselineFile: "baseline-100.bin",
+      baselineDigest: "base-v1",
+      baselineBlock: 100,
+      deltas: [{ file: "delta-105.bin", block: 105 }],
+      headFile: "delta-105.bin",
+      identity: "id-v1",
+    });
+    const res2 = await syncCleanMainnetStateToSharedLiveState(stateBack, sharedDir);
+    assert.deepEqual(res2, { syncedContinuation: true, headAdvanced: false, headBlock: 110 });
+    assert.equal(resolveContinuationHeadBlock(join(sharedDir, "continuation"))?.headBlock, 110);
+    assert.equal(existsSync(join(sharedDir, "continuation", "delta-105.bin")), true);
+
+    // Replaced baseline digest switches continuation round and prunes obsolete delta files.
+    const stateReplaced = await makeState("s3", {
+      baselineFile: "baseline-v2-100.bin",
+      baselineDigest: "base-v2",
+      baselineBlock: 100,
+      deltas: [{ file: "delta-v2-102.bin", block: 102 }],
+      headFile: "delta-v2-102.bin",
+      identity: "id-v2",
+    });
+    const res3 = await syncCleanMainnetStateToSharedLiveState(stateReplaced, sharedDir);
+    assert.deepEqual(res3, { syncedContinuation: true, headAdvanced: true, headBlock: 102 });
+    const headMeta = resolveContinuationHeadBlock(join(sharedDir, "continuation"));
+    assert.equal(headMeta?.baselineDigest, "base-v2");
+    assert.equal(headMeta?.headBlock, 102);
+    assert.equal(existsSync(join(sharedDir, "continuation", "delta-110.bin")), false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("inspectStaticRouteCoverage admits same-pool different-selector and 2-step self-LP while preserving singleton poolId isolation", async () => {
+  const root = await mkdtemp(join(tmpdir(), "same-pool-selector-cov-"));
+  const writeSigned = async (dir: string, name: string, value: unknown) => {
+    const payload = serialize(value);
+    const digest = createHash("sha256").update(payload).digest("hex");
+    await writeFile(join(dir, name), Buffer.concat([Buffer.from(digest + "\n"), payload]), { mode: 0o600 });
+  };
+
+  try {
+    const poolDirect = "0x890f4e345b1daed0367a877a1612f86a1f86985f";
+    const metaPool = "0x06cb22615ba53e60d67bf6c341a0fd5e718e1655";
+    const fei = "0x956f47f50a910163d8bf957cf5846d573e7f87ca";
+    const threeCrv = "0x6c3f90f043a72fa612cbac8115ee7e52bde6e490";
+    const vault = "0xba12222222228d8ba445958a75a0704d566bf2c8";
+    const poolIdVault = "0x" + "11".repeat(32);
+
+    const makeEdge = (selector: string, poolAddress: string, tokenIn: string, tokenOut: string, poolId: string | null = null) => {
+      const poolNamespace = poolId ? "contract-pool-id" : null;
+      const base = { chainId: 1 as const, selector, poolAddress, poolNamespace, poolId, tokenIn, tokenInId: null, tokenOut, tokenOutId: null };
+      return { candidateInstanceKey: sqlDirectionId(base), ...base };
+    };
+
+    const eSwapDirect = makeEdge("0x3df02124", poolDirect, USDC, USDT);
+    const eMetaIn = makeEdge("0x0c3e4b54", metaPool, fei, metaPool);
+    const eMetaOut = makeEdge("0x1a4d01d2", metaPool, metaPool, threeCrv);
+    const eVault = makeEdge("0x52bbbe29", vault, WETH, USDC, poolIdVault);
+
+    const edgesJsonl = [eSwapDirect, eMetaIn, eMetaOut, eVault].map((e) => JSON.stringify(e)).join("\n") + "\n";
+    const edgeBuf = Buffer.from(edgesJsonl, "utf8");
+    const edgeSha = createHash("sha256").update(edgeBuf).digest("hex");
+    const cutoffHash = "0x" + "ab".repeat(32);
+    await writeFile(join(root, "edges.jsonl"), edgeBuf);
+
+    const manifestDoc = {
+      format: "ready-fixed-edges/v1",
+      edgeFile: "edges.jsonl",
+      edgeSha256: edgeSha,
+      cutoffHash,
+      fromBlock: 100,
+      toBlock: 105,
+      rows: 4,
+    };
+    const manifestBuf = Buffer.from(JSON.stringify(manifestDoc), "utf8");
+    const manifestSha = createHash("sha256").update(manifestBuf).digest("hex");
+    await writeFile(join(root, "fixed-edge-manifest.json"), manifestBuf);
+
+    const flashMod = GENERATED_PRODUCTION_FAMILY_ENTRIES.find(
+      (e) => e.module.selectorFamilyModule.definition.selector === "0xe0232b42",
+    )!.module.selectorFamilyModule.definition as unknown as SelectorNativeFundingDefinition;
+    const flashInput = new Interface(["function flashLoan(address,uint256,bytes)"])
+      .encodeFunctionData("flashLoan", [WETH, 1_000_000n, "0x"])
+      .toLowerCase();
+    const binding = fundingBindingsFromCall(flashMod, 1, { target: MORPHO_BLUE, calldata: flashInput })[0]!;
+    const offerKey = selectorAssetOfferKey(selectorFundingInstanceKey(binding), { address: binding.asset });
+
+    const fundingDoc = {
+      format: "sql-live-funding/v1",
+      chainId: 1,
+      window: { fromBlock: 100, toBlock: 105, headHash: cutoffHash },
+      sourceCoverage: {
+        transactions: "1",
+        distinctTx: "1",
+        firstBlock: 100,
+        lastBlock: 105,
+        head: cutoffHash,
+        activeHashes: 6,
+        missingTraces: "0",
+      },
+      rows: [
+        {
+          offerKey,
+          asset: WETH,
+          provider: MORPHO_BLUE,
+          selector: "0xe0232b42",
+          callback: "0x31f57072",
+          block_number: 102,
+          block_hash: "0x" + "cc".repeat(32),
+          tx_hash: "0x" + "dd".repeat(32),
+          transaction_index: 0,
+          trace_address: "0",
+          callback_path: "0,0",
+          input: flashInput,
+          observations: 1,
+        },
+      ],
+      failures: [],
+    };
+    const fundingBuf = Buffer.from(JSON.stringify(fundingDoc), "utf8");
+    const fundingSha = createHash("sha256").update(fundingBuf).digest("hex");
+    await writeFile(join(root, "funding.json"), fundingBuf);
+
+    const readyPath = join(root, "sql-live-input.json");
+    await writeFile(
+      readyPath,
+      JSON.stringify({
+        format: "sql-live-input/v2",
+        chainId: 1,
+        swaps: {
+          manifest: "fixed-edge-manifest.json",
+          manifestSha256: manifestSha,
+          edgeSha256: edgeSha,
+          fromBlock: 100,
+          toBlock: 105,
+          cutoffHash,
+          rows: 4,
+        },
+        funding: {
+          path: "funding.json",
+          sha256: fundingSha,
+        },
+      }),
+    );
+
+    const contDir = join(root, "continuation");
+    await mkdir(contDir, { recursive: true });
+    await writeSigned(contDir, "baseline-100.bin", {
+      pricing: {
+        pricing: {
+          effectiveMids: {
+            source: { number: 100 },
+            rows: new Map([
+              [eSwapDirect.candidateInstanceKey, { status: "quoted" }],
+              [eMetaIn.candidateInstanceKey, { status: "quoted" }],
+              [eMetaOut.candidateInstanceKey, { status: "quoted" }],
+              [eVault.candidateInstanceKey, { status: "quoted" }],
+            ]),
+          },
+        },
+      },
+    });
+    await writeSigned(contDir, "current.bin", {
+      version: 2,
+      pointer: {
+        identity: "id-same-pool",
+        baseline: { file: "baseline-100.bin", digest: "d-base", identity: "id-same-pool" },
+        head: null,
+      },
+    });
+
+    // 1. Different selector (both adapted 0xa6417ed6 and unadapted 0xdeadbeef) on poolDirect, plus 2-step self-LP on metaPool
+    const resCovered = await inspectStaticRouteCoverage({
+      readyInputPath: readyPath,
+      continuationDir: contDir,
+      flashAsset: WETH,
+      legs: [
+        { pool: poolDirect, selector: "0xa6417ed6", tokenIn: USDC, tokenOut: USDT },
+        { pool: poolDirect, selector: "0xdeadbeef", tokenIn: USDC, tokenOut: USDT },
+        { pool: metaPool, selector: "0x3df02124", tokenIn: fei, tokenOut: threeCrv },
+      ],
+    });
+    assert.equal(resCovered.routeVerdict, "ALL_COVERED");
+    assert.equal(resCovered.legs[0]?.status, "ADAPTED_QUOTED");
+    assert.deepEqual(resCovered.legs[0]?.matchedEdgeIds, [eSwapDirect.candidateInstanceKey]);
+    assert.equal(resCovered.legs[1]?.status, "ADAPTED_QUOTED");
+    assert.equal(resCovered.legs[2]?.status, "ADAPTED_QUOTED");
+    assert.deepEqual(resCovered.legs[2]?.matchedEdgeIds, [eMetaIn.candidateInstanceKey, eMetaOut.candidateInstanceKey]);
+
+    // 2. Singleton pool without matching poolId must NOT conflate across poolId bounds
+    const resWrongSingleton = await inspectStaticRouteCoverage({
+      readyInputPath: readyPath,
+      continuationDir: contDir,
+      legs: [
+        { pool: vault, selector: "0xdeadbeef", tokenIn: WETH, tokenOut: USDC },
+        { pool: vault, poolId: "0x" + "ff".repeat(32), selector: "0xdeadbeef", tokenIn: WETH, tokenOut: USDC },
+      ],
+    });
+    assert.equal(resWrongSingleton.routeVerdict, "GAP_UNADAPTED_SELECTOR");
+    assert.equal(resWrongSingleton.legs[0]?.status, "UNADAPTED_SELECTOR");
+    assert.equal(resWrongSingleton.legs[1]?.status, "UNADAPTED_SELECTOR");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("inspectStaticRouteCoverage treats clean untouched missing-valuation rows with poolOrigins as ADAPTED_QUOTED while marking dirtyUnfunded as UNQUOTED_MISSING_VALUATION", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pool-origins-cov-"));
+  const writeSigned = async (dir: string, name: string, value: unknown) => {
+    const payload = serialize(value);
+    const digest = createHash("sha256").update(payload).digest("hex");
+    await writeFile(join(dir, name), Buffer.concat([Buffer.from(digest + "\n"), payload]), { mode: 0o600 });
+  };
+
+  try {
+    const poolClean = "0x06cb22615ba53e60d67bf6c341a0fd5e718e1655";
+    const poolDirty = "0x890f4e345b1daed0367a877a1612f86a1f86985f";
+    const fei = "0x956f47f50a910163d8bf957cf5846d573e7f87ca";
+
+    const makeEdge = (selector: string, poolAddress: string, tokenIn: string, tokenOut: string) => {
+      const base = { chainId: 1 as const, selector, poolAddress, poolNamespace: null, poolId: null, tokenIn, tokenInId: null, tokenOut, tokenOutId: null };
+      return { candidateInstanceKey: sqlDirectionId(base), ...base };
+    };
+
+    const eClean = makeEdge("0x0c3e4b54", poolClean, fei, poolClean);
+    const eDirty = makeEdge("0x3df02124", poolDirty, USDC, USDT);
+    const edgesJsonl = [eClean, eDirty].map((e) => JSON.stringify(e)).join("\n") + "\n";
+    const edgeBuf = Buffer.from(edgesJsonl, "utf8");
+    const edgeSha = createHash("sha256").update(edgeBuf).digest("hex");
+    const cutoffHash = "0x" + "ab".repeat(32);
+    await writeFile(join(root, "edges.jsonl"), edgeBuf);
+
+    const manifestBuf = Buffer.from(
+      JSON.stringify({
+        format: "ready-fixed-edges/v1",
+        edgeFile: "edges.jsonl",
+        edgeSha256: edgeSha,
+        cutoffHash,
+        fromBlock: 100,
+        toBlock: 105,
+        rows: 2,
+      }),
+      "utf8",
+    );
+    const manifestSha = createHash("sha256").update(manifestBuf).digest("hex");
+    await writeFile(join(root, "fixed-edge-manifest.json"), manifestBuf);
+
+    const flashMod = GENERATED_PRODUCTION_FAMILY_ENTRIES.find(
+      (e) => e.module.selectorFamilyModule.definition.selector === "0xe0232b42",
+    )!.module.selectorFamilyModule.definition as unknown as SelectorNativeFundingDefinition;
+    const flashInput = new Interface(["function flashLoan(address,uint256,bytes)"])
+      .encodeFunctionData("flashLoan", [WETH, 1_000_000n, "0x"])
+      .toLowerCase();
+    const binding = fundingBindingsFromCall(flashMod, 1, { target: MORPHO_BLUE, calldata: flashInput })[0]!;
+    const offerKey = selectorAssetOfferKey(selectorFundingInstanceKey(binding), { address: binding.asset });
+
+    const fundingBuf = Buffer.from(
+      JSON.stringify({
+        format: "sql-live-funding/v1",
+        chainId: 1,
+        window: { fromBlock: 100, toBlock: 105, headHash: cutoffHash },
+        sourceCoverage: {
+          transactions: "1",
+          distinctTx: "1",
+          firstBlock: 100,
+          lastBlock: 105,
+          head: cutoffHash,
+          activeHashes: 6,
+          missingTraces: "0",
+        },
+        rows: [
+          {
+            offerKey,
+            asset: WETH,
+            provider: MORPHO_BLUE,
+            selector: "0xe0232b42",
+            callback: "0x31f57072",
+            block_number: 102,
+            block_hash: "0x" + "cc".repeat(32),
+            tx_hash: "0x" + "dd".repeat(32),
+            transaction_index: 0,
+            trace_address: "0",
+            callback_path: "0,0",
+            input: flashInput,
+            observations: 1,
+          },
+        ],
+        failures: [],
+      }),
+      "utf8",
+    );
+    const fundingSha = createHash("sha256").update(fundingBuf).digest("hex");
+    await writeFile(join(root, "funding.json"), fundingBuf);
+
+    const readyPath = join(root, "sql-live-input.json");
+    await writeFile(
+      readyPath,
+      JSON.stringify({
+        format: "sql-live-input/v2",
+        chainId: 1,
+        swaps: {
+          manifest: "fixed-edge-manifest.json",
+          manifestSha256: manifestSha,
+          edgeSha256: edgeSha,
+          fromBlock: 100,
+          toBlock: 105,
+          cutoffHash,
+          rows: 2,
+        },
+        funding: {
+          path: "funding.json",
+          sha256: fundingSha,
+        },
+      }),
+    );
+
+    const contDir = join(root, "continuation");
+    await mkdir(contDir, { recursive: true });
+    await writeSigned(contDir, "baseline-100.bin", {
+      pricing: {
+        lineage: {
+          poolOrigins: [[eClean.candidateInstanceKey, { status: "quoted" }, 0]],
+        },
+        pricing: {
+          effectiveMids: {
+            source: { number: 100 },
+            rows: new Map([
+              [eClean.candidateInstanceKey, { status: "missing-valuation" }],
+              [eDirty.candidateInstanceKey, { status: "quoted" }],
+            ]),
+          },
+        },
+      },
+    });
+    await writeSigned(contDir, "delta-101.bin", {
+      previous: null,
+      delta: {
+        source: { number: 101 },
+        effective: {
+          source: { number: 101 },
+          removals: [],
+          dirtyUnfunded: [eDirty.candidateInstanceKey],
+          updates: [
+            [eClean.candidateInstanceKey, { status: "missing-valuation" }, undefined],
+            [eDirty.candidateInstanceKey, { status: "missing-valuation" }, undefined],
+          ],
+        },
+      },
+    });
+    await writeSigned(contDir, "current.bin", {
+      version: 2,
+      pointer: {
+        identity: "id-pool-origins",
+        baseline: { file: "baseline-100.bin", digest: "d-base", identity: "id-pool-origins" },
+        head: { file: "delta-101.bin", digest: "d-101" },
+      },
+    });
+
+    const cleanRes = await inspectStaticRouteCoverage({
+      readyInputPath: readyPath,
+      continuationDir: contDir,
+      flashAsset: WETH,
+      legs: [{ pool: poolClean, selector: "0x0c3e4b54", tokenIn: fei, tokenOut: poolClean }],
+    });
+    assert.equal(cleanRes.routeVerdict, "ALL_COVERED");
+    assert.equal(cleanRes.legs[0]?.status, "ADAPTED_QUOTED");
+
+    const dirtyRes = await inspectStaticRouteCoverage({
+      readyInputPath: readyPath,
+      continuationDir: contDir,
+      flashAsset: WETH,
+      legs: [{ pool: poolDirty, selector: "0x3df02124", tokenIn: USDC, tokenOut: USDT }],
+    });
+    assert.equal(dirtyRes.routeVerdict, "GAP_UNQUOTED_EDGE");
+    assert.equal(dirtyRes.legs[0]?.status, "UNQUOTED_MISSING_VALUATION");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

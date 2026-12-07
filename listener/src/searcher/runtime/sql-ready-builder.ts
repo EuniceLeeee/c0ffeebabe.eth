@@ -31,6 +31,118 @@ const repoRoot = resolve(listenerRoot, "..");
 
 export const SHARED_READY_WINDOW_BLOCKS = 7_200;
 export const DEFAULT_SHARED_READY_7200_ROOT = join(repoRoot, "replay", "shared-ready-7200");
+export const DEFAULT_REPLAY_RUNS_ROOT = join(repoRoot, "replay", "runs");
+
+export interface ReadyPoolEntry {
+  readonly readyDir: string;
+  readonly inputPath: string;
+  readonly fromBlock: number;
+  readonly toBlock: number;
+  readonly seedStateDir?: string;
+}
+
+export type TxReadyResolutionStatus =
+  | "COVERED"
+  | "STALE_FALLBACK"
+  | "OUT_OF_PARQUET_RANGE"
+  | "NO_COVERING_READY";
+
+export interface PlannedReadyWindow {
+  readonly fromBlock: number;
+  readonly toBlock: number;
+  readonly coveredTxCount: number;
+}
+
+/**
+ * Unified single-tx Ready usability rule (shared across --tx, --tx-file, and --address):
+ * - Default replay mode: txBlock MUST lie inside [ready.fromBlock, ready.toBlock].
+ * - Optional --strict-cutoff mode: Ready must terminate on or before anchorBlock.
+ */
+export function isReadyUsableForTx(
+  pkg: Pick<ReadyPoolEntry, "fromBlock" | "toBlock">,
+  txBlock: number,
+  options?: { readonly strictCutoff?: boolean; readonly anchorBlock?: number },
+): boolean {
+  if (options?.strictCutoff) {
+    const anchor = options.anchorBlock ?? txBlock - 2;
+    return pkg.toBlock <= anchor;
+  }
+  return pkg.fromBlock <= txBlock && txBlock <= pkg.toBlock;
+}
+
+/**
+ * Select the best usable Ready package from the shared pool for a single tx.
+ * Prefers the narrowest covering window, breaking ties by newest toBlock.
+ */
+export function selectReadyFromPool(
+  pool: readonly ReadyPoolEntry[],
+  txBlock: number,
+  options?: { readonly strictCutoff?: boolean; readonly anchorBlock?: number },
+): ReadyPoolEntry | null {
+  const usable = pool.filter((pkg) => isReadyUsableForTx(pkg, txBlock, options));
+  if (usable.length === 0) return null;
+  usable.sort((a, b) => {
+    const spanA = a.toBlock - a.fromBlock;
+    const spanB = b.toBlock - b.fromBlock;
+    if (spanA !== spanB) return spanA - spanB;
+    return b.toBlock - a.toBlock;
+  });
+  return usable[0]!;
+}
+
+/**
+ * Compute exact contiguous 7,200-block Ready windows needed to cover all uncovered
+ * txs in `txBlocks` (`[N_max - 7199, N_max]`, `[N_max - 14399, N_max - 7200]`, ...),
+ * skipping empty 0-tx middle segments while keeping every package aligned to the 7,200 grid.
+ */
+export function planMinimalReadyWindows(
+  txBlocks: readonly number[],
+  existingPool: readonly Pick<ReadyPoolEntry, "fromBlock" | "toBlock">[],
+  options?: {
+    readonly windowBlocks?: number;
+    readonly strictCutoff?: boolean;
+    readonly minFromBlock?: number;
+  },
+): readonly PlannedReadyWindow[] {
+  const windowBlocks = options?.windowBlocks ?? SHARED_READY_WINDOW_BLOCKS;
+  const strictCutoff = options?.strictCutoff ?? false;
+  const minFromBlock = options?.minFromBlock ?? 1;
+
+  const poolStub: ReadyPoolEntry[] = existingPool.map((p, idx) => ({
+    readyDir: `pool-${idx}`,
+    inputPath: `pool-${idx}/sql-live-input.json`,
+    fromBlock: p.fromBlock,
+    toBlock: p.toBlock,
+  }));
+
+  const uncovered = txBlocks.filter((b) => selectReadyFromPool(poolStub, b, { strictCutoff }) === null);
+  if (uncovered.length === 0) return [];
+
+  if (strictCutoff) {
+    const anchorMin = Math.min(...uncovered) - 2;
+    if (anchorMin < minFromBlock) return [];
+    const toBlock = anchorMin;
+    const fromBlock = Math.max(minFromBlock, toBlock - (windowBlocks - 1));
+    const win = { fromBlock, toBlock };
+    const coveredTxCount = uncovered.filter((b) => isReadyUsableForTx(win, b, { strictCutoff: true })).length;
+    return coveredTxCount > 0 ? [{ fromBlock, toBlock, coveredTxCount }] : [];
+  }
+
+  const nMax = Math.max(...uncovered);
+  const nMin = Math.min(...uncovered);
+  const planned: PlannedReadyWindow[] = [];
+  for (let k = 0; ; k++) {
+    const toBlock = nMax - k * windowBlocks;
+    if (toBlock < nMin || toBlock < minFromBlock) break;
+    const fromBlock = Math.max(minFromBlock, toBlock - (windowBlocks - 1));
+    const coveredTxCount = uncovered.filter((b) => b >= fromBlock && b <= toBlock).length;
+    if (coveredTxCount > 0) {
+      planned.push({ fromBlock, toBlock, coveredTxCount });
+    }
+    if (fromBlock <= minFromBlock || fromBlock <= nMin) break;
+  }
+  return planned;
+}
 
 function sha256(bytes: Buffer | string): string {
   return createHash("sha256").update(bytes).digest("hex");
@@ -223,7 +335,11 @@ export async function computeCurrentDiscoveryRulesDigest(): Promise<string> {
     fixedSource: { snapshotAt: "2020-01-01T00:00:00.000000Z" },
     familyDiscovery: 2,
   })) as string;
-  cachedDiscoveryRulesDigest = sha256(sql).slice(0, 12);
+  const physicsSrc = await readFile(
+    join(listenerRoot, "src/searcher/live-conversion-physics.mjs"),
+    "utf8",
+  );
+  cachedDiscoveryRulesDigest = sha256(sql + "\0" + physicsSrc).slice(0, 12);
   return cachedDiscoveryRulesDigest;
 }
 

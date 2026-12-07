@@ -294,6 +294,221 @@ function normalizeAndSortLogs(rawLogs) {
   return { sortedLogs, parsedLogs };
 }
 
+function collapseDisjointRootOwners(owners) {
+  const sorted = [...owners].sort((a, b) => a.order - b.order);
+  const roots = [];
+  for (let i = 0; i < sorted.length; i++) {
+    const node = sorted[i];
+    if (roots.length > 0 && node.order <= roots[roots.length - 1].subEnd) continue;
+    if (!node.valid || node.kind !== "call" || !ADDR_RE.test(node.target)) return null;
+    roots.push(node);
+  }
+  return roots.length >= 2 && roots.length <= 8 ? roots : null;
+}
+
+function addMovementToDeltas(m, T, sender, deltaP, deltaByAcct) {
+  const fromInP = m.from === T || m.from === ZERO_ADDRESS;
+  const toInP = m.to === T || (m.to === ZERO_ADDRESS && (m.from === T || m.from === sender));
+  if (toInP && !fromInP) addDelta(deltaP, m.asset, m.amount);
+  else if (fromInP && !toInP) addDelta(deltaP, m.asset, -m.amount);
+  addAcctDelta(deltaByAcct, m.to, m.asset, m.amount);
+  addAcctDelta(deltaByAcct, m.from, m.asset, -m.amount);
+}
+
+function isStrict1In1OutDelta(deltaP, deltaByAcct) {
+  const pKind = classifyAssetDeltaMap(deltaP);
+  if (pKind === "strict-1in1out") return true;
+  if (pKind === "multi-asset") return false;
+  for (const acctMap of deltaByAcct.values()) {
+    if (classifyAssetDeltaMap(acctMap) === "strict-1in1out") return true;
+  }
+  return false;
+}
+
+function cloneDeltaMap(m) {
+  return new Map(m);
+}
+
+function cloneAcctDeltaMap(byAcct) {
+  const out = new Map();
+  for (const [acct, m] of byAcct.entries()) out.set(acct, new Map(m));
+  return out;
+}
+
+/**
+ * Resolve sequential same-target multi-owner asset logs (e.g. self-LP mint in call 1 followed by
+ * self-LP burn in call 2 on the same pool) when there is a unique monotonic assignment making
+ * multiple active roots strict 1-in-1-out without canceling logs within a single root.
+ */
+function disambiguateMultiOwnerClusters(pendingMulti, nodes, nativeCalls, singleOwnerLogs, prepaidSingleByTo) {
+  const resolved = new Map();
+  if (pendingMulti.length < 2) return resolved;
+
+  const clusters = new Map();
+  for (let i = 0; i < pendingMulti.length; i++) {
+    const item = pendingMulti[i];
+    const roots = collapseDisjointRootOwners(item.rawOwners);
+    if (!roots) continue;
+    const key = roots.map((r) => r.order).join(",");
+    let cluster = clusters.get(key);
+    if (!cluster) {
+      cluster = { roots, items: [] };
+      clusters.set(key, cluster);
+    }
+    cluster.items.push(item);
+  }
+
+  for (const cluster of clusters.values()) {
+    const { roots, items } = cluster;
+    if (items.length < 2 || items.length > 8) continue;
+    items.sort((a, b) => a.seq - b.seq);
+
+    const rootStates = roots.map((r) => {
+      const T = r.target;
+      const movements = [];
+      for (
+        let i = lowerBoundByNodeOrder(nativeCalls, r.order);
+        i < nativeCalls.length && nativeCalls[i].node.order <= r.subEnd;
+        i++
+      ) {
+        const nc = nativeCalls[i];
+        movements.push({ asset: ZERO_ADDRESS, from: nc.from, to: nc.to, amount: nc.amount });
+      }
+      for (
+        let i = lowerBoundSingleOwner(singleOwnerLogs, r.order);
+        i < singleOwnerLogs.length && singleOwnerLogs[i].singleOwnerOrder <= r.subEnd;
+        i++
+      ) {
+        const sl = singleOwnerLogs[i];
+        movements.push({ asset: sl.asset, from: sl.from, to: sl.to, amount: sl.amount });
+      }
+      const prepaidMinOrder = r.parent
+        ? Math.max(r.parent.order, r.prevMaxCallSubEndToTarget + 1)
+        : r.order;
+      if (prepaidMinOrder < r.order) {
+        const prepaidSingle = prepaidSingleByTo.get(T);
+        if (prepaidSingle) {
+          const touched = new Set();
+          for (let ord = r.order + 1; ord <= r.subEnd; ord++) {
+            const c = nodes[ord];
+            if (c && c.valid && ADDR_RE.test(c.target)) touched.add(c.target);
+          }
+          const touchesAsset = (asset) => {
+            if (asset === ZERO_ADDRESS || asset === T || touched.has(asset)) return true;
+            for (
+              let k = lowerBoundSingleOwner(singleOwnerLogs, r.order);
+              k < singleOwnerLogs.length && singleOwnerLogs[k].singleOwnerOrder <= r.subEnd;
+              k++
+            ) {
+              if (!singleOwnerLogs[k].isTransfer || singleOwnerLogs[k].from === T || singleOwnerLogs[k].asset === asset) {
+                return true;
+              }
+            }
+            return false;
+          };
+          for (
+            let i = lowerBoundSingleOwner(prepaidSingle, prepaidMinOrder);
+            i < prepaidSingle.length && prepaidSingle[i].singleOwnerOrder < r.order;
+            i++
+          ) {
+            const sl = prepaidSingle[i];
+            if (touchesAsset(sl.asset)) {
+              movements.push({ asset: sl.asset, from: sl.from, to: sl.to, amount: sl.amount });
+            }
+          }
+        }
+      }
+
+      const deltaP = new Map();
+      const deltaByAcct = new Map();
+      for (let i = 0; i < movements.length; i++) {
+        addMovementToDeltas(movements[i], T, r.sender, deltaP, deltaByAcct);
+      }
+      return {
+        root: r,
+        hasBaseMovement: movements.length > 0,
+        deltaP,
+        deltaByAcct,
+      };
+    });
+
+    const curAssign = new Array(items.length).fill(0);
+    let bestScore = -1;
+    let bestCount = 0;
+    let bestAssign = null;
+
+    const evaluate = () => {
+      const assignedByRoot = roots.map(() => []);
+      for (let q = 0; q < items.length; q++) {
+        assignedByRoot[curAssign[q]].push(items[q].pl);
+      }
+      let strictCount = 0;
+      for (let j = 0; j < roots.length; j++) {
+        const st = rootStates[j];
+        const logsForRoot = assignedByRoot[j];
+        if (logsForRoot.length > 0 && !st.hasBaseMovement) return;
+        const deltaP = cloneDeltaMap(st.deltaP);
+        const deltaByAcct = cloneAcctDeltaMap(st.deltaByAcct);
+        const signByAsset = new Map();
+        const rootTarget = st.root.target;
+        const rootSender = st.root.sender;
+        for (let k = 0; k < logsForRoot.length; k++) {
+          const pl = logsForRoot[k];
+          const fromInP = pl.from === rootTarget || pl.from === ZERO_ADDRESS;
+          const toInP =
+            pl.to === rootTarget ||
+            (pl.to === ZERO_ADDRESS && (pl.from === rootTarget || pl.from === rootSender));
+          const stepSign =
+            pl.from === ZERO_ADDRESS
+              ? -1
+              : pl.to === ZERO_ADDRESS
+                ? 1
+                : toInP && !fromInP
+                  ? 1
+                  : fromInP && !toInP
+                    ? -1
+                    : 0;
+          if (stepSign === 0) return;
+          const prevSign = signByAsset.get(pl.asset);
+          if (prevSign !== undefined && prevSign !== stepSign) return;
+          signByAsset.set(pl.asset, stepSign);
+          addMovementToDeltas(pl, rootTarget, rootSender, deltaP, deltaByAcct);
+        }
+        const strict = isStrict1In1OutDelta(deltaP, deltaByAcct);
+        if (logsForRoot.length > 0 && !strict) return;
+        if (strict) strictCount++;
+      }
+      if (strictCount < 2) return;
+      if (strictCount > bestScore) {
+        bestScore = strictCount;
+        bestCount = 1;
+        bestAssign = curAssign.slice();
+      } else if (strictCount === bestScore) {
+        bestCount++;
+      }
+    };
+
+    const dfs = (q, minRootIdx) => {
+      if (q === items.length) {
+        evaluate();
+        return;
+      }
+      for (let rIdx = minRootIdx; rIdx < roots.length; rIdx++) {
+        curAssign[q] = rIdx;
+        dfs(q + 1, rIdx);
+      }
+    };
+    dfs(0, 0);
+
+    if (bestCount === 1 && bestAssign !== null) {
+      for (let q = 0; q < items.length; q++) {
+        resolved.set(items[q].seq, roots[bestAssign[q]]);
+      }
+    }
+  }
+  return resolved;
+}
+
 /** Precompute call tree, log owner bounds, and parsed asset logs once per tx. */
 export function createPhysicalTxContext(frames, logs) {
   const { sortedLogs, parsedLogs } = normalizeAndSortLogs(logs);
@@ -370,6 +585,7 @@ export function createPhysicalTxContext(frames, logs) {
 
   const singleOwnerLogs = [];
   const prepaidSingleByTo = new Map();
+  const pendingMulti = [];
   const multiOwnerLogs = [];
   const prepaidMultiByTo = new Map();
   const multiOwnerOrderSet = new Set();
@@ -402,8 +618,44 @@ export function createPhysicalTxContext(frames, logs) {
           pList.push(entry);
         }
       } else {
+        pendingMulti.push({ pl, seq: i, rawOwners: owners, isPrepaidEligible });
+      }
+    }
+
+    const resolvedOwners = disambiguateMultiOwnerClusters(
+      pendingMulti,
+      nodes,
+      nativeCalls,
+      singleOwnerLogs,
+      prepaidSingleByTo,
+    );
+
+    for (let i = 0; i < pendingMulti.length; i++) {
+      const item = pendingMulti[i];
+      const { pl, seq, rawOwners, isPrepaidEligible } = item;
+      const resolvedOwner = resolvedOwners.get(seq);
+      if (resolvedOwner) {
+        const entry = {
+          asset: pl.asset,
+          from: pl.from,
+          to: pl.to,
+          amount: pl.amount,
+          isTransfer: pl.isTransfer,
+          singleOwnerOrder: resolvedOwner.order,
+          seq,
+        };
+        singleOwnerLogs.push(entry);
+        if (isPrepaidEligible) {
+          let pList = prepaidSingleByTo.get(pl.to);
+          if (!pList) {
+            pList = [];
+            prepaidSingleByTo.set(pl.to, pList);
+          }
+          pList.push(entry);
+        }
+      } else {
         const ownerOrders = [];
-        for (const o of owners) {
+        for (const o of rawOwners) {
           ownerOrders.push(o.order);
           multiOwnerOrderSet.add(o.order);
         }
@@ -427,6 +679,7 @@ export function createPhysicalTxContext(frames, logs) {
         }
       }
     }
+
     singleOwnerLogs.sort((a, b) => a.singleOwnerOrder - b.singleOwnerOrder || a.seq - b.seq);
     for (const pList of prepaidSingleByTo.values()) {
       pList.sort((a, b) => a.singleOwnerOrder - b.singleOwnerOrder || a.seq - b.seq);

@@ -1,0 +1,439 @@
+{
+  "format": "selector-program/v1",
+  "id": "frankencoin-bid",
+  "refreshPolicy": "each-block",
+  "sourceRefreshPolicy": "each-block",
+  "projection": {
+    "descriptor": {
+      "hub": {
+        "op": "lower",
+        "args": [
+          {
+            "op": "address",
+            "args": [
+              "$target"
+            ]
+          }
+        ]
+      },
+      "poolId": {
+        "op": "lower",
+        "args": [
+          "$scope.poolId"
+        ]
+      },
+      "position": {
+        "op": "lower",
+        "args": [
+          {
+            "op": "address",
+            "args": [
+              {
+                "op": "bytes",
+                "args": [
+                  "$scope.poolId",
+                  0,
+                  20
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "challengeId": {
+        "op": "number",
+        "args": [
+          {
+            "op": "uint",
+            "args": [
+              {
+                "op": "bytes",
+                "args": [
+                  "$scope.poolId",
+                  28,
+                  4
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "tokenIn": {
+        "op": "address",
+        "args": [
+          "$sqlEdge.tokenIn"
+        ]
+      },
+      "tokenOut": {
+        "op": "address",
+        "args": [
+          "$sqlEdge.tokenOut"
+        ]
+      }
+    },
+    "stateBinding": {
+      "poolNamespace": "contract-pool-id",
+      "candidate": {
+        "manager": "$target",
+        "poolId": "$scope.poolId"
+      }
+    }
+  },
+  "routes": {
+    "target": "$descriptor.hub",
+    "directions": [
+      {
+        "id": "frankencoin-bid",
+        "enabled": true,
+        "tokenIn": "$descriptor.tokenIn",
+        "tokenOut": "$descriptor.tokenOut",
+        "taxonomy": {
+          "slotKind": "protocol",
+          "protocolAction": "convert"
+        },
+        "fields": {
+          "poolId": "$descriptor.poolId"
+        }
+      }
+    ],
+    "venue": {
+      "kind": "manager-pool-id",
+      "manager": "$descriptor.hub",
+      "poolId": "$descriptor.poolId"
+    },
+    "resource": {
+      "target": "$descriptor.hub",
+      "poolId": "$descriptor.poolId",
+      "poolNamespace": "contract-pool-id"
+    },
+    "checks": [
+      {
+        "assert": {
+          "op": "sameAddress",
+          "args": [
+            "$descriptor.hub",
+            "0xde12b620a8a714476a97efd14e6f7180ca653557"
+          ]
+        },
+        "error": "frankencoin bid descriptor requires canonical MintingHubV2"
+      },
+      {
+        "assert": {
+          "op": "eq",
+          "args": [
+            {
+              "op": "length",
+              "args": [
+                "$descriptor.poolId"
+              ]
+            },
+            66
+          ]
+        },
+        "error": "frankencoin bid requires 32-byte poolId"
+      },
+      {
+        "assert": {
+          "op": "not",
+          "args": [
+            {
+              "op": "sameAddress",
+              "args": [
+                "$descriptor.position",
+                "0x0000000000000000000000000000000000000000"
+              ]
+            }
+          ]
+        },
+        "error": "frankencoin bid requires nonzero position address"
+      },
+      {
+        "assert": {
+          "op": "eq",
+          "args": [
+            {
+              "op": "bytes",
+              "args": [
+                "$descriptor.poolId",
+                20,
+                8
+              ]
+            },
+            "0x0000000000000000"
+          ]
+        },
+        "error": "frankencoin bid requires canonical packed challenge poolId"
+      },
+      {
+        "assert": {
+          "op": "not",
+          "args": [
+            {
+              "op": "sameAddress",
+              "args": [
+                "$descriptor.tokenIn",
+                "$descriptor.tokenOut"
+              ]
+            }
+          ]
+        },
+        "error": "frankencoin bid requires distinct input and output tokens"
+      }
+    ]
+  },
+  "directOutput": false,
+  "callerOnlyError": "frankencoin bid returns collateral only to msg.sender",
+  "protectedAddresses": [
+    "$target",
+    "$descriptor.position",
+    "$route.tokenIn",
+    "$route.tokenOut"
+  ],
+  "debitMaximum": {
+    "runtime": "amountIn"
+  },
+  "creditReturn": "bidSize",
+  "unchangedExternalTokens": true,
+  "unchangedNative": true,
+  "steps": [
+    {
+      "id": "challengeState",
+      "static": true,
+      "call": {
+        "target": "$target",
+        "signature": "function challenges(uint256) view returns (address, uint40, address, uint256)",
+        "args": [
+          "$descriptor.challengeId"
+        ],
+        "save": {
+          "challengePos": 2,
+          "challengeSize": 3
+        },
+        "checks": [
+          {
+            "left": {
+              "runtime": "challengePos"
+            },
+            "operator": "eq",
+            "right": {
+              "op": "uint",
+              "args": [
+                "$descriptor.position"
+              ]
+            }
+          },
+          {
+            "left": {
+              "runtime": "challengeSize"
+            },
+            "operator": "gte",
+            "right": 1
+          }
+        ]
+      }
+    },
+    {
+      "id": "positionCollateral",
+      "static": true,
+      "call": {
+        "target": "$descriptor.position",
+        "signature": "function collateral() view returns (address)",
+        "args": [],
+        "save": {
+          "posCollateral": 0
+        },
+        "checks": [
+          {
+            "left": {
+              "runtime": "posCollateral"
+            },
+            "operator": "eq",
+            "right": {
+              "op": "uint",
+              "args": [
+                "$route.tokenOut"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "auctionPrice",
+      "static": true,
+      "call": {
+        "target": "$target",
+        "signature": "function price(uint32) view returns (uint256)",
+        "args": [
+          "$descriptor.challengeId"
+        ],
+        "save": {
+          "liqPrice": 0
+        },
+        "checks": [
+          {
+            "left": {
+              "runtime": "liqPrice"
+            },
+            "operator": "gte",
+            "right": 1
+          }
+        ]
+      }
+    },
+    {
+      "id": "terms",
+      "math": {
+        "model": "bidTerms",
+        "inputs": {
+          "amountIn": {
+            "runtime": "amountIn"
+          },
+          "liqPrice": {
+            "runtime": "liqPrice"
+          },
+          "challengeSize": {
+            "runtime": "challengeSize"
+          }
+        },
+        "outputs": {
+          "bidSize": "bidSize",
+          "expectedSpend": "expectedSpend"
+        },
+        "checks": [
+          {
+            "left": {
+              "runtime": "bidSize"
+            },
+            "operator": "gte",
+            "right": 1
+          },
+          {
+            "left": {
+              "runtime": "expectedSpend"
+            },
+            "operator": "gte",
+            "right": 1
+          },
+          {
+            "left": {
+              "runtime": "amountIn"
+            },
+            "operator": "gte",
+            "right": {
+              "runtime": "expectedSpend"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "bid",
+      "call": {
+        "target": "$target",
+        "signature": "function bid(uint32, uint256, bool)",
+        "args": [
+          "$descriptor.challengeId",
+          {
+            "runtime": "bidSize"
+          },
+          false
+        ]
+      },
+      "effects": [
+        {
+          "kind": "debit",
+          "token": "$route.tokenIn",
+          "account": "$executor",
+          "equals": {
+            "runtime": "expectedSpend"
+          }
+        },
+        {
+          "kind": "credit",
+          "token": "$route.tokenOut",
+          "account": "$executor",
+          "equals": {
+            "runtime": "bidSize"
+          }
+        }
+      ]
+    }
+  ],
+  "runtimeMath": {
+    "version": 1,
+    "entries": {
+      "bidTerms": {
+        "model": "frankencoin:bid-terms",
+        "version": 1
+      }
+    },
+    "models": [
+      {
+        "id": "frankencoin:bid-terms",
+        "version": 1,
+        "inputs": [
+          "amountIn",
+          "liqPrice",
+          "challengeSize"
+        ],
+        "outputs": [
+          "bidSize",
+          "expectedSpend"
+        ],
+        "operations": [
+          {
+            "name": "scaledIn",
+            "op": "mul",
+            "left": {
+              "input": "amountIn"
+            },
+            "right": {
+              "constant": "1000000000000000000"
+            }
+          },
+          {
+            "name": "rawSize",
+            "op": "div",
+            "left": {
+              "local": "scaledIn"
+            },
+            "right": {
+              "input": "liqPrice"
+            }
+          },
+          {
+            "name": "bidSize",
+            "op": "min",
+            "left": {
+              "local": "rawSize"
+            },
+            "right": {
+              "input": "challengeSize"
+            }
+          },
+          {
+            "name": "offerWide",
+            "op": "mul",
+            "left": {
+              "input": "liqPrice"
+            },
+            "right": {
+              "local": "bidSize"
+            }
+          },
+          {
+            "name": "expectedSpend",
+            "op": "div",
+            "left": {
+              "local": "offerWide"
+            },
+            "right": {
+              "constant": "1000000000000000000"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -225,7 +225,7 @@ export function isClosedConversionCycle(legs: readonly StaticRouteLegQuery[]): b
 
 function framePathSegments(path: string | readonly number[] | undefined): string[] {
   if (typeof path === "string") {
-    return path.length === 0 ? [] : path.split(".").filter((s) => s.length > 0);
+    return path.length === 0 ? [] : path.split(/[.,]/).filter((s) => s.length > 0);
   }
   if (Array.isArray(path)) return path.map((x) => String(x));
   return [];
@@ -776,6 +776,8 @@ export async function fetchCompetitorTxHashes(input: {
   readonly txHash?: string;
   readonly address?: string;
   readonly limit?: number;
+  readonly minBlock?: number;
+  readonly maxBlock?: number;
   readonly blockCache?: BlockRpcCache;
 }): Promise<string[]> {
   if (input.txHash) {
@@ -787,14 +789,18 @@ export async function fetchCompetitorTxHashes(input: {
   assert(Number.isSafeInteger(limit) && limit >= 1 && limit <= 1000, "--limit must be in [1, 1000]");
   const addrLower = input.address.toLowerCase();
   const blockCache = input.blockCache ?? new Map<number, BlockRpcCacheEntry>();
+  const fromBlockHex =
+    input.minBlock !== undefined ? `0x${Math.max(0, input.minBlock).toString(16)}` : "0x0";
+  const toBlockHex =
+    input.maxBlock !== undefined ? `0x${Math.max(0, input.maxBlock).toString(16)}` : "latest";
 
   const collectForSide = async (sideKey: "fromAddress" | "toAddress", maxScan: number): Promise<Map<string, number>> => {
     const hashes = new Map<string, number>();
     let pageKey: string | undefined;
     while (hashes.size < maxScan) {
       const paramsObj: Record<string, unknown> = {
-        fromBlock: "0x0",
-        toBlock: "latest",
+        fromBlock: fromBlockHex,
+        toBlock: toBlockHex,
         [sideKey]: addrLower,
         category: ["external"],
         excludeZeroValue: false,
@@ -809,6 +815,8 @@ export async function fetchCompetitorTxHashes(input: {
         if (typeof item?.hash !== "string" || typeof item?.blockNum !== "string") continue;
         const h = item.hash.toLowerCase();
         const b = Number(BigInt(item.blockNum));
+        if (input.minBlock !== undefined && b < input.minBlock) continue;
+        if (input.maxBlock !== undefined && b > input.maxBlock) continue;
         if (!hashes.has(h) || hashes.get(h)! < b) hashes.set(h, b);
       }
       if (!res?.pageKey || list.length === 0) break;

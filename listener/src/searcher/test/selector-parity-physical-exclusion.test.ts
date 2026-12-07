@@ -1,9 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFileSync } from "node:fs";
 import { Interface, ZeroAddress, toBeHex, zeroPadValue } from "ethers";
 import {
   classifyPhysicalNonConversion,
 } from "../selector-parity-physical-exclusion.js";
+import {
+  classifyPhysicalNonConversionFrameWithFlow,
+  createPhysicalTxContext,
+  filterPhysicallyValidDiscoveredEdges,
+  verifyDiscoveredEdgePhysical1In1Out,
+} from "../live-conversion-physics.mjs";
+import { discoverFamilyEventEdges } from "../../../../scripts/selector-family-event-discovery.mjs";
 import {
   assertPreDedupParityResult,
   evaluatePreAggregatedSelectorParity,
@@ -336,4 +344,198 @@ test("analyze-selector-funnel and selector-discovery-parity-gate compute effecti
   });
   assert.equal(failRes.parityOk, false);
   assert.throws(() => assertPreDedupParityResult(failRes), /uncovered/);
+});
+
+test("sequential same-pool LP mint (0x0c3e4b54) + burn (0x1a4d01d2) pass discovery and physical 1-in-1-out verification", () => {
+  const BOT = "0xe08d97e151473a848c3d9ca3f323cb720472d015";
+  const FEI = "0x956f47f50a910163d8bf957cf5846d573e7f87ca";
+  const THREE_CRV = "0x6c3f90f043a72fa612cbac8115ee7e52bde6e490";
+  const METAPOOL = "0x06cb22615ba53e60d67bf6c341a0fd5e718e1655";
+  const ADD_LIQ_TOPIC = "0x26f55a85081d24974e85c6c00045d0f0453991e95873f52bff0d21af4079a768";
+  const REM_ONE_TOPIC = "0x5ad056f2e28a8cec232015406b843668c1e36cda598127ec3b8c59b8c72773a0";
+
+  const addLiqIface = new Interface(["function add_liquidity(uint256[2] amounts, uint256 min_mint_amount, address receiver)"]);
+  const remOneIface = new Interface(["function remove_liquidity_one_coin(uint256 burn_amount, int128 i, uint256 min_received)"]);
+  const transferFromIface = new Interface(["function transferFrom(address,address,uint256)"]);
+  const transferIface = new Interface(["function transfer(address,uint256)"]);
+
+  const feiIn = 1_000_000_000_000_000_000_000n;
+  const lpAmt = 980_000_000_000_000_000_000n;
+  const crvOut = 975_000_000_000_000_000_000n;
+
+  const frames: ParityTraceFrame[] = [
+    { path: "", ok: true, kind: "call", sender: USER, target: BOT, input: "0x1d23a9c4", value: "0", output: "0x" },
+    {
+      path: "0",
+      ok: true,
+      kind: "call",
+      sender: BOT,
+      target: METAPOOL,
+      input: addLiqIface.encodeFunctionData("add_liquidity", [[feiIn, 0n], lpAmt - 1n, BOT]).toLowerCase(),
+      value: "0",
+      output: toBeHex(lpAmt, 32).toLowerCase(),
+    },
+    {
+      path: "0,0",
+      ok: true,
+      kind: "call",
+      sender: METAPOOL,
+      target: FEI,
+      input: transferFromIface.encodeFunctionData("transferFrom", [BOT, METAPOOL, feiIn]).toLowerCase(),
+      value: "0",
+      output: toBeHex(1n, 32).toLowerCase(),
+    },
+    {
+      path: "1",
+      ok: true,
+      kind: "call",
+      sender: BOT,
+      target: METAPOOL,
+      input: remOneIface.encodeFunctionData("remove_liquidity_one_coin", [lpAmt, 1n, crvOut - 1n]).toLowerCase(),
+      value: "0",
+      output: toBeHex(crvOut, 32).toLowerCase(),
+    },
+    {
+      path: "1,0",
+      ok: true,
+      kind: "call",
+      sender: METAPOOL,
+      target: THREE_CRV,
+      input: transferIface.encodeFunctionData("transfer", [BOT, crvOut]).toLowerCase(),
+      value: "0",
+      output: toBeHex(1n, 32).toLowerCase(),
+    },
+  ];
+  // Pool emits LP mint/burn directly without child CALLs, plus AddLiquidity/RemoveLiquidityOne events.
+  const logs: ParityReceiptLog[] = [
+    xferLog(0, FEI, BOT, METAPOOL, feiIn),
+    xferLog(1, METAPOOL, ZeroAddress, BOT, lpAmt),
+    { idx: 2, emitter: METAPOOL, topics: [ADD_LIQ_TOPIC, padAddr(BOT)], data: "0x" + "00".repeat(32 * 5) },
+    xferLog(3, METAPOOL, BOT, ZeroAddress, lpAmt),
+    xferLog(4, THREE_CRV, METAPOOL, BOT, crvOut),
+    { idx: 5, emitter: METAPOOL, topics: [REM_ONE_TOPIC, padAddr(BOT)], data: "0x" + "00".repeat(32 * 4) },
+  ];
+
+  const ruleAdd = JSON.parse(readFileSync(new URL("../venues/selector-native/selector-0c3e4b54-family/edge-discovery.json", import.meta.url), "utf8"));
+  const ruleRem = JSON.parse(readFileSync(new URL("../venues/selector-native/selector-1a4d01d2-family/edge-discovery.json", import.meta.url), "utf8"));
+  const discovered = discoverFamilyEventEdges(frames, logs, { "0x0c3e4b54": ruleAdd, "0x1a4d01d2": ruleRem }, {});
+  assert.equal(discovered.length, 2);
+
+  const physCtx = createPhysicalTxContext(frames, logs);
+  assert.equal(physCtx.multiOwnerLogs.length, 0);
+  for (const edge of discovered) {
+    assert.equal(verifyDiscoveredEdgePhysical1In1Out(edge, physCtx), null);
+  }
+  const kept = filterPhysicallyValidDiscoveredEdges(discovered, frames, logs);
+  assert.equal(kept.length, 2);
+
+  const addFlow = classifyPhysicalNonConversionFrameWithFlow(frames[1]!, physCtx);
+  assert.deepEqual(addFlow, { reason: null, flow: { assetIn: FEI, assetOut: METAPOOL } });
+  const remClassified = classifyPhysicalNonConversionFrameWithFlow(frames[3]!, physCtx);
+  assert.equal(remClassified.reason, null);
+});
+
+test("disambiguateMultiOwnerClusters rejects stepSign===0 spectator absorption so WETH transfer inside 0x8201aa3f swap stays owned before WETH.withdraw siblings", () => {
+  const amtIn = 1_096_809_473_295_968_039n;
+  const wethOut = 4_653_947_333_846_415n;
+  const wethOut1 = 4_631_548_290_811_855n;
+  const wethOut2 = wethOut - wethOut1;
+  const transferFromIface = new Interface(["function transferFrom(address,address,uint256)"]);
+  const transferIface = new Interface(["function transfer(address,uint256)"]);
+  const withdrawIface = new Interface(["function withdraw(uint256)"]);
+
+  const frames: ParityTraceFrame[] = [
+    { path: "", ok: true, kind: "call", sender: USER, target: ROUTER, input: "0x12345678", value: "0", output: "0x" },
+    {
+      path: "0",
+      ok: true,
+      kind: "call",
+      sender: ROUTER,
+      target: POOL,
+      input: "0x8201aa3f" + "00".repeat(32),
+      value: "0",
+      output: "0x" + "00".repeat(32),
+    },
+    {
+      path: "0,0",
+      ok: true,
+      kind: "call",
+      sender: POOL,
+      target: TOKEN_A,
+      input: transferFromIface.encodeFunctionData("transferFrom", [ROUTER, POOL, amtIn]).toLowerCase(),
+      value: "0",
+      output: toBeHex(1n, 32).toLowerCase(),
+    },
+    {
+      path: "0,1",
+      ok: true,
+      kind: "call",
+      sender: POOL,
+      target: WETH,
+      input: transferIface.encodeFunctionData("transfer", [ROUTER, wethOut]).toLowerCase(),
+      value: "0",
+      output: toBeHex(1n, 32).toLowerCase(),
+    },
+    {
+      path: "1",
+      ok: true,
+      kind: "call",
+      sender: ROUTER,
+      target: WETH,
+      input: withdrawIface.encodeFunctionData("withdraw", [wethOut1]).toLowerCase(),
+      value: "0",
+      output: "0x",
+    },
+    {
+      path: "1,0",
+      ok: true,
+      kind: "call",
+      sender: WETH,
+      target: ROUTER,
+      input: "0x",
+      value: String(wethOut1),
+      output: "0x",
+    },
+    {
+      path: "2",
+      ok: true,
+      kind: "call",
+      sender: ROUTER,
+      target: WETH,
+      input: withdrawIface.encodeFunctionData("withdraw", [wethOut2]).toLowerCase(),
+      value: "0",
+      output: "0x",
+    },
+    {
+      path: "2,0",
+      ok: true,
+      kind: "call",
+      sender: WETH,
+      target: ROUTER,
+      input: "0x",
+      value: String(wethOut2),
+      output: "0x",
+    },
+  ];
+  const logs: ParityReceiptLog[] = [
+    xferLog(0, TOKEN_A, ROUTER, POOL, amtIn),
+    xferLog(1, WETH, POOL, ROUTER, wethOut),
+    { idx: 2, emitter: WETH, topics: [WETH_WITHDRAWAL_TOPIC, padAddr(ROUTER)], data: toBeHex(wethOut1, 32).toLowerCase() },
+    { idx: 3, emitter: WETH, topics: [WETH_WITHDRAWAL_TOPIC, padAddr(ROUTER)], data: toBeHex(wethOut2, 32).toLowerCase() },
+  ];
+
+  const physCtx = createPhysicalTxContext(frames, logs);
+  assert.equal(
+    verifyDiscoveredEdgePhysical1In1Out(
+      {
+        selector: "0x8201aa3f",
+        poolAddress: POOL,
+        tokenIn: TOKEN_A,
+        tokenOut: WETH,
+        callPath: "0",
+      },
+      physCtx,
+    ),
+    null,
+  );
 });

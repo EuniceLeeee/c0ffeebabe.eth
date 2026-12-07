@@ -126,6 +126,13 @@ test("native receipt wrapper and actual detector admission match the bound pool 
   const impact = result.impacts[0]!.impact;
   assert.equal(impact.pool, pool); assert.equal(impact.poolId, poolId); assert.equal(impact.amountOut, 11n);
   assert(impactMatchesAdmittedEdge(impact, f.graph.edges));
+  assert(impactMatchesAdmittedEdge({ ...impact, matchedAdapterId: "execution:0xdeadbeef:other-selector" }, f.graph.edges));
+  assert(
+    impactMatchesAdmittedEdge(
+      { ...impact, matchedAdapterId: "execution:0xdeadbeef:other-selector", tokenIn: impact.tokenOut, tokenOut: impact.tokenIn },
+      f.graph.edges,
+    ),
+  );
   assert(!impactMatchesAdmittedEdge({ ...impact, pool: routerA }, f.graph.edges));
   assert(!impactMatchesAdmittedEdge({ ...impact, poolId: h(999) }, f.graph.edges));
   assert.equal(edgeObservationTarget(edges[0]!), pool);

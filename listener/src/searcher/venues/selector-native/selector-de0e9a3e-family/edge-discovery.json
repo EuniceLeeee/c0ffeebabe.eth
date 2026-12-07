@@ -10,76 +10,32 @@
     "outputs": [
       "0xde0e9a3e"
     ],
-    "eventVariants": [
-      {
-        "topic0": "0x12d6424519838e57637c6db9df31af32d7926ff0a53dd37007c191d0fe302818",
-        "topicCount": 3,
-        "dataWords": 1,
-        "uintFields": {
-          "amount": "data0"
-        },
-        "evidence": "wrapper-unwrap"
-      },
-      {
-        "topic0": "0xf64ae1cc3e0e07da9c895b3225439175cab5838aca24c4e74852704858c96a7b",
-        "topicCount": 2,
-        "dataWords": 2,
-        "uintFields": {
-          "vmInAmount": "data0",
-          "vmOutAmount": "data1"
-        },
-        "evidence": "vending-machine-unwrap"
+    "event": {
+      "topic0": "0x12d6424519838e57637c6db9df31af32d7926ff0a53dd37007c191d0fe302818",
+      "topicCount": 3,
+      "dataWords": 1,
+      "uintFields": {
+        "amount": "data0"
       }
-    ],
+    },
     "settlement": {
       "in": {
         "scope": "tx",
-        "exclusiveTiers": true,
-        "tiers": [
-          {
-            "forbidZeroEmitter": false,
-            "token": "$target",
-            "to": "$zero",
-            "amount": "$amount",
-            "pick": "last"
-          },
-          {
-            "scope": "subtree",
-            "notTokens": [
-              "$target"
-            ],
-            "notFrom": "$zero",
-            "to": "$target",
-            "amount": "$vmInAmount",
-            "pick": "unique"
-          }
-        ]
+        "forbidZeroEmitter": false,
+        "token": "$target",
+        "to": "$zero",
+        "amount": "$amount",
+        "pick": "last"
       },
       "out": {
         "scope": "tx",
-        "exclusiveTiers": true,
-        "tiers": [
-          {
-            "forbidZeroEmitter": false,
-            "notTokens": [
-              "$target"
-            ],
-            "from": "$target",
-            "amount": "$amount",
-            "pick": "last"
-          },
-          {
-            "scope": "subtree",
-            "notTokens": [
-              "$target"
-            ],
-            "notOtherToken": true,
-            "from": "$target",
-            "notTo": "$zero",
-            "amount": "$vmOutAmount",
-            "pick": "unique"
-          }
-        ]
+        "forbidZeroEmitter": false,
+        "notTokens": [
+          "$target"
+        ],
+        "from": "$target",
+        "amount": "$amount",
+        "pick": "last"
       }
     },
     "evidence": "wrapper-unwrap",
@@ -96,16 +52,30 @@
       "settlement": {
         "in": {
           "scope": "subtree",
-          "forbidZeroEmitter": false,
-          "token": "$target",
-          "to": "$zero",
-          "amount": "$arg0"
+          "exclusiveTiers": true,
+          "tiers": [
+            {
+              "forbidZeroEmitter": false,
+              "token": "$target",
+              "to": "$zero",
+              "amount": "$arg0"
+            },
+            {
+              "notTokens": [
+                "$target"
+              ],
+              "notFrom": "$zero",
+              "to": "$target",
+              "maxAmount": "$arg0"
+            }
+          ]
         },
         "out": {
           "scope": "subtree",
           "notTokens": [
             "$target"
           ],
+          "notOtherToken": true,
           "from": "$target",
           "notTo": "$zero"
         }

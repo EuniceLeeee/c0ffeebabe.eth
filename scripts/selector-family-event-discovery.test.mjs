@@ -356,7 +356,7 @@ test('Curve 0x3df02124 & 0x5b41b908 rebasing tolerance=2: allows <=2 wei roundin
  }
 });
 
-test('0xde0e9a3e vaultMintBurn supports both self-burn wrapper and external TokenVendingMachine unwrap',()=>{
+test('0xde0e9a3e vaultMintBurn supports both self-burn wrapper (including 0xf64ae1cc event) and external TokenVendingMachine unwrap',()=>{
  const rule=JSON.parse(readFileSync(new URL('../listener/src/searcher/venues/selector-native/selector-de0e9a3e-family/edge-discovery.json',import.meta.url),'utf8'));
  const vAbi=new Interface([
   'function unwrap(uint256)',
@@ -370,19 +370,33 @@ test('0xde0e9a3e vaultMintBurn supports both self-burn wrapper and external Toke
  const uwCall=vAbi.encodeFunctionData('unwrap',[11501n]);
  const inCall=vAbi.encodeFunctionData('transferFrom',[bot,vm,11500n]);
  const outCall=vAbi.encodeFunctionData('transfer',[bot,3528n]);
- const vmFrames=[f('',payer,bot,'0x11223344'),f('0',bot,vm,uwCall),f('0,0',vm,tTok,inCall),f('0,1',vm,wTok,outCall)];
+ const vmFrames=[f('',payer,bot,'0x11223344'),{...f('0',bot,vm,uwCall),output:'0x'},f('0,0',vm,tTok,inCall),f('0,1',vm,wTok,outCall)];
  const vmLogs=[
-  {idx:10,emitter:vm,...vAbi.encodeEventLog(vAbi.getEvent('Unwrapped'),[bot,11500n,3528n])},
-  {idx:11,emitter:tTok,...vAbi.encodeEventLog(vAbi.getEvent('Transfer'),[bot,vm,11500n])},
-  {idx:12,emitter:wTok,...vAbi.encodeEventLog(vAbi.getEvent('Transfer'),[vm,bot,3528n])},
+  {idx:10,emitter:tTok,...vAbi.encodeEventLog(vAbi.getEvent('Transfer'),[bot,vm,11500n])},
+  {idx:11,emitter:wTok,...vAbi.encodeEventLog(vAbi.getEvent('Transfer'),[vm,bot,3528n])},
+  {idx:12,emitter:vm,...vAbi.encodeEventLog(vAbi.getEvent('Unwrapped'),[bot,11500n,3528n])},
  ];
  const vmEdges=discoverFamilyEventEdges(vmFrames,vmLogs,{'0xde0e9a3e':rule},{});
  assert.equal(vmEdges.length,1);
  assert.equal(vmEdges[0].tokenIn,tTok);
  assert.equal(vmEdges[0].tokenOut,wTok);
- assert.equal(vmEdges[0].evidence,'vending-machine-unwrap');
+ assert.equal(vmEdges[0].evidence,'wrapper-unwrap-transfer');
  assert.equal(vmEdges[0].amountVenueInRaw,'11500');
  assert.equal(vmEdges[0].amountReceivedOutRaw,'3528');
+
+ // Self-burn wrapper emitting 0xf64ae1cc Unwrapped event (reversed words, no 0x12d64245 event)
+ const selfBurn2=A(67),baseTok2=A(68);
+ const sb2Frames=[f('',payer,bot,'0x11223344'),{...f('0',bot,selfBurn2,vAbi.encodeFunctionData('unwrap',[500n])),output:'0x'+520n.toString(16).padStart(64,'0')},f('0,0',selfBurn2,baseTok2,vAbi.encodeFunctionData('transfer',[bot,520n]))];
+ const sb2Logs=[
+  {idx:15,emitter:selfBurn2,...vAbi.encodeEventLog(vAbi.getEvent('Transfer'),[bot,zero,500n])},
+  {idx:16,emitter:baseTok2,...vAbi.encodeEventLog(vAbi.getEvent('Transfer'),[selfBurn2,bot,520n])},
+  {idx:17,emitter:selfBurn2,...vAbi.encodeEventLog(vAbi.getEvent('Unwrapped'),[bot,520n,500n])},
+ ];
+ const sb2Edges=discoverFamilyEventEdges(sb2Frames,sb2Logs,{'0xde0e9a3e':rule},{});
+ assert.equal(sb2Edges.length,1);
+ assert.equal(sb2Edges[0].tokenIn,selfBurn2);
+ assert.equal(sb2Edges[0].tokenOut,baseTok2);
+ assert.equal(sb2Edges[0].evidence,'wrapper-unwrap-transfer');
 
  // Existing self-burn unwrap variant remains intact
  const selfWrap=A(65),baseTok=A(66);
