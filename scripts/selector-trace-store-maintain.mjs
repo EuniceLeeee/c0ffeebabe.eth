@@ -118,7 +118,7 @@ async function main(){
  const [mode,...args]=process.argv.slice(2);
  if(!mode||mode==='--help'){console.log('selector-trace-store-maintain.mjs adopt --archive-receipt FILE [--parquet-store URI]\nselector-trace-store-maintain.mjs resize [--window pinned.json | --from-day YYYY-MM-DD --through-day YYYY-MM-DD] [--parquet-store URI] [--apply --max-bytes N]\nMaintains GCS Parquet source store (indexed via Colab A100 with auto-start/stop).');return;}
  const {values:v}=parseArgs({args,options:{'archive-receipt':{type:'string'},window:{type:'string'},'from-day':{type:'string'},'through-day':{type:'string'},'max-bytes':{type:'string'},'parquet-store':{type:'string'},apply:{type:'boolean'}}});
- const {DEFAULT_PARQUET_STORE_URI,readParquetStoreManifest,resolveTraceWindowFromParquetStore}=await import('../listener/src/searcher/parquet-trace-engine.ts');
+ const {DEFAULT_PARQUET_STORE_URI,readParquetStoreManifest,resolveBigQuerySyncWindowFromDays,resolveTraceWindowFromParquetStore}=await import('../listener/src/searcher/parquet-trace-engine.ts');
  const storeUri=v['parquet-store']??DEFAULT_PARQUET_STORE_URI;
  const get=n=>JSON.parse(fs.readFileSync(v[n],'utf8')),cap=v['max-bytes'];
  let r;
@@ -134,7 +134,7 @@ async function main(){
    if(v['through-day']<=headDay||!storeUri.startsWith('gs://')){
     w=await resolveTraceWindowFromParquetStore({storeUri,fromDay:v['from-day'],throughDay:v['through-day'],manifest:m});
    }else{
-    w=await fromDays(googleApi(),v['from-day'],v['through-day']);
+    w=await resolveBigQuerySyncWindowFromDays({storeUri,fromDay:v['from-day'],throughDay:v['through-day'],capBytes:BigInt(cap??String(16n*gi))});
    }
   }
   r=await resizeTraceStore(storeUri,w,cap,{apply:!!v.apply});

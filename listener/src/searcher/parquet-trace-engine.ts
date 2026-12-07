@@ -602,8 +602,21 @@ export async function resolveTraceWindowFromParquetStore(options: {
   };
 }
 
-function runBigQueryAdminApi(): (url: string, opts?: Record<string, any>) => Promise<any> {
+export function assertAuthorizedBigQueryParquetSync(storeUri: string): void {
+  assert(
+    storeUri.startsWith("gs://"),
+    `BIGQUERY_PROHIBITED: BigQuery queries are restricted exclusively to GCS Parquet source-data sync (gs://...), got "${storeUri}".`,
+  );
+  assert(
+    process.env.MEV_ALLOW_BIGQUERY_PARQUET_SYNC === "1",
+    `BIGQUERY_PROHIBITED: Direct BigQuery queries are disabled project-wide. To explicitly update the GCS Parquet source store (${storeUri}) via Colab source sync, set MEV_ALLOW_BIGQUERY_PARQUET_SYNC=1.`,
+  );
+}
+
+function runBigQueryAdminApi(storeUri: string): (url: string, opts?: Record<string, any>) => Promise<any> {
+  assertAuthorizedBigQueryParquetSync(storeUri);
   return async (url: string, { method = "GET", headers = {}, body, allowStatus } = {}) => {
+    assertAuthorizedBigQueryParquetSync(storeUri);
     for (let attempt = 0; attempt < 4; attempt++) {
       const token = getGcsBearerToken(attempt > 0);
       const res = await fetch(url, {
@@ -624,6 +637,82 @@ function runBigQueryAdminApi(): (url: string, opts?: Record<string, any>) => Pro
       await new Promise((r) => setTimeout(r, 500 * 2 ** attempt));
     }
   };
+}
+
+/** Resolve an inclusive Asia/Shanghai date window strictly for authorized GCS Parquet source sync. */
+export async function resolveBigQuerySyncWindowFromDays(options: {
+  readonly storeUri?: string;
+  readonly fromDay: string;
+  readonly throughDay: string;
+  readonly capBytes: bigint;
+}): Promise<TraceWindow> {
+  const storeUri = options.storeUri ?? DEFAULT_PARQUET_STORE_URI;
+  assertAuthorizedBigQueryParquetSync(storeUri);
+  const { fromDay, throughDay, capBytes } = options;
+  const dayRe = /^\d{4}-\d\d-\d\d$/;
+  assert(dayRe.test(fromDay) && dayRe.test(throughDay) && fromDay <= throughDay, "use inclusive YYYY-MM-DD dates (Asia/Shanghai)");
+  const { checkTraceWindow, BASE, LOCATION, PROJECT } = await importRepoScript("selector-trace-store.mjs");
+  const { decodeRow } = await importRepoScript("bigquery-table.mjs");
+  const api = runBigQueryAdminApi(storeUri);
+  const sql = `WITH h AS (
+    SELECT number AS block_number, LOWER(\`hash\`) AS block_hash, timestamp AS block_time, transaction_count AS txs
+    FROM \`bigquery-public-data.crypto_ethereum.blocks\`
+    WHERE timestamp >= TIMESTAMP(DATE '${fromDay}', 'Asia/Shanghai')
+      AND timestamp < TIMESTAMP(DATE_ADD(DATE '${throughDay}', INTERVAL 1 DAY), 'Asia/Shanghai')
+  )
+  SELECT MIN(block_number) AS fromBlock,
+         MAX(block_number) AS toBlock,
+         ARRAY_AGG(block_hash ORDER BY block_number DESC LIMIT 1)[SAFE_OFFSET(0)] AS headHash,
+         FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E6SZ', MIN(block_time), 'UTC') AS firstTime,
+         FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E6SZ', MAX(block_time), 'UTC') AS lastTime,
+         CAST(SUM(txs) AS STRING) AS transactions
+  FROM h`;
+  const cap = capBytes < 16n * 2n ** 30n ? capBytes : 16n * 2n ** 30n;
+  const jobId = `parquet_sync_days_${sha256(sql).slice(0, 16)}_${Date.now()}`;
+  await api(`${BASE}/jobs`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      jobReference: { projectId: PROJECT, location: LOCATION, jobId },
+      configuration: {
+        query: {
+          query: sql,
+          useLegacySql: false,
+          maximumBytesBilled: String(cap),
+        },
+      },
+    }),
+  });
+  let row: Record<string, any> | undefined;
+  for (;;) {
+    const j = await api(`${BASE}/jobs/${jobId}?location=${LOCATION}`);
+    if (j.status?.state === "DONE") {
+      if (j.status?.errorResult) {
+        throw new Error(`BigQuery sync window job ${jobId} failed: ${j.status.errorResult.message}`);
+      }
+      const res = await api(`${BASE}/queries/${jobId}?location=${LOCATION}&maxResults=10`);
+      const rows = (res.rows ?? []).map((r: any) => decodeRow(res.schema?.fields ?? [], r));
+      row = rows[0];
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+  assert(row, "date range returned no rows");
+  const w = checkTraceWindow({
+    ...row,
+    chainId: 1,
+    fromBlock: Number(row.fromBlock),
+    toBlock: Number(row.toBlock),
+  }) as TraceWindow;
+  const firstMs = Date.parse(`${fromDay}T00:00:00+08:00`);
+  const endMs = Date.parse(`${throughDay}T00:00:00+08:00`) + 86_400_000;
+  assert(
+    endMs < Date.now() &&
+      Date.parse(w.firstTime) - firstMs < 5 * 60_000 &&
+      endMs - Date.parse(w.lastTime) < 5 * 60_000,
+    "date range is not fully indexed in bigquery-public-data.crypto_ethereum.blocks",
+  );
+  return w;
 }
 
 /** Sync ONLY newly mined canonical blocks `[manifest.window.toBlock + 1, targetWindow.toBlock]`
@@ -662,7 +751,7 @@ export async function syncParquetTraceStore(options: {
     return { status: "unchanged", appendedSegments: [], bytesBilled: "0", manifest };
   }
 
-  const api = runBigQueryAdminApi();
+  const api = runBigQueryAdminApi(storeUri);
   const MAX_BLOCKS_PER_DELTA = 73_728;
   const appended: ParquetSegmentMeta[] = [];
   let totalBytesBilled = 0n;
@@ -863,6 +952,113 @@ ORDER BY 2, 3, 1`,
     appendedSegments: appended,
     bytesBilled: totalBytesBilled.toString(),
     manifest,
+  };
+}
+
+/**
+ * Sync newly mined canonical blocks `[manifest.window.toBlock + 1, targetToBlock]`
+ * from `bigquery-public-data.crypto_ethereum` into the GCS Parquet trace store
+ * (strictly gated behind `MEV_ALLOW_BIGQUERY_PARQUET_SYNC=1` + `gs://`).
+ */
+export async function syncParquetTraceStoreThroughBlock(options: {
+  readonly storeUri?: string;
+  readonly targetToBlock: number;
+  readonly maxBytes?: bigint;
+}): Promise<{
+  readonly status: "unchanged" | "appended";
+  readonly appendedSegments: readonly ParquetSegmentMeta[];
+  readonly bytesBilled: string;
+  readonly manifest: ParquetStoreManifest;
+}> {
+  const storeUri = options.storeUri ?? DEFAULT_PARQUET_STORE_URI;
+  assertAuthorizedBigQueryParquetSync(storeUri);
+  assert(
+    Number.isSafeInteger(options.targetToBlock) && options.targetToBlock > 0,
+    `invalid targetToBlock: ${options.targetToBlock}`,
+  );
+  const manifest = await readParquetStoreManifest(storeUri);
+  if (options.targetToBlock <= manifest.window.toBlock) {
+    return { status: "unchanged", appendedSegments: [], bytesBilled: "0", manifest };
+  }
+
+  const { checkTraceWindow, BASE, LOCATION, PROJECT } = await importRepoScript("selector-trace-store.mjs");
+  const { decodeRow } = await importRepoScript("bigquery-table.mjs");
+  const api = runBigQueryAdminApi(storeUri);
+  const lo = manifest.window.toBlock + 1;
+  const hi = options.targetToBlock;
+  const hdrSql = `WITH h AS (
+    SELECT number AS block_number, LOWER(\`hash\`) AS block_hash, LOWER(parent_hash) AS parent_hash,
+           timestamp AS block_time, transaction_count AS txs
+    FROM \`bigquery-public-data.crypto_ethereum.blocks\`
+    WHERE number BETWEEN ${lo} AND ${hi}
+      AND timestamp >= TIMESTAMP('${manifest.window.lastTime}')
+  )
+  SELECT MIN(block_number) AS fromBlock,
+         MAX(block_number) AS toBlock,
+         COUNT(*) AS blockCount,
+         ARRAY_AGG(parent_hash ORDER BY block_number ASC LIMIT 1)[SAFE_OFFSET(0)] AS firstParentHash,
+         ARRAY_AGG(block_hash ORDER BY block_number DESC LIMIT 1)[SAFE_OFFSET(0)] AS headHash,
+         FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E6SZ', MAX(block_time), 'UTC') AS lastTime,
+         CAST(SUM(txs) AS STRING) AS transactions
+  FROM h`;
+  const jobId = `parquet_sync_target_${lo}_${hi}_${Date.now()}`;
+  await api(`${BASE}/jobs`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      jobReference: { projectId: PROJECT, location: LOCATION, jobId },
+      configuration: {
+        query: {
+          query: hdrSql,
+          useLegacySql: false,
+          maximumBytesBilled: String(16n * 2n ** 30n),
+        },
+      },
+    }),
+  });
+  let row: Record<string, any> | undefined;
+  let hdrBilled = 0n;
+  for (;;) {
+    const j = await api(`${BASE}/jobs/${jobId}?location=${LOCATION}`);
+    if (j.status?.state === "DONE") {
+      if (j.status?.errorResult) {
+        throw new Error(`BigQuery target header job ${jobId} failed: ${j.status.errorResult.message}`);
+      }
+      hdrBilled = BigInt(String(j.statistics?.query?.totalBytesBilled ?? "0"));
+      const res = await api(`${BASE}/queries/${jobId}?location=${LOCATION}&maxResults=10`);
+      const rows = (res.rows ?? []).map((r: any) => decodeRow(res.schema?.fields ?? [], r));
+      row = rows[0];
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+  assert(
+    row && Number(row.blockCount) === hi - lo + 1,
+    `missing canonical block headers in bigquery-public-data.crypto_ethereum.blocks for ${lo}..${hi} (got ${row?.blockCount ?? 0} of ${hi - lo + 1})`,
+  );
+  assert.equal(
+    row.firstParentHash,
+    manifest.window.headHash,
+    `parent_hash continuity failed at block ${lo}: expected ${manifest.window.headHash}, got ${row.firstParentHash}`,
+  );
+  const targetWindow = checkTraceWindow({
+    chainId: 1,
+    fromBlock: manifest.window.fromBlock,
+    toBlock: hi,
+    firstTime: manifest.window.firstTime,
+    lastTime: row.lastTime,
+    headHash: row.headHash,
+    transactions: (BigInt(manifest.window.transactions) + BigInt(row.transactions)).toString(),
+  }) as TraceWindow;
+
+  const synced = await syncParquetTraceStore({
+    storeUri,
+    targetWindow,
+    maxBytes: options.maxBytes ?? 64n * 2n ** 30n,
+  });
+  return {
+    ...synced,
+    bytesBilled: (hdrBilled + BigInt(synced.bytesBilled)).toString(),
   };
 }
 

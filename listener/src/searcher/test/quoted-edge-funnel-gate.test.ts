@@ -364,10 +364,10 @@ test("QuotedEdgeExclusionStore standing cache persists, hits with 0 probes, prun
   assert.equal(r1.totals.effectiveUnquotedGap, 1);
   assert.equal(r1.topRevertGroups[0]?.revertSummary, "Error(EtherVistaPair: FORBIDDEN)");
 
-  // Strict >95% effective threshold marks selB FAIL (0/1 quoted) while selA PASS (1/1 quoted); totals effectiveQuotedPct is 50% (< 95%)
+  // selB fails (0/1 quoted), selA passes (1/1 quoted), and the total coverage is 50%.
   assert.equal(r1.totals.quoted + r1.totals.objectiveExcluded + r1.totals.effectiveUnquotedGap, r1.totals.discovered);
   assert.equal(r1.rows.find((r) => r.selector === selB)?.status, "FAIL");
-  assert.equal(r1.totals.effectiveQuotedPct < 95, true);
+  assert.equal(r1.totals.effectiveQuotedPct, 50);
 
   // Warm reload from disk with a classifier that ONLY expects uGenuineRevert (the 4 excluded items MUST hit cache!)
   const store2 = new QuotedEdgeExclusionStore({ cacheFile });

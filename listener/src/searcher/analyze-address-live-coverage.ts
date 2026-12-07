@@ -232,7 +232,7 @@ interface SelectorCatalogEntry {
     | "NOT_IN_CODEBASE";
 }
 
-type EdgeMatchStatus =
+export type EdgeMatchStatus =
   | "EXACT_LIVE"
   | "EXACT_LIVE_INFERRED_POOLID"
   | "EXACT_LIVE_SELECTOR_INACTIVE"
@@ -244,7 +244,7 @@ type EdgeMatchStatus =
   | "FUNDING_LIVE"
   | "FUNDING_MISSING";
 
-interface ExtractedEdge {
+export interface ExtractedEdge {
   readonly txHash: string;
   readonly blockNumber: number;
   readonly txIndex: number;
@@ -265,7 +265,7 @@ interface ExtractedEdge {
   readonly selectorLiveStatus: SelectorCatalogEntry["liveStatus"];
 }
 
-interface TxReport {
+export interface TxReport {
   readonly txHash: string;
   readonly blockNumber: number;
   readonly txIndex: number;
@@ -284,6 +284,23 @@ interface TxReport {
     | "PARTIAL_MISSING_POOL"
     | "PARTIAL_MISSING_SELECTOR"
     | "NO_CONVERSION_EDGES";
+}
+
+export interface ParityTraceFrameWithDiscovery extends ParityTraceFrame {
+  readonly discoveryInput: string;
+  readonly discoveryOutput: string;
+}
+
+export interface LiveTxEdgeExtractor {
+  extractFromParityTraceAndReceipt(input: {
+    readonly txHash: string;
+    readonly rawTraces: readonly any[];
+    readonly receipt: any;
+    readonly targetAddress?: string;
+  }): {
+    readonly report: TxReport;
+    readonly frames: readonly ParityTraceFrameWithDiscovery[];
+  };
 }
 
 function normAddr(a: string | null | undefined): string {
@@ -813,7 +830,7 @@ async function fetchRecentTxHashes(
   return { txHashes: sorted, detectedKind, directionUsed: effectiveDir };
 }
 
-function normalizeParityFrames(rawTraces: readonly any[]): (ParityTraceFrame & { discoveryInput: string; discoveryOutput: string })[] {
+export function normalizeParityFrames(rawTraces: readonly any[]): ParityTraceFrameWithDiscovery[] {
   return rawTraces.map((t) => {
     const path = Array.isArray(t.traceAddress) ? t.traceAddress.join(",") : "";
     const ok = t.error === undefined || t.error === null;
@@ -839,11 +856,11 @@ function normalizeParityFrames(rawTraces: readonly any[]): (ParityTraceFrame & {
   });
 }
 
-function normalizeReceiptLogs(receipt: any): ParityReceiptLog[] {
+export function normalizeReceiptLogs(receipt: any): ParityReceiptLog[] {
   const rawLogs = Array.isArray(receipt?.logs) ? receipt.logs : [];
   return rawLogs
-    .map((l: any) => ({
-      idx: Number(BigInt(l.logIndex ?? "0x0")),
+    .map((l: any, arrayIdx: number) => ({
+      idx: Number(BigInt(l.logIndex ?? l.index ?? arrayIdx)),
       emitter: normAddr(l.address),
       topics: Array.isArray(l.topics) ? l.topics.map((x: string) => String(x).toLowerCase()) : [],
       data: String(l.data ?? "0x").toLowerCase(),
@@ -1028,62 +1045,39 @@ function inspectMultiAssetFlowForFrame(
   return { tokensIn: [...inSet].sort(), tokensOut: [...outSet].sort() };
 }
 
-async function main() {
-  const parsed = parseArgs({
-    allowPositionals: true,
-    options: {
-      address: { type: "string" },
-      limit: { type: "string", default: "30" },
-      direction: { type: "string", default: "auto" },
-      "lookback-blocks": { type: "string", default: "25000" },
-      tx: { type: "string" },
-      "sql-input": { type: "string", default: DEFAULT_SQL_INPUT },
-      receipt: { type: "string", default: DEFAULT_RECEIPT_PATH },
-      "rpc-file": { type: "string", default: DEFAULT_RPC_FILE },
-      concurrency: { type: "string", default: "6" },
-      "out-md": { type: "string" },
-      "out-json": { type: "string" },
-      "show-txs": { type: "string", default: "25" },
-    },
-  });
+interface BuiltLiveTxEdgeContext {
+  readonly sqlManifest: { readonly fromBlock: number; readonly toBlock: number } | null;
+  readonly edgeCount: number;
+  readonly fundingOfferCount: number;
+  readonly selectorCatalogBySelector: ReadonlyMap<string, SelectorCatalogEntry>;
+  readonly discoveryRuleCount: number;
+  readonly extractor: LiveTxEdgeExtractor;
+}
 
-  const targetAddrRaw = parsed.values.address ?? parsed.positionals[0];
-  const explicitTxs = parsed.values.tx
-    ? parsed.values.tx
-        .split(",")
-        .map((s) => s.trim().toLowerCase())
-        .filter((s) => /^0x[0-9a-f]{64}$/.test(s))
-    : [];
+async function createLiveTxEdgeContext(options?: {
+  readonly sqlInputPath?: string;
+  readonly receiptPath?: string;
+  readonly requireSqlInput?: boolean;
+}): Promise<BuiltLiveTxEdgeContext> {
+  const sqlInputPath = options?.sqlInputPath ? resolve(options.sqlInputPath) : undefined;
+  const receiptPath = options?.receiptPath ? resolve(options.receiptPath) : DEFAULT_RECEIPT_PATH;
 
-  if (!targetAddrRaw && explicitTxs.length === 0) {
-    console.error(
-      "Usage: tsx src/searcher/analyze-address-live-coverage.ts <0xAddress> [--limit 30] [--direction auto|to|from|both] [--tx 0x...] [--out-md report.md] [--out-json report.json]",
-    );
-    process.exit(1);
-  }
-  const targetAddress = targetAddrRaw ? normAddr(targetAddrRaw) : "";
-  if (targetAddress && !/^0x[0-9a-f]{40}$/.test(targetAddress)) {
-    throw new Error(`Invalid Ethereum address: ${targetAddrRaw}`);
+  let liveEdges: SqlPriceEdge[] = [];
+  let liveFundingAssets: StrictReadyFundingAsset[] = [];
+  let sqlManifest: { readonly fromBlock: number; readonly toBlock: number } | null = null;
+  if (sqlInputPath && (options?.requireSqlInput || existsSync(sqlInputPath))) {
+    const sqlInputSha = sha256File(sqlInputPath);
+    const liveSql = await loadLiveSqlTables(sqlInputPath, sqlInputSha);
+    liveEdges = liveSql.edges;
+    liveFundingAssets = liveSql.fundingAssets;
+    sqlManifest = liveSql.manifest;
   }
 
-  const limit = Math.max(1, Number(parsed.values.limit ?? "30"));
-  const direction = (parsed.values.direction ?? "auto") as "auto" | "to" | "from" | "both";
-  const lookbackBlocks = Math.max(100, Number(parsed.values["lookback-blocks"] ?? "25000"));
-  const concurrency = Math.max(1, Math.min(16, Number(parsed.values.concurrency ?? "6")));
-  const showTxs = Math.max(0, Number(parsed.values["show-txs"] ?? "25"));
-  const sqlInputPath = resolve(parsed.values["sql-input"]!);
-  const receiptPath = resolve(parsed.values.receipt!);
-  const rpcUrl = loadRpcUrl(resolve(parsed.values["rpc-file"]!));
-
-  const t0 = Date.now();
-  console.error(`[1/4] Loading live SQL tables & production selector registry...`);
-  const sqlInputSha = sha256File(sqlInputPath);
-  const liveSql = await loadLiveSqlTables(sqlInputPath, sqlInputSha);
-  const sqlIdx = buildSqlLookupIndices(liveSql.edges, liveSql.fundingAssets);
+  const sqlIdx = buildSqlLookupIndices(liveEdges, liveFundingAssets);
   const { bySelector, fundingDefsBySelector, allDefinitionsForDiscovery } = buildSelectorCatalog(
     receiptPath,
-    liveSql.edges,
-    liveSql.fundingAssets,
+    liveEdges,
+    liveFundingAssets,
   );
   const discovery = await loadDiscoveryEngine(allDefinitionsForDiscovery);
 
@@ -1107,46 +1101,41 @@ async function main() {
     }
   }
 
-  console.error(
-    `      Loaded ${liveSql.edges.length.toLocaleString()} live SQL edges (blocks ${liveSql.manifest.fromBlock}..${liveSql.manifest.toBlock}), ` +
-      `${liveSql.fundingAssets.length} funding offers, ${Object.keys(discovery.rules).length} family discovery rules.`,
-  );
-
-  const rpc = new RpcClient(rpcUrl, concurrency);
-  let txHashes: string[];
-  let detectedKind: "contract" | "eoa" | "explicit-txs" = "explicit-txs";
-  let directionUsed = "explicit";
-  if (explicitTxs.length > 0) {
-    txHashes = explicitTxs;
-  } else {
-    console.error(`[2/4] Fetching up to ${limit} recent transactions for ${targetAddress}...`);
-    const found = await fetchRecentTxHashes(rpc, targetAddress, limit, direction, lookbackBlocks);
-    txHashes = found.txHashes;
-    detectedKind = found.detectedKind;
-    directionUsed = found.directionUsed;
-  }
-  console.error(`      Found ${txHashes.length} transactions (${detectedKind}, dir=${directionUsed}).`);
-  if (txHashes.length === 0) {
-    console.log(`No transactions found for ${targetAddress} within lookback window.`);
-    return;
-  }
-
-  console.error(`[3/4] Fetching traces + receipts & running live discovery + physical conversion audit...`);
-  const txReportsRaw = await mapConcurrent(txHashes, concurrency, async (txHash) => {
-    const [rawTraces, receipt] = await Promise.all([
-      rpc.call<any[]>("trace_transaction", [txHash]),
-      rpc.call<any>("eth_getTransactionReceipt", [txHash]),
-    ]);
-    if (!Array.isArray(rawTraces) || rawTraces.length === 0 || !receipt) return null;
+  const extractFromParityTraceAndReceipt: LiveTxEdgeExtractor["extractFromParityTraceAndReceipt"] = (input) => {
+    const txHash = input.txHash.toLowerCase();
+    const rawTraces = input.rawTraces;
+    const receipt = input.receipt;
+    const targetAddress = input.targetAddress ? normAddr(input.targetAddress) : "";
+    if (!Array.isArray(rawTraces) || rawTraces.length === 0 || !receipt) {
+      return {
+        frames: [],
+        report: {
+          txHash,
+          blockNumber: receipt?.blockNumber ? Number(BigInt(receipt.blockNumber)) : 0,
+          txIndex: receipt?.transactionIndex != null ? Number(BigInt(receipt.transactionIndex)) : 0,
+          from: normAddr(receipt?.from),
+          to: normAddr(receipt?.to),
+          statusOk: receipt?.status === "0x1" || receipt?.status === 1 || receipt?.status === true,
+          gasUsed: receipt?.gasUsed != null ? BigInt(receipt.gasUsed) : 0n,
+          effectiveGasPrice: receipt?.effectiveGasPrice != null ? BigInt(receipt.effectiveGasPrice) : 0n,
+          gasCostWei: 0n,
+          edges: [],
+          fundingEdges: [],
+          wrapperSelectors: [],
+          txTags: [],
+          txCoverage: "NO_CONVERSION_EDGES",
+        },
+      };
+    }
 
     const frames = normalizeParityFrames(rawTraces);
     const logs = normalizeReceiptLogs(receipt);
-    const root = frames[0]!;
+    const root = frames.find((f) => f.path === "") ?? frames[0]!;
     const blockNumber = Number(BigInt(receipt.blockNumber ?? rawTraces[0]?.blockNumber ?? 0));
-    const txIndex = Number(BigInt(receipt.transactionIndex ?? rawTraces[0]?.transactionPosition ?? 0));
+    const txIndex = Number(BigInt(receipt.transactionIndex ?? receipt.index ?? rawTraces[0]?.transactionPosition ?? 0));
     const statusOk = receipt.status === "0x1" || receipt.status === 1 || receipt.status === true;
-    const gasUsed = BigInt(receipt.gasUsed ?? "0x0");
-    const effectiveGasPrice = BigInt(receipt.effectiveGasPrice ?? "0x0");
+    const gasUsed = receipt.gasUsed != null ? BigInt(receipt.gasUsed) : 0n;
+    const effectiveGasPrice = receipt.effectiveGasPrice != null ? BigInt(receipt.effectiveGasPrice) : 0n;
     const gasCostWei = gasUsed * effectiveGasPrice;
 
     // Track callback notes on child frames (e.g. Algebra callback on 0x128acb08)
@@ -1545,21 +1534,162 @@ async function main() {
     }
 
     return {
+      frames,
+      report: {
+        txHash,
+        blockNumber,
+        txIndex,
+        from: root.sender,
+        to: root.target,
+        statusOk,
+        gasUsed,
+        effectiveGasPrice,
+        gasCostWei,
+        edges: conversionEdges,
+        fundingEdges,
+        wrapperSelectors: [...wrapperSelectors].sort(),
+        txTags: [...txTags].sort(),
+        txCoverage,
+      } satisfies TxReport,
+    };
+  };
+
+  return {
+    sqlManifest,
+    edgeCount: liveEdges.length,
+    fundingOfferCount: liveFundingAssets.length,
+    selectorCatalogBySelector: bySelector,
+    discoveryRuleCount: Object.keys(discovery.rules).length,
+    extractor: { extractFromParityTraceAndReceipt },
+  };
+}
+
+const liveTxEdgeExtractorCache = new Map<string, Promise<LiveTxEdgeExtractor>>();
+
+/**
+ * Memoized factory returning our encapsulated tx-to-edge extractor
+ * (`traceCallFlows` + `composeFamilyObservations` + `fundingBindingsFromCall` + `live-conversion-physics`).
+ * Gracefully degrades SQL matching if `sqlInputPath` is omitted or not present on disk,
+ * while always extracting protocol `(selector, poolAddress, poolId, tokenIn, tokenOut)` edges.
+ */
+export async function getOrCreateLiveTxEdgeExtractor(options?: {
+  readonly sqlInputPath?: string;
+  readonly receiptPath?: string;
+}): Promise<LiveTxEdgeExtractor> {
+  const resolvedSqlInputPath = options?.sqlInputPath
+    ? resolve(options.sqlInputPath)
+    : existsSync(DEFAULT_SQL_INPUT)
+      ? DEFAULT_SQL_INPUT
+      : "";
+  const resolvedReceiptPath = options?.receiptPath ? resolve(options.receiptPath) : DEFAULT_RECEIPT_PATH;
+  const cacheKey = `${resolvedSqlInputPath}|${resolvedReceiptPath}`;
+  let pending = liveTxEdgeExtractorCache.get(cacheKey);
+  if (!pending) {
+    pending = createLiveTxEdgeContext({
+      sqlInputPath: resolvedSqlInputPath || undefined,
+      receiptPath: resolvedReceiptPath,
+      requireSqlInput: false,
+    }).then((ctx) => ctx.extractor);
+    pending.catch(() => liveTxEdgeExtractorCache.delete(cacheKey));
+    liveTxEdgeExtractorCache.set(cacheKey, pending);
+  }
+  return pending;
+}
+
+async function main() {
+  const parsed = parseArgs({
+    allowPositionals: true,
+    options: {
+      address: { type: "string" },
+      limit: { type: "string", default: "30" },
+      direction: { type: "string", default: "auto" },
+      "lookback-blocks": { type: "string", default: "25000" },
+      tx: { type: "string" },
+      "sql-input": { type: "string", default: DEFAULT_SQL_INPUT },
+      receipt: { type: "string", default: DEFAULT_RECEIPT_PATH },
+      "rpc-file": { type: "string", default: DEFAULT_RPC_FILE },
+      concurrency: { type: "string", default: "6" },
+      "out-md": { type: "string" },
+      "out-json": { type: "string" },
+      "show-txs": { type: "string", default: "25" },
+    },
+  });
+
+  const targetAddrRaw = parsed.values.address ?? parsed.positionals[0];
+  const explicitTxs = parsed.values.tx
+    ? parsed.values.tx
+        .split(",")
+        .map((s) => s.trim().toLowerCase())
+        .filter((s) => /^0x[0-9a-f]{64}$/.test(s))
+    : [];
+
+  if (!targetAddrRaw && explicitTxs.length === 0) {
+    console.error(
+      "Usage: tsx src/searcher/analyze-address-live-coverage.ts <0xAddress> [--limit 30] [--direction auto|to|from|both] [--tx 0x...] [--out-md report.md] [--out-json report.json]",
+    );
+    process.exit(1);
+  }
+  const targetAddress = targetAddrRaw ? normAddr(targetAddrRaw) : "";
+  if (targetAddress && !/^0x[0-9a-f]{40}$/.test(targetAddress)) {
+    throw new Error(`Invalid Ethereum address: ${targetAddrRaw}`);
+  }
+
+  const limit = Math.max(1, Number(parsed.values.limit ?? "30"));
+  const direction = (parsed.values.direction ?? "auto") as "auto" | "to" | "from" | "both";
+  const lookbackBlocks = Math.max(100, Number(parsed.values["lookback-blocks"] ?? "25000"));
+  const concurrency = Math.max(1, Math.min(16, Number(parsed.values.concurrency ?? "6")));
+  const showTxs = Math.max(0, Number(parsed.values["show-txs"] ?? "25"));
+  const sqlInputPath = resolve(parsed.values["sql-input"]!);
+  const receiptPath = resolve(parsed.values.receipt!);
+  const rpcUrl = loadRpcUrl(resolve(parsed.values["rpc-file"]!));
+
+  const t0 = Date.now();
+  console.error(`[1/4] Loading live SQL tables & production selector registry...`);
+  const ctx = await createLiveTxEdgeContext({
+    sqlInputPath,
+    receiptPath,
+    requireSqlInput: true,
+  });
+  const bySelector = ctx.selectorCatalogBySelector;
+  const liveSqlManifest = ctx.sqlManifest!;
+
+  console.error(
+    `      Loaded ${ctx.edgeCount.toLocaleString()} live SQL edges (blocks ${liveSqlManifest.fromBlock}..${liveSqlManifest.toBlock}), ` +
+      `${ctx.fundingOfferCount} funding offers, ${ctx.discoveryRuleCount} family discovery rules.`,
+  );
+
+  const rpc = new RpcClient(rpcUrl, concurrency);
+  let txHashes: string[];
+  let detectedKind: "contract" | "eoa" | "explicit-txs" = "explicit-txs";
+  let directionUsed = "explicit";
+  if (explicitTxs.length > 0) {
+    txHashes = explicitTxs;
+  } else {
+    console.error(`[2/4] Fetching up to ${limit} recent transactions for ${targetAddress}...`);
+    const found = await fetchRecentTxHashes(rpc, targetAddress, limit, direction, lookbackBlocks);
+    txHashes = found.txHashes;
+    detectedKind = found.detectedKind;
+    directionUsed = found.directionUsed;
+  }
+  console.error(`      Found ${txHashes.length} transactions (${detectedKind}, dir=${directionUsed}).`);
+  if (txHashes.length === 0) {
+    console.log(`No transactions found for ${targetAddress} within lookback window.`);
+    return;
+  }
+
+  console.error(`[3/4] Fetching traces + receipts & running live discovery + physical conversion audit...`);
+  const txReportsRaw = await mapConcurrent(txHashes, concurrency, async (txHash) => {
+    const [rawTraces, receipt] = await Promise.all([
+      rpc.call<any[]>("trace_transaction", [txHash]),
+      rpc.call<any>("eth_getTransactionReceipt", [txHash]),
+    ]);
+    if (!Array.isArray(rawTraces) || rawTraces.length === 0 || !receipt) return null;
+    return ctx.extractor.extractFromParityTraceAndReceipt({
       txHash,
-      blockNumber,
-      txIndex,
-      from: root.sender,
-      to: root.target,
-      statusOk,
-      gasUsed,
-      effectiveGasPrice,
-      gasCostWei,
-      edges: conversionEdges,
-      fundingEdges,
-      wrapperSelectors: [...wrapperSelectors].sort(),
-      txTags: [...txTags].sort(),
-      txCoverage,
-    } satisfies TxReport;
+      rawTraces,
+      receipt,
+      targetAddress: targetAddress || undefined,
+    }).report;
   });
 
   const txReports = txReportsRaw.filter((x): x is TxReport => x !== null);
@@ -1750,7 +1880,7 @@ async function main() {
   md.push("");
   md.push(`- **Target:** \`${targetAddress || "(explicit tx list)"}\` (${detectedKind}, direction=\`${directionUsed}\`)`);
   md.push(`- **Sample:** \`${txReports.length}\` txs (\`${okTxs}\` ok / \`${txReports.length - okTxs}\` revert), blocks \`${minBlock}\` .. \`${maxBlock}\``);
-  md.push(`- **Live SQL Table:** \`${liveSql.edges.length.toLocaleString()}\` edges (window \`${liveSql.manifest.fromBlock}..${liveSql.manifest.toBlock}\`), \`${liveSql.fundingAssets.length}\` funding offers`);
+  md.push(`- **Live SQL Table:** \`${ctx.edgeCount.toLocaleString()}\` edges (window \`${liveSqlManifest.fromBlock}..${liveSqlManifest.toBlock}\`), \`${ctx.fundingOfferCount}\` funding offers`);
   md.push(`- **Elapsed:** \`${((Date.now() - t0) / 1000).toFixed(1)}s\``);
   md.push("");
   md.push(`## 1. Overall Live Coverage Summary`);
@@ -1889,9 +2019,9 @@ async function main() {
       targetAddress,
       detectedKind,
       directionUsed,
-      sqlTableWindow: liveSql.manifest,
-      liveSqlEdgeCount: liveSql.edges.length,
-      liveFundingOfferCount: liveSql.fundingAssets.length,
+      sqlTableWindow: liveSqlManifest,
+      liveSqlEdgeCount: ctx.edgeCount,
+      liveFundingOfferCount: ctx.fundingOfferCount,
       summary: {
         txCount: txReports.length,
         okTxs,
@@ -1955,7 +2085,9 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { dirname, isAbsolute, resolve } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { deserialize } from "node:v8";
 import { ethers } from "ethers";
 import "../../shared/adapters/index.js";
 import { ADDR } from "../../shared/constants/addresses.js";
@@ -40,11 +42,6 @@ import { BlockScanActivityPrefetch } from "../blockscan-activity-prefetch.js";
 import { createBlockScanActivityTransport } from "../blockscan-activity-transport.js";
 import { BlockScanAmountReference } from "../blockscan-amount-reference.js";
 import type { BufferedBlockScanBackrunStatePublisher } from "../blockscan-backrun-state-bridge.js";
-import {
-  getBigQueryActivityCutoff,
-  readBigQueryTouchedRange,
-  type BigQueryActivityConfig,
-} from "../blockscan-bigquery-activity.js";
 import {
   bindVerifiedSqlNativePoolRestore,
   buildEffectiveMids,
@@ -122,7 +119,6 @@ import {
   startupCacheNamespace,
 } from "../blockscan-startup-cache.js";
 import {
-  collectIndexedStartupActivity,
   StartupActivityCollector,
   startupCatchupSource,
   type ActivityRangeControl,
@@ -238,8 +234,10 @@ import {
 import { AnvilSolver, type ResolvedPlan } from "../solver/solver.js";
 import { createSolverExecutionInputRecorder } from "../solver-execution-input-recorder.js";
 import { initializeSqlLiveProducer } from "../sql-live-intake.js";
+import { isCapableSqlSourceTemplateLeg, isEnabledSqlExecutionLeg } from "../sql-execution-selectors.js";
 import { buildSqlEdgeLiveProducer, sqlSelectorModules } from "../sql-edge-live-producer.js";
 import type { SqlPriceEdge } from "../sql-edge-price-index.js";
+import { loadLiveSqlTables } from "../sql-live-tables.js";
 import { createSqlSelectedAuthority, guardSqlSelectedAuthority } from "../sql-live-selected-authority.js";
 import { prepareSqlSourceStartupInputs } from "../sql-startup-price-input.js";
 import {
@@ -4268,89 +4266,12 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     ...(restoredContinuation
       ? {
           liveContinuation: {
-            async readInitialTouched(number, header, range) {
-              const target = header;
-              const readRpcUnion = (
-                previousSource: ActivityRangeControl["previousSource"],
-              ) =>
-                startupActivityCollector.collect({
-                  target,
-                  range: { ...range, previousSource },
-                });
-              if (continuationCatchupSource === "rpc") {
-                return readRpcUnion(range.previousSource);
-              }
-              if (blockScanChainId !== 1n) {
-                throw new Error(
-                  "BigQuery activity dataset is Ethereum-only; select RPC catchup for this chain",
-                );
-              }
-              const authMode =
-                env.SEARCHER_BLOCKSCAN_CATCHUP_BIGQUERY_AUTH ?? "metadata";
-              if (
-                authMode !== "metadata" &&
-                authMode !== "gcloud" &&
-                authMode !== "token-file"
-              ) {
-                throw new Error("invalid BigQuery catchup authentication mode");
-              }
-              const queryConfig: BigQueryActivityConfig = {
-                project: env.SEARCHER_BLOCKSCAN_CATCHUP_BIGQUERY_PROJECT,
-                location: env.SEARCHER_BLOCKSCAN_CATCHUP_BIGQUERY_LOCATION,
-                gcloudConfiguration:
-                  env.SEARCHER_BLOCKSCAN_CATCHUP_BIGQUERY_GCLOUD_CONFIGURATION,
-                tokenFile: env.SEARCHER_BLOCKSCAN_CATCHUP_BIGQUERY_TOKEN_FILE,
-                maximumBytesBilled: env.SEARCHER_BLOCKSCAN_CATCHUP_BIGQUERY_MAX_BYTES,
-                authMode,
-              };
-              const last = await readStartupHeader(number, range);
-              if (last.hash !== header.hash || last.passiveTouchedAddresses === undefined) {
-                throw new Error(
-                  "BigQuery catchup target lacks canonical activity coverage",
-                );
-              }
-              return collectIndexedStartupActivity({
-                target: last,
-                range,
-                readHeader: (n) => readStartupHeader(n, range),
-                readRange: readStartupTouched,
-                readCutoff: (first, end) =>
-                  getBigQueryActivityCutoff({
-                    fromNumber: first.number,
-                    toNumber: end.number,
-                    startTimestamp: first.timestamp,
-                    endTimestamp: end.timestamp,
-                    signal: range.signal,
-                    deadlineAtMs: range.deadlineAtMs!,
-                    config: queryConfig,
-                  }),
-                readIndexed: (first, indexedTarget) =>
-                  readBigQueryTouchedRange({
-                    previousSource: range.previousSource,
-                    targetNumber: indexedTarget.number,
-                    target: indexedTarget,
-                    readHeader: (n) => readStartupHeader(n, range),
-                    startTimestamp: first.timestamp,
-                    endTimestamp: indexedTarget.timestamp,
-                    poolManager: ADDR.UNISWAP_V4_POOL_MANAGER,
-                    resolver: strictRuntimeRoot.resolveBlockTouchedStateKeys,
-                    signal: range.signal,
-                    deadlineAtMs: range.deadlineAtMs!,
-                    config: queryConfig,
-                  }),
-                onCoverage: (sqlThrough) =>
-                  console.log(
-                    `[searcher/live-continuation] ${JSON.stringify({
-                      phase: "startup-activity-coverage",
-                      source: "bigquery",
-                      from: range.previousSource.number,
-                      sqlThrough,
-                      rpcTailFrom: sqlThrough,
-                      target: number,
-                      pricingPasses: 1,
-                      trading: false,
-                    })}`,
-                  ),
+            async readInitialTouched(_number, header, range) {
+              // Project-wide policy: Live startup catchup uses RPC exclusively (BigQuery is disabled).
+              assert.equal(continuationCatchupSource, "rpc");
+              return startupActivityCollector.collect({
+                target: header,
+                range: { ...range, previousSource: range.previousSource },
               });
             },
             async revalidateStartup(
@@ -5036,4 +4957,258 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     getRecordedDryRunSubmissions,
     shutdown,
   };
+}
+
+export type StaticLegCoverageStatus =
+  | "FUNDING_CALL"
+  | "ADAPTED_QUOTED"
+  | "ADAPTED_DISCOVERED"
+  | "UNQUOTED_MISSING_VALUATION"
+  | "UNQUOTED_FAILED"
+  | "UNDISCOVERED_EDGE"
+  | "UNADAPTED_SELECTOR";
+
+export type StaticRouteVerdict =
+  | "ALL_COVERED"
+  | "GAP_UNADAPTED_SELECTOR"
+  | "GAP_UNDISCOVERED_EDGE"
+  | "GAP_UNQUOTED_EDGE";
+
+export interface StaticRouteLegQuery {
+  readonly pool: string;
+  readonly poolId?: string | null;
+  readonly selector: string;
+  readonly tokenIn?: string;
+  readonly tokenOut?: string;
+}
+
+export interface StaticRouteLegResult extends StaticRouteLegQuery {
+  readonly status: StaticLegCoverageStatus;
+  readonly matchedEdgeIds: readonly string[];
+}
+
+export interface InspectStaticRouteCoverageInput {
+  readonly readyInputPath?: string;
+  readonly continuationDir?: string;
+  readonly legs: readonly StaticRouteLegQuery[];
+  readonly flashAsset?: string;
+}
+
+export interface StaticRouteCoverageReport {
+  readonly routeVerdict: StaticRouteVerdict;
+  readonly flashAssetSupported: boolean | null;
+  readonly readyFromBlock: number | null;
+  readonly readyToBlock: number | null;
+  readonly continuationBaselineBlock: number | null;
+  readonly continuationSourceBlock: number | null;
+  readonly legs: readonly StaticRouteLegResult[];
+}
+
+interface CachedSqlTablesSummary {
+  readonly fromBlock: number;
+  readonly toBlock: number;
+  readonly edgesByPoolSelector: Map<string, readonly SqlPriceEdge[]>;
+  readonly fundingAssetsLower: ReadonlySet<string>;
+}
+
+interface CachedContinuationSummary {
+  readonly baselineBlock: number | null;
+  readonly sourceBlock: number | null;
+  readonly statusByEdgeId: ReadonlyMap<string, string>;
+}
+
+const staticSqlTableCache = new Map<string, Promise<CachedSqlTablesSummary>>();
+const staticContinuationStatusCache = new Map<string, CachedContinuationSummary>();
+
+function decodeSignedContinuationSnapshot(filePath: string): any {
+  const bytes = readFileSync(filePath);
+  assert(bytes.length > 65 && bytes[64] === 10, `Invalid continuation file format: ${filePath}`);
+  const expected = bytes.subarray(0, 64).toString("utf8");
+  const actual = createHash("sha256").update(bytes.subarray(65)).digest("hex");
+  assert.equal(actual, expected, `Continuation checksum mismatch: ${filePath}`);
+  return deserialize(bytes.subarray(65));
+}
+
+async function loadCachedSqlTablesSummary(readyInputPath: string): Promise<CachedSqlTablesSummary> {
+  const resolved = resolve(readyInputPath);
+  const sha = createHash("sha256").update(readFileSync(resolved)).digest("hex");
+  const cacheKey = `${resolved}:${sha}`;
+  let pending = staticSqlTableCache.get(cacheKey);
+  if (!pending) {
+    pending = (async () => {
+      const loaded = await loadLiveSqlTables(resolved, sha);
+      const edgesByPoolSelector = new Map<string, SqlPriceEdge[]>();
+      for (const edge of loaded.edges) {
+        const key = `${edge.poolAddress.toLowerCase()}:${edge.selector.toLowerCase()}`;
+        const list = edgesByPoolSelector.get(key);
+        if (list) list.push(edge);
+        else edgesByPoolSelector.set(key, [edge]);
+      }
+      const fundingAssetsLower = new Set<string>(
+        loaded.fundingAssets.map((f) => f.asset.toLowerCase()),
+      );
+      return {
+        fromBlock: loaded.manifest.fromBlock,
+        toBlock: loaded.manifest.toBlock,
+        edgesByPoolSelector,
+        fundingAssetsLower,
+      };
+    })();
+    pending.catch(() => staticSqlTableCache.delete(cacheKey));
+    staticSqlTableCache.set(cacheKey, pending);
+  }
+  return pending;
+}
+
+function loadCachedContinuationSummary(continuationDir: string): CachedContinuationSummary {
+  const resolvedDir = resolve(continuationDir);
+  const currentPath = join(resolvedDir, "current.bin");
+  const currentBytes = readFileSync(currentPath);
+  const cacheKey = `${currentPath}:${createHash("sha256").update(currentBytes).digest("hex")}`;
+  const cached = staticContinuationStatusCache.get(cacheKey);
+  if (cached) return cached;
+
+  const current = decodeSignedContinuationSnapshot(currentPath);
+  const pointer = current?.pointer;
+  assert(current?.version === 2 && pointer?.baseline?.file, `Invalid continuation pointer in ${currentPath}`);
+  const baseDoc = decodeSignedContinuationSnapshot(join(resolvedDir, pointer.baseline.file));
+  const rawRows = baseDoc?.pricing?.pricing?.effectiveMids?.rows;
+  const baselineBlockRaw = baseDoc?.pricing?.pricing?.effectiveMids?.source?.number;
+  const baselineBlock = typeof baselineBlockRaw === "number" && Number.isSafeInteger(baselineBlockRaw)
+    ? baselineBlockRaw
+    : null;
+  let sourceBlock = baselineBlock;
+
+  const statusByEdgeId = new Map<string, string>();
+  if (rawRows instanceof Map) {
+    for (const [edgeId, row] of rawRows) {
+      if (typeof row?.status === "string") statusByEdgeId.set(String(edgeId), row.status);
+    }
+  } else if (rawRows && typeof rawRows === "object") {
+    for (const [edgeId, row] of Object.entries(rawRows as Record<string, any>)) {
+      if (typeof row?.status === "string") statusByEdgeId.set(edgeId, row.status);
+    }
+  }
+
+  const deltas: any[] = [];
+  let cursor = pointer.head;
+  while (cursor?.file) {
+    const rec = decodeSignedContinuationSnapshot(join(resolvedDir, cursor.file));
+    deltas.push(rec);
+    cursor = rec?.previous ?? null;
+  }
+  for (let i = deltas.length - 1; i >= 0; i--) {
+    const delta = deltas[i]?.delta;
+    const blockNum = delta?.effective?.source?.number ?? delta?.source?.number;
+    if (typeof blockNum === "number" && Number.isSafeInteger(blockNum)) {
+      sourceBlock = blockNum;
+    }
+    const edit = delta?.effective;
+    if (!edit) continue;
+    for (const key of edit.removals ?? []) {
+      statusByEdgeId.delete(String(key));
+    }
+    const updates = edit.updates instanceof Map ? [...edit.updates] : (edit.updates ?? []);
+    for (const entry of updates) {
+      if (!Array.isArray(entry) || entry.length < 2) continue;
+      const [key, row] = entry;
+      if (typeof row?.status === "string") statusByEdgeId.set(String(key), row.status);
+    }
+  }
+
+  const result: CachedContinuationSummary = Object.freeze({
+    baselineBlock,
+    sourceBlock,
+    statusByEdgeId,
+  });
+  staticContinuationStatusCache.set(cacheKey, result);
+  return result;
+}
+
+/**
+ * Pure read-only narrow facade inspecting static selector, SQL table, and
+ * continuation price coverage for a competitor route without exposing internal
+ * planner/solver/pricing implementations to outer triage/test shells.
+ */
+export async function inspectStaticRouteCoverage(
+  input: InspectStaticRouteCoverageInput,
+): Promise<StaticRouteCoverageReport> {
+  const readySummary =
+    input.readyInputPath && existsSync(input.readyInputPath)
+      ? await loadCachedSqlTablesSummary(input.readyInputPath)
+      : null;
+  const contSummary =
+    input.continuationDir && existsSync(join(input.continuationDir, "current.bin"))
+      ? loadCachedContinuationSummary(input.continuationDir)
+      : null;
+
+  const results: StaticRouteLegResult[] = [];
+  for (const leg of input.legs) {
+    const selectorLower = leg.selector.toLowerCase();
+    const poolLower = leg.pool.toLowerCase();
+    const mod = sqlSelectorModules.get(selectorLower);
+    if (mod?.definition.domain === "funding") {
+      results.push(Object.freeze({ ...leg, status: "FUNDING_CALL", matchedEdgeIds: [] }));
+      continue;
+    }
+    if (!mod || (!isCapableSqlSourceTemplateLeg(mod) && !isEnabledSqlExecutionLeg(mod))) {
+      results.push(Object.freeze({ ...leg, status: "UNADAPTED_SELECTOR", matchedEdgeIds: [] }));
+      continue;
+    }
+    if (!readySummary) {
+      results.push(Object.freeze({ ...leg, status: "ADAPTED_DISCOVERED", matchedEdgeIds: [] }));
+      continue;
+    }
+
+    const candidates = readySummary.edgesByPoolSelector.get(`${poolLower}:${selectorLower}`) ?? [];
+    const matched = candidates.filter((edge) => {
+      if (leg.poolId && (edge.poolId ?? "").toLowerCase() !== leg.poolId.toLowerCase()) return false;
+      if (leg.tokenIn && edge.tokenIn.toLowerCase() !== leg.tokenIn.toLowerCase()) return false;
+      if (leg.tokenOut && edge.tokenOut.toLowerCase() !== leg.tokenOut.toLowerCase()) return false;
+      return true;
+    });
+    if (matched.length === 0) {
+      results.push(Object.freeze({ ...leg, status: "UNDISCOVERED_EDGE", matchedEdgeIds: [] }));
+      continue;
+    }
+
+    const matchedEdgeIds = matched.map((e) => e.candidateInstanceKey);
+    if (!contSummary) {
+      results.push(Object.freeze({ ...leg, status: "ADAPTED_DISCOVERED", matchedEdgeIds }));
+      continue;
+    }
+
+    const statuses = matchedEdgeIds.map((id) => contSummary.statusByEdgeId.get(id) ?? "missing-valuation");
+    let status: StaticLegCoverageStatus;
+    if (statuses.includes("quoted")) status = "ADAPTED_QUOTED";
+    else if (statuses.includes("missing-valuation")) status = "UNQUOTED_MISSING_VALUATION";
+    else status = "UNQUOTED_FAILED";
+    results.push(Object.freeze({ ...leg, status, matchedEdgeIds }));
+  }
+
+  let routeVerdict: StaticRouteVerdict = "ALL_COVERED";
+  if (results.some((r) => r.status === "UNADAPTED_SELECTOR")) {
+    routeVerdict = "GAP_UNADAPTED_SELECTOR";
+  } else if (results.some((r) => r.status === "UNDISCOVERED_EDGE")) {
+    routeVerdict = "GAP_UNDISCOVERED_EDGE";
+  } else if (
+    results.some((r) => r.status === "UNQUOTED_MISSING_VALUATION" || r.status === "UNQUOTED_FAILED")
+  ) {
+    routeVerdict = "GAP_UNQUOTED_EDGE";
+  }
+
+  const flashAssetSupported =
+    input.flashAsset && readySummary
+      ? readySummary.fundingAssetsLower.has(input.flashAsset.toLowerCase())
+      : null;
+
+  return Object.freeze({
+    routeVerdict,
+    flashAssetSupported,
+    readyFromBlock: readySummary?.fromBlock ?? null,
+    readyToBlock: readySummary?.toBlock ?? null,
+    continuationBaselineBlock: contSummary?.baselineBlock ?? null,
+    continuationSourceBlock: contSummary?.sourceBlock ?? null,
+    legs: Object.freeze(results),
+  });
 }

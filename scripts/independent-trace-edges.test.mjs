@@ -530,3 +530,14 @@ test('a conflict between proven token identity and proven payments withholds the
   assert.equal(run(frames,logs).length,1);
   assert.deepEqual(traceCallFlows(frames,logs,receiptConfig).filter(e=>e.poolAddress===pool),[]);
 });
+
+test('enabledEdgeDiscoveryDefinitions excludes ERC-20 transfer helpers without edge-discovery.json while preserving enabledDiscoveryDefinitions', async () => {
+  const { enabledDiscoveryDefinitions, enabledEdgeDiscoveryDefinitions } = await import('./selector-live-conversions.mjs');
+  const fullSelectors = new Set(enabledDiscoveryDefinitions().map(d => d.selector.toLowerCase()));
+  const edgeSelectors = new Set(enabledEdgeDiscoveryDefinitions().map(d => d.selector.toLowerCase()));
+  assert(fullSelectors.has('0xa9059cbb'), 'enabledDiscoveryDefinitions must keep 0xa9059cbb intact');
+  assert(!edgeSelectors.has('0xa9059cbb'), 'enabledEdgeDiscoveryDefinitions must skip 0xa9059cbb helper');
+  for (const legacySel of ['0xadc9772e', '0xa88f90c1', '0xc2a672e0']) {
+    assert(fullSelectors.has(legacySel) && edgeSelectors.has(legacySel), `must keep non-helper ${legacySel}`);
+  }
+});

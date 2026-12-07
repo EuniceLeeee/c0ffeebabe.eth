@@ -1,0 +1,40 @@
+{
+  "format": "selector-execution-template/v1",
+  "selector": "0x5c9c18e2",
+  "signature": "function exchange(address[11] _route, uint256[5][5] _swap_params, uint256 _amount, uint256 _min_dy, address[5] _pools) payable returns (uint256)",
+  "domain": "swap",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_5C9C18E2_ENABLED"
+  },
+  "state": {
+    "pool": "edge.poolAddress",
+    "poolId": "edge.poolId",
+    "poolNamespace": "contract-pool-id",
+    "assets": [
+      "edge.tokenIn",
+      "edge.tokenOut"
+    ],
+    "watch": "pool-touch",
+    "on": [
+      "pool-id-event"
+    ],
+    "unclassifiedWatch": "each-block"
+  },
+  "managerCustody": {
+    "manager": "0x45312ea0eff7e09c83cbe249fa1d7598c4c8cd4e",
+    "additionalManagers": [
+      "0x16c6521dff6bab339122a0fe25a9116693265353"
+    ],
+    "erc20Transfers": "settlement-only",
+    "physicalPoolEvents": [
+      {
+        "signature": "event RouteRegistered(bytes32 indexed routeId)",
+        "indexedPoolId": "routeId"
+      }
+    ],
+    "ledgerEvents": [
+      "event Exchange(address indexed sender,address indexed receiver,address[11] route,uint256[5][5] swap_params,address[5] pools,uint256 in_amount,uint256 out_amount)"
+    ]
+  }
+}

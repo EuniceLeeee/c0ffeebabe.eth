@@ -214,3 +214,108 @@ test('same-block rebuild after native continuation restore preserves restoredPoo
  assert.equal(effectiveHistoricalRankingHint(b103,h2)?.quotedAt.number,102);
  assert.equal(effectiveHistoricalRankingHint(b103,t)?.quotedAt.number,102);
 });
+const poolEdge=(id:string,pool:string,selector:string,tokenIn:string,tokenOut:string):TokenEdge=>Object.freeze({
+ canonicalEdgeId:id as TokenEdge['canonicalEdgeId'],instanceKey:id,tokenIn,tokenOut,target:pool,stateResourceKey:pool,
+ adapterId:`execution:${selector}:abi-fixture:call`,slotKind:'swap',edgeKind:'swap',leavesStandingPosition:false,executionVerification:'startup-simulation'});
+test('different-selector same-pool fallback quotes LP burn when no disjoint producer exists, and survives quiet carry, dirty poolPlan refresh, and restore',async()=>{
+ const pool='0x000000000000000000000000000000000000d51a';
+ const addLiq=poolEdge('lp-add',pool,'0x4515cef3',w,'lp');
+ const remLiq=poolEdge('lp-remove',pool,'0xf1dc3cc9','lp',w);
+ const es=Object.freeze([addLiq,remLiq]);
+ const codes=new Map([['lp-add','0x01'],['lp-remove','0x03']]);
+ const ownsEs=(e:TokenEdge,v:string)=>es.includes(e)&&v==='v'+ids(e);
+ const h=harness(undefined,codes);
+ // Cold build (block 100): no disjoint producer for `lp`, so terminal fallback uses 0x4515cef3 -> 0xf1dc3cc9.
+ const b100=await h.build(100,undefined,undefined,[],false,es);
+ assert.equal(b100.rows.get('lp-add')!.status,'quoted');
+ const r100=b100.rows.get('lp-remove')!;
+ assert.equal(r100.status,'quoted');
+ assert.equal(r100.amountIn,300n);
+ assert.deepEqual(effectiveRowAmountReference(r100)?.path.map(s=>s.edgeId),['lp-add']);
+ assert(effectiveRowExecutionVerified(b100,r100,remLiq));
+ // Same-block targeted refresh (non-poolPlan): clean lp-remove carries without re-quoting; forced lp-remove quotes via fallback.
+ h.calls.length=0;
+ const sameClean=await h.build(100,b100,undefined,[],false,es,undefined,new Set(),undefined,2);
+ assert.deepEqual(h.calls,[]);
+ assert.equal(sameClean.rows.get('lp-remove')!.status,'quoted');
+ h.calls.length=0;
+ const sameForced=await h.build(100,b100,undefined,[],false,es,new Set(['lp-remove']),new Set(),undefined,3);
+ assert.deepEqual(h.calls,['lp-remove']);
+ assert.equal(sameForced.rows.get('lp-remove')!.status,'quoted');
+ // Quiet poolPlan block (block 101): zero RPC, historical-ranking-only hint retained.
+ h.calls.length=0;
+ const b101=await h.build(101,b100,[],[],false,es);
+ assert.deepEqual(h.calls,[]);
+ assert.equal(effectiveHistoricalRankingHint(b101,remLiq)?.quotedAt.number,100);
+ // Dirty poolPlan block (block 102): lp-remove refreshes in wave 0 using pinned own different-selector prefix!
+ h.calls.length=0;h.ss.length=0;
+ const b102=await h.build(102,b101,['lp-remove'],[],false,es);
+ assert.deepEqual(h.calls,['lp-remove']);
+ assert.deepEqual(h.ss,[['0x01','0x03']]);
+ const r102=b102.rows.get('lp-remove')!;
+ assert.equal(r102.status,'quoted');
+ assert.equal(r102.amountIn,500n);
+ assert(effectiveRowExecutionVerified(b102,r102,remLiq));
+ // Continuation export/restore -> next dirty poolPlan block (block 103) also keeps pinned fallback route.
+ const disk=structuredClone(b102);
+ restoreEffectiveMidReplayState(disk,structuredClone(exportEffectiveMidReplayState(b102)),es,w);
+ assert.equal(bindVerifiedSqlNativePoolRestore(disk,es,disk.source,ownsEs),2);
+ h.calls.length=0;h.ss.length=0;
+ const b103=await h.build(103,disk,['lp-remove'],[],false,es);
+ assert.deepEqual(h.calls,['lp-remove']);
+ assert.deepEqual(h.ss,[['0x01','0x03']]);
+ assert.equal(b103.rows.get('lp-remove')!.status,'quoted');
+ assert(effectiveRowExecutionVerified(b103,b103.rows.get('lp-remove')!,remLiq));
+});
+test('same-pool same-selector symmetric swap stays strictly blocked even with no disjoint producer',async()=>{
+ const pool='0x000000000000000000000000000000000000128a';
+ const buy=poolEdge('sym-buy',pool,'0x128acb08',w,'tok');
+ const sell=poolEdge('sym-sell',pool,'0x128acb08','tok',w);
+ const es=Object.freeze([buy,sell]);
+ const codes=new Map([['sym-buy','0x01'],['sym-sell','0x03']]);
+ const h=harness(undefined,codes);
+ const b100=await h.build(100,undefined,undefined,[],false,es);
+ assert.equal(b100.rows.get('sym-buy')!.status,'quoted');
+ assert.equal(b100.rows.get('sym-sell')!.status,'missing-valuation');
+ // Dirty poolPlan block still refuses same-pool same-selector funding.
+ h.calls.length=0;
+ const b102=await h.build(102,b100,['sym-sell'],[],false,es);
+ assert.deepEqual(h.calls,[]);
+ assert.equal(b102.rows.get('sym-sell')!.status,'missing-valuation');
+});
+test('disjoint producer at deeper hop still takes strict priority over same-pool different-selector producer',async()=>{
+ const poolA='0x000000000000000000000000000000000000a001';
+ const poolB='0x000000000000000000000000000000000000b002';
+ const poolC='0x000000000000000000000000000000000000c003';
+ const selfAdd=poolEdge('self-add',poolA,'0x4515cef3',w,'lp');
+ const selfRem=poolEdge('self-rem',poolA,'0xf1dc3cc9','lp',w);
+ const disj1=poolEdge('disj-1',poolB,'0x128acb08',w,'mid');
+ const disj2=poolEdge('disj-2',poolC,'0x128acb08','mid','lp');
+ const es=Object.freeze([selfAdd,selfRem,disj1,disj2]);
+ const codes=new Map([['self-add','0x01'],['self-rem','0x03'],['disj-1','0x02'],['disj-2','0x02']]);
+ const h=harness(undefined,codes);
+ // selfAdd gives 300 (hop 1), disj1->disj2 gives 400 (hop 2, disjoint): disjoint MUST win!
+ const b100=await h.build(100,undefined,undefined,[],false,es);
+ const r100=b100.rows.get('self-rem')!;
+ assert.equal(r100.status,'quoted');
+ assert.deepEqual(effectiveRowAmountReference(r100)?.path.map(s=>s.edgeId),['disj-1','disj-2']);
+ h.ss.length=0;
+ const b101=await h.build(101,b100,['self-rem'],[],false,es);
+ assert.deepEqual(h.ss,[['0x02','0x02','0x03']]);
+ assert.deepEqual(effectiveRowAmountReference(b101.rows.get('self-rem')!)?.path.map(s=>s.edgeId),['disj-1','disj-2']);
+});
+test('different-selector fallback skips higher-output same-selector sibling on same pool and picks valid different-selector sibling',async()=>{
+ const pool='0x000000000000000000000000000000000000beef';
+ const sameSelProd=poolEdge('same-sel-prod',pool,'0x128acb08',w,'tok');
+ const diffSelProd=poolEdge('diff-sel-prod',pool,'0x4515cef3',w,'tok');
+ const target=poolEdge('target-swap',pool,'0x128acb08','tok','usdc');
+ const es=Object.freeze([sameSelProd,diffSelProd,target]);
+ // same-sel-prod uses '0x01' (300 output), diff-sel-prod uses '0x02' (200 output).
+ const codes=new Map([['same-sel-prod','0x01'],['diff-sel-prod','0x02'],['target-swap','0x03']]);
+ const h=harness(undefined,codes);
+ const b100=await h.build(100,undefined,undefined,[],false,es);
+ const r100=b100.rows.get('target-swap')!;
+ assert.equal(r100.status,'quoted');
+ assert.equal(r100.amountIn,200n);
+ assert.deepEqual(effectiveRowAmountReference(r100)?.path.map(s=>s.edgeId),['diff-sel-prod']);
+});

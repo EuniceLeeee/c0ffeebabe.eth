@@ -33,6 +33,11 @@ export interface StateBackend {
     blockNumber: number,
     transactions: Array<{ rawTx: string; expectedHash: string }>,
   ): Promise<string[]>;
+  mineQueuedHistoricalBlock?(
+    txHashes: string[],
+    label?: string,
+    expectedStatuses?: readonly number[] | ReadonlyMap<string, number>,
+  ): Promise<void>;
   snapshot(): Promise<string>;
   revert(snapshotId: string): Promise<void>;
   call(
@@ -377,6 +382,8 @@ export class AnvilStateBackend implements StateBackend {
       "--silent",
       "--no-mining",
       "--order", "fifo",
+      "--disable-pool-balance-checks",
+      "--gas-limit", "100000000",
     ], { stdio: "ignore" });
     this.proc = proc;
     proc.on("exit", () => {
@@ -561,15 +568,30 @@ export class AnvilStateBackend implements StateBackend {
 
       const rawTxs: string[] = [];
       for (let i = 0; i <= throughIndex; i++) {
+        const txEntry = txs[i];
         const expectedHash = txHashAt(txs, i);
+        const txType = typeof txEntry === "object" && txEntry?.type != null
+          ? Number(BigInt(txEntry.type))
+          : undefined;
         const raw = override?.index === i
           ? override.rawTx
-          : await rawTxByHash(archive, expectedHash);
+          : (serializeStandardBlockTx(txEntry, expectedHash) ?? await rawTxByHash(archive, expectedHash));
         const requiredHash = override?.index === i ? override.expectedHash : expectedHash;
         if (requiredHash.toLowerCase() !== expectedHash.toLowerCase()) {
           throw new Error(`historical override hash mismatch at index ${i}`);
         }
-        rawTxs.push(await sendRawTxNoMine(this.provider, raw, expectedHash));
+        try {
+          rawTxs.push(await sendRawTxNoMine(this.provider, raw, expectedHash));
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          // Archive RPCs strip EIP-4844 KZG blob sidecars; Anvil rejects sidecar-less
+          // type-3 rollup DA blob txs at mempool admission. Skip non-override blob txs
+          // cleanly while failing loudly if the caller explicitly targeted one.
+          if (txType === 3 && override?.index !== i && /eip4844|blob_hashes|sidecar/i.test(msg)) {
+            continue;
+          }
+          throw err;
+        }
       }
       return rawTxs;
     } finally {
@@ -614,12 +636,30 @@ export class AnvilStateBackend implements StateBackend {
     }
   }
 
-  async mineQueuedHistoricalBlock(txHashes: string[], label = "historical-block"): Promise<void> {
+  async mineQueuedHistoricalBlock(
+    txHashes: string[],
+    label = "historical-block",
+    expectedStatuses?: readonly number[] | ReadonlyMap<string, number>,
+  ): Promise<void> {
+    const statusMap = expectedStatuses !== undefined && "get" in expectedStatuses ? expectedStatuses : undefined;
+    const statusArr = expectedStatuses !== undefined && !("get" in expectedStatuses) ? expectedStatuses : undefined;
+    if (statusArr !== undefined && statusArr.length !== txHashes.length) {
+      throw new Error(
+        `${label} expectedStatuses length ${statusArr.length} !== txHashes length ${txHashes.length}`,
+      );
+    }
     await mineOne(this.provider, label, 180_000);
     for (let i = 0; i < txHashes.length; i++) {
       const receipt = await getReceipt(this.provider, txHashes[i], `${label} receipt ${i}`);
-      if (!receipt || receipt.status !== 1) {
-        throw new Error(`${label} tx failed at index ${i}: ${txHashes[i]}`);
+      const wantStatus = statusMap !== undefined
+        ? (statusMap.get(txHashes[i]!.toLowerCase()) ?? 1)
+        : statusArr !== undefined
+          ? statusArr[i]!
+          : 1;
+      if (!receipt || receipt.status !== wantStatus) {
+        throw new Error(
+          `${label} tx status mismatch at index ${i}: expected=${wantStatus} actual=${receipt?.status ?? "missing"} hash=${txHashes[i]}`,
+        );
       }
     }
   }
@@ -1083,6 +1123,46 @@ function txHashAt(txs: any[], index: number): string {
   return hash;
 }
 
+function serializeStandardBlockTx(txObj: any, expectedHash: string): string | null {
+  if (!txObj || typeof txObj !== "object" || !txObj.r || !txObj.s) return null;
+  try {
+    const txType = txObj.type != null ? Number(BigInt(txObj.type)) : 0;
+    if (txType !== 0 && txType !== 1 && txType !== 2) return null;
+    const vNum = txObj.v != null ? Number(BigInt(txObj.v)) : undefined;
+    const chainId = txObj.chainId != null
+      ? BigInt(txObj.chainId)
+      : vNum !== undefined && vNum >= 35
+        ? BigInt(Math.floor((vNum - 35) / 2))
+        : txType === 0
+          ? 0n
+          : 1n;
+    const signature: ethers.SignatureLike = txObj.yParity != null
+      ? { r: String(txObj.r), s: String(txObj.s), yParity: Number(BigInt(txObj.yParity)) as 0 | 1 }
+      : vNum !== undefined
+        ? { r: String(txObj.r), s: String(txObj.s), v: vNum }
+        : { r: String(txObj.r), s: String(txObj.s), yParity: 0 };
+    const rebuilt = ethers.Transaction.from({
+      type: txType,
+      chainId,
+      nonce: Number(BigInt(txObj.nonce ?? 0)),
+      gasLimit: txObj.gas != null ? BigInt(txObj.gas) : 0n,
+      ...(txType <= 1 && txObj.gasPrice != null ? { gasPrice: BigInt(txObj.gasPrice) } : {}),
+      ...(txType === 2 && txObj.maxFeePerGas != null ? { maxFeePerGas: BigInt(txObj.maxFeePerGas) } : {}),
+      ...(txType === 2 && txObj.maxPriorityFeePerGas != null
+        ? { maxPriorityFeePerGas: BigInt(txObj.maxPriorityFeePerGas) }
+        : {}),
+      to: txObj.to ?? null,
+      value: txObj.value != null ? BigInt(txObj.value) : 0n,
+      data: txObj.input ?? txObj.data ?? "0x",
+      ...(txType >= 1 && txObj.accessList != null ? { accessList: txObj.accessList } : {}),
+      signature,
+    });
+    return rebuilt.hash?.toLowerCase() === expectedHash.toLowerCase() ? rebuilt.serialized : null;
+  } catch {
+    return null;
+  }
+}
+
 async function rawTxByHash(
   provider: ethers.JsonRpcProvider,
   txHash: string,
@@ -1165,12 +1245,33 @@ async function setNextBlockContext(provider: ethers.JsonRpcProvider, block: any)
   if (typeof block?.timestamp === "string") {
     await provider.send("evm_setNextBlockTimestamp", [Number(BigInt(block.timestamp))]);
   }
+  if (typeof block?.gasLimit === "string") {
+    try {
+      await provider.send("evm_setBlockGasLimit", [block.gasLimit]);
+    } catch {
+      // Best effort: older anvil builds may not support dynamic block gas limit.
+    }
+  }
   if (typeof block?.baseFeePerGas === "string") {
     try {
       await provider.send("anvil_setNextBlockBaseFeePerGas", [block.baseFeePerGas]);
     } catch {
       // Older anvil builds may not support this. The raw tx gas cap will fail
       // loudly if basefee mismatch matters for the fixture.
+    }
+  }
+  if (typeof block?.miner === "string" && /^0x[0-9a-fA-F]{40}$/.test(block.miner)) {
+    try {
+      await provider.send("anvil_setCoinbase", [block.miner]);
+    } catch {
+      // Best effort: older anvil builds may omit coinbase override.
+    }
+  }
+  if (typeof block?.mixHash === "string" && /^0x[0-9a-fA-F]{64}$/.test(block.mixHash)) {
+    try {
+      await provider.send("anvil_setPrevRandao", [block.mixHash]);
+    } catch {
+      // Best effort: older anvil builds may omit prevRandao override.
     }
   }
 }

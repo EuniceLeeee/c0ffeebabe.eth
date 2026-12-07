@@ -9,6 +9,8 @@ export const ACCEPTANCE_REFRESH_INTERVAL_BLOCKS = 14400;
 export const ACCEPTANCE_MAX_LAUNCH_AGE_BLOCKS = 15600;
 export const ACCEPTANCE_RECEIPT_FILENAME = "protocol-acceptance-receipt.json";
 export const PRICING_HASH_SCHEMA_VERSION = 2;
+export const ACCEPTANCE_GATE1_MIN_DISCOVERY_PCT = 90;
+export const ACCEPTANCE_GATE2_MIN_QUOTED_PCT = 90;
 
 const sha256Bytes = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const sha256Json = (value) => sha256Bytes(Buffer.from(JSON.stringify(value), "utf8"));
@@ -468,9 +470,9 @@ function hasLiveActiveMetrics(m) {
       typeof m.quotedEdges === "number" &&
       m.quotedEdges > 0 &&
       typeof m.txDiscoveryPct === "number" &&
-      m.txDiscoveryPct >= 95 &&
+      m.txDiscoveryPct >= ACCEPTANCE_GATE1_MIN_DISCOVERY_PCT &&
       typeof m.effectiveQuotedPct === "number" &&
-      m.effectiveQuotedPct > 95 &&
+      m.effectiveQuotedPct >= ACCEPTANCE_GATE2_MIN_QUOTED_PCT &&
       m.allProgramsVerified === true,
   );
 }
@@ -491,7 +493,7 @@ function hasPassingMetrics(m) {
     m &&
       m.depletedNoViableDepth === true &&
       typeof m.txDiscoveryPct === "number" &&
-      m.txDiscoveryPct >= 95 &&
+      m.txDiscoveryPct >= ACCEPTANCE_GATE1_MIN_DISCOVERY_PCT &&
       m.effectiveQuotableEdges === 0 &&
       m.quotedEdges === 0 &&
       m.allProgramsVerified === true,

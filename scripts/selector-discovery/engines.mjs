@@ -483,7 +483,17 @@ function executeConversionBranch(node, branchCfg, transferTopic, ctx) {
 
 export function runEventSwap(node, cfg, ctx) {
   const res = executeConversionBranch(node, cfg, cfg.transferTopic, ctx);
-  return res.edge ?? undefined;
+  if (res.edge) return res.edge;
+  if (res.matchedEvent && cfg.settlementFallback) {
+    const fb = executeConversionBranch(
+      node,
+      { ...cfg, settlement: cfg.settlementFallback },
+      cfg.transferTopic,
+      ctx,
+    );
+    if (fb.edge) return fb.edge;
+  }
+  return undefined;
 }
 
 export function runVaultMintBurn(node, cfg, ctx) {

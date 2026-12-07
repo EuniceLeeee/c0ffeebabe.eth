@@ -370,18 +370,19 @@ test("runUnifiedProtocolAcceptance enforces Rules 1, 2, 3 with zero exemptions a
     const p1Key = f1.programKeysById.get("p1")!;
     const q0Key = f2.programKeysById.get("q0")!;
 
-    // Family 1 has 19/20 valid tx after physical exclusion, 19/20 quoted (95.0% <= 95% -> FAIL Rule 2), plus p1 has 0 quoted edges (-> FAIL Rule 3)!
+    // Family 1 has exactly 90% valid tx coverage, but only 8/10 quotes and no hits for p1.
     const edgesFail: SqlPriceEdge[] = [
-      ...Array.from({ length: 19 }, (_, i) => makeEdge(`f1-${i}`, SEL_1, POOL_A)),
-      makeEdge("f1-19", SEL_1, POOL_A, false),
+      ...Array.from({ length: 8 }, (_, i) => makeEdge(`f1-${i}`, SEL_1, POOL_A)),
+      makeEdge("f1-8", SEL_1, POOL_A, false),
+      makeEdge("f1-9", SEL_1, POOL_A, false),
       makeEdge("f2-0", SEL_2, POOL_B),
     ];
     const quotedFail = new Map<string, string>([
-      ...Array.from({ length: 19 }, (_, i) => [`f1-${i}`, p0Key] as const),
+      ...Array.from({ length: 8 }, (_, i) => [`f1-${i}`, p0Key] as const),
       ["f2-0", q0Key],
     ]);
     const txCounts = new Map<string, PhysicalSelectorCensusEntry>([
-      [SEL_1, makeCensus(19, 25, 5)],
+      [SEL_1, makeCensus(18, 25, 5)],
       [SEL_2, makeCensus(10, 10, 0)],
     ]);
 
@@ -409,10 +410,10 @@ test("runUnifiedProtocolAcceptance enforces Rules 1, 2, 3 with zero exemptions a
     assert.equal(saved.families[SEL_2]!.status, "PASS");
     assert.equal(replayCalls, 2); // p0 and q0 ran; p1 had 0 quoted edges
 
-    // Now fix f1-19 to bind p1 (>95% effective quoted AND both p0 and p1 alive). Next run reuses cached p0/q0 and runs p1!
+    // Bind f1-8 to p1: both coverage gates pass at exactly 90%; p0/q0 proofs are reused.
     const quotedPass = new Map<string, string>(quotedFail);
-    quotedPass.set("f1-19", p1Key);
-    edgesFail[19] = makeEdge("f1-19", SEL_1, POOL_A);
+    quotedPass.set("f1-8", p1Key);
+    edgesFail[8] = makeEdge("f1-8", SEL_1, POOL_A);
     const passRun = await runUnifiedProtocolAcceptance({
       venuesRoot,
       acceptanceRoot,
@@ -421,11 +422,18 @@ test("runUnifiedProtocolAcceptance enforces Rules 1, 2, 3 with zero exemptions a
       prefixReplayer: okReplayer,
     });
     assert.equal(passRun.receipt.families[SEL_1]!.status, "PASS");
+    assert.equal(passRun.receipt.families[SEL_1]!.metrics.txDiscoveryPct, 90);
+    assert.equal(passRun.receipt.families[SEL_1]!.metrics.effectiveQuotedPct, 90);
     assert.equal(passRun.receipt.families[SEL_1]!.metrics.allProgramsVerified, true);
+    assert.equal(assertProtocolAcceptanceLaunchReady({
+      venuesRoot,
+      receiptPath: resolveAcceptanceLayout(acceptanceRoot).receiptFile,
+      currentHead: 22_000_100,
+    }).passed, true);
     assert.equal(replayCalls, 3); // only p1 replayed, p0 and q0 hit backrun-replay-cache!
 
-    // Rule 1 check: valid tx coverage < 95% must FAIL even when Rule 2 & Rule 3 pass.
-    txCounts.set(SEL_1, makeCensus(94, 100, 0, [{ target: POOL_A, count: 6 }]));
+    // Below 90% valid tx coverage must still fail even when Rules 2 and 3 pass.
+    txCounts.set(SEL_1, makeCensus(89, 100, 0, [{ target: POOL_A, count: 11 }]));
     const rule1Fail = await runUnifiedProtocolAcceptance({
       venuesRoot,
       acceptanceRoot,
@@ -794,8 +802,8 @@ test("generic AcceptanceGate pipeline triggers prior gates without hardcoded ind
     const f1 = writeSyntheticFamily(venuesRoot, SIG_1, { enabled: true, programIds: ["p0"] });
     const f2 = writeSyntheticFamily(venuesRoot, SIG_2, { enabled: true, programIds: ["q0", "q1"] });
 
-    // SEL_1 has 90 covered / 100 total (90% initially < 95%), with 8 uncovered txs colliding on POOL_B covered by SEL_2!
-    // Once SEL_2 quotes POOL_B in Gate 2, SEL_1 validTx becomes 100 - 8 = 92 -> 90/92 = 97.83% >= 95% (PASS)!
+    // SEL_1 starts below the minimum (89/100); SEL_2's verified POOL_B quote deducts 8 collisions.
+    // The resulting 89/92 = 96.74% passes Gate 1.
     // Meanwhile f2 has q0 (quoted on POOL_B) and q1 (0 quoted edges -> standbyZeroHit = true when f2 passes!).
     const edges = [makeEdge("e1", SEL_1, POOL_A), makeEdge("e2", SEL_2, POOL_B)];
     const quoted = new Map([
@@ -806,7 +814,7 @@ test("generic AcceptanceGate pipeline triggers prior gates without hardcoded ind
       [
         SEL_1,
         {
-          ...makeCensus(90, 100),
+          ...makeCensus(89, 100),
           crossFamilyCollisionBuckets: {
             [`${POOL_B}||${SEL_2}`]: 8,
             "0x0000000000000000000000000000000000009999||*": 2, // unadapted contract -> NOT deducted!
@@ -826,11 +834,11 @@ test("generic AcceptanceGate pipeline triggers prior gates without hardcoded ind
     assert.equal(passRes.receipt.families[SEL_1]?.status, "PASS");
     assert.equal(passRes.receipt.families[SEL_1]?.metrics.crossFamilyExcludedTxCount, 8);
     assert.equal(passRes.receipt.families[SEL_1]?.metrics.validSelectorTxCount, 92);
-    assert.equal(passRes.receipt.families[SEL_1]?.metrics.txDiscoveryPct, 97.83);
+    assert.equal(passRes.receipt.families[SEL_1]?.metrics.txDiscoveryPct, 96.74);
     assert.equal(passRes.receipt.families[SEL_2]?.status, "PASS");
     assert.equal(passRes.receipt.families[SEL_2]?.programs.find((p) => p.programId === "q1")?.standbyZeroHit, true);
 
-    // Now if SEL_2's q0 FAILS Gate 3 replay -> Gate 2 withdraws POOL_B from quotedPools -> Gate 1 withdraws the 8-tx deduction -> SEL_1 drops back to 90% FAIL!
+    // If SEL_2's q0 fails Gate 3, the deduction is withdrawn and SEL_1 drops back below 90%.
     const acceptanceRootFail = join(dir, "acceptance-fail");
     const failRes = await runUnifiedProtocolAcceptance({
       venuesRoot,
@@ -845,7 +853,7 @@ test("generic AcceptanceGate pipeline triggers prior gates without hardcoded ind
     assert.equal(failRes.receipt.families[SEL_2]?.status, "FAIL");
     assert.equal(failRes.receipt.families[SEL_1]?.status, "FAIL");
     assert.equal(failRes.receipt.families[SEL_1]?.metrics.validSelectorTxCount, 100);
-    assert.equal(failRes.receipt.families[SEL_1]?.metrics.txDiscoveryPct, 90);
+    assert.equal(failRes.receipt.families[SEL_1]?.metrics.txDiscoveryPct, 89);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

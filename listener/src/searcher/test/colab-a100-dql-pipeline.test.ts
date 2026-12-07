@@ -1113,6 +1113,76 @@ COPY (
     assert.equal(edgesManifest.total, 1);
     assert.equal(edgesManifest.storeUri, storeDir);
 
+    // 4e-1b. Targeted --selectors + --verify-no-regression (pass + synthetic fail)
+    const targetedOutDir = path.join(storeDir, "out-independent-targeted");
+    const targetedRes = spawnSync(
+      process.execPath,
+      [
+        "--import",
+        tsxLoader,
+        path.join(repoRoot, "scripts/independent-trace-edges.mjs"),
+        "--window",
+        winJsonPath,
+        "--selectors",
+        "0x022c0d9f",
+        "--verify-no-regression",
+        path.join(edgesOutDir, "edges.json"),
+        "--parquet-store",
+        storeDir,
+        "--out",
+        targetedOutDir,
+      ],
+      { cwd: repoRoot, encoding: "utf8", timeout: 30_000 },
+    );
+    assert.equal(targetedRes.status, 0, `targeted independent-trace-edges stderr: ${targetedRes.stderr}`);
+    const regressionDiff = JSON.parse(
+      await fsp.readFile(path.join(targetedOutDir, "regression-diff.json"), "utf8"),
+    ) as Record<string, any>;
+    assert.equal(regressionDiff.lostCount, 0);
+    assert.equal(regressionDiff.scopedBaselineTotal, 1);
+    assert.equal(regressionDiff.newTotal, 1);
+
+    const syntheticBaselinePath = path.join(storeDir, "synthetic-regression-baseline.json");
+    await fsp.writeFile(
+      syntheticBaselinePath,
+      JSON.stringify([
+        ...edgesJson,
+        {
+          selector: "0x022c0d9f",
+          poolAddress: "0x" + "99".repeat(20),
+          poolId: null,
+          tokenIn: "0x" + "11".repeat(20),
+          tokenOut: "0x" + "22".repeat(20),
+          observations: "1",
+        },
+      ]),
+    );
+    const targetedFailDir = path.join(storeDir, "out-independent-targeted-fail");
+    const targetedFailRes = spawnSync(
+      process.execPath,
+      [
+        "--import",
+        tsxLoader,
+        path.join(repoRoot, "scripts/independent-trace-edges.mjs"),
+        "--window",
+        winJsonPath,
+        "--selectors",
+        "0x022c0d9f",
+        "--verify-no-regression",
+        syntheticBaselinePath,
+        "--parquet-store",
+        storeDir,
+        "--out",
+        targetedFailDir,
+      ],
+      { cwd: repoRoot, encoding: "utf8", timeout: 30_000 },
+    );
+    assert.notEqual(targetedFailRes.status, 0, "missing synthetic baseline edge must trigger non-zero exit");
+    const failDiff = JSON.parse(
+      await fsp.readFile(path.join(targetedFailDir, "regression-diff.json"), "utf8"),
+    ) as Record<string, any>;
+    assert.equal(failDiff.lostCount, 1);
+
     // 4e-2. selector-live-funding-export.mjs
     const fundOutParent = path.join(storeDir, "out-live-funding");
     const fundExportRes = spawnSync(

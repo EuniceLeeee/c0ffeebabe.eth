@@ -1,11 +1,13 @@
 import { BlockActivityRangeInvalidatedError, MAX_ACTIVITY_TRANSITIONS, hasCanonicalPhysicalRankingInput, sqlPoolPriceSpanUnion } from "./blockscan-touched-state.js";
 
-export type StartupCatchupSource = "bigquery" | "rpc";
+export type StartupCatchupSource = "rpc";
 
 export function startupCatchupSource(value: string | undefined): StartupCatchupSource {
-  if (value === undefined || value === "bigquery") return "bigquery";
-  if (value === "rpc") return "rpc";
-  throw new Error("startup catchup source must be bigquery or rpc");
+  if (value === undefined || value === "rpc") return "rpc";
+  if (value === "bigquery") {
+    throw new Error("BIGQUERY_PROHIBITED: BigQuery startup catchup is disabled project-wide; use rpc");
+  }
+  throw new Error("startup catchup source must be rpc");
 }
 
 export interface ActivityRangeControl {

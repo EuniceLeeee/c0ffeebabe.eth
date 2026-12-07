@@ -3,6 +3,9 @@
   "id": "curve-exchange-int128-3coin",
   "allowNativeToken": true,
   "callerOnlyError": "4-arg curve exchange pays executor only",
+  "debitMaximum": {
+    "runtime": "amountIn"
+  },
   "steps": [
     {
       "id": "coin0",

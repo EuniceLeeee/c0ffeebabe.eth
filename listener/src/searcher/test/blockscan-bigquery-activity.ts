@@ -7,6 +7,7 @@ import { bigQueryActivityRequest, BIGQUERY_ACTIVITY_SQL, getBigQueryActivityCuto
   queryBigQueryActivityRows, readBigQueryTouchedRange,
   type BigQueryActivityRow, type BigQueryTouchedRangeInput,
 } from "../blockscan-bigquery-activity.js";
+import { assertAuthorizedBigQueryParquetSync } from "../parquet-trace-engine.js";
 
 const hash = (n: number) => `0x${n.toString(16).padStart(64, "0")}`;
 const address = (n: number) => `0x${n.toString(16).padStart(40, "0")}`;
@@ -104,157 +105,33 @@ test("BigQuery refuses unsupported consensus coverage at target or any interior 
   await assert.rejects(readBigQueryTouchedRange({ ...base(), readHeader: async n => ({ ...header(n), passiveTouchedAddresses: undefined }) }, stream(rows)), /consensus activity coverage/);
 });
 
-test("SQL selects all observations with partition bounds and fixed range, never discovery predicates", () => {
-  const request = bigQueryActivityRequest(base());
-  assert.equal(request.maximumBytesBilled, String(100 * 1024 ** 3));
-  assert.equal(request.useLegacySql, false);
-  assert.equal((BIGQUERY_ACTIVITY_SQL.match(/TIMESTAMP_SECONDS\(@start_ts\)/g) ?? []).length, 4);
-  assert.equal((BIGQUERY_ACTIVITY_SQL.match(/STRUCT\(`hash`,/g) ?? []).length, 2, "BigQuery HASH keyword must be quoted in both projections");
-  assert(!/WHERE[^;]*(status\s*=|call_type\s*=)/.test(BIGQUERY_ACTIVITY_SQL));
+test("BigQuery activity SQL is decommissioned and all HTTP entrypoints fail closed with zero fetch calls", async context => {
+  assert.match(BIGQUERY_ACTIVITY_SQL, /BIGQUERY_PROHIBITED/);
   assert.throws(() => bigQueryActivityRequest({ ...base(), config: { maximumBytesBilled: String(101 * 1024 ** 3) } }), /billing cap/);
-});
-
-const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
-function page(rows: BigQueryActivityRow[], total: number, pageToken?: string) {
-  return { jobComplete: true, jobReference: { jobId: "job_1" }, totalRows: String(total),
-    rows: rows.map(row => ({ f: [{ v: JSON.stringify({ ...row, p: JSON.stringify(row.p) }) }] })),
-    ...(pageToken === undefined ? {} : { pageToken }),
-  };
-}
-
-test("REST dry-runs before bounded SELECT and consumes all pages", async context => {
-  const rows = blockRows(101), calls: Array<{ url: string; body?: any }> = [];
-  context.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
-    const body = init?.body ? JSON.parse(String(init.body)) : undefined; calls.push({ url, body });
-    if (url.startsWith("http://metadata")) return json({ access_token: "private-test-token" });
-    if (body?.dryRun) return json({ totalBytesProcessed: "1000" });
-    if (body) return json(page(rows.slice(0, 2), 4, "next"));
-    assert(url.includes("pageToken=next")); return json(page(rows.slice(2), 4));
-  });
-  const actual: BigQueryActivityRow[] = [];
-  for await (const row of queryBigQueryActivityRows(base(101))) actual.push(row);
-  assert.deepEqual(actual, rows);
-  assert.equal(calls[1]!.body.dryRun, true);
-  assert.equal(calls[2]!.body.maximumBytesBilled, String(100 * 1024 ** 3));
-});
-
-test("dry-run-only entry validates SQL without submitting a SELECT", async context => {
   let requests = 0;
-  context.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
-    if (url.startsWith("http://metadata")) return json({ access_token: "private-test-token" });
-    const body = JSON.parse(String(init?.body));
-    assert.equal(body.dryRun, true);
-    requests++; return json({ totalBytesProcessed: "1234" });
-  });
-  assert.deepEqual(await dryRunBigQueryActivity(base()), { totalBytesProcessed: "1234" });
-  assert.equal(requests, 1);
+  context.mock.method(globalThis, "fetch", async () => { requests++; throw new Error("unexpected HTTP"); });
+  await assert.rejects(async () => {
+    for await (const _row of queryBigQueryActivityRows(base(101))) { /* unreachable */ }
+  }, /BIGQUERY_PROHIBITED/);
+  await assert.rejects(dryRunBigQueryActivity(base()), /BIGQUERY_PROHIBITED/);
+  await assert.rejects(readBigQueryTouchedRange(base(101)), /BIGQUERY_PROHIBITED/);
+  await assert.rejects(
+    getBigQueryActivityCutoff({ fromNumber: 101, toNumber: 102, startTimestamp: 1, endTimestamp: 1000, deadlineAtMs: Date.now() + 60_000 }),
+    /BIGQUERY_PROHIBITED/,
+  );
+  assert.equal(requests, 0);
 });
 
-test("REST rejects truncated pagination and oversized dry-run before activity can publish", async context => {
-  let oversized = false, submitted = 0;
-  context.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
-    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
-    if (url.startsWith("http://metadata")) return json({ access_token: "private-test-token" });
-    if (body?.dryRun) return json({ totalBytesProcessed: oversized ? String(200 * 1024 ** 3) : "1000" });
-    submitted++; return json(page(blockRows(101).slice(0, 2), 4));
-  });
-  await assert.rejects(readBigQueryTouchedRange(base(101)), /truncated result set/);
-  oversized = true;
-  await assert.rejects(readBigQueryTouchedRange(base(101)), /dry-run estimate/);
-  assert.equal(submitted, 1);
+test("assertAuthorizedBigQueryParquetSync allows only gs:// destination with explicit MEV_ALLOW_BIGQUERY_PARQUET_SYNC=1", () => {
+  const prev = process.env.MEV_ALLOW_BIGQUERY_PARQUET_SYNC;
+  try {
+    delete process.env.MEV_ALLOW_BIGQUERY_PARQUET_SYNC;
+    assert.throws(() => assertAuthorizedBigQueryParquetSync("gs://contract_yoyo_use4/mev-parquet-store/eth-mainnet-raw"), /BIGQUERY_PROHIBITED/);
+    process.env.MEV_ALLOW_BIGQUERY_PARQUET_SYNC = "1";
+    assert.throws(() => assertAuthorizedBigQueryParquetSync("/tmp/local-parquet"), /BIGQUERY_PROHIBITED/);
+    assert.doesNotThrow(() => assertAuthorizedBigQueryParquetSync("gs://contract_yoyo_use4/mev-parquet-store/eth-mainnet-raw"));
+  } finally {
+    if (prev === undefined) delete process.env.MEV_ALLOW_BIGQUERY_PARQUET_SYNC;
+    else process.env.MEV_ALLOW_BIGQUERY_PARQUET_SYNC = prev;
+  }
 });
-
-test("cutoff is conservative table watermark and null requires RPC coverage", async context => {
-  let cutoff: number | null = 101;
-  context.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
-    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
-    if (url.startsWith("http://metadata")) return json({ access_token: "private-test-token" });
-    if (body?.dryRun) return json({ totalBytesProcessed: "1000" });
-    assert(body.query.includes("COUNT(tip) = 4"));
-    return json({ jobComplete: true, jobReference: { jobId: "job_1" }, totalRows: "1", rows: [{ f: [{ v: JSON.stringify({ cutoff }) }] }] });
-  });
-  const input = { fromNumber: 101, toNumber: 102, startTimestamp: 1, endTimestamp: 1000, deadlineAtMs: Date.now() + 60_000 };
-  assert.equal(await getBigQueryActivityCutoff(input), 101);
-  cutoff = null; assert.equal(await getBigQueryActivityCutoff(input), null);
-});
-
-test("unfinished server query is cancelled when its owner aborts", async context => {
-  const controller = new AbortController();
-  let cancelled = 0;
-  context.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
-    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
-    if (url.startsWith("http://metadata")) return json({ access_token: "private-test-token" });
-    if (body?.dryRun) return json({ totalBytesProcessed: "1000" });
-    if (url.includes("/cancel")) { cancelled++; return json({}); }
-    if (body) {
-      assert(Number(body.jobTimeoutMs) > 0);
-      controller.abort();
-      return json({ jobComplete: false, jobReference: { jobId: "job_1" } });
-    }
-    throw new Error("unexpected poll");
-  });
-  await assert.rejects(readBigQueryTouchedRange({ ...base(101), signal: controller.signal }));
-  assert.equal(cancelled, 1);
-});
-
-test("Ready-format private token file authenticates dry-run and query without metadata or gcloud", async context => {
-  const directory = await mkdtemp(join(tmpdir(), "mev-bq-token-test-"));
-  context.after(() => rm(directory, { recursive: true, force: true }));
-  const tokenFile = join(directory, "bigquery-auth.json"), token = "fixture-token-" + "x".repeat(40);
-  await writeFile(tokenFile, JSON.stringify({ token, expiresAt: Date.now() + 60_000 }), { mode: 0o600 });
-  let requests = 0;
-  context.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
-    assert(url.startsWith("https://bigquery.googleapis.com/"), "token-file mode cannot contact metadata");
-    assert.equal(new Headers(init?.headers).get("Authorization"), `Bearer ${token}`);
-    requests++;
-    const body = JSON.parse(String(init?.body));
-    return body.dryRun ? json({ totalBytesProcessed: "1000" }) : json(page(blockRows(101), 4));
-  });
-  const rows: BigQueryActivityRow[] = [];
-  for await (const row of queryBigQueryActivityRows({ ...base(101), config: { authMode: "token-file", tokenFile } })) rows.push(row);
-  assert.deepEqual(rows, blockRows(101));
-  assert.equal(requests, 2);
-});
-
-for (const failure of ["expired", "malformed-json", "missing-token", "invalid-token", "invalid-expiry",
-  "public-mode", "unreadable-mode", "symlink", "missing-file", "relative", "missing-path", "oversize", "directory", "wrong-owner"] as const) {
-  test(`token file ${failure} fails before HTTP and hides credential, path and cause`, async context => {
-    const directory = await mkdtemp(join(tmpdir(), "mev-bq-token-test-"));
-    context.after(() => rm(directory, { recursive: true, force: true }));
-    let tokenFile: string | undefined = join(directory, "private-bigquery-auth.json");
-    const token = "fixture-secret-" + "y".repeat(40);
-    let contents = JSON.stringify({ token, expiresAt: Date.now() + 60_000 });
-    if (failure === "expired") contents = JSON.stringify({ token, expiresAt: Date.now() - 1 });
-    if (failure === "malformed-json") contents = `{"token":"${token}", BROKEN`;
-    if (failure === "missing-token") contents = JSON.stringify({ expiresAt: Date.now() + 60_000 });
-    if (failure === "invalid-token") contents = JSON.stringify({ token: token + "\r\n", expiresAt: Date.now() + 60_000 });
-    if (failure === "invalid-expiry") contents = JSON.stringify({ token, expiresAt: String(Date.now() + 60_000) });
-    if (failure === "oversize") contents += " ".repeat(16_384);
-    await writeFile(tokenFile, contents, { mode: 0o600 });
-    if (failure === "public-mode") await chmod(tokenFile, 0o640);
-    if (failure === "unreadable-mode") await chmod(tokenFile, 0o200);
-    if (failure === "symlink") {
-      const link = join(directory, "credential-link.json");
-      await symlink(tokenFile, link); tokenFile = link;
-    }
-    if (failure === "missing-file") tokenFile += ".missing";
-    if (failure === "relative") tokenFile = "private-bigquery-auth.json";
-    if (failure === "missing-path") tokenFile = undefined;
-    if (failure === "directory") tokenFile = directory;
-    if (failure === "wrong-owner") {
-      const wrongUid = process.getuid!() + 1;
-      context.mock.method(process as NodeJS.Process & { getuid(): number }, "getuid", () => wrongUid);
-    }
-    let requests = 0;
-    context.mock.method(globalThis, "fetch", async () => { requests++; throw new Error("unexpected HTTP"); });
-    await assert.rejects(dryRunBigQueryActivity({ ...base(), config: { authMode: "token-file", tokenFile } }), error => {
-      assert(error instanceof Error);
-      assert.equal(error.message, "BigQuery activity: token-file authentication failed");
-      assert.equal(error.cause, undefined);
-      assert(!String(error.stack).includes(token));
-      assert(!String(error.stack).includes(directory));
-      return true;
-    });
-    assert.equal(requests, 0);
-  });
-}

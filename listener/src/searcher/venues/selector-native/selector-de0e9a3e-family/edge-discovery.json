@@ -10,32 +10,76 @@
     "outputs": [
       "0xde0e9a3e"
     ],
-    "event": {
-      "topic0": "0x12d6424519838e57637c6db9df31af32d7926ff0a53dd37007c191d0fe302818",
-      "topicCount": 3,
-      "dataWords": 1,
-      "uintFields": {
-        "amount": "data0"
+    "eventVariants": [
+      {
+        "topic0": "0x12d6424519838e57637c6db9df31af32d7926ff0a53dd37007c191d0fe302818",
+        "topicCount": 3,
+        "dataWords": 1,
+        "uintFields": {
+          "amount": "data0"
+        },
+        "evidence": "wrapper-unwrap"
+      },
+      {
+        "topic0": "0xf64ae1cc3e0e07da9c895b3225439175cab5838aca24c4e74852704858c96a7b",
+        "topicCount": 2,
+        "dataWords": 2,
+        "uintFields": {
+          "vmInAmount": "data0",
+          "vmOutAmount": "data1"
+        },
+        "evidence": "vending-machine-unwrap"
       }
-    },
+    ],
     "settlement": {
       "in": {
         "scope": "tx",
-        "forbidZeroEmitter": false,
-        "token": "$target",
-        "to": "$zero",
-        "amount": "$amount",
-        "pick": "last"
+        "exclusiveTiers": true,
+        "tiers": [
+          {
+            "forbidZeroEmitter": false,
+            "token": "$target",
+            "to": "$zero",
+            "amount": "$amount",
+            "pick": "last"
+          },
+          {
+            "scope": "subtree",
+            "notTokens": [
+              "$target"
+            ],
+            "notFrom": "$zero",
+            "to": "$target",
+            "amount": "$vmInAmount",
+            "pick": "unique"
+          }
+        ]
       },
       "out": {
         "scope": "tx",
-        "forbidZeroEmitter": false,
-        "notTokens": [
-          "$target"
-        ],
-        "from": "$target",
-        "amount": "$amount",
-        "pick": "last"
+        "exclusiveTiers": true,
+        "tiers": [
+          {
+            "forbidZeroEmitter": false,
+            "notTokens": [
+              "$target"
+            ],
+            "from": "$target",
+            "amount": "$amount",
+            "pick": "last"
+          },
+          {
+            "scope": "subtree",
+            "notTokens": [
+              "$target"
+            ],
+            "notOtherToken": true,
+            "from": "$target",
+            "notTo": "$zero",
+            "amount": "$vmOutAmount",
+            "pick": "unique"
+          }
+        ]
       }
     },
     "evidence": "wrapper-unwrap",

@@ -1,0 +1,1825 @@
+{
+  "format": "selector-family/v2",
+  "selector": "0x5c9c18e2",
+  "signature": "function exchange(address[11] _route, uint256[5][5] _swap_params, uint256 _amount, uint256 _min_dy, address[5] _pools) payable returns (uint256)",
+  "domain": "swap",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_5C9C18E2_ENABLED"
+  },
+  "directState": {
+    "pool": "edge.poolAddress",
+    "poolId": "edge.poolId",
+    "poolNamespace": "contract-pool-id",
+    "assets": [
+      "edge.tokenIn",
+      "edge.tokenOut"
+    ],
+    "watch": "pool-touch",
+    "on": [
+      "pool-id-event"
+    ],
+    "unclassifiedWatch": "each-block",
+    "discoveryRuleHash": "3cb1a80b1c283ee6ea325431cd115964f24b8eab632412270bc5425b5f232bb6"
+  },
+  "programs": [
+    {
+      "type": "independentIdentity",
+      "values": {
+        "abi": {
+          "endpointRead0": [
+            "function version() view returns (string)"
+          ]
+        }
+      },
+      "binding": {
+        "flow": {
+          "version": 1,
+          "steps": [
+            {
+              "id": "identity",
+              "requirements": {
+                "transports": [
+                  "eth-call"
+                ]
+              },
+              "requests": [
+                {
+                  "id": "identity:ep0",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "endpointRead0",
+                      "version()",
+                      []
+                    ]
+                  },
+                  "completion": "return-data"
+                }
+              ],
+              "decode": [
+                {
+                  "let": "r",
+                  "value": {
+                    "ep0": {
+                      "op": "decodeCanonical",
+                      "args": [
+                        "endpointRead0",
+                        "version()",
+                        {
+                          "op": "get",
+                          "args": [
+                            {
+                              "op": "returned",
+                              "args": [
+                                "identity:ep0"
+                              ]
+                            },
+                            "data"
+                          ]
+                        },
+                        0
+                      ]
+                    }
+                  }
+                },
+                {
+                  "assert": {
+                    "op": "eq",
+                    "args": [
+                      "$r.ep0",
+                      "1.2.0"
+                    ]
+                  },
+                  "error": "identity check failed: version"
+                },
+                {
+                  "return": {
+                    "direction": "curve-router-v1-2",
+                    "tokenIn": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            "$scope.tokenIn"
+                          ]
+                        }
+                      ]
+                    },
+                    "tokenOut": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            "$scope.tokenOut"
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                }
+              ]
+            }
+          ],
+          "result": "$steps.identity"
+        },
+        "descriptor": {
+          "direction": "curve-router-v1-2",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$binding.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$binding.tokenOut"
+            ]
+          },
+          "allowNativeToken": true
+        }
+      },
+      "checks": [
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenIn",
+              "$scope.tokenIn"
+            ]
+          },
+          "error": "identity input differs from edge"
+        },
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenOut",
+              "$scope.tokenOut"
+            ]
+          },
+          "error": "identity output differs from edge"
+        }
+      ]
+    },
+    {
+      "type": "independentIdentity",
+      "values": {
+        "abi": {
+          "endpointRead0": [
+            "function version() view returns (string)"
+          ]
+        }
+      },
+      "binding": {
+        "flow": {
+          "version": 1,
+          "steps": [
+            {
+              "id": "identity",
+              "requirements": {
+                "transports": [
+                  "eth-call"
+                ]
+              },
+              "requests": [
+                {
+                  "id": "identity:ep0",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "endpointRead0",
+                      "version()",
+                      []
+                    ]
+                  },
+                  "completion": "return-data"
+                }
+              ],
+              "decode": [
+                {
+                  "let": "r",
+                  "value": {
+                    "ep0": {
+                      "op": "decodeCanonical",
+                      "args": [
+                        "endpointRead0",
+                        "version()",
+                        {
+                          "op": "get",
+                          "args": [
+                            {
+                              "op": "returned",
+                              "args": [
+                                "identity:ep0"
+                              ]
+                            },
+                            "data"
+                          ]
+                        },
+                        0
+                      ]
+                    }
+                  }
+                },
+                {
+                  "assert": {
+                    "op": "eq",
+                    "args": [
+                      "$r.ep0",
+                      "1.1.0"
+                    ]
+                  },
+                  "error": "identity check failed: version"
+                },
+                {
+                  "return": {
+                    "direction": "curve-router-v1-1",
+                    "tokenIn": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            "$scope.tokenIn"
+                          ]
+                        }
+                      ]
+                    },
+                    "tokenOut": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            "$scope.tokenOut"
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                }
+              ]
+            }
+          ],
+          "result": "$steps.identity"
+        },
+        "descriptor": {
+          "direction": "curve-router-v1-1",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$binding.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$binding.tokenOut"
+            ]
+          },
+          "allowNativeToken": true
+        }
+      },
+      "checks": [
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenIn",
+              "$scope.tokenIn"
+            ]
+          },
+          "error": "identity input differs from edge"
+        },
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenOut",
+              "$scope.tokenOut"
+            ]
+          },
+          "error": "identity output differs from edge"
+        }
+      ]
+    },
+    {
+      "type": "execution",
+      "resourceValues": {
+        "inputs": [
+          "sqlEdge"
+        ]
+      },
+      "routes": {
+        "target": "$descriptor.router",
+        "directions": [
+          {
+            "id": "curve-router-swap",
+            "enabled": true,
+            "tokenIn": {
+              "op": "address",
+              "args": [
+                "$descriptor.tokenIn"
+              ]
+            },
+            "tokenOut": {
+              "op": "address",
+              "args": [
+                "$descriptor.tokenOut"
+              ]
+            },
+            "taxonomy": {
+              "slotKind": "swap"
+            },
+            "fields": {
+              "poolId": "$descriptor.poolId"
+            }
+          }
+        ],
+        "venue": {
+          "kind": "manager-pool-id",
+          "manager": "$descriptor.router",
+          "poolId": "$descriptor.poolId"
+        },
+        "checks": [
+          {
+            "assert": {
+              "op": "or",
+              "args": [
+                {
+                  "op": "sameAddress",
+                  "args": [
+                    "$descriptor.router",
+                    "0x45312ea0eff7e09c83cbe249fa1d7598c4c8cd4e"
+                  ]
+                },
+                {
+                  "op": "sameAddress",
+                  "args": [
+                    "$descriptor.router",
+                    "0x16c6521dff6bab339122a0fe25a9116693265353"
+                  ]
+                }
+              ]
+            },
+            "error": "curve-router descriptor requires canonical CurveRouterNG"
+          },
+          {
+            "assert": {
+              "op": "not",
+              "args": [
+                {
+                  "op": "sameAddress",
+                  "args": [
+                    "$descriptor.tokenIn",
+                    "$descriptor.tokenOut"
+                  ]
+                }
+              ]
+            },
+            "error": "curve-router requires distinct tokens"
+          }
+        ],
+        "resource": {
+          "target": "$descriptor.router",
+          "poolId": "$descriptor.poolId",
+          "poolNamespace": "contract-pool-id"
+        }
+      },
+      "execution": {
+        "version": 2,
+        "requireCanonicalSource": true,
+        "rejectRuntimeEvidence": true,
+        "settlement": {
+          "directOutput": false
+        },
+        "protectedAddresses": [
+          "$target"
+        ],
+        "contextChecks": [
+          {
+            "condition": {
+              "op": "not",
+              "args": [
+                "$externalRecipient"
+              ]
+            },
+            "error": "curve-router exchange credits caller only"
+          }
+        ],
+        "steps": [
+          {
+            "id": "swapNative",
+            "when": {
+              "op": "sameAddress",
+              "args": [
+                "$route.tokenIn",
+                "0x0000000000000000000000000000000000000000"
+              ]
+            },
+            "call": {
+              "target": "$target",
+              "signature": "function exchange(address[11] _route, uint256[5][5] _swap_params, uint256 _amount, uint256 _min_dy, address[5] _pools) payable returns (uint256)",
+              "args": [
+                [
+                  {
+                    "op": "expression",
+                    "args": [
+                      "addrAt",
+                      {
+                        "byteOffset": 0
+                      }
+                    ]
+                  },
+                  {
+                    "op": "expression",
+                    "args": [
+                      "addrAt",
+                      {
+                        "byteOffset": 32
+                      }
+                    ]
+                  },
+                  {
+                    "op": "expression",
+                    "args": [
+                      "addrAt",
+                      {
+                        "byteOffset": 64
+                      }
+                    ]
+                  },
+                  {
+                    "op": "expression",
+                    "args": [
+                      "addrAt",
+                      {
+                        "byteOffset": 96
+                      }
+                    ]
+                  },
+                  {
+                    "op": "expression",
+                    "args": [
+                      "addrAt",
+                      {
+                        "byteOffset": 128
+                      }
+                    ]
+                  },
+                  {
+                    "op": "expression",
+                    "args": [
+                      "addrAt",
+                      {
+                        "byteOffset": 160
+                      }
+                    ]
+                  },
+                  {
+                    "op": "expression",
+                    "args": [
+                      "addrAt",
+                      {
+                        "byteOffset": 192
+                      }
+                    ]
+                  },
+                  {
+                    "op": "expression",
+                    "args": [
+                      "addrAt",
+                      {
+                        "byteOffset": 224
+                      }
+                    ]
+                  },
+                  {
+                    "op": "expression",
+                    "args": [
+                      "addrAt",
+                      {
+                        "byteOffset": 256
+                      }
+                    ]
+                  },
+                  {
+                    "op": "expression",
+                    "args": [
+                      "addrAt",
+                      {
+                        "byteOffset": 288
+                      }
+                    ]
+                  },
+                  {
+                    "op": "expression",
+                    "args": [
+                      "addrAt",
+                      {
+                        "byteOffset": 320
+                      }
+                    ]
+                  }
+                ],
+                [
+                  [
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 352
+                        }
+                      ]
+                    },
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 384
+                        }
+                      ]
+                    },
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 416
+                        }
+                      ]
+                    },
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 448
+                        }
+                      ]
+                    },
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 480
+                        }
+                      ]
+                    }
+                  ],
+                  [
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 512
+                        }
+                      ]
+                    },
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 544
+                        }
+                      ]
+                    },
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 576
+                        }
+                      ]
+                    },
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 608
+                        }
+                      ]
+                    },
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 640
+                        }
+                      ]
+                    }
+                  ],
+                  [
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 672
+                        }
+                      ]
+                    },
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 704
+                        }
+                      ]
+                    },
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 736
+                        }
+                      ]
+                    },
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 768
+                        }
+                      ]
+                    },
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 800
+                        }
+                      ]
+                    }
+                  ],
+                  [
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 832
+                        }
+                      ]
+                    },
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 864
+                        }
+                      ]
+                    },
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 896
+                        }
+                      ]
+                    },
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 928
+                        }
+                      ]
+                    },
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 960
+                        }
+                      ]
+                    }
+                  ],
+                  [
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 992
+                        }
+                      ]
+                    },
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 1024
+                        }
+                      ]
+                    },
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 1056
+                        }
+                      ]
+                    },
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 1088
+                        }
+                      ]
+                    },
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 1120
+                        }
+                      ]
+                    }
+                  ]
+                ],
+                {
+                  "runtime": "amountIn"
+                },
+                "$minAmountOut",
+                [
+                  {
+                    "op": "expression",
+                    "args": [
+                      "addrAt",
+                      {
+                        "byteOffset": 1152
+                      }
+                    ]
+                  },
+                  {
+                    "op": "expression",
+                    "args": [
+                      "addrAt",
+                      {
+                        "byteOffset": 1184
+                      }
+                    ]
+                  },
+                  {
+                    "op": "expression",
+                    "args": [
+                      "addrAt",
+                      {
+                        "byteOffset": 1216
+                      }
+                    ]
+                  },
+                  {
+                    "op": "expression",
+                    "args": [
+                      "addrAt",
+                      {
+                        "byteOffset": 1248
+                      }
+                    ]
+                  },
+                  {
+                    "op": "expression",
+                    "args": [
+                      "addrAt",
+                      {
+                        "byteOffset": 1280
+                      }
+                    ]
+                  }
+                ]
+              ],
+              "value": {
+                "runtime": "amountIn"
+              }
+            }
+          },
+          {
+            "id": "swapErc20",
+            "when": {
+              "op": "not",
+              "args": [
+                {
+                  "op": "sameAddress",
+                  "args": [
+                    "$route.tokenIn",
+                    "0x0000000000000000000000000000000000000000"
+                  ]
+                }
+              ]
+            },
+            "approval": {
+              "token": "$route.tokenIn",
+              "spender": "$target",
+              "mode": "exact-clear",
+              "verifyAllowance": true
+            },
+            "call": {
+              "target": "$target",
+              "signature": "function exchange(address[11] _route, uint256[5][5] _swap_params, uint256 _amount, uint256 _min_dy, address[5] _pools) payable returns (uint256)",
+              "args": [
+                [
+                  {
+                    "op": "expression",
+                    "args": [
+                      "addrAt",
+                      {
+                        "byteOffset": 0
+                      }
+                    ]
+                  },
+                  {
+                    "op": "expression",
+                    "args": [
+                      "addrAt",
+                      {
+                        "byteOffset": 32
+                      }
+                    ]
+                  },
+                  {
+                    "op": "expression",
+                    "args": [
+                      "addrAt",
+                      {
+                        "byteOffset": 64
+                      }
+                    ]
+                  },
+                  {
+                    "op": "expression",
+                    "args": [
+                      "addrAt",
+                      {
+                        "byteOffset": 96
+                      }
+                    ]
+                  },
+                  {
+                    "op": "expression",
+                    "args": [
+                      "addrAt",
+                      {
+                        "byteOffset": 128
+                      }
+                    ]
+                  },
+                  {
+                    "op": "expression",
+                    "args": [
+                      "addrAt",
+                      {
+                        "byteOffset": 160
+                      }
+                    ]
+                  },
+                  {
+                    "op": "expression",
+                    "args": [
+                      "addrAt",
+                      {
+                        "byteOffset": 192
+                      }
+                    ]
+                  },
+                  {
+                    "op": "expression",
+                    "args": [
+                      "addrAt",
+                      {
+                        "byteOffset": 224
+                      }
+                    ]
+                  },
+                  {
+                    "op": "expression",
+                    "args": [
+                      "addrAt",
+                      {
+                        "byteOffset": 256
+                      }
+                    ]
+                  },
+                  {
+                    "op": "expression",
+                    "args": [
+                      "addrAt",
+                      {
+                        "byteOffset": 288
+                      }
+                    ]
+                  },
+                  {
+                    "op": "expression",
+                    "args": [
+                      "addrAt",
+                      {
+                        "byteOffset": 320
+                      }
+                    ]
+                  }
+                ],
+                [
+                  [
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 352
+                        }
+                      ]
+                    },
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 384
+                        }
+                      ]
+                    },
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 416
+                        }
+                      ]
+                    },
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 448
+                        }
+                      ]
+                    },
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 480
+                        }
+                      ]
+                    }
+                  ],
+                  [
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 512
+                        }
+                      ]
+                    },
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 544
+                        }
+                      ]
+                    },
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 576
+                        }
+                      ]
+                    },
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 608
+                        }
+                      ]
+                    },
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 640
+                        }
+                      ]
+                    }
+                  ],
+                  [
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 672
+                        }
+                      ]
+                    },
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 704
+                        }
+                      ]
+                    },
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 736
+                        }
+                      ]
+                    },
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 768
+                        }
+                      ]
+                    },
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 800
+                        }
+                      ]
+                    }
+                  ],
+                  [
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 832
+                        }
+                      ]
+                    },
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 864
+                        }
+                      ]
+                    },
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 896
+                        }
+                      ]
+                    },
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 928
+                        }
+                      ]
+                    },
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 960
+                        }
+                      ]
+                    }
+                  ],
+                  [
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 992
+                        }
+                      ]
+                    },
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 1024
+                        }
+                      ]
+                    },
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 1056
+                        }
+                      ]
+                    },
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 1088
+                        }
+                      ]
+                    },
+                    {
+                      "op": "expression",
+                      "args": [
+                        "uintAt",
+                        {
+                          "byteOffset": 1120
+                        }
+                      ]
+                    }
+                  ]
+                ],
+                {
+                  "runtime": "amountIn"
+                },
+                "$minAmountOut",
+                [
+                  {
+                    "op": "expression",
+                    "args": [
+                      "addrAt",
+                      {
+                        "byteOffset": 1152
+                      }
+                    ]
+                  },
+                  {
+                    "op": "expression",
+                    "args": [
+                      "addrAt",
+                      {
+                        "byteOffset": 1184
+                      }
+                    ]
+                  },
+                  {
+                    "op": "expression",
+                    "args": [
+                      "addrAt",
+                      {
+                        "byteOffset": 1216
+                      }
+                    ]
+                  },
+                  {
+                    "op": "expression",
+                    "args": [
+                      "addrAt",
+                      {
+                        "byteOffset": 1248
+                      }
+                    ]
+                  },
+                  {
+                    "op": "expression",
+                    "args": [
+                      "addrAt",
+                      {
+                        "byteOffset": 1280
+                      }
+                    ]
+                  }
+                ]
+              ]
+            }
+          }
+        ],
+        "effects": [
+          {
+            "kind": "debit",
+            "token": "$route.tokenIn",
+            "account": "$executor",
+            "equals": {
+              "runtime": "amountIn"
+            }
+          },
+          {
+            "kind": "credit",
+            "token": "$route.tokenOut",
+            "account": "$executor",
+            "minimum": "$minAmountOut"
+          },
+          {
+            "kind": "unchanged-native",
+            "when": {
+              "op": "and",
+              "args": [
+                {
+                  "op": "not",
+                  "args": [
+                    {
+                      "op": "sameAddress",
+                      "args": [
+                        "$route.tokenIn",
+                        "0x0000000000000000000000000000000000000000"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "not",
+                  "args": [
+                    {
+                      "op": "sameAddress",
+                      "args": [
+                        "$route.tokenOut",
+                        "0x0000000000000000000000000000000000000000"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "values": {
+        "constants": {
+          "zero": "0x0000000000000000000000000000000000000000",
+          "ethSentinel": "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "zeroPad12": "0x000000000000000000000000"
+        },
+        "expressions": {
+          "padOk": {
+            "op": "eq",
+            "args": [
+              {
+                "op": "bytes",
+                "args": [
+                  "$descriptor.hookData",
+                  "$byteOffset",
+                  12
+                ]
+              },
+              "$constants.zeroPad12"
+            ]
+          },
+          "addrAt": {
+            "op": "address",
+            "args": [
+              {
+                "op": "bytes",
+                "args": [
+                  "$descriptor.hookData",
+                  {
+                    "op": "add",
+                    "args": [
+                      "$byteOffset",
+                      12
+                    ]
+                  },
+                  20
+                ]
+              }
+            ]
+          },
+          "uintAt": {
+            "op": "word",
+            "args": [
+              {
+                "op": "bytes",
+                "args": [
+                  "$descriptor.hookData",
+                  "$byteOffset",
+                  32
+                ]
+              }
+            ]
+          },
+          "normToken": {
+            "op": "if",
+            "args": [
+              {
+                "op": "sameAddress",
+                "args": [
+                  "$tok",
+                  "$constants.ethSentinel"
+                ]
+              },
+              "$constants.zero",
+              "$tok"
+            ]
+          },
+          "nonZeroAddr": {
+            "op": "not",
+            "args": [
+              {
+                "op": "sameAddress",
+                "args": [
+                  {
+                    "op": "expression",
+                    "args": [
+                      "addrAt",
+                      {
+                        "byteOffset": "$byteOffset"
+                      }
+                    ]
+                  },
+                  "$constants.zero"
+                ]
+              }
+            ]
+          },
+          "terminalToken": {
+            "op": "if",
+            "args": [
+              {
+                "op": "expression",
+                "args": [
+                  "nonZeroAddr",
+                  {
+                    "byteOffset": 288
+                  }
+                ]
+              },
+              {
+                "op": "expression",
+                "args": [
+                  "addrAt",
+                  {
+                    "byteOffset": 320
+                  }
+                ]
+              },
+              {
+                "op": "if",
+                "args": [
+                  {
+                    "op": "expression",
+                    "args": [
+                      "nonZeroAddr",
+                      {
+                        "byteOffset": 224
+                      }
+                    ]
+                  },
+                  {
+                    "op": "expression",
+                    "args": [
+                      "addrAt",
+                      {
+                        "byteOffset": 256
+                      }
+                    ]
+                  },
+                  {
+                    "op": "if",
+                    "args": [
+                      {
+                        "op": "expression",
+                        "args": [
+                          "nonZeroAddr",
+                          {
+                            "byteOffset": 160
+                          }
+                        ]
+                      },
+                      {
+                        "op": "expression",
+                        "args": [
+                          "addrAt",
+                          {
+                            "byteOffset": 192
+                          }
+                        ]
+                      },
+                      {
+                        "op": "expression",
+                        "args": [
+                          "addrAt",
+                          {
+                            "byteOffset": 128
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "refreshPolicy": "each-block",
+      "sourceRefreshPolicy": "each-block",
+      "checks": [
+        {
+          "assert": {
+            "op": "eq",
+            "args": [
+              {
+                "op": "length",
+                "args": [
+                  "$descriptor.hookData"
+                ]
+              },
+              2626
+            ]
+          },
+          "error": "curve-router requires 41-word hookData"
+        },
+        {
+          "assert": {
+            "op": "eq",
+            "args": [
+              {
+                "op": "lower",
+                "args": [
+                  {
+                    "op": "codeHash",
+                    "args": [
+                      "$descriptor.hookData"
+                    ]
+                  }
+                ]
+              },
+              {
+                "op": "lower",
+                "args": [
+                  "$descriptor.poolId"
+                ]
+              }
+            ]
+          },
+          "error": "curve-router hookData preimage must match poolId"
+        },
+        {
+          "assert": {
+            "op": "and",
+            "args": [
+              {
+                "op": "expression",
+                "args": [
+                  "padOk",
+                  {
+                    "byteOffset": 0
+                  }
+                ]
+              },
+              {
+                "op": "expression",
+                "args": [
+                  "padOk",
+                  {
+                    "byteOffset": 32
+                  }
+                ]
+              },
+              {
+                "op": "expression",
+                "args": [
+                  "padOk",
+                  {
+                    "byteOffset": 64
+                  }
+                ]
+              },
+              {
+                "op": "expression",
+                "args": [
+                  "padOk",
+                  {
+                    "byteOffset": 96
+                  }
+                ]
+              },
+              {
+                "op": "expression",
+                "args": [
+                  "padOk",
+                  {
+                    "byteOffset": 128
+                  }
+                ]
+              },
+              {
+                "op": "expression",
+                "args": [
+                  "padOk",
+                  {
+                    "byteOffset": 160
+                  }
+                ]
+              },
+              {
+                "op": "expression",
+                "args": [
+                  "padOk",
+                  {
+                    "byteOffset": 192
+                  }
+                ]
+              },
+              {
+                "op": "expression",
+                "args": [
+                  "padOk",
+                  {
+                    "byteOffset": 224
+                  }
+                ]
+              },
+              {
+                "op": "expression",
+                "args": [
+                  "padOk",
+                  {
+                    "byteOffset": 256
+                  }
+                ]
+              },
+              {
+                "op": "expression",
+                "args": [
+                  "padOk",
+                  {
+                    "byteOffset": 288
+                  }
+                ]
+              },
+              {
+                "op": "expression",
+                "args": [
+                  "padOk",
+                  {
+                    "byteOffset": 320
+                  }
+                ]
+              },
+              {
+                "op": "expression",
+                "args": [
+                  "padOk",
+                  {
+                    "byteOffset": 1152
+                  }
+                ]
+              },
+              {
+                "op": "expression",
+                "args": [
+                  "padOk",
+                  {
+                    "byteOffset": 1184
+                  }
+                ]
+              },
+              {
+                "op": "expression",
+                "args": [
+                  "padOk",
+                  {
+                    "byteOffset": 1216
+                  }
+                ]
+              },
+              {
+                "op": "expression",
+                "args": [
+                  "padOk",
+                  {
+                    "byteOffset": 1248
+                  }
+                ]
+              },
+              {
+                "op": "expression",
+                "args": [
+                  "padOk",
+                  {
+                    "byteOffset": 1280
+                  }
+                ]
+              }
+            ]
+          },
+          "error": "curve-router address words must be cleanly padded"
+        },
+        {
+          "assert": {
+            "op": "and",
+            "args": [
+              {
+                "op": "expression",
+                "args": [
+                  "nonZeroAddr",
+                  {
+                    "byteOffset": 0
+                  }
+                ]
+              },
+              {
+                "op": "expression",
+                "args": [
+                  "nonZeroAddr",
+                  {
+                    "byteOffset": 32
+                  }
+                ]
+              },
+              {
+                "op": "expression",
+                "args": [
+                  "nonZeroAddr",
+                  {
+                    "byteOffset": 64
+                  }
+                ]
+              },
+              {
+                "op": "expression",
+                "args": [
+                  "nonZeroAddr",
+                  {
+                    "byteOffset": 96
+                  }
+                ]
+              },
+              {
+                "op": "expression",
+                "args": [
+                  "nonZeroAddr",
+                  {
+                    "byteOffset": 128
+                  }
+                ]
+              }
+            ]
+          },
+          "error": "curve-router requires multi-hop route (>=2 hops)"
+        },
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              {
+                "op": "expression",
+                "args": [
+                  "normToken",
+                  {
+                    "tok": {
+                      "op": "expression",
+                      "args": [
+                        "addrAt",
+                        {
+                          "byteOffset": 0
+                        }
+                      ]
+                    }
+                  }
+                ]
+              },
+              "$descriptor.tokenIn"
+            ]
+          },
+          "error": "curve-router route[0] must match tokenIn"
+        },
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              {
+                "op": "expression",
+                "args": [
+                  "normToken",
+                  {
+                    "tok": {
+                      "op": "expression",
+                      "args": [
+                        "terminalToken",
+                        {}
+                      ]
+                    }
+                  }
+                ]
+              },
+              "$descriptor.tokenOut"
+            ]
+          },
+          "error": "curve-router terminal route token must match tokenOut"
+        }
+      ],
+      "projection": {
+        "descriptor": {
+          "allowNativeToken": true,
+          "router": {
+            "op": "lower",
+            "args": [
+              {
+                "op": "address",
+                "args": [
+                  "$target"
+                ]
+              }
+            ]
+          },
+          "poolId": {
+            "op": "lower",
+            "args": [
+              "$scope.poolId"
+            ]
+          },
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenOut"
+            ]
+          },
+          "hookData": {
+            "op": "coalesce",
+            "args": [
+              "$sqlEdge.hookData",
+              "0x"
+            ]
+          }
+        },
+        "stateBinding": {
+          "poolNamespace": "contract-pool-id",
+          "candidate": {
+            "manager": "$target",
+            "poolId": "$scope.poolId"
+          }
+        }
+      }
+    }
+  ],
+  "managerCustody": {
+    "manager": "0x45312ea0eff7e09c83cbe249fa1d7598c4c8cd4e",
+    "additionalManagers": [
+      "0x16c6521dff6bab339122a0fe25a9116693265353"
+    ],
+    "erc20Transfers": "settlement-only",
+    "physicalPoolEvents": [
+      {
+        "signature": "event RouteRegistered(bytes32 indexed routeId)",
+        "indexedPoolId": "routeId"
+      }
+    ],
+    "ledgerEvents": [
+      "event Exchange(address indexed sender,address indexed receiver,address[11] route,uint256[5][5] swap_params,address[5] pools,uint256 in_amount,uint256 out_amount)"
+    ]
+  }
+}

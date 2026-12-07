@@ -35,7 +35,7 @@ export function parseClientArgs(args) {
       assert(['positive-ev', 'positive-gross-profit'].includes(value), 'invalid profit mode');
       profitMode = value;
     } else if (key === '--catchup-source') {
-      assert(['bigquery', 'rpc'].includes(value), 'invalid catchup source');
+      assert(value === 'rpc', 'BIGQUERY_PROHIBITED: only rpc catchup source is allowed');
       catchupSource = value;
     } else throw new Error('unknown option');
   }

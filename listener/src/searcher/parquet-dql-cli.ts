@@ -38,7 +38,7 @@ function usageText(): string {
     "  parquet-dql-cli.ts physical-parity --out <file> [--window <file> | --from-block <n> --to-block <m>] [--parquet-store <uri>] [--compare-baseline <file>]",
     "    Run full selector parity + physical non-conversion exclusion scan on Colab A100 (auto-start & auto-stop).",
     "",
-    "  parquet-dql-cli.ts sync-parquet-source [--window <file> | --from-day <YYYY-MM-DD> --through-day <YYYY-MM-DD> | --through-yesterday] [--parquet-store <uri>] [--max-bytes <n>]",
+    "  parquet-dql-cli.ts sync-parquet-source [--to-block <N> | --window <file> | --from-day <YYYY-MM-DD> --through-day <YYYY-MM-DD> | --through-yesterday] [--parquet-store <uri>] [--max-bytes <n>]",
     "    Ingest newly mined canonical raw blocks into gs:// Parquet store and index shards on Colab A100 (alias: sync-source).",
     "",
     "  parquet-dql-cli.ts start-colab [--session <name>] [--no-clean-stale] [--no-verify]",

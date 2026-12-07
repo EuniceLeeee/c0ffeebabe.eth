@@ -2,9 +2,61 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { VICTIM_FIXTURES, assertVictimFixturesAreNotArbs } from "../fixtures/victims.js";
 
+const LISTENER_SRC_ROOT = resolve("src");
 const SEARCHER_ROOT = resolve("src/searcher");
 const VENUES_ROOT = resolve("src/searcher/venues/selector-native");
 const SCRIPTS_ROOT = resolve("..", "scripts");
+
+/**
+ * PROJECT-WIDE BIGQUERY PROHIBITION GATE (总项目门槛):
+ * BigQuery queries are strictly prohibited across the entire repository EXCEPT
+ * the single authorized GCS Parquet source-data sync engine
+ * (`src/searcher/parquet-trace-engine.ts`), which itself requires explicit
+ * `MEV_ALLOW_BIGQUERY_PARQUET_SYNC=1` and a `gs://` destination bucket.
+ */
+const AUTHORIZED_BIGQUERY_PARQUET_SYNC_FILES = new Set([
+  "src/searcher/parquet-trace-engine.ts",
+]);
+
+/**
+ * Frozen legacy offline-tested helper modules in `scripts/` that contain
+ * BigQuery URL/SQL builders only. Live HTTP execution is hard-blocked in
+ * `scripts/selector-query-client.mjs` (`googleApi`) and `scripts/bigquery-table.mjs` (`makeApi`).
+ * No new scripts may be added here.
+ */
+const FROZEN_LEGACY_OFFLINE_BQ_URL_SCRIPTS = new Set([
+  "scripts/bigquery-table.mjs",
+  "scripts/ready-bigquery-sql.mjs",
+  "scripts/ready-bigquery-window.mjs",
+  "scripts/selector-query-client.mjs",
+  "scripts/selector-trace-store.mjs",
+  "scripts/selector-window.mjs",
+  "scripts/selector-live-funding-export.mjs",
+]);
+
+const FROZEN_LEGACY_OFFLINE_BQ_DATASET_SCRIPTS = new Set([
+  "scripts/ready-bigquery-window.mjs",
+  "scripts/selector-event-catalog-sql.mjs",
+  "scripts/selector-sql-sources/canonical-swap-census.mjs",
+  "scripts/selector-sql-sources/v2-receipt-component.mjs",
+  "scripts/selector-sql-sources/v3-receipt-pair-proof.mjs",
+  "scripts/selector-trace-source-sql.mjs",
+  "scripts/selector-trace-store-maintain.mjs",
+  "scripts/selector-window-calls-sql.mjs",
+]);
+
+const FORBIDDEN_BQ_SDK_OR_CLI = [
+  /@google-cloud\/bigquery/,
+  /\bbq\s+(?:query|extract|load|mk)\b/,
+  /SEARCHER_BLOCKSCAN_STARTUP_CATCHUP_SOURCE\s*[:=]\s*["']bigquery["']/,
+];
+
+const FORBIDDEN_LIVE_BQ_ACTIVITY_SYMBOLS = [
+  "queryBigQueryActivityRows",
+  "getBigQueryActivityCutoff",
+  "dryRunBigQueryActivity",
+  "readBigQueryTouchedRange",
+];
 
 const DISALLOWED_IMPORTS = [
   "../research",
@@ -58,7 +110,23 @@ const TEST_ORCHESTRATION_FILES = new Set([
   "src/searcher/test/protocol-acceptance-test.ts",
   "src/searcher/quoted-edge-funnel-gate.ts",
   "src/searcher/selector-parity-physical-exclusion.ts",
+  "src/searcher/competitor-triage.ts",
+  "src/searcher/competitor-gap-cli.ts",
 ]);
+
+const COMPETITOR_GAP_OUTER_SHELL_FILES = new Set([
+  "src/searcher/competitor-triage.ts",
+  "src/searcher/competitor-gap-cli.ts",
+]);
+
+const FORBIDDEN_INTERNAL_CORE_IMPORTS_IN_OUTER_SHELL = [
+  "planner/",
+  "solver/",
+  "simulator/",
+  "venues/declarative-",
+  "blockscan-effective-mid",
+  "sql-live-tables",
+];
 
 const FORBIDDEN_LOW_LEVEL_LIVE_PRICING_IMPORTS_IN_TEST = [
   "sql-startup-price-input",
@@ -233,6 +301,160 @@ function checkLiveTestSingleSourceParity(failures: string[]): void {
   }
 }
 
+function walkSourceFiles(dir: string): string[] {
+  if (!existsSync(dir)) return [];
+  const out: string[] = [];
+  for (const entry of readdirSync(dir)) {
+    if (entry === "node_modules" || entry === ".git" || entry === "dist" || entry === "target") continue;
+    const full = join(dir, entry);
+    const st = statSync(full);
+    if (st.isDirectory()) out.push(...walkSourceFiles(full));
+    else if (/\.(?:ts|mts|js|mjs|cjs|py|sh)$/.test(entry)) out.push(full);
+  }
+  return out;
+}
+
+function checkProjectWideBigQueryBanGate(failures: string[]): void {
+  const repoRoot = resolve("..");
+
+  // 1. Tamper-proof runtime guard presence across all BigQuery gateways & launchers.
+  const requiredGuards: ReadonlyArray<{ readonly relFromRepo: string; readonly needles: readonly string[] }> = [
+    {
+      relFromRepo: "listener/src/searcher/parquet-trace-engine.ts",
+      needles: ["assertAuthorizedBigQueryParquetSync", "MEV_ALLOW_BIGQUERY_PARQUET_SYNC", 'storeUri.startsWith("gs://")'],
+    },
+    {
+      relFromRepo: "listener/src/searcher/blockscan-startup-catchup.ts",
+      needles: ["BIGQUERY_PROHIBITED"],
+    },
+    {
+      relFromRepo: "listener/src/searcher/blockscan-bigquery-activity.ts",
+      needles: ["BIGQUERY_PROHIBITED"],
+    },
+    {
+      relFromRepo: "listener/src/searcher/runtime/sql-ready-builder.ts",
+      needles: ["BIGQUERY_PROHIBITED"],
+    },
+    {
+      relFromRepo: "scripts/selector-query-client.mjs",
+      needles: ["BIGQUERY_PROHIBITED"],
+    },
+    {
+      relFromRepo: "scripts/bigquery-table.mjs",
+      needles: ["BIGQUERY_PROHIBITED"],
+    },
+    {
+      relFromRepo: "scripts/bounded-live-launcher.mjs",
+      needles: ["BIGQUERY_PROHIBITED"],
+    },
+    {
+      relFromRepo: "scripts/cloud-live.mjs",
+      needles: ["BIGQUERY_PROHIBITED"],
+    },
+  ];
+  for (const guard of requiredGuards) {
+    const abs = resolve(repoRoot, guard.relFromRepo);
+    if (!existsSync(abs)) {
+      failures.push(`[bigquery-ban-gate] missing guarded file: ${guard.relFromRepo}`);
+      continue;
+    }
+    const text = readFileSync(abs, "utf8");
+    for (const needle of guard.needles) {
+      if (!text.includes(needle)) {
+        failures.push(
+          `[bigquery-ban-gate] ${guard.relFromRepo}: missing mandatory runtime BigQuery guard "${needle}"`,
+        );
+      }
+    }
+  }
+
+  // 2. Scan ALL non-test source files under listener/src/**
+  for (const file of walkSourceFiles(LISTENER_SRC_ROOT)) {
+    const rel = relative(process.cwd(), file);
+    if (
+      rel.startsWith("src/searcher/test/") ||
+      rel.includes("/test/") ||
+      /\.test\./.test(rel)
+    ) {
+      continue;
+    }
+    const text = readFileSync(file, "utf8");
+    for (const re of FORBIDDEN_BQ_SDK_OR_CLI) {
+      if (re.test(text)) {
+        failures.push(
+          `[bigquery-ban-gate] ${rel}: prohibited BigQuery SDK/CLI/catchup pattern (${re})`,
+        );
+      }
+    }
+    if (!AUTHORIZED_BIGQUERY_PARQUET_SYNC_FILES.has(rel)) {
+      if (text.includes("bigquery.googleapis.com")) {
+        failures.push(
+          `[bigquery-ban-gate] ${rel}: BigQuery HTTP endpoint is prohibited outside GCS Parquet source sync (src/searcher/parquet-trace-engine.ts)`,
+        );
+      }
+      if (text.includes("bigquery-public-data.crypto_ethereum")) {
+        failures.push(
+          `[bigquery-ban-gate] ${rel}: direct crypto_ethereum BigQuery query is prohibited outside GCS Parquet source sync (src/searcher/parquet-trace-engine.ts)`,
+        );
+      }
+    }
+    if (rel !== "src/searcher/blockscan-bigquery-activity.ts") {
+      for (const sym of FORBIDDEN_LIVE_BQ_ACTIVITY_SYMBOLS) {
+        if (text.includes(sym)) {
+          failures.push(
+            `[bigquery-ban-gate] ${rel}: must not import/call decommissioned BigQuery activity symbol "${sym}"`,
+          );
+        }
+      }
+    }
+  }
+
+  // 3. Scan ALL non-test scripts under scripts/**
+  for (const file of walkSourceFiles(SCRIPTS_ROOT)) {
+    const relFromRepo = relative(repoRoot, file);
+    if (
+      /\.test\./.test(relFromRepo) ||
+      relFromRepo.startsWith("scripts/experimental/")
+    ) {
+      continue;
+    }
+    const text = readFileSync(file, "utf8");
+    for (const re of FORBIDDEN_BQ_SDK_OR_CLI) {
+      if (re.test(text)) {
+        failures.push(
+          `[bigquery-ban-gate] ${relFromRepo}: prohibited BigQuery SDK/CLI/catchup pattern (${re})`,
+        );
+      }
+    }
+    if (
+      text.includes("bigquery.googleapis.com") &&
+      !FROZEN_LEGACY_OFFLINE_BQ_URL_SCRIPTS.has(relFromRepo)
+    ) {
+      failures.push(
+        `[bigquery-ban-gate] ${relFromRepo}: BigQuery HTTP endpoint is prohibited in scripts; read from GCS Parquet store instead`,
+      );
+    }
+    if (
+      text.includes("bigquery-public-data.crypto_ethereum") &&
+      !FROZEN_LEGACY_OFFLINE_BQ_DATASET_SCRIPTS.has(relFromRepo)
+    ) {
+      failures.push(
+        `[bigquery-ban-gate] ${relFromRepo}: direct crypto_ethereum BigQuery SQL is prohibited in scripts; read from GCS Parquet store instead`,
+      );
+    }
+    if (
+      FROZEN_LEGACY_OFFLINE_BQ_URL_SCRIPTS.has(relFromRepo) &&
+      relFromRepo !== "scripts/selector-query-client.mjs" &&
+      relFromRepo !== "scripts/bigquery-table.mjs" &&
+      /\bfetch\s*\(/.test(text)
+    ) {
+      failures.push(
+        `[bigquery-ban-gate] ${relFromRepo}: legacy offline BigQuery helper must not perform direct fetch()`,
+      );
+    }
+  }
+}
+
 function main(): void {
   assertVictimFixturesAreNotArbs();
   const failures: string[] = [];
@@ -241,6 +463,7 @@ function main(): void {
   }
 
   checkLiveTestSingleSourceParity(failures);
+  checkProjectWideBigQueryBanGate(failures);
 
   for (const file of walk(SEARCHER_ROOT)) {
     const rel = relative(process.cwd(), file);
@@ -259,6 +482,16 @@ function main(): void {
         if (reimplPattern.test(text)) {
           failures.push(
             `[live-test-parity] ${rel}: must not re-implement 1-in-1-out conversion physics (${reimplPattern}); import src/searcher/live-conversion-physics.mjs instead`,
+          );
+        }
+      }
+    }
+
+    if (COMPETITOR_GAP_OUTER_SHELL_FILES.has(rel)) {
+      for (const forbiddenCore of FORBIDDEN_INTERNAL_CORE_IMPORTS_IN_OUTER_SHELL) {
+        if (text.includes(forbiddenCore)) {
+          failures.push(
+            `[competitor-gap-encapsulation] ${rel}: outer shell must not import internal Live core "${forbiddenCore}"; use the narrow facade in src/searcher/runtime/live-blockscan-runtime.ts`,
           );
         }
       }

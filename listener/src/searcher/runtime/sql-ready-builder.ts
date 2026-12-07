@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { constants, existsSync, statSync } from "node:fs";
-import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { runColabA100DqlJob } from "../colab-a100-runner.js";
 import {
   DEFAULT_PARQUET_STORE_URI,
   getGcsBearerToken,
@@ -15,8 +14,6 @@ import {
   runParquetFundingSources,
   verifyParquetStoreCoverage,
   withColabA100AutoSession,
-  type ParquetSegmentMeta,
-  type ParquetShardEntry,
   type ParquetStoreManifest,
   type TraceWindow,
 } from "../parquet-trace-engine.js";
@@ -31,6 +28,9 @@ import { loadLiveSqlTables } from "../sql-live-tables.js";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const listenerRoot = resolve(__dirname, "../../..");
 const repoRoot = resolve(listenerRoot, "..");
+
+export const SHARED_READY_WINDOW_BLOCKS = 7_200;
+export const DEFAULT_SHARED_READY_7200_ROOT = join(repoRoot, "replay", "shared-ready-7200");
 
 function sha256(bytes: Buffer | string): string {
   return createHash("sha256").update(bytes).digest("hex");
@@ -133,105 +133,11 @@ async function gcsGetBytesOrNull(uri: string): Promise<Buffer | null> {
   throw new Error(`GCS GET ${uri} exhausted retries`);
 }
 
-async function gcsPutBytes(
-  uri: string,
-  content: Buffer | string,
-  contentType = "application/json",
-): Promise<void> {
-  const parsed = parseGcsUri(uri);
-  assert(parsed && parsed.object.length > 0, `invalid GCS object URI: ${uri}`);
-  const body = typeof content === "string" ? Buffer.from(content, "utf8") : content;
-  const url = `https://storage.googleapis.com/upload/storage/v1/b/${parsed.bucket}/o?uploadType=media&name=${encodeURIComponent(parsed.object)}`;
-  for (let attempt = 0; attempt < 4; attempt++) {
-    const token = getGcsBearerToken(attempt > 0);
-    const res = await fetch(url, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${token}`, "Content-Type": contentType },
-      body: new Uint8Array(body),
-      signal: AbortSignal.timeout(60_000),
-    });
-    if (res.ok) {
-      await res.body?.cancel();
-      return;
-    }
-    const errBody = await res.text().catch(() => "");
-    if (![401, 429, 500, 502, 503, 504].includes(res.status) || attempt === 3) {
-      throw new Error(`GCS PUT ${uri} failed (${res.status}): ${errBody.slice(0, 400)}`);
-    }
-    await new Promise((r) => setTimeout(r, 400 * 2 ** attempt));
-  }
-}
-
-async function gcsListParquetShards(prefixUri: string): Promise<string[]> {
-  const parsed = parseGcsUri(prefixUri);
-  assert(parsed && parsed.object.length > 0, `invalid GCS prefix URI: ${prefixUri}`);
-  const prefix = parsed.object.endsWith("/") ? parsed.object : `${parsed.object}/`;
-  const out: string[] = [];
-  let pageToken: string | undefined;
-  do {
-    const q = new URLSearchParams({ prefix, maxResults: "1000" });
-    if (pageToken) q.set("pageToken", pageToken);
-    const url = `https://storage.googleapis.com/storage/v1/b/${parsed.bucket}/o?${q.toString()}`;
-    const token = getGcsBearerToken();
-    const res = await fetch(url, {
-      headers: { Authorization: `Bearer ${token}` },
-      signal: AbortSignal.timeout(30_000),
-    });
-    assert(res.ok, `GCS list ${prefixUri} failed (${res.status})`);
-    const data = (await res.json()) as {
-      items?: Array<{ name?: string }>;
-      nextPageToken?: string;
-    };
-    for (const item of data.items ?? []) {
-      if (item.name && item.name.endsWith(".parquet")) {
-        out.push(`gs://${parsed.bucket}/${item.name}`);
-      }
-    }
-    pageToken = data.nextPageToken;
-  } while (pageToken);
-  return out.sort();
-}
-
-async function readBlockTimestampsViaRpc(
-  fromBlock: number,
-  toBlock: number,
-): Promise<{ readonly loSec: number; readonly hiSec: number } | null> {
-  const rpcUrl = process.env.SEARCHER_LIVE_RPC_URL ?? process.env.MAINNET_RPC_URL;
-  if (!rpcUrl || !/^https?:\/\/.+/.test(rpcUrl)) return null;
-  try {
-    const fetchTs = async (blockNum: number): Promise<number> => {
-      const resp = await fetch(rpcUrl, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id: 1,
-          method: "eth_getBlockByNumber",
-          params: ["0x" + blockNum.toString(16), false],
-        }),
-        signal: AbortSignal.timeout(15_000),
-      });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const json = (await resp.json()) as { result?: { timestamp?: string } };
-      const tsHex = json.result?.timestamp;
-      assert(typeof tsHex === "string" && /^0x[0-9a-f]+$/i.test(tsHex), "missing timestamp");
-      return Number(BigInt(tsHex));
-    };
-    const [loSec, hiSec] = await Promise.all([fetchTs(fromBlock), fetchTs(toBlock)]);
-    if (Number.isSafeInteger(loSec) && Number.isSafeInteger(hiSec) && loSec > 0 && hiSec >= loSec) {
-      return { loSec, hiSec };
-    }
-  } catch {
-    /* Optional partition-pruning hint only; BigQuery header query remains authoritative. */
-  }
-  return null;
-}
-
 /**
- * Internal source selection: if `[fromBlock, toBlock]` is outside the primary GCS Parquet
- * store (`DEFAULT_PARQUET_STORE_URI`), materialize/reuse an isolated certified Parquet
- * window store from BigQuery `bigquery-public-data.crypto_ethereum` so all downstream
- * discovery, funding, and `exportIndependentLive` steps stay 100% identical.
+ * Internal source selection: reads exclusively from the primary GCS Parquet store
+ * (`DEFAULT_PARQUET_STORE_URI`) or an already-materialized GCS replay-window Parquet
+ * cache. Direct BigQuery export is prohibited project-wide; operators must update the
+ * GCS Parquet store explicitly via `sync-parquet-source` first.
  */
 async function ensureCertifiedParquetWindowStore(options: {
   readonly primaryStoreUri: string;
@@ -239,9 +145,11 @@ async function ensureCertifiedParquetWindowStore(options: {
   readonly toBlock: number;
   readonly maxBytes: bigint;
 }): Promise<{ readonly storeUri: string; readonly manifest: ParquetStoreManifest }> {
-  const { primaryStoreUri, fromBlock, toBlock, maxBytes } = options;
+  const { primaryStoreUri, fromBlock, toBlock } = options;
+  let primaryWindowLabel = "";
   if (primaryStoreUri.startsWith("gs://")) {
     const primaryManifest = await readParquetStoreManifest(primaryStoreUri);
+    primaryWindowLabel = `${primaryManifest.window.fromBlock}..${primaryManifest.window.toBlock}`;
     if (
       fromBlock >= primaryManifest.window.fromBlock &&
       toBlock <= primaryManifest.window.toBlock
@@ -269,197 +177,125 @@ async function ensureCertifiedParquetWindowStore(options: {
     }
   }
 
-  const [{ checkTraceWindow, BASE, LOCATION, PROJECT }, { renderSelectorTraceSourceSql }, { decodeRow }] =
-    await Promise.all([
-      importRepoScript("selector-trace-store.mjs"),
-      importRepoScript("selector-trace-source-sql.mjs"),
-      importRepoScript("bigquery-table.mjs"),
-    ]);
-
-  const bqApi = async (url: string, opts: { method?: string; headers?: Record<string, string>; body?: string } = {}) => {
-    for (let attempt = 0; attempt < 4; attempt++) {
-      const token = getGcsBearerToken(attempt > 0);
-      const res = await fetch(url, {
-        method: opts.method ?? "GET",
-        headers: { ...(opts.headers ?? {}), Authorization: `Bearer ${token}` },
-        body: opts.body,
-        signal: AbortSignal.timeout(60_000),
-      });
-      if (res.ok) return res.json();
-      const errJson = await res.json().catch(() => ({}));
-      if (![401, 429, 500, 502, 503, 504].includes(res.status) || attempt === 3) {
-        throw new Error(`BigQuery API ${res.status}: ${String((errJson as any)?.error?.message ?? res.status).slice(0, 500)}`);
-      }
-      await new Promise((r) => setTimeout(r, 500 * 2 ** attempt));
-    }
-    throw new Error("BigQuery API retries exhausted");
-  };
-
-  const runBqJob = async (sql: string, label: string, cap: bigint) => {
-    const jobId = `parquet_replay_${label}_${sha256(sql).slice(0, 16)}_${Date.now()}`;
-    await bqApi(`${BASE}/jobs`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        jobReference: { projectId: PROJECT, location: LOCATION, jobId },
-        configuration: {
-          query: {
-            query: sql,
-            useLegacySql: false,
-            maximumBytesBilled: String(cap),
-          },
-        },
-      }),
-    });
-    for (;;) {
-      const j = (await bqApi(`${BASE}/jobs/${jobId}?location=${LOCATION}`)) as Record<string, any>;
-      if (j.status?.state === "DONE") {
-        if (j.status?.errorResult) {
-          throw new Error(`BigQuery job ${jobId} failed: ${j.status.errorResult.message}`);
-        }
-        const billed = BigInt(String(j.statistics?.query?.totalBytesBilled ?? "0"));
-        const res = (await bqApi(`${BASE}/queries/${jobId}?location=${LOCATION}&maxResults=1000`)) as Record<string, any>;
-        const rows = (res.rows ?? []).map((r: any) => decodeRow(res.schema?.fields ?? [], r));
-        return { jobId, billed, rows };
-      }
-      await new Promise((r) => setTimeout(r, 1500));
-    }
-  };
-
-  const tsBounds = await readBlockTimestampsViaRpc(fromBlock, toBlock);
-  const tsPredicate = tsBounds
-    ? `\n        AND timestamp BETWEEN TIMESTAMP_SECONDS(${Math.max(0, tsBounds.loSec - 3600)}) AND TIMESTAMP_SECONDS(${tsBounds.hiSec + 3600})`
-    : "";
-  const hdrSql = `WITH h AS (
-      SELECT number AS block_number, LOWER(\`hash\`) AS block_hash, LOWER(parent_hash) AS parent_hash,
-             timestamp AS block_time, transaction_count AS txs
-      FROM \`bigquery-public-data.crypto_ethereum.blocks\`
-      WHERE number BETWEEN ${fromBlock} AND ${toBlock}${tsPredicate}
-    ), ordered AS (
-      SELECT h.*, LAG(block_hash) OVER (ORDER BY block_number ASC) AS prev_hash
-      FROM h
-    )
-    SELECT MIN(block_number) AS fromBlock,
-           MAX(block_number) AS toBlock,
-           COUNT(*) AS blockCount,
-           COUNTIF(block_number > ${fromBlock} AND parent_hash IS DISTINCT FROM prev_hash) AS brokenLinks,
-           ARRAY_AGG(block_hash ORDER BY block_number DESC LIMIT 1)[SAFE_OFFSET(0)] AS headHash,
-           FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E6SZ', MIN(block_time), 'UTC') AS firstTime,
-           FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E6SZ', MAX(block_time), 'UTC') AS lastTime,
-           CAST(SUM(txs) AS STRING) AS transactions,
-           TO_JSON_STRING(ARRAY(SELECT AS STRUCT block_number AS block, block_hash AS \`hash\` FROM h WHERE txs = 0 ORDER BY block_number)) AS emptyJson
-    FROM ordered`;
-
-  const hdrRes = await runBqJob(hdrSql, `hdr_${fromBlock}_${toBlock}`, 16n * 2n ** 30n);
-  const hr = hdrRes.rows[0] as Record<string, unknown>;
-  assert.equal(Number(hr.blockCount), toBlock - fromBlock + 1, `missing block headers in ${fromBlock}..${toBlock}`);
-  assert.equal(Number(hr.brokenLinks), 0, `parent_hash continuity failed inside ${fromBlock}..${toBlock}`);
-
-  const stepWin = checkTraceWindow({
-    chainId: 1,
-    fromBlock: Number(hr.fromBlock),
-    toBlock: Number(hr.toBlock),
-    firstTime: hr.firstTime,
-    lastTime: hr.lastTime,
-    headHash: hr.headHash,
-    transactions: hr.transactions,
-  }) as TraceWindow;
-  const emptyBlocks = JSON.parse(String(hr.emptyJson)) as Array<{ block: number; hash: string }>;
-
-  const segId = `base-${fromBlock}-${toBlock}`;
-  const segUriPrefix = joinUri(windowStoreUri, segId);
-  const rawSourceSql = renderSelectorTraceSourceSql({ window: stepWin }) as string;
-  const withIdx = rawSourceSql.indexOf("WITH header_base AS (");
-  assert(withIdx > 0, "expected `WITH header_base AS (` in renderSelectorTraceSourceSql");
-  const udfHeader = rawSourceSql.slice(0, withIdx);
-  const selectQuery = rawSourceSql.slice(withIdx);
-
-  const exportSql = `${udfHeader}EXPORT DATA OPTIONS (
-  uri = '${segUriPrefix}/part-*.parquet',
-  format = 'PARQUET',
-  compression = 'ZSTD',
-  overwrite = true
-) AS
-${selectQuery};`;
-
-  console.error(
-    `[sql-ready-builder] Exporting historical blocks ${fromBlock}..${toBlock} (${stepWin.transactions} txs) from BigQuery -> ${segUriPrefix}/ ...`,
+  throw new Error(
+    `BIGQUERY_PROHIBITED: Requested window ${fromBlock}..${toBlock} is outside GCS Parquet store ${primaryStoreUri} (${primaryWindowLabel || "unknown"}). Direct BigQuery queries from sql-ready-builder are disabled project-wide; update the GCS Parquet source store explicitly via sync-parquet-source (MEV_ALLOW_BIGQUERY_PARQUET_SYNC=1) first.`,
   );
-  const expRes = await runBqJob(exportSql, `export_${fromBlock}_${toBlock}`, maxBytes);
-  const exportedShards = await gcsListParquetShards(segUriPrefix);
-  assert(exportedShards.length > 0, `no exported Parquet shards found under ${segUriPrefix}`);
+}
 
-  const shardsSql = "[" + exportedShards.map((u) => `'${u.replaceAll("'", "''")}'`).join(",") + "]";
-  const colabIdxRes = await runColabA100DqlJob({
-    payload: {
-      kind: "sql",
-      name: `parquet-index ${segId}`,
-      shardUris: exportedShards,
-      fromBlock,
-      toBlock,
-      sql: `SELECT
-  regexp_extract(file_name, '[^/]+$') AS file,
-  CAST(MIN(CAST(stats_min_value AS BIGINT)) AS BIGINT) AS minBlock,
-  CAST(MAX(CAST(stats_max_value AS BIGINT)) AS BIGINT) AS maxBlock,
-  CAST(SUM(num_values) AS BIGINT) AS rows
-FROM parquet_metadata(${shardsSql})
-WHERE path_in_schema = 'block_number'
-GROUP BY 1
-ORDER BY 2, 3, 1`,
-    },
-    getGcsToken: (force) => getGcsBearerToken(force),
+export interface ParquetStoreBounds {
+  readonly storeUri: string;
+  readonly fromBlock: number;
+  readonly toBlock: number;
+}
+
+/** Read-only helper returning the primary GCS Parquet store's canonical block range ($0 BigQuery). */
+export async function getPrimaryParquetStoreBounds(
+  parquetStoreUri = DEFAULT_PARQUET_STORE_URI,
+): Promise<ParquetStoreBounds> {
+  const manifest = await readParquetStoreManifest(parquetStoreUri);
+  return Object.freeze({
+    storeUri: parquetStoreUri,
+    fromBlock: manifest.window.fromBlock,
+    toBlock: manifest.window.toBlock,
   });
+}
 
-  const idxEntries: ParquetShardEntry[] = (
-    colabIdxRes.stages.flatMap((s) => s.rows ?? []) as Array<Record<string, unknown>>
-  ).map((r) => ({
-    file: String(r.file),
-    minBlock: Number(r.minBlock),
-    maxBlock: Number(r.maxBlock),
-    rows: Number(r.rows),
-  }));
-  const exportedRows = idxEntries.reduce((acc, e) => acc + BigInt(e.rows), 0n);
-  assert.equal(
-    exportedRows.toString(),
-    stepWin.transactions,
-    `exported Parquet row count (${exportedRows}) != expected (${stepWin.transactions})`,
-  );
+let cachedDiscoveryRulesDigest: string | undefined;
 
-  const idxBytes = Buffer.from(JSON.stringify(idxEntries, null, 2) + "\n", "utf8");
-  const indexUri = joinUri(segUriPrefix, "_shard-index.json");
-  const indexSha256 = sha256(idxBytes);
-  await gcsPutBytes(indexUri, idxBytes);
-
-  const segMeta: ParquetSegmentMeta = {
-    id: segId,
-    uriPrefix: segUriPrefix,
-    indexUri,
-    indexSha256,
-    fromBlock,
-    toBlock,
-    firstTime: stepWin.firstTime,
-    lastTime: stepWin.lastTime,
-    headHash: stepWin.headHash,
-    transactions: stepWin.transactions,
-    fileCount: idxEntries.length,
-    source: {
-      kind: "crypto_ethereum-direct-parquet-export",
-      exportJobId: expRes.jobId,
-      bytesBilled: expRes.billed.toString(),
-    },
-  };
-  const windowManifest: ParquetStoreManifest = {
-    format: "ethereum-parquet-trace-store/v1",
+/**
+ * Compute a deterministic digest of the active live selector discovery SQL + rule set
+ * so shared 7,200-block Ready packages auto-namespace cleanly whenever discovery rules change.
+ */
+export async function computeCurrentDiscoveryRulesDigest(): Promise<string> {
+  if (cachedDiscoveryRulesDigest !== undefined) return cachedDiscoveryRulesDigest;
+  const { renderIndependentTraceEdges } = await importRepoScript("independent-trace-edges.mjs");
+  const dummyWindow: TraceWindow = {
     chainId: 1,
-    storeUri: windowStoreUri,
-    window: stepWin,
-    empty: emptyBlocks,
-    segments: [segMeta],
-    updatedAt: new Date().toISOString().replace("Z", "000Z"),
+    fromBlock: 1,
+    toBlock: 1,
+    firstTime: "2020-01-01T00:00:00.000000Z",
+    lastTime: "2020-01-01T00:00:00.000000Z",
+    headHash: `0x${"0".repeat(64)}`,
+    transactions: "0",
   };
-  await gcsPutBytes(manifestUri, JSON.stringify(windowManifest, null, 2) + "\n");
+  const sql = (await renderIndependentTraceEdges(dummyWindow, {
+    liveSelectorsOnly: true,
+    fixedSource: { snapshotAt: "2020-01-01T00:00:00.000000Z" },
+    familyDiscovery: 2,
+  })) as string;
+  cachedDiscoveryRulesDigest = sha256(sql).slice(0, 12);
+  return cachedDiscoveryRulesDigest;
+}
 
-  return { storeUri: windowStoreUri, manifest: windowManifest };
+export async function loadSharedReady7200Pool(options?: {
+  readonly poolRoot?: string;
+  readonly windowBlocks?: number;
+}): Promise<{
+  readonly versionDir: string;
+  readonly rulesDigest: string;
+  readonly entries: ReadyPackageRef[];
+}> {
+  const poolRoot = resolve(
+    options?.poolRoot ?? process.env.MEV_SHARED_READY_7200_DIR ?? DEFAULT_SHARED_READY_7200_ROOT,
+  );
+  const windowBlocks = options?.windowBlocks ?? SHARED_READY_WINDOW_BLOCKS;
+  const rulesDigest = await computeCurrentDiscoveryRulesDigest();
+  const versionDir = join(poolRoot, `v-${rulesDigest}`);
+  await mkdir(versionDir, { recursive: true, mode: 0o700 });
+
+  const entries: ReadyPackageRef[] = [];
+  const dirents = await readdir(versionDir, { withFileTypes: true });
+  for (const dirent of dirents) {
+    if (!dirent.isDirectory() || dirent.name.startsWith(".")) continue;
+    const subdirPath = join(versionDir, dirent.name);
+    if (!existsSync(join(subdirPath, "sql-live-input.json"))) continue;
+    try {
+      const ref = await verifyReadyPackage(subdirPath, { readyRoot: versionDir });
+      if (ref.toBlock - ref.fromBlock + 1 <= windowBlocks) {
+        entries.push(ref);
+      }
+    } catch {
+      // Skip incomplete or corrupt cached directory
+    }
+  }
+  entries.sort((a, b) => b.toBlock - a.toBlock);
+  return { versionDir, rulesDigest, entries };
+}
+
+export async function ensureSharedReady7200Window(input: {
+  readonly fromBlock: number;
+  readonly toBlock: number;
+  readonly poolRoot?: string;
+  readonly strictMaxToBlock?: number;
+  readonly parquetStoreUri?: string;
+}): Promise<ReadyPackageRef> {
+  const poolRoot = resolve(
+    input.poolRoot ?? process.env.MEV_SHARED_READY_7200_DIR ?? DEFAULT_SHARED_READY_7200_ROOT,
+  );
+  const rulesDigest = await computeCurrentDiscoveryRulesDigest();
+  const versionDir = join(poolRoot, `v-${rulesDigest}`);
+  await mkdir(versionDir, { recursive: true, mode: 0o700 });
+
+  const subDirName = `r-${input.fromBlock}-${input.toBlock}`;
+  const targetDir = join(versionDir, subDirName);
+  if (existsSync(join(targetDir, "sql-live-input.json"))) {
+    return verifyReadyPackage(targetDir, {
+      readyRoot: versionDir,
+      strictMaxToBlock: input.strictMaxToBlock,
+    });
+  }
+
+  // Clean up any leftover failed/incomplete attempt before building atomically.
+  await rm(targetDir, { recursive: true, force: true });
+  await rm(join(versionDir, `.stage-${subDirName}`), { recursive: true, force: true });
+
+  return buildSqlReadyPackage({
+    window: { fromBlock: input.fromBlock, toBlock: input.toBlock },
+    outReadyRoot: versionDir,
+    subDirName,
+    strictMaxToBlock: input.strictMaxToBlock,
+    parquetStoreUri: input.parquetStoreUri,
+  });
 }
 
 /**
@@ -664,7 +500,7 @@ export async function buildSqlReadyPackage(
     { renderSqlFundingSources },
     { assertTraceFundingCoverage, splitSqlFundingRows },
     { renderIndependentTraceEdges },
-    { enabledDiscoveryDefinitions },
+    { enabledEdgeDiscoveryDefinitions },
     { exportIndependentLive },
   ] = await Promise.all([
     importRepoScript("selector-trace-store.mjs"),
@@ -733,7 +569,7 @@ export async function buildSqlReadyPackage(
       winTo: canonicalWindow.toBlock,
     });
 
-    const selectors = (enabledDiscoveryDefinitions() as Array<{ selector: string }>).map(
+    const selectors = (enabledEdgeDiscoveryDefinitions() as Array<{ selector: string }>).map(
       (d) => d.selector,
     );
     const edgeSql = (await renderIndependentTraceEdges(canonicalWindow, {

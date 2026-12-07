@@ -46,6 +46,11 @@
       "id": "unwrap-fps",
       "tokenIn": "$target",
       "tokenOut": "function FPS1() view returns (address)"
+    },
+    {
+      "id": "unwrap-vending-machine",
+      "tokenIn": "function tToken() view returns (address)",
+      "tokenOut": "function wrappedToken() view returns (address)"
     }
   ]
 }

@@ -128,9 +128,17 @@ ORDER BY selector,poolAddress,poolId,tokenIn,tokenOut;`;
 async function main() {
   const {values:v} = parseArgs({options:{window:{type:'string'},out:{type:'string'},'sql-only':{type:'boolean'},
     'live-selectors-only':{type:'boolean',default:false},'snapshot-at':{type:'string'},'max-bytes':{type:'string'},
-    'parquet-store':{type:'string'}}});
+    'parquet-store':{type:'string'},selectors:{type:'string'},'verify-no-regression':{type:'string'}}});
   const window = v.window ? JSON.parse(readFileSync(v.window)) : ready21Window;
   const liveSelectorsOnly = v['live-selectors-only'], asOf=v['snapshot-at'];
+  const explicitSelectors = v.selectors !== undefined
+    ? [...new Set(v.selectors.split(',').map(s => s.trim().toLowerCase()).filter(Boolean))].sort()
+    : null;
+  if (explicitSelectors !== null) {
+    assert(explicitSelectors.length > 0, 'empty --selectors');
+    for (const selector of explicitSelectors) assert.match(selector, /^0x[0-9a-f]{8}$/);
+  }
+  const filterBySelectors = liveSelectorsOnly || explicitSelectors !== null;
   const maximumBytesBilled=v['max-bytes']??String(16*2**30);
   assert(/^[1-9][0-9]{0,18}$/.test(maximumBytesBilled)&&BigInt(maximumBytesBilled)<=9223372036854775807n,'invalid positive --max-bytes ceiling');
   if (v['sql-only']) {
@@ -143,29 +151,29 @@ async function main() {
   if(asOf!==undefined)fixedTraceRead(window,asOf); // reject malformed explicit pins early
   const {DEFAULT_PARQUET_STORE_URI,verifyParquetStoreCoverage,runParquetCombinedEdgesAndCensus,withColabA100AutoSession}=await import('../listener/src/searcher/parquet-trace-engine.ts');
   const {augmentSqlWithHookDataState,mergeSelectorTxCounts}=await import('../listener/src/searcher/sql-incremental-window-cli.ts');
-  const {enabledDiscoveryDefinitions}=await import('./selector-live-conversions.mjs');
+  const {enabledEdgeDiscoveryDefinitions}=await import('./selector-live-conversions.mjs');
   const storeUri=v['parquet-store']??DEFAULT_PARQUET_STORE_URI;
-  const selectors=liveSelectorsOnly?enabledDiscoveryDefinitions().map(d=>d.selector):[];
+  const selectors=explicitSelectors ?? (liveSelectorsOnly?enabledEdgeDiscoveryDefinitions().map(d=>d.selector):[]);
   const t0=Date.now();
   const scoped=await withColabA100AutoSession(async()=>{
     const pinned=await verifyParquetStoreCoverage({storeUri,targetWindow:window});
     assert(pinned?.snapshotAt&&pinned.coverage,'independent discovery requires proven fixed trace coverage');
     const snapshotAt=asOf??pinned.snapshotAt;
-    const sql=await renderIndependentTraceEdges(window,{liveSelectorsOnly,fixedSource:{snapshotAt}});
+    const sql=await renderIndependentTraceEdges(window,{liveSelectorsOnly:filterBySelectors,fixedSource:{snapshotAt}});
     mkdirSync(dir,{recursive:true});
     writeFileSync(join(dir,'query.sql'),sql,{flag:'wx'});
     const jobId='parquet_edges_'+window.fromBlock+'_'+window.toBlock+'_'+sha(sql).slice(0,16);
     console.error(jobId);
-    const augmentedEdgeSql=augmentSqlWithHookDataState(sql,liveSelectorsOnly?selectors:undefined);
+    const augmentedEdgeSql=augmentSqlWithHookDataState(sql,filterBySelectors?selectors:undefined);
     const pqRes=await runParquetCombinedEdgesAndCensus({
       storeUri,
       augmentedEdgeSql,
       selectors,
-      allSelectors:!liveSelectorsOnly,
+      allSelectors:!filterBySelectors,
       includePhysicalExclusion:false,
       winFrom:window.fromBlock,
       winTo:window.toBlock,
-      mergeCensus:(prior,delta,limit)=>liveSelectorsOnly
+      mergeCensus:(prior,delta,limit)=>filterBySelectors
         ? mergeSelectorTxCounts({selectors,prior,delta,maxUncoveredTargets:limit})
         : {},
     });
@@ -176,13 +184,56 @@ async function main() {
   const edges=pqRes.edges.map(({hookDataState:_h,...rest})=>rest);
   const bytes=JSON.stringify(edges,null,2)+'\n';
   writeFileSync(join(dir,'edges.json'),bytes,{flag:'wx'});
-  const summary={window,familyDiscoveryVersion:2,sourceSnapshotAt:snapshotAt,sourceCoverage:pinned.coverage,sourceCoverageJobId:pinned.jobId,jobId,storeUri,maximumBytesBilled,sqlSha256:sha(sql),edgesSha256:sha(bytes),total:edges.length,liveSelectorsOnly,
+  const summary={window,familyDiscoveryVersion:2,sourceSnapshotAt:snapshotAt,sourceCoverage:pinned.coverage,sourceCoverageJobId:pinned.jobId,jobId,storeUri,maximumBytesBilled,sqlSha256:sha(sql),edgesSha256:sha(bytes),total:edges.length,liveSelectorsOnly:filterBySelectors,
+    ...(explicitSelectors ? {targetSelectors:explicitSelectors} : {}),
     observations:edges.reduce((count,e)=>count+Number(e.observations),0),
     bytesBilled:'0',
     elapsedMs:Date.now()-t0,
     ...(colabSession?{colabSession}:{})};
+  let totalLost=0;
+  if (v['verify-no-regression']) {
+    const baselinePath=resolve(v['verify-no-regression']);
+    const baselineAll=JSON.parse(readFileSync(baselinePath,'utf8'));
+    assert(Array.isArray(baselineAll),`Baseline edges file must contain a JSON array: ${baselinePath}`);
+    const edgeKey=e=>[e.selector,e.poolAddress,e.poolId??'',e.tokenIn,e.tokenOut].map(x=>String(x).toLowerCase()).join('\t');
+    const selSet=filterBySelectors?new Set(selectors.map(s=>s.toLowerCase())):null;
+    const scopedBaseline=selSet?baselineAll.filter(e=>selSet.has(String(e.selector).toLowerCase())):baselineAll;
+    const baseBySel=new Map();
+    const newBySel=new Map();
+    const allSels=new Set(selSet??[]);
+    for (const e of scopedBaseline) {
+      const sel=String(e.selector).toLowerCase();
+      allSels.add(sel);
+      if (!baseBySel.has(sel)) baseBySel.set(sel,new Map());
+      baseBySel.get(sel).set(edgeKey(e),e);
+    }
+    for (const e of edges) {
+      const sel=String(e.selector).toLowerCase();
+      allSels.add(sel);
+      if (!newBySel.has(sel)) newBySel.set(sel,new Map());
+      newBySel.get(sel).set(edgeKey(e),e);
+    }
+    const perSelector={};
+    let totalAdded=0;
+    for (const sel of [...allSels].sort()) {
+      const bMap=baseBySel.get(sel)??new Map();
+      const nMap=newBySel.get(sel)??new Map();
+      const lost=[],added=[];
+      for (const k of bMap.keys()) if (!nMap.has(k)) lost.push(k);
+      for (const k of nMap.keys()) if (!bMap.has(k)) added.push(k);
+      totalLost+=lost.length;
+      totalAdded+=added.length;
+      perSelector[sel]={baselineCount:bMap.size,newCount:nMap.size,lostCount:lost.length,addedCount:added.length,sampleLost:lost.slice(0,10),sampleAdded:added.slice(0,10)};
+    }
+    const regressionReport={baselinePath,baselineTotal:baselineAll.length,scopedBaselineTotal:scopedBaseline.length,newTotal:edges.length,lostCount:totalLost,addedCount:totalAdded,perSelector};
+    writeFileSync(join(dir,'regression-diff.json'),JSON.stringify(regressionReport,null,2)+'\n',{flag:'wx'});
+    summary.regressionDiff={scopedBaselineTotal:scopedBaseline.length,newTotal:edges.length,lostCount:totalLost,addedCount:totalAdded};
+  }
   writeFileSync(join(dir,'manifest.json'),JSON.stringify(summary,null,2)+'\n',{flag:'wx'});
   console.log(JSON.stringify(summary));
+  if (v['verify-no-regression']) {
+    assert.equal(totalLost,0,`Regression detected: lost ${totalLost} baseline edge(s); see ${join(dir,'regression-diff.json')}`);
+  }
 }
 if (process.argv[1] && import.meta.url===pathToFileURL(resolve(process.argv[1])).href)
   main().catch(e=>{console.error(e.message);process.exitCode=1;});

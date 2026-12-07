@@ -25,6 +25,7 @@
         "notFrom": "$zero",
         "to": "$target",
         "amount": "$amountIn",
+        "tolerance": "2",
         "allowNativeEth": true
       },
       "out": {
@@ -33,6 +34,7 @@
         "from": "$target",
         "notTo": "$zero",
         "amount": "$amountOut",
+        "tolerance": "2",
         "allowNativeEth": true,
         "ethOutMode": "uniqueChildExact",
         "ethExcludeWeth": true

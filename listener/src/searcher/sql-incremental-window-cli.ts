@@ -13,10 +13,12 @@ import {
   DEFAULT_PARQUET_STORE_URI,
   getGcsBearerToken,
   readParquetStoreManifest,
+  resolveBigQuerySyncWindowFromDays,
   resolveTraceWindowFromParquetStore,
   runParquetCombinedEdgesAndCensus,
   runParquetFundingSources,
   syncParquetTraceStore,
+  syncParquetTraceStoreThroughBlock,
   verifyParquetStoreCoverage,
   withColabA100AutoSession,
   type ColabSessionReceipt,
@@ -189,70 +191,6 @@ interface TraceWindow {
   readonly lastTime: string;
   readonly headHash: string;
   readonly transactions: string;
-}
-
-async function resilientGoogleApi(): Promise<(url: string, opts?: Record<string, any>) => Promise<any>> {
-  try {
-    const { googleApi } = await importScriptModule("selector-query-client.mjs");
-    return googleApi();
-  } catch {
-    return async (url: string, { headers = {}, allowStatus, bytes = false, timeoutMs = 20_000, ...options } = {}) => {
-      const token = getGcsBearerToken();
-      const r = await fetch(url, {
-        ...options,
-        headers: { ...headers, Authorization: `Bearer ${token}` },
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-      if (r.status === allowStatus) {
-        await r.body?.cancel();
-        return null;
-      }
-      if (r.ok) return bytes ? Buffer.from(await r.arrayBuffer()) : r.json();
-      const err = await r.json().catch(() => ({}));
-      throw new Error("Google query service: " + String(err.error?.message ?? r.status).slice(0, 600));
-    };
-  }
-}
-
-async function resolveWindowFromDays(
-  fromDay: string,
-  throughDay: string,
-  capBytes: bigint,
-): Promise<TraceWindow> {
-  const dayRe = /^\d{4}-\d\d-\d\d$/;
-  assert(dayRe.test(fromDay) && dayRe.test(throughDay) && fromDay <= throughDay, "use inclusive YYYY-MM-DD dates (Asia/Shanghai)");
-  const { checkTraceWindow, traceQuery } = await importScriptModule("selector-trace-store.mjs");
-  const api = await resilientGoogleApi();
-  const sql = `WITH h AS (
-    SELECT number AS block_number, LOWER(\`hash\`) AS block_hash, timestamp AS block_time, transaction_count AS txs
-    FROM \`bigquery-public-data.crypto_ethereum.blocks\`
-    WHERE timestamp >= TIMESTAMP(DATE '${fromDay}', 'Asia/Shanghai')
-      AND timestamp < TIMESTAMP(DATE_ADD(DATE '${throughDay}', INTERVAL 1 DAY), 'Asia/Shanghai')
-  )
-  SELECT MIN(block_number) AS fromBlock,
-         MAX(block_number) AS toBlock,
-         ARRAY_AGG(block_hash ORDER BY block_number DESC LIMIT 1)[SAFE_OFFSET(0)] AS headHash,
-         FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E6SZ', MIN(block_time), 'UTC') AS firstTime,
-         FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E6SZ', MAX(block_time), 'UTC') AS lastTime,
-         CAST(SUM(txs) AS STRING) AS transactions
-  FROM h`;
-  const res = await traceQuery(api, sql, Math.min(Number(capBytes), Number(16n * 2n ** 30n)), "wanted_window", { limit: 1 });
-  const row = res.rows[0];
-  const w = checkTraceWindow({
-    ...row,
-    chainId: 1,
-    fromBlock: Number(row.fromBlock),
-    toBlock: Number(row.toBlock),
-  }) as TraceWindow;
-  const firstMs = Date.parse(`${fromDay}T00:00:00+08:00`);
-  const endMs = Date.parse(`${throughDay}T00:00:00+08:00`) + 86_400_000;
-  assert(
-    endMs < Date.now() &&
-      Date.parse(w.firstTime) - firstMs < 5 * 60_000 &&
-      endMs - Date.parse(w.lastTime) < 5 * 60_000,
-    "date range is not fully indexed in bigquery-public-data.crypto_ethereum.blocks",
-  );
-  return w;
 }
 
 export interface SelectorTxCensusUncoveredTarget {
@@ -1706,7 +1644,7 @@ export async function runSqlIncrementalCliSubcommand(
     console.log(
       [
         "Usage:",
-        "  parquet-dql-cli.ts sync-parquet-source [--window FILE | --from-day YYYY-MM-DD --through-day YYYY-MM-DD | --through-yesterday] [--parquet-store URI] [--max-bytes N]",
+        "  parquet-dql-cli.ts sync-parquet-source [--to-block N | --window FILE | --from-day YYYY-MM-DD --through-day YYYY-MM-DD | --through-yesterday] [--parquet-store URI] [--max-bytes N]",
         "  parquet-dql-cli.ts incremental-export --prior-export-dir DIR --out-dir DIR [--window FILE | --from-block N --to-block M | --from-day YYYY-MM-DD --through-day YYYY-MM-DD | --through-yesterday] [--parquet-store URI] [--max-bytes N] [--all-enabled-selectors]",
       ].join("\n"),
     );
@@ -1751,13 +1689,23 @@ export async function runSqlIncrementalCliSubcommand(
       const m = await readParquetStoreManifest(parquetStoreUri);
       const fromDay = toShanghaiDateStr(m.window.firstTime);
       const throughDay = yesterdayShanghaiDate();
-      return resolveWindowFromDays(fromDay, throughDay, maxBytes);
+      return resolveBigQuerySyncWindowFromDays({
+        storeUri: parquetStoreUri,
+        fromDay,
+        throughDay,
+        capBytes: maxBytes,
+      });
     }
     assert(
       values["from-day"] && values["through-day"],
       "specify --window FILE, --through-yesterday, or --from-day YYYY-MM-DD --through-day YYYY-MM-DD",
     );
-    return resolveWindowFromDays(values["from-day"], values["through-day"], maxBytes);
+    return resolveBigQuerySyncWindowFromDays({
+      storeUri: parquetStoreUri,
+      fromDay: values["from-day"],
+      throughDay: values["through-day"],
+      capBytes: maxBytes,
+    });
   };
 
   const resolveExportTargetWindow = async (): Promise<TraceWindow> => {
@@ -1797,6 +1745,25 @@ export async function runSqlIncrementalCliSubcommand(
   };
 
   if (subcommand === "sync-parquet-source") {
+    if (values["to-block"] !== undefined) {
+      assert(
+        !values.window &&
+          !values["from-block"] &&
+          !values["from-day"] &&
+          !values["through-day"] &&
+          !values["through-yesterday"],
+        "--to-block in sync-parquet-source cannot be combined with other window flags",
+      );
+      assert(/^\d+$/.test(values["to-block"]), `invalid --to-block: ${values["to-block"]}`);
+      const targetToBlock = Number(values["to-block"]);
+      const result = await syncParquetTraceStoreThroughBlock({
+        storeUri: parquetStoreUri,
+        targetToBlock,
+        maxBytes,
+      });
+      console.log(JSON.stringify(result, null, 2));
+      return;
+    }
     const targetWindow = await resolveSyncTargetWindow();
     const result = await syncParquetTraceStore({
       storeUri: parquetStoreUri,

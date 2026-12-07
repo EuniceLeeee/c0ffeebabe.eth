@@ -1,0 +1,55 @@
+{
+  "format": "selector-program/v1",
+  "id": "unwrap-vending-machine",
+  "route": {
+    "protocolAction": "unwrap"
+  },
+  "checks": [
+    {
+      "assert": {
+        "op": "not",
+        "args": [
+          {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenIn",
+              "$descriptor.target"
+            ]
+          }
+        ]
+      },
+      "error": "vending-machine unwrap requires external tokenIn"
+    }
+  ],
+  "protectedAddresses": [
+    "$target",
+    "$route.tokenIn",
+    "$route.tokenOut"
+  ],
+  "callerOnlyError": "unwrap pays executor only",
+  "debitMaximum": {
+    "runtime": "amountIn"
+  },
+  "steps": [
+    {
+      "id": "convert",
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "verifyAllowance": true
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function unwrap(uint256)",
+        "args": [
+          {
+            "runtime": "amountIn"
+          }
+        ]
+      }
+    }
+  ],
+  "creditAccount": "$recipient",
+  "unchangedNative": true
+}

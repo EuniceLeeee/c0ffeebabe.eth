@@ -310,6 +310,7 @@ function resolveLeg(isInput, legSpec, node, allParsed, ev, prevEvIdx, boundIdx, 
   let chosen = null;
   let matchedTierCount = 0;
   for (const tier of tiers) {
+    const tierScope = tier.scope ?? scope;
     const candidates = [];
     for (const rec of allParsed) {
       if (tier.forbidZeroEmitter !== false && rec.token === ZERO_ADDRESS) continue;
@@ -321,9 +322,9 @@ function resolveLeg(isInput, legSpec, node, allParsed, ev, prevEvIdx, boundIdx, 
       if (boundIdx !== undefined && rec.log.idx >= boundIdx) continue;
 
       let scoped = null;
-      if (scope === 'subtree') {
+      if (tierScope === 'subtree') {
         if (!hasSubOwner(ctx, node, rec.log)) continue;
-      } else if (scope === 'sameSelectorExclusive') {
+      } else if (tierScope === 'sameSelectorExclusive') {
         scoped = scopeSameSelector(ctx, node, rec.log);
         if (!scoped) continue;
       }
@@ -334,7 +335,7 @@ function resolveLeg(isInput, legSpec, node, allParsed, ev, prevEvIdx, boundIdx, 
     matchedTierCount++;
     if (legSpec.exclusiveTiers && matchedTierCount > 1) return null;
     if (chosen) continue;
-    if (scope === 'sameSelectorExclusive') {
+    if (tierScope === 'sameSelectorExclusive') {
       const picked = pickSameSelectorScoped(candidates.map(c => ({ ...c.scoped, rec: c })));
       if (!picked) return null;
       chosen = { ...picked.rec, subOwners: picked.sub };
@@ -477,6 +478,11 @@ export function matchSettlement(node, spec, ctx) {
     if (ev && outLast !== undefined && outLast >= ev.idx) return null;
   } else if (spec.order === 'inBeforeOut') {
     if (inLast !== undefined && outFirst !== undefined && inLast >= outFirst) return null;
+  } else if (spec.order === 'outBeforeInBeforeEvent') {
+    const inFirst = inRes.logs.length > 0 ? inRes.logs[0].idx : undefined;
+    if (outLast !== undefined && inFirst !== undefined && outLast >= inFirst) return null;
+    if (ev && inLast !== undefined && inLast >= ev.idx) return null;
+    if (ev && outLast !== undefined && outLast >= ev.idx) return null;
   }
 
   if (inRes.subOwners && outRes.subOwners) {

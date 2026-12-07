@@ -1,0 +1,34 @@
+{
+  "format": "identity-options/v1",
+  "selector": "0x5c9c18e2",
+  "signature": "function exchange(address[11] _route, uint256[5][5] _swap_params, uint256 _amount, uint256 _min_dy, address[5] _pools) payable returns (uint256)",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_5C9C18E2_ENABLED"
+  },
+  "allowNativeToken": true,
+  "options": [
+    {
+      "id": "curve-router-v1-2",
+      "tokenIn": "$scope.tokenIn",
+      "tokenOut": "$scope.tokenOut",
+      "checks": [
+        {
+          "call": "function version() view returns (string)",
+          "equals": "1.2.0"
+        }
+      ]
+    },
+    {
+      "id": "curve-router-v1-1",
+      "tokenIn": "$scope.tokenIn",
+      "tokenOut": "$scope.tokenOut",
+      "checks": [
+        {
+          "call": "function version() view returns (string)",
+          "equals": "1.1.0"
+        }
+      ]
+    }
+  ]
+}

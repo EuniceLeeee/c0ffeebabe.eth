@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
-import { appendFile, mkdir, writeFile } from "node:fs/promises";
+import { appendFile, cp, mkdir, writeFile } from "node:fs/promises";
+import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
+import { createServer as createNetServer } from "node:net";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
@@ -47,6 +49,25 @@ function redactSecrets(text: string, rpcUrl?: string): string {
     .replace(/wss?:\/\/[^\s"'<>]+/g, "[WS_REDACTED]");
 }
 
+function parsePrefixTxIndices(raw: string | undefined): readonly number[] | undefined {
+  if (raw === undefined) return undefined;
+  const parts = raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  assert(parts.length > 0, "--prefix-tx-indices must contain at least one integer index");
+  const out: number[] = [];
+  let prev = -1;
+  for (const part of parts) {
+    assert(/^\d+$/.test(part), `Invalid tx index in --prefix-tx-indices: ${part}`);
+    const val = Number(part);
+    assert(Number.isSafeInteger(val) && val > prev, `--prefix-tx-indices must be strictly ascending: ${raw}`);
+    prev = val;
+    out.push(val);
+  }
+  return Object.freeze(out);
+}
+
 function parseSelectorCsv(raw: string | undefined): ReadonlySet<string> {
   if (!raw || !raw.trim()) return new Set();
   const out = new Set<string>();
@@ -81,7 +102,7 @@ async function seedIsolatedStateDir(input: {
   readonly targetStateDir: string;
   readonly targetContinuationDir: string;
   readonly anchorBlock: number;
-}): Promise<{ readonly seededContinuation: boolean; readonly rewoundToBlock?: number }> {
+}): Promise<{ readonly seededContinuation: boolean; readonly effectiveBlock?: number; readonly rewoundToBlock?: number }> {
   const src = resolve(input.sourceStateDir);
   assert(existsSync(src) && lstatSync(src).isDirectory(), `Seed state directory not found: ${src}`);
 
@@ -144,9 +165,9 @@ async function seedIsolatedStateDir(input: {
         head: cursor,
       },
     });
-    return { seededContinuation: true, rewoundToBlock: effectiveBlock };
+    return { seededContinuation: true, effectiveBlock, rewoundToBlock: effectiveBlock };
   }
-  return { seededContinuation: true };
+  return { seededContinuation: true, effectiveBlock };
 }
 
 const HELP_TEXT = [
@@ -155,6 +176,11 @@ const HELP_TEXT = [
   "Options:",
   "  --target-block <N>          Target block N (>= 3). Warms at N-2 and steps from N-1.",
   "  --through-block <M>         Optional inclusive end target block M >= N (steps N-1 .. M-1).",
+  "  --prefix-through-index <K>  Historical Backrun prefix mode on block N: warm at N-1 on mainnet,",
+  "                              materialize [tx_0 .. tx_K] on Anvil, then run stepBlock(N).",
+  "  --prefix-tx-indices <CSV>   Sparse Backrun prefix mode on block N: materialize ONLY the listed",
+  "                              ascending tx indices on Anvil (falls back to --prefix-through-index",
+  "                              if provided and sparse materialization fails).",
   "  --run-dir <DIR>             Isolated run root containing ready/, logs/, state/ (must not exist).",
   "  --ready-dir <DIR>           Copy an existing verified Ready package into <runDir>/ready/.",
   "  --seed-state-dir <DIR>      Copy an existing isolated state/ (continuation + caches) into <runDir>/state/.",
@@ -172,12 +198,422 @@ const HELP_TEXT = [
   "  --weth-input <ETH>          Fixed effective WETH sampling input (default 0.02).",
 ].join("\n");
 
+async function allocateFreeLocalPort(): Promise<number> {
+  return await new Promise<number>((resolvePort, reject) => {
+    const srv = createNetServer();
+    srv.unref();
+    srv.once("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close((err) => {
+        if (err) reject(err);
+        else resolvePort(port);
+      });
+    });
+  });
+}
+
+function createSemaphore(limit: number) {
+  let active = 0;
+  const waiters: Array<() => void> = [];
+  return async <T>(fn: () => Promise<T>): Promise<T> => {
+    if (active >= limit) {
+      await new Promise<void>((res) => waiters.push(res));
+    }
+    active++;
+    try {
+      return await fn();
+    } finally {
+      active--;
+      waiters.shift()?.();
+    }
+  };
+}
+
+async function postJsonRpc(rpcUrl: string, body: unknown, timeoutMs = 120_000): Promise<any> {
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const res = await fetch(rpcUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status} from RPC endpoint`);
+      }
+      return await res.json();
+    } catch (err) {
+      lastErr = err;
+      if (attempt < 3) {
+        await new Promise((r) => setTimeout(r, 200 * attempt));
+      }
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+}
+
+const ZERO_HASH = `0x${"0".repeat(64)}`;
+
+async function startPrefixRpcMux(input: {
+  readonly port: number;
+  readonly upstreamRpcUrl: string;
+  readonly anvilRpcUrl: string;
+  readonly prefixBlock: number;
+  readonly prefixBlockHash: string;
+  readonly prefixTxHashes?: ReadonlySet<string>;
+}): Promise<{ readonly server: HttpServer; revealPrefixBlock(): void }> {
+  const anchorHex = `0x${(input.prefixBlock - 1).toString(16)}`;
+  const prefixHexBare = `0x${input.prefixBlock.toString(16)}`;
+  const nextHexBare = `0x${(input.prefixBlock + 1).toString(16)}`;
+  const prefixHashLower = input.prefixBlockHash.toLowerCase();
+  const prefixTxHashSet = new Set(
+    input.prefixTxHashes ? [...input.prefixTxHashes].map((h) => h.toLowerCase()) : [],
+  );
+  const anvilSem = createSemaphore(4);
+  const ANVIL_CHUNK = 6;
+  let prefixRevealed = false;
+
+  // Foundry Anvil 1.7.x has two RPC serialization quirks on forked post-Merge
+  // mined blocks:
+  // 1) eth_simulateV1 with "latest" returns parentHash = 0x00..00.
+  // 2) anvil_setPrevRandao populates block.difficulty with prevrandao instead
+  //    of post-Merge "0x0", causing ethereumBlockActivityCoverage() to fail
+  //    closed and disable incremental sqlPoolPriceActivityScope.
+  // Patch ONLY verified local Anvil responses for our materialized prefixBlock
+  // so production eth-simulate-v1.ts and ethereum-block-activity.ts stay strict.
+  const patchAnvilPrefixResponse = (reqItem: any, resItem: any): void => {
+    if (!reqItem || !resItem) return;
+    if (reqItem.method === "eth_simulateV1") {
+      if (!Array.isArray(resItem.result) || resItem.result.length !== 1) return;
+      const b0 = resItem.result[0];
+      if (!b0 || typeof b0 !== "object" || b0.parentHash !== ZERO_HASH) return;
+      const simNum = typeof b0.number === "string" ? Number(BigInt(b0.number)) : NaN;
+      if (simNum === input.prefixBlock + 1) {
+        b0.parentHash = prefixHashLower;
+      }
+      return;
+    }
+    if (
+      (reqItem.method === "eth_getBlockByNumber" || reqItem.method === "eth_getBlockByHash") &&
+      resItem.result &&
+      typeof resItem.result === "object" &&
+      typeof resItem.result.hash === "string" &&
+      resItem.result.hash.toLowerCase() === prefixHashLower &&
+      resItem.result.difficulty !== "0x0"
+    ) {
+      resItem.result.difficulty = "0x0";
+    }
+  };
+
+  const isLatestTag = (tag: unknown): boolean =>
+    typeof tag === "string" && (tag.toLowerCase() === "latest" || tag.toLowerCase() === "pending");
+
+  const blockTagTargetsPrefix = (tag: unknown): boolean => {
+    if (tag === undefined || tag === null) return true;
+    if (typeof tag === "string") {
+      const lower = tag.toLowerCase();
+      return (
+        lower === "latest" ||
+        lower === "pending" ||
+        lower === prefixHexBare ||
+        lower === prefixHashLower ||
+        lower === nextHexBare
+      );
+    }
+    if (typeof tag === "object") {
+      const obj = tag as Record<string, unknown>;
+      if (typeof obj.blockHash === "string") {
+        return obj.blockHash.toLowerCase() === prefixHashLower;
+      }
+      if (typeof obj.blockNumber === "string") {
+        return blockTagTargetsPrefix(obj.blockNumber);
+      }
+    }
+    return false;
+  };
+
+  const rewriteLatestToAnchor = (item: any): any => {
+    if (!item || typeof item !== "object" || !Array.isArray(item.params)) return item;
+    const method = typeof item.method === "string" ? item.method : "";
+    const params = item.params;
+    if (
+      (method === "eth_getBlockByNumber" ||
+        method === "eth_getBlockReceipts" ||
+        method === "eth_getBlockTransactionCountByNumber") &&
+      isLatestTag(params[0])
+    ) {
+      return { ...item, params: [anchorHex, ...params.slice(1)] };
+    }
+    if (
+      (method === "eth_simulateV1" ||
+        method === "eth_call" ||
+        method === "eth_getBalance" ||
+        method === "eth_getCode" ||
+        method === "eth_getTransactionCount" ||
+        method === "eth_feeHistory") &&
+      isLatestTag(params[1])
+    ) {
+      return { ...item, params: [params[0], anchorHex, ...params.slice(2)] };
+    }
+    if (method === "eth_getStorageAt" && isLatestTag(params[2])) {
+      return { ...item, params: [params[0], params[1], anchorHex, ...params.slice(3)] };
+    }
+    if (method === "eth_getLogs" && params[0] && typeof params[0] === "object") {
+      const filter = params[0] as Record<string, unknown>;
+      if (isLatestTag(filter.fromBlock) || isLatestTag(filter.toBlock)) {
+        return {
+          ...item,
+          params: [
+            {
+              ...filter,
+              ...(isLatestTag(filter.fromBlock) ? { fromBlock: anchorHex } : {}),
+              ...(isLatestTag(filter.toBlock) ? { toBlock: anchorHex } : {}),
+            },
+            ...params.slice(1),
+          ],
+        };
+      }
+    }
+    return item;
+  };
+
+  const targetsAnvil = (item: any): boolean => {
+    if (!prefixRevealed) return false;
+    const method = typeof item?.method === "string" ? item.method : "";
+    const params = Array.isArray(item?.params) ? item.params : [];
+    if (method === "eth_blockNumber") return true;
+    // Inspect ONLY the base block-tag parameter so eth_simulateV1's
+    // params[0].blockStateCalls[0].blockOverrides.number (= source + 1)
+    // does not misroute historical anchorBlock calls to Anvil.
+    if (
+      method === "eth_simulateV1" ||
+      method === "eth_call" ||
+      method === "eth_getBalance" ||
+      method === "eth_getCode" ||
+      method === "eth_getTransactionCount" ||
+      method === "eth_feeHistory"
+    ) {
+      return blockTagTargetsPrefix(params[1]);
+    }
+    if (method === "eth_getStorageAt") {
+      return blockTagTargetsPrefix(params[2]);
+    }
+    if (
+      method === "eth_getBlockByNumber" ||
+      method === "eth_getBlockReceipts" ||
+      method === "eth_getBlockTransactionCountByNumber" ||
+      method === "eth_getTransactionByBlockNumberAndIndex"
+    ) {
+      return blockTagTargetsPrefix(params[0]);
+    }
+    if (
+      method === "eth_getBlockByHash" ||
+      method === "eth_getBlockTransactionCountByHash" ||
+      method === "eth_getTransactionByBlockHashAndIndex"
+    ) {
+      return typeof params[0] === "string" && params[0].toLowerCase() === prefixHashLower;
+    }
+    if (method === "eth_getLogs") {
+      const filter = params[0];
+      if (!filter || typeof filter !== "object") return true;
+      if (typeof filter.blockHash === "string") {
+        return filter.blockHash.toLowerCase() === prefixHashLower;
+      }
+      return blockTagTargetsPrefix(filter.toBlock) || blockTagTargetsPrefix(filter.fromBlock);
+    }
+    if (typeof params[0] === "string" && prefixTxHashSet.has(params[0].toLowerCase())) {
+      return true;
+    }
+    const paramsJson = JSON.stringify(params).toLowerCase();
+    return (
+      paramsJson.includes(prefixHashLower) ||
+      paramsJson.includes('"latest"') ||
+      paramsJson.includes('"pending"')
+    );
+  };
+
+  const forwardAnvil = async (items: readonly any[]): Promise<any[]> => {
+    const tasks: Promise<any[]>[] = [];
+    for (let i = 0; i < items.length; i += ANVIL_CHUNK) {
+      const chunk = items.slice(i, i + ANVIL_CHUNK);
+      tasks.push(
+        anvilSem(async () => {
+          const out = await postJsonRpc(input.anvilRpcUrl, chunk, 180_000);
+          const arr = Array.isArray(out) ? out : chunk.map(() => out);
+          for (let k = 0; k < chunk.length; k++) {
+            patchAnvilPrefixResponse(chunk[k], arr[k]);
+          }
+          return arr;
+        }),
+      );
+    }
+    const parts = await Promise.all(tasks);
+    return parts.flat();
+  };
+
+  const server = createHttpServer(async (req, res) => {
+    if (req.method !== "POST") {
+      res.writeHead(405).end();
+      return;
+    }
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    let parsed: any;
+    try {
+      parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    } catch {
+      res.writeHead(400, { "content-type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }));
+      return;
+    }
+    try {
+      if (Array.isArray(parsed)) {
+        const out = new Array(parsed.length);
+        const anvilItems: any[] = [];
+        const anvilIdx: number[] = [];
+        const upItems: any[] = [];
+        const upIdx: number[] = [];
+        for (let i = 0; i < parsed.length; i++) {
+          const item = parsed[i];
+          if (!prefixRevealed && item?.method === "eth_blockNumber") {
+            out[i] = { jsonrpc: "2.0", id: item.id ?? null, result: anchorHex };
+          } else if (!prefixRevealed) {
+            upItems.push(rewriteLatestToAnchor(item));
+            upIdx.push(i);
+          } else if (targetsAnvil(item)) {
+            anvilItems.push(item);
+            anvilIdx.push(i);
+          } else {
+            upItems.push(item);
+            upIdx.push(i);
+          }
+        }
+        const [anvilRes, upRes] = await Promise.all([
+          anvilItems.length > 0 ? forwardAnvil(anvilItems) : Promise.resolve([]),
+          upItems.length > 0 ? postJsonRpc(input.upstreamRpcUrl, upItems, 180_000) : Promise.resolve([]),
+        ]);
+        for (let j = 0; j < anvilIdx.length; j++) out[anvilIdx[j]!] = anvilRes[j];
+        const upArr = Array.isArray(upRes) ? upRes : upIdx.map(() => upRes);
+        for (let j = 0; j < upIdx.length; j++) out[upIdx[j]!] = upArr[j];
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(out));
+      } else if (!prefixRevealed && parsed?.method === "eth_blockNumber") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: parsed.id ?? null, result: anchorHex }));
+      } else if (!prefixRevealed) {
+        const reply = await postJsonRpc(input.upstreamRpcUrl, rewriteLatestToAnchor(parsed), 180_000);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(reply));
+      } else {
+        const toAnvil = targetsAnvil(parsed);
+        const reply = toAnvil
+          ? await anvilSem(() => postJsonRpc(input.anvilRpcUrl, parsed, 180_000))
+          : await postJsonRpc(input.upstreamRpcUrl, parsed, 180_000);
+        if (toAnvil) patchAnvilPrefixResponse(parsed, reply);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(reply));
+      }
+    } catch (err) {
+      const msg = redactSecrets(err instanceof Error ? err.message : String(err), input.upstreamRpcUrl);
+      res.writeHead(502, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        jsonrpc: "2.0",
+        id: Array.isArray(parsed) ? null : parsed?.id ?? null,
+        error: { code: -32000, message: msg },
+      }));
+    }
+  });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
+  server.requestTimeout = 300_000;
+
+  await new Promise<void>((resolveListen, reject) => {
+    server.once("error", reject);
+    server.listen(input.port, "127.0.0.1", () => resolveListen());
+  });
+  return {
+    server,
+    revealPrefixBlock() {
+      prefixRevealed = true;
+    },
+  };
+}
+
+function summarizeReplayEvents(
+  eventsPath: string,
+  allRecorded: readonly any[],
+): {
+  readonly bestSimGrossProfitWei: string;
+  readonly bestSubmittedNetEvWei: string;
+  readonly simPositiveCount: number;
+} {
+  let bestSim = 0n;
+  let simPositiveCount = 0;
+  let bestSubmittedNetEv = 0n;
+
+  for (const sub of allRecorded) {
+    try {
+      const gross = BigInt(sub?.expectedProfitEth ?? sub?.netProfit ?? "0");
+      if (gross > 0n) simPositiveCount++;
+      if (gross > bestSim) bestSim = gross;
+      let net = BigInt(sub?.netEvWei ?? sub?.netProfit ?? "0");
+      if (net === 0n && gross > 0n && sub?.gasUsed !== undefined && sub?.maxBaseFeePerGas !== undefined) {
+        const gasCost = BigInt(sub.gasUsed) * BigInt(sub.maxBaseFeePerGas);
+        const bribe = BigInt(sub?.bribeWei ?? "0");
+        const estNet = gross - gasCost - bribe;
+        if (estNet > 0n) net = estNet;
+      }
+      if (net > bestSubmittedNetEv) bestSubmittedNetEv = net;
+    } catch {
+      // Ignore malformed BigInt fields.
+    }
+  }
+
+  if (existsSync(eventsPath)) {
+    const lines = readFileSync(eventsPath, "utf8").split("\n");
+    for (const line of lines) {
+      if (!line) continue;
+      let ev: any;
+      try {
+        ev = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (
+        (ev?.type === "pipeline_dropped" && ev?.stage === "submit_gate") ||
+        (ev?.type === "simulation_result" && (ev?.success === true || ev?.ok === true))
+      ) {
+        try {
+          const val = BigInt(ev.expected_profit_eth ?? ev.simulated_profit ?? ev.net_profit ?? "0");
+          if (val > 0n) {
+            simPositiveCount++;
+            if (val > bestSim) bestSim = val;
+          }
+        } catch {
+          // Ignore malformed event amounts.
+        }
+      }
+    }
+  }
+
+  return {
+    bestSimGrossProfitWei: bestSim.toString(),
+    bestSubmittedNetEvWei: bestSubmittedNetEv.toString(),
+    simPositiveCount,
+  };
+}
+
 async function main(): Promise<void> {
   const { values } = parseArgs({
     options: {
       help: { type: "boolean" },
       "target-block": { type: "string" },
       "through-block": { type: "string" },
+      "prefix-through-index": { type: "string" },
+      "prefix-tx-indices": { type: "string" },
       "run-dir": { type: "string" },
       "ready-dir": { type: "string" },
       "seed-state-dir": { type: "string" },
@@ -202,11 +638,29 @@ async function main(): Promise<void> {
   }
 
   const targetBlock = parseSafeBlock(values["target-block"], "--target-block", 3);
+  const prefixThroughIndex =
+    values["prefix-through-index"] === undefined
+      ? undefined
+      : parseSafeBlock(values["prefix-through-index"], "--prefix-through-index", 0);
+  const prefixTxIndices = parsePrefixTxIndices(values["prefix-tx-indices"]);
+  const isPrefixReplay = prefixThroughIndex !== undefined || prefixTxIndices !== undefined;
   const throughBlock =
     values["through-block"] === undefined
       ? targetBlock
       : parseSafeBlock(values["through-block"], "--through-block", targetBlock);
-  const anchorBlock = targetBlock - 2;
+  if (isPrefixReplay) {
+    assert(
+      throughBlock === targetBlock,
+      "--prefix-through-index / --prefix-tx-indices require single-block replay (--through-block == --target-block)",
+    );
+  }
+  if (prefixThroughIndex !== undefined && prefixTxIndices !== undefined) {
+    assert(
+      prefixTxIndices[prefixTxIndices.length - 1]! <= prefixThroughIndex,
+      `--prefix-tx-indices max index ${prefixTxIndices[prefixTxIndices.length - 1]} exceeds --prefix-through-index ${prefixThroughIndex}`,
+    );
+  }
+  const anchorBlock = isPrefixReplay ? targetBlock - 1 : targetBlock - 2;
   const strictCutoff = values["strict-cutoff"] === true;
 
   const readySourceModes = [
@@ -243,10 +697,11 @@ async function main(): Promise<void> {
   const wethInput = values["weth-input"] ?? process.env.SEARCHER_BLOCKSCAN_EFFECTIVE_WETH_INPUT ?? "0.02";
   assert(/^\d+(?:\.\d{1,18})?$/.test(wethInput), `Invalid --weth-input: ${wethInput}`);
 
-  const rpcUrl =
+  const upstreamRpcUrl =
     process.env.SEARCHER_LIVE_RPC_URL ??
     process.env.MAINNET_RPC_URL ??
     readRpcUrlFromFile(values["rpc-file"] ?? DEFAULT_RPC_FILE);
+  let rpcUrl = upstreamRpcUrl;
 
   const runId = `${Date.now()}-${randomUUID().slice(0, 8)}`;
   const runDir = values["run-dir"]
@@ -271,7 +726,11 @@ async function main(): Promise<void> {
 
   const refreshSelectors = parseSelectorCsv(values["refresh-selectors"]);
   const seedStateDir = values["seed-state-dir"] ? resolve(values["seed-state-dir"]) : undefined;
-  let seededStateInfo: { readonly seededContinuation: boolean; readonly rewoundToBlock?: number } = {
+  let seededStateInfo: {
+    readonly seededContinuation: boolean;
+    readonly effectiveBlock?: number;
+    readonly rewoundToBlock?: number;
+  } = {
     seededContinuation: false,
   };
   if (seedStateDir !== undefined) {
@@ -323,12 +782,12 @@ async function main(): Promise<void> {
   process.env.SEARCHER_STARTUP_BATCH_HOT_ITEMS_PER_CALL ??= "10";
   process.env.SEARCHER_SOLVER_BATCH_PROBE ??= "1";
   process.env.SEARCHER_BLOCKSCAN_SOLVER_PARALLEL_COARSE ??= "0";
-  process.env.SEARCHER_BLOCKSCAN_STATE_RPC_BATCH_CONCURRENCY ??= "8";
-  process.env.SEARCHER_BLOCKSCAN_EXACT_RPC_BATCH_CONCURRENCY ??= "36";
-  process.env.SEARCHER_RPC_TRANSPORT_MAX_CONCURRENCY ??= "44";
+  process.env.SEARCHER_BLOCKSCAN_STATE_RPC_BATCH_CONCURRENCY ??= isPrefixReplay ? "4" : "8";
+  process.env.SEARCHER_BLOCKSCAN_EXACT_RPC_BATCH_CONCURRENCY ??= isPrefixReplay ? "6" : "36";
+  process.env.SEARCHER_RPC_TRANSPORT_MAX_CONCURRENCY ??= isPrefixReplay ? "10" : "44";
   process.env.SEARCHER_BLOCKSCAN_SOLVE_CONCURRENCY ??= "8";
-  process.env.SEARCHER_BLOCKSCAN_SOLVER_QUOTE_CONCURRENCY ??= "160";
-  process.env.SEARCHER_BLOCKSCAN_FINAL_SIM_CONCURRENCY ??= "8";
+  process.env.SEARCHER_BLOCKSCAN_SOLVER_QUOTE_CONCURRENCY ??= isPrefixReplay ? "16" : "160";
+  process.env.SEARCHER_BLOCKSCAN_FINAL_SIM_CONCURRENCY ??= isPrefixReplay ? "4" : "8";
   process.env.SEARCHER_BLOCKSCAN_SINGLE_FUNDING_ENABLED ??= "1";
   process.env.SEARCHER_BLOCKSCAN_ACTIVITY_MODE ??= "logs";
   process.env.SEARCHER_BLOCKSCAN_EFFECTIVE_WETH_INPUT = wethInput;
@@ -343,7 +802,7 @@ async function main(): Promise<void> {
   process.env.SEARCHER_RPC_THROTTLE_MAX_DELAY_MS ??= "8000";
   process.env.SEARCHER_BLOCKSCAN_STARTUP_PREWARM_BUDGET_MS ??= String(90 * 60 * 1000);
   process.env.SEARCHER_REVM_TIMEOUT_MS ??= "180000";
-  process.env.SEARCHER_BLOCKSCAN_STARTUP_CATCHUP_SOURCE = "rpc";
+  process.env.SEARCHER_BLOCKSCAN_STARTUP_CATCHUP_SOURCE ??= "rpc";
   process.env.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_ENABLED = seededStateInfo.seededContinuation
     ? "1"
     : "0";
@@ -420,7 +879,11 @@ async function main(): Promise<void> {
     { SelectorProgramBindingStore, withProgramBindingStore },
     {
       buildSqlReadyPackage,
+      ensureSharedReady7200Window,
+      getPrimaryParquetStoreBounds,
       importReadyPackageToIsolatedDir,
+      loadSharedReady7200Pool,
+      SHARED_READY_WINDOW_BLOCKS,
     },
     {
       assembleLiveBlockScanRuntime,
@@ -450,38 +913,272 @@ async function main(): Promise<void> {
   process.env.SEARCHER_READY_ROOT = dirs.readyDir;
   const strictMaxToBlock = strictCutoff ? anchorBlock : undefined;
 
-  // Stage 1 (SQL Module): Import or build the Ready package inside <runDir>/ready/package.
-  const readyRef = values["ready-dir"]
-    ? await importReadyPackageToIsolatedDir({
-        sourceReadyDir: resolve(values["ready-dir"]),
-        targetReadyRoot: dirs.readyDir,
-        subDirName: "package",
-        strictMaxToBlock,
-      })
-    : values["window-file"]
-      ? await buildSqlReadyPackage({
-          window: JSON.parse(readFileSync(resolve(values["window-file"]), "utf8")),
-          outReadyRoot: dirs.readyDir,
+  let anvilState: { stop(): void } | undefined;
+  let prefixMuxServer: HttpServer | undefined;
+  let revealPrefixBlock: (() => void) | undefined;
+  let prefixBlockHash: string | undefined;
+  let usedSparsePrefixIndices: readonly number[] | null = prefixTxIndices ?? null;
+
+  const serializeRpcTx = async (txObj: any, expectedHash: string): Promise<string> => {
+    try {
+      const txType = txObj?.type != null ? Number(BigInt(txObj.type)) : undefined;
+      if (txObj && txType !== 3 && txType !== 4 && txObj.r && txObj.s) {
+        const rebuilt = ethers.Transaction.from({
+          type: txType,
+          chainId: txObj.chainId != null ? BigInt(txObj.chainId) : 1n,
+          nonce: Number(BigInt(txObj.nonce ?? 0)),
+          gasLimit: txObj.gas != null ? BigInt(txObj.gas) : 0n,
+          gasPrice: txObj.gasPrice != null ? BigInt(txObj.gasPrice) : undefined,
+          maxFeePerGas: txObj.maxFeePerGas != null ? BigInt(txObj.maxFeePerGas) : undefined,
+          maxPriorityFeePerGas: txObj.maxPriorityFeePerGas != null ? BigInt(txObj.maxPriorityFeePerGas) : undefined,
+          to: txObj.to ?? null,
+          value: txObj.value != null ? BigInt(txObj.value) : 0n,
+          data: txObj.input ?? txObj.data ?? "0x",
+          accessList: txObj.accessList ?? undefined,
+          signature: {
+            r: txObj.r,
+            s: txObj.s,
+            ...(txObj.yParity != null
+              ? { yParity: Number(BigInt(txObj.yParity)) as 0 | 1 }
+              : txObj.v != null
+                ? { v: Number(BigInt(txObj.v)) }
+                : {}),
+          },
+        });
+        if (rebuilt.hash?.toLowerCase() === expectedHash.toLowerCase()) {
+          return rebuilt.serialized;
+        }
+      }
+    } catch {
+      // Fall back to archive eth_getRawTransactionByHash below.
+    }
+    const rawResp = await postJsonRpc(upstreamRpcUrl, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "eth_getRawTransactionByHash",
+      params: [expectedHash],
+    });
+    assert(
+      typeof rawResp?.result === "string" && rawResp.result.startsWith("0x"),
+      `Failed to resolve raw tx bytes for ${expectedHash}`,
+    );
+    return rawResp.result;
+  };
+
+  if (isPrefixReplay) {
+    const prefixBlock = targetBlock;
+    const prefixBlockTag = `0x${prefixBlock.toString(16)}`;
+    const [blockResp, receiptsResp] = await Promise.all([
+      postJsonRpc(upstreamRpcUrl, {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "eth_getBlockByNumber",
+        params: [prefixBlockTag, true],
+      }),
+      postJsonRpc(upstreamRpcUrl, {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "eth_getBlockReceipts",
+        params: [prefixBlockTag],
+      }),
+    ]);
+    const blockTxs = blockResp?.result?.transactions;
+    const receiptList = receiptsResp?.result;
+    const maxNeededIdx = prefixTxIndices
+      ? Math.max(prefixThroughIndex ?? -1, prefixTxIndices[prefixTxIndices.length - 1]!)
+      : prefixThroughIndex!;
+    assert(
+      Array.isArray(blockTxs) &&
+        Array.isArray(receiptList) &&
+        maxNeededIdx < receiptList.length &&
+        maxNeededIdx < blockTxs.length,
+      `Block ${prefixBlock} does not contain tx index ${maxNeededIdx}`,
+    );
+
+    const anvilPort = await allocateFreeLocalPort();
+    const muxPort = await allocateFreeLocalPort();
+    const anvilRpcUrl = `http://127.0.0.1:${anvilPort}`;
+    const { AnvilStateBackend } = await import("../shared/state/state-backend.js");
+    const backend = new AnvilStateBackend(upstreamRpcUrl, anvilRpcUrl, anvilPort);
+    anvilState = backend;
+    try {
+      let queued: string[] = [];
+      let prefixModeUsed: "sparse" | "full" | "full-fallback" = prefixTxIndices ? "sparse" : "full";
+      if (prefixTxIndices !== undefined) {
+        try {
+          const sparseTransactions: Array<{ rawTx: string; expectedHash: string }> = [];
+          const expectedSparseStatuses: number[] = [];
+          for (const idx of prefixTxIndices) {
+            const txObj = blockTxs[idx];
+            const expectedHash = String(txObj?.hash ?? "").toLowerCase();
+            assert(/^0x[0-9a-f]{64}$/.test(expectedHash), `Missing tx hash at ${prefixBlock}#${idx}`);
+            const rawTx = await serializeRpcTx(txObj, expectedHash);
+            sparseTransactions.push({ rawTx, expectedHash });
+            expectedSparseStatuses.push(Number(BigInt(receiptList[idx]?.status ?? "0x0")));
+          }
+          queued = await backend.queueHistoricalRawTransactions(prefixBlock, sparseTransactions);
+          await backend.mineQueuedHistoricalBlock(
+            queued,
+            `sparse-prefix-${prefixBlock}-${prefixTxIndices.join("_")}`,
+            expectedSparseStatuses,
+          );
+        } catch (sparseErr) {
+          if (prefixThroughIndex === undefined) {
+            throw sparseErr;
+          }
+          console.warn(
+            `[searcher/replay-live] sparse prefix failed (${redactSecrets(sparseErr instanceof Error ? sparseErr.message : String(sparseErr), upstreamRpcUrl)}); falling back to full 0..${prefixThroughIndex}`,
+          );
+          const expectedStatusByHash = new Map<string, number>(
+            receiptList
+              .slice(0, prefixThroughIndex + 1)
+              .map((r: any) => [String(r?.transactionHash ?? "").toLowerCase(), Number(BigInt(r?.status ?? "0x0"))]),
+          );
+          queued = await backend.queueHistoricalBlockPrefix(prefixBlock, prefixThroughIndex);
+          await backend.mineQueuedHistoricalBlock(
+            queued,
+            `prefix-${prefixBlock}-${prefixThroughIndex}`,
+            expectedStatusByHash,
+          );
+          prefixModeUsed = "full-fallback";
+          usedSparsePrefixIndices = null;
+        }
+      } else {
+        const expectedStatusByHash = new Map<string, number>(
+          receiptList
+            .slice(0, prefixThroughIndex! + 1)
+            .map((r: any) => [String(r?.transactionHash ?? "").toLowerCase(), Number(BigInt(r?.status ?? "0x0"))]),
+        );
+        queued = await backend.queueHistoricalBlockPrefix(prefixBlock, prefixThroughIndex!);
+        await backend.mineQueuedHistoricalBlock(
+          queued,
+          `prefix-${prefixBlock}-${prefixThroughIndex}`,
+          expectedStatusByHash,
+        );
+      }
+
+      const minedHeader = await backend.provider.send("eth_getBlockByNumber", [
+        prefixBlockTag,
+        false,
+      ]);
+      assert(typeof minedHeader?.hash === "string", `Mined prefix block ${prefixBlock} missing hash`);
+      prefixBlockHash = minedHeader.hash.toLowerCase();
+      const mux = await startPrefixRpcMux({
+        port: muxPort,
+        upstreamRpcUrl,
+        anvilRpcUrl,
+        prefixBlock,
+        prefixBlockHash,
+        prefixTxHashes: new Set(queued.map((h) => h.toLowerCase())),
+      });
+      prefixMuxServer = mux.server;
+      revealPrefixBlock = mux.revealPrefixBlock;
+      rpcUrl = `http://127.0.0.1:${muxPort}`;
+      process.env.SEARCHER_LIVE_RPC_URL = rpcUrl;
+      process.env.MAINNET_RPC_URL = rpcUrl;
+      console.log(
+        `[searcher/replay-live] ${JSON.stringify({
+          phase: "prefix-materialized",
+          prefixBlock,
+          prefixMode: prefixModeUsed,
+          prefixThroughIndex: prefixThroughIndex ?? null,
+          prefixTxIndices: usedSparsePrefixIndices,
+          materializedTxCount: queued.length,
+          prefixBlockHash,
+          anchorBlock,
+        })}`,
+      );
+    } catch (err) {
+      prefixMuxServer?.close();
+      prefixMuxServer?.closeAllConnections?.();
+      anvilState.stop();
+      throw new Error(redactSecrets(err instanceof Error ? err.stack ?? err.message : String(err), upstreamRpcUrl));
+    }
+  }
+
+  try {
+    // Stage 1 (SQL Module): Import or reuse/build a shared 7,200-block Ready package inside <runDir>/ready/package.
+    const readyRef = values["ready-dir"]
+      ? await importReadyPackageToIsolatedDir({
+          sourceReadyDir: resolve(values["ready-dir"]),
+          targetReadyRoot: dirs.readyDir,
           subDirName: "package",
           strictMaxToBlock,
         })
-      : await buildSqlReadyPackage({
-          window: {
-            fromBlock:
-              values["from-block"] !== undefined
-                ? parseSafeBlock(values["from-block"], "--from-block", 1)
-                : Math.max(1, targetBlock - DEFAULT_LOOKBACK_BLOCKS),
-            toBlock:
-              values["to-block"] !== undefined
-                ? parseSafeBlock(values["to-block"], "--to-block", 1)
-                : strictCutoff
-                  ? anchorBlock
-                  : throughBlock,
-          },
-          outReadyRoot: dirs.readyDir,
-          subDirName: "package",
-          strictMaxToBlock,
-        });
+      : values["window-file"]
+        ? await buildSqlReadyPackage({
+            window: JSON.parse(readFileSync(resolve(values["window-file"]), "utf8")),
+            outReadyRoot: dirs.readyDir,
+            subDirName: "package",
+            strictMaxToBlock,
+          })
+        : await (async () => {
+            const explicitRange =
+              values["from-block"] !== undefined || values["to-block"] !== undefined;
+            if (!explicitRange) {
+              const lookupBlock = strictCutoff ? anchorBlock : throughBlock;
+              const sharedPool = await loadSharedReady7200Pool();
+              const candidates = sharedPool.entries.filter((pkg) =>
+                strictCutoff
+                  ? pkg.toBlock <= anchorBlock
+                  : pkg.fromBlock <= lookupBlock && lookupBlock <= pkg.toBlock,
+              );
+              if (candidates.length > 0) {
+                const chosen = candidates[0]!;
+                console.log(
+                  `[searcher/replay-live] ${JSON.stringify({
+                    phase: "shared-7200-pool-hit",
+                    lookupBlock,
+                    fromBlock: chosen.fromBlock,
+                    toBlock: chosen.toBlock,
+                    readyDir: chosen.readyDir,
+                  })}`,
+                );
+                return importReadyPackageToIsolatedDir({
+                  sourceReadyDir: chosen.readyDir,
+                  targetReadyRoot: dirs.readyDir,
+                  subDirName: "package",
+                  strictMaxToBlock,
+                });
+              }
+              const bounds = await getPrimaryParquetStoreBounds();
+              const targetTo = strictCutoff ? anchorBlock : lookupBlock;
+              if (targetTo >= bounds.fromBlock && targetTo <= bounds.toBlock) {
+                const fromBlock = Math.max(
+                  bounds.fromBlock,
+                  targetTo - (SHARED_READY_WINDOW_BLOCKS - 1),
+                );
+                const sharedRef = await ensureSharedReady7200Window({
+                  fromBlock,
+                  toBlock: targetTo,
+                  strictMaxToBlock,
+                });
+                return importReadyPackageToIsolatedDir({
+                  sourceReadyDir: sharedRef.readyDir,
+                  targetReadyRoot: dirs.readyDir,
+                  subDirName: "package",
+                  strictMaxToBlock,
+                });
+              }
+            }
+            return buildSqlReadyPackage({
+              window: {
+                fromBlock:
+                  values["from-block"] !== undefined
+                    ? parseSafeBlock(values["from-block"], "--from-block", 1)
+                    : Math.max(1, targetBlock - (SHARED_READY_WINDOW_BLOCKS - 1)),
+                toBlock:
+                  values["to-block"] !== undefined
+                    ? parseSafeBlock(values["to-block"], "--to-block", 1)
+                    : strictCutoff || isPrefixReplay
+                      ? anchorBlock
+                      : throughBlock,
+              },
+              outReadyRoot: dirs.readyDir,
+              subDirName: "package",
+              strictMaxToBlock,
+            });
+          })();
 
   process.env.SEARCHER_SQL_LIVE_INPUT_PATH = readyRef.inputPath;
   process.env.SEARCHER_SQL_LIVE_INPUT_SHA256 = readyRef.inputSha256;
@@ -645,12 +1342,21 @@ async function main(): Promise<void> {
       if (fatalReason) throw fatalReason;
       console.log(`[searcher/replay-live] ${serializeBigIntJson({ phase: "warm-complete", ...warmSummary })}`);
 
+      let canonicalWarmStateDir = stateDir;
+      if (isPrefixReplay) {
+        canonicalWarmStateDir = join(runDir, "canonical-warm-state");
+        await cp(stateDir, canonicalWarmStateDir, { recursive: true });
+        revealPrefixBlock?.();
+      }
+
       const stepsLogPath = join(logsDir, "replay-steps.jsonl");
       const allSubmissionsJsonlPath = join(logsDir, "dry-run-submissions.jsonl");
       await writeFile(allSubmissionsJsonlPath, "", { mode: 0o600 });
 
       const steps = [];
-      for (let sourceBlock = targetBlock - 1; sourceBlock <= throughBlock - 1; sourceBlock++) {
+      const stepStart = isPrefixReplay ? targetBlock : targetBlock - 1;
+      const stepEnd = isPrefixReplay ? targetBlock : throughBlock - 1;
+      for (let sourceBlock = stepStart; sourceBlock <= stepEnd; sourceBlock++) {
         if (fatalReason) throw fatalReason;
         const step = await runtime.stepBlock(sourceBlock);
         steps.push(step);
@@ -684,12 +1390,17 @@ async function main(): Promise<void> {
       }
 
       const allRecorded = runtime.getRecordedDryRunSubmissions();
+      const simMetrics = summarizeReplayEvents(process.env.SEARCHER_EVENTS_PATH!, allRecorded);
       const summary = {
         schema: "live-dryrun-replay-summary/v1",
         runDir,
         dirs,
+        canonicalWarmStateDir,
         targetBlock,
         throughBlock,
+        prefixThroughIndex: prefixThroughIndex ?? null,
+        prefixTxIndices: usedSparsePrefixIndices,
+        prefixBlockHash: prefixBlockHash ?? null,
         anchorBlock,
         strictCutoff,
         botvmAddress: ethers.getAddress(botvmAddress),
@@ -708,6 +1419,9 @@ async function main(): Promise<void> {
         warm: warmSummary,
         steps,
         totalRecordedSubmissions: allRecorded.length,
+        bestSimGrossProfitWei: simMetrics.bestSimGrossProfitWei,
+        bestSubmittedNetEvWei: simMetrics.bestSubmittedNetEvWei,
+        simPositiveCount: simMetrics.simPositiveCount,
       };
       const summaryPath = join(logsDir, "replay-summary.json");
       await writeFile(summaryPath, serializeBigIntJson(summary, 2) + "\n", { mode: 0o600 });
@@ -717,12 +1431,14 @@ async function main(): Promise<void> {
           summaryPath,
           totalSteps: steps.length,
           totalRecordedSubmissions: allRecorded.length,
+          bestSimGrossProfitWei: simMetrics.bestSimGrossProfitWei,
+          bestSubmittedNetEvWei: simMetrics.bestSubmittedNetEvWei,
         })}`,
       );
     } catch (err) {
       process.exitCode = 1;
       const msg = err instanceof Error ? err.stack ?? err.message : String(err);
-      const safeErr = new Error(redactSecrets(msg, rpcUrl));
+      const safeErr = new Error(redactSecrets(redactSecrets(msg, rpcUrl), upstreamRpcUrl));
       console.error(`[searcher/replay-live] fatal: ${safeErr.message}`);
       throw safeErr;
     } finally {
@@ -737,10 +1453,16 @@ async function main(): Promise<void> {
       }
     }
   });
+  } finally {
+    prefixMuxServer?.close();
+    prefixMuxServer?.closeAllConnections?.();
+    anvilState?.stop();
+  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  main().catch(() => {
+  main().catch((err) => {
+    console.error(`[searcher/replay-live] fatal: ${redactSecrets(err instanceof Error ? err.stack ?? err.message : String(err))}`);
     process.exit(1);
   });
 }

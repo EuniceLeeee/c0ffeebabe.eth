@@ -495,6 +495,9 @@ function compileEndpointIdentityOption(option: Data, config: { allowNativeToken:
         } else if (outType === "address") {
           need(typeof chk.equals === "string", "expected address equals");
           checkAssertions.push({ assert: op("sameAddress", `$r.${field}`, chk.equals), error: "identity check failed: " + fn.name });
+        } else if (outType === "string") {
+          need(typeof chk.equals === "string", "expected string equals");
+          checkAssertions.push({ assert: op("eq", `$r.${field}`, chk.equals), error: "identity check failed: " + fn.name });
         } else {
           need(/^uint\d*$/.test(outType) && (typeof chk.equals === "number" || typeof chk.equals === "string"), "expected uint equals");
           checkAssertions.push({ assert: op("eq", `$r.${field}`, op("uint", String(chk.equals))), error: "identity check failed: " + fn.name });

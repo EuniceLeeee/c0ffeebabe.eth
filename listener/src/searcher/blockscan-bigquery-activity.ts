@@ -1,7 +1,3 @@
-import { execFile } from "node:child_process";
-import { constants as fsConstants } from "node:fs";
-import { open as openTokenFile } from "node:fs/promises";
-import { isAbsolute } from "node:path";
 import {
   BlockActivityRangeInvalidatedError, readBlockTouchedStateKeys,
   type BlockTouchedCanonicalAnchor, type BlockTouchedProvider, type BlockTouchedStateKeyResolver,
@@ -44,8 +40,9 @@ type BigQueryQueryWindow = Pick<BigQueryTouchedRangeInput,
 
 const HASH = /^0x[0-9a-f]{64}$/i;
 const DEFAULT_MAX_BYTES = String(100 * 1024 ** 3);
-const DATASET = "bigquery-public-data.crypto_ethereum";
 const MAX_BLOCK_ROWS = 1_000_000;
+const BIGQUERY_DISABLED_ERROR =
+  "BIGQUERY_PROHIBITED: Live/catchup BigQuery queries are disabled project-wide; only authorized GCS Parquet source sync (syncParquetTraceStore) is allowed.";
 
 function requireValue(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(`BigQuery activity: ${message}`);
@@ -73,32 +70,8 @@ function open(input: Pick<BigQueryTouchedRangeInput, "signal" | "deadlineAtMs">)
   requireValue(Date.now() < input.deadlineAtMs, "deadline exceeded");
 }
 
-/** No discovery predicates: failed/static/internal calls and every log are retained. */
-export const BIGQUERY_ACTIVITY_SQL = `
-WITH activity AS (
-  SELECT number AS n, 0 AS k, TO_JSON_STRING(STRUCT(\`hash\`, parent_hash, transaction_count)) AS p
-  FROM \`${DATASET}.blocks\`
-  WHERE timestamp BETWEEN TIMESTAMP_SECONDS(@start_ts) AND TIMESTAMP_SECONDS(@end_ts)
-    AND number BETWEEN @first AND @last
-  UNION ALL
-  SELECT block_number, 1, TO_JSON_STRING(STRUCT(\`hash\`, transaction_index, block_hash))
-  FROM \`${DATASET}.transactions\`
-  WHERE block_timestamp BETWEEN TIMESTAMP_SECONDS(@start_ts) AND TIMESTAMP_SECONDS(@end_ts)
-    AND block_number BETWEEN @first AND @last
-  UNION ALL
-  SELECT block_number, 2, TO_JSON_STRING(STRUCT(log_index, transaction_hash, transaction_index, block_hash, address, topics, data))
-  FROM \`${DATASET}.logs\`
-  WHERE block_timestamp BETWEEN TIMESTAMP_SECONDS(@start_ts) AND TIMESTAMP_SECONDS(@end_ts)
-    AND block_number BETWEEN @first AND @last
-  UNION ALL
-  SELECT block_number, 3, TO_JSON_STRING(STRUCT(transaction_hash, transaction_index, block_hash,
-    from_address, to_address, input, output, trace_type, call_type, gas, gas_used, value,
-    subtraces, trace_address, error, status))
-  FROM \`${DATASET}.traces\`
-  WHERE block_timestamp BETWEEN TIMESTAMP_SECONDS(@start_ts) AND TIMESTAMP_SECONDS(@end_ts)
-    AND block_number BETWEEN @first AND @last
-)
-SELECT TO_JSON_STRING(STRUCT(n, k, p)) AS row_json FROM activity ORDER BY n, k`;
+/** Decommissioned: BigQuery activity SQL is disabled project-wide. */
+export const BIGQUERY_ACTIVITY_SQL = "/* BIGQUERY_PROHIBITED */";
 
 export function bigQueryActivityRequest(input: BigQueryQueryWindow): Record<string, unknown> {
   const first = input.previousSource.number + 1;
@@ -116,156 +89,14 @@ export function bigQueryActivityRequest(input: BigQueryQueryWindow): Record<stri
   };
 }
 
-/** Reuse Ready's short-lived { token, expiresAt } receipt; never expose file errors
- * or JSON parser excerpts, which can contain the credential or its private path. */
-async function tokenFileAccessToken(path: string | undefined): Promise<string> {
-  try {
-    if (typeof path !== "string" || !isAbsolute(path) || typeof process.getuid !== "function") throw new Error();
-    // NOFOLLOW protects the opened file, not just a racy pre-open lstat. NONBLOCK
-    // lets fstat reject a FIFO/device without waiting for another process.
-    const handle = await openTokenFile(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
-    try {
-      const before = await handle.stat();
-      if (!before.isFile() || before.uid !== process.getuid() || (before.mode & 0o077) !== 0 || (before.mode & 0o400) === 0 ||
-          before.size <= 0 || before.size > 16_384) throw new Error();
-      const buffer = Buffer.alloc(16_385);
-      const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-      const after = await handle.stat();
-      if (bytesRead !== before.size || after.size !== before.size || after.uid !== before.uid ||
-          after.mode !== before.mode || after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs) throw new Error();
-      const value: unknown = JSON.parse(buffer.subarray(0, bytesRead).toString("utf8"));
-      if (!record(value) || typeof value.token !== "string" || !/^[A-Za-z0-9._~-]{30,8192}$/.test(value.token) ||
-          !Number.isSafeInteger(value.expiresAt) || (value.expiresAt as number) <= Date.now()) throw new Error();
-      return value.token;
-    } finally {
-      await handle.close();
-    }
-  } catch {
-    throw new Error("BigQuery activity: token-file authentication failed");
-  }
+/** Decommissioned: BigQuery activity queries are prohibited project-wide. */
+export async function* queryBigQueryActivityRows(_input: BigQueryTouchedRangeInput): AsyncGenerator<BigQueryActivityRow> {
+  throw new Error(BIGQUERY_DISABLED_ERROR);
 }
 
-async function accessToken(input: BigQueryQueryWindow, signal: AbortSignal): Promise<string> {
-  requireValue(input.config?.authMode === undefined || ["gcloud", "metadata", "token-file"].includes(input.config.authMode), "invalid authentication mode");
-  if (input.config?.authMode === "token-file") return tokenFileAccessToken(input.config.tokenFile);
-  if ((input.config?.authMode ?? "metadata") === "metadata") {
-    const response = await fetch("http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token", {
-      headers: { "Metadata-Flavor": "Google" }, signal,
-    });
-    requireValue(response.ok, "metadata authentication failed");
-    const value: unknown = await response.json();
-    requireValue(record(value) && typeof value.access_token === "string" && value.access_token.length > 0, "metadata authentication malformed");
-    return value.access_token;
-  }
-  const configuration = input.config?.gcloudConfiguration ?? "mev-rpc-latency";
-  requireValue(/^[a-zA-Z0-9_-]+$/.test(configuration), "invalid gcloud configuration");
-  // Never propagate child errors/stderr: they can contain credential material.
-  return new Promise((resolve, reject) => {
-    execFile("gcloud", [`--configuration=${configuration}`, "auth", "print-access-token"],
-      { encoding: "utf8", maxBuffer: 16_384, timeout: 30_000, signal }, (error, stdout) => {
-        if (error || !stdout.trim() || /\s/.test(stdout.trim())) reject(new Error("BigQuery activity: gcloud authentication failed"));
-        else resolve(stdout.trim());
-      });
-  });
-}
-
-/** One bounded SELECT job; streamed pages never retain the entire historical gap. */
-export async function* queryBigQueryActivityRows(input: BigQueryTouchedRangeInput): AsyncGenerator<BigQueryActivityRow> {
-  for await (const value of queryBigQueryJsonRows(input, bigQueryActivityRequest(input))) {
-    requireValue(typeof value.p === "string", "malformed activity row");
-    const payload: unknown = JSON.parse(value.p);
-    requireValue(record(payload), "malformed activity payload");
-    yield { n: integer(value.n), k: integer(value.k), p: payload };
-  }
-}
-
-async function queryClient(input: BigQueryQueryWindow) {
-  open(input);
-  const project = input.config?.project ?? "eth-token-480803";
-  const location = input.config?.location ?? "US";
-  requireValue(/^[a-z][a-z0-9-]+$/.test(project) && /^[a-zA-Z0-9-]+$/.test(location), "invalid project/location");
-  const signal = AbortSignal.any([...(input.signal ? [input.signal] : []), AbortSignal.timeout(Math.max(1, input.deadlineAtMs - Date.now()))]);
-  const token = await accessToken(input, signal);
-  const root = `https://bigquery.googleapis.com/bigquery/v2/projects/${project}`;
-  const request = async (path: string, init?: RequestInit): Promise<Record<string, unknown>> => {
-    open(input);
-    const response = await fetch(`${root}${path}`, { ...init, signal,
-      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" } });
-    requireValue(response.ok, `query HTTP ${response.status}`);
-    const value: unknown = await response.json();
-    requireValue(record(value) && !value.error &&
-      (value.errors === undefined || (Array.isArray(value.errors) && value.errors.length === 0)), "query failed");
-    return value;
-  };
-  const post = (value: unknown) => request("/queries", { method: "POST", body: JSON.stringify(value) });
-  const cancel = async (jobId: string): Promise<void> => {
-    // A caller abort does not cancel a server-side query. Never leak auth on failure.
-    try {
-      await fetch(`${root}/jobs/${jobId}/cancel?location=${location}`, { method: "POST",
-        headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(5_000) });
-    } catch { /* The job deadline and maximumBytesBilled remain server-side caps. */ }
-  };
-  return { request, post, cancel, location };
-}
-
-async function checkedDryRun(client: Awaited<ReturnType<typeof queryClient>>, body: Record<string, unknown>): Promise<{ totalBytesProcessed: string }> {
-  const dry = await client.post({ ...body, dryRun: true });
-  requireValue(typeof dry.totalBytesProcessed === "string" && /^[0-9]+$/.test(dry.totalBytesProcessed) &&
-    BigInt(dry.totalBytesProcessed) <= BigInt(body.maximumBytesBilled as string), "dry-run estimate exceeds cap or is missing");
-  return { totalBytesProcessed: dry.totalBytesProcessed };
-}
-
-/** Validate real SQL schema/cost without submitting a billable SELECT job. */
-export async function dryRunBigQueryActivity(input: BigQueryQueryWindow): Promise<{ totalBytesProcessed: string }> {
-  const body = bigQueryActivityRequest(input);
-  return checkedDryRun(await queryClient(input), body);
-}
-
-async function* queryBigQueryJsonRows(input: BigQueryQueryWindow, body: Record<string, unknown>): AsyncGenerator<Record<string, unknown>> {
-  const client = await queryClient(input);
-  const { post, request, cancel, location } = client;
-  await checkedDryRun(client, body);
-  let page = await post({ ...body, jobTimeoutMs: String(Math.max(1, input.deadlineAtMs - Date.now())) });
-  requireValue(record(page.jobReference) && typeof page.jobReference.jobId === "string" &&
-    /^[a-zA-Z0-9_-]+$/.test(page.jobReference.jobId), "missing job identity");
-  const jobId = page.jobReference.jobId;
-  let yielded = 0;
-  let expectedRows: number | undefined;
-  const seenPages = new Set<string>();
-  let jobComplete = false;
-  try {
-  while (true) {
-    open(input);
-    if (page.jobComplete !== true) {
-      requireValue(page.rows === undefined, "incomplete query returned rows");
-      page = await request(`/queries/${jobId}?location=${location}&maxResults=2000&timeoutMs=10000`);
-      continue;
-    }
-    jobComplete = true;
-    const total = integer(page.totalRows);
-    if (expectedRows === undefined) expectedRows = total;
-    requireValue(total === expectedRows && (page.rows === undefined || Array.isArray(page.rows)), "inconsistent result pages");
-    for (const raw of (page.rows ?? []) as unknown[]) {
-      requireValue(record(raw) && Array.isArray(raw.f) && raw.f.length === 1 && record(raw.f[0]) && typeof raw.f[0].v === "string", "malformed row");
-      const value: unknown = JSON.parse(raw.f[0].v);
-      requireValue(record(value), "malformed JSON row");
-      yielded++;
-      requireValue(yielded <= expectedRows, "excess rows");
-      yield value;
-    }
-    if (page.pageToken === undefined) break;
-    requireValue(typeof page.pageToken === "string" && page.pageToken.length > 0 && !seenPages.has(page.pageToken), "repeated page token");
-    seenPages.add(page.pageToken);
-    page = await request(`/queries/${jobId}?location=${location}&maxResults=2000&pageToken=${encodeURIComponent(page.pageToken)}`);
-  }
-  requireValue(yielded === expectedRows, "truncated result set");
-  } finally {
-    if (!jobComplete) {
-      // Cancelling the caller is not sufficient to cancel a server-side query.
-      // Bounded best effort preserves the original failure and keeps credentials private.
-      await cancel(jobId);
-    }
-  }
+/** Decommissioned: BigQuery dry-run queries are prohibited project-wide. */
+export async function dryRunBigQueryActivity(_input: BigQueryQueryWindow): Promise<{ totalBytesProcessed: string }> {
+  throw new Error(BIGQUERY_DISABLED_ERROR);
 }
 
 export interface BigQueryActivityCutoffInput {
@@ -278,33 +109,9 @@ export interface BigQueryActivityCutoffInput {
   readonly config?: BigQueryActivityConfig;
 }
 
-/** A conservative index watermark, NOT a coverage proof. The range reader still
- * checks every block. No indexed suffix means RPC must cover it, never clean carry. */
-export async function getBigQueryActivityCutoff(input: BigQueryActivityCutoffInput): Promise<number | null> {
-  // The query transport only uses range/timing fields; no observation interpreter
-  // or synthetic header is involved in this index metadata query.
-  const range = { ...input, previousSource: { number: input.fromNumber - 1 }, targetNumber: input.toNumber };
-  const body = bigQueryActivityRequest(range);
-  body.query = `WITH tips AS (
-    SELECT MAX(number) AS tip FROM \`${DATASET}.blocks\`
-    WHERE timestamp BETWEEN TIMESTAMP_SECONDS(@start_ts) AND TIMESTAMP_SECONDS(@end_ts) AND number BETWEEN @first AND @last
-    UNION ALL
-    SELECT MAX(block_number) FROM \`${DATASET}.transactions\`
-    WHERE block_timestamp BETWEEN TIMESTAMP_SECONDS(@start_ts) AND TIMESTAMP_SECONDS(@end_ts) AND block_number BETWEEN @first AND @last
-    UNION ALL
-    SELECT MAX(block_number) FROM \`${DATASET}.logs\`
-    WHERE block_timestamp BETWEEN TIMESTAMP_SECONDS(@start_ts) AND TIMESTAMP_SECONDS(@end_ts) AND block_number BETWEEN @first AND @last
-    UNION ALL
-    SELECT MAX(block_number) FROM \`${DATASET}.traces\`
-    WHERE block_timestamp BETWEEN TIMESTAMP_SECONDS(@start_ts) AND TIMESTAMP_SECONDS(@end_ts) AND block_number BETWEEN @first AND @last
-  ) SELECT TO_JSON_STRING(STRUCT(IF(COUNT(tip) = 4, MIN(tip), NULL) AS cutoff)) AS row_json FROM tips`;
-  const rows: Record<string, unknown>[] = [];
-  for await (const row of queryBigQueryJsonRows(range, body)) rows.push(row);
-  requireValue(rows.length === 1, "invalid cutoff result");
-  if (rows[0]!.cutoff === null) return null;
-  const cutoff = integer(rows[0]!.cutoff);
-  requireValue(cutoff >= input.fromNumber && cutoff <= input.toNumber, "cutoff outside requested range");
-  return cutoff;
+/** Decommissioned: BigQuery cutoff queries are prohibited project-wide. */
+export async function getBigQueryActivityCutoff(_input: BigQueryActivityCutoffInput): Promise<number | null> {
+  throw new Error(BIGQUERY_DISABLED_ERROR);
 }
 
 function normalizedTraces(rows: readonly Record<string, unknown>[], transactions: readonly string[]): unknown[] {

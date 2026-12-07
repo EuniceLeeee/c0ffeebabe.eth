@@ -20,7 +20,7 @@
       "asset-transfer-endpoint"
     ],
     "unclassifiedWatch": "each-block",
-    "discoveryRuleHash": "0e61993c3e6f946f7a8a36a44282abb6cd03c98f97328bde0cb8ed397021c33e"
+    "discoveryRuleHash": "2686c0d671bc3bcbeefc1335fd03e7b21a4bf69fe3e6ca2154dd21d4b36e55d3"
   },
   "programs": [
     {
@@ -749,7 +749,7 @@
             "kind": "debit",
             "token": "$route.tokenIn",
             "account": "$executor",
-            "equals": {
+            "maximum": {
               "runtime": "amountIn"
             }
           },
@@ -1431,7 +1431,7 @@
             "kind": "debit",
             "token": "$route.tokenIn",
             "account": "$executor",
-            "equals": {
+            "maximum": {
               "runtime": "amountIn"
             }
           },
@@ -2469,7 +2469,7 @@
             "kind": "debit",
             "token": "$route.tokenIn",
             "account": "$executor",
-            "equals": {
+            "maximum": {
               "runtime": "amountIn"
             }
           },
@@ -3269,7 +3269,7 @@
             "kind": "debit",
             "token": "$route.tokenIn",
             "account": "$executor",
-            "equals": {
+            "maximum": {
               "runtime": "amountIn"
             }
           },
@@ -4118,7 +4118,7 @@
             "kind": "debit",
             "token": "$route.tokenIn",
             "account": "$executor",
-            "equals": {
+            "maximum": {
               "runtime": "amountIn"
             }
           },
@@ -5016,7 +5016,7 @@
             "kind": "debit",
             "token": "$route.tokenIn",
             "account": "$executor",
-            "equals": {
+            "maximum": {
               "runtime": "amountIn"
             }
           },
@@ -5567,7 +5567,7 @@
             "kind": "debit",
             "token": "$route.tokenIn",
             "account": "$executor",
-            "equals": {
+            "maximum": {
               "runtime": "amountIn"
             }
           },
@@ -6249,7 +6249,7 @@
             "kind": "debit",
             "token": "$route.tokenIn",
             "account": "$executor",
-            "equals": {
+            "maximum": {
               "runtime": "amountIn"
             }
           },
@@ -7070,7 +7070,7 @@
             "kind": "debit",
             "token": "$route.tokenIn",
             "account": "$executor",
-            "equals": {
+            "maximum": {
               "runtime": "amountIn"
             }
           },
@@ -7541,7 +7541,7 @@
             "kind": "debit",
             "token": "$route.tokenIn",
             "account": "$executor",
-            "equals": {
+            "maximum": {
               "runtime": "amountIn"
             }
           },

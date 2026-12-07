@@ -275,3 +275,127 @@ test('UniV2 0x022c0d9f input Fee-on-Transfer: separates amountVenueInRaw (pool n
  assert.equal(edges[0].amountReceivedOutRaw,'500');
  assert.equal(edges[0].receiptIndices,'11,12,13');
 });
+
+test('UniV2 0x022c0d9f flash-swap callback fallback: accepts subtree out->callback->in->Swap and rejects external outBeforeIn transfers',()=>{
+ const v2Rule=JSON.parse(readFileSync(new URL('../listener/src/searcher/venues/selector-native/selector-022c0d9f-family/edge-discovery.json',import.meta.url),'utf8'));
+ const v2Abi=new Interface([
+  'function swap(uint256,uint256,address,bytes)',
+  'function transfer(address,uint256) returns(bool)',
+  'function uniswapV2Call(address,uint256,uint256,bytes)',
+  'event Swap(address indexed sender,uint256 amount0In,uint256 amount1In,uint256 amount0Out,uint256 amount1Out,address indexed to)',
+  'event Transfer(address indexed from,address indexed to,uint256 amt)',
+ ]);
+ const tokIn=A(41),tokOut=A(42),pool=A(43),bot=A(44);
+ const swapCall=v2Abi.encodeFunctionData('swap',[0n,700n,bot,'0x01']);
+ const outTfer=v2Abi.encodeFunctionData('transfer',[bot,700n]);
+ const cbCall=v2Abi.encodeFunctionData('uniswapV2Call',[bot,0n,700n,'0x']);
+ const inTfer=v2Abi.encodeFunctionData('transfer',[pool,500n]);
+
+ // Positive: repayment Transfer(in) occurs inside swap subtree via uniswapV2Call callback (out < in < Swap)
+ const posFrames=[
+  f('',payer,bot,'0x11223344'),
+  f('0',bot,pool,swapCall),
+  f('0,0',pool,tokOut,outTfer),
+  f('0,1',pool,bot,cbCall),
+  f('0,1,0',bot,tokIn,inTfer),
+ ];
+ const posLogs=[
+  {idx:10,emitter:tokOut,...v2Abi.encodeEventLog(v2Abi.getEvent('Transfer'),[pool,bot,700n])},
+  {idx:11,emitter:tokIn,...v2Abi.encodeEventLog(v2Abi.getEvent('Transfer'),[bot,pool,500n])},
+  {idx:12,emitter:pool,...v2Abi.encodeEventLog(v2Abi.getEvent('Swap'),[bot,500n,0n,0n,700n,bot])},
+ ];
+ const pos=discoverFamilyEventEdges(posFrames,posLogs,{'0x022c0d9f':v2Rule},{});
+ assert.equal(pos.length,1);
+ assert.equal(pos[0].tokenIn,tokIn);
+ assert.equal(pos[0].tokenOut,tokOut);
+ assert.equal(pos[0].amountVenueInRaw,'500');
+ assert.equal(pos[0].amountReceivedOutRaw,'700');
+
+ // Negative: Transfer(in) occurs OUTSIDE the swap call subtree in outBeforeIn order -> must NOT match!
+ const negFrames=[
+  f('',payer,bot,'0x11223344'),
+  f('0',bot,pool,swapCall),
+  f('0,0',pool,tokOut,outTfer),
+  f('1',bot,tokIn,inTfer),
+ ];
+ assert.deepEqual(discoverFamilyEventEdges(negFrames,posLogs,{'0x022c0d9f':v2Rule},{}),[]);
+});
+
+test('Curve 0x3df02124 & 0x5b41b908 rebasing tolerance=2: allows <=2 wei rounding drift and rejects >=3 wei drift',()=>{
+ for(const [sel,sig,evSig,evFn] of [
+  ['0x3df02124','function exchange(int128,int128,uint256,uint256)','event TokenExchange(address indexed buyer,int128 sold_id,uint256 tokens_sold,int128 bought_id,uint256 tokens_bought)',(buyer,i,aIn,j,aOut)=>[buyer,i,aIn,j,aOut]],
+  ['0x5b41b908','function exchange(uint256,uint256,uint256,uint256)','event TokenExchange(address indexed buyer,uint256 sold_id,uint256 tokens_sold,uint256 bought_id,uint256 tokens_bought)',(buyer,i,aIn,j,aOut)=>[buyer,i,aIn,j,aOut]],
+ ]){
+  const rule=JSON.parse(readFileSync(new URL('../listener/src/searcher/venues/selector-native/selector-'+sel.slice(2)+'-family/edge-discovery.json',import.meta.url),'utf8'));
+  const cAbi=new Interface([
+   sig,
+   evSig,
+   'function transfer(address,uint256) returns(bool)',
+   'function transferFrom(address,address,uint256) returns(bool)',
+   'event Transfer(address indexed from,address indexed to,uint256 amt)',
+  ]);
+  const rTok=A(51),otherTok=A(52),pool=A(53),bot=A(54);
+  const runWithDrift=(inDrift,outDrift)=>{
+   const exCall=cAbi.encodeFunctionData('exchange',[0n,1n,1000n,1n]);
+   const inCall=cAbi.encodeFunctionData('transferFrom',[bot,pool,1000n-inDrift]);
+   const outCall=cAbi.encodeFunctionData('transfer',[bot,2000n-outDrift]);
+   const frames=[f('',payer,bot,'0x11223344'),f('0',bot,pool,exCall),f('0,0',pool,rTok,inCall),f('0,1',pool,otherTok,outCall)];
+   const logs=[
+    {idx:1,emitter:rTok,...cAbi.encodeEventLog(cAbi.getEvent('Transfer'),[bot,pool,1000n-inDrift])},
+    {idx:2,emitter:otherTok,...cAbi.encodeEventLog(cAbi.getEvent('Transfer'),[pool,bot,2000n-outDrift])},
+    {idx:3,emitter:pool,...cAbi.encodeEventLog(cAbi.getEvent('TokenExchange'),evFn(bot,0n,1000n,1n,2000n))},
+   ];
+   return discoverFamilyEventEdges(frames,logs,{[sel]:rule},{});
+  };
+  const okEdges=runWithDrift(2n,1n);
+  assert.equal(okEdges.length,1,`${sel} should allow <=2 wei rebasing drift`);
+  assert.equal(okEdges[0].tokenIn,rTok);
+  assert.equal(okEdges[0].tokenOut,otherTok);
+  assert.deepEqual(runWithDrift(3n,0n),[],`${sel} must reject 3 wei drift`);
+  assert.deepEqual(runWithDrift(0n,3n),[],`${sel} must reject 3 wei out drift`);
+ }
+});
+
+test('0xde0e9a3e vaultMintBurn supports both self-burn wrapper and external TokenVendingMachine unwrap',()=>{
+ const rule=JSON.parse(readFileSync(new URL('../listener/src/searcher/venues/selector-native/selector-de0e9a3e-family/edge-discovery.json',import.meta.url),'utf8'));
+ const vAbi=new Interface([
+  'function unwrap(uint256)',
+  'function transfer(address,uint256) returns(bool)',
+  'function transferFrom(address,address,uint256) returns(bool)',
+  'event Unwrapped(address indexed caller,uint256 tAmount,uint256 wrappedAmount)',
+  'event Transfer(address indexed from,address indexed to,uint256 amt)',
+ ]);
+ const unwrapTopicSelf='0x12d6424519838e57637c6db9df31af32d7926ff0a53dd37007c191d0fe302818';
+ const vm=A(61),tTok=A(62),wTok=A(63),bot=A(64);
+ const uwCall=vAbi.encodeFunctionData('unwrap',[11501n]);
+ const inCall=vAbi.encodeFunctionData('transferFrom',[bot,vm,11500n]);
+ const outCall=vAbi.encodeFunctionData('transfer',[bot,3528n]);
+ const vmFrames=[f('',payer,bot,'0x11223344'),f('0',bot,vm,uwCall),f('0,0',vm,tTok,inCall),f('0,1',vm,wTok,outCall)];
+ const vmLogs=[
+  {idx:10,emitter:vm,...vAbi.encodeEventLog(vAbi.getEvent('Unwrapped'),[bot,11500n,3528n])},
+  {idx:11,emitter:tTok,...vAbi.encodeEventLog(vAbi.getEvent('Transfer'),[bot,vm,11500n])},
+  {idx:12,emitter:wTok,...vAbi.encodeEventLog(vAbi.getEvent('Transfer'),[vm,bot,3528n])},
+ ];
+ const vmEdges=discoverFamilyEventEdges(vmFrames,vmLogs,{'0xde0e9a3e':rule},{});
+ assert.equal(vmEdges.length,1);
+ assert.equal(vmEdges[0].tokenIn,tTok);
+ assert.equal(vmEdges[0].tokenOut,wTok);
+ assert.equal(vmEdges[0].evidence,'vending-machine-unwrap');
+ assert.equal(vmEdges[0].amountVenueInRaw,'11500');
+ assert.equal(vmEdges[0].amountReceivedOutRaw,'3528');
+
+ // Existing self-burn unwrap variant remains intact
+ const selfWrap=A(65),baseTok=A(66);
+ const paddedAddr=a=>'0x'+'0'.repeat(24)+a.slice(2);
+ const selfFrames=[f('',payer,bot,'0x11223344'),f('0',bot,selfWrap,vAbi.encodeFunctionData('unwrap',[500n])),f('0,0',selfWrap,baseTok,vAbi.encodeFunctionData('transfer',[bot,500n]))];
+ const selfLogs=[
+  {idx:20,emitter:selfWrap,...vAbi.encodeEventLog(vAbi.getEvent('Transfer'),[bot,zero,500n])},
+  {idx:21,emitter:baseTok,...vAbi.encodeEventLog(vAbi.getEvent('Transfer'),[selfWrap,bot,500n])},
+  {idx:22,emitter:selfWrap,topics:[unwrapTopicSelf,paddedAddr(bot),paddedAddr(bot)],data:'0x'+500n.toString(16).padStart(64,'0')},
+ ];
+ const selfEdges=discoverFamilyEventEdges(selfFrames,selfLogs,{'0xde0e9a3e':rule},{});
+ assert.equal(selfEdges.length,1);
+ assert.equal(selfEdges[0].tokenIn,selfWrap);
+ assert.equal(selfEdges[0].tokenOut,baseTok);
+ assert.equal(selfEdges[0].evidence,'wrapper-unwrap');
+});

@@ -1922,6 +1922,10 @@ export async function buildEffectiveMids(input: {
     edgeExplicitResCache.set(e, r);
     return r;
   };
+  const edgeActionSelector = (e: TokenEdge): string => {
+    const m = /^execution:(0x[0-9a-f]{8}):/i.exec(e.adapterId);
+    return m ? m[1]!.toLowerCase() : e.adapterId.toLowerCase();
+  };
   const referenceSharesExplicitResource = (ref: EffectiveAmountReference | undefined, targetEdge: TokenEdge): boolean => {
     if (!ref || ref.path.length === 0) return false;
     const targetRes = edgeExplicitRes(targetEdge);
@@ -1929,6 +1933,22 @@ export async function buildEffectiveMids(input: {
     for (let i = 0; i < ref.path.length; i++) {
       const stepEdge = edges.get(ref.path[i]!.edgeId);
       if (!stepEdge) continue;
+      const stepRes = edgeExplicitRes(stepEdge);
+      if (!stepRes) continue;
+      for (let j = 0; j < stepRes.length; j++) {
+        if (targetRes.includes(stepRes[j]!)) return true;
+      }
+    }
+    return false;
+  };
+  const referenceSharesSameSelectorResource = (ref: EffectiveAmountReference | undefined, targetEdge: TokenEdge): boolean => {
+    if (!ref || ref.path.length === 0) return false;
+    const targetRes = edgeExplicitRes(targetEdge);
+    if (!targetRes || targetRes.length === 0) return false;
+    const targetSel = edgeActionSelector(targetEdge);
+    for (let i = 0; i < ref.path.length; i++) {
+      const stepEdge = edges.get(ref.path[i]!.edgeId);
+      if (!stepEdge || edgeActionSelector(stepEdge) !== targetSel) continue;
       const stepRes = edgeExplicitRes(stepEdge);
       if (!stepRes) continue;
       for (let j = 0; j < stepRes.length; j++) {
@@ -1946,6 +1966,7 @@ export async function buildEffectiveMids(input: {
   );
   const sameWaveFallbacks = new Map<string, readonly EffectiveAmountReference[]>();
   const deferredFallbacks = new Map<string, EffectiveAmountReference[]>();
+  const diffSelectorFallbacks = new Map<string, EffectiveAmountReference[]>();
   const pendingDeferred = Array.from(
     { length: samplingDepthLimit + 1 },
     () => new Map<string, EffectiveAmountReference[]>(),
@@ -1956,6 +1977,12 @@ export async function buildEffectiveMids(input: {
   const betterReference = (a: EffectiveAmountReference, b: EffectiveAmountReference): boolean =>
     a.amountIn > b.amountIn || (a.amountIn === b.amountIn &&
       a.path.map(row => row.edgeId).join("\n") < b.path.map(row => row.edgeId).join("\n"));
+  const compareFallbackReference = (a: EffectiveAmountReference, b: EffectiveAmountReference): number => {
+    if (a === b) return 0;
+    if (a.amountIn !== b.amountIn) return b.amountIn > a.amountIn ? 1 : -1;
+    const dh = formalInputPathHops(a.path, weth, entrySet) - formalInputPathHops(b.path, weth, entrySet);
+    return dh !== 0 ? dh : betterReference(a, b) ? -1 : 1;
+  };
   const referenceResourceSig = (ref: EffectiveAmountReference): string => {
     const resSet = new Set<string>();
     for (let i = 0; i < ref.path.length; i++) {
@@ -1965,6 +1992,18 @@ export async function buildEffectiveMids(input: {
       else resSet.add(ref.path[i]!.instanceKey);
     }
     return [...resSet].sort().join("\0");
+  };
+  const referenceResourceSelectorSig = (ref: EffectiveAmountReference): string => {
+    const sigSet = new Set<string>();
+    for (let i = 0; i < ref.path.length; i++) {
+      const step = ref.path[i]!;
+      const stepEdge = edges.get(step.edgeId);
+      const sel = stepEdge ? edgeActionSelector(stepEdge) : "";
+      const stepRes = stepEdge ? edgeExplicitRes(stepEdge) : null;
+      if (stepRes) for (const r of stepRes) sigSet.add(`${r}\u0001${sel}`);
+      else sigSet.add(`${step.instanceKey}\u0001${sel}`);
+    }
+    return [...sigSet].sort().join("\0");
   };
   const recordDisjointCandidate = (
     bucket: Map<string, EffectiveAmountReference[]>,
@@ -1990,10 +2029,33 @@ export async function buildEffectiveMids(input: {
       list.length = maxDistinct;
     }
   };
+  const recordDiffSelectorCandidate = (
+    token: string,
+    reference: EffectiveAmountReference,
+    maxDistinct = 8,
+  ) => {
+    let list = diffSelectorFallbacks.get(token);
+    if (!list) {
+      diffSelectorFallbacks.set(token, [reference]);
+      return;
+    }
+    const sig = referenceResourceSelectorSig(reference);
+    const sameSigIdx = list.findIndex(existing => referenceResourceSelectorSig(existing) === sig);
+    if (sameSigIdx >= 0) {
+      if (compareFallbackReference(reference, list[sameSigIdx]!) < 0) list[sameSigIdx] = reference;
+      return;
+    }
+    list.push(reference);
+    if (list.length > maxDistinct) {
+      list.sort(compareFallbackReference);
+      list.length = maxDistinct;
+    }
+  };
   const offer = (token: string, reference: EffectiveAmountReference) => {
     if (reference.path.length === 0) return;
     const hops = formalInputPathHops(reference.path, weth, entrySet);
     if (hops > samplingDepthLimit) return;
+    if (token !== weth) recordDiffSelectorCandidate(token, reference);
     const primary = references.get(token);
     const primaryHops = primary ? formalInputPathHops(primary.path, weth, entrySet) : Infinity;
     if (!primary || (allowReferenceUpgrade && token !== weth && hops > primaryHops && reference.amountIn > primary.amountIn)) {
@@ -2202,10 +2264,11 @@ export async function buildEffectiveMids(input: {
       const prevRow=previousRowsMap?.get(meta.edgeId);
       const originRow=(prevRow?.status==="quoted"?prevRow:undefined)??getRequestedOrigin(meta.edgeId)??oldRanking?.restoredPoolOrigins?.get(meta.edgeId);
       const own=originRow?.status==="quoted"?rowAmountReferences.get(originRow):undefined;
-      if(own&&token!==weth&&own.path.length&&formalInputPathHops(own.path,weth,entrySet)<=samplingDepthLimit&&
+      const ownStructurallyValid=!!own&&token!==weth&&own.path.length>0&&formalInputPathHops(own.path,weth,entrySet)<=samplingDepthLimit&&
         own.path[0]!.tokenIn===weth&&own.path[0]!.amountIn===referenceWethInput&&own.path[own.path.length-1]!.tokenOut===token&&
         own.path.every(s=>edges.has(s.edgeId)&&!input.disabledEdgeIds?.has(s.edgeId)&&!edges.get(s.edgeId)!.leavesStandingPosition)&&
-        hasSimpleTokens(own.path)&&!referenceSharesExplicitResource(own,meta.edge)){
+        hasSimpleTokens(own.path);
+      if(ownStructurallyValid&&!referenceSharesExplicitResource(own,meta.edge)){
         const choices=paidChoices.get(token)??new Map<string,EffectiveAmountReference>();paidChoices.set(token,choices);
         const key=planKey(own),same=choices.get(key);if(!same||own.amountIn>same.amountIn)choices.set(key,own);
         proposedRefByIndex.set(i,own);proposedAt[0]!.push(i);pinnedOwnReferences++;
@@ -2215,10 +2278,22 @@ export async function buildEffectiveMids(input: {
       if(p&&referenceSharesExplicitResource(p,meta.edge)){
         p=[...(paidChoices.get(token)?.values()??[])]
           .filter(r=>!referenceSharesExplicitResource(r,meta.edge))
-          .sort((a,b)=>{
-            if(a.amountIn!==b.amountIn)return b.amountIn>a.amountIn?1:-1;
-            return formalInputPathHops(a.path,weth,entrySet)-formalInputPathHops(b.path,weth,entrySet);
-          })[0];
+          .sort(compareFallbackReference)[0];
+      }
+      // Fallback only when no disjoint-resource producer exists: allow same-pool
+      // funding exclusively across different selectors (e.g. add_liquidity ->
+      // remove_liquidity_one_coin, deposit -> redeem), still blocking symmetric
+      // same-pool same-selector swaps.
+      if(!p){
+        if(ownStructurallyValid&&!referenceSharesSameSelectorResource(own,meta.edge)){
+          const choices=paidChoices.get(token)??new Map<string,EffectiveAmountReference>();paidChoices.set(token,choices);
+          const key=planKey(own),same=choices.get(key);if(!same||own.amountIn>same.amountIn)choices.set(key,own);
+          proposedRefByIndex.set(i,own);proposedAt[0]!.push(i);pinnedOwnReferences++;
+          return;
+        }
+        p=[...(paidChoices.get(token)?.values()??[])]
+          .filter(r=>!referenceSharesSameSelectorResource(r,meta.edge))
+          .sort(compareFallbackReference)[0];
       }
       if(p){proposedRefByIndex.set(i,p);proposedAt[0]!.push(i);}
       else if(token!==weth)unproposedDirtyTokens.add(token);
@@ -2235,7 +2310,7 @@ export async function buildEffectiveMids(input: {
     for (const [index, row] of reusable) {
       const reference = rowAmountReferences.get(row);
       const meta = metaAt(index);
-      if (!reference || referenceSharesExplicitResource(reference, meta.edge) || !reference.path.every(step => {
+      if (!reference || referenceSharesSameSelectorResource(reference, meta.edge) || !reference.path.every(step => {
         const edge = edges.get(step.edgeId);
         return edge && !edge.leavesStandingPosition && !input.disabledEdgeIds?.has(step.edgeId) &&
           step.instanceKey === edgeInstanceKey(edge) &&
@@ -2357,6 +2432,101 @@ export async function buildEffectiveMids(input: {
   const progressTimer = input.onProgress ? setInterval(report, 5000) : undefined;
   progressTimer?.unref();
   let finalRankOnly: ReadonlyMap<string, RankingEntry> | undefined;
+  const runQuoteWave = async (
+    depth: number,
+    activeLayer: readonly number[],
+    fresh: readonly number[],
+    planningStartedAt: number,
+    propagateOutputs: boolean,
+  ) => {
+    const wave = diagnostic ? { depth, directions: activeLayer.length, fresh: fresh.length,
+      planningMs: Math.max(0, performance.now() - planningStartedAt),
+      sessionPrepareMs: 0, quoteWorkMs: 0, propagationMs: 0 } : undefined;
+    if (wave) diagnostic!.waves.push(wave);
+    // Structural reachability is not a quote demand: failed upstream samples
+    // and clean carried rows need no new authority. Batch only this frontier;
+    // successful outputs below will determine the next one, without capping it.
+    if (input.prepareQuote && fresh.length > 0 && !closed()) {
+      phase = "preparing";
+      report();
+      const prepareStartedAt = wave ? performance.now() : 0;
+      const prepareReportMs = diagnostic?.progressCallbackMs ?? 0;
+      try { await input.prepareQuote(new Set(fresh.map(index => metaAt(index).edgeId))); }
+      finally { if (wave) wave.sessionPrepareMs = Math.max(0, performance.now() - prepareStartedAt -
+        (diagnostic!.progressCallbackMs - prepareReportMs)); }
+    }
+    if (phase !== "quoting") {
+      phase = "quoting";
+      report();
+    }
+    const quoteStartedAt = wave ? performance.now() : 0;
+    const quoteReportMs = diagnostic?.progressCallbackMs ?? 0;
+    let next = 0;
+    const worker = async () => {
+      for (;;) {
+        const index = fresh[next++];
+        if (index === undefined) return;
+        if (closed()) { unavailable(index, "cancelled"); continue; }
+        const item=metaAt(index),focused=!!poolPlan&&poolDirty.has(index);
+        if(focused)poolDispatches++;
+        let alternatives:EffectiveAmountReference[]|undefined,blocked:Set<string>|undefined;
+        for(;;){
+          const curAmountIn = getAmountIn(index)!;
+          const curRef = getRef(index)!;
+          const request:EffectiveMidQuoteRequest={edge:item.edge,amountIn:curAmountIn,reference:curRef,control,source,maxInputPathHops,
+            ...(input.perBlockRefreshStateKeys?.has(stateKeyFor(item.edgeId,item.edge))?{lane:"each-block" as const}:{})};
+          const observation={revertedResults:0};quoteCallsStarted++;
+          try {
+            const result=await observeAdapterRequests(observation,()=>input.quote(request));
+            if(focused&&item.edge.executionVerification==="startup-simulation"&&request.reference.path.length&&!result.inputReference)throw new Error("pool refresh lacks current-source prefix receipts");
+            accept(index,result);break;
+          } catch(error){
+            const id=focused&&!closed()&&startupFailedFundingEdge(error,request);
+            const hop=id?request.reference.path.findIndex(step=>step.edgeId===id):-1;
+            if(hop<0){failed(index,error,observation.revertedResults);break;}
+            (blocked??=new Set()).add(planKey(request.reference,hop+1));
+            alternatives??=[...(paidChoices.get(item.edge.tokenIn.toLowerCase())?.values()??[])]
+              .filter(r=>!referenceSharesSameSelectorResource(r,item.edge))
+              .sort((a,b)=>{
+                // Pop from tail: disjoint alternatives must be tried before any
+                // different-selector same-pool fallback, best candidate last.
+                const daSelf=referenceSharesExplicitResource(a,item.edge)?0:1;
+                const dbSelf=referenceSharesExplicitResource(b,item.edge)?0:1;
+                if(daSelf!==dbSelf)return daSelf-dbSelf;
+                if(a.amountIn!==b.amountIn)return a.amountIn>b.amountIn?1:-1;
+                const da=formalInputPathHops(a.path,weth,entrySet),db=formalInputPathHops(b.path,weth,entrySet);
+                return db-da||(a===b?0:betterReference(a,b)?1:-1);
+              });
+            let alt:EffectiveAmountReference|undefined;
+            while(alternatives.length&&!closed()){
+              const candidate=alternatives.pop()!;
+              if(!candidate.path.some((_,i)=>blocked!.has(planKey(candidate,i+1)))){alt=candidate;break;}
+            }
+            if(!alt){ // The target never ran; do not persist a paid-looking budget or trigger a target failure exclusion.
+              setRef(index,undefined);setAmountIn(index,null);exhaustedProposalOnly.add(index);unavailable(index,closed()?"cancelled":"missing-valuation");break;
+            }
+            setRef(index,alt);setAmountIn(index,alt.amountIn);
+          } finally {
+            quoteCallsSettled++;
+            if(Date.now()-lastProgressAt>=5000)report();
+          }
+          if(closed()){unavailable(index,"cancelled");break;}
+        }
+      }
+    };
+    try { await Promise.all(Array.from({ length: Math.min(input.concurrency, fresh.length) }, worker)); }
+    finally { if (wave) wave.quoteWorkMs = Math.max(0, performance.now() - quoteStartedAt -
+      (diagnostic!.progressCallbackMs - quoteReportMs)); }
+    if (propagateOutputs) {
+      const propagationStartedAt = wave ? performance.now() : 0;
+      for (const index of activeLayer) {
+        const row = rowAt(index)!;
+        const reference = input.cascadeAmountChanges ? getRef(index) : rowAmountReferences.get(row);
+        if (reference) offerOutput(row, reference);
+      }
+      if (wave) wave.propagationMs = Math.max(0, performance.now() - propagationStartedAt);
+    }
+  };
   try {
   for (let depth = startWave; depth <= samplingDepthLimit; depth++) {
     const planningStartedAt = diagnostic ? performance.now() : 0;
@@ -2460,18 +2630,40 @@ export async function buildEffectiveMids(input: {
           (poolPlan
             ? [...(paidChoices.get(token)?.values() ?? [])]
                 .filter(r => !referenceSharesExplicitResource(r, item.edge))
-                .sort((a, b) => {
-                  if (a.amountIn !== b.amountIn) return b.amountIn > a.amountIn ? 1 : -1;
-                  return formalInputPathHops(a.path, weth, entrySet) - formalInputPathHops(b.path, weth, entrySet);
-                })[0]
+                .sort(compareFallbackReference)[0]
             : undefined);
         if (validCrossHop) {
           reference = validCrossHop;
+        } else if (poolPlan) {
+          const proposedRef = rowAt(index) === undefined ? proposedRefByIndex.get(index) : undefined;
+          const diffSelAlt =
+            proposedRef && !referenceSharesSameSelectorResource(proposedRef, item.edge)
+              ? proposedRef
+              : reference && !referenceSharesSameSelectorResource(reference, item.edge)
+                ? reference
+                : [...(paidChoices.get(token)?.values() ?? [])]
+                    .filter(r => !referenceSharesSameSelectorResource(r, item.edge))
+                    .sort(compareFallbackReference)[0];
+          if (diffSelAlt && (proposedRef !== undefined || !unproposedDirtyTokens.has(token))) {
+            reference = diffSelAlt;
+          } else {
+            if (rowAt(index) !== undefined) continue;
+            if (reference || diffSelAlt) {
+              const waiting = deferredSelfResource.get(token);
+              if (!waiting) deferredSelfResource.set(token, [index]);
+              else if (!waiting.includes(index)) waiting.push(index);
+            } else {
+              frontierDirections++;
+              unavailable(index, "missing-valuation");
+            }
+            continue;
+          }
         } else {
           if (rowAt(index) !== undefined) continue;
-          if (!poolPlan && depth < samplingDepthLimit) {
+          if (reference) {
             const waiting = deferredSelfResource.get(token);
-            if (waiting) waiting.push(index); else deferredSelfResource.set(token, [index]);
+            if (!waiting) deferredSelfResource.set(token, [index]);
+            else if (!waiting.includes(index)) waiting.push(index);
           } else {
             frontierDirections++;
             unavailable(index, "missing-valuation");
@@ -2504,91 +2696,77 @@ export async function buildEffectiveMids(input: {
       setRef(index, reference);
       setAmountIn(index, reference.amountIn);
       const prior = reusable.get(index);
-      if (prior && prior.amountIn !== null && !referenceSharesExplicitResource(rowAmountReferences.get(prior), item.edge) &&
+      const priorRef = prior ? rowAmountReferences.get(prior) : undefined;
+      const priorResourceCompatible =
+        !referenceSharesSameSelectorResource(priorRef, item.edge) &&
+        (!referenceSharesExplicitResource(priorRef, item.edge) || referenceSharesExplicitResource(reference, item.edge));
+      if (prior && prior.amountIn !== null && priorResourceCompatible &&
           (!input.cascadeAmountChanges || prior.amountIn === reference.amountIn)) storeRow(index, prior, true);
       else if (closed()) unavailable(index, "cancelled");
       else fresh.push(index);
     }
-    const wave = diagnostic ? { depth, directions: activeLayer.length, fresh: fresh.length,
-      planningMs: Math.max(0, performance.now() - planningStartedAt),
-      sessionPrepareMs: 0, quoteWorkMs: 0, propagationMs: 0 } : undefined;
-    if (wave) diagnostic!.waves.push(wave);
-    // Structural reachability is not a quote demand: failed upstream samples
-    // and clean carried rows need no new authority. Batch only this frontier;
-    // successful outputs below will determine the next one, without capping it.
-    if (input.prepareQuote && fresh.length > 0 && !closed()) {
-      phase = "preparing";
-      report();
-      const prepareStartedAt = wave ? performance.now() : 0;
-      const prepareReportMs = diagnostic?.progressCallbackMs ?? 0;
-      try { await input.prepareQuote(new Set(fresh.map(index => metaAt(index).edgeId))); }
-      finally { if (wave) wave.sessionPrepareMs = Math.max(0, performance.now() - prepareStartedAt -
-        (diagnostic!.progressCallbackMs - prepareReportMs)); }
-    }
-    if (phase !== "quoting") {
-      phase = "quoting";
-      report();
-    }
-    const quoteStartedAt = wave ? performance.now() : 0;
-    const quoteReportMs = diagnostic?.progressCallbackMs ?? 0;
-    let next = 0;
-    const worker = async () => {
-      for (;;) {
-        const index = fresh[next++];
-        if (index === undefined) return;
-        if (closed()) { unavailable(index, "cancelled"); continue; }
-        const item=metaAt(index),focused=!!poolPlan&&poolDirty.has(index);
-        if(focused)poolDispatches++;
-        let alternatives:EffectiveAmountReference[]|undefined,blocked:Set<string>|undefined;
-        for(;;){
-          const curAmountIn = getAmountIn(index)!;
-          const curRef = getRef(index)!;
-          const request:EffectiveMidQuoteRequest={edge:item.edge,amountIn:curAmountIn,reference:curRef,control,source,maxInputPathHops,
-            ...(input.perBlockRefreshStateKeys?.has(stateKeyFor(item.edgeId,item.edge))?{lane:"each-block" as const}:{})};
-          const observation={revertedResults:0};quoteCallsStarted++;
-          try {
-            const result=await observeAdapterRequests(observation,()=>input.quote(request));
-            if(focused&&item.edge.executionVerification==="startup-simulation"&&request.reference.path.length&&!result.inputReference)throw new Error("pool refresh lacks current-source prefix receipts");
-            accept(index,result);break;
-          } catch(error){
-            const id=focused&&!closed()&&startupFailedFundingEdge(error,request);
-            const hop=id?request.reference.path.findIndex(step=>step.edgeId===id):-1;
-            if(hop<0){failed(index,error,observation.revertedResults);break;}
-            (blocked??=new Set()).add(planKey(request.reference,hop+1));
-            alternatives??=[...(paidChoices.get(item.edge.tokenIn.toLowerCase())?.values()??[])]
-              .filter(r=>!referenceSharesExplicitResource(r,item.edge))
-              .sort((a,b)=>{
-                if(a.amountIn!==b.amountIn)return a.amountIn>b.amountIn?1:-1;
-                const da=formalInputPathHops(a.path,weth,entrySet),db=formalInputPathHops(b.path,weth,entrySet);
-                return db-da||(betterReference(a,b)?1:-1);
-              });
-            let alt:EffectiveAmountReference|undefined;
-            while(alternatives.length&&!closed()){
-              const candidate=alternatives.pop()!;
-              if(!candidate.path.some((_,i)=>blocked!.has(planKey(candidate,i+1)))){alt=candidate;break;}
-            }
-            if(!alt){ // The target never ran; do not persist a paid-looking budget or trigger a target failure exclusion.
-              setRef(index,undefined);setAmountIn(index,null);exhaustedProposalOnly.add(index);unavailable(index,closed()?"cancelled":"missing-valuation");break;
-            }
-            setRef(index,alt);setAmountIn(index,alt.amountIn);
-          } finally {
-            quoteCallsSettled++;
-            if(Date.now()-lastProgressAt>=5000)report();
-          }
-          if(closed()){unavailable(index,"cancelled");break;}
+    await runQuoteWave(depth, activeLayer, fresh, planningStartedAt, true);
+  }
+  if (deferredSelfResource.size > 0 && !closed()) {
+    // Terminal fallback wave for directions that found no disjoint-resource
+    // producer at any depth: allow same-pool funding exclusively across
+    // different selectors (e.g. LP add_liquidity -> remove_liquidity_one_coin,
+    // vault deposit -> redeem), ranking candidates with the existing best-output
+    // comparator while continuing to block same-pool same-selector swaps.
+    const planningStartedAt = diagnostic ? performance.now() : 0;
+    const fallbackIndices = [...new Set([...deferredSelfResource.values()].flat())]
+      .filter(index => rowAt(index) === undefined)
+      .sort((a, b) => a - b);
+    const activeLayer: number[] = [];
+    const fresh: number[] = [];
+    for (const index of fallbackIndices) {
+      const item = metaAt(index);
+      const token = item.tokenIn;
+      const candidates = new Set<EffectiveAmountReference>();
+      const primary = references.get(token);
+      if (primary) candidates.add(primary);
+      for (const cand of sameWaveFallbacks.get(token) ?? []) candidates.add(cand);
+      for (const cand of deferredFallbacks.get(token) ?? []) candidates.add(cand);
+      for (const cand of diffSelectorFallbacks.get(token) ?? []) candidates.add(cand);
+      if (poolPlan) {
+        for (const cand of paidChoices.get(token)?.values() ?? []) candidates.add(cand);
+      }
+      const fallbackRef = [...candidates]
+        .filter(cand => !referenceSharesSameSelectorResource(cand, item.edge))
+        .sort(compareFallbackReference)[0];
+      if (!fallbackRef) {
+        frontierDirections++;
+        unavailable(index, "missing-valuation");
+        continue;
+      }
+      frontierDirections++;
+      activeLayer.push(index);
+      const bridge = bridges.has(item.edgeId) ? rankingCandidates.get(index) : undefined;
+      if (bridge && !closed()) {
+        const out = item.edge.tokenOut.toLowerCase();
+        if (references.has(out) || formalInputPathHops(fallbackRef.path, weth, entrySet) >= samplingDepthLimit ||
+            fallbackRef.path.some(step => step.tokenIn === out || step.tokenOut === out)) {
+          setRankOnly(item.edgeId, bridge);
+          unavailable(index, "missing-valuation");
+          continue;
         }
       }
-    };
-    try { await Promise.all(Array.from({ length: Math.min(input.concurrency, fresh.length) }, worker)); }
-    finally { if (wave) wave.quoteWorkMs = Math.max(0, performance.now() - quoteStartedAt -
-      (diagnostic!.progressCallbackMs - quoteReportMs)); }
-    const propagationStartedAt = wave ? performance.now() : 0;
-    for (const index of activeLayer) {
-      const row = rowAt(index)!;
-      const reference = input.cascadeAmountChanges ? getRef(index) : rowAmountReferences.get(row);
-      if (reference) offerOutput(row, reference);
+      setRef(index, fallbackRef);
+      setAmountIn(index, fallbackRef.amountIn);
+      const prior = reusable.get(index);
+      const priorRef = prior ? rowAmountReferences.get(prior) : undefined;
+      if (prior && prior.amountIn !== null && !referenceSharesSameSelectorResource(priorRef, item.edge) &&
+          (!input.cascadeAmountChanges || prior.amountIn === fallbackRef.amountIn)) {
+        storeRow(index, prior, true);
+      } else if (closed()) {
+        unavailable(index, "cancelled");
+      } else {
+        fresh.push(index);
+      }
     }
-    if (wave) wave.propagationMs = Math.max(0, performance.now() - propagationStartedAt);
+    if (activeLayer.length > 0) {
+      await runQuoteWave(samplingDepthLimit + 1, activeLayer, fresh, planningStartedAt, false);
+    }
   }
   const assemblyStartedAt = diagnostic ? performance.now() : 0;
   if (fastPoolCarryIndices !== undefined) {

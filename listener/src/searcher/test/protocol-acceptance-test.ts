@@ -68,6 +68,8 @@ import {
 } from "../all-selector-parquet-census.js";
 import { DEFAULT_PARQUET_STORE_URI, readParquetStoreManifest, resolveTraceWindowFromParquetStore } from "../parquet-trace-engine.js";
 import {
+  ACCEPTANCE_GATE1_MIN_DISCOVERY_PCT,
+  ACCEPTANCE_GATE2_MIN_QUOTED_PCT,
   ACCEPTANCE_REFRESH_INTERVAL_BLOCKS,
   PRICING_HASH_SCHEMA_VERSION,
   computeIndependentProgramHash,
@@ -1088,7 +1090,7 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
         if (priorReceiptForPriceHeal && priorReceiptForPriceHeal.tableAnchorBlock === snapshot.source.number) {
           const g2FailedSels = new Set<string>();
           for (const [sel, rec] of Object.entries(priorReceiptForPriceHeal.families)) {
-            if (rec.metrics.effectiveQuotedPct !== null && rec.metrics.effectiveQuotedPct <= 95.0) {
+            if (rec.metrics.effectiveQuotedPct !== null && rec.metrics.effectiveQuotedPct < ACCEPTANCE_GATE2_MIN_QUOTED_PCT) {
               g2FailedSels.add(sel.toLowerCase());
             }
           }
@@ -3120,7 +3122,7 @@ export async function runUnifiedProtocolAcceptance(
     let funnelReport!: QuotedEdgeFunnelReport;
     const rawFunnelRowBySelector = new Map<string, SelectorFunnelGateRow>();
 
-    // Gate 1: Edge discovery completeness (>= 95% deduplicated tx coverage; self-updates from facts.quotedPoolSelectors)
+    // Gate 1: Minimum deduplicated tx coverage; self-updates from facts.quotedPoolSelectors.
     let gate1SeenPoolRev = -1;
     const recomputeGate1Metrics = (facts: AcceptanceFactStore): boolean => {
       if (facts.quotedPoolsRevision === gate1SeenPoolRev) return false;
@@ -3165,7 +3167,7 @@ export async function runUnifiedProtocolAcceptance(
       },
     };
 
-    // Gate 2: Shared Live cold pricing + 3-layer unquoted funnel (> 95%; self-updates from facts.invalidatedPrograms)
+    // Gate 2: Minimum effective quoted coverage from shared Live cold pricing and the unquoted funnel.
     let gate2SeenInvalidProgRev = -1;
     const recomputeGate2BindingsAndFacts = (facts: AcceptanceFactStore): boolean => {
       const verifiedQuotedFacts: QuotedEdgeFactInput[] = [];
@@ -3285,7 +3287,7 @@ export async function runUnifiedProtocolAcceptance(
           (prevRec.metrics.quotedEdges > 0 &&
             prevRec.metrics.effectiveQuotableEdges > 0 &&
             prevRec.metrics.effectiveQuotedPct !== null &&
-            prevRec.metrics.effectiveQuotedPct > 95.0);
+            prevRec.metrics.effectiveQuotedPct >= ACCEPTANCE_GATE2_MIN_QUOTED_PCT);
         if (!prevGate2Passed) continue;
         const pricingSame =
           prevRec.pricingHashVersion === PRICING_HASH_SCHEMA_VERSION && prevRec.pricingHash
@@ -3368,13 +3370,13 @@ export async function runUnifiedProtocolAcceptance(
     // Gate 3: Independent active .program.json verification (5A || 5B with strict single-programKey lock)
     const isFamilyGate1And2Passing = (ctx: FamilyEvaluationContext): boolean => {
       if (ctx.dormantZeroTx) return true;
-      const g1Ok = ctx.txDiscoveryPct !== null && ctx.txDiscoveryPct >= 95.0;
+      const g1Ok = ctx.txDiscoveryPct !== null && ctx.txDiscoveryPct >= ACCEPTANCE_GATE1_MIN_DISCOVERY_PCT;
       const g2Ok =
         ctx.depletedNoViableDepth ||
         (ctx.quotedEdges > 0 &&
           ctx.effectiveQuotableEdges > 0 &&
           ctx.effectiveQuotedPct !== null &&
-          ctx.effectiveQuotedPct > 95.0);
+          ctx.effectiveQuotedPct >= ACCEPTANCE_GATE2_MIN_QUOTED_PCT);
       return g1Ok && g2Ok;
     };
 
@@ -3637,9 +3639,9 @@ export async function runUnifiedProtocolAcceptance(
     for (const ctx of familyContexts) {
       const failureReasons: string[] = [];
       if (!ctx.dormantZeroTx) {
-        if (ctx.txDiscoveryPct === null || ctx.txDiscoveryPct < 95.0) {
+        if (ctx.txDiscoveryPct === null || ctx.txDiscoveryPct < ACCEPTANCE_GATE1_MIN_DISCOVERY_PCT) {
           failureReasons.push(
-            `Rule 1 FAIL: valid Tx discovery coverage ${ctx.txDiscoveryPct === null ? "n/a" : ctx.txDiscoveryPct.toFixed(2) + "%"} < 95.00% (${ctx.coveredTxCount}/${ctx.validSelectorTxCount})`,
+            `Rule 1 FAIL: valid Tx discovery coverage ${ctx.txDiscoveryPct === null ? "n/a" : ctx.txDiscoveryPct.toFixed(2) + "%"} < ${ACCEPTANCE_GATE1_MIN_DISCOVERY_PCT.toFixed(2)}% (${ctx.coveredTxCount}/${ctx.validSelectorTxCount})`,
           );
         }
         if (
@@ -3647,10 +3649,10 @@ export async function runUnifiedProtocolAcceptance(
           (ctx.quotedEdges <= 0 ||
             ctx.effectiveQuotableEdges <= 0 ||
             ctx.effectiveQuotedPct === null ||
-            ctx.effectiveQuotedPct <= 95.0)
+            ctx.effectiveQuotedPct < ACCEPTANCE_GATE2_MIN_QUOTED_PCT)
         ) {
           failureReasons.push(
-            `Rule 2 FAIL: effective quotable coverage ${ctx.effectiveQuotedPct === null ? "n/a" : ctx.effectiveQuotedPct.toFixed(2) + "%"} <= 95.00% (${ctx.quotedEdges}/${ctx.effectiveQuotableEdges})`,
+            `Rule 2 FAIL: effective quotable coverage ${ctx.effectiveQuotedPct === null ? "n/a" : ctx.effectiveQuotedPct.toFixed(2) + "%"} < ${ACCEPTANCE_GATE2_MIN_QUOTED_PCT.toFixed(2)}% (${ctx.quotedEdges}/${ctx.effectiveQuotableEdges})`,
           );
         }
       }

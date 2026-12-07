@@ -3,6 +3,8 @@ export declare const ACCEPTANCE_REFRESH_INTERVAL_BLOCKS: 14400;
 export declare const ACCEPTANCE_MAX_LAUNCH_AGE_BLOCKS: 15600;
 export declare const ACCEPTANCE_RECEIPT_FILENAME: "protocol-acceptance-receipt.json";
 export declare const PRICING_HASH_SCHEMA_VERSION: 2;
+export declare const ACCEPTANCE_GATE1_MIN_DISCOVERY_PCT: 90;
+export declare const ACCEPTANCE_GATE2_MIN_QUOTED_PCT: 90;
 
 export interface AcceptanceLayout {
   readonly root: string;

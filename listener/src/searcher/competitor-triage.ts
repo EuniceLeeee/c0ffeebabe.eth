@@ -1,0 +1,1286 @@
+import assert from "node:assert/strict";
+import { getOrCreateLiveTxEdgeExtractor } from "./analyze-address-live-coverage.js";
+import {
+  inspectStaticRouteCoverage,
+  type StaticRouteCoverageReport,
+  type StaticRouteLegQuery,
+} from "./runtime/live-blockscan-runtime.js";
+
+const WETH_ADDRESS = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
+const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
+const NATIVE_ETH_SENTINEL = "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+const TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+const APPROVAL_TOPIC = "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925";
+const WETH_DEPOSIT_TOPIC = "0xe1fffcc4923d04b559f4d29a8bfc6cda04eb5b0d3c460751c2402c5c5cc9109c";
+const WETH_WITHDRAWAL_TOPIC = "0x7fcf532c15f0a6db0bd6d0e038bea71d30d808c7d98cb3bf7268a95bf5081b65";
+const UNIV4_POOL_MANAGER = "0x000000000004444c5dc75cb358380d2e3de08a90";
+const BALANCER_V2_VAULT = "0xba12222222228d8ba445958a75a0704d566bf2c8";
+const MORPHO_BLUE = "0xbbbbbbbbbb9cc5e90e3b3af64bdaf62c37eeffcb";
+
+const SINGLETON_POOL_VAULTS = new Set<string>([
+  UNIV4_POOL_MANAGER,
+  BALANCER_V2_VAULT,
+]);
+
+const SKIPPED_UTILITY_SELECTORS = new Set([
+  "0xa9059cbb", // transfer(address,uint256)
+  "0x23b872dd", // transferFrom(address,address,uint256)
+  "0x095ea7b3", // approve(address,uint256)
+  "0x70a08231", // balanceOf(address)
+  "0xdd62ed3e", // allowance(address,address)
+  "0x18160ddd", // totalSupply()
+  "0x313ce567", // decimals()
+  "0xd0e30db0", // deposit()
+  "0x2e1a7d4d", // withdraw(uint256)
+  "0xd505accf", // permit(...)
+]);
+
+/**
+ * Internal ERC20 / LP share bookkeeping selectors emitted as nested subcalls
+ * by a pool contract (e.g. Curve TriCrypto2 add_liquidity -> LP.mint,
+ * remove_liquidity_one_coin -> LP.burnFrom). Direct bot-initiated calls to
+ * these selectors are still preserved; only nested non-actor subcalls inside
+ * an enclosing protocol leg are skipped.
+ */
+const INTERNAL_LP_BOOKKEEPING_SELECTORS = new Set([
+  "0x40c10f19", // mint(address,uint256)
+  "0x79cc6790", // burnFrom(address,uint256)
+  "0x42966c68", // burn(uint256)
+  "0x9dc29fac", // burn(address,uint256)
+]);
+
+function isEvmPrecompileAddress(addr: string): boolean {
+  if (!/^0x[0-9a-f]{40}$/i.test(addr)) return false;
+  try {
+    const n = BigInt(addr);
+    return n >= 1n && n <= 0x100n;
+  } catch {
+    return false;
+  }
+}
+
+const DUST_WEI = 10n;
+const TOPIC32_RE = /^0x[0-9a-fA-F]{64}$/;
+const PADDED_ADDR_TOPIC_RE = /^0x0{24}[0-9a-fA-F]{40}$/;
+
+export interface RawLogLike {
+  readonly address: string;
+  readonly topics: readonly string[];
+  readonly data: string;
+}
+
+export interface CallTraceFrame {
+  readonly type?: string;
+  readonly from?: string;
+  readonly to?: string;
+  readonly value?: string;
+  readonly input?: string;
+  readonly error?: string;
+  readonly calls?: readonly CallTraceFrame[];
+}
+
+export interface ParityFrameLike {
+  readonly ok: boolean;
+  readonly kind: string;
+  readonly sender: string;
+  readonly target: string;
+  readonly value: string;
+  readonly selector?: string;
+  readonly discoveryInput?: string;
+  readonly path?: string | readonly number[];
+}
+
+export interface MinimalReceiptLike {
+  readonly transactionHash?: string;
+  readonly transactionIndex: number | string;
+  readonly from: string;
+  readonly to?: string | null;
+  readonly status?: number | string;
+  readonly logs: readonly RawLogLike[];
+}
+
+export interface CompetitorProfitMetrics {
+  readonly ethWethGrossWei: bigint;
+  readonly coinbaseInternalBribeWei: bigint;
+  readonly erc20Deltas: ReadonlyMap<string, bigint>;
+  readonly profitMode: "ETH_WETH" | "TOKEN_RETAINED_OR_MIXED";
+}
+
+export type NonAtomicExclusionReason = "EXCLUDED_INVENTORY_SPEND" | "EXCLUDED_SANDWICH";
+
+export interface NonAtomicCheckResult {
+  readonly excluded: boolean;
+  readonly reason?: NonAtomicExclusionReason;
+  readonly detail?: string;
+}
+
+export type CompetitorStrategyKind = "EXCLUDED" | "BLOCKSCAN" | "BACKRUN";
+export type BackrunSubkind = "BACKRUN_PRIMARY" | "BACKRUN_BUNDLE_SWEEP";
+export type CausalPrefixMode = "none" | "sparse-edge-touch" | "sparse-transitive" | "full-prefix-fallback";
+
+export interface CompetitorTriageRecord {
+  readonly schema: "competitor-triage/v1";
+  readonly txHash: string;
+  readonly blockNumber: number;
+  readonly txIndex: number;
+  readonly txFrom: string;
+  readonly txTo: string | null;
+  readonly strategyKind: CompetitorStrategyKind;
+  readonly backrunSubkind: BackrunSubkind | null;
+  readonly exclusionReason: NonAtomicExclusionReason | null;
+  readonly exclusionDetail: string | null;
+  readonly victimTxHash: string | null;
+  readonly victimTxIndex: number | null;
+  readonly causalMethod: "top-of-block" | "resource-overlap-critical" | "prefix-binary-search" | "excluded" | "unresolved";
+  readonly replayTargetBlock: number | null;
+  readonly prefixThroughIndex: number | null;
+  readonly prefixTxIndices: readonly number[] | null;
+  readonly prefixMode: CausalPrefixMode;
+  readonly ethWethGrossWei: string;
+  readonly coinbaseInternalBribeWei: string;
+  readonly gasUsed: string;
+  readonly baseFeeCostWei: string;
+  readonly priorityFeeCostWei: string;
+  readonly profitMode: "ETH_WETH" | "TOKEN_RETAINED_OR_MIXED";
+  readonly cycleClosed: boolean;
+  readonly uncapturedCalls: readonly string[];
+  readonly legs: readonly StaticRouteLegQuery[];
+  readonly coverage: StaticRouteCoverageReport | null;
+}
+
+export interface BlockRpcCacheEntry {
+  readonly block: any;
+  readonly receipts: any[];
+}
+
+export type BlockRpcCache = Map<number, BlockRpcCacheEntry>;
+
+function topicAddress(topic: string | undefined): string | null {
+  if (!topic || !TOPIC32_RE.test(topic)) return null;
+  return `0x${topic.slice(-40)}`.toLowerCase();
+}
+
+function parseHexBigInt(val: string | number | bigint | undefined | null): bigint {
+  if (typeof val === "bigint") return val;
+  if (typeof val === "number") return BigInt(val);
+  if (typeof val !== "string" || val === "" || val === "0x") return 0n;
+  return BigInt(val);
+}
+
+function normalizeCycleAsset(token: string): string {
+  const low = token.toLowerCase();
+  if (low === ZERO_ADDRESS || low === NATIVE_ETH_SENTINEL) return WETH_ADDRESS;
+  return low;
+}
+
+/**
+ * Verify that the extracted swap/conversion legs form a self-contained closed
+ * atomic arbitrage subgraph (normalizing Native ETH <-> WETH):
+ *  1. At least 2 conversion legs;
+ *  2. Every leg's normalized `tokenIn` is produced as some leg's normalized `tokenOut`
+ *     (otherwise at least one input asset was sourced outside the extracted swap legs,
+ *     e.g. a reward harvest, staking claim, liquidation, callback drain, or unadapted leg);
+ *  3. The directed token graph contains at least one directed cycle.
+ */
+export function isClosedConversionCycle(legs: readonly StaticRouteLegQuery[]): boolean {
+  if (legs.length < 2) return false;
+  const adj = new Map<string, Set<string>>();
+  const ins = new Set<string>();
+  const outs = new Set<string>();
+  for (const leg of legs) {
+    const a = normalizeCycleAsset(leg.tokenIn);
+    const b = normalizeCycleAsset(leg.tokenOut);
+    ins.add(a);
+    outs.add(b);
+    let next = adj.get(a);
+    if (!next) {
+      next = new Set<string>();
+      adj.set(a, next);
+    }
+    next.add(b);
+  }
+  for (const tokenIn of ins) {
+    if (!outs.has(tokenIn)) return false;
+  }
+  // Standard 3-color DFS cycle detection (0=unvisited, 1=visiting, 2=done).
+  const state = new Map<string, number>();
+  const dfs = (u: string): boolean => {
+    state.set(u, 1);
+    const neighbors = adj.get(u);
+    if (neighbors) {
+      for (const v of neighbors) {
+        const st = state.get(v) ?? 0;
+        if (st === 1) return true;
+        if (st === 0 && dfs(v)) return true;
+      }
+    }
+    state.set(u, 2);
+    return false;
+  };
+  for (const u of adj.keys()) {
+    if ((state.get(u) ?? 0) === 0 && dfs(u)) return true;
+  }
+  return false;
+}
+
+function framePathSegments(path: string | readonly number[] | undefined): string[] {
+  if (typeof path === "string") {
+    return path.length === 0 ? [] : path.split(".").filter((s) => s.length > 0);
+  }
+  if (Array.isArray(path)) return path.map((x) => String(x));
+  return [];
+}
+
+/**
+ * Identify direct non-static calls from the competitor's bot/EOA that were NOT
+ * captured as swap legs or funding calls (e.g. reward harvests, MasterChef claims,
+ * liquidations, unprotected callback drains, or ERC-314 transfer-for-ETH hooks).
+ */
+export function extractUncapturedBotCalls(input: {
+  readonly frames: readonly ParityFrameLike[];
+  readonly actors: ReadonlySet<string>;
+  readonly legs: readonly StaticRouteLegQuery[];
+  readonly fundingPools?: ReadonlySet<string>;
+  readonly blockMiner?: string;
+}): readonly string[] {
+  const capturedLegKeys = new Set<string>();
+  for (const leg of input.legs) {
+    capturedLegKeys.add(`${leg.pool.toLowerCase()}:${leg.selector.toLowerCase()}`);
+  }
+  const fundingPools = input.fundingPools ?? new Set<string>();
+  const minerLower = input.blockMiner?.toLowerCase() ?? "";
+
+  // Detect ERC-314 style transfer() calls whose subtree sends native ETH back to an actor.
+  const ethReturnParentPrefixes = new Set<string>();
+  for (const f of input.frames) {
+    if (!f.ok || f.kind !== "call") continue;
+    const segs = framePathSegments(f.path);
+    if (segs.length === 0) continue;
+    const val = parseHexBigInt(f.value);
+    if (val <= 0n) continue;
+    if (!input.actors.has(f.target.toLowerCase())) continue;
+    if (f.sender.toLowerCase() === WETH_ADDRESS || input.actors.has(f.sender.toLowerCase())) continue;
+    for (let depth = 1; depth <= segs.length; depth++) {
+      ethReturnParentPrefixes.add(segs.slice(0, depth).join("."));
+    }
+  }
+
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const f of input.frames) {
+    if (!f.ok || f.kind !== "call") continue;
+    const from = f.sender.toLowerCase();
+    const to = f.target.toLowerCase();
+    if (!input.actors.has(from) || input.actors.has(to)) continue;
+    if (!to || to === WETH_ADDRESS || to === minerLower || isEvmPrecompileAddress(to)) continue;
+    if (fundingPools.has(to) || to === MORPHO_BLUE) continue;
+    const rawSel =
+      f.selector ??
+      (typeof f.discoveryInput === "string" && f.discoveryInput.length >= 10
+        ? f.discoveryInput.slice(0, 10)
+        : "0x");
+    const sel = rawSel.toLowerCase();
+    if (sel === "0x" || sel.length !== 10) continue;
+    if (capturedLegKeys.has(`${to}:${sel}`)) continue;
+    // Skip singleton vault internal unlock/settle/take helpers if a leg already captured the vault.
+    if (SINGLETON_POOL_VAULTS.has(to) && input.legs.some((l) => l.pool.toLowerCase() === to)) continue;
+    const pathKey = framePathSegments(f.path).join(".");
+    const isTransferEthSwap =
+      (sel === "0xa9059cbb" || sel === "0x23b872dd") && pathKey !== "" && ethReturnParentPrefixes.has(pathKey);
+    if (SKIPPED_UTILITY_SELECTORS.has(sel) && !isTransferEthSwap) continue;
+    const key = isTransferEthSwap ? `${sel}[eth-hook]:${to}` : `${sel}:${to}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(key);
+  }
+  return Object.freeze(out);
+}
+
+function actorSet(txFrom: string, txTo: string | null | undefined): Set<string> {
+  const out = new Set<string>([txFrom.toLowerCase()]);
+  if (txTo) out.add(txTo.toLowerCase());
+  return out;
+}
+
+/**
+ * Extract mutated DEX/protocol resource keys from receipt logs while ignoring
+ * token transfers/approvals and WETH wrap/unwrap events. Disambiguates
+ * singleton pool vaults (Uniswap V4 PoolManager, Balancer V2 Vault) by 32-byte poolId (topic[1]).
+ */
+export function extractPoolResourcesFromLogs(
+  logs: readonly RawLogLike[],
+  excludeActors?: ReadonlySet<string>,
+): Set<string> {
+  const resources = new Set<string>();
+  for (const log of logs) {
+    const addr = log.address.toLowerCase();
+    if (excludeActors?.has(addr)) continue;
+    const topic0 = log.topics[0]?.toLowerCase() ?? "";
+    if (
+      topic0 === TRANSFER_TOPIC ||
+      topic0 === APPROVAL_TOPIC ||
+      (addr === WETH_ADDRESS && (topic0 === WETH_DEPOSIT_TOPIC || topic0 === WETH_WITHDRAWAL_TOPIC))
+    ) {
+      continue;
+    }
+    if (addr === WETH_ADDRESS) continue;
+    const topic1 = log.topics[1]?.toLowerCase();
+    if (SINGLETON_POOL_VAULTS.has(addr)) {
+      if (topic1 && TOPIC32_RE.test(topic1)) {
+        resources.add(`${addr}:${topic1}`);
+      }
+      continue;
+    }
+    if (addr === MORPHO_BLUE) {
+      // Morpho Blue market operations use a non-address 32-byte market Id in topic[1];
+      // ignore FlashLoan events whose topic[1] is a 20-byte caller address.
+      if (topic1 && TOPIC32_RE.test(topic1) && !PADDED_ADDR_TOPIC_RE.test(topic1)) {
+        resources.add(`${addr}:${topic1}`);
+      }
+      continue;
+    }
+    resources.add(addr);
+  }
+  return resources;
+}
+
+function receiptTouchesActivePools(
+  logs: readonly RawLogLike[],
+  activeNonSingletonPools: ReadonlySet<string>,
+  activeScopedPoolIds: ReadonlySet<string>,
+): boolean {
+  for (const log of logs) {
+    const addr = log.address.toLowerCase();
+    const topic0 = log.topics[0]?.toLowerCase() ?? "";
+    if (topic0 === TRANSFER_TOPIC && log.topics.length >= 3) {
+      const from = topicAddress(log.topics[1]);
+      const to = topicAddress(log.topics[2]);
+      if ((from && activeNonSingletonPools.has(from)) || (to && activeNonSingletonPools.has(to))) {
+        return true;
+      }
+      continue;
+    }
+    if (
+      topic0 === APPROVAL_TOPIC ||
+      (addr === WETH_ADDRESS && (topic0 === WETH_DEPOSIT_TOPIC || topic0 === WETH_WITHDRAWAL_TOPIC))
+    ) {
+      continue;
+    }
+    if (addr === WETH_ADDRESS) continue;
+    if (SINGLETON_POOL_VAULTS.has(addr) || addr === MORPHO_BLUE) {
+      const topic1 = log.topics[1]?.toLowerCase();
+      if (topic1 && TOPIC32_RE.test(topic1) && activeScopedPoolIds.has(`${addr}:${topic1}`)) {
+        return true;
+      }
+      continue;
+    }
+    if (activeNonSingletonPools.has(addr)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function serializeMatchingPoolLogs(
+  logs: readonly any[],
+  targetPools: ReadonlySet<string>,
+  targetScopedPoolIds: ReadonlySet<string>,
+): string[] {
+  const out: string[] = [];
+  for (const log of logs) {
+    if (!log || typeof log.address !== "string") continue;
+    const addr = log.address.toLowerCase();
+    const topics = Array.isArray(log.topics) ? log.topics.map((t: unknown) => String(t).toLowerCase()) : [];
+    const topic0 = topics[0] ?? "";
+    let matches = false;
+    if (topic0 === TRANSFER_TOPIC && topics.length >= 3) {
+      const from = topicAddress(topics[1]);
+      const to = topicAddress(topics[2]);
+      matches = Boolean((from && targetPools.has(from)) || (to && targetPools.has(to)));
+    } else if (
+      topic0 === APPROVAL_TOPIC ||
+      (addr === WETH_ADDRESS && (topic0 === WETH_DEPOSIT_TOPIC || topic0 === WETH_WITHDRAWAL_TOPIC)) ||
+      addr === WETH_ADDRESS
+    ) {
+      matches = false;
+    } else if (SINGLETON_POOL_VAULTS.has(addr) || addr === MORPHO_BLUE) {
+      const topic1 = topics[1];
+      matches = Boolean(topic1 && TOPIC32_RE.test(topic1) && targetScopedPoolIds.has(`${addr}:${topic1}`));
+    } else {
+      matches = targetPools.has(addr);
+    }
+    if (!matches) continue;
+    const data = String(log.data ?? "0x").toLowerCase();
+    out.push(`${addr}|${topics.join(",")}|${data}`);
+  }
+  return out;
+}
+
+export interface BuildCausalPredecessorClosureInput {
+  readonly transactions: readonly { readonly from?: string | null }[];
+  readonly receipts: readonly MinimalReceiptLike[];
+  readonly throughIdx: number;
+  readonly targetPools: ReadonlySet<string>;
+  readonly targetScopedPoolIds?: ReadonlySet<string>;
+  readonly expandTransitivePools?: boolean;
+}
+
+/**
+ * Select the minimal sorted predecessor tx indices `<= throughIdx` that either:
+ *   1. Touch any target pool/scoped-poolId (protocol log or ERC20 Transfer endpoint), or
+ *   2. Are earlier same-block transactions by a sender already included in the slice
+ *      (guaranteeing complete sender-nonce continuity when replaying on Anvil from `B-1`).
+ */
+export function buildCausalPredecessorClosure(
+  input: BuildCausalPredecessorClosureInput,
+): number[] {
+  const throughIdx = Math.min(
+    input.throughIdx,
+    input.transactions.length - 1,
+    input.receipts.length - 1,
+  );
+  if (throughIdx < 0) return [];
+
+  const activeNonSingletonPools = new Set<string>();
+  for (const p of input.targetPools) {
+    const low = p.toLowerCase();
+    if (low && low !== MORPHO_BLUE && !SINGLETON_POOL_VAULTS.has(low)) {
+      activeNonSingletonPools.add(low);
+    }
+  }
+  const activeScopedPoolIds = new Set<string>(
+    [...(input.targetScopedPoolIds ?? [])].map((s) => s.toLowerCase()).filter(Boolean),
+  );
+  if (activeNonSingletonPools.size === 0 && activeScopedPoolIds.size === 0) {
+    return [];
+  }
+
+  const neededSenders = new Set<string>();
+  const selectedReversed: number[] = [];
+
+  for (let i = throughIdx; i >= 0; i--) {
+    const r = input.receipts[i];
+    const tx = input.transactions[i];
+    const fromRaw = tx?.from ?? r?.from ?? "";
+    const from = typeof fromRaw === "string" ? fromRaw.toLowerCase() : "";
+    const statusOk = r?.status === undefined ? true : Number(BigInt(r.status)) === 1;
+    const touches = Boolean(
+      r && statusOk && receiptTouchesActivePools(r.logs ?? [], activeNonSingletonPools, activeScopedPoolIds),
+    );
+    const neededForNonce = from !== "" && neededSenders.has(from);
+    if (!touches && !neededForNonce) continue;
+
+    selectedReversed.push(i);
+    if (from !== "") neededSenders.add(from);
+
+    if (input.expandTransitivePools && touches && r) {
+      for (const resKey of extractPoolResourcesFromLogs(r.logs ?? [])) {
+        if (resKey.includes(":")) {
+          activeScopedPoolIds.add(resKey);
+        } else if (!SINGLETON_POOL_VAULTS.has(resKey) && resKey !== MORPHO_BLUE) {
+          activeNonSingletonPools.add(resKey);
+        }
+      }
+    }
+  }
+
+  selectedReversed.reverse();
+  return selectedReversed;
+}
+
+/**
+ * Reconstruct exact ETH+WETH gross profit (pre-bribe, pre-baseFee) and
+ * per-ERC20 net deltas for the competitor actor pair (EOA + bot contract).
+ */
+export function computeEthWethGrossProfit(input: {
+  readonly txFrom: string;
+  readonly txTo: string | null | undefined;
+  readonly blockMiner: string;
+  readonly receiptLogs: readonly RawLogLike[];
+  readonly parityFrames?: readonly ParityFrameLike[];
+  readonly callTrace?: CallTraceFrame | null;
+}): CompetitorProfitMetrics {
+  const actors = actorSet(input.txFrom, input.txTo);
+  const miner = input.blockMiner.toLowerCase();
+  const erc20Deltas = new Map<string, bigint>();
+  let wethDelta = 0n;
+  let nativeDelta = 0n;
+  let coinbaseInternalBribeWei = 0n;
+
+  for (const log of input.receiptLogs) {
+    if (log.topics[0]?.toLowerCase() !== TRANSFER_TOPIC || log.topics.length < 3) continue;
+    const token = log.address.toLowerCase();
+    const from = topicAddress(log.topics[1]);
+    const to = topicAddress(log.topics[2]);
+    if (!from || !to) continue;
+    const amount = parseHexBigInt(log.data);
+    if (amount === 0n) continue;
+    const fromIn = actors.has(from);
+    const toIn = actors.has(to);
+    if (fromIn === toIn) continue;
+    const signed = toIn ? amount : -amount;
+    if (token === WETH_ADDRESS) {
+      wethDelta += signed;
+    } else {
+      erc20Deltas.set(token, (erc20Deltas.get(token) ?? 0n) + signed);
+    }
+  }
+
+  const recordNativeTransfer = (from: string, to: string, value: bigint): void => {
+    if (value <= 0n) return;
+    // WETH wrap/unwrap transfers conserve (ETH + WETH) across actors.
+    if (from === WETH_ADDRESS || to === WETH_ADDRESS) return;
+    const fromIn = actors.has(from);
+    const toIn = actors.has(to);
+    if (!fromIn && toIn) {
+      nativeDelta += value;
+    } else if (fromIn && to === miner) {
+      coinbaseInternalBribeWei += value;
+    } else if (fromIn && !toIn) {
+      nativeDelta -= value;
+    }
+  };
+
+  if (input.parityFrames) {
+    for (const f of input.parityFrames) {
+      if (!f.ok || f.kind !== "call") continue;
+      recordNativeTransfer(f.sender.toLowerCase(), f.target.toLowerCase(), parseHexBigInt(f.value));
+    }
+  } else {
+    const walkTrace = (node: CallTraceFrame | null | undefined): void => {
+      if (!node || node.error) return;
+      if ((node.type ?? "CALL").toUpperCase() === "CALL") {
+        recordNativeTransfer(
+          node.from?.toLowerCase() ?? "",
+          node.to?.toLowerCase() ?? "",
+          parseHexBigInt(node.value),
+        );
+      }
+      if (Array.isArray(node.calls)) {
+        for (const child of node.calls) walkTrace(child);
+      }
+    };
+    walkTrace(input.callTrace);
+  }
+
+  let hasPositiveNonWeth = false;
+  for (const delta of erc20Deltas.values()) {
+    if (delta > DUST_WEI) {
+      hasPositiveNonWeth = true;
+      break;
+    }
+  }
+
+  return Object.freeze({
+    ethWethGrossWei: wethDelta + nativeDelta,
+    coinbaseInternalBribeWei,
+    erc20Deltas,
+    profitMode: hasPositiveNonWeth ? "TOKEN_RETAINED_OR_MIXED" : "ETH_WETH",
+  });
+}
+
+/**
+ * Filter non-atomic strategies (cross-block inventory market making such as
+ * CoW/UniswapX fills, and multi-tx sandwiches in the same block) so they never
+ * pollute atomic arbitrage gap denominators.
+ */
+export function classifyCompetitorNonAtomic(input: {
+  readonly txFrom: string;
+  readonly txTo: string | null | undefined;
+  readonly txIndex: number;
+  readonly receiptLogs: readonly RawLogLike[];
+  readonly parityFrames?: readonly ParityFrameLike[];
+  readonly callTrace?: CallTraceFrame | null;
+  readonly blockMiner: string;
+  readonly priorBlockReceipts: readonly MinimalReceiptLike[];
+}): NonAtomicCheckResult {
+  const profit = computeEthWethGrossProfit(input);
+  for (const [token, delta] of profit.erc20Deltas) {
+    if (delta < -DUST_WEI) {
+      return Object.freeze({
+        excluded: true,
+        reason: "EXCLUDED_INVENTORY_SPEND",
+        detail: `net negative ERC20 inventory token=${token} delta=${delta.toString()}`,
+      });
+    }
+  }
+  const anyPositiveNonWeth = [...profit.erc20Deltas.values()].some((v) => v > DUST_WEI);
+  if (!anyPositiveNonWeth && profit.ethWethGrossWei < -DUST_WEI) {
+    return Object.freeze({
+      excluded: true,
+      reason: "EXCLUDED_INVENTORY_SPEND",
+      detail: `net negative ETH+WETH flow wei=${profit.ethWethGrossWei.toString()}`,
+    });
+  }
+
+  const actors = actorSet(input.txFrom, input.txTo);
+  const compResources = extractPoolResourcesFromLogs(input.receiptLogs, actors);
+  if (compResources.size > 0) {
+    const compResourcesByPriorIdx = new Map<number, Set<string>>();
+    const frontIndices: number[] = [];
+    for (const r of input.priorBlockReceipts) {
+      const idx = Number(r.transactionIndex);
+      if (!Number.isSafeInteger(idx) || idx < 0 || idx >= input.txIndex) continue;
+      if (r.status !== undefined && Number(BigInt(r.status)) !== 1) continue;
+      const rFrom = r.from?.toLowerCase() ?? "";
+      const rTo = r.to?.toLowerCase() ?? "";
+      const isSameCompetitor = actors.has(rFrom) || (rTo !== "" && actors.has(rTo));
+      const res = extractPoolResourcesFromLogs(r.logs);
+      const overlap = new Set<string>();
+      for (const k of compResources) {
+        if (res.has(k)) overlap.add(k);
+      }
+      if (overlap.size === 0) continue;
+      compResourcesByPriorIdx.set(idx, overlap);
+      if (isSameCompetitor) frontIndices.push(idx);
+    }
+
+    for (const iFront of frontIndices) {
+      const frontOverlap = compResourcesByPriorIdx.get(iFront)!;
+      for (const [iMid, midOverlap] of compResourcesByPriorIdx) {
+        if (iMid <= iFront || iMid >= input.txIndex) continue;
+        const midReceipt = input.priorBlockReceipts.find((r) => Number(r.transactionIndex) === iMid);
+        if (!midReceipt) continue;
+        const mFrom = midReceipt.from?.toLowerCase() ?? "";
+        const mTo = midReceipt.to?.toLowerCase() ?? "";
+        if (actors.has(mFrom) || (mTo !== "" && actors.has(mTo))) continue;
+        for (const resKey of frontOverlap) {
+          if (midOverlap.has(resKey)) {
+            return Object.freeze({
+              excluded: true,
+              reason: "EXCLUDED_SANDWICH",
+              detail: `frontIdx=${iFront} midIdx=${iMid} backIdx=${input.txIndex} resource=${resKey}`,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  return Object.freeze({ excluded: false });
+}
+
+/**
+ * Fallback lightweight call-frame leg scraper for callers without a full parity extractor.
+ */
+export function extractCompetitorProtocolLegs(
+  callTrace: CallTraceFrame | null | undefined,
+  txFrom: string,
+  txTo: string | null | undefined,
+  blockMiner?: string,
+): StaticRouteLegQuery[] {
+  const actors = actorSet(txFrom, txTo);
+  const skipTargets = new Set(actors);
+  skipTargets.add(WETH_ADDRESS);
+  if (blockMiner) skipTargets.add(blockMiner.toLowerCase());
+
+  const legs: StaticRouteLegQuery[] = [];
+  const seen = new Set<string>();
+
+  const walk = (node: CallTraceFrame | null | undefined, insideProtocolCall: boolean): void => {
+    if (!node || node.error) return;
+    const callType = (node.type ?? "CALL").toUpperCase();
+    const from = node.from?.toLowerCase() ?? "";
+    const to = node.to?.toLowerCase() ?? "";
+    const input = node.input?.toLowerCase() ?? "";
+    let childInsideProtocol = insideProtocolCall;
+
+    if (actors.has(to)) {
+      // Flashloan / swap callback re-entered the bot actor contract.
+      childInsideProtocol = false;
+    } else if (callType === "CALL" && to && !skipTargets.has(to) && !isEvmPrecompileAddress(to)) {
+      if (input.startsWith("0x") && input.length >= 10) {
+        const selector = input.slice(0, 10);
+        const isNestedLpBookkeeping =
+          insideProtocolCall &&
+          !actors.has(from) &&
+          INTERNAL_LP_BOOKKEEPING_SELECTORS.has(selector);
+        if (
+          /^0x[0-9a-f]{8}$/.test(selector) &&
+          !SKIPPED_UTILITY_SELECTORS.has(selector) &&
+          !isNestedLpBookkeeping
+        ) {
+          const key = `${to}:${selector}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            legs.push(Object.freeze({ pool: to, selector }));
+          }
+          childInsideProtocol = true;
+        }
+      }
+    }
+    if (Array.isArray(node.calls)) {
+      for (const child of node.calls) walk(child, childInsideProtocol);
+    }
+  };
+  walk(callTrace, false);
+  return legs;
+}
+
+async function callJsonRpc(rpcUrl: string, method: string, params: unknown[]): Promise<any> {
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    try {
+      const res = await fetch(rpcUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+        signal: AbortSignal.timeout(60_000),
+      });
+      if (res.status === 429 || res.status >= 500) {
+        throw new Error(`HTTP ${res.status} on ${method}`);
+      }
+      const parsed = (await res.json()) as { result?: unknown; error?: { code?: number; message?: string } };
+      if (parsed.error) {
+        const msg = parsed.error.message ?? JSON.stringify(parsed.error);
+        if (parsed.error.code === 429 || /limit|rate|throughput/i.test(msg)) {
+          throw new Error(`${method} throttled: ${msg}`);
+        }
+        throw new Error(`${method} error ${parsed.error.code ?? ""}: ${msg}`);
+      }
+      return parsed.result;
+    } catch (err) {
+      lastErr = err;
+      if (attempt < 4) {
+        await new Promise((r) => setTimeout(r, 300 * 2 ** (attempt - 1)));
+      }
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+}
+
+async function loadBlockAndReceipts(
+  rpcUrl: string,
+  blockNumber: number,
+  cache: BlockRpcCache,
+): Promise<BlockRpcCacheEntry> {
+  const cached = cache.get(blockNumber);
+  if (cached) return cached;
+  const tag = `0x${blockNumber.toString(16)}`;
+  const [block, receipts] = await Promise.all([
+    callJsonRpc(rpcUrl, "eth_getBlockByNumber", [tag, true]),
+    callJsonRpc(rpcUrl, "eth_getBlockReceipts", [tag]),
+  ]);
+  assert(block && Array.isArray(block.transactions), `Missing block ${blockNumber}`);
+  assert(Array.isArray(receipts), `Missing receipts for block ${blockNumber}`);
+  const entry = Object.freeze({ block, receipts });
+  cache.set(blockNumber, entry);
+  return entry;
+}
+
+/**
+ * Resolve target tx hashes for either single `--tx` or batch `--address --limit`.
+ */
+export async function fetchCompetitorTxHashes(input: {
+  readonly rpcUrl: string;
+  readonly txHash?: string;
+  readonly address?: string;
+  readonly limit?: number;
+  readonly blockCache?: BlockRpcCache;
+}): Promise<string[]> {
+  if (input.txHash) {
+    assert(/^0x[0-9a-fA-F]{64}$/.test(input.txHash), `Invalid tx hash: ${input.txHash}`);
+    return [input.txHash.toLowerCase()];
+  }
+  assert(input.address && /^0x[0-9a-fA-F]{40}$/.test(input.address), "Specify --tx or --address");
+  const limit = input.limit ?? 100;
+  assert(Number.isSafeInteger(limit) && limit >= 1 && limit <= 1000, "--limit must be in [1, 1000]");
+  const addrLower = input.address.toLowerCase();
+  const blockCache = input.blockCache ?? new Map<number, BlockRpcCacheEntry>();
+
+  const collectForSide = async (sideKey: "fromAddress" | "toAddress", maxScan: number): Promise<Map<string, number>> => {
+    const hashes = new Map<string, number>();
+    let pageKey: string | undefined;
+    while (hashes.size < maxScan) {
+      const paramsObj: Record<string, unknown> = {
+        fromBlock: "0x0",
+        toBlock: "latest",
+        [sideKey]: addrLower,
+        category: ["external"],
+        excludeZeroValue: false,
+        order: "desc",
+        withMetadata: false,
+        maxCount: "0x3e8",
+        ...(pageKey ? { pageKey } : {}),
+      };
+      const res = await callJsonRpc(input.rpcUrl, "alchemy_getAssetTransfers", [paramsObj]);
+      const list = Array.isArray(res?.transfers) ? res.transfers : [];
+      for (const item of list) {
+        if (typeof item?.hash !== "string" || typeof item?.blockNum !== "string") continue;
+        const h = item.hash.toLowerCase();
+        const b = Number(BigInt(item.blockNum));
+        if (!hashes.has(h) || hashes.get(h)! < b) hashes.set(h, b);
+      }
+      if (!res?.pageKey || list.length === 0) break;
+      pageKey = String(res.pageKey);
+    }
+    return hashes;
+  };
+
+  const scanCap = Math.max(limit * 4, 250);
+  const [fromMap, toMap] = await Promise.all([
+    collectForSide("fromAddress", scanCap),
+    collectForSide("toAddress", scanCap),
+  ]);
+  const combined = new Map<string, number>(fromMap);
+  for (const [h, b] of toMap) {
+    if (!combined.has(h) || combined.get(h)! < b) combined.set(h, b);
+  }
+
+  const orderedByBlock = [...combined.entries()].sort((a, b) => b[1] - a[1]);
+  const selected: Array<{ hash: string; blockNumber: number; txIndex: number }> = [];
+  const blockGroups: number[] = [];
+  const hashesByBlock = new Map<number, Set<string>>();
+  for (const [h, b] of orderedByBlock) {
+    if (!hashesByBlock.has(b)) {
+      hashesByBlock.set(b, new Set());
+      blockGroups.push(b);
+    }
+    hashesByBlock.get(b)!.add(h);
+  }
+
+  for (const blockNum of blockGroups) {
+    if (selected.length >= limit) break;
+    const { receipts } = await loadBlockAndReceipts(input.rpcUrl, blockNum, blockCache);
+    const wanted = hashesByBlock.get(blockNum)!;
+    const blockHits: Array<{ hash: string; blockNumber: number; txIndex: number }> = [];
+    for (const r of receipts) {
+      const h = String(r.transactionHash ?? "").toLowerCase();
+      if (!wanted.has(h)) continue;
+      if (Number(BigInt(r.status ?? "0x0")) !== 1) continue;
+      if (!r.to || String(r.from ?? "").toLowerCase() === String(r.to).toLowerCase()) continue;
+      if (!Array.isArray(r.logs) || r.logs.length < 2) continue;
+      blockHits.push({ hash: h, blockNumber: blockNum, txIndex: Number(r.transactionIndex) });
+    }
+    blockHits.sort((a, b) => b.txIndex - a.txIndex);
+    for (const hit of blockHits) {
+      selected.push(hit);
+      if (selected.length >= limit) break;
+    }
+  }
+
+  return selected.map((x) => x.hash);
+}
+
+function toSimCallObject(tx: any): Record<string, unknown> {
+  return {
+    from: tx.from,
+    ...(tx.to ? { to: tx.to } : {}),
+    ...(tx.gas ? { gas: tx.gas } : {}),
+    ...(tx.value && tx.value !== "0x0" ? { value: tx.value } : {}),
+    ...(tx.input && tx.input !== "0x" ? { data: tx.input } : {}),
+  };
+}
+
+/**
+ * Shell ① entry: extracts exact tx conversion/funding edges via our encapsulated
+ * live coverage analyzer, filters non-atomic flows, causally separates BlockScan vs
+ * Backrun using sparse edge-touching predecessor subsets (with automatic full-prefix
+ * fallback), and evaluates static table/pricing coverage through the frozen runtime facade.
+ */
+export async function triageCompetitorTx(input: {
+  readonly rpcUrl: string;
+  readonly txHash: string;
+  readonly readyInputPath?: string;
+  readonly continuationDir?: string;
+  readonly blockCache?: BlockRpcCache;
+}): Promise<CompetitorTriageRecord> {
+  const txHashLower = input.txHash.toLowerCase();
+  const blockCache = input.blockCache ?? new Map<number, BlockRpcCacheEntry>();
+  const receipt = await callJsonRpc(input.rpcUrl, "eth_getTransactionReceipt", [txHashLower]);
+  assert(receipt && receipt.blockNumber, `Receipt not found for ${txHashLower}`);
+  const blockNumber = Number(BigInt(receipt.blockNumber));
+  const txIndex = Number(receipt.transactionIndex);
+  assert(Number.isSafeInteger(blockNumber) && blockNumber >= 3, `Unsupported block ${blockNumber}`);
+
+  const [{ block, receipts }, rawTraces, extractor] = await Promise.all([
+    loadBlockAndReceipts(input.rpcUrl, blockNumber, blockCache),
+    callJsonRpc(input.rpcUrl, "trace_transaction", [txHashLower]),
+    getOrCreateLiveTxEdgeExtractor({ sqlInputPath: input.readyInputPath }),
+  ]);
+
+  const txObj = block.transactions[txIndex];
+  assert(
+    txObj && String(txObj.hash).toLowerCase() === txHashLower,
+    `Transaction ${txHashLower} index mismatch in block ${blockNumber}`,
+  );
+  const compReceipt = receipts[txIndex];
+  assert(compReceipt, `Receipt index ${txIndex} missing in block ${blockNumber}`);
+
+  const { report: txReport, frames } = extractor.extractFromParityTraceAndReceipt({
+    txHash: txHashLower,
+    rawTraces,
+    receipt: compReceipt,
+  });
+
+  const txFrom = String(compReceipt.from).toLowerCase();
+  const txTo = compReceipt.to ? String(compReceipt.to).toLowerCase() : null;
+  const blockMiner = String(block.miner).toLowerCase();
+  const gasUsed = parseHexBigInt(compReceipt.gasUsed);
+  const baseFee = parseHexBigInt(block.baseFeePerGas);
+  const effectiveGasPrice = parseHexBigInt(compReceipt.effectiveGasPrice ?? block.baseFeePerGas);
+  const baseFeeCostWei = gasUsed * baseFee;
+  const priorityFeeCostWei =
+    effectiveGasPrice > baseFee ? gasUsed * (effectiveGasPrice - baseFee) : 0n;
+
+  const profit = computeEthWethGrossProfit({
+    txFrom,
+    txTo,
+    blockMiner,
+    receiptLogs: compReceipt.logs ?? [],
+    parityFrames: frames,
+  });
+
+  const legs: StaticRouteLegQuery[] = [];
+  const seenLegKeys = new Set<string>();
+  for (const e of txReport.edges) {
+    const pool = e.poolAddress.toLowerCase();
+    const poolId = e.poolId ? e.poolId.toLowerCase() : null;
+    const selector = e.selector.toLowerCase();
+    const tokenIn = e.tokenIn.toLowerCase();
+    const tokenOut = e.tokenOut.toLowerCase();
+    const key = `${pool}|${poolId ?? ""}|${selector}|${tokenIn}|${tokenOut}`;
+    if (seenLegKeys.has(key)) continue;
+    seenLegKeys.add(key);
+    legs.push(
+      Object.freeze({
+        pool,
+        ...(poolId ? { poolId } : {}),
+        selector,
+        tokenIn,
+        tokenOut,
+      }),
+    );
+  }
+  const flashAsset = txReport.fundingEdges[0]?.tokenIn.toLowerCase();
+  const fundingPools = new Set(txReport.fundingEdges.map((e) => e.poolAddress.toLowerCase()));
+  const actors = actorSet(txFrom, txTo);
+  const cycleClosed = isClosedConversionCycle(legs);
+  const uncapturedCalls = cycleClosed
+    ? Object.freeze([])
+    : extractUncapturedBotCalls({
+        frames,
+        actors,
+        legs,
+        fundingPools,
+        blockMiner,
+      });
+  const coverage = legs.length > 0
+    ? await inspectStaticRouteCoverage({
+        readyInputPath: input.readyInputPath,
+        continuationDir: input.continuationDir,
+        legs,
+        ...(flashAsset ? { flashAsset } : {}),
+      })
+    : null;
+
+  const nonAtomic = classifyCompetitorNonAtomic({
+    txFrom,
+    txTo,
+    txIndex,
+    receiptLogs: compReceipt.logs ?? [],
+    parityFrames: frames,
+    blockMiner,
+    priorBlockReceipts: receipts.slice(0, txIndex),
+  });
+
+  if (nonAtomic.excluded) {
+    return Object.freeze({
+      schema: "competitor-triage/v1",
+      txHash: txHashLower,
+      blockNumber,
+      txIndex,
+      txFrom,
+      txTo,
+      strategyKind: "EXCLUDED",
+      backrunSubkind: null,
+      exclusionReason: nonAtomic.reason ?? null,
+      exclusionDetail: nonAtomic.detail ?? null,
+      victimTxHash: null,
+      victimTxIndex: null,
+      causalMethod: "excluded",
+      replayTargetBlock: null,
+      prefixThroughIndex: null,
+      prefixTxIndices: null,
+      prefixMode: "none",
+      ethWethGrossWei: profit.ethWethGrossWei.toString(),
+      coinbaseInternalBribeWei: profit.coinbaseInternalBribeWei.toString(),
+      gasUsed: gasUsed.toString(),
+      baseFeeCostWei: baseFeeCostWei.toString(),
+      priorityFeeCostWei: priorityFeeCostWei.toString(),
+      profitMode: profit.profitMode,
+      cycleClosed,
+      uncapturedCalls,
+      legs,
+      coverage,
+    });
+  }
+
+  const compResources = extractPoolResourcesFromLogs(compReceipt.logs ?? [], actors);
+  const targetPools = new Set<string>();
+  const targetScopedPoolIds = new Set<string>();
+  for (const e of txReport.edges) {
+    const pool = e.poolAddress.toLowerCase();
+    const pid = e.poolId ? e.poolId.toLowerCase() : null;
+    if (pid && TOPIC32_RE.test(pid)) {
+      targetScopedPoolIds.add(`${pool}:${pid}`);
+    } else if (!SINGLETON_POOL_VAULTS.has(pool) && pool !== MORPHO_BLUE) {
+      targetPools.add(pool);
+    }
+  }
+  for (const resKey of compResources) {
+    if (resKey.includes(":")) {
+      targetScopedPoolIds.add(resKey);
+    } else if (!SINGLETON_POOL_VAULTS.has(resKey) && resKey !== MORPHO_BLUE) {
+      targetPools.add(resKey);
+    }
+  }
+
+  const parentTag = `0x${(blockNumber - 1).toString(16)}`;
+  const blockOverrides = {
+    number: block.number,
+    time: block.timestamp,
+    baseFeePerGas: block.baseFeePerGas,
+    prevRandao: block.mixHash,
+    feeRecipient: block.miner,
+  };
+
+  const simCache = new Map<string, boolean>();
+  const runEthSimWithIndices = async (
+    indices: readonly number[],
+    verifyPredecessorPoolLogs: boolean,
+  ): Promise<boolean> => {
+    const cacheKey = `${verifyPredecessorPoolLogs ? "S" : "F"}:${indices.join(",")}`;
+    const cached = simCache.get(cacheKey);
+    if (cached !== undefined) return cached;
+
+    const prefixCalls = indices.map((i) => toSimCallObject(block.transactions[i]));
+    const simRes = await callJsonRpc(input.rpcUrl, "eth_simulateV1", [
+      {
+        blockStateCalls: [{ blockOverrides, calls: [...prefixCalls, toSimCallObject(txObj)] }],
+        validation: false,
+      },
+      parentTag,
+    ]);
+    const calls = Array.isArray(simRes) && simRes[0]?.calls ? simRes[0].calls : [];
+    if (calls.length !== indices.length + 1) {
+      simCache.set(cacheKey, false);
+      return false;
+    }
+
+    if (verifyPredecessorPoolLogs) {
+      for (let m = 0; m < indices.length; m++) {
+        const idx = indices[m]!;
+        const simCall = calls[m];
+        const canonReceipt = receipts[idx];
+        if (!simCall || !canonReceipt) {
+          simCache.set(cacheKey, false);
+          return false;
+        }
+        const simStatus = Number(BigInt(simCall.status ?? "0x0"));
+        const canonStatus = Number(BigInt(canonReceipt.status ?? "0x0"));
+        if (simStatus !== canonStatus) {
+          simCache.set(cacheKey, false);
+          return false;
+        }
+        const simFiltered = serializeMatchingPoolLogs(simCall.logs ?? [], targetPools, targetScopedPoolIds);
+        const canonFiltered = serializeMatchingPoolLogs(canonReceipt.logs ?? [], targetPools, targetScopedPoolIds);
+        if (
+          simFiltered.length !== canonFiltered.length ||
+          simFiltered.some((entry, idxLog) => entry !== canonFiltered[idxLog])
+        ) {
+          simCache.set(cacheKey, false);
+          return false;
+        }
+      }
+    }
+
+    const lastCall = calls[calls.length - 1];
+    const ok =
+      lastCall !== undefined &&
+      Number(BigInt(lastCall.status ?? "0x0")) === 1 &&
+      (compResources.size === 0 ||
+        extractPoolResourcesFromLogs(lastCall.logs ?? [], actors).size > 0);
+    simCache.set(cacheKey, ok);
+    return ok;
+  };
+
+  const simWithFullPrefix = async (throughIdx: number): Promise<boolean> => {
+    const fullIndices =
+      throughIdx >= 0 ? Array.from({ length: throughIdx + 1 }, (_, idx) => idx) : [];
+    return runEthSimWithIndices(fullIndices, false);
+  };
+
+  let strategyKind: CompetitorStrategyKind = "BLOCKSCAN";
+  let backrunSubkind: BackrunSubkind | null = null;
+  let victimTxIndex: number | null = null;
+  let victimTxHash: string | null = null;
+  let causalMethod: CompetitorTriageRecord["causalMethod"] = "top-of-block";
+  let prefixThroughIndex: number | null = null;
+  let prefixTxIndices: readonly number[] | null = null;
+  let prefixMode: CausalPrefixMode = "none";
+
+  const topOk = await runEthSimWithIndices([], true);
+  simCache.set("F:", topOk);
+  if (topOk) {
+    strategyKind = "BLOCKSCAN";
+    causalMethod = "top-of-block";
+    prefixMode = "none";
+  } else {
+    strategyKind = "BACKRUN";
+    prefixThroughIndex = txIndex > 0 ? txIndex - 1 : null;
+
+    let activeSlice: number[] | null = null;
+    let expandForSlice = false;
+
+    if (txIndex > 0 && (targetPools.size > 0 || targetScopedPoolIds.size > 0)) {
+      const tier1 = buildCausalPredecessorClosure({
+        transactions: block.transactions,
+        receipts,
+        throughIdx: txIndex - 1,
+        targetPools,
+        targetScopedPoolIds,
+        expandTransitivePools: false,
+      });
+      if (tier1.length > 0 && (await runEthSimWithIndices(tier1, true))) {
+        activeSlice = tier1;
+        prefixMode = "sparse-edge-touch";
+        expandForSlice = false;
+      } else {
+        const tier2 = buildCausalPredecessorClosure({
+          transactions: block.transactions,
+          receipts,
+          throughIdx: txIndex - 1,
+          targetPools,
+          targetScopedPoolIds,
+          expandTransitivePools: true,
+        });
+        if (tier2.length > tier1.length && (await runEthSimWithIndices(tier2, true))) {
+          activeSlice = tier2;
+          prefixMode = "sparse-transitive";
+          expandForSlice = true;
+        }
+      }
+    }
+
+    let activeSelfBundleOnly = false;
+    if (activeSlice) {
+      prefixTxIndices = Object.freeze(activeSlice);
+      const thirdPartyInSlice = activeSlice.filter((idx) => {
+        const r = receipts[idx];
+        if (!r || Number(BigInt(r.status ?? "0x0")) !== 1) return false;
+        const rFrom = String(r.from ?? "").toLowerCase();
+        const rTo = String(r.to ?? "").toLowerCase();
+        return !actors.has(rFrom) && (rTo === "" || !actors.has(rTo));
+      });
+      for (let k = thirdPartyInSlice.length - 1; k >= 0; k--) {
+        const vCand = thirdPartyInSlice[k]!;
+        const beforeIndices = buildCausalPredecessorClosure({
+          transactions: block.transactions,
+          receipts,
+          throughIdx: vCand - 1,
+          targetPools,
+          targetScopedPoolIds,
+          expandTransitivePools: expandForSlice,
+        });
+        const atIndices = buildCausalPredecessorClosure({
+          transactions: block.transactions,
+          receipts,
+          throughIdx: vCand,
+          targetPools,
+          targetScopedPoolIds,
+          expandTransitivePools: expandForSlice,
+        });
+        const beforeOk = beforeIndices.length === 0 ? topOk : await runEthSimWithIndices(beforeIndices, true);
+        const atOk = await runEthSimWithIndices(atIndices, true);
+        if (!beforeOk && atOk) {
+          victimTxIndex = vCand;
+          causalMethod = "resource-overlap-critical";
+          break;
+        }
+      }
+      if (victimTxIndex === null) {
+        if (thirdPartyInSlice.length === 0) {
+          causalMethod = "resource-overlap-critical";
+          activeSelfBundleOnly = true;
+        } else {
+          causalMethod = "unresolved";
+        }
+      }
+    } else if (txIndex > 0) {
+      // Tier 3 fallback: full-prefix eth_simulateV1 binary search when indirect oracle/cross-contract deps apply.
+      prefixMode = "full-prefix-fallback";
+      prefixTxIndices = null;
+      const fullPrefixOk = await simWithFullPrefix(txIndex - 1);
+      if (fullPrefixOk) {
+        let lo = 0;
+        let hi = txIndex - 1;
+        while (lo < hi) {
+          const mid = (lo + hi) >> 1;
+          if (await simWithFullPrefix(mid)) hi = mid;
+          else lo = mid + 1;
+        }
+        victimTxIndex = lo;
+        causalMethod = "prefix-binary-search";
+      } else {
+        causalMethod = "unresolved";
+      }
+    } else {
+      causalMethod = "unresolved";
+    }
+
+    if (victimTxIndex !== null) {
+      victimTxHash = String(block.transactions[victimTxIndex]?.hash ?? "").toLowerCase() || null;
+      let hasPriorSelfBundleLeg = false;
+      for (let i = victimTxIndex + 1; i < txIndex; i++) {
+        const r = receipts[i];
+        if (!r || Number(BigInt(r.status ?? "0x0")) !== 1) continue;
+        const rFrom = String(r.from ?? "").toLowerCase();
+        const rTo = String(r.to ?? "").toLowerCase();
+        if (actors.has(rFrom) || (rTo !== "" && actors.has(rTo))) {
+          const res = extractPoolResourcesFromLogs(r.logs ?? []);
+          for (const k of compResources) {
+            if (res.has(k)) {
+              hasPriorSelfBundleLeg = true;
+              break;
+            }
+          }
+          if (hasPriorSelfBundleLeg) break;
+        }
+      }
+      backrunSubkind = hasPriorSelfBundleLeg ? "BACKRUN_BUNDLE_SWEEP" : "BACKRUN_PRIMARY";
+    } else {
+      backrunSubkind = activeSelfBundleOnly ? "BACKRUN_BUNDLE_SWEEP" : "BACKRUN_PRIMARY";
+    }
+  }
+
+  return Object.freeze({
+    schema: "competitor-triage/v1",
+    txHash: txHashLower,
+    blockNumber,
+    txIndex,
+    txFrom,
+    txTo,
+    strategyKind,
+    backrunSubkind,
+    exclusionReason: null,
+    exclusionDetail: null,
+    victimTxHash,
+    victimTxIndex,
+    causalMethod,
+    replayTargetBlock: blockNumber,
+    prefixThroughIndex,
+    prefixTxIndices,
+    prefixMode,
+    ethWethGrossWei: profit.ethWethGrossWei.toString(),
+    coinbaseInternalBribeWei: profit.coinbaseInternalBribeWei.toString(),
+    gasUsed: gasUsed.toString(),
+    baseFeeCostWei: baseFeeCostWei.toString(),
+    priorityFeeCostWei: priorityFeeCostWei.toString(),
+    profitMode: profit.profitMode,
+    cycleClosed,
+    uncapturedCalls,
+    legs,
+    coverage,
+  });
+}

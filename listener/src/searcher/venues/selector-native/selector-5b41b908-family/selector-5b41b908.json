@@ -20,7 +20,7 @@
       "asset-transfer-endpoint"
     ],
     "unclassifiedWatch": "each-block",
-    "discoveryRuleHash": "b4957bc791ed535c916507dabc3dfaaf0d4b208d8f1799b871defb413cf982a2"
+    "discoveryRuleHash": "8e9a6a84514662c8bac7de3307ec071ea96878a015e8b37613712f96a48ae4d6"
   },
   "programs": [
     {
@@ -1961,7 +1961,7 @@
             "kind": "debit",
             "token": "$route.tokenIn",
             "account": "$executor",
-            "equals": {
+            "maximum": {
               "runtime": "amountIn"
             }
           },

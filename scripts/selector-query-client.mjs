@@ -7,6 +7,9 @@ export const sha=x=>createHash('sha256').update(x).digest('hex');
 export function googleApi(config=process.env.SELECTOR_GCLOUD_CONFIG??'mev-rpc-latency'){
  const token=execFileSync('gcloud',['--configuration='+config,'auth','print-access-token'],{encoding:'utf8',stdio:['ignore','pipe','ignore'],timeout:30000}).trim();
  return async(url,{headers={},allowStatus,bytes=false,timeoutMs=20000,maxAttempts=5,...options}={})=>{
+   if(/(?:^|\/\/)bigquery\.googleapis\.com(?:\/|$)/i.test(String(url))){
+     throw Error('BIGQUERY_PROHIBITED: Direct BigQuery HTTP queries are disabled project-wide; use GCS Parquet store (or authorized sync-parquet-source).');
+   }
    assert(Number.isInteger(timeoutMs)&&timeoutMs>=1000&&timeoutMs<=180000&&Number.isInteger(maxAttempts)&&maxAttempts>=1&&maxAttempts<=5);
    for(let attempt=0;;attempt++){
      let r;

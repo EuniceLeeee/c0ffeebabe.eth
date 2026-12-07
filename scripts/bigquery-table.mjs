@@ -134,6 +134,9 @@ export function emptyCounts() {
 }
 export function makeApi(tokenFile, fetchImpl = fetch, sleep = ms => new Promise(resolve => setTimeout(resolve, ms))) {
   return async function request(url, { bytes = false, allowStatus, ...options } = {}) {
+    if (fetchImpl === fetch && /(?:^|\/\/)bigquery\.googleapis\.com(?:\/|$)/i.test(String(url))) {
+      throw Error('BIGQUERY_PROHIBITED: Direct BigQuery HTTP queries are disabled project-wide; use GCS Parquet store (or authorized sync-parquet-source).');
+    }
     for (let attempt = 0; attempt < 7; attempt++) {
       const credential = JSON.parse(readFileSync(tokenFile, 'utf8'));
       assert(credential.expiresAt > Date.now(), 'BigQuery access token expired; resume after credential refresh');

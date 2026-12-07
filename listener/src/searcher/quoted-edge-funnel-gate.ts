@@ -21,6 +21,7 @@ import { compileStartupPrefix, startupPrefixFailure, startupPrefixReceipts, type
 import type { BlockScanObservedHeader } from "./blockscan-observed-header.js";
 import { hasPreparatoryFlashSeed, NATIVE_ETH_ENTRY_TOKEN, normalizeEffectiveEntryTokens } from "./effective-input-path-policy.js";
 import { LIVE_SQL_MAX_INPUT_PATH_HOPS } from "./live-sql-pricing-admission.js";
+import { ACCEPTANCE_GATE2_MIN_QUOTED_PCT } from "./protocol-acceptance-receipt.js";
 import {
   definitionExecutionDigest,
   QuotedEdgeExclusionStore,
@@ -3281,7 +3282,7 @@ export async function analyzeQuotedEdgeFunnel(input: {
         ? "EMPTY"
         : acc.quoted === 0 && effectiveDenominator === 0 && effectiveUnquotedGap === 0
           ? "DEPLETED"
-          : acc.quoted > 0 && effectiveDenominator > 0 && (effectiveQuotedPct ?? 0) > 95.0
+          : acc.quoted > 0 && effectiveDenominator > 0 && (effectiveQuotedPct ?? 0) >= ACCEPTANCE_GATE2_MIN_QUOTED_PCT
             ? "PASS"
             : "FAIL";
     rows.push({

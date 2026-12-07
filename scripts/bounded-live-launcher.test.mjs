@@ -19,18 +19,19 @@ const baseConfig = {
   SEARCHER_BLOCKSCAN_POOL_REVERT_FILTER: '1',
 };
 const baseline = 2500000000000000n;
-test('startup catchup defaults to BigQuery and retains explicit RPC selection', () => {
+test('startup catchup defaults to RPC and rejects BigQuery project-wide', () => {
   for (const parse of [parseArguments, parseClientArgs]) {
     assert.equal(parse(['--catchup-source', 'rpc']).catchupSource, 'rpc');
-    assert.equal(parse(['--catchup-source', 'bigquery']).catchupSource, 'bigquery');
+    assert.throws(() => parse(['--catchup-source', 'bigquery']), /BIGQUERY_PROHIBITED/);
     assert.throws(() => parse(['--catchup-source', 'invalid']));
     assert.throws(() => parse(['--stop', '--catchup-source', 'rpc']));
-    assert.throws(() => parse(['--catchup-source', 'rpc', '--catchup-source', 'bigquery']));
+    assert.throws(() => parse(['--catchup-source', 'rpc', '--catchup-source', 'rpc']));
   }
   const normal = makeRunConfig(baseConfig, profile, '/runs/test', '1');
   const rpc = makeRunConfig(baseConfig, profile, '/runs/test', '1', 'positive-ev', 'rpc');
-  assert.equal(normal.SEARCHER_BLOCKSCAN_STARTUP_CATCHUP_SOURCE, 'bigquery');
-  assert.deepEqual({ ...rpc, SEARCHER_BLOCKSCAN_STARTUP_CATCHUP_SOURCE: 'bigquery' }, normal);
+  assert.equal(normal.SEARCHER_BLOCKSCAN_STARTUP_CATCHUP_SOURCE, 'rpc');
+  assert.deepEqual(rpc, normal);
+  assert.throws(() => makeRunConfig(baseConfig, profile, '/runs/test', '1', 'positive-ev', 'bigquery'), /BIGQUERY_PROHIBITED/);
 });
 test('live release uses both shared revert filters, no repeated pools, and protocol-only token reentry', () => {
   const config = makeRunConfig({ ...baseConfig, SEARCHER_BLOCKSCAN_ALLOW_REPEATED_POOLS_ENABLED: '1',

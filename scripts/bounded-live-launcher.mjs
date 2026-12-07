@@ -157,7 +157,7 @@ export function parseArguments(args) {
       assert(['positive-ev', 'positive-gross-profit'].includes(profitMode), 'invalid profit mode');
     } else if (key === '--catchup-source') {
       catchupSource = args[++i];
-      assert(['bigquery', 'rpc'].includes(catchupSource), 'invalid catchup source');
+      assert(catchupSource === 'rpc', 'BIGQUERY_PROHIBITED: only rpc catchup source is allowed');
     } else if (key === '--profile') profile = args[++i];
     else if (key === '--run') run = args[++i];
     else throw new Error('unknown option');
@@ -171,10 +171,10 @@ export function parseArguments(args) {
   return { mode, blocks, profile, run, resumePrices, profitMode, catchupSource };
 }
 
-export function makeRunConfig(base, profile, run, resumePrices, profitMode = 'positive-ev', catchupSource = 'bigquery') {
+export function makeRunConfig(base, profile, run, resumePrices, profitMode = 'positive-ev', catchupSource = 'rpc') {
   assert(resumePrices === undefined || ['0', '1'].includes(resumePrices), 'invalid resume-prices');
   assert(['positive-ev', 'positive-gross-profit'].includes(profitMode), 'invalid profit mode');
-  assert(['bigquery', 'rpc'].includes(catchupSource), 'invalid catchup source');
+  assert(catchupSource === 'rpc', 'BIGQUERY_PROHIBITED: only rpc catchup source is allowed');
   const scopedResume = base.SEARCHER_BLOCKSCAN_LIVE_READY_SUBSET === "1";
   if (scopedResume) assert.equal(resumePrices, "1", "scoped live requires an explicit price resume");
   // The frozen base contains only public, reviewed options; no inherited process environment.
@@ -471,7 +471,7 @@ async function start(options, profile, release) {
       exclusiveJson(join(run, 'request.json'), { schemaVersion: 1, runId, profilePath: options.profile,
         profileSha256: sha(readFileSync(options.profile)), releaseSha256: profile.releaseSha256,
         blocks: options.blocks, resumePrices: options.resumePrices ?? null, profitMode: options.profitMode ?? 'positive-ev',
-        catchupSource: options.catchupSource ?? 'bigquery',
+        catchupSource: options.catchupSource ?? 'rpc',
         credentialName: 'owner', userInitiated: true, requestedAt: new Date().toISOString() });
       exclusiveJson(join(run, 'config.json'), makeRunConfig(release.config, profile, run, options.resumePrices, options.profitMode, options.catchupSource));
       const result = spawnSync('/usr/bin/systemd-run', ['--quiet', '--collect', '--unit=' + UNIT,
@@ -710,7 +710,7 @@ export async function main(args) {
   try { console.log(JSON.stringify({ checkOnly: true, signing: false, broadcast: false, head: check.head,
     blocks: options.blocks, walletBalanceWei: check.balance.toString(), release: profile.release,
     profitMode: options.profitMode ?? 'positive-ev',
-    catchupSource: options.catchupSource ?? 'bigquery',
+    catchupSource: options.catchupSource ?? 'rpc',
     bribeBasis: options.profitMode === 'positive-gross-profit' ? 'positive-ev-after-gas-first; gross-before-gas-fallback' : 'profit-after-gas',
     bribeBps: 9900, bribeGasBasis: 'measured-gas', gasLimitBufferBps: 3000,
     nodeHeapMiB: 11264, serviceMemoryMaxGiB: 13,

@@ -1,0 +1,379 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import { AbiCoder, Interface, ZeroAddress, keccak256, toBeHex } from "ethers";
+import { inspectRuntime } from "./runtime-program-testkit.js";
+import { normalizeSelectorNativeExecutionDefinition } from "../venues/selector-native-definition.js";
+import { compileSqlExecutionParamPlan } from "../venues/selector-native-execution-param-plan.js";
+import { compileSqlTrialLegs } from "../venues/selector-native-sql-trial.js";
+import { PRODUCTION_STRICT_SHADOW_FAMILY_CAPABILITY_CATALOG as catalog } from "../venues/production-family-composition.js";
+import {
+  issueDirectSelectorSourceIdentity,
+  readSelectorSourceIdentity,
+} from "../venues/selector-source-identity.js";
+import { issueSelectorCurrentSourceRoutes } from "../venues/selector-source-issued-route.js";
+import { discoverFamilyEventEdges } from "../../../../scripts/selector-family-event-discovery.mjs";
+
+const CODER = AbiCoder.defaultAbiCoder();
+const addr = (n: number) => toBeHex(n, 20).toLowerCase();
+const wordAddr = (a: string) => "0x" + "00".repeat(12) + a.toLowerCase().replace(/^0x/, "");
+const u256 = (v: bigint) => toBeHex(v, 32);
+
+const TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+const ETH_SENTINEL = "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+const ROUTER_V12 = "0x45312ea0eff7e09c83cbe249fa1d7598c4c8cd4e";
+const ROUTER_V11 = "0x16c6521dff6bab339122a0fe25a9116693265353";
+const SOURCE = { number: 26577016, generation: 26577016, hash: toBeHex(26577016, 32) };
+const EXECUTOR = addr(0xe1ec);
+const ORIGIN = addr(0x0919);
+
+const CURVE_ROUTER_IFACE = new Interface([
+  "function version() view returns (string)",
+  "function exchange(address[11] _route, uint256[5][5] _swap_params, uint256 _amount, uint256 _min_dy, address[5] _pools) payable returns (uint256)",
+  "event Exchange(address indexed sender, address indexed receiver, address[11] route, uint256[5][5] swap_params, address[5] pools, uint256 in_amount, uint256 out_amount)",
+]);
+
+const EXCHANGE_TOPIC = CURVE_ROUTER_IFACE.getEvent("Exchange")!.topicHash.toLowerCase();
+
+function loadFamily() {
+  const dirUrl = new URL("../venues/selector-native/selector-5c9c18e2-family/", import.meta.url);
+  const raw = JSON.parse(readFileSync(new URL("selector-5c9c18e2.json", dirUrl), "utf8"));
+  const definition = normalizeSelectorNativeExecutionDefinition(raw);
+  const rule = JSON.parse(readFileSync(new URL("edge-discovery.json", dirUrl), "utf8"));
+  return { dirUrl, definition, rule };
+}
+
+function encodeRouteHookData(
+  route: readonly string[],
+  swapParams: readonly (readonly (number | bigint)[])[],
+  pools: readonly string[],
+): string {
+  return CODER.encode(
+    ["address[11]", "uint256[5][5]", "address[5]"],
+    [route, swapParams, pools],
+  ).toLowerCase();
+}
+
+function transferLog(idx: number, token: string, from: string, to: string, amount: bigint) {
+  return { idx, emitter: token.toLowerCase(), topics: [TRANSFER_TOPIC, wordAddr(from), wordAddr(to)], data: u256(amount) };
+}
+
+function tokenCall(path: string, sender: string, token: string, selector = "0xa9059cbb") {
+  return { path, ok: true, kind: "call", sender: sender.toLowerCase(), target: token.toLowerCase(), input: selector, value: "0", output: "0x" };
+}
+
+test("0x5c9c18e2 CurveRouterNG discovery admits 2-hop ERC20 & native ETH routes, rejects 1-hop routes", async () => {
+  const f = loadFamily();
+  const { discover } = await import(new URL("discover.mjs", f.dirUrl).href);
+
+  const payer = addr(0x1111);
+  const crv3 = "0x6c3f90f043a72fa612cbac8115ee7e52bde6e490";
+  const pool1 = "0x892d701d94a43bdbcb5ea28891daca2fa22a690b";
+  const stbt = "0x530824da86689c9c17cdc2871ff29b058345b44a";
+  const pool2 = "0x7d00230379b18ebdcaf0104da2bb59556dfe3ca4";
+  const weth = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
+
+  const route2 = [
+    crv3, pool1, stbt, pool2, weth,
+    ZeroAddress, ZeroAddress, ZeroAddress, ZeroAddress, ZeroAddress, ZeroAddress,
+  ];
+  const params2 = [
+    [1, 0, 1, 1, 0],
+    [0, 1, 1, 0, 0],
+    [0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0],
+  ];
+  const pools2 = [ZeroAddress, ZeroAddress, ZeroAddress, ZeroAddress, ZeroAddress];
+  const amtIn = 34144957241949307940n;
+  const amtOut = 23882362249891128n;
+
+  const input2 = CURVE_ROUTER_IFACE.encodeFunctionData("exchange", [route2, params2, amtIn, 0n, pools2]);
+  const ev2 = CURVE_ROUTER_IFACE.encodeEventLog("Exchange", [payer, payer, route2, params2, pools2, amtIn, amtOut]);
+  const discovered2 = discoverFamilyEventEdges(
+    [
+      { path: "", ok: true, kind: "call", sender: payer, target: ROUTER_V12, input: input2, value: "0", output: u256(amtOut) },
+      tokenCall("0", ROUTER_V12, crv3, "0x23b872dd"),
+      tokenCall("1", ROUTER_V12, weth, "0xa9059cbb"),
+    ],
+    [
+      transferLog(0, crv3, payer, ROUTER_V12, amtIn),
+      transferLog(1, weth, ROUTER_V12, payer, amtOut),
+      { idx: 2, emitter: ROUTER_V12, topics: ev2.topics.map(t => t.toLowerCase()), data: ev2.data.toLowerCase() },
+    ],
+    { "0x5c9c18e2": f.rule },
+    { "0x5c9c18e2": discover },
+  );
+  assert.equal(discovered2.length, 1);
+  const expectedHook = encodeRouteHookData(route2, params2, pools2);
+  const expectedPoolId = keccak256(expectedHook).toLowerCase();
+  assert.equal(discovered2[0]!.poolAddress, ROUTER_V12);
+  assert.equal(discovered2[0]!.poolId, expectedPoolId);
+  assert.equal(discovered2[0]!.tokenIn, crv3);
+  assert.equal(discovered2[0]!.tokenOut, weth);
+  assert.equal(discovered2[0]!.hookData, expectedHook);
+
+  // Native ETH input (0xeeee... -> ZeroAddress) & native ETH output cases
+  const tokMid = addr(0x3333);
+  const routeEthIn = [
+    ETH_SENTINEL, pool1, tokMid, pool2, weth,
+    ZeroAddress, ZeroAddress, ZeroAddress, ZeroAddress, ZeroAddress, ZeroAddress,
+  ];
+  const inputEthIn = CURVE_ROUTER_IFACE.encodeFunctionData("exchange", [routeEthIn, params2, 1000n, 1n, pools2]);
+  const evEthIn = CURVE_ROUTER_IFACE.encodeEventLog("Exchange", [payer, payer, routeEthIn, params2, pools2, 1000n, 2000n]);
+  const discoveredEthIn = discoverFamilyEventEdges(
+    [
+      { path: "", ok: true, kind: "call", sender: payer, target: ROUTER_V11, input: inputEthIn, value: "1000", output: u256(2000n) },
+      tokenCall("0", ROUTER_V11, weth, "0xa9059cbb"),
+    ],
+    [
+      transferLog(0, weth, ROUTER_V11, payer, 2000n),
+      { idx: 1, emitter: ROUTER_V11, topics: evEthIn.topics.map(t => t.toLowerCase()), data: evEthIn.data.toLowerCase() },
+    ],
+    { "0x5c9c18e2": f.rule },
+    { "0x5c9c18e2": discover },
+  );
+  assert.equal(discoveredEthIn.length, 1);
+  assert.equal(discoveredEthIn[0]!.poolAddress, ROUTER_V11);
+  assert.equal(discoveredEthIn[0]!.tokenIn, ZeroAddress);
+  assert.equal(discoveredEthIn[0]!.tokenOut, weth);
+
+  const routeEthOut = [
+    crv3, pool1, tokMid, pool2, ETH_SENTINEL,
+    ZeroAddress, ZeroAddress, ZeroAddress, ZeroAddress, ZeroAddress, ZeroAddress,
+  ];
+  const inputEthOut = CURVE_ROUTER_IFACE.encodeFunctionData("exchange", [routeEthOut, params2, 1000n, 1n, pools2]);
+  const evEthOut = CURVE_ROUTER_IFACE.encodeEventLog("Exchange", [payer, payer, routeEthOut, params2, pools2, 1000n, 2000n]);
+  const discoveredEthOut = discoverFamilyEventEdges(
+    [
+      { path: "", ok: true, kind: "call", sender: payer, target: ROUTER_V12, input: inputEthOut, value: "0", output: u256(2000n) },
+      tokenCall("0", ROUTER_V12, crv3, "0x23b872dd"),
+      { path: "1", ok: true, kind: "call", sender: ROUTER_V12, target: payer, input: "0x", value: "2000", output: "0x" },
+    ],
+    [
+      transferLog(0, crv3, payer, ROUTER_V12, 1000n),
+      { idx: 1, emitter: ROUTER_V12, topics: evEthOut.topics.map(t => t.toLowerCase()), data: evEthOut.data.toLowerCase() },
+    ],
+    { "0x5c9c18e2": f.rule },
+    { "0x5c9c18e2": discover },
+  );
+  assert.equal(discoveredEthOut.length, 1);
+  assert.equal(discoveredEthOut[0]!.tokenIn, crv3);
+  assert.equal(discoveredEthOut[0]!.tokenOut, ZeroAddress);
+
+  // 1-hop route must be rejected to avoid duplicating single-pool adapters
+  const route1Hop = [
+    crv3, pool1, stbt, ZeroAddress, ZeroAddress,
+    ZeroAddress, ZeroAddress, ZeroAddress, ZeroAddress, ZeroAddress, ZeroAddress,
+  ];
+  const params1Hop = [
+    [1, 0, 1, 1, 0],
+    [0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0],
+  ];
+  const input1 = CURVE_ROUTER_IFACE.encodeFunctionData("exchange", [route1Hop, params1Hop, 1000n, 1n, pools2]);
+  const ev1 = CURVE_ROUTER_IFACE.encodeEventLog("Exchange", [payer, payer, route1Hop, params1Hop, pools2, 1000n, 2000n]);
+  const discovered1 = discoverFamilyEventEdges(
+    [
+      { path: "", ok: true, kind: "call", sender: payer, target: ROUTER_V12, input: input1, value: "0", output: u256(2000n) },
+      tokenCall("0", ROUTER_V12, crv3, "0x23b872dd"),
+      tokenCall("1", ROUTER_V12, stbt, "0xa9059cbb"),
+    ],
+    [
+      transferLog(0, crv3, payer, ROUTER_V12, 1000n),
+      transferLog(1, stbt, ROUTER_V12, payer, 2000n),
+      { idx: 2, emitter: ROUTER_V12, topics: ev1.topics.map(t => t.toLowerCase()), data: ev1.data.toLowerCase() },
+    ],
+    { "0x5c9c18e2": f.rule },
+    { "0x5c9c18e2": discover },
+  );
+  assert.equal(discovered1.length, 0);
+});
+
+test("0x5c9c18e2 CurveRouterNG identity, 0-RPC issuance, ABI encoding, and BotVM execution", async () => {
+  const f = loadFamily();
+  const plan = compileSqlExecutionParamPlan(f.definition);
+  assert.equal(plan.recipes.length, 1);
+  assert(
+    plan.recipes[0]!.requirements.every(req =>
+      req.sources.every(src => src.kind === "fixed" || src.kind === "edge" || src.kind === "runtime"),
+    ),
+  );
+
+  const crv3 = "0x6c3f90f043a72fa612cbac8115ee7e52bde6e490";
+  const pool1 = "0x892d701d94a43bdbcb5ea28891daca2fa22a690b";
+  const stbt = "0x530824da86689c9c17cdc2871ff29b058345b44a";
+  const pool2 = "0x7d00230379b18ebdcaf0104da2bb59556dfe3ca4";
+  const weth = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
+
+  const route = [
+    crv3, pool1, stbt, pool2, weth,
+    ZeroAddress, ZeroAddress, ZeroAddress, ZeroAddress, ZeroAddress, ZeroAddress,
+  ];
+  const swapParams = [
+    [1, 0, 1, 1, 0],
+    [0, 1, 1, 0, 0],
+    [0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0],
+  ];
+  const pools = [ZeroAddress, ZeroAddress, ZeroAddress, ZeroAddress, ZeroAddress];
+  const hookData = encodeRouteHookData(route, swapParams, pools);
+  const poolId = keccak256(hookData).toLowerCase();
+  const edge = {
+    chainId: 1 as const,
+    selector: "0x5c9c18e2",
+    poolAddress: ROUTER_V12,
+    poolId,
+    poolNamespace: "contract-pool-id",
+    tokenIn: crv3,
+    tokenOut: weth,
+    hookData,
+  };
+
+  for (const [ver, ok] of [["1.2.0", true], ["1.1.0", true], ["1.0.0", false]] as const) {
+    const res = await readSelectorSourceIdentity({
+      definition: f.definition,
+      edge,
+      source: SOURCE,
+      readRequests: async reqs => reqs.map(r => ({
+        id: r.id,
+        ok: true as const,
+        source: SOURCE,
+        completion: "returned" as const,
+        data: CURVE_ROUTER_IFACE.encodeFunctionResult("version", [ver]),
+        provenance: { kind: "local-fixture" as const, fingerprint: toBeHex(1, 32) },
+      })),
+    });
+    assert.equal(res.matches.length, ok ? 1 : 0, `${ver}: ${res.issues.join("; ")}`);
+  }
+
+  // 0-RPC direct issuance + trial compilation
+  const direct = issueDirectSelectorSourceIdentity({ definition: f.definition, edge, source: SOURCE });
+  assert.equal(direct.matches.length, 1, direct.issues.join("; "));
+  const issued = await issueSelectorCurrentSourceRoutes({
+    catalog,
+    definition: f.definition,
+    edge,
+    source: SOURCE,
+    executor: EXECUTOR,
+    transactionOrigin: ORIGIN,
+    directExecution: true,
+    read: async () => { throw Error("unexpected RPC read"); },
+    readCode: async () => { throw Error("unexpected getCode"); },
+  });
+  assert.equal(issued.alternatives.length, 1, issued.issues.join("; "));
+
+  const trial = compileSqlTrialLegs({
+    definition: f.definition,
+    edge,
+    source: SOURCE,
+    executor: EXECUTOR,
+    transactionOrigin: ORIGIN,
+    sourceIdentity: direct.matches[0],
+  });
+  assert.equal(trial.legs.length, 1, trial.issues.join("; "));
+  assert.equal(trial.legs[0]!.leg.program, issued.alternatives[0]!.program);
+
+  const amtIn = 34144957241949307940n;
+  const amtOut = 23882362249891128n;
+  let inBal = amtIn * 2n, outBal = 0n, allow = 0n, calls = 0;
+  inspectRuntime(trial.legs[0]!.leg.program, amtIn, {
+    nativeBalance: () => 0n,
+    call(c) {
+      if (c.static && c.data.startsWith("0xdd62ed3e")) return u256(allow);
+      if (!c.static && c.data.startsWith("0x095ea7b3")) {
+        allow = BigInt("0x" + c.data.slice(74, 138));
+        return u256(1n);
+      }
+      if (c.static && c.target.toLowerCase() === crv3) return u256(inBal);
+      if (c.static && c.target.toLowerCase() === weth) return u256(outBal);
+      assert.equal(c.target.toLowerCase(), ROUTER_V12);
+      assert.equal(c.value, 0n);
+      const parsed = CURVE_ROUTER_IFACE.parseTransaction({ data: c.data });
+      assert(parsed && parsed.name === "exchange");
+      assert.deepEqual([...parsed.args[0]].map((a: string) => a.toLowerCase()), route);
+      assert.deepEqual(parsed.args[1].map((row: bigint[]) => row.map(Number)), swapParams);
+      assert.equal(parsed.args[2], amtIn);
+      assert.equal(parsed.args[3], 1n);
+      assert.deepEqual([...parsed.args[4]].map((a: string) => a.toLowerCase()), pools);
+      inBal -= amtIn;
+      outBal += amtOut;
+      calls++;
+      return u256(amtOut);
+    },
+  });
+  assert.equal(calls, 1);
+  assert.equal(outBal, amtOut);
+  assert.equal(allow, 0n);
+
+  // Native ETH input trial + BotVM execution
+  const routeEth = [
+    ETH_SENTINEL, pool1, stbt, pool2, weth,
+    ZeroAddress, ZeroAddress, ZeroAddress, ZeroAddress, ZeroAddress, ZeroAddress,
+  ];
+  const hookEth = encodeRouteHookData(routeEth, swapParams, pools);
+  const edgeEth = {
+    chainId: 1 as const,
+    selector: "0x5c9c18e2",
+    poolAddress: ROUTER_V12,
+    poolId: keccak256(hookEth).toLowerCase(),
+    poolNamespace: "contract-pool-id",
+    tokenIn: ZeroAddress,
+    tokenOut: weth,
+    hookData: hookEth,
+  };
+  const directEth = issueDirectSelectorSourceIdentity({ definition: f.definition, edge: edgeEth, source: SOURCE });
+  assert.equal(directEth.matches.length, 1, directEth.issues.join("; "));
+  const trialEth = compileSqlTrialLegs({
+    definition: f.definition,
+    edge: edgeEth,
+    source: SOURCE,
+    executor: EXECUTOR,
+    transactionOrigin: ORIGIN,
+    sourceIdentity: directEth.matches[0],
+  });
+  assert.equal(trialEth.legs.length, 1, trialEth.issues.join("; "));
+  let ethBal = 5000n, wethBal = 0n, ethCalls = 0;
+  inspectRuntime(trialEth.legs[0]!.leg.program, 1000n, {
+    nativeBalance: () => ethBal,
+    call(c) {
+      if (c.static && c.target.toLowerCase() === weth) return u256(wethBal);
+      const parsed = CURVE_ROUTER_IFACE.parseTransaction({ data: c.data });
+      assert(parsed && parsed.name === "exchange");
+      assert.equal(parsed.args[0][0].toLowerCase(), ETH_SENTINEL);
+      assert.equal(c.value, 1000n);
+      ethBal -= 1000n;
+      wethBal += 2000n;
+      ethCalls++;
+      return u256(2000n);
+    },
+  });
+  assert.equal(ethCalls, 1);
+  assert.equal(wethBal, 2000n);
+
+  // Fail-closed negative checks: missing hookData or mismatched poolId
+  const noHook = compileSqlTrialLegs({
+    definition: f.definition,
+    edge: { ...edge, hookData: undefined },
+    source: SOURCE,
+    executor: EXECUTOR,
+    transactionOrigin: ORIGIN,
+    sourceIdentity: direct.matches[0],
+  });
+  assert.equal(noHook.legs.length, 0);
+  const badIdEdge = { ...edge, poolId: "0x" + "11".repeat(32) };
+  const badDirect = issueDirectSelectorSourceIdentity({ definition: f.definition, edge: badIdEdge, source: SOURCE });
+  assert.equal(badDirect.matches.length, 1);
+  const badHook = compileSqlTrialLegs({
+    definition: f.definition,
+    edge: badIdEdge,
+    source: SOURCE,
+    executor: EXECUTOR,
+    transactionOrigin: ORIGIN,
+    sourceIdentity: badDirect.matches[0],
+  });
+  assert.equal(badHook.legs.length, 0);
+});

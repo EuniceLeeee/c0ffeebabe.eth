@@ -33,6 +33,25 @@
         "allowFeeOnTransferSum": true
       }
     },
+    "settlementFallback": {
+      "order": "outBeforeInBeforeEvent",
+      "in": {
+        "scope": "subtree",
+        "beforeEvent": true,
+        "forbidZeroEmitter": false,
+        "to": "$target",
+        "amount": "$amountIn",
+        "allowFeeOnTransferSum": true
+      },
+      "out": {
+        "scope": "subtree",
+        "beforeEvent": true,
+        "forbidZeroEmitter": false,
+        "from": "$target",
+        "amount": "$amountOut",
+        "allowFeeOnTransferSum": true
+      }
+    },
     "evidence": "univ2-swap-event-transfer-pair"
   }
 }

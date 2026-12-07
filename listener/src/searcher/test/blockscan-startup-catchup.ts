@@ -7,10 +7,10 @@ const hash = (number: number) => `0x${number.toString(16).padStart(64, "0")}`;
 const header = (number: number) => ({ number, hash: hash(number) });
 const base = { number: 100, hash: hash(100) };
 
-test("BigQuery is default and RPC remains an explicit alternative", () => {
-  assert.equal(startupCatchupSource(undefined), "bigquery");
-  assert.equal(startupCatchupSource("bigquery"), "bigquery");
+test("RPC is the sole startup catchup source and BigQuery is prohibited project-wide", () => {
+  assert.equal(startupCatchupSource(undefined), "rpc");
   assert.equal(startupCatchupSource("rpc"), "rpc");
+  assert.throws(() => startupCatchupSource("bigquery"), /BIGQUERY_PROHIBITED/);
   assert.throws(() => startupCatchupSource("bogus"));
 });
 
