@@ -104,3 +104,24 @@ export function resolveBlockScanSolverParallelCoarse(
   if (raw === "0" || raw === "false") return false;
   throw new Error("SEARCHER_BLOCKSCAN_SOLVER_PARALLEL_COARSE must be 0, 1, false or true");
 }
+
+export function resolveBlockScanSolverTopKAfterP(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): number {
+  return readInteger(
+    env.SEARCHER_BLOCKSCAN_SOLVER_TOP_K_AFTER_P,
+    32,
+    "SEARCHER_BLOCKSCAN_SOLVER_TOP_K_AFTER_P",
+    0,
+    256,
+  );
+}
+
+export function resolveBlockScanEarlyCoarseSubmit(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): boolean {
+  const raw = env.SEARCHER_BLOCKSCAN_EARLY_SUBMIT;
+  if (raw === undefined || raw === "1" || raw === "true") return true;
+  if (raw === "0" || raw === "false") return false;
+  throw new Error("SEARCHER_BLOCKSCAN_EARLY_SUBMIT must be 0, 1, false or true");
+}

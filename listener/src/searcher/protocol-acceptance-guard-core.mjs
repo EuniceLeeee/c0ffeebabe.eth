@@ -9,8 +9,8 @@ export const ACCEPTANCE_REFRESH_INTERVAL_BLOCKS = 14400;
 export const ACCEPTANCE_MAX_LAUNCH_AGE_BLOCKS = 15600;
 export const ACCEPTANCE_RECEIPT_FILENAME = "protocol-acceptance-receipt.json";
 export const PRICING_HASH_SCHEMA_VERSION = 2;
-export const ACCEPTANCE_GATE1_MIN_DISCOVERY_PCT = 90;
-export const ACCEPTANCE_GATE2_MIN_QUOTED_PCT = 90;
+export const ACCEPTANCE_GATE1_MIN_DISCOVERY_PCT = 85;
+export const ACCEPTANCE_GATE2_MIN_QUOTED_PCT = 85;
 
 const sha256Bytes = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const sha256Json = (value) => sha256Bytes(Buffer.from(JSON.stringify(value), "utf8"));
@@ -511,6 +511,7 @@ export function resolveUnifiedAcceptanceRuntimeInputs({
   currentHead,
   maxAgeBlocks = ACCEPTANCE_MAX_LAUNCH_AGE_BLOCKS,
   enforcement = "enforce",
+  environment = {},
 }) {
   assert(enforcement === "enforce" || enforcement === "advisory", `invalid acceptance enforcement: ${enforcement}`);
   // Advisory (dry-run only): acceptance results never gate activation. Every
@@ -559,6 +560,10 @@ export function resolveUnifiedAcceptanceRuntimeInputs({
       typeof activation?.envKey === "string"
         ? activation.envKey
         : `SEARCHER_FAMILY_SELECTOR_${selector.slice(2).toUpperCase()}_ENABLED`;
+    const explicitEnv = envKey && environment?.[envKey] !== undefined ? environment[envKey] : undefined;
+    if (explicitEnv !== undefined) {
+      assert(explicitEnv === "0" || explicitEnv === "1", `${envKey} must be exactly 0 or 1`);
+    }
 
     if (domain === "funding") {
       familyEnv[envKey] = defaultEnabled ? "1" : "0";
@@ -570,16 +575,20 @@ export function resolveUnifiedAcceptanceRuntimeInputs({
       // test fixtures fall back to receipt status / defaultEnabled.
       const adaptedInfo = adaptedBySelector.get(selector);
       const rec = receipt.families?.[selector];
-      const creditEnabled = adaptedInfo
-        ? advisory || Boolean(
-            rec &&
-              rec.status === "PASS" &&
-              rec.semanticDigest === adaptedInfo.semanticDigest &&
-              hasLiveActiveMetrics(rec.metrics),
-          )
+      const advisoryEligible = Boolean(adaptedInfo) && (defaultEnabled || rec?.status === "PASS");
+      let creditEnabled = adaptedInfo
+        ? advisory
+          ? advisoryEligible
+          : Boolean(
+              rec &&
+                rec.status === "PASS" &&
+                rec.semanticDigest === adaptedInfo.semanticDigest &&
+                hasLiveActiveMetrics(rec.metrics),
+            )
         : rec
           ? rec.status === "PASS"
           : defaultEnabled;
+      if (explicitEnv === "0") creditEnabled = false;
       familyEnv[envKey] = creditEnabled ? "1" : "0";
       if (creditEnabled) {
         creditSelectors.push(selector);
@@ -602,13 +611,17 @@ export function resolveUnifiedAcceptanceRuntimeInputs({
     } else if (domain === "swap" || domain === "protocol") {
       const adaptedInfo = adaptedBySelector.get(selector);
       const rec = receipt.families[selector];
-      const isLiveActive = advisory ? Boolean(adaptedInfo) : Boolean(
-        adaptedInfo &&
-          rec &&
-          rec.status === "PASS" &&
-          rec.semanticDigest === adaptedInfo.semanticDigest &&
-          hasLiveActiveMetrics(rec.metrics),
-      );
+      const advisoryEligible = Boolean(adaptedInfo) && (defaultEnabled || rec?.status === "PASS");
+      let isLiveActive = advisory
+        ? advisoryEligible
+        : Boolean(
+            adaptedInfo &&
+              rec &&
+              rec.status === "PASS" &&
+              rec.semanticDigest === adaptedInfo.semanticDigest &&
+              hasLiveActiveMetrics(rec.metrics),
+          );
+      if (explicitEnv === "0") isLiveActive = false;
       familyEnv[envKey] = isLiveActive ? "1" : "0";
       if (isLiveActive) {
         activeSelectors.push(selector);

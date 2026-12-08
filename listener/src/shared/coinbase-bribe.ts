@@ -30,10 +30,41 @@ export const COINBASE_TIPPER_ADDRESS = ethers.getCreate2Address(
 );
 
 /**
- * Conservative gas budget for the delta-checked WETH.withdraw + CoinbaseTipper
- * + Owner native ETH sweep wrapper (~39k warm / ~52k cold measured on Reth).
+ * Measured gas delta for the legacy 0x0e execSubscript + CoinbaseTipper + Owner
+ * native ETH sweep wrapper (~38.6k measured on mainnet block 26577017).
  */
-export const COINBASE_SWEEP_GAS_OVERHEAD = 58_000n;
+export const COINBASE_SWEEP_GAS_OVERHEAD = 39_000n;
+
+/**
+ * Measured gas delta for BotVM v2 native opcode 0x10 delta-checked WETH.withdraw
+ * + direct COINBASE CALL + Owner sweep (~14.5k-16.5k measured, no self-call or Tipper).
+ */
+export const NATIVE_COINBASE_SWEEP_GAS_OVERHEAD = 18_000n;
+
+export const BOTVM_NATIVE_COINBASE_SWEEP_OPCODE = 0x10;
+export const BOTVM_V2_NATIVE_SWEEP_MAGIC_HEX = "424f54564d563210";
+
+export function supportsBotVmNativeCoinbaseSweep(runtimeCodeHex: string | undefined): boolean {
+  return (
+    typeof runtimeCodeHex === "string" &&
+    runtimeCodeHex.toLowerCase().includes(BOTVM_V2_NATIVE_SWEEP_MAGIC_HEX)
+  );
+}
+
+export function resolveCoinbaseSweepGasOverhead(nativeSweepSupported = false): bigint {
+  return nativeSweepSupported ? NATIVE_COINBASE_SWEEP_GAS_OVERHEAD : COINBASE_SWEEP_GAS_OVERHEAD;
+}
+
+/**
+ * Lower bound on post-refund transaction gas from an inner child-CALL gas delta
+ * (such as SolverBatchProbe). Under EIP-3529, end-of-transaction SSTORE clear
+ * refunds can return at most 1/5 (20%) of total gas, which inner GAS deltas
+ * cannot observe. Pre-final_sim pruning must use this lower bound so genuinely
+ * profitable flash-loan / ERC20-clear routes are verified by standalone final_sim.
+ */
+export function minPostRefundGasUnits(batchProbeGas: bigint): bigint {
+  return batchProbeGas > 0n ? (batchProbeGas * 4n + 4n) / 5n : 0n;
+}
 
 const BOTVM_EXECUTE_SELECTOR = "0x09c5eabe";
 const BOTVM_EXECUTE_RAW_SELECTOR = ethers.id("executeRaw()").slice(0, 10).toLowerCase();
@@ -200,5 +231,47 @@ export function buildCoinbaseSweepCalldata(input: {
     calldataHex: buildExecuteCalldata(script),
     script,
     ownerPayoutWei,
+  };
+}
+
+/**
+ * Encodes BotVM v2 native coinbase sweep envelope (opcode 0x10):
+ *   [0x10][bribeWei:12][grossProfitWeth:12][origScript...]
+ * Executed in-place over calldata without execSubscript self-call or external
+ * CoinbaseTipper contract hop, while enforcing (postWeth - preWeth) >= grossProfitWeth.
+ */
+export function buildNativeCoinbaseSweepCalldata(input: {
+  executeCalldataHex: string;
+  grossProfitWeth: bigint;
+  bribeWei: bigint;
+  useRawEntry?: boolean;
+}): {
+  calldataHex: string;
+  script: Uint8Array;
+  ownerPayoutWei: bigint;
+} {
+  const { grossProfitWeth, bribeWei } = input;
+  if (grossProfitWeth <= 0n || grossProfitWeth > MAX_UINT96) {
+    throw new Error("coinbase sweep grossProfitWeth must be in (0, 2^96)");
+  }
+  if (bribeWei < 0n || bribeWei > grossProfitWeth) {
+    throw new Error("coinbase sweep bribeWei must be in [0, grossProfitWeth]");
+  }
+  const origScript = decodeBotVmExecuteScript(input.executeCalldataHex);
+  const bribe12 = uint256ToBytes(bribeWei).slice(20);
+  const minProfit12 = uint256ToBytes(grossProfitWeth).slice(20);
+  const script = concatBytes(
+    Uint8Array.of(BOTVM_NATIVE_COINBASE_SWEEP_OPCODE),
+    bribe12,
+    minProfit12,
+    origScript,
+  );
+  const calldataHex = input.useRawEntry
+    ? BOTVM_EXECUTE_RAW_SELECTOR + ethers.hexlify(script).slice(2)
+    : buildExecuteCalldata(script);
+  return {
+    calldataHex,
+    script,
+    ownerPayoutWei: grossProfitWeth - bribeWei,
   };
 }

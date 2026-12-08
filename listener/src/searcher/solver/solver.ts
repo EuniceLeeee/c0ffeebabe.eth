@@ -104,6 +104,10 @@ export interface SolveOptions {
   finalSimTopN?: number;
   /** Optional predicate on coarse simulated winner to skip interior refinement when sub-gas. */
   shouldRefineSimWinner?: (winner: ResolvedPlan) => boolean;
+  /** Optional barrier hook after Wave-1 `P` simulation to select top-K expansion candidates. */
+  afterSeedSimTrial?: (winner: ResolvedPlan) =>
+    Promise<{ readonly expandCoarse: boolean; readonly parallelUpperCoarse?: boolean }> |
+    { readonly expandCoarse: boolean; readonly parallelUpperCoarse?: boolean };
   /** Launch all 4 coarse multiples [P, 10P, 100P, 1000P] in one parallel wave in sim-amount-selector. */
   parallelCoarseGrid?: boolean;
   /** Path B: warmed pool-state cache for local-math quotes (no per-trial RPC).

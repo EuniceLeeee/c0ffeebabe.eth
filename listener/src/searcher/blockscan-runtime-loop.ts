@@ -53,10 +53,12 @@ import { SubmissionPreference, type DeferredSubmission } from "./execution/submi
 import type { ProfitMode } from "../shared/profit-mode.js";
 import {
   canPayBribeViaCoinbase,
-  COINBASE_SWEEP_GAS_OVERHEAD,
+  minPostRefundGasUnits,
+  resolveCoinbaseSweepGasOverhead,
   type BribePaymentMode,
 } from "../shared/coinbase-bribe.js";
 import { blockScanGrossProfitWeth } from "./blockscan-profit-priority.js";
+import { BlockScanSeedWaveBarrier } from "./blockscan-seed-wave-barrier.js";
 import { createScannedProfitTokenValuation } from "./scanned-profit-token-valuation.js";
 
 function parseOptionalPositiveIntEnv(name: string, fallback: number, max: number): number {
@@ -859,10 +861,15 @@ export interface BlockScanRuntimeLoopDependencies {
   readonly solverFinalSimTopN?: number;
   /** Optional single-wave [P, 10P, 100P, 1000P] coarse grid in sim-amount-selector. */
   readonly solverParallelCoarseGrid?: boolean;
+  /** Top-K routes promoted from Wave-1 `P` simulation to `[10P, 100P, 1000P]` + refine (`0` disables barrier). */
+  readonly solverTopKAfterP?: number;
+  /** Enable dual-track early coarse safety bundle + higher-EV replacement submission. */
+  readonly earlyCoarseSubmit?: boolean;
   /** Optional run profit mode & haircut for fast-path dominated sub-gas rejection. */
   readonly profitMode?: ProfitMode;
   readonly profitHaircutBps?: number;
   readonly bribePaymentMode?: BribePaymentMode;
+  readonly nativeCoinbaseSweep?: boolean;
   /**
    * Logical plan concurrency for quote-only Phase 1. These workers share the
    * source-pinned exact backend and do not allocate or fork Anvil resources.
@@ -4083,7 +4090,7 @@ export class BlockScanRuntimeLoop {
             ? 0n
             : cached.measuredGasUsed + (
                 canPayBribeViaCoinbase(this.deps.bribePaymentMode, opp.flashToken)
-                  ? COINBASE_SWEEP_GAS_OVERHEAD
+                  ? resolveCoinbaseSweepGasOverhead(this.deps.nativeCoinbaseSweep)
                   : 0n
               );
           if (
@@ -4530,6 +4537,7 @@ export class BlockScanRuntimeLoop {
         index: number;
         candidateIndex: number;
         quoteGrossProfitWeth: bigint | null;
+        quoteNetProfitWeth: bigint | null;
         item: PlannedBlockScanSolve;
         resolved: ResolvedPlan;
       };
@@ -4541,10 +4549,52 @@ export class BlockScanRuntimeLoop {
           );
         },
       });
-      solverQuoteWorkers = Math.min(
-        solverQueue.length,
-        Math.max(1, Math.floor(this.deps.solverQuoteConcurrency)),
-      );
+      const solverTopKAfterP = this.deps.solverTopKAfterP ?? 32;
+      const useSeedWaveBarrier =
+        Boolean(this.deps.amountSelectorFactory) &&
+        !this.deps.blind.enabled &&
+        solverTopKAfterP > 0 &&
+        solverQueue.length > solverTopKAfterP;
+      // When the Wave-1 barrier is active, allocate one lightweight solver
+      // closure per queued route so P-passed workers cannot starve later indices;
+      // `limitAmountTrials` continues to bound physical RPC concurrency.
+      solverQuoteWorkers = useSeedWaveBarrier
+        ? solverQueue.length
+        : Math.min(
+            solverQueue.length,
+            Math.max(1, Math.floor(this.deps.solverQuoteConcurrency)),
+          );
+      const seedWaveBarrier = useSeedWaveBarrier
+        ? new BlockScanSeedWaveBarrier({
+            expectedCount: solverQueue.length,
+            topK: solverTopKAfterP,
+            parallelUpperCoarse: true,
+            flushWaitMs: Math.max(
+              50,
+              Math.min(1_200, Math.floor((passDeadlineAtMs - Date.now()) * 0.45)),
+            ),
+            signal: passSignal,
+          })
+        : null;
+      const estimateQuoteGasWei = (plan: ResolvedPlan): bigint | null => {
+        if (minNextBaseFee === null || minNextBaseFee <= 0n) return null;
+        const reusedSim = selectedBlockScanAmountSimulation(plan);
+        const gasUnits = reusedSim?.success && reusedSim.gasUsed > 120_000n
+          ? minPostRefundGasUnits(reusedSim.gasUsed)
+          : 220_000n;
+        const sweepGas = canPayBribeViaCoinbase(this.deps.bribePaymentMode, plan.profitToken)
+          ? resolveCoinbaseSweepGasOverhead(this.deps.nativeCoinbaseSweep)
+          : 0n;
+        return (gasUnits + sweepGas) * minNextBaseFee;
+      };
+      const computeQuoteNetProfitWeth = (
+        plan: ResolvedPlan,
+        grossWeth: bigint | null,
+      ): bigint | null => {
+        if (grossWeth === null) return null;
+        const estGasWei = estimateQuoteGasWei(plan);
+        return estGasWei !== null ? grossWeth - estGasWei : grossWeth;
+      };
       const quoteSolvers = Array.from(
         { length: solverQuoteWorkers },
         (_, workerIndex) => this.deps.amountSelectorFactory
@@ -4637,18 +4687,103 @@ export class BlockScanRuntimeLoop {
         });
       };
       let refinedRoutesCount = 0;
+      let bestBlockSurplusWeth = 0n;
+      const dualTrackEarlySubmit =
+        (this.deps.earlyCoarseSubmit ?? true) &&
+        !this.deps.blind.enabled &&
+        this.deps.historicalExecutionMode !== "source-block" &&
+        Boolean(this.deps.amountSelectorFactory) &&
+        diagnostic?.through !== "solver";
+      let bestEarlySurplusWeth = 0n;
+      const earlySubmissionsByPlan = new Map<ResolvedPlan, Promise<BlockScanAtomicResult>>();
+      const pendingEarlySubmissions: Array<{
+        readonly quoted: QuotedBlockScanPlan;
+        readonly promise: Promise<BlockScanAtomicResult>;
+        consumed: boolean;
+      }> = [];
+      const launchEarlyCoarseSubmission = (
+        index: number,
+        item: PlannedBlockScanSolve,
+        winnerPlan: ResolvedPlan,
+        wethGross: bigint,
+        signal: AbortSignal,
+      ): void => {
+        if (winnerPlan.netProfit <= 0n || earlySubmissionsByPlan.has(winnerPlan)) return;
+        const planBytes = finalSimulationPlanIdentity.bytesHex(winnerPlan);
+        if (
+          historicalRankingEdgeIds?.size &&
+          [...item.plan.tokenPath.edges, ...item.opp.seedEdges].some((edge) =>
+            historicalRankingEdgeIds!.has(blockScanEdgeKey(edge)),
+          ) &&
+          !matchesHistoricalAmountTrial(winnerPlan, exactSource, planBytes)
+        ) {
+          return;
+        }
+        finalSimulationPlanCommitments.set(winnerPlan, blindProductionCalldataSha256(planBytes));
+        const earlyQuoted: QuotedBlockScanPlan = {
+          index,
+          candidateIndex: 0,
+          quoteGrossProfitWeth: wethGross,
+          quoteNetProfitWeth: computeQuoteNetProfitWeth(winnerPlan, wethGross),
+          item,
+          resolved: winnerPlan,
+        };
+        const earlyPromise = this.deps.submitAtomic({
+          profitTokenValuation,
+          finalSimulationRuntime,
+          sourceGeneration: generation,
+          opp: item.opp,
+          resolved: winnerPlan,
+          sourceBlock: blockNumber,
+          ring: item.ring,
+          protoRing: item.protoRing,
+          plans: item.planCount,
+          passDeadlineAtMs,
+          sourceBlockHash,
+          signal: AbortSignal.any([signal, passSignal]),
+          onFinalSimStart: (startedAtMs) => {
+            if (
+              firstFinalSimStartedAtMs === null ||
+              startedAtMs < firstFinalSimStartedAtMs
+            ) {
+              firstFinalSimStartedAtMs = startedAtMs;
+            }
+          },
+        });
+        // Prevent Node unhandledRejection before end-of-pass drain if passSignal aborts early.
+        void earlyPromise.catch(() => {});
+        earlySubmissionsByPlan.set(winnerPlan, earlyPromise);
+        pendingEarlySubmissions.push({
+          quoted: earlyQuoted,
+          promise: earlyPromise,
+          consumed: false,
+        });
+      };
       const solvePlan = async (
         index: number,
         solver: Solver,
         signal: AbortSignal,
       ): Promise<readonly QuotedBlockScanPlan[]> => {
         solvePipelineSignal = signal;
+        const completed: QuotedBlockScanPlan[] = [];
+        let settledSeedWaveBarrier = false;
+        const settleBarrierWithoutExpansion = () => {
+          if (seedWaveBarrier && !settledSeedWaveBarrier) {
+            settledSeedWaveBarrier = true;
+            seedWaveBarrier.markSettledWithoutExpansion(index);
+          }
+        };
+        try {
         if (this.deps.isShuttingDown()) throw new Error("block-scan shutdown");
         const { item } = solverQueue[index]!;
-        if (solverFamilyBudget.blocks(item.opp.seedEdges)) return [];
+        if (solverFamilyBudget.blocks(item.opp.seedEdges)) {
+          settleBarrierWithoutExpansion();
+          return [];
+        }
         // Read at worker dispatch: another route may have reverted while this
         // plan was queued. The late final-sim guard still owns in-flight races.
         if (this.deps.isRouteSimRejected?.(item.opp)) {
+          settleBarrierWithoutExpansion();
           const reason = "sim_revert_seen_this_live";
           const routeId = this.deps.formatRouteKey(item.opp);
           const targetBlock = blockNumber + (this.deps.historicalExecutionMode === "source-block" ? 0 : 1);
@@ -4678,7 +4813,6 @@ export class BlockScanRuntimeLoop {
           });
           return [];
         }
-        const completed: QuotedBlockScanPlan[] = [];
         const solveStartedAtMs = Date.now();
         const solveStartedAt = performance.now();
         let solveOutcome = "failed";
@@ -4706,7 +4840,48 @@ export class BlockScanRuntimeLoop {
               deadlineAtMs: passDeadlineAtMs,
               deferPhase2Sim: true,
               finalSimTopN: this.deps.solverFinalSimTopN ?? 3,
-              ...(this.deps.solverParallelCoarseGrid ? { parallelCoarseGrid: true } : {}),
+              ...(seedWaveBarrier === null && this.deps.solverParallelCoarseGrid ? { parallelCoarseGrid: true } : {}),
+              ...(seedWaveBarrier === null ? {} : {
+                afterSeedSimTrial: async (seedPlan: ResolvedPlan) => {
+                  if (settledSeedWaveBarrier) {
+                    return { expandCoarse: true, parallelUpperCoarse: true };
+                  }
+                  settledSeedWaveBarrier = true;
+                  const pRaw = item.opp.searchSeed.searchCenter > 0n
+                    ? item.opp.searchSeed.searchCenter
+                    : seedPlan.flashAmount;
+                  const capRaw = item.plan.maxFlashAmount !== undefined && item.plan.maxFlashAmount > 0n
+                    ? item.plan.maxFlashAmount
+                    : pRaw;
+                  const pWethConverted = blockScanGrossProfitWeth(item.opp.flashToken, pRaw, profitReferences);
+                  const pWeth = pWethConverted ?? pRaw;
+                  const capWeth = pWethConverted !== null
+                    ? (blockScanGrossProfitWeth(item.opp.flashToken, capRaw, profitReferences) ?? capRaw)
+                    : capRaw;
+                  const grossWethConverted = blockScanGrossProfitWeth(
+                    seedPlan.profitToken,
+                    seedPlan.netProfit,
+                    profitReferences,
+                  );
+                  const grossWeth = grossWethConverted ?? (
+                    seedPlan.profitToken.toLowerCase() === item.opp.flashToken.toLowerCase() &&
+                    pWethConverted === null
+                      ? seedPlan.netProfit
+                      : 0n
+                  );
+                  const estimatedGasWei = grossWethConverted !== null && pWethConverted !== null
+                    ? estimateQuoteGasWei(seedPlan)
+                    : null;
+                  return seedWaveBarrier.waitForWave1Decision({
+                    index,
+                    candidateIndex: index,
+                    pWeth,
+                    capWeth,
+                    grossWeth,
+                    estimatedGasWei,
+                  });
+                },
+              }),
               gridHalfWidth: this.deps.solverGridHalfWidth,
               blockScanAmountGrid: this.deps.solverAmountGrid,
               gssMaxTries: this.deps.solverGssMaxTries,
@@ -4721,11 +4896,34 @@ export class BlockScanRuntimeLoop {
                   if (wethGross > bestBlockGrossWeth) bestBlockGrossWeth = wethGross;
                   const reusedSim = selectedBlockScanAmountSimulation(winnerPlan);
                   const gasUnits = reusedSim?.success && reusedSim.gasUsed > 120_000n
-                    ? reusedSim.gasUsed
+                    ? minPostRefundGasUnits(reusedSim.gasUsed)
                     : 220_000n;
                   const estGasWei = gasUnits * minNextBaseFee;
+                  const estSurplus = wethGross > estGasWei ? wethGross - estGasWei : 0n;
+                  if (estSurplus > bestBlockSurplusWeth) bestBlockSurplusWeth = estSurplus;
+                  if (estSurplus > 0n) {
+                    if (
+                      dualTrackEarlySubmit &&
+                      estSurplus > bestEarlySurplusWeth &&
+                      !signal.aborted &&
+                      !passSignal.aborted &&
+                      Date.now() < passDeadlineAtMs
+                    ) {
+                      bestEarlySurplusWeth = estSurplus;
+                      launchEarlyCoarseSubmission(index, item, winnerPlan, wethGross, signal);
+                    }
+                    refinedRoutesCount++;
+                    return true;
+                  }
                   if (blockScanGridWinnerPassesRefinementGasFloor(wethGross, estGasWei)) {
-                    if (refinedRoutesCount >= 4 && wethGross * 10n < bestBlockGrossWeth * 9n) {
+                    if (
+                      refinedRoutesCount >= 4 &&
+                      bestBlockSurplusWeth === 0n &&
+                      wethGross * 10n < bestBlockGrossWeth * 9n
+                    ) {
+                      return false;
+                    }
+                    if (refinedRoutesCount >= 4 && bestBlockSurplusWeth > 0n) {
                       return false;
                     }
                     refinedRoutesCount++;
@@ -4785,10 +4983,16 @@ export class BlockScanRuntimeLoop {
               opportunity: item.opp, resolved: candidate, scriptHex: planBytes,
               solverIndex: index, candidateIndex,
             });
+            const quoteGrossProfitWeth = blockScanGrossProfitWeth(
+              candidate.profitToken,
+              candidate.netProfit,
+              profitReferences,
+            );
             completed.push({
               index,
               candidateIndex,
-              quoteGrossProfitWeth: blockScanGrossProfitWeth(candidate.profitToken, candidate.netProfit, profitReferences),
+              quoteGrossProfitWeth,
+              quoteNetProfitWeth: computeQuoteNetProfitWeth(candidate, quoteGrossProfitWeth),
               item,
               resolved: candidate,
             });
@@ -4822,7 +5026,8 @@ export class BlockScanRuntimeLoop {
               if (peakGross === null || q.quoteGrossProfitWeth > peakGross) {
                 peakGross = q.quoteGrossProfitWeth;
                 const reused = selectedBlockScanAmountSimulation(q.resolved);
-                peakGasUsed = reused?.success && reused.gasUsed > 120_000n ? reused.gasUsed : 220_000n;
+                const postRefundFloor = reused?.success ? minPostRefundGasUnits(reused.gasUsed) : 0n;
+                peakGasUsed = postRefundFloor > 120_000n ? postRefundFloor : 120_000n;
               }
             }
             if (peakGross !== null && peakGross >= 0n && peakGross <= peakGasUsed * minNextBaseFee) {
@@ -4831,8 +5036,9 @@ export class BlockScanRuntimeLoop {
           }
         } catch (error) {
           const noOpportunity = error instanceof SimAmountNoOpportunityError && error.status !== "deadline";
+          const prunedByWaveBarrier = error instanceof SimAmountNoOpportunityError && error.status === "seed-pruned";
           solveOutcome = signal.aborted ? "aborted" : noOpportunity ? "no_opportunity" : "failed";
-          if (noOpportunity && !this.deps.blind.enabled && !useNMinusOneFallback && !replayPricing &&
+          if (noOpportunity && !prunedByWaveBarrier && !this.deps.blind.enabled && !useNMinusOneFallback && !replayPricing &&
               effectiveMidsForFilter?.complete && minSubGasFloorWei > 0n) {
             this.rememberUntouchedSubGasRoute(
               this.deps.formatRouteKey(item.opp),
@@ -4884,6 +5090,9 @@ export class BlockScanRuntimeLoop {
               })}`);
             } catch { /* Observability cannot change Solver results or draining. */ }
           }
+        }
+        } finally {
+          settleBarrierWithoutExpansion();
         }
         return completed;
       };
@@ -5040,7 +5249,6 @@ export class BlockScanRuntimeLoop {
           if (
             !this.deps.blind.enabled &&
             this.deps.profitMode !== undefined &&
-            (this.deps.profitHaircutBps ?? 0) === 0 &&
             minNextBaseFee !== null &&
             minNextBaseFee > 0n &&
             quoted.resolved.profitToken.toLowerCase() === ADDR.WETH.toLowerCase()
@@ -5048,10 +5256,15 @@ export class BlockScanRuntimeLoop {
             const reusedSim = selectedBlockScanAmountSimulation(quoted.resolved);
             if (reusedSim?.success && reusedSim.netProfit > 0n && reusedSim.gasUsed > 0n) {
               const sweepGas = canPayBribeViaCoinbase(this.deps.bribePaymentMode, quoted.resolved.profitToken)
-                ? COINBASE_SWEEP_GAS_OVERHEAD
+                ? resolveCoinbaseSweepGasOverhead(this.deps.nativeCoinbaseSweep)
                 : 0n;
-              const exactGasWei = (reusedSim.gasUsed + sweepGas) * minNextBaseFee;
-              if (reusedSim.netProfit <= exactGasWei) {
+              const postRefundGasFloor = minPostRefundGasUnits(reusedSim.gasUsed);
+              const exactGasWei = (postRefundGasFloor + sweepGas) * minNextBaseFee;
+              const haircutBps = BigInt(Math.max(0, Math.min(10_000, Math.floor(this.deps.profitHaircutBps ?? 0))));
+              const effectiveProfitWei = this.deps.profitMode === "positive-ev"
+                ? (reusedSim.netProfit * (10_000n - haircutBps)) / 10_000n
+                : reusedSim.netProfit;
+              if (effectiveProfitWei <= exactGasWei) {
                 const fastSkipReason = this.deps.profitMode === "positive-ev"
                   ? "below_ev_gate"
                   : preferredSubmissionSeen
@@ -5113,30 +5326,38 @@ export class BlockScanRuntimeLoop {
             referenceSourceBlock: amountPricingSnapshot?.sourceBlock ?? null,
             calldataSha256: finalSimulationPlanCommitments.get(quoted.resolved),
           })}`);
-          const atomic = await this.deps.submitAtomic({
-            profitTokenValuation,
-            finalSimulationRuntime,
-            sourceGeneration: generation,
-            opp: quoted.item.opp,
-            resolved: quoted.resolved,
-            sourceBlock: blockNumber,
-            ring: quoted.item.ring,
-            protoRing: quoted.item.protoRing,
-            plans: quoted.item.planCount,
-            passDeadlineAtMs,
-            sourceBlockHash,
-            // The ordered pipeline detaches its own controller after draining.
-            // Deferred sends must still observe the source pass's cancellation.
-            signal: AbortSignal.any([signal, passSignal]),
-            onFinalSimStart: (startedAtMs) => {
-              if (
-                firstFinalSimStartedAtMs === null ||
-                startedAtMs < firstFinalSimStartedAtMs
-              ) {
-                firstFinalSimStartedAtMs = startedAtMs;
-              }
-            },
-          });
+          const existingEarly = earlySubmissionsByPlan.get(quoted.resolved);
+          let atomic: BlockScanAtomicResult;
+          if (existingEarly !== undefined) {
+            const earlyEntry = pendingEarlySubmissions.find((entry) => entry.promise === existingEarly);
+            if (earlyEntry) earlyEntry.consumed = true;
+            atomic = await existingEarly;
+          } else {
+            atomic = await this.deps.submitAtomic({
+              profitTokenValuation,
+              finalSimulationRuntime,
+              sourceGeneration: generation,
+              opp: quoted.item.opp,
+              resolved: quoted.resolved,
+              sourceBlock: blockNumber,
+              ring: quoted.item.ring,
+              protoRing: quoted.item.protoRing,
+              plans: quoted.item.planCount,
+              passDeadlineAtMs,
+              sourceBlockHash,
+              // The ordered pipeline detaches its own controller after draining.
+              // Deferred sends must still observe the source pass's cancellation.
+              signal: AbortSignal.any([signal, passSignal]),
+              onFinalSimStart: (startedAtMs) => {
+                if (
+                  firstFinalSimStartedAtMs === null ||
+                  startedAtMs < firstFinalSimStartedAtMs
+                ) {
+                  firstFinalSimStartedAtMs = startedAtMs;
+                }
+              },
+            });
+          }
           if (atomic.deferredSubmission) {
             deferredOwners.set(atomic.deferredSubmission, quoted);
             submissionPreference.defer(atomic.deferredSubmission);
@@ -5190,11 +5411,12 @@ export class BlockScanRuntimeLoop {
           signal: passSignal,
           deadlineAtMs: passDeadlineAtMs,
           produce: solvePlan,
-          // Rank completed route quote sets by their best absolute gross value;
-          // per-route finalist fallback/terminal behavior remains unchanged.
-          priority: quotes => quotes.reduce<bigint | null>((best, quote) =>
-            quote.quoteGrossProfitWeth !== null && (best === null || quote.quoteGrossProfitWeth > best)
-              ? quote.quoteGrossProfitWeth : best, null),
+          // Rank completed route quote sets by net-of-gas value (falling back
+          // to gross when gas/basefee is unavailable).
+          priority: quotes => quotes.reduce<bigint | null>((best, quote) => {
+            const metric = quote.quoteNetProfitWeth ?? quote.quoteGrossProfitWeth;
+            return metric !== null && (best === null || metric > best) ? metric : best;
+          }, null),
           consumerConcurrency: this.deps.blind.enabled ? 1 : Math.min(4, Math.max(1, finalSimulationResources.length)),
           consume: consumePlan,
           onProducersSettled: (completed) => {
@@ -5205,8 +5427,57 @@ export class BlockScanRuntimeLoop {
           },
         });
         solvePipelineSignal = passSignal;
+        const unconsumedEarly = pendingEarlySubmissions.filter((entry) => !entry.consumed);
+        if (unconsumedEarly.length > 0) {
+          const settledEarly = await Promise.allSettled(unconsumedEarly.map((entry) => entry.promise));
+          for (let i = 0; i < unconsumedEarly.length; i += 1) {
+            const entry = unconsumedEarly[i]!;
+            entry.consumed = true;
+            const settled = settledEarly[i]!;
+            if (settled.status !== "fulfilled") continue;
+            const atomic = settled.value;
+            if (atomic.deferredSubmission) {
+              deferredOwners.set(atomic.deferredSubmission, entry.quoted);
+              submissionPreference.defer(atomic.deferredSubmission);
+            } else {
+              const key = blindOpportunityEvidenceKey(entry.quoted.item.opp);
+              if (submittedAuditOpportunities.has(key) && atomic.audit) {
+                recordAtomicResult(entry.quoted, { ...atomic, audit: null });
+              } else {
+                recordAtomicResult(entry.quoted, atomic);
+              }
+              if ((atomic.submitted || atomic.submissionAttempted) && atomic.profitMode === "positive-ev") {
+                preferredSubmissionSeen = true;
+                submissionPreference.notePreferredSubmission();
+              }
+            }
+            if (atomic.timing.evFinishedAtMs !== null) {
+              firstEvFinishedAtMs = firstEvFinishedAtMs === null
+                ? atomic.timing.evFinishedAtMs
+                : Math.min(firstEvFinishedAtMs, atomic.timing.evFinishedAtMs);
+            }
+            if (atomic.finalSimStatus === "succeeded") {
+              finalSimFamilyBudget.recordSuccess(entry.quoted.item.opp.seedEdges);
+            } else if (atomic.finalSimStatus === "failed") {
+              finalSimFamilyBudget.recordFailure(entry.quoted.item.opp.seedEdges);
+            }
+            mergeAtomicStage(
+              "final_sim",
+              atomic.timing.finalSimStartedAtMs,
+              atomic.timing.finalSimFinishedAtMs,
+              atomic.timing.finalSimMs,
+            );
+            mergeAtomicStage(
+              "ev",
+              atomic.timing.evStartedAtMs,
+              atomic.timing.evFinishedAtMs,
+              atomic.timing.evMs,
+            );
+          }
+        }
         await submissionPreference.flush(recordDeferredResult);
       } finally {
+        seedWaveBarrier?.dispose();
         try { submissionPreference.cancel(recordDeferredResult); }
         finally {
           finalSimulationRuntime.close(

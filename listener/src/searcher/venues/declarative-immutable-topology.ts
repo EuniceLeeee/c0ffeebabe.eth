@@ -10,6 +10,8 @@ import type { SqlLiveEdgeCoordinates } from "./selector-native-sql-live-binding.
 export interface LiveCandidateExecutionOptimization {
   readonly foldedStaticCallResults?: ReadonlyMap<string, "reverted" | string>;
   readonly streamlineExactClearApproval?: boolean;
+  readonly persistentEnsureAllowance?: boolean;
+  readonly elideEnclosingFlowBoundaryChecks?: boolean;
 }
 
 const candidateOptimizations = new WeakMap<object, LiveCandidateExecutionOptimization>();

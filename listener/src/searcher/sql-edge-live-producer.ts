@@ -21,6 +21,64 @@ import { selectorExecutionResourceKey } from "./venues/selector-execution-keys.j
 import type { CanonicalEdgeId } from "./venues/blockscan-state-capability.js";
 import { deriveEdgeTaxonomy } from "./strategy-taxonomy.js";
 import { padAssetPoolId, type PoolActivityRule } from "./pool-leg-refresh.js";
+import { normalizeStateResourceKeys } from "./venues/route-state-resources.js";
+
+const CURVE_ROUTER_ZERO_ADDR = "0x0000000000000000000000000000000000000000";
+const CURVE_ROUTER_ETH_SENTINEL = "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+const CURVE_ROUTER_WETH_LOWER = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
+
+/**
+ * Statically decode CurveRouterNG (0x5c9c18e2) 41-word hookData (`_route[11]`, `_swap_params[5][5]`, `_pools[5]`)
+ * into underlying stateful hop pool addresses mapped to their ERC-20 hop assets.
+ * Excludes WETH (wrap hops), zero sentinels, and the stateless router address itself.
+ */
+function decodeCurveRouter5c9c18e2HopPools(
+  sql: Pick<SqlPriceEdge, "selector" | "poolAddress" | "hookData">,
+): ReadonlyMap<string, readonly string[]> | undefined {
+  if (sql.selector.toLowerCase() !== "0x5c9c18e2") return undefined;
+  if (typeof sql.hookData !== "string" || !/^0x[0-9a-f]{2624}$/i.test(sql.hookData)) return undefined;
+  const hex = sql.hookData.slice(2).toLowerCase();
+  const routerAddr = sql.poolAddress.toLowerCase();
+  const wordAddr = (wordIdx: number): string | null => {
+    const w = hex.slice(wordIdx * 64, (wordIdx + 1) * 64);
+    return w.startsWith("000000000000000000000000") ? `0x${w.slice(24)}` : null;
+  };
+  const isStatefulHopPool = (addr: string | null): addr is string =>
+    addr !== null &&
+    addr !== CURVE_ROUTER_ZERO_ADDR &&
+    addr !== CURVE_ROUTER_ETH_SENTINEL &&
+    addr !== CURVE_ROUTER_WETH_LOWER &&
+    addr !== routerAddr;
+  const assetsByPool = new Map<string, Set<string>>();
+  const addPoolAssets = (poolAddr: string, assets: readonly string[]) => {
+    let set = assetsByPool.get(poolAddr);
+    if (!set) {
+      set = new Set<string>();
+      assetsByPool.set(poolAddr, set);
+    }
+    for (const a of assets) set.add(a);
+  };
+  for (let k = 0; k < 5; k++) {
+    const routePool = wordAddr(2 * k + 1);
+    if (!routePool || routePool === CURVE_ROUTER_ZERO_ADDR) break;
+    const hopAssets: string[] = [];
+    for (const tokIdx of [2 * k, 2 * k + 2]) {
+      const tok = wordAddr(tokIdx);
+      if (tok && tok !== CURVE_ROUTER_ZERO_ADDR && tok !== CURVE_ROUTER_ETH_SENTINEL) {
+        hopAssets.push(tok);
+      }
+    }
+    if (isStatefulHopPool(routePool)) addPoolAssets(routePool, hopAssets);
+    const auxPool = wordAddr(36 + k);
+    if (isStatefulHopPool(auxPool) && auxPool !== routePool) addPoolAssets(auxPool, hopAssets);
+  }
+  if (assetsByPool.size === 0) return undefined;
+  const out = new Map<string, readonly string[]>();
+  for (const [poolAddr, set] of assetsByPool) {
+    out.set(poolAddr, Object.freeze([...set].sort()));
+  }
+  return out;
+}
 
 export const sqlSelectorModules: ReadonlyMap<string,(typeof GENERATED_PRODUCTION_FAMILY_ENTRIES)[number]["module"]["selectorFamilyModule"]> =
   new Map(GENERATED_PRODUCTION_FAMILY_ENTRIES.map(e => {
@@ -45,6 +103,10 @@ function sqlGraphDirection(sql:SqlPriceEdge, alternatives:readonly TokenEdge[],t
   const slotKind=domain==="credit"?"lend":(exemplar?.slotKind??domain),protocolAction=domain==="credit"?undefined:exemplar?.protocolAction;
   const stateResourceKey=exemplar?.stateResourceKey??selectorExecutionResourceKey({chainId:sql.chainId,target:sql.poolAddress,
     ...(sql.poolId===null?{}:{poolId:sql.poolId,...(sql.poolNamespace===null?{}:{poolNamespace:sql.poolNamespace})})});
+  const curveRouterHopPools=decodeCurveRouter5c9c18e2HopPools(sql);
+  const stateResourceKeys=curveRouterHopPools
+    ?normalizeStateResourceKeys([...curveRouterHopPools.keys()].map(hopPool=>selectorExecutionResourceKey({chainId:sql.chainId,target:hopPool})))
+    :undefined;
   for(const e of alternatives){
     assert(e.adapterId===adapterId&&e.slotKind===slotKind&&e.protocolAction===protocolAction&&
       e.tokenIn.toLowerCase()===tokenIn.toLowerCase()&&e.tokenOut.toLowerCase()===tokenOut.toLowerCase()&&
@@ -52,7 +114,7 @@ function sqlGraphDirection(sql:SqlPriceEdge, alternatives:readonly TokenEdge[],t
   }
   return Object.freeze({canonicalEdgeId:id as CanonicalEdgeId,instanceKey:id,adapterId,
     target:sql.poolAddress,observationTarget:sql.poolAddress,...(sql.poolId===null?{}:{observationPoolId:sql.poolId,poolId:sql.poolId}),
-    stateResourceKey,tokenIn,tokenOut,slotKind,...(protocolAction===undefined?{}:{protocolAction}),
+    stateResourceKey,...(stateResourceKeys===undefined?{}:{stateResourceKeys}),tokenIn,tokenOut,slotKind,...(protocolAction===undefined?{}:{protocolAction}),
     ...deriveEdgeTaxonomy(slotKind,protocolAction),
     ...(domain==="credit"?{}:{executionVerification:"startup-simulation" as const})});
 }
@@ -294,6 +356,19 @@ export function buildSqlEdgeLiveProducer(input: {
     assert(state.poolId?edge.poolId!==null&&(edge.poolNamespace===null||edge.poolNamespace===state.poolNamespace):
       edge.poolId===null&&edge.poolNamespace===null,"source state differs from the SQL physical pool scope");
     sqlPoolActivity.set(edge.candidateInstanceKey,Object.freeze({on:state.on,assets:Object.freeze([edge.tokenIn,edge.tokenOut])}));
+    const curveRouterHopPools=decodeCurveRouter5c9c18e2HopPools(edge);
+    if(curveRouterHopPools){
+      for(const [hopPool,hopAssets] of curveRouterHopPools){
+        pushExtraTouch(edge.candidateInstanceKey,Object.freeze({
+          poolAddress:hopPool,
+          poolId:null,
+          activity:Object.freeze({
+            on:Object.freeze(["call-target","log-emitter","asset-transfer-endpoint"] as const),
+            assets:hopAssets,
+          }),
+        }));
+      }
+    }
   }
   const finalExtraPoolTouches=mergedExtraTouches??input.sqlExtraPoolTouches;
   const runtimeRoot = new StrictProductionRuntimeRoot({catalog,poolLogScopes:productionPoolLogScopes(),sqlPoolActivity,historicalAssetLogActors:settlementAssetRankingActors,

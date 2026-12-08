@@ -11,6 +11,7 @@ import {
   enumeratePairedDfs, enumeratePairedLayered, resolvePairedEnumerationOptions,
   type DfsQuote, type DirectedPriceSignal, type PairedEnumerationMethod,
 } from "../detector/blockscan-paired-dfs.js";
+import { enumerateJointDfs } from "../detector/blockscan-joint-dfs.js";
 import { enumerateRustPaired } from "../detector/blockscan-paired-rust.js";
 import { scanBlockStateFromResolvedMids, type BlockScanCoreConfig,
   type ResolvedBlockScanQuote } from "../detector/blockscan-scanner-core.js";
@@ -34,7 +35,7 @@ const signal = (token: string, buy: string, sell: string, num = 120n, den = 100n
   Object.freeze({ token, buy, sell, num, den });
 const scenario = (quotes: readonly DfsQuote[], signals: readonly DirectedPriceSignal[], extra: Partial<Case> = {}): Case =>
   Object.freeze({ quotes: Object.freeze([...quotes]), signals: Object.freeze([...signals]),
-    funding: Object.freeze(["f"]), maxHops: 6, minSpreadBps: 0, allowRepeatedPools: true,
+    funding: Object.freeze(["f"]), maxHops: 6, minSpreadBps: 0, allowRepeatedPools: true, allowRepeatedTokens: true,
     prefixPruningEnabled: false, maxPrefixDrawdownBps: 1000, hopTokensPerStep: 0, ...extra });
 const ring = [quote("sell", "f", "a", 101n), quote("ab", "a", "b", 101n),
   quote("bj", "b", "join", 101n), quote("jc", "join", "c", 101n),
@@ -432,7 +433,7 @@ test("Rust scanner respects the production disable switch, or preserves ranking 
   const { edges, mids, sourceBlock, pricedTokens } = frozenEffectiveInput();
   for (const enumerationMethod of methods) for (const allowRepeatedPools of [false, true]) {
     for (const deduplicateRotations of [false, true]) for (const maxPrefixDrawdownBps of [undefined, 0, 1000]) {
-      const cfg: BlockScanCoreConfig = { enumerationMethod, allowRepeatedPools, deduplicateRotations,
+      const cfg: BlockScanCoreConfig = { enumerationMethod, allowRepeatedPools, allowRepeatedTokens: true, deduplicateRotations,
         prefixPruningEnabled: maxPrefixDrawdownBps !== undefined, maxPrefixDrawdownBps,
         maxHops: 6, minSpreadBps: 50, exactAdmissionSpreadBps: 50,
         ethSignalPairsPerToken: 50, pricedTokens, maxCandidates: 100, budgetMs: 60_000 };
@@ -468,11 +469,127 @@ test("Rust scanner retains deterministic ordering and cap on exactly equal sprea
   for (const enumerationMethod of methods) for (const maxCandidates of [1, 2, 100]) {
     const result = compareScanner({ edges, mids, sourceBlock: 1, swapTouched: null, cfg: {
       enumerationMethod, maxCandidates, maxHops: 2, minSpreadBps: 0, budgetMs: 60_000,
-      allowRepeatedPools: false, deduplicateRotations: true,
+      allowRepeatedPools: false, allowRepeatedTokens: true, deduplicateRotations: true,
       pricedTokens: new Map([[weth, { maxBorrow: 100n * unit }]]),
     } }, `equal scanner ranking, ${enumerationMethod}, cap ${maxCandidates}`);
     assert.equal(result.selection.enumeratedCount, 3);
     assert.equal(result.opportunities.length, Math.min(3, maxCandidates));
     assert.equal(new Set(result.coarseEnumeration!.map(row => row.coarseSpreadBps)).size, 1);
+  }
+});
+
+test("Rust joint-dfs matches TypeScript joint-dfs bit-for-bit across random graphs, hopTokensPerStep, allowRepeatedTokens, and threads", () => {
+  const collectJoint = (engine: Engine, input: Case) => {
+    const calls: { path: readonly DfsQuote[]; spreadBps: number }[] = [];
+    const byId = new Map(input.quotes.map(q => [q.id, q]));
+    const stats = engine({
+      ...input,
+      deadlineAtMs: Date.now() + 60_000,
+      onCycle(path, spreadBps) {
+        for (const q of path) assert.equal(q, byId.get(q.id));
+        calls.push({ path: [...path], spreadBps });
+      },
+    });
+    assert.equal(stats.deadlineHit, false);
+    assert.equal(stats.closed, calls.length);
+    return { calls, stats };
+  };
+  let seed = 0x5a17c0de;
+  const random = (bound: number) => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed % bound; };
+  for (let sample = 0; sample < 120; sample++) {
+    const tokens = ["f", "g", "a", "b", "c", "d"].slice(0, 3 + random(4));
+    const marks = new Map(tokens.map(token => [token, BigInt(50 + random(150))]));
+    const quotes: DfsQuote[] = [];
+    for (let index = 0, count = 6 + random(14); index < count; index++) {
+      const from = random(tokens.length), to = (from + 1 + random(tokens.length - 1)) % tokens.length;
+      const q = quote(`jq${index}`, tokens[from]!, tokens[to]!, BigInt(75 + random(61)), 100n, `jpool${random(8)}`);
+      quotes.push({ ...q, value: random(13) === 0 ? null : {
+        num: q.num * marks.get(q.tokenOut)!, den: q.den * marks.get(q.tokenIn)!,
+      } });
+    }
+    for (const allowRepeatedPools of [false, true]) {
+      const signals: DirectedPriceSignal[] = [];
+      for (const token of tokens) {
+        const buys = quotes.filter(q => q.tokenOut === token), sells = quotes.filter(q => q.tokenIn === token);
+        for (const buy of buys) for (const sell of sells) if (allowRepeatedPools || buy.instance !== sell.instance) {
+          if (random(3) === 0) signals.push(signal(token, buy.id, sell.id, BigInt(99 + random(8))));
+        }
+      }
+      if (signals.length) signals.push(signals[0]!);
+      for (const allowRepeatedTokens of [false, true]) {
+        for (const hopTokensPerStep of sample % 3 === 0 ? [0, 3] : [3]) {
+          for (const prefixPruningEnabled of [false, true]) {
+            const inputCase = scenario(quotes, signals, {
+              funding: ["g", "f"],
+              allowRepeatedPools,
+              allowRepeatedTokens,
+              hopTokensPerStep,
+              prefixPruningEnabled,
+              maxPrefixDrawdownBps: sample % 2 === 0 ? 0 : 1000,
+              maxHops: 2 + sample % 5,
+              minSpreadBps: (sample % 3) * 50,
+            });
+            const expected = collectJoint(enumerateJointDfs, inputCase);
+            for (const count of sample < 30 ? threadCounts : [4]) {
+              const actual = collectJoint(
+                inp => enumerateRustPaired({ ...inp, rustThreads: count }, "joint-dfs"),
+                inputCase,
+              );
+              assert.deepEqual(actual.calls, expected.calls,
+                `joint random ${sample}, reusePool=${allowRepeatedPools}, reuseTok=${allowRepeatedTokens}, hopTok=${hopTokensPerStep}, prefix=${prefixPruningEnabled}, threads=${count}`);
+              assert.deepEqual(actual.stats, expected.stats,
+                `joint stats ${sample}, reusePool=${allowRepeatedPools}, reuseTok=${allowRepeatedTokens}, hopTok=${hopTokensPerStep}, prefix=${prefixPruningEnabled}, threads=${count}`);
+            }
+          }
+        }
+      }
+    }
+  }
+});
+
+test("Rust joint-dfs matches TypeScript on the frozen mainnet snapshot when SEARCHER_BLOCKSCAN_RUST_ENABLED=1", () => {
+  const { edges, mids, sourceBlock, pricedTokens } = frozenEffectiveInput();
+  const prevRust = process.env.SEARCHER_BLOCKSCAN_RUST_ENABLED;
+  process.env.SEARCHER_BLOCKSCAN_RUST_ENABLED = "1";
+  try {
+    for (const allowRepeatedPools of [false, true]) {
+      for (const hopTokensPerStep of [0, 3]) {
+        const cfg: BlockScanCoreConfig = {
+          enumerationMethod: "joint-dfs",
+          allowRepeatedPools,
+          allowRepeatedTokens: false,
+          allowProtocolRepeats: true,
+          deduplicateRotations: true,
+          prefixPruningEnabled: true,
+          maxPrefixDrawdownBps: 0,
+          hopTokensPerStep,
+          hopPoolsPerPair: 3,
+          maxHops: 6,
+          minSpreadBps: 0,
+          exactAdmissionSpreadBps: 0,
+          ethSignalPairsPerToken: 50,
+          pricedTokens,
+          maxCandidates: 128,
+          budgetMs: 60_000,
+        };
+        const runTs = scanBlockStateFromResolvedMids({
+          edges, mids, sourceBlock, swapTouched: null, captureCoarseEnumeration: true,
+          cfg: { ...cfg, enumerationBackend: "typescript" },
+        });
+        const expected = { ...runTs, enumeration: (() => { const { backend: _, ...rest } = runTs.enumeration!; return rest; })() };
+        for (const count of [1, 4]) {
+          const runRs = scanBlockStateFromResolvedMids({
+            edges, mids, sourceBlock, swapTouched: null, captureCoarseEnumeration: true,
+            cfg: { ...cfg, enumerationBackend: "rust", rustEnumerationThreads: count },
+          });
+          assert.equal(runRs.enumeration?.backend, "rust");
+          const actual = { ...runRs, enumeration: (() => { const { backend: _, ...rest } = runRs.enumeration!; return rest; })() };
+          assert.deepEqual(actual, expected, `frozen joint-dfs mainnet parity allowRepeatedPools=${allowRepeatedPools}, hopTokens=${hopTokensPerStep}, threads=${count}`);
+        }
+      }
+    }
+  } finally {
+    if (prevRust === undefined) delete process.env.SEARCHER_BLOCKSCAN_RUST_ENABLED;
+    else process.env.SEARCHER_BLOCKSCAN_RUST_ENABLED = prevRust;
   }
 });

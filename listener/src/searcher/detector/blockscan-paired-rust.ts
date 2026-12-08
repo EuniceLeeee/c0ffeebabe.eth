@@ -35,12 +35,11 @@ function load(): NativeEnumerator {
 /** Only successful cycles cross the native boundary. The synchronous callback's
  * admission/ranking cost still consumes the caller's original absolute deadline. */
 export function enumerateRustPaired(input: PairedEnumerationInput, traversal: PairedEnumerationMethod): EnumerationStats {
-  if (traversal === "joint-dfs") {
-    throw new Error("joint-dfs currently requires the typescript backend; Rust supports only legacy dfs or layered");
-  }
   const { onCycle, ...data } = input;
   const options = resolvePairedEnumerationOptions(input);
-  if (!options.allowRepeatedTokens) throw new Error("disabling repeated tokens requires the typescript backend");
+  if (!options.allowRepeatedTokens && traversal !== "joint-dfs") {
+    throw new Error("disabling repeated tokens requires the typescript backend");
+  }
   return load().enumerate({
     ...data, ...options, traversal,
     threads: options.rustThreads, memoryLimitBytes: options.rustScratchMb * 1024 * 1024,

@@ -16,6 +16,7 @@ import {
   computeEthWethGrossProfit,
   extractCompetitorProtocolLegs,
   extractUncapturedBotCalls,
+  filterSubsumedNestedConversionEdges,
   isClosedConversionCycle,
   type MinimalReceiptLike,
   type RawLogLike,
@@ -399,6 +400,56 @@ test("extractCompetitorProtocolLegs ignores precompiles and nested LP mint/burn 
       `${tricrypto}:0x4515cef3`,
       `${tricrypto}:0xf1dc3cc9`,
       `${directMintPool}:0x40c10f19`,
+    ],
+  );
+});
+
+test("filterSubsumedNestedConversionEdges drops internal child hops under adapted router legs while preserving actor callbacks and unadapted outers", () => {
+  const botActor = "0xe08d97e151473a848c3d9ca3f323cb720472d015";
+  const router = "0x45312ea0eff7e09c83cbe249fa1d7598c4c8cd4e";
+  const pool1 = "0x892d701d94a43bdbcb5ea28891daca2fa22a690b";
+  const pool2 = "0x7d00230379b18ebdcaf0104da2bb59556dfe3ca4";
+  const univ3Pool = "0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640";
+  const unadaptedRouter = "0x1111111111111111111111111111111111111111";
+
+  const actors = new Set([botActor]);
+  const frames = [
+    { ok: true, path: "", target: botActor },
+    { ok: true, path: "0", target: univ3Pool },
+    { ok: true, path: "0,0", target: botActor },
+    { ok: true, path: "0,0,1", target: pool2 },
+    { ok: true, path: "2", target: router },
+    { ok: true, path: "2,1", target: pool1 },
+    { ok: true, path: "2,3", target: pool2 },
+    { ok: true, path: "4", target: unadaptedRouter },
+    { ok: true, path: "4,0", target: univ3Pool },
+    { ok: true, path: "5", target: unadaptedRouter },
+    { ok: true, path: "5,0", target: pool1 },
+  ];
+
+  const rawEdges = [
+    { id: "outer-flash", callPath: "0", source: "live-family-discovery", selectorLiveStatus: "LIVE_ACTIVE" },
+    { id: "callback-swap", callPath: "0,0,1", source: "live-family-discovery", selectorLiveStatus: "LIVE_ACTIVE" },
+    { id: "outer-curve-router", callPath: "2", source: "live-family-discovery", selectorLiveStatus: "LIVE_ACTIVE" },
+    { id: "inner-stbt-pool1", callPath: "2,1", source: "live-family-discovery", selectorLiveStatus: "LIVE_ACTIVE" },
+    { id: "inner-stbt-pool2", callPath: "2,3", source: "live-family-discovery", selectorLiveStatus: "LIVE_ACTIVE" },
+    { id: "outer-generic-unadapted", callPath: "4", source: "generic-trace-flows", selectorLiveStatus: "NOT_IN_CODEBASE" },
+    { id: "inner-under-generic", callPath: "4,0", source: "live-family-discovery", selectorLiveStatus: "LIVE_ACTIVE" },
+    { id: "outer-unadapted-rule", callPath: "5", source: "live-family-discovery", selectorLiveStatus: "NOT_IN_CODEBASE" },
+    { id: "inner-under-unadapted-rule", callPath: "5,0", source: "live-family-discovery", selectorLiveStatus: "LIVE_ACTIVE" },
+  ];
+
+  const filtered = filterSubsumedNestedConversionEdges(rawEdges, frames, actors);
+  assert.deepEqual(
+    filtered.map((e) => e.id),
+    [
+      "outer-flash",
+      "callback-swap",
+      "outer-curve-router",
+      "outer-generic-unadapted",
+      "inner-under-generic",
+      "outer-unadapted-rule",
+      "inner-under-unadapted-rule",
     ],
   );
 });

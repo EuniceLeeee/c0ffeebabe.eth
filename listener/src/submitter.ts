@@ -4,6 +4,7 @@ import { classifyTitanSubmissionReceipt, observedBuilderRequest, type BuilderEvi
 import { computeSubmissionFees, BRIBE_WALLET_RESERVE, type BribeGasBasis } from "./shared/submission-fees.js";
 import {
   buildCoinbaseSweepCalldata,
+  buildNativeCoinbaseSweepCalldata,
   canPayBribeViaCoinbase,
   COINBASE_TIPPER_ADDRESS,
   COINBASE_TIPPER_RUNTIME_HEX,
@@ -64,6 +65,7 @@ const BUILDERS: BuilderEndpoint[] = [
 export async function submitBundle(params: {
   bribeGasBasis?: BribeGasBasis;
   bribePaymentMode?: BribePaymentMode;
+  nativeCoinbaseSweep?: boolean;
   profitToken?: string;
   expectedProfit?: bigint;
   expectedProfitEth?: bigint;
@@ -93,6 +95,7 @@ export async function submitBundle(params: {
   // 1. Build backrun tx
   const { signedBackrunTx, backrunTxHash, gasLimit, nonce, liveSession, submissionId } = await buildSignedBackrunTx({
     evidence: params.evidence, bribeGasBasis: params.bribeGasBasis, bribePaymentMode: params.bribePaymentMode,
+    nativeCoinbaseSweep: params.nativeCoinbaseSweep,
     profitToken: params.profitToken, expectedProfit: params.expectedProfit, expectedProfitEth: params.expectedProfitEth,
     calldataHex,
     gasUsed,
@@ -148,6 +151,7 @@ export async function submitBundle(params: {
 export async function submitMevShareBundle(params: {
   bribeGasBasis?: BribeGasBasis;
   bribePaymentMode?: BribePaymentMode;
+  nativeCoinbaseSweep?: boolean;
   profitToken?: string;
   expectedProfit?: bigint;
   expectedProfitEth?: bigint;
@@ -177,6 +181,7 @@ export async function submitMevShareBundle(params: {
   // Build + sign backrun tx (same logic as submitBundle)
   const { signedBackrunTx, backrunTxHash, liveSession, submissionId } = await buildSignedBackrunTx({
     evidence: params.evidence, bribeGasBasis: params.bribeGasBasis, bribePaymentMode: params.bribePaymentMode,
+    nativeCoinbaseSweep: params.nativeCoinbaseSweep,
     profitToken: params.profitToken, expectedProfit: params.expectedProfit, expectedProfitEth: params.expectedProfitEth,
     calldataHex,
     gasUsed,
@@ -266,6 +271,7 @@ export async function submitStandaloneBundle(params: {
   profitMode?: ProfitMode;
   bribeGasBasis?: BribeGasBasis;
   bribePaymentMode?: BribePaymentMode;
+  nativeCoinbaseSweep?: boolean;
   profitToken?: string;
   expectedProfit?: bigint;
   expectedProfitEth?: bigint;
@@ -278,6 +284,10 @@ export async function submitStandaloneBundle(params: {
   targetBlock: number;
   bribeWei: bigint;
   maxBaseFeePerGas: bigint;
+  replacementUuid?: string;
+  nonceOverride?: number;
+  walletBalanceOverride?: bigint;
+  onSignedContext?: (ctx: { readonly nonce: number; readonly walletBalance: bigint }) => void;
 }): Promise<SubmitResult[]> {
   const {
     calldataHex,
@@ -290,8 +300,9 @@ export async function submitStandaloneBundle(params: {
     maxBaseFeePerGas,
   } = params;
 
-  const { signedBackrunTx, backrunTxHash, gasLimit, nonce, liveSession, submissionId } = await buildSignedBackrunTx({
+  const { signedBackrunTx, backrunTxHash, gasLimit, nonce, walletBalance, liveSession, submissionId } = await buildSignedBackrunTx({
     evidence: params.evidence, bribeGasBasis: params.bribeGasBasis, bribePaymentMode: params.bribePaymentMode,
+    nativeCoinbaseSweep: params.nativeCoinbaseSweep,
     profitToken: params.profitToken, expectedProfit: params.expectedProfit, expectedProfitEth: params.expectedProfitEth,
     calldataHex,
     gasUsed,
@@ -303,7 +314,10 @@ export async function submitStandaloneBundle(params: {
     targetBlock,
     submissionMode: "standalone",
     profitMode: params.profitMode,
+    nonceOverride: params.nonceOverride,
+    walletBalanceOverride: params.walletBalanceOverride,
   });
+  params.onSignedContext?.({ nonce, walletBalance });
 
   const ts = new Date().toISOString();
   console.log(`[${ts}] Standalone backrun bundle constructed:`);
@@ -315,6 +329,7 @@ export async function submitStandaloneBundle(params: {
   const bundleParams = {
     txs: [signedBackrunTx],
     blockNumber: `0x${targetBlock.toString(16)}`,
+    ...(params.replacementUuid ? { replacementUuid: params.replacementUuid } : {}),
   };
 
   const results = await Promise.allSettled(
@@ -338,6 +353,7 @@ export async function buildSignedBackrunTx(params: {
   profitMode?: ProfitMode;
   bribeGasBasis?: BribeGasBasis;
   bribePaymentMode?: BribePaymentMode;
+  nativeCoinbaseSweep?: boolean;
   profitToken?: string;
   expectedProfit?: bigint;
   expectedProfitEth?: bigint;
@@ -353,8 +369,11 @@ export async function buildSignedBackrunTx(params: {
   maxBaseFeePerGas: bigint;
   targetBlock?: number;
   submissionMode?: "standalone" | "victim" | "hash-only";
+  nonceOverride?: number;
+  walletBalanceOverride?: bigint;
 }): Promise<{
   signedBackrunTx: string; backrunTxHash: string; gasLimit: bigint; nonce: number;
+  walletBalance: bigint;
   liveSession: BoundedLiveSession | null;
   submissionId: string;
 }> {
@@ -389,29 +408,42 @@ export async function buildSignedBackrunTx(params: {
     params.bribePaymentMode,
     params.profitToken,
   );
+  const useNativeSweep = useCoinbaseTransfer && params.nativeCoinbaseSweep === true;
   let effectiveCalldataHex = calldataHex;
   if (useCoinbaseTransfer) {
     if (params.expectedProfit === undefined || params.expectedProfit <= 0n) {
       throw new Error("coinbase-transfer bribe requires positive expectedProfit WETH");
     }
-    effectiveCalldataHex = buildCoinbaseSweepCalldata({
-      executeCalldataHex: calldataHex,
-      botvmAddress,
-      ownerAddress: wallet.address,
-      grossProfitWeth: params.expectedProfit,
-      bribeWei,
-    }).calldataHex;
+    effectiveCalldataHex = useNativeSweep
+      ? buildNativeCoinbaseSweepCalldata({
+          executeCalldataHex: calldataHex,
+          grossProfitWeth: params.expectedProfit,
+          bribeWei,
+          useRawEntry:
+            calldataHex.slice(0, 10).toLowerCase() ===
+            ethers.id("executeRaw()").slice(0, 10).toLowerCase(),
+        }).calldataHex
+      : buildCoinbaseSweepCalldata({
+          executeCalldataHex: calldataHex,
+          botvmAddress,
+          ownerAddress: wallet.address,
+          grossProfitWeth: params.expectedProfit,
+          bribeWei,
+        }).calldataHex;
   }
-
-  const nonce = await wallet.getNonce("pending");
 
   // The EV gate and signer share this exact target-block base fee. Production
   // callers may not substitute a latest-block read or a static multiplier here.
   const targetBaseFee = maxBaseFeePerGas;
 
-  const [walletBal] = await Promise.all([
-    provider.getBalance(wallet.address),
-    useCoinbaseTransfer ? assertCoinbaseTipperDeployed(provider) : Promise.resolve(),
+  const [nonce, walletBal] = await Promise.all([
+    params.nonceOverride !== undefined
+      ? Promise.resolve(params.nonceOverride)
+      : wallet.getNonce("pending"),
+    params.walletBalanceOverride !== undefined
+      ? Promise.resolve(params.walletBalanceOverride)
+      : provider.getBalance(wallet.address),
+    useCoinbaseTransfer && !useNativeSweep ? assertCoinbaseTipperDeployed(provider) : Promise.resolve(),
   ]);
   const effectivePaymentMode: BribePaymentMode = useCoinbaseTransfer
     ? "coinbase-transfer"
@@ -477,6 +509,7 @@ export async function buildSignedBackrunTx(params: {
     backrunTxHash,
     gasLimit,
     nonce,
+    walletBalance: walletBal,
     liveSession,
     submissionId,
   };
@@ -486,7 +519,7 @@ export async function buildSignedBackrunTx(params: {
 
 async function sendToBuilder(
   builder: BuilderEndpoint,
-  bundle: { txs: string[]; blockNumber: string },
+  bundle: { txs: string[]; blockNumber: string; replacementUuid?: string },
   wallet: ethers.Wallet,
   liveSession: BoundedLiveSession | null,
   observation: { evidence?: BuilderEvidenceSink; txHash: string; submissionId: string; targetBlock: number },

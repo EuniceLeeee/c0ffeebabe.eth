@@ -69,6 +69,11 @@ export async function searchSimAmounts<T>(input: {
   refineStrategy?: "gss" | "parallel-section";
   /** Launch [P, 10P, 100P, 1000P] in one parallel wave while still requiring P > 0 to admit candidates. */
   parallelCoarseGrid?: boolean;
+  /** Optional barrier callback invoked right after Wave-1 `P` succeeds (when
+   *  `parallelCoarseGrid` is false) to decide whether upper coarse & refine run. */
+  afterSeed?: (seedTrial: { readonly amount: bigint; readonly profit: bigint; readonly value: T }) =>
+    Promise<{ readonly expandCoarse: boolean; readonly parallelUpperCoarse?: boolean }> |
+    { readonly expandCoarse: boolean; readonly parallelUpperCoarse?: boolean };
   /** Optional predicate on the coarse peak to skip interior refinement on sub-gas dust. */
   shouldRefine?: (winner: { readonly amount: bigint; readonly profit: bigint; readonly value: T }) => boolean;
   /** Bound independent full-transaction simulations, not nested quote calls. */
@@ -93,6 +98,7 @@ export async function searchSimAmounts<T>(input: {
   const controller = new AbortController();
   const deadlineError = new Error("sim amount search deadline");
   const rejectedSeed = new Error("sim amount search seed is nonpositive");
+  const prunedAfterSeed = new Error("sim amount search pruned after seed");
   const externalAbort = () => controller.abort(input.signal?.reason ?? new Error("sim amount search cancelled"));
   if (input.signal?.aborted) externalAbort();
   input.signal?.addEventListener("abort", externalAbort, { once: true });
@@ -158,7 +164,8 @@ export async function searchSimAmounts<T>(input: {
       if (errors.length) throw errors[0];
     }
   };
-  let status: "complete" | "p-nonpositive" | "deadline" = "complete";
+  let status: "complete" | "p-nonpositive" | "seed-pruned" | "deadline" = "complete";
+  let seedPruned = false;
   let bracket: { lo: bigint; hi: bigint } | null = null;
   try {
     const upperGrid = [...new Set(
@@ -172,9 +179,27 @@ export async function searchSimAmounts<T>(input: {
     } else {
       await batch([input.p], "coarse");
       check();
-      if (seedPassed && upperGrid.length > 0) {
-        await batch(upperGrid, "coarse");
-        check();
+      if (seedPassed) {
+        if (input.afterSeed) {
+          const seedTrial = trials.find(t => t.phase === "p" && t.result.success && t.result.profit > 0n);
+          if (seedTrial?.result.success) {
+            const decision = await input.afterSeed({
+              amount: seedTrial.amount,
+              profit: seedTrial.result.profit,
+              value: seedTrial.result.value,
+            });
+            check();
+            if (!decision.expandCoarse) {
+              seedPruned = true;
+              controller.abort(prunedAfterSeed);
+              check();
+            }
+          }
+        }
+        if (upperGrid.length > 0) {
+          await batch(upperGrid, "coarse");
+          check();
+        }
       }
     }
     const winner = best as SimAmountTrial<T> | null;
@@ -231,13 +256,17 @@ export async function searchSimAmounts<T>(input: {
       input.signal?.throwIfAborted();
       status = "p-nonpositive";
     }
+    else if (error === prunedAfterSeed) {
+      input.signal?.throwIfAborted();
+      status = "seed-pruned";
+    }
     else if (error === deadlineError && !input.signal?.aborted) status = "deadline";
     else throw error;
   } finally {
     clearTimeout(timer);
     input.signal?.removeEventListener("abort", externalAbort);
   }
-  const candidates = trials.filter(trial => seedPassed && score(trial.result) > 0n).sort((a, b) =>
+  const candidates = trials.filter(trial => seedPassed && !seedPruned && score(trial.result) > 0n).sort((a, b) =>
     score(a.result) === score(b.result) ? (a.amount < b.amount ? -1 : a.amount > b.amount ? 1 : 0)
       : score(a.result) > score(b.result) ? -1 : 1);
   return { status, complete: status !== "deadline", best: candidates[0] ?? null,

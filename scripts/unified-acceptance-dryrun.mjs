@@ -34,7 +34,7 @@ export const DEFAULT_VENUES_ROOT = join(REPO_ROOT, 'listener/src/searcher/venues
 export const DEFAULT_RPC_FILE = '/home/eunice/ds-rpc.json';
 export const DEFAULT_RUNS_DIR = join(REPO_ROOT, 'logs/unified-dryrun-runs');
 export const DEFAULT_NODE_BIN = '/opt/mev-cloud/node-v26.0.0-linux-x64/bin/node';
-export const DEFAULT_BOTVM_ADDRESS = '0x4aF9495C4aC24c5CD3b0C90611550a1996415BCe';
+export const DEFAULT_BOTVM_ADDRESS = '0x9232D606334Fd9B59C8E1735DE4b548cA769c038';
 export const DEFAULT_BOTVM_OWNER = '0xb8578B6de173C8554FF0390dB5a7effA567DDA3c';
 
 const MIN_DISK_BYTES = 4 * 1024 ** 3;
@@ -238,6 +238,7 @@ export function buildDryRunEnvironment({
     SEARCHER_SUBMIT: '0',
     SEARCHER_BLOCKSCAN_SUBMIT: '0',
     SEARCHER_DRY_RUN_BOTVM_CODE_OVERRIDE: '1',
+    SEARCHER_BOTVM_RAW_ENTRY: '1',
     SEARCHER_CHAIN_ID: '1',
     BOTVM_ADDRESS: DEFAULT_BOTVM_ADDRESS,
     BOTVM_OWNER: DEFAULT_BOTVM_OWNER,
@@ -251,10 +252,12 @@ export function buildDryRunEnvironment({
     SEARCHER_PROGRAM_BINDINGS_STATIC_DIR: acceptanceInputs.programBindingsDir,
     SEARCHER_PROGRAM_BINDINGS_CACHE_FILE: join(runDir, 'program-bindings-cache.json'),
 
-    // Native TypeScript joint-dfs + eth_simulateV1 0-Anvil optimizations
+    // Native Rust multi-threaded joint-dfs + Phase A/B/C optimizations
     SEARCHER_LIVE_BACKEND: 'rpc',
-    SEARCHER_BLOCKSCAN_ENUMERATION_BACKEND: 'typescript',
+    SEARCHER_BLOCKSCAN_RUST_ENABLED: '1',
+    SEARCHER_BLOCKSCAN_ENUMERATION_BACKEND: 'rust',
     SEARCHER_BLOCKSCAN_ENUMERATION_METHOD: 'joint-dfs',
+    SEARCHER_BLOCKSCAN_RUST_THREADS: '4',
     SEARCHER_BLOCKSCAN_FINAL_SIM_METHOD: 'eth_simulateV1',
     SEARCHER_EAGER_STATE_BACKEND: '0',
     SEARCHER_BLOCKSCAN_EAGER_STATE_BACKEND: '0',
@@ -284,7 +287,9 @@ export function buildDryRunEnvironment({
     SEARCHER_BLOCKSCAN_EFFECTIVE_WETH_INPUT: wethInput,
     SEARCHER_BLOCKSCAN_EFFECTIVE_AMOUNT_CASCADE_ENABLED: '0',
     SEARCHER_BLOCKSCAN_N_MINUS_ONE_FALLBACK: '0',
-    SEARCHER_BLOCKSCAN_MAX_CANDIDATES: '100',
+    SEARCHER_BLOCKSCAN_MAX_CANDIDATES: '128',
+    SEARCHER_BLOCKSCAN_SOLVER_TOP_K_AFTER_P: '32',
+    SEARCHER_BLOCKSCAN_EARLY_SUBMIT: '1',
     SEARCHER_BLOCKSCAN_REFINE_CANDIDATES: '512',
     SEARCHER_BLOCKSCAN_SINGLE_FUNDING_ENABLED: '1',
     SEARCHER_BLOCKSCAN_MIN_SPREAD_BPS: '10',
@@ -298,6 +303,7 @@ export function buildDryRunEnvironment({
     ...(profitMode === 'positive-gross-profit' ? { SEARCHER_PROFIT_HAIRCUT_BPS: '0' } : {}),
     SEARCHER_BRIBE_BPS: '9900',
     SEARCHER_BRIBE_ALL_ABOVE_GAS: '0',
+    SEARCHER_BRIBE_MODE: 'coinbase-transfer',
     SEARCHER_BRIBE_GAS_BASIS: 'measured-gas',
     SEARCHER_RPC_THROTTLE_RETRIES_AT_ONE: '20',
     SEARCHER_RPC_THROTTLE_MAX_DELAY_MS: '8000',
@@ -639,8 +645,9 @@ export async function runPreflight(options) {
     venuesRoot: options.venuesRoot,
     acceptanceRoot: options.acceptanceRoot,
     currentHead,
-    // Keyless dry-run: every adapted family runs; receipt problems are warnings.
+    // Keyless dry-run: every adapted family runs (unless disabled + FAIL or explicitly overridden to 0); receipt problems are warnings.
     enforcement: 'advisory',
+    environment: process.env,
   });
   const diskTarget = existingParentDir(options.runsDir);
   const disk = statfsSync(diskTarget);

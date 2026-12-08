@@ -9,8 +9,9 @@ import "../../shared/adapters/index.js";
 import { ADDR } from "../../shared/constants/addresses.js";
 import {
   canPayBribeViaCoinbase,
-  COINBASE_SWEEP_GAS_OVERHEAD,
   resolveBribePaymentMode,
+  resolveCoinbaseSweepGasOverhead,
+  supportsBotVmNativeCoinbaseSweep,
   type BribePaymentMode,
 } from "../../shared/coinbase-bribe.js";
 import {
@@ -82,6 +83,7 @@ import {
   type BlockScanLiveStageSettings,
 } from "../blockscan-live-stage-settings.js";
 import {
+  observedBlockStateRoot,
   parseBlockScanObservedHeader,
   readBlockScanObservedHeader,
   type BlockScanObservedHeader,
@@ -111,8 +113,10 @@ import {
 } from "../blockscan-runtime-loop.js";
 import { BlockScanSimRejectCache } from "../blockscan-sim-reject-cache.js";
 import {
+  resolveBlockScanEarlyCoarseSubmit,
   resolveBlockScanSolverFinalSimTopN,
   resolveBlockScanSolverParallelCoarse,
+  resolveBlockScanSolverTopKAfterP,
 } from "../blockscan-solver-search-config.js";
 import {
   BlockScanStartupCache,
@@ -222,7 +226,7 @@ import {
   ethSimulateV1AmountFeeBasis,
 } from "../simulator/eth-simulate-v1.js";
 import { createNodeFundingCache } from "../simulator/node-input-funding.js";
-import { NodeStrictClient } from "../simulator/node-strict-client.js";
+import { NodeStrictClient, NodeStrictSharedCache } from "../simulator/node-strict-client.js";
 import {
   createTrialLimiter,
   SimAmountNoOpportunityError,
@@ -461,12 +465,8 @@ export function resolveBlockScanCoreConfig(
   );
   const enumerationBackend = resolvePairedEnumerationBackend(
     env.SEARCHER_BLOCKSCAN_ENUMERATION_BACKEND,
+    env,
   );
-  if (enumerationBackend === "rust" && enumerationMethod === "joint-dfs") {
-    throw new Error(
-      "joint-dfs currently requires the typescript backend; Rust supports only legacy dfs or layered",
-    );
-  }
   return {
     maxHops: blockScanMaxHops,
     deduplicateRotations: deduplicateRotations === "1",
@@ -690,6 +690,7 @@ export interface BlockScanAtomicPolicy {
   bribeBps: number;
   bribeAllAboveGas: boolean;
   bribePaymentMode?: BribePaymentMode;
+  nativeCoinbaseSweep?: boolean;
   evGate: boolean;
   minNetEth: bigint;
   blockScanSubmit: boolean;
@@ -793,6 +794,7 @@ export function createLiveSourceSimulationFactory(input: {
   readonly timeoutMs: number;
   readonly runtimeAbort: AbortController;
   readonly onFatal: (reason: RevmFatalReason) => void;
+  readonly sharedCache?: NodeStrictSharedCache;
   readonly createClient?: Parameters<typeof createRevmStrictSourceSimulation>[0]["createClient"];
   readonly executorRuntimeCode?: Parameters<
     typeof createRevmStrictSourceSimulation
@@ -810,6 +812,7 @@ export function createLiveSourceSimulationFactory(input: {
   const fundingCache = createNodeFundingCache({
     reuseBindingsAcrossBlocks: process.env.SEARCHER_NODE_FUNDING_PROCESS_SLOT_CACHE !== "0",
   });
+  const sharedCache = input.sharedCache ?? new NodeStrictSharedCache();
   if (
     !Number.isSafeInteger(chainId) ||
     chainId <= 0 ||
@@ -847,6 +850,7 @@ export function createLiveSourceSimulationFactory(input: {
               : { simulationMethod: input.simulationMethod }),
             tracePolicy: configuredTracePolicy ?? "forbid",
             fundingCache,
+            sharedCache,
             batchTopLevelV1: process.env.SEARCHER_NODE_TOP_LEVEL_V1_BATCH !== "0",
           })),
       onFatal(reason) {
@@ -1607,6 +1611,32 @@ export interface BlockScanFinalSimEvTelemetry {
   readonly finalCanonicalCheckPerformed: boolean;
 }
 
+const inFlightDecisionHeadReads = new WeakMap<
+  object,
+  Map<string, Promise<Awaited<ReturnType<typeof readUncachedLatestBlock>>>>
+>();
+
+function coalescedReadUncachedDecisionHead(
+  provider: Parameters<typeof readUncachedLatestBlock>[0],
+  target: Parameters<typeof readUncachedLatestBlock>[1],
+): Promise<Awaited<ReturnType<typeof readUncachedLatestBlock>>> {
+  let perProvider = inFlightDecisionHeadReads.get(provider);
+  if (!perProvider) {
+    perProvider = new Map();
+    inFlightDecisionHeadReads.set(provider, perProvider);
+  }
+  const key = String(target);
+  const existing = perProvider.get(key);
+  if (existing) return existing;
+  const pending = readUncachedLatestBlock(provider, target).finally(() => {
+    if (perProvider?.get(key) === pending) {
+      perProvider.delete(key);
+    }
+  });
+  perProvider.set(key, pending);
+  return pending;
+}
+
 export async function maybeSubmitBlockScanAtomic(params: {
   historicalReadOnly?: boolean;
   historicalExecutionMode?: "source-block";
@@ -2054,7 +2084,10 @@ export async function maybeSubmitBlockScanAtomic(params: {
       try {
         signal.throwIfAborted();
         latestAfterSim = await ownEvRead(
-          readUncachedLatestBlock(provider, params.historicalReadOnly ? sourceBlock : "latest"),
+          coalescedReadUncachedDecisionHead(
+            provider,
+            params.historicalReadOnly ? sourceBlock : "latest",
+          ),
           "post-simulation and EV source-head verification",
         );
         signal.throwIfAborted();
@@ -2071,7 +2104,7 @@ export async function maybeSubmitBlockScanAtomic(params: {
       evStartedAt = simFinishedAt ?? performance.now();
       const atomicEvGasUsed =
         sim.gasUsed > 0n && canPayBribeViaCoinbase(config.bribePaymentMode, resolved.profitToken)
-          ? sim.gasUsed + COINBASE_SWEEP_GAS_OVERHEAD
+          ? sim.gasUsed + resolveCoinbaseSweepGasOverhead(config.nativeCoinbaseSweep)
           : sim.gasUsed;
       evaluatedEv = await preparationResult.value
         .evaluate(sim.netProfit, atomicEvGasUsed, readDecisionHead)
@@ -3024,6 +3057,16 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
       })}`,
     );
   }
+  const executorNativeCoinbaseSweep = supportsBotVmNativeCoinbaseSweep(
+    finalSimulationExecutorRuntimeCode !== undefined
+      ? finalSimulationExecutorRuntimeCode.code
+      : atomicPolicy.bribePaymentMode === "coinbase-transfer"
+        ? await readStartupExecutorCode()
+        : undefined,
+  );
+  const runtimeAtomicPolicy: BlockScanAtomicPolicy = executorNativeCoinbaseSweep
+    ? { ...atomicPolicy, nativeCoinbaseSweep: true }
+    : atomicPolicy;
   if (enableBlockScan) {
     console.log(
       `[searcher/live] block-scan amount selection=sim final simulation method=${blockScanFinalSimulationMethod} slots=${blockScanFinalSimulationConcurrency}`,
@@ -3351,6 +3394,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     code: simulationCode,
     keccak256: ethers.keccak256(simulationCode),
   };
+  const nodeStrictSharedCache = new NodeStrictSharedCache();
   const sourceSimulationFactory = createLiveSourceSimulationFactory({
     rpcUrl,
     chainId: Number(blockScanChainId),
@@ -3361,6 +3405,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     allowExecutorCodeOverride: finalSimulationExecutorRuntimeCode !== undefined,
     timeoutMs: blockScanStageSettings.sourceSimulationTimeoutMs,
     runtimeAbort: blockScanRuntimeAbort,
+    sharedCache: nodeStrictSharedCache,
     onFatal: onSimulationFatal,
   });
 
@@ -3646,6 +3691,19 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
             })}`,
           );
           blockScanAmountReference.observeHeader(block);
+          const stateRoot = observedBlockStateRoot(block);
+          if (stateRoot) {
+            nodeStrictSharedCache.seedHeader(rpcUrl, {
+              number: block.number,
+              hash: block.hash,
+              parentHash: block.parentHash,
+              stateRoot,
+              timestamp: block.timestamp,
+              gasLimit: block.gasLimit,
+              baseFeePerGas: block.baseFeePerGas,
+              chainId: blockScanChainId,
+            });
+          }
           const observed: BlockScanObservedHeader = Object.freeze({
             number: block.number,
             hash: block.hash.toLowerCase(),
@@ -4468,9 +4526,12 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     solverGssMaxTries: blockScanSolverSearch.gssMaxTries,
     solverFinalSimTopN: resolveBlockScanSolverFinalSimTopN(env),
     solverParallelCoarseGrid: resolveBlockScanSolverParallelCoarse(env),
-    profitMode: atomicPolicy.blockScanProfitMode,
-    profitHaircutBps: atomicPolicy.profitHaircutBps,
-    bribePaymentMode: atomicPolicy.bribePaymentMode,
+    solverTopKAfterP: resolveBlockScanSolverTopKAfterP(env),
+    earlyCoarseSubmit: resolveBlockScanEarlyCoarseSubmit(env),
+    profitMode: runtimeAtomicPolicy.blockScanProfitMode,
+    profitHaircutBps: runtimeAtomicPolicy.profitHaircutBps,
+    bribePaymentMode: runtimeAtomicPolicy.bribePaymentMode,
+    nativeCoinbaseSweep: runtimeAtomicPolicy.nativeCoinbaseSweep,
     solverQuoteConcurrency: blockScanSolverSearch.quoteConcurrency,
     exactConcurrency: blockScanExactConcurrency,
     exactProbeTimeoutMs: blockScanExactProbeTimeoutMs,
@@ -4575,7 +4636,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
         ...atomicInput,
         ...(historicalReadOnly ? { historicalReadOnly: true } : {}),
         ...(dryRunRecordOnly ? { dryRunRecordOnly: true } : {}),
-        config: atomicPolicy,
+        config: runtimeAtomicPolicy,
         provider,
         bundleRouter,
         submissionCoordinator,

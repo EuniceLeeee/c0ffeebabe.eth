@@ -1457,8 +1457,8 @@
           }
         }
       },
-      "refreshPolicy": "each-block",
-      "sourceRefreshPolicy": "each-block",
+      "refreshPolicy": "on-touch",
+      "sourceRefreshPolicy": "on-touch",
       "checks": [
         {
           "assert": {

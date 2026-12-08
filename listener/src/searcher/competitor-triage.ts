@@ -296,6 +296,72 @@ export function extractUncapturedBotCalls(input: {
   return Object.freeze(out);
 }
 
+const ADAPTED_LIVE_SELECTOR_STATUSES = new Set<string>([
+  "LIVE_ACTIVE",
+  "LIVE_ACTIVE_ZERO_EDGES",
+  "ENABLED_NOT_IN_ACCEPTANCE",
+  "CREDIT_LIVE",
+]);
+
+function normalizeTraceCallPath(path: string | readonly number[] | undefined): string {
+  if (Array.isArray(path)) return path.join(",");
+  return typeof path === "string" ? path : "";
+}
+
+function isStrictDescendantCallPath(ancestor: string, descendant: string): boolean {
+  if (ancestor === descendant) return false;
+  return ancestor === "" ? descendant !== "" : descendant.startsWith(`${ancestor},`);
+}
+
+/**
+ * Exclude inner protocol sub-legs already subsumed by an enclosing adapted composite edge
+ * (e.g. CurveRouterNG 0x5c9c18e2 enclosing single-pool 0x3df02124/0x5b41b908 subcalls),
+ * while preserving descendant callbacks that re-enter a bot actor contract.
+ */
+export function filterSubsumedNestedConversionEdges<
+  E extends {
+    readonly callPath: string;
+    readonly source: string;
+    readonly selectorLiveStatus: string;
+  },
+>(
+  edges: readonly E[],
+  frames: readonly { readonly ok?: boolean; readonly path?: string | readonly number[]; readonly target?: string | null }[],
+  actors: ReadonlySet<string>,
+): E[] {
+  const actorFramePaths = new Set<string>();
+  for (const f of frames) {
+    if ((f.ok ?? true) && typeof f.target === "string" && actors.has(f.target.toLowerCase())) {
+      actorFramePaths.add(normalizeTraceCallPath(f.path));
+    }
+  }
+  return edges.filter((inner) => {
+    const innerPath = normalizeTraceCallPath(inner.callPath);
+    const segs = innerPath === "" ? [] : innerPath.split(",");
+    for (const outer of edges) {
+      if (
+        outer === inner ||
+        outer.source !== "live-family-discovery" ||
+        !ADAPTED_LIVE_SELECTOR_STATUSES.has(outer.selectorLiveStatus)
+      ) {
+        continue;
+      }
+      const outerPath = normalizeTraceCallPath(outer.callPath);
+      if (!isStrictDescendantCallPath(outerPath, innerPath)) continue;
+      const outerDepth = outerPath === "" ? 0 : outerPath.split(",").length;
+      let reenteredActor = false;
+      for (let d = outerDepth + 1; d <= segs.length; d++) {
+        if (actorFramePaths.has(segs.slice(0, d).join(","))) {
+          reenteredActor = true;
+          break;
+        }
+      }
+      if (!reenteredActor) return false;
+    }
+    return true;
+  });
+}
+
 function actorSet(txFrom: string, txTo: string | null | undefined): Set<string> {
   const out = new Set<string>([txFrom.toLowerCase()]);
   if (txTo) out.add(txTo.toLowerCase());
@@ -939,9 +1005,10 @@ export async function triageCompetitorTx(input: {
     parityFrames: frames,
   });
 
+  const actors = actorSet(txFrom, txTo);
   const legs: StaticRouteLegQuery[] = [];
   const seenLegKeys = new Set<string>();
-  for (const e of txReport.edges) {
+  for (const e of filterSubsumedNestedConversionEdges(txReport.edges, frames, actors)) {
     const pool = e.poolAddress.toLowerCase();
     const poolId = e.poolId ? e.poolId.toLowerCase() : null;
     const selector = e.selector.toLowerCase();
@@ -962,7 +1029,6 @@ export async function triageCompetitorTx(input: {
   }
   const flashAsset = txReport.fundingEdges[0]?.tokenIn.toLowerCase();
   const fundingPools = new Set(txReport.fundingEdges.map((e) => e.poolAddress.toLowerCase()));
-  const actors = actorSet(txFrom, txTo);
   const cycleClosed = isClosedConversionCycle(legs);
   const uncapturedCalls = cycleClosed
     ? Object.freeze([])

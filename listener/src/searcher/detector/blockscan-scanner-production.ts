@@ -7,7 +7,9 @@ import {
   effectiveHistoricalRankingById,
   effectiveHistoricalRankingDeltaSince,
   effectiveHistoricalRankingHint,
+  effectiveNativeChangesSince,
   isPartialFillQuote,
+  type EffectiveEnumerationPricing,
   type EffectiveHistoricalRankingHint,
   type EffectiveMidSnapshot,
 } from "../blockscan-effective-mid.js";
@@ -216,18 +218,22 @@ let recentProductionScreen: {
   sourceBlock: number;
   sourceBlockHash: string;
   generation: number;
+  effectiveMids: EffectiveMidSnapshot;
+  referenceWethInput: bigint | undefined;
   rankById: ReadonlyMap<string, { readonly hint: EffectiveHistoricalRankingHint; readonly edge: TokenEdge }>;
   byId: Map<string, { hint: EffectiveHistoricalRankingHint; tokenIn: string }>;
-  currentQuotes: Map<string, ResolvedBlockScanQuote>;
+  currentQuotes: ReadonlyMap<string, ResolvedBlockScanQuote>;
   mids: Map<string, ResolvedBlockScanQuote>;
   hinted: Set<string>;
   partialFilled: Set<string>;
   startAmounts: Map<string, bigint>;
   hintedByToken: Map<string, Set<string>>;
   refStartByToken: Map<string, bigint | null>;
+  activeRefTokens: Set<string>;
 } | undefined;
 
 function buildIncrementalProductionScreen(
+  pricing: EffectiveEnumerationPricing | undefined,
   effective: EffectiveMidSnapshot | undefined,
   edges: readonly TokenEdge[],
   current: ReadonlyMap<string, ResolvedBlockScanQuote>,
@@ -257,9 +263,19 @@ function buildIncrementalProductionScreen(
   if (forward && prev) {
     const prevScreenSeq = prev.screenSeq;
     const screenSeq = ++nextProductionScreenSeq;
-    const { mids, hinted, partialFilled, startAmounts, byId, hintedByToken, refStartByToken } = prev;
+    const {
+      mids,
+      hinted,
+      partialFilled,
+      startAmounts,
+      byId,
+      hintedByToken,
+      refStartByToken,
+      activeRefTokens,
+    } = prev;
     const changes = new Map<string, RawTokenRate | undefined>();
     const dirtySelectionIds = new Set<string>();
+    const maybeEmptyTokens = new Set<string>();
     let visited = 0;
 
     const applyMid = (id: string, nextQuote: ResolvedBlockScanQuote | undefined) => {
@@ -284,7 +300,11 @@ function buildIncrementalProductionScreen(
       hinted.delete(id);
       partialFilled.delete(id);
       startAmounts.delete(id);
-      hintedByToken.get(tokenIn)?.delete(id);
+      const tokSet = hintedByToken.get(tokenIn);
+      if (tokSet) {
+        tokSet.delete(id);
+        if (tokSet.size === 0) maybeEmptyTokens.add(tokenIn);
+      }
     };
 
     const upsertHint = (id: string, entry: { readonly hint: EffectiveHistoricalRankingHint; readonly edge: TokenEdge }) => {
@@ -293,7 +313,11 @@ function buildIncrementalProductionScreen(
       dirtySelectionIds.add(id);
       const tokenIn = entry.hint.tokenIn.toLowerCase();
       if (prior && prior.tokenIn !== tokenIn) {
-        hintedByToken.get(prior.tokenIn)?.delete(id);
+        const prevTokSet = hintedByToken.get(prior.tokenIn);
+        if (prevTokSet) {
+          prevTokSet.delete(id);
+          if (prevTokSet.size === 0) maybeEmptyTokens.add(prior.tokenIn);
+        }
       }
       byId.set(id, { hint: entry.hint, tokenIn });
       hinted.add(id);
@@ -302,31 +326,74 @@ function buildIncrementalProductionScreen(
       let tokSet = hintedByToken.get(tokenIn);
       if (!tokSet) { tokSet = new Set(); hintedByToken.set(tokenIn, tokSet); }
       tokSet.add(id);
+      maybeEmptyTokens.delete(tokenIn);
       const rs = resolveRefStart(tokenIn);
-      refStartByToken.set(tokenIn, rs);
-      if (rs !== null) startAmounts.set(id, rs);
-      else startAmounts.delete(id);
+      if (rs !== null) {
+        activeRefTokens.add(tokenIn);
+        startAmounts.set(id, rs);
+      } else {
+        startAmounts.delete(id);
+      }
       applyMid(id, getHintScreenQuote(entry.hint, entry.edge));
     };
 
     const deltaIds = effectiveHistoricalRankingDeltaSince(effective, edges, prev.rankById);
+    const nativeDelta =
+      prev.currentQuotes !== current && pricing !== undefined
+        ? effectiveNativeChangesSince(pricing, prev.effectiveMids)
+        : undefined;
 
-    for (const id of prev.currentQuotes.keys()) {
-      if (!current.has(id)) {
-        const entry = rankById.get(id);
-        if (entry && entry.edge.executionVerification === "startup-simulation") {
-          upsertHint(id, entry);
-        } else {
+    if (prev.currentQuotes !== current) {
+      if (nativeDelta !== undefined) {
+        for (let i = 0; i < nativeDelta.removals.length; i++) {
+          const id = nativeDelta.removals[i]!;
+          if (current.has(id)) continue;
+          const entry = rankById.get(id);
+          if (entry && entry.edge.executionVerification === "startup-simulation") {
+            upsertHint(id, entry);
+          } else {
+            const priorHint = byId.get(id);
+            if (priorHint !== undefined) removeHint(id, priorHint.tokenIn);
+            applyMid(id, undefined);
+          }
+        }
+        for (let i = 0; i < nativeDelta.updates.length; i++) {
+          const [id] = nativeDelta.updates[i]!;
+          const quote = current.get(id);
+          if (quote !== undefined) {
+            const priorHint = byId.get(id);
+            if (priorHint !== undefined) removeHint(id, priorHint.tokenIn);
+            applyMid(id, quote);
+          } else {
+            const entry = rankById.get(id);
+            if (entry && entry.edge.executionVerification === "startup-simulation") {
+              upsertHint(id, entry);
+            } else {
+              const priorHint = byId.get(id);
+              if (priorHint !== undefined) removeHint(id, priorHint.tokenIn);
+              applyMid(id, undefined);
+            }
+          }
+        }
+      } else {
+        for (const id of prev.currentQuotes.keys()) {
+          if (!current.has(id)) {
+            const entry = rankById.get(id);
+            if (entry && entry.edge.executionVerification === "startup-simulation") {
+              upsertHint(id, entry);
+            } else {
+              const priorHint = byId.get(id);
+              if (priorHint !== undefined) removeHint(id, priorHint.tokenIn);
+              applyMid(id, undefined);
+            }
+          }
+        }
+        for (const [id, quote] of current) {
           const priorHint = byId.get(id);
           if (priorHint !== undefined) removeHint(id, priorHint.tokenIn);
-          applyMid(id, undefined);
+          applyMid(id, quote);
         }
       }
-    }
-    for (const [id, quote] of current) {
-      const priorHint = byId.get(id);
-      if (priorHint !== undefined) removeHint(id, priorHint.tokenIn);
-      applyMid(id, quote);
     }
 
     if (deltaIds !== undefined) {
@@ -355,19 +422,58 @@ function buildIncrementalProductionScreen(
         upsertHint(id, entry);
       }
     }
-    for (const [tokenIn, ids] of hintedByToken) {
-      if (ids.size === 0) {
+    for (const tokenIn of maybeEmptyTokens) {
+      const ids = hintedByToken.get(tokenIn);
+      if (!ids || ids.size === 0) {
         hintedByToken.delete(tokenIn);
         refStartByToken.delete(tokenIn);
-        continue;
+        activeRefTokens.delete(tokenIn);
       }
-      const nextRef = resolveRefStart(tokenIn);
-      if (nextRef !== refStartByToken.get(tokenIn)) {
-        refStartByToken.set(tokenIn, nextRef);
-        if (nextRef !== null) {
-          for (const id of ids) startAmounts.set(id, nextRef);
-        } else {
-          for (const id of ids) startAmounts.delete(id);
+    }
+    const nextReferences = effectiveAmountReferences(effective);
+    if (nativeDelta !== undefined && prev.referenceWethInput === effective.referenceWethInput && nextReferences !== undefined) {
+      const tokensToRefresh = new Set<string>(activeRefTokens);
+      for (const tokenIn of nextReferences.keys()) {
+        if (hintedByToken.has(tokenIn)) tokensToRefresh.add(tokenIn);
+      }
+      for (const tokenIn of tokensToRefresh) {
+        const ids = hintedByToken.get(tokenIn);
+        if (!ids || ids.size === 0) {
+          hintedByToken.delete(tokenIn);
+          refStartByToken.delete(tokenIn);
+          activeRefTokens.delete(tokenIn);
+          continue;
+        }
+        const nextRef = resolveRefStart(tokenIn);
+        if (nextRef !== refStartByToken.get(tokenIn)) {
+          refStartByToken.set(tokenIn, nextRef);
+          if (nextRef !== null) {
+            activeRefTokens.add(tokenIn);
+            for (const id of ids) startAmounts.set(id, nextRef);
+          } else {
+            activeRefTokens.delete(tokenIn);
+            for (const id of ids) startAmounts.delete(id);
+          }
+        }
+      }
+    } else {
+      for (const [tokenIn, ids] of hintedByToken) {
+        if (ids.size === 0) {
+          hintedByToken.delete(tokenIn);
+          refStartByToken.delete(tokenIn);
+          activeRefTokens.delete(tokenIn);
+          continue;
+        }
+        const nextRef = resolveRefStart(tokenIn);
+        if (nextRef !== refStartByToken.get(tokenIn)) {
+          refStartByToken.set(tokenIn, nextRef);
+          if (nextRef !== null) {
+            activeRefTokens.add(tokenIn);
+            for (const id of ids) startAmounts.set(id, nextRef);
+          } else {
+            activeRefTokens.delete(tokenIn);
+            for (const id of ids) startAmounts.delete(id);
+          }
         }
       }
     }
@@ -378,15 +484,18 @@ function buildIncrementalProductionScreen(
       sourceBlock: effective.source.number,
       sourceBlockHash: effective.source.hash,
       generation: effective.source.generation,
+      effectiveMids: effective,
+      referenceWethInput: effective.referenceWethInput,
       rankById,
       byId,
-      currentQuotes: new Map(current),
+      currentQuotes: current,
       mids,
       hinted,
       partialFilled,
       startAmounts,
       hintedByToken,
       refStartByToken,
+      activeRefTokens,
     };
     return hinted.size > 0
       ? {
@@ -413,6 +522,7 @@ function buildIncrementalProductionScreen(
   const startAmounts = new Map<string, bigint>();
   const hintedByToken = new Map<string, Set<string>>();
   const refStartByToken = new Map<string, bigint | null>();
+  const activeRefTokens = new Set<string>();
 
   for (const [id, entry] of rankById) {
     if (current.has(id) || entry.edge.executionVerification !== "startup-simulation") continue;
@@ -425,7 +535,10 @@ function buildIncrementalProductionScreen(
     tokSet.add(id);
     const rs = resolveRefStart(tokenIn);
     refStartByToken.set(tokenIn, rs);
-    if (rs !== null) startAmounts.set(id, rs);
+    if (rs !== null) {
+      activeRefTokens.add(tokenIn);
+      startAmounts.set(id, rs);
+    }
     mids.set(id, getHintScreenQuote(entry.hint, entry.edge));
   }
 
@@ -435,15 +548,18 @@ function buildIncrementalProductionScreen(
     sourceBlock: effective.source.number,
     sourceBlockHash: effective.source.hash,
     generation: effective.source.generation,
+    effectiveMids: effective,
+    referenceWethInput: effective.referenceWethInput,
     rankById,
     byId,
-    currentQuotes: new Map(current),
+    currentQuotes: current,
     mids,
     hinted,
     partialFilled,
     startAmounts,
     hintedByToken,
     refStartByToken,
+    activeRefTokens,
   };
   return hinted.size > 0 ? { mids, hinted, partialFilled, startAmounts, screenSeq, incremental: false } : undefined;
 }
@@ -545,7 +661,7 @@ export function detectProductionBlockScanOpportunities(
   const validated = performance.now();
   const current = effectiveEthPricing(input.runtime.pricing, input.cfg.ethSignalPairsPerToken, input.cfg.allowRepeatedPools);
   const screen=input.allowHistoricalRankingHints
-    ?buildIncrementalProductionScreen(input.runtime.pricing.effectiveMids,input.runtime.graph.edges,current.mids):undefined;
+    ?buildIncrementalProductionScreen(input.runtime.pricing,input.runtime.pricing.effectiveMids,input.runtime.graph.edges,current.mids):undefined;
   // Never publish this working view into effective pricing/valuation caches.
   const eth=screen?{mids:screen.mids,view:buildIncrementalScreenEthView(
     {number:input.runtime.sourceBlock,hash:input.runtime.sourceBlockHash,generation:input.runtime.generation},

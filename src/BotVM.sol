@@ -298,6 +298,33 @@ contract BotVM is RuntimeAmountVM {
                 }
                 // unreachable
             }
+            else if (op == 0x10) {
+                // ── NATIVE_COINBASE_SWEEP (BotVM v2) ──
+                // Layout: [bribeWei:12][minProfitWei:12][innerScript:remaining]
+                require(ip + 24 <= end, "sweep header");
+                uint256 bribeWei = _readUint96(script, ip);
+                uint256 minProfitWei = _readUint96(script, ip + 12);
+                require(minProfitWei > 0 && bribeWei <= minProfitWei, "sweep config");
+                uint256 preWeth = IERC20(Constants.WETH).balanceOf(address(this));
+                _runVM(_readBytes(script, ip + 24, end - (ip + 24)));
+                uint256 postWeth = IERC20(Constants.WETH).balanceOf(address(this));
+                require(postWeth >= preWeth && postWeth - preWeth >= minProfitWei, "min profit");
+                assembly ("memory-safe") { tstore(STATE_SLOT, 1) }
+                (bool unwrapped,) = Constants.WETH.call(
+                    abi.encodeWithSignature("withdraw(uint256)", minProfitWei)
+                );
+                require(unwrapped, "weth unwrap failed");
+                if (bribeWei > 0) {
+                    (bool tipped,) = block.coinbase.call{value: bribeWei}("");
+                    require(tipped, "coinbase tip failed");
+                }
+                uint256 ownerPayout = minProfitWei - bribeWei;
+                if (ownerPayout > 0) {
+                    (bool swept,) = owner.call{value: ownerPayout}("");
+                    require(swept, "owner sweep failed");
+                }
+                ip = end;
+            }
             else {
                 revert("invalid opcode");
             }

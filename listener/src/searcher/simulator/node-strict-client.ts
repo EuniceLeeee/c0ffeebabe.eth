@@ -49,6 +49,104 @@ interface PendingTopLevelV1Item {
   detachAbort: () => void;
 }
 
+/**
+ * Opt-in process-wide cache for immutable source-pinned metadata shared across
+ * live `NodeStrictClient` instances (`chainId` per RPC URL, verified block header
+ * keyed by `rpcUrl + blockHash`, and EIP-7702-safe contract bytecode keyed by
+ * `rpcUrl + blockHash + address`).
+ */
+export class NodeStrictSharedCache {
+  private readonly chainIds = new Map<string, Promise<bigint>>();
+  private readonly headers = new Map<string, Promise<any>>();
+  private readonly codes = new Map<string, Promise<string>>();
+  private readonly maxHeaders: number;
+  private readonly maxCodes: number;
+
+  constructor(options?: { readonly maxHeaders?: number; readonly maxCodes?: number }) {
+    this.maxHeaders = options?.maxHeaders ?? 64;
+    this.maxCodes = options?.maxCodes ?? 16_384;
+  }
+
+  seedHeader(
+    rpcUrl: string,
+    header: {
+      readonly number: number | bigint | string;
+      readonly hash: string;
+      readonly parentHash: string;
+      readonly stateRoot: string;
+      readonly timestamp: number | bigint | string;
+      readonly gasLimit: number | bigint | string;
+      readonly baseFeePerGas?: number | bigint | string | null;
+      readonly chainId?: number | bigint;
+    },
+  ): void {
+    if (!hash(header.hash) || !hash(header.parentHash) || !hash(header.stateRoot)) return;
+    const toHex = (value: number | bigint | string): string =>
+      typeof value === "string" ? value : hex(typeof value === "bigint" ? value : BigInt(value));
+    const normalized = {
+      number: toHex(header.number),
+      hash: header.hash.toLowerCase(),
+      parentHash: header.parentHash.toLowerCase(),
+      stateRoot: header.stateRoot.toLowerCase(),
+      timestamp: toHex(header.timestamp),
+      gasLimit: toHex(header.gasLimit),
+      ...(header.baseFeePerGas !== undefined
+        ? { baseFeePerGas: header.baseFeePerGas === null ? null : toHex(header.baseFeePerGas) }
+        : {}),
+    };
+    const key = `${rpcUrl}|${normalized.hash}`;
+    this.setBounded(this.headers, key, Promise.resolve(normalized), this.maxHeaders);
+    if (header.chainId !== undefined && !this.chainIds.has(rpcUrl)) {
+      this.chainIds.set(rpcUrl, Promise.resolve(BigInt(header.chainId)));
+    }
+  }
+
+  getOrLoadChainId(rpcUrl: string, load: () => Promise<bigint>): Promise<bigint> {
+    const existing = this.chainIds.get(rpcUrl);
+    if (existing) return existing;
+    const pending = load().catch((err) => {
+      if (this.chainIds.get(rpcUrl) === pending) this.chainIds.delete(rpcUrl);
+      throw err;
+    });
+    this.chainIds.set(rpcUrl, pending);
+    return pending;
+  }
+
+  getOrLoadHeader(rpcUrl: string, blockHash: string, load: () => Promise<any>): Promise<any> {
+    const key = `${rpcUrl}|${blockHash.toLowerCase()}`;
+    const existing = this.headers.get(key);
+    if (existing) return existing;
+    const pending = load().catch((err) => {
+      if (this.headers.get(key) === pending) this.headers.delete(key);
+      throw err;
+    });
+    this.setBounded(this.headers, key, pending, this.maxHeaders);
+    return pending;
+  }
+
+  getOrLoadCode(rpcUrl: string, blockHash: string, address: string, load: () => Promise<string>): Promise<string> {
+    const key = `${rpcUrl}|${blockHash.toLowerCase()}|${address.toLowerCase()}`;
+    const existing = this.codes.get(key);
+    if (existing) return existing;
+    const pending = load().catch((err) => {
+      if (this.codes.get(key) === pending) this.codes.delete(key);
+      throw err;
+    });
+    this.setBounded(this.codes, key, pending, this.maxCodes);
+    return pending;
+  }
+
+  private setBounded<V>(map: Map<string, V>, key: string, value: V, limit: number): void {
+    map.delete(key);
+    map.set(key, value);
+    while (map.size > limit) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  }
+}
+
 /** Compatibility at the existing strict request/receipt boundary. This class
  * never starts a process or calls a local EVM. All work, including input funding,
  * executes on the configured node and carries the exact source block hash.
@@ -89,6 +187,8 @@ export class NodeStrictClient {
     tracePolicy?: NodeTracePolicy;
     /** When true, coalesce concurrent direct top-level V1 probes into isolated CreditBatchProbe eth_simulateV1 calls. */
     batchTopLevelV1?: boolean;
+    /** Optional process-wide immutable cache shared across live block passes. */
+    sharedCache?: NodeStrictSharedCache;
   }) {
     if (!Number.isSafeInteger(options.timeoutMs) || options.timeoutMs < 1) throw new Error("invalid node simulation timeout");
     if (options.simulationMethod !== undefined && !["debug_traceCall", "eth_simulateV1"].includes(options.simulationMethod))
@@ -150,18 +250,21 @@ export class NodeStrictClient {
     const rawRpc = canonicalBlockRpc(signal);
     try {
       signal.throwIfAborted();
+      const sharedCache = this.options.sharedCache;
       let h = this.header;
       if (!h) {
         h = await this.sourceRead("header", signal, async readSignal => {
+          const loadHeader = () => this.rpc(req.rpcUrl!, "eth_getBlockByHash", [pin.blockHash, false], readSignal);
+          const loadChain = async () => BigInt(await this.rpc(req.rpcUrl!, "eth_chainId", [], readSignal));
           const results = await Promise.allSettled([
-            this.rpc(req.rpcUrl!, "eth_getBlockByHash", [pin.blockHash, false], readSignal),
-            this.rpc(req.rpcUrl!, "eth_chainId", [], readSignal),
+            sharedCache ? sharedCache.getOrLoadHeader(req.rpcUrl!, pin.blockHash, loadHeader) : loadHeader(),
+            sharedCache ? sharedCache.getOrLoadChainId(req.rpcUrl!, loadChain) : loadChain(),
           ]);
           const failure = results.find(result => result.status === "rejected");
           if (failure?.status === "rejected") throw failure.reason;
           const [loaded, chain] = results.map(result => (result as PromiseFulfilledResult<any>).value);
           if (!loaded || loaded.hash?.toLowerCase() !== pin.blockHash.toLowerCase() || Number(BigInt(loaded.number)) !== req.blockNumber ||
-              Number(BigInt(chain)) !== pin.chainId || !hash(loaded.stateRoot) || !hash(loaded.parentHash) ||
+              Number(chain) !== pin.chainId || !hash(loaded.stateRoot) || !hash(loaded.parentHash) ||
               pin.stateRoot && loaded.stateRoot.toLowerCase() !== pin.stateRoot.toLowerCase()) throw new RevmFatalError({ kind: "source-fault" });
           readSignal.throwIfAborted();
           return this.header = loaded;
@@ -176,8 +279,14 @@ export class NodeStrictClient {
         const cached = reuse ? this.code.get(a) : undefined;
         if (cached !== undefined) return cached;
         const read = async (readSignal: AbortSignal): Promise<string> => {
-          const v = await this.rpc(req.rpcUrl!, "eth_getCode", [a, block], readSignal);
-          if (typeof v !== "string" || !/^0x(?:[a-f0-9]{2})*$/i.test(v)) throw new Error("invalid node code");
+          const loadCode = async (): Promise<string> => {
+            const v = await this.rpc(req.rpcUrl!, "eth_getCode", [a, block], readSignal);
+            if (typeof v !== "string" || !/^0x(?:[a-f0-9]{2})*$/i.test(v)) throw new Error("invalid node code");
+            return v;
+          };
+          const v = sharedCache && reuse
+            ? await sharedCache.getOrLoadCode(req.rpcUrl!, pin.blockHash, a, loadCode)
+            : await loadCode();
           readSignal.throwIfAborted();
           if (reuse) this.code.set(a, v);
           return v;

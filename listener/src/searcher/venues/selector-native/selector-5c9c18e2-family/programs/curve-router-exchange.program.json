@@ -1,8 +1,8 @@
 {
   "format": "selector-program/v1",
   "id": "curve-router-exchange",
-  "refreshPolicy": "each-block",
-  "sourceRefreshPolicy": "each-block",
+  "refreshPolicy": "on-touch",
+  "sourceRefreshPolicy": "on-touch",
   "resourceValues": {
     "inputs": [
       "sqlEdge"

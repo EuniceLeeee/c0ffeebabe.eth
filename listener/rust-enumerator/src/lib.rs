@@ -12,6 +12,8 @@ use napi_derive::napi;
 use num_bigint::BigUint;
 use num_integer::Integer;
 
+mod joint_dfs;
+
 const NONE: u32 = u32::MAX;
 const CHUNK: usize = 65_536;
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
@@ -60,6 +62,8 @@ pub struct EnumerationInput {
     pub traversal: String,
     pub threads: u32,
     pub memory_limit_bytes: f64,
+    pub allow_repeated_tokens: Option<bool>,
+    pub hop_tokens_per_step: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -82,6 +86,16 @@ pub struct EnumerationStats {
     pub prefix_pruned_total: f64,
     pub traversal: String,
     pub phase: String,
+    pub completed_signal_pairs: Option<f64>,
+    pub allow_repeated_tokens: Option<bool>,
+    pub prefix_pruned_joint: Option<f64>,
+    pub joint_states: Option<f64>,
+    pub duplicate_states_skipped: Option<f64>,
+    pub final_hop_unclosed_pruned: Option<f64>,
+    pub hop_tokens_per_step: Option<f64>,
+    pub hop_token_forward_quotes: Option<f64>,
+    pub hop_token_reverse_quotes: Option<f64>,
+    pub hop_signal_pairs_selected: Option<f64>,
 }
 
 impl EnumerationStats {
@@ -104,6 +118,48 @@ impl EnumerationStats {
             prefix_pruned_total: 0.0,
             traversal: input.traversal.clone(),
             phase: "prepare".into(),
+            completed_signal_pairs: None,
+            allow_repeated_tokens: None,
+            prefix_pruned_joint: None,
+            joint_states: None,
+            duplicate_states_skipped: None,
+            final_hop_unclosed_pruned: None,
+            hop_tokens_per_step: None,
+            hop_token_forward_quotes: None,
+            hop_token_reverse_quotes: None,
+            hop_signal_pairs_selected: None,
+        }
+    }
+
+    fn new_joint(input: &EnumerationInput, allow_repeated_tokens: bool, hop_tokens_per_step: f64) -> Self {
+        Self {
+            expanded: 0.0,
+            completed_signal_tokens: 0.0,
+            deadline_hit: false,
+            closed: 0.0,
+            half_paths: 0.0,
+            joins: 0.0,
+            signal_matched: 0.0,
+            indexed_join_comparisons: 0.0,
+            join_skipped_before_conflicts: 0.0,
+            gate_rule: "signal-rooted-joint-prefix".into(),
+            prefix_pruning_enabled: input.prefix_pruning_enabled,
+            max_prefix_drawdown_bps: input.max_prefix_drawdown_bps,
+            prefix_pruned_forward: 0.0,
+            prefix_pruned_join: 0.0,
+            prefix_pruned_total: 0.0,
+            traversal: "joint-dfs".into(),
+            phase: "prepare".into(),
+            completed_signal_pairs: Some(0.0),
+            allow_repeated_tokens: Some(allow_repeated_tokens),
+            prefix_pruned_joint: Some(0.0),
+            joint_states: Some(0.0),
+            duplicate_states_skipped: Some(0.0),
+            final_hop_unclosed_pruned: Some(0.0),
+            hop_tokens_per_step: Some(hop_tokens_per_step),
+            hop_token_forward_quotes: Some(0.0),
+            hop_token_reverse_quotes: Some(0.0),
+            hop_signal_pairs_selected: Some(0.0),
         }
     }
 
@@ -1047,6 +1103,9 @@ fn enumerate_inner<F>(input: EnumerationInput, mut emit: F) -> Result<Enumeratio
 where
     F: FnMut(&[usize], &BigUint, &BigUint) -> Result<()>,
 {
+    if input.traversal == "joint-dfs" {
+        return joint_dfs::enumerate_joint_inner(input, emit);
+    }
     let safe_integer =
         |value: f64| value.is_finite() && value.fract() == 0.0 && value.abs() <= MAX_SAFE_INTEGER;
     if !safe_integer(input.min_spread_bps)
@@ -1298,6 +1357,8 @@ mod tests {
             traversal: traversal.into(),
             threads: 1,
             memory_limit_bytes: 512.0 * 1024.0 * 1024.0,
+            allow_repeated_tokens: None,
+            hop_tokens_per_step: None,
         }
     }
 

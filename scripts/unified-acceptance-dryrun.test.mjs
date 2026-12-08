@@ -241,9 +241,14 @@ test('buildDryRunEnvironment & prepareRunDirectory isolate bindings cache, enfor
   assert.equal(env.SEARCHER_DRY_RUN, '1');
   assert.equal(env.SEARCHER_SUBMIT, '0');
   assert.equal(env.SEARCHER_BLOCKSCAN_SUBMIT, '0');
+  assert.equal(env.BOTVM_ADDRESS, '0x9232D606334Fd9B59C8E1735DE4b548cA769c038');
+  assert.equal(env.SEARCHER_BOTVM_RAW_ENTRY, '1');
+  assert.equal(env.SEARCHER_BRIBE_MODE, 'coinbase-transfer');
   assert.equal(env.SEARCHER_LIVE_BACKEND, 'rpc');
-  assert.equal(env.SEARCHER_BLOCKSCAN_ENUMERATION_BACKEND, 'typescript');
+  assert.equal(env.SEARCHER_BLOCKSCAN_RUST_ENABLED, '1');
+  assert.equal(env.SEARCHER_BLOCKSCAN_ENUMERATION_BACKEND, 'rust');
   assert.equal(env.SEARCHER_BLOCKSCAN_ENUMERATION_METHOD, 'joint-dfs');
+  assert.equal(env.SEARCHER_BLOCKSCAN_RUST_THREADS, '4');
   assert.equal(env.SEARCHER_BLOCKSCAN_FINAL_SIM_METHOD, 'eth_simulateV1');
   assert.equal(env.SEARCHER_STARTUP_BATCH_PROBE, '1');
   assert.equal(env.SEARCHER_SOLVER_BATCH_PROBE, '1');
@@ -253,7 +258,9 @@ test('buildDryRunEnvironment & prepareRunDirectory isolate bindings cache, enfor
   assert.equal(env.SEARCHER_RPC_TRANSPORT_MAX_CONCURRENCY, '44');
   assert.equal(env.SEARCHER_BLOCKSCAN_SOLVE_CONCURRENCY, '8');
   assert.equal(env.SEARCHER_BLOCKSCAN_SOLVER_QUOTE_CONCURRENCY, '160');
-  assert.equal(env.SEARCHER_BLOCKSCAN_MAX_CANDIDATES, '100');
+  assert.equal(env.SEARCHER_BLOCKSCAN_MAX_CANDIDATES, '128');
+  assert.equal(env.SEARCHER_BLOCKSCAN_SOLVER_TOP_K_AFTER_P, '32');
+  assert.equal(env.SEARCHER_BLOCKSCAN_EARLY_SUBMIT, '1');
   assert.equal(env.SEARCHER_BLOCKSCAN_FINAL_SIM_CONCURRENCY, '8');
   assert.equal(env.SEARCHER_BLOCKSCAN_EFFECTIVE_WETH_INPUT, '0.02');
   assert.equal(env.SEARCHER_BLOCKSCAN_PROFIT_MODE, 'positive-ev');

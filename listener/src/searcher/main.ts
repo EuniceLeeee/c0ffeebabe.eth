@@ -29,7 +29,8 @@ import { initEvents, emitEvent, emitSubmissionEvidence, makeOpportunityId } from
 import { resolveBribeGasBasis } from "../shared/submission-fees.js";
 import {
   canPayBribeViaCoinbase,
-  COINBASE_SWEEP_GAS_OVERHEAD,
+  resolveCoinbaseSweepGasOverhead,
+  supportsBotVmNativeCoinbaseSweep,
   type BribePaymentMode,
 } from "../shared/coinbase-bribe.js";
 import { assertCoinbaseTipperDeployed } from "../submitter.js";
@@ -309,6 +310,7 @@ interface LiveConfig {
   bribeAllAboveGas: boolean;
   /** Proposer bribe settlement mode: EIP-1559 priority fee vs in-contract coinbase transfer. */
   bribePaymentMode?: BribePaymentMode;
+  nativeCoinbaseSweep?: boolean;
   /** Keep valuation/gas/source checks; positive-EV is the default profit gate. */
   evGate: boolean;
   /** Explicit bounded block-scan competition experiment; backrun keeps net EV. */
@@ -672,6 +674,7 @@ async function main(): Promise<void> {
       },
     },
   );
+  let liveNativeCoinbaseSweep = false;
   if (!config.dryRun) {
     assertPendingBoundedLiveSession({
       wallet: executionIdentity.transactionOrigin,
@@ -679,9 +682,14 @@ async function main(): Promise<void> {
       profitMode: config.blockScanProfitMode,
     });
     if (config.bribePaymentMode === "coinbase-transfer") {
-      await assertCoinbaseTipperDeployed(provider);
+      const deployedExecCode = await provider.getCode(executionIdentity.executor);
+      liveNativeCoinbaseSweep = supportsBotVmNativeCoinbaseSweep(deployedExecCode);
+      if (!liveNativeCoinbaseSweep) {
+        await assertCoinbaseTipperDeployed(provider);
+      }
     }
   }
+  config.nativeCoinbaseSweep = liveNativeCoinbaseSweep;
   const anvilPort = Number(process.env.SEARCHER_ANVIL_PORT ?? "8555");
   const state = new AnvilStateBackend(
     config.rpcUrl,
@@ -746,6 +754,7 @@ async function main(): Promise<void> {
   const bundleRouter: BundleRouter = createBundleRouter({
     bribeGasBasis: resolveBribeGasBasis(process.env.SEARCHER_BRIBE_GAS_BASIS),
     bribePaymentMode: config.bribePaymentMode,
+    nativeCoinbaseSweep: liveNativeCoinbaseSweep,
     evidence: recordSubmissionEvidence,
     dryRun: config.dryRun,
     wallet: config.wallet,
@@ -2953,7 +2962,7 @@ async function processOpportunities(
         // the reconciliation of landed txs (real profit vs the logged sim profit).
         const backrunEvGasUsed =
           sim.gasUsed > 0n && canPayBribeViaCoinbase(ctx.config.bribePaymentMode, resolved.profitToken)
-            ? sim.gasUsed + COINBASE_SWEEP_GAS_OVERHEAD
+            ? sim.gasUsed + resolveCoinbaseSweepGasOverhead(ctx.config.nativeCoinbaseSweep)
             : sim.gasUsed;
         const ev = await evaluateEv(
           ctx.historicalExecutionMode ? ctx.state.provider : ctx.provider,

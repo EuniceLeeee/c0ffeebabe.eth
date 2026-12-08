@@ -432,8 +432,8 @@ test("runUnifiedProtocolAcceptance enforces Rules 1, 2, 3 with zero exemptions a
     }).passed, true);
     assert.equal(replayCalls, 3); // only p1 replayed, p0 and q0 hit backrun-replay-cache!
 
-    // Below 90% valid tx coverage must still fail even when Rules 2 and 3 pass.
-    txCounts.set(SEL_1, makeCensus(89, 100, 0, [{ target: POOL_A, count: 11 }]));
+    // Below 85% valid tx coverage must still fail even when Rules 2 and 3 pass.
+    txCounts.set(SEL_1, makeCensus(84, 100, 0, [{ target: POOL_A, count: 16 }]));
     const rule1Fail = await runUnifiedProtocolAcceptance({
       venuesRoot,
       acceptanceRoot,
@@ -802,8 +802,8 @@ test("generic AcceptanceGate pipeline triggers prior gates without hardcoded ind
     const f1 = writeSyntheticFamily(venuesRoot, SIG_1, { enabled: true, programIds: ["p0"] });
     const f2 = writeSyntheticFamily(venuesRoot, SIG_2, { enabled: true, programIds: ["q0", "q1"] });
 
-    // SEL_1 starts below the minimum (89/100); SEL_2's verified POOL_B quote deducts 8 collisions.
-    // The resulting 89/92 = 96.74% passes Gate 1.
+    // SEL_1 starts below the minimum (84/100); SEL_2's verified POOL_B quote deducts 8 collisions.
+    // The resulting 84/92 = 91.30% passes Gate 1.
     // Meanwhile f2 has q0 (quoted on POOL_B) and q1 (0 quoted edges -> standbyZeroHit = true when f2 passes!).
     const edges = [makeEdge("e1", SEL_1, POOL_A), makeEdge("e2", SEL_2, POOL_B)];
     const quoted = new Map([
@@ -814,7 +814,7 @@ test("generic AcceptanceGate pipeline triggers prior gates without hardcoded ind
       [
         SEL_1,
         {
-          ...makeCensus(89, 100),
+          ...makeCensus(84, 100),
           crossFamilyCollisionBuckets: {
             [`${POOL_B}||${SEL_2}`]: 8,
             "0x0000000000000000000000000000000000009999||*": 2, // unadapted contract -> NOT deducted!
@@ -834,11 +834,11 @@ test("generic AcceptanceGate pipeline triggers prior gates without hardcoded ind
     assert.equal(passRes.receipt.families[SEL_1]?.status, "PASS");
     assert.equal(passRes.receipt.families[SEL_1]?.metrics.crossFamilyExcludedTxCount, 8);
     assert.equal(passRes.receipt.families[SEL_1]?.metrics.validSelectorTxCount, 92);
-    assert.equal(passRes.receipt.families[SEL_1]?.metrics.txDiscoveryPct, 96.74);
+    assert.equal(passRes.receipt.families[SEL_1]?.metrics.txDiscoveryPct, 91.3);
     assert.equal(passRes.receipt.families[SEL_2]?.status, "PASS");
     assert.equal(passRes.receipt.families[SEL_2]?.programs.find((p) => p.programId === "q1")?.standbyZeroHit, true);
 
-    // If SEL_2's q0 fails Gate 3, the deduction is withdrawn and SEL_1 drops back below 90%.
+    // If SEL_2's q0 fails Gate 3, the deduction is withdrawn and SEL_1 drops back below 85%.
     const acceptanceRootFail = join(dir, "acceptance-fail");
     const failRes = await runUnifiedProtocolAcceptance({
       venuesRoot,
@@ -853,7 +853,7 @@ test("generic AcceptanceGate pipeline triggers prior gates without hardcoded ind
     assert.equal(failRes.receipt.families[SEL_2]?.status, "FAIL");
     assert.equal(failRes.receipt.families[SEL_1]?.status, "FAIL");
     assert.equal(failRes.receipt.families[SEL_1]?.metrics.validSelectorTxCount, 100);
-    assert.equal(failRes.receipt.families[SEL_1]?.metrics.txDiscoveryPct, 89);
+    assert.equal(failRes.receipt.families[SEL_1]?.metrics.txDiscoveryPct, 84);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

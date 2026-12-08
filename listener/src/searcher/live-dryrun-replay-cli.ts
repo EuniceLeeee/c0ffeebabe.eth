@@ -10,6 +10,12 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { deserialize, serialize } from "node:v8";
 import type { BlockRpcCache, CompetitorTriageRecord } from "./competitor-triage.js";
+import {
+  DEFAULT_PROTOCOL_ACCEPTANCE_ROOT,
+  discoverAdaptedSelectorFamilies,
+  readAcceptanceReceipt,
+  resolveAcceptanceLayout,
+} from "./protocol-acceptance-guard-core.mjs";
 import type {
   ParquetStoreBounds,
   ReadyPoolEntry,
@@ -21,7 +27,7 @@ const listenerRoot = resolve(__dirname, "../..");
 const repoRoot = resolve(listenerRoot, "..");
 
 const DEFAULT_RPC_FILE = "/home/eunice/ds-rpc.json";
-const DEFAULT_BOTVM_ADDRESS = "0x4aF9495C4aC24c5CD3b0C90611550a1996415BCe";
+const DEFAULT_BOTVM_ADDRESS = "0x9232D606334Fd9B59C8E1735DE4b548cA769c038";
 const DEFAULT_BOTVM_OWNER = "0xb8578B6de173C8554FF0390dB5a7effA567DDA3c";
 const DEFAULT_LOOKBACK_BLOCKS = 7_200;
 const ADDR_RE = /^0x[0-9a-fA-F]{40}$/;
@@ -114,8 +120,33 @@ async function seedIsolatedStateDir(input: {
 
   for (const cacheFile of ["program-bindings.json", "sql-topology-cache.json"]) {
     const srcFile = join(src, cacheFile);
+    const dstFile = join(input.targetStateDir, cacheFile);
     if (existsSync(srcFile) && lstatSync(srcFile).isFile()) {
-      await writeFile(join(input.targetStateDir, cacheFile), readFileSync(srcFile), { mode: 0o600 });
+      if (cacheFile === "program-bindings.json" && existsSync(dstFile)) {
+        try {
+          const baseDoc = JSON.parse(readFileSync(dstFile, "utf8")) as Record<string, any>;
+          const nextDoc = JSON.parse(readFileSync(srcFile, "utf8")) as Record<string, any>;
+          if (
+            baseDoc?.format === "selector-program-bindings-cache/v1" &&
+            nextDoc?.format === "selector-program-bindings-cache/v1" &&
+            baseDoc.bindings &&
+            nextDoc.bindings
+          ) {
+            await writeFile(
+              dstFile,
+              JSON.stringify({
+                format: "selector-program-bindings-cache/v1",
+                bindings: { ...baseDoc.bindings, ...nextDoc.bindings },
+              }),
+              { mode: 0o600 },
+            );
+            continue;
+          }
+        } catch {
+          // Fall back to direct copy below.
+        }
+      }
+      await writeFile(dstFile, readFileSync(srcFile), { mode: 0o600 });
     }
   }
 
@@ -315,12 +346,27 @@ function isolateReplayProcessEnv(): void {
 }
 
 function applyStaticFamilyActivationFlags(): void {
-  // Derive adapted selector family activation flags purely from static family code definitions
-  // (zero reads from production /opt/mev-cloud/protocol-acceptance).
+  // Align family activation with the startup sealed package (/opt/mev-cloud/protocol-acceptance):
+  // enable only swap/protocol families with PASS receipt & matching semanticDigest, keep credit off ("0"),
+  // and preserve funding families on their manifest activation default. Falls back to static manifest
+  // activation only when no acceptance receipt is present on disk (e.g. offline unit fixtures).
   const venuesRoot = join(listenerRoot, "src/searcher/venues/selector-native");
+  const acceptanceLayout = resolveAcceptanceLayout(
+    process.env.SEARCHER_PROTOCOL_ACCEPTANCE_ROOT ?? DEFAULT_PROTOCOL_ACCEPTANCE_ROOT,
+  );
+  const receipt = existsSync(acceptanceLayout.receiptFile)
+    ? readAcceptanceReceipt(acceptanceLayout.receiptFile)
+    : null;
+  const adaptedBySelector = receipt
+    ? new Map(
+        discoverAdaptedSelectorFamilies(venuesRoot, {}).map((f) => [f.selector.toLowerCase(), f]),
+      )
+    : null;
+
   for (const entry of readdirSync(venuesRoot, { withFileTypes: true })) {
     if (!entry.isDirectory() || !/^selector-[0-9a-f]{8}-family$/.test(entry.name)) continue;
     const hex = entry.name.slice(9, 17);
+    const selector = `0x${hex.toLowerCase()}`;
     const familyDir = join(venuesRoot, entry.name);
     const defPath = join(familyDir, `selector-${hex}.json`);
     if (!existsSync(defPath)) continue;
@@ -333,13 +379,25 @@ function applyStaticFamilyActivationFlags(): void {
     if (process.env[envKey] !== undefined) continue;
     if (def.domain === "funding") {
       process.env[envKey] = act?.enabled ? "1" : "0";
+    } else if (def.domain === "credit") {
+      process.env[envKey] = "0";
+    } else if (receipt && adaptedBySelector) {
+      const adapted = adaptedBySelector.get(selector);
+      const rec = receipt.families?.[selector];
+      const pass = Boolean(
+        adapted &&
+          rec &&
+          rec.status === "PASS" &&
+          rec.semanticDigest === adapted.semanticDigest,
+      );
+      process.env[envKey] = pass ? "1" : "0";
     } else {
       const hasEdgeDiscovery = existsSync(join(familyDir, "edge-discovery.json"));
       const programsDir = join(familyDir, "programs");
       const hasProgramFiles =
         existsSync(programsDir) &&
         readdirSync(programsDir).some((name) => name.endsWith(".program.json"));
-      process.env[envKey] = hasEdgeDiscovery && (hasProgramFiles || def.domain === "credit") ? "1" : "0";
+      process.env[envKey] = Boolean(act?.enabled) && hasEdgeDiscovery && hasProgramFiles ? "1" : "0";
     }
   }
 }
@@ -1747,16 +1805,31 @@ async function main(): Promise<void> {
   const readyDir = join(runDir, "ready");
   const logsDir = join(runDir, "logs");
   const stateDir = join(runDir, "state");
-  const emptyStaticBindingsDir = join(stateDir, "empty-static-bindings");
+  const staticBindingsDir = join(stateDir, "static-program-bindings");
   const continuationDir = join(stateDir, "continuation");
   const startupCacheDir = join(stateDir, "startup-cache");
   const programBindingsCacheFile = join(stateDir, "program-bindings.json");
 
   await mkdir(readyDir, { recursive: true, mode: 0o700 });
   await mkdir(logsDir, { recursive: true, mode: 0o700 });
-  await mkdir(emptyStaticBindingsDir, { recursive: true, mode: 0o700 });
+  await mkdir(staticBindingsDir, { recursive: true, mode: 0o700 });
   await mkdir(continuationDir, { recursive: true, mode: 0o700 });
   await mkdir(startupCacheDir, { recursive: true, mode: 0o700 });
+
+  // Seed isolated static program bindings & caches from the startup acceptance package when available.
+  const acceptanceLayout = resolveAcceptanceLayout(
+    process.env.SEARCHER_PROTOCOL_ACCEPTANCE_ROOT ?? DEFAULT_PROTOCOL_ACCEPTANCE_ROOT,
+  );
+  if (existsSync(acceptanceLayout.programBindingsDir) && lstatSync(acceptanceLayout.programBindingsDir).isDirectory()) {
+    await cp(acceptanceLayout.programBindingsDir, staticBindingsDir, { recursive: true });
+  }
+  if (existsSync(acceptanceLayout.programBindingsCacheFile) && lstatSync(acceptanceLayout.programBindingsCacheFile).isFile()) {
+    await writeFile(programBindingsCacheFile, readFileSync(acceptanceLayout.programBindingsCacheFile), { mode: 0o600 });
+  }
+  const acceptanceTopologyCache = join(acceptanceLayout.pricesDir, "live-state", "sql-topology-cache.json");
+  if (existsSync(acceptanceTopologyCache) && lstatSync(acceptanceTopologyCache).isFile()) {
+    await writeFile(join(stateDir, "sql-topology-cache.json"), readFileSync(acceptanceTopologyCache), { mode: 0o600 });
+  }
 
   const refreshSelectors = parseSelectorCsv(values["refresh-selectors"]);
   const seedStateDir = values["seed-state-dir"] ? resolve(values["seed-state-dir"]) : undefined;
@@ -1790,15 +1863,19 @@ async function main(): Promise<void> {
   process.env.SEARCHER_ENABLE_MEV_SHARE = "0";
   process.env.SEARCHER_ENABLE_HASH_ONLY = "0";
 
-  // Production BlockScan pipeline defaults (preserving caller env overrides if explicitly set).
+  // Production BlockScan pipeline defaults aligned 1:1 with the sealed startup package (preserving caller env overrides).
   process.env.SEARCHER_LIVE_BACKEND ??= "rpc";
+  process.env.SEARCHER_BOTVM_RAW_ENTRY ??= "1";
   process.env.SEARCHER_BLOCKSCAN_ENUMERATION_BACKEND ??= "typescript";
   process.env.SEARCHER_BLOCKSCAN_ENUMERATION_METHOD ??= "joint-dfs";
   process.env.SEARCHER_BLOCKSCAN_FINAL_SIM_METHOD ??= "eth_simulateV1";
   process.env.SEARCHER_EAGER_STATE_BACKEND ??= "0";
   process.env.SEARCHER_BLOCKSCAN_EAGER_STATE_BACKEND ??= "0";
   process.env.SEARCHER_STARTUP_BATCH_PROBE ??= "1";
-  process.env.SEARCHER_STARTUP_BATCH_HOT_ITEMS_PER_CALL ??= "10";
+  process.env.SEARCHER_STARTUP_BATCH_HOT_ITEMS_PER_CALL ??= "14";
+  process.env.SEARCHER_STARTUP_BATCH_HOT_CALLS_PER_SIM ??= "1";
+  process.env.SEARCHER_STARTUP_BATCH_COLD_ITEMS_PER_CALL ??= "18";
+  process.env.SEARCHER_STARTUP_BATCH_COLD_CALLS_PER_SIM ??= "2";
   process.env.SEARCHER_SOLVER_BATCH_PROBE ??= "1";
   process.env.SEARCHER_BLOCKSCAN_SOLVER_PARALLEL_COARSE ??= "0";
   process.env.SEARCHER_BLOCKSCAN_STATE_RPC_BATCH_CONCURRENCY ??= isPrefixReplay ? "4" : "8";
@@ -1809,13 +1886,24 @@ async function main(): Promise<void> {
   process.env.SEARCHER_BLOCKSCAN_FINAL_SIM_CONCURRENCY ??= isPrefixReplay ? "4" : "8";
   process.env.SEARCHER_BLOCKSCAN_SINGLE_FUNDING_ENABLED ??= "1";
   process.env.SEARCHER_BLOCKSCAN_ACTIVITY_MODE ??= "logs";
+  process.env.SEARCHER_STATE_LATENCY_DIAGNOSTICS ??= "1";
   process.env.SEARCHER_BLOCKSCAN_EFFECTIVE_WETH_INPUT = wethInput;
   process.env.SEARCHER_BLOCKSCAN_EFFECTIVE_AMOUNT_CASCADE_ENABLED ??= "0";
   process.env.SEARCHER_BLOCKSCAN_N_MINUS_ONE_FALLBACK ??= "0";
+  process.env.SEARCHER_BLOCKSCAN_MAX_CANDIDATES ??= "100";
+  process.env.SEARCHER_BLOCKSCAN_REFINE_CANDIDATES ??= "512";
+  process.env.SEARCHER_BLOCKSCAN_MAX_PREFIX_DRAWDOWN_BPS ??= "100";
+  process.env.SEARCHER_BLOCKSCAN_MIN_SPREAD_BPS ??= "10";
+  process.env.SEARCHER_BLOCKSCAN_ALLOW_REPEATED_POOLS_ENABLED ??= "0";
+  process.env.SEARCHER_BLOCKSCAN_ALLOW_REPEATED_TOKENS_ENABLED ??= "0";
+  process.env.SEARCHER_BLOCKSCAN_ALLOW_PROTOCOL_REPEATS_ENABLED ??= "1";
   process.env.SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER ??= "1";
   process.env.SEARCHER_BLOCKSCAN_POOL_REVERT_FILTER ??= "1";
   process.env.SEARCHER_EV_GATE ??= "1";
   process.env.SEARCHER_BLOCKSCAN_PROFIT_MODE = profitMode;
+  process.env.SEARCHER_BRIBE_BPS ??= "9900";
+  process.env.SEARCHER_BRIBE_ALL_ABOVE_GAS ??= "0";
+  process.env.SEARCHER_BRIBE_MODE ??= "coinbase-transfer";
   process.env.SEARCHER_BRIBE_GAS_BASIS ??= "measured-gas";
   process.env.SEARCHER_RPC_THROTTLE_RETRIES_AT_ONE ??= "20";
   process.env.SEARCHER_RPC_THROTTLE_MAX_DELAY_MS ??= "8000";
@@ -1846,7 +1934,7 @@ async function main(): Promise<void> {
   process.env.SEARCHER_RUNTIME_COMMIT = runtimeCommit;
 
   // Point every mutable file/cache strictly inside <runDir>/{ready,logs,state}.
-  process.env.SEARCHER_PROGRAM_BINDINGS_STATIC_DIR = emptyStaticBindingsDir;
+  process.env.SEARCHER_PROGRAM_BINDINGS_STATIC_DIR = staticBindingsDir;
   process.env.SEARCHER_PROGRAM_BINDINGS_CACHE_FILE = programBindingsCacheFile;
   process.env.SEARCHER_SQL_TOPOLOGY_CACHE_FILE = join(stateDir, "sql-topology-cache.json");
   process.env.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR = continuationDir;
@@ -1862,6 +1950,8 @@ async function main(): Promise<void> {
   const [
     { ethers },
     { recordAlchemyJsonRpcPayload },
+    { supportsBotVmNativeCoinbaseSweep },
+    { loadBotVmRuntimeCode },
     { PRODUCTION_FAMILY_ACTIVATIONS },
     { assertFamilyActivationEnvironment },
     { liveExecutionSigner },
@@ -1890,6 +1980,8 @@ async function main(): Promise<void> {
   ] = await Promise.all([
     import("ethers"),
     import("../shared/state/alchemy-rpc-meter.js"),
+    import("../shared/coinbase-bribe.js"),
+    import("../shared/executor/botvm-executor.js"),
     import("./venues/production-family-composition.js"),
     import("./venues/production-families/activation.js"),
     import("./live-signer.js"),
@@ -2181,6 +2273,14 @@ async function main(): Promise<void> {
                   strictMaxToBlock,
                 });
               }
+              if (existsSync(join(acceptanceLayout.edgesDir, "sql-live-input.json"))) {
+                return importReadyPackageToIsolatedDir({
+                  sourceReadyDir: acceptanceLayout.edgesDir,
+                  targetReadyRoot: dirs.readyDir,
+                  subDirName: "package",
+                  strictMaxToBlock,
+                });
+              }
             }
             return buildSqlReadyPackage({
               window: {
@@ -2298,6 +2398,26 @@ async function main(): Promise<void> {
       return;
     }
 
+    if (sharedLiveStateDir === undefined && values["no-shared-live-state"] !== true) {
+      const acceptanceLiveStateDir = join(acceptanceLayout.pricesDir, "live-state");
+      const acceptanceCont = join(acceptanceLiveStateDir, "continuation");
+      if (existsSync(join(acceptanceCont, "current.bin"))) {
+        try {
+          const meta = resolveContinuationHeadBlock(acceptanceCont);
+          if (meta !== null && meta.baselineBlock <= anchorBlock) {
+            seededStateInfo = await seedIsolatedStateDir({
+              sourceStateDir: acceptanceLiveStateDir,
+              targetStateDir: stateDir,
+              targetContinuationDir: continuationDir,
+              anchorBlock,
+            });
+          }
+        } catch {
+          seededStateInfo = { seededContinuation: false };
+        }
+      }
+    }
+
     if (sharedLiveStateDir !== undefined) {
       const sharedCurrent = join(sharedLiveStateDir, "continuation", "current.bin");
       if (!existsSync(sharedCurrent) && anchorBlock > baseAnchor) {
@@ -2392,11 +2512,11 @@ async function main(): Promise<void> {
     })}`,
   );
 
-  // Stage 2 (Live Module): Run warm(N-2) -> sequential stepBlock(N-1 .. M-1) with isolated empty state/.
+  // Stage 2 (Live Module): Run warm(N-2) -> sequential stepBlock(N-1 .. M-1) with isolated state/ seeded from acceptance static bindings.
   const isolatedBindingStore = new SelectorProgramBindingStore({
-    loadStaticFiles: false,
+    loadStaticFiles: true,
     cacheFile: programBindingsCacheFile,
-    nativeRoot: emptyStaticBindingsDir,
+    nativeRoot: staticBindingsDir,
   });
 
   await withProgramBindingStore(isolatedBindingStore, async () => {
@@ -2449,6 +2569,14 @@ async function main(): Promise<void> {
       "Dry-run replay policy must keep dryRun=true and blockScanSubmit=false",
     );
 
+    const executorCodeForSweep =
+      codeOverride === "1"
+        ? loadBotVmRuntimeCode(wallet.address).code
+        : atomicPolicy.bribePaymentMode === "coinbase-transfer"
+          ? await provider.getCode(ethers.getAddress(botvmAddress), anchorBlock)
+          : undefined;
+    const nativeCoinbaseSweep = supportsBotVmNativeCoinbaseSweep(executorCodeForSweep);
+
     const bundleRouter = createBundleRouter({
       dryRun: true,
       enforceDryRunEconomics: true,
@@ -2457,6 +2585,7 @@ async function main(): Promise<void> {
       botvmAddress: ethers.getAddress(botvmAddress),
       defaultGasUsed,
       bribePaymentMode: atomicPolicy.bribePaymentMode,
+      nativeCoinbaseSweep,
     });
     assert(
       bundleRouter instanceof DryRunBundleRouter,
@@ -2506,7 +2635,7 @@ async function main(): Promise<void> {
         process.env.SEARCHER_DISCOVERY_TO_BLOCK = String(discoveryAnchor);
         const useAcceptanceIncrementalResume =
           seededStateInfo.seededContinuation &&
-          (refreshSelectors.size > 0 || seedStateDir !== undefined);
+          (refreshSelectors.size > 0 || seedStateDir !== undefined || sharedLiveStateDir === undefined);
         try {
           runtime = await assembleLiveBlockScanRuntime({
             env: process.env,

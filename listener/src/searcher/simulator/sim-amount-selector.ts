@@ -12,7 +12,7 @@ export type TrialControl = { signal: AbortSignal; deadlineAtMs: number;
   onSimulationTiming?: (timing: SimulationPhaseTiming) => void };
 
 export class SimAmountNoOpportunityError extends Error {
-  constructor(readonly status: "complete" | "p-nonpositive" | "deadline") {
+  constructor(readonly status: "complete" | "p-nonpositive" | "seed-pruned" | "deadline") {
     super("sim selector found no positive executable amount");
     this.name = "SimAmountNoOpportunityError";
   }
@@ -50,6 +50,9 @@ export function createSimAmountSelector(input: {
         deadlineAtMs, signal: opts.signal, gssMaxTries: opts.gssMaxTries ?? 8,
         refineStrategy: "parallel-section",
         ...(opts.parallelCoarseGrid ? { parallelCoarseGrid: true } : {}),
+        ...(opts.afterSeedSimTrial === undefined ? {} : {
+          afterSeed: ({ value }: { readonly value: ResolvedPlan }) => opts.afterSeedSimTrial!(value),
+        }),
         ...(opts.shouldRefineSimWinner === undefined ? {} : {
           shouldRefine: ({ value }: { readonly value: ResolvedPlan }) => opts.shouldRefineSimWinner!(value),
         }),

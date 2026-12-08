@@ -1,4 +1,5 @@
 import { appendFileSync, mkdirSync } from "node:fs";
+import { appendFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { dirname } from "node:path";
 import { ethers } from "ethers";
@@ -23,6 +24,77 @@ let eventsPath = "";
 let runId = "";
 let chainId = 1;
 const EVENT_SCHEMA_VERSION = 1;
+const MAX_PENDING_EVENT_LINES = 4096;
+const pendingEventLines: Array<{ readonly path: string; readonly line: string }> = [];
+let eventFlushScheduled = false;
+let eventFlushInFlight: Promise<void> | null = null;
+let exitFlushRegistered = false;
+
+function ensureExitFlushHook(): void {
+  if (exitFlushRegistered) return;
+  exitFlushRegistered = true;
+  process.once("beforeExit", flushEventsSync);
+  process.once("exit", flushEventsSync);
+}
+
+/** Flushes any buffered asynchronous `emitEvent` lines synchronously (safe on shutdown). */
+export function flushEventsSync(): void {
+  if (pendingEventLines.length === 0) return;
+  const batch = pendingEventLines.splice(0, pendingEventLines.length);
+  const byPath = new Map<string, string[]>();
+  for (const item of batch) {
+    let lines = byPath.get(item.path);
+    if (!lines) {
+      lines = [];
+      byPath.set(item.path, lines);
+    }
+    lines.push(item.line);
+  }
+  for (const [path, lines] of byPath) {
+    try {
+      appendFileSync(path, lines.join(""));
+    } catch {
+      // emitEvent remains fail-open
+    }
+  }
+}
+
+async function drainEventsAsync(): Promise<void> {
+  while (pendingEventLines.length > 0) {
+    const batch = pendingEventLines.splice(0, pendingEventLines.length);
+    const byPath = new Map<string, string[]>();
+    for (const item of batch) {
+      let lines = byPath.get(item.path);
+      if (!lines) {
+        lines = [];
+        byPath.set(item.path, lines);
+      }
+      lines.push(item.line);
+    }
+    for (const [path, lines] of byPath) {
+      try {
+        await appendFile(path, lines.join(""));
+      } catch {
+        // emitEvent remains fail-open
+      }
+    }
+  }
+}
+
+function scheduleEventFlush(): void {
+  ensureExitFlushHook();
+  if (eventFlushScheduled || eventFlushInFlight !== null) return;
+  eventFlushScheduled = true;
+  const timer = setImmediate(() => {
+    eventFlushScheduled = false;
+    if (pendingEventLines.length === 0 || eventFlushInFlight !== null) return;
+    eventFlushInFlight = drainEventsAsync().finally(() => {
+      eventFlushInFlight = null;
+      if (pendingEventLines.length > 0) scheduleEventFlush();
+    });
+  });
+  timer.unref?.();
+}
 
 export interface SearcherEventContext {
   readonly enabled: boolean;
@@ -32,6 +104,7 @@ export interface SearcherEventContext {
 }
 
 export function initEvents(path?: string): SearcherEventContext {
+  flushEventsSync();
   eventsPath = (path ?? process.env.SEARCHER_EVENTS_PATH ?? "").trim();
   runId = "";
   chainId = parseChainId(process.env.SEARCHER_CHAIN_ID);
@@ -292,13 +365,18 @@ export type SearcherEvent =
 export function emitEvent(ev: SearcherEvent): void {
   if (!eventsPath) return;
   try {
-    appendFileSync(eventsPath, JSON.stringify({
+    const line = JSON.stringify({
       ...ev,
       schema_version: EVENT_SCHEMA_VERSION,
       run_id: runId || "unknown",
       chain_id: chainId,
       emitted_at_ms: Date.now(),
-    }) + "\n");
+    }) + "\n";
+    if (pendingEventLines.length >= MAX_PENDING_EVENT_LINES) {
+      pendingEventLines.shift();
+    }
+    pendingEventLines.push({ path: eventsPath, line });
+    scheduleEventFlush();
   } catch {
     // never let event logging break submission
   }
@@ -307,6 +385,7 @@ export function emitEvent(ev: SearcherEvent): void {
 /** Reuse the formal event stream, but never silently lose submission-only evidence. */
 export function emitSubmissionEvidence(ev: BuilderEvidence): void {
   if (!eventsPath) throw new Error("submission evidence requires SEARCHER_EVENTS_PATH");
+  flushEventsSync();
   try {
     appendFileSync(eventsPath, JSON.stringify({ ...ev,
       schema_version: EVENT_SCHEMA_VERSION, run_id: runId || "unknown",

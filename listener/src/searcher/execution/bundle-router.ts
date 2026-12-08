@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { ethers } from "ethers";
 import { submitBundle, submitMevShareBundle, submitStandaloneBundle } from "../../submitter.js";
 import type { SubmitResult } from "../../types.js";
@@ -133,7 +134,17 @@ export function dryRunSubmissionId(
   return ethers.id(unsigned);
 }
 
+interface StandaloneReplacementSlot {
+  replacementUuid: string;
+  nonce?: number;
+  walletBalance?: bigint;
+  bestBribeWei: bigint | null;
+  chain: Promise<void>;
+}
+
 export class ProductionBundleRouter implements BundleRouter {
+  private readonly standaloneTargetSlots = new Map<number, StandaloneReplacementSlot>();
+
   constructor(
     private readonly wallet: ethers.Wallet,
     private readonly provider: ethers.JsonRpcProvider,
@@ -141,7 +152,83 @@ export class ProductionBundleRouter implements BundleRouter {
     private readonly evidence?: BuilderEvidenceSink,
     private readonly bribeGasBasis: BribeGasBasis = "gas-limit",
     private readonly bribePaymentMode: BribePaymentMode = "gas-priority-fee",
+    private readonly nativeCoinbaseSweep = false,
   ) {}
+
+  private getOrCreateStandaloneSlot(targetBlock: number): StandaloneReplacementSlot {
+    for (const block of this.standaloneTargetSlots.keys()) {
+      if (block < targetBlock - 4) {
+        this.standaloneTargetSlots.delete(block);
+      }
+    }
+    let slot = this.standaloneTargetSlots.get(targetBlock);
+    if (!slot) {
+      slot = {
+        replacementUuid: randomUUID(),
+        bestBribeWei: null,
+        chain: Promise.resolve(),
+      };
+      this.standaloneTargetSlots.set(targetBlock, slot);
+    }
+    return slot;
+  }
+
+  private async submitSerializedStandalone(
+    bundle: BundleSubmission,
+    gasUsed: number,
+    bribe: {
+      bribeGasBasis: BribeGasBasis;
+      bribePaymentMode: BribePaymentMode;
+      nativeCoinbaseSweep: boolean;
+      profitToken: string | undefined;
+      expectedProfit: bigint;
+      expectedProfitEth: bigint | undefined;
+      evidence: BuilderEvidenceSink | undefined;
+      bribeWei: bigint;
+      maxBaseFeePerGas: bigint;
+    },
+  ): Promise<SubmitResult[]> {
+    const slot = this.getOrCreateStandaloneSlot(bundle.targetBlock);
+    const run = slot.chain.then(async (): Promise<SubmitResult[]> => {
+      if (slot.bestBribeWei !== null && bundle.bribeWei! <= slot.bestBribeWei) {
+        return [{
+          builder: "replacement-gate",
+          accepted: false,
+          error: "replacement_bribe_not_higher",
+        }];
+      }
+      let signedCtx: { readonly nonce: number; readonly walletBalance: bigint } | undefined;
+      const results = await submitStandaloneBundle({
+        profitMode: bundle.profitMode,
+        calldataHex: bundle.backrunCalldata,
+        gasUsed,
+        wallet: this.wallet,
+        botvmAddress: this.botvmAddress,
+        provider: this.provider,
+        targetBlock: bundle.targetBlock,
+        replacementUuid: slot.replacementUuid,
+        ...(slot.nonce !== undefined ? { nonceOverride: slot.nonce } : {}),
+        ...(slot.walletBalance !== undefined ? { walletBalanceOverride: slot.walletBalance } : {}),
+        onSignedContext: (ctx) => {
+          signedCtx = ctx;
+        },
+        ...bribe,
+      });
+      if (signedCtx) {
+        slot.nonce = signedCtx.nonce;
+        slot.walletBalance = signedCtx.walletBalance;
+        if (slot.bestBribeWei === null || bundle.bribeWei! > slot.bestBribeWei) {
+          slot.bestBribeWei = bundle.bribeWei!;
+        }
+      }
+      return results;
+    });
+    slot.chain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
 
   async submit(bundle: BundleSubmission): Promise<SubmitResult[]> {
     const safetyReject = standingPositionSafetyReject(bundle);
@@ -152,6 +239,7 @@ export class ProductionBundleRouter implements BundleRouter {
     const bribe = {
       bribeGasBasis: this.bribeGasBasis,
       bribePaymentMode: this.bribePaymentMode,
+      nativeCoinbaseSweep: this.nativeCoinbaseSweep,
       profitToken: bundle.profitToken,
       expectedProfit: bundle.expectedProfit,
       expectedProfitEth: bundle.expectedProfitEth,
@@ -164,17 +252,9 @@ export class ProductionBundleRouter implements BundleRouter {
     if (bundle.mode === "standalone") {
       // Mined-victim path: the victim is already included, so submit only the
       // backrun tx for the next block. Do not reference the mined tx hash in
-      // mev_sendBundle.
-      results = await submitStandaloneBundle({
-        profitMode: bundle.profitMode,
-        calldataHex: bundle.backrunCalldata,
-        gasUsed,
-        wallet: this.wallet,
-        botvmAddress: this.botvmAddress,
-        provider: this.provider,
-        targetBlock: bundle.targetBlock,
-        ...bribe,
-      });
+      // mev_sendBundle. Serialize per-targetBlock submissions to safely assign
+      // one nonce & replacementUuid and allow strictly higher-bribe replacement.
+      results = await this.submitSerializedStandalone(bundle, gasUsed, bribe);
     } else if (bundle.victimRawTx) {
       // Primary path: have rawTx → eth_sendBundle to all builders
       // submitBundle() handles tx signing internally
@@ -220,6 +300,7 @@ export class ProductionBundleRouter implements BundleRouter {
 export function createBundleRouter(input: {
   bribeGasBasis?: BribeGasBasis;
   bribePaymentMode?: BribePaymentMode;
+  nativeCoinbaseSweep?: boolean;
   evidence?: BuilderEvidenceSink;
   dryRun: boolean;
   enforceDryRunEconomics?: boolean;
@@ -243,5 +324,6 @@ export function createBundleRouter(input: {
       input.evidence,
       input.bribeGasBasis,
       input.bribePaymentMode,
+      input.nativeCoinbaseSweep ?? false,
     );
 }

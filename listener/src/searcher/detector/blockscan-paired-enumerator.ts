@@ -5,11 +5,23 @@ import { enumerateJointDfs } from "./blockscan-joint-dfs.js";
 import { selectTopHopQuotes } from "./blockscan-hop-quotes.js";
 
 export type PairedEnumerationBackend = "rust" | "typescript";
-export function resolvePairedEnumerationBackend(raw?: string): PairedEnumerationBackend {
+export function isRustEnumerationEnabled(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): boolean {
+  if (BLOCKSCAN_ENUMERATION_DEFAULTS.rustEnabled) return true;
+  const raw = env.SEARCHER_BLOCKSCAN_RUST_ENABLED;
+  if (raw === undefined || raw === "0" || raw === "false") return false;
+  if (raw === "1" || raw === "true") return true;
+  throw new Error("SEARCHER_BLOCKSCAN_RUST_ENABLED must be 0, 1, false or true");
+}
+export function resolvePairedEnumerationBackend(
+  raw?: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): PairedEnumerationBackend {
   const backend = raw ?? BLOCKSCAN_ENUMERATION_DEFAULTS.backend;
   if (backend !== "rust" && backend !== "typescript")
     throw new Error("SEARCHER_BLOCKSCAN_ENUMERATION_BACKEND must be rust or typescript");
-  if (backend === "rust" && !BLOCKSCAN_ENUMERATION_DEFAULTS.rustEnabled)
+  if (backend === "rust" && !isRustEnumerationEnabled(env))
     throw new Error("Rust enumeration is disabled in the production pipeline; use typescript");
   return backend;
 }

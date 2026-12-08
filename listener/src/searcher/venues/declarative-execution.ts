@@ -46,6 +46,8 @@ export interface DeclarativeExecutionOptions {
   readonly math?: BoundRuntimeMath;
   readonly foldedStaticCallResults?: ReadonlyMap<string, "reverted" | string>;
   readonly streamlineExactClearApproval?: boolean;
+  readonly persistentEnsureAllowance?: boolean;
+  readonly elideEnclosingFlowBoundaryChecks?: boolean;
   readonly creditRuntimeRate?: { readonly num: bigint; readonly den: bigint };
 }
 export type CreditRuntimeLegBuilder = (input: {
@@ -732,7 +734,34 @@ export function buildDeclarativeExecutionProgram(
       if (effect.minimum !== undefined && (!routeEffects || effect !== credit[0] || effect.minimum !== minAmountOut)) check(reference(delta), "gte", substituteFolded(effect.minimum));
     }
   }
-  const measuredEffects = deferred ? effects.filter(effect => !["debit", "credit"].includes(effect.kind)) : effects;
+  const canElideEnclosingFlowBoundary =
+    options.elideEnclosingFlowBoundaryChecks === true &&
+    request === undefined &&
+    !deferred &&
+    !debtDelivery &&
+    !quote &&
+    !multipleOutputs &&
+    !native &&
+    !legacyNative &&
+    !env.externalRecipient &&
+    definition.envelopes === undefined;
+  const isFlowSubsumedEffect = (effect: Value): boolean => {
+    if (!canElideEnclosingFlowBoundary) return false;
+    if (effect.kind === "unchanged-native") return true;
+    if (effect === debit[0]) {
+      return effect.minimum === undefined && ((fullInput && effect.maximum === undefined) || (budgetInput && effect.equals === undefined));
+    }
+    if (effect === credit[0]) {
+      return effect.equals === undefined && effect.maximum === undefined &&
+        (effect.minimum === undefined || (!dynamic(effect.minimum) && uint(effect.minimum) <= 1n));
+    }
+    return false;
+  };
+  const measuredEffects = deferred
+    ? effects.filter(effect => !["debit", "credit"].includes(effect.kind))
+    : canElideEnclosingFlowBoundary
+      ? effects.filter(effect => !isFlowSubsumedEffect(effect))
+      : effects;
   captureEffects(measuredEffects, "effect");
   function addStep(call: Value, declaredApproval: Value | undefined, isStatic = false, callAlreadyResolved = false) {
     const rawApproval = declaredApproval === undefined ? undefined : resolved(declaredApproval);
@@ -743,6 +772,12 @@ export function buildDeclarativeExecutionProgram(
     if (approval && isZeroToken(approval.token)) throw new Error("native ETH cannot use ERC20 approval");
     const approvedAmount = substituteFolded(approval?.amount ?? reference("amountIn"));
     const streamline = options.streamlineExactClearApproval === true && approval?.mode === "exact-clear";
+    const usePersistentEnsure =
+      options.persistentEnsureAllowance === true &&
+      approval?.mode === "exact-clear" &&
+      dynamic(approvedAmount) &&
+      approvedAmount.runtime === "amountIn" &&
+      !approval.requireBool;
     const isUsdtApproval = streamline && fastSameAddress(approval.token, USDT_MAINNET);
     const exactFullSpend = streamline && fullInput && dynamic(approvedAmount) && approvedAmount.runtime === "amountIn";
     const approvalCall = (actual: boolean, verify = Boolean(approval?.verifyAllowance)) => {
@@ -759,6 +794,8 @@ export function buildDeclarativeExecutionProgram(
       if (approval.mode === "ensure") {
         if (approval.amount !== undefined) throw new Error("explicit approval amount requires exact-clear policy");
         operations.push({ kind: "allowance", token: approval.token, spender: approval.spender });
+      } else if (usePersistentEnsure) {
+        operations.push({ kind: "allowance", token: approval.token, spender: approval.spender });
       } else if (approval.mode === "exact-clear") {
         if (!streamline) {
           approvalCall(false);
@@ -771,7 +808,7 @@ export function buildDeclarativeExecutionProgram(
       else throw new Error("unknown declared approval mode");
     }
     addCall(callAlreadyResolved ? call : resolved(call), isStatic);
-    if (approval?.mode === "exact-clear") {
+    if (approval?.mode === "exact-clear" && !usePersistentEnsure) {
       if (!streamline) approvalCall(false);
       else if (!exactFullSpend || isUsdtApproval) approvalCall(false, false);
     }
@@ -1411,7 +1448,11 @@ export function buildDeclarativeRuntimeLeg(definition: DeclarativeConversionExec
   definition = selectExecutionSteps(definition, input, values);
   if (!supportsDeclarativeSettlement(definition, input)) return null;
   const inputMode = input.settlement?.kind === "quote-output" ? undefined : declarativeInputMode(definition, input, values);
-  return { ...runtimeLeg(input.route.adapterId, buildDeclarativeExecutionProgram(definition, { ...executionContext(input, true), minAmountOut: 1n }, values, options)),
+  const runtimeOptions: DeclarativeExecutionOptions =
+    options.elideEnclosingFlowBoundaryChecks === true && input.settlement !== undefined
+      ? { ...options, elideEnclosingFlowBoundaryChecks: false }
+      : options;
+  return { ...runtimeLeg(input.route.adapterId, buildDeclarativeExecutionProgram(definition, { ...executionContext(input, true), minAmountOut: 1n }, values, runtimeOptions)),
     ...(inputMode ? { inputMode } : {}),
     settlement: declarativeSettlementCapabilities(definition, input),
     ...(input.settlement ? { settlementRequest: input.settlement } : {}) };
@@ -1421,7 +1462,11 @@ export function buildDeclarativeQuotedFragment(definition: DeclarativeConversion
   if (input.settlement?.kind === "quote-output") throw new Error("quote output is a runtime preparation, not quoted execution");
   if (input.settlement?.kind === "settle-output") throw new Error("debt delivery requires runtime execution");
   if (uint(input.amountIn) === 0n) throw new Error("declared quoted input must be positive");
-  const program = buildDeclarativeExecutionProgram(definition, input, values, options);
+  const quotedOptions: DeclarativeExecutionOptions =
+    options.elideEnclosingFlowBoundaryChecks === true
+      ? { ...options, elideEnclosingFlowBoundaryChecks: false }
+      : options;
+  const program = buildDeclarativeExecutionProgram(definition, input, values, quotedOptions);
   return { requirements: [], nodes: [{ adapterId: input.route.adapterId, target: input.route.target,
     tokenIn: input.route.tokenIn, tokenOut: input.route.tokenOut, amount: input.amountIn,
     params: { runtimeAmountProgram: hexlify(program.bytes()) }, children: [] }] };

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { AbiCoder, Interface, ZeroAddress, keccak256, toBeHex } from "ethers";
+import { AbiCoder, Interface, ZeroAddress, id, keccak256, toBeHex } from "ethers";
 import { inspectRuntime } from "./runtime-program-testkit.js";
 import { normalizeSelectorNativeExecutionDefinition } from "../venues/selector-native-definition.js";
 import { compileSqlExecutionParamPlan } from "../venues/selector-native-execution-param-plan.js";
@@ -12,6 +12,12 @@ import {
   readSelectorSourceIdentity,
 } from "../venues/selector-source-identity.js";
 import { issueSelectorCurrentSourceRoutes } from "../venues/selector-source-issued-route.js";
+import { selectExecutionPrograms } from "../venues/selector-program-role.js";
+import { selectorExecutionResourceKey } from "../venues/selector-execution-keys.js";
+import { explicitStateResourceOverlap } from "../venues/route-state-resources.js";
+import { readBlockTouchedStateKeys } from "../blockscan-touched-state.js";
+import { buildSqlEdgeLiveProducer, sqlSelectorModules } from "../sql-edge-live-producer.js";
+import { sqlDirectionId, type SqlPriceEdge } from "../sql-edge-price-index.js";
 import { discoverFamilyEventEdges } from "../../../../scripts/selector-family-event-discovery.mjs";
 
 const CODER = AbiCoder.defaultAbiCoder();
@@ -194,6 +200,11 @@ test("0x5c9c18e2 CurveRouterNG discovery admits 2-hop ERC20 & native ETH routes,
 
 test("0x5c9c18e2 CurveRouterNG identity, 0-RPC issuance, ABI encoding, and BotVM execution", async () => {
   const f = loadFamily();
+  assert.equal(f.definition.activation?.enabled, true);
+  const execPrograms = selectExecutionPrograms(f.definition);
+  assert.equal(execPrograms.length, 1);
+  assert.equal(execPrograms[0]!.program.refreshPolicy, "on-touch");
+  assert.equal(execPrograms[0]!.program.sourceRefreshPolicy, "on-touch");
   const plan = compileSqlExecutionParamPlan(f.definition);
   assert.equal(plan.recipes.length, 1);
   assert(
@@ -376,4 +387,250 @@ test("0x5c9c18e2 CurveRouterNG identity, 0-RPC issuance, ABI encoding, and BotVM
     sourceIdentity: badDirect.matches[0],
   });
   assert.equal(badHook.legs.length, 0);
+});
+
+test("0x5c9c18e2 SQL live producer wires on-touch hop-pool sqlExtraPoolTouches, excludes WETH wrap hops, and enforces hop-pool stateResourceKeys overlap", async () => {
+  const curveModule = sqlSelectorModules.get("0x5c9c18e2")!;
+  const uniV3Module = sqlSelectorModules.get("0x128acb08")!;
+  assert(curveModule?.activation.enabled && curveModule.definition.domain === "swap");
+  assert(uniV3Module?.activation.enabled && uniV3Module.definition.domain === "swap");
+
+  const curveProgramKey = selectExecutionPrograms(curveModule.definition)[0]!.programKey;
+  const uniV3ProgramKey = selectExecutionPrograms(uniV3Module.definition)[0]!.programKey;
+  const funding = catalog.listAll().find(f => f.plugin.manifest.domain === "funding")!.plugin.manifest;
+
+  const crv3 = "0x6c3f90f043a72fa612cbac8115ee7e52bde6e490";
+  const stbt = "0x530824da86689c9c17cdc2871ff29b058345b44a";
+  const weth = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
+  const tokOutB = addr(0x2001);
+  const tokOther = addr(0x2002);
+  const unrelatedTok = addr(0x2003);
+  const pool1 = "0x892d701d94a43bdbcb5ea28891daca2fa22a690b";
+  const pool2 = "0x7d00230379b18ebdcaf0104da2bb59556dfe3ca4";
+  const pool3 = addr(0x3003);
+  const pool4 = addr(0x3004);
+  const pool5 = addr(0x3005);
+  const unrelatedPool = addr(0x3099);
+
+  const zeroPools = [ZeroAddress, ZeroAddress, ZeroAddress, ZeroAddress, ZeroAddress];
+  const params = [
+    [1, 0, 1, 1, 0],
+    [0, 1, 1, 0, 0],
+    [0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0],
+  ];
+  const paramsWrapFirst = [
+    [0, 0, 8, 0, 0],
+    [0, 1, 1, 0, 0],
+    [0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0],
+  ];
+
+  const mkCurveEdge = (
+    route: readonly string[],
+    swapParams: readonly (readonly (number | bigint)[])[],
+    tokenIn: string,
+    tokenOut: string,
+  ): SqlPriceEdge => {
+    const hookData = encodeRouteHookData(route, swapParams, zeroPools);
+    const poolId = keccak256(hookData).toLowerCase();
+    const base = {
+      chainId: 1 as const,
+      selector: "0x5c9c18e2",
+      poolAddress: ROUTER_V12,
+      poolNamespace: "contract-pool-id",
+      poolId,
+      tokenIn,
+      tokenInId: null,
+      tokenOut,
+      tokenOutId: null,
+      hookData,
+    };
+    return { ...base, candidateInstanceKey: sqlDirectionId(base) };
+  };
+
+  // Edge A: 3Crv -> pool1 -> STBT -> pool2 -> WETH
+  const routeA = [
+    crv3, pool1, stbt, pool2, weth,
+    ZeroAddress, ZeroAddress, ZeroAddress, ZeroAddress, ZeroAddress, ZeroAddress,
+  ];
+  const edgeA = mkCurveEdge(routeA, params, crv3, weth);
+
+  // Edge B: ETH -> WETH (wrap hop, _route[1] === WETH) -> pool3 -> tokOutB
+  const routeB = [
+    ETH_SENTINEL, weth, weth, pool3, tokOutB,
+    ZeroAddress, ZeroAddress, ZeroAddress, ZeroAddress, ZeroAddress, ZeroAddress,
+  ];
+  const edgeB = mkCurveEdge(routeB, paramsWrapFirst, ZeroAddress, tokOutB);
+
+  // Edge C: single-pool 0x128acb08 on pool1 (crv3 -> tokOther) sharing physical pool1 with Edge A
+  const edgeCBase = {
+    chainId: 1 as const,
+    selector: "0x128acb08",
+    poolAddress: pool1,
+    poolNamespace: null,
+    poolId: null,
+    tokenIn: crv3,
+    tokenInId: null,
+    tokenOut: tokOther,
+    tokenOutId: null,
+  };
+  const edgeC: SqlPriceEdge = { ...edgeCBase, candidateInstanceKey: sqlDirectionId(edgeCBase) };
+
+  // Edge D: disjoint 0x5c9c18e2 on pool4 -> pool5
+  const routeD = [
+    crv3, pool4, stbt, pool5, weth,
+    ZeroAddress, ZeroAddress, ZeroAddress, ZeroAddress, ZeroAddress, ZeroAddress,
+  ];
+  const edgeD = mkCurveEdge(routeD, params, crv3, weth);
+
+  const uniV3Getters = new Interface([
+    "function token0() view returns(address)",
+    "function token1() view returns(address)",
+    "function fee() view returns(uint24)",
+    "function tickSpacing() view returns(int24)",
+  ]);
+  const uniV3Answers: Record<string, string | number> = { token0: crv3, token1: tokOther, fee: 500, tickSpacing: 10 };
+
+  const materializedCurve = await Promise.all(
+    [edgeA, edgeB, edgeD].map(async (edge) => {
+      const issued = await issueSelectorCurrentSourceRoutes({
+        catalog,
+        definition: curveModule.definition,
+        edge,
+        source: SOURCE,
+        executor: EXECUTOR,
+        transactionOrigin: ORIGIN,
+        programKey: curveProgramKey,
+        directExecution: true,
+        read: async () => { throw Error("unexpected RPC read"); },
+        readCode: async () => { throw Error("unexpected getCode"); },
+      });
+      assert.equal(issued.alternatives.length, 1, issued.issues.join("; "));
+      return issued.alternatives.map(a => ({ ...a, sqlEdgeKey: edge.candidateInstanceKey }));
+    }),
+  );
+  const issuedC = await issueSelectorCurrentSourceRoutes({
+    catalog,
+    definition: uniV3Module.definition,
+    edge: edgeC,
+    source: SOURCE,
+    executor: EXECUTOR,
+    transactionOrigin: ORIGIN,
+    programKey: uniV3ProgramKey,
+    readCode: async () => "0x6000",
+    read: async (to, data) => {
+      assert.equal(to.toLowerCase(), pool1);
+      const parsed = uniV3Getters.parseTransaction({ data })!;
+      return uniV3Getters.encodeFunctionResult(parsed.fragment, [uniV3Answers[parsed.name]]);
+    },
+  });
+  assert.equal(issuedC.alternatives.length, 1, issuedC.issues.join("; "));
+
+  const producer = buildSqlEdgeLiveProducer({
+    source: SOURCE,
+    currentHead: SOURCE.number,
+    edges: [edgeA, edgeB, edgeC, edgeD],
+    swapTableSha256: "a".repeat(64),
+    fundingAssets: [{
+      familyId: funding.familyId,
+      asset: weth,
+      binding: { chainId: 1, provider: addr(0x701), asset: weth, selector: "0x01020304", signature: "synthetic()" },
+    }],
+    fundingTableSha256: "0".repeat(64),
+    unavailable: [],
+    materialized: [
+      ...materializedCurve.flat(),
+      ...issuedC.alternatives.map(a => ({ ...a, sqlEdgeKey: edgeC.candidateInstanceKey })),
+    ],
+  });
+
+  const root = producer.runtimeRoot;
+  assert.equal(root.pricingIndex().perBlockRefreshStateKeys.length, 0);
+
+  const gEdgeA = producer.graph.find(e => e.canonicalEdgeId === edgeA.candidateInstanceKey)!;
+  const gEdgeB = producer.graph.find(e => e.canonicalEdgeId === edgeB.candidateInstanceKey)!;
+  const gEdgeC = producer.graph.find(e => e.canonicalEdgeId === edgeC.candidateInstanceKey)!;
+  const gEdgeD = producer.graph.find(e => e.canonicalEdgeId === edgeD.candidateInstanceKey)!;
+  assert(gEdgeA && gEdgeB && gEdgeC && gEdgeD);
+
+  // Hop-pool stateResourceKeys: Edge A overlaps Edge C (pool1), is disjoint from Edge D (pool4/pool5),
+  // and Edge B contains only pool3 (never WETH or CurveRouterNG).
+  assert.equal(explicitStateResourceOverlap(gEdgeA, gEdgeC), true);
+  assert.equal(explicitStateResourceOverlap(gEdgeA, gEdgeD), false);
+  assert.deepEqual(gEdgeB.stateResourceKeys, [selectorExecutionResourceKey({ chainId: 1, target: pool3 })]);
+
+  const b32 = (n: number) => toBeHex(n, 32).toLowerCase();
+  const readTouched = async (blockNum: number, prevBlockNum: number, logs: readonly { address: string; topics: readonly string[]; data: string }[]) => {
+    const blockHash = b32(blockNum);
+    const prevSource = { number: prevBlockNum, hash: b32(prevBlockNum) };
+    const header = { hash: blockHash, parentHash: b32(blockNum - 1), transactionHashes: [], passiveTouchedAddresses: [] as readonly string[] };
+    const provider = {
+      async getLogs(f: { blockHash: string } | { fromBlock: number; toBlock: number }) {
+        assert("blockHash" in f);
+        return f.blockHash === blockHash ? logs.map(l => ({ ...l, blockHash })) : [];
+      },
+      async send() { throw new Error("offline test"); },
+    };
+    const touched = await readBlockTouchedStateKeys(
+      provider,
+      blockNum,
+      addr(0xdead),
+      header,
+      { previousSource: prevSource, readHeader: async n => ({ hash: b32(n), parentHash: b32(n - 1), transactionHashes: [], passiveTouchedAddresses: [] }) },
+      root.resolveBlockTouchedStateKeys,
+      { mode: "logs" },
+    );
+    return root.sqlPoolPriceRefreshPlan(touched, prevSource, { number: blockNum, hash: blockHash })!;
+  };
+
+  // Block +1: Unrelated CurveRouterNG Exchange + settlement Transfer on router + unrelated token Transfer on pool1 + WETH log -> 0 refreshes
+  const routeOther = [
+    crv3, unrelatedPool, stbt, pool5, weth,
+    ZeroAddress, ZeroAddress, ZeroAddress, ZeroAddress, ZeroAddress, ZeroAddress,
+  ];
+  const otherEv = CURVE_ROUTER_IFACE.encodeEventLog("Exchange", [
+    addr(0x9999), addr(0x9999), routeOther, params, zeroPools, 100n, 200n,
+  ]);
+  const planClean = await readTouched(SOURCE.number + 1, SOURCE.number, [
+    { address: ROUTER_V12, topics: otherEv.topics.map(t => t.toLowerCase()), data: otherEv.data.toLowerCase() },
+    { address: crv3, topics: transferLog(0, crv3, addr(0x9999), ROUTER_V12, 100n).topics, data: u256(100n) },
+    { address: unrelatedTok, topics: transferLog(1, unrelatedTok, addr(0x9999), pool1, 50n).topics, data: u256(50n) },
+    { address: weth, topics: [id("Deposit(address,uint256)"), wordAddr(addr(0x9999))], data: u256(10n) },
+  ]);
+  assert.equal(planClean.shouldRefresh(gEdgeA), false);
+  assert.equal(planClean.shouldRefresh(gEdgeB), false);
+  assert.equal(planClean.shouldRefresh(gEdgeC), false);
+  assert.equal(planClean.shouldRefresh(gEdgeD), false);
+
+  // Block +2: STBT Transfer involving pool1 -> sqlPoolTouches scopes legIds to Edge A only (via hopAssets),
+  // marks physical pool1 dirty (so Edge A and pool1's Edge C see pool1 touched), and leaves Edge B/D untouched.
+  const stbtPool1Log = { address: stbt, topics: transferLog(0, stbt, addr(0x8888), pool1, 500n).topics, data: u256(500n) };
+  assert.deepEqual(root.sqlPoolTouches({ kind: "log", ...stbtPool1Log }).legIds, [edgeA.candidateInstanceKey]);
+  const planStbtTouch = await readTouched(SOURCE.number + 2, SOURCE.number + 1, [stbtPool1Log]);
+  assert.equal(planStbtTouch.shouldRefresh(gEdgeA), true);
+  assert.equal(planStbtTouch.reasonFor(gEdgeA), "pool");
+  assert.equal(planStbtTouch.shouldRefresh(gEdgeB), false);
+  assert.equal(planStbtTouch.shouldRefresh(gEdgeC), true);
+  assert.equal(planStbtTouch.shouldRefresh(gEdgeD), false);
+
+  // Block +3: Log emitted by hop pool2 -> touches Edge A ONLY
+  const planPool2Log = await readTouched(SOURCE.number + 3, SOURCE.number + 2, [
+    { address: pool2, topics: [id("TokenExchange(address,uint256,uint256,uint256,uint256)")], data: u256(1n) },
+  ]);
+  assert.equal(planPool2Log.shouldRefresh(gEdgeA), true);
+  assert.equal(planPool2Log.shouldRefresh(gEdgeB), false);
+  assert.equal(planPool2Log.shouldRefresh(gEdgeC), false);
+  assert.equal(planPool2Log.shouldRefresh(gEdgeD), false);
+
+  // Block +4: Log emitted by pool3 -> touches Edge B ONLY
+  const planPool3Log = await readTouched(SOURCE.number + 4, SOURCE.number + 3, [
+    { address: pool3, topics: [id("TokenExchange(address,uint256,uint256,uint256,uint256)")], data: u256(1n) },
+  ]);
+  assert.equal(planPool3Log.shouldRefresh(gEdgeA), false);
+  assert.equal(planPool3Log.shouldRefresh(gEdgeB), true);
+  assert.equal(planPool3Log.shouldRefresh(gEdgeC), false);
+  assert.equal(planPool3Log.shouldRefresh(gEdgeD), false);
 });

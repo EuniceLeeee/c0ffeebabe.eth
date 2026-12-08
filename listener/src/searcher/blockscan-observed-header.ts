@@ -110,6 +110,13 @@ export async function readBlockScanObservedHeader(
   }
 }
 
+const observedHeaderStateRoots = new WeakMap<BlockScanObservedHeader, string>();
+
+/** Returns the cached `stateRoot` captured alongside `parseBlockScanObservedHeader`, if available. */
+export function observedBlockStateRoot(header: BlockScanObservedHeader): string | undefined {
+  return observedHeaderStateRoots.get(header);
+}
+
 /** Normalize the existing header RPC without discarding its transaction list or
  * withdrawal recipients. The provider remains the canonical observation source. */
 export function parseBlockScanObservedHeader(value: unknown, expectedNumber: number, chainId: bigint): BlockScanObservedHeader {
@@ -138,10 +145,14 @@ export function parseBlockScanObservedHeader(value: unknown, expectedNumber: num
   if (new Set(transactionHashes).size !== transactionHashes.length) throw new Error("duplicate source transaction");
   // No strong coverage means fresh amount quotes; it need not stop raw pricing.
   const coverage = ethereumBlockActivityCoverage(chainId, block);
-  return Object.freeze({ number, hash: hash(block.hash), parentHash: hash(block.parentHash), timestamp,
+  const parsed = Object.freeze({ number, hash: hash(block.hash), parentHash: hash(block.parentHash), timestamp,
     baseFeePerGas: block.baseFeePerGas == null ? null : quantity(block.baseFeePerGas),
     gasUsed: quantity(block.gasUsed), gasLimit: quantity(block.gasLimit),
     transactionHashes: Object.freeze(transactionHashes),
     ...(coverage === null ? {} : { passiveTouchedAddresses: coverage.passiveTouchedAddresses }),
   });
+  if (typeof block.stateRoot === "string" && /^0x[0-9a-fA-F]{64}$/.test(block.stateRoot)) {
+    observedHeaderStateRoots.set(parsed, block.stateRoot.toLowerCase());
+  }
+  return parsed;
 }
