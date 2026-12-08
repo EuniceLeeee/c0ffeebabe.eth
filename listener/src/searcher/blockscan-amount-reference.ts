@@ -37,7 +37,45 @@ function ratio(value: number): RawTokenRate | null {
     : { num: digits * 10n ** BigInt(-scale), den: 1n };
 }
 
+const rateApproxCache = new WeakMap<RawTokenRate, number>();
+function rateApproxRatio(r: RawTokenRate): number {
+  const cached = rateApproxCache.get(r);
+  if (cached !== undefined) return cached;
+  let n = Number(r.num), d = Number(r.den);
+  let res = NaN;
+  if (Number.isFinite(n) && Number.isFinite(d)) {
+    if (n > 0 && d > 0) {
+      const q = n / d;
+      if (q > 0 && Number.isFinite(q)) res = q;
+    }
+  } else if (r.num > 0n && r.den > 0n) {
+    let a = r.num, b = r.den;
+    const minKeep = 1n << 64n;
+    while ((!Number.isFinite(n) || !Number.isFinite(d)) && a >= minKeep && b >= minKeep) {
+      a >>= 256n;
+      b >>= 256n;
+      n = Number(a);
+      d = Number(b);
+    }
+    if (n > 0 && Number.isFinite(n) && d > 0 && Number.isFinite(d)) {
+      const q = n / d;
+      if (q > 0 && Number.isFinite(q)) res = q;
+    }
+  }
+  rateApproxCache.set(r, res);
+  return res;
+}
+
 const compareRates = (a: RawTokenRate, b: RawTokenRate): number => {
+  if (a === b) return 0;
+  const fa = rateApproxRatio(a);
+  const fb = rateApproxRatio(b);
+  if (Number.isFinite(fa) && Number.isFinite(fb)) {
+    const diff = fa - fb;
+    const tol = (fa + fb) * 1e-11;
+    if (diff > tol) return 1;
+    if (diff < -tol) return -1;
+  }
   const delta = a.num * b.den - b.num * a.den;
   return delta < 0n ? -1 : delta > 0n ? 1 : 0;
 };

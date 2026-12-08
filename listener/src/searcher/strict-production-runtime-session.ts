@@ -918,9 +918,7 @@ export class StrictProductionRuntimeRoot {
 
     const prepareFunding = async () => {
       const startedAtMs = Date.now();
-      const requestedAssets = new Set(input.fundingAssets.map((asset) =>
-        ethers.getAddress(asset).toLowerCase()
-      ));
+      const requestedAssets = new Set(input.fundingAssets.map(cachedLowerAddress));
       const work = this.#catalog.listAll().flatMap((family) => {
         if (family.plugin.manifest.domain !== "funding") return [];
         const entries = (this.#readyFundingAssetsByFamily.get(
@@ -1507,6 +1505,17 @@ export class StrictProductionRuntimeRoot {
 }
 
 /** One current-source strict authority consumed by propagation and planning. */
+const sessionAddressLowerCache = new Map<string, string>();
+function cachedLowerAddress(address: string): string {
+  const hit = sessionAddressLowerCache.get(address);
+  if (hit !== undefined) return hit;
+  const lower = ethers.getAddress(address).toLowerCase();
+  if (sessionAddressLowerCache.size >= 4096) sessionAddressLowerCache.clear();
+  sessionAddressLowerCache.set(address, lower);
+  sessionAddressLowerCache.set(lower, lower);
+  return lower;
+}
+
 export class StrictProductionRuntimeSession {
   readonly #logical?: LogicalRouteIndex;
   readonly source: CanonicalSource;
@@ -1524,6 +1533,11 @@ export class StrictProductionRuntimeSession {
   readonly #stateKeyByEdge: ReadonlyMap<CanonicalEdgeId, string>;
   readonly #fundingBindings: readonly FundingBinding[];
   readonly #fundingOutcomes: readonly FundingInstanceOutcome[];
+  #cachedFundingProjection?: {
+    readonly outcomes: readonly FundingInstanceOutcome[];
+    readonly sources: ReadonlyMap<string, FlashSource>;
+  };
+  #fundingBindingsByAsset?: ReadonlyMap<string, readonly FundingBinding[]>;
   readonly #exactBindings = new WeakMap<object, ExactBinding>();
 
   constructor(input: {
@@ -1662,15 +1676,22 @@ export class StrictProductionRuntimeSession {
 
   /** Planner-only projection; executable Funding authority remains private. */
   fundingProjection(control?: AdapterWorkControl): StrictFundingRuntimeProjection {
+    if (control === undefined && this.#cachedFundingProjection !== undefined) {
+      return Object.freeze({
+        outcomes: this.#cachedFundingProjection.outcomes,
+        sources: new Map(this.#cachedFundingProjection.sources),
+      });
+    }
     const { bindings, outcomes } = control === undefined
       ? { bindings: this.#fundingBindings, outcomes: this.#fundingOutcomes }
       : fundingForPublication(this.#fundingBindings, this.#fundingOutcomes,
           this.source, this.#runtime, control);
+    const sourceHashLower = this.source.hash.toLowerCase();
     const outcomeByFundingId = new Map<string, FundingInstanceOutcome>();
     for (const outcome of outcomes) {
       if (
         outcome.source.number !== this.source.number ||
-        outcome.source.hash.toLowerCase() !== this.source.hash.toLowerCase() ||
+        outcome.source.hash.toLowerCase() !== sourceHashLower ||
         outcome.source.generation !== this.source.generation
       ) {
         throw new Error("strict Funding outcome differs from session source");
@@ -1690,7 +1711,7 @@ export class StrictProductionRuntimeSession {
         outcome.familyId !== binding.family.plugin.manifest.familyId ||
         outcome.asset.toLowerCase() !== offer.asset.toLowerCase() ||
         offer.source.number !== this.source.number ||
-        offer.source.hash.toLowerCase() !== this.source.hash.toLowerCase() ||
+        offer.source.hash.toLowerCase() !== sourceHashLower ||
         offer.source.generation !== this.source.generation ||
         offer.generation !== this.source.generation
       ) {
@@ -1720,10 +1741,38 @@ export class StrictProductionRuntimeSession {
         fundingId: offer.fundingId,
       }));
     }
+    const frozenOutcomes = Object.freeze([...outcomes]);
+    if (control === undefined) {
+      this.#cachedFundingProjection = { outcomes: frozenOutcomes, sources };
+    }
     return Object.freeze({
-      outcomes: Object.freeze([...outcomes]),
+      outcomes: frozenOutcomes,
       sources: new Map(sources),
     });
+  }
+
+  #getFundingBindingsByAsset(): ReadonlyMap<string, readonly FundingBinding[]> {
+    if (this.#fundingBindingsByAsset !== undefined) return this.#fundingBindingsByAsset;
+    const grouped = new Map<string, FundingBinding[]>();
+    for (const binding of this.#fundingBindings) {
+      const asset = binding.offer.asset.toLowerCase();
+      let list = grouped.get(asset);
+      if (list === undefined) {
+        list = [];
+        grouped.set(asset, list);
+      }
+      list.push(binding);
+    }
+    for (const list of grouped.values()) {
+      if (list.length > 1) {
+        list.sort((left, right) => left.offer.planningPriority - right.offer.planningPriority ||
+          left.offer.liquidityPriority - right.offer.liquidityPriority ||
+          left.offer.actionAdapterId.localeCompare(right.offer.actionAdapterId) ||
+          left.offer.fundingId.localeCompare(right.offer.fundingId));
+      }
+    }
+    this.#fundingBindingsByAsset = grouped;
+    return grouped;
   }
 
   /** Compatibility-free planner view derived from the strict projection. */
@@ -1740,14 +1789,18 @@ export class StrictProductionRuntimeSession {
   }
 
   fundingChoices(asset: string, amount?: bigint): readonly { readonly actionAdapterId: string; readonly fundingId: string; readonly liquidityResourceKey?: string }[] {
-    const normalizedAsset = asset.toLowerCase();
-    return Object.freeze(this.#fundingBindings
-      .filter(({ offer }) => offer.asset.toLowerCase() === normalizedAsset && offer.maxBorrow > 0n && (amount === undefined || offer.maxBorrow >= amount))
-      .sort((left, right) => left.offer.planningPriority - right.offer.planningPriority ||
-        left.offer.liquidityPriority - right.offer.liquidityPriority ||
-        left.offer.actionAdapterId.localeCompare(right.offer.actionAdapterId) || left.offer.fundingId.localeCompare(right.offer.fundingId))
-      .map(({ offer }) => Object.freeze({ actionAdapterId: offer.actionAdapterId, fundingId: offer.fundingId,
-        ...(offer.liquidityResourceKey === undefined ? {} : { liquidityResourceKey: offer.liquidityResourceKey }) })));
+    const bindings = this.#getFundingBindingsByAsset().get(asset.toLowerCase());
+    if (bindings === undefined) return Object.freeze([]);
+    const out: { readonly actionAdapterId: string; readonly fundingId: string; readonly liquidityResourceKey?: string }[] = [];
+    for (const { offer } of bindings) {
+      if (offer.maxBorrow <= 0n || (amount !== undefined && offer.maxBorrow < amount)) continue;
+      out.push(Object.freeze({
+        actionAdapterId: offer.actionAdapterId,
+        fundingId: offer.fundingId,
+        ...(offer.liquidityResourceKey === undefined ? {} : { liquidityResourceKey: offer.liquidityResourceKey }),
+      }));
+    }
+    return Object.freeze(out);
   }
 
   fundingActionIds(asset: string, amount?: bigint): readonly string[] {
@@ -1763,10 +1816,11 @@ export class StrictProductionRuntimeSession {
     readonly children: readonly ResolvedPlanNode[];
   }): ResolvedPlanNode {
     const normalizedAsset = input.asset.toLowerCase();
-    const matches = this.#fundingBindings.filter(({ offer }) =>
+    const assetBindings = this.#getFundingBindingsByAsset().get(normalizedAsset) ?? [];
+    const matches = assetBindings.filter(({ offer }) =>
       offer.actionAdapterId === input.actionAdapterId &&
       (input.fundingId === undefined || offer.fundingId === input.fundingId) &&
-      offer.asset.toLowerCase() === normalizedAsset && offer.maxBorrow >= input.amount
+      offer.maxBorrow >= input.amount
     );
     if (matches.length > 1) throw new Error("strict Funding selection is ambiguous; fundingId is required");
     const binding = matches[0];

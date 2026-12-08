@@ -44,6 +44,14 @@ const ERC20 = new Interface(["function balanceOf(address) view returns (uint256)
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
 const TX_GAS = 0x1000000n; // Same original transaction limit as BotVMSimulator.
 const OWNER_GAS_BALANCE = 10_000n * 10n ** 18n;
+const HEX_DATA_RE = /^0x(?:[0-9a-fA-F]{2})*$/;
+function fastHexBytes(hexStr: string): Uint8Array {
+  if (HEX_DATA_RE.test(hexStr)) return Buffer.from(hexStr.slice(2), "hex");
+  return getBytes(hexStr);
+}
+function boundedBatchEnvInt(raw: string | undefined, fallback: number, min: number, max: number): number {
+  return raw !== undefined && /^[1-9]\d*$/.test(raw) ? Math.max(min, Math.min(max, Number(raw))) : fallback;
+}
 const HASH = /^0x[0-9a-fA-F]{64}$/;
 const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
 const hex = (value: bigint | number): string => `0x${value.toString(16)}`;
@@ -222,7 +230,7 @@ function prepareLegacyExecutionInput({ source, header, executor, owner, profitTo
     throw new Error("invalid final simulation profit token or script");
   }
   if (executionEntry !== undefined && executionEntry !== "raw") throw new Error("invalid final simulation execution entry");
-  const calldata = executionEntry === "raw" ? buildRawExecuteCalldata(getBytes(scriptHex)) : buildExecuteCalldata(getBytes(scriptHex));
+  const calldata = executionEntry === "raw" ? buildRawExecuteCalldata(fastHexBytes(scriptHex)) : buildExecuteCalldata(fastHexBytes(scriptHex));
   const pinnedBlock = { blockHash: source.hash, requireCanonical: true as const };
   // Preserve historical direct-call wire semantics exactly (not STATICCALL).
   const observer = { from: ZERO_ADDRESS, to: profitToken,
@@ -352,10 +360,14 @@ export class EthSimulateV1Simulator {
   private readonly executorRuntimeCode: BotVmRuntimeCode | undefined;
   private readonly chainExecutorRuntimeCode: BotVmRuntimeCode | undefined;
   private readonly solverBatchProbeEnabled: boolean;
+  private readonly solverBatchItemsPerCall: number;
+  private readonly solverBatchCallsPerSim: number;
+  private readonly solverBatchOwnerCode: string;
   private readonly solverCoalescedGroups = new Map<string, {
     readonly items: Array<{
       readonly plan: ResolvedPlan;
       readonly context: Context;
+      readonly scriptBytes: Uint8Array;
       readonly scriptHex: string;
       readonly amount: bigint;
       settled: boolean;
@@ -373,7 +385,11 @@ export class EthSimulateV1Simulator {
     // Caller verifies these owner-bound bytes against chain code once at startup.
     // They are evidence, not a code override; no read or trace is added per sim.
     chainExecutorRuntimeCode?: BotVmRuntimeCode,
-    options?: { readonly solverBatchProbe?: boolean },
+    options?: {
+      readonly solverBatchProbe?: boolean;
+      readonly solverBatchItemsPerCall?: number;
+      readonly solverBatchCallsPerSim?: number;
+    },
   ) {
     validateCaller(executor, owner);
     this.executorRuntimeCode = validateExecutorRuntimeCode(executorRuntimeCode);
@@ -383,6 +399,13 @@ export class EthSimulateV1Simulator {
     }
     if (typeof preferRawEntry !== "boolean") throw new Error("invalid final simulation entry preference");
     this.solverBatchProbeEnabled = options?.solverBatchProbe === true;
+    this.solverBatchItemsPerCall = options?.solverBatchItemsPerCall !== undefined
+      ? Math.max(1, Math.min(SOLVER_BATCH_MAX_ITEMS_PER_CALL, Math.floor(options.solverBatchItemsPerCall)))
+      : boundedBatchEnvInt(process.env.SEARCHER_SOLVER_BATCH_ITEMS_PER_CALL, SOLVER_BATCH_MAX_ITEMS_PER_CALL, 1, SOLVER_BATCH_MAX_ITEMS_PER_CALL);
+    this.solverBatchCallsPerSim = options?.solverBatchCallsPerSim !== undefined
+      ? Math.max(1, Math.min(SOLVER_BATCH_MAX_CALLS_PER_SIM, Math.floor(options.solverBatchCallsPerSim)))
+      : boundedBatchEnvInt(process.env.SEARCHER_SOLVER_BATCH_CALLS_PER_SIM, SOLVER_BATCH_MAX_CALLS_PER_SIM, 1, SOLVER_BATCH_MAX_CALLS_PER_SIM);
+    this.solverBatchOwnerCode = buildSolverBatchOwnerCode(executor);
   }
 
   /** Opt-in bounded evidence only: exact endpoint-free input and public hex
@@ -418,12 +441,13 @@ export class EthSimulateV1Simulator {
     if (signal.aborted) throw new StateCallAbortedError("final simulation signal aborted", "signal");
     if (Date.now() >= deadlineAtMs) throw new StateCallAbortedError("final simulation deadline aborted", "deadline");
     const compileStart = performance.now();
-    const scriptHex = bytesToHex(compilePlan(plan.root, this.executor));
+    const scriptBytes = compilePlan(plan.root, this.executor);
+    const scriptHex = bytesToHex(scriptBytes);
     reportPhase(context, { phase: "compile", wallMs: performance.now() - compileStart });
     const prepareStart = performance.now();
     const input = buildEthSimulateV1ExecutionInput({ source, header, executor: this.executor,
       owner: this.owner, profitToken, scriptHex,
-      ...(this.preferRawEntry && canUseRawExecuteCalldata(getBytes(scriptHex)) ? { executionEntry: "raw" as const } : {}),
+      ...(this.preferRawEntry && canUseRawExecuteCalldata(scriptBytes) ? { executionEntry: "raw" as const } : {}),
       ...(this.executorRuntimeCode === undefined ? {} : { executorRuntimeCode: this.executorRuntimeCode }),
       ...(this.chainExecutorRuntimeCode ? { chainExecutorRuntimeCode: this.chainExecutorRuntimeCode } : {}),
       ...((this.executorRuntimeCode && supportsHopDiagnostics(this.executorRuntimeCode.code)) || this.chainExecutorRuntimeCode
@@ -467,7 +491,8 @@ export class EthSimulateV1Simulator {
     if (signal.aborted) throw new StateCallAbortedError("final simulation signal aborted", "signal");
     if (Date.now() >= deadlineAtMs) throw new StateCallAbortedError("final simulation deadline aborted", "deadline");
     const compileStart = performance.now();
-    const scriptHex = bytesToHex(compilePlan(plan.root, this.executor));
+    const scriptBytes = compilePlan(plan.root, this.executor);
+    const scriptHex = bytesToHex(scriptBytes);
     reportPhase(context, { phase: "compile", wallMs: performance.now() - compileStart });
 
     const groupKey = [
@@ -490,14 +515,15 @@ export class EthSimulateV1Simulator {
       group.items.push({
         plan,
         context,
+        scriptBytes,
         scriptHex,
         amount: plan.flashAmount,
         settled: false,
         resolve,
         reject,
       });
-      const callsPerSim = Math.max(1, Math.min(SOLVER_BATCH_MAX_CALLS_PER_SIM, Number(header.gasLimit / TX_GAS)));
-      const envCap = callsPerSim * SOLVER_BATCH_MAX_ITEMS_PER_CALL;
+      const callsPerSim = Math.max(1, Math.min(this.solverBatchCallsPerSim, Number(header.gasLimit / TX_GAS)));
+      const envCap = callsPerSim * this.solverBatchItemsPerCall;
       while (group.items.length >= envCap) {
         if (group.timer !== null) {
           clearTimeout(group.timer);
@@ -525,6 +551,7 @@ export class EthSimulateV1Simulator {
   async #runSolverBatchEnvelope(items: Array<{
     readonly plan: ResolvedPlan;
     readonly context: Context;
+    readonly scriptBytes: Uint8Array;
     readonly scriptHex: string;
     readonly amount: bigint;
     settled: boolean;
@@ -580,7 +607,6 @@ export class EthSimulateV1Simulator {
       let saved = savedInputs.get(idx);
       if (!saved) {
         const it = live[idx]!;
-        const scriptBytes = getBytes(it.scriptHex);
         saved = buildEthSimulateV1ExecutionInput({
           source: it.context.source,
           header: it.context.header,
@@ -588,7 +614,7 @@ export class EthSimulateV1Simulator {
           owner: this.owner,
           profitToken: it.plan.profitToken,
           scriptHex: it.scriptHex,
-          ...(this.preferRawEntry && canUseRawExecuteCalldata(scriptBytes) ? { executionEntry: "raw" as const } : {}),
+          ...(this.preferRawEntry && canUseRawExecuteCalldata(it.scriptBytes) ? { executionEntry: "raw" as const } : {}),
           ...(this.executorRuntimeCode === undefined ? {} : { executorRuntimeCode: this.executorRuntimeCode }),
           ...(this.chainExecutorRuntimeCode ? { chainExecutorRuntimeCode: this.chainExecutorRuntimeCode } : {}),
           ...(batchDiagKey === undefined ? {} : { diagnosticKey: batchDiagKey }),
@@ -601,10 +627,9 @@ export class EthSimulateV1Simulator {
     for (let i = 0; i < live.length; i++) {
       const it = live[i]!;
       const prepareStart = performance.now();
-      const scriptBytes = getBytes(it.scriptHex);
-      const calldata = this.preferRawEntry && canUseRawExecuteCalldata(scriptBytes)
-        ? buildRawExecuteCalldata(scriptBytes)
-        : buildExecuteCalldata(scriptBytes);
+      const calldata = this.preferRawEntry && canUseRawExecuteCalldata(it.scriptBytes)
+        ? buildRawExecuteCalldata(it.scriptBytes)
+        : buildExecuteCalldata(it.scriptBytes);
       calldatas.set(i, calldata);
       const batchItem = buildSolverBatchItem(it.plan.profitToken, calldata);
       reportPhase(it.context, { phase: "prepare", wallMs: performance.now() - prepareStart });
@@ -642,13 +667,13 @@ export class EthSimulateV1Simulator {
       const firstHeader = live[0]!.context.header;
       const maxCallsPerSim = Math.max(
         1,
-        Math.min(SOLVER_BATCH_MAX_CALLS_PER_SIM, Number(firstHeader.gasLimit / TX_GAS)),
+        Math.min(this.solverBatchCallsPerSim, Number(firstHeader.gasLimit / TX_GAS)),
       );
       const codeEvidence = this.executorRuntimeCode === undefined
         ? {}
         : { counterfactualExecutorCode: { address: this.executor.toLowerCase(), keccak256: this.executorRuntimeCode.keccak256 } };
 
-      let itemsPerCall = SOLVER_BATCH_MAX_ITEMS_PER_CALL;
+      let itemsPerCall = this.solverBatchItemsPerCall;
       while (batchQueue.length > 0) {
         if (batchQueue.length === 1) {
           standaloneIndices.push(batchQueue.shift()!);
@@ -677,7 +702,7 @@ export class EthSimulateV1Simulator {
         const stateOverrides: Record<string, unknown> = {
           [this.owner]: {
             balance: hex(OWNER_GAS_BALANCE),
-            code: buildSolverBatchOwnerCode(this.executor),
+            code: this.solverBatchOwnerCode,
           },
           ...(this.executorRuntimeCode || batchDiagKey
             ? {

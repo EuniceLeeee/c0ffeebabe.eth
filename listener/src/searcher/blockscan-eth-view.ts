@@ -14,16 +14,32 @@ const approxCache = new WeakMap<RawTokenRate, number>();
 const approxRatio = (r: RawTokenRate): number => {
   let cached = approxCache.get(r);
   if (cached !== undefined) return cached;
-  const n = Number(r.num), d = Number(r.den);
+  let n = Number(r.num), d = Number(r.den);
   let res = NaN;
-  if (n > 0 && Number.isFinite(n) && d > 0 && Number.isFinite(d)) {
-    const q = n / d;
-    if (q > 0 && Number.isFinite(q)) res = q;
+  if (Number.isFinite(n) && Number.isFinite(d)) {
+    if (n > 0 && d > 0) {
+      const q = n / d;
+      if (q > 0 && Number.isFinite(q)) res = q;
+    }
+  } else if (r.num > 0n && r.den > 0n) {
+    let a = r.num, b = r.den;
+    const minKeep = 1n << 64n;
+    while ((!Number.isFinite(n) || !Number.isFinite(d)) && a >= minKeep && b >= minKeep) {
+      a >>= 256n;
+      b >>= 256n;
+      n = Number(a);
+      d = Number(b);
+    }
+    if (n > 0 && Number.isFinite(n) && d > 0 && Number.isFinite(d)) {
+      const q = n / d;
+      if (q > 0 && Number.isFinite(q)) res = q;
+    }
   }
   approxCache.set(r, res);
   return res;
 };
 const compare = (a: RawTokenRate, b: RawTokenRate): number => {
+  if (a === b) return 0;
   const fa = approxRatio(a);
   const fb = approxRatio(b);
   if (Number.isFinite(fa) && Number.isFinite(fb)) {
@@ -35,6 +51,55 @@ const compare = (a: RawTokenRate, b: RawTokenRate): number => {
   const delta = a.num * b.den - b.num * a.den;
   return delta < 0n ? -1 : delta > 0n ? 1 : 0;
 };
+// For canonical lowercase hex addresses (0x...) and candidate-edge IDs
+// (candidate-edge:v1:<hex>), ASCII code-unit order matches ICU localeCompare
+// ('0'..'9' < 'a'..'f'). Fall back to localeCompare for any other shape.
+const LOWER_HEX_ID_RE = /^(?:0x[0-9a-f]+|candidate-edge:v1:[0-9a-f]+)$/;
+const asciiLexCache = new Map<string, boolean>();
+function isAsciiLexId(s: string): boolean {
+  let cached = asciiLexCache.get(s);
+  if (cached !== undefined) return cached;
+  cached = LOWER_HEX_ID_RE.test(s);
+  if (asciiLexCache.size >= 262_144) asciiLexCache.clear();
+  asciiLexCache.set(s, cached);
+  return cached;
+}
+function fastCompareId(a: string, b: string): number {
+  if (a === b) return 0;
+  if (a.charCodeAt(0) === b.charCodeAt(0) && isAsciiLexId(a) && isAsciiLexId(b)) {
+    return a < b ? -1 : 1;
+  }
+  return a.localeCompare(b);
+}
+function pushTopK<T>(heap: T[], item: T, k: number, isBetter: (a: T, b: T) => boolean): void {
+  // Max-heap with the WORST retained element at index 0 so rejections are O(1).
+  if (heap.length < k) {
+    let i = heap.length;
+    heap.push(item);
+    while (i > 0) {
+      const parent = (i - 1) >> 1;
+      if (isBetter(heap[parent]!, item)) {
+        heap[i] = heap[parent]!;
+        i = parent;
+      } else break;
+    }
+    heap[i] = item;
+    return;
+  }
+  if (!isBetter(item, heap[0]!)) return;
+  let i = 0;
+  const len = heap.length;
+  for (;;) {
+    let worst = i * 2 + 1;
+    if (worst >= len) break;
+    if (worst + 1 < len && isBetter(heap[worst]!, heap[worst + 1]!)) worst++;
+    if (isBetter(item, heap[worst]!)) {
+      heap[i] = heap[worst]!;
+      i = worst;
+    } else break;
+  }
+  heap[i] = item;
+}
 export const DEFAULT_ETH_SIGNAL_PAIRS_PER_TOKEN: number = BLOCKSCAN_ENUMERATION_DEFAULTS.signalPairsPerToken;
 export type EthReferenceTouchedMode = "direct" | "dependencies";
 export function resolveEthReferenceTouchedMode(raw?: string): EthReferenceTouchedMode {
@@ -76,6 +141,7 @@ export interface EffectiveEthColumns {
 }
 interface EthViewWork {
   edges: readonly TokenEdge[];
+  allImmutable: boolean;
   topology: readonly { edge: TokenEdge; id: string; instance: string; resources?: readonly string[]; tokenIn: string; tokenOut: string; order: number;
     conversion: boolean; leavesStandingPosition: boolean; immutable: boolean }[];
   references: DirectedRateReferenceIndex;
@@ -110,13 +176,26 @@ const workStats = new WeakMap<BlockScanEthView, { touchedMode: EthReferenceTouch
   nativeDelta: boolean; projectionRowsVisited: number; derivedRowsVisited: number; quoteMembershipChanged: boolean }>();
 
 function sameTopology(work: EthViewWork, edges: readonly TokenEdge[]): boolean {
-  return work.topology.length === edges.length && work.topology.every((old, i) => {
+  if (work.edges === edges && work.allImmutable && Object.isFrozen(edges)) return true;
+  const topo = work.topology;
+  const len = topo.length;
+  if (len !== edges.length) return false;
+  for (let i = 0; i < len; i++) {
+    const old = topo[i]!;
     const edge = edges[i]!;
-    return old.immutable && edge === old.edge || (old.id === blockScanEdgeKey(edge) &&
-      old.instance === edgeResourceIdentity(edge) && old.tokenIn === edge.tokenIn.toLowerCase() &&
-      old.tokenOut === edge.tokenOut.toLowerCase() && old.conversion === isBlockScanConversionEdge(edge) &&
-      old.leavesStandingPosition === edge.leavesStandingPosition);
-  });
+    if (old.immutable && edge === old.edge) continue;
+    if (
+      old.id !== blockScanEdgeKey(edge) ||
+      old.instance !== edgeResourceIdentity(edge) ||
+      old.tokenIn !== edge.tokenIn.toLowerCase() ||
+      old.tokenOut !== edge.tokenOut.toLowerCase() ||
+      old.conversion !== isBlockScanConversionEdge(edge) ||
+      old.leavesStandingPosition !== edge.leavesStandingPosition
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function edgeResourceIdentity(edge: TokenEdge): string {
@@ -241,20 +320,28 @@ function buildEthView(
 ): { view: BlockScanEthView; work: EthViewWork; effective?: EffectiveMidSnapshot } {
   if (!Number.isSafeInteger(signalPairsPerToken) || signalPairsPerToken < 1)
     throw new Error("ETH signal pairs per token must be a positive safe integer");
-  const reusable = previous && (nativeChangedIds !== undefined && previous.edges === edges || sameTopology(previous, edges));
-  const work: EthViewWork = reusable ? previous : {
-    edges, topology: edges.map((edge, order) => ({ edge, order, id: blockScanEdgeKey(edge), instance: edgeResourceIdentity(edge),
-      ...(explicitStateResourceKeys(edge) === undefined ? {} : { resources: explicitStateResourceKeys(edge) }),
-      tokenIn: edge.tokenIn.toLowerCase(), tokenOut: edge.tokenOut.toLowerCase(),
-      conversion: isBlockScanConversionEdge(edge), leavesStandingPosition: edge.leavesStandingPosition,
-      immutable: Boolean(edge.canonicalEdgeId) && Object.isFrozen(edge) &&
+  const reusable = previous && ((nativeChangedIds !== undefined && previous.edges === edges) || sameTopology(previous, edges));
+  const work: EthViewWork = reusable ? previous : (() => {
+    let allImmutable = true;
+    const topology = edges.map((edge, order) => {
+      const immutable = Boolean(edge.canonicalEdgeId) && Object.isFrozen(edge) &&
         (edge.stateResourceKeys === undefined || Object.isFrozen(edge.stateResourceKeys)) &&
-        (edge.routeBinding === undefined || Object.isFrozen(edge.routeBinding)) })),
-    references: new DirectedRateReferenceIndex(edges, key => {
-      const mid = mids.get(key); return mid && quoteRate(mid);
-    }, ADDR.WETH), effective: undefined, activeByToken: new Map(), byId: new Map(),
-    pairs: new Map(), cols: new Map(), buy: new Map(), sell: new Map(), mids, quotePositions: new Map(),
-  };
+        (edge.routeBinding === undefined || Object.isFrozen(edge.routeBinding));
+      if (!immutable) allImmutable = false;
+      return { edge, order, id: blockScanEdgeKey(edge), instance: edgeResourceIdentity(edge),
+        ...(explicitStateResourceKeys(edge) === undefined ? {} : { resources: explicitStateResourceKeys(edge) }),
+        tokenIn: edge.tokenIn.toLowerCase(), tokenOut: edge.tokenOut.toLowerCase(),
+        conversion: isBlockScanConversionEdge(edge), leavesStandingPosition: edge.leavesStandingPosition,
+        immutable };
+    });
+    return {
+      edges, allImmutable, topology,
+      references: new DirectedRateReferenceIndex(edges, key => {
+        const mid = mids.get(key); return mid && quoteRate(mid);
+      }, ADDR.WETH), effective: undefined, activeByToken: new Map(), byId: new Map(),
+      pairs: new Map(), cols: new Map(), buy: new Map(), sell: new Map(), mids, quotePositions: new Map(),
+    };
+  })();
   const priorOutput = reusable ? work.output : undefined;
   const priorRows = reusable ? work.effective?.rows : undefined;
   // A private change draft, discarded after publishing columns on effective.
@@ -366,14 +453,103 @@ function buildEthView(
     // older amount/source/lineage. A failed row cannot retain a valid ETH price.
     if (row.eth !== eth || row.enumeration !== mids.get(id)) columns.set(id, eth);
   }
+  const cmpBuy = (a: Offer, b: Offer): number => compare(a.price, b.price) || fastCompareId(a.quote.id, b.quote.id);
+  const cmpSell = (a: Offer, b: Offer): number => compare(b.price, a.price) || fastCompareId(a.quote.id, b.quote.id);
+  const betterBuyOffer = (a: Offer, b: Offer): boolean => cmpBuy(a, b) < 0;
+  const betterSellOffer = (a: Offer, b: Offer): boolean => cmpSell(a, b) < 0;
   const changedSignals: DirectedPriceSignal[] = [];
   for (const token of dirtyTokens) {
     if (work.pairs.get(token)?.comparable) comparableTokens--;
-    const buys = [...(work.buy.get(token)?.values() ?? [])], sells = [...(work.sell.get(token)?.values() ?? [])];
-    if (!buys.length || !sells.length) { work.pairs.delete(token); continue; }
+    const buyMap = work.buy.get(token);
+    const sellMap = work.sell.get(token);
+    if (!buyMap || buyMap.size === 0 || !sellMap || sellMap.size === 0) { work.pairs.delete(token); continue; }
+    let composite = false;
+    if (!allowRepeatedPools) {
+      for (const b of buyMap.values()) { if ((b.quote.resources?.length ?? 1) > 1) { composite = true; break; } }
+      if (!composite) {
+        for (const s of sellMap.values()) { if ((s.quote.resources?.length ?? 1) > 1) { composite = true; break; } }
+      }
+    }
     const signals: DirectedPriceSignal[] = [];
-    buys.sort((a, b) => compare(a.price, b.price) || a.quote.id.localeCompare(b.quote.id));
-    sells.sort((a, b) => compare(b.price, a.price) || a.quote.id.localeCompare(b.quote.id));
+    let buys: Offer[];
+    let sells: Offer[];
+    const pruneThreshold = signalPairsPerToken * 4;
+    if (allowRepeatedPools) {
+      if (buyMap.size > pruneThreshold) {
+        buys = [];
+        for (const b of buyMap.values()) pushTopK(buys, b, signalPairsPerToken, betterBuyOffer);
+      } else {
+        buys = [...buyMap.values()];
+      }
+      if (sellMap.size > pruneThreshold) {
+        sells = [];
+        for (const s of sellMap.values()) pushTopK(sells, s, signalPairsPerToken, betterSellOffer);
+      } else {
+        sells = [...sellMap.values()];
+      }
+      buys.sort(cmpBuy);
+      sells.sort(cmpSell);
+    } else if (buyMap.size > pruneThreshold || sellMap.size > pruneThreshold) {
+      // Lossless exact Top-K pruning (also valid for composite multi-resource edges):
+      // At most K buys compatible with topSell can ever appear in Top-K (each beats
+      // any (K+1)-th compatible buy paired with any sell), and we retain all buys
+      // that conflict with topSell (typically 1-10 edges). Symmetrically for sells.
+      let topBuy: Offer | undefined;
+      for (const b of buyMap.values()) {
+        if (topBuy === undefined || betterBuyOffer(b, topBuy)) topBuy = b;
+      }
+      let topSell: Offer | undefined;
+      for (const s of sellMap.values()) {
+        if (topSell === undefined || betterSellOffer(s, topSell)) topSell = s;
+      }
+      const topSellQuote = topSell!.quote;
+      const topBuyQuote = topBuy!.quote;
+      if (buyMap.size > pruneThreshold) {
+        const conflictBuys: Offer[] = [];
+        const compatBuys: Offer[] = [];
+        if (composite) {
+          for (const b of buyMap.values()) {
+            if (quotesShareResource(b.quote, topSellQuote)) conflictBuys.push(b);
+            else pushTopK(compatBuys, b, signalPairsPerToken, betterBuyOffer);
+          }
+        } else {
+          const topSellInst = topSellQuote.instance;
+          for (const b of buyMap.values()) {
+            if (b.quote.instance === topSellInst) pushTopK(conflictBuys, b, signalPairsPerToken, betterBuyOffer);
+            else pushTopK(compatBuys, b, signalPairsPerToken, betterBuyOffer);
+          }
+        }
+        buys = conflictBuys.length === 0 ? compatBuys : compatBuys.length === 0 ? conflictBuys : conflictBuys.concat(compatBuys);
+      } else {
+        buys = [...buyMap.values()];
+      }
+      if (sellMap.size > pruneThreshold) {
+        const conflictSells: Offer[] = [];
+        const compatSells: Offer[] = [];
+        if (composite) {
+          for (const s of sellMap.values()) {
+            if (quotesShareResource(s.quote, topBuyQuote)) conflictSells.push(s);
+            else pushTopK(compatSells, s, signalPairsPerToken, betterSellOffer);
+          }
+        } else {
+          const topBuyInst = topBuyQuote.instance;
+          for (const s of sellMap.values()) {
+            if (s.quote.instance === topBuyInst) pushTopK(conflictSells, s, signalPairsPerToken, betterSellOffer);
+            else pushTopK(compatSells, s, signalPairsPerToken, betterSellOffer);
+          }
+        }
+        sells = conflictSells.length === 0 ? compatSells : compatSells.length === 0 ? conflictSells : conflictSells.concat(compatSells);
+      } else {
+        sells = [...sellMap.values()];
+      }
+      buys.sort(cmpBuy);
+      sells.sort(cmpSell);
+    } else {
+      buys = [...buyMap.values()];
+      sells = [...sellMap.values()];
+      buys.sort(cmpBuy);
+      sells.sort(cmpSell);
+    }
     // Each buy is a descending row of sell/buy spreads. Merge row heads to
     // obtain exact top-K without materializing the full buy × sell product.
     // Buy/sell index tie-breaks also preserve the original K=1 choice.
@@ -412,7 +588,6 @@ function buildEthView(
       }
       return first;
     };
-    const composite = buys.some(b => (b.quote.resources?.length ?? 1) > 1) || sells.some(s => (s.quote.resources?.length ?? 1) > 1);
     const firstOtherPool = allowRepeatedPools || composite ? 0 : sells.findIndex(s => s.quote.instance !== sells[0]!.quote.instance);
     // With repeated pools allowed, every sorted buy row starts at sells[0].
     // Its seed dominates every later item in that row. The first K seeds
@@ -453,21 +628,43 @@ function buildEthView(
     }
     quoteMembershipChanged = additions.length > 0 || removals.size > 0;
     if (quoteMembershipChanged) {
-      const retained = removals.size ? next.filter(quote => !removals.has(quote.id)) : next;
-      const order = (quote: DfsQuote) => work.byId.get(quote.id)!.order;
-      additions.sort((a, b) => order(a) - order(b));
-      const merged: DfsQuote[] = [];
-      let a = 0, b = 0;
-      while (a < retained.length || b < additions.length) {
-        if (b === additions.length || a < retained.length && order(retained[a]!) < order(additions[b]!))
-          merged.push(retained[a++]!);
-        else merged.push(additions[b++]!);
+      let minTouchedPos = next.length;
+      for (const id of removals) {
+        const pos = work.quotePositions.get(id);
+        if (pos !== undefined && pos < minTouchedPos) minTouchedPos = pos;
+        work.quotePositions.delete(id);
       }
-      quotes = merged; work.quotePositions.clear();
-      quotes.forEach((quote, index) => work.quotePositions.set(quote.id, index));
+      const retained = removals.size ? next.filter(quote => !removals.has(quote.id)) : next;
+      if (additions.length > 0) {
+        const order = (quote: DfsQuote) => work.byId.get(quote.id)!.order;
+        additions.sort((a, b) => order(a) - order(b));
+        const firstAddOrder = order(additions[0]!);
+        // Binary search insertion point of the earliest addition to bound quotePositions updates.
+        let lo = 0, hi = retained.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          if (order(retained[mid]!) < firstAddOrder) lo = mid + 1;
+          else hi = mid;
+        }
+        if (lo < minTouchedPos) minTouchedPos = lo;
+        const merged: DfsQuote[] = new Array(retained.length + additions.length);
+        let a = 0, b = 0, outIdx = 0;
+        while (a < retained.length && b < additions.length) {
+          if (order(retained[a]!) < order(additions[b]!)) merged[outIdx++] = retained[a++]!;
+          else merged[outIdx++] = additions[b++]!;
+        }
+        while (a < retained.length) merged[outIdx++] = retained[a++]!;
+        while (b < additions.length) merged[outIdx++] = additions[b++]!;
+        quotes = merged;
+      } else {
+        quotes = retained;
+      }
+      for (let i = minTouchedPos; i < quotes.length; i++) {
+        work.quotePositions.set(quotes[i]!.id, i);
+      }
     } else quotes = next;
   }
-  const signalOrder = (a: DirectedPriceSignal, b: DirectedPriceSignal) => compare(b, a) || a.token.localeCompare(b.token);
+  const signalOrder = (a: DirectedPriceSignal, b: DirectedPriceSignal) => compare(b, a) || fastCompareId(a.token, b.token);
   let signals = priorOutput?.signals ?? [];
   if (dirtyTokens.size) {
     const retained = signals.filter(signal => !dirtyTokens.has(signal.token));
@@ -555,37 +752,53 @@ export function effectiveEthPricing(pricing: EffectiveEnumerationPricing, signal
       nativeIds = new Set(native.removals);
       // Validate ALL changed rows before mutating the reference/ranking work.
       const updated = native.updates.map(([id, row]) => [id, effectiveEnumerationQuote(pricing, id, row)] as const);
-      let draft: Map<string, ResolvedBlockScanQuote> | undefined, added = false;
+      let added = false;
+      const pendingEdits = new Map<string, ResolvedBlockScanQuote | undefined>();
       const edit = (id: string, quote: ResolvedBlockScanQuote | undefined) => {
         nativeIds!.add(id);
         const prior = previous.mids.get(id);
         if (prior === quote) return;
-        draft ??= new Map(previous.mids);
-        if (quote) { draft.set(id, quote); if (!prior) added = true; }
-        else draft.delete(id);
+        pendingEdits.set(id, quote);
+        if (quote && !prior) added = true;
         if (!quote || !prior || prior.quoteAmountIn !== quote.quoteAmountIn || prior.quoteAmountOut !== quote.quoteAmountOut)
           changes.set(id, quote && quoteRate(quote));
       };
       for (const [id, quote] of updated) edit(id, quote);
       for (const id of native.removals) edit(id, undefined);
-      mids = draft ?? previous.mids;
-      // Map.set appends a recovered direction; restore native table order only
-      // on membership additions, without revalidating/repricing unchanged rows.
-      if (added) {
+      if (pendingEdits.size === 0) {
+        mids = previous.mids;
+      } else if (added) {
+        // Map.set appends a recovered direction; restore native table order only
+        // on membership additions, without revalidating/repricing unchanged rows.
         const sameRowSet =
           previous.effective !== undefined &&
           effective !== undefined &&
           previous.effective.rows.size === effective.rows.size &&
-          mids.size * 8 < effective.rows.size &&
+          previous.mids.size * 8 < effective.rows.size &&
           native.updates.every(([id]) => previous.effective!.rows.has(id));
         if (sameRowSet) {
+          const draft = new Map(previous.mids);
+          for (const [id, quote] of pendingEdits) {
+            if (quote) draft.set(id, quote);
+            else draft.delete(id);
+          }
           const orderMap = builtRowOrder(previous, effective!);
-          mids = new Map([...mids.entries()].sort((a, b) => (orderMap.get(a[0]) ?? 0) - (orderMap.get(b[0]) ?? 0)));
+          mids = new Map([...draft.entries()].sort((a, b) => (orderMap.get(a[0]) ?? 0) - (orderMap.get(b[0]) ?? 0)));
         } else {
           const ordered = new Map<string, ResolvedBlockScanQuote>();
-          for (const id of effective!.rows.keys()) { const quote = mids.get(id); if (quote) ordered.set(id, quote); }
+          for (const id of effective!.rows.keys()) {
+            const quote = pendingEdits.has(id) ? pendingEdits.get(id) : previous.mids.get(id);
+            if (quote) ordered.set(id, quote);
+          }
           mids = ordered;
         }
+      } else {
+        const draft = new Map(previous.mids);
+        for (const [id, quote] of pendingEdits) {
+          if (quote) draft.set(id, quote);
+          else draft.delete(id);
+        }
+        mids = draft;
       }
     } else {
       const full = new Map<string, ResolvedBlockScanQuote>();

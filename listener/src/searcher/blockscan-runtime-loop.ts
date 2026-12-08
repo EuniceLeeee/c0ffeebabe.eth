@@ -1062,6 +1062,7 @@ export class BlockScanRuntimeLoop {
   private noiseStatsPasses = 0;
   private noiseStatsSolverEvaluated = 0;
   private noiseStatsSimPositive = 0;
+  private noiseStatsSeedPrunedPositive = 0;
   private noiseStatsEvPositive = 0;
   private readonly evidenceDispatchScheduledHeads = new Set<number>();
   private readonly completedOrdinaryHeads = new Map<number, string>();
@@ -2627,6 +2628,7 @@ export class BlockScanRuntimeLoop {
     let enumerationFinished = false;
     const atomicResults: BlockScanAtomicResult[] = [];
     const simPositiveSolverIndexes = new Set<number>();
+    const seedPrunedPositiveSolverIndexes = new Set<number>();
     const evPositiveSolverIndexes = new Set<number>();
     const workerResetTimings: Array<{
       readonly worker: number;
@@ -2831,13 +2833,20 @@ export class BlockScanRuntimeLoop {
       });
       if (!structuredFields.startup_warm && (outcome === "ran" || outcome === "degraded")) {
         const blockSimPositive = simPositiveSolverIndexes.size;
+        const blockSeedPrunedPositive = seedPrunedPositiveSolverIndexes.size;
         const blockEvPositive = evPositiveSolverIndexes.size;
         const blockNoise = Math.max(0, solverPlans - blockSimPositive);
+        const blockTrueNonpositive = Math.max(0, solverPlans - blockSimPositive - blockSeedPrunedPositive);
         this.noiseStatsPasses++;
         this.noiseStatsSolverEvaluated += solverPlans;
         this.noiseStatsSimPositive += blockSimPositive;
+        this.noiseStatsSeedPrunedPositive += blockSeedPrunedPositive;
         this.noiseStatsEvPositive += blockEvPositive;
         const cumulativeNoise = Math.max(0, this.noiseStatsSolverEvaluated - this.noiseStatsSimPositive);
+        const cumulativeTrueNonpositive = Math.max(
+          0,
+          this.noiseStatsSolverEvaluated - this.noiseStatsSimPositive - this.noiseStatsSeedPrunedPositive,
+        );
         console.log(
           `[searcher/enumeration-noise] ${JSON.stringify({
             source_block: blockNumber,
@@ -2845,9 +2854,14 @@ export class BlockScanRuntimeLoop {
             block: {
               solver_evaluated: solverPlans,
               sim_positive: blockSimPositive,
+              seed_pruned_positive: blockSeedPrunedPositive,
+              true_nonpositive: blockTrueNonpositive,
               noise: blockNoise,
               noise_rate_pct: solverPlans > 0
                 ? Math.round((blockNoise / solverPlans) * 10000) / 100
+                : null,
+              true_nonpositive_rate_pct: solverPlans > 0
+                ? Math.round((blockTrueNonpositive / solverPlans) * 10000) / 100
                 : null,
               ev_positive: blockEvPositive,
             },
@@ -2855,9 +2869,14 @@ export class BlockScanRuntimeLoop {
               passes: this.noiseStatsPasses,
               solver_evaluated: this.noiseStatsSolverEvaluated,
               sim_positive: this.noiseStatsSimPositive,
+              seed_pruned_positive: this.noiseStatsSeedPrunedPositive,
+              true_nonpositive: cumulativeTrueNonpositive,
               noise: cumulativeNoise,
               noise_rate_pct: this.noiseStatsSolverEvaluated > 0
                 ? Math.round((cumulativeNoise / this.noiseStatsSolverEvaluated) * 10000) / 100
+                : null,
+              true_nonpositive_rate_pct: this.noiseStatsSolverEvaluated > 0
+                ? Math.round((cumulativeTrueNonpositive / this.noiseStatsSolverEvaluated) * 10000) / 100
                 : null,
               signal_rate_pct: this.noiseStatsSolverEvaluated > 0
                 ? Math.round((this.noiseStatsSimPositive / this.noiseStatsSolverEvaluated) * 10000) / 100
@@ -5039,6 +5058,7 @@ export class BlockScanRuntimeLoop {
         } catch (error) {
           const noOpportunity = error instanceof SimAmountNoOpportunityError && error.status !== "deadline";
           const prunedByWaveBarrier = error instanceof SimAmountNoOpportunityError && error.status === "seed-pruned";
+          if (prunedByWaveBarrier) seedPrunedPositiveSolverIndexes.add(index);
           solveOutcome = signal.aborted ? "aborted" : noOpportunity ? "no_opportunity" : "failed";
           if (noOpportunity && !prunedByWaveBarrier && !this.deps.blind.enabled && !useNMinusOneFallback && !replayPricing &&
               effectiveMidsForFilter?.complete && minSubGasFloorWei > 0n) {

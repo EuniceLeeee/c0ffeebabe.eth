@@ -120,6 +120,7 @@ export function createStartupNodeSimulation(input: {
     raw !== undefined && /^[1-9]\d*$/.test(raw) ? Math.max(min, Math.min(max, Number(raw))) : fallback;
   const hotItemsPerCall = boundedEnvInt(process.env.SEARCHER_STARTUP_BATCH_HOT_ITEMS_PER_CALL, 12, 2, 30);
   const hotCallsPerSim = boundedEnvInt(process.env.SEARCHER_STARTUP_BATCH_HOT_CALLS_PER_SIM, 2, 1, 3);
+  const hotMaxItems = boundedEnvInt(process.env.SEARCHER_STARTUP_BATCH_HOT_MAX_ITEMS, 2048, 64, 8192);
   const coldItemsPerCall = boundedEnvInt(process.env.SEARCHER_STARTUP_BATCH_COLD_ITEMS_PER_CALL, 30, 2, 30);
   const coldCallsPerSim = boundedEnvInt(process.env.SEARCHER_STARTUP_BATCH_COLD_CALLS_PER_SIM, 3, 1, 3);
   // Family each-block refreshes: own coalescing group, smaller envelopes so the
@@ -290,7 +291,7 @@ export function createStartupNodeSimulation(input: {
           const isHotBatch =
             !eachBlock &&
             all.some((it) => it.invocation.steadyState === true) &&
-            all.length <= 512;
+            all.length <= hotMaxItems;
           const callsPerSim = eachBlock
             ? Math.min(gasCalls, eachBlockCallsPerSim)
             : isHotBatch

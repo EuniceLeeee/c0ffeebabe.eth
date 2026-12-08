@@ -264,11 +264,17 @@ export interface CompiledSolverBatchItem {
   readonly executeCalldata: Uint8Array;
 }
 
+const HEX_BYTES_RE = /^0x(?:[0-9a-fA-F]{2})*$/;
+function fastSolverBytes(hex: string): Uint8Array {
+  if (HEX_BYTES_RE.test(hex)) return Buffer.from(hex.slice(2), "hex");
+  return getBytes(hex);
+}
+
 export function buildSolverBatchItem(
   profitToken: string,
   calldataHex: string,
 ): CompiledSolverBatchItem | null {
-  const executeCalldata = getBytes(calldataHex);
+  const executeCalldata = fastSolverBytes(calldataHex);
   if (68 + executeCalldata.length > 0xfd00) return null;
   return {
     profitToken: fastSolverChecksum(profitToken),
@@ -299,7 +305,7 @@ export function encodeSolverBatchCalldata(
     out.set(item.executeCalldata, offset + 96);
     offset += 96 + item.executeCalldata.length;
   }
-  return hexlify(out);
+  return "0x" + Buffer.from(out.buffer, out.byteOffset, out.byteLength).toString("hex");
 }
 
 export interface DecodedSolverBatchOutcome {
@@ -316,7 +322,7 @@ export function decodeSolverBatchReturnData(
   expectedMaxItems: number,
   gasCap = SOLVER_BATCH_ITEM_GAS_CAP,
 ): DecodedSolverBatchOutcome[] {
-  const ret = getBytes(returnDataHex);
+  const ret = fastSolverBytes(returnDataHex);
   if (ret.length < 32) throw new Error("malformed SolverBatchProbe returnData");
   const processed = Number(BigInt(hexlify(ret.slice(0, 32))));
   if (!Number.isSafeInteger(processed) || processed < 0 || processed > expectedMaxItems) {

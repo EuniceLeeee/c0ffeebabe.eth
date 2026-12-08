@@ -11,6 +11,16 @@ function fastBytes(data: string | Uint8Array): Uint8Array {
   }
   return ethers.getBytes(data);
 }
+const checksumAddressCache = new Map<string, string>();
+function cachedGetAddress(addr: string): string {
+  const hit = checksumAddressCache.get(addr);
+  if (hit !== undefined) return hit;
+  const checksum = ethers.getAddress(addr);
+  if (checksumAddressCache.size >= 4096) checksumAddressCache.clear();
+  checksumAddressCache.set(addr, checksum);
+  checksumAddressCache.set(checksum, checksum);
+  return checksum;
+}
 
 /** Bounded protocol-neutral register program. r0 is the current leg's input.
  * Family modules own calldata, arithmetic and callback layout. No quote results
@@ -93,7 +103,7 @@ export class RuntimeAmountProgram {
   /** Invocation-local registers; only r0 is returned. Quote programs are
    * transitively read-only, enforced by the VM rather than an emitter label. */
   run(program: string | Uint8Array, inputReg = 0, outputReg = 0, readOnly = false): this {
-    const bytes = ethers.getBytes(program);
+    const bytes = fastBytes(program);
     if (bytes.length < 2 || bytes.length > 65536 || bytes[0] !== 1) throw new Error("runtime subprogram shape");
     return this.push(new Uint8Array([8, reg(inputReg), reg(outputReg), readOnly ? 1 : 0]),
       uint24ToBytes(bytes.length), bytes);
@@ -108,7 +118,7 @@ function reg(n: number): number {
  * preserve the original scoped form instead of making a valid program fail. */
 export function withRuntimeHopContext(index: number, flowHash: string, program: string | Uint8Array): Uint8Array {
   const tag = new RuntimeAmountProgram().diagnosticHop(index, flowHash);
-  const bytes = ethers.getBytes(program);
+  const bytes = fastBytes(program);
   const scoped = () => tag.run(bytes).bytes();
   if (bytes.length < 2 || bytes.length > 65536 || bytes[0] !== 1) return scoped();
   const u24 = (at: number) => bytes[at]! * 65536 + bytes[at + 1]! * 256 + bytes[at + 2]!;
@@ -354,7 +364,7 @@ export const runtimeAmountFlowAdapter: ActionAdapter = {
         if (leg.inputMode === "maximum") maximumInputMask |= 1 << index;
         if (leg.tokenIn.toLowerCase() !== token || leg.tokenOut.toLowerCase() === token) throw new Error("runtime flow continuity");
         token = leg.tokenOut.toLowerCase();
-        const bytes = ethers.getBytes(leg.program);
+        const bytes = fastBytes(leg.program);
         if (!bytes.length || bytes.length > 65536) throw new Error("runtime flow program bounds");
         const addrIn = addressToBytes(leg.tokenIn);
         const addrOut = addressToBytes(leg.tokenOut);
@@ -367,7 +377,7 @@ export const runtimeAmountFlowAdapter: ActionAdapter = {
           lastLenBytes = lenBytes;
           lastProgBytes = bytes;
         }
-        const inCs = ethers.getAddress(leg.tokenIn), outCs = ethers.getAddress(leg.tokenOut);
+        const inCs = cachedGetAddress(leg.tokenIn), outCs = cachedGetAddress(leg.tokenOut);
         const inLow = inCs.toLowerCase(), outLow = outCs.toLowerCase();
         if (inLow === zero || outLow === zero) touchesNativeEth = true;
         return {
@@ -383,7 +393,7 @@ export const runtimeAmountFlowAdapter: ActionAdapter = {
       });
       if (token !== tokenInLower || token !== tokenOutLower) throw new Error("runtime flow not closed");
       const routeTokens = [...new Set(normalizedLegs.map(l => l.tokenInLower))];
-      const routeTokenChecksums = routeTokens.map(t => ethers.getAddress(t));
+      const routeTokenChecksums = routeTokens.map(cachedGetAddress);
       template = {
         legs: normalizedLegs,
         maximumInputMask,
@@ -406,7 +416,7 @@ export const runtimeAmountFlowAdapter: ActionAdapter = {
     const { legs, maximumInputMask } = template;
     if (node.params.settlementProgram !== undefined) {
       if (typeof node.params.settlementProgram !== "string") throw new Error("runtime settlement program shape");
-      const program = ethers.getBytes(node.params.settlementProgram);
+      const program = fastBytes(node.params.settlementProgram);
       if (program.length < 2 || program.length > 65536 || program[0] !== 1 ||
           maximumInputMask !== 0 && maximumInputMask !== 1 << (legs.length - 1)) throw new Error("runtime settlement program bounds");
       if (node.params.settlementEncoding !== undefined) {
@@ -419,7 +429,7 @@ export const runtimeAmountFlowAdapter: ActionAdapter = {
     // using opcode 5 (nativeBalance) so the deployed RuntimeAmountKernel executes it natively.
     const zero = ethers.ZeroAddress.toLowerCase();
     if (template.touchesNativeEth) {
-      const actor = ethers.getAddress(executor);
+      const actor = cachedGetAddress(executor);
       const balanceCalldata = BALANCE.encodeFunctionData("balanceOf", [actor]);
       const { routeTokens, routeTokenChecksums } = template;
       const slotOf = (assetLower: string) => routeTokens.indexOf(assetLower) + 1;

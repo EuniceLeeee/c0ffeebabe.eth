@@ -1,4 +1,78 @@
+import { types as utilTypes } from "node:util";
 import { ethers } from "ethers";
+
+const checksumAddressCache = new Map<string, string>();
+function cachedGetAddress(value: string): string {
+  const hit = checksumAddressCache.get(value);
+  if (hit !== undefined) return hit;
+  const checksum = ethers.getAddress(value);
+  if (checksumAddressCache.size >= 4096) checksumAddressCache.clear();
+  checksumAddressCache.set(value, checksum);
+  checksumAddressCache.set(checksum, checksum);
+  return checksum;
+}
+
+const verifiedPlainFrozen = new WeakSet<object>();
+
+function isDeepFrozenPlain(
+  value: unknown,
+  label: string,
+  ancestors: Set<object>,
+): boolean {
+  if (
+    value === null ||
+    value === undefined ||
+    typeof value === "string" ||
+    typeof value === "number" ||
+    typeof value === "bigint" ||
+    typeof value === "boolean"
+  ) {
+    return true;
+  }
+  if (typeof value !== "object") {
+    throw new Error(`${label} must contain only plain data`);
+  }
+  if (verifiedPlainFrozen.has(value)) return true;
+  if (utilTypes.isProxy(value) || !Object.isFrozen(value)) return false;
+  if (ancestors.has(value)) {
+    throw new Error(`${label} must not contain cycles`);
+  }
+  ancestors.add(value);
+  try {
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i++) {
+        if (!Object.prototype.hasOwnProperty.call(value, i)) return false;
+        if (!isDeepFrozenPlain(value[i], `${label}[${i}]`, ancestors)) return false;
+      }
+      verifiedPlainFrozen.add(value);
+      return true;
+    }
+    const prototype = Object.getPrototypeOf(value);
+    if (prototype !== Object.prototype && prototype !== null) {
+      throw new Error(`${label} must contain only plain records and arrays`);
+    }
+    for (const key of Reflect.ownKeys(value)) {
+      if (typeof key !== "string") {
+        throw new Error(`${label} must not contain symbol keys`);
+      }
+      const descriptor = Object.getOwnPropertyDescriptor(value, key);
+      if (
+        descriptor === undefined ||
+        !("value" in descriptor) ||
+        !descriptor.enumerable
+      ) {
+        throw new Error(`${label}.${key} must be an enumerable data property`);
+      }
+      if (!isDeepFrozenPlain(descriptor.value, `${label}.${key}`, ancestors)) {
+        return false;
+      }
+    }
+    verifiedPlainFrozen.add(value);
+    return true;
+  } finally {
+    ancestors.delete(value);
+  }
+}
 import {
   executeAdapterWork,
   assertAdapterWorkControl,
@@ -410,14 +484,14 @@ function assertFundingSources(
       ["instanceKey", source.instanceKey],
       ["stateKey", source.stateKey],
     ] as const) canonicalString(value, `Funding source ${label}`);
-    ethers.getAddress(source.provider);
-    const asset = ethers.getAddress(source.asset);
+    const providerChecksum = cachedGetAddress(source.provider);
+    const asset = cachedGetAddress(source.asset);
     if (source.binding !== undefined) {
-      if (ethers.getAddress(source.binding.provider) !== ethers.getAddress(source.provider) ||
-          ethers.getAddress(source.binding.asset) !== asset || source.liquidityHolder === undefined || source.liquidityResourceKey === undefined) {
+      if (cachedGetAddress(source.binding.provider) !== providerChecksum ||
+          cachedGetAddress(source.binding.asset) !== asset || source.liquidityHolder === undefined || source.liquidityResourceKey === undefined) {
         throw new Error("Funding source resource binding differs");
       }
-      ethers.getAddress(source.liquidityHolder);
+      cachedGetAddress(source.liquidityHolder);
       canonicalString(source.liquidityResourceKey, "Funding liquidity resource key");
     }
     if (!assetSet.has(asset.toLowerCase())) {
@@ -458,7 +532,7 @@ function assertDerivedOffers(
   const offer = offers[0]!;
   if (
     offer.fundingId !== source.fundingId ||
-    ethers.getAddress(offer.asset) !== ethers.getAddress(source.asset) ||
+    (offer.asset !== source.asset && cachedGetAddress(offer.asset) !== cachedGetAddress(source.asset)) ||
     !ownedActionIds.includes(offer.actionAdapterId) ||
     typeof offer.maxBorrow !== "bigint" || offer.maxBorrow < 0n ||
     typeof offer.fee !== "bigint" || offer.fee < 0n ||
@@ -466,7 +540,7 @@ function assertDerivedOffers(
     offer.feeScale !== undefined && (typeof offer.feeScale !== "bigint" || offer.feeScale <= 0n) ||
     (offer.feeRate === undefined) !== (offer.feeScale === undefined) ||
     offer.feeRate !== undefined && offer.feeScale !== undefined && offer.feeRate > offer.feeScale ||
-    JSON.stringify(offer.binding) !== JSON.stringify(source.binding) ||
+    (offer.binding !== source.binding && JSON.stringify(offer.binding) !== JSON.stringify(source.binding)) ||
     offer.liquidityHolder !== source.liquidityHolder || offer.liquidityResourceKey !== source.liquidityResourceKey ||
     !Number.isFinite(offer.planningPriority) ||
     !Number.isFinite(offer.liquidityPriority)
@@ -600,7 +674,7 @@ function snapshotFundingOffers(
 ): readonly FundingOfferDescriptor[] {
   return Object.freeze(offers.map((offer) => Object.freeze({
     fundingId: canonicalString(offer.fundingId, "Funding offer fundingId"),
-    asset: ethers.getAddress(offer.asset),
+    asset: cachedGetAddress(offer.asset),
     maxBorrow: offer.maxBorrow,
     fee: offer.fee,
     ...(offer.binding === undefined ? {} : { binding: snapshotAndFreeze(offer.binding, "Funding offer binding") }),
@@ -662,15 +736,23 @@ function snapshotAndFreeze<T>(
   if (typeof value !== "object") {
     throw new Error(`${label} must contain only plain data`);
   }
+  if (verifiedPlainFrozen.has(value)) {
+    return value;
+  }
+  if (isDeepFrozenPlain(value, label, ancestors)) {
+    return value;
+  }
   if (ancestors.has(value)) {
     throw new Error(`${label} must not contain cycles`);
   }
   ancestors.add(value);
   try {
     if (Array.isArray(value)) {
-      return Object.freeze(value.map((item, index) =>
+      const frozen = Object.freeze(value.map((item, index) =>
         snapshotAndFreeze(item, `${label}[${index}]`, ancestors)
-      )) as T;
+      ));
+      verifiedPlainFrozen.add(frozen);
+      return frozen as T;
     }
     const prototype = Object.getPrototypeOf(value);
     if (prototype !== Object.prototype && prototype !== null) {
@@ -695,7 +777,9 @@ function snapshotAndFreeze<T>(
         ancestors,
       );
     }
-    return Object.freeze(snapshot) as T;
+    const frozen = Object.freeze(snapshot);
+    verifiedPlainFrozen.add(frozen);
+    return frozen as T;
   } finally {
     ancestors.delete(value);
   }
@@ -753,7 +837,7 @@ function canonicalAssets(values: readonly string[]): readonly string[] {
   if (!Array.isArray(values) || values.length === 0) {
     throw new Error("Funding runtime requires at least one asset");
   }
-  return Object.freeze([...new Set(values.map((value) => ethers.getAddress(value)))]
+  return Object.freeze([...new Set(values.map((value) => cachedGetAddress(value)))]
     .sort((left, right) => left.toLowerCase().localeCompare(right.toLowerCase())));
 }
 

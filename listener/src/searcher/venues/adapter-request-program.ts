@@ -666,9 +666,38 @@ export function fingerprintTrustedResults(
   );
 }
 
+const frozenRequestSetFingerprintCache = new WeakMap<object, string>();
+const frozenPhysicalRequestFingerprintCache = new WeakMap<object, string>();
+const frozenPhysicalRequestSetFingerprintCache = new WeakMap<object, string>();
+
+function isShallowFrozenPlainRequest(request: AdapterRequest): boolean {
+  if (!Object.isFrozen(request)) return false;
+  if (request.kind === "eth-call") {
+    return request.caller === undefined || Object.isFrozen(request.caller);
+  }
+  return request.kind === "get-code" || request.kind === "get-storage";
+}
+
 export function requestSetFingerprint(
   requests: readonly AdapterRequest[],
 ): string {
+  if (Object.isFrozen(requests)) {
+    const cached = frozenRequestSetFingerprintCache.get(requests);
+    if (cached !== undefined) return cached;
+    if (requests.every(isShallowFrozenPlainRequest)) {
+      const digest = hashCanonical(
+        requests
+          .map(requestCanonicalValue)
+          .sort((a, b) => {
+            const aId = (a as { readonly id: string }).id;
+            const bId = (b as { readonly id: string }).id;
+            return aId.localeCompare(bId);
+          }),
+      );
+      frozenRequestSetFingerprintCache.set(requests, digest);
+      return digest;
+    }
+  }
   return hashCanonical(
     requests
       .map(requestCanonicalValue)
@@ -684,6 +713,13 @@ export function requestSetFingerprint(
 export function physicalAdapterRequestFingerprint(
   request: AdapterRequest,
 ): string {
+  if (isShallowFrozenPlainRequest(request)) {
+    const cached = frozenPhysicalRequestFingerprintCache.get(request);
+    if (cached !== undefined) return cached;
+    const digest = hashCanonical(physicalRequestCanonicalValue(request));
+    frozenPhysicalRequestFingerprintCache.set(request, digest);
+    return digest;
+  }
   return hashCanonical(physicalRequestCanonicalValue(request));
 }
 
@@ -691,6 +727,17 @@ export function physicalAdapterRequestFingerprint(
 export function physicalRequestSetFingerprint(
   requests: readonly AdapterRequest[],
 ): string {
+  if (Object.isFrozen(requests)) {
+    const cached = frozenPhysicalRequestSetFingerprintCache.get(requests);
+    if (cached !== undefined) return cached;
+    if (requests.every(isShallowFrozenPlainRequest)) {
+      const digest = hashCanonical(
+        requests.map(physicalAdapterRequestFingerprint).sort(),
+      );
+      frozenPhysicalRequestSetFingerprintCache.set(requests, digest);
+      return digest;
+    }
+  }
   return hashCanonical(
     requests.map(physicalAdapterRequestFingerprint).sort(),
   );

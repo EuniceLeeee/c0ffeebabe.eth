@@ -30,6 +30,7 @@ import { compileDeclarativeValues } from "../venues/declarative-values.js";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import type { StrictSimulateRequest } from "../revm-sim-client.js";
+import { buildBlockScanEthView } from "../blockscan-eth-view.js";
 import {
   buildEffectiveMids,
   effectiveAmountReferences,
@@ -2433,5 +2434,86 @@ test("Iteration-14b: CreditBatchProbe partitions conflicting overrides, coalesce
   } finally {
     await client.closeAndDrain();
     await new Promise<void>(r => rpcServer.close(() => r()));
+  }
+});
+
+test("Iteration-15: blockscan-eth-view lossless composite Top-K pruning and huge-BigInt ratio comparison match naive full sort", () => {
+  const weth = ADDR.WETH.toLowerCase();
+  const tokA = addr(0x5501);
+  const tokB = addr(0x5502);
+  const edges: TokenEdge[] = [];
+  const mids = new Map<string, any>();
+
+  // 1. Direct WETH <-> tokA bridge so tokA has a WETH mark
+  const mkEdge = (
+    idx: number,
+    tokenIn: string,
+    tokenOut: string,
+    instanceKey: string,
+    resources?: readonly string[],
+  ): TokenEdge =>
+    Object.freeze({
+      tokenIn,
+      tokenOut,
+      adapterId: `test-adapter-${idx % 4}`,
+      target: addr(0x8000 + (idx % 200)),
+      instanceKey,
+      ...(resources ? { stateResourceKeys: Object.freeze([...resources]) } : {}),
+      executionVariantKey: `var-${idx}`,
+      canonicalEdgeId: `candidate-edge:v1:${idx.toString(16).padStart(64, "0")}`,
+      slotKind: "swap",
+      edgeKind: "swap",
+      capitalMechanism: "none",
+      leavesStandingPosition: false,
+      requiresRuntimeEvidence: false,
+    });
+
+  // 260 buys (tokA -> tokB) and 260 sells (tokB -> tokA) + composite multi-resource edges
+  // exceeding pruneThreshold = signalPairsPerToken * 4 (for K = 10, threshold = 40).
+  const bridge1 = mkEdge(1, tokA, weth, "bridge-a-weth");
+  const bridge2 = mkEdge(2, weth, tokA, "bridge-weth-a");
+  edges.push(bridge1, bridge2);
+  const hugeScale = 1n << 360n;
+  mids.set(blockScanEdgeKey(bridge1), {
+    kind: "external-swap", pool: "bridge-a-weth", edges: [bridge1], mid: 1, feeBps: 0, depthProxy: 0,
+    quoteAmountIn: hugeScale, quoteAmountOut: hugeScale,
+  });
+  mids.set(blockScanEdgeKey(bridge2), {
+    kind: "external-swap", pool: "bridge-weth-a", edges: [bridge2], mid: 1, feeBps: 0, depthProxy: 0,
+    quoteAmountIn: hugeScale, quoteAmountOut: hugeScale,
+  });
+
+  for (let i = 0; i < 120; i++) {
+    const inst = i < 5 ? "shared-top-inst" : `inst-${i}`;
+    const res = i % 17 === 0 ? [inst, "shared-composite-vault"] : undefined;
+    const buyEdge = mkEdge(100 + i, tokA, tokB, inst, res);
+    const sellEdge = mkEdge(500 + i, tokB, tokA, inst, res);
+    edges.push(buyEdge, sellEdge);
+    const buyOut = hugeScale + BigInt(i * 13 + (i % 7)) * (1n << 340n);
+    const sellOut = hugeScale + BigInt((120 - i) * 19 + (i % 5)) * (1n << 340n);
+    mids.set(blockScanEdgeKey(buyEdge), {
+      kind: "external-swap", pool: inst, edges: [buyEdge], mid: Number(buyOut) / Number(hugeScale), feeBps: 0, depthProxy: 0,
+      quoteAmountIn: hugeScale, quoteAmountOut: buyOut,
+    });
+    mids.set(blockScanEdgeKey(sellEdge), {
+      kind: "external-swap", pool: inst, edges: [sellEdge], mid: Number(sellOut) / Number(hugeScale), feeBps: 0, depthProxy: 0,
+      quoteAmountIn: hugeScale, quoteAmountOut: sellOut,
+    });
+  }
+
+  const frozenEdges = Object.freeze([...edges]);
+  for (const allowRepeatedPools of [false, true]) {
+    // Compare K=10 (triggers Top-K pruning: 120 > 40) against K=40 (full sort: 120 <= 160) prefix!
+    const pruned = buildBlockScanEthView(frozenEdges, mids, 10, allowRepeatedPools);
+    const unpruned = buildBlockScanEthView(frozenEdges, mids, 40, allowRepeatedPools);
+    const prunedTokB = pruned.signals.filter((s) => s.token === tokB);
+    const unprunedTokB = unpruned.signals.filter((s) => s.token === tokB).slice(0, 10);
+    assert.equal(prunedTokB.length, 10, `expected 10 signals on tokB (allowRepeatedPools=${allowRepeatedPools})`);
+    assert.deepEqual(
+      prunedTokB,
+      unprunedTokB,
+      `pruned Top-10 must match full-sort Top-10 bit-for-bit (allowRepeatedPools=${allowRepeatedPools})`,
+    );
+    assert.equal(pruned.comparableTokens, unpruned.comparableTokens);
   }
 });

@@ -12,8 +12,15 @@ const RUNTIME_MINIMUM_OUTPUT_ERROR = ERROR_ABI.encodeErrorResult("Error", ["runt
 
 /** Compatibility detection only. Production freezes the locally built executor
  * code at startup; a remote contract/selector is never the code authority. */
+const HOP_DIAGNOSTIC_NEEDLE = HOP_DIAGNOSTIC_SLOT.slice(2);
+const hopDiagnosticsSupportCache = new Map<string, boolean>();
 export function supportsHopDiagnostics(code: string): boolean {
-  return code.toLowerCase().includes(HOP_DIAGNOSTIC_SLOT.slice(2));
+  const cached = hopDiagnosticsSupportCache.get(code);
+  if (cached !== undefined) return cached;
+  const supported = code.toLowerCase().includes(HOP_DIAGNOSTIC_NEEDLE);
+  if (hopDiagnosticsSupportCache.size >= 64) hopDiagnosticsSupportCache.clear();
+  hopDiagnosticsSupportCache.set(code, supported);
+  return supported;
 }
 
 export interface DirectRevertEvidence {

@@ -71,14 +71,20 @@ function readDataOffsetFromBytes(head: number, bytes: Uint8Array): number {
   const offset=Number(BigInt(hexlify(bytes.slice(head,head+32))));
   const start=4+offset+32;if(!Number.isSafeInteger(start)||start<36||start>bytes.length)fail("callback payload bounds");return start;
 }
+const ETH_CALL_REQUIREMENTS = Object.freeze({ transports: Object.freeze(["eth-call" as const]) });
+const HEX_DATA_RE = /^0x(?:[0-9a-fA-F]{2})*$/;
+function fastBytes(data: string): Uint8Array {
+  if (HEX_DATA_RE.test(data)) return Buffer.from(data.slice(2), "hex");
+  return getBytes(data);
+}
 function readRequest(read:SelectorFundingRead,id:string,env:Record<string,unknown>):AdapterRequest {
-  return {id,kind:"eth-call",...selectorFundingReadCall(read,env),completion:"return-data"};
+  return Object.freeze({id,kind:"eth-call" as const,...selectorFundingReadCall(read,env),completion:"return-data" as const});
 }
 function env(source:SelectorFundingSource):Record<string,unknown> {return {provider:source.provider,tokenIn:source.asset,args:source.binding.arguments??[]};}
 function feeReadId(source:SelectorFundingSource,index:number){return `${source.fundingId}:fee:${index}`;}
-function validateBinding(binding:FundingExecutionBinding,definition:SelectorNativeFundingDefinition,canonicalSig:string):FundingExecutionBinding {
+function validateBinding(binding:FundingExecutionBinding,definition:SelectorNativeFundingDefinition,canonicalSig:string,expectedFamilyId:string):FundingExecutionBinding {
   if(!binding || address(binding.provider)==="0x0000000000000000000000000000000000000000" || binding.tokenId!==undefined)fail("ERC20 funding resource binding required");
-  if(selectorNativeFundingFamilyId(binding)!==selectorNativeFundingFamilyId(definition))fail("binding selector/ABI differs");
+  if(selectorNativeFundingFamilyId(binding)!==expectedFamilyId)fail("binding selector/ABI differs");
   if(selectorFundingInstanceKey(binding)!==selectorFundingInstanceKey({...binding,
     immutableParameters:selectorFundingImmutableParameters(definition,binding.arguments??[])}))fail("bound ABI arguments differ from instance key");
   return freezeFundingData({...binding,provider:address(binding.provider),asset:address(binding.asset),signature:canonicalSig,selector:binding.selector.toLowerCase()});
@@ -92,9 +98,11 @@ export function compileSelectorNativeFundingFamily(raw:unknown):FundingFamilyPlu
   const outgoingHead=prepareDataOffsetHead(entryFn,projection.childrenIndex);
   const liqFnSighash=FunctionFragment.from(definition.funding.liquidity.signature).format("sighash");
   const sourceByFrozenBinding=new WeakMap<object,SelectorFundingSource>();
+  const requestsByFrozenSource=new WeakMap<object,readonly AdapterRequest[]>();
+  const bindingJsonByBinding=new WeakMap<object,string>();
   const sourceByBindingJson=new Map<string,SelectorFundingSource>();
   const computeSource=(rawBinding:FundingExecutionBinding):SelectorFundingSource=>{
-    const binding=validateBinding(rawBinding,definition,canonicalEntrySig),instance=selectorFundingInstanceKey(binding);
+    const binding=validateBinding(rawBinding,definition,canonicalEntrySig,id),instance=selectorFundingInstanceKey(binding);
     const environment={provider:binding.provider,tokenIn:binding.asset,args:binding.arguments??[]};
     const read=selectorFundingReadCall(definition.funding.liquidity,environment);
     // The supported liquidity primitive is a declared ERC20 holder balance.
@@ -153,7 +161,7 @@ export function compileSelectorNativeFundingFamily(raw:unknown):FundingFamilyPlu
       const execAddr=address(executor);
       const environment={provider:binding.provider,tokenIn:binding.asset,args:binding.arguments??[],executor:execAddr,amountIn:node.amount,fee,children:"0x"};
       const expected=cbAbi.encodeFunctionData(cbFn,definition.execution.callback.args.map(x=>selectorFundingValue(x,environment)));
-      const prefix=getBytes(expected),incoming=readDataOffsetFromBytes(cbHead,prefix);
+      const prefix=fastBytes(expected),incoming=readDataOffsetFromBytes(cbHead,prefix);
       // Authenticate ABI selector, all array heads/lengths and the borrowed asset,
       // amount and fee before invoking any child. VM authenticates sender/payload.
       const guard=new RuntimeAmountProgram().calldata(1,0).constant(2,224n).math("shr",1,1,2).constant(2,BigInt(cbFn.selector)).equal(1,2);
@@ -163,7 +171,7 @@ export function compileSelectorNativeFundingFamily(raw:unknown):FundingFamilyPlu
         guard.calldata(1,offset).constant(2,word).equal(1,2);
       }
       const payload=concatBytes(runtimeProgramScript(guard.bytes()),children);
-      const emptyEntry=getBytes(entryAbi.encodeFunctionData(entryFn,selectorFundingCallArguments(definition,environment)));
+      const emptyEntry=fastBytes(entryAbi.encodeFunctionData(entryFn,selectorFundingCallArguments(definition,environment)));
       const emptyOutgoing=readDataOffsetFromBytes(outgoingHead,emptyEntry);
       let dataBytes:Uint8Array;
       let outgoing:number;
@@ -178,19 +186,32 @@ export function compileSelectorNativeFundingFamily(raw:unknown):FundingFamilyPlu
         outgoing=emptyOutgoing;
       }else{
         const data=entryAbi.encodeFunctionData(entryFn,selectorFundingCallArguments(definition,{...environment,children:hexlify(payload)}));
-        dataBytes=getBytes(data);
+        dataBytes=fastBytes(data);
         outgoing=readDataOffsetFromBytes(outgoingHead,dataBytes);
       }
       return runtimeProgramScript(new RuntimeAmountProgram().diagnosticHop(0,keccak256(payload)).call(binding.provider,dataBytes,{callback:{incomingOffset:incoming,outgoingOffset:outgoing}}).bytes());
     },
     matchTrace(_target,selector){return selector.toLowerCase()===definition.selector;},
   };
+  const requestsForSource=(source:SelectorFundingSource):readonly AdapterRequest[]=>{
+    if(Object.isFrozen(source)){
+      const cached=requestsByFrozenSource.get(source);
+      if(cached)return cached;
+    }
+    const validated=sourceFor(source.binding);
+    const built=Object.freeze([readRequest(definition.funding.liquidity,`${source.fundingId}:balance`,env(source)),
+      ...(definition.funding.fee.kind==="rate"?[readRequest(definition.funding.fee.reads[0]!,feeReadId(source,0),env(source))]:[])]);
+    if(Object.isFrozen(source)&&validated.fundingId===source.fundingId&&validated.provider===source.provider&&validated.asset===source.asset){
+      requestsByFrozenSource.set(source,built);
+    }
+    return built;
+  };
   const program={
-    requirements:()=>({transports:["eth-call" as const]}),
-    buildRequests({sources}:FundingLiquidityProgramInput<SelectorFundingSource>){return sources.flatMap(source=>{
-      sourceFor(source.binding);return [readRequest(definition.funding.liquidity,`${source.fundingId}:balance`,env(source)),
-        ...(definition.funding.fee.kind==="rate"?[readRequest(definition.funding.fee.reads[0]!,feeReadId(source,0),env(source))]:[])];
-    });},
+    requirements:()=>ETH_CALL_REQUIREMENTS,
+    buildRequests({sources}:FundingLiquidityProgramInput<SelectorFundingSource>){
+      if(sources.length===1)return requestsForSource(sources[0]!);
+      return sources.flatMap(requestsForSource);
+    },
     buildDependentProgram({programInput,completedRound,initialResults,priorEvidence}:{programInput:FundingLiquidityProgramInput<SelectorFundingSource>;completedRound:number;initialResults:readonly AdapterRequestResult[];priorEvidence:readonly unknown[]}){
       if(definition.funding.fee.kind!=="rate" || completedRound+1>=definition.funding.fee.reads.length)return null;
       const indexed=indexResults(collectRequestProgramResults(initialResults,priorEvidence)), index=completedRound+1;
@@ -224,9 +245,9 @@ export function compileSelectorNativeFundingFamily(raw:unknown):FundingFamilyPlu
     funding:{liquidity:{
       sources(assets:readonly string[],bindings?:readonly FundingExecutionBinding[]){
         if(!bindings?.length)fail("Ready must retain selector/provider resource bindings");
-        const allowed=new Set(assets.map(address)),sources=new Map<string,SelectorFundingSource>();
-        for(const binding of bindings!){const source=sourceFor(binding);if(allowed.has(source.asset))sources.set(source.fundingId,source);}
-        if([...allowed].some(asset=>![...sources.values()].some(s=>s.asset===asset)))fail("Ready omitted requested funding asset");
+        const allowed=new Set(assets.map(address)),sources=new Map<string,SelectorFundingSource>(),covered=new Set<string>();
+        for(const binding of bindings!){const source=sourceFor(binding);if(allowed.has(source.asset)){sources.set(source.fundingId,source);covered.add(source.asset);}}
+        if(covered.size!==allowed.size)fail("Ready omitted requested funding asset");
         return freezeFundingData([...sources.values()].sort((a,b)=>a.fundingId.localeCompare(b.fundingId)));
       },program,
       deriveOffers({evidence,sources}:{evidence:FundingEvidence;sources:readonly SelectorFundingSource[]}){
@@ -242,8 +263,8 @@ export function compileSelectorNativeFundingFamily(raw:unknown):FundingFamilyPlu
         const nodes=children.flatMap(child=>child.nodes),seen=(node:ResolvedPlanNode):void=>{if(node.params.fundingResourceKey===source.liquidityResourceKey)fail("same physical liquidity cannot be borrowed twice in one envelope");node.children.forEach(seen);};nodes.forEach(seen);
         const debt=amount+selectorFundingFee(offer,amount);fundingUint(debt+minProfit,"repayment and profit floor");
         const tail=repaymentForSource(source,offer,amount),guard:ResolvedPlanNode={adapterId:"assert-balance",target:offer.asset,tokenIn:offer.asset,tokenOut:offer.asset,amount:debt+minProfit,params:{},children:[]};
-        let bindingJson=(source.binding as { readonly __json?: string }).__json;
-        if(bindingJson===undefined){bindingJson=JSON.stringify(source.binding);if(sourceByBindingJson.size>=2048)sourceByBindingJson.clear();sourceByBindingJson.set(bindingJson,source);}
+        let bindingJson=bindingJsonByBinding.get(source.binding);
+        if(bindingJson===undefined){bindingJson=JSON.stringify(source.binding);bindingJsonByBinding.set(source.binding,bindingJson);if(sourceByBindingJson.size>=2048)sourceByBindingJson.clear();sourceByBindingJson.set(bindingJson,source);}
         return freezeFundingData({requirements:children.flatMap(c=>c.requirements),nodes:[{adapterId:actionId,target:source.provider,tokenIn:offer.asset,tokenOut:offer.asset,amount,
           params:{fundingBinding:bindingJson,fundingId:source.fundingId,fundingResourceKey:source.liquidityResourceKey,fee:offer.fee,feeRate:offer.feeRate??0n,feeScale:offer.feeScale??1n},
           children:[...nodes,guard,...tail.nodes]}]});
