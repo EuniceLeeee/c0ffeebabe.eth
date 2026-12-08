@@ -887,6 +887,7 @@ export function createBlockScanPriceRuntime(input: {
   blockScanRuntimeAbort: AbortController;
   blockScanRethTransportScheduler?: RethTransportScheduler;
   blockScanCfg: BlockScanCoreConfig | undefined;
+  skipEffectiveEthView?: boolean;
   isPoolSimRejected: (edge: TokenEdge) => boolean;
   poolSimRejectVersion?: () => number;
   startupExecutionPreflight?: Pick<StartupExecutionPreflight, "run" | "reset"> &
@@ -1476,7 +1477,7 @@ export function createBlockScanPriceRuntime(input: {
           }
         },
     strictExactQuoteCache,
-    blockScanCfg === undefined
+    blockScanCfg === undefined || input.skipEffectiveEthView === true
       ? undefined
       : (pricing) => {
           const start = Date.now();
@@ -3512,6 +3513,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     blockScanRuntimeAbort,
     blockScanRethTransportScheduler,
     blockScanCfg,
+    skipEffectiveEthView: priceWarmOnly,
     recordPricing: (publication) => {
       if (publication.snapshot.effectiveMids?.complete) {
         syncRadarQuotedEdges(publication.snapshot.effectiveMids);
@@ -3964,16 +3966,16 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
                   entryTokens: flashEntryTokens,
                   ownsPaidVariant: (edge, variant) =>
                     strictRuntimeRoot.ownsSqlMarketVariant(edge, variant),
-                  ...(acceptanceResume !== undefined
+                  ...(effectiveChangedSelectors !== undefined
                     ? {
                         retainUnquotedUnchangedEdge: (edge: TokenEdge) => {
-                          if (acceptanceResume.changedSelectors.size === 0) return true;
+                          if (effectiveChangedSelectors.size === 0) return true;
                           const adapterLower = edge.adapterId.toLowerCase();
                           const selMatch = /^execution:(0x[0-9a-f]{8}):/i.exec(adapterLower)?.[1];
                           return !(
-                            acceptanceResume.changedSelectors.has(adapterLower) ||
+                            effectiveChangedSelectors.has(adapterLower) ||
                             (selMatch !== undefined &&
-                              acceptanceResume.changedSelectors.has(selMatch))
+                              effectiveChangedSelectors.has(selMatch))
                           );
                         },
                       }
@@ -4729,7 +4731,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
         const needsSameAnchorRefresh =
           (pendingFreshStartupDirections?.size ?? 0) > 0 ||
           (pendingExtraTouchedStateKeys?.size ?? 0) > 0 ||
-          acceptanceForceBaselineRefresh;
+          (priceWarmOnly && acceptanceForceBaselineRefresh);
         if (!needsSameAnchorRefresh) {
           if (restoredVerifiedQuotedCount > 0) {
             console.log(

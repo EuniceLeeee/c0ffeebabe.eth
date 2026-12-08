@@ -30,7 +30,9 @@ import {
   PRODUCTION_BOTVM_OWNER,
   PRODUCTION_STARTUP_PREWARM_BUDGET_MS,
   buildKeylessDryRunBaseSettings,
+  parseDisabledSelectors,
   resolveContinuationPinnedDiscoveryToBlock,
+  resolveDisabledSelectorEnvOverrides,
   seedStartupPackageBindingsAndCaches,
 } from './production-startup-package.mjs';
 
@@ -97,6 +99,7 @@ export function parseCliArgs(args) {
   let resumePrices = '0';
   let profitMode = 'positive-ev';
   let wethInput = '0.02';
+  let disableSelectors = Object.freeze([]);
 
   const seen = new Set();
   for (let i = 0; i < args.length; i++) {
@@ -128,6 +131,10 @@ export function parseCliArgs(args) {
     } else if (key === '--weth-input') {
       wethInput = args[++i];
       assert(typeof wethInput === 'string' && /^\d+(?:\.\d{1,18})?$/.test(wethInput), 'invalid --weth-input');
+    } else if (key === '--disable-selectors') {
+      const val = args[++i];
+      assert(typeof val === 'string' && val.trim().length > 0, 'invalid --disable-selectors');
+      disableSelectors = parseDisabledSelectors(val);
     } else {
       throw new Error(`unknown option: ${key}`);
     }
@@ -143,6 +150,7 @@ export function parseCliArgs(args) {
     resumePrices,
     profitMode,
     wethInput,
+    disableSelectors,
   });
 }
 
@@ -469,13 +477,17 @@ export async function runPreflight(options) {
   assertNoRunningSearcherMain('/proc');
   const rpcUrl = readRpcUrlSafe(options.rpcFile);
   const currentHead = await fetchChainHead(rpcUrl);
+  const cliDisabledEnv = resolveDisabledSelectorEnvOverrides(
+    options.venuesRoot,
+    options.disableSelectors,
+  );
   const acceptanceInputs = resolveUnifiedAcceptanceRuntimeInputs({
     venuesRoot: options.venuesRoot,
     acceptanceRoot: options.acceptanceRoot,
     currentHead,
     // Keyless dry-run: every adapted family runs (unless disabled + FAIL or explicitly overridden to 0); receipt problems are warnings.
     enforcement: 'advisory',
-    environment: process.env,
+    environment: { ...process.env, ...cliDisabledEnv },
   });
   const diskTarget = existingParentDir(options.runsDir);
   const disk = statfsSync(diskTarget);
@@ -500,6 +512,7 @@ export async function runPreflight(options) {
       activeSelectors: acceptanceInputs.activeSelectors,
       creditSelectors: acceptanceInputs.creditSelectors,
       infraSelectors: acceptanceInputs.infraSelectors,
+      cliDisabledSelectors: options.disableSelectors ?? [],
       disabledConversionFamilies: acceptanceInputs.disabledSelectors.length,
       acceptanceEnforcement: acceptanceInputs.enforcement,
       acceptanceViolations: acceptanceInputs.acceptanceViolations?.length ?? 0,
@@ -547,6 +560,7 @@ async function runStart(options) {
       activeSelectors: acceptanceInputs.activeSelectors,
       creditSelectors: acceptanceInputs.creditSelectors,
       infraSelectors: acceptanceInputs.infraSelectors,
+      cliDisabledSelectors: options.disableSelectors ?? [],
       disabledConversionFamilies: acceptanceInputs.disabledSelectors.length,
       acceptanceEnforcement: acceptanceInputs.enforcement,
       acceptanceViolations: acceptanceInputs.acceptanceViolations ?? [],

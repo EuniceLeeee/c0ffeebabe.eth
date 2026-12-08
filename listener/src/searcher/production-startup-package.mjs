@@ -14,6 +14,7 @@ import {
 import { dirname, join, resolve } from "node:path";
 import { deserialize } from "node:v8";
 import {
+  ACCEPTANCE_MAX_LAUNCH_AGE_BLOCKS,
   assertProtocolAcceptanceLaunchReady,
   DEFAULT_PROTOCOL_ACCEPTANCE_ROOT,
   discoverAdaptedSelectorFamilies,
@@ -131,6 +132,7 @@ export function buildSealedLiveSettings(overrides = {}) {
     SEARCHER_SUBMIT: "1",
     SEARCHER_BLOCKSCAN_SUBMIT: "1",
     SEARCHER_DRY_RUN_BOTVM_CODE_OVERRIDE: "0",
+    SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER: "0",
     MEV_LIVE_MAX_WALLET_ETH: PRODUCTION_MAX_WALLET_ETH,
     SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_ENABLED: "1",
     ...overrides,
@@ -230,10 +232,93 @@ export function buildKeylessDryRunBaseSettings({
 }
 
 /**
+ * Parse a comma-separated string or string iterable of selector/family tokens to delist via CLI
+ * (accepts `0x12345678`, `12345678`, `execution:0x12345678:...`, or `SEARCHER_FAMILY_*_ENABLED`).
+ */
+export function parseDisabledSelectors(raw) {
+  if (raw === undefined || raw === null || raw === "") return Object.freeze([]);
+  const items =
+    typeof raw === "string"
+      ? raw.split(",")
+      : Array.isArray(raw) || typeof raw[Symbol.iterator] === "function"
+        ? [...raw]
+        : [];
+  const out = new Set();
+  for (const part of items) {
+    const trimmed = String(part).trim();
+    if (!trimmed) continue;
+    if (/^SEARCHER_FAMILY_[A-Z0-9_]+_ENABLED$/.test(trimmed)) {
+      out.add(trimmed);
+      continue;
+    }
+    const lower = trimmed.toLowerCase();
+    const execMatch = /^execution:(0x[0-9a-f]{8})(?::|$)/.exec(lower);
+    if (execMatch) {
+      out.add(execMatch[1]);
+      continue;
+    }
+    if (/^0x[0-9a-f]{8}$/.test(lower)) {
+      out.add(lower);
+      continue;
+    }
+    if (/^[0-9a-f]{8}$/.test(lower)) {
+      out.add(`0x${lower}`);
+      continue;
+    }
+    throw new Error(`Invalid selector in --disable-selectors: ${part}`);
+  }
+  return Object.freeze([...out].sort());
+}
+
+export function resolveDisabledSelectorEnvOverrides(venuesRoot, disabledSelectors) {
+  const tokens = parseDisabledSelectors(disabledSelectors);
+  if (tokens.length === 0) return Object.freeze({});
+  const tokenSet = new Set(tokens);
+  const resolvedVenuesRoot = resolve(venuesRoot);
+  const envOverrides = {};
+  for (const token of tokenSet) {
+    if (token.startsWith("SEARCHER_FAMILY_")) {
+      envOverrides[token] = "0";
+    }
+  }
+  if (existsSync(resolvedVenuesRoot)) {
+    for (const entry of readdirSync(resolvedVenuesRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory() || !/^selector-[0-9a-f]{8}-family$/.test(entry.name)) continue;
+      const hex = entry.name.slice(9, 17);
+      const selector = `0x${hex.toLowerCase()}`;
+      const defPath = join(resolvedVenuesRoot, entry.name, `selector-${hex}.json`);
+      const def = existsSync(defPath) ? JSON.parse(readFileSync(defPath, "utf8")) : null;
+      const act = def?.activation ?? def?.production?.activation;
+      const envKey =
+        typeof act?.envKey === "string"
+          ? act.envKey
+          : `SEARCHER_FAMILY_SELECTOR_${hex.toUpperCase()}_ENABLED`;
+      if (tokenSet.has(selector) || tokenSet.has(envKey)) {
+        envOverrides[envKey] = "0";
+      }
+    }
+  }
+  for (const token of tokenSet) {
+    if (/^0x[0-9a-f]{8}$/.test(token)) {
+      const fallbackKey = `SEARCHER_FAMILY_SELECTOR_${token.slice(2).toUpperCase()}_ENABLED`;
+      if (!Object.values(envOverrides).length || !(fallbackKey in envOverrides)) {
+        // Ensure bare 0x######## without custom envKey is also explicitly zeroed if no custom envKey matched.
+        const alreadyMapped = existsSync(
+          join(resolvedVenuesRoot, `selector-${token.slice(2)}-family`),
+        );
+        if (!alreadyMapped) envOverrides[fallbackKey] = "0";
+      }
+    }
+  }
+  return Object.freeze(envOverrides);
+}
+
+/**
  * Derive family activation flags aligned 1:1 with the sealed startup package:
  * - swap/protocol: enabled iff PASS in protocol-acceptance-receipt.json with matching semanticDigest
  * - credit: disabled ("0") in startup package parity
  * - funding: retains manifest activation default
+ * - disabledSelectors: explicit CLI delisting overrides (`--disable-selectors`) always force `"0"`
  * Falls back to adapted manifest activation only when enforceLaunchReady=false and no receipt exists on disk.
  */
 export function resolveSealedPackageFamilyActivation({
@@ -243,8 +328,10 @@ export function resolveSealedPackageFamilyActivation({
   currentHead,
   enforceLaunchReady = false,
   environment = {},
+  disabledSelectors = [],
 }) {
   const resolvedVenuesRoot = resolve(venuesRoot);
+  const disabledTokens = new Set(parseDisabledSelectors(disabledSelectors));
   const effectiveReceiptPath = receiptPath
     ? resolve(receiptPath)
     : resolveAcceptanceLayout(acceptanceRoot).receiptFile;
@@ -278,6 +365,11 @@ export function resolveSealedPackageFamilyActivation({
       typeof act?.envKey === "string"
         ? act.envKey
         : `SEARCHER_FAMILY_SELECTOR_${hex.toUpperCase()}_ENABLED`;
+
+    if (disabledTokens.has(selector) || disabledTokens.has(envKey)) {
+      familyEnv[envKey] = "0";
+      continue;
+    }
 
     if (!enforceLaunchReady && (environment[envKey] === "0" || environment[envKey] === "1")) {
       familyEnv[envKey] = environment[envKey];
@@ -388,6 +480,9 @@ export function applyReplayStartupEnvFromPackage({
   maxHops,
   venuesRoot,
   acceptanceRoot = env.SEARCHER_PROTOCOL_ACCEPTANCE_ROOT ?? DEFAULT_PROTOCOL_ACCEPTANCE_ROOT,
+  disabledSelectors = [],
+  packageFamilyEnv,
+  startupRevertFilter,
 }) {
   const prefixConcurrencyOverrides = isPrefixReplay
     ? {
@@ -412,6 +507,7 @@ export function applyReplayStartupEnvFromPackage({
     profitMode,
     wethInput,
     overrides: {
+      SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER: startupRevertFilter ?? "0",
       ...prefixConcurrencyOverrides,
       ...replayOfflineBudgetDefaults,
     },
@@ -448,14 +544,27 @@ export function applyReplayStartupEnvFromPackage({
     env.SEARCHER_BLOCKSCAN_MAX_HOPS = String(maxHops);
   }
 
+  const disabledOverrides = resolveDisabledSelectorEnvOverrides(venuesRoot, disabledSelectors);
+  if (packageFamilyEnv && typeof packageFamilyEnv === "object") {
+    for (const [key, value] of Object.entries(packageFamilyEnv)) {
+      if (value === "0" || value === "1") {
+        env[key] ??= value;
+      }
+    }
+  }
+
   const activation = resolveSealedPackageFamilyActivation({
     venuesRoot,
     acceptanceRoot,
     enforceLaunchReady: false,
     environment: env,
+    disabledSelectors,
   });
   for (const [key, value] of Object.entries(activation.familyEnv)) {
     env[key] ??= value;
+  }
+  for (const [key, value] of Object.entries(disabledOverrides)) {
+    env[key] = value;
   }
   return activation;
 }
@@ -619,9 +728,346 @@ export function resolveContinuationPinnedDiscoveryToBlock(continuationDir) {
   const graphId = baseline?.pricing?.raw?.graph?.id;
   const match =
     typeof graphId === "string" ? graphId.match(/^blockscan:sql-edges:(\d+):/) : null;
-  if (!match) return null;
-  const block = Number(match[1]);
-  return Number.isSafeInteger(block) && block > 0 ? block : null;
+  if (match) {
+    const block = Number(match[1]);
+    if (Number.isSafeInteger(block) && block > 0) return block;
+  }
+  const rawSourceBlock = baseline?.pricing?.raw?.sourceBlock;
+  return Number.isSafeInteger(rawSourceBlock) && rawSourceBlock > 0 ? rawSourceBlock : null;
+}
+
+function readContinuationBoundsFast(
+  continuationDir,
+  hintedBaselineBlock = null,
+  anchorBlock = null,
+) {
+  try {
+    const currentPath = join(continuationDir, "current.bin");
+    if (!existsSync(currentPath)) return null;
+    const current = decodeContinuationEnvelope(currentPath);
+    const ptr = current?.pointer;
+    if (current?.version !== 2 || !ptr?.baseline?.file) return null;
+    const baselinePath = join(continuationDir, ptr.baseline.file);
+    if (!existsSync(baselinePath)) return null;
+
+    let headBlock = null;
+    if (ptr.head?.file) {
+      const headPath = join(continuationDir, ptr.head.file);
+      if (!existsSync(headPath)) return null;
+      const headRec = decodeContinuationEnvelope(headPath);
+      const recBlock =
+        headRec?.delta?.pricing?.effectiveMids?.source?.number ?? headRec?.delta?.source?.number;
+      if (Number.isSafeInteger(recBlock) && recBlock > 0) {
+        headBlock = recBlock;
+      }
+    }
+
+    const canTrustHint =
+      Number.isSafeInteger(hintedBaselineBlock) &&
+      hintedBaselineBlock > 0 &&
+      (anchorBlock === null || hintedBaselineBlock <= anchorBlock);
+    let baselineBlock = canTrustHint ? hintedBaselineBlock : null;
+    let pinnedDiscoveryToBlock = null;
+    if (baselineBlock === null) {
+      const baseData = decodeContinuationEnvelope(baselinePath);
+      baselineBlock =
+        baseData?.pricing?.pricing?.effectiveMids?.source?.number ??
+        baseData?.pricing?.pricing?.sourceBlock ??
+        baseData?.pricing?.raw?.sourceBlock ??
+        null;
+      const graphId = baseData?.pricing?.raw?.graph?.id;
+      const m = typeof graphId === "string" ? graphId.match(/^blockscan:sql-edges:(\d+):/) : null;
+      pinnedDiscoveryToBlock = m
+        ? Number(m[1])
+        : (baseData?.pricing?.raw?.sourceBlock ?? null);
+    }
+    if (!Number.isSafeInteger(baselineBlock) || baselineBlock <= 0) return null;
+    return {
+      baselineBlock,
+      headBlock: headBlock ?? baselineBlock,
+      pinnedDiscoveryToBlock:
+        Number.isSafeInteger(pinnedDiscoveryToBlock) && pinnedDiscoveryToBlock > 0
+          ? pinnedDiscoveryToBlock
+          : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function readVenueFamilyMetaList(venuesRoot) {
+  if (!venuesRoot) return null;
+  const resolvedRoot = resolve(venuesRoot);
+  if (!existsSync(resolvedRoot)) return null;
+  const list = [];
+  for (const entry of readdirSync(resolvedRoot, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !/^selector-[0-9a-f]{8}-family$/.test(entry.name)) continue;
+    const hex = entry.name.slice(9, 17);
+    const defPath = join(resolvedRoot, entry.name, `selector-${hex}.json`);
+    if (!existsSync(defPath)) continue;
+    try {
+      const def = JSON.parse(readFileSync(defPath, "utf8"));
+      const act = def?.activation ?? def?.production?.activation;
+      const envKey =
+        typeof act?.envKey === "string"
+          ? act.envKey
+          : `SEARCHER_FAMILY_SELECTOR_${hex.toUpperCase()}_ENABLED`;
+      list.push({ selector: `0x${hex.toLowerCase()}`, domain: def?.domain, envKey });
+    } catch {
+      // Ignore malformed manifest in partial fixture.
+    }
+  }
+  return list.length > 0 ? list : null;
+}
+
+function extractFamilyEnvAndActiveCount(configObj, venueMetaList = null) {
+  const familyEnv = {};
+  let activeEnvCount = 0;
+  for (const [key, value] of Object.entries(configObj ?? {})) {
+    if (/^SEARCHER_FAMILY_[A-Z0-9_]+_ENABLED$/.test(key) && (value === "0" || value === "1")) {
+      familyEnv[key] = value;
+      if (value === "1" && !/_FLASH_ENABLED$/.test(key)) {
+        activeEnvCount++;
+      }
+    }
+  }
+  if (venueMetaList) {
+    let activeSelectorCount = 0;
+    for (const item of venueMetaList) {
+      if (item.domain === "funding") continue;
+      if (familyEnv[item.envKey] === "1") activeSelectorCount++;
+    }
+    return { familyEnv, activeFamilyCount: activeSelectorCount };
+  }
+  return { familyEnv, activeFamilyCount: activeEnvCount };
+}
+
+/**
+ * Resolve the best matching startup package + its corresponding warm price table covering `anchorBlock`.
+ * Priority:
+ *   1. Recent Live & DryRun runs whose price continuation covers `anchorBlock` (`baselineBlock <= anchorBlock`),
+ *      preferring the package with MORE active/listed protocols (`activeFamilyCount` descending), then recency;
+ *   2. Canonical acceptance startup package (`/opt/mev-cloud/protocol-acceptance/tables/edges` +
+ *      `/opt/mev-cloud/protocol-acceptance/tables/prices/live-state`) when its price table covers `anchorBlock`.
+ */
+export function resolvePreferredStartupPackageBinding({
+  repoRoot,
+  venuesRoot,
+  acceptanceRoot = DEFAULT_PROTOCOL_ACCEPTANCE_ROOT,
+  anchorBlock,
+  strictCutoff = false,
+  maxAgeBlocks = ACCEPTANCE_MAX_LAUNCH_AGE_BLOCKS,
+  dryRunRunsRoot = repoRoot ? join(repoRoot, "logs/unified-dryrun-runs") : null,
+  liveRunsRoot = "/opt/mev-cloud/manual-live/runs",
+  liveContinuationDir = PRODUCTION_LIVE_CONTINUATION_DIR,
+}) {
+  const candidates = [];
+  const venueMetaList = readVenueFamilyMetaList(venuesRoot);
+
+  const checkEdgesDirUsable = (edgesDir) => {
+    try {
+      const sqlFile = join(edgesDir, "sql-live-input.json");
+      if (!existsSync(sqlFile)) return null;
+      const doc = JSON.parse(readFileSync(sqlFile, "utf8"));
+      const toBlock = doc?.swaps?.toBlock;
+      if (!Number.isSafeInteger(toBlock) || toBlock <= 0) return null;
+      if (strictCutoff && toBlock > anchorBlock) return null;
+      return { sqlFile, toBlock };
+    } catch {
+      return null;
+    }
+  };
+
+  // 1. Inspect recent unified-acceptance-dryrun package + its price-continuation table
+  if (dryRunRunsRoot && existsSync(dryRunRunsRoot)) {
+    try {
+      const contDir = join(dryRunRunsRoot, "price-continuation");
+      const runNames = readdirSync(dryRunRunsRoot, { withFileTypes: true })
+        .filter((d) => d.isDirectory() && d.name.startsWith("dryrun-"))
+        .map((d) => d.name)
+        .sort();
+      const latestRunName = runNames.at(-1);
+      if (latestRunName && existsSync(join(contDir, "current.bin"))) {
+        const latestRunDir = join(dryRunRunsRoot, latestRunName);
+        const manifest = readJsonSafe(join(latestRunDir, "run-manifest.json"));
+        const progress = readJsonSafe(join(latestRunDir, "progress.json"));
+        const sqlInputPath = manifest?.config?.SEARCHER_SQL_LIVE_INPUT_PATH;
+        const edgesDir = typeof sqlInputPath === "string" ? dirname(sqlInputPath) : null;
+        const edgesMeta = edgesDir ? checkEdgesDirUsable(edgesDir) : null;
+        if (manifest?.config && edgesMeta) {
+          const hintedBaseline = progress?.pricePublication?.sourceBlock ?? null;
+          const bounds = readContinuationBoundsFast(contDir, hintedBaseline, anchorBlock);
+          if (
+            bounds &&
+            bounds.baselineBlock <= anchorBlock &&
+            anchorBlock - bounds.baselineBlock <= maxAgeBlocks
+          ) {
+            const { familyEnv, activeFamilyCount } = extractFamilyEnvAndActiveCount(
+              manifest.config,
+              venueMetaList,
+            );
+            const disc = Number(manifest.config.SEARCHER_DISCOVERY_TO_BLOCK ?? 0);
+            candidates.push({
+              tier: 1,
+              kind: "recent-dryrun",
+              label: latestRunName,
+              edgesDir,
+              continuationDir: contDir,
+              bindingsCacheFile: existsSync(join(latestRunDir, "program-bindings-cache.json"))
+                ? join(latestRunDir, "program-bindings-cache.json")
+                : null,
+              topologyCacheFile: existsSync(join(contDir, "topology-fold-cache.json"))
+                ? join(contDir, "topology-fold-cache.json")
+                : null,
+              familyEnv,
+              activeFamilyCount,
+              startupRevertFilter:
+                manifest.config.SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER ?? "1",
+              discoveryToBlock:
+                Number.isSafeInteger(disc) && disc > 0
+                  ? disc
+                  : bounds.pinnedDiscoveryToBlock,
+              baselineBlock: bounds.baselineBlock,
+              headBlock: bounds.headBlock,
+            });
+          }
+        }
+      }
+    } catch {
+      // Ignore unreadable dryrun directory.
+    }
+  }
+
+  // 2. Inspect recent manual-live run package + its continuation price table (when accessible)
+  if (liveRunsRoot && existsSync(liveRunsRoot)) {
+    try {
+      const liveNames = readdirSync(liveRunsRoot, { withFileTypes: true })
+        .filter((d) => d.isDirectory() && d.name.startsWith("live-"))
+        .map((d) => d.name)
+        .sort();
+      for (const liveName of liveNames.slice(-3).reverse()) {
+        const liveRunDir = join(liveRunsRoot, liveName);
+        const liveCfg = readJsonSafe(join(liveRunDir, "config.json"));
+        if (!liveCfg) continue;
+        const sqlInputPath = liveCfg.SEARCHER_SQL_LIVE_INPUT_PATH;
+        const edgesDir = typeof sqlInputPath === "string" ? dirname(sqlInputPath) : null;
+        const edgesMeta = edgesDir ? checkEdgesDirUsable(edgesDir) : null;
+        if (!edgesMeta) continue;
+        const candidateContDirs = [
+          liveCfg.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR,
+          join(liveRunDir, "continuation"),
+          liveContinuationDir,
+        ].filter((p) => typeof p === "string" && p.length > 0);
+        let chosenCont = null;
+        let chosenBounds = null;
+        for (const cDir of candidateContDirs) {
+          const b = readContinuationBoundsFast(cDir, null, anchorBlock);
+          if (
+            b &&
+            b.baselineBlock <= anchorBlock &&
+            anchorBlock - b.baselineBlock <= maxAgeBlocks
+          ) {
+            chosenCont = cDir;
+            chosenBounds = b;
+            break;
+          }
+        }
+        if (!chosenCont || !chosenBounds) continue;
+        const { familyEnv, activeFamilyCount } = extractFamilyEnvAndActiveCount(
+          liveCfg,
+          venueMetaList,
+        );
+        const disc = Number(liveCfg.SEARCHER_DISCOVERY_TO_BLOCK ?? 0);
+        candidates.push({
+          tier: 1,
+          kind: "recent-live",
+          label: liveName,
+          edgesDir,
+          continuationDir: chosenCont,
+          bindingsCacheFile: existsSync(join(liveRunDir, "program-bindings-cache.json"))
+            ? join(liveRunDir, "program-bindings-cache.json")
+            : null,
+          topologyCacheFile: existsSync(join(liveRunDir, "sql-topology-cache.json"))
+            ? join(liveRunDir, "sql-topology-cache.json")
+            : null,
+          familyEnv,
+          activeFamilyCount,
+          startupRevertFilter: "0",
+          discoveryToBlock:
+            Number.isSafeInteger(disc) && disc > 0
+              ? disc
+              : chosenBounds.pinnedDiscoveryToBlock,
+          baselineBlock: chosenBounds.baselineBlock,
+          headBlock: chosenBounds.headBlock,
+        });
+        break;
+      }
+    } catch {
+      // Ignore permission-restricted /opt/mev-cloud/manual-live/runs when run as non-root.
+    }
+  }
+
+  // 3. Inspect canonical acceptance startup package + its tables/prices/live-state price table
+  try {
+    const layout = resolveAcceptanceLayout(acceptanceRoot);
+    const edgesMeta = checkEdgesDirUsable(layout.edgesDir);
+    const accContDir = join(layout.pricesDir, "live-state", "continuation");
+    const accMeta = readJsonSafe(layout.priceMetaFile);
+    const hintedAnchor = Number.isSafeInteger(accMeta?.anchorBlock) ? accMeta.anchorBlock : null;
+    const bounds = edgesMeta
+      ? readContinuationBoundsFast(accContDir, hintedAnchor, anchorBlock)
+      : null;
+    if (
+      edgesMeta &&
+      bounds &&
+      bounds.baselineBlock <= anchorBlock &&
+      anchorBlock - bounds.baselineBlock <= maxAgeBlocks
+    ) {
+      const act = resolveSealedPackageFamilyActivation({
+        venuesRoot,
+        acceptanceRoot,
+        enforceLaunchReady: false,
+      });
+      candidates.push({
+        tier: 2,
+        kind: "acceptance-package",
+        label: layout.root,
+        edgesDir: layout.edgesDir,
+        continuationDir: accContDir,
+        bindingsCacheFile: existsSync(layout.programBindingsCacheFile)
+          ? layout.programBindingsCacheFile
+          : null,
+        topologyCacheFile: existsSync(
+          join(layout.pricesDir, "live-state", "sql-topology-cache.json"),
+        )
+          ? join(layout.pricesDir, "live-state", "sql-topology-cache.json")
+          : null,
+        familyEnv: act.familyEnv,
+        activeFamilyCount: act.activeSelectors.length,
+        startupRevertFilter: "0",
+        discoveryToBlock: bounds.pinnedDiscoveryToBlock ?? bounds.baselineBlock,
+        baselineBlock: bounds.baselineBlock,
+        headBlock: bounds.headBlock,
+      });
+    }
+  } catch {
+    // Ignore missing acceptance package in offline unit fixtures.
+  }
+
+  if (candidates.length === 0) return null;
+
+  // Prefer recent live/dryrun (tier 1) over raw acceptance baseline (tier 2);
+  // within the same tier, prefer MORE active/listed protocols (activeFamilyCount desc),
+  // then closer/more recent continuation headBlock desc.
+  candidates.sort((a, b) => {
+    if (a.tier !== b.tier) return a.tier - b.tier;
+    if (b.activeFamilyCount !== a.activeFamilyCount) {
+      return b.activeFamilyCount - a.activeFamilyCount;
+    }
+    return b.headBlock - a.headBlock;
+  });
+
+  return Object.freeze(candidates[0]);
 }
 
 function readJsonSafe(file) {
@@ -784,6 +1230,8 @@ export function seedStartupPackageBindingsAndCaches({
   destTopologyCache,
   continuationDir,
   priorRunsDir,
+  extraBindingsCacheFile,
+  extraTopologyCacheFile,
 }) {
   const layout = acceptanceInputs?.layout ?? resolveAcceptanceLayout(acceptanceRoot);
   const srcStaticDir = acceptanceInputs?.programBindingsDir ?? layout.programBindingsDir;
@@ -802,6 +1250,38 @@ export function seedStartupPackageBindingsAndCaches({
   if (destTopologyCache && existsSync(srcTopologyCache) && lstatSync(srcTopologyCache).isFile()) {
     mkdirSync(dirname(destTopologyCache), { recursive: true, mode: 0o700 });
     writeFileSync(destTopologyCache, readFileSync(srcTopologyCache), { mode: 0o600 });
+  }
+  if (
+    destBindingsCache &&
+    extraBindingsCacheFile &&
+    existsSync(extraBindingsCacheFile) &&
+    lstatSync(extraBindingsCacheFile).isFile()
+  ) {
+    mkdirSync(dirname(destBindingsCache), { recursive: true, mode: 0o700 });
+    const baseDoc = readJsonSafe(destBindingsCache);
+    const nextDoc = readJsonSafe(extraBindingsCacheFile);
+    if (
+      baseDoc?.format === "selector-program-bindings-cache/v1" &&
+      nextDoc?.format === "selector-program-bindings-cache/v1" &&
+      baseDoc.bindings &&
+      nextDoc.bindings
+    ) {
+      writeJsonAtomic(destBindingsCache, {
+        format: "selector-program-bindings-cache/v1",
+        bindings: { ...baseDoc.bindings, ...nextDoc.bindings },
+      });
+    } else if (!existsSync(destBindingsCache)) {
+      copyFileSync(extraBindingsCacheFile, destBindingsCache);
+    }
+  }
+  if (
+    destTopologyCache &&
+    extraTopologyCacheFile &&
+    existsSync(extraTopologyCacheFile) &&
+    lstatSync(extraTopologyCacheFile).isFile()
+  ) {
+    mkdirSync(dirname(destTopologyCache), { recursive: true, mode: 0o700 });
+    writeFileSync(destTopologyCache, readFileSync(extraTopologyCacheFile), { mode: 0o600 });
   }
   if (priorRunsDir && destBindingsCache) {
     seedBindingsCacheFromPriorRunCaches(priorRunsDir, destBindingsCache);

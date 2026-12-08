@@ -1,6 +1,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 
@@ -8,6 +9,162 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const listenerRoot = resolve(__dirname, "../../..");
 const repoRoot = resolve(listenerRoot, "..");
 const defaultVenuesRoot = resolve(listenerRoot, "src/searcher/venues/selector-native");
+
+export interface FamilyCapabilityManifestFingerprint {
+  readonly schemaVersion: 1;
+  readonly inputDigest: string;
+  readonly outputDigest: string;
+  readonly fileCount: number;
+}
+
+const MANIFEST_GENERATOR_INPUTS = [
+  "src/searcher/build-family-capability-manifest.ts",
+  "src/searcher/build-declarative-production.ts",
+  "src/searcher/build-selector-execution-source.ts",
+  "src/searcher/venues/production-registry.ts",
+  "src/searcher/venues/capability-content-hash.ts",
+  "src/searcher/venues/family-capability-shadow.ts",
+  "src/searcher/venues/family-capability-catalog.ts",
+  "tsconfig.json",
+  "package.json",
+] as const;
+
+const MANIFEST_SHADOW_REL = "src/searcher/generated/family-capability-shadow.generated.json";
+const MANIFEST_ENTRIES_REL = "src/searcher/generated/production-family-entries.generated.ts";
+
+function walkFilesRecursive(dirPath: string, rootDir: string, out: Set<string>): void {
+  if (!existsSync(dirPath)) return;
+  const entries = readdirSync(dirPath, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of entries) {
+    if (entry.name === ".DS_Store" || entry.name.includes(".tmp.")) continue;
+    const full = join(dirPath, entry.name);
+    if (entry.isDirectory()) {
+      walkFilesRecursive(full, rootDir, out);
+    } else if (entry.isFile()) {
+      out.add(relative(rootDir, full).replace(/\\/g, "/"));
+    }
+  }
+}
+
+export function computeFamilyCapabilityManifestInputFingerprint(
+  rootDir: string,
+): FamilyCapabilityManifestFingerprint | null {
+  const shadowPath = resolve(rootDir, MANIFEST_SHADOW_REL);
+  const entriesPath = resolve(rootDir, MANIFEST_ENTRIES_REL);
+  if (!existsSync(shadowPath) || !existsSync(entriesPath)) return null;
+
+  let shadowRaw: Buffer;
+  let entriesRaw: Buffer;
+  let shadowDoc: any;
+  try {
+    shadowRaw = readFileSync(shadowPath);
+    entriesRaw = readFileSync(entriesPath);
+    shadowDoc = JSON.parse(shadowRaw.toString("utf8"));
+  } catch {
+    return null;
+  }
+  if (!shadowDoc || shadowDoc.complete !== true) return null;
+
+  const inputRelPaths = new Set<string>();
+  for (const rel of MANIFEST_GENERATOR_INPUTS) {
+    if (existsSync(resolve(rootDir, rel))) inputRelPaths.add(rel);
+  }
+  walkFilesRecursive(resolve(rootDir, "src/searcher/venues/selector-native"), rootDir, inputRelPaths);
+  walkFilesRecursive(resolve(rootDir, "src/searcher/venues/production-families"), rootDir, inputRelPaths);
+
+  if (Array.isArray(shadowDoc.exact)) {
+    for (const rec of shadowDoc.exact) {
+      const deps = rec?.identity?.semanticDependencies;
+      if (Array.isArray(deps)) {
+        for (const dep of deps) {
+          if (typeof dep === "string" && dep.startsWith("src/")) inputRelPaths.add(dep);
+        }
+      }
+      const roots = rec?.entryRoots;
+      if (Array.isArray(roots)) {
+        for (const root of roots) {
+          if (typeof root?.sourceFile === "string" && root.sourceFile.startsWith("src/")) {
+            inputRelPaths.add(root.sourceFile);
+          }
+        }
+      }
+    }
+  }
+  if (Array.isArray(shadowDoc.legacy)) {
+    for (const rec of shadowDoc.legacy) {
+      if (typeof rec?.rootSourceFile === "string" && rec.rootSourceFile.startsWith("src/")) {
+        inputRelPaths.add(rec.rootSourceFile);
+      }
+      if (Array.isArray(rec?.actionSourceFiles)) {
+        for (const f of rec.actionSourceFiles) {
+          if (typeof f === "string" && f.startsWith("src/")) inputRelPaths.add(f);
+        }
+      }
+    }
+  }
+
+  const sortedInputs = [...inputRelPaths].sort();
+  const inputHash = createHash("sha256");
+  for (const rel of sortedInputs) {
+    const abs = resolve(rootDir, rel);
+    if (!existsSync(abs)) return null;
+    const fileSha = createHash("sha256").update(readFileSync(abs)).digest("hex");
+    inputHash.update(rel);
+    inputHash.update("\0");
+    inputHash.update(fileSha);
+    inputHash.update("\n");
+  }
+
+  const outputHash = createHash("sha256")
+    .update(MANIFEST_SHADOW_REL)
+    .update("\0")
+    .update(shadowRaw)
+    .update("\n")
+    .update(MANIFEST_ENTRIES_REL)
+    .update("\0")
+    .update(entriesRaw)
+    .digest("hex");
+
+  return {
+    schemaVersion: 1,
+    inputDigest: inputHash.digest("hex"),
+    outputDigest: outputHash,
+    fileCount: sortedInputs.length,
+  };
+}
+
+export function shouldRebuildFamilyCapabilityManifest(
+  rootDir: string,
+  fingerprintFile: string,
+): boolean {
+  if (process.env.MEV_ACCEPTANCE_FORCE_MANIFEST_REBUILD === "1") return true;
+  const current = computeFamilyCapabilityManifestInputFingerprint(rootDir);
+  if (!current) return true;
+  if (!existsSync(fingerprintFile)) return true;
+  try {
+    const saved = JSON.parse(readFileSync(fingerprintFile, "utf8")) as Partial<FamilyCapabilityManifestFingerprint>;
+    return !(
+      saved?.schemaVersion === 1 &&
+      saved.inputDigest === current.inputDigest &&
+      saved.outputDigest === current.outputDigest
+    );
+  } catch {
+    return true;
+  }
+}
+
+export function saveFamilyCapabilityManifestFingerprint(
+  rootDir: string,
+  fingerprintFile: string,
+): FamilyCapabilityManifestFingerprint | null {
+  const current = computeFamilyCapabilityManifestInputFingerprint(rootDir);
+  if (!current) return null;
+  mkdirSync(dirname(fingerprintFile), { recursive: true });
+  const tmp = `${fingerprintFile}.tmp.${process.pid}.${randomUUID()}`;
+  writeFileSync(tmp, JSON.stringify(current, null, 2) + "\n", "utf8");
+  renameSync(tmp, fingerprintFile);
+  return current;
+}
 
 async function main(): Promise<void> {
   const { values } = parseArgs({
@@ -32,16 +189,23 @@ async function main(): Promise<void> {
     const acceptanceLiveStateDir = join(acceptanceRoot, "tables", "prices", "live-state");
     const acceptanceLogsDir = join(acceptanceRoot, "logs");
 
-    // 1. Regenerate static family capability manifest BEFORE any static business module import.
+    // 1. Regenerate static family capability manifest BEFORE any static business module import
+    //    (skipping the ~88s full ts.Program rebuild when all tracked inputs & outputs match fingerprint).
     if (venuesRoot === defaultVenuesRoot) {
       const manifestScript = join(listenerRoot, "src/searcher/build-family-capability-manifest.ts");
-      if (existsSync(manifestScript)) {
+      const fingerprintFile = join(acceptanceLiveStateDir, "manifest-input-fingerprint.json");
+      if (existsSync(manifestScript) && shouldRebuildFamilyCapabilityManifest(listenerRoot, fingerprintFile)) {
         const res = spawnSync(process.execPath, ["--import", "tsx", manifestScript, "--write"], {
           cwd: listenerRoot,
           stdio: "inherit",
         });
         if ((res.status ?? 1) !== 0) {
           process.exit(res.status ?? 1);
+        }
+        try {
+          saveFamilyCapabilityManifestFingerprint(listenerRoot, fingerprintFile);
+        } catch {
+          // Non-fatal: next run will simply rebuild if acceptanceRoot is read-only.
         }
       }
     }

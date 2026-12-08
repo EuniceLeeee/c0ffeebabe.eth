@@ -844,11 +844,21 @@ export class StrictCurrentRuntimeCoordinator
         draft.snapshot.source.hash.toLowerCase() === graph.sourceBlockHash.toLowerCase() &&
         draft.snapshot.source.generation <= graph.generation ? draft.snapshot : undefined;
       const carryActivity = rawBasis !== null && activityAllowsEffectiveCarry(previous, graph, activity) ? activity : undefined;
+      const sameSourceCarry =
+        rawBasis !== null &&
+        carryActivity === undefined &&
+        previous?.effectiveMids?.complete === true &&
+        previous.sourceBlock === graph.sourceBlock &&
+        previous.sourceBlockHash.toLowerCase() === graph.sourceBlockHash.toLowerCase() &&
+        graph.generation >= previous.generation;
       return quote(sizing, control, backend, {
         previous: rawBasis === null ? resume : previous?.effectiveMids,
         disabledEdgeIds: this.disabledEffectiveEdges(sizing),
         quoteGraph: rawBasis === null ? undefined : graph,
-        touchedStateKeys: resume !== undefined ? new Set<string>() : carryActivity?.touchedStateKeys,
+        touchedStateKeys:
+          resume !== undefined || sameSourceCarry
+            ? new Set<string>()
+            : carryActivity?.touchedStateKeys,
         ...(carryActivity && previous?.perBlockRefreshStateKeys?.length
           ? { perBlockRefreshStateKeys: new Set(previous.perBlockRefreshStateKeys) }
           : {}),

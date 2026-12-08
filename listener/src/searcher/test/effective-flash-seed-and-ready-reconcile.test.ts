@@ -777,3 +777,114 @@ test("Native ETH (0x0000...0000) acts as zero-slippage Step-0 entry alongside WE
   restoreEffectiveMidReplayState(legacyExport.snapshot, legacyExport.lineage, edges, WETH);
   assert.equal(effectiveRowExecutionVerified(legacyExport.snapshot, legacyExport.snapshot.rows.get("d-e")!, edges.at(-1)!), true);
 });
+
+test("reconcileEffectiveMidSnapshotToReady retainUnquotedUnchangedEdge keeps stable dead edges, unbinds when tokenIn valuation path changes, and preserves cascade", async () => {
+  const tokA = "0x000000000000000000000000000000000000a001";
+  const tokB = "0x000000000000000000000000000000000000a002";
+  const tokC = "0x000000000000000000000000000000000000a003";
+  const tokUnval = "0x000000000000000000000000000000000000a004";
+  const vStable = "sql-source-template:v1:" + "1".repeat(64);
+  const vChangedOld = "sql-source-template:v1:" + "2".repeat(64);
+  const vChangedNew = "sql-source-template:v1:" + "3".repeat(64);
+
+  const mkEdge = (id: string, adapterId: string, tokenIn: string, tokenOut: string, pool: string): TokenEdge =>
+    Object.freeze({
+      ...makeEdge(id, tokenIn, tokenOut, pool),
+      adapterId,
+    });
+
+  const selStable = "execution:0x11111111:test";
+  const selChanged = "execution:0x22222222:test";
+
+  const oldEdges: TokenEdge[] = [
+    mkEdge("stable-weth-usdc", selStable, WETH, USDC, "pool:weth-usdc"),
+    mkEdge("changed-weth-tokA", selChanged, WETH, tokA, "pool:weth-tokA"),
+    mkEdge("cascade-tokA-tokB", selStable, tokA, tokB, "pool:tokA-tokB"),
+    mkEdge("dead-usdc-stable", selStable, USDC, tokC, "pool:dead-usdc"),
+    mkEdge("dead-tokA-broken-val", selStable, tokA, tokC, "pool:dead-tokA"),
+    mkEdge("dead-unval-unlocked", selStable, tokUnval, tokC, "pool:dead-unval"),
+  ];
+
+  const src1 = sourceAt(700);
+  const entryTokens = new Set([USDC]);
+  const h1 = createSimHarness(
+    oldEdges,
+    {
+      "stable-weth-usdc": () => 60_000_000n,
+      "changed-weth-tokA": () => 50_000_000n,
+      "cascade-tokA-tokB": (amt) => amt * 2n,
+      "dead-usdc-stable": () => "revert",
+      "dead-tokA-broken-val": () => "revert",
+      "dead-unval-unlocked": () => "revert",
+    },
+    {
+      "stable-weth-usdc": vStable,
+      "changed-weth-tokA": vChangedOld,
+      "cascade-tokA-tokB": vStable,
+      "dead-usdc-stable": vStable,
+      "dead-tokA-broken-val": vStable,
+      "dead-unval-unlocked": vStable,
+    },
+  );
+  const s1 = await buildEffectiveMids({
+    pricing: pricingFor(oldEdges, src1),
+    weth: WETH,
+    entryTokens,
+    fixedWethInput: 20_000_000_000_000_000n,
+    maxInputPathHops: 4,
+    gasCostWei: null,
+    enumerationSpreadBps: 10,
+    control: { signal: new AbortController().signal, deadlineAtMs: Date.now() + 30_000 },
+    concurrency: 4,
+    prepareQuote: h1.prepareQuote,
+    quote: async (req) =>
+      (await h1.preflight.quoteEffective({
+        ...req,
+        entryTokens,
+        edges: oldEdges,
+        control: { signal: new AbortController().signal, deadlineAtMs: Date.now() + 30_000 },
+        prepareQuote: h1.prepareQuote,
+        sessionFor: h1.sessionFor,
+      }))!,
+  });
+  assert.equal(s1.rows.get("stable-weth-usdc")?.status, "quoted");
+  assert.equal(s1.rows.get("changed-weth-tokA")?.status, "quoted");
+  assert.equal(s1.rows.get("cascade-tokA-tokB")?.status, "quoted");
+  assert.equal(s1.rows.get("dead-usdc-stable")?.status, "quote-failed");
+  assert.equal(s1.rows.get("dead-tokA-broken-val")?.status, "quote-failed");
+  assert.equal(s1.rows.get("dead-unval-unlocked")?.status, "missing-valuation");
+
+  const lineage = exportEffectiveMidReplayState(s1);
+  // Next graph adds a new edge outputting tokUnval and upgrades changed-weth-tokA variant
+  const nextEdges: TokenEdge[] = [
+    ...oldEdges,
+    mkEdge("new-weth-tokUnval", selChanged, WETH, tokUnval, "pool:weth-unval"),
+  ];
+  const reconciled = reconcileEffectiveMidSnapshotToReady({
+    priorSnapshot: s1,
+    priorLineage: lineage,
+    priorEdges: oldEdges,
+    nextEdges,
+    weth: WETH,
+    entryTokens: new Set([USDC]),
+    ownsPaidVariant: (edge, variantId) =>
+      edge.canonicalEdgeId === "changed-weth-tokA" ? variantId === vChangedNew : variantId === vStable,
+    retainUnquotedUnchangedEdge: (edge) => edge.adapterId.toLowerCase() !== selChanged,
+  });
+
+  // 1. Stable quoted edge AND unchanged unquoted edge with stable tokenIn (USDC) stay retained (0 RPC)
+  assert.equal(reconciled.retainedBoundEdgeIds.has("stable-weth-usdc"), true);
+  assert.equal(reconciled.retainedBoundEdgeIds.has("dead-usdc-stable"), true);
+  assert.equal(reconciled.snapshot.rows.get("dead-usdc-stable")?.status, "quote-failed");
+
+  // 2. Quoted downstream edge whose ref.path crossed changed-weth-tokA MUST still be unbound (cascade preserved!)
+  assert.equal(reconciled.unboundEdgeIds.has("changed-weth-tokA"), true);
+  assert.equal(reconciled.unboundEdgeIds.has("cascade-tokA-tokB"), true);
+
+  // 3. Unchanged unquoted edge whose tokenIn (tokA) lost its valuation path MUST be unbound!
+  assert.equal(reconciled.unboundEdgeIds.has("dead-tokA-broken-val"), true);
+
+  // 4. Unchanged missing-valuation edge whose previously unvalued tokenIn (tokUnval) gained a new producer MUST be unbound!
+  assert.equal(reconciled.unboundEdgeIds.has("dead-unval-unlocked"), true);
+  assert.equal(reconciled.unboundEdgeIds.has("new-weth-tokUnval"), true);
+});

@@ -911,6 +911,41 @@ export function reconcileEffectiveMidSnapshotToReady(input: {
   const nextVerifiedExecutions = new Set<string>();
   const retainedBoundEdgeIds = new Set<string>();
   const unboundEdgeIds = new Set<string>();
+  const wethRoot = priorState.references.get(priorState.weth) ??
+    Object.freeze({ amountIn: input.priorSnapshot.referenceWethInput, path: Object.freeze([]) });
+  const nextTokens = new Map<string, EffectiveAmountReference>([[priorState.weth, wethRoot]]);
+  for (const [token, ref] of priorState.references) {
+    if (token === priorState.weth) continue;
+    if (ref.path.length > 0 &&
+        formalInputPathHops(ref.path, priorState.weth, entrySet) <= maxInputPathHops &&
+        ref.path.every(stepRemainsBound)) {
+      nextTokens.set(token, ref);
+      for (const step of ref.path) nextVerifiedExecutions.add(step.executionVerification!.receiptHash);
+    }
+  }
+  const changedOrAddedOutputTokens = new Set<string>();
+  if (input.retainUnquotedUnchangedEdge !== undefined && priorIndex !== undefined) {
+    for (const [id, edge] of nextIndex) {
+      if (!scannerConsumesEdge(edge) && !input.nextPricingStateKeyByEdgeKey?.has(id)) continue;
+      const priorEdge = priorIndex.get(id);
+      const rawRow = input.priorSnapshot.rows.get(id);
+      const tokenIn = edge.tokenIn.toLowerCase();
+      const tokenOut = edge.tokenOut.toLowerCase();
+      const unchangedMeta =
+        priorEdge !== undefined &&
+        priorEdge.adapterId === edge.adapterId &&
+        edgeInstanceKey(priorEdge) === edgeInstanceKey(edge) &&
+        priorEdge.tokenIn.toLowerCase() === tokenIn &&
+        priorEdge.tokenOut.toLowerCase() === tokenOut &&
+        priorEdge.stateResourceKey === edge.stateResourceKey &&
+        Boolean(priorEdge.leavesStandingPosition) === Boolean(edge.leavesStandingPosition) &&
+        priorEdge.executionVerification === edge.executionVerification &&
+        input.retainUnquotedUnchangedEdge(edge);
+      if (!unchangedMeta || (rawRow?.status === "quoted" && !stepRemainsBound(rawRow))) {
+        changedOrAddedOutputTokens.add(tokenOut);
+      }
+    }
+  }
   for (const [id, edge] of nextIndex) {
     if (!scannerConsumesEdge(edge) && !input.nextPricingStateKeyByEdgeKey?.has(id)) continue;
     const instanceKey = edgeInstanceKey(edge);
@@ -944,8 +979,12 @@ export function reconcileEffectiveMidSnapshotToReady(input: {
       }
     } else {
       const priorEdge = priorIndex?.get(id);
+      const tokenInValuationPathChanged =
+        (priorState.references.has(tokenIn) && !nextTokens.has(tokenIn)) ||
+        (!priorState.references.has(tokenIn) && changedOrAddedOutputTokens.has(tokenIn));
       const keepUnquotedUnchanged =
         input.retainUnquotedUnchangedEdge !== undefined &&
+        !tokenInValuationPathChanged &&
         rawRow !== undefined &&
         rawRow.status !== "quoted" &&
         priorEdge !== undefined &&
@@ -965,18 +1004,6 @@ export function reconcileEffectiveMidSnapshotToReady(input: {
         nextRows.set(id, Object.freeze({ edgeId: id, instanceKey, tokenIn, tokenOut,
           amountIn: null, amountOut: null, effectiveMid: null, status: "missing-valuation" }));
       }
-    }
-  }
-  const wethRoot = priorState.references.get(priorState.weth) ??
-    Object.freeze({ amountIn: input.priorSnapshot.referenceWethInput, path: Object.freeze([]) });
-  const nextTokens = new Map<string, EffectiveAmountReference>([[priorState.weth, wethRoot]]);
-  for (const [token, ref] of priorState.references) {
-    if (token === priorState.weth) continue;
-    if (ref.path.length > 0 &&
-        formalInputPathHops(ref.path, priorState.weth, entrySet) <= maxInputPathHops &&
-        ref.path.every(stepRemainsBound)) {
-      nextTokens.set(token, ref);
-      for (const step of ref.path) nextVerifiedExecutions.add(step.executionVerification!.receiptHash);
     }
   }
   const snapshot: EffectiveMidSnapshot = Object.freeze({

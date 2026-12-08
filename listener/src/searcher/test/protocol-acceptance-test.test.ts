@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { gunzipSync } from "node:zlib";
+import { serialize as v8Serialize } from "node:v8";
+import { toBeHex } from "ethers";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -40,17 +43,27 @@ import {
   computeCrossFamilyBucketExclusion,
   computeGate1BucketExclusions,
   createAcceptanceFactStore,
+  extractWatchedAddressesForFast5A,
   loadFamilyDefinitionFromDisk,
+  loadUpstreamWitnessMap,
+  priorBlockReceiptsTouchWatchedAddresses,
+  pruneArchivedAcceptanceBaselines,
   rankWitnessCandidatesByTxIndex,
   resolveAcceptanceStartupRevertFilter,
   runAcceptanceGatePipeline,
   runUnifiedProtocolAcceptance,
+  tryZeroAnvil5AReplay,
   type AcceptanceGate,
   type AcceptanceTableBundle,
   type AcceptanceTableMeta,
   type AcceptanceTableProvider,
   type PrefixReplayerFn,
 } from "./protocol-acceptance-test.js";
+import {
+  computeFamilyCapabilityManifestInputFingerprint,
+  saveFamilyCapabilityManifestFingerprint,
+  shouldRebuildFamilyCapabilityManifest,
+} from "./protocol-acceptance-cli.js";
 import { ensureReleaseProtocolAcceptance } from "../../../../scripts/ensure-release-protocol-acceptance.mjs";
 
 const WETH = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
@@ -2245,6 +2258,626 @@ test("Acceptance isolation negative cases: cache-reuse enforces Ready containmen
   } finally {
     if (prevTopo === undefined) delete process.env.SEARCHER_SQL_TOPOLOGY_CACHE_FILE;
     else process.env.SEARCHER_SQL_TOPOLOGY_CACHE_FILE = prevTopo;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Module 1: manifest input fingerprint skips unchanged rebuilds and detects every input/output/env mutation", () => {
+  const dir = mkdtempSync(join(tmpdir(), "acc-manifest-fp-"));
+  const prevForce = process.env.MEV_ACCEPTANCE_FORCE_MANIFEST_REBUILD;
+  try {
+    delete process.env.MEV_ACCEPTANCE_FORCE_MANIFEST_REBUILD;
+    const writeRel = (rel: string, content: string) => {
+      const abs = join(dir, rel);
+      mkdirSync(dirname(abs), { recursive: true });
+      writeFileSync(abs, content);
+    };
+    writeRel("package.json", '{"name":"test"}\n');
+    writeRel("tsconfig.json", '{"compilerOptions":{}}\n');
+    writeRel("src/searcher/build-family-capability-manifest.ts", "export const v = 1;\n");
+    writeRel("src/searcher/venues/selector-native/selector-11111111-family/selector-11111111.json", '{"a":1}\n');
+    writeRel("src/searcher/venues/custom-dep.ts", "export const dep = 1;\n");
+    writeRel(
+      "src/searcher/generated/family-capability-shadow.generated.json",
+      JSON.stringify({
+        complete: true,
+        exact: [
+          {
+            identity: { semanticDependencies: ["src/searcher/venues/custom-dep.ts"] },
+            entryRoots: [{ sourceFile: "src/searcher/venues/custom-dep.ts" }],
+          },
+        ],
+        legacy: [],
+      }),
+    );
+    writeRel("src/searcher/generated/production-family-entries.generated.ts", "export const entries = [];\n");
+
+    const fpFile = join(dir, "state", "manifest-input-fingerprint.json");
+    assert.equal(shouldRebuildFamilyCapabilityManifest(dir, fpFile), true, "missing fingerprint requires rebuild");
+
+    const saved = saveFamilyCapabilityManifestFingerprint(dir, fpFile);
+    assert(saved !== null && saved.fileCount >= 5);
+    assert.equal(shouldRebuildFamilyCapabilityManifest(dir, fpFile), false, "unchanged inputs skip rebuild");
+
+    // 1. Force env override always forces rebuild
+    process.env.MEV_ACCEPTANCE_FORCE_MANIFEST_REBUILD = "1";
+    assert.equal(shouldRebuildFamilyCapabilityManifest(dir, fpFile), true);
+    delete process.env.MEV_ACCEPTANCE_FORCE_MANIFEST_REBUILD;
+    assert.equal(shouldRebuildFamilyCapabilityManifest(dir, fpFile), false);
+
+    // 2. Editing a tracked semanticDependency triggers rebuild
+    writeRel("src/searcher/venues/custom-dep.ts", "export const dep = 2;\n");
+    assert.equal(shouldRebuildFamilyCapabilityManifest(dir, fpFile), true);
+    assert(saveFamilyCapabilityManifestFingerprint(dir, fpFile) !== null);
+    assert.equal(shouldRebuildFamilyCapabilityManifest(dir, fpFile), false);
+
+    // 3. Adding a new file under selector-native triggers rebuild
+    writeRel("src/searcher/venues/selector-native/selector-22222222-family/selector-22222222.json", '{"b":2}\n');
+    assert.equal(shouldRebuildFamilyCapabilityManifest(dir, fpFile), true);
+    assert(saveFamilyCapabilityManifestFingerprint(dir, fpFile) !== null);
+    assert.equal(shouldRebuildFamilyCapabilityManifest(dir, fpFile), false);
+
+    // 4. Mutating generated output triggers rebuild
+    writeRel("src/searcher/generated/production-family-entries.generated.ts", "export const entries = [1];\n");
+    assert.equal(shouldRebuildFamilyCapabilityManifest(dir, fpFile), true);
+    assert(saveFamilyCapabilityManifestFingerprint(dir, fpFile) !== null);
+    assert.equal(shouldRebuildFamilyCapabilityManifest(dir, fpFile), false);
+
+    // 5. Deleting a tracked semanticDependency returns null fingerprint and forces rebuild
+    rmSync(join(dir, "src/searcher/venues/custom-dep.ts"));
+    assert.equal(computeFamilyCapabilityManifestInputFingerprint(dir), null);
+    assert.equal(shouldRebuildFamilyCapabilityManifest(dir, fpFile), true);
+  } finally {
+    if (prevForce === undefined) delete process.env.MEV_ACCEPTANCE_FORCE_MANIFEST_REBUILD;
+    else process.env.MEV_ACCEPTANCE_FORCE_MANIFEST_REBUILD = prevForce;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Module 2: loadUpstreamWitnessMap caches witness-index.ndjson.gz and pruneArchivedAcceptanceBaselines retains active + newest archive", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "acc-mod2-"));
+  try {
+    const upstreamDir = join(dir, "upstream");
+    mkdirSync(upstreamDir, { recursive: true });
+    const edgesPath = join(upstreamDir, "edges.json");
+    const witnessIdxPath = join(upstreamDir, "witness-index.ndjson.gz");
+
+    writeFileSync(
+      edgesPath,
+      JSON.stringify([
+        {
+          selector: SEL_1,
+          poolAddress: POOL_A,
+          poolId: null,
+          tokenIn: WETH,
+          tokenOut: USDC,
+          example: {
+            txHash: "0x" + "1".repeat(64),
+            callPath: "0.1",
+            amountPayerInRaw: "1000",
+            amountReceivedOutRaw: "2000",
+            amountPoolOutRaw: "2000",
+          },
+        },
+        {
+          selector: SEL_1,
+          poolAddress: POOL_B,
+          poolId: null,
+          tokenIn: WETH,
+          tokenOut: USDC,
+          example: null,
+        },
+      ]),
+    );
+
+    const expectedKey = `${SEL_1}|${POOL_A}||${WETH}|${USDC}`;
+    const first = await loadUpstreamWitnessMap(dir);
+    assert.equal(first.size, 1);
+    assert.equal(first.get(expectedKey)?.txHash, "0x" + "1".repeat(64));
+    assert.equal(first.get(expectedKey)?.amountReceivedOutRaw, "2000");
+    assert.equal(existsSync(witnessIdxPath), true, "witness-index.ndjson.gz written on first load");
+    const lines = gunzipSync(readFileSync(witnessIdxPath)).toString("utf8").trim().split("\n");
+    assert.equal(lines.length, 2, "header + 1 witness entry");
+
+    // Second call uses valid cache identically
+    const second = await loadUpstreamWitnessMap(dir);
+    assert.deepEqual([...second.entries()], [...first.entries()]);
+
+    // Mutating edges.json invalidates cache and refreshes index
+    writeFileSync(
+      edgesPath,
+      JSON.stringify([
+        {
+          selector: SEL_1,
+          poolAddress: POOL_A,
+          poolId: null,
+          tokenIn: WETH,
+          tokenOut: USDC,
+          example: {
+            txHash: "0x" + "2".repeat(64),
+            callPath: "0.2",
+            amountPayerInRaw: "3000",
+            amountReceivedOutRaw: "4000",
+          },
+        },
+      ]),
+    );
+    const future = new Date(Date.now() + 5_000);
+    utimesSync(edgesPath, future, future);
+    const third = await loadUpstreamWitnessMap(dir);
+    assert.equal(third.get(expectedKey)?.txHash, "0x" + "2".repeat(64));
+    assert.equal(third.get(expectedKey)?.callPath, "0.2");
+
+    // Prune archived baseline-*.bin files: keep active (in current.bin) + 1 newest archive, delete older ones
+    const contDir = join(dir, "continuation");
+    mkdirSync(contDir, { recursive: true });
+    writeFileSync(join(contDir, "baseline-active.bin"), "active");
+    writeFileSync(join(contDir, "baseline-old-1.bin"), "old1");
+    writeFileSync(join(contDir, "baseline-old-2.bin"), "old2");
+    writeFileSync(join(contDir, "baseline-newest-archive.bin"), "newest");
+    writeFileSync(join(contDir, "other-state.bin"), "keep");
+    const pointerPayload = v8Serialize({ pointer: { baseline: { file: "baseline-active.bin" } } });
+    writeFileSync(join(contDir, "current.bin"), Buffer.concat([Buffer.from("0".repeat(64) + "\n"), pointerPayload]));
+    const nowSec = Math.floor(Date.now() / 1000);
+    utimesSync(join(contDir, "baseline-old-1.bin"), nowSec - 300, nowSec - 300);
+    utimesSync(join(contDir, "baseline-old-2.bin"), nowSec - 200, nowSec - 200);
+    utimesSync(join(contDir, "baseline-newest-archive.bin"), nowSec - 50, nowSec - 50);
+
+    const removed = pruneArchivedAcceptanceBaselines(contDir, 1);
+    assert.equal(removed, 2);
+    assert.equal(existsSync(join(contDir, "baseline-active.bin")), true);
+    assert.equal(existsSync(join(contDir, "baseline-newest-archive.bin")), true);
+    assert.equal(existsSync(join(contDir, "other-state.bin")), true);
+    assert.equal(existsSync(join(contDir, "baseline-old-1.bin")), false);
+    assert.equal(existsSync(join(contDir, "baseline-old-2.bin")), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Module 4: edge-level delta Gate 2 funnel skips subsets, probes only newly unquoted, and auto-rescues conservative <85% via full re-probe", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "acc-mod4-delta-"));
+  try {
+    const venuesRoot = join(dir, "venues");
+    const accRoot = join(dir, "acceptance");
+    const fam = writeSyntheticFamily(venuesRoot, "swapDelta(address,uint256)", {
+      enabled: true,
+      programIds: ["p1"],
+    });
+    const famInfo = discoverAdaptedSelectorFamilies(venuesRoot)[0]!;
+    const famDef = loadFamilyDefinitionFromDisk(famInfo);
+    const anchorBlock = 26_579_729;
+    const anchorHash = "0x" + "9".repeat(64);
+    const allEdgeIds = Array.from({ length: 10 }, (_, i) => `e-delta-${i}`);
+    const makeEdges = (): SqlPriceEdge[] =>
+      allEdgeIds.map((id, i) => ({
+        chainId: 1,
+        candidateInstanceKey: id,
+        selector: fam.selector,
+        poolAddress: `0x${(0x3000 + i).toString(16).padStart(40, "0")}`,
+        poolId: null,
+        poolNamespace: null,
+        tokenIn: WETH,
+        tokenOut: USDC,
+        tokenInId: null,
+        tokenOutId: null,
+        observedTxCount: 10,
+        lastObservedBlock: anchorBlock,
+        executionParamEvidence: null,
+      }));
+
+    let activeQuotedIds = new Set<string>(allEdgeIds.slice(0, 8)); // 8 quoted, 2 unquoted (8, 9)
+    let reuseMode = false;
+    let classifyBatches: string[][] = [];
+
+    const makeBundle = (reused: boolean): AcceptanceTableBundle => {
+      const quotedRows = new Map<string, { readonly amountIn: bigint; readonly amountOut: bigint; readonly effectiveMid: number }>();
+      const rowStatusByEdgeId = new Map<string, string>();
+      for (const id of allEdgeIds) {
+        if (activeQuotedIds.has(id)) {
+          quotedRows.set(id, { amountIn: 1000n, amountOut: 2000n, effectiveMid: 2 });
+          rowStatusByEdgeId.set(id, "quoted");
+        } else {
+          rowStatusByEdgeId.set(id, "quote-failed");
+        }
+      }
+      return {
+        anchorBlock,
+        anchorBlockHash: anchorHash,
+        updatedAtMs: Date.now(),
+        refreshedTables: !reused,
+        reusedTables: reused,
+        edges: makeEdges(),
+        txCountsBySelector: new Map([[fam.selector, makeCensus(10, 10)]]),
+        continuation: {
+          source: { number: anchorBlock, hash: anchorHash, generation: 1 },
+          maxInputPathHops: 4,
+          referenceWethInput: 20_000_000_000_000_000n,
+          entryTokens: new Set([WETH]),
+          quotedRows,
+          startupObservations: new Map(),
+          disabledEdgeIds: new Set(),
+          simRejectPools: new Set(),
+          rowStatusByEdgeId,
+        },
+        selectorDefinitions: new Map([[fam.selector, famDef]]),
+        programBindings: new SelectorProgramBindingStore({ loadStaticFiles: false }),
+        exclusionStore: new QuotedEdgeExclusionStore(),
+        classifier: {
+          async classifyTargets(targets) {
+            const ids = targets.map((t) => t.edge.candidateInstanceKey).sort();
+            classifyBatches.push(ids);
+            return new Map(
+              ids.map((id) => [
+                id,
+                { kind: "exclude" as const, reason: "shallow-pool-depth" as const, detail: "mock-shallow" },
+              ]),
+            );
+          },
+        },
+      };
+    };
+
+    const provider: AcceptanceTableProvider = {
+      async loadExistingTables() {
+        return makeBundle(true);
+      },
+      async buildTables() {
+        return makeBundle(reuseMode);
+      },
+    };
+    const replayer: PrefixReplayerFn = async () => ({
+      passed: true,
+      witnessTxHash: "0x" + "b".repeat(64),
+      preStateExactMatch: true,
+      postVictimBackrunOk: false,
+    });
+
+    // Run 1: full baseline build (probes e-delta-8 & e-delta-9 -> excluded -> 8/8 = 100% PASS)
+    const r1 = await runUnifiedProtocolAcceptance({
+      venuesRoot,
+      acceptanceRoot: accRoot,
+      currentHead: anchorBlock,
+      tableProvider: provider,
+      prefixReplayer: replayer,
+    });
+    assert.equal(r1.receipt.families[fam.selector]!.status, "PASS");
+    assert.deepEqual(classifyBatches, [["e-delta-8", "e-delta-9"]]);
+    assert.equal(existsSync(join(accRoot, "tables", "prices", "funnel-baseline-state.json.gz")), true);
+
+    // Run 2a: subset unquoted (e-delta-8 recovered to quoted, only old gap e-delta-9 remains) -> 0 probes!
+    reuseMode = true;
+    classifyBatches = [];
+    activeQuotedIds = new Set(allEdgeIds.slice(0, 9));
+    const r2a = await runUnifiedProtocolAcceptance({
+      venuesRoot,
+      acceptanceRoot: accRoot,
+      currentHead: anchorBlock,
+      tableProvider: provider,
+      prefixReplayer: replayer,
+    });
+    assert.equal(r2a.receipt.families[fam.selector]!.status, "PASS");
+    assert.deepEqual(classifyBatches, [], "subset unquoted skips classifier completely (0 RPC)");
+
+    // Run 2b: 1 newly unquoted edge (e-delta-7) while 8 stay quoted and 1 old gap (e-delta-9) stays unquoted:
+    // conservative 8 / (8 + 1 old gap) = 88.89% >= 85% -> probes ONLY newly unquoted e-delta-7!
+    classifyBatches = [];
+    activeQuotedIds = new Set([...allEdgeIds.slice(0, 7), "e-delta-8"]);
+    const r2b = await runUnifiedProtocolAcceptance({
+      venuesRoot,
+      acceptanceRoot: accRoot,
+      currentHead: anchorBlock,
+      tableProvider: provider,
+      prefixReplayer: replayer,
+    });
+    assert.equal(r2b.receipt.families[fam.selector]!.status, "PASS");
+    assert.deepEqual(classifyBatches, [["e-delta-7"]], "delta mode probes ONLY newly unquoted edge");
+
+    // Run 2c: conservative accounting dips <85% (6 quoted + 2 old gaps [e-delta-7, e-delta-9] + 2 newly unquoted [e-delta-5, e-delta-6])
+    // Delta probes [e-delta-5, e-delta-6] -> excluded -> conservative 6/(6+2) = 75% < 85% -> automatic full family re-probe rescues 6/6 = 100% PASS!
+    classifyBatches = [];
+    activeQuotedIds = new Set([...allEdgeIds.slice(0, 5), "e-delta-8"]);
+    const r2c = await runUnifiedProtocolAcceptance({
+      venuesRoot,
+      acceptanceRoot: accRoot,
+      currentHead: anchorBlock,
+      tableProvider: provider,
+      prefixReplayer: replayer,
+    });
+    assert.equal(r2c.receipt.families[fam.selector]!.status, "PASS", "zero false FAIL: fallback full re-probe rescues PASS");
+    assert.equal(r2c.receipt.families[fam.selector]!.metrics.effectiveQuotedPct, 100);
+    assert.deepEqual(classifyBatches, [
+      ["e-delta-5", "e-delta-6"],
+      ["e-delta-7", "e-delta-9"],
+    ]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Module 6: tryZeroAnvil5AReplay verifies txIndex=0 & disjoint txIndex>0 with zero Anvil and falls back on conflict/mismatch/credit", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "acc-mod6-fast5a-"));
+  const prevDisable = process.env.MEV_ACCEPTANCE_DISABLE_ZERO_ANVIL_5A;
+  try {
+    delete process.env.MEV_ACCEPTANCE_DISABLE_ZERO_ANVIL_5A;
+    const hookAddr = "0x000000000000000000000000000000000000cafe";
+    const edge: SqlPriceEdge = {
+      chainId: 1,
+      candidateInstanceKey: "e-fast5a",
+      selector: SEL_1,
+      poolAddress: POOL_A,
+      poolId: null,
+      poolNamespace: null,
+      tokenIn: "0x0000000000000000000000000000000000000000", // native ETH in to avoid storage slot discovery
+      tokenOut: USDC,
+      tokenInId: null,
+      tokenOutId: null,
+      hookData: "0x" + "0".repeat(24) + hookAddr.slice(2),
+      observedTxCount: 5,
+      lastObservedBlock: 26579700,
+    };
+
+    const watched = extractWatchedAddressesForFast5A(edge);
+    assert.equal(watched.has(POOL_A), true);
+    assert.equal(watched.has(USDC), true);
+    assert.equal(watched.has(hookAddr), true);
+    assert.equal(watched.has("0x0000000000000000000000000000000000000000"), false);
+
+    assert.equal(priorBlockReceiptsTouchWatchedAddresses([], 0, watched), false);
+    assert.equal(
+      priorBlockReceiptsTouchWatchedAddresses(
+        [
+          { transactionIndex: "0x0", to: POOL_B, logs: [{ address: POOL_B }] },
+          { transactionIndex: "0x1", to: POOL_B, logs: [] },
+        ],
+        2,
+        watched,
+      ),
+      false,
+    );
+    assert.equal(
+      priorBlockReceiptsTouchWatchedAddresses(
+        [
+          { transactionIndex: "0x0", to: POOL_B, logs: [{ address: hookAddr }] },
+          { transactionIndex: "0x1", to: POOL_B, logs: [] },
+        ],
+        2,
+        watched,
+      ),
+      true,
+      "prior receipt touching hookData address forces Anvil fallback",
+    );
+    assert.equal(
+      priorBlockReceiptsTouchWatchedAddresses(
+        [{ transactionIndex: "0x0", to: POOL_B, logs: [] }],
+        2,
+        watched,
+      ),
+      true,
+      "incomplete blockReceipts forces Anvil fallback",
+    );
+
+    // Load a real compilable execution program spec for compileSqlTrialLegs
+    const venuesRoot = join(dir, "venues");
+    const fam = writeSyntheticFamily(venuesRoot, SIG_1, {
+      enabled: true,
+      programIds: ["p1"],
+    });
+    const famDir = join(venuesRoot, `selector-${fam.selector.slice(2)}-family`);
+    const fastProg = {
+      type: "execution",
+      resourceValues: { inputs: ["sqlEdge"] },
+      routes: {
+        directions: [
+          {
+            id: "wrap",
+            enabled: true,
+            tokenIn: "$descriptor.tokenIn",
+            tokenOut: "$descriptor.tokenOut",
+            taxonomy: { slotKind: "protocol", protocolAction: "wrap" },
+          },
+        ],
+        resource: { target: "$descriptor.target" },
+      },
+      execution: {
+        version: 2,
+        requireCanonicalSource: true,
+        settlement: { directOutput: false },
+        protectedAddresses: ["$target", "$route.tokenOut"],
+        steps: [
+          {
+            id: "deposit",
+            call: {
+              target: "$target",
+              signature: "function swap(uint256,uint256) payable",
+              value: { runtime: "amountIn" },
+              args: [{ runtime: "amountIn" }, 0],
+            },
+          },
+        ],
+        effects: [
+          { kind: "debit", token: "$route.tokenIn", account: "$executor", equals: { runtime: "amountIn" } },
+          { kind: "credit", token: "$route.tokenOut", account: "$executor", minimum: "$minAmountOut" },
+        ],
+      },
+      refreshPolicy: "on-touch",
+      sourceRefreshPolicy: "on-touch",
+      projection: {
+        descriptor: {
+          allowNativeToken: true,
+          tokenIn: { op: "address", args: ["$sqlEdge.tokenIn"] },
+          tokenOut: { op: "address", args: ["$sqlEdge.tokenOut"] },
+        },
+      },
+    };
+    const defFile = join(famDir, `selector-${fam.selector.slice(2)}.json`);
+    const defJson = JSON.parse(readFileSync(defFile, "utf8")) as Record<string, any>;
+    defJson.domain = "protocol";
+    defJson.programs = [fastProg];
+    writeFileSync(defFile, JSON.stringify(defJson, null, 2) + "\n");
+    const famInfo = discoverAdaptedSelectorFamilies(venuesRoot)[0]!;
+    const famDef = loadFamilyDefinitionFromDisk(famInfo);
+    const progEntry = selectExecutionPrograms(famDef)[0]!;
+
+    const txHash = "0x" + "c".repeat(64);
+    const parentHash = "0x" + "d".repeat(64);
+    const baseWitnessInput = {
+      family: famInfo,
+      definition: famDef,
+      programEntry: progEntry,
+      edge,
+      witnessTxHashes: [txHash],
+      witnessExample: {
+        txHash,
+        blockNumber: 26579700,
+        amountPayerInRaw: "1000000000000000",
+        amountReceivedOutRaw: "5000000",
+      },
+      executor: "0x000000000000000000000000000000000000e100",
+      transactionOrigin: "0x000000000000000000000000000000000000e200",
+    };
+
+    const makeRpcSend = (simOut: bigint, blockReceipts: any[]) => async (method: string) => {
+      if (method === "eth_getBlockReceipts") return blockReceipts;
+      if (method === "eth_simulateV1") {
+        return [
+          {
+            calls: [
+              { status: "0x1", returnData: toBeHex(0n, 32) },
+              { status: "0x1", returnData: "0x" },
+              { status: "0x1", returnData: toBeHex(simOut, 32) },
+            ],
+          },
+        ];
+      }
+      throw new Error(`unexpected rpc method ${method}`);
+    };
+    const fakeTx = async () => ({
+      hash: txHash,
+      from: "0x000000000000000000000000000000000000e300",
+      to: POOL_A,
+      data: "0x",
+      value: 0n,
+      nonce: 1,
+      blockNumber: 26579700,
+      blockHash: "0x" + "e".repeat(64),
+    });
+    const makeFakeReceipt = (index: number) => async () => ({
+      status: 1,
+      blockNumber: 26579700,
+      blockHash: "0x" + "e".repeat(64),
+      index,
+      logs: [],
+    });
+    const fakeBlock = async () => ({
+      parentHash,
+      timestamp: "0x67000000",
+      gasLimit: "0x1c9c380",
+      baseFeePerGas: "0x3b9aca00",
+    });
+
+    // 1. txIndex === 0 -> passes directly without calling eth_getBlockReceipts
+    const resTx0 = await tryZeroAnvil5AReplay({
+      witnessInput: baseWitnessInput,
+      txHash,
+      rpc: {} as any,
+      botCode: { code: "0x6000" },
+      fetchTx: fakeTx,
+      fetchReceipt: makeFakeReceipt(0),
+      fetchBlockByNumber: fakeBlock,
+      resolveIdentity: async () => undefined,
+      rpcSend: makeRpcSend(5_000_000n, []),
+    });
+    assert.deepEqual(resTx0, {
+      passed: true,
+      witnessTxHash: txHash,
+      preStateExactMatch: true,
+      postVictimBackrunOk: false,
+    });
+
+    // 2. txIndex === 2 with disjoint prior receipts & exact 0n diff -> passes
+    const resTx2 = await tryZeroAnvil5AReplay({
+      witnessInput: baseWitnessInput,
+      txHash,
+      rpc: {} as any,
+      botCode: { code: "0x6000" },
+      fetchTx: fakeTx,
+      fetchReceipt: makeFakeReceipt(2),
+      fetchBlockByNumber: fakeBlock,
+      resolveIdentity: async () => undefined,
+      rpcSend: makeRpcSend(5_000_000n, [
+        { transactionIndex: "0x0", to: POOL_B, logs: [] },
+        { transactionIndex: "0x1", to: POOL_B, logs: [{ address: POOL_B }] },
+      ]),
+    });
+    assert.equal(resTx2?.passed, true);
+    assert.equal(resTx2?.preStateExactMatch, true);
+
+    // 3. txIndex === 2 when prior receipt touches pool -> returns null (Anvil fallback)
+    const resConflict = await tryZeroAnvil5AReplay({
+      witnessInput: baseWitnessInput,
+      txHash,
+      rpc: {} as any,
+      botCode: { code: "0x6000" },
+      fetchTx: fakeTx,
+      fetchReceipt: makeFakeReceipt(2),
+      fetchBlockByNumber: fakeBlock,
+      resolveIdentity: async () => undefined,
+      rpcSend: makeRpcSend(5_000_000n, [
+        { transactionIndex: "0x0", to: POOL_A, logs: [] },
+        { transactionIndex: "0x1", to: POOL_B, logs: [] },
+      ]),
+    });
+    assert.equal(resConflict, null);
+
+    // 4. txIndex === 2 with 1 wei mismatch -> returns null (strict diff5A === 0n)
+    const resDiff = await tryZeroAnvil5AReplay({
+      witnessInput: baseWitnessInput,
+      txHash,
+      rpc: {} as any,
+      botCode: { code: "0x6000" },
+      fetchTx: fakeTx,
+      fetchReceipt: makeFakeReceipt(2),
+      fetchBlockByNumber: fakeBlock,
+      resolveIdentity: async () => undefined,
+      rpcSend: makeRpcSend(5_000_001n, [
+        { transactionIndex: "0x0", to: POOL_B, logs: [] },
+        { transactionIndex: "0x1", to: POOL_B, logs: [] },
+      ]),
+    });
+    assert.equal(resDiff, null);
+
+    // 5. Credit family -> returns null
+    const resCredit = await tryZeroAnvil5AReplay({
+      witnessInput: { ...baseWitnessInput, family: { ...famInfo, domain: "credit" } },
+      txHash,
+      rpc: {} as any,
+      botCode: { code: "0x6000" },
+      fetchTx: fakeTx,
+      fetchReceipt: makeFakeReceipt(0),
+      fetchBlockByNumber: fakeBlock,
+      resolveIdentity: async () => undefined,
+      rpcSend: makeRpcSend(5_000_000n, []),
+    });
+    assert.equal(resCredit, null);
+
+    // 6. Kill switch MEV_ACCEPTANCE_DISABLE_ZERO_ANVIL_5A=1 -> returns null
+    process.env.MEV_ACCEPTANCE_DISABLE_ZERO_ANVIL_5A = "1";
+    const resDisabled = await tryZeroAnvil5AReplay({
+      witnessInput: baseWitnessInput,
+      txHash,
+      rpc: {} as any,
+      botCode: { code: "0x6000" },
+      fetchTx: fakeTx,
+      fetchReceipt: makeFakeReceipt(0),
+      fetchBlockByNumber: fakeBlock,
+      resolveIdentity: async () => undefined,
+      rpcSend: makeRpcSend(5_000_000n, []),
+    });
+    assert.equal(resDisabled, null);
+  } finally {
+    if (prevDisable === undefined) delete process.env.MEV_ACCEPTANCE_DISABLE_ZERO_ANVIL_5A;
+    else process.env.MEV_ACCEPTANCE_DISABLE_ZERO_ANVIL_5A = prevDisable;
     rmSync(dir, { recursive: true, force: true });
   }
 });

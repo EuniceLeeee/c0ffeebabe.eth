@@ -20,12 +20,15 @@ import {
   buildKeylessDryRunBaseSettings,
   buildSealedLiveSettings,
   inspectLiveContinuationJournal,
+  parseDisabledSelectors,
+  resolvePreferredStartupPackageBinding,
   resolveSealedPackageFamilyActivation,
 } from './production-startup-package.mjs';
 import { CODE, EXECUTOR, OWNER, settings as livePolicySettings } from './sql-live-policy.mjs';
 import {
   DEFAULT_BOTVM_ADDRESS as dryRunBotVmAddress,
   DEFAULT_BOTVM_OWNER as dryRunBotVmOwner,
+  parseCliArgs as parseDryRunCliArgs,
 } from './unified-acceptance-dryrun.mjs';
 
 function writeFamily(venuesRoot, hex, { domain, enabled, adapted = true }) {
@@ -65,6 +68,8 @@ test('sql-live-policy, unified-acceptance-dryrun, and replay startup share one i
   assert.equal(PRODUCTION_STARTUP_PIPELINE_SETTINGS.SEARCHER_BLOCKSCAN_SOLVER_TOP_K_AFTER_P, '32');
   assert.equal(PRODUCTION_STARTUP_PIPELINE_SETTINGS.SEARCHER_BLOCKSCAN_EARLY_SUBMIT, '1');
   assert.equal(PRODUCTION_STARTUP_PIPELINE_SETTINGS.SEARCHER_BLOCKSCAN_MAX_PREFIX_DRAWDOWN_BPS, '100');
+  assert.equal(PRODUCTION_STARTUP_PIPELINE_SETTINGS.SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER, '1');
+  assert.equal(livePolicySettings.SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER, '0');
   assert.equal(livePolicySettings.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_ENABLED, '1');
   assert.equal(PRODUCTION_LIVE_CONTINUATION_DIR, '/opt/mev-cloud/manual-live/price-continuation');
 
@@ -72,8 +77,12 @@ test('sql-live-policy, unified-acceptance-dryrun, and replay startup share one i
   assert.equal(dryBase.SEARCHER_DRY_RUN, '1');
   assert.equal(dryBase.SEARCHER_SUBMIT, '0');
   assert.equal(dryBase.SEARCHER_BLOCKSCAN_SUBMIT, '0');
+  assert.equal(dryBase.SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER, '1');
   assert.equal(dryBase.SEARCHER_PROFIT_HAIRCUT_BPS, '0');
   assert.equal(dryBase.SEARCHER_BLOCKSCAN_EFFECTIVE_WETH_INPUT, '0.05');
+
+  const parsedCli = parseDryRunCliArgs(['--check', '--disable-selectors', '0xa415bcad,11111111']);
+  assert.deepEqual(parsedCli.disableSelectors, ['0x11111111', '0xa415bcad']);
 });
 
 test('resolveSealedPackageFamilyActivation and applyReplayStartupEnvFromPackage enforce PASS-only swap/protocol and credit=0', (t) => {
@@ -179,10 +188,59 @@ test('resolveSealedPackageFamilyActivation and applyReplayStartupEnvFromPackage 
   assert.equal(env.SEARCHER_BLOCKSCAN_SOLVER_TOP_K_AFTER_P, '32');
   assert.equal(env.SEARCHER_BLOCKSCAN_EARLY_SUBMIT, '1');
   assert.equal(env.SEARCHER_BLOCKSCAN_RUST_ENABLED, '1');
+  assert.equal(env.SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER, '0');
   assert.equal(env.SEARCHER_BLOCKSCAN_MAX_HOPS, '3');
   assert.equal(env[swapPass.envKey], '1');
   assert.equal(env[swapFail.envKey], '0');
   assert.equal(env[creditOnInManifest.envKey], '0');
+
+  // Verify --disable-selectors CLI delisting overrides both PASS receipt activation and bound package familyEnv
+  assert.deepEqual(
+    parseDisabledSelectors('0x11111111, execution:0xa415bcad:pool, SEARCHER_FAMILY_CUSTOM_ENABLED'),
+    ['0x11111111', '0xa415bcad', 'SEARCHER_FAMILY_CUSTOM_ENABLED'],
+  );
+  const swapPass2 = writeFamily(venuesRoot, '33333333', { domain: 'swap', enabled: true });
+  writeAcceptanceReceiptAtomic(layout.receiptFile, {
+    schemaVersion: 1,
+    tableAnchorBlock: anchorBlock,
+    tableAnchorBlockHash: '0x' + 'cd'.repeat(32),
+    tableUpdatedAtMs: Date.now(),
+    refreshIntervalBlocks: 14400,
+    families: {
+      [swapPass.selector]: strictAct.receipt.families[swapPass.selector],
+      [swapPass2.selector]: {
+        ...strictAct.receipt.families[swapPass.selector],
+        selector: swapPass2.selector,
+        semanticDigest: computeFamilySemanticDigest(swapPass2.familyDir),
+      },
+    },
+  });
+  const delistedAct = resolveSealedPackageFamilyActivation({
+    venuesRoot,
+    acceptanceRoot,
+    currentHead: anchorBlock,
+    enforceLaunchReady: true,
+    disabledSelectors: [swapPass.selector],
+  });
+  assert.deepEqual(delistedAct.activeSelectors, [swapPass2.selector]);
+  assert.equal(delistedAct.familyEnv[swapPass.envKey], '0');
+  assert.equal(delistedAct.familyEnv[swapPass2.envKey], '1');
+
+  const envWithDelist = {};
+  applyReplayStartupEnvFromPackage({
+    env: envWithDelist,
+    venuesRoot,
+    acceptanceRoot,
+    packageFamilyEnv: {
+      [swapPass.envKey]: '1',
+      [swapPass2.envKey]: '1',
+      [creditOnInManifest.envKey]: '1',
+    },
+    disabledSelectors: [swapPass.selector, creditOnInManifest.selector],
+  });
+  assert.equal(envWithDelist[swapPass.envKey], '0');
+  assert.equal(envWithDelist[creditOnInManifest.envKey], '0');
+  assert.equal(envWithDelist[swapPass2.envKey], '1');
 });
 
 function writeContRecord(dir, file, value) {
@@ -250,4 +308,124 @@ test('inspectLiveContinuationJournal validates needs-seed, baseline-only, and mu
   assert.equal(withDelta.status, 'ready');
   assert.equal(withDelta.headSequence, 1);
   assert.deepEqual(withDelta.tip, { number: 26584692, hash: delta1Hash, generation: 18 });
+});
+
+test('resolvePreferredStartupPackageBinding prefers recent live/dryrun package with more active protocols and binds its price table', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'preferred-pkg-test-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const venuesRoot = join(root, 'venues');
+  const f1 = writeFamily(venuesRoot, '11111111', { domain: 'swap', enabled: true });
+  const f2 = writeFamily(venuesRoot, '22222222', { domain: 'swap', enabled: true });
+  const f3 = writeFamily(venuesRoot, 'a415bcad', { domain: 'credit', enabled: true });
+
+  const edgesDry = join(root, 'edges-dry');
+  const edgesLive = join(root, 'edges-live');
+  mkdirSync(edgesDry, { recursive: true });
+  mkdirSync(edgesLive, { recursive: true });
+  writeFileSync(join(edgesDry, 'sql-live-input.json'), JSON.stringify({ swaps: { fromBlock: 100, toBlock: 900 } }));
+  writeFileSync(join(edgesLive, 'sql-live-input.json'), JSON.stringify({ swaps: { fromBlock: 100, toBlock: 950 } }));
+
+  const writeSimpleContinuation = (contDir, baselineBlock, headBlock, discBlock) => {
+    mkdirSync(contDir, { recursive: true });
+    const id = 'e'.repeat(64);
+    const baseFile = 'baseline-00000000-0000-4000-8000-000000000010.bin';
+    const baseDigest = writeContRecord(contDir, baseFile, {
+      version: 1,
+      identity: id,
+      pricing: {
+        raw: { sourceBlock: discBlock, graph: { id: `blockscan:sql-edges:${discBlock}:abc` } },
+        pricing: { sourceBlock: baselineBlock, effectiveMids: { source: { number: baselineBlock } } },
+      },
+    });
+    const pointerBase = { file: baseFile, digest: baseDigest, identity: id };
+    const baselineDigest = createHash('sha256').update(JSON.stringify(pointerBase)).digest('hex');
+    const dFile = `delta-1-${'c'.repeat(64)}.bin`;
+    const dDigest = writeContRecord(contDir, dFile, {
+      version: 2,
+      identity: id,
+      sequence: 1,
+      baseline: baselineDigest,
+      previous: null,
+      delta: { source: { number: headBlock } },
+    });
+    writeContRecord(contDir, 'current.bin', {
+      version: 2,
+      pointer: {
+        version: 2,
+        identity: id,
+        baseline: pointerBase,
+        head: { file: dFile, digest: dDigest, sequence: 1 },
+      },
+    });
+  };
+
+  // DryRun has 3 active protocols (f1, f2, f3) covering [1000..1200]
+  const dryRunRunsRoot = join(root, 'dryruns');
+  const dryRunDir = join(dryRunRunsRoot, 'dryrun-2026-12-08T04-00-00Z-aaaa1111');
+  const dryContDir = join(dryRunRunsRoot, 'price-continuation');
+  mkdirSync(dryRunDir, { recursive: true });
+  writeSimpleContinuation(dryContDir, 1000, 1200, 900);
+  writeFileSync(
+    join(dryRunDir, 'run-manifest.json'),
+    JSON.stringify({
+      config: {
+        SEARCHER_SQL_LIVE_INPUT_PATH: join(edgesDry, 'sql-live-input.json'),
+        SEARCHER_DISCOVERY_TO_BLOCK: '900',
+        [f1.envKey]: '1',
+        [f2.envKey]: '1',
+        [f3.envKey]: '1',
+      },
+    }),
+  );
+
+  // Live has 2 active protocols (f1, f2; credit f3=0) covering [1050..1250] (even with newer headBlock!)
+  const liveRunsRoot = join(root, 'liveruns');
+  const liveRunDir = join(liveRunsRoot, 'live-2026-12-08T05-00-00Z-bbbb2222');
+  const liveContDir = join(root, 'live-price-continuation');
+  mkdirSync(liveRunDir, { recursive: true });
+  writeSimpleContinuation(liveContDir, 1050, 1250, 950);
+  writeFileSync(
+    join(liveRunDir, 'config.json'),
+    JSON.stringify({
+      SEARCHER_SQL_LIVE_INPUT_PATH: join(edgesLive, 'sql-live-input.json'),
+      SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR: liveContDir,
+      SEARCHER_DISCOVERY_TO_BLOCK: '950',
+      [f1.envKey]: '1',
+      [f2.envKey]: '1',
+      [f3.envKey]: '0',
+    }),
+  );
+
+  // At anchorBlock=1150, both cover it -> must pick DryRun because 3 active protocols > 2 active protocols!
+  const chosenAt1150 = resolvePreferredStartupPackageBinding({
+    venuesRoot,
+    acceptanceRoot: join(root, 'no-acceptance'),
+    anchorBlock: 1150,
+    dryRunRunsRoot,
+    liveRunsRoot,
+    liveContinuationDir: liveContDir,
+  });
+  assert.ok(chosenAt1150);
+  assert.equal(chosenAt1150.kind, 'recent-dryrun');
+  assert.equal(chosenAt1150.activeFamilyCount, 3);
+  assert.equal(chosenAt1150.edgesDir, edgesDry);
+  assert.equal(chosenAt1150.continuationDir, dryContDir);
+  assert.equal(chosenAt1150.discoveryToBlock, 900);
+
+  // If DryRun baseline is ahead of anchorBlock (e.g. DryRun rotated to 1300..1400) while Live covers 1150 -> picks Live!
+  writeSimpleContinuation(dryContDir, 1300, 1400, 900);
+  const chosenFallbackLive = resolvePreferredStartupPackageBinding({
+    venuesRoot,
+    acceptanceRoot: join(root, 'no-acceptance'),
+    anchorBlock: 1150,
+    dryRunRunsRoot,
+    liveRunsRoot,
+    liveContinuationDir: liveContDir,
+  });
+  assert.ok(chosenFallbackLive);
+  assert.equal(chosenFallbackLive.kind, 'recent-live');
+  assert.equal(chosenFallbackLive.activeFamilyCount, 2);
+  assert.equal(chosenFallbackLive.edgesDir, edgesLive);
+  assert.equal(chosenFallbackLive.continuationDir, liveContDir);
 });

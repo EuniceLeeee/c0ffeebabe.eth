@@ -56,6 +56,15 @@ export function buildKeylessDryRunBaseSettings(options?: {
   readonly overrides?: Readonly<Record<string, string>>;
 }): Readonly<Record<string, string>>;
 
+export function parseDisabledSelectors(
+  raw?: string | Iterable<string> | null,
+): readonly string[];
+
+export function resolveDisabledSelectorEnvOverrides(
+  venuesRoot: string,
+  disabledSelectors?: string | Iterable<string> | null,
+): Readonly<Record<string, "0">>;
+
 export interface SealedPackageFamilyActivationResult {
   readonly activeSelectors: readonly string[];
   readonly familyEnv: Readonly<Record<string, "0" | "1">>;
@@ -79,6 +88,7 @@ export function resolveSealedPackageFamilyActivation(input: {
   readonly currentHead?: number;
   readonly enforceLaunchReady?: boolean;
   readonly environment?: Readonly<Record<string, string | undefined>>;
+  readonly disabledSelectors?: string | Iterable<string> | null;
 }): SealedPackageFamilyActivationResult;
 
 export function verifySealedPackageAcceptedFamilies(input: {
@@ -108,7 +118,38 @@ export function applyReplayStartupEnvFromPackage(input: {
   readonly maxHops?: number;
   readonly venuesRoot: string;
   readonly acceptanceRoot?: string;
+  readonly disabledSelectors?: string | Iterable<string> | null;
+  readonly packageFamilyEnv?: Readonly<Record<string, string>>;
+  readonly startupRevertFilter?: "0" | "1" | string;
 }): SealedPackageFamilyActivationResult;
+
+export interface PreferredStartupPackageBinding {
+  readonly tier: 1 | 2;
+  readonly kind: "recent-dryrun" | "recent-live" | "acceptance-package";
+  readonly label: string;
+  readonly edgesDir: string;
+  readonly continuationDir: string;
+  readonly bindingsCacheFile: string | null;
+  readonly topologyCacheFile: string | null;
+  readonly familyEnv: Readonly<Record<string, "0" | "1">>;
+  readonly activeFamilyCount: number;
+  readonly startupRevertFilter: string;
+  readonly discoveryToBlock: number | null;
+  readonly baselineBlock: number;
+  readonly headBlock: number;
+}
+
+export function resolvePreferredStartupPackageBinding(input: {
+  readonly repoRoot?: string;
+  readonly venuesRoot: string;
+  readonly acceptanceRoot?: string;
+  readonly anchorBlock: number;
+  readonly strictCutoff?: boolean;
+  readonly maxAgeBlocks?: number;
+  readonly dryRunRunsRoot?: string | null;
+  readonly liveRunsRoot?: string | null;
+  readonly liveContinuationDir?: string | null;
+}): PreferredStartupPackageBinding | null;
 
 export function decodeContinuationEnvelope(filePath: string, verifyChecksum?: boolean): any;
 export interface ContinuationJournalInspection {
@@ -149,4 +190,6 @@ export function seedStartupPackageBindingsAndCaches(input: {
   readonly destTopologyCache?: string;
   readonly continuationDir?: string;
   readonly priorRunsDir?: string;
+  readonly extraBindingsCacheFile?: string | null;
+  readonly extraTopologyCacheFile?: string | null;
 }): { readonly destBindingsCache: string | null };

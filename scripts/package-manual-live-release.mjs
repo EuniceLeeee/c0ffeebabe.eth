@@ -596,7 +596,8 @@ test('sql-live-policy imports production-startup-package directly and enforces b
   assert.equal(EXECUTOR, PRODUCTION_BOTVM_ADDRESS.toLowerCase());
   assert.equal(CODE, PRODUCTION_BOTVM_CODE_HASH.toLowerCase());
   assert.deepEqual(settings, buildSealedLiveSettings());
-  assert.equal(settings.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_ENABLED, '1');
+      assert.equal(settings.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_ENABLED, '1');
+  assert.equal(settings.SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER, '0');
   assert.equal(settings.SEARCHER_BLOCKSCAN_MAX_CANDIDATES, '128');
   assert.equal(settings.SEARCHER_BLOCKSCAN_SOLVER_TOP_K_AFTER_P, '32');
   assert.equal(settings.SEARCHER_BLOCKSCAN_EARLY_SUBMIT, '1');
@@ -762,6 +763,7 @@ export async function packageManualLiveRelease({
   discoveryHash,
   handoffDir,
   seedLiveContinuation = false,
+  disabledSelectors = [],
 }) {
   assert.equal(process.getuid(), 0, 'package-manual-live-release must run as root');
   assert(
@@ -885,6 +887,7 @@ export async function packageManualLiveRelease({
     receiptPath: stagedReceiptPath,
     currentHead: pin.number,
     enforceLaunchReady: true,
+    disabledSelectors,
   });
   writeFileSync(
     join(stagingRelease, 'acceptance/activation.json'),
@@ -1223,6 +1226,7 @@ if (process.argv[1] && pathToFileURL(realpathSync(resolve(process.argv[1]))).hre
       'discovery-to-block': { type: 'string' },
       'discovery-hash': { type: 'string' },
       'handoff-dir': { type: 'string' },
+      'disable-selectors': { type: 'string' },
       'seed-live-continuation': { type: 'boolean' },
       'switch-current': { type: 'boolean' },
     },
@@ -1236,6 +1240,7 @@ if (process.argv[1] && pathToFileURL(realpathSync(resolve(process.argv[1]))).hre
       values['discovery-to-block'] !== undefined ? Number(values['discovery-to-block']) : undefined,
     discoveryHash: values['discovery-hash'],
     handoffDir: values['handoff-dir'],
+    disabledSelectors: values['disable-selectors'] ?? [],
     seedLiveContinuation: values['seed-live-continuation'] === true,
     switchCurrent: values['switch-current'] === true,
   });

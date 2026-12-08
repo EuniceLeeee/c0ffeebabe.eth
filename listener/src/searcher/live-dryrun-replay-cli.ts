@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
-import { appendFile, mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { appendFile, chmod, copyFile, cp, mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
 import { createServer as createNetServer } from "node:net";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -13,8 +13,12 @@ import type { BlockRpcCache, CompetitorTriageRecord } from "./competitor-triage.
 import {
   PRODUCTION_BOTVM_ADDRESS,
   PRODUCTION_BOTVM_OWNER,
+  type PreferredStartupPackageBinding,
   applyReplayStartupEnvFromPackage,
+  parseDisabledSelectors,
   resolveContinuationPinnedDiscoveryToBlock,
+  resolveDisabledSelectorEnvOverrides,
+  resolvePreferredStartupPackageBinding,
   resolveSealedPackageFamilyActivation,
   seedStartupPackageBindingsAndCaches,
 } from "./production-startup-package.mjs";
@@ -120,6 +124,7 @@ async function seedIsolatedStateDir(input: {
   readonly targetStateDir: string;
   readonly targetContinuationDir: string;
   readonly anchorBlock: number;
+  readonly hintedBaselineBlock?: number;
 }): Promise<{ readonly seededContinuation: boolean; readonly effectiveBlock?: number; readonly rewoundToBlock?: number }> {
   const src = resolve(input.sourceStateDir);
   assert(existsSync(src) && lstatSync(src).isDirectory(), `Seed state directory not found: ${src}`);
@@ -152,53 +157,89 @@ async function seedIsolatedStateDir(input: {
           // Fall back to direct copy below.
         }
       }
-      await writeFile(dstFile, readFileSync(srcFile), { mode: 0o600 });
+      await copyFile(srcFile, dstFile);
+      await chmod(dstFile, 0o600);
     }
   }
 
-  const srcCont = join(src, "continuation");
-  const srcCurrent = join(srcCont, "current.bin");
-  if (!existsSync(srcCont) || !existsSync(srcCurrent)) {
+  const srcCont = existsSync(join(src, "continuation", "current.bin"))
+    ? join(src, "continuation")
+    : existsSync(join(src, "current.bin"))
+      ? src
+      : null;
+  if (!srcCont) {
     return { seededContinuation: false };
   }
+  const srcCurrent = join(srcCont, "current.bin");
 
-  // Copy all committed continuation files into targetContinuationDir with mode 0o600.
-  for (const entry of readdirSync(srcCont, { withFileTypes: true })) {
-    if (!entry.isFile() || !/^[a-zA-Z0-9.-]+$/.test(entry.name)) continue;
-    await writeFile(join(input.targetContinuationDir, entry.name), readFileSync(join(srcCont, entry.name)), {
-      mode: 0o600,
-    });
+  const current = decodeSignedContinuationFile(srcCurrent).value;
+  if (current?.version !== 2 || !current.pointer?.baseline?.file) {
+    return { seededContinuation: false };
   }
-
-  // If the copied continuation head is strictly ahead of anchorBlock while its baseline is <= anchorBlock,
-  // rewind ONLY the copied pointer in targetContinuationDir back to the latest entry <= anchorBlock.
-  const targetCurrent = join(input.targetContinuationDir, "current.bin");
-  const current = decodeSignedContinuationFile(targetCurrent).value;
-  if (current?.version !== 2 || !current.pointer) return { seededContinuation: false };
   const pointer = current.pointer;
-  const baselineData = decodeSignedContinuationFile(join(input.targetContinuationDir, pointer.baseline.file)).value;
-  const baselineBlock: number = baselineData?.pricing?.pricing?.effectiveMids?.source?.number;
   assert(
-    Number.isSafeInteger(baselineBlock) && baselineBlock <= input.anchorBlock,
-    `Seed continuation baseline block ${baselineBlock} is ahead of warm anchor ${input.anchorBlock}`,
+    existsSync(join(srcCont, pointer.baseline.file)),
+    `Missing continuation baseline file in ${srcCont}: ${pointer.baseline.file}`,
   );
 
+  // Walk pointer.head in srcCont BEFORE copying so post-anchorBlock deltas and archived rounds
+  // are skipped and the 700+ MB baseline is not redundantly deserialized when a delta <= anchorBlock hits.
   let cursor = pointer.head;
   let rewound = false;
-  let effectiveBlock = baselineBlock;
+  let effectiveBlock: number | undefined;
+  const skippedHeadFiles = new Set<string>();
   while (cursor) {
-    const rec = decodeSignedContinuationFile(join(input.targetContinuationDir, cursor.file)).value;
-    const recBlock: number | undefined = rec?.delta?.pricing?.effectiveMids?.source?.number ?? rec?.delta?.source?.number;
+    const rec = decodeSignedContinuationFile(join(srcCont, cursor.file)).value;
+    const recBlock: number | undefined =
+      rec?.delta?.pricing?.effectiveMids?.source?.number ?? rec?.delta?.source?.number;
     if (typeof recBlock === "number" && recBlock <= input.anchorBlock) {
       effectiveBlock = recBlock;
       break;
     }
+    skippedHeadFiles.add(cursor.file);
     cursor = rec?.previous ?? null;
     rewound = true;
   }
+
+  if (effectiveBlock === undefined) {
+    const canUseHint =
+      input.hintedBaselineBlock !== undefined &&
+      Number.isSafeInteger(input.hintedBaselineBlock) &&
+      input.hintedBaselineBlock > 0 &&
+      input.hintedBaselineBlock <= input.anchorBlock;
+    const baselineBlock: number = canUseHint
+      ? input.hintedBaselineBlock!
+      : decodeSignedContinuationFile(join(srcCont, pointer.baseline.file)).value?.pricing?.pricing
+          ?.effectiveMids?.source?.number;
+    assert(
+      Number.isSafeInteger(baselineBlock) && baselineBlock <= input.anchorBlock,
+      `Seed continuation baseline block ${baselineBlock} is ahead of warm anchor ${input.anchorBlock}`,
+    );
+    effectiveBlock = baselineBlock;
+  }
+
+  const activeBaselineFiles = new Set<string>([pointer.baseline.file]);
+  if (typeof pointer.baseline.historical?.file === "string") {
+    activeBaselineFiles.add(pointer.baseline.historical.file);
+  }
+
+  // Copy only the active baseline + unskipped deltas (kernel copyFile preserves stat.nlink === 1).
+  for (const entry of readdirSync(srcCont, { withFileTypes: true })) {
+    if (!entry.isFile() || !/^[a-zA-Z0-9.-]+$/.test(entry.name)) continue;
+    if (entry.name === "current.bin") continue;
+    if (entry.name.startsWith("previous-")) continue;
+    if (entry.name.startsWith("baseline-") && !activeBaselineFiles.has(entry.name)) continue;
+    if (skippedHeadFiles.has(entry.name)) continue;
+    if (cursor === null && entry.name.startsWith("delta-")) continue;
+    const dstPath = join(input.targetContinuationDir, entry.name);
+    await copyFile(join(srcCont, entry.name), dstPath);
+    await chmod(dstPath, 0o600);
+  }
+
+  const targetCurrent = join(input.targetContinuationDir, "current.bin");
   if (rewound) {
     const newIdentity = cursor
-      ? decodeSignedContinuationFile(join(input.targetContinuationDir, cursor.file)).value.identity
+      ? decodeSignedContinuationFile(join(srcCont, cursor.file)).value.identity
       : pointer.baseline.identity;
     await writeSignedContinuationFile(targetCurrent, {
       version: 2,
@@ -210,6 +251,8 @@ async function seedIsolatedStateDir(input: {
     });
     return { seededContinuation: true, effectiveBlock, rewoundToBlock: effectiveBlock };
   }
+  await copyFile(srcCurrent, targetCurrent);
+  await chmod(targetCurrent, 0o600);
   return { seededContinuation: true, effectiveBlock };
 }
 
@@ -351,16 +394,48 @@ function isolateReplayProcessEnv(): void {
   delete process.env.SEARCHER_SQL_NATIVE_RESUME_REVIEW_SHA256;
 }
 
-function applyStaticFamilyActivationFlags(): void {
+function resolveLatestPreferredPackageFamilyEnv(
+  venuesRoot: string,
+  acceptanceRoot: string,
+): Readonly<Record<string, "0" | "1">> | undefined {
+  // Inspect latest DryRun vs Live package protocol sets without anchor age filtering
+  // so shared-ready-7200 (N-7202 -> N-2) also inherits the richer listed protocol set.
+  for (const probeBlock of [Number.MAX_SAFE_INTEGER - 1]) {
+    const pkg = resolvePreferredStartupPackageBinding({
+      repoRoot,
+      venuesRoot,
+      acceptanceRoot,
+      anchorBlock: probeBlock,
+      maxAgeBlocks: Number.MAX_SAFE_INTEGER,
+    });
+    if (pkg) return pkg.familyEnv;
+  }
+  return undefined;
+}
+
+function applyStaticFamilyActivationFlags(disabledSelectors: readonly string[] = []): void {
+  const venuesRoot = join(listenerRoot, "src/searcher/venues/selector-native");
+  const acceptanceRoot =
+    process.env.SEARCHER_PROTOCOL_ACCEPTANCE_ROOT ?? DEFAULT_PROTOCOL_ACCEPTANCE_ROOT;
+  const preferredFamilyEnv = resolveLatestPreferredPackageFamilyEnv(venuesRoot, acceptanceRoot);
+  if (preferredFamilyEnv) {
+    for (const [key, value] of Object.entries(preferredFamilyEnv)) {
+      process.env[key] ??= value;
+    }
+  }
   const activation = resolveSealedPackageFamilyActivation({
-    venuesRoot: join(listenerRoot, "src/searcher/venues/selector-native"),
-    acceptanceRoot:
-      process.env.SEARCHER_PROTOCOL_ACCEPTANCE_ROOT ?? DEFAULT_PROTOCOL_ACCEPTANCE_ROOT,
+    venuesRoot,
+    acceptanceRoot,
     enforceLaunchReady: false,
     environment: process.env,
+    disabledSelectors,
   });
   for (const [key, value] of Object.entries(activation.familyEnv)) {
     process.env[key] ??= value;
+  }
+  const disabledOverrides = resolveDisabledSelectorEnvOverrides(venuesRoot, disabledSelectors);
+  for (const [key, value] of Object.entries(disabledOverrides)) {
+    process.env[key] = value;
   }
 }
 
@@ -414,6 +489,7 @@ const HELP_TEXT = [
   "  --ready-dir <DIR>           Use/copy an existing verified Ready package into <runDir>/ready/.",
   "  --seed-state-dir <DIR>      Copy an existing isolated state/ (continuation + caches) into <runDir>/state/.",
   "  --refresh-selectors <CSV>   Reopen & refresh specific selectors (e.g. 0x032d2276) on warm when resuming.",
+  "  --disable-selectors <CSV>   Delist/disable specific selectors or family env keys via CLI (sets =0).",
   "  --window-file <JSON>        Build a fresh Ready package in <runDir>/ready/ from pinned window JSON.",
   "  --from-block <A>            Build a fresh Ready package from [A, B] via SQL module.",
   "  --to-block <B>              End block B when using --from-block.",
@@ -1053,8 +1129,11 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
     );
 
   // Isolate env before dynamically importing searcher runtime / triage modules.
+  const disabledSelectorsRaw =
+    typeof values["disable-selectors"] === "string" ? values["disable-selectors"] : undefined;
+  const disabledSelectors = parseDisabledSelectors(disabledSelectorsRaw);
   isolateReplayProcessEnv();
-  applyStaticFamilyActivationFlags();
+  applyStaticFamilyActivationFlags(disabledSelectors);
 
   const [
     { fetchCompetitorTxHashes, triageCompetitorTx },
@@ -1149,6 +1228,31 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       const targetTo = strictCutoff ? txBlock - 2 : txBlock;
       const outOfParquet =
         bounds !== null && (targetTo > bounds.toBlock || txBlock < bounds.fromBlock);
+      if (outOfParquet && bounds !== null && targetTo > bounds.toBlock) {
+        const pkg = resolvePreferredStartupPackageBinding({
+          repoRoot,
+          venuesRoot: join(listenerRoot, "src/searcher/venues/selector-native"),
+          anchorBlock: Math.max(1, txBlock - 2),
+          strictCutoff,
+        });
+        const pkgInputPath = pkg ? join(pkg.edgesDir, "sql-live-input.json") : null;
+        if (pkg && pkgInputPath && existsSync(pkgInputPath)) {
+          const meta = await inspectStaticRouteCoverage({ readyInputPath: pkgInputPath, legs: [] });
+          if (meta.readyFromBlock !== null && meta.readyToBlock !== null) {
+            const boundEntry: ReadyPoolEntry = {
+              readyDir: pkg.edgesDir,
+              inputPath: pkgInputPath,
+              fromBlock: meta.readyFromBlock,
+              toBlock: meta.readyToBlock,
+              seedStateDir: pkg.continuationDir,
+            };
+            if (!readyPool.some((p) => resolve(p.readyDir) === resolve(pkg.edgesDir))) {
+              readyPool.push(boundEntry);
+            }
+            return { status: "STALE_FALLBACK", pkg: boundEntry };
+          }
+        }
+      }
       return {
         status: outOfParquet ? "OUT_OF_PARQUET_RANGE" : "NO_COVERING_READY",
         pkg: null,
@@ -1277,7 +1381,11 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
             txHash: txEntries[i]!.txHash,
             readyInputPath: resolvedReady.pkg?.inputPath,
             continuationDir: resolvedReady.pkg?.seedStateDir
-              ? join(resolvedReady.pkg.seedStateDir, "continuation")
+              ? existsSync(join(resolvedReady.pkg.seedStateDir, "continuation", "current.bin"))
+                ? join(resolvedReady.pkg.seedStateDir, "continuation")
+                : existsSync(join(resolvedReady.pkg.seedStateDir, "current.bin"))
+                  ? resolvedReady.pkg.seedStateDir
+                  : undefined
               : undefined,
             blockCache,
           });
@@ -1409,6 +1517,9 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
         }
         if (maxHopsRaw !== undefined) {
           childArgs.push("--max-hops", maxHopsRaw);
+        }
+        if (disabledSelectors.length > 0) {
+          childArgs.push("--disable-selectors", disabledSelectors.join(","));
         }
 
         try {
@@ -1568,12 +1679,19 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       parquetBounds,
       sharedPoolDir: sharedPool.versionDir,
       plannedWindows,
-      readyPool: readyPool.map((p) => ({
-        readyDir: p.readyDir,
-        fromBlock: p.fromBlock,
-        toBlock: p.toBlock,
-        liveStateHeadBlock: resolveContinuationHeadBlock(join(p.readyDir, "live-state", "continuation"))?.headBlock ?? null,
-      })),
+      readyPool: readyPool.map((p) => {
+        const contPath = p.seedStateDir
+          ? existsSync(join(p.seedStateDir, "continuation", "current.bin"))
+            ? join(p.seedStateDir, "continuation")
+            : p.seedStateDir
+          : join(p.readyDir, "live-state", "continuation");
+        return {
+          readyDir: p.readyDir,
+          fromBlock: p.fromBlock,
+          toBlock: p.toBlock,
+          liveStateHeadBlock: resolveContinuationHeadBlock(contPath)?.headBlock ?? null,
+        };
+      }),
       readyStatusCounts: Object.fromEntries([...readyStatusCounts.entries()].sort()),
       verdictCounts: Object.fromEntries([...verdictCounts.entries()].sort()),
       liveLaneCounts: Object.fromEntries([...laneCounts.entries()].sort()),
@@ -1649,6 +1767,7 @@ async function main(): Promise<void> {
       "ready-dir": { type: "string" },
       "seed-state-dir": { type: "string" },
       "refresh-selectors": { type: "string" },
+      "disable-selectors": { type: "string" },
       "max-hops": { type: "string" },
       "window-file": { type: "string" },
       "from-block": { type: "string" },
@@ -1782,11 +1901,26 @@ async function main(): Promise<void> {
   const acceptanceRoot =
     process.env.SEARCHER_PROTOCOL_ACCEPTANCE_ROOT ?? DEFAULT_PROTOCOL_ACCEPTANCE_ROOT;
   const acceptanceLayout = resolveAcceptanceLayout(acceptanceRoot);
+  const venuesRoot = join(listenerRoot, "src/searcher/venues/selector-native");
+  const disabledSelectors = parseDisabledSelectors(values["disable-selectors"]);
+  const preferredPkgCandidate: PreferredStartupPackageBinding | null = resolvePreferredStartupPackageBinding({
+    repoRoot,
+    venuesRoot,
+    acceptanceRoot,
+    anchorBlock,
+    strictCutoff,
+  });
+  const latestPackageFamilyEnv =
+    preferredPkgCandidate?.familyEnv ?? resolveLatestPreferredPackageFamilyEnv(venuesRoot, acceptanceRoot);
+  let boundFallbackPkg: PreferredStartupPackageBinding | null = null;
+
   seedStartupPackageBindingsAndCaches({
     acceptanceRoot,
     targetStaticBindingsDir: staticBindingsDir,
     destBindingsCache: programBindingsCacheFile,
     destTopologyCache: join(stateDir, "sql-topology-cache.json"),
+    extraBindingsCacheFile: preferredPkgCandidate?.bindingsCacheFile ?? null,
+    extraTopologyCacheFile: preferredPkgCandidate?.topologyCacheFile ?? null,
   });
 
   const refreshSelectors = parseSelectorCsv(values["refresh-selectors"]);
@@ -1807,7 +1941,7 @@ async function main(): Promise<void> {
   process.env.SEARCHER_LIVE_RPC_URL = rpcUrl;
   process.env.MAINNET_RPC_URL = rpcUrl;
 
-  // Import canonical startup package settings & PASS family activation (+ thin CLI/replay overrides).
+  // Import canonical startup package settings & bound family activation (+ thin CLI/replay overrides).
   applyReplayStartupEnvFromPackage({
     env: process.env,
     botvmAddress,
@@ -1817,8 +1951,11 @@ async function main(): Promise<void> {
     wethInput,
     isPrefixReplay,
     maxHops: maxHopsOverride,
-    venuesRoot: join(listenerRoot, "src/searcher/venues/selector-native"),
+    venuesRoot,
     acceptanceRoot,
+    disabledSelectors,
+    packageFamilyEnv: latestPackageFamilyEnv,
+    startupRevertFilter: "0",
   });
 
   let runtimeCommit = process.env.SEARCHER_RUNTIME_COMMIT ?? "";
@@ -2173,6 +2310,37 @@ async function main(): Promise<void> {
                   strictMaxToBlock,
                 });
               }
+              // Target block is newer than GCS Parquet sync bounds: bind recent Live/DryRun startup package + its warm price table.
+              if (
+                preferredPkgCandidate !== null &&
+                seedStateDir === undefined &&
+                values["shared-live-state-dir"] === undefined
+              ) {
+                boundFallbackPkg = preferredPkgCandidate;
+                console.log(
+                  `[searcher/replay-live] ${JSON.stringify({
+                    phase: "startup-package-bound",
+                    reason: "ahead-of-parquet-bounds",
+                    parquetToBlock: bounds.toBlock,
+                    kind: boundFallbackPkg.kind,
+                    label: boundFallbackPkg.label,
+                    activeFamilyCount: boundFallbackPkg.activeFamilyCount,
+                    disabledSelectors,
+                    edgesDir: boundFallbackPkg.edgesDir,
+                    continuationDir: boundFallbackPkg.continuationDir,
+                    baselineBlock: boundFallbackPkg.baselineBlock,
+                    headBlock: boundFallbackPkg.headBlock,
+                    discoveryToBlock: boundFallbackPkg.discoveryToBlock,
+                    anchorBlock,
+                  })}`,
+                );
+                return importReadyPackageToIsolatedDir({
+                  sourceReadyDir: boundFallbackPkg.edgesDir,
+                  targetReadyRoot: dirs.readyDir,
+                  subDirName: "package",
+                  strictMaxToBlock,
+                });
+              }
               if (existsSync(join(acceptanceLayout.edgesDir, "sql-live-input.json"))) {
                 return importReadyPackageToIsolatedDir({
                   sourceReadyDir: acceptanceLayout.edgesDir,
@@ -2220,6 +2388,9 @@ async function main(): Promise<void> {
     sharedLiveStateDir !== undefined &&
     (anchorBlock >= baseAnchor || explicitSharedLiveStateDir !== undefined);
   const resolveDiscoveryAnchorBlock = (): number => {
+    if (!strictCutoff && boundFallbackPkg?.discoveryToBlock) {
+      return boundFallbackPkg.discoveryToBlock;
+    }
     if (seededStateInfo.seededContinuation && !strictCutoff) {
       const pinned = resolveContinuationPinnedDiscoveryToBlock(continuationDir);
       if (pinned !== null) return pinned;
@@ -2258,6 +2429,7 @@ async function main(): Promise<void> {
       codeOverride,
       ...(strictCutoff ? ["--strict-cutoff"] : []),
       ...(maxHopsOverride !== undefined ? ["--max-hops", String(maxHopsOverride)] : []),
+      ...(disabledSelectors.length > 0 ? ["--disable-selectors", disabledSelectors.join(",")] : []),
     ];
     console.log(
       `[searcher/replay-live] ${JSON.stringify({
@@ -2296,6 +2468,20 @@ async function main(): Promise<void> {
         targetStateDir: stateDir,
         targetContinuationDir: continuationDir,
         anchorBlock,
+      });
+      process.env.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_ENABLED = seededStateInfo.seededContinuation
+        ? "1"
+        : "0";
+      return;
+    }
+
+    if (boundFallbackPkg !== null && values["no-shared-live-state"] !== true) {
+      seededStateInfo = await seedIsolatedStateDir({
+        sourceStateDir: boundFallbackPkg.continuationDir,
+        targetStateDir: stateDir,
+        targetContinuationDir: continuationDir,
+        anchorBlock,
+        hintedBaselineBlock: boundFallbackPkg.baselineBlock,
       });
       process.env.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_ENABLED = seededStateInfo.seededContinuation
         ? "1"

@@ -840,6 +840,55 @@ function createSemaphore(limit: number) {
   };
 }
 
+interface AdaptiveSemaphore {
+  <T>(fn: () => Promise<T>): Promise<T>;
+  onThrottle(): void;
+  onSuccess(): void;
+  readonly currentLimit: number;
+}
+
+function createAdaptiveSemaphore(maxLimit: number, initialLimit: number, minLimit = 4): AdaptiveSemaphore {
+  let limit = Math.max(minLimit, Math.min(maxLimit, initialLimit));
+  let active = 0;
+  let successStreak = 0;
+  const waiters: Array<() => void> = [];
+  const drain = () => {
+    while (active < limit && waiters.length > 0) {
+      const next = waiters.shift();
+      if (next) next();
+    }
+  };
+  const run = (async <T>(fn: () => Promise<T>): Promise<T> => {
+    while (active >= limit) {
+      await new Promise<void>((resolveWait) => waiters.push(resolveWait));
+    }
+    active++;
+    try {
+      return await fn();
+    } finally {
+      active--;
+      drain();
+    }
+  }) as AdaptiveSemaphore;
+  run.onThrottle = () => {
+    successStreak = 0;
+    limit = Math.max(minLimit, Math.floor(limit / 2));
+  };
+  run.onSuccess = () => {
+    if (limit >= maxLimit) return;
+    successStreak++;
+    if (successStreak >= 12) {
+      successStreak = 0;
+      limit = Math.min(maxLimit, limit + 1);
+      drain();
+    }
+  };
+  Object.defineProperty(run, "currentLimit", {
+    get: () => limit,
+  });
+  return run;
+}
+
 export function isTransientRpcFailure(err: unknown): boolean {
   if (!err || typeof err !== "object") return false;
   const rec = err as { statusCode?: unknown; status?: unknown; code?: unknown; message?: unknown };
@@ -874,14 +923,22 @@ export function isTransientRpcFailure(err: unknown): boolean {
   );
 }
 
-async function withGentleRetry<T>(fn: () => Promise<T>): Promise<T> {
+async function withGentleRetry<T>(
+  fn: () => Promise<T>,
+  hooks?: { readonly onThrottle?: () => void; readonly onSuccess?: () => void },
+): Promise<T> {
   const delays = [500, 1200, 2500, 5000, 9000, 15000];
   let lastErr: unknown;
   for (let attempt = 0; attempt <= delays.length; attempt++) {
     try {
-      return await fn();
+      const res = await fn();
+      hooks?.onSuccess?.();
+      return res;
     } catch (err) {
       lastErr = err;
+      if (isRpcThrottleError(err) || Number((err as { statusCode?: unknown; status?: unknown })?.statusCode ?? (err as { status?: unknown })?.status ?? 0) === 429) {
+        hooks?.onThrottle?.();
+      }
       if (attempt === delays.length || !isTransientRpcFailure(err)) throw err;
       const jitter = Math.floor(Math.random() * 250);
       await new Promise((r) => setTimeout(r, delays[attempt]! + jitter));
@@ -1108,6 +1165,7 @@ export async function createRpcOnChainClassifier(config: {
   readonly allEdges: readonly SqlPriceEdge[];
   readonly quotedEdgeIds?: ReadonlySet<string>;
   readonly upstreamWitnesses?: ReadonlyMap<string, FunnelWitnessInfo>;
+  readonly getUpstreamWitnesses?: () => Promise<ReadonlyMap<string, FunnelWitnessInfo>>;
   readonly runHistoricalBackrun?: HistoricalBackrunProbeFn;
   readonly fundingAssets: any;
   readonly fundingTableSha256: string;
@@ -1118,12 +1176,40 @@ export async function createRpcOnChainClassifier(config: {
   ) => Promise<import("./runtime/live-blockscan-runtime.js").StageBProbeSession>;
   readonly rpcConcurrency?: number;
   readonly simConcurrency?: number;
+  readonly stageFConcurrency?: number;
   readonly progress?: (msg: string) => void;
 }): Promise<{ classifier: OnChainClassifier; destroy: () => void }> {
-  const rpcLimit = Math.max(1, Math.min(16, config.rpcConcurrency ?? 12));
-  const simLimit = Math.max(1, Math.min(8, config.simConcurrency ?? 6));
-  const rpcSem = createSemaphore(rpcLimit);
-  const simSem = createSemaphore(simLimit);
+  const envRpcConc = Number(process.env.MEV_ACCEPTANCE_FUNNEL_RPC_CONCURRENCY ?? "");
+  const envSimConc = Number(process.env.MEV_ACCEPTANCE_FUNNEL_SIM_CONCURRENCY ?? "");
+  const envStageFConc = Number(process.env.MEV_ACCEPTANCE_FUNNEL_STAGE_F_CONCURRENCY ?? "");
+  const rpcLimit = Math.max(
+    1,
+    Math.min(36, config.rpcConcurrency ?? (Number.isInteger(envRpcConc) && envRpcConc >= 1 ? envRpcConc : 28)),
+  );
+  const simLimit = Math.max(
+    1,
+    Math.min(32, config.simConcurrency ?? (Number.isInteger(envSimConc) && envSimConc >= 1 ? envSimConc : 20)),
+  );
+  const stageFLimit = Math.max(
+    1,
+    Math.min(32, config.stageFConcurrency ?? (Number.isInteger(envStageFConc) && envStageFConc >= 1 ? envStageFConc : 24)),
+  );
+  const rpcSem = createAdaptiveSemaphore(rpcLimit, rpcLimit, Math.min(6, rpcLimit));
+  const simSem = createAdaptiveSemaphore(simLimit, simLimit, Math.min(4, simLimit));
+  const sharedFundingCache = createNodeFundingCache({ reuseBindingsAcrossBlocks: true });
+  let memoizedWitnesses: ReadonlyMap<string, FunnelWitnessInfo> | undefined = config.upstreamWitnesses;
+  let witnessLoadPromise: Promise<ReadonlyMap<string, FunnelWitnessInfo> | undefined> | undefined;
+  const ensureUpstreamWitnesses = async (): Promise<ReadonlyMap<string, FunnelWitnessInfo> | undefined> => {
+    if (memoizedWitnesses !== undefined) return memoizedWitnesses;
+    if (!config.getUpstreamWitnesses) return undefined;
+    if (!witnessLoadPromise) {
+      witnessLoadPromise = config.getUpstreamWitnesses().then((m) => {
+        memoizedWitnesses = m;
+        return m;
+      });
+    }
+    return witnessLoadPromise;
+  };
 
   const provider = new JsonRpcProvider(config.rpcUrl, 1, { staticNetwork: true });
   const codeMemo = new Map<string, Promise<string>>();
@@ -1134,7 +1220,7 @@ export async function createRpcOnChainClassifier(config: {
     const k = addr.toLowerCase();
     let p = codeMemo.get(k);
     if (!p) {
-      p = rpcSem(() => withGentleRetry(() => provider.getCode(k, config.source.number)));
+      p = rpcSem(() => withGentleRetry(() => provider.getCode(k, config.source.number), rpcSem));
       codeMemo.set(k, p);
     }
     return p;
@@ -1143,7 +1229,7 @@ export async function createRpcOnChainClassifier(config: {
     const k = `${to.toLowerCase()}:${data.toLowerCase()}`;
     let p = callMemo.get(k);
     if (!p) {
-      p = rpcSem(() => withGentleRetry(() => provider.call({ to, data, blockTag: config.source.number })));
+      p = rpcSem(() => withGentleRetry(() => provider.call({ to, data, blockTag: config.source.number }), rpcSem));
       callMemo.set(k, p);
     }
     return p;
@@ -1152,7 +1238,7 @@ export async function createRpcOnChainClassifier(config: {
     const k = `${addr.toLowerCase()}:${slot.toLowerCase()}`;
     let p = storageMemo.get(k);
     if (!p) {
-      p = rpcSem(() => withGentleRetry(() => provider.getStorage(addr, slot, config.source.number)));
+      p = rpcSem(() => withGentleRetry(() => provider.getStorage(addr, slot, config.source.number), rpcSem));
       storageMemo.set(k, p);
     }
     return p;
@@ -1228,7 +1314,7 @@ export async function createRpcOnChainClassifier(config: {
           throw new Error(`eth_simulateV1 failed: ${resp.statusCode}`);
         }
         return (body.result?.[0]?.calls ?? []) as Array<{ status: string; returnData: string }>;
-      }),
+      }, simSem),
     );
   }
 
@@ -1260,16 +1346,24 @@ export async function createRpcOnChainClassifier(config: {
     );
 
     const chunkSize = 75;
+    const ercChunks: Array<typeof ercPairs> = [];
     for (let i = 0; i < ercPairs.length; i += chunkSize) {
-      const slice = ercPairs.slice(i, i + chunkSize);
-      const calls = slice.map((u) => ({
-        from: ZERO_ADDRESS,
-        to: u.token,
-        data: ERC20_IFACE.encodeFunctionData("balanceOf", [u.account]),
-        gas: "0x30d40",
-        gasPrice: "0x0",
-      }));
-      const res = await simRawCalls(calls);
+      ercChunks.push(ercPairs.slice(i, i + chunkSize));
+    }
+    const chunkResults = await Promise.all(
+      ercChunks.map(async (slice) => {
+        const calls = slice.map((u) => ({
+          from: ZERO_ADDRESS,
+          to: u.token,
+          data: ERC20_IFACE.encodeFunctionData("balanceOf", [u.account]),
+          gas: "0x30d40",
+          gasPrice: "0x0",
+        }));
+        const res = await simRawCalls(calls);
+        return { slice, res };
+      }),
+    );
+    for (const { slice, res } of chunkResults) {
       for (let j = 0; j < slice.length; j++) {
         const r = res[j];
         if (r?.status === "0x1" && typeof r.returnData === "string" && /^0x[0-9a-fA-F]{64}$/.test(r.returnData)) {
@@ -1658,6 +1752,7 @@ export async function createRpcOnChainClassifier(config: {
                   { source: config.source, header },
                   { signal: new AbortController().signal, deadlineAtMs: Date.now() + 90_000 },
                 ),
+                simSem,
               ),
             );
             for (let j = 0; j < res.length; j++) allResults[start + j] = res[j]!;
@@ -1839,7 +1934,7 @@ export async function createRpcOnChainClassifier(config: {
 
       // Direct single-leg `NodeInputFunding` / sub-nano probe for edges that still reverted in BatchProbe
       // (including direct WETH / native edges and sub-nano dust pools like Balancer V2 BAL#304 MAX_IN_RATIO).
-      const directFundingCache = createNodeFundingCache();
+      const directFundingCache = sharedFundingCache;
       const anchorRpcSend = async (method: string, params: readonly unknown[]): Promise<unknown> =>
         rpcSem(() =>
           withGentleRetry(async () => {
@@ -1858,10 +1953,11 @@ export async function createRpcOnChainClassifier(config: {
               throw new Error(String(body?.error?.message ?? `${method} HTTP ${resp.statusCode}`));
             }
             return body?.result;
-          }),
+          }, rpcSem),
         );
+      let activeWitnesses: ReadonlyMap<string, FunnelWitnessInfo> | undefined = config.upstreamWitnesses;
       const lookupWitnessEarly = (e: FunnelEdgeInput): FunnelWitnessInfo | undefined => {
-        const direct = config.upstreamWitnesses?.get(e.candidateInstanceKey);
+        const direct = activeWitnesses?.get(e.candidateInstanceKey);
         if (direct) return direct;
         const parts = [
           e.selector.toLowerCase(),
@@ -1870,7 +1966,7 @@ export async function createRpcOnChainClassifier(config: {
           e.tokenIn.toLowerCase(),
           e.tokenOut.toLowerCase(),
         ];
-        return config.upstreamWitnesses?.get(parts.join("|")) ?? config.upstreamWitnesses?.get(parts.join("\t"));
+        return activeWitnesses?.get(parts.join("|")) ?? activeWitnesses?.get(parts.join("\t"));
       };
       const stillRevertingDirect = unresolvedIndices.filter((wi) => {
         const work = preparedWork[wi]!;
@@ -1882,7 +1978,8 @@ export async function createRpcOnChainClassifier(config: {
         return check.resolved?.kind !== "exclude" && !check.hitGasCap;
       });
       if (stillRevertingDirect.length > 0) {
-        const directSem = createSemaphore(12);
+        if (!activeWitnesses) activeWitnesses = await ensureUpstreamWitnesses();
+        const directSem = createSemaphore(Math.max(12, Math.min(24, rpcLimit)));
         await Promise.all(
           stillRevertingDirect.map((wi) =>
             directSem(async () => {
@@ -2307,50 +2404,55 @@ export async function createRpcOnChainClassifier(config: {
           testChunks.push(chunk);
           remainingTests = deferred;
         }
-        for (const slice of testChunks) {
-          const calls: Array<Record<string, unknown>> = [];
-          const overrides: Record<string, any> = {};
-          for (const t of slice) {
-            if (t.stateOverrides) {
-              for (const [addr, val] of Object.entries(t.stateOverrides)) {
-                const prev = overrides[addr];
-                if (prev && typeof prev === "object" && val && typeof val === "object") {
-                  overrides[addr] = {
-                    ...prev,
-                    ...(val as Record<string, unknown>),
-                    ...(prev.stateDiff || (val as any).stateDiff
-                      ? { stateDiff: { ...(prev.stateDiff ?? {}), ...((val as any).stateDiff ?? {}) } }
-                      : {}),
-                  };
-                } else {
-                  overrides[addr] = val;
+        const stageEChunkResults = await Promise.all(
+          testChunks.map(async (slice) => {
+            const calls: Array<Record<string, unknown>> = [];
+            const overrides: Record<string, any> = {};
+            for (const t of slice) {
+              if (t.stateOverrides) {
+                for (const [addr, val] of Object.entries(t.stateOverrides)) {
+                  const prev = overrides[addr];
+                  if (prev && typeof prev === "object" && val && typeof val === "object") {
+                    overrides[addr] = {
+                      ...prev,
+                      ...(val as Record<string, unknown>),
+                      ...(prev.stateDiff || (val as any).stateDiff
+                        ? { stateDiff: { ...(prev.stateDiff ?? {}), ...((val as any).stateDiff ?? {}) } }
+                        : {}),
+                    };
+                  } else {
+                    overrides[addr] = val;
+                  }
                 }
               }
+              overrides[t.fromHolder] = { ...(overrides[t.fromHolder] ?? {}), balance: "0xde0b6b3a7640000" };
+              calls.push({
+                from: ZERO_ADDRESS,
+                to: t.token,
+                data: ERC20_IFACE.encodeFunctionData("balanceOf", [t.toSink]),
+                gas: "0x30d40",
+                gasPrice: "0x0",
+              });
+              calls.push({
+                from: t.fromHolder,
+                to: t.token,
+                data: ERC20_IFACE.encodeFunctionData("transfer", [t.toSink, t.testAmount]),
+                gas: "0x493e0",
+                gasPrice: "0x0",
+              });
+              calls.push({
+                from: ZERO_ADDRESS,
+                to: t.token,
+                data: ERC20_IFACE.encodeFunctionData("balanceOf", [t.toSink]),
+                gas: "0x30d40",
+                gasPrice: "0x0",
+              });
             }
-            overrides[t.fromHolder] = { ...(overrides[t.fromHolder] ?? {}), balance: "0xde0b6b3a7640000" };
-            calls.push({
-              from: ZERO_ADDRESS,
-              to: t.token,
-              data: ERC20_IFACE.encodeFunctionData("balanceOf", [t.toSink]),
-              gas: "0x30d40",
-              gasPrice: "0x0",
-            });
-            calls.push({
-              from: t.fromHolder,
-              to: t.token,
-              data: ERC20_IFACE.encodeFunctionData("transfer", [t.toSink, t.testAmount]),
-              gas: "0x493e0",
-              gasPrice: "0x0",
-            });
-            calls.push({
-              from: ZERO_ADDRESS,
-              to: t.token,
-              data: ERC20_IFACE.encodeFunctionData("balanceOf", [t.toSink]),
-              gas: "0x30d40",
-              gasPrice: "0x0",
-            });
-          }
-          const res = await simRawCalls(calls, overrides);
+            const res = await simRawCalls(calls, overrides);
+            return { slice, res };
+          }),
+        );
+        for (const { slice, res } of stageEChunkResults) {
           for (let j = 0; j < slice.length; j++) {
             const t = slice[j]!;
             const pre = res[j * 3];
@@ -2409,7 +2511,10 @@ export async function createRpcOnChainClassifier(config: {
       // Layer 3 (Stage F — heavy fallbacks ONLY on tiny residual edges failing Layer 1 + Layer 2 + Stage D + Stage E):
       //   1) Historical active block B_hist BotVM (5A pre-state + 5B Backrun) -> `pool-inactive-at-anchor`
       //   2) B_hist caller-identity differential probe (EOA vs contract -> `eoa-only-target`, witness.sender vs fresh -> `caller-allowlisted-or-privileged`)
-      if ((stageFIndices.length > 0 || residualIntakeStageFCandidates.length > 0) && config.upstreamWitnesses && config.upstreamWitnesses.size > 0) {
+      if (stageFIndices.length > 0 || residualIntakeStageFCandidates.length > 0) {
+        if (!activeWitnesses) activeWitnesses = await ensureUpstreamWitnesses();
+      }
+      if ((stageFIndices.length > 0 || residualIntakeStageFCandidates.length > 0) && activeWitnesses && activeWitnesses.size > 0) {
         const STAGE_F_MAX_RESIDUAL_PER_SELECTOR = 10_000;
         const unresolvedBySel = new Map<string, number>();
         for (const wi of stageFIndices) {
@@ -2431,7 +2536,27 @@ export async function createRpcOnChainClassifier(config: {
         config.progress?.(
           `Stage F (Layer 3): historical B_hist BotVM & caller-identity check on ${activeStageFIndices.length} residual + ${activeIntakeStageF.length} intake-unmaterialized edges (${skippedBulkCount} bulk-revert edges skipped)...`,
         );
-        const histSem = createSemaphore(12);
+        const histSem = createAdaptiveSemaphore(stageFLimit, stageFLimit, Math.min(6, stageFLimit));
+        const histRpcHooks = {
+          onThrottle: () => {
+            rpcSem.onThrottle();
+            histSem.onThrottle();
+          },
+          onSuccess: () => {
+            rpcSem.onSuccess();
+            histSem.onSuccess();
+          },
+        };
+        const histSimHooks = {
+          onThrottle: () => {
+            simSem.onThrottle();
+            histSem.onThrottle();
+          },
+          onSuccess: () => {
+            simSem.onSuccess();
+            histSem.onSuccess();
+          },
+        };
         const traceMemo = new Map<string, Promise<any>>();
         const txMemo = new Map<string, Promise<Awaited<ReturnType<typeof provider.getTransaction>>>>();
         const blockMemo = new Map<number, Promise<Awaited<ReturnType<typeof provider.getBlock>>>>();
@@ -2439,7 +2564,7 @@ export async function createRpcOnChainClassifier(config: {
           const k = txHash.toLowerCase();
           let p = txMemo.get(k);
           if (!p) {
-            p = rpcSem(() => withGentleRetry(() => provider.getTransaction(k)));
+            p = rpcSem(() => withGentleRetry(() => provider.getTransaction(k), histRpcHooks));
             txMemo.set(k, p);
             void p.catch(() => {
               if (txMemo.get(k) === p) txMemo.delete(k);
@@ -2450,7 +2575,7 @@ export async function createRpcOnChainClassifier(config: {
         const getBlockCached = (blockNum: number) => {
           let p = blockMemo.get(blockNum);
           if (!p) {
-            p = rpcSem(() => withGentleRetry(() => provider.getBlock(blockNum)));
+            p = rpcSem(() => withGentleRetry(() => provider.getBlock(blockNum), histRpcHooks));
             blockMemo.set(blockNum, p);
             void p.catch(() => {
               if (blockMemo.get(blockNum) === p) blockMemo.delete(blockNum);
@@ -2479,7 +2604,7 @@ export async function createRpcOnChainClassifier(config: {
                   throw new Error(String(body?.error?.message ?? `debug_traceTransaction HTTP ${r.statusCode}`));
                 }
                 return body?.result ?? null;
-              }),
+              }, histRpcHooks),
             );
             traceMemo.set(k, p);
             void p.catch(() => {
@@ -2682,7 +2807,7 @@ export async function createRpcOnChainClassifier(config: {
                         throw new Error(String(body?.error?.message ?? `eth_simulateV1 HTTP ${r.statusCode}`));
                       }
                       return r;
-                    }),
+                    }, histSimHooks),
                   );
                   return ((resp.body as any)?.result?.[0]?.calls ?? []) as Array<{ status: string; returnData: string; logs?: any[] }>;
                 };
@@ -2697,7 +2822,7 @@ export async function createRpcOnChainClassifier(config: {
                   witness.amountPayerInRaw && /^\d+$/.test(witness.amountPayerInRaw) && BigInt(witness.amountPayerInRaw) > 0n
                     ? BigInt(witness.amountPayerInRaw)
                     : 1_000_000n;
-                const histFundingCache = createNodeFundingCache();
+                const histFundingCache = sharedFundingCache;
                 const balTarget = isNatOut ? MULTICALL3_ADDRESS : tokOut;
                 const balData = isNatOut
                   ? MULTICALL3_IFACE.encodeFunctionData("getEthBalance", [execId.executor])
@@ -2891,7 +3016,7 @@ export async function createRpcOnChainClassifier(config: {
                 const postTs = srcPost?.blockContext.timestamp ?? preTs + 12;
                 if (postHash) {
                   const postAmt = histAmtIn > 1000n ? histAmtIn / 100n : histAmtIn;
-                  const postFund = await prepareStageFBotVmFunding(postHash, postAmt, createNodeFundingCache());
+                  const postFund = await prepareStageFBotVmFunding(postHash, postAmt, sharedFundingCache);
                   if (postFund !== null) {
                     for (const prog of work.targetPrograms) {
                       const fh = keccak256(toUtf8Bytes(`funnel-hist5b:${id}:${witness.txHash}`));
@@ -3025,7 +3150,7 @@ export async function createRpcOnChainClassifier(config: {
                         throw new Error(String(body?.error?.message ?? `eth_simulateV1 HTTP ${r.statusCode}`));
                       }
                       return r;
-                    }),
+                    }, histSimHooks),
                   );
                   return ((resp.body as any)?.result?.[0]?.calls ?? []) as Array<{ status: string; returnData: string; logs?: any[] }>;
                 };
@@ -3038,7 +3163,7 @@ export async function createRpcOnChainClassifier(config: {
                   witness,
                   src,
                   simAtPreBlock,
-                  createNodeFundingCache(),
+                  sharedFundingCache,
                   e.tokenIn.toLowerCase(),
                   histAmtIn,
                   true,

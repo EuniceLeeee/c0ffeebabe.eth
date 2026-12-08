@@ -7,10 +7,13 @@ import {
   cpSync,
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { createServer as createNetServer } from "node:net";
@@ -18,6 +21,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { deserialize } from "node:v8";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { Interface, JsonRpcProvider, VoidSigner, getAddress, getBytes, keccak256, toBeHex, toUtf8Bytes } from "ethers";
 import { recordAlchemyJsonRpcPayload } from "../../shared/state/alchemy-rpc-meter.js";
 import {
@@ -102,7 +106,10 @@ import {
 import { QuotedEdgeExclusionStore } from "../quoted-edge-exclusion-store.js";
 import { WitnessSourceStore } from "../witness-replay/witness-source-store.js";
 import { selectWitnessCandidates } from "../witness-replay/witness-selector.js";
-import { prepareAndRunAnvilWitnessSession } from "../witness-replay/witness-replay-runner.js";
+import {
+  loadOrFetchWitnessTxAndReceipt,
+  prepareAndRunAnvilWitnessSession,
+} from "../witness-replay/witness-replay-runner.js";
 import { normalizePhysicalAsset } from "../live-conversion-physics.mjs";
 import { runPhysicalParityParquetScan, type PhysicalSelectorCensusEntry } from "../selector-parity-physical-exclusion.js";
 import { createNodeFundingCache, NodeInputFunding } from "../simulator/node-input-funding.js";
@@ -217,6 +224,7 @@ export interface AcceptanceTableBundle {
   readonly edges: readonly SqlPriceEdge[];
   readonly deltaNewEdgeIds?: ReadonlySet<string>;
   readonly upstreamWitnesses?: ReadonlyMap<string, UpstreamWitnessExample>;
+  readonly getUpstreamWitnesses?: () => Promise<ReadonlyMap<string, UpstreamWitnessExample>>;
   readonly txCountsBySelector: ReadonlyMap<string, PhysicalSelectorCensusEntry>;
   readonly allSelectorCensus?: AllSelectorCensusDocument | null;
   readonly continuation: OfflineContinuationSnapshot;
@@ -398,10 +406,52 @@ function upstreamWitnessKey(edge: {
   ].join("|");
 }
 
-async function loadUpstreamWitnessMap(edgesDir: string): Promise<Map<string, UpstreamWitnessExample>> {
+interface UpstreamWitnessIndexHeader {
+  readonly format: "upstream-witness-index/v1";
+  readonly edgesSize: number;
+  readonly edgesMtimeMs: number;
+}
+
+export async function loadUpstreamWitnessMap(edgesDir: string): Promise<Map<string, UpstreamWitnessExample>> {
   const out = new Map<string, UpstreamWitnessExample>();
   const upstreamPath = join(edgesDir, "upstream/edges.json");
   if (!existsSync(upstreamPath)) return out;
+  const edgesStat = statSync(upstreamPath);
+  const indexPath = join(edgesDir, "upstream/witness-index.ndjson.gz");
+  if (existsSync(indexPath)) {
+    try {
+      const lines = gunzipSync(readFileSync(indexPath)).toString("utf8").split("\n");
+      const header = lines[0] ? (JSON.parse(lines[0]) as Partial<UpstreamWitnessIndexHeader>) : null;
+      if (
+        header?.format === "upstream-witness-index/v1" &&
+        header.edgesSize === edgesStat.size &&
+        header.edgesMtimeMs === Math.trunc(edgesStat.mtimeMs)
+      ) {
+        for (let i = 1; i < lines.length; i++) {
+          const line = lines[i];
+          if (!line) continue;
+          const tuple = JSON.parse(line) as [string, string, string, string?, string?, string?];
+          out.set(tuple[0], {
+            txHash: tuple[1],
+            callPath: tuple[2],
+            ...(tuple[3] ? { amountPayerInRaw: tuple[3] } : {}),
+            ...(tuple[4] ? { amountReceivedOutRaw: tuple[4] } : {}),
+            ...(tuple[5] ? { amountPoolOutRaw: tuple[5] } : {}),
+          });
+        }
+        return out;
+      }
+    } catch {
+      out.clear();
+    }
+  }
+  const indexLines: string[] = [
+    JSON.stringify({
+      format: "upstream-witness-index/v1",
+      edgesSize: edgesStat.size,
+      edgesMtimeMs: Math.trunc(edgesStat.mtimeMs),
+    } satisfies UpstreamWitnessIndexHeader),
+  ];
   for await (const row of streamJsonArray<Record<string, any>>(upstreamPath)) {
     const ex = row?.example;
     if (
@@ -413,25 +463,115 @@ async function loadUpstreamWitnessMap(edgesDir: string): Promise<Map<string, Ups
       typeof ex.txHash === "string" &&
       /^0x[0-9a-fA-F]{64}$/.test(ex.txHash)
     ) {
-      out.set(
-        upstreamWitnessKey({
-          selector: row.selector,
-          poolAddress: row.poolAddress,
-          poolId: row.poolId ?? null,
-          tokenIn: row.tokenIn,
-          tokenOut: row.tokenOut,
-        }),
-        {
-          txHash: ex.txHash.toLowerCase(),
-          callPath: typeof ex.callPath === "string" ? ex.callPath : "",
-          ...(typeof ex.amountPayerInRaw === "string" ? { amountPayerInRaw: ex.amountPayerInRaw } : {}),
-          ...(typeof ex.amountReceivedOutRaw === "string" ? { amountReceivedOutRaw: ex.amountReceivedOutRaw } : {}),
-          ...(typeof ex.amountPoolOutRaw === "string" ? { amountPoolOutRaw: ex.amountPoolOutRaw } : {}),
-        },
+      const key = upstreamWitnessKey({
+        selector: row.selector,
+        poolAddress: row.poolAddress,
+        poolId: row.poolId ?? null,
+        tokenIn: row.tokenIn,
+        tokenOut: row.tokenOut,
+      });
+      const entry: UpstreamWitnessExample = {
+        txHash: ex.txHash.toLowerCase(),
+        callPath: typeof ex.callPath === "string" ? ex.callPath : "",
+        ...(typeof ex.amountPayerInRaw === "string" ? { amountPayerInRaw: ex.amountPayerInRaw } : {}),
+        ...(typeof ex.amountReceivedOutRaw === "string" ? { amountReceivedOutRaw: ex.amountReceivedOutRaw } : {}),
+        ...(typeof ex.amountPoolOutRaw === "string" ? { amountPoolOutRaw: ex.amountPoolOutRaw } : {}),
+      };
+      out.set(key, entry);
+      indexLines.push(
+        JSON.stringify([
+          key,
+          entry.txHash,
+          entry.callPath,
+          entry.amountPayerInRaw ?? "",
+          entry.amountReceivedOutRaw ?? "",
+          entry.amountPoolOutRaw ?? "",
+        ]),
       );
     }
   }
+  try {
+    const tmp = `${indexPath}.tmp.${process.pid}.${randomUUID()}`;
+    writeFileSync(tmp, gzipSync(Buffer.from(indexLines.join("\n") + "\n", "utf8")));
+    renameSync(tmp, indexPath);
+  } catch {
+    // Non-fatal on read-only fixtures
+  }
   return out;
+}
+
+export function pruneArchivedAcceptanceBaselines(continuationDir: string, keepArchived = 1): number {
+  if (!existsSync(continuationDir)) return 0;
+  let activeBaselineFile: string | null = null;
+  const currentPath = join(continuationDir, "current.bin");
+  if (existsSync(currentPath)) {
+    try {
+      const raw = readFileSync(currentPath);
+      const nl = raw.indexOf(0x0a);
+      if (nl === 64) {
+        const decoded = deserialize(raw.subarray(65)) as { pointer?: { baseline?: { file?: unknown } } };
+        if (typeof decoded?.pointer?.baseline?.file === "string") {
+          activeBaselineFile = decoded.pointer.baseline.file;
+        }
+      }
+    } catch {
+      return 0;
+    }
+  }
+  const candidates = readdirSync(continuationDir)
+    .filter((name) => /^baseline-[a-zA-Z0-9-]+\.bin$/.test(name) && name !== activeBaselineFile)
+    .map((name) => ({ name, mtimeMs: statSync(join(continuationDir, name)).mtimeMs }))
+    .sort((a, b) => b.mtimeMs - a.mtimeMs);
+  let removed = 0;
+  for (let i = Math.max(0, keepArchived); i < candidates.length; i++) {
+    try {
+      unlinkSync(join(continuationDir, candidates[i]!.name));
+      removed++;
+    } catch {
+      // Ignore concurrent cleanup
+    }
+  }
+  return removed;
+}
+
+export interface FunnelBaselineStateFile {
+  readonly format: "funnel-baseline-state/v1";
+  readonly anchorBlock: number;
+  readonly anchorBlockHash: string;
+  readonly unquotedEdgeIdsBySelector: Readonly<Record<string, readonly string[]>>;
+}
+
+function readFunnelBaselineState(
+  pricesDir: string,
+  anchorBlock: number,
+  anchorBlockHash: string,
+): FunnelBaselineStateFile | null {
+  const filePath = join(pricesDir, "funnel-baseline-state.json.gz");
+  if (!existsSync(filePath)) return null;
+  try {
+    const parsed = JSON.parse(gunzipSync(readFileSync(filePath)).toString("utf8")) as Partial<FunnelBaselineStateFile>;
+    if (
+      parsed?.format === "funnel-baseline-state/v1" &&
+      parsed.anchorBlock === anchorBlock &&
+      typeof parsed.anchorBlockHash === "string" &&
+      parsed.anchorBlockHash.toLowerCase() === anchorBlockHash.toLowerCase() &&
+      parsed.unquotedEdgeIdsBySelector &&
+      typeof parsed.unquotedEdgeIdsBySelector === "object"
+    ) {
+      return parsed as FunnelBaselineStateFile;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function writeFunnelBaselineState(pricesDir: string, state: FunnelBaselineStateFile): void {
+  mkdirSync(pricesDir, { recursive: true });
+  const filePath = join(pricesDir, "funnel-baseline-state.json.gz");
+  const tmp = `${filePath}.tmp.${process.pid}.${randomUUID()}`;
+  writeFileSync(tmp, gzipSync(Buffer.from(JSON.stringify(state), "utf8")));
+  renameSync(tmp, filePath);
 }
 
 function loadTxCountsMap(txCountsPath: string): Map<string, PhysicalSelectorCensusEntry> {
@@ -961,9 +1101,11 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
         ) as { window: Parameters<typeof runIncrementalExport>[0]["targetWindow"] };
         let targetWindow = priorUpstreamManifest.window;
         let hasParquetDelta = false;
-        const canCheckParquetStore = parquetStoreUri.startsWith("gs://")
-          ? input.rpcUrl !== undefined
-          : existsSync(join(parquetStoreUri, "manifest.json"));
+        const canCheckParquetStore =
+          input.currentHead > priorUpstreamManifest.window.toBlock &&
+          (parquetStoreUri.startsWith("gs://")
+            ? input.rpcUrl !== undefined
+            : existsSync(join(parquetStoreUri, "manifest.json")));
         if (canCheckParquetStore) {
           const parquetManifest = await readParquetStoreManifest(parquetStoreUri).catch(() => null);
           if (parquetManifest && parquetManifest.window.fromBlock <= priorUpstreamManifest.window.fromBlock) {
@@ -1162,6 +1304,7 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
               },
             });
             continuation = continuationToQuotedRows(warmedLive.snapshot, edgeById);
+            pruneArchivedAcceptanceBaselines(liveContinuationDir, 1);
             syncAcceptanceProgramBindingsConstantTable(
               input.layout,
               edges,
@@ -1203,6 +1346,7 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
               programBindings,
             });
             continuation = continuationToQuotedRows(warmedLive.snapshot, edgeById);
+            pruneArchivedAcceptanceBaselines(liveContinuationDir, 1);
             syncAcceptanceProgramBindingsConstantTable(
               input.layout,
               edges,
@@ -1233,7 +1377,13 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
           } satisfies AcceptanceTableMeta);
         }
 
-        const upstreamWitnesses = await loadUpstreamWitnessMap(input.layout.edgesDir);
+        let witnessMapPromise: Promise<Map<string, UpstreamWitnessExample>> | undefined;
+        const getUpstreamWitnesses = (): Promise<ReadonlyMap<string, UpstreamWitnessExample>> => {
+          if (!witnessMapPromise) {
+            witnessMapPromise = loadUpstreamWitnessMap(input.layout.edgesDir);
+          }
+          return witnessMapPromise;
+        };
         if (input.rpcUrl && fundingAssets.length > 0) {
           rpcCtx = await withProgramBindingStore(programBindings, () =>
             createRpcOnChainClassifier({
@@ -1245,7 +1395,7 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
               transactionOrigin: input.transactionOrigin,
               allEdges: edges,
               quotedEdgeIds: new Set(continuation.quotedRows.keys()),
-              upstreamWitnesses,
+              getUpstreamWitnesses,
               runHistoricalBackrun: createHistoricalBackrunProbe(input.rpcUrl!, input.executor, input.transactionOrigin, witnessSourceStore),
               fundingAssets,
               fundingTableSha256,
@@ -1256,7 +1406,6 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
           );
         }
 
-        const allSelectorCensus = loadAllSelectorCensus(input.layout.allSelectorCensusFile);
         return {
           anchorBlock: input.meta.anchorBlock,
           anchorBlockHash: input.meta.anchorBlockHash,
@@ -1265,9 +1414,8 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
           reusedTables: true,
           edges,
           ...(deltaNewEdgeIds ? { deltaNewEdgeIds } : {}),
-          upstreamWitnesses,
+          getUpstreamWitnesses,
           txCountsBySelector,
-          allSelectorCensus,
           continuation,
           selectorDefinitions,
           programBindings,
@@ -1400,7 +1548,13 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
       const fundingAssets = verifiedTables.fundingAssets;
       const fundingTableSha256 = verifiedTables.fundingTableSha256;
       const txCountsBySelector = verifiedTables.txCountsBySelector;
-      const upstreamWitnesses = await loadUpstreamWitnessMap(input.layout.edgesDir);
+      let buildWitnessMapPromise: Promise<Map<string, UpstreamWitnessExample>> | undefined;
+      const getUpstreamWitnesses = (): Promise<ReadonlyMap<string, UpstreamWitnessExample>> => {
+        if (!buildWitnessMapPromise) {
+          buildWitnessMapPromise = loadUpstreamWitnessMap(input.layout.edgesDir);
+        }
+        return buildWitnessMapPromise;
+      };
       const edgeById = new Map(edges.map((e) => [e.candidateInstanceKey, e]));
 
       const { dirs: liveDirs } = resolveAcceptanceLiveDirs(input.layout);
@@ -1443,6 +1597,7 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
             programBindings,
           });
           continuation = continuationToQuotedRows(warmedLive.snapshot, edgeById);
+          pruneArchivedAcceptanceBaselines(resolveAcceptanceLiveDirs(input.layout).continuationDir, 1);
         }
 
         syncAcceptanceProgramBindingsConstantTable(
@@ -1480,7 +1635,7 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
               transactionOrigin: input.transactionOrigin,
               allEdges: edges,
               quotedEdgeIds: new Set(continuation.quotedRows.keys()),
-              upstreamWitnesses,
+              getUpstreamWitnesses,
               runHistoricalBackrun: createHistoricalBackrunProbe(input.rpcUrl!, input.executor, input.transactionOrigin, witnessSourceStore),
               fundingAssets,
               fundingTableSha256,
@@ -1491,7 +1646,6 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
           );
         }
 
-        const allSelectorCensus = loadAllSelectorCensus(input.layout.allSelectorCensusFile);
         return {
           anchorBlock: continuation.source.number,
           anchorBlockHash: continuation.source.hash,
@@ -1499,9 +1653,8 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
           refreshedTables: true,
           reusedTables: false,
           edges,
-          upstreamWitnesses,
+          getUpstreamWitnesses,
           txCountsBySelector,
-          allSelectorCensus,
           continuation,
           selectorDefinitions,
           programBindings,
@@ -1645,6 +1798,7 @@ async function resolveAnvilEdgeSourceIdentity(
   edge: SqlPriceEdge,
   source: CanonicalSource,
   provider: JsonRpcProvider,
+  pinnedBlockHash?: string,
 ): Promise<SelectorSourceIdentity | undefined> {
   const coords = {
     chainId: 1 as const,
@@ -1659,6 +1813,7 @@ async function resolveAnvilEdgeSourceIdentity(
     ...(edge.hookData ? { hookData: edge.hookData } : {}),
   };
   if (definition.programs.some((p) => p.type === "independentIdentity")) {
+    const rpcBlockRef = pinnedBlockHash ? { blockHash: pinnedBlockHash, requireCanonical: true } : "latest";
     const rpcId = await readSelectorSourceIdentity({
       definition,
       edge: coords,
@@ -1671,12 +1826,18 @@ async function resolveAnvilEdgeSourceIdentity(
               `unsupported identity request kind ${r.kind}`,
             );
             try {
-              const raw =
+              const raw: string =
                 r.kind === "eth-call"
-                  ? await provider.call({ to: r.to, data: r.data, blockTag: "latest" })
+                  ? pinnedBlockHash
+                    ? await provider.send("eth_call", [{ to: r.to, data: r.data }, rpcBlockRef])
+                    : await provider.call({ to: r.to, data: r.data, blockTag: "latest" })
                   : r.kind === "get-storage"
-                    ? await provider.getStorage(r.address, r.slot, "latest")
-                    : await provider.getCode(r.address, "latest");
+                    ? pinnedBlockHash
+                      ? await provider.send("eth_getStorageAt", [r.address, r.slot, rpcBlockRef])
+                      : await provider.getStorage(r.address, r.slot, "latest")
+                    : pinnedBlockHash
+                      ? await provider.send("eth_getCode", [r.address, rpcBlockRef])
+                      : await provider.getCode(r.address, "latest");
               return {
                 id: r.id,
                 ok: true as const,
@@ -1901,6 +2062,246 @@ async function allocateUniqueAnvilPort(): Promise<number> {
   throw new Error("failed to allocate free local TCP port for Anvil");
 }
 
+const sharedGate3FundingCache = createNodeFundingCache({ reuseBindingsAcrossBlocks: true });
+
+export function extractWatchedAddressesForFast5A(edge: SqlPriceEdge): Set<string> {
+  const zero = "0x0000000000000000000000000000000000000000";
+  const out = new Set<string>();
+  for (const addr of [edge.poolAddress, edge.tokenIn, edge.tokenOut]) {
+    if (typeof addr === "string" && /^0x[0-9a-fA-F]{40}$/.test(addr) && addr.toLowerCase() !== zero) {
+      out.add(addr.toLowerCase());
+    }
+  }
+  if (typeof edge.hookData === "string" && /^0x[0-9a-fA-F]{64,}$/.test(edge.hookData)) {
+    const raw = edge.hookData.slice(2).toLowerCase();
+    for (let i = 0; i + 64 <= raw.length; i += 64) {
+      const word = raw.slice(i, i + 64);
+      if (word.startsWith("000000000000000000000000")) {
+        const candidate = `0x${word.slice(24)}`;
+        if (candidate !== zero) out.add(candidate);
+      }
+    }
+  }
+  return out;
+}
+
+export function priorBlockReceiptsTouchWatchedAddresses(
+  blockReceipts: readonly any[],
+  targetTxIndex: number,
+  watched: ReadonlySet<string>,
+): boolean {
+  if (targetTxIndex <= 0) return false;
+  if (!Array.isArray(blockReceipts) || blockReceipts.length < targetTxIndex) return true;
+  let seenPrior = 0;
+  for (const rec of blockReceipts) {
+    const idx = typeof rec?.transactionIndex === "string"
+      ? Number(BigInt(rec.transactionIndex))
+      : typeof rec?.index === "number"
+        ? rec.index
+        : -1;
+    if (idx < 0 || idx >= targetTxIndex) continue;
+    seenPrior++;
+    if (typeof rec?.to === "string" && watched.has(rec.to.toLowerCase())) return true;
+    if (typeof rec?.contractAddress === "string" && watched.has(rec.contractAddress.toLowerCase())) return true;
+    if (Array.isArray(rec?.logs)) {
+      for (const log of rec.logs) {
+        if (typeof log?.address === "string" && watched.has(log.address.toLowerCase())) return true;
+      }
+    }
+  }
+  return seenPrior < targetTxIndex;
+}
+
+/**
+ * Lossless zero-Anvil 5A fast path for non-credit witnesses:
+ * - Strictly requires `txIndex === 0` (pre-tx state is mathematically identical to `parentBlockHash`),
+ *   OR `txIndex > 0` where every prior tx receipt `0..txIndex-1` in the same block is confirmed
+ *   disjoint from `poolAddress`, `tokenIn`, `tokenOut`, and any address embedded in `hookData`.
+ * - Runs identical BotVM 5A `eth_simulateV1` pinned to `{ blockHash: parentBlockHash, requireCanonical: true }`
+ *   with block `B` header overrides and exact `amountOut` tolerance (`0n` for `txIndex > 0`).
+ * - Returns `null` on any non-eligibility, mismatch, or RPC error so caller falls back to full Anvil 5A+5B.
+ */
+export async function tryZeroAnvil5AReplay(input: {
+  readonly witnessInput: PrefixReplayWitnessInput;
+  readonly txHash: string;
+  readonly rpc: JsonRpcProvider;
+  readonly botCode: { readonly code: string };
+  readonly fundingCache?: ReturnType<typeof createNodeFundingCache>;
+  readonly rpcSend?: (method: string, params: readonly unknown[]) => Promise<unknown>;
+  readonly fetchTx?: (txHash: string) => Promise<any>;
+  readonly fetchReceipt?: (txHash: string) => Promise<any>;
+  readonly fetchBlockByNumber?: (blockNumber: number) => Promise<any>;
+  readonly resolveIdentity?: (
+    def: SelectorNativeExecutionDefinition,
+    edge: SqlPriceEdge,
+    source: CanonicalSource,
+    parentHash: string,
+  ) => Promise<SelectorSourceIdentity | undefined>;
+}): Promise<PrefixReplayWitnessResult | null> {
+  const { witnessInput, txHash, rpc, botCode } = input;
+  if (witnessInput.family.domain === "credit") return null;
+  if (process.env.MEV_ACCEPTANCE_DISABLE_ZERO_ANVIL_5A === "1") return null;
+
+  const rpcSend = input.rpcSend ?? ((method: string, params: readonly unknown[]) => rpc.send(method, [...params]));
+  const fetchTx = input.fetchTx ?? ((h: string) => rpc.getTransaction(h));
+  const fetchReceipt = input.fetchReceipt ?? ((h: string) => rpc.getTransactionReceipt(h));
+  const fetchBlockByNumber =
+    input.fetchBlockByNumber ?? ((n: number) => rpcSend("eth_getBlockByNumber", ["0x" + n.toString(16), false]));
+
+  try {
+    const loaded = await loadOrFetchWitnessTxAndReceipt({
+      txHash,
+      sourceStore: witnessInput.sourceStore,
+      fetchTx,
+      fetchReceipt,
+    });
+    if (!loaded.ok) return null;
+    const { receipt, cachedRecord } = loaded;
+    const blockNumber = receipt.blockNumber;
+    const txIndex = receipt.index;
+    if (!Number.isSafeInteger(blockNumber) || blockNumber <= 1 || !Number.isSafeInteger(txIndex) || txIndex < 0) {
+      return null;
+    }
+
+    const rawIn = witnessInput.witnessExample?.amountPayerInRaw;
+    const rawOut = witnessInput.witnessExample?.amountReceivedOutRaw ?? witnessInput.witnessExample?.amountPoolOutRaw;
+    const amounts =
+      rawIn && rawOut && BigInt(rawIn) > 0n && BigInt(rawOut) > 0n
+        ? { amountIn: BigInt(rawIn), amountOut: BigInt(rawOut) }
+        : extractAmountsFromReceiptLogs(receipt.logs, witnessInput.edge);
+    if (!amounts) return null;
+
+    if (txIndex > 0) {
+      const watched = extractWatchedAddressesForFast5A(witnessInput.edge);
+      if (watched.size === 0) return null;
+      const blockReceipts = (await rpcSend("eth_getBlockReceipts", ["0x" + blockNumber.toString(16)]).catch(() => null)) as
+        | readonly any[]
+        | null;
+      if (!blockReceipts || priorBlockReceiptsTouchWatchedAddresses(blockReceipts, txIndex, watched)) {
+        return null;
+      }
+    }
+
+    let parentBlockHash = cachedRecord?.blockContext?.parentBlockHash?.toLowerCase();
+    let blockTs: number | undefined = cachedRecord?.blockContext?.timestamp;
+    let blockGasLimit: string | undefined;
+    let blockBaseFee: string | undefined;
+    const blk = await fetchBlockByNumber(blockNumber);
+    if (blk) {
+      if (typeof blk.parentHash === "string" && /^0x[0-9a-fA-F]{64}$/.test(blk.parentHash)) {
+        parentBlockHash = blk.parentHash.toLowerCase();
+      }
+      if (typeof blk.timestamp === "string") blockTs = Number(BigInt(blk.timestamp));
+      else if (typeof blk.timestamp === "number") blockTs = blk.timestamp;
+      if (typeof blk.gasLimit === "string") blockGasLimit = blk.gasLimit;
+      if (typeof blk.baseFeePerGas === "string") blockBaseFee = blk.baseFeePerGas;
+    }
+    if (!parentBlockHash || !/^0x[0-9a-f]{64}$/.test(parentBlockHash) || blockTs === undefined) {
+      return null;
+    }
+
+    const preSource: CanonicalSource = {
+      number: blockNumber - 1,
+      hash: parentBlockHash,
+      generation: 1,
+    };
+    const preIdentity = input.resolveIdentity
+      ? await input.resolveIdentity(witnessInput.definition, witnessInput.edge, preSource, parentBlockHash)
+      : await resolveAnvilEdgeSourceIdentity(witnessInput.definition, witnessInput.edge, preSource, rpc, parentBlockHash);
+    const trialForward = compileSqlTrialLegs({
+      definition: witnessInput.definition,
+      edge: witnessInput.edge,
+      source: preSource,
+      executor: witnessInput.executor,
+      transactionOrigin: witnessInput.transactionOrigin,
+      programKey: witnessInput.programEntry.programKey,
+      sourceIdentity: preIdentity,
+      ignoreBindingCache: true,
+    });
+    const forwardLeg = trialForward.legs[0]?.leg;
+    if (!forwardLeg) return null;
+
+    const tokenInLower = witnessInput.edge.tokenIn.toLowerCase();
+    const tokenOutLower = witnessInput.edge.tokenOut.toLowerCase();
+    const isNativeIn = tokenInLower === "0x0000000000000000000000000000000000000000";
+    const isNativeOut = tokenOutLower === "0x0000000000000000000000000000000000000000";
+    const flowHash5A = keccak256(toUtf8Bytes(`acceptance-5a:${txHash}:${witnessInput.programEntry.programKey}`));
+    const prog5A = new RuntimeAmountProgram()
+      .run(withRuntimeHopContext(0, flowHash5A, forwardLeg.program), 0, 1);
+    const call5A = buildExecuteCalldata(runtimeProgramScript(prog5A.bytes(), amounts.amountIn));
+    const fundingOverrides5A = isNativeIn
+      ? {}
+      : (
+          await new NodeInputFunding(
+            rpcSend,
+            { blockHash: parentBlockHash, requireCanonical: true },
+            input.fundingCache ?? sharedGate3FundingCache,
+          ).prepare([{ token: tokenInLower, to: witnessInput.executor, amount: amounts.amountIn.toString() }])
+        ).overrides;
+
+    const outBalanceTarget = isNativeOut ? MULTICALL3_ADDRESS : tokenOutLower;
+    const outBalanceData = isNativeOut
+      ? MULTICALL3_IFACE.encodeFunctionData("getEthBalance", [witnessInput.executor])
+      : ERC20_BAL_IFACE.encodeFunctionData("balanceOf", [witnessInput.executor]);
+
+    const sim5A = (await rpcSend("eth_simulateV1", [
+      {
+        blockStateCalls: [
+          {
+            blockOverrides: {
+              number: `0x${blockNumber.toString(16)}`,
+              time: `0x${blockTs.toString(16)}`,
+              gasLimit: blockGasLimit ?? "0x1c9c380",
+              baseFeePerGas: blockBaseFee ?? "0x3b9aca00",
+            },
+            stateOverrides: {
+              ...fundingOverrides5A,
+              [witnessInput.transactionOrigin]: { balance: toBeHex(10_000n * 10n ** 18n) },
+              [witnessInput.executor]: {
+                ...((fundingOverrides5A[witnessInput.executor] as Record<string, unknown> | undefined) ?? {}),
+                balance: isNativeIn ? toBeHex(amounts.amountIn) : "0x0",
+                code: botCode.code,
+              },
+            },
+            calls: [
+              { from: witnessInput.transactionOrigin, to: outBalanceTarget, data: outBalanceData },
+              { from: witnessInput.transactionOrigin, to: witnessInput.executor, data: call5A },
+              { from: witnessInput.transactionOrigin, to: outBalanceTarget, data: outBalanceData },
+            ],
+          },
+        ],
+        validation: false,
+      },
+      { blockHash: parentBlockHash, requireCanonical: true },
+    ])) as Array<{ calls?: Array<{ status: string; returnData: string }> }>;
+
+    const sim5ACalls = sim5A[0]?.calls ?? [];
+    if (sim5ACalls[1]?.status !== "0x1" || sim5ACalls[0]?.status !== "0x1" || sim5ACalls[2]?.status !== "0x1") {
+      return null;
+    }
+    const simulatedOut5A = BigInt(sim5ACalls[2]!.returnData) - BigInt(sim5ACalls[0]!.returnData);
+    const variableRateTolerance =
+      txIndex === 0 && programDeclaresVariableRateDebit(witnessInput.programEntry.program as unknown as Record<string, any>)
+        ? 2n
+        : 0n;
+    const diff5A = simulatedOut5A > amounts.amountOut
+      ? simulatedOut5A - amounts.amountOut
+      : amounts.amountOut - simulatedOut5A;
+    if (simulatedOut5A > 0n && diff5A <= variableRateTolerance) {
+      return {
+        passed: true,
+        witnessTxHash: txHash,
+        preStateExactMatch: true,
+        postVictimBackrunOk: false,
+      };
+    }
+    return null;
+  } catch (err) {
+    if (isRpcRateLimitError(err)) throw err;
+    return null;
+  }
+}
+
 export const defaultAnvilPrefixReplayer: PrefixReplayerFn = async (input) => {
   const rpcUrl = input.rpcUrl;
   const txHash =
@@ -1918,14 +2319,41 @@ export const defaultAnvilPrefixReplayer: PrefixReplayerFn = async (input) => {
     };
   }
 
-  const anvilPort = await allocateUniqueAnvilPort();
   const rpc = new JsonRpcProvider(rpcUrl);
+  const botCode = loadBotVmRuntimeCode(input.transactionOrigin);
+  if (input.family.domain !== "credit") {
+    try {
+      const fast5A = await tryZeroAnvil5AReplay({
+        witnessInput: input,
+        txHash,
+        rpc,
+        botCode,
+        fundingCache: sharedGate3FundingCache,
+      });
+      if (fast5A?.passed) {
+        rpc.destroy();
+        return fast5A;
+      }
+    } catch (fastErr) {
+      if (isRpcRateLimitError(fastErr)) {
+        rpc.destroy();
+        return {
+          passed: false,
+          witnessTxHash: txHash,
+          preStateExactMatch: false,
+          postVictimBackrunOk: false,
+          failureReason: fastErr instanceof Error ? fastErr.message : String(fastErr),
+        };
+      }
+    }
+  }
+
+  const anvilPort = await allocateUniqueAnvilPort();
   const state = new AnvilStateBackend(rpcUrl, `http://127.0.0.1:${anvilPort}`, anvilPort);
   try {
-    const botCode = loadBotVmRuntimeCode(input.transactionOrigin);
     const anvilUrl = `http://127.0.0.1:${anvilPort}`;
     const isCreditFamily = input.family.domain === "credit";
-    const fundingCache = createNodeFundingCache();
+    const fundingCache = sharedGate3FundingCache;
     let cachedAmounts: { readonly amountIn: bigint; readonly amountOut: bigint } | null = null;
 
     const compileCreditProgramAtAnvil = async (
@@ -3272,8 +3700,14 @@ export async function runUnifiedProtocolAcceptance(
     };
 
     const priorReceiptForFunnel = readAcceptanceReceipt(layout.receiptFile);
+    const priorFunnelBaseline = readFunnelBaselineState(
+      layout.pricesDir,
+      bundle.anchorBlock,
+      bundle.anchorBlockHash,
+    );
     const unchangedFunnelSelectors = new Set<string>();
     const deltaOnlyFunnelSelectors = new Set<string>();
+    const deltaProbeEdgeIdsBySelector = new Map<string, ReadonlySet<string>>();
     if (
       bundle.reusedTables &&
       priorReceiptForFunnel &&
@@ -3296,8 +3730,13 @@ export async function runUnifiedProtocolAcceptance(
               prevRec.semanticDigest === ctx.family.semanticDigest;
         if (!pricingSame) continue;
         let currentRawQuoted = 0;
+        const currentUnquotedIds: string[] = [];
         for (const e of ctx.selEdges) {
-          if (bundle.continuation.quotedRows.has(e.candidateInstanceKey)) currentRawQuoted += 1;
+          if (bundle.continuation.quotedRows.has(e.candidateInstanceKey)) {
+            currentRawQuoted += 1;
+          } else {
+            currentUnquotedIds.push(e.candidateInstanceKey);
+          }
         }
         if (
           ctx.selEdges.length === prevRec.metrics.discoveredEdges &&
@@ -3305,11 +3744,28 @@ export async function runUnifiedProtocolAcceptance(
         ) {
           unchangedFunnelSelectors.add(ctx.sel);
         } else if (
+          priorFunnelBaseline &&
+          Array.isArray(priorFunnelBaseline.unquotedEdgeIdsBySelector[ctx.sel]) &&
+          (ctx.selEdges.length === prevRec.metrics.discoveredEdges ||
+            (bundle.deltaNewEdgeIds !== undefined &&
+              prevRec.discoveryHash !== undefined &&
+              prevRec.discoveryHash === ctx.family.discoveryHash))
+        ) {
+          const prevUnquotedSet = new Set(priorFunnelBaseline.unquotedEdgeIdsBySelector[ctx.sel]!);
+          const newlyUnquoted = currentUnquotedIds.filter((id) => !prevUnquotedSet.has(id));
+          if (newlyUnquoted.length === 0) {
+            unchangedFunnelSelectors.add(ctx.sel);
+          } else {
+            deltaOnlyFunnelSelectors.add(ctx.sel);
+            deltaProbeEdgeIdsBySelector.set(ctx.sel, new Set(newlyUnquoted));
+          }
+        } else if (
           bundle.deltaNewEdgeIds !== undefined &&
           prevRec.discoveryHash !== undefined &&
           prevRec.discoveryHash === ctx.family.discoveryHash
         ) {
           deltaOnlyFunnelSelectors.add(ctx.sel);
+          deltaProbeEdgeIdsBySelector.set(ctx.sel, bundle.deltaNewEdgeIds);
         }
       }
     }
@@ -3321,8 +3777,9 @@ export async function runUnifiedProtocolAcceptance(
               const filtered = targets.filter((t) => {
                 const sel = t.edge.selector.toLowerCase();
                 if (unchangedFunnelSelectors.has(sel)) return false;
-                if (deltaOnlyFunnelSelectors.has(sel) && !bundle.deltaNewEdgeIds!.has(t.edge.candidateInstanceKey)) {
-                  return false;
+                if (deltaOnlyFunnelSelectors.has(sel)) {
+                  const allowed = deltaProbeEdgeIdsBySelector.get(sel) ?? bundle.deltaNewEdgeIds;
+                  if (!allowed || !allowed.has(t.edge.candidateInstanceKey)) return false;
                 }
                 return true;
               });
@@ -3337,27 +3794,81 @@ export async function runUnifiedProtocolAcceptance(
       async run(facts) {
         if (options.rpcUrl) {
           const activeFunnelFamilies = familyContexts.length - unchangedFunnelSelectors.size;
+          const deltaInfo = deltaOnlyFunnelSelectors.size > 0 ? `, ${deltaOnlyFunnelSelectors.size} delta-only` : "";
           console.error(
-            `[accept/funnel] Running Gate 2 (shared Live cold pricing + 3-layer objective exclusion funnel) on ${funnelEdges.length} edges (${activeFunnelFamilies}/${familyContexts.length} family(s) active for RPC probe, ${unchangedFunnelSelectors.size} pricingHash-cached)...`,
+            `[accept/funnel] Running Gate 2 (shared Live cold pricing + 3-layer objective exclusion funnel) on ${funnelEdges.length} edges (${activeFunnelFamilies}/${familyContexts.length} family(s) active for RPC probe${deltaInfo}, ${unchangedFunnelSelectors.size} pricingHash-cached)...`,
           );
         }
-        const runFunnel = () =>
+        const runFunnel = (edgesToRun: readonly SqlPriceEdge[], cls: OnChainClassifier | undefined) =>
           analyzeQuotedEdgeFunnel({
-            edges: funnelEdges,
+            edges: edgesToRun,
             continuation: bundle.continuation,
             selectorDefinitions: bundle.selectorDefinitions,
             store: bundle.exclusionStore,
-            classifier: effectiveFunnelClassifier,
+            classifier: cls,
             maxCacheAgeBlocks: ACCEPTANCE_REFRESH_INTERVAL_BLOCKS,
           });
         funnelReport = await withProgramBindingStore(bundle.programBindings, () =>
           bundle.programBindings.withDeferredFlush(() =>
-            bundle.witnessSourceStore ? bundle.witnessSourceStore.withDeferredFlush(runFunnel) : runFunnel(),
+            bundle.witnessSourceStore
+              ? bundle.witnessSourceStore.withDeferredFlush(() => runFunnel(funnelEdges, effectiveFunnelClassifier))
+              : runFunnel(funnelEdges, effectiveFunnelClassifier),
           ),
         );
         rawFunnelRowBySelector.clear();
         for (const r of funnelReport.rows) {
           rawFunnelRowBySelector.set(r.selector.toLowerCase(), r);
+        }
+
+        // Lossless zero-false-FAIL safety fallback: if any conservatively skipped or delta-probed
+        // family dipped below ACCEPTANCE_GATE2_MIN_QUOTED_PCT, re-probe that entire family with
+        // the full classifier so no old gap or transient timeout can ever cause a false FAIL.
+        if (bundle.classifier && (unchangedFunnelSelectors.size > 0 || deltaOnlyFunnelSelectors.size > 0)) {
+          const fallbackSelectors = new Set<string>();
+          for (const sel of [...unchangedFunnelSelectors, ...deltaOnlyFunnelSelectors]) {
+            const row = rawFunnelRowBySelector.get(sel);
+            if (!row) continue;
+            if (row.status === "FAIL") {
+              fallbackSelectors.add(sel);
+            }
+          }
+          if (fallbackSelectors.size > 0) {
+            if (options.rpcUrl) {
+              console.error(
+                `[accept/funnel] Conservative delta dip below ${ACCEPTANCE_GATE2_MIN_QUOTED_PCT}% on ${fallbackSelectors.size} family(s) [${[...fallbackSelectors].join(", ")}] -> running full family re-probe fallback...`,
+              );
+            }
+            const fallbackClassifier: OnChainClassifier = {
+              async classifyTargets(targets) {
+                const scoped = targets.filter((t) => fallbackSelectors.has(t.edge.selector.toLowerCase()));
+                if (scoped.length === 0) return new Map();
+                return bundle.classifier!.classifyTargets(scoped);
+              },
+            };
+            const fallbackReport = await withProgramBindingStore(bundle.programBindings, () =>
+              bundle.programBindings.withDeferredFlush(() =>
+                bundle.witnessSourceStore
+                  ? bundle.witnessSourceStore.withDeferredFlush(() => runFunnel(funnelEdges, fallbackClassifier))
+                  : runFunnel(funnelEdges, fallbackClassifier),
+              ),
+            );
+            const mergedExcluded = new Set(funnelReport.objectiveExcludedEdgeIds);
+            for (const id of fallbackReport.objectiveExcludedEdgeIds) mergedExcluded.add(id);
+            const mergedRows = funnelReport.rows.map((r) => {
+              const sel = r.selector.toLowerCase();
+              if (!fallbackSelectors.has(sel)) return r;
+              const updated = fallbackReport.rows.find((fr) => fr.selector.toLowerCase() === sel);
+              return updated ?? r;
+            });
+            funnelReport = {
+              ...funnelReport,
+              rows: mergedRows,
+              objectiveExcludedEdgeIds: mergedExcluded,
+            };
+            for (const r of mergedRows) {
+              rawFunnelRowBySelector.set(r.selector.toLowerCase(), r);
+            }
+          }
         }
         recomputeGate2BindingsAndFacts(facts);
       },
@@ -3493,6 +4004,9 @@ export async function runUnifiedProtocolAcceptance(
         }
 
         if (pendingReplayJobs.length > 0) {
+          const resolvedGate3Witnesses =
+            bundle.upstreamWitnesses ??
+            (bundle.getUpstreamWitnesses ? await bundle.getUpstreamWitnesses() : undefined);
           const runBatch = () =>
             Promise.all(
             pendingReplayJobs.map(async (job) => {
@@ -3503,7 +4017,7 @@ export async function runUnifiedProtocolAcceptance(
               const candidates = await replayLimiter.run(() =>
                 rankWitnessCandidatesByTxIndex({
                   quotedProgramEdges: boundEdges,
-                  upstreamWitnesses: bundle.upstreamWitnesses,
+                  upstreamWitnesses: resolvedGate3Witnesses,
                   txIndexCache,
                   sourceStore: bundle.witnessSourceStore,
                   lookupTxIndices,
@@ -3514,7 +4028,7 @@ export async function runUnifiedProtocolAcceptance(
 
               let replayRes: PrefixReplayWitnessResult | null = null;
               for (const witnessEdge of candidates) {
-                const witnessExample = bundle.upstreamWitnesses?.get(upstreamWitnessKey(witnessEdge));
+                const witnessExample = resolvedGate3Witnesses?.get(upstreamWitnessKey(witnessEdge));
                 const revCandidate = findReverseEdgeOnSamePool(witnessEdge, selEdges);
                 const revRow = revCandidate ? bundle.continuation.quotedRows.get(revCandidate.candidateInstanceKey) : undefined;
                 const revProgKey =
@@ -3729,7 +4243,34 @@ export async function runUnifiedProtocolAcceptance(
     };
     writeAcceptanceReceiptAtomic(layout.receiptFile, receipt);
 
-    const allSelectorCensus = bundle.allSelectorCensus ?? loadAllSelectorCensus(layout.allSelectorCensusFile);
+    if (bundle.classifier !== undefined || priorFunnelBaseline !== null) {
+      const unquotedEdgeIdsBySelector: Record<string, string[]> = {};
+      for (const ctx of familyContexts) {
+        const unquoted: string[] = [];
+        for (const e of ctx.selEdges) {
+          if (!bundle.continuation.quotedRows.has(e.candidateInstanceKey)) {
+            unquoted.push(e.candidateInstanceKey);
+          }
+        }
+        unquotedEdgeIdsBySelector[ctx.sel] = unquoted;
+      }
+      try {
+        writeFunnelBaselineState(layout.pricesDir, {
+          format: "funnel-baseline-state/v1",
+          anchorBlock: bundle.anchorBlock,
+          anchorBlockHash: bundle.anchorBlockHash,
+          unquotedEdgeIdsBySelector,
+        });
+      } catch {
+        // Non-fatal on read-only fixtures
+      }
+    }
+
+    const filterSet = new Set(
+      (options.filterSelectors ?? []).map((s) => s.trim().toLowerCase()).filter(Boolean),
+    );
+    const allSelectorCensus =
+      filterSet.size === 0 ? (bundle.allSelectorCensus ?? loadAllSelectorCensus(layout.allSelectorCensusFile)) : null;
     const stage0SelectorAnalysis = allSelectorCensus
       ? classifyAllSelectorCensus({
           census: allSelectorCensus,
@@ -3737,9 +4278,6 @@ export async function runUnifiedProtocolAcceptance(
         })
       : undefined;
 
-    const filterSet = new Set(
-      (options.filterSelectors ?? []).map((s) => s.trim().toLowerCase()).filter(Boolean),
-    );
     const formattedReport = formatUnifiedAcceptanceReport(receipt, families, filterSet, stage0SelectorAnalysis);
     return {
       receipt,
