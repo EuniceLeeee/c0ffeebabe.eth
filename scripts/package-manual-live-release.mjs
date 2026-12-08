@@ -532,8 +532,8 @@ export class RunWindow {
     restoredSourceBlock:resumePrices==='1'?check.journal?.tip?.number??null:null,
     journalStatus:check.journal?.status??null,journalHeadSequence:check.journal?.headSequence??null,
     receipt:release.signedlessFreshTable??null,startupLimitSeconds:STARTUP_MS/1000,formalLimitSeconds:FORMAL_MS/1000,
-    idleLimitSeconds:IDLE_MS/1000,automaticRestart:false,referenceWethInput:'0.02',rpcTransportMaxConcurrency:44,
-    rustEnumeration:true,maxCandidates:128,solverTopKAfterP:32,earlySubmit:true,refineCandidates:512,maxPrefixDrawdownBps:100,
+    idleLimitSeconds:IDLE_MS/1000,automaticRestart:false,referenceWethInput:'0.02',rpcTransportMaxConcurrency:60,
+    rustEnumeration:true,maxCandidates:256,solverTopKAfterP:32,earlySubmit:true,refineCandidates:512,maxPrefixDrawdownBps:100,
     activeSelectors:check.readiness.activeCount,acceptanceAnchor:check.readiness.tableAnchorBlock,`,
     'main-check',
   );
@@ -601,7 +601,7 @@ test('sql-live-policy imports production-startup-package directly and enforces b
   assert.equal(settings.SEARCHER_BLOCKSCAN_MAX_CANDIDATES, '256');
   assert.equal(settings.SEARCHER_BLOCKSCAN_SOLVER_TOP_K_AFTER_P, '32');
   assert.equal(settings.SEARCHER_BLOCKSCAN_EARLY_SUBMIT, '1');
-  assert.equal(settings.SEARCHER_BLOCKSCAN_RUST_ENABLED, '0');
+  assert.equal(settings.SEARCHER_BLOCKSCAN_RUST_ENABLED, '1');
   assert.equal(STARTUP_MS+FORMAL_MS,43200000);
 });
 

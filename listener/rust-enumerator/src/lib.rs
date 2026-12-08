@@ -7,7 +7,10 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use napi::{bindgen_prelude::BigInt, Env, Error, JsFunction, Result};
+use napi::{
+    bindgen_prelude::{BigInt, Float64Array, Uint32Array, Uint8Array},
+    Env, Error, JsFunction, Result,
+};
 use napi_derive::napi;
 use num_bigint::BigUint;
 use num_integer::Integer;
@@ -64,6 +67,34 @@ pub struct EnumerationInput {
     pub memory_limit_bytes: f64,
     pub allow_repeated_tokens: Option<bool>,
     pub hop_tokens_per_step: Option<f64>,
+}
+
+#[napi(object)]
+pub struct CompactJointInput {
+    pub from: Uint32Array,
+    pub to: Uint32Array,
+    pub pool: Uint32Array,
+    pub has_value: Uint8Array,
+    pub val_float: Float64Array,
+    pub quote_float: Float64Array,
+    pub bigint_words: Uint32Array,
+    pub bigint_offsets: Uint32Array,
+    pub token_names: Vec<String>,
+    pub pools_len: u32,
+    pub signal_buys: Uint32Array,
+    pub signal_sells: Uint32Array,
+    pub funding_tokens: Uint32Array,
+    pub funding_empty: bool,
+    pub min_spread_bps: f64,
+    pub max_hops: f64,
+    pub allow_repeated_pools: bool,
+    pub allow_repeated_tokens: bool,
+    pub prefix_pruning_enabled: bool,
+    pub max_prefix_drawdown_bps: f64,
+    pub hop_tokens_per_step: f64,
+    pub deadline_at_ms: f64,
+    pub threads: u32,
+    pub memory_limit_bytes: f64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -131,7 +162,12 @@ impl EnumerationStats {
         }
     }
 
-    fn new_joint(input: &EnumerationInput, allow_repeated_tokens: bool, hop_tokens_per_step: f64) -> Self {
+    fn new_joint_fields(
+        prefix_pruning_enabled: bool,
+        max_prefix_drawdown_bps: f64,
+        allow_repeated_tokens: bool,
+        hop_tokens_per_step: f64,
+    ) -> Self {
         Self {
             expanded: 0.0,
             completed_signal_tokens: 0.0,
@@ -143,8 +179,8 @@ impl EnumerationStats {
             indexed_join_comparisons: 0.0,
             join_skipped_before_conflicts: 0.0,
             gate_rule: "signal-rooted-joint-prefix".into(),
-            prefix_pruning_enabled: input.prefix_pruning_enabled,
-            max_prefix_drawdown_bps: input.max_prefix_drawdown_bps,
+            prefix_pruning_enabled,
+            max_prefix_drawdown_bps,
             prefix_pruned_forward: 0.0,
             prefix_pruned_join: 0.0,
             prefix_pruned_total: 0.0,
@@ -161,6 +197,15 @@ impl EnumerationStats {
             hop_token_reverse_quotes: Some(0.0),
             hop_signal_pairs_selected: Some(0.0),
         }
+    }
+
+    fn new_joint(input: &EnumerationInput, allow_repeated_tokens: bool, hop_tokens_per_step: f64) -> Self {
+        Self::new_joint_fields(
+            input.prefix_pruning_enabled,
+            input.max_prefix_drawdown_bps,
+            allow_repeated_tokens,
+            hop_tokens_per_step,
+        )
     }
 
     fn add_work(&mut self, other: &Self) {
@@ -1277,6 +1322,33 @@ pub fn enumerate(
     enumerate_inner(input, |indices, n, d| {
         // Only completed cycles cross N-API. The callback is synchronous and
         // consumes the same deadline as search; each call has a bounded scope.
+        env.run_in_scope(|| {
+            let mut path = env.create_array_with_length(indices.len())?;
+            for (offset, index) in indices.iter().enumerate() {
+                path.set_element(offset as u32, env.create_uint32(*index as u32)?)?;
+            }
+            let num = env.create_bigint_from_words(false, n.to_u64_digits())?;
+            let den = env.create_bigint_from_words(false, d.to_u64_digits())?;
+            on_cycle.call(
+                None,
+                &[
+                    path.into_unknown(),
+                    num.into_unknown()?,
+                    den.into_unknown()?,
+                ],
+            )?;
+            Ok(())
+        })
+    })
+}
+
+#[napi]
+pub fn enumerate_joint_compact(
+    env: Env,
+    input: CompactJointInput,
+    on_cycle: JsFunction,
+) -> Result<EnumerationStats> {
+    joint_dfs::enumerate_joint_compact_inner(input, |indices, n, d| {
         env.run_in_scope(|| {
             let mut path = env.create_array_with_length(indices.len())?;
             for (offset, index) in indices.iter().enumerate() {

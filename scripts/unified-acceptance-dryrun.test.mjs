@@ -245,8 +245,8 @@ test('buildDryRunEnvironment & prepareRunDirectory isolate bindings cache, enfor
   assert.equal(env.SEARCHER_BOTVM_RAW_ENTRY, '1');
   assert.equal(env.SEARCHER_BRIBE_MODE, 'coinbase-transfer');
   assert.equal(env.SEARCHER_LIVE_BACKEND, 'rpc');
-  assert.equal(env.SEARCHER_BLOCKSCAN_RUST_ENABLED, '0');
-  assert.equal(env.SEARCHER_BLOCKSCAN_ENUMERATION_BACKEND, 'typescript');
+  assert.equal(env.SEARCHER_BLOCKSCAN_RUST_ENABLED, '1');
+  assert.equal(env.SEARCHER_BLOCKSCAN_ENUMERATION_BACKEND, 'rust');
   assert.equal(env.SEARCHER_BLOCKSCAN_ENUMERATION_METHOD, 'joint-dfs');
   assert.equal(env.SEARCHER_BLOCKSCAN_RUST_THREADS, '4');
   assert.equal(env.SEARCHER_BLOCKSCAN_FINAL_SIM_METHOD, 'eth_simulateV1');
