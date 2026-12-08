@@ -1,0 +1,64 @@
+{
+  "type": "eventSwap",
+  "source": {
+    "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+    "inputs": [
+      "0x2d59d767",
+      "0x23b872dd",
+      "0xa9059cbb"
+    ],
+    "outputs": [],
+    "call": {
+      "nonZeroSender": true,
+      "senderNotTarget": true
+    },
+    "event": {
+      "topic0": "0x54787c404bb33c88e86f4baf88183a3b0141d0a848e6a9f7a13b66ae3a9b73d1",
+      "topicCount": 3,
+      "dataWords": 4,
+      "matchAddr": {
+        "topic1": "$sender",
+        "data0": "$weth"
+      },
+      "addrFields": {
+        "toEvt": {
+          "ref": "topic2",
+          "notTarget": true
+        },
+        "toTokenEvt": {
+          "ref": "data1",
+          "notTarget": true
+        }
+      },
+      "uintFields": {
+        "amtIn": "data2",
+        "amtOut": "data3"
+      },
+      "checks": [
+        {
+          "left": "$toTokenEvt",
+          "op": "!=",
+          "right": "$weth"
+        }
+      ]
+    },
+    "settlement": {
+      "forbidEthWethPair": true,
+      "in": {
+        "mode": "nativeOnly",
+        "amount": "$amtIn"
+      },
+      "out": {
+        "scope": "subtree",
+        "token": "$toTokenEvt",
+        "notFrom": [
+          "$zero",
+          "$toEvt"
+        ],
+        "to": "$toEvt",
+        "amount": "$amtOut"
+      }
+    },
+    "evidence": "tectonic-swap-from-eth"
+  }
+}

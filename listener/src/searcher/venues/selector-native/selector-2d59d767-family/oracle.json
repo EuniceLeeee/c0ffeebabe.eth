@@ -1,0 +1,47 @@
+{
+  "format": "selector-oracle-touch/v1",
+  "selector": "0x2d59d767",
+  "probes": [
+    {
+      "id": "tectonic-pool-oracle-and-vaults",
+      "kind": "oracle-getters",
+      "rootCalls": [
+        {
+          "to": "$pool",
+          "call": "function getPriceOracle() view returns (address)"
+        },
+        {
+          "to": "$pool",
+          "call": "function assetOf(address) view returns (address)",
+          "args": [
+            "$tokenOut"
+          ]
+        },
+        {
+          "to": "$pool",
+          "call": "function assetOf(address) view returns (address)",
+          "args": [
+            "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"
+          ]
+        }
+      ],
+      "childCalls": [
+        {
+          "call": "function getSourceOfAsset(address) view returns (address)",
+          "args": [
+            "$tokenOut"
+          ]
+        },
+        {
+          "call": "function getSourceOfAsset(address) view returns (address)",
+          "args": [
+            "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"
+          ]
+        },
+        {
+          "call": "function aggregator() view returns (address)"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,77 @@
+{
+  "format": "selector-program/v1",
+  "id": "tectonic-swap-from-eth",
+  "allowNativeToken": true,
+  "directOutput": true,
+  "protectedAddresses": [
+    "$target",
+    "$route.tokenOut"
+  ],
+  "contextChecks": [
+    {
+      "condition": {
+        "op": "sameAddress",
+        "args": [
+          "$route.tokenIn",
+          "0x0000000000000000000000000000000000000000"
+        ]
+      },
+      "error": "swapFromETH requires native ETH tokenIn (0x0)"
+    },
+    {
+      "condition": {
+        "op": "not",
+        "args": [
+          {
+            "op": "sameAddress",
+            "args": [
+              "$route.tokenOut",
+              "0x0000000000000000000000000000000000000000"
+            ]
+          }
+        ]
+      },
+      "error": "swapFromETH requires non-native ERC20 tokenOut"
+    }
+  ],
+  "steps": [
+    {
+      "id": "swapFromETH",
+      "call": {
+        "target": "$target",
+        "signature": "function swapFromETH(address, uint256, address, uint256) payable",
+        "args": [
+          "$route.tokenOut",
+          "$minAmountOut",
+          "$recipient",
+          "115792089237316195423570985008687907853269984665640564039457584007913129639935"
+        ],
+        "value": {
+          "runtime": "amountIn"
+        }
+      }
+    }
+  ],
+  "effects": [
+    {
+      "kind": "debit",
+      "token": "$route.tokenIn",
+      "account": "$executor",
+      "equals": {
+        "runtime": "amountIn"
+      }
+    },
+    {
+      "kind": "credit",
+      "token": "$route.tokenOut",
+      "account": "$recipient",
+      "minimum": "$minAmountOut"
+    },
+    {
+      "kind": "unchanged-token",
+      "token": "$route.tokenOut",
+      "account": "$executor",
+      "when": "$externalRecipient"
+    }
+  ]
+}

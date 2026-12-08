@@ -1,0 +1,33 @@
+{
+  "format": "identity-options/v1",
+  "selector": "0x2d59d767",
+  "signature": "function swapFromETH(address, uint256, address, uint256)",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_2D59D767_ENABLED"
+  },
+  "allowNativeToken": true,
+  "options": [
+    {
+      "id": "eth-to-token",
+      "tokenIn": {
+        "call": "function getWETH() view returns (address)",
+        "nativeSentinel": "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"
+      },
+      "tokenOut": "$scope.tokenOut",
+      "checks": [
+        {
+          "call": "function paused() view returns (bool)",
+          "equals": false
+        },
+        {
+          "call": "function assetOf(address) view returns (uint256)",
+          "args": [
+            "$scope.tokenOut"
+          ],
+          "min": 1
+        }
+      ]
+    }
+  ]
+}
