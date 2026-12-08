@@ -509,6 +509,89 @@ function disambiguateMultiOwnerClusters(pendingMulti, nodes, nativeCalls, single
   return resolved;
 }
 
+function refineWrappedNativeAndMonotonicLogOwners(parsedLogs, logOwners, nativeCalls) {
+  if (!logOwners || parsedLogs.length === 0 || nativeCalls.length === 0) return;
+  let narrowed = false;
+  for (let i = 0; i < parsedLogs.length; i++) {
+    const pl = parsedLogs[i];
+    if (pl.isTransfer) continue;
+    const owners = logOwners.get(pl.log);
+    if (!owners || owners.size <= 1) continue;
+    const isWrap = pl.from === ZERO_ADDRESS && pl.to !== ZERO_ADDRESS;
+    const isUnwrap = pl.to === ZERO_ADDRESS && pl.from !== ZERO_ADDRESS;
+    if (!isWrap && !isUnwrap) continue;
+    const matched = [];
+    for (const o of owners) {
+      let hasMatchingNative = false;
+      for (
+        let k = lowerBoundByNodeOrder(nativeCalls, o.order);
+        k < nativeCalls.length && nativeCalls[k].node.order <= o.subEnd;
+        k++
+      ) {
+        const nc = nativeCalls[k];
+        if (nc.amount === pl.amount && (isWrap ? nc.to === pl.asset : nc.from === pl.asset)) {
+          hasMatchingNative = true;
+          break;
+        }
+      }
+      if (hasMatchingNative) matched.push(o);
+    }
+    if (matched.length >= 1 && matched.length < owners.size) {
+      logOwners.set(pl.log, new Set(matched));
+      narrowed = true;
+    }
+  }
+  if (!narrowed) return;
+
+  const minOrderByEmitter = new Map();
+  for (let i = 0; i < parsedLogs.length; i++) {
+    const pl = parsedLogs[i];
+    let owners = logOwners.get(pl.log);
+    if (!owners || owners.size === 0) continue;
+    const em = pl.log.emitter;
+    const prevMin = minOrderByEmitter.get(em);
+    if (prevMin !== undefined && owners.size > 1) {
+      const kept = [];
+      for (const o of owners) {
+        if (o.subEnd >= prevMin) kept.push(o);
+      }
+      if (kept.length >= 1 && kept.length < owners.size) {
+        owners = new Set(kept);
+        logOwners.set(pl.log, owners);
+      }
+    }
+    let curMin = Infinity;
+    for (const o of owners) {
+      if (o.order < curMin) curMin = o.order;
+    }
+    minOrderByEmitter.set(em, prevMin !== undefined && prevMin > curMin ? prevMin : curMin);
+  }
+
+  const maxEndByEmitter = new Map();
+  for (let i = parsedLogs.length - 1; i >= 0; i--) {
+    const pl = parsedLogs[i];
+    let owners = logOwners.get(pl.log);
+    if (!owners || owners.size === 0) continue;
+    const em = pl.log.emitter;
+    const nextMax = maxEndByEmitter.get(em);
+    if (nextMax !== undefined && owners.size > 1) {
+      const kept = [];
+      for (const o of owners) {
+        if (o.order <= nextMax) kept.push(o);
+      }
+      if (kept.length >= 1 && kept.length < owners.size) {
+        owners = new Set(kept);
+        logOwners.set(pl.log, owners);
+      }
+    }
+    let curMax = -1;
+    for (const o of owners) {
+      if (o.subEnd > curMax) curMax = o.subEnd;
+    }
+    maxEndByEmitter.set(em, nextMax !== undefined && nextMax < curMax ? nextMax : curMax);
+  }
+}
+
 /** Precompute call tree, log owner bounds, and parsed asset logs once per tx. */
 export function createPhysicalTxContext(frames, logs) {
   const { sortedLogs, parsedLogs } = normalizeAndSortLogs(logs);
@@ -582,6 +665,7 @@ export function createPhysicalTxContext(frames, logs) {
 
   const logOwners =
     parsedLogs.length > 0 ? computeRelevantLogOwners(nodes, sortedLogs, RELEVANT_PHYSICAL_TOPICS) : new Map();
+  refineWrappedNativeAndMonotonicLogOwners(parsedLogs, logOwners, nativeCalls);
 
   const singleOwnerLogs = [];
   const prepaidSingleByTo = new Map();

@@ -630,3 +630,60 @@ test("live SQL producer + refresh plan + buildEffectiveMids isolate oracle/under
   assert(effectiveRowExecutionVerified(snap103, snap103.rows.get(edge2.candidateInstanceKey)!, gEdge2));
   assert.equal(snap103.rows.get(edge2.candidateInstanceKey)!.amountOut, 1030n);
 });
+
+test("resolveSqlOracleTouchDependencies resolves oracle-getters probes when edge endpoint is native ETH (0x0)", async () => {
+  const def = sqlSelectorModules.get("0x2d59d767")?.definition;
+  assert(def?.oracleTouch, "expected 0x2d59d767 oracleTouch declaration");
+
+  const pool = addr(0x701);
+  const usdc = addr(0x702);
+  const priceOracle = addr(0x703);
+  const usdcVault = addr(0x704);
+  const wethVault = addr(0x705);
+  const feedProxy = addr(0x706);
+  const feedAgg = addr(0x707);
+
+  const probeIface = new Interface([
+    "function getPriceOracle() view returns (address)",
+    "function assetOf(address) view returns (address)",
+    "function getSourceOfAsset(address) view returns (address)",
+    "function aggregator() view returns (address)",
+  ]);
+  const weth = ADDR.WETH.toLowerCase();
+
+  const resolved = await resolveSqlOracleTouchDependencies({
+    edges: [
+      {
+        candidateInstanceKey: "native-eth-edge",
+        selector: "0x2d59d767",
+        poolAddress: pool,
+        tokenIn: "0x0000000000000000000000000000000000000000",
+        tokenOut: usdc,
+      },
+    ],
+    declarationsBySelector: new Map([["0x2d59d767", def.oracleTouch]]),
+    call: async (toRaw, dataRaw) => {
+      const to = toRaw.toLowerCase();
+      const data = dataRaw.toLowerCase();
+      if (to === pool && data === probeIface.encodeFunctionData("getPriceOracle").toLowerCase()) {
+        return probeIface.encodeFunctionResult("getPriceOracle", [priceOracle]);
+      }
+      if (to === pool && data === probeIface.encodeFunctionData("assetOf", [usdc]).toLowerCase()) {
+        return probeIface.encodeFunctionResult("assetOf", [usdcVault]);
+      }
+      if (to === pool && data === probeIface.encodeFunctionData("assetOf", [weth]).toLowerCase()) {
+        return probeIface.encodeFunctionResult("assetOf", [wethVault]);
+      }
+      if (to === priceOracle && data === probeIface.encodeFunctionData("getSourceOfAsset", [usdc]).toLowerCase()) {
+        return probeIface.encodeFunctionResult("getSourceOfAsset", [feedProxy]);
+      }
+      if (to === feedProxy && data === probeIface.encodeFunctionData("aggregator").toLowerCase()) {
+        return probeIface.encodeFunctionResult("aggregator", [feedAgg]);
+      }
+      throw new Error("reverted");
+    },
+  });
+
+  const touches = new Set((resolved.get("native-eth-edge") ?? []).map(t => t.poolAddress));
+  assert.deepEqual(touches, new Set([priceOracle, usdcVault, wethVault, feedProxy, feedAgg]));
+});

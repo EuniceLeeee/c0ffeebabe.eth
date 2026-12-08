@@ -598,10 +598,10 @@ test('sql-live-policy imports production-startup-package directly and enforces b
   assert.deepEqual(settings, buildSealedLiveSettings());
       assert.equal(settings.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_ENABLED, '1');
   assert.equal(settings.SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER, '0');
-  assert.equal(settings.SEARCHER_BLOCKSCAN_MAX_CANDIDATES, '128');
+  assert.equal(settings.SEARCHER_BLOCKSCAN_MAX_CANDIDATES, '256');
   assert.equal(settings.SEARCHER_BLOCKSCAN_SOLVER_TOP_K_AFTER_P, '32');
   assert.equal(settings.SEARCHER_BLOCKSCAN_EARLY_SUBMIT, '1');
-  assert.equal(settings.SEARCHER_BLOCKSCAN_RUST_ENABLED, '1');
+  assert.equal(settings.SEARCHER_BLOCKSCAN_RUST_ENABLED, '0');
   assert.equal(STARTUP_MS+FORMAL_MS,43200000);
 });
 

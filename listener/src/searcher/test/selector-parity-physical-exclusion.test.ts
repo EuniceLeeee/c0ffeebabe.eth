@@ -539,3 +539,99 @@ test("disambiguateMultiOwnerClusters rejects stepSign===0 spectator absorption s
     null,
   );
 });
+
+test("wrapped-native conservation + monotonic log bounds disambiguate WETH.withdraw sibling before native-ETH swap that internally wraps WETH", () => {
+  const WETH_DEPOSIT_TOPIC = "0xe1fffcc4923d04b559f4d29a8bfc6cda04eb5b0d3c460751c2402c5c5cc9109c";
+  const WETH_VAULT = "0x1b925f82fb47c99c2990d28ff26abd3c5e995fc0";
+  const ethAmt = 16_825_698_795_735_043n;
+  const usdcOut = 24_252_319n;
+  const withdrawIface = new Interface(["function withdraw(uint256)"]);
+  const transferIface = new Interface(["function transfer(address,uint256)"]);
+
+  const frames: ParityTraceFrame[] = [
+    { path: "", ok: true, kind: "call", sender: USER, target: ROUTER, input: "0x1d23a9c4", value: "0", output: "0x" },
+    {
+      path: "0",
+      ok: true,
+      kind: "call",
+      sender: ROUTER,
+      target: WETH,
+      input: withdrawIface.encodeFunctionData("withdraw", [ethAmt]).toLowerCase(),
+      value: "0",
+      output: "0x",
+    },
+    {
+      path: "0,0",
+      ok: true,
+      kind: "call",
+      sender: WETH,
+      target: ROUTER,
+      input: "0x",
+      value: String(ethAmt),
+      output: "0x",
+    },
+    {
+      path: "1",
+      ok: true,
+      kind: "call",
+      sender: ROUTER,
+      target: POOL,
+      input: "0x2d59d767" + "00".repeat(128),
+      value: String(ethAmt),
+      output: "0x",
+    },
+    {
+      path: "1,0",
+      ok: true,
+      kind: "call",
+      sender: POOL,
+      target: WETH,
+      input: "0xd0e30db0",
+      value: String(ethAmt),
+      output: "0x",
+    },
+    {
+      path: "1,1",
+      ok: true,
+      kind: "call",
+      sender: POOL,
+      target: WETH,
+      input: transferIface.encodeFunctionData("transfer", [WETH_VAULT, ethAmt]).toLowerCase(),
+      value: "0",
+      output: toBeHex(1n, 32).toLowerCase(),
+    },
+    {
+      path: "1,2",
+      ok: true,
+      kind: "call",
+      sender: VAULT,
+      target: TOKEN_A,
+      input: transferIface.encodeFunctionData("transfer", [ROUTER, usdcOut]).toLowerCase(),
+      value: "0",
+      output: toBeHex(1n, 32).toLowerCase(),
+    },
+  ];
+  const logs: ParityReceiptLog[] = [
+    { idx: 0, emitter: WETH, topics: [WETH_WITHDRAWAL_TOPIC, padAddr(ROUTER)], data: toBeHex(ethAmt, 32).toLowerCase() },
+    { idx: 1, emitter: WETH, topics: [WETH_DEPOSIT_TOPIC, padAddr(POOL)], data: toBeHex(ethAmt, 32).toLowerCase() },
+    xferLog(2, WETH, POOL, WETH_VAULT, ethAmt),
+    xferLog(3, TOKEN_A, VAULT, ROUTER, usdcOut),
+  ];
+
+  const physCtx = createPhysicalTxContext(frames, logs);
+  assert.equal(
+    verifyDiscoveredEdgePhysical1In1Out(
+      {
+        selector: "0x2d59d767",
+        poolAddress: POOL,
+        tokenIn: ZeroAddress,
+        tokenOut: TOKEN_A,
+        callPath: "1",
+      },
+      physCtx,
+    ),
+    null,
+  );
+  const flow = classifyPhysicalNonConversionFrameWithFlow(frames[3]!, physCtx);
+  assert.equal(flow.reason, null);
+});

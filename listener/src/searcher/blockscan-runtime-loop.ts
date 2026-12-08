@@ -888,6 +888,8 @@ export interface BlockScanRuntimeLoopDependencies {
   readonly exactRpcBatchSize?: number;
   /** Physical exact HTTP batches allowed alongside the producer reserve. */
   readonly exactRpcBatchConcurrency?: number;
+  /** Physical steady-state RPC batches allowed for source-N producer reads. */
+  readonly stateRpcBatchConcurrency?: number;
   /** BotVM execution contract supplied to generic route quote contexts. */
   readonly executorAddress: string;
   /**
@@ -3231,7 +3233,7 @@ export class BlockScanRuntimeLoop {
             // bounded by the shared transport scheduler and throttle auto-backoff.
             maxConcurrentBatches: startupWarmAttempt
               ? parseOptionalPositiveIntEnv("SEARCHER_BLOCKSCAN_STARTUP_RPC_BATCH_CONCURRENCY", 8, 32)
-              : 8,
+              : this.deps.stateRpcBatchConcurrency ?? 8,
             ...(resumableStartupWarm && this.deps.startupWarmCache !== undefined ? {
               persistentEthCallCachePath: this.deps.startupWarmCache.begin({
                 number: graphView.sourceBlock, hash: graphView.sourceBlockHash.toLowerCase(),

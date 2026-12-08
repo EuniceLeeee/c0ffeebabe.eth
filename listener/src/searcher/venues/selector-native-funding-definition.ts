@@ -209,7 +209,17 @@ export function selectorFundingReadCall(read: SelectorFundingRead, environment: 
   return {to:getAddress(selectorFundingValue(read.target,environment)),data:abi.encodeFunctionData(fn,read.args.map(x=>selectorFundingValue(x,environment)))};
 }
 export function decodeSelectorFundingRead(read: SelectorFundingRead, data: string): readonly unknown[] {
-  const { fn, abi } = cachedFundingAbi(read.signature), result=abi.decodeFunctionResult(fn,data);
+  const { fn, abi } = cachedFundingAbi(read.signature);
+  // Common ERC20 balanceOf / scalar uint256 getters: any 32-byte word is
+  // canonical uint256 ABI encoding, skipping encodeFunctionResult round-trips.
+  if (
+    fn.outputs.length === 1 &&
+    fn.outputs[0]?.type === "uint256" &&
+    /^0x[0-9a-f]{64}$/i.test(data)
+  ) {
+    return [BigInt(data)];
+  }
+  const result = abi.decodeFunctionResult(fn, data);
   if(abi.encodeFunctionResult(fn,result).toLowerCase()!==data.toLowerCase()) fail("noncanonical read return");return [...result];
 }
 export function selectorFundingInstanceKey(binding: FundingExecutionBinding) {

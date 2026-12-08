@@ -1,4 +1,4 @@
-import { FetchRequest, JsonRpcProvider, type JsonRpcPayload, type JsonRpcResult, type JsonRpcError } from "ethers";
+import { FetchRequest, JsonRpcProvider, Network, type JsonRpcPayload, type JsonRpcResult, type JsonRpcError } from "ethers";
 import { setTimeout as delay } from "node:timers/promises";
 import { postJsonRpc, StateCallAbortedError, type StateCallControl } from "../shared/state/state-backend.js";
 import { recordAlchemyJsonRpcPayload } from "../shared/state/alchemy-rpc-meter.js";
@@ -34,9 +34,59 @@ function rpcError(value: unknown, retryableRead: boolean): Error & { code: numbe
  * physical wire is replaced, so even network-detection eth_chainId takes a
  * shared permit. One failed envelope owns one retry group; siblings that
  * succeeded are never replayed. Trace/light remain separate provider queues. */
+type NetworkDetector = (fallback: () => Promise<Network>) => Promise<Network>;
+
+function createMemoizedNetworkDetector(): () => NetworkDetector {
+  let resolved: Network | undefined;
+  return () => {
+    let inFlight: Promise<Network> | undefined;
+    return (fallback: () => Promise<Network>): Promise<Network> => {
+      if (resolved !== undefined) {
+        return Promise.resolve(resolved);
+      }
+      if (!inFlight) {
+        inFlight = fallback().then(
+          (network) => {
+            resolved = network;
+            return network;
+          },
+          (error) => {
+            inFlight = undefined;
+            throw error;
+          },
+        );
+      }
+      return inFlight;
+    };
+  };
+}
+
+class DirectActivityProvider extends JsonRpcProvider {
+  constructor(
+    request: FetchRequest,
+    private readonly detectNetworkWithCache: NetworkDetector,
+  ) {
+    super(request);
+  }
+
+  override async _detectNetwork(): Promise<Network> {
+    return this.detectNetworkWithCache(() => super._detectNetwork());
+  }
+}
+
 class ScheduledActivityProvider extends JsonRpcProvider {
-  constructor(request: FetchRequest, private readonly scheduler: RethTransportScheduler,
-    private readonly lifetime: AbortSignal) { super(request); }
+  constructor(
+    request: FetchRequest,
+    private readonly scheduler: RethTransportScheduler,
+    private readonly lifetime: AbortSignal,
+    private readonly detectNetworkWithCache: NetworkDetector,
+  ) {
+    super(request);
+  }
+
+  override async _detectNetwork(): Promise<Network> {
+    return this.detectNetworkWithCache(() => super._detectNetwork());
+  }
 
   override async _send(payload: JsonRpcPayload | JsonRpcPayload[]): Promise<JsonRpcResult[]> {
     // Ethers narrows this concrete declaration although its consumer supports
@@ -227,11 +277,15 @@ export function createBlockScanActivityTransport(rpcUrl: string, options?: {
   destroy(): void;
 } {
   const lifetime = new AbortController();
+  const createProviderNetworkDetector = createMemoizedNetworkDetector();
   const provider = () => {
     const request = new FetchRequest(rpcUrl);
     request.timeout = 30_000;
-    if (options) return new ScheduledActivityProvider(request, options.scheduler, lifetime.signal);
-    const direct = new JsonRpcProvider(request);
+    const detectNetworkWithCache = createProviderNetworkDetector();
+    if (options) {
+      return new ScheduledActivityProvider(request, options.scheduler, lifetime.signal, detectNetworkWithCache);
+    }
+    const direct = new DirectActivityProvider(request, detectNetworkWithCache);
     const origSend = direct._send.bind(direct);
     direct._send = (payload) => {
       recordAlchemyJsonRpcPayload(payload, rpcUrl);

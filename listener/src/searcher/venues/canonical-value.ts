@@ -21,7 +21,9 @@ export function hashCanonical(value: CanonicalValue): string {
       return (cached.sha256 ??= createHash("sha256").update(cached.json).digest("hex"));
     }
   }
-  const { json, deepFrozen } = encodeCanonicalJson(value, new Set<object>());
+  const parts: string[] = [];
+  const deepFrozen = writeCanonicalJson(value, new Set<object>(), parts);
+  const json = parts.join("");
   const digest = createHash("sha256").update(json).digest("hex");
   if (deepFrozen && value !== null && typeof value === "object") {
     frozenJsonCache.set(value, { json, sha256: digest });
@@ -29,41 +31,43 @@ export function hashCanonical(value: CanonicalValue): string {
   return digest;
 }
 
-function encodeCanonicalJson(
+function writeCanonicalJson(
   value: unknown,
   seen: Set<object>,
-): { json: string; deepFrozen: boolean } {
-  if (value === null) return { json: '["null"]', deepFrozen: true };
-  if (typeof value === "boolean") return { json: value ? '["boolean",true]' : '["boolean",false]', deepFrozen: true };
-  if (typeof value === "string") return { json: `["string",${JSON.stringify(value)}]`, deepFrozen: true };
-  if (typeof value === "bigint") return { json: `["bigint",${JSON.stringify(value.toString())}]`, deepFrozen: true };
+  parts: string[],
+): boolean {
+  if (value === null) { parts.push('["null"]'); return true; }
+  if (typeof value === "boolean") { parts.push(value ? '["boolean",true]' : '["boolean",false]'); return true; }
+  if (typeof value === "string") { parts.push(`["string",${JSON.stringify(value)}]`); return true; }
+  if (typeof value === "bigint") { parts.push(`["bigint",${JSON.stringify(value.toString())}]`); return true; }
   if (typeof value === "number") {
     if (!Number.isFinite(value)) {
       throw new Error("canonical value numbers must be finite");
     }
-    return { json: `["number",${JSON.stringify(Object.is(value, -0) ? "-0" : value.toString())}]`, deepFrozen: true };
+    parts.push(`["number",${JSON.stringify(Object.is(value, -0) ? "-0" : value.toString())}]`);
+    return true;
   }
   if (typeof value !== "object") {
     throw new Error(`unsupported canonical value type: ${typeof value}`);
   }
   const cached = frozenJsonCache.get(value);
   if (cached !== undefined) {
-    return { json: cached.json, deepFrozen: true };
+    parts.push(cached.json);
+    return true;
   }
   if (seen.has(value)) throw new Error("canonical value must not contain cycles");
   seen.add(value);
+  const startIdx = Object.isFrozen(value) ? parts.length : -1;
   try {
-    let allChildrenFrozen = Object.isFrozen(value);
-    let json: string;
+    let allChildrenFrozen = startIdx !== -1;
     if (Array.isArray(value)) {
       assertDenseCanonicalArray(value);
-      const parts: string[] = new Array(value.length);
+      parts.push('["array",[');
       for (let i = 0; i < value.length; i++) {
-        const child = encodeCanonicalJson(value[i], seen);
-        parts[i] = child.json;
-        if (!child.deepFrozen) allChildrenFrozen = false;
+        if (i > 0) parts.push(",");
+        if (!writeCanonicalJson(value[i], seen, parts)) allChildrenFrozen = false;
       }
-      json = `["array",[${parts.join(",")}]]`;
+      parts.push("]]");
     } else {
       const prototype = Object.getPrototypeOf(value);
       if (prototype !== Object.prototype && prototype !== null) {
@@ -71,19 +75,20 @@ function encodeCanonicalJson(
       }
       const record = value as Readonly<Record<string, unknown>>;
       const keys = assertCanonicalRecordKeys(record);
-      const parts: string[] = new Array(keys.length);
+      parts.push('["object",[');
       for (let i = 0; i < keys.length; i++) {
+        if (i > 0) parts.push(",");
         const k = keys[i]!;
-        const child = encodeCanonicalJson(record[k], seen);
-        parts[i] = `[${JSON.stringify(k)},${child.json}]`;
-        if (!child.deepFrozen) allChildrenFrozen = false;
+        parts.push(`[${JSON.stringify(k)},`);
+        if (!writeCanonicalJson(record[k], seen, parts)) allChildrenFrozen = false;
+        parts.push("]");
       }
-      json = `["object",[${parts.join(",")}]]`;
+      parts.push("]]");
     }
     if (allChildrenFrozen) {
-      frozenJsonCache.set(value, { json });
+      frozenJsonCache.set(value, { json: parts.slice(startIdx).join("") });
     }
-    return { json, deepFrozen: allChildrenFrozen };
+    return allChildrenFrozen;
   } finally {
     seen.delete(value);
   }

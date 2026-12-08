@@ -1131,6 +1131,9 @@ function extractStrictRevertData(error: unknown): string | null {
   return null;
 }
 
+const resultFingerprintCache = new Map<string, string>();
+const MAX_RESULT_FINGERPRINT_CACHE = 4096;
+
 function issueResult(input: {
   readonly id: string;
   readonly source: CanonicalSource;
@@ -1139,18 +1142,32 @@ function issueResult(input: {
   readonly provenanceKind: string;
   readonly request: AdapterRequest;
 }) {
+  const to = "to" in input.request ? input.request.to : undefined;
+  const cacheKey = input.data.length <= 258
+    ? `${input.provenanceKind}\0${input.id}\0${to ?? ""}\0${input.data}`
+    : undefined;
+  let fingerprint = cacheKey === undefined ? undefined : resultFingerprintCache.get(cacheKey);
+  if (fingerprint === undefined) {
+    fingerprint = hashCanonical({
+      id: input.id,
+      kind: input.provenanceKind,
+      ...(to !== undefined ? { to } : {}),
+      data: input.data,
+    } as unknown as CanonicalValue);
+    if (cacheKey !== undefined) {
+      if (resultFingerprintCache.size >= MAX_RESULT_FINGERPRINT_CACHE) {
+        resultFingerprintCache.clear();
+      }
+      resultFingerprintCache.set(cacheKey, fingerprint);
+    }
+  }
   return Object.freeze({
     id: input.id,
     ok: true as const,
     source: Object.freeze(input.source),
     provenance: Object.freeze({
       kind: input.provenanceKind,
-      fingerprint: hashCanonical({
-        id: input.id,
-        kind: input.provenanceKind,
-        ...("to" in input.request ? { to: input.request.to } : {}),
-        data: input.data,
-      } as unknown as CanonicalValue),
+      fingerprint,
     }),
     completion: input.completion,
     data: input.data,

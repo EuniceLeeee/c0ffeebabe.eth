@@ -39,6 +39,11 @@ function validAddr(raw: string | null | undefined): string | null {
   return lower;
 }
 
+function validEndpointAddr(raw: string | null | undefined): string | null {
+  if (!raw || !ADDRESS_RE.test(raw)) return null;
+  return raw.toLowerCase();
+}
+
 function decodePaddedWordAddress(wordHexNoPrefix: string): string | null {
   if (wordHexNoPrefix.length !== 64) return null;
   if (!/^0{24}[0-9a-f]{40}$/i.test(wordHexNoPrefix)) return null;
@@ -486,9 +491,9 @@ export async function resolveSqlOracleTouchDependencies(input: {
       const decl = input.declarationsBySelector.get(edge.selector.toLowerCase());
       if (!decl) continue;
       const primaryPool = validAddr(edge.poolAddress);
-      const tIn = validAddr(edge.tokenIn);
-      const tOut = validAddr(edge.tokenOut);
-      if (!primaryPool || !tIn || !tOut) continue;
+      const tIn = validEndpointAddr(edge.tokenIn);
+      const tOut = validEndpointAddr(edge.tokenOut);
+      if (!primaryPool || !tIn || !tOut || tIn === tOut) continue;
 
       const primaryKey = touchedPoolKey(primaryPool, null);
       const seenKeys = new Set<string>([primaryKey]);

@@ -316,7 +316,7 @@ class LogicalRouteIndex {
     }
     const keys=Object.freeze([...state.keys()].sort());
     return Object.freeze({...index,expectedEdgeKeys:keys,expectedEdgeKeyHash:exactSetHash(keys),
-      familyIdByEdgeKey:family,stateKeyByEdgeKey:state,instanceKeyByEdgeKey:instances,edgeIdsByInstanceKey:byInstance,
+      familyIdByEdgeKey:family,stateKeyByEdgeKey:Object.freeze(state),instanceKeyByEdgeKey:instances,edgeIdsByInstanceKey:byInstance,
       instanceIndexesByStateKey:indexesByState,perBlockRefreshStateKeys:Object.freeze([...this.translate(index.perBlockRefreshStateKeys,"public")].sort()),
       edgeIdByRouteIdentity:new Map([...index.edgeIdByRouteIdentity].map(([k,id])=>[k,requiredCanonicalEdgeId(this.owner.get(id)!)])),
       readyGraphContractFingerprint:strictReadyGraphContractFingerprint([...this.publicEdges.values()])});
@@ -2372,7 +2372,7 @@ function buildStrictReadyPricingIndex(input: {
   return Object.freeze({
     perBlockRefreshStateKeys: input.perBlockRefreshStateKeys,
     familyIdByEdgeKey: new Map(familyIdByEdgeKey),
-    stateKeyByEdgeKey: new Map(stateKeyByEdgeKey),
+    stateKeyByEdgeKey: Object.freeze(new Map(stateKeyByEdgeKey)),
     instanceKeyByEdgeKey: new Map(instanceKeyByEdgeKey),
     edgeIdsByInstanceKey: new Map(
       [...edgeIdsByInstanceKey.entries()].map(([instanceKey, edgeIds]) => [

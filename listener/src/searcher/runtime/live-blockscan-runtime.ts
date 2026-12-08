@@ -886,6 +886,7 @@ export function createBlockScanPriceRuntime(input: {
   }) => Promise<StrictProductionRuntimeRoot | undefined>;
   blockScanRuntimeAbort: AbortController;
   blockScanRethTransportScheduler?: RethTransportScheduler;
+  stateRpcBatchConcurrency?: number;
   blockScanCfg: BlockScanCoreConfig | undefined;
   skipEffectiveEthView?: boolean;
   isPoolSimRejected: (edge: TokenEdge) => boolean;
@@ -1169,7 +1170,7 @@ export function createBlockScanPriceRuntime(input: {
                   scopeLabel: "effective mid",
                   allowSingleCallFallback: false,
                   maxBatchSize: 64,
-                  maxConcurrentBatches: 8,
+                  maxConcurrentBatches: input.stateRpcBatchConcurrency ?? 8,
                   retryRpcThrottle: true,
                   transportScheduler: blockScanRethTransportScheduler,
                 })
@@ -3498,6 +3499,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
   const priceRuntime = createBlockScanPriceRuntime({
     provider,
     rpcUrl,
+    stateRpcBatchConcurrency: blockScanStateRpcConcurrency,
     ...executionIdentity,
     strictRuntimeRoot,
     entryTokens: flashEntryTokens,
@@ -4342,7 +4344,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
               const backend = new PinnedRethQuoteBackend(rpcUrl, effective.source.hash, {
                 ...control,
                 maxBatchSize: 64,
-                maxConcurrentBatches: 8,
+                maxConcurrentBatches: blockScanStateRpcConcurrency,
                 transportLane: "producer-bulk",
                 retryRpcThrottle: true,
                 allowSingleCallFallback: false,
@@ -4539,6 +4541,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     exactProbeTimeoutMs: blockScanExactProbeTimeoutMs,
     exactRpcBatchSize: blockScanExactRpcBatchSize,
     exactRpcBatchConcurrency: blockScanExactRpcBatchConcurrency,
+    stateRpcBatchConcurrency: blockScanStateRpcConcurrency,
     executorAddress: ethers.getAddress(input.botvmAddress),
     readBlockSwapTouched: readRuntimeTouched,
     reportPhysicalTouches({ base, target, mode, rawKeys }) {
