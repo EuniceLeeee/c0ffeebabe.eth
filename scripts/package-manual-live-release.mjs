@@ -1080,7 +1080,9 @@ export async function packageManualLiveRelease({
         sealWalk(full, rel);
       } else if (st.isFile()) {
         chownSync(full, 0, 0);
-        chmodSync(full, executableRelPaths.has(rel) ? 0o500 : 0o400);
+        const isExecutable =
+          executableRelPaths.has(rel) || rel.endsWith('.node') || (st.mode & 0o100) !== 0;
+        chmodSync(full, isExecutable ? 0o500 : 0o400);
         files.push([rel, shaFile(full)]);
       } else {
         throw new Error(`unexpected file type at ${rel}`);
