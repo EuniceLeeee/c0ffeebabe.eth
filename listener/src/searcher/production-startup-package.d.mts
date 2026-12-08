@@ -1,0 +1,152 @@
+import type {
+  AcceptanceLayout,
+  ProtocolAcceptanceReceipt,
+  UnifiedAcceptanceRuntimeInputs,
+} from "./protocol-acceptance-guard-core.mjs";
+
+export declare const PRODUCTION_CHAIN_ID: 1;
+export declare const PRODUCTION_BOTVM_OWNER: "0xb8578B6de173C8554FF0390dB5a7effA567DDA3c";
+export declare const PRODUCTION_BOTVM_ADDRESS: "0x9232D606334Fd9B59C8E1735DE4b548cA769c038";
+export declare const PRODUCTION_BOTVM_CODE_HASH: "0x12342ef598e11b24eb29be7fa24fb3ed8c45deba6e029a10258f61786519a6a5";
+export declare const PRODUCTION_BOTVM_DEPLOY_TX_HASH: "0x66b764aae01c21c5447a7aa75251a95fc3feb2d2fe35f72674b4207e085a9891";
+export declare const PRODUCTION_BOTVM_DEPLOY_BLOCK: 26584275;
+export declare const PRODUCTION_BOTVM_RUNTIME_BYTES: 24171;
+export declare const PRODUCTION_BOTVM_NATIVE_SWEEP_MAGIC_HEX: "424f54564d563210";
+
+export declare const PRODUCTION_MAX_WALLET_ETH: "0.2";
+export declare const PRODUCTION_MAX_BLOCKS: 3000;
+export declare const PRODUCTION_LIVE_CONTINUATION_DIR: "/opt/mev-cloud/manual-live/price-continuation";
+export declare const PRODUCTION_DEFAULT_PROFIT_MODE: "positive-ev";
+export declare const PRODUCTION_DEFAULT_WETH_INPUT: "0.02";
+export declare const PRODUCTION_REFERENCE_WETH_INPUT_WEI: "20000000000000000";
+export declare const PRODUCTION_STARTUP_PREWARM_BUDGET_MS: number;
+export declare const PRODUCTION_WALL_CLOCK_BUDGET_MS: number;
+export declare const PRODUCTION_FORMAL_RUNTIME_BUDGET_MS: number;
+export declare const PRODUCTION_IDLE_PROGRESS_BUDGET_MS: number;
+export declare const PRODUCTION_SQL_RUNTIME_INPUT_FILES: readonly string[];
+
+export declare const PRODUCTION_STARTUP_PIPELINE_SETTINGS: Readonly<Record<string, string>>;
+
+export function buildSealedLiveSettings(
+  overrides?: Readonly<Record<string, string>>,
+): Readonly<Record<string, string>>;
+
+export function buildSealedLiveRunConfig(input: {
+  readonly releaseDir: string;
+  readonly runDir: string;
+  readonly wallet: string;
+  readonly executor: string;
+  readonly discoveryToBlock: number | string;
+  readonly sqlInputPath: string;
+  readonly sqlInputSha256: string;
+  readonly familyEnv: Readonly<Record<string, string>>;
+  readonly baseSettings?: Readonly<Record<string, string>>;
+  readonly resumePrices?: string;
+  readonly continuationDir?: string;
+  readonly solverInputsPath?: string;
+}): Record<string, string>;
+
+export function buildKeylessDryRunBaseSettings(options?: {
+  readonly botvmAddress?: string;
+  readonly botvmOwner?: string;
+  readonly codeOverride?: "0" | "1" | string;
+  readonly profitMode?: "positive-ev" | "positive-gross-profit" | string;
+  readonly wethInput?: string;
+  readonly resumePrices?: "0" | "1" | string;
+  readonly overrides?: Readonly<Record<string, string>>;
+}): Readonly<Record<string, string>>;
+
+export interface SealedPackageFamilyActivationResult {
+  readonly activeSelectors: readonly string[];
+  readonly familyEnv: Readonly<Record<string, "0" | "1">>;
+  readonly discoveryToBlock: number | null;
+  readonly discoveryHash: string | null;
+  readonly receipt: ProtocolAcceptanceReceipt | null;
+  readonly readiness: {
+    readonly passed: boolean;
+    readonly enforcement: "enforce" | "advisory";
+    readonly violations: readonly string[];
+    readonly activeCount: number;
+    readonly tableAnchorBlock: number;
+    readonly ageBlocks: number;
+  } | null;
+}
+
+export function resolveSealedPackageFamilyActivation(input: {
+  readonly venuesRoot: string;
+  readonly acceptanceRoot?: string;
+  readonly receiptPath?: string;
+  readonly currentHead?: number;
+  readonly enforceLaunchReady?: boolean;
+  readonly environment?: Readonly<Record<string, string | undefined>>;
+}): SealedPackageFamilyActivationResult;
+
+export function verifySealedPackageAcceptedFamilies(input: {
+  readonly releaseDir: string;
+  readonly activationDoc: {
+    readonly activeSelectors: readonly string[];
+    readonly familyEnv: Readonly<Record<string, "0" | "1">>;
+  };
+  readonly currentHead: number;
+}): {
+  readonly passed: boolean;
+  readonly enforcement: "enforce" | "advisory";
+  readonly violations: readonly string[];
+  readonly activeCount: number;
+  readonly tableAnchorBlock: number;
+  readonly ageBlocks: number;
+};
+
+export function applyReplayStartupEnvFromPackage(input: {
+  readonly env?: NodeJS.ProcessEnv;
+  readonly botvmAddress?: string;
+  readonly botvmOwner?: string;
+  readonly codeOverride?: string;
+  readonly profitMode?: string;
+  readonly wethInput?: string;
+  readonly isPrefixReplay?: boolean;
+  readonly maxHops?: number;
+  readonly venuesRoot: string;
+  readonly acceptanceRoot?: string;
+}): SealedPackageFamilyActivationResult;
+
+export function decodeContinuationEnvelope(filePath: string, verifyChecksum?: boolean): any;
+export interface ContinuationJournalInspection {
+  readonly status: "ready" | "needs-seed";
+  readonly tip: {
+    readonly number: number;
+    readonly hash: string;
+    readonly generation: number;
+    readonly identity?: string;
+  };
+  readonly headSequence: number;
+}
+export function inspectLiveContinuationJournal(
+  continuationDir: string,
+  handoffTable: {
+    readonly raw: { readonly number: number; readonly hash: string };
+    readonly price: { readonly number: number; readonly hash: string; readonly generation: number; readonly identity: string };
+  },
+): ContinuationJournalInspection;
+export function resolveContinuationPinnedDiscoveryToBlock(continuationDir: string): number | null;
+export function seedBindingsCacheFromContinuation(
+  continuationDir: string,
+  destBindingsCache: string,
+): void;
+export function seedBindingsCacheFromPriorRunCaches(
+  runsDir: string,
+  destBindingsCache: string,
+  runDirPrefix?: string,
+): void;
+
+export function seedStartupPackageBindingsAndCaches(input: {
+  readonly acceptanceRoot?: string;
+  readonly acceptanceInputs?: Partial<UnifiedAcceptanceRuntimeInputs> & {
+    readonly layout?: AcceptanceLayout;
+  };
+  readonly targetStaticBindingsDir?: string;
+  readonly destBindingsCache?: string;
+  readonly destTopologyCache?: string;
+  readonly continuationDir?: string;
+  readonly priorRunsDir?: string;
+}): { readonly destBindingsCache: string | null };

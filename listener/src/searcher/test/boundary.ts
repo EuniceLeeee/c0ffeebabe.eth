@@ -253,6 +253,26 @@ function checkLiveTestSingleSourceParity(failures: string[]): void {
         },
       ],
     },
+    {
+      sharedModule: "src/searcher/production-startup-package.mjs",
+      consumers: [
+        {
+          role: "live",
+          path: resolve(SCRIPTS_ROOT, "sql-live-policy.mjs"),
+          needle: "production-startup-package.mjs",
+        },
+        {
+          role: "live",
+          path: resolve(SCRIPTS_ROOT, "unified-acceptance-dryrun.mjs"),
+          needle: "production-startup-package.mjs",
+        },
+        {
+          role: "live",
+          path: resolve("src/searcher/live-dryrun-replay-cli.ts"),
+          needle: "production-startup-package.mjs",
+        },
+      ],
+    },
   ];
 
   for (const spec of requiredDualConsumers) {
