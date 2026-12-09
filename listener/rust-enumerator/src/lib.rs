@@ -97,6 +97,35 @@ pub struct CompactJointInput {
     pub memory_limit_bytes: f64,
 }
 
+#[napi(object)]
+pub struct CompactJointDeltaInput {
+    pub indices: Uint32Array,
+    pub from: Uint32Array,
+    pub to: Uint32Array,
+    pub pool: Uint32Array,
+    pub has_value: Uint8Array,
+    pub val_float: Float64Array,
+    pub quote_float: Float64Array,
+    pub bigint_words: Uint32Array,
+    pub bigint_offsets: Uint32Array,
+    pub new_token_names: Vec<String>,
+    pub pools_len: u32,
+    pub signal_buys: Uint32Array,
+    pub signal_sells: Uint32Array,
+    pub funding_tokens: Uint32Array,
+    pub funding_empty: bool,
+    pub min_spread_bps: f64,
+    pub max_hops: f64,
+    pub allow_repeated_pools: bool,
+    pub allow_repeated_tokens: bool,
+    pub prefix_pruning_enabled: bool,
+    pub max_prefix_drawdown_bps: f64,
+    pub hop_tokens_per_step: f64,
+    pub deadline_at_ms: f64,
+    pub threads: u32,
+    pub memory_limit_bytes: f64,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 #[napi(object)]
 pub struct EnumerationStats {
@@ -1349,24 +1378,73 @@ pub fn enumerate_joint_compact(
     on_cycle: JsFunction,
 ) -> Result<EnumerationStats> {
     joint_dfs::enumerate_joint_compact_inner(input, |indices, n, d| {
-        env.run_in_scope(|| {
-            let mut path = env.create_array_with_length(indices.len())?;
-            for (offset, index) in indices.iter().enumerate() {
-                path.set_element(offset as u32, env.create_uint32(*index as u32)?)?;
-            }
-            let num = env.create_bigint_from_words(false, n.to_u64_digits())?;
-            let den = env.create_bigint_from_words(false, d.to_u64_digits())?;
-            on_cycle.call(
-                None,
-                &[
-                    path.into_unknown(),
-                    num.into_unknown()?,
-                    den.into_unknown()?,
-                ],
-            )?;
-            Ok(())
-        })
+        emit_js_cycle(&env, &on_cycle, indices, n, d)
     })
+}
+
+fn emit_js_cycle(
+    env: &Env,
+    on_cycle: &JsFunction,
+    indices: &[usize],
+    n: &BigUint,
+    d: &BigUint,
+) -> Result<()> {
+    env.run_in_scope(|| {
+        let mut path = env.create_array_with_length(indices.len())?;
+        for (offset, index) in indices.iter().enumerate() {
+            path.set_element(offset as u32, env.create_uint32(*index as u32)?)?;
+        }
+        let num = env.create_bigint_from_words(false, n.to_u64_digits())?;
+        let den = env.create_bigint_from_words(false, d.to_u64_digits())?;
+        on_cycle.call(
+            None,
+            &[
+                path.into_unknown(),
+                num.into_unknown()?,
+                den.into_unknown()?,
+            ],
+        )?;
+        Ok(())
+    })
+}
+
+#[napi]
+pub struct JointGraphSession {
+    inner: joint_dfs::JointSessionState,
+}
+
+#[napi]
+impl JointGraphSession {
+    #[napi(constructor)]
+    pub fn new() -> Self {
+        Self {
+            inner: joint_dfs::JointSessionState::new(),
+        }
+    }
+
+    #[napi]
+    pub fn reset_and_enumerate(
+        &mut self,
+        env: Env,
+        input: CompactJointInput,
+        on_cycle: JsFunction,
+    ) -> Result<EnumerationStats> {
+        self.inner.reset_and_enumerate(input, |indices, n, d| {
+            emit_js_cycle(&env, &on_cycle, indices, n, d)
+        })
+    }
+
+    #[napi]
+    pub fn update_and_enumerate(
+        &mut self,
+        env: Env,
+        delta: CompactJointDeltaInput,
+        on_cycle: JsFunction,
+    ) -> Result<EnumerationStats> {
+        self.inner.update_and_enumerate(delta, |indices, n, d| {
+            emit_js_cycle(&env, &on_cycle, indices, n, d)
+        })
+    }
 }
 
 #[napi]

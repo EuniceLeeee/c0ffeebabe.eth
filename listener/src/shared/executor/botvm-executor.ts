@@ -55,10 +55,33 @@ export function forkBotVmInstallationEnabled(
   return blindProductionAudit && flag === "1";
 }
 
+const BOTVM_EXECUTE_SELECTOR_BYTES = Buffer.from(BOTVM_EXECUTE_SELECTOR.slice(2), "hex");
+const BOTVM_EXECUTE_RAW_SELECTOR = ethers.id("executeRaw()").slice(0, 10);
+const BOTVM_EXECUTE_RAW_SELECTOR_BYTES = Buffer.from(BOTVM_EXECUTE_RAW_SELECTOR.slice(2), "hex");
+
+export function buildExecuteCalldataBytes(script: Uint8Array): Uint8Array {
+  const paddedLen = (script.length + 31) & ~31;
+  const out = Buffer.alloc(4 + 32 + 32 + paddedLen);
+  BOTVM_EXECUTE_SELECTOR_BYTES.copy(out, 0);
+  out[35] = 0x20; // offset = 32
+  out.writeUInt32BE(script.length >>> 0, 64);
+  if (script.length > 0) {
+    Buffer.from(script.buffer, script.byteOffset, script.byteLength).copy(out, 68);
+  }
+  return out;
+}
+
 export function buildExecuteCalldata(script: Uint8Array): string {
-  const abiCoder = ethers.AbiCoder.defaultAbiCoder();
-  const encoded = abiCoder.encode(["bytes"], [script]);
-  return BOTVM_EXECUTE_SELECTOR + encoded.slice(2);
+  const bytes = buildExecuteCalldataBytes(script);
+  return `0x${Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("hex")}`;
+}
+
+export function buildRawExecuteCalldataBytes(script: Uint8Array): Uint8Array {
+  if (!canUseRawExecuteCalldata(script)) throw new Error("script requires ABI entry context");
+  const out = Buffer.allocUnsafe(4 + script.length);
+  BOTVM_EXECUTE_RAW_SELECTOR_BYTES.copy(out, 0);
+  Buffer.from(script.buffer, script.byteOffset, script.byteLength).copy(out, 4);
+  return out;
 }
 
 /** Explicit new-executor entry. Existing deployed executors keep the ABI path.
@@ -68,7 +91,7 @@ export function buildRawExecuteCalldata(script: Uint8Array): string {
   // Only raw-entry-independent runtime programs qualify. Reading an outer
   // ABI word would change meaning; callback calldata remains a separate frame.
   if (!canUseRawExecuteCalldata(script)) throw new Error("script requires ABI entry context");
-  return ethers.id("executeRaw()").slice(0, 10) + ethers.hexlify(script).slice(2);
+  return BOTVM_EXECUTE_RAW_SELECTOR + Buffer.from(script.buffer, script.byteOffset, script.byteLength).toString("hex");
 }
 
 export function rawExecutionEntryEnabled(flag: string | undefined): boolean {

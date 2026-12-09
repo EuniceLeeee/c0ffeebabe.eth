@@ -8,12 +8,59 @@ export type BlockTouchedObservation =
   | Omit<Extract<UnifiedObservation, { kind: "log" }>, "source">
   | Omit<Extract<UnifiedObservation, { kind: "call" }>, "source">;
 
+function isHexChar(c: number): boolean {
+  return (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);
+}
+
+function isFastHexBytes(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const len = value.length;
+  if (len < 2 || (len & 1) !== 0 || value.charCodeAt(0) !== 48 || value.charCodeAt(1) !== 120) return false;
+  for (let i = 2; i < len; i++) {
+    if (!isHexChar(value.charCodeAt(i))) return false;
+  }
+  return true;
+}
+
+function isFastHash64(value: unknown): value is string {
+  if (typeof value !== "string" || value.length !== 66 || value.charCodeAt(0) !== 48 || value.charCodeAt(1) !== 120) return false;
+  for (let i = 2; i < 66; i++) {
+    if (!isHexChar(value.charCodeAt(i))) return false;
+  }
+  return true;
+}
+
+function isFastAddressTopic(value: unknown): value is string {
+  if (typeof value !== "string" || value.length !== 66 || value.charCodeAt(0) !== 48 || value.charCodeAt(1) !== 120) return false;
+  for (let i = 2; i < 26; i++) {
+    if (value.charCodeAt(i) !== 48) return false;
+  }
+  for (let i = 26; i < 66; i++) {
+    if (!isHexChar(value.charCodeAt(i))) return false;
+  }
+  return true;
+}
+
+const EMPTY_ENDPOINTS: string[] = [];
+
 /** A pool's balance can change without an event emitted by the pool. Reuse
  * exactly the activity reader's fungible transfer shape, not the token emitter. */
 export function blockTransferEndpoints(topics: readonly string[]): string[] {
-  if (topics.length !== 3 || topics[0]?.toLowerCase() !== ERC20_TRANSFER_TOPIC) return [];
-  return topics.slice(1).filter(topic => ADDRESS_TOPIC_RE.test(topic))
-    .map(topic => `0x${topic.slice(-40).toLowerCase()}`);
+  if (topics.length !== 3) return EMPTY_ENDPOINTS;
+  const t0 = topics[0];
+  if (t0 === undefined || t0.length !== 66 || (t0 !== ERC20_TRANSFER_TOPIC && t0.toLowerCase() !== ERC20_TRANSFER_TOPIC)) {
+    return EMPTY_ENDPOINTS;
+  }
+  const t1 = topics[1];
+  const t2 = topics[2];
+  const ok1 = isFastAddressTopic(t1);
+  const ok2 = isFastAddressTopic(t2);
+  if (ok1 && ok2) {
+    return [`0x${t1.slice(26).toLowerCase()}`, `0x${t2.slice(26).toLowerCase()}`];
+  }
+  if (ok1) return [`0x${t1.slice(26).toLowerCase()}`];
+  if (ok2) return [`0x${t2.slice(26).toLowerCase()}`];
+  return EMPTY_ENDPOINTS;
 }
 
 /** A stable, root/generation-bound interpreter; replace it when its bindings change. */
@@ -306,9 +353,7 @@ export async function readRetainedBlockTouchedStateKeys(
 const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
 const HASH_RE = /^0x[0-9a-fA-F]{64}$/;
 const QUANTITY_RE = /^0x(?:0|[1-9a-fA-F][0-9a-fA-F]*)$/;
-const BYTES_RE = /^0x(?:[0-9a-fA-F]{2})*$/;
 const CALL_TYPES = new Set(["CALL", "CALLCODE", "DELEGATECALL", "STATICCALL", "CREATE", "CREATE2", "SELFDESTRUCT", "SUICIDE"]);
-const ADDRESS_TOPIC_RE = /^0x0{24}[0-9a-fA-F]{40}$/;
 const ERC20_TRANSFER_TOPIC =
   "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
 
@@ -579,10 +624,15 @@ async function readTouchedBlockActivity(
     : undefined;
   for (const log of logs) {
     if (pinned !== undefined) {
-      if (!isRecord(log) || !matches(ADDRESS_RE, log.address) || !matches(HASH_RE, log.blockHash) ||
+      if (!isRecord(log) || !matches(ADDRESS_RE, log.address) || !isFastHash64(log.blockHash) ||
           log.blockHash.toLowerCase() !== pinned.hash || (log.removed !== undefined && log.removed !== false) ||
-          !Array.isArray(log.topics) || Array.from(log.topics).some(topic => !matches(HASH_RE, topic))) {
+          !Array.isArray(log.topics)) {
         throw new Error("anchored block contains malformed or mismatched logs");
+      }
+      for (let ti = 0; ti < log.topics.length; ti++) {
+        if (!isFastHash64(log.topics[ti])) {
+          throw new Error("anchored block contains malformed or mismatched logs");
+        }
       }
     }
     const logAddr = log.address.toLowerCase();
@@ -624,14 +674,15 @@ async function readTouchedBlockActivity(
     // A direct token donation changes a pool's balance headroom without a
     // pool call or Sync. Reuse these already-fetched logs; ERC721 Transfer
     // has four topics and must not be interpreted as an ERC20 balance move.
-    for (const address of blockTransferEndpoints(log.topics)) touched.add(address);
+    const transferEndpoints = blockTransferEndpoints(log.topics);
+    for (let ei = 0; ei < transferEndpoints.length; ei++) touched.add(transferEndpoints[ei]!);
     if (resolve !== undefined) {
       const txHashLower = typeof log.transactionHash === "string" ? log.transactionHash.toLowerCase() : undefined;
-      if (!matches(BYTES_RE, log.data) || (log.transactionHash !== undefined &&
-          (txHashLower === undefined || !matches(HASH_RE, log.transactionHash) || !txHashSet!.has(txHashLower)))) {
+      if (!isFastHexBytes(log.data) || (log.transactionHash !== undefined &&
+          (txHashLower === undefined || !isFastHash64(log.transactionHash) || !txHashSet!.has(txHashLower)))) {
         throw new Error("activity resolver requires complete canonical log observations");
       }
-      resolve({ kind: "log", address: logAddr, topics: [...log.topics], data: log.data,
+      resolve({ kind: "log", address: logAddr, topics: log.topics.slice(), data: log.data,
         ...(txHashLower === undefined ? {} : { transactionHash: txHashLower }) });
     }
   }
@@ -823,7 +874,7 @@ function addAnchoredCallAddresses(
     const frame = pending.pop();
     if (!isRecord(frame) || seen.has(frame) || typeof frame.type !== "string" || !CALL_TYPES.has(frame.type) ||
         !matches(ADDRESS_RE, frame.from) || !matches(QUANTITY_RE, frame.gas) || !matches(QUANTITY_RE, frame.gasUsed) ||
-        !matches(BYTES_RE, frame.input) || (frame.output !== undefined && !matches(BYTES_RE, frame.output)) ||
+        !isFastHexBytes(frame.input) || (frame.output !== undefined && !isFastHexBytes(frame.output)) ||
         (frame.value !== undefined && !matches(QUANTITY_RE, frame.value)) ||
         (frame.error !== undefined && (typeof frame.error !== "string" || !frame.error)) ||
         frame.truncated === true || frame.incomplete === true) {

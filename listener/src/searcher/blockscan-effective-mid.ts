@@ -535,7 +535,10 @@ export function effectiveOwnsLocalExecutionReceipt(snapshot:EffectiveMidSnapshot
 }
 
 const executionReceiptFields = (row: EffectiveMidRow) => [row.edgeId, row.instanceKey,
-  row.tokenIn, row.tokenOut, row.amountIn, row.amountSpent, row.amountOut,
+  row.tokenIn, row.tokenOut,
+  row.amountIn === null ? null : row.amountIn.toString(),
+  row.amountSpent === undefined ? undefined : row.amountSpent.toString(),
+  row.amountOut === null ? null : row.amountOut.toString(),
   row.quotedAt && [row.quotedAt.number, row.quotedAt.hash.toLowerCase(), row.quotedAt.generation]];
 
 /** A data binding issued by the existing authenticated startup receipt path.
@@ -547,11 +550,25 @@ export function effectiveExecutionReceiptHash(row: EffectiveMidRow, reference: E
     ...(variantId === undefined ? {} : {variantId}),
     ...(reference.path.some(step=>step.executionVerification?.variantId!==undefined)
       ? {prefixVariants:reference.path.map(step=>step.executionVerification?.variantId??null)} : {}),
-    maxInputPathHops, row: executionReceiptFields(row), path: reference.path.map(executionReceiptFields) },
-  (_, value) => typeof value === "bigint" ? value.toString() : value)));
+    maxInputPathHops, row: executionReceiptFields(row), path: reference.path.map(executionReceiptFields) })));
 }
 
 const verifiedStepHashMemo = new WeakMap<EffectiveMidRow, Map<number, boolean>>();
+interface VerifiedMultiHopStepEntry {
+  readonly policy: number;
+  readonly targetBlock: number;
+  readonly scriptHash: string;
+  readonly prefixPath: readonly EffectiveMidRow[];
+  readonly ok: boolean;
+}
+const verifiedMultiHopStepMemo = new WeakMap<EffectiveMidRow, VerifiedMultiHopStepEntry>();
+
+function sameRowSequence(a: readonly EffectiveMidRow[], b: readonly EffectiveMidRow[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
 
 function stepProofMatchesReceiptHash(
   step: EffectiveMidRow,
@@ -563,10 +580,17 @@ function stepProofMatchesReceiptHash(
   const proof = step.executionVerification;
   if (!proof) return false;
   const canMemo = Object.isFrozen(step) && Object.isFrozen(proof) && prefixPath.every(p => Object.isFrozen(p) && Object.isFrozen(p.executionVerification));
-  if (canMemo && prefixPath.length === 0) {
-    const byPolicy = verifiedStepHashMemo.get(step);
-    const hit = byPolicy?.get(policy);
-    if (hit !== undefined && proof.targetBlock === targetBlock && proof.scriptHash === scriptHash) return hit;
+  if (canMemo && proof.targetBlock === targetBlock && proof.scriptHash === scriptHash) {
+    if (prefixPath.length === 0) {
+      const hit = verifiedStepHashMemo.get(step)?.get(policy);
+      if (hit !== undefined) return hit;
+    } else {
+      const hit = verifiedMultiHopStepMemo.get(step);
+      if (hit && hit.policy === policy && hit.targetBlock === targetBlock && hit.scriptHash === scriptHash &&
+          sameRowSequence(hit.prefixPath, prefixPath)) {
+        return hit.ok;
+      }
+    }
   }
   const ok = proof.receiptHash === effectiveExecutionReceiptHash(
     step,
@@ -575,15 +599,46 @@ function stepProofMatchesReceiptHash(
     proof.targetBlock,
     proof.scriptHash,
   );
-  if (canMemo && prefixPath.length === 0 && proof.targetBlock === targetBlock && proof.scriptHash === scriptHash) {
-    let byPolicy = verifiedStepHashMemo.get(step);
-    if (!byPolicy) {
-      byPolicy = new Map();
-      verifiedStepHashMemo.set(step, byPolicy);
+  if (canMemo && proof.targetBlock === targetBlock && proof.scriptHash === scriptHash) {
+    if (prefixPath.length === 0) {
+      let byPolicy = verifiedStepHashMemo.get(step);
+      if (!byPolicy) {
+        byPolicy = new Map();
+        verifiedStepHashMemo.set(step, byPolicy);
+      }
+      byPolicy.set(policy, ok);
+    } else {
+      verifiedMultiHopStepMemo.set(step, {
+        policy,
+        targetBlock,
+        scriptHash,
+        prefixPath: Object.isFrozen(prefixPath) ? prefixPath : prefixPath.slice(),
+        ok,
+      });
     }
-    byPolicy.set(policy, ok);
   }
   return ok;
+}
+
+const moduleEdgeExplicitResCache = new WeakMap<TokenEdge, readonly string[] | null>();
+const moduleEdgeActionSelectorCache = new WeakMap<TokenEdge, string>();
+const ACTION_SELECTOR_RE = /^execution:(0x[0-9a-f]{8}):/i;
+
+function cachedEdgeExplicitRes(e: TokenEdge): readonly string[] | null {
+  let r = moduleEdgeExplicitResCache.get(e);
+  if (r !== undefined) return r;
+  r = explicitStateResourceKeys(e) ?? null;
+  if (Object.isFrozen(e)) moduleEdgeExplicitResCache.set(e, r);
+  return r;
+}
+
+function cachedEdgeActionSelector(e: TokenEdge): string {
+  const hit = moduleEdgeActionSelectorCache.get(e);
+  if (hit !== undefined) return hit;
+  const m = ACTION_SELECTOR_RE.exec(e.adapterId);
+  const sel = m ? m[1]!.toLowerCase() : e.adapterId.toLowerCase();
+  if (Object.isFrozen(e)) moduleEdgeActionSelectorCache.set(e, sel);
+  return sel;
 }
 
 /** Positive execution evidence belongs to the current price publication: a
@@ -1941,18 +1996,8 @@ export async function buildEffectiveMids(input: {
     }
   }
 
-  const edgeExplicitResCache = new WeakMap<TokenEdge, readonly string[] | null>();
-  const edgeExplicitRes = (e: TokenEdge): readonly string[] | null => {
-    let r = edgeExplicitResCache.get(e);
-    if (r !== undefined) return r;
-    r = explicitStateResourceKeys(e) ?? null;
-    edgeExplicitResCache.set(e, r);
-    return r;
-  };
-  const edgeActionSelector = (e: TokenEdge): string => {
-    const m = /^execution:(0x[0-9a-f]{8}):/i.exec(e.adapterId);
-    return m ? m[1]!.toLowerCase() : e.adapterId.toLowerCase();
-  };
+  const edgeExplicitRes = cachedEdgeExplicitRes;
+  const edgeActionSelector = cachedEdgeActionSelector;
   const referenceSharesExplicitResource = (ref: EffectiveAmountReference | undefined, targetEdge: TokenEdge): boolean => {
     if (!ref || ref.path.length === 0) return false;
     const targetRes = edgeExplicitRes(targetEdge);
@@ -2203,6 +2248,12 @@ export async function buildEffectiveMids(input: {
   const unproposedDirtyTokens=new Set<string>();
   const exhaustedProposalOnly=new Set<number>();
   const paidChoices=new Map<string,Map<string,EffectiveAmountReference>>();
+  let ensureTokenProposals: (token: string) => void = () => {};
+  const hasAnyTokenProposal = (token: string): boolean => {
+    if (proposals.has(token)) return true;
+    ensureTokenProposals(token);
+    return proposals.has(token);
+  };
   // Same target/source and same WETH seed, ordered edges and private encodings produce the
   // same replay. A shared downstream pool reached through another prefix is NOT the same trial.
   const planKey=(r:EffectiveAmountReference,hops=r.path.length)=>{
@@ -2264,24 +2315,29 @@ export async function buildEffectiveMids(input: {
       : getOriginsTokenIndex(midOrigins);
     originsTokenIndexes.set(midOrigins, midOriginsIdx);
     const restoredIdx = oldRanking?.restoredPoolOrigins ? getOriginsTokenIndex(oldRanking.restoredPoolOrigins) : undefined;
-    for(const token of wanted){
-      for(const r of midOriginsIdx.valuesForToken(token)){
-        const ref=rowAmountReferences.get(r)!;
-        if(r.tokenIn===token)propose(token,ref);
-        if(r.tokenOut===token&&r.amountOut!==null&&formalInputPathHops(ref.path,weth,entrySet)<samplingDepthLimit)
-          propose(token,{amountIn:r.amountOut,path:[...ref.path,r]});
+    const populatedProposalTokens = new Set<string>();
+    const currentMidOrigins = midOrigins;
+    const currentMidOriginsIdx = midOriginsIdx;
+    ensureTokenProposals = (token: string) => {
+      if (populatedProposalTokens.has(token) || !wanted.has(token)) return;
+      populatedProposalTokens.add(token);
+      for (const r of currentMidOriginsIdx.valuesForToken(token)) {
+        const ref = rowAmountReferences.get(r)!;
+        if (r.tokenIn === token) propose(token, ref);
+        if (r.tokenOut === token && r.amountOut !== null && formalInputPathHops(ref.path, weth, entrySet) < samplingDepthLimit)
+          propose(token, { amountIn: r.amountOut, path: [...ref.path, r] });
       }
-      if(restoredIdx){
-        for(const r of restoredIdx.valuesForToken(token)){
-          if(midOrigins.has(r.edgeId))continue;
-          const ref=rowAmountReferences.get(r);
-          if(!ref)continue;
-          if(r.tokenIn===token)propose(token,ref);
-          if(r.tokenOut===token&&r.amountOut!==null&&formalInputPathHops(ref.path,weth,entrySet)<samplingDepthLimit)
-            propose(token,{amountIn:r.amountOut,path:[...ref.path,r]});
+      if (restoredIdx) {
+        for (const r of restoredIdx.valuesForToken(token)) {
+          if (currentMidOrigins.has(r.edgeId)) continue;
+          const ref = rowAmountReferences.get(r);
+          if (!ref) continue;
+          if (r.tokenIn === token) propose(token, ref);
+          if (r.tokenOut === token && r.amountOut !== null && formalInputPathHops(ref.path, weth, entrySet) < samplingDepthLimit)
+            propose(token, { amountIn: r.amountOut, path: [...ref.path, r] });
         }
       }
-    }
+    };
     const assignDirtyProposal = (i: number) => {
       const meta = metaAt(i);
       const token = meta.tokenIn;
@@ -2301,6 +2357,7 @@ export async function buildEffectiveMids(input: {
         proposedRefByIndex.set(i,own);proposedAt[0]!.push(i);pinnedOwnReferences++;
         return;
       }
+      ensureTokenProposals(token);
       let p=proposals.get(token);
       if(p&&referenceSharesExplicitResource(p,meta.edge)){
         p=[...(paidChoices.get(token)?.values()??[])]
@@ -2435,7 +2492,7 @@ export async function buildEffectiveMids(input: {
     !poolPlan || wethPrepIndices.some(idx => {
       if (rowAt(idx) !== undefined) return false;
       const out = metaAt(idx).tokenOut;
-      return wanted.has(out) && (!proposals.has(out) || unproposedDirtyTokens.has(out));
+      return wanted.has(out) && (!hasAnyTokenProposal(out) || unproposedDirtyTokens.has(out));
     })
   );
   const startWave = usePrepStep ? -1 : 0;
@@ -2512,18 +2569,21 @@ export async function buildEffectiveMids(input: {
             const hop=id?request.reference.path.findIndex(step=>step.edgeId===id):-1;
             if(hop<0){failed(index,error,observation.revertedResults);break;}
             (blocked??=new Set()).add(planKey(request.reference,hop+1));
-            alternatives??=[...(paidChoices.get(item.edge.tokenIn.toLowerCase())?.values()??[])]
-              .filter(r=>!referenceSharesSameSelectorResource(r,item.edge))
-              .sort((a,b)=>{
-                // Pop from tail: disjoint alternatives must be tried before any
-                // different-selector same-pool fallback, best candidate last.
-                const daSelf=referenceSharesExplicitResource(a,item.edge)?0:1;
-                const dbSelf=referenceSharesExplicitResource(b,item.edge)?0:1;
-                if(daSelf!==dbSelf)return daSelf-dbSelf;
-                if(a.amountIn!==b.amountIn)return a.amountIn>b.amountIn?1:-1;
-                const da=formalInputPathHops(a.path,weth,entrySet),db=formalInputPathHops(b.path,weth,entrySet);
-                return db-da||(a===b?0:betterReference(a,b)?1:-1);
-              });
+            if (!alternatives) {
+              ensureTokenProposals(item.tokenIn);
+              alternatives = [...(paidChoices.get(item.tokenIn)?.values() ?? [])]
+                .filter(r => !referenceSharesSameSelectorResource(r, item.edge))
+                .sort((a, b) => {
+                  // Pop from tail: disjoint alternatives must be tried before any
+                  // different-selector same-pool fallback, best candidate last.
+                  const daSelf = referenceSharesExplicitResource(a, item.edge) ? 0 : 1;
+                  const dbSelf = referenceSharesExplicitResource(b, item.edge) ? 0 : 1;
+                  if (daSelf !== dbSelf) return daSelf - dbSelf;
+                  if (a.amountIn !== b.amountIn) return a.amountIn > b.amountIn ? 1 : -1;
+                  const da = formalInputPathHops(a.path, weth, entrySet), db = formalInputPathHops(b.path, weth, entrySet);
+                  return db - da || (a === b ? 0 : betterReference(a, b) ? 1 : -1);
+                });
+            }
             let alt:EffectiveAmountReference|undefined;
             while(alternatives.length&&!closed()){
               const candidate=alternatives.pop()!;
@@ -2642,7 +2702,11 @@ export async function buildEffectiveMids(input: {
       exhaustedProposalOnly.delete(index);
       const item = metaAt(index);
       const token = item.tokenIn;
-      let reference: EffectiveAmountReference | undefined = references.get(token) ?? proposedRefByIndex.get(index) ?? proposals.get(token);
+      let reference: EffectiveAmountReference | undefined = references.get(token) ?? proposedRefByIndex.get(index);
+      if (!reference && poolPlan) {
+        ensureTokenProposals(token);
+        reference = proposals.get(token);
+      }
       if (!reference || referenceSharesExplicitResource(reference, item.edge)) {
         const sameWaveAlt = reference
           ? sameWaveFallbacks.get(token)?.find(cand => !referenceSharesExplicitResource(cand, item.edge))
@@ -2652,6 +2716,7 @@ export async function buildEffectiveMids(input: {
             crossRef !== reference &&
             !referenceSharesExplicitResource(crossRef, item.edge),
         );
+        if (!sameWaveAlt && !crossHopAlt && poolPlan) ensureTokenProposals(token);
         const validCrossHop = sameWaveAlt ??
           crossHopAlt ??
           (poolPlan
@@ -2756,6 +2821,7 @@ export async function buildEffectiveMids(input: {
       for (const cand of deferredFallbacks.get(token) ?? []) candidates.add(cand);
       for (const cand of diffSelectorFallbacks.get(token) ?? []) candidates.add(cand);
       if (poolPlan) {
+        ensureTokenProposals(token);
         for (const cand of paidChoices.get(token)?.values() ?? []) candidates.add(cand);
       }
       const fallbackRef = [...candidates]
@@ -2838,14 +2904,14 @@ export async function buildEffectiveMids(input: {
   const verifyRowAtIndex = (index: number) => {
     const row = rowAt(index)!;
     if (row.status !== "quoted") return;
-    const reference = rowAmountReferences.get(row), edge = metaAt(index).edge;
+    const reference = rowAmountReferences.get(row), meta = metaAt(index), edge = meta.edge;
     let verified = false;
     if (reusedIndices.has(index) && previous !== undefined && previousAuthority !== undefined &&
         immutableRows && previous.rows.get(row.edgeId) === row &&
         row.executionVerification && previousAuthority.verifiedExecutions.has(row.executionVerification.receiptHash) &&
         reference !== undefined && Object.isFrozen(reference) && Object.isFrozen(reference.path) &&
-        row.edgeId === blockScanEdgeKey(edge) && row.instanceKey === edgeInstanceKey(edge) &&
-        row.tokenIn === edge.tokenIn.toLowerCase() && row.tokenOut === edge.tokenOut.toLowerCase() &&
+        row.edgeId === meta.edgeId && row.instanceKey === meta.instanceKey &&
+        row.tokenIn === meta.tokenIn && row.tokenOut === meta.tokenOut &&
         referenceCanCarry(reference, true)) {
       verified = true;
     } else {
@@ -2853,7 +2919,11 @@ export async function buildEffectiveMids(input: {
         reusedIndices.has(index) && previous !== undefined && referenceCanCarry(reference, true) &&
           effectiveRowExecutionVerified(previous, row, edge, reference);
     }
-    if (verified) for (const step of [...reference!.path, row]) verifiedExecutions.add(step.executionVerification!.receiptHash);
+    if (verified) {
+      const path = reference!.path;
+      for (let i = 0; i < path.length; i++) verifiedExecutions.add(path[i]!.executionVerification!.receiptHash);
+      verifiedExecutions.add(row.executionVerification!.receiptHash);
+    }
   };
   if (fastPoolCarryIndices !== undefined) {
     for (const index of fastPoolCarryIndices) verifyRowAtIndex(index);

@@ -32,6 +32,16 @@ import { fileURLToPath } from "node:url";
 import type { StrictSimulateRequest } from "../revm-sim-client.js";
 import { buildBlockScanEthView, createIncrementalBlockScanEthViewBuilder, isEthViewBuiltFromEdges } from "../blockscan-eth-view.js";
 import { scanBlockStateFromResolvedMids } from "../detector/blockscan-scanner-core.js";
+import { selectTopHopQuotes, selectTopHopQuotesWithKept } from "../detector/blockscan-hop-quotes.js";
+import { enumerateJointDfs } from "../detector/blockscan-joint-dfs.js";
+import { enumerateRustPaired } from "../detector/blockscan-paired-rust.js";
+import type { DfsQuote, DirectedPriceSignal } from "../detector/blockscan-paired-dfs.js";
+import {
+  buildExecuteCalldata,
+  buildExecuteCalldataBytes,
+  buildRawExecuteCalldata,
+  buildRawExecuteCalldataBytes,
+} from "../../shared/executor/botvm-executor.js";
 import { encodeSelectorFundingCallData, selectorFundingCallArguments, normalizeSelectorNativeFundingDefinition } from "../venues/selector-native-funding-definition.js";
 import {
   buildEffectiveMids,
@@ -2686,4 +2696,154 @@ test("Iteration-16 (Wave A): hub-cascade partial-mark EthView, frozen scanner in
   const expectedData = iface.encodeFunctionData(def.signature, selectorFundingCallArguments(def, env));
   const fastData = encodeSelectorFundingCallData(def, env);
   assert.equal(fastData, expectedData);
+});
+
+test("Iteration-17 (Wave B): binary BotVM codecs, incremental selectTopHopQuotesWithKept, and Rust JointGraphSession incremental delta parity", () => {
+  // 1. Binary BotVM execute / raw-execute calldata byte parity
+  const sampleScript = new Uint8Array(36);
+  sampleScript[0] = 15;
+  sampleScript[1] = 2;
+  sampleScript[2] = 9;
+  for (let i = 3; i < 36; i++) sampleScript[i] = i;
+  assert.equal(
+    `0x${Buffer.from(buildExecuteCalldataBytes(sampleScript)).toString("hex")}`,
+    buildExecuteCalldata(sampleScript).toLowerCase(),
+  );
+  assert.equal(
+    `0x${Buffer.from(buildRawExecuteCalldataBytes(sampleScript)).toString("hex")}`,
+    buildRawExecuteCalldata(sampleScript).toLowerCase(),
+  );
+
+  // 2. Multi-block incremental selectTopHopQuotesWithKept + Rust JointGraphSession parity vs TS oracle
+  const tokens = ["t0", "t1", "t2", "t3", "t4", "t5"];
+  const mkQ = (id: string, from: number, to: number, num: bigint, den: bigint, inst: string, vnum: bigint | null = num): DfsQuote =>
+    Object.freeze({
+      id,
+      instance: inst,
+      tokenIn: tokens[from]!,
+      tokenOut: tokens[to]!,
+      num,
+      den,
+      value: vnum === null ? null : Object.freeze({ num: vnum, den }),
+    });
+
+  let quotes: DfsQuote[] = [
+    mkQ("q0", 0, 1, 105n, 100n, "p0"),
+    mkQ("q1", 0, 1, 104n, 100n, "p1"),
+    mkQ("q2", 0, 1, 103n, 100n, "p2"),
+    mkQ("q3", 0, 1, 101n, 100n, "p3"),
+    mkQ("q4", 1, 2, 106n, 100n, "p4"),
+    mkQ("q5", 2, 0, 105n, 100n, "p5"),
+    mkQ("q6", 0, 3, 102n, 100n, "p6"),
+    mkQ("q7", 3, 2, 107n, 100n, "p7"),
+    mkQ("q8", 1, 4, 103n, 100n, "p8"),
+    mkQ("q9", 4, 0, 109n, 100n, "p9"),
+    mkQ("q10", 0, 5, 99n, 100n, "p10"),
+    mkQ("q11", 5, 0, 118n, 100n, "p11"),
+    mkQ("q12", 2, 3, 101n, 100n, "p12", null),
+  ];
+
+  const buildSignals = (qs: readonly DfsQuote[]): DirectedPriceSignal[] => {
+    const out: DirectedPriceSignal[] = [];
+    for (const tok of tokens) {
+      const buys = qs.filter(q => q.tokenOut === tok);
+      const sells = qs.filter(q => q.tokenIn === tok);
+      for (const b of buys) {
+        for (const s of sells) {
+          if (b.instance !== s.instance) out.push({ token: tok, buy: b.id, sell: s.id, num: 105n, den: 100n });
+        }
+      }
+    }
+    return out;
+  };
+
+  const verifyStep = (label: string, qs: readonly DfsQuote[], hopTokensPerStep: number, threads: number) => {
+    const { quotes: sel, keptIds } = selectTopHopQuotesWithKept(qs, 2);
+    // Force a fresh cold selection on a copy with different length to cross-check keptIds
+    const coldSel = selectTopHopQuotes([...qs, mkQ("__dummy__", 4, 5, 1n, 1n, "__pd__", null)], 2);
+    assert.deepEqual(sel.map(q => q.id), coldSel.map(q => q.id), `${label}: selectTopHopQuotesWithKept parity`);
+    assert.deepEqual([...keptIds].sort(), coldSel.map(q => q.id).sort(), `${label}: keptIds parity`);
+
+    const sigs = buildSignals(sel);
+    const tsCalls: { ids: string[]; spreadBps: number }[] = [];
+    const tsStats = enumerateJointDfs({
+      quotes: sel,
+      signals: sigs,
+      funding: ["t0", "t1", "t2"],
+      minSpreadBps: 10,
+      maxHops: 4,
+      allowRepeatedPools: false,
+      allowRepeatedTokens: true,
+      prefixPruningEnabled: true,
+      maxPrefixDrawdownBps: 100,
+      hopTokensPerStep,
+      deadlineAtMs: Date.now() + 60_000,
+      onCycle(path, spreadBps) {
+        tsCalls.push({ ids: path.map(q => q.id), spreadBps });
+      },
+    });
+    const rsCalls: { ids: string[]; spreadBps: number }[] = [];
+    const rsStats = enumerateRustPaired({
+      quotes: sel,
+      signals: sigs,
+      funding: ["t0", "t1", "t2"],
+      minSpreadBps: 10,
+      maxHops: 4,
+      allowRepeatedPools: false,
+      allowRepeatedTokens: true,
+      prefixPruningEnabled: true,
+      maxPrefixDrawdownBps: 100,
+      hopTokensPerStep,
+      rustThreads: threads,
+      deadlineAtMs: Date.now() + 60_000,
+      onCycle(path, spreadBps) {
+        rsCalls.push({ ids: path.map(q => q.id), spreadBps });
+      },
+    }, "joint-dfs");
+    assert.deepEqual(rsCalls, tsCalls, `${label}: Rust session cycles match TS oracle`);
+    assert.deepEqual(rsStats, tsStats, `${label}: Rust session stats match TS oracle`);
+  };
+
+  verifyStep("block-0 cold", quotes, 2, 4);
+
+  // Block 1: value-only change (ETH mark move)
+  quotes = quotes.map((q, i) => (i === 0 || i === 4 ? mkQ(q.id, tokens.indexOf(q.tokenIn), tokens.indexOf(q.tokenOut), q.num, q.den, q.instance, q.value!.num + 2n) : q));
+  verifyStep("block-1 value-only delta", quotes, 2, 4);
+
+  // Block 2: rate promotion (q3 overtakes q1 into top-2!) + null->valued flip on q12
+  quotes = quotes.map(q =>
+    q.id === "q3" ? mkQ("q3", 0, 1, 112n, 100n, "p3") :
+    q.id === "q12" ? mkQ("q12", 2, 3, 108n, 100n, "p12") : q,
+  );
+  verifyStep("block-2 rank change + null flip", quotes, 2, 4);
+
+  // Block 3: topology endpoint change on q8 + hopTokensPerStep change (2 -> 3)
+  quotes = quotes.map(q => (q.id === "q8" ? mkQ("q8", 1, 3, 111n, 100n, "p8") : q));
+  verifyStep("block-3 topology + hop change", quotes, 3, 4);
+
+  // Block 4: callback throws mid-search -> subsequent incremental block must still match bit-for-bit!
+  const sentinel = new Error("wave-b-session-callback-sentinel");
+  const { quotes: sel4 } = selectTopHopQuotesWithKept(quotes, 2);
+  assert.throws(() => enumerateRustPaired({
+    quotes: sel4,
+    signals: buildSignals(sel4),
+    funding: ["t0", "t1", "t2"],
+    minSpreadBps: 10,
+    maxHops: 4,
+    allowRepeatedPools: false,
+    allowRepeatedTokens: true,
+    prefixPruningEnabled: true,
+    maxPrefixDrawdownBps: 100,
+    hopTokensPerStep: 3,
+    rustThreads: 4,
+    deadlineAtMs: Date.now() + 60_000,
+    onCycle() { throw sentinel; },
+  }, "joint-dfs"), err => err === sentinel);
+
+  quotes = quotes.map(q => (q.id === "q5" ? mkQ("q5", 2, 0, 114n, 100n, "p5") : q));
+  verifyStep("block-5 post-throw delta recovery", quotes, 3, 4);
+
+  // Block 6: length change (add 1 quote -> clean session reset)
+  quotes = [...quotes, mkQ("q13", 3, 0, 115n, 100n, "p13")];
+  verifyStep("block-6 length-change reset", quotes, 2, 4);
 });

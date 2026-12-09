@@ -42,12 +42,15 @@ export interface StartupContinuationState {
   readonly version: 1;
   readonly rows: readonly (readonly [string, { readonly key: string; readonly observation: StartupPrefixObservation }])[];
 }
-const digest = (value: unknown) => keccak256(toUtf8Bytes(JSON.stringify(value,
-  (_, v) => typeof v === "bigint" ? v.toString() : v)));
+const digest = (value: unknown) => keccak256(toUtf8Bytes(JSON.stringify(value)));
 const sourcePolicyKey = (source: CanonicalSource, maxInputPathHops: number) =>
   `${source.number}:${source.hash.toLowerCase()}:${source.generation}:${maxInputPathHops}`;
 const rowFields = (row: EffectiveMidRow | undefined) => row && [row.edgeId, row.instanceKey,
-  row.tokenIn, row.tokenOut, row.amountIn, row.amountOut, row.amountSpent, row.pricingMethod,
+  row.tokenIn, row.tokenOut,
+  row.amountIn === null ? null : row.amountIn.toString(),
+  row.amountOut === null ? null : row.amountOut.toString(),
+  row.amountSpent === undefined ? undefined : row.amountSpent.toString(),
+  row.pricingMethod,
   row.executionVerification, row.status, row.quotedAt];
 const issuedKey = (source: CanonicalSource, maxInputPathHops: number, rows: readonly EffectiveMidRow[]) =>
   digest({ source, maxInputPathHops, rows: rows.map(rowFields) });
@@ -82,15 +85,17 @@ export function createBlockScanStartupExecutionPreflight(input: {
   };
   const issued = new Map<string, { sourceKey: string; requestKey: string; key?: string;
     observation: StartupPrefixObservation; result?: StartupEffectiveQuote }>();
+  let compiledLegCacheSourceKey = "";
+  const compiledLegCache = new Map<string, { tokenIn: string; tokenOut: string; program: string } | null>();
   const usePolicy = (maxInputPathHops: number) => {
     if (activePolicy !== undefined && activePolicy !== maxInputPathHops) {
-      complete = false; successful.clear(); reusable.clear(); issued.clear(); changes.clear(); resetPending = true;
+      complete = false; successful.clear(); reusable.clear(); issued.clear(); compiledLegCache.clear(); compiledLegCacheSourceKey = ""; changes.clear(); resetPending = true;
     }
     activePolicy = maxInputPathHops;
   };
   return {
     reset() { complete = false; checkedSource = ""; successful.clear(); reusable.clear(); deferred = false; continuationRestored = false;
-      issued.clear(); activePolicy = undefined; changes.clear(); resetPending = true; },
+      issued.clear(); compiledLegCache.clear(); compiledLegCacheSourceKey = ""; activePolicy = undefined; changes.clear(); resetPending = true; },
     takeContinuationDelta() {
       const delta = { reset: resetPending, rows: [...changes] };
       changes = new Map(); resetPending = false;
@@ -158,7 +163,12 @@ export function createBlockScanStartupExecutionPreflight(input: {
       }
       assert(token === edge.tokenIn.toLowerCase() && (output === undefined || output === work.amountIn),
         "startup execution price target does not follow lineage");
-      const requestKey = digest({ source, maxInputPathHops, edgeId, instanceKey, amountIn: work.amountIn,
+      const curSourceKey = sourcePolicyKey(source, maxInputPathHops);
+      if (compiledLegCacheSourceKey !== curSourceKey) {
+        compiledLegCacheSourceKey = curSourceKey;
+        compiledLegCache.clear();
+      }
+      const requestKey = digest({ source, maxInputPathHops, edgeId, instanceKey, amountIn: work.amountIn.toString(),
         reference: reference.path.map(rowFields) });
       const prior = issued.get(edgeId);
       if (prior?.requestKey === requestKey) {
@@ -171,9 +181,19 @@ export function createBlockScanStartupExecutionPreflight(input: {
       open();
       const compile = (value:TokenEdge, variantId?:string) => {
         const s = work.sessionFor(value);
+        const legCacheKey = `${blockScanEdgeKey(value)}\u001f${variantId ?? ""}`;
+        const cachedLeg = compiledLegCache.get(legCacheKey);
+        if (cachedLeg !== undefined) {
+          if (variantId !== undefined && s.ownsExecutionVariant && !s.ownsExecutionVariant(value, variantId)) return null;
+          return cachedLeg;
+        }
         if (variantId !== undefined && s.ownsExecutionVariant && !s.ownsExecutionVariant(value, variantId)) return null;
         const leg = s.buildRuntimeAmountLeg({ edge: value, executor: input.executor, runtimeEvidence: [], variantId });
-        return leg && { tokenIn: value.tokenIn, tokenOut: value.tokenOut, program: leg.program };
+        const out = leg ? { tokenIn: value.tokenIn, tokenOut: value.tokenOut, program: leg.program } : null;
+        if (compiledLegCacheSourceKey === curSourceKey && out !== null) {
+          compiledLegCache.set(legCacheKey, out);
+        }
+        return out;
       };
       const prefix = selected.slice(0,-1).map((value,i)=>compile(value,reference.path[i]!.executionVerification?.variantId));
       if (prefix.some(leg => !leg)) return undefined;

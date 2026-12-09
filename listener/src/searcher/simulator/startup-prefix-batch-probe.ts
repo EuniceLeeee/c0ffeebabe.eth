@@ -1,15 +1,35 @@
-import { AbiCoder, concat, getBytes, hexlify } from "ethers";
-import { buildExecuteCalldata, buildRawExecuteCalldata, canUseRawExecuteCalldata } from "../../shared/executor/botvm-executor.js";
+import {
+  buildExecuteCalldataBytes,
+  buildRawExecuteCalldataBytes,
+  canUseRawExecuteCalldata,
+} from "../../shared/executor/botvm-executor.js";
 import {
   compileStartupPrefix,
-  STARTUP_RECEIPT_TOPIC,
   startupPrefixFailure,
-  startupPrefixReceipts,
   type StartupPrefixReceipt,
 } from "./startup-prefix-program.js";
 
-const ABI = AbiCoder.defaultAbiCoder();
 const BATCH_MAGIC = 0xba7c0001n;
+const BATCH_PREFIX = Buffer.from([0xba, 0x7c, 0x00, 0x00]);
+const HEX_BYTES_RE = /^0x(?:[0-9a-fA-F]{2})*$/;
+
+function writeUint256BE(buf: Buffer, offset: number, value: bigint): void {
+  let v = value;
+  for (let i = 31; i >= 0; i--) {
+    buf[offset + i] = Number(v & 0xffn);
+    v >>= 8n;
+    if (v === 0n) break;
+  }
+}
+
+function readUint256BE(buf: Buffer, offset: number): bigint {
+  const hi0 = buf.readBigUInt64BE(offset);
+  const hi1 = buf.readBigUInt64BE(offset + 8);
+  const lo0 = buf.readBigUInt64BE(offset + 16);
+  const lo1 = buf.readBigUInt64BE(offset + 24);
+  if (hi0 === 0n && hi1 === 0n && lo0 === 0n) return lo1;
+  return (hi0 << 192n) | (hi1 << 128n) | (lo0 << 64n) | lo1;
+}
 
 /**
  * Per-item gas ceiling inside BatchProbe. Normal 1-4 hop startup prefix swaps
@@ -58,7 +78,11 @@ function assembleEvm(build: (c: AsmBuilder) => void): string {
       return ctx;
     },
     pushAddr(addr) {
-      ops.push(0x73, ...getBytes(addr));
+      const hex = addr.startsWith("0x") || addr.startsWith("0X") ? addr.slice(2) : addr;
+      if (hex.length !== 40) throw new Error(`invalid EVM address ${addr}`);
+      const bytes = Buffer.from(hex, "hex");
+      if (bytes.length !== 20) throw new Error(`invalid EVM address ${addr}`);
+      ops.push(0x73, ...bytes);
       return ctx;
     },
     label(name) {
@@ -86,7 +110,7 @@ function assembleEvm(build: (c: AsmBuilder) => void): string {
     ops[pos] = (dest >> 8) & 0xff;
     ops[pos + 1] = dest & 0xff;
   }
-  return hexlify(Uint8Array.from(ops));
+  return `0x${Buffer.from(ops).toString("hex")}`;
 }
 
 const recorderCodeCache = new Map<string, string>();
@@ -276,31 +300,36 @@ export function encodeStartupBatchCalldata(
   items: readonly CompiledStartupBatchItem[],
   gasCap = STARTUP_BATCH_ITEM_GAS_CAP,
 ): string {
-  const chunks: Uint8Array[] = [getBytes("0xba7c0000")];
+  let totalLen = 4;
   for (const item of items) {
-    chunks.push(
-      getBytes(
-        ABI.encode(
-          ["uint256", "uint256", "uint256"],
-          [item.compiled.amount, gasCap, BigInt(item.executeCalldata.length)],
-        ),
-      ),
-    );
-    chunks.push(item.executeCalldata);
+    totalLen += 96 + item.executeCalldata.length;
   }
-  return concat(chunks);
+  const out = Buffer.alloc(totalLen);
+  BATCH_PREFIX.copy(out, 0);
+  let pos = 4;
+  for (const item of items) {
+    writeUint256BE(out, pos, item.compiled.amount);
+    writeUint256BE(out, pos + 32, gasCap);
+    out.writeUInt32BE(item.executeCalldata.length >>> 0, pos + 92);
+    pos += 96;
+    const cd = item.executeCalldata;
+    if (cd.length > 0) {
+      Buffer.from(cd.buffer, cd.byteOffset, cd.byteLength).copy(out, pos);
+      pos += cd.length;
+    }
+  }
+  return `0x${out.toString("hex")}`;
 }
 
 export function buildStartupBatchItem(
   compiled: ReturnType<typeof compileStartupPrefix>,
   preferRawEntry: boolean,
 ): CompiledStartupBatchItem | null {
-  const scriptBytes = getBytes(compiled.scriptHex);
-  const calldataHex =
+  const scriptBytes = compiled.scriptBytes;
+  const executeCalldata =
     preferRawEntry && canUseRawExecuteCalldata(scriptBytes)
-      ? buildRawExecuteCalldata(scriptBytes)
-      : buildExecuteCalldata(scriptBytes);
-  const executeCalldata = getBytes(calldataHex);
+      ? buildRawExecuteCalldataBytes(scriptBytes)
+      : buildExecuteCalldataBytes(scriptBytes);
   if (68 + executeCalldata.length > 0xfd00) return null;
   return { compiled, executeCalldata };
 }
@@ -320,9 +349,12 @@ export function decodeStartupBatchReturnData(
   diagnosticKey: string,
   gasCap = STARTUP_BATCH_ITEM_GAS_CAP,
 ): DecodedStartupBatchOutcome[] {
-  const ret = getBytes(returnDataHex);
+  if (typeof returnDataHex !== "string" || !HEX_BYTES_RE.test(returnDataHex)) {
+    throw new Error("malformed BatchProbe returnData");
+  }
+  const ret = Buffer.from(returnDataHex.slice(2), "hex");
   if (ret.length < 32) throw new Error("malformed BatchProbe returnData");
-  const processed = Number(BigInt(hexlify(ret.slice(0, 32))));
+  const processed = Number(readUint256BE(ret, 0));
   if (!Number.isSafeInteger(processed) || processed < 0 || processed > items.length) {
     throw new Error(`invalid BatchProbe processed count ${processed}`);
   }
@@ -330,39 +362,58 @@ export function decodeStartupBatchReturnData(
   const out: DecodedStartupBatchOutcome[] = [];
   for (let i = 0; i < processed; i++) {
     if (pos + 32 > ret.length) throw new Error("truncated BatchProbe item length");
-    const rsize = Number(BigInt(hexlify(ret.slice(pos, pos + 32))));
+    const rsize = Number(readUint256BE(ret, pos));
     pos += 32;
     if (rsize < 128 || pos + rsize > ret.length) throw new Error("truncated BatchProbe item body");
-    const slice = ret.slice(pos, pos + rsize);
+    const itemStart = pos;
     pos += rsize;
-    const magic = BigInt(hexlify(slice.slice(0, 32)));
+    const magic = readUint256BE(ret, itemStart);
     if (magic !== BATCH_MAGIC) throw new Error("invalid BatchProbe item magic");
-    const ok = BigInt(hexlify(slice.slice(32, 64))) === 1n;
-    const gasUsed = BigInt(hexlify(slice.slice(64, 96)));
-    const countOrSize = Number(BigInt(hexlify(slice.slice(96, 128))));
+    const ok = readUint256BE(ret, itemStart + 32) === 1n;
+    const gasUsed = readUint256BE(ret, itemStart + 64);
+    const countOrSize = Number(readUint256BE(ret, itemStart + 96));
     const compiled = items[i]!.compiled;
     if (ok) {
-      if (128 + countOrSize * 128 > slice.length) {
+      if (128 + countOrSize * 128 > rsize) {
         throw new Error("truncated BatchProbe receipt words");
       }
-      const syntheticLogs = [];
-      for (let r = 0; r < countOrSize; r++) {
-        const data = hexlify(slice.slice(128 + r * 128, 128 + (r + 1) * 128));
-        syntheticLogs.push({
-          address: compiled.recorder,
-          topics: [STARTUP_RECEIPT_TOPIC],
-          data,
-        });
+      let validReceipts = countOrSize === compiled.legs.length + 1;
+      const receipts: StartupPrefixReceipt[] = [];
+      if (validReceipts) {
+        for (let r = 0; r < countOrSize; r++) {
+          const base = itemStart + 128 + r * 128;
+          const hop = readUint256BE(ret, base);
+          const amountIn = readUint256BE(ret, base + 32);
+          const amountOut = readUint256BE(ret, base + 64);
+          const amountSpent = readUint256BE(ret, base + 96);
+          const expectedHop = r === 0 ? compiled.fundingContext : r - 1;
+          const expectedIn = r === 0 ? compiled.amount : receipts[r - 1]!.amountOut;
+          if (
+            hop !== BigInt(expectedHop) ||
+            amountIn !== expectedIn ||
+            amountSpent > amountIn ||
+            (r === 0 && (amountOut !== compiled.amount || amountSpent !== compiled.amount))
+          ) {
+            validReceipts = false;
+            break;
+          }
+          receipts.push(Object.freeze({
+            hop: r === 0 ? -1 : expectedHop,
+            amountIn,
+            amountSpent,
+            amountOut,
+          }));
+        }
       }
-      try {
+      if (validReceipts) {
         out.push({
           ok: true,
           gasUsed,
           returnData: "0x",
-          receipts: startupPrefixReceipts(syntheticLogs, compiled),
+          receipts: Object.freeze(receipts),
           nearGasCap: false,
         });
-      } catch {
+      } else {
         // Fallback to standalone simulation if an item returned ok=1 with incomplete receipts.
         out.push({
           ok: false,
@@ -373,10 +424,12 @@ export function decodeStartupBatchReturnData(
         });
       }
     } else {
-      if (128 + countOrSize > slice.length) {
+      if (128 + countOrSize > rsize) {
         throw new Error("truncated BatchProbe revert payload");
       }
-      const rawErr = countOrSize === 0 ? "0x" : hexlify(slice.slice(128, 128 + countOrSize));
+      const rawErr = countOrSize === 0
+        ? "0x"
+        : `0x${ret.subarray(itemStart + 128, itemStart + 128 + countOrSize).toString("hex")}`;
       const failure = startupPrefixFailure(rawErr, rawErr, diagnosticKey, compiled);
       out.push({
         ok: false,

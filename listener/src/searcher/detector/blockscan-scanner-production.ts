@@ -638,7 +638,7 @@ let recentEdgeSelection: {
   resolvedEdgeKeys: readonly string[];
   marks: Map<string, RawTokenRate>;
   includedMask: Uint8Array;
-  selectedEdges: TokenEdge[];
+  selectedEdges: readonly TokenEdge[];
   dustExcludedSet: Set<string>;
 } | undefined;
 
@@ -682,7 +682,7 @@ export function detectProductionBlockScanOpportunities(
   const marks = checkDust ? eth.view.referenceEthPerRaw : undefined;
   const rows = effectiveMids?.rows;
 
-  let edges: TokenEdge[];
+  let edges: readonly TokenEdge[];
   let dustExcludedIds: ReadonlySet<string> | undefined;
 
   const frozenGraphEdges = Object.isFrozen(graphEdges) && edgeMeta.length === graphEdges.length;
@@ -793,7 +793,7 @@ export function detectProductionBlockScanOpportunities(
       for (let i = 0; i < edgeMeta.length; i++) {
         if (includedMask[i] === 1) rebuilt.push(edgeMeta[i]!.edge);
       }
-      edges = rebuilt;
+      edges = Object.freeze(rebuilt);
     } else {
       edges = prevSel.selectedEdges;
     }
@@ -840,7 +840,7 @@ export function detectProductionBlockScanOpportunities(
         }
       }
     }
-    edges = selectedMutable;
+    edges = Object.freeze(selectedMutable);
     dustExcludedIds = dustExcludedSet.size > 0 ? dustExcludedSet : undefined;
     if (frozenGraphEdges && (screen === undefined || screen.screenSeq !== undefined)) {
       recentEdgeSelection = {
@@ -875,9 +875,8 @@ export function detectProductionBlockScanOpportunities(
     }}:{}),
     routeEligible: input.routeEligible,
     rankedRouteEligible: input.rankedRouteEligible,
-    edgeEligible: dustExcludedIds
-      ? edge => !dustExcludedIds!.has(blockScanEdgeKey(edge)) && (!input.edgeEligible || input.edgeEligible(edge))
-      : input.edgeEligible,
+    edgeEligible: input.edgeEligible,
+    ...(dustExcludedIds ? { excludedEdgeKeys: dustExcludedIds } : {}),
     poolRevertExcludedEdge: input.poolRevertExcludedEdge,
     captureCoarseEnumeration: input.captureCoarseEnumeration,
     onTiming: timing => { scanTiming = timing; },

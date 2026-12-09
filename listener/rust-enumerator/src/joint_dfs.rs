@@ -11,9 +11,9 @@ use napi::{Error, Result};
 use num_bigint::BigUint;
 
 use super::{
-    above_spread, deadline_expired, integer_bytes, positive, route_key_bytes, CompactJointInput,
-    Cycle, EnumerationInput, EnumerationStats, ScratchBudget, WorkerStatus, CANCELLED_ERROR,
-    CYCLE_BATCH_BYTES, MAX_SAFE_INTEGER,
+    above_spread, deadline_expired, integer_bytes, positive, route_key_bytes,
+    CompactJointDeltaInput, CompactJointInput, Cycle, EnumerationInput, EnumerationStats,
+    ScratchBudget, WorkerStatus, CANCELLED_ERROR, CYCLE_BATCH_BYTES, MAX_SAFE_INTEGER,
 };
 
 const NUM_MEMO_MAX_ENTRIES: usize = 131_072;
@@ -200,9 +200,9 @@ impl WordRange {
 
 #[derive(Clone, Copy)]
 struct JointEdge {
-    from: usize,
-    to: usize,
-    pool: usize,
+    from: u32,
+    to: u32,
+    pool: u32,
     has_value: bool,
     rate_n: WordRange,
     rate_d: WordRange,
@@ -212,6 +212,116 @@ struct JointEdge {
     val_exact_only: bool,
     quote_float: f64,
     quote_exact_only: bool,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct CsrStep {
+    next_tok: u32,
+    pool: u32,
+    id: u32,
+}
+
+#[derive(Default)]
+struct CsrAdj {
+    offsets: Vec<u32>,
+    steps: Vec<CsrStep>,
+    val_float: Vec<f64>,
+    val_exact: Vec<u8>,
+}
+
+impl CsrAdj {
+    #[inline(always)]
+    fn range(&self, tok: usize) -> Range<usize> {
+        self.offsets[tok] as usize..self.offsets[tok + 1] as usize
+    }
+
+    fn build_from_flags(
+        edges: &[JointEdge],
+        selected: &[bool],
+        tokens_len: usize,
+        is_reverse: bool,
+    ) -> Self {
+        let mut counts = vec![0u32; tokens_len];
+        let mut total = 0usize;
+        for (id, e) in edges.iter().enumerate() {
+            if selected[id] {
+                let root = if is_reverse { e.to } else { e.from } as usize;
+                counts[root] += 1;
+                total += 1;
+            }
+        }
+        let mut offsets = vec![0u32; tokens_len + 1];
+        for t in 0..tokens_len {
+            offsets[t + 1] = offsets[t] + counts[t];
+        }
+        let mut cursor = offsets[..tokens_len].to_vec();
+        let mut steps = vec![
+            CsrStep {
+                next_tok: 0,
+                pool: 0,
+                id: 0,
+            };
+            total
+        ];
+        let mut val_float = vec![0.0f64; total];
+        let mut val_exact = vec![0u8; total];
+        for (id, e) in edges.iter().enumerate() {
+            if selected[id] {
+                let root = if is_reverse { e.to } else { e.from } as usize;
+                let pos = cursor[root] as usize;
+                cursor[root] += 1;
+                steps[pos] = CsrStep {
+                    next_tok: if is_reverse { e.from } else { e.to },
+                    pool: e.pool,
+                    id: id as u32,
+                };
+                val_float[pos] = e.val_float;
+                val_exact[pos] = if e.val_exact_only { 1 } else { 0 };
+            }
+        }
+        Self {
+            offsets,
+            steps,
+            val_float,
+            val_exact,
+        }
+    }
+
+    fn rebuild_from_selected(
+        &mut self,
+        edges: &[JointEdge],
+        sel_by_tok: &[Vec<u32>],
+        is_reverse: bool,
+    ) {
+        let tokens_len = sel_by_tok.len();
+        self.offsets.clear();
+        self.offsets.reserve(tokens_len + 1);
+        let mut total = 0usize;
+        self.offsets.push(0);
+        for ids in sel_by_tok {
+            total += ids.len();
+            self.offsets.push(total as u32);
+        }
+        self.steps.clear();
+        self.val_float.clear();
+        self.val_exact.clear();
+        self.steps.reserve(total);
+        self.val_float.reserve(total);
+        self.val_exact.reserve(total);
+        for ids in sel_by_tok {
+            for &id in ids {
+                let e = &edges[id as usize];
+                self.steps.push(CsrStep {
+                    next_tok: if is_reverse { e.from } else { e.to },
+                    pool: e.pool,
+                    id,
+                });
+                self.val_float.push(e.val_float);
+                self.val_exact.push(if e.val_exact_only { 1 } else { 0 });
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -259,7 +369,7 @@ fn select_top_hop_tokens(
             if !e.has_value {
                 continue;
             }
-            let root = if rev { e.to } else { e.from };
+            let root = if rev { e.to } else { e.from } as usize;
             counts[root] += 1;
             total_valued += 1;
         }
@@ -273,7 +383,7 @@ fn select_top_hop_tokens(
             if !e.has_value {
                 continue;
             }
-            let root = if rev { e.to } else { e.from };
+            let root = if rev { e.to } else { e.from } as usize;
             grouped_ids[cursor[root]] = id;
             cursor[root] += 1;
         }
@@ -295,7 +405,7 @@ fn select_top_hop_tokens(
             for &id in &grouped_ids[start..end] {
                 let e = &edges[id];
                 let vf = e.val_float;
-                let neighbor = if rev { e.from } else { e.to };
+                let neighbor = if rev { e.from } else { e.to } as usize;
                 if stamp[neighbor] != cur_stamp {
                     stamp[neighbor] = cur_stamp;
                     slot[neighbor] = groups.len();
@@ -382,10 +492,10 @@ fn select_top_hop_tokens(
 }
 
 struct JointGraph<'a> {
-    edges: Vec<JointEdge>,
+    edges: &'a [JointEdge],
     bigint_words: &'a [u32],
-    outgoing: Vec<Vec<usize>>,
-    incoming: Vec<Vec<usize>>,
+    outgoing: &'a CsrAdj,
+    incoming: &'a CsrAdj,
     anchors: Vec<Vec<JointSeed>>,
     can_start: Vec<bool>,
     max_hops: usize,
@@ -448,6 +558,11 @@ impl HotStats {
 }
 
 struct WorkerSearchState {
+    use_small_sets: bool,
+    used_pools_small: [u32; 8],
+    used_pools_len: usize,
+    used_tokens_small: [u32; 8],
+    used_tokens_len: usize,
     used_pools: Vec<u8>,
     used_tokens: Vec<u8>,
     can_pack_memo: bool,
@@ -463,20 +578,178 @@ struct WorkerSearchState {
 }
 
 impl WorkerSearchState {
-    fn new(graph: &JointGraph<'_>, deduplicate_locally: bool) -> Self {
+    fn new_empty() -> Self {
         Self {
-            used_pools: vec![0; graph.pools_len],
-            used_tokens: vec![0; graph.tokens_len],
-            can_pack_memo: graph.edges.len() < PACK_BASE,
+            use_small_sets: true,
+            used_pools_small: [0; 8],
+            used_pools_len: 0,
+            used_tokens_small: [0; 8],
+            used_tokens_len: 0,
+            used_pools: Vec::new(),
+            used_tokens: Vec::new(),
+            can_pack_memo: true,
             num_memo: FxHashSet::default(),
             str_memo: FxHashSet::default(),
             str_memo_chars: 0,
-            left: Vec::with_capacity(graph.max_hops),
-            right: Vec::with_capacity(graph.max_hops),
-            path_buf: Vec::with_capacity(graph.max_hops),
-            rotated_buf: Vec::with_capacity(graph.max_hops),
+            left: Vec::with_capacity(8),
+            right: Vec::with_capacity(8),
+            path_buf: Vec::with_capacity(8),
+            rotated_buf: Vec::with_capacity(8),
             emitted: FxHashSet::default(),
-            deduplicate_locally,
+            deduplicate_locally: false,
+        }
+    }
+
+    fn new(graph: &JointGraph<'_>, deduplicate_locally: bool) -> Self {
+        let mut s = Self::new_empty();
+        s.prepare(graph, deduplicate_locally);
+        s
+    }
+
+    fn prepare(&mut self, graph: &JointGraph<'_>, deduplicate_locally: bool) {
+        self.use_small_sets = graph.max_hops <= 8;
+        self.used_pools_len = 0;
+        self.used_tokens_len = 0;
+        if !self.use_small_sets {
+            self.used_pools.clear();
+            self.used_pools.resize(graph.pools_len, 0);
+            self.used_tokens.clear();
+            self.used_tokens.resize(graph.tokens_len, 0);
+        }
+        self.can_pack_memo = graph.edges.len() < PACK_BASE;
+        self.num_memo.clear();
+        self.str_memo.clear();
+        self.str_memo_chars = 0;
+        self.left.clear();
+        self.right.clear();
+        self.path_buf.clear();
+        self.rotated_buf.clear();
+        if self.left.capacity() < graph.max_hops {
+            self.left.reserve(graph.max_hops - self.left.capacity());
+            self.right.reserve(graph.max_hops - self.right.capacity());
+            self.path_buf.reserve(graph.max_hops - self.path_buf.capacity());
+            self.rotated_buf.reserve(graph.max_hops - self.rotated_buf.capacity());
+        }
+        self.emitted.clear();
+        self.deduplicate_locally = deduplicate_locally;
+    }
+
+    #[inline(always)]
+    fn has_pool(&self, pool: u32) -> bool {
+        if self.use_small_sets {
+            let n = self.used_pools_len;
+            let mut i = 0;
+            while i < n {
+                if self.used_pools_small[i] == pool {
+                    return true;
+                }
+                i += 1;
+            }
+            false
+        } else {
+            self.used_pools[pool as usize] != 0
+        }
+    }
+
+    #[inline(always)]
+    fn push_pool(&mut self, pool: u32) {
+        if self.use_small_sets {
+            self.used_pools_small[self.used_pools_len] = pool;
+            self.used_pools_len += 1;
+        } else {
+            self.used_pools[pool as usize] = 1;
+        }
+    }
+
+    #[inline(always)]
+    fn pop_pool(&mut self, pool: u32) {
+        if self.use_small_sets {
+            self.used_pools_len -= 1;
+        } else {
+            self.used_pools[pool as usize] = 0;
+        }
+    }
+
+    #[inline(always)]
+    fn has_token(&self, tok: u32) -> bool {
+        if self.use_small_sets {
+            let n = self.used_tokens_len;
+            let mut i = 0;
+            while i < n {
+                if self.used_tokens_small[i] == tok {
+                    return true;
+                }
+                i += 1;
+            }
+            false
+        } else {
+            self.used_tokens[tok as usize] != 0
+        }
+    }
+
+    #[inline(always)]
+    fn push_token(&mut self, tok: u32) {
+        if self.use_small_sets {
+            self.used_tokens_small[self.used_tokens_len] = tok;
+            self.used_tokens_len += 1;
+        } else {
+            self.used_tokens[tok as usize] = 1;
+        }
+    }
+
+    #[inline(always)]
+    fn pop_token(&mut self, tok: u32) {
+        if self.use_small_sets {
+            self.used_tokens_len -= 1;
+        } else {
+            self.used_tokens[tok as usize] = 0;
+        }
+    }
+
+    #[inline(always)]
+    fn init_seed_sets(
+        &mut self,
+        sell_pool: u32,
+        buy_pool: u32,
+        sell_from: u32,
+        sell_to: u32,
+        buy_from: u32,
+    ) {
+        if self.use_small_sets {
+            self.used_pools_small[0] = sell_pool;
+            self.used_pools_small[1] = buy_pool;
+            self.used_pools_len = 2;
+            self.used_tokens_small[0] = sell_from;
+            self.used_tokens_small[1] = sell_to;
+            self.used_tokens_small[2] = buy_from;
+            self.used_tokens_len = 3;
+        } else {
+            self.used_pools[sell_pool as usize] = 1;
+            self.used_pools[buy_pool as usize] = 1;
+            self.used_tokens[sell_from as usize] = 1;
+            self.used_tokens[sell_to as usize] = 1;
+            self.used_tokens[buy_from as usize] = 1;
+        }
+    }
+
+    #[inline(always)]
+    fn clear_seed_sets(
+        &mut self,
+        sell_pool: u32,
+        buy_pool: u32,
+        sell_from: u32,
+        sell_to: u32,
+        buy_from: u32,
+    ) {
+        if self.use_small_sets {
+            self.used_pools_len = 0;
+            self.used_tokens_len = 0;
+        } else {
+            self.used_pools[sell_pool as usize] = 0;
+            self.used_pools[buy_pool as usize] = 0;
+            self.used_tokens[sell_from as usize] = 0;
+            self.used_tokens[sell_to as usize] = 0;
+            self.used_tokens[buy_from as usize] = 0;
         }
     }
 }
@@ -570,7 +843,7 @@ where
         if check_expired(stats, graph.deadline_at_ms, cancelled) {
             return Ok(());
         }
-        if !graph.can_start[graph.edges[state.path_buf[start]].from] {
+        if !graph.can_start[graph.edges[state.path_buf[start]].from as usize] {
             continue;
         }
         state.rotated_buf.clear();
@@ -681,61 +954,138 @@ where
         return Ok(());
     }
 
+    if hops + 1 == graph.max_hops {
+        let allow_repeated_pools = graph.allow_repeated_pools;
+        for reverse in [false, true] {
+            if stats.deadline_hit {
+                return Ok(());
+            }
+            let (adj, root_tok, target_tok) = if reverse {
+                (graph.incoming, right_token, left_token as u32)
+            } else {
+                (graph.outgoing, left_token, right_token as u32)
+            };
+            let range = adj.range(root_tok);
+            let steps = &adj.steps[range.clone()];
+            let base_idx = range.start;
+            for (offset, step) in steps.iter().enumerate() {
+                let prev_expanded = stats.expanded;
+                stats.expanded += 1;
+                if (prev_expanded & 1023) == 0
+                    && check_expired(stats, graph.deadline_at_ms, cancelled)
+                {
+                    return Ok(());
+                }
+                if !allow_repeated_pools && state.has_pool(step.pool) {
+                    continue;
+                }
+                if step.next_tok != target_tok {
+                    stats.final_hop_unclosed_pruned += 1;
+                    continue;
+                }
+                if stats.deadline_hit
+                    || ((stats.joint_states & 255) == 0
+                        && check_expired(stats, graph.deadline_at_ms, cancelled))
+                {
+                    return Ok(());
+                }
+                let id = step.id as usize;
+                if reverse {
+                    state.right.push(id);
+                } else {
+                    state.left.push(id);
+                }
+                let pruned = if graph.prefix_pruning_enabled {
+                    let nf = val_float * adj.val_float[base_idx + offset];
+                    let ne = val_exact || adj.val_exact[base_idx + offset] != 0;
+                    if !ne && nf.is_finite() && nf > 0.0 {
+                        let scaled = nf * 10_000.0;
+                        scaled < graph.prefix_reject_bound
+                            || (scaled <= graph.prefix_accept_bound
+                                && exact_prefix_pruned(graph, &state.left, &state.right))
+                    } else {
+                        exact_prefix_pruned(graph, &state.left, &state.right)
+                    }
+                } else {
+                    false
+                };
+                let res = if pruned {
+                    stats.prefix_pruned_joint += 1;
+                    stats.prefix_pruned_total += 1;
+                    Ok(())
+                } else {
+                    stats.joint_states += 1;
+                    emit_cycle(graph, stats, state, cancelled, emit)
+                };
+                if reverse {
+                    state.right.pop();
+                } else {
+                    state.left.pop();
+                }
+                res?;
+                if stats.deadline_hit {
+                    return Ok(());
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    let allow_repeated_pools = graph.allow_repeated_pools;
+    let allow_repeated_tokens = graph.allow_repeated_tokens;
     for reverse in [false, true] {
         if stats.deadline_hit {
             return Ok(());
         }
-        let candidates: &[usize] = if reverse {
-            &graph.incoming[right_token]
+        let (adj, root_tok, target_tok) = if reverse {
+            (graph.incoming, right_token, left_token as u32)
         } else {
-            &graph.outgoing[left_token]
+            (graph.outgoing, left_token, right_token as u32)
         };
-        for &id in candidates {
+        let range = adj.range(root_tok);
+        let steps = &adj.steps[range.clone()];
+        let base_idx = range.start;
+        for (offset, step) in steps.iter().enumerate() {
             let prev_expanded = stats.expanded;
             stats.expanded += 1;
             if (prev_expanded & 1023) == 0 && check_expired(stats, graph.deadline_at_ms, cancelled)
             {
                 return Ok(());
             }
-            let edge = &graph.edges[id];
-            let pool = edge.pool;
-            if !graph.allow_repeated_pools && state.used_pools[pool] != 0 {
+            let pool = step.pool;
+            if !allow_repeated_pools && state.has_pool(pool) {
                 continue;
             }
-            let from_tok = edge.from;
-            let to_tok = edge.to;
-            let next = if reverse { from_tok } else { to_tok };
-            let closes = next == if reverse { left_token } else { right_token };
-            if hops + 1 == graph.max_hops && !closes {
-                stats.final_hop_unclosed_pruned += 1;
+            let next_u32 = step.next_tok;
+            let closes = next_u32 == target_tok;
+            if !allow_repeated_tokens && !closes && state.has_token(next_u32) {
                 continue;
             }
-            if !graph.allow_repeated_tokens && state.used_tokens[next] != 0 && !closes {
-                continue;
-            }
+            let id = step.id as usize;
             if reverse {
                 state.right.push(id);
             } else {
                 state.left.push(id);
             }
-            if !graph.allow_repeated_pools {
-                state.used_pools[pool] = 1;
+            if !allow_repeated_pools {
+                state.push_pool(pool);
             }
-            if !graph.allow_repeated_tokens && !closes {
-                state.used_tokens[next] = 1;
+            if !allow_repeated_tokens && !closes {
+                state.push_token(next_u32);
             }
             let next_float = if graph.prefix_pruning_enabled {
-                val_float * edge.val_float
+                val_float * adj.val_float[base_idx + offset]
             } else {
                 1.0
             };
             let next_exact = if graph.prefix_pruning_enabled {
-                val_exact || edge.val_exact_only
+                val_exact || adj.val_exact[base_idx + offset] != 0
             } else {
                 false
             };
-            let next_left = if reverse { left_token } else { to_tok };
-            let next_right = if reverse { from_tok } else { right_token };
+            let next = next_u32 as usize;
+            let next_left = if reverse { left_token } else { next };
+            let next_right = if reverse { next } else { right_token };
             let res = visit(
                 graph,
                 stats,
@@ -747,11 +1097,11 @@ where
                 next_exact,
                 emit,
             );
-            if !graph.allow_repeated_pools {
-                state.used_pools[pool] = 0;
+            if !allow_repeated_pools {
+                state.pop_pool(pool);
             }
-            if !graph.allow_repeated_tokens && !closes {
-                state.used_tokens[next] = 0;
+            if !allow_repeated_tokens && !closes {
+                state.pop_token(next_u32);
             }
             if reverse {
                 state.right.pop();
@@ -763,6 +1113,69 @@ where
                 return Ok(());
             }
         }
+    }
+    Ok(())
+}
+
+fn run_seed_slice<F>(
+    graph: &JointGraph<'_>,
+    seeds: &[JointSeed],
+    stats: &mut HotStats,
+    state: &mut WorkerSearchState,
+    cancelled: Option<&AtomicBool>,
+    emit: &mut F,
+) -> Result<()>
+where
+    F: FnMut(&[usize], &BigUint, &BigUint) -> Result<()>,
+{
+    for &seed in seeds {
+        if check_expired(stats, graph.deadline_at_ms, cancelled) {
+            break;
+        }
+        let sell = &graph.edges[seed.sell];
+        let buy = &graph.edges[seed.buy];
+        let sell_pool = sell.pool;
+        let buy_pool = buy.pool;
+        let sell_from = sell.from;
+        let sell_to = sell.to;
+        let buy_from = buy.from;
+        let init_val_float = if graph.prefix_pruning_enabled {
+            sell.val_float * buy.val_float
+        } else {
+            1.0
+        };
+        let init_val_exact = if graph.prefix_pruning_enabled {
+            sell.val_exact_only || buy.val_exact_only
+        } else {
+            false
+        };
+        state.left.clear();
+        state.right.clear();
+        state.left.push(seed.sell);
+        state.right.push(seed.buy);
+        state.init_seed_sets(sell_pool, buy_pool, sell_from, sell_to, buy_from);
+        state.num_memo.clear();
+        state.str_memo.clear();
+        state.str_memo_chars = 0;
+
+        let res = visit(
+            graph,
+            stats,
+            state,
+            cancelled,
+            sell_to as usize,
+            buy_from as usize,
+            init_val_float,
+            init_val_exact,
+            emit,
+        );
+
+        state.clear_seed_sets(sell_pool, buy_pool, sell_from, sell_to, buy_from);
+        res?;
+        if stats.deadline_hit {
+            break;
+        }
+        stats.completed_signal_pairs += 1;
     }
     Ok(())
 }
@@ -780,63 +1193,7 @@ where
 {
     for anchor_idx in anchors {
         let seeds = &graph.anchors[anchor_idx];
-        for &seed in seeds {
-            if check_expired(stats, graph.deadline_at_ms, cancelled) {
-                break;
-            }
-            let sell = &graph.edges[seed.sell];
-            let buy = &graph.edges[seed.buy];
-            let sell_pool = sell.pool;
-            let buy_pool = buy.pool;
-            let sell_from = sell.from;
-            let sell_to = sell.to;
-            let buy_from = buy.from;
-            let init_val_float = if graph.prefix_pruning_enabled {
-                sell.val_float * buy.val_float
-            } else {
-                1.0
-            };
-            let init_val_exact = if graph.prefix_pruning_enabled {
-                sell.val_exact_only || buy.val_exact_only
-            } else {
-                false
-            };
-            state.left.clear();
-            state.right.clear();
-            state.left.push(seed.sell);
-            state.right.push(seed.buy);
-            state.used_pools[sell_pool] = 1;
-            state.used_pools[buy_pool] = 1;
-            state.used_tokens[sell_from] = 1;
-            state.used_tokens[sell_to] = 1;
-            state.used_tokens[buy_from] = 1;
-            state.num_memo.clear();
-            state.str_memo.clear();
-            state.str_memo_chars = 0;
-
-            let res = visit(
-                graph,
-                stats,
-                state,
-                cancelled,
-                sell_to,
-                buy_from,
-                init_val_float,
-                init_val_exact,
-                emit,
-            );
-
-            state.used_pools[sell_pool] = 0;
-            state.used_pools[buy_pool] = 0;
-            state.used_tokens[sell_from] = 0;
-            state.used_tokens[sell_to] = 0;
-            state.used_tokens[buy_from] = 0;
-            res?;
-            if stats.deadline_hit {
-                break;
-            }
-            stats.completed_signal_pairs += 1;
-        }
+        run_seed_slice(graph, seeds, stats, state, cancelled, emit)?;
         if stats.deadline_hit {
             break;
         }
@@ -854,9 +1211,18 @@ enum WorkerMsg {
     },
 }
 
-struct AnchorJob {
+struct SeedChunkJob {
     anchor: usize,
+    seed_start: usize,
+    seed_end: usize,
     sender: mpsc::SyncSender<WorkerMsg>,
+}
+
+struct SeedChunkSpec {
+    anchor: usize,
+    seed_start: usize,
+    seed_end: usize,
+    is_last_of_anchor: bool,
 }
 
 struct WorkerFinal {
@@ -894,6 +1260,7 @@ fn run_parallel<F>(
     memory: &Arc<ScratchBudget>,
     threads: usize,
     base_stats: &mut EnumerationStats,
+    reusable_states: Option<&mut Vec<WorkerSearchState>>,
     emit: &mut F,
 ) -> Result<()>
 where
@@ -904,10 +1271,51 @@ where
         return Ok(());
     }
 
-    let num_workers = threads.min(anchor_count);
+    let total_seeds: usize = graph.anchors.iter().map(|s| s.len()).sum();
+    let chunk_size = if total_seeds <= threads * 4 { 1 } else { 4 };
+    let mut chunk_specs = Vec::with_capacity(anchor_count + total_seeds / chunk_size);
+    for (anchor, seeds) in graph.anchors.iter().enumerate() {
+        let len = seeds.len();
+        if len == 0 {
+            continue;
+        }
+        let mut start = 0;
+        while start < len {
+            let end = (start + chunk_size).min(len);
+            chunk_specs.push(SeedChunkSpec {
+                anchor,
+                seed_start: start,
+                seed_end: end,
+                is_last_of_anchor: end == len,
+            });
+            start = end;
+        }
+    }
+    if chunk_specs.is_empty() {
+        return Ok(());
+    }
+
+    let num_workers = threads.min(chunk_specs.len());
+    let max_in_flight = if memory.limit >= 16 * 1024 * 1024 {
+        (num_workers * 4).min(chunk_specs.len())
+    } else {
+        num_workers.min(chunk_specs.len())
+    };
     let cancelled = AtomicBool::new(false);
-    let (job_tx, job_rx) = mpsc::channel::<AnchorJob>();
+    let (job_tx, job_rx) = mpsc::channel::<SeedChunkJob>();
     let job_rx = Mutex::new(job_rx);
+
+    let mut local_states: Vec<WorkerSearchState> = Vec::new();
+    let states_vec = match reusable_states {
+        Some(existing) => existing,
+        None => &mut local_states,
+    };
+    while states_vec.len() < num_workers {
+        states_vec.push(WorkerSearchState::new_empty());
+    }
+    for state in &mut states_vec[..num_workers] {
+        state.prepare(graph, false);
+    }
 
     let mut hot_stats = HotStats::default();
     let mut error: Option<Error> = None;
@@ -917,14 +1325,13 @@ where
 
     thread::scope(|scope| -> Result<()> {
         let mut handles = Vec::with_capacity(num_workers);
-        for worker_id in 0..num_workers {
+        for (worker_id, state) in states_vec[..num_workers].iter_mut().enumerate() {
             let rx_ref = &job_rx;
             let cancel_ref = &cancelled;
             let mem_ref = Arc::clone(memory);
             let handle = thread::Builder::new()
                 .name(format!("blockscan-joint-worker-{worker_id}"))
                 .spawn_scoped(scope, move || {
-                    let mut state = WorkerSearchState::new(graph, false);
                     let mut unsent_stats = HotStats::default();
                     let mut failed_reason: Option<String> = None;
                     loop {
@@ -954,16 +1361,17 @@ where
                         }
 
                         state.emitted.clear();
-                        let mut anchor_stats = HotStats::default();
+                        let mut chunk_stats = HotStats::default();
                         let mut batch = Vec::new();
                         let mut batch_bytes = 0usize;
                         let mut send_cancelled = false;
                         let deadline = graph.deadline_at_ms;
-                        let result = run_anchors(
+                        let seeds = &graph.anchors[job.anchor][job.seed_start..job.seed_end];
+                        let result = run_seed_slice(
                             graph,
-                            job.anchor..job.anchor + 1,
-                            &mut anchor_stats,
-                            &mut state,
+                            seeds,
+                            &mut chunk_stats,
+                            state,
                             Some(cancel_ref),
                             &mut |path, n, d| {
                                 if cancel_ref.load(Ordering::Acquire) || deadline_expired(deadline)
@@ -1015,6 +1423,7 @@ where
                                 Ok(())
                             },
                         );
+                        check_expired(&mut chunk_stats, deadline, Some(cancel_ref));
 
                         let status = match result {
                             Err(err) if !send_cancelled => {
@@ -1022,7 +1431,7 @@ where
                                 WorkerStatus::Failed(err.reason)
                             }
                             _ if send_cancelled
-                                || anchor_stats.deadline_hit
+                                || chunk_stats.deadline_hit
                                 || cancel_ref.load(Ordering::Acquire) =>
                             {
                                 WorkerStatus::Cancelled
@@ -1047,9 +1456,9 @@ where
                             WorkerStatus::Failed(reason) => Some(reason.clone()),
                             _ => None,
                         };
-                        let stats_copy = anchor_stats.clone();
+                        let stats_copy = chunk_stats.clone();
                         let delivered = match job.sender.try_send(WorkerMsg::Done {
-                            stats: anchor_stats,
+                            stats: chunk_stats,
                             status,
                         }) {
                             Ok(()) => true,
@@ -1083,32 +1492,37 @@ where
             handles.push(handle);
         }
 
-        let mut in_flight: VecDeque<mpsc::Receiver<WorkerMsg>> =
-            VecDeque::with_capacity(num_workers);
-        let mut next_anchor = 0usize;
+        let mut in_flight: VecDeque<(bool, mpsc::Receiver<WorkerMsg>)> =
+            VecDeque::with_capacity(max_in_flight);
+        let mut next_chunk = 0usize;
         let enqueue = |next: &mut usize,
-                       queue: &mut VecDeque<mpsc::Receiver<WorkerMsg>>,
-                       tx: &mpsc::Sender<AnchorJob>|
+                       queue: &mut VecDeque<(bool, mpsc::Receiver<WorkerMsg>)>,
+                       tx: &mpsc::Sender<SeedChunkJob>|
          -> bool {
-            if *next >= anchor_count {
+            if *next >= chunk_specs.len() {
                 return false;
             }
+            let spec = &chunk_specs[*next];
             let (reply_tx, reply_rx) = mpsc::sync_channel(JOINT_CHANNEL_SLOTS);
             if tx
-                .send(AnchorJob {
-                    anchor: *next,
+                .send(SeedChunkJob {
+                    anchor: spec.anchor,
+                    seed_start: spec.seed_start,
+                    seed_end: spec.seed_end,
                     sender: reply_tx,
                 })
                 .is_err()
             {
                 return false;
             }
-            queue.push_back(reply_rx);
+            queue.push_back((spec.is_last_of_anchor, reply_rx));
             *next += 1;
             true
         };
 
-        while in_flight.len() < num_workers && enqueue(&mut next_anchor, &mut in_flight, &job_tx) {}
+        while in_flight.len() < max_in_flight
+            && enqueue(&mut next_chunk, &mut in_flight, &job_tx)
+        {}
 
         'drain: while error.is_none() && !in_flight.is_empty() {
             if deadline_expired(graph.deadline_at_ms) {
@@ -1121,6 +1535,7 @@ where
             let received = in_flight
                 .front()
                 .unwrap()
+                .1
                 .recv_timeout(Duration::from_millis(2));
             match received {
                 Ok(WorkerMsg::Batch(batch)) => {
@@ -1150,12 +1565,14 @@ where
                     }
                 }
                 Ok(WorkerMsg::Done { stats, status }) => {
-                    in_flight.pop_front();
+                    let (is_last, _) = in_flight.pop_front().unwrap();
                     hot_stats.add_work(&stats);
                     match status {
                         WorkerStatus::Complete => {
-                            hot_stats.completed_signal_tokens += 1;
-                            enqueue(&mut next_anchor, &mut in_flight, &job_tx);
+                            if is_last {
+                                hot_stats.completed_signal_tokens += 1;
+                            }
+                            enqueue(&mut next_chunk, &mut in_flight, &job_tx);
                         }
                         WorkerStatus::Cancelled => {
                             timed_out |= deadline_expired(graph.deadline_at_ms);
@@ -1301,6 +1718,7 @@ fn execute_joint_graph<F>(
     threads: u32,
     memory_limit_bytes: f64,
     stats: &mut EnumerationStats,
+    reusable_states: Option<&mut Vec<WorkerSearchState>>,
     mut emit: F,
 ) -> Result<()>
 where
@@ -1308,9 +1726,22 @@ where
 {
     if threads == 1 {
         let mut hot_stats = HotStats::default();
-        let mut state = WorkerSearchState::new(graph, true);
+        let mut owned_state;
+        let state = match reusable_states {
+            Some(vec) => {
+                if vec.is_empty() {
+                    vec.push(WorkerSearchState::new_empty());
+                }
+                vec[0].prepare(graph, true);
+                &mut vec[0]
+            }
+            None => {
+                owned_state = WorkerSearchState::new(graph, true);
+                &mut owned_state
+            }
+        };
         let len = graph.anchors.len();
-        run_anchors(graph, 0..len, &mut hot_stats, &mut state, None, &mut emit)?;
+        run_anchors(graph, 0..len, &mut hot_stats, state, None, &mut emit)?;
         hot_stats.apply_to(stats);
         stats.phase = if hot_stats.deadline_hit {
             "interrupted"
@@ -1323,13 +1754,113 @@ where
             used: std::sync::atomic::AtomicUsize::new(0),
             limit: memory_limit_bytes as usize,
         });
-        run_parallel(graph, &memory, threads as usize, stats, &mut emit)?;
+        run_parallel(
+            graph,
+            &memory,
+            threads as usize,
+            stats,
+            reusable_states,
+            &mut emit,
+        )?;
     }
     Ok(())
 }
 
+struct CompactJointSlices<'a> {
+    from: &'a [u32],
+    to: &'a [u32],
+    pool: &'a [u32],
+    has_value: &'a [u8],
+    val_float: &'a [f64],
+    quote_float: &'a [f64],
+    bigint_words: &'a [u32],
+    bigint_offsets: &'a [u32],
+    token_names: Vec<String>,
+    pools_len: u32,
+    signal_buys: &'a [u32],
+    signal_sells: &'a [u32],
+    funding_tokens: &'a [u32],
+    funding_empty: bool,
+    min_spread_bps: f64,
+    max_hops: f64,
+    allow_repeated_pools: bool,
+    allow_repeated_tokens: bool,
+    prefix_pruning_enabled: bool,
+    max_prefix_drawdown_bps: f64,
+    hop_tokens_per_step: f64,
+    deadline_at_ms: f64,
+    threads: u32,
+    memory_limit_bytes: f64,
+}
+
+struct CompactJointDeltaSlices<'a> {
+    indices: &'a [u32],
+    from: &'a [u32],
+    to: &'a [u32],
+    pool: &'a [u32],
+    has_value: &'a [u8],
+    val_float: &'a [f64],
+    quote_float: &'a [f64],
+    bigint_words: &'a [u32],
+    bigint_offsets: &'a [u32],
+    new_token_names: Vec<String>,
+    pools_len: u32,
+    signal_buys: &'a [u32],
+    signal_sells: &'a [u32],
+    funding_tokens: &'a [u32],
+    funding_empty: bool,
+    min_spread_bps: f64,
+    max_hops: f64,
+    allow_repeated_pools: bool,
+    allow_repeated_tokens: bool,
+    prefix_pruning_enabled: bool,
+    max_prefix_drawdown_bps: f64,
+    hop_tokens_per_step: f64,
+    deadline_at_ms: f64,
+    threads: u32,
+    memory_limit_bytes: f64,
+}
+
 pub(super) fn enumerate_joint_compact_inner<F>(
     input: CompactJointInput,
+    emit: F,
+) -> Result<EnumerationStats>
+where
+    F: FnMut(&[usize], &BigUint, &BigUint) -> Result<()>,
+{
+    enumerate_joint_compact_slices(
+        CompactJointSlices {
+            from: input.from.as_ref(),
+            to: input.to.as_ref(),
+            pool: input.pool.as_ref(),
+            has_value: input.has_value.as_ref(),
+            val_float: input.val_float.as_ref(),
+            quote_float: input.quote_float.as_ref(),
+            bigint_words: input.bigint_words.as_ref(),
+            bigint_offsets: input.bigint_offsets.as_ref(),
+            token_names: input.token_names,
+            pools_len: input.pools_len,
+            signal_buys: input.signal_buys.as_ref(),
+            signal_sells: input.signal_sells.as_ref(),
+            funding_tokens: input.funding_tokens.as_ref(),
+            funding_empty: input.funding_empty,
+            min_spread_bps: input.min_spread_bps,
+            max_hops: input.max_hops,
+            allow_repeated_pools: input.allow_repeated_pools,
+            allow_repeated_tokens: input.allow_repeated_tokens,
+            prefix_pruning_enabled: input.prefix_pruning_enabled,
+            max_prefix_drawdown_bps: input.max_prefix_drawdown_bps,
+            hop_tokens_per_step: input.hop_tokens_per_step,
+            deadline_at_ms: input.deadline_at_ms,
+            threads: input.threads,
+            memory_limit_bytes: input.memory_limit_bytes,
+        },
+        emit,
+    )
+}
+
+fn enumerate_joint_compact_slices<F>(
+    input: CompactJointSlices<'_>,
     emit: F,
 ) -> Result<EnumerationStats>
 where
@@ -1358,17 +1889,17 @@ where
         return Ok(stats);
     }
 
-    let from_slice = input.from.as_ref();
-    let to_slice = input.to.as_ref();
-    let pool_slice = input.pool.as_ref();
-    let has_value_slice = input.has_value.as_ref();
-    let val_float_slice = input.val_float.as_ref();
-    let quote_float_slice = input.quote_float.as_ref();
-    let bigint_words = input.bigint_words.as_ref();
-    let bigint_offsets = input.bigint_offsets.as_ref();
-    let signal_buys = input.signal_buys.as_ref();
-    let signal_sells = input.signal_sells.as_ref();
-    let funding_tokens = input.funding_tokens.as_ref();
+    let from_slice = input.from;
+    let to_slice = input.to;
+    let pool_slice = input.pool;
+    let has_value_slice = input.has_value;
+    let val_float_slice = input.val_float;
+    let quote_float_slice = input.quote_float;
+    let bigint_words = input.bigint_words;
+    let bigint_offsets = input.bigint_offsets;
+    let signal_buys = input.signal_buys;
+    let signal_sells = input.signal_sells;
+    let funding_tokens = input.funding_tokens;
 
     let quote_count = from_slice.len();
     let tokens_len = input.token_names.len();
@@ -1392,10 +1923,13 @@ where
             stats.phase = "interrupted".into();
             return Ok(stats);
         }
-        let from = from_slice[i] as usize;
-        let to = to_slice[i] as usize;
-        let pool = pool_slice[i] as usize;
-        if from >= tokens_len || to >= tokens_len || pool >= pools_len {
+        let from = from_slice[i];
+        let to = to_slice[i];
+        let pool = pool_slice[i];
+        if (from as usize) >= tokens_len
+            || (to as usize) >= tokens_len
+            || (pool as usize) >= pools_len
+        {
             return Err(Error::from_reason("compact joint edge index out of bounds"));
         }
         let base = i * 4;
@@ -1431,24 +1965,16 @@ where
     stats.hop_token_forward_quotes = Some(fwd_count as f64);
     stats.hop_token_reverse_quotes = Some(rev_count as f64);
 
-    let mut outgoing = vec![Vec::new(); tokens_len];
-    let mut incoming = vec![Vec::new(); tokens_len];
-    for (id, edge) in edges.iter().enumerate() {
-        if (id & 1023) == 0 && deadline_expired(input.deadline_at_ms) {
-            stats.deadline_hit = true;
-            stats.phase = "interrupted".into();
-            return Ok(stats);
-        }
-        if forward_selected[id] {
-            outgoing[edge.from].push(id);
-        }
-        if reverse_selected[id] {
-            incoming[edge.to].push(id);
-        }
+    if deadline_expired(input.deadline_at_ms) {
+        stats.deadline_hit = true;
+        stats.phase = "interrupted".into();
+        return Ok(stats);
     }
+    let outgoing = CsrAdj::build_from_flags(&edges, &forward_selected, tokens_len, false);
+    let incoming = CsrAdj::build_from_flags(&edges, &reverse_selected, tokens_len, true);
 
     let mut anchors: Vec<Vec<JointSeed>> = Vec::new();
-    let mut anchor_index: FxHashMap<usize, usize> = FxHashMap::default();
+    let mut anchor_index: FxHashMap<u32, usize> = FxHashMap::default();
     let mut seed_keys: FxHashSet<(usize, usize)> =
         FxHashSet::with_capacity_and_hasher(signal_buys.len() + 16, Default::default());
     let mut selected_pairs = 0usize;
@@ -1500,10 +2026,10 @@ where
     let prefix_floor_u64 = (10_000.0 - input.max_prefix_drawdown_bps) as u64;
     let prefix_floor_float = prefix_floor_u64 as f64;
     let graph = JointGraph {
-        edges,
+        edges: &edges,
         bigint_words,
-        outgoing,
-        incoming,
+        outgoing: &outgoing,
+        incoming: &incoming,
         anchors,
         can_start,
         max_hops: input.max_hops as usize,
@@ -1525,6 +2051,7 @@ where
         input.threads,
         input.memory_limit_bytes,
         &mut stats,
+        None,
         emit,
     )?;
     Ok(stats)
@@ -1603,9 +2130,9 @@ where
 
         let idx = edges.len();
         by_id.insert(quote.id, idx);
-        let from = intern_token(&mut tokens, &mut token_names, quote.token_in);
-        let to = intern_token(&mut tokens, &mut token_names, quote.token_out);
-        let pool = intern_fx(&mut pools, quote.instance);
+        let from = intern_token(&mut tokens, &mut token_names, quote.token_in) as u32;
+        let to = intern_token(&mut tokens, &mut token_names, quote.token_out) as u32;
+        let pool = intern_fx(&mut pools, quote.instance) as u32;
         edges.push(JointEdge {
             from,
             to,
@@ -1627,25 +2154,17 @@ where
     stats.hop_token_forward_quotes = Some(fwd_count as f64);
     stats.hop_token_reverse_quotes = Some(rev_count as f64);
 
-    let mut outgoing = vec![Vec::new(); token_names.len()];
-    let mut incoming = vec![Vec::new(); token_names.len()];
-    for (id, edge) in edges.iter().enumerate() {
-        if (id & 1023) == 0 && deadline_expired(input.deadline_at_ms) {
-            stats.deadline_hit = true;
-            stats.phase = "interrupted".into();
-            return Ok(stats);
-        }
-        if forward_selected[id] {
-            outgoing[edge.from].push(id);
-        }
-        if reverse_selected[id] {
-            incoming[edge.to].push(id);
-        }
+    if deadline_expired(input.deadline_at_ms) {
+        stats.deadline_hit = true;
+        stats.phase = "interrupted".into();
+        return Ok(stats);
     }
+    let outgoing = CsrAdj::build_from_flags(&edges, &forward_selected, token_names.len(), false);
+    let incoming = CsrAdj::build_from_flags(&edges, &reverse_selected, token_names.len(), true);
 
     let threshold = BigUint::from((10_000.0 + input.min_spread_bps) as u64);
     let mut anchors: Vec<Vec<JointSeed>> = Vec::new();
-    let mut anchor_index: FxHashMap<usize, usize> = FxHashMap::default();
+    let mut anchor_index: FxHashMap<u32, usize> = FxHashMap::default();
     let mut seed_keys: FxHashSet<(usize, usize)> =
         FxHashSet::with_capacity_and_hasher(input.signals.len() + 16, Default::default());
     let mut selected_pairs = 0usize;
@@ -1659,8 +2178,8 @@ where
             continue;
         };
         let (buy, sell) = (&edges[b], &edges[s]);
-        if token_names[buy.to] != signal.token
-            || token_names[sell.from] != signal.token
+        if token_names[buy.to as usize] != signal.token
+            || token_names[sell.from as usize] != signal.token
             || (!input.allow_repeated_pools && buy.pool == sell.pool)
         {
             return Err(Error::from_reason("invalid directed price signal"));
@@ -1708,10 +2227,10 @@ where
     let tokens_len = token_names.len();
 
     let graph = JointGraph {
-        edges,
+        edges: &edges,
         bigint_words: &bigint_words,
-        outgoing,
-        incoming,
+        outgoing: &outgoing,
+        incoming: &incoming,
         anchors,
         can_start,
         max_hops: input.max_hops as usize,
@@ -1733,7 +2252,1102 @@ where
         input.threads,
         input.memory_limit_bytes,
         &mut stats,
+        None,
         emit,
     )?;
     Ok(stats)
+}
+
+#[inline]
+fn edge_word_len(edge: &JointEdge) -> usize {
+    (edge.rate_n.end - edge.rate_n.start) as usize
+        + (edge.rate_d.end - edge.rate_d.start) as usize
+        + (edge.val_n.end - edge.val_n.start) as usize
+        + (edge.val_d.end - edge.val_d.start) as usize
+}
+
+fn sorted_remove_u32(vec: &mut Vec<u32>, value: u32) {
+    if let Ok(pos) = vec.binary_search(&value) {
+        vec.remove(pos);
+    }
+}
+
+fn sorted_insert_u32(vec: &mut Vec<u32>, value: u32) {
+    if let Err(pos) = vec.binary_search(&value) {
+        vec.insert(pos, value);
+    }
+}
+
+/// Persistent incremental joint-DFS graph session across consecutive blocks.
+/// Keeps edges, bigint arena, per-token adjacency, top-K hop selection, CSR arrays,
+/// and worker search buffers resident in Rust so steady-state blocks only recompute
+/// touched tokens instead of repacking and resorting the entire graph.
+pub(super) struct JointSessionState {
+    valid: bool,
+    edges: Vec<JointEdge>,
+    bigint_words: Vec<u32>,
+    live_words: usize,
+    token_names: Vec<String>,
+    pools_len: usize,
+    hop_tokens_per_step: usize,
+    all_out: Vec<Vec<u32>>,
+    all_in: Vec<Vec<u32>>,
+    sel_out: Vec<Vec<u32>>,
+    sel_in: Vec<Vec<u32>>,
+    forward_selected: Vec<bool>,
+    reverse_selected: Vec<bool>,
+    fwd_count: usize,
+    rev_count: usize,
+    outgoing_csr: CsrAdj,
+    incoming_csr: CsrAdj,
+    stamp: Vec<u32>,
+    stamp_gen: u32,
+    slot: Vec<usize>,
+    groups: Vec<HopNeighbor>,
+    worker_states: Vec<WorkerSearchState>,
+}
+
+impl JointSessionState {
+    pub(super) fn new() -> Self {
+        Self {
+            valid: false,
+            edges: Vec::new(),
+            bigint_words: Vec::new(),
+            live_words: 0,
+            token_names: Vec::new(),
+            pools_len: 0,
+            hop_tokens_per_step: 0,
+            all_out: Vec::new(),
+            all_in: Vec::new(),
+            sel_out: Vec::new(),
+            sel_in: Vec::new(),
+            forward_selected: Vec::new(),
+            reverse_selected: Vec::new(),
+            fwd_count: 0,
+            rev_count: 0,
+            outgoing_csr: CsrAdj::default(),
+            incoming_csr: CsrAdj::default(),
+            stamp: Vec::new(),
+            stamp_gen: 0,
+            slot: Vec::new(),
+            groups: Vec::new(),
+            worker_states: Vec::new(),
+        }
+    }
+
+    fn next_stamp(&mut self) -> u32 {
+        self.stamp_gen = self.stamp_gen.wrapping_add(1);
+        if self.stamp_gen == 0 {
+            self.stamp.fill(0);
+            self.stamp_gen = 1;
+        }
+        self.stamp_gen
+    }
+
+    fn recompute_token_dir(&mut self, root: usize, rev: bool) {
+        let limit = self.hop_tokens_per_step;
+        let cur_stamp = self.next_stamp();
+        let (all_ids, prev_sel, selected, selected_count) = if rev {
+            (
+                &self.all_in[root],
+                &mut self.sel_in[root],
+                &mut self.reverse_selected,
+                &mut self.rev_count,
+            )
+        } else {
+            (
+                &self.all_out[root],
+                &mut self.sel_out[root],
+                &mut self.forward_selected,
+                &mut self.fwd_count,
+            )
+        };
+
+        for &old_id in prev_sel.iter() {
+            let idx = old_id as usize;
+            if selected[idx] {
+                selected[idx] = false;
+                *selected_count -= 1;
+            }
+        }
+        prev_sel.clear();
+
+        if all_ids.is_empty() {
+            return;
+        }
+        if limit == 0 {
+            for &id in all_ids.iter() {
+                let idx = id as usize;
+                if self.edges[idx].has_value {
+                    selected[idx] = true;
+                    *selected_count += 1;
+                    prev_sel.push(id);
+                }
+            }
+            return;
+        }
+
+        let bigint_words = &self.bigint_words;
+        let token_names = &self.token_names;
+        self.groups.clear();
+        for &id in all_ids.iter() {
+            let idx = id as usize;
+            let e = &self.edges[idx];
+            if !e.has_value {
+                continue;
+            }
+            let vf = e.val_float;
+            let neighbor = if rev { e.from } else { e.to } as usize;
+            if self.stamp[neighbor] != cur_stamp {
+                self.stamp[neighbor] = cur_stamp;
+                self.slot[neighbor] = self.groups.len();
+                self.groups.push(HopNeighbor {
+                    neighbor,
+                    val_n: e.val_n,
+                    val_d: e.val_d,
+                    val_float: vf,
+                    ids: vec![idx],
+                });
+            } else {
+                let group = &mut self.groups[self.slot[neighbor]];
+                group.ids.push(idx);
+                let mut better = false;
+                if vf.is_finite() && group.val_float.is_finite() {
+                    let diff = vf - group.val_float;
+                    let tol = (vf + group.val_float) * 1e-11;
+                    if diff > tol {
+                        better = true;
+                    } else if diff >= -tol {
+                        better = (e.val_n.load(bigint_words) * group.val_d.load(bigint_words))
+                            > (group.val_n.load(bigint_words) * e.val_d.load(bigint_words));
+                    }
+                } else {
+                    better = (e.val_n.load(bigint_words) * group.val_d.load(bigint_words))
+                        > (group.val_n.load(bigint_words) * e.val_d.load(bigint_words));
+                }
+                if better {
+                    group.val_n = e.val_n;
+                    group.val_d = e.val_d;
+                    group.val_float = vf;
+                }
+            }
+        }
+
+        if self.groups.is_empty() {
+            return;
+        }
+
+        if self.groups.len() <= limit {
+            for group in &self.groups {
+                for &idx in &group.ids {
+                    if !selected[idx] {
+                        selected[idx] = true;
+                        *selected_count += 1;
+                    }
+                }
+            }
+        } else {
+            self.groups.sort_by(|left, right| {
+                if left.val_float.is_finite() && right.val_float.is_finite() {
+                    let diff = left.val_float - right.val_float;
+                    let tol = (left.val_float + right.val_float) * 1e-11;
+                    if diff > tol {
+                        return std::cmp::Ordering::Less;
+                    }
+                    if diff < -tol {
+                        return std::cmp::Ordering::Greater;
+                    }
+                }
+                let l = left.val_n.load(bigint_words) * right.val_d.load(bigint_words);
+                let r = right.val_n.load(bigint_words) * left.val_d.load(bigint_words);
+                if l != r {
+                    return if l > r {
+                        std::cmp::Ordering::Less
+                    } else {
+                        std::cmp::Ordering::Greater
+                    };
+                }
+                token_names[left.neighbor].cmp(&token_names[right.neighbor])
+            });
+            for group in self.groups.iter().take(limit) {
+                for &idx in &group.ids {
+                    if !selected[idx] {
+                        selected[idx] = true;
+                        *selected_count += 1;
+                    }
+                }
+            }
+        }
+
+        // Preserve exact ascending edge-ID order inside prev_sel.
+        for &id in all_ids.iter() {
+            if selected[id as usize] {
+                prev_sel.push(id);
+            }
+        }
+    }
+
+    fn compact_arena_if_needed(&mut self, incoming_words: usize) {
+        let projected = self.bigint_words.len().saturating_add(incoming_words);
+        let needs_compact = projected > self.live_words.saturating_mul(2).saturating_add(262_144)
+            || projected >= (u32::MAX as usize / 2);
+        if !needs_compact {
+            return;
+        }
+        let mut compacted = Vec::with_capacity(self.live_words + incoming_words + 1024);
+        let copy_range = |src: &[u32], dst: &mut Vec<u32>, r: WordRange| -> WordRange {
+            let start = dst.len() as u32;
+            dst.extend_from_slice(&src[r.start as usize..r.end as usize]);
+            let end = dst.len() as u32;
+            WordRange { start, end }
+        };
+        for edge in &mut self.edges {
+            edge.rate_n = copy_range(&self.bigint_words, &mut compacted, edge.rate_n);
+            edge.rate_d = copy_range(&self.bigint_words, &mut compacted, edge.rate_d);
+            edge.val_n = copy_range(&self.bigint_words, &mut compacted, edge.val_n);
+            edge.val_d = copy_range(&self.bigint_words, &mut compacted, edge.val_d);
+        }
+        self.live_words = compacted.len();
+        self.bigint_words = compacted;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_search<F>(
+        &mut self,
+        signal_buys: &[u32],
+        signal_sells: &[u32],
+        funding_tokens: &[u32],
+        funding_empty: bool,
+        min_spread_bps: f64,
+        max_hops: f64,
+        allow_repeated_pools: bool,
+        allow_repeated_tokens: bool,
+        prefix_pruning_enabled: bool,
+        max_prefix_drawdown_bps: f64,
+        hop_tokens_raw: f64,
+        deadline_at_ms: f64,
+        threads: u32,
+        memory_limit_bytes: f64,
+        emit: F,
+    ) -> Result<EnumerationStats>
+    where
+        F: FnMut(&[usize], &BigUint, &BigUint) -> Result<()>,
+    {
+        let mut stats = EnumerationStats::new_joint_fields(
+            prefix_pruning_enabled,
+            max_prefix_drawdown_bps,
+            allow_repeated_tokens,
+            hop_tokens_raw,
+        );
+        stats.hop_token_forward_quotes = Some(self.fwd_count as f64);
+        stats.hop_token_reverse_quotes = Some(self.rev_count as f64);
+
+        let quote_count = self.edges.len();
+        let tokens_len = self.token_names.len();
+        let mut anchors: Vec<Vec<JointSeed>> = Vec::new();
+        let mut anchor_index: FxHashMap<u32, usize> = FxHashMap::default();
+        let mut seed_keys: FxHashSet<(usize, usize)> =
+            FxHashSet::with_capacity_and_hasher(signal_buys.len() + 16, Default::default());
+        let mut selected_pairs = 0usize;
+        for i in 0..signal_buys.len() {
+            if (i & 1023) == 0 && deadline_expired(deadline_at_ms) {
+                stats.deadline_hit = true;
+                stats.phase = "interrupted".into();
+                return Ok(stats);
+            }
+            let b = signal_buys[i] as usize;
+            let s = signal_sells[i] as usize;
+            if b >= quote_count || s >= quote_count {
+                return Err(Error::from_reason("compact joint signal index out of bounds"));
+            }
+            let (buy, sell) = (&self.edges[b], &self.edges[s]);
+            if !allow_repeated_tokens && (sell.from == sell.to || buy.from == buy.to) {
+                continue;
+            }
+            if !self.forward_selected[s] || !self.reverse_selected[b] {
+                continue;
+            }
+            if !seed_keys.insert((s, b)) {
+                continue;
+            }
+            selected_pairs += 1;
+            let idx = *anchor_index.entry(sell.from).or_insert_with(|| {
+                let next = anchors.len();
+                anchors.push(Vec::new());
+                next
+            });
+            anchors[idx].push(JointSeed { buy: b, sell: s });
+        }
+        stats.hop_signal_pairs_selected = Some(selected_pairs as f64);
+
+        let mut can_start = vec![false; tokens_len];
+        for &tid in funding_tokens {
+            let idx = tid as usize;
+            if idx < tokens_len {
+                can_start[idx] = true;
+            }
+        }
+        if funding_empty || anchors.is_empty() {
+            stats.phase = "complete".into();
+            return Ok(stats);
+        }
+
+        stats.phase = "joint".into();
+        let threshold = BigUint::from((10_000.0 + min_spread_bps) as u64);
+        let prefix_floor_u64 = (10_000.0 - max_prefix_drawdown_bps) as u64;
+        let prefix_floor_float = prefix_floor_u64 as f64;
+        let graph = JointGraph {
+            edges: &self.edges,
+            bigint_words: &self.bigint_words,
+            outgoing: &self.outgoing_csr,
+            incoming: &self.incoming_csr,
+            anchors,
+            can_start,
+            max_hops: max_hops as usize,
+            threshold,
+            spread_reject_bound: (10_000.0 + min_spread_bps) * 0.999999,
+            prefix_floor: BigUint::from(prefix_floor_u64),
+            prefix_accept_bound: prefix_floor_float * 1.000001,
+            prefix_reject_bound: prefix_floor_float * 0.999999,
+            allow_repeated_pools,
+            allow_repeated_tokens,
+            prefix_pruning_enabled,
+            pools_len: self.pools_len,
+            tokens_len,
+            deadline_at_ms,
+        };
+
+        execute_joint_graph(
+            &graph,
+            threads,
+            memory_limit_bytes,
+            &mut stats,
+            Some(&mut self.worker_states),
+            emit,
+        )?;
+        Ok(stats)
+    }
+
+    pub(super) fn reset_and_enumerate<F>(
+        &mut self,
+        input: CompactJointInput,
+        emit: F,
+    ) -> Result<EnumerationStats>
+    where
+        F: FnMut(&[usize], &BigUint, &BigUint) -> Result<()>,
+    {
+        self.reset_and_enumerate_slices(
+            CompactJointSlices {
+                from: input.from.as_ref(),
+                to: input.to.as_ref(),
+                pool: input.pool.as_ref(),
+                has_value: input.has_value.as_ref(),
+                val_float: input.val_float.as_ref(),
+                quote_float: input.quote_float.as_ref(),
+                bigint_words: input.bigint_words.as_ref(),
+                bigint_offsets: input.bigint_offsets.as_ref(),
+                token_names: input.token_names,
+                pools_len: input.pools_len,
+                signal_buys: input.signal_buys.as_ref(),
+                signal_sells: input.signal_sells.as_ref(),
+                funding_tokens: input.funding_tokens.as_ref(),
+                funding_empty: input.funding_empty,
+                min_spread_bps: input.min_spread_bps,
+                max_hops: input.max_hops,
+                allow_repeated_pools: input.allow_repeated_pools,
+                allow_repeated_tokens: input.allow_repeated_tokens,
+                prefix_pruning_enabled: input.prefix_pruning_enabled,
+                max_prefix_drawdown_bps: input.max_prefix_drawdown_bps,
+                hop_tokens_per_step: input.hop_tokens_per_step,
+                deadline_at_ms: input.deadline_at_ms,
+                threads: input.threads,
+                memory_limit_bytes: input.memory_limit_bytes,
+            },
+            emit,
+        )
+    }
+
+    fn reset_and_enumerate_slices<F>(
+        &mut self,
+        input: CompactJointSlices<'_>,
+        emit: F,
+    ) -> Result<EnumerationStats>
+    where
+        F: FnMut(&[usize], &BigUint, &BigUint) -> Result<()>,
+    {
+        validate_joint_options(
+            input.hop_tokens_per_step,
+            input.min_spread_bps,
+            input.max_hops,
+            input.max_prefix_drawdown_bps,
+            input.threads,
+            input.memory_limit_bytes,
+        )?;
+        let allow_repeated_tokens = input.allow_repeated_tokens;
+        let hop_tokens_per_step = input.hop_tokens_per_step as usize;
+
+        if deadline_expired(input.deadline_at_ms) {
+            let mut stats = EnumerationStats::new_joint_fields(
+                input.prefix_pruning_enabled,
+                input.max_prefix_drawdown_bps,
+                allow_repeated_tokens,
+                input.hop_tokens_per_step,
+            );
+            stats.deadline_hit = true;
+            stats.phase = "interrupted".into();
+            return Ok(stats);
+        }
+
+        let from_slice = input.from;
+        let to_slice = input.to;
+        let pool_slice = input.pool;
+        let has_value_slice = input.has_value;
+        let val_float_slice = input.val_float;
+        let quote_float_slice = input.quote_float;
+        let bigint_words = input.bigint_words;
+        let bigint_offsets = input.bigint_offsets;
+        let signal_buys = input.signal_buys;
+        let signal_sells = input.signal_sells;
+        let funding_tokens = input.funding_tokens;
+
+        let quote_count = from_slice.len();
+        let tokens_len = input.token_names.len();
+        let pools_len = input.pools_len as usize;
+        if to_slice.len() != quote_count
+            || pool_slice.len() != quote_count
+            || has_value_slice.len() != quote_count
+            || val_float_slice.len() != quote_count
+            || quote_float_slice.len() != quote_count
+            || bigint_offsets.len() != quote_count * 4 + 1
+            || signal_buys.len() != signal_sells.len()
+        {
+            return Err(Error::from_reason("malformed compact joint enumeration input"));
+        }
+
+        let words_len = bigint_words.len();
+        let mut new_edges = Vec::with_capacity(quote_count);
+        let mut live_words = 0usize;
+        for i in 0..quote_count {
+            let from = from_slice[i];
+            let to = to_slice[i];
+            let pool = pool_slice[i];
+            if (from as usize) >= tokens_len
+                || (to as usize) >= tokens_len
+                || (pool as usize) >= pools_len
+            {
+                return Err(Error::from_reason("compact joint edge index out of bounds"));
+            }
+            let base = i * 4;
+            let o0 = bigint_offsets[base];
+            let o1 = bigint_offsets[base + 1];
+            let o2 = bigint_offsets[base + 2];
+            let o3 = bigint_offsets[base + 3];
+            let o4 = bigint_offsets[base + 4];
+            if o0 > o1 || o1 > o2 || o2 > o3 || o3 > o4 || (o4 as usize) > words_len {
+                return Err(Error::from_reason("compact joint bigint offsets out of bounds"));
+            }
+            let has_value = has_value_slice[i] != 0;
+            let vf = if has_value { val_float_slice[i] } else { 1.0 };
+            let qf = quote_float_slice[i];
+            let edge = JointEdge {
+                from,
+                to,
+                pool,
+                has_value,
+                rate_n: WordRange { start: o0, end: o1 },
+                rate_d: WordRange { start: o1, end: o2 },
+                val_n: WordRange { start: o2, end: o3 },
+                val_d: WordRange { start: o3, end: o4 },
+                val_float: vf,
+                val_exact_only: has_value && (!vf.is_finite() || vf <= 0.0),
+                quote_float: qf,
+                quote_exact_only: !qf.is_finite() || qf <= 0.0,
+            };
+            live_words += edge_word_len(&edge);
+            new_edges.push(edge);
+        }
+
+        // Validation complete — commit session state atomically.
+        self.valid = false;
+        self.edges = new_edges;
+        self.bigint_words.clear();
+        self.bigint_words.extend_from_slice(bigint_words);
+        self.live_words = live_words;
+        self.token_names = input.token_names;
+        self.pools_len = pools_len;
+        self.hop_tokens_per_step = hop_tokens_per_step;
+
+        self.all_out.clear();
+        self.all_out.resize_with(tokens_len, Vec::new);
+        self.all_in.clear();
+        self.all_in.resize_with(tokens_len, Vec::new);
+        for (id, e) in self.edges.iter().enumerate() {
+            self.all_out[e.from as usize].push(id as u32);
+            self.all_in[e.to as usize].push(id as u32);
+        }
+
+        let (forward_selected, reverse_selected, fwd_count, rev_count) = select_top_hop_tokens(
+            &self.edges,
+            &self.bigint_words,
+            &self.token_names,
+            hop_tokens_per_step,
+        );
+        self.forward_selected = forward_selected;
+        self.reverse_selected = reverse_selected;
+        self.fwd_count = fwd_count;
+        self.rev_count = rev_count;
+
+        self.sel_out.clear();
+        self.sel_out.resize_with(tokens_len, Vec::new);
+        self.sel_in.clear();
+        self.sel_in.resize_with(tokens_len, Vec::new);
+        for (id, e) in self.edges.iter().enumerate() {
+            if self.forward_selected[id] {
+                self.sel_out[e.from as usize].push(id as u32);
+            }
+            if self.reverse_selected[id] {
+                self.sel_in[e.to as usize].push(id as u32);
+            }
+        }
+
+        self.stamp.clear();
+        self.stamp.resize(tokens_len, 0);
+        self.stamp_gen = 0;
+        self.slot.clear();
+        self.slot.resize(tokens_len, 0);
+
+        self.outgoing_csr
+            .rebuild_from_selected(&self.edges, &self.sel_out, false);
+        self.incoming_csr
+            .rebuild_from_selected(&self.edges, &self.sel_in, true);
+        self.valid = true;
+
+        self.run_search(
+            signal_buys,
+            signal_sells,
+            funding_tokens,
+            input.funding_empty,
+            input.min_spread_bps,
+            input.max_hops,
+            input.allow_repeated_pools,
+            allow_repeated_tokens,
+            input.prefix_pruning_enabled,
+            input.max_prefix_drawdown_bps,
+            input.hop_tokens_per_step,
+            input.deadline_at_ms,
+            input.threads,
+            input.memory_limit_bytes,
+            emit,
+        )
+    }
+
+    pub(super) fn update_and_enumerate<F>(
+        &mut self,
+        delta: CompactJointDeltaInput,
+        emit: F,
+    ) -> Result<EnumerationStats>
+    where
+        F: FnMut(&[usize], &BigUint, &BigUint) -> Result<()>,
+    {
+        self.update_and_enumerate_slices(
+            CompactJointDeltaSlices {
+                indices: delta.indices.as_ref(),
+                from: delta.from.as_ref(),
+                to: delta.to.as_ref(),
+                pool: delta.pool.as_ref(),
+                has_value: delta.has_value.as_ref(),
+                val_float: delta.val_float.as_ref(),
+                quote_float: delta.quote_float.as_ref(),
+                bigint_words: delta.bigint_words.as_ref(),
+                bigint_offsets: delta.bigint_offsets.as_ref(),
+                new_token_names: delta.new_token_names,
+                pools_len: delta.pools_len,
+                signal_buys: delta.signal_buys.as_ref(),
+                signal_sells: delta.signal_sells.as_ref(),
+                funding_tokens: delta.funding_tokens.as_ref(),
+                funding_empty: delta.funding_empty,
+                min_spread_bps: delta.min_spread_bps,
+                max_hops: delta.max_hops,
+                allow_repeated_pools: delta.allow_repeated_pools,
+                allow_repeated_tokens: delta.allow_repeated_tokens,
+                prefix_pruning_enabled: delta.prefix_pruning_enabled,
+                max_prefix_drawdown_bps: delta.max_prefix_drawdown_bps,
+                hop_tokens_per_step: delta.hop_tokens_per_step,
+                deadline_at_ms: delta.deadline_at_ms,
+                threads: delta.threads,
+                memory_limit_bytes: delta.memory_limit_bytes,
+            },
+            emit,
+        )
+    }
+
+    fn update_and_enumerate_slices<F>(
+        &mut self,
+        delta: CompactJointDeltaSlices<'_>,
+        emit: F,
+    ) -> Result<EnumerationStats>
+    where
+        F: FnMut(&[usize], &BigUint, &BigUint) -> Result<()>,
+    {
+        if !self.valid {
+            return Err(Error::from_reason(
+                "joint graph session must be initialized with reset before update",
+            ));
+        }
+        validate_joint_options(
+            delta.hop_tokens_per_step,
+            delta.min_spread_bps,
+            delta.max_hops,
+            delta.max_prefix_drawdown_bps,
+            delta.threads,
+            delta.memory_limit_bytes,
+        )?;
+        let allow_repeated_tokens = delta.allow_repeated_tokens;
+        let hop_tokens_per_step = delta.hop_tokens_per_step as usize;
+
+        if deadline_expired(delta.deadline_at_ms) {
+            let mut stats = EnumerationStats::new_joint_fields(
+                delta.prefix_pruning_enabled,
+                delta.max_prefix_drawdown_bps,
+                allow_repeated_tokens,
+                delta.hop_tokens_per_step,
+            );
+            stats.deadline_hit = true;
+            stats.phase = "interrupted".into();
+            return Ok(stats);
+        }
+
+        let indices = delta.indices;
+        let from_slice = delta.from;
+        let to_slice = delta.to;
+        let pool_slice = delta.pool;
+        let has_value_slice = delta.has_value;
+        let val_float_slice = delta.val_float;
+        let quote_float_slice = delta.quote_float;
+        let bigint_words = delta.bigint_words;
+        let bigint_offsets = delta.bigint_offsets;
+        let signal_buys = delta.signal_buys;
+        let signal_sells = delta.signal_sells;
+        let funding_tokens = delta.funding_tokens;
+
+        let delta_count = indices.len();
+        let quote_count = self.edges.len();
+        let new_tokens_len = self.token_names.len() + delta.new_token_names.len();
+        let new_pools_len = (delta.pools_len as usize).max(self.pools_len);
+        if from_slice.len() != delta_count
+            || to_slice.len() != delta_count
+            || pool_slice.len() != delta_count
+            || has_value_slice.len() != delta_count
+            || val_float_slice.len() != delta_count
+            || quote_float_slice.len() != delta_count
+            || bigint_offsets.len() != delta_count * 4 + 1
+            || signal_buys.len() != signal_sells.len()
+        {
+            return Err(Error::from_reason("malformed compact joint delta input"));
+        }
+
+        let words_len = bigint_words.len();
+        for i in 0..delta_count {
+            let idx = indices[i] as usize;
+            let from = from_slice[i] as usize;
+            let to = to_slice[i] as usize;
+            let pool = pool_slice[i] as usize;
+            if idx >= quote_count
+                || from >= new_tokens_len
+                || to >= new_tokens_len
+                || pool >= new_pools_len
+            {
+                return Err(Error::from_reason("compact joint delta index out of bounds"));
+            }
+            let base = i * 4;
+            let o0 = bigint_offsets[base];
+            let o1 = bigint_offsets[base + 1];
+            let o2 = bigint_offsets[base + 2];
+            let o3 = bigint_offsets[base + 3];
+            let o4 = bigint_offsets[base + 4];
+            if o0 > o1 || o1 > o2 || o2 > o3 || o3 > o4 || (o4 as usize) > words_len {
+                return Err(Error::from_reason(
+                    "compact joint delta bigint offsets out of bounds",
+                ));
+            }
+        }
+
+        // Validation complete — apply delta in place.
+        self.valid = false;
+        if !delta.new_token_names.is_empty() {
+            self.token_names.extend(delta.new_token_names);
+            self.all_out.resize_with(new_tokens_len, Vec::new);
+            self.all_in.resize_with(new_tokens_len, Vec::new);
+            self.sel_out.resize_with(new_tokens_len, Vec::new);
+            self.sel_in.resize_with(new_tokens_len, Vec::new);
+            self.stamp.resize(new_tokens_len, 0);
+            self.slot.resize(new_tokens_len, 0);
+        }
+        self.pools_len = new_pools_len;
+
+        if !bigint_words.is_empty() {
+            self.compact_arena_if_needed(bigint_words.len());
+        }
+        let word_base = self.bigint_words.len() as u32;
+        self.bigint_words.extend_from_slice(bigint_words);
+
+        let hop_changed = self.hop_tokens_per_step != hop_tokens_per_step;
+        self.hop_tokens_per_step = hop_tokens_per_step;
+
+        let mut dirty_out: FxHashSet<usize> = FxHashSet::default();
+        let mut dirty_in: FxHashSet<usize> = FxHashSet::default();
+
+        for i in 0..delta_count {
+            let idx = indices[i] as usize;
+            let id_u32 = idx as u32;
+            let old = self.edges[idx];
+            self.live_words = self.live_words.saturating_sub(edge_word_len(&old));
+
+            let from = from_slice[i];
+            let to = to_slice[i];
+            let pool = pool_slice[i];
+            let base = i * 4;
+            let o0 = word_base + bigint_offsets[base];
+            let o1 = word_base + bigint_offsets[base + 1];
+            let o2 = word_base + bigint_offsets[base + 2];
+            let o3 = word_base + bigint_offsets[base + 3];
+            let o4 = word_base + bigint_offsets[base + 4];
+            let has_value = has_value_slice[i] != 0;
+            let vf = if has_value { val_float_slice[i] } else { 1.0 };
+            let qf = quote_float_slice[i];
+
+            let next = JointEdge {
+                from,
+                to,
+                pool,
+                has_value,
+                rate_n: WordRange { start: o0, end: o1 },
+                rate_d: WordRange { start: o1, end: o2 },
+                val_n: WordRange { start: o2, end: o3 },
+                val_d: WordRange { start: o3, end: o4 },
+                val_float: vf,
+                val_exact_only: has_value && (!vf.is_finite() || vf <= 0.0),
+                quote_float: qf,
+                quote_exact_only: !qf.is_finite() || qf <= 0.0,
+            };
+            self.live_words += edge_word_len(&next);
+            self.edges[idx] = next;
+
+            if old.from != from {
+                sorted_remove_u32(&mut self.all_out[old.from as usize], id_u32);
+                sorted_insert_u32(&mut self.all_out[from as usize], id_u32);
+                if self.forward_selected[idx] {
+                    self.forward_selected[idx] = false;
+                    self.fwd_count -= 1;
+                    sorted_remove_u32(&mut self.sel_out[old.from as usize], id_u32);
+                }
+                dirty_out.insert(old.from as usize);
+            }
+            if old.to != to {
+                sorted_remove_u32(&mut self.all_in[old.to as usize], id_u32);
+                sorted_insert_u32(&mut self.all_in[to as usize], id_u32);
+                if self.reverse_selected[idx] {
+                    self.reverse_selected[idx] = false;
+                    self.rev_count -= 1;
+                    sorted_remove_u32(&mut self.sel_in[old.to as usize], id_u32);
+                }
+                dirty_in.insert(old.to as usize);
+            }
+            dirty_out.insert(from as usize);
+            dirty_in.insert(to as usize);
+        }
+
+        if hop_changed {
+            for tok in 0..self.token_names.len() {
+                self.recompute_token_dir(tok, false);
+                self.recompute_token_dir(tok, true);
+            }
+            self.outgoing_csr
+                .rebuild_from_selected(&self.edges, &self.sel_out, false);
+            self.incoming_csr
+                .rebuild_from_selected(&self.edges, &self.sel_in, true);
+        } else {
+            if !dirty_out.is_empty() {
+                for tok in dirty_out {
+                    self.recompute_token_dir(tok, false);
+                }
+                self.outgoing_csr
+                    .rebuild_from_selected(&self.edges, &self.sel_out, false);
+            }
+            if !dirty_in.is_empty() {
+                for tok in dirty_in {
+                    self.recompute_token_dir(tok, true);
+                }
+                self.incoming_csr
+                    .rebuild_from_selected(&self.edges, &self.sel_in, true);
+            }
+        }
+        self.valid = true;
+
+        self.run_search(
+            signal_buys,
+            signal_sells,
+            funding_tokens,
+            delta.funding_empty,
+            delta.min_spread_bps,
+            delta.max_hops,
+            delta.allow_repeated_pools,
+            allow_repeated_tokens,
+            delta.prefix_pruning_enabled,
+            delta.max_prefix_drawdown_bps,
+            delta.hop_tokens_per_step,
+            delta.deadline_at_ms,
+            delta.threads,
+            delta.memory_limit_bytes,
+            emit,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pack_u32_words(vals: &[(u32, u32, Option<(u32, u32)>)]) -> (Vec<u32>, Vec<u32>) {
+        let mut words = Vec::new();
+        let mut offsets = Vec::with_capacity(vals.len() * 4 + 1);
+        for &(rn, rd, v) in vals {
+            offsets.push(words.len() as u32);
+            words.push(rn);
+            offsets.push(words.len() as u32);
+            words.push(rd);
+            offsets.push(words.len() as u32);
+            if let Some((vn, vd)) = v {
+                words.push(vn);
+                offsets.push(words.len() as u32);
+                words.push(vd);
+            } else {
+                offsets.push(words.len() as u32);
+            }
+        }
+        offsets.push(words.len() as u32);
+        (words, offsets)
+    }
+
+    struct OwnedCompact {
+        from: Vec<u32>,
+        to: Vec<u32>,
+        pool: Vec<u32>,
+        has_value: Vec<u8>,
+        val_float: Vec<f64>,
+        quote_float: Vec<f64>,
+        words: Vec<u32>,
+        offsets: Vec<u32>,
+        token_names: Vec<String>,
+        pools_len: u32,
+        signal_buys: Vec<u32>,
+        signal_sells: Vec<u32>,
+        funding: Vec<u32>,
+        hop: f64,
+        threads: u32,
+    }
+
+    impl OwnedCompact {
+        fn new(
+            edges: &[(u32, u32, u32, u32, u32, Option<(u32, u32)>)],
+            token_names: &[&str],
+            pools_len: u32,
+            sigs: &[(u32, u32)],
+            funding: &[u32],
+            hop: f64,
+            threads: u32,
+        ) -> Self {
+            let word_specs: Vec<_> = edges.iter().map(|e| (e.3, e.4, e.5)).collect();
+            let (words, offsets) = pack_u32_words(&word_specs);
+            Self {
+                from: edges.iter().map(|e| e.0).collect(),
+                to: edges.iter().map(|e| e.1).collect(),
+                pool: edges.iter().map(|e| e.2).collect(),
+                has_value: edges.iter().map(|e| u8::from(e.5.is_some())).collect(),
+                val_float: edges
+                    .iter()
+                    .map(|e| match e.5 {
+                        Some((n, d)) => n as f64 / d as f64,
+                        None => 1.0,
+                    })
+                    .collect(),
+                quote_float: edges.iter().map(|e| e.3 as f64 / e.4 as f64).collect(),
+                words,
+                offsets,
+                token_names: token_names.iter().map(|s| (*s).to_owned()).collect(),
+                pools_len,
+                signal_buys: sigs.iter().map(|s| s.0).collect(),
+                signal_sells: sigs.iter().map(|s| s.1).collect(),
+                funding: funding.to_vec(),
+                hop,
+                threads,
+            }
+        }
+
+        fn as_slices(&self) -> CompactJointSlices<'_> {
+            CompactJointSlices {
+                from: &self.from,
+                to: &self.to,
+                pool: &self.pool,
+                has_value: &self.has_value,
+                val_float: &self.val_float,
+                quote_float: &self.quote_float,
+                bigint_words: &self.words,
+                bigint_offsets: &self.offsets,
+                token_names: self.token_names.clone(),
+                pools_len: self.pools_len,
+                signal_buys: &self.signal_buys,
+                signal_sells: &self.signal_sells,
+                funding_tokens: &self.funding,
+                funding_empty: self.funding.is_empty(),
+                min_spread_bps: 10.0,
+                max_hops: 4.0,
+                allow_repeated_pools: false,
+                allow_repeated_tokens: true,
+                prefix_pruning_enabled: true,
+                max_prefix_drawdown_bps: 100.0,
+                hop_tokens_per_step: self.hop,
+                deadline_at_ms: f64::INFINITY,
+                threads: self.threads,
+                memory_limit_bytes: 512.0 * 1024.0 * 1024.0,
+            }
+        }
+    }
+
+    #[test]
+    fn session_incremental_deltas_and_seed_chunks_match_one_shot_bit_for_bit() {
+        let tokens = ["f", "a", "b", "c", "d", "e"];
+        let mut edges: Vec<(u32, u32, u32, u32, u32, Option<(u32, u32)>)> = vec![
+            (0, 1, 0, 105, 100, Some((105, 100))),
+            (1, 2, 1, 104, 100, Some((104, 100))),
+            (2, 0, 2, 103, 100, Some((103, 100))),
+            (0, 3, 3, 102, 100, Some((102, 100))),
+            (3, 2, 4, 106, 100, Some((106, 100))),
+            (1, 4, 5, 101, 100, Some((101, 100))),
+            (4, 0, 6, 108, 100, Some((108, 100))),
+            (0, 5, 7, 99, 100, Some((99, 100))),
+            (5, 0, 8, 115, 100, Some((115, 100))),
+            (2, 3, 9, 101, 100, Some((101, 100))),
+            (3, 0, 10, 107, 100, Some((107, 100))),
+            (4, 2, 11, 103, 100, None),
+        ];
+        let sigs = vec![(2, 0), (6, 0), (8, 0), (10, 0), (2, 3), (6, 3), (10, 3), (8, 7)];
+        let funding = [0u32, 1, 2];
+
+        let mut session = JointSessionState::new();
+        for threads in [1u32, 4] {
+            let owned_exp = OwnedCompact::new(&edges, &tokens, 12, &sigs, &funding, 2.0, 1);
+            let mut expected = Vec::new();
+            let exp_stats = enumerate_joint_compact_slices(owned_exp.as_slices(), |path, n, d| {
+                expected.push((path.to_vec(), n.clone(), d.clone()));
+                Ok(())
+            })
+            .unwrap();
+            let owned_act = OwnedCompact::new(&edges, &tokens, 12, &sigs, &funding, 2.0, threads);
+            let mut actual = Vec::new();
+            let act_stats = session
+                .reset_and_enumerate_slices(owned_act.as_slices(), |path, n, d| {
+                    actual.push((path.to_vec(), n.clone(), d.clone()));
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(actual, expected);
+            assert_eq!(act_stats, exp_stats);
+        }
+
+        let mutations: Vec<(Vec<(usize, (u32, u32, u32, u32, u32, Option<(u32, u32)>))>, f64)> = vec![
+            (
+                vec![
+                    (0, (0, 1, 0, 112, 100, Some((112, 100)))),
+                    (7, (0, 5, 7, 109, 100, Some((109, 100)))),
+                    (11, (4, 2, 11, 110, 100, Some((110, 100)))),
+                ],
+                2.0,
+            ),
+            (
+                vec![
+                    (5, (1, 3, 5, 107, 100, Some((107, 100)))),
+                    (1, (1, 2, 1, 95, 100, None)),
+                ],
+                2.0,
+            ),
+            (
+                vec![(2, (2, 0, 2, 120, 100, Some((120, 100))))],
+                3.0,
+            ),
+            (vec![], 0.0),
+        ];
+
+        let sig_buys: Vec<u32> = sigs.iter().map(|s| s.0).collect();
+        let sig_sells: Vec<u32> = sigs.iter().map(|s| s.1).collect();
+        for (updates, hop) in mutations {
+            let mut d_indices = Vec::new();
+            let mut d_from = Vec::new();
+            let mut d_to = Vec::new();
+            let mut d_pool = Vec::new();
+            let mut d_has_val = Vec::new();
+            let mut d_val_f = Vec::new();
+            let mut d_q_f = Vec::new();
+            let mut word_specs = Vec::new();
+            for (idx, e) in updates {
+                edges[idx] = e;
+                d_indices.push(idx as u32);
+                d_from.push(e.0);
+                d_to.push(e.1);
+                d_pool.push(e.2);
+                d_has_val.push(u8::from(e.5.is_some()));
+                d_val_f.push(match e.5 {
+                    Some((n, d)) => n as f64 / d as f64,
+                    None => 1.0,
+                });
+                d_q_f.push(e.3 as f64 / e.4 as f64);
+                word_specs.push((e.3, e.4, e.5));
+            }
+            let (words, offsets) = pack_u32_words(&word_specs);
+            let delta = CompactJointDeltaSlices {
+                indices: &d_indices,
+                from: &d_from,
+                to: &d_to,
+                pool: &d_pool,
+                has_value: &d_has_val,
+                val_float: &d_val_f,
+                quote_float: &d_q_f,
+                bigint_words: &words,
+                bigint_offsets: &offsets,
+                new_token_names: Vec::new(),
+                pools_len: 12,
+                signal_buys: &sig_buys,
+                signal_sells: &sig_sells,
+                funding_tokens: &funding,
+                funding_empty: false,
+                min_spread_bps: 10.0,
+                max_hops: 4.0,
+                allow_repeated_pools: false,
+                allow_repeated_tokens: true,
+                prefix_pruning_enabled: true,
+                max_prefix_drawdown_bps: 100.0,
+                hop_tokens_per_step: hop,
+                deadline_at_ms: f64::INFINITY,
+                threads: 4,
+                memory_limit_bytes: 512.0 * 1024.0 * 1024.0,
+            };
+
+            let owned_exp = OwnedCompact::new(&edges, &tokens, 12, &sigs, &funding, hop, 1);
+            let mut expected = Vec::new();
+            let exp_stats = enumerate_joint_compact_slices(owned_exp.as_slices(), |path, n, d| {
+                expected.push((path.to_vec(), n.clone(), d.clone()));
+                Ok(())
+            })
+            .unwrap();
+            let mut actual = Vec::new();
+            let act_stats = session
+                .update_and_enumerate_slices(delta, |path, n, d| {
+                    actual.push((path.to_vec(), n.clone(), d.clone()));
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(actual, expected);
+            assert_eq!(act_stats, exp_stats);
+        }
+    }
 }

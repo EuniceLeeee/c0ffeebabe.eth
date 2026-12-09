@@ -376,6 +376,7 @@ export class EthSimulateV1Simulator {
     }>;
     timer: ReturnType<typeof setTimeout> | null;
   }>();
+  private cachedStartupTemplate?: { readonly key: string; readonly saved: EthSimulateV1ExecutionInput };
   constructor(
     private readonly rpcUrl: string,
     readonly executor: string,
@@ -1126,8 +1127,23 @@ export class EthSimulateV1Simulator {
       1,
       Math.min(STARTUP_BATCH_MAX_CALLS_PER_SIM, Number(context.header.gasLimit / TX_GAS)),
     );
-    const templateSaved = batchQueue.length > 0
-      ? buildEthSimulateV1ExecutionInput({
+    let templateSaved: EthSimulateV1ExecutionInput | undefined;
+    if (batchQueue.length > 0) {
+      const templateKey = [
+        context.source.number,
+        context.source.hash.toLowerCase(),
+        context.source.generation,
+        context.header.hash.toLowerCase(),
+        context.header.parentHash.toLowerCase(),
+        context.header.timestamp,
+        context.header.baseFeePerGas?.toString() ?? "",
+        context.header.gasUsed.toString(),
+        context.header.gasLimit.toString(),
+      ].join(":");
+      if (this.cachedStartupTemplate?.key === templateKey) {
+        templateSaved = this.cachedStartupTemplate.saved;
+      } else {
+        templateSaved = buildEthSimulateV1ExecutionInput({
           source: context.source,
           header: context.header,
           executor: this.executor,
@@ -1135,8 +1151,10 @@ export class EthSimulateV1Simulator {
           profitToken: this.executor,
           scriptHex: "0x05",
           ...(this.executorRuntimeCode ? { executorRuntimeCode: this.executorRuntimeCode } : {}),
-        })
-      : undefined;
+        });
+        this.cachedStartupTemplate = { key: templateKey, saved: templateSaved };
+      }
+    }
 
     let itemsPerCall = Math.max(2, Math.min(STARTUP_BATCH_MAX_ITEMS_PER_CALL, initialItemsPerCall));
     const recorderCode = batchQueue.length > 0 ? buildBatchRecorderCode(this.executor, this.owner) : "";

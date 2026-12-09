@@ -212,7 +212,7 @@ function getCachedConversionIndex(edges: readonly TokenEdge[]): CachedConversion
 }
 
 export function scanBlockStateFromResolvedMids(input: {
-  edges: TokenEdge[];
+  edges: readonly TokenEdge[];
   sourceBlock: number;
   swapTouched: Set<string> | null;
   cfg: BlockScanCoreConfig;
@@ -227,6 +227,8 @@ export function scanBlockStateFromResolvedMids(input: {
    * different funded rotation merely to refill their own ranked slot. */
   rankedRouteEligible?: (edges: readonly TokenEdge[], opportunity: BlockScanOpportunity) => boolean;
   edgeEligible?: (edge: TokenEdge) => boolean;
+  /** Optional precomputed set of excluded edge keys (avoids re-hashing blockScanEdgeKey per edge). */
+  excludedEdgeKeys?: ReadonlySet<string>;
   /** Excludes run-local reverted instances from both effective marks and routes. */
   poolRevertExcludedEdge?: (edge: TokenEdge) => boolean;
   captureCoarseEnumeration?: boolean;
@@ -247,6 +249,7 @@ export function scanBlockStateFromResolvedMids(input: {
     const { allConversion, keys, byId } = cachedConversion;
     const hasPoolRevertFilter = input.poolRevertExcludedEdge !== undefined;
     const hasEdgeEligibleFilter = input.edgeEligible !== undefined;
+    const preExcluded = input.excludedEdgeKeys;
     let excludedIds: Set<string> | undefined;
     let poolRevertExcludedIds: Set<string> | undefined;
     if (hasPoolRevertFilter || hasEdgeEligibleFilter) {
@@ -254,16 +257,23 @@ export function scanBlockStateFromResolvedMids(input: {
       const checkEligible = input.edgeEligible;
       for (let i = 0; i < allConversion.length; i++) {
         const edge = allConversion[i]!;
+        const key = keys[i]!;
         if (checkRevert !== undefined && checkRevert(edge)) {
-          const key = keys[i]!;
           if (input.mids.has(key)) poolRevertExcludedPriced = true;
           (poolRevertExcludedIds ??= new Set()).add(key);
           (excludedIds ??= new Set()).add(key);
           continue;
         }
-        if (checkEligible !== undefined && !checkEligible(edge)) {
-          (excludedIds ??= new Set()).add(keys[i]!);
+        if (
+          (preExcluded !== undefined && preExcluded.has(key)) ||
+          (checkEligible !== undefined && !checkEligible(edge))
+        ) {
+          (excludedIds ??= new Set()).add(key);
         }
+      }
+    } else if (preExcluded !== undefined && preExcluded.size > 0) {
+      for (const key of preExcluded) {
+        if (byId.has(key)) (excludedIds ??= new Set()).add(key);
       }
     }
     const excludedCount = excludedIds?.size ?? 0;
@@ -306,7 +316,12 @@ export function scanBlockStateFromResolvedMids(input: {
         continue;
       }
       poolViewEdges.push(edge);
-      if (!input.edgeEligible || input.edgeEligible(edge)) eligibleEdges.push(edge);
+      if (
+        (!input.excludedEdgeKeys || !input.excludedEdgeKeys.has(blockScanEdgeKey(edge))) &&
+        (!input.edgeEligible || input.edgeEligible(edge))
+      ) {
+        eligibleEdges.push(edge);
+      }
     }
     eligibleCount = eligibleEdges.length;
     edgesById = new Map(eligibleEdges.map(edge => [blockScanEdgeKey(edge), edge]));

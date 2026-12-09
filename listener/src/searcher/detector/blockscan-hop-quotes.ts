@@ -46,14 +46,20 @@ function compareQuotes(a: DfsQuote, b: DfsQuote): number {
   return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 }
 
+function validateSingleQuote(quote: DfsQuote): void {
+  if (quote.num <= 0n || quote.den <= 0n) throw new Error("invalid directed quote amount");
+  if (quote.value !== null && (quote.value.num <= 0n || quote.value.den <= 0n)) {
+    throw new Error("invalid quote value");
+  }
+}
+
 function validateQuotes(quotes: readonly DfsQuote[]): void {
   const ids = new Set<string>();
-  for (const quote of quotes) {
+  for (let i = 0; i < quotes.length; i++) {
+    const quote = quotes[i]!;
     if (ids.has(quote.id)) throw new Error("duplicate directed quote id");
     ids.add(quote.id);
-    if (quote.num <= 0n || quote.den <= 0n) throw new Error("invalid directed quote amount");
-    if (quote.value !== null && (quote.value.num <= 0n || quote.value.den <= 0n))
-      throw new Error("invalid quote value");
+    validateSingleQuote(quote);
   }
 }
 
@@ -87,6 +93,243 @@ function topRanked<T>(values: Iterable<T>, limit: number, compare: (a: T, b: T) 
   return heap.sort(compare);
 }
 
+function rankPairBucket(bucket: readonly DfsQuote[], limit: number, out: Set<string>): void {
+  if (bucket.length === 0) return;
+  if (bucket.length === 1) {
+    out.add(bucket[0]!.id);
+    return;
+  }
+  const instances = new Map<string, DfsQuote>();
+  for (let i = 0; i < bucket.length; i++) {
+    const q = bucket[i]!;
+    const best = instances.get(q.instance);
+    if (!best || compareQuotes(q, best) < 0) instances.set(q.instance, q);
+  }
+  if (instances.size <= limit) {
+    for (const q of instances.values()) out.add(q.id);
+  } else {
+    const ranked = topRanked(instances.values(), limit, compareQuotes);
+    for (let i = 0; i < ranked.length; i++) out.add(ranked[i]!.id);
+  }
+}
+
+interface HopSelectionCache {
+  readonly limit: number;
+  readonly prevQuotes: DfsQuote[];
+  readonly pairKeyOfIndex: string[];
+  readonly pairBuckets: Map<string, DfsQuote[]>;
+  readonly pairSelectedIds: Map<string, string[]>;
+  readonly selectedMask: Uint8Array;
+  readonly indexById: Map<string, number>;
+  readonly keptIds: Set<string>;
+}
+let lastHopSelectionCache: HopSelectionCache | undefined;
+
+function selectTopHopQuotesCold(
+  quotes: readonly DfsQuote[],
+  limit: number,
+): { readonly quotes: readonly DfsQuote[]; readonly keptIds: ReadonlySet<string> } {
+  const n = quotes.length;
+  const indexById = new Map<string, number>();
+  const pairKeyOfIndex = new Array<string>(n);
+  const pairBuckets = new Map<string, DfsQuote[]>();
+
+  for (let i = 0; i < n; i++) {
+    const quote = quotes[i]!;
+    if (indexById.has(quote.id)) throw new Error("duplicate directed quote id");
+    validateSingleQuote(quote);
+    indexById.set(quote.id, i);
+    const pairKey = `${quote.tokenIn}\u0000${quote.tokenOut}`;
+    pairKeyOfIndex[i] = pairKey;
+    if (quote.value === null) continue;
+    let bucket = pairBuckets.get(pairKey);
+    if (bucket === undefined) {
+      bucket = [quote];
+      pairBuckets.set(pairKey, bucket);
+    } else {
+      bucket.push(quote);
+    }
+  }
+
+  const keptIds = new Set<string>();
+  const pairSelectedIds = new Map<string, string[]>();
+  const scratch = new Set<string>();
+  for (const [pairKey, bucket] of pairBuckets) {
+    scratch.clear();
+    rankPairBucket(bucket, limit, scratch);
+    const chosen: string[] = [];
+    for (const id of scratch) {
+      chosen.push(id);
+      keptIds.add(id);
+    }
+    pairSelectedIds.set(pairKey, chosen);
+  }
+
+  const selectedMask = new Uint8Array(n);
+  const result: DfsQuote[] = [];
+  for (let i = 0; i < n; i++) {
+    const q = quotes[i]!;
+    if (keptIds.has(q.id)) {
+      selectedMask[i] = 1;
+      result.push(q);
+    }
+  }
+
+  if (n > 0) {
+    lastHopSelectionCache = {
+      limit,
+      prevQuotes: quotes.slice(),
+      pairKeyOfIndex,
+      pairBuckets,
+      pairSelectedIds,
+      selectedMask,
+      indexById,
+      keptIds,
+    };
+  }
+  return { quotes: result, keptIds: new Set(keptIds) };
+}
+
+/**
+ * Same contract as `selectTopHopQuotes`, also returning the exact set of kept
+ * quote IDs so callers avoid rebuilding a second `Set<string>` over survivors.
+ */
+export function selectTopHopQuotesWithKept(
+  quotes: readonly DfsQuote[],
+  limit: number,
+): { readonly quotes: readonly DfsQuote[]; readonly keptIds: ReadonlySet<string> } {
+  if (!Number.isSafeInteger(limit) || limit < 0)
+    throw new Error("hop quote limit must be a nonnegative safe integer");
+
+  if (limit === 0) {
+    validateQuotes(quotes);
+    const keptIds = new Set<string>();
+    for (let i = 0; i < quotes.length; i++) keptIds.add(quotes[i]!.id);
+    return { quotes, keptIds };
+  }
+
+  const cache = lastHopSelectionCache;
+  const n = quotes.length;
+  if (cache !== undefined && cache.limit === limit && cache.prevQuotes.length === n && n > 0) {
+    const prevQuotes = cache.prevQuotes;
+    const diffIndices: number[] = [];
+    let idsUnchanged = true;
+    for (let i = 0; i < n; i++) {
+      const q = quotes[i]!;
+      const old = prevQuotes[i]!;
+      if (q === old) continue;
+      if (q.id !== old.id) {
+        idsUnchanged = false;
+        break;
+      }
+      diffIndices.push(i);
+    }
+
+    if (idsUnchanged) {
+      // Validate every changed quote BEFORE mutating cached state.
+      for (let k = 0; k < diffIndices.length; k++) {
+        validateSingleQuote(quotes[diffIndices[k]!]!);
+      }
+
+      const dirtyPairs = new Set<string>();
+      for (let k = 0; k < diffIndices.length; k++) {
+        const idx = diffIndices[k]!;
+        const q = quotes[idx]!;
+        const old = prevQuotes[idx]!;
+        const oldPairKey = cache.pairKeyOfIndex[idx]!;
+        const sameRankingInputs =
+          q.tokenIn === old.tokenIn &&
+          q.tokenOut === old.tokenOut &&
+          q.instance === old.instance &&
+          q.num === old.num &&
+          q.den === old.den &&
+          (q.value !== null) === (old.value !== null);
+
+        if (sameRankingInputs) {
+          // Only `quote.value` (ETH reference mark) changed: pair ranking is unchanged.
+          if (q.value !== null) {
+            const bucket = cache.pairBuckets.get(oldPairKey);
+            if (bucket !== undefined) {
+              const pos = bucket.indexOf(old);
+              if (pos !== -1) bucket[pos] = q;
+            }
+          }
+          prevQuotes[idx] = q;
+          continue;
+        }
+
+        const newPairKey =
+          q.tokenIn === old.tokenIn && q.tokenOut === old.tokenOut
+            ? oldPairKey
+            : `${q.tokenIn}\u0000${q.tokenOut}`;
+        cache.pairKeyOfIndex[idx] = newPairKey;
+        if (old.value !== null) {
+          const oldBucket = cache.pairBuckets.get(oldPairKey);
+          if (oldBucket !== undefined) {
+            const pos = oldBucket.indexOf(old);
+            if (pos !== -1) {
+              const last = oldBucket.pop()!;
+              if (pos < oldBucket.length) oldBucket[pos] = last;
+            }
+            if (oldBucket.length === 0) cache.pairBuckets.delete(oldPairKey);
+          }
+          dirtyPairs.add(oldPairKey);
+        }
+        if (q.value !== null) {
+          let newBucket = cache.pairBuckets.get(newPairKey);
+          if (newBucket === undefined) {
+            newBucket = [q];
+            cache.pairBuckets.set(newPairKey, newBucket);
+          } else {
+            newBucket.push(q);
+          }
+          dirtyPairs.add(newPairKey);
+        }
+        prevQuotes[idx] = q;
+      }
+
+      if (dirtyPairs.size > 0) {
+        const scratch = new Set<string>();
+        for (const pairKey of dirtyPairs) {
+          const oldChosen = cache.pairSelectedIds.get(pairKey);
+          if (oldChosen !== undefined) {
+            for (let j = 0; j < oldChosen.length; j++) {
+              const id = oldChosen[j]!;
+              cache.keptIds.delete(id);
+              const idx = cache.indexById.get(id);
+              if (idx !== undefined) cache.selectedMask[idx] = 0;
+            }
+          }
+          const bucket = cache.pairBuckets.get(pairKey);
+          if (bucket === undefined || bucket.length === 0) {
+            cache.pairSelectedIds.delete(pairKey);
+            continue;
+          }
+          scratch.clear();
+          rankPairBucket(bucket, limit, scratch);
+          const chosen: string[] = [];
+          for (const id of scratch) {
+            chosen.push(id);
+            cache.keptIds.add(id);
+            const idx = cache.indexById.get(id);
+            if (idx !== undefined) cache.selectedMask[idx] = 1;
+          }
+          cache.pairSelectedIds.set(pairKey, chosen);
+        }
+      }
+
+      const selectedMask = cache.selectedMask;
+      const result: DfsQuote[] = [];
+      for (let i = 0; i < n; i++) {
+        if (selectedMask[i] === 1) result.push(quotes[i]!);
+      }
+      return { quotes: result, keptIds: cache.keptIds };
+    }
+  }
+
+  return selectTopHopQuotesCold(quotes, limit);
+}
+
 /**
  * Heuristic projection of the immutable effective table, not an exact amount
  * quote or a certified return bound. Tokens follow DfsQuote's normalized contract.
@@ -95,35 +338,7 @@ function topRanked<T>(values: Iterable<T>, limit: number, compare: (a: T, b: T) 
  * Zero preserves the original array and all legacy variants, after validation.
  */
 export function selectTopHopQuotes(quotes: readonly DfsQuote[], limit: number): readonly DfsQuote[] {
-  if (!Number.isSafeInteger(limit) || limit < 0)
-    throw new Error("hop quote limit must be a nonnegative safe integer");
-
-  validateQuotes(quotes);
-  if (limit === 0) return quotes;
-
-  const pairs = new Map<string, Map<string, Map<string, DfsQuote>>>();
-  for (const quote of quotes) {
-    if (quote.value === null) continue;
-    let outputs = pairs.get(quote.tokenIn);
-    if (!outputs) { outputs = new Map(); pairs.set(quote.tokenIn, outputs); }
-    let instances = outputs.get(quote.tokenOut);
-    if (!instances) { instances = new Map(); outputs.set(quote.tokenOut, instances); }
-    const best = instances.get(quote.instance);
-    if (!best || compareQuotes(quote, best) < 0) instances.set(quote.instance, quote);
-  }
-
-  const selected = new Set<string>();
-  for (const outputs of pairs.values()) {
-    for (const instances of outputs.values()) {
-      if (instances.size <= limit) {
-        for (const q of instances.values()) selected.add(q.id);
-      } else {
-        const ranked = topRanked(instances.values(), limit, compareQuotes);
-        for (let i = 0; i < ranked.length; i++) selected.add(ranked[i]!.id);
-      }
-    }
-  }
-  return quotes.filter(quote => selected.has(quote.id));
+  return selectTopHopQuotesWithKept(quotes, limit).quotes;
 }
 
 /**

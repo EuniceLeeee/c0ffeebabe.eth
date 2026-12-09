@@ -1613,6 +1613,7 @@ export class StrictProductionRuntimeSession {
   };
   #fundingBindingsByAsset?: ReadonlyMap<string, readonly FundingBinding[]>;
   readonly #exactBindings = new WeakMap<object, ExactBinding>();
+  readonly #runtimeLegCache = new Map<string, import("../adapters/runtime-amount-program.js").RuntimeAmountLeg | null>();
 
   constructor(input: {
     readonly logical?: LogicalRouteIndex;
@@ -2179,6 +2180,17 @@ export class StrictProductionRuntimeSession {
         creditRuntimeRate: input.creditRuntimeRate,
         ...(input.settlement === undefined ? {} : { settlement: input.settlement }),
       });
+    }
+    const canCache = input.runtimeEvidence.length === 0 && input.settlement === undefined;
+    if (canCache) {
+      const cacheKey = `${route.edge.canonicalEdgeId}:${cachedLowerAddress(input.executor)}`;
+      const cached = this.#runtimeLegCache.get(cacheKey);
+      if (cached !== undefined) return cached;
+      const built = buildFamilyRuntimeAmountLeg({ family: route.family, route: route.handle,
+        source: this.source, runtime: this.#runtime, executor: input.executor,
+        runtimeEvidence: input.runtimeEvidence, settlement: input.settlement, actionOwnership: this.#catalog });
+      this.#runtimeLegCache.set(cacheKey, built);
+      return built;
     }
     return buildFamilyRuntimeAmountLeg({ family: route.family, route: route.handle,
       source: this.source, runtime: this.#runtime, executor: input.executor,

@@ -35,13 +35,57 @@ type CompactJointNativeInput = {
   threads: number;
   memoryLimitBytes: number;
 };
+type CompactJointDeltaNativeInput = {
+  indices: Uint32Array;
+  from: Uint32Array;
+  to: Uint32Array;
+  pool: Uint32Array;
+  hasValue: Uint8Array;
+  valFloat: Float64Array;
+  quoteFloat: Float64Array;
+  bigintWords: Uint32Array;
+  bigintOffsets: Uint32Array;
+  newTokenNames: string[];
+  poolsLen: number;
+  signalBuys: Uint32Array;
+  signalSells: Uint32Array;
+  fundingTokens: Uint32Array;
+  fundingEmpty: boolean;
+  minSpreadBps: number;
+  maxHops: number;
+  allowRepeatedPools: boolean;
+  allowRepeatedTokens: boolean;
+  prefixPruningEnabled: boolean;
+  maxPrefixDrawdownBps: number;
+  hopTokensPerStep: number;
+  deadlineAtMs: number;
+  threads: number;
+  memoryLimitBytes: number;
+};
+interface NativeJointGraphSession {
+  resetAndEnumerate(input: CompactJointNativeInput, onCycle: (indices: number[], num: bigint, den: bigint) => void): EnumerationStats;
+  updateAndEnumerate(delta: CompactJointDeltaNativeInput, onCycle: (indices: number[], num: bigint, den: bigint) => void): EnumerationStats;
+}
 interface NativeEnumerator {
   apiVersion(): number;
   enumerate(input: NativeInput, onCycle: (indices: number[], num: bigint, den: bigint) => void): EnumerationStats;
   enumerateJointCompact?: (input: CompactJointNativeInput, onCycle: (indices: number[], num: bigint, den: bigint) => void) => EnumerationStats;
+  JointGraphSession?: new () => NativeJointGraphSession;
 }
 let native: NativeEnumerator | undefined;
 const require = createRequire(import.meta.url);
+
+interface CachedJointSession {
+  readonly session: NativeJointGraphSession;
+  prevQuotes: DfsQuote[];
+  byId: Map<string, number>;
+  tokenIds: Map<string, number>;
+  tokenNames: string[];
+  poolIds: Map<string, number>;
+  poolOfIndex: Uint32Array;
+  inUse: boolean;
+}
+let cachedJointSession: CachedJointSession | undefined;
 
 type PackedQuoteBigInts = {
   readonly words: Uint32Array;
@@ -138,6 +182,221 @@ function invokeCompactJoint(
 
   const quotes = input.quotes;
   const quoteCount = quotes.length;
+  const canUseSession = typeof addon.JointGraphSession === "function" && !(cachedJointSession?.inUse === true);
+
+  // Fast incremental delta path when the quote table length and ID ordering match the live session.
+  const cached = canUseSession ? cachedJointSession : undefined;
+  if (cached !== undefined && quoteCount > 0 && cached.prevQuotes.length === quoteCount) {
+    const prevQuotes = cached.prevQuotes;
+    const changedIndices: number[] = [];
+    let idsUnchanged = true;
+    for (let i = 0; i < quoteCount; i++) {
+      if ((i & 4095) === 0 && Date.now() >= input.deadlineAtMs) return emptyStats();
+      const q = quotes[i]!;
+      const old = prevQuotes[i]!;
+      if (q === old) continue;
+      if (q.id !== old.id) {
+        idsUnchanged = false;
+        break;
+      }
+      changedIndices.push(i);
+    }
+
+    if (idsUnchanged && changedIndices.length <= ((quoteCount * 3) >> 2)) {
+      // Validate every changed quote BEFORE mutating cached session state.
+      for (let k = 0; k < changedIndices.length; k++) {
+        const quote = quotes[changedIndices[k]!]!;
+        if (quote.num <= 0n || quote.den <= 0n) throw new Error("invalid directed quote amount");
+        if (quote.value !== null && (quote.value.num <= 0n || quote.value.den <= 0n)) {
+          throw new Error("invalid quote value");
+        }
+      }
+
+      const deltaCount = changedIndices.length;
+      const dIndices = new Uint32Array(deltaCount);
+      const dFrom = new Uint32Array(deltaCount);
+      const dTo = new Uint32Array(deltaCount);
+      const dPool = new Uint32Array(deltaCount);
+      const dHasValue = new Uint8Array(deltaCount);
+      const dValFloat = new Float64Array(deltaCount);
+      const dQuoteFloat = new Float64Array(deltaCount);
+      const dPacked = new Array<PackedQuoteBigInts>(deltaCount);
+      const newTokenNames: string[] = [];
+      const pendingTokenIds = new Map<string, number>();
+      const pendingPoolIds = new Map<string, number>();
+      let nextTokenId = cached.tokenNames.length;
+      let nextPoolId = cached.poolIds.size;
+      let totalWords = 0;
+
+      const resolveTok = (tok: string): number => {
+        let tid = cached.tokenIds.get(tok);
+        if (tid !== undefined) return tid;
+        tid = pendingTokenIds.get(tok);
+        if (tid !== undefined) return tid;
+        tid = nextTokenId++;
+        pendingTokenIds.set(tok, tid);
+        newTokenNames.push(tok);
+        return tid;
+      };
+      const resolvePool = (inst: string): number => {
+        let pid = cached.poolIds.get(inst);
+        if (pid !== undefined) return pid;
+        pid = pendingPoolIds.get(inst);
+        if (pid !== undefined) return pid;
+        pid = nextPoolId++;
+        pendingPoolIds.set(inst, pid);
+        return pid;
+      };
+
+      const changedPoolOverrides = new Map<number, number>();
+      for (let k = 0; k < deltaCount; k++) {
+        const idx = changedIndices[k]!;
+        const quote = quotes[idx]!;
+        const fi = resolveTok(quote.tokenIn);
+        const ti = resolveTok(quote.tokenOut);
+        const pi = resolvePool(quote.instance);
+        dIndices[k] = idx;
+        dFrom[k] = fi;
+        dTo[k] = ti;
+        dPool[k] = pi;
+        if (pi !== cached.poolOfIndex[idx]) changedPoolOverrides.set(idx, pi);
+        const floats = cachedDfsQuoteFloats(quote);
+        if (quote.value !== null) {
+          dHasValue[k] = 1;
+          dValFloat[k] = floats.val;
+        } else {
+          dHasValue[k] = 0;
+          dValFloat[k] = 1;
+        }
+        dQuoteFloat[k] = floats.rate;
+        const p = getPackedQuoteBigInts(quote);
+        dPacked[k] = p;
+        totalWords += p.words.length;
+      }
+
+      // Validate signals BEFORE mutating cached maps so malformed inputs leave session untouched.
+      const sigBuysList: number[] = [];
+      const sigSellsList: number[] = [];
+      const signals = input.signals;
+      for (let i = 0; i < signals.length; i++) {
+        if ((i & 1023) === 0 && Date.now() >= input.deadlineAtMs) return emptyStats();
+        const signal = signals[i]!;
+        const b = cached.byId.get(signal.buy);
+        const s = cached.byId.get(signal.sell);
+        if (b === undefined || s === undefined) continue;
+        const buyQuote = quotes[b]!;
+        const sellQuote = quotes[s]!;
+        const bPool = changedPoolOverrides.get(b) ?? cached.poolOfIndex[b]!;
+        const sPool = changedPoolOverrides.get(s) ?? cached.poolOfIndex[s]!;
+        if (buyQuote.tokenOut !== signal.token || sellQuote.tokenIn !== signal.token ||
+            (!options.allowRepeatedPools && bPool === sPool) ||
+            signal.den <= 0n || signal.num <= 0n) {
+          throw new Error("invalid directed price signal");
+        }
+        if (!aboveSpread(signal.num, signal.den, input.minSpreadBps)) continue;
+        sigBuysList.push(b);
+        sigSellsList.push(s);
+      }
+
+      const dBigintWords = new Uint32Array(totalWords);
+      const dBigintOffsets = new Uint32Array(deltaCount * 4 + 1);
+      let cursor = 0;
+      for (let k = 0; k < deltaCount; k++) {
+        const p = dPacked[k]!;
+        const base = k * 4;
+        dBigintWords.set(p.words, cursor);
+        dBigintOffsets[base] = cursor;
+        dBigintOffsets[base + 1] = cursor + p.o1;
+        dBigintOffsets[base + 2] = cursor + p.o2;
+        dBigintOffsets[base + 3] = cursor + p.o3;
+        cursor += p.words.length;
+      }
+      dBigintOffsets[deltaCount * 4] = cursor;
+
+      const fundingList: number[] = [];
+      for (const token of input.funding) {
+        const tid = cached.tokenIds.get(token) ?? pendingTokenIds.get(token);
+        if (tid !== undefined) fundingList.push(tid);
+      }
+
+      let callbackThrew = false;
+      const wrappedEmit = (indices: number[], num: bigint, den: bigint) => {
+        try {
+          emitCycle(indices, num, den);
+        } catch (err) {
+          callbackThrew = true;
+          throw err;
+        }
+      };
+
+      cached.inUse = true;
+      try {
+        const stats = cached.session.updateAndEnumerate({
+          indices: dIndices,
+          from: dFrom,
+          to: dTo,
+          pool: dPool,
+          hasValue: dHasValue,
+          valFloat: dValFloat,
+          quoteFloat: dQuoteFloat,
+          bigintWords: dBigintWords,
+          bigintOffsets: dBigintOffsets,
+          newTokenNames,
+          poolsLen: nextPoolId,
+          signalBuys: Uint32Array.from(sigBuysList),
+          signalSells: Uint32Array.from(sigSellsList),
+          fundingTokens: Uint32Array.from(fundingList),
+          fundingEmpty: input.funding.length === 0,
+          minSpreadBps: input.minSpreadBps,
+          maxHops: input.maxHops,
+          allowRepeatedPools: options.allowRepeatedPools,
+          allowRepeatedTokens: options.allowRepeatedTokens,
+          prefixPruningEnabled: options.prefixPruningEnabled,
+          maxPrefixDrawdownBps: options.maxPrefixDrawdownBps,
+          hopTokensPerStep: options.hopTokensPerStep,
+          deadlineAtMs: input.deadlineAtMs,
+          threads: options.rustThreads,
+          memoryLimitBytes,
+        }, wrappedEmit);
+
+        // If update_and_enumerate returned early before mutating Rust state (already expired at entry),
+        // keep JS cached state aligned with Rust by not committing pending changes when phase==="interrupted" & fwd===undefined.
+        if (stats.hopTokenForwardQuotes !== undefined) {
+          for (const [tok, tid] of pendingTokenIds) {
+            cached.tokenIds.set(tok, tid);
+            cached.tokenNames.push(tok);
+          }
+          for (const [inst, pid] of pendingPoolIds) cached.poolIds.set(inst, pid);
+          for (let k = 0; k < deltaCount; k++) {
+            const idx = changedIndices[k]!;
+            cached.prevQuotes[idx] = quotes[idx]!;
+            cached.poolOfIndex[idx] = dPool[k]!;
+          }
+        }
+        return stats;
+      } catch (err) {
+        if (callbackThrew) {
+          // Rust session state was already committed before search started, so commit JS metadata too.
+          for (const [tok, tid] of pendingTokenIds) {
+            cached.tokenIds.set(tok, tid);
+            cached.tokenNames.push(tok);
+          }
+          for (const [inst, pid] of pendingPoolIds) cached.poolIds.set(inst, pid);
+          for (let k = 0; k < deltaCount; k++) {
+            const idx = changedIndices[k]!;
+            cached.prevQuotes[idx] = quotes[idx]!;
+            cached.poolOfIndex[idx] = dPool[k]!;
+          }
+        } else {
+          cachedJointSession = undefined;
+        }
+        throw err;
+      } finally {
+        cached.inUse = false;
+      }
+    }
+  }
+
   const from = new Uint32Array(quoteCount);
   const to = new Uint32Array(quoteCount);
   const pool = new Uint32Array(quoteCount);
@@ -240,7 +499,7 @@ function invokeCompactJoint(
     if (tid !== undefined) fundingList.push(tid);
   }
 
-  return addon.enumerateJointCompact!({
+  const compactPayload: CompactJointNativeInput = {
     from,
     to,
     pool,
@@ -265,7 +524,48 @@ function invokeCompactJoint(
     deadlineAtMs: input.deadlineAtMs,
     threads: options.rustThreads,
     memoryLimitBytes,
-  }, emitCycle);
+  };
+
+  if (canUseSession && quoteCount > 0) {
+    const sessionObj = cachedJointSession?.session ?? new addon.JointGraphSession!();
+    const entry: CachedJointSession = {
+      session: sessionObj,
+      prevQuotes: quotes.slice(),
+      byId,
+      tokenIds,
+      tokenNames: tokenNames.slice(),
+      poolIds,
+      poolOfIndex: pool,
+      inUse: true,
+    };
+    let callbackThrew = false;
+    const wrappedEmit = (indices: number[], num: bigint, den: bigint) => {
+      try {
+        emitCycle(indices, num, den);
+      } catch (err) {
+        callbackThrew = true;
+        throw err;
+      }
+    };
+    try {
+      const stats = sessionObj.resetAndEnumerate(compactPayload, wrappedEmit);
+      if (stats.hopTokenForwardQuotes !== undefined) {
+        cachedJointSession = entry;
+      }
+      return stats;
+    } catch (err) {
+      if (callbackThrew) {
+        cachedJointSession = entry;
+      } else {
+        cachedJointSession = undefined;
+      }
+      throw err;
+    } finally {
+      entry.inUse = false;
+    }
+  }
+
+  return addon.enumerateJointCompact!(compactPayload, emitCycle);
 }
 
 /** Only successful cycles cross the native boundary. The synchronous callback's

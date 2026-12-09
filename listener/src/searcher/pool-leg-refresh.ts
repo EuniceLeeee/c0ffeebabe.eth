@@ -48,16 +48,27 @@ const combined=(...entries:Iterable<PoolLegSelection>[]):PoolLegSelection=>{
  * deliberately separate; neither a token address nor a function selector is a pool. */
 export class PoolLegRefreshIndex {
   readonly #entries:Map<string,PoolLegSelection>;
-  readonly #assetEntries:Map<string,PoolLegSelection>;
+  readonly #singleAddrEntries=new Map<string,PoolLegSelection>();
+  readonly #managerPoolEntries=new Map<string,Map<string,PoolLegSelection>>();
+  readonly #unscopedManagerEntries=new Map<string,PoolLegSelection>();
+  readonly #assetEntriesByAddr=new Map<string,Map<string,PoolLegSelection>>();
   readonly #assetIdsByPool:Map<string,readonly string[]>;
+  readonly #knownAddresses:ReadonlySet<string>;
   readonly #managers=new Set<string>();
   readonly #assetScoped=new Set<string>();
   readonly #activity=new Map<string,(PoolActivityRule|undefined)[]>();
   readonly addresses:readonly string[];
   constructor(input:Iterable<PoolLegBinding>,readonly publishedPoolResources=false){
-    const groups=new Map<string,Builder>(),assetGroups=new Map<string,Builder>(),assetIds=new Map<string,Set<string>>(),addresses=new Set<string>();
+    const groups=new Map<string,Builder>(),assetGroups=new Map<string,Map<string,Builder>>(),assetIds=new Map<string,Set<string>>(),addresses=new Set<string>();
+    const singleAddrGroups=new Map<string,Builder>();
+    const managerIdGroups=new Map<string,Map<string,Builder>>();
+    const unscopedManagerGroups=new Map<string,Builder>();
     const add=(map:Map<string,Builder>,key:string,r:PoolLegBinding)=>{let b=map.get(key);if(!b){b=build();map.set(key,b);}
       b.legs.add(r.legId);b.states.add(r.stateKey);};
+    const addNested=(outer:Map<string,Map<string,Builder>>,k1:string,k2:string,r:PoolLegBinding)=>{
+      let inner=outer.get(k1);if(!inner){inner=new Map();outer.set(k1,inner);}
+      add(inner,k2,r);
+    };
     for(const row of input){
       const addr=row.poolAddress.toLowerCase(),id=canonicalPhysicalPoolId(row.poolId),ns=row.poolNamespace??null;
       if(!address(addr)||!row.legId||!row.stateKey||(id!==null&&!opaque(id))||(ns!==null&&(!opaque(ns)||id===null)))throw Error("invalid pool to leg binding");
@@ -78,42 +89,68 @@ export class PoolLegRefreshIndex {
         for(const rawAsset of row.activity!.assets){
           const pid=padAssetPoolId(rawAsset);
           pidSet.add(pid);
-          add(assetGroups,JSON.stringify([addr,pid]),row);
+          addNested(assetGroups,addr,pid,row);
         }
         continue;
       }
       add(groups,JSON.stringify([addr,id,ns]),row);
+      if(id===null&&ns===null)add(singleAddrGroups,addr,row);
       const activity=this.#activity.get(addr)??[];
       activity.push(row.activity?Object.freeze({on:Object.freeze([...row.activity.on]),
         assets:Object.freeze(row.activity.assets.map(t=>t.toLowerCase()))}):undefined);
       this.#activity.set(addr,activity);
-      if(id!==null){this.#managers.add(addr);add(groups,JSON.stringify([addr,id]),row);add(groups,JSON.stringify([addr]),row);}
+      if(id!==null){
+        this.#managers.add(addr);
+        add(groups,JSON.stringify([addr,id]),row);
+        add(groups,JSON.stringify([addr]),row);
+        addNested(managerIdGroups,addr,id,row);
+        add(unscopedManagerGroups,addr,row);
+      }
     }
+    this.#knownAddresses=addresses;
     this.addresses=Object.freeze([...addresses]);
     this.#entries=new Map(Array.from(groups,([key,b])=>[key,freeze(b)]));
-    this.#assetEntries=new Map(Array.from(assetGroups,([key,b])=>[key,freeze(b)]));
+    for(const [addr,b] of singleAddrGroups)this.#singleAddrEntries.set(addr,freeze(b));
+    for(const [addr,inner] of managerIdGroups){
+      const frozenInner=new Map<string,PoolLegSelection>();
+      for(const [pid,b] of inner)frozenInner.set(pid,freeze(b));
+      this.#managerPoolEntries.set(addr,frozenInner);
+    }
+    for(const [addr,b] of unscopedManagerGroups)this.#unscopedManagerEntries.set(addr,freeze(b));
+    for(const [addr,inner] of assetGroups){
+      const frozenInner=new Map<string,PoolLegSelection>();
+      for(const [pid,b] of inner)frozenInner.set(pid,freeze(b));
+      this.#assetEntriesByAddr.set(addr,frozenInner);
+    }
     this.#assetIdsByPool=new Map(Array.from(assetIds,([k,s])=>[k,Object.freeze([...s])]));
   }
+  hasAddress(addr:string){return this.#knownAddresses.has(addr.toLowerCase());}
   isManager(addr:string){return this.#managers.has(addr.toLowerCase());}
   isAssetScoped(addr:string){return this.#assetScoped.has(addr.toLowerCase());}
   assetPoolIdsFor(addr:string):readonly string[]{return this.#assetIdsByPool.get(addr.toLowerCase())??[];}
   forAssetPool(addr:string,paddedAssetId:string):PoolLegSelection{
-    return this.#assetEntries.get(JSON.stringify([addr.toLowerCase(),paddedAssetId.toLowerCase()]))??empty;
+    return this.#assetEntriesByAddr.get(addr.toLowerCase())?.get(paddedAssetId.toLowerCase())??empty;
   }
   acceptsActivity(addr:string,kind:PoolActivityRule["on"][number],token?:string):boolean{
     const low=addr.toLowerCase();
+    if(!this.#knownAddresses.has(low))return false;
     if(!this.#activity.has(low)&&this.#assetScoped.has(low))return false;
     const rows=this.#activity.get(low);
     // Existing undeclared resources retain their established behavior. A pool
     // is refreshed as one unit if any enabled leg's declaration is affected.
+    const tokenLow=token?.toLowerCase();
     return !rows||rows.some(r=>!r||r.on.includes(kind)&&(kind!=="asset-transfer-endpoint"||
-      token!==undefined&&r.assets.some(t=>t.toLowerCase()===token.toLowerCase())));
+      tokenLow!==undefined&&r.assets.includes(tokenLow)));
   }
   forPool(addr:string,id?:string|null,ns?:string|null):PoolLegSelection{
+    const low=addr.toLowerCase();
+    if(!this.#knownAddresses.has(low))return empty;
     const canonical=canonicalPhysicalPoolId(id);
-    return this.#entries.get(JSON.stringify(canonical!=null&&ns===undefined?[addr.toLowerCase(),canonical]:[addr.toLowerCase(),canonical,ns??null]))??empty;
+    if(canonical===null&&ns==null)return this.#singleAddrEntries.get(low)??empty;
+    if(canonical!==null&&ns===undefined)return this.#managerPoolEntries.get(low)?.get(canonical)??empty;
+    return this.#entries.get(JSON.stringify([low,canonical,ns??null]))??empty;
   }
-  forUnscopedManager(addr:string):PoolLegSelection{return this.#entries.get(JSON.stringify([addr.toLowerCase()]))??empty;}
+  forUnscopedManager(addr:string):PoolLegSelection{return this.#unscopedManagerEntries.get(addr.toLowerCase())??empty;}
 }
 /** SQL pool identity is an observed address (plus optional manager pool ID).
  * Resource identity is opaque and comes from the startup Graph. A physical
@@ -181,20 +218,39 @@ export function observePoolBalanceRefresh(index:PoolLegRefreshIndex,addresses:re
 /** No recursive invalidation through route hops. A transfer treats the two
  * balance owners as addresses, not every pool using the token. Unknown
  * singleton activity is explicit and confined to that manager. */
+const EMPTY_OBSERVED_REFRESH = Object.freeze({
+  legIds: Object.freeze([] as readonly string[]),
+  stateKeys: Object.freeze([] as readonly string[]),
+  directLegIds: Object.freeze([] as readonly string[]),
+  directStateKeys: Object.freeze([] as readonly string[]),
+  directPools: Object.freeze([] as readonly { poolAddress: string; poolId?: string }[]),
+  touchedPoolKeys: Object.freeze([] as readonly string[]),
+  fallbackLegIds: Object.freeze([] as readonly string[]),
+  fallbackManagers: Object.freeze([] as readonly string[]),
+});
+
 export function observePoolLegRefresh(index:PoolLegRefreshIndex,obs:BlockTouchedObservation,readIds?:PoolLogScopes){
   if(obs.kind==="call"){
+    if(!index.hasAddress(obs.target))return EMPTY_OBSERVED_REFRESH;
     const items:{address:string;assetIds?:readonly string[]}[]=[];
     if(index.acceptsActivity(obs.target,"call-target"))items.push({address:obs.target});
     if(index.isAssetScoped(obs.target))items.push({address:obs.target,assetIds:index.assetPoolIdsFor(obs.target)});
-    return collect(index,items);
+    return items.length?collect(index,items):EMPTY_OBSERVED_REFRESH;
   }
-  const ids=readIds&&index.isManager(obs.address)?readIds({address:obs.address,topics:obs.topics,data:obs.data}):undefined;
-  const endpoints=blockTransferEndpoints(obs.topics),canonicalAmount=endpoints.length===2&&/^0x[0-9a-f]{64}$/i.test(obs.data);
+  const hasEmitter=index.hasAddress(obs.address);
+  const endpoints=blockTransferEndpoints(obs.topics);
+  let anyEndpointKnown=false;
+  for(let i=0;i<endpoints.length;i++){
+    if(index.hasAddress(endpoints[i]!)){anyEndpointKnown=true;break;}
+  }
+  if(!hasEmitter&&!anyEndpointKnown)return EMPTY_OBSERVED_REFRESH;
+  const ids=hasEmitter&&readIds&&index.isManager(obs.address)?readIds({address:obs.address,topics:obs.topics,data:obs.data}):undefined;
+  const canonicalAmount=anyEndpointKnown&&endpoints.length===2&&obs.data.length===66&&/^0x[0-9a-f]{64}$/i.test(obs.data);
   const items:{address:string;ids?:readonly string[]|null;assetIds?:readonly string[]}[]=[];
-  if(index.acceptsActivity(obs.address,"log-emitter")||(ids!=null&&ids.length>0&&index.acceptsActivity(obs.address,"pool-id-event"))){
+  if(hasEmitter&&(index.acceptsActivity(obs.address,"log-emitter")||(ids!=null&&ids.length>0&&index.acceptsActivity(obs.address,"pool-id-event")))){
     items.push({address:obs.address,ids});
   }
-  if(index.isAssetScoped(obs.address)){
+  if(hasEmitter&&index.isAssetScoped(obs.address)){
     const decoded=readIds?.readAssets?.({address:obs.address,topics:obs.topics,data:obs.data});
     if(decoded==null){
       items.push({address:obs.address,assetIds:index.assetPoolIdsFor(obs.address)});
@@ -204,13 +260,16 @@ export function observePoolLegRefresh(index:PoolLegRefreshIndex,obs:BlockTouched
       if(assetIds.length>0)items.push({address:obs.address,assetIds});
     }
   }
-  for(const ep of endpoints){
-    if(index.acceptsActivity(ep,"asset-transfer-endpoint",canonicalAmount?obs.address:undefined)){
-      items.push({address:ep,ids:canonicalAmount&&readIds?.settlementBalanceOnly?.(ep)?[]:null});
-    }
-    if(canonicalAmount&&index.isAssetScoped(ep)&&!readIds?.settlementBalanceOnly?.(ep)&&address(obs.address)){
-      items.push({address:ep,assetIds:[padAssetPoolId(obs.address)]});
+  if(anyEndpointKnown){
+    for(const ep of endpoints){
+      if(!index.hasAddress(ep))continue;
+      if(index.acceptsActivity(ep,"asset-transfer-endpoint",canonicalAmount?obs.address:undefined)){
+        items.push({address:ep,ids:canonicalAmount&&readIds?.settlementBalanceOnly?.(ep)?[]:null});
+      }
+      if(canonicalAmount&&index.isAssetScoped(ep)&&!readIds?.settlementBalanceOnly?.(ep)&&address(obs.address)){
+        items.push({address:ep,assetIds:[padAssetPoolId(obs.address)]});
+      }
     }
   }
-  return collect(index,items);
+  return items.length?collect(index,items):EMPTY_OBSERVED_REFRESH;
 }

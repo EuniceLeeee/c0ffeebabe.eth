@@ -1,4 +1,4 @@
-import { AbiCoder, Interface, MaxUint256, ZeroAddress, getAddress, getBytes, hexlify, keccak256, toUtf8Bytes } from "ethers";
+import { AbiCoder, Interface, MaxUint256, ZeroAddress, getAddress, getBytes, keccak256, toUtf8Bytes } from "ethers";
 import { RuntimeAmountProgram, runtimeProgramScript, runtimeSettlementFlowHash,
   withRuntimeHopContext } from "../../adapters/runtime-amount-program.js";
 import { ADDR } from "../../shared/constants/addresses.js";
@@ -69,7 +69,7 @@ function normalizedProgram(prog: string): { hex: string; bytes: Uint8Array } {
   const hit = programHexBytesCache.get(prog);
   if (hit !== undefined) return hit;
   const bytes = getBytes(prog);
-  const hex = hexlify(bytes);
+  const hex = `0x${Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("hex")}`;
   const entry = { hex, bytes };
   if (programHexBytesCache.size >= 8192) programHexBytesCache.clear();
   programHexBytesCache.set(prog, entry);
@@ -171,27 +171,36 @@ export function compileStartupPrefix(input: StartupPrefixInput, executor: string
     emit(p, index, 7, 0, 5);
     program.run(p.bytes(), 0, 0);
   });
+  const scriptBytes = runtimeProgramScript(program.bytes(), input.amount);
   return Object.freeze({ amount: input.amount, maxInputPathHops, fundingContext, legs: Object.freeze(legs), flowHash,
     diagnosticFlowHashes, recorder,
-    recorderCode: recorderCodeHex, scriptHex: hexlify(runtimeProgramScript(program.bytes(), input.amount)) });
+    recorderCode: recorderCodeHex,
+    scriptBytes,
+    scriptHex: `0x${Buffer.from(scriptBytes.buffer, scriptBytes.byteOffset, scriptBytes.byteLength).toString("hex")}` });
 }
 
 export function startupPrefixReceipts(logs: unknown, compiled: ReturnType<typeof compileStartupPrefix>): readonly StartupPrefixReceipt[] {
   if (!Array.isArray(logs)) throw new Error("startup prefix receipts missing");
+  const recorderLower = compiled.recorder.toLowerCase();
   const receipts: StartupPrefixReceipt[] = [];
   for (const log of logs) {
-    if (!log || typeof log.address !== "string" || log.address.toLowerCase() !== compiled.recorder.toLowerCase()) continue;
+    if (!log || typeof log.address !== "string" || log.address.toLowerCase() !== recorderLower) continue;
     if (!Array.isArray(log.topics) || log.topics.length !== 1 || log.topics[0]?.toLowerCase() !== STARTUP_RECEIPT_TOPIC ||
-        typeof log.data !== "string" || !/^0x[0-9a-fA-F]{256}$/.test(log.data)) throw new Error("invalid startup prefix receipt");
-    const [hop, amountIn, amountOut, amountSpent] = ABI.decode(["uint256", "uint256", "uint256", "uint256"], log.data) as unknown as bigint[];
+        typeof log.data !== "string" || log.data.length !== 258 || !/^0x[0-9a-fA-F]{256}$/.test(log.data)) {
+      throw new Error("invalid startup prefix receipt");
+    }
+    const hop = BigInt(`0x${log.data.slice(2, 66)}`);
+    const amountIn = BigInt(`0x${log.data.slice(66, 130)}`);
+    const amountOut = BigInt(`0x${log.data.slice(130, 194)}`);
+    const amountSpent = BigInt(`0x${log.data.slice(194, 258)}`);
     const expectedHop = receipts.length === 0 ? compiled.fundingContext : receipts.length - 1;
     const expectedIn = receipts.at(-1)?.amountOut ?? compiled.amount;
-    if (hop !== BigInt(expectedHop) || amountIn !== expectedIn || amountSpent! > amountIn! ||
+    if (hop !== BigInt(expectedHop) || amountIn !== expectedIn || amountSpent > amountIn ||
         receipts.length === 0 && (amountOut !== compiled.amount || amountSpent !== compiled.amount)) {
       throw new Error("startup prefix receipt continuity mismatch");
     }
     receipts.push(Object.freeze({ hop: receipts.length === 0 ? -1 : expectedHop,
-      amountIn: amountIn!, amountSpent: amountSpent!, amountOut: amountOut! }));
+      amountIn, amountSpent, amountOut }));
   }
   if (receipts.length !== compiled.legs.length + 1) throw new Error("startup prefix receipt coverage mismatch");
   return Object.freeze(receipts);

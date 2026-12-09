@@ -2,7 +2,7 @@ import { BLOCKSCAN_ENUMERATION_DEFAULTS } from "../blockscan-enumeration-config.
 import { enumeratePairedDfs, enumeratePairedLayered, quoteResourceKeys, DEFAULT_ALLOW_REPEATED_POOLS, type PairedEnumerationInput, type PairedEnumerationMethod } from "./blockscan-paired-dfs.js";
 import { enumerateRustPaired } from "./blockscan-paired-rust.js";
 import { enumerateJointDfs } from "./blockscan-joint-dfs.js";
-import { selectTopHopQuotes } from "./blockscan-hop-quotes.js";
+import { selectTopHopQuotesWithKept } from "./blockscan-hop-quotes.js";
 
 export type PairedEnumerationBackend = "rust" | "typescript";
 export function isRustEnumerationEnabled(
@@ -45,8 +45,7 @@ export function enumeratePaired(input: PairedEnumerationInput, method: PairedEnu
   // Pool and token limits have separate scopes. Every retained pair keeps its
   // best rate, so its best reference-value score for token ranking is unchanged.
   const hopPoolsPerPair = input.hopPoolsPerPair ?? BLOCKSCAN_ENUMERATION_DEFAULTS.hopPoolsPerPair;
-  const quotes = selectTopHopQuotes(input.quotes, hopPoolsPerPair);
-  const kept = new Set(quotes.map(quote => quote.id));
+  const { quotes, keptIds: kept } = selectTopHopQuotesWithKept(input.quotes, hopPoolsPerPair);
   // Anchor buy/sell legs obey the same per-hop pool cap as both frontiers.
   // Other signal policy (including its own top-K) remains unchanged.
   const signals = input.signals.filter(signal => kept.has(signal.buy) && kept.has(signal.sell));
