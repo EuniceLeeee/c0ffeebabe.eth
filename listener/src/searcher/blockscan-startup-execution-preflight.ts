@@ -481,7 +481,7 @@ export function createBlockScanStartupExecutionPreflight(input: {
                   ...(hasPrepSeed ? { preparatorySeedLeg: true } : {}),
                   callerAuthority: { executor: input.executor, transactionOrigin: input.transactionOrigin },
                   amount: rows[0]!.amountIn!, legs: legs.map(leg => ({ ...leg, program: leg.program! })) };
-                const checkKey = digest({ source, amount: invocation.amount, legs: invocation.legs, expectedAmount: row.amountIn });
+                const checkKey = digest({ source, amount: invocation.amount.toString(), legs: invocation.legs, expectedAmount: row.amountIn === null ? null : row.amountIn.toString() });
                 if (successful.has(checkKey)) { counts.reusedSuccessful++; record(row, { status: "reused-success" }); continue; }
                 const overlap = rows.slice(0, -1).some(step => step.instanceKey === row.instanceKey);
                 counts.targetInstanceInPrefix += Number(overlap);
@@ -498,7 +498,7 @@ export function createBlockScanStartupExecutionPreflight(input: {
                 // input estimate, never fabricate a receipt from the failed tx.
                 if (stage === "target") {
                   const prefix = { ...invocation, legs: invocation.legs.slice(0, -1) };
-                  const key = digest({ source, amount: prefix.amount, legs: prefix.legs });
+                  const key = digest({ source, amount: prefix.amount.toString(), legs: prefix.legs });
                   let diagnostic = diagnosticCache.get(key);
                   if (!diagnostic) {
                     counts.prefixDiagnosticSimulations++;

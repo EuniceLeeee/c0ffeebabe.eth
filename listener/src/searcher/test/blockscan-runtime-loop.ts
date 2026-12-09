@@ -2650,16 +2650,17 @@ test("hot-recovery isolated: same-anchor distinct deadlines, bounded backlog, no
     await assert.rejects(pass(106),/strict current/);assert.equal(l.priceCatchupPending,true);
     const stale=byPrefix("[searcher/blockscan-family] {").filter(v=>[105,106].includes(v.source_block));
     assert.equal(stale.length,2);assert(stale.every(v=>v.startup_warm===false&&v.stages.state.status==="failed"&&v.outcome==="stale_state"));
-    const before=f.inputs.length;await pass(617);assert.equal(f.inputs.length,before,"recovery cannot start funding");
-    assert.deepEqual(steps,[[104,360],[360,616],[616,617]]);
-    assert.equal(l.priceCatchupPending,false);assert.equal(l.priceCatchupCompletedThrough,617);
-    const repairs=byPrefix("[searcher/blockscan-family] {").filter(v=>[360,616,617].includes(v.source_block));
+    const s1=104+MAX_ACTIVITY_TRANSITIONS,s2=s1+MAX_ACTIVITY_TRANSITIONS,end=s2+1;
+    const before=f.inputs.length;await pass(end);assert.equal(f.inputs.length,before,"recovery cannot start funding");
+    assert.deepEqual(steps,[[104,s1],[s1,s2],[s2,end]]);
+    assert.equal(l.priceCatchupPending,false);assert.equal(l.priceCatchupCompletedThrough,end);
+    const repairs=byPrefix("[searcher/blockscan-family] {").filter(v=>[s1,s2,end].includes(v.source_block));
     assert.equal(repairs.length,3);assert(repairs.every(v=>v.startup_warm&&v.decision==="live_continuation_prices_only"),"real timing identifies prices-only");
-    await pass(617);assert(!stages.includes("hot:617"));
-    await assert.rejects(pass(618),/strict current/);await assert.rejects(pass(619),/strict current/);
+    await pass(end);assert(!stages.includes(`hot:${end}`));
+    await assert.rejects(pass(end+1),/strict current/);await assert.rejects(pass(end+2),/strict current/);
     assert.equal(l.priceCatchupPending,false,"do not alternate endlessly without an actual formal success");
-    fail=false;await pass(620);assert.equal(p.sourceBlock,620);
+    fail=false;await pass(end+3);assert.equal(p.sourceBlock,end+3);
     assert.equal(l.recoveryWithoutFormalSuccess,false);
-    fail=true;await assert.rejects(pass(621),/strict current/);await assert.rejects(pass(622),/strict current/);assert(l.priceCatchupPending);
+    fail=true;await assert.rejects(pass(end+4),/strict current/);await assert.rejects(pass(end+5),/strict current/);assert(l.priceCatchupPending);
   }finally{await f.loop.shutdown();}
 });

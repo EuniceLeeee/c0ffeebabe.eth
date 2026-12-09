@@ -1673,6 +1673,11 @@ export async function maybeSubmitBlockScanAtomic(params: {
   config: BlockScanAtomicPolicy;
   provider: ethers.JsonRpcProvider;
   finalSimulationRuntime: FinalSimulationWorkRuntime<ResolvedPlan, SimulationResult>;
+  lowerProfitableSimulation?: (
+    plan: ResolvedPlan,
+    sim: SimulationResult,
+    control: { signal: AbortSignal; deadlineAtMs: number },
+  ) => Promise<SimulationResult>;
   sourceGeneration: number;
   bundleRouter: Pick<BundleRouter, "submit">;
   submissionCoordinator: Pick<SubmissionCoordinator, "offer">;
@@ -2069,7 +2074,18 @@ export async function maybeSubmitBlockScanAtomic(params: {
     ) {
       throw preparationResult.reason;
     }
-    const sim = simulationResult.value;
+    let sim = simulationResult.value;
+    if (
+      sim.success &&
+      sim.netProfit > 0n &&
+      params.historicalExecutionMode !== "source-block" &&
+      params.lowerProfitableSimulation
+    ) {
+      sim = await params.lowerProfitableSimulation(resolved, sim, {
+        signal,
+        deadlineAtMs: passDeadlineAtMs,
+      });
+    }
     if (preparationResult.status === "fulfilled") {
       initialHeaderReused = preparationResult.value.initialHeaderReused;
       oraclePrefetched = preparationResult.value.oraclePrefetched;
@@ -3915,11 +3931,23 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
           context: continuationContext,
         })
       : undefined;
+    const dryRunCrossIdentityResume =
+      continuePrices &&
+      acceptanceResume === undefined &&
+      env.SEARCHER_DRYRUN_ALLOW_CROSS_IDENTITY_RESUME === "1";
+    if (dryRunCrossIdentityResume) {
+      assert(
+        atomicPolicy.dryRun && !atomicPolicy.blockScanSubmit && !blindProductionAudit,
+        "SEARCHER_DRYRUN_ALLOW_CROSS_IDENTITY_RESUME requires non-submitting dry-run",
+      );
+    }
     const store = new LivePricingContinuationStore(
       continuationDirectory,
       identity,
       native?.producerIdentities,
-      acceptanceResume !== undefined ? { allowCrossIdentityRead: true } : undefined,
+      acceptanceResume !== undefined || dryRunCrossIdentityResume
+        ? { allowCrossIdentityRead: true }
+        : undefined,
     );
     continuationStore = store;
     if (!continuePrices && acceptanceResume === undefined) {
@@ -3974,7 +4002,9 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
       const restoredVerifiedQuotedIds = new Set<string>();
       const effectiveChangedSelectors =
         acceptanceResume?.changedSelectors ?? native?.changedSelectors;
-      const shouldReconcileReady = Boolean(native || acceptanceResume !== undefined);
+      const shouldReconcileReady = Boolean(
+        native || acceptanceResume !== undefined || dryRunCrossIdentityResume,
+      );
       const restoreOutcome = await currentRuntimeCoordinator.restoreHistoricalBaseline(
         restored.pricing,
         {
@@ -3986,7 +4016,8 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
                 reconcileReady: {
                   force:
                     (effectiveChangedSelectors?.size ?? 0) > 0 ||
-                    (acceptanceResume !== undefined && restored.identity !== identity),
+                    ((acceptanceResume !== undefined || dryRunCrossIdentityResume) &&
+                      restored.identity !== identity),
                   entryTokens: flashEntryTokens,
                   ownsPaidVariant: (edge, variant) =>
                     strictRuntimeRoot.ownsSqlMarketVariant(edge, variant),
@@ -4103,6 +4134,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
       restoredVerifiedQuotedCount = restoredVerifiedQuotedIds.size;
       const needsBaselineRotation =
         restoreOutcome.readyReconciled ||
+        (dryRunCrossIdentityResume && restored.identity !== identity) ||
         (acceptanceResume !== undefined &&
           (restored.identity !== identity ||
             (pendingFreshStartupDirections?.size ?? 0) > 0 ||
@@ -4300,6 +4332,24 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     input.backrunStatePublisher ?? { publish() {} };
 
   let radarBlockCounter = 0;
+  const directFinalSimulation =
+    enableBlockScan && blockScanFinalSimulationMethod === "eth_simulateV1"
+      ? Object.assign(
+          new EthSimulateV1Simulator(
+            rpcUrl,
+            executionIdentity.executor,
+            executionIdentity.transactionOrigin,
+            finalSimulationExecutorRuntimeCode,
+            rawExecutionEntry,
+            chainDiagnosticCode,
+            {
+              solverBatchProbe: env.SEARCHER_SOLVER_BATCH_PROBE !== "0",
+              staticLowering: env.SEARCHER_BOTVM_STATIC_LOWERING !== "0",
+            },
+          ),
+          { concurrency: blockScanFinalSimulationConcurrency },
+        )
+      : undefined;
   const blockScanRuntimeLoop = new BlockScanRuntimeLoop({
     enabled: enableBlockScan,
     ...(historicalReadOnly ? { historicalReadOnly: true as const } : {}),
@@ -4423,21 +4473,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
       poolRevertAttributor: blockScanPoolRevertAttributor,
       record: logBlockScanAmountEvent,
     }),
-    directFinalSimulation:
-      enableBlockScan && blockScanFinalSimulationMethod === "eth_simulateV1"
-        ? Object.assign(
-            new EthSimulateV1Simulator(
-              rpcUrl,
-              executionIdentity.executor,
-              executionIdentity.transactionOrigin,
-              finalSimulationExecutorRuntimeCode,
-              rawExecutionEntry,
-              chainDiagnosticCode,
-              { solverBatchProbe: env.SEARCHER_SOLVER_BATCH_PROBE !== "0" },
-            ),
-            { concurrency: blockScanFinalSimulationConcurrency },
-          )
-        : undefined,
+    directFinalSimulation,
     rpcUrl,
     strictSession: strictSessionFor,
     sourceSimulationFactory,
@@ -4661,6 +4697,12 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     submitAtomic(atomicInput) {
       return maybeSubmitBlockScanAtomic({
         ...atomicInput,
+        ...(directFinalSimulation
+          ? {
+              lowerProfitableSimulation: (plan, sim, control) =>
+                directFinalSimulation.tryLowerProfitablePlan(plan, sim, control),
+            }
+          : {}),
         ...(historicalReadOnly ? { historicalReadOnly: true } : {}),
         ...(dryRunRecordOnly ? { dryRunRecordOnly: true } : {}),
         config: runtimeAtomicPolicy,

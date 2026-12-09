@@ -275,7 +275,7 @@ export interface BlockTouchedReadOptions {
   };
 }
 
-export const MAX_ACTIVITY_TRANSITIONS = 256;
+export const MAX_ACTIVITY_TRANSITIONS = 1024;
 /** A broken range is not by itself proof that its published base was reorged. */
 export class BlockActivityRangeInvalidatedError extends Error {}
 
@@ -360,7 +360,7 @@ const ERC20_TRANSFER_TOPIC =
 /**
  * Reads log identities and call targets into the single refresh set consumed
  * by block-scan pricing. Optional catch-up covers every transition after the
- * previous source, with at most 256 transitions and no partial-range return.
+ * previous source, with at most MAX_ACTIVITY_TRANSITIONS (1024) transitions and no partial-range return.
  * Same-height/same-hash is an empty set without I/O; rollback
  * or same-height reorg rejects before I/O. Ordinary one-block calls are unchanged.
  */
@@ -399,7 +399,7 @@ export async function readBlockTouchedStateKeys(
   const previousHash = rawPreviousHash.toLowerCase();
   const transitions = blockNumber - previousNumber;
   if (transitions < 0 || transitions > MAX_ACTIVITY_TRANSITIONS) {
-    throw new Error("activity range must contain 0..256 forward transitions; full refresh required");
+    throw new Error(`activity range must contain 0..${MAX_ACTIVITY_TRANSITIONS} forward transitions; full refresh required`);
   }
   const assertOpen = (): void => {
     if (signal?.aborted) throw signal.reason ?? new Error("activity range aborted");

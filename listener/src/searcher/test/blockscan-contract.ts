@@ -1,6 +1,6 @@
 import { ethers } from "ethers";
 import { deepEqual, rejects } from "node:assert/strict";
-import { readBlockTouchedStateKeys,
+import { MAX_ACTIVITY_TRANSITIONS, readBlockTouchedStateKeys,
   type BlockTouchedCanonicalAnchor, type BlockTouchedProvider,
   type BlockTouchedStateKeyResolver } from "../blockscan-touched-state.js";
 import type { BlockScanOpportunity } from "../detector/detector.js";
@@ -664,7 +664,7 @@ tests.push({
     const empty = rangeFixture(rangeStart);
     const touched = await empty.read();
     assert(touched.size === 0 && empty.reads.length === 0, "same-height same-hash has no transitions or I/O");
-    for (const target of [rangeStart - 1, rangeStart + 257, Number.MAX_SAFE_INTEGER, NaN, -1]) {
+    for (const target of [rangeStart - 1, rangeStart + MAX_ACTIVITY_TRANSITIONS + 1, Number.MAX_SAFE_INTEGER, NaN, -1]) {
       const fixture = rangeFixture(target);
       await rejects(fixture.read(), /range|anchor/);
       assert(fixture.reads.length === 0, "invalid or over-bound range must not read a partial history");
@@ -673,9 +673,10 @@ tests.push({
     mismatch.range.previousSource.hash = parentHash;
     await rejects(mismatch.read(), /same.height|anchor|chain/);
     assert(mismatch.reads.length === 0, "same-height reorg cannot look like an empty range");
-    const max = rangeFixture(rangeStart + 256);
+    const max = rangeFixture(rangeStart + MAX_ACTIVITY_TRANSITIONS);
     await max.read();
-    assert(max.reads.length === 255 + 256 * 2, "exact bound reads all 256 transitions without rereading target header");
+    assert(max.reads.length === (MAX_ACTIVITY_TRANSITIONS - 1) + MAX_ACTIVITY_TRANSITIONS * 2,
+      `exact bound reads all ${MAX_ACTIVITY_TRANSITIONS} transitions without rereading target header`);
     const emptyBlocks = rangeFixture(rangeStart + 2);
     emptyBlocks.provider.getLogs = async filter => { emptyBlocks.reads.push(`logs:${"blockHash" in filter ? Number(BigInt(filter.blockHash)) : "unpinned"}`); return []; };
     emptyBlocks.provider.send = async (_method, params) => { emptyBlocks.reads.push(`trace:${Number(BigInt(String(params[0])))}`); return []; };
@@ -956,17 +957,17 @@ tests.push({
 });
 
 tests.push({
-  name: "completed provider memo is bounded at 256 blocks and never shares in-flight reads",
+  name: `completed provider memo is bounded at ${MAX_ACTIVITY_TRANSITIONS} blocks and never shares in-flight reads`,
   run: async () => {
     const fixture = rangeFixture();
     const readOne = (number: number) => readBlockTouchedStateKeys(fixture.provider, number, manager, rangeAnchor(number),
       { ...fixture.range, previousSource: { number: number - 1, hash: rangeHash(number - 1) } });
-    for (let number = rangeStart + 1; number <= rangeStart + 257; number++) await readOne(number);
+    for (let number = rangeStart + 1; number <= rangeStart + MAX_ACTIVITY_TRANSITIONS + 1; number++) await readOne(number);
     fixture.reads.length = 0;
     await readOne(rangeStart + 2);
-    deepEqual(fixture.reads, [], "the oldest of the retained 256 blocks is still reusable");
+    deepEqual(fixture.reads, [], `the oldest of the retained ${MAX_ACTIVITY_TRANSITIONS} blocks is still reusable`);
     await readOne(rangeStart + 1);
-    deepEqual(fixture.reads, [`logs:${rangeStart + 1}`, `trace:${rangeStart + 1}`], "the 257th-oldest block has been evicted");
+    deepEqual(fixture.reads, [`logs:${rangeStart + 1}`, `trace:${rangeStart + 1}`], `the ${MAX_ACTIVITY_TRANSITIONS + 1}th-oldest block has been evicted`);
     const concurrent = rangeFixture(rangeStart + 1);
     const getLogs = concurrent.provider.getLogs.bind(concurrent.provider);
     let release!: () => void;
