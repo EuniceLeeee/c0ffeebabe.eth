@@ -30,7 +30,9 @@ import { compileDeclarativeValues } from "../venues/declarative-values.js";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import type { StrictSimulateRequest } from "../revm-sim-client.js";
-import { buildBlockScanEthView } from "../blockscan-eth-view.js";
+import { buildBlockScanEthView, createIncrementalBlockScanEthViewBuilder, isEthViewBuiltFromEdges } from "../blockscan-eth-view.js";
+import { scanBlockStateFromResolvedMids } from "../detector/blockscan-scanner-core.js";
+import { encodeSelectorFundingCallData, selectorFundingCallArguments, normalizeSelectorNativeFundingDefinition } from "../venues/selector-native-funding-definition.js";
 import {
   buildEffectiveMids,
   effectiveAmountReferences,
@@ -2516,4 +2518,172 @@ test("Iteration-15: blockscan-eth-view lossless composite Top-K pruning and huge
     );
     assert.equal(pruned.comparableTokens, unpruned.comparableTokens);
   }
+});
+
+test("Iteration-16 (Wave A): hub-cascade partial-mark EthView, frozen scanner index, and direct funding ABI encoder match exact baselines", () => {
+  const weth = ADDR.WETH.toLowerCase();
+  const hub = addr(0x7701);
+  const tokA = addr(0x7702);
+  const tokB = addr(0x7703);
+
+  const mkEdge = (idx: number, tokenIn: string, tokenOut: string, instanceKey: string): TokenEdge =>
+    Object.freeze({
+      tokenIn,
+      tokenOut,
+      adapterId: `test-adapter-${idx % 3}`,
+      target: addr(0x9000 + idx),
+      instanceKey,
+      executionVariantKey: `var-${idx}`,
+      canonicalEdgeId: `candidate-edge:v1:${(0xaa00 + idx).toString(16).padStart(64, "0")}`,
+      slotKind: "swap",
+      edgeKind: "swap",
+      capitalMechanism: "none",
+      leavesStandingPosition: false,
+      requiresRuntimeEvidence: false,
+    });
+
+  const eWethHub = mkEdge(1, weth, hub, "p-wh");
+  const eHubWeth = mkEdge(2, hub, weth, "p-hw");
+  const eHubA1 = mkEdge(3, hub, tokA, "p-ha1");
+  const eAHub1 = mkEdge(4, tokA, hub, "p-ah1");
+  const eWethA = mkEdge(5, weth, tokA, "p-wa");
+  const eAWeth = mkEdge(6, tokA, weth, "p-aw");
+  const eAB = mkEdge(7, tokA, tokB, "p-ab");
+  const eBA = mkEdge(8, tokB, tokA, "p-ba");
+  const eWethB = mkEdge(9, weth, tokB, "p-wb");
+  const eBWeth = mkEdge(10, tokB, weth, "p-bw");
+  const frozenEdges = Object.freeze([eWethHub, eHubWeth, eHubA1, eAHub1, eWethA, eAWeth, eAB, eBA, eWethB, eBWeth]);
+
+  const mkMid = (edge: TokenEdge, amtIn: bigint, amtOut: bigint) => ({
+    kind: "external-swap" as const,
+    pool: edge.instanceKey!,
+    edges: [edge],
+    mid: Number(amtOut) / Number(amtIn),
+    feeBps: 0,
+    depthProxy: 0,
+    quoteAmountIn: amtIn,
+    quoteAmountOut: amtOut,
+  });
+
+  const mids1 = new Map<string, any>([
+    [blockScanEdgeKey(eWethHub), mkMid(eWethHub, 1000n, 2000n)],
+    [blockScanEdgeKey(eHubWeth), mkMid(eHubWeth, 2000n, 1000n)],
+    [blockScanEdgeKey(eHubA1), mkMid(eHubA1, 1000n, 1050n)],
+    [blockScanEdgeKey(eAHub1), mkMid(eAHub1, 1000n, 1020n)],
+    [blockScanEdgeKey(eWethA), mkMid(eWethA, 1000n, 2050n)],
+    [blockScanEdgeKey(eAWeth), mkMid(eAWeth, 2000n, 1010n)],
+    [blockScanEdgeKey(eAB), mkMid(eAB, 1000n, 1030n)],
+    [blockScanEdgeKey(eBA), mkMid(eBA, 1000n, 1020n)],
+    [blockScanEdgeKey(eWethB), mkMid(eWethB, 1000n, 2010n)],
+    [blockScanEdgeKey(eBWeth), mkMid(eBWeth, 2000n, 1030n)],
+  ]);
+
+  const inc = createIncrementalBlockScanEthViewBuilder();
+  const src1 = { number: 100, hash: b32(100), generation: 1 };
+  const v1 = inc(src1, frozenEdges, mids1, 10, false);
+  assert.equal(isEthViewBuiltFromEdges(v1, frozenEdges), true);
+
+  // Move hub price only (WETH<->hub): exercises sameMarkIn != sameMarkOut partial reuse!
+  const mids2 = new Map(mids1);
+  mids2.set(blockScanEdgeKey(eWethHub), mkMid(eWethHub, 1000n, 2040n));
+  mids2.set(blockScanEdgeKey(eHubWeth), mkMid(eHubWeth, 2040n, 1000n));
+  const src2 = { number: 101, hash: b32(101), generation: 2 };
+  const v2Inc = inc(src2, frozenEdges, mids2, 10, false);
+  const v2Full = buildBlockScanEthView(frozenEdges, mids2, 10, false);
+  assert.deepEqual(v2Inc.signals, v2Full.signals);
+  assert.deepEqual(v2Inc.quotes, v2Full.quotes);
+  assert.equal(v2Inc.comparableTokens, v2Full.comparableTokens);
+  assert.equal(v2Inc.missingBuyReference, v2Full.missingBuyReference);
+  assert.equal(v2Inc.missingSellReference, v2Full.missingSellReference);
+
+  // Frozen scanner core fast-path must match mutable (non-frozen) edges with and without exclusions
+  const scanCfg = {
+    maxHops: 4,
+    minSpreadBps: 10,
+    budgetMs: 2000,
+    maxCandidates: 64,
+    enumerationBackend: "typescript" as const,
+    enumerationMethod: "joint-dfs" as const,
+    pricedTokens: new Map<string, { maxBorrow: bigint }>([[weth, { maxBorrow: 10n ** 21n }]]),
+  };
+  const mutableEdges = [...frozenEdges];
+  const outFrozen = scanBlockStateFromResolvedMids({
+    edges: frozenEdges as unknown as TokenEdge[],
+    sourceBlock: 101,
+    swapTouched: null,
+    cfg: scanCfg,
+    mids: mids2,
+    ethView: v2Inc,
+  });
+  const outMutable = scanBlockStateFromResolvedMids({
+    edges: mutableEdges,
+    sourceBlock: 101,
+    swapTouched: null,
+    cfg: scanCfg,
+    mids: mids2,
+    ethView: v2Inc,
+  });
+  assert.deepEqual(outFrozen.opportunities.map(o => o.cycleId), outMutable.opportunities.map(o => o.cycleId));
+  assert.equal(outFrozen.debug.skippedVenues, outMutable.debug.skippedVenues);
+
+  // With poolRevertExcludedEdge excluding one edge
+  const excl = (e: TokenEdge) => e === eHubA1;
+  const outFrozenExcl = scanBlockStateFromResolvedMids({
+    edges: frozenEdges as unknown as TokenEdge[],
+    sourceBlock: 101,
+    swapTouched: null,
+    cfg: scanCfg,
+    mids: mids2,
+    ethView: v2Inc,
+    poolRevertExcludedEdge: excl,
+  });
+  const outMutableExcl = scanBlockStateFromResolvedMids({
+    edges: mutableEdges,
+    sourceBlock: 101,
+    swapTouched: null,
+    cfg: scanCfg,
+    mids: mids2,
+    ethView: v2Inc,
+    poolRevertExcludedEdge: excl,
+  });
+  assert.deepEqual(outFrozenExcl.opportunities.map(o => o.cycleId), outMutableExcl.opportunities.map(o => o.cycleId));
+  assert.equal(outFrozenExcl.debug.skippedVenues, outMutableExcl.debug.skippedVenues);
+
+  // Direct funding ABI encoder parity against selectorFundingCallArguments + Interface.encodeFunctionData
+  const def = normalizeSelectorNativeFundingDefinition({
+    format: "selector-family/v2",
+    selector: "0x5c38449e",
+    signature: "flashLoan(address,address[],uint256[],bytes)",
+    domain: "funding",
+    parameters: [
+      { path: [0], role: "recipient" },
+      { path: [1], role: "tokenIn" },
+      { path: [2], role: "amountIn" },
+      { path: [3], role: "children" },
+    ],
+    execution: {
+      callback: {
+        signature: "receiveFlashLoan(address[],uint256[],uint256[],bytes)",
+        dataArgument: 3,
+        args: [["$tokenIn"], ["$amountIn"], ["$fee"], "$children"],
+      },
+      repayment: { mode: "transfer" },
+    },
+    funding: {
+      liquidity: { target: "$tokenIn", signature: "balanceOf(address) view returns (uint256)", args: ["$provider"], result: 0 },
+      fee: { kind: "constant", amount: "0" },
+    },
+  });
+  const env = {
+    provider: addr(0xaaaa),
+    tokenIn: addr(0xbbbb),
+    executor: addr(0xcccc),
+    amountIn: 123456789n,
+    children: "0xdeadbeef",
+    args: [addr(0x1), [addr(0x2)], ["1"], "0x"],
+  };
+  const iface = new Interface([def.signature]);
+  const expectedData = iface.encodeFunctionData(def.signature, selectorFundingCallArguments(def, env));
+  const fastData = encodeSelectorFundingCallData(def, env);
+  assert.equal(fastData, expectedData);
 });

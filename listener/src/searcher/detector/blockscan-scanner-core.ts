@@ -1,4 +1,4 @@
-import { buildBlockScanEthView, ethViewStatistics, type BlockScanEthView } from "../blockscan-eth-view.js";
+import { buildBlockScanEthView, ethViewStatistics, isEthViewBuiltFromEdges, type BlockScanEthView } from "../blockscan-eth-view.js";
 import { DEFAULT_ALLOW_REPEATED_POOLS, resolvePairedEnumerationMethod, type PairedEnumerationMethod } from "./blockscan-paired-dfs.js";
 import { enumeratePaired, resolvePairedEnumerationBackend, type PairedEnumerationBackend } from "./blockscan-paired-enumerator.js";
 import { canonicalTokenRing, cycleFingerprint } from "./cycle-fingerprint.js";
@@ -184,6 +184,33 @@ interface RankedOpportunity {
   estSpreadBps: number;
 }
 
+interface CachedConversionIndex {
+  readonly allConversion: readonly TokenEdge[];
+  readonly keys: readonly string[];
+  readonly byId: ReadonlyMap<string, TokenEdge>;
+}
+const frozenConversionIndexCache = new WeakMap<readonly TokenEdge[], CachedConversionIndex>();
+
+function getCachedConversionIndex(edges: readonly TokenEdge[]): CachedConversionIndex | undefined {
+  if (!Object.isFrozen(edges)) return undefined;
+  let cached = frozenConversionIndexCache.get(edges);
+  if (cached !== undefined) return cached;
+  const allConversion: TokenEdge[] = [];
+  const keys: string[] = [];
+  const byId = new Map<string, TokenEdge>();
+  for (let i = 0; i < edges.length; i++) {
+    const edge = edges[i]!;
+    if (!isBlockScanConversionEdge(edge)) continue;
+    const key = blockScanEdgeKey(edge);
+    allConversion.push(edge);
+    keys.push(key);
+    byId.set(key, edge);
+  }
+  cached = { allConversion, keys, byId };
+  frozenConversionIndexCache.set(edges, cached);
+  return cached;
+}
+
 export function scanBlockStateFromResolvedMids(input: {
   edges: TokenEdge[];
   sourceBlock: number;
@@ -206,29 +233,89 @@ export function scanBlockStateFromResolvedMids(input: {
   onTiming?: (timing: BlockScanScanTiming) => void;
 }): BlockScanOutcome {
   const started = Date.now(), deadlineAtMs = started + input.cfg.budgetMs;
-  const eligibleEdges: TokenEdge[] = [];
-  const poolViewEdges: TokenEdge[] = [];
-  let poolRevertExcludedPriced = false;
-  for (const edge of input.edges) {
-    if (!isBlockScanConversionEdge(edge)) continue;
-    if (input.poolRevertExcludedEdge?.(edge)) {
-      // Effective publication already removes most run-excluded prices. Only
-      // a newly excluded priced edge requires rebuilding conversion references.
-      if (input.mids.has(blockScanEdgeKey(edge))) poolRevertExcludedPriced = true;
-      continue;
-    }
-    poolViewEdges.push(edge);
-    if (!input.edgeEligible || input.edgeEligible(edge)) eligibleEdges.push(edge);
-  }
-  const edgesById = new Map(eligibleEdges.map(edge => [blockScanEdgeKey(edge), edge]));
   const allowRepeatedPools = input.cfg.allowRepeatedPools ?? DEFAULT_ALLOW_REPEATED_POOLS;
   const allowProtocolRepeats = input.cfg.allowProtocolRepeats === true;
   let protocolRepeatRejected = 0;
-  const view = poolRevertExcludedPriced
-    ? buildBlockScanEthView(poolViewEdges, input.mids, input.cfg.ethSignalPairsPerToken, allowRepeatedPools, input.ethView)
-    : input.ethView?.allowRepeatedPools === allowRepeatedPools ? input.ethView
-    : buildBlockScanEthView(eligibleEdges, input.mids, input.cfg.ethSignalPairsPerToken, allowRepeatedPools, input.ethView);
-  const quotes = view.quotes.filter(q => edgesById.has(q.id));
+  const cachedConversion = getCachedConversionIndex(input.edges);
+  let poolRevertExcludedPriced = false;
+  let eligibleCount = 0;
+  let edgesById: { has(id: string): boolean; get(id: string): TokenEdge | undefined };
+  let view: BlockScanEthView;
+  let quotes: readonly import("./blockscan-paired-dfs.js").DfsQuote[];
+
+  if (cachedConversion !== undefined) {
+    const { allConversion, keys, byId } = cachedConversion;
+    const hasPoolRevertFilter = input.poolRevertExcludedEdge !== undefined;
+    const hasEdgeEligibleFilter = input.edgeEligible !== undefined;
+    let excludedIds: Set<string> | undefined;
+    let poolRevertExcludedIds: Set<string> | undefined;
+    if (hasPoolRevertFilter || hasEdgeEligibleFilter) {
+      const checkRevert = input.poolRevertExcludedEdge;
+      const checkEligible = input.edgeEligible;
+      for (let i = 0; i < allConversion.length; i++) {
+        const edge = allConversion[i]!;
+        if (checkRevert !== undefined && checkRevert(edge)) {
+          const key = keys[i]!;
+          if (input.mids.has(key)) poolRevertExcludedPriced = true;
+          (poolRevertExcludedIds ??= new Set()).add(key);
+          (excludedIds ??= new Set()).add(key);
+          continue;
+        }
+        if (checkEligible !== undefined && !checkEligible(edge)) {
+          (excludedIds ??= new Set()).add(keys[i]!);
+        }
+      }
+    }
+    const excludedCount = excludedIds?.size ?? 0;
+    eligibleCount = allConversion.length - excludedCount;
+    edgesById = excludedCount === 0
+      ? byId
+      : {
+          has: (id: string) => !excludedIds!.has(id) && byId.has(id),
+          get: (id: string) => (excludedIds!.has(id) ? undefined : byId.get(id)),
+        };
+    if (poolRevertExcludedPriced) {
+      const poolViewEdges = poolRevertExcludedIds === undefined
+        ? allConversion
+        : allConversion.filter((_, i) => !poolRevertExcludedIds!.has(keys[i]!));
+      view = buildBlockScanEthView(poolViewEdges, input.mids, input.cfg.ethSignalPairsPerToken, allowRepeatedPools, input.ethView);
+    } else if (input.ethView?.allowRepeatedPools === allowRepeatedPools) {
+      view = input.ethView;
+    } else {
+      const eligibleEdges = excludedIds === undefined
+        ? allConversion
+        : allConversion.filter((_, i) => !excludedIds!.has(keys[i]!));
+      view = buildBlockScanEthView(eligibleEdges, input.mids, input.cfg.ethSignalPairsPerToken, allowRepeatedPools, input.ethView);
+    }
+    if (excludedCount === 0 && isEthViewBuiltFromEdges(view, input.edges)) {
+      quotes = view.quotes;
+    } else if (excludedCount > 0 && isEthViewBuiltFromEdges(view, input.edges)) {
+      quotes = view.quotes.filter(q => !excludedIds!.has(q.id));
+    } else {
+      quotes = view.quotes.filter(q => edgesById.has(q.id));
+    }
+  } else {
+    const eligibleEdges: TokenEdge[] = [];
+    const poolViewEdges: TokenEdge[] = [];
+    for (const edge of input.edges) {
+      if (!isBlockScanConversionEdge(edge)) continue;
+      if (input.poolRevertExcludedEdge?.(edge)) {
+        // Effective publication already removes most run-excluded prices. Only
+        // a newly excluded priced edge requires rebuilding conversion references.
+        if (input.mids.has(blockScanEdgeKey(edge))) poolRevertExcludedPriced = true;
+        continue;
+      }
+      poolViewEdges.push(edge);
+      if (!input.edgeEligible || input.edgeEligible(edge)) eligibleEdges.push(edge);
+    }
+    eligibleCount = eligibleEdges.length;
+    edgesById = new Map(eligibleEdges.map(edge => [blockScanEdgeKey(edge), edge]));
+    view = poolRevertExcludedPriced
+      ? buildBlockScanEthView(poolViewEdges, input.mids, input.cfg.ethSignalPairsPerToken, allowRepeatedPools, input.ethView)
+      : input.ethView?.allowRepeatedPools === allowRepeatedPools ? input.ethView
+      : buildBlockScanEthView(eligibleEdges, input.mids, input.cfg.ethSignalPairsPerToken, allowRepeatedPools, input.ethView);
+    quotes = view.quotes.filter(q => edgesById.has(q.id));
+  }
   const ranked = new Map<string, RankedOpportunity>();
   let capitalRejected = 0;
   const preprocessingFinished = Date.now();
@@ -306,7 +393,7 @@ export function scanBlockStateFromResolvedMids(input: {
       admittedCount: ordered.filter(entry => entry.estSpreadBps >
         (input.cfg.exactAdmissionSpreadBps ?? input.cfg.minSpreadBps)).length,
       selectedCount: opportunities.length, forcedSelectionCount: 0 },
-    debug: { skippedVenues: eligibleEdges.length - quotes.length, capitalRejected,
+    debug: { skippedVenues: eligibleCount - quotes.length, capitalRejected,
       ...(allowProtocolRepeats ? { protocolRepeatRejected } : {}) },
     enumeration: { algorithm: method === "joint-dfs" ? "joint-dfs" : method === "dfs" ? "paired-dfs" : "paired-layered", backend,
       ...ethViewStatistics(view, input.cfg.minSpreadBps), ...dfs },

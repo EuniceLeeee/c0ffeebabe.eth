@@ -188,21 +188,86 @@ export function selectorFundingParameterProjection(definition:SelectorNativeFund
   return {assetsPath:asset.path,amountsPath:amount.path,multiple:parameterType(definition.signature,asset.path).baseType==="array",
     childrenIndex:definition.parameters.find(p=>p.role==="children")!.path[0]!};
 }
+interface CompiledFundingCallPlan {
+  readonly fn: FunctionFragment;
+  readonly abi: Interface;
+  readonly inputCount: number;
+  readonly nonBound: readonly {
+    readonly reference: string;
+    readonly path: readonly number[];
+    readonly isArray: boolean;
+  }[];
+}
+const compiledFundingCallPlanCache = new WeakMap<SelectorNativeFundingDefinition, CompiledFundingCallPlan>();
+function compiledFundingCallPlan(definition: SelectorNativeFundingDefinition): CompiledFundingCallPlan {
+  let plan = compiledFundingCallPlanCache.get(definition);
+  if (plan) return plan;
+  const { fn, abi } = cachedFundingAbi(definition.signature);
+  const nonBound: { reference: string; path: readonly number[]; isArray: boolean }[] = [];
+  for (const parameter of definition.parameters) {
+    if (parameter.role === "bound") continue;
+    const reference = parameter.role === "recipient" ? "$executor" : `$${parameter.role}`;
+    const type = parameterType(definition.signature, parameter.path);
+    nonBound.push({ reference, path: parameter.path, isArray: type.baseType === "array" });
+  }
+  plan = { fn, abi, inputCount: fn.inputs.length, nonBound };
+  compiledFundingCallPlanCache.set(definition, plan);
+  return plan;
+}
+function cloneFundingArgTree(value: unknown): any {
+  if (Array.isArray(value)) {
+    const out = new Array(value.length);
+    for (let i = 0; i < value.length; i++) out[i] = cloneFundingArgTree(value[i]);
+    return out;
+  }
+  if (value !== null && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>)) {
+      out[key] = cloneFundingArgTree((value as Record<string, unknown>)[key]);
+    }
+    return out;
+  }
+  return value;
+}
+function buildSelectorFundingArgs(
+  plan: CompiledFundingCallPlan,
+  environment: Readonly<Record<string, unknown>>,
+): any[] {
+  const args: any[] = environment.args !== undefined
+    ? cloneFundingArgTree(environment.args)
+    : new Array(plan.inputCount).fill(null);
+  for (let i = 0; i < plan.nonBound.length; i++) {
+    const parameter = plan.nonBound[i]!;
+    const raw = selectorFundingValue(parameter.reference, environment);
+    const replacement = parameter.isArray ? [raw] : raw;
+    let parent = args;
+    const lastIdx = parameter.path.length - 1;
+    for (let j = 0; j < lastIdx; j++) {
+      const idx = parameter.path[j]!;
+      if (!Array.isArray(parent[idx])) fail("bound tuple/array argument missing");
+      parent = parent[idx];
+    }
+    parent[parameter.path[lastIdx]!] = replacement;
+  }
+  return args;
+}
+/** Direct ABI-validated calldata encoding without JSON round-trip or decode-reencode overhead. */
+export function encodeSelectorFundingCallData(
+  definition: SelectorNativeFundingDefinition,
+  environment: Readonly<Record<string, unknown>>,
+): string {
+  const plan = compiledFundingCallPlan(definition);
+  const args = buildSelectorFundingArgs(plan, environment);
+  return plan.abi.encodeFunctionData(plan.fn, args);
+}
 /** The shared role map selects current amount/actor/asset. Only bound paths
  * retain historical arguments; array funding always executes one chosen asset. */
 export function selectorFundingCallArguments(definition:SelectorNativeFundingDefinition,environment:Readonly<Record<string,unknown>>):readonly unknown[] {
-  const { fn, abi } = cachedFundingAbi(definition.signature);
-  const args:any[]=JSON.parse(JSON.stringify(environment.args??fn.inputs.map(()=>null)));
-  for(const parameter of definition.parameters){
-    if(parameter.role==="bound")continue;
-    const reference=parameter.role==="recipient"?"$executor":`$${parameter.role}`;
-    const raw=selectorFundingValue(reference,environment),type=parameterType(definition.signature,parameter.path),replacement=type.baseType==="array"?[raw]:raw;
-    let parent=args;for(const index of parameter.path.slice(0,-1)){if(!Array.isArray(parent[index]))fail("bound tuple/array argument missing");parent=parent[index];}
-    parent[parameter.path.at(-1)!]=replacement;
-  }
+  const plan = compiledFundingCallPlan(definition);
+  const args = buildSelectorFundingArgs(plan, environment);
   // Round-trip now, so malformed retained bound arguments never reach the VM.
-  const encoded=abi.encodeFunctionData(fn,args);
-  return abi.decodeFunctionData(fn,encoded).toArray(true);
+  const encoded=plan.abi.encodeFunctionData(plan.fn,args);
+  return plan.abi.decodeFunctionData(plan.fn,encoded).toArray(true);
 }
 export function selectorFundingReadCall(read: SelectorFundingRead, environment: Readonly<Record<string,unknown>>) {
   const { fn, abi } = cachedFundingAbi(read.signature);

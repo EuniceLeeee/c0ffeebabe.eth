@@ -46,6 +46,13 @@ export interface BlockScanSeedWaveBarrierOptions {
   readonly flushWaitMs?: number;
   /** Optional abort signal releasing all waiting candidates cleanly with `expandCoarse: false`. */
   readonly signal?: AbortSignal;
+  /**
+   * When true, Tier-1 candidates (`grossWeth > estimatedGasWei` at `P`) immediately
+   * reserve a Top-K slot and launch upper coarse expansion without waiting for
+   * remaining Wave-1 stragglers, while Tier-2 candidates still wait and rank for
+   * all remaining Top-K slots. Lossless whenever <= topK Tier-1 routes occur.
+   */
+  readonly fastTrackTier1?: boolean;
 }
 
 interface RankedEntry {
@@ -130,6 +137,7 @@ export class BlockScanSeedWaveBarrier {
   private readonly expectedCount: number;
   private readonly topK: number;
   private readonly parallelUpperCoarse: boolean;
+  private readonly fastTrackTier1: boolean;
   private readonly signal: AbortSignal | undefined;
 
   private readonly settledIndices = new Set<number>();
@@ -144,6 +152,7 @@ export class BlockScanSeedWaveBarrier {
     this.expectedCount = Math.max(0, Math.floor(options.expectedCount));
     this.topK = Math.max(0, Math.floor(options.topK));
     this.parallelUpperCoarse = options.parallelUpperCoarse ?? true;
+    this.fastTrackTier1 = options.fastTrackTier1 ?? false;
     this.signal = options.signal;
 
     if (this.signal?.aborted) {
@@ -224,6 +233,32 @@ export class BlockScanSeedWaveBarrier {
     if (this.finalized) {
       this.settledIndices.add(candidate.index);
       return Promise.resolve(this.resolveLateCandidate(candidate));
+    }
+
+    if (this.fastTrackTier1) {
+      const classified = classifySeedWaveCandidate(candidate);
+      if (classified === null) {
+        this.settledIndices.add(candidate.index);
+        this.maybeFinalizeIfComplete();
+        return Promise.resolve({
+          expandCoarse: false,
+          parallelUpperCoarse: false,
+          tier: "pruned",
+          rank: null,
+        });
+      }
+      if (classified.tier === 1 && this.admittedCount < this.topK) {
+        this.admittedCount += 1;
+        const rank = this.admittedCount;
+        this.settledIndices.add(candidate.index);
+        this.maybeFinalizeIfComplete();
+        return Promise.resolve({
+          expandCoarse: true,
+          parallelUpperCoarse: this.parallelUpperCoarse,
+          tier: 1,
+          rank,
+        });
+      }
     }
 
     this.settledIndices.add(candidate.index);

@@ -77,6 +77,7 @@ async function defaultRunAcceptance({
 
   const args = [
     '--max-old-space-size=11264',
+    '--max-semi-space-size=128',
     '--import', tsxLoaderPath,
     acceptanceRunnerPath,
     '--venues-root', venuesRoot,

@@ -7,7 +7,7 @@ import type { AdapterRequest, AdapterRequestResult } from "./adapter-request-pro
 import { bindFamilyOwnedAction } from "./family-owned-action.js";
 import { selectorAssetOfferKey, selectorAssetResourceKey } from "./selector-execution-keys.js";
 import { compileSelectorNativeFundingDiscovery, normalizeSelectorNativeFundingDefinition, selectorNativeFundingFamilyId,
-  selectorFundingInstanceKey, selectorFundingImmutableParameters, selectorFundingCallArguments, selectorFundingParameterProjection, selectorFundingValue, selectorFundingReadCall, decodeSelectorFundingRead, fundingUint, freezeFundingData,
+  selectorFundingInstanceKey, selectorFundingImmutableParameters, encodeSelectorFundingCallData, selectorFundingParameterProjection, selectorFundingValue, selectorFundingReadCall, decodeSelectorFundingRead, fundingUint, freezeFundingData,
   type SelectorFundingRead, type SelectorNativeFundingDefinition, type SelectorNativeFundingCandidate } from "./selector-native-funding-definition.js";
 export { validateSelectorNativeFundingDefinition, normalizeSelectorNativeFundingDefinition, selectorNativeFundingFamilyId } from "./selector-native-funding-definition.js";
 
@@ -68,7 +68,15 @@ function prepareDataOffsetHead(fn: FunctionFragment, index: number): number {
 }
 function readDataOffsetFromBytes(head: number, bytes: Uint8Array): number {
   if(head+32>bytes.length)fail("callback ABI head bounds");
-  const offset=Number(BigInt(hexlify(bytes.slice(head,head+32))));
+  // Any valid calldata offset fits in uint32; verify leading 26 bytes are zero
+  // (exact safe-integer guard up to 2^48-1 without slice/hexlify/BigInt).
+  for(let i=head;i<head+26;i++){
+    if(bytes[i]!==0)fail("callback payload bounds");
+  }
+  let offset=0;
+  for(let i=head+26;i<head+32;i++){
+    offset=offset*256+bytes[i]!;
+  }
   const start=4+offset+32;if(!Number.isSafeInteger(start)||start<36||start>bytes.length)fail("callback payload bounds");return start;
 }
 const ETH_CALL_REQUIREMENTS = Object.freeze({ transports: Object.freeze(["eth-call" as const]) });
@@ -91,8 +99,8 @@ function validateBinding(binding:FundingExecutionBinding,definition:SelectorNati
 }
 export function compileSelectorNativeFundingFamily(raw:unknown):FundingFamilyPlugin<SelectorFundingSource,FundingEvidence,SelectorNativeFundingCandidate> {
   const definition=normalizeSelectorNativeFundingDefinition(raw),{manifest,discovery}=compileSelectorNativeFundingDiscovery(definition),id=manifest.familyId,actionId=manifest.ownedActionAdapterIds[0]!;
-  const entryFn=FunctionFragment.from(definition.signature),entryAbi=new Interface([entryFn]),canonicalEntrySig=entryFn.format("sighash");
-  const cbFn=FunctionFragment.from(definition.execution.callback.signature),cbAbi=new Interface([cbFn]);
+  const entryFn=FunctionFragment.from(definition.signature),canonicalEntrySig=entryFn.format("sighash");
+  const cbFn=FunctionFragment.from(definition.execution.callback.signature),cbAbi=new Interface([cbFn]),cbSelectorBigInt=BigInt(cbFn.selector);
   const cbHead=prepareDataOffsetHead(cbFn,definition.execution.callback.dataArgument);
   const projection=selectorFundingParameterProjection(definition);
   const outgoingHead=prepareDataOffsetHead(entryFn,projection.childrenIndex);
@@ -164,14 +172,14 @@ export function compileSelectorNativeFundingFamily(raw:unknown):FundingFamilyPlu
       const prefix=fastBytes(expected),incoming=readDataOffsetFromBytes(cbHead,prefix);
       // Authenticate ABI selector, all array heads/lengths and the borrowed asset,
       // amount and fee before invoking any child. VM authenticates sender/payload.
-      const guard=new RuntimeAmountProgram().calldata(1,0).constant(2,224n).math("shr",1,1,2).constant(2,BigInt(cbFn.selector)).equal(1,2);
+      const guard=new RuntimeAmountProgram().calldata(1,0).constant(2,224n).math("shr",1,1,2).constant(2,cbSelectorBigInt).equal(1,2);
       for(let offset=4;offset<incoming-32;offset+=32){
         let word=0n;
         for(let b=0;b<32;b++)word=(word<<8n)|BigInt(prefix[offset+b]!);
         guard.calldata(1,offset).constant(2,word).equal(1,2);
       }
       const payload=concatBytes(runtimeProgramScript(guard.bytes()),children);
-      const emptyEntry=fastBytes(entryAbi.encodeFunctionData(entryFn,selectorFundingCallArguments(definition,environment)));
+      const emptyEntry=fastBytes(encodeSelectorFundingCallData(definition,environment));
       const emptyOutgoing=readDataOffsetFromBytes(outgoingHead,emptyEntry);
       let dataBytes:Uint8Array;
       let outgoing:number;
@@ -185,7 +193,7 @@ export function compileSelectorNativeFundingFamily(raw:unknown):FundingFamilyPlu
         );
         outgoing=emptyOutgoing;
       }else{
-        const data=entryAbi.encodeFunctionData(entryFn,selectorFundingCallArguments(definition,{...environment,children:hexlify(payload)}));
+        const data=encodeSelectorFundingCallData(definition,{...environment,children:payload});
         dataBytes=fastBytes(data);
         outgoing=readDataOffsetFromBytes(outgoingHead,dataBytes);
       }

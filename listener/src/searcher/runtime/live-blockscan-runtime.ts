@@ -265,10 +265,12 @@ import {
   type StrictSessionRequest,
 } from "../strict-current-runtime-coordinator.js";
 import { PRODUCTION_STRICT_FAMILY_DECLARATIONS } from "../strict-production-family-declarations.js";
-import type {
-  StrictProductionRuntimeRoot,
-  StrictProductionRuntimeSession,
-  StrictReadyFundingAsset,
+import {
+  createStrictSourceFundingCache,
+  type StrictProductionRuntimeRoot,
+  type StrictProductionRuntimeSession,
+  type StrictReadyFundingAsset,
+  type StrictSourceFundingCache,
 } from "../strict-production-runtime-session.js";
 import type { CanonicalSource } from "../venues/adapter-request-program.js";
 import { blockScanEdgeKey } from "../venues/blockscan-state-capability.js";
@@ -914,7 +916,22 @@ export function createBlockScanPriceRuntime(input: {
   );
   const blockScanRouteTelemetry = { recordPricing: input.recordPricing };
   const strictSessionCache = new Map<string, Promise<StrictProductionRuntimeSession>>();
+  const sourceFundingCaches = new Map<string, StrictSourceFundingCache>();
   const strictExactQuoteCache = createAdapterFamilyExactQuoteCache();
+  const getSourceFundingCache = (source: CanonicalSource): StrictSourceFundingCache => {
+    const cacheKey = `${source.number}:${source.hash.toLowerCase()}:${source.generation}`;
+    let cache = sourceFundingCaches.get(cacheKey);
+    if (cache === undefined) {
+      cache = createStrictSourceFundingCache(source);
+      sourceFundingCaches.set(cacheKey, cache);
+      while (sourceFundingCaches.size > 2) {
+        const oldest = sourceFundingCaches.keys().next().value;
+        if (oldest === undefined) break;
+        sourceFundingCaches.delete(oldest);
+      }
+    }
+    return cache;
+  };
   const strictSessionFor: StrictSessionProvider = (
     request: StrictSessionRequest,
   ): Promise<StrictProductionRuntimeSession> => {
@@ -1031,6 +1048,10 @@ export function createBlockScanPriceRuntime(input: {
               : { simulationTransport: request.simulationTransport }),
           })
         : undefined;
+    const sourceFundingCache =
+      request.purpose === "exact-execution" && fundingAssets.length > 0
+        ? getSourceFundingCache(source)
+        : undefined;
     const created = Promise.resolve(selectRoot)
       .then((root) =>
         (root ?? strictRuntimeRoot).createSession({
@@ -1045,6 +1066,7 @@ export function createBlockScanPriceRuntime(input: {
           ...(request.requiredEdgeIds === undefined
             ? {}
             : { requiredEdgeIds: request.requiredEdgeIds }),
+          ...(sourceFundingCache === undefined ? {} : { sourceFundingCache }),
         }),
       )
       .then(

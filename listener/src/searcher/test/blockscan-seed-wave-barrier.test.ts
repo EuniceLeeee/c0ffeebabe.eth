@@ -224,3 +224,71 @@ test("BlockScanSeedWaveBarrier does not deadlock on errors, skips, duplicate set
   assert.equal(dAbort.expandCoarse, false);
   assert.equal(dAbort.tier, "pruned");
 });
+
+test("BlockScanSeedWaveBarrier fastTrackTier1 immediately releases Tier-1 and pruned routes while still ranking Tier-2 for remaining topK slots", async () => {
+  // 5 candidates, topK = 2, fastTrackTier1 = true
+  // #0: Tier 1 (gross 150 > gas 50) -> must resolve IMMEDIATELY while cohort is still open!
+  // #1: pruned (gross 0) -> must resolve IMMEDIATELY!
+  // #2: Tier 2 (gross 50 <= gas 100, cap 200 -> 0.00) -> waits for Wave-1 completion
+  // #3: Tier 2 (gross 50 <= gas 100, cap 2000 -> +0.45) -> waits for Wave-1 completion, wins remaining slot #2!
+  // #4: settled without expansion (e.g. reverted) -> triggers finalization
+  const barrier = new BlockScanSeedWaveBarrier({
+    expectedCount: 5,
+    topK: 2,
+    parallelUpperCoarse: true,
+    fastTrackTier1: true,
+  });
+
+  // Tier-1 resolves before anyone else settles!
+  const d0 = await barrier.waitForWave1Decision({
+    index: 0,
+    candidateIndex: 0,
+    pWeth: 100n,
+    capWeth: 10_000n,
+    grossWeth: 150n,
+    estimatedGasWei: 50n,
+  });
+  assert.equal(barrier.isFinalized, false);
+  assert.deepEqual(d0, { expandCoarse: true, parallelUpperCoarse: true, tier: 1, rank: 1 });
+
+  // Pruned also resolves immediately without holding the worker!
+  const d1 = await barrier.waitForWave1Decision({
+    index: 1,
+    candidateIndex: 1,
+    pWeth: 100n,
+    capWeth: 10_000n,
+    grossWeth: 0n,
+    estimatedGasWei: 50n,
+  });
+  assert.equal(barrier.isFinalized, false);
+  assert.deepEqual(d1, { expandCoarse: false, parallelUpperCoarse: false, tier: "pruned", rank: null });
+
+  // Tier-2 candidates wait for Wave-1 completion
+  const p2 = barrier.waitForWave1Decision({
+    index: 2,
+    candidateIndex: 2,
+    pWeth: 100n,
+    capWeth: 200n,
+    grossWeth: 50n,
+    estimatedGasWei: 100n,
+  });
+  const p3 = barrier.waitForWave1Decision({
+    index: 3,
+    candidateIndex: 3,
+    pWeth: 100n,
+    capWeth: 2_000n,
+    grossWeth: 50n,
+    estimatedGasWei: 100n,
+  });
+  assert.equal(barrier.isFinalized, false);
+  assert.equal(barrier.waitingCount, 2);
+
+  // Last cohort item finishes -> barrier finalizes and grants the 1 remaining topK slot to #3!
+  barrier.markSettledWithoutExpansion(4);
+  assert.equal(barrier.isFinalized, true);
+  const [d2, d3] = await Promise.all([p2, p3]);
+  assert.equal(d3.expandCoarse, true);
+  assert.equal(d3.tier, 2);
+  assert.equal(d2.expandCoarse, false);
+  assert.equal(d2.tier, 2);
+});

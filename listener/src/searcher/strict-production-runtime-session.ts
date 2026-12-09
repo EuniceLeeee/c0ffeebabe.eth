@@ -182,6 +182,34 @@ interface FundingBinding {
   readonly offer: PreparedFundingOffer;
 }
 
+interface CachedFamilyFundingResult {
+  readonly queriedAssets: ReadonlySet<string>;
+  readonly bindings: readonly FundingBinding[];
+  readonly outcomes: readonly FundingInstanceOutcome[];
+}
+
+/**
+ * Bounded per-source Funding outcome cache. Reuses already-verified per-family
+ * Funding bindings/outcomes across same-source `exact-execution` sessions
+ * (e.g. coordinator pre-funding of all assets -> solver subset of those assets)
+ * without crossing blocks, hashes, or generations.
+ */
+export interface StrictSourceFundingCache {
+  readonly sourceNumber: number;
+  readonly sourceHash: string;
+  readonly generation: number;
+  readonly byFamily: Map<FamilyId, CachedFamilyFundingResult>;
+}
+
+export function createStrictSourceFundingCache(source: CanonicalSource): StrictSourceFundingCache {
+  return {
+    sourceNumber: source.number,
+    sourceHash: source.hash.toLowerCase(),
+    generation: source.generation,
+    byFamily: new Map(),
+  };
+}
+
 export interface StrictFundingRuntimeProjection {
   readonly outcomes: readonly FundingInstanceOutcome[];
   readonly sources: ReadonlyMap<string, FlashSource>;
@@ -839,6 +867,8 @@ export class StrictProductionRuntimeRoot {
     readonly touchedPools?: ReadonlySet<string>;
     /** Optional instance scope; pricing uses it for newly enabled Ready edges only. */
     readonly requiredEdgeIds?: ReadonlySet<string>;
+    /** Optional same-source Funding outcome cache (scoped to exact number/hash/generation). */
+    readonly sourceFundingCache?: StrictSourceFundingCache;
   }): Promise<StrictProductionRuntimeSession> {
     const sessionStartedAtMs = Date.now();
     assertCanonicalSource(input.source);
@@ -919,18 +949,48 @@ export class StrictProductionRuntimeRoot {
     const prepareFunding = async () => {
       const startedAtMs = Date.now();
       const requestedAssets = new Set(input.fundingAssets.map(cachedLowerAddress));
-      const work = this.#catalog.listAll().flatMap((family) => {
-        if (family.plugin.manifest.domain !== "funding") return [];
-        const entries = (this.#readyFundingAssetsByFamily.get(
-          family.plugin.manifest.familyId,
-        ) ?? []).filter((entry) => requestedAssets.has(entry.asset));
+      const fundingCache =
+        input.sourceFundingCache !== undefined &&
+        input.sourceFundingCache.sourceNumber === input.source.number &&
+        input.sourceFundingCache.sourceHash === input.source.hash.toLowerCase() &&
+        input.sourceFundingCache.generation === input.source.generation
+          ? input.sourceFundingCache
+          : undefined;
+      type FundingFamilyWork = {
+        readonly family: LoadedFamilyBox;
+        readonly assets: readonly string[];
+        readonly resourceBindings: readonly NonNullable<StrictReadyFundingAsset["binding"]>[];
+        readonly cached?: CachedFamilyFundingResult;
+      };
+      const work: FundingFamilyWork[] = [];
+      for (const family of this.#catalog.listAll()) {
+        if (family.plugin.manifest.domain !== "funding") continue;
+        const fid = family.plugin.manifest.familyId;
+        const entries = (this.#readyFundingAssetsByFamily.get(fid) ?? []).filter((entry) =>
+          requestedAssets.has(entry.asset),
+        );
+        if (entries.length === 0) continue;
         const assets = [...new Set(entries.map(entry => entry.asset))];
-        const resourceBindings = entries.flatMap(entry => entry.binding ? [entry.binding] : []);
-        return assets.length === 0 ? [] : [{ family, assets, resourceBindings }];
-      });
+        const cached = fundingCache?.byFamily.get(fid);
+        if (cached !== undefined && assets.every(asset => cached.queriedAssets.has(asset))) {
+          work.push({ family, assets, resourceBindings: [], cached });
+        } else {
+          const resourceBindings = entries.flatMap(entry => entry.binding ? [entry.binding] : []);
+          work.push({ family, assets, resourceBindings });
+        }
+      }
       // Independent source-pinned reads; settlement and publication retain
       // catalog order, including the first rejected Family.
-      const settled = await Promise.allSettled(work.map(async ({ family, assets, resourceBindings }) => {
+      const settled = await Promise.allSettled(work.map(async (item) => {
+        if (item.cached !== undefined) {
+          const assetSet = new Set(item.assets);
+          return {
+            family: item.family,
+            outcomes: item.cached.outcomes.filter(o => assetSet.has(cachedLowerAddress(o.asset))),
+            bindings: item.cached.bindings.filter(b => assetSet.has(cachedLowerAddress(b.offer.asset))),
+          };
+        }
+        const { family, assets, resourceBindings } = item;
         const result = await executeFundingFamilyLiquidity({
           family,
           assets,
@@ -941,7 +1001,22 @@ export class StrictProductionRuntimeRoot {
           ...(input.control === undefined ? {} : { control: input.control }),
           publisher: Object.freeze({ publish() {} }),
         });
-        return { family, result };
+        const bindings = result.offers.map((offer) => Object.freeze({ family, offer }));
+        if (
+          fundingCache !== undefined &&
+          result.outcomes.length > 0 &&
+          result.outcomes.every((outcome) => outcome.status === "verified")
+        ) {
+          const prev = fundingCache.byFamily.get(family.plugin.manifest.familyId);
+          if (prev === undefined || assets.length >= prev.queriedAssets.size) {
+            fundingCache.byFamily.set(family.plugin.manifest.familyId, {
+              queriedAssets: new Set(assets),
+              bindings,
+              outcomes: result.outcomes,
+            });
+          }
+        }
+        return { family, outcomes: result.outcomes, bindings };
       }));
       const failure = settled.find(
         (result): result is PromiseRejectedResult => result.status === "rejected",
@@ -951,9 +1026,8 @@ export class StrictProductionRuntimeRoot {
       const outcomes: FundingInstanceOutcome[] = [];
       for (const entry of settled) {
         if (entry.status !== "fulfilled") continue;
-        const { family, result } = entry.value;
-        outcomes.push(...result.outcomes);
-        bindings.push(...result.offers.map((offer) => Object.freeze({ family, offer })));
+        outcomes.push(...entry.value.outcomes);
+        bindings.push(...entry.value.bindings);
       }
       return {
         bindings, outcomes, requestedAssetCount: requestedAssets.size,

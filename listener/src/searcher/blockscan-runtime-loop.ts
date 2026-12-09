@@ -4590,6 +4590,7 @@ export class BlockScanRuntimeLoop {
             expectedCount: solverQueue.length,
             topK: solverTopKAfterP,
             parallelUpperCoarse: true,
+            fastTrackTier1: true,
             flushWaitMs: Math.max(
               50,
               Math.min(1_200, Math.floor((passDeadlineAtMs - Date.now()) * 0.45)),

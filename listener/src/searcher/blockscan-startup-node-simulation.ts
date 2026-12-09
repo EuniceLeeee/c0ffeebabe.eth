@@ -121,6 +121,8 @@ export function createStartupNodeSimulation(input: {
   const hotItemsPerCall = boundedEnvInt(process.env.SEARCHER_STARTUP_BATCH_HOT_ITEMS_PER_CALL, 12, 2, 30);
   const hotCallsPerSim = boundedEnvInt(process.env.SEARCHER_STARTUP_BATCH_HOT_CALLS_PER_SIM, 2, 1, 3);
   const hotMaxItems = boundedEnvInt(process.env.SEARCHER_STARTUP_BATCH_HOT_MAX_ITEMS, 2048, 64, 8192);
+  const hotTargetEnvelopes = boundedEnvInt(process.env.SEARCHER_STARTUP_BATCH_HOT_TARGET_ENVELOPES, 96, 8, 256);
+  const hotMaxItemsPerCall = Math.max(hotItemsPerCall, boundedEnvInt(process.env.SEARCHER_STARTUP_BATCH_HOT_MAX_ITEMS_PER_CALL, 12, 2, 30));
   const coldItemsPerCall = boundedEnvInt(process.env.SEARCHER_STARTUP_BATCH_COLD_ITEMS_PER_CALL, 30, 2, 30);
   const coldCallsPerSim = boundedEnvInt(process.env.SEARCHER_STARTUP_BATCH_COLD_CALLS_PER_SIM, 3, 1, 3);
   // Family each-block refreshes: own coalescing group, smaller envelopes so the
@@ -297,11 +299,20 @@ export function createStartupNodeSimulation(input: {
             : isHotBatch
               ? Math.min(gasCalls, hotCallsPerSim)
               : Math.min(gasCalls, coldCallsPerSim);
-          const perCall = eachBlock
+          let perCall = eachBlock
             ? eachBlockItemsPerCall
             : isHotBatch
               ? hotItemsPerCall
               : coldItemsPerCall;
+          // On large steady-state blocks (>384 directions), smoothly scale items/call
+          // within [hotItemsPerCall, hotMaxItemsPerCall] so envelopes fit in one transport
+          // wave without queuing or tripping the 200 req/s pacer window.
+          if (isHotBatch && all.length > perCall * callsPerSim * hotTargetEnvelopes) {
+            perCall = Math.min(
+              hotMaxItemsPerCall,
+              Math.ceil(all.length / (callsPerSim * hotTargetEnvelopes)),
+            );
+          }
           const envCap = Math.min(MAX_ENVELOPE_ITEMS, callsPerSim * perCall);
           const envelopes: PendingBatchItem[][] = [];
           for (let i = 0; i < all.length; i += envCap) {

@@ -252,10 +252,10 @@ test('buildDryRunEnvironment & prepareRunDirectory isolate bindings cache, enfor
   assert.equal(env.SEARCHER_BLOCKSCAN_FINAL_SIM_METHOD, 'eth_simulateV1');
   assert.equal(env.SEARCHER_STARTUP_BATCH_PROBE, '1');
   assert.equal(env.SEARCHER_SOLVER_BATCH_PROBE, '1');
-  assert.equal(env.SEARCHER_BLOCKSCAN_SOLVER_PARALLEL_COARSE, '0');
-  assert.equal(env.SEARCHER_BLOCKSCAN_STATE_RPC_BATCH_CONCURRENCY, '24');
-  assert.equal(env.SEARCHER_BLOCKSCAN_EXACT_RPC_BATCH_CONCURRENCY, '36');
-  assert.equal(env.SEARCHER_RPC_TRANSPORT_MAX_CONCURRENCY, '60');
+  assert.equal(env.SEARCHER_BLOCKSCAN_SOLVER_PARALLEL_COARSE, '1');
+  assert.equal(env.SEARCHER_BLOCKSCAN_STATE_RPC_BATCH_CONCURRENCY, '48');
+  assert.equal(env.SEARCHER_BLOCKSCAN_EXACT_RPC_BATCH_CONCURRENCY, '48');
+  assert.equal(env.SEARCHER_RPC_TRANSPORT_MAX_CONCURRENCY, '96');
   assert.equal(env.SEARCHER_BLOCKSCAN_SOLVE_CONCURRENCY, '8');
   assert.equal(env.SEARCHER_BLOCKSCAN_SOLVER_QUOTE_CONCURRENCY, '256');
   assert.equal(env.SEARCHER_BLOCKSCAN_MAX_CANDIDATES, '256');

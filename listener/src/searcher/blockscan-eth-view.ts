@@ -174,6 +174,12 @@ const sameRate = (a: RawTokenRate | undefined, b: RawTokenRate | undefined) =>
 const workStats = new WeakMap<BlockScanEthView, { touchedMode: EthReferenceTouchedMode; fullBuild: boolean;
   changedDirections: number; updatedQuotes: number; recomputedPairs: number; recomputedTokens: number; rankedTokens: number;
   nativeDelta: boolean; projectionRowsVisited: number; derivedRowsVisited: number; quoteMembershipChanged: boolean }>();
+const ethViewSourceEdges = new WeakMap<BlockScanEthView, readonly TokenEdge[]>();
+
+/** True when `view` was built directly from the exact frozen `edges` array reference. */
+export function isEthViewBuiltFromEdges(view: BlockScanEthView, edges: readonly TokenEdge[]): boolean {
+  return ethViewSourceEdges.get(view) === edges;
+}
 
 function sameTopology(work: EthViewWork, edges: readonly TokenEdge[]): boolean {
   if (work.edges === edges && work.allImmutable && Object.isFrozen(edges)) return true;
@@ -413,30 +419,46 @@ function buildEthView(
     let outSet = work.activeByToken.get(tokenOut);
     if (!outSet) { outSet = new Set(); work.activeByToken.set(tokenOut, outSet); }
     outSet.add(id);
-    const reusableCol = old && old.quote.instance === instance && old.quote.tokenIn === tokenIn &&
-      old.quote.tokenOut === tokenOut && sameRate(old.quote, rate) &&
-      sameRate(old.markIn, mIn) && sameRate(old.markOut, mOut);
-    const q: DfsQuote = reusableCol ? old.quote : { id, instance, ...(resources === undefined ? {} : { resources }), tokenIn, tokenOut, ...rate,
+    const sameQuoteCore = Boolean(
+      old && old.quote.instance === instance && old.quote.tokenIn === tokenIn &&
+      old.quote.tokenOut === tokenOut && sameRate(old.quote, rate),
+    );
+    const sameMarkIn = sameQuoteCore && sameRate(old!.markIn, mIn);
+    const sameMarkOut = sameQuoteCore && sameRate(old!.markOut, mOut);
+    const reusableCol = sameMarkIn && sameMarkOut;
+    const q: DfsQuote = reusableCol ? old!.quote : { id, instance, ...(resources === undefined ? {} : { resources }), tokenIn, tokenOut, ...rate,
       value: mIn && mOut ? { num: rate.num * mOut.num * mIn.den,
         den: rate.den * mOut.den * mIn.num } : null };
-    const rawEntry: EffectiveEthColumns = reusableCol ? old : { quote: q, markIn: mIn, markOut: mOut,
-      buy: mIn ? { quote: q, price: { num: q.den * mIn.num, den: q.num * mIn.den } } : undefined,
-      sell: mOut ? { quote: q, price: { num: q.num * mOut.num, den: q.den * mOut.den } } : undefined };
+    const buyOffer: Offer | undefined = sameMarkIn
+      ? old!.buy
+      : mIn ? { quote: q, price: { num: q.den * mIn.num, den: q.num * mIn.den } } : undefined;
+    const sellOffer: Offer | undefined = sameMarkOut
+      ? old!.sell
+      : mOut ? { quote: q, price: { num: q.num * mOut.num, den: q.den * mOut.den } } : undefined;
+    const rawEntry: EffectiveEthColumns = reusableCol ? old! : { quote: q, markIn: mIn, markOut: mOut,
+      buy: buyOffer, sell: sellOffer };
     const entry: EffectiveEthColumns = reusableCol || !effective ? rawEntry : Object.freeze(rawEntry);
     columns.set(id, entry);
     if (!effective) work.cols.set(id, entry);
     replaceContribution(id, old, entry);
     if (reusableCol) continue;
     updatedQuotes++;
-    dirtyTokens.add(tokenIn); dirtyTokens.add(tokenOut);
-    if (entry.buy) {
-      const list = work.buy.get(tokenOut) ?? new Map();
-      list.set(id, entry.buy); work.buy.set(tokenOut, list);
-    } else work.buy.get(tokenOut)?.delete(id);
-    if (entry.sell) {
-      const list = work.sell.get(tokenIn) ?? new Map();
-      list.set(id, entry.sell); work.sell.set(tokenIn, list);
-    } else work.sell.get(tokenIn)?.delete(id);
+    if (!sameMarkIn) {
+      dirtyTokens.add(tokenOut);
+      if (entry.buy) {
+        let list = work.buy.get(tokenOut);
+        if (!list) { list = new Map(); work.buy.set(tokenOut, list); }
+        list.set(id, entry.buy);
+      } else work.buy.get(tokenOut)?.delete(id);
+    }
+    if (!sameMarkOut) {
+      dirtyTokens.add(tokenIn);
+      if (entry.sell) {
+        let list = work.sell.get(tokenIn);
+        if (!list) { list = new Map(); work.sell.set(tokenIn, list); }
+        list.set(id, entry.sell);
+      } else work.sell.get(tokenIn)?.delete(id);
+    }
   }
   // Native rows already identify same-amount new observations, disables and
   // recoveries. Do not rediscover them by scanning the completed table.
@@ -669,17 +691,20 @@ function buildEthView(
   if (dirtyTokens.size) {
     const retained = signals.filter(signal => !dirtyTokens.has(signal.token));
     changedSignals.sort(signalOrder);
-    const merged: DirectedPriceSignal[] = [];
-    let a = 0, b = 0;
-    while (a < retained.length || b < changedSignals.length) {
-      if (b === changedSignals.length || a < retained.length && signalOrder(retained[a]!, changedSignals[b]!) <= 0)
-        merged.push(retained[a++]!);
-      else merged.push(changedSignals[b++]!);
+    const retLen = retained.length, chgLen = changedSignals.length;
+    const merged = new Array<DirectedPriceSignal>(retLen + chgLen);
+    let a = 0, b = 0, out = 0;
+    while (a < retLen && b < chgLen) {
+      if (signalOrder(retained[a]!, changedSignals[b]!) <= 0) merged[out++] = retained[a++]!;
+      else merged[out++] = changedSignals[b++]!;
     }
+    while (a < retLen) merged[out++] = retained[a++]!;
+    while (b < chgLen) merged[out++] = changedSignals[b++]!;
     signals = merged;
   }
   const view = { quotes, signals, signalPairsPerToken, allowRepeatedPools, referenceEthPerRaw: marks,
     comparableTokens, missingBuyReference, missingSellReference };
+  ethViewSourceEdges.set(view, edges);
   workStats.set(view, { touchedMode, fullBuild: !reusable, changedDirections: changes.size, updatedQuotes,
     recomputedPairs: referenceUpdate?.recomputedPairs ?? 0, recomputedTokens: referenceUpdate?.recomputedTokens ?? 0,
     rankedTokens: dirtyTokens.size, nativeDelta: nativeChangedIds !== undefined,
