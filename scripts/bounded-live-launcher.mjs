@@ -584,7 +584,7 @@ async function supervise(options, profile, release) {
       OWNER_PRIVATE_KEY: secret, SEARCHER_RUNTIME_COMMIT: release.head,
       SEARCHER_PREPARED_READY_GENERATION: String(runReady.generation),
       SEARCHER_PREPARED_READY_SHA256: runReady.readySha256 };
-    child = spawn(profile.node, ['--max-old-space-size=11264', '--max-semi-space-size=128', '--import', 'tsx', 'src/searcher/main.ts'],
+    child = spawn(profile.node, ['--expose-gc', '--max-old-space-size=11264', '--max-semi-space-size=128', '--import', 'tsx', 'src/searcher/main.ts'],
       { cwd: join(profile.release, 'runtime/listener'), env, stdio: ['ignore', 'pipe', 'pipe'] });
     record('process', { pid: child.pid, unit: UNIT, startedAt: new Date().toISOString() });
     const redact = line => line.replaceAll(secret, '[KEY_REDACTED]').replaceAll(check.endpoint, '[RPC_REDACTED]')

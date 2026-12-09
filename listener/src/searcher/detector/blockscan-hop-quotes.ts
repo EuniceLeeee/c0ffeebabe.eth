@@ -20,6 +20,11 @@ export function fastPositiveRatioFloat(num: bigint, den: bigint): number {
 }
 
 const quoteFloatMemo = new WeakMap<DfsQuote, { rate: number; val: number }>();
+export function seedDfsQuoteFloats(q: DfsQuote, rate: number, val: number): void {
+  if (rate > 0 && Number.isFinite(rate) && (q.value === null || (val > 0 && Number.isFinite(val)))) {
+    quoteFloatMemo.set(q, { rate, val: q.value === null ? NaN : val });
+  }
+}
 export function cachedDfsQuoteFloats(q: DfsQuote): { rate: number; val: number } {
   let hit = quoteFloatMemo.get(q);
   if (hit !== undefined) return hit;
@@ -323,6 +328,199 @@ export function selectTopHopQuotesWithKept(
       for (let i = 0; i < n; i++) {
         if (selectedMask[i] === 1) result.push(quotes[i]!);
       }
+      return { quotes: result, keptIds: cache.keptIds };
+    }
+  }
+
+  // Incremental ±delta path when quote membership changes by a bounded delta
+  // (e.g., pools added/removed on steady-state blocks): avoids re-ranking all
+  // untouched token pairs while preserving exact validation, tie-breaking, and order.
+  if (
+    cache !== undefined &&
+    cache.limit === limit &&
+    n > 0 &&
+    Math.abs(n - cache.prevQuotes.length) <= 4096
+  ) {
+    const prevQuotes = cache.prevQuotes;
+    const oldIndexById = cache.indexById;
+    const seenOld = new Uint8Array(prevQuotes.length);
+    const seenNewIds = new Set<string>();
+    const modified: Array<{ oldIdx: number; quote: DfsQuote }> = [];
+    const added: DfsQuote[] = [];
+
+    // Pass 1: validate & detect duplicates before mutating cached state.
+    for (let i = 0; i < n; i++) {
+      const q = quotes[i]!;
+      const oldIdx = oldIndexById.get(q.id);
+      if (oldIdx !== undefined) {
+        if (seenOld[oldIdx] === 1) throw new Error("duplicate directed quote id");
+        seenOld[oldIdx] = 1;
+        const old = prevQuotes[oldIdx]!;
+        if (q !== old) {
+          validateSingleQuote(q);
+          modified.push({ oldIdx, quote: q });
+        }
+      } else {
+        if (seenNewIds.has(q.id)) throw new Error("duplicate directed quote id");
+        seenNewIds.add(q.id);
+        validateSingleQuote(q);
+        added.push(q);
+      }
+    }
+
+    const removedIndices: number[] = [];
+    for (let i = 0; i < prevQuotes.length; i++) {
+      if (seenOld[i] === 0) removedIndices.push(i);
+    }
+
+    if (added.length + removedIndices.length + modified.length <= (n >> 1)) {
+      const dirtyPairs = new Set<string>();
+      const oldPairKeyOfIndex = cache.pairKeyOfIndex;
+      const nextPairKeyByModifiedOldIdx = new Map<number, string>();
+
+      for (let k = 0; k < removedIndices.length; k++) {
+        const remIdx = removedIndices[k]!;
+        const old = prevQuotes[remIdx]!;
+        if (old.value !== null) {
+          const oldPairKey = oldPairKeyOfIndex[remIdx]!;
+          const oldBucket = cache.pairBuckets.get(oldPairKey);
+          if (oldBucket !== undefined) {
+            const pos = oldBucket.indexOf(old);
+            if (pos !== -1) {
+              const last = oldBucket.pop()!;
+              if (pos < oldBucket.length) oldBucket[pos] = last;
+            }
+            if (oldBucket.length === 0) cache.pairBuckets.delete(oldPairKey);
+          }
+          dirtyPairs.add(oldPairKey);
+        }
+      }
+
+      for (let k = 0; k < modified.length; k++) {
+        const { oldIdx, quote: q } = modified[k]!;
+        const old = prevQuotes[oldIdx]!;
+        const oldPairKey = oldPairKeyOfIndex[oldIdx]!;
+        const sameRankingInputs =
+          q.tokenIn === old.tokenIn &&
+          q.tokenOut === old.tokenOut &&
+          q.instance === old.instance &&
+          q.num === old.num &&
+          q.den === old.den &&
+          (q.value !== null) === (old.value !== null);
+
+        if (sameRankingInputs) {
+          if (q.value !== null) {
+            const bucket = cache.pairBuckets.get(oldPairKey);
+            if (bucket !== undefined) {
+              const pos = bucket.indexOf(old);
+              if (pos !== -1) bucket[pos] = q;
+            }
+          }
+          nextPairKeyByModifiedOldIdx.set(oldIdx, oldPairKey);
+          continue;
+        }
+
+        const newPairKey =
+          q.tokenIn === old.tokenIn && q.tokenOut === old.tokenOut
+            ? oldPairKey
+            : `${q.tokenIn}\u0000${q.tokenOut}`;
+        nextPairKeyByModifiedOldIdx.set(oldIdx, newPairKey);
+        if (old.value !== null) {
+          const oldBucket = cache.pairBuckets.get(oldPairKey);
+          if (oldBucket !== undefined) {
+            const pos = oldBucket.indexOf(old);
+            if (pos !== -1) {
+              const last = oldBucket.pop()!;
+              if (pos < oldBucket.length) oldBucket[pos] = last;
+            }
+            if (oldBucket.length === 0) cache.pairBuckets.delete(oldPairKey);
+          }
+          dirtyPairs.add(oldPairKey);
+        }
+        if (q.value !== null) {
+          let newBucket = cache.pairBuckets.get(newPairKey);
+          if (newBucket === undefined) {
+            newBucket = [q];
+            cache.pairBuckets.set(newPairKey, newBucket);
+          } else {
+            newBucket.push(q);
+          }
+          dirtyPairs.add(newPairKey);
+        }
+      }
+
+      const addedPairKeys = new Map<string, string>();
+      for (let k = 0; k < added.length; k++) {
+        const q = added[k]!;
+        const pairKey = `${q.tokenIn}\u0000${q.tokenOut}`;
+        addedPairKeys.set(q.id, pairKey);
+        if (q.value !== null) {
+          let bucket = cache.pairBuckets.get(pairKey);
+          if (bucket === undefined) {
+            bucket = [q];
+            cache.pairBuckets.set(pairKey, bucket);
+          } else {
+            bucket.push(q);
+          }
+          dirtyPairs.add(pairKey);
+        }
+      }
+
+      if (dirtyPairs.size > 0) {
+        const scratch = new Set<string>();
+        for (const pairKey of dirtyPairs) {
+          const oldChosen = cache.pairSelectedIds.get(pairKey);
+          if (oldChosen !== undefined) {
+            for (let j = 0; j < oldChosen.length; j++) {
+              cache.keptIds.delete(oldChosen[j]!);
+            }
+          }
+          const bucket = cache.pairBuckets.get(pairKey);
+          if (bucket === undefined || bucket.length === 0) {
+            cache.pairSelectedIds.delete(pairKey);
+            continue;
+          }
+          scratch.clear();
+          rankPairBucket(bucket, limit, scratch);
+          const chosen: string[] = [];
+          for (const id of scratch) {
+            chosen.push(id);
+            cache.keptIds.add(id);
+          }
+          cache.pairSelectedIds.set(pairKey, chosen);
+        }
+      }
+
+      const nextPrevQuotes = new Array<DfsQuote>(n);
+      const nextPairKeyOfIndex = new Array<string>(n);
+      const nextIndexById = new Map<string, number>();
+      const nextSelectedMask = new Uint8Array(n);
+      const result: DfsQuote[] = [];
+      for (let i = 0; i < n; i++) {
+        const q = quotes[i]!;
+        nextPrevQuotes[i] = q;
+        nextIndexById.set(q.id, i);
+        const oldIdx = oldIndexById.get(q.id);
+        nextPairKeyOfIndex[i] =
+          oldIdx !== undefined
+            ? (nextPairKeyByModifiedOldIdx.get(oldIdx) ?? oldPairKeyOfIndex[oldIdx]!)
+            : addedPairKeys.get(q.id)!;
+        if (cache.keptIds.has(q.id)) {
+          nextSelectedMask[i] = 1;
+          result.push(q);
+        }
+      }
+
+      lastHopSelectionCache = {
+        limit,
+        prevQuotes: nextPrevQuotes,
+        pairKeyOfIndex: nextPairKeyOfIndex,
+        pairBuckets: cache.pairBuckets,
+        pairSelectedIds: cache.pairSelectedIds,
+        selectedMask: nextSelectedMask,
+        indexById: nextIndexById,
+        keptIds: cache.keptIds,
+      };
       return { quotes: result, keptIds: cache.keptIds };
     }
   }

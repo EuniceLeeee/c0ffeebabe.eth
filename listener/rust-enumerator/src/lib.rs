@@ -16,6 +16,7 @@ use num_bigint::BigUint;
 use num_integer::Integer;
 
 mod joint_dfs;
+mod keccak;
 
 const NONE: u32 = u32::MAX;
 const CHUNK: usize = 65_536;
@@ -124,6 +125,10 @@ pub struct CompactJointDeltaInput {
     pub deadline_at_ms: f64,
     pub threads: u32,
     pub memory_limit_bytes: f64,
+    pub removed_indices: Option<Uint32Array>,
+    pub value_only: Option<Uint8Array>,
+    pub slot_orders: Option<Float64Array>,
+    pub slots_len: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1450,6 +1455,21 @@ impl JointGraphSession {
 #[napi]
 pub fn api_version() -> u32 {
     2
+}
+
+#[napi]
+pub fn keccak256_utf8(input: String) -> String {
+    keccak::keccak256_to_prefixed_hex(input.as_bytes())
+}
+
+#[napi]
+pub fn keccak256_hex(hex: String) -> Result<String> {
+    keccak::keccak256_hex_str(&hex)
+}
+
+#[napi]
+pub fn keccak256_bytes(bytes: Uint8Array) -> String {
+    keccak::keccak256_to_prefixed_hex(bytes.as_ref())
 }
 
 #[cfg(test)]

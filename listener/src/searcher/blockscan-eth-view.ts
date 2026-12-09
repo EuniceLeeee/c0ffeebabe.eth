@@ -1,9 +1,10 @@
 import { ADDR } from "../shared/constants/addresses.js";
-import { DirectedRateReferenceIndex, type RawTokenRate } from "./blockscan-amount-reference.js";
+import { DirectedRateReferenceIndex, fastPositiveRatioFloat, type RawTokenRate } from "./blockscan-amount-reference.js";
 import { visitEffectiveEnumerationQuotes, withEffectiveRowColumns, effectiveNativeChangesSince, effectiveEnumerationQuote,
   type EffectiveEnumerationPricing, type EffectiveMidSnapshot } from "./blockscan-effective-mid.js";
 import type { ResolvedBlockScanQuote } from "./detector/blockscan-scanner-core.js";
 import { aboveSpread, DEFAULT_ALLOW_REPEATED_POOLS, quotesShareResource, type DfsQuote, type DirectedPriceSignal } from "./detector/blockscan-paired-dfs.js";
+import { seedDfsQuoteFloats } from "./detector/blockscan-hop-quotes.js";
 import type { TokenEdge } from "./planner/token-graph.js";
 import { blockScanEdgeKey } from "./venues/blockscan-state-capability.js";
 import { edgeInstanceKey, explicitStateResourceKeys, stateResourceSetIdentity } from "./venues/route-instance-identity.js";
@@ -14,27 +15,7 @@ const approxCache = new WeakMap<RawTokenRate, number>();
 const approxRatio = (r: RawTokenRate): number => {
   let cached = approxCache.get(r);
   if (cached !== undefined) return cached;
-  let n = Number(r.num), d = Number(r.den);
-  let res = NaN;
-  if (Number.isFinite(n) && Number.isFinite(d)) {
-    if (n > 0 && d > 0) {
-      const q = n / d;
-      if (q > 0 && Number.isFinite(q)) res = q;
-    }
-  } else if (r.num > 0n && r.den > 0n) {
-    let a = r.num, b = r.den;
-    const minKeep = 1n << 64n;
-    while ((!Number.isFinite(n) || !Number.isFinite(d)) && a >= minKeep && b >= minKeep) {
-      a >>= 256n;
-      b >>= 256n;
-      n = Number(a);
-      d = Number(b);
-    }
-    if (n > 0 && Number.isFinite(n) && d > 0 && Number.isFinite(d)) {
-      const q = n / d;
-      if (q > 0 && Number.isFinite(q)) res = q;
-    }
-  }
+  const res = fastPositiveRatioFloat(r.num, r.den);
   approxCache.set(r, res);
   return res;
 };
@@ -51,6 +32,20 @@ const compare = (a: RawTokenRate, b: RawTokenRate): number => {
   const delta = a.num * b.den - b.num * a.den;
   return delta < 0n ? -1 : delta > 0n ? 1 : 0;
 };
+const compareOfferPrice = (a: Offer, b: Offer): number => {
+  if (a.price === b.price) return 0;
+  const fa = a.priceFloat;
+  const fb = b.priceFloat;
+  if (fa > 0 && fb > 0 && Number.isFinite(fa) && Number.isFinite(fb)) {
+    const diff = fa - fb;
+    const tol = (fa + fb) * 1e-11;
+    if (diff > tol) return 1;
+    if (diff < -tol) return -1;
+  }
+  const delta = a.price.num * b.price.den - b.price.num * a.price.den;
+  return delta < 0n ? -1 : delta > 0n ? 1 : 0;
+};
+const EMPTY_SIGNALS: readonly DirectedPriceSignal[] = Object.freeze([]);
 // For canonical lowercase hex addresses (0x...) and candidate-edge IDs
 // (candidate-edge:v1:<hex>), ASCII code-unit order matches ICU localeCompare
 // ('0'..'9' < 'a'..'f'). Fall back to localeCompare for any other shape.
@@ -131,7 +126,7 @@ export interface BlockScanEthView {
   readonly missingSellReference: number;
 }
 
-type Offer = { quote: DfsQuote; price: RawTokenRate };
+type Offer = { quote: DfsQuote; price: RawTokenRate; priceFloat: number };
 export interface EffectiveEthColumns {
   quote: DfsQuote;
   markIn: RawTokenRate | undefined;
@@ -426,15 +421,39 @@ function buildEthView(
     const sameMarkIn = sameQuoteCore && sameRate(old!.markIn, mIn);
     const sameMarkOut = sameQuoteCore && sameRate(old!.markOut, mOut);
     const reusableCol = sameMarkIn && sameMarkOut;
-    const q: DfsQuote = reusableCol ? old!.quote : { id, instance, ...(resources === undefined ? {} : { resources }), tokenIn, tokenOut, ...rate,
-      value: mIn && mOut ? { num: rate.num * mOut.num * mIn.den,
-        den: rate.den * mOut.den * mIn.num } : null };
-    const buyOffer: Offer | undefined = sameMarkIn
-      ? old!.buy
-      : mIn ? { quote: q, price: { num: q.den * mIn.num, den: q.num * mIn.den } } : undefined;
-    const sellOffer: Offer | undefined = sameMarkOut
-      ? old!.sell
-      : mOut ? { quote: q, price: { num: q.num * mOut.num, den: q.den * mOut.den } } : undefined;
+    let q: DfsQuote;
+    let buyOffer: Offer | undefined;
+    let sellOffer: Offer | undefined;
+    if (reusableCol) {
+      q = old!.quote;
+      buyOffer = old!.buy;
+      sellOffer = old!.sell;
+    } else {
+      const rateFloat = fastPositiveRatioFloat(rate.num, rate.den);
+      const mInFloat = mIn ? approxRatio(mIn) : NaN;
+      const mOutFloat = mOut ? approxRatio(mOut) : NaN;
+      q = { id, instance, ...(resources === undefined ? {} : { resources }), tokenIn, tokenOut, ...rate,
+        value: mIn && mOut ? { num: rate.num * mOut.num * mIn.den,
+          den: rate.den * mOut.den * mIn.num } : null };
+      const valFloat = mIn && mOut ? (rateFloat * mOutFloat) / mInFloat : NaN;
+      seedDfsQuoteFloats(q, rateFloat, valFloat);
+      if (sameMarkIn) {
+        buyOffer = old!.buy;
+      } else if (mIn) {
+        const price = { num: q.den * mIn.num, den: q.num * mIn.den };
+        const pf = mInFloat / rateFloat;
+        const priceFloat = pf > 0 && Number.isFinite(pf) ? pf : fastPositiveRatioFloat(price.num, price.den);
+        buyOffer = { quote: q, price, priceFloat };
+      }
+      if (sameMarkOut) {
+        sellOffer = old!.sell;
+      } else if (mOut) {
+        const price = { num: q.num * mOut.num, den: q.den * mOut.den };
+        const pf = rateFloat * mOutFloat;
+        const priceFloat = pf > 0 && Number.isFinite(pf) ? pf : fastPositiveRatioFloat(price.num, price.den);
+        sellOffer = { quote: q, price, priceFloat };
+      }
+    }
     const rawEntry: EffectiveEthColumns = reusableCol ? old! : { quote: q, markIn: mIn, markOut: mOut,
       buy: buyOffer, sell: sellOffer };
     const entry: EffectiveEthColumns = reusableCol || !effective ? rawEntry : Object.freeze(rawEntry);
@@ -475,8 +494,8 @@ function buildEthView(
     // older amount/source/lineage. A failed row cannot retain a valid ETH price.
     if (row.eth !== eth || row.enumeration !== mids.get(id)) columns.set(id, eth);
   }
-  const cmpBuy = (a: Offer, b: Offer): number => compare(a.price, b.price) || fastCompareId(a.quote.id, b.quote.id);
-  const cmpSell = (a: Offer, b: Offer): number => compare(b.price, a.price) || fastCompareId(a.quote.id, b.quote.id);
+  const cmpBuy = (a: Offer, b: Offer): number => compareOfferPrice(a, b) || fastCompareId(a.quote.id, b.quote.id);
+  const cmpSell = (a: Offer, b: Offer): number => compareOfferPrice(b, a) || fastCompareId(a.quote.id, b.quote.id);
   const betterBuyOffer = (a: Offer, b: Offer): boolean => cmpBuy(a, b) < 0;
   const betterSellOffer = (a: Offer, b: Offer): boolean => cmpSell(a, b) < 0;
   const changedSignals: DirectedPriceSignal[] = [];
@@ -486,11 +505,43 @@ function buildEthView(
     const sellMap = work.sell.get(token);
     if (!buyMap || buyMap.size === 0 || !sellMap || sellMap.size === 0) { work.pairs.delete(token); continue; }
     let composite = false;
-    if (!allowRepeatedPools) {
-      for (const b of buyMap.values()) { if ((b.quote.resources?.length ?? 1) > 1) { composite = true; break; } }
-      if (!composite) {
-        for (const s of sellMap.values()) { if ((s.quote.resources?.length ?? 1) > 1) { composite = true; break; } }
+    let topBuy: Offer | undefined;
+    for (const b of buyMap.values()) {
+      if (!allowRepeatedPools && !composite && (b.quote.resources?.length ?? 1) > 1) composite = true;
+      if (topBuy === undefined || betterBuyOffer(b, topBuy)) topBuy = b;
+    }
+    let topSell: Offer | undefined;
+    for (const s of sellMap.values()) {
+      if (!allowRepeatedPools && !composite && (s.quote.resources?.length ?? 1) > 1) composite = true;
+      if (topSell === undefined || betterSellOffer(s, topSell)) topSell = s;
+    }
+    // Fast lossless short-circuit: when max sell price <= min buy price, no pair can
+    // produce a positive spread (signal.num > signal.den). Skip array copies, sorting,
+    // heap construction, and 512-bit BigInt products; compute only exact `comparable`.
+    if (compareOfferPrice(topSell!, topBuy!) <= 0) {
+      let comparable = allowRepeatedPools;
+      if (!comparable) {
+        if (!composite) {
+          const inst0 = topSell!.quote.instance;
+          for (const b of buyMap.values()) {
+            if (b.quote.instance !== inst0) { comparable = true; break; }
+          }
+          if (!comparable) {
+            for (const s of sellMap.values()) {
+              if (s.quote.instance !== inst0) { comparable = true; break; }
+            }
+          }
+        } else {
+          outer: for (const b of buyMap.values()) {
+            for (const s of sellMap.values()) {
+              if (!quotesShareResource(b.quote, s.quote)) { comparable = true; break outer; }
+            }
+          }
+        }
       }
+      work.pairs.set(token, { comparable, signals: EMPTY_SIGNALS });
+      if (comparable) comparableTokens++;
+      continue;
     }
     const signals: DirectedPriceSignal[] = [];
     let buys: Offer[];
@@ -516,14 +567,6 @@ function buildEthView(
       // At most K buys compatible with topSell can ever appear in Top-K (each beats
       // any (K+1)-th compatible buy paired with any sell), and we retain all buys
       // that conflict with topSell (typically 1-10 edges). Symmetrically for sells.
-      let topBuy: Offer | undefined;
-      for (const b of buyMap.values()) {
-        if (topBuy === undefined || betterBuyOffer(b, topBuy)) topBuy = b;
-      }
-      let topSell: Offer | undefined;
-      for (const s of sellMap.values()) {
-        if (topSell === undefined || betterSellOffer(s, topSell)) topSell = s;
-      }
       const topSellQuote = topSell!.quote;
       const topBuyQuote = topBuy!.quote;
       if (buyMap.size > pruneThreshold) {
@@ -575,9 +618,17 @@ function buildEthView(
     // Each buy is a descending row of sell/buy spreads. Merge row heads to
     // obtain exact top-K without materializing the full buy × sell product.
     // Buy/sell index tie-breaks also preserve the original K=1 choice.
-    type Pair = { buy: number; sell: number; signal: DirectedPriceSignal };
+    type Pair = { buy: number; sell: number; signal: DirectedPriceSignal; spreadFloat: number };
     const heap: Pair[] = [];
     const better = (a: Pair, b: Pair) => {
+      const fa = a.spreadFloat;
+      const fb = b.spreadFloat;
+      if (fa > 0 && fb > 0 && Number.isFinite(fa) && Number.isFinite(fb)) {
+        const diff = fa - fb;
+        const tol = (fa + fb) * 1e-11;
+        if (diff > tol) return true;
+        if (diff < -tol) return false;
+      }
       const order = compare(a.signal, b.signal);
       return order > 0 || (order === 0 && (a.buy < b.buy || (a.buy === b.buy && a.sell < b.sell)));
     };
@@ -586,8 +637,11 @@ function buildEthView(
       while (!allowRepeatedPools && si < sells.length && quotesShareResource(sells[si]!.quote, b.quote)) si++;
       if (si === sells.length) return;
       const s = sells[si]!;
-      const item: Pair = { buy: bi, sell: si, signal: { token, buy: b.quote.id, sell: s.quote.id,
-        num: s.price.num * b.price.den, den: s.price.den * b.price.num } };
+      const signal: DirectedPriceSignal = { token, buy: b.quote.id, sell: s.quote.id,
+        num: s.price.num * b.price.den, den: s.price.den * b.price.num };
+      const sf = s.priceFloat / b.priceFloat;
+      const spreadFloat = sf > 0 && Number.isFinite(sf) ? sf : approxRatio(signal);
+      const item: Pair = { buy: bi, sell: si, signal, spreadFloat };
       let i = heap.length; heap.push(item);
       while (i > 0) {
         const parent = (i - 1) >> 1;
@@ -616,11 +670,11 @@ function buildEthView(
     // therefore dominate all omitted rows, including the existing index ties.
     // Pool exclusion changes each row's first sell: keep all seeds in that case.
     const seedLimit = allowRepeatedPools ? Math.min(signalPairsPerToken, buys.length) : buys.length;
-    const topSellPrice = sells[0]!.price;
+    const topSellOffer = sells[0]!;
     for (let bi = 0; bi < seedLimit; bi++) {
-      // Since sells is sorted descending and buys ascending, once topSellPrice <= buys[bi].price,
+      // Since sells is sorted descending and buys ascending, once topSellOffer <= buys[bi],
       // no row >= bi can ever produce signal.num > signal.den (which line below breaks on).
-      if (heap.length > 0 && compare(topSellPrice, buys[bi]!.price) <= 0) break;
+      if (heap.length > 0 && compareOfferPrice(topSellOffer, buys[bi]!) <= 0) break;
       const si = !allowRepeatedPools && !composite && buys[bi]!.quote.instance === sells[0]!.quote.instance ? firstOtherPool : 0;
       if (si >= 0) push(bi, si);
     }
@@ -628,6 +682,9 @@ function buildEthView(
     for (let count = 0; count < signalPairsPerToken && heap.length > 0; count++) {
       const best = pop();
       if (best.signal.num <= best.signal.den) break;
+      if (best.spreadFloat > 0 && Number.isFinite(best.spreadFloat)) {
+        approxCache.set(best.signal, best.spreadFloat);
+      }
       signals.push(best.signal);
       push(best.buy, best.sell + 1);
     }

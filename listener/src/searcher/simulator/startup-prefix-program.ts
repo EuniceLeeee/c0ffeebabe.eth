@@ -1,4 +1,5 @@
-import { AbiCoder, Interface, MaxUint256, ZeroAddress, getAddress, getBytes, keccak256, toUtf8Bytes } from "ethers";
+import { AbiCoder, Interface, MaxUint256, ZeroAddress, getAddress, getBytes } from "ethers";
+import { fastKeccak256Bytes, fastKeccak256Hex, fastKeccak256Utf8 } from "../fast-keccak.js";
 import { RuntimeAmountProgram, runtimeProgramScript, runtimeSettlementFlowHash,
   withRuntimeHopContext } from "../../adapters/runtime-amount-program.js";
 import { ADDR } from "../../shared/constants/addresses.js";
@@ -27,7 +28,8 @@ export interface StartupPrefixReceipt {
   readonly amountSpent: bigint;
   readonly amountOut: bigint;
 }
-export const STARTUP_RECEIPT_TOPIC = keccak256(toUtf8Bytes("StartupPrefixReceipt(uint256,uint256,uint256,uint256)"));
+export const STARTUP_RECEIPT_TOPIC = fastKeccak256Utf8("StartupPrefixReceipt(uint256,uint256,uint256,uint256)");
+const DIAGNOSTIC_FLOW_SCRATCH = new Uint8Array(64);
 const RECORD = new Interface(["function record(uint256 hop,uint256 amountIn,uint256 amountOut,uint256 amountSpent)"]);
 const FAILURE = new Interface(["error RuntimeHopFailed(uint256 hop,address target,bytes32 flowHash,bytes reason,bytes32 proof)"]);
 const ABI = AbiCoder.defaultAbiCoder();
@@ -123,28 +125,28 @@ export function compileStartupPrefix(input: StartupPrefixInput, executor: string
       throw new Error("invalid startup prefix continuity or program");
     }
   }
-  const flowHash = runtimeSettlementFlowHash(input.amount, 0n, legs);
+  const flowHash = runtimeSettlementFlowHash(input.amount, 0n, legs, fastKeccak256Bytes);
   // Existing deployed executors accept a bounded diagnostic tag. Keep tag zero
   // and authenticate each logical hop with a distinct flow hash instead of
   // requiring new executor code when the price-path policy changes.
-  const flowHashBytes = getBytes(flowHash);
-  const hashBuf = new Uint8Array(64);
-  hashBuf.set(flowHashBytes, 0);
+  for (let i = 0; i < 32; i++) {
+    DIAGNOSTIC_FLOW_SCRATCH[i] = parseInt(flowHash.slice(2 + i * 2, 4 + i * 2), 16);
+  }
   const diagnosticFlowHashes = Object.freeze([-1, ...legs.map((_, index) => index)]
     .map(index => {
       if (index < 0) {
-        hashBuf.fill(0xff, 32, 64);
+        DIAGNOSTIC_FLOW_SCRATCH.fill(0xff, 32, 64);
       } else {
-        hashBuf.fill(0, 32, 64);
+        DIAGNOSTIC_FLOW_SCRATCH.fill(0, 32, 64);
         let v = index;
         for (let pos = 63; v > 0 && pos >= 32; pos--) {
-          hashBuf[pos] = v & 0xff;
+          DIAGNOSTIC_FLOW_SCRATCH[pos] = v & 0xff;
           v >>>= 8;
         }
       }
-      return keccak256(hashBuf);
+      return fastKeccak256Bytes(DIAGNOSTIC_FLOW_SCRATCH);
     }));
-  const recorder = fastChecksumAddress(`0x${keccak256(toUtf8Bytes(`startup-prefix-receipt:${actor}:${flowHash}`)).slice(-40)}`);
+  const recorder = fastChecksumAddress(`0x${fastKeccak256Utf8(`startup-prefix-receipt:${actor}:${flowHash}`).slice(-40)}`);
   if (actor === recorder || weth === recorder || legs.some(leg => leg.tokenIn === recorder || leg.tokenOut === recorder)) {
     throw new Error("startup prefix recorder collision");
   }
@@ -223,8 +225,8 @@ export function startupPrefixFailure(raw: string, errorData: unknown, key: strin
     const [hop, target, flow, reason, proof] = decoded.args;
     const logicalHop = compiled.diagnosticFlowHashes.indexOf(flow.toLowerCase()) - 1;
     if (hop !== 0n || logicalHop < -1 || logicalHop >= compiled.legs.length) break;
-    const expected = keccak256(ABI.encode(["bytes32", "uint256", "address", "bytes32", "bytes32"],
-      [key, hop, target, flow, keccak256(reason)]));
+    const expected = fastKeccak256Hex(ABI.encode(["bytes32", "uint256", "address", "bytes32", "bytes32"],
+      [key, hop, target, flow, fastKeccak256Hex(reason)]));
     if (proof.toLowerCase() !== expected) break;
     result = { hop: logicalHop, callTarget: target.toLowerCase(), reason };
     data = reason;

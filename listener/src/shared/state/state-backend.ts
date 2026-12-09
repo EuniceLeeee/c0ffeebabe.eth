@@ -1363,8 +1363,8 @@ export interface JsonRpcHttpTiming {
  * an interrupted request/socket so it cannot return to the free pool.
  * Request concurrency remains owned by the existing schedulers.
  */
-const JSON_RPC_HTTP_AGENT = new HttpAgent({ keepAlive: true });
-const JSON_RPC_HTTPS_AGENT = new HttpsAgent({ keepAlive: true });
+const JSON_RPC_HTTP_AGENT = new HttpAgent({ keepAlive: true, maxSockets: 128, maxFreeSockets: 96 });
+const JSON_RPC_HTTPS_AGENT = new HttpsAgent({ keepAlive: true, maxSockets: 128, maxFreeSockets: 96 });
 
 /**
  * Send one JSON-RPC request on a transport whose socket we own. Node's fetch

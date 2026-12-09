@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { keccak256, toUtf8Bytes } from "ethers";
+import { fastKeccak256Utf8 } from "./fast-keccak.js";
 import { ADDR } from "../shared/constants/addresses.js";
 import { gasReferenceInput } from "./blockscan-amount-reference.js";
 import type { StrictProductionRuntimeSession } from "./strict-production-runtime-session.js";
@@ -546,11 +546,11 @@ const executionReceiptFields = (row: EffectiveMidRow) => [row.edgeId, row.instan
  * its original source, graph and complete amount lineage. */
 export function effectiveExecutionReceiptHash(row: EffectiveMidRow, reference: EffectiveAmountReference,
   maxInputPathHops: number, targetBlock: number, scriptHash: string, variantId = row.executionVerification?.variantId): string {
-  return keccak256(toUtf8Bytes(JSON.stringify({ kind: "startup-simulation", targetBlock, scriptHash,
+  return fastKeccak256Utf8(JSON.stringify({ kind: "startup-simulation", targetBlock, scriptHash,
     ...(variantId === undefined ? {} : {variantId}),
     ...(reference.path.some(step=>step.executionVerification?.variantId!==undefined)
       ? {prefixVariants:reference.path.map(step=>step.executionVerification?.variantId??null)} : {}),
-    maxInputPathHops, row: executionReceiptFields(row), path: reference.path.map(executionReceiptFields) })));
+    maxInputPathHops, row: executionReceiptFields(row), path: reference.path.map(executionReceiptFields) }));
 }
 
 const verifiedStepHashMemo = new WeakMap<EffectiveMidRow, Map<number, boolean>>();
@@ -684,7 +684,7 @@ export function effectiveRowExecutionVerified(
         (i > 0 && (step.tokenIn !== steps[i - 1]!.tokenOut || step.amountIn !== steps[i - 1]!.amountOut)) ||
         !proof || proof.kind !== "startup-simulation" || proof.targetBlock !== evidence.targetBlock ||
         proof.scriptHash !== evidence.scriptHash ||
-        !stepProofMatchesReceiptHash(step, reference.path.slice(0, i), policy, evidence.targetBlock, evidence.scriptHash)) return false;
+        !stepProofMatchesReceiptHash(step, i === reference.path.length ? reference.path : reference.path.slice(0, i), policy, evidence.targetBlock, evidence.scriptHash)) return false;
   }
   return true;
 }
@@ -1639,7 +1639,9 @@ export async function buildEffectiveMids(input: {
         throw new Error("simulation changed the requested input lineage");
       }
       let token = weth, amount = prior.path[0]?.amountIn ?? prior.amountIn;
-      const path = actual.path.map((row, i) => {
+      const path: EffectiveMidRow[] = [];
+      for (let i = 0; i < actual.path.length; i++) {
+        const row = actual.path[i]!;
         const requested = prior.path[i]!, edge = edges.get(row.edgeId);
         if (!edge || row.edgeId !== requested.edgeId || row.instanceKey !== edgeInstanceKey(edge) ||
             row.instanceKey !== requested.instanceKey || row.tokenIn !== token ||
@@ -1655,13 +1657,25 @@ export async function buildEffectiveMids(input: {
         if (!Number.isFinite(rate) || rate <= 0 || row.effectiveMid !== rate) {
           throw new Error("simulation input lineage has an invalid rate");
         }
+        const frozenRow: EffectiveMidRow = Object.freeze({
+          ...row,
+          ...(row.executionVerification === undefined
+            ? {}
+            : {
+                executionVerification: Object.isFrozen(row.executionVerification) &&
+                    Object.getPrototypeOf(row.executionVerification) === Object.prototype
+                  ? row.executionVerification
+                  : Object.freeze({ ...row.executionVerification }),
+              }),
+          quotedAt: source,
+        });
         if (edge.executionVerification === "startup-simulation" && !effectiveRowExecutionVerified(verifyContext,
-          row, edge, { amountIn: row.amountIn, path: actual.path.slice(0, i) })) {
+          frozenRow, edge, { amountIn: frozenRow.amountIn!, path: Object.freeze(path.slice()) })) {
           throw new Error("simulation input lineage lacks current execution verification");
         }
-        token = row.tokenOut; amount = row.amountOut;
-        return Object.freeze({ ...row, quotedAt: source });
-      });
+        token = frozenRow.tokenOut; amount = frozenRow.amountOut!;
+        path.push(frozenRow);
+      }
       if (token !== item.edge.tokenIn.toLowerCase() || actual.amountIn !== amount || result.amountIn !== amount) {
         throw new Error("simulation target budget differs from the prefix output");
       }
@@ -1681,23 +1695,33 @@ export async function buildEffectiveMids(input: {
       throw new Error("invalid quote output");
     }
     const status = amountOut > 0n ? "quoted" : "no-output";
+    const frozenVerification = result.executionVerification === undefined
+      ? undefined
+      : Object.freeze({ ...result.executionVerification });
+    const created: EffectiveMidRow = Object.freeze({
+      edgeId: item.edgeId,
+      instanceKey: item.instanceKey,
+      tokenIn: item.tokenIn,
+      tokenOut: item.tokenOut,
+      amountIn,
+      status,
+      amountOut,
+      effectiveMid: amountOut > 0n ? rate : null,
+      ...(result.amountSpent === undefined ? {} : { amountSpent: result.amountSpent }),
+      ...(result.pricingMethod === undefined ? {} : { pricingMethod: result.pricingMethod }),
+      ...(frozenVerification === undefined ? {} : { executionVerification: frozenVerification }),
+      ...(status === "quoted" ? { quotedAt: source } : {}),
+    });
     if (status === "quoted" && item.edge.executionVerification === "startup-simulation" &&
-        !effectiveRowExecutionVerified(verifyContext, {
-          edgeId: item.edgeId, instanceKey: edgeInstanceKey(item.edge), tokenIn: item.edge.tokenIn.toLowerCase(),
-          tokenOut: item.edge.tokenOut.toLowerCase(), amountIn, amountOut, amountSpent: result.amountSpent,
-          effectiveMid: rate, status, quotedAt: source, pricingMethod: result.pricingMethod,
-          executionVerification: result.executionVerification,
-        }, item.edge, getRef(index))) {
+        !effectiveRowExecutionVerified(verifyContext, created, item.edge, getRef(index))) {
       throw new Error("effective quote lacks current execution verification");
     }
     if (closed()) { unavailable(index, "cancelled"); return; }
-    writeRow(index, { status, amountOut, effectiveMid: amountOut > 0n ? rate : null,
-      ...(result.amountSpent === undefined ? {} : { amountSpent: result.amountSpent }),
-      ...(result.pricingMethod === undefined ? {} : { pricingMethod: result.pricingMethod }),
-      ...(result.executionVerification === undefined ? {} : { executionVerification: Object.freeze({ ...result.executionVerification }) }),
-      ...(status === "quoted" ? { quotedAt: source } : {}) });
-    if(status==="quoted"&&item.edge.executionVerification==="startup-simulation"&&result.executionVerification?.variantId)
-      issuedRankingReceipts.add(rowAt(index)!.executionVerification!);
+    storeRow(index, created);
+    const reference = getRef(index);
+    if (reference) rowAmountReferences.set(created, reference);
+    if(status==="quoted"&&item.edge.executionVerification==="startup-simulation"&&frozenVerification?.variantId)
+      issuedRankingReceipts.add(frozenVerification);
   };
 
   // Classify carry before any quote can yield. Only snapshots built with this

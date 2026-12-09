@@ -1819,6 +1819,10 @@ struct CompactJointDeltaSlices<'a> {
     deadline_at_ms: f64,
     threads: u32,
     memory_limit_bytes: f64,
+    removed_indices: Option<&'a [u32]>,
+    value_only: Option<&'a [u8]>,
+    slot_orders: Option<&'a [f64]>,
+    slots_len: Option<u32>,
 }
 
 pub(super) fn enumerate_joint_compact_inner<F>(
@@ -2258,6 +2262,26 @@ where
     Ok(stats)
 }
 
+const SLOT_ORDER_STEP: u64 = 1u64 << 28;
+
+#[inline]
+fn empty_joint_edge() -> JointEdge {
+    JointEdge {
+        from: 0,
+        to: 0,
+        pool: 0,
+        has_value: false,
+        rate_n: WordRange { start: 0, end: 0 },
+        rate_d: WordRange { start: 0, end: 0 },
+        val_n: WordRange { start: 0, end: 0 },
+        val_d: WordRange { start: 0, end: 0 },
+        val_float: 1.0,
+        val_exact_only: false,
+        quote_float: 1.0,
+        quote_exact_only: false,
+    }
+}
+
 #[inline]
 fn edge_word_len(edge: &JointEdge) -> usize {
     (edge.rate_n.end - edge.rate_n.start) as usize
@@ -2266,14 +2290,23 @@ fn edge_word_len(edge: &JointEdge) -> usize {
         + (edge.val_d.end - edge.val_d.start) as usize
 }
 
-fn sorted_remove_u32(vec: &mut Vec<u32>, value: u32) {
-    if let Ok(pos) = vec.binary_search(&value) {
+#[inline]
+fn val_word_len(edge: &JointEdge) -> usize {
+    (edge.val_n.end - edge.val_n.start) as usize + (edge.val_d.end - edge.val_d.start) as usize
+}
+
+fn sorted_remove_by_order(vec: &mut Vec<u32>, value: u32, orders: &[u64]) {
+    let key = (orders[value as usize], value);
+    if let Ok(pos) = vec.binary_search_by_key(&key, |&id| (orders[id as usize], id)) {
+        vec.remove(pos);
+    } else if let Some(pos) = vec.iter().position(|&id| id == value) {
         vec.remove(pos);
     }
 }
 
-fn sorted_insert_u32(vec: &mut Vec<u32>, value: u32) {
-    if let Err(pos) = vec.binary_search(&value) {
+fn sorted_insert_by_order(vec: &mut Vec<u32>, value: u32, orders: &[u64]) {
+    let key = (orders[value as usize], value);
+    if let Err(pos) = vec.binary_search_by_key(&key, |&id| (orders[id as usize], id)) {
         vec.insert(pos, value);
     }
 }
@@ -2285,6 +2318,8 @@ fn sorted_insert_u32(vec: &mut Vec<u32>, value: u32) {
 pub(super) struct JointSessionState {
     valid: bool,
     edges: Vec<JointEdge>,
+    slot_active: Vec<bool>,
+    slot_order: Vec<u64>,
     bigint_words: Vec<u32>,
     live_words: usize,
     token_names: Vec<String>,
@@ -2312,6 +2347,8 @@ impl JointSessionState {
         Self {
             valid: false,
             edges: Vec::new(),
+            slot_active: Vec::new(),
+            slot_order: Vec::new(),
             bigint_words: Vec::new(),
             live_words: 0,
             token_names: Vec::new(),
@@ -2375,7 +2412,7 @@ impl JointSessionState {
         if all_ids.is_empty() {
             return;
         }
-        if limit == 0 {
+        if limit == 0 || all_ids.len() <= limit {
             for &id in all_ids.iter() {
                 let idx = id as usize;
                 if self.edges[idx].has_value {
@@ -2501,7 +2538,14 @@ impl JointSessionState {
             let end = dst.len() as u32;
             WordRange { start, end }
         };
-        for edge in &mut self.edges {
+        for (idx, edge) in self.edges.iter_mut().enumerate() {
+            if !self.slot_active[idx] {
+                edge.rate_n = WordRange { start: 0, end: 0 };
+                edge.rate_d = WordRange { start: 0, end: 0 };
+                edge.val_n = WordRange { start: 0, end: 0 };
+                edge.val_d = WordRange { start: 0, end: 0 };
+                continue;
+            }
             edge.rate_n = copy_range(&self.bigint_words, &mut compacted, edge.rate_n);
             edge.rate_d = copy_range(&self.bigint_words, &mut compacted, edge.rate_d);
             edge.val_n = copy_range(&self.bigint_words, &mut compacted, edge.val_n);
@@ -2557,7 +2601,8 @@ impl JointSessionState {
             }
             let b = signal_buys[i] as usize;
             let s = signal_sells[i] as usize;
-            if b >= quote_count || s >= quote_count {
+            if b >= quote_count || s >= quote_count || !self.slot_active[b] || !self.slot_active[s]
+            {
                 return Err(Error::from_reason("compact joint signal index out of bounds"));
             }
             let (buy, sell) = (&self.edges[b], &self.edges[s]);
@@ -2770,6 +2815,13 @@ impl JointSessionState {
         // Validation complete — commit session state atomically.
         self.valid = false;
         self.edges = new_edges;
+        self.slot_active.clear();
+        self.slot_active.resize(quote_count, true);
+        self.slot_order.clear();
+        self.slot_order.reserve(quote_count);
+        for i in 0..quote_count {
+            self.slot_order.push(((i as u64) + 1) * SLOT_ORDER_STEP);
+        }
         self.bigint_words.clear();
         self.bigint_words.extend_from_slice(bigint_words);
         self.live_words = live_words;
@@ -2876,6 +2928,10 @@ impl JointSessionState {
                 deadline_at_ms: delta.deadline_at_ms,
                 threads: delta.threads,
                 memory_limit_bytes: delta.memory_limit_bytes,
+                removed_indices: delta.removed_indices.as_ref().map(|a| a.as_ref()),
+                value_only: delta.value_only.as_ref().map(|a| a.as_ref()),
+                slot_orders: delta.slot_orders.as_ref().map(|a| a.as_ref()),
+                slots_len: delta.slots_len,
             },
             emit,
         )
@@ -2929,9 +2985,13 @@ impl JointSessionState {
         let signal_buys = delta.signal_buys;
         let signal_sells = delta.signal_sells;
         let funding_tokens = delta.funding_tokens;
+        let removed_indices = delta.removed_indices.unwrap_or(&[]);
+        let value_only_slice = delta.value_only;
+        let slot_orders_slice = delta.slot_orders;
 
         let delta_count = indices.len();
-        let quote_count = self.edges.len();
+        let old_slots_len = self.edges.len();
+        let new_slots_len = (delta.slots_len.unwrap_or(old_slots_len as u32) as usize).max(old_slots_len);
         let new_tokens_len = self.token_names.len() + delta.new_token_names.len();
         let new_pools_len = (delta.pools_len as usize).max(self.pools_len);
         if from_slice.len() != delta_count
@@ -2942,22 +3002,47 @@ impl JointSessionState {
             || quote_float_slice.len() != delta_count
             || bigint_offsets.len() != delta_count * 4 + 1
             || signal_buys.len() != signal_sells.len()
+            || value_only_slice.is_some_and(|s| s.len() != delta_count)
+            || slot_orders_slice.is_some_and(|s| s.len() != delta_count)
         {
             return Err(Error::from_reason("malformed compact joint delta input"));
+        }
+
+        let mut removed_set: FxHashSet<usize> = FxHashSet::default();
+        for &r in removed_indices {
+            let idx = r as usize;
+            if idx >= old_slots_len {
+                return Err(Error::from_reason("compact joint delta removed index out of bounds"));
+            }
+            removed_set.insert(idx);
         }
 
         let words_len = bigint_words.len();
         for i in 0..delta_count {
             let idx = indices[i] as usize;
-            let from = from_slice[i] as usize;
-            let to = to_slice[i] as usize;
-            let pool = pool_slice[i] as usize;
-            if idx >= quote_count
-                || from >= new_tokens_len
-                || to >= new_tokens_len
-                || pool >= new_pools_len
-            {
+            let is_val_only = value_only_slice.is_some_and(|s| s[i] != 0);
+            if idx >= new_slots_len {
                 return Err(Error::from_reason("compact joint delta index out of bounds"));
+            }
+            if is_val_only {
+                if idx >= old_slots_len || !self.slot_active[idx] || removed_set.contains(&idx) {
+                    return Err(Error::from_reason("compact joint value-only delta targets inactive slot"));
+                }
+            } else {
+                let from = from_slice[i] as usize;
+                let to = to_slice[i] as usize;
+                let pool = pool_slice[i] as usize;
+                if from >= new_tokens_len || to >= new_tokens_len || pool >= new_pools_len {
+                    return Err(Error::from_reason("compact joint delta index out of bounds"));
+                }
+                if let Some(orders) = slot_orders_slice {
+                    let ord = orders[i];
+                    if !ord.is_finite() || ord < 1.0 || ord > MAX_SAFE_INTEGER || ord.fract() != 0.0 {
+                        return Err(Error::from_reason("compact joint delta invalid slot order"));
+                    }
+                } else if idx >= old_slots_len || !self.slot_active[idx] || removed_set.contains(&idx) {
+                    return Err(Error::from_reason("compact joint delta missing slot order for new slot"));
+                }
             }
             let base = i * 4;
             let o0 = bigint_offsets[base];
@@ -2983,7 +3068,42 @@ impl JointSessionState {
             self.stamp.resize(new_tokens_len, 0);
             self.slot.resize(new_tokens_len, 0);
         }
+        if new_slots_len > old_slots_len {
+            self.edges.resize(new_slots_len, empty_joint_edge());
+            self.slot_active.resize(new_slots_len, false);
+            self.slot_order.resize(new_slots_len, 0);
+            self.forward_selected.resize(new_slots_len, false);
+            self.reverse_selected.resize(new_slots_len, false);
+        }
         self.pools_len = new_pools_len;
+
+        let mut dirty_out: FxHashSet<usize> = FxHashSet::default();
+        let mut dirty_in: FxHashSet<usize> = FxHashSet::default();
+
+        for &r in removed_indices {
+            let idx = r as usize;
+            if !self.slot_active[idx] {
+                continue;
+            }
+            let old = self.edges[idx];
+            self.live_words = self.live_words.saturating_sub(edge_word_len(&old));
+            sorted_remove_by_order(&mut self.all_out[old.from as usize], r, &self.slot_order);
+            sorted_remove_by_order(&mut self.all_in[old.to as usize], r, &self.slot_order);
+            if self.forward_selected[idx] {
+                self.forward_selected[idx] = false;
+                self.fwd_count -= 1;
+                sorted_remove_by_order(&mut self.sel_out[old.from as usize], r, &self.slot_order);
+            }
+            if self.reverse_selected[idx] {
+                self.reverse_selected[idx] = false;
+                self.rev_count -= 1;
+                sorted_remove_by_order(&mut self.sel_in[old.to as usize], r, &self.slot_order);
+            }
+            self.slot_active[idx] = false;
+            self.edges[idx] = empty_joint_edge();
+            dirty_out.insert(old.from as usize);
+            dirty_in.insert(old.to as usize);
+        }
 
         if !bigint_words.is_empty() {
             self.compact_arena_if_needed(bigint_words.len());
@@ -2994,18 +3114,9 @@ impl JointSessionState {
         let hop_changed = self.hop_tokens_per_step != hop_tokens_per_step;
         self.hop_tokens_per_step = hop_tokens_per_step;
 
-        let mut dirty_out: FxHashSet<usize> = FxHashSet::default();
-        let mut dirty_in: FxHashSet<usize> = FxHashSet::default();
-
         for i in 0..delta_count {
             let idx = indices[i] as usize;
             let id_u32 = idx as u32;
-            let old = self.edges[idx];
-            self.live_words = self.live_words.saturating_sub(edge_word_len(&old));
-
-            let from = from_slice[i];
-            let to = to_slice[i];
-            let pool = pool_slice[i];
             let base = i * 4;
             let o0 = word_base + bigint_offsets[base];
             let o1 = word_base + bigint_offsets[base + 1];
@@ -3014,6 +3125,30 @@ impl JointSessionState {
             let o4 = word_base + bigint_offsets[base + 4];
             let has_value = has_value_slice[i] != 0;
             let vf = if has_value { val_float_slice[i] } else { 1.0 };
+
+            if value_only_slice.is_some_and(|s| s[i] != 0) {
+                let edge = &mut self.edges[idx];
+                self.live_words = self.live_words.saturating_sub(val_word_len(edge));
+                edge.has_value = has_value;
+                edge.val_n = WordRange { start: o2, end: o3 };
+                edge.val_d = WordRange { start: o3, end: o4 };
+                edge.val_float = vf;
+                edge.val_exact_only = has_value && (!vf.is_finite() || vf <= 0.0);
+                self.live_words += val_word_len(edge);
+                dirty_out.insert(edge.from as usize);
+                dirty_in.insert(edge.to as usize);
+                continue;
+            }
+
+            let was_active = self.slot_active[idx];
+            let old = self.edges[idx];
+            if was_active {
+                self.live_words = self.live_words.saturating_sub(edge_word_len(&old));
+            }
+
+            let from = from_slice[i];
+            let to = to_slice[i];
+            let pool = pool_slice[i];
             let qf = quote_float_slice[i];
 
             let next = JointEdge {
@@ -3033,25 +3168,32 @@ impl JointSessionState {
             self.live_words += edge_word_len(&next);
             self.edges[idx] = next;
 
-            if old.from != from {
-                sorted_remove_u32(&mut self.all_out[old.from as usize], id_u32);
-                sorted_insert_u32(&mut self.all_out[from as usize], id_u32);
-                if self.forward_selected[idx] {
-                    self.forward_selected[idx] = false;
-                    self.fwd_count -= 1;
-                    sorted_remove_u32(&mut self.sel_out[old.from as usize], id_u32);
+            if !was_active {
+                self.slot_active[idx] = true;
+                self.slot_order[idx] = slot_orders_slice.unwrap()[i] as u64;
+                sorted_insert_by_order(&mut self.all_out[from as usize], id_u32, &self.slot_order);
+                sorted_insert_by_order(&mut self.all_in[to as usize], id_u32, &self.slot_order);
+            } else {
+                if old.from != from {
+                    sorted_remove_by_order(&mut self.all_out[old.from as usize], id_u32, &self.slot_order);
+                    sorted_insert_by_order(&mut self.all_out[from as usize], id_u32, &self.slot_order);
+                    if self.forward_selected[idx] {
+                        self.forward_selected[idx] = false;
+                        self.fwd_count -= 1;
+                        sorted_remove_by_order(&mut self.sel_out[old.from as usize], id_u32, &self.slot_order);
+                    }
+                    dirty_out.insert(old.from as usize);
                 }
-                dirty_out.insert(old.from as usize);
-            }
-            if old.to != to {
-                sorted_remove_u32(&mut self.all_in[old.to as usize], id_u32);
-                sorted_insert_u32(&mut self.all_in[to as usize], id_u32);
-                if self.reverse_selected[idx] {
-                    self.reverse_selected[idx] = false;
-                    self.rev_count -= 1;
-                    sorted_remove_u32(&mut self.sel_in[old.to as usize], id_u32);
+                if old.to != to {
+                    sorted_remove_by_order(&mut self.all_in[old.to as usize], id_u32, &self.slot_order);
+                    sorted_insert_by_order(&mut self.all_in[to as usize], id_u32, &self.slot_order);
+                    if self.reverse_selected[idx] {
+                        self.reverse_selected[idx] = false;
+                        self.rev_count -= 1;
+                        sorted_remove_by_order(&mut self.sel_in[old.to as usize], id_u32, &self.slot_order);
+                    }
+                    dirty_in.insert(old.to as usize);
                 }
-                dirty_in.insert(old.to as usize);
             }
             dirty_out.insert(from as usize);
             dirty_in.insert(to as usize);
@@ -3330,6 +3472,10 @@ mod tests {
                 deadline_at_ms: f64::INFINITY,
                 threads: 4,
                 memory_limit_bytes: 512.0 * 1024.0 * 1024.0,
+                removed_indices: None,
+                value_only: None,
+                slot_orders: None,
+                slots_len: None,
             };
 
             let owned_exp = OwnedCompact::new(&edges, &tokens, 12, &sigs, &funding, hop, 1);
@@ -3349,5 +3495,208 @@ mod tests {
             assert_eq!(actual, expected);
             assert_eq!(act_stats, exp_stats);
         }
+    }
+
+    #[test]
+    fn session_slot_delta_add_remove_and_value_only_match_one_shot_bit_for_bit() {
+        let tokens = ["t0", "t1", "t2", "t3", "t4"];
+        let funding = [0u32, 1, 2];
+        // Active edges with logical order matching `live_order`.
+        let mut edges: Vec<(u32, u32, u32, u32, u32, Option<(u32, u32)>)> = vec![
+            (0, 1, 0, 105, 100, Some((105, 100))),
+            (0, 2, 1, 102, 100, Some((102, 100))),
+            (1, 2, 2, 106, 100, Some((106, 100))),
+            (1, 3, 3, 101, 100, Some((101, 100))),
+            (2, 0, 4, 108, 100, Some((108, 100))),
+            (2, 3, 5, 104, 100, Some((104, 100))),
+            (3, 0, 6, 107, 100, Some((107, 100))),
+            (3, 1, 7, 103, 100, Some((103, 100))),
+        ];
+        let mut session = JointSessionState::new();
+        let initial_sigs = vec![(0u32, 2u32), (2, 4), (4, 0), (5, 6)];
+        let init = OwnedCompact::new(&edges, &tokens, 16, &initial_sigs, &funding, 2.0, 2);
+        session
+            .reset_and_enumerate_slices(init.as_slices(), |_, _, _| Ok(()))
+            .unwrap();
+
+        // Step 1: remove slot 1 & slot 3, value-only update slot 0 & slot 4, add new slot 8 between slot 0 & slot 2.
+        let slot0_order = SLOT_ORDER_STEP;
+        let slot2_order = 3 * SLOT_ORDER_STEP;
+        let mid_order = (slot0_order + slot2_order) / 2;
+        let new_edge = (0u32, 3u32, 8u32, 110u32, 100u32, Some((110u32, 100u32)));
+        // Update value-only on slot 0 (val 109/100) and slot 4 (val 112/100)
+        edges[0].5 = Some((109, 100));
+        edges[4].5 = Some((112, 100));
+
+        // Pack delta: [slot 0 (value_only), slot 4 (value_only), slot 8 (new)]
+        let d_indices = [0u32, 4, 8];
+        let d_from = [0u32, 0, new_edge.0];
+        let d_to = [0u32, 0, new_edge.1];
+        let d_pool = [0u32, 0, new_edge.2];
+        let d_has_val = [1u8, 1, 1];
+        let d_val_f = [109.0 / 100.0, 112.0 / 100.0, 110.0 / 100.0];
+        let d_q_f = [0.0, 0.0, 110.0 / 100.0];
+        let d_val_only = [1u8, 1, 0];
+        let d_orders = [slot0_order as f64, (5 * SLOT_ORDER_STEP) as f64, mid_order as f64];
+        let removed = [1u32, 3];
+
+        let mut words = Vec::new();
+        let mut offsets = vec![0u32];
+        // item 0 (value_only): empty rate_n, empty rate_d, val_n=109, val_d=100
+        offsets.push(0);
+        offsets.push(0);
+        words.push(109);
+        offsets.push(words.len() as u32);
+        words.push(100);
+        offsets.push(words.len() as u32);
+        // item 1 (value_only): empty rate_n, empty rate_d, val_n=112, val_d=100
+        let c = words.len() as u32;
+        offsets.push(c);
+        offsets.push(c);
+        words.push(112);
+        offsets.push(words.len() as u32);
+        words.push(100);
+        offsets.push(words.len() as u32);
+        // item 2 (new): rate_n=110, rate_d=100, val_n=110, val_d=100
+        words.push(110);
+        offsets.push(words.len() as u32);
+        words.push(100);
+        offsets.push(words.len() as u32);
+        words.push(110);
+        offsets.push(words.len() as u32);
+        words.push(100);
+        offsets.push(words.len() as u32);
+
+        // Live order after step 1: slots [0, 8, 2, 4, 5, 6, 7]
+        let live_slots = [0usize, 8, 2, 4, 5, 6, 7];
+        let live_edges: Vec<_> = live_slots
+            .iter()
+            .map(|&s| if s == 8 { new_edge } else { edges[s] })
+            .collect();
+        let slot_to_pos = |slot: usize| live_slots.iter().position(|&s| s == slot).unwrap() as u32;
+        let step1_sigs_slots = [(0u32, 2u32), (8, 6), (2, 4), (4, 0), (5, 6)];
+        let step1_sigs_pos: Vec<(u32, u32)> = step1_sigs_slots
+            .iter()
+            .map(|&(b, s)| (slot_to_pos(b as usize), slot_to_pos(s as usize)))
+            .collect();
+        let sig_buys: Vec<u32> = step1_sigs_slots.iter().map(|s| s.0).collect();
+        let sig_sells: Vec<u32> = step1_sigs_slots.iter().map(|s| s.1).collect();
+
+        let owned_exp = OwnedCompact::new(&live_edges, &tokens, 16, &step1_sigs_pos, &funding, 2.0, 1);
+        let mut expected = Vec::new();
+        let exp_stats = enumerate_joint_compact_slices(owned_exp.as_slices(), |path, n, d| {
+            expected.push((path.to_vec(), n.clone(), d.clone()));
+            Ok(())
+        })
+        .unwrap();
+
+        let delta = CompactJointDeltaSlices {
+            indices: &d_indices,
+            from: &d_from,
+            to: &d_to,
+            pool: &d_pool,
+            has_value: &d_has_val,
+            val_float: &d_val_f,
+            quote_float: &d_q_f,
+            bigint_words: &words,
+            bigint_offsets: &offsets,
+            new_token_names: Vec::new(),
+            pools_len: 16,
+            signal_buys: &sig_buys,
+            signal_sells: &sig_sells,
+            funding_tokens: &funding,
+            funding_empty: false,
+            min_spread_bps: 10.0,
+            max_hops: 4.0,
+            allow_repeated_pools: false,
+            allow_repeated_tokens: true,
+            prefix_pruning_enabled: true,
+            max_prefix_drawdown_bps: 100.0,
+            hop_tokens_per_step: 2.0,
+            deadline_at_ms: f64::INFINITY,
+            threads: 4,
+            memory_limit_bytes: 512.0 * 1024.0 * 1024.0,
+            removed_indices: Some(&removed),
+            value_only: Some(&d_val_only),
+            slot_orders: Some(&d_orders),
+            slots_len: Some(9),
+        };
+        let mut actual = Vec::new();
+        let act_stats = session
+            .update_and_enumerate_slices(delta, |slots, n, d| {
+                let mapped: Vec<usize> = slots.iter().map(|&s| slot_to_pos(s) as usize).collect();
+                actual.push((mapped, n.clone(), d.clone()));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(act_stats, exp_stats);
+
+        // Step 2: reuse freed slot 1 with a new edge placed at the very end (order > slot 7).
+        let slot7_order = 8 * SLOT_ORDER_STEP;
+        let tail_order = slot7_order + SLOT_ORDER_STEP;
+        let reused_edge = (2u32, 1u32, 9u32, 109u32, 100u32, Some((109u32, 100u32)));
+        let (w2, o2) = pack_u32_words(&[(reused_edge.3, reused_edge.4, reused_edge.5)]);
+        let live_slots2 = [0usize, 8, 2, 4, 5, 6, 7, 1];
+        let live_edges2: Vec<_> = live_slots2
+            .iter()
+            .map(|&s| if s == 8 { new_edge } else if s == 1 { reused_edge } else { edges[s] })
+            .collect();
+        let slot_to_pos2 = |slot: usize| live_slots2.iter().position(|&s| s == slot).unwrap() as u32;
+        let step2_sigs_slots = [(0u32, 2u32), (8, 6), (1, 2), (2, 1), (4, 0)];
+        let step2_sigs_pos: Vec<(u32, u32)> = step2_sigs_slots
+            .iter()
+            .map(|&(b, s)| (slot_to_pos2(b as usize), slot_to_pos2(s as usize)))
+            .collect();
+        let owned_exp2 = OwnedCompact::new(&live_edges2, &tokens, 16, &step2_sigs_pos, &funding, 2.0, 1);
+        let mut expected2 = Vec::new();
+        let exp_stats2 = enumerate_joint_compact_slices(owned_exp2.as_slices(), |path, n, d| {
+            expected2.push((path.to_vec(), n.clone(), d.clone()));
+            Ok(())
+        })
+        .unwrap();
+        let sb2: Vec<u32> = step2_sigs_slots.iter().map(|s| s.0).collect();
+        let ss2: Vec<u32> = step2_sigs_slots.iter().map(|s| s.1).collect();
+        let delta2 = CompactJointDeltaSlices {
+            indices: &[1],
+            from: &[reused_edge.0],
+            to: &[reused_edge.1],
+            pool: &[reused_edge.2],
+            has_value: &[1],
+            val_float: &[109.0 / 100.0],
+            quote_float: &[109.0 / 100.0],
+            bigint_words: &w2,
+            bigint_offsets: &o2,
+            new_token_names: Vec::new(),
+            pools_len: 16,
+            signal_buys: &sb2,
+            signal_sells: &ss2,
+            funding_tokens: &funding,
+            funding_empty: false,
+            min_spread_bps: 10.0,
+            max_hops: 4.0,
+            allow_repeated_pools: false,
+            allow_repeated_tokens: true,
+            prefix_pruning_enabled: true,
+            max_prefix_drawdown_bps: 100.0,
+            hop_tokens_per_step: 2.0,
+            deadline_at_ms: f64::INFINITY,
+            threads: 4,
+            memory_limit_bytes: 512.0 * 1024.0 * 1024.0,
+            removed_indices: None,
+            value_only: Some(&[0]),
+            slot_orders: Some(&[tail_order as f64]),
+            slots_len: None,
+        };
+        let mut actual2 = Vec::new();
+        let act_stats2 = session
+            .update_and_enumerate_slices(delta2, |slots, n, d| {
+                let mapped: Vec<usize> = slots.iter().map(|&s| slot_to_pos2(s) as usize).collect();
+                actual2.push((mapped, n.clone(), d.clone()));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(actual2, expected2);
+        assert_eq!(act_stats2, exp_stats2);
     }
 }

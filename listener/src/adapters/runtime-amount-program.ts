@@ -280,8 +280,20 @@ const settlementFlowTailCache = new Map<string, Uint8Array>();
 
 /** This route witness excludes its own diagnostic tags. The simulator also
  * checks the complete compiled execution input before trusting an envelope. */
+let flowScratchBuf = new Uint8Array(2048);
+
+function writeUint256BE(buf: Uint8Array, offset: number, value: bigint): void {
+  buf.fill(0, offset, offset + 32);
+  let v = value;
+  for (let i = 31; i >= 0 && v > 0n; i--) {
+    buf[offset + i] = Number(v & 0xffn);
+    v >>= 8n;
+  }
+}
+
 export function runtimeSettlementFlowHash(amount: bigint, minimumReturn: bigint,
-  legs: readonly { tokenIn: string; tokenOut: string; program: string }[]): string {
+  legs: readonly { tokenIn: string; tokenOut: string; program: string }[],
+  keccakBytes: (bytes: Uint8Array) => string = ethers.keccak256): string {
   if (amount >= 0n && amount <= ethers.MaxUint256 && minimumReturn >= 0n && minimumReturn <= ethers.MaxUint256) {
     let key = "";
     for (let i = 0; i < legs.length; i++) {
@@ -298,11 +310,14 @@ export function runtimeSettlementFlowHash(amount: bigint, minimumReturn: bigint,
       if (settlementFlowTailCache.size >= 4096) settlementFlowTailCache.clear();
       settlementFlowTailCache.set(key, tail);
     }
-    const buf = new Uint8Array(64 + tail.length);
-    buf.set(uint256ToBytes(amount), 0);
-    buf.set(uint256ToBytes(minimumReturn), 32);
-    buf.set(tail, 64);
-    return ethers.keccak256(buf);
+    const needed = 64 + tail.length;
+    if (flowScratchBuf.length < needed) {
+      flowScratchBuf = new Uint8Array(Math.max(needed, flowScratchBuf.length * 2));
+    }
+    writeUint256BE(flowScratchBuf, 0, amount);
+    writeUint256BE(flowScratchBuf, 32, minimumReturn);
+    flowScratchBuf.set(tail, 64);
+    return keccakBytes(flowScratchBuf.subarray(0, needed));
   }
   return ethers.keccak256(ethers.AbiCoder.defaultAbiCoder().encode(
     ["uint256", "uint256", "tuple(address tokenIn,address tokenOut,bytes program)[]"],

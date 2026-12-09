@@ -3555,7 +3555,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
         }
       }
     },
-    isPoolSimRejected: (edge) => blockScanSimRejects.hasPool(edge),
+    isPoolSimRejected: blockScanSimRejects.poolPredicate(),
     poolSimRejectVersion: () => blockScanSimRejects.poolVersion,
     startupExecutionPreflight,
   });
@@ -4657,7 +4657,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     isRouteSimRejected: (opp) =>
       blockScanSimRejects.has(blockScanRouteId(opp.seedEdges)) ||
       opp.seedEdges.some((edge) => blockScanSimRejects.hasPool(edge)),
-    isPoolSimRejected: (edge: TokenEdge) => blockScanSimRejects.hasPool(edge),
+    isPoolSimRejected: blockScanSimRejects.poolPredicate(),
     submitAtomic(atomicInput) {
       return maybeSubmitBlockScanAtomic({
         ...atomicInput,

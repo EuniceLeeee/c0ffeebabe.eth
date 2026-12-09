@@ -2,10 +2,19 @@ import assert from "node:assert/strict";
 import type { SimulationResult } from "./simulator/botvm-simulator.js";
 import type { TokenEdge } from "./planner/token-graph.js";
 
-function poolKey(edge: TokenEdge): string {
+export function simRejectPoolKey(edge: TokenEdge): string {
   return edge.instanceKey ?? JSON.stringify([
     edge.adapterId, edge.target.toLowerCase(), edge.poolId?.toLowerCase() ?? null,
   ]);
+}
+
+const poolPredicateOwner = new WeakMap<(edge: TokenEdge) => boolean, BlockScanSimRejectCache>();
+
+/** Returns the live rejected pool-key set when `fn` was issued by `BlockScanSimRejectCache.poolPredicate()`. */
+export function getRejectedPoolKeysForPredicate(
+  fn: ((edge: TokenEdge) => boolean) | undefined,
+): ReadonlySet<string> | undefined {
+  return fn === undefined ? undefined : poolPredicateOwner.get(fn)?.poolKeysView();
 }
 
 export type PRevertAmount = { readonly amount: bigint; readonly p: bigint };
@@ -28,8 +37,20 @@ export class BlockScanSimRejectCache {
   private readonly revertedPools = new Set<string>();
   private changes: { reset: boolean; routes: string[]; pools: string[] } = { reset: false, routes: [], pools: [] };
   private poolMutationVersion = 0;
+  private boundPoolPredicate?: (edge: TokenEdge) => boolean;
 
   get poolVersion(): number { return this.poolMutationVersion; }
+
+  poolKeysView(): ReadonlySet<string> { return this.revertedPools; }
+
+  poolPredicate(): (edge: TokenEdge) => boolean {
+    if (!this.boundPoolPredicate) {
+      const fn = (edge: TokenEdge) => this.hasPool(edge);
+      poolPredicateOwner.set(fn, this);
+      this.boundPoolPredicate = fn;
+    }
+    return this.boundPoolPredicate;
+  }
 
   takeContinuationDelta() {
     const changes = this.changes;
@@ -38,7 +59,7 @@ export class BlockScanSimRejectCache {
   }
 
   has(routeId: string): boolean { return this.revertedRoutes.has(routeId); }
-  hasPool(edge: TokenEdge): boolean { return this.revertedPools.has(poolKey(edge)); }
+  hasPool(edge: TokenEdge): boolean { return this.revertedPools.has(simRejectPoolKey(edge)); }
 
   exportContinuation(): SimRejectContinuation {
     return { version: 1, routes: [...this.revertedRoutes], pools: [...this.revertedPools] };
@@ -47,7 +68,7 @@ export class BlockScanSimRejectCache {
   restoreContinuation(state: SimRejectContinuation, edges: readonly TokenEdge[]): void {
     assert(this.revertedRoutes.size === 0 && this.revertedPools.size === 0 && state.version === 1 &&
       Array.isArray(state.routes) && Array.isArray(state.pools), "sim rejection continuation requires an empty cache");
-    const knownPools = new Set(edges.map(poolKey));
+    const knownPools = new Set(edges.map(simRejectPoolKey));
     assert(state.routes.every(id => typeof id === "string" && id.length > 0) &&
       state.pools.every(id => typeof id === "string" && knownPools.has(id)) &&
       new Set(state.routes).size === state.routes.length && new Set(state.pools).size === state.pools.length,
@@ -69,7 +90,7 @@ export class BlockScanSimRejectCache {
   /** Caller supplies only the uniquely attributed failed hop. */
   recordPool(edge: TokenEdge, sim: SimulationResult, input: PRevertAmount): boolean {
     if (!isPRevert(sim, input)) return false;
-    const key = poolKey(edge);
+    const key = simRejectPoolKey(edge);
     if (!this.revertedPools.has(key)) {
       this.changes.pools.push(key);
       this.revertedPools.add(key);
@@ -81,7 +102,7 @@ export class BlockScanSimRejectCache {
   reopenPools(edges: Iterable<TokenEdge>): number {
     let removed = 0;
     for (const edge of edges) {
-      if (this.revertedPools.delete(poolKey(edge))) removed++;
+      if (this.revertedPools.delete(simRejectPoolKey(edge))) removed++;
     }
     if (removed > 0) {
       this.poolMutationVersion++;

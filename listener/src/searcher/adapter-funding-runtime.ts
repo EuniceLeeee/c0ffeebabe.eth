@@ -1,5 +1,6 @@
 import { types as utilTypes } from "node:util";
 import { ethers } from "ethers";
+import { fastKeccak256Utf8 } from "./fast-keccak.js";
 
 const checksumAddressCache = new Map<string, string>();
 function cachedGetAddress(value: string): string {
@@ -397,7 +398,7 @@ async function executeFundingSource(input: {
     decodedEvidence = program.decode({ programInput, results: collectRequestProgramResults(initialResults, priorEvidence) });
     assertCurrent();
   } catch (error) { return terminal(`adapter-work:funding-read:${errorMessage(error)}`, work.receipt); }
-  const trustedResultsFingerprint = ethers.keccak256(ethers.toUtf8Bytes(evidenceRefs.join("\n")));
+  const trustedResultsFingerprint = fastKeccak256Utf8(evidenceRefs.join("\n"));
 
   let declared: readonly FundingOfferDescriptor[];
   let deriveEvidence: unknown;

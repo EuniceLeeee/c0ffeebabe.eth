@@ -613,7 +613,7 @@ async function runStart(options) {
   process.on('SIGINT', onSignal);
 
   try {
-    child = spawn(nodeBin, ['--max-old-space-size=11264', '--max-semi-space-size=128', '--import', 'tsx', 'src/searcher/main.ts'], {
+    child = spawn(nodeBin, ['--expose-gc', '--max-old-space-size=11264', '--max-semi-space-size=128', '--import', 'tsx', 'src/searcher/main.ts'], {
       cwd: join(REPO_ROOT, 'listener'),
       env: childEnv,
       stdio: ['ignore', 'pipe', 'pipe'],

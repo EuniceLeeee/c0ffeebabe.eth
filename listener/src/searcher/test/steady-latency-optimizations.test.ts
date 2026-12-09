@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { test } from "node:test";
-import { AbiCoder, EventFragment, Interface, ZeroAddress, keccak256, toBeHex } from "ethers";
+import { AbiCoder, EventFragment, Interface, ZeroAddress, keccak256, toBeHex, toUtf8Bytes } from "ethers";
+import { fastKeccak256Bytes, fastKeccak256Hex, fastKeccak256Utf8, isNativeKeccakActive } from "../fast-keccak.js";
+import { runtimeSettlementFlowHash } from "../../adapters/runtime-amount-program.js";
 import { ADDR } from "../../shared/constants/addresses.js";
 import { prepareSqlSourceStartupInputs } from "../sql-startup-price-input.js";
 import { buildSqlEdgeLiveProducer, sqlSelectorModules } from "../sql-edge-live-producer.js";
@@ -2846,4 +2848,275 @@ test("Iteration-17 (Wave B): binary BotVM codecs, incremental selectTopHopQuotes
   // Block 6: length change (add 1 quote -> clean session reset)
   quotes = [...quotes, mkQ("q13", 3, 0, 115n, 100n, "p13")];
   verifyStep("block-6 length-change reset", quotes, 2, 4);
+});
+
+test("Iteration-19a: native Rust Keccak-256 matches ethers.keccak256 bit-for-bit across UTF-8, hex, rate boundaries, and flowHash scratch", () => {
+  assert.equal(isNativeKeccakActive(), true, "native Rust keccak256 bindings must be active");
+  const utf8Cases = [
+    "",
+    "a",
+    "abc",
+    "StartupPrefixReceipt(uint256,uint256,uint256,uint256)",
+    "x".repeat(135),
+    "x".repeat(136),
+    "x".repeat(137),
+    "x".repeat(272),
+    "中文🚀keccak-utf8-boundary-".repeat(20),
+    JSON.stringify({ kind: "startup-simulation", targetBlock: 26589912, path: ["0x" + "ab".repeat(32)] }),
+  ];
+  for (const s of utf8Cases) {
+    assert.equal(fastKeccak256Utf8(s), keccak256(toUtf8Bytes(s)), `utf8 mismatch len=${s.length}`);
+  }
+  for (const byteLen of [0, 1, 32, 64, 135, 136, 137, 256, 257, 400]) {
+    const buf = new Uint8Array(byteLen);
+    for (let i = 0; i < byteLen; i++) buf[i] = (i * 37 + 11) & 0xff;
+    const hex = `0x${Buffer.from(buf).toString("hex")}`;
+    const expected = keccak256(buf);
+    assert.equal(fastKeccak256Bytes(buf), expected, `bytes mismatch len=${byteLen}`);
+    assert.equal(fastKeccak256Hex(hex), expected, `hex mismatch len=${byteLen}`);
+  }
+  const legs = [
+    { tokenIn: WETH, tokenOut: USDC, program: "0x01020304" },
+    { tokenIn: USDC, tokenOut: DAI, program: "0x010506070809" },
+  ];
+  for (const amt of [1n, 2_000_000_000_000_000n, (1n << 200n) + 123456789n]) {
+    assert.equal(
+      runtimeSettlementFlowHash(amt, 0n, legs, fastKeccak256Bytes),
+      runtimeSettlementFlowHash(amt, 0n, legs, keccak256),
+      "scratch-buffered runtimeSettlementFlowHash must match ethers.keccak256",
+    );
+  }
+});
+
+test("Iteration-19b: selectTopHopQuotesWithKept ±delta incremental membership and Rust slot-based ±delta/valueOnly match cold & TS bit-for-bit", () => {
+  const tokens = ["t0", "t1", "t2", "t3", "t4"];
+  const mkQ = (
+    id: string,
+    fi: number,
+    ti: number,
+    num: bigint,
+    den: bigint,
+    inst: string,
+    valNum = num,
+    valDen = den,
+  ): DfsQuote => ({
+    id,
+    instance: inst,
+    tokenIn: tokens[fi]!,
+    tokenOut: tokens[ti]!,
+    num,
+    den,
+    value: valNum > 0n ? { num: valNum, den: valDen } : null,
+  });
+
+  const buildSignals = (qs: readonly DfsQuote[]): DirectedPriceSignal[] => {
+    const out: DirectedPriceSignal[] = [];
+    for (const buy of qs) {
+      for (const sell of qs) {
+        if (buy.tokenOut !== sell.tokenIn || buy.instance === sell.instance) continue;
+        out.push({ token: buy.tokenOut, buy: buy.id, sell: sell.id, num: 120n, den: 100n });
+      }
+    }
+    return out;
+  };
+
+  const coldSelect = (qs: readonly DfsQuote[], limit: number): readonly DfsQuote[] => {
+    // Force cold path by toggling limit=0? No, compare against independent pair ranking:
+    const byPair = new Map<string, Map<string, DfsQuote>>();
+    for (const q of qs) {
+      if (q.value === null) continue;
+      const pk = `${q.tokenIn}\u0000${q.tokenOut}`;
+      let insts = byPair.get(pk);
+      if (!insts) { insts = new Map(); byPair.set(pk, insts); }
+      const prev = insts.get(q.instance);
+      if (!prev || q.num * prev.den > prev.num * q.den || (q.num * prev.den === prev.num * q.den && q.id < prev.id)) {
+        insts.set(q.instance, q);
+      }
+    }
+    const kept = new Set<string>();
+    for (const insts of byPair.values()) {
+      const sorted = [...insts.values()].sort((a, b) => {
+        const l = a.num * b.den, r = b.num * a.den;
+        if (l !== r) return l > r ? -1 : 1;
+        return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+      });
+      for (const q of sorted.slice(0, limit)) kept.add(q.id);
+    }
+    return qs.filter(q => kept.has(q.id));
+  };
+
+  const verifyBlock = (label: string, qs: readonly DfsQuote[], hopTokens: number) => {
+    const { quotes: sel, keptIds } = selectTopHopQuotesWithKept(qs, 2);
+    const expectedSel = coldSelect(qs, 2);
+    assert.deepEqual(sel.map(q => q.id), expectedSel.map(q => q.id), `${label}: hopPool selection mismatch`);
+    assert.deepEqual([...keptIds].sort(), expectedSel.map(q => q.id).sort(), `${label}: keptIds mismatch`);
+
+    const signals = buildSignals(sel);
+    const tsCycles: Array<[string[], number]> = [];
+    const rustCycles: Array<[string[], number]> = [];
+    const common = {
+      quotes: sel,
+      signals,
+      funding: ["t0", "t1", "t2"],
+      minSpreadBps: 10,
+      maxHops: 4,
+      allowRepeatedPools: false,
+      allowRepeatedTokens: true,
+      prefixPruningEnabled: true,
+      maxPrefixDrawdownBps: 100,
+      hopTokensPerStep: hopTokens,
+      deadlineAtMs: Date.now() + 60_000,
+    };
+    const tsStats = enumerateJointDfs({ ...common, onCycle(p, s) { tsCycles.push([p.map(q => q.id), Math.round(s * 1e6)]); } });
+    const rustStats = enumerateRustPaired({ ...common, rustThreads: 4, onCycle(p, s) { rustCycles.push([p.map(q => q.id), Math.round(s * 1e6)]); } }, "joint-dfs");
+    assert.deepEqual(rustCycles, tsCycles, `${label}: Rust vs TS cycle parity mismatch`);
+    assert.equal(rustStats.expanded, tsStats.expanded, `${label}: expanded mismatch`);
+    assert.equal(rustStats.closed, tsStats.closed, `${label}: closed mismatch`);
+    assert.equal(rustStats.hopTokenForwardQuotes, tsStats.hopTokenForwardQuotes, `${label}: fwd mismatch`);
+    assert.equal(rustStats.hopTokenReverseQuotes, tsStats.hopTokenReverseQuotes, `${label}: rev mismatch`);
+  };
+
+  let quotes: DfsQuote[] = [
+    mkQ("a0", 0, 1, 106n, 100n, "p0"),
+    mkQ("a1", 0, 1, 104n, 100n, "p1"),
+    mkQ("a2", 0, 1, 102n, 100n, "p2"),
+    mkQ("b0", 1, 2, 107n, 100n, "p3"),
+    mkQ("b1", 1, 3, 105n, 100n, "p4"),
+    mkQ("c0", 2, 0, 108n, 100n, "p5"),
+    mkQ("c1", 2, 3, 104n, 100n, "p6"),
+    mkQ("d0", 3, 0, 109n, 100n, "p7"),
+    mkQ("d1", 3, 1, 103n, 100n, "p8"),
+    mkQ("e0", 4, 0, 101n, 100n, "p9", 0n, 1n), // null value
+  ];
+  verifyBlock("b0-init", quotes, 2);
+
+  // b1: remove 2 quotes + insert 1 new quote in the middle + value-only update on 2 surviving quotes
+  quotes = [
+    mkQ("a0", 0, 1, 106n, 100n, "p0", 109n, 100n),
+    mkQ("a1", 0, 1, 104n, 100n, "p1"),
+    mkQ("a_mid", 0, 2, 111n, 100n, "p10"),
+    mkQ("b0", 1, 2, 107n, 100n, "p3"),
+    mkQ("c0", 2, 0, 108n, 100n, "p5", 112n, 100n),
+    mkQ("c1", 2, 3, 104n, 100n, "p6"),
+    mkQ("d0", 3, 0, 109n, 100n, "p7"),
+    mkQ("d1", 3, 1, 103n, 100n, "p8"),
+    mkQ("e0", 4, 0, 101n, 100n, "p9", 0n, 1n),
+  ];
+  verifyBlock("b1-remove2-add1-valOnly2", quotes, 2);
+
+  // b2: reuse freed slots by inserting 3 new quotes at head, middle, and tail
+  quotes = [
+    mkQ("a_head", 0, 3, 113n, 100n, "p11"),
+    ...quotes.slice(0, 4),
+    mkQ("b_mid", 1, 3, 112n, 100n, "p12"),
+    ...quotes.slice(4),
+    mkQ("z_tail", 3, 2, 114n, 100n, "p13"),
+  ];
+  verifyBlock("b2-reuse-freed-slots", quotes, 3);
+
+  // b3: duplicate ID must throw cleanly without corrupting session/hop cache
+  assert.throws(() => selectTopHopQuotesWithKept([...quotes, quotes[0]!], 2), /duplicate directed quote id/);
+  assert.throws(() => enumerateRustPaired({
+    quotes: [...quotes, quotes[0]!],
+    signals: [],
+    funding: ["t0"],
+    minSpreadBps: 10,
+    maxHops: 4,
+    allowRepeatedPools: false,
+    allowRepeatedTokens: true,
+    hopTokensPerStep: 3,
+    deadlineAtMs: Date.now() + 60_000,
+    onCycle() {},
+  }, "joint-dfs"), /duplicate directed quote id/);
+
+  // b4: reverse surviving order -> clean fallback to resetAndEnumerate, still matches TS bit-for-bit
+  quotes = [...quotes].reverse();
+  verifyBlock("b4-reversed-order-fallback", quotes, 2);
+});
+
+test("Iteration-19c: BlockScanEthView huge asymmetric marks, non-positive-spread early-exit comparable, and poolPredicate O(k) revert filter parity", () => {
+  const mkEdge = (id: number, tokenIn: string, tokenOut: string, pool: string, resources?: readonly string[]): TokenEdge => Object.freeze({
+    canonicalEdgeId: `candidate-edge:v1:${id.toString(16).padStart(64, "0")}`,
+    adapterId: "uni-v2",
+    target: pool,
+    tokenIn,
+    tokenOut,
+    instanceKey: `uni-v2:${pool}`,
+    executionVariantKey: `var-${id}`,
+    slotKind: "swap",
+    edgeKind: "swap",
+    capitalMechanism: "none",
+    ...(resources ? { stateResourceKeys: Object.freeze(resources) } : {}),
+    leavesStandingPosition: false,
+    requiresRuntimeEvidence: false,
+  } as unknown as TokenEdge);
+
+  const p1 = addr(0x501), p2 = addr(0x502), p3 = addr(0x503), p4 = addr(0x504);
+  const tA = addr(0x601), tB = addr(0x602), tC = addr(0x603);
+  const edges = Object.freeze([
+    // WETH <-> tA with huge asymmetric raw scale (>2^1024 product in multi-hop)
+    mkEdge(1, WETH, tA, p1),
+    mkEdge(2, tA, WETH, p1),
+    // tA <-> tB single-pool negative spread (comparable must be false when allowRepeatedPools=false)
+    mkEdge(3, tA, tB, p2),
+    mkEdge(4, tB, tA, p2),
+    // tA <-> tC two-pool negative spread (comparable must be true, signals empty)
+    mkEdge(5, tA, tC, p3),
+    mkEdge(6, tC, tA, p4),
+    // WETH <-> tA second pool with positive spread
+    mkEdge(7, WETH, tA, p3),
+    mkEdge(8, tA, WETH, p4),
+  ]);
+
+  const huge = 1n << 600n;
+  const mids = new Map([
+    [blockScanEdgeKey(edges[0]!), { kind: "external-swap" as const, pool: p1, edges: [edges[0]!], mid: 1, feeBps: 0, depthProxy: 0, quoteAmountIn: 100n, quoteAmountOut: huge }],
+    [blockScanEdgeKey(edges[1]!), { kind: "external-swap" as const, pool: p1, edges: [edges[1]!], mid: 1, feeBps: 0, depthProxy: 0, quoteAmountIn: huge, quoteAmountOut: 95n }],
+    [blockScanEdgeKey(edges[2]!), { kind: "external-swap" as const, pool: p2, edges: [edges[2]!], mid: 1, feeBps: 0, depthProxy: 0, quoteAmountIn: huge, quoteAmountOut: 100n }],
+    [blockScanEdgeKey(edges[3]!), { kind: "external-swap" as const, pool: p2, edges: [edges[3]!], mid: 1, feeBps: 0, depthProxy: 0, quoteAmountIn: 100n, quoteAmountOut: huge * 9n / 10n }],
+    [blockScanEdgeKey(edges[4]!), { kind: "external-swap" as const, pool: p3, edges: [edges[4]!], mid: 1, feeBps: 0, depthProxy: 0, quoteAmountIn: huge, quoteAmountOut: 100n }],
+    [blockScanEdgeKey(edges[5]!), { kind: "external-swap" as const, pool: p4, edges: [edges[5]!], mid: 1, feeBps: 0, depthProxy: 0, quoteAmountIn: 100n, quoteAmountOut: huge * 9n / 10n }],
+    [blockScanEdgeKey(edges[6]!), { kind: "external-swap" as const, pool: p3, edges: [edges[6]!], mid: 1, feeBps: 0, depthProxy: 0, quoteAmountIn: 100n, quoteAmountOut: huge * 12n / 10n }],
+    [blockScanEdgeKey(edges[7]!), { kind: "external-swap" as const, pool: p4, edges: [edges[7]!], mid: 1, feeBps: 0, depthProxy: 0, quoteAmountIn: huge, quoteAmountOut: 110n }],
+  ]);
+
+  const viewNoRepeat = buildBlockScanEthView(edges, mids, 4, false);
+  // tB has only single-pool p2 (not comparable); WETH, tA, tC are comparable -> 3 comparableTokens.
+  assert.equal(viewNoRepeat.comparableTokens, 3);
+  assert(viewNoRepeat.signals.length > 0, "positive WETH/tA spread must still produce signals with huge BigInts");
+  const viewRepeat = buildBlockScanEthView(edges, mids, 4, true);
+  assert.equal(viewRepeat.comparableTokens, 4);
+
+  // Verify BlockScanSimRejectCache.poolPredicate() O(k) path matches closure filter bit-for-bit.
+  const cache = new BlockScanSimRejectCache();
+  const cfg = {
+    maxHops: 4,
+    minSpreadBps: 10,
+    maxCandidates: 20,
+    budgetMs: 5000,
+    pricedTokens: new Map([[WETH, { maxBorrow: 10n ** 18n, ethPrice: 1 }]]),
+    enumerationMethod: "joint-dfs" as const,
+    enumerationBackend: "typescript" as const,
+  };
+  const runBoth = (label: string) => {
+    const fast = scanBlockStateFromResolvedMids({
+      edges, sourceBlock: 100, swapTouched: null, cfg, mids, ethView: viewNoRepeat,
+      poolRevertExcludedEdge: cache.poolPredicate(),
+    });
+    const slow = scanBlockStateFromResolvedMids({
+      edges: [...edges], sourceBlock: 100, swapTouched: null, cfg, mids, ethView: viewNoRepeat,
+      poolRevertExcludedEdge: e => cache.hasPool(e),
+    });
+    assert.equal(fast.eligibleEdgeCount, slow.eligibleEdgeCount, `${label}: eligibleEdgeCount mismatch`);
+    assert.deepEqual(
+      fast.opportunities.map(o => o.seedEdges.map(blockScanEdgeKey)),
+      slow.opportunities.map(o => o.seedEdges.map(blockScanEdgeKey)),
+      `${label}: opportunities mismatch`,
+    );
+  };
+  runBoth("0-reverted");
+  cache.recordPool(edges[6]!, { success: false, failure: { kind: "revert", code: "TRANSACTION_REVERTED" } } as any, { amount: 1n, p: 1n });
+  runBoth("1-reverted");
+  cache.reopenPools([edges[6]!]);
+  runBoth("reopened");
 });

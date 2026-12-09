@@ -15,6 +15,7 @@ import {
 } from "../blockscan-effective-mid.js";
 import type { BlockScanStateSnapshot } from "../blockscan-state-coordinator.js";
 import type { TokenEdge } from "../planner/token-graph.js";
+import { isBlockScanConversionEdge } from "../strategy-taxonomy.js";
 import { isTrustedPublishedAtomicRuntimeSnapshot } from "../strict-current-runtime-coordinator.js";
 import {
   blockScanEdgeKey,
@@ -92,6 +93,7 @@ type ScannerEdgeMetaItem = {
   readonly tokenOut: string;
   readonly startupSim: boolean;
   readonly scannerConsumes: boolean;
+  readonly isConversion: boolean;
 };
 
 type ScannerEdgeStaticIndex = {
@@ -123,6 +125,7 @@ function getScannerEdgeMeta(edges: readonly TokenEdge[]): readonly ScannerEdgeMe
     tokenOut: edge.tokenOut.toLowerCase(),
     startupSim: edge.executionVerification === "startup-simulation",
     scannerConsumes: scannerConsumesEdge(edge),
+    isConversion: isBlockScanConversionEdge(edge),
   }));
   if (frozen && edges.every(e => Object.isFrozen(e))) scannerEdgeMetaCache.set(edges, built);
   return built;
@@ -638,8 +641,9 @@ let recentEdgeSelection: {
   resolvedEdgeKeys: readonly string[];
   marks: Map<string, RawTokenRate>;
   includedMask: Uint8Array;
-  selectedEdges: readonly TokenEdge[];
+  notIncludedSet: Set<string>;
   dustExcludedSet: Set<string>;
+  excludedConversionSet: Set<string>;
 } | undefined;
 
 /**
@@ -683,7 +687,9 @@ export function detectProductionBlockScanOpportunities(
   const rows = effectiveMids?.rows;
 
   let edges: readonly TokenEdge[];
-  let dustExcludedIds: ReadonlySet<string> | undefined;
+  let excludedEdgeKeys: ReadonlySet<string> | undefined;
+  let excludedEdgeKeysAreConversionOnly = false;
+  let notIncludedEdgeKeys: ReadonlySet<string> | undefined;
 
   const frozenGraphEdges = Object.isFrozen(graphEdges) && edgeMeta.length === graphEdges.length;
   const prevSel = recentEdgeSelection;
@@ -756,8 +762,7 @@ export function detectProductionBlockScanOpportunities(
       }
     }
 
-    const { includedMask, dustExcludedSet } = prevSel;
-    let includedChanged = false;
+    const { includedMask, notIncludedSet, dustExcludedSet, excludedConversionSet } = prevSel;
     for (let d = 0; d < dirtyIndices.length; d++) {
       const idx = dirtyIndices[d]!;
       const m = edgeMeta[idx]!;
@@ -765,7 +770,8 @@ export function detectProductionBlockScanOpportunities(
       const nextIncluded = (!m.scannerConsumes || isHinted || resolvedEdgeKeys.has(m.id)) ? 1 : 0;
       if (includedMask[idx] !== nextIncluded) {
         includedMask[idx] = nextIncluded;
-        includedChanged = true;
+        if (nextIncluded === 0) notIncludedSet.add(m.id);
+        else notIncludedSet.delete(m.id);
       }
       let nextDust = false;
       if (nextIncluded === 1 && marks !== undefined) {
@@ -786,18 +792,18 @@ export function detectProductionBlockScanOpportunities(
       }
       if (nextDust) dustExcludedSet.add(m.id);
       else dustExcludedSet.delete(m.id);
+      if (m.isConversion) {
+        if (nextIncluded === 0 || nextDust) excludedConversionSet.add(m.id);
+        else excludedConversionSet.delete(m.id);
+      }
     }
 
-    if (includedChanged) {
-      const rebuilt: TokenEdge[] = [];
-      for (let i = 0; i < edgeMeta.length; i++) {
-        if (includedMask[i] === 1) rebuilt.push(edgeMeta[i]!.edge);
-      }
-      edges = Object.freeze(rebuilt);
-    } else {
-      edges = prevSel.selectedEdges;
-    }
-    dustExcludedIds = dustExcludedSet.size > 0 ? dustExcludedSet : undefined;
+    // Pass frozen graphEdges directly so frozenConversionIndexCache and
+    // isEthViewBuiltFromEdges(view, graphEdges) stay hot even when edge inclusion flips.
+    edges = graphEdges;
+    excludedEdgeKeys = excludedConversionSet.size > 0 ? excludedConversionSet : undefined;
+    excludedEdgeKeysAreConversionOnly = true;
+    notIncludedEdgeKeys = notIncludedSet.size > 0 ? notIncludedSet : undefined;
     recentEdgeSelection = {
       graphEdges,
       sourceBlock: input.runtime.sourceBlock,
@@ -809,18 +815,76 @@ export function detectProductionBlockScanOpportunities(
       resolvedEdgeKeys: resolvedEdgeKeysArray,
       marks: prevSel.marks,
       includedMask,
-      selectedEdges: edges,
+      notIncludedSet,
       dustExcludedSet,
+      excludedConversionSet,
     };
+  } else if (frozenGraphEdges) {
+    const includedMask = new Uint8Array(edgeMeta.length);
+    const notIncludedSet = new Set<string>();
+    const dustExcludedSet = new Set<string>();
+    const excludedConversionSet = new Set<string>();
+    for (let i = 0; i < edgeMeta.length; i++) {
+      const m = edgeMeta[i]!;
+      const isHinted = screen?.hinted.has(m.id) === true;
+      if (m.scannerConsumes && !isHinted && !resolvedEdgeKeys.has(m.id)) {
+        notIncludedSet.add(m.id);
+        if (m.isConversion) excludedConversionSet.add(m.id);
+        continue;
+      }
+      includedMask[i] = 1;
+      let isDust = false;
+      if (marks !== undefined) {
+        const quote = eth.mids.get(m.id);
+        if (quote) {
+          const partialFill = isHinted
+            ? screen!.partialFilled.has(m.id)
+            : isPartialFillQuote(quote.quoteAmountIn, rows?.get(m.id)?.amountSpent);
+          let dustOutput = quote.quoteAmountOut <= 0n;
+          if (!dustOutput && minOutEthWei > 0n) {
+            const markOut = marks.get(m.tokenOut);
+            if (markOut !== undefined && markOut.num > 0n && markOut.den > 0n) {
+              dustOutput = quote.quoteAmountOut * markOut.num < minOutEthWei * markOut.den;
+            }
+          }
+          isDust = partialFill || dustOutput;
+        }
+      }
+      if (isDust) {
+        dustExcludedSet.add(m.id);
+        if (m.isConversion) excludedConversionSet.add(m.id);
+      }
+    }
+    edges = graphEdges;
+    excludedEdgeKeys = excludedConversionSet.size > 0 ? excludedConversionSet : undefined;
+    excludedEdgeKeysAreConversionOnly = true;
+    notIncludedEdgeKeys = notIncludedSet.size > 0 ? notIncludedSet : undefined;
+    if (screen === undefined || screen.screenSeq !== undefined) {
+      recentEdgeSelection = {
+        graphEdges,
+        sourceBlock: input.runtime.sourceBlock,
+        sourceBlockHash: input.runtime.sourceBlockHash,
+        generation: input.runtime.generation,
+        screenSeq: screen?.screenSeq,
+        hasMarks: marks !== undefined,
+        minOutEthWei,
+        resolvedEdgeKeys: resolvedEdgeKeysArray,
+        marks: marks !== undefined ? new Map(marks) : new Map(),
+        includedMask,
+        notIncludedSet,
+        dustExcludedSet,
+        excludedConversionSet,
+      };
+    } else {
+      recentEdgeSelection = undefined;
+    }
   } else {
     const selectedMutable: TokenEdge[] = [];
-    const includedMask = frozenGraphEdges ? new Uint8Array(edgeMeta.length) : undefined;
     const dustExcludedSet = new Set<string>();
     for (let i = 0; i < edgeMeta.length; i++) {
       const m = edgeMeta[i]!;
       const isHinted = screen?.hinted.has(m.id) === true;
       if (m.scannerConsumes && !isHinted && !resolvedEdgeKeys.has(m.id)) continue;
-      if (includedMask !== undefined) includedMask[i] = 1;
       selectedMutable.push(m.edge);
       if (marks !== undefined) {
         const quote = eth.mids.get(m.id);
@@ -841,25 +905,8 @@ export function detectProductionBlockScanOpportunities(
       }
     }
     edges = Object.freeze(selectedMutable);
-    dustExcludedIds = dustExcludedSet.size > 0 ? dustExcludedSet : undefined;
-    if (frozenGraphEdges && (screen === undefined || screen.screenSeq !== undefined)) {
-      recentEdgeSelection = {
-        graphEdges,
-        sourceBlock: input.runtime.sourceBlock,
-        sourceBlockHash: input.runtime.sourceBlockHash,
-        generation: input.runtime.generation,
-        screenSeq: screen?.screenSeq,
-        hasMarks: marks !== undefined,
-        minOutEthWei,
-        resolvedEdgeKeys: resolvedEdgeKeysArray,
-        marks: marks !== undefined ? new Map(marks) : new Map(),
-        includedMask: includedMask!,
-        selectedEdges: edges,
-        dustExcludedSet,
-      };
-    } else {
-      recentEdgeSelection = undefined;
-    }
+    excludedEdgeKeys = dustExcludedSet.size > 0 ? dustExcludedSet : undefined;
+    recentEdgeSelection = undefined;
   }
   const selected = performance.now();
   const outcome = scanBlockStateFromResolvedMids({
@@ -876,7 +923,9 @@ export function detectProductionBlockScanOpportunities(
     routeEligible: input.routeEligible,
     rankedRouteEligible: input.rankedRouteEligible,
     edgeEligible: input.edgeEligible,
-    ...(dustExcludedIds ? { excludedEdgeKeys: dustExcludedIds } : {}),
+    ...(excludedEdgeKeys ? { excludedEdgeKeys } : {}),
+    ...(excludedEdgeKeysAreConversionOnly ? { excludedEdgeKeysAreConversionOnly: true } : {}),
+    ...(notIncludedEdgeKeys ? { notIncludedEdgeKeys } : {}),
     poolRevertExcludedEdge: input.poolRevertExcludedEdge,
     captureCoarseEnumeration: input.captureCoarseEnumeration,
     onTiming: timing => { scanTiming = timing; },

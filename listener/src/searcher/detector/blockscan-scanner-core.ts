@@ -11,6 +11,7 @@ import { edgeObservationIdentity } from "../venues/route-observation-identity.js
 import {
   validatedRouteImmutableBindingHash,
 } from "../venues/route-immutable-binding.js";
+import { getRejectedPoolKeysForPredicate, simRejectPoolKey } from "../blockscan-sim-reject-cache.js";
 
 export interface BlockScanCoreConfig {
   enumerationBackend?: PairedEnumerationBackend;
@@ -188,6 +189,7 @@ interface CachedConversionIndex {
   readonly allConversion: readonly TokenEdge[];
   readonly keys: readonly string[];
   readonly byId: ReadonlyMap<string, TokenEdge>;
+  readonly keysByPoolKey: ReadonlyMap<string, readonly string[]>;
 }
 const frozenConversionIndexCache = new WeakMap<readonly TokenEdge[], CachedConversionIndex>();
 
@@ -198,6 +200,7 @@ function getCachedConversionIndex(edges: readonly TokenEdge[]): CachedConversion
   const allConversion: TokenEdge[] = [];
   const keys: string[] = [];
   const byId = new Map<string, TokenEdge>();
+  const keysByPoolKey = new Map<string, string[]>();
   for (let i = 0; i < edges.length; i++) {
     const edge = edges[i]!;
     if (!isBlockScanConversionEdge(edge)) continue;
@@ -205,8 +208,16 @@ function getCachedConversionIndex(edges: readonly TokenEdge[]): CachedConversion
     allConversion.push(edge);
     keys.push(key);
     byId.set(key, edge);
+    const pk = simRejectPoolKey(edge);
+    let bucket = keysByPoolKey.get(pk);
+    if (bucket === undefined) {
+      bucket = [key];
+      keysByPoolKey.set(pk, bucket);
+    } else {
+      bucket.push(key);
+    }
   }
-  cached = { allConversion, keys, byId };
+  cached = { allConversion, keys, byId, keysByPoolKey };
   frozenConversionIndexCache.set(edges, cached);
   return cached;
 }
@@ -229,6 +240,10 @@ export function scanBlockStateFromResolvedMids(input: {
   edgeEligible?: (edge: TokenEdge) => boolean;
   /** Optional precomputed set of excluded edge keys (avoids re-hashing blockScanEdgeKey per edge). */
   excludedEdgeKeys?: ReadonlySet<string>;
+  /** True when every key in `excludedEdgeKeys` is guaranteed to be a conversion edge in `edges`. */
+  excludedEdgeKeysAreConversionOnly?: boolean;
+  /** Optional subset of excluded keys that are not selected into the scan topology. */
+  notIncludedEdgeKeys?: ReadonlySet<string>;
   /** Excludes run-local reverted instances from both effective marks and routes. */
   poolRevertExcludedEdge?: (edge: TokenEdge) => boolean;
   captureCoarseEnumeration?: boolean;
@@ -246,18 +261,69 @@ export function scanBlockStateFromResolvedMids(input: {
   let quotes: readonly import("./blockscan-paired-dfs.js").DfsQuote[];
 
   if (cachedConversion !== undefined) {
-    const { allConversion, keys, byId } = cachedConversion;
+    const { allConversion, keys, byId, keysByPoolKey } = cachedConversion;
     const hasPoolRevertFilter = input.poolRevertExcludedEdge !== undefined;
+    const rejectedPoolKeys = getRejectedPoolKeysForPredicate(input.poolRevertExcludedEdge);
     const hasEdgeEligibleFilter = input.edgeEligible !== undefined;
     const preExcluded = input.excludedEdgeKeys;
-    let excludedIds: Set<string> | undefined;
+    const notIncluded = input.notIncludedEdgeKeys;
     let poolRevertExcludedIds: Set<string> | undefined;
-    if (hasPoolRevertFilter || hasEdgeEligibleFilter) {
+    let baseExcluded: ReadonlySet<string> | undefined;
+    let excludedCount = 0;
+    let isExcluded: ((id: string) => boolean) | undefined;
+
+    if ((!hasPoolRevertFilter || rejectedPoolKeys !== undefined) && !hasEdgeEligibleFilter) {
+      if (rejectedPoolKeys !== undefined && rejectedPoolKeys.size > 0) {
+        for (const pk of rejectedPoolKeys) {
+          const bucket = keysByPoolKey.get(pk);
+          if (bucket === undefined) continue;
+          for (let j = 0; j < bucket.length; j++) {
+            const key = bucket[j]!;
+            if (notIncluded !== undefined && notIncluded.has(key)) continue;
+            if (input.mids.has(key)) poolRevertExcludedPriced = true;
+            (poolRevertExcludedIds ??= new Set()).add(key);
+          }
+        }
+      }
+      if (preExcluded !== undefined && preExcluded.size > 0) {
+        if (input.excludedEdgeKeysAreConversionOnly === true) {
+          baseExcluded = preExcluded;
+        } else {
+          let filtered: Set<string> | undefined;
+          for (const key of preExcluded) {
+            if (byId.has(key)) (filtered ??= new Set()).add(key);
+          }
+          baseExcluded = filtered;
+        }
+      }
+      if (baseExcluded !== undefined && poolRevertExcludedIds !== undefined) {
+        let extra = 0;
+        for (const key of poolRevertExcludedIds) {
+          if (!baseExcluded.has(key)) extra++;
+        }
+        excludedCount = baseExcluded.size + extra;
+        const b = baseExcluded, r = poolRevertExcludedIds;
+        isExcluded = (id: string) => b.has(id) || r.has(id);
+      } else if (baseExcluded !== undefined) {
+        excludedCount = baseExcluded.size;
+        const b = baseExcluded;
+        isExcluded = (id: string) => b.has(id);
+      } else if (poolRevertExcludedIds !== undefined) {
+        excludedCount = poolRevertExcludedIds.size;
+        const r = poolRevertExcludedIds;
+        isExcluded = (id: string) => r.has(id);
+      }
+    } else {
+      let excludedIds: Set<string> | undefined;
       const checkRevert = input.poolRevertExcludedEdge;
       const checkEligible = input.edgeEligible;
       for (let i = 0; i < allConversion.length; i++) {
         const edge = allConversion[i]!;
         const key = keys[i]!;
+        if (notIncluded !== undefined && notIncluded.has(key)) {
+          (excludedIds ??= new Set()).add(key);
+          continue;
+        }
         if (checkRevert !== undefined && checkRevert(edge)) {
           if (input.mids.has(key)) poolRevertExcludedPriced = true;
           (poolRevertExcludedIds ??= new Set()).add(key);
@@ -271,36 +337,41 @@ export function scanBlockStateFromResolvedMids(input: {
           (excludedIds ??= new Set()).add(key);
         }
       }
-    } else if (preExcluded !== undefined && preExcluded.size > 0) {
-      for (const key of preExcluded) {
-        if (byId.has(key)) (excludedIds ??= new Set()).add(key);
+      excludedCount = excludedIds?.size ?? 0;
+      if (excludedIds !== undefined) {
+        const ex = excludedIds;
+        isExcluded = (id: string) => ex.has(id);
       }
     }
-    const excludedCount = excludedIds?.size ?? 0;
+
     eligibleCount = allConversion.length - excludedCount;
     edgesById = excludedCount === 0
       ? byId
       : {
-          has: (id: string) => !excludedIds!.has(id) && byId.has(id),
-          get: (id: string) => (excludedIds!.has(id) ? undefined : byId.get(id)),
+          has: (id: string) => !isExcluded!(id) && byId.has(id),
+          get: (id: string) => (isExcluded!(id) ? undefined : byId.get(id)),
         };
     if (poolRevertExcludedPriced) {
-      const poolViewEdges = poolRevertExcludedIds === undefined
+      const poolViewEdges = poolRevertExcludedIds === undefined && notIncluded === undefined
         ? allConversion
-        : allConversion.filter((_, i) => !poolRevertExcludedIds!.has(keys[i]!));
+        : allConversion.filter((_, i) => {
+            const k = keys[i]!;
+            return (poolRevertExcludedIds === undefined || !poolRevertExcludedIds.has(k)) &&
+              (notIncluded === undefined || !notIncluded.has(k));
+          });
       view = buildBlockScanEthView(poolViewEdges, input.mids, input.cfg.ethSignalPairsPerToken, allowRepeatedPools, input.ethView);
     } else if (input.ethView?.allowRepeatedPools === allowRepeatedPools) {
       view = input.ethView;
     } else {
-      const eligibleEdges = excludedIds === undefined
+      const eligibleEdges = isExcluded === undefined
         ? allConversion
-        : allConversion.filter((_, i) => !excludedIds!.has(keys[i]!));
+        : allConversion.filter((_, i) => !isExcluded!(keys[i]!));
       view = buildBlockScanEthView(eligibleEdges, input.mids, input.cfg.ethSignalPairsPerToken, allowRepeatedPools, input.ethView);
     }
     if (excludedCount === 0 && isEthViewBuiltFromEdges(view, input.edges)) {
       quotes = view.quotes;
-    } else if (excludedCount > 0 && isEthViewBuiltFromEdges(view, input.edges)) {
-      quotes = view.quotes.filter(q => !excludedIds!.has(q.id));
+    } else if (isExcluded !== undefined && isEthViewBuiltFromEdges(view, input.edges)) {
+      quotes = view.quotes.filter(q => !isExcluded!(q.id));
     } else {
       quotes = view.quotes.filter(q => edgesById.has(q.id));
     }

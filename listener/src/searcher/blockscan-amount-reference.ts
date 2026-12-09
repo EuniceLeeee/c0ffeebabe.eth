@@ -38,33 +38,36 @@ function ratio(value: number): RawTokenRate | null {
 }
 
 const rateApproxCache = new WeakMap<RawTokenRate, number>();
+export function fastPositiveRatioFloat(num: bigint, den: bigint): number {
+  const n = Number(num);
+  const d = Number(den);
+  if (n > 0 && Number.isFinite(n) && d > 0 && Number.isFinite(d)) {
+    const q = n / d;
+    if (q > 0 && Number.isFinite(q)) return q;
+  }
+  if (num <= 0n || den <= 0n) return NaN;
+  const hexN = num.toString(16);
+  const hexD = den.toString(16);
+  const takeN = Math.min(15, hexN.length);
+  const takeD = Math.min(15, hexD.length);
+  const mantN = Number(BigInt("0x" + hexN.slice(0, takeN)));
+  const mantD = Number(BigInt("0x" + hexD.slice(0, takeD)));
+  const expDiff = (hexN.length - takeN) - (hexD.length - takeD);
+  if (expDiff > 250 || expDiff < -250) return NaN;
+  const q = (mantN / mantD) * Math.pow(16, expDiff);
+  return q > 0 && Number.isFinite(q) ? q : NaN;
+}
 function rateApproxRatio(r: RawTokenRate): number {
   const cached = rateApproxCache.get(r);
   if (cached !== undefined) return cached;
-  let n = Number(r.num), d = Number(r.den);
-  let res = NaN;
-  if (Number.isFinite(n) && Number.isFinite(d)) {
-    if (n > 0 && d > 0) {
-      const q = n / d;
-      if (q > 0 && Number.isFinite(q)) res = q;
-    }
-  } else if (r.num > 0n && r.den > 0n) {
-    let a = r.num, b = r.den;
-    const minKeep = 1n << 64n;
-    while ((!Number.isFinite(n) || !Number.isFinite(d)) && a >= minKeep && b >= minKeep) {
-      a >>= 256n;
-      b >>= 256n;
-      n = Number(a);
-      d = Number(b);
-    }
-    if (n > 0 && Number.isFinite(n) && d > 0 && Number.isFinite(d)) {
-      const q = n / d;
-      if (q > 0 && Number.isFinite(q)) res = q;
-    }
-  }
+  const res = fastPositiveRatioFloat(r.num, r.den);
   rateApproxCache.set(r, res);
   return res;
 }
+const compareRatesExact = (a: RawTokenRate, b: RawTokenRate): number => {
+  const delta = a.num * b.den - b.num * a.den;
+  return delta < 0n ? -1 : delta > 0n ? 1 : 0;
+};
 
 const compareRates = (a: RawTokenRate, b: RawTokenRate): number => {
   if (a === b) return 0;
@@ -76,8 +79,7 @@ const compareRates = (a: RawTokenRate, b: RawTokenRate): number => {
     if (diff > tol) return 1;
     if (diff < -tol) return -1;
   }
-  const delta = a.num * b.den - b.num * a.den;
-  return delta < 0n ? -1 : delta > 0n ? 1 : 0;
+  return compareRatesExact(a, b);
 };
 const multiply = (a: RawTokenRate, b: RawTokenRate): RawTokenRate =>
   ({ num: a.num * b.num, den: a.den * b.den });
@@ -156,6 +158,7 @@ type DirectedPairEntry = {
   to: string;
   keys: { key: string; instance: string; order: number }[];
   rate?: RawTokenRate;
+  rateFloat: number;
   order: number;
 };
 
@@ -170,6 +173,7 @@ export class DirectedRateReferenceIndex {
   private readonly activeIncoming = new Map<string, Set<string>>();
   private readonly rates = new Map<string, RawTokenRate>();
   private readonly layers: Map<string, RawTokenRate>[];
+  private readonly layerFloats: Map<string, number>[];
   private view: ReadonlyMap<string, RawTokenRate>;
   private readonly weth: string;
   private dirtyDirect = false;
@@ -177,13 +181,14 @@ export class DirectedRateReferenceIndex {
   constructor(edges: readonly TokenEdge[], rateFor: (key: string) => RawTokenRate | undefined, weth: string) {
     this.weth = weth.toLowerCase();
     this.layers = Array.from({ length: 4 }, () => new Map([[this.weth, { num: 1n, den: 1n }]]));
+    this.layerFloats = Array.from({ length: 4 }, () => new Map([[this.weth, 1]]));
     for (const [order, edge] of edges.entries()) {
       const from = edge.tokenIn.toLowerCase(), to = edge.tokenOut.toLowerCase(), key = blockScanEdgeKey(edge);
       if (edge.leavesStandingPosition || from === to || this.pairByEdge.has(key)) continue;
       const id = `${from}|${to}`;
       let pair = this.pairs.get(id);
       if (!pair) {
-        pair = { from, to, keys: [], order };
+        pair = { from, to, keys: [], rateFloat: NaN, order };
         this.pairs.set(id, pair);
         const incoming = this.incoming.get(to) ?? new Set<string>();
         incoming.add(from); this.incoming.set(to, incoming);
@@ -196,7 +201,10 @@ export class DirectedRateReferenceIndex {
     for (const id of this.pairs.keys()) this.reprice(id);
     for (let hop = 1; hop <= 3; hop++) for (const token of this.activeOutgoing.keys()) {
       const value = this.mark(token, hop);
-      if (value) this.layers[hop]!.set(token, value);
+      if (value) {
+        this.layers[hop]!.set(token, value);
+        this.layerFloats[hop]!.set(token, rateApproxRatio(value));
+      }
     }
     this.view = new Map(this.layers[3]);
   }
@@ -247,11 +255,19 @@ export class DirectedRateReferenceIndex {
         for (const parent of parents ?? []) affected.add(parent);
       }
       const nextChanged = new Set<string>();
+      const layer = this.layers[hop]!;
+      const layerFloat = this.layerFloats[hop]!;
       for (const token of affected) {
         recomputedTokens++;
-        const layer = this.layers[hop]!, value = this.mark(token, hop);
+        const value = this.mark(token, hop);
         if (sameExactRate(layer.get(token), value)) continue;
-        if (value) layer.set(token, value); else layer.delete(token);
+        if (value) {
+          layer.set(token, value);
+          layerFloat.set(token, rateApproxRatio(value));
+        } else {
+          layer.delete(token);
+          layerFloat.delete(token);
+        }
         nextChanged.add(token);
       }
       changed = nextChanged;
@@ -272,6 +288,7 @@ export class DirectedRateReferenceIndex {
       if (!prior || compareRates(rate, prior) > 0) instances.set(instance, rate);
     }
     pair.rate = instances.size ? bestRate([...instances.values()]) : undefined;
+    pair.rateFloat = pair.rate ? rateApproxRatio(pair.rate) : NaN;
     const isActive = pair.rate !== undefined;
     if (!wasActive && isActive) {
       let out = this.activeOutgoing.get(pair.from);
@@ -314,13 +331,34 @@ export class DirectedRateReferenceIndex {
     if (shorter) return shorter;
     const pairs = this.getActiveOutgoing(token);
     if (!pairs) return undefined;
+    const prevFloats = this.layerFloats[hop - 1]!;
     let best: RawTokenRate | undefined;
+    let bestFloat = NaN;
     for (let i = 0; i < pairs.length; i++) {
       const pair = pairs[i]!;
       const tail = previous.get(pair.to);
       if (!tail) continue;
+      const tailFloat = prevFloats.get(pair.to) ?? NaN;
+      const candFloat = pair.rateFloat * tailFloat;
+      if (best !== undefined && candFloat > 0 && bestFloat > 0 && Number.isFinite(candFloat) && Number.isFinite(bestFloat)) {
+        const diff = candFloat - bestFloat;
+        const tol = (candFloat + bestFloat) * 1e-11;
+        if (diff < -tol) continue;
+        const value = multiply(pair.rate!, tail);
+        if (diff > tol || compareRatesExact(value, best) > 0) {
+          best = value;
+          bestFloat = candFloat;
+          rateApproxCache.set(value, candFloat);
+        }
+        continue;
+      }
       const value = multiply(pair.rate!, tail);
-      if (!best || compareRates(value, best) > 0) best = value;
+      const vf = candFloat > 0 && Number.isFinite(candFloat) ? candFloat : rateApproxRatio(value);
+      if (candFloat > 0 && Number.isFinite(candFloat)) rateApproxCache.set(value, candFloat);
+      if (!best || compareRates(value, best) > 0) {
+        best = value;
+        bestFloat = vf;
+      }
     }
     return best;
   }

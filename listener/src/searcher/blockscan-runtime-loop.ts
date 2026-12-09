@@ -1075,6 +1075,9 @@ export class BlockScanRuntimeLoop {
     readonly controller: AbortController;
     sourceNPreparation: boolean;
   } | null = null;
+  private idleGcTimer: ReturnType<typeof setTimeout> | null = null;
+  private externalAtLastIdleGc = 0;
+  private arrayBuffersAtLastIdleGc = 0;
 
   constructor(
     private readonly deps: BlockScanRuntimeLoopDependencies,
@@ -1229,6 +1232,7 @@ export class BlockScanRuntimeLoop {
           nextHead: "full-production-pipeline",
         })}`);
         this.ordinaryPriceRecovery = false;
+        this.maybeScheduleIdleGc(prior.sourceBlock, Date.now());
         return;
       }
       return;
@@ -1410,11 +1414,83 @@ export class BlockScanRuntimeLoop {
     });
   }
 
+  private cancelIdleGc(): void {
+    if (this.idleGcTimer !== null) {
+      clearTimeout(this.idleGcTimer);
+      this.idleGcTimer = null;
+    }
+  }
+
+  private maybeScheduleIdleGc(blockNumber: number, passStartedAtMs: number): void {
+    const gcFn = (globalThis as { gc?: () => void }).gc;
+    if (
+      typeof gcFn !== "function" ||
+      process.env.SEARCHER_IDLE_GC === "0" ||
+      this.deps.blind.enabled ||
+      this.deps.isShuttingDown() ||
+      this.deps.runtimeAbort.signal.aborted
+    ) {
+      return;
+    }
+    const readMb = (raw: string | undefined, fallback: number, min: number, max: number) =>
+      raw !== undefined && /^\d+$/.test(raw) ? Math.max(min, Math.min(max, Number(raw))) : fallback;
+    const delayMs = readMb(process.env.SEARCHER_IDLE_GC_DELAY_MS, 150, 0, 2000);
+    const minHeadroomMs = readMb(process.env.SEARCHER_IDLE_GC_MIN_HEADROOM_MS, 4500, 0, 11_000);
+    const floorBytes = readMb(process.env.SEARCHER_IDLE_GC_EXTERNAL_FLOOR_MB, 108, 1, 4096) * 1_048_576;
+    const deltaBytes = readMb(process.env.SEARCHER_IDLE_GC_EXTERNAL_DELTA_MB, 20, 1, 1024) * 1_048_576;
+    this.cancelIdleGc();
+    const timer = setTimeout(() => {
+      if (this.idleGcTimer === timer) this.idleGcTimer = null;
+      if (
+        this.activePass !== null ||
+        this.deps.isShuttingDown() ||
+        this.deps.runtimeAbort.signal.aborted ||
+        (this.latestScheduledHead !== null && this.latestScheduledHead > blockNumber)
+      ) {
+        return;
+      }
+      const headroomMs = 12_000 - Math.max(0, Date.now() - passStartedAtMs);
+      if (headroomMs < minHeadroomMs) return;
+      const before = process.memoryUsage();
+      if (this.externalAtLastIdleGc > 0 && before.external < this.externalAtLastIdleGc) {
+        this.externalAtLastIdleGc = before.external;
+      }
+      if (this.arrayBuffersAtLastIdleGc > 0 && before.arrayBuffers < this.arrayBuffersAtLastIdleGc) {
+        this.arrayBuffersAtLastIdleGc = before.arrayBuffers;
+      }
+      const shouldGc = this.externalAtLastIdleGc === 0
+        ? before.external >= floorBytes || before.arrayBuffers >= floorBytes
+        : (before.external - this.externalAtLastIdleGc >= deltaBytes) ||
+          (before.arrayBuffers - this.arrayBuffersAtLastIdleGc >= deltaBytes);
+      if (!shouldGc) return;
+      const t0 = performance.now();
+      gcFn();
+      const gcMs = performance.now() - t0;
+      const after = process.memoryUsage();
+      this.externalAtLastIdleGc = after.external;
+      this.arrayBuffersAtLastIdleGc = after.arrayBuffers;
+      console.log(`[searcher/idle-gc] ${JSON.stringify({
+        block: blockNumber,
+        gcMs: Math.round(gcMs),
+        headroomMs: Math.round(headroomMs),
+        externalBeforeMb: Math.round((before.external / 1_048_576) * 10) / 10,
+        externalAfterMb: Math.round((after.external / 1_048_576) * 10) / 10,
+        arrayBuffersBeforeMb: Math.round((before.arrayBuffers / 1_048_576) * 10) / 10,
+        arrayBuffersAfterMb: Math.round((after.arrayBuffers / 1_048_576) * 10) / 10,
+        heapUsedBeforeMb: Math.round((before.heapUsed / 1_048_576) * 10) / 10,
+        heapUsedAfterMb: Math.round((after.heapUsed / 1_048_576) * 10) / 10,
+      })}`);
+    }, delayMs);
+    timer.unref();
+    this.idleGcTimer = timer;
+  }
+
   private advanceLatestHead(blockNumber: number): void {
     if (
       this.latestScheduledHead === null ||
       blockNumber > this.latestScheduledHead
     ) {
+      this.cancelIdleGc();
       this.latestScheduledHead = blockNumber;
       this.pruneEvidenceContexts(blockNumber);
       const active = this.activePass;
@@ -2096,6 +2172,7 @@ export class BlockScanRuntimeLoop {
   }
 
   async shutdown(): Promise<void> {
+    this.cancelIdleGc();
     // scheduler.shutdown() synchronously closes admission and drops the pending
     // head before yielding on the active pass. Abort its I/O, then drain it so
     // the caller can flush persistence only after publication has quiesced.
@@ -2524,6 +2601,7 @@ export class BlockScanRuntimeLoop {
     );
     const passSignal = passController.signal;
     const simulationWork = this.sourceSimulationWork(blockNumber, passController);
+    this.cancelIdleGc();
     const activePass = this.activePass = {
       blockNumber,
       mode: passMode,
@@ -5690,6 +5768,22 @@ export class BlockScanRuntimeLoop {
         }
         if (this.activePass?.controller === passController) {
           this.activePass = null;
+        }
+        if (
+          passMode === "periodic" &&
+          !this.priceCatchupPending &&
+          !this.reorgCatchupPending &&
+          !reorgRecoveryAttempt &&
+          !passSignal.aborted &&
+          (
+            (!startupWarmAttempt && (outcome === "ran" || outcome === "degraded")) ||
+            (startupWarmAttempt && outcome === "startup_warm")
+          )
+        ) {
+          this.maybeScheduleIdleGc(
+            blockNumber,
+            startupWarmAttempt ? Date.now() : passStartedAtMs,
+          );
         }
         clearTimeout(diagnosticDeadlineTimer);
         detachRuntimeAbort();

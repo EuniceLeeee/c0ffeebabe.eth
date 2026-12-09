@@ -692,7 +692,7 @@ export async function runAtBlock(argv: string[]): Promise<void> {
     const prices = createBlockScanPriceRuntime({ provider, rpcUrl, ...identity, strictRuntimeRoot: root,
       fixedEffectiveWethInput: args.fixedEffectiveWethInput ?? (priceWindow ? liveSettings.fixedEffectiveWethInput : undefined),
       blockScanRuntimeAbort: abort, blockScanRethTransportScheduler: scheduler, blockScanCfg: cfg,
-      isPoolSimRejected: edge => simRejects.hasPool(edge),
+      isPoolSimRejected: simRejects.poolPredicate(),
       startupExecutionPreflight,
       recordPricing: () => continuationWriter?.capture() });
     const pricingPolicy = { spreadBps: cfg.minSpreadBps,
@@ -865,7 +865,7 @@ export async function runAtBlock(argv: string[]): Promise<void> {
       isRouteSimRejected: opportunity => rejects?.ids.has(blockScanRouteId(opportunity.seedEdges)) === true ||
         simRejects.has(blockScanRouteId(opportunity.seedEdges)) ||
         opportunity.seedEdges.some(edge => simRejects.hasPool(edge)),
-      isPoolSimRejected: edge => simRejects.hasPool(edge),
+      isPoolSimRejected: simRejects.poolPredicate(),
       ...(args.amountSelector === "sim" ? { amountSelectorFactory: createBlockScanLiveAmountSelectorFactory({
         executor, quoteConcurrency: simTrialConcurrency, simRejects,
         ...(benchmark ? { singleFunding: liveSettings.singleFunding, poolRevertAttributor: poolReverts } : {}),

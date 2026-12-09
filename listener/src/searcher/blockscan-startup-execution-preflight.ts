@@ -1,4 +1,4 @@
-import { keccak256, toUtf8Bytes } from "ethers";
+import { fastKeccak256Hex, fastKeccak256Utf8 } from "./fast-keccak.js";
 import assert from "node:assert/strict";
 import { ADDR } from "../shared/constants/addresses.js";
 import { effectiveEnumerationMids, effectiveRowAmountReference, effectiveInputPathHops,
@@ -42,7 +42,7 @@ export interface StartupContinuationState {
   readonly version: 1;
   readonly rows: readonly (readonly [string, { readonly key: string; readonly observation: StartupPrefixObservation }])[];
 }
-const digest = (value: unknown) => keccak256(toUtf8Bytes(JSON.stringify(value)));
+const digest = (value: unknown) => fastKeccak256Utf8(JSON.stringify(value));
 const sourcePolicyKey = (source: CanonicalSource, maxInputPathHops: number) =>
   `${source.number}:${source.hash.toLowerCase()}:${source.generation}:${maxInputPathHops}`;
 const rowFields = (row: EffectiveMidRow | undefined) => row && [row.edgeId, row.instanceKey,
@@ -307,8 +307,8 @@ export function createBlockScanStartupExecutionPreflight(input: {
         amountEvidence: priced ? "same-transaction" : "unavailable", amountMatches: priced ? priced.amountIn === work.amountIn : null,
         targetBlock: result.targetBlock, scriptHash: result.scriptHash, gasUsed: String(result.gasUsed),
         simulationMs: result.simulationMs, nodeQueueMs: result.nodeQueueMs,
-        revertReasonHash: result.failure ? keccak256(result.failure.reason) : null,
-        revertDataHash: result.kind === "revert" ? keccak256(result.returnData) : null });
+        revertReasonHash: result.failure ? fastKeccak256Hex(result.failure.reason) : null,
+        revertDataHash: result.kind === "revert" ? fastKeccak256Hex(result.returnData) : null });
       issued.set(edgeId, { requestKey, sourceKey: sourcePolicyKey(source, maxInputPathHops),
         key: rows && issuedKey(source, maxInputPathHops, rows), observation, result: priced });
       if (process.env.SEARCHER_VERBOSE_QUOTE_LOGS === "1") {
@@ -539,8 +539,8 @@ export function createBlockScanStartupExecutionPreflight(input: {
                   actualAmountSpent: result.kind === "success" ? String(result.receipts.at(-1)!.amountSpent) : null,
                   targetBlock: result.targetBlock, scriptHash: result.scriptHash, gasUsed: String(result.gasUsed),
                   simulationMs: result.simulationMs, nodeQueueMs: result.nodeQueueMs,
-                  revertReasonHash: result.failure ? keccak256(result.failure.reason) : null,
-                  revertDataHash: result.kind === "revert" ? keccak256(result.returnData) : null });
+                  revertReasonHash: result.failure ? fastKeccak256Hex(result.failure.reason) : null,
+                  revertDataHash: result.kind === "revert" ? fastKeccak256Hex(result.returnData) : null });
                 reusable.set(row.edgeId, Object.freeze({ key: continuationKey(rows), observation }));
                 changes.set(row.edgeId, reusable.get(row.edgeId)!);
                 verifiedThisRun.push(observation);
