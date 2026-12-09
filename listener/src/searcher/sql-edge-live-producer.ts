@@ -10,7 +10,7 @@ import { StrictProductionRuntimeRoot, strictReadyGraphContractFingerprint, type 
 import { StrictReadyGraphViewCoordinator } from "./strict-ready-graph-view.js";
 import { assertIssuedPreparedFamilyInstance, type PreparedFamilyInstance } from "./venues/adapter-family-runtime.js";
 import { hashCanonical, type CanonicalValue } from "./venues/canonical-value.js";
-import { productionPoolLogScopes } from "./venues/production-pool-log-scopes.js";
+import { EKUBO_CORE_V2, EKUBO_CORE_V3, productionPoolLogScopes } from "./venues/production-pool-log-scopes.js";
 import { settlementAssetRankingActors } from "./venues/settlement-asset-ranking-activity.js";
 import { PRODUCTION_STRICT_SHADOW_FAMILY_CAPABILITY_CATALOG as catalog } from "./venues/production-family-composition.js";
 import { asPricedFamily } from "./venues/family-capability-catalog.js";
@@ -26,6 +26,11 @@ import { normalizeStateResourceKeys } from "./venues/route-state-resources.js";
 const CURVE_ROUTER_ZERO_ADDR = "0x0000000000000000000000000000000000000000";
 const CURVE_ROUTER_ETH_SENTINEL = "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 const CURVE_ROUTER_WETH_LOWER = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
+const EKUBO_ROUTER_TO_CORE: ReadonlyMap<string, string> = new Map([
+  ["0xd26f20001a72a18c002b00e6710000d68700ce00", EKUBO_CORE_V3],
+  ["0x9995855c00494d039ab6792f18e368e530dff931", EKUBO_CORE_V2],
+  ["0x0c95ea31e4501b3b879cae2232087e478d44aeab", EKUBO_CORE_V2],
+]);
 
 /**
  * Statically decode CurveRouterNG (0x5c9c18e2) 41-word hookData (`_route[11]`, `_swap_params[5][5]`, `_pools[5]`)
@@ -356,6 +361,21 @@ export function buildSqlEdgeLiveProducer(input: {
     assert(state.poolId?edge.poolId!==null&&(edge.poolNamespace===null||edge.poolNamespace===state.poolNamespace):
       edge.poolId===null&&edge.poolNamespace===null,"source state differs from the SQL physical pool scope");
     sqlPoolActivity.set(edge.candidateInstanceKey,Object.freeze({on:state.on,assets:Object.freeze([edge.tokenIn,edge.tokenOut])}));
+    const edgeSelectorLower=edge.selector.toLowerCase();
+    if((edgeSelectorLower==="0x1d8a7962"||edgeSelectorLower==="0xf196187f")&&edge.poolId!==null){
+      const ekuboCore=EKUBO_ROUTER_TO_CORE.get(edge.poolAddress.toLowerCase());
+      if(ekuboCore){
+        pushExtraTouch(edge.candidateInstanceKey,Object.freeze({
+          poolAddress:ekuboCore,
+          poolId:edge.poolId,
+          poolNamespace:edge.poolNamespace??"contract-pool-id",
+          activity:Object.freeze({
+            on:Object.freeze(["pool-id-event"] as const),
+            assets:Object.freeze([] as const),
+          }),
+        }));
+      }
+    }
     const curveRouterHopPools=decodeCurveRouter5c9c18e2HopPools(edge);
     if(curveRouterHopPools){
       for(const [hopPool,hopAssets] of curveRouterHopPools){

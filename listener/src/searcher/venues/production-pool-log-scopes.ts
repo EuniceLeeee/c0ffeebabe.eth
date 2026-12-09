@@ -6,8 +6,98 @@ import type { SelectorNativeExecutionDefinition } from "./selector-native-defini
 
 const MORPHO_BLUE_SINGLETON = "0xbbbbbbbbbb9cc5e90e3b3af64bdaf62c37eeffcb";
 const FLUID_LIQUIDITY = "0x52aa899454998be5b000ad077a46bbe360f4e497";
+export const EKUBO_CORE_V3 = "0x00000000000014aa86c5d3c41765bb24e11bd701";
+export const EKUBO_CORE_V2 = "0xe0e0e08a6a4b9dc7bd67bcb7aade5cf48157d444";
+const EKUBO_CORE_ADDRESSES = new Set([EKUBO_CORE_V3, EKUBO_CORE_V2]);
 
 const topicOf = (sig: string) => EventFragment.from(sig).topicHash.toLowerCase();
+const HEX_64_RE = /^[0-9a-f]{64}$/i;
+const HEX_232_RE = /^0x[0-9a-f]{232}$/i;
+
+const EKUBO_WORD0_POOL_ID_TOPICS = new Set([
+  topicOf("event PoolInitialized(bytes32 poolId,(address token0,address token1,bytes32 config) poolKey,int32 tick,uint96 sqrtRatio)"),
+  topicOf("event FeesAccumulated(bytes32 poolId,uint128 amount0,uint128 amount1)"),
+  topicOf("event PositionFeesCollected(bytes32 poolId,(bytes32 salt,address owner,(int32 lower,int32 upper) bounds) positionKey,uint128 amount0,uint128 amount1)"),
+  topicOf("event PositionFeesCollected(bytes32 poolId,bytes32 positionId,uint128 amount0,uint128 amount1)"),
+  topicOf("event ProtocolFeesPaid(bytes32 poolId,uint128 amount0,uint128 amount1)"),
+]);
+const EKUBO_WORD1_POOL_ID_TOPICS = new Set([
+  topicOf("event PositionUpdated(address locker,bytes32 poolId,bytes32 positionId,int128 liquidityDelta,bytes32 balanceUpdate,bytes32 stateAfter)"),
+  topicOf("event PositionUpdated(address locker,bytes32 poolId,(bytes32 salt,address owner,(int32 lower,int32 upper) bounds) params,int128 liquidityDelta,bytes32 balanceUpdate)"),
+  topicOf("event PositionUpdated(address locker,bytes32 poolId,(bytes32 salt,(int32 lower,int32 upper) bounds) params,int128 liquidityDelta,bytes32 balanceUpdate)"),
+  // Ekubo Core v2 PositionUpdated observed live on 0xe0e0e08a6a4b9dc7bd67bcb7aade5cf48157d444 (word[0]=locker, word[1]=poolId).
+  "0xa2d4008be4187c63684f323788e131e1370dbc2205499befe2834005a00c792c",
+]);
+const EKUBO_TOPIC1_POOL_ID_TOPICS = new Set([
+  topicOf("event PoolInitialized(bytes32 indexed poolId,address token0,address token1,bytes32 config)"),
+]);
+const EKUBO_NON_PRICE_TOPICS = new Set([
+  topicOf("event SavedBalance(address owner,address token,bytes32 salt,int128 delta)"),
+  topicOf("event FeesWithdrawn(address recipient,address token,uint128 amount)"),
+  topicOf("event ProtocolFeesWithdrawn(address recipient,address token,uint128 amount)"),
+  "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+]);
+
+/**
+ * Decode Ekubo Core v2/v3 pool-scoped events into `[bytes32 poolId]`, returning
+ * `[]` for positively identified non-price Core events and `null` otherwise.
+ * Handles Ekubo's anonymous 116-byte packed `Swapped` log (`topics.length === 0`,
+ * `data[2..42]=locker`, `data[42..106]=poolId`).
+ */
+export function decodeEkuboCorePoolIds(log: {
+  address: string;
+  topics: readonly string[];
+  data: string;
+}): readonly string[] | null {
+  const addr = typeof log?.address === "string" ? log.address.toLowerCase() : "";
+  if (!EKUBO_CORE_ADDRESSES.has(addr)) return null;
+  if (!Array.isArray(log.topics) || typeof log.data !== "string") return null;
+  if (log.topics.length === 0) {
+    if (log.data.length === 234 && HEX_232_RE.test(log.data)) {
+      return [`0x${log.data.slice(42, 106).toLowerCase()}`];
+    }
+    return null;
+  }
+  const t0 = log.topics[0]?.toLowerCase();
+  if (!t0) return null;
+  if (EKUBO_NON_PRICE_TOPICS.has(t0)) return [];
+  if (EKUBO_TOPIC1_POOL_ID_TOPICS.has(t0)) {
+    const id = log.topics[1];
+    return typeof id === "string" && /^0x[0-9a-f]{64}$/i.test(id) ? [id.toLowerCase()] : null;
+  }
+  if (EKUBO_WORD0_POOL_ID_TOPICS.has(t0)) {
+    if (log.data.length >= 66 && log.data.startsWith("0x")) {
+      const w0 = log.data.slice(2, 66);
+      if (HEX_64_RE.test(w0)) return [`0x${w0.toLowerCase()}`];
+    }
+    return null;
+  }
+  if (EKUBO_WORD1_POOL_ID_TOPICS.has(t0)) {
+    if (log.data.length >= 130 && log.data.startsWith("0x")) {
+      const w1 = log.data.slice(66, 130);
+      if (HEX_64_RE.test(w1)) return [`0x${w1.toLowerCase()}`];
+    }
+    return null;
+  }
+  return null;
+}
+
+export function withEkuboCorePoolLogScopes(base: PoolLogScopes): PoolLogScopes {
+  const read = (log: { address: string; topics: readonly string[]; data: string }): readonly string[] | null => {
+    const addr = typeof log?.address === "string" ? log.address.toLowerCase() : "";
+    if (EKUBO_CORE_ADDRESSES.has(addr)) {
+      return decodeEkuboCorePoolIds(log);
+    }
+    return base(log);
+  };
+  return Object.assign(read, {
+    settlementBalanceOnly: (owner: string) => {
+      if (EKUBO_CORE_ADDRESSES.has(owner.toLowerCase())) return true;
+      return base.settlementBalanceOnly?.(owner) === true;
+    },
+    ...(base.readAssets ? { readAssets: base.readAssets } : {}),
+  });
+}
 const topicAddress = (word: string | undefined): string | null => {
   if (typeof word !== "string" || !/^0x0{24}[0-9a-f]{40}$/i.test(word)) return null;
   const raw = "0x" + word.slice(26).toLowerCase();
@@ -126,7 +216,7 @@ export function decodeSharedCreditPoolAssets(log: {
 }
 
 export function withCreditPoolLogScopes(
-  base: ReturnType<typeof createSqlEdgePriceLogScopes>,
+  base: PoolLogScopes,
   options?: { readonly morphoEnabled?: boolean; readonly fluidEnabled?: boolean; readonly sharedAssetEnabled?: boolean },
 ): PoolLogScopes {
   const morphoOn = options?.morphoEnabled !== false;
@@ -192,7 +282,7 @@ export function productionPoolLogScopes(): PoolLogScopes {
   ) {
     return cachedScopes;
   }
-  const baseScopes = createSqlEdgePriceLogScopes(defs);
+  const baseScopes = withEkuboCorePoolLogScopes(createSqlEdgePriceLogScopes(defs));
   const scopes = enabledCreditSelectors.size > 0
     ? withCreditPoolLogScopes(baseScopes, {
         morphoEnabled: enabledCreditSelectors.has("0x50d8cd4b"),

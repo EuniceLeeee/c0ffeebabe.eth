@@ -18,7 +18,7 @@ const [
   { touchedPoolKey },
   { buildSqlEdgeLiveProducer, sqlSelectorModules },
   { sqlDirectionId },
-  { resolveSqlOracleTouchDependencies },
+  { resolveSqlOracleTouchDependencies, resolveUniswapV4CustomHookTouchDependencies },
   { createStrictCentralAdapterRuntime },
   { PRODUCTION_STRICT_SHADOW_FAMILY_CAPABILITY_CATALOG: catalog },
   { readSelectorDiscoveryRuleHash },
@@ -686,4 +686,101 @@ test("resolveSqlOracleTouchDependencies resolves oracle-getters probes when edge
 
   const touches = new Set((resolved.get("native-eth-edge") ?? []).map(t => t.poolAddress));
   assert.deepEqual(touches, new Set([priceOracle, usdcVault, wethVault, feedProxy, feedAgg]));
+});
+
+test("resolveUniswapV4CustomHookTouchDependencies discovers underlying V3 pools via PoolManager-stubbed beforeSwap trace with strict fan-out guard and zero each-block", async () => {
+  const pm = "0x000000000004444c5dc75cb358380d2e3de08a90";
+  const cur0 = addr(0x801);
+  const cur1 = addr(0x802);
+  // Low 14 bits: 0x0008 = BEFORE_SWAP_RETURNS_DELTA (custom-curve hook)
+  const customHook = "0x35fa67540000000000000000000000000000e888";
+  const singletonHook = "0x999999990000000000000000000000000000a888";
+  const standardHook = "0x1111111100000000000000000000000000000040"; // bit 0x0008 unset
+  const underlyingV3A = addr(0x901);
+  const underlyingV3B = addr(0x902);
+
+  const mkV4Edge = (id: string, hook: string, fee: number, tickSpacing: number, tokenIn = cur0, tokenOut = cur1) => ({
+    candidateInstanceKey: id,
+    selector: "0x48c89491",
+    poolAddress: pm,
+    tokenIn,
+    tokenOut,
+    hookData: "0x",
+    executionParamEvidence: {
+      consensus: "uniform" as const,
+      definitionSha256: "0".repeat(64),
+      txHash: b32(99),
+      callPath: "0",
+      innerSwapPath: null,
+      recipes: [
+        {
+          programKey: "v4-test",
+          observed: [
+            { key: "descriptor.poolKey.currency0", value: cur0 },
+            { key: "descriptor.poolKey.currency1", value: cur1 },
+            { key: "descriptor.poolKey.fee", value: String(fee) },
+            { key: "descriptor.poolKey.tickSpacing", value: String(tickSpacing) },
+            { key: "descriptor.poolKey.hooks", value: hook },
+          ],
+        },
+      ],
+    },
+  });
+
+  // 2 edges for dedicated customHook (<=16), 18 edges for giant singletonHook (>16), 2 edges for standardHook / non-zero fee
+  const edges = [
+    mkV4Edge("custom-dir0", customHook, 0, 1, cur0, cur1),
+    mkV4Edge("custom-dir1", customHook, 0, 1, cur1, cur0),
+    mkV4Edge("standard-hook", standardHook, 0, 1),
+    mkV4Edge("nonzero-fee", customHook.replace("e888", "c888"), 3000, 60),
+    ...Array.from({ length: 18 }, (_, i) => mkV4Edge(`singleton-${i}`, singletonHook, 0, 1)),
+  ];
+
+  const tracedHooks: string[] = [];
+  const seenOverrides: Record<string, unknown>[] = [];
+  const seenGas: string[] = [];
+
+  const resolved = await resolveUniswapV4CustomHookTouchDependencies({
+    edges,
+    maxEdgesPerHook: 16,
+    traceCall: async (to, _data, from, opts) => {
+      tracedHooks.push(to.toLowerCase());
+      assert.equal(from.toLowerCase(), pm);
+      if (opts?.gas) seenGas.push(opts.gas);
+      if (opts?.stateOverrides) seenOverrides.push(opts.stateOverrides);
+      return {
+        type: "CALL",
+        to,
+        input: "0x",
+        calls: [
+          { type: "STATICCALL", to: underlyingV3A, input: "0x3850c7bd" }, // slot0()
+          { type: "CALL", to: underlyingV3B, input: "0x128acb08" },       // swap()
+          { type: "CALL", to: pm, input: "0x00000000" },                  // PoolManager excluded
+          { type: "STATICCALL", to: cur0, input: "0x313ce567" },          // currency0 excluded
+        ],
+      };
+    },
+  });
+
+  // Only the dedicated custom-curve hook (<=16 edges, fee=0, tickSpacing=1, BEFORE_SWAP_RETURNS_DELTA) is traced once for both directions!
+  assert.deepEqual(tracedHooks, [customHook]);
+  assert.deepEqual(seenGas, ["0x100000"]);
+  assert.equal((seenOverrides[0]?.[pm] as { code?: string } | undefined)?.code, "0x60406000f3");
+
+  // Both directions of customHook receive the hook + discovered underlying V3 pools via event-driven call-target/log-emitter touches
+  for (const key of ["custom-dir0", "custom-dir1"]) {
+    const touches = resolved.get(key) ?? [];
+    assert.deepEqual(
+      touches.map(t => t.poolAddress).sort(),
+      [customHook, underlyingV3A, underlyingV3B].sort(),
+    );
+    for (const t of touches) {
+      assert.equal(t.poolId, null);
+      assert.deepEqual(t.activity?.on, ["call-target", "log-emitter"]);
+    }
+  }
+  // Giant singleton hook (>16 edges), standard hook, and non-zero fee hook produce 0 bindings (no fan-out!)
+  assert.equal(resolved.has("standard-hook"), false);
+  assert.equal(resolved.has("nonzero-fee"), false);
+  assert.equal(resolved.has("singleton-0"), false);
 });

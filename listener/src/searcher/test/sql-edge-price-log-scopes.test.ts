@@ -7,6 +7,7 @@ import {selectorNativeProgramKey} from "../venues/selector-native-definition.js"
 import {normalizeSelectorNativeExecutionDefinition} from "../venues/selector-native-definition.js";
 import {createSqlEdgePriceLogScopes} from "../venues/sql-edge-price-log-scopes.js";
 import {PoolLegRefreshIndex, observePoolLegRefresh, observePoolBalanceRefresh} from "../pool-leg-refresh.js";
+import {EKUBO_CORE_V2, EKUBO_CORE_V3, decodeEkuboCorePoolIds, productionPoolLogScopes} from "../venues/production-pool-log-scopes.js";
 import {compileDeclarativeSwap} from "../venues/declarative-swap-domain.js";
 import {compileDeclarativeValues} from "../venues/declarative-values.js";
 
@@ -155,4 +156,64 @@ test("shared custody transfers are not pool ID writes; exact pool, independent o
   const mixed=createSqlEdgePriceLogScopes([def,normalizeSelectorNativeExecutionDefinition(other)]);
   assert.deepEqual(new Set(hit({address:token,...transfer},mixed).fallbackLegIds),new Set(["1a","1b","2"]));
   assert.equal(mixed({address:emitter,...claim}),null);
+});
+
+test("Ekubo Core v3 & v2 anonymous Swapped and named pool-state events narrow refresh to exact poolId without each-block",()=>{
+  const scopes=productionPoolLogScopes();
+  assert.equal(scopes.settlementBalanceOnly?.(EKUBO_CORE_V3),true);
+  assert.equal(scopes.settlementBalanceOnly?.(EKUBO_CORE_V2),true);
+
+  const poolA="0x"+"11".repeat(32);
+  const poolB="0x"+"22".repeat(32);
+  const locker="33".repeat(20);
+  const trailing="44".repeat(64); // 64 bytes of delta/state after locker(20B)+poolId(32B) -> 116B = 232 hex chars
+  const anonSwapV3={address:EKUBO_CORE_V3,topics:[] as string[],data:`0x${locker}${poolA.slice(2)}${trailing}`};
+  const anonSwapV2={address:EKUBO_CORE_V2,topics:[] as string[],data:`0x${locker}${poolB.slice(2)}${trailing}`};
+  assert.equal(anonSwapV3.data.length,234);
+  assert.deepEqual(decodeEkuboCorePoolIds(anonSwapV3),[poolA]);
+  assert.deepEqual(scopes(anonSwapV3),[poolA]);
+  assert.deepEqual(scopes(anonSwapV2),[poolB]);
+
+  // Named Ekubo Core events: word[0]=poolId (FeesAccumulated) and word[1]=poolId (PositionUpdated)
+  const feesIface=new Interface(["event FeesAccumulated(bytes32 poolId,uint128 amount0,uint128 amount1)"]);
+  const feesLog={address:EKUBO_CORE_V3,...feesIface.encodeEventLog("FeesAccumulated",[poolA,10n,20n])};
+  assert.deepEqual(scopes(feesLog),[poolA]);
+
+  const posUpdatedTopic="0xa2d4008be4187c63684f323788e131e1370dbc2205499befe2834005a00c792c";
+  const posUpdatedLog={
+    address:EKUBO_CORE_V2,
+    topics:[posUpdatedTopic],
+    data:`0x${"00".repeat(12)}${locker}${poolB.slice(2)}${"00".repeat(64)}`,
+  };
+  assert.deepEqual(scopes(posUpdatedLog),[poolB]);
+
+  // Positively identified non-price Core event returns [] (never fans out to fallbackManagers)
+  const savedIface=new Interface(["event SavedBalance(address owner,address token,bytes32 salt,int128 delta)"]);
+  const savedLog={address:EKUBO_CORE_V3,...savedIface.encodeEventLog("SavedBalance",[sender,emitter,poolA,5n])};
+  assert.deepEqual(scopes(savedLog),[]);
+
+  // Malformed anonymous log fails conservatively (returns null)
+  assert.equal(scopes({address:EKUBO_CORE_V3,topics:[],data:"0xdeadbeef"}),null);
+  assert.equal(decodeEkuboCorePoolIds({address:sender,topics:[],data:anonSwapV3.data}),null);
+
+  // PoolLegRefreshIndex with pool-id-event binding narrows to ONLY the matching Ekubo poolId
+  const index=new PoolLegRefreshIndex([
+    {poolAddress:EKUBO_CORE_V3,poolId:poolA,legId:"ekubo-v3-a",stateKey:"sk-v3-a",activity:{on:["pool-id-event"],assets:[]}},
+    {poolAddress:EKUBO_CORE_V3,poolId:poolB,legId:"ekubo-v3-b",stateKey:"sk-v3-b",activity:{on:["pool-id-event"],assets:[]}},
+    {poolAddress:EKUBO_CORE_V2,poolId:poolB,legId:"ekubo-v2-b",stateKey:"sk-v2-b",activity:{on:["pool-id-event"],assets:[]}},
+  ],true);
+
+  const hitV3=observePoolLegRefresh(index,{kind:"log",...anonSwapV3},scopes);
+  assert.deepEqual(hitV3.directLegIds,["ekubo-v3-a"]);
+  assert.deepEqual(hitV3.fallbackLegIds,[]);
+  assert.deepEqual(hitV3.fallbackManagers,[]);
+
+  const hitV2=observePoolLegRefresh(index,{kind:"log",...anonSwapV2},scopes);
+  assert.deepEqual(hitV2.directLegIds,["ekubo-v2-b"]);
+  assert.deepEqual(hitV2.fallbackLegIds,[]);
+  assert.deepEqual(hitV2.fallbackManagers,[]);
+
+  const hitNonPrice=observePoolLegRefresh(index,{kind:"log",...savedLog},scopes);
+  assert.deepEqual(hitNonPrice.legIds,[]);
+  assert.deepEqual(hitNonPrice.fallbackManagers,[]);
 });

@@ -5,7 +5,11 @@ import { getAddress, keccak256 } from "ethers";
 import { loadBotVmRuntimeCode } from "../shared/executor/botvm-executor.js";
 import { loadLiveSqlTables } from "./sql-live-tables.js";
 import { buildSqlEdgeLiveProducer, sqlSelectorModules } from "./sql-edge-live-producer.js";
-import { resolveSqlOracleTouchDependencies } from "./sql-oracle-touch-dependencies.js";
+import {
+  resolveSqlOracleTouchDependencies,
+  resolveUniswapV4CustomHookTouchDependencies,
+} from "./sql-oracle-touch-dependencies.js";
+import type { SqlExtraPoolTouch } from "./strict-production-runtime-session.js";
 import { prepareSqlSourceStartupInputs } from "./sql-startup-price-input.js";
 import type { SelectorOracleTouchDeclaration } from "./venues/selector-native-definition.js";
 import { createSqlSelectedAuthority } from "./sql-live-selected-authority.js";
@@ -186,7 +190,7 @@ export async function initializeSqlLiveProducer(input: {
             (markets.has(e.candidateInstanceKey) || materializedKeys.has(e.candidateInstanceKey)),
         )
       : [];
-    const sqlExtraPoolTouches = oracleTouchEdges.length > 0
+    const oracleExtraPoolTouches = oracleTouchEdges.length > 0
       ? await resolveSqlOracleTouchDependencies({
           edges: oracleTouchEdges,
           declarationsBySelector: oracleDeclarations,
@@ -202,16 +206,55 @@ export async function initializeSqlLiveProducer(input: {
           signal,
         })
       : undefined;
+    const activeV4Edges = edges.filter(
+      e => e.selector.toLowerCase() === "0x48c89491" &&
+        (markets.has(e.candidateInstanceKey) || materializedKeys.has(e.candidateInstanceKey)),
+    );
+    const v4HookExtraPoolTouches = activeV4Edges.length > 0
+      ? await resolveUniswapV4CustomHookTouchDependencies({
+          edges: activeV4Edges,
+          traceCall: (to, data, from, options) => {
+            signal.throwIfAborted();
+            return provider.send("debug_traceCall", [
+              { from, to, data, ...(options?.gas ? { gas: options.gas } : {}) },
+              source.hash,
+              {
+                tracer: "callTracer",
+                ...(options?.stateOverrides ? { stateOverrides: options.stateOverrides } : {}),
+              },
+            ]);
+          },
+          signal,
+        })
+      : undefined;
+    let sqlExtraPoolTouches: Map<string, readonly SqlExtraPoolTouch[]> | undefined;
+    if (oracleExtraPoolTouches?.size || v4HookExtraPoolTouches?.size) {
+      sqlExtraPoolTouches = new Map<string, readonly SqlExtraPoolTouch[]>();
+      for (const [k, v] of oracleExtraPoolTouches ?? []) sqlExtraPoolTouches.set(k, v);
+      for (const [k, v] of v4HookExtraPoolTouches ?? []) {
+        const prior = sqlExtraPoolTouches.get(k);
+        sqlExtraPoolTouches.set(k, prior ? Object.freeze([...prior, ...v]) : v);
+      }
+    }
     if (oracleTouchEdges.length > 0) {
       let totalExtraTouches = 0;
-      for (const list of sqlExtraPoolTouches?.values() ?? []) totalExtraTouches += list.length;
+      for (const list of oracleExtraPoolTouches?.values() ?? []) totalExtraTouches += list.length;
       const activeSelectors = [...new Set(oracleTouchEdges.map(e => e.selector.toLowerCase()))].sort();
       console.log("[searcher/sql-oracle-touch-bindings] " + JSON.stringify({
         sourceBlock: source.number,
         selectors: activeSelectors,
         edges: oracleTouchEdges.length,
-        boundEdges: sqlExtraPoolTouches?.size ?? 0,
+        boundEdges: oracleExtraPoolTouches?.size ?? 0,
         totalExtraTouches,
+      }));
+    }
+    if (v4HookExtraPoolTouches?.size) {
+      let totalHookTouches = 0;
+      for (const list of v4HookExtraPoolTouches.values()) totalHookTouches += list.length;
+      console.log("[searcher/sql-v4-hook-touch-bindings] " + JSON.stringify({
+        sourceBlock: source.number,
+        boundEdges: v4HookExtraPoolTouches.size,
+        totalExtraTouches: totalHookTouches,
       }));
     }
     const producer = buildSqlEdgeLiveProducer({
