@@ -1101,6 +1101,114 @@ tests.push({
   },
 });
 
+tests.push({
+  name: "concurrent catch-up prefetch matches sequential output, runs resolver strictly in order, and drains in-flight I/O on chain mismatch or error",
+  run: async () => {
+    const span = 32;
+    const withCanonicalLogs = (fixture: ReturnType<typeof rangeFixture>) => {
+      const origLogs = fixture.provider.getLogs.bind(fixture.provider);
+      fixture.provider.getLogs = async filter => {
+        const rows = await origLogs(filter);
+        assert("blockHash" in filter, "expected blockHash filter");
+        if (rows.length > 0) return rows.map(r => ({ ...r, data: r.data ?? "0x" }));
+        return [{ address: rangeMutationAddress, blockHash: filter.blockHash, topics: [], data: "0x" }];
+      };
+      return fixture;
+    };
+    const seqFixture = withCanonicalLogs(rangeFixture(rangeStart + span));
+    const seqOrder: number[] = [];
+    const seqResolver: BlockTouchedStateKeyResolver = (_obs, block) => {
+      if (seqOrder.at(-1) !== block.number) seqOrder.push(block.number);
+      return [`derived:${block.number}`];
+    };
+    const seqTouched = await readBlockTouchedStateKeys(
+      seqFixture.provider, seqFixture.target, manager, seqFixture.anchor, seqFixture.range, seqResolver, { mode: "logs" },
+    );
+
+    const concFixture = withCanonicalLogs(rangeFixture(rangeStart + span));
+    let active = 0, maxActive = 0;
+    const origReadHeader = concFixture.range.readHeader;
+    concFixture.range.readHeader = async number => {
+      active++;
+      if (active > maxActive) maxActive = active;
+      await new Promise<void>(r => setTimeout(r, 2));
+      try { return await origReadHeader(number); }
+      finally { active--; }
+    };
+    const concOrder: number[] = [];
+    const concResolver: BlockTouchedStateKeyResolver = (_obs, block) => {
+      if (concOrder.at(-1) !== block.number) concOrder.push(block.number);
+      return [`derived:${block.number}`];
+    };
+    const concTouched = await readBlockTouchedStateKeys(
+      concFixture.provider, concFixture.target, manager, concFixture.anchor, concFixture.range, concResolver,
+      { mode: "logs", prefetchConcurrency: 8, skipDiagnostics: true },
+    );
+    assert(maxActive >= 4, `expected concurrent header prefetch (>=4), got ${maxActive}`);
+    assert(!concFixture.reads.includes(`header:${concFixture.target}`), "concurrent prefetch never re-reads target header");
+    deepEqual(concTouched, seqTouched, "concurrent prefetch produces bit-for-bit identical touched set");
+    deepEqual(concOrder, seqOrder, "concurrent prefetch invokes resolver strictly in ascending block order");
+
+    // Reorg/chain mismatch at block +10: must reject, drain all in-flight I/O, and never resolve >= +10.
+    const badFixture = withCanonicalLogs(rangeFixture(rangeStart + 24));
+    let badActive = 0;
+    const origBadHeader = badFixture.range.readHeader;
+    badFixture.range.readHeader = async number => {
+      badActive++;
+      await new Promise<void>(r => setTimeout(r, number === rangeStart + 10 ? 1 : 5));
+      try {
+        const h = await origBadHeader(number);
+        return number === rangeStart + 10 ? { ...h, parentHash: blockHash } : h;
+      } finally { badActive--; }
+    };
+    const badResolved: number[] = [];
+    await rejects(
+      readBlockTouchedStateKeys(
+        badFixture.provider, badFixture.target, manager, badFixture.anchor, badFixture.range,
+        (_obs, block) => { badResolved.push(block.number); return []; },
+        { mode: "logs", prefetchConcurrency: 8 },
+      ),
+      /chain|duplicate/,
+    );
+    assert(badActive === 0, `expected all in-flight prefetch reads drained before rejection, got ${badActive}`);
+    assert(badResolved.every(n => n < rangeStart + 10), "blocks at or after chain mismatch are never resolved");
+
+    // Transient getLogs failure at block +10: retains validated prefix 1..9 in completed, drains in-flight, and retries 10..24 cleanly.
+    const retryFixture = withCanonicalLogs(rangeFixture(rangeStart + 24));
+    let failOnce = true, retryActive = 0;
+    const origRetryLogs = retryFixture.provider.getLogs.bind(retryFixture.provider);
+    retryFixture.provider.getLogs = async filter => {
+      retryActive++;
+      await new Promise<void>(r => setTimeout(r, 2));
+      try {
+        if ("blockHash" in filter && filter.blockHash === rangeHash(rangeStart + 10) && failOnce) {
+          failOnce = false;
+          throw new Error("transient prefetch logs failure");
+        }
+        return await origRetryLogs(filter);
+      } finally { retryActive--; }
+    };
+    await rejects(
+      readBlockTouchedStateKeys(
+        retryFixture.provider, retryFixture.target, manager, retryFixture.anchor, retryFixture.range, undefined,
+        { mode: "logs", prefetchConcurrency: 8 },
+      ),
+      /transient prefetch logs failure/,
+    );
+    assert(retryActive === 0, "transient failure drains all in-flight prefetches before rejecting");
+    retryFixture.reads.length = 0;
+    const recovered = await readBlockTouchedStateKeys(
+      retryFixture.provider, retryFixture.target, manager, retryFixture.anchor, retryFixture.range, undefined,
+      { mode: "logs", prefetchConcurrency: 8 },
+    );
+    assert(recovered.has(rangeMutationAddress) && recovered.has(miner), "retry after transient prefetch failure produces full touched set");
+    for (let n = rangeStart + 1; n <= rangeStart + 9; n++) {
+      assert(!retryFixture.reads.includes(`logs:${n}`), `validated prefix block ${n} is reused from memo without re-reading`);
+    }
+    assert(retryFixture.reads.includes(`logs:${rangeStart + 10}`), "failed block is re-read on retry");
+  },
+});
+
 let passed = 0;
 for (const test of tests) {
   try {

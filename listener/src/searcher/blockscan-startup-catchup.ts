@@ -163,7 +163,7 @@ export async function collectIndexedStartupActivity<Header extends { readonly nu
   return touched;
 }
 
-/** MAX_ACTIVITY_TRANSITIONS (1024) is an I/O bound, not a pricing interval. Do not expose a partial union
+/** MAX_ACTIVITY_TRANSITIONS (2048) is an I/O bound, not a pricing interval. Do not expose a partial union
  * or advance the published source between chunks. The ordinary reader owns
  * coverage and parent-chain verification inside each chunk. */
 export async function collectStartupActivity<Header extends { readonly number: number; readonly hash: string }>(input: {

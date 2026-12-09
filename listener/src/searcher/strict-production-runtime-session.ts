@@ -374,6 +374,7 @@ interface OwnedSqlEdgeMeta {
  */
 export class StrictProductionRuntimeRoot {
   readonly #poolTouchCounts=new PoolTouchCounts();
+  #cachedActivitySource: CanonicalSource | undefined;
   readonly #unadaptedRadar?: UnadaptedActivityRadar;
   readonly #radarPoolMeta?: ReadonlyMap<string, { readonly selectors: readonly string[]; readonly legIds: readonly string[] }>;
   readonly #radarQuotedEdgeIds = new Set<string>();
@@ -815,11 +816,23 @@ export class StrictProductionRuntimeRoot {
     physicalHit?.(hitLegIds,hitPoolKeys);
     countHit?.(pool);
     if (indexes === undefined && !hitLegIds.length) return [];
-    const source = Object.freeze({ ...block, generation: this.#readySource.generation });
-    assertCanonicalSource(source);
+    let source = this.#cachedActivitySource;
+    if (
+      source === undefined ||
+      source.number !== block.number ||
+      source.hash !== block.hash ||
+      source.generation !== this.#readySource.generation
+    ) {
+      source = Object.freeze({ ...block, generation: this.#readySource.generation });
+      assertCanonicalSource(source);
+      this.#cachedActivitySource = source;
+    }
+    if (indexes === undefined) {
+      return this.#logical ? hitLegIds : pool.stateKeys;
+    }
     const currentObservation: UnifiedObservation = { ...observation, source };
     const touched = new Set<string>();
-    for (const index of indexes??[]) {
+    for (const index of indexes) {
       const keys = index.affectedStateKeys({ observation: currentObservation });
       for (const key of keys) touched.add(key.toLowerCase());
     }

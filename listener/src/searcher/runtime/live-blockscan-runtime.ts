@@ -4034,7 +4034,16 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
                           );
                         },
                       }
-                    : {}),
+                    : dryRunCrossIdentityResume
+                      ? {
+                          // Dry-run cross-identity continuation keeps unchanged
+                          // unquoted dead edges (0 RPC, preserves simRejectPools);
+                          // newly added/modified edges, valuation-path changes,
+                          // and any dead edge touched on-chain during catch-up
+                          // still re-probe losslessly.
+                          retainUnquotedUnchangedEdge: () => true,
+                        }
+                      : {}),
                 },
               }
             : {}),
@@ -4269,6 +4278,11 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
   };
   const readStartupHeader = async (number: number, range: ActivityRangeControl) =>
     requireStartupCoverage(await readContinuationHeader(number, range));
+  const catchupPrefetchRaw = Number(env.SEARCHER_CATCHUP_PREFETCH_CONCURRENCY ?? "16");
+  const catchupPrefetchConcurrency =
+    Number.isSafeInteger(catchupPrefetchRaw) && catchupPrefetchRaw > 1
+      ? Math.min(catchupPrefetchRaw, 32)
+      : 1;
   const readTouchedWithCoverage = (
     blockNumber: number,
     header: Parameters<BlockScanRuntimeLoopDependencies["readBlockSwapTouched"]>[1],
@@ -4281,6 +4295,18 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
       }
       requireStartupCoverage(header);
     }
+    const rangeTransitions =
+      range !== undefined && Number.isSafeInteger(range.previousSource?.number)
+        ? blockNumber - range.previousSource.number
+        : 0;
+    const readOptions =
+      rangeTransitions > 1 && catchupPrefetchConcurrency > 1
+        ? {
+            ...blockScanTouchedReadOptions,
+            prefetchConcurrency: catchupPrefetchConcurrency,
+            skipDiagnostics: rangeTransitions > 4,
+          }
+        : blockScanTouchedReadOptions;
     return blockScanActivityProvider.withBlockActivity(
       header?.hash,
       () =>
@@ -4306,7 +4332,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
                     : readContinuationHeader(number, range),
               },
           strictRuntimeRoot.resolveBlockTouchedStateKeys,
-          blockScanTouchedReadOptions,
+          readOptions,
         ),
       range,
     );

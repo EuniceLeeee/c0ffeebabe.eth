@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
 import {collectStartupActivity,collectIndexedStartupActivity,StartupActivityCollector} from "../blockscan-startup-catchup.js";
-import {physicalRankingScope,readBlockTouchedStateKeys,type BlockTouchedStateKeyResolver} from "../blockscan-touched-state.js";
+import {MAX_ACTIVITY_TRANSITIONS,physicalRankingScope,readBlockTouchedStateKeys,type BlockTouchedStateKeyResolver} from "../blockscan-touched-state.js";
 const hash=(n:number)=>"0x"+n.toString(16).padStart(64,"0");
 const h=(n:number)=>({number:n,hash:hash(n),parentHash:hash(n-1),transactionHashes:[],passiveTouchedAddresses:[]});
 const resolver=Object.assign((()=>[]) as BlockTouchedStateKeyResolver,{supportsPhysicalRankingScope:()=>true});
@@ -27,7 +27,7 @@ test("a fresh sole checkpoint segment survives the final canonical check; resume
  const run=()=>c.collect({target,range:{previousSource:base}});
  const first=await run();assert.strictEqual(first,spans[0]);assert(physicalRankingScope(first,resolver,base,target));
  const replay=await run();assert.notStrictEqual(replay,first);assert.equal(physicalRankingScope(replay,resolver,base,target),undefined);
- const long=h(357), multi=await collectStartupActivity({target:long,range:{previousSource:base},readHeader,readRange});
+ const long=h(100+MAX_ACTIVITY_TRANSITIONS+1), multi=await collectStartupActivity({target:long,range:{previousSource:base},readHeader,readRange});
  assert.equal(physicalRankingScope(multi,resolver,base,long),undefined);
 });
 test("normalizing an unissued source or adding an indexed prefix cannot confer ranking provenance",async()=>{

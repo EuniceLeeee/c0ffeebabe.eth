@@ -267,6 +267,13 @@ export interface BlockTouchedCanonicalAnchor {
  * live set or completed caches, and no shadow promise is joined here. */
 export interface BlockTouchedReadOptions {
   readonly mode?: "trace" | "logs-shadow" | "logs";
+  /** Optional bounded lookahead for multi-block historical catch-up ranges.
+   * Defaults to 1 (strict sequential reads). Chain validation, resolver calls,
+   * and memoization always execute strictly in sequential block order. */
+  readonly prefetchConcurrency?: number;
+  /** Skip non-authoritative diagnostic observers (radar / pool touch counters)
+   * during large multi-block historical catch-up scans. Defaults to false. */
+  readonly skipDiagnostics?: boolean;
   readonly shadow?: {
     begin(number: number, anchor: BlockTouchedCanonicalAnchor): {
       observeLogs(keys: Iterable<string>): void;
@@ -275,7 +282,7 @@ export interface BlockTouchedReadOptions {
   };
 }
 
-export const MAX_ACTIVITY_TRANSITIONS = 1024;
+export const MAX_ACTIVITY_TRANSITIONS = 2048;
 /** A broken range is not by itself proof that its published base was reorged. */
 export class BlockActivityRangeInvalidatedError extends Error {}
 
@@ -360,7 +367,7 @@ const ERC20_TRANSFER_TOPIC =
 /**
  * Reads log identities and call targets into the single refresh set consumed
  * by block-scan pricing. Optional catch-up covers every transition after the
- * previous source, with at most MAX_ACTIVITY_TRANSITIONS (1024) transitions and no partial-range return.
+ * previous source, with at most MAX_ACTIVITY_TRANSITIONS (2048) transitions and no partial-range return.
  * Same-height/same-hash is an empty set without I/O; rollback
  * or same-height reorg rejects before I/O. Ordinary one-block calls are unchanged.
  */
@@ -414,6 +421,13 @@ export async function readBlockTouchedStateKeys(
   }
   const poolManager = uniswapV4PoolManager.toLowerCase();
   const mode = options?.mode ?? "trace";
+  if (mode !== "trace" && mode !== "logs-shadow" && mode !== "logs") throw new Error("invalid block activity mode");
+  const prefetchConcurrency =
+    options?.prefetchConcurrency !== undefined &&
+    Number.isSafeInteger(options.prefetchConcurrency) &&
+    options.prefetchConcurrency > 1
+      ? Math.min(options.prefetchConcurrency, 32)
+      : 1;
   let memo = completedByProvider.get(provider);
   if (memo === undefined || memo.poolManager !== poolManager || memo.resolver !== resolver || memo.mode !== mode) {
     // Log-to-state-key interpretation is part of the existing reader input.
@@ -441,36 +455,22 @@ export async function readBlockTouchedStateKeys(
   const holderOwnerPairs = new Set<string>();
   const holderUncertainAssets = new Set<string>();
   let lastHash = previousHash;
-  for (let number = previousNumber + 1; number <= blockNumber; number++) {
-    assertOpen();
-    let observation = completed.get(number);
-    // The caller already supplied the frozen target header. Only missing
-    // historical headers belong to this invocation's incremental reads.
-    const header = number === blockNumber ? pinned
-      : observation?.anchor ?? snapshotAnchor(await readHeader(number), number);
-    assertOpen();
-    if (header.parentHash !== lastHash || seenHashes.has(header.hash)) {
-      rejectChain("activity range canonical hash chain mismatch or duplicate");
+  const recordObservation = (number: number, header: BlockTouchedCanonicalAnchor, blockTouched: ReadonlySet<string>): CompletedBlockActivity => {
+    const observation: CompletedBlockActivity = Object.freeze({
+      anchor: header,
+      touchedKeys: Object.freeze([...blockTouched]),
+      rank: rankedInputs.get(blockTouched)?.data,
+      holderFacts: directStateHolderFactsBySet.get(blockTouched),
+    });
+    const concurrent = completed.get(number);
+    if (concurrent !== undefined && !sameAnchor(concurrent.anchor, header)) {
+      rejectChain("cached activity concurrent block anchor mismatch");
     }
-    if (observation !== undefined && !sameAnchor(observation.anchor, header)) {
-      rejectChain("cached activity block anchor mismatch");
-    }
-    if (observation === undefined) {
-      const blockTouched = await readTouchedBlock(provider, number, uniswapV4PoolManager, header, assertOpen, resolver, options);
-      assertOpen();
-      observation = Object.freeze({
-        anchor: header,
-        touchedKeys: Object.freeze([...blockTouched]),
-        rank: rankedInputs.get(blockTouched)?.data,
-        holderFacts: directStateHolderFactsBySet.get(blockTouched),
-      });
-      const concurrent = completed.get(number);
-      if (concurrent !== undefined && !sameAnchor(concurrent.anchor, header)) {
-        rejectChain("cached activity concurrent block anchor mismatch");
-      }
-      completed.set(number, observation);
-      while (completed.size > MAX_ACTIVITY_TRANSITIONS) completed.delete(completed.keys().next().value!);
-    }
+    completed.set(number, observation);
+    while (completed.size > MAX_ACTIVITY_TRANSITIONS) completed.delete(completed.keys().next().value!);
+    return observation;
+  };
+  const mergeObservation = (observation: CompletedBlockActivity, header: BlockTouchedCanonicalAnchor): void => {
     for (const key of observation.touchedKeys) touched.add(key);
     if (!observation.holderFacts) {
       holderCovered = false;
@@ -488,6 +488,110 @@ export async function readBlockTouchedStateKeys(
     }}
     seenHashes.add(header.hash);
     lastHash = header.hash;
+  };
+  if (prefetchConcurrency <= 1 || transitions <= 1) {
+    for (let number = previousNumber + 1; number <= blockNumber; number++) {
+      assertOpen();
+      let observation = completed.get(number);
+      // The caller already supplied the frozen target header. Only missing
+      // historical headers belong to this invocation's incremental reads.
+      const header = number === blockNumber ? pinned
+        : observation?.anchor ?? snapshotAnchor(await readHeader(number), number);
+      assertOpen();
+      if (header.parentHash !== lastHash || seenHashes.has(header.hash)) {
+        rejectChain("activity range canonical hash chain mismatch or duplicate");
+      }
+      if (observation !== undefined && !sameAnchor(observation.anchor, header)) {
+        rejectChain("cached activity block anchor mismatch");
+      }
+      if (observation === undefined) {
+        const blockTouched = await readTouchedBlock(provider, number, uniswapV4PoolManager, header, assertOpen, resolver, options);
+        assertOpen();
+        observation = recordObservation(number, header, blockTouched);
+      }
+      mergeObservation(observation, header);
+    }
+  } else {
+    interface PrefetchedRawBlock {
+      readonly header: BlockTouchedCanonicalAnchor;
+      readonly logs: readonly BlockTouchedLog[];
+      readonly traces: unknown;
+    }
+    let windowStopped = false;
+    let nextToLaunch = previousNumber + 1;
+    const inFlight = new Map<number, Promise<PromiseSettledResult<PrefetchedRawBlock | null>>>();
+    const launchBlock = (n: number): Promise<PromiseSettledResult<PrefetchedRawBlock | null>> =>
+      Promise.resolve().then(async (): Promise<PrefetchedRawBlock | null> => {
+        if (windowStopped) return null;
+        assertOpen();
+        const header = n === blockNumber ? pinned : snapshotAnchor(await readHeader(n), n);
+        if (windowStopped) return null;
+        assertOpen();
+        const { logs, traces } = await fetchRawBlockActivity(provider, n, header, assertOpen, mode);
+        return { header, logs, traces };
+      }).then(
+        value => ({ status: "fulfilled" as const, value }),
+        reason => ({ status: "rejected" as const, reason }),
+      );
+    const fillWindow = (): void => {
+      while (!windowStopped && nextToLaunch <= blockNumber && inFlight.size < prefetchConcurrency) {
+        const n = nextToLaunch++;
+        if (completed.has(n)) continue;
+        inFlight.set(n, launchBlock(n));
+      }
+    };
+    try {
+      for (let number = previousNumber + 1; number <= blockNumber; number++) {
+        fillWindow();
+        assertOpen();
+        let observation = completed.get(number);
+        if (observation !== undefined) {
+          const header = number === blockNumber ? pinned : observation.anchor;
+          if (header.parentHash !== lastHash || seenHashes.has(header.hash)) {
+            rejectChain("activity range canonical hash chain mismatch or duplicate");
+          }
+          if (!sameAnchor(observation.anchor, header)) {
+            rejectChain("cached activity block anchor mismatch");
+          }
+          mergeObservation(observation, header);
+          continue;
+        }
+        const pending = inFlight.get(number);
+        if (pending !== undefined) inFlight.delete(number);
+        const settled = await (pending ?? launchBlock(number));
+        fillWindow();
+        if (settled.status === "rejected") throw settled.reason;
+        assertOpen();
+        const prefetched = settled.value;
+        if (prefetched === null) throw new Error("activity range aborted");
+        const { header, logs, traces } = prefetched;
+        if (header.parentHash !== lastHash || seenHashes.has(header.hash)) {
+          rejectChain("activity range canonical hash chain mismatch or duplicate");
+        }
+        let ticket: ReturnType<NonNullable<BlockTouchedReadOptions["shadow"]>["begin"]> = undefined;
+        if (mode === "logs-shadow") {
+          try { ticket = options?.shadow?.begin(number, header); } catch { /* Diagnostic only. */ }
+        }
+        let blockTouched: ReadonlySet<string>;
+        try {
+          blockTouched = processTouchedBlockActivity(
+            provider, number, uniswapV4PoolManager, header, assertOpen, resolver, mode, logs, traces, options?.skipDiagnostics === true,
+          );
+          try { void Promise.resolve(ticket?.observeLogs(new Set(blockTouched))).catch(() => {}); } catch { /* Diagnostic only. */ }
+        } catch (error) {
+          try { void Promise.resolve(ticket?.failLogs()).catch(() => {}); } catch { /* Preserve the live error. */ }
+          throw error;
+        }
+        assertOpen();
+        observation = recordObservation(number, header, blockTouched);
+        mergeObservation(observation, header);
+      }
+    } finally {
+      windowStopped = true;
+      if (inFlight.size > 0) {
+        await Promise.allSettled(inFlight.values());
+      }
+    }
   }
   assertOpen();
   if (holderCovered) {
@@ -529,7 +633,7 @@ async function readTouchedBlock(
   }
   try {
     const touched = await readTouchedBlockActivity(provider, blockNumber, uniswapV4PoolManager,
-      pinned, assertOpen, resolver, mode);
+      pinned, assertOpen, resolver, mode, options?.skipDiagnostics === true);
     try { void Promise.resolve(ticket?.observeLogs(new Set(touched))).catch(() => {}); } catch { /* Diagnostic only. */ }
     return touched;
   } catch (error) {
@@ -538,23 +642,13 @@ async function readTouchedBlock(
   }
 }
 
-async function readTouchedBlockActivity(
+async function fetchRawBlockActivity(
   provider: BlockTouchedProvider,
   blockNumber: number,
-  uniswapV4PoolManager: string,
   pinned: BlockTouchedCanonicalAnchor | undefined,
   assertOpen: () => void,
-  resolver: BlockTouchedStateKeyResolver | undefined,
   mode: "trace" | "logs-shadow" | "logs",
-): Promise<ReadonlySet<string>> {
-  // Keep hash-bound completed facts independently of the canonical range memo.
-  // Invalidating a range must not erase the old branch needed to repair it.
-  let retained = pinned === undefined ? undefined : retainedByProvider.get(provider);
-  if (pinned !== undefined && (retained === undefined ||
-      retained.poolManager !== uniswapV4PoolManager.toLowerCase() || retained.resolver !== resolver || retained.mode !== mode)) {
-    retained = { poolManager: uniswapV4PoolManager.toLowerCase(), resolver, mode, blocks: new Map() };
-    retainedByProvider.set(provider, retained);
-  }
+): Promise<{ readonly logs: readonly BlockTouchedLog[]; readonly traces: unknown }> {
   const traceMethod = pinned === undefined ? "debug_traceBlockByNumber" : "debug_traceBlockByHash";
   const [logsResult, tracesResult] = await Promise.allSettled([
     Promise.resolve().then(() => {
@@ -580,9 +674,46 @@ async function readTouchedBlockActivity(
   assertOpen();
   if (logsResult.status === "rejected") throw logsResult.reason;
   if (tracesResult.status === "rejected") throw tracesResult.reason;
-  const logs = logsResult.value;
-  const traces = tracesResult.value;
-  const measured=pinned&&beginOptionalPoolCounts(resolver,blockNumber,pinned,mode);
+  return { logs: logsResult.value, traces: tracesResult.value };
+}
+
+async function readTouchedBlockActivity(
+  provider: BlockTouchedProvider,
+  blockNumber: number,
+  uniswapV4PoolManager: string,
+  pinned: BlockTouchedCanonicalAnchor | undefined,
+  assertOpen: () => void,
+  resolver: BlockTouchedStateKeyResolver | undefined,
+  mode: "trace" | "logs-shadow" | "logs",
+  skipDiagnostics = false,
+): Promise<ReadonlySet<string>> {
+  const { logs, traces } = await fetchRawBlockActivity(provider, blockNumber, pinned, assertOpen, mode);
+  return processTouchedBlockActivity(
+    provider, blockNumber, uniswapV4PoolManager, pinned, assertOpen, resolver, mode, logs, traces, skipDiagnostics,
+  );
+}
+
+function processTouchedBlockActivity(
+  provider: BlockTouchedProvider,
+  blockNumber: number,
+  uniswapV4PoolManager: string,
+  pinned: BlockTouchedCanonicalAnchor | undefined,
+  assertOpen: () => void,
+  resolver: BlockTouchedStateKeyResolver | undefined,
+  mode: "trace" | "logs-shadow" | "logs",
+  logs: readonly BlockTouchedLog[],
+  traces: unknown,
+  skipDiagnostics: boolean,
+): ReadonlySet<string> {
+  // Keep hash-bound completed facts independently of the canonical range memo.
+  // Invalidating a range must not erase the old branch needed to repair it.
+  let retained = pinned === undefined ? undefined : retainedByProvider.get(provider);
+  if (pinned !== undefined && (retained === undefined ||
+      retained.poolManager !== uniswapV4PoolManager.toLowerCase() || retained.resolver !== resolver || retained.mode !== mode)) {
+    retained = { poolManager: uniswapV4PoolManager.toLowerCase(), resolver, mode, blocks: new Map() };
+    retainedByProvider.set(provider, retained);
+  }
+  const measured = skipDiagnostics ? undefined : (pinned && beginOptionalPoolCounts(resolver, blockNumber, pinned, mode));
   const touched = new Set<string>();
   const rank=pinned?.passiveTouchedAddresses!==undefined&&(resolver?.supportsPhysicalRankingScope?.()===true||resolver?.supportsSqlPoolPriceScope?.()===true)
     ?{blocked:new Set<string>(),poolKeys:new Set<string>(),changed:new Set<string>(),ownerPairs:new Set<string>(),uncertainAssets:new Set(pinned.passiveTouchedAddresses),possibleSupply:new Set<string>()}:undefined;
@@ -592,8 +723,16 @@ async function readTouchedBlockActivity(
         uncertainAssets: new Set<string>(pinned.passiveTouchedAddresses ?? []),
       })
     : undefined;
+  const seenBlockedIds = new Set<readonly string[]>();
+  const seenTouchedKeys = new Set<readonly string[]>();
   const observed=rank?(ids:readonly string[],poolKeys?:readonly string[])=>{
-    for(const id of ids)rank.blocked.add(id);for(const key of poolKeys??[])rank.poolKeys.add(key);
+    if (!Object.isFrozen(ids) || !seenBlockedIds.has(ids)) {
+      if (Object.isFrozen(ids)) seenBlockedIds.add(ids);
+      for(const id of ids)rank.blocked.add(id);
+    }
+    if (poolKeys !== undefined) {
+      for(const key of poolKeys)rank.poolKeys.add(key);
+    }
   }:undefined;
   const manager = uniswapV4PoolManager.toLowerCase();
   const resolve = resolver === undefined ? undefined : (observation: BlockTouchedObservation): void => {
@@ -611,10 +750,19 @@ async function readTouchedBlockActivity(
       }catch{rank.uncertainAssets.add(observation.address);}
     }
     const keys = resolver(observation, { number: blockNumber, hash: pinned!.hash },measured?.hit,observed);
-    if (!Array.isArray(keys) || keys.some(key => typeof key !== "string" || key.length === 0)) {
+    if (!Array.isArray(keys)) {
       throw new Error("activity resolver returned malformed state keys");
     }
-    for (const key of keys) touched.add(key.toLowerCase());
+    if (!Object.isFrozen(keys) || !seenTouchedKeys.has(keys)) {
+      for (let ki = 0; ki < keys.length; ki++) {
+        const key = keys[ki];
+        if (typeof key !== "string" || key.length === 0) {
+          throw new Error("activity resolver returned malformed state keys");
+        }
+        touched.add(key.toLowerCase());
+      }
+      if (Object.isFrozen(keys)) seenTouchedKeys.add(keys);
+    }
     assertOpen();
   };
 
@@ -686,7 +834,7 @@ async function readTouchedBlockActivity(
         ...(txHashLower === undefined ? {} : { transactionHash: txHashLower }) });
     }
   }
-  if (pinned !== undefined) {
+  if (pinned !== undefined && !skipDiagnostics) {
     try {
       resolver?.observeRawBlockLogs?.(logs, { number: blockNumber, hash: pinned.hash, parentHash: pinned.parentHash }, mode);
     } catch { /* Diagnostic only. */ }

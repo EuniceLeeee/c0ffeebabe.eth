@@ -4,6 +4,7 @@ import {buildEffectiveMids,effectiveAmountReferences,effectiveHistoricalRankingH
  bindVerifiedSqlNativePoolRestore,withEffectiveRowColumns,exportEffectiveMidReplayState,restoreEffectiveMidReplayState,type EffectiveMidSnapshot,type EffectivePricingInput} from '../blockscan-effective-mid.js';
 import {createBlockScanStartupExecutionPreflight} from '../blockscan-startup-execution-preflight.js';
 import {BlockScanSimRejectCache} from '../blockscan-sim-reject-cache.js';import type {TokenEdge} from '../planner/token-graph.js';
+import {PoolLegRefreshIndex,observePoolLegRefresh} from '../pool-leg-refresh.js';
 import type {StrictProductionRuntimeSession} from '../strict-production-runtime-session.js';import type {StartupNodeInvocation,StartupNodeSimulation} from '../blockscan-startup-node-simulation.js';
 const w=ADDR.WETH.toLowerCase(),edge=(id:string,tokenIn:string,tokenOut:string):TokenEdge=>Object.freeze({canonicalEdgeId:id as TokenEdge['canonicalEdgeId'],instanceKey:id,
   tokenIn,tokenOut,target:id,adapterId:'fixture',slotKind:'swap',edgeKind:'swap',leavesStandingPosition:false,executionVerification:'startup-simulation'});
@@ -318,4 +319,34 @@ test('different-selector fallback skips higher-output same-selector sibling on s
  assert.equal(r100.status,'quoted');
  assert.equal(r100.amountIn,200n);
  assert.deepEqual(effectiveRowAmountReference(r100)?.path.map(s=>s.edgeId),['diff-sel-prod']);
+});
+test('PoolLegRefreshIndex O(1) acceptsActivity and zero-copy combined parity across all activity rules',()=>{
+ const p1='0x0000000000000000000000000000000000001001';
+ const p2='0x0000000000000000000000000000000000001002';
+ const p3='0x0000000000000000000000000000000000001003';
+ const mgr='0x0000000000000000000000000000000000001004';
+ const tokA='0x000000000000000000000000000000000000a001';
+ const tokB='0x000000000000000000000000000000000000b002';
+ const pid='0x'+'11'.repeat(32);
+ const idx=new PoolLegRefreshIndex([
+   {poolAddress:p1,legId:'leg-1',stateKey:'sk-1',activity:{on:['log-emitter','asset-transfer-endpoint'],assets:[tokA]}},
+   {poolAddress:p1,legId:'leg-1b',stateKey:'sk-1b',activity:{on:['call-target'],assets:[]}},
+   {poolAddress:p2,legId:'leg-2',stateKey:'sk-2'}, // undeclared -> accepts everything
+   {poolAddress:p3,legId:'leg-3',stateKey:'sk-3',activity:{on:['asset-scoped-pool'],assets:[tokA]}},
+   {poolAddress:mgr,poolId:pid,legId:'leg-m1',stateKey:'sk-m1',activity:{on:['pool-id-event'],assets:[]}},
+ ]);
+ assert.equal(idx.acceptsActivity(p1,'log-emitter'),true);
+ assert.equal(idx.acceptsActivity(p1,'call-target'),true);
+ assert.equal(idx.acceptsActivity(p1,'pool-id-event'),false);
+ assert.equal(idx.acceptsActivity(p1,'asset-transfer-endpoint',tokA),true);
+ assert.equal(idx.acceptsActivity(p1,'asset-transfer-endpoint',tokB),false);
+ assert.equal(idx.acceptsActivity(p1,'asset-transfer-endpoint'),false);
+ assert.equal(idx.acceptsActivity(p2,'log-emitter'),true);
+ assert.equal(idx.acceptsActivity(p2,'asset-transfer-endpoint',tokB),true);
+ assert.equal(idx.acceptsActivity(p3,'log-emitter'),false);
+ assert.equal(idx.acceptsActivity(mgr,'pool-id-event'),true);
+ assert.equal(idx.acceptsActivity(mgr,'log-emitter'),false);
+ const res=observePoolLegRefresh(idx,{kind:'log',address:p1,topics:[],data:'0x'});
+ assert.equal(Object.isFrozen(res.legIds),true);
+ assert.deepEqual([...res.legIds].sort(),['leg-1','leg-1b']);
 });

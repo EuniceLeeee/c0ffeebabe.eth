@@ -40,10 +40,33 @@ type Builder={legs:Set<string>;states:Set<string>};
 const build=():Builder=>({legs:new Set(),states:new Set()});
 const freeze=(b:Builder):PoolLegSelection=>Object.freeze({legIds:Object.freeze([...b.legs]),stateKeys:Object.freeze([...b.states])});
 const combined=(...entries:Iterable<PoolLegSelection>[]):PoolLegSelection=>{
+  let single:PoolLegSelection|undefined;
+  let nonEmptyCount=0;
+  for(const group of entries)for(const x of group){
+    if(x.legIds.length===0&&x.stateKeys.length===0)continue;
+    nonEmptyCount++;
+    if(nonEmptyCount===1){single=x;continue;}
+    break;
+  }
+  if(nonEmptyCount===0)return empty;
+  if(nonEmptyCount===1)return single!;
   const b=build();for(const group of entries)for(const x of group){
     for(const id of x.legIds)b.legs.add(id);for(const k of x.stateKeys)b.states.add(k);
   }return b.legs.size?freeze(b):empty;
 };
+const KIND_MASK_CALL_TARGET = 1;
+const KIND_MASK_LOG_EMITTER = 2;
+const KIND_MASK_POOL_ID_EVENT = 4;
+const KIND_MASK_ORACLE = 8;
+const KIND_MASK_ASSET_SCOPED = 16;
+function activityKindBit(kind:PoolActivityRule["on"][number]):number{
+  if(kind==="call-target")return KIND_MASK_CALL_TARGET;
+  if(kind==="log-emitter")return KIND_MASK_LOG_EMITTER;
+  if(kind==="pool-id-event")return KIND_MASK_POOL_ID_EVENT;
+  if(kind==="oracle")return KIND_MASK_ORACLE;
+  if(kind==="asset-scoped-pool")return KIND_MASK_ASSET_SCOPED;
+  return 0;
+}
 /** One immutable index per topology. The leg and its local pricing owner are
  * deliberately separate; neither a token address nor a function selector is a pool. */
 export class PoolLegRefreshIndex {
@@ -56,7 +79,10 @@ export class PoolLegRefreshIndex {
   readonly #knownAddresses:ReadonlySet<string>;
   readonly #managers=new Set<string>();
   readonly #assetScoped=new Set<string>();
-  readonly #activity=new Map<string,(PoolActivityRule|undefined)[]>();
+  readonly #activityAddrs=new Set<string>();
+  readonly #undeclaredActivityAddrs=new Set<string>();
+  readonly #acceptsKindMask=new Map<string,number>();
+  readonly #acceptsTransferTokens=new Map<string,Set<string>>();
   readonly addresses:readonly string[];
   constructor(input:Iterable<PoolLegBinding>,readonly publishedPoolResources=false){
     const groups=new Map<string,Builder>(),assetGroups=new Map<string,Map<string,Builder>>(),assetIds=new Map<string,Set<string>>(),addresses=new Set<string>();
@@ -95,10 +121,24 @@ export class PoolLegRefreshIndex {
       }
       add(groups,JSON.stringify([addr,id,ns]),row);
       if(id===null&&ns===null)add(singleAddrGroups,addr,row);
-      const activity=this.#activity.get(addr)??[];
-      activity.push(row.activity?Object.freeze({on:Object.freeze([...row.activity.on]),
-        assets:Object.freeze(row.activity.assets.map(t=>t.toLowerCase()))}):undefined);
-      this.#activity.set(addr,activity);
+      this.#activityAddrs.add(addr);
+      if(!row.activity){
+        this.#undeclaredActivityAddrs.add(addr);
+      }else{
+        let mask=this.#acceptsKindMask.get(addr)??0;
+        let hasTransfer=false;
+        for(const kind of row.activity.on){
+          const bit=activityKindBit(kind);
+          if(bit!==0)mask|=bit;
+          else if(kind==="asset-transfer-endpoint")hasTransfer=true;
+        }
+        if(mask!==0)this.#acceptsKindMask.set(addr,mask);
+        if(hasTransfer){
+          let tokens=this.#acceptsTransferTokens.get(addr);
+          if(!tokens){tokens=new Set();this.#acceptsTransferTokens.set(addr,tokens);}
+          for(const t of row.activity.assets)tokens.add(t.toLowerCase());
+        }
+      }
       if(id!==null){
         this.#managers.add(addr);
         add(groups,JSON.stringify([addr,id]),row);
@@ -134,13 +174,16 @@ export class PoolLegRefreshIndex {
   acceptsActivity(addr:string,kind:PoolActivityRule["on"][number],token?:string):boolean{
     const low=addr.toLowerCase();
     if(!this.#knownAddresses.has(low))return false;
-    if(!this.#activity.has(low)&&this.#assetScoped.has(low))return false;
-    const rows=this.#activity.get(low);
+    if(!this.#activityAddrs.has(low))return !this.#assetScoped.has(low);
     // Existing undeclared resources retain their established behavior. A pool
     // is refreshed as one unit if any enabled leg's declaration is affected.
-    const tokenLow=token?.toLowerCase();
-    return !rows||rows.some(r=>!r||r.on.includes(kind)&&(kind!=="asset-transfer-endpoint"||
-      tokenLow!==undefined&&r.assets.includes(tokenLow)));
+    if(this.#undeclaredActivityAddrs.has(low))return true;
+    if(kind==="asset-transfer-endpoint"){
+      if(token===undefined)return false;
+      return this.#acceptsTransferTokens.get(low)?.has(token.toLowerCase())===true;
+    }
+    const bit=activityKindBit(kind);
+    return bit!==0&&((this.#acceptsKindMask.get(low)??0)&bit)!==0;
   }
   forPool(addr:string,id?:string|null,ns?:string|null):PoolLegSelection{
     const low=addr.toLowerCase();
