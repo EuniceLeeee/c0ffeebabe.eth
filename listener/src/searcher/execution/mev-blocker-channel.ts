@@ -1,21 +1,21 @@
 import { appendFileSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { ethers } from "ethers";
-import { ADDR } from "../../../shared/constants/addresses.js";
-import { buildSignedBackrunTx } from "../../../submitter.js";
+import { ADDR } from "../../shared/constants/addresses.js";
+import { buildSignedBackrunTx } from "../../submitter.js";
 import {
   assertMevBlockerEndpointAllowed,
   DEFAULT_MEV_BLOCKER_WS_URL,
   type MevBlockerSendBundleParams,
-} from "../collectors/mev-blocker-ws.js";
+} from "../orderflow/mev-blocker-source.js";
 import {
-  scrubOfaSecrets,
-  type OfaBundleExecutor,
-  type OfaBundleSubmissionRequest,
-  type OfaBundleSubmissionResult,
-  type OfaRedactionSecrets,
-} from "../types.js";
-import type { OfaEvaluatedWave } from "../victim-overlay-evaluator.js";
+  scrubBackrunSecrets,
+  type BackrunBundleExecutor,
+  type BackrunBundleSubmissionRequest,
+  type BackrunBundleSubmissionResult,
+  type BackrunRedactionSecrets,
+} from "../backrun/types.js";
+import type { BackrunEvaluatedWave } from "../backrun/victim-evaluator.js";
 
 export const MEV_BLOCKER_HTTP_CANCEL_URL = "https://rpc.mevblocker.io";
 
@@ -40,7 +40,7 @@ export interface MevBlockerExecutorOptions {
   readonly targetBlockSpan?: 1 | 2;
   readonly getOwnerNonce?: (ownerAddress: string) => Promise<number>;
   readonly getOwnerBalanceWei?: (ownerAddress: string) => Promise<bigint> | bigint;
-  readonly redactionSecrets?: OfaRedactionSecrets;
+  readonly redactionSecrets?: BackrunRedactionSecrets;
   readonly onLog?: (level: "info" | "warn" | "error", msg: string) => void;
 }
 
@@ -64,7 +64,7 @@ interface ActiveBundleRecord {
  *   5. Supports Wave 2 atomic upgrade via `replacementUuid` and automatic cancellation
  *      when a new block invalidates prior target-block bundles.
  */
-export class MevBlockerExecutor implements OfaBundleExecutor {
+export class MevBlockerExecutor implements BackrunBundleExecutor {
   readonly name = "mev-blocker-executor";
   readonly dryRun: boolean;
   readonly targetBlockSpan: 1 | 2;
@@ -91,7 +91,7 @@ export class MevBlockerExecutor implements OfaBundleExecutor {
         );
       }
       if (!opts.signerPrivateKey?.trim()) {
-        throw new Error("MevBlockerExecutor live mode requires signerPrivateKey (OFA_SIGNER_KEY)");
+        throw new Error("MevBlockerExecutor live mode requires signerPrivateKey (OWNER_PRIVATE_KEY)");
       }
       if (!opts.executorAddress || !/^0x[0-9a-fA-F]{40}$/.test(opts.executorAddress)) {
         throw new Error("MevBlockerExecutor live mode requires valid executorAddress");
@@ -104,7 +104,7 @@ export class MevBlockerExecutor implements OfaBundleExecutor {
   }
 
   private log(level: "info" | "warn" | "error", msg: string): void {
-    const clean = scrubOfaSecrets(msg, {
+    const clean = scrubBackrunSecrets(msg, {
       ...this.opts.redactionSecrets,
       privateKey: this.opts.signerPrivateKey,
     });
@@ -118,7 +118,7 @@ export class MevBlockerExecutor implements OfaBundleExecutor {
     else console.log(line);
   }
 
-  private validateEconomicGate(req: OfaBundleSubmissionRequest): string | null {
+  private validateEconomicGate(req: BackrunBundleSubmissionRequest): string | null {
     if (!/^0x[0-9a-fA-F]{64}$/.test(req.victimTxHash)) {
       return "invalid_victim_tx_hash";
     }
@@ -146,7 +146,7 @@ export class MevBlockerExecutor implements OfaBundleExecutor {
   private appendShadowRecord(record: Record<string, unknown>): void {
     if (!this.opts.shadowLogPath) return;
     const raw = JSON.stringify(record);
-    const scrubbed = scrubOfaSecrets(raw, {
+    const scrubbed = scrubBackrunSecrets(raw, {
       ...this.opts.redactionSecrets,
       privateKey: this.opts.signerPrivateKey,
     });
@@ -161,7 +161,7 @@ export class MevBlockerExecutor implements OfaBundleExecutor {
    * using the EXACT SAME `nonce` (preventing double execution on-chain), adjusting `targetBlock + 1`
    * for worst-case EIP-1559 +12.5% baseFee growth so delayed-inclusion victims still land safely.
    */
-  async submitEvaluatedWave(wave: OfaEvaluatedWave): Promise<OfaBundleSubmissionResult> {
+  async submitEvaluatedWave(wave: BackrunEvaluatedWave): Promise<BackrunBundleSubmissionResult> {
     let sharedNonce: number | undefined;
     let sharedWalletBalance: bigint | undefined;
 
@@ -182,7 +182,7 @@ export class MevBlockerExecutor implements OfaBundleExecutor {
       readonly expectedBaseGasCostWei: bigint;
       readonly coinbaseBidWei: bigint;
       readonly expectedNetProfitWei: bigint;
-    }): Promise<OfaBundleSubmissionResult> => {
+    }): Promise<BackrunBundleSubmissionResult> => {
       let signedRawTx = "0x";
       let appliedCoinbaseBidWei = target.coinbaseBidWei;
       let appliedNetProfitWei = target.expectedNetProfitWei;
@@ -296,7 +296,7 @@ export class MevBlockerExecutor implements OfaBundleExecutor {
     return results[0]!;
   }
 
-  async submitBackrun(req: OfaBundleSubmissionRequest): Promise<OfaBundleSubmissionResult> {
+  async submitBackrun(req: BackrunBundleSubmissionRequest): Promise<BackrunBundleSubmissionResult> {
     // Always verify physical endpoint isolation before every submission.
     assertMevBlockerEndpointAllowed(this.opts.transport.endpointUrl, {
       allowLocalhostForTests: this.opts.allowLocalhostForTests,

@@ -1,0 +1,1128 @@
+import { createRequire } from "node:module";
+import { ADDR } from "../../shared/constants/addresses.js";
+import {
+  DirectedRateReferenceIndex,
+  fastPositiveRatioFloat,
+  type RawTokenRate,
+} from "../blockscan-amount-reference.js";
+import {
+  visitEffectiveEnumerationQuotes,
+  type EffectiveEnumerationPricing,
+} from "../blockscan-effective-mid.js";
+import {
+  RUST_ENUMERATOR_API_VERSION,
+  RUST_ENUMERATOR_BINARY,
+  verifyRustEnumerationArtifact,
+} from "../detector/blockscan-rust-artifact.js";
+import type { TokenEdge } from "../planner/token-graph.js";
+import { isBlockScanConversionEdge } from "../strategy-taxonomy.js";
+import { blockScanEdgeKey } from "../venues/blockscan-state-capability.js";
+import {
+  edgeInstanceKey,
+  explicitStateResourceKeys,
+  stateResourceSetIdentity,
+} from "../venues/route-instance-identity.js";
+import type { BackrunOverlayCycleCandidate, BackrunPostVictimEdgeQuote } from "./types.js";
+
+/**
+ * Backrun overlay graph.
+ *
+ * A read-only projection of the BlockScan runtime's published effective pricing
+ * (the same `visitEffectiveEnumerationQuotes` rows BlockScan enumerates). It owns
+ * only consumer-local search state: the ETH reference marks, per-token offer books
+ * and one Rust `JointGraphSession` initialised with the backrun hop policy.
+ *
+ * Prices are never fetched here. `applyPricing` is driven by each complete
+ * BlockScan pricing publication, so the backrun trigger and BlockScan observe the
+ * same current-N table, catch-up and reorg handling.
+ */
+
+const WETH_LOWER = ADDR.WETH.toLowerCase();
+const ZERO_ADDR = "0x0000000000000000000000000000000000000000";
+const SLOT_ORDER_STEP = 268_435_456; // 2^28, matches Rust SLOT_ORDER_STEP
+
+export interface BackrunEdgeRecord {
+  readonly edgeId: string;
+  readonly tokenIn: string;
+  readonly tokenOut: string;
+  /** Rust pool identity: the same resource identity BlockScan's ETH view uses. */
+  readonly instanceKey: string;
+  /** Explicit state resources; two legs sharing one cannot appear in one cycle. */
+  readonly resources: readonly string[];
+  readonly leavesStandingPosition: boolean;
+  /** Searchable cash-flow leg under the shared BlockScan taxonomy (credit included). */
+  readonly conversion: boolean;
+  readonly tokenEdge: TokenEdge;
+}
+
+export interface BackrunEdgeQuote {
+  readonly amountIn: bigint;
+  readonly amountOut: bigint;
+  readonly variantId?: string;
+}
+
+export interface OverlayEnumerateOptions {
+  readonly maxHops?: number;
+  readonly minSpreadBps?: number;
+  readonly maxPrefixDrawdownBps?: number;
+  readonly allowRepeatedPools?: boolean;
+  readonly allowRepeatedTokens?: boolean;
+  readonly prefixPruningEnabled?: boolean;
+  readonly fundingTokens?: readonly string[];
+  readonly signalPairsPerSide?: number;
+  /** Existing current-N spreads whose open ends touch a victim token. 0 disables. */
+  readonly endpointSignalsPerToken?: number;
+  readonly maxCandidates?: number;
+  readonly onlyImprovedSignals?: boolean;
+  /** Emit only cycles traversing at least one victim-updated edge (default true). */
+  readonly requireOverlayEdge?: boolean;
+  readonly deadlineAtMs?: number;
+  readonly threads?: number;
+  readonly memoryLimitBytes?: number;
+}
+
+export interface ApplyPricingResult {
+  readonly mode: "initial" | "rebuild" | "delta" | "unchanged";
+  readonly applied: number;
+  readonly removed: number;
+  readonly sourceBlock: number;
+}
+
+interface Offer {
+  readonly edgeId: string;
+  readonly slot: number;
+  readonly instanceKey: string;
+  readonly priceNum: bigint;
+  readonly priceDen: bigint;
+  readonly priceFloat: number;
+}
+
+interface NativeJointGraphSession {
+  resetAndEnumerate(input: Record<string, unknown>, onCycle: (indices: number[], num: bigint, den: bigint) => void): unknown;
+  updateAndEnumerate(input: Record<string, unknown>, onCycle: (indices: number[], num: bigint, den: bigint) => void): unknown;
+  enumerateWithOverlay(input: Record<string, unknown>, onCycle: (indices: number[], num: bigint, den: bigint) => void): unknown;
+}
+
+interface NativeAddon {
+  apiVersion(): number;
+  JointGraphSession: new () => NativeJointGraphSession;
+}
+
+let cachedNativeAddon: NativeAddon | undefined;
+const require = createRequire(import.meta.url);
+
+function loadNativeAddon(): NativeAddon {
+  if (cachedNativeAddon) return cachedNativeAddon;
+  verifyRustEnumerationArtifact();
+  const loaded = require(RUST_ENUMERATOR_BINARY) as NativeAddon;
+  if (loaded.apiVersion() !== RUST_ENUMERATOR_API_VERSION || typeof loaded.JointGraphSession !== "function") {
+    throw new Error("incompatible Rust enumerator native addon");
+  }
+  const probe = new loaded.JointGraphSession();
+  if (typeof probe.enumerateWithOverlay !== "function") {
+    throw new Error("Rust JointGraphSession missing enumerateWithOverlay; run npm run build:enumerator");
+  }
+  cachedNativeAddon = loaded;
+  return loaded;
+}
+
+function pushBigUintWords(out: number[], value: bigint): void {
+  let v = value;
+  while (v > 0xffffffffn) {
+    const low64 = v & 0xffffffffffffffffn;
+    out.push(Number(low64 & 0xffffffffn));
+    out.push(Number(low64 >> 32n));
+    v >>= 64n;
+  }
+  if (v > 0n) out.push(Number(v));
+}
+
+function compareOfferPrice(a: Offer, b: Offer): number {
+  const fa = a.priceFloat;
+  const fb = b.priceFloat;
+  if (fa > 0 && fb > 0 && Number.isFinite(fa) && Number.isFinite(fb)) {
+    const diff = fa - fb;
+    const tol = (fa + fb) * 1e-11;
+    if (diff > tol) return 1;
+    if (diff < -tol) return -1;
+  }
+  const delta = a.priceNum * b.priceDen - b.priceNum * a.priceDen;
+  return delta < 0n ? -1 : delta > 0n ? 1 : 0;
+}
+
+function resourceKeysOf(edge: TokenEdge): readonly string[] {
+  const explicit = explicitStateResourceKeys(edge);
+  return explicit === undefined ? [edgeInstanceKey(edge)] : explicit;
+}
+
+function resourceIdentityOf(edge: TokenEdge): string {
+  const explicit = explicitStateResourceKeys(edge);
+  return explicit === undefined ? edgeInstanceKey(edge) : stateResourceSetIdentity(explicit);
+}
+
+export function backrunEdgeRecord(edge: TokenEdge): BackrunEdgeRecord {
+  return Object.freeze({
+    edgeId: blockScanEdgeKey(edge),
+    tokenIn: edge.tokenIn.toLowerCase(),
+    tokenOut: edge.tokenOut.toLowerCase(),
+    instanceKey: resourceIdentityOf(edge),
+    resources: Object.freeze([...resourceKeysOf(edge)]),
+    leavesStandingPosition: edge.leavesStandingPosition,
+    conversion: isBlockScanConversionEdge(edge),
+    tokenEdge: edge,
+  });
+}
+
+export class BackrunOverlayGraph {
+  readonly hopTokensPerStep: number;
+
+  private session: NativeJointGraphSession | undefined;
+  private graphEdges: readonly TokenEdge[] | undefined;
+  private readonly edgesById = new Map<string, BackrunEdgeRecord>();
+  private readonly quotesById = new Map<string, BackrunEdgeQuote>();
+  private readonly outgoingEdgesByToken = new Map<string, string[]>();
+  private readonly incomingEdgesByToken = new Map<string, string[]>();
+  private readonly valuationPathCache = new Map<string, readonly { readonly amountIn: bigint; readonly amountOut: bigint }[] | null>();
+  private refIndex: DirectedRateReferenceIndex | undefined;
+
+  private readonly tokenIdByAddr = new Map<string, number>();
+  private readonly tokenNames: string[] = [];
+  private readonly poolIdByInstance = new Map<string, number>();
+  private readonly slotByEdgeId = new Map<string, number>();
+  private readonly edgeIdBySlot: Array<string | undefined> = [];
+  private readonly slotOrder: number[] = [];
+  private readonly freeSlots: number[] = [];
+
+  private readonly buyOffersByToken = new Map<string, Map<string, Offer>>();
+  private readonly sellOffersByToken = new Map<string, Map<string, Offer>>();
+  private readonly topBuyOffersCache = new Map<string, { readonly direct: readonly Offer[]; readonly general: readonly Offer[] }>();
+  private readonly topSellOffersCache = new Map<string, { readonly direct: readonly Offer[]; readonly general: readonly Offer[] }>();
+  private defaultFundingSet: ReadonlySet<string> = new Set([WETH_LOWER]);
+  private defaultFundingTokens: readonly string[] = [WETH_LOWER];
+
+  private sourceBlock = 0;
+  private sourceBlockHash = "";
+  private sourceGeneration = 0;
+
+  constructor(input: { readonly hopTokensPerStep?: number } = {}) {
+    // Backrun seeds only a handful of victim-local signals, so it keeps every
+    // neighbor (0 = no top-K eviction) for full recall. This is the backrun
+    // enumeration policy, not a property of the shared pricing table.
+    this.hopTokensPerStep = input.hopTokensPerStep ?? 0;
+  }
+
+  get edgeCount(): number {
+    return this.edgesById.size;
+  }
+
+  get quotedEdgeCount(): number {
+    return this.quotesById.size;
+  }
+
+  get currentSourceBlock(): number {
+    return this.sourceBlock;
+  }
+
+  get currentSourceBlockHash(): string {
+    return this.sourceBlockHash;
+  }
+
+  get currentSourceGeneration(): number {
+    return this.sourceGeneration;
+  }
+
+  get ready(): boolean {
+    return this.session !== undefined;
+  }
+
+  getEdge(edgeId: string): BackrunEdgeRecord | undefined {
+    return this.edgesById.get(edgeId);
+  }
+
+  getQuote(edgeId: string): BackrunEdgeQuote | undefined {
+    return this.quotesById.get(edgeId);
+  }
+
+  /** Edge id -> TokenEdge for every projected graph edge. */
+  tokenEdgeIndex(): ReadonlyMap<string, TokenEdge> {
+    const index = new Map<string, TokenEdge>();
+    for (const [id, record] of this.edgesById) index.set(id, record.tokenEdge);
+    return index;
+  }
+
+  getTokenMark(token: string): RawTokenRate | undefined {
+    return this.refIndex?.marks.get(token.toLowerCase());
+  }
+
+  /** Default flash-loanable start tokens (the runtime's Funding assets). */
+  setDefaultFundingTokens(tokens: readonly string[]): void {
+    const uniq = new Set<string>([WETH_LOWER]);
+    for (const t of tokens) {
+      if (typeof t === "string" && /^0x[0-9a-f]{40}$/i.test(t)) uniq.add(t.toLowerCase());
+    }
+    this.defaultFundingTokens = [...uniq];
+    this.defaultFundingSet = uniq;
+    this.topBuyOffersCache.clear();
+    this.topSellOffersCache.clear();
+  }
+
+  getDefaultFundingTokens(): readonly string[] {
+    return this.defaultFundingTokens;
+  }
+
+  /**
+   * Project one complete BlockScan pricing publication. The first call (or a
+   * topology change) rebuilds the session; later calls push only changed rows.
+   */
+  applyPricing(pricing: EffectiveEnumerationPricing): ApplyPricingResult {
+    const quotes = new Map<string, BackrunEdgeQuote>();
+    const rows = pricing.effectiveMids?.rows;
+    visitEffectiveEnumerationQuotes(pricing, (key, quote) => {
+      const variantId = rows?.get(key)?.executionVerification?.variantId;
+      quotes.set(key, Object.freeze({
+        amountIn: quote.quoteAmountIn,
+        amountOut: quote.quoteAmountOut,
+        ...(variantId ? { variantId } : {}),
+      }));
+    });
+    const edges = pricing.graph.edges;
+    const rebuild = this.session === undefined || this.graphEdges !== edges;
+    const mode: ApplyPricingResult["mode"] = this.session === undefined ? "initial" : rebuild ? "rebuild" : "delta";
+    this.sourceBlock = pricing.sourceBlock;
+    this.sourceBlockHash = pricing.sourceBlockHash.toLowerCase();
+    this.sourceGeneration = pricing.generation;
+    if (rebuild) {
+      this.rebuild(edges, quotes);
+      return { mode, applied: this.quotesById.size, removed: 0, sourceBlock: this.sourceBlock };
+    }
+    const changes: Array<{ edgeId: string; quote: BackrunEdgeQuote | undefined }> = [];
+    for (const [edgeId, quote] of quotes) {
+      const prev = this.quotesById.get(edgeId);
+      if (!prev || prev.amountIn !== quote.amountIn || prev.amountOut !== quote.amountOut) {
+        changes.push({ edgeId, quote });
+      }
+    }
+    for (const edgeId of this.quotesById.keys()) {
+      if (!quotes.has(edgeId)) changes.push({ edgeId, quote: undefined });
+    }
+    if (changes.length === 0) {
+      return { mode: "unchanged", applied: 0, removed: 0, sourceBlock: this.sourceBlock };
+    }
+    const result = this.applyChanges(changes);
+    return { mode, ...result, sourceBlock: this.sourceBlock };
+  }
+
+  private resetState(): void {
+    this.edgesById.clear();
+    this.quotesById.clear();
+    this.outgoingEdgesByToken.clear();
+    this.incomingEdgesByToken.clear();
+    this.valuationPathCache.clear();
+    this.tokenIdByAddr.clear();
+    this.tokenNames.length = 0;
+    this.poolIdByInstance.clear();
+    this.slotByEdgeId.clear();
+    this.edgeIdBySlot.length = 0;
+    this.slotOrder.length = 0;
+    this.freeSlots.length = 0;
+    this.buyOffersByToken.clear();
+    this.sellOffersByToken.clear();
+    this.topBuyOffersCache.clear();
+    this.topSellOffersCache.clear();
+  }
+
+  private rebuild(edges: readonly TokenEdge[], quotes: ReadonlyMap<string, BackrunEdgeQuote>): void {
+    this.resetState();
+    const routable: TokenEdge[] = [];
+    for (const edge of edges) {
+      const record = backrunEdgeRecord(edge);
+      if (this.edgesById.has(record.edgeId)) continue;
+      this.edgesById.set(record.edgeId, record);
+      if (!record.conversion) continue;
+      routable.push(edge);
+      let out = this.outgoingEdgesByToken.get(record.tokenIn);
+      if (!out) this.outgoingEdgesByToken.set(record.tokenIn, out = []);
+      out.push(record.edgeId);
+      let inc = this.incomingEdgesByToken.get(record.tokenOut);
+      if (!inc) this.incomingEdgesByToken.set(record.tokenOut, inc = []);
+      inc.push(record.edgeId);
+      const quote = quotes.get(record.edgeId);
+      if (quote && quote.amountIn > 0n && quote.amountOut > 0n) this.quotesById.set(record.edgeId, quote);
+    }
+    this.graphEdges = edges;
+    this.refIndex = new DirectedRateReferenceIndex(
+      routable,
+      (key) => {
+        const q = this.quotesById.get(key);
+        return q ? { num: q.amountOut, den: q.amountIn } : undefined;
+      },
+      ADDR.WETH,
+    );
+    this.session = new (loadNativeAddon().JointGraphSession)();
+    this.initializeRustSessionAndOffers();
+  }
+
+  private getOrAddTokenId(addr: string): number {
+    const existing = this.tokenIdByAddr.get(addr);
+    if (existing !== undefined) return existing;
+    const id = this.tokenNames.length;
+    this.tokenIdByAddr.set(addr, id);
+    this.tokenNames.push(addr);
+    return id;
+  }
+
+  private getOrAddPoolId(instanceKey: string): number {
+    const existing = this.poolIdByInstance.get(instanceKey);
+    if (existing !== undefined) return existing;
+    const id = this.poolIdByInstance.size;
+    this.poolIdByInstance.set(instanceKey, id);
+    return id;
+  }
+
+  private computeValuation(edge: BackrunEdgeRecord, amountIn: bigint, amountOut: bigint): {
+    hasValue: boolean; valNum: bigint; valDen: bigint; valFloat: number; quoteFloat: number;
+    mIn?: RawTokenRate; mOut?: RawTokenRate;
+  } {
+    const quoteFloat = fastPositiveRatioFloat(amountOut, amountIn);
+    const mIn = this.refIndex?.marks.get(edge.tokenIn);
+    const mOut = this.refIndex?.marks.get(edge.tokenOut);
+    if (mIn && mOut) {
+      const valNum = amountOut * mOut.num * mIn.den;
+      const valDen = amountIn * mOut.den * mIn.num;
+      const vfRaw = (quoteFloat * fastPositiveRatioFloat(mOut.num, mOut.den)) / fastPositiveRatioFloat(mIn.num, mIn.den);
+      const valFloat = vfRaw > 0 && Number.isFinite(vfRaw) ? vfRaw : fastPositiveRatioFloat(valNum, valDen);
+      return { hasValue: true, valNum, valDen, valFloat, quoteFloat, mIn, mOut };
+    }
+    return { hasValue: false, valNum: 0n, valDen: 0n, valFloat: 1.0, quoteFloat, mIn, mOut };
+  }
+
+  private buyOfferFor(edge: BackrunEdgeRecord, slot: number, amountIn: bigint, amountOut: bigint, mIn: RawTokenRate): Offer {
+    const priceNum = amountIn * mIn.num;
+    const priceDen = amountOut * mIn.den;
+    const pf = fastPositiveRatioFloat(mIn.num, mIn.den) / fastPositiveRatioFloat(amountOut, amountIn);
+    return {
+      edgeId: edge.edgeId, slot, instanceKey: edge.instanceKey, priceNum, priceDen,
+      priceFloat: pf > 0 && Number.isFinite(pf) ? pf : fastPositiveRatioFloat(priceNum, priceDen),
+    };
+  }
+
+  private sellOfferFor(edge: BackrunEdgeRecord, slot: number, amountIn: bigint, amountOut: bigint, mOut: RawTokenRate): Offer {
+    const priceNum = amountOut * mOut.num;
+    const priceDen = amountIn * mOut.den;
+    const pf = fastPositiveRatioFloat(amountOut, amountIn) * fastPositiveRatioFloat(mOut.num, mOut.den);
+    return {
+      edgeId: edge.edgeId, slot, instanceKey: edge.instanceKey, priceNum, priceDen,
+      priceFloat: pf > 0 && Number.isFinite(pf) ? pf : fastPositiveRatioFloat(priceNum, priceDen),
+    };
+  }
+
+  private upsertOffersForSlot(slot: number, edge: BackrunEdgeRecord, amountIn: bigint, amountOut: bigint,
+    mIn: RawTokenRate | undefined, mOut: RawTokenRate | undefined): void {
+    if (mIn) {
+      let map = this.buyOffersByToken.get(edge.tokenOut);
+      if (!map) this.buyOffersByToken.set(edge.tokenOut, map = new Map());
+      map.set(edge.edgeId, this.buyOfferFor(edge, slot, amountIn, amountOut, mIn));
+    } else {
+      this.buyOffersByToken.get(edge.tokenOut)?.delete(edge.edgeId);
+    }
+    this.topBuyOffersCache.delete(edge.tokenOut);
+    if (mOut) {
+      let map = this.sellOffersByToken.get(edge.tokenIn);
+      if (!map) this.sellOffersByToken.set(edge.tokenIn, map = new Map());
+      map.set(edge.edgeId, this.sellOfferFor(edge, slot, amountIn, amountOut, mOut));
+    } else {
+      this.sellOffersByToken.get(edge.tokenIn)?.delete(edge.edgeId);
+    }
+    this.topSellOffersCache.delete(edge.tokenIn);
+  }
+
+  private removeOffers(edge: BackrunEdgeRecord): void {
+    this.buyOffersByToken.get(edge.tokenOut)?.delete(edge.edgeId);
+    this.sellOffersByToken.get(edge.tokenIn)?.delete(edge.edgeId);
+    this.topBuyOffersCache.delete(edge.tokenOut);
+    this.topSellOffersCache.delete(edge.tokenIn);
+  }
+
+  private sessionOptions(): Record<string, unknown> {
+    return {
+      signalBuys: new Uint32Array(0),
+      signalSells: new Uint32Array(0),
+      fundingTokens: Uint32Array.of(this.tokenIdByAddr.get(WETH_LOWER)!),
+      fundingEmpty: false,
+      minSpreadBps: 0,
+      maxHops: 4,
+      allowRepeatedPools: false,
+      allowRepeatedTokens: false,
+      prefixPruningEnabled: true,
+      maxPrefixDrawdownBps: 0,
+      hopTokensPerStep: this.hopTokensPerStep,
+      deadlineAtMs: Number.POSITIVE_INFINITY,
+      threads: 1,
+      memoryLimitBytes: 256 * 1024 * 1024,
+    };
+  }
+
+  private initializeRustSessionAndOffers(): void {
+    this.getOrAddTokenId(WETH_LOWER);
+    const activeIds: string[] = [];
+    for (const [edgeId, edge] of this.edgesById) {
+      if (edge.conversion && this.quotesById.has(edgeId)) activeIds.push(edgeId);
+    }
+    const n = activeIds.length;
+    const fromArr = new Uint32Array(n);
+    const toArr = new Uint32Array(n);
+    const poolArr = new Uint32Array(n);
+    const hasValArr = new Uint8Array(n);
+    const valFloatArr = new Float64Array(n);
+    const quoteFloatArr = new Float64Array(n);
+    const offsets = new Uint32Array(n * 4 + 1);
+    const words: number[] = [];
+    for (let i = 0; i < n; i++) {
+      const edgeId = activeIds[i]!;
+      const edge = this.edgesById.get(edgeId)!;
+      const q = this.quotesById.get(edgeId)!;
+      this.slotByEdgeId.set(edgeId, i);
+      this.edgeIdBySlot.push(edgeId);
+      this.slotOrder.push((i + 1) * SLOT_ORDER_STEP);
+      fromArr[i] = this.getOrAddTokenId(edge.tokenIn);
+      toArr[i] = this.getOrAddTokenId(edge.tokenOut);
+      poolArr[i] = this.getOrAddPoolId(edge.instanceKey);
+      const v = this.computeValuation(edge, q.amountIn, q.amountOut);
+      hasValArr[i] = v.hasValue ? 1 : 0;
+      valFloatArr[i] = v.valFloat;
+      quoteFloatArr[i] = v.quoteFloat;
+      const base = i * 4;
+      offsets[base] = words.length;
+      pushBigUintWords(words, q.amountOut);
+      offsets[base + 1] = words.length;
+      pushBigUintWords(words, q.amountIn);
+      offsets[base + 2] = words.length;
+      if (v.hasValue) {
+        pushBigUintWords(words, v.valNum);
+        offsets[base + 3] = words.length;
+        pushBigUintWords(words, v.valDen);
+      } else {
+        offsets[base + 3] = words.length;
+      }
+      offsets[base + 4] = words.length;
+      this.upsertOffersForSlot(i, edge, q.amountIn, q.amountOut, v.mIn, v.mOut);
+    }
+    offsets[n * 4] = words.length;
+    this.session!.resetAndEnumerate({
+      from: fromArr,
+      to: toArr,
+      pool: poolArr,
+      hasValue: hasValArr,
+      valFloat: valFloatArr,
+      quoteFloat: quoteFloatArr,
+      bigintWords: Uint32Array.from(words),
+      bigintOffsets: offsets,
+      tokenNames: [...this.tokenNames],
+      poolsLen: Math.max(1, this.poolIdByInstance.size),
+      ...this.sessionOptions(),
+    }, () => {});
+  }
+
+  private applyChanges(changes: ReadonlyArray<{ edgeId: string; quote: BackrunEdgeQuote | undefined }>): {
+    applied: number; removed: number;
+  } {
+    const rateChanges = new Map<string, RawTokenRate | undefined>();
+    const removedSlots: number[] = [];
+    const updatedEdgeIds = new Set<string>();
+    let applied = 0;
+    let removed = 0;
+    for (const { edgeId, quote } of changes) {
+      const edge = this.edgesById.get(edgeId);
+      if (!edge || !edge.conversion) continue;
+      if (quote === undefined) {
+        if (this.quotesById.delete(edgeId)) {
+          rateChanges.set(edgeId, undefined);
+          this.removeOffers(edge);
+          const slot = this.slotByEdgeId.get(edgeId);
+          if (slot !== undefined) {
+            removedSlots.push(slot);
+            this.slotByEdgeId.delete(edgeId);
+            this.edgeIdBySlot[slot] = undefined;
+            this.freeSlots.push(slot);
+          }
+          removed++;
+        }
+        continue;
+      }
+      if (quote.amountIn <= 0n || quote.amountOut <= 0n) continue;
+      this.quotesById.set(edgeId, quote);
+      rateChanges.set(edgeId, { num: quote.amountOut, den: quote.amountIn });
+      updatedEdgeIds.add(edgeId);
+      applied++;
+    }
+    if (rateChanges.size === 0) return { applied: 0, removed: 0 };
+    this.valuationPathCache.clear();
+
+    const refUpdate = this.refIndex!.update(rateChanges, "dependencies");
+    const valueOnlyEdgeIds = new Set<string>();
+    for (const tok of refUpdate.changedTokens) {
+      for (const book of [this.buyOffersByToken.get(tok), this.sellOffersByToken.get(tok)]) {
+        if (!book) continue;
+        for (const eid of book.keys()) {
+          if (!updatedEdgeIds.has(eid) && this.slotByEdgeId.has(eid)) valueOnlyEdgeIds.add(eid);
+        }
+      }
+    }
+
+    const prevTokenCount = this.tokenNames.length;
+    const allDeltaIds = [...updatedEdgeIds, ...valueOnlyEdgeIds];
+    const m = allDeltaIds.length;
+    const indices = new Uint32Array(m);
+    const fromArr = new Uint32Array(m);
+    const toArr = new Uint32Array(m);
+    const poolArr = new Uint32Array(m);
+    const hasValArr = new Uint8Array(m);
+    const valFloatArr = new Float64Array(m);
+    const quoteFloatArr = new Float64Array(m);
+    const valueOnlyArr = new Uint8Array(m);
+    const slotOrdersArr = new Float64Array(m);
+    const offsets = new Uint32Array(m * 4 + 1);
+    const words: number[] = [];
+    for (let i = 0; i < m; i++) {
+      const edgeId = allDeltaIds[i]!;
+      const edge = this.edgesById.get(edgeId)!;
+      const q = this.quotesById.get(edgeId)!;
+      const isValOnly = !updatedEdgeIds.has(edgeId);
+      let slot = this.slotByEdgeId.get(edgeId);
+      if (slot === undefined) {
+        slot = this.freeSlots.length > 0 ? this.freeSlots.pop()! : this.edgeIdBySlot.length;
+        this.slotByEdgeId.set(edgeId, slot);
+        if (slot === this.edgeIdBySlot.length) {
+          this.edgeIdBySlot.push(edgeId);
+          this.slotOrder.push((this.slotOrder.length + 1) * SLOT_ORDER_STEP);
+        } else {
+          this.edgeIdBySlot[slot] = edgeId;
+        }
+      }
+      const v = this.computeValuation(edge, q.amountIn, q.amountOut);
+      indices[i] = slot;
+      fromArr[i] = this.getOrAddTokenId(edge.tokenIn);
+      toArr[i] = this.getOrAddTokenId(edge.tokenOut);
+      poolArr[i] = this.getOrAddPoolId(edge.instanceKey);
+      hasValArr[i] = v.hasValue ? 1 : 0;
+      valFloatArr[i] = v.valFloat;
+      quoteFloatArr[i] = v.quoteFloat;
+      valueOnlyArr[i] = isValOnly ? 1 : 0;
+      slotOrdersArr[i] = this.slotOrder[slot]!;
+      const base = i * 4;
+      offsets[base] = words.length;
+      if (!isValOnly) pushBigUintWords(words, q.amountOut);
+      offsets[base + 1] = words.length;
+      if (!isValOnly) pushBigUintWords(words, q.amountIn);
+      offsets[base + 2] = words.length;
+      if (v.hasValue) {
+        pushBigUintWords(words, v.valNum);
+        offsets[base + 3] = words.length;
+        pushBigUintWords(words, v.valDen);
+      } else {
+        offsets[base + 3] = words.length;
+      }
+      offsets[base + 4] = words.length;
+      this.upsertOffersForSlot(slot, edge, q.amountIn, q.amountOut, v.mIn, v.mOut);
+    }
+    offsets[m * 4] = words.length;
+    this.session!.updateAndEnumerate({
+      indices,
+      from: fromArr,
+      to: toArr,
+      pool: poolArr,
+      hasValue: hasValArr,
+      valFloat: valFloatArr,
+      quoteFloat: quoteFloatArr,
+      bigintWords: Uint32Array.from(words),
+      bigintOffsets: offsets,
+      newTokenNames: this.tokenNames.slice(prevTokenCount),
+      poolsLen: Math.max(1, this.poolIdByInstance.size),
+      ...this.sessionOptions(),
+      ...(removedSlots.length > 0 ? { removedIndices: Uint32Array.from(removedSlots) } : {}),
+      valueOnly: valueOnlyArr,
+      slotOrders: slotOrdersArr,
+      slotsLen: this.edgeIdBySlot.length,
+    }, () => {});
+    return { applied, removed };
+  }
+
+  private topOffersBucket(
+    side: "buy" | "sell",
+    token: string,
+    fundingSet: ReadonlySet<string>,
+    useDefaultCache: boolean,
+  ): { readonly direct: readonly Offer[]; readonly general: readonly Offer[] } {
+    const cache = side === "buy" ? this.topBuyOffersCache : this.topSellOffersCache;
+    if (useDefaultCache) {
+      const cached = cache.get(token);
+      if (cached) return cached;
+    }
+    const book = (side === "buy" ? this.buyOffersByToken : this.sellOffersByToken).get(token);
+    if (!book || book.size === 0) {
+      const empty = { direct: [], general: [] };
+      if (useDefaultCache) cache.set(token, empty);
+      return empty;
+    }
+    // Buy offers on `token` are edges X->token (lower price is better, the open end is X);
+    // sell offers are edges token->Y (higher price is better, the open end is Y).
+    const directAll: Offer[] = [];
+    const generalAll: Offer[] = [];
+    for (const o of book.values()) {
+      const e = this.edgesById.get(o.edgeId);
+      const openEnd = side === "buy" ? e?.tokenIn : e?.tokenOut;
+      if (openEnd !== undefined && fundingSet.has(openEnd)) directAll.push(o);
+      else generalAll.push(o);
+    }
+    const order = side === "buy"
+      ? (x: Offer, y: Offer) => compareOfferPrice(x, y)
+      : (x: Offer, y: Offer) => compareOfferPrice(y, x);
+    directAll.sort(order);
+    generalAll.sort(order);
+    const direct = directAll.slice(0, 32);
+    const general: Offer[] = [];
+    const perNeighbor = new Map<string, number>();
+    for (const o of generalAll) {
+      if (general.length >= 48) break;
+      const e = this.edgesById.get(o.edgeId);
+      const neighbor = (side === "buy" ? e?.tokenIn : e?.tokenOut) ?? "";
+      const cnt = perNeighbor.get(neighbor) ?? 0;
+      if (cnt >= 3) continue;
+      perNeighbor.set(neighbor, cnt + 1);
+      general.push(o);
+    }
+    const bucket = { direct, general };
+    if (useDefaultCache) cache.set(token, bucket);
+    return bucket;
+  }
+
+  private sharesResource(a: string, b: string): boolean {
+    const ea = this.edgesById.get(a);
+    const eb = this.edgesById.get(b);
+    if (!ea || !eb) return false;
+    if (ea.instanceKey === eb.instanceKey) return true;
+    for (const r of ea.resources) if (eb.resources.includes(r)) return true;
+    return false;
+  }
+
+  private cycleHasResourceCollision(edgeIds: readonly string[]): boolean {
+    const seen = new Set<string>();
+    for (const id of edgeIds) {
+      const e = this.edgesById.get(id);
+      if (!e) return true;
+      for (const r of e.resources) {
+        if (seen.has(r)) return true;
+      }
+      for (const r of e.resources) seen.add(r);
+    }
+    return false;
+  }
+
+  /**
+   * Lock-free read-only post-victim enumeration through Rust `enumerate_with_overlay`.
+   *
+   * Seeds:
+   *  1. Victim-local pairs: every overlaid edge paired against the opposite offer
+   *     book on its tokens (including non-improved edges, so an existing spread that
+   *     closes through the victim pool is kept).
+   *  2. Endpoint pairs: existing current-N positive spreads whose open ends touch a
+   *     victim token, so a 3-4 hop cycle whose inversion sits away from the victim
+   *     edge can still close through it.
+   * Output always traverses at least one overlaid edge unless disabled, so a cycle
+   * that does not depend on the victim is never returned to the backrun stage.
+   */
+  enumerateWithPostVictimOverlay(
+    updates: readonly BackrunPostVictimEdgeQuote[],
+    options: OverlayEnumerateOptions = {},
+  ): {
+    readonly candidates: readonly BackrunOverlayCycleCandidate[];
+    readonly signalPairs: number;
+    readonly endpointSignalPairs: number;
+    readonly rejectedResourceCollisions: number;
+    readonly rejectedWithoutOverlayEdge: number;
+    readonly elapsedMs: number;
+  } {
+    const t0 = performance.now();
+    const empty = (endpointSignalPairs = 0) => ({
+      candidates: [], signalPairs: 0, endpointSignalPairs, rejectedResourceCollisions: 0,
+      rejectedWithoutOverlayEdge: 0, elapsedMs: performance.now() - t0,
+    });
+    if (!this.session) return empty();
+    const maxHops = options.maxHops ?? 4;
+    const minSpreadBps = options.minSpreadBps ?? 1;
+    const maxPrefixDrawdownBps = options.maxPrefixDrawdownBps ?? 30;
+    const allowRepeatedPools = options.allowRepeatedPools ?? false;
+    const allowRepeatedTokens = options.allowRepeatedTokens ?? false;
+    const prefixPruningEnabled = options.prefixPruningEnabled ?? true;
+    const signalPairsPerSide = options.signalPairsPerSide ?? 12;
+    const endpointSignalsPerToken = options.endpointSignalsPerToken ?? 16;
+    const directClosePerSide = 10;
+    const maxCandidates = options.maxCandidates ?? 8;
+    const onlyImprovedSignals = options.onlyImprovedSignals ?? false;
+    const requireOverlayEdge = options.requireOverlayEdge ?? true;
+    const deadlineAtMs = options.deadlineAtMs ?? Date.now() + 250;
+    const threads = options.threads ?? 1;
+    const memoryLimitBytes = options.memoryLimitBytes ?? 128 * 1024 * 1024;
+    const useDefaultFundingCache =
+      !options.fundingTokens ||
+      options.fundingTokens.length === 0 ||
+      options.fundingTokens === this.defaultFundingTokens ||
+      (options.fundingTokens.length === this.defaultFundingTokens.length &&
+        options.fundingTokens.every((t) => this.defaultFundingSet.has(t.toLowerCase())));
+    const fundingAddrs = options.fundingTokens && options.fundingTokens.length > 0
+      ? options.fundingTokens
+      : this.defaultFundingTokens;
+    const fundingSet = useDefaultFundingCache
+      ? this.defaultFundingSet
+      : new Set(fundingAddrs.map((t) => t.toLowerCase()));
+
+    type Active = {
+      slot: number; edge: BackrunEdgeRecord; amountIn: bigint; amountOut: bigint; improved: boolean;
+      val: ReturnType<BackrunOverlayGraph["computeValuation"]>; buyOffer?: Offer; sellOffer?: Offer;
+    };
+    const activeUpdates: Active[] = [];
+    const overlaidByEdgeId = new Map<string, Active>();
+    for (const u of updates) {
+      if (u.amountIn <= 0n || u.amountOut <= 0n) continue;
+      const edge = this.edgesById.get(u.edgeId);
+      const slot = this.slotByEdgeId.get(u.edgeId);
+      if (!edge || slot === undefined || !edge.conversion) continue;
+      const baseQ = this.quotesById.get(u.edgeId);
+      const improved = !baseQ || u.amountOut * baseQ.amountIn > baseQ.amountOut * u.amountIn;
+      const val = this.computeValuation(edge, u.amountIn, u.amountOut);
+      const rec: Active = {
+        slot, edge, amountIn: u.amountIn, amountOut: u.amountOut, improved, val,
+        ...(val.mIn ? { buyOffer: this.buyOfferFor(edge, slot, u.amountIn, u.amountOut, val.mIn) } : {}),
+        ...(val.mOut ? { sellOffer: this.sellOfferFor(edge, slot, u.amountIn, u.amountOut, val.mOut) } : {}),
+      };
+      activeUpdates.push(rec);
+      overlaidByEdgeId.set(edge.edgeId, rec);
+    }
+    if (activeUpdates.length === 0) return empty();
+
+    const effectiveBuy = (o: Offer): Offer | undefined => {
+      const ov = overlaidByEdgeId.get(o.edgeId);
+      return ov ? ov.buyOffer : o;
+    };
+    const effectiveSell = (o: Offer): Offer | undefined => {
+      const ov = overlaidByEdgeId.get(o.edgeId);
+      return ov ? ov.sellOffer : o;
+    };
+
+    const signalBuys: number[] = [];
+    const signalSells: number[] = [];
+    const seenPairs = new Set<string>();
+    const addSignalPair = (buySlot: number, sellSlot: number): boolean => {
+      const k = `${buySlot}:${sellSlot}`;
+      if (seenPairs.has(k)) return false;
+      seenPairs.add(k);
+      signalBuys.push(buySlot);
+      signalSells.push(sellSlot);
+      return true;
+    };
+    const compatible = (a: Offer, b: Offer): boolean =>
+      allowRepeatedPools || (a.instanceKey !== b.instanceKey && !this.sharesResource(a.edgeId, b.edgeId));
+
+    // 1. Victim-local pairs.
+    for (const item of activeUpdates) {
+      if (onlyImprovedSignals && !item.improved) continue;
+      if (item.buyOffer) {
+        const b = item.buyOffer;
+        const direct: Offer[] = [];
+        const general: Offer[] = [];
+        const seen = new Set<string>();
+        const consider = (s: Offer | undefined) => {
+          if (!s || seen.has(s.edgeId)) return;
+          seen.add(s.edgeId);
+          if (!compatible(s, b) || compareOfferPrice(s, b) <= 0) return;
+          const e = this.edgesById.get(s.edgeId);
+          if (e && fundingSet.has(e.tokenOut)) direct.push(s); else general.push(s);
+        };
+        const bucket = this.topOffersBucket("sell", item.edge.tokenOut, fundingSet, useDefaultFundingCache);
+        for (const s of bucket.direct) consider(effectiveSell(s));
+        for (const s of bucket.general) consider(effectiveSell(s));
+        for (const other of activeUpdates) if (other.edge.tokenIn === item.edge.tokenOut) consider(other.sellOffer);
+        direct.sort((x, y) => compareOfferPrice(y, x));
+        for (const s of direct.slice(0, directClosePerSide)) addSignalPair(b.slot, s.slot);
+        general.sort((x, y) => compareOfferPrice(y, x));
+        const perNeighbor = new Map<string, number>();
+        let added = 0;
+        for (const s of general) {
+          if (added >= signalPairsPerSide) break;
+          const next = this.edgesById.get(s.edgeId)?.tokenOut ?? "";
+          const cnt = perNeighbor.get(next) ?? 0;
+          if (cnt >= 2) continue;
+          perNeighbor.set(next, cnt + 1);
+          addSignalPair(b.slot, s.slot);
+          added++;
+        }
+      }
+      if (item.sellOffer) {
+        const s = item.sellOffer;
+        const direct: Offer[] = [];
+        const general: Offer[] = [];
+        const seen = new Set<string>();
+        const consider = (b: Offer | undefined) => {
+          if (!b || seen.has(b.edgeId)) return;
+          seen.add(b.edgeId);
+          if (!compatible(s, b) || compareOfferPrice(s, b) <= 0) return;
+          const e = this.edgesById.get(b.edgeId);
+          if (e && fundingSet.has(e.tokenIn)) direct.push(b); else general.push(b);
+        };
+        const bucket = this.topOffersBucket("buy", item.edge.tokenIn, fundingSet, useDefaultFundingCache);
+        for (const b of bucket.direct) consider(effectiveBuy(b));
+        for (const b of bucket.general) consider(effectiveBuy(b));
+        for (const other of activeUpdates) if (other.edge.tokenOut === item.edge.tokenIn) consider(other.buyOffer);
+        direct.sort((x, y) => compareOfferPrice(x, y));
+        for (const b of direct.slice(0, directClosePerSide)) addSignalPair(b.slot, s.slot);
+        general.sort((x, y) => compareOfferPrice(x, y));
+        const perNeighbor = new Map<string, number>();
+        let added = 0;
+        for (const b of general) {
+          if (added >= signalPairsPerSide) break;
+          const prev = this.edgesById.get(b.edgeId)?.tokenIn ?? "";
+          const cnt = perNeighbor.get(prev) ?? 0;
+          if (cnt >= 2) continue;
+          perNeighbor.set(prev, cnt + 1);
+          addSignalPair(b.slot, s.slot);
+          added++;
+        }
+      }
+    }
+
+    // 2. Endpoint pairs: existing spreads (b: T->C, s: C->Y) or (b: X->C, s: C->T)
+    //    whose open end is a victim token T.
+    let endpointSignalPairs = 0;
+    if (endpointSignalsPerToken > 0) {
+      const victimTokens = new Set<string>();
+      for (const item of activeUpdates) {
+        victimTokens.add(item.edge.tokenIn);
+        victimTokens.add(item.edge.tokenOut);
+      }
+      type Pair = { b: Offer; s: Offer; spread: number };
+      for (const token of victimTokens) {
+        const pairs: Pair[] = [];
+        for (const eid of this.outgoingEdgesByToken.get(token) ?? []) {
+          const e = this.edgesById.get(eid)!;
+          const raw = this.buyOffersByToken.get(e.tokenOut)?.get(eid);
+          const b = raw && effectiveBuy(raw);
+          if (!b) continue;
+          const bucket = this.topOffersBucket("sell", e.tokenOut, fundingSet, useDefaultFundingCache);
+          for (const rawSell of [...bucket.direct, ...bucket.general]) {
+            const s = effectiveSell(rawSell);
+            if (!s || s.edgeId === b.edgeId || !compatible(s, b)) continue;
+            if (compareOfferPrice(s, b) <= 0) break;
+            pairs.push({ b, s, spread: s.priceFloat / b.priceFloat });
+            break;
+          }
+        }
+        for (const eid of this.incomingEdgesByToken.get(token) ?? []) {
+          const e = this.edgesById.get(eid)!;
+          const raw = this.sellOffersByToken.get(e.tokenIn)?.get(eid);
+          const s = raw && effectiveSell(raw);
+          if (!s) continue;
+          const bucket = this.topOffersBucket("buy", e.tokenIn, fundingSet, useDefaultFundingCache);
+          for (const rawBuy of [...bucket.direct, ...bucket.general]) {
+            const b = effectiveBuy(rawBuy);
+            if (!b || s.edgeId === b.edgeId || !compatible(s, b)) continue;
+            if (compareOfferPrice(s, b) <= 0) break;
+            pairs.push({ b, s, spread: s.priceFloat / b.priceFloat });
+            break;
+          }
+        }
+        pairs.sort((x, y) => y.spread - x.spread);
+        let taken = 0;
+        for (const p of pairs) {
+          if (taken >= endpointSignalsPerToken) break;
+          if (addSignalPair(p.b.slot, p.s.slot)) {
+            endpointSignalPairs++;
+            taken++;
+          }
+        }
+      }
+    }
+
+    if (signalBuys.length === 0) return empty(endpointSignalPairs);
+
+    const k = activeUpdates.length;
+    const indices = new Uint32Array(k);
+    const hasValue = new Uint8Array(k);
+    const valFloat = new Float64Array(k);
+    const quoteFloat = new Float64Array(k);
+    const bigintOffsets = new Uint32Array(k * 4 + 1);
+    const words: number[] = [];
+    for (let i = 0; i < k; i++) {
+      const item = activeUpdates[i]!;
+      indices[i] = item.slot;
+      hasValue[i] = item.val.hasValue ? 1 : 0;
+      valFloat[i] = item.val.valFloat;
+      quoteFloat[i] = item.val.quoteFloat;
+      const base = i * 4;
+      bigintOffsets[base] = words.length;
+      pushBigUintWords(words, item.amountOut);
+      bigintOffsets[base + 1] = words.length;
+      pushBigUintWords(words, item.amountIn);
+      bigintOffsets[base + 2] = words.length;
+      if (item.val.hasValue) {
+        pushBigUintWords(words, item.val.valNum);
+        bigintOffsets[base + 3] = words.length;
+        pushBigUintWords(words, item.val.valDen);
+      } else {
+        bigintOffsets[base + 3] = words.length;
+      }
+      bigintOffsets[base + 4] = words.length;
+    }
+    bigintOffsets[k * 4] = words.length;
+
+    const fundingIds: number[] = [];
+    for (const addr of fundingAddrs) {
+      const tid = this.tokenIdByAddr.get(addr.toLowerCase());
+      if (tid !== undefined) fundingIds.push(tid);
+    }
+
+    const dedup = new Map<string, BackrunOverlayCycleCandidate>();
+    let rejectedResourceCollisions = 0;
+    let rejectedWithoutOverlayEdge = 0;
+    this.session.enumerateWithOverlay({
+      indices,
+      hasValue,
+      valFloat,
+      quoteFloat,
+      bigintWords: Uint32Array.from(words),
+      bigintOffsets,
+      signalBuys: Uint32Array.from(signalBuys),
+      signalSells: Uint32Array.from(signalSells),
+      fundingTokens: Uint32Array.from(fundingIds),
+      fundingEmpty: fundingIds.length === 0,
+      minSpreadBps,
+      maxHops,
+      allowRepeatedPools,
+      allowRepeatedTokens,
+      prefixPruningEnabled,
+      maxPrefixDrawdownBps,
+      hopTokensPerStep: this.hopTokensPerStep,
+      deadlineAtMs,
+      threads,
+      memoryLimitBytes,
+      // Post-filters below may reject cycles; leave enough headroom past truncation.
+      maxResults: Math.max(64, maxCandidates * 8),
+    }, (slotPath, num, den) => {
+      const edgeIds: string[] = [];
+      for (const s of slotPath) {
+        const eid = this.edgeIdBySlot[s];
+        if (!eid) return;
+        edgeIds.push(eid);
+      }
+      const key = edgeIds.join("->");
+      if (dedup.has(key)) return;
+      if (requireOverlayEdge && !edgeIds.some((id) => overlaidByEdgeId.has(id))) {
+        rejectedWithoutOverlayEdge++;
+        return;
+      }
+      if (!allowRepeatedPools && this.cycleHasResourceCollision(edgeIds)) {
+        rejectedResourceCollisions++;
+        return;
+      }
+      const ratio = fastPositiveRatioFloat(num, den);
+      dedup.set(key, {
+        edgeIds,
+        spreadNum: num,
+        spreadDen: den,
+        spreadBps: Number.isFinite(ratio) ? (ratio - 1) * 10_000 : 0,
+        hops: edgeIds.length,
+      });
+    });
+
+    const candidates = [...dedup.values()]
+      .sort((a, b) => {
+        const diff = b.spreadNum * a.spreadDen - a.spreadNum * b.spreadDen;
+        if (diff !== 0n) return diff > 0n ? 1 : -1;
+        return a.hops - b.hops;
+      })
+      .slice(0, maxCandidates);
+    return {
+      candidates,
+      signalPairs: signalBuys.length,
+      endpointSignalPairs,
+      rejectedResourceCollisions,
+      rejectedWithoutOverlayEdge,
+      elapsedMs: performance.now() - t0,
+    };
+  }
+
+  private resolveValuationPathToWeth(tok: string): readonly { readonly amountIn: bigint; readonly amountOut: bigint }[] | null {
+    if (tok === WETH_LOWER || tok === ZERO_ADDR) return [];
+    const cached = this.valuationPathCache.get(tok);
+    if (cached !== undefined) return cached;
+    const bestDirectQuote = (fromTok: string, toTok: string): BackrunEdgeQuote | null => {
+      let best: BackrunEdgeQuote | null = null;
+      for (const eid of this.outgoingEdgesByToken.get(fromTok) ?? []) {
+        const e = this.edgesById.get(eid);
+        if (!e || e.leavesStandingPosition ||
+            (e.tokenOut !== toTok && !(toTok === WETH_LOWER && e.tokenOut === ZERO_ADDR))) continue;
+        const q = this.quotesById.get(eid);
+        if (!q || q.amountIn <= 0n || q.amountOut <= 0n) continue;
+        if (!best || q.amountOut * best.amountIn > best.amountOut * q.amountIn) best = q;
+      }
+      return best;
+    };
+    const hop1 = bestDirectQuote(tok, WETH_LOWER);
+    if (hop1) {
+      const path = [{ amountIn: hop1.amountIn, amountOut: hop1.amountOut }];
+      this.valuationPathCache.set(tok, path);
+      return path;
+    }
+    let best2: { path: readonly { amountIn: bigint; amountOut: bigint }[]; num: bigint; den: bigint } | null = null;
+    const seenMid = new Set<string>();
+    for (const eid of this.outgoingEdgesByToken.get(tok) ?? []) {
+      const e1 = this.edgesById.get(eid);
+      if (!e1 || e1.leavesStandingPosition) continue;
+      const mid = e1.tokenOut;
+      if (mid === tok || seenMid.has(mid)) continue;
+      seenMid.add(mid);
+      const a = bestDirectQuote(tok, mid);
+      const b = a && bestDirectQuote(mid, WETH_LOWER);
+      if (!a || !b) continue;
+      const num = a.amountOut * b.amountOut;
+      const den = a.amountIn * b.amountIn;
+      if (!best2 || num * best2.den > best2.num * den) {
+        best2 = { path: [{ amountIn: a.amountIn, amountOut: a.amountOut }, { amountIn: b.amountIn, amountOut: b.amountOut }], num, den };
+      }
+    }
+    if (best2) {
+      this.valuationPathCache.set(tok, best2.path);
+      return best2.path;
+    }
+    const mark = this.refIndex?.marks.get(tok);
+    if (mark && mark.den > 0n && mark.num > 0n) {
+      const fallbackPath = [{ amountIn: mark.den, amountOut: mark.num }];
+      this.valuationPathCache.set(tok, fallbackPath);
+      return fallbackPath;
+    }
+    this.valuationPathCache.set(tok, null);
+    return null;
+  }
+
+  /** Raw units of `tokenAddr` in WETH wei, hop-by-hop floor division (conservative). */
+  valueTokenInWeth(tokenAddr: string, rawAmount: bigint): bigint | null {
+    if (rawAmount <= 0n) return 0n;
+    const tok = tokenAddr.toLowerCase();
+    if (tok === WETH_LOWER || tok === ZERO_ADDR) return rawAmount;
+    const path = this.resolveValuationPathToWeth(tok);
+    if (!path) return null;
+    let value = rawAmount;
+    for (const step of path) value = (value * step.amountOut) / step.amountIn;
+    return value;
+  }
+
+  /** WETH wei notional in raw units of `tokenAddr` via the live reference marks. */
+  wethToTokenAmount(tokenAddr: string, wethWei: bigint): bigint | null {
+    if (wethWei <= 0n) return 0n;
+    const tok = tokenAddr.toLowerCase();
+    if (tok === WETH_LOWER) return wethWei;
+    const mark = this.refIndex?.marks.get(tok);
+    if (!mark || mark.num <= 0n || mark.den <= 0n) return null;
+    const raw = (wethWei * mark.den) / mark.num;
+    return raw > 0n ? raw : null;
+  }
+}

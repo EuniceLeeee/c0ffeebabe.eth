@@ -1,0 +1,406 @@
+import { ethers } from "ethers";
+import { ADDR } from "../../shared/constants/addresses.js";
+import { loadBotVmRuntimeCode } from "../../shared/executor/botvm-executor.js";
+import type { BlockScanStateSnapshot } from "../blockscan-state-coordinator.js";
+import { BackrunOverlayGraph } from "../backrun/backrun-overlay-graph.js";
+import { BackrunRouteCompilerImpl } from "../backrun/backrun-route-compiler.js";
+import {
+  parseHexQuantity,
+  toHexQuantity,
+  type BackrunBlockHeader,
+  type BackrunCollector,
+  type BackrunPendingTxEvent,
+} from "../backrun/types.js";
+import {
+  createHttpBackrunRpcTransport,
+  VictimOverlayEvaluator,
+  type BackrunEvaluatedWave,
+  type BackrunEvaluationReport,
+  type BackrunRpcTransport,
+} from "../backrun/victim-evaluator.js";
+import { classifyVictimLogs } from "../backrun/victim-touch.js";
+import { PinnedRethQuoteBackend } from "../pinned-reth-quote-backend.js";
+import type { TokenEdge } from "../planner/token-graph.js";
+import { EthSimulateV1Simulator } from "../simulator/eth-simulate-v1.js";
+import { DEFAULT_CREDIT_LIVE_MARKER_PATH } from "../standing-guard.js";
+import type { StrictProductionRuntimeSession } from "../strict-production-runtime-session.js";
+import type { CanonicalSource } from "../venues/adapter-request-program.js";
+import type { assembleLiveBlockScanRuntime } from "./live-blockscan-runtime.js";
+
+/**
+ * Victim trigger mode of the BlockScan runtime.
+ *
+ * The BlockScan runtime keeps advancing current-N pricing every block (same
+ * catch-up, touch, reorg and continuation code). This module only adds the
+ * backrun-specific stage on top of it: classify the victim's simulated logs with
+ * the runtime's own touch resolver, probe the impacted edges after the victim,
+ * enumerate cycles on a read-only overlay and size/verify them with the shared
+ * `EthSimulateV1Simulator` (prefixCalls = [victim]).
+ */
+
+type LiveBlockScanRuntime = Awaited<ReturnType<typeof assembleLiveBlockScanRuntime>>;
+
+const COMPILER_REFRESH_INTERVAL_BLOCKS = 50;
+
+export interface BackrunVictimRuntimeOptions {
+  readonly runtime: LiveBlockScanRuntime;
+  readonly provider: ethers.JsonRpcProvider;
+  readonly rpcUrl: string;
+  readonly executorAddress: string;
+  readonly ownerAddress: string;
+  /** Dry-run injects the local runtime code; live verifies the deployed code. */
+  readonly dryRun: boolean;
+  readonly preferRawEntry?: boolean;
+  readonly rpcConcurrency?: number;
+  readonly collector?: Pick<BackrunCollector, "recordBlockRevert" | "isKnownBlockRevert" | "getPendingSenderTx">;
+  readonly standingMarkerPath?: string;
+  readonly bribeBps?: number;
+  readonly minNetProfitWei?: bigint;
+  readonly maxHops?: number;
+  readonly minSpreadBps?: number;
+  readonly evalBudgetMs?: number;
+  readonly round3bTailBudgetMs?: number;
+  readonly getOwnerAvailableEthWei?: () => bigint | null;
+  readonly onWaveReady?: (wave: BackrunEvaluatedWave) => Promise<void> | void;
+  readonly log?: (line: string) => void;
+}
+
+export interface BackrunVictimRuntime {
+  readonly graph: BackrunOverlayGraph;
+  readonly rpc: BackrunRpcTransport;
+  /** Latest head whose complete pricing the overlay reflects. */
+  currentHead(): BackrunBlockHeader | undefined;
+  /** Wait until the overlay reflects a complete pricing publication. */
+  ready(): Promise<BackrunBlockHeader>;
+  evaluate(input: {
+    readonly tx: BackrunPendingTxEvent;
+    readonly head?: BackrunBlockHeader;
+    readonly minedTxHashes?: ReadonlySet<string>;
+    readonly skipSenderNonceCheck?: boolean;
+    readonly blockPrefixTxs?: readonly BackrunPendingTxEvent[];
+    readonly evalBudgetMs?: number;
+    readonly signal?: AbortSignal;
+  }): Promise<BackrunEvaluationReport>;
+  shutdown(): Promise<void>;
+}
+
+function parseHeader(raw: Record<string, unknown>): BackrunBlockHeader {
+  const q = (v: unknown): bigint => {
+    const parsed = parseHexQuantity(typeof v === "string" ? v : undefined);
+    if (parsed === null) throw new Error("invalid header quantity");
+    return parsed;
+  };
+  return {
+    number: Number(q(raw.number)),
+    hash: String(raw.hash).toLowerCase(),
+    parentHash: String(raw.parentHash).toLowerCase(),
+    timestamp: Number(q(raw.timestamp)),
+    baseFeePerGas: raw.baseFeePerGas == null ? 0n : q(raw.baseFeePerGas),
+    gasLimit: q(raw.gasLimit),
+    gasUsed: q(raw.gasUsed),
+  };
+}
+
+export async function readBackrunHeader(
+  rpc: BackrunRpcTransport,
+  blockTag: string,
+): Promise<BackrunBlockHeader> {
+  const byHash = /^0x[0-9a-fA-F]{64}$/.test(blockTag);
+  const res = await rpc.postSingle({
+    jsonrpc: "2.0",
+    id: 1,
+    method: byHash ? "eth_getBlockByHash" : "eth_getBlockByNumber",
+    params: [blockTag, false],
+  });
+  if (res.error || !res.result || typeof res.result !== "object") {
+    throw new Error(`header read failed: ${res.error?.message ?? "missing block"}`);
+  }
+  return parseHeader(res.result as Record<string, unknown>);
+}
+
+export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOptions): Promise<BackrunVictimRuntime> {
+  const { runtime } = options;
+  const log = options.log ?? ((line: string) => console.log(`[searcher/backrun] ${line}`));
+  const rpc = createHttpBackrunRpcTransport(options.rpcUrl, Math.max(12, (options.rpcConcurrency ?? 8) * 3));
+  const standingMarkerPath =
+    options.standingMarkerPath ?? process.env.SEARCHER_CREDIT_LIVE_MARKER_PATH ?? DEFAULT_CREDIT_LIVE_MARKER_PATH;
+  const executorAddress = options.executorAddress.toLowerCase();
+  const ownerAddress = options.ownerAddress.toLowerCase();
+
+  // Prefer the deployed executor bytecode so simulation matches the live opcodes.
+  const deployed = await options.provider.getCode(executorAddress).catch(() => "0x");
+  const runtimeCodeImage = typeof deployed === "string" && deployed.length > 200
+    ? Object.freeze({ code: deployed.toLowerCase(), keccak256: ethers.keccak256(deployed.toLowerCase()) })
+    : loadBotVmRuntimeCode(ownerAddress);
+  const preferRawEntry = options.preferRawEntry ?? true;
+  const simulator = new EthSimulateV1Simulator(
+    options.rpcUrl,
+    executorAddress,
+    ownerAddress,
+    options.dryRun ? runtimeCodeImage : undefined,
+    preferRawEntry,
+    options.dryRun ? undefined : runtimeCodeImage,
+    { solverBatchProbe: true, staticLowering: true },
+  );
+
+  const graph = new BackrunOverlayGraph({ hopTokensPerStep: 0 });
+  let tokenEdgeById = new Map<string, TokenEdge>();
+  let head: BackrunBlockHeader | undefined;
+  let headWaiters: Array<(h: BackrunBlockHeader) => void> = [];
+
+  // Source-bound authority state, refreshed in the background every N blocks.
+  let fundingSession: StrictProductionRuntimeSession | undefined;
+  let legSessions: Awaited<ReturnType<LiveBlockScanRuntime["openStageBProbeSession"]>> | undefined;
+  let authoritySource: CanonicalSource | undefined;
+  let authorityRefreshInFlight: Promise<void> | undefined;
+  let fundingBackend: PinnedRethQuoteBackend | undefined;
+  const preparedStrictIds = new Set<string>();
+  const trialIds: ReadonlySet<string> = runtime.sqlProducer.trials.ids;
+  const fundingAssets = [...new Set([ADDR.WETH.toLowerCase(), ...runtime.sqlProducer.flashTokens.map((t) => t.toLowerCase())])];
+  let supportedFundingTokens: string[] = [ADDR.WETH.toLowerCase()];
+
+  const compiler = new BackrunRouteCompilerImpl({
+    graph,
+    getFundingSession: () => fundingSession,
+    getLegSession: (edge) => legSessions?.sessions.sessionFor(edge),
+    prepareLegIds: async (ids) => {
+      if (!legSessions) return;
+      await legSessions.sessions.prepareQuote(ids);
+      for (const id of ids) preparedStrictIds.add(id);
+    },
+    isFastLegReady: (id) => trialIds.has(id) || preparedStrictIds.has(id),
+    simulator,
+    get tokenEdgeById() {
+      return tokenEdgeById;
+    },
+    executorAddress,
+    ownerAddress,
+    executorRuntimeCode: runtimeCodeImage.code,
+    preferRawEntry,
+    get supportedFundingTokens() {
+      return supportedFundingTokens;
+    },
+  });
+
+  const refreshAuthority = async (source: CanonicalSource): Promise<void> => {
+    const deadlineAtMs = Date.now() + 5 * 60_000;
+    const nextLegs = await runtime.openStageBProbeSession(source);
+    const nextBackend = new PinnedRethQuoteBackend(options.rpcUrl, source.hash, {
+      transportScheduler: runtime.rethTransportScheduler,
+      transportLane: "producer-bulk",
+      allowSingleCallFallback: false,
+      maxBatchSize: 64,
+      maxConcurrentBatches: 8,
+      retryRpcThrottle: true,
+      scopeLabel: "backrun-funding",
+    });
+    const nextFunding = await runtime.strictSessionFor({
+      purpose: "exact-execution",
+      source,
+      fundingAssets,
+      requiredEdgeIds: new Set<string>(),
+      exactCallBackend: nextBackend,
+      control: { deadlineAtMs },
+    });
+    const supported: string[] = [];
+    for (const tok of fundingAssets) {
+      if (nextFunding.fundingChoices(tok).length > 0) supported.push(tok);
+    }
+    if (supported.length === 0) supported.push(ADDR.WETH.toLowerCase());
+    const previousLegs = legSessions;
+    const previousBackend = fundingBackend;
+    legSessions = nextLegs;
+    fundingSession = nextFunding;
+    fundingBackend = nextBackend;
+    authoritySource = source;
+    supportedFundingTokens = supported;
+    graph.setDefaultFundingTokens(supported);
+    preparedStrictIds.clear();
+    compiler.clearCaches();
+    void previousLegs?.close().catch(() => {});
+    void previousBackend?.closeAndDrain().catch(() => {});
+    log(`authority refreshed source=${source.number} fundingTokens=${supported.length} trialLegs=${trialIds.size}`);
+  };
+
+  const onPricing = (snapshot: BlockScanStateSnapshot): void => {
+    if (!snapshot.effectiveMids?.complete) return;
+    const result = graph.applyPricing(snapshot);
+    if (result.mode === "initial" || result.mode === "rebuild") {
+      tokenEdgeById = new Map(graph.tokenEdgeIndex());
+      compiler.clearCaches();
+    }
+    const source: CanonicalSource = {
+      number: snapshot.sourceBlock,
+      hash: snapshot.sourceBlockHash,
+      generation: snapshot.generation,
+    };
+    compiler.advanceHeadSource(source);
+    void readBackrunHeader(rpc, snapshot.sourceBlockHash).then((h) => {
+      if (head && h.number < head.number) return;
+      head = h;
+      const waiters = headWaiters;
+      headWaiters = [];
+      for (const w of waiters) w(h);
+    }).catch((error) => {
+      log(`header read failed block=${snapshot.sourceBlock}: ${error instanceof Error ? error.message : String(error)}`);
+    });
+    const due = !authoritySource || source.number - authoritySource.number >= COMPILER_REFRESH_INTERVAL_BLOCKS;
+    if (due && !authorityRefreshInFlight) {
+      authorityRefreshInFlight = refreshAuthority(source)
+        .catch((error) => {
+          log(`authority refresh failed block=${source.number}: ${error instanceof Error ? error.message : String(error)}`);
+        })
+        .finally(() => {
+          authorityRefreshInFlight = undefined;
+        });
+    }
+    if (result.mode !== "unchanged") {
+      log(`overlay ${result.mode} block=${result.sourceBlock} applied=${result.applied} removed=${result.removed} ` +
+        `quoted=${graph.quotedEdgeCount}`);
+    }
+  };
+
+  const unsubscribe = runtime.onPricingPublished(onPricing);
+  const initial = runtime.latestPricingSnapshot();
+  if (initial?.effectiveMids?.complete) onPricing(initial);
+
+  const root = runtime.strictRuntimeRoot();
+  const evaluatorFor = (evalBudgetMs?: number) => new VictimOverlayEvaluator({
+    rpc,
+    graph,
+    classifyVictimLogs: (logs, source) => classifyVictimLogs({
+      resolver: root.resolveBlockTouchedStateKeys,
+      source,
+      logs,
+      isRoutable: (id) => {
+        const e = graph.getEdge(id);
+        return e !== undefined && e.conversion && graph.getQuote(id) !== undefined;
+      },
+    }),
+    standingMarkerPath,
+    ...(options.collector ? { collector: options.collector } : {}),
+    routeCompiler: compiler,
+    ...(options.bribeBps !== undefined ? { bribeBps: options.bribeBps } : {}),
+    ...(options.minNetProfitWei !== undefined ? { minNetProfitWei: options.minNetProfitWei } : {}),
+    ...(options.maxHops !== undefined ? { maxHops: options.maxHops } : {}),
+    ...(options.minSpreadBps !== undefined ? { minSpreadBps: options.minSpreadBps } : {}),
+    evalBudgetMs: evalBudgetMs ?? options.evalBudgetMs ?? 450,
+    ...(options.round3bTailBudgetMs !== undefined ? { round3bTailBudgetMs: options.round3bTailBudgetMs } : {}),
+    ...(options.getOwnerAvailableEthWei ? { getOwnerAvailableEthWei: options.getOwnerAvailableEthWei } : {}),
+    ...(options.onWaveReady ? { onWaveReady: options.onWaveReady } : {}),
+  });
+  const defaultEvaluator = evaluatorFor();
+
+  return {
+    graph,
+    rpc,
+    currentHead: () => head,
+    ready: async () => {
+      if (head && graph.ready) return head;
+      return new Promise((resolve) => headWaiters.push(resolve));
+    },
+    async evaluate(input) {
+      const evalHead = input.head ?? head;
+      if (!evalHead) throw new Error("backrun overlay has no published head yet");
+      if (authorityRefreshInFlight && !fundingSession) await authorityRefreshInFlight;
+      const evaluator = input.evalBudgetMs !== undefined ? evaluatorFor(input.evalBudgetMs) : defaultEvaluator;
+      return evaluator.evaluate({
+        tx: input.tx,
+        head: evalHead,
+        ...(input.minedTxHashes ? { minedTxHashes: input.minedTxHashes } : {}),
+        ...(input.skipSenderNonceCheck ? { skipSenderNonceCheck: true } : {}),
+        ...(input.blockPrefixTxs ? { blockPrefixTxs: input.blockPrefixTxs } : {}),
+        ...(input.signal ? { signal: input.signal } : {}),
+      });
+    },
+    async shutdown() {
+      unsubscribe();
+      await authorityRefreshInFlight?.catch(() => {});
+      await legSessions?.close().catch(() => {});
+      await fundingBackend?.closeAndDrain().catch(() => {});
+    },
+  };
+}
+
+
+/** Historical victim: the transaction plus the successful transactions before it in its block. */
+export async function loadHistoricalVictim(
+  rpc: BackrunRpcTransport,
+  txHash: string,
+  opts: { readonly maxBlockPrefixTxs?: number } = {},
+): Promise<{
+  readonly tx: BackrunPendingTxEvent;
+  readonly minedBlock: number;
+  readonly txIndex: number;
+  readonly parentHead: BackrunBlockHeader;
+  readonly blockPrefixTxs: readonly BackrunPendingTxEvent[];
+  readonly skippedRevertedPrefixTxs: number;
+  readonly truncatedPrefixTxs: number;
+}> {
+  if (!/^0x[0-9a-fA-F]{64}$/.test(txHash)) throw new Error(`invalid victim tx hash: ${txHash}`);
+  const txRes = await rpc.postSingle({ jsonrpc: "2.0", id: 1, method: "eth_getTransactionByHash", params: [txHash] });
+  if (txRes.error || !txRes.result || typeof txRes.result !== "object") {
+    throw new Error(`eth_getTransactionByHash failed: ${txRes.error?.message ?? "not found"}`);
+  }
+  const raw = txRes.result as Record<string, unknown>;
+  const minedBlock = Number(parseHexQuantity(typeof raw.blockNumber === "string" ? raw.blockNumber : undefined) ?? 0n);
+  const txIndex = Number(parseHexQuantity(typeof raw.transactionIndex === "string" ? raw.transactionIndex : undefined) ?? -1n);
+  if (minedBlock <= 1 || txIndex < 0) throw new Error(`victim ${txHash} is not mined in a canonical block`);
+  const tx = pendingTxFromRpc(raw);
+  if (!tx.to) throw new Error(`victim ${txHash} is a contract creation`);
+  const parentHead = await readBackrunHeader(rpc, toHexQuantity(minedBlock - 1));
+  const [blockRes, receiptsRes] = await rpc.postBatch([
+    { jsonrpc: "2.0", id: 1, method: "eth_getBlockByNumber", params: [toHexQuantity(minedBlock), true] },
+    { jsonrpc: "2.0", id: 2, method: "eth_getBlockReceipts", params: [toHexQuantity(minedBlock)] },
+  ]);
+  const blockTxs = (blockRes?.result as { transactions?: Array<Record<string, unknown>> } | undefined)?.transactions ?? [];
+  const receipts = (receiptsRes?.result as Array<Record<string, unknown>> | undefined) ?? [];
+  const statusByHash = new Map<string, string>();
+  for (const r of receipts) {
+    if (typeof r.transactionHash === "string") statusByHash.set(r.transactionHash.toLowerCase(), String(r.status));
+  }
+  const maxPrefix = opts.maxBlockPrefixTxs ?? 400;
+  const prefix: BackrunPendingTxEvent[] = [];
+  let skippedRevertedPrefixTxs = 0;
+  for (const btx of blockTxs.slice(0, txIndex)) {
+    const hash = String(btx.hash ?? "").toLowerCase();
+    if (statusByHash.get(hash) !== "0x1" || typeof btx.to !== "string") {
+      skippedRevertedPrefixTxs++;
+      continue;
+    }
+    prefix.push(pendingTxFromRpc(btx));
+  }
+  const truncatedPrefixTxs = Math.max(0, prefix.length - maxPrefix);
+  return {
+    tx,
+    minedBlock,
+    txIndex,
+    parentHead,
+    blockPrefixTxs: truncatedPrefixTxs > 0 ? prefix.slice(prefix.length - maxPrefix) : prefix,
+    skippedRevertedPrefixTxs,
+    truncatedPrefixTxs,
+  };
+}
+
+export function pendingTxFromRpc(raw: Record<string, unknown>): BackrunPendingTxEvent {
+  const str = (v: unknown, fallback: string) => (typeof v === "string" ? v : fallback);
+  return {
+    source: "historical-replay",
+    receivedAtMs: Date.now(),
+    hash: str(raw.hash, "0x").toLowerCase(),
+    from: str(raw.from, "").toLowerCase(),
+    to: typeof raw.to === "string" ? raw.to.toLowerCase() : null,
+    data: str(raw.input, str(raw.data, "0x")),
+    value: str(raw.value, "0x0"),
+    gas: str(raw.gas, "0x1000000"),
+    nonce: str(raw.nonce, "0x0"),
+    ...(typeof raw.gasPrice === "string" ? { gasPrice: raw.gasPrice } : {}),
+    ...(typeof raw.maxFeePerGas === "string" ? { maxFeePerGas: raw.maxFeePerGas } : {}),
+    ...(typeof raw.maxPriorityFeePerGas === "string" ? { maxPriorityFeePerGas: raw.maxPriorityFeePerGas } : {}),
+    ...(typeof raw.type === "string" ? { type: raw.type } : {}),
+    ...(Array.isArray(raw.accessList) ? { accessList: raw.accessList as BackrunPendingTxEvent["accessList"] } : {}),
+    ...(Array.isArray(raw.authorizationList)
+      ? { authorizationList: raw.authorizationList as BackrunPendingTxEvent["authorizationList"] }
+      : {}),
+  };
+}

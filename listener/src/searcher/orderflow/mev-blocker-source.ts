@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto";
 import {
   parseHexQuantity,
-  scrubOfaSecrets,
+  scrubBackrunSecrets,
   toHexQuantity,
-  type OfaCollector,
-  type OfaPendingTxEvent,
-} from "../types.js";
+  type BackrunCollector,
+  type BackrunPendingTxEvent,
+} from "../backrun/types.js";
 
 export const DEFAULT_MEV_BLOCKER_WS_URL = "wss://searchers.mevblocker.io";
 export const ALLOWED_MEV_BLOCKER_HOSTS: ReadonlySet<string> = new Set([
@@ -82,7 +82,7 @@ function revertCacheKey(to: string, data: string): string {
   return `${to.toLowerCase()}:${sel}:${digest}`;
 }
 
-export class MevBlockerWsCollector implements OfaCollector {
+export class MevBlockerWsCollector implements BackrunCollector {
   readonly name = "mev-blocker-ws";
   readonly wsUrl: string;
 
@@ -92,10 +92,10 @@ export class MevBlockerWsCollector implements OfaCollector {
   private attempt = 0;
   private nextRpcId = 1;
   private subscriptionId: string | null = null;
-  private readonly handlers = new Set<(tx: OfaPendingTxEvent) => void>();
+  private readonly handlers = new Set<(tx: BackrunPendingTxEvent) => void>();
   private readonly pendingRpc = new Map<number, PendingRpcCall>();
   private readonly seenHashes = new Set<string>();
-  private readonly senderPending = new Map<string, Map<bigint, OfaPendingTxEvent>>();
+  private readonly senderPending = new Map<string, Map<bigint, BackrunPendingTxEvent>>();
   private revertCacheBlock = -1;
   private readonly revertCacheKeys = new Set<string>();
 
@@ -119,7 +119,7 @@ export class MevBlockerWsCollector implements OfaCollector {
   }
 
   private log(level: "info" | "warn" | "error", msg: string): void {
-    const clean = scrubOfaSecrets(msg, { apiKey: this.opts.apiKey });
+    const clean = scrubBackrunSecrets(msg, { apiKey: this.opts.apiKey });
     if (this.opts.onLog) {
       this.opts.onLog(level, clean);
       return;
@@ -130,7 +130,7 @@ export class MevBlockerWsCollector implements OfaCollector {
     else console.log(line);
   }
 
-  onPendingTx(handler: (tx: OfaPendingTxEvent) => void): () => void {
+  onPendingTx(handler: (tx: BackrunPendingTxEvent) => void): () => void {
     this.handlers.add(handler);
     return () => {
       this.handlers.delete(handler);
@@ -145,7 +145,7 @@ export class MevBlockerWsCollector implements OfaCollector {
     return this.subscriptionId;
   }
 
-  recordBlockRevert(blockNumber: number, tx: Pick<OfaPendingTxEvent, "to" | "data">): void {
+  recordBlockRevert(blockNumber: number, tx: Pick<BackrunPendingTxEvent, "to" | "data">): void {
     if (!tx.to || !tx.data || tx.data === "0x") return;
     if (blockNumber !== this.revertCacheBlock) {
       this.revertCacheBlock = blockNumber;
@@ -157,7 +157,7 @@ export class MevBlockerWsCollector implements OfaCollector {
     this.revertCacheKeys.add(revertCacheKey(tx.to, tx.data));
   }
 
-  isKnownBlockRevert(blockNumber: number, tx: Pick<OfaPendingTxEvent, "to" | "data">): boolean {
+  isKnownBlockRevert(blockNumber: number, tx: Pick<BackrunPendingTxEvent, "to" | "data">): boolean {
     if (!tx.to || !tx.data || tx.data === "0x") return false;
     if (blockNumber !== this.revertCacheBlock) return false;
     const hit = this.revertCacheKeys.has(revertCacheKey(tx.to, tx.data));
@@ -165,7 +165,7 @@ export class MevBlockerWsCollector implements OfaCollector {
     return hit;
   }
 
-  getPendingSenderTx(from: string, nonce: bigint): OfaPendingTxEvent | undefined {
+  getPendingSenderTx(from: string, nonce: bigint): BackrunPendingTxEvent | undefined {
     return this.senderPending.get(from.toLowerCase())?.get(nonce);
   }
 
@@ -249,7 +249,7 @@ export class MevBlockerWsCollector implements OfaCollector {
           const e = parsed.error as { code?: unknown; message?: unknown };
           pending.reject(
             new Error(
-              `MEV Blocker RPC error code=${String(e.code ?? "?")} msg=${scrubOfaSecrets(String(e.message ?? "unknown"), { apiKey: this.opts.apiKey })}`,
+              `MEV Blocker RPC error code=${String(e.code ?? "?")} msg=${scrubBackrunSecrets(String(e.message ?? "unknown"), { apiKey: this.opts.apiKey })}`,
             ),
           );
         } else {
@@ -343,7 +343,7 @@ export class MevBlockerWsCollector implements OfaCollector {
     const gas = typeof raw.gas === "string" ? raw.gas : "0x0";
     const nonce = typeof raw.nonce === "string" ? raw.nonce : "0x0";
 
-    const ev: OfaPendingTxEvent = {
+    const ev: BackrunPendingTxEvent = {
       source: "mev-blocker",
       receivedAtMs: Date.now(),
       hash,
@@ -358,9 +358,9 @@ export class MevBlockerWsCollector implements OfaCollector {
       ...(typeof raw.gasPrice === "string" ? { gasPrice: raw.gasPrice } : {}),
       ...(typeof raw.type === "string" ? { type: raw.type } : {}),
       ...(typeof raw.chainId === "string" ? { chainId: raw.chainId } : {}),
-      ...(Array.isArray(raw.accessList) ? { accessList: raw.accessList as OfaPendingTxEvent["accessList"] } : {}),
+      ...(Array.isArray(raw.accessList) ? { accessList: raw.accessList as BackrunPendingTxEvent["accessList"] } : {}),
       ...(Array.isArray(raw.authorizationList)
-        ? { authorizationList: raw.authorizationList as OfaPendingTxEvent["authorizationList"] }
+        ? { authorizationList: raw.authorizationList as BackrunPendingTxEvent["authorizationList"] }
         : {}),
     };
 

@@ -13,8 +13,8 @@ export interface Eip2930AccessListEntry {
   readonly storageKeys: readonly string[];
 }
 
-export interface OfaPendingTxEvent {
-  readonly source: "mev-blocker" | "servo";
+export interface BackrunPendingTxEvent {
+  readonly source: "mev-blocker" | "servo" | "historical-replay";
   readonly receivedAtMs: number;
   readonly hash: string;
   readonly from: string;
@@ -32,7 +32,7 @@ export interface OfaPendingTxEvent {
   readonly authorizationList?: readonly Eip7702Authorization[];
 }
 
-export interface OfaBlockHeader {
+export interface BackrunBlockHeader {
   readonly number: number;
   readonly hash: string;
   readonly parentHash: string;
@@ -42,23 +42,23 @@ export interface OfaBlockHeader {
   readonly gasUsed: bigint;
 }
 
-export interface OfaPriceDeltaEntry {
+export interface BackrunPriceDeltaEntry {
   readonly edgeId: string;
   readonly amountIn: string | null;
   readonly amountOut: string | null;
   readonly status: "quoted" | "removed";
 }
 
-export interface OfaPriceDeltaMessage {
+export interface BackrunPriceDeltaMessage {
   readonly kind: "price_delta";
   readonly sourceBlock: number;
   readonly sourceBlockHash: string;
   readonly generation: number;
   readonly timestampMs: number;
-  readonly entries: readonly OfaPriceDeltaEntry[];
+  readonly entries: readonly BackrunPriceDeltaEntry[];
 }
 
-export interface OfaHeadUpdateMessage {
+export interface BackrunHeadUpdateMessage {
   readonly kind: "head_update";
   readonly header: {
     readonly number: number;
@@ -72,15 +72,15 @@ export interface OfaHeadUpdateMessage {
   readonly minedTxHashes?: readonly string[];
 }
 
-export type OfaIpcMessage = OfaPriceDeltaMessage | OfaHeadUpdateMessage;
+export type BackrunIpcMessage = BackrunPriceDeltaMessage | BackrunHeadUpdateMessage;
 
-export interface OfaPostVictimEdgeQuote {
+export interface BackrunPostVictimEdgeQuote {
   readonly edgeId: string;
   readonly amountIn: bigint;
   readonly amountOut: bigint;
 }
 
-export interface OfaOverlayCycleCandidate {
+export interface BackrunOverlayCycleCandidate {
   readonly edgeIds: readonly string[];
   readonly spreadNum: bigint;
   readonly spreadDen: bigint;
@@ -88,7 +88,7 @@ export interface OfaOverlayCycleCandidate {
   readonly hops: number;
 }
 
-export interface OfaBundleSubmissionRequest {
+export interface BackrunBundleSubmissionRequest {
   readonly victimTxHash: string;
   readonly signedBackrunRawTx: string;
   readonly targetBlock: number;
@@ -107,7 +107,7 @@ export interface OfaBundleSubmissionRequest {
   readonly evalMs: number;
 }
 
-export interface OfaBundleSubmissionResult {
+export interface BackrunBundleSubmissionResult {
   readonly mode: "dry-run" | "live";
   readonly accepted: boolean;
   readonly bundleHash?: string;
@@ -117,30 +117,30 @@ export interface OfaBundleSubmissionResult {
   readonly rpcRttMs?: number;
 }
 
-export interface OfaCollector {
+export interface BackrunCollector {
   readonly name: string;
   start(): Promise<void>;
   stop(): Promise<void>;
-  onPendingTx(handler: (tx: OfaPendingTxEvent) => void): () => void;
-  recordBlockRevert?(blockNumber: number, tx: Pick<OfaPendingTxEvent, "to" | "data">): void;
-  isKnownBlockRevert?(blockNumber: number, tx: Pick<OfaPendingTxEvent, "to" | "data">): boolean;
-  getPendingSenderTx?(from: string, nonce: bigint): OfaPendingTxEvent | undefined;
+  onPendingTx(handler: (tx: BackrunPendingTxEvent) => void): () => void;
+  recordBlockRevert?(blockNumber: number, tx: Pick<BackrunPendingTxEvent, "to" | "data">): void;
+  isKnownBlockRevert?(blockNumber: number, tx: Pick<BackrunPendingTxEvent, "to" | "data">): boolean;
+  getPendingSenderTx?(from: string, nonce: bigint): BackrunPendingTxEvent | undefined;
 }
 
-export interface OfaBundleExecutor {
+export interface BackrunBundleExecutor {
   readonly name: string;
-  submitBackrun(req: OfaBundleSubmissionRequest): Promise<OfaBundleSubmissionResult>;
+  submitBackrun(req: BackrunBundleSubmissionRequest): Promise<BackrunBundleSubmissionResult>;
   cancelBackrun(replacementUuid: string): Promise<boolean>;
 }
 
-export interface OfaRedactionSecrets {
+export interface BackrunRedactionSecrets {
   readonly apiKey?: string;
   readonly rpcUrl?: string;
   readonly privateKey?: string;
 }
 
 /** Redacts API keys, RPC URLs, and private keys before any log or report emission. */
-export function scrubOfaSecrets(text: string, secrets: OfaRedactionSecrets): string {
+export function scrubBackrunSecrets(text: string, secrets: BackrunRedactionSecrets): string {
   let out = text;
   const redactHexSecret = (raw: string | undefined, tag: string): void => {
     const trimmed = raw?.trim();
@@ -152,7 +152,7 @@ export function scrubOfaSecrets(text: string, secrets: OfaRedactionSecrets): str
       out = out.replace(new RegExp(escaped, "gi"), `<REDACTED_${tag}>`);
     }
   };
-  redactHexSecret(secrets.apiKey, "OFA_KEY");
+  redactHexSecret(secrets.apiKey, "MEV_BLOCKER_KEY");
   redactHexSecret(secrets.privateKey, "PRIVATE_KEY");
   const rpc = secrets.rpcUrl?.trim();
   if (rpc) {

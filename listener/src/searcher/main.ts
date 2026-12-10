@@ -47,6 +47,11 @@ import {
   PRODUCTION_FAMILY_ACTIVATIONS,
 } from "./venues/production-family-composition.js";
 import { assertFamilyActivationEnvironment } from "./venues/production-families/activation.js";
+import {
+  resolveBackrunTriggerSource,
+  startMevBlockerBackrunTrigger,
+  type MevBlockerBackrunTrigger,
+} from "./runtime/mev-blocker-backrun-trigger.js";
 import { createBundleRouter } from "./execution/bundle-router.js";
 import { liveExecutionSigner } from "./live-signer.js";
 import { trackInclusion } from "./execution/inclusion-tracker.js";
@@ -874,9 +879,22 @@ async function main(): Promise<void> {
   let latestObservedBlockTimestampSec: number | null = null;
   let rearmHeadWatchdog: (afterPoll?: boolean) => void = () => {};
 
+  // One strategy per process: the victim trigger reuses the BlockScan runtime
+  // (pricing, touch, compile, simulate, guard) but replaces per-head scanning.
+  const backrunTrigger = resolveBackrunTriggerSource(process.env.SEARCHER_BACKRUN_TRIGGER);
+  if (backrunTrigger !== "off") {
+    if (!enableBlockScan) throw new Error("SEARCHER_BACKRUN_TRIGGER requires SEARCHER_ENABLE_BLOCK_SCAN=1 (shared runtime)");
+    if (sourceMode !== "disabled") {
+      throw new Error("SEARCHER_BACKRUN_TRIGGER requires the legacy victim feed off (SEARCHER_ENABLE_BACKRUN=0)");
+    }
+    if (blindProductionAudit) throw new Error("SEARCHER_BACKRUN_TRIGGER is incompatible with blind production audit");
+  }
+  let backrunTriggerHandle: MevBlockerBackrunTrigger | undefined;
+
   const liveBlockScan = await assembleLiveBlockScanRuntime({
     env: process.env,
     cliArgs: process.argv.slice(2),
+    pricesOnlyHeads: backrunTrigger !== "off",
     provider,
     rpcUrl: config.rpcUrl,
     botvmAddress: config.botvmAddress,
@@ -1474,6 +1492,23 @@ async function main(): Promise<void> {
     submissionFollowup?.noteHead(startupHead, null, "startup");
     blockScanRuntimeLoop.schedule(startupHead);
     rearmHeadWatchdog(false);
+    if (backrunTrigger === "mev-blocker") {
+      void startMevBlockerBackrunTrigger({
+        runtime: liveBlockScan,
+        provider,
+        rpcUrl: config.rpcUrl,
+        executorAddress: config.botvmAddress,
+        ownerAddress: config.wallet.address,
+        ...(config.wallet instanceof ethers.Wallet ? { signerPrivateKey: config.wallet.privateKey } : {}),
+        dryRun: config.dryRun,
+        env: process.env,
+      }).then((handle) => {
+        backrunTriggerHandle = handle;
+        if (shuttingDown) void handle.stop();
+      }).catch((error) => {
+        requestRuntimeStop.fail(error instanceof Error ? error : new Error(String(error)));
+      });
+    }
   } else {
     // Track the latest mined block so per-hint backrun paths avoid redundant eth_blockNumber calls.
     blockTracker.latest = await provider.getBlockNumber();
@@ -1497,6 +1532,7 @@ async function main(): Promise<void> {
       cancelScheduledWarm();
       provider.removeAllListeners("block");
       try {
+        await backrunTriggerHandle?.stop().catch(() => {});
         const settled = await Promise.allSettled([
           liveBlockScan.shutdown(),
           activeHintSimulationWork?.closeAndDrain(),

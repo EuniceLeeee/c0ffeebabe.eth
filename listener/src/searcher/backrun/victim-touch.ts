@@ -1,0 +1,67 @@
+import type { BlockTouchedStateKeyResolver } from "../blockscan-touched-state.js";
+
+/** A victim-simulation log, as returned by `eth_simulateV1`. */
+export interface ObservedLogLike {
+  readonly address: string;
+  readonly topics?: readonly string[];
+  readonly data?: string;
+  readonly transactionHash?: string;
+}
+
+/** Edges whose pricing state the victim transaction may have changed. */
+export interface VictimLogImpact {
+  /** All impacted routable edges, direct physical hits first. */
+  readonly triggeredEdgeIds: readonly string[];
+  /** Edges whose own pool emitted (or was the endpoint of) a log. */
+  readonly directPhysicalEdgeIds: readonly string[];
+  /** Edges reached only through a declared dependency (oracle, shared state). */
+  readonly dependencyEdgeIds: readonly string[];
+}
+
+/**
+ * Classify victim-simulation logs with the BlockScan runtime's own touch resolver
+ * (`StrictProductionRuntimeRoot.resolveBlockTouchedStateKeys`). Block advance and
+ * victim triggering therefore share one log-to-edge interpretation; only the
+ * consumer differs (the base table vs. a read-only overlay).
+ */
+export function classifyVictimLogs(input: {
+  readonly resolver: BlockTouchedStateKeyResolver;
+  /** Pre-victim source block the overlay is applied on. */
+  readonly source: { readonly number: number; readonly hash: string };
+  readonly logs: readonly ObservedLogLike[];
+  /** True for edges the overlay graph can route and probe. */
+  readonly isRoutable: (edgeId: string) => boolean;
+}): VictimLogImpact {
+  const direct = new Set<string>();
+  const dependency = new Set<string>();
+  const block = { number: input.source.number, hash: input.source.hash.toLowerCase() };
+  for (const raw of input.logs) {
+    if (typeof raw.address !== "string" || !/^0x[0-9a-fA-F]{40}$/.test(raw.address)) continue;
+    const topics = Array.isArray(raw.topics) ? raw.topics.map((t) => String(t).toLowerCase()) : [];
+    const observation = {
+      kind: "log" as const,
+      address: raw.address.toLowerCase(),
+      topics,
+      data: typeof raw.data === "string" ? raw.data.toLowerCase() : "0x",
+      ...(typeof raw.transactionHash === "string" ? { transactionHash: raw.transactionHash.toLowerCase() } : {}),
+    };
+    const physical: string[] = [];
+    const keys = input.resolver(observation, block, undefined, (ids) => {
+      for (const id of ids) physical.push(id);
+    });
+    const physicalSet = new Set(physical);
+    for (const id of physical) if (input.isRoutable(id)) direct.add(id);
+    for (const id of keys) {
+      if (physicalSet.has(id) || direct.has(id) || !input.isRoutable(id)) continue;
+      dependency.add(id);
+    }
+  }
+  for (const id of direct) dependency.delete(id);
+  const directPhysicalEdgeIds = [...direct];
+  const dependencyEdgeIds = [...dependency];
+  return {
+    triggeredEdgeIds: [...directPhysicalEdgeIds, ...dependencyEdgeIds],
+    directPhysicalEdgeIds,
+    dependencyEdgeIds,
+  };
+}

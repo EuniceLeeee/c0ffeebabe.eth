@@ -70,10 +70,7 @@ import {
   publishedEffectiveIncrementalStatistics,
   resolveEthSignalPairsPerToken,
 } from "../blockscan-eth-view.js";
-import {
-  buildPriceDeltaMessage,
-  OfaPriceFeedIpcServer,
-} from "../ofa/price-feed-ipc.js";
+import type { BlockScanStateSnapshot } from "../blockscan-state-coordinator.js";
 import { resolveBlockScanFinalSimulationMethod } from "../blockscan-final-simulation-method.js";
 import {
   LivePricingContinuationStore,
@@ -2883,6 +2880,9 @@ export interface AssembleLiveBlockScanRuntimeInput {
   readonly priceWarmOnly?: boolean;
   readonly admitCandidateSelectors?: boolean;
   readonly acceptanceIncrementalResume?: AcceptanceIncrementalResumeSpec;
+  /** Victim-trigger strategy: every head advances current-N pricing (same catch-up,
+   * touch, reorg and continuation path) but stops before BlockScan enumeration. */
+  readonly pricesOnlyHeads?: boolean;
   readonly onObservedBlockTimestamp?: (timestampSec: number) => void;
   readonly blind?: {
     readonly enabled: boolean;
@@ -3468,22 +3468,13 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
   });
 
   const blockScanSimRejects = new BlockScanSimRejectCache();
-  const ofaPriceIpcPath = env.SEARCHER_OFA_PRICE_IPC_PATH?.trim();
-  const ofaPriceFeedIpcServer = ofaPriceIpcPath
-    ? new OfaPriceFeedIpcServer(ofaPriceIpcPath)
-    : undefined;
-  const ofaPrevQuoted = new Map<string, { amountIn: bigint; amountOut: bigint }>();
-  if (ofaPriceFeedIpcServer) {
-    try {
-      await ofaPriceFeedIpcServer.start();
-      console.log(`[searcher/ofa-price-ipc] listening on ${ofaPriceIpcPath}`);
-    } catch (error) {
-      console.warn(
-        `[searcher/ofa-price-ipc] failed to start on ${ofaPriceIpcPath}: ` +
-          `${error instanceof Error ? error.message : String(error)}`,
-      );
-    }
-  }
+  /** In-process consumers of each complete pricing publication (e.g. the backrun
+   * overlay). Listeners observe the published snapshot; they never alter it. */
+  const pricingListeners = new Set<(snapshot: BlockScanStateSnapshot) => void>();
+  const onPricingPublished = (listener: (snapshot: BlockScanStateSnapshot) => void): (() => void) => {
+    pricingListeners.add(listener);
+    return () => pricingListeners.delete(listener);
+  };
   let continuationStore: LivePricingContinuationStore | undefined;
   let continuationWriter: LivePricingContinuationWriter | undefined;
   let deferredPriceWarmFreshRound = false;
@@ -3603,21 +3594,14 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
         if (!priceWarmOnly || priceWarmCompleted) {
           continuationWriter?.capture({ fromHotRecordPricing: true });
         }
-        if (ofaPriceFeedIpcServer && ofaPriceFeedIpcServer.clientCount > 0) {
+        for (const listener of pricingListeners) {
           try {
-            const eff = publication.snapshot.effectiveMids;
-            const deltaMsg = buildPriceDeltaMessage({
-              sourceBlock: eff.source.number,
-              sourceBlockHash: eff.source.hash,
-              generation: eff.source.generation,
-              prevQuoted: ofaPrevQuoted,
-              currentRows: eff.rows,
-            });
-            if (deltaMsg) {
-              ofaPriceFeedIpcServer.broadcast(deltaMsg);
-            }
-          } catch {
-            // Optional OFA IPC telemetry must never impact BlockScan hot path.
+            listener(publication.snapshot);
+          } catch (error) {
+            console.warn(
+              `[searcher/pricing-listener] listener failed: ` +
+                `${error instanceof Error ? error.message : String(error)}`,
+            );
           }
         }
       }
@@ -4447,6 +4431,16 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
   const blockScanRuntimeLoop = new BlockScanRuntimeLoop({
     enabled: enableBlockScan,
     ...(historicalReadOnly ? { historicalReadOnly: true as const } : {}),
+    ...(input.pricesOnlyHeads
+      ? {
+          diagnosticForHead: () => ({
+            through: "prices" as const,
+            onSnapshot() {},
+            onEnumeration() {},
+            onComplete() {},
+          }),
+        }
+      : {}),
     onHotPassActiveChange: (active) => continuationWriter?.setHotPassActive(active),
     onPassSettled: () => {
       if (!priceWarmOnly || priceWarmCompleted) continuationWriter?.capture();
@@ -4857,13 +4851,6 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
             `${error instanceof Error ? error.message : String(error)}`,
         );
       }
-      if (ofaPriceFeedIpcServer) {
-        try {
-          await ofaPriceFeedIpcServer.stop();
-        } catch {
-          // Best-effort Unix socket cleanup.
-        }
-      }
       if (solverInputRecorder) {
         solverInputRecorder.close();
         console.log(
@@ -5186,6 +5173,10 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     stepBlock,
     updateReadyPackage,
     getRecordedDryRunSubmissions,
+    onPricingPublished,
+    latestPricingSnapshot: () => currentRuntimeCoordinator.latestPricingSnapshot(),
+    strictRuntimeRoot: () => strictRuntimeRoot,
+    strictSessionFor,
     shutdown,
   };
 }

@@ -8,6 +8,8 @@ import { createServer as createNetServer } from "node:net";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
+import type { BackrunEvaluatedWave } from "./backrun/victim-evaluator.js";
+import { createBackrunVictimRuntime, loadHistoricalVictim } from "./runtime/backrun-victim-runtime.js";
 import { deserialize, serialize } from "node:v8";
 import type { BlockRpcCache, CompetitorTriageRecord } from "./competitor-triage.js";
 import {
@@ -455,6 +457,9 @@ const HELP_TEXT = [
   "  --prefix-tx-indices <CSV>   Sparse Backrun prefix mode on block N: materialize ONLY the listed",
   "                              ascending tx indices on Anvil (falls back to --prefix-through-index",
   "                              if provided and sparse materialization fails).",
+  "  --backrun-victim-tx <HASH>  Backrun replay of one victim mined in --target-block N: warm at N-1,",
+  "                              then run the victim trigger (eth_simulateV1 prefix = earlier successful",
+  "                              txs of block N + victim) on the same BlockScan runtime. No Anvil.",
   "  --warm-only                 Warm mainnet state at anchorBlock, sync companion live-state/, and exit.",
   "  --no-shared-live-state      Disable lazy companion live-state/ continuation on shared 7,200 Ready.",
   "  --shared-live-state-dir <D> Explicit companion live-state/ directory to seed from and sync to.",
@@ -1720,6 +1725,8 @@ async function main(): Promise<void> {
       "through-block": { type: "string" },
       "prefix-through-index": { type: "string" },
       "prefix-tx-indices": { type: "string" },
+      "backrun-victim-tx": { type: "string" },
+      "backrun-eval-budget-ms": { type: "string" },
       "warm-only": { type: "boolean" },
       "no-shared-live-state": { type: "boolean" },
       "shared-live-state-dir": { type: "string" },
@@ -1774,6 +1781,12 @@ async function main(): Promise<void> {
       : parseSafeBlock(values["prefix-through-index"], "--prefix-through-index", 0);
   const prefixTxIndices = parsePrefixTxIndices(values["prefix-tx-indices"]);
   const isPrefixReplay = prefixThroughIndex !== undefined || prefixTxIndices !== undefined;
+  const backrunVictimTx = values["backrun-victim-tx"];
+  if (backrunVictimTx !== undefined) {
+    assert(/^0x[0-9a-fA-F]{64}$/.test(backrunVictimTx), `Invalid --backrun-victim-tx: ${backrunVictimTx}`);
+    assert(!isPrefixReplay && !warmOnly, "--backrun-victim-tx cannot be combined with prefix replay or --warm-only");
+    assert(values["through-block"] === undefined, "--backrun-victim-tx is a single-block replay");
+  }
   if (warmOnly) {
     assert(!isPrefixReplay, "--warm-only cannot be combined with prefix replay flags");
   }
@@ -1793,7 +1806,7 @@ async function main(): Promise<void> {
       `--prefix-tx-indices max index ${prefixTxIndices[prefixTxIndices.length - 1]} exceeds --prefix-through-index ${prefixThroughIndex}`,
     );
   }
-  const anchorBlock = isPrefixReplay ? targetBlock - 1 : targetBlock - 2;
+  const anchorBlock = isPrefixReplay || backrunVictimTx !== undefined ? targetBlock - 1 : targetBlock - 2;
   const strictCutoff = values["strict-cutoff"] === true;
 
   const readySourceModes = [
@@ -2756,6 +2769,76 @@ async function main(): Promise<void> {
             bestSubmittedNetEvWei: "0",
           })}`,
         );
+        return;
+      }
+
+      if (backrunVictimTx !== undefined) {
+        const waves: BackrunEvaluatedWave[] = [];
+        const evalBudgetMs = Number(values["backrun-eval-budget-ms"] ?? "20000");
+        assert(Number.isSafeInteger(evalBudgetMs) && evalBudgetMs > 0, "--backrun-eval-budget-ms must be a positive integer");
+        assert(runtime, "backrun replay requires a warmed runtime");
+        const victimRuntime = await createBackrunVictimRuntime({
+          runtime,
+          provider,
+          rpcUrl,
+          executorAddress: botvmAddress,
+          ownerAddress: wallet.address,
+          dryRun: true,
+          evalBudgetMs,
+          onWaveReady: (wave) => {
+            waves.push(wave);
+          },
+          log: (line) => console.log(`[searcher/replay-live] backrun ${redactSecrets(line, rpcUrl)}`),
+        });
+        try {
+          const overlayHead = await victimRuntime.ready();
+          const victim = await loadHistoricalVictim(victimRuntime.rpc, backrunVictimTx);
+          assert(victim.minedBlock === targetBlock,
+            `--backrun-victim-tx was mined in block ${victim.minedBlock}, not --target-block ${targetBlock}`);
+          assert(victim.parentHead.hash === overlayHead.hash,
+            `overlay head ${overlayHead.number}:${overlayHead.hash} differs from victim parent ${victim.parentHead.hash}`);
+          const report = await victimRuntime.evaluate({
+            tx: victim.tx,
+            head: victim.parentHead,
+            skipSenderNonceCheck: true,
+            blockPrefixTxs: victim.blockPrefixTxs,
+            evalBudgetMs,
+          });
+          const summary = {
+            schema: "backrun-replay-summary/v1",
+            runDir,
+            targetBlock,
+            anchorBlock,
+            victimTx: victim.tx.hash,
+            victimIndex: victim.txIndex,
+            blockPrefixTxs: victim.blockPrefixTxs.length,
+            skippedRevertedPrefixTxs: victim.skippedRevertedPrefixTxs,
+            truncatedPrefixTxs: victim.truncatedPrefixTxs,
+            overlay: {
+              sourceBlock: victimRuntime.graph.currentSourceBlock,
+              quotedEdges: victimRuntime.graph.quotedEdgeCount,
+            },
+            warm: warmSummary,
+            report,
+            waves,
+          };
+          const summaryPath = join(logsDir, "backrun-replay-summary.json");
+          await writeFile(summaryPath, serializeBigIntJson(summary, 2) + "\n", { mode: 0o600 });
+          console.log(`[searcher/replay-live] ${serializeBigIntJson({
+            phase: "finished",
+            mode: "backrun",
+            summaryPath,
+            outcome: report.outcome,
+            impactedEdges: report.impact?.triggeredEdgeIds.length ?? 0,
+            probedEdges: report.probedEdgesCount ?? 0,
+            overlayCandidates: report.overlayCandidatesCount ?? 0,
+            waves: waves.length,
+            bestGrossWeth: report.diagnostics?.bestGrossWeth ?? 0n,
+            timingsMs: report.timingsMs,
+          })}`);
+        } finally {
+          await victimRuntime.shutdown();
+        }
         return;
       }
 

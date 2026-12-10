@@ -17,7 +17,6 @@ import {
   buildExecuteCalldata,
   loadBotVmRuntimeCode,
 } from "../../shared/executor/botvm-executor.js";
-import { parseOfaCliArgs } from "../ofa-backrun-cli.js";
 import { EthSimulateV1Simulator } from "../simulator/eth-simulate-v1.js";
 import {
   MIN_PHYSICAL_ARB_GAS_FLOOR,
@@ -26,42 +25,38 @@ import {
 import {
   assertMevBlockerEndpointAllowed,
   MevBlockerWsCollector,
-} from "../ofa/collectors/mev-blocker-ws.js";
+} from "../orderflow/mev-blocker-source.js";
 import {
   MevBlockerExecutor,
   type MevBlockerBundleTransport,
-} from "../ofa/executors/mev-blocker-executor.js";
-import { catchUpShadowGraphByLogs } from "../ofa/live-block-catchup.js";
+} from "../execution/mev-blocker-channel.js";
+import { BackrunOverlayGraph } from "../backrun/backrun-overlay-graph.js";
 import {
-  buildPriceDeltaMessage,
-  OfaPriceFeedIpcClient,
-  OfaPriceFeedIpcServer,
-} from "../ofa/price-feed-ipc.js";
-import {
-  NON_PRICE_IMPACT_TRIGGER_POOLS,
-  ShadowPriceGraph,
-  type ShadowGraphInitEdge,
-} from "../ofa/shadow-price-graph.js";
-import {
-  scrubOfaSecrets,
-  type OfaBlockHeader,
-  type OfaPendingTxEvent,
-} from "../ofa/types.js";
+  scrubBackrunSecrets,
+  type BackrunBlockHeader,
+  type BackrunPendingTxEvent,
+} from "../backrun/types.js";
 import {
   buildVictimSimCall,
-  OFA_COINBASE_SENTINEL,
+  BACKRUN_COINBASE_SENTINEL,
   VictimOverlayEvaluator,
   type JsonRpcRequest,
   type JsonRpcResponse,
-  type OfaRouteCompiler,
-  type OfaRpcTransport,
-} from "../ofa/victim-overlay-evaluator.js";
+  type BackrunRouteCompiler,
+  type BackrunRpcTransport,
+  type VictimOverlayEvaluatorOptions,
+} from "../backrun/victim-evaluator.js";
+import { classifyVictimLogs, type ObservedLogLike, type VictimLogImpact } from "../backrun/victim-touch.js";
+import type { EffectiveMidRow } from "../blockscan-effective-mid.js";
+import type { BlockScanStateSnapshot } from "../blockscan-state-coordinator.js";
+import type { TokenEdge } from "../planner/token-graph.js";
+import { deriveEdgeTaxonomy } from "../strategy-taxonomy.js";
+import { loadHistoricalVictim } from "../runtime/backrun-victim-runtime.js";
 import {
   buildStartupBatchItem,
   type CompiledStartupBatchItem,
 } from "../simulator/startup-prefix-batch-probe.js";
 import { compileStartupPrefix } from "../simulator/startup-prefix-program.js";
-import type { PoolLogScopes } from "../pool-leg-refresh.js";
 
 const WETH = ADDR.WETH.toLowerCase();
 const USDC = ADDR.USDC.toLowerCase();
@@ -81,7 +76,7 @@ const V4_SWAP_TOPIC = "0x40e9cecb9f5f1f1c5b9c97dec2917b7ee92e57ba5563708daca94dd
 const V4_POOL_ID_1 = "0x" + "11".repeat(32);
 const V4_POOL_ID_2 = "0x" + "22".repeat(32);
 
-const SAMPLE_HEAD: OfaBlockHeader = {
+const SAMPLE_HEAD: BackrunBlockHeader = {
   number: 26_591_000,
   hash: "0x" + "ab".repeat(32),
   parentHash: "0x" + "aa".repeat(32),
@@ -90,6 +85,99 @@ const SAMPLE_HEAD: OfaBlockHeader = {
   gasLimit: 30_000_000n,
   gasUsed: 15_000_000n,
 };
+
+interface GraphItem {
+  readonly edge: {
+    readonly edgeId: string;
+    readonly selector?: string;
+    readonly poolAddress: string;
+    readonly poolId?: string | null;
+    readonly poolNamespace?: string | null;
+    readonly instanceKey: string;
+    readonly tokenIn: string;
+    readonly tokenOut: string;
+    readonly leavesStandingPosition: boolean;
+    readonly slotKind?: "swap" | "lend";
+    readonly resources?: readonly string[];
+  };
+  readonly quote?: { readonly amountIn: bigint; readonly amountOut: bigint };
+}
+type ShadowGraphInitEdge = GraphItem;
+
+const MISSING_CREDIT_MARKER = "/nonexistent/backrun-test/.credit-live";
+
+function testTokenEdge(item: GraphItem): TokenEdge {
+  const slotKind = item.edge.slotKind ?? "swap";
+  return {
+    adapterId: `test:${item.edge.selector ?? "swap"}`,
+    target: item.edge.poolAddress,
+    instanceKey: item.edge.instanceKey,
+    tokenIn: item.edge.tokenIn,
+    tokenOut: item.edge.tokenOut,
+    canonicalEdgeId: item.edge.edgeId,
+    slotKind,
+    ...(item.edge.resources ? { stateResourceKeys: item.edge.resources } : {}),
+    ...deriveEdgeTaxonomy(slotKind),
+  } as unknown as TokenEdge;
+}
+
+/** A complete BlockScan pricing publication over the given edges (test fixture). */
+function testPublication(items: readonly GraphItem[], source?: { number?: number; hash?: string }): BlockScanStateSnapshot {
+  const edges = Object.freeze(items.map(testTokenEdge));
+  const src = { number: source?.number ?? SAMPLE_HEAD.number, hash: source?.hash ?? SAMPLE_HEAD.hash, generation: 1 };
+  const rows = new Map<string, EffectiveMidRow>();
+  items.forEach((item, i) => {
+    if (!item.quote) return;
+    const edge = edges[i]!;
+    rows.set(item.edge.edgeId, {
+      edgeId: item.edge.edgeId,
+      status: "quoted",
+      effectiveMid: Number(item.quote.amountOut) / Number(item.quote.amountIn),
+      amountIn: item.quote.amountIn,
+      amountOut: item.quote.amountOut,
+      instanceKey: (edge as { instanceKey?: string }).instanceKey ?? edge.target.toLowerCase(),
+      tokenIn: edge.tokenIn,
+      tokenOut: edge.tokenOut,
+    } as EffectiveMidRow);
+  });
+  return {
+    graph: { edges },
+    sourceBlock: src.number,
+    sourceBlockHash: src.hash,
+    generation: src.generation,
+    effectiveMids: { source: src, reference: "default", referenceWethInput: 1n, complete: true, wallMs: 0, rows },
+  } as unknown as BlockScanStateSnapshot;
+}
+
+function overlayGraph(items: readonly GraphItem[], opts: { sourceBlock?: number; sourceBlockHash?: string; hopTokensPerStep?: number } = {}): BackrunOverlayGraph {
+  const graph = new BackrunOverlayGraph({ hopTokensPerStep: opts.hopTokensPerStep ?? 0 });
+  graph.applyPricing(testPublication(items, { number: opts.sourceBlock, hash: opts.sourceBlockHash }));
+  return graph;
+}
+
+/** Test resolver: a log touches every routable edge whose pool emitted it. */
+function addressClassifier(graph: BackrunOverlayGraph): (logs: readonly ObservedLogLike[]) => VictimLogImpact {
+  return (logs) => {
+    const ids: string[] = [];
+    for (const log of logs) {
+      for (const [id, te] of graph.tokenEdgeIndex()) {
+        if (te.target.toLowerCase() === log.address.toLowerCase() && graph.getQuote(id) && !ids.includes(id)) ids.push(id);
+      }
+    }
+    return { triggeredEdgeIds: ids, directPhysicalEdgeIds: ids, dependencyEdgeIds: [] };
+  };
+}
+
+function newEvaluator(
+  o: Omit<VictimOverlayEvaluatorOptions, "classifyVictimLogs" | "standingMarkerPath"> &
+    Partial<Pick<VictimOverlayEvaluatorOptions, "classifyVictimLogs" | "standingMarkerPath">>,
+): VictimOverlayEvaluator {
+  return new VictimOverlayEvaluator({
+    classifyVictimLogs: addressClassifier(o.graph),
+    standingMarkerPath: MISSING_CREDIT_MARKER,
+    ...o,
+  });
+}
 
 function makeBaseGraphItems(): ShadowGraphInitEdge[] {
   // Base equilibrium: 1 WETH = 3000 USDC across POOL_A and POOL_B (zero arb before victim).
@@ -288,12 +376,12 @@ test("MEV Blocker physical endpoint allowlist blocks third-party builders and pl
   }
 });
 
-test("scrubOfaSecrets redacts API key, private key, and RPC URL in all formats", () => {
+test("scrubBackrunSecrets redacts API key, private key, and RPC URL in all formats", () => {
   const key = "0x15b1561ebfe073d5bb8ea5cc6c8b1b8a";
   const priv = "0x" + "de".repeat(32);
   const rpc = "https://eth-mainnet.g.alchemy.com/v2/SUPER_SECRET_TOKEN";
   const raw = `connect ${rpc} key=${key} bare=${key.slice(2).toUpperCase()} pk=${priv}`;
-  const scrubbed = scrubOfaSecrets(raw, { apiKey: key, privateKey: priv, rpcUrl: rpc });
+  const scrubbed = scrubBackrunSecrets(raw, { apiKey: key, privateKey: priv, rpcUrl: rpc });
   assert(!scrubbed.includes(key));
   assert(!scrubbed.includes(key.slice(2)));
   assert(!scrubbed.includes(key.slice(2).toUpperCase()));
@@ -301,48 +389,8 @@ test("scrubOfaSecrets redacts API key, private key, and RPC URL in all formats",
   assert(!scrubbed.includes("SUPER_SECRET_TOKEN"));
 });
 
-test("ShadowPriceGraph excludes canonical WETH9 standalone trigger without filtering non-WETH 0x2e1a7d4d vaults, isolates UniV4 pools, and wires oracle touches", () => {
-  assert(NON_PRICE_IMPACT_TRIGGER_POOLS.has(WETH));
-  const graph = new ShadowPriceGraph({
-    items: makeBaseGraphItems(),
-    logScopes: makeUniV4TestScope(),
-    oracleTouchToEdges: new Map([[ORACLE_FEED, new Set(["tectonic:weth->usdc"])]]),
-    hopTokensPerStep: 4,
-  });
-
-  // 1. WETH9-only log -> skipped as non-price-impact, zero triggered pools!
-  const wethOnly = graph.matchVictimLogs([
-    { address: WETH, topics: ["0x7fcf532c15f0a6db0bd6d0e038bea71d30d808c7d98cb3bf7268a95bf5081b65"], data: "0x" },
-  ]);
-  assert.deepEqual(wethOnly.triggeredEdgeIds, []);
-  assert.deepEqual(wethOnly.skippedNonImpactPools, [WETH]);
-
-  // 2. Non-WETH vault under SAME selector 0x2e1a7d4d -> STILL triggered!
-  const vaultHit = graph.matchVictimLogs([
-    { address: VAULT_2E1A, topics: ["0x7fcf532c15f0a6db0bd6d0e038bea71d30d808c7d98cb3bf7268a95bf5081b65"], data: "0x" },
-  ]);
-  assert.deepEqual(vaultHit.triggeredEdgeIds, ["vault2e1a:withdraw"]);
-
-  // 3. UniV4 singleton PoolManager log -> hits ONLY V4_POOL_ID_1, NOT V4_POOL_ID_2, zero fallback!
-  const v4Hit = graph.matchVictimLogs([
-    { address: UNIV4_PM, topics: [V4_SWAP_TOPIC, V4_POOL_ID_1], data: "0x" },
-  ]);
-  assert.equal(v4Hit.hadFallbackManagers, false);
-  assert.deepEqual(v4Hit.triggeredEdgeIds, ["v4:pool1:weth->usdc"]);
-
-  // 4. Chainlink/oracle contract log -> triggers dependent Tectonic edge!
-  const oracleHit = graph.matchVictimLogs([
-    { address: ORACLE_FEED, topics: ["0x0559884fd3a460db3073b7fc896cc77986f16e378210ded43186175bf646fc5f"], data: "0x" },
-  ]);
-  assert.deepEqual(oracleHit.oracleTriggeredEdgeIds, ["tectonic:weth->usdc"]);
-  assert.deepEqual(oracleHit.triggeredEdgeIds, ["tectonic:weth->usdc"]);
-});
-
 test("ShadowPriceGraph lock-free Rust overlay discovers post-victim bidirectional cycles and leaves base graph 100% untouched", () => {
-  const graph = new ShadowPriceGraph({
-    items: makeBaseGraphItems(),
-    hopTokensPerStep: 4,
-  });
+  const graph = overlayGraph(makeBaseGraphItems());
 
   // Base equilibrium: overlaying exact same price yields 0 profitable cycles.
   const before = graph.enumerateWithPostVictimOverlay(
@@ -376,71 +424,8 @@ test("ShadowPriceGraph lock-free Rust overlay discovers post-victim bidirectiona
   assert.equal(verifyClean.candidates.length, 0);
 });
 
-test("Unix Domain Socket IPC streams BlockScan price deltas into ShadowPriceGraph cleanly", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "ofa-ipc-test-"));
-  const sockPath = join(dir, "price.sock");
-  const server = new OfaPriceFeedIpcServer(sockPath);
-  const graph = new ShadowPriceGraph({ items: makeBaseGraphItems(), hopTokensPerStep: 4 });
-
-  try {
-    await server.start();
-    const received: number[] = [];
-    const connected = new Promise<void>((resolve) => {
-      const client = new OfaPriceFeedIpcClient({
-        socketPath: sockPath,
-        onStatus(s) {
-          if (s === "connected") resolve();
-        },
-        onMessage(msg) {
-          if (msg.kind === "price_delta") {
-            const r = graph.applyBlockPriceDelta(msg);
-            received.push(r.applied);
-          }
-        },
-      });
-      client.start();
-      // Store cleanup on server test scope
-      (server as unknown as { _testClient: OfaPriceFeedIpcClient })._testClient = client;
-    });
-    await connected;
-
-    const prevQuoted = new Map<string, { amountIn: bigint; amountOut: bigint }>([
-      ["poolB:usdc->weth", { amountIn: 3_000_000_000n, amountOut: 999_500_000_000_000_000n }],
-    ]);
-    const currentRows = new Map([
-      [
-        "poolB:usdc->weth",
-        { status: "quoted", amountIn: 3_000_000_000n, amountOut: 1_010_000_000_000_000_000n },
-      ],
-    ]);
-    const delta = buildPriceDeltaMessage({
-      sourceBlock: 26_591_001,
-      sourceBlockHash: "0x" + "cd".repeat(32),
-      generation: 1,
-      prevQuoted,
-      currentRows,
-    });
-    assert(delta !== null);
-    assert.equal(server.broadcast(delta), 1);
-
-    // Wait briefly for Unix socket delivery
-    const start = Date.now();
-    while (received.length === 0 && Date.now() - start < 2000) {
-      await new Promise((r) => setTimeout(r, 15));
-    }
-    assert.deepEqual(received, [1]);
-    assert.equal(graph.currentSourceBlock, 26_591_001);
-    assert.equal(graph.getQuote("poolB:usdc->weth")?.amountOut, 1_010_000_000_000_000_000n);
-  } finally {
-    const client = (server as unknown as { _testClient?: OfaPriceFeedIpcClient })._testClient;
-    await client?.stop();
-    await server.stop();
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
 test("buildVictimSimCall preserves EIP-7702 authorizationList and accessList verbatim", () => {
-  const tx: OfaPendingTxEvent = {
+  const tx: BackrunPendingTxEvent = {
     source: "mev-blocker",
     receivedAtMs: Date.now(),
     hash: "0x" + "12".repeat(32),
@@ -470,7 +455,7 @@ test("buildVictimSimCall preserves EIP-7702 authorizationList and accessList ver
 });
 
 test("VictimOverlayEvaluator enforces nonce 3-state guard, same-block revert cache, and full Round1->Round2->Overlay->Round3a->Round3b->Wave1+Wave2 flow", async () => {
-  const graph = new ShadowPriceGraph({ items: makeBaseGraphItems(), hopTokensPerStep: 4 });
+  const graph = overlayGraph(makeBaseGraphItems());
   const collector = new MevBlockerWsCollector({
     apiKey: "0x" + "99".repeat(16),
     wsUrl: "wss://searchers.mevblocker.io",
@@ -478,7 +463,7 @@ test("VictimOverlayEvaluator enforces nonce 3-state guard, same-block revert cac
 
   // 1. Test stale nonce (< onChainNonce) -> already_mined_or_replaced
   let rpcCalls = 0;
-  const staleRpc: OfaRpcTransport = {
+  const staleRpc: BackrunRpcTransport = {
     async postSingle() {
       rpcCalls++;
       throw new Error("unexpected");
@@ -492,8 +477,8 @@ test("VictimOverlayEvaluator enforces nonce 3-state guard, same-block revert cac
       );
     },
   };
-  const evalStale = new VictimOverlayEvaluator({ rpc: staleRpc, graph, collector });
-  const baseVictim: OfaPendingTxEvent = {
+  const evalStale = newEvaluator({ rpc: staleRpc, graph, collector });
+  const baseVictim: BackrunPendingTxEvent = {
     source: "mev-blocker",
     receivedAtMs: Date.now(),
     hash: "0x" + "21".repeat(32),
@@ -519,7 +504,7 @@ test("VictimOverlayEvaluator enforces nonce 3-state guard, same-block revert cac
 
   // 3. Test same-block revert negative cache -> 2nd identical revert uses 0 RPC!
   let revertBatchCalls = 0;
-  const revertRpc: OfaRpcTransport = {
+  const revertRpc: BackrunRpcTransport = {
     async postSingle() {
       throw new Error("unexpected");
     },
@@ -532,8 +517,8 @@ test("VictimOverlayEvaluator enforces nonce 3-state guard, same-block revert cac
       );
     },
   };
-  const evalRevert = new VictimOverlayEvaluator({ rpc: revertRpc, graph, collector });
-  const revTx1: OfaPendingTxEvent = {
+  const evalRevert = newEvaluator({ rpc: revertRpc, graph, collector });
+  const revTx1: BackrunPendingTxEvent = {
     ...baseVictim,
     hash: "0x" + "31".repeat(32),
     nonce: "0xa",
@@ -570,7 +555,7 @@ test("VictimOverlayEvaluator enforces nonce 3-state guard, same-block revert cac
   const startupItem = buildStartupBatchItem(compiledProbe, false)!;
   assert(startupItem !== null);
 
-  const mockCompiler: OfaRouteCompiler = {
+  const mockCompiler: BackrunRouteCompiler = {
     executorAddress: EXECUTOR,
     ownerAddress: OWNER,
     executorRuntimeCode: dummyRuntimeCode,
@@ -588,7 +573,7 @@ test("VictimOverlayEvaluator enforces nonce 3-state guard, same-block revert cac
   let singleStep = 0;
   const preOwnerBal = 10_000n * 10n ** 18n;
   const preCoinbaseBal = 0n;
-  const fullRpc: OfaRpcTransport = {
+  const fullRpc: BackrunRpcTransport = {
     async postBatch(reqs: readonly JsonRpcRequest[]): Promise<readonly JsonRpcResponse[]> {
       return reqs.map((r) => {
         if (r.method === "eth_getTransactionCount") return { id: r.id, result: "0xa" };
@@ -640,7 +625,7 @@ test("VictimOverlayEvaluator enforces nonce 3-state guard, same-block revert cac
       }
       if (singleStep === 3 || singleStep === 5) {
         // Round 3b final verification (Wave 1 or Wave 2): assert non-zero coinbase sentinel!
-        assert.equal(blockState.blockOverrides.feeRecipient?.toLowerCase(), OFA_COINBASE_SENTINEL);
+        assert.equal(blockState.blockOverrides.feeRecipient?.toLowerCase(), BACKRUN_COINBASE_SENTINEL);
         const gross = singleStep === 3 ? 40_000_000_000_000_000n : 48_000_000_000_000_000n;
         const gasUsed = 240_000n;
         const baseFee = SAMPLE_HEAD.baseFeePerGas; // gasUsed == gasLimit/2 -> nextBaseFee == baseFee
@@ -716,7 +701,7 @@ test("VictimOverlayEvaluator enforces nonce 3-state guard, same-block revert cac
   });
 
   const emittedWaves: number[] = [];
-  const evaluator = new VictimOverlayEvaluator({
+  const evaluator = newEvaluator({
     rpc: fullRpc,
     graph,
     collector,
@@ -876,7 +861,7 @@ function makeEdge(input: {
   tokenIn: string;
   tokenOut: string;
   selector?: string;
-}): ShadowGraphInitEdge["edge"] {
+}): GraphItem["edge"] {
   const poolId = input.poolId ?? null;
   return {
     edgeId: input.edgeId,
@@ -916,7 +901,7 @@ test("Multi-asset non-WETH flashloan cycle (USDC->USDT->USDC) executes end-to-en
       quote: { amountIn: 3_000_000_000n, amountOut: 2_997_000_000n },
     },
   ];
-  const graph = new ShadowPriceGraph({ items, sourceBlock: 26_591_000 });
+  const graph = overlayGraph(items);
   graph.setDefaultFundingTokens([WETH, USDC]);
 
   // Verify valuation conversion round-trip: 1 WETH <-> 3000 USDC
@@ -931,7 +916,7 @@ test("Multi-asset non-WETH flashloan cycle (USDC->USDT->USDC) executes end-to-en
   );
   const startupItem = buildStartupBatchItem(compiledProbe, false)!;
 
-  const multiAssetCompiler: OfaRouteCompiler = {
+  const multiAssetCompiler: BackrunRouteCompiler = {
     executorAddress: EXECUTOR,
     ownerAddress: OWNER,
     supportedFundingTokens: [WETH, USDC],
@@ -951,7 +936,7 @@ test("Multi-asset non-WETH flashloan cycle (USDC->USDT->USDC) executes end-to-en
   let step = 0;
   const baseFee = SAMPLE_HEAD.baseFeePerGas;
   const preOwnerBal = 10_000n * 10n ** 18n;
-  const mockRpc: OfaRpcTransport = {
+  const mockRpc: BackrunRpcTransport = {
     async postBatch(reqs) {
       return reqs.map((r) =>
         r.method === "eth_getTransactionCount"
@@ -1019,7 +1004,7 @@ test("Multi-asset non-WETH flashloan cycle (USDC->USDT->USDC) executes end-to-en
   };
 
   const waves: Array<{ profitToken?: string; bribeMode?: string; maxPriorityFeePerGas?: bigint; net: bigint }> = [];
-  const evaluator = new VictimOverlayEvaluator({
+  const evaluator = newEvaluator({
     rpc: mockRpc,
     graph,
     routeCompiler: multiAssetCompiler,
@@ -1067,64 +1052,6 @@ test("Multi-asset non-WETH flashloan cycle (USDC->USDT->USDC) executes end-to-en
   assert(waves[0]!.net >= 1_000_000_000_000_000n);
 });
 
-test("catchUpShadowGraphByLogs halves eth_getLogs ranges on provider error and updates ShadowPriceGraph quotes", async () => {
-  const items: ShadowGraphInitEdge[] = [
-    {
-      edge: makeEdge({ edgeId: "poolA:weth->usdc", poolAddress: POOL_A, tokenIn: WETH, tokenOut: USDC }),
-      quote: { amountIn: 10n ** 18n, amountOut: 3_000_000_000n },
-    },
-  ];
-  const graph = new ShadowPriceGraph({ items, sourceBlock: 100, sourceBlockHash: "0x" + "11".repeat(32) });
-  const compiledProbe = compileStartupPrefix(
-    { amount: 10n ** 18n, legs: [{ tokenIn: WETH, tokenOut: USDC, program: "0x0100" }] },
-    EXECUTOR,
-  );
-  const startupItem = buildStartupBatchItem(compiledProbe, false)!;
-  const compiler: OfaRouteCompiler = {
-    executorAddress: EXECUTOR,
-    ownerAddress: OWNER,
-    compileQuoteProbeItem: (eid) => (eid === "poolA:weth->usdc" ? startupItem : null),
-    compileCycleExecution: () => null,
-  };
-
-  let logCalls = 0;
-  const rpc: OfaRpcTransport = {
-    async postBatch() {
-      return [];
-    },
-    async postSingle(req) {
-      if (req.method === "eth_getLogs") {
-        logCalls++;
-        const p = req.params[0] as { fromBlock: string; toBlock: string };
-        const from = Number(BigInt(p.fromBlock));
-        const to = Number(BigInt(p.toBlock));
-        if (to - from >= 2) {
-          return { id: req.id, error: { code: -32005, message: "query returned more than 10000 results" } };
-        }
-        return { id: req.id, result: [{ address: POOL_A, topics: [], data: "0x" }] };
-      }
-      return {
-        id: req.id,
-        result: [{ calls: [{ status: "0x1", returnData: encodeMockStartupBatchOk(10n ** 18n, 3_200_000_000n) }] }],
-      };
-    },
-  };
-
-  const res = await catchUpShadowGraphByLogs({
-    rpc,
-    graph,
-    compiler,
-    fromBlock: 100,
-    toBlock: 104,
-    toBlockHash: "0x" + "22".repeat(32),
-  });
-  assert(logCalls >= 3, "expected adaptive halving on eth_getLogs error");
-  assert.equal(res.blocksScanned, 4);
-  assert.equal(res.appliedQuotes, 1);
-  assert.equal(graph.currentSourceBlock, 104);
-  assert.equal(graph.getQuote("poolA:weth->usdc")?.amountOut, 3_200_000_000n);
-});
-
 test("v3.1 Gate 2-1: Multi-candidate Top-4 selection evaluates deeper Cycle #2 instead of breaking at shallow Cycle #1, chunking >4 items safely", async () => {
   const POOL_SHALLOW_CLOSE = "0x8111111111111111111111111111111111111111";
   const POOL_DEEP_CLOSE = "0x8222222222222222222222222222222222222222";
@@ -1144,7 +1071,7 @@ test("v3.1 Gate 2-1: Multi-candidate Top-4 selection evaluates deeper Cycle #2 i
       quote: { amountIn: 3_000_000_000n, amountOut: 1_001_000_000_000_000_000n },
     },
   ];
-  const graph = new ShadowPriceGraph({ items, sourceBlock: 26_591_000, sourceBlockHash: SAMPLE_HEAD.hash });
+  const graph = overlayGraph(items);
   const compiledProbe = compileStartupPrefix(
     { amount: 10n ** 18n, legs: [{ tokenIn: WETH, tokenOut: USDC, program: "0x0100" }] },
     EXECUTOR,
@@ -1155,7 +1082,7 @@ test("v3.1 Gate 2-1: Multi-candidate Top-4 selection evaluates deeper Cycle #2 i
   const v3DummyCode = "0x6000" + BOTVM_V2_NATIVE_SWEEP_MAGIC_HEX + BOTVM_V3_FAST_OPCODES_MAGIC_HEX;
 
   const compiledCycles = new Set<string>();
-  const compiler: OfaRouteCompiler = {
+  const compiler: BackrunRouteCompiler = {
     executorAddress: EXECUTOR,
     ownerAddress: OWNER,
     executorRuntimeCode: v3DummyCode,
@@ -1174,7 +1101,7 @@ test("v3.1 Gate 2-1: Multi-candidate Top-4 selection evaluates deeper Cycle #2 i
   };
 
   let solverBatchCalls = 0;
-  const rpc: OfaRpcTransport = {
+  const rpc: BackrunRpcTransport = {
     async postBatch(reqs) {
       return reqs.map((r) =>
         r.method === "eth_getTransactionCount"
@@ -1192,7 +1119,7 @@ test("v3.1 Gate 2-1: Multi-candidate Top-4 selection evaluates deeper Cycle #2 i
           result: [{ calls: [{ status: "0x1" }, { status: "0x1", returnData: encodeMockStartupBatchOk(10n ** 18n, 3_300_000_000n) }] }],
         };
       }
-      // Round 3a SolverBatchProbe (2 calls: victim + solverBatch, feeRecipient = OFA_COINBASE_SENTINEL)
+      // Round 3a SolverBatchProbe (2 calls: victim + solverBatch, feeRecipient = BACKRUN_COINBASE_SENTINEL)
       if (bState.calls.length === 2 && bState.blockOverrides.feeRecipient) {
         solverBatchCalls++;
         // Verify chunking: 2 cycles * 6 grid points = 12 trials -> 3 calls of <=4 items each!
@@ -1259,7 +1186,7 @@ test("v3.1 Gate 2-1: Multi-candidate Top-4 selection evaluates deeper Cycle #2 i
     },
   };
 
-  const evaluator = new VictimOverlayEvaluator({
+  const evaluator = newEvaluator({
     rpc,
     graph,
     routeCompiler: compiler,
@@ -1643,141 +1570,6 @@ test("v3.1 Gate 2-4: Small wallet (0.001572 ETH) signs non-WETH wave safely via 
   assert.equal(spikeRes.rejectedReason, "wallet_gas_reserve_insufficient");
 });
 
-test("v3.1 Gate 2-5, 2-6 & 2-7: Reorg orphan-union recovery, oracle extra-touch trigger, and --replay-tx CLI mode", async () => {
-  const POOL_ORPHAN = "0x7111111111111111111111111111111111111111";
-  const POOL_NEW_BRANCH = "0x7222222222222222222222222222222222222222";
-  const ORACLE_FEED = "0x7333333333333333333333333333333333333333";
-  const POOL_VAULT = "0x7444444444444444444444444444444444444444";
-
-  const hash100 = "0x" + "a0".repeat(32);
-  const hash101Orphan = "0x" + "a1".repeat(32);
-  const hash101Canon = "0x" + "b1".repeat(32);
-
-  const items: ShadowGraphInitEdge[] = [
-    {
-      edge: makeEdge({ edgeId: "orphan:weth->usdc", poolAddress: POOL_ORPHAN, tokenIn: WETH, tokenOut: USDC }),
-      quote: { amountIn: 10n ** 18n, amountOut: 3_000_000_000n },
-    },
-    {
-      edge: makeEdge({ edgeId: "newbranch:weth->usdc", poolAddress: POOL_NEW_BRANCH, tokenIn: WETH, tokenOut: USDC }),
-      quote: { amountIn: 10n ** 18n, amountOut: 3_000_000_000n },
-    },
-    {
-      edge: makeEdge({ edgeId: "vault:weth->usdc", poolAddress: POOL_VAULT, tokenIn: WETH, tokenOut: USDC, selector: "0x2d59d767" }),
-      quote: { amountIn: 10n ** 18n, amountOut: 3_000_000_000n },
-    },
-  ];
-  const graph = new ShadowPriceGraph({ items, sourceBlock: 100, sourceBlockHash: hash100 });
-
-  // Gate 2-6: Register verified oracle touch binding and confirm both victim-sim and block-advance trigger vault edge!
-  const addedTouches = graph.registerExtraPoolTouches(
-    new Map([["vault:weth->usdc", [{ poolAddress: ORACLE_FEED, poolId: null }]]]),
-  );
-  assert.equal(addedTouches, 1);
-  const oracleImpactVictim = graph.classifyTouchedEdgesFromLogs([{ address: ORACLE_FEED, topics: [], data: "0x" }], "victim-sim");
-  const oracleImpactBlock = graph.classifyTouchedEdgesFromLogs([{ address: ORACLE_FEED, topics: [], data: "0x" }], "block-advance");
-  assert.deepEqual(oracleImpactVictim.oracleTriggeredEdgeIds, ["vault:weth->usdc"]);
-  assert.deepEqual(oracleImpactBlock.triggeredEdgeIds, ["vault:weth->usdc"]);
-
-  // Apply orphan block 101A that modified `orphan:weth->usdc` to an outlier price 9999 USDC
-  graph.applyBlockPriceDelta(
-    {
-      kind: "price_delta",
-      sourceBlock: 101,
-      sourceBlockHash: hash101Orphan,
-      generation: 101,
-      timestampMs: Date.now(),
-      entries: [{ edgeId: "orphan:weth->usdc", amountIn: (10n ** 18n).toString(), amountOut: "9999000000", status: "quoted" }],
-    },
-    { parentHash: hash100, dirtyEdgeIds: ["orphan:weth->usdc"] },
-  );
-  assert.equal(graph.getQuote("orphan:weth->usdc")?.amountOut, 9_999_000_000n);
-
-  // Now canonical chain reorgs 101A -> 101B where ONLY `POOL_NEW_BRANCH` has logs (NO logs for POOL_ORPHAN!).
-  const probedEdgeIds: string[] = [];
-  const makeProbeFor = (tag: number) => {
-    const comp = compileStartupPrefix(
-      { amount: BigInt(tag) + 10n ** 18n, legs: [{ tokenIn: WETH, tokenOut: USDC, program: "0x0100" }] },
-      EXECUTOR,
-    );
-    return buildStartupBatchItem(comp, false)!;
-  };
-  const probeOrphan = makeProbeFor(1);
-  const probeNew = makeProbeFor(2);
-  const compiler: OfaRouteCompiler = {
-    executorAddress: EXECUTOR,
-    ownerAddress: OWNER,
-    compileQuoteProbeItem(eid) {
-      probedEdgeIds.push(eid);
-      return eid === "orphan:weth->usdc" ? probeOrphan : eid === "newbranch:weth->usdc" ? probeNew : null;
-    },
-    compileCycleExecution: () => null,
-  };
-
-  const reorgRpc: OfaRpcTransport = {
-    async postBatch() {
-      return [];
-    },
-    async postSingle(req) {
-      if (req.method === "eth_getBlockByNumber") {
-        const blkHex = String(req.params[0]);
-        if (blkHex === "0x64") return { id: req.id, result: { hash: hash100, parentHash: "0x" + "99".repeat(32) } };
-        if (blkHex === "0x65") return { id: req.id, result: { hash: hash101Canon, parentHash: hash100 } };
-      }
-      if (req.method === "eth_getLogs") {
-        // Canonical block 101B ONLY touched POOL_NEW_BRANCH!
-        return { id: req.id, result: [{ address: POOL_NEW_BRANCH, topics: [], data: "0x" }] };
-      }
-      // StartupPrefixBatchProbe returns clean canonical quote 3010 USDC for BOTH re-probed edges (ordered matching probedEdgeIds)!
-      const magic = 0xba7c0001n;
-      const buildItem = (seedAmt: bigint) => {
-        const r0 = packU256(1n) + packU256(seedAmt) + packU256(seedAmt) + packU256(seedAmt);
-        const r1 = packU256(0n) + packU256(seedAmt) + packU256(3_010_000_000n) + packU256(seedAmt);
-        const body = packU256(magic) + packU256(1n) + packU256(150_000n) + packU256(2n) + r0 + r1;
-        return packU256(BigInt(body.length / 2)) + body;
-      };
-      const itemsHex = probedEdgeIds
-        .slice(-2)
-        .map((eid) => buildItem(eid === "orphan:weth->usdc" ? 1n + 10n ** 18n : 2n + 10n ** 18n))
-        .join("");
-      return {
-        id: req.id,
-        result: [{ calls: [{ status: "0x1", returnData: "0x" + packU256(2n) + itemsHex }] }],
-      };
-    },
-  };
-
-  const catchupRes = await catchUpShadowGraphByLogs({
-    rpc: reorgRpc,
-    graph,
-    compiler,
-    fromBlock: 101,
-    fromBlockHash: hash101Orphan,
-    toBlock: 101,
-    toBlockHash: hash101Canon,
-    toParentHash: hash100,
-  });
-
-  assert.equal(catchupRes.reorgDetected, true, "must detect same-height 101A -> 101B reorg");
-  assert.equal(catchupRes.orphanedEdgesRecovered, 1, "must recover orphaned pool dirty edge");
-  assert.ok(probedEdgeIds.includes("orphan:weth->usdc"), "orphan pool MUST be re-probed via union recovery");
-  assert.ok(probedEdgeIds.includes("newbranch:weth->usdc"), "new-branch pool MUST be probed");
-  assert.equal(graph.getQuote("orphan:weth->usdc")?.amountOut, 3_010_000_000n, "orphan dirty price 9999 must be healed to canonical 3010");
-  assert.equal(graph.currentSourceBlockHash, hash101Canon);
-
-  // Gate 2-7: --replay-tx CLI arg parsing requires NO MEV_BLOCKER_KEY and forces dryRun=true / allowLiveSubmission=false
-  const replayCfg = parseOfaCliArgs(
-    ["--rpc-url", "http://127.0.0.1:8545", "--replay-tx", "0x" + "cc".repeat(32), "--live"],
-    { OFA_ALLOW_LIVE_SUBMISSION: "1", SEARCHER_DRY_RUN: "0" },
-  );
-  assert.equal(replayCfg.replayTxHash, "0x" + "cc".repeat(32));
-  assert.equal(replayCfg.dryRun, true, "--replay-tx must always force dryRun=true");
-  assert.equal(replayCfg.allowLiveSubmission, false, "--replay-tx must never allow live broadcast");
-  assert.equal(replayCfg.ipcSocketPath, undefined, "standalone CLI must leave ipcSocketPath disabled by default");
-  assert.equal(replayCfg.maxCatchupBlocks, 15_600, "default maxCatchupBlocks must align with 15,600 launch window");
-  assert.equal(replayCfg.targetBlockSpan, 2, "default targetBlockSpan must cover targetBlock and targetBlock + 1");
-});
-
 test("shared runFinalSimWithLowering: single-lowered vs async Wave 1 + zero-guesswork real-gas rescue", async () => {
   const dummyPlan = {} as Parameters<typeof runFinalSimWithLowering>[0]["plan"];
   const unloweredBase = {
@@ -1972,177 +1764,207 @@ test("MevBlockerExecutor targetBlockSpan=2 submits targetBlock & targetBlock+1 i
   assert.equal(tx1.maxFeePerGas, 1_125_000_000n, "targetBlock+1 must price in worst-case EIP-1559 +12.5% baseFee");
 });
 
-test("catchUpShadowGraphByLogs: perBlockRefreshEdgeIds forced refresh, drained quote eviction, and atomic price checkpoint round-trip", async () => {
-  const POOL_TIMED = "0x3333333333333333333333333333333333333331";
-  const POOL_DRAINED = "0x3333333333333333333333333333333333333332";
-  const hash200 = "0x" + "20".repeat(32);
-  const hash201 = "0x" + "21".repeat(32);
 
-  const items: ShadowGraphInitEdge[] = [
-    {
-      edge: makeEdge({ edgeId: "timed:weth->usdc", poolAddress: POOL_TIMED, tokenIn: WETH, tokenOut: USDC }),
-      quote: { amountIn: 10n ** 18n, amountOut: 3_000_000_000n },
-    },
-    {
-      edge: makeEdge({ edgeId: "drained:weth->usdc", poolAddress: POOL_DRAINED, tokenIn: WETH, tokenOut: USDC }),
-      quote: { amountIn: 10n ** 18n, amountOut: 3_000_000_000n },
-    },
+// ---------------------------------------------------------------------------
+// Unified backrun (victim trigger on the BlockScan runtime)
+// ---------------------------------------------------------------------------
+
+const TB = "0x00000000000000000000000000000000000000b1";
+const TC = "0x00000000000000000000000000000000000000c1";
+const TD = "0x00000000000000000000000000000000000000d1";
+const E18 = 10n ** 18n;
+const bpsRate = (bps: number) => (E18 * BigInt(10_000 + bps)) / 10_000n;
+function caseItem(edgeId: string, pool: string, tokenIn: string, tokenOut: string, bps: number,
+  extra: Partial<GraphItem["edge"]> = {}): GraphItem {
+  return {
+    edge: { edgeId, poolAddress: pool, instanceKey: pool, tokenIn, tokenOut, leavesStandingPosition: false, ...extra },
+    quote: { amountIn: E18, amountOut: bpsRate(bps) },
+  };
+}
+const PV = "0x1000000000000000000000000000000000000001";
+const P1 = "0x1000000000000000000000000000000000000002";
+const P2 = "0x1000000000000000000000000000000000000003";
+const P3 = "0x1000000000000000000000000000000000000004";
+const PR = "0x1000000000000000000000000000000000000005";
+/** 4-hop W->B->C->D->W at -15 bps; the existing spread sits on C->D (+40 bps), away from the victim pool. */
+function caseCItems(refWethToC = -60): GraphItem[] {
+  return [
+    caseItem("V:W>B", PV, WETH, TB, -45),
+    caseItem("V:B>W", PV, TB, WETH, -60),
+    caseItem("P1:B>C", P1, TB, TC, -5),
+    caseItem("P1:C>B", P1, TC, TB, -35),
+    caseItem("P2:C>D", P2, TC, TD, 40),
+    caseItem("P2:D>C", P2, TD, TC, -80),
+    caseItem("P3:D>W", P3, TD, WETH, -5),
+    caseItem("P3:W>D", P3, WETH, TD, -60),
+    caseItem("R:W>C", PR, WETH, TC, refWethToC),
+    caseItem("R:C>W", PR, TC, WETH, -60),
   ];
-  const graph = new ShadowPriceGraph({
-    items,
-    perBlockRefreshEdgeIds: ["timed:weth->usdc"],
-    sourceBlock: 200,
-    sourceBlockHash: hash200,
-  });
+}
 
-  const makeProbe = (tag: number) =>
-    buildStartupBatchItem(
-      compileStartupPrefix(
-        { amount: BigInt(tag) + 10n ** 18n, legs: [{ tokenIn: WETH, tokenOut: USDC, program: "0x0100" }] },
-        EXECUTOR,
-      ),
-      false,
-    )!;
-  const pTimed = makeProbe(1);
-  const pDrained = makeProbe(2);
-  const probed: string[] = [];
-  const compiler: OfaRouteCompiler = {
-    executorAddress: EXECUTOR,
-    ownerAddress: OWNER,
-    compileQuoteProbeItem(eid) {
-      probed.push(eid);
-      return eid === "timed:weth->usdc" ? pTimed : eid === "drained:weth->usdc" ? pDrained : null;
-    },
-    compileCycleExecution: () => null,
-  };
-
-  const rpc: OfaRpcTransport = {
-    async postBatch() {
-      return [];
-    },
-    async postSingle(req) {
-      if (req.method === "eth_getLogs") {
-        // Note: NO logs emitted for POOL_TIMED! Only POOL_DRAINED emitted a log!
-        return { id: req.id, result: [{ address: POOL_DRAINED, topics: [], data: "0x" }] };
+test("classifyVictimLogs uses the shared BlockScan resolver: physical hits first, dependencies second, non-routable dropped", () => {
+  const calls: Array<{ address: string; block: { number: number; hash: string } }> = [];
+  const resolver = Object.assign(
+    ((observation: { address?: string; target?: string }, block: { number: number; hash: string }, _count?: unknown,
+      physical?: (ids: readonly string[]) => void) => {
+      const address = (observation.address ?? observation.target)!;
+      calls.push({ address, block });
+      if (address === POOL_A) {
+        physical?.(["poolA:weth->usdc", "poolA:unquoted"]);
+        return ["poolA:weth->usdc", "poolA:unquoted", "tectonic:weth->usdc"];
       }
-      const magic = 0xba7c0001n;
-      const itemsHex = probed
-        .map((eid) => {
-          if (eid === "timed:weth->usdc") {
-            const seed = 1n + 10n ** 18n;
-            const r0 = packU256(1n) + packU256(seed) + packU256(seed) + packU256(seed);
-            const r1 = packU256(0n) + packU256(seed) + packU256(3_050_000_000n) + packU256(seed);
-            const body = packU256(magic) + packU256(1n) + packU256(120_000n) + packU256(2n) + r0 + r1;
-            return packU256(BigInt(body.length / 2)) + body;
-          }
-          // POOL_DRAINED reverts (`ok = 0`)!
-          const body = packU256(magic) + packU256(0n) + packU256(80_000n) + packU256(0n);
-          return packU256(BigInt(body.length / 2)) + body;
-        })
-        .join("");
-      return {
-        id: req.id,
-        result: [{ calls: [{ status: "0x1", returnData: "0x" + packU256(BigInt(probed.length)) + itemsHex }] }],
-      };
-    },
-  };
-
-  const res = await catchUpShadowGraphByLogs({
-    rpc,
-    graph,
-    compiler,
-    fromBlock: 200,
-    fromBlockHash: hash200,
-    toBlock: 201,
-    toBlockHash: hash201,
-    toParentHash: hash200,
+      if (address === ORACLE_FEED) return ["tectonic:weth->usdc"];
+      return [];
+    }) as never,
+    {},
+  );
+  const routable = new Set(["poolA:weth->usdc", "tectonic:weth->usdc"]);
+  const impact = classifyVictimLogs({
+    resolver,
+    source: { number: 7, hash: "0x" + "AB".repeat(32) },
+    logs: [
+      { address: POOL_A.toUpperCase().replace("0X", "0x"), topics: ["0x01"], data: "0x" },
+      { address: ORACLE_FEED, topics: [], data: "0x" },
+      { address: "not-an-address" },
+    ],
+    isRoutable: (id) => routable.has(id),
   });
-
-  assert.equal(res.perBlockRefreshed, 1, "perBlockRefreshEdgeIds must be merged even with 0 logs for that pool");
-  assert.equal(res.appliedQuotes, 1);
-  assert.equal(res.removedQuotes, 1, "reverted/drained pool must explicitly evict its stale quote");
-  assert.equal(graph.getQuote("timed:weth->usdc")?.amountOut, 3_050_000_000n);
-  assert.equal(graph.getQuote("drained:weth->usdc"), undefined, "stale quote of drained pool must be removed");
-
-  // Atomic gzipped cross-live checkpoint round-trip
-  const dir = mkdtempSync(join(tmpdir(), "ofa-ckpt-"));
-  try {
-    const ckptPath = join(dir, "ofa-price-checkpoint.json.gz");
-    const saved = graph.savePriceCheckpoint({
-      filePath: ckptPath,
-      acceptanceAnchorBlock: 190,
-      sqlInputSha256: "abc123",
-    });
-    assert.equal(saved.savedQuotes, 1);
-    assert.equal(saved.sourceBlock, 201);
-    const loaded = ShadowPriceGraph.readPriceCheckpoint(ckptPath);
-    assert.ok(loaded);
-    assert.equal(loaded.sourceBlock, 201);
-    assert.equal(loaded.sourceBlockHash, hash201);
-    assert.equal(loaded.sqlInputSha256, "abc123");
-    assert.deepEqual(loaded.quotes, [["timed:weth->usdc", (1n + 10n ** 18n).toString(), "3050000000"]]);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  assert.deepEqual(impact.directPhysicalEdgeIds, ["poolA:weth->usdc"]);
+  assert.deepEqual(impact.dependencyEdgeIds, ["tectonic:weth->usdc"]);
+  assert.deepEqual(impact.triggeredEdgeIds, ["poolA:weth->usdc", "tectonic:weth->usdc"]);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0]!.address, POOL_A);
+  assert.equal(calls[0]!.block.hash, "0x" + "ab".repeat(32));
 });
 
-test("ShadowPriceGraph classifyTouchedEdgesFromLogs: ERC-20 Transfer endpoint parity, ERC-721 exclusion, and unquoted pool wake-up", () => {
-  const POOL_DONATED = "0x4444444444444444444444444444444444444441";
-  const POOL_EMPTY = "0x4444444444444444444444444444444444444442";
-  const SINGLETON_V4 = "0x000000000004444c5dc75cb358380d2e3de08a90";
-  const DONOR = "0x9999999999999999999999999999999999999991";
-  const TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
-  const padAddr = (a: string) => `0x${"0".repeat(24)}${a.slice(2).toLowerCase()}`;
+test("BackrunOverlayGraph follows BlockScan pricing publications: initial, unchanged, delta and removed rows", () => {
+  const graph = new BackrunOverlayGraph();
+  const items = makeBaseGraphItems();
+  const first = testPublication(items);
+  assert.equal(graph.applyPricing(first).mode, "initial");
+  assert.equal(graph.quotedEdgeCount, items.length);
+  assert.equal(graph.applyPricing(first).mode, "unchanged");
+  // A different edge array (topology publication) rebuilds the session.
+  assert.equal(graph.applyPricing(testPublication(items)).mode, "rebuild");
 
-  const graph = new ShadowPriceGraph({
-    items: [
-      {
-        edge: makeEdge({ edgeId: "donated:weth->usdc", poolAddress: POOL_DONATED, tokenIn: WETH, tokenOut: USDC }),
-        quote: { amountIn: 10n ** 18n, amountOut: 3_000_000_000n },
-      },
-      {
-        edge: makeEdge({ edgeId: "empty:weth->usdc", poolAddress: POOL_EMPTY, tokenIn: WETH, tokenOut: USDC }),
-        // Unquoted at anchor!
-      },
-      {
-        edge: makeEdge({
-          edgeId: "v4:weth->usdc",
-          poolAddress: SINGLETON_V4,
-          poolId: "0x" + "11".repeat(32),
-          tokenIn: WETH,
-          tokenOut: USDC,
-        }),
-        quote: { amountIn: 10n ** 18n, amountOut: 3_000_000_000n },
-      },
-    ],
+  // Same frozen edge array is required for delta mode; rebuild otherwise.
+  const pub = testPublication(items);
+  const graph2 = new BackrunOverlayGraph();
+  graph2.applyPricing(pub);
+  const rows = new Map((pub.effectiveMids!.rows as Map<string, EffectiveMidRow>));
+  const moved = rows.get("poolB:usdc->weth")!;
+  rows.set("poolB:usdc->weth", { ...moved, amountOut: 1_060_000_000_000_000_000n, effectiveMid: 1.06e18 / 3e9 });
+  rows.delete("tectonic:weth->usdc");
+  const next = { ...pub, effectiveMids: { ...pub.effectiveMids!, rows } } as BlockScanStateSnapshot;
+  const delta = graph2.applyPricing(next);
+  assert.equal(delta.mode, "delta");
+  assert.equal(delta.applied, 1);
+  assert.equal(delta.removed, 1);
+  assert.equal(graph2.getQuote("tectonic:weth->usdc"), undefined);
+  assert.equal(graph2.getQuote("poolB:usdc->weth")?.amountOut, 1_060_000_000_000_000_000n);
+
+  // The Rust session sees the new base price: poolA (3000) -> poolB (now 1.06 WETH) closes.
+  const found = graph2.enumerateWithPostVictimOverlay(
+    [{ edgeId: "poolA:weth->usdc", amountIn: E18, amountOut: 3_000_000_000n }],
+    { fundingTokens: [WETH], minSpreadBps: 5 },
+  );
+  assert(found.candidates.some((c) => c.edgeIds.join(",") === "poolA:weth->usdc,poolB:usdc->weth"));
+});
+
+test("Endpoint seeds find a 4-hop cycle whose spread sits away from the victim edge (victim edge itself still negative)", () => {
+  const graph = overlayGraph(caseCItems());
+  const victim = [{ edgeId: "V:W>B", amountIn: E18, amountOut: bpsRate(-10) }];
+  const withoutEndpoints = graph.enumerateWithPostVictimOverlay(victim, {
+    fundingTokens: [WETH], endpointSignalsPerToken: 0, minSpreadBps: 1,
   });
+  assert.equal(withoutEndpoints.candidates.length, 0, "victim-local pairs alone cannot see this cycle");
+  const withEndpoints = graph.enumerateWithPostVictimOverlay(victim, { fundingTokens: [WETH], minSpreadBps: 1 });
+  assert(withEndpoints.endpointSignalPairs > 0);
+  assert.equal(withEndpoints.candidates[0]?.edgeIds.join(","), "V:W>B,P1:B>C,P2:C>D,P3:D>W");
+  assert(withEndpoints.candidates[0]!.spreadBps > 15 && withEndpoints.candidates[0]!.spreadBps < 25);
+  // Base graph untouched: without the victim impact the same cycle is not profitable.
+  const base = graph.enumerateWithPostVictimOverlay(
+    [{ edgeId: "V:W>B", amountIn: E18, amountOut: bpsRate(-45) }],
+    { fundingTokens: [WETH], minSpreadBps: 1 },
+  );
+  assert.equal(base.candidates.length, 0);
+});
 
-  // 1. Direct ERC-20 Transfer into POOL_DONATED (0 logs from pool itself) triggers via shared observePoolLegRefresh
-  const dataU256 = "0x" + "0".repeat(63) + "1";
-  const erc20Log = { address: USDC, topics: [TRANSFER_TOPIC, padAddr(DONOR), padAddr(POOL_DONATED)], data: dataU256 };
-  assert.deepEqual(graph.classifyTouchedEdgesFromLogs([erc20Log], "block-advance").directPhysicalEdgeIds, [
-    "donated:weth->usdc",
-  ]);
-  assert.deepEqual(graph.classifyTouchedEdgesFromLogs([erc20Log], "victim-sim").directPhysicalEdgeIds, [
-    "donated:weth->usdc",
-  ]);
+test("Cycles that do not traverse a victim-updated edge are never returned to the backrun stage", () => {
+  // R:W>C at -10 bps creates a standalone W->C->D->W (+25 bps) BlockScan cycle.
+  const graph = overlayGraph(caseCItems(-10));
+  const victim = [{ edgeId: "V:W>B", amountIn: E18, amountOut: bpsRate(-10) }];
+  const r = graph.enumerateWithPostVictimOverlay(victim, { fundingTokens: [WETH], minSpreadBps: 1 });
+  assert(r.rejectedWithoutOverlayEdge > 0);
+  for (const c of r.candidates) assert(c.edgeIds.includes("V:W>B"), `standalone cycle leaked: ${c.edgeIds.join(",")}`);
+  const unfiltered = graph.enumerateWithPostVictimOverlay(victim, {
+    fundingTokens: [WETH], minSpreadBps: 1, requireOverlayEdge: false,
+  });
+  assert(unfiltered.candidates.some((c) => !c.edgeIds.includes("V:W>B")));
+});
 
-  // 2. ERC-721 4-topic Transfer must NOT trigger
-  const erc721Log = {
-    address: USDC,
-    topics: [TRANSFER_TOPIC, padAddr(DONOR), padAddr(POOL_DONATED), "0x" + "01".repeat(32)],
-    data: "0x",
+test("Legs sharing an explicit state resource cannot close one cycle (composite pool self-collision)", () => {
+  const items = (shared: boolean): GraphItem[] => [
+    caseItem("meta:W>B", PV, WETH, TB, -5, { resources: shared ? ["res:meta", "res:base"] : ["res:meta"] }),
+    caseItem("base:B>W", P1, TB, WETH, -5, { resources: ["res:base"] }),
+    caseItem("ref:W>B", P2, WETH, TB, -60),
+    caseItem("ref:B>W", P2, TB, WETH, -60),
+  ];
+  const victim = [{ edgeId: "meta:W>B", amountIn: E18, amountOut: bpsRate(80) }];
+  const distinct = overlayGraph(items(false)).enumerateWithPostVictimOverlay(victim, { fundingTokens: [WETH] });
+  assert(distinct.candidates.some((c) => c.edgeIds.join(",") === "meta:W>B,base:B>W"));
+  const shared = overlayGraph(items(true)).enumerateWithPostVictimOverlay(victim, { fundingTokens: [WETH] });
+  assert(!shared.candidates.some((c) => c.edgeIds.includes("meta:W>B") && c.edgeIds.includes("base:B>W")));
+});
+
+test("Credit (lend) legs are routable in the overlay like BlockScan; admission is left to StandingGuard", () => {
+  const items: GraphItem[] = [
+    caseItem("credit:B>W", PV, TB, WETH, -5, { slotKind: "lend", leavesStandingPosition: true }),
+    caseItem("dex:W>B", P1, WETH, TB, -60),
+    caseItem("dex:B>W", P1, TB, WETH, -70),
+  ];
+  const graph = overlayGraph(items);
+  assert.equal(graph.getEdge("credit:B>W")?.conversion, true);
+  assert.equal(graph.getEdge("credit:B>W")?.leavesStandingPosition, true);
+  // Victim dumps B into the DEX pool: buying B there and collateralizing it on credit closes.
+  const r = graph.enumerateWithPostVictimOverlay(
+    [{ edgeId: "dex:W>B", amountIn: E18, amountOut: bpsRate(50) }],
+    { fundingTokens: [WETH], minSpreadBps: 1 },
+  );
+  assert(r.candidates.some((c) => c.edgeIds.join(",") === "dex:W>B,credit:B>W"));
+});
+
+test("loadHistoricalVictim replays only successful earlier txs of the victim's block as prefix", async () => {
+  const victimHash = "0x" + "aa".repeat(32);
+  const okHash = "0x" + "01".repeat(32);
+  const revertedHash = "0x" + "02".repeat(32);
+  const txFields = (hash: string, idx: number) => ({
+    hash, from: VICTIM_FROM, to: ROUTER_TO, input: "0x1234", value: "0x0", gas: "0x5208", nonce: `0x${idx}`,
+    maxFeePerGas: "0x3b9aca00", maxPriorityFeePerGas: "0x0", type: "0x2", blockNumber: "0x64", transactionIndex: `0x${idx}`,
+  });
+  const header = { number: "0x63", hash: "0x" + "63".repeat(32), parentHash: "0x" + "62".repeat(32), timestamp: "0x10",
+    baseFeePerGas: "0x5f5e100", gasLimit: "0x1c9c380", gasUsed: "0xe4e1c0" };
+  const rpc: BackrunRpcTransport = {
+    async postSingle(req) {
+      if (req.method === "eth_getTransactionByHash") return { id: req.id, result: txFields(victimHash, 2) };
+      if (req.method === "eth_getBlockByNumber") return { id: req.id, result: header };
+      throw new Error(`unexpected ${req.method}`);
+    },
+    async postBatch(reqs) {
+      return reqs.map((r) => r.method === "eth_getBlockByNumber"
+        ? { id: r.id, result: { transactions: [txFields(okHash, 0), txFields(revertedHash, 1), txFields(victimHash, 2)] } }
+        : { id: r.id, result: [
+          { transactionHash: okHash, status: "0x1" },
+          { transactionHash: revertedHash, status: "0x0" },
+          { transactionHash: victimHash, status: "0x1" },
+        ] });
+    },
   };
-  assert.deepEqual(graph.classifyTouchedEdgesFromLogs([erc721Log], "block-advance").triggeredEdgeIds, []);
-
-  // 3. ERC-20 Transfer into UniV4 singleton must NOT fan out across all V4 pools
-  const v4TransferLog = { address: USDC, topics: [TRANSFER_TOPIC, padAddr(DONOR), padAddr(SINGLETON_V4)], data: dataU256 };
-  assert.deepEqual(graph.classifyTouchedEdgesFromLogs([v4TransferLog], "block-advance").triggeredEdgeIds, []);
-
-  // 4. Unquoted POOL_EMPTY receiving Transfer wakes up in `block-advance`, but stays skipped in `victim-sim`
-  const emptyLog = { address: USDC, topics: [TRANSFER_TOPIC, padAddr(DONOR), padAddr(POOL_EMPTY)], data: dataU256 };
-  assert.deepEqual(graph.classifyTouchedEdgesFromLogs([emptyLog], "block-advance").directPhysicalEdgeIds, [
-    "empty:weth->usdc",
-  ]);
-  assert.deepEqual(graph.classifyTouchedEdgesFromLogs([emptyLog], "victim-sim").triggeredEdgeIds, []);
+  const victim = await loadHistoricalVictim(rpc, victimHash);
+  assert.equal(victim.minedBlock, 100);
+  assert.equal(victim.txIndex, 2);
+  assert.equal(victim.parentHead.number, 99);
+  assert.deepEqual(victim.blockPrefixTxs.map((t) => t.hash), [okHash]);
+  assert.equal(victim.skippedRevertedPrefixTxs, 1);
+  assert.equal(victim.tx.source, "historical-replay");
 });

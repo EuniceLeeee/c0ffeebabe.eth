@@ -14,7 +14,7 @@ import { computeSubmissionFees } from "../../shared/submission-fees.js";
 import type { BlockScanObservedHeader } from "../blockscan-observed-header.js";
 import { BlockScanSimRejectCache } from "../blockscan-sim-reject-cache.js";
 import { nextBlockBaseFee } from "../ev-evaluator.js";
-import { standingPositionSafetyReject } from "../execution/bundle-router.js";
+import { evaluateStandingGuard } from "../standing-guard.js";
 import type { SimulationResult } from "../simulator/botvm-simulator.js";
 import {
   getStaticLoweringReceipt,
@@ -48,20 +48,17 @@ import {
 import type { StartupPrefixInput } from "../simulator/startup-prefix-program.js";
 import type { ResolvedPlan } from "../solver/solver.js";
 import type { CanonicalSource } from "../venues/adapter-request-program.js";
-import type { CycleFlashRotationCandidate } from "./production-route-compiler.js";
-import type {
-  ObservedLogLike,
-  ShadowPriceGraph,
-  VictimLogImpact,
-} from "./shadow-price-graph.js";
+import type { CycleFlashRotationCandidate } from "./backrun-route-compiler.js";
+import type { BackrunOverlayGraph } from "./backrun-overlay-graph.js";
+import type { ObservedLogLike, VictimLogImpact } from "./victim-touch.js";
 import {
   parseHexQuantity,
   toHexQuantity,
-  type OfaBlockHeader,
-  type OfaCollector,
-  type OfaOverlayCycleCandidate,
-  type OfaPendingTxEvent,
-  type OfaPostVictimEdgeQuote,
+  type BackrunBlockHeader,
+  type BackrunCollector,
+  type BackrunOverlayCycleCandidate,
+  type BackrunPendingTxEvent,
+  type BackrunPostVictimEdgeQuote,
 } from "./types.js";
 
 const WETH_LOWER = ADDR.WETH.toLowerCase();
@@ -75,7 +72,7 @@ const DEFAULT_ROUND3B_TAIL_BUDGET_MS = 350;
  * Non-zero, code-free sentinel feeRecipient used inside mock/fallback Round 3b eth_simulateV1
  * so `block.coinbase` (opcode 0x41) resolves cleanly without aliasing zero address or any participant.
  */
-export const OFA_COINBASE_SENTINEL = "0x000000000000000000000000000000000000c01b";
+export const BACKRUN_COINBASE_SENTINEL = "0x000000000000000000000000000000000000c01b";
 
 const BALANCE_PAIR_OBSERVER = "0x000000000000000000000000000000000000b0b5";
 const BALANCE_PAIR_SENDER = "0x000000000000000000000000000000000000b0b6";
@@ -101,13 +98,13 @@ export interface JsonRpcResponse {
   readonly error?: { readonly code?: number; readonly message?: string; readonly data?: unknown };
 }
 
-export interface OfaRpcTransport {
+export interface BackrunRpcTransport {
   postBatch(requests: readonly JsonRpcRequest[], signal?: AbortSignal): Promise<readonly JsonRpcResponse[]>;
   postSingle(request: JsonRpcRequest, signal?: AbortSignal): Promise<JsonRpcResponse>;
 }
 
 /** Lightweight HTTP JSON-RPC transport with bounded concurrency semaphore + gzip payload support. */
-export function createHttpOfaRpcTransport(rpcUrl: string, maxConcurrency = 16): OfaRpcTransport {
+export function createHttpBackrunRpcTransport(rpcUrl: string, maxConcurrency = 16): BackrunRpcTransport {
   let inFlight = 0;
   const queue: Array<() => void> = [];
   const acquire = async (signal?: AbortSignal): Promise<void> => {
@@ -143,7 +140,7 @@ export function createHttpOfaRpcTransport(rpcUrl: string, maxConcurrency = 16): 
       const res = await fetch(rpcUrl, {
         method: "POST",
         headers: prepared.headers,
-        body: prepared.body,
+        body: prepared.body as unknown as BodyInit,
         signal,
       });
       if (!res.ok) {
@@ -175,7 +172,7 @@ export function createHttpOfaRpcTransport(rpcUrl: string, maxConcurrency = 16): 
  * Pluggable route compiler backed in production by `StrictProductionRuntimeRoot` +
  * `EthSimulateV1Simulator` + BotVM v3 static lowering & multi-start deepest flashloan rotation.
  */
-export interface OfaRouteCompiler {
+export interface BackrunRouteCompiler {
   readonly executorAddress: string;
   readonly ownerAddress: string;
   readonly executorRuntimeCode?: string;
@@ -219,7 +216,7 @@ export interface OfaRouteCompiler {
   } | null;
 }
 
-export interface OfaEvaluatedWave {
+export interface BackrunEvaluatedWave {
   readonly wave: 1 | 2;
   readonly victimTxHash: string;
   readonly targetBlock: number;
@@ -246,7 +243,7 @@ export interface OfaEvaluatedWave {
   readonly evalMs: number;
 }
 
-export type OfaEvaluationOutcome =
+export type BackrunEvaluationOutcome =
   | "already_mined_or_replaced"
   | "known_block_revert_cached"
   | "max_fee_below_next_base_fee"
@@ -264,7 +261,7 @@ export type OfaEvaluationOutcome =
   | "deadline_or_aborted"
   | "rpc_error";
 
-export interface OfaEvaluationDiagnostics {
+export interface BackrunEvaluationDiagnostics {
   readonly cyclesTested: number;
   readonly trialsSimulated: number;
   readonly bestGrossWeth: bigint;
@@ -275,18 +272,18 @@ export interface OfaEvaluationDiagnostics {
   readonly sweepMode?: WethSweepEncodingMode;
 }
 
-export interface OfaEvaluationReport {
+export interface BackrunEvaluationReport {
   readonly victimTxHash: string;
-  readonly outcome: OfaEvaluationOutcome;
+  readonly outcome: BackrunEvaluationOutcome;
   readonly targetBlock: number;
   readonly chainedPriorNonce?: bigint;
   readonly onChainNonce?: bigint;
   readonly impact?: VictimLogImpact;
   readonly probedEdgesCount?: number;
   readonly overlayCandidatesCount?: number;
-  readonly topCandidates?: readonly OfaOverlayCycleCandidate[];
-  readonly winningWave?: OfaEvaluatedWave;
-  readonly diagnostics?: OfaEvaluationDiagnostics;
+  readonly topCandidates?: readonly BackrunOverlayCycleCandidate[];
+  readonly winningWave?: BackrunEvaluatedWave;
+  readonly diagnostics?: BackrunEvaluationDiagnostics;
   readonly timingsMs: {
     readonly total: number;
     readonly round1?: number;
@@ -299,10 +296,17 @@ export interface OfaEvaluationReport {
 }
 
 export interface VictimOverlayEvaluatorOptions {
-  readonly rpc: OfaRpcTransport;
-  readonly graph: ShadowPriceGraph;
-  readonly collector?: Pick<OfaCollector, "recordBlockRevert" | "isKnownBlockRevert" | "getPendingSenderTx">;
-  readonly routeCompiler?: OfaRouteCompiler;
+  readonly rpc: BackrunRpcTransport;
+  readonly graph: BackrunOverlayGraph;
+  /** Shared BlockScan log-to-edge interpretation applied to victim-simulation logs. */
+  readonly classifyVictimLogs: (
+    logs: readonly ObservedLogLike[],
+    source: { readonly number: number; readonly hash: string },
+  ) => VictimLogImpact;
+  /** Credit-live marker; cycles leaving a standing position are admitted only when present. */
+  readonly standingMarkerPath: string;
+  readonly collector?: Pick<BackrunCollector, "recordBlockRevert" | "isKnownBlockRevert" | "getPendingSenderTx">;
+  readonly routeCompiler?: BackrunRouteCompiler;
   readonly simRejectCache?: BlockScanSimRejectCache;
   readonly bribeBps?: number;
   readonly minNetProfitWei?: bigint;
@@ -314,7 +318,7 @@ export interface VictimOverlayEvaluatorOptions {
   readonly round3bTailBudgetMs?: number;
   readonly enableWave2Refine?: boolean;
   readonly getOwnerAvailableEthWei?: () => bigint | null;
-  readonly onWaveReady?: (wave: OfaEvaluatedWave) => Promise<void> | void;
+  readonly onWaveReady?: (wave: BackrunEvaluatedWave) => Promise<void> | void;
 }
 
 /** 6-point log-spaced coarse grid spanning 0.01 WETH (micro swaps) through 64 WETH (whale trades). */
@@ -328,7 +332,7 @@ export const DEFAULT_COARSE_GRID_WETH: readonly bigint[] = [
 ];
 
 /** Computes exact EIP-1559 effective gas price `min(maxFeePerGas, nextBaseFee + maxPriorityFeePerGas)`. */
-export function computeVictimEffectiveGasPrice(tx: OfaPendingTxEvent, nextBaseFee: bigint): bigint {
+export function computeVictimEffectiveGasPrice(tx: BackrunPendingTxEvent, nextBaseFee: bigint): bigint {
   const maxFee = parseHexQuantity(tx.maxFeePerGas ?? tx.gasPrice);
   const maxPrio = parseHexQuantity(tx.maxPriorityFeePerGas) ?? 0n;
   if (maxFee === null || maxFee <= 0n) return nextBaseFee;
@@ -338,7 +342,7 @@ export function computeVictimEffectiveGasPrice(tx: OfaPendingTxEvent, nextBaseFe
 
 /** Builds an `eth_simulateV1` call object preserving EIP-7702 `authorizationList` & `accessList`. */
 export function buildVictimSimCall(
-  tx: OfaPendingTxEvent,
+  tx: BackrunPendingTxEvent,
   options?: { readonly gasPriceHex?: string },
 ): Record<string, unknown> {
   const call: Record<string, unknown> = {
@@ -360,19 +364,21 @@ export function buildVictimSimCall(
 }
 
 /** Builds a canonical `EthSimulateV1PrefixCall` for `EthSimulateV1Simulator` Victim-Overlay mode. */
-export function buildVictimPrefixCall(tx: OfaPendingTxEvent, nextBaseFee: bigint): EthSimulateV1PrefixCall {
+export function buildVictimPrefixCall(tx: BackrunPendingTxEvent, nextBaseFee: bigint): EthSimulateV1PrefixCall {
   const effGasPrice = computeVictimEffectiveGasPrice(tx, nextBaseFee);
   return {
     from: tx.from,
-    to: tx.to,
+    to: tx.to ?? "0x0000000000000000000000000000000000000000",
     data: tx.data,
     value: tx.value || "0x0",
     gas: tx.gas || "0x1000000",
     gasPrice: toHexQuantity(effGasPrice),
     ...(tx.type ? { type: tx.type } : {}),
-    ...(tx.accessList && tx.accessList.length > 0 ? { accessList: tx.accessList } : {}),
+    ...(tx.accessList && tx.accessList.length > 0
+      ? { accessList: tx.accessList }
+      : {}),
     ...(tx.authorizationList && tx.authorizationList.length > 0
-      ? { authorizationList: tx.authorizationList }
+      ? { authorizationList: tx.authorizationList as unknown as readonly Record<string, unknown>[] }
       : {}),
   };
 }
@@ -424,7 +430,7 @@ export class VictimOverlayEvaluator {
   constructor(private readonly opts: VictimOverlayEvaluatorOptions) {
     const bps = opts.bribeBps ?? 9500;
     if (!Number.isInteger(bps) || bps < 0 || bps > 9999) {
-      throw new Error(`OFA bribeBps must be an integer in [0, 9999], got ${bps}`);
+      throw new Error(`backrun bribeBps must be an integer in [0, 9999], got ${bps}`);
     }
     this.bribeBps = BigInt(bps);
     this.minNetProfitWei = opts.minNetProfitWei ?? 1_000_000_000_000n; // 0.000001 ETH (+EV floor aligned with BlockScan)
@@ -439,12 +445,14 @@ export class VictimOverlayEvaluator {
   }
 
   async evaluate(input: {
-    readonly tx: OfaPendingTxEvent;
-    readonly head: OfaBlockHeader;
+    readonly tx: BackrunPendingTxEvent;
+    readonly head: BackrunBlockHeader;
     readonly minedTxHashes?: ReadonlySet<string>;
     readonly skipSenderNonceCheck?: boolean;
+    /** Historical replay only: successful transactions mined before the victim in its block. */
+    readonly blockPrefixTxs?: readonly BackrunPendingTxEvent[];
     readonly signal?: AbortSignal;
-  }): Promise<OfaEvaluationReport> {
+  }): Promise<BackrunEvaluationReport> {
     const startedAt = performance.now();
     const { tx, head } = input;
     const targetBlock = head.number + 1;
@@ -457,7 +465,7 @@ export class VictimOverlayEvaluator {
 
     const deadlineAtMs = Date.now() + this.evalBudgetMs;
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(new Error("OFA eval budget exceeded")), this.evalBudgetMs);
+    const timer = setTimeout(() => controller.abort(new Error("backrun eval budget exceeded")), this.evalBudgetMs);
     const onExternalAbort = () => controller.abort(input.signal?.reason ?? new Error("external abort"));
     input.signal?.addEventListener("abort", onExternalAbort, { once: true });
 
@@ -480,6 +488,14 @@ export class VictimOverlayEvaluator {
     const deferredBackgroundWarmEdges = new Set<string>();
     try {
       // 0. Instant 0-RPC guards
+      if (!tx.to) {
+        return {
+          victimTxHash: tx.hash,
+          outcome: "no_impacted_pools",
+          targetBlock,
+          timingsMs: { total: performance.now() - startedAt },
+        };
+      }
       if (input.minedTxHashes?.has(tx.hash)) {
         return {
           victimTxHash: tx.hash,
@@ -520,8 +536,9 @@ export class VictimOverlayEvaluator {
       // 1. Round 1: Single HTTP Batch [eth_simulateV1(victim), eth_getTransactionCount(from, head.hash)]
       const r1Start = performance.now();
       const txNonce = parseHexQuantity(tx.nonce) ?? 0n;
-      let pendingTxsInChain: OfaPendingTxEvent[] = [tx];
-      let prefixVictimCalls: Record<string, unknown>[] = [buildVictimSimCall(tx)];
+      const blockPrefix = input.blockPrefixTxs ?? [];
+      let pendingTxsInChain: BackrunPendingTxEvent[] = [...blockPrefix, tx];
+      let prefixVictimCalls: Record<string, unknown>[] = pendingTxsInChain.map((ptx) => buildVictimSimCall(ptx));
       let chainedPriorNonce: bigint | undefined;
 
       const runRound1 = async (calls: Record<string, unknown>[], fetchNonce: boolean) => {
@@ -599,8 +616,8 @@ export class VictimOverlayEvaluator {
             };
           }
           chainedPriorNonce = onChainNonce;
-          pendingTxsInChain = [prior, tx];
-          prefixVictimCalls = [buildVictimSimCall(prior), buildVictimSimCall(tx)];
+          pendingTxsInChain = [...blockPrefix, prior, tx];
+          prefixVictimCalls = pendingTxsInChain.map((ptx) => buildVictimSimCall(ptx));
           r1Res = await runRound1(prefixVictimCalls, false);
           if (r1Res[0]?.error) {
             return {
@@ -648,7 +665,7 @@ export class VictimOverlayEvaluator {
       }
 
       const victimLogs = Array.isArray(victimSimCall.logs) ? victimSimCall.logs : [];
-      const impact = this.opts.graph.classifyTouchedEdgesFromLogs(victimLogs, "victim-sim");
+      const impact = this.opts.classifyVictimLogs(victimLogs, { number: head.number, hash: head.hash });
       if (impact.triggeredEdgeIds.length === 0) {
         return {
           victimTxHash: tx.hash,
@@ -704,7 +721,7 @@ export class VictimOverlayEvaluator {
             }
             continue;
           }
-          const key = `${e.poolAddress}:${e.poolId ?? ""}:${e.tokenIn}:${e.tokenOut}`;
+          const key = `${e.instanceKey}:${e.tokenIn}:${e.tokenOut}`;
           const out = q?.amountOut ?? 1n;
           const inp = q?.amountIn ?? 1n;
           const prev = bestByKey.get(key);
@@ -718,13 +735,10 @@ export class VictimOverlayEvaluator {
         return order.map((k) => bestByKey.get(k)!.eid);
       };
 
-      const directPhysical = dedupByPoolDir(
-        impact.directPhysicalEdgeIds ?? impact.directTriggeredEdgeIds ?? impact.triggeredEdgeIds,
-      );
+      const directPhysical = dedupByPoolDir(impact.directPhysicalEdgeIds);
       const directPhysicalSet = new Set<string>(directPhysical);
-      const oracleEdges = dedupByPoolDir(impact.oracleTriggeredEdgeIds).filter((id) => !directPhysicalSet.has(id));
-      const directAndOracleSet = new Set<string>([...directPhysical, ...oracleEdges]);
-      const indirectEdges = dedupByPoolDir(impact.triggeredEdgeIds.filter((id) => !directAndOracleSet.has(id)));
+      const oracleEdges: string[] = [];
+      const indirectEdges = dedupByPoolDir(impact.dependencyEdgeIds.filter((id) => !directPhysicalSet.has(id)));
 
       const fastTargetSlice: string[] = [];
       const coldIndirectWarmQueue: string[] = [];
@@ -756,7 +770,7 @@ export class VictimOverlayEvaluator {
         await compiler.prepareEdges(targetSlice, controller.signal);
       }
 
-      const postVictimQuotes: OfaPostVictimEdgeQuote[] = [];
+      const postVictimQuotes: BackrunPostVictimEdgeQuote[] = [];
       if (hasSharedSimProbe) {
         const probeEdgeIds: string[] = [];
         const probeInputs: StartupPrefixInput[] = [];
@@ -944,8 +958,8 @@ export class VictimOverlayEvaluator {
       // Deduplicate enumerated candidates by canonical pool-set fingerprint to Top-4 distinct cycles (NO early break!).
       // Direct-0rpc pools always have isEdgeFastReady=true; only unprepared slow multi-RPC wrapper cycles (0x5c38449e)
       // are deferred behind fast cycles and warmed asynchronously after evaluate() completes.
-      const fastDistinctCycles: OfaOverlayCycleCandidate[] = [];
-      const slowWrapperCycles: OfaOverlayCycleCandidate[] = [];
+      const fastDistinctCycles: BackrunOverlayCycleCandidate[] = [];
+      const slowWrapperCycles: BackrunOverlayCycleCandidate[] = [];
       const seenPoolSets = new Set<string>();
       const impactedInstances = new Set<string>(
         impact.triggeredEdgeIds.map((id) => this.opts.graph.getEdge(id)?.instanceKey ?? id),
@@ -969,7 +983,7 @@ export class VictimOverlayEvaluator {
       for (const c of slowWrapperCycles.slice(0, 2)) {
         for (const eid of c.edgeIds) deferredBackgroundWarmEdges.add(eid);
       }
-      const distinctCycles: OfaOverlayCycleCandidate[] = (
+      const distinctCycles: BackrunOverlayCycleCandidate[] = (
         fastDistinctCycles.length > 0 ? fastDistinctCycles : slowWrapperCycles
       ).slice(0, this.maxCyclesToEvaluate);
 
@@ -1031,16 +1045,18 @@ export class VictimOverlayEvaluator {
           continue;
         }
 
-        const leavesStanding = cycleEdgeIds.some((id) => this.opts.graph.getEdge(id)?.leavesStandingPosition === true);
-        if (
-          standingPositionSafetyReject({
-            victimTxHash: tx.hash,
-            backrunCalldata: "0x",
-            targetBlock,
-            expectedProfit: 1n,
-            safety: { leavesStandingPosition: leavesStanding, authorized: false },
-          })
-        ) {
+        // Same StandingGuard as BlockScan: credit legs are searchable, and admitted
+        // only when the credit-live marker authorizes standing positions.
+        const standingGuard = evaluateStandingGuard(
+          cycleEdgeIds.map((id) => {
+            const te = this.opts.graph.getEdge(id)?.tokenEdge;
+            return te
+              ? { leavesStandingPosition: te.leavesStandingPosition, slotKind: te.slotKind, protocolAction: te.protocolAction }
+              : { leavesStandingPosition: true };
+          }),
+          this.opts.standingMarkerPath,
+        );
+        if (!standingGuard.allowed) {
           continue;
         }
 
@@ -1072,7 +1088,6 @@ export class VictimOverlayEvaluator {
             alreadyRotated: Boolean(compiler.resolveCycleFlashRotations),
           });
           if (!compiled) continue;
-          if (compiled.leavesStandingPosition) continue;
 
           const item = compiler.simulator
             ? undefined
@@ -1240,7 +1255,7 @@ export class VictimOverlayEvaluator {
                             number: toHexQuantity(targetBlock),
                             time: toHexQuantity(head.timestamp + 12),
                             baseFeePerGas: "0x0",
-                            feeRecipient: OFA_COINBASE_SENTINEL,
+                            feeRecipient: BACKRUN_COINBASE_SENTINEL,
                           },
                           stateOverrides: {
                             [compiler.ownerAddress]: {
@@ -1350,7 +1365,7 @@ export class VictimOverlayEvaluator {
         sim: SimulationResult,
         waveNum: 1 | 2,
         loweringReceipt?: StaticLoweringSimReceipt,
-      ): OfaEvaluatedWave | { readonly failedOutcome: OfaEvaluationOutcome } => {
+      ): BackrunEvaluatedWave | { readonly failedOutcome: BackrunEvaluationOutcome } => {
         if (!sim.success || sim.grossProfit <= 0n || sim.gasUsed <= 0n) {
           return { failedOutcome: "final_verification_failed" };
         }
@@ -1486,7 +1501,7 @@ export class VictimOverlayEvaluator {
       const verifyMockFallbackWave = async (
         candidate: CoarseWinner,
         wave: 1 | 2,
-      ): Promise<OfaEvaluatedWave | { readonly failedOutcome: OfaEvaluationOutcome }> => {
+      ): Promise<BackrunEvaluatedWave | { readonly failedOutcome: BackrunEvaluationOutcome }> => {
         const profitToken = candidate.trial.profitToken;
         const isWethProfit = profitToken.toLowerCase() === WETH_LOWER;
         const useFast0x12 =
@@ -1503,7 +1518,7 @@ export class VictimOverlayEvaluator {
         const distributable = candidate.grossProfitWeth - estBaseCost;
         let coinbaseBidWei = (distributable * this.bribeBps) / 10_000n;
 
-        const observerCode = buildBalancePairObserverCode(compiler.ownerAddress, OFA_COINBASE_SENTINEL);
+        const observerCode = buildBalancePairObserverCode(compiler.ownerAddress, BACKRUN_COINBASE_SENTINEL);
         const obsCall = {
           from: BALANCE_PAIR_SENDER,
           to: BALANCE_PAIR_OBSERVER,
@@ -1538,7 +1553,7 @@ export class VictimOverlayEvaluator {
                         number: toHexQuantity(targetBlock),
                         time: toHexQuantity(head.timestamp + 12),
                         baseFeePerGas: toHexQuantity(nextBaseFee),
-                        feeRecipient: OFA_COINBASE_SENTINEL,
+                        feeRecipient: BACKRUN_COINBASE_SENTINEL,
                       },
                       stateOverrides: {
                         [compiler.ownerAddress]: { balance: OWNER_SIM_BALANCE_HEX },
@@ -1669,7 +1684,7 @@ export class VictimOverlayEvaluator {
                       number: toHexQuantity(targetBlock),
                       time: toHexQuantity(head.timestamp + 12),
                       baseFeePerGas: toHexQuantity(nextBaseFee),
-                      feeRecipient: OFA_COINBASE_SENTINEL,
+                      feeRecipient: BACKRUN_COINBASE_SENTINEL,
                     },
                     stateOverrides: {
                       [compiler.ownerAddress]: { balance: OWNER_SIM_BALANCE_HEX },
@@ -1790,8 +1805,8 @@ export class VictimOverlayEvaluator {
         };
       };
 
-      let winningWave: OfaEvaluatedWave | undefined;
-      let terminalFailedOutcome: OfaEvaluationOutcome = "final_verification_failed";
+      let winningWave: BackrunEvaluatedWave | undefined;
+      let terminalFailedOutcome: BackrunEvaluationOutcome = "final_verification_failed";
       let totalTrialsSimulated = coarseTrials.length;
       let diagBestGrossWeth = bestCoarse.grossProfitWeth;
       let diagBestGasUsed = bestCoarse.gasUsed;
@@ -1814,7 +1829,7 @@ export class VictimOverlayEvaluator {
         else input.signal?.addEventListener("abort", onR3bExternalAbort, { once: true });
 
         const pendingDispatches: Promise<void>[] = [];
-        const dispatchWaveAsync = (wave: OfaEvaluatedWave): Promise<void> => {
+        const dispatchWaveAsync = (wave: BackrunEvaluatedWave): Promise<void> => {
           const p = Promise.resolve()
             .then(() => this.opts.onWaveReady?.(wave))
             .then(
@@ -1848,7 +1863,7 @@ export class VictimOverlayEvaluator {
             }
             diagBestGasUsed = unloweredSim.gasUsed;
 
-            const loweringOutcome = await runFinalSimWithLowering<OfaEvaluatedWave>({
+            const loweringOutcome = await runFinalSimWithLowering<BackrunEvaluatedWave>({
               mode: "early-wave1-plus-lowered",
               plan: bestCoarse.trial.plan,
               unloweredSim,
@@ -1939,7 +1954,7 @@ export class VictimOverlayEvaluator {
                   sourceBlockHash: head.hash,
                   alreadyRotated: true,
                 });
-                if (!compiled || !compiled.plan || compiled.leavesStandingPosition) continue;
+                if (!compiled || !compiled.plan) continue;
                 refineTrials.push({
                   cycleIndex: bestTrial.cycleIndex,
                   routeId: bestTrial.routeId,
@@ -2070,7 +2085,7 @@ export class VictimOverlayEvaluator {
         }
       }
 
-      const diagnostics: OfaEvaluationDiagnostics = {
+      const diagnostics: BackrunEvaluationDiagnostics = {
         cyclesTested,
         trialsSimulated: totalTrialsSimulated,
         bestGrossWeth: winningWave?.expectedGrossProfitWeth ?? diagBestGrossWeth,

@@ -1,5 +1,4 @@
 import "../../adapters/index.js";
-import { ethers } from "ethers";
 import { compilePlan } from "../../shared/compiler/compiler.js";
 import {
   supportsBotVmNativeCoinbaseSweep,
@@ -17,12 +16,8 @@ import {
   type StaticLoweringSimLog,
 } from "../../shared/executor/botvm-static-lowering.js";
 import type { ResolvedPlanNode } from "../../shared/types/plan.js";
-import { createAdapterFamilyExactQuoteCache } from "../adapter-family-exact-quote-cache.js";
-import { createEffectiveQuoteSessions } from "../blockscan-effective-mid.js";
 import type { StartupQuoteLegSession } from "../blockscan-startup-execution-preflight.js";
-import { PinnedRethQuoteBackend } from "../pinned-reth-quote-backend.js";
 import type { TokenEdge } from "../planner/token-graph.js";
-import { RethTransportScheduler } from "../reth-transport-scheduler.js";
 import { EthSimulateV1Simulator } from "../simulator/eth-simulate-v1.js";
 import {
   buildStartupBatchItem,
@@ -34,26 +29,14 @@ import {
   type StartupPrefixLeg,
 } from "../simulator/startup-prefix-program.js";
 import type { ResolvedPlan } from "../solver/solver.js";
-import { buildSqlEdgeLiveProducer } from "../sql-edge-live-producer.js";
-import { resolveVerifiedTouchBindingsFromEnvOrReceipt } from "../sql-live-intake.js";
-import { createSqlSelectedAuthority } from "../sql-live-selected-authority.js";
-import { loadLiveSqlTables } from "../sql-live-tables.js";
-import { prepareSqlSourceStartupInputs } from "../sql-startup-price-input.js";
-import { startupPriceSessions } from "../sql-startup-price-sessions.js";
-import { createStrictCentralAdapterRuntime } from "../strict-central-adapter-runtime.js";
 import type { StrictProductionRuntimeSession } from "../strict-production-runtime-session.js";
 import type { CanonicalSource } from "../venues/adapter-request-program.js";
-import { blockScanEdgeKey } from "../venues/blockscan-state-capability.js";
-import { PRODUCTION_STRICT_VERIFIED_ACTORS } from "../venues/production-verified-actors.js";
-import type { ShadowPriceGraph } from "./shadow-price-graph.js";
-import type { OfaRouteCompiler, OfaRpcTransport } from "./victim-overlay-evaluator.js";
+import type { BackrunOverlayGraph } from "./backrun-overlay-graph.js";
+import type { BackrunRouteCompiler } from "./victim-evaluator.js";
 
 const WETH_LOWER = ADDR.WETH.toLowerCase();
 const DEFAULT_QUOTE_PROBE_WETH = 20_000_000_000_000_000n; // 0.02 WETH reference notional
 const MIN_NON_DUST_FLASH_WETH = 10_000_000_000_000_000n; // 0.01 WETH minimum non-dust threshold
-const FUNDING_REFRESH_INTERVAL_BLOCKS = 50;
-/** Multi-RPC router-wrapper families that require ~200ms+ on-chain strict-exec preparation when cold. */
-const SLOW_MULTI_RPC_WRAPPER_SELECTORS: ReadonlySet<string> = new Set(["0x5c38449e"]);
 
 export interface CycleFlashRotationCandidate {
   readonly rotatedEdgeIds: readonly string[];
@@ -62,8 +45,8 @@ export interface CycleFlashRotationCandidate {
   readonly maxFlashAmountWeth: bigint;
 }
 
-export interface ProductionOfaRouteCompilerOptions {
-  readonly graph: ShadowPriceGraph;
+export interface BackrunRouteCompilerOptions {
+  readonly graph: BackrunOverlayGraph;
   readonly getFundingSession: () => StrictProductionRuntimeSession | undefined;
   readonly getLegSession: (edge: TokenEdge) => StartupQuoteLegSession | undefined;
   readonly prepareLegIds?: (edgeIds: ReadonlySet<string>, signal?: AbortSignal) => Promise<void>;
@@ -80,11 +63,11 @@ export interface ProductionOfaRouteCompilerOptions {
 }
 
 /**
- * Production OfaRouteCompiler backed directly by StrictProductionRuntimeRoot +
+ * Production BackrunRouteCompiler backed directly by StrictProductionRuntimeRoot +
  * startupPriceSessions (0-RPC static trials + lazy on-demand strict authority) +
  * shared EthSimulateV1Simulator + BotVM v3 compiler (compilePlan / compileStartupPrefix / static lowering).
  */
-export class ProductionOfaRouteCompiler implements OfaRouteCompiler {
+export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
   readonly executorAddress: string;
   readonly ownerAddress: string;
   readonly executorRuntimeCode?: string;
@@ -103,7 +86,7 @@ export class ProductionOfaRouteCompiler implements OfaRouteCompiler {
   } | null = null;
   private compileErrorWarnCount = 0;
 
-  constructor(private readonly opts: ProductionOfaRouteCompilerOptions) {
+  constructor(private readonly opts: BackrunRouteCompilerOptions) {
     this.executorAddress = opts.executorAddress;
     this.ownerAddress = opts.ownerAddress;
     this.executorRuntimeCode = opts.executorRuntimeCode;
@@ -134,13 +117,10 @@ export class ProductionOfaRouteCompiler implements OfaRouteCompiler {
    */
   isEdgeFastReady(edgeId: string): boolean {
     const shadow = this.opts.graph.getEdge(edgeId);
-    if (!shadow || shadow.leavesStandingPosition) return false;
-    const isSlowUnprepared = (id: string, selector?: string): boolean => {
-      const sel = (selector ?? this.opts.graph.getEdge(id)?.selector ?? "").toLowerCase();
-      if (!SLOW_MULTI_RPC_WRAPPER_SELECTORS.has(sel)) return false;
-      return this.opts.isFastLegReady ? !this.opts.isFastLegReady(id) : false;
-    };
-    if (isSlowUnprepared(edgeId, shadow.selector)) return false;
+    if (!shadow) return false;
+    const isSlowUnprepared = (id: string): boolean =>
+      this.opts.isFastLegReady ? !this.opts.isFastLegReady(id) : false;
+    if (isSlowUnprepared(edgeId)) return false;
     if (shadow.tokenIn !== WETH_LOWER) {
       const prefix = this.findWethPrefix(shadow.tokenIn, shadow.instanceKey);
       if (prefix) {
@@ -159,7 +139,6 @@ export class ProductionOfaRouteCompiler implements OfaRouteCompiler {
     for (const eid of edgeIds) {
       if (!this.opts.tokenEdgeById.has(eid)) continue;
       const shadow = this.opts.graph.getEdge(eid);
-      if (shadow?.leavesStandingPosition) continue;
       if (!this.opts.isFastLegReady?.(eid)) {
         needed.add(eid);
       }
@@ -188,7 +167,7 @@ export class ProductionOfaRouteCompiler implements OfaRouteCompiler {
     const tokenEdge = this.opts.tokenEdgeById.get(edgeId);
     const shadow = this.opts.graph.getEdge(edgeId);
     if (!tokenEdge || !shadow) return null;
-    const variantId = this.opts.graph.getQuote(edgeId)?.variantId ?? shadow.variantId;
+    const variantId = this.opts.graph.getQuote(edgeId)?.variantId;
     const cacheKey = `${edgeId}\u001f${variantId ?? ""}`;
     const cached = this.legCache.get(cacheKey);
     if (cached !== undefined) {
@@ -289,9 +268,7 @@ export class ProductionOfaRouteCompiler implements OfaRouteCompiler {
       const tIn = te.tokenIn.toLowerCase();
       const tOut = te.tokenOut.toLowerCase();
       if (tIn === tOut) continue;
-      const fast =
-        !SLOW_MULTI_RPC_WRAPPER_SELECTORS.has(sh.selector.toLowerCase()) ||
-        (this.opts.isFastLegReady ? this.opts.isFastLegReady(eid) : true);
+      const fast = this.opts.isFastLegReady ? this.opts.isFastLegReady(eid) : true;
       if (tIn === WETH_LOWER) {
         let bucket = wethToToken.get(tOut);
         if (!bucket) {
@@ -478,12 +455,12 @@ export class ProductionOfaRouteCompiler implements OfaRouteCompiler {
   ): readonly CycleFlashRotationCandidate[] {
     if (edgeIds.length < 2) return [];
     const edges = edgeIds.map((eid) => this.opts.graph.getEdge(eid));
-    if (edges.some((e) => !e || e.leavesStandingPosition)) return [];
+    if (edges.some((e) => !e)) return [];
     const usedInstances = new Set<string>();
     const usedPools = new Set<string>();
     for (const e of edges) {
       usedInstances.add(e!.instanceKey.toLowerCase());
-      usedPools.add(e!.poolAddress.toLowerCase());
+      for (const r of e!.resources) usedPools.add(r.toLowerCase());
     }
 
     for (let i = 0; i < edges.length; i++) {
@@ -598,7 +575,7 @@ export class ProductionOfaRouteCompiler implements OfaRouteCompiler {
       if (shadow.leavesStandingPosition) leavesStandingPosition = true;
       runtimeLegs.push({ tokenIn: leg.tokenIn, tokenOut: leg.tokenOut, program: leg.program });
       usedInstances.add(shadow.instanceKey.toLowerCase());
-      usedPools.add(shadow.poolAddress.toLowerCase());
+      for (const r of shadow.resources) usedPools.add(r.toLowerCase());
     }
 
     const flashToken = runtimeLegs[0]!.tokenIn;
@@ -665,7 +642,7 @@ export class ProductionOfaRouteCompiler implements OfaRouteCompiler {
         netProfit: 0n,
         profitToken: flashToken,
         flashAmount: amountIn,
-        templateName: `ofa:${chosen.actionAdapterId}`,
+        templateName: `backrun:${chosen.actionAdapterId}`,
       };
 
       return {
@@ -681,7 +658,7 @@ export class ProductionOfaRouteCompiler implements OfaRouteCompiler {
       if (this.compileErrorWarnCount < 5) {
         this.compileErrorWarnCount++;
         console.warn(
-          `[ofa/compiler] compileCycleExecution failed (flash=${flashToken.slice(0, 10)}): ` +
+          `[backrun/compiler] compileCycleExecution failed (flash=${flashToken.slice(0, 10)}): ` +
             `${err instanceof Error ? err.message : String(err)}`,
         );
       }
@@ -710,327 +687,4 @@ export class ProductionOfaRouteCompiler implements OfaRouteCompiler {
       ? buildRawExecuteCalldata(lowered.script)
       : buildExecuteCalldata(lowered.script);
   }
-}
-
-export interface OpenedProductionOfaCompiler {
-  readonly compiler: ProductionOfaRouteCompiler;
-  readonly simulator: EthSimulateV1Simulator;
-  readonly nativeCoinbaseSweepSupported: boolean;
-  readonly fastV3SweepSupported: boolean;
-  readonly extraTouchBindingsCount: number;
-  readonly wethFundingChoicesCount: number;
-  readonly supportedFundingTokensCount: number;
-  readonly graphEdgeCount: number;
-  readonly trialLegCount: number;
-  readonly initMs: number;
-}
-
-/**
- * Fast production bootstrap (~2-4s, 0 full-graph identity RPCs):
- * Loads the acceptance `sql-live-input.json` + `funding.json` + verified `touchBindings`,
- * initializes `StrictProductionRuntimeRoot` + 0-RPC `startupPriceSessions` + dynamic-source
- * lazy strict authority + 212-asset flashloan session + shared `EthSimulateV1Simulator` (BotVM v3).
- */
-export async function openProductionOfaRouteCompiler(input: {
-  readonly graph: ShadowPriceGraph;
-  readonly sqlInputPath: string;
-  readonly sqlInputSha256: string;
-  readonly receiptPath?: string;
-  readonly rpcUrl: string;
-  readonly rpc: OfaRpcTransport;
-  readonly source: CanonicalSource;
-  readonly executorAddress: string;
-  readonly ownerAddress: string;
-  readonly dryRun?: boolean;
-  readonly rpcConcurrency?: number;
-  readonly preferRawEntry?: boolean;
-  readonly signal?: AbortSignal;
-}): Promise<OpenedProductionOfaCompiler> {
-  const t0 = performance.now();
-  const signal = input.signal ?? new AbortController().signal;
-  const bootSource: CanonicalSource = {
-    number: input.source.number,
-    hash: input.source.hash,
-    generation: input.source.generation,
-  };
-  let currentSource: CanonicalSource = bootSource;
-
-  const execId = {
-    chainId: 1,
-    executor: input.executorAddress.toLowerCase(),
-    transactionOrigin: input.ownerAddress.toLowerCase(),
-  };
-
-  const { manifest, edges, fundingAssets, fundingTableSha256 } = await loadLiveSqlTables(
-    input.sqlInputPath,
-    input.sqlInputSha256,
-  );
-
-  let touchBindings: ReturnType<typeof resolveVerifiedTouchBindingsFromEnvOrReceipt>;
-  try {
-    touchBindings = resolveVerifiedTouchBindingsFromEnvOrReceipt({
-      receiptPath: input.receiptPath,
-      enforceSourceEdgesSha256: manifest.edgeSha256,
-    });
-  } catch {
-    touchBindings = undefined;
-  }
-
-  if (touchBindings?.sqlExtraPoolTouches.size) {
-    input.graph.registerExtraPoolTouches(touchBindings.sqlExtraPoolTouches);
-  }
-  const extraTouchBindingsCount = input.graph.extraTouchBindingsCount;
-
-  const prep = await prepareSqlSourceStartupInputs({
-    edges,
-    source: bootSource,
-    executor: execId.executor,
-    transactionOrigin: execId.transactionOrigin,
-    signal,
-    concurrency: 64,
-  });
-
-  const prod = buildSqlEdgeLiveProducer({
-    source: bootSource,
-    edges,
-    swapTableSha256: manifest.edgeSha256,
-    fundingAssets,
-    fundingTableSha256,
-    currentHead: bootSource.number,
-    materialized: prep.materialized,
-    unavailable: prep.unavailable,
-    trialMarkets: prep.markets,
-    ...(touchBindings ? { touchBindings } : {}),
-  });
-
-  const scheduler = new RethTransportScheduler({
-    capacity: Math.max(4, input.rpcConcurrency ?? 12),
-    producerReserved: 1,
-  });
-
-  const createPinnedBackend = (blockHash: string) =>
-    new PinnedRethQuoteBackend(input.rpcUrl, blockHash, {
-      transportScheduler: scheduler,
-      transportLane: "producer-bulk",
-      allowSingleCallFallback: false,
-      maxBatchSize: 64,
-      maxConcurrentBatches: 12,
-      retryRpcThrottle: true,
-    });
-
-  let activeBackendHash = currentSource.hash;
-  let exactBackend = createPinnedBackend(activeBackendHash);
-  const ensureCurrentBackend = (): PinnedRethQuoteBackend => {
-    if (activeBackendHash.toLowerCase() !== currentSource.hash.toLowerCase()) {
-      const old = exactBackend;
-      activeBackendHash = currentSource.hash;
-      exactBackend = createPinnedBackend(activeBackendHash);
-      void old.closeAndDrain().catch(() => {});
-    }
-    return exactBackend;
-  };
-
-  const providerRead = {
-    async getCode(addr: string): Promise<string> {
-      const r = await input.rpc.postSingle({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "eth_getCode",
-        params: [addr, currentSource.hash],
-      });
-      return typeof r.result === "string" ? r.result : "0x";
-    },
-    async getStorage(addr: string, slot: string): Promise<string> {
-      const r = await input.rpc.postSingle({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "eth_getStorageAt",
-        params: [addr, slot, currentSource.hash],
-      });
-      return typeof r.result === "string" ? r.result : "0x" + "00".repeat(32);
-    },
-    async call(tx: { to: string; data: string }): Promise<string> {
-      return ensureCurrentBackend().call({ to: tx.to, data: tx.data });
-    },
-  };
-
-  const selectedAuthority = createSqlSelectedAuthority({
-    edges,
-    fundingAssets,
-    swapTableSha256: manifest.edgeSha256,
-    fundingTableSha256,
-    executionIdentity: execId,
-    rpcUrl: input.rpcUrl,
-    scheduler,
-    signal,
-    candidateMarkets: prep.markets,
-    ...(touchBindings ? { touchBindings } : {}),
-  });
-
-  const exactQuoteCache = createAdapterFamilyExactQuoteCache();
-  const makeRuntime = () =>
-    createStrictCentralAdapterRuntime({
-      ...execId,
-      verifiedActors: PRODUCTION_STRICT_VERIFIED_ACTORS,
-      exactQuoteCache,
-      generationFence: { assertCurrent() {} },
-      exactCallBackend: ensureCurrentBackend(),
-      transportScheduler: scheduler,
-      provider: providerRead,
-    });
-
-  const allFundingTokenSet = new Set<string>([WETH_LOWER]);
-  for (const fa of fundingAssets) {
-    if (typeof fa.asset === "string" && /^0x[0-9a-f]{40}$/i.test(fa.asset)) {
-      allFundingTokenSet.add(fa.asset.toLowerCase());
-    }
-  }
-  const allFundingAssets = [...allFundingTokenSet];
-
-  let fundingSession = await prod.runtimeRoot.createSession({
-    source: currentSource,
-    kind: "exact",
-    requiredEdgeIds: new Set<string>(),
-    fundingAssets: allFundingAssets,
-    runtime: makeRuntime(),
-  });
-  let lastFundingRefreshBlock = currentSource.number;
-  let fundingRefreshInFlight = false;
-
-  const maybeRefreshFundingInBackground = (nextSource: CanonicalSource): void => {
-    if (fundingRefreshInFlight) return;
-    if (nextSource.number < bootSource.number) return;
-    if (nextSource.number - lastFundingRefreshBlock < FUNDING_REFRESH_INTERVAL_BLOCKS) return;
-    fundingRefreshInFlight = true;
-    const refreshSource: CanonicalSource = {
-      number: nextSource.number,
-      hash: nextSource.hash,
-      generation: Math.max(bootSource.generation, nextSource.generation),
-    };
-    void prod.runtimeRoot
-      .createSession({
-        source: refreshSource,
-        kind: "exact",
-        requiredEdgeIds: new Set<string>(),
-        fundingAssets: allFundingAssets,
-        runtime: makeRuntime(),
-      })
-      .then((fresh) => {
-        fundingSession = fresh;
-        lastFundingRefreshBlock = refreshSource.number;
-      })
-      .catch(() => {
-        // Retain last verified fundingSession on transient RPC timeout.
-      })
-      .finally(() => {
-        fundingRefreshInFlight = false;
-      });
-  };
-
-  const supportedFundingTokens: string[] = [];
-  for (const tok of allFundingAssets) {
-    if (fundingSession.fundingChoices(tok).length > 0) {
-      supportedFundingTokens.push(tok);
-    }
-  }
-  if (supportedFundingTokens.length === 0) supportedFundingTokens.push(WETH_LOWER);
-  input.graph.setDefaultFundingTokens(supportedFundingTokens);
-
-  const strictQuotes = createEffectiveQuoteSessions(async (requiredEdgeIds) => {
-    const authSource: CanonicalSource =
-      currentSource.number >= bootSource.number
-        ? {
-            number: currentSource.number,
-            hash: currentSource.hash,
-            generation: Math.max(bootSource.generation, currentSource.generation),
-          }
-        : bootSource;
-    const root = await selectedAuthority({
-      purpose: "startup-price",
-      source: authSource,
-      requiredEdgeIds,
-    });
-    return (root ?? prod.runtimeRoot).createSession({
-      source: authSource,
-      kind: "exact",
-      requiredEdgeIds,
-      fundingAssets: [],
-      runtime: makeRuntime(),
-    });
-  });
-
-  const sessions = startupPriceSessions({
-    source: bootSource,
-    executor: execId.executor,
-    trials: prep.trials,
-    strict: strictQuotes,
-  });
-
-  const tokenEdgeById = new Map<string, TokenEdge>();
-  for (const edge of prod.graph) {
-    tokenEdgeById.set(blockScanEdgeKey(edge), edge);
-  }
-
-  // Prefer the exact deployed on-chain BotVM bytecode (e.g. BotVM v3 0xfF09D458...) so dry-run,
-  // live, and parity audits never depend on a local `out/BotVM.sol/BotVM.json` build artifact
-  // and always match the exact deployed contract opcodes (0x10 / 0x11 / 0x12).
-  let runtimeCodeImage: { readonly code: string; readonly keccak256: string };
-  const onChainBotCode = await providerRead.getCode(input.executorAddress).catch(() => "0x");
-  if (typeof onChainBotCode === "string" && onChainBotCode.startsWith("0x") && onChainBotCode.length > 200) {
-    const code = onChainBotCode.toLowerCase();
-    runtimeCodeImage = Object.freeze({ code, keccak256: ethers.keccak256(code) });
-  } else {
-    runtimeCodeImage = loadBotVmRuntimeCode(input.ownerAddress);
-  }
-  const executorRuntimeCode = runtimeCodeImage.code;
-  const preferRawEntry = input.preferRawEntry ?? true;
-  const isDryRun = input.dryRun ?? true;
-  const simulator = new EthSimulateV1Simulator(
-    input.rpcUrl,
-    input.executorAddress,
-    input.ownerAddress,
-    isDryRun ? runtimeCodeImage : undefined,
-    preferRawEntry,
-    isDryRun ? undefined : runtimeCodeImage,
-    {
-      solverBatchProbe: true,
-      staticLowering: true,
-    },
-  );
-
-  const preparedStrictIds = new Set<string>();
-  const compiler = new ProductionOfaRouteCompiler({
-    graph: input.graph,
-    getFundingSession: () => fundingSession,
-    getLegSession: (edge) => sessions.sessionFor(edge),
-    prepareLegIds: async (ids) => {
-      await sessions.prepareQuote(ids);
-      for (const id of ids) preparedStrictIds.add(id);
-    },
-    isFastLegReady: (id) => prep.trials.ids.has(id) || preparedStrictIds.has(id),
-    onAdvanceHeadSource: (nextSource) => {
-      currentSource = nextSource;
-      maybeRefreshFundingInBackground(nextSource);
-    },
-    simulator,
-    tokenEdgeById,
-    executorAddress: input.executorAddress,
-    ownerAddress: input.ownerAddress,
-    executorRuntimeCode,
-    preferRawEntry,
-    supportedFundingTokens,
-  });
-
-  return {
-    compiler,
-    simulator,
-    nativeCoinbaseSweepSupported: compiler.nativeCoinbaseSweepSupported,
-    fastV3SweepSupported: compiler.fastV3SweepSupported,
-    extraTouchBindingsCount,
-    wethFundingChoicesCount: fundingSession.fundingChoices(ADDR.WETH).length,
-    supportedFundingTokensCount: supportedFundingTokens.length,
-    graphEdgeCount: tokenEdgeById.size,
-    trialLegCount: prep.trials.ids.size,
-    initMs: performance.now() - t0,
-  };
 }

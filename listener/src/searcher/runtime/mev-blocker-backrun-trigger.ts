@@ -1,0 +1,242 @@
+import { join } from "node:path";
+import { ethers } from "ethers";
+import { MevBlockerExecutor } from "../execution/mev-blocker-channel.js";
+import { MevBlockerWsCollector } from "../orderflow/mev-blocker-source.js";
+import type { BackrunPendingTxEvent } from "../backrun/types.js";
+import { scrubBackrunSecrets } from "../backrun/types.js";
+import type { BackrunEvaluationOutcome } from "../backrun/victim-evaluator.js";
+import { createBackrunVictimRuntime, type BackrunVictimRuntime } from "./backrun-victim-runtime.js";
+import type { assembleLiveBlockScanRuntime } from "./live-blockscan-runtime.js";
+
+type LiveBlockScanRuntime = Awaited<ReturnType<typeof assembleLiveBlockScanRuntime>>;
+
+export type BackrunTriggerSource = "off" | "mev-blocker";
+
+/** Strategy selector. BlockScan and the victim trigger never run in one process. */
+export function resolveBackrunTriggerSource(raw: string | undefined): BackrunTriggerSource {
+  if (raw === undefined || raw === "" || raw === "off") return "off";
+  if (raw === "mev-blocker") return "mev-blocker";
+  throw new Error("SEARCHER_BACKRUN_TRIGGER must be off or mev-blocker");
+}
+
+function positiveBigInt(raw: string | undefined, fallback: bigint): bigint {
+  if (raw === undefined || raw === "") return fallback;
+  if (!/^\d+$/.test(raw)) throw new Error(`invalid integer: ${raw}`);
+  return BigInt(raw);
+}
+
+function positiveInt(raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw === "") return fallback;
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n <= 0) throw new Error(`invalid positive integer: ${raw}`);
+  return n;
+}
+
+export interface MevBlockerBackrunTrigger {
+  readonly victimRuntime: BackrunVictimRuntime;
+  metrics(): Record<string, unknown>;
+  stop(): Promise<void>;
+}
+
+/**
+ * Live victim trigger: MEV Blocker private order flow -> BlockScan-runtime overlay
+ * evaluation -> MEV Blocker bundle channel. Prices are advanced by the BlockScan
+ * runtime loop (prices-only heads); this module never refreshes prices itself.
+ */
+export async function startMevBlockerBackrunTrigger(input: {
+  readonly runtime: LiveBlockScanRuntime;
+  readonly provider: ethers.JsonRpcProvider;
+  readonly rpcUrl: string;
+  readonly executorAddress: string;
+  readonly ownerAddress: string;
+  /** Required only for live submission. */
+  readonly signerPrivateKey?: string;
+  readonly dryRun: boolean;
+  readonly env: NodeJS.ProcessEnv;
+}): Promise<MevBlockerBackrunTrigger> {
+  const { env } = input;
+  const apiKey = env.MEV_BLOCKER_KEY?.trim();
+  if (!apiKey) throw new Error("SEARCHER_BACKRUN_TRIGGER=mev-blocker requires MEV_BLOCKER_KEY");
+  const allowLive = env.SEARCHER_BACKRUN_ALLOW_LIVE === "1";
+  if (!input.dryRun) {
+    // Same bounded-live envelope as BlockScan: a dated permit and explicit opt-in.
+    if (!env.SEARCHER_LIVE_SESSION_PATH) {
+      throw new Error("live backrun submission requires SEARCHER_LIVE_SESSION_PATH (bounded-live permit)");
+    }
+    if (!allowLive) throw new Error("live backrun submission requires SEARCHER_BACKRUN_ALLOW_LIVE=1");
+  }
+  if (!input.dryRun && !input.signerPrivateKey) throw new Error("live backrun submission requires a signer key");
+  const secrets = { apiKey, rpcUrl: input.rpcUrl, ...(input.signerPrivateKey ? { privateKey: input.signerPrivateKey } : {}) };
+  const safe = (msg: string) => scrubBackrunSecrets(msg, secrets);
+  const log = (line: string) => console.log(`[searcher/backrun] ${safe(line)}`);
+
+  const concurrency = positiveInt(env.SEARCHER_BACKRUN_CONCURRENCY, 6);
+  const minNetProfitWei = positiveBigInt(env.SEARCHER_BACKRUN_MIN_NET_WEI, 1_000_000_000_000n);
+  const ownerAddress = input.ownerAddress.toLowerCase();
+
+  const collector = new MevBlockerWsCollector({
+    ...(env.MEV_BLOCKER_WS_URL ? { wsUrl: env.MEV_BLOCKER_WS_URL } : {}),
+    apiKey,
+    onLog: (level, msg) => {
+      const line = `[searcher/backrun-source] ${safe(msg)}`;
+      if (level === "error") console.error(line);
+      else if (level === "warn") console.warn(line);
+      else console.log(line);
+    },
+  });
+
+  let ownerSnapshot: { hash: string; balanceWei: bigint; nonce: number } | undefined;
+  let victimRuntime: BackrunVictimRuntime | undefined;
+  const ownerState = async (): Promise<{ balanceWei: bigint; nonce: number }> => {
+    const head = victimRuntime?.currentHead();
+    const tag = head?.hash ?? "latest";
+    if (ownerSnapshot && head && ownerSnapshot.hash === head.hash) return ownerSnapshot;
+    const [balance, nonce] = await Promise.all([
+      input.provider.send("eth_getBalance", [ownerAddress, tag]),
+      input.provider.send("eth_getTransactionCount", [ownerAddress, tag]),
+    ]);
+    const snap = { hash: head?.hash ?? "", balanceWei: BigInt(balance), nonce: Number(BigInt(nonce)) };
+    ownerSnapshot = snap;
+    return snap;
+  };
+
+  const executor = new MevBlockerExecutor({
+    transport: {
+      endpointUrl: collector.wsUrl,
+      sendBundleOverWs: (p) => collector.sendBundleOverWs(p),
+      cancelBundleOverWs: (u) => collector.cancelBundleOverWs(u),
+    },
+    dryRun: input.dryRun,
+    allowLiveSubmission: !input.dryRun && allowLive,
+    targetBlockSpan: env.SEARCHER_BACKRUN_TARGET_BLOCK_SPAN === "1" ? 1 : 2,
+    minNetProfitWei,
+    shadowLogPath: env.SEARCHER_BACKRUN_SHADOW_LOG ?? join(process.cwd(), "logs", "backrun-shadow.jsonl"),
+    ...(input.dryRun || !input.signerPrivateKey ? {} : { signerPrivateKey: input.signerPrivateKey }),
+    executorAddress: input.executorAddress,
+    redactionSecrets: secrets,
+    getOwnerBalanceWei: async () => (await ownerState()).balanceWei,
+    getOwnerNonce: async () => (await ownerState()).nonce,
+    onLog: (level, msg) => {
+      const line = `[searcher/backrun-channel] ${safe(msg)}`;
+      if (level === "error") console.error(line);
+      else if (level === "warn") console.warn(line);
+      else console.log(line);
+    },
+  });
+
+  victimRuntime = await createBackrunVictimRuntime({
+    runtime: input.runtime,
+    provider: input.provider,
+    rpcUrl: input.rpcUrl,
+    executorAddress: input.executorAddress,
+    ownerAddress,
+    dryRun: input.dryRun,
+    collector,
+    minNetProfitWei,
+    ...(env.SEARCHER_BACKRUN_BRIBE_BPS ? { bribeBps: positiveInt(env.SEARCHER_BACKRUN_BRIBE_BPS, 9500) } : {}),
+    ...(env.SEARCHER_BACKRUN_MAX_HOPS ? { maxHops: positiveInt(env.SEARCHER_BACKRUN_MAX_HOPS, 4) } : {}),
+    ...(env.SEARCHER_BACKRUN_EVAL_BUDGET_MS
+      ? { evalBudgetMs: positiveInt(env.SEARCHER_BACKRUN_EVAL_BUDGET_MS, 450) }
+      : {}),
+    getOwnerAvailableEthWei: () => ownerSnapshot?.balanceWei ?? null,
+    onWaveReady: async (wave) => {
+      await executor.submitEvaluatedWave(wave);
+    },
+    log,
+  });
+
+  const outcomeCounts = new Map<BackrunEvaluationOutcome, number>();
+  const evalMs: number[] = [];
+  const queue: BackrunPendingTxEvent[] = [];
+  let active = 0;
+  let dropped = 0;
+  let stopped = false;
+  let lastHeadNumber = -1;
+
+  const drain = (): void => {
+    while (!stopped && active < concurrency && queue.length > 0) {
+      const tx = queue.shift()!;
+      active++;
+      void victimRuntime!
+        .evaluate({ tx })
+        .then((report) => {
+          outcomeCounts.set(report.outcome, (outcomeCounts.get(report.outcome) ?? 0) + 1);
+          evalMs.push(report.timingsMs.total);
+          if (evalMs.length > 2000) evalMs.shift();
+          if (report.impact && report.impact.triggeredEdgeIds.length > 0) {
+            const d = report.diagnostics;
+            log(
+              `victim=${tx.hash.slice(0, 14)} outcome=${report.outcome} edges=${report.impact.triggeredEdgeIds.length} ` +
+                `probed=${report.probedEdgesCount ?? 0} cycles=${report.overlayCandidatesCount ?? 0} ` +
+                `total=${report.timingsMs.total.toFixed(1)}ms` +
+                (d && d.bestGrossWeth > 0n ? ` bestGross=${d.bestGrossWeth} gas=${d.bestGasUsed}` : ""),
+            );
+          }
+        })
+        .catch((error) => log(`eval error: ${error instanceof Error ? error.message : String(error)}`))
+        .finally(() => {
+          active--;
+          drain();
+        });
+    }
+  };
+
+  collector.onPendingTx((tx) => {
+    if (stopped) return;
+    if (!victimRuntime?.currentHead()) {
+      dropped++;
+      return;
+    }
+    if (queue.length >= concurrency * 8) {
+      dropped++;
+      return;
+    }
+    queue.push(tx);
+    drain();
+  });
+
+  const headTimer = setInterval(() => {
+    const head = victimRuntime?.currentHead();
+    if (!head || head.number === lastHeadNumber) return;
+    lastHeadNumber = head.number;
+    void executor.cancelExpiredBundles(head.number + 1).catch(() => {});
+  }, 500);
+  headTimer.unref?.();
+
+  const metrics = (): Record<string, unknown> => {
+    const sorted = [...evalMs].sort((a, b) => a - b);
+    return {
+      head: victimRuntime?.currentHead()?.number ?? null,
+      overlayBlock: victimRuntime?.graph.currentSourceBlock ?? null,
+      quoted: victimRuntime?.graph.quotedEdgeCount ?? 0,
+      wsConnected: collector.isConnected(),
+      txReceived: collector.txEventsReceived,
+      dropped,
+      dryRunLogged: executor.dryRunLoggedCount,
+      liveSubmitted: executor.submittedCount,
+      evalP50Ms: sorted.length ? Math.round(sorted[Math.floor(sorted.length * 0.5)]!) : null,
+      evalP90Ms: sorted.length ? Math.round(sorted[Math.floor(sorted.length * 0.9)]!) : null,
+      outcomes: Object.fromEntries(outcomeCounts),
+    };
+  };
+  const statsTimer = setInterval(() => log(`metrics ${JSON.stringify(metrics())}`), 15_000);
+  statsTimer.unref?.();
+
+  await victimRuntime.ready();
+  await collector.start();
+  log(`started mode=${input.dryRun ? "dry-run" : "live"} concurrency=${concurrency} head=${victimRuntime.currentHead()?.number}`);
+
+  return {
+    victimRuntime,
+    metrics,
+    async stop() {
+      if (stopped) return;
+      stopped = true;
+      clearInterval(headTimer);
+      clearInterval(statsTimer);
+      await collector.stop().catch(() => {});
+      await victimRuntime?.shutdown().catch(() => {});
+      log(`stopped final_metrics=${JSON.stringify(metrics())}`);
+    },
+  };
+}
