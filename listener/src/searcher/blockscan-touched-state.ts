@@ -197,6 +197,8 @@ export function registerReorgPoolPriceSpan(input:{
 }
 export function sqlPoolPriceSpanUnion(start:Height){
   const base={...start},observed=new Set<string>(),poolKeys=new Set<string>(),blocked=new Set<string>();
+  const holderOwnerPairs=new Set<string>(),holderUncertainAssets=new Set<string>();
+  let holderCovered=true;
   let cursor=base,owner:PoolSpan|undefined,complete=true;
   return {append(keys:ReadonlySet<string>,from:Height,to:Height){
     if(!complete)return;
@@ -204,18 +206,30 @@ export function sqlPoolPriceSpanUnion(start:Height){
     if(!p||!p.current()||!sameHeight(cursor,from)||!sameHeight(p.base,from)||!sameHeight(p.target,to)||
        to.number<=from.number||to.number-from.number>MAX_ACTIVITY_TRANSITIONS||
        (owner&&owner.interpretation!==p.interpretation)||keys.size!==p.observed.length||p.observed.some(k=>!keys.has(k))){
-      complete=false;observed.clear();poolKeys.clear();blocked.clear();owner=undefined;return;
+      complete=false;observed.clear();poolKeys.clear();blocked.clear();holderOwnerPairs.clear();holderUncertainAssets.clear();holderCovered=false;owner=undefined;return;
     }
     owner=p;cursor={...p.target};
     for(const k of p.observed)observed.add(k);
     for(const k of p.facts.poolKeys)poolKeys.add(k);
     for(const k of p.facts.blocked)blocked.add(k);
+    const hf=directStateHolderFactsBySet.get(keys);
+    if(!hf)holderCovered=false;
+    else if(holderCovered){
+      for(const pair of hf.ownerPairs)holderOwnerPairs.add(pair);
+      for(const asset of hf.uncertainAssets)holderUncertainAssets.add(asset);
+    }
   },finish(target:Height){
     if(!complete||!owner||!owner.current()||!sameHeight(cursor,target))return;
     // New publication never mutates an older one if a later call extends this checkpoint.
     const out=new Set(observed);
     stitchedPoolSpans.set(out,{base,target:{...cursor},resolver:owner.resolver,interpretation:owner.interpretation,current:owner.current,
       facts:{poolKeys:new Set(poolKeys),blocked:new Set(blocked)}});
+    if(holderCovered){
+      directStateHolderFactsBySet.set(out,Object.freeze({
+        ownerPairs:new Set(holderOwnerPairs),
+        uncertainAssets:new Set(holderUncertainAssets),
+      }));
+    }
     return out;
   }};
 }
@@ -510,6 +524,167 @@ export async function readBlockTouchedStateKeys(
         observation = recordObservation(number, header, blockTouched);
       }
       mergeObservation(observation, header);
+    }
+  } else if (mode !== "trace" && transitions >= 4) {
+    // Fast segmented multi-block logs catch-up (25-block eth_getLogs ranges with adaptive halving
+    // + concurrent canonical header pipeline). Every block's header chain, txHashes, passive
+    // consensus addresses, and logs are still verified through the exact `processTouchedBlockActivity`
+    // validator so all WeakMap attestations (`rankedInputs`, `atomicPoolSpans`, `directStateHolderFactsBySet`)
+    // remain 100% bit-for-bit identical to single-block reads while cutting eth_getLogs RPCs by 25x.
+    const SEGMENT_BLOCKS = 25;
+    let windowStopped = false;
+    let nextHeaderToLaunch = previousNumber + 1;
+    const headerInFlight = new Map<number, Promise<PromiseSettledResult<BlockTouchedCanonicalAnchor | null>>>();
+    const launchHeader = (n: number): Promise<PromiseSettledResult<BlockTouchedCanonicalAnchor | null>> =>
+      Promise.resolve().then(async (): Promise<BlockTouchedCanonicalAnchor | null> => {
+        if (windowStopped) return null;
+        assertOpen();
+        if (n === blockNumber) return pinned;
+        return snapshotAnchor(await readHeader(n), n);
+      }).then(
+        value => ({ status: "fulfilled" as const, value }),
+        reason => ({ status: "rejected" as const, reason }),
+      );
+    const fillHeaders = (): void => {
+      while (!windowStopped && nextHeaderToLaunch <= blockNumber && headerInFlight.size < prefetchConcurrency) {
+        const n = nextHeaderToLaunch++;
+        if (completed.has(n)) continue;
+        headerInFlight.set(n, launchHeader(n));
+      }
+    };
+    const commitCanonicalSubrange = (
+      fromBlk: number,
+      toBlk: number,
+      headersByNum: ReadonlyMap<number, BlockTouchedCanonicalAnchor>,
+      logsByHash: ReadonlyMap<string, readonly BlockTouchedLog[]>,
+    ): void => {
+      for (let b = fromBlk; b <= toBlk; b++) {
+        assertOpen();
+        const header = headersByNum.get(b)!;
+        const blockLogs = logsByHash.get(header.hash) ?? [];
+        let ticket: ReturnType<NonNullable<BlockTouchedReadOptions["shadow"]>["begin"]> = undefined;
+        if (mode === "logs-shadow") {
+          try { ticket = options?.shadow?.begin(b, header); } catch { /* Diagnostic only. */ }
+        }
+        let blockTouched: ReadonlySet<string>;
+        try {
+          blockTouched = processTouchedBlockActivity(
+            provider, b, uniswapV4PoolManager, header, assertOpen, resolver, mode, blockLogs, undefined, options?.skipDiagnostics === true,
+          );
+          try { void Promise.resolve(ticket?.observeLogs(new Set(blockTouched))).catch(() => {}); } catch { /* Diagnostic only. */ }
+        } catch (error) {
+          try { void Promise.resolve(ticket?.failLogs()).catch(() => {}); } catch { /* Preserve the live error. */ }
+          throw error;
+        }
+        assertOpen();
+        const observation = recordObservation(b, header, blockTouched);
+        mergeObservation(observation, header);
+      }
+    };
+
+    const fetchAndCommitSegmentLogsAdaptive = async (
+      fromBlk: number,
+      toBlk: number,
+      headersByNum: ReadonlyMap<number, BlockTouchedCanonicalAnchor>,
+    ): Promise<void> => {
+      assertOpen();
+      if (fromBlk === toBlk) {
+        const hdr = headersByNum.get(fromBlk)!;
+        const singleLogs = await provider.getLogs({ blockHash: hdr.hash });
+        assertOpen();
+        commitCanonicalSubrange(
+          fromBlk,
+          toBlk,
+          headersByNum,
+          new Map<string, readonly BlockTouchedLog[]>([[hdr.hash, [...singleLogs]]]),
+        );
+        return;
+      }
+      let canonicalByHash: Map<string, BlockTouchedLog[]> | null = null;
+      try {
+        const rangeLogs = await provider.getLogs({ fromBlock: fromBlk, toBlock: toBlk });
+        assertOpen();
+        const byHash = new Map<string, BlockTouchedLog[]>();
+        for (let b = fromBlk; b <= toBlk; b++) {
+          byHash.set(headersByNum.get(b)!.hash, []);
+        }
+        let allMatchedCanonical = true;
+        for (const log of rangeLogs) {
+          if (log.removed === true) continue;
+          const bh = typeof log.blockHash === "string" ? log.blockHash.toLowerCase() : "";
+          const bucket = byHash.get(bh);
+          if (!bucket) {
+            allMatchedCanonical = false;
+            break;
+          }
+          bucket.push(log);
+        }
+        if (allMatchedCanonical) {
+          canonicalByHash = byHash;
+        }
+      } catch (err) {
+        if (isRpcThrottleError(err)) throw err;
+        assertOpen();
+      }
+      if (canonicalByHash !== null) {
+        commitCanonicalSubrange(fromBlk, toBlk, headersByNum, canonicalByHash);
+        return;
+      }
+      const mid = (fromBlk + toBlk) >> 1;
+      await fetchAndCommitSegmentLogsAdaptive(fromBlk, mid, headersByNum);
+      await fetchAndCommitSegmentLogsAdaptive(mid + 1, toBlk, headersByNum);
+    };
+
+    try {
+      let cursorNum = previousNumber + 1;
+      while (cursorNum <= blockNumber) {
+        fillHeaders();
+        assertOpen();
+        const cachedObs = completed.get(cursorNum);
+        if (cachedObs !== undefined) {
+          const header = cursorNum === blockNumber ? pinned : cachedObs.anchor;
+          if (header.parentHash !== lastHash || seenHashes.has(header.hash)) {
+            rejectChain("activity range canonical hash chain mismatch or duplicate");
+          }
+          if (!sameAnchor(cachedObs.anchor, header)) {
+            rejectChain("cached activity block anchor mismatch");
+          }
+          mergeObservation(cachedObs, header);
+          cursorNum++;
+          continue;
+        }
+        let segEnd = Math.min(blockNumber, cursorNum + SEGMENT_BLOCKS - 1);
+        for (let probe = cursorNum + 1; probe <= segEnd; probe++) {
+          if (completed.has(probe)) {
+            segEnd = probe - 1;
+            break;
+          }
+        }
+        const segHeaders = new Map<number, BlockTouchedCanonicalAnchor>();
+        for (let b = cursorNum; b <= segEnd; b++) {
+          fillHeaders();
+          const pending = headerInFlight.get(b);
+          if (pending !== undefined) headerInFlight.delete(b);
+          const settled = await (pending ?? launchHeader(b));
+          fillHeaders();
+          if (settled.status === "rejected") throw settled.reason;
+          assertOpen();
+          const header = settled.value;
+          if (header === null) throw new Error("activity range aborted");
+          const expectedParent = b === cursorNum ? lastHash : segHeaders.get(b - 1)!.hash;
+          if (header.parentHash !== expectedParent || seenHashes.has(header.hash)) {
+            rejectChain("activity range canonical hash chain mismatch or duplicate");
+          }
+          segHeaders.set(b, header);
+        }
+        await fetchAndCommitSegmentLogsAdaptive(cursorNum, segEnd, segHeaders);
+        cursorNum = segEnd + 1;
+      }
+    } finally {
+      windowStopped = true;
+      if (headerInFlight.size > 0) {
+        await Promise.allSettled(headerInFlight.values());
+      }
     }
   } else {
     interface PrefetchedRawBlock {

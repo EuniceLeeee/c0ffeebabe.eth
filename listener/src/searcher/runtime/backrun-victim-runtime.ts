@@ -250,8 +250,11 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
       });
   };
 
-  const onPricing = (snapshot: BlockScanStateSnapshot): void => {
-    if (!snapshot.effectiveMids?.complete) return;
+  let pricingSeq = 0;
+  let stopped = false;
+  let pricingApplyInFlight: Promise<void> | undefined;
+
+  const applyResolvedPricing = (snapshot: BlockScanStateSnapshot, resolvedHead: BackrunBlockHeader): void => {
     const result = graph.applyPricing(snapshot);
     if (result.mode === "initial" || result.mode === "rebuild") {
       tokenEdgeById = new Map(graph.tokenEdgeIndex());
@@ -263,16 +266,15 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
       generation: snapshot.generation,
     };
     compiler.advanceHeadSource(source);
-    void readBackrunHeader(rpc, snapshot.sourceBlockHash).then((h) => {
-      if (head && h.number < head.number) return;
-      head = h;
-      const waiters = headWaiters;
-      headWaiters = [];
-      for (const w of waiters) w(h);
-    }).catch((error) => {
-      log(`header read failed block=${snapshot.sourceBlock}: ${error instanceof Error ? error.message : String(error)}`);
-    });
-    const due = !authoritySource || source.number - authoritySource.number >= COMPILER_REFRESH_INTERVAL_BLOCKS;
+    head = resolvedHead;
+    const waiters = headWaiters;
+    headWaiters = [];
+    for (const w of waiters) w(resolvedHead);
+
+    const due =
+      !authoritySource ||
+      Math.abs(source.number - authoritySource.number) >= COMPILER_REFRESH_INTERVAL_BLOCKS ||
+      source.number < authoritySource.number;
     if (due && !authorityRefreshInFlight) {
       authorityRefreshInFlight = refreshAuthority(source)
         .catch((error) => {
@@ -287,6 +289,28 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
       log(`overlay ${result.mode} block=${result.sourceBlock} applied=${result.applied} removed=${result.removed} ` +
         `quoted=${graph.quotedEdgeCount} historical=${graph.historicalEdgeCount}`);
     }
+  };
+
+  const onPricing = (snapshot: BlockScanStateSnapshot): void => {
+    if (!snapshot.effectiveMids?.complete || stopped) return;
+    const seq = ++pricingSeq;
+    const targetHash = snapshot.sourceBlockHash.toLowerCase();
+    if (head && head.hash === targetHash) {
+      applyResolvedPricing(snapshot, head);
+      return;
+    }
+    const p = readBackrunHeader(rpc, snapshot.sourceBlockHash)
+      .then((h) => {
+        if (stopped || seq !== pricingSeq) return;
+        applyResolvedPricing(snapshot, h);
+      })
+      .catch((error) => {
+        log(`header read failed block=${snapshot.sourceBlock}: ${error instanceof Error ? error.message : String(error)}`);
+      })
+      .finally(() => {
+        if (pricingApplyInFlight === p) pricingApplyInFlight = undefined;
+      });
+    pricingApplyInFlight = p;
   };
 
   const unsubscribe = runtime.onPricingPublished(onPricing);
@@ -305,6 +329,8 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
         const e = graph.getEdge(id);
         return e !== undefined && e.conversion && graph.getQuote(id) !== undefined;
       },
+      isNonPriceImpactEdge: (id) =>
+        graph.getEdge(id)?.tokenEdge.target.toLowerCase() === ADDR.WETH.toLowerCase(),
     }),
     standingMarkerPath,
     ...(options.collector ? { collector: options.collector } : {}),
@@ -331,7 +357,7 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     },
     async settled() {
       for (;;) {
-        const pending = authorityRefreshInFlight ?? prewarmInFlight;
+        const pending = pricingApplyInFlight ?? authorityRefreshInFlight ?? prewarmInFlight;
         if (!pending) return;
         await pending.catch(() => {});
       }
@@ -351,7 +377,9 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
       });
     },
     async shutdown() {
+      stopped = true;
       unsubscribe();
+      await pricingApplyInFlight?.catch(() => {});
       await authorityRefreshInFlight?.catch(() => {});
       await prewarmInFlight;
       await legSessions?.close().catch(() => {});

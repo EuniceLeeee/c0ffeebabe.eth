@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';import test from 'node:test';
 import {ADDR} from '../../shared/constants/addresses.js';
-import {buildEffectiveMids,effectiveAmountReferences,effectiveHistoricalRankingHint,effectiveRowAmountReference,effectiveRowExecutionVerified,
- bindVerifiedSqlNativePoolRestore,withEffectiveRowColumns,exportEffectiveMidReplayState,restoreEffectiveMidReplayState,type EffectiveMidSnapshot,type EffectivePricingInput} from '../blockscan-effective-mid.js';
+import {buildEffectiveMids,countEffectiveUsableQuotes,effectiveAmountReferences,effectiveHistoricalRankingHint,effectiveRowAmountReference,effectiveRowExecutionVerified,
+ bindVerifiedSqlNativePoolRestore,reconcileEffectiveMidSnapshotToReady,withEffectiveRowColumns,exportEffectiveMidReplayState,restoreEffectiveMidReplayState,type EffectiveMidSnapshot,type EffectivePricingInput} from '../blockscan-effective-mid.js';
 import {createBlockScanStartupExecutionPreflight} from '../blockscan-startup-execution-preflight.js';
 import {BlockScanSimRejectCache} from '../blockscan-sim-reject-cache.js';import type {TokenEdge} from '../planner/token-graph.js';
 import {PoolLegRefreshIndex,observePoolLegRefresh} from '../pool-leg-refresh.js';
@@ -349,4 +349,34 @@ test('PoolLegRefreshIndex O(1) acceptsActivity and zero-copy combined parity acr
  const res=observePoolLegRefresh(idx,{kind:'log',address:p1,topics:[],data:'0x'});
  assert.equal(Object.isFrozen(res.legIds),true);
  assert.deepEqual([...res.legIds].sort(),['leg-1','leg-1b']);
+});
+test('cross-identity resume from demoted delta checkpoint with requireFreshEdgeIds keeps poolPlan active and countEffectiveUsableQuotes counts all usable edges',async()=>{
+ const h=harness(),b100=await h.build(100),b101=await h.build(101,b100,[]),b102=await h.build(102,b101,['market']);
+ assert.equal(b102.rows.get('fund-A')!.status,'missing-valuation');
+ assert.equal(b102.rows.get('fund-B')!.status,'missing-valuation');
+ assert.equal(b102.rows.get('market')!.status,'quoted');
+ const priorLineage=structuredClone(exportEffectiveMidReplayState(b102));
+ const priorSnapshot=structuredClone(b102);
+ const reconciled=reconcileEffectiveMidSnapshotToReady({
+  priorSnapshot,
+  priorLineage,
+  priorEdges:graph,
+  nextEdges:graph,
+  weth:w,
+  ownsPaidVariant:owns,
+  retainUnquotedUnchangedEdge:()=>true,
+ });
+ assert.equal(bindVerifiedSqlNativePoolRestore(reconciled.snapshot,graph,reconciled.snapshot.source,owns),3);
+ assert.equal(countEffectiveUsableQuotes(reconciled.snapshot,graph),3);
+ h.calls.length=0;
+ // Force refresh on external-binding edge ('fund-B') via requireFreshEdgeIds while keeping poolPlan active ([] on-chain touched):
+ // untouched 'fund-A' (in restoredPoolOrigins) and 'market' must NOT be re-quoted!
+ const b103=await h.build(103,reconciled.snapshot,[],[],false,graph,new Set(['fund-B']),new Set());
+ assert.deepEqual(h.calls,['fund-B']);
+ assert.equal(b103.rows.get('fund-B')!.status,'quoted');
+ assert.equal(b103.rows.get('fund-A')!.status,'missing-valuation');
+ assert.equal(b103.rows.get('market')!.status,'missing-valuation');
+ assert.equal(effectiveHistoricalRankingHint(b103,h1)?.quotedAt.number,100);
+ assert.equal(effectiveHistoricalRankingHint(b103,t)?.quotedAt.number,102);
+ assert.equal(countEffectiveUsableQuotes(b103,graph),3);
 });

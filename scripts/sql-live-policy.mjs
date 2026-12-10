@@ -30,6 +30,11 @@ export const EXECUTOR = PRODUCTION_BOTVM_ADDRESS.toLowerCase();
 export const CODE = PRODUCTION_BOTVM_CODE_HASH.toLowerCase();
 export const BLOCKS = PRODUCTION_MAX_BLOCKS;
 export const PROFIT_MODE = PRODUCTION_DEFAULT_PROFIT_MODE;
+export const STRATEGIES = Object.freeze(['blockscan', 'backrun']);
+export function permitModeForStrategy(strategy = 'blockscan') {
+  assert(STRATEGIES.includes(strategy), 'invalid strategy');
+  return strategy === 'backrun' ? 'backrun' : 'standalone';
+}
 export const STARTUP_MS = PRODUCTION_STARTUP_PREWARM_BUDGET_MS;
 export const FORMAL_MS = PRODUCTION_FORMAL_RUNTIME_BUDGET_MS;
 export const IDLE_MS = PRODUCTION_IDLE_PROGRESS_BUDGET_MS;
@@ -212,6 +217,8 @@ export function configFor(p, run, r, options = {}) {
   for (const [key, value] of Object.entries(a.familyEnv)) {
     assert(/^SEARCHER_FAMILY_[A-Z0-9_]+_ENABLED$/.test(key) && (value === '0' || value === '1'));
   }
+  const strategy = options.strategy ?? 'blockscan';
+  assert(STRATEGIES.includes(strategy), 'invalid strategy');
   return buildSealedLiveRunConfig({
     releaseDir: RELEASE,
     runDir: run,
@@ -225,6 +232,7 @@ export function configFor(p, run, r, options = {}) {
     resumePrices,
     continuationDir,
     solverInputsPath: '',
+    strategy,
   });
 }
 

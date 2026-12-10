@@ -2,12 +2,19 @@ import { appendFileSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { ethers } from "ethers";
 import { ADDR } from "../../shared/constants/addresses.js";
+import { captureBoundedLiveSession, type BoundedLiveSession } from "../../shared/bounded-live-session.js";
+import { resolveProfitMode, type ProfitMode } from "../../shared/profit-mode.js";
 import { buildSignedBackrunTx } from "../../submitter.js";
 import {
   assertMevBlockerEndpointAllowed,
   DEFAULT_MEV_BLOCKER_WS_URL,
   type MevBlockerSendBundleParams,
 } from "../orderflow/mev-blocker-source.js";
+import {
+  DEFAULT_CREDIT_LIVE_MARKER_PATH,
+  evaluateStandingGuard,
+  type StandingGuardEdge,
+} from "../standing-guard.js";
 import {
   scrubBackrunSecrets,
   type BackrunBundleExecutor,
@@ -38,8 +45,12 @@ export interface MevBlockerExecutorOptions {
   /** Number of consecutive target blocks to cover per wave: `1` (targetBlock only) or
    *  `2` (targetBlock and targetBlock + 1 in parallel with the same nonce). Defaults to `1`. */
   readonly targetBlockSpan?: 1 | 2;
+  readonly creditLiveMarkerPath?: string;
+  readonly resolveEdgeForStandingGuard?: (edgeId: string) => StandingGuardEdge | undefined;
   readonly getOwnerNonce?: (ownerAddress: string) => Promise<number>;
   readonly getOwnerBalanceWei?: (ownerAddress: string) => Promise<bigint> | bigint;
+  readonly boundedSession?: BoundedLiveSession | null;
+  readonly profitMode?: ProfitMode;
   readonly redactionSecrets?: BackrunRedactionSecrets;
   readonly onLog?: (level: "info" | "warn" | "error", msg: string) => void;
 }
@@ -69,6 +80,7 @@ export class MevBlockerExecutor implements BackrunBundleExecutor {
   readonly dryRun: boolean;
   readonly targetBlockSpan: 1 | 2;
   private readonly minNetProfitWei: bigint;
+  private readonly creditMarkerPath: string;
   private readonly wallet?: ethers.Wallet;
   private readonly activeBundles = new Map<string, ActiveBundleRecord>();
 
@@ -84,6 +96,10 @@ export class MevBlockerExecutor implements BackrunBundleExecutor {
     this.dryRun = opts.dryRun ?? true;
     this.targetBlockSpan = opts.targetBlockSpan === 2 ? 2 : 1;
     this.minNetProfitWei = opts.minNetProfitWei ?? 1_000_000_000_000n;
+    this.creditMarkerPath =
+      opts.creditLiveMarkerPath ??
+      process.env.SEARCHER_CREDIT_LIVE_MARKER_PATH?.trim() ??
+      DEFAULT_CREDIT_LIVE_MARKER_PATH;
     if (!this.dryRun) {
       if (opts.allowLiveSubmission !== true) {
         throw new Error(
@@ -118,12 +134,39 @@ export class MevBlockerExecutor implements BackrunBundleExecutor {
     else console.log(line);
   }
 
+  private checkLiveStandingGuard(
+    edgeIds: readonly string[],
+    tokenEdges?: readonly StandingGuardEdge[],
+    leavesStandingPosition?: boolean,
+  ): string | null {
+    if (this.dryRun) return null;
+    const guardEdges: readonly StandingGuardEdge[] =
+      tokenEdges && tokenEdges.length > 0
+        ? tokenEdges
+        : this.opts.resolveEdgeForStandingGuard
+          ? edgeIds.map((id) => this.opts.resolveEdgeForStandingGuard!(id) ?? { leavesStandingPosition: true })
+          : leavesStandingPosition === true
+            ? [{ leavesStandingPosition: true }]
+            : [];
+    if (guardEdges.length === 0) return null;
+    const guard = evaluateStandingGuard(guardEdges, this.creditMarkerPath);
+    return guard.allowed ? null : guard.reason;
+  }
+
   private validateEconomicGate(req: BackrunBundleSubmissionRequest): string | null {
     if (!/^0x[0-9a-fA-F]{64}$/.test(req.victimTxHash)) {
       return "invalid_victim_tx_hash";
     }
     if (!Number.isSafeInteger(req.targetBlock) || req.targetBlock <= 0) {
       return "invalid_target_block";
+    }
+    const standingReject = this.checkLiveStandingGuard(
+      req.edgeIds,
+      req.tokenEdges,
+      req.leavesStandingPosition,
+    );
+    if (standingReject) {
+      return standingReject;
     }
     if (req.expectedGrossProfitWeth <= 0n) {
       return "non_positive_gross_profit";
@@ -162,6 +205,19 @@ export class MevBlockerExecutor implements BackrunBundleExecutor {
    * for worst-case EIP-1559 +12.5% baseFee growth so delayed-inclusion victims still land safely.
    */
   async submitEvaluatedWave(wave: BackrunEvaluatedWave): Promise<BackrunBundleSubmissionResult> {
+    if (!this.dryRun) {
+      const standingReject = this.checkLiveStandingGuard(wave.edgeIds);
+      if (standingReject) {
+        this.rejectedCount++;
+        return {
+          mode: "live",
+          accepted: false,
+          replacementUuid: wave.replacementUuid,
+          targetBlock: wave.targetBlock,
+          rejectedReason: standingReject,
+        };
+      }
+    }
     let sharedNonce: number | undefined;
     let sharedWalletBalance: bigint | undefined;
 
@@ -169,6 +225,16 @@ export class MevBlockerExecutor implements BackrunBundleExecutor {
       if (!this.wallet || !this.opts.executorAddress || !this.opts.getOwnerNonce) {
         throw new Error("live wave signing requires wallet, executorAddress, and getOwnerNonce");
       }
+      this.opts.boundedSession?.assertActive();
+      const primarySession = captureBoundedLiveSession({
+        wallet: this.wallet.address,
+        executor: this.opts.executorAddress,
+        chainId: this.opts.chainId ?? 1,
+        targetBlock: wave.targetBlock,
+        mode: "backrun",
+        profitMode: resolveProfitMode(this.opts.profitMode),
+      });
+      primarySession?.assertActive();
       sharedNonce = await this.opts.getOwnerNonce(this.wallet.address);
       sharedWalletBalance = this.opts.getOwnerBalanceWei
         ? await this.opts.getOwnerBalanceWei(this.wallet.address)
@@ -186,10 +252,12 @@ export class MevBlockerExecutor implements BackrunBundleExecutor {
       let signedRawTx = "0x";
       let appliedCoinbaseBidWei = target.coinbaseBidWei;
       let appliedNetProfitWei = target.expectedNetProfitWei;
+      let targetSession: BoundedLiveSession | null = this.opts.boundedSession ?? null;
 
       if (!this.dryRun) {
         const gasUsedNum = Number(wave.gasUsed);
         try {
+          this.opts.boundedSession?.assertActive();
           const signed = await buildSignedBackrunTx({
             calldataHex: wave.executeCalldataHex,
             gasUsed: gasUsedNum,
@@ -200,6 +268,7 @@ export class MevBlockerExecutor implements BackrunBundleExecutor {
             targetBlock: target.targetBlock,
             chainId: this.opts.chainId ?? 1,
             submissionMode: "backrun",
+            profitMode: resolveProfitMode(this.opts.profitMode),
             bribeGasBasis: "measured-gas",
             bribePaymentMode: wave.bribeMode ?? "coinbase-transfer",
             nativeCoinbaseSweep: true,
@@ -212,6 +281,7 @@ export class MevBlockerExecutor implements BackrunBundleExecutor {
             walletBalanceOverride: sharedWalletBalance!,
           });
           signedRawTx = signed.signedBackrunTx;
+          targetSession = signed.liveSession ?? this.opts.boundedSession ?? null;
           if ((wave.bribeMode ?? "coinbase-transfer") === "gas-priority-fee") {
             appliedCoinbaseBidWei = signed.fees.estimatedBribeWei;
             appliedNetProfitWei =
@@ -219,6 +289,20 @@ export class MevBlockerExecutor implements BackrunBundleExecutor {
           }
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
+          if (target.targetBlock > wave.targetBlock && /^bounded-live:target-outside-window$/.test(msg)) {
+            this.rejectedCount++;
+            this.log(
+              "warn",
+              `rejected wave=${wave.wave} target=${target.targetBlock}: target_outside_permit_window (${msg})`,
+            );
+            return {
+              mode: "live",
+              accepted: false,
+              replacementUuid: target.replacementUuid,
+              targetBlock: target.targetBlock,
+              rejectedReason: "target_outside_permit_window",
+            };
+          }
           if (/wallet cannot cover/i.test(msg)) {
             this.rejectedCount++;
             this.log(
@@ -253,6 +337,7 @@ export class MevBlockerExecutor implements BackrunBundleExecutor {
         bribeMode: wave.bribeMode,
         wave: wave.wave,
         evalMs: wave.evalMs,
+        ...(targetSession ? { liveSession: targetSession } : {}),
       });
     };
 
@@ -381,6 +466,18 @@ export class MevBlockerExecutor implements BackrunBundleExecutor {
     }
 
     const t0 = performance.now();
+    const activeSession =
+      req.liveSession ??
+      this.opts.boundedSession ??
+      captureBoundedLiveSession({
+        wallet: this.wallet!.address,
+        executor: this.opts.executorAddress!,
+        chainId: this.opts.chainId ?? 1,
+        targetBlock: req.targetBlock,
+        mode: "backrun",
+        profitMode: resolveProfitMode(this.opts.profitMode),
+      });
+    activeSession?.assertActive();
     let bundleHash: string;
     try {
       bundleHash = await this.opts.transport.sendBundleOverWs({

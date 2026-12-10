@@ -11,7 +11,7 @@ export type StandingGuardResult =
   | { allowed: true; reason?: undefined; containsStandingPosition: boolean }
   | { allowed: false; reason: StandingGuardReason; containsStandingPosition: boolean };
 
-interface StandingGuardEdge {
+export interface StandingGuardEdge {
   leavesStandingPosition: boolean;
   slotKind?: SlotKind;
   protocolAction?: ProtocolAction;

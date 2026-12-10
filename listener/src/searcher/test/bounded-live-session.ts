@@ -161,7 +161,7 @@ async function main(): Promise<void> {
     assert.equal(signs, 1); assert.equal(sends, 5);
     reset(); write({ profitMode: "positive-gross-profit" });
     const evFirst = await router.submit({ mode: "standalone", profitMode: "positive-ev",
-      victimTxHash: "", backrunCalldata: params.calldataHex, targetBlock: params.targetBlock,
+      victimTxHash: "", backrunCalldata: params.calldataHex, targetBlock: params.targetBlock + 1,
       expectedProfit: 64_001n, expectedProfitEth: 1_000_000_000_000_000n, bribeWei: 1n,
       maxBaseFeePerGas: params.maxBaseFeePerGas, gasUsed: params.gasUsed });
     assert.equal(evFirst.filter(r => r.accepted).length, 5);

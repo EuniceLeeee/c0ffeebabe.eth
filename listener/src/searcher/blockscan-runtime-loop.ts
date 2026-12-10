@@ -3742,12 +3742,38 @@ export class BlockScanRuntimeLoop {
         const snapshot = runtime.snapshot;
         diagnostic?.onSnapshot(snapshot);
         if (diagnostic?.through === "prices") {
+          runtimeSourceBlock = snapshot.sourceBlock;
+          exactSourceBlockHash = snapshot.sourceBlockHash;
+          exactSourceGeneration = snapshot.generation;
           // A bounded historical window reuses this same live loop. A complete
-          // first price publication must not leave every successor in bootstrap.
+          // first price publication must not leave every successor in bootstrap,
+          // and live backrun supervisors require warm/hash publications to arm permits.
           if (startupWarmAttempt) {
             this.startupWarmPending = false;
             outcome = "startup_warm";
             skippedReason = `startup_warm_${runtime.status}`;
+            console.log(
+              `[searcher/blockscan-nminus1-state] ${JSON.stringify({
+                sourceBlock: snapshot.sourceBlock,
+                sourceBlockHash: snapshot.sourceBlockHash,
+                generation: snapshot.generation,
+                status: runtime.status,
+                priced: runtime.pricing.coverage.resolvedEdgeKeys.length,
+                expected: runtime.pricing.coverage.expectedEdgeKeys.length,
+                issueCount: runtime.issues.length,
+                wallMs: Math.max(0, Date.now() - passWorkerStartedAtMs),
+                warm: true,
+              })}`,
+            );
+            console.log(
+              `[searcher/blockscan-startup-warm] ${JSON.stringify({
+                sourceBlock: snapshot.sourceBlock,
+                generation: snapshot.generation,
+                status: runtime.status,
+                wallMs: Math.max(0, Date.now() - passWorkerStartedAtMs),
+                issueCount: runtime.issues.length,
+              })}`,
+            );
           }
           return;
         }

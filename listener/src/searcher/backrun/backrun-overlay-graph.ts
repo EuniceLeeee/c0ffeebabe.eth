@@ -6,6 +6,7 @@ import {
   type RawTokenRate,
 } from "../blockscan-amount-reference.js";
 import {
+  effectiveRestoredPoolOrigins,
   visitEffectiveEnumerationQuotes,
   type EffectiveEnumerationPricing,
 } from "../blockscan-effective-mid.js";
@@ -340,6 +341,35 @@ export class BackrunOverlayGraph {
         historical++;
       }
     }
+    const restoredOrigins = pricing.effectiveMids
+      ? effectiveRestoredPoolOrigins(pricing.effectiveMids, pricing.graph.edges)
+      : undefined;
+    if (restoredOrigins) {
+      for (const [id, originRow] of restoredOrigins) {
+        if (quotes.has(id)) continue;
+        const curRow = rows?.get(id);
+        if (curRow && curRow.status !== "missing-valuation") continue;
+        if (
+          originRow.status === "quoted" &&
+          typeof originRow.amountIn === "bigint" &&
+          originRow.amountIn > 0n &&
+          typeof originRow.amountOut === "bigint" &&
+          originRow.amountOut > 0n
+        ) {
+          const variantId = originRow.executionVerification?.variantId;
+          quotes.set(
+            id,
+            Object.freeze({
+              amountIn: originRow.amountIn,
+              amountOut: originRow.amountOut,
+              ...(variantId ? { variantId } : {}),
+              historical: true as const,
+            }),
+          );
+          historical++;
+        }
+      }
+    }
     this.historicalQuoteCount = historical;
     const edges = pricing.graph.edges;
     const rebuild = this.session === undefined || this.graphEdges !== edges;
@@ -436,6 +466,25 @@ export class BackrunOverlayGraph {
     const id = this.poolIdByInstance.size;
     this.poolIdByInstance.set(instanceKey, id);
     return id;
+  }
+
+  private resolveEdgePoolIds(edge: BackrunEdgeRecord): {
+    readonly primaryPoolId: number;
+    readonly extraPoolIds: readonly number[];
+  } {
+    const primaryKey = edge.resources[0] ?? edge.instanceKey;
+    const primaryPoolId = this.getOrAddPoolId(primaryKey);
+    if (edge.resources.length <= 1) {
+      return { primaryPoolId, extraPoolIds: [] };
+    }
+    const extraPoolIds: number[] = [];
+    for (let k = 1; k < edge.resources.length; k++) {
+      const pid = this.getOrAddPoolId(edge.resources[k]!);
+      if (pid !== primaryPoolId && !extraPoolIds.includes(pid)) {
+        extraPoolIds.push(pid);
+      }
+    }
+    return { primaryPoolId, extraPoolIds };
   }
 
   private computeValuation(edge: BackrunEdgeRecord, amountIn: bigint, amountOut: bigint): {
@@ -663,6 +712,8 @@ export class BackrunOverlayGraph {
     const fromArr = new Uint32Array(n);
     const toArr = new Uint32Array(n);
     const poolArr = new Uint32Array(n);
+    const extraResourceOffsets = new Uint32Array(n + 1);
+    const extraResourcePoolsList: number[] = [];
     const hasValArr = new Uint8Array(n);
     const valFloatArr = new Float64Array(n);
     const quoteFloatArr = new Float64Array(n);
@@ -677,7 +728,10 @@ export class BackrunOverlayGraph {
       this.slotOrder.push((i + 1) * SLOT_ORDER_STEP);
       fromArr[i] = this.getOrAddTokenId(edge.tokenIn);
       toArr[i] = this.getOrAddTokenId(edge.tokenOut);
-      poolArr[i] = this.getOrAddPoolId(edge.instanceKey);
+      const { primaryPoolId, extraPoolIds } = this.resolveEdgePoolIds(edge);
+      poolArr[i] = primaryPoolId;
+      extraResourceOffsets[i] = extraResourcePoolsList.length;
+      for (const ep of extraPoolIds) extraResourcePoolsList.push(ep);
       const v = this.computeValuation(edge, q.amountIn, q.amountOut);
       hasValArr[i] = v.hasValue ? 1 : 0;
       valFloatArr[i] = v.valFloat;
@@ -698,11 +752,14 @@ export class BackrunOverlayGraph {
       offsets[base + 4] = words.length;
       this.upsertOffersForSlot(i, edge, q.amountIn, q.amountOut, v.mIn, v.mOut);
     }
+    extraResourceOffsets[n] = extraResourcePoolsList.length;
     offsets[n * 4] = words.length;
     this.session!.resetAndEnumerate({
       from: fromArr,
       to: toArr,
       pool: poolArr,
+      extraResourceOffsets,
+      extraResourcePools: Uint32Array.from(extraResourcePoolsList),
       hasValue: hasValArr,
       valFloat: valFloatArr,
       quoteFloat: quoteFloatArr,
@@ -768,6 +825,8 @@ export class BackrunOverlayGraph {
     const fromArr = new Uint32Array(m);
     const toArr = new Uint32Array(m);
     const poolArr = new Uint32Array(m);
+    const extraResourceOffsets = new Uint32Array(m + 1);
+    const extraResourcePoolsList: number[] = [];
     const hasValArr = new Uint8Array(m);
     const valFloatArr = new Float64Array(m);
     const quoteFloatArr = new Float64Array(m);
@@ -795,7 +854,12 @@ export class BackrunOverlayGraph {
       indices[i] = slot;
       fromArr[i] = this.getOrAddTokenId(edge.tokenIn);
       toArr[i] = this.getOrAddTokenId(edge.tokenOut);
-      poolArr[i] = this.getOrAddPoolId(edge.instanceKey);
+      const { primaryPoolId, extraPoolIds } = this.resolveEdgePoolIds(edge);
+      poolArr[i] = primaryPoolId;
+      extraResourceOffsets[i] = extraResourcePoolsList.length;
+      if (!isValOnly) {
+        for (const ep of extraPoolIds) extraResourcePoolsList.push(ep);
+      }
       hasValArr[i] = v.hasValue ? 1 : 0;
       valFloatArr[i] = v.valFloat;
       quoteFloatArr[i] = v.quoteFloat;
@@ -817,12 +881,15 @@ export class BackrunOverlayGraph {
       offsets[base + 4] = words.length;
       this.upsertOffersForSlot(slot, edge, q.amountIn, q.amountOut, v.mIn, v.mOut);
     }
+    extraResourceOffsets[m] = extraResourcePoolsList.length;
     offsets[m * 4] = words.length;
     this.session!.updateAndEnumerate({
       indices,
       from: fromArr,
       to: toArr,
       pool: poolArr,
+      extraResourceOffsets,
+      extraResourcePools: Uint32Array.from(extraResourcePoolsList),
       hasValue: hasValArr,
       valFloat: valFloatArr,
       quoteFloat: quoteFloatArr,
@@ -1217,8 +1284,8 @@ export class BackrunOverlayGraph {
       deadlineAtMs: Math.max(deadlineAtMs, Date.now() + Math.max(0, options.minRustBudgetMs ?? 10)),
       threads,
       memoryLimitBytes,
-      // Post-filters below may reject cycles; leave enough headroom past truncation.
-      maxResults: Math.max(64, maxCandidates * 8),
+      // Native DFS prunes shared extra_resources inline; keep modest headroom above maxCandidates.
+      maxResults: Math.max(32, maxCandidates * 2),
     }, (slotPath, num, den) => {
       const edgeIds: string[] = [];
       for (const s of slotPath) {

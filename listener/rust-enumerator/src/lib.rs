@@ -96,6 +96,8 @@ pub struct CompactJointInput {
     pub deadline_at_ms: f64,
     pub threads: u32,
     pub memory_limit_bytes: f64,
+    pub extra_resource_offsets: Option<Uint32Array>,
+    pub extra_resource_pools: Option<Uint32Array>,
 }
 
 #[napi(object)]
@@ -129,6 +131,8 @@ pub struct CompactJointDeltaInput {
     pub value_only: Option<Uint8Array>,
     pub slot_orders: Option<Float64Array>,
     pub slots_len: Option<u32>,
+    pub extra_resource_offsets: Option<Uint32Array>,
+    pub extra_resource_pools: Option<Uint32Array>,
 }
 
 #[napi(object)]

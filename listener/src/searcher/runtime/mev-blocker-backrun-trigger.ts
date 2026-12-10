@@ -1,5 +1,10 @@
 import { join } from "node:path";
 import { ethers } from "ethers";
+import {
+  assertPendingBoundedLiveSession,
+  captureBoundedLiveSession,
+} from "../../shared/bounded-live-session.js";
+import { resolveProfitMode } from "../../shared/profit-mode.js";
 import { MevBlockerExecutor } from "../execution/mev-blocker-channel.js";
 import { MevBlockerWsCollector } from "../orderflow/mev-blocker-source.js";
 import type { BackrunPendingTxEvent } from "../backrun/types.js";
@@ -60,8 +65,10 @@ export async function startMevBlockerBackrunTrigger(input: {
   const allowLive = env.SEARCHER_BACKRUN_ALLOW_LIVE === "1";
   if (!input.dryRun) {
     // Same bounded-live envelope as BlockScan: a dated permit and explicit opt-in.
-    if (!env.SEARCHER_LIVE_SESSION_PATH) {
-      throw new Error("live backrun submission requires SEARCHER_LIVE_SESSION_PATH (bounded-live permit)");
+    if (!env.SEARCHER_LIVE_SESSION_PATH?.trim() || !env.SEARCHER_LIVE_SESSION_ID?.trim()) {
+      throw new Error(
+        "live backrun submission requires SEARCHER_LIVE_SESSION_PATH and SEARCHER_LIVE_SESSION_ID (bounded-live permit)",
+      );
     }
     if (!allowLive) throw new Error("live backrun submission requires SEARCHER_BACKRUN_ALLOW_LIVE=1");
   }
@@ -100,6 +107,7 @@ export async function startMevBlockerBackrunTrigger(input: {
     return snap;
   };
 
+  const profitMode = resolveProfitMode(env.SEARCHER_BLOCKSCAN_PROFIT_MODE ?? env.SEARCHER_PROFIT_MODE);
   const executor = new MevBlockerExecutor({
     transport: {
       endpointUrl: collector.wsUrl,
@@ -110,10 +118,24 @@ export async function startMevBlockerBackrunTrigger(input: {
     allowLiveSubmission: !input.dryRun && allowLive,
     targetBlockSpan: env.SEARCHER_BACKRUN_TARGET_BLOCK_SPAN === "1" ? 1 : 2,
     minNetProfitWei,
+    profitMode,
     shadowLogPath: env.SEARCHER_BACKRUN_SHADOW_LOG ?? join(process.cwd(), "logs", "backrun-shadow.jsonl"),
     ...(input.dryRun || !input.signerPrivateKey ? {} : { signerPrivateKey: input.signerPrivateKey }),
     executorAddress: input.executorAddress,
     redactionSecrets: secrets,
+    ...(env.SEARCHER_CREDIT_LIVE_MARKER_PATH
+      ? { creditLiveMarkerPath: env.SEARCHER_CREDIT_LIVE_MARKER_PATH }
+      : {}),
+    resolveEdgeForStandingGuard: (id) => {
+      const te = victimRuntime?.graph.getEdge(id)?.tokenEdge;
+      return te
+        ? {
+            leavesStandingPosition: te.leavesStandingPosition,
+            slotKind: te.slotKind,
+            protocolAction: te.protocolAction,
+          }
+        : { leavesStandingPosition: true };
+    },
     getOwnerBalanceWei: async () => (await ownerState()).balanceWei,
     getOwnerNonce: async () => (await ownerState()).nonce,
     onLog: (level, msg) => {
@@ -221,7 +243,38 @@ export async function startMevBlockerBackrunTrigger(input: {
   const statsTimer = setInterval(() => log(`metrics ${JSON.stringify(metrics())}`), 15_000);
   statsTimer.unref?.();
 
-  await victimRuntime.ready();
+  const initialHead = await victimRuntime.ready();
+  if (!input.dryRun) {
+    // Fail-closed at startup if permit.json is missing, expired, wrong mode, or identity-mismatched.
+    // Under bounded-live-launcher, permit.json starts in status='pending' until the first steady-state
+    // post-warm head arms it; MevBlockerExecutor still requires status='active' for every live bundle.
+    try {
+      const startupSession = captureBoundedLiveSession({
+        wallet: ownerAddress,
+        executor: input.executorAddress,
+        chainId: 1,
+        targetBlock: initialHead.number + 1,
+        mode: "backrun",
+        profitMode,
+      });
+      if (!startupSession) {
+        throw new Error("live backrun submission requires an active BoundedLiveSession permit");
+      }
+      startupSession.assertActive();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg === "bounded-live:inactive") {
+        assertPendingBoundedLiveSession({
+          wallet: ownerAddress,
+          executor: input.executorAddress,
+          profitMode,
+          mode: "backrun",
+        });
+      } else {
+        throw err;
+      }
+    }
+  }
   await collector.start();
   log(`started mode=${input.dryRun ? "dry-run" : "live"} concurrency=${concurrency} head=${victimRuntime.currentHead()?.number}`);
 

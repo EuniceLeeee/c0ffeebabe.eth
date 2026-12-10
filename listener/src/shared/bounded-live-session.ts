@@ -124,6 +124,7 @@ export function assertPendingBoundedLiveSession(params: {
   wallet: string;
   executor: string;
   profitMode: ProfitMode;
+  mode?: "standalone" | "backrun";
 }, markerPath = "/opt/MEV/.deploy-live"): void {
   const path = process.env.SEARCHER_LIVE_SESSION_PATH;
   const runId = process.env.SEARCHER_LIVE_SESSION_ID;
@@ -132,6 +133,7 @@ export function assertPendingBoundedLiveSession(params: {
   if (marker?.runId !== runId || marker.permitPath !== path) fail("startup-marker-mismatch");
   const permit = readPermit(path, "pending");
   if (permit.runId !== runId || permit.firstTargetBlock !== 1 ||
+      (params.mode !== undefined && permit.mode !== params.mode) ||
       permit.wallet.toLowerCase() !== params.wallet.toLowerCase() ||
       permit.executor.toLowerCase() !== params.executor.toLowerCase() ||
       resolveProfitMode(permit.profitMode) !== params.profitMode) {

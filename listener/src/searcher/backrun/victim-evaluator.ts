@@ -205,6 +205,7 @@ export interface BackrunRouteCompiler {
     readonly sourceBlock: number;
     readonly sourceBlockHash: string;
     readonly alreadyRotated?: boolean;
+    readonly quoteOverrides?: ReadonlyMap<string, { readonly amountIn: bigint; readonly amountOut: bigint }>;
   }): {
     readonly executeCalldataHex: string;
     readonly profitToken: string;
@@ -929,6 +930,7 @@ export class VictimOverlayEvaluator {
         }
       }
       const round2Ms = performance.now() - r2Start;
+      const postVictimQuoteMap = new Map(postVictimQuotes.map((q) => [q.edgeId, q]));
 
       // 3. CPU Lock-Free Read-Only Rust Overlay Enumeration (< 2ms, ALL 212 verified flashloan tokens)
       const fundingTokens =
@@ -1084,6 +1086,7 @@ export class VictimOverlayEvaluator {
             sourceBlock: head.number,
             sourceBlockHash: head.hash,
             alreadyRotated: Boolean(compiler.resolveCycleFlashRotations),
+            quoteOverrides: postVictimQuoteMap,
           });
           if (!compiled) continue;
 
@@ -1978,6 +1981,7 @@ export class VictimOverlayEvaluator {
                   sourceBlock: head.number,
                   sourceBlockHash: head.hash,
                   alreadyRotated: true,
+                  quoteOverrides: postVictimQuoteMap,
                 });
                 if (!compiled || !compiled.plan) continue;
                 refineTrials.push({
@@ -2076,6 +2080,7 @@ export class VictimOverlayEvaluator {
                 amountIn: amtRaw,
                 sourceBlock: head.number,
                 sourceBlockHash: head.hash,
+                quoteOverrides: postVictimQuoteMap,
               });
               if (!compiled) continue;
               const item = buildSolverBatchItem(compiled.profitToken, compiled.executeCalldataHex);

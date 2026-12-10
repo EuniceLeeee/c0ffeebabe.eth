@@ -161,10 +161,15 @@ export function buildSealedLiveRunConfig({
   resumePrices = baseSettings.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_ENABLED ?? "1",
   continuationDir = PRODUCTION_LIVE_CONTINUATION_DIR,
   solverInputsPath = "",
+  strategy = "blockscan",
 }) {
   assert(
     resumePrices === "0" || resumePrices === "1",
     `invalid resumePrices: ${resumePrices}`,
+  );
+  assert(
+    strategy === "blockscan" || strategy === "backrun",
+    `invalid strategy: ${strategy}`,
   );
   const config = {
     ...baseSettings,
@@ -195,6 +200,13 @@ export function buildSealedLiveRunConfig({
     SEARCHER_CREDIT_LIVE_MARKER_PATH: join(runDir, "standing-credit-not-authorized"),
     SEARCHER_LIVE_SESSION_PATH: join(runDir, "permit.json"),
     SEARCHER_LIVE_SESSION_ID: runDir.split("/").pop(),
+    ...(strategy === "backrun"
+      ? {
+          SEARCHER_BACKRUN_TRIGGER: "mev-blocker",
+          SEARCHER_BACKRUN_ALLOW_LIVE: "1",
+          SEARCHER_BACKRUN_SHADOW_LOG: join(runDir, "backrun-shadow.jsonl"),
+        }
+      : {}),
   };
   assertValidPublicEnvRecord(config);
   return config;

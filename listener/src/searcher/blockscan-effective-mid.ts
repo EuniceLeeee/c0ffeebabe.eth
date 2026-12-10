@@ -466,6 +466,67 @@ export function effectiveHistoricalRankingDeltaSince(
     ? state.inspectedEdgeIds
     : undefined;
 }
+export function effectiveRestoredPoolOrigins(
+  snapshot: EffectiveMidSnapshot,
+  edges: readonly TokenEdge[],
+): ReadonlyMap<string, EffectiveMidRow> | undefined {
+  const state = rankingState.get(snapshot);
+  if (state?.edges === edges) return state.restoredPoolOrigins;
+  return anchoredReplayGraphs.get(snapshot) === edges
+    ? restoredReplayPoolOrigins.get(snapshot)
+    : undefined;
+}
+
+/**
+ * Counts every direction that currently carries a valid positive quote in
+ * `snapshot`, across both freshly quoted/credit `snapshot.rows` and untouched
+ * carried/restored directions in `rankingState.byId` / `restoredPoolOrigins`.
+ */
+export function countEffectiveUsableQuotes(
+  snapshot: EffectiveMidSnapshot,
+  edges: readonly TokenEdge[],
+): number {
+  const counted = new Set<string>();
+  for (const [edgeId, row] of snapshot.rows) {
+    if (
+      row.status === "quoted" &&
+      typeof row.amountIn === "bigint" &&
+      row.amountIn > 0n &&
+      typeof row.amountOut === "bigint" &&
+      row.amountOut > 0n
+    ) {
+      counted.add(edgeId);
+    }
+  }
+  const state = rankingState.get(snapshot);
+  if (state?.edges === edges) {
+    for (const [edgeId, entry] of state.byId) {
+      if (
+        entry.hint.amountIn > 0n &&
+        entry.hint.amountOut > 0n &&
+        snapshot.rows.get(edgeId)?.status === "missing-valuation"
+      ) {
+        counted.add(edgeId);
+      }
+    }
+  }
+  const origins = effectiveRestoredPoolOrigins(snapshot, edges);
+  if (origins) {
+    for (const [edgeId, row] of origins) {
+      if (
+        row.status === "quoted" &&
+        typeof row.amountIn === "bigint" &&
+        row.amountIn > 0n &&
+        typeof row.amountOut === "bigint" &&
+        row.amountOut > 0n &&
+        snapshot.rows.get(edgeId)?.status === "missing-valuation"
+      ) {
+        counted.add(edgeId);
+      }
+    }
+  }
+  return counted.size;
+}
 
 // Native changes belong to the effective producer, not to a second table scan.
 // Weak previous ownership avoids retaining every historical publication.

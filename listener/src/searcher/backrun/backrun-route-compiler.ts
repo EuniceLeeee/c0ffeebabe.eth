@@ -165,15 +165,23 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
 
   private compileLeg(
     edgeId: string,
+    quoteOverride?: { readonly amountIn: bigint; readonly amountOut: bigint },
   ): { tokenIn: string; tokenOut: string; program: string; instanceKey: string } | null {
     const tokenEdge = this.opts.tokenEdgeById.get(edgeId);
     const shadow = this.opts.graph.getEdge(edgeId);
     if (!tokenEdge || !shadow) return null;
-    const variantId = this.opts.graph.getQuote(edgeId)?.variantId;
+    const isCredit = tokenEdge.edgeKind === "credit" || shadow.leavesStandingPosition;
+    const baseQuote = this.opts.graph.getQuote(edgeId);
+    const effectiveQuote = quoteOverride ?? baseQuote;
+    const variantId = baseQuote?.variantId;
     const cacheKey = `${edgeId}\u001f${variantId ?? ""}`;
-    const cached = this.legCache.get(cacheKey);
-    if (cached !== undefined) {
-      return { ...cached, instanceKey: shadow.instanceKey };
+    if (!isCredit) {
+      const cached = this.legCache.get(cacheKey);
+      if (cached !== undefined) {
+        return { ...cached, instanceKey: shadow.instanceKey };
+      }
+    } else if (!effectiveQuote || effectiveQuote.amountIn <= 0n || effectiveQuote.amountOut <= 0n) {
+      return null;
     }
 
     const legSession = this.opts.getLegSession(tokenEdge);
@@ -208,6 +216,14 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
           executor: this.executorAddress,
           runtimeEvidence: [],
           ...(vId !== undefined ? { variantId: vId } : {}),
+          ...(isCredit && effectiveQuote
+            ? {
+                creditRuntimeRate: {
+                  amountIn: effectiveQuote.amountIn,
+                  amountOut: effectiveQuote.amountOut,
+                },
+              }
+            : {}),
         });
         if (built) {
           const entry = {
@@ -215,8 +231,10 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
             tokenOut: tokenEdge.tokenOut,
             program: built.program,
           };
-          if (this.legCache.size >= 32_768) this.legCache.clear();
-          this.legCache.set(cacheKey, entry);
+          if (!isCredit) {
+            if (this.legCache.size >= 32_768) this.legCache.clear();
+            this.legCache.set(cacheKey, entry);
+          }
           return { ...entry, instanceKey: shadow.instanceKey };
         }
       } catch {
@@ -527,6 +545,7 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
     readonly sourceBlock: number;
     readonly sourceBlockHash: string;
     readonly alreadyRotated?: boolean;
+    readonly quoteOverrides?: ReadonlyMap<string, { readonly amountIn: bigint; readonly amountOut: bigint }>;
   }): {
     readonly executeCalldataHex: string;
     readonly profitToken: string;
@@ -571,7 +590,7 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
     let leavesStandingPosition = false;
 
     for (const eid of targetEdgeIds) {
-      const leg = this.compileLeg(eid);
+      const leg = this.compileLeg(eid, input.quoteOverrides?.get(eid));
       const shadow = this.opts.graph.getEdge(eid);
       if (!leg || !shadow) return null;
       if (shadow.leavesStandingPosition) leavesStandingPosition = true;

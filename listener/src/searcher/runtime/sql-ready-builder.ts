@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { constants, existsSync, statSync } from "node:fs";
-import { copyFile, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
@@ -21,6 +21,7 @@ import {
   augmentSqlWithHookDataState,
   mergeSelectorTxCounts,
 } from "../sql-incremental-window-cli.js";
+import { loadVerifiedTouchBindingsTableSync } from "../parquet-edge-touch-bindings.js";
 import { sealSqlLiveInput } from "../sql-live-input-cli.js";
 import { assertReadyInputContainedInRoot } from "../sql-live-intake.js";
 import { loadLiveSqlTables } from "../sql-live-tables.js";
@@ -541,6 +542,36 @@ export async function importReadyPackageToIsolatedDir(
 
   await copyFile(srcEdgePath, destEdgePath, constants.COPYFILE_EXCL);
   await copyFile(srcFundingPath, destFundingPath, constants.COPYFILE_EXCL);
+
+  const candidateTouchDirs = [
+    dirname(sourceInputPath),
+    dirname(srcEdgePath),
+    join(dirname(dirname(sourceInputPath)), "touch-bindings"),
+  ];
+  const seenCandidateTouchDirs = new Set<string>();
+  for (const candidateTouchDir of candidateTouchDirs) {
+    const resolvedDir = resolve(candidateTouchDir);
+    if (seenCandidateTouchDirs.has(resolvedDir)) continue;
+    seenCandidateTouchDirs.add(resolvedDir);
+    const srcTouchBindingsPath = join(resolvedDir, "edge-touch-bindings.ndjson.gz");
+    if (existsSync(srcTouchBindingsPath) && statSync(srcTouchBindingsPath).isFile()) {
+      try {
+        loadVerifiedTouchBindingsTableSync(srcTouchBindingsPath, undefined, {
+          enforceSourceEdgesSha256: loadedSource.manifest.edgeSha256,
+        });
+      } catch {
+        continue;
+      }
+      const destTouchBindingsPath = join(destDir, "edge-touch-bindings.ndjson.gz");
+      await copyFile(
+        srcTouchBindingsPath,
+        destTouchBindingsPath,
+        constants.COPYFILE_EXCL,
+      );
+      await chmod(destTouchBindingsPath, 0o444);
+      break;
+    }
+  }
 
   const alreadyCanonicalLocal =
     rawInput.swaps.manifest === "fixed-edge-manifest.json" &&

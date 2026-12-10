@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { getAddress, keccak256 } from "ethers";
 import { loadBotVmRuntimeCode } from "../shared/executor/botvm-executor.js";
 import { loadLiveSqlTables } from "./sql-live-tables.js";
@@ -96,6 +97,7 @@ export function assertReadyInputContainedInRoot(
 export function resolveVerifiedTouchBindingsFromEnvOrReceipt(options: {
   readonly env?: NodeJS.ProcessEnv;
   readonly receiptPath?: string;
+  readonly sqlInputPath?: string;
   readonly enforceTouchBindings?: boolean;
   readonly enforceSourceEdgesSha256?: string;
   readonly logLoaded?: boolean;
@@ -121,6 +123,23 @@ export function resolveVerifiedTouchBindingsFromEnvOrReceipt(options: {
           touchBindingsPath ||= candidatePath;
           touchBindingsSha256 ||= receiptDoc.touchBindings.sha256.toLowerCase();
         }
+      }
+    }
+  }
+  const candidateSqlInput = options.sqlInputPath?.trim() || env.SEARCHER_SQL_LIVE_INPUT_PATH?.trim() || "";
+  if ((!touchBindingsPath || !touchBindingsSha256) && candidateSqlInput) {
+    const sqlInputDir = dirname(resolve(candidateSqlInput));
+    const candidateBindingsPaths = [
+      join(sqlInputDir, "edge-touch-bindings.ndjson.gz"),
+      ...(env.SEARCHER_READY_ROOT
+        ? []
+        : [join(dirname(sqlInputDir), "touch-bindings", "edge-touch-bindings.ndjson.gz")]),
+    ];
+    for (const candidateBindings of candidateBindingsPaths) {
+      if (existsSync(candidateBindings) && statSync(candidateBindings).isFile()) {
+        touchBindingsPath = candidateBindings;
+        touchBindingsSha256 = createHash("sha256").update(readFileSync(candidateBindings)).digest("hex");
+        break;
       }
     }
   }
@@ -226,6 +245,7 @@ export async function initializeSqlLiveProducer(input: {
       (env.SEARCHER_DRY_RUN !== "1" && (env.SEARCHER_SUBMIT === "1" || env.SEARCHER_BLOCKSCAN_SUBMIT === "1"));
     const touchBindings = resolveVerifiedTouchBindingsFromEnvOrReceipt({
       env,
+      sqlInputPath: path,
       enforceTouchBindings,
       enforceSourceEdgesSha256: manifest.edgeSha256,
       logLoaded: true,

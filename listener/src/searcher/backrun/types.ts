@@ -1,3 +1,6 @@
+import type { BoundedLiveSession } from "../../shared/bounded-live-session.js";
+import type { StandingGuardEdge } from "../standing-guard.js";
+
 export interface Eip7702Authorization {
   readonly chainId: string;
   readonly address: string;
@@ -103,8 +106,11 @@ export interface BackrunBundleSubmissionRequest {
   readonly profitToken?: string;
   readonly expectedGrossProfitRaw?: bigint;
   readonly bribeMode?: "coinbase-transfer" | "gas-priority-fee";
+  readonly tokenEdges?: readonly StandingGuardEdge[];
+  readonly leavesStandingPosition?: boolean;
   readonly wave: 1 | 2;
   readonly evalMs: number;
+  readonly liveSession?: BoundedLiveSession | null;
 }
 
 export interface BackrunBundleSubmissionResult {

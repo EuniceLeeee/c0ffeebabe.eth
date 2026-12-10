@@ -507,6 +507,8 @@ struct GraphOverlay<'a> {
 
 struct JointGraph<'a> {
     edges: &'a [JointEdge],
+    extra_resources: &'a [Vec<u32>],
+    has_extra_resources: bool,
     bigint_words: &'a [u32],
     outgoing: &'a CsrAdj,
     incoming: &'a CsrAdj,
@@ -528,6 +530,15 @@ struct JointGraph<'a> {
 }
 
 impl<'a> JointGraph<'a> {
+    #[inline(always)]
+    fn extra_resources_of(&self, id: usize) -> &[u32] {
+        if self.has_extra_resources && id < self.extra_resources.len() {
+            &self.extra_resources[id]
+        } else {
+            &[]
+        }
+    }
+
     #[inline(always)]
     fn edge(&self, id: usize) -> &JointEdge {
         if let Some(ov) = self.overlay {
@@ -620,6 +631,7 @@ impl HotStats {
 }
 
 struct WorkerSearchState {
+    use_small_pools: bool,
     use_small_sets: bool,
     used_pools_small: [u32; 8],
     used_pools_len: usize,
@@ -642,6 +654,7 @@ struct WorkerSearchState {
 impl WorkerSearchState {
     fn new_empty() -> Self {
         Self {
+            use_small_pools: true,
             use_small_sets: true,
             used_pools_small: [0; 8],
             used_pools_len: 0,
@@ -670,11 +683,14 @@ impl WorkerSearchState {
 
     fn prepare(&mut self, graph: &JointGraph<'_>, deduplicate_locally: bool) {
         self.use_small_sets = graph.max_hops <= 8;
+        self.use_small_pools = self.use_small_sets && !graph.has_extra_resources;
         self.used_pools_len = 0;
         self.used_tokens_len = 0;
-        if !self.use_small_sets {
+        if !self.use_small_pools {
             self.used_pools.clear();
             self.used_pools.resize(graph.pools_len, 0);
+        }
+        if !self.use_small_sets {
             self.used_tokens.clear();
             self.used_tokens.resize(graph.tokens_len, 0);
         }
@@ -698,7 +714,7 @@ impl WorkerSearchState {
 
     #[inline(always)]
     fn has_pool(&self, pool: u32) -> bool {
-        if self.use_small_sets {
+        if self.use_small_pools {
             let n = self.used_pools_len;
             let mut i = 0;
             while i < n {
@@ -715,7 +731,7 @@ impl WorkerSearchState {
 
     #[inline(always)]
     fn push_pool(&mut self, pool: u32) {
-        if self.use_small_sets {
+        if self.use_small_pools {
             self.used_pools_small[self.used_pools_len] = pool;
             self.used_pools_len += 1;
         } else {
@@ -725,11 +741,46 @@ impl WorkerSearchState {
 
     #[inline(always)]
     fn pop_pool(&mut self, pool: u32) {
-        if self.use_small_sets {
+        if self.use_small_pools {
             self.used_pools_len -= 1;
         } else {
             self.used_pools[pool as usize] = 0;
         }
+    }
+
+    #[inline(always)]
+    fn edge_conflicts(&self, graph: &JointGraph<'_>, id: usize, primary_pool: u32) -> bool {
+        if self.has_pool(primary_pool) {
+            return true;
+        }
+        if graph.has_extra_resources {
+            for &r in graph.extra_resources_of(id) {
+                if self.has_pool(r) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[inline(always)]
+    fn push_edge_resources(&mut self, graph: &JointGraph<'_>, id: usize, primary_pool: u32) {
+        self.push_pool(primary_pool);
+        if graph.has_extra_resources {
+            for &r in graph.extra_resources_of(id) {
+                self.push_pool(r);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn pop_edge_resources(&mut self, graph: &JointGraph<'_>, id: usize, primary_pool: u32) {
+        if graph.has_extra_resources {
+            for &r in graph.extra_resources_of(id) {
+                self.pop_pool(r);
+            }
+        }
+        self.pop_pool(primary_pool);
     }
 
     #[inline(always)]
@@ -769,46 +820,74 @@ impl WorkerSearchState {
     }
 
     #[inline(always)]
-    fn init_seed_sets(
+    #[allow(clippy::too_many_arguments)]
+    fn try_init_seed_sets(
         &mut self,
+        graph: &JointGraph<'_>,
+        sell_id: usize,
+        buy_id: usize,
         sell_pool: u32,
         buy_pool: u32,
         sell_from: u32,
         sell_to: u32,
         buy_from: u32,
-    ) {
+    ) -> bool {
+        if !graph.allow_repeated_pools {
+            if sell_pool == buy_pool {
+                return false;
+            }
+            if self.use_small_pools {
+                self.used_pools_small[0] = sell_pool;
+                self.used_pools_small[1] = buy_pool;
+                self.used_pools_len = 2;
+            } else {
+                self.push_edge_resources(graph, sell_id, sell_pool);
+                if self.edge_conflicts(graph, buy_id, buy_pool) {
+                    self.pop_edge_resources(graph, sell_id, sell_pool);
+                    return false;
+                }
+                self.push_edge_resources(graph, buy_id, buy_pool);
+            }
+        } else if self.use_small_pools {
+            self.used_pools_len = 0;
+        }
         if self.use_small_sets {
-            self.used_pools_small[0] = sell_pool;
-            self.used_pools_small[1] = buy_pool;
-            self.used_pools_len = 2;
             self.used_tokens_small[0] = sell_from;
             self.used_tokens_small[1] = sell_to;
             self.used_tokens_small[2] = buy_from;
             self.used_tokens_len = 3;
         } else {
-            self.used_pools[sell_pool as usize] = 1;
-            self.used_pools[buy_pool as usize] = 1;
             self.used_tokens[sell_from as usize] = 1;
             self.used_tokens[sell_to as usize] = 1;
             self.used_tokens[buy_from as usize] = 1;
         }
+        true
     }
 
     #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
     fn clear_seed_sets(
         &mut self,
+        graph: &JointGraph<'_>,
+        sell_id: usize,
+        buy_id: usize,
         sell_pool: u32,
         buy_pool: u32,
         sell_from: u32,
         sell_to: u32,
         buy_from: u32,
     ) {
+        if !graph.allow_repeated_pools {
+            if self.use_small_pools {
+                self.used_pools_len = 0;
+            } else {
+                self.pop_edge_resources(graph, buy_id, buy_pool);
+                self.pop_edge_resources(graph, sell_id, sell_pool);
+            }
+        }
         if self.use_small_sets {
-            self.used_pools_len = 0;
             self.used_tokens_len = 0;
         } else {
-            self.used_pools[sell_pool as usize] = 0;
-            self.used_pools[buy_pool as usize] = 0;
             self.used_tokens[sell_from as usize] = 0;
             self.used_tokens[sell_to as usize] = 0;
             self.used_tokens[buy_from as usize] = 0;
@@ -1036,7 +1115,8 @@ where
                 {
                     return Ok(());
                 }
-                if !allow_repeated_pools && state.has_pool(step.pool) {
+                let id = step.id as usize;
+                if !allow_repeated_pools && state.edge_conflicts(graph, id, step.pool) {
                     continue;
                 }
                 if step.next_tok != target_tok {
@@ -1049,7 +1129,6 @@ where
                 {
                     return Ok(());
                 }
-                let id = step.id as usize;
                 if reverse {
                     state.right.push(id);
                 } else {
@@ -1111,7 +1190,8 @@ where
                 return Ok(());
             }
             let pool = step.pool;
-            if !allow_repeated_pools && state.has_pool(pool) {
+            let id = step.id as usize;
+            if !allow_repeated_pools && state.edge_conflicts(graph, id, pool) {
                 continue;
             }
             let next_u32 = step.next_tok;
@@ -1119,14 +1199,13 @@ where
             if !allow_repeated_tokens && !closes && state.has_token(next_u32) {
                 continue;
             }
-            let id = step.id as usize;
             if reverse {
                 state.right.push(id);
             } else {
                 state.left.push(id);
             }
             if !allow_repeated_pools {
-                state.push_pool(pool);
+                state.push_edge_resources(graph, id, pool);
             }
             if !allow_repeated_tokens && !closes {
                 state.push_token(next_u32);
@@ -1156,7 +1235,7 @@ where
                 emit,
             );
             if !allow_repeated_pools {
-                state.pop_pool(pool);
+                state.pop_edge_resources(graph, id, pool);
             }
             if !allow_repeated_tokens && !closes {
                 state.pop_token(next_u32);
@@ -1207,11 +1286,23 @@ where
         } else {
             false
         };
+        if !state.try_init_seed_sets(
+            graph,
+            seed.sell,
+            seed.buy,
+            sell_pool,
+            buy_pool,
+            sell_from,
+            sell_to,
+            buy_from,
+        ) {
+            stats.completed_signal_pairs += 1;
+            continue;
+        }
         state.left.clear();
         state.right.clear();
         state.left.push(seed.sell);
         state.right.push(seed.buy);
-        state.init_seed_sets(sell_pool, buy_pool, sell_from, sell_to, buy_from);
         state.num_memo.clear();
         state.str_memo.clear();
         state.str_memo_chars = 0;
@@ -1228,7 +1319,16 @@ where
             emit,
         );
 
-        state.clear_seed_sets(sell_pool, buy_pool, sell_from, sell_to, buy_from);
+        state.clear_seed_sets(
+            graph,
+            seed.sell,
+            seed.buy,
+            sell_pool,
+            buy_pool,
+            sell_from,
+            sell_to,
+            buy_from,
+        );
         res?;
         if stats.deadline_hit {
             break;
@@ -1849,6 +1949,8 @@ struct CompactJointSlices<'a> {
     deadline_at_ms: f64,
     threads: u32,
     memory_limit_bytes: f64,
+    extra_resource_offsets: Option<&'a [u32]>,
+    extra_resource_pools: Option<&'a [u32]>,
 }
 
 struct CompactJointOverlaySlices<'a> {
@@ -1914,6 +2016,133 @@ struct CompactJointDeltaSlices<'a> {
     value_only: Option<&'a [u8]>,
     slot_orders: Option<&'a [f64]>,
     slots_len: Option<u32>,
+    extra_resource_offsets: Option<&'a [u32]>,
+    extra_resource_pools: Option<&'a [u32]>,
+}
+
+fn parse_extra_resources(
+    count: usize,
+    primary_pools: &[u32],
+    offsets_opt: Option<&[u32]>,
+    pools_opt: Option<&[u32]>,
+    pools_len: usize,
+) -> Result<(Vec<Vec<u32>>, usize)> {
+    match (offsets_opt, pools_opt) {
+        (None, None) => Ok((Vec::new(), 0)),
+        (Some(offsets), Some(pools)) => {
+            if offsets.is_empty() && pools.is_empty() {
+                return Ok((Vec::new(), 0));
+            }
+            if offsets.len() != count + 1 {
+                return Err(Error::from_reason(
+                    "malformed compact joint extra resource offsets",
+                ));
+            }
+            let total_pools = pools.len();
+            let mut out = Vec::with_capacity(count);
+            let mut non_empty = 0usize;
+            for i in 0..count {
+                let start = offsets[i] as usize;
+                let end = offsets[i + 1] as usize;
+                if start > end || end > total_pools {
+                    return Err(Error::from_reason(
+                        "compact joint extra resource offsets out of bounds",
+                    ));
+                }
+                if start == end {
+                    out.push(Vec::new());
+                    continue;
+                }
+                let primary = primary_pools[i];
+                let mut list = Vec::with_capacity(end - start);
+                for &r in &pools[start..end] {
+                    if (r as usize) >= pools_len {
+                        return Err(Error::from_reason(
+                            "compact joint extra resource pool out of bounds",
+                        ));
+                    }
+                    if r != primary {
+                        list.push(r);
+                    }
+                }
+                list.sort_unstable();
+                list.dedup();
+                if !list.is_empty() {
+                    non_empty += 1;
+                }
+                out.push(list);
+            }
+            if non_empty == 0 {
+                Ok((Vec::new(), 0))
+            } else {
+                Ok((out, non_empty))
+            }
+        }
+        _ => Err(Error::from_reason(
+            "malformed compact joint extra resource input",
+        )),
+    }
+}
+
+fn parse_delta_extra_resources(
+    delta_count: usize,
+    primary_pools: &[u32],
+    value_only: Option<&[u8]>,
+    offsets_opt: Option<&[u32]>,
+    pools_opt: Option<&[u32]>,
+    pools_len: usize,
+) -> Result<(Option<Vec<Vec<u32>>>, bool)> {
+    match (offsets_opt, pools_opt) {
+        (None, None) => Ok((None, false)),
+        (Some(offsets), Some(pools)) => {
+            if offsets.is_empty() && pools.is_empty() {
+                return Ok((None, false));
+            }
+            if offsets.len() != delta_count + 1 {
+                return Err(Error::from_reason(
+                    "malformed compact joint delta extra resource offsets",
+                ));
+            }
+            let total_pools = pools.len();
+            let mut out = Vec::with_capacity(delta_count);
+            let mut has_any = false;
+            for i in 0..delta_count {
+                let start = offsets[i] as usize;
+                let end = offsets[i + 1] as usize;
+                if start > end || end > total_pools {
+                    return Err(Error::from_reason(
+                        "compact joint delta extra resource offsets out of bounds",
+                    ));
+                }
+                if value_only.is_some_and(|s| s[i] != 0) || start == end {
+                    out.push(Vec::new());
+                    continue;
+                }
+                let primary = primary_pools[i];
+                let mut list = Vec::with_capacity(end - start);
+                for &r in &pools[start..end] {
+                    if (r as usize) >= pools_len {
+                        return Err(Error::from_reason(
+                            "compact joint delta extra resource pool out of bounds",
+                        ));
+                    }
+                    if r != primary {
+                        list.push(r);
+                    }
+                }
+                list.sort_unstable();
+                list.dedup();
+                if !list.is_empty() {
+                    has_any = true;
+                }
+                out.push(list);
+            }
+            Ok((Some(out), has_any))
+        }
+        _ => Err(Error::from_reason(
+            "malformed compact joint delta extra resource input",
+        )),
+    }
 }
 
 pub(super) fn enumerate_joint_compact_inner<F>(
@@ -1949,6 +2178,8 @@ where
             deadline_at_ms: input.deadline_at_ms,
             threads: input.threads,
             memory_limit_bytes: input.memory_limit_bytes,
+            extra_resource_offsets: input.extra_resource_offsets.as_ref().map(|a| a.as_ref()),
+            extra_resource_pools: input.extra_resource_pools.as_ref().map(|a| a.as_ref()),
         },
         emit,
     )
@@ -2009,6 +2240,13 @@ where
     {
         return Err(Error::from_reason("malformed compact joint enumeration input"));
     }
+    let (extra_resources, extra_non_empty) = parse_extra_resources(
+        quote_count,
+        pool_slice,
+        input.extra_resource_offsets,
+        input.extra_resource_pools,
+        pools_len,
+    )?;
 
     let words_len = bigint_words.len();
     let mut edges = Vec::with_capacity(quote_count);
@@ -2122,6 +2360,8 @@ where
     let prefix_floor_float = prefix_floor_u64 as f64;
     let graph = JointGraph {
         edges: &edges,
+        extra_resources: &extra_resources,
+        has_extra_resources: extra_non_empty > 0,
         bigint_words,
         outgoing: &outgoing,
         incoming: &incoming,
@@ -2324,6 +2564,8 @@ where
 
     let graph = JointGraph {
         edges: &edges,
+        extra_resources: &[],
+        has_extra_resources: false,
         bigint_words: &bigint_words,
         outgoing: &outgoing,
         incoming: &incoming,
@@ -2411,6 +2653,8 @@ fn sorted_insert_by_order(vec: &mut Vec<u32>, value: u32, orders: &[u64]) {
 pub(super) struct JointSessionState {
     valid: bool,
     edges: Vec<JointEdge>,
+    extra_resources: Vec<Vec<u32>>,
+    extra_non_empty_slots: usize,
     slot_active: Vec<bool>,
     slot_order: Vec<u64>,
     bigint_words: Vec<u32>,
@@ -2440,6 +2684,8 @@ impl JointSessionState {
         Self {
             valid: false,
             edges: Vec::new(),
+            extra_resources: Vec::new(),
+            extra_non_empty_slots: 0,
             slot_active: Vec::new(),
             slot_order: Vec::new(),
             bigint_words: Vec::new(),
@@ -2736,6 +2982,8 @@ impl JointSessionState {
         let prefix_floor_float = prefix_floor_u64 as f64;
         let graph = JointGraph {
             edges: &self.edges,
+            extra_resources: &self.extra_resources,
+            has_extra_resources: self.extra_non_empty_slots > 0,
             bigint_words: &self.bigint_words,
             outgoing: &self.outgoing_csr,
             incoming: &self.incoming_csr,
@@ -2801,6 +3049,8 @@ impl JointSessionState {
                 deadline_at_ms: input.deadline_at_ms,
                 threads: input.threads,
                 memory_limit_bytes: input.memory_limit_bytes,
+                extra_resource_offsets: input.extra_resource_offsets.as_ref().map(|a| a.as_ref()),
+                extra_resource_pools: input.extra_resource_pools.as_ref().map(|a| a.as_ref()),
             },
             emit,
         )
@@ -2862,6 +3112,13 @@ impl JointSessionState {
         {
             return Err(Error::from_reason("malformed compact joint enumeration input"));
         }
+        let (new_extra_resources, new_extra_non_empty) = parse_extra_resources(
+            quote_count,
+            pool_slice,
+            input.extra_resource_offsets,
+            input.extra_resource_pools,
+            pools_len,
+        )?;
 
         let words_len = bigint_words.len();
         let mut new_edges = Vec::with_capacity(quote_count);
@@ -2909,6 +3166,8 @@ impl JointSessionState {
         // Validation complete — commit session state atomically.
         self.valid = false;
         self.edges = new_edges;
+        self.extra_resources = new_extra_resources;
+        self.extra_non_empty_slots = new_extra_non_empty;
         self.slot_active.clear();
         self.slot_active.resize(quote_count, true);
         self.slot_order.clear();
@@ -3026,6 +3285,8 @@ impl JointSessionState {
                 value_only: delta.value_only.as_ref().map(|a| a.as_ref()),
                 slot_orders: delta.slot_orders.as_ref().map(|a| a.as_ref()),
                 slots_len: delta.slots_len,
+                extra_resource_offsets: delta.extra_resource_offsets.as_ref().map(|a| a.as_ref()),
+                extra_resource_pools: delta.extra_resource_pools.as_ref().map(|a| a.as_ref()),
             },
             emit,
         )
@@ -3150,6 +3411,14 @@ impl JointSessionState {
                 ));
             }
         }
+        let (mut parsed_delta_extra, delta_has_extra) = parse_delta_extra_resources(
+            delta_count,
+            pool_slice,
+            value_only_slice,
+            delta.extra_resource_offsets,
+            delta.extra_resource_pools,
+            new_pools_len,
+        )?;
 
         // Validation complete — apply delta in place.
         self.valid = false;
@@ -3169,6 +3438,11 @@ impl JointSessionState {
             self.forward_selected.resize(new_slots_len, false);
             self.reverse_selected.resize(new_slots_len, false);
         }
+        if (!self.extra_resources.is_empty() || delta_has_extra)
+            && self.extra_resources.len() < new_slots_len
+        {
+            self.extra_resources.resize_with(new_slots_len, Vec::new);
+        }
         self.pools_len = new_pools_len;
 
         let mut dirty_out: FxHashSet<usize> = FxHashSet::default();
@@ -3178,6 +3452,10 @@ impl JointSessionState {
             let idx = r as usize;
             if !self.slot_active[idx] {
                 continue;
+            }
+            if idx < self.extra_resources.len() && !self.extra_resources[idx].is_empty() {
+                self.extra_resources[idx].clear();
+                self.extra_non_empty_slots -= 1;
             }
             let old = self.edges[idx];
             self.live_words = self.live_words.saturating_sub(edge_word_len(&old));
@@ -3261,6 +3539,29 @@ impl JointSessionState {
             };
             self.live_words += edge_word_len(&next);
             self.edges[idx] = next;
+            if let Some(ref mut extra_vec) = parsed_delta_extra {
+                let next_extra = std::mem::take(&mut extra_vec[i]);
+                if !self.extra_resources.is_empty() {
+                    let was_non_empty = !self.extra_resources[idx].is_empty();
+                    let now_non_empty = !next_extra.is_empty();
+                    self.extra_resources[idx] = next_extra;
+                    if !was_non_empty && now_non_empty {
+                        self.extra_non_empty_slots += 1;
+                    } else if was_non_empty && !now_non_empty {
+                        self.extra_non_empty_slots -= 1;
+                    }
+                }
+            } else if idx < self.extra_resources.len() && !self.extra_resources[idx].is_empty() {
+                if !was_active {
+                    self.extra_resources[idx].clear();
+                    self.extra_non_empty_slots -= 1;
+                } else if old.pool != pool {
+                    self.extra_resources[idx].retain(|&r| r != pool);
+                    if self.extra_resources[idx].is_empty() {
+                        self.extra_non_empty_slots -= 1;
+                    }
+                }
+            }
 
             if !was_active {
                 self.slot_active[idx] = true;
@@ -3770,6 +4071,8 @@ impl JointSessionState {
         let eff_threads = overlay.threads.min(anchors.len().max(1) as u32);
         let mut graph = JointGraph {
             edges: &self.edges,
+            extra_resources: &self.extra_resources,
+            has_extra_resources: self.extra_non_empty_slots > 0,
             bigint_words: &self.bigint_words,
             outgoing: &self.outgoing_csr,
             incoming: &self.incoming_csr,
@@ -3801,8 +4104,13 @@ impl JointSessionState {
                 if best_by_pool_set.len() >= cap && ratio.is_finite() && ratio < min_kept_ratio * 0.9999 {
                     return;
                 }
-                let mut pool_key: Vec<u32> = path.iter().map(|&idx| g.edge(idx).pool).collect();
+                let mut pool_key: Vec<u32> = Vec::with_capacity(path.len() * 2);
+                for &idx in path {
+                    pool_key.push(g.edge(idx).pool);
+                    pool_key.extend_from_slice(g.extra_resources_of(idx));
+                }
                 pool_key.sort_unstable();
+                pool_key.dedup();
                 match best_by_pool_set.get_mut(&pool_key) {
                     Some(prev) => {
                         let better = (n * &prev.2) > (&prev.1 * d);
@@ -4015,6 +4323,8 @@ mod tests {
                 deadline_at_ms: f64::INFINITY,
                 threads: self.threads,
                 memory_limit_bytes: 512.0 * 1024.0 * 1024.0,
+                extra_resource_offsets: None,
+                extra_resource_pools: None,
             }
         }
     }
@@ -4139,6 +4449,8 @@ mod tests {
                 value_only: None,
                 slot_orders: None,
                 slots_len: None,
+                extra_resource_offsets: None,
+                extra_resource_pools: None,
             };
 
             let owned_exp = OwnedCompact::new(&edges, &tokens, 12, &sigs, &funding, hop, 1);
@@ -4283,6 +4595,8 @@ mod tests {
             value_only: Some(&d_val_only),
             slot_orders: Some(&d_orders),
             slots_len: Some(9),
+            extra_resource_offsets: None,
+            extra_resource_pools: None,
         };
         let mut actual = Vec::new();
         let act_stats = session
@@ -4350,6 +4664,8 @@ mod tests {
             value_only: Some(&[0]),
             slot_orders: Some(&[tail_order as f64]),
             slots_len: None,
+            extra_resource_offsets: None,
+            extra_resource_pools: None,
         };
         let mut actual2 = Vec::new();
         let act_stats2 = session
@@ -4488,5 +4804,94 @@ mod tests {
             .unwrap();
         assert_eq!(base_cycles_after, base_cycles_before);
         assert_eq!(base_stats_after, base_stats_before);
+    }
+
+    #[test]
+    fn composite_extra_resources_prevent_self_collision_before_max_results() {
+        // Tokens: 0(WETH), 1(USDC), 2(DAI)
+        // Edge 0 (pool 0, MetaPool): WETH -> USDC (rate 1.20) with extra resource [pool 1 (base_pool)]
+        // Edge 1 (pool 1, base_pool): USDC -> WETH (rate 1.20) -> 2-hop self-collision (+4400 bps fake spread!)
+        // Edge 2 (pool 2, clean UniV3): USDC -> DAI (rate 1.00)
+        // Edge 3 (pool 3, clean Curve): DAI -> WETH (rate 0.90) -> [0, 2, 3] is genuine +800 bps!
+        // Edge 4 (pool 1, base_pool DAI->WETH): DAI -> WETH (rate 1.15) -> [0, 2, 4] also collides on pool 1 (+3800 bps fake!)
+        let tokens = ["WETH", "USDC", "DAI"];
+        let base_edges = vec![
+            (0u32, 1u32, 0u32, 120u32, 100u32, Some((120u32, 100u32))),
+            (1, 0, 1, 120, 100, Some((120, 100))),
+            (1, 2, 2, 100, 100, Some((100, 100))),
+            (2, 0, 3, 90, 100, Some((90, 100))),
+            (2, 0, 1, 115, 100, Some((115, 100))),
+        ];
+        let sigs = [(1u32, 0u32), (3u32, 0u32), (4u32, 0u32)];
+        let funding = [0u32];
+        let owned = OwnedCompact::new(&base_edges, &tokens, 4, &sigs, &funding, 0.0, 2);
+
+        // Edge 0 touches extra resource pool 1; edges 1..4 have no extra resources.
+        let extra_offsets = [0u32, 1, 1, 1, 1, 1];
+        let extra_pools = [1u32];
+
+        let mut slices = owned.as_slices();
+        slices.extra_resource_offsets = Some(&extra_offsets);
+        slices.extra_resource_pools = Some(&extra_pools);
+
+        let mut one_shot_cycles = Vec::new();
+        enumerate_joint_compact_slices(slices, |path, _, _| {
+            one_shot_cycles.push(path.to_vec());
+            Ok(())
+        })
+        .unwrap();
+        // Both [0, 1] (2-hop seed collision) and [0, 2, 4] (3-hop traversal collision) MUST be blocked!
+        assert_eq!(one_shot_cycles, vec![vec![0usize, 2, 3]]);
+
+        // Verify session + overlay with max_results = 1 does NOT let fake +4400/+3800 bps cycles evict [0, 2, 3]!
+        let mut session = JointSessionState::new();
+        let mut reset_slices = owned.as_slices();
+        reset_slices.extra_resource_offsets = Some(&extra_offsets);
+        reset_slices.extra_resource_pools = Some(&extra_pools);
+        let mut session_cycles = Vec::new();
+        session
+            .reset_and_enumerate_slices(reset_slices, |path, _, _| {
+                session_cycles.push(path.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(session_cycles, vec![vec![0usize, 2, 3]]);
+
+        let (ov_words, ov_offsets) = pack_u32_words(&[(125, 100, Some((125, 100)))]);
+        let sig_buys = [1u32, 3, 4];
+        let sig_sells = [0u32, 0, 0];
+        let mut overlay_cycles = Vec::new();
+        session
+            .enumerate_with_overlay_slices(
+                CompactJointOverlaySlices {
+                    indices: &[0],
+                    has_value: &[1],
+                    val_float: &[1.25],
+                    quote_float: &[1.25],
+                    bigint_words: &ov_words,
+                    bigint_offsets: &ov_offsets,
+                    signal_buys: &sig_buys,
+                    signal_sells: &sig_sells,
+                    funding_tokens: &funding,
+                    funding_empty: false,
+                    min_spread_bps: 10.0,
+                    max_hops: 4.0,
+                    allow_repeated_pools: false,
+                    allow_repeated_tokens: true,
+                    prefix_pruning_enabled: true,
+                    max_prefix_drawdown_bps: 2000.0,
+                    hop_tokens_per_step: 0.0,
+                    deadline_at_ms: f64::INFINITY,
+                    threads: 1,
+                    memory_limit_bytes: 512.0 * 1024.0 * 1024.0,
+                    max_results: Some(1),
+                },
+                |path, _, _| {
+                    overlay_cycles.push(path.to_vec());
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(overlay_cycles, vec![vec![0usize, 2, 3]]);
     }
 }

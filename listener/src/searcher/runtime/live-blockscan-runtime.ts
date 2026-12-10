@@ -48,6 +48,7 @@ import type { BufferedBlockScanBackrunStatePublisher } from "../blockscan-backru
 import {
   bindVerifiedSqlNativePoolRestore,
   buildEffectiveMids,
+  countEffectiveUsableQuotes,
   createEffectiveQuoteSessions,
   effectiveMidPairStatistics,
   effectiveMidRowCarried,
@@ -4177,17 +4178,30 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
         restored.identity !== identity &&
         sqlProducer.touchBindings
       ) {
-        // Cross-identity dry-run resume: force one catch-up refresh on previously-quoted edges
-        // that have external TouchBindings so pre-fix stale prices carried in an older checkpoint
-        // cannot survive into the new identity round even if quiet during the catch-up gap.
-        const indirectTouched = new Set<string>(pendingExtraTouchedStateKeys ?? []);
+        // Cross-identity dry-run resume: force one catch-up refresh via requireFreshEdgeIds
+        // (pendingFreshStartupDirections) on previously-quoted edges that have external
+        // TouchBindings so pre-fix stale prices carried in an older checkpoint cannot survive
+        // into the new identity round even if quiet during the catch-up gap, while keeping
+        // effectiveTouchedStateKeys === reuse.touchedStateKeys so poolPriceRefreshPlan stays active.
+        const indirectFresh = new Set<string>(pendingFreshStartupDirections ?? []);
         for (const edgeId of restoredVerifiedQuotedIds) {
           if (sqlProducer.touchBindings.sqlExtraPoolTouches.has(edgeId)) {
-            indirectTouched.add(edgeId.toLowerCase());
+            indirectFresh.add(edgeId);
           }
         }
-        if (indirectTouched.size > 0) {
-          pendingExtraTouchedStateKeys = indirectTouched;
+        const latestEff = currentRuntimeCoordinator.latestPricingSnapshot()?.effectiveMids;
+        if (latestEff) {
+          for (const [edgeId, row] of latestEff.rows) {
+            if (
+              row.status === "quoted" &&
+              sqlProducer.touchBindings.sqlExtraPoolTouches.has(edgeId)
+            ) {
+              indirectFresh.add(edgeId);
+            }
+          }
+        }
+        if (indirectFresh.size > 0) {
+          pendingFreshStartupDirections = indirectFresh;
         }
       }
       startupExecutionPreflight.defer(true);
@@ -4980,10 +4994,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     if (priceWarmOnly) {
       priceWarmCompleted = true;
     }
-    let pricedEdges = 0;
-    for (const row of effective.rows.values()) {
-      if (row.status === "quoted") pricedEdges++;
-    }
+    const pricedEdges = countEffectiveUsableQuotes(effective, latest.graph.edges);
     return Object.freeze({
       anchorBlock: anchorBlockNumber,
       anchorBlockHash,

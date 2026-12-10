@@ -1,11 +1,13 @@
 import "../../shared/adapters/index.js";
 import "../../adapters/index.js";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { ethers } from "ethers";
+import { gzipSync } from "node:zlib";
+import { ethers, FunctionFragment, Interface } from "ethers";
 import {
   BOTVM_V2_NATIVE_SWEEP_MAGIC_HEX,
   BOTVM_V3_FAST_OPCODES_MAGIC_HEX,
@@ -47,16 +49,39 @@ import {
   type VictimOverlayEvaluatorOptions,
 } from "../backrun/victim-evaluator.js";
 import { classifyVictimLogs, type ObservedLogLike, type VictimLogImpact } from "../backrun/victim-touch.js";
-import type { EffectiveMidRow } from "../blockscan-effective-mid.js";
+import {
+  bindVerifiedSqlNativePoolRestore,
+  buildEffectiveMids,
+  countEffectiveUsableQuotes,
+  exportEffectiveMidReplayState,
+  restoreEffectiveMidReplayState,
+  type EffectiveMidRow,
+} from "../blockscan-effective-mid.js";
+import { BlockScanSimRejectCache } from "../blockscan-sim-reject-cache.js";
+import {
+  createBlockScanStartupExecutionPreflight,
+  type StartupQuoteLegSession,
+} from "../blockscan-startup-execution-preflight.js";
+import type { StartupNodeInvocation, StartupNodeSimulation } from "../blockscan-startup-node-simulation.js";
 import type { BlockScanStateSnapshot } from "../blockscan-state-coordinator.js";
+import type { BlockTouchedStateKeyResolver } from "../blockscan-touched-state.js";
+import { writeTouchBindingsTableAtomic } from "../parquet-edge-touch-bindings.js";
+import type { PoolLogScopes } from "../pool-leg-refresh.js";
 import type { TokenEdge } from "../planner/token-graph.js";
+import { importReadyPackageToIsolatedDir } from "../runtime/sql-ready-builder.js";
+import { buildStartupBatchItem, type CompiledStartupBatchItem } from "../simulator/startup-prefix-batch-probe.js";
+import { compileStartupPrefix } from "../simulator/startup-prefix-program.js";
+import { sqlSelectorModules } from "../sql-edge-live-producer.js";
+import type { SqlPriceEdge } from "../sql-edge-price-index.js";
+import { isEnabledSqlExecutionLeg } from "../sql-execution-selectors.js";
+import { sealSqlLiveInput } from "../sql-live-input-cli.js";
+import { resolveVerifiedTouchBindingsFromEnvOrReceipt } from "../sql-live-intake.js";
+import type { StrictProductionRuntimeSession } from "../strict-production-runtime-session.js";
 import { deriveEdgeTaxonomy } from "../strategy-taxonomy.js";
 import { loadHistoricalVictim } from "../runtime/backrun-victim-runtime.js";
-import {
-  buildStartupBatchItem,
-  type CompiledStartupBatchItem,
-} from "../simulator/startup-prefix-batch-probe.js";
-import { compileStartupPrefix } from "../simulator/startup-prefix-program.js";
+import { selectorAssetOfferKey } from "../venues/selector-execution-keys.js";
+import { compileSqlExecutionParamPlan } from "../venues/selector-native-execution-param-plan.js";
+import { selectorFundingInstanceKey } from "../venues/selector-native-funding-definition.js";
 import { BackrunRouteCompilerImpl } from "../backrun/backrun-route-compiler.js";
 
 const WETH = ADDR.WETH.toLowerCase();
@@ -2250,4 +2275,716 @@ test("Route compiler reads the runtime's Funding tokens live (authority refresh 
   assert.deepEqual([...compiler.supportedFundingTokens], [WETH]);
   funding = [WETH, USDC, DAI];
   assert.deepEqual([...compiler.supportedFundingTokens], [WETH, USDC, DAI]);
+});
+
+test("Native Rust extra_resources prunes 2-hop and 3-hop composite pool collisions before JS callback on initial build and delta updates", () => {
+  const items = (withSharedResources: boolean): GraphItem[] => [
+    caseItem("meta:W>B", PV, WETH, TB, -5, {
+      resources: withSharedResources ? ["res:meta", "res:base"] : ["res:meta"],
+    }),
+    caseItem("base:B>W", P1, TB, WETH, -5, {
+      resources: withSharedResources ? ["res:base"] : ["res:p1"],
+    }),
+    caseItem("hop:B>C", P2, TB, TC, 0, { resources: ["res:hop"] }),
+    caseItem("base2:C>W", P3, TC, WETH, 0, {
+      resources: withSharedResources ? ["res:base"] : ["res:p3"],
+    }),
+    caseItem("clean:B>W", PR, TB, WETH, -10, { resources: ["res:clean"] }),
+  ];
+  const victim = [{ edgeId: "meta:W>B", amountIn: E18, amountOut: bpsRate(120) }];
+
+  // Control: without shared resources, both 2-hop and 3-hop cycles are discovered.
+  const control = overlayGraph(items(false)).enumerateWithPostVictimOverlay(victim, {
+    fundingTokens: [WETH],
+    maxHops: 4,
+    minSpreadBps: 1,
+  });
+  assert(control.candidates.some((c) => c.edgeIds.join(",") === "meta:W>B,base:B>W"));
+  assert(control.candidates.some((c) => c.edgeIds.join(",") === "meta:W>B,hop:B>C,base2:C>W"));
+
+  const pub = testPublication(items(true));
+  const graph = new BackrunOverlayGraph({ hopTokensPerStep: 0 });
+  assert.equal(graph.applyPricing(pub).mode, "initial");
+
+  const first = graph.enumerateWithPostVictimOverlay(victim, {
+    fundingTokens: [WETH],
+    maxHops: 4,
+    minSpreadBps: 1,
+  });
+  assert.equal(
+    first.rejectedResourceCollisions,
+    0,
+    "Rust native DFS must prune extra_resources collisions without leaking to JS callback",
+  );
+  assert(
+    !first.candidates.some((c) => c.edgeIds.join(",") === "meta:W>B,base:B>W"),
+    "2-hop colliding cycle must be pruned inside Rust",
+  );
+  assert(
+    !first.candidates.some((c) => c.edgeIds.join(",") === "meta:W>B,hop:B>C,base2:C>W"),
+    "3-hop colliding cycle must be pruned inside Rust",
+  );
+  assert(
+    first.candidates.some((c) => c.edgeIds.join(",") === "meta:W>B,clean:B>W"),
+    "non-colliding cycle must still be emitted",
+  );
+
+  // Delta update preserving frozen pub.graph.edges array must keep extra_resources intact.
+  const nextRows = new Map(pub.effectiveMids!.rows as Map<string, EffectiveMidRow>);
+  const metaRow = nextRows.get("meta:W>B")!;
+  nextRows.set("meta:W>B", {
+    ...metaRow,
+    amountOut: bpsRate(-4),
+    effectiveMid: Number(bpsRate(-4)) / Number(E18),
+  });
+  const base2Row = nextRows.get("base2:C>W")!;
+  nextRows.set("base2:C>W", {
+    ...base2Row,
+    amountOut: bpsRate(5),
+    effectiveMid: Number(bpsRate(5)) / Number(E18),
+  });
+  const nextSource = {
+    ...pub.effectiveMids!.source,
+    number: pub.sourceBlock + 1,
+    generation: pub.generation + 1,
+  };
+  const deltaSnap = {
+    ...pub,
+    sourceBlock: nextSource.number,
+    generation: nextSource.generation,
+    effectiveMids: { ...pub.effectiveMids!, source: nextSource, rows: nextRows },
+  } as unknown as BlockScanStateSnapshot;
+  assert.equal(graph.applyPricing(deltaSnap).mode, "delta");
+
+  const afterDelta = graph.enumerateWithPostVictimOverlay(victim, {
+    fundingTokens: [WETH],
+    maxHops: 4,
+    minSpreadBps: 1,
+  });
+  assert.equal(afterDelta.rejectedResourceCollisions, 0);
+  assert(!afterDelta.candidates.some((c) => c.edgeIds.includes("base:B>W")));
+  assert(!afterDelta.candidates.some((c) => c.edgeIds.includes("base2:C>W")));
+  assert(afterDelta.candidates.some((c) => c.edgeIds.join(",") === "meta:W>B,clean:B>W"));
+});
+
+test("BackrunOverlayGraph.applyPricing immediately hydrates same-block restoredPoolOrigins on continuation restore", async () => {
+  const mkEdge = (id: string, tokenIn: string, tokenOut: string, target: string): TokenEdge =>
+    Object.freeze({
+      canonicalEdgeId: id as TokenEdge["canonicalEdgeId"],
+      instanceKey: target,
+      tokenIn,
+      tokenOut,
+      target,
+      adapterId: "fixture",
+      slotKind: "swap",
+      edgeKind: "swap",
+      leavesStandingPosition: false,
+      executionVerification: "startup-simulation",
+    });
+  const edges = Object.freeze([
+    mkEdge("fund-A", WETH, USDC, POOL_A),
+    mkEdge("fund-B", WETH, DAI, POOL_B),
+    mkEdge("market", USDC, DAI, P1),
+  ]);
+  const ids = (e: TokenEdge) => String(e.canonicalEdgeId);
+  const sim = Object.assign(
+    async (q: StartupNodeInvocation) => {
+      let amt = q.amount;
+      const receipts = [{ hop: -1, amountIn: amt, amountSpent: amt, amountOut: amt }];
+      q.legs.forEach((_leg, i) => {
+        const nextAmt = amt * 2n;
+        receipts.push({ hop: i, amountIn: amt, amountSpent: amt, amountOut: nextAmt });
+        amt = nextAmt;
+      });
+      return {
+        kind: "success" as const,
+        receipts,
+        returnData: "0x",
+        gasUsed: 1n,
+        targetBlock: q.source.number + 1,
+        scriptHash: `0x${"4".repeat(64)}`,
+        inputFundingMode: "native-prefix" as const,
+        simulationMs: 1,
+        nodeQueueMs: 0,
+      };
+    },
+    { stats: () => ({ requests: 0, retries: 0, simulations: 0, headers: 1, maxCuIn1000Ms: 1 }) },
+  ) as StartupNodeSimulation;
+  const pre = createBlockScanStartupExecutionPreflight({
+    executor: EXECUTOR,
+    transactionOrigin: OWNER,
+    simRejects: new BlockScanSimRejectCache(),
+    concurrency: 1,
+    simulateStandalone: sim,
+  });
+  const sessionFor = () =>
+    ({
+      executionVariantIds: (e: TokenEdge) => ["v" + ids(e)],
+      confirmExecutionVariant() {},
+      buildRuntimeAmountLeg: ({ edge: e }: { edge: TokenEdge }) => ({
+        program: e === edges[0] ? "0x01" : e === edges[1] ? "0x02" : "0x03",
+      }),
+    }) as unknown as StrictProductionRuntimeSession;
+  const buildSnap = (n: number, prev: Awaited<ReturnType<typeof buildEffectiveMids>> | undefined, choose?: string[]) => {
+    const hash = `0x${n.toString(16).padStart(64, "0")}`;
+    return buildEffectiveMids({
+      pricing: {
+        sourceBlock: n,
+        sourceBlockHash: hash,
+        generation: n - 99,
+        graph: { edges },
+        mids: new Map(),
+        coverage: { resolvedEdgeKeys: [] },
+        pricingStateKeyByEdgeKey: new Map(edges.map((e) => [ids(e), ids(e)])),
+      },
+      previous: prev,
+      touchedStateKeys: prev ? new Set(choose ?? []) : undefined,
+      ...(choose ? { poolPriceRefreshPlan: { shouldRefresh: (e) => choose.includes(ids(e)) } } : {}),
+      weth: WETH,
+      fixedWethInput: 100n,
+      maxInputPathHops: 4,
+      gasCostWei: null,
+      enumerationSpreadBps: 0,
+      concurrency: 1,
+      control: {},
+      disabledEdgeIds: new Set(),
+      quote: async (q) => {
+        const r = await pre.quoteEffective({ ...q, edges, prepareQuote: async () => {}, sessionFor });
+        assert(r);
+        return r;
+      },
+    });
+  };
+
+  const b100 = await buildSnap(100, undefined);
+  const b101 = await buildSnap(101, b100, []);
+  const b102 = await buildSnap(102, b101, ["market"]);
+  assert.equal(b102.rows.get("fund-A")!.status, "missing-valuation");
+  assert.equal(b102.rows.get("fund-B")!.status, "missing-valuation");
+  assert.equal(b102.rows.get("market")!.status, "quoted");
+
+  const exported = structuredClone(exportEffectiveMidReplayState(b102)!);
+  assert.equal(exported.poolOrigins?.length, 2);
+  const disk = structuredClone(b102);
+  restoreEffectiveMidReplayState(disk, exported, edges, WETH);
+  const owns = (e: TokenEdge, v: string) => v === "v" + ids(e);
+  assert.equal(bindVerifiedSqlNativePoolRestore(disk, edges, disk.source, owns), 3);
+  assert.equal(countEffectiveUsableQuotes(disk, edges), 3);
+
+  const overlay = new BackrunOverlayGraph({ hopTokensPerStep: 0 });
+  overlay.applyPricing({
+    graph: { edges },
+    sourceBlock: disk.source.number,
+    sourceBlockHash: disk.source.hash,
+    generation: disk.source.generation,
+    effectiveMids: disk,
+  } as unknown as BlockScanStateSnapshot);
+
+  assert.equal(overlay.quotedEdgeCount, 3, "same-block restore must hydrate all restoredPoolOrigins");
+  assert.equal(overlay.getQuote("fund-A")?.historical, true);
+  assert.equal(overlay.getQuote("fund-B")?.historical, true);
+  assert.equal(overlay.getQuote("market")?.historical, undefined);
+});
+
+test("BackrunRouteCompilerImpl injects live creditRuntimeRate and bypasses legCache for credit legs", () => {
+  const items: GraphItem[] = [
+    {
+      edge: {
+        edgeId: "dex:weth->usdc",
+        selector: "0x128acb08",
+        poolAddress: POOL_A,
+        instanceKey: POOL_A,
+        tokenIn: WETH,
+        tokenOut: USDC,
+        leavesStandingPosition: false,
+      },
+      quote: { amountIn: E18, amountOut: 3_000_000_000n },
+    },
+    {
+      edge: {
+        edgeId: "credit:usdc->weth",
+        selector: "0x032d2276",
+        poolAddress: TECTONIC_POOL,
+        instanceKey: TECTONIC_POOL,
+        tokenIn: USDC,
+        tokenOut: WETH,
+        slotKind: "lend",
+        leavesStandingPosition: true,
+      },
+      quote: { amountIn: 3_000_000_000n, amountOut: 1_010_000_000_000_000_000n },
+    },
+  ];
+  const graph = overlayGraph(items);
+  const buildCalls: Array<{
+    edgeId: string;
+    creditRuntimeRate?: { amountIn: bigint; amountOut: bigint };
+  }> = [];
+  const legSession = {
+    executionVariantIds: () => undefined,
+    confirmExecutionVariant() {},
+    buildRuntimeAmountLeg(req: {
+      edge: TokenEdge;
+      creditRuntimeRate?: { amountIn: bigint; amountOut: bigint };
+    }) {
+      const edgeId = String(req.edge.canonicalEdgeId);
+      buildCalls.push({ edgeId, creditRuntimeRate: req.creditRuntimeRate });
+      if (edgeId === "credit:usdc->weth") {
+        assert(req.creditRuntimeRate, "credit leg must receive creditRuntimeRate");
+        return {
+          actionAdapterId: "execution:0x032d2276:call",
+          program: "0x01" + req.creditRuntimeRate.amountOut.toString(16).padStart(16, "0"),
+        };
+      }
+      return { actionAdapterId: "execution:0x128acb08:call", program: "0x0102" };
+    },
+  } as unknown as StartupQuoteLegSession;
+
+  const fundingSession = {
+    fundingLiquidityView: () => ({
+      borrowable: (tok: string) => (tok.toLowerCase() === WETH ? 100n * E18 : 0n),
+      source: () => null,
+    }),
+    fundingChoices: (asset: string) =>
+      asset.toLowerCase() === WETH ? [{ actionAdapterId: "mock-flash", fundingId: "mock-flash-1" }] : [],
+    buildFundingRoot: (req: { children: readonly any[] }) => req.children[0],
+  } as unknown as StrictProductionRuntimeSession;
+
+  const compiler = new BackrunRouteCompilerImpl({
+    graph,
+    getFundingSession: () => fundingSession,
+    getLegSession: () => legSession,
+    tokenEdgeById: new Map(graph.tokenEdgeIndex()),
+    executorAddress: EXECUTOR,
+    ownerAddress: OWNER,
+    supportedFundingTokens: [WETH],
+  });
+
+  // 1. Without quoteOverrides -> credit leg receives base graph quote, dex leg receives undefined.
+  const first = compiler.compileCycleExecution({
+    edgeIds: ["dex:weth->usdc", "credit:usdc->weth"],
+    amountInWeth: E18,
+    sourceBlock: SAMPLE_HEAD.number,
+    sourceBlockHash: SAMPLE_HEAD.hash,
+  });
+  assert(first, "initial compileCycleExecution must succeed");
+  assert.equal(first.leavesStandingPosition, true);
+  assert.equal(buildCalls.filter((c) => c.edgeId === "dex:weth->usdc").length, 1);
+  assert.equal(buildCalls.filter((c) => c.edgeId === "credit:usdc->weth").length, 1);
+  assert.deepEqual(buildCalls.at(-1)?.creditRuntimeRate, {
+    amountIn: 3_000_000_000n,
+    amountOut: 1_010_000_000_000_000_000n,
+  });
+
+  // 2. With quoteOverrides (WITHOUT clearCaches): dex stays cached (1 build), credit rebuilds with new rate!
+  const overrideOut = 1_080_000_000_000_000_000n;
+  const second = compiler.compileCycleExecution({
+    edgeIds: ["dex:weth->usdc", "credit:usdc->weth"],
+    amountInWeth: E18,
+    sourceBlock: SAMPLE_HEAD.number,
+    sourceBlockHash: SAMPLE_HEAD.hash,
+    quoteOverrides: new Map([["credit:usdc->weth", { amountIn: 3_000_000_000n, amountOut: overrideOut }]]),
+  });
+  assert(second, "override compileCycleExecution must succeed");
+  assert.equal(buildCalls.filter((c) => c.edgeId === "dex:weth->usdc").length, 1, "swap leg uses legCache");
+  assert.equal(buildCalls.filter((c) => c.edgeId === "credit:usdc->weth").length, 2, "credit leg skips legCache");
+  assert.deepEqual(buildCalls.at(-1)?.creditRuntimeRate, {
+    amountIn: 3_000_000_000n,
+    amountOut: overrideOut,
+  });
+  assert.notEqual(second.executeCalldataHex, first.executeCalldataHex);
+  const parsedLegs = JSON.parse(String(second.plan.root.params.legs)) as Array<{ program: string }>;
+  assert.equal(parsedLegs[1]!.program, "0x01" + overrideOut.toString(16).padStart(16, "0"));
+
+  // 3. Omitting quoteOverrides again immediately falls back to base rate rather than caching override!
+  const third = compiler.compileCycleExecution({
+    edgeIds: ["dex:weth->usdc", "credit:usdc->weth"],
+    amountInWeth: E18,
+    sourceBlock: SAMPLE_HEAD.number,
+    sourceBlockHash: SAMPLE_HEAD.hash,
+  });
+  assert(third);
+  assert.equal(buildCalls.filter((c) => c.edgeId === "credit:usdc->weth").length, 3);
+  assert.equal(third.executeCalldataHex, first.executeCalldataHex);
+});
+
+test("classifyVictimLogs filters canonical WETH9 1:1 edges and unscoped fallbackLegIds while preserving real vaults and directLegIds", () => {
+  const resolver = Object.assign(
+    ((observation: { address?: string }, _block: { number: number; hash: string }, countHit?: (hit: any) => void,
+      physical?: (ids: readonly string[]) => void) => {
+      const address = (observation.address ?? "").toLowerCase();
+      if (address === WETH) {
+        physical?.(["weth9:withdraw"]);
+        return ["weth9:withdraw"];
+      }
+      if (address === VAULT_2E1A) {
+        physical?.(["vault2e1a:withdraw"]);
+        return ["vault2e1a:withdraw"];
+      }
+      if (address === UNIV4_PM) {
+        countHit?.({
+          kind: "pool",
+          poolAddress: UNIV4_PM,
+          poolId: V4_POOL_ID_1,
+          directLegIds: ["v4:pool1:weth->usdc"],
+          fallbackLegIds: ["v4:pool1:weth->usdc", "v4:pool2:weth->usdc"],
+        });
+        physical?.(["v4:pool1:weth->usdc", "v4:pool2:weth->usdc"]);
+        return ["v4:pool1:weth->usdc", "v4:pool2:weth->usdc", "dep:hook-edge"];
+      }
+      return [];
+    }) as unknown as BlockTouchedStateKeyResolver,
+    {},
+  );
+
+  const wethOnly = classifyVictimLogs({
+    resolver,
+    source: { number: SAMPLE_HEAD.number, hash: SAMPLE_HEAD.hash },
+    logs: [{ address: WETH, topics: ["0x7fcf532c"], data: "0x" }],
+    isRoutable: () => true,
+    isNonPriceImpactEdge: (id) => id === "weth9:withdraw",
+  });
+  assert.deepEqual(wethOnly.triggeredEdgeIds, []);
+
+  const mixed = classifyVictimLogs({
+    resolver,
+    source: { number: SAMPLE_HEAD.number, hash: SAMPLE_HEAD.hash },
+    logs: [
+      { address: WETH, topics: ["0x7fcf532c"], data: "0x" },
+      { address: VAULT_2E1A, topics: ["0x7fcf532c"], data: "0x" },
+      { address: UNIV4_PM, topics: [V4_SWAP_TOPIC, V4_POOL_ID_1], data: "0x" },
+    ],
+    isRoutable: () => true,
+    isNonPriceImpactEdge: (id) => id === "weth9:withdraw",
+  });
+  assert.deepEqual(mixed.directPhysicalEdgeIds, ["vault2e1a:withdraw", "v4:pool1:weth->usdc"]);
+  assert.deepEqual(mixed.dependencyEdgeIds, ["dep:hook-edge"]);
+  assert.deepEqual(mixed.triggeredEdgeIds, ["vault2e1a:withdraw", "v4:pool1:weth->usdc", "dep:hook-edge"]);
+});
+
+test("MevBlockerExecutor enforces BoundedLiveSession permit window and fails closed on revocation or balance breach", async () => {
+  const prevPath = process.env.SEARCHER_LIVE_SESSION_PATH;
+  const prevId = process.env.SEARCHER_LIVE_SESSION_ID;
+  const permitDir = mkdtempSync(join(process.cwd(), ".backrun-permit-test."));
+  const permitPath = join(permitDir, "permit.json");
+  const wallet = new ethers.Wallet("0x" + "11".repeat(32));
+  const sent: Array<{ blockNumber: number; txs: readonly string[] }> = [];
+  let walletBalWei = 100_000_000_000_000_000n; // 0.1 ETH
+
+  const writePermit = (overrides: Record<string, unknown> = {}) => {
+    const now = Date.now();
+    const doc = {
+      schemaVersion: 1,
+      runId: "test-backrun-permit-1",
+      mode: "backrun",
+      profitMode: "positive-ev",
+      wallet: wallet.address,
+      executor: EXECUTOR,
+      chainId: 1,
+      status: "active",
+      firstTargetBlock: 100,
+      lastTargetBlock: 105,
+      maxBlocks: 6,
+      startedAtMs: now - 1_000,
+      deadlineAtMs: now + 60_000,
+      validUntilMs: now + 20_000,
+      baselineBalanceWei: "100000000000000000",
+      minimumBalanceWei: "80000000000000000",
+      maxWalletWei: "200000000000000000",
+      ...overrides,
+    };
+    writeFileSync(permitPath, JSON.stringify(doc), { mode: 0o600 });
+    chmodSync(permitPath, 0o600);
+  };
+
+  try {
+    chmodSync(permitDir, 0o700);
+    writePermit();
+    process.env.SEARCHER_LIVE_SESSION_PATH = permitPath;
+    process.env.SEARCHER_LIVE_SESSION_ID = "test-backrun-permit-1";
+
+    const transport: MevBlockerBundleTransport = {
+      endpointUrl: "wss://searchers.mevblocker.io",
+      async sendBundleOverWs(params) {
+        sent.push({ blockNumber: params.blockNumber, txs: params.txs });
+        return `0x${params.blockNumber.toString(16).padStart(64, "0")}`;
+      },
+      async cancelBundleOverWs() {
+        return true;
+      },
+    };
+    const exec = new MevBlockerExecutor({
+      transport,
+      dryRun: false,
+      allowLiveSubmission: true,
+      targetBlockSpan: 2,
+      signerPrivateKey: wallet.privateKey,
+      executorAddress: EXECUTOR,
+      minNetProfitWei: 1_000_000_000_000n,
+      getOwnerNonce: async () => 7,
+      getOwnerBalanceWei: async () => walletBalWei,
+    });
+
+    const mkWave = (targetBlock: number, hashSuffix: string) => {
+      const baseFee = 1_000_000_000n;
+      const gasUsed = 300_000n;
+      const baseCost = gasUsed * baseFee;
+      const gross = 1_000_000_000_000_000n;
+      const bid = ((gross - baseCost) * 9500n) / 10_000n;
+      const victimTxHash = "0x" + hashSuffix.repeat(32);
+      return {
+        wave: 1 as const,
+        victimTxHash,
+        targetBlock,
+        replacementUuid: `${victimTxHash}:${targetBlock}`,
+        edgeIds: ["e1", "e2"],
+        amountInWeth: E18,
+        profitToken: WETH,
+        expectedGrossProfitRaw: gross,
+        bribeMode: "coinbase-transfer" as const,
+        maxPriorityFeePerGas: 0n,
+        fastV3SweepSupported: true,
+        preWethBalance: 1n,
+        executeCalldataHex: buildExecuteCalldata(new Uint8Array([0x00])),
+        sweepCalldataHex: buildExecuteCalldata(new Uint8Array([0x00])),
+        expectedGrossProfitWeth: gross,
+        expectedBaseGasCostWei: baseCost,
+        coinbaseBidWei: bid,
+        expectedNetProfitWei: gross - baseCost - bid,
+        gasUsed,
+        nextBaseFeePerGas: baseFee,
+        evalMs: 12,
+      };
+    };
+
+    // Sub-case A: targetBlock=104 < lastTargetBlock=105 dispatches both 104 and 105 with nonce 7.
+    const resA = await exec.submitEvaluatedWave(mkWave(104, "a1"));
+    assert.equal(resA.accepted, true);
+    assert.deepEqual(sent.map((s) => s.blockNumber).sort((a, b) => a - b), [104, 105]);
+    assert.equal(ethers.Transaction.from(sent[0]!.txs[1]!).nonce, 7);
+    assert.equal(ethers.Transaction.from(sent[1]!.txs[1]!).nonce, 7);
+
+    // Sub-case B: targetBlock=105 === lastTargetBlock=105 accepts primary 105 and skips 106 gracefully.
+    sent.length = 0;
+    const rejBefore = exec.rejectedCount;
+    const resB = await exec.submitEvaluatedWave(mkWave(105, "b2"));
+    assert.equal(resB.accepted, true);
+    assert.equal(resB.targetBlock, 105);
+    assert.deepEqual(sent.map((s) => s.blockNumber), [105]);
+    assert.equal(exec.rejectedCount, rejBefore + 1);
+
+    // Sub-case C1: inactive permit fails closed with 0 bundles sent.
+    sent.length = 0;
+    writePermit({ status: "pending" });
+    await assert.rejects(() => exec.submitEvaluatedWave(mkWave(104, "c3")), /bounded-live:inactive/);
+    assert.equal(sent.length, 0);
+
+    // Sub-case C2: expired heartbeat fails closed with 0 bundles sent.
+    writePermit({ validUntilMs: Date.now() - 1 });
+    await assert.rejects(() => exec.submitEvaluatedWave(mkWave(104, "c4")), /bounded-live:expired/);
+    assert.equal(sent.length, 0);
+
+    // Sub-case C3: balance below minimumBalanceWei fails closed inside buildSignedBackrunTx with 0 bundles sent.
+    writePermit();
+    walletBalWei = 79_000_000_000_000_000n;
+    await assert.rejects(() => exec.submitEvaluatedWave(mkWave(104, "c5")), /bounded-live:balance-limit/);
+    assert.equal(sent.length, 0);
+
+    // Sub-case D: executor-layer StandingGuard rejects unauthorized standing edge BEFORE reading nonce or signing.
+    walletBalWei = 100_000_000_000_000_000n;
+    let guardedNonceReads = 0;
+    const guardedExec = new MevBlockerExecutor({
+      transport,
+      dryRun: false,
+      allowLiveSubmission: true,
+      signerPrivateKey: wallet.privateKey,
+      executorAddress: EXECUTOR,
+      creditLiveMarkerPath: MISSING_CREDIT_MARKER,
+      resolveEdgeForStandingGuard: (id) =>
+        id === "credit-edge"
+          ? { leavesStandingPosition: true, slotKind: "lend" }
+          : { leavesStandingPosition: false, slotKind: "swap" },
+      getOwnerNonce: async () => {
+        guardedNonceReads++;
+        return 7;
+      },
+      getOwnerBalanceWei: async () => walletBalWei,
+    });
+    const blockedStanding = await guardedExec.submitEvaluatedWave({
+      ...mkWave(104, "d6"),
+      edgeIds: ["e1", "credit-edge"],
+    });
+    assert.equal(blockedStanding.accepted, false);
+    assert.equal(blockedStanding.rejectedReason, "standing_position_unauthorized");
+    assert.equal(guardedNonceReads, 0, "StandingGuard must reject before nonce fetch or signing");
+    assert.equal(sent.length, 0);
+  } finally {
+    if (prevPath === undefined) delete process.env.SEARCHER_LIVE_SESSION_PATH;
+    else process.env.SEARCHER_LIVE_SESSION_PATH = prevPath;
+    if (prevId === undefined) delete process.env.SEARCHER_LIVE_SESSION_ID;
+    else process.env.SEARCHER_LIVE_SESSION_ID = prevId;
+    rmSync(permitDir, { recursive: true, force: true });
+  }
+});
+
+test("importReadyPackageToIsolatedDir auto-copies ../touch-bindings/edge-touch-bindings.ndjson.gz (0444) and resolveVerifiedTouchBindingsFromEnvOrReceipt loads it in isolated SEARCHER_READY_ROOT", async () => {
+  const root = mkdtempSync(join(tmpdir(), "touch-bindings-iso-"));
+  const shaHex = (buf: Buffer | string) => createHash("sha256").update(buf).digest("hex");
+  const m = sqlSelectorModules.get("0x128acb08")!;
+  assert(isEnabledSqlExecutionLeg(m));
+
+  try {
+    const tablesDir = join(root, "tables");
+    const edgesDir = join(tablesDir, "edges");
+    const touchBindingsDir = join(tablesDir, "touch-bindings");
+    const isolatedReadyRoot = join(root, "run", "ready");
+    mkdirSync(edgesDir, { recursive: true });
+    mkdirSync(touchBindingsDir, { recursive: true });
+    mkdirSync(isolatedReadyRoot, { recursive: true });
+
+    const coords = ["1", "0x128acb08", POOL_A, null, null, WETH, null, USDC, null];
+    const edgeKey = "candidate-edge:v1:" + shaHex(JSON.stringify(coords));
+    const sqlEdge: SqlPriceEdge = {
+      candidateInstanceKey: edgeKey,
+      chainId: 1,
+      selector: "0x128acb08",
+      poolAddress: POOL_A,
+      poolId: null,
+      poolNamespace: null,
+      tokenIn: WETH,
+      tokenOut: USDC,
+      tokenInId: null,
+      tokenOutId: null,
+      executionParamEvidence: {
+        consensus: "uniform",
+        definitionSha256: shaHex(JSON.stringify(m.definition)),
+        txHash: "0x" + "12".repeat(32),
+        callPath: "",
+        innerSwapPath: null,
+        recipes: compileSqlExecutionParamPlan(m.definition).recipes.map(({ index, requirements }) => ({
+          index,
+          missing: [],
+          observed: requirements.flatMap((r) =>
+            r.sources.some((s) => s.kind === "direction-asset")
+              ? [{ key: r.key, kind: "direction-asset" as const, value: r.key === "descriptor.token0" ? USDC : WETH }]
+              : [],
+          ),
+        })),
+      },
+    };
+    const gzBytes = gzipSync(Buffer.from(JSON.stringify(sqlEdge) + "\n", "utf8"));
+    const edgeSha256 = shaHex(gzBytes);
+    writeFileSync(join(edgesDir, "candidate-instances.ndjson.gz"), gzBytes);
+
+    const cutoffHash = "0x" + "ab".repeat(32);
+    const manifestPath = join(edgesDir, "fixed-edge-manifest.json");
+    writeFileSync(
+      manifestPath,
+      JSON.stringify({
+        format: "ready-fixed-edges/v1",
+        edgeSha256,
+        cutoffHash,
+        fromBlock: 100,
+        toBlock: 105,
+        rows: 1,
+        edgeFile: "candidate-instances.ndjson.gz",
+      }),
+    );
+
+    const sig = "function flashLoan(address,uint256,bytes)";
+    const abi = new Interface([sig]);
+    const sel = FunctionFragment.from(sig).selector;
+    const providerAddr = "0x8888888888888888888888888888888888888888";
+    const fundingPath = join(edgesDir, "funding.json");
+    writeFileSync(
+      fundingPath,
+      JSON.stringify({
+        format: "sql-live-funding/v1",
+        chainId: 1,
+        window: { fromBlock: 100, toBlock: 105, headHash: cutoffHash },
+        sourceCoverage: {
+          firstBlock: "100",
+          lastBlock: "105",
+          head: cutoffHash,
+          transactions: "1",
+          distinctTx: "1",
+          activeHashes: "6",
+          missingTraces: "0",
+        },
+        rows: [
+          {
+            offerKey: selectorAssetOfferKey(
+              selectorFundingInstanceKey({
+                chainId: 1,
+                provider: providerAddr,
+                asset: WETH,
+                selector: sel,
+                signature: sig,
+              }),
+              { address: WETH },
+            ),
+            provider: providerAddr,
+            selector: sel,
+            asset: WETH,
+            input: abi.encodeFunctionData(sel, [WETH, 1, "0x"]),
+            callback: FunctionFragment.from("function onMorphoFlashLoan(uint256,bytes)").selector,
+            block_number: 105,
+            block_hash: cutoffHash,
+            tx_hash: "0x" + "bc".repeat(32),
+            transaction_index: 0,
+            trace_address: "",
+            callback_path: "0",
+            observations: 1,
+          },
+        ],
+        failures: [],
+      }),
+    );
+    await sealSqlLiveInput({
+      manifest: manifestPath,
+      funding: fundingPath,
+      out: join(edgesDir, "sql-live-input.json"),
+    });
+
+    writeTouchBindingsTableAtomic({
+      filePath: join(touchBindingsDir, "edge-touch-bindings.ndjson.gz"),
+      sourceEdgesSha256: edgeSha256,
+      fromBlock: 100,
+      toBlock: 105,
+      edges: [sqlEdge],
+      touchesByEdgeKey: new Map([
+        [
+          edgeKey,
+          [
+            {
+              poolAddress: POOL_B,
+              poolId: null,
+              activity: { on: ["call-target", "log-emitter"], assets: [] },
+            },
+          ],
+        ],
+      ]),
+      resourceKeysByEdgeKey: new Map([[edgeKey, ["res:external:pool-b"]]]),
+    });
+
+    const imported = await importReadyPackageToIsolatedDir({
+      sourceReadyDir: edgesDir,
+      targetReadyRoot: isolatedReadyRoot,
+      subDirName: "package",
+    });
+    const copiedPath = join(imported.readyDir, "edge-touch-bindings.ndjson.gz");
+    assert.equal(statSync(copiedPath).mode & 0o777, 0o444);
+
+    const loaded = resolveVerifiedTouchBindingsFromEnvOrReceipt({
+      env: { SEARCHER_READY_ROOT: isolatedReadyRoot },
+      sqlInputPath: imported.inputPath,
+      enforceTouchBindings: true,
+      enforceSourceEdgesSha256: edgeSha256,
+    });
+    assert(loaded, "must load copied edge-touch-bindings.ndjson.gz inside SEARCHER_READY_ROOT");
+    assert.equal(loaded.header.boundEdgeCount, 1);
+    assert.equal(loaded.sqlExtraPoolTouches.get(edgeKey)?.[0]?.poolAddress, POOL_B);
+    assert.deepEqual(loaded.sqlExtraResourceKeys.get(edgeKey), ["res:external:pool-b"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

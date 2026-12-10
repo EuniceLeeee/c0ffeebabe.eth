@@ -31,6 +31,8 @@ export function classifyVictimLogs(input: {
   readonly logs: readonly ObservedLogLike[];
   /** True for edges the overlay graph can route and probe. */
   readonly isRoutable: (edgeId: string) => boolean;
+  /** Optional predicate for strictly 1:1 constant-price contracts (e.g. canonical WETH9). */
+  readonly isNonPriceImpactEdge?: (edgeId: string) => boolean;
 }): VictimLogImpact {
   const direct = new Set<string>();
   const dependency = new Set<string>();
@@ -45,14 +47,40 @@ export function classifyVictimLogs(input: {
       data: typeof raw.data === "string" ? raw.data.toLowerCase() : "0x",
       ...(typeof raw.transactionHash === "string" ? { transactionHash: raw.transactionHash.toLowerCase() } : {}),
     };
+    let fallbackOnly: Set<string> | undefined;
     const physical: string[] = [];
-    const keys = input.resolver(observation, block, undefined, (ids) => {
-      for (const id of ids) physical.push(id);
-    });
+    const keys = input.resolver(
+      observation,
+      block,
+      (poolObs) => {
+        if (poolObs.fallbackLegIds.length > 0) {
+          const directSet = new Set(poolObs.directLegIds);
+          for (const fid of poolObs.fallbackLegIds) {
+            if (!directSet.has(fid)) {
+              (fallbackOnly ??= new Set()).add(fid);
+            }
+          }
+        }
+      },
+      (ids) => {
+        for (const id of ids) physical.push(id);
+      },
+    );
     const physicalSet = new Set(physical);
-    for (const id of physical) if (input.isRoutable(id)) direct.add(id);
+    for (const id of physical) {
+      if (fallbackOnly?.has(id) || input.isNonPriceImpactEdge?.(id)) continue;
+      if (input.isRoutable(id)) direct.add(id);
+    }
     for (const id of keys) {
-      if (physicalSet.has(id) || direct.has(id) || !input.isRoutable(id)) continue;
+      if (
+        physicalSet.has(id) ||
+        direct.has(id) ||
+        fallbackOnly?.has(id) ||
+        input.isNonPriceImpactEdge?.(id) ||
+        !input.isRoutable(id)
+      ) {
+        continue;
+      }
       dependency.add(id);
     }
   }
