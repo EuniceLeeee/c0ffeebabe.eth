@@ -734,12 +734,6 @@ export function resolveBlockScanAtomicPolicy(
     inclusionWatchBlocks: Number(env.SEARCHER_INCLUSION_WATCH_BLOCKS ?? "3"),
   };
   validatePositiveGrossProfitMode({ ...policy, profitMode: policy.blockScanProfitMode });
-  if (
-    policy.blockScanProfitMode === "positive-gross-profit" &&
-    (env.SEARCHER_ENABLE_BACKRUN !== "0" || env.SEARCHER_ENABLE_MEMPOOL === "1")
-  ) {
-    throw new Error("positive-gross-profit experiment is block-scan only");
-  }
   return policy;
 }
 

@@ -32,7 +32,6 @@ PAUSE_LEASE_SECONDS=${AB_PAUSE_LEASE_SECONDS:-900}
 # The 20k production universe can need several dual-lane blocks before one uncensored pass gets CPU.
 # Keep readiness mandatory, but give the cold start enough wall-clock time to prove it.
 FIRST_SCAN_TIMEOUT_SECONDS=${AB_FIRST_SCAN_TIMEOUT_SECONDS:-1200}
-MEMPOOL_READY_TIMEOUT_SECONDS=${AB_MEMPOOL_READY_TIMEOUT_SECONDS:-60}
 SIX_STEP_ACCEPTANCE_TIMEOUT_SECONDS=${AB_SIX_STEP_ACCEPTANCE_TIMEOUT_SECONDS:-9000}
 
 mkdir -p "$ROOT" "$ROOT/archive" "$ROOT/universe" "$ROOT/candidate"
@@ -83,16 +82,8 @@ lane_mode() {
   local mode
   mode=$(env_get AB_LANE_MODE); mode=${mode:-blockscan-only}
   case "$mode" in
-    blockscan-only|dual) printf '%s\n' "$mode" ;;
-    *) die "AB_LANE_MODE must be blockscan-only|dual" ;;
-  esac
-}
-victim_mode() {
-  local mode
-  mode=$(env_get AB_VICTIM_MODE); mode=${mode:-both}
-  case "$mode" in
-    public-only|both) printf '%s\n' "$mode" ;;
-    *) die "AB_VICTIM_MODE must be public-only|both" ;;
+    blockscan-only) printf '%s\n' "$mode" ;;
+    *) die "AB_LANE_MODE must be blockscan-only" ;;
   esac
 }
 file_env_get() { sed -n "s/^$2=//p" "$1" | tail -1; }
@@ -109,8 +100,6 @@ valid_report_path() {
 [ "$PAUSE_LEASE_SECONDS" -ge 60 ] && [ "$PAUSE_LEASE_SECONDS" -le 1800 ] || die "AB_PAUSE_LEASE_SECONDS must be 60..1800"
 [ "$FIRST_SCAN_TIMEOUT_SECONDS" -ge 90 ] && [ "$FIRST_SCAN_TIMEOUT_SECONDS" -le 1200 ] \
   || die "AB_FIRST_SCAN_TIMEOUT_SECONDS must be 90..1200"
-[ "$MEMPOOL_READY_TIMEOUT_SECONDS" -ge 5 ] && [ "$MEMPOOL_READY_TIMEOUT_SECONDS" -le 120 ] \
-  || die "AB_MEMPOOL_READY_TIMEOUT_SECONDS must be 5..120"
 state_field() {
   python3 - "$STATE" "$1" <<'PY'
 import json, os, sys
@@ -599,28 +588,6 @@ current_generation_hash() {
     | grep -E '^[0-9a-f]{64}$' || echo unavailable
 }
 
-current_generation_mempool_state() {
-  local log=$1 start_line
-  [ -f "$log" ] || { echo unavailable; return; }
-  start_line=$(grep -n '\[searcher/live\] starting V5' "$log" 2>/dev/null | tail -1 | cut -d: -f1)
-  [[ "$start_line" =~ ^[1-9][0-9]*$ ]] || { echo unavailable; return; }
-  awk -v start="$start_line" '
-    NR >= start && match($0, /mempool_state=(connected|disconnected)/) {
-      state = substr($0, RSTART + 14, RLENGTH - 14)
-    }
-    END { print state == "" ? "unavailable" : state }
-  ' "$log"
-}
-
-wait_current_generation_mempool_connected() {
-  local log=$1
-  for _ in $(seq 1 "$MEMPOOL_READY_TIMEOUT_SECONDS"); do
-    [ "$(current_generation_mempool_state "$log")" = "connected" ] && return 0
-    sleep 1
-  done
-  return 1
-}
-
 append_history() {
   python3 - "$STATE" "$HISTORY" <<'PY'
 import json, sys
@@ -880,26 +847,14 @@ preflight() {
   [ -f "$ENVF" ] || die "missing $ENVF"
   [ "$(stat -c %a "$ENVF")" = "600" ] || die "$ENVF must be mode 600"
   [ "$(systemctl is-active "$A_UNIT" 2>/dev/null || true)" = "active" ] || die "champion unit is not active"
-  local apid mode sources expected_backrun expected_mempool expected_mev_share a_rpc a_ws a_log a_runtime_commit a_router_path a_route_path
+  local apid mode a_rpc a_ws a_runtime_commit a_router_path a_route_path
   mode=$(lane_mode)
-  sources=$(victim_mode)
-  if [ "$mode" = "dual" ]; then
-    expected_backrun=1
-    expected_mempool=1
-    [ "$sources" = "both" ] && expected_mev_share=1 || expected_mev_share=0
-  else
-    expected_backrun=0
-    expected_mempool=0
-    expected_mev_share=0
-  fi
   apid=$(systemctl show -p MainPID --value "$A_UNIT")
   [ -r "/proc/$apid/environ" ] || die "cannot read champion environment"
   tr '\0' '\n' < "/proc/$apid/environ" > "$A_PROCESS_ENV"
   chmod 600 "$A_PROCESS_ENV"
   for pair in \
-    SEARCHER_DRY_RUN=0 SEARCHER_EV_GATE=1 SEARCHER_ENABLE_BACKRUN=$expected_backrun \
-    SEARCHER_ENABLE_MEMPOOL=$expected_mempool SEARCHER_ENABLE_MEV_SHARE=$expected_mev_share SEARCHER_ANVIL_PORT=8555 \
-    SEARCHER_EAGER_STATE_BACKEND=$expected_backrun \
+    SEARCHER_DRY_RUN=0 SEARCHER_EV_GATE=1 \
     SEARCHER_ENABLE_BLOCK_SCAN=1 SEARCHER_BLOCKSCAN_SUBMIT=1 SEARCHER_BLOCKSCAN_ANVIL_PORT=8556; do
     local key=${pair%%=*} expected=${pair#*=}
     [ "$(file_env_get "$A_PROCESS_ENV" "$key")" = "$expected" ] \
@@ -932,9 +887,7 @@ preflight() {
   fi
 
   for pair in \
-    SEARCHER_DRY_RUN=0 SEARCHER_EV_GATE=1 SEARCHER_ENABLE_BACKRUN=$expected_backrun \
-    SEARCHER_ENABLE_MEMPOOL=$expected_mempool SEARCHER_ENABLE_MEV_SHARE=$expected_mev_share SEARCHER_ANVIL_PORT=8566 \
-    SEARCHER_EAGER_STATE_BACKEND=$expected_backrun \
+    SEARCHER_DRY_RUN=0 SEARCHER_EV_GATE=1 \
     SEARCHER_ENABLE_BLOCK_SCAN=1 SEARCHER_BLOCKSCAN_SUBMIT=1 SEARCHER_BLOCKSCAN_ANVIL_PORT=8567; do
     local key=${pair%%=*} expected=${pair#*=}
     [ "$(env_get "$key")" = "$expected" ] || die "$key must equal $expected in $ENVF"
@@ -945,20 +898,6 @@ preflight() {
     || die "B requires its dedicated SEARCHER_EVENTS_PATH"
   check_wallet_envelope "$A_PROCESS_ENV" "$EXPECTED_A_WALLET" "$EXPECTED_A_BOTVM" champion "$ROOT/.a-start-balance-wei"
   check_wallet_envelope "$ENVF" "$EXPECTED_WALLET" "$EXPECTED_BOTVM" challenger "$ROOT/.b-start-balance-wei"
-  if [ "$mode" = "dual" ]; then
-    a_log=$(unit_log_path "$A_UNIT" /var/log/mev-live.log)
-    if [ "$expected_mev_share" = "1" ]; then
-      current_generation_has "$a_log" 'MEV-Share SSE connected' \
-        || die "champion current process has not connected its MEV-Share victim stream"
-    else
-      current_generation_has "$a_log" '[searcher/live] mevshare=disabled' \
-        || die "champion did not confirm MEV-Share is disabled"
-      ! current_generation_has "$a_log" 'MEV-Share SSE connected' \
-        || die "champion unexpectedly connected MEV-Share"
-    fi
-    wait_current_generation_mempool_connected "$a_log" \
-      || die "champion public mempool subscription is not currently connected"
-  fi
 }
 
 run_preflight_safely() {
@@ -966,18 +905,8 @@ run_preflight_safely() {
 }
 
 validate_running_pair() {
-  local mode sources expected_backrun expected_mempool expected_mev_share a_pid b_pid a_log b_log key expected a_router_path b_router_path a_revm_path b_revm_path a_checkpoint_path b_checkpoint_path
+  local mode a_pid b_pid a_log b_log key expected a_router_path b_router_path a_revm_path b_revm_path a_checkpoint_path b_checkpoint_path
   mode=$(lane_mode)
-  sources=$(victim_mode)
-  if [ "$mode" = "dual" ]; then
-    expected_backrun=1
-    expected_mempool=1
-    [ "$sources" = "both" ] && expected_mev_share=1 || expected_mev_share=0
-  else
-    expected_backrun=0
-    expected_mempool=0
-    expected_mev_share=0
-  fi
   [ "$(systemctl is-active "$A_UNIT" 2>/dev/null || true)" = "active" ] || die "champion unit is inactive"
   [ "$(systemctl is-active "$UNIT" 2>/dev/null || true)" = "active" ] || die "challenger unit is inactive"
   a_pid=$(systemctl show -p MainPID --value "$A_UNIT")
@@ -1010,22 +939,6 @@ validate_running_pair() {
     [ "$(process_env_get "$a_pid" "$key")" = "$expected" ] || die "champion $key drift"
     [ "$(process_env_get "$b_pid" "$key")" = "$expected" ] || die "challenger $key drift"
   done
-  [ "$(process_env_get "$a_pid" SEARCHER_ENABLE_BACKRUN)" = "$expected_backrun" ] \
-    || die "champion backrun posture drift"
-  [ "$(process_env_get "$b_pid" SEARCHER_ENABLE_BACKRUN)" = "$expected_backrun" ] \
-    || die "challenger backrun posture drift"
-  [ "$(process_env_get "$a_pid" SEARCHER_ENABLE_MEMPOOL)" = "$expected_mempool" ] \
-    || die "champion mempool posture drift"
-  [ "$(process_env_get "$b_pid" SEARCHER_ENABLE_MEMPOOL)" = "$expected_mempool" ] \
-    || die "challenger mempool posture drift"
-  [ "$(process_env_get "$a_pid" SEARCHER_ENABLE_MEV_SHARE)" = "$expected_mev_share" ] \
-    || die "champion MEV-Share posture drift"
-  [ "$(process_env_get "$b_pid" SEARCHER_ENABLE_MEV_SHARE)" = "$expected_mev_share" ] \
-    || die "challenger MEV-Share posture drift"
-  [ "$(process_env_get "$a_pid" SEARCHER_EAGER_STATE_BACKEND)" = "$expected_backrun" ] \
-    || die "champion eager-state posture drift"
-  [ "$(process_env_get "$b_pid" SEARCHER_EAGER_STATE_BACKEND)" = "$expected_backrun" ] \
-    || die "challenger eager-state posture drift"
   [ "$(process_env_get "$a_pid" SEARCHER_LIVE_RPC_URL)" = "$LOCAL_RPC" ] || die "champion RPC source drift"
   [ "$(process_env_get "$b_pid" SEARCHER_LIVE_RPC_URL)" = "$LOCAL_RPC" ] || die "challenger RPC source drift"
   [ "$(process_env_get "$a_pid" SEARCHER_LIVE_WS_URL)" = "ws://127.0.0.1:8546" ] || die "champion WS source drift"
@@ -1036,30 +949,13 @@ validate_running_pair() {
     || die "router admission snapshot path drift"
   [ "$(hash_file "$a_router_path")" = "$(state_field router_snapshot_hash)" ] \
     || die "router admission snapshot content drift"
-  (assert_no_port_owner "$b_pid" challenger 8555 8556) || return 1
-  (assert_no_port_owner "$a_pid" champion 8566 8567) || return 1
-  if [ "$mode" = "dual" ]; then
-    (assert_port_owned "$a_pid" champion 8555) || return 1
-    (assert_port_owned "$b_pid" challenger 8566) || return 1
-  fi
+  (assert_no_port_owner "$b_pid" challenger 8556) || return 1
+  (assert_no_port_owner "$a_pid" champion 8567) || return 1
   (assert_port_owned "$a_pid" champion 8556) || return 1
   (assert_port_owned "$b_pid" challenger 8567) || return 1
   a_log=$(state_field a_log_path)
   b_log=$(state_field b_log_path)
-  if [ "$mode" = "dual" ]; then
-    if [ "$expected_mev_share" = "1" ]; then
-      current_generation_has "$a_log" 'MEV-Share SSE connected' || die "champion victim stream missing"
-      current_generation_has "$b_log" 'MEV-Share SSE connected' || die "challenger victim stream missing"
-    else
-      ! current_generation_has "$a_log" 'MEV-Share SSE connected' || die "champion unexpected MEV-Share stream"
-      ! current_generation_has "$b_log" 'MEV-Share SSE connected' || die "challenger unexpected MEV-Share stream"
-    fi
-    wait_current_generation_mempool_connected "$a_log" \
-      || die "champion public mempool subscription disconnected"
-    wait_current_generation_mempool_connected "$b_log" \
-      || die "challenger public mempool subscription disconnected"
-  fi
-  for key in victim_feed_hash blockscan_view_hash blockscan_graph_hash; do
+  for key in blockscan_view_hash blockscan_graph_hash; do
     [ "$(current_generation_hash "$a_log" "$key")" = "$(state_field "a_$key")" ] \
       || die "champion $key drift"
     [ "$(current_generation_hash "$b_log" "$key")" = "$(state_field "b_$key")" ] \
@@ -1088,19 +984,7 @@ validate_running_pair() {
 }
 
 build_runtime_env() {
-  local experiment=$1 b_commit=$2 input_mode allowed a_env runtime_env a_common b_common a_pool_path a_sse b_sse b_cap
-  local mode sources expected_backrun expected_mempool expected_mev_share
-  mode=$(lane_mode)
-  sources=$(victim_mode)
-  if [ "$mode" = "dual" ]; then
-    expected_backrun=1
-    expected_mempool=1
-    [ "$sources" = "both" ] && expected_mev_share=1 || expected_mev_share=0
-  else
-    expected_backrun=0
-    expected_mempool=0
-    expected_mev_share=0
-  fi
+  local experiment=$1 b_commit=$2 input_mode allowed a_env runtime_env a_common b_common a_pool_path b_cap
   input_mode=$(env_get AB_INPUT_MODE); input_mode=${input_mode:-shared}
   [ "$input_mode" = "shared" ] || die "AB_INPUT_MODE must be shared"
   allowed=",$(env_get AB_ALLOWED_CONFIG_DELTA),"
@@ -1110,18 +994,12 @@ build_runtime_env() {
   b_common="$ROOT/b-common.env"
   grep '^SEARCHER_' "$A_PROCESS_ENV" > "$a_env"
   write_b_secrets
-  a_sse=$(file_env_get "$A_PROCESS_ENV" MEV_SHARE_SSE_URL)
-  a_sse=${a_sse:-https://mev-share.flashbots.net}
-  [[ "$a_sse" =~ ^https://[^[:space:]]+$ ]] || die "champion MEV_SHARE_SSE_URL must be https"
-  b_sse=$(file_env_get "$ENVF" MEV_SHARE_SSE_URL)
-  [ -z "$b_sse" ] || [ "$b_sse" = "$a_sse" ] \
-    || die "challenger MEV_SHARE_SSE_URL must match champion"
   : > "$a_common"
   : > "$runtime_env"
   while IFS= read -r line; do
     local key=${line%%=*}
     case "$key" in
-      SEARCHER_EVENTS_PATH|SEARCHER_BLOCKSCAN_ROUTE_EVENTS_PATH|SEARCHER_ANVIL_PORT|SEARCHER_BLOCKSCAN_ANVIL_PORT|SEARCHER_LIVE_RPC_URL|SEARCHER_LIVE_WS_URL|SEARCHER_RUNTIME_COMMIT|SEARCHER_POOL_UNIVERSE_PATH|SEARCHER_POOL_UNIVERSE_MANIFEST_PATH|SEARCHER_UNIVERSE_REBUILD_CHECKPOINT_PATH) continue ;;
+      SEARCHER_EVENTS_PATH|SEARCHER_BLOCKSCAN_ROUTE_EVENTS_PATH|SEARCHER_BLOCKSCAN_ANVIL_PORT|SEARCHER_LIVE_RPC_URL|SEARCHER_LIVE_WS_URL|SEARCHER_RUNTIME_COMMIT|SEARCHER_POOL_UNIVERSE_PATH|SEARCHER_POOL_UNIVERSE_MANIFEST_PATH|SEARCHER_UNIVERSE_REBUILD_CHECKPOINT_PATH) continue ;;
     esac
     if [[ "$allowed" == *",$key,"* ]]; then continue; fi
     echo "$line" >> "$a_common"
@@ -1139,13 +1017,8 @@ build_runtime_env() {
   cat >> "$runtime_env" <<EOF
 SEARCHER_DRY_RUN=0
 SEARCHER_EV_GATE=1
-SEARCHER_ENABLE_BACKRUN=$expected_backrun
-SEARCHER_ENABLE_MEMPOOL=$expected_mempool
-SEARCHER_ENABLE_MEV_SHARE=$expected_mev_share
-SEARCHER_EAGER_STATE_BACKEND=$expected_backrun
 SEARCHER_ENABLE_BLOCK_SCAN=1
 SEARCHER_BLOCKSCAN_SUBMIT=1
-SEARCHER_ANVIL_PORT=8566
 SEARCHER_BLOCKSCAN_ANVIL_PORT=8567
 SEARCHER_EVENTS_PATH=/var/log/mev/events/searcher-ab-b.jsonl
 SEARCHER_BLOCKSCAN_ROUTE_EVENTS_PATH=/var/log/mev/events/searcher-ab-b.blockscan-routes.jsonl
@@ -1187,7 +1060,7 @@ PY
   while IFS= read -r line; do
     local key=${line%%=*}
     case "$key" in
-      SEARCHER_EVENTS_PATH|SEARCHER_BLOCKSCAN_ROUTE_EVENTS_PATH|SEARCHER_ANVIL_PORT|SEARCHER_BLOCKSCAN_ANVIL_PORT|SEARCHER_LIVE_RPC_URL|SEARCHER_LIVE_WS_URL|SEARCHER_RUNTIME_COMMIT|SEARCHER_POOL_UNIVERSE_PATH|SEARCHER_POOL_UNIVERSE_MANIFEST_PATH|SEARCHER_UNIVERSE_REBUILD_CHECKPOINT_PATH) continue ;;
+      SEARCHER_EVENTS_PATH|SEARCHER_BLOCKSCAN_ROUTE_EVENTS_PATH|SEARCHER_BLOCKSCAN_ANVIL_PORT|SEARCHER_LIVE_RPC_URL|SEARCHER_LIVE_WS_URL|SEARCHER_RUNTIME_COMMIT|SEARCHER_POOL_UNIVERSE_PATH|SEARCHER_POOL_UNIVERSE_MANIFEST_PATH|SEARCHER_UNIVERSE_REBUILD_CHECKPOINT_PATH) continue ;;
     esac
     if [[ "$allowed" == *",$key,"* ]]; then continue; fi
     echo "$line" >> "$b_common"
@@ -1197,7 +1070,6 @@ PY
     die "normalized A/B SEARCHER config differs outside AB_ALLOWED_CONFIG_DELTA"
   }
   cat "$B_SECRETS" "$runtime_env" > "$B_PROCESS_ENV"
-  printf 'MEV_SHARE_SSE_URL=%s\n' "$a_sse" >> "$B_PROCESS_ENV"
   b_cap=$(file_env_get "$ENVF" MEV_LIVE_MAX_WALLET_ETH); b_cap=${b_cap:-$AUTHORIZED_MAX_WALLET_ETH}
   printf 'MEV_LIVE_MAX_WALLET_ETH=%s\n' "$b_cap" >> "$B_PROCESS_ENV"
   chmod 600 "$B_SECRETS" "$B_PROCESS_ENV" "$runtime_env" "$a_common" "$b_common"
@@ -1385,7 +1257,7 @@ prepare_candidate_universes() {
 deploy() {
   local experiment=$1 branch=$2 expected_a=$3 expected_b=$4 report_path=$5 allow_runtime_view_delta=${6:-0}
   local now lease current_status current_lease current_experiment requested_input_mode requested_config_delta
-  local requested_lane_mode requested_victim_mode requested_shakedown branch_tip candidate_report
+  local requested_lane_mode requested_shakedown branch_tip candidate_report
   local a_revm_path b_revm_path a_revm_hash b_revm_hash
   valid_id "$experiment" || die "invalid experiment id"
   valid_branch "$branch" || die "branch must match ab/*"
@@ -1401,7 +1273,6 @@ deploy() {
   [ -z "$requested_config_delta" ] \
     || die "A/B candidate config deltas are forbidden; change one reviewed code variable instead"
   requested_lane_mode=$(lane_mode)
-  requested_victim_mode=$(victim_mode)
   requested_shakedown=$(env_get AB_SHAKEDOWN); requested_shakedown=${requested_shakedown:-0}
   [ "$requested_shakedown" = "0" ] || [ "$requested_shakedown" = "1" ] \
     || die "AB_SHAKEDOWN must be 0|1"
@@ -1468,7 +1339,6 @@ deploy() {
     || die "A/B report identity binding failed (see /tmp/mev-ab-deploy-binding.log)"
   stop_b || safety_abort previous_challenger_stop_verification_failed
   sleep 1
-  assert_port_free 8566
   assert_port_free 8567
   if [ -e "$WT/.git" ]; then
     if [ -n "$(git -C "$WT" status --porcelain)" ]; then
@@ -1562,29 +1432,8 @@ deploy() {
     | grep -F "[searcher/live] block-scan route events emit → $B_BLOCKSCAN_ROUTE_EVENTS_PATH" \
       >/dev/null \
     || safety_abort challenger_blockscan_route_telemetry_banner_missing
-  local mode sources expected_mev_share
+  local mode
   mode=$(lane_mode)
-  sources=$(victim_mode)
-  if [ "$mode" = "dual" ] && [ "$sources" = "both" ]; then
-    expected_mev_share=1
-  else
-    expected_mev_share=0
-  fi
-  if [ "$mode" = "dual" ]; then
-    grep -q 'backrun=enabled' "$LOG" || safety_abort challenger_backrun_banner_missing
-    grep -q 'mempool=enabled' "$LOG" || safety_abort challenger_mempool_banner_missing
-  else
-    grep -q 'backrun=disabled' "$LOG" || safety_abort challenger_backrun_banner_mismatch
-    grep -q 'mempool=disabled' "$LOG" || safety_abort challenger_mempool_banner_mismatch
-    ! grep -q 'MEV-Share SSE connected' "$LOG" || safety_abort challenger_unexpected_mev_share_connection
-    ! grep -q 'src=mev-share' "$LOG" || safety_abort challenger_unexpected_mev_share_hint
-  fi
-  grep -q "mevshare=$( [ "$expected_mev_share" = "1" ] && echo enabled || echo disabled )" "$LOG" \
-    || safety_abort challenger_mev_share_banner_mismatch
-  if [ "$expected_mev_share" = "0" ]; then
-    ! grep -q 'MEV-Share SSE connected' "$LOG" || safety_abort challenger_unexpected_mev_share_connection
-    ! grep -q 'src=mev-share' "$LOG" || safety_abort challenger_unexpected_mev_share_hint
-  fi
   local scan_ready=0
   for _ in $(seq 1 "$FIRST_SCAN_TIMEOUT_SECONDS"); do
     [ "$(systemctl is-active "$UNIT" 2>/dev/null || true)" = "active" ] \
@@ -1599,21 +1448,6 @@ deploy() {
   done
   [ "$scan_ready" = "1" ] \
     || safety_abort challenger_first_blockscan_timeout
-  if [ "$mode" = "dual" ]; then
-    if [ "$expected_mev_share" = "1" ]; then
-      local victim_ready=0
-      for _ in $(seq 1 60); do
-        if grep -q 'MEV-Share SSE connected' "$LOG"; then
-          victim_ready=1
-          break
-        fi
-        sleep 1
-      done
-      [ "$victim_ready" = "1" ] || safety_abort challenger_victim_stream_timeout
-    fi
-    wait_current_generation_mempool_connected "$LOG" \
-      || safety_abort challenger_mempool_stream_timeout
-  fi
   local a_pid_now b_pid_now
   a_pid_now=$(systemctl show -p MainPID --value "$A_UNIT")
   b_pid_now=$(systemctl show -p MainPID --value "$UNIT")
@@ -1622,18 +1456,10 @@ deploy() {
     || safety_abort champion_restarted_during_challenger_warmup
   [ "$(git -C "$MAIN_REPO" rev-parse HEAD)" = "$deploy_a_commit" ] \
     || safety_abort champion_commit_changed_during_challenger_warmup
-  if [ "$mode" = "dual" ] && [ "$expected_mev_share" = "1" ]; then
-    current_generation_has "$(unit_log_path "$A_UNIT" /var/log/mev-live.log)" 'MEV-Share SSE connected' \
-      || safety_abort champion_current_victim_stream_missing
-  fi
-  (assert_no_port_owner "$b_pid_now" challenger 8555 8556) \
+  (assert_no_port_owner "$b_pid_now" challenger 8556) \
     || safety_abort challenger_owns_champion_port
-  (assert_no_port_owner "$a_pid_now" champion 8566 8567) \
+  (assert_no_port_owner "$a_pid_now" champion 8567) \
     || safety_abort champion_owns_challenger_port
-  if [ "$mode" = "dual" ]; then
-    (assert_port_owned "$a_pid_now" champion 8555) || safety_abort champion_main_anvil_not_owned
-    (assert_port_owned "$b_pid_now" challenger 8566) || safety_abort challenger_main_anvil_not_owned
-  fi
   (assert_port_owned "$a_pid_now" champion 8556) || safety_abort champion_blockscan_anvil_not_owned
   (assert_port_owned "$b_pid_now" challenger 8567) || safety_abort challenger_blockscan_anvil_not_owned
   [ "$(git -C "$WT" rev-parse HEAD)" = "$b_commit" ] || safety_abort challenger_worktree_commit_drift
@@ -1651,7 +1477,6 @@ deploy() {
   local a_universe_hash b_universe_hash a_universe_manifest_hash b_universe_manifest_hash
   local a_universe_from a_universe_to b_universe_from b_universe_to
   local a_log a_view_hash b_view_hash a_graph_hash b_graph_hash
-  local a_feed_hash b_feed_hash
   local discovery_to_block
   a_universe_hash=$(hash_file "$A_UNIVERSE")
   b_universe_hash=$(hash_file "$B_UNIVERSE")
@@ -1678,17 +1503,11 @@ deploy() {
   b_view_hash=$(current_generation_hash "$LOG" blockscan_view_hash)
   a_graph_hash=$(current_generation_hash "$a_log" blockscan_graph_hash)
   b_graph_hash=$(current_generation_hash "$LOG" blockscan_graph_hash)
-  a_feed_hash=$(current_generation_hash "$a_log" victim_feed_hash)
-  b_feed_hash=$(current_generation_hash "$LOG" victim_feed_hash)
   for pair in \
     "A blockscan view:$a_view_hash" "B blockscan view:$b_view_hash" \
     "A blockscan graph:$a_graph_hash" "B blockscan graph:$b_graph_hash"; do
     [[ "${pair#*:}" =~ ^[0-9a-f]{64}$ ]] || safety_abort runtime_hash_unavailable
   done
-  [[ "$a_feed_hash" =~ ^[0-9a-f]{64}$ ]] && [[ "$b_feed_hash" =~ ^[0-9a-f]{64}$ ]] \
-    || safety_abort victim_feed_hash_unavailable
-  [ "$a_feed_hash" = "$b_feed_hash" ] \
-    || safety_abort victim_feed_endpoints_differ
   if [ "$allow_runtime_view_delta" = "0" ]; then
     [ "$a_view_hash" = "$b_view_hash" ] \
       || safety_abort blockscan_pool_views_differ
@@ -1727,8 +1546,7 @@ deploy() {
     six_step_acceptance_log "$ROOT/candidate/$experiment-six-step-acceptance.log" \
     six_step_acceptance_report "$ROOT/candidate/$experiment-acceptance-report.md" \
     discovery_to_block "$discovery_to_block" allow_runtime_view_delta "$allow_runtime_view_delta" \
-    lane_mode "$mode" victim_mode "$requested_victim_mode" infrastructure_shakedown "$requested_shakedown" \
-    a_victim_feed_hash "$a_feed_hash" b_victim_feed_hash "$b_feed_hash" \
+    lane_mode "$mode" infrastructure_shakedown "$requested_shakedown" \
     a_blockscan_view_hash "$a_view_hash" b_blockscan_view_hash "$b_view_hash" \
     a_blockscan_view_hash_after "$a_view_hash" b_blockscan_view_hash_after "$b_view_hash" \
     a_blockscan_graph_hash "$a_graph_hash" b_blockscan_graph_hash "$b_graph_hash" \
@@ -1844,7 +1662,7 @@ PY
     || die "acceptance runtime-view delta is invalid"
   [ "$input_mode" = "shared" ] \
     || die "acceptance input mode must be shared"
-  [ "$lane" = "blockscan-only" ] || [ "$lane" = "dual" ] \
+  [ "$lane" = "blockscan-only" ] \
     || die "acceptance lane mode is invalid"
   [ "$require_stage_advance" = "0" ] || [ "$require_stage_advance" = "1" ] \
     || die "acceptance stage-advance setting is invalid"

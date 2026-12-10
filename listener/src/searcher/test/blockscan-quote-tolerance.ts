@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { StateBackend } from "../../shared/state/state-backend.js";
-import { resolveLiveBackrunSettings } from "../backrun-live-policy.js";
 import { resolveBlockScanSolverSearchConfig } from "../blockscan-solver-search-config.js";
 import {
   BlockScanFamilyAttributedError,
@@ -56,11 +55,9 @@ test("zero Family output never calls the downstream Family", async () => {
   ]), false, "a different upstream can still quote the same downstream edge");
 });
 
-for (const lane of ["blockscan", "backrun"] as const) for (const enabled of [false, true]) {
-  test(`${lane} tolerance ${enabled ? "on" : "off"} changes only minimum output, without extra quotes or flow queries`, async () => {
-    const config = lane === "blockscan"
-      ? resolveBlockScanSolverSearchConfig({ SEARCHER_BLOCKSCAN_QUOTE_TOLERANCE_ENABLED: enabled ? "1" : "0" })
-      : resolveLiveBackrunSettings({ SEARCHER_BACKRUN_QUOTE_TOLERANCE_ENABLED: enabled ? "1" : "0" }).execution;
+for (const enabled of [false, true]) {
+  test(`blockscan tolerance ${enabled ? "on" : "off"} changes only minimum output, without extra quotes or flow queries`, async () => {
+    const config = resolveBlockScanSolverSearchConfig({ SEARCHER_BLOCKSCAN_QUOTE_TOLERANCE_ENABLED: enabled ? "1" : "0" });
     const plan = makePlans(1)[0]!;
     const seen: bigint[] = [];
     const fixture = sharedSession([plan], {

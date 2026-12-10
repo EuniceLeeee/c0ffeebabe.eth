@@ -32,7 +32,7 @@ function fixture(mode: "positive-ev" | "positive-gross-profit" = "positive-gross
       gasUsed: "0x1c9c380", gasLimit: "0x3938700", transactions: [] };
     const result = await maybeSubmitBlockScanAtomic({
       config: { ...resolveBlockScanAtomicPolicy({ SEARCHER_BLOCKSCAN_PROFIT_MODE: mode, SEARCHER_EV_GATE: "1",
-        SEARCHER_ENABLE_BACKRUN: "0", SEARCHER_BRIBE_BPS: "9900" }), dryRun: true, blockScanSubmit: true, finalVerifyFloorBps: 0n },
+        SEARCHER_BRIBE_BPS: "9900" }), dryRun: true, blockScanSubmit: true, finalVerifyFloorBps: 0n },
       provider: { async send() { return { ...raw, number: "0x" + head.toString(16) }; },
         async getBlock() { return { number: 100, hash, timestamp: 1_800_000_000, baseFeePerGas: 1n, gasUsed: 30_000_000n, gasLimit: 60_000_000n }; } } as any,
       finalSimulationRuntime: runtime, sourceGeneration: 1, sourceBlock: 100, sourceBlockHash: hash,

@@ -216,7 +216,7 @@ export function validateRequest(r){
 }
 export function flags(path,digest,relay,run,saveFreshJournal=false) {
   return {PATH:dirname(node)+":/usr/local/bin:/usr/bin:/bin",SEARCHER_TEST_DISABLE_DOTENV:"1",SEARCHER_DRY_RUN:"1",SEARCHER_SUBMIT:"0",SEARCHER_BLOCKSCAN_SUBMIT:"0",
-    SEARCHER_ENABLE_BLOCK_SCAN:"1",SEARCHER_ENABLE_BACKRUN:"0",SEARCHER_ENABLE_MEMPOOL:"0",SEARCHER_ENABLE_MEV_SHARE:"0",
+    SEARCHER_ENABLE_BLOCK_SCAN:"1",
     BOTVM_ADDRESS:executor,BOTVM_OWNER:owner,SEARCHER_DRY_RUN_BOTVM_CODE_OVERRIDE:"1",SEARCHER_CHAIN_ID:"1",
     SEARCHER_SQL_LIVE_INPUT_PATH:path,SEARCHER_SQL_LIVE_INPUT_SHA256:digest,MAINNET_RPC_URL:relay,
     // Websocket is advisory; the same production head scheduler consumes real HTTP heads.

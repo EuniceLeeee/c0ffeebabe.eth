@@ -230,10 +230,6 @@ async function main(): Promise<void> {
     process.env.SEARCHER_BLOCKSCAN_SUBMIT = "0";
     process.env.SEARCHER_DRY_RUN_BOTVM_CODE_OVERRIDE ??= "1";
     process.env.SEARCHER_ENABLE_BLOCK_SCAN = "1";
-    process.env.SEARCHER_ENABLE_BACKRUN = "0";
-    process.env.SEARCHER_ENABLE_MEMPOOL = "0";
-    process.env.SEARCHER_ENABLE_MEV_SHARE = "0";
-    process.env.SEARCHER_ENABLE_HASH_ONLY = "0";
     process.env.SEARCHER_LIVE_BACKEND ??= "rpc";
     process.env.SEARCHER_BLOCKSCAN_ENUMERATION_BACKEND ??= "typescript";
     process.env.SEARCHER_BLOCKSCAN_ENUMERATION_METHOD ??= "joint-dfs";

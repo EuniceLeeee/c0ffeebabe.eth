@@ -473,6 +473,52 @@ function checkProjectWideBigQueryBanGate(failures: string[]): void {
   }
 }
 
+const FORBIDDEN_LEGACY_BACKRUN_ENV_VARS = [
+  "SEARCHER_ENABLE_BACKRUN",
+  "SEARCHER_ENABLE_MEMPOOL",
+  "SEARCHER_ENABLE_MEV_SHARE",
+];
+
+function checkLegacyBackrunRemovalBoundary(failures: string[]): void {
+  const repoRoot = resolve("..");
+  for (const file of walkSourceFiles(LISTENER_SRC_ROOT)) {
+    const rel = relative(process.cwd(), file);
+    if (
+      rel.startsWith("src/searcher/test/") ||
+      rel.includes("/test/") ||
+      /\.test\./.test(rel)
+    ) {
+      continue;
+    }
+    const text = readFileSync(file, "utf8");
+    for (const envVar of FORBIDDEN_LEGACY_BACKRUN_ENV_VARS) {
+      if (text.includes(envVar)) {
+        failures.push(
+          `[legacy-backrun-removal] ${rel}: forbidden legacy backrun env "${envVar}" must not be reintroduced outside tests`,
+        );
+      }
+    }
+  }
+  for (const file of walkSourceFiles(SCRIPTS_ROOT)) {
+    const relFromRepo = relative(repoRoot, file);
+    if (
+      /\.test\./.test(relFromRepo) ||
+      relFromRepo.includes("/test/") ||
+      relFromRepo.includes("/tests/")
+    ) {
+      continue;
+    }
+    const text = readFileSync(file, "utf8");
+    for (const envVar of FORBIDDEN_LEGACY_BACKRUN_ENV_VARS) {
+      if (text.includes(envVar)) {
+        failures.push(
+          `[legacy-backrun-removal] ${relFromRepo}: forbidden legacy backrun env "${envVar}" must not be reintroduced outside tests`,
+        );
+      }
+    }
+  }
+}
+
 function main(): void {
   assertVictimFixturesAreNotArbs();
   const failures: string[] = [];
@@ -482,6 +528,7 @@ function main(): void {
 
   checkLiveTestSingleSourceParity(failures);
   checkProjectWideBigQueryBanGate(failures);
+  checkLegacyBackrunRemovalBoundary(failures);
 
   for (const file of walk(SEARCHER_ROOT)) {
     const rel = relative(process.cwd(), file);

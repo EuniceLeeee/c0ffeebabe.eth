@@ -214,14 +214,13 @@ test("CLI explicit source-block flag; live cannot opt into historical execution"
   assert.throws(() => parseAtBlockArgs([...args, "--execution-mode", "anything"]));
   await assert.rejects(maybeSubmitBlockScanAtomic({ historicalExecutionMode: "source-block" } as any), /requires historical read-only/);
 });
-test("profit mode is explicit, preserves positive-EV defaults, and cannot affect backrun", () => {
+test("profit mode is explicit and preserves positive-EV defaults", () => {
   assert.equal(resolveBlockScanAtomicPolicy({}).blockScanProfitMode, "positive-ev");
   const env = { SEARCHER_BLOCKSCAN_PROFIT_MODE: "positive-gross-profit", SEARCHER_EV_GATE: "1",
-    SEARCHER_BRIBE_BPS: "9900", SEARCHER_ENABLE_BACKRUN: "0" };
+    SEARCHER_BRIBE_BPS: "9900" };
   assert.equal(resolveBlockScanAtomicPolicy(env).blockScanProfitMode, "positive-gross-profit");
   for (const patch of [{ SEARCHER_EV_GATE: "0" }, { SEARCHER_BRIBE_BPS: "10000" },
-    { SEARCHER_ENABLE_BACKRUN: "1" }, { SEARCHER_ENABLE_BACKRUN: undefined }, { SEARCHER_ENABLE_BACKRUN: "garbage" },
-    { SEARCHER_ENABLE_MEMPOOL: "1" }, { SEARCHER_BLOCKSCAN_PROFIT_MODE: "unknown" }]) {
+    { SEARCHER_BLOCKSCAN_PROFIT_MODE: "unknown" }]) {
     assert.throws(() => resolveBlockScanAtomicPolicy({ ...env, ...patch }));
   }
 });
@@ -243,7 +242,7 @@ for (const [profit, profitMode, valueScale] of [
   try {
     const result = await maybeSubmitBlockScanAtomic({ historicalReadOnly: true, historicalExecutionMode: "source-block",
       config: { ...resolveBlockScanAtomicPolicy({ SEARCHER_BLOCKSCAN_PROFIT_MODE: profitMode,
-        SEARCHER_EV_GATE: "1", SEARCHER_BRIBE_BPS: "9900", SEARCHER_ENABLE_BACKRUN: "0" }), dryRun: true, blockScanSubmit: false, finalVerifyFloorBps: 0n },
+        SEARCHER_EV_GATE: "1", SEARCHER_BRIBE_BPS: "9900" }), dryRun: true, blockScanSubmit: false, finalVerifyFloorBps: 0n },
       provider: { async getBlock() { throw new Error("cached numeric provider must not be used"); }, async send(method: string, params: unknown[]) {
         methods.push(method); assert.equal(method, "eth_getBlockByNumber"); assert.equal(params[0], "0x12c"); return raw;
       } } as any,

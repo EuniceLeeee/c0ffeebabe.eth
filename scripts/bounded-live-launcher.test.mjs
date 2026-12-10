@@ -561,10 +561,14 @@ test('strategy is explicit per run: backrun reuses the guarded runtime and binds
   assert.equal(backrun.SEARCHER_BACKRUN_TRIGGER, 'mev-blocker');
   assert.equal(backrun.SEARCHER_BACKRUN_ALLOW_LIVE, '1');
   assert.equal(backrun.SEARCHER_BACKRUN_SHADOW_LOG, '/runs/test/backrun-shadow.jsonl');
-  // Every BlockScan guard is unchanged: EV gate, legacy victim feeds off, permit and credit marker.
-  for (const key of ['SEARCHER_EV_GATE', 'SEARCHER_ENABLE_BACKRUN', 'SEARCHER_ENABLE_MEV_SHARE', 'SEARCHER_LIVE_SESSION_PATH',
+  // Every BlockScan guard is unchanged: EV gate, permit and credit marker.
+  for (const key of ['SEARCHER_EV_GATE', 'SEARCHER_LIVE_SESSION_PATH',
     'SEARCHER_CREDIT_LIVE_MARKER_PATH', 'SEARCHER_BRIBE_BPS', 'SEARCHER_BLOCKSCAN_PROFIT_MODE']) {
     assert.equal(backrun[key], blockscan[key], key);
+  }
+  for (const removed of ['SEARCHER_ENABLE_BACKRUN', 'SEARCHER_ENABLE_MEMPOOL', 'SEARCHER_ENABLE_MEV_SHARE', 'SEARCHER_ENABLE_HASH_ONLY']) {
+    assert.equal(blockscan[removed], undefined, removed);
+    assert.equal(backrun[removed], undefined, removed);
   }
   assert.throws(() => makeRunConfig(baseConfig, profile, '/runs/test', undefined, 'positive-ev', 'rpc', 'ofa'), /invalid strategy/);
   const window = new RunWindow({ runId: 'backrun-run', profile, blocks: 100, balance: baseline, now: 100000, strategy: 'backrun' });

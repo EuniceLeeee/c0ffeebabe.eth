@@ -162,8 +162,7 @@ test("Ready reuse rejects unfinished work bound to another historical source or 
 test("blind replay and live subsets remain complete-checkpoint consumers", async () => {
   const modes: Array<{ env: Record<string, string>; input: Record<string, unknown> }> = [
     { env: {}, input: { blindUseIncumbentReady: true, useReadyGeneration: false } },
-    { env: { TEST_SUBSET_MODE: "resume", SEARCHER_DRY_RUN: "1", SEARCHER_BLOCKSCAN_SUBMIT: "0",
-      SEARCHER_ENABLE_BACKRUN: "0", SEARCHER_ENABLE_MEMPOOL: "0" }, input: {} },
+    { env: { TEST_SUBSET_MODE: "resume", SEARCHER_DRY_RUN: "1", SEARCHER_BLOCKSCAN_SUBMIT: "0" }, input: {} },
   ];
   for (const mode of modes) {
     const h = harness(checkpoint(), mode.env);

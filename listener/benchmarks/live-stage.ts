@@ -35,7 +35,6 @@ import { resolveBlockScanFinalSimulationMethod } from "../src/searcher/blockscan
 import { BlockScanSimRejectCache } from "../src/searcher/blockscan-sim-reject-cache.js";
 import { blockScanRouteId } from "../src/searcher/blockscan-route-identity.js";
 import { DEFAULT_PROFIT_TOKEN_VALUATION } from "../src/searcher/profit-token-valuation.js";
-import { resolveLiveBackrunSettings } from "../src/searcher/backrun-live-policy.js";
 import { isRpcThrottleError } from "../src/searcher/rpc-throttle-guard.js";
 import { PRODUCTION_STRICT_FAMILY_DECLARATIONS as declarations } from "../src/searcher/strict-production-family-declarations.js";
 import { effectiveMidRowCarried } from "../src/searcher/blockscan-effective-mid.js";
@@ -477,11 +476,10 @@ export async function runLiveStageBenchmark(stage: LiveBenchmarkStage, argv = pr
           timeoutMs: settings.sourceSimulationTimeoutMs, runtimeAbort: abort, onFatal: () => abort.abort(new Error("strict simulation source failure")), executorRuntimeCode });
         let observedHeader: BlockScanObservedHeader | undefined;
         const planner = new TemplatePlanner(), rejects = new BlockScanSimRejectCache();
-        const plannerSettings = resolveLiveBackrunSettings(env).planner;
         planner.setGraph([...graph]);
         planner.setProfitTokenValuation(DEFAULT_PROFIT_TOKEN_VALUATION);
-        planner.setMaxCandidates(plannerSettings.maxCandidates);
-        planner.setMaxRotationsPerPath(plannerSettings.maxRotationsPerPath);
+        planner.setMaxCandidates(Number(env.SEARCHER_MAX_CANDIDATES ?? "20"));
+        planner.setMaxRotationsPerPath(Number(env.SEARCHER_MAX_ROTATIONS_PER_PATH ?? "3"));
         let amountEvents: Array<Record<string, unknown>> = [], solvedInputs: Array<Record<string, unknown>> = [];
         let diagnostic: LiveDiagnostic | undefined;
         loop = new BlockScanRuntimeLoop({ enabled: true, blockScanConfig: cfg,
