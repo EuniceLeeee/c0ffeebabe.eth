@@ -9,7 +9,6 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import type { BackrunEvaluatedWave } from "./backrun/victim-evaluator.js";
-import { createBackrunVictimRuntime, loadHistoricalVictim } from "./runtime/backrun-victim-runtime.js";
 import { deserialize, serialize } from "node:v8";
 import type { BlockRpcCache, CompetitorTriageRecord } from "./competitor-triage.js";
 import {
@@ -2777,6 +2776,8 @@ async function main(): Promise<void> {
         const evalBudgetMs = Number(values["backrun-eval-budget-ms"] ?? "20000");
         assert(Number.isSafeInteger(evalBudgetMs) && evalBudgetMs > 0, "--backrun-eval-budget-ms must be a positive integer");
         assert(runtime, "backrun replay requires a warmed runtime");
+        // Dynamic import: like every runtime module here, only after env isolation is sealed.
+        const { createBackrunVictimRuntime, loadHistoricalVictim } = await import("./runtime/backrun-victim-runtime.js");
         const victimRuntime = await createBackrunVictimRuntime({
           runtime,
           provider,
