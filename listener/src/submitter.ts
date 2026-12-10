@@ -383,7 +383,7 @@ export async function buildSignedBackrunTx(params: {
   maxBaseFeePerGas: bigint;
   targetBlock?: number;
   chainId?: number;
-  submissionMode?: "standalone" | "victim" | "hash-only" | "ofa-backrun";
+  submissionMode?: "standalone" | "victim" | "hash-only" | "backrun";
   nonceOverride?: number;
   walletBalanceOverride?: bigint;
 }): Promise<{

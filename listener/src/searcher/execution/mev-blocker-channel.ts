@@ -112,7 +112,7 @@ export class MevBlockerExecutor implements BackrunBundleExecutor {
       this.opts.onLog(level, clean);
       return;
     }
-    const line = `[ofa/mev-blocker-exec] ${clean}`;
+    const line = `[searcher/backrun-channel] ${clean}`;
     if (level === "error") console.error(line);
     else if (level === "warn") console.warn(line);
     else console.log(line);
@@ -199,7 +199,7 @@ export class MevBlockerExecutor implements BackrunBundleExecutor {
             maxBaseFeePerGas: target.nextBaseFeePerGas,
             targetBlock: target.targetBlock,
             chainId: this.opts.chainId ?? 1,
-            submissionMode: "ofa-backrun",
+            submissionMode: "backrun",
             bribeGasBasis: "measured-gas",
             bribePaymentMode: wave.bribeMode ?? "coinbase-transfer",
             nativeCoinbaseSweep: true,

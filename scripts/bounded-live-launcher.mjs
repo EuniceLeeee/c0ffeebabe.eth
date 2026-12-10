@@ -138,7 +138,7 @@ export function recordRenewal(run, value) {
 }
 
 export function parseArguments(args) {
-  let mode = 'check', blocks = 2500, profile = DEFAULT_PROFILE, run, resumePrices, profitMode, catchupSource;
+  let mode = 'check', blocks = 2500, profile = DEFAULT_PROFILE, run, resumePrices, profitMode, catchupSource, strategy;
   const seen = new Set();
   for (let i = 0; i < args.length; i++) {
     const key = args[i];
@@ -158,6 +158,9 @@ export function parseArguments(args) {
     } else if (key === '--catchup-source') {
       catchupSource = args[++i];
       assert(catchupSource === 'rpc', 'BIGQUERY_PROHIBITED: only rpc catchup source is allowed');
+    } else if (key === '--strategy') {
+      strategy = args[++i];
+      assert(STRATEGIES.includes(strategy), 'strategy must be blockscan or backrun');
     } else if (key === '--profile') profile = args[++i];
     else if (key === '--run') run = args[++i];
     else throw new Error('unknown option');
@@ -168,10 +171,19 @@ export function parseArguments(args) {
   assert(resumePrices === undefined || ['check', 'broadcast'].includes(mode), 'resume-prices is a start/check option');
   assert(profitMode === undefined || ['check', 'broadcast'].includes(mode), 'profit-mode is a start/check option');
   assert(catchupSource === undefined || ['check', 'broadcast'].includes(mode), 'catchup-source is a start/check option');
-  return { mode, blocks, profile, run, resumePrices, profitMode, catchupSource };
+  assert(strategy === undefined || ['check', 'broadcast'].includes(mode), 'strategy is a start/check option');
+  return { mode, blocks, profile, run, resumePrices, profitMode, catchupSource, strategy };
 }
 
-export function makeRunConfig(base, profile, run, resumePrices, profitMode = 'positive-ev', catchupSource = 'rpc') {
+/** One strategy per process. Backrun reuses the BlockScan runtime with the MEV Blocker victim trigger. */
+export const STRATEGIES = Object.freeze(['blockscan', 'backrun']);
+export function permitModeForStrategy(strategy = 'blockscan') {
+  assert(STRATEGIES.includes(strategy), 'invalid strategy');
+  return strategy === 'backrun' ? 'backrun' : 'standalone';
+}
+
+export function makeRunConfig(base, profile, run, resumePrices, profitMode = 'positive-ev', catchupSource = 'rpc', strategy = 'blockscan') {
+  assert(STRATEGIES.includes(strategy), 'invalid strategy');
   assert(resumePrices === undefined || ['0', '1'].includes(resumePrices), 'invalid resume-prices');
   assert(['positive-ev', 'positive-gross-profit'].includes(profitMode), 'invalid profit mode');
   assert(catchupSource === 'rpc', 'BIGQUERY_PROHIBITED: only rpc catchup source is allowed');
@@ -198,6 +210,11 @@ export function makeRunConfig(base, profile, run, resumePrices, profitMode = 'po
     MEV_LIVE_MAX_WALLET_ETH: '0.2', BOTVM_OWNER: profile.wallet, BOTVM_ADDRESS: profile.executor,
     SEARCHER_UNIVERSE_REBUILD_CHECKPOINT_PATH: join(run, 'checkpoint.json'),
     SEARCHER_BLOCKSCAN_STARTUP_CACHE_DIR: join(dirname(run), '..', 'startup-cache'),
+    // Backrun: same runtime/pricing/guards; heads advance prices only and victims come from MEV Blocker.
+    SEARCHER_BACKRUN_TRIGGER: strategy === 'backrun' ? 'mev-blocker' : 'off',
+    ...(strategy === 'backrun'
+      ? { SEARCHER_BACKRUN_ALLOW_LIVE: '1', SEARCHER_BACKRUN_SHADOW_LOG: join(run, 'backrun-shadow.jsonl') }
+      : {}),
     SEARCHER_BLOCKSCAN_STARTUP_CACHE_NAMESPACE: sha(JSON.stringify([profile.release, profile.ready, profile.executor])),
     SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_ENABLED: resumePrices ?? base.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_ENABLED ?? '0',
     SEARCHER_BLOCKSCAN_STARTUP_CATCHUP_SOURCE: catchupSource,
@@ -235,7 +252,7 @@ export function makeRunConfig(base, profile, run, resumePrices, profitMode = 'po
 }
 
 export class RunWindow {
-  constructor({ runId, profile, blocks, balance, now, profitMode = 'positive-ev', scopedResume }) {
+  constructor({ runId, profile, blocks, balance, now, profitMode = 'positive-ev', scopedResume, strategy = 'blockscan' }) {
     assert(Number.isSafeInteger(blocks) && blocks >= 1 && blocks <= MAX_SOURCE_BLOCKS);
     assert(['positive-ev', 'positive-gross-profit'].includes(profitMode), 'invalid profit mode');
     assert(balance > 2n * RESERVE && balance <= MAX_WALLET, 'wallet outside bounded range');
@@ -244,7 +261,7 @@ export class RunWindow {
     this.scopedResume = scopedResume;
     this.scopedReady = false; this.restored = false; this.caughtUp = null;
     this.scopedPrice = null;
-    this.permit = { schemaVersion: 1, runId, mode: 'standalone', profitMode, wallet: profile.wallet,
+    this.permit = { schemaVersion: 1, runId, mode: permitModeForStrategy(strategy), profitMode, wallet: profile.wallet,
       executor: profile.executor, chainId: 1, status: 'pending',
       firstTargetBlock: 1, lastTargetBlock: blocks, maxBlocks: blocks,
       startedAtMs: now, deadlineAtMs: now + WALL_MS, validUntilMs: now + 30000,
@@ -420,10 +437,13 @@ async function receiveKey() {
   let input = '';
   for await (const data of process.stdin) { input += data; assert(input.length <= 1024, 'credential input too large'); }
   const value = JSON.parse(input);
-  assert.deepEqual(Object.keys(value).sort(), ['OWNER_PRIVATE_KEY', 'confirmation']);
+  const keys = Object.keys(value).sort();
+  assert(keys.length === 2 ? keys.join() === 'OWNER_PRIVATE_KEY,confirmation'
+    : keys.join() === 'MEV_BLOCKER_KEY,OWNER_PRIVATE_KEY,confirmation', 'unexpected credential fields');
   assert.equal(value.confirmation, 'human-start');
   assert(/^0x[0-9a-f]{64}$/i.test(value.OWNER_PRIVATE_KEY), 'invalid key format');
-  return value.OWNER_PRIVATE_KEY;
+  if (value.MEV_BLOCKER_KEY !== undefined) assert(/^0x[0-9a-f]{32,128}$/i.test(value.MEV_BLOCKER_KEY), 'invalid MEV Blocker key format');
+  return { owner: value.OWNER_PRIVATE_KEY, ...(value.MEV_BLOCKER_KEY === undefined ? {} : { mevBlocker: value.MEV_BLOCKER_KEY }) };
 }
 
 async function start(options, profile, release) {
@@ -434,8 +454,11 @@ async function start(options, profile, release) {
   assertNoSearcher(); assert(!existsSync(MARKER), 'existing live marker: review active owner first');
   const check = await inspector(profile, release.scopedResume);
   try {
-    const key = await receiveKey();
+    const received = await receiveKey();
+    const key = received.owner;
     assert.equal(new check.ethers.Wallet(key).address.toLowerCase(), profile.wallet.toLowerCase(), 'signer mismatch');
+    const strategy = options.strategy ?? 'blockscan';
+    assert(strategy !== 'backrun' || received.mevBlocker !== undefined, 'backrun strategy requires MEV_BLOCKER_KEY');
     // Repeat after network/human input waits; never clean while a previous supervisor is starting/stopping.
     assertNoSearcher(); assert(!existsSync(MARKER), 'existing live marker');
     const service = spawnSync('/usr/bin/systemctl', ['show', UNIT, '-p', 'MainPID', '-p', 'ActiveState'],
@@ -452,7 +475,8 @@ async function start(options, profile, release) {
     // Cleanup may recover a low disk, but it never bypasses the existing startup/renewal disk guards.
     assertStartDisk(profile.runs);
     const credential = '/run/' + runId + '.credential.json';
-    exclusiveJson(credential, { OWNER_PRIVATE_KEY: key });
+    exclusiveJson(credential, { OWNER_PRIVATE_KEY: key,
+      ...(strategy === 'backrun' ? { MEV_BLOCKER_KEY: received.mevBlocker } : {}) });
     try {
       copyFileSync(profile.ready, join(run, 'checkpoint.json'), constants.COPYFILE_EXCL);
       assert.equal(shaFile(join(run, 'checkpoint.json')), release.readySha256);
@@ -471,9 +495,9 @@ async function start(options, profile, release) {
       exclusiveJson(join(run, 'request.json'), { schemaVersion: 1, runId, profilePath: options.profile,
         profileSha256: sha(readFileSync(options.profile)), releaseSha256: profile.releaseSha256,
         blocks: options.blocks, resumePrices: options.resumePrices ?? null, profitMode: options.profitMode ?? 'positive-ev',
-        catchupSource: options.catchupSource ?? 'rpc',
+        catchupSource: options.catchupSource ?? 'rpc', strategy,
         credentialName: 'owner', userInitiated: true, requestedAt: new Date().toISOString() });
-      exclusiveJson(join(run, 'config.json'), makeRunConfig(release.config, profile, run, options.resumePrices, options.profitMode, options.catchupSource));
+      exclusiveJson(join(run, 'config.json'), makeRunConfig(release.config, profile, run, options.resumePrices, options.profitMode, options.catchupSource, strategy));
       const result = spawnSync('/usr/bin/systemd-run', ['--quiet', '--collect', '--unit=' + UNIT,
         '--property=Restart=no', '--property=Type=exec', '--property=RuntimeMaxSec=43200',
         '--property=TimeoutStopSec=75', '--property=KillMode=control-group', '--property=UMask=0077',
@@ -542,7 +566,8 @@ async function supervise(options, profile, release) {
   };
   process.on('SIGTERM', onSignal); process.on('SIGINT', onSignal);
   try {
-    const config = makeRunConfig(release.config, profile, run, request.resumePrices ?? undefined, request.profitMode ?? 'positive-ev', request.catchupSource ?? 'bigquery');
+    const strategy = request.strategy ?? 'blockscan';
+    const config = makeRunConfig(release.config, profile, run, request.resumePrices ?? undefined, request.profitMode ?? 'positive-ev', request.catchupSource ?? 'bigquery', strategy);
     assert.deepEqual(config, json(join(run, 'config.json')));
     assert(!existsSync(config.SEARCHER_CREDIT_LIVE_MARKER_PATH));
     assert.equal(shaFile(config.SEARCHER_UNIVERSE_REBUILD_CHECKPOINT_PATH), release.readySha256);
@@ -561,13 +586,16 @@ async function supervise(options, profile, release) {
     assert.equal(credentialDirectory, '/run/credentials/' + UNIT);
     const credential = join(credentialDirectory, request.credentialName);
     privateRegular(credential);
-    const secret = json(credential).OWNER_PRIVATE_KEY;
+    const credentialValue = json(credential);
+    const secret = credentialValue.OWNER_PRIVATE_KEY;
+    const mevBlockerKey = strategy === 'backrun' ? credentialValue.MEV_BLOCKER_KEY : undefined;
+    assert(strategy !== 'backrun' || typeof mevBlockerKey === 'string', 'backrun strategy requires MEV_BLOCKER_KEY');
     assert.equal(new check.ethers.Wallet(secret).address.toLowerCase(), profile.wallet.toLowerCase());
     assert.equal(shaFile(config.SEARCHER_UNIVERSE_REBUILD_CHECKPOINT_PATH), runReady.readySha256);
     assert(!stopping, 'stopped during preflight');
     const now = Date.now();
     window = new RunWindow({ runId: request.runId, profile, blocks: request.blocks, balance: check.balance, now,
-      profitMode: config.SEARCHER_BLOCKSCAN_PROFIT_MODE, scopedResume: release.scopedResume });
+      profitMode: config.SEARCHER_BLOCKSCAN_PROFIT_MODE, scopedResume: release.scopedResume, strategy });
     exclusiveJson(permitPath, window.permit);
     armPermitExpiry();
     markerContent = JSON.stringify({ runId: request.runId, permitPath });
@@ -581,13 +609,15 @@ async function supervise(options, profile, release) {
       counting: 'source heights beginning after first state-ready single-transition pass; gaps count',
       createdAt: new Date(now).toISOString() });
     const env = { PATH: '/usr/local/bin:/usr/bin:/bin', ...config, MAINNET_RPC_URL: check.endpoint,
-      OWNER_PRIVATE_KEY: secret, SEARCHER_RUNTIME_COMMIT: release.head,
+      OWNER_PRIVATE_KEY: secret, ...(mevBlockerKey === undefined ? {} : { MEV_BLOCKER_KEY: mevBlockerKey }),
+      SEARCHER_RUNTIME_COMMIT: release.head,
       SEARCHER_PREPARED_READY_GENERATION: String(runReady.generation),
       SEARCHER_PREPARED_READY_SHA256: runReady.readySha256 };
     child = spawn(profile.node, ['--expose-gc', '--max-old-space-size=11264', '--max-semi-space-size=128', '--import', 'tsx', 'src/searcher/main.ts'],
       { cwd: join(profile.release, 'runtime/listener'), env, stdio: ['ignore', 'pipe', 'pipe'] });
     record('process', { pid: child.pid, unit: UNIT, startedAt: new Date().toISOString() });
-    const redact = line => line.replaceAll(secret, '[KEY_REDACTED]').replaceAll(check.endpoint, '[RPC_REDACTED]')
+    const redact = line => (mevBlockerKey === undefined ? line : line.replaceAll(mevBlockerKey, '[MEV_BLOCKER_KEY_REDACTED]'))
+      .replaceAll(secret, '[KEY_REDACTED]').replaceAll(check.endpoint, '[RPC_REDACTED]')
       .replace(/https?:\/\/[^\s"<>]+/g, '[URL_REDACTED]');
     for (const input of [child.stdout, child.stderr]) {
       createInterface({ input }).on('line', line => {
@@ -711,6 +741,7 @@ export async function main(args) {
     blocks: options.blocks, walletBalanceWei: check.balance.toString(), release: profile.release,
     profitMode: options.profitMode ?? 'positive-ev',
     catchupSource: options.catchupSource ?? 'rpc',
+    strategy: options.strategy ?? 'blockscan',
     bribeBasis: options.profitMode === 'positive-gross-profit' ? 'positive-ev-after-gas-first; gross-before-gas-fallback' : 'profit-after-gas',
     bribeBps: 9900, bribeGasBasis: 'measured-gas', gasLimitBufferBps: 3000,
     nodeHeapMiB: 11264, serviceMemoryMaxGiB: 13,

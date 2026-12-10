@@ -15,8 +15,13 @@ export function normalizeOwnerPrivateKey(value) {
   return '0x' + value.replace(/^0x/i, '');
 }
 
+export function normalizeMevBlockerKey(value) {
+  assert(typeof value === 'string' && /^(?:0x)?[0-9a-f]{32,128}$/i.test(value), 'MEV_BLOCKER_KEY must be hexadecimal, optionally prefixed by 0x');
+  return '0x' + value.replace(/^0x/i, '');
+}
+
 export function parseClientArgs(args) {
-  let mode = 'check', blocks = 2500, resumePrices, profitMode, catchupSource;
+  let mode = 'check', blocks = 2500, resumePrices, profitMode, catchupSource, strategy;
   const modes = args.filter(value => ['--check', '--broadcast', '--status', '--stop'].includes(value));
   assert(modes.length <= 1, 'choose one mode');
   if (modes.length) mode = modes[0].slice(2);
@@ -37,18 +42,24 @@ export function parseClientArgs(args) {
     } else if (key === '--catchup-source') {
       assert(value === 'rpc', 'BIGQUERY_PROHIBITED: only rpc catchup source is allowed');
       catchupSource = value;
+    } else if (key === '--strategy' || key === '--mode') {
+      assert(['blockscan', 'backrun'].includes(value), 'strategy must be blockscan or backrun');
+      assert(strategy === undefined, 'duplicate strategy');
+      strategy = value;
     } else throw new Error('unknown option');
   }
   assert(Number.isSafeInteger(blocks) && blocks >= 1 && blocks <= 3000);
   assert(resumePrices === undefined || ['check', 'broadcast'].includes(mode), 'resume-prices is a start/check option');
   assert(profitMode === undefined || ['check', 'broadcast'].includes(mode), 'profit-mode is a start/check option');
   assert(catchupSource === undefined || ['check', 'broadcast'].includes(mode), 'catchup-source is a start/check option');
-  return { mode, blocks, resumePrices, profitMode, catchupSource };
+  assert(strategy === undefined || ['check', 'broadcast'].includes(mode), 'strategy is a start/check option');
+  return { mode, blocks, resumePrices, profitMode, catchupSource, strategy };
 }
 
 export async function main(args) {
   failureStage = 'argument validation';
-  const { mode, blocks, resumePrices, profitMode, catchupSource } = parseClientArgs(args);
+  const { mode, blocks, resumePrices, profitMode, catchupSource, strategy } = parseClientArgs(args);
+  const backrun = strategy === 'backrun';
   failureStage = 'reading public launcher configuration';
   const folder = dirname(new URL(import.meta.url).pathname);
   const config = JSON.parse(readFileSync(join(folder, 'cloud-live-client.json'), 'utf8'));
@@ -63,7 +74,7 @@ export async function main(args) {
     const prompt = createInterface({ input: process.stdin, output: process.stdout });
     try {
       const gross = profitMode === 'positive-gross-profit';
-      const confirmation = `START ${blocks}${gross ? ' POSITIVE-GROSS-PROFIT' : ''}`;
+      const confirmation = `START ${blocks}${backrun ? ' BACKRUN' : ''}${gross ? ' POSITIVE-GROSS-PROFIT' : ''}`;
       const economics = gross
         ? 'EV-first trading: bid 99% AFTER gas for positive-EV candidates; only if none is sent, fall back to 99% BEFORE gas for positive gross profit. Gas losses accepted on fallback.'
         : 'Net-positive EV-gated trading.';
@@ -73,13 +84,16 @@ export async function main(args) {
     failureStage = 'reading local credentials';
     const secrets = parseEnv(readFileSync(config.envFile, 'utf8'));
     failureStage = 'validating credential format';
-    input = JSON.stringify({ OWNER_PRIVATE_KEY: normalizeOwnerPrivateKey(secrets.OWNER_PRIVATE_KEY), confirmation: 'human-start' });
+    input = JSON.stringify({ OWNER_PRIVATE_KEY: normalizeOwnerPrivateKey(secrets.OWNER_PRIVATE_KEY),
+      ...(backrun ? { MEV_BLOCKER_KEY: normalizeMevBlockerKey(secrets.MEV_BLOCKER_KEY) } : {}),
+      confirmation: 'human-start' });
   }
   failureStage = 'connecting to cloud';
   const remote = ['sudo', '-n', config.node, config.launcher, '--' + mode, '--blocks', String(blocks),
     ...(resumePrices === undefined ? [] : ['--resume-prices', resumePrices]),
     ...(profitMode === undefined ? [] : ['--profit-mode', profitMode]),
     ...(catchupSource === undefined ? [] : ['--catchup-source', catchupSource]),
+    ...(strategy === undefined ? [] : ['--strategy', strategy]),
     ...(config.profile === undefined ? [] : ['--profile', config.profile])].join(' ');
   const child = spawn('gcloud', ['--configuration=' + config.configuration, 'compute', 'ssh', config.instance,
     '--project=' + config.project, '--zone=' + config.zone, '--tunnel-through-iap', '--quiet', '--command=' + remote, '--', '-T'],

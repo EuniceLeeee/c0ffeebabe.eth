@@ -545,3 +545,29 @@ test('verifyLaunchProtocolAcceptance blocks launch on missing, failed, expired (
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('strategy is explicit per run: backrun reuses the guarded runtime and binds a backrun permit', () => {
+  for (const parse of [parseArguments, parseClientArgs]) {
+    assert.equal(parse([]).strategy, undefined);
+    assert.equal(parse(['--check', '--strategy', 'backrun']).strategy, 'backrun');
+    assert.equal(parse(['--broadcast', '--blocks', '10', '--strategy', 'blockscan']).strategy, 'blockscan');
+    assert.throws(() => parse(['--check', '--strategy', 'ofa']), /strategy/);
+    assert.throws(() => parse(['--status', '--strategy', 'backrun']), /start\/check option/);
+  }
+  const blockscan = makeRunConfig(baseConfig, profile, '/runs/test');
+  const backrun = makeRunConfig(baseConfig, profile, '/runs/test', undefined, 'positive-ev', 'rpc', 'backrun');
+  assert.equal(blockscan.SEARCHER_BACKRUN_TRIGGER, 'off');
+  assert.equal(blockscan.SEARCHER_BACKRUN_ALLOW_LIVE, undefined);
+  assert.equal(backrun.SEARCHER_BACKRUN_TRIGGER, 'mev-blocker');
+  assert.equal(backrun.SEARCHER_BACKRUN_ALLOW_LIVE, '1');
+  assert.equal(backrun.SEARCHER_BACKRUN_SHADOW_LOG, '/runs/test/backrun-shadow.jsonl');
+  // Every BlockScan guard is unchanged: EV gate, legacy victim feeds off, permit and credit marker.
+  for (const key of ['SEARCHER_EV_GATE', 'SEARCHER_ENABLE_BACKRUN', 'SEARCHER_ENABLE_MEV_SHARE', 'SEARCHER_LIVE_SESSION_PATH',
+    'SEARCHER_CREDIT_LIVE_MARKER_PATH', 'SEARCHER_BRIBE_BPS', 'SEARCHER_BLOCKSCAN_PROFIT_MODE']) {
+    assert.equal(backrun[key], blockscan[key], key);
+  }
+  assert.throws(() => makeRunConfig(baseConfig, profile, '/runs/test', undefined, 'positive-ev', 'rpc', 'ofa'), /invalid strategy/);
+  const window = new RunWindow({ runId: 'backrun-run', profile, blocks: 100, balance: baseline, now: 100000, strategy: 'backrun' });
+  assert.equal(window.permit.mode, 'backrun');
+  assert.equal(fresh().permit.mode, 'standalone');
+});

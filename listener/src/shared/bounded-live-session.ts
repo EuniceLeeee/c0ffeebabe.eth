@@ -11,7 +11,7 @@ interface SessionPermit {
   profitMode?: ProfitMode;
   schemaVersion: 1;
   runId: string;
-  mode: "standalone" | "ofa-backrun";
+  mode: "standalone" | "backrun";
   wallet: string;
   executor: string;
   chainId: 1;
@@ -82,7 +82,7 @@ function readPermit(path: string, status: SessionPermit["status"] = "active"): S
   if (p.profitMode !== undefined && p.profitMode !== "positive-ev" && p.profitMode !== "positive-gross-profit") {
     fail("invalid-permit");
   }
-  if (p.schemaVersion !== 1 || (p.mode !== "standalone" && p.mode !== "ofa-backrun") || p.chainId !== 1
+  if (p.schemaVersion !== 1 || (p.mode !== "standalone" && p.mode !== "backrun") || p.chainId !== 1
     || typeof p.runId !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(p.runId)
     || !address(p.wallet) || !address(p.executor)
     || !positiveInteger(p.firstTargetBlock) || !positiveInteger(p.lastTargetBlock)
@@ -145,7 +145,7 @@ export function captureBoundedLiveSession(params: {
   executor: string;
   chainId: number;
   targetBlock?: number;
-  mode?: "standalone" | "victim" | "hash-only" | "ofa-backrun";
+  mode?: "standalone" | "victim" | "hash-only" | "backrun";
   profitMode?: ProfitMode;
 }): BoundedLiveSession | null {
   const profitMode = resolveProfitMode(params.profitMode);
@@ -163,7 +163,7 @@ export function captureBoundedLiveSession(params: {
     || !address(params.executor) || params.executor.toLowerCase() !== initial.executor.toLowerCase()) {
     fail("identity-mismatch");
   }
-  if ((params.mode !== "standalone" && params.mode !== "ofa-backrun") || params.mode !== initial.mode) {
+  if ((params.mode !== "standalone" && params.mode !== "backrun") || params.mode !== initial.mode) {
     fail("standalone-only");
   }
   if (!positiveInteger(params.targetBlock)

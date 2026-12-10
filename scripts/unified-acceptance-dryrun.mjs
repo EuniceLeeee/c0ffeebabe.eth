@@ -582,9 +582,6 @@ async function runStart(options) {
   const childEnv = {
     PATH: `${dirname(nodeBin)}:/usr/local/bin:/usr/bin:/bin`,
     ...config,
-    ...(process.env.SEARCHER_OFA_PRICE_IPC_PATH?.trim()
-      ? { SEARCHER_OFA_PRICE_IPC_PATH: process.env.SEARCHER_OFA_PRICE_IPC_PATH.trim() }
-      : {}),
     MAINNET_RPC_URL: rpcUrl,
   };
 
