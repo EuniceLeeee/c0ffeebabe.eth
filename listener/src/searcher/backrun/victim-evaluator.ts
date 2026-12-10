@@ -258,6 +258,7 @@ export type BackrunEvaluationOutcome =
   | "final_verification_failed"
   | "net_profit_below_threshold"
   | "profitable_opportunity"
+  | "standing_position_unauthorized"
   | "deadline_or_aborted"
   | "rpc_error";
 
@@ -1045,20 +1046,8 @@ export class VictimOverlayEvaluator {
           continue;
         }
 
-        // Same StandingGuard as BlockScan: credit legs are searchable, and admitted
-        // only when the credit-live marker authorizes standing positions.
-        const standingGuard = evaluateStandingGuard(
-          cycleEdgeIds.map((id) => {
-            const te = this.opts.graph.getEdge(id)?.tokenEdge;
-            return te
-              ? { leavesStandingPosition: te.leavesStandingPosition, slotKind: te.slotKind, protocolAction: te.protocolAction }
-              : { leavesStandingPosition: true };
-          }),
-          this.opts.standingMarkerPath,
-        );
-        if (!standingGuard.allowed) {
-          continue;
-        }
+        // Credit legs are searched and simulated like any other leg; the shared
+        // StandingGuard is applied at wave emission (the submit gate), as in BlockScan.
 
         const seenAmountsRaw = new Set<bigint>();
         const cycleTrials: SolverTrial[] = [];
@@ -1805,6 +1794,25 @@ export class VictimOverlayEvaluator {
         };
       };
 
+      // Shared StandingGuard at the submit gate: unauthorized standing positions are
+      // evaluated and reported, never handed to the bundle channel.
+      let standingBlocked = false;
+      const standingAllowed = (edgeIds: readonly string[]): boolean => evaluateStandingGuard(
+        edgeIds.map((id) => {
+          const te = this.opts.graph.getEdge(id)?.tokenEdge;
+          return te
+            ? { leavesStandingPosition: te.leavesStandingPosition, slotKind: te.slotKind, protocolAction: te.protocolAction }
+            : { leavesStandingPosition: true };
+        }),
+        this.opts.standingMarkerPath,
+      ).allowed;
+      const emitWave = async (wave: BackrunEvaluatedWave): Promise<void> => {
+        if (!standingAllowed(wave.edgeIds)) {
+          standingBlocked = true;
+          return;
+        }
+        await this.opts.onWaveReady?.(wave);
+      };
       let winningWave: BackrunEvaluatedWave | undefined;
       let terminalFailedOutcome: BackrunEvaluationOutcome = "final_verification_failed";
       let totalTrialsSimulated = coarseTrials.length;
@@ -1820,7 +1828,7 @@ export class VictimOverlayEvaluator {
         const r3bController = new AbortController();
         const r3bTimeoutMs = Math.max(1, r3bDeadlineAtMs - Date.now());
         const r3bTimer = setTimeout(
-          () => r3bController.abort(new Error("OFA Round 3b tail budget exceeded")),
+          () => r3bController.abort(new Error("backrun Round 3b tail budget exceeded")),
           r3bTimeoutMs,
         );
         const onR3bExternalAbort = () =>
@@ -1831,7 +1839,7 @@ export class VictimOverlayEvaluator {
         const pendingDispatches: Promise<void>[] = [];
         const dispatchWaveAsync = (wave: BackrunEvaluatedWave): Promise<void> => {
           const p = Promise.resolve()
-            .then(() => this.opts.onWaveReady?.(wave))
+            .then(() => emitWave(wave))
             .then(
               () => undefined,
               () => undefined,
@@ -2025,7 +2033,7 @@ export class VictimOverlayEvaluator {
           terminalFailedOutcome = wave1Res.failedOutcome;
         } else {
           diagSweepMode = wave1Res.sweepMode;
-          await this.opts.onWaveReady?.(wave1Res);
+          await emitWave(wave1Res);
           winningWave = wave1Res;
 
           if (
@@ -2076,7 +2084,7 @@ export class VictimOverlayEvaluator {
               if (bestRefine && bestRefine.grossProfitWeth > winningWave.expectedGrossProfitWeth) {
                 const wave2Res = await verifyMockFallbackWave(bestRefine, 2);
                 if (!("failedOutcome" in wave2Res) && wave2Res.coinbaseBidWei > winningWave.coinbaseBidWei) {
-                  await this.opts.onWaveReady?.(wave2Res);
+                  await emitWave(wave2Res);
                   winningWave = wave2Res;
                 }
               }
@@ -2122,7 +2130,9 @@ export class VictimOverlayEvaluator {
 
       return {
         victimTxHash: tx.hash,
-        outcome: "profitable_opportunity",
+        outcome: standingBlocked && !standingAllowed(winningWave.edgeIds)
+          ? "standing_position_unauthorized"
+          : "profitable_opportunity",
         targetBlock,
         onChainNonce: onChainNonce ?? undefined,
         chainedPriorNonce,

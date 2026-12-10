@@ -1,7 +1,7 @@
 import "../../shared/adapters/index.js";
 import "../../adapters/index.js";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -453,6 +453,207 @@ test("buildVictimSimCall preserves EIP-7702 authorizationList and accessList ver
   assert.deepEqual(call.authorizationList, tx.authorizationList);
   assert.deepEqual(call.accessList, tx.accessList);
 });
+
+async function runMockFullFlow(
+  graph: BackrunOverlayGraph,
+  collector: MevBlockerWsCollector,
+  baseVictim: BackrunPendingTxEvent,
+  standingMarkerPath?: string,
+) {
+  const submittedEdgeIds: string[][] = [];
+  // Full end-to-end Round 1 -> Round 2 -> Rust Overlay -> Round 3a -> Round 3b (0x10) -> Wave 1 & Wave 2!
+  const fakeScript = new Uint8Array([0x01, 0x00]); // minimal valid BotVM script bytes
+  const fakeExecCalldata = buildExecuteCalldata(fakeScript);
+  const dummyRuntimeCode = "0x6000" + BOTVM_V2_NATIVE_SWEEP_MAGIC_HEX;
+  const compiledProbe = compileStartupPrefix(
+    {
+      amount: 10n ** 18n,
+      legs: [{ tokenIn: WETH, tokenOut: USDC, program: "0x0100" }],
+    },
+    EXECUTOR,
+  );
+  const startupItem = buildStartupBatchItem(compiledProbe, false)!;
+  assert(startupItem !== null);
+
+  const mockCompiler: BackrunRouteCompiler = {
+    executorAddress: EXECUTOR,
+    ownerAddress: OWNER,
+    executorRuntimeCode: dummyRuntimeCode,
+    preferRawEntry: true,
+    compileQuoteProbeItem(edgeId): CompiledStartupBatchItem | null {
+      return edgeId === "poolA:weth->usdc" ? startupItem : null;
+    },
+    compileCycleExecution({ edgeIds, amountInWeth }) {
+      assert.deepEqual(edgeIds, ["poolA:weth->usdc", "poolB:usdc->weth"]);
+      assert(amountInWeth > 0n);
+      return { executeCalldataHex: fakeExecCalldata, profitToken: ADDR.WETH };
+    },
+  };
+
+  let singleStep = 0;
+  const preOwnerBal = 10_000n * 10n ** 18n;
+  const preCoinbaseBal = 0n;
+  const fullRpc: BackrunRpcTransport = {
+    async postBatch(reqs: readonly JsonRpcRequest[]): Promise<readonly JsonRpcResponse[]> {
+      return reqs.map((r) => {
+        if (r.method === "eth_getTransactionCount") return { id: r.id, result: "0xa" };
+        // Round 1 victim sim hits POOL_A
+        return {
+          id: r.id,
+          result: [{ calls: [{ status: "0x1", logs: [{ address: POOL_A, topics: [], data: "0x" }] }] }],
+        };
+      });
+    },
+    async postSingle(req: JsonRpcRequest): Promise<JsonRpcResponse> {
+      singleStep++;
+      const blockState = (req.params[0] as { blockStateCalls: Array<{ blockOverrides: { feeRecipient?: string }; calls: Array<{ data?: string }> }> }).blockStateCalls[0]!;
+      if (singleStep === 1) {
+        // Round 2: StartupPrefixBatchProbe -> POOL_A WETH->USDC now outputs 3150 USDC!
+        return {
+          id: req.id,
+          result: [
+            {
+              calls: [
+                { status: "0x1" },
+                { status: "0x1", returnData: encodeMockStartupBatchOk(10n ** 18n, 3_150_000_000n) },
+              ],
+            },
+          ],
+        };
+      }
+      if (singleStep === 2) {
+        // Round 3a (Wave 1 coarse grid: 4 amounts -> 3rd amount 1.0 WETH yields 0.04 WETH gross!)
+        return {
+          id: req.id,
+          result: [
+            {
+              calls: [
+                { status: "0x1" },
+                {
+                  status: "0x1",
+                  returnData: encodeMockSolverBatchResults([
+                    { ok: true, gasUsed: 220_000n, preBal: 0n, postBal: 2_000_000_000_000_000n },
+                    { ok: true, gasUsed: 220_000n, preBal: 0n, postBal: 12_000_000_000_000_000n },
+                    { ok: true, gasUsed: 220_000n, preBal: 0n, postBal: 40_000_000_000_000_000n },
+                    { ok: true, gasUsed: 220_000n, preBal: 0n, postBal: 18_000_000_000_000_000n },
+                  ]),
+                },
+              ],
+            },
+          ],
+        };
+      }
+      if (singleStep === 3 || singleStep === 5) {
+        // Round 3b final verification (Wave 1 or Wave 2): assert non-zero coinbase sentinel!
+        assert.equal(blockState.blockOverrides.feeRecipient?.toLowerCase(), BACKRUN_COINBASE_SENTINEL);
+        const gross = singleStep === 3 ? 40_000_000_000_000_000n : 48_000_000_000_000_000n;
+        const gasUsed = 240_000n;
+        const baseFee = SAMPLE_HEAD.baseFeePerGas; // gasUsed == gasLimit/2 -> nextBaseFee == baseFee
+        const estGasUnits = 220_000n + 18_000n + 21_000n;
+        const estBaseCost = estGasUnits * baseFee;
+        const bidWei = ((gross - estBaseCost) * 9200n) / 10_000n;
+        const expectedSweep = buildNativeCoinbaseSweepCalldata({
+          executeCalldataHex: fakeExecCalldata,
+          grossProfitWeth: gross,
+          bribeWei: bidWei,
+          useRawEntry: true,
+        });
+        // Verify botCall used exact 0x10 native sweep calldata!
+        assert.equal(blockState.calls[2]!.data, expectedSweep.calldataHex);
+        const postOwnerBal = preOwnerBal + (gross - bidWei) - gasUsed * baseFee;
+        const postCoinbaseBal = preCoinbaseBal + bidWei;
+        return {
+          id: req.id,
+          result: [
+            {
+              calls: [
+                { status: "0x1" },
+                { status: "0x1", returnData: "0x" + packU256(preOwnerBal) + packU256(preCoinbaseBal) },
+                { status: "0x1", gasUsed: "0x" + gasUsed.toString(16), returnData: "0x" },
+                { status: "0x1", returnData: "0x" + packU256(postOwnerBal) + packU256(postCoinbaseBal) },
+              ],
+            },
+          ],
+        };
+      }
+      if (singleStep === 4) {
+        // Wave 2 selectParallelSectionProbes 4-point refine grid -> improves gross to 0.048 WETH!
+        return {
+          id: req.id,
+          result: [
+            {
+              calls: [
+                { status: "0x1" },
+                {
+                  status: "0x1",
+                  returnData: encodeMockSolverBatchResults([
+                    { ok: true, gasUsed: 220_000n, preBal: 0n, postBal: 35_000_000_000_000_000n },
+                    { ok: true, gasUsed: 220_000n, preBal: 0n, postBal: 48_000_000_000_000_000n },
+                    { ok: true, gasUsed: 220_000n, preBal: 0n, postBal: 30_000_000_000_000_000n },
+                    { ok: true, gasUsed: 220_000n, preBal: 0n, postBal: 28_000_000_000_000_000n },
+                  ]),
+                },
+              ],
+            },
+          ],
+        };
+      }
+      throw new Error(`unexpected postSingle step ${singleStep}`);
+    },
+  };
+
+  const shadowDir = mkdtempSync(join(tmpdir(), "ofa-shadow-test-"));
+  const shadowLogPath = join(shadowDir, "ofa-opportunities.jsonl");
+  const mockTransport: MevBlockerBundleTransport = {
+    endpointUrl: "wss://searchers.mevblocker.io",
+    async sendBundleOverWs() {
+      throw new Error("dry-run must never call sendBundleOverWs");
+    },
+    async cancelBundleOverWs() {
+      return true;
+    },
+  };
+  const executor = new MevBlockerExecutor({
+    transport: mockTransport,
+    dryRun: true,
+    shadowLogPath,
+    minNetProfitWei: 100_000_000_000_000n,
+  });
+
+  const emittedWaves: number[] = [];
+  const evaluator = newEvaluator({
+    rpc: fullRpc,
+    graph,
+    collector,
+    ...(standingMarkerPath ? { standingMarkerPath } : {}),
+    routeCompiler: mockCompiler,
+    coarseGridWeth: [
+      50_000_000_000_000_000n,
+      250_000_000_000_000_000n,
+      1_000_000_000_000_000n,
+      4_000_000_000_000_000n,
+    ],
+    bribeBps: 9200,
+    minNetProfitWei: 100_000_000_000_000n,
+    onWaveReady: async (w) => {
+      emittedWaves.push(w.wave);
+      const res = await executor.submitEvaluatedWave(w);
+      assert.equal(res.accepted, true);
+      assert.equal(res.mode, "dry-run");
+      submittedEdgeIds.push([...w.edgeIds]);
+    },
+  });
+
+  try {
+    const report = await evaluator.evaluate({
+      tx: { ...baseVictim, hash: "0x" + "44".repeat(32), nonce: "0xa", data: "0x3593564cabcdef" },
+      head: SAMPLE_HEAD,
+    });
+    return { report, emittedWaves, submittedEdgeIds, shadowLogPath, executor };
+  } finally {
+    rmSync(shadowDir, { recursive: true, force: true });
+  }
+}
 
 test("VictimOverlayEvaluator enforces nonce 3-state guard, same-block revert cache, and full Round1->Round2->Overlay->Round3a->Round3b->Wave1+Wave2 flow", async () => {
   const graph = overlayGraph(makeBaseGraphItems());
@@ -1967,4 +2168,32 @@ test("loadHistoricalVictim replays only successful earlier txs of the victim's b
   assert.deepEqual(victim.blockPrefixTxs.map((t) => t.hash), [okHash]);
   assert.equal(victim.skippedRevertedPrefixTxs, 1);
   assert.equal(victim.tx.source, "historical-replay");
+});
+
+test("StandingGuard gates credit backruns at the submit gate: evaluated and reported, emitted only with the credit-live marker", async () => {
+  const creditItems = makeBaseGraphItems().map((item) =>
+    item.edge.edgeId === "poolB:usdc->weth"
+      ? { ...item, edge: { ...item.edge, slotKind: "lend" as const, leavesStandingPosition: true } }
+      : item);
+  const collector = new MevBlockerWsCollector({ apiKey: "0x" + "99".repeat(16), wsUrl: "wss://searchers.mevblocker.io" });
+  const victim: BackrunPendingTxEvent = {
+    source: "mev-blocker", receivedAtMs: Date.now(), hash: "0x" + "21".repeat(32), from: VICTIM_FROM, to: ROUTER_TO,
+    data: "0x3593564c11223344", value: "0x0", gas: "0x100000", nonce: "0xa", maxFeePerGas: "0x3b9aca00",
+  };
+  const blocked = await runMockFullFlow(overlayGraph(creditItems), collector, victim);
+  assert.equal(blocked.report.outcome, "standing_position_unauthorized");
+  assert.deepEqual(blocked.submittedEdgeIds, []);
+  assert(blocked.report.winningWave && blocked.report.winningWave.expectedGrossProfitWeth > 0n);
+
+  const markerDir = mkdtempSync(join(tmpdir(), "backrun-credit-marker-"));
+  try {
+    const marker = join(markerDir, ".credit-live");
+    writeFileSync(marker, "authorized-for-test\n");
+    const allowed = await runMockFullFlow(overlayGraph(creditItems), collector, victim, marker);
+    assert.equal(allowed.report.outcome, "profitable_opportunity");
+    assert(allowed.submittedEdgeIds.length >= 1);
+    assert(allowed.submittedEdgeIds.every((ids) => ids.includes("poolB:usdc->weth")));
+  } finally {
+    rmSync(markerDir, { recursive: true, force: true });
+  }
 });
