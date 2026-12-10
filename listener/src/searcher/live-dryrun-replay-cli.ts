@@ -10,7 +10,15 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import type { BackrunEvaluatedWave } from "./backrun/victim-evaluator.js";
 import { deserialize, serialize } from "node:v8";
-import type { BlockRpcCache, CompetitorTriageRecord } from "./competitor-triage.js";
+import type {
+  BlockRpcCache,
+  CompetitorTriageRecord,
+  ShadowLossAttribution,
+  ShadowOutcome,
+  ShadowStage0Result,
+  ShadowSubmissionGroup,
+  ShadowWinnerSelection,
+} from "./competitor-triage.js";
 import {
   createGzipJsonRpcProvider,
   prepareGzipJsonRpcFetchInit,
@@ -428,12 +436,73 @@ export type CompetitorCoreVerdict =
   | "ALL_COVERED_TRIAGE_ONLY"
   | "REPLAY_FAILED";
 
-export type LiveLaneStatus = "BLOCKSCAN_ENABLED" | "LIVE_BACKRUN_NOT_STARTED" | "EXCLUDED";
+export type LiveLaneStatus = "BLOCKSCAN_ENABLED" | "BACKRUN_ENABLED" | "EXCLUDED";
 
 export interface CompetitorGapDetail extends CompetitorTriageRecord {
   readonly coreVerdict: CompetitorCoreVerdict;
   readonly liveLaneStatus: LiveLaneStatus;
   readonly readyStatus: TxReadyResolutionStatus;
+  readonly readyWindow: { readonly fromBlock: number; readonly toBlock: number } | null;
+  readonly replayRunDir: string | null;
+  readonly replayOutcome: string | null;
+  readonly ourBestSimGrossWei: string;
+  readonly ourBestSubmittedNetEvWei: string;
+  readonly ourSimPositiveCount: number;
+  readonly replayError: string | null;
+}
+
+export interface ShadowCompetitorGapDetail {
+  readonly shadowVictimTxHash: string;
+  readonly victimTxHash: string;
+  readonly victimTxIndex: number | null;
+  readonly blockNumber: number | null;
+  readonly shadowOutcome: ShadowOutcome;
+  readonly shadowOutcomeReason: string | null;
+  readonly shadowWinnerTxHash: string | null;
+  readonly shadowWinnerTxIndex: number | null;
+  readonly shadowCompetitorBot: string | null;
+  readonly shadowCompetitorEoa: string | null;
+  readonly shadowCandidateCount: number;
+  readonly shadowCandidateTxHashes: readonly string[];
+  readonly shadowSubmissionCount: number;
+  readonly shadowModes: readonly string[];
+  readonly shadowWaves: readonly number[];
+  readonly shadowMinTargetBlock: number;
+  readonly shadowMaxTargetBlock: number;
+  readonly shadowBestBidTargetBlock: number;
+  readonly shadowBestBidWei: string;
+  readonly shadowBestBidGrossWei: string;
+  readonly shadowBestBidNetWei: string;
+  readonly shadowBestBidGasUsed: string;
+  readonly shadowBestBidBaseGasCostWei: string;
+  readonly shadowBestBidAmountInWeth: string;
+  readonly shadowMaxGrossWei: string;
+  readonly shadowFastestEvalMs: number | null;
+  readonly shadowEdgeIds: readonly string[];
+  readonly lossDimension: ShadowLossAttribution["dimension"] | null;
+  readonly lossAttribution: ShadowLossAttribution | null;
+  readonly txHash: string | null;
+  readonly txIndex: number | null;
+  readonly txFrom: string | null;
+  readonly txTo: string | null;
+  readonly strategyKind: CompetitorTriageRecord["strategyKind"] | null;
+  readonly backrunSubkind: CompetitorTriageRecord["backrunSubkind"] | null;
+  readonly causalMethod: CompetitorTriageRecord["causalMethod"] | null;
+  readonly prefixMode: CompetitorTriageRecord["prefixMode"] | null;
+  readonly prefixThroughIndex: number | null;
+  readonly prefixTxIndices: readonly number[] | null;
+  readonly ethWethGrossWei: string | null;
+  readonly coinbaseInternalBribeWei: string | null;
+  readonly priorityFeeCostWei: string | null;
+  readonly gasUsed: string | null;
+  readonly profitMode: CompetitorTriageRecord["profitMode"] | null;
+  readonly cycleClosed: boolean | null;
+  readonly uncapturedCalls: readonly string[];
+  readonly legs: CompetitorTriageRecord["legs"];
+  readonly coverage: CompetitorTriageRecord["coverage"];
+  readonly coreVerdict: CompetitorCoreVerdict | null;
+  readonly liveLaneStatus: LiveLaneStatus | null;
+  readonly readyStatus: TxReadyResolutionStatus | null;
   readonly readyWindow: { readonly fromBlock: number; readonly toBlock: number } | null;
   readonly replayRunDir: string | null;
   readonly replayOutcome: string | null;
@@ -475,7 +544,8 @@ const HELP_TEXT = [
   "  --tx <HASH>                 Evaluate and replay a single competitor transaction hash.",
   "  --tx-file <FILE>            Evaluate newline-separated transaction hashes from a file.",
   "  --address <ADDR>            Evaluate recent successful txs for competitor EOA or Bot contract.",
-  "  --limit <N>                 Max txs in --address mode (default 100).",
+  "  --shadow-log <FILE>         Reconcile backrun shadow JSONL (logs/backrun-shadow.jsonl) against chain.",
+  "  --limit <N>                 Max txs in --address mode (default 100) or victims in --shadow-log mode.",
   "  --address-to-block <M>      Upper block bound in --address mode: parquet (default: Parquet forward horizon), latest, or block N.",
   "  --no-replay                 Stage 1 (7,200 Ready) + Stage 2 (BLOCKSCAN/BACKRUN triage) only; skip Stage 3.",
   "  --analyze-only              Alias for --no-replay.",
@@ -959,10 +1029,79 @@ function replayGroupKey(rec: CompetitorTriageRecord): string {
   return `${rec.replayTargetBlock}:${sliceKey}`;
 }
 
-function liveLaneForRecord(rec: CompetitorTriageRecord): LiveLaneStatus {
+export function liveLaneForRecord(rec: CompetitorTriageRecord): LiveLaneStatus {
   if (rec.strategyKind === "EXCLUDED") return "EXCLUDED";
-  if (rec.strategyKind === "BACKRUN") return "LIVE_BACKRUN_NOT_STARTED";
+  if (rec.strategyKind === "BACKRUN") return "BACKRUN_ENABLED";
   return "BLOCKSCAN_ENABLED";
+}
+
+function parseSafeBigIntField(val: unknown): bigint {
+  if (typeof val === "bigint") return val;
+  if (typeof val === "number" && Number.isSafeInteger(val)) return BigInt(val);
+  if (typeof val === "string") {
+    const trimmed = val.trim();
+    if (/^-?\d+$/.test(trimmed)) return BigInt(trimmed);
+  }
+  return 0n;
+}
+
+export interface ReplayExecutionSummary {
+  readonly replayRunDir: string;
+  readonly outcome: string | null;
+  readonly bestSimGrossWei: string;
+  readonly bestSubmittedNetEvWei: string;
+  readonly simPositiveCount: number;
+  readonly canonicalWarmStateDir: string | null;
+  readonly error: string | null;
+}
+
+/**
+ * Parse `logs/backrun-replay-summary.json` emitted by `--backrun-victim-tx` replay.
+ * Tolerates absent/empty `waves` arrays and optional `report.diagnostics` or `winningWave`.
+ */
+export function parseBackrunReplaySummary(
+  summary: any,
+  replayRunDir: string,
+): ReplayExecutionSummary {
+  const outcome = typeof summary?.report?.outcome === "string" ? summary.report.outcome : null;
+  const waves: any[] = Array.isArray(summary?.waves) ? summary.waves : [];
+  let bestSim = parseSafeBigIntField(summary?.report?.diagnostics?.bestGrossWeth);
+  let bestNet = 0n;
+  let simPositiveCount = 0;
+
+  const winningGross = parseSafeBigIntField(summary?.report?.winningWave?.expectedGrossProfitWeth);
+  if (winningGross > bestSim) bestSim = winningGross;
+  const winningNet = parseSafeBigIntField(summary?.report?.winningWave?.expectedNetProfitWei);
+  if (winningNet > bestNet) bestNet = winningNet;
+
+  for (const w of waves) {
+    const gross = parseSafeBigIntField(w?.expectedGrossProfitWeth);
+    if (gross > 0n) simPositiveCount++;
+    if (gross > bestSim) bestSim = gross;
+    const net = parseSafeBigIntField(w?.expectedNetProfitWei);
+    if (net > bestNet) bestNet = net;
+  }
+  if (simPositiveCount === 0 && bestSim > 0n) {
+    simPositiveCount = 1;
+  }
+
+  const defaultWarmState = join(replayRunDir, "state");
+  const canonicalWarmStateDir =
+    typeof summary?.canonicalWarmStateDir === "string"
+      ? summary.canonicalWarmStateDir
+      : existsSync(join(defaultWarmState, "continuation", "current.bin"))
+        ? defaultWarmState
+        : null;
+
+  return {
+    replayRunDir,
+    outcome,
+    bestSimGrossWei: bestSim.toString(),
+    bestSubmittedNetEvWei: bestNet.toString(),
+    simPositiveCount,
+    canonicalWarmStateDir,
+    error: null,
+  };
 }
 
 function classifyTriageStaticGap(
@@ -1014,25 +1153,28 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       values["through-block"] === undefined &&
       values["prefix-through-index"] === undefined &&
       values["prefix-tx-indices"] === undefined &&
+      values["backrun-victim-tx"] === undefined &&
       values["window-file"] === undefined &&
       values["from-block"] === undefined &&
       values["to-block"] === undefined &&
       values["warm-only"] !== true &&
       values["shared-live-state-dir"] === undefined &&
       values["run-dir"] === undefined,
-    "Do not mix single-target block flags with batch --tx / --tx-file / --address flags",
+    "Do not mix single-target block flags with batch --tx / --tx-file / --address / --shadow-log flags",
   );
 
   const singleTx = typeof values.tx === "string" ? values.tx : undefined;
   const txFile = typeof values["tx-file"] === "string" ? values["tx-file"] : undefined;
   const competitorAddr = typeof values.address === "string" ? values.address : undefined;
-  const inputModes = [Boolean(singleTx), Boolean(txFile), Boolean(competitorAddr)].filter(Boolean).length;
+  const shadowLogFile = typeof values["shadow-log"] === "string" ? values["shadow-log"] : undefined;
+  const inputModes = [Boolean(singleTx), Boolean(txFile), Boolean(competitorAddr), Boolean(shadowLogFile)].filter(Boolean).length;
   assert(
     inputModes === 1,
-    "Specify exactly one of --tx <0x...>, --tx-file <FILE>, or --address <0x...>",
+    "Specify exactly one of --tx <0x...>, --tx-file <FILE>, --address <0x...>, or --shadow-log <FILE>",
   );
 
-  const limit = values.limit === undefined ? 100 : Number(values.limit);
+  const limitExplicit = values.limit !== undefined;
+  const limit = limitExplicit ? Number(values.limit) : 100;
   assert(Number.isSafeInteger(limit) && limit >= 1 && limit <= 1000, "--limit must be in [1, 1000]");
 
   const addressToBlockRaw =
@@ -1114,7 +1256,15 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
   applyStaticFamilyActivationFlags(disabledSelectors);
 
   const [
-    { fetchCompetitorTxHashes, triageCompetitorTx },
+    {
+      classifyShadowLossDimension,
+      fetchCompetitorTxHashes,
+      fetchOptionalTxReceipt,
+      parseShadowSubmissionGroups,
+      resolveShadowVictimWinner,
+      selectShadowArbitrageWinner,
+      triageCompetitorTx,
+    },
     { inspectStaticRouteCoverage },
     {
       DEFAULT_REPLAY_RUNS_ROOT,
@@ -1221,208 +1371,85 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
     };
 
     const parquetBounds = await getParquetBounds();
-    const addressMaxBlock =
-      competitorAddr === undefined
-        ? undefined
-        : addressToBlockMode === "latest"
-          ? undefined
-          : addressToBlockMode === "parquet"
-            ? parquetBounds
-              ? parquetBounds.toBlock + (strictCutoff ? 2 + readyWindowBlocks : readyWindowBlocks)
-              : undefined
-            : addressToBlockMode;
-
     const blockCache: BlockRpcCache = new Map();
-    const txHashes = txFile
-      ? readFileSync(resolve(txFile), "utf8")
-          .split(/\r?\n/)
-          .map((line) => line.trim().toLowerCase())
-          .filter((line) => /^0x[0-9a-f]{64}$/.test(line))
-      : await fetchCompetitorTxHashes({
-          rpcUrl,
-          txHash: singleTx,
-          address: competitorAddr,
-          limit,
-          maxBlock: addressMaxBlock,
-          blockCache,
-        });
 
-    const txEntries: Array<{ readonly txHash: string; readonly blockNumber: number }> = new Array(txHashes.length);
-    let blkNext = 0;
-    await Promise.all(
-      Array.from({ length: Math.min(8, Math.max(1, txHashes.length)) }, async () => {
-        while (blkNext < txHashes.length) {
-          const i = blkNext++;
-          const txHash = txHashes[i]!;
-          const blockNumber = await fetchTxBlockNumber(rpcUrl, txHash);
-          txEntries[i] = { txHash, blockNumber };
-        }
-      }),
-    );
-    txEntries.sort((a, b) => b.blockNumber - a.blockNumber);
-
-    const minTxBlock = txEntries.length > 0 ? txEntries[txEntries.length - 1]!.blockNumber : null;
-    const maxTxBlock = txEntries.length > 0 ? txEntries[0]!.blockNumber : null;
-    const plannedWindows = planMinimalReadyWindows(
-      txEntries.map((t) => t.blockNumber),
-      readyPool,
-      {
+    const ensureReadyPoolWindowsForBlocks = async (targetBlocks: readonly number[]) => {
+      const plannedWindows = planMinimalReadyWindows(targetBlocks, readyPool, {
         windowBlocks: readyWindowBlocks,
         strictCutoff,
         minFromBlock: parquetBounds?.fromBlock,
         maxToBlock: parquetBounds?.toBlock,
-      },
-    );
-    console.log(
-      `[searcher/replay-live] phase=fetched txs=${txEntries.length} txRange=${minTxBlock ?? "-"}..${maxTxBlock ?? "-"} ` +
-        `addressMaxBlock=${addressMaxBlock ?? "-"} initialPool=${readyPool.map((p) => `${p.fromBlock}..${p.toBlock}`).join(",") || "none"} ` +
-        `parquetBounds=${parquetBounds ? `${parquetBounds.fromBlock}..${parquetBounds.toBlock}` : "unavailable"} ` +
-        `mode=${strictCutoff ? "strict-cutoff" : "forward-causal"} noReplay=${noReplay}`,
-    );
-    console.log(
-      `[searcher/replay-live] phase=ready-plan sharedPoolDir=${sharedPool.versionDir} existingPackages=${readyPool.length} ` +
-        `plannedWindows=${plannedWindows.map((w) => `${w.fromBlock}..${w.toBlock}(${w.coveredTxCount}txs)`).join(",") || "none"}`,
-    );
-
-    // Stage 1B: Build only missing 7,200 Ready windows (0 BigQuery, read-only GCS Parquet on Colab).
-    if (!noAutoBuildReady && plannedWindows.length > 0) {
-      const prevMainnet = process.env.MAINNET_RPC_URL;
-      process.env.MAINNET_RPC_URL = rpcUrl;
-      try {
-        for (const win of plannedWindows) {
-          if (parquetBounds !== null && win.fromBlock >= parquetBounds.fromBlock && win.toBlock <= parquetBounds.toBlock) {
-            console.log(
-              `[searcher/replay-live] phase=build-shared-7200 window=${win.fromBlock}..${win.toBlock} span=${win.toBlock - win.fromBlock + 1} coveredTxs=${win.coveredTxCount} parquetBounds=${parquetBounds.fromBlock}..${parquetBounds.toBlock}`,
-            );
-            const built = await ensureSharedReady7200Window({
-              fromBlock: win.fromBlock,
-              toBlock: win.toBlock,
-              poolRoot: readyPoolDir,
-              ...(strictCutoff ? { strictMaxToBlock: win.toBlock } : {}),
-            });
-            if (!readyPool.some((p) => resolve(p.readyDir) === resolve(built.readyDir))) {
-              readyPool.push({
-                readyDir: built.readyDir,
-                inputPath: built.inputPath,
-                fromBlock: built.fromBlock,
-                toBlock: built.toBlock,
+      });
+      console.log(
+        `[searcher/replay-live] phase=ready-plan sharedPoolDir=${sharedPool.versionDir} existingPackages=${readyPool.length} ` +
+          `plannedWindows=${plannedWindows.map((w) => `${w.fromBlock}..${w.toBlock}(${w.coveredTxCount}txs)`).join(",") || "none"}`,
+      );
+      if (!noAutoBuildReady && plannedWindows.length > 0) {
+        const prevMainnet = process.env.MAINNET_RPC_URL;
+        process.env.MAINNET_RPC_URL = rpcUrl;
+        try {
+          for (const win of plannedWindows) {
+            if (parquetBounds !== null && win.fromBlock >= parquetBounds.fromBlock && win.toBlock <= parquetBounds.toBlock) {
+              console.log(
+                `[searcher/replay-live] phase=build-shared-7200 window=${win.fromBlock}..${win.toBlock} span=${win.toBlock - win.fromBlock + 1} coveredTxs=${win.coveredTxCount} parquetBounds=${parquetBounds.fromBlock}..${parquetBounds.toBlock}`,
+              );
+              const built = await ensureSharedReady7200Window({
+                fromBlock: win.fromBlock,
+                toBlock: win.toBlock,
+                poolRoot: readyPoolDir,
+                ...(strictCutoff ? { strictMaxToBlock: win.toBlock } : {}),
               });
+              if (!readyPool.some((p) => resolve(p.readyDir) === resolve(built.readyDir))) {
+                readyPool.push({
+                  readyDir: built.readyDir,
+                  inputPath: built.inputPath,
+                  fromBlock: built.fromBlock,
+                  toBlock: built.toBlock,
+                });
+              }
+            } else if (parquetBounds !== null && win.toBlock > parquetBounds.toBlock) {
+              console.warn(
+                `[searcher/replay-live] warn: window ${win.fromBlock}..${win.toBlock} exceeds GCS Parquet upper bound ${parquetBounds.toBlock} ` +
+                  `(missing blocks ${parquetBounds.toBlock + 1}..${win.toBlock}); update Parquet store first via sync-parquet-source`,
+              );
             }
-          } else if (parquetBounds !== null && win.toBlock > parquetBounds.toBlock) {
-            console.warn(
-              `[searcher/replay-live] warn: window ${win.fromBlock}..${win.toBlock} exceeds GCS Parquet upper bound ${parquetBounds.toBlock} ` +
-                `(missing blocks ${parquetBounds.toBlock + 1}..${win.toBlock}); update Parquet store first via sync-parquet-source`,
-            );
           }
+        } finally {
+          if (prevMainnet === undefined) delete process.env.MAINNET_RPC_URL;
+          else process.env.MAINNET_RPC_URL = prevMainnet;
         }
-      } finally {
-        if (prevMainnet === undefined) delete process.env.MAINNET_RPC_URL;
-        else process.env.MAINNET_RPC_URL = prevMainnet;
       }
-    }
+      return plannedWindows;
+    };
 
-    const txReadyResolutions: Array<{
-      readonly status: TxReadyResolutionStatus;
-      readonly pkg: ReadyPoolEntry | null;
-    }> = new Array(txEntries.length);
-    for (let i = 0; i < txEntries.length; i++) {
-      txReadyResolutions[i] = await resolveReadyForTx(txEntries[i]!.blockNumber);
-    }
+    const resolveContinuationDirForPkg = (pkg: ReadyPoolEntry | null | undefined): string | undefined => {
+      if (!pkg?.seedStateDir) return undefined;
+      if (existsSync(join(pkg.seedStateDir, "continuation", "current.bin"))) {
+        return join(pkg.seedStateDir, "continuation");
+      }
+      if (existsSync(join(pkg.seedStateDir, "current.bin"))) {
+        return pkg.seedStateDir;
+      }
+      return undefined;
+    };
 
-    // Stage 2: Triage BLOCKSCAN vs BACKRUN vs EXCLUDED & inspect static 7,200 Ready coverage.
-    // Note: Do NOT read shared companion live-state/ during Stage 2 so --no-replay stays pure
-    // and newly created pools aren't mislabeled UNQUOTED before Stage 3 warms at exact anchorBlock.
-    const triaged: CompetitorTriageRecord[] = new Array(txEntries.length);
-    let nextIdx = 0;
-    const triageConcurrency = Math.min(4, Math.max(1, txEntries.length));
-    await Promise.all(
-      Array.from({ length: triageConcurrency }, async () => {
-        while (nextIdx < txEntries.length) {
-          const i = nextIdx++;
-          const resolvedReady = txReadyResolutions[i]!;
-          triaged[i] = await triageCompetitorTx({
-            rpcUrl,
-            txHash: txEntries[i]!.txHash,
-            readyInputPath: resolvedReady.pkg?.inputPath,
-            continuationDir: resolvedReady.pkg?.seedStateDir
-              ? existsSync(join(resolvedReady.pkg.seedStateDir, "continuation", "current.bin"))
-                ? join(resolvedReady.pkg.seedStateDir, "continuation")
-                : existsSync(join(resolvedReady.pkg.seedStateDir, "current.bin"))
-                  ? resolvedReady.pkg.seedStateDir
-                  : undefined
-              : undefined,
-            blockCache,
-          });
-        }
-      }),
-    );
-
-    interface ReplayGroup {
+    interface BatchReplayGroup {
       readonly key: string;
       readonly groupKey: string;
       readonly targetBlock: number;
       readonly prefixThroughIndex: number | null;
       readonly prefixTxIndices: readonly number[] | null;
+      readonly backrunVictimTx: string | null;
       readonly anchorBlock: number;
       readonly readyPkg: ReadyPoolEntry;
-      readonly memberIndices: number[];
-    }
-    const groupsMap = new Map<string, ReplayGroup>();
-    for (let i = 0; i < triaged.length; i++) {
-      const rec = triaged[i]!;
-      const resolvedReady = txReadyResolutions[i]!;
-      if (rec.strategyKind === "EXCLUDED") continue;
-      if (resolvedReady.status !== "COVERED" && resolvedReady.status !== "STALE_FALLBACK") continue;
-      if (!resolvedReady.pkg) continue;
-      if (rec.coverage?.routeVerdict !== "ALL_COVERED") continue;
-      if (!rec.cycleClosed) continue;
-      if (rec.replayTargetBlock === null) continue;
-      const baseKey = replayGroupKey(rec);
-      const mapKey = `${resolve(resolvedReady.pkg.readyDir)}::${baseKey}`;
-      const isPrefix =
-        rec.prefixThroughIndex !== null ||
-        (rec.prefixTxIndices !== null && rec.prefixTxIndices.length > 0);
-      const anchorBlock = isPrefix ? rec.replayTargetBlock - 1 : rec.replayTargetBlock - 2;
-      let grp = groupsMap.get(mapKey);
-      if (!grp) {
-        grp = {
-          key: mapKey,
-          groupKey: baseKey,
-          targetBlock: rec.replayTargetBlock,
-          prefixThroughIndex: rec.prefixThroughIndex,
-          prefixTxIndices: rec.prefixTxIndices,
-          anchorBlock,
-          readyPkg: resolvedReady.pkg,
-          memberIndices: [],
-        };
-        groupsMap.set(mapKey, grp);
-      }
-      grp.memberIndices.push(i);
     }
 
-    const sortedGroups = [...groupsMap.values()].sort(
-      (a, b) =>
-        a.readyPkg.readyDir.localeCompare(b.readyPkg.readyDir) ||
-        a.anchorBlock - b.anchorBlock ||
-        a.targetBlock - b.targetBlock ||
-        (a.prefixThroughIndex ?? -1) - (b.prefixThroughIndex ?? -1),
-    );
+    const executeBatchReplayGroups = async (
+      sortedGroups: readonly BatchReplayGroup[],
+    ): Promise<Map<string, ReplayExecutionSummary>> => {
+      const replayResultsByGroup = new Map<string, ReplayExecutionSummary>();
+      if (noReplay) return replayResultsByGroup;
 
-    const replayResultsByGroup = new Map<
-      string,
-      {
-        readonly replayRunDir: string;
-        readonly outcome: string | null;
-        readonly bestSimGrossWei: string;
-        readonly bestSubmittedNetEvWei: string;
-        readonly simPositiveCount: number;
-        readonly canonicalWarmStateDir: string | null;
-        readonly error: string | null;
-      }
-    >();
-
-    // Stage 3: Execute historical DryRun replays via single-target entrypoint with lazy live-state/.
-    if (!noReplay) {
       let replaysExecuted = 0;
       const replayCliPath = fileURLToPath(import.meta.url);
 
@@ -1430,8 +1457,9 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
         if (replaysExecuted >= maxReplays) break;
         replaysExecuted++;
 
-        const sliceTag =
-          grp.prefixTxIndices && grp.prefixTxIndices.length > 0
+        const sliceTag = grp.backrunVictimTx
+          ? `bv-${grp.backrunVictimTx.slice(2, 10)}-g${replaysExecuted}`
+          : grp.prefixTxIndices && grp.prefixTxIndices.length > 0
             ? `s${grp.prefixTxIndices.length}-${grp.prefixTxIndices[grp.prefixTxIndices.length - 1]}-g${replaysExecuted}`
             : `p${grp.prefixThroughIndex ?? "top"}-g${replaysExecuted}`;
         const replayRunDir = join(outDir, "replays", `b${grp.targetBlock}-${sliceTag}`);
@@ -1464,11 +1492,15 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
           "--botvm-code-override",
           codeOverride,
         ];
-        if (grp.prefixThroughIndex !== null) {
-          childArgs.push("--prefix-through-index", String(grp.prefixThroughIndex));
-        }
-        if (grp.prefixTxIndices !== null && grp.prefixTxIndices.length > 0) {
-          childArgs.push("--prefix-tx-indices", grp.prefixTxIndices.join(","));
+        if (grp.backrunVictimTx !== null) {
+          childArgs.push("--backrun-victim-tx", grp.backrunVictimTx);
+        } else {
+          if (grp.prefixThroughIndex !== null) {
+            childArgs.push("--prefix-through-index", String(grp.prefixThroughIndex));
+          }
+          if (grp.prefixTxIndices !== null && grp.prefixTxIndices.length > 0) {
+            childArgs.push("--prefix-tx-indices", grp.prefixTxIndices.join(","));
+          }
         }
         if (grp.readyPkg.seedStateDir) {
           childArgs.push("--seed-state-dir", grp.readyPkg.seedStateDir);
@@ -1495,23 +1527,30 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
               MAINNET_RPC_URL: rpcUrl,
             },
             rpcUrl,
-            `DryRun replay ${grp.groupKey}`,
+            grp.backrunVictimTx ? `Backrun replay ${grp.groupKey}` : `DryRun replay ${grp.groupKey}`,
           );
-          const summaryPath = join(replayRunDir, "logs", "replay-summary.json");
-          assert(existsSync(summaryPath), `Replay finished without summary file: ${summaryPath}`);
-          const summary = JSON.parse(readFileSync(summaryPath, "utf8"));
-          replayResultsByGroup.set(grp.key, {
-            replayRunDir,
-            outcome: summary?.steps?.[0]?.outcome ?? null,
-            bestSimGrossWei: String(summary?.bestSimGrossProfitWei ?? "0"),
-            bestSubmittedNetEvWei: String(summary?.bestSubmittedNetEvWei ?? "0"),
-            simPositiveCount: Number(summary?.simPositiveCount ?? 0),
-            canonicalWarmStateDir:
-              typeof summary?.canonicalWarmStateDir === "string"
-                ? summary.canonicalWarmStateDir
-                : null,
-            error: null,
-          });
+          if (grp.backrunVictimTx !== null) {
+            const summaryPath = join(replayRunDir, "logs", "backrun-replay-summary.json");
+            assert(existsSync(summaryPath), `Backrun replay finished without summary file: ${summaryPath}`);
+            const summary = JSON.parse(readFileSync(summaryPath, "utf8"));
+            replayResultsByGroup.set(grp.key, parseBackrunReplaySummary(summary, replayRunDir));
+          } else {
+            const summaryPath = join(replayRunDir, "logs", "replay-summary.json");
+            assert(existsSync(summaryPath), `Replay finished without summary file: ${summaryPath}`);
+            const summary = JSON.parse(readFileSync(summaryPath, "utf8"));
+            replayResultsByGroup.set(grp.key, {
+              replayRunDir,
+              outcome: summary?.steps?.[0]?.outcome ?? null,
+              bestSimGrossWei: String(summary?.bestSimGrossProfitWei ?? "0"),
+              bestSubmittedNetEvWei: String(summary?.bestSubmittedNetEvWei ?? "0"),
+              simPositiveCount: Number(summary?.simPositiveCount ?? 0),
+              canonicalWarmStateDir:
+                typeof summary?.canonicalWarmStateDir === "string"
+                  ? summary.canonicalWarmStateDir
+                  : null,
+              error: null,
+            });
+          }
         } catch (err) {
           const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err), rpcUrl);
           replayResultsByGroup.set(grp.key, {
@@ -1525,32 +1564,17 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
           });
         }
       }
-    }
 
-    const detailsPath = join(outDir, "details.jsonl");
-    await writeFile(detailsPath, "", { mode: 0o600 });
+      return replayResultsByGroup;
+    };
 
-    const details: CompetitorGapDetail[] = [];
-    const verdictCounts = new Map<string, number>();
-    const laneCounts = new Map<string, number>();
-    const readyStatusCounts = new Map<string, number>();
-    const missingSelectorStats = new Map<string, { count: number; ethWei: bigint }>();
-    const uncapturedCallStats = new Map<string, { count: number; ethWei: bigint }>();
-
-    for (let i = 0; i < triaged.length; i++) {
-      const rec = triaged[i]!;
-      const resolvedReady = txReadyResolutions[i]!;
-      const baseKey = replayGroupKey(rec);
-      const mapKey =
-        resolvedReady.pkg && baseKey
-          ? `${resolve(resolvedReady.pkg.readyDir)}::${baseKey}`
-          : "";
-      let coreVerdict: CompetitorCoreVerdict = classifyTriageStaticGap(rec, resolvedReady.status);
-      const rep =
-        coreVerdict === "ALL_COVERED_TRIAGE_ONLY" && mapKey
-          ? replayResultsByGroup.get(mapKey)
-          : undefined;
-      if (rep) {
+    const resolvePostReplayCoreVerdict = async (
+      rec: CompetitorTriageRecord,
+      resolvedReady: { readonly status: TxReadyResolutionStatus; readonly pkg: ReadyPoolEntry | null },
+      rep: ReplayExecutionSummary | undefined,
+    ): Promise<CompetitorCoreVerdict> => {
+      let coreVerdict = classifyTriageStaticGap(rec, resolvedReady.status);
+      if (coreVerdict === "ALL_COVERED_TRIAGE_ONLY" && rep) {
         if (rep.error) {
           coreVerdict = "REPLAY_FAILED";
         } else if (BigInt(rep.bestSubmittedNetEvWei) > 0n) {
@@ -1574,6 +1598,655 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
           }
         }
       }
+      return coreVerdict;
+    };
+
+    const summarizeReadyPoolEntries = () =>
+      readyPool.map((p) => {
+        const contPath = p.seedStateDir
+          ? existsSync(join(p.seedStateDir, "continuation", "current.bin"))
+            ? join(p.seedStateDir, "continuation")
+            : p.seedStateDir
+          : join(p.readyDir, "live-state", "continuation");
+        return {
+          readyDir: p.readyDir,
+          fromBlock: p.fromBlock,
+          toBlock: p.toBlock,
+          liveStateHeadBlock: resolveContinuationHeadBlock(contPath)?.headBlock ?? null,
+        };
+      });
+
+    const summarizeStaticGapBuckets = (
+      records: ReadonlyArray<{ readonly rec: CompetitorTriageRecord; readonly coreVerdict: CompetitorCoreVerdict }>,
+    ) => {
+      const missingSelectorStats = new Map<string, { count: number; ethWei: bigint }>();
+      const uncapturedCallStats = new Map<string, { count: number; ethWei: bigint }>();
+      for (const { rec, coreVerdict } of records) {
+        if (rec.coverage && rec.coverage.routeVerdict !== "ALL_COVERED") {
+          const compGross = BigInt(rec.ethWethGrossWei);
+          for (const leg of rec.coverage.legs) {
+            if (leg.status !== "UNADAPTED_SELECTOR" && leg.status !== "UNDISCOVERED_EDGE" && !leg.status.startsWith("UNQUOTED_")) {
+              continue;
+            }
+            const key = `${leg.status}:${leg.selector}:${leg.pool}`;
+            const cur = missingSelectorStats.get(key) ?? { count: 0, ethWei: 0n };
+            cur.count++;
+            if (compGross > 0n) cur.ethWei += compGross;
+            missingSelectorStats.set(key, cur);
+          }
+        } else if (coreVerdict === "GAP_UNCAPTURED_NON_SWAP_LEG") {
+          const compGross = BigInt(rec.ethWethGrossWei);
+          const keys = rec.uncapturedCalls.length > 0 ? rec.uncapturedCalls : ["(no-direct-bot-call)"];
+          for (const key of keys) {
+            const cur = uncapturedCallStats.get(key) ?? { count: 0, ethWei: 0n };
+            cur.count++;
+            if (compGross > 0n) cur.ethWei += compGross;
+            uncapturedCallStats.set(key, cur);
+          }
+        }
+      }
+      const sortBuckets = (m: Map<string, { count: number; ethWei: bigint }>) =>
+        [...m.entries()]
+          .sort((a, b) => (b[1].ethWei > a[1].ethWei ? 1 : b[1].ethWei < a[1].ethWei ? -1 : b[1].count - a[1].count))
+          .slice(0, 20)
+          .map(([key, stat]) => ({ key, count: stat.count, compGrossEth: formatEth(stat.ethWei.toString()) }));
+      return {
+        topStaticGaps: sortBuckets(missingSelectorStats),
+        topUncapturedNonSwapCalls: sortBuckets(uncapturedCallStats),
+      };
+    };
+
+    if (shadowLogFile !== undefined) {
+      const resolvedShadowPath = resolve(shadowLogFile);
+      assert(existsSync(resolvedShadowPath), `Shadow log file not found: ${resolvedShadowPath}`);
+      const shadowGroups: ShadowSubmissionGroup[] = parseShadowSubmissionGroups(
+        resolvedShadowPath,
+        limitExplicit ? limit : undefined,
+      );
+
+      const victimReceipts: Array<any | null> = new Array(shadowGroups.length);
+      let receiptNext = 0;
+      await Promise.all(
+        Array.from({ length: Math.min(8, Math.max(1, shadowGroups.length)) }, async () => {
+          while (receiptNext < shadowGroups.length) {
+            const i = receiptNext++;
+            victimReceipts[i] = await fetchOptionalTxReceipt(rpcUrl, shadowGroups[i]!.victimTxHash);
+          }
+        }),
+      );
+
+      const victimBlocks: Array<number | null> = victimReceipts.map((r) => {
+        if (!r || !r.blockNumber) return null;
+        const ok = r.status === undefined ? true : Number(BigInt(r.status)) === 1;
+        return ok ? Number(BigInt(r.blockNumber)) : null;
+      });
+      const minedVictimBlocks = victimBlocks.filter((b): b is number => b !== null);
+      const minVictimBlk = minedVictimBlocks.length > 0 ? Math.min(...minedVictimBlocks) : null;
+      const maxVictimBlk = minedVictimBlocks.length > 0 ? Math.max(...minedVictimBlocks) : null;
+
+      console.log(
+        `[searcher/replay-live] phase=shadow-fetched victims=${shadowGroups.length} mined=${minedVictimBlocks.length} ` +
+          `victimRange=${minVictimBlk ?? "-"}..${maxVictimBlk ?? "-"} ` +
+          `initialPool=${readyPool.map((p) => `${p.fromBlock}..${p.toBlock}`).join(",") || "none"} ` +
+          `parquetBounds=${parquetBounds ? `${parquetBounds.fromBlock}..${parquetBounds.toBlock}` : "unavailable"} ` +
+          `mode=${strictCutoff ? "strict-cutoff" : "forward-causal"} noReplay=${noReplay}`,
+      );
+
+      const plannedWindows = await ensureReadyPoolWindowsForBlocks(minedVictimBlocks);
+      const victimReadyResolutions: Array<{
+        readonly status: TxReadyResolutionStatus;
+        readonly pkg: ReadyPoolEntry | null;
+      } | null> = await Promise.all(
+        victimBlocks.map((b) => (b !== null ? resolveReadyForTx(b) : Promise.resolve(null))),
+      );
+
+      // Stage 0: scan victimIdx+1..+4 for our tx or shared-pool candidates.
+      const stage0Results: ShadowStage0Result[] = new Array(shadowGroups.length);
+      let s0Next = 0;
+      await Promise.all(
+        Array.from({ length: Math.min(4, Math.max(1, shadowGroups.length)) }, async () => {
+          while (s0Next < shadowGroups.length) {
+            const i = s0Next++;
+            const grp = shadowGroups[i]!;
+            const resolvedReady = victimReadyResolutions[i];
+            stage0Results[i] = await resolveShadowVictimWinner({
+              rpcUrl,
+              victimTxHash: grp.victimTxHash,
+              victimReceipt: victimReceipts[i],
+              shadowEdgeIds: grp.edgeIds,
+              readyInputPath: resolvedReady?.pkg?.inputPath,
+              botvmAddress,
+              botvmOwner,
+              blockCache,
+            });
+          }
+        }),
+      );
+
+      // Stage 1/2 triage over all candidate txs (deduplicated by txHash + readyInputPath + continuationDir).
+      interface CandidateTriageTask {
+        readonly cacheKey: string;
+        readonly txHash: string;
+        readonly readyInputPath: string | undefined;
+        readonly continuationDir: string | undefined;
+      }
+      const candidateTasksMap = new Map<string, CandidateTriageTask>();
+      for (let i = 0; i < stage0Results.length; i++) {
+        const s0 = stage0Results[i]!;
+        if (s0.status !== "CANDIDATES") continue;
+        const pkg = victimReadyResolutions[i]?.pkg;
+        const readyInputPath = pkg?.inputPath;
+        const continuationDir = resolveContinuationDirForPkg(pkg);
+        for (const cand of s0.candidates) {
+          const cacheKey = `${cand.txHash.toLowerCase()}::${readyInputPath ?? ""}::${continuationDir ?? ""}`;
+          if (!candidateTasksMap.has(cacheKey)) {
+            candidateTasksMap.set(cacheKey, {
+              cacheKey,
+              txHash: cand.txHash.toLowerCase(),
+              readyInputPath,
+              continuationDir,
+            });
+          }
+        }
+      }
+      const candidateTasks = [...candidateTasksMap.values()];
+      const triagedByCacheKey = new Map<string, CompetitorTriageRecord>();
+      let cNext = 0;
+      await Promise.all(
+        Array.from({ length: Math.min(4, Math.max(1, candidateTasks.length)) }, async () => {
+          while (cNext < candidateTasks.length) {
+            const task = candidateTasks[cNext++]!;
+            const rec = await triageCompetitorTx({
+              rpcUrl,
+              txHash: task.txHash,
+              readyInputPath: task.readyInputPath,
+              continuationDir: task.continuationDir,
+              blockCache,
+            });
+            triagedByCacheKey.set(task.cacheKey, rec);
+          }
+        }),
+      );
+
+      const winnerSelections: ShadowWinnerSelection[] = new Array(shadowGroups.length);
+      const lossAttributions: Array<ShadowLossAttribution | null> = new Array(shadowGroups.length);
+      const replayGroupsMap = new Map<string, BatchReplayGroup>();
+
+      for (let i = 0; i < shadowGroups.length; i++) {
+        const grp = shadowGroups[i]!;
+        const s0 = stage0Results[i]!;
+        const pkg = victimReadyResolutions[i]?.pkg;
+        const readyInputPath = pkg?.inputPath;
+        const continuationDir = resolveContinuationDirForPkg(pkg);
+        const candRecords = new Map<string, CompetitorTriageRecord>();
+        for (const cand of s0.candidates) {
+          const cacheKey = `${cand.txHash.toLowerCase()}::${readyInputPath ?? ""}::${continuationDir ?? ""}`;
+          const rec = triagedByCacheKey.get(cacheKey);
+          if (rec) candRecords.set(cand.txHash.toLowerCase(), rec);
+        }
+        const selection = selectShadowArbitrageWinner({
+          stage0: s0,
+          triagedCandidates: candRecords,
+        });
+        winnerSelections[i] = selection;
+        lossAttributions[i] =
+          selection.outcome === "COMPETITOR_WON" &&
+          selection.winnerRecord !== null &&
+          s0.victimBlockNumber !== null &&
+          s0.baseFeePerGas !== null
+            ? classifyShadowLossDimension(
+                grp,
+                s0.victimBlockNumber,
+                BigInt(s0.baseFeePerGas),
+                selection.winnerRecord,
+              )
+            : null;
+
+        const rec = selection.winnerRecord;
+        const resolvedReady = victimReadyResolutions[i];
+        if (
+          selection.outcome === "COMPETITOR_WON" &&
+          rec &&
+          resolvedReady &&
+          (resolvedReady.status === "COVERED" || resolvedReady.status === "STALE_FALLBACK") &&
+          resolvedReady.pkg &&
+          rec.coverage?.routeVerdict === "ALL_COVERED" &&
+          rec.cycleClosed &&
+          s0.victimBlockNumber !== null
+        ) {
+          if (rec.strategyKind === "BACKRUN") {
+            const victimForReplay = grp.victimTxHash;
+            const groupKey = `${s0.victimBlockNumber}:backrun:${victimForReplay}`;
+            const mapKey = `${resolve(resolvedReady.pkg.readyDir)}::${groupKey}`;
+            if (!replayGroupsMap.has(mapKey)) {
+              replayGroupsMap.set(mapKey, {
+                key: mapKey,
+                groupKey,
+                targetBlock: s0.victimBlockNumber,
+                prefixThroughIndex: null,
+                prefixTxIndices: null,
+                backrunVictimTx: victimForReplay,
+                anchorBlock: s0.victimBlockNumber - 1,
+                readyPkg: resolvedReady.pkg,
+              });
+            }
+          } else if (rec.strategyKind === "BLOCKSCAN" && rec.replayTargetBlock !== null) {
+            const groupKey = replayGroupKey(rec);
+            const mapKey = `${resolve(resolvedReady.pkg.readyDir)}::${groupKey}`;
+            if (!replayGroupsMap.has(mapKey)) {
+              replayGroupsMap.set(mapKey, {
+                key: mapKey,
+                groupKey,
+                targetBlock: rec.replayTargetBlock,
+                prefixThroughIndex: rec.prefixThroughIndex,
+                prefixTxIndices: rec.prefixTxIndices,
+                backrunVictimTx: null,
+                anchorBlock: rec.replayTargetBlock - 2,
+                readyPkg: resolvedReady.pkg,
+              });
+            }
+          }
+        }
+      }
+
+      const sortedShadowReplayGroups = [...replayGroupsMap.values()].sort(
+        (a, b) =>
+          a.readyPkg.readyDir.localeCompare(b.readyPkg.readyDir) ||
+          a.anchorBlock - b.anchorBlock ||
+          a.targetBlock - b.targetBlock ||
+          a.groupKey.localeCompare(b.groupKey),
+      );
+      const replayResultsByGroup = await executeBatchReplayGroups(sortedShadowReplayGroups);
+
+      const detailsPath = join(outDir, "details.jsonl");
+      await writeFile(detailsPath, "", { mode: 0o600 });
+
+      const shadowDetails: ShadowCompetitorGapDetail[] = [];
+      const verdictCounts = new Map<string, number>();
+      const laneCounts = new Map<string, number>();
+      const readyStatusCounts = new Map<string, number>();
+      const shadowOutcomeCounts = new Map<string, number>();
+      const shadowLossDimensionCounts = new Map<string, number>();
+      const competitorBotStats = new Map<
+        string,
+        { wins: number; eoas: Set<string>; grossWei: bigint; bidWei: bigint }
+      >();
+      const winnerVerdictRecords: Array<{ readonly rec: CompetitorTriageRecord; readonly coreVerdict: CompetitorCoreVerdict }> = [];
+
+      for (let i = 0; i < shadowGroups.length; i++) {
+        const grp = shadowGroups[i]!;
+        const s0 = stage0Results[i]!;
+        const selection = winnerSelections[i]!;
+        const lossAttr = lossAttributions[i] ?? null;
+        const resolvedReady = victimReadyResolutions[i];
+        const rec = selection.winnerRecord;
+
+        let coreVerdict: CompetitorCoreVerdict | null = null;
+        let liveLaneStatus: LiveLaneStatus | null = null;
+        let rep: ReplayExecutionSummary | undefined;
+
+        if (resolvedReady) {
+          readyStatusCounts.set(resolvedReady.status, (readyStatusCounts.get(resolvedReady.status) ?? 0) + 1);
+        }
+
+        if (rec && resolvedReady) {
+          const groupKey =
+            rec.strategyKind === "BACKRUN" && s0.victimBlockNumber !== null
+              ? `${s0.victimBlockNumber}:backrun:${grp.victimTxHash}`
+              : replayGroupKey(rec);
+          const mapKey =
+            resolvedReady.pkg && groupKey
+              ? `${resolve(resolvedReady.pkg.readyDir)}::${groupKey}`
+              : "";
+          const staticVerdict = classifyTriageStaticGap(rec, resolvedReady.status);
+          rep =
+            staticVerdict === "ALL_COVERED_TRIAGE_ONLY" && mapKey
+              ? replayResultsByGroup.get(mapKey)
+              : undefined;
+          coreVerdict = await resolvePostReplayCoreVerdict(rec, resolvedReady, rep);
+          liveLaneStatus = liveLaneForRecord(rec);
+
+          verdictCounts.set(coreVerdict, (verdictCounts.get(coreVerdict) ?? 0) + 1);
+          laneCounts.set(liveLaneStatus, (laneCounts.get(liveLaneStatus) ?? 0) + 1);
+          winnerVerdictRecords.push({ rec, coreVerdict });
+
+          const botKey = rec.txTo ?? "(none)";
+          const botStat = competitorBotStats.get(botKey) ?? {
+            wins: 0,
+            eoas: new Set<string>(),
+            grossWei: 0n,
+            bidWei: 0n,
+          };
+          botStat.wins += 1;
+          if (rec.txFrom) botStat.eoas.add(rec.txFrom);
+          botStat.grossWei += BigInt(rec.ethWethGrossWei);
+          botStat.bidWei += BigInt(rec.priorityFeeCostWei) + BigInt(rec.coinbaseInternalBribeWei);
+          competitorBotStats.set(botKey, botStat);
+        }
+
+        shadowOutcomeCounts.set(
+          selection.outcome,
+          (shadowOutcomeCounts.get(selection.outcome) ?? 0) + 1,
+        );
+        if (lossAttr) {
+          shadowLossDimensionCounts.set(
+            lossAttr.dimension,
+            (shadowLossDimensionCounts.get(lossAttr.dimension) ?? 0) + 1,
+          );
+        }
+
+        const detail: ShadowCompetitorGapDetail = Object.freeze({
+          shadowVictimTxHash: grp.victimTxHash,
+          victimTxHash: grp.victimTxHash,
+          victimTxIndex: s0.victimTxIndex,
+          blockNumber: s0.victimBlockNumber,
+          shadowOutcome: selection.outcome,
+          shadowOutcomeReason: selection.reason,
+          shadowWinnerTxHash: selection.winnerTxHash,
+          shadowWinnerTxIndex: selection.winnerTxIndex,
+          shadowCompetitorBot: selection.competitorBot,
+          shadowCompetitorEoa: selection.competitorEoa,
+          shadowCandidateCount: s0.candidates.length,
+          shadowCandidateTxHashes: s0.candidates.map((c) => c.txHash),
+          shadowSubmissionCount: grp.submissionCount,
+          shadowModes: grp.modes,
+          shadowWaves: grp.waves,
+          shadowMinTargetBlock: grp.minTargetBlock,
+          shadowMaxTargetBlock: grp.maxTargetBlock,
+          shadowBestBidTargetBlock: grp.bestBidTargetBlock,
+          shadowBestBidWei: grp.bestBidWei,
+          shadowBestBidGrossWei: grp.bestBidGrossWei,
+          shadowBestBidNetWei: grp.bestBidNetWei,
+          shadowBestBidGasUsed: grp.bestBidGasUsed,
+          shadowBestBidBaseGasCostWei: grp.bestBidBaseGasCostWei,
+          shadowBestBidAmountInWeth: grp.bestBidAmountInWeth,
+          shadowMaxGrossWei: grp.maxGrossWei,
+          shadowFastestEvalMs: grp.fastestEvalMs,
+          shadowEdgeIds: grp.edgeIds,
+          lossDimension: lossAttr?.dimension ?? null,
+          lossAttribution: lossAttr,
+          txHash: rec?.txHash ?? null,
+          txIndex: rec?.txIndex ?? null,
+          txFrom: rec?.txFrom ?? null,
+          txTo: rec?.txTo ?? null,
+          strategyKind: rec?.strategyKind ?? null,
+          backrunSubkind: rec?.backrunSubkind ?? null,
+          causalMethod: rec?.causalMethod ?? null,
+          prefixMode: rec?.prefixMode ?? null,
+          prefixThroughIndex: rec?.prefixThroughIndex ?? null,
+          prefixTxIndices: rec?.prefixTxIndices ?? null,
+          ethWethGrossWei: rec?.ethWethGrossWei ?? null,
+          coinbaseInternalBribeWei: rec?.coinbaseInternalBribeWei ?? null,
+          priorityFeeCostWei: rec?.priorityFeeCostWei ?? null,
+          gasUsed: rec?.gasUsed ?? null,
+          profitMode: rec?.profitMode ?? null,
+          cycleClosed: rec?.cycleClosed ?? null,
+          uncapturedCalls: rec?.uncapturedCalls ?? [],
+          legs: rec?.legs ?? [],
+          coverage: rec?.coverage ?? null,
+          coreVerdict,
+          liveLaneStatus,
+          readyStatus: resolvedReady?.status ?? null,
+          readyWindow: resolvedReady?.pkg
+            ? { fromBlock: resolvedReady.pkg.fromBlock, toBlock: resolvedReady.pkg.toBlock }
+            : null,
+          replayRunDir: rep?.replayRunDir ?? null,
+          replayOutcome: rep?.outcome ?? null,
+          ourBestSimGrossWei: rep?.bestSimGrossWei ?? "0",
+          ourBestSubmittedNetEvWei: rep?.bestSubmittedNetEvWei ?? "0",
+          ourSimPositiveCount: rep?.simPositiveCount ?? 0,
+          replayError: rep?.error ?? null,
+        });
+        shadowDetails.push(detail);
+        await appendFile(detailsPath, JSON.stringify(detail) + "\n", { mode: 0o600 });
+      }
+
+      const topCompetitorBots = [...competitorBotStats.entries()]
+        .sort((a, b) =>
+          b[1].wins - a[1].wins ||
+          (b[1].grossWei > a[1].grossWei ? 1 : b[1].grossWei < a[1].grossWei ? -1 : a[0].localeCompare(b[0])),
+        )
+        .slice(0, 20)
+        .map(([bot, stat]) => ({
+          bot,
+          wins: stat.wins,
+          sampleEoas: [...stat.eoas].slice(0, 5),
+          totalGrossWei: stat.grossWei.toString(),
+          totalGrossEth: formatEth(stat.grossWei.toString()),
+          totalBidWei: stat.bidWei.toString(),
+          totalBidEth: formatEth(stat.bidWei.toString()),
+        }));
+
+      const { topStaticGaps, topUncapturedNonSwapCalls } = summarizeStaticGapBuckets(winnerVerdictRecords);
+
+      const summary = {
+        schema: "competitor-gap-summary/v1",
+        outDir,
+        shadowLogFile: resolvedShadowPath,
+        totalTxs: shadowDetails.length,
+        shadowVictimsEvaluated: shadowDetails.length,
+        shadowOutcomeCounts: Object.fromEntries([...shadowOutcomeCounts.entries()].sort()),
+        shadowLossDimensionCounts: Object.fromEntries([...shadowLossDimensionCounts.entries()].sort()),
+        topCompetitorBots,
+        noReplay,
+        triageOnly: noReplay,
+        strictCutoff,
+        addressMaxBlock: null,
+        parquetBounds,
+        sharedPoolDir: sharedPool.versionDir,
+        plannedWindows,
+        readyPool: summarizeReadyPoolEntries(),
+        readyStatusCounts: Object.fromEntries([...readyStatusCounts.entries()].sort()),
+        verdictCounts: Object.fromEntries([...verdictCounts.entries()].sort()),
+        liveLaneCounts: Object.fromEntries([...laneCounts.entries()].sort()),
+        replayGroupsExecuted: replayResultsByGroup.size,
+        topStaticGaps,
+        topUncapturedNonSwapCalls,
+      };
+      await writeFile(join(outDir, "summary.json"), JSON.stringify(summary, null, 2) + "\n", { mode: 0o600 });
+
+      const report = {
+        schema: "historical-replay-analysis-report/v3",
+        generatedAt: new Date().toISOString(),
+        ...summary,
+        transactions: shadowDetails.map((d) => ({
+          shadowVictimTxHash: d.shadowVictimTxHash,
+          shadowOutcome: d.shadowOutcome,
+          shadowOutcomeReason: d.shadowOutcomeReason,
+          shadowWinnerTxHash: d.shadowWinnerTxHash,
+          shadowWinnerTxIndex: d.shadowWinnerTxIndex,
+          shadowCompetitorBot: d.shadowCompetitorBot,
+          shadowCompetitorEoa: d.shadowCompetitorEoa,
+          lossDimension: d.lossDimension,
+          lossAttribution: d.lossAttribution,
+          shadowMinTargetBlock: d.shadowMinTargetBlock,
+          shadowMaxTargetBlock: d.shadowMaxTargetBlock,
+          shadowBestBidEth: formatEth(d.shadowBestBidWei),
+          shadowBestBidGrossEth: formatEth(d.shadowBestBidGrossWei),
+          shadowBestBidNetEth: formatEth(d.shadowBestBidNetWei),
+          shadowBestBidGasUsed: d.shadowBestBidGasUsed,
+          shadowMaxGrossEth: formatEth(d.shadowMaxGrossWei),
+          shadowFastestEvalMs: d.shadowFastestEvalMs,
+          shadowEdgeIds: d.shadowEdgeIds,
+          txHash: d.txHash,
+          blockNumber: d.blockNumber,
+          txIndex: d.txIndex,
+          strategyKind: d.strategyKind,
+          backrunSubkind: d.backrunSubkind,
+          victimTxIndex: d.victimTxIndex,
+          readyStatus: d.readyStatus,
+          readyWindow: d.readyWindow,
+          coreVerdict: d.coreVerdict,
+          liveLaneStatus: d.liveLaneStatus,
+          compGrossEth: d.ethWethGrossWei !== null ? formatEth(d.ethWethGrossWei) : null,
+          ourBestSimGrossEth: formatEth(d.ourBestSimGrossWei),
+          ourBestSubmittedNetEvEth: formatEth(d.ourBestSubmittedNetEvWei),
+          ourSimPositiveCount: d.ourSimPositiveCount,
+          replayOutcome: d.replayOutcome,
+          replayRunDir: d.replayRunDir,
+          replayError: d.replayError,
+        })),
+      };
+      await writeFile(join(outDir, "replay-analysis-report.json"), JSON.stringify(report, null, 2) + "\n", { mode: 0o600 });
+
+      console.log(`[searcher/replay-live] summary=${JSON.stringify(summary)}`);
+      for (const d of shadowDetails.slice(0, 20)) {
+        const compGrossLabel = d.ethWethGrossWei !== null ? `${formatEth(d.ethWethGrossWei)}ETH` : "-";
+        const compBidLabel = d.lossAttribution ? `${formatEth(d.lossAttribution.compBidWei)}ETH` : "-";
+        console.log(
+          `  victim=${d.shadowVictimTxHash.slice(0, 12)} blk=${d.blockNumber ?? "-"}#${d.victimTxIndex ?? "-"} ` +
+            `outcome=${d.shadowOutcome}${d.shadowOutcomeReason ? `(${d.shadowOutcomeReason})` : ""} ` +
+            `winner=${d.shadowWinnerTxHash ? `${d.shadowWinnerTxHash.slice(0, 12)}#${d.shadowWinnerTxIndex}` : "-"} ` +
+            `loss=${d.lossDimension ?? "-"} ourBid=${formatEth(d.shadowBestBidWei)}ETH compBid=${compBidLabel} ` +
+            `compGross=${compGrossLabel} verdict=${d.coreVerdict ?? "-"} replay=${d.replayOutcome ?? "-"}`,
+        );
+      }
+      return;
+    }
+
+    const addressMaxBlock =
+      competitorAddr === undefined
+        ? undefined
+        : addressToBlockMode === "latest"
+          ? undefined
+          : addressToBlockMode === "parquet"
+            ? parquetBounds
+              ? parquetBounds.toBlock + (strictCutoff ? 2 + readyWindowBlocks : readyWindowBlocks)
+              : undefined
+            : addressToBlockMode;
+
+    const txHashes = txFile
+      ? readFileSync(resolve(txFile), "utf8")
+          .split(/\r?\n/)
+          .map((line) => line.trim().toLowerCase())
+          .filter((line) => /^0x[0-9a-f]{64}$/.test(line))
+      : await fetchCompetitorTxHashes({
+          rpcUrl,
+          txHash: singleTx,
+          address: competitorAddr,
+          limit,
+          maxBlock: addressMaxBlock,
+          blockCache,
+        });
+
+    const txEntries: Array<{ readonly txHash: string; readonly blockNumber: number }> = new Array(txHashes.length);
+    let blkNext = 0;
+    await Promise.all(
+      Array.from({ length: Math.min(8, Math.max(1, txHashes.length)) }, async () => {
+        while (blkNext < txHashes.length) {
+          const i = blkNext++;
+          const txHash = txHashes[i]!;
+          const blockNumber = await fetchTxBlockNumber(rpcUrl, txHash);
+          txEntries[i] = { txHash, blockNumber };
+        }
+      }),
+    );
+    txEntries.sort((a, b) => b.blockNumber - a.blockNumber);
+
+    const minTxBlock = txEntries.length > 0 ? txEntries[txEntries.length - 1]!.blockNumber : null;
+    const maxTxBlock = txEntries.length > 0 ? txEntries[0]!.blockNumber : null;
+    console.log(
+      `[searcher/replay-live] phase=fetched txs=${txEntries.length} txRange=${minTxBlock ?? "-"}..${maxTxBlock ?? "-"} ` +
+        `addressMaxBlock=${addressMaxBlock ?? "-"} initialPool=${readyPool.map((p) => `${p.fromBlock}..${p.toBlock}`).join(",") || "none"} ` +
+        `parquetBounds=${parquetBounds ? `${parquetBounds.fromBlock}..${parquetBounds.toBlock}` : "unavailable"} ` +
+        `mode=${strictCutoff ? "strict-cutoff" : "forward-causal"} noReplay=${noReplay}`,
+    );
+    const plannedWindows = await ensureReadyPoolWindowsForBlocks(txEntries.map((t) => t.blockNumber));
+
+    const txReadyResolutions: Array<{
+      readonly status: TxReadyResolutionStatus;
+      readonly pkg: ReadyPoolEntry | null;
+    }> = new Array(txEntries.length);
+    for (let i = 0; i < txEntries.length; i++) {
+      txReadyResolutions[i] = await resolveReadyForTx(txEntries[i]!.blockNumber);
+    }
+
+    // Stage 2: Triage BLOCKSCAN vs BACKRUN vs EXCLUDED & inspect static 7,200 Ready coverage.
+    // Note: Do NOT read shared companion live-state/ during Stage 2 so --no-replay stays pure
+    // and newly created pools aren't mislabeled UNQUOTED before Stage 3 warms at exact anchorBlock.
+    const triaged: CompetitorTriageRecord[] = new Array(txEntries.length);
+    let nextIdx = 0;
+    const triageConcurrency = Math.min(4, Math.max(1, txEntries.length));
+    await Promise.all(
+      Array.from({ length: triageConcurrency }, async () => {
+        while (nextIdx < txEntries.length) {
+          const i = nextIdx++;
+          const resolvedReady = txReadyResolutions[i]!;
+          triaged[i] = await triageCompetitorTx({
+            rpcUrl,
+            txHash: txEntries[i]!.txHash,
+            readyInputPath: resolvedReady.pkg?.inputPath,
+            continuationDir: resolveContinuationDirForPkg(resolvedReady.pkg),
+            blockCache,
+          });
+        }
+      }),
+    );
+
+    const groupsMap = new Map<string, BatchReplayGroup>();
+    for (let i = 0; i < triaged.length; i++) {
+      const rec = triaged[i]!;
+      const resolvedReady = txReadyResolutions[i]!;
+      if (rec.strategyKind === "EXCLUDED") continue;
+      if (resolvedReady.status !== "COVERED" && resolvedReady.status !== "STALE_FALLBACK") continue;
+      if (!resolvedReady.pkg) continue;
+      if (rec.coverage?.routeVerdict !== "ALL_COVERED") continue;
+      if (!rec.cycleClosed) continue;
+      if (rec.replayTargetBlock === null) continue;
+      const baseKey = replayGroupKey(rec);
+      const mapKey = `${resolve(resolvedReady.pkg.readyDir)}::${baseKey}`;
+      const isPrefix =
+        rec.prefixThroughIndex !== null ||
+        (rec.prefixTxIndices !== null && rec.prefixTxIndices.length > 0);
+      const anchorBlock = isPrefix ? rec.replayTargetBlock - 1 : rec.replayTargetBlock - 2;
+      if (!groupsMap.has(mapKey)) {
+        groupsMap.set(mapKey, {
+          key: mapKey,
+          groupKey: baseKey,
+          targetBlock: rec.replayTargetBlock,
+          prefixThroughIndex: rec.prefixThroughIndex,
+          prefixTxIndices: rec.prefixTxIndices,
+          backrunVictimTx: null,
+          anchorBlock,
+          readyPkg: resolvedReady.pkg,
+        });
+      }
+    }
+
+    const sortedGroups = [...groupsMap.values()].sort(
+      (a, b) =>
+        a.readyPkg.readyDir.localeCompare(b.readyPkg.readyDir) ||
+        a.anchorBlock - b.anchorBlock ||
+        a.targetBlock - b.targetBlock ||
+        (a.prefixThroughIndex ?? -1) - (b.prefixThroughIndex ?? -1),
+    );
+
+    // Stage 3: Execute historical DryRun replays via single-target entrypoint with lazy live-state/.
+    const replayResultsByGroup = await executeBatchReplayGroups(sortedGroups);
+
+    const detailsPath = join(outDir, "details.jsonl");
+    await writeFile(detailsPath, "", { mode: 0o600 });
+
+    const details: CompetitorGapDetail[] = [];
+    const verdictCounts = new Map<string, number>();
+    const laneCounts = new Map<string, number>();
+    const readyStatusCounts = new Map<string, number>();
+    const verdictRecords: Array<{ readonly rec: CompetitorTriageRecord; readonly coreVerdict: CompetitorCoreVerdict }> = [];
+
+    for (let i = 0; i < triaged.length; i++) {
+      const rec = triaged[i]!;
+      const resolvedReady = txReadyResolutions[i]!;
+      const baseKey = replayGroupKey(rec);
+      const mapKey =
+        resolvedReady.pkg && baseKey
+          ? `${resolve(resolvedReady.pkg.readyDir)}::${baseKey}`
+          : "";
+      const staticVerdict = classifyTriageStaticGap(rec, resolvedReady.status);
+      const rep =
+        staticVerdict === "ALL_COVERED_TRIAGE_ONLY" && mapKey
+          ? replayResultsByGroup.get(mapKey)
+          : undefined;
+      const coreVerdict = await resolvePostReplayCoreVerdict(rec, resolvedReady, rep);
 
       const liveLaneStatus = liveLaneForRecord(rec);
       const detail: CompetitorGapDetail = Object.freeze({
@@ -1597,40 +2270,10 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       verdictCounts.set(coreVerdict, (verdictCounts.get(coreVerdict) ?? 0) + 1);
       laneCounts.set(liveLaneStatus, (laneCounts.get(liveLaneStatus) ?? 0) + 1);
       readyStatusCounts.set(resolvedReady.status, (readyStatusCounts.get(resolvedReady.status) ?? 0) + 1);
-
-      if (rec.coverage && rec.coverage.routeVerdict !== "ALL_COVERED") {
-        const compGross = BigInt(rec.ethWethGrossWei);
-        for (const leg of rec.coverage.legs) {
-          if (leg.status !== "UNADAPTED_SELECTOR" && leg.status !== "UNDISCOVERED_EDGE" && !leg.status.startsWith("UNQUOTED_")) {
-            continue;
-          }
-          const key = `${leg.status}:${leg.selector}:${leg.pool}`;
-          const cur = missingSelectorStats.get(key) ?? { count: 0, ethWei: 0n };
-          cur.count++;
-          if (compGross > 0n) cur.ethWei += compGross;
-          missingSelectorStats.set(key, cur);
-        }
-      } else if (coreVerdict === "GAP_UNCAPTURED_NON_SWAP_LEG") {
-        const compGross = BigInt(rec.ethWethGrossWei);
-        const keys = rec.uncapturedCalls.length > 0 ? rec.uncapturedCalls : ["(no-direct-bot-call)"];
-        for (const key of keys) {
-          const cur = uncapturedCallStats.get(key) ?? { count: 0, ethWei: 0n };
-          cur.count++;
-          if (compGross > 0n) cur.ethWei += compGross;
-          uncapturedCallStats.set(key, cur);
-        }
-      }
+      verdictRecords.push({ rec, coreVerdict });
     }
 
-    const topGaps = [...missingSelectorStats.entries()]
-      .sort((a, b) => (b[1].ethWei > a[1].ethWei ? 1 : b[1].ethWei < a[1].ethWei ? -1 : b[1].count - a[1].count))
-      .slice(0, 20)
-      .map(([key, stat]) => ({ key, count: stat.count, compGrossEth: formatEth(stat.ethWei.toString()) }));
-
-    const topUncapturedNonSwapCalls = [...uncapturedCallStats.entries()]
-      .sort((a, b) => (b[1].ethWei > a[1].ethWei ? 1 : b[1].ethWei < a[1].ethWei ? -1 : b[1].count - a[1].count))
-      .slice(0, 20)
-      .map(([key, stat]) => ({ key, count: stat.count, compGrossEth: formatEth(stat.ethWei.toString()) }));
+    const { topStaticGaps, topUncapturedNonSwapCalls } = summarizeStaticGapBuckets(verdictRecords);
 
     const summary = {
       schema: "competitor-gap-summary/v1",
@@ -1643,24 +2286,12 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       parquetBounds,
       sharedPoolDir: sharedPool.versionDir,
       plannedWindows,
-      readyPool: readyPool.map((p) => {
-        const contPath = p.seedStateDir
-          ? existsSync(join(p.seedStateDir, "continuation", "current.bin"))
-            ? join(p.seedStateDir, "continuation")
-            : p.seedStateDir
-          : join(p.readyDir, "live-state", "continuation");
-        return {
-          readyDir: p.readyDir,
-          fromBlock: p.fromBlock,
-          toBlock: p.toBlock,
-          liveStateHeadBlock: resolveContinuationHeadBlock(contPath)?.headBlock ?? null,
-        };
-      }),
+      readyPool: summarizeReadyPoolEntries(),
       readyStatusCounts: Object.fromEntries([...readyStatusCounts.entries()].sort()),
       verdictCounts: Object.fromEntries([...verdictCounts.entries()].sort()),
       liveLaneCounts: Object.fromEntries([...laneCounts.entries()].sort()),
       replayGroupsExecuted: replayResultsByGroup.size,
-      topStaticGaps: topGaps,
+      topStaticGaps,
       topUncapturedNonSwapCalls,
     };
     const summaryPath = join(outDir, "summary.json");
@@ -1748,6 +2379,7 @@ async function main(): Promise<void> {
       tx: { type: "string" },
       "tx-file": { type: "string" },
       address: { type: "string" },
+      "shadow-log": { type: "string" },
       limit: { type: "string" },
       "address-to-block": { type: "string" },
       "no-replay": { type: "boolean" },
@@ -1767,7 +2399,12 @@ async function main(): Promise<void> {
     return;
   }
 
-  if (values.tx !== undefined || values["tx-file"] !== undefined || values.address !== undefined) {
+  if (
+    values.tx !== undefined ||
+    values["tx-file"] !== undefined ||
+    values.address !== undefined ||
+    values["shadow-log"] !== undefined
+  ) {
     await runBatchTxReplayMode(values);
     return;
   }

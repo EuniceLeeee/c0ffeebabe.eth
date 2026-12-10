@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { prepareGzipJsonRpcFetchInit } from "../shared/rpc/gzip-json-rpc-provider.js";
 import { getOrCreateLiveTxEdgeExtractor } from "./analyze-address-live-coverage.js";
 import {
+  classifyReceiptPhysicalPoolEdges,
   inspectStaticRouteCoverage,
   type StaticRouteCoverageReport,
   type StaticRouteLegQuery,
@@ -824,19 +826,27 @@ async function loadBlockAndReceipts(
   rpcUrl: string,
   blockNumber: number,
   cache: BlockRpcCache,
+  rpcCall?: (method: string, params: unknown[]) => Promise<any>,
 ): Promise<BlockRpcCacheEntry> {
   const cached = cache.get(blockNumber);
   if (cached) return cached;
+  const invoke = rpcCall ?? ((method: string, params: unknown[]) => callJsonRpc(rpcUrl, method, params));
   const tag = `0x${blockNumber.toString(16)}`;
   const [block, receipts] = await Promise.all([
-    callJsonRpc(rpcUrl, "eth_getBlockByNumber", [tag, true]),
-    callJsonRpc(rpcUrl, "eth_getBlockReceipts", [tag]),
+    invoke("eth_getBlockByNumber", [tag, true]),
+    invoke("eth_getBlockReceipts", [tag]),
   ]);
   assert(block && Array.isArray(block.transactions), `Missing block ${blockNumber}`);
   assert(Array.isArray(receipts), `Missing receipts for block ${blockNumber}`);
   const entry = Object.freeze({ block, receipts });
   cache.set(blockNumber, entry);
   return entry;
+}
+
+export async function fetchOptionalTxReceipt(rpcUrl: string, txHash: string): Promise<any | null> {
+  assert(/^0x[0-9a-fA-F]{64}$/.test(txHash), `Invalid tx hash: ${txHash}`);
+  const receipt = await callJsonRpc(rpcUrl, "eth_getTransactionReceipt", [txHash.toLowerCase()]);
+  return receipt && receipt.blockNumber ? receipt : null;
 }
 
 /**
@@ -1367,5 +1377,564 @@ export async function triageCompetitorTx(input: {
     uncapturedCalls,
     legs,
     coverage,
+  });
+}
+
+export interface ShadowSubmissionGroup {
+  readonly victimTxHash: string;
+  readonly submissionCount: number;
+  readonly modes: readonly string[];
+  readonly waves: readonly number[];
+  readonly minTargetBlock: number;
+  readonly maxTargetBlock: number;
+  readonly bestBidTargetBlock: number;
+  readonly bestBidWei: string;
+  readonly bestBidGrossWei: string;
+  readonly bestBidNetWei: string;
+  readonly bestBidGasUsed: string;
+  readonly bestBidBaseGasCostWei: string;
+  readonly bestBidAmountInWeth: string;
+  readonly maxGrossWei: string;
+  readonly fastestEvalMs: number | null;
+  readonly edgeIds: readonly string[];
+}
+
+function parseDecimalBigInt(val: unknown): bigint {
+  if (typeof val === "bigint") return val;
+  if (typeof val === "number" && Number.isSafeInteger(val)) return BigInt(val);
+  if (typeof val === "string") {
+    const trimmed = val.trim();
+    if (/^-?\d+$/.test(trimmed)) return BigInt(trimmed);
+  }
+  return 0n;
+}
+
+/**
+ * Parse and aggregate `logs/backrun-shadow.jsonl` rows per `victimTxHash` across waves
+ * and target blocks. Aggregates the entire file first, then sorts newest `maxTargetBlock`
+ * first before applying optional `limit`.
+ */
+export function parseShadowSubmissionGroups(
+  filePath: string,
+  limit?: number,
+): ShadowSubmissionGroup[] {
+  if (limit !== undefined) {
+    assert(Number.isSafeInteger(limit) && limit >= 1, `Invalid shadow log limit: ${limit}`);
+  }
+  const raw = readFileSync(filePath, "utf8");
+  interface MutableGroup {
+    readonly victimTxHash: string;
+    readonly firstSeenOrder: number;
+    submissionCount: number;
+    readonly modes: Set<string>;
+    readonly waves: Set<number>;
+    minTargetBlock: number;
+    maxTargetBlock: number;
+    bestBidTargetBlock: number;
+    bestBidWei: bigint;
+    bestBidGrossWei: bigint;
+    bestBidNetWei: bigint;
+    bestBidGasUsed: bigint;
+    bestBidBaseGasCostWei: bigint;
+    bestBidAmountInWeth: bigint;
+    maxGrossWei: bigint;
+    fastestEvalMs: number | null;
+    readonly edgeIds: Set<string>;
+  }
+  const groups = new Map<string, MutableGroup>();
+  let orderCounter = 0;
+
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let row: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+      row = parsed as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    const victimRaw = row.victimTxHash;
+    if (typeof victimRaw !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(victimRaw)) continue;
+    const victimTxHash = victimRaw.toLowerCase();
+    const targetBlock = Number(row.targetBlock);
+    if (!Number.isSafeInteger(targetBlock) || targetBlock <= 0) continue;
+
+    const gross = parseDecimalBigInt(row.grossProfitWeth);
+    const bid = parseDecimalBigInt(row.coinbaseBidWei);
+    const net = parseDecimalBigInt(row.netProfitWei);
+    const gasUsed = parseDecimalBigInt(row.gasUsed);
+    const baseGasCost = parseDecimalBigInt(row.baseGasCostWei);
+    const amountInWeth = parseDecimalBigInt(row.amountInWeth);
+    const evalMsRaw = typeof row.evalMs === "number" && Number.isFinite(row.evalMs) && row.evalMs >= 0 ? row.evalMs : null;
+    const mode = typeof row.mode === "string" && row.mode.trim().length > 0 ? row.mode.trim() : null;
+    const wave = typeof row.wave === "number" && Number.isSafeInteger(row.wave) ? row.wave : null;
+    const rowEdges = Array.isArray(row.edgeIds)
+      ? row.edgeIds.filter((x): x is string => typeof x === "string" && x.length > 0)
+      : [];
+
+    let grp = groups.get(victimTxHash);
+    if (!grp) {
+      grp = {
+        victimTxHash,
+        firstSeenOrder: orderCounter++,
+        submissionCount: 0,
+        modes: new Set<string>(),
+        waves: new Set<number>(),
+        minTargetBlock: targetBlock,
+        maxTargetBlock: targetBlock,
+        bestBidTargetBlock: targetBlock,
+        bestBidWei: bid,
+        bestBidGrossWei: gross,
+        bestBidNetWei: net,
+        bestBidGasUsed: gasUsed,
+        bestBidBaseGasCostWei: baseGasCost,
+        bestBidAmountInWeth: amountInWeth,
+        maxGrossWei: gross,
+        fastestEvalMs: evalMsRaw,
+        edgeIds: new Set<string>(),
+      };
+      groups.set(victimTxHash, grp);
+    } else {
+      if (targetBlock < grp.minTargetBlock) grp.minTargetBlock = targetBlock;
+      if (targetBlock > grp.maxTargetBlock) grp.maxTargetBlock = targetBlock;
+      if (gross > grp.maxGrossWei) grp.maxGrossWei = gross;
+      if (evalMsRaw !== null && (grp.fastestEvalMs === null || evalMsRaw < grp.fastestEvalMs)) {
+        grp.fastestEvalMs = evalMsRaw;
+      }
+      const isBetterBid =
+        bid > grp.bestBidWei ||
+        (bid === grp.bestBidWei &&
+          (gross > grp.bestBidGrossWei ||
+            (gross === grp.bestBidGrossWei &&
+              (net > grp.bestBidNetWei || (net === grp.bestBidNetWei && targetBlock < grp.bestBidTargetBlock)))));
+      if (isBetterBid) {
+        grp.bestBidTargetBlock = targetBlock;
+        grp.bestBidWei = bid;
+        grp.bestBidGrossWei = gross;
+        grp.bestBidNetWei = net;
+        grp.bestBidGasUsed = gasUsed;
+        grp.bestBidBaseGasCostWei = baseGasCost;
+        grp.bestBidAmountInWeth = amountInWeth;
+      }
+    }
+
+    grp.submissionCount += 1;
+    if (mode !== null) grp.modes.add(mode);
+    if (wave !== null) grp.waves.add(wave);
+    for (const eid of rowEdges) grp.edgeIds.add(eid);
+  }
+
+  const out: ShadowSubmissionGroup[] = [...groups.values()]
+    .sort((a, b) => b.maxTargetBlock - a.maxTargetBlock || a.firstSeenOrder - b.firstSeenOrder)
+    .map((g) =>
+      Object.freeze({
+        victimTxHash: g.victimTxHash,
+        submissionCount: g.submissionCount,
+        modes: Object.freeze([...g.modes].sort()),
+        waves: Object.freeze([...g.waves].sort((x, y) => x - y)),
+        minTargetBlock: g.minTargetBlock,
+        maxTargetBlock: g.maxTargetBlock,
+        bestBidTargetBlock: g.bestBidTargetBlock,
+        bestBidWei: g.bestBidWei.toString(),
+        bestBidGrossWei: g.bestBidGrossWei.toString(),
+        bestBidNetWei: g.bestBidNetWei.toString(),
+        bestBidGasUsed: g.bestBidGasUsed.toString(),
+        bestBidBaseGasCostWei: g.bestBidBaseGasCostWei.toString(),
+        bestBidAmountInWeth: g.bestBidAmountInWeth.toString(),
+        maxGrossWei: g.maxGrossWei.toString(),
+        fastestEvalMs: g.fastestEvalMs,
+        edgeIds: Object.freeze([...g.edgeIds]),
+      }),
+    );
+
+  return limit !== undefined ? out.slice(0, limit) : out;
+}
+
+export interface ShadowCandidateTx {
+  readonly txHash: string;
+  readonly txIndex: number;
+  readonly txFrom: string;
+  readonly txTo: string | null;
+  readonly matchedEdgeIds: readonly string[];
+}
+
+export type ShadowStage0Status =
+  | "VICTIM_UNMINED_OR_REVERTED"
+  | "WE_WON"
+  | "CANDIDATES"
+  | "NO_CANDIDATES";
+
+export interface ShadowStage0Result {
+  readonly status: ShadowStage0Status;
+  readonly reason: string | null;
+  readonly victimBlockNumber: number | null;
+  readonly victimTxIndex: number | null;
+  readonly baseFeePerGas: string | null;
+  readonly winnerTxHash: string | null;
+  readonly winnerTxIndex: number | null;
+  readonly competitorBot: string | null;
+  readonly competitorEoa: string | null;
+  readonly victimPoolEdges: readonly string[];
+  readonly candidates: readonly ShadowCandidateTx[];
+}
+
+export type ShadowOutcome =
+  | "VICTIM_UNMINED_OR_REVERTED"
+  | "WE_WON"
+  | "COMPETITOR_WON"
+  | "NO_BACKRUNNER_OBSERVED";
+
+export interface ShadowWinnerSelection {
+  readonly outcome: ShadowOutcome;
+  readonly reason: string | null;
+  readonly winnerRecord: CompetitorTriageRecord | null;
+  readonly winnerTxHash: string | null;
+  readonly winnerTxIndex: number | null;
+  readonly competitorBot: string | null;
+  readonly competitorEoa: string | null;
+}
+
+export type ShadowLossDimension =
+  | "TARGET_TOO_LATE"
+  | "OUTBID_BUT_NOT_INCLUDED"
+  | "BID_SHARE_TOO_LOW"
+  | "ROUTE_OR_SIZING_GAP"
+  | "GAS_EFFICIENCY_GAP";
+
+export interface ShadowLossAttribution {
+  readonly dimension: ShadowLossDimension;
+  readonly victimBlockNumber: number;
+  readonly minTargetBlock: number;
+  readonly maxTargetBlock: number;
+  readonly baseFeePerGasWei: string;
+  readonly ourGrossWei: string;
+  readonly ourBidWei: string;
+  readonly ourGasUsed: string;
+  readonly ourBaseGasCostWei: string;
+  readonly ourMaxAffordableBidWei: string;
+  readonly compGrossWei: string;
+  readonly compBidWei: string;
+  readonly compPriorityFeeWei: string;
+  readonly compCoinbaseBribeWei: string;
+  readonly compGasUsed: string;
+}
+
+function findReceiptInBlock(receipts: readonly any[], txIndex: number, txHash?: string): any | undefined {
+  const direct = receipts[txIndex];
+  if (direct && Number(direct.transactionIndex) === txIndex) return direct;
+  const hashLower = typeof txHash === "string" ? txHash.toLowerCase() : "";
+  return receipts.find(
+    (r) =>
+      r &&
+      (Number(r.transactionIndex) === txIndex ||
+        (hashLower && typeof r.transactionHash === "string" && r.transactionHash.toLowerCase() === hashLower)),
+  );
+}
+
+/**
+ * Stage 0 of shadow reconciliation: resolve whether the victim mined cleanly, whether our
+ * own executor/owner landed in `victimIdx + 1 .. + 4` (`WE_WON`), or collect ALL successful
+ * non-empty candidates whose physical pool edges intersect `facade(victim logs) U shadowEdgeIds`
+ * (falling back to non-ERC20 emitter intersection when no Ready package is available).
+ */
+export async function resolveShadowVictimWinner(input: {
+  readonly rpcUrl: string;
+  readonly victimTxHash: string;
+  readonly shadowEdgeIds: readonly string[];
+  readonly readyInputPath?: string;
+  readonly botvmAddress: string;
+  readonly botvmOwner: string;
+  readonly blockCache?: BlockRpcCache;
+  readonly victimReceipt?: any;
+  readonly rpcCall?: (method: string, params: unknown[]) => Promise<any>;
+  readonly classifyPhysicalEdges?: (args: {
+    readonly readyInputPath?: string;
+    readonly source: { readonly number: number; readonly hash: string };
+    readonly logs: readonly RawLogLike[];
+  }) => Promise<readonly string[]>;
+}): Promise<ShadowStage0Result> {
+  const victimLower = input.victimTxHash.toLowerCase();
+  assert(/^0x[0-9a-f]{64}$/.test(victimLower), `Invalid victim tx hash: ${input.victimTxHash}`);
+  const rpcCall =
+    input.rpcCall ?? ((method: string, params: unknown[]) => callJsonRpc(input.rpcUrl, method, params));
+  const classifyEdges = input.classifyPhysicalEdges ?? classifyReceiptPhysicalPoolEdges;
+  const blockCache = input.blockCache ?? new Map<number, BlockRpcCacheEntry>();
+
+  const victimReceipt =
+    input.victimReceipt !== undefined
+      ? input.victimReceipt
+      : await rpcCall("eth_getTransactionReceipt", [victimLower]);
+  if (!victimReceipt || !victimReceipt.blockNumber) {
+    return Object.freeze({
+      status: "VICTIM_UNMINED_OR_REVERTED",
+      reason: "victim_unmined",
+      victimBlockNumber: null,
+      victimTxIndex: null,
+      baseFeePerGas: null,
+      winnerTxHash: null,
+      winnerTxIndex: null,
+      competitorBot: null,
+      competitorEoa: null,
+      victimPoolEdges: Object.freeze([]),
+      candidates: Object.freeze([]),
+    });
+  }
+
+  const victimBlockNumber = Number(BigInt(victimReceipt.blockNumber));
+  const victimTxIndex = Number(BigInt(victimReceipt.transactionIndex ?? 0));
+  const victimStatusOk = victimReceipt.status === undefined ? true : Number(BigInt(victimReceipt.status)) === 1;
+  if (!victimStatusOk) {
+    return Object.freeze({
+      status: "VICTIM_UNMINED_OR_REVERTED",
+      reason: "victim_reverted",
+      victimBlockNumber,
+      victimTxIndex,
+      baseFeePerGas: null,
+      winnerTxHash: null,
+      winnerTxIndex: null,
+      competitorBot: null,
+      competitorEoa: null,
+      victimPoolEdges: Object.freeze([]),
+      candidates: Object.freeze([]),
+    });
+  }
+
+  const { block, receipts } = await loadBlockAndReceipts(input.rpcUrl, victimBlockNumber, blockCache, rpcCall);
+  const baseFeePerGas = parseHexBigInt(block.baseFeePerGas).toString();
+  const source = {
+    number: Math.max(0, victimBlockNumber - 1),
+    hash: String(block.parentHash ?? `0x${"0".repeat(64)}`).toLowerCase(),
+  };
+
+  const canonVictimReceipt = findReceiptInBlock(receipts, victimTxIndex, victimLower) ?? victimReceipt;
+  const victimLogs: readonly RawLogLike[] = Array.isArray(canonVictimReceipt.logs) ? canonVictimReceipt.logs : [];
+
+  const useReadyFacade = Boolean(input.readyInputPath);
+  const victimPoolEdgeSet = useReadyFacade
+    ? new Set<string>([
+        ...(await classifyEdges({ readyInputPath: input.readyInputPath, source, logs: victimLogs })),
+        ...input.shadowEdgeIds,
+      ])
+    : extractPoolResourcesFromLogs(victimLogs);
+  const victimPoolEdges = Object.freeze([...victimPoolEdgeSet]);
+
+  const botvmLower = input.botvmAddress.toLowerCase();
+  const ownerLower = input.botvmOwner.toLowerCase();
+  const candidates: ShadowCandidateTx[] = [];
+  const maxScanIdx = Math.min(block.transactions.length - 1, receipts.length - 1, victimTxIndex + 4);
+
+  for (let idx = victimTxIndex + 1; idx <= maxScanIdx; idx++) {
+    const txObj = block.transactions[idx];
+    const txHash = String(txObj?.hash ?? "").toLowerCase();
+    const r = findReceiptInBlock(receipts, idx, txHash);
+    if (!r) continue;
+    const statusOk = r.status === undefined ? true : Number(BigInt(r.status)) === 1;
+    if (!statusOk) continue;
+
+    const txFrom = String(txObj?.from ?? r.from ?? "").toLowerCase();
+    const rawTo = txObj?.to ?? r.to;
+    const txTo = rawTo ? String(rawTo).toLowerCase() : null;
+    const resolvedHash = txHash || String(r.transactionHash ?? "").toLowerCase();
+
+    if ((botvmLower && txTo === botvmLower) || (ownerLower && txFrom === ownerLower)) {
+      return Object.freeze({
+        status: "WE_WON",
+        reason: null,
+        victimBlockNumber,
+        victimTxIndex,
+        baseFeePerGas,
+        winnerTxHash: resolvedHash,
+        winnerTxIndex: idx,
+        competitorBot: null,
+        competitorEoa: null,
+        victimPoolEdges,
+        candidates: Object.freeze(candidates),
+      });
+    }
+
+    const logs: readonly RawLogLike[] = Array.isArray(r.logs) ? r.logs : [];
+    if (logs.length === 0) continue;
+    if (victimPoolEdgeSet.size === 0) continue;
+
+    const candEdges = useReadyFacade
+      ? await classifyEdges({ readyInputPath: input.readyInputPath, source, logs })
+      : [...extractPoolResourcesFromLogs(logs)];
+    const matched = candEdges.filter((id) => victimPoolEdgeSet.has(id));
+    if (matched.length > 0) {
+      candidates.push(
+        Object.freeze({
+          txHash: resolvedHash,
+          txIndex: idx,
+          txFrom,
+          txTo,
+          matchedEdgeIds: Object.freeze(matched),
+        }),
+      );
+    }
+  }
+
+  if (candidates.length === 0) {
+    return Object.freeze({
+      status: "NO_CANDIDATES",
+      reason: victimPoolEdges.length === 0 ? "no_pool_edges_observed" : "no_candidate_intersected_victim_pools",
+      victimBlockNumber,
+      victimTxIndex,
+      baseFeePerGas,
+      winnerTxHash: null,
+      winnerTxIndex: null,
+      competitorBot: null,
+      competitorEoa: null,
+      victimPoolEdges,
+      candidates: Object.freeze([]),
+    });
+  }
+
+  return Object.freeze({
+    status: "CANDIDATES",
+    reason: null,
+    victimBlockNumber,
+    victimTxIndex,
+    baseFeePerGas,
+    winnerTxHash: null,
+    winnerTxIndex: null,
+    competitorBot: null,
+    competitorEoa: null,
+    victimPoolEdges,
+    candidates: Object.freeze(candidates),
+  });
+}
+
+/**
+ * Pure post-Stage-1/2 winner selection: picks the first Stage 0 candidate in block
+ * order whose triage record is a closed-cycle arbitrage (`cycleClosed && strategyKind !== "EXCLUDED"`).
+ */
+export function selectShadowArbitrageWinner(input: {
+  readonly stage0: ShadowStage0Result;
+  readonly triagedCandidates:
+    | ReadonlyMap<string, CompetitorTriageRecord>
+    | readonly CompetitorTriageRecord[];
+}): ShadowWinnerSelection {
+  const { stage0 } = input;
+  if (stage0.status === "VICTIM_UNMINED_OR_REVERTED") {
+    return Object.freeze({
+      outcome: "VICTIM_UNMINED_OR_REVERTED",
+      reason: stage0.reason,
+      winnerRecord: null,
+      winnerTxHash: null,
+      winnerTxIndex: null,
+      competitorBot: null,
+      competitorEoa: null,
+    });
+  }
+  if (stage0.status === "WE_WON") {
+    return Object.freeze({
+      outcome: "WE_WON",
+      reason: stage0.reason,
+      winnerRecord: null,
+      winnerTxHash: stage0.winnerTxHash,
+      winnerTxIndex: stage0.winnerTxIndex,
+      competitorBot: null,
+      competitorEoa: null,
+    });
+  }
+  if (stage0.status === "NO_CANDIDATES") {
+    return Object.freeze({
+      outcome: "NO_BACKRUNNER_OBSERVED",
+      reason: stage0.reason ?? "no_candidate_intersected_victim_pools",
+      winnerRecord: null,
+      winnerTxHash: null,
+      winnerTxIndex: null,
+      competitorBot: null,
+      competitorEoa: null,
+    });
+  }
+
+  const byHash =
+    input.triagedCandidates instanceof Map
+      ? input.triagedCandidates
+      : new Map((input.triagedCandidates as readonly CompetitorTriageRecord[]).map((r) => [r.txHash.toLowerCase(), r]));
+
+  for (const cand of stage0.candidates) {
+    const rec = byHash.get(cand.txHash.toLowerCase());
+    if (rec && rec.cycleClosed && rec.strategyKind !== "EXCLUDED") {
+      return Object.freeze({
+        outcome: "COMPETITOR_WON",
+        reason: null,
+        winnerRecord: rec,
+        winnerTxHash: rec.txHash,
+        winnerTxIndex: rec.txIndex,
+        competitorBot: rec.txTo,
+        competitorEoa: rec.txFrom,
+      });
+    }
+  }
+
+  return Object.freeze({
+    outcome: "NO_BACKRUNNER_OBSERVED",
+    reason: "pool_touched_by_non_arbitrage",
+    winnerRecord: null,
+    winnerTxHash: null,
+    winnerTxIndex: null,
+    competitorBot: null,
+    competitorEoa: null,
+  });
+}
+
+/**
+ * Attribute why we lost a competitor-won shadow victim opportunity across 5 orthogonal dimensions.
+ */
+export function classifyShadowLossDimension(
+  shadow: Pick<ShadowSubmissionGroup, "minTargetBlock" | "maxTargetBlock" | "bestBidWei" | "bestBidGrossWei" | "bestBidGasUsed">,
+  victimBlockNumber: number,
+  baseFeePerGas: bigint | string,
+  competitorRecord: Pick<
+    CompetitorTriageRecord,
+    "ethWethGrossWei" | "coinbaseInternalBribeWei" | "priorityFeeCostWei" | "gasUsed"
+  >,
+): ShadowLossAttribution {
+  const baseFee = typeof baseFeePerGas === "bigint" ? baseFeePerGas : BigInt(baseFeePerGas);
+  const ourGross = BigInt(shadow.bestBidGrossWei);
+  const ourBid = BigInt(shadow.bestBidWei);
+  const ourGasUsed = BigInt(shadow.bestBidGasUsed);
+  const ourBaseGasCost = ourGasUsed * baseFee;
+  const ourMaxAffordableBid = ourGross - ourBaseGasCost;
+
+  const compGross = BigInt(competitorRecord.ethWethGrossWei);
+  const compPriorityFee = BigInt(competitorRecord.priorityFeeCostWei);
+  const compCoinbaseBribe = BigInt(competitorRecord.coinbaseInternalBribeWei);
+  const compBid = compPriorityFee + compCoinbaseBribe;
+  const compGasUsed = BigInt(competitorRecord.gasUsed);
+
+  let dimension: ShadowLossDimension;
+  if (shadow.minTargetBlock > victimBlockNumber) {
+    dimension = "TARGET_TOO_LATE";
+  } else if (ourBid >= compBid) {
+    dimension = "OUTBID_BUT_NOT_INCLUDED";
+  } else if (ourMaxAffordableBid >= compBid) {
+    dimension = "BID_SHARE_TOO_LOW";
+  } else if (ourGross * 100n < compGross * 97n || compBid > ourGross) {
+    dimension = "ROUTE_OR_SIZING_GAP";
+  } else {
+    dimension = "GAS_EFFICIENCY_GAP";
+  }
+
+  return Object.freeze({
+    dimension,
+    victimBlockNumber,
+    minTargetBlock: shadow.minTargetBlock,
+    maxTargetBlock: shadow.maxTargetBlock,
+    baseFeePerGasWei: baseFee.toString(),
+    ourGrossWei: ourGross.toString(),
+    ourBidWei: ourBid.toString(),
+    ourGasUsed: ourGasUsed.toString(),
+    ourBaseGasCostWei: ourBaseGasCost.toString(),
+    ourMaxAffordableBidWei: ourMaxAffordableBid.toString(),
+    compGrossWei: compGross.toString(),
+    compBidWei: compBid.toString(),
+    compPriorityFeeWei: compPriorityFee.toString(),
+    compCoinbaseBribeWei: compCoinbaseBribe.toString(),
+    compGasUsed: compGasUsed.toString(),
   });
 }

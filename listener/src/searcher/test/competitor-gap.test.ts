@@ -7,22 +7,33 @@ import { join } from "node:path";
 import test from "node:test";
 import { serialize } from "node:v8";
 import {
+  liveLaneForRecord,
+  parseBackrunReplaySummary,
   resolveContinuationHeadBlock,
   syncCleanMainnetStateToSharedLiveState,
 } from "../live-dryrun-replay-cli.js";
 import {
   buildCausalPredecessorClosure,
   classifyCompetitorNonAtomic,
+  classifyShadowLossDimension,
   computeEthWethGrossProfit,
   extractCompetitorProtocolLegs,
   extractUncapturedBotCalls,
   filterSubsumedNestedConversionEdges,
   isClosedConversionCycle,
+  parseShadowSubmissionGroups,
+  resolveShadowVictimWinner,
+  selectShadowArbitrageWinner,
+  type CompetitorTriageRecord,
   type MinimalReceiptLike,
   type RawLogLike,
 } from "../competitor-triage.js";
-import { Interface } from "ethers";
-import { inspectStaticRouteCoverage } from "../runtime/live-blockscan-runtime.js";
+import { AbiCoder, Interface } from "ethers";
+import { writeTouchBindingsTableAtomic } from "../parquet-edge-touch-bindings.js";
+import {
+  classifyReceiptPhysicalPoolEdges,
+  inspectStaticRouteCoverage,
+} from "../runtime/live-blockscan-runtime.js";
 import { isReadyUsableForTx, planMinimalReadyWindows, selectReadyFromPool, type ReadyPoolEntry } from "../runtime/sql-ready-builder.js";
 import { sqlDirectionId } from "../sql-edge-price-index.js";
 import { GENERATED_PRODUCTION_FAMILY_ENTRIES } from "../generated/production-family-entries.generated.js";
@@ -1072,4 +1083,642 @@ test("inspectStaticRouteCoverage treats clean untouched missing-valuation rows w
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("parseShadowSubmissionGroups aggregates per-victim waves/targetBlocks, computes max/best/fastest, and honors limit", async () => {
+  const root = await mkdtemp(join(tmpdir(), "shadow-parse-test-"));
+  try {
+    const shadowPath = join(root, "backrun-shadow.jsonl");
+    const victimA = "0x" + "aa".repeat(32);
+    const victimB = "0x" + "bb".repeat(32);
+    const victimC = "0x" + "cc".repeat(32);
+    const lines = [
+      JSON.stringify({
+        mode: "dry-run",
+        victimTxHash: "0x" + "AA".repeat(32),
+        targetBlock: 200,
+        wave: 1,
+        amountInWeth: "500000000000000000",
+        grossProfitWeth: "1500",
+        baseGasCostWei: "100",
+        coinbaseBidWei: "800",
+        netProfitWei: "600",
+        gasUsed: "200000",
+        edgeIds: ["e1", "e2"],
+        evalMs: 25.4,
+      }),
+      // Malformed line and blank line should be skipped cleanly
+      "",
+      "{not-json",
+      // Higher bid wave 2 on block 200
+      JSON.stringify({
+        mode: "live",
+        victimTxHash: victimA,
+        targetBlock: 200,
+        wave: 2,
+        amountInWeth: "1000000000000000000",
+        grossProfitWeth: "1400",
+        baseGasCostWei: "100",
+        coinbaseBidWei: "1200",
+        netProfitWei: "100",
+        gasUsed: "210000",
+        edgeIds: ["e1", "e3"],
+        evalMs: 12.1,
+      }),
+      // Dual-block targetBlock+1 for victimA
+      JSON.stringify({
+        mode: "live",
+        victimTxHash: victimA,
+        targetBlock: 201,
+        wave: 2,
+        grossProfitWeth: "1400",
+        coinbaseBidWei: "1150",
+        netProfitWei: "80",
+        gasUsed: "210000",
+        edgeIds: ["e1", "e4"],
+        evalMs: 14.5,
+      }),
+      // Victim B at newer block 205 (legacy live row without edgeIds/baseGasCostWei/amountInWeth)
+      JSON.stringify({
+        mode: "live",
+        victimTxHash: victimB,
+        targetBlock: 205,
+        wave: 1,
+        grossProfitWeth: "3000",
+        coinbaseBidWei: "2700",
+        netProfitWei: "200",
+        gasUsed: "180000",
+        evalMs: 9.5,
+      }),
+      // Victim C at older block 190
+      JSON.stringify({
+        mode: "dry-run",
+        victimTxHash: victimC,
+        targetBlock: 190,
+        wave: 1,
+        grossProfitWeth: "500",
+        coinbaseBidWei: "400",
+        netProfitWei: "50",
+        gasUsed: "150000",
+        edgeIds: ["e9"],
+        evalMs: 30,
+      }),
+    ];
+    await writeFile(shadowPath, lines.join("\n") + "\n", "utf8");
+
+    const all = parseShadowSubmissionGroups(shadowPath);
+    assert.equal(all.length, 3);
+    assert.equal(all[0]!.victimTxHash, victimB);
+    assert.equal(all[1]!.victimTxHash, victimA);
+    assert.equal(all[2]!.victimTxHash, victimC);
+
+    const grpA = all[1]!;
+    assert.equal(grpA.submissionCount, 3);
+    assert.equal(grpA.minTargetBlock, 200);
+    assert.equal(grpA.maxTargetBlock, 201);
+    assert.equal(grpA.bestBidTargetBlock, 200);
+    assert.equal(grpA.bestBidWei, "1200");
+    assert.equal(grpA.bestBidGrossWei, "1400");
+    assert.equal(grpA.bestBidNetWei, "100");
+    assert.equal(grpA.bestBidGasUsed, "210000");
+    assert.equal(grpA.bestBidBaseGasCostWei, "100");
+    assert.equal(grpA.bestBidAmountInWeth, "1000000000000000000");
+    assert.equal(grpA.maxGrossWei, "1500");
+    assert.equal(grpA.fastestEvalMs, 12.1);
+    assert.deepEqual(grpA.modes, ["dry-run", "live"]);
+    assert.deepEqual(grpA.waves, [1, 2]);
+    assert.deepEqual(grpA.edgeIds, ["e1", "e2", "e3", "e4"]);
+
+    const grpB = all[0]!;
+    assert.deepEqual(grpB.edgeIds, []);
+    assert.equal(grpB.bestBidBaseGasCostWei, "0");
+    assert.equal(grpB.bestBidAmountInWeth, "0");
+
+    const limited = parseShadowSubmissionGroups(shadowPath, 2);
+    assert.equal(limited.length, 2);
+    assert.deepEqual(
+      limited.map((g) => g.victimTxHash),
+      [victimB, victimA],
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("classifyShadowLossDimension covers every loss branch in strict priority order", () => {
+  const baseShadow = {
+    minTargetBlock: 100,
+    maxTargetBlock: 100,
+    bestBidWei: "3000",
+    bestBidGrossWei: "5000",
+    bestBidGasUsed: "100",
+  };
+  const compBase = {
+    ethWethGrossWei: "5000",
+    priorityFeeCostWei: "1000",
+    coinbaseInternalBribeWei: "3000", // compBid = 4000
+    gasUsed: "80",
+  };
+
+  // a. TARGET_TOO_LATE (even if ourBid >= compBid)
+  const late = classifyShadowLossDimension(
+    { ...baseShadow, minTargetBlock: 101, maxTargetBlock: 101, bestBidWei: "4500" },
+    100,
+    5n,
+    compBase,
+  );
+  assert.equal(late.dimension, "TARGET_TOO_LATE");
+  assert.equal(late.compBidWei, "4000");
+
+  // b. OUTBID_BUT_NOT_INCLUDED (ourBid >= compBid when minTargetBlock <= victimBlockNumber)
+  const outbid = classifyShadowLossDimension(
+    { ...baseShadow, bestBidWei: "4000" },
+    100,
+    5n,
+    compBase,
+  );
+  assert.equal(outbid.dimension, "OUTBID_BUT_NOT_INCLUDED");
+  assert.equal(outbid.ourBidWei, "4000");
+
+  // c. BID_SHARE_TOO_LOW (ourMaxAffordableBid = 5000 - 100*5 = 4500 >= compBid = 4000)
+  const lowShare = classifyShadowLossDimension(baseShadow, 100, 5n, compBase);
+  assert.equal(lowShare.dimension, "BID_SHARE_TOO_LOW");
+  assert.equal(lowShare.ourMaxAffordableBidWei, "4500");
+  assert.equal(lowShare.ourBaseGasCostWei, "500");
+
+  // d1. ROUTE_OR_SIZING_GAP via ourGross * 100 < compGross * 97
+  const routeGapGross = classifyShadowLossDimension(
+    { ...baseShadow, bestBidGrossWei: "9600", bestBidWei: "8000" },
+    100,
+    10n,
+    { ethWethGrossWei: "10000", priorityFeeCostWei: "1000", coinbaseInternalBribeWei: "8000", gasUsed: "50" },
+  );
+  assert.equal(routeGapGross.dimension, "ROUTE_OR_SIZING_GAP");
+
+  // d2. ROUTE_OR_SIZING_GAP via compBid > ourGross (even when ourGross >= 97% compGross)
+  const routeGapBid = classifyShadowLossDimension(
+    { ...baseShadow, bestBidGrossWei: "9800", bestBidWei: "9000" },
+    100,
+    1n,
+    { ethWethGrossWei: "10000", priorityFeeCostWei: "500", coinbaseInternalBribeWei: "9400", gasUsed: "50" },
+  );
+  assert.equal(routeGapBid.dimension, "ROUTE_OR_SIZING_GAP");
+
+  // e. GAS_EFFICIENCY_GAP (ourGross >= 97% compGross, compBid <= ourGross, but ourGasCost eats affordable bid)
+  const gasGap = classifyShadowLossDimension(
+    { ...baseShadow, bestBidGrossWei: "9800", bestBidWei: "8500", bestBidGasUsed: "200" },
+    100,
+    5n, // ourBaseGasCost = 1000 -> ourMaxAffordableBid = 8800 < compBid 9500 <= ourGross 9800
+    { ethWethGrossWei: "10000", priorityFeeCostWei: "500", coinbaseInternalBribeWei: "9000", gasUsed: "50" },
+  );
+  assert.equal(gasGap.dimension, "GAS_EFFICIENCY_GAP");
+  assert.equal(gasGap.ourMaxAffordableBidWei, "8800");
+});
+
+test("resolveShadowVictimWinner + selectShadowArbitrageWinner handle unmined/reverted, WE_WON, non-arb skip, and COMPETITOR_WON", async () => {
+  const botvm = "0xff09d458a414f624ad2b9d6277e8b5f0acb0d4ab";
+  const owner = "0xb8578b6de173c8554ff0390db5a7effa567dda3c";
+  const victimHash = "0x" + "10".repeat(32);
+  const poolA = "0x1111111111111111111111111111111111111111";
+  const poolOther = "0x9999999999999999999999999999999999999999";
+  const eoa1 = "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
+  const eoa2 = "0xa2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2";
+  const bot2 = "0xb2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2";
+
+  // 1. Missing receipt -> VICTIM_UNMINED_OR_REVERTED
+  const missingRes = await resolveShadowVictimWinner({
+    rpcUrl: "http://unused",
+    victimTxHash: victimHash,
+    shadowEdgeIds: [],
+    botvmAddress: botvm,
+    botvmOwner: owner,
+    rpcCall: async () => null,
+  });
+  assert.equal(missingRes.status, "VICTIM_UNMINED_OR_REVERTED");
+  assert.equal(selectShadowArbitrageWinner({ stage0: missingRes, triagedCandidates: [] }).outcome, "VICTIM_UNMINED_OR_REVERTED");
+
+  // 2. Reverted victim -> VICTIM_UNMINED_OR_REVERTED
+  const revRes = await resolveShadowVictimWinner({
+    rpcUrl: "http://unused",
+    victimTxHash: victimHash,
+    shadowEdgeIds: [],
+    botvmAddress: botvm,
+    botvmOwner: owner,
+    victimReceipt: { blockNumber: "0x64", transactionIndex: "0x0", status: "0x0", logs: [] },
+  });
+  assert.equal(revRes.status, "VICTIM_UNMINED_OR_REVERTED");
+  assert.equal(revRes.reason, "victim_reverted");
+
+  // 3. WE_WON in victimIdx+1..+4 (reverted our tx at +1 ignored, successful our tx at +2 wins)
+  const ourTxHash = "0x" + "22".repeat(32);
+  const weWonStage0 = await resolveShadowVictimWinner({
+    rpcUrl: "http://unused",
+    victimTxHash: victimHash,
+    shadowEdgeIds: [],
+    botvmAddress: botvm,
+    botvmOwner: owner,
+    rpcCall: async (method) => {
+      if (method === "eth_getTransactionReceipt") {
+        return { blockNumber: "0x64", transactionIndex: "0x2", status: "0x1", logs: [poolSwapLog(poolA)] };
+      }
+      if (method === "eth_getBlockByNumber") {
+        return {
+          number: "0x64",
+          parentHash: "0x" + "ef".repeat(32),
+          baseFeePerGas: "0x3b9aca00",
+          transactions: [
+            { hash: "0x" + "01".repeat(32), from: eoa1, to: poolOther },
+            { hash: "0x" + "02".repeat(32), from: eoa1, to: poolOther },
+            { hash: victimHash, from: eoa1, to: poolA },
+            { hash: "0x" + "03".repeat(32), from: owner, to: botvm }, // reverted at idx 3
+            { hash: ourTxHash, from: owner, to: botvm }, // succeeded at idx 4
+          ],
+        };
+      }
+      if (method === "eth_getBlockReceipts") {
+        return [
+          { transactionIndex: "0x0", status: "0x1", logs: [] },
+          { transactionIndex: "0x1", status: "0x1", logs: [] },
+          { transactionIndex: "0x2", status: "0x1", logs: [poolSwapLog(poolA)] },
+          { transactionIndex: "0x3", status: "0x0", logs: [] },
+          { transactionIndex: "0x4", status: "0x1", logs: [poolSwapLog(poolA)] },
+        ];
+      }
+      throw new Error(`unexpected rpc ${method}`);
+    },
+  });
+  assert.equal(weWonStage0.status, "WE_WON");
+  assert.equal(weWonStage0.winnerTxHash, ourTxHash);
+  assert.equal(weWonStage0.winnerTxIndex, 4);
+  const weWonSel = selectShadowArbitrageWinner({ stage0: weWonStage0, triagedCandidates: [] });
+  assert.equal(weWonSel.outcome, "WE_WON");
+  assert.equal(weWonSel.winnerTxHash, ourTxHash);
+
+  // 4. Shared-pool candidates: failed tx skipped, 0-log tx skipped, non-arb skipped, EXCLUDED skipped, closed-cycle arb chosen
+  const txRetail = "0x" + "31".repeat(32);
+  const txSandwich = "0x" + "32".repeat(32);
+  const txArbWin = "0x" + "33".repeat(32);
+  const candStage0 = await resolveShadowVictimWinner({
+    rpcUrl: "http://unused",
+    victimTxHash: victimHash,
+    shadowEdgeIds: [],
+    botvmAddress: botvm,
+    botvmOwner: owner,
+    rpcCall: async (method) => {
+      if (method === "eth_getTransactionReceipt") {
+        return {
+          blockNumber: "0x65",
+          transactionIndex: "0x1",
+          status: "0x1",
+          logs: [erc20TransferLog(WETH, eoa1, poolA, 1000n), poolSwapLog(poolA)],
+        };
+      }
+      if (method === "eth_getBlockByNumber") {
+        return {
+          number: "0x65",
+          parentHash: "0x" + "de".repeat(32),
+          baseFeePerGas: "0x77359400",
+          transactions: [
+            { hash: "0x" + "00".repeat(32), from: eoa1, to: poolOther },
+            { hash: victimHash, from: eoa1, to: poolA },
+            { hash: "0x" + "29".repeat(32), from: eoa1, to: poolA }, // idx 2: reverted -> skip
+            { hash: "0x" + "30".repeat(32), from: eoa1, to: poolA }, // idx 3: 0 logs -> skip
+            { hash: txRetail, from: eoa1, to: poolA }, // idx 4: non-arb touching poolA
+            { hash: txArbWin, from: eoa2, to: bot2 }, // idx 5: real arb touching poolA
+          ],
+        };
+      }
+      if (method === "eth_getBlockReceipts") {
+        return [
+          { transactionIndex: "0x0", status: "0x1", logs: [] },
+          { transactionIndex: "0x1", status: "0x1", logs: [erc20TransferLog(WETH, eoa1, poolA, 1000n), poolSwapLog(poolA)] },
+          { transactionIndex: "0x2", status: "0x0", logs: [poolSwapLog(poolA)] },
+          { transactionIndex: "0x3", status: "0x1", logs: [] },
+          { transactionIndex: "0x4", status: "0x1", logs: [poolSwapLog(poolA)] },
+          { transactionIndex: "0x5", status: "0x1", logs: [poolSwapLog(poolA)] },
+        ];
+      }
+      throw new Error(`unexpected rpc ${method}`);
+    },
+  });
+  assert.equal(candStage0.status, "CANDIDATES");
+  assert.equal(candStage0.baseFeePerGas, "2000000000");
+  assert.deepEqual(
+    candStage0.candidates.map((c) => c.txHash),
+    [txRetail, txArbWin],
+  );
+
+  const mkTriageRec = (overrides: Partial<CompetitorTriageRecord>): CompetitorTriageRecord => ({
+    schema: "competitor-triage/v1",
+    txHash: txRetail,
+    blockNumber: 101,
+    txIndex: 4,
+    txFrom: eoa1,
+    txTo: poolA,
+    strategyKind: "BACKRUN",
+    backrunSubkind: "BACKRUN_PRIMARY",
+    exclusionReason: null,
+    exclusionDetail: null,
+    victimTxHash: victimHash,
+    victimTxIndex: 1,
+    causalMethod: "resource-overlap-critical",
+    replayTargetBlock: 101,
+    prefixThroughIndex: 3,
+    prefixTxIndices: [1],
+    prefixMode: "sparse-edge-touch",
+    ethWethGrossWei: "10000",
+    coinbaseInternalBribeWei: "5000",
+    gasUsed: "150000",
+    baseFeeCostWei: "300000000000000",
+    priorityFeeCostWei: "1000",
+    profitMode: "ETH_WETH",
+    cycleClosed: true,
+    uncapturedCalls: [],
+    legs: [],
+    coverage: null,
+    ...overrides,
+  });
+
+  // Only non-arb candidate -> NO_BACKRUNNER_OBSERVED with pool_touched_by_non_arbitrage
+  const nonArbOnly = selectShadowArbitrageWinner({
+    stage0: candStage0,
+    triagedCandidates: [
+      mkTriageRec({ txHash: txRetail, cycleClosed: false }),
+      mkTriageRec({ txHash: txArbWin, txIndex: 5, txFrom: eoa2, txTo: bot2, strategyKind: "EXCLUDED", cycleClosed: true }),
+    ],
+  });
+  assert.equal(nonArbOnly.outcome, "NO_BACKRUNNER_OBSERVED");
+  assert.equal(nonArbOnly.reason, "pool_touched_by_non_arbitrage");
+
+  // Retail skipped, closed-cycle arb chosen
+  const compWon = selectShadowArbitrageWinner({
+    stage0: candStage0,
+    triagedCandidates: [
+      mkTriageRec({ txHash: txRetail, cycleClosed: false }),
+      mkTriageRec({ txHash: txArbWin, txIndex: 5, txFrom: eoa2, txTo: bot2, strategyKind: "BACKRUN", cycleClosed: true }),
+    ],
+  });
+  assert.equal(compWon.outcome, "COMPETITOR_WON");
+  assert.equal(compWon.winnerTxHash, txArbWin);
+  assert.equal(compWon.winnerTxIndex, 5);
+  assert.equal(compWon.competitorBot, bot2);
+  assert.equal(compWon.competitorEoa, eoa2);
+
+  // Also ensure candidate selection tolerates txSandwich when excluded
+  const exclStage0 = {
+    ...candStage0,
+    candidates: [
+      { txHash: txSandwich, txIndex: 4, txFrom: eoa1, txTo: bot2, matchedEdgeIds: [poolA] },
+      { txHash: txArbWin, txIndex: 5, txFrom: eoa2, txTo: bot2, matchedEdgeIds: [poolA] },
+    ],
+  };
+  const exclSkipped = selectShadowArbitrageWinner({
+    stage0: exclStage0,
+    triagedCandidates: [
+      mkTriageRec({ txHash: txSandwich, strategyKind: "EXCLUDED", cycleClosed: true }),
+      mkTriageRec({ txHash: txArbWin, txIndex: 5, txFrom: eoa2, txTo: bot2, strategyKind: "BACKRUN", cycleClosed: true }),
+    ],
+  });
+  assert.equal(exclSkipped.outcome, "COMPETITOR_WON");
+  assert.equal(exclSkipped.winnerTxHash, txArbWin);
+});
+
+test("classifyReceiptPhysicalPoolEdges classifies direct & extra touch edges, respects UniV4 poolId scoping, blocks unscoped fan-out, and skips WETH", async () => {
+  const root = await mkdtemp(join(tmpdir(), "facade-touch-classify-"));
+  try {
+    const poolDirect = "0x890f4e345b1daed0367a877a1612f86a1f86985f";
+    const poolExtra = "0x7777777777777777777777777777777777777777";
+    const v4Pid1 = "0x" + "11".repeat(32);
+    const v4Pid2 = "0x" + "22".repeat(32);
+    const V4_SWAP_TOPIC = "0x40e9cecb9f5f1f1c5b9c97dec2917b7ee92e57ba5563708daca94dd84ad7112f";
+    const UNKNOWN_TOPIC = "0x" + "de".repeat(32);
+
+    const makeEdge = (selector: string, poolAddress: string, tokenIn: string, tokenOut: string, poolId: string | null = null) => {
+      const poolNamespace = poolId ? "contract-pool-id" : null;
+      const base = { chainId: 1 as const, selector, poolAddress, poolNamespace, poolId, tokenIn, tokenInId: null, tokenOut, tokenOutId: null };
+      return { candidateInstanceKey: sqlDirectionId(base), ...base };
+    };
+
+    const eDirect = makeEdge("0x3df02124", poolDirect, USDC, USDT);
+    const eV4_1 = makeEdge("0x48c89491", UNIV4_POOL_MANAGER, WETH, USDC, v4Pid1);
+    const eV4_2 = makeEdge("0x48c89491", UNIV4_POOL_MANAGER, WETH, USDT, v4Pid2);
+    const eWeth = makeEdge("0x2e1a7d4d", WETH, WETH, "0x0000000000000000000000000000000000000000");
+
+    const edgesJsonl = [eDirect, eV4_1, eV4_2, eWeth].map((e) => JSON.stringify(e)).join("\n") + "\n";
+    const edgeBuf = Buffer.from(edgesJsonl, "utf8");
+    const edgeSha = createHash("sha256").update(edgeBuf).digest("hex");
+    const cutoffHash = "0x" + "ab".repeat(32);
+    await writeFile(join(root, "edges.jsonl"), edgeBuf);
+
+    const manifestBuf = Buffer.from(
+      JSON.stringify({
+        format: "ready-fixed-edges/v1",
+        edgeFile: "edges.jsonl",
+        edgeSha256: edgeSha,
+        cutoffHash,
+        fromBlock: 100,
+        toBlock: 105,
+        rows: 4,
+      }),
+      "utf8",
+    );
+    const manifestSha = createHash("sha256").update(manifestBuf).digest("hex");
+    await writeFile(join(root, "fixed-edge-manifest.json"), manifestBuf);
+
+    const flashMod = GENERATED_PRODUCTION_FAMILY_ENTRIES.find(
+      (e) => e.module.selectorFamilyModule.definition.selector === "0xe0232b42",
+    )!.module.selectorFamilyModule.definition as unknown as SelectorNativeFundingDefinition;
+    const flashInput = new Interface(["function flashLoan(address,uint256,bytes)"])
+      .encodeFunctionData("flashLoan", [WETH, 1_000_000n, "0x"])
+      .toLowerCase();
+    const binding = fundingBindingsFromCall(flashMod, 1, { target: MORPHO_BLUE, calldata: flashInput })[0]!;
+    const offerKey = selectorAssetOfferKey(selectorFundingInstanceKey(binding), { address: binding.asset });
+    const fundingBuf = Buffer.from(
+      JSON.stringify({
+        format: "sql-live-funding/v1",
+        chainId: 1,
+        window: { fromBlock: 100, toBlock: 105, headHash: cutoffHash },
+        sourceCoverage: {
+          transactions: "1",
+          distinctTx: "1",
+          firstBlock: 100,
+          lastBlock: 105,
+          head: cutoffHash,
+          activeHashes: 6,
+          missingTraces: "0",
+        },
+        rows: [
+          {
+            offerKey,
+            asset: WETH,
+            provider: MORPHO_BLUE,
+            selector: "0xe0232b42",
+            callback: "0x31f57072",
+            block_number: 102,
+            block_hash: "0x" + "cc".repeat(32),
+            tx_hash: "0x" + "dd".repeat(32),
+            transaction_index: 0,
+            trace_address: "0",
+            callback_path: "0,0",
+            input: flashInput,
+            observations: 1,
+          },
+        ],
+        failures: [],
+      }),
+      "utf8",
+    );
+    const fundingSha = createHash("sha256").update(fundingBuf).digest("hex");
+    await writeFile(join(root, "funding.json"), fundingBuf);
+
+    const readyPath = join(root, "sql-live-input.json");
+    await writeFile(
+      readyPath,
+      JSON.stringify({
+        format: "sql-live-input/v2",
+        chainId: 1,
+        swaps: {
+          manifest: "fixed-edge-manifest.json",
+          manifestSha256: manifestSha,
+          edgeSha256: edgeSha,
+          fromBlock: 100,
+          toBlock: 105,
+          cutoffHash,
+          rows: 4,
+        },
+        funding: { path: "funding.json", sha256: fundingSha },
+      }),
+    );
+
+    // Extra touch binding: log on poolExtra triggers eDirect
+    writeTouchBindingsTableAtomic({
+      filePath: join(root, "edge-touch-bindings.ndjson.gz"),
+      sourceEdgesSha256: edgeSha,
+      fromBlock: 100,
+      toBlock: 105,
+      edges: [eDirect, eV4_1, eV4_2, eWeth],
+      touchesByEdgeKey: new Map([
+        [
+          eDirect.candidateInstanceKey,
+          [{ poolAddress: poolExtra, poolId: null, activity: { on: ["log-emitter"], assets: [] } }],
+        ],
+      ]),
+      resourceKeysByEdgeKey: new Map(),
+    });
+
+    const source = { number: 105, hash: cutoffHash };
+
+    // 1. Direct pool log hits only eDirect
+    const directHits = await classifyReceiptPhysicalPoolEdges({
+      readyInputPath: readyPath,
+      source,
+      logs: [poolSwapLog(poolDirect)],
+    });
+    assert.deepEqual(directHits, [eDirect.candidateInstanceKey]);
+
+    // 2. Scoped UniV4 Swap log hits ONLY v4Pid1, not v4Pid2
+    const v4SwapData = AbiCoder.defaultAbiCoder().encode(
+      ["int128", "int128", "uint160", "uint128", "int24", "uint24"],
+      [-1000n, 2000n, 1n << 96n, 1_000_000n, 0, 3000],
+    );
+    const v4Hits = await classifyReceiptPhysicalPoolEdges({
+      readyInputPath: readyPath,
+      source,
+      logs: [{ address: UNIV4_POOL_MANAGER, topics: [V4_SWAP_TOPIC, v4Pid1, padTopicAddr(poolDirect)], data: v4SwapData }],
+    });
+    assert.deepEqual(v4Hits, [eV4_1.candidateInstanceKey]);
+
+    // 3. Unscoped UniV4 log (unknown topic0) respects fallbackLegIds -> MUST NOT fan out!
+    const unscopedV4Hits = await classifyReceiptPhysicalPoolEdges({
+      readyInputPath: readyPath,
+      source,
+      logs: [{ address: UNIV4_POOL_MANAGER, topics: [UNKNOWN_TOPIC], data: "0x" }],
+    });
+    assert.deepEqual(unscopedV4Hits, []);
+
+    // 4. Extra touch binding hits eDirect when poolExtra emits a log
+    const extraHits = await classifyReceiptPhysicalPoolEdges({
+      readyInputPath: readyPath,
+      source,
+      logs: [poolSwapLog(poolExtra)],
+    });
+    assert.deepEqual(extraHits, [eDirect.candidateInstanceKey]);
+
+    // 5. Canonical WETH wrap/unwrap log is excluded by isNonPriceImpactEdge
+    const wethHits = await classifyReceiptPhysicalPoolEdges({
+      readyInputPath: readyPath,
+      source,
+      logs: [{ address: WETH, topics: ["0x7fcf532c15f0a6db0bd6d0e038bea71d30d808c7d98cb3bf7268a95bf5081b65"], data: "0x01" }],
+    });
+    assert.deepEqual(wethHits, []);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("liveLaneForRecord uses BACKRUN_ENABLED and parseBackrunReplaySummary tolerates missing/empty waves & diagnostics", () => {
+  const baseRec = {
+    schema: "competitor-triage/v1",
+    txHash: "0x" + "11".repeat(32),
+    blockNumber: 100,
+    txIndex: 1,
+    txFrom: "0x" + "22".repeat(20),
+    txTo: "0x" + "33".repeat(20),
+    backrunSubkind: "BACKRUN_PRIMARY",
+    exclusionReason: null,
+    exclusionDetail: null,
+    victimTxHash: null,
+    victimTxIndex: null,
+    causalMethod: "top-of-block",
+    replayTargetBlock: 100,
+    prefixThroughIndex: null,
+    prefixTxIndices: null,
+    prefixMode: "none",
+    ethWethGrossWei: "0",
+    coinbaseInternalBribeWei: "0",
+    gasUsed: "0",
+    baseFeeCostWei: "0",
+    priorityFeeCostWei: "0",
+    profitMode: "ETH_WETH",
+    cycleClosed: true,
+    uncapturedCalls: [],
+    legs: [],
+    coverage: null,
+  } as const;
+
+  assert.equal(liveLaneForRecord({ ...baseRec, strategyKind: "BACKRUN" }), "BACKRUN_ENABLED");
+  assert.equal(liveLaneForRecord({ ...baseRec, strategyKind: "BLOCKSCAN" }), "BLOCKSCAN_ENABLED");
+  assert.equal(liveLaneForRecord({ ...baseRec, strategyKind: "EXCLUDED" }), "EXCLUDED");
+
+  const noWavesNoDiag = parseBackrunReplaySummary(
+    { report: { outcome: "no_impacted_pools" } },
+    "/tmp/run-1",
+  );
+  assert.equal(noWavesNoDiag.outcome, "no_impacted_pools");
+  assert.equal(noWavesNoDiag.bestSimGrossWei, "0");
+  assert.equal(noWavesNoDiag.bestSubmittedNetEvWei, "0");
+  assert.equal(noWavesNoDiag.simPositiveCount, 0);
+
+  const diagOnly = parseBackrunReplaySummary(
+    { report: { outcome: "net_profit_below_threshold", diagnostics: { bestGrossWeth: "12345" } }, waves: [] },
+    "/tmp/run-2",
+  );
+  assert.equal(diagOnly.outcome, "net_profit_below_threshold");
+  assert.equal(diagOnly.bestSimGrossWei, "12345");
+  assert.equal(diagOnly.simPositiveCount, 1);
+
+  const withWaves = parseBackrunReplaySummary(
+    {
+      report: { outcome: "profitable_opportunity" },
+      waves: [
+        { wave: 1, expectedGrossProfitWeth: "5000", expectedNetProfitWei: "300" },
+        { wave: 2, expectedGrossProfitWeth: "9000", expectedNetProfitWei: "700" },
+      ],
+    },
+    "/tmp/run-3",
+  );
+  assert.equal(withWaves.outcome, "profitable_opportunity");
+  assert.equal(withWaves.bestSimGrossWei, "9000");
+  assert.equal(withWaves.bestSubmittedNetEvWei, "700");
+  assert.equal(withWaves.simPositiveCount, 2);
 });

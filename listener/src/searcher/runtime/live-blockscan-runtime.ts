@@ -142,7 +142,9 @@ import {
   readRetainedBlockTouchedStateKeys,
   type BlockTouchedProvider,
   type BlockTouchedReadOptions,
+  type BlockTouchedStateKeyResolver,
 } from "../blockscan-touched-state.js";
+import { classifyVictimLogs, type ObservedLogLike } from "../backrun/victim-touch.js";
 import { BlockScanTraceShadow } from "../blockscan-trace-shadow.js";
 import {
   createWorkerBlockScanShadowTraceReader,
@@ -242,7 +244,9 @@ import {
 } from "../solver/final-verify-gate.js";
 import { AnvilSolver, type ResolvedPlan } from "../solver/solver.js";
 import { createSolverExecutionInputRecorder } from "../solver-execution-input-recorder.js";
-import { initializeSqlLiveProducer } from "../sql-live-intake.js";
+import { initializeSqlLiveProducer, resolveVerifiedTouchBindingsFromEnvOrReceipt } from "../sql-live-intake.js";
+import type { LoadedTouchBindingsTable } from "../parquet-edge-touch-bindings.js";
+import { buildSqlPoolLegResolver } from "../sql-pool-leg-resolver.js";
 import { isCapableSqlSourceTemplateLeg, isEnabledSqlExecutionLeg } from "../sql-execution-selectors.js";
 import { buildSqlEdgeLiveProducer, sqlSelectorModules } from "../sql-edge-live-producer.js";
 import type { SqlPriceEdge } from "../sql-edge-price-index.js";
@@ -5245,6 +5249,8 @@ interface CachedSqlTablesSummary {
   readonly edgesByPoolSelector: Map<string, readonly SqlPriceEdge[]>;
   readonly edgesByPool: Map<string, readonly SqlPriceEdge[]>;
   readonly fundingAssetsLower: ReadonlySet<string>;
+  readonly nonPriceImpactEdgeIds: ReadonlySet<string>;
+  readonly getTouchResolver: () => BlockTouchedStateKeyResolver;
 }
 
 interface CachedContinuationSummary {
@@ -5275,8 +5281,13 @@ async function loadCachedSqlTablesSummary(readyInputPath: string): Promise<Cache
       const loaded = await loadLiveSqlTables(resolved, sha);
       const edgesByPoolSelector = new Map<string, SqlPriceEdge[]>();
       const edgesByPool = new Map<string, SqlPriceEdge[]>();
+      const wethLower = ADDR.WETH.toLowerCase();
+      const nonPriceImpactEdgeIds = new Set<string>();
       for (const edge of loaded.edges) {
         const poolLower = edge.poolAddress.toLowerCase();
+        if (poolLower === wethLower) {
+          nonPriceImpactEdgeIds.add(edge.candidateInstanceKey);
+        }
         const selectorLower = edge.selector.toLowerCase();
         const key = `${poolLower}:${selectorLower}`;
         const list = edgesByPoolSelector.get(key);
@@ -5294,6 +5305,37 @@ async function loadCachedSqlTablesSummary(readyInputPath: string): Promise<Cache
           else edgesByPool.set(poolLower, [edge]);
         }
       }
+      let touchBindings: LoadedTouchBindingsTable | undefined;
+      try {
+        touchBindings = resolveVerifiedTouchBindingsFromEnvOrReceipt({
+          sqlInputPath: resolved,
+          enforceTouchBindings: false,
+          enforceSourceEdgesSha256: loaded.manifest.edgeSha256,
+        });
+      } catch {
+        try {
+          touchBindings = resolveVerifiedTouchBindingsFromEnvOrReceipt({
+            env: {},
+            sqlInputPath: resolved,
+            enforceTouchBindings: false,
+            enforceSourceEdgesSha256: loaded.manifest.edgeSha256,
+          });
+        } catch {
+          touchBindings = undefined;
+        }
+      }
+      let cachedResolver: BlockTouchedStateKeyResolver | undefined;
+      let rawEdges: readonly SqlPriceEdge[] | undefined = loaded.edges;
+      const getTouchResolver = (): BlockTouchedStateKeyResolver => {
+        if (!cachedResolver) {
+          cachedResolver = buildSqlPoolLegResolver({
+            edges: rawEdges ?? [],
+            touchBindings,
+          }).resolver;
+          rawEdges = undefined;
+        }
+        return cachedResolver;
+      };
       const fundingAssetsLower = new Set<string>(
         loaded.fundingAssets.map((f) => f.asset.toLowerCase()),
       );
@@ -5303,6 +5345,8 @@ async function loadCachedSqlTablesSummary(readyInputPath: string): Promise<Cache
         edgesByPoolSelector,
         edgesByPool,
         fundingAssetsLower,
+        nonPriceImpactEdgeIds,
+        getTouchResolver,
       };
     })();
     pending.catch(() => staticSqlTableCache.delete(cacheKey));
@@ -5557,4 +5601,27 @@ export async function inspectStaticRouteCoverage(
     continuationSourceBlock: contSummary?.sourceBlock ?? null,
     legs: Object.freeze(results),
   });
+}
+
+/**
+ * Pure read-only narrow facade classifying receipt logs into physical Ready edge IDs
+ * using the live `#poolLegs` + `#extraSqlPoolLegs` touch resolver (respecting
+ * `fallbackLegIds` so unscoped singleton managers never fan out).
+ */
+export async function classifyReceiptPhysicalPoolEdges(input: {
+  readonly readyInputPath?: string;
+  readonly source: { readonly number: number; readonly hash: string };
+  readonly logs: readonly ObservedLogLike[];
+}): Promise<readonly string[]> {
+  if (!input.readyInputPath || !existsSync(input.readyInputPath)) {
+    return Object.freeze([]);
+  }
+  const readySummary = await loadCachedSqlTablesSummary(input.readyInputPath);
+  return classifyVictimLogs({
+    resolver: readySummary.getTouchResolver(),
+    source: input.source,
+    logs: input.logs,
+    isRoutable: () => true,
+    isNonPriceImpactEdge: (id) => readySummary.nonPriceImpactEdgeIds.has(id),
+  }).directPhysicalEdgeIds;
 }

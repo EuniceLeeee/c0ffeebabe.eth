@@ -1003,82 +1003,98 @@ test("MevBlockerExecutor enforces live safety gates, EV floor, replacementUuid u
   );
 
   const testWallet = ethers.Wallet.createRandom();
+  const liveShadowDir = mkdtempSync(join(tmpdir(), "live-shadow-fields-"));
+  const liveShadowPath = join(liveShadowDir, "backrun-shadow.jsonl");
   const liveExec = new MevBlockerExecutor({
     transport,
     dryRun: false,
     allowLiveSubmission: true,
     signerPrivateKey: testWallet.privateKey,
     executorAddress: EXECUTOR,
+    shadowLogPath: liveShadowPath,
     minNetProfitWei: 1_000_000_000_000_000n, // 0.001 ETH
   });
 
-  const victimHash = "0x" + "55".repeat(32);
-  const rawTx = "0x02f8700101843b9aca00843b9aca008252089411111111111111111111111111111111111111118080c080a0" + "11".repeat(32) + "a0" + "22".repeat(32);
+  try {
+    const victimHash = "0x" + "55".repeat(32);
+    const rawTx = "0x02f8700101843b9aca00843b9aca008252089411111111111111111111111111111111111111118080c080a0" + "11".repeat(32) + "a0" + "22".repeat(32);
 
-  // Rejects netProfit below minNetProfitWei
-  const lowNet = await liveExec.submitBackrun({
-    victimTxHash: victimHash,
-    signedBackrunRawTx: rawTx,
-    targetBlock: 26_591_001,
-    replacementUuid: `${victimHash}:26591001`,
-    expectedGrossProfitWeth: 5_000_000_000_000_000n,
-    expectedBaseGasCostWei: 100_000_000_000_000n,
-    coinbaseBidWei: 4_500_000_000_000_000n,
-    expectedNetProfitWei: 400_000_000_000_000n, // < 0.001 ETH
-    gasUsed: 250_000n,
-    edgeIds: ["poolA:weth->usdc", "poolB:usdc->weth"],
-    amountInWeth: 10n ** 18n,
-    wave: 1,
-    evalMs: 85,
-  });
-  assert.equal(lowNet.accepted, false);
-  assert.equal(lowNet.rejectedReason, "net_profit_below_min_threshold");
-  assert.equal(sent.length, 0);
+    // Rejects netProfit below minNetProfitWei
+    const lowNet = await liveExec.submitBackrun({
+      victimTxHash: victimHash,
+      signedBackrunRawTx: rawTx,
+      targetBlock: 26_591_001,
+      replacementUuid: `${victimHash}:26591001`,
+      expectedGrossProfitWeth: 5_000_000_000_000_000n,
+      expectedBaseGasCostWei: 100_000_000_000_000n,
+      coinbaseBidWei: 4_500_000_000_000_000n,
+      expectedNetProfitWei: 400_000_000_000_000n, // < 0.001 ETH
+      gasUsed: 250_000n,
+      edgeIds: ["poolA:weth->usdc", "poolB:usdc->weth"],
+      amountInWeth: 10n ** 18n,
+      wave: 1,
+      evalMs: 85,
+    });
+    assert.equal(lowNet.accepted, false);
+    assert.equal(lowNet.rejectedReason, "net_profit_below_min_threshold");
+    assert.equal(sent.length, 0);
 
-  // Accepts Wave 1 profitable bid
-  const ok1 = await liveExec.submitBackrun({
-    victimTxHash: victimHash,
-    signedBackrunRawTx: rawTx,
-    targetBlock: 26_591_001,
-    replacementUuid: `${victimHash}:26591001`,
-    expectedGrossProfitWeth: 20_000_000_000_000_000n,
-    expectedBaseGasCostWei: 100_000_000_000_000n,
-    coinbaseBidWei: 17_000_000_000_000_000n,
-    expectedNetProfitWei: 2_900_000_000_000_000n,
-    gasUsed: 250_000n,
-    edgeIds: ["poolA:weth->usdc", "poolB:usdc->weth"],
-    amountInWeth: 10n ** 18n,
-    wave: 1,
-    evalMs: 88,
-  });
-  assert.equal(ok1.accepted, true);
-  assert.equal(sent.length, 1);
-  assert.equal(sent[0]!.blockNumber, 26_591_001);
-  assert.equal(sent[0]!.txs[0], victimHash);
+    // Accepts Wave 1 profitable bid and writes complete shadow fields (matching dry-run)
+    const ok1 = await liveExec.submitBackrun({
+      victimTxHash: victimHash,
+      signedBackrunRawTx: rawTx,
+      targetBlock: 26_591_001,
+      replacementUuid: `${victimHash}:26591001`,
+      expectedGrossProfitWeth: 20_000_000_000_000_000n,
+      expectedBaseGasCostWei: 100_000_000_000_000n,
+      coinbaseBidWei: 17_000_000_000_000_000n,
+      expectedNetProfitWei: 2_900_000_000_000_000n,
+      gasUsed: 250_000n,
+      edgeIds: ["poolA:weth->usdc", "poolB:usdc->weth"],
+      amountInWeth: 10n ** 18n,
+      wave: 1,
+      evalMs: 88,
+    });
+    assert.equal(ok1.accepted, true);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0]!.blockNumber, 26_591_001);
+    assert.equal(sent[0]!.txs[0], victimHash);
 
-  // Rejects non-improving Wave 2 replacement bid
-  const nonImproving = await liveExec.submitBackrun({
-    victimTxHash: victimHash,
-    signedBackrunRawTx: rawTx,
-    targetBlock: 26_591_001,
-    replacementUuid: `${victimHash}:26591001`,
-    expectedGrossProfitWeth: 20_000_000_000_000_000n,
-    expectedBaseGasCostWei: 100_000_000_000_000n,
-    coinbaseBidWei: 17_000_000_000_000_000n, // equal, not higher!
-    expectedNetProfitWei: 2_900_000_000_000_000n,
-    gasUsed: 250_000n,
-    edgeIds: ["poolA:weth->usdc", "poolB:usdc->weth"],
-    amountInWeth: 10n ** 18n,
-    wave: 2,
-    evalMs: 110,
-  });
-  assert.equal(nonImproving.accepted, false);
-  assert.equal(nonImproving.rejectedReason, "non_improving_replacement_bid");
+    const shadowRows = readFileSync(liveShadowPath, "utf8").trim().split("\n");
+    assert.equal(shadowRows.length, 1);
+    const liveRow = JSON.parse(shadowRows[0]!) as Record<string, unknown>;
+    assert.equal(liveRow.mode, "live");
+    assert.equal(liveRow.amountInWeth, (10n ** 18n).toString());
+    assert.equal(liveRow.baseGasCostWei, "100000000000000");
+    assert.equal(liveRow.hops, 2);
+    assert.deepEqual(liveRow.edgeIds, ["poolA:weth->usdc", "poolB:usdc->weth"]);
 
-  // Cancels expired bundle when head advances to 26_591_001
-  const cancelledCount = await liveExec.cancelExpiredBundles(26_591_001);
-  assert.equal(cancelledCount, 1);
-  assert.deepEqual(cancelled, [`${victimHash}:26591001`]);
+    // Rejects non-improving Wave 2 replacement bid
+    const nonImproving = await liveExec.submitBackrun({
+      victimTxHash: victimHash,
+      signedBackrunRawTx: rawTx,
+      targetBlock: 26_591_001,
+      replacementUuid: `${victimHash}:26591001`,
+      expectedGrossProfitWeth: 20_000_000_000_000_000n,
+      expectedBaseGasCostWei: 100_000_000_000_000n,
+      coinbaseBidWei: 17_000_000_000_000_000n, // equal, not higher!
+      expectedNetProfitWei: 2_900_000_000_000_000n,
+      gasUsed: 250_000n,
+      edgeIds: ["poolA:weth->usdc", "poolB:usdc->weth"],
+      amountInWeth: 10n ** 18n,
+      wave: 2,
+      evalMs: 110,
+    });
+    assert.equal(nonImproving.accepted, false);
+    assert.equal(nonImproving.rejectedReason, "non_improving_replacement_bid");
+
+    // Cancels expired bundle when head advances to 26_591_001
+    const cancelledCount = await liveExec.cancelExpiredBundles(26_591_001);
+    assert.equal(cancelledCount, 1);
+    assert.deepEqual(cancelled, [`${victimHash}:26591001`]);
+  } finally {
+    rmSync(liveShadowDir, { recursive: true, force: true });
+  }
 });
 
 function makeEdge(input: {
