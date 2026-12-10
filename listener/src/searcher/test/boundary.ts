@@ -515,6 +515,23 @@ function main(): void {
       }
     }
 
+    // Unified backrun: one runtime. No parallel OFA stack, private price
+    // checkpoints/IPC, or MEV Blocker endpoints outside the IO modules.
+    if (/(?:^|\/)ofa\//.test(rel) || /from\s+"[^"]*\/ofa\//.test(text) || text.includes("ofa-backrun-cli")) {
+      failures.push(`[unified-backrun] ${rel}: the OFA side stack is retired; use src/searcher/backrun/ on the BlockScan runtime`);
+    }
+    if (text.includes("SEARCHER_OFA_PRICE_IPC_PATH") || text.includes("ofa-price-checkpoint")) {
+      failures.push(`[unified-backrun] ${rel}: private backrun price IPC/checkpoint is retired; prices come from the BlockScan runtime`);
+    }
+    if (
+      text.includes("searchers.mevblocker.io") &&
+      !rel.startsWith("src/searcher/orderflow/") &&
+      !rel.startsWith("src/searcher/execution/") &&
+      !rel.startsWith("src/searcher/test/")
+    ) {
+      failures.push(`[unified-backrun] ${rel}: MEV Blocker endpoints belong to orderflow/ (source) and execution/ (channel) only`);
+    }
+
     if (rel === "src/searcher/test/protocol-acceptance-test.ts") {
       for (const callToken of FORBIDDEN_LIVE_PRICING_REIMPL_CALLS_IN_ACCEPTANCE) {
         if (text.includes(callToken)) {
