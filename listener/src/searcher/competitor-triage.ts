@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { prepareGzipJsonRpcFetchInit } from "../shared/rpc/gzip-json-rpc-provider.js";
 import { getOrCreateLiveTxEdgeExtractor } from "./analyze-address-live-coverage.js";
 import {
   inspectStaticRouteCoverage,
@@ -785,12 +786,16 @@ export function extractCompetitorProtocolLegs(
 
 async function callJsonRpc(rpcUrl: string, method: string, params: unknown[]): Promise<any> {
   let lastErr: unknown;
+  const prepared = prepareGzipJsonRpcFetchInit(
+    rpcUrl,
+    JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+  );
   for (let attempt = 1; attempt <= 4; attempt++) {
     try {
       const res = await fetch(rpcUrl, {
         method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+        headers: prepared.headers,
+        body: prepared.body,
         signal: AbortSignal.timeout(60_000),
       });
       if (res.status === 429 || res.status >= 500) {
@@ -857,8 +862,14 @@ export async function fetchCompetitorTxHashes(input: {
   const blockCache = input.blockCache ?? new Map<number, BlockRpcCacheEntry>();
   const fromBlockHex =
     input.minBlock !== undefined ? `0x${Math.max(0, input.minBlock).toString(16)}` : "0x0";
-  const toBlockHex =
-    input.maxBlock !== undefined ? `0x${Math.max(0, input.maxBlock).toString(16)}` : "latest";
+  let toBlockHex = "latest";
+  if (input.maxBlock !== undefined) {
+    const latestHex = await callJsonRpc(input.rpcUrl, "eth_blockNumber", []);
+    const latestBlock = typeof latestHex === "string" ? Number(BigInt(latestHex)) : null;
+    if (latestBlock === null || input.maxBlock < latestBlock) {
+      toBlockHex = `0x${Math.max(0, input.maxBlock).toString(16)}`;
+    }
+  }
 
   const collectForSide = async (sideKey: "fromAddress" | "toAddress", maxScan: number): Promise<Map<string, number>> => {
     const hashes = new Map<string, number>();

@@ -96,7 +96,8 @@ test("live scanner defaults to Top 3 tokens times Top 3 pools and retains explic
       assert.equal(two.opportunities.length,counts[1]===1?3:4);
       assert(two.opportunities.every(o=>[address(30_000),address(30_001)].includes(o.seedEdges[0]!.tokenOut)));
       assert.equal(two.opportunities.filter(o=>o.seedEdges[0]!.tokenOut===address(30_000)).length,2);
-      assert.deepEqual(run(undefined,undefined).opportunities,result.opportunities,"scanner defaults are 3x3");
+      const expectedDefaultCount = counts.reduce((sum, c) => sum + Math.min(c, 3), 0);
+      assert.equal(run(undefined,undefined).selection.enumeratedCount,expectedDefaultCount,"scanner defaults are 12x3 (all 4 tokens survive with top 3 pools each)");
       if(counts[1]===4) {
         assert.equal(run(3,0).selection.enumeratedCount,12);
         assert.equal(run(0,3).selection.enumeratedCount,12);

@@ -1,0 +1,91 @@
+{
+  "format": "selector-program/v1",
+  "id": "clear-withdraw-single-asset",
+  "directOutput": true,
+  "protectedAddresses": [
+    "$target",
+    "$route.tokenIn",
+    "$route.tokenOut"
+  ],
+  "steps": [
+    {
+      "id": "withdrawSingleAsset",
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "verifyAllowance": true,
+        "when": {
+          "op": "not",
+          "args": [
+            {
+              "op": "sameAddress",
+              "args": [
+                "$route.tokenIn",
+                "$target"
+              ]
+            }
+          ]
+        }
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function withdrawSingleAsset(address, uint256, address, uint256) returns (uint256)",
+        "args": [
+          "$route.tokenOut",
+          {
+            "runtime": "amountIn"
+          },
+          "$recipient",
+          "$minAmountOut"
+        ],
+        "save": {
+          "amountOut": 0
+        },
+        "checks": [
+          {
+            "left": {
+              "runtime": "amountOut"
+            },
+            "operator": "gte",
+            "right": 1
+          }
+        ]
+      }
+    }
+  ],
+  "effects": [
+    {
+      "kind": "debit",
+      "token": "$route.tokenIn",
+      "account": "$executor",
+      "equals": {
+        "runtime": "amountIn"
+      }
+    },
+    {
+      "kind": "credit",
+      "token": "$route.tokenOut",
+      "account": "$recipient",
+      "equals": {
+        "runtime": "amountOut"
+      },
+      "minimum": "$minAmountOut"
+    },
+    {
+      "kind": "unchanged-token",
+      "token": "$route.tokenIn",
+      "account": "$recipient",
+      "when": "$externalRecipient"
+    },
+    {
+      "kind": "unchanged-token",
+      "token": "$route.tokenOut",
+      "account": "$executor",
+      "when": "$externalRecipient"
+    },
+    {
+      "kind": "unchanged-native"
+    }
+  ]
+}

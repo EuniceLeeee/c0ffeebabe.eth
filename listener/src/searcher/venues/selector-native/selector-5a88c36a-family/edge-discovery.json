@@ -1,0 +1,73 @@
+{
+  "type": "vaultMintBurn",
+  "source": {
+    "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+    "inputs": [
+      "0x5a88c36a",
+      "0x23b872dd",
+      "0xa9059cbb"
+    ],
+    "outputs": [
+      "0x5a88c36a"
+    ],
+    "event": {
+      "topic0": "0x13b4c6f64049d1eae41cd5631d598c6ea8b3cedfc80dbeee7b3ec82993e95414",
+      "topicCount": 4,
+      "dataWords": 3,
+      "addrFields": {
+        "caller": {
+          "ref": "topic1",
+          "allowZero": true
+        },
+        "receiver": {
+          "ref": "topic2",
+          "allowZero": true
+        },
+        "asset": {
+          "ref": "topic3",
+          "notTarget": true
+        }
+      },
+      "uintFields": {
+        "lpBurned": "data0",
+        "amountOut": "data2"
+      }
+    },
+    "settlement": {
+      "in": {
+        "scope": "subtree",
+        "tiers": [
+          {
+            "forbidZeroEmitter": false,
+            "token": "$target",
+            "from": "$caller",
+            "to": "$zero",
+            "amount": "$lpBurned",
+            "pick": "last"
+          },
+          {
+            "forbidZeroEmitter": false,
+            "token": "$target",
+            "to": "$zero",
+            "amount": "$lpBurned",
+            "pick": "first"
+          }
+        ]
+      },
+      "out": {
+        "scope": "subtree",
+        "tiers": [
+          {
+            "forbidZeroEmitter": false,
+            "token": "$asset",
+            "from": "$target",
+            "to": "$receiver",
+            "amount": "$amountOut",
+            "pick": "last"
+          }
+        ]
+      }
+    },
+    "evidence": "clear-withdraw-single-asset"
+  }
+}

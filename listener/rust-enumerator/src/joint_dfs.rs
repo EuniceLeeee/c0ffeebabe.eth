@@ -12,8 +12,9 @@ use num_bigint::BigUint;
 
 use super::{
     above_spread, deadline_expired, integer_bytes, positive, route_key_bytes,
-    CompactJointDeltaInput, CompactJointInput, Cycle, EnumerationInput, EnumerationStats,
-    ScratchBudget, WorkerStatus, CANCELLED_ERROR, CYCLE_BATCH_BYTES, MAX_SAFE_INTEGER,
+    CompactJointDeltaInput, CompactJointInput, CompactJointOverlayInput, Cycle, EnumerationInput,
+    EnumerationStats, ScratchBudget, WorkerStatus, CANCELLED_ERROR, CYCLE_BATCH_BYTES,
+    MAX_SAFE_INTEGER,
 };
 
 const NUM_MEMO_MAX_ENTRIES: usize = 131_072;
@@ -491,11 +492,25 @@ fn select_top_hop_tokens(
     (fwd, rev, fwd_n, rev_n)
 }
 
+struct TokenAdjOverride {
+    steps: Vec<CsrStep>,
+    val_float: Vec<f64>,
+    val_exact: Vec<u8>,
+}
+
+struct GraphOverlay<'a> {
+    edges: FxHashMap<usize, JointEdge>,
+    bigint_words: &'a [u32],
+    outgoing_override: FxHashMap<usize, TokenAdjOverride>,
+    incoming_override: FxHashMap<usize, TokenAdjOverride>,
+}
+
 struct JointGraph<'a> {
     edges: &'a [JointEdge],
     bigint_words: &'a [u32],
     outgoing: &'a CsrAdj,
     incoming: &'a CsrAdj,
+    overlay: Option<&'a GraphOverlay<'a>>,
     anchors: Vec<Vec<JointSeed>>,
     can_start: Vec<bool>,
     max_hops: usize,
@@ -510,6 +525,53 @@ struct JointGraph<'a> {
     pools_len: usize,
     tokens_len: usize,
     deadline_at_ms: f64,
+}
+
+impl<'a> JointGraph<'a> {
+    #[inline(always)]
+    fn edge(&self, id: usize) -> &JointEdge {
+        if let Some(ov) = self.overlay {
+            if let Some(e) = ov.edges.get(&id) {
+                return e;
+            }
+        }
+        &self.edges[id]
+    }
+
+    #[inline(always)]
+    fn edge_and_words(&self, id: usize) -> (&JointEdge, &[u32]) {
+        if let Some(ov) = self.overlay {
+            if let Some(e) = ov.edges.get(&id) {
+                return (e, ov.bigint_words);
+            }
+        }
+        (&self.edges[id], self.bigint_words)
+    }
+
+    #[inline(always)]
+    fn adj_slices(&self, reverse: bool, tok: usize) -> (&[CsrStep], &[f64], &[u8]) {
+        if let Some(ov) = self.overlay {
+            let map = if reverse {
+                &ov.incoming_override
+            } else {
+                &ov.outgoing_override
+            };
+            if let Some(overridden) = map.get(&tok) {
+                return (
+                    &overridden.steps,
+                    &overridden.val_float,
+                    &overridden.val_exact,
+                );
+            }
+        }
+        let adj = if reverse { self.incoming } else { self.outgoing };
+        let range = adj.range(tok);
+        (
+            &adj.steps[range.clone()],
+            &adj.val_float[range.clone()],
+            &adj.val_exact[range],
+        )
+    }
 }
 
 #[derive(Default, Clone)]
@@ -774,17 +836,17 @@ fn exact_prefix_pruned(graph: &JointGraph<'_>, left: &[usize], right: &[usize]) 
     let mut vn = BigUint::from(1u32);
     let mut vd = BigUint::from(1u32);
     for &id in left {
-        let e = &graph.edges[id];
+        let (e, words) = graph.edge_and_words(id);
         if e.has_value {
-            vn *= e.val_n.load(graph.bigint_words);
-            vd *= e.val_d.load(graph.bigint_words);
+            vn *= e.val_n.load(words);
+            vd *= e.val_d.load(words);
         }
     }
     for &id in right {
-        let e = &graph.edges[id];
+        let (e, words) = graph.edge_and_words(id);
         if e.has_value {
-            vn *= e.val_n.load(graph.bigint_words);
-            vd *= e.val_d.load(graph.bigint_words);
+            vn *= e.val_n.load(words);
+            vd *= e.val_d.load(words);
         }
     }
     &vn * 10_000u32 < &vd * &graph.prefix_floor
@@ -808,7 +870,7 @@ where
     let mut q_exact = false;
     for &id in &state.left {
         state.path_buf.push(id);
-        let e = &graph.edges[id];
+        let e = graph.edge(id);
         q_float *= e.quote_float;
         if e.quote_exact_only {
             q_exact = true;
@@ -816,7 +878,7 @@ where
     }
     for &id in state.right.iter().rev() {
         state.path_buf.push(id);
-        let e = &graph.edges[id];
+        let e = graph.edge(id);
         q_float *= e.quote_float;
         if e.quote_exact_only {
             q_exact = true;
@@ -832,9 +894,9 @@ where
     let mut n = BigUint::from(1u32);
     let mut d = BigUint::from(1u32);
     for &id in &state.path_buf {
-        let e = &graph.edges[id];
-        n *= e.rate_n.load(graph.bigint_words);
-        d *= e.rate_d.load(graph.bigint_words);
+        let (e, words) = graph.edge_and_words(id);
+        n *= e.rate_n.load(words);
+        d *= e.rate_d.load(words);
     }
     if !above_spread(&n, &d, &graph.threshold) {
         return Ok(());
@@ -843,7 +905,7 @@ where
         if check_expired(stats, graph.deadline_at_ms, cancelled) {
             return Ok(());
         }
-        if !graph.can_start[graph.edges[state.path_buf[start]].from as usize] {
+        if !graph.can_start[graph.edge(state.path_buf[start]).from as usize] {
             continue;
         }
         state.rotated_buf.clear();
@@ -960,14 +1022,12 @@ where
             if stats.deadline_hit {
                 return Ok(());
             }
-            let (adj, root_tok, target_tok) = if reverse {
-                (graph.incoming, right_token, left_token as u32)
+            let (root_tok, target_tok) = if reverse {
+                (right_token, left_token as u32)
             } else {
-                (graph.outgoing, left_token, right_token as u32)
+                (left_token, right_token as u32)
             };
-            let range = adj.range(root_tok);
-            let steps = &adj.steps[range.clone()];
-            let base_idx = range.start;
+            let (steps, adj_val_float, adj_val_exact) = graph.adj_slices(reverse, root_tok);
             for (offset, step) in steps.iter().enumerate() {
                 let prev_expanded = stats.expanded;
                 stats.expanded += 1;
@@ -996,8 +1056,8 @@ where
                     state.left.push(id);
                 }
                 let pruned = if graph.prefix_pruning_enabled {
-                    let nf = val_float * adj.val_float[base_idx + offset];
-                    let ne = val_exact || adj.val_exact[base_idx + offset] != 0;
+                    let nf = val_float * adj_val_float[offset];
+                    let ne = val_exact || adj_val_exact[offset] != 0;
                     if !ne && nf.is_finite() && nf > 0.0 {
                         let scaled = nf * 10_000.0;
                         scaled < graph.prefix_reject_bound
@@ -1037,14 +1097,12 @@ where
         if stats.deadline_hit {
             return Ok(());
         }
-        let (adj, root_tok, target_tok) = if reverse {
-            (graph.incoming, right_token, left_token as u32)
+        let (root_tok, target_tok) = if reverse {
+            (right_token, left_token as u32)
         } else {
-            (graph.outgoing, left_token, right_token as u32)
+            (left_token, right_token as u32)
         };
-        let range = adj.range(root_tok);
-        let steps = &adj.steps[range.clone()];
-        let base_idx = range.start;
+        let (steps, adj_val_float, adj_val_exact) = graph.adj_slices(reverse, root_tok);
         for (offset, step) in steps.iter().enumerate() {
             let prev_expanded = stats.expanded;
             stats.expanded += 1;
@@ -1074,12 +1132,12 @@ where
                 state.push_token(next_u32);
             }
             let next_float = if graph.prefix_pruning_enabled {
-                val_float * adj.val_float[base_idx + offset]
+                val_float * adj_val_float[offset]
             } else {
                 1.0
             };
             let next_exact = if graph.prefix_pruning_enabled {
-                val_exact || adj.val_exact[base_idx + offset] != 0
+                val_exact || adj_val_exact[offset] != 0
             } else {
                 false
             };
@@ -1132,8 +1190,8 @@ where
         if check_expired(stats, graph.deadline_at_ms, cancelled) {
             break;
         }
-        let sell = &graph.edges[seed.sell];
-        let buy = &graph.edges[seed.buy];
+        let sell = graph.edge(seed.sell);
+        let buy = graph.edge(seed.buy);
         let sell_pool = sell.pool;
         let buy_pool = buy.pool;
         let sell_from = sell.from;
@@ -1793,6 +1851,39 @@ struct CompactJointSlices<'a> {
     memory_limit_bytes: f64,
 }
 
+struct CompactJointOverlaySlices<'a> {
+    indices: &'a [u32],
+    has_value: &'a [u8],
+    val_float: &'a [f64],
+    quote_float: &'a [f64],
+    bigint_words: &'a [u32],
+    bigint_offsets: &'a [u32],
+    signal_buys: &'a [u32],
+    signal_sells: &'a [u32],
+    funding_tokens: &'a [u32],
+    funding_empty: bool,
+    min_spread_bps: f64,
+    max_hops: f64,
+    allow_repeated_pools: bool,
+    allow_repeated_tokens: bool,
+    prefix_pruning_enabled: bool,
+    max_prefix_drawdown_bps: f64,
+    hop_tokens_per_step: f64,
+    deadline_at_ms: f64,
+    threads: u32,
+    memory_limit_bytes: f64,
+    max_results: Option<u32>,
+}
+
+struct OverlayHopNeighbor {
+    neighbor: usize,
+    val_n: WordRange,
+    val_d: WordRange,
+    from_overlay: bool,
+    val_float: f64,
+    ids: Vec<usize>,
+}
+
 struct CompactJointDeltaSlices<'a> {
     indices: &'a [u32],
     from: &'a [u32],
@@ -2034,6 +2125,7 @@ where
         bigint_words,
         outgoing: &outgoing,
         incoming: &incoming,
+        overlay: None,
         anchors,
         can_start,
         max_hops: input.max_hops as usize,
@@ -2235,6 +2327,7 @@ where
         bigint_words: &bigint_words,
         outgoing: &outgoing,
         incoming: &incoming,
+        overlay: None,
         anchors,
         can_start,
         max_hops: input.max_hops as usize,
@@ -2646,6 +2739,7 @@ impl JointSessionState {
             bigint_words: &self.bigint_words,
             outgoing: &self.outgoing_csr,
             incoming: &self.incoming_csr,
+            overlay: None,
             anchors,
             can_start,
             max_hops: max_hops as usize,
@@ -3244,6 +3338,575 @@ impl JointSessionState {
             emit,
         )
     }
+
+    fn compute_token_dir_overlay(
+        &self,
+        root: usize,
+        rev: bool,
+        overlay_edges: &FxHashMap<usize, JointEdge>,
+        overlay_words: &[u32],
+        selected_override: &mut FxHashMap<usize, bool>,
+    ) -> (TokenAdjOverride, isize) {
+        let limit = self.hop_tokens_per_step;
+        let all_ids = if rev {
+            &self.all_in[root]
+        } else {
+            &self.all_out[root]
+        };
+        let base_selected = if rev {
+            &self.reverse_selected
+        } else {
+            &self.forward_selected
+        };
+        let base_words = &self.bigint_words;
+        let token_names = &self.token_names;
+
+        let mut selected_set: FxHashSet<usize> = FxHashSet::default();
+        if !all_ids.is_empty() {
+            if limit == 0 || all_ids.len() <= limit {
+                for &id in all_ids.iter() {
+                    let idx = id as usize;
+                    let e = overlay_edges.get(&idx).unwrap_or(&self.edges[idx]);
+                    if e.has_value {
+                        selected_set.insert(idx);
+                    }
+                }
+            } else {
+                let mut groups: Vec<OverlayHopNeighbor> = Vec::new();
+                let mut group_slot: FxHashMap<usize, usize> = FxHashMap::default();
+                for &id in all_ids.iter() {
+                    let idx = id as usize;
+                    let (e, is_ov) = match overlay_edges.get(&idx) {
+                        Some(ov) => (ov, true),
+                        None => (&self.edges[idx], false),
+                    };
+                    if !e.has_value {
+                        continue;
+                    }
+                    let vf = e.val_float;
+                    let neighbor = if rev { e.from } else { e.to } as usize;
+                    if let Some(&slot_idx) = group_slot.get(&neighbor) {
+                        let group = &mut groups[slot_idx];
+                        group.ids.push(idx);
+                        let mut better = false;
+                        if vf.is_finite() && group.val_float.is_finite() {
+                            let diff = vf - group.val_float;
+                            let tol = (vf + group.val_float) * 1e-11;
+                            if diff > tol {
+                                better = true;
+                            } else if diff >= -tol {
+                                let e_words = if is_ov { overlay_words } else { base_words };
+                                let g_words = if group.from_overlay {
+                                    overlay_words
+                                } else {
+                                    base_words
+                                };
+                                better = (e.val_n.load(e_words) * group.val_d.load(g_words))
+                                    > (group.val_n.load(g_words) * e.val_d.load(e_words));
+                            }
+                        } else {
+                            let e_words = if is_ov { overlay_words } else { base_words };
+                            let g_words = if group.from_overlay {
+                                overlay_words
+                            } else {
+                                base_words
+                            };
+                            better = (e.val_n.load(e_words) * group.val_d.load(g_words))
+                                > (group.val_n.load(g_words) * e.val_d.load(e_words));
+                        }
+                        if better {
+                            group.val_n = e.val_n;
+                            group.val_d = e.val_d;
+                            group.from_overlay = is_ov;
+                            group.val_float = vf;
+                        }
+                    } else {
+                        let slot_idx = groups.len();
+                        group_slot.insert(neighbor, slot_idx);
+                        groups.push(OverlayHopNeighbor {
+                            neighbor,
+                            val_n: e.val_n,
+                            val_d: e.val_d,
+                            from_overlay: is_ov,
+                            val_float: vf,
+                            ids: vec![idx],
+                        });
+                    }
+                }
+                if groups.len() <= limit {
+                    for group in &groups {
+                        for &idx in &group.ids {
+                            selected_set.insert(idx);
+                        }
+                    }
+                } else {
+                    groups.sort_by(|left, right| {
+                        if left.val_float.is_finite() && right.val_float.is_finite() {
+                            let diff = left.val_float - right.val_float;
+                            let tol = (left.val_float + right.val_float) * 1e-11;
+                            if diff > tol {
+                                return std::cmp::Ordering::Less;
+                            }
+                            if diff < -tol {
+                                return std::cmp::Ordering::Greater;
+                            }
+                        }
+                        let l_words = if left.from_overlay {
+                            overlay_words
+                        } else {
+                            base_words
+                        };
+                        let r_words = if right.from_overlay {
+                            overlay_words
+                        } else {
+                            base_words
+                        };
+                        let l = left.val_n.load(l_words) * right.val_d.load(r_words);
+                        let r = right.val_n.load(r_words) * left.val_d.load(l_words);
+                        if l != r {
+                            return if l > r {
+                                std::cmp::Ordering::Less
+                            } else {
+                                std::cmp::Ordering::Greater
+                            };
+                        }
+                        token_names[left.neighbor].cmp(&token_names[right.neighbor])
+                    });
+                    for group in groups.iter().take(limit) {
+                        for &idx in &group.ids {
+                            selected_set.insert(idx);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut delta_count: isize = 0;
+        let mut steps = Vec::with_capacity(selected_set.len());
+        let mut val_float = Vec::with_capacity(selected_set.len());
+        let mut val_exact = Vec::with_capacity(selected_set.len());
+        for &id in all_ids.iter() {
+            let idx = id as usize;
+            let was_sel = base_selected[idx];
+            let now_sel = selected_set.contains(&idx);
+            if was_sel != now_sel {
+                selected_override.insert(idx, now_sel);
+                delta_count += if now_sel { 1 } else { -1 };
+            }
+            if now_sel {
+                let e = overlay_edges.get(&idx).unwrap_or(&self.edges[idx]);
+                steps.push(CsrStep {
+                    next_tok: if rev { e.from } else { e.to },
+                    pool: e.pool,
+                    id,
+                });
+                val_float.push(e.val_float);
+                val_exact.push(if e.val_exact_only { 1 } else { 0 });
+            }
+        }
+        (
+            TokenAdjOverride {
+                steps,
+                val_float,
+                val_exact,
+            },
+            delta_count,
+        )
+    }
+
+    pub(super) fn enumerate_with_overlay<F>(
+        &self,
+        overlay: CompactJointOverlayInput,
+        emit: F,
+    ) -> Result<EnumerationStats>
+    where
+        F: FnMut(&[usize], &BigUint, &BigUint) -> Result<()>,
+    {
+        self.enumerate_with_overlay_slices(
+            CompactJointOverlaySlices {
+                indices: overlay.indices.as_ref(),
+                has_value: overlay.has_value.as_ref(),
+                val_float: overlay.val_float.as_ref(),
+                quote_float: overlay.quote_float.as_ref(),
+                bigint_words: overlay.bigint_words.as_ref(),
+                bigint_offsets: overlay.bigint_offsets.as_ref(),
+                signal_buys: overlay.signal_buys.as_ref(),
+                signal_sells: overlay.signal_sells.as_ref(),
+                funding_tokens: overlay.funding_tokens.as_ref(),
+                funding_empty: overlay.funding_empty,
+                min_spread_bps: overlay.min_spread_bps,
+                max_hops: overlay.max_hops,
+                allow_repeated_pools: overlay.allow_repeated_pools,
+                allow_repeated_tokens: overlay.allow_repeated_tokens,
+                prefix_pruning_enabled: overlay.prefix_pruning_enabled,
+                max_prefix_drawdown_bps: overlay.max_prefix_drawdown_bps,
+                hop_tokens_per_step: overlay.hop_tokens_per_step,
+                deadline_at_ms: overlay.deadline_at_ms,
+                threads: overlay.threads,
+                memory_limit_bytes: overlay.memory_limit_bytes,
+                max_results: overlay.max_results,
+            },
+            emit,
+        )
+    }
+
+    fn enumerate_with_overlay_slices<F>(
+        &self,
+        overlay: CompactJointOverlaySlices<'_>,
+        mut emit: F,
+    ) -> Result<EnumerationStats>
+    where
+        F: FnMut(&[usize], &BigUint, &BigUint) -> Result<()>,
+    {
+        if !self.valid {
+            return Err(Error::from_reason(
+                "joint graph session must be initialized with reset before overlay enumeration",
+            ));
+        }
+        validate_joint_options(
+            overlay.hop_tokens_per_step,
+            overlay.min_spread_bps,
+            overlay.max_hops,
+            overlay.max_prefix_drawdown_bps,
+            overlay.threads,
+            overlay.memory_limit_bytes,
+        )?;
+        let hop_tokens_per_step = overlay.hop_tokens_per_step as usize;
+        if hop_tokens_per_step != self.hop_tokens_per_step {
+            return Err(Error::from_reason(
+                "compact joint overlay hop_tokens_per_step must match initialized session",
+            ));
+        }
+        let allow_repeated_tokens = overlay.allow_repeated_tokens;
+
+        if deadline_expired(overlay.deadline_at_ms) {
+            let mut stats = EnumerationStats::new_joint_fields(
+                overlay.prefix_pruning_enabled,
+                overlay.max_prefix_drawdown_bps,
+                allow_repeated_tokens,
+                overlay.hop_tokens_per_step,
+            );
+            stats.deadline_hit = true;
+            stats.phase = "interrupted".into();
+            return Ok(stats);
+        }
+
+        let ov_count = overlay.indices.len();
+        if overlay.has_value.len() != ov_count
+            || overlay.val_float.len() != ov_count
+            || overlay.quote_float.len() != ov_count
+            || overlay.bigint_offsets.len() != ov_count * 4 + 1
+            || overlay.signal_buys.len() != overlay.signal_sells.len()
+        {
+            return Err(Error::from_reason("malformed compact joint overlay input"));
+        }
+
+        let quote_count = self.edges.len();
+        let tokens_len = self.token_names.len();
+        let words_len = overlay.bigint_words.len();
+        let mut overlay_edges: FxHashMap<usize, JointEdge> =
+            FxHashMap::with_capacity_and_hasher(ov_count, Default::default());
+        let mut dirty_out: FxHashSet<usize> = FxHashSet::default();
+        let mut dirty_in: FxHashSet<usize> = FxHashSet::default();
+
+        for i in 0..ov_count {
+            let idx = overlay.indices[i] as usize;
+            if idx >= quote_count || !self.slot_active[idx] {
+                return Err(Error::from_reason(
+                    "compact joint overlay targets inactive or out-of-bounds slot",
+                ));
+            }
+            let base = i * 4;
+            let o0 = overlay.bigint_offsets[base];
+            let o1 = overlay.bigint_offsets[base + 1];
+            let o2 = overlay.bigint_offsets[base + 2];
+            let o3 = overlay.bigint_offsets[base + 3];
+            let o4 = overlay.bigint_offsets[base + 4];
+            if o0 > o1 || o1 > o2 || o2 > o3 || o3 > o4 || (o4 as usize) > words_len {
+                return Err(Error::from_reason(
+                    "compact joint overlay bigint offsets out of bounds",
+                ));
+            }
+            let prev = self.edges[idx];
+            let has_value = overlay.has_value[i] != 0;
+            let vf = if has_value { overlay.val_float[i] } else { 1.0 };
+            let qf = overlay.quote_float[i];
+            overlay_edges.insert(
+                idx,
+                JointEdge {
+                    from: prev.from,
+                    to: prev.to,
+                    pool: prev.pool,
+                    has_value,
+                    rate_n: WordRange { start: o0, end: o1 },
+                    rate_d: WordRange { start: o1, end: o2 },
+                    val_n: WordRange { start: o2, end: o3 },
+                    val_d: WordRange { start: o3, end: o4 },
+                    val_float: vf,
+                    val_exact_only: has_value && (!vf.is_finite() || vf <= 0.0),
+                    quote_float: qf,
+                    quote_exact_only: !qf.is_finite() || qf <= 0.0,
+                },
+            );
+            dirty_out.insert(prev.from as usize);
+            dirty_in.insert(prev.to as usize);
+        }
+
+        let mut outgoing_override: FxHashMap<usize, TokenAdjOverride> =
+            FxHashMap::with_capacity_and_hasher(dirty_out.len(), Default::default());
+        let mut incoming_override: FxHashMap<usize, TokenAdjOverride> =
+            FxHashMap::with_capacity_and_hasher(dirty_in.len(), Default::default());
+        let mut fwd_sel_override: FxHashMap<usize, bool> = FxHashMap::default();
+        let mut rev_sel_override: FxHashMap<usize, bool> = FxHashMap::default();
+        let mut fwd_delta: isize = 0;
+        let mut rev_delta: isize = 0;
+
+        for tok in dirty_out {
+            let (adj_ov, delta) = self.compute_token_dir_overlay(
+                tok,
+                false,
+                &overlay_edges,
+                overlay.bigint_words,
+                &mut fwd_sel_override,
+            );
+            outgoing_override.insert(tok, adj_ov);
+            fwd_delta += delta;
+        }
+        for tok in dirty_in {
+            let (adj_ov, delta) = self.compute_token_dir_overlay(
+                tok,
+                true,
+                &overlay_edges,
+                overlay.bigint_words,
+                &mut rev_sel_override,
+            );
+            incoming_override.insert(tok, adj_ov);
+            rev_delta += delta;
+        }
+
+        let mut stats = EnumerationStats::new_joint_fields(
+            overlay.prefix_pruning_enabled,
+            overlay.max_prefix_drawdown_bps,
+            allow_repeated_tokens,
+            overlay.hop_tokens_per_step,
+        );
+        stats.hop_token_forward_quotes = Some(((self.fwd_count as isize) + fwd_delta) as f64);
+        stats.hop_token_reverse_quotes = Some(((self.rev_count as isize) + rev_delta) as f64);
+
+        let mut anchors: Vec<Vec<JointSeed>> = Vec::new();
+        let mut anchor_index: FxHashMap<u32, usize> = FxHashMap::default();
+        let mut seed_keys: FxHashSet<(usize, usize)> = FxHashSet::with_capacity_and_hasher(
+            overlay.signal_buys.len() + 16,
+            Default::default(),
+        );
+        let mut selected_pairs = 0usize;
+        for i in 0..overlay.signal_buys.len() {
+            if (i & 1023) == 0 && deadline_expired(overlay.deadline_at_ms) {
+                stats.deadline_hit = true;
+                stats.phase = "interrupted".into();
+                return Ok(stats);
+            }
+            let b = overlay.signal_buys[i] as usize;
+            let s = overlay.signal_sells[i] as usize;
+            if b >= quote_count || s >= quote_count || !self.slot_active[b] || !self.slot_active[s]
+            {
+                return Err(Error::from_reason(
+                    "compact joint overlay signal index out of bounds",
+                ));
+            }
+            let buy = overlay_edges.get(&b).unwrap_or(&self.edges[b]);
+            let sell = overlay_edges.get(&s).unwrap_or(&self.edges[s]);
+            if !allow_repeated_tokens && (sell.from == sell.to || buy.from == buy.to) {
+                continue;
+            }
+            let s_selected = fwd_sel_override
+                .get(&s)
+                .copied()
+                .unwrap_or(self.forward_selected[s]);
+            let b_selected = rev_sel_override
+                .get(&b)
+                .copied()
+                .unwrap_or(self.reverse_selected[b]);
+            if !s_selected || !b_selected {
+                continue;
+            }
+            if !seed_keys.insert((s, b)) {
+                continue;
+            }
+            selected_pairs += 1;
+            let idx = *anchor_index.entry(sell.from).or_insert_with(|| {
+                let next = anchors.len();
+                anchors.push(Vec::new());
+                next
+            });
+            anchors[idx].push(JointSeed { buy: b, sell: s });
+        }
+        stats.hop_signal_pairs_selected = Some(selected_pairs as f64);
+
+        let mut can_start = vec![false; tokens_len];
+        for &tid in overlay.funding_tokens {
+            let idx = tid as usize;
+            if idx < tokens_len {
+                can_start[idx] = true;
+            }
+        }
+        if overlay.funding_empty || anchors.is_empty() {
+            stats.phase = "complete".into();
+            return Ok(stats);
+        }
+
+        let graph_overlay = GraphOverlay {
+            edges: overlay_edges,
+            bigint_words: overlay.bigint_words,
+            outgoing_override,
+            incoming_override,
+        };
+
+        stats.phase = "joint".into();
+        let target_max_hops = overlay.max_hops as usize;
+        let threshold = BigUint::from((10_000.0 + overlay.min_spread_bps) as u64);
+        let prefix_floor_u64 = (10_000.0 - overlay.max_prefix_drawdown_bps) as u64;
+        let prefix_floor_float = prefix_floor_u64 as f64;
+        let eff_threads = overlay.threads.min(anchors.len().max(1) as u32);
+        let mut graph = JointGraph {
+            edges: &self.edges,
+            bigint_words: &self.bigint_words,
+            outgoing: &self.outgoing_csr,
+            incoming: &self.incoming_csr,
+            overlay: Some(&graph_overlay),
+            anchors,
+            can_start,
+            max_hops: target_max_hops,
+            threshold,
+            spread_reject_bound: (10_000.0 + overlay.min_spread_bps) * 0.999999,
+            prefix_floor: BigUint::from(prefix_floor_u64),
+            prefix_accept_bound: prefix_floor_float * 1.000001,
+            prefix_reject_bound: prefix_floor_float * 0.999999,
+            allow_repeated_pools: overlay.allow_repeated_pools,
+            allow_repeated_tokens,
+            prefix_pruning_enabled: overlay.prefix_pruning_enabled,
+            pools_len: self.pools_len,
+            tokens_len,
+            deadline_at_ms: overlay.deadline_at_ms,
+        };
+
+        if let Some(max_res) = overlay.max_results.filter(|&k| k > 0) {
+            let cap = max_res as usize;
+            let mut best_by_pool_set: FxHashMap<Vec<u32>, (Vec<usize>, BigUint, BigUint, f64)> =
+                FxHashMap::with_capacity_and_hasher(cap * 2, Default::default());
+            let mut min_kept_ratio = 0.0f64;
+
+            let mut collect = |g: &JointGraph<'_>, path: &[usize], n: &BigUint, d: &BigUint| {
+                let ratio = fast_positive_ratio_float(n, d);
+                if best_by_pool_set.len() >= cap && ratio.is_finite() && ratio < min_kept_ratio * 0.9999 {
+                    return;
+                }
+                let mut pool_key: Vec<u32> = path.iter().map(|&idx| g.edge(idx).pool).collect();
+                pool_key.sort_unstable();
+                match best_by_pool_set.get_mut(&pool_key) {
+                    Some(prev) => {
+                        let better = (n * &prev.2) > (&prev.1 * d);
+                        if better {
+                            *prev = (path.to_vec(), n.clone(), d.clone(), ratio);
+                        }
+                    }
+                    None => {
+                        best_by_pool_set.insert(pool_key, (path.to_vec(), n.clone(), d.clone(), ratio));
+                        if best_by_pool_set.len() >= cap * 4 {
+                            let mut entries: Vec<_> = best_by_pool_set.drain().collect();
+                            entries.sort_by(|a, b| {
+                                b.1 .3
+                                    .partial_cmp(&a.1 .3)
+                                    .unwrap_or(std::cmp::Ordering::Equal)
+                            });
+                            entries.truncate(cap);
+                            min_kept_ratio = entries.last().map(|e| e.1 .3).unwrap_or(0.0);
+                            for (k, v) in entries {
+                                best_by_pool_set.insert(k, v);
+                            }
+                        }
+                    }
+                }
+            };
+
+            // Layered search: exhaust 2-hop & 3-hop completely first (~1-4ms) so 4-hop explosion
+            // can never starve or deadline-truncate shorter backrun cycles!
+            if target_max_hops >= 4 {
+                graph.max_hops = 3;
+                execute_joint_graph(
+                    &graph,
+                    eff_threads,
+                    overlay.memory_limit_bytes,
+                    &mut stats,
+                    None,
+                    |path, n, d| {
+                        collect(&graph, path, n, d);
+                        Ok(())
+                    },
+                )?;
+                if !deadline_expired(overlay.deadline_at_ms) {
+                    graph.max_hops = target_max_hops;
+                    let mut phase2_stats = EnumerationStats::new_joint_fields(
+                        overlay.prefix_pruning_enabled,
+                        overlay.max_prefix_drawdown_bps,
+                        allow_repeated_tokens,
+                        overlay.hop_tokens_per_step,
+                    );
+                    execute_joint_graph(
+                        &graph,
+                        eff_threads,
+                        overlay.memory_limit_bytes,
+                        &mut phase2_stats,
+                        None,
+                        |path, n, d| {
+                            collect(&graph, path, n, d);
+                            Ok(())
+                        },
+                    )?;
+                    stats.expanded += phase2_stats.expanded;
+                    stats.closed += phase2_stats.closed;
+                    stats.deadline_hit = stats.deadline_hit || phase2_stats.deadline_hit;
+                    stats.phase = phase2_stats.phase;
+                }
+            } else {
+                execute_joint_graph(
+                    &graph,
+                    eff_threads,
+                    overlay.memory_limit_bytes,
+                    &mut stats,
+                    None,
+                    |path, n, d| {
+                        collect(&graph, path, n, d);
+                        Ok(())
+                    },
+                )?;
+            }
+
+            let mut final_list: Vec<(Vec<usize>, BigUint, BigUint, f64)> =
+                best_by_pool_set.into_values().collect();
+            final_list.sort_by(|a, b| {
+                let lhs = &a.1 * &b.2;
+                let rhs = &b.1 * &a.2;
+                rhs.cmp(&lhs)
+                    .then_with(|| a.0.len().cmp(&b.0.len()))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            final_list.truncate(cap);
+            for (path, n, d, _) in &final_list {
+                emit(path, n, d)?;
+            }
+        } else {
+            execute_joint_graph(
+                &graph,
+                eff_threads,
+                overlay.memory_limit_bytes,
+                &mut stats,
+                None,
+                emit,
+            )?;
+        }
+        Ok(stats)
+    }
 }
 
 #[cfg(test)]
@@ -3698,5 +4361,132 @@ mod tests {
             .unwrap();
         assert_eq!(actual2, expected2);
         assert_eq!(act_stats2, exp_stats2);
+    }
+
+    #[test]
+    fn read_only_overlay_matches_full_reset_and_leaves_base_session_untouched() {
+        // 5 tokens: 0(WETH), 1(A), 2(B), 3(C), 4(D)
+        // hop_tokens_per_step = 2 forces top-K neighbor promotion/eviction when overlay boosts an edge!
+        let tokens = ["0", "1", "2", "3", "4"];
+        let base_edges = vec![
+            (0u32, 1u32, 0u32, 100u32, 100u32, Some((100u32, 100u32))), // 0: WETH->A (rate 1.00)
+            (1, 2, 1, 100, 100, Some((100, 100))),                       // 1: A->B (rate 1.00)
+            (2, 0, 2, 101, 100, Some((101, 100))),                       // 2: B->WETH (rate 1.01)
+            (0, 3, 3, 98, 100, Some((98, 100))),                         // 3: WETH->C (rate 0.98)
+            (3, 0, 4, 99, 100, Some((99, 100))),                         // 4: C->WETH (rate 0.99)
+            (0, 4, 5, 95, 100, Some((95, 100))),                         // 5: WETH->D (initially evicted from top-2 out of 0!)
+            (4, 2, 6, 100, 100, Some((100, 100))),                       // 6: D->B (rate 1.00)
+            (1, 0, 7, 99, 100, Some((99, 100))),                         // 7: A->WETH (rate 0.99)
+        ];
+        let funding = [0u32];
+        let base_sigs = [(2u32, 0u32)];
+
+        // Initialize base session with hop_tokens_per_step = 2.
+        let owned_base = OwnedCompact::new(&base_edges, &tokens, 8, &base_sigs, &funding, 2.0, 1);
+        let mut session = JointSessionState::new();
+        let mut base_cycles_before = Vec::new();
+        let base_stats_before = session
+            .reset_and_enumerate_slices(owned_base.as_slices(), |path, n, d| {
+                base_cycles_before.push((path.to_vec(), n.clone(), d.clone()));
+                Ok(())
+            })
+            .unwrap();
+
+        // Victim moves pool 5 (edge 5: WETH->D) from 0.95 -> 1.12 (promotes D into top-2 out of WETH,
+        // evicting C!) and moves pool 2 (edge 2: B->WETH) from 1.01 -> 1.05.
+        let mut overlaid_edges = base_edges.clone();
+        overlaid_edges[5] = (0, 4, 5, 112, 100, Some((112, 100)));
+        overlaid_edges[2] = (2, 0, 2, 105, 100, Some((105, 100)));
+        let ov_sigs = [(2u32, 5u32), (2u32, 0u32)];
+
+        for &threads in &[1u32, 4u32] {
+            let owned_expected =
+                OwnedCompact::new(&overlaid_edges, &tokens, 8, &ov_sigs, &funding, 2.0, threads);
+            let mut expected = Vec::new();
+            let exp_stats = enumerate_joint_compact_slices(owned_expected.as_slices(), |path, n, d| {
+                expected.push((path.to_vec(), n.clone(), d.clone()));
+                Ok(())
+            })
+            .unwrap();
+            assert!(!expected.is_empty(), "overlay must surface new profitable backrun cycles");
+
+            let (ov_words, ov_offsets) = pack_u32_words(&[
+                (112, 100, Some((112, 100))),
+                (105, 100, Some((105, 100))),
+            ]);
+            let sig_buys: Vec<u32> = ov_sigs.iter().map(|s| s.0).collect();
+            let sig_sells: Vec<u32> = ov_sigs.iter().map(|s| s.1).collect();
+            let ov_slices = CompactJointOverlaySlices {
+                indices: &[5, 2],
+                has_value: &[1, 1],
+                val_float: &[1.12, 1.05],
+                quote_float: &[1.12, 1.05],
+                bigint_words: &ov_words,
+                bigint_offsets: &ov_offsets,
+                signal_buys: &sig_buys,
+                signal_sells: &sig_sells,
+                funding_tokens: &funding,
+                funding_empty: false,
+                min_spread_bps: 10.0,
+                max_hops: 4.0,
+                allow_repeated_pools: false,
+                allow_repeated_tokens: true,
+                prefix_pruning_enabled: true,
+                max_prefix_drawdown_bps: 100.0,
+                hop_tokens_per_step: 2.0,
+                deadline_at_ms: f64::INFINITY,
+                threads,
+                memory_limit_bytes: 512.0 * 1024.0 * 1024.0,
+                max_results: None,
+            };
+            let mut actual = Vec::new();
+            let act_stats = session
+                .enumerate_with_overlay_slices(ov_slices, |path, n, d| {
+                    actual.push((path.to_vec(), n.clone(), d.clone()));
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(actual, expected);
+            assert_eq!(act_stats, exp_stats);
+        }
+
+        // Verify base session is 100% untouched after overlay calls (empty overlay == exact base state).
+        let base_sb: Vec<u32> = base_sigs.iter().map(|s| s.0).collect();
+        let base_ss: Vec<u32> = base_sigs.iter().map(|s| s.1).collect();
+        let empty_offsets = [0u32];
+        let mut base_cycles_after = Vec::new();
+        let base_stats_after = session
+            .enumerate_with_overlay_slices(
+                CompactJointOverlaySlices {
+                    indices: &[],
+                    has_value: &[],
+                    val_float: &[],
+                    quote_float: &[],
+                    bigint_words: &[],
+                    bigint_offsets: &empty_offsets,
+                    signal_buys: &base_sb,
+                    signal_sells: &base_ss,
+                    funding_tokens: &funding,
+                    funding_empty: false,
+                    min_spread_bps: 10.0,
+                    max_hops: 4.0,
+                    allow_repeated_pools: false,
+                    allow_repeated_tokens: true,
+                    prefix_pruning_enabled: true,
+                    max_prefix_drawdown_bps: 100.0,
+                    hop_tokens_per_step: 2.0,
+                    deadline_at_ms: f64::INFINITY,
+                    threads: 1,
+                    memory_limit_bytes: 512.0 * 1024.0 * 1024.0,
+                    max_results: None,
+                },
+                |path, n, d| {
+                    base_cycles_after.push((path.to_vec(), n.clone(), d.clone()));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(base_cycles_after, base_cycles_before);
+        assert_eq!(base_stats_after, base_stats_before);
     }
 }

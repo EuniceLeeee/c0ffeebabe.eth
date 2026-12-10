@@ -105,6 +105,30 @@ export function tokenToWethReferences(
   }, weth);
 }
 
+const CANONICAL_MAINNET_WETH = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
+const NATIVE_ETH_ADDRESS = "0x0000000000000000000000000000000000000000";
+
+/**
+ * On Ethereum mainnet, native ETH (0x0) and canonical WETH are 1:1 convertible
+ * via immutable WETH9 deposit/withdraw. Anchoring ETH to {1, 1} whenever the
+ * graph touches native ETH prevents fee-bearing ETH/WETH pools from applying a
+ * spurious discount (e.g. -6.4 bps) to WETH.withdraw and native-ETH quotes.
+ */
+function hasCanonicalNativeEthParity(wethLower: string, edges: readonly TokenEdge[]): boolean {
+  if (wethLower !== CANONICAL_MAINNET_WETH) return false;
+  for (let i = 0; i < edges.length; i++) {
+    const e = edges[i]!;
+    if (e.leavesStandingPosition) continue;
+    if (
+      e.tokenIn.toLowerCase() === NATIVE_ETH_ADDRESS ||
+      e.tokenOut.toLowerCase() === NATIVE_ETH_ADDRESS
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** Shared directed valuation policy. The caller supplies validated positive raw-unit ratios;
  * exact amount quotes never need a Number conversion or a second fee adjustment. */
 export function tokenToWethReferencesFromRates(
@@ -134,7 +158,11 @@ export function tokenToWethReferencesFromRates(
   const directed = [...pairs.values()].map(pair => ({
     from: pair.from, to: pair.to, rate: bestRate([...pair.instances.values()]),
   }));
-  const marks = new Map<string, RawTokenRate>([[weth.toLowerCase(), { num: 1n, den: 1n }]]);
+  const wethLower = weth.toLowerCase();
+  const marks = new Map<string, RawTokenRate>([[wethLower, { num: 1n, den: 1n }]]);
+  if (hasCanonicalNativeEthParity(wethLower, edges)) {
+    marks.set(NATIVE_ETH_ADDRESS, { num: 1n, den: 1n });
+  }
   // Shortest directed paths only. Each layer reads the completed prior layer,
   // so cycles cannot amplify marks and no reverse edge is invented.
   for (let hop = 0; hop < 3; hop++) {
@@ -180,8 +208,17 @@ export class DirectedRateReferenceIndex {
 
   constructor(edges: readonly TokenEdge[], rateFor: (key: string) => RawTokenRate | undefined, weth: string) {
     this.weth = weth.toLowerCase();
-    this.layers = Array.from({ length: 4 }, () => new Map([[this.weth, { num: 1n, den: 1n }]]));
-    this.layerFloats = Array.from({ length: 4 }, () => new Map([[this.weth, 1]]));
+    const anchorNativeEth = hasCanonicalNativeEthParity(this.weth, edges);
+    this.layers = Array.from({ length: 4 }, () => {
+      const m = new Map<string, RawTokenRate>([[this.weth, { num: 1n, den: 1n }]]);
+      if (anchorNativeEth) m.set(NATIVE_ETH_ADDRESS, { num: 1n, den: 1n });
+      return m;
+    });
+    this.layerFloats = Array.from({ length: 4 }, () => {
+      const m = new Map<string, number>([[this.weth, 1]]);
+      if (anchorNativeEth) m.set(NATIVE_ETH_ADDRESS, 1);
+      return m;
+    });
     for (const [order, edge] of edges.entries()) {
       const from = edge.tokenIn.toLowerCase(), to = edge.tokenOut.toLowerCase(), key = blockScanEdgeKey(edge);
       if (edge.leavesStandingPosition || from === to || this.pairByEdge.has(key)) continue;
@@ -535,9 +572,14 @@ export class TokenToWethReferenceCache {
 
   private build(pricing: PricingReference): ValuationIndex {
     this.work.fullBuilds++;
+    const anchorNativeEth = hasCanonicalNativeEthParity(this.weth, pricing.graph.edges);
     const index: ValuationIndex = { pricing, edges: new Map(), pairByEdge: new Map(),
       outgoing: new Map(), incoming: new Map(),
-      layers: Array.from({ length: 4 }, () => new Map([[this.weth, { num: 1n, den: 1n }]])), view: new Map() };
+      layers: Array.from({ length: 4 }, () => {
+        const m = new Map<string, RawTokenRate>([[this.weth, { num: 1n, den: 1n }]]);
+        if (anchorNativeEth) m.set(NATIVE_ETH_ADDRESS, { num: 1n, den: 1n });
+        return m;
+      }), view: new Map() };
     const resolved = new Set(pricing.coverage.resolvedEdgeKeys);
     for (const edge of pricing.graph.edges) {
       const key = blockScanEdgeKey(edge);

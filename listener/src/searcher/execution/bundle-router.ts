@@ -25,6 +25,10 @@ export interface BundleSubmission {
   /** Exact EIP-1559 base fee for targetBlock, shared with the EV calculation. */
   maxBaseFeePerGas?: bigint;
   gasUsed?: bigint | number;
+  /** Exact source-block pre-execution WETH balance on BotVM for zero-tear BotVM v3 `0x12` Fast WETH Sweep. */
+  preWethBalance?: bigint;
+  /** Whether the target BotVM supports BotVM v3 `0x12` Fast WETH Sweep. */
+  fastV3SweepSupported?: boolean;
   /** Standing-position safety state, carried from the searcher's S2 guard. The router refuses to
    *  broadcast a standing-position bundle that is not authorized (defense-in-depth behind the
    *  pre-submit guard). Absent => no standing position => never blocked. */
@@ -153,6 +157,7 @@ export class ProductionBundleRouter implements BundleRouter {
     private readonly bribeGasBasis: BribeGasBasis = "gas-limit",
     private readonly bribePaymentMode: BribePaymentMode = "gas-priority-fee",
     private readonly nativeCoinbaseSweep = false,
+    private readonly fastV3SweepSupported = false,
   ) {}
 
   private getOrCreateStandaloneSlot(targetBlock: number): StandaloneReplacementSlot {
@@ -180,6 +185,8 @@ export class ProductionBundleRouter implements BundleRouter {
       bribeGasBasis: BribeGasBasis;
       bribePaymentMode: BribePaymentMode;
       nativeCoinbaseSweep: boolean;
+      fastV3SweepSupported: boolean;
+      preWethBalance: bigint | undefined;
       profitToken: string | undefined;
       expectedProfit: bigint;
       expectedProfitEth: bigint | undefined;
@@ -240,6 +247,8 @@ export class ProductionBundleRouter implements BundleRouter {
       bribeGasBasis: this.bribeGasBasis,
       bribePaymentMode: this.bribePaymentMode,
       nativeCoinbaseSweep: this.nativeCoinbaseSweep,
+      fastV3SweepSupported: Boolean(bundle.fastV3SweepSupported || this.fastV3SweepSupported),
+      preWethBalance: bundle.preWethBalance,
       profitToken: bundle.profitToken,
       expectedProfit: bundle.expectedProfit,
       expectedProfitEth: bundle.expectedProfitEth,
@@ -301,6 +310,7 @@ export function createBundleRouter(input: {
   bribeGasBasis?: BribeGasBasis;
   bribePaymentMode?: BribePaymentMode;
   nativeCoinbaseSweep?: boolean;
+  fastV3SweepSupported?: boolean;
   evidence?: BuilderEvidenceSink;
   dryRun: boolean;
   enforceDryRunEconomics?: boolean;
@@ -325,5 +335,6 @@ export function createBundleRouter(input: {
       input.bribeGasBasis,
       input.bribePaymentMode,
       input.nativeCoinbaseSweep ?? false,
+      input.fastV3SweepSupported ?? false,
     );
 }

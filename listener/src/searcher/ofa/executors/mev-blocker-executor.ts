@@ -1,0 +1,459 @@
+import { appendFileSync, mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+import { ethers } from "ethers";
+import { ADDR } from "../../../shared/constants/addresses.js";
+import { buildSignedBackrunTx } from "../../../submitter.js";
+import {
+  assertMevBlockerEndpointAllowed,
+  DEFAULT_MEV_BLOCKER_WS_URL,
+  type MevBlockerSendBundleParams,
+} from "../collectors/mev-blocker-ws.js";
+import {
+  scrubOfaSecrets,
+  type OfaBundleExecutor,
+  type OfaBundleSubmissionRequest,
+  type OfaBundleSubmissionResult,
+  type OfaRedactionSecrets,
+} from "../types.js";
+import type { OfaEvaluatedWave } from "../victim-overlay-evaluator.js";
+
+export const MEV_BLOCKER_HTTP_CANCEL_URL = "https://rpc.mevblocker.io";
+
+export interface MevBlockerBundleTransport {
+  readonly endpointUrl: string;
+  sendBundleOverWs(params: MevBlockerSendBundleParams): Promise<string>;
+  cancelBundleOverWs(replacementUuid: string): Promise<boolean>;
+}
+
+export interface MevBlockerExecutorOptions {
+  readonly transport: MevBlockerBundleTransport;
+  readonly dryRun?: boolean;
+  readonly allowLiveSubmission?: boolean;
+  readonly allowLocalhostForTests?: boolean;
+  readonly minNetProfitWei?: bigint;
+  readonly shadowLogPath?: string;
+  readonly signerPrivateKey?: string;
+  readonly executorAddress?: string;
+  readonly chainId?: number;
+  /** Number of consecutive target blocks to cover per wave: `1` (targetBlock only) or
+   *  `2` (targetBlock and targetBlock + 1 in parallel with the same nonce). Defaults to `1`. */
+  readonly targetBlockSpan?: 1 | 2;
+  readonly getOwnerNonce?: (ownerAddress: string) => Promise<number>;
+  readonly getOwnerBalanceWei?: (ownerAddress: string) => Promise<bigint> | bigint;
+  readonly redactionSecrets?: OfaRedactionSecrets;
+  readonly onLog?: (level: "info" | "warn" | "error", msg: string) => void;
+}
+
+interface ActiveBundleRecord {
+  readonly replacementUuid: string;
+  readonly targetBlock: number;
+  readonly coinbaseBidWei: bigint;
+  readonly wave: 1 | 2;
+}
+
+/**
+ * Exclusive MEV Blocker backrun bundle executor.
+ *
+ * Hard safety invariants:
+ *   1. Physical host allowlist (`searchers.mevblocker.io` / `rpc.mevblocker.io`)
+ *      enforced on EVERY submit and cancel call — refuses any external builder.
+ *   2. Explicit `blockNumber` required on every `eth_sendBundle`.
+ *   3. Strict EV net-profit gate (`gross - baseGas - coinbaseBid >= minNetProfitWei`).
+ *   4. Default `dryRun = true` (writes structured shadow JSONL, never signs/broadcasts
+ *      unless both `dryRun === false` AND `allowLiveSubmission === true`).
+ *   5. Supports Wave 2 atomic upgrade via `replacementUuid` and automatic cancellation
+ *      when a new block invalidates prior target-block bundles.
+ */
+export class MevBlockerExecutor implements OfaBundleExecutor {
+  readonly name = "mev-blocker-executor";
+  readonly dryRun: boolean;
+  readonly targetBlockSpan: 1 | 2;
+  private readonly minNetProfitWei: bigint;
+  private readonly wallet?: ethers.Wallet;
+  private readonly activeBundles = new Map<string, ActiveBundleRecord>();
+
+  public submittedCount = 0;
+  public dryRunLoggedCount = 0;
+  public rejectedCount = 0;
+  public cancelledCount = 0;
+
+  constructor(private readonly opts: MevBlockerExecutorOptions) {
+    assertMevBlockerEndpointAllowed(opts.transport.endpointUrl || DEFAULT_MEV_BLOCKER_WS_URL, {
+      allowLocalhostForTests: opts.allowLocalhostForTests,
+    });
+    this.dryRun = opts.dryRun ?? true;
+    this.targetBlockSpan = opts.targetBlockSpan === 2 ? 2 : 1;
+    this.minNetProfitWei = opts.minNetProfitWei ?? 1_000_000_000_000n;
+    if (!this.dryRun) {
+      if (opts.allowLiveSubmission !== true) {
+        throw new Error(
+          "MevBlockerExecutor live submission requires explicit allowLiveSubmission=true alongside dryRun=false",
+        );
+      }
+      if (!opts.signerPrivateKey?.trim()) {
+        throw new Error("MevBlockerExecutor live mode requires signerPrivateKey (OFA_SIGNER_KEY)");
+      }
+      if (!opts.executorAddress || !/^0x[0-9a-fA-F]{40}$/.test(opts.executorAddress)) {
+        throw new Error("MevBlockerExecutor live mode requires valid executorAddress");
+      }
+      this.wallet = new ethers.Wallet(opts.signerPrivateKey.trim());
+    }
+    if (opts.shadowLogPath) {
+      mkdirSync(dirname(opts.shadowLogPath), { recursive: true });
+    }
+  }
+
+  private log(level: "info" | "warn" | "error", msg: string): void {
+    const clean = scrubOfaSecrets(msg, {
+      ...this.opts.redactionSecrets,
+      privateKey: this.opts.signerPrivateKey,
+    });
+    if (this.opts.onLog) {
+      this.opts.onLog(level, clean);
+      return;
+    }
+    const line = `[ofa/mev-blocker-exec] ${clean}`;
+    if (level === "error") console.error(line);
+    else if (level === "warn") console.warn(line);
+    else console.log(line);
+  }
+
+  private validateEconomicGate(req: OfaBundleSubmissionRequest): string | null {
+    if (!/^0x[0-9a-fA-F]{64}$/.test(req.victimTxHash)) {
+      return "invalid_victim_tx_hash";
+    }
+    if (!Number.isSafeInteger(req.targetBlock) || req.targetBlock <= 0) {
+      return "invalid_target_block";
+    }
+    if (req.expectedGrossProfitWeth <= 0n) {
+      return "non_positive_gross_profit";
+    }
+    if (req.coinbaseBidWei < 0n || req.coinbaseBidWei >= req.expectedGrossProfitWeth) {
+      return "invalid_coinbase_bid";
+    }
+    const computedNet =
+      req.expectedGrossProfitWeth - req.expectedBaseGasCostWei - req.coinbaseBidWei;
+    if (computedNet !== req.expectedNetProfitWei || computedNet < this.minNetProfitWei) {
+      return "net_profit_below_min_threshold";
+    }
+    const prior = this.activeBundles.get(req.replacementUuid);
+    if (prior && prior.targetBlock === req.targetBlock && req.coinbaseBidWei <= prior.coinbaseBidWei) {
+      return "non_improving_replacement_bid";
+    }
+    return null;
+  }
+
+  private appendShadowRecord(record: Record<string, unknown>): void {
+    if (!this.opts.shadowLogPath) return;
+    const raw = JSON.stringify(record);
+    const scrubbed = scrubOfaSecrets(raw, {
+      ...this.opts.redactionSecrets,
+      privateKey: this.opts.signerPrivateKey,
+    });
+    appendFileSync(this.opts.shadowLogPath, `${scrubbed}\n`, "utf8");
+  }
+
+  /**
+   * Convenience helper to sign (in live mode via shared `buildSignedBackrunTx` + `computeSubmissionFees`
+   * + `buildOptimalWethSweepCalldata`) or dry-run submit directly from an evaluated wave.
+   *
+   * When `targetBlockSpan === 2`, submits both `targetBlock` and `targetBlock + 1` in parallel
+   * using the EXACT SAME `nonce` (preventing double execution on-chain), adjusting `targetBlock + 1`
+   * for worst-case EIP-1559 +12.5% baseFee growth so delayed-inclusion victims still land safely.
+   */
+  async submitEvaluatedWave(wave: OfaEvaluatedWave): Promise<OfaBundleSubmissionResult> {
+    let sharedNonce: number | undefined;
+    let sharedWalletBalance: bigint | undefined;
+
+    if (!this.dryRun) {
+      if (!this.wallet || !this.opts.executorAddress || !this.opts.getOwnerNonce) {
+        throw new Error("live wave signing requires wallet, executorAddress, and getOwnerNonce");
+      }
+      sharedNonce = await this.opts.getOwnerNonce(this.wallet.address);
+      sharedWalletBalance = this.opts.getOwnerBalanceWei
+        ? await this.opts.getOwnerBalanceWei(this.wallet.address)
+        : 100n * 10n ** 18n;
+    }
+
+    const submitSingleTarget = async (target: {
+      readonly targetBlock: number;
+      readonly replacementUuid: string;
+      readonly nextBaseFeePerGas: bigint;
+      readonly expectedBaseGasCostWei: bigint;
+      readonly coinbaseBidWei: bigint;
+      readonly expectedNetProfitWei: bigint;
+    }): Promise<OfaBundleSubmissionResult> => {
+      let signedRawTx = "0x";
+      let appliedCoinbaseBidWei = target.coinbaseBidWei;
+      let appliedNetProfitWei = target.expectedNetProfitWei;
+
+      if (!this.dryRun) {
+        const gasUsedNum = Number(wave.gasUsed);
+        try {
+          const signed = await buildSignedBackrunTx({
+            calldataHex: wave.executeCalldataHex,
+            gasUsed: gasUsedNum,
+            wallet: this.wallet!,
+            botvmAddress: this.opts.executorAddress!,
+            bribeWei: target.coinbaseBidWei,
+            maxBaseFeePerGas: target.nextBaseFeePerGas,
+            targetBlock: target.targetBlock,
+            chainId: this.opts.chainId ?? 1,
+            submissionMode: "ofa-backrun",
+            bribeGasBasis: "measured-gas",
+            bribePaymentMode: wave.bribeMode ?? "coinbase-transfer",
+            nativeCoinbaseSweep: true,
+            fastV3SweepSupported: wave.fastV3SweepSupported ?? true,
+            preWethBalance: wave.preWethBalance,
+            profitToken: wave.profitToken ?? ADDR.WETH,
+            expectedProfit: wave.expectedGrossProfitRaw ?? wave.expectedGrossProfitWeth,
+            expectedProfitEth: wave.expectedGrossProfitWeth,
+            nonceOverride: sharedNonce!,
+            walletBalanceOverride: sharedWalletBalance!,
+          });
+          signedRawTx = signed.signedBackrunTx;
+          if ((wave.bribeMode ?? "coinbase-transfer") === "gas-priority-fee") {
+            appliedCoinbaseBidWei = signed.fees.estimatedBribeWei;
+            appliedNetProfitWei =
+              wave.expectedGrossProfitWeth - target.expectedBaseGasCostWei - appliedCoinbaseBidWei;
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (/wallet cannot cover/i.test(msg)) {
+            this.rejectedCount++;
+            this.log(
+              "warn",
+              `rejected wave=${wave.wave} target=${target.targetBlock}: wallet_gas_reserve_insufficient (${msg})`,
+            );
+            return {
+              mode: "live",
+              accepted: false,
+              replacementUuid: target.replacementUuid,
+              targetBlock: target.targetBlock,
+              rejectedReason: "wallet_gas_reserve_insufficient",
+            };
+          }
+          throw err;
+        }
+      }
+      return this.submitBackrun({
+        victimTxHash: wave.victimTxHash,
+        signedBackrunRawTx: signedRawTx,
+        targetBlock: target.targetBlock,
+        replacementUuid: target.replacementUuid,
+        expectedGrossProfitWeth: wave.expectedGrossProfitWeth,
+        expectedBaseGasCostWei: target.expectedBaseGasCostWei,
+        coinbaseBidWei: appliedCoinbaseBidWei,
+        expectedNetProfitWei: appliedNetProfitWei,
+        gasUsed: wave.gasUsed,
+        edgeIds: wave.edgeIds,
+        amountInWeth: wave.amountInWeth,
+        profitToken: wave.profitToken,
+        expectedGrossProfitRaw: wave.expectedGrossProfitRaw,
+        bribeMode: wave.bribeMode,
+        wave: wave.wave,
+        evalMs: wave.evalMs,
+      });
+    };
+
+    const primaryTarget = {
+      targetBlock: wave.targetBlock,
+      replacementUuid: wave.replacementUuid,
+      nextBaseFeePerGas: wave.nextBaseFeePerGas,
+      expectedBaseGasCostWei: wave.expectedBaseGasCostWei,
+      coinbaseBidWei: wave.coinbaseBidWei,
+      expectedNetProfitWei: wave.expectedNetProfitWei,
+    };
+
+    if (this.targetBlockSpan < 2) {
+      return submitSingleTarget(primaryTarget);
+    }
+
+    const targets = [primaryTarget];
+
+    // Dual-block targetBlock + 1 coverage: budget for worst-case EIP-1559 +12.5% baseFee step.
+    const nextBlockNum = wave.targetBlock + 1;
+    const maxBaseFeePlus1 = (wave.nextBaseFeePerGas * 9n + 7n) / 8n;
+    const baseGasCostPlus1 = wave.gasUsed * maxBaseFeePlus1;
+    if (wave.expectedGrossProfitWeth > baseGasCostPlus1 + this.minNetProfitWei) {
+      const dist0 = wave.expectedGrossProfitWeth - wave.expectedBaseGasCostWei;
+      const dist1 = wave.expectedGrossProfitWeth - baseGasCostPlus1;
+      const bid1 = dist0 > 0n ? (dist1 * wave.coinbaseBidWei) / dist0 : wave.coinbaseBidWei;
+      const net1 = wave.expectedGrossProfitWeth - baseGasCostPlus1 - bid1;
+      if (bid1 >= 0n && bid1 < wave.expectedGrossProfitWeth && net1 >= this.minNetProfitWei) {
+        targets.push({
+          targetBlock: nextBlockNum,
+          replacementUuid: `${wave.victimTxHash}:${nextBlockNum}`,
+          nextBaseFeePerGas: maxBaseFeePlus1,
+          expectedBaseGasCostWei: baseGasCostPlus1,
+          coinbaseBidWei: bid1,
+          expectedNetProfitWei: net1,
+        });
+      }
+    }
+
+    const results = await Promise.all(targets.map((t) => submitSingleTarget(t)));
+    return results[0]!;
+  }
+
+  async submitBackrun(req: OfaBundleSubmissionRequest): Promise<OfaBundleSubmissionResult> {
+    // Always verify physical endpoint isolation before every submission.
+    assertMevBlockerEndpointAllowed(this.opts.transport.endpointUrl, {
+      allowLocalhostForTests: this.opts.allowLocalhostForTests,
+    });
+
+    const rejectReason = this.validateEconomicGate(req);
+    if (rejectReason) {
+      this.rejectedCount++;
+      return {
+        mode: this.dryRun ? "dry-run" : "live",
+        accepted: false,
+        replacementUuid: req.replacementUuid,
+        targetBlock: req.targetBlock,
+        rejectedReason: rejectReason,
+      };
+    }
+
+    if (this.dryRun) {
+      this.dryRunLoggedCount++;
+      this.activeBundles.set(req.replacementUuid, {
+        replacementUuid: req.replacementUuid,
+        targetBlock: req.targetBlock,
+        coinbaseBidWei: req.coinbaseBidWei,
+        wave: req.wave,
+      });
+      this.appendShadowRecord({
+        ts: new Date().toISOString(),
+        mode: "dry-run",
+        victimTxHash: req.victimTxHash,
+        targetBlock: req.targetBlock,
+        replacementUuid: req.replacementUuid,
+        wave: req.wave,
+        profitToken: req.profitToken ?? "WETH",
+        bribeMode: req.bribeMode ?? "coinbase-transfer",
+        amountInWeth: req.amountInWeth.toString(),
+        grossProfitRaw: req.expectedGrossProfitRaw?.toString(),
+        grossProfitWeth: req.expectedGrossProfitWeth.toString(),
+        baseGasCostWei: req.expectedBaseGasCostWei.toString(),
+        coinbaseBidWei: req.coinbaseBidWei.toString(),
+        netProfitWei: req.expectedNetProfitWei.toString(),
+        gasUsed: req.gasUsed.toString(),
+        hops: req.edgeIds.length,
+        edgeIds: req.edgeIds,
+        evalMs: Math.round(req.evalMs * 100) / 100,
+      });
+      this.log(
+        "info",
+        `[DRY-RUN] wave=${req.wave} target=${req.targetBlock} victim=${req.victimTxHash.slice(0, 14)} ` +
+          `gross=${ethers.formatEther(req.expectedGrossProfitWeth)} bid=${ethers.formatEther(req.coinbaseBidWei)} ` +
+          `net=${ethers.formatEther(req.expectedNetProfitWei)} ETH evalMs=${req.evalMs.toFixed(1)}`,
+      );
+      return {
+        mode: "dry-run",
+        accepted: true,
+        replacementUuid: req.replacementUuid,
+        targetBlock: req.targetBlock,
+      };
+    }
+
+    if (!/^0x[0-9a-fA-F]{10,}$/.test(req.signedBackrunRawTx)) {
+      this.rejectedCount++;
+      return {
+        mode: "live",
+        accepted: false,
+        replacementUuid: req.replacementUuid,
+        targetBlock: req.targetBlock,
+        rejectedReason: "missing_signed_raw_tx",
+      };
+    }
+
+    const priorRec = this.activeBundles.get(req.replacementUuid);
+    const nextRec: ActiveBundleRecord = {
+      replacementUuid: req.replacementUuid,
+      targetBlock: req.targetBlock,
+      coinbaseBidWei: req.coinbaseBidWei,
+      wave: req.wave,
+    };
+    // Optimistically record higher bid before awaiting network ACK so parallel Wave 1 + Wave 2
+    // dispatches preserve strict monotonicity; roll back only if this exact record fails.
+    if (!priorRec || priorRec.targetBlock !== req.targetBlock || req.coinbaseBidWei > priorRec.coinbaseBidWei) {
+      this.activeBundles.set(req.replacementUuid, nextRec);
+    }
+
+    const t0 = performance.now();
+    let bundleHash: string;
+    try {
+      bundleHash = await this.opts.transport.sendBundleOverWs({
+        txs: [req.victimTxHash, req.signedBackrunRawTx],
+        blockNumber: req.targetBlock,
+        replacementUuid: req.replacementUuid,
+      });
+    } catch (err) {
+      if (this.activeBundles.get(req.replacementUuid) === nextRec) {
+        if (priorRec) this.activeBundles.set(req.replacementUuid, priorRec);
+        else this.activeBundles.delete(req.replacementUuid);
+      }
+      throw err;
+    }
+    const rttMs = performance.now() - t0;
+    this.submittedCount++;
+    this.appendShadowRecord({
+      ts: new Date().toISOString(),
+      mode: "live",
+      bundleHash,
+      victimTxHash: req.victimTxHash,
+      targetBlock: req.targetBlock,
+      replacementUuid: req.replacementUuid,
+      wave: req.wave,
+      profitToken: req.profitToken ?? "WETH",
+      bribeMode: req.bribeMode ?? "coinbase-transfer",
+      grossProfitRaw: req.expectedGrossProfitRaw?.toString(),
+      grossProfitWeth: req.expectedGrossProfitWeth.toString(),
+      coinbaseBidWei: req.coinbaseBidWei.toString(),
+      netProfitWei: req.expectedNetProfitWei.toString(),
+      gasUsed: req.gasUsed.toString(),
+      rpcRttMs: Math.round(rttMs * 100) / 100,
+      evalMs: Math.round(req.evalMs * 100) / 100,
+    });
+    this.log(
+      "info",
+      `[LIVE] submitted wave=${req.wave} target=${req.targetBlock} bundle=${bundleHash} ` +
+        `profitTok=${(req.profitToken ?? "WETH").slice(0, 10)} mode=${req.bribeMode ?? "coinbase-transfer"} ` +
+        `bid=${ethers.formatEther(req.coinbaseBidWei)} net=${ethers.formatEther(req.expectedNetProfitWei)} ETH rtt=${rttMs.toFixed(1)}ms`,
+    );
+    return {
+      mode: "live",
+      accepted: true,
+      bundleHash,
+      replacementUuid: req.replacementUuid,
+      targetBlock: req.targetBlock,
+      rpcRttMs: rttMs,
+    };
+  }
+
+  async cancelBackrun(replacementUuid: string): Promise<boolean> {
+    assertMevBlockerEndpointAllowed(this.opts.transport.endpointUrl, {
+      allowLocalhostForTests: this.opts.allowLocalhostForTests,
+    });
+    this.activeBundles.delete(replacementUuid);
+    if (this.dryRun) {
+      this.cancelledCount++;
+      return true;
+    }
+    const ok = await this.opts.transport.cancelBundleOverWs(replacementUuid);
+    if (ok) this.cancelledCount++;
+    return ok;
+  }
+
+  /** Cancels any active bundles whose targetBlock is <= newHeadBlock (no longer eligible). */
+  async cancelExpiredBundles(newHeadBlock: number): Promise<number> {
+    let count = 0;
+    for (const [uuid, rec] of [...this.activeBundles.entries()]) {
+      if (rec.targetBlock <= newHeadBlock) {
+        await this.cancelBackrun(uuid).catch(() => {});
+        count++;
+      }
+    }
+    return count;
+  }
+}

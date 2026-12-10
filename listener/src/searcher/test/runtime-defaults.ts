@@ -76,11 +76,11 @@ const liveBlockScanStageSettings = readFileSync(
 );
 const combinedLiveSource = `${searcherMain}\n${liveBlockScanRuntime}`;
 const blockscanHopDefault = BLOCKSCAN_ENUMERATION_DEFAULTS.maxHops;
-assert(blockscanHopDefault === 6 && searcherMain.includes(
+assert(blockscanHopDefault === 5 && searcherMain.includes(
   "const DEFAULT_BLOCKSCAN_MAX_HOPS = BLOCKSCAN_ENUMERATION_DEFAULTS.maxHops;",
 ) && liveBlockScanRuntime.includes(
   "const DEFAULT_BLOCKSCAN_MAX_HOPS = BLOCKSCAN_ENUMERATION_DEFAULTS.maxHops;",
-), "paired blockscan defaults to at most six hops from the shared configuration");
+), "paired blockscan defaults to at most five hops from the shared configuration");
 const blockscanHopReads = [...searcherMain.matchAll(
   /Number\(\s*process\.env\.SEARCHER_BLOCKSCAN_MAX_HOPS \?\? DEFAULT_BLOCKSCAN_MAX_HOPS,?\s*\)/g,
 )];
@@ -88,7 +88,7 @@ assert(blockscanHopReads.length === 2, "scanner and existing final-floor derivat
 for (const read of blockscanHopReads) {
   const resolve = new Function("process", "DEFAULT_BLOCKSCAN_MAX_HOPS", `return ${read[0]};`) as
     (process: { env: { SEARCHER_BLOCKSCAN_MAX_HOPS?: string } }, fallback: number) => number;
-  for (const [configured, expected] of [[undefined, 6], ["3", 3], ["4", 4], ["6", 6]] as const) {
+  for (const [configured, expected] of [[undefined, 5], ["3", 3], ["4", 4], ["5", 5], ["6", 6]] as const) {
     assert(resolve({ env: { SEARCHER_BLOCKSCAN_MAX_HOPS: configured } }, blockscanHopDefault) === expected,
       `blockscan hop default/override: ${configured} -> ${expected}`);
   }

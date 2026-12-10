@@ -35,6 +35,7 @@ import {
   PRODUCTION_BOTVM_DEPLOY_BLOCK,
   PRODUCTION_BOTVM_DEPLOY_TX_HASH,
   PRODUCTION_BOTVM_NATIVE_SWEEP_MAGIC_HEX,
+  PRODUCTION_BOTVM_V3_FAST_OPCODES_MAGIC_HEX,
   PRODUCTION_BOTVM_OWNER,
   PRODUCTION_BOTVM_RUNTIME_BYTES,
   PRODUCTION_LIVE_CONTINUATION_DIR,
@@ -324,7 +325,8 @@ export class RunWindow {
       provider.send('eth_getBalance', [profile.wallet, pin]),
     ]);
     assert.equal(ethers.keccak256(code), profile.executorCodeHash, 'deployed executor changed');
-    assert(code.toLowerCase().includes('${PRODUCTION_BOTVM_NATIVE_SWEEP_MAGIC_HEX}'), 'deployed executor missing BotVM v2 native 0x10 sweep');
+    assert(code.toLowerCase().includes('${PRODUCTION_BOTVM_NATIVE_SWEEP_MAGIC_HEX}'), 'deployed executor missing BotVM v2/v3 native 0x10 sweep');
+    assert(code.toLowerCase().includes('${PRODUCTION_BOTVM_V3_FAST_OPCODES_MAGIC_HEX}'), 'deployed executor missing BotVM v3 0x11/0x12 fast opcodes');
     assert.equal(ethers.AbiCoder.defaultAbiCoder().decode(['address'], owner)[0].toLowerCase(), profile.wallet.toLowerCase(), 'owner mismatch');
     assert(BigInt(balance) > 2n * RESERVE && BigInt(balance) <= MAX_WALLET, 'wallet outside bounded range');
     return {provider,endpoint,ethers,balance:BigInt(balance),head:head.number,readiness,journal,
@@ -848,6 +850,10 @@ export async function packageManualLiveRelease({
     linkedHex.includes(PRODUCTION_BOTVM_NATIVE_SWEEP_MAGIC_HEX),
     'BotVM.json missing native 0x10 sweep magic',
   );
+  assert(
+    linkedHex.includes(PRODUCTION_BOTVM_V3_FAST_OPCODES_MAGIC_HEX),
+    'BotVM.json missing BotVM v3 0x11/0x12 fast opcode magic',
+  );
 
   // 3. Copy SQL runtime-input files
   mkdirSync(join(stagingRelease, 'runtime-input'), { mode: 0o700 });
@@ -867,6 +873,14 @@ export async function packageManualLiveRelease({
     join(acceptanceRoot, 'tables/program-bindings'),
     join(stagingRelease, 'acceptance/program-bindings'),
   );
+  const srcTouchBindings = join(acceptanceRoot, 'tables/touch-bindings/edge-touch-bindings.ndjson.gz');
+  if (existsSync(srcTouchBindings)) {
+    mkdirSync(join(stagingRelease, 'acceptance/tables/touch-bindings'), { recursive: true, mode: 0o700 });
+    copyFileSync(
+      srcTouchBindings,
+      join(stagingRelease, 'acceptance/tables/touch-bindings/edge-touch-bindings.ndjson.gz'),
+    );
+  }
 
   const stagedVenuesRoot = join(
     stagingRelease,

@@ -1,4 +1,6 @@
 export declare const GCS_SECRET_PLACEHOLDER: string;
+export declare const WITNESS_TX_TABLE_PLACEHOLDER: string;
+export declare const EXT_ADDR_TABLE_PLACEHOLDER: string;
 
 export declare function injectGcsSecretIntoSql(sql: string, bearerToken?: string): string;
 

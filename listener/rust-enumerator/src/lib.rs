@@ -131,6 +131,31 @@ pub struct CompactJointDeltaInput {
     pub slots_len: Option<u32>,
 }
 
+#[napi(object)]
+pub struct CompactJointOverlayInput {
+    pub indices: Uint32Array,
+    pub has_value: Uint8Array,
+    pub val_float: Float64Array,
+    pub quote_float: Float64Array,
+    pub bigint_words: Uint32Array,
+    pub bigint_offsets: Uint32Array,
+    pub signal_buys: Uint32Array,
+    pub signal_sells: Uint32Array,
+    pub funding_tokens: Uint32Array,
+    pub funding_empty: bool,
+    pub min_spread_bps: f64,
+    pub max_hops: f64,
+    pub allow_repeated_pools: bool,
+    pub allow_repeated_tokens: bool,
+    pub prefix_pruning_enabled: bool,
+    pub max_prefix_drawdown_bps: f64,
+    pub hop_tokens_per_step: f64,
+    pub deadline_at_ms: f64,
+    pub threads: u32,
+    pub memory_limit_bytes: f64,
+    pub max_results: Option<u32>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 #[napi(object)]
 pub struct EnumerationStats {
@@ -1447,6 +1472,18 @@ impl JointGraphSession {
         on_cycle: JsFunction,
     ) -> Result<EnumerationStats> {
         self.inner.update_and_enumerate(delta, |indices, n, d| {
+            emit_js_cycle(&env, &on_cycle, indices, n, d)
+        })
+    }
+
+    #[napi]
+    pub fn enumerate_with_overlay(
+        &self,
+        env: Env,
+        overlay: CompactJointOverlayInput,
+        on_cycle: JsFunction,
+    ) -> Result<EnumerationStats> {
+        self.inner.enumerate_with_overlay(overlay, |indices, n, d| {
             emit_js_cycle(&env, &on_cycle, indices, n, d)
         })
     }

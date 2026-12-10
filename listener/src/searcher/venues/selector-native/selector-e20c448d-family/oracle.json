@@ -1,0 +1,31 @@
+{
+  "format": "selector-oracle-touch/v1",
+  "selector": "0xe20c448d",
+  "probes": [
+    {
+      "id": "dollar-store-price-feeds",
+      "kind": "oracle-getters",
+      "rootCalls": [
+        {
+          "to": "$pool",
+          "call": "function assetPriceFeed(address) view returns (address)",
+          "args": [
+            "$tokenIn"
+          ]
+        },
+        {
+          "to": "$pool",
+          "call": "function assetPriceFeed(address) view returns (address)",
+          "args": [
+            "$tokenOut"
+          ]
+        }
+      ],
+      "childCalls": [
+        {
+          "call": "function aggregator() view returns (address)"
+        }
+      ]
+    }
+  ]
+}

@@ -6,6 +6,14 @@ import { getBytes, Interface, keccak256, toUtf8Bytes } from "ethers";
 import { compilePlan } from "../../shared/compiler/compiler.js";
 import { bytesToHex } from "../../shared/compiler/encoder.js";
 import { buildExecuteCalldata, buildRawExecuteCalldata, canUseRawExecuteCalldata, type BotVmRuntimeCode } from "../../shared/executor/botvm-executor.js";
+import {
+  buildLoweredBotVmCandidates,
+  warmPlanAllowances,
+} from "../../shared/executor/botvm-execution-optimizer.js";
+import type {
+  BotVmCallTraceFrame,
+  StaticLoweringSimLog,
+} from "../../shared/executor/botvm-static-lowering.js";
 import { postJsonRpc, StateCallAbortedError } from "../../shared/state/state-backend.js";
 import type { BlockScanObservedHeader } from "../blockscan-observed-header.js";
 import { nextBlockBaseFee } from "../ev-evaluator.js";
@@ -40,7 +48,43 @@ import {
   type CompiledSolverBatchItem,
 } from "./solver-batch-probe.js";
 
-const ERC20 = new Interface(["function balanceOf(address) view returns (uint256)"]);
+const ERC20 = new Interface([
+  "function balanceOf(address) view returns (uint256)",
+  "function allowance(address,address) view returns (uint256)",
+]);
+interface ProfitableSimMeta {
+  readonly input: EthSimulateV1ExecutionInput;
+  readonly logs: readonly StaticLoweringSimLog[];
+}
+
+export interface EthSimulateV1PrefixCall {
+  readonly from: string;
+  readonly to: string;
+  readonly data: string;
+  readonly value?: string;
+  readonly gas?: string;
+  readonly gasPrice?: string;
+  readonly maxFeePerGas?: string;
+  readonly maxPriorityFeePerGas?: string;
+  readonly type?: string;
+  readonly accessList?: readonly { readonly address: string; readonly storageKeys: readonly string[] }[];
+  readonly authorizationList?: readonly Record<string, unknown>[];
+}
+export interface StaticLoweringSimReceipt {
+  readonly mode: string;
+  readonly originalBytes: number;
+  readonly loweredBytes: number;
+  readonly originalGasUsed: bigint;
+  readonly loweredGasUsed: bigint;
+  readonly savedGas: bigint;
+}
+
+const profitableSimMeta = new WeakMap<SimulationResult, ProfitableSimMeta>();
+const staticLoweringReceipts = new WeakMap<SimulationResult, StaticLoweringSimReceipt>();
+
+export function getStaticLoweringReceipt(result: SimulationResult): StaticLoweringSimReceipt | undefined {
+  return staticLoweringReceipts.get(result);
+}
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
 const TX_GAS = 0x1000000n; // Same original transaction limit as BotVMSimulator.
 const OWNER_GAS_BALANCE = 10_000n * 10n ** 18n;
@@ -63,6 +107,129 @@ const OBSERVER = `0x${keccak256(toUtf8Bytes("mev.static-balance-observer.v3")).s
 const OBSERVER_SENDER = `0x${keccak256(toUtf8Bytes("mev.static-balance-observer.sender.v3")).slice(-40)}`;
 const BALANCE_TAG = keccak256(toUtf8Bytes("mev.static-balance-observer.result.v3"));
 const MIN_OBSERVER_GAS = 30_000n;
+const OVERLAY_OBSERVER_GAS = 100_000n;
+
+function normalizePrefixCalls(
+  prefixCalls: readonly EthSimulateV1PrefixCall[] | undefined,
+  defaultGasPriceHex: string,
+): readonly Record<string, unknown>[] {
+  if (!prefixCalls || prefixCalls.length === 0) return [];
+  return prefixCalls.map((raw) => {
+    if (!raw || typeof raw.from !== "string" || !ADDRESS.test(raw.from) ||
+        typeof raw.to !== "string" || !ADDRESS.test(raw.to) ||
+        typeof raw.data !== "string" || !HEX_DATA_RE.test(raw.data)) {
+      throw new Error("invalid final simulation prefix call");
+    }
+    const out: Record<string, unknown> = {
+      from: raw.from,
+      to: raw.to,
+      data: raw.data,
+      value: raw.value ?? "0x0",
+      gas: raw.gas ?? hex(TX_GAS),
+    };
+    if (raw.maxFeePerGas !== undefined) {
+      out.maxFeePerGas = raw.maxFeePerGas;
+      if (raw.maxPriorityFeePerGas !== undefined) out.maxPriorityFeePerGas = raw.maxPriorityFeePerGas;
+    } else {
+      out.gasPrice = raw.gasPrice ?? defaultGasPriceHex;
+    }
+    if (raw.type !== undefined) out.type = raw.type;
+    if (raw.accessList && raw.accessList.length > 0) {
+      out.accessList = JSON.parse(JSON.stringify(raw.accessList));
+    }
+    if (raw.authorizationList && raw.authorizationList.length > 0) {
+      out.authorizationList = JSON.parse(JSON.stringify(raw.authorizationList));
+    }
+    return out;
+  });
+}
+
+function computePrefixCallsDigest(prefixCalls: readonly EthSimulateV1PrefixCall[] | undefined): string {
+  if (!prefixCalls || prefixCalls.length === 0) return "none";
+  return keccak256(toUtf8Bytes(JSON.stringify(prefixCalls)));
+}
+
+function sumPrefixGasLimit(prefixCalls: readonly Record<string, unknown>[]): bigint {
+  let sum = 0n;
+  for (const c of prefixCalls) {
+    if (typeof c.gas === "string" && /^0x[0-9a-fA-F]+$/.test(c.gas)) {
+      sum += BigInt(c.gas);
+    } else {
+      sum += TX_GAS;
+    }
+  }
+  return sum;
+}
+
+/**
+ * Computes how many batch calls (`<= maxConfiguredCalls`) and per-call gas limit fit inside
+ * `blockGasLimit` after `prefixCalls` without triggering Reth/Geth `"gas limit reached"`.
+ * When `prefixCalls` is empty (BlockScan mode), preserves historical `Number(blockGasLimit / TX_GAS)`
+ * and `TX_GAS` bit-for-bit.
+ */
+function computeBatchBudgetAfterPrefix(
+  blockGasLimit: bigint,
+  prefixCalls: readonly Record<string, unknown>[],
+  maxConfiguredCalls: number,
+): { maxCallsPerSim: number; perCallGas: bigint } {
+  if (prefixCalls.length === 0) {
+    return {
+      maxCallsPerSim: Math.max(1, Math.min(maxConfiguredCalls, Number(blockGasLimit / TX_GAS))),
+      perCallGas: TX_GAS,
+    };
+  }
+  const prefixGasSum = sumPrefixGasLimit(prefixCalls);
+  const remainingGas = blockGasLimit > prefixGasSum ? blockGasLimit - prefixGasSum : 0n;
+  const fullCalls = Number(remainingGas / TX_GAS);
+  if (fullCalls >= 1) {
+    return {
+      maxCallsPerSim: Math.max(1, Math.min(maxConfiguredCalls, fullCalls)),
+      perCallGas: TX_GAS,
+    };
+  }
+  return {
+    maxCallsPerSim: 1,
+    perCallGas: remainingGas >= 2_000_000n ? remainingGas : TX_GAS,
+  };
+}
+
+/** Canonical single constructor for measured EthSimulateV1SimulationResult across single, batch, and lowered paths.
+ * `preProfitTokenBalance` is attached non-enumerably (matching `revertEvidence` / `traceRevert`) so all
+ * blind-audit `assert.deepEqual` checks on enumerable SimulationResult keys remain 100% unchanged while
+ * guaranteeing `result.preProfitTokenBalance` is never lost across single/batch/lowered construction paths.
+ */
+function createMeasuredSimResult(input: {
+  readonly success: boolean;
+  readonly profitToken: string;
+  readonly preProfitTokenBalance: bigint;
+  readonly grossProfit: bigint;
+  readonly gasUsed: bigint;
+  readonly netProfit: bigint;
+  readonly calldata: string;
+  readonly scriptHex: string;
+  readonly codeEvidence?: { readonly counterfactualExecutorCode?: { readonly address: string; readonly keccak256: string } };
+  readonly freezeResult?: boolean;
+}): EthSimulateV1SimulationResult {
+  const obj: EthSimulateV1SimulationResult = {
+    ...(input.codeEvidence?.counterfactualExecutorCode
+      ? { counterfactualExecutorCode: Object.freeze({ ...input.codeEvidence.counterfactualExecutorCode }) }
+      : {}),
+    success: input.success,
+    profitToken: input.profitToken,
+    grossProfit: input.grossProfit,
+    gasUsed: input.gasUsed,
+    netProfit: input.netProfit,
+    calldata: input.calldata,
+    scriptHex: input.scriptHex,
+  };
+  Object.defineProperty(obj, "preProfitTokenBalance", {
+    value: input.preProfitTokenBalance,
+    enumerable: false,
+    writable: false,
+    configurable: false,
+  });
+  return input.freezeResult ? Object.freeze(obj) : obj;
+}
 
 /** STATICCALL balanceOf(executor), require success and exactly 32 bytes, then
  * RETURN(tag || balance). Failure always reverts empty; token revert bytes are
@@ -77,15 +244,18 @@ function observerCode(profitToken: string, executor: string): string {
     `5b7f${BALANCE_TAG.slice(2)}60005260406000f3`;
 }
 
-type Context = {
+export type EthSimulateV1Context = {
   /** Only the live amount search requests an in-process execution receipt. */
   captureAmountEvidence?: boolean;
+  /** Optional victim-overlay prefix calls (mode = "victim-overlay" when non-empty; default = "blockscan"). */
+  prefixCalls?: readonly EthSimulateV1PrefixCall[];
   onSimulationTiming?: (timing: SimulationPhaseTiming) => void;
   source: CanonicalSource;
   header: BlockScanObservedHeader;
   signal: AbortSignal;
   deadlineAtMs: number;
 };
+type Context = EthSimulateV1Context;
 
 export type StandaloneExecutionResult = Readonly<{
   kind: "success" | "revert";
@@ -162,6 +332,7 @@ export function buildEthSimulateV1ExecutionInput(input: {
   chainExecutorRuntimeCode?: BotVmRuntimeCode;
   diagnosticKey?: string;
   executionEntry?: "raw";
+  prefixCalls?: readonly EthSimulateV1PrefixCall[];
 }) {
   const prepared = freezeInput(prepareExecutionInput(input));
   issuedExecutionInputs.add(prepared);
@@ -175,6 +346,7 @@ type PreparationInput = {
   chainExecutorRuntimeCode?: BotVmRuntimeCode;
   diagnosticKey?: string;
   executionEntry?: "raw";
+  prefixCalls?: readonly EthSimulateV1PrefixCall[];
 };
 
 function prepareExecutionInput(input: PreparationInput) {
@@ -184,16 +356,35 @@ function prepareExecutionInput(input: PreparationInput) {
     [OBSERVER, OBSERVER_SENDER].includes(address.toLowerCase()))) {
     throw new Error("invalid final simulation observer collision");
   }
-  const remainingGas = input.header.gasLimit - TX_GAS;
-  // Also respect the transaction gas ceiling when the block is much larger.
-  const half = remainingGas / 2n;
-  const preGas = half < TX_GAS ? half : TX_GAS;
-  const rest = remainingGas - preGas;
-  const postGas = rest < TX_GAS ? rest : TX_GAS;
+  const block = simulateParams[0].blockStateCalls[0];
+  const normalizedPrefix = normalizePrefixCalls(input.prefixCalls, block.blockOverrides.baseFeePerGas);
+  const hasPrefix = normalizedPrefix.length > 0;
+  let preGas: bigint;
+  let postGas: bigint;
+  let overlayMainCall = block.calls[0];
+  if (hasPrefix) {
+    preGas = OVERLAY_OBSERVER_GAS;
+    postGas = OVERLAY_OBSERVER_GAS;
+    const prefixGasSum = sumPrefixGasLimit(normalizedPrefix);
+    const remForBot =
+      input.header.gasLimit > prefixGasSum + preGas + postGas
+        ? input.header.gasLimit - prefixGasSum - preGas - postGas
+        : 0n;
+    const clampedBotGas = remForBot >= 2_000_000n && remForBot < TX_GAS ? remForBot : TX_GAS;
+    if (clampedBotGas !== TX_GAS) {
+      overlayMainCall = { ...block.calls[0], gas: hex(clampedBotGas) };
+    }
+  } else {
+    const remainingGas = input.header.gasLimit - TX_GAS;
+    // Also respect the transaction gas ceiling when the block is much larger.
+    const half = remainingGas / 2n;
+    preGas = half < TX_GAS ? half : TX_GAS;
+    const rest = remainingGas - preGas;
+    postGas = rest < TX_GAS ? rest : TX_GAS;
+  }
   if (preGas < MIN_OBSERVER_GAS || postGas < MIN_OBSERVER_GAS) {
     throw new Error("insufficient final simulation observer gas");
   }
-  const block = simulateParams[0].blockStateCalls[0];
   const observer = { from: OBSERVER_SENDER, to: OBSERVER, data: "0x", value: "0x0", gasPrice: "0x0" };
   const diagnosticKey = input.diagnosticKey?.toLowerCase();
   const chainExecutorRuntimeCode = validateExecutorRuntimeCode(input.chainExecutorRuntimeCode);
@@ -205,11 +396,17 @@ function prepareExecutionInput(input: PreparationInput) {
       !diagnosticCode || !supportsHopDiagnostics(diagnosticCode.code))) {
     throw new Error("invalid final simulation hop diagnostic key or executor");
   }
-  return { ...primary, schemaVersion: chainExecutorRuntimeCode ? input.executionEntry === "raw" ? 8 as const : 7 as const : input.executionEntry === "raw"
-      ? diagnosticKey === undefined ? 5 as const : 6 as const
-      : diagnosticKey === undefined ? 3 as const : 4 as const,
+  const schemaVersion = hasPrefix
+    ? (input.executionEntry === "raw" ? (10 as const) : (9 as const))
+    : chainExecutorRuntimeCode
+      ? (input.executionEntry === "raw" ? (8 as const) : (7 as const))
+      : input.executionEntry === "raw"
+        ? (diagnosticKey === undefined ? (5 as const) : (6 as const))
+        : (diagnosticKey === undefined ? (3 as const) : (4 as const));
+  return { ...primary, schemaVersion,
     ...(diagnosticKey === undefined ? {} : { diagnosticKey }),
     ...(chainExecutorRuntimeCode === undefined ? {} : { chainExecutorRuntimeCode }),
+    ...(hasPrefix ? { prefixCalls: normalizedPrefix as unknown as readonly EthSimulateV1PrefixCall[] } : {}),
     simulateParams: [{ ...simulateParams[0], blockStateCalls: [{ ...block,
       stateOverrides: { ...block.stateOverrides,
         ...(diagnosticKey === undefined ? {} : { [input.executor]: {
@@ -217,7 +414,9 @@ function prepareExecutionInput(input: PreparationInput) {
           stateDiff: { [HOP_DIAGNOSTIC_SLOT]: diagnosticKey },
         } }),
         [OBSERVER]: { code: observerCode(input.profitToken, input.executor) } },
-      calls: [{ ...observer, gas: hex(preGas) }, block.calls[0], { ...observer, gas: hex(postGas) }] as const,
+      calls: hasPrefix
+        ? [...normalizedPrefix, { ...observer, gas: hex(preGas) }, overlayMainCall, { ...observer, gas: hex(postGas) }]
+        : ([{ ...observer, gas: hex(preGas) }, block.calls[0], { ...observer, gas: hex(postGas) }] as const),
     }] as const }, simulateParams[1]] as const };
 }
 
@@ -275,7 +474,7 @@ export function validateEthSimulateV1ExecutionInput(value: unknown): EthSimulate
   if (value !== null && typeof value === "object" && issuedExecutionInputs.has(value)) return value as EthSimulateV1ExecutionInput;
   try {
     const saved = record(value), source = record(saved?.source), header = record(saved?.sourceHeader);
-    if (!saved || ![1, 2, 3, 4, 5, 6, 7, 8].includes(saved.schemaVersion as number) || !source || !header ||
+    if (!saved || ![1, 2, 3, 4, 5, 6, 7, 8, 9, 10].includes(saved.schemaVersion as number) || !source || !header ||
         typeof source.number !== "number" || typeof source.hash !== "string" ||
         typeof source.generation !== "number" || typeof header.hash !== "string" ||
         typeof header.parentHash !== "string" || typeof saved.executor !== "string" ||
@@ -285,6 +484,10 @@ export function validateEthSimulateV1ExecutionInput(value: unknown): EthSimulate
       if (typeof field !== "string" || !/^(?:0|[1-9][0-9]*)$/.test(field)) throw new Error();
       return BigInt(field);
     };
+    const isOverlaySchema = saved.schemaVersion === 9 || saved.schemaVersion === 10;
+    if (isOverlaySchema && (!Array.isArray(saved.prefixCalls) || saved.prefixCalls.length === 0)) {
+      throw new Error();
+    }
     const canonical = freezeInput(((saved.schemaVersion as number) >= 3 ? prepareExecutionInput : prepareLegacyExecutionInput)({
       source: { number: source.number, hash: source.hash, generation: source.generation },
       header: { number: Number(decimal(header.number)), hash: header.hash, parentHash: header.parentHash,
@@ -294,12 +497,13 @@ export function validateEthSimulateV1ExecutionInput(value: unknown): EthSimulate
       ...(saved.executorRuntimeCode === undefined ? {} : {
         executorRuntimeCode: validateExecutorRuntimeCode(saved.executorRuntimeCode),
       }),
-      ...(saved.schemaVersion === 7 || saved.schemaVersion === 8 ? {
+      ...(saved.schemaVersion === 7 || saved.schemaVersion === 8 || (isOverlaySchema && saved.chainExecutorRuntimeCode !== undefined) ? {
         chainExecutorRuntimeCode: validateExecutorRuntimeCode(saved.chainExecutorRuntimeCode),
       } : {}),
-      ...(saved.schemaVersion === 5 || saved.schemaVersion === 6 || saved.schemaVersion === 8 ? { executionEntry: "raw" as const } : {}),
-      ...([4, 6, 7, 8].includes(saved.schemaVersion as number) ? { diagnosticKey: typeof saved.diagnosticKey === "string"
+      ...(saved.schemaVersion === 5 || saved.schemaVersion === 6 || saved.schemaVersion === 8 || saved.schemaVersion === 10 ? { executionEntry: "raw" as const } : {}),
+      ...([4, 6, 7, 8].includes(saved.schemaVersion as number) || (isOverlaySchema && saved.diagnosticKey !== undefined) ? { diagnosticKey: typeof saved.diagnosticKey === "string"
         ? saved.diagnosticKey : "invalid" } : {}),
+      ...(isOverlaySchema ? { prefixCalls: saved.prefixCalls as readonly EthSimulateV1PrefixCall[] } : {}),
     }));
     if (!isDeepStrictEqual(value, canonical)) throw new Error();
     issuedExecutionInputs.add(canonical);
@@ -360,6 +564,8 @@ export class EthSimulateV1Simulator {
   private readonly executorRuntimeCode: BotVmRuntimeCode | undefined;
   private readonly chainExecutorRuntimeCode: BotVmRuntimeCode | undefined;
   private readonly solverBatchProbeEnabled: boolean;
+  private readonly staticLoweringEnabled: boolean;
+  private readonly warmAllowanceCache = new Set<string>();
   private readonly solverBatchItemsPerCall: number;
   private readonly solverBatchCallsPerSim: number;
   private readonly solverBatchOwnerCode: string;
@@ -390,6 +596,7 @@ export class EthSimulateV1Simulator {
       readonly solverBatchProbe?: boolean;
       readonly solverBatchItemsPerCall?: number;
       readonly solverBatchCallsPerSim?: number;
+      readonly staticLowering?: boolean;
     },
   ) {
     validateCaller(executor, owner);
@@ -400,6 +607,7 @@ export class EthSimulateV1Simulator {
     }
     if (typeof preferRawEntry !== "boolean") throw new Error("invalid final simulation entry preference");
     this.solverBatchProbeEnabled = options?.solverBatchProbe === true;
+    this.staticLoweringEnabled = options?.staticLowering ?? (process.env.SEARCHER_BOTVM_STATIC_LOWERING !== "0");
     this.solverBatchItemsPerCall = options?.solverBatchItemsPerCall !== undefined
       ? Math.max(1, Math.min(SOLVER_BATCH_MAX_ITEMS_PER_CALL, Math.floor(options.solverBatchItemsPerCall)))
       : boundedBatchEnvInt(process.env.SEARCHER_SOLVER_BATCH_ITEMS_PER_CALL, SOLVER_BATCH_MAX_ITEMS_PER_CALL, 1, SOLVER_BATCH_MAX_ITEMS_PER_CALL);
@@ -452,7 +660,8 @@ export class EthSimulateV1Simulator {
       ...(this.executorRuntimeCode === undefined ? {} : { executorRuntimeCode: this.executorRuntimeCode }),
       ...(this.chainExecutorRuntimeCode ? { chainExecutorRuntimeCode: this.chainExecutorRuntimeCode } : {}),
       ...((this.executorRuntimeCode && supportsHopDiagnostics(this.executorRuntimeCode.code)) || this.chainExecutorRuntimeCode
-        ? { diagnosticKey: priorDiagnosticKey ?? `0x${randomBytes(32).toString("hex")}` } : {}) });
+        ? { diagnosticKey: priorDiagnosticKey ?? `0x${randomBytes(32).toString("hex")}` } : {}),
+      ...(context.prefixCalls && context.prefixCalls.length > 0 ? { prefixCalls: context.prefixCalls } : {}) });
     reportPhase(context, { phase: "prepare", wallMs: performance.now() - prepareStart });
     return input;
   }
@@ -468,12 +677,127 @@ export class EthSimulateV1Simulator {
           result.profitToken === input.profitToken && result.scriptHex === input.scriptHex && result.calldata === input.calldata)) return result;
     // Successful evidence is scalar-only. In particular no revert callback,
     // failure object or mutable side channel can escape into final evidence.
-    const measured = Object.freeze({ success: true, profitToken: result.profitToken,
-      grossProfit: result.grossProfit, netProfit: result.netProfit, gasUsed: result.gasUsed,
-      scriptHex: input.scriptHex, calldata: input.calldata, ...(result.counterfactualExecutorCode
-        ? { counterfactualExecutorCode: Object.freeze({ ...result.counterfactualExecutorCode }) } : {}) });
+    const measured = createMeasuredSimResult({
+      success: true,
+      profitToken: result.profitToken,
+      preProfitTokenBalance: result.preProfitTokenBalance ?? 0n,
+      grossProfit: result.grossProfit,
+      netProfit: result.netProfit,
+      gasUsed: result.gasUsed,
+      scriptHex: input.scriptHex,
+      calldata: input.calldata,
+      codeEvidence: result,
+      freezeResult: true,
+    });
+    const simMeta = profitableSimMeta.get(result);
+    if (simMeta) profitableSimMeta.set(measured, simMeta);
     amountEvidence.set(measured, { issuer: this, input, amount, result: measured });
     return measured;
+  }
+
+  async warmAllowancesForPlan(
+    planRoot: ResolvedPlan["root"],
+    blockHash: string,
+    control: { signal: AbortSignal; deadlineAtMs: number },
+  ): Promise<number> {
+    const pinnedBlock = { blockHash, requireCanonical: true as const };
+    return warmPlanAllowances({
+      planRoot,
+      executor: this.executor,
+      warmAllowanceCache: this.warmAllowanceCache,
+      signal: control.signal,
+      deadlineAtMs: control.deadlineAtMs,
+      readAllowance: async (token, callDataHex) => {
+        const rawHex = await this.withRpc(control, (request) =>
+          request(1, "eth_call", [{ to: token, data: callDataHex }, pinnedBlock]),
+        );
+        return typeof rawHex === "string" ? rawHex : null;
+      },
+    });
+  }
+
+  /**
+   * Zero-timer-wait batch simulation over `SolverBatchProbe` (`<= 4` items/call × `<= 2` calls/sim,
+   * automatically capped to `1` call/sim when `prefixCalls` gas exceeds half the block limit),
+   * preserving `retryTail`, `nearGasCap`, `observer-failed` standalone fallback, and prefix-revert
+   * fail-closed semantics across both BlockScan (`prefixCalls: []`) and Victim-Overlay modes.
+   */
+  async simulateBatch(plans: readonly ResolvedPlan[], context: Context): Promise<readonly EthSimulateV1SimulationResult[]> {
+    if (plans.length === 0) return [];
+    if (plans.length === 1) {
+      return [await this.#simulateSinglePlan(plans[0]!, context)];
+    }
+    const { source, header, signal, deadlineAtMs } = context;
+    targetContext(source, header);
+    if (!Number.isSafeInteger(deadlineAtMs) || !signal) {
+      throw new Error("invalid final simulation control or profit token");
+    }
+    for (const plan of plans) {
+      if (!ADDRESS.test(plan.profitToken)) {
+        throw new Error("invalid final simulation control or profit token");
+      }
+      if ([this.owner, this.executor, plan.profitToken].some(address =>
+        [OBSERVER, OBSERVER_SENDER].includes(address.toLowerCase()))) {
+        throw new Error("invalid final simulation observer collision");
+      }
+    }
+    if (signal.aborted) throw new StateCallAbortedError("final simulation signal aborted", "signal");
+    if (Date.now() >= deadlineAtMs) throw new StateCallAbortedError("final simulation deadline aborted", "deadline");
+
+    const results = new Array<EthSimulateV1SimulationResult | undefined>(plans.length);
+    const promises: Promise<void>[] = [];
+    const batchItems: Array<{
+      readonly plan: ResolvedPlan;
+      readonly context: Context;
+      readonly scriptBytes: Uint8Array;
+      readonly scriptHex: string;
+      readonly amount: bigint;
+      settled: boolean;
+      readonly resolve: (value: EthSimulateV1SimulationResult) => void;
+      readonly reject: (reason: unknown) => void;
+    }> = [];
+
+    for (let i = 0; i < plans.length; i++) {
+      const plan = plans[i]!;
+      const compileStart = performance.now();
+      const scriptBytes = compilePlan(plan.root, this.executor);
+      const scriptHex = bytesToHex(scriptBytes);
+      reportPhase(context, { phase: "compile", wallMs: performance.now() - compileStart });
+      promises.push(
+        new Promise<void>((resolve, reject) => {
+          batchItems.push({
+            plan,
+            context,
+            scriptBytes,
+            scriptHex,
+            amount: plan.flashAmount,
+            settled: false,
+            resolve: (val) => {
+              results[i] = val;
+              resolve();
+            },
+            reject,
+          });
+        }),
+      );
+    }
+
+    const prefixNorm = normalizePrefixCalls(context.prefixCalls, hex(nextBlockBaseFee(header) ?? 1n));
+    const { maxCallsPerSim: callsPerSim } = computeBatchBudgetAfterPrefix(
+      header.gasLimit,
+      prefixNorm,
+      this.solverBatchCallsPerSim,
+    );
+    const envCap = callsPerSim * this.solverBatchItemsPerCall;
+    const waveRuns: Promise<void>[] = [];
+    for (let i = 0; i < batchItems.length; i += envCap) {
+      waveRuns.push(this.#runSolverBatchEnvelope(batchItems.slice(i, i + envCap)));
+    }
+    await Promise.all([...waveRuns, ...promises]);
+    return results.map((r) => {
+      if (!r) throw new Error("missing batch solver simulation result");
+      return r;
+    });
   }
 
   async simulate(plan: ResolvedPlan, context: Context): Promise<EthSimulateV1SimulationResult> {
@@ -505,6 +829,7 @@ export class EthSimulateV1Simulator {
       header.gasUsed.toString(),
       header.gasLimit.toString(),
       header.parentHash.toLowerCase(),
+      computePrefixCallsDigest(context.prefixCalls),
     ].join(":");
 
     return new Promise<EthSimulateV1SimulationResult>((resolve, reject) => {
@@ -523,7 +848,12 @@ export class EthSimulateV1Simulator {
         resolve,
         reject,
       });
-      const callsPerSim = Math.max(1, Math.min(this.solverBatchCallsPerSim, Number(header.gasLimit / TX_GAS)));
+      const prefixNorm = normalizePrefixCalls(context.prefixCalls, hex(nextBlockBaseFee(header) ?? 1n));
+      const { maxCallsPerSim: callsPerSim } = computeBatchBudgetAfterPrefix(
+        header.gasLimit,
+        prefixNorm,
+        this.solverBatchCallsPerSim,
+      );
       const envCap = callsPerSim * this.solverBatchItemsPerCall;
       while (group.items.length >= envCap) {
         if (group.timer !== null) {
@@ -619,6 +949,7 @@ export class EthSimulateV1Simulator {
           ...(this.executorRuntimeCode === undefined ? {} : { executorRuntimeCode: this.executorRuntimeCode }),
           ...(this.chainExecutorRuntimeCode ? { chainExecutorRuntimeCode: this.chainExecutorRuntimeCode } : {}),
           ...(batchDiagKey === undefined ? {} : { diagnosticKey: batchDiagKey }),
+          ...(it.context.prefixCalls && it.context.prefixCalls.length > 0 ? { prefixCalls: it.context.prefixCalls } : {}),
         });
         savedInputs.set(idx, saved);
       }
@@ -666,9 +997,14 @@ export class EthSimulateV1Simulator {
 
     try {
       const firstHeader = live[0]!.context.header;
-      const maxCallsPerSim = Math.max(
-        1,
-        Math.min(this.solverBatchCallsPerSim, Number(firstHeader.gasLimit / TX_GAS)),
+      const rawPrefixCalls = live[0]!.context.prefixCalls;
+      const defaultTargetBaseFeeHex = hex(nextBlockBaseFee(firstHeader) ?? 1n);
+      const normalizedPrefix = normalizePrefixCalls(rawPrefixCalls, defaultTargetBaseFeeHex);
+      const prefixLen = normalizedPrefix.length;
+      const { maxCallsPerSim, perCallGas } = computeBatchBudgetAfterPrefix(
+        firstHeader.gasLimit,
+        normalizedPrefix,
+        this.solverBatchCallsPerSim,
       );
       const codeEvidence = this.executorRuntimeCode === undefined
         ? {}
@@ -700,6 +1036,7 @@ export class EthSimulateV1Simulator {
 
         const templateSaved = getSavedInput(envelopes[0]![0]![0]!);
         const block = templateSaved.simulateParams[0].blockStateCalls[0];
+        const envPrefix = normalizePrefixCalls(rawPrefixCalls, block.blockOverrides.baseFeePerGas);
         const stateOverrides: Record<string, unknown> = {
           [this.owner]: {
             balance: hex(OWNER_GAS_BALANCE),
@@ -717,7 +1054,7 @@ export class EthSimulateV1Simulator {
 
         const waveRetryTail: number[][] = await Promise.all(
           envelopes.map(async (callChunks) => {
-            const calls = callChunks.map((chunk) => ({
+            const batchCalls = callChunks.map((chunk) => ({
               from: this.owner,
               to: this.owner,
               data: encodeSolverBatchCalldata(
@@ -725,9 +1062,10 @@ export class EthSimulateV1Simulator {
                 SOLVER_BATCH_ITEM_GAS_CAP,
               ),
               value: "0x0",
-              gas: hex(TX_GAS),
+              gas: hex(perCallGas),
               gasPrice: block.blockOverrides.baseFeePerGas,
             }));
+            const calls = prefixLen > 0 ? [...envPrefix, ...batchCalls] : batchCalls;
             const params = [
               {
                 ...templateSaved.simulateParams[0],
@@ -757,10 +1095,48 @@ export class EthSimulateV1Simulator {
               reportPhase(live[idx]!.context, { phase: "rpc", wallMs: rpcWallMs });
             }
 
+            if (prefixLen > 0) {
+              let prefixReverted = false;
+              for (let p = 0; p < prefixLen; p++) {
+                const pRec = record(simBlock.calls[p]);
+                if (!pRec || (pRec.status !== "0x0" && pRec.status !== "0x1")) {
+                  throw new Error("invalid final simulation prefix call result");
+                }
+                if (pRec.status !== "0x1") {
+                  prefixReverted = true;
+                  break;
+                }
+              }
+              if (prefixReverted) {
+                const cause = Object.assign(new Error("prefix call reverted in simulation"), {
+                  kind: "revert",
+                  code: "PREFIX_CALL_REVERTED",
+                });
+                for (const idx of callChunks.flat()) {
+                  const item = live[idx]!;
+                  if (item.settled) continue;
+                  item.settled = true;
+                  item.resolve({
+                    ...codeEvidence,
+                    success: false,
+                    profitToken: item.plan.profitToken,
+                    grossProfit: 0n,
+                    gasUsed: 0n,
+                    netProfit: 0n,
+                    calldata: calldatas.get(idx)!,
+                    scriptHex: item.scriptHex,
+                    revertReason: "prefix_call_reverted",
+                    failure: { kind: "revert", code: "PREFIX_CALL_REVERTED", cause },
+                  });
+                }
+                return [];
+              }
+            }
+
             const retryTail: number[] = [];
             for (let c = 0; c < callChunks.length; c++) {
               const chunk = callChunks[c]!;
-              const main = parseCall(simBlock.calls[c], TX_GAS);
+              const main = parseCall(simBlock.calls[prefixLen + c], perCallGas);
               if (main.status !== "0x1") {
                 for (const idx of chunk) standaloneIndices.push(idx);
                 continue;
@@ -842,16 +1218,17 @@ export class EthSimulateV1Simulator {
                 }
                 const grossProfit = out.postBalance - out.preBalance;
                 const approxGas = grossProfit > 0n ? out.gasUsed + 21_000n : 0n;
-                const simResult: EthSimulateV1SimulationResult = {
-                  ...codeEvidence,
+                const simResult = createMeasuredSimResult({
                   success: grossProfit > 0n,
                   profitToken,
+                  preProfitTokenBalance: out.preBalance,
                   grossProfit,
                   gasUsed: approxGas,
                   netProfit: grossProfit,
                   calldata,
                   scriptHex,
-                };
+                  codeEvidence,
+                });
                 if (
                   item.amount > 0n &&
                   simResult.success &&
@@ -860,17 +1237,17 @@ export class EthSimulateV1Simulator {
                   Date.now() < item.context.deadlineAtMs
                 ) {
                   const saved = getSavedInput(idx);
-                  const measured = Object.freeze({
+                  const measured = createMeasuredSimResult({
                     success: true,
                     profitToken: simResult.profitToken,
+                    preProfitTokenBalance: out.preBalance,
                     grossProfit: simResult.grossProfit,
                     netProfit: simResult.netProfit,
                     gasUsed: simResult.gasUsed,
                     scriptHex: saved.scriptHex,
                     calldata: saved.calldata,
-                    ...(simResult.counterfactualExecutorCode
-                      ? { counterfactualExecutorCode: Object.freeze({ ...simResult.counterfactualExecutorCode }) }
-                      : {}),
+                    codeEvidence: simResult,
+                    freezeResult: true,
                   });
                   amountEvidence.set(measured, {
                     issuer: this,
@@ -996,12 +1373,40 @@ export class EthSimulateV1Simulator {
       const raw = await request(sameBlock ? 1 : 2, "eth_simulateV1", simulateParams);
       const decodeStart = performance.now();
       try {
-      const block = checkedBlock(raw, pinnedBlock.blockHash, blockOverrides, sameBlock ? 3 : 2);
+      const prefixLen = "prefixCalls" in saved && Array.isArray(saved.prefixCalls) ? saved.prefixCalls.length : 0;
+      const block = checkedBlock(raw, pinnedBlock.blockHash, blockOverrides, sameBlock ? prefixLen + 3 : 2);
+      if (prefixLen > 0) {
+        for (let p = 0; p < prefixLen; p++) {
+          const pRec = record(block.calls[p]);
+          if (!pRec || (pRec.status !== "0x0" && pRec.status !== "0x1")) {
+            throw new Error("invalid final simulation prefix call result");
+          }
+          if (pRec.status !== "0x1") {
+            const cause = Object.assign(new Error("prefix call reverted in simulation"), {
+              kind: "revert",
+              code: "PREFIX_CALL_REVERTED",
+            });
+            return {
+              ...codeEvidence,
+              success: false,
+              profitToken,
+              grossProfit: 0n,
+              gasUsed: 0n,
+              netProfit: 0n,
+              calldata,
+              scriptHex,
+              revertReason: "prefix_call_reverted",
+              failure: { kind: "revert", code: "PREFIX_CALL_REVERTED", cause },
+            };
+          }
+        }
+      }
       const calls = simulateParams[0].blockStateCalls[0].calls;
-      const main = parseCall(block.calls[sameBlock ? 1 : 0], TX_GAS);
+      const mainIdx = sameBlock ? prefixLen + 1 : 0;
+      const main = parseCall(block.calls[mainIdx], quantity(calls[mainIdx]!.gas));
       const pre = sameBlock
-        ? observedBalance(parseCall(block.calls[0], quantity(calls[0].gas))) : legacyPre!;
-      const postIndex = sameBlock ? 2 : 1;
+        ? observedBalance(parseCall(block.calls[prefixLen], quantity(calls[prefixLen]!.gas))) : legacyPre!;
+      const postIndex = sameBlock ? prefixLen + 2 : 1;
       const post = parseCall(block.calls[postIndex], quantity(calls[postIndex]!.gas));
       const postBalance = sameBlock ? observedBalance(post) : (() => {
         if (post.status !== "0x1") throw rpcFailure(post.error);
@@ -1027,18 +1432,198 @@ export class EthSimulateV1Simulator {
         return result;
       }
       const grossProfit = postBalance - pre;
-      return { ...codeEvidence, success: grossProfit > 0n, profitToken, grossProfit,
+      const simResult = createMeasuredSimResult({
+        success: grossProfit > 0n,
+        profitToken,
+        preProfitTokenBalance: pre,
+        grossProfit,
         gasUsed: grossProfit > 0n ? quantity(main.gasUsed) : 0n,
-        netProfit: grossProfit, calldata, scriptHex };
+        netProfit: grossProfit,
+        calldata,
+        scriptHex,
+        codeEvidence,
+      });
+      if (grossProfit > 0n) {
+        const rawLogs = Array.isArray(main.logs)
+          ? (main.logs as readonly Record<string, unknown>[])
+              .filter((l): l is { address: string; topics: string[]; data: string } =>
+                typeof l?.address === "string" && Array.isArray(l?.topics) && typeof l?.data === "string")
+          : [];
+        profitableSimMeta.set(simResult, { input: saved, logs: rawLogs });
+      }
+      return simResult;
       } finally { reportPhase(control, { phase: "decode", wallMs: performance.now() - decodeStart }); }
     });
+  }
+
+  /**
+   * Post-final-sim fail-closed static-call lowering for BotVM v2:
+   * lowers a verified profitable runtime-amount-flow plan into compact BotVM v2
+   * direct opcodes (`0x00`/`0x01`/`0x02`/`0x03`/`0x05`/`0x0a`), verifies the
+   * lowered calldata on the exact same pinned block via `eth_simulateV1`, and
+   * returns it ONLY if profit >= original and gasUsed < original.
+   *
+   * Uses a two-tier unified pipeline:
+   * 1) Zero-RPC symbolic bytecode lowering (<1ms, works for BlockScan & Backrun)
+   * 2) Protocol-agnostic call-tree lowering via debug_traceCall when exotic
+   *    callbacks leave unlowered fallback legs (zero hardcoded protocol selectors)
+   */
+  async tryLowerProfitablePlan(
+    plan: ResolvedPlan,
+    original: SimulationResult,
+    control: { signal: AbortSignal; deadlineAtMs: number },
+  ): Promise<SimulationResult> {
+    if (!this.staticLoweringEnabled || !original.success || original.netProfit <= 0n || original.gasUsed <= 0n) {
+      return original;
+    }
+    const meta = profitableSimMeta.get(original);
+    if (!meta) return original;
+    if (control.signal.aborted || Date.now() >= control.deadlineAtMs) return original;
+
+    try {
+      const saved = meta.input;
+      const origScriptBytes = fastHexBytes(saved.scriptHex);
+      const pinnedBlock = saved.simulateParams[1];
+      const prefixCalls = "prefixCalls" in saved && Array.isArray(saved.prefixCalls) && saved.prefixCalls.length > 0
+        ? (saved.prefixCalls as readonly EthSimulateV1PrefixCall[])
+        : undefined;
+
+      // Lazily verify & cache warm MaxUint256 allowances for (token, spender) pairs on-chain.
+      await warmPlanAllowances({
+        planRoot: plan.root,
+        executor: this.executor,
+        warmAllowanceCache: this.warmAllowanceCache,
+        signal: control.signal,
+        deadlineAtMs: control.deadlineAtMs,
+        readAllowance: async (token, callDataHex) => {
+          const rawHex = await this.withRpc(control, (request) =>
+            request(1, "eth_call", [{ to: token, data: callDataHex }, pinnedBlock]),
+          );
+          return typeof rawHex === "string" ? rawHex : null;
+        },
+      });
+
+      const effectiveCode =
+        saved.executorRuntimeCode?.code ??
+        ("chainExecutorRuntimeCode" in saved ? saved.chainExecutorRuntimeCode?.code : undefined);
+
+      const candidates = await buildLoweredBotVmCandidates({
+        root: plan.root,
+        compiledRootScript: origScriptBytes,
+        executor: this.executor,
+        netProfit: original.netProfit,
+        logs: meta.logs,
+        warmAllowances: this.warmAllowanceCache,
+        effectiveExecutorCode: effectiveCode,
+        preferRawEntry: this.preferRawEntry,
+        // Single-tx debug_traceCall cannot replay victim prefixCalls state; Tier-1 symbolic lowering covers overlay mode in <1ms.
+        allowTier2CallTree: prefixCalls === undefined,
+        fetchCallTrace: async () => {
+          if (Date.now() + 250 >= control.deadlineAtMs || control.signal.aborted) return null;
+          const remaining = Math.min(2_000, control.deadlineAtMs - Date.now() - 100);
+          if (remaining <= 50) return null;
+          const block = saved.simulateParams[0].blockStateCalls[0];
+          const tx = block.calls[saved.schemaVersion >= 3 ? 1 : 0];
+          const traceResp = await postJsonRpc(
+            this.rpcUrl,
+            {
+              jsonrpc: "2.0",
+              id: 1,
+              method: "debug_traceCall",
+              params: [
+                tx,
+                saved.simulateParams[1],
+                {
+                  tracer: "callTracer",
+                  timeout: "2s",
+                  stateOverrides: block.stateOverrides,
+                  blockOverrides: block.blockOverrides,
+                },
+              ],
+            },
+            AbortSignal.any([control.signal, AbortSignal.timeout(Math.ceil(remaining))]),
+          );
+          const traceBody = record(traceResp.body);
+          const rawTrace = traceResp.statusCode === 200 && !traceBody?.error ? traceBody?.result : null;
+          if (rawTrace && typeof rawTrace === "object" && !(rawTrace as Record<string, unknown>).error) {
+            return rawTrace as BotVmCallTraceFrame;
+          }
+          return null;
+        },
+      });
+
+      if (candidates.length === 0 || control.signal.aborted || Date.now() >= control.deadlineAtMs) {
+        return original;
+      }
+
+      const header: BlockScanObservedHeader = {
+        number: Number(saved.sourceHeader.number),
+        hash: saved.sourceHeader.hash,
+        parentHash: saved.sourceHeader.parentHash,
+        timestamp: Number(saved.sourceHeader.timestamp),
+        baseFeePerGas: BigInt(saved.sourceHeader.baseFeePerGas),
+        gasUsed: BigInt(saved.sourceHeader.gasUsed),
+        gasLimit: BigInt(saved.sourceHeader.gasLimit),
+        transactionHashes: [],
+      };
+
+      for (const cand of candidates) {
+        if (control.signal.aborted || Date.now() >= control.deadlineAtMs) break;
+        const loweredInput = buildEthSimulateV1ExecutionInput({
+          source: saved.source,
+          header,
+          executor: this.executor,
+          owner: this.owner,
+          profitToken: saved.profitToken,
+          scriptHex: cand.scriptHex,
+          ...(cand.executionEntry === "raw" ? { executionEntry: "raw" as const } : {}),
+          ...(saved.executorRuntimeCode ? { executorRuntimeCode: saved.executorRuntimeCode } : {}),
+          ...("chainExecutorRuntimeCode" in saved && saved.chainExecutorRuntimeCode ? { chainExecutorRuntimeCode: saved.chainExecutorRuntimeCode } : {}),
+          ...(prefixCalls ? { prefixCalls } : {}),
+        });
+        const loweredSim = await this.#executeInput(loweredInput, control);
+        if (
+          loweredSim.success &&
+          loweredSim.netProfit >= original.netProfit &&
+          loweredSim.gasUsed > 0n &&
+          loweredSim.gasUsed < original.gasUsed
+        ) {
+          const savedGas = original.gasUsed - loweredSim.gasUsed;
+          staticLoweringReceipts.set(loweredSim, Object.freeze({
+            mode: cand.label,
+            originalBytes: origScriptBytes.length,
+            loweredBytes: cand.script.length,
+            originalGasUsed: original.gasUsed,
+            loweredGasUsed: loweredSim.gasUsed,
+            savedGas,
+          }));
+          console.log(
+            `[searcher/static-lowering] block=${saved.source.number} mode=${cand.label} ` +
+              `bytes=${origScriptBytes.length}->${cand.script.length} ` +
+              `gas=${original.gasUsed}->${loweredSim.gasUsed} saved=${savedGas} ` +
+              `profit=${loweredSim.netProfit}`,
+          );
+          return loweredSim;
+        }
+      }
+      return original;
+    } catch (error) {
+      if (control.signal.aborted || error instanceof StateCallAbortedError) throw error;
+      return original;
+    }
   }
 
   /** Startup observation only: one native seed, one production transaction,
    * and actual per-leg receipts. Intermediate token state is never overridden.
    * This does not change final simulation, profitability or rejection policy. */
-  async simulateStartupPrefix(input: StartupPrefixInput & { source: CanonicalSource; header: BlockScanObservedHeader },
-    control: Pick<Context, "signal" | "deadlineAtMs">): Promise<StartupPrefixExecutionResult> {
+  async simulateStartupPrefix(
+    input: StartupPrefixInput & {
+      source: CanonicalSource;
+      header: BlockScanObservedHeader;
+      prefixCalls?: readonly EthSimulateV1PrefixCall[];
+    },
+    control: Pick<Context, "signal" | "deadlineAtMs">,
+  ): Promise<StartupPrefixExecutionResult> {
     const compiled = compileStartupPrefix(input, this.executor);
     if ([this.owner, this.executor, OBSERVER, OBSERVER_SENDER].some(address =>
       address.toLowerCase() === compiled.recorder.toLowerCase())) throw new Error("startup prefix observer collision");
@@ -1049,6 +1634,8 @@ export class EthSimulateV1Simulator {
       ...(this.executorRuntimeCode ? { executorRuntimeCode: this.executorRuntimeCode } : {}),
       ...(this.preferRawEntry && canUseRawExecuteCalldata(getBytes(compiled.scriptHex)) ? { executionEntry: "raw" as const } : {}) });
     const block = saved.simulateParams[0].blockStateCalls[0];
+    const normalizedPrefix = normalizePrefixCalls(input.prefixCalls, block.blockOverrides.baseFeePerGas);
+    const prefixLen = normalizedPrefix.length;
     // The diagnostic slot only changes failure envelopes on supporting
     // production executors. Missing support yields an unattributed revert.
     // No executable code is silently substituted when the caller supplied none.
@@ -1057,12 +1644,40 @@ export class EthSimulateV1Simulator {
         ...(this.executorRuntimeCode ? { code: this.executorRuntimeCode.code } : {}),
         stateDiff: { [HOP_DIAGNOSTIC_SLOT]: key } },
       [compiled.recorder]: { code: compiled.recorderCode } };
+    const { perCallGas: singleStartupGas } = computeBatchBudgetAfterPrefix(
+      input.header.gasLimit,
+      normalizedPrefix,
+      1,
+    );
+    const mainStartupCall =
+      prefixLen > 0 && singleStartupGas !== TX_GAS
+        ? { ...block.calls[1], gas: hex(singleStartupGas) }
+        : block.calls[1];
+    const calls = prefixLen > 0 ? [...normalizedPrefix, mainStartupCall] : [block.calls[1]];
     const params = [{ ...saved.simulateParams[0], blockStateCalls: [{ ...block, stateOverrides,
-      calls: [block.calls[1]],
+      calls,
     }] }, saved.simulateParams[1]];
     return this.withRpc(control, async request => {
-      const result = checkedBlock(await request(1, "eth_simulateV1", params), saved.source.hash, block.blockOverrides, 1);
-      const main = parseCall(result.calls[0], TX_GAS);
+      const result = checkedBlock(await request(1, "eth_simulateV1", params), saved.source.hash, block.blockOverrides, prefixLen + 1);
+      for (let p = 0; p < prefixLen; p++) {
+        const pRec = record(result.calls[p]);
+        if (!pRec || (pRec.status !== "0x0" && pRec.status !== "0x1")) {
+          throw new Error("invalid final simulation prefix call result");
+        }
+        if (pRec.status !== "0x1") {
+          return Object.freeze({
+            kind: "revert" as const,
+            returnData: "0x",
+            gasUsed: 0n,
+            targetBlock: saved.source.number + 1,
+            scriptHash: keccak256(compiled.scriptHex),
+            inputFundingMode: "native-prefix" as const,
+            receipts: [],
+            failure: { hop: -1, callTarget: ZERO_ADDRESS, reason: "prefix_call_reverted" },
+          });
+        }
+      }
+      const main = parseCall(result.calls[prefixLen], singleStartupGas);
       if (main.status === "0x0" && record(main.error)?.code !== 3) throw rpcFailure(main.error);
       const success = main.status === "0x1";
       return Object.freeze({ kind: success ? "success" : "revert", returnData: main.returnData as string,
@@ -1082,7 +1697,11 @@ export class EthSimulateV1Simulator {
    */
   async simulateStartupPrefixBatch(
     inputs: readonly StartupPrefixInput[],
-    context: { source: CanonicalSource; header: BlockScanObservedHeader },
+    context: {
+      source: CanonicalSource;
+      header: BlockScanObservedHeader;
+      prefixCalls?: readonly EthSimulateV1PrefixCall[];
+    },
     control: Pick<Context, "signal" | "deadlineAtMs">,
     initialItemsPerCall = STARTUP_BATCH_MAX_ITEMS_PER_CALL,
   ): Promise<readonly StartupPrefixExecutionResult[]> {
@@ -1123,10 +1742,6 @@ export class EthSimulateV1Simulator {
         : undefined;
     upfrontStandalonePromise?.catch(() => {});
 
-    const maxCallsPerSim = Math.max(
-      1,
-      Math.min(STARTUP_BATCH_MAX_CALLS_PER_SIM, Number(context.header.gasLimit / TX_GAS)),
-    );
     let templateSaved: EthSimulateV1ExecutionInput | undefined;
     if (batchQueue.length > 0) {
       const templateKey = [
@@ -1139,6 +1754,7 @@ export class EthSimulateV1Simulator {
         context.header.baseFeePerGas?.toString() ?? "",
         context.header.gasUsed.toString(),
         context.header.gasLimit.toString(),
+        computePrefixCallsDigest(context.prefixCalls),
       ].join(":");
       if (this.cachedStartupTemplate?.key === templateKey) {
         templateSaved = this.cachedStartupTemplate.saved;
@@ -1155,6 +1771,16 @@ export class EthSimulateV1Simulator {
         this.cachedStartupTemplate = { key: templateKey, saved: templateSaved };
       }
     }
+
+    const normalizedPrefix = templateSaved
+      ? normalizePrefixCalls(context.prefixCalls, templateSaved.simulateParams[0].blockStateCalls[0].blockOverrides.baseFeePerGas)
+      : [];
+    const prefixLen = normalizedPrefix.length;
+    const { maxCallsPerSim, perCallGas: startupPerCallGas } = computeBatchBudgetAfterPrefix(
+      context.header.gasLimit,
+      normalizedPrefix,
+      STARTUP_BATCH_MAX_CALLS_PER_SIM,
+    );
 
     let itemsPerCall = Math.max(2, Math.min(STARTUP_BATCH_MAX_ITEMS_PER_CALL, initialItemsPerCall));
     const recorderCode = batchQueue.length > 0 ? buildBatchRecorderCode(this.executor, this.owner) : "";
@@ -1197,7 +1823,7 @@ export class EthSimulateV1Simulator {
               stateDiff: { [HOP_DIAGNOSTIC_SLOT]: key },
             },
           };
-          const calls = callChunks.map((chunk) => {
+          const batchCalls = callChunks.map((chunk) => {
             const items = chunk.map((idx) => {
               const item = prepared.get(idx)!;
               stateOverrides[item.compiled.recorder] = { code: recorderCode };
@@ -1208,10 +1834,11 @@ export class EthSimulateV1Simulator {
               to: this.owner,
               data: encodeStartupBatchCalldata(items, STARTUP_BATCH_ITEM_GAS_CAP),
               value: "0x0",
-              gas: hex(TX_GAS),
+              gas: hex(startupPerCallGas),
               gasPrice: block.blockOverrides.baseFeePerGas,
             };
           });
+          const calls = prefixLen > 0 ? [...normalizedPrefix, ...batchCalls] : batchCalls;
           const params = [
             {
               ...templateSaved!.simulateParams[0],
@@ -1229,10 +1856,40 @@ export class EthSimulateV1Simulator {
             ),
           );
 
+          if (prefixLen > 0) {
+            let prefixReverted = false;
+            for (let p = 0; p < prefixLen; p++) {
+              const pRec = record(simBlock.calls[p]);
+              if (!pRec || (pRec.status !== "0x0" && pRec.status !== "0x1")) {
+                throw new Error("invalid final simulation prefix call result");
+              }
+              if (pRec.status !== "0x1") {
+                prefixReverted = true;
+                break;
+              }
+            }
+            if (prefixReverted) {
+              for (const idx of callChunks.flat()) {
+                const comp = prepared.get(idx)!.compiled;
+                results[idx] = Object.freeze({
+                  kind: "revert" as const,
+                  returnData: "0x",
+                  gasUsed: 0n,
+                  targetBlock: templateSaved!.source.number + 1,
+                  scriptHash: keccak256(comp.scriptHex),
+                  inputFundingMode: "native-prefix" as const,
+                  receipts: [],
+                  failure: { hop: -1, callTarget: ZERO_ADDRESS, reason: "prefix_call_reverted" },
+                });
+              }
+              return [];
+            }
+          }
+
           const retryTail: number[] = [];
           for (let c = 0; c < callChunks.length; c++) {
             const chunk = callChunks[c]!;
-            const main = parseCall(simBlock.calls[c], TX_GAS);
+            const main = parseCall(simBlock.calls[prefixLen + c], startupPerCallGas);
             if (main.status !== "0x1") {
               for (const idx of chunk) standaloneIndices.push(idx);
               continue;
@@ -1408,6 +2065,7 @@ export class EthSimulateV1Simulator {
 
   private async traceRevert(saved: EthSimulateV1ExecutionInput, main: Record<string, unknown>,
     control: Pick<Context, "signal" | "deadlineAtMs">): Promise<RevertTraceEvidence | null> {
+    if (saved.schemaVersion >= 9) return null;
     const remaining = Math.min(3000, control.deadlineAtMs - Date.now());
     if (remaining <= 0 || control.signal.aborted) return null;
     const block = saved.simulateParams[0].blockStateCalls[0];

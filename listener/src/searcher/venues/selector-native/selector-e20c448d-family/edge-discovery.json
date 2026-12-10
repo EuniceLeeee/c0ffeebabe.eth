@@ -1,0 +1,67 @@
+{
+  "type": "eventSwap",
+  "source": {
+    "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+    "inputs": [
+      "0xe20c448d",
+      "0x23b872dd",
+      "0xa9059cbb"
+    ],
+    "outputs": [
+      "0xe20c448d"
+    ],
+    "call": {
+      "nonZeroSender": true,
+      "senderNotTarget": true
+    },
+    "event": {
+      "topic0": "0xdba43ee9916cb156cc32a5d3406e87341e568126a46815294073ba25c9400246",
+      "topicCount": 4,
+      "dataWords": 4,
+      "matchAddr": {
+        "topic1": "$sender"
+      },
+      "addrFields": {
+        "srcTok": {
+          "ref": "topic2",
+          "notTarget": true
+        },
+        "dstTok": {
+          "ref": "topic3",
+          "notTarget": true
+        },
+        "recipient": {
+          "ref": "data0",
+          "notTarget": true
+        }
+      },
+      "uintFields": {
+        "amountIn": "data1",
+        "amountOut": "data2"
+      },
+      "checks": [
+        {
+          "left": "$srcTok",
+          "op": "!=",
+          "right": "$dstTok"
+        }
+      ]
+    },
+    "settlement": {
+      "in": {
+        "scope": "subtree",
+        "token": "$srcTok",
+        "to": "$target",
+        "amount": "$amountIn"
+      },
+      "out": {
+        "scope": "subtree",
+        "token": "$dstTok",
+        "from": "$target",
+        "to": "$recipient",
+        "amount": "$amountOut"
+      }
+    },
+    "evidence": "dollarstore-swap-exact-input"
+  }
+}

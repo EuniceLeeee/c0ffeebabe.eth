@@ -14,6 +14,8 @@ export interface AcceptanceLayout {
   readonly exclusionsCacheFile: string;
   readonly programBindingsDir: string;
   readonly programBindingsCacheFile: string;
+  readonly touchBindingsDir: string;
+  readonly touchBindingsFile: string;
   readonly priceMetaFile: string;
   readonly effectiveSnapshotFile: string;
   readonly effectiveReplayFile: string;
@@ -64,6 +66,7 @@ export interface FamilyAcceptanceMetrics {
   readonly quotedEdges: number;
   readonly effectiveQuotedPct: number | null;
   readonly allProgramsVerified: boolean;
+  readonly refreshCompletenessOk?: boolean;
   readonly depletedNoViableDepth?: boolean;
   readonly dormantZeroTx?: boolean;
 }
@@ -83,12 +86,21 @@ export interface FamilyAcceptanceRecord {
   readonly failureReasons: readonly string[];
 }
 
+export interface TouchBindingsReceiptEntry {
+  readonly path: string;
+  readonly sha256: string;
+  readonly sourceEdgesSha256: string;
+  readonly rowCount: number;
+  readonly boundEdgeCount: number;
+}
+
 export interface ProtocolAcceptanceReceipt {
   readonly schemaVersion: 1;
   readonly tableAnchorBlock: number;
   readonly tableAnchorBlockHash: string;
   readonly tableUpdatedAtMs: number;
   readonly refreshIntervalBlocks: number;
+  readonly touchBindings?: TouchBindingsReceiptEntry;
   readonly families: Readonly<Record<string, FamilyAcceptanceRecord>>;
 }
 
@@ -146,6 +158,8 @@ export interface UnifiedAcceptanceRuntimeInputs {
   readonly sqlInputSha256: string;
   readonly programBindingsDir: string;
   readonly programBindingsCacheFile: string;
+  readonly touchBindingsPath?: string;
+  readonly touchBindingsSha256?: string;
   readonly familyEnv: Readonly<Record<string, "0" | "1">>;
   readonly activeSelectors: readonly string[];
   readonly creditSelectors: readonly string[];

@@ -1,0 +1,79 @@
+{
+  "format": "selector-program/v1",
+  "id": "clear-deposit-single-asset",
+  "directOutput": true,
+  "protectedAddresses": [
+    "$target",
+    "$route.tokenIn",
+    "$route.tokenOut"
+  ],
+  "steps": [
+    {
+      "id": "depositSingleAsset",
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "verifyAllowance": true
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function depositSingleAsset(address, uint256, address, uint256) returns (uint256)",
+        "args": [
+          "$route.tokenIn",
+          {
+            "runtime": "amountIn"
+          },
+          "$recipient",
+          "$minAmountOut"
+        ],
+        "save": {
+          "lpMinted": 0
+        },
+        "checks": [
+          {
+            "left": {
+              "runtime": "lpMinted"
+            },
+            "operator": "gte",
+            "right": 1
+          }
+        ]
+      }
+    }
+  ],
+  "effects": [
+    {
+      "kind": "debit",
+      "token": "$route.tokenIn",
+      "account": "$executor",
+      "equals": {
+        "runtime": "amountIn"
+      }
+    },
+    {
+      "kind": "credit",
+      "token": "$route.tokenOut",
+      "account": "$recipient",
+      "equals": {
+        "runtime": "lpMinted"
+      },
+      "minimum": "$minAmountOut"
+    },
+    {
+      "kind": "unchanged-token",
+      "token": "$route.tokenIn",
+      "account": "$recipient",
+      "when": "$externalRecipient"
+    },
+    {
+      "kind": "unchanged-token",
+      "token": "$route.tokenOut",
+      "account": "$executor",
+      "when": "$externalRecipient"
+    },
+    {
+      "kind": "unchanged-native"
+    }
+  ]
+}

@@ -1,0 +1,82 @@
+{
+  "format": "selector-program/v1",
+  "id": "dollar-store-swap-exact-input",
+  "directOutput": true,
+  "protectedAddresses": [
+    "$target",
+    "$route.tokenIn",
+    "$route.tokenOut"
+  ],
+  "steps": [
+    {
+      "id": "swapExactInput",
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "verifyAllowance": true
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function swapExactInput(address, address, uint256, uint256, address, uint256) returns (uint256, uint256)",
+        "args": [
+          "$route.tokenIn",
+          "$route.tokenOut",
+          {
+            "runtime": "amountIn"
+          },
+          "$minAmountOut",
+          "$recipient",
+          "115792089237316195423570985008687907853269984665640564039457584007913129639935"
+        ],
+        "save": {
+          "actualIn": 0,
+          "amountOut": 1
+        },
+        "checks": [
+          {
+            "left": {
+              "runtime": "amountOut"
+            },
+            "operator": "gte",
+            "right": 1
+          }
+        ]
+      }
+    }
+  ],
+  "effects": [
+    {
+      "kind": "debit",
+      "token": "$route.tokenIn",
+      "account": "$executor",
+      "maximum": {
+        "runtime": "amountIn"
+      }
+    },
+    {
+      "kind": "credit",
+      "token": "$route.tokenOut",
+      "account": "$recipient",
+      "equals": {
+        "runtime": "amountOut"
+      },
+      "minimum": "$minAmountOut"
+    },
+    {
+      "kind": "unchanged-token",
+      "token": "$route.tokenIn",
+      "account": "$recipient",
+      "when": "$externalRecipient"
+    },
+    {
+      "kind": "unchanged-token",
+      "token": "$route.tokenOut",
+      "account": "$executor",
+      "when": "$externalRecipient"
+    },
+    {
+      "kind": "unchanged-native"
+    }
+  ]
+}

@@ -54,46 +54,63 @@ export interface PlannedReadyWindow {
 }
 
 /**
- * Unified single-tx Ready usability rule (shared across --tx, --tx-file, and --address):
- * - Default replay mode: txBlock MUST lie inside [ready.fromBlock, ready.toBlock].
- * - Optional --strict-cutoff mode: Ready must terminate on or before anchorBlock.
+ * Unified causal forward Ready usability rule (shared across --tx, --tx-file, --address, and --target-block):
+ * - A 7,200-block Ready package `[fromBlock, toBlock]` (typically `[N - 7199, N]`) initializes its
+ *   0-base price table at `baseAnchor = toBlock - 2` (`N - 2`) and evolves forward across
+ *   `[toBlock - 2, toBlock - 2 + windowBlocks]` (`[N - 2, N + 7198]`), covering live-aligned target
+ *   tx blocks `txBlock ∈ [toBlock, toBlock + windowBlocks]` (`[N, N + 7200]`).
+ * - Optional `--strict-cutoff` mode requires `toBlock <= anchorBlock` (`txBlock - 2`) and covers
+ *   `anchorBlock ∈ [toBlock, toBlock + windowBlocks]` (`txBlock ∈ [toBlock + 2, toBlock + 2 + windowBlocks]`).
  */
 export function isReadyUsableForTx(
   pkg: Pick<ReadyPoolEntry, "fromBlock" | "toBlock">,
   txBlock: number,
-  options?: { readonly strictCutoff?: boolean; readonly anchorBlock?: number },
+  options?: {
+    readonly strictCutoff?: boolean;
+    readonly anchorBlock?: number;
+    readonly windowBlocks?: number;
+  },
 ): boolean {
+  const forwardHorizon = options?.windowBlocks ?? SHARED_READY_WINDOW_BLOCKS;
   if (options?.strictCutoff) {
     const anchor = options.anchorBlock ?? txBlock - 2;
-    return pkg.toBlock <= anchor;
+    return pkg.toBlock <= anchor && anchor <= pkg.toBlock + forwardHorizon;
   }
-  return pkg.fromBlock <= txBlock && txBlock <= pkg.toBlock;
+  return pkg.toBlock <= txBlock && txBlock <= pkg.toBlock + forwardHorizon;
 }
 
 /**
  * Select the best usable Ready package from the shared pool for a single tx.
- * Prefers the narrowest covering window, breaking ties by newest toBlock.
+ * Prefers the freshest Ready cutoff (`toBlock` descending, minimizing forward log-catchup distance
+ * from `baseAnchor = toBlock - 2` to `txBlock - 2`), breaking ties by narrowest span.
  */
 export function selectReadyFromPool(
   pool: readonly ReadyPoolEntry[],
   txBlock: number,
-  options?: { readonly strictCutoff?: boolean; readonly anchorBlock?: number },
+  options?: {
+    readonly strictCutoff?: boolean;
+    readonly anchorBlock?: number;
+    readonly windowBlocks?: number;
+  },
 ): ReadyPoolEntry | null {
   const usable = pool.filter((pkg) => isReadyUsableForTx(pkg, txBlock, options));
   if (usable.length === 0) return null;
   usable.sort((a, b) => {
+    if (b.toBlock !== a.toBlock) return b.toBlock - a.toBlock;
     const spanA = a.toBlock - a.fromBlock;
     const spanB = b.toBlock - b.fromBlock;
-    if (spanA !== spanB) return spanA - spanB;
-    return b.toBlock - a.toBlock;
+    return spanA - spanB;
   });
   return usable[0]!;
 }
 
 /**
- * Compute exact contiguous 7,200-block Ready windows needed to cover all uncovered
- * txs in `txBlocks` (`[N_max - 7199, N_max]`, `[N_max - 14399, N_max - 7200]`, ...),
- * skipping empty 0-tx middle segments while keeping every package aligned to the 7,200 grid.
+ * Compute minimal causal forward 7,200-block Ready windows needed to cover all uncovered txs:
+ * each window `[B - 7199, B]` looks back 7,200 blocks from launch cutoff `B` and serves forward
+ * targets `T ∈ [B, B + 7200]` via a single forward price table `[B - 2, B + 7198]`.
+ * When `maxToBlock` (Parquet upper bound) is supplied, `B` is clamped to `maxToBlock` so live txs
+ * within `[maxToBlock, maxToBlock + 7200]` immediately reuse the causal Ready table anchored at
+ * `maxToBlock` without waiting for Parquet to sync ahead.
  */
 export function planMinimalReadyWindows(
   txBlocks: readonly number[],
@@ -102,11 +119,13 @@ export function planMinimalReadyWindows(
     readonly windowBlocks?: number;
     readonly strictCutoff?: boolean;
     readonly minFromBlock?: number;
+    readonly maxToBlock?: number;
   },
 ): readonly PlannedReadyWindow[] {
   const windowBlocks = options?.windowBlocks ?? SHARED_READY_WINDOW_BLOCKS;
   const strictCutoff = options?.strictCutoff ?? false;
   const minFromBlock = options?.minFromBlock ?? 1;
+  const maxToBlock = options?.maxToBlock;
 
   const poolStub: ReadyPoolEntry[] = existingPool.map((p, idx) => ({
     readyDir: `pool-${idx}`,
@@ -115,31 +134,38 @@ export function planMinimalReadyWindows(
     toBlock: p.toBlock,
   }));
 
-  const uncovered = txBlocks.filter((b) => selectReadyFromPool(poolStub, b, { strictCutoff }) === null);
+  const uncovered = txBlocks
+    .filter((b) => selectReadyFromPool(poolStub, b, { strictCutoff, windowBlocks }) === null)
+    .sort((a, b) => a - b);
   if (uncovered.length === 0) return [];
 
-  if (strictCutoff) {
-    const anchorMin = Math.min(...uncovered) - 2;
-    if (anchorMin < minFromBlock) return [];
-    const toBlock = anchorMin;
+  const planned: PlannedReadyWindow[] = [];
+  let idx = 0;
+  while (idx < uncovered.length) {
+    const t = uncovered[idx]!;
+    const idealTo = strictCutoff ? t - 2 : t;
+    const toBlock = maxToBlock !== undefined ? Math.min(idealTo, maxToBlock) : idealTo;
+    if (toBlock < minFromBlock) {
+      idx++;
+      continue;
+    }
     const fromBlock = Math.max(minFromBlock, toBlock - (windowBlocks - 1));
     const win = { fromBlock, toBlock };
-    const coveredTxCount = uncovered.filter((b) => isReadyUsableForTx(win, b, { strictCutoff: true })).length;
-    return coveredTxCount > 0 ? [{ fromBlock, toBlock, coveredTxCount }] : [];
-  }
-
-  const nMax = Math.max(...uncovered);
-  const nMin = Math.min(...uncovered);
-  const planned: PlannedReadyWindow[] = [];
-  for (let k = 0; ; k++) {
-    const toBlock = nMax - k * windowBlocks;
-    if (toBlock < nMin || toBlock < minFromBlock) break;
-    const fromBlock = Math.max(minFromBlock, toBlock - (windowBlocks - 1));
-    const coveredTxCount = uncovered.filter((b) => b >= fromBlock && b <= toBlock).length;
+    if (!isReadyUsableForTx(win, t, { strictCutoff, windowBlocks })) {
+      idx++;
+      continue;
+    }
+    let coveredTxCount = 0;
+    while (
+      idx < uncovered.length &&
+      isReadyUsableForTx(win, uncovered[idx]!, { strictCutoff, windowBlocks })
+    ) {
+      coveredTxCount++;
+      idx++;
+    }
     if (coveredTxCount > 0) {
       planned.push({ fromBlock, toBlock, coveredTxCount });
     }
-    if (fromBlock <= minFromBlock || fromBlock <= nMin) break;
   }
   return planned;
 }

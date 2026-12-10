@@ -1000,3 +1000,21 @@ test("priceWarmOnly incremental resume defers baseline rotation until warm() suc
     await rm(pkg.dir, { recursive: true, force: true });
   }
 });
+
+test("live-dryrun-replay-cli imports startup config only and never reads Live/DryRun/Acceptance runtime data stores", async () => {
+  const cliSource = await readFile(
+    new URL("../live-dryrun-replay-cli.ts", import.meta.url),
+    "utf8",
+  );
+  // Config/policy import MUST remain intact.
+  assert.match(cliSource, /\bapplyReplayStartupEnvFromPackage\b/);
+  assert.match(cliSource, /\bresolveSealedPackageFamilyActivation\b/);
+  assert.match(cliSource, /\bresolveDisabledSelectorEnvOverrides\b/);
+
+  // Runtime data stores (edges, price-continuation, bindings/topology caches from Live/DryRun/Acceptance) MUST NEVER be read by replay.
+  assert.doesNotMatch(cliSource, /\bresolvePreferredStartupPackageBinding\b/);
+  assert.doesNotMatch(cliSource, /\bseedStartupPackageBindingsAndCaches\b/);
+  assert.doesNotMatch(cliSource, /\bacceptanceLayout\b/);
+  assert.doesNotMatch(cliSource, /unified-dryrun-runs/);
+  assert.doesNotMatch(cliSource, /manual-live/);
+});

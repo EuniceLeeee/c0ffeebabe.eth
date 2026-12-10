@@ -25,6 +25,10 @@ import { gunzipSync, gzipSync } from "node:zlib";
 import { Interface, JsonRpcProvider, VoidSigner, getAddress, getBytes, keccak256, toBeHex, toUtf8Bytes } from "ethers";
 import { recordAlchemyJsonRpcPayload } from "../../shared/state/alchemy-rpc-meter.js";
 import {
+  createGzipJsonRpcProvider,
+  prepareGzipJsonRpcFetchInit,
+} from "../../shared/rpc/gzip-json-rpc-provider.js";
+import {
   buildExecuteCalldata,
   buildRawExecuteCalldata,
   canUseRawExecuteCalldata,
@@ -87,7 +91,16 @@ import {
   type FamilyAcceptanceRecord,
   type ProgramAcceptanceRecord,
   type ProtocolAcceptanceReceipt,
+  type TouchBindingsReceiptEntry,
 } from "../protocol-acceptance-receipt.js";
+import {
+  deriveKnownScopedVaultSets,
+  evaluateRule4RefreshCompleteness,
+  extractParquetTouchBindingsAndFacts,
+  type ParquetTouchBindingExtractionOutput,
+  type Rule4AuditReport,
+} from "../parquet-edge-touch-bindings.js";
+import { productionPoolLogScopes } from "../venues/production-pool-log-scopes.js";
 import {
   analyzeQuotedEdgeFunnel,
   classifyGraphPhysics,
@@ -233,6 +246,11 @@ export interface AcceptanceTableBundle {
   readonly exclusionStore: QuotedEdgeExclusionStore;
   readonly witnessSourceStore?: WitnessSourceStore;
   readonly classifier?: OnChainClassifier;
+  readonly swapTableSha256?: string;
+  readonly swapWindowFromBlock?: number;
+  readonly swapWindowToBlock?: number;
+  readonly edgesDir?: string;
+  readonly parquetStoreUri?: string;
   readonly destroy?: () => void | Promise<void>;
 }
 
@@ -880,7 +898,7 @@ async function warmAcceptancePricesViaLiveRuntime(input: {
   };
 
   return withProgramBindingStore(input.programBindings, async () => {
-    const provider = new JsonRpcProvider(input.rpcUrl);
+    const provider = createGzipJsonRpcProvider(input.rpcUrl);
     const origSend = provider._send.bind(provider);
     provider._send = (payload) => {
       recordAlchemyJsonRpcPayload(payload, input.rpcUrl);
@@ -1004,7 +1022,7 @@ function createHistoricalBackrunProbe(
   return async ({ edge, witness, targetPrograms }) => {
     if (!witness.txHash || targetPrograms.length === 0) return false;
     const anvilPort = await allocateUniqueAnvilPort();
-    const rpc = new JsonRpcProvider(rpcUrl);
+    const rpc = createGzipJsonRpcProvider(rpcUrl);
     const state = new AnvilStateBackend(rpcUrl, `http://127.0.0.1:${anvilPort}`, anvilPort);
     try {
       const botCode = loadBotVmRuntimeCode(transactionOrigin);
@@ -1371,7 +1389,10 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
             ...input.meta,
             updatedAtMs,
             familyDigests: Object.fromEntries(input.families.map((f) => [f.selector, f.semanticDigest])),
-            familyDiscoveryHashes: Object.fromEntries(input.families.map((f) => [f.selector, f.discoveryHash])),
+            familyDiscoveryHashes:
+              process.env.MEV_ACCEPTANCE_REUSE_EDGES === "1" && input.meta.familyDiscoveryHashes
+                ? input.meta.familyDiscoveryHashes
+                : Object.fromEntries(input.families.map((f) => [f.selector, f.discoveryHash])),
             familyPricingHashes: Object.fromEntries(input.families.map((f) => [f.selector, f.pricingHash])),
             pricingHashVersion: PRICING_HASH_SCHEMA_VERSION,
           } satisfies AcceptanceTableMeta);
@@ -1421,6 +1442,11 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
           programBindings,
           exclusionStore,
           witnessSourceStore,
+          swapTableSha256: verifiedTables.manifest.edgeSha256,
+          swapWindowFromBlock: verifiedTables.manifest.fromBlock,
+          swapWindowToBlock: verifiedTables.manifest.toBlock,
+          edgesDir: input.layout.edgesDir,
+          parquetStoreUri: input.parquetStoreUri ?? DEFAULT_PARQUET_STORE_URI,
           ...(rpcCtx ? { classifier: rpcCtx.classifier } : {}),
           destroy: async () => {
             try {
@@ -1660,6 +1686,11 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
           programBindings,
           exclusionStore,
           witnessSourceStore,
+          swapTableSha256: verifiedTables.manifest.edgeSha256,
+          swapWindowFromBlock: verifiedTables.manifest.fromBlock,
+          swapWindowToBlock: verifiedTables.manifest.toBlock,
+          edgesDir: input.layout.edgesDir,
+          parquetStoreUri: input.parquetStoreUri ?? DEFAULT_PARQUET_STORE_URI,
           ...(rpcCtx ? { classifier: rpcCtx.classifier } : {}),
           destroy: async () => {
             try {
@@ -1718,13 +1749,16 @@ export async function ensureIsolatedAcceptanceTables(input: {
     input.currentHead - meta.anchorBlock <= ACCEPTANCE_REFRESH_INTERVAL_BLOCKS;
 
   if (!input.forceRefreshTables && !input.seedExportDir && hasExisting && within7200 && provider.loadExistingTables) {
-    const discoveryChangedSelectors = input.families
-      .filter((f) =>
-        meta!.familyDiscoveryHashes
-          ? meta!.familyDiscoveryHashes[f.selector] !== f.discoveryHash
-          : meta!.familyDigests?.[f.selector] !== f.semanticDigest,
-      )
-      .map((f) => f.selector);
+    const discoveryChangedSelectors =
+      process.env.MEV_ACCEPTANCE_REUSE_EDGES === "1"
+        ? []
+        : input.families
+            .filter((f) =>
+              meta!.familyDiscoveryHashes
+                ? meta!.familyDiscoveryHashes[f.selector] !== f.discoveryHash
+                : meta!.familyDigests?.[f.selector] !== f.semanticDigest,
+            )
+            .map((f) => f.selector);
     const pricingChangedSelectors = input.families
       .filter((f) => {
         const priceSame =
@@ -2319,7 +2353,7 @@ export const defaultAnvilPrefixReplayer: PrefixReplayerFn = async (input) => {
     };
   }
 
-  const rpc = new JsonRpcProvider(rpcUrl);
+  const rpc = createGzipJsonRpcProvider(rpcUrl);
   const botCode = loadBotVmRuntimeCode(input.transactionOrigin);
   if (input.family.domain !== "credit") {
     try {
@@ -3010,10 +3044,11 @@ export async function batchFetchTxIndicesByRpc(
     method: "eth_getTransactionByHash",
     params: [hash],
   }));
+  const prepared = prepareGzipJsonRpcFetchInit(rpcUrl, JSON.stringify(payload));
   const res = await fetch(rpcUrl, {
     method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(payload),
+    headers: prepared.headers,
+    body: prepared.body,
     signal: AbortSignal.timeout(10_000),
   });
   if (res.status === 429) {
@@ -3110,11 +3145,13 @@ export interface UnifiedAcceptanceRunOptions {
   readonly replayBaseBackoffMs?: number;
   readonly replayMaxRateLimitRetries?: number;
   readonly witnessTxIndexLookup?: (txHashes: readonly string[]) => Promise<ReadonlyMap<string, number>>;
+  readonly skipParquetGate4?: boolean;
 }
 
 export interface UnifiedAcceptanceRunResult {
   readonly receipt: ProtocolAcceptanceReceipt;
   readonly funnelReport: QuotedEdgeFunnelReport;
+  readonly rule4Report?: Rule4AuditReport;
   readonly stage0SelectorAnalysis?: Stage0SelectorAnalysisSummary;
   readonly refreshedTables: boolean;
   readonly reusedTables: boolean;
@@ -3394,7 +3431,7 @@ export async function runUnifiedProtocolAcceptance(
 
   let currentHead = options.currentHead;
   if (currentHead === undefined && options.rpcUrl) {
-    const rpc = new JsonRpcProvider(options.rpcUrl);
+    const rpc = createGzipJsonRpcProvider(options.rpcUrl);
     try {
       currentHead = await rpc.getBlockNumber();
     } finally {
@@ -3512,6 +3549,8 @@ export async function runUnifiedProtocolAcceptance(
       readonly programRecords: Array<ProgramAcceptanceRecord | undefined>;
       programCountMismatch: boolean;
       allProgramsVerified: boolean;
+      refreshCompletenessOk: boolean;
+      rule4FailureReasons: string[];
     }
 
     const familyContexts: FamilyEvaluationContext[] = families.map((family) => {
@@ -3544,6 +3583,8 @@ export async function runUnifiedProtocolAcceptance(
         programRecords: new Array<ProgramAcceptanceRecord | undefined>(execEntries.length),
         programCountMismatch: execEntries.length !== family.programIds.length,
         allProgramsVerified: execEntries.length > 0 && execEntries.length === family.programIds.length,
+        refreshCompletenessOk: true,
+        rule4FailureReasons: [],
       };
     });
 
@@ -4141,12 +4182,143 @@ export async function runUnifiedProtocolAcceptance(
       },
     };
 
+    const effectiveParquetStoreUri = options.parquetStoreUri ?? bundle.parquetStoreUri;
+    const shouldRunGate4 = !options.skipParquetGate4 && Boolean(effectiveParquetStoreUri);
+    let gate4Extracted: ParquetTouchBindingExtractionOutput | undefined;
+    let rule4Report: Rule4AuditReport | undefined;
+    let touchBindingsReceipt: TouchBindingsReceiptEntry | undefined;
+
+    const runRule4Evaluation = async () => {
+      if (!shouldRunGate4 || !effectiveParquetStoreUri) return;
+      if (!gate4Extracted) {
+        const prevStageCacheEnv = process.env.MEV_COLAB_STAGE_CACHE_DIR;
+        process.env.MEV_COLAB_STAGE_CACHE_DIR =
+          prevStageCacheEnv && prevStageCacheEnv.trim().length > 0
+            ? prevStageCacheEnv
+            : join(layout.root, "colab-stage-cache");
+        try {
+          const resolvedWitnesses =
+            bundle.upstreamWitnesses ??
+            (bundle.getUpstreamWitnesses ? await bundle.getUpstreamWitnesses() : undefined);
+          console.error(
+            `[accept/gate4] Extracting 0-RPC Parquet TouchBindings & Rule 4 ground-truth facts for ${bundle.edges.length} edges from ${effectiveParquetStoreUri}...`,
+          );
+          gate4Extracted = await extractParquetTouchBindingsAndFacts({
+            storeUri: effectiveParquetStoreUri,
+            ...(bundle.swapWindowFromBlock !== undefined ? { fromBlock: bundle.swapWindowFromBlock } : {}),
+            ...(bundle.swapWindowToBlock !== undefined ? { toBlock: bundle.swapWindowToBlock } : {}),
+            edges: bundle.edges,
+            sourceEdgesSha256:
+              bundle.swapTableSha256 ??
+              sha256Hex(JSON.stringify(bundle.edges.map((e) => e.candidateInstanceKey))),
+            edgesDir: bundle.edgesDir ?? layout.edgesDir,
+            touchBindingsDir: layout.touchBindingsDir,
+            fallbackWitnesses: resolvedWitnesses,
+            definitions: bundle.selectorDefinitions,
+            poolLogScopes: productionPoolLogScopes(),
+          });
+          touchBindingsReceipt = {
+            path: "tables/touch-bindings/edge-touch-bindings.ndjson.gz",
+            sha256: gate4Extracted.sha256,
+            sourceEdgesSha256: gate4Extracted.header.sourceEdgesSha256,
+            rowCount: gate4Extracted.header.rowCount,
+            boundEdgeCount: gate4Extracted.header.boundEdgeCount,
+          };
+        } finally {
+          if (prevStageCacheEnv === undefined) delete process.env.MEV_COLAB_STAGE_CACHE_DIR;
+          else process.env.MEV_COLAB_STAGE_CACHE_DIR = prevStageCacheEnv;
+        }
+      }
+
+      const activeAllQuotedEdges: SqlPriceEdge[] = [];
+      const activeSwapOrProtocolEdges: SqlPriceEdge[] = [];
+      const edgeProgramKeyByEdgeId = new Map<string, string | undefined>();
+      for (const ctx of familyContexts) {
+        const isCredit = (ctx.family.domain ?? ctx.def.domain) === "credit";
+        for (const [pKey, pEdges] of ctx.edgesByProgramKey.entries()) {
+          for (const e of pEdges) {
+            edgeProgramKeyByEdgeId.set(e.candidateInstanceKey, pKey);
+            activeAllQuotedEdges.push(e);
+            if (!isCredit) activeSwapOrProtocolEdges.push(e);
+          }
+        }
+      }
+
+      const producerMod = await import("../sql-edge-live-producer.js");
+      const runtimeRefresh = producerMod.buildSqlRuntimeRefreshBindings({
+        edges: activeAllQuotedEdges,
+        admitCandidateSelectors: true,
+        selectorDefinitionsOverride: bundle.selectorDefinitions,
+        touchBindings: gate4Extracted.loaded,
+      });
+      const poolLogScopes = productionPoolLogScopes();
+      const { scopedSingletonAddresses, assetScopedAddresses } = deriveKnownScopedVaultSets({
+        definitions: bundle.selectorDefinitions,
+        poolLogScopes,
+        edges: bundle.edges,
+      });
+
+      rule4Report = evaluateRule4RefreshCompleteness({
+        activeEdges: activeSwapOrProtocolEdges,
+        edgeProgramKeyByEdgeId,
+        primaryPoolActivity: runtimeRefresh.sqlPoolActivity,
+        runtimeExtraPoolTouches: runtimeRefresh.finalExtraPoolTouches,
+        poolLogScopes,
+        scopedSingletonAddresses,
+        assetScopedAddresses,
+        edgeFacts: gate4Extracted.edgeFacts,
+        externalContractFacts: gate4Extracted.externalContractFacts,
+        singletonTopicFacts: gate4Extracted.singletonTopicFacts,
+      });
+
+      let failedRule4Count = 0;
+      for (const ctx of familyContexts) {
+        const famRes = rule4Report.familyResults.get(ctx.sel);
+        if (famRes && !famRes.passed) {
+          ctx.refreshCompletenessOk = false;
+          ctx.rule4FailureReasons = [...famRes.failureReasons];
+          failedRule4Count += 1;
+        } else {
+          ctx.refreshCompletenessOk = true;
+          ctx.rule4FailureReasons = [];
+        }
+      }
+      console.error(
+        `[accept/gate4] Rule 4 refresh audit complete: auditedQuotedEdges=${activeSwapOrProtocolEdges.length}, boundEdges=${gate4Extracted.header.boundEdgeCount}/${gate4Extracted.header.rowCount}, extraTouches=${gate4Extracted.header.totalExtraTouches}, passed=${rule4Report.passed}, failedFamilies=${failedRule4Count}, globalSingletonViolations=${rule4Report.globalSingletonViolations.length}`,
+      );
+      for (const v of rule4Report.globalSingletonViolations) {
+        console.error(`[accept/gate4] ! ${v}`);
+      }
+    };
+
+    let gate4SeenPoolRev = -1;
+    const gate4RefreshCompleteness: AcceptanceGate = {
+      id: "refresh-completeness",
+      async run(facts) {
+        await runRule4Evaluation();
+        gate4SeenPoolRev = facts.quotedPoolsRevision;
+      },
+      async onUpdate(facts) {
+        if (facts.quotedPoolsRevision === gate4SeenPoolRev) return false;
+        gate4SeenPoolRev = facts.quotedPoolsRevision;
+        await runRule4Evaluation();
+        return true;
+      },
+    };
+
     const facts = createAcceptanceFactStore();
-    const gates: readonly AcceptanceGate[] = [
-      gate1EdgeDiscovery,
-      gate2ColdPricingAndFunnel,
-      gate3ActiveProgramVerification,
-    ];
+    const gates: readonly AcceptanceGate[] = shouldRunGate4
+      ? [
+          gate1EdgeDiscovery,
+          gate2ColdPricingAndFunnel,
+          gate3ActiveProgramVerification,
+          gate4RefreshCompleteness,
+        ]
+      : [
+          gate1EdgeDiscovery,
+          gate2ColdPricingAndFunnel,
+          gate3ActiveProgramVerification,
+        ];
     await runAcceptanceGatePipeline(gates, facts);
     refreshZeroHitProgramStatuses();
 
@@ -4180,6 +4352,9 @@ export async function runUnifiedProtocolAcceptance(
           failureReasons.push(`Rule 3 FAIL: ${p.failureReason}`);
         }
       }
+      for (const r4 of ctx.rule4FailureReasons) {
+        failureReasons.push(r4);
+      }
 
       const finalizedPrograms = ctx.programRecords.map((p) => {
         assert(p !== undefined, `missing program acceptance record in ${ctx.sel}`);
@@ -4208,6 +4383,7 @@ export async function runUnifiedProtocolAcceptance(
           quotedEdges: ctx.quotedEdges,
           effectiveQuotedPct: ctx.effectiveQuotedPct,
           allProgramsVerified: ctx.allProgramsVerified,
+          ...(shouldRunGate4 ? { refreshCompletenessOk: ctx.refreshCompletenessOk } : {}),
           ...(ctx.depletedNoViableDepth ? { depletedNoViableDepth: true } : {}),
           ...(ctx.dormantZeroTx ? { dormantZeroTx: true } : {}),
         },
@@ -4239,6 +4415,7 @@ export async function runUnifiedProtocolAcceptance(
       tableAnchorBlockHash: bundle.anchorBlockHash,
       tableUpdatedAtMs: bundle.updatedAtMs,
       refreshIntervalBlocks: ACCEPTANCE_REFRESH_INTERVAL_BLOCKS,
+      ...(touchBindingsReceipt ? { touchBindings: touchBindingsReceipt } : {}),
       families: records,
     };
     writeAcceptanceReceiptAtomic(layout.receiptFile, receipt);
@@ -4282,6 +4459,7 @@ export async function runUnifiedProtocolAcceptance(
     return {
       receipt,
       funnelReport,
+      ...(rule4Report ? { rule4Report } : {}),
       ...(stage0SelectorAnalysis ? { stage0SelectorAnalysis } : {}),
       refreshedTables: bundle.refreshedTables,
       reusedTables: bundle.reusedTables,
@@ -4317,18 +4495,24 @@ export function formatUnifiedAcceptanceReport(
     `=== UNIFIED PROTOCOL ACCEPTANCE (anchorBlock=${receipt.tableAnchorBlock} totalFamilies=${Object.keys(receipt.families).length} displayed=${rows.length}) ===`,
   );
   lines.push(
-    "selector   | act | validTxCov | discEdge | objExcl | effQuot% | progs(ok/tot) | status",
+    "selector   | act | validTxCov | discEdge | objExcl | effQuot% | progs(ok/tot) | rule4 | status",
   );
   lines.push(
-    "-----------+-----+------------+----------+---------+----------+---------------+-------",
+    "-----------+-----+------------+----------+---------+----------+---------------+-------+-------",
   );
   for (const r of rows) {
     const act = familyBySel.get(r.selector)?.enabled ? "ON " : "OFF";
     const txPct = r.metrics.txDiscoveryPct === null ? "   n/a" : `${r.metrics.txDiscoveryPct.toFixed(2)}%`;
     const eqPct = r.metrics.effectiveQuotedPct === null ? "   n/a" : `${r.metrics.effectiveQuotedPct.toFixed(2)}%`;
     const okProgs = r.programs.filter((p) => p.quotedEdges > 0 && p.backrunReplayOk).length;
+    const r4Cell =
+      r.metrics.refreshCompletenessOk === undefined
+        ? "  n/a"
+        : r.metrics.refreshCompletenessOk
+          ? "  OK "
+          : " FAIL";
     lines.push(
-      `${r.selector} | ${act} | ${txPct.padStart(10)} | ${String(r.metrics.discoveredEdges).padStart(8)} | ${String(r.metrics.objectiveExcludedEdges).padStart(7)} | ${eqPct.padStart(8)} | ${`${okProgs}/${r.programs.length}`.padStart(13)} | ${r.status}`,
+      `${r.selector} | ${act} | ${txPct.padStart(10)} | ${String(r.metrics.discoveredEdges).padStart(8)} | ${String(r.metrics.objectiveExcludedEdges).padStart(7)} | ${eqPct.padStart(8)} | ${`${okProgs}/${r.programs.length}`.padStart(13)} | ${r4Cell} | ${r.status}`,
     );
     if (r.status === "FAIL") {
       for (const reason of r.failureReasons) lines.push(`  ! ${reason}`);

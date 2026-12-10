@@ -42,6 +42,12 @@ export function loadBotVmRuntimeCode(owner: string): BotVmRuntimeCode {
   return Object.freeze({ code, keccak256: ethers.keccak256(code) });
 }
 
+/** Load BotVM v3 runtime artifact (`out/BotVM.sol/BotVM.v3.json`) bound to `owner`. */
+export function loadBotVmV3RuntimeCode(owner: string): BotVmRuntimeCode {
+  const code = patchedBotVmRuntime(ethers.getAddress(owner), botVmArtifact("BotVM.v3.json").parsed).toLowerCase();
+  return Object.freeze({ code, keccak256: ethers.keccak256(code) });
+}
+
 export function forkBotVmInstallationEnabled(
   blindProductionAudit: boolean,
   flag: string | undefined,
@@ -133,8 +139,71 @@ export function canUseRawExecuteCalldata(script: Uint8Array): boolean {
     return p === end;
   };
   if (script.length >= 3 && script[0] === 15 && script[1] === 2) return walk(1, script.length, 0);
-  return script.length >= 38 && script[0] === 14 && u24(33) === script.length - 36
-    && walk(36, script.length, 0);
+  if (script.length >= 38 && script[0] === 14 && u24(33) === script.length - 36) {
+    return walk(36, script.length, 0);
+  }
+  // Direct BotVM v2 opcode streams (0x00 CALL, 0x01 CALL+VALUE, 0x02 SET_FIELD2,
+  // 0x03 RETURN, 0x04 WETH_UNWRAP, 0x05 CLEAR_STATE, 0x08 ASSERT_BALANCE_GTE,
+  // 0x0a ENSURE_ALLOWANCE, and embedded 0x0e/0x0f segments) never read outer ABI
+  // calldata (callback field2 offsets apply only to inner protocol callback frames).
+  if (script.length === 0) return false;
+  let ip = 0;
+  let ops = 0;
+  let hasCall = false;
+  while (ip < script.length) {
+    if (++ops > 128) return false;
+    const op = script[ip++]!;
+    if (op === 0x00) {
+      if (ip + 23 > script.length) return false;
+      const len = u24(ip + 20);
+      ip += 23 + len;
+      hasCall = true;
+    } else if (op === 0x01) {
+      if (ip + 35 > script.length) return false;
+      const len = u24(ip + 32);
+      ip += 35 + len;
+      hasCall = true;
+    } else if (op === 0x02) {
+      ip += 3;
+    } else if (op === 0x03) {
+      if (ip + 3 > script.length) return false;
+      const len = u24(ip);
+      ip += 3 + len;
+    } else if (op === 0x04 || op === 0x05) {
+      // 0-byte payload
+    } else if (op === 0x08) {
+      ip += 52;
+    } else if (op === 0x0a) {
+      ip += 104;
+      hasCall = true;
+    } else if (op === 0x0e) {
+      if (ip + 35 > script.length) return false;
+      const len = u24(ip + 32);
+      if (ip + 35 + len > script.length || !walk(ip + 35, ip + 35 + len, 0)) return false;
+      ip += 35 + len;
+      hasCall = true;
+    } else if (op === 0x10) {
+      // BotVM v2/v3 NATIVE_COINBASE_SWEEP: [0x10][bribeWei:12][minProfitWei:12][innerScript...]
+      if (ip + 24 >= script.length) return false;
+      return canUseRawExecuteCalldata(script.subarray(ip + 24));
+    } else if (op === 0x11) {
+      // BotVM v3 CALL_CB: [0x11][field2:2][target:20][len:2][payload:N]
+      if (ip + 24 > script.length) return false;
+      const field2 = (script[ip]! << 8) | script[ip + 1]!;
+      if (field2 === 0) return false;
+      const len = (script[ip + 22]! << 8) | script[ip + 23]!;
+      ip += 24 + len;
+      hasCall = true;
+    } else if (op === 0x12) {
+      // BotVM v3 FAST_WETH_SWEEP: [0x12][bribeWei:12][minPostWeth:12][withdrawAmt:12][innerScript...]
+      if (ip + 36 >= script.length) return false;
+      return canUseRawExecuteCalldata(script.subarray(ip + 36));
+    } else {
+      return false;
+    }
+    if (ip > script.length) return false;
+  }
+  return hasCall && ip === script.length;
 }
 
 export async function installForkBotVm(
@@ -179,7 +248,7 @@ export function forkBotVmRuntimeReceipt(
   });
 }
 
-function botVmArtifact(): {
+function botVmArtifact(fileName = "BotVM.json"): {
   readonly raw: string;
   readonly parsed: {
     readonly deployedBytecode?: {
@@ -192,7 +261,7 @@ function botVmArtifact(): {
   };
 } {
   const here = dirname(fileURLToPath(import.meta.url));
-  const artifactPath = resolve(here, "../../../../out/BotVM.sol/BotVM.json");
+  const artifactPath = resolve(here, `../../../../out/BotVM.sol/${fileName}`);
   const raw = readFileSync(artifactPath, "utf8");
   return { raw, parsed: JSON.parse(raw) };
 }

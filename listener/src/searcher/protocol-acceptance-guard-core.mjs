@@ -58,6 +58,8 @@ export function resolveAcceptanceLayout(acceptanceRoot = DEFAULT_PROTOCOL_ACCEPT
     exclusionsCacheFile: join(root, "tables", "prices", "exclusions-cache.json"),
     programBindingsDir: join(root, "tables", "program-bindings"),
     programBindingsCacheFile: join(root, "tables", "prices", "program-bindings.json"),
+    touchBindingsDir: join(root, "tables", "touch-bindings"),
+    touchBindingsFile: join(root, "tables", "touch-bindings", "edge-touch-bindings.ndjson.gz"),
     priceMetaFile: join(root, "tables", "prices", "meta.json"),
     effectiveSnapshotFile: join(root, "tables", "prices", "effective-snapshot.v8"),
     effectiveReplayFile: join(root, "tables", "prices", "effective-replay.v8"),
@@ -473,7 +475,8 @@ function hasLiveActiveMetrics(m) {
       m.txDiscoveryPct >= ACCEPTANCE_GATE1_MIN_DISCOVERY_PCT &&
       typeof m.effectiveQuotedPct === "number" &&
       m.effectiveQuotedPct >= ACCEPTANCE_GATE2_MIN_QUOTED_PCT &&
-      m.allProgramsVerified === true,
+      m.allProgramsVerified === true &&
+      m.refreshCompletenessOk !== false,
   );
 }
 
@@ -650,6 +653,32 @@ export function resolveUnifiedAcceptanceRuntimeInputs({
     enforcement,
   });
 
+  let touchBindingsPath;
+  let touchBindingsSha256;
+  if (
+    receipt.touchBindings &&
+    typeof receipt.touchBindings.path === "string" &&
+    typeof receipt.touchBindings.sha256 === "string"
+  ) {
+    const candidatePath = resolve(layout.root, receipt.touchBindings.path);
+    if (existsSync(candidatePath)) {
+      touchBindingsPath = candidatePath;
+      touchBindingsSha256 = sha256Bytes(readFileSync(candidatePath));
+      if (!advisory) {
+        assert.equal(
+          touchBindingsSha256,
+          receipt.touchBindings.sha256.toLowerCase(),
+          `touch bindings SHA-256 mismatch at ${candidatePath}`,
+        );
+      }
+    } else if (!advisory) {
+      throw new Error(`missing sealed touch bindings table declared in receipt at ${candidatePath}`);
+    }
+  } else if (existsSync(layout.touchBindingsFile)) {
+    touchBindingsPath = layout.touchBindingsFile;
+    touchBindingsSha256 = sha256Bytes(readFileSync(layout.touchBindingsFile));
+  }
+
   return Object.freeze({
     layout,
     receiptPath: layout.receiptFile,
@@ -662,6 +691,7 @@ export function resolveUnifiedAcceptanceRuntimeInputs({
     sqlInputSha256,
     programBindingsDir: layout.programBindingsDir,
     programBindingsCacheFile: layout.programBindingsCacheFile,
+    ...(touchBindingsPath && touchBindingsSha256 ? { touchBindingsPath, touchBindingsSha256 } : {}),
     familyEnv: Object.freeze(familyEnv),
     activeSelectors: Object.freeze(activeSelectors),
     creditSelectors: Object.freeze(creditSelectors),

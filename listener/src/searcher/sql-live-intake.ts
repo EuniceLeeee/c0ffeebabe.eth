@@ -5,13 +5,8 @@ import { getAddress, keccak256 } from "ethers";
 import { loadBotVmRuntimeCode } from "../shared/executor/botvm-executor.js";
 import { loadLiveSqlTables } from "./sql-live-tables.js";
 import { buildSqlEdgeLiveProducer, sqlSelectorModules } from "./sql-edge-live-producer.js";
-import {
-  resolveSqlOracleTouchDependencies,
-  resolveUniswapV4CustomHookTouchDependencies,
-} from "./sql-oracle-touch-dependencies.js";
-import type { SqlExtraPoolTouch } from "./strict-production-runtime-session.js";
+import { loadVerifiedTouchBindingsTableSync, type LoadedTouchBindingsTable } from "./parquet-edge-touch-bindings.js";
 import { prepareSqlSourceStartupInputs } from "./sql-startup-price-input.js";
-import type { SelectorOracleTouchDeclaration } from "./venues/selector-native-definition.js";
 import { createSqlSelectedAuthority } from "./sql-live-selected-authority.js";
 import { PinnedRethQuoteBackend } from "./pinned-reth-quote-backend.js";
 import type { RethTransportScheduler } from "./reth-transport-scheduler.js";
@@ -98,6 +93,60 @@ export function assertReadyInputContainedInRoot(
   });
 }
 
+export function resolveVerifiedTouchBindingsFromEnvOrReceipt(options: {
+  readonly env?: NodeJS.ProcessEnv;
+  readonly receiptPath?: string;
+  readonly enforceTouchBindings?: boolean;
+  readonly enforceSourceEdgesSha256?: string;
+  readonly logLoaded?: boolean;
+  readonly sourceBlock?: number;
+}): LoadedTouchBindingsTable | undefined {
+  const env = options.env ?? process.env;
+  const enforceTouchBindings = Boolean(options.enforceTouchBindings);
+  let touchBindingsPath = env.SEARCHER_TOUCH_BINDINGS_PATH?.trim() || "";
+  let touchBindingsSha256 = env.SEARCHER_TOUCH_BINDINGS_SHA256?.trim().toLowerCase() || "";
+  const candidateReceipt = options.receiptPath?.trim() || env.SEARCHER_PROTOCOL_ACCEPTANCE_RECEIPT_PATH?.trim() || "";
+  if ((!touchBindingsPath || !touchBindingsSha256) && candidateReceipt) {
+    const receiptPath = resolve(candidateReceipt);
+    if (existsSync(receiptPath)) {
+      const receiptDoc = JSON.parse(readFileSync(receiptPath, "utf8")) as {
+        touchBindings?: { path?: string; sha256?: string };
+      };
+      if (
+        typeof receiptDoc.touchBindings?.path === "string" &&
+        typeof receiptDoc.touchBindings?.sha256 === "string"
+      ) {
+        const candidatePath = resolve(dirname(receiptPath), receiptDoc.touchBindings.path);
+        if (existsSync(candidatePath) || enforceTouchBindings) {
+          touchBindingsPath ||= candidatePath;
+          touchBindingsSha256 ||= receiptDoc.touchBindings.sha256.toLowerCase();
+        }
+      }
+    }
+  }
+  if (!enforceTouchBindings && !touchBindingsPath) return undefined;
+  assert(
+    touchBindingsPath && /^[a-f0-9]{64}$/.test(touchBindingsSha256),
+    "live / enforce mode requires verified SEARCHER_TOUCH_BINDINGS_PATH and SEARCHER_TOUCH_BINDINGS_SHA256",
+  );
+  const touchBindings = loadVerifiedTouchBindingsTableSync(
+    touchBindingsPath,
+    touchBindingsSha256,
+    options.enforceSourceEdgesSha256 ? { enforceSourceEdgesSha256: options.enforceSourceEdgesSha256 } : undefined,
+  );
+  if (options.logLoaded) {
+    console.log("[searcher/sql-touch-bindings] " + JSON.stringify({
+      ...(options.sourceBlock === undefined ? {} : { sourceBlock: options.sourceBlock }),
+      sha256: touchBindings.sha256,
+      rowCount: touchBindings.header.rowCount,
+      boundEdges: touchBindings.header.boundEdgeCount,
+      totalExtraTouches: touchBindings.header.totalExtraTouches,
+      totalExtraResourceKeys: touchBindings.header.totalExtraResourceKeys,
+    }));
+  }
+  return touchBindings;
+}
+
 /** SQL supplies candidate topology. Pool identity is independently checked only
  * when forward pricing actually reaches a leg; each selector owns one template. */
 export async function initializeSqlLiveProducer(input: {
@@ -172,104 +221,50 @@ export async function initializeSqlLiveProducer(input: {
       })),
     });
     await checkSources();
-    const oracleDeclarations = new Map<string, SelectorOracleTouchDeclaration>();
-    for (const [sel, mod] of sqlSelectorModules) {
-      if (
-        mod.definition.domain !== "funding" &&
-        mod.definition.domain !== "credit" &&
-        mod.definition.directState?.on.includes("oracle") &&
-        mod.definition.oracleTouch
-      ) {
-        oracleDeclarations.set(sel.toLowerCase(), mod.definition.oracleTouch);
+    const enforceTouchBindings =
+      env.SEARCHER_PROTOCOL_ACCEPTANCE_ENFORCEMENT === "enforce" ||
+      (env.SEARCHER_DRY_RUN !== "1" && (env.SEARCHER_SUBMIT === "1" || env.SEARCHER_BLOCKSCAN_SUBMIT === "1"));
+    const touchBindings = resolveVerifiedTouchBindingsFromEnvOrReceipt({
+      env,
+      enforceTouchBindings,
+      enforceSourceEdgesSha256: manifest.edgeSha256,
+      logLoaded: true,
+      sourceBlock: source.number,
+    });
+    let effectiveMaterialized = materialized;
+    let effectiveUnavailable = unavailable;
+    if (touchBindings && touchBindings.quarantinedEdgeKeys.size > 0) {
+      const unavailableSet = new Set(unavailable.map((u) => u.sqlEdgeKey));
+      const nextUnavailable = [...unavailable];
+      let quarantinedActive = 0;
+      for (const qId of touchBindings.quarantinedEdgeKeys) {
+        const hadMarket = markets.delete(qId);
+        if (hadMarket) (trials.ids as Set<string>).delete(qId);
+        if (!unavailableSet.has(qId) && edges.some((e) => e.candidateInstanceKey === qId)) {
+          unavailableSet.add(qId);
+          nextUnavailable.push({ sqlEdgeKey: qId, reason: "gate4-untrackable-silent-state" });
+          quarantinedActive += 1;
+        }
       }
-    }
-    const materializedKeys = new Set(materialized.map(m => m.sqlEdgeKey));
-    const oracleTouchEdges = oracleDeclarations.size > 0
-      ? edges.filter(
-          e => oracleDeclarations.has(e.selector.toLowerCase()) &&
-            (markets.has(e.candidateInstanceKey) || materializedKeys.has(e.candidateInstanceKey)),
-        )
-      : [];
-    const oracleExtraPoolTouches = oracleTouchEdges.length > 0
-      ? await resolveSqlOracleTouchDependencies({
-          edges: oracleTouchEdges,
-          declarationsBySelector: oracleDeclarations,
-          call: (to, data) => { signal.throwIfAborted(); return backend.call({ to, data }); },
-          traceCall: (to, data, from) => {
-            signal.throwIfAborted();
-            return provider.send("debug_traceCall", [
-              { ...(from ? { from } : {}), to, data },
-              source.hash,
-              { tracer: "callTracer" },
-            ]);
-          },
-          signal,
-        })
-      : undefined;
-    const activeV4Edges = edges.filter(
-      e => e.selector.toLowerCase() === "0x48c89491" &&
-        (markets.has(e.candidateInstanceKey) || materializedKeys.has(e.candidateInstanceKey)),
-    );
-    const v4HookExtraPoolTouches = activeV4Edges.length > 0
-      ? await resolveUniswapV4CustomHookTouchDependencies({
-          edges: activeV4Edges,
-          traceCall: (to, data, from, options) => {
-            signal.throwIfAborted();
-            return provider.send("debug_traceCall", [
-              { from, to, data, ...(options?.gas ? { gas: options.gas } : {}) },
-              source.hash,
-              {
-                tracer: "callTracer",
-                ...(options?.stateOverrides ? { stateOverrides: options.stateOverrides } : {}),
-              },
-            ]);
-          },
-          signal,
-        })
-      : undefined;
-    let sqlExtraPoolTouches: Map<string, readonly SqlExtraPoolTouch[]> | undefined;
-    if (oracleExtraPoolTouches?.size || v4HookExtraPoolTouches?.size) {
-      sqlExtraPoolTouches = new Map<string, readonly SqlExtraPoolTouch[]>();
-      for (const [k, v] of oracleExtraPoolTouches ?? []) sqlExtraPoolTouches.set(k, v);
-      for (const [k, v] of v4HookExtraPoolTouches ?? []) {
-        const prior = sqlExtraPoolTouches.get(k);
-        sqlExtraPoolTouches.set(k, prior ? Object.freeze([...prior, ...v]) : v);
+      if (quarantinedActive > 0) {
+        effectiveMaterialized = materialized.filter((m) => !touchBindings!.quarantinedEdgeKeys.has(m.sqlEdgeKey));
+        effectiveUnavailable = nextUnavailable;
       }
-    }
-    if (oracleTouchEdges.length > 0) {
-      let totalExtraTouches = 0;
-      for (const list of oracleExtraPoolTouches?.values() ?? []) totalExtraTouches += list.length;
-      const activeSelectors = [...new Set(oracleTouchEdges.map(e => e.selector.toLowerCase()))].sort();
-      console.log("[searcher/sql-oracle-touch-bindings] " + JSON.stringify({
-        sourceBlock: source.number,
-        selectors: activeSelectors,
-        edges: oracleTouchEdges.length,
-        boundEdges: oracleExtraPoolTouches?.size ?? 0,
-        totalExtraTouches,
-      }));
-    }
-    if (v4HookExtraPoolTouches?.size) {
-      let totalHookTouches = 0;
-      for (const list of v4HookExtraPoolTouches.values()) totalHookTouches += list.length;
-      console.log("[searcher/sql-v4-hook-touch-bindings] " + JSON.stringify({
-        sourceBlock: source.number,
-        boundEdges: v4HookExtraPoolTouches.size,
-        totalExtraTouches: totalHookTouches,
-      }));
     }
     const producer = buildSqlEdgeLiveProducer({
       source, edges, swapTableSha256: manifest.edgeSha256, fundingAssets, fundingTableSha256,
-      currentHead: source.number, materialized, unavailable, trialMarkets: markets,
-      ...(sqlExtraPoolTouches?.size ? { sqlExtraPoolTouches } : {}),
+      currentHead: source.number, materialized: effectiveMaterialized, unavailable: effectiveUnavailable, trialMarkets: markets,
+      ...(touchBindings ? { touchBindings, enforceTouchBindingsContainment: enforceTouchBindings } : {}),
       ...(input.admitCandidateSelectors ? { admitCandidateSelectors: true } : {}),
     });
     const selectedAuthority = createSqlSelectedAuthority({
       edges, swapTableSha256: manifest.edgeSha256, fundingAssets, fundingTableSha256,
       executionIdentity, rpcUrl: input.rpcUrl, scheduler, signal, candidateMarkets: markets,
+      ...(touchBindings ? { touchBindings, enforceTouchBindingsContainment: enforceTouchBindings } : {}),
       ...(input.admitCandidateSelectors ? { admitCandidateSelectors: true } : {}),
     });
     const keysByReason = new Map<string, string[]>();
-    for (const { sqlEdgeKey, reason } of unavailable) {
+    for (const { sqlEdgeKey, reason } of effectiveUnavailable) {
       const keys = keysByReason.get(reason) ?? []; keys.push(sqlEdgeKey); keysByReason.set(reason, keys);
     }
     for (const [reason, keys] of keysByReason) for (let i = 0; i < keys.length; i += 32) {
@@ -277,7 +272,7 @@ export async function initializeSqlLiveProducer(input: {
     }
     console.log("[searcher/sql-startup-intake] " + JSON.stringify({
       sourceBlock: source.number, rows: edges.length,
-      sourceBound: materialized.length, candidateDirections: markets.size, unavailable: unavailable.length,
+      sourceBound: effectiveMaterialized.length, candidateDirections: markets.size, unavailable: effectiveUnavailable.length,
       identityMode: "source-lazy-on-quote",
     }));
     const directStateFundingHolders = new Set<string>();
@@ -292,15 +287,16 @@ export async function initializeSqlLiveProducer(input: {
     }
     return {
       ...producer,
-      unavailable,
+      ...(touchBindings ? { touchBindings } : {}),
+      unavailable: effectiveUnavailable,
       trials,
       selectedAuthority,
       directStateFundingHolders: directStateFundingHolders as ReadonlySet<string>,
       inputSummary: Object.freeze({
         rows: edges.length,
-        boundDirections: materialized.length,
+        boundDirections: effectiveMaterialized.length,
         trialDirections: markets.size,
-        unavailableDirections: unavailable.length,
+        unavailableDirections: effectiveUnavailable.length,
         identityReads: 0,
         privateRecipes: 0,
         fundingOffers: fundingAssets.length,

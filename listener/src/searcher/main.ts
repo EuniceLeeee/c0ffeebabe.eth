@@ -7,6 +7,7 @@ import { pathToFileURL } from "node:url";
 import { ethers } from "ethers";
 import { type ProfitMode } from "../shared/profit-mode.js";
 import { recordAlchemyJsonRpcPayload } from "../shared/state/alchemy-rpc-meter.js";
+import { createGzipJsonRpcProvider } from "../shared/rpc/gzip-json-rpc-provider.js";
 import "../shared/adapters/index.js";
 import { ADDR } from "../shared/constants/addresses.js";
 import { AnvilStateBackend, type StateBackend } from "../shared/state/state-backend.js";
@@ -594,7 +595,7 @@ async function main(): Promise<void> {
 
   const rpcUrl = liveRpcUrl();
 
-  const provider = new ethers.JsonRpcProvider(rpcUrl);
+  const provider = createGzipJsonRpcProvider(rpcUrl);
   const origProviderSend = provider._send.bind(provider);
   provider._send = (payload) => {
     recordAlchemyJsonRpcPayload(payload, rpcUrl);

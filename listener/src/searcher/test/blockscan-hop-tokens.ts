@@ -57,8 +57,10 @@ test("production dispatch honors independent Top N tokens and Top M pools across
         Number(quote.id.slice(-1)) < 2).map(quote => `${quote.id}/${quote.tokenOut}f`).sort();
       assert.deepEqual(two.paths, expectedTwo);
       assert.equal(two.paths.length, counts[1] === 1 ? 3 : 4);
-      assert.deepEqual(run(quotes, signals, method, undefined, 2, "default").paths, expected,
-        "default settings are three tokens and three pools; explicit two-by-two remains available");
+      const expectedDefault = quotes.filter(quote => quote.tokenIn === "f" &&
+        Number(quote.id.slice(-1)) < 3).map(quote => `${quote.id}/${quote.tokenOut}f`).sort();
+      assert.deepEqual(run(quotes, signals, method, undefined, 2, "default").paths, expectedDefault,
+        "default settings are twelve tokens (retaining all 4 here) and three pools; explicit 3x3 and 2x2 remain available");
       assert.equal(run(quotes, signals, method, 1, 2, 3).paths.length, 3);
       assert.equal(run(quotes, signals, method, 3, 2, 1).paths.length, 3);
       if (counts[1] === 4) {

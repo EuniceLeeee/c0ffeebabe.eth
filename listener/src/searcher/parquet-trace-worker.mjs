@@ -18,6 +18,31 @@ import {
 const sha256Hex = (s) => createHash("sha256").update(s).digest("hex");
 
 export const GCS_SECRET_PLACEHOLDER = "/*__MEV_GCS_SECRET_LINE__*/";
+export const WITNESS_TX_TABLE_PLACEHOLDER = "/*__MEV_WITNESS_TX_TABLE__*/";
+export const EXT_ADDR_TABLE_PLACEHOLDER = "/*__MEV_EXT_ADDR_TABLE__*/";
+
+const WETH_MAINNET_LOWER = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
+const PERMIT2_MAINNET_LOWER = "0x000000000022d473030f116ddee9f6b43ac78ba3";
+const ZERO_ADDR_LOWER = "0x0000000000000000000000000000000000000000";
+const ERC20_TRANSFER_TOPIC0 = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+const ERC20_SETTLEMENT_OR_META_SELECTORS = new Set([
+  "0xa9059cbb", // transfer(address,uint256)
+  "0x23b872dd", // transferFrom(address,address,uint256)
+  "0x095ea7b3", // approve(address,uint256)
+  "0x70a08231", // balanceOf(address)
+  "0xdd62ed3e", // allowance(address,address)
+  "0x313ce567", // decimals()
+  "0x18160ddd", // totalSupply()
+  "0x06fdde03", // name()
+  "0x95d89b41", // symbol()
+  "0xd505accf", // permit(...)
+  "0x3644e515", // DOMAIN_SEPARATOR()
+  "0x7ecebe00", // nonces(address)
+]);
+const WETH_WRAP_SELECTORS = new Set([
+  "0xd0e30db0", // deposit()
+  "0x2e1a7d4d", // withdraw(uint256)
+]);
 
 export function injectGcsSecretIntoSql(sql, bearerToken = process.env.MEV_GCS_BEARER_TOKEN) {
   let out = sql;
@@ -889,10 +914,23 @@ export async function runFundingTask(task, workerInit = {}) {
   return { rows: [...byKey.values()] };
 }
 
+function expandExtAddrTableSql(rawSql, task, workerInit) {
+  let sql = String(rawSql);
+  if (sql.includes(EXT_ADDR_TABLE_PLACEHOLDER)) {
+    const csvPath = ensureExtAddrsTempCsv(task.extAddressesCompact ?? workerInit.extAddressesCompact ?? "");
+    const createExtSql =
+      `CREATE OR REPLACE TEMP TABLE _mev_ext_addrs AS SELECT column0 AS addr, '0x000000000000000000000000' || right(column0, 40) AS padded FROM read_csv('${csvPath.replaceAll("'", "''")}', columns={'column0': 'VARCHAR'}, header=false);\n` +
+      `CREATE OR REPLACE TEMP TABLE _mev_ext_map AS SELECT map_from_entries(list({'k': addr, 'v': true})) AS m FROM _mev_ext_addrs;`;
+    sql = sql.replaceAll(EXT_ADDR_TABLE_PLACEHOLDER, createExtSql);
+  }
+  return sql;
+}
+
 export async function runSqlRowsTask(task, workerInit = {}) {
   const duckdbBin = task.duckdbBin || workerInit.duckdbBin || defaultDuckdbBin;
+  const sql = expandExtAddrTableSql(task.duckdbSql, task, workerInit);
   const rows = [];
-  await streamDuckDbJsonLines(duckdbBin, task.duckdbSql, (row) => {
+  await streamDuckDbJsonLines(duckdbBin, sql, (row) => {
     rows.push(row);
   });
   return { rows };
@@ -917,6 +955,525 @@ export async function runCustomJsMapTask(task, workerInit = {}) {
   return { batchResult: finalizeFn(state, helpers) };
 }
 
+function decodeTopicAddrLower(word) {
+  if (typeof word !== "string" || word.length !== 66 || !/^0x0{24}[0-9a-f]{40}$/i.test(word)) {
+    return null;
+  }
+  return "0x" + word.slice(26).toLowerCase();
+}
+
+function isWordAlignedAddrInCalldata(inputHex, addrLower) {
+  if (typeof inputHex !== "string" || inputHex.length < 74 || typeof addrLower !== "string" || addrLower.length !== 42) {
+    return false;
+  }
+  const targetWord = "000000000000000000000000" + addrLower.slice(2);
+  for (let off = 10; off + 64 <= inputHex.length; off += 64) {
+    if (inputHex.slice(off, off + 64) === targetWord) return true;
+  }
+  return false;
+}
+
+function parsePositiveCallValueBigInt(val) {
+  if (typeof val !== "string" || val === "" || val === "0" || val === "0x0") return 0n;
+  try {
+    const n = BigInt(val);
+    return n > 0n ? n : 0n;
+  } catch {
+    return 0n;
+  }
+}
+
+export function extractPrunedSubtreeFacts(tx, rootPath, poolAddrRaw, tokenInRaw = "", tokenOutRaw = "", poolIdRaw = "") {
+  const traces = tx.traces;
+  if (!Array.isArray(traces) || traces.length === 0) return null;
+  const poolAddr = String(poolAddrRaw || "").toLowerCase();
+  const tokenIn = String(tokenInRaw || "").toLowerCase();
+  const tokenOut = String(tokenOutRaw || "").toLowerCase();
+  const poolIdLower = String(poolIdRaw || "").toLowerCase();
+  const txFrom = String(tx.from_address ?? "").toLowerCase();
+  const txHash = String(tx.tx_hash ?? "").toLowerCase();
+  const blockNumber = Number(tx.block_number ?? 0);
+
+  const byPath = new Map();
+  for (let i = 0; i < traces.length; i++) {
+    const raw = traces[i];
+    const p = raw.trace_address == null ? "" : String(raw.trace_address);
+    byPath.set(p, {
+      path: p,
+      ok: Number(raw.status) === 1,
+      traceType: String(raw.trace_type ?? "").toLowerCase(),
+      callType: String(raw.call_type ?? "").toLowerCase(),
+      from: String(raw.from_address ?? "").toLowerCase(),
+      to: String(raw.to_address ?? "").toLowerCase(),
+      input: String(raw.input ?? "0x").toLowerCase(),
+      value: String(raw.value ?? "0"),
+      subtraces: Number(raw.subtraces ?? 0),
+    });
+  }
+
+  let root = byPath.get(rootPath);
+  if (!root || !root.ok) return null;
+
+  // Verify entire ancestor chain from "" down to rootPath succeeded.
+  if (rootPath !== "") {
+    const parts = rootPath.split(",");
+    let cur = "";
+    const rootTx = byPath.get("");
+    if (rootTx && !rootTx.ok) return null;
+    for (let i = 0; i < parts.length - 1; i++) {
+      cur = i === 0 ? parts[0] : `${cur},${parts[i]}`;
+      const anc = byPath.get(cur);
+      if (!anc || !anc.ok) return null;
+    }
+  }
+
+  // If root points to an outer lock/unlock wrapper (e.g. 0x48c89491) without innerSwapPath,
+  // re-anchor to the matching inner swap frame on `poolAddr` for `{tokenIn, tokenOut}` if present.
+  if (root.input.slice(0, 10) === "0x48c89491" && tokenIn.length === 42 && tokenOut.length === 42) {
+    const pfx = rootPath === "" ? "" : `${rootPath},`;
+    const padA = "000000000000000000000000" + (tokenIn < tokenOut ? tokenIn.slice(2) : tokenOut.slice(2));
+    const padB = "000000000000000000000000" + (tokenIn < tokenOut ? tokenOut.slice(2) : tokenIn.slice(2));
+    for (const [p, cand] of byPath.entries()) {
+      if (!cand.ok || p === rootPath || (rootPath !== "" && !p.startsWith(pfx))) continue;
+      if (
+        cand.to === poolAddr &&
+        cand.input.slice(0, 10) === "0xf3cd914c" &&
+        cand.input.length >= 138 &&
+        cand.input.slice(10, 74) === padA &&
+        cand.input.slice(74, 138) === padB
+      ) {
+        root = cand;
+        rootPath = p;
+        break;
+      }
+    }
+  }
+
+  const prefix = rootPath === "" ? "" : `${rootPath},`;
+  const childrenByPath = new Map();
+  for (const [p, node] of byPath.entries()) {
+    if (p === rootPath) continue;
+    if (rootPath !== "" && !p.startsWith(prefix)) continue;
+    const comma = p.lastIndexOf(",");
+    const parentPath = comma < 0 ? "" : p.slice(0, comma);
+    const ord = Number(comma < 0 ? p : p.slice(comma + 1));
+    let list = childrenByPath.get(parentPath);
+    if (!list) {
+      list = [];
+      childrenByPath.set(parentPath, list);
+    }
+    list.push({ ord, node });
+  }
+  for (const list of childrenByPath.values()) {
+    list.sort((a, b) => a.ord - b.ord);
+  }
+
+  const subtreePaysTokenInBackToPool = (startPath) => {
+    if (!tokenIn || !poolAddr) return false;
+    let paysTokenIn = false;
+    let sendsTokenOut = false;
+    const stack = [startPath];
+    while (stack.length > 0) {
+      const curP = stack.pop();
+      const kids = childrenByPath.get(curP);
+      if (!kids) continue;
+      for (let i = 0; i < kids.length; i++) {
+        const c = kids[i].node;
+        if (!c.ok) continue;
+        stack.push(c.path);
+        if (c.traceType !== "call" || c.callType !== "call") continue;
+        if (tokenIn === ZERO_ADDR_LOWER && c.to === poolAddr && parsePositiveCallValueBigInt(c.value) > 0n) {
+          paysTokenIn = true;
+        }
+        const sel = c.input.length >= 10 ? c.input.slice(0, 10) : "";
+        if (sel === "0xa9059cbb" && c.input.length >= 138) {
+          const dst = decodeTopicAddrLower("0x" + c.input.slice(10, 74));
+          if (dst === poolAddr) {
+            if (c.to === tokenIn) paysTokenIn = true;
+            if (tokenOut && c.to === tokenOut) sendsTokenOut = true;
+          }
+        } else if (sel === "0x23b872dd" && c.input.length >= 202) {
+          const dst = decodeTopicAddrLower("0x" + c.input.slice(74, 138));
+          if (dst === poolAddr) {
+            if (c.to === tokenIn) paysTokenIn = true;
+            if (tokenOut && c.to === tokenOut) sendsTokenOut = true;
+          }
+        }
+      }
+    }
+    return paysTokenIn && !sendsTokenOut;
+  };
+
+  const activeAddresses = new Set();
+  if (poolAddr) activeAddresses.add(poolAddr);
+  if (root.to) activeAddresses.add(root.to);
+  const settledTokens = new Set();
+  const externalCallMap = new Map();
+
+  const visit = (frame, logicalSelfAddr) => {
+    if (logicalSelfAddr) activeAddresses.add(logicalSelfAddr);
+    const kids = childrenByPath.get(frame.path);
+    if (!kids) return;
+    for (let i = 0; i < kids.length; i++) {
+      const child = kids[i].node;
+      if (!child.ok || child.traceType !== "call") continue;
+      const ct = child.callType;
+      if (ct === "delegatecall" || ct === "callcode") {
+        visit(child, logicalSelfAddr);
+        continue;
+      }
+      if (ct !== "call" && ct !== "staticcall") continue;
+      const target = child.to;
+      if (!target || target.length !== 42) continue;
+
+      // Universal topological callback pruning #1: bounce back to direct caller or tx.origin (excluding pool itself).
+      if ((target === root.from || target === txFrom) && target !== poolAddr && target !== root.to) {
+        continue;
+      }
+      // Universal physical callback pruning #2: third-party flash-swap recipient passed in root calldata repaying tokenIn.
+      if (
+        ct === "call" &&
+        target !== poolAddr &&
+        target !== root.to &&
+        isWordAlignedAddrInCalldata(root.input, target) &&
+        subtreePaysTokenInBackToPool(child.path)
+      ) {
+        continue;
+      }
+
+      const sel = child.input.length >= 10 ? child.input.slice(0, 10) : "0x";
+      if (target === poolAddr || target === root.to || target === logicalSelfAddr) {
+        activeAddresses.add(target);
+        visit(child, target);
+        continue;
+      }
+
+      const isInfra =
+        target === PERMIT2_MAINNET_LOWER ||
+        (target === WETH_MAINNET_LOWER &&
+          (sel === "0x" || WETH_WRAP_SELECTORS.has(sel) || ERC20_SETTLEMENT_OR_META_SELECTORS.has(sel)));
+      const isStdErc20 = ERC20_SETTLEMENT_OR_META_SELECTORS.has(sel);
+
+      if (isInfra || isStdErc20) {
+        if (sel === "0xa9059cbb" || sel === "0x23b872dd") {
+          settledTokens.add(target);
+        }
+        // Skip binding token/Permit2/WETH itself as a pool, but still recurse into any third-party grandchild calls.
+        visit(child, target);
+        continue;
+      }
+
+      activeAddresses.add(target);
+      const inputHead = child.input.slice(0, 778);
+      const dedupKey = `${target}|${ct}|${inputHead}`;
+      if (!externalCallMap.has(dedupKey)) {
+        externalCallMap.set(dedupKey, {
+          target,
+          kind: ct,
+          sel,
+          inputHead,
+          sender: logicalSelfAddr,
+        });
+      }
+      visit(child, target);
+    }
+  };
+
+  visit(root, root.to || poolAddr);
+
+  const rawLogs = Array.isArray(tx.logs) ? tx.logs : [];
+  const subtreeLogs = [];
+  let keptTransfers = 0;
+  for (let i = 0; i < rawLogs.length; i++) {
+    const l = rawLogs[i];
+    const addr = String(l.log_address ?? l.address ?? "").toLowerCase();
+    const topics = Array.isArray(l.topics) ? l.topics.map((t) => String(t).toLowerCase()) : [];
+    const data = String(l.data ?? "0x").toLowerCase();
+    const t0 = topics[0] ?? "";
+    const isTransfer = t0 === ERC20_TRANSFER_TOPIC0 && topics.length === 3;
+    let relevant = activeAddresses.has(addr);
+    if (!relevant && isTransfer) {
+      const ep1 = decodeTopicAddrLower(topics[1]);
+      const ep2 = decodeTopicAddrLower(topics[2]);
+      if ((ep1 && activeAddresses.has(ep1)) || (ep2 && activeAddresses.has(ep2))) {
+        relevant = true;
+        if (addr.length === 42) settledTokens.add(addr);
+      }
+    }
+    if (!relevant) continue;
+    if (isTransfer && !activeAddresses.has(addr)) {
+      const isEdgeToken = addr === tokenIn || addr === tokenOut;
+      if (!isEdgeToken && keptTransfers >= 48) continue;
+      keptTransfers += 1;
+    }
+    const matchesPoolId =
+      poolIdLower.length > 2 &&
+      (topics.includes(poolIdLower) || data.includes(poolIdLower.slice(2)));
+    const isDirectPoolLog = addr === poolAddr && !isTransfer;
+    if (subtreeLogs.length < 512 || matchesPoolId || isDirectPoolLog) {
+      subtreeLogs.push({
+        address: addr,
+        topics,
+        data: data.length <= 2050 ? data : data.slice(0, 2050),
+        logIndex: Number(l.log_index ?? i),
+      });
+    }
+  }
+
+  return {
+    txHash,
+    blockNumber,
+    txFrom,
+    rootPath,
+    poolAddr: poolAddr || root.to,
+    rootTo: root.to,
+    rootSelector: root.input.length >= 10 ? root.input.slice(0, 10) : "0x",
+    rootInputHead: root.input.slice(0, 778),
+    externalCalls: [...externalCallMap.values()],
+    settledTokens: [...settledTokens].sort(),
+    subtreeLogs,
+  };
+}
+
+let cachedWitnessInitRef = null;
+let cachedWitnessCtx = null;
+let cachedExtAddrsRef = null;
+let cachedExtAddrsCsvPath = null;
+
+function ensureExtAddrsTempCsv(compactStr) {
+  if (cachedExtAddrsRef === compactStr && cachedExtAddrsCsvPath) {
+    return cachedExtAddrsCsvPath;
+  }
+  const addrs = String(compactStr || "")
+    .split("\n")
+    .map((s) => s.trim().toLowerCase())
+    .filter((s) => /^0x[0-9a-f]{40}$/.test(s));
+  const digest = sha256Hex(addrs.join("\n")).slice(0, 16);
+  const csvPath = `/tmp/mev_ext_addrs_${process.pid}_${digest}.csv`;
+  if (!fs.existsSync(csvPath)) {
+    const tmp = `${csvPath}.tmp-${Math.random().toString(36).slice(2)}`;
+    fs.writeFileSync(tmp, (addrs.length > 0 ? addrs.join("\n") + "\n" : "0x0000000000000000000000000000000000000000\n"), "utf8");
+    fs.renameSync(tmp, csvPath);
+    process.once("exit", () => {
+      try {
+        fs.rmSync(csvPath, { force: true });
+      } catch {
+        // Ignore cleanup errors
+      }
+    });
+  }
+  cachedExtAddrsRef = compactStr;
+  cachedExtAddrsCsvPath = csvPath;
+  return csvPath;
+}
+
+function ensureWitnessTargetsTempCsv(compactStr) {
+  if (cachedWitnessInitRef === compactStr && cachedWitnessCtx) {
+    return cachedWitnessCtx;
+  }
+  const targetsByTx = new Map();
+  const lines = String(compactStr || "").split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    const [txHashRaw, rootPathRaw, poolAddrRaw, tokenInRaw, tokenOutRaw, poolIdRaw] = line.split("\t");
+    if (!txHashRaw) continue;
+    const txHash = txHashRaw.toLowerCase();
+    let list = targetsByTx.get(txHash);
+    if (!list) {
+      list = [];
+      targetsByTx.set(txHash, list);
+    }
+    list.push({
+      origRootPath: rootPathRaw ?? "",
+      poolAddr: (poolAddrRaw ?? "").toLowerCase(),
+      tokenIn: (tokenInRaw ?? "").toLowerCase(),
+      tokenOut: (tokenOutRaw ?? "").toLowerCase(),
+      poolId: (poolIdRaw ?? "").toLowerCase(),
+    });
+  }
+  const digest = sha256Hex(String(compactStr || "")).slice(0, 16);
+  const csvPath = `/tmp/mev_witness_txs_${process.pid}_${digest}.csv`;
+  if (!fs.existsSync(csvPath)) {
+    const tmp = `${csvPath}.tmp-${Math.random().toString(36).slice(2)}`;
+    fs.writeFileSync(tmp, [...targetsByTx.keys()].join("\n") + "\n", "utf8");
+    fs.renameSync(tmp, csvPath);
+    process.once("exit", () => {
+      try {
+        fs.rmSync(csvPath, { force: true });
+      } catch {
+        // Ignore exit cleanup errors
+      }
+    });
+  }
+  cachedWitnessInitRef = compactStr;
+  cachedWitnessCtx = { targetsByTx, csvPath };
+  return cachedWitnessCtx;
+}
+
+export async function runTouchBindingsWitnessTask(task, workerInit = {}) {
+  const duckdbBin = task.duckdbBin || workerInit.duckdbBin || defaultDuckdbBin;
+  const compact = task.witnessTargetsCompact ?? workerInit.witnessTargetsCompact ?? "";
+  const { targetsByTx, csvPath } = ensureWitnessTargetsTempCsv(compact);
+  if (targetsByTx.size === 0) return { records: [] };
+
+  const createTempSql = `CREATE OR REPLACE TEMP TABLE _mev_witness_txs AS SELECT column0 AS tx_hash FROM read_csv('${csvPath.replaceAll("'", "''")}', columns={'column0': 'VARCHAR'}, header=false);`;
+  const sql = String(task.duckdbSql).replaceAll(WITNESS_TX_TABLE_PLACEHOLDER, createTempSql);
+
+  const records = [];
+  await streamDuckDbJsonLines(duckdbBin, sql, (tx) => {
+    const txh = String(tx.tx_hash ?? "").toLowerCase();
+    const targets = targetsByTx.get(txh);
+    if (!targets) return;
+    for (let i = 0; i < targets.length; i++) {
+      const t = targets[i];
+      const extracted = extractPrunedSubtreeFacts(tx, t.origRootPath, t.poolAddr, t.tokenIn, t.tokenOut, t.poolId);
+      if (extracted) {
+        records.push({
+          ...extracted,
+          rootPath: t.origRootPath,
+          poolId: t.poolId,
+        });
+      }
+    }
+  });
+  return { records };
+}
+
+export async function runTouchBindingsMultiTxTask(task, workerInit = {}) {
+  const duckdbBin = task.duckdbBin || workerInit.duckdbBin || defaultDuckdbBin;
+  const rawPools = task.multiTxPools ?? workerInit.multiTxPools;
+  const compactPools = task.extAddressesCompact ?? workerInit.extAddressesCompact ?? "";
+  const pools = Array.isArray(rawPools)
+    ? new Set(rawPools.map((p) => String(p).toLowerCase()))
+    : new Set(String(compactPools).split("\n").map((p) => p.trim().toLowerCase()).filter(Boolean));
+  const selectors = new Set((task.multiTxSelectors ?? workerInit.multiTxSelectors ?? []).map((s) => String(s).toLowerCase()));
+  const maxSamplesPerKey = Number(task.maxSamplesPerKey ?? workerInit.maxSamplesPerKey ?? 6);
+  if (pools.size === 0 || selectors.size === 0) return { records: [] };
+
+  const sql = expandExtAddrTableSql(task.duckdbSql, task, workerInit);
+  const byKey = new Map();
+  await streamDuckDbJsonLines(duckdbBin, sql, (tx) => {
+    const traces = tx.traces;
+    if (!Array.isArray(traces)) return;
+    const txFrom = String(tx.from_address ?? "").toLowerCase();
+    for (let i = 0; i < traces.length; i++) {
+      const f = traces[i];
+      if (Number(f.status) !== 1) continue;
+      const traceType = String(f.trace_type ?? "").toLowerCase();
+      const callType = String(f.call_type ?? "").toLowerCase();
+      if (traceType !== "call" || callType !== "call") continue;
+      const to = String(f.to_address ?? "").toLowerCase();
+      if (!pools.has(to)) continue;
+      const inp = String(f.input ?? "").toLowerCase();
+      if (inp.length < 10) continue;
+      const sel = inp.slice(0, 10);
+      if (!selectors.has(sel)) continue;
+      const argSlice = sel === "0xf3cd914c" ? inp.slice(10, 330) : inp.slice(10, 138);
+      const sampleKey = `${sel}|${to}|${argSlice}`;
+      let bucket = byKey.get(sampleKey);
+      if (!bucket) {
+        bucket = { callers: new Set(), items: [] };
+        byKey.set(sampleKey, bucket);
+      }
+      if (bucket.items.length >= maxSamplesPerKey && bucket.callers.has(txFrom)) continue;
+      if (bucket.items.length >= maxSamplesPerKey * 2) continue;
+      const pathStr = f.trace_address == null ? "" : String(f.trace_address);
+      const extracted = extractPrunedSubtreeFacts(tx, pathStr, to, "", "");
+      if (extracted) {
+        bucket.callers.add(txFrom);
+        bucket.items.push(extracted);
+      }
+    }
+  });
+
+  const records = [];
+  for (const bucket of byKey.values()) {
+    bucket.items.sort((a, b) => b.blockNumber - a.blockNumber);
+    for (let i = 0; i < Math.min(maxSamplesPerKey, bucket.items.length); i++) {
+      records.push(bucket.items[i]);
+    }
+  }
+  return { records };
+}
+
+export async function runTouchBindingsLeafWritesTask(task, workerInit = {}) {
+  const duckdbBin = task.duckdbBin || workerInit.duckdbBin || defaultDuckdbBin;
+  const rawTargets = task.zeroLogStaticTargets ?? workerInit.zeroLogStaticTargets;
+  const compactTargets = task.extAddressesCompact ?? workerInit.extAddressesCompact ?? "";
+  const targets = Array.isArray(rawTargets)
+    ? new Set(rawTargets.map((a) => String(a).toLowerCase()))
+    : new Set(String(compactTargets).split("\n").map((a) => a.trim().toLowerCase()).filter(Boolean));
+  if (targets.size === 0) return { leafWrites: [] };
+
+  const sql = expandExtAddrTableSql(task.duckdbSql, task, workerInit);
+  const byTarget = new Map();
+  await streamDuckDbJsonLines(duckdbBin, sql, (tx) => {
+    const traces = tx.traces;
+    if (!Array.isArray(traces)) return;
+    const hitTargets = new Set();
+    for (let i = 0; i < traces.length; i++) {
+      const f = traces[i];
+      if (Number(f.status) !== 1) continue;
+      if (String(f.trace_type ?? "").toLowerCase() !== "call") continue;
+      if (String(f.call_type ?? "").toLowerCase() !== "call") continue;
+      if (Number(f.subtraces ?? 0) !== 0) continue;
+      const inp = String(f.input ?? "");
+      if (inp.length < 10) continue;
+      const to = String(f.to_address ?? "").toLowerCase();
+      if (targets.has(to)) hitTargets.add(to);
+    }
+    if (hitTargets.size === 0) return;
+    const coLogSamples = new Map();
+    const logs = Array.isArray(tx.logs) ? tx.logs : [];
+    for (let i = 0; i < logs.length; i++) {
+      const l = logs[i];
+      const la = String(l.log_address ?? l.address ?? "").toLowerCase();
+      if (la.length !== 42 || la === WETH_MAINNET_LOWER || la === PERMIT2_MAINNET_LOWER) continue;
+      const topics = Array.isArray(l.topics) ? l.topics.map((x) => String(x).toLowerCase()) : [];
+      const t0 = topics[0] ?? "";
+      if (t0 === ERC20_TRANSFER_TOPIC0 || t0 === "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925") {
+        continue;
+      }
+      if (!coLogSamples.has(la) && coLogSamples.size < 32) {
+        const data = String(l.data ?? "0x").toLowerCase();
+        coLogSamples.set(la, {
+          address: la,
+          topics,
+          data: data.length <= 2050 ? data : data.slice(0, 2050),
+        });
+      }
+    }
+    for (const t of hitTargets) {
+      let entry = byTarget.get(t);
+      if (!entry) {
+        entry = { writeCount: 0, coEmittingSamples: new Map() };
+        byTarget.set(t, entry);
+      }
+      entry.writeCount += 1;
+      for (const [a, samp] of coLogSamples.entries()) {
+        if (!entry.coEmittingSamples.has(a) && entry.coEmittingSamples.size < 32) {
+          entry.coEmittingSamples.set(a, samp);
+        }
+      }
+    }
+  });
+
+  const leafWrites = [];
+  for (const [target, entry] of byTarget.entries()) {
+    const sortedAddrs = [...entry.coEmittingSamples.keys()].sort();
+    const sampleLogs = {};
+    for (const a of sortedAddrs) sampleLogs[a] = entry.coEmittingSamples.get(a);
+    leafWrites.push({
+      target,
+      writeCount: entry.writeCount,
+      coEmittingLogAddrs: sortedAddrs,
+      coEmittingSampleLogs: sampleLogs,
+    });
+  }
+  return { leafWrites };
+}
+
 export async function dispatchWorkerTask(msg, workerInit = {}) {
   if (msg.mode === "edges_and_census" || msg.mode === "census_only") {
     return runEdgesAndCensusTask(
@@ -932,6 +1489,15 @@ export async function dispatchWorkerTask(msg, workerInit = {}) {
   }
   if (msg.mode === "custom_js_map") {
     return runCustomJsMapTask(msg, workerInit);
+  }
+  if (msg.mode === "touch_bindings_witness") {
+    return runTouchBindingsWitnessTask(msg, workerInit);
+  }
+  if (msg.mode === "touch_bindings_multitx") {
+    return runTouchBindingsMultiTxTask(msg, workerInit);
+  }
+  if (msg.mode === "touch_bindings_leaf_writes") {
+    return runTouchBindingsLeafWritesTask(msg, workerInit);
   }
   throw new Error(`unknown worker mode: ${msg.mode}`);
 }

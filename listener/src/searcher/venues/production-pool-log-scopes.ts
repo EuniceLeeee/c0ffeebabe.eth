@@ -6,9 +6,45 @@ import type { SelectorNativeExecutionDefinition } from "./selector-native-defini
 
 const MORPHO_BLUE_SINGLETON = "0xbbbbbbbbbb9cc5e90e3b3af64bdaf62c37eeffcb";
 const FLUID_LIQUIDITY = "0x52aa899454998be5b000ad077a46bbe360f4e497";
+const UNISWAP_V4_POOL_MANAGER = "0x000000000004444c5dc75cb358380d2e3de08a90";
+const BALANCER_V2_VAULT = "0xba12222222228d8ba445958a75a0704d566bf2c8";
 export const EKUBO_CORE_V3 = "0x00000000000014aa86c5d3c41765bb24e11bd701";
 export const EKUBO_CORE_V2 = "0xe0e0e08a6a4b9dc7bd67bcb7aade5cf48157d444";
 const EKUBO_CORE_ADDRESSES = new Set([EKUBO_CORE_V3, EKUBO_CORE_V2]);
+
+export const BALANCER_V3_VAULT_ADDRESSES: ReadonlySet<string> = new Set([
+  "0xba1333333333a1ba1108e8412f11850a5c319ba9",
+  "0xff00009c1a83ec25434522ef355b99e9a70000ff",
+  "0x955244edc797a1c1b04134b600f819ac23c76081",
+  "0x975435d633df71340d44df31563911d26592fad4",
+]);
+
+export const KNOWN_SCOPED_SINGLETON_ADDRESSES: ReadonlySet<string> = new Set([
+  UNISWAP_V4_POOL_MANAGER,
+  BALANCER_V2_VAULT,
+  EKUBO_CORE_V3,
+  EKUBO_CORE_V2,
+  MORPHO_BLUE_SINGLETON,
+  FLUID_LIQUIDITY,
+  ...BALANCER_V3_VAULT_ADDRESSES,
+]);
+
+export const KNOWN_ASSET_SCOPED_POOL_ADDRESSES: ReadonlySet<string> = new Set([
+  "0x87870bca3f3fd6335c3f4ce8392d69350b4fa4e2", // Aave V3 Core Pool
+  "0xc13e21b648a5ee794902342038ff3adab66be987", // SparkLend Pool
+  "0x4e033931ad43597d96d6bcc25c280717730b58b1", // Aave V3 Lido Pool
+  "0x23878914efe38d27c4d67ab83ed1b93a74d4086a", // Aave V3 EtherFi Pool
+  "0x398ec7346dcd622edc5ae82352f02be94c62d119", // Aave V1 LendingPool
+  "0x3dfd23a6c5e8bbcfc9581d2e864a68feb6a076d3", // Aave V1 LendingPoolCore
+  "0xc3d688b66703497daa19211eedff47f25384cdc3", // Compound V3 cUSDCv3
+  "0xa17581a9e3356d9a858b789d68b4d866e593ae94", // Compound V3 cWETHv3
+  "0x3d0bb1ccab520a66e607822fc55bc921738fafe3", // Compound V3 cUSDTv3
+  "0x207158a267cbd2598bb3d611d8cbdee2709f2f8c", // Compound V3 cUSDSv3
+]);
+
+const STATELESS_FORWARDING_ROUTER_ADDRESSES: ReadonlySet<string> = new Set([
+  "0x45312ea0eff7e09c83cbe249fa1d7598c4c8cd4e", // Curve Router v1.1
+]);
 
 const topicOf = (sig: string) => EventFragment.from(sig).topicHash.toLowerCase();
 const HEX_64_RE = /^[0-9a-f]{64}$/i;
@@ -27,6 +63,8 @@ const EKUBO_WORD1_POOL_ID_TOPICS = new Set([
   topicOf("event PositionUpdated(address locker,bytes32 poolId,(bytes32 salt,(int32 lower,int32 upper) bounds) params,int128 liquidityDelta,bytes32 balanceUpdate)"),
   // Ekubo Core v2 PositionUpdated observed live on 0xe0e0e08a6a4b9dc7bd67bcb7aade5cf48157d444 (word[0]=locker, word[1]=poolId).
   "0xa2d4008be4187c63684f323788e131e1370dbc2205499befe2834005a00c792c",
+  // Ekubo Core v3 PositionUpdated observed live on 0x00000000000014aa86c5d3c41765bb24e11bd701 (word[0]=locker, word[1]=poolId).
+  "0xd76ec32fbc3f07c70828b4f94343ee73279d0e8d4d2f28b018a4e67f37497753",
 ]);
 const EKUBO_TOPIC1_POOL_ID_TOPICS = new Set([
   topicOf("event PoolInitialized(bytes32 indexed poolId,address token0,address token1,bytes32 config)"),
@@ -35,6 +73,7 @@ const EKUBO_NON_PRICE_TOPICS = new Set([
   topicOf("event SavedBalance(address owner,address token,bytes32 salt,int128 delta)"),
   topicOf("event FeesWithdrawn(address recipient,address token,uint128 amount)"),
   topicOf("event ProtocolFeesWithdrawn(address recipient,address token,uint128 amount)"),
+  topicOf("event ExtensionRegistered(address extension)"),
   "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
 ]);
 
@@ -98,6 +137,88 @@ export function withEkuboCorePoolLogScopes(base: PoolLogScopes): PoolLogScopes {
     ...(base.readAssets ? { readAssets: base.readAssets } : {}),
   });
 }
+
+const BALANCER_V3_TOPIC1_POOL_TOPICS = new Set([
+  topicOf("event Swap(address indexed pool, address indexed tokenIn, address indexed tokenOut, uint256 amountIn, uint256 amountOut, uint256 swapFeePercentage, uint256 swapFeeAmount)"),
+  topicOf("event LiquidityAdded(address indexed pool, address indexed liquidityProvider, uint8 indexed kind, uint256 totalSupply, uint256[] amountsAddedRaw, uint256[] swapFeeAmountsRaw)"),
+  topicOf("event LiquidityRemoved(address indexed pool, address indexed liquidityProvider, uint8 indexed kind, uint256 totalSupply, uint256[] amountsRemovedRaw, uint256[] swapFeeAmountsRaw)"),
+  topicOf("event PoolInitialized(address indexed pool)"),
+  topicOf("event PoolPausedStateChanged(address indexed pool, bool paused)"),
+  topicOf("event PoolRecoveryModeStateChanged(address indexed pool, bool recoveryMode)"),
+  topicOf("event SwapFeePercentageChanged(address indexed pool, uint256 swapFeePercentage)"),
+  topicOf("event AggregateSwapFeePercentageChanged(address indexed pool, uint256 aggregateSwapFeePercentage)"),
+  topicOf("event AggregateYieldFeePercentageChanged(address indexed pool, uint256 aggregateYieldFeePercentage)"),
+  topicOf("event VaultAuxiliary(address indexed pool, bytes32 indexed label, bytes auxData)"),
+  // Live Balancer V3 PoolRegistered topic0 observed across Balancer V3 Vaults (`topics[1] = padded pool address`).
+  "0xbc1561eeab9f40962e2fb827a7ff9c7cdb47a9d7c84caeefa4ed90e043842dad",
+]);
+
+const BALANCER_V3_NON_PRICE_TOPICS = new Set([
+  // VaultExtension BPT ledger Transfer(pool, from, to, value) & Approval(pool, owner, spender, value)
+  "0xd1398bee19313d6bf672ccb116e51f4a1a947e91c757907f51fbb5b5e56c698f",
+  "0xa0175360a15bca328baf7ea85c7b784d58b222a50d0ce760b10dba336d226a61",
+  topicOf("event VaultBuffersInvested(address indexed wrappedToken, uint256 amountUnderlying, uint256 amountWrapped)"),
+  topicOf("event LiquidityAddedToBuffer(address indexed wrappedToken, uint256 amountUnderlying, uint256 amountWrapped, bytes32 bufferBalances)"),
+  topicOf("event LiquidityRemovedFromBuffer(address indexed wrappedToken, uint256 amountUnderlying, uint256 amountWrapped, bytes32 bufferBalances)"),
+  topicOf("event Wrap(address indexed wrappedToken, uint256 depositedUnderlying, uint256 mintedShares, bytes32 bufferBalances)"),
+  topicOf("event Unwrap(address indexed wrappedToken, uint256 burnedShares, uint256 withdrawnUnderlying, bytes32 bufferBalances)"),
+  topicOf("event BufferSharesMinted(address indexed wrappedToken, address indexed to, uint256 issuedShares)"),
+  topicOf("event BufferSharesBurned(address indexed wrappedToken, address indexed from, uint256 burnedShares)"),
+]);
+
+const BALANCER_V2_TOPIC1_POOL_TOPICS = new Set([
+  topicOf("event PoolRegistered(bytes32 indexed poolId, address indexed poolAddress, uint8 specialization)"),
+  topicOf("event TokensRegistered(bytes32 indexed poolId, address[] tokens, address[] assetManagers)"),
+]);
+
+const BALANCER_V2_NON_PRICE_TOPICS = new Set([
+  topicOf("event FlashLoan(address indexed recipient, address indexed token, uint256 amount, uint256 feeAmount)"),
+  topicOf("event RelayerApprovalChanged(address indexed relayer, address indexed sender, bool approved)"),
+  topicOf("event ExternalBalanceTransfer(address indexed token, address indexed sender, address recipient, uint256 amount)"),
+]);
+
+const UNISWAP_V4_NON_PRICE_TOPICS = new Set([
+  topicOf("event OperatorSet(address indexed owner, address indexed operator, bool approved)"),
+  topicOf("event Approval(address indexed owner, address indexed spender, uint256 indexed id, uint256 amount)"),
+]);
+
+export function withBalancerV3AndSingletonVaultScopes(base: PoolLogScopes): PoolLogScopes {
+  const read = (log: { address: string; topics: readonly string[]; data: string }): readonly string[] | null => {
+    const addr = typeof log?.address === "string" ? log.address.toLowerCase() : "";
+    const t0 = log?.topics?.[0]?.toLowerCase();
+    if (BALANCER_V3_VAULT_ADDRESSES.has(addr)) {
+      if (!t0) return null;
+      if (BALANCER_V3_TOPIC1_POOL_TOPICS.has(t0)) {
+        const p = log.topics[1];
+        return typeof p === "string" && /^0x0{24}[0-9a-f]{40}$/i.test(p) ? [p.toLowerCase()] : null;
+      }
+      if (BALANCER_V3_NON_PRICE_TOPICS.has(t0)) return [];
+      return null;
+    }
+    if (addr === BALANCER_V2_VAULT && t0) {
+      if (BALANCER_V2_TOPIC1_POOL_TOPICS.has(t0)) {
+        const id = log.topics[1];
+        return typeof id === "string" && /^0x[0-9a-f]{64}$/i.test(id) ? [id.toLowerCase()] : null;
+      }
+      if (BALANCER_V2_NON_PRICE_TOPICS.has(t0)) return [];
+    }
+    if (addr === UNISWAP_V4_POOL_MANAGER && t0 && UNISWAP_V4_NON_PRICE_TOPICS.has(t0)) {
+      return [];
+    }
+    if (STATELESS_FORWARDING_ROUTER_ADDRESSES.has(addr)) {
+      return [];
+    }
+    return base(log);
+  };
+  return Object.assign(read, {
+    settlementBalanceOnly: (owner: string) => {
+      const low = owner.toLowerCase();
+      if (BALANCER_V3_VAULT_ADDRESSES.has(low) || STATELESS_FORWARDING_ROUTER_ADDRESSES.has(low)) return true;
+      return base.settlementBalanceOnly?.(owner) === true;
+    },
+    ...(base.readAssets ? { readAssets: base.readAssets } : {}),
+  });
+}
 const topicAddress = (word: string | undefined): string | null => {
   if (typeof word !== "string" || !/^0x0{24}[0-9a-f]{40}$/i.test(word)) return null;
   const raw = "0x" + word.slice(26).toLowerCase();
@@ -143,6 +264,8 @@ const AAVE_TOPIC1_ASSET = new Set([
   "event BackUnbacked(address indexed reserve, address indexed backer, uint256 amount, uint256 fee)",
   "event MintedToTreasury(address indexed reserve, uint256 amountMinted)",
   "event DeficitCovered(address indexed reserve, address caller, uint256 amountCovered)",
+  "event Deposit(address indexed _reserve, address indexed _user, uint256 _amount, uint16 _referral, uint256 _timestamp)",
+  "event RedeemUnderlying(address indexed _reserve, address indexed _user, address _to, uint256 _amount, uint256 _timestamp)",
 ].map(topicOf));
 const AAVE_LIQUIDATION_TOPIC = topicOf(
   "event LiquidationCall(address indexed collateralAsset, address indexed debtAsset, address indexed user, uint256 debtToCover, uint256 liquidatedCollateralAmount, address liquidator, bool receiveAToken)",
@@ -258,44 +381,31 @@ export function withCreditPoolLogScopes(
 }
 
 let cachedDefs: readonly SelectorNativeExecutionDefinition[] | undefined;
-let cachedCreditKey: string | undefined;
 let cachedScopes: PoolLogScopes | undefined;
 
-/** Evidence from enabled execution declarations, including credit pool/asset scopes. */
+/** Unified singleton & asset-scoped Vault log decoders across all adapted definitions. */
 export function productionPoolLogScopes(): PoolLogScopes {
-  const enabledModules = GENERATED_PRODUCTION_FAMILY_ENTRIES
-    .map(entry => entry.module.selectorFamilyModule)
-    .filter(f => f.activation.enabled);
-  const defs = enabledModules
-    .map(f => f.definition)
+  const defs = GENERATED_PRODUCTION_FAMILY_ENTRIES
+    .map(entry => entry.module.selectorFamilyModule.definition)
     .filter((d): d is SelectorNativeExecutionDefinition => d.domain === "swap" || d.domain === "protocol");
-  const enabledCreditSelectors = new Set(
-    enabledModules.filter(f => f.definition.domain === "credit").map(f => f.definition.selector.toLowerCase()),
-  );
-  const creditKey = [...enabledCreditSelectors].sort().join(",");
   if (
     cachedScopes &&
     cachedDefs &&
-    cachedCreditKey === creditKey &&
     cachedDefs.length === defs.length &&
     defs.every((d, i) => d === cachedDefs![i] && Object.isFrozen(d))
   ) {
     return cachedScopes;
   }
-  const baseScopes = withEkuboCorePoolLogScopes(createSqlEdgePriceLogScopes(defs));
-  const scopes = enabledCreditSelectors.size > 0
-    ? withCreditPoolLogScopes(baseScopes, {
-        morphoEnabled: enabledCreditSelectors.has("0x50d8cd4b"),
-        fluidEnabled: enabledCreditSelectors.has("0x032d2276") || enabledCreditSelectors.has("0x10259f26"),
-        sharedAssetEnabled:
-          enabledCreditSelectors.has("0xa415bcad") ||
-          enabledCreditSelectors.has("0xf3fef3a3") ||
-          enabledCreditSelectors.has("0x4b8a3529"),
-      })
-    : baseScopes;
+  const baseScopes = withBalancerV3AndSingletonVaultScopes(
+    withEkuboCorePoolLogScopes(createSqlEdgePriceLogScopes(defs)),
+  );
+  const scopes = withCreditPoolLogScopes(baseScopes, {
+    morphoEnabled: true,
+    fluidEnabled: true,
+    sharedAssetEnabled: true,
+  });
   if (defs.every(d => Object.isFrozen(d))) {
     cachedDefs = defs;
-    cachedCreditKey = creditKey;
     cachedScopes = scopes;
   }
   return scopes;

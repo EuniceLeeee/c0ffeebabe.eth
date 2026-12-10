@@ -98,8 +98,31 @@ function buildTraceNodes(frames) {
     const valid = okSubtree && kind !== "staticcall";
     const sender = typeof f.sender === "string" ? f.sender.toLowerCase() : "";
     const target = typeof f.target === "string" ? f.target.toLowerCase() : "";
-    const inputLow = typeof f.input === "string" ? f.input.toLowerCase() : "";
+    const inputRaw =
+      typeof f.discoveryInput === "string" && f.discoveryInput.length >= 10
+        ? f.discoveryInput
+        : typeof f.input === "string"
+          ? f.input
+          : "";
+    const inputLow = inputRaw.toLowerCase();
     const selector = inputLow.length >= 10 ? inputLow.slice(0, 10) : "";
+    let erc20Transfer = null;
+    if (valid && kind === "call") {
+      if (selector === "0x23b872dd" && inputLow.length >= 10 + 192) {
+        const fromA = topicAddr("0x" + inputLow.slice(10, 74));
+        const toA = topicAddr("0x" + inputLow.slice(74, 138));
+        const amtA = parsePositiveWordUint("0x" + inputLow.slice(138, 202));
+        if (fromA && toA && amtA !== null) {
+          erc20Transfer = { from: fromA, to: toA, amount: amtA };
+        }
+      } else if (selector === "0xa9059cbb" && inputLow.length >= 10 + 128 && ADDR_RE.test(sender)) {
+        const toA = topicAddr("0x" + inputLow.slice(10, 74));
+        const amtA = parsePositiveWordUint("0x" + inputLow.slice(74, 138));
+        if (toA && amtA !== null) {
+          erc20Transfer = { from: sender, to: toA, amount: amtA };
+        }
+      }
+    }
     const node = {
       path: f.path,
       ok: f.ok === true,
@@ -109,6 +132,7 @@ function buildTraceNodes(frames) {
       target,
       value: String(f.value ?? "0"),
       selector,
+      erc20Transfer,
       order: all.length,
       subEnd: all.length,
       prevMaxCallSubEndToTarget: -1,
@@ -510,35 +534,77 @@ function disambiguateMultiOwnerClusters(pendingMulti, nodes, nativeCalls, single
 }
 
 function refineWrappedNativeAndMonotonicLogOwners(parsedLogs, logOwners, nativeCalls) {
-  if (!logOwners || parsedLogs.length === 0 || nativeCalls.length === 0) return;
+  if (!logOwners || parsedLogs.length === 0) return;
   let narrowed = false;
+  if (nativeCalls.length > 0) {
+    for (let i = 0; i < parsedLogs.length; i++) {
+      const pl = parsedLogs[i];
+      if (pl.isTransfer) continue;
+      const owners = logOwners.get(pl.log);
+      if (!owners || owners.size <= 1) continue;
+      const isWrap = pl.from === ZERO_ADDRESS && pl.to !== ZERO_ADDRESS;
+      const isUnwrap = pl.to === ZERO_ADDRESS && pl.from !== ZERO_ADDRESS;
+      if (!isWrap && !isUnwrap) continue;
+      const matched = [];
+      for (const o of owners) {
+        let hasMatchingNative = false;
+        for (
+          let k = lowerBoundByNodeOrder(nativeCalls, o.order);
+          k < nativeCalls.length && nativeCalls[k].node.order <= o.subEnd;
+          k++
+        ) {
+          const nc = nativeCalls[k];
+          if (nc.amount === pl.amount && (isWrap ? nc.to === pl.asset : nc.from === pl.asset)) {
+            hasMatchingNative = true;
+            break;
+          }
+        }
+        if (hasMatchingNative) matched.push(o);
+      }
+      if (matched.length >= 1 && matched.length < owners.size) {
+        logOwners.set(pl.log, new Set(matched));
+        narrowed = true;
+      }
+    }
+  }
+
+  // Exact ERC-20 transfer/transferFrom calldata disambiguation for nested LP/vault tokens:
+  // when a vault token is minted/burned in call 1 and immediately transferred via transfer/transferFrom
+  // in call 2, bind the matching Transfer log to its exact ERC-20 call frame and exclude that pure
+  // transfer frame from unrelated mint/burn Transfer logs emitted by the same token contract.
+  const matchedErc20TransferOwners = new Set();
   for (let i = 0; i < parsedLogs.length; i++) {
     const pl = parsedLogs[i];
-    if (pl.isTransfer) continue;
+    if (!pl.isTransfer || pl.from === ZERO_ADDRESS || pl.to === ZERO_ADDRESS) continue;
     const owners = logOwners.get(pl.log);
     if (!owners || owners.size <= 1) continue;
-    const isWrap = pl.from === ZERO_ADDRESS && pl.to !== ZERO_ADDRESS;
-    const isUnwrap = pl.to === ZERO_ADDRESS && pl.from !== ZERO_ADDRESS;
-    if (!isWrap && !isUnwrap) continue;
     const matched = [];
     for (const o of owners) {
-      let hasMatchingNative = false;
-      for (
-        let k = lowerBoundByNodeOrder(nativeCalls, o.order);
-        k < nativeCalls.length && nativeCalls[k].node.order <= o.subEnd;
-        k++
-      ) {
-        const nc = nativeCalls[k];
-        if (nc.amount === pl.amount && (isWrap ? nc.to === pl.asset : nc.from === pl.asset)) {
-          hasMatchingNative = true;
-          break;
-        }
+      const tr = o.erc20Transfer;
+      if (tr && tr.from === pl.from && tr.to === pl.to && tr.amount === pl.amount) {
+        matched.push(o);
       }
-      if (hasMatchingNative) matched.push(o);
     }
     if (matched.length >= 1 && matched.length < owners.size) {
       logOwners.set(pl.log, new Set(matched));
+      for (const o of matched) matchedErc20TransferOwners.add(o);
       narrowed = true;
+    }
+  }
+  if (matchedErc20TransferOwners.size > 0) {
+    for (let i = 0; i < parsedLogs.length; i++) {
+      const pl = parsedLogs[i];
+      if (!pl.isTransfer || (pl.from !== ZERO_ADDRESS && pl.to !== ZERO_ADDRESS)) continue;
+      const owners = logOwners.get(pl.log);
+      if (!owners || owners.size <= 1) continue;
+      const kept = [];
+      for (const o of owners) {
+        if (!matchedErc20TransferOwners.has(o)) kept.push(o);
+      }
+      if (kept.length >= 1 && kept.length < owners.size) {
+        logOwners.set(pl.log, new Set(kept));
+        narrowed = true;
+      }
     }
   }
   if (!narrowed) return;

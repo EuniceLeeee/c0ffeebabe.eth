@@ -1,9 +1,11 @@
+import assert from "node:assert/strict";
 import { ethers } from "ethers";
 import { AmountNotExecutableError } from "./solver/amount-rejection.js";
 import { types as nodeTypes } from "node:util";
 import type { BlockTouchedStateKeyResolver } from "./blockscan-touched-state.js";
 import { physicalRankingScope, sqlPoolPriceActivityScope } from "./blockscan-touched-state.js";
 import { canonicalPhysicalPoolId, observePoolBalanceRefresh, observePoolLegRefresh, padAssetPoolId, PoolLegRefreshIndex, publishedPoolLegIndex, touchedPoolKey, type PoolLegBinding, type PoolLogScopes, type PoolActivityRule } from "./pool-leg-refresh.js";
+import { KNOWN_SCOPED_SINGLETON_ADDRESSES } from "./venues/production-pool-log-scopes.js";
 import { PoolTouchCounts, type PhysicalHit } from "./sql-pool-touch-counts.js";
 import { UnadaptedActivityRadar } from "./unadapted-activity-radar.js";
 import type {
@@ -632,21 +634,33 @@ export class StrictProductionRuntimeRoot {
           for(const extra of rawExtras??[]){
             const addr=extra.poolAddress?.toLowerCase();
             if(!addr||!/^0x[0-9a-f]{40}$/.test(addr)||/^0x0{40}$/.test(addr))continue;
-            const extraKey=touchedPoolKey(addr,extra.poolId??null);
-            if(seenExtra.has(extraKey))continue;
-            seenExtra.add(extraKey);
-            collectedKeys.push(extraKey);
-            extraPoolLegs.push({
-              legId:id,
-              stateKey:e.stateResourceKey,
-              poolAddress:addr,
-              poolId:extra.poolId??null,
-              poolNamespace:extra.poolNamespace??null,
-              activity:extra.poolId!=null?(extra.activity??{on:["pool-id-event"],assets:[]}):extra.activity,
-            });
-            let depEdgeIds=this.#sqlEdgeIdsByPoolKey.get(extraKey);
-            if(!depEdgeIds){depEdgeIds=[];this.#sqlEdgeIdsByPoolKey.set(extraKey,depEdgeIds);}
-            if(!depEdgeIds.includes(id))depEdgeIds.push(id);
+            const isExtraAssetScoped=extra.poolId==null&&extra.activity?.on.includes("asset-scoped-pool")===true&&extra.activity.assets.length>0;
+            if(KNOWN_SCOPED_SINGLETON_ADDRESSES.has(addr)){
+              assert(extra.poolId!=null||isExtraAssetScoped,`unscoped sqlExtraPoolTouch forbidden on singleton manager ${addr} (leg=${id})`);
+            }
+            const extraKeysForTouch=isExtraAssetScoped
+              ?extra.activity!.assets.map(a=>touchedPoolKey(addr,padAssetPoolId(a)))
+              :[touchedPoolKey(addr,extra.poolId??null)];
+            let addedAny=false;
+            for(const extraKey of extraKeysForTouch){
+              if(seenExtra.has(extraKey))continue;
+              seenExtra.add(extraKey);
+              collectedKeys.push(extraKey);
+              addedAny=true;
+              let depEdgeIds=this.#sqlEdgeIdsByPoolKey.get(extraKey);
+              if(!depEdgeIds){depEdgeIds=[];this.#sqlEdgeIdsByPoolKey.set(extraKey,depEdgeIds);}
+              if(!depEdgeIds.includes(id))depEdgeIds.push(id);
+            }
+            if(addedAny){
+              extraPoolLegs.push({
+                legId:id,
+                stateKey:e.stateResourceKey,
+                poolAddress:addr,
+                poolId:extra.poolId??null,
+                poolNamespace:extra.poolNamespace??null,
+                activity:extra.poolId!=null?(extra.activity??{on:["pool-id-event"],assets:[]}):extra.activity,
+              });
+            }
           }
           if(collectedKeys.length>0){
             extraPoolKeys=Object.freeze(collectedKeys);
@@ -785,7 +799,7 @@ export class StrictProductionRuntimeRoot {
     if(!this.#logical)throw Error("SQL pool touches require a SQL startup graph");
     const h=observePoolLegRefresh(this.#poolLegs,observation,this.#poolLogScopes);
     const extra=this.#extraSqlPoolLegs?observePoolLegRefresh(this.#extraSqlPoolLegs,observation,this.#poolLogScopes):undefined;
-    if(!extra||!extra.directLegIds.length){
+    if(!extra||(!extra.directLegIds.length&&!extra.fallbackLegIds.length&&!extra.fallbackManagers.length)){
       return {directPools:h.directPools,poolKeys:h.directStateKeys,touchedPoolKeys:h.touchedPoolKeys,legIds:h.directLegIds,
         unresolvedManagers:h.fallbackManagers,fallbackLegIds:h.fallbackLegIds};
     }
@@ -797,8 +811,8 @@ export class StrictProductionRuntimeRoot {
       poolKeys:[...new Set([...h.directStateKeys,...extra.directStateKeys])],
       touchedPoolKeys:[...new Set([...h.touchedPoolKeys,...extra.touchedPoolKeys])],
       legIds:[...new Set([...h.directLegIds,...extra.directLegIds])],
-      unresolvedManagers:h.fallbackManagers,
-      fallbackLegIds:h.fallbackLegIds,
+      unresolvedManagers:[...new Set([...h.fallbackManagers,...extra.fallbackManagers])],
+      fallbackLegIds:[...new Set([...h.fallbackLegIds,...extra.fallbackLegIds])],
     };
   }
 
@@ -809,7 +823,7 @@ export class StrictProductionRuntimeRoot {
     const indexes = this.#mutationIndexesByDependency.get(address.toLowerCase());
     const pool=observePoolLegRefresh(this.#poolLegs,observation,this.#poolLogScopes);
     const extra=this.#logical&&this.#extraSqlPoolLegs?observePoolLegRefresh(this.#extraSqlPoolLegs,observation,this.#poolLogScopes):undefined;
-    const hitLegIds=extra?.directLegIds.length?[...new Set([...pool.legIds,...extra.directLegIds])]:pool.legIds;
+    const hitLegIds=extra?.legIds.length?[...new Set([...pool.legIds,...extra.legIds])]:pool.legIds;
     const hitPoolKeys=extra?.touchedPoolKeys.length?[...new Set([...pool.touchedPoolKeys,...extra.touchedPoolKeys])]:pool.touchedPoolKeys;
     // The wider set still belongs to Exact/receipt policy. Enumeration's
     // market keys require an actually identified physical pool.
@@ -859,7 +873,7 @@ export class StrictProductionRuntimeRoot {
         const extra=this.#logical&&this.#extraSqlPoolLegs
           ? observePoolBalanceRefresh(this.#extraSqlPoolLegs,addresses.filter(a=>!this.#extraSqlPoolLegs!.isManager(a)))
           : undefined;
-        const hitLegIds=extra?.directLegIds.length?[...new Set([...pool.legIds,...extra.directLegIds])]:pool.legIds;
+        const hitLegIds=extra?.legIds.length?[...new Set([...pool.legIds,...extra.legIds])]:pool.legIds;
         const hitPoolKeys=extra?.touchedPoolKeys.length?[...new Set([...pool.touchedPoolKeys,...extra.touchedPoolKeys])]:pool.touchedPoolKeys;
         physicalHit?.(hitLegIds,hitPoolKeys);
         countHit?.(pool);

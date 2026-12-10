@@ -1,0 +1,25 @@
+{
+  "format": "selector-oracle-touch/v1",
+  "selector": "0x5a88c36a",
+  "probes": [
+    {
+      "id": "clear-reserve-oracle-and-base",
+      "kind": "oracle-getters",
+      "rootCalls": [
+        {
+          "to": "$pool",
+          "call": "function factory() view returns (address)"
+        },
+        {
+          "to": "$pool",
+          "call": "function baseReserve() view returns (address)"
+        }
+      ],
+      "childCalls": [
+        {
+          "call": "function oracle() view returns (address)"
+        }
+      ]
+    }
+  ]
+}

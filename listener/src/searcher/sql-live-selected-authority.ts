@@ -13,6 +13,7 @@ import {
   type SqlTrialMarket,
 } from "./sql-edge-live-producer.js";
 import type { SqlPriceEdge } from "./sql-edge-price-index.js";
+import type { LoadedTouchBindingsTable } from "./parquet-edge-touch-bindings.js";
 import { isCapableSqlSourceTemplateLeg, isEnabledSqlExecutionLeg } from "./sql-execution-selectors.js";
 import { PinnedRethQuoteBackend } from "./pinned-reth-quote-backend.js";
 import { getEthersCallRpcError } from "./rpc-throttle-guard.js";
@@ -161,6 +162,8 @@ export function createSqlSelectedAuthority(input: {
   signal: AbortSignal;
   candidateMarkets: ReadonlyMap<string, SqlTrialMarket>;
   creditSimulator?: StrictSimulationTransport;
+  touchBindings?: LoadedTouchBindingsTable;
+  enforceTouchBindingsContainment?: boolean;
   admitCandidateSelectors?: boolean;
 }) {
   const checkLeg = input.admitCandidateSelectors ? isCapableSqlSourceTemplateLeg : isEnabledSqlExecutionLeg;
@@ -735,6 +738,10 @@ export function createSqlSelectedAuthority(input: {
       source, edges: selected, swapTableSha256: input.swapTableSha256,
       fundingAssets: scopedFundingAssets, fundingTableSha256: input.fundingTableSha256, currentHead: source.number, materialized, unavailable,
       retainedUnavailableMarkets: new Map(unavailable.map(row => [row.sqlEdgeKey, nominations.get(row.sqlEdgeKey)!])),
+      ...(input.touchBindings ? {
+        touchBindings: input.touchBindings,
+        enforceTouchBindingsContainment: input.enforceTouchBindingsContainment,
+      } : {}),
       runtimeRootOnly: true,
       admitCandidateSelectors: input.admitCandidateSelectors,
     }).runtimeRoot;

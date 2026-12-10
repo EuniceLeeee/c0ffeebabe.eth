@@ -115,6 +115,10 @@ export type ColabDqlJobPayload =
       readonly name: string;
       readonly workerInit: Record<string, unknown>;
       readonly tasks: readonly Record<string, unknown>[];
+      readonly stageGroups?: ReadonlyArray<{
+        readonly cacheKey: string;
+        readonly tasks: readonly Record<string, unknown>[];
+      }>;
       readonly stageBatchLimit?: number;
       readonly concurrency?: number;
     };
@@ -1516,6 +1520,8 @@ async function executeDqlJobOnActiveState(
 
     let stageCount = 1;
     let jobSpecForTar: Record<string, unknown>;
+    const explicitStageGroups =
+      options.payload.kind === "worker-batches" ? options.payload.stageGroups : undefined;
     if (options.payload.kind === "sql") {
       jobSpecForTar = {
         kind: "sql",
@@ -1526,10 +1532,16 @@ async function executeDqlJobOnActiveState(
         sql: options.payload.sql,
       };
     } else {
-      const stageLimit = Math.max(1, options.payload.stageBatchLimit ?? 16);
       const stages: Array<{ tasks: readonly Record<string, unknown>[] }> = [];
-      for (let i = 0; i < options.payload.tasks.length; i += stageLimit) {
-        stages.push({ tasks: options.payload.tasks.slice(i, i + stageLimit) });
+      if (explicitStageGroups && explicitStageGroups.length > 0) {
+        for (const grp of explicitStageGroups) {
+          stages.push({ tasks: grp.tasks });
+        }
+      } else {
+        const stageLimit = Math.max(1, options.payload.stageBatchLimit ?? 16);
+        for (let i = 0; i < options.payload.tasks.length; i += stageLimit) {
+          stages.push({ tasks: options.payload.tasks.slice(i, i + stageLimit) });
+        }
       }
       if (stages.length === 0) stages.push({ tasks: [] });
       stageCount = stages.length;
@@ -1548,18 +1560,61 @@ async function executeDqlJobOnActiveState(
       fsp.readFile(livePhysicsPath),
       fsp.readFile(physicalCorePath),
     ]);
-    const stageCacheHash = createHash("sha256")
-      .update(specJson)
-      .update("\0")
+    const workerFilesSha = createHash("sha256")
       .update(workerBytes)
       .update("\0")
       .update(livePhysicsBytes)
       .update("\0")
       .update(physicalBytes)
+      .digest("hex");
+    const stageCacheHash = createHash("sha256")
+      .update(specJson)
+      .update("\0")
+      .update(workerFilesSha)
       .digest("hex")
       .slice(0, 24);
     const cacheBaseDir = process.env.MEV_COLAB_STAGE_CACHE_DIR?.trim() || null;
     const stageCacheRoot = cacheBaseDir ? path.join(cacheBaseDir, stageCacheHash) : null;
+    const segmentStageCacheRoot =
+      cacheBaseDir && explicitStageGroups && explicitStageGroups.length > 0
+        ? path.join(cacheBaseDir, "segments")
+        : null;
+    const workerInitJsonForCache =
+      segmentStageCacheRoot && options.payload.kind === "worker-batches"
+        ? JSON.stringify(options.payload.workerInit)
+        : "";
+    const perStageCacheStem: Array<string | null> = Array.from({ length: stageCount }, (_, idx) => {
+      const grp = explicitStageGroups?.[idx];
+      if (!segmentStageCacheRoot || !grp?.cacheKey) return null;
+      const digest = createHash("sha256")
+        .update(grp.cacheKey)
+        .update("\0")
+        .update(workerFilesSha)
+        .update("\0")
+        .update(workerInitJsonForCache)
+        .update("\0")
+        .update(JSON.stringify(grp.tasks))
+        .digest("hex")
+        .slice(0, 28);
+      const safePrefix = grp.cacheKey.replace(/[^a-zA-Z0-9._/-]+/g, "_").replace(/^\/+|\/+$/g, "");
+      return path.join(segmentStageCacheRoot, `${safePrefix}_${digest}`);
+    });
+    const resolveStageGzPath = (idx: number, sliceTag?: string): string | null => {
+      const stem = perStageCacheStem[idx];
+      if (stem) {
+        return sliceTag ? `${stem}_${sliceTag}.json.gz` : `${stem}.json.gz`;
+      }
+      if (!stageCacheRoot) return null;
+      return sliceTag
+        ? path.join(stageCacheRoot, `stage_${idx}_${sliceTag}.json.gz`)
+        : path.join(stageCacheRoot, `stage_${idx}.json.gz`);
+    };
+    const resolveUnitGzPath = (unit: { readonly stageIdx: number; readonly unitKey: string; readonly taskSlice?: { readonly start: number; readonly end: number } }): string | null => {
+      if (unit.taskSlice) {
+        return resolveStageGzPath(unit.stageIdx, `s${unit.taskSlice.start}_${unit.taskSlice.end}`);
+      }
+      return resolveStageGzPath(unit.stageIdx);
+    };
     let fallbackStageCacheRoot: string | null = null;
     if (cacheBaseDir && process.env.MEV_COLAB_FALLBACK_CACHE_MAP) {
       for (const pair of process.env.MEV_COLAB_FALLBACK_CACHE_MAP.split(";")) {
@@ -1570,21 +1625,31 @@ async function executeDqlJobOnActiveState(
         }
       }
     }
-    if (stageCacheRoot) {
+    if (segmentStageCacheRoot) {
+      await fsp.mkdir(segmentStageCacheRoot, { recursive: true });
+      for (const stem of perStageCacheStem) {
+        if (stem) await fsp.mkdir(path.dirname(stem), { recursive: true });
+      }
+      console.error(`[colab-a100] segment-stage-cache dir=segments job="${options.payload.name}" stages=${stageCount}`);
+    } else if (stageCacheRoot) {
       await fsp.mkdir(stageCacheRoot, { recursive: true });
       console.error(`[colab-a100] stage-cache dir=${stageCacheHash} job="${options.payload.name}" stages=${stageCount}`);
     }
 
-    await Promise.all([
-      fsp.copyFile(workerScriptPath, path.join(bundleDir, "parquet-trace-worker.mjs")),
-      fsp.copyFile(livePhysicsPath, path.join(bundleDir, "live-conversion-physics.mjs")),
-      fsp.copyFile(physicalCorePath, path.join(bundleDir, "physical-non-conversion-core.mjs")),
-      fsp.writeFile(path.join(bundleDir, "job-spec.json"), specJson, { mode: 0o600 }),
-      fsp.writeFile(path.join(bundleDir, "remote_dql_runner.py"), REMOTE_DQL_RUNNER_PY, { mode: 0o700 }),
-    ]);
-
     const tarPath = path.join(localWorkDir, `mev_dql_job_${jobTag}.tar.gz`);
-    execFileSync("tar", ["-czf", tarPath, "-C", bundleDir, "."], { stdio: ["ignore", "pipe", "pipe"] });
+    let bundlePrepared = false;
+    const ensureBundleTarPrepared = async (): Promise<void> => {
+      if (bundlePrepared) return;
+      await Promise.all([
+        fsp.copyFile(workerScriptPath, path.join(bundleDir, "parquet-trace-worker.mjs")),
+        fsp.copyFile(livePhysicsPath, path.join(bundleDir, "live-conversion-physics.mjs")),
+        fsp.copyFile(physicalCorePath, path.join(bundleDir, "physical-non-conversion-core.mjs")),
+        fsp.writeFile(path.join(bundleDir, "job-spec.json"), specJson, { mode: 0o600 }),
+        fsp.writeFile(path.join(bundleDir, "remote_dql_runner.py"), REMOTE_DQL_RUNNER_PY, { mode: 0o700 }),
+      ]);
+      execFileSync("tar", ["-czf", tarPath, "-C", bundleDir, "."], { stdio: ["ignore", "pipe", "pipe"] });
+      bundlePrepared = true;
+    };
 
     const remoteTarPath = `content/mev_dql_job_${jobTag}.tar.gz`;
     const stageResults: Array<ColabStageResultEnvelope | undefined> = new Array(stageCount).fill(undefined);
@@ -1607,7 +1672,7 @@ async function executeDqlJobOnActiveState(
 
     try {
       for (let stageIdx = 0; stageIdx < stageCount; stageIdx++) {
-        const cachedStageGz = stageCacheRoot ? path.join(stageCacheRoot, `stage_${stageIdx}.json.gz`) : null;
+        const cachedStageGz = resolveStageGzPath(stageIdx);
         if (cachedStageGz && !fs.existsSync(cachedStageGz) && fallbackStageCacheRoot) {
           const fbStageGz = path.join(fallbackStageCacheRoot, `stage_${stageIdx}.json.gz`);
           if (fs.existsSync(fbStageGz)) {
@@ -1665,7 +1730,7 @@ async function executeDqlJobOnActiveState(
             for (let sIdx = 0; sIdx < slices.length; sIdx++) {
               const sl = slices[sIdx]!;
               const unitKey = `${stageIdx}_s${sl.start}_${sl.end}`;
-              const sliceCacheGz = stageCacheRoot ? path.join(stageCacheRoot, `stage_${unitKey}.json.gz`) : null;
+              const sliceCacheGz = resolveStageGzPath(stageIdx, `s${sl.start}_${sl.end}`);
               if (sliceCacheGz && fs.existsSync(sliceCacheGz)) {
                 try {
                   const cachedSlice = JSON.parse(
@@ -1698,11 +1763,15 @@ async function executeDqlJobOnActiveState(
                 results: envArr.flatMap((e) => e!.results ?? []),
               };
               commitStageResult(stageIdx, merged);
-              if (stageCacheRoot) {
-                const cachedStageGz = path.join(stageCacheRoot, `stage_${stageIdx}.json.gz`);
-                const tmpMerged = `${cachedStageGz}.tmp.${process.pid}`;
-                await fsp.writeFile(tmpMerged, zlib.gzipSync(Buffer.from(JSON.stringify(merged), "utf8"), { level: 1 }));
-                await fsp.rename(tmpMerged, cachedStageGz);
+              const cachedStageGz = resolveStageGzPath(stageIdx);
+              if (cachedStageGz) {
+                try {
+                  const tmpMerged = `${cachedStageGz}.tmp.${process.pid}`;
+                  await fsp.writeFile(tmpMerged, zlib.gzipSync(Buffer.from(JSON.stringify(merged), "utf8"), { level: 1 }));
+                  await fsp.rename(tmpMerged, cachedStageGz);
+                } catch {
+                  // Individual slice `.json.gz` files are already cached; skip single-string coalesce if >512 MiB.
+                }
               }
             }
           } else {
@@ -1716,6 +1785,7 @@ async function executeDqlJobOnActiveState(
         }
 
         if (workUnits.length > 0) {
+          await ensureBundleTarPrepared();
           const warmPoolDisabled =
             cfg.disableWarmPool === true ||
             process.env.MEV_COLAB_DISABLE_WARM_POOL === "1" ||
@@ -1805,7 +1875,7 @@ async function executeDqlJobOnActiveState(
 
           let activeSessionCount = healthySessions.length;
           const runUnitOnSession = async (sessName: string, unit: WorkUnit): Promise<ColabStageResultEnvelope> => {
-            const cachedUnitGz = stageCacheRoot ? path.join(stageCacheRoot, `stage_${unit.unitKey}.json.gz`) : null;
+            const cachedUnitGz = resolveUnitGzPath(unit);
             const token = options.getGcsToken(true).trim();
             assert(token.length >= 10, "empty GCS bearer token for Colab A100 job");
 
@@ -1949,14 +2019,18 @@ async function executeDqlJobOnActiveState(
                       results: arr.flatMap((e) => e!.results ?? []),
                     };
                     commitStageResult(unit.stageIdx, merged);
-                    if (stageCacheRoot) {
-                      const cachedStageGz = path.join(stageCacheRoot, `stage_${unit.stageIdx}.json.gz`);
-                      const tmpMerged = `${cachedStageGz}.tmp.${process.pid}`;
-                      await fsp.writeFile(
-                        tmpMerged,
-                        zlib.gzipSync(Buffer.from(JSON.stringify(merged), "utf8"), { level: 1 }),
-                      );
-                      await fsp.rename(tmpMerged, cachedStageGz);
+                    const cachedStageGz = resolveStageGzPath(unit.stageIdx);
+                    if (cachedStageGz) {
+                      try {
+                        const tmpMerged = `${cachedStageGz}.tmp.${process.pid}`;
+                        await fsp.writeFile(
+                          tmpMerged,
+                          zlib.gzipSync(Buffer.from(JSON.stringify(merged), "utf8"), { level: 1 }),
+                        );
+                        await fsp.rename(tmpMerged, cachedStageGz);
+                      } catch {
+                        // Individual slice `.json.gz` files are already cached; skip single-string coalesce if >512 MiB.
+                      }
                     }
                   }
                 } else {

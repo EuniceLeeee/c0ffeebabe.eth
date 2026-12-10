@@ -9,9 +9,11 @@ import "../../shared/adapters/index.js";
 import { ADDR } from "../../shared/constants/addresses.js";
 import {
   canPayBribeViaCoinbase,
+  canUseFastV3WethSweep,
   resolveBribePaymentMode,
   resolveCoinbaseSweepGasOverhead,
   supportsBotVmNativeCoinbaseSweep,
+  supportsBotVmV3FastOpcodes,
   type BribePaymentMode,
 } from "../../shared/coinbase-bribe.js";
 import {
@@ -68,6 +70,10 @@ import {
   publishedEffectiveIncrementalStatistics,
   resolveEthSignalPairsPerToken,
 } from "../blockscan-eth-view.js";
+import {
+  buildPriceDeltaMessage,
+  OfaPriceFeedIpcServer,
+} from "../ofa/price-feed-ipc.js";
 import { resolveBlockScanFinalSimulationMethod } from "../blockscan-final-simulation-method.js";
 import {
   LivePricingContinuationStore,
@@ -225,6 +231,7 @@ import {
   EthSimulateV1Simulator,
   ethSimulateV1AmountFeeBasis,
 } from "../simulator/eth-simulate-v1.js";
+import { runFinalSimWithLowering } from "../simulator/final-sim-lowering.js";
 import { createNodeFundingCache } from "../simulator/node-input-funding.js";
 import { NodeStrictClient, NodeStrictSharedCache } from "../simulator/node-strict-client.js";
 import {
@@ -693,6 +700,7 @@ export interface BlockScanAtomicPolicy {
   bribeAllAboveGas: boolean;
   bribePaymentMode?: BribePaymentMode;
   nativeCoinbaseSweep?: boolean;
+  fastV3Sweep?: boolean;
   evGate: boolean;
   minNetEth: bigint;
   blockScanSubmit: boolean;
@@ -2074,18 +2082,16 @@ export async function maybeSubmitBlockScanAtomic(params: {
     ) {
       throw preparationResult.reason;
     }
-    let sim = simulationResult.value;
-    if (
-      sim.success &&
-      sim.netProfit > 0n &&
-      params.historicalExecutionMode !== "source-block" &&
-      params.lowerProfitableSimulation
-    ) {
-      sim = await params.lowerProfitableSimulation(resolved, sim, {
-        signal,
-        deadlineAtMs: passDeadlineAtMs,
-      });
-    }
+    const loweringOutcome = await runFinalSimWithLowering({
+      mode: "single-lowered",
+      plan: resolved,
+      unloweredSim: simulationResult.value,
+      lowerProfitableSimulation:
+        params.historicalExecutionMode !== "source-block" ? params.lowerProfitableSimulation : undefined,
+      signal,
+      loweringDeadlineAtMs: passDeadlineAtMs,
+    });
+    let sim = loweringOutcome.finalSim;
     if (preparationResult.status === "fulfilled") {
       initialHeaderReused = preparationResult.value.initialHeaderReused;
       oraclePrefetched = preparationResult.value.oraclePrefetched;
@@ -2138,13 +2144,17 @@ export async function maybeSubmitBlockScanAtomic(params: {
       }
     };
     const profitableSim = sim.success && sim.netProfit > 0n;
+    const useFastV3Sweep =
+      profitableSim &&
+      canPayBribeViaCoinbase(config.bribePaymentMode, resolved.profitToken) &&
+      canUseFastV3WethSweep(config.fastV3Sweep, sim.preProfitTokenBalance, sim.netProfit);
     if (profitableSim) {
       if (preparationResult.status === "rejected") throw preparationResult.reason;
       timing.evStartedAtMs = timing.finalSimFinishedAtMs ?? Date.now();
       evStartedAt = simFinishedAt ?? performance.now();
       const atomicEvGasUsed =
         sim.gasUsed > 0n && canPayBribeViaCoinbase(config.bribePaymentMode, resolved.profitToken)
-          ? sim.gasUsed + resolveCoinbaseSweepGasOverhead(config.nativeCoinbaseSweep)
+          ? sim.gasUsed + resolveCoinbaseSweepGasOverhead(config.nativeCoinbaseSweep, useFastV3Sweep)
           : sim.gasUsed;
       evaluatedEv = await preparationResult.value
         .evaluate(sim.netProfit, atomicEvGasUsed, readDecisionHead)
@@ -2523,6 +2533,9 @@ export async function maybeSubmitBlockScanAtomic(params: {
           bribeWei: bidEth,
           maxBaseFeePerGas,
           gasUsed: gasUnits,
+          ...(useFastV3Sweep
+            ? { fastV3SweepSupported: true, preWethBalance: sim.preProfitTokenBalance }
+            : {}),
           safety: {
             leavesStandingPosition: containsStandingPosition,
             authorized: standingGuard.allowed,
@@ -3097,15 +3110,20 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
       })}`,
     );
   }
-  const executorNativeCoinbaseSweep = supportsBotVmNativeCoinbaseSweep(
+  const startupSweepProbeCode =
     finalSimulationExecutorRuntimeCode !== undefined
       ? finalSimulationExecutorRuntimeCode.code
       : atomicPolicy.bribePaymentMode === "coinbase-transfer"
         ? await readStartupExecutorCode()
-        : undefined,
-  );
+        : undefined;
+  const executorNativeCoinbaseSweep = supportsBotVmNativeCoinbaseSweep(startupSweepProbeCode);
+  const executorFastV3Sweep = supportsBotVmV3FastOpcodes(startupSweepProbeCode);
   const runtimeAtomicPolicy: BlockScanAtomicPolicy = executorNativeCoinbaseSweep
-    ? { ...atomicPolicy, nativeCoinbaseSweep: true }
+    ? {
+        ...atomicPolicy,
+        nativeCoinbaseSweep: true,
+        ...(executorFastV3Sweep ? { fastV3Sweep: true } : {}),
+      }
     : atomicPolicy;
   if (enableBlockScan) {
     console.log(
@@ -3450,6 +3468,22 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
   });
 
   const blockScanSimRejects = new BlockScanSimRejectCache();
+  const ofaPriceIpcPath = env.SEARCHER_OFA_PRICE_IPC_PATH?.trim();
+  const ofaPriceFeedIpcServer = ofaPriceIpcPath
+    ? new OfaPriceFeedIpcServer(ofaPriceIpcPath)
+    : undefined;
+  const ofaPrevQuoted = new Map<string, { amountIn: bigint; amountOut: bigint }>();
+  if (ofaPriceFeedIpcServer) {
+    try {
+      await ofaPriceFeedIpcServer.start();
+      console.log(`[searcher/ofa-price-ipc] listening on ${ofaPriceIpcPath}`);
+    } catch (error) {
+      console.warn(
+        `[searcher/ofa-price-ipc] failed to start on ${ofaPriceIpcPath}: ` +
+          `${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
   let continuationStore: LivePricingContinuationStore | undefined;
   let continuationWriter: LivePricingContinuationWriter | undefined;
   let deferredPriceWarmFreshRound = false;
@@ -3568,6 +3602,23 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
         }
         if (!priceWarmOnly || priceWarmCompleted) {
           continuationWriter?.capture({ fromHotRecordPricing: true });
+        }
+        if (ofaPriceFeedIpcServer && ofaPriceFeedIpcServer.clientCount > 0) {
+          try {
+            const eff = publication.snapshot.effectiveMids;
+            const deltaMsg = buildPriceDeltaMessage({
+              sourceBlock: eff.source.number,
+              sourceBlockHash: eff.source.hash,
+              generation: eff.source.generation,
+              prevQuoted: ofaPrevQuoted,
+              currentRows: eff.rows,
+            });
+            if (deltaMsg) {
+              ofaPriceFeedIpcServer.broadcast(deltaMsg);
+            }
+          } catch {
+            // Optional OFA IPC telemetry must never impact BlockScan hot path.
+          }
         }
       }
     },
@@ -4136,6 +4187,23 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
         }
         if (mergedTouched.size > 0) {
           pendingExtraTouchedStateKeys = mergedTouched;
+        }
+      } else if (
+        dryRunCrossIdentityResume &&
+        restored.identity !== identity &&
+        sqlProducer.touchBindings
+      ) {
+        // Cross-identity dry-run resume: force one catch-up refresh on previously-quoted edges
+        // that have external TouchBindings so pre-fix stale prices carried in an older checkpoint
+        // cannot survive into the new identity round even if quiet during the catch-up gap.
+        const indirectTouched = new Set<string>(pendingExtraTouchedStateKeys ?? []);
+        for (const edgeId of restoredVerifiedQuotedIds) {
+          if (sqlProducer.touchBindings.sqlExtraPoolTouches.has(edgeId)) {
+            indirectTouched.add(edgeId.toLowerCase());
+          }
+        }
+        if (indirectTouched.size > 0) {
+          pendingExtraTouchedStateKeys = indirectTouched;
         }
       }
       startupExecutionPreflight.defer(true);
@@ -4788,6 +4856,13 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
           `[searcher/live] block-scan route telemetry shutdown failed: ` +
             `${error instanceof Error ? error.message : String(error)}`,
         );
+      }
+      if (ofaPriceFeedIpcServer) {
+        try {
+          await ofaPriceFeedIpcServer.stop();
+        } catch {
+          // Best-effort Unix socket cleanup.
+        }
       }
       if (solverInputRecorder) {
         solverInputRecorder.close();

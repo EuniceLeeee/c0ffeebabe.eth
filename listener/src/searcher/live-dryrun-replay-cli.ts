@@ -11,21 +11,19 @@ import { parseArgs } from "node:util";
 import { deserialize, serialize } from "node:v8";
 import type { BlockRpcCache, CompetitorTriageRecord } from "./competitor-triage.js";
 import {
+  createGzipJsonRpcProvider,
+  prepareGzipJsonRpcFetchInit,
+} from "../shared/rpc/gzip-json-rpc-provider.js";
+import {
   PRODUCTION_BOTVM_ADDRESS,
   PRODUCTION_BOTVM_OWNER,
-  type PreferredStartupPackageBinding,
   applyReplayStartupEnvFromPackage,
   parseDisabledSelectors,
   resolveContinuationPinnedDiscoveryToBlock,
   resolveDisabledSelectorEnvOverrides,
-  resolvePreferredStartupPackageBinding,
   resolveSealedPackageFamilyActivation,
-  seedStartupPackageBindingsAndCaches,
 } from "./production-startup-package.mjs";
-import {
-  DEFAULT_PROTOCOL_ACCEPTANCE_ROOT,
-  resolveAcceptanceLayout,
-} from "./protocol-acceptance-guard-core.mjs";
+import { DEFAULT_PROTOCOL_ACCEPTANCE_ROOT } from "./protocol-acceptance-guard-core.mjs";
 import type {
   ParquetStoreBounds,
   ReadyPoolEntry,
@@ -394,35 +392,10 @@ function isolateReplayProcessEnv(): void {
   delete process.env.SEARCHER_SQL_NATIVE_RESUME_REVIEW_SHA256;
 }
 
-function resolveLatestPreferredPackageFamilyEnv(
-  venuesRoot: string,
-  acceptanceRoot: string,
-): Readonly<Record<string, "0" | "1">> | undefined {
-  // Inspect latest DryRun vs Live package protocol sets without anchor age filtering
-  // so shared-ready-7200 (N-7202 -> N-2) also inherits the richer listed protocol set.
-  for (const probeBlock of [Number.MAX_SAFE_INTEGER - 1]) {
-    const pkg = resolvePreferredStartupPackageBinding({
-      repoRoot,
-      venuesRoot,
-      acceptanceRoot,
-      anchorBlock: probeBlock,
-      maxAgeBlocks: Number.MAX_SAFE_INTEGER,
-    });
-    if (pkg) return pkg.familyEnv;
-  }
-  return undefined;
-}
-
 function applyStaticFamilyActivationFlags(disabledSelectors: readonly string[] = []): void {
   const venuesRoot = join(listenerRoot, "src/searcher/venues/selector-native");
   const acceptanceRoot =
     process.env.SEARCHER_PROTOCOL_ACCEPTANCE_ROOT ?? DEFAULT_PROTOCOL_ACCEPTANCE_ROOT;
-  const preferredFamilyEnv = resolveLatestPreferredPackageFamilyEnv(venuesRoot, acceptanceRoot);
-  if (preferredFamilyEnv) {
-    for (const [key, value] of Object.entries(preferredFamilyEnv)) {
-      process.env[key] ??= value;
-    }
-  }
   const activation = resolveSealedPackageFamilyActivation({
     venuesRoot,
     acceptanceRoot,
@@ -499,7 +472,7 @@ const HELP_TEXT = [
   "  --tx-file <FILE>            Evaluate newline-separated transaction hashes from a file.",
   "  --address <ADDR>            Evaluate recent successful txs for competitor EOA or Bot contract.",
   "  --limit <N>                 Max txs in --address mode (default 100).",
-  "  --address-to-block <M>      Upper block bound in --address mode: parquet (default), latest, or block N.",
+  "  --address-to-block <M>      Upper block bound in --address mode: parquet (default: Parquet forward horizon), latest, or block N.",
   "  --no-replay                 Stage 1 (7,200 Ready) + Stage 2 (BLOCKSCAN/BACKRUN triage) only; skip Stage 3.",
   "  --analyze-only              Alias for --no-replay.",
   "  --triage-only               Alias for --no-replay.",
@@ -556,12 +529,13 @@ function createSemaphore(limit: number) {
 
 async function postJsonRpc(rpcUrl: string, body: unknown, timeoutMs = 120_000): Promise<any> {
   let lastErr: unknown;
+  const prepared = prepareGzipJsonRpcFetchInit(rpcUrl, JSON.stringify(body));
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
       const res = await fetch(rpcUrl, {
         method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(body),
+        headers: prepared.headers,
+        body: prepared.body,
         signal: AbortSignal.timeout(timeoutMs),
       });
       if (!res.ok) {
@@ -1214,7 +1188,10 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
     const resolveReadyForTx = async (
       txBlock: number,
     ): Promise<{ readonly status: TxReadyResolutionStatus; readonly pkg: ReadyPoolEntry | null }> => {
-      const hit = selectReadyFromPool(readyPool, txBlock, { strictCutoff });
+      const hit = selectReadyFromPool(readyPool, txBlock, {
+        strictCutoff,
+        windowBlocks: readyWindowBlocks,
+      });
       if (hit) return { status: "COVERED", pkg: hit };
 
       if (allowStaleReady && readyPool.length > 0) {
@@ -1225,34 +1202,14 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       }
 
       const bounds = await getParquetBounds();
-      const targetTo = strictCutoff ? txBlock - 2 : txBlock;
+      const maxReachable =
+        bounds !== null
+          ? bounds.toBlock + (strictCutoff ? 2 + readyWindowBlocks : readyWindowBlocks)
+          : null;
+      const minNeededTo = strictCutoff ? txBlock - 2 : txBlock;
       const outOfParquet =
-        bounds !== null && (targetTo > bounds.toBlock || txBlock < bounds.fromBlock);
-      if (outOfParquet && bounds !== null && targetTo > bounds.toBlock) {
-        const pkg = resolvePreferredStartupPackageBinding({
-          repoRoot,
-          venuesRoot: join(listenerRoot, "src/searcher/venues/selector-native"),
-          anchorBlock: Math.max(1, txBlock - 2),
-          strictCutoff,
-        });
-        const pkgInputPath = pkg ? join(pkg.edgesDir, "sql-live-input.json") : null;
-        if (pkg && pkgInputPath && existsSync(pkgInputPath)) {
-          const meta = await inspectStaticRouteCoverage({ readyInputPath: pkgInputPath, legs: [] });
-          if (meta.readyFromBlock !== null && meta.readyToBlock !== null) {
-            const boundEntry: ReadyPoolEntry = {
-              readyDir: pkg.edgesDir,
-              inputPath: pkgInputPath,
-              fromBlock: meta.readyFromBlock,
-              toBlock: meta.readyToBlock,
-              seedStateDir: pkg.continuationDir,
-            };
-            if (!readyPool.some((p) => resolve(p.readyDir) === resolve(pkg.edgesDir))) {
-              readyPool.push(boundEntry);
-            }
-            return { status: "STALE_FALLBACK", pkg: boundEntry };
-          }
-        }
-      }
+        bounds !== null &&
+        ((maxReachable !== null && txBlock > maxReachable) || minNeededTo < bounds.fromBlock);
       return {
         status: outOfParquet ? "OUT_OF_PARQUET_RANGE" : "NO_COVERING_READY",
         pkg: null,
@@ -1266,7 +1223,9 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
         : addressToBlockMode === "latest"
           ? undefined
           : addressToBlockMode === "parquet"
-            ? parquetBounds?.toBlock
+            ? parquetBounds
+              ? parquetBounds.toBlock + (strictCutoff ? 2 + readyWindowBlocks : readyWindowBlocks)
+              : undefined
             : addressToBlockMode;
 
     const blockCache: BlockRpcCache = new Map();
@@ -1307,13 +1266,14 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
         windowBlocks: readyWindowBlocks,
         strictCutoff,
         minFromBlock: parquetBounds?.fromBlock,
+        maxToBlock: parquetBounds?.toBlock,
       },
     );
     console.log(
       `[searcher/replay-live] phase=fetched txs=${txEntries.length} txRange=${minTxBlock ?? "-"}..${maxTxBlock ?? "-"} ` +
         `addressMaxBlock=${addressMaxBlock ?? "-"} initialPool=${readyPool.map((p) => `${p.fromBlock}..${p.toBlock}`).join(",") || "none"} ` +
         `parquetBounds=${parquetBounds ? `${parquetBounds.fromBlock}..${parquetBounds.toBlock}` : "unavailable"} ` +
-        `mode=${strictCutoff ? "strict-cutoff" : "tx-contained"} noReplay=${noReplay}`,
+        `mode=${strictCutoff ? "strict-cutoff" : "forward-causal"} noReplay=${noReplay}`,
     );
     console.log(
       `[searcher/replay-live] phase=ready-plan sharedPoolDir=${sharedPool.versionDir} existingPackages=${readyPool.length} ` +
@@ -1897,31 +1857,11 @@ async function main(): Promise<void> {
   await mkdir(continuationDir, { recursive: true, mode: 0o700 });
   await mkdir(startupCacheDir, { recursive: true, mode: 0o700 });
 
-  // Seed isolated static program bindings & caches directly from the shared startup package module.
+  // Import ONLY startup package config & protocol switches; NEVER read or copy Live/DryRun/Acceptance runtime data.
   const acceptanceRoot =
     process.env.SEARCHER_PROTOCOL_ACCEPTANCE_ROOT ?? DEFAULT_PROTOCOL_ACCEPTANCE_ROOT;
-  const acceptanceLayout = resolveAcceptanceLayout(acceptanceRoot);
   const venuesRoot = join(listenerRoot, "src/searcher/venues/selector-native");
   const disabledSelectors = parseDisabledSelectors(values["disable-selectors"]);
-  const preferredPkgCandidate: PreferredStartupPackageBinding | null = resolvePreferredStartupPackageBinding({
-    repoRoot,
-    venuesRoot,
-    acceptanceRoot,
-    anchorBlock,
-    strictCutoff,
-  });
-  const latestPackageFamilyEnv =
-    preferredPkgCandidate?.familyEnv ?? resolveLatestPreferredPackageFamilyEnv(venuesRoot, acceptanceRoot);
-  let boundFallbackPkg: PreferredStartupPackageBinding | null = null;
-
-  seedStartupPackageBindingsAndCaches({
-    acceptanceRoot,
-    targetStaticBindingsDir: staticBindingsDir,
-    destBindingsCache: programBindingsCacheFile,
-    destTopologyCache: join(stateDir, "sql-topology-cache.json"),
-    extraBindingsCacheFile: preferredPkgCandidate?.bindingsCacheFile ?? null,
-    extraTopologyCacheFile: preferredPkgCandidate?.topologyCacheFile ?? null,
-  });
 
   const refreshSelectors = parseSelectorCsv(values["refresh-selectors"]);
   const seedStateDir = values["seed-state-dir"] ? resolve(values["seed-state-dir"]) : undefined;
@@ -1941,7 +1881,7 @@ async function main(): Promise<void> {
   process.env.SEARCHER_LIVE_RPC_URL = rpcUrl;
   process.env.MAINNET_RPC_URL = rpcUrl;
 
-  // Import canonical startup package settings & bound family activation (+ thin CLI/replay overrides).
+  // Import canonical startup package settings & policy family activation (+ thin CLI/replay overrides).
   applyReplayStartupEnvFromPackage({
     env: process.env,
     botvmAddress,
@@ -1954,7 +1894,6 @@ async function main(): Promise<void> {
     venuesRoot,
     acceptanceRoot,
     disabledSelectors,
-    packageFamilyEnv: latestPackageFamilyEnv,
     startupRevertFilter: "0",
   });
 
@@ -2005,7 +1944,9 @@ async function main(): Promise<void> {
       ensureSharedReady7200Window,
       getPrimaryParquetStoreBounds,
       importReadyPackageToIsolatedDir,
+      isReadyUsableForTx,
       loadSharedReady7200Pool,
+      selectReadyFromPool,
       SHARED_READY_WINDOW_BLOCKS,
     },
     {
@@ -2260,23 +2201,21 @@ async function main(): Promise<void> {
             const explicitRange =
               values["from-block"] !== undefined || values["to-block"] !== undefined;
             if (!explicitRange) {
-              const lookupBlock = strictCutoff ? anchorBlock : throughBlock;
               const sharedPool = await loadSharedReady7200Pool({
                 poolRoot: readyPoolDir,
                 windowBlocks: readyWindowBlocks,
               });
-              const candidates = sharedPool.entries.filter((pkg) =>
-                strictCutoff
-                  ? pkg.toBlock <= anchorBlock
-                  : pkg.fromBlock <= lookupBlock && lookupBlock <= pkg.toBlock,
-              );
-              if (candidates.length > 0) {
-                const chosen = candidates[0]!;
+              const chosen = selectReadyFromPool(sharedPool.entries, targetBlock, {
+                strictCutoff,
+                anchorBlock,
+                windowBlocks: readyWindowBlocks,
+              });
+              if (chosen !== null) {
                 sharedReadySourceDir = resolve(chosen.readyDir);
                 console.log(
                   `[searcher/replay-live] ${JSON.stringify({
                     phase: "shared-7200-pool-hit",
-                    lookupBlock,
+                    targetBlock,
                     fromBlock: chosen.fromBlock,
                     toBlock: chosen.toBlock,
                     readyDir: chosen.readyDir,
@@ -2290,12 +2229,17 @@ async function main(): Promise<void> {
                 });
               }
               const bounds = await getPrimaryParquetStoreBounds();
-              const targetTo = strictCutoff ? anchorBlock : lookupBlock;
-              if (targetTo >= bounds.fromBlock && targetTo <= bounds.toBlock) {
-                const fromBlock = Math.max(
-                  bounds.fromBlock,
-                  targetTo - (readyWindowBlocks - 1),
-                );
+              const idealTo = strictCutoff ? anchorBlock : targetBlock;
+              const targetTo = Math.min(idealTo, bounds.toBlock);
+              const fromBlock = Math.max(bounds.fromBlock, targetTo - (readyWindowBlocks - 1));
+              if (
+                targetTo >= bounds.fromBlock &&
+                isReadyUsableForTx({ fromBlock, toBlock: targetTo }, targetBlock, {
+                  strictCutoff,
+                  anchorBlock,
+                  windowBlocks: readyWindowBlocks,
+                })
+              ) {
                 const sharedRef = await ensureSharedReady7200Window({
                   fromBlock,
                   toBlock: targetTo,
@@ -2310,45 +2254,12 @@ async function main(): Promise<void> {
                   strictMaxToBlock,
                 });
               }
-              // Target block is newer than GCS Parquet sync bounds: bind recent Live/DryRun startup package + its warm price table.
-              if (
-                preferredPkgCandidate !== null &&
-                seedStateDir === undefined &&
-                values["shared-live-state-dir"] === undefined
-              ) {
-                boundFallbackPkg = preferredPkgCandidate;
-                console.log(
-                  `[searcher/replay-live] ${JSON.stringify({
-                    phase: "startup-package-bound",
-                    reason: "ahead-of-parquet-bounds",
-                    parquetToBlock: bounds.toBlock,
-                    kind: boundFallbackPkg.kind,
-                    label: boundFallbackPkg.label,
-                    activeFamilyCount: boundFallbackPkg.activeFamilyCount,
-                    disabledSelectors,
-                    edgesDir: boundFallbackPkg.edgesDir,
-                    continuationDir: boundFallbackPkg.continuationDir,
-                    baselineBlock: boundFallbackPkg.baselineBlock,
-                    headBlock: boundFallbackPkg.headBlock,
-                    discoveryToBlock: boundFallbackPkg.discoveryToBlock,
-                    anchorBlock,
-                  })}`,
-                );
-                return importReadyPackageToIsolatedDir({
-                  sourceReadyDir: boundFallbackPkg.edgesDir,
-                  targetReadyRoot: dirs.readyDir,
-                  subDirName: "package",
-                  strictMaxToBlock,
-                });
-              }
-              if (existsSync(join(acceptanceLayout.edgesDir, "sql-live-input.json"))) {
-                return importReadyPackageToIsolatedDir({
-                  sourceReadyDir: acceptanceLayout.edgesDir,
-                  targetReadyRoot: dirs.readyDir,
-                  subDirName: "package",
-                  strictMaxToBlock,
-                });
-              }
+              const maxReachable =
+                bounds.toBlock + (strictCutoff ? 2 + readyWindowBlocks : readyWindowBlocks);
+              throw new Error(
+                `Target block ${targetBlock} exceeds GCS Parquet forward horizon ${maxReachable} (parquetBounds=${bounds.fromBlock}..${bounds.toBlock}, forwardWindow=${readyWindowBlocks}); ` +
+                  `update Parquet store first via sync-parquet-source or pass explicit replay --ready-dir (historical replay never reads Live/DryRun/Acceptance runtime data)`,
+              );
             }
             return buildSqlReadyPackage({
               window: {
@@ -2383,14 +2294,11 @@ async function main(): Promise<void> {
           : undefined;
   const baseAnchor = strictCutoff
     ? Math.max(1, readyRef.toBlock)
-    : Math.max(1, readyRef.fromBlock - 2);
+    : Math.max(1, readyRef.toBlock - 2);
   let allowSharedSync =
     sharedLiveStateDir !== undefined &&
     (anchorBlock >= baseAnchor || explicitSharedLiveStateDir !== undefined);
   const resolveDiscoveryAnchorBlock = (): number => {
-    if (!strictCutoff && boundFallbackPkg?.discoveryToBlock) {
-      return boundFallbackPkg.discoveryToBlock;
-    }
     if (seededStateInfo.seededContinuation && !strictCutoff) {
       const pinned = resolveContinuationPinnedDiscoveryToBlock(continuationDir);
       if (pinned !== null) return pinned;
@@ -2473,40 +2381,6 @@ async function main(): Promise<void> {
         ? "1"
         : "0";
       return;
-    }
-
-    if (boundFallbackPkg !== null && values["no-shared-live-state"] !== true) {
-      seededStateInfo = await seedIsolatedStateDir({
-        sourceStateDir: boundFallbackPkg.continuationDir,
-        targetStateDir: stateDir,
-        targetContinuationDir: continuationDir,
-        anchorBlock,
-        hintedBaselineBlock: boundFallbackPkg.baselineBlock,
-      });
-      process.env.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_ENABLED = seededStateInfo.seededContinuation
-        ? "1"
-        : "0";
-      return;
-    }
-
-    if (sharedLiveStateDir === undefined && values["no-shared-live-state"] !== true) {
-      const acceptanceLiveStateDir = join(acceptanceLayout.pricesDir, "live-state");
-      const acceptanceCont = join(acceptanceLiveStateDir, "continuation");
-      if (existsSync(join(acceptanceCont, "current.bin"))) {
-        try {
-          const meta = resolveContinuationHeadBlock(acceptanceCont);
-          if (meta !== null && meta.baselineBlock <= anchorBlock) {
-            seededStateInfo = await seedIsolatedStateDir({
-              sourceStateDir: acceptanceLiveStateDir,
-              targetStateDir: stateDir,
-              targetContinuationDir: continuationDir,
-              anchorBlock,
-            });
-          }
-        } catch {
-          seededStateInfo = { seededContinuation: false };
-        }
-      }
     }
 
     if (sharedLiveStateDir !== undefined) {
@@ -2611,7 +2485,7 @@ async function main(): Promise<void> {
   });
 
   await withProgramBindingStore(isolatedBindingStore, async () => {
-    const provider = new ethers.JsonRpcProvider(rpcUrl, 1, { staticNetwork: true });
+    const provider = createGzipJsonRpcProvider(rpcUrl, 1, { staticNetwork: true });
     const origSend = provider._send.bind(provider);
     provider._send = async (payload) => {
       const maxAttempts = 8;

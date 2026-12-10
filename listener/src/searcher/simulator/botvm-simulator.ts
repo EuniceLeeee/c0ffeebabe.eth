@@ -11,6 +11,8 @@ import type { ResolvedPlan } from "../solver/solver.js";
 export interface SimulationResult {
   success: boolean;
   profitToken: string;
+  /** Pre-execution balance of `profitToken` held by `executor` at the pinned simulation state. */
+  preProfitTokenBalance?: bigint;
   grossProfit: bigint;
   gasUsed: bigint;
   netProfit: bigint;
@@ -79,6 +81,7 @@ export class BotVMSimulator {
       return {
         success,
         profitToken: plan.profitToken,
+        preProfitTokenBalance: pre,
         grossProfit,
         gasUsed: success ? gasUsed : 0n,
         netProfit: grossProfit,

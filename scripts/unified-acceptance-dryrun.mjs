@@ -246,6 +246,12 @@ export function buildDryRunEnvironment({
     SEARCHER_PROTOCOL_ACCEPTANCE_RECEIPT_PATH: acceptanceInputs.receiptPath,
     SEARCHER_SQL_LIVE_INPUT_PATH: acceptanceInputs.sqlInputPath,
     SEARCHER_SQL_LIVE_INPUT_SHA256: acceptanceInputs.sqlInputSha256,
+    ...(acceptanceInputs.touchBindingsPath && acceptanceInputs.touchBindingsSha256
+      ? {
+          SEARCHER_TOUCH_BINDINGS_PATH: acceptanceInputs.touchBindingsPath,
+          SEARCHER_TOUCH_BINDINGS_SHA256: acceptanceInputs.touchBindingsSha256,
+        }
+      : {}),
     SEARCHER_PROGRAM_BINDINGS_STATIC_DIR: acceptanceInputs.programBindingsDir,
     SEARCHER_PROGRAM_BINDINGS_CACHE_FILE: join(runDir, 'program-bindings-cache.json'),
     SEARCHER_SQL_TOPOLOGY_CACHE_FILE: join(runsDir, 'price-continuation', 'topology-fold-cache.json'),
@@ -576,6 +582,9 @@ async function runStart(options) {
   const childEnv = {
     PATH: `${dirname(nodeBin)}:/usr/local/bin:/usr/bin:/bin`,
     ...config,
+    ...(process.env.SEARCHER_OFA_PRICE_IPC_PATH?.trim()
+      ? { SEARCHER_OFA_PRICE_IPC_PATH: process.env.SEARCHER_OFA_PRICE_IPC_PATH.trim() }
+      : {}),
     MAINNET_RPC_URL: rpcUrl,
   };
 

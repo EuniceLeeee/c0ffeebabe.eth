@@ -533,50 +533,42 @@ test("extractUncapturedBotCalls surfaces non-swap harvest and ERC-314 transfer-E
   ]);
 });
 
-test("isReadyUsableForTx and selectReadyFromPool enforce unified per-tx [fromBlock, toBlock] containment", () => {
-  const pkg50d: ReadyPoolEntry = {
-    readyDir: "/ready/50d",
-    inputPath: "/ready/50d/sql-live-input.json",
-    fromBlock: 26_155_910,
-    toBlock: 26_550_668,
+test("isReadyUsableForTx and selectReadyFromPool enforce causal forward [toBlock, toBlock+7200] coverage matching Live", () => {
+  const pkgOlder: ReadyPoolEntry = {
+    readyDir: "/ready/older",
+    inputPath: "/ready/older/sql-live-input.json",
+    fromBlock: 26_558_001,
+    toBlock: 26_565_200,
   };
   const pkg7200: ReadyPoolEntry = {
     readyDir: "/ready/7200",
     inputPath: "/ready/7200/sql-live-input.json",
-    fromBlock: 26_564_873,
+    fromBlock: 26_564_874,
     toBlock: 26_572_073,
   };
 
-  // Default mode: txBlock must lie strictly inside [fromBlock, toBlock]
+  // Default causal forward mode: Ready [N-7199, N] with 0-base price at N-2 covers forward txBlock ∈ [N, N+7200]
   assert.equal(isReadyUsableForTx(pkg7200, 26_572_073), true);
-  assert.equal(isReadyUsableForTx(pkg7200, 26_569_550), true);
-  assert.equal(isReadyUsableForTx(pkg7200, 26_564_873), true);
-  assert.equal(isReadyUsableForTx(pkg7200, 26_572_074), false);
-  assert.equal(isReadyUsableForTx(pkg7200, 26_564_872), false);
+  assert.equal(isReadyUsableForTx(pkg7200, 26_575_724), true);
+  assert.equal(isReadyUsableForTx(pkg7200, 26_572_073 + 7_200), true);
+  assert.equal(isReadyUsableForTx(pkg7200, 26_572_073 + 7_201), false);
+  assert.equal(isReadyUsableForTx(pkg7200, 26_572_072), false);
 
-  // Pool reuse: rejects tx outside all packages, prefers narrowest covering window
-  assert.equal(selectReadyFromPool([pkg50d, pkg7200], 26_575_724), null);
-  assert.equal(selectReadyFromPool([pkg50d, pkg7200], 26_570_904)?.readyDir, "/ready/7200");
-  assert.equal(selectReadyFromPool([pkg50d, pkg7200], 26_550_000)?.readyDir, "/ready/50d");
+  // Pool reuse: prefers freshest usable Ready (highest toBlock -> shortest forward log catchup)
+  assert.equal(selectReadyFromPool([pkgOlder, pkg7200], 26_572_073 + 7_201), null);
+  assert.equal(selectReadyFromPool([pkgOlder, pkg7200], 26_572_200)?.readyDir, "/ready/7200");
+  assert.equal(selectReadyFromPool([pkgOlder, pkg7200], 26_570_000)?.readyDir, "/ready/older");
+  assert.equal(selectReadyFromPool([pkgOlder, pkg7200], 26_565_199), null);
 
-  const pkg7200Overlap: ReadyPoolEntry = {
-    readyDir: "/ready/7200-overlap",
-    inputPath: "/ready/7200-overlap/sql-live-input.json",
-    fromBlock: 26_543_000,
-    toBlock: 26_550_200,
-  };
-  assert.equal(
-    selectReadyFromPool([pkg50d, pkg7200Overlap], 26_550_000)?.readyDir,
-    "/ready/7200-overlap",
-  );
-
-  // Optional --strict-cutoff mode requires toBlock <= anchorBlock
+  // Optional --strict-cutoff mode requires toBlock <= anchorBlock (= txBlock - 2) and anchorBlock <= toBlock + 7200
   assert.equal(isReadyUsableForTx(pkg7200, 26_572_073, { strictCutoff: true }), false);
   assert.equal(isReadyUsableForTx(pkg7200, 26_572_075, { strictCutoff: true }), true);
+  assert.equal(isReadyUsableForTx(pkg7200, 26_572_075 + 7_200, { strictCutoff: true }), true);
+  assert.equal(isReadyUsableForTx(pkg7200, 26_572_075 + 7_201, { strictCutoff: true }), false);
 });
 
-test("planMinimalReadyWindows enforces exact contiguous [N-7199, N] 7,200-block tiling and shared pool reuse", () => {
-  // 1. All 15 txs spanning 26570595..26575724 (5,129 blocks < 7,200) -> 1 exact 7,200-block Ready window!
+test("planMinimalReadyWindows tiles causal backward Ready [N-7199, N] for forward [N, N+7200] batches and clamps to Parquet upper bound", () => {
+  // 1. All 15 txs spanning 26570595..26575724 (5,129 blocks <= 7,200) -> 1 Ready window [26563396, 26570595] covering forward up to 26577795!
   const span15 = [
     26_575_724, 26_575_310, 26_574_739, 26_574_722, 26_574_717,
     26_574_655, 26_574_651, 26_573_501, 26_571_779, 26_570_904,
@@ -585,44 +577,46 @@ test("planMinimalReadyWindows enforces exact contiguous [N-7199, N] 7,200-block 
   const singleWin = planMinimalReadyWindows(span15, [], {
     windowBlocks: 7_200,
     minFromBlock: 26_155_910,
+    maxToBlock: 26_575_724,
   });
   assert.deepEqual(singleWin, [
-    { fromBlock: 26_568_525, toBlock: 26_575_724, coveredTxCount: 15 },
+    { fromBlock: 26_563_396, toBlock: 26_570_595, coveredTxCount: 15 },
   ]);
   assert.equal(singleWin[0]!.toBlock - singleWin[0]!.fromBlock + 1, 7_200);
 
-  // 2. Partial reuse: when shared pool already covers 26564580..26571779, only the 8 higher blocks need 1 window
+  // 2. Partial reuse: pool already covers forward from 26564580..26571779 -> covers txs ∈ [26571779, 26578979], leaving only 6 earlier txs (< 26571779)
   const incrementalWin = planMinimalReadyWindows(
     span15,
     [{ fromBlock: 26_564_580, toBlock: 26_571_779 }],
-    { windowBlocks: 7_200, minFromBlock: 26_155_910 },
+    { windowBlocks: 7_200, minFromBlock: 26_155_910, maxToBlock: 26_575_724 },
   );
   assert.deepEqual(incrementalWin, [
-    { fromBlock: 26_568_525, toBlock: 26_575_724, coveredTxCount: 8 },
+    { fromBlock: 26_563_396, toBlock: 26_570_595, coveredTxCount: 6 },
   ]);
 
-  // 3. Multi-window contiguous 10,000-block span -> 2 seamless 7,200-block packages (1..7200 and 7201..14400)
+  // 3. Multi-window 10,000-block forward span -> 2 causal Ready packages
   const span10k = [26_575_724, 26_570_000, 26_565_724];
   const wins10k = planMinimalReadyWindows(span10k, [], {
     windowBlocks: 7_200,
     minFromBlock: 26_155_910,
+    maxToBlock: 26_575_724,
   });
   assert.deepEqual(wins10k, [
-    { fromBlock: 26_568_525, toBlock: 26_575_724, coveredTxCount: 2 },
-    { fromBlock: 26_561_325, toBlock: 26_568_524, coveredTxCount: 1 },
+    { fromBlock: 26_558_525, toBlock: 26_565_724, coveredTxCount: 2 },
+    { fromBlock: 26_568_525, toBlock: 26_575_724, coveredTxCount: 1 },
   ]);
-  assert.equal(wins10k[0]!.fromBlock - 1, wins10k[1]!.toBlock);
+  assert.equal(wins10k[0]!.toBlock - wins10k[0]!.fromBlock + 1, 7_200);
   assert.equal(wins10k[1]!.toBlock - wins10k[1]!.fromBlock + 1, 7_200);
 
-  // 4. Wide 30,000-block sparse batch -> aligns to 7,200 grid while skipping 0-tx middle segments
-  const sparse30k = [26_575_724, 26_550_000];
-  const wins30k = planMinimalReadyWindows(sparse30k, [], {
+  // 4. Live-sync forward clamping: tx at 26578500 (2,776 blocks past Parquet upper bound 26575724) clamps Ready to [26568525, 26575724],
+  // while tx at 26583977 (> 26575724 + 7200) remains outside Parquet forward horizon!
+  const liveSyncWins = planMinimalReadyWindows([26_578_500, 26_580_000, 26_583_977], [], {
     windowBlocks: 7_200,
     minFromBlock: 26_155_910,
+    maxToBlock: 26_575_724,
   });
-  assert.deepEqual(wins30k, [
-    { fromBlock: 26_568_525, toBlock: 26_575_724, coveredTxCount: 1 },
-    { fromBlock: 26_546_925, toBlock: 26_554_124, coveredTxCount: 1 },
+  assert.deepEqual(liveSyncWins, [
+    { fromBlock: 26_568_525, toBlock: 26_575_724, coveredTxCount: 2 },
   ]);
 });
 

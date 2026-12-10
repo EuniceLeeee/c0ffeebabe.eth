@@ -1,0 +1,2155 @@
+import { ethers } from "ethers";
+import {
+  buildOptimalWethSweepCalldata,
+  canUseFastV3WethSweep,
+  minPostRefundGasUnits,
+  resolveCoinbaseSweepGasOverhead,
+  supportsBotVmNativeCoinbaseSweep,
+  supportsBotVmV3FastOpcodes,
+  type WethSweepEncodingMode,
+} from "../../shared/coinbase-bribe.js";
+import { ADDR } from "../../shared/constants/addresses.js";
+import { prepareGzipJsonRpcFetchInit } from "../../shared/rpc/gzip-json-rpc-provider.js";
+import { computeSubmissionFees } from "../../shared/submission-fees.js";
+import type { BlockScanObservedHeader } from "../blockscan-observed-header.js";
+import { BlockScanSimRejectCache } from "../blockscan-sim-reject-cache.js";
+import { nextBlockBaseFee } from "../ev-evaluator.js";
+import { standingPositionSafetyReject } from "../execution/bundle-router.js";
+import type { SimulationResult } from "../simulator/botvm-simulator.js";
+import {
+  getStaticLoweringReceipt,
+  type EthSimulateV1PrefixCall,
+  type EthSimulateV1Simulator,
+  type StaticLoweringSimReceipt,
+} from "../simulator/eth-simulate-v1.js";
+import {
+  MIN_PHYSICAL_ARB_GAS_FLOOR,
+  runFinalSimWithLowering,
+} from "../simulator/final-sim-lowering.js";
+import { selectParallelSectionProbes } from "../simulator/sim-amount-search.js";
+import {
+  buildSolverBatchItem,
+  buildSolverBatchOwnerCode,
+  decodeSolverBatchReturnData,
+  encodeSolverBatchCalldata,
+  SOLVER_BATCH_ITEM_GAS_CAP,
+  SOLVER_BATCH_MAX_ITEMS_PER_CALL,
+  type CompiledSolverBatchItem,
+} from "../simulator/solver-batch-probe.js";
+import {
+  buildBatchProbeOwnerCode,
+  buildBatchRecorderCode,
+  decodeStartupBatchReturnData,
+  encodeStartupBatchCalldata,
+  STARTUP_BATCH_ITEM_GAS_CAP,
+  STARTUP_BATCH_MAX_ITEMS_PER_CALL,
+  type CompiledStartupBatchItem,
+} from "../simulator/startup-prefix-batch-probe.js";
+import type { StartupPrefixInput } from "../simulator/startup-prefix-program.js";
+import type { ResolvedPlan } from "../solver/solver.js";
+import type { CanonicalSource } from "../venues/adapter-request-program.js";
+import type { CycleFlashRotationCandidate } from "./production-route-compiler.js";
+import type {
+  ObservedLogLike,
+  ShadowPriceGraph,
+  VictimLogImpact,
+} from "./shadow-price-graph.js";
+import {
+  parseHexQuantity,
+  toHexQuantity,
+  type OfaBlockHeader,
+  type OfaCollector,
+  type OfaOverlayCycleCandidate,
+  type OfaPendingTxEvent,
+  type OfaPostVictimEdgeQuote,
+} from "./types.js";
+
+const WETH_LOWER = ADDR.WETH.toLowerCase();
+const OWNER_SIM_BALANCE_HEX = toHexQuantity(10_000n * 10n ** 18n);
+const DEFAULT_BOT_TX_GAS = 0x1000000n;
+const DEFAULT_BATCH_TX_GAS = 0xf00000n;
+const VIRTUAL_DRYRUN_WALLET_BALANCE_WEI = 100n * 10n ** 18n;
+const DEFAULT_ROUND3B_TAIL_BUDGET_MS = 350;
+
+/**
+ * Non-zero, code-free sentinel feeRecipient used inside mock/fallback Round 3b eth_simulateV1
+ * so `block.coinbase` (opcode 0x41) resolves cleanly without aliasing zero address or any participant.
+ */
+export const OFA_COINBASE_SENTINEL = "0x000000000000000000000000000000000000c01b";
+
+const BALANCE_PAIR_OBSERVER = "0x000000000000000000000000000000000000b0b5";
+const BALANCE_PAIR_SENDER = "0x000000000000000000000000000000000000b0b6";
+
+function buildBalancePairObserverCode(owner: string, coinbase: string): string {
+  const o = owner.toLowerCase().replace(/^0x/, "");
+  const c = coinbase.toLowerCase().replace(/^0x/, "");
+  if (o.length !== 40 || c.length !== 40) throw new Error("invalid observer addresses");
+  return `0x73${o}315f5273${c}3160205260405ff3`;
+}
+
+export interface JsonRpcRequest {
+  readonly jsonrpc: "2.0";
+  readonly id: number;
+  readonly method: string;
+  readonly params: readonly unknown[];
+}
+
+export interface JsonRpcResponse {
+  readonly jsonrpc?: string;
+  readonly id?: number;
+  readonly result?: unknown;
+  readonly error?: { readonly code?: number; readonly message?: string; readonly data?: unknown };
+}
+
+export interface OfaRpcTransport {
+  postBatch(requests: readonly JsonRpcRequest[], signal?: AbortSignal): Promise<readonly JsonRpcResponse[]>;
+  postSingle(request: JsonRpcRequest, signal?: AbortSignal): Promise<JsonRpcResponse>;
+}
+
+/** Lightweight HTTP JSON-RPC transport with bounded concurrency semaphore + gzip payload support. */
+export function createHttpOfaRpcTransport(rpcUrl: string, maxConcurrency = 16): OfaRpcTransport {
+  let inFlight = 0;
+  const queue: Array<() => void> = [];
+  const acquire = async (signal?: AbortSignal): Promise<void> => {
+    signal?.throwIfAborted();
+    if (inFlight < maxConcurrency) {
+      inFlight++;
+      return;
+    }
+    await new Promise<void>((resolve, reject) => {
+      const onAbort = () => {
+        const idx = queue.indexOf(grant);
+        if (idx !== -1) queue.splice(idx, 1);
+        reject(signal?.reason ?? new Error("RPC acquire aborted"));
+      };
+      const grant = () => {
+        signal?.removeEventListener("abort", onAbort);
+        inFlight++;
+        resolve();
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      queue.push(grant);
+    });
+  };
+  const release = () => {
+    inFlight--;
+    queue.shift()?.();
+  };
+
+  const post = async (payload: unknown, signal?: AbortSignal): Promise<unknown> => {
+    await acquire(signal);
+    try {
+      const prepared = prepareGzipJsonRpcFetchInit(rpcUrl, JSON.stringify(payload));
+      const res = await fetch(rpcUrl, {
+        method: "POST",
+        headers: prepared.headers,
+        body: prepared.body,
+        signal,
+      });
+      if (!res.ok) {
+        throw new Error(`RPC HTTP ${res.status}`);
+      }
+      return await res.json();
+    } finally {
+      release();
+    }
+  };
+
+  return {
+    async postSingle(request, signal) {
+      return (await post(request, signal)) as JsonRpcResponse;
+    },
+    async postBatch(requests, signal) {
+      const raw = await post(requests, signal);
+      if (!Array.isArray(raw)) throw new Error("RPC batch response is not an array");
+      const byId = new Map<number, JsonRpcResponse>();
+      for (const item of raw as JsonRpcResponse[]) {
+        if (typeof item.id === "number") byId.set(item.id, item);
+      }
+      return requests.map((req) => byId.get(req.id) ?? { id: req.id, error: { code: -32000, message: "missing batch item" } });
+    },
+  };
+}
+
+/**
+ * Pluggable route compiler backed in production by `StrictProductionRuntimeRoot` +
+ * `EthSimulateV1Simulator` + BotVM v3 static lowering & multi-start deepest flashloan rotation.
+ */
+export interface OfaRouteCompiler {
+  readonly executorAddress: string;
+  readonly ownerAddress: string;
+  readonly executorRuntimeCode?: string;
+  readonly preferRawEntry?: boolean;
+  readonly nativeCoinbaseSweepSupported?: boolean;
+  readonly fastV3SweepSupported?: boolean;
+  readonly supportedFundingTokens?: readonly string[];
+  readonly simulator?: EthSimulateV1Simulator;
+  advanceHeadSource?(source: CanonicalSource): void;
+  isEdgeFastReady?(edgeId: string): boolean;
+  prepareEdges?(edgeIds: readonly string[], signal?: AbortSignal): Promise<void>;
+  compileStartupPrefixInput?(edgeId: string): StartupPrefixInput | null;
+  compileQuoteProbeItem?(edgeId: string): CompiledStartupBatchItem | null;
+  resolveCycleFlashRotations?(
+    edgeIds: readonly string[],
+    maxRotations?: number,
+  ): readonly CycleFlashRotationCandidate[];
+  resolveCycleFlashRotation?(
+    edgeIds: readonly string[],
+  ): {
+    readonly rotatedEdgeIds: readonly string[];
+    readonly flashToken: string;
+    readonly maxFlashAmount?: bigint;
+    readonly maxFlashAmountWeth?: bigint;
+  } | null;
+  compileCycleExecution(input: {
+    readonly edgeIds: readonly string[];
+    readonly amountInWeth: bigint;
+    readonly amountIn?: bigint;
+    readonly sourceBlock: number;
+    readonly sourceBlockHash: string;
+    readonly alreadyRotated?: boolean;
+  }): {
+    readonly executeCalldataHex: string;
+    readonly profitToken: string;
+    readonly rotatedEdgeIds?: readonly string[];
+    readonly maxFlashAmount?: bigint;
+    readonly maxFlashAmountWeth?: bigint;
+    readonly plan?: ResolvedPlan;
+    readonly leavesStandingPosition?: boolean;
+  } | null;
+}
+
+export interface OfaEvaluatedWave {
+  readonly wave: 1 | 2;
+  readonly victimTxHash: string;
+  readonly targetBlock: number;
+  readonly replacementUuid: string;
+  readonly edgeIds: readonly string[];
+  readonly amountInWeth: bigint;
+  readonly profitToken?: string;
+  readonly expectedGrossProfitRaw?: bigint;
+  readonly bribeMode?: "coinbase-transfer" | "gas-priority-fee";
+  readonly maxPriorityFeePerGas?: bigint;
+  readonly fastV3SweepSupported?: boolean;
+  readonly preWethBalance?: bigint;
+  readonly sweepMode?: WethSweepEncodingMode;
+  readonly loweredMode?: string;
+  readonly loweredSavedGas?: bigint;
+  readonly executeCalldataHex: string;
+  readonly sweepCalldataHex: string;
+  readonly expectedGrossProfitWeth: bigint;
+  readonly expectedBaseGasCostWei: bigint;
+  readonly coinbaseBidWei: bigint;
+  readonly expectedNetProfitWei: bigint;
+  readonly gasUsed: bigint;
+  readonly nextBaseFeePerGas: bigint;
+  readonly evalMs: number;
+}
+
+export type OfaEvaluationOutcome =
+  | "already_mined_or_replaced"
+  | "known_block_revert_cached"
+  | "max_fee_below_next_base_fee"
+  | "queued_nonce_deferred"
+  | "nonce_too_high"
+  | "victim_reverted"
+  | "no_impacted_pools"
+  | "impacted_pools_observed_no_compiler"
+  | "no_probeable_edges"
+  | "no_overlay_cycles"
+  | "no_profitable_amount"
+  | "final_verification_failed"
+  | "net_profit_below_threshold"
+  | "profitable_opportunity"
+  | "deadline_or_aborted"
+  | "rpc_error";
+
+export interface OfaEvaluationDiagnostics {
+  readonly cyclesTested: number;
+  readonly trialsSimulated: number;
+  readonly bestGrossWeth: bigint;
+  readonly bestGasUsed: bigint;
+  readonly flashToken?: string;
+  readonly loweredMode?: string;
+  readonly loweredSavedGas?: bigint;
+  readonly sweepMode?: WethSweepEncodingMode;
+}
+
+export interface OfaEvaluationReport {
+  readonly victimTxHash: string;
+  readonly outcome: OfaEvaluationOutcome;
+  readonly targetBlock: number;
+  readonly chainedPriorNonce?: bigint;
+  readonly onChainNonce?: bigint;
+  readonly impact?: VictimLogImpact;
+  readonly probedEdgesCount?: number;
+  readonly overlayCandidatesCount?: number;
+  readonly topCandidates?: readonly OfaOverlayCycleCandidate[];
+  readonly winningWave?: OfaEvaluatedWave;
+  readonly diagnostics?: OfaEvaluationDiagnostics;
+  readonly timingsMs: {
+    readonly total: number;
+    readonly round1?: number;
+    readonly round2?: number;
+    readonly enumerate?: number;
+    readonly round3a?: number;
+    readonly round3b?: number;
+  };
+  readonly errorMessage?: string;
+}
+
+export interface VictimOverlayEvaluatorOptions {
+  readonly rpc: OfaRpcTransport;
+  readonly graph: ShadowPriceGraph;
+  readonly collector?: Pick<OfaCollector, "recordBlockRevert" | "isKnownBlockRevert" | "getPendingSenderTx">;
+  readonly routeCompiler?: OfaRouteCompiler;
+  readonly simRejectCache?: BlockScanSimRejectCache;
+  readonly bribeBps?: number;
+  readonly minNetProfitWei?: bigint;
+  readonly maxHops?: number;
+  readonly minSpreadBps?: number;
+  readonly maxCyclesToEvaluate?: number;
+  readonly coarseGridWeth?: readonly bigint[];
+  readonly evalBudgetMs?: number;
+  readonly round3bTailBudgetMs?: number;
+  readonly enableWave2Refine?: boolean;
+  readonly getOwnerAvailableEthWei?: () => bigint | null;
+  readonly onWaveReady?: (wave: OfaEvaluatedWave) => Promise<void> | void;
+}
+
+/** 6-point log-spaced coarse grid spanning 0.01 WETH (micro swaps) through 64 WETH (whale trades). */
+export const DEFAULT_COARSE_GRID_WETH: readonly bigint[] = [
+  10_000_000_000_000_000n,     // 0.01 WETH
+  60_000_000_000_000_000n,     // 0.06 WETH
+  350_000_000_000_000_000n,    // 0.35 WETH
+  2_000_000_000_000_000_000n,  // 2.0 WETH
+  11_000_000_000_000_000_000n, // 11.0 WETH
+  64_000_000_000_000_000_000n, // 64.0 WETH
+];
+
+/** Computes exact EIP-1559 effective gas price `min(maxFeePerGas, nextBaseFee + maxPriorityFeePerGas)`. */
+export function computeVictimEffectiveGasPrice(tx: OfaPendingTxEvent, nextBaseFee: bigint): bigint {
+  const maxFee = parseHexQuantity(tx.maxFeePerGas ?? tx.gasPrice);
+  const maxPrio = parseHexQuantity(tx.maxPriorityFeePerGas) ?? 0n;
+  if (maxFee === null || maxFee <= 0n) return nextBaseFee;
+  const candidate = nextBaseFee + maxPrio;
+  return maxFee < candidate ? maxFee : candidate;
+}
+
+/** Builds an `eth_simulateV1` call object preserving EIP-7702 `authorizationList` & `accessList`. */
+export function buildVictimSimCall(
+  tx: OfaPendingTxEvent,
+  options?: { readonly gasPriceHex?: string },
+): Record<string, unknown> {
+  const call: Record<string, unknown> = {
+    from: tx.from,
+    to: tx.to,
+    data: tx.data,
+    value: tx.value || "0x0",
+    gas: tx.gas || "0x1000000",
+    gasPrice: options?.gasPriceHex ?? "0x0",
+  };
+  if (tx.type) call.type = tx.type;
+  if (tx.accessList && tx.accessList.length > 0) {
+    call.accessList = tx.accessList;
+  }
+  if (tx.authorizationList && tx.authorizationList.length > 0) {
+    call.authorizationList = tx.authorizationList;
+  }
+  return call;
+}
+
+/** Builds a canonical `EthSimulateV1PrefixCall` for `EthSimulateV1Simulator` Victim-Overlay mode. */
+export function buildVictimPrefixCall(tx: OfaPendingTxEvent, nextBaseFee: bigint): EthSimulateV1PrefixCall {
+  const effGasPrice = computeVictimEffectiveGasPrice(tx, nextBaseFee);
+  return {
+    from: tx.from,
+    to: tx.to,
+    data: tx.data,
+    value: tx.value || "0x0",
+    gas: tx.gas || "0x1000000",
+    gasPrice: toHexQuantity(effGasPrice),
+    ...(tx.type ? { type: tx.type } : {}),
+    ...(tx.accessList && tx.accessList.length > 0 ? { accessList: tx.accessList } : {}),
+    ...(tx.authorizationList && tx.authorizationList.length > 0
+      ? { authorizationList: tx.authorizationList }
+      : {}),
+  };
+}
+
+function decodeBalancePair(returnData: string): { ownerBal: bigint; coinbaseBal: bigint } | null {
+  if (typeof returnData !== "string" || !/^0x[0-9a-fA-F]{128}$/.test(returnData)) return null;
+  return {
+    ownerBal: BigInt(`0x${returnData.slice(2, 66)}`),
+    coinbaseBal: BigInt(`0x${returnData.slice(66, 130)}`),
+  };
+}
+
+interface SolverTrial {
+  readonly cycleIndex: number;
+  readonly routeId: string;
+  readonly edgeIds: readonly string[];
+  readonly profitToken: string;
+  readonly amountInRaw: bigint;
+  readonly amountInWeth: bigint;
+  readonly seedAmountRaw: bigint;
+  readonly maxFlashAmount: bigint;
+  readonly executeCalldataHex: string;
+  readonly plan?: ResolvedPlan;
+  readonly item?: CompiledSolverBatchItem;
+}
+
+interface CoarseWinner {
+  readonly trial: SolverTrial;
+  readonly grossProfitRaw: bigint;
+  readonly grossProfitWeth: bigint;
+  readonly preProfitTokenBalance?: bigint;
+  readonly gasUsed: bigint;
+  readonly estNetWei: bigint;
+}
+
+export class VictimOverlayEvaluator {
+  private readonly bribeBps: bigint;
+  private readonly minNetProfitWei: bigint;
+  private readonly maxHops: number;
+  private readonly minSpreadBps: number;
+  private readonly maxCyclesToEvaluate: number;
+  private readonly coarseGridWeth: readonly bigint[];
+  private readonly evalBudgetMs: number;
+  private readonly round3bTailBudgetMs: number;
+  private readonly enableWave2Refine: boolean;
+  private readonly simRejectCache: BlockScanSimRejectCache;
+  private lastRejectCacheBlock = -1;
+
+  constructor(private readonly opts: VictimOverlayEvaluatorOptions) {
+    const bps = opts.bribeBps ?? 9500;
+    if (!Number.isInteger(bps) || bps < 0 || bps > 9999) {
+      throw new Error(`OFA bribeBps must be an integer in [0, 9999], got ${bps}`);
+    }
+    this.bribeBps = BigInt(bps);
+    this.minNetProfitWei = opts.minNetProfitWei ?? 1_000_000_000_000n; // 0.000001 ETH (+EV floor aligned with BlockScan)
+    this.maxHops = opts.maxHops ?? 4;
+    this.minSpreadBps = opts.minSpreadBps ?? 2;
+    this.maxCyclesToEvaluate = Math.max(1, Math.min(6, opts.maxCyclesToEvaluate ?? 4));
+    this.coarseGridWeth = opts.coarseGridWeth ?? DEFAULT_COARSE_GRID_WETH;
+    this.evalBudgetMs = opts.evalBudgetMs ?? 450;
+    this.round3bTailBudgetMs = Math.max(100, opts.round3bTailBudgetMs ?? DEFAULT_ROUND3B_TAIL_BUDGET_MS);
+    this.enableWave2Refine = opts.enableWave2Refine ?? true;
+    this.simRejectCache = opts.simRejectCache ?? new BlockScanSimRejectCache();
+  }
+
+  async evaluate(input: {
+    readonly tx: OfaPendingTxEvent;
+    readonly head: OfaBlockHeader;
+    readonly minedTxHashes?: ReadonlySet<string>;
+    readonly skipSenderNonceCheck?: boolean;
+    readonly signal?: AbortSignal;
+  }): Promise<OfaEvaluationReport> {
+    const startedAt = performance.now();
+    const { tx, head } = input;
+    const targetBlock = head.number + 1;
+    const nextBaseFee = nextBlockBaseFee(head) ?? head.baseFeePerGas;
+
+    if (head.number !== this.lastRejectCacheBlock) {
+      this.simRejectCache.clear();
+      this.lastRejectCacheBlock = head.number;
+    }
+
+    const deadlineAtMs = Date.now() + this.evalBudgetMs;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error("OFA eval budget exceeded")), this.evalBudgetMs);
+    const onExternalAbort = () => controller.abort(input.signal?.reason ?? new Error("external abort"));
+    input.signal?.addEventListener("abort", onExternalAbort, { once: true });
+
+    const simSource: CanonicalSource = {
+      number: head.number,
+      hash: head.hash,
+      generation: head.number,
+    };
+    const simHeader: BlockScanObservedHeader = {
+      number: head.number,
+      hash: head.hash,
+      parentHash: head.parentHash,
+      timestamp: head.timestamp,
+      baseFeePerGas: head.baseFeePerGas,
+      gasUsed: head.gasUsed,
+      gasLimit: head.gasLimit,
+      transactionHashes: [],
+    };
+
+    const deferredBackgroundWarmEdges = new Set<string>();
+    try {
+      // 0. Instant 0-RPC guards
+      if (input.minedTxHashes?.has(tx.hash)) {
+        return {
+          victimTxHash: tx.hash,
+          outcome: "already_mined_or_replaced",
+          targetBlock,
+          timingsMs: { total: performance.now() - startedAt },
+        };
+      }
+      if (this.opts.collector?.isKnownBlockRevert?.(head.number, tx)) {
+        return {
+          victimTxHash: tx.hash,
+          outcome: "known_block_revert_cached",
+          targetBlock,
+          timingsMs: { total: performance.now() - startedAt },
+        };
+      }
+      const victimMaxFee = parseHexQuantity(tx.maxFeePerGas ?? tx.gasPrice);
+      if (victimMaxFee !== null && victimMaxFee < nextBaseFee) {
+        return {
+          victimTxHash: tx.hash,
+          outcome: "max_fee_below_next_base_fee",
+          targetBlock,
+          timingsMs: { total: performance.now() - startedAt },
+        };
+      }
+      if (this.opts.routeCompiler) {
+        const ownerLow = this.opts.routeCompiler.ownerAddress.toLowerCase();
+        if (tx.from === ownerLow || tx.to === ownerLow) {
+          return {
+            victimTxHash: tx.hash,
+            outcome: "no_impacted_pools",
+            targetBlock,
+            timingsMs: { total: performance.now() - startedAt },
+          };
+        }
+      }
+
+      // 1. Round 1: Single HTTP Batch [eth_simulateV1(victim), eth_getTransactionCount(from, head.hash)]
+      const r1Start = performance.now();
+      const txNonce = parseHexQuantity(tx.nonce) ?? 0n;
+      let pendingTxsInChain: OfaPendingTxEvent[] = [tx];
+      let prefixVictimCalls: Record<string, unknown>[] = [buildVictimSimCall(tx)];
+      let chainedPriorNonce: bigint | undefined;
+
+      const runRound1 = async (calls: Record<string, unknown>[], fetchNonce: boolean) => {
+        const reqs: JsonRpcRequest[] = [
+          {
+            jsonrpc: "2.0",
+            id: 1,
+            method: "eth_simulateV1",
+            params: [
+              {
+                blockStateCalls: [
+                  {
+                    blockOverrides: {
+                      number: toHexQuantity(targetBlock),
+                      time: toHexQuantity(head.timestamp + 12),
+                      baseFeePerGas: "0x0",
+                    },
+                    calls,
+                  },
+                ],
+                validation: false,
+                traceTransfers: false,
+              },
+              { blockHash: head.hash, requireCanonical: true },
+            ],
+          },
+        ];
+        if (fetchNonce) {
+          reqs.push({
+            jsonrpc: "2.0",
+            id: 2,
+            method: "eth_getTransactionCount",
+            params: [tx.from, head.hash],
+          });
+        }
+        return this.opts.rpc.postBatch(reqs, controller.signal);
+      };
+
+      const fetchSenderNonce = input.skipSenderNonceCheck !== true;
+      let r1Res = await runRound1(prefixVictimCalls, fetchSenderNonce);
+      const simRes = r1Res[0];
+      const nonceRes = fetchSenderNonce ? r1Res[1] : undefined;
+      if (simRes?.error || nonceRes?.error) {
+        return {
+          victimTxHash: tx.hash,
+          outcome: "rpc_error",
+          targetBlock,
+          timingsMs: { total: performance.now() - startedAt, round1: performance.now() - r1Start },
+          errorMessage: simRes?.error?.message ?? nonceRes?.error?.message ?? "round1 rpc error",
+        };
+      }
+
+      const onChainNonce = fetchSenderNonce
+        ? parseHexQuantity(typeof nonceRes?.result === "string" ? nonceRes.result : undefined)
+        : null;
+      if (onChainNonce !== null) {
+        if (txNonce < onChainNonce) {
+          return {
+            victimTxHash: tx.hash,
+            outcome: "already_mined_or_replaced",
+            targetBlock,
+            onChainNonce,
+            timingsMs: { total: performance.now() - startedAt, round1: performance.now() - r1Start },
+          };
+        }
+        if (txNonce === onChainNonce + 1n) {
+          const prior = this.opts.collector?.getPendingSenderTx?.(tx.from, onChainNonce);
+          if (!prior || !prior.to) {
+            return {
+              victimTxHash: tx.hash,
+              outcome: "queued_nonce_deferred",
+              targetBlock,
+              onChainNonce,
+              timingsMs: { total: performance.now() - startedAt, round1: performance.now() - r1Start },
+            };
+          }
+          chainedPriorNonce = onChainNonce;
+          pendingTxsInChain = [prior, tx];
+          prefixVictimCalls = [buildVictimSimCall(prior), buildVictimSimCall(tx)];
+          r1Res = await runRound1(prefixVictimCalls, false);
+          if (r1Res[0]?.error) {
+            return {
+              victimTxHash: tx.hash,
+              outcome: "rpc_error",
+              targetBlock,
+              onChainNonce,
+              chainedPriorNonce,
+              timingsMs: { total: performance.now() - startedAt, round1: performance.now() - r1Start },
+              errorMessage: r1Res[0].error.message,
+            };
+          }
+        } else if (txNonce > onChainNonce + 1n) {
+          return {
+            victimTxHash: tx.hash,
+            outcome: "nonce_too_high",
+            targetBlock,
+            onChainNonce,
+            timingsMs: { total: performance.now() - startedAt, round1: performance.now() - r1Start },
+          };
+        }
+      }
+
+      const simBlocks = r1Res[0]?.result as Array<{ calls?: Array<{ status?: string; logs?: ObservedLogLike[] }> }> | undefined;
+      const simCalls = simBlocks?.[0]?.calls;
+      const allVictimCallsSucceeded =
+        Array.isArray(simCalls) &&
+        simCalls.length === prefixVictimCalls.length &&
+        simCalls.every((c) => c?.status === "0x1");
+      const victimSimCall = simCalls?.[simCalls.length - 1];
+      const round1Ms = performance.now() - r1Start;
+
+      if (!allVictimCallsSucceeded || !victimSimCall) {
+        if (chainedPriorNonce === undefined) {
+          this.opts.collector?.recordBlockRevert?.(head.number, tx);
+        }
+        return {
+          victimTxHash: tx.hash,
+          outcome: "victim_reverted",
+          targetBlock,
+          onChainNonce: onChainNonce ?? undefined,
+          chainedPriorNonce,
+          timingsMs: { total: performance.now() - startedAt, round1: round1Ms },
+        };
+      }
+
+      const victimLogs = Array.isArray(victimSimCall.logs) ? victimSimCall.logs : [];
+      const impact = this.opts.graph.classifyTouchedEdgesFromLogs(victimLogs, "victim-sim");
+      if (impact.triggeredEdgeIds.length === 0) {
+        return {
+          victimTxHash: tx.hash,
+          outcome: "no_impacted_pools",
+          targetBlock,
+          onChainNonce: onChainNonce ?? undefined,
+          chainedPriorNonce,
+          impact,
+          timingsMs: { total: performance.now() - startedAt, round1: round1Ms },
+        };
+      }
+
+      const compiler = this.opts.routeCompiler;
+      const hasSharedSimProbe = Boolean(compiler?.simulator && compiler?.compileStartupPrefixInput);
+      if (!compiler || (!hasSharedSimProbe && !compiler.compileQuoteProbeItem)) {
+        return {
+          victimTxHash: tx.hash,
+          outcome: "impacted_pools_observed_no_compiler",
+          targetBlock,
+          onChainNonce: onChainNonce ?? undefined,
+          chainedPriorNonce,
+          impact,
+          timingsMs: { total: performance.now() - startedAt, round1: round1Ms },
+        };
+      }
+
+      // Build realistic EIP-1559 effective-gas-price prefixCalls for Round 2 & Round 3
+      const ethPrefixCalls: readonly EthSimulateV1PrefixCall[] = pendingTxsInChain.map((ptx) =>
+        buildVictimPrefixCall(ptx, nextBaseFee),
+      );
+      const effectivePrefixRawCalls: Record<string, unknown>[] = pendingTxsInChain.map((ptx) =>
+        buildVictimSimCall(ptx, { gasPriceHex: toHexQuantity(computeVictimEffectiveGasPrice(ptx, nextBaseFee)) }),
+      );
+
+      // 2. Round 2: Post-victim edge quote probing via shared EthSimulateV1Simulator.simulateStartupPrefixBatch.
+      //    Deduplicate by (poolAddress, poolId, tokenIn, tokenOut) so multi-selector Curve pools (8 selectors on 1 pool)
+      //    never consume 14 slots, prioritize direct physical swap pools BEFORE oracle fan-out, and probe up to 90 edges
+      //    in parallel batches within a single RTT while deferring cold slow router-wrappers asynchronously.
+      const r2Start = performance.now();
+      const maxRound2Edges = hasSharedSimProbe
+        ? STARTUP_BATCH_MAX_ITEMS_PER_CALL * 3 // 90 edges = 3 parallel batches in 1 RTT
+        : STARTUP_BATCH_MAX_ITEMS_PER_CALL;
+      const dedupByPoolDir = (edgeIds: readonly string[]): string[] => {
+        const bestByKey = new Map<string, { eid: string; out: bigint; inp: bigint }>();
+        const order: string[] = [];
+        for (const eid of edgeIds) {
+          const e = this.opts.graph.getEdge(eid);
+          const q = this.opts.graph.getQuote(eid);
+          if (!e) {
+            if (!bestByKey.has(eid)) {
+              bestByKey.set(eid, { eid, out: 1n, inp: 1n });
+              order.push(eid);
+            }
+            continue;
+          }
+          const key = `${e.poolAddress}:${e.poolId ?? ""}:${e.tokenIn}:${e.tokenOut}`;
+          const out = q?.amountOut ?? 1n;
+          const inp = q?.amountIn ?? 1n;
+          const prev = bestByKey.get(key);
+          if (!prev) {
+            bestByKey.set(key, { eid, out, inp });
+            order.push(key);
+          } else if (out * prev.inp > prev.out * inp) {
+            bestByKey.set(key, { eid, out, inp });
+          }
+        }
+        return order.map((k) => bestByKey.get(k)!.eid);
+      };
+
+      const directPhysical = dedupByPoolDir(
+        impact.directPhysicalEdgeIds ?? impact.directTriggeredEdgeIds ?? impact.triggeredEdgeIds,
+      );
+      const directPhysicalSet = new Set<string>(directPhysical);
+      const oracleEdges = dedupByPoolDir(impact.oracleTriggeredEdgeIds).filter((id) => !directPhysicalSet.has(id));
+      const directAndOracleSet = new Set<string>([...directPhysical, ...oracleEdges]);
+      const indirectEdges = dedupByPoolDir(impact.triggeredEdgeIds.filter((id) => !directAndOracleSet.has(id)));
+
+      const fastTargetSlice: string[] = [];
+      const coldIndirectWarmQueue: string[] = [];
+      for (const eid of directPhysical) {
+        if (fastTargetSlice.length >= maxRound2Edges) break;
+        fastTargetSlice.push(eid);
+      }
+      for (const eid of oracleEdges) {
+        if (fastTargetSlice.length >= maxRound2Edges) break;
+        fastTargetSlice.push(eid);
+      }
+      const indirectCap = Math.min(maxRound2Edges, fastTargetSlice.length + 12);
+      for (const eid of indirectEdges) {
+        if (fastTargetSlice.length >= indirectCap) break;
+        if (compiler.isEdgeFastReady?.(eid) !== false) {
+          fastTargetSlice.push(eid);
+        } else if (coldIndirectWarmQueue.length < 8) {
+          coldIndirectWarmQueue.push(eid);
+        }
+      }
+      const targetSlice =
+        fastTargetSlice.length > 0
+          ? fastTargetSlice
+          : impact.triggeredEdgeIds.slice(0, Math.min(8, STARTUP_BATCH_MAX_ITEMS_PER_CALL));
+      for (const eid of coldIndirectWarmQueue) {
+        deferredBackgroundWarmEdges.add(eid);
+      }
+      if (compiler.prepareEdges) {
+        await compiler.prepareEdges(targetSlice, controller.signal);
+      }
+
+      const postVictimQuotes: OfaPostVictimEdgeQuote[] = [];
+      if (hasSharedSimProbe) {
+        const probeEdgeIds: string[] = [];
+        const probeInputs: StartupPrefixInput[] = [];
+        for (const edgeId of targetSlice) {
+          const pInput = compiler.compileStartupPrefixInput!(edgeId);
+          if (pInput) {
+            probeEdgeIds.push(edgeId);
+            probeInputs.push(pInput);
+          }
+        }
+        if (probeInputs.length === 0) {
+          return {
+            victimTxHash: tx.hash,
+            outcome: "no_probeable_edges",
+            targetBlock,
+            onChainNonce: onChainNonce ?? undefined,
+            chainedPriorNonce,
+            impact,
+            timingsMs: { total: performance.now() - startedAt, round1: round1Ms, round2: performance.now() - r2Start },
+          };
+        }
+        const simResults = await compiler.simulator!.simulateStartupPrefixBatch(
+          probeInputs,
+          {
+            source: simSource,
+            header: simHeader,
+            prefixCalls: ethPrefixCalls,
+          },
+          { signal: controller.signal, deadlineAtMs },
+        );
+        for (let i = 0; i < simResults.length; i++) {
+          const res = simResults[i]!;
+          if (res.kind !== "success" || res.receipts.length === 0) continue;
+          const last = res.receipts[res.receipts.length - 1]!;
+          if (last.amountIn > 0n && last.amountOut > 0n) {
+            postVictimQuotes.push({
+              edgeId: probeEdgeIds[i]!,
+              amountIn: last.amountIn,
+              amountOut: last.amountOut,
+            });
+          }
+        }
+      } else {
+        // Fallback path for lightweight mock unit-test compilers
+        const probeItems: Array<{ edgeId: string; item: CompiledStartupBatchItem }> = [];
+        for (const edgeId of targetSlice) {
+          const compiled = compiler.compileQuoteProbeItem!(edgeId);
+          if (compiled) probeItems.push({ edgeId, item: compiled });
+        }
+        if (probeItems.length === 0) {
+          return {
+            victimTxHash: tx.hash,
+            outcome: "no_probeable_edges",
+            targetBlock,
+            onChainNonce: onChainNonce ?? undefined,
+            chainedPriorNonce,
+            impact,
+            timingsMs: { total: performance.now() - startedAt, round1: round1Ms, round2: performance.now() - r2Start },
+          };
+        }
+        const startupBatchCalldata = encodeStartupBatchCalldata(
+          probeItems.map((p) => p.item),
+          STARTUP_BATCH_ITEM_GAS_CAP,
+        );
+        const batchRecorderCode = buildBatchRecorderCode(compiler.executorAddress, compiler.ownerAddress);
+        const r2StateOverrides: Record<string, unknown> = {
+          [compiler.ownerAddress]: {
+            balance: OWNER_SIM_BALANCE_HEX,
+            code: buildBatchProbeOwnerCode(compiler.executorAddress),
+          },
+          ...(compiler.executorRuntimeCode ? { [compiler.executorAddress]: { code: compiler.executorRuntimeCode } } : {}),
+        };
+        for (const p of probeItems) {
+          r2StateOverrides[p.item.compiled.recorder] = { code: batchRecorderCode };
+        }
+        const r2Resp = await this.opts.rpc.postSingle(
+          {
+            jsonrpc: "2.0",
+            id: 1,
+            method: "eth_simulateV1",
+            params: [
+              {
+                blockStateCalls: [
+                  {
+                    blockOverrides: {
+                      number: toHexQuantity(targetBlock),
+                      time: toHexQuantity(head.timestamp + 12),
+                      baseFeePerGas: "0x0",
+                    },
+                    stateOverrides: r2StateOverrides,
+                    calls: [
+                      ...prefixVictimCalls,
+                      {
+                        from: compiler.ownerAddress,
+                        to: compiler.ownerAddress,
+                        value: "0x0",
+                        data: startupBatchCalldata,
+                        gas: toHexQuantity(DEFAULT_BATCH_TX_GAS),
+                        gasPrice: "0x0",
+                      },
+                    ],
+                  },
+                ],
+                validation: false,
+                traceTransfers: false,
+              },
+              { blockHash: head.hash, requireCanonical: true },
+            ],
+          },
+          controller.signal,
+        );
+        if (r2Resp.error) {
+          return {
+            victimTxHash: tx.hash,
+            outcome: "rpc_error",
+            targetBlock,
+            impact,
+            timingsMs: { total: performance.now() - startedAt, round1: round1Ms, round2: performance.now() - r2Start },
+            errorMessage: r2Resp.error.message,
+          };
+        }
+        const r2Calls = (r2Resp.result as Array<{ calls?: Array<{ status?: string; returnData?: string }> }>)?.[0]?.calls;
+        const r2BatchCall = r2Calls?.[r2Calls.length - 1];
+        if (!r2BatchCall || r2BatchCall.status !== "0x1" || typeof r2BatchCall.returnData !== "string") {
+          return {
+            victimTxHash: tx.hash,
+            outcome: "no_probeable_edges",
+            targetBlock,
+            impact,
+            timingsMs: { total: performance.now() - startedAt, round1: round1Ms, round2: performance.now() - r2Start },
+          };
+        }
+        const decodedProbes = decodeStartupBatchReturnData(
+          r2BatchCall.returnData,
+          probeItems.map((p) => p.item),
+          "0x0000000000000000000000000000000000000000000000000000000000000001",
+          STARTUP_BATCH_ITEM_GAS_CAP,
+        );
+        for (let i = 0; i < decodedProbes.length; i++) {
+          const outcome = decodedProbes[i]!;
+          if (!outcome.ok || outcome.receipts.length === 0) continue;
+          const last = outcome.receipts[outcome.receipts.length - 1]!;
+          if (last.amountIn > 0n && last.amountOut > 0n) {
+            postVictimQuotes.push({
+              edgeId: probeItems[i]!.edgeId,
+              amountIn: last.amountIn,
+              amountOut: last.amountOut,
+            });
+          }
+        }
+      }
+      const round2Ms = performance.now() - r2Start;
+
+      // 3. CPU Lock-Free Read-Only Rust Overlay Enumeration (< 2ms, ALL 212 verified flashloan tokens)
+      const fundingTokens =
+        compiler.supportedFundingTokens && compiler.supportedFundingTokens.length > 0
+          ? compiler.supportedFundingTokens
+          : this.opts.graph.getDefaultFundingTokens();
+      const remainingBeforeEnumMs = Math.max(25, this.evalBudgetMs - (performance.now() - startedAt));
+      const enumBudgetMs = Math.min(60, Math.max(25, Math.floor(remainingBeforeEnumMs / 3)));
+      const enumRes = this.opts.graph.enumerateWithPostVictimOverlay(postVictimQuotes, {
+        fundingTokens,
+        maxHops: this.maxHops,
+        minSpreadBps: this.minSpreadBps,
+        maxCandidates: Math.max(8, this.maxCyclesToEvaluate * 2),
+        deadlineAtMs: Date.now() + enumBudgetMs,
+      });
+      if (enumRes.candidates.length === 0) {
+        return {
+          victimTxHash: tx.hash,
+          outcome: "no_overlay_cycles",
+          targetBlock,
+          impact,
+          probedEdgesCount: postVictimQuotes.length,
+          overlayCandidatesCount: 0,
+          timingsMs: {
+            total: performance.now() - startedAt,
+            round1: round1Ms,
+            round2: round2Ms,
+            enumerate: enumRes.elapsedMs,
+          },
+        };
+      }
+
+      // Deduplicate enumerated candidates by canonical pool-set fingerprint to Top-4 distinct cycles (NO early break!).
+      // Direct-0rpc pools always have isEdgeFastReady=true; only unprepared slow multi-RPC wrapper cycles (0x5c38449e)
+      // are deferred behind fast cycles and warmed asynchronously after evaluate() completes.
+      const fastDistinctCycles: OfaOverlayCycleCandidate[] = [];
+      const slowWrapperCycles: OfaOverlayCycleCandidate[] = [];
+      const seenPoolSets = new Set<string>();
+      const impactedInstances = new Set<string>(
+        impact.triggeredEdgeIds.map((id) => this.opts.graph.getEdge(id)?.instanceKey ?? id),
+      );
+      for (const cand of enumRes.candidates) {
+        const poolSetKey = cand.edgeIds
+          .map((id) => this.opts.graph.getEdge(id)?.instanceKey ?? id)
+          .sort()
+          .join("|");
+        if (seenPoolSets.has(poolSetKey)) continue;
+        seenPoolSets.add(poolSetKey);
+        const allFast =
+          !compiler.isEdgeFastReady || cand.edgeIds.every((eid) => compiler.isEdgeFastReady!(eid));
+        if (allFast) {
+          fastDistinctCycles.push(cand);
+        } else {
+          slowWrapperCycles.push(cand);
+        }
+        if (fastDistinctCycles.length >= this.maxCyclesToEvaluate) break;
+      }
+      for (const c of slowWrapperCycles.slice(0, 2)) {
+        for (const eid of c.edgeIds) deferredBackgroundWarmEdges.add(eid);
+      }
+      const distinctCycles: OfaOverlayCycleCandidate[] = (
+        fastDistinctCycles.length > 0 ? fastDistinctCycles : slowWrapperCycles
+      ).slice(0, this.maxCyclesToEvaluate);
+
+      // 4. Round 3a: Multi-Candidate Parallel Coarse Grid across ALL Top-4 distinct cycles
+      const r3aStart = performance.now();
+      const nativeSweep =
+        compiler.nativeCoinbaseSweepSupported ?? supportsBotVmNativeCoinbaseSweep(compiler.executorRuntimeCode);
+      const fastV3Sweep =
+        compiler.fastV3SweepSupported ?? supportsBotVmV3FastOpcodes(compiler.executorRuntimeCode);
+
+      const coarseTrials: SolverTrial[] = [];
+      const cycleRawGridByIndex = new Map<number, bigint[]>();
+      let cyclesTested = 0;
+
+      // Pre-prepare all distinct cycle edges in a single batch call before compiling grid trials.
+      if (compiler.prepareEdges) {
+        const allCycleEdges = new Set<string>();
+        for (const c of distinctCycles) {
+          for (const eid of c.edgeIds) allCycleEdges.add(eid);
+        }
+        await compiler.prepareEdges([...allCycleEdges], controller.signal);
+      }
+
+      for (let cIdx = 0; cIdx < distinctCycles.length; cIdx++) {
+        const candidateCycle = distinctCycles[cIdx]!;
+        const rotations = compiler.resolveCycleFlashRotations
+          ? compiler.resolveCycleFlashRotations(candidateCycle.edgeIds, 2)
+          : (() => {
+              const single = compiler.resolveCycleFlashRotation?.(candidateCycle.edgeIds);
+              return single
+                ? [
+                    {
+                      rotatedEdgeIds: single.rotatedEdgeIds,
+                      flashToken: single.flashToken,
+                      maxFlashAmount: single.maxFlashAmount ?? 0n,
+                      maxFlashAmountWeth: single.maxFlashAmountWeth ?? 0n,
+                    },
+                  ]
+                : [
+                    {
+                      rotatedEdgeIds: candidateCycle.edgeIds,
+                      flashToken: ADDR.WETH,
+                      maxFlashAmount: 0n,
+                      maxFlashAmountWeth: 0n,
+                    },
+                  ];
+            })();
+        if (rotations.length === 0) continue;
+
+        // Pick primary rotation (WETH first when available, else deepest non-conflicting flashloan pool).
+        const primaryRot = rotations[0]!;
+        const cycleEdgeIds = primaryRot.rotatedEdgeIds;
+        const flashToken = primaryRot.flashToken;
+        const routeId = cycleEdgeIds.join("->");
+        const touchesImpactedPool = cycleEdgeIds.some((id) =>
+          impactedInstances.has(this.opts.graph.getEdge(id)?.instanceKey ?? id),
+        );
+        if (!touchesImpactedPool && this.simRejectCache.has(routeId)) {
+          continue;
+        }
+
+        const leavesStanding = cycleEdgeIds.some((id) => this.opts.graph.getEdge(id)?.leavesStandingPosition === true);
+        if (
+          standingPositionSafetyReject({
+            victimTxHash: tx.hash,
+            backrunCalldata: "0x",
+            targetBlock,
+            expectedProfit: 1n,
+            safety: { leavesStandingPosition: leavesStanding, authorized: false },
+          })
+        ) {
+          continue;
+        }
+
+        const seenAmountsRaw = new Set<bigint>();
+        const cycleTrials: SolverTrial[] = [];
+        for (const wethAmt of this.coarseGridWeth) {
+          let amountInRaw =
+            flashToken.toLowerCase() === WETH_LOWER
+              ? wethAmt
+              : (this.opts.graph.wethToTokenAmount(flashToken, wethAmt) ?? 0n);
+          if (amountInRaw <= 0n) continue;
+          if (primaryRot.maxFlashAmount > 0n && amountInRaw > primaryRot.maxFlashAmount) {
+            amountInRaw = primaryRot.maxFlashAmount;
+          }
+          if (seenAmountsRaw.has(amountInRaw)) continue;
+          seenAmountsRaw.add(amountInRaw);
+
+          const effectiveWethAmt =
+            flashToken.toLowerCase() === WETH_LOWER
+              ? amountInRaw
+              : (this.opts.graph.valueTokenInWeth(flashToken, amountInRaw) ?? wethAmt);
+
+          const compiled = compiler.compileCycleExecution({
+            edgeIds: cycleEdgeIds,
+            amountInWeth: effectiveWethAmt,
+            amountIn: amountInRaw,
+            sourceBlock: head.number,
+            sourceBlockHash: head.hash,
+            alreadyRotated: Boolean(compiler.resolveCycleFlashRotations),
+          });
+          if (!compiled) continue;
+          if (compiled.leavesStandingPosition) continue;
+
+          const item = compiler.simulator
+            ? undefined
+            : (buildSolverBatchItem(compiled.profitToken, compiled.executeCalldataHex) ?? undefined);
+          if (!compiler.simulator && !item) continue;
+
+          cycleTrials.push({
+            cycleIndex: cIdx,
+            routeId,
+            edgeIds: compiled.rotatedEdgeIds ?? cycleEdgeIds,
+            profitToken: compiled.profitToken,
+            amountInRaw,
+            amountInWeth: effectiveWethAmt,
+            seedAmountRaw: 0n,
+            maxFlashAmount: compiled.maxFlashAmount ?? primaryRot.maxFlashAmount,
+            executeCalldataHex: compiled.executeCalldataHex,
+            ...(compiled.plan ? { plan: compiled.plan } : {}),
+            ...(item ? { item } : {}),
+          });
+        }
+
+        if (cycleTrials.length > 0) {
+          cyclesTested++;
+          const sortedRaw = cycleTrials.map((t) => t.amountInRaw).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+          const seedRaw = sortedRaw[0]!;
+          cycleRawGridByIndex.set(cIdx, sortedRaw);
+          for (const ct of cycleTrials) {
+            coarseTrials.push({ ...ct, seedAmountRaw: seedRaw });
+          }
+          // CRITICAL: DO NOT break here — evaluate ALL Top-4 distinct candidate cycles in parallel!
+        }
+      }
+
+      if (coarseTrials.length === 0) {
+        return {
+          victimTxHash: tx.hash,
+          outcome: "no_profitable_amount",
+          targetBlock,
+          impact,
+          probedEdgesCount: postVictimQuotes.length,
+          overlayCandidatesCount: enumRes.candidates.length,
+          topCandidates: distinctCycles,
+          diagnostics: {
+            cyclesTested,
+            trialsSimulated: 0,
+            bestGrossWeth: 0n,
+            bestGasUsed: 0n,
+          },
+          timingsMs: {
+            total: performance.now() - startedAt,
+            round1: round1Ms,
+            round2: round2Ms,
+            enumerate: enumRes.elapsedMs,
+            round3a: performance.now() - r3aStart,
+          },
+        };
+      }
+
+      const runSolverTrials = async (
+        trials: readonly SolverTrial[],
+        control: { readonly signal: AbortSignal; readonly deadlineAtMs: number } = {
+          signal: controller.signal,
+          deadlineAtMs,
+        },
+      ): Promise<{
+        readonly winners: CoarseWinner[];
+        readonly highestGrossWeth: bigint;
+        readonly highestGrossGasUsed: bigint;
+        readonly highestGrossToken?: string;
+      }> => {
+        const winners: CoarseWinner[] = [];
+        let highestGrossWeth = 0n;
+        let highestGrossGasUsed = 0n;
+        let highestGrossToken: string | undefined;
+
+        const scoreSimOutcome = (
+          trial: SolverTrial,
+          grossRaw: bigint,
+          gasUsed: bigint,
+          preBalance?: bigint,
+          simForRejectCache?: SimulationResult,
+        ) => {
+          if (simForRejectCache && trial.seedAmountRaw > 0n && trial.amountInRaw === trial.seedAmountRaw) {
+            const touchesVictim = trial.edgeIds.some((id) =>
+              impactedInstances.has(this.opts.graph.getEdge(id)?.instanceKey ?? id),
+            );
+            if (!touchesVictim) {
+              this.simRejectCache.record(trial.routeId, simForRejectCache, {
+                amount: trial.amountInRaw,
+                p: trial.seedAmountRaw,
+              });
+            }
+          }
+          if (grossRaw <= 0n) return;
+          const isWeth = trial.profitToken.toLowerCase() === WETH_LOWER;
+          const grossWeth = isWeth
+            ? grossRaw
+            : this.opts.graph.valueTokenInWeth(trial.profitToken, grossRaw);
+          if (grossWeth === null || grossWeth <= 0n) return;
+          if (grossWeth > highestGrossWeth) {
+            highestGrossWeth = grossWeth;
+            highestGrossGasUsed = gasUsed;
+            highestGrossToken = trial.profitToken;
+          }
+          const useFast = isWeth && canUseFastV3WethSweep(fastV3Sweep, preBalance, grossWeth);
+          const sweepGas = isWeth ? resolveCoinbaseSweepGasOverhead(nativeSweep, useFast) : 0n;
+          const gasLowerBound = minPostRefundGasUnits(gasUsed) + sweepGas;
+          const estNet = grossWeth - gasLowerBound * nextBaseFee;
+          winners.push({
+            trial,
+            grossProfitRaw: grossRaw,
+            grossProfitWeth: grossWeth,
+            ...(preBalance !== undefined ? { preProfitTokenBalance: preBalance } : {}),
+            gasUsed,
+            estNetWei: estNet,
+          });
+        };
+
+        const canUseSharedBatch = Boolean(compiler.simulator && trials.every((t) => t.plan !== undefined));
+        if (canUseSharedBatch) {
+          const simResults = await compiler.simulator!.simulateBatch(
+            trials.map((t) => t.plan!),
+            {
+              source: simSource,
+              header: simHeader,
+              captureAmountEvidence: true,
+              prefixCalls: ethPrefixCalls,
+              signal: control.signal,
+              deadlineAtMs: control.deadlineAtMs,
+            },
+          );
+          for (let i = 0; i < simResults.length; i++) {
+            const r = simResults[i]!;
+            const trial = trials[i]!;
+            scoreSimOutcome(
+              trial,
+              r.success ? r.grossProfit : 0n,
+              r.gasUsed,
+              r.preProfitTokenBalance,
+              r,
+            );
+          }
+        } else {
+          // Chunk into <= SOLVER_BATCH_MAX_ITEMS_PER_CALL (4) items per call to prevent 1.6M assembly early-stop truncation!
+          const chunks: SolverTrial[][] = [];
+          for (let i = 0; i < trials.length; i += SOLVER_BATCH_MAX_ITEMS_PER_CALL) {
+            chunks.push(trials.slice(i, i + SOLVER_BATCH_MAX_ITEMS_PER_CALL));
+          }
+          await Promise.all(
+            chunks.map(async (chunk) => {
+              const batchCalldata = encodeSolverBatchCalldata(
+                chunk.map((t) => t.item!),
+                SOLVER_BATCH_ITEM_GAS_CAP,
+              );
+              const resp = await this.opts.rpc.postSingle(
+                {
+                  jsonrpc: "2.0",
+                  id: 1,
+                  method: "eth_simulateV1",
+                  params: [
+                    {
+                      blockStateCalls: [
+                        {
+                          blockOverrides: {
+                            number: toHexQuantity(targetBlock),
+                            time: toHexQuantity(head.timestamp + 12),
+                            baseFeePerGas: "0x0",
+                            feeRecipient: OFA_COINBASE_SENTINEL,
+                          },
+                          stateOverrides: {
+                            [compiler.ownerAddress]: {
+                              balance: OWNER_SIM_BALANCE_HEX,
+                              code: buildSolverBatchOwnerCode(compiler.executorAddress),
+                            },
+                            ...(compiler.executorRuntimeCode
+                              ? { [compiler.executorAddress]: { code: compiler.executorRuntimeCode } }
+                              : {}),
+                          },
+                          calls: [
+                            ...prefixVictimCalls,
+                            {
+                              from: compiler.ownerAddress,
+                              to: compiler.ownerAddress,
+                              value: "0x0",
+                              data: batchCalldata,
+                              gas: toHexQuantity(DEFAULT_BATCH_TX_GAS),
+                              gasPrice: "0x0",
+                            },
+                          ],
+                        },
+                      ],
+                      validation: false,
+                      traceTransfers: false,
+                    },
+                    { blockHash: head.hash, requireCanonical: true },
+                  ],
+                },
+                control.signal,
+              );
+              if (resp.error) throw new Error(resp.error.message ?? "solver batch rpc error");
+              const calls = (resp.result as Array<{ calls?: Array<{ status?: string; returnData?: string }> }>)?.[0]?.calls;
+              const batchCall = calls?.[calls.length - 1];
+              if (!batchCall || batchCall.status !== "0x1" || typeof batchCall.returnData !== "string") return;
+              const decoded = decodeSolverBatchReturnData(
+                batchCall.returnData,
+                chunk.length,
+                SOLVER_BATCH_ITEM_GAS_CAP,
+              );
+              for (let i = 0; i < decoded.length; i++) {
+                const d = decoded[i]!;
+                if (d.status !== "success") continue;
+                const grossRaw = d.postBalance > d.preBalance ? d.postBalance - d.preBalance : 0n;
+                scoreSimOutcome(chunk[i]!, grossRaw, d.gasUsed, d.preBalance);
+              }
+            }),
+          );
+        }
+
+        winners.sort((a, b) => {
+          const aPos = a.estNetWei > 0n;
+          const bPos = b.estNetWei > 0n;
+          if (aPos !== bPos) return aPos ? -1 : 1;
+          if (aPos) {
+            if (b.estNetWei !== a.estNetWei) return b.estNetWei > a.estNetWei ? 1 : -1;
+            return b.grossProfitWeth > a.grossProfitWeth ? 1 : b.grossProfitWeth < a.grossProfitWeth ? -1 : 0;
+          }
+          if (b.grossProfitWeth !== a.grossProfitWeth) return b.grossProfitWeth > a.grossProfitWeth ? 1 : -1;
+          return b.estNetWei > a.estNetWei ? 1 : b.estNetWei < a.estNetWei ? -1 : 0;
+        });
+        return { winners, highestGrossWeth, highestGrossGasUsed, highestGrossToken };
+      };
+
+      const coarseBatchRes = await runSolverTrials(coarseTrials);
+      const round3aMs = performance.now() - r3aStart;
+      const bestCoarse = coarseBatchRes.winners[0];
+
+      // Zero-guesswork physical admission floor (60k gas): never guess how much gas lowering
+      // will save — every candidate above bare physical tx gas enters Round 3b for actual
+      // BotVM v3 lowering and is judged purely by its real measured lowered `gasUsed`.
+      const physicalGasFloorWei = MIN_PHYSICAL_ARB_GAS_FLOOR * nextBaseFee;
+      if (!bestCoarse || bestCoarse.grossProfitWeth <= physicalGasFloorWei) {
+        return {
+          victimTxHash: tx.hash,
+          outcome: "no_profitable_amount",
+          targetBlock,
+          impact,
+          probedEdgesCount: postVictimQuotes.length,
+          overlayCandidatesCount: enumRes.candidates.length,
+          topCandidates: distinctCycles,
+          diagnostics: {
+            cyclesTested,
+            trialsSimulated: coarseTrials.length,
+            bestGrossWeth: coarseBatchRes.highestGrossWeth,
+            bestGasUsed: coarseBatchRes.highestGrossGasUsed,
+            ...(coarseBatchRes.highestGrossToken ? { flashToken: coarseBatchRes.highestGrossToken } : {}),
+          },
+          timingsMs: {
+            total: performance.now() - startedAt,
+            round1: round1Ms,
+            round2: round2Ms,
+            enumerate: enumRes.elapsedMs,
+            round3a: round3aMs,
+          },
+        };
+      }
+
+      // 5. Round 3b: Unified Final Verification + Dual-Track Early Wave 1 + BotVM v3 Lowering / Rescue + Wave 2 Refine
+      const r3bStart = performance.now();
+      const replacementUuid = `${tx.hash}:${targetBlock}`;
+      const effectiveWalletBalance =
+        this.opts.getOwnerAvailableEthWei?.() ?? VIRTUAL_DRYRUN_WALLET_BALANCE_WEI;
+
+      const buildEvaluatedWaveFromSimResult = (
+        trial: SolverTrial,
+        sim: SimulationResult,
+        waveNum: 1 | 2,
+        loweringReceipt?: StaticLoweringSimReceipt,
+      ): OfaEvaluatedWave | { readonly failedOutcome: OfaEvaluationOutcome } => {
+        if (!sim.success || sim.grossProfit <= 0n || sim.gasUsed <= 0n) {
+          return { failedOutcome: "final_verification_failed" };
+        }
+        const profitToken = trial.profitToken;
+        const isWethProfit = profitToken.toLowerCase() === WETH_LOWER;
+
+        if (isWethProfit) {
+          const grossWeth = sim.grossProfit;
+          const useFast0x12 = canUseFastV3WethSweep(fastV3Sweep, sim.preProfitTokenBalance, grossWeth);
+          const sweepOverhead = resolveCoinbaseSweepGasOverhead(nativeSweep, useFast0x12);
+          const totalGasUsed = sim.gasUsed + sweepOverhead;
+          const baseGasCost = totalGasUsed * nextBaseFee;
+          if (grossWeth <= baseGasCost + this.minNetProfitWei) {
+            return { failedOutcome: "net_profit_below_threshold" };
+          }
+          const distributable = grossWeth - baseGasCost;
+          const coinbaseBidWei = (distributable * this.bribeBps) / 10_000n;
+          const netProfitWei = grossWeth - baseGasCost - coinbaseBidWei;
+          if (netProfitWei < this.minNetProfitWei) {
+            return { failedOutcome: "net_profit_below_threshold" };
+          }
+          try {
+            computeSubmissionFees({
+              measuredGasUsed: totalGasUsed,
+              targetBaseFee: nextBaseFee,
+              bribeWei: coinbaseBidWei,
+              walletBalance: effectiveWalletBalance,
+              basis: "measured-gas",
+              paymentMode: "coinbase-transfer",
+              expectedProfitEth: grossWeth,
+            });
+          } catch {
+            return { failedOutcome: "net_profit_below_threshold" };
+          }
+          const optimalSweep = buildOptimalWethSweepCalldata({
+            executeCalldataHex: sim.calldata,
+            botvmAddress: compiler.executorAddress,
+            ownerAddress: compiler.ownerAddress,
+            grossProfitWeth: grossWeth,
+            bribeWei: coinbaseBidWei,
+            preWethBalance: sim.preProfitTokenBalance,
+            nativeSweepSupported: nativeSweep,
+            fastV3SweepSupported: fastV3Sweep,
+          });
+          return {
+            wave: waveNum,
+            victimTxHash: tx.hash,
+            targetBlock,
+            replacementUuid,
+            edgeIds: trial.edgeIds,
+            amountInWeth: trial.amountInWeth,
+            profitToken: ADDR.WETH,
+            expectedGrossProfitRaw: grossWeth,
+            bribeMode: "coinbase-transfer",
+            maxPriorityFeePerGas: 0n,
+            fastV3SweepSupported: fastV3Sweep,
+            ...(sim.preProfitTokenBalance !== undefined ? { preWethBalance: sim.preProfitTokenBalance } : {}),
+            sweepMode: optimalSweep.mode,
+            ...(loweringReceipt
+              ? { loweredMode: loweringReceipt.mode, loweredSavedGas: loweringReceipt.savedGas }
+              : {}),
+            executeCalldataHex: sim.calldata,
+            sweepCalldataHex: optimalSweep.calldataHex,
+            expectedGrossProfitWeth: grossWeth,
+            expectedBaseGasCostWei: baseGasCost,
+            coinbaseBidWei,
+            expectedNetProfitWei: netProfitWei,
+            gasUsed: totalGasUsed,
+            nextBaseFeePerGas: nextBaseFee,
+            evalMs: performance.now() - startedAt,
+          };
+        }
+
+        // Non-WETH flashloan profit token: compute exact fees via shared computeSubmissionFees
+        const grossWeth = this.opts.graph.valueTokenInWeth(profitToken, sim.grossProfit);
+        if (grossWeth === null || grossWeth <= 0n) {
+          return { failedOutcome: "final_verification_failed" };
+        }
+        const totalGasUsed = sim.gasUsed;
+        const baseGasCost = totalGasUsed * nextBaseFee;
+        if (grossWeth <= baseGasCost + this.minNetProfitWei) {
+          return { failedOutcome: "net_profit_below_threshold" };
+        }
+        const distributable = grossWeth - baseGasCost;
+        const desiredBidWei = (distributable * this.bribeBps) / 10_000n;
+        let fees: ReturnType<typeof computeSubmissionFees>;
+        try {
+          fees = computeSubmissionFees({
+            measuredGasUsed: totalGasUsed,
+            targetBaseFee: nextBaseFee,
+            bribeWei: desiredBidWei,
+            walletBalance: effectiveWalletBalance,
+            basis: "measured-gas",
+            paymentMode: "gas-priority-fee",
+            expectedProfitEth: grossWeth,
+          });
+        } catch {
+          return { failedOutcome: "net_profit_below_threshold" };
+        }
+        const coinbaseBidWei = fees.estimatedBribeWei;
+        const netProfitWei = grossWeth - baseGasCost - coinbaseBidWei;
+        if (coinbaseBidWei <= 0n || netProfitWei < this.minNetProfitWei) {
+          return { failedOutcome: "net_profit_below_threshold" };
+        }
+        return {
+          wave: waveNum,
+          victimTxHash: tx.hash,
+          targetBlock,
+          replacementUuid,
+          edgeIds: trial.edgeIds,
+          amountInWeth: trial.amountInWeth,
+          profitToken,
+          expectedGrossProfitRaw: sim.grossProfit,
+          bribeMode: "gas-priority-fee",
+          maxPriorityFeePerGas: fees.priorityFee,
+          fastV3SweepSupported: fastV3Sweep,
+          ...(loweringReceipt
+            ? { loweredMode: loweringReceipt.mode, loweredSavedGas: loweringReceipt.savedGas }
+            : {}),
+          executeCalldataHex: sim.calldata,
+          sweepCalldataHex: sim.calldata,
+          expectedGrossProfitWeth: grossWeth,
+          expectedBaseGasCostWei: baseGasCost,
+          coinbaseBidWei,
+          expectedNetProfitWei: netProfitWei,
+          gasUsed: totalGasUsed,
+          nextBaseFeePerGas: nextBaseFee,
+          evalMs: performance.now() - startedAt,
+        };
+      };
+
+      // Mock fallback verifier (used ONLY when unit-test mock compiler lacks EthSimulateV1Simulator)
+      const verifyMockFallbackWave = async (
+        candidate: CoarseWinner,
+        wave: 1 | 2,
+      ): Promise<OfaEvaluatedWave | { readonly failedOutcome: OfaEvaluationOutcome }> => {
+        const profitToken = candidate.trial.profitToken;
+        const isWethProfit = profitToken.toLowerCase() === WETH_LOWER;
+        const useFast0x12 =
+          isWethProfit &&
+          canUseFastV3WethSweep(fastV3Sweep, candidate.preProfitTokenBalance, candidate.grossProfitWeth);
+        const sweepGasOverhead = isWethProfit
+          ? resolveCoinbaseSweepGasOverhead(nativeSweep, useFast0x12)
+          : 0n;
+        const estGasUnits = candidate.gasUsed + sweepGasOverhead + 21_000n;
+        const estBaseCost = estGasUnits * nextBaseFee;
+        if (candidate.grossProfitWeth <= estBaseCost + this.minNetProfitWei) {
+          return { failedOutcome: "net_profit_below_threshold" };
+        }
+        const distributable = candidate.grossProfitWeth - estBaseCost;
+        let coinbaseBidWei = (distributable * this.bribeBps) / 10_000n;
+
+        const observerCode = buildBalancePairObserverCode(compiler.ownerAddress, OFA_COINBASE_SENTINEL);
+        const obsCall = {
+          from: BALANCE_PAIR_SENDER,
+          to: BALANCE_PAIR_OBSERVER,
+          value: "0x0",
+          data: "0x",
+          gas: "0x30000",
+          gasPrice: "0x0",
+        };
+
+        if (isWethProfit) {
+          const sweep = buildOptimalWethSweepCalldata({
+            executeCalldataHex: candidate.trial.executeCalldataHex,
+            botvmAddress: compiler.executorAddress,
+            ownerAddress: compiler.ownerAddress,
+            grossProfitWeth: candidate.grossProfitWeth,
+            bribeWei: coinbaseBidWei,
+            preWethBalance: candidate.preProfitTokenBalance,
+            nativeSweepSupported: nativeSweep,
+            fastV3SweepSupported: fastV3Sweep,
+            useRawEntry: compiler.preferRawEntry,
+          });
+          const finalResp = await this.opts.rpc.postSingle(
+            {
+              jsonrpc: "2.0",
+              id: 1,
+              method: "eth_simulateV1",
+              params: [
+                {
+                  blockStateCalls: [
+                    {
+                      blockOverrides: {
+                        number: toHexQuantity(targetBlock),
+                        time: toHexQuantity(head.timestamp + 12),
+                        baseFeePerGas: toHexQuantity(nextBaseFee),
+                        feeRecipient: OFA_COINBASE_SENTINEL,
+                      },
+                      stateOverrides: {
+                        [compiler.ownerAddress]: { balance: OWNER_SIM_BALANCE_HEX },
+                        [BALANCE_PAIR_OBSERVER]: { code: observerCode },
+                        ...(compiler.executorRuntimeCode
+                          ? { [compiler.executorAddress]: { code: compiler.executorRuntimeCode } }
+                          : {}),
+                      },
+                      calls: [
+                        ...effectivePrefixRawCalls,
+                        obsCall,
+                        {
+                          from: compiler.ownerAddress,
+                          to: compiler.executorAddress,
+                          value: "0x0",
+                          data: sweep.calldataHex,
+                          gas: toHexQuantity(DEFAULT_BOT_TX_GAS),
+                          gasPrice: toHexQuantity(nextBaseFee),
+                        },
+                        obsCall,
+                      ],
+                    },
+                  ],
+                  validation: false,
+                  traceTransfers: false,
+                },
+                { blockHash: head.hash, requireCanonical: true },
+              ],
+            },
+            controller.signal,
+          );
+          if (finalResp.error) return { failedOutcome: "final_verification_failed" };
+          const fCalls = (
+            finalResp.result as Array<{ calls?: Array<{ status?: string; returnData?: string; gasUsed?: string }> }>
+          )?.[0]?.calls;
+          if (!fCalls || fCalls.length < effectivePrefixRawCalls.length + 3) {
+            return { failedOutcome: "final_verification_failed" };
+          }
+          const preCall = fCalls[effectivePrefixRawCalls.length]!;
+          const botCall = fCalls[effectivePrefixRawCalls.length + 1]!;
+          const postCall = fCalls[effectivePrefixRawCalls.length + 2]!;
+          if (preCall.status !== "0x1" || botCall.status !== "0x1" || postCall.status !== "0x1") {
+            return { failedOutcome: "final_verification_failed" };
+          }
+          const preBal = decodeBalancePair(preCall.returnData ?? "");
+          const postBal = decodeBalancePair(postCall.returnData ?? "");
+          const actualGasUsed = parseHexQuantity(botCall.gasUsed);
+          if (!preBal || !postBal || actualGasUsed === null || actualGasUsed <= 0n) {
+            return { failedOutcome: "final_verification_failed" };
+          }
+          const actualCoinbaseDelta = postBal.coinbaseBal - preBal.coinbaseBal;
+          if (actualCoinbaseDelta !== coinbaseBidWei) {
+            return { failedOutcome: "final_verification_failed" };
+          }
+          const actualBaseGasCost = actualGasUsed * nextBaseFee;
+          const actualOwnerNetDelta = postBal.ownerBal - preBal.ownerBal;
+          const expectedOwnerNet = candidate.grossProfitWeth - coinbaseBidWei - actualBaseGasCost;
+          if (actualOwnerNetDelta < expectedOwnerNet || actualOwnerNetDelta < this.minNetProfitWei) {
+            return { failedOutcome: "net_profit_below_threshold" };
+          }
+          return {
+            wave,
+            victimTxHash: tx.hash,
+            targetBlock,
+            replacementUuid,
+            edgeIds: candidate.trial.edgeIds,
+            amountInWeth: candidate.trial.amountInWeth,
+            profitToken: ADDR.WETH,
+            expectedGrossProfitRaw: candidate.grossProfitRaw,
+            bribeMode: "coinbase-transfer",
+            maxPriorityFeePerGas: 0n,
+            fastV3SweepSupported: fastV3Sweep,
+            ...(candidate.preProfitTokenBalance !== undefined
+              ? { preWethBalance: candidate.preProfitTokenBalance }
+              : {}),
+            sweepMode: sweep.mode,
+            executeCalldataHex: candidate.trial.executeCalldataHex,
+            sweepCalldataHex: sweep.calldataHex,
+            expectedGrossProfitWeth: candidate.grossProfitWeth,
+            expectedBaseGasCostWei: actualBaseGasCost,
+            coinbaseBidWei,
+            expectedNetProfitWei: actualOwnerNetDelta,
+            gasUsed: actualGasUsed,
+            nextBaseFeePerGas: nextBaseFee,
+            evalMs: performance.now() - startedAt,
+          };
+        }
+
+        let fees: ReturnType<typeof computeSubmissionFees>;
+        try {
+          fees = computeSubmissionFees({
+            measuredGasUsed: estGasUnits,
+            targetBaseFee: nextBaseFee,
+            bribeWei: coinbaseBidWei,
+            walletBalance: effectiveWalletBalance,
+            basis: "measured-gas",
+            paymentMode: "gas-priority-fee",
+            expectedProfitEth: candidate.grossProfitWeth,
+          });
+        } catch {
+          return { failedOutcome: "net_profit_below_threshold" };
+        }
+        coinbaseBidWei = fees.estimatedBribeWei;
+        const priorityFeePerGas = fees.priorityFee;
+        if (priorityFeePerGas <= 0n) {
+          return { failedOutcome: "net_profit_below_threshold" };
+        }
+        const balOfCalldata =
+          "0x70a08231" + compiler.executorAddress.toLowerCase().replace(/^0x/, "").padStart(64, "0");
+        const tokBalCall = {
+          from: BALANCE_PAIR_SENDER,
+          to: profitToken,
+          value: "0x0",
+          data: balOfCalldata,
+          gas: "0x30000",
+          gasPrice: "0x0",
+        };
+        const finalResp = await this.opts.rpc.postSingle(
+          {
+            jsonrpc: "2.0",
+            id: 1,
+            method: "eth_simulateV1",
+            params: [
+              {
+                blockStateCalls: [
+                  {
+                    blockOverrides: {
+                      number: toHexQuantity(targetBlock),
+                      time: toHexQuantity(head.timestamp + 12),
+                      baseFeePerGas: toHexQuantity(nextBaseFee),
+                      feeRecipient: OFA_COINBASE_SENTINEL,
+                    },
+                    stateOverrides: {
+                      [compiler.ownerAddress]: { balance: OWNER_SIM_BALANCE_HEX },
+                      [BALANCE_PAIR_OBSERVER]: { code: observerCode },
+                      ...(compiler.executorRuntimeCode
+                        ? { [compiler.executorAddress]: { code: compiler.executorRuntimeCode } }
+                        : {}),
+                    },
+                    calls: [
+                      ...effectivePrefixRawCalls,
+                      obsCall,
+                      tokBalCall,
+                      {
+                        from: compiler.ownerAddress,
+                        to: compiler.executorAddress,
+                        value: "0x0",
+                        data: candidate.trial.executeCalldataHex,
+                        gas: toHexQuantity(DEFAULT_BOT_TX_GAS),
+                        maxFeePerGas: toHexQuantity(nextBaseFee + priorityFeePerGas),
+                        maxPriorityFeePerGas: toHexQuantity(priorityFeePerGas),
+                      },
+                      obsCall,
+                      tokBalCall,
+                    ],
+                  },
+                ],
+                validation: false,
+                traceTransfers: false,
+              },
+              { blockHash: head.hash, requireCanonical: true },
+            ],
+          },
+          controller.signal,
+        );
+        if (finalResp.error) return { failedOutcome: "final_verification_failed" };
+        const fCalls = (
+          finalResp.result as Array<{ calls?: Array<{ status?: string; returnData?: string; gasUsed?: string }> }>
+        )?.[0]?.calls;
+        if (!fCalls || fCalls.length < effectivePrefixRawCalls.length + 5) {
+          return { failedOutcome: "final_verification_failed" };
+        }
+        const preObs = fCalls[effectivePrefixRawCalls.length]!;
+        const preTok = fCalls[effectivePrefixRawCalls.length + 1]!;
+        const botCall = fCalls[effectivePrefixRawCalls.length + 2]!;
+        const postObs = fCalls[effectivePrefixRawCalls.length + 3]!;
+        const postTok = fCalls[effectivePrefixRawCalls.length + 4]!;
+        if (
+          preObs.status !== "0x1" ||
+          preTok.status !== "0x1" ||
+          botCall.status !== "0x1" ||
+          postObs.status !== "0x1" ||
+          postTok.status !== "0x1"
+        ) {
+          return { failedOutcome: "final_verification_failed" };
+        }
+        const preBal = decodeBalancePair(preObs.returnData ?? "");
+        const postBal = decodeBalancePair(postObs.returnData ?? "");
+        const preTokBal = parseHexQuantity(preTok.returnData);
+        const postTokBal = parseHexQuantity(postTok.returnData);
+        const actualGasUsed = parseHexQuantity(botCall.gasUsed);
+        if (
+          !preBal ||
+          !postBal ||
+          preTokBal === null ||
+          postTokBal === null ||
+          actualGasUsed === null ||
+          actualGasUsed <= 0n
+        ) {
+          return { failedOutcome: "final_verification_failed" };
+        }
+        const actualTokenProfit = postTokBal > preTokBal ? postTokBal - preTokBal : 0n;
+        if (actualTokenProfit <= 0n || actualTokenProfit < candidate.grossProfitRaw) {
+          return { failedOutcome: "final_verification_failed" };
+        }
+        const actualGrossWeth =
+          this.opts.graph.valueTokenInWeth(profitToken, actualTokenProfit) ?? candidate.grossProfitWeth;
+        const actualBaseGasCost = actualGasUsed * nextBaseFee;
+        let actualFees: ReturnType<typeof computeSubmissionFees>;
+        try {
+          actualFees = computeSubmissionFees({
+            measuredGasUsed: actualGasUsed,
+            targetBaseFee: nextBaseFee,
+            bribeWei: ((actualGrossWeth - actualBaseGasCost) * this.bribeBps) / 10_000n,
+            walletBalance: effectiveWalletBalance,
+            basis: "measured-gas",
+            paymentMode: "gas-priority-fee",
+            expectedProfitEth: actualGrossWeth,
+          });
+        } catch {
+          return { failedOutcome: "net_profit_below_threshold" };
+        }
+        const appliedBid = actualFees.estimatedBribeWei;
+        const actualNetWeth = actualGrossWeth - actualBaseGasCost - appliedBid;
+        if (appliedBid <= 0n || actualNetWeth < this.minNetProfitWei) {
+          return { failedOutcome: "net_profit_below_threshold" };
+        }
+        return {
+          wave,
+          victimTxHash: tx.hash,
+          targetBlock,
+          replacementUuid,
+          edgeIds: candidate.trial.edgeIds,
+          amountInWeth: candidate.trial.amountInWeth,
+          profitToken,
+          expectedGrossProfitRaw: actualTokenProfit,
+          bribeMode: "gas-priority-fee",
+          maxPriorityFeePerGas: actualFees.priorityFee,
+          fastV3SweepSupported: fastV3Sweep,
+          executeCalldataHex: candidate.trial.executeCalldataHex,
+          sweepCalldataHex: candidate.trial.executeCalldataHex,
+          expectedGrossProfitWeth: actualGrossWeth,
+          expectedBaseGasCostWei: actualBaseGasCost,
+          coinbaseBidWei: appliedBid,
+          expectedNetProfitWei: actualNetWeth,
+          gasUsed: actualGasUsed,
+          nextBaseFeePerGas: nextBaseFee,
+          evalMs: performance.now() - startedAt,
+        };
+      };
+
+      let winningWave: OfaEvaluatedWave | undefined;
+      let terminalFailedOutcome: OfaEvaluationOutcome = "final_verification_failed";
+      let totalTrialsSimulated = coarseTrials.length;
+      let diagBestGrossWeth = bestCoarse.grossProfitWeth;
+      let diagBestGasUsed = bestCoarse.gasUsed;
+      let diagLoweredReceipt: StaticLoweringSimReceipt | undefined;
+      let diagSweepMode: WethSweepEncodingMode | undefined;
+
+      if (compiler.simulator && bestCoarse.trial.plan) {
+        // Dedicated Round 3b tail budget so slow Round 1-3a never starves BotVM v3 static lowering
+        // or Wave 2 amount refinement, while still honoring external cancellation.
+        const r3bDeadlineAtMs = Math.max(deadlineAtMs, Date.now() + this.round3bTailBudgetMs);
+        const r3bController = new AbortController();
+        const r3bTimeoutMs = Math.max(1, r3bDeadlineAtMs - Date.now());
+        const r3bTimer = setTimeout(
+          () => r3bController.abort(new Error("OFA Round 3b tail budget exceeded")),
+          r3bTimeoutMs,
+        );
+        const onR3bExternalAbort = () =>
+          r3bController.abort(input.signal?.reason ?? new Error("external abort"));
+        if (input.signal?.aborted) onR3bExternalAbort();
+        else input.signal?.addEventListener("abort", onR3bExternalAbort, { once: true });
+
+        const pendingDispatches: Promise<void>[] = [];
+        const dispatchWaveAsync = (wave: OfaEvaluatedWave): Promise<void> => {
+          const p = Promise.resolve()
+            .then(() => this.opts.onWaveReady?.(wave))
+            .then(
+              () => undefined,
+              () => undefined,
+            );
+          pendingDispatches.push(p);
+          return p;
+        };
+
+        try {
+          // Unified Single-Engine Path: Round 3b-1 standalone simulation + shared dual-mode
+          // `runFinalSimWithLowering` (async non-blocking Wave 1 + unconditional real-gas lowering).
+          const unloweredSim = await compiler.simulator.simulate(bestCoarse.trial.plan, {
+            source: simSource,
+            header: simHeader,
+            captureAmountEvidence: false,
+            prefixCalls: ethPrefixCalls,
+            signal: r3bController.signal,
+            deadlineAtMs: r3bDeadlineAtMs,
+          });
+          totalTrialsSimulated++;
+
+          if (unloweredSim.success && unloweredSim.grossProfit > 0n) {
+            const gWeth =
+              bestCoarse.trial.profitToken.toLowerCase() === WETH_LOWER
+                ? unloweredSim.grossProfit
+                : (this.opts.graph.valueTokenInWeth(bestCoarse.trial.profitToken, unloweredSim.grossProfit) ?? 0n);
+            if (gWeth >= diagBestGrossWeth) {
+              diagBestGrossWeth = gWeth;
+            }
+            diagBestGasUsed = unloweredSim.gasUsed;
+
+            const loweringOutcome = await runFinalSimWithLowering<OfaEvaluatedWave>({
+              mode: "early-wave1-plus-lowered",
+              plan: bestCoarse.trial.plan,
+              unloweredSim,
+              grossProfitWeth: gWeth,
+              nextBaseFee,
+              lowerProfitableSimulation: (plan, sim, ctrl) =>
+                compiler.simulator!.tryLowerProfitablePlan(plan, sim, ctrl),
+              signal: r3bController.signal,
+              loweringDeadlineAtMs: r3bDeadlineAtMs,
+              buildEarlyWave: (sim) => {
+                const wave1Candidate = buildEvaluatedWaveFromSimResult(bestCoarse.trial, sim, 1);
+                if ("failedOutcome" in wave1Candidate) {
+                  terminalFailedOutcome = wave1Candidate.failedOutcome;
+                  return null;
+                }
+                diagSweepMode = wave1Candidate.sweepMode;
+                return wave1Candidate;
+              },
+              dispatchEarlyWaveAsync: (wave1) => dispatchWaveAsync(wave1),
+            });
+
+            if (loweringOutcome.earlyWave) {
+              winningWave = loweringOutcome.earlyWave;
+            }
+
+            if (loweringOutcome.lowered) {
+              const receipt = loweringOutcome.loweringReceipt ?? getStaticLoweringReceipt(loweringOutcome.finalSim);
+              diagLoweredReceipt = receipt;
+              diagBestGasUsed = loweringOutcome.finalSim.gasUsed;
+              const loweredWave = buildEvaluatedWaveFromSimResult(
+                bestCoarse.trial,
+                loweringOutcome.finalSim,
+                winningWave ? 2 : 1,
+                receipt,
+              );
+              if (!("failedOutcome" in loweredWave)) {
+                diagSweepMode = loweredWave.sweepMode ?? diagSweepMode;
+                if (!winningWave || loweredWave.coinbaseBidWei > winningWave.coinbaseBidWei) {
+                  // Fire lowered Wave 1 (real-gas rescue) or Wave 2 (higher bid) immediately without blocking!
+                  dispatchWaveAsync(loweredWave);
+                  winningWave = loweredWave;
+                }
+              } else if (!winningWave) {
+                terminalFailedOutcome = loweredWave.failedOutcome;
+              }
+            }
+
+            // Round 3b-2b: Parallel 4-point section refinement (`selectParallelSectionProbes`) around bestCoarse.amountInRaw
+            if (
+              this.enableWave2Refine &&
+              winningWave &&
+              !r3bController.signal.aborted &&
+              Date.now() + 70 < r3bDeadlineAtMs
+            ) {
+              const bestTrial = bestCoarse.trial;
+              const cycleRawGrid = cycleRawGridByIndex.get(bestTrial.cycleIndex) ?? [bestTrial.amountInRaw];
+              const evaluatedSet = new Set<bigint>(cycleRawGrid);
+              const pos = cycleRawGrid.indexOf(bestTrial.amountInRaw);
+              const curLo = pos > 0 ? cycleRawGrid[pos - 1]! : bestTrial.amountInRaw / 3n;
+              const rawUpper = bestTrial.amountInRaw * 3n;
+              const maxCap = bestTrial.maxFlashAmount > 0n ? bestTrial.maxFlashAmount : rawUpper;
+              const curHi =
+                pos >= 0 && pos + 1 < cycleRawGrid.length
+                  ? cycleRawGrid[pos + 1]!
+                  : rawUpper < maxCap
+                    ? rawUpper
+                    : maxCap;
+
+              const probeAmountsRaw = selectParallelSectionProbes(
+                curLo,
+                curHi,
+                bestTrial.amountInRaw,
+                4,
+                evaluatedSet,
+              );
+              const refineTrials: SolverTrial[] = [];
+              for (const amtRaw of probeAmountsRaw) {
+                if (amtRaw <= 0n) continue;
+                const amtWeth =
+                  bestTrial.profitToken.toLowerCase() === WETH_LOWER
+                    ? amtRaw
+                    : (this.opts.graph.valueTokenInWeth(bestTrial.profitToken, amtRaw) ?? bestTrial.amountInWeth);
+                const compiled = compiler.compileCycleExecution({
+                  edgeIds: bestTrial.edgeIds,
+                  amountInWeth: amtWeth,
+                  amountIn: amtRaw,
+                  sourceBlock: head.number,
+                  sourceBlockHash: head.hash,
+                  alreadyRotated: true,
+                });
+                if (!compiled || !compiled.plan || compiled.leavesStandingPosition) continue;
+                refineTrials.push({
+                  cycleIndex: bestTrial.cycleIndex,
+                  routeId: bestTrial.routeId,
+                  edgeIds: compiled.rotatedEdgeIds ?? bestTrial.edgeIds,
+                  profitToken: compiled.profitToken,
+                  amountInRaw: amtRaw,
+                  amountInWeth: amtWeth,
+                  seedAmountRaw: 0n,
+                  maxFlashAmount: compiled.maxFlashAmount ?? bestTrial.maxFlashAmount,
+                  executeCalldataHex: compiled.executeCalldataHex,
+                  plan: compiled.plan,
+                });
+              }
+
+              if (refineTrials.length > 0) {
+                totalTrialsSimulated += refineTrials.length;
+                const refineBatchRes = await runSolverTrials(refineTrials, {
+                  signal: r3bController.signal,
+                  deadlineAtMs: r3bDeadlineAtMs,
+                });
+                const bestRefine = refineBatchRes.winners[0];
+                if (bestRefine && bestRefine.grossProfitWeth > winningWave.expectedGrossProfitWeth) {
+                  const refSim0 = await compiler.simulator.simulate(bestRefine.trial.plan!, {
+                    source: simSource,
+                    header: simHeader,
+                    captureAmountEvidence: false,
+                    prefixCalls: ethPrefixCalls,
+                    signal: r3bController.signal,
+                    deadlineAtMs: r3bDeadlineAtMs,
+                  });
+                  const refLowered = await runFinalSimWithLowering({
+                    mode: "single-lowered",
+                    plan: bestRefine.trial.plan!,
+                    unloweredSim: refSim0,
+                    grossProfitWeth: bestRefine.grossProfitWeth,
+                    nextBaseFee,
+                    lowerProfitableSimulation: (plan, sim, ctrl) =>
+                      compiler.simulator!.tryLowerProfitablePlan(plan, sim, ctrl),
+                    signal: r3bController.signal,
+                    loweringDeadlineAtMs: r3bDeadlineAtMs,
+                  });
+                  const refSim = refLowered.finalSim;
+                  const refReceipt = refLowered.loweringReceipt ?? getStaticLoweringReceipt(refSim);
+                  if (refReceipt) diagLoweredReceipt = refReceipt;
+                  const refWave = buildEvaluatedWaveFromSimResult(bestRefine.trial, refSim, 2, refReceipt);
+                  if (!("failedOutcome" in refWave) && refWave.coinbaseBidWei > winningWave.coinbaseBidWei) {
+                    diagSweepMode = refWave.sweepMode ?? diagSweepMode;
+                    dispatchWaveAsync(refWave);
+                    winningWave = refWave;
+                  }
+                }
+              }
+            }
+          }
+        } finally {
+          clearTimeout(r3bTimer);
+          input.signal?.removeEventListener("abort", onR3bExternalAbort);
+          // All waves are already dispatched on the wire; drain async promises before returning
+          // so worker concurrency and unit tests observe settled submissions cleanly.
+          if (pendingDispatches.length > 0) {
+            await Promise.allSettled(pendingDispatches);
+          }
+        }
+      } else {
+        // Mock compiler fallback path
+        const wave1Res = await verifyMockFallbackWave(bestCoarse, 1);
+        if ("failedOutcome" in wave1Res) {
+          terminalFailedOutcome = wave1Res.failedOutcome;
+        } else {
+          diagSweepMode = wave1Res.sweepMode;
+          await this.opts.onWaveReady?.(wave1Res);
+          winningWave = wave1Res;
+
+          if (
+            this.enableWave2Refine &&
+            !controller.signal.aborted &&
+            performance.now() - startedAt < this.evalBudgetMs - 80
+          ) {
+            const bestTrial = bestCoarse.trial;
+            const cycleRawGrid = cycleRawGridByIndex.get(bestTrial.cycleIndex) ?? [bestTrial.amountInRaw];
+            const evaluatedSet = new Set<bigint>(cycleRawGrid);
+            const pos = cycleRawGrid.indexOf(bestTrial.amountInRaw);
+            const curLo = pos > 0 ? cycleRawGrid[pos - 1]! : bestTrial.amountInRaw / 3n;
+            const curHi =
+              pos >= 0 && pos + 1 < cycleRawGrid.length ? cycleRawGrid[pos + 1]! : bestTrial.amountInRaw * 3n;
+            const probeAmountsRaw = selectParallelSectionProbes(curLo, curHi, bestTrial.amountInRaw, 4, evaluatedSet);
+            const refineTrials: SolverTrial[] = [];
+            for (const amtRaw of probeAmountsRaw) {
+              const amtWeth = (bestTrial.amountInWeth * amtRaw) / (bestTrial.amountInRaw || 1n);
+              if (amtRaw <= 0n) continue;
+              const compiled = compiler.compileCycleExecution({
+                edgeIds: bestTrial.edgeIds,
+                amountInWeth: amtWeth,
+                amountIn: amtRaw,
+                sourceBlock: head.number,
+                sourceBlockHash: head.hash,
+              });
+              if (!compiled) continue;
+              const item = buildSolverBatchItem(compiled.profitToken, compiled.executeCalldataHex);
+              if (item) {
+                refineTrials.push({
+                  cycleIndex: bestTrial.cycleIndex,
+                  routeId: bestTrial.routeId,
+                  edgeIds: compiled.rotatedEdgeIds ?? bestTrial.edgeIds,
+                  profitToken: compiled.profitToken,
+                  amountInRaw: amtRaw,
+                  amountInWeth: amtWeth,
+                  seedAmountRaw: 0n,
+                  maxFlashAmount: bestTrial.maxFlashAmount,
+                  executeCalldataHex: compiled.executeCalldataHex,
+                  item,
+                });
+              }
+            }
+            if (refineTrials.length > 0) {
+              totalTrialsSimulated += refineTrials.length;
+              const refineBatchRes = await runSolverTrials(refineTrials);
+              const bestRefine = refineBatchRes.winners[0];
+              if (bestRefine && bestRefine.grossProfitWeth > winningWave.expectedGrossProfitWeth) {
+                const wave2Res = await verifyMockFallbackWave(bestRefine, 2);
+                if (!("failedOutcome" in wave2Res) && wave2Res.coinbaseBidWei > winningWave.coinbaseBidWei) {
+                  await this.opts.onWaveReady?.(wave2Res);
+                  winningWave = wave2Res;
+                }
+              }
+            }
+          }
+        }
+      }
+
+      const diagnostics: OfaEvaluationDiagnostics = {
+        cyclesTested,
+        trialsSimulated: totalTrialsSimulated,
+        bestGrossWeth: winningWave?.expectedGrossProfitWeth ?? diagBestGrossWeth,
+        bestGasUsed: winningWave?.gasUsed ?? diagBestGasUsed,
+        flashToken: winningWave?.profitToken ?? bestCoarse.trial.profitToken,
+        ...(diagLoweredReceipt
+          ? { loweredMode: diagLoweredReceipt.mode, loweredSavedGas: diagLoweredReceipt.savedGas }
+          : {}),
+        ...(diagSweepMode ? { sweepMode: diagSweepMode } : {}),
+      };
+
+      if (!winningWave) {
+        return {
+          victimTxHash: tx.hash,
+          outcome: terminalFailedOutcome,
+          targetBlock,
+          onChainNonce: onChainNonce ?? undefined,
+          chainedPriorNonce,
+          impact,
+          probedEdgesCount: postVictimQuotes.length,
+          overlayCandidatesCount: enumRes.candidates.length,
+          topCandidates: distinctCycles,
+          diagnostics,
+          timingsMs: {
+            total: performance.now() - startedAt,
+            round1: round1Ms,
+            round2: round2Ms,
+            enumerate: enumRes.elapsedMs,
+            round3a: round3aMs,
+            round3b: performance.now() - r3bStart,
+          },
+        };
+      }
+
+      return {
+        victimTxHash: tx.hash,
+        outcome: "profitable_opportunity",
+        targetBlock,
+        onChainNonce: onChainNonce ?? undefined,
+        chainedPriorNonce,
+        impact,
+        probedEdgesCount: postVictimQuotes.length,
+        overlayCandidatesCount: enumRes.candidates.length,
+        topCandidates: distinctCycles,
+        winningWave,
+        diagnostics,
+        timingsMs: {
+          total: performance.now() - startedAt,
+          round1: round1Ms,
+          round2: round2Ms,
+          enumerate: enumRes.elapsedMs,
+          round3a: round3aMs,
+          round3b: performance.now() - r3bStart,
+        },
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const aborted = controller.signal.aborted || /abort|budget/i.test(msg);
+      return {
+        victimTxHash: tx.hash,
+        outcome: aborted ? "deadline_or_aborted" : "rpc_error",
+        targetBlock,
+        timingsMs: { total: performance.now() - startedAt },
+        errorMessage: msg,
+      };
+    } finally {
+      clearTimeout(timer);
+      input.signal?.removeEventListener("abort", onExternalAbort);
+      const compiler = this.opts.routeCompiler;
+      if (deferredBackgroundWarmEdges.size > 0 && compiler?.prepareEdges) {
+        const bgEdges = [...deferredBackgroundWarmEdges];
+        setImmediate(() => {
+          void compiler.prepareEdges!(bgEdges).catch(() => {});
+        });
+      }
+    }
+  }
+}
+
+export function formatEthWei(wei: bigint): string {
+  return ethers.formatEther(wei);
+}

@@ -1,0 +1,52 @@
+{
+  "format": "identity-options/v1",
+  "selector": "0x6ad7e8f3",
+  "signature": "function depositSingleAsset(address, uint256, address, uint256)",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_6AD7E8F3_ENABLED"
+  },
+  "options": [
+    {
+      "id": "clear-base-reserve-deposit",
+      "tokenIn": "$scope.tokenIn",
+      "tokenOut": "$target",
+      "checks": [
+        {
+          "call": "function paused() view returns (bool)",
+          "equals": false
+        },
+        {
+          "call": "function assets(address) view returns (bool, uint8, uint256, address)",
+          "args": [
+            "$scope.tokenIn"
+          ],
+          "output": 0,
+          "equals": true
+        }
+      ]
+    },
+    {
+      "id": "clear-meta-reserve-deposit-base",
+      "tokenIn": "function baseReserve() view returns (address)",
+      "tokenOut": "$target",
+      "checks": [
+        {
+          "call": "function paused() view returns (bool)",
+          "equals": false
+        }
+      ]
+    },
+    {
+      "id": "clear-meta-reserve-deposit-native",
+      "tokenIn": "function nativeToken() view returns (address)",
+      "tokenOut": "$target",
+      "checks": [
+        {
+          "call": "function paused() view returns (bool)",
+          "equals": false
+        }
+      ]
+    }
+  ]
+}

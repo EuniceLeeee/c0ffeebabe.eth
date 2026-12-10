@@ -1,3 +1,4 @@
+import { blockScanRouteId } from "../blockscan-route-identity.js";
 import type { Solver, SolveOptions, ResolvedPlan } from "../solver/solver.js";
 import { searchSimAmounts, type AmountSimulation } from "./sim-amount-search.js";
 
@@ -74,7 +75,8 @@ export function createSimAmountSelector(input: {
         if (!trial.result.success) throw new Error("invalid profitable trial");
         return trial.result.value;
       });
-      record({ type: "amount_search", status: search.status,
+      const routeId = plan.tokenPath?.edges?.length ? blockScanRouteId(plan.tokenPath.edges) : undefined;
+      record({ type: "amount_search", ...(routeId ? { routeId } : {}), status: search.status,
         wallMs: performance.now() - start, trials: search.trials.length,
         selected: candidates.map(x => ({ amount: x.flashAmount, profit: x.netProfit })) });
       if (!candidates.length) throw new SimAmountNoOpportunityError(search.status);

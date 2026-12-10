@@ -24,5 +24,6 @@ export {
   type FamilyAcceptanceRecord,
   type ProgramAcceptanceRecord,
   type ProtocolAcceptanceReceipt,
+  type TouchBindingsReceiptEntry,
   type UnifiedAcceptanceRuntimeInputs,
 } from "./protocol-acceptance-guard-core.mjs";

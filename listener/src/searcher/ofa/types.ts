@@ -1,0 +1,178 @@
+export interface Eip7702Authorization {
+  readonly chainId: string;
+  readonly address: string;
+  readonly nonce: string;
+  readonly yParity?: string;
+  readonly v?: string;
+  readonly r: string;
+  readonly s: string;
+}
+
+export interface Eip2930AccessListEntry {
+  readonly address: string;
+  readonly storageKeys: readonly string[];
+}
+
+export interface OfaPendingTxEvent {
+  readonly source: "mev-blocker" | "servo";
+  readonly receivedAtMs: number;
+  readonly hash: string;
+  readonly from: string;
+  readonly to: string | null;
+  readonly data: string;
+  readonly value: string;
+  readonly gas: string;
+  readonly nonce: string;
+  readonly maxFeePerGas?: string;
+  readonly maxPriorityFeePerGas?: string;
+  readonly gasPrice?: string;
+  readonly type?: string;
+  readonly chainId?: string;
+  readonly accessList?: readonly Eip2930AccessListEntry[];
+  readonly authorizationList?: readonly Eip7702Authorization[];
+}
+
+export interface OfaBlockHeader {
+  readonly number: number;
+  readonly hash: string;
+  readonly parentHash: string;
+  readonly timestamp: number;
+  readonly baseFeePerGas: bigint;
+  readonly gasLimit: bigint;
+  readonly gasUsed: bigint;
+}
+
+export interface OfaPriceDeltaEntry {
+  readonly edgeId: string;
+  readonly amountIn: string | null;
+  readonly amountOut: string | null;
+  readonly status: "quoted" | "removed";
+}
+
+export interface OfaPriceDeltaMessage {
+  readonly kind: "price_delta";
+  readonly sourceBlock: number;
+  readonly sourceBlockHash: string;
+  readonly generation: number;
+  readonly timestampMs: number;
+  readonly entries: readonly OfaPriceDeltaEntry[];
+}
+
+export interface OfaHeadUpdateMessage {
+  readonly kind: "head_update";
+  readonly header: {
+    readonly number: number;
+    readonly hash: string;
+    readonly parentHash: string;
+    readonly timestamp: number;
+    readonly baseFeePerGas: string;
+    readonly gasLimit: string;
+    readonly gasUsed: string;
+  };
+  readonly minedTxHashes?: readonly string[];
+}
+
+export type OfaIpcMessage = OfaPriceDeltaMessage | OfaHeadUpdateMessage;
+
+export interface OfaPostVictimEdgeQuote {
+  readonly edgeId: string;
+  readonly amountIn: bigint;
+  readonly amountOut: bigint;
+}
+
+export interface OfaOverlayCycleCandidate {
+  readonly edgeIds: readonly string[];
+  readonly spreadNum: bigint;
+  readonly spreadDen: bigint;
+  readonly spreadBps: number;
+  readonly hops: number;
+}
+
+export interface OfaBundleSubmissionRequest {
+  readonly victimTxHash: string;
+  readonly signedBackrunRawTx: string;
+  readonly targetBlock: number;
+  readonly replacementUuid: string;
+  readonly expectedGrossProfitWeth: bigint;
+  readonly expectedBaseGasCostWei: bigint;
+  readonly coinbaseBidWei: bigint;
+  readonly expectedNetProfitWei: bigint;
+  readonly gasUsed: bigint;
+  readonly edgeIds: readonly string[];
+  readonly amountInWeth: bigint;
+  readonly profitToken?: string;
+  readonly expectedGrossProfitRaw?: bigint;
+  readonly bribeMode?: "coinbase-transfer" | "gas-priority-fee";
+  readonly wave: 1 | 2;
+  readonly evalMs: number;
+}
+
+export interface OfaBundleSubmissionResult {
+  readonly mode: "dry-run" | "live";
+  readonly accepted: boolean;
+  readonly bundleHash?: string;
+  readonly replacementUuid: string;
+  readonly targetBlock: number;
+  readonly rejectedReason?: string;
+  readonly rpcRttMs?: number;
+}
+
+export interface OfaCollector {
+  readonly name: string;
+  start(): Promise<void>;
+  stop(): Promise<void>;
+  onPendingTx(handler: (tx: OfaPendingTxEvent) => void): () => void;
+  recordBlockRevert?(blockNumber: number, tx: Pick<OfaPendingTxEvent, "to" | "data">): void;
+  isKnownBlockRevert?(blockNumber: number, tx: Pick<OfaPendingTxEvent, "to" | "data">): boolean;
+  getPendingSenderTx?(from: string, nonce: bigint): OfaPendingTxEvent | undefined;
+}
+
+export interface OfaBundleExecutor {
+  readonly name: string;
+  submitBackrun(req: OfaBundleSubmissionRequest): Promise<OfaBundleSubmissionResult>;
+  cancelBackrun(replacementUuid: string): Promise<boolean>;
+}
+
+export interface OfaRedactionSecrets {
+  readonly apiKey?: string;
+  readonly rpcUrl?: string;
+  readonly privateKey?: string;
+}
+
+/** Redacts API keys, RPC URLs, and private keys before any log or report emission. */
+export function scrubOfaSecrets(text: string, secrets: OfaRedactionSecrets): string {
+  let out = text;
+  const redactHexSecret = (raw: string | undefined, tag: string): void => {
+    const trimmed = raw?.trim();
+    if (!trimmed) return;
+    out = out.split(trimmed).join(`<REDACTED_${tag}>`);
+    const bare = trimmed.startsWith("0x") || trimmed.startsWith("0X") ? trimmed.slice(2) : trimmed;
+    if (bare.length >= 12) {
+      const escaped = bare.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      out = out.replace(new RegExp(escaped, "gi"), `<REDACTED_${tag}>`);
+    }
+  };
+  redactHexSecret(secrets.apiKey, "OFA_KEY");
+  redactHexSecret(secrets.privateKey, "PRIVATE_KEY");
+  const rpc = secrets.rpcUrl?.trim();
+  if (rpc) {
+    out = out.split(rpc).join("<REDACTED_RPC_URL>");
+  }
+  return out;
+}
+
+export function parseHexQuantity(value: string | undefined | null): bigint | null {
+  if (typeof value !== "string") return null;
+  if (!/^0x[0-9a-fA-F]+$/.test(value)) return null;
+  try {
+    return BigInt(value);
+  } catch {
+    return null;
+  }
+}
+
+export function toHexQuantity(value: bigint | number): string {
+  const n = typeof value === "bigint" ? value : BigInt(value);
+  if (n < 0n) throw new Error(`negative hex quantity: ${n}`);
+  return `0x${n.toString(16)}`;
+}

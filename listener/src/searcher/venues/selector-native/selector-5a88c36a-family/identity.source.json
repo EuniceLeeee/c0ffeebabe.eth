@@ -1,0 +1,52 @@
+{
+  "format": "identity-options/v1",
+  "selector": "0x5a88c36a",
+  "signature": "function withdrawSingleAsset(address, uint256, address, uint256)",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_5A88C36A_ENABLED"
+  },
+  "options": [
+    {
+      "id": "clear-base-reserve-withdraw",
+      "tokenIn": "$target",
+      "tokenOut": "$scope.tokenOut",
+      "checks": [
+        {
+          "call": "function paused() view returns (bool)",
+          "equals": false
+        },
+        {
+          "call": "function assets(address) view returns (bool, uint8, uint256, address)",
+          "args": [
+            "$scope.tokenOut"
+          ],
+          "output": 0,
+          "equals": true
+        }
+      ]
+    },
+    {
+      "id": "clear-meta-reserve-withdraw-base",
+      "tokenIn": "$target",
+      "tokenOut": "function baseReserve() view returns (address)",
+      "checks": [
+        {
+          "call": "function paused() view returns (bool)",
+          "equals": false
+        }
+      ]
+    },
+    {
+      "id": "clear-meta-reserve-withdraw-native",
+      "tokenIn": "$target",
+      "tokenOut": "function nativeToken() view returns (address)",
+      "checks": [
+        {
+          "call": "function paused() view returns (bool)",
+          "equals": false
+        }
+      ]
+    }
+  ]
+}

@@ -16,7 +16,12 @@ import { selectExecutionPrograms } from "../venues/selector-program-role.js";
 import { selectorExecutionResourceKey } from "../venues/selector-execution-keys.js";
 import { explicitStateResourceOverlap } from "../venues/route-state-resources.js";
 import { readBlockTouchedStateKeys } from "../blockscan-touched-state.js";
+import { TOUCH_BINDINGS_FORMAT, TOUCH_BINDINGS_SCHEMA_VERSION, type LoadedTouchBindingsTable } from "../parquet-edge-touch-bindings.js";
 import { buildSqlEdgeLiveProducer, sqlSelectorModules } from "../sql-edge-live-producer.js";
+import { createSqlSelectedAuthority } from "../sql-live-selected-authority.js";
+import { RethTransportScheduler } from "../reth-transport-scheduler.js";
+import { createStrictCentralAdapterRuntime } from "../strict-central-adapter-runtime.js";
+import { PRODUCTION_STRICT_VERIFIED_ACTORS } from "../venues/production-verified-actors.js";
 import { sqlDirectionId, type SqlPriceEdge } from "../sql-edge-price-index.js";
 import { discoverFamilyEventEdges } from "../../../../scripts/selector-family-event-discovery.mjs";
 
@@ -529,6 +534,54 @@ test("0x5c9c18e2 SQL live producer wires on-touch hop-pool sqlExtraPoolTouches, 
   });
   assert.equal(issuedC.alternatives.length, 1, issuedC.issues.join("; "));
 
+  const mkHopTouch = (poolAddr: string, assets: readonly string[]) => Object.freeze({
+    poolAddress: poolAddr,
+    poolId: null,
+    activity: Object.freeze({
+      on: Object.freeze(["call-target", "log-emitter", "asset-transfer-endpoint"] as const),
+      assets: Object.freeze([...assets].sort()),
+    }),
+  });
+  const syntheticTouchBindings: LoadedTouchBindingsTable = Object.freeze({
+    header: Object.freeze({
+      format: TOUCH_BINDINGS_FORMAT,
+      schemaVersion: TOUCH_BINDINGS_SCHEMA_VERSION,
+      sourceEdgesSha256: "a".repeat(64),
+      fromBlock: 1,
+      toBlock: SOURCE.number,
+      rowCount: 4,
+      boundEdgeCount: 3,
+      totalExtraTouches: 5,
+      totalExtraResourceKeys: 5,
+    }),
+    sha256: "b".repeat(64),
+    seenEdgeKeys: new Set([
+      edgeA.candidateInstanceKey,
+      edgeB.candidateInstanceKey,
+      edgeC.candidateInstanceKey,
+      edgeD.candidateInstanceKey,
+    ]),
+    quarantinedEdgeKeys: new Set(),
+    sqlExtraPoolTouches: new Map([
+      [edgeA.candidateInstanceKey, Object.freeze([mkHopTouch(pool1, [crv3, stbt]), mkHopTouch(pool2, [stbt, weth])])],
+      [edgeB.candidateInstanceKey, Object.freeze([mkHopTouch(pool3, [weth, tokOutB])])],
+      [edgeD.candidateInstanceKey, Object.freeze([mkHopTouch(pool4, [crv3, stbt]), mkHopTouch(pool5, [stbt, weth])])],
+    ]),
+    sqlExtraResourceKeys: new Map([
+      [edgeA.candidateInstanceKey, Object.freeze([
+        selectorExecutionResourceKey({ chainId: 1, target: pool1 }),
+        selectorExecutionResourceKey({ chainId: 1, target: pool2 }),
+      ])],
+      [edgeB.candidateInstanceKey, Object.freeze([
+        selectorExecutionResourceKey({ chainId: 1, target: pool3 }),
+      ])],
+      [edgeD.candidateInstanceKey, Object.freeze([
+        selectorExecutionResourceKey({ chainId: 1, target: pool4 }),
+        selectorExecutionResourceKey({ chainId: 1, target: pool5 }),
+      ])],
+    ]),
+  });
+
   const producer = buildSqlEdgeLiveProducer({
     source: SOURCE,
     currentHead: SOURCE.number,
@@ -541,6 +594,8 @@ test("0x5c9c18e2 SQL live producer wires on-touch hop-pool sqlExtraPoolTouches, 
     }],
     fundingTableSha256: "0".repeat(64),
     unavailable: [],
+    touchBindings: syntheticTouchBindings,
+    enforceTouchBindingsContainment: true,
     materialized: [
       ...materializedCurve.flat(),
       ...issuedC.alternatives.map(a => ({ ...a, sqlEdgeKey: edgeC.candidateInstanceKey })),
@@ -633,4 +688,59 @@ test("0x5c9c18e2 SQL live producer wires on-touch hop-pool sqlExtraPoolTouches, 
   assert.equal(planPool3Log.shouldRefresh(gEdgeB), true);
   assert.equal(planPool3Log.shouldRefresh(gEdgeC), false);
   assert.equal(planPool3Log.shouldRefresh(gEdgeD), false);
+
+  // Regression: selectedAuthority with touchBindings must produce identical TokenEdge shells
+  // (including plural stateResourceKeys) so Solver never throws "logical route shell mismatch".
+  const candidateMarkets = new Map(
+    [edgeA, edgeB, edgeC, edgeD].map((e) => [
+      e.candidateInstanceKey,
+      {
+        graph: {
+          tokenIn: e.tokenIn,
+          tokenOut: e.tokenOut,
+          slotKind: "swap" as const,
+          stateResourceKey: selectorExecutionResourceKey({ chainId: 1, target: e.poolAddress }),
+        },
+        variants: new Map([["v1", "on-touch" as const]]),
+      },
+    ]),
+  );
+  const selectedAuthority = createSqlSelectedAuthority({
+    edges: [edgeA, edgeB, edgeC, edgeD],
+    fundingAssets: [{
+      familyId: funding.familyId,
+      asset: weth,
+      binding: { chainId: 1, provider: addr(0x701), asset: weth, selector: "0x01020304", signature: "synthetic()" },
+    }],
+    swapTableSha256: "a".repeat(64),
+    fundingTableSha256: "0".repeat(64),
+    executionIdentity: { executor: EXECUTOR, transactionOrigin: ORIGIN },
+    rpcUrl: "http://127.0.0.1:1",
+    scheduler: new RethTransportScheduler({ capacity: 2, producerReserved: 1 }),
+    signal: new AbortController().signal,
+    candidateMarkets,
+    touchBindings: syntheticTouchBindings,
+    enforceTouchBindingsContainment: true,
+  });
+  const selectedRoot = await selectedAuthority({
+    purpose: "exact-execution",
+    source: SOURCE,
+    requiredEdgeIds: new Set([edgeA.candidateInstanceKey, edgeC.candidateInstanceKey]),
+  });
+  assert(selectedRoot);
+  const selectedSession = await selectedRoot.createSession({
+    source: SOURCE,
+    runtime: createStrictCentralAdapterRuntime({
+      chainId: 1,
+      executor: EXECUTOR,
+      transactionOrigin: ORIGIN,
+      verifiedActors: PRODUCTION_STRICT_VERIFIED_ACTORS,
+      generationFence: { assertCurrent() {} },
+    }),
+    fundingAssets: [],
+    kind: "exact",
+    requiredEdgeIds: new Set([edgeA.candidateInstanceKey, edgeC.candidateInstanceKey]),
+  });
+  assert.equal(selectedSession.needsPublishedExecutionVariant(gEdgeA), true);
+  assert.equal(selectedSession.needsPublishedExecutionVariant(gEdgeC), true);
 });

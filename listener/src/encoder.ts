@@ -39,6 +39,12 @@ export function bytesToHex(bytes: Uint8Array): string {
   return hex;
 }
 
+/** Encode uint16 (2 bytes, big-endian) */
+export function uint16ToBytes(n: number): Uint8Array {
+  if (n < 0 || n > 0xffff) throw new Error(`uint16 overflow: ${n}`);
+  return new Uint8Array([(n >> 8) & 0xff, n & 0xff]);
+}
+
 /** Encode uint24 (3 bytes, big-endian) */
 export function uint24ToBytes(n: number): Uint8Array {
   if (n < 0 || n > 0xffffff) throw new Error(`uint24 overflow: ${n}`);
@@ -153,5 +159,25 @@ export function encodeAssertBalanceGte(
     new Uint8Array([0x08]),
     addressToBytes(token),
     uint256ToBytes(threshold),
+  );
+}
+
+/**
+ * BotVM v3 Opcode 0x11: CALL_CB — fused callback-bearing CALL with auto-clear.
+ * Wire format: [0x11][field2:2][addr:20][payload_len:2][payload:N]
+ */
+export function encodeCallCb(
+  field2: number,
+  target: string,
+  payload: Uint8Array,
+): Uint8Array {
+  if (field2 < 1 || field2 > 0xffff) throw new Error(`CALL_CB field2 out of uint16 range: ${field2}`);
+  if (payload.length > 0xffff) throw new Error(`CALL_CB payload length out of uint16 range: ${payload.length}`);
+  return concatBytes(
+    new Uint8Array([0x11]),
+    uint16ToBytes(field2),
+    addressToBytes(target),
+    uint16ToBytes(payload.length),
+    payload,
   );
 }

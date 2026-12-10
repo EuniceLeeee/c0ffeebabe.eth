@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
+import zlib from "node:zlib";
 import {
   runColabA100DqlJob,
   withColabA100AutoSession,
@@ -333,30 +334,67 @@ async function loadSegmentShardIndex(
   return { uriPrefix: effectivePrefix, entries: parsed };
 }
 
+export interface OverlappingParquetSegmentPlan {
+  readonly segment: ParquetSegmentMeta;
+  readonly localFrom: number;
+  readonly localTo: number;
+  readonly shardUris: readonly string[];
+  readonly shardBatches: ReadonlyArray<readonly string[]>;
+}
+
+export async function selectOverlappingSegmentPlans(
+  storeUri: string,
+  fromBlock: number,
+  toBlock: number,
+  shardsPerBatch: number,
+  manifest?: ParquetStoreManifest,
+): Promise<{
+  readonly manifest: ParquetStoreManifest;
+  readonly shardCount: number;
+  readonly segments: readonly OverlappingParquetSegmentPlan[];
+}> {
+  assertAllowedParquetStoreUri(storeUri);
+  assert(Number.isSafeInteger(fromBlock) && Number.isSafeInteger(toBlock) && fromBlock <= toBlock);
+  assert(Number.isSafeInteger(shardsPerBatch) && shardsPerBatch >= 1);
+  const m = manifest ?? (await readParquetStoreManifest(storeUri));
+  assert(
+    fromBlock >= m.window.fromBlock && toBlock <= m.window.toBlock,
+    `requested block window ${fromBlock}..${toBlock} is outside Parquet store coverage ${m.window.fromBlock}..${m.window.toBlock}`,
+  );
+  let shardCount = 0;
+  const segments: OverlappingParquetSegmentPlan[] = [];
+  for (const seg of m.segments) {
+    if (seg.toBlock < fromBlock || seg.fromBlock > toBlock) continue;
+    const localFrom = Math.max(fromBlock, seg.fromBlock);
+    const localTo = Math.min(toBlock, seg.toBlock);
+    const { uriPrefix, entries } = await loadSegmentShardIndex(storeUri, seg);
+    const segUris: string[] = [];
+    for (const e of entries) {
+      if (Number(e.maxBlock) >= localFrom && Number(e.minBlock) <= localTo) {
+        segUris.push(joinUri(uriPrefix, e.file));
+      }
+    }
+    if (segUris.length === 0) continue;
+    shardCount += segUris.length;
+    segments.push({
+      segment: seg,
+      localFrom,
+      localTo,
+      shardUris: segUris,
+      shardBatches: chunkArray(segUris, shardsPerBatch),
+    });
+  }
+  return { manifest: m, shardCount, segments };
+}
+
 export async function selectOverlappingShardUris(
   storeUri: string,
   fromBlock: number,
   toBlock: number,
   manifest?: ParquetStoreManifest,
 ): Promise<string[]> {
-  assertAllowedParquetStoreUri(storeUri);
-  assert(Number.isSafeInteger(fromBlock) && Number.isSafeInteger(toBlock) && fromBlock <= toBlock);
-  const m = manifest ?? (await readParquetStoreManifest(storeUri));
-  assert(
-    fromBlock >= m.window.fromBlock && toBlock <= m.window.toBlock,
-    `requested block window ${fromBlock}..${toBlock} is outside Parquet store coverage ${m.window.fromBlock}..${m.window.toBlock}`,
-  );
-  const uris: string[] = [];
-  for (const seg of m.segments) {
-    if (seg.toBlock < fromBlock || seg.fromBlock > toBlock) continue;
-    const { uriPrefix, entries } = await loadSegmentShardIndex(storeUri, seg);
-    for (const e of entries) {
-      if (Number(e.maxBlock) >= fromBlock && Number(e.minBlock) <= toBlock) {
-        uris.push(joinUri(uriPrefix, e.file));
-      }
-    }
-  }
-  return uris;
+  const plan = await selectOverlappingSegmentPlans(storeUri, fromBlock, toBlock, 1024, manifest);
+  return plan.segments.flatMap((s) => s.shardUris);
 }
 
 /** Verify window coverage against certified Parquet segment indices ($0.00 BigQuery cost). */
@@ -741,13 +779,15 @@ export async function syncParquetTraceStore(options: {
     targetWindow.fromBlock,
     `Parquet store fromBlock (${manifest.window.fromBlock}) != target fromBlock (${targetWindow.fromBlock})`,
   );
-  assert(
-    manifest.window.toBlock <= targetWindow.toBlock,
-    `target toBlock (${targetWindow.toBlock}) is behind Parquet store head (${manifest.window.toBlock})`,
-  );
-
-  if (manifest.window.toBlock === targetWindow.toBlock) {
-    assert.equal(manifest.window.headHash, targetWindow.headHash, "Parquet store headHash reorg mismatch");
+  if (targetWindow.toBlock <= manifest.window.toBlock) {
+    if (manifest.window.toBlock === targetWindow.toBlock) {
+      assert.equal(manifest.window.headHash, targetWindow.headHash, "Parquet store headHash reorg mismatch");
+    } else {
+      const endSeg = manifest.segments.find((s) => s.toBlock === targetWindow.toBlock);
+      if (endSeg) {
+        assert.equal(endSeg.headHash, targetWindow.headHash, "Parquet store segment headHash reorg mismatch");
+      }
+    }
     return { status: "unchanged", appendedSegments: [], bytesBilled: "0", manifest };
   }
 
@@ -1731,6 +1771,223 @@ export async function runParquetCustomScan<TBatchResult>(options: {
   };
 }
 
+export interface ParquetSegmentBatchContext {
+  readonly segment: ParquetSegmentMeta;
+  readonly localFrom: number;
+  readonly localTo: number;
+  readonly segBatchIdx: number;
+  readonly globalBatchIdx: number;
+  readonly shardUris: readonly string[];
+}
+
+/**
+ * Shared segment-aligned Parquet scheduler driving pluggable workloads
+ * (Edge Discovery + Census, Funding, Price-Update TouchBindings, Singleton Topic Audits).
+ * Batches and Colab stages strictly align to `manifest.segments` boundaries (`segment.indexSha256`)
+ * so appending delta segments reuses 100% of cached prior segment stages without cross-segment invalidation.
+ */
+export async function runParquetSegmentSchedule<
+  TCloudTask extends Record<string, unknown>,
+  TLocalTask extends Record<string, unknown>,
+  TBatchResult,
+>(options: {
+  readonly storeUri?: string;
+  readonly winFrom: number;
+  readonly winTo: number;
+  readonly manifest?: ParquetStoreManifest;
+  readonly workloadKey: string;
+  readonly label: string;
+  readonly shardsPerBatch: number;
+  readonly stageBatchLimit?: number;
+  readonly concurrency?: number;
+  readonly colabConfig?: Partial<ColabRunnerConfig>;
+  readonly workerPath?: string;
+  readonly workerExecArgv?: readonly string[];
+  readonly workerInit: Record<string, unknown>;
+  readonly localCacheDir?: string | null;
+  readonly buildCloudTask: (ctx: ParquetSegmentBatchContext) => TCloudTask;
+  readonly buildLocalTask: (ctx: ParquetSegmentBatchContext) => TLocalTask;
+  readonly prepareLocalTask?: (task: TLocalTask, isRetry: boolean) => TLocalTask;
+  readonly onBatchResult: (res: TBatchResult) => Promise<void> | void;
+}): Promise<{
+  readonly shardCount: number;
+  readonly totalBatches: number;
+  readonly cachedBatches: number;
+  readonly elapsedMs: number;
+  readonly colabSession?: ColabSessionReceipt;
+}> {
+  const t0 = Date.now();
+  const storeUri = options.storeUri ?? DEFAULT_PARQUET_STORE_URI;
+  assertAllowedParquetStoreUri(storeUri);
+  const isCloud = isCloudParquetStoreUri(storeUri);
+  const plan = await selectOverlappingSegmentPlans(
+    storeUri,
+    options.winFrom,
+    options.winTo,
+    options.shardsPerBatch,
+    options.manifest,
+  );
+  const totalBatches = plan.segments.reduce((acc, s) => acc + s.shardBatches.length, 0);
+  if (totalBatches === 0) {
+    return { shardCount: 0, totalBatches: 0, cachedBatches: 0, elapsedMs: Date.now() - t0 };
+  }
+
+  let colabSession: ColabSessionReceipt | undefined;
+  let cachedBatches = 0;
+
+  if (isCloud) {
+    const stageLimit = Math.max(1, options.stageBatchLimit ?? (totalBatches >= 64 ? 32 : 16));
+    const allCloudTasks: TCloudTask[] = [];
+    const stageGroups: Array<{ readonly cacheKey: string; readonly tasks: readonly Record<string, unknown>[] }> = [];
+    let globalBatchIdx = 0;
+
+    for (const segPlan of plan.segments) {
+      const segCloudTasks: TCloudTask[] = segPlan.shardBatches.map((shardUris, segBatchIdx) =>
+        options.buildCloudTask({
+          segment: segPlan.segment,
+          localFrom: segPlan.localFrom,
+          localTo: segPlan.localTo,
+          segBatchIdx,
+          globalBatchIdx: globalBatchIdx++,
+          shardUris,
+        }),
+      );
+      allCloudTasks.push(...segCloudTasks);
+      const stageChunks = chunkArray(segCloudTasks, stageLimit);
+      for (let segStageIdx = 0; segStageIdx < stageChunks.length; segStageIdx++) {
+        const cacheKey = `${options.workloadKey}/${segPlan.segment.id}_st${segStageIdx}_${segPlan.segment.indexSha256.slice(0, 16)}_${segPlan.localFrom}_${segPlan.localTo}_b${options.shardsPerBatch}_l${stageLimit}`;
+        stageGroups.push({
+          cacheKey,
+          tasks: stageChunks[segStageIdx]!,
+        });
+      }
+    }
+
+    const colabRes = await runColabA100DqlJob({
+      payload: {
+        kind: "worker-batches",
+        name: options.label,
+        workerInit: options.workerInit,
+        tasks: allCloudTasks,
+        stageGroups,
+        stageBatchLimit: stageLimit,
+        ...(options.concurrency !== undefined ? { concurrency: options.concurrency } : {}),
+      },
+      getGcsToken: (force) => getGcsBearerToken(force),
+      config: options.colabConfig,
+      onStageResult: (_stageIdx, st) => {
+        for (const r of st.results ?? []) {
+          void options.onBatchResult(r as TBatchResult);
+        }
+      },
+    });
+    colabSession = colabRes.colabSession;
+  } else {
+    const localCacheBase =
+      options.localCacheDir !== undefined
+        ? options.localCacheDir
+        : process.env.MEV_PARQUET_LOCAL_SEGMENT_CACHE === "1"
+          ? process.env.MEV_COLAB_STAGE_CACHE_DIR?.trim() || null
+          : null;
+    const workerInitSha = localCacheBase ? sha256(JSON.stringify(options.workerInit)).slice(0, 20) : "";
+    const pendingTasks: Array<{ task: TLocalTask; cacheFile: string | null }> = [];
+    let globalBatchIdx = 0;
+
+    for (const segPlan of plan.segments) {
+      for (let segBatchIdx = 0; segBatchIdx < segPlan.shardBatches.length; segBatchIdx++) {
+        const shardUris = segPlan.shardBatches[segBatchIdx]!;
+        const task = options.buildLocalTask({
+          segment: segPlan.segment,
+          localFrom: segPlan.localFrom,
+          localTo: segPlan.localTo,
+          segBatchIdx,
+          globalBatchIdx: globalBatchIdx++,
+          shardUris,
+        });
+        let cacheFile: string | null = null;
+        if (localCacheBase) {
+          const preparedForHash = options.prepareLocalTask ? options.prepareLocalTask(task, false) : task;
+          const batchHash = sha256(
+            JSON.stringify([
+              options.workloadKey,
+              segPlan.segment.indexSha256,
+              segPlan.localFrom,
+              segPlan.localTo,
+              options.shardsPerBatch,
+              segBatchIdx,
+              workerInitSha,
+              preparedForHash,
+            ]),
+          ).slice(0, 28);
+          cacheFile = path.join(
+            localCacheBase,
+            "local-segments",
+            options.workloadKey,
+            `${segPlan.segment.id}_b${segBatchIdx}_${batchHash}.json.gz`,
+          );
+          if (fs.existsSync(cacheFile)) {
+            try {
+              const cached = JSON.parse(zlib.gunzipSync(await fsp.readFile(cacheFile)).toString("utf8")) as TBatchResult;
+              cachedBatches += 1;
+              await options.onBatchResult(cached);
+              continue;
+            } catch {
+              // Recompute on corrupt cache
+            }
+          }
+        }
+        pendingTasks.push({ task, cacheFile });
+      }
+    }
+
+    if (pendingTasks.length > 0) {
+      if (localCacheBase) {
+        await fsp.mkdir(path.join(localCacheBase, "local-segments", options.workloadKey), { recursive: true });
+      }
+      type WrappedLocalTask = TLocalTask & { __cacheIdx?: number };
+      const wrappedTasks: WrappedLocalTask[] = pendingTasks.map((p, idx) => ({
+        ...p.task,
+        __cacheIdx: idx,
+      }));
+      await runWorkerPool<WrappedLocalTask, TBatchResult>({
+        workerPath: options.workerPath,
+        workerExecArgv: options.workerExecArgv,
+        workerInit: options.workerInit,
+        tasks: wrappedTasks,
+        concurrency: options.concurrency ?? Math.max(1, os.cpus().length),
+        label: options.label,
+        prepareTask: options.prepareLocalTask
+          ? (t, isRetry) => {
+              const { __cacheIdx, ...rest } = t;
+              return {
+                ...options.prepareLocalTask!(rest as unknown as TLocalTask, isRetry),
+                __cacheIdx,
+              };
+            }
+          : undefined,
+        onResult: async (res, completedTask) => {
+          const cIdx = completedTask.__cacheIdx;
+          const cacheFile = cIdx !== undefined ? pendingTasks[cIdx]?.cacheFile ?? null : null;
+          if (cacheFile) {
+            const tmp = `${cacheFile}.tmp.${process.pid}`;
+            await fsp.writeFile(tmp, zlib.gzipSync(Buffer.from(JSON.stringify(res), "utf8"), { level: 1 }));
+            await fsp.rename(tmp, cacheFile);
+          }
+          await options.onBatchResult(res);
+        },
+      });
+    }
+  }
+
+  return {
+    shardCount: plan.shardCount,
+    totalBatches,
+    cachedBatches,
+    elapsedMs: Date.now() - t0,
+    ...(colabSession ? { colabSession } : {}),
+  };
+}
+
 export async function runParquetCombinedEdgesAndCensus(options: {
   readonly storeUri?: string;
   readonly augmentedEdgeSql: string;
@@ -1813,14 +2070,14 @@ export async function runParquetCombinedEdgesAndCensus(options: {
   );
 
   const batchSize = options.shardsPerBatch ?? (isCloud ? 32 : 64);
-  const shardBatches = chunkArray(shardUris, batchSize);
   const selectBodySql = `  tx_hash AS txHash,
   list_transform(traces, lambda _f: ${plan.frameStructDuckSql}) AS frames,
   list_transform(logs, lambda _l: ${plan.logStructDuckSql}) AS logs`;
-  const whereSql = allSelectors || sortedSelectors.length === 0
-    ? `block_number BETWEEN ${options.winFrom} AND ${options.winTo}
+  const buildSegmentWhereSql = (localFrom: number, localTo: number) =>
+    allSelectors || sortedSelectors.length === 0
+      ? `block_number BETWEEN ${localFrom} AND ${localTo}
   AND receipt_status = 1`
-    : `block_number BETWEEN ${options.winFrom} AND ${options.winTo}
+      : `block_number BETWEEN ${localFrom} AND ${localTo}
   AND receipt_status = 1
   AND list_bool_or(list_transform(traces, lambda _sf: coalesce(_sf.status = 1 AND _sf.trace_type = 'call' AND _sf.call_type = 'call' AND left(_sf.input, 10) IN (${quotedSelectors}), false)))`;
 
@@ -1840,19 +2097,50 @@ export async function runParquetCombinedEdgesAndCensus(options: {
     accCensus = options.mergeCensus(accCensus, res.census, uncoveredLimit);
   };
 
-  let colabSession: ColabSessionReceipt | undefined;
   const workerInit = {
     udfBody: plan.udfBody,
     allowedDiscoveryTopics: plan.allowedDiscoveryTopics,
   };
+  const taskMode = options.censusOnly ? "census_only" : "edges_and_census";
+  const label = options.censusOnly
+    ? `parquet-census ${options.winFrom}..${options.winTo}`
+    : `parquet-edges+census ${options.winFrom}..${options.winTo}`;
 
-  if (isCloud) {
-    const tasks = shardBatches.map((batch) => ({
-      mode: options.censusOnly ? "census_only" : "edges_and_census",
+  type LocalEdgesTask = {
+    batch: readonly string[];
+    localFrom: number;
+    localTo: number;
+    mode: string;
+    duckdbSql?: string;
+    selectors: readonly string[];
+    edgeSelectors?: readonly string[];
+    allSelectors: boolean;
+    uncoveredLimit: number;
+    hasExecutionParams: boolean;
+    hasHookData: boolean;
+    includePhysicalExclusion: boolean;
+  };
+
+  const schedRes = await runParquetSegmentSchedule<
+    Record<string, unknown>,
+    LocalEdgesTask,
+    { edges: UpstreamEdgeRow[]; census: Record<string, SelectorTxCensusEntry> }
+  >({
+    storeUri,
+    winFrom: options.winFrom,
+    winTo: options.winTo,
+    workloadKey: taskMode,
+    label,
+    shardsPerBatch: batchSize,
+    concurrency: options.concurrency,
+    colabConfig: options.colabConfig,
+    workerInit,
+    buildCloudTask: ({ localFrom, localTo, shardUris: batch }) => ({
+      mode: taskMode,
       duckdbSql: buildStreamingParquetSelectSql({
         shardUris: batch,
         selectBodySql,
-        whereSql,
+        whereSql: buildSegmentWhereSql(localFrom, localTo),
         threads: 2,
         filesPerStatement: 4,
         remoteSecretPlaceholder: true,
@@ -1864,43 +2152,12 @@ export async function runParquetCombinedEdgesAndCensus(options: {
       hasExecutionParams: plan.hasExecutionParams,
       hasHookData: plan.hasHookData,
       includePhysicalExclusion,
-    }));
-    const colabRes = await runColabA100DqlJob({
-      payload: {
-        kind: "worker-batches",
-        name: options.censusOnly
-          ? `parquet-census ${options.winFrom}..${options.winTo}`
-          : `parquet-edges+census ${options.winFrom}..${options.winTo}`,
-        workerInit,
-        tasks,
-        ...(tasks.length >= 64 ? { stageBatchLimit: 32 } : {}),
-        ...(options.concurrency !== undefined ? { concurrency: options.concurrency } : {}),
-      },
-      getGcsToken: (force) => getGcsBearerToken(force),
-      config: options.colabConfig,
-      onStageResult: (_stageIdx, st) => {
-        for (const r of st.results ?? []) {
-          foldBatchResult(r as { edges: UpstreamEdgeRow[]; census: Record<string, SelectorTxCensusEntry> });
-        }
-      },
-    });
-    colabSession = colabRes.colabSession;
-  } else {
-    type EdgesTask = {
-      batch: readonly string[];
-      mode: string;
-      duckdbSql?: string;
-      selectors: readonly string[];
-      edgeSelectors?: readonly string[];
-      allSelectors: boolean;
-      uncoveredLimit: number;
-      hasExecutionParams: boolean;
-      hasHookData: boolean;
-      includePhysicalExclusion: boolean;
-    };
-    const tasks: EdgesTask[] = shardBatches.map((batch) => ({
+    }),
+    buildLocalTask: ({ localFrom, localTo, shardUris: batch }) => ({
       batch,
-      mode: options.censusOnly ? "census_only" : "edges_and_census",
+      localFrom,
+      localTo,
+      mode: taskMode,
       selectors: sortedSelectors,
       ...(sortedEdgeSelectors !== undefined ? { edgeSelectors: sortedEdgeSelectors } : {}),
       allSelectors,
@@ -1908,29 +2165,17 @@ export async function runParquetCombinedEdgesAndCensus(options: {
       hasExecutionParams: plan.hasExecutionParams,
       hasHookData: plan.hasHookData,
       includePhysicalExclusion,
-    }));
-
-    await runWorkerPool<
-      EdgesTask,
-      { edges: UpstreamEdgeRow[]; census: Record<string, SelectorTxCensusEntry> }
-    >({
-      workerInit,
-      tasks,
-      concurrency: options.concurrency ?? Math.max(1, os.cpus().length),
-      label: options.censusOnly
-        ? `parquet-census ${options.winFrom}..${options.winTo}`
-        : `parquet-edges+census ${options.winFrom}..${options.winTo}`,
-      prepareTask: (task) => ({
-        ...task,
-        duckdbSql: buildStreamingParquetSelectSql({
-          shardUris: task.batch,
-          selectBodySql,
-          whereSql,
-        }),
+    }),
+    prepareLocalTask: (task) => ({
+      ...task,
+      duckdbSql: buildStreamingParquetSelectSql({
+        shardUris: task.batch,
+        selectBodySql,
+        whereSql: buildSegmentWhereSql(task.localFrom, task.localTo),
       }),
-      onResult: foldBatchResult,
-    });
-  }
+    }),
+    onBatchResult: foldBatchResult,
+  });
 
   const emptyCensus: Record<string, SelectorTxCensusEntry> = {};
   const finalCensus = options.mergeCensus(accCensus, emptyCensus, 25);
@@ -1938,9 +2183,9 @@ export async function runParquetCombinedEdgesAndCensus(options: {
   return {
     edges: accEdges,
     census: finalCensus,
-    shardCount: shardUris.length,
+    shardCount: schedRes.shardCount,
     elapsedMs: Date.now() - t0,
-    ...(colabSession ? { colabSession } : {}),
+    ...(schedRes.colabSession ? { colabSession: schedRes.colabSession } : {}),
   };
 }
 
@@ -1978,9 +2223,7 @@ export async function runParquetFundingSources(options: {
   assert(rules.length > 0, "failed to extract funding rules from fundingSql");
   const quotedFundingSelectors = [...new Set(rules.map((r) => `'${r.selector}'`))].join(",");
 
-  const shardUris = await selectOverlappingShardUris(storeUri, options.winFrom, options.winTo);
   const batchSize = options.shardsPerBatch ?? (isCloud ? 64 : 96);
-  const shardBatches = chunkArray(shardUris, batchSize);
   const selectBodySql = `  block_number,
   block_hash,
   tx_hash,
@@ -1994,85 +2237,73 @@ export async function runParquetFundingSources(options: {
     'to_address': _f.to_address,
     'input': _f.input
   }) AS traces`;
-  const whereSql = `block_number BETWEEN ${options.winFrom} AND ${options.winTo}
+  const buildFundingWhereSql = (localFrom: number, localTo: number) => `block_number BETWEEN ${localFrom} AND ${localTo}
   AND receipt_status = 1
   AND list_bool_or(list_transform(traces, lambda _sf: coalesce(_sf.status = 1 AND _sf.trace_type = 'call' AND _sf.call_type = 'call' AND left(_sf.input, 10) IN (${quotedFundingSelectors}), false)))`;
 
   let accRows: RawFundingWitnessRow[] = [];
-  let colabSession: ColabSessionReceipt | undefined;
+  type LocalFundingTask = {
+    batch: readonly string[];
+    localFrom: number;
+    localTo: number;
+    mode: string;
+    duckdbSql?: string;
+    rules: readonly { selector: string; callback: string }[];
+  };
 
-  if (isCloud) {
-    const tasks = shardBatches.map((batch) => ({
+  const schedRes = await runParquetSegmentSchedule<
+    Record<string, unknown>,
+    LocalFundingTask,
+    { rows: RawFundingWitnessRow[] }
+  >({
+    storeUri,
+    winFrom: options.winFrom,
+    winTo: options.winTo,
+    workloadKey: "funding",
+    label: `parquet-funding ${options.winFrom}..${options.winTo}`,
+    shardsPerBatch: batchSize,
+    concurrency: options.concurrency,
+    colabConfig: options.colabConfig,
+    workerInit: { fundingUdfBody },
+    buildCloudTask: ({ localFrom, localTo, shardUris: batch }) => ({
       mode: "funding",
       duckdbSql: buildStreamingParquetSelectSql({
         shardUris: batch,
         selectBodySql,
-        whereSql,
+        whereSql: buildFundingWhereSql(localFrom, localTo),
         threads: 2,
         filesPerStatement: 2,
         remoteSecretPlaceholder: true,
       }),
       rules,
-    }));
-    const colabRes = await runColabA100DqlJob({
-      payload: {
-        kind: "worker-batches",
-        name: `parquet-funding ${options.winFrom}..${options.winTo}`,
-        workerInit: { fundingUdfBody },
-        tasks,
-        ...(options.concurrency !== undefined ? { concurrency: options.concurrency } : {}),
-      },
-      getGcsToken: (force) => getGcsBearerToken(force),
-      config: options.colabConfig,
-    });
-    colabSession = colabRes.colabSession;
-    for (const st of colabRes.stages) {
-      for (const r of st.results ?? []) {
-        const parsed = r as { rows: RawFundingWitnessRow[] };
-        if (parsed.rows.length > 0) {
-          accRows = mergeRawFundingRows(accRows, parsed.rows);
-        }
-      }
-    }
-  } else {
-    type FundingTask = {
-      batch: readonly string[];
-      mode: string;
-      duckdbSql?: string;
-      rules: readonly { selector: string; callback: string }[];
-    };
-    const tasks: FundingTask[] = shardBatches.map((batch) => ({
+    }),
+    buildLocalTask: ({ localFrom, localTo, shardUris: batch }) => ({
       batch,
+      localFrom,
+      localTo,
       mode: "funding",
       rules,
-    }));
-
-    await runWorkerPool<FundingTask, { rows: RawFundingWitnessRow[] }>({
-      workerInit: { fundingUdfBody },
-      tasks,
-      concurrency: options.concurrency ?? Math.max(1, os.cpus().length),
-      label: `parquet-funding ${options.winFrom}..${options.winTo}`,
-      prepareTask: (task) => ({
-        ...task,
-        duckdbSql: buildStreamingParquetSelectSql({
-          shardUris: task.batch,
-          selectBodySql,
-          whereSql,
-          filesPerStatement: 24,
-        }),
+    }),
+    prepareLocalTask: (task) => ({
+      ...task,
+      duckdbSql: buildStreamingParquetSelectSql({
+        shardUris: task.batch,
+        selectBodySql,
+        whereSql: buildFundingWhereSql(task.localFrom, task.localTo),
+        filesPerStatement: 24,
       }),
-      onResult: (res) => {
-        if (res.rows.length > 0) {
-          accRows = mergeRawFundingRows(accRows, res.rows);
-        }
-      },
-    });
-  }
+    }),
+    onBatchResult: (res) => {
+      if (res.rows.length > 0) {
+        accRows = mergeRawFundingRows(accRows, res.rows);
+      }
+    },
+  });
 
   return {
     rows: accRows,
-    shardCount: shardUris.length,
+    shardCount: schedRes.shardCount,
     elapsedMs: Date.now() - t0,
-    ...(colabSession ? { colabSession } : {}),
+    ...(schedRes.colabSession ? { colabSession: schedRes.colabSession } : {}),
   };
 }

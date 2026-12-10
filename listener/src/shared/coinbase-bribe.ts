@@ -43,6 +43,9 @@ export const NATIVE_COINBASE_SWEEP_GAS_OVERHEAD = 18_000n;
 
 export const BOTVM_NATIVE_COINBASE_SWEEP_OPCODE = 0x10;
 export const BOTVM_V2_NATIVE_SWEEP_MAGIC_HEX = "424f54564d563210";
+export const BOTVM_FAST_WETH_SWEEP_OPCODE = 0x12;
+export const BOTVM_V3_FAST_OPCODES_MAGIC_HEX = "424f54564d563312";
+export const FAST_WETH_SWEEP_GAS_OVERHEAD = 15_000n;
 
 export function supportsBotVmNativeCoinbaseSweep(runtimeCodeHex: string | undefined): boolean {
   return (
@@ -51,7 +54,18 @@ export function supportsBotVmNativeCoinbaseSweep(runtimeCodeHex: string | undefi
   );
 }
 
-export function resolveCoinbaseSweepGasOverhead(nativeSweepSupported = false): bigint {
+export function supportsBotVmV3FastOpcodes(runtimeCodeHex: string | undefined): boolean {
+  return (
+    typeof runtimeCodeHex === "string" &&
+    runtimeCodeHex.toLowerCase().includes(BOTVM_V3_FAST_OPCODES_MAGIC_HEX)
+  );
+}
+
+export function resolveCoinbaseSweepGasOverhead(
+  nativeSweepSupported = false,
+  fastV3SweepSupported = false,
+): bigint {
+  if (fastV3SweepSupported) return FAST_WETH_SWEEP_GAS_OVERHEAD;
   return nativeSweepSupported ? NATIVE_COINBASE_SWEEP_GAS_OVERHEAD : COINBASE_SWEEP_GAS_OVERHEAD;
 }
 
@@ -274,4 +288,150 @@ export function buildNativeCoinbaseSweepCalldata(input: {
     script,
     ownerPayoutWei: grossProfitWeth - bribeWei,
   };
+}
+
+/**
+ * Encodes BotVM v3 fast WETH sweep envelope (opcode 0x12):
+ *   [0x12][bribeWei:12][minPostWeth:12][withdrawAmt:12][origScript...]
+ * Skips the cold pre-arb WETH.balanceOf(this) call (~2,534 gas saved) while
+ * enforcing postWeth >= preWethBalance + grossProfitWeth so pre-existing dust
+ * is never touched, withdrawing exact grossProfitWeth, tipping coinbase, and
+ * sweeping the remainder to owner.
+ */
+export function buildFastWethSweepCalldata(input: {
+  executeCalldataHex: string;
+  preWethBalance: bigint;
+  grossProfitWeth: bigint;
+  bribeWei: bigint;
+  useRawEntry?: boolean;
+}): {
+  calldataHex: string;
+  script: Uint8Array;
+  ownerPayoutWei: bigint;
+  minPostWeth: bigint;
+} {
+  const { preWethBalance, grossProfitWeth, bribeWei } = input;
+  if (preWethBalance < 0n) {
+    throw new Error("fast WETH sweep preWethBalance must be >= 0");
+  }
+  if (grossProfitWeth <= 0n || grossProfitWeth > MAX_UINT96) {
+    throw new Error("fast WETH sweep grossProfitWeth must be in (0, 2^96)");
+  }
+  const minPostWeth = preWethBalance + grossProfitWeth;
+  if (minPostWeth > MAX_UINT96) {
+    throw new Error("fast WETH sweep minPostWeth exceeds uint96");
+  }
+  if (bribeWei < 0n || bribeWei > grossProfitWeth) {
+    throw new Error("fast WETH sweep bribeWei must be in [0, grossProfitWeth]");
+  }
+  const origScript = decodeBotVmExecuteScript(input.executeCalldataHex);
+  const bribe12 = uint256ToBytes(bribeWei).slice(20);
+  const minPost12 = uint256ToBytes(minPostWeth).slice(20);
+  const withdraw12 = uint256ToBytes(grossProfitWeth).slice(20);
+  const script = concatBytes(
+    Uint8Array.of(BOTVM_FAST_WETH_SWEEP_OPCODE),
+    bribe12,
+    minPost12,
+    withdraw12,
+    origScript,
+  );
+  const calldataHex = input.useRawEntry
+    ? BOTVM_EXECUTE_RAW_SELECTOR + ethers.hexlify(script).slice(2)
+    : buildExecuteCalldata(script);
+  return {
+    calldataHex,
+    script,
+    ownerPayoutWei: grossProfitWeth - bribeWei,
+    minPostWeth,
+  };
+}
+
+export type WethSweepEncodingMode = "v3-fast-0x12" | "v2-native-0x10" | "legacy-tipper";
+
+/**
+ * Unified WETH coinbase-sweep encoder shared across BlockScan, OFA-Backrun, and Replay.
+ * Automatically picks the lowest-gas supported BotVM envelope:
+ *   1. BotVM v3 `0x12` FAST_WETH_SWEEP when `fastV3SweepSupported` and `preWethBalance` is known
+ *      (and `preWethBalance + grossProfitWeth <= uint96`), skipping cold pre-balance reads (~15k gas).
+ *   2. BotVM v2 `0x10` NATIVE_COINBASE_SWEEP when `nativeSweepSupported || fastV3SweepSupported` (~18k gas).
+ *   3. Legacy external CoinbaseTipper envelope otherwise (~39k gas).
+ */
+export function canUseFastV3WethSweep(
+  fastV3SweepSupported: boolean | undefined,
+  preWethBalance: bigint | undefined,
+  grossProfitWeth: bigint,
+): preWethBalance is bigint {
+  return (
+    fastV3SweepSupported === true &&
+    preWethBalance !== undefined &&
+    preWethBalance >= 0n &&
+    grossProfitWeth > 0n &&
+    preWethBalance + grossProfitWeth <= MAX_UINT96
+  );
+}
+
+export function buildOptimalWethSweepCalldata(input: {
+  readonly executeCalldataHex: string;
+  readonly botvmAddress: string;
+  readonly ownerAddress: string;
+  readonly grossProfitWeth: bigint;
+  readonly bribeWei: bigint;
+  readonly preWethBalance?: bigint;
+  readonly nativeSweepSupported?: boolean;
+  readonly fastV3SweepSupported?: boolean;
+  readonly useRawEntry?: boolean;
+  readonly tipperAddress?: string;
+}): {
+  readonly calldataHex: string;
+  readonly script: Uint8Array;
+  readonly ownerPayoutWei: bigint;
+  readonly mode: WethSweepEncodingMode;
+  readonly minPostWeth?: bigint;
+} {
+  const {
+    executeCalldataHex,
+    botvmAddress,
+    ownerAddress,
+    grossProfitWeth,
+    bribeWei,
+    preWethBalance,
+    nativeSweepSupported = false,
+    fastV3SweepSupported = false,
+    useRawEntry,
+    tipperAddress,
+  } = input;
+  const resolvedRawEntry =
+    useRawEntry ??
+    (executeCalldataHex.slice(0, 10).toLowerCase() === BOTVM_EXECUTE_RAW_SELECTOR);
+
+  if (canUseFastV3WethSweep(fastV3SweepSupported, preWethBalance, grossProfitWeth)) {
+    const fast = buildFastWethSweepCalldata({
+      executeCalldataHex,
+      preWethBalance,
+      grossProfitWeth,
+      bribeWei,
+      useRawEntry: resolvedRawEntry,
+    });
+    return { ...fast, mode: "v3-fast-0x12" };
+  }
+
+  if (nativeSweepSupported || fastV3SweepSupported) {
+    const native = buildNativeCoinbaseSweepCalldata({
+      executeCalldataHex,
+      grossProfitWeth,
+      bribeWei,
+      useRawEntry: resolvedRawEntry,
+    });
+    return { ...native, mode: "v2-native-0x10" };
+  }
+
+  const legacy = buildCoinbaseSweepCalldata({
+    executeCalldataHex,
+    botvmAddress,
+    ownerAddress,
+    grossProfitWeth,
+    bribeWei,
+    tipperAddress,
+  });
+  return { ...legacy, mode: "legacy-tipper" };
 }
