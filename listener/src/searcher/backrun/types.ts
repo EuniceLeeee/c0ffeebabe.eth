@@ -33,6 +33,7 @@ export interface BackrunPendingTxEvent {
   readonly chainId?: string;
   readonly accessList?: readonly Eip2930AccessListEntry[];
   readonly authorizationList?: readonly Eip7702Authorization[];
+  readonly blobVersionedHashes?: readonly string[];
 }
 
 export interface BackrunBlockHeader {
