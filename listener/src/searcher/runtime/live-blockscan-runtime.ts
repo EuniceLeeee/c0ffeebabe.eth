@@ -5177,6 +5177,8 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     latestPricingSnapshot: () => currentRuntimeCoordinator.latestPricingSnapshot(),
     strictRuntimeRoot: () => strictRuntimeRoot,
     strictSessionFor,
+    /** The one enumeration hop limit; every trigger mode (BlockScan, backrun) uses it. */
+    enumerationMaxHops: blockScanMaxHops,
     shutdown,
   };
 }

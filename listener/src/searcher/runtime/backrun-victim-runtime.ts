@@ -56,7 +56,6 @@ export interface BackrunVictimRuntimeOptions {
   readonly standingMarkerPath?: string;
   readonly bribeBps?: number;
   readonly minNetProfitWei?: bigint;
-  readonly maxHops?: number;
   readonly minSpreadBps?: number;
   readonly evalBudgetMs?: number;
   readonly round3bTailBudgetMs?: number;
@@ -286,7 +285,7 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     if (result.mode !== "unchanged") {
       schedulePrewarm();
       log(`overlay ${result.mode} block=${result.sourceBlock} applied=${result.applied} removed=${result.removed} ` +
-        `quoted=${graph.quotedEdgeCount}`);
+        `quoted=${graph.quotedEdgeCount} historical=${graph.historicalEdgeCount}`);
     }
   };
 
@@ -312,7 +311,8 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     routeCompiler: compiler,
     ...(options.bribeBps !== undefined ? { bribeBps: options.bribeBps } : {}),
     ...(options.minNetProfitWei !== undefined ? { minNetProfitWei: options.minNetProfitWei } : {}),
-    ...(options.maxHops !== undefined ? { maxHops: options.maxHops } : {}),
+    // One hop limit for every trigger mode and every route kind (swap or credit).
+    maxHops: runtime.enumerationMaxHops,
     ...(options.minSpreadBps !== undefined ? { minSpreadBps: options.minSpreadBps } : {}),
     evalBudgetMs: evalBudgetMs ?? options.evalBudgetMs ?? 450,
     ...(options.round3bTailBudgetMs !== undefined ? { round3bTailBudgetMs: options.round3bTailBudgetMs } : {}),

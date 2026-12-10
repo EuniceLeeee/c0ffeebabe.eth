@@ -9,6 +9,8 @@ import {
   visitEffectiveEnumerationQuotes,
   type EffectiveEnumerationPricing,
 } from "../blockscan-effective-mid.js";
+import { createBlockScanHistoricalScreen } from "../detector/blockscan-scanner-production.js";
+import type { ResolvedBlockScanQuote } from "../detector/blockscan-scanner-core.js";
 import {
   RUST_ENUMERATOR_API_VERSION,
   RUST_ENUMERATOR_BINARY,
@@ -27,8 +29,10 @@ import type { BackrunOverlayCycleCandidate, BackrunPostVictimEdgeQuote } from ".
 /**
  * Backrun overlay graph.
  *
- * A read-only projection of the BlockScan runtime's published effective pricing
- * (the same `visitEffectiveEnumerationQuotes` rows BlockScan enumerates). It owns
+ * A read-only projection of the BlockScan runtime's published effective pricing:
+ * the same screen BlockScan's production scanner enumerates, i.e. current-N
+ * quoted rows plus the historical ranking hints of untouched edges
+ * (`createBlockScanHistoricalScreen`). It owns
  * only consumer-local search state: the ETH reference marks, per-token offer books
  * and one Rust `JointGraphSession` initialised with the backrun hop policy.
  *
@@ -59,6 +63,8 @@ export interface BackrunEdgeQuote {
   readonly amountIn: bigint;
   readonly amountOut: bigint;
   readonly variantId?: string;
+  /** Historical ranking hint (edge untouched since its quote), not a current-N quote. */
+  readonly historical?: true;
 }
 
 export interface OverlayEnumerateOptions {
@@ -227,6 +233,7 @@ export class BackrunOverlayGraph {
   private defaultFundingSet: ReadonlySet<string> = new Set([WETH_LOWER]);
   private defaultFundingTokens: readonly string[] = [WETH_LOWER];
 
+  private historicalQuoteCount = 0;
   private sourceBlock = 0;
   private sourceBlockHash = "";
   private sourceGeneration = 0;
@@ -244,6 +251,11 @@ export class BackrunOverlayGraph {
 
   get quotedEdgeCount(): number {
     return this.quotesById.size;
+  }
+
+  /** Of `quotedEdgeCount`, edges carried as historical ranking hints. */
+  get historicalEdgeCount(): number {
+    return this.historicalQuoteCount;
   }
 
   get currentSourceBlock(): number {
@@ -305,7 +317,9 @@ export class BackrunOverlayGraph {
   applyPricing(pricing: EffectiveEnumerationPricing): ApplyPricingResult {
     const quotes = new Map<string, BackrunEdgeQuote>();
     const rows = pricing.effectiveMids?.rows;
+    const current = new Map<string, ResolvedBlockScanQuote>();
     visitEffectiveEnumerationQuotes(pricing, (key, quote) => {
+      current.set(key, quote);
       const variantId = rows?.get(key)?.executionVerification?.variantId;
       quotes.set(key, Object.freeze({
         amountIn: quote.quoteAmountIn,
@@ -313,6 +327,20 @@ export class BackrunOverlayGraph {
         ...(variantId ? { variantId } : {}),
       }));
     });
+    // Untouched edges keep only a historical ranking hint after each block; the
+    // production scanner merges those back into its search screen, and so must
+    // the backrun search, or it would only see the few edges re-quoted this block.
+    let historical = 0;
+    const screen = createBlockScanHistoricalScreen(pricing.effectiveMids, pricing.graph.edges, current);
+    if (screen) {
+      for (const id of screen.hinted) {
+        const q = screen.mids.get(id);
+        if (!q || quotes.has(id) || q.quoteAmountIn <= 0n || q.quoteAmountOut <= 0n) continue;
+        quotes.set(id, Object.freeze({ amountIn: q.quoteAmountIn, amountOut: q.quoteAmountOut, historical: true as const }));
+        historical++;
+      }
+    }
+    this.historicalQuoteCount = historical;
     const edges = pricing.graph.edges;
     const rebuild = this.session === undefined || this.graphEdges !== edges;
     const mode: ApplyPricingResult["mode"] = this.session === undefined ? "initial" : rebuild ? "rebuild" : "delta";
