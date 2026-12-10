@@ -1,5 +1,6 @@
 import {
   assertDefinedFamilyPlugin,
+  defineClaimFamily,
   defineFundingFamily,
   defineCreditFamily,
   defineProtocolFamily,
@@ -9,6 +10,7 @@ import {
 import { compileSelectorNativeExecutionFamily } from "./selector-native-family.js";
 import { compileSelectorNativeFundingFamily } from "./selector-native-funding.js";
 import { compileSelectorNativeCreditFamily } from "./selector-native-credit.js";
+import { compileSelectorNativeClaimFamily } from "./selector-native-claim.js";
 import {
   normalizeSelectorFamilyDefinition,
   selectorFamilySemanticHash,
@@ -38,6 +40,7 @@ export function defineSelectorFamilyModule(raw: unknown): SelectorFamilyModule {
   const plugin = definition.domain === "funding"
     ? defineFundingFamily(compileSelectorNativeFundingFamily(definition))
     : definition.domain === "credit" ? defineCreditFamily(compileSelectorNativeCreditFamily(definition))
+    : definition.domain === "claim" ? defineClaimFamily(compileSelectorNativeClaimFamily(definition))
     : definition.domain === "protocol"
       ? defineProtocolFamily(compileSelectorNativeExecutionFamily<"protocol">(definition))
       : defineSwapFamily(compileSelectorNativeExecutionFamily<"swap">(definition));

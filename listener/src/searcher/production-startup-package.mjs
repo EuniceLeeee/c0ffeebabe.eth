@@ -397,7 +397,7 @@ export function resolveSealedPackageFamilyActivation({
       continue;
     }
 
-    if (def.domain === "funding") {
+    if (def.domain === "funding" || def.domain === "claim") {
       familyEnv[envKey] = act?.enabled ? "1" : "0";
     } else if (def.domain === "credit") {
       familyEnv[envKey] = "0";
@@ -845,7 +845,7 @@ function extractFamilyEnvAndActiveCount(configObj, venueMetaList = null) {
   if (venueMetaList) {
     let activeSelectorCount = 0;
     for (const item of venueMetaList) {
-      if (item.domain === "funding") continue;
+      if (item.domain === "funding" || item.domain === "claim") continue;
       if (familyEnv[item.envKey] === "1") activeSelectorCount++;
     }
     return { familyEnv, activeFamilyCount: activeSelectorCount };

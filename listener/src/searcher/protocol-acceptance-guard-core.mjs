@@ -571,6 +571,9 @@ export function resolveUnifiedAcceptanceRuntimeInputs({
     if (domain === "funding") {
       familyEnv[envKey] = defaultEnabled ? "1" : "0";
       if (defaultEnabled) infraSelectors.push(selector);
+    } else if (domain === "claim") {
+      const claimEnabled = explicitEnv === "0" ? false : explicitEnv === "1" ? true : defaultEnabled;
+      familyEnv[envKey] = claimEnabled ? "1" : "0";
     } else if (domain === "credit") {
       // Credit participates in token-graph enumeration alongside swap & protocol.
       // Adapted credit families (`edge-discovery.json` present) are gated identically

@@ -56,6 +56,7 @@ export const FAMILY_CAPABILITIES_BY_DOMAIN: Readonly<
     "victim",
   ] as const),
   funding: Object.freeze(["capture", "discovery", "funding"] as const),
+  claim: Object.freeze(["capture", "discovery", "execution"] as const),
   credit: Object.freeze([
     "capture",
     "discovery",

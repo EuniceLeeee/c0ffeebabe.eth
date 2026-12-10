@@ -6,7 +6,7 @@ type Registered = (typeof GENERATED_PRODUCTION_FAMILY_ENTRIES)[number]["module"]
 
 export function isCapableSqlExecutionLeg(
   m: Registered,
-): m is Registered & {definition: Exclude<Registered["definition"], {readonly domain: "funding"}>} {
+): m is Registered & {definition: Exclude<Registered["definition"], {readonly domain: "funding" | "claim"}>} {
   const d = m.definition;
   if (d.domain === "credit") return d.programs.length > 0;
   return (d.domain === "swap" || d.domain === "protocol") && selectorExecutionPrograms(d).length > 0;
@@ -15,7 +15,7 @@ export function isCapableSqlExecutionLeg(
 /** Candidate SQL intake check for Live source-lazy-on-quote pricing (95 adapted families with authored templates). */
 export function isCapableSqlSourceTemplateLeg(
   m: Registered,
-): m is Registered & {definition: Exclude<Registered["definition"], {readonly domain: "funding"}>} {
+): m is Registered & {definition: Exclude<Registered["definition"], {readonly domain: "funding" | "claim"}>} {
   if (!isCapableSqlExecutionLeg(m)) return false;
   const d = m.definition;
   if (d.domain === "credit") return d.programs.length > 0;
@@ -27,6 +27,6 @@ export function isCapableSqlSourceTemplateLeg(
  * This is selector capability, not a successful binding or price for any given pool. */
 export function isEnabledSqlExecutionLeg(
   m: Registered,
-): m is Registered & {definition: Exclude<Registered["definition"], {readonly domain: "funding"}>} {
+): m is Registered & {definition: Exclude<Registered["definition"], {readonly domain: "funding" | "claim"}>} {
   return m.activation.enabled && isCapableSqlExecutionLeg(m);
 }

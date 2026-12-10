@@ -230,7 +230,7 @@ export function createSqlSelectedAuthority(input: {
     const edge = rows.get(id);
     if (!edge) return undefined;
     const m = sqlSelectorModules.get(edge.selector);
-    if (!m || m.definition.domain === "funding") return undefined;
+    if (!m || m.definition.domain === "funding" || m.definition.domain === "claim") return undefined;
     return resolveLearnedProgramKey(getExecDef(m.definition), id);
   };
   // Immutable pool topology calls (e.g. Curve coins / MetaRegistry) and

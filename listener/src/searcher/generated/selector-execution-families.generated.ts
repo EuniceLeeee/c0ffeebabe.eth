@@ -117,6 +117,7 @@ export const PRODUCTION_SELECTOR_EXECUTION_FAMILY_IDS: readonly string[] = Objec
   "execution:0xb72df5de:abi-476bd4cc6ff7a70c44fd834e974c18135ca2cae17ed34529a2ed282ebc0b64bb",
   "execution:0xba087652:abi-6225d388973c291bd342ac03367aa9c0b1c6e27293daeac2f043b5634b0cb236",
   "execution:0xbc157ac1:abi-2e695f609398d02f49677a278a656d4f0ebf4083ab2723cad5698e34a0b8bb1a",
+  "execution:0xbc25cf77:abi-fb2019e20d9e30712b6b6397186d1a8e2f8c5f8350f9026a42db3ff808ec1f60",
   "execution:0xbd6015b4:abi-40dc02cc9929f03a644dda9f1245ae358a8a5e503902185a7dcd74c57433c821",
   "execution:0xbd6d894d:abi-7539de136e692341dc4b095dc6e299bc980fea2000b5a35dc83f68cfbcf312ab",
   "execution:0xc2a672e0:abi-78eecadb9d25ff22c6ecca3d4e7afddc4bf1097a8b19a488c1426f597188c3ab",

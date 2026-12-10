@@ -8,6 +8,7 @@ import type { FamilyDomain } from "./venues/adapter-family-plugin.js";
 import { selectorNativeFamilyId } from "./venues/selector-native-definition.js";
 import { selectorNativeFundingFamilyId } from "./venues/selector-native-funding-definition.js";
 import { selectorNativeCreditFamilyId } from "./venues/selector-native-credit-definition.js";
+import { selectorNativeClaimFamilyId } from "./venues/selector-native-claim-definition.js";
 import { normalizeSelectorFamilyDefinition } from "./venues/selector-family-definition.js";
 import { productionFamilySourceDirectory } from "./venues/production-families/tracked-sources.js";
 
@@ -47,10 +48,15 @@ export function renderDeclarativeProductionEntry(input: {
   const doc = normalizeSelectorFamilyDefinition(input.document);
   const funding = doc.domain === "funding";
   const rawDomain: unknown = funding ? "funding" : doc.domain;
-  if (rawDomain !== "funding" && rawDomain !== "credit" && rawDomain !== "protocol" && rawDomain !== "swap")
+  if (rawDomain !== "funding" && rawDomain !== "credit" && rawDomain !== "protocol" && rawDomain !== "swap" && rawDomain !== "claim")
     throw new Error("unsupported selector-native execution domain");
   const domain = rawDomain;
-  const familyId = String(funding ? selectorNativeFundingFamilyId(doc) : doc.domain === "credit" ? selectorNativeCreditFamilyId(doc) : selectorNativeFamilyId(doc));
+  const familyId = String(
+    funding ? selectorNativeFundingFamilyId(doc)
+      : doc.domain === "credit" ? selectorNativeCreditFamilyId(doc)
+      : doc.domain === "claim" ? selectorNativeClaimFamilyId(doc)
+      : selectorNativeFamilyId(doc),
+  );
   const moduleFile = resolve(sourceRoot, "searcher/venues/selector-family-module.ts");
   const production = resolve(input.productionDirectory ?? productionFamilySourceDirectory(root));
   within(sourceRoot, production);

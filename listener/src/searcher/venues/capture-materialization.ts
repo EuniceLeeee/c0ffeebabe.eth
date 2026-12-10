@@ -3,6 +3,7 @@ import type {
   CaptureNominationInput,
   CaptureNominationProvider,
   CaptureObservationIntent,
+  ClaimCaptureVector,
   CreditCaptureVector,
   DiscoverySemantics,
   FamilyCandidate,
@@ -255,6 +256,32 @@ export function createFundingCaptureMaterialization(input: {
           binding.minProfit,
           "funding capture minProfit",
         ),
+      });
+    },
+  };
+}
+
+export function createClaimCaptureMaterialization(input: {
+  readonly familyId: FamilyId;
+}): CaptureMaterializationSemantics {
+  return {
+    materialize(descriptor: FamilyCaptureDescriptor): ClaimCaptureVector {
+      assertDescriptorFamily(descriptor, input.familyId);
+      const binding = record(descriptor.opaqueBinding, "claim capture binding");
+      exactKeys(
+        binding,
+        ["executor", "quotedSurplus", "target", "tokenOut"],
+        "claim capture binding",
+      );
+      return Object.freeze({
+        kind: "claim" as const,
+        target: text(binding.target, "claim capture target"),
+        tokenOut: text(binding.tokenOut, "claim capture tokenOut"),
+        quotedSurplus: decimalBigint(
+          binding.quotedSurplus,
+          "claim capture quotedSurplus",
+        ),
+        executor: text(binding.executor, "claim capture executor"),
       });
     },
   };
