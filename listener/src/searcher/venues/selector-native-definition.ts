@@ -168,7 +168,7 @@ export function validateSelectorOracleTouch(value: unknown): asserts value is Se
   const checkCallSpec = (spec: unknown, requireTo: boolean) => {
     shape(spec, requireTo ? ["to"] : [], ["to", "call", "selector", "args"], "oracle getter call");
     const c = spec as Record<string, any>;
-    if (c.to !== undefined && c.to !== "$pool" && (typeof c.to !== "string" || getAddress(c.to) === ZeroAddress)) {
+    if (c.to !== undefined && c.to !== "$pool" && c.to !== "$tokenIn" && c.to !== "$tokenOut" && (typeof c.to !== "string" || getAddress(c.to) === ZeroAddress)) {
       throw new Error("invalid oracle getter target");
     }
     if ((c.call === undefined) === (c.selector === undefined)) {

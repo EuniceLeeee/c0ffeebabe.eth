@@ -127,6 +127,20 @@ function resolveArgValue(expr: string, vars: EdgeVars): string | bigint {
   return expr;
 }
 
+function resolveCallTarget(to: string | undefined, vars: EdgeVars, defaultTarget: string): string | null {
+  const raw =
+    to === undefined
+      ? defaultTarget
+      : to === "$pool"
+        ? vars.pool
+        : to === "$tokenIn"
+          ? vars.tokenIn
+          : to === "$tokenOut"
+            ? vars.tokenOut
+            : to.toLowerCase();
+  return validAddr(raw);
+}
+
 function encodeCallSpec(spec: SelectorOracleGetterCallSpec, vars: EdgeVars): string {
   if (spec.selector !== undefined) {
     const sel = spec.selector.toLowerCase();
@@ -220,7 +234,8 @@ export async function resolveSqlOracleTouchDependencies(input: {
       const frontier = new Set<string>();
       const seenTargets = new Set<string>();
       for (const rc of probe.rootCalls) {
-        const target = rc.to === "$pool" || rc.to === undefined ? vars.pool : rc.to.toLowerCase();
+        const target = resolveCallTarget(rc.to, vars, vars.pool);
+        if (!target) continue;
         const addr = decodeReturnAddress(await safeCall(target, encodeCallSpec(rc, vars)));
         if (addr && !stateless.has(addr)) {
           add({ poolAddress: addr });
@@ -234,7 +249,8 @@ export async function resolveSqlOracleTouchDependencies(input: {
           const next: string[] = [];
           for (const parent of current) {
             for (const cc of probe.childCalls) {
-              const target = cc.to === undefined ? parent : cc.to === "$pool" ? vars.pool : cc.to.toLowerCase();
+              const target = resolveCallTarget(cc.to, vars, parent);
+              if (!target) continue;
               const addr = decodeReturnAddress(await safeCall(target, encodeCallSpec(cc, vars)));
               if (addr && !stateless.has(addr)) {
                 add({ poolAddress: addr });
@@ -249,7 +265,8 @@ export async function resolveSqlOracleTouchDependencies(input: {
         }
       }
       for (const tc of probe.traceCalls ?? []) {
-        const target = tc.to === "$pool" || tc.to === undefined ? vars.pool : tc.to.toLowerCase();
+        const target = resolveCallTarget(tc.to, vars, vars.pool);
+        if (!target) continue;
         const trace = await safeTrace(target, encodeCallSpec(tc, vars));
         if (trace) {
           collectTraceStatefulTargets(trace, new Set([vars.pool, vars.tokenIn, vars.tokenOut, WETH_LOWER]), stateless, add);
