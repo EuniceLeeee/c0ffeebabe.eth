@@ -290,6 +290,9 @@ export interface BackrunEvaluationReport {
     readonly round1?: number;
     readonly round2?: number;
     readonly enumerate?: number;
+    /** TS seed-pair phase / Rust DFS phase of `enumerate`. */
+    readonly enumerateSeed?: number;
+    readonly enumerateRust?: number;
     readonly round3a?: number;
     readonly round3b?: number;
   };
@@ -952,6 +955,8 @@ export class VictimOverlayEvaluator {
             round1: round1Ms,
             round2: round2Ms,
             enumerate: enumRes.elapsedMs,
+            enumerateSeed: enumRes.seedMs,
+            enumerateRust: enumRes.rustMs,
           },
         };
       }
@@ -1130,6 +1135,8 @@ export class VictimOverlayEvaluator {
             round1: round1Ms,
             round2: round2Ms,
             enumerate: enumRes.elapsedMs,
+            enumerateSeed: enumRes.seedMs,
+            enumerateRust: enumRes.rustMs,
             round3a: performance.now() - r3aStart,
           },
         };
@@ -1338,6 +1345,8 @@ export class VictimOverlayEvaluator {
             round1: round1Ms,
             round2: round2Ms,
             enumerate: enumRes.elapsedMs,
+            enumerateSeed: enumRes.seedMs,
+            enumerateRust: enumRes.rustMs,
             round3a: round3aMs,
           },
         };
@@ -2122,6 +2131,8 @@ export class VictimOverlayEvaluator {
             round1: round1Ms,
             round2: round2Ms,
             enumerate: enumRes.elapsedMs,
+            enumerateSeed: enumRes.seedMs,
+            enumerateRust: enumRes.rustMs,
             round3a: round3aMs,
             round3b: performance.now() - r3bStart,
           },
@@ -2147,6 +2158,8 @@ export class VictimOverlayEvaluator {
           round1: round1Ms,
           round2: round2Ms,
           enumerate: enumRes.elapsedMs,
+          enumerateSeed: enumRes.seedMs,
+          enumerateRust: enumRes.rustMs,
           round3a: round3aMs,
           round3b: performance.now() - r3bStart,
         },

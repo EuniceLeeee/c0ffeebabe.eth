@@ -215,11 +215,34 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     authoritySource = source;
     supportedFundingTokens = supported;
     graph.setDefaultFundingTokens(supported);
+    schedulePrewarm();
     preparedStrictIds.clear();
     compiler.clearCaches();
     void previousLegs?.close().catch(() => {});
     void previousBackend?.closeAndDrain().catch(() => {});
     log(`authority refreshed source=${source.number} fundingTokens=${supported.length} trialLegs=${trialIds.size}`);
+  };
+
+  // Endpoint-spread seeds for hub tokens are rebuilt once per pricing change on
+  // the block path, so the first victim of a block does not pay the hub scan.
+  let prewarmInFlight: Promise<unknown> | undefined;
+  let prewarmAgain = false;
+  const schedulePrewarm = (): void => {
+    if (prewarmInFlight) {
+      prewarmAgain = true;
+      return;
+    }
+    prewarmInFlight = graph.prewarmEndpointSignals()
+      .catch((error) => {
+        log(`endpoint prewarm failed: ${error instanceof Error ? error.message : String(error)}`);
+      })
+      .finally(() => {
+        prewarmInFlight = undefined;
+        if (prewarmAgain) {
+          prewarmAgain = false;
+          schedulePrewarm();
+        }
+      });
   };
 
   const onPricing = (snapshot: BlockScanStateSnapshot): void => {
@@ -255,6 +278,7 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
         });
     }
     if (result.mode !== "unchanged") {
+      schedulePrewarm();
       log(`overlay ${result.mode} block=${result.sourceBlock} applied=${result.applied} removed=${result.removed} ` +
         `quoted=${graph.quotedEdgeCount}`);
     }
@@ -316,6 +340,7 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     async shutdown() {
       unsubscribe();
       await authorityRefreshInFlight?.catch(() => {});
+      await prewarmInFlight;
       await legSessions?.close().catch(() => {});
       await fundingBackend?.closeAndDrain().catch(() => {});
     },

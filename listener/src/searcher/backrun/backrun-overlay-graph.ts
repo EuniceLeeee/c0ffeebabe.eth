@@ -77,6 +77,8 @@ export interface OverlayEnumerateOptions {
   /** Emit only cycles traversing at least one victim-updated edge (default true). */
   readonly requireOverlayEdge?: boolean;
   readonly deadlineAtMs?: number;
+  /** Minimum DFS time left after seeding, so a slow seed phase never starves Rust (default 10). */
+  readonly minRustBudgetMs?: number;
   readonly threads?: number;
   readonly memoryLimitBytes?: number;
 }
@@ -95,6 +97,23 @@ interface Offer {
   readonly priceNum: bigint;
   readonly priceDen: bigint;
   readonly priceFloat: number;
+}
+
+interface EndpointPair {
+  readonly b: Offer;
+  readonly s: Offer;
+  readonly spread: number;
+}
+
+const ENDPOINT_PAIRS_CACHE_LIMIT = 64;
+
+/** The default funding set always contains WETH, so compare ignoring a missing WETH. */
+function sameFundingSetModuloWeth(tokens: readonly string[], defaults: ReadonlySet<string>): boolean {
+  const given = new Set(tokens.map((t) => t.toLowerCase()));
+  given.add(WETH_LOWER);
+  if (given.size !== defaults.size) return false;
+  for (const t of given) if (!defaults.has(t)) return false;
+  return true;
 }
 
 interface NativeJointGraphSession {
@@ -197,6 +216,14 @@ export class BackrunOverlayGraph {
   private readonly sellOffersByToken = new Map<string, Map<string, Offer>>();
   private readonly topBuyOffersCache = new Map<string, { readonly direct: readonly Offer[]; readonly general: readonly Offer[] }>();
   private readonly topSellOffersCache = new Map<string, { readonly direct: readonly Offer[]; readonly general: readonly Offer[] }>();
+  // Extreme offer price per token (lowest buy / highest sell), used as an O(1)
+  // prefilter so endpoint seeding does not build a sorted book for every
+  // neighbor of a hub token. Non-finite floats map to the permissive bound.
+  private readonly bestBuyFloatCache = new Map<string, number>();
+  private readonly bestSellFloatCache = new Map<string, number>();
+  // Existing current-N endpoint spreads per token (base book, default funding,
+  // strict resource compatibility), cleared on every pricing change.
+  private readonly endpointPairsCache = new Map<string, readonly EndpointPair[]>();
   private defaultFundingSet: ReadonlySet<string> = new Set([WETH_LOWER]);
   private defaultFundingTokens: readonly string[] = [WETH_LOWER];
 
@@ -264,6 +291,7 @@ export class BackrunOverlayGraph {
     this.defaultFundingSet = uniq;
     this.topBuyOffersCache.clear();
     this.topSellOffersCache.clear();
+    this.endpointPairsCache.clear();
   }
 
   getDefaultFundingTokens(): readonly string[] {
@@ -329,6 +357,9 @@ export class BackrunOverlayGraph {
     this.sellOffersByToken.clear();
     this.topBuyOffersCache.clear();
     this.topSellOffersCache.clear();
+    this.bestBuyFloatCache.clear();
+    this.bestSellFloatCache.clear();
+    this.endpointPairsCache.clear();
   }
 
   private rebuild(edges: readonly TokenEdge[], quotes: ReadonlyMap<string, BackrunEdgeQuote>): void {
@@ -426,6 +457,7 @@ export class BackrunOverlayGraph {
       this.buyOffersByToken.get(edge.tokenOut)?.delete(edge.edgeId);
     }
     this.topBuyOffersCache.delete(edge.tokenOut);
+    this.bestBuyFloatCache.delete(edge.tokenOut);
     if (mOut) {
       let map = this.sellOffersByToken.get(edge.tokenIn);
       if (!map) this.sellOffersByToken.set(edge.tokenIn, map = new Map());
@@ -434,6 +466,7 @@ export class BackrunOverlayGraph {
       this.sellOffersByToken.get(edge.tokenIn)?.delete(edge.edgeId);
     }
     this.topSellOffersCache.delete(edge.tokenIn);
+    this.bestSellFloatCache.delete(edge.tokenIn);
   }
 
   private removeOffers(edge: BackrunEdgeRecord): void {
@@ -441,6 +474,136 @@ export class BackrunOverlayGraph {
     this.sellOffersByToken.get(edge.tokenIn)?.delete(edge.edgeId);
     this.topBuyOffersCache.delete(edge.tokenOut);
     this.topSellOffersCache.delete(edge.tokenIn);
+    this.bestBuyFloatCache.delete(edge.tokenOut);
+    this.bestSellFloatCache.delete(edge.tokenIn);
+  }
+
+  /** Existing positive spreads whose open start or end is `token`, best first. */
+  private scanEndpointPairs(token: string, ctx: {
+    readonly fundingSet: ReadonlySet<string>;
+    readonly useDefaultFundingCache: boolean;
+    readonly compatible: (a: Offer, b: Offer) => boolean;
+    readonly effectiveBuy: (o: Offer) => Offer | undefined;
+    readonly effectiveSell: (o: Offer) => Offer | undefined;
+    readonly overlayBestBuy?: ReadonlyMap<string, number>;
+    readonly overlayBestSell?: ReadonlyMap<string, number>;
+  }): EndpointPair[] {
+    const { fundingSet, useDefaultFundingCache, compatible, effectiveBuy, effectiveSell } = ctx;
+    const SLACK = 1e-9;
+    const pairs: EndpointPair[] = [];
+    // (b: T->C, s: C->Y): an existing spread at C whose open start is T.
+    for (const eid of this.outgoingEdgesByToken.get(token) ?? []) {
+      const e = this.edgesById.get(eid)!;
+      const raw = this.buyOffersByToken.get(e.tokenOut)?.get(eid);
+      const b = raw && effectiveBuy(raw);
+      if (!b) continue;
+      // No sell on C can beat this buy: skip without building C's sorted book.
+      const sellBound = Math.max(
+        this.bestOfferFloat("sell", e.tokenOut),
+        ctx.overlayBestSell?.get(e.tokenOut) ?? Number.NEGATIVE_INFINITY,
+      );
+      if (b.priceFloat > 0 && Number.isFinite(b.priceFloat) && sellBound < b.priceFloat * (1 - SLACK)) continue;
+      const bucket = this.topOffersBucket("sell", e.tokenOut, fundingSet, useDefaultFundingCache);
+      const pick = (list: readonly Offer[]): boolean | undefined => {
+        for (const rawSell of list) {
+          const s = effectiveSell(rawSell);
+          if (!s || s.edgeId === b.edgeId || !compatible(s, b)) continue;
+          if (compareOfferPrice(s, b) <= 0) return false;
+          pairs.push({ b, s, spread: s.priceFloat / b.priceFloat });
+          return true;
+        }
+        return undefined;
+      };
+      if (pick(bucket.direct) === undefined) pick(bucket.general);
+    }
+    // (b: X->C, s: C->T): an existing spread at C whose open end is T.
+    for (const eid of this.incomingEdgesByToken.get(token) ?? []) {
+      const e = this.edgesById.get(eid)!;
+      const raw = this.sellOffersByToken.get(e.tokenIn)?.get(eid);
+      const s = raw && effectiveSell(raw);
+      if (!s) continue;
+      const buyBound = Math.min(
+        this.bestOfferFloat("buy", e.tokenIn),
+        ctx.overlayBestBuy?.get(e.tokenIn) ?? Number.POSITIVE_INFINITY,
+      );
+      if (s.priceFloat > 0 && Number.isFinite(s.priceFloat) && buyBound > s.priceFloat * (1 + SLACK)) continue;
+      const bucket = this.topOffersBucket("buy", e.tokenIn, fundingSet, useDefaultFundingCache);
+      const pick = (list: readonly Offer[]): boolean | undefined => {
+        for (const rawBuy of list) {
+          const b = effectiveBuy(rawBuy);
+          if (!b || s.edgeId === b.edgeId || !compatible(s, b)) continue;
+          if (compareOfferPrice(s, b) <= 0) return false;
+          pairs.push({ b, s, spread: s.priceFloat / b.priceFloat });
+          return true;
+        }
+        return undefined;
+      };
+      if (pick(bucket.direct) === undefined) pick(bucket.general);
+    }
+    pairs.sort((x, y) => y.spread - x.spread);
+    return pairs;
+  }
+
+  private cachedEndpointPairs(token: string): readonly EndpointPair[] {
+    const cached = this.endpointPairsCache.get(token);
+    if (cached) return cached;
+    const identity = (o: Offer) => o;
+    const pairs = this.scanEndpointPairs(token, {
+      fundingSet: this.defaultFundingSet,
+      useDefaultFundingCache: true,
+      compatible: (a, b) => a.instanceKey !== b.instanceKey && !this.sharesResource(a.edgeId, b.edgeId),
+      effectiveBuy: identity,
+      effectiveSell: identity,
+    });
+    const frozen = Object.freeze(pairs.slice(0, ENDPOINT_PAIRS_CACHE_LIMIT));
+    this.endpointPairsCache.set(token, frozen);
+    return frozen;
+  }
+
+  /**
+   * Precompute endpoint spreads for the highest-degree tokens of the current
+   * pricing generation (the block path, off the per-victim path). Yields between
+   * tokens so a victim arriving meanwhile is not blocked; a victim that needs a
+   * token first simply computes and caches it itself.
+   */
+  async prewarmEndpointSignals(maxTokens = 8): Promise<number> {
+    const generation = this.sourceGeneration;
+    const block = this.sourceBlock;
+    const degree = new Map<string, number>();
+    for (const [t, out] of this.outgoingEdgesByToken) degree.set(t, out.length);
+    for (const [t, inc] of this.incomingEdgesByToken) degree.set(t, (degree.get(t) ?? 0) + inc.length);
+    const hubs = [...degree].sort((a, b) => b[1] - a[1]).slice(0, Math.max(0, maxTokens)).map(([t]) => t);
+    let warmed = 0;
+    for (const t of hubs) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      if (this.sourceGeneration !== generation || this.sourceBlock !== block) break;
+      if (!this.endpointPairsCache.has(t)) {
+        this.cachedEndpointPairs(t);
+        warmed++;
+      }
+    }
+    return warmed;
+  }
+
+  /** Lowest buy price (side "buy") or highest sell price (side "sell") on `token`. */
+  private bestOfferFloat(side: "buy" | "sell", token: string): number {
+    const cache = side === "buy" ? this.bestBuyFloatCache : this.bestSellFloatCache;
+    const cached = cache.get(token);
+    if (cached !== undefined) return cached;
+    const book = (side === "buy" ? this.buyOffersByToken : this.sellOffersByToken).get(token);
+    let best = side === "buy" ? Number.POSITIVE_INFINITY : Number.NEGATIVE_INFINITY;
+    if (book) {
+      for (const o of book.values()) {
+        const f = o.priceFloat;
+        if (!(f > 0) || !Number.isFinite(f)) {
+          best = side === "buy" ? 0 : Number.POSITIVE_INFINITY;
+          break;
+        }
+        if (side === "buy" ? f < best : f > best) best = f;
+      }
+    }
+    cache.set(token, best);
+    return best;
   }
 
   private sessionOptions(): Record<string, unknown> {
@@ -557,6 +720,7 @@ export class BackrunOverlayGraph {
     }
     if (rateChanges.size === 0) return { applied: 0, removed: 0 };
     this.valuationPathCache.clear();
+    this.endpointPairsCache.clear();
 
     const refUpdate = this.refIndex!.update(rateChanges, "dependencies");
     const valueOnlyEdgeIds = new Set<string>();
@@ -741,11 +905,14 @@ export class BackrunOverlayGraph {
     readonly rejectedResourceCollisions: number;
     readonly rejectedWithoutOverlayEdge: number;
     readonly elapsedMs: number;
+    readonly seedMs: number;
+    readonly rustMs: number;
   } {
     const t0 = performance.now();
     const empty = (endpointSignalPairs = 0) => ({
       candidates: [], signalPairs: 0, endpointSignalPairs, rejectedResourceCollisions: 0,
       rejectedWithoutOverlayEdge: 0, elapsedMs: performance.now() - t0,
+      seedMs: performance.now() - t0, rustMs: 0,
     });
     if (!this.session) return empty();
     const maxHops = options.maxHops ?? 4;
@@ -767,8 +934,7 @@ export class BackrunOverlayGraph {
       !options.fundingTokens ||
       options.fundingTokens.length === 0 ||
       options.fundingTokens === this.defaultFundingTokens ||
-      (options.fundingTokens.length === this.defaultFundingTokens.length &&
-        options.fundingTokens.every((t) => this.defaultFundingSet.has(t.toLowerCase())));
+      sameFundingSetModuloWeth(options.fundingTokens, this.defaultFundingSet);
     const fundingAddrs = options.fundingTokens && options.fundingTokens.length > 0
       ? options.fundingTokens
       : this.defaultFundingTokens;
@@ -899,36 +1065,42 @@ export class BackrunOverlayGraph {
         victimTokens.add(item.edge.tokenIn);
         victimTokens.add(item.edge.tokenOut);
       }
-      type Pair = { b: Offer; s: Offer; spread: number };
-      for (const token of victimTokens) {
-        const pairs: Pair[] = [];
-        for (const eid of this.outgoingEdgesByToken.get(token) ?? []) {
-          const e = this.edgesById.get(eid)!;
-          const raw = this.buyOffersByToken.get(e.tokenOut)?.get(eid);
-          const b = raw && effectiveBuy(raw);
-          if (!b) continue;
-          const bucket = this.topOffersBucket("sell", e.tokenOut, fundingSet, useDefaultFundingCache);
-          for (const rawSell of [...bucket.direct, ...bucket.general]) {
-            const s = effectiveSell(rawSell);
-            if (!s || s.edgeId === b.edgeId || !compatible(s, b)) continue;
-            if (compareOfferPrice(s, b) <= 0) break;
-            pairs.push({ b, s, spread: s.priceFloat / b.priceFloat });
-            break;
+      const useEndpointCache = useDefaultFundingCache && !allowRepeatedPools;
+      // Overlay offers can beat the book extremes, so the uncached prefilter
+      // bound is max/min(book extreme, overlaid offers on that token).
+      const overlayBestSell = new Map<string, number>();
+      const overlayBestBuy = new Map<string, number>();
+      if (!useEndpointCache) {
+        for (const item of activeUpdates) {
+          if (item.sellOffer) {
+            const f = item.sellOffer.priceFloat;
+            const v = f > 0 && Number.isFinite(f) ? f : Number.POSITIVE_INFINITY;
+            overlayBestSell.set(item.edge.tokenIn, Math.max(overlayBestSell.get(item.edge.tokenIn) ?? Number.NEGATIVE_INFINITY, v));
+          }
+          if (item.buyOffer) {
+            const f = item.buyOffer.priceFloat;
+            const v = f > 0 && Number.isFinite(f) ? f : 0;
+            overlayBestBuy.set(item.edge.tokenOut, Math.min(overlayBestBuy.get(item.edge.tokenOut) ?? Number.POSITIVE_INFINITY, v));
           }
         }
-        for (const eid of this.incomingEdgesByToken.get(token) ?? []) {
-          const e = this.edgesById.get(eid)!;
-          const raw = this.sellOffersByToken.get(e.tokenIn)?.get(eid);
-          const s = raw && effectiveSell(raw);
-          if (!s) continue;
-          const bucket = this.topOffersBucket("buy", e.tokenIn, fundingSet, useDefaultFundingCache);
-          for (const rawBuy of [...bucket.direct, ...bucket.general]) {
-            const b = effectiveBuy(rawBuy);
-            if (!b || s.edgeId === b.edgeId || !compatible(s, b)) continue;
-            if (compareOfferPrice(s, b) <= 0) break;
-            pairs.push({ b, s, spread: s.priceFloat / b.priceFloat });
-            break;
+      }
+      for (const token of victimTokens) {
+        let pairs: EndpointPair[];
+        if (useEndpointCache) {
+          // Base-book spreads are cached per pricing generation; re-evaluate them
+          // against the post-victim offers. Pairs created by an overlaid edge are
+          // seeded by the victim-local stage above.
+          pairs = [];
+          for (const p of this.cachedEndpointPairs(token)) {
+            const b = effectiveBuy(p.b);
+            const s = effectiveSell(p.s);
+            if (!b || !s || compareOfferPrice(s, b) <= 0) continue;
+            pairs.push(b === p.b && s === p.s ? p : { b, s, spread: s.priceFloat / b.priceFloat });
           }
+        } else {
+          pairs = this.scanEndpointPairs(token, {
+            fundingSet, useDefaultFundingCache, compatible, effectiveBuy, effectiveSell, overlayBestBuy, overlayBestSell,
+          });
         }
         pairs.sort((x, y) => y.spread - x.spread);
         let taken = 0;
@@ -980,6 +1152,8 @@ export class BackrunOverlayGraph {
       if (tid !== undefined) fundingIds.push(tid);
     }
 
+    const seedMs = performance.now() - t0;
+    const tRust = performance.now();
     const dedup = new Map<string, BackrunOverlayCycleCandidate>();
     let rejectedResourceCollisions = 0;
     let rejectedWithoutOverlayEdge = 0;
@@ -1001,7 +1175,7 @@ export class BackrunOverlayGraph {
       prefixPruningEnabled,
       maxPrefixDrawdownBps,
       hopTokensPerStep: this.hopTokensPerStep,
-      deadlineAtMs,
+      deadlineAtMs: Math.max(deadlineAtMs, Date.now() + Math.max(0, options.minRustBudgetMs ?? 10)),
       threads,
       memoryLimitBytes,
       // Post-filters below may reject cycles; leave enough headroom past truncation.
@@ -1032,6 +1206,7 @@ export class BackrunOverlayGraph {
         hops: edgeIds.length,
       });
     });
+    const rustMs = performance.now() - tRust;
 
     const candidates = [...dedup.values()]
       .sort((a, b) => {
@@ -1047,6 +1222,8 @@ export class BackrunOverlayGraph {
       rejectedResourceCollisions,
       rejectedWithoutOverlayEdge,
       elapsedMs: performance.now() - t0,
+      seedMs,
+      rustMs,
     };
   }
 

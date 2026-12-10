@@ -2091,6 +2091,41 @@ test("Endpoint seeds find a 4-hop cycle whose spread sits away from the victim e
   assert.equal(base.candidates.length, 0);
 });
 
+test("Endpoint seeds are cached per pricing generation: prewarm fills hubs, a delta that opens a new spread is seen", async () => {
+  // Generation 1: P2 C>D is unquoted, so no endpoint seed can close the 4-hop cycle.
+  const items = caseCItems();
+  const pub = testPublication(items);
+  const gen1Rows = new Map(pub.effectiveMids!.rows as Map<string, EffectiveMidRow>);
+  gen1Rows.delete("P2:C>D");
+  const gen1 = { ...pub, effectiveMids: { ...pub.effectiveMids!, rows: gen1Rows } } as BlockScanStateSnapshot;
+  const graph = new BackrunOverlayGraph();
+  graph.applyPricing(gen1);
+  assert((await graph.prewarmEndpointSignals(4)) > 0);
+  const victim = [{ edgeId: "V:W>B", amountIn: E18, amountOut: bpsRate(-10) }];
+  const cycle = "V:W>B,P1:B>C,P2:C>D,P3:D>W";
+  const before = graph.enumerateWithPostVictimOverlay(victim, { fundingTokens: [WETH], minSpreadBps: 1 });
+  assert(!before.candidates.some((c) => c.edgeIds.join(",") === cycle));
+
+  // Generation 2: P2 C>D is quoted at +40 bps. A cache kept from generation 1 would miss the new seed.
+  const next = pub;
+  assert.equal(graph.applyPricing(next).mode, "delta");
+  const after = graph.enumerateWithPostVictimOverlay(victim, { fundingTokens: [WETH], minSpreadBps: 1 });
+  assert.equal(after.candidates[0]?.edgeIds.join(","), cycle, "stale cached endpoint seeds were reused");
+  // Same seeds and cycles as a graph that never saw generation 1.
+  const fresh = new BackrunOverlayGraph();
+  fresh.applyPricing(next);
+  const ref = fresh.enumerateWithPostVictimOverlay(victim, { fundingTokens: [WETH], minSpreadBps: 1 });
+  const shape = (r: typeof after) => JSON.stringify({
+    signalPairs: r.signalPairs, endpoint: r.endpointSignalPairs,
+    cycles: r.candidates.map((c) => `${c.edgeIds.join(",")}@${c.spreadBps.toFixed(6)}`),
+  });
+  assert.equal(shape(after), shape(ref));
+  // The uncached scan (non-default funding set) also sees it.
+  const uncached = graph.enumerateWithPostVictimOverlay(victim, { fundingTokens: [WETH, TB], minSpreadBps: 1 });
+  assert(uncached.candidates.some((c) => c.edgeIds.join(",") === cycle));
+  assert(after.seedMs >= 0 && after.rustMs >= 0);
+});
+
 test("Cycles that do not traverse a victim-updated edge are never returned to the backrun stage", () => {
   // R:W>C at -10 bps creates a standalone W->C->D->W (+25 bps) BlockScan cycle.
   const graph = overlayGraph(caseCItems(-10));
