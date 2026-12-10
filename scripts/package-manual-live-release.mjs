@@ -273,6 +273,26 @@ test('serialized lazy intake event from sealed release does not trip observer', 
   assert.equal(win.observe(lines[1],start+5),null);
   assert.throws(() => win.observe(lines[1].replace(String(candidateDirections),String(candidateDirections-1)),start+5));
   assert.equal(win.permit.status,'pending');
+
+  // Gate-4 TouchBindings quarantine of silent-state edges must reconcile cleanly while unexplained drops still fail closed.
+  const winQ = new RunWindow({runId:'live-gate4-quarantine-regression',profile,blocks:BLOCKS,
+    balance:2_000_000_000_000_000n,now:start,profitMode:PROFIT_MODE,ready:{rows},pin:{number:sourceBlock,hash:hash('a')}});
+  feed(winQ, [
+    '[searcher/live] mode=live-submit',
+    prefix('sql-source-index',{sourceBlock,rows,processed:rows,candidateDirections,unavailable,identityReads:0}),
+    prefix('sql-leg-disposition',{sourceBlock,reason:'gate4-untrackable-silent-state',sqlEdgeKeys:['e1','e2']}),
+    prefix('sql-startup-intake',{sourceBlock,rows,sourceBound:0,candidateDirections:candidateDirections-2,unavailable:unavailable+2,identityMode:'source-lazy-on-quote'}),
+    '[searcher/live] SQL input dispositions: ' + JSON.stringify({
+      rows,boundDirections:0,privateRecipes:0,trialDirections:candidateDirections-2,unavailableDirections:unavailable+2,identityReads:0,fundingOffers:249,
+    }),
+  ]);
+  const winBad = new RunWindow({runId:'live-gate4-unexplained-drop',profile,blocks:BLOCKS,
+    balance:2_000_000_000_000_000n,now:start,profitMode:PROFIT_MODE,ready:{rows},pin:{number:sourceBlock,hash:hash('a')}});
+  assert.throws(() => feed(winBad, [
+    '[searcher/live] mode=live-submit',
+    prefix('sql-source-index',{sourceBlock,rows,processed:rows,candidateDirections,unavailable,identityReads:0}),
+    prefix('sql-startup-intake',{sourceBlock,rows,sourceBound:0,candidateDirections:candidateDirections-2,unavailable:unavailable+2,identityMode:'source-lazy-on-quote'}),
+  ]));
 });
 `;
 }
