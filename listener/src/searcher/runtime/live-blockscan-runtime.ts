@@ -161,7 +161,6 @@ import type { BlockScanCoreConfig } from "../detector/blockscan-scanner-core.js"
 import { ClaimRegistry } from "../claim/claim-registry.js";
 import { evaluateClaimOpportunities, type ClaimEvaluationReport } from "../claim/claim-candidate-source.js";
 import { compileClaimExitRuntimeLeg } from "../claim/claim-exit-planner.js";
-import type { ObservedLogLike } from "../backrun/victim-touch.js";
 import type { BackrunEvaluatedWave } from "../backrun/victim-evaluator.js";
 import type { EthSimulateV1PrefixCall } from "../simulator/eth-simulate-v1.js";
 import {
