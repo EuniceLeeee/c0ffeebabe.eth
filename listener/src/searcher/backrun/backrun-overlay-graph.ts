@@ -906,6 +906,7 @@ export class BackrunOverlayGraph {
     readonly rejectedWithoutOverlayEdge: number;
     readonly elapsedMs: number;
     readonly seedMs: number;
+    readonly seedDetail: { readonly localMs: number; readonly endpointMs: number; readonly endpointTokens: number; readonly endpointCacheMisses: number; readonly endpointCached: boolean };
     readonly rustMs: number;
   } {
     const t0 = performance.now();
@@ -913,6 +914,7 @@ export class BackrunOverlayGraph {
       candidates: [], signalPairs: 0, endpointSignalPairs, rejectedResourceCollisions: 0,
       rejectedWithoutOverlayEdge: 0, elapsedMs: performance.now() - t0,
       seedMs: performance.now() - t0, rustMs: 0,
+      seedDetail: { localMs: 0, endpointMs: 0, endpointTokens: 0, endpointCacheMisses: 0, endpointCached: false },
     });
     if (!this.session) return empty();
     const maxHops = options.maxHops ?? 4;
@@ -990,6 +992,7 @@ export class BackrunOverlayGraph {
       allowRepeatedPools || (a.instanceKey !== b.instanceKey && !this.sharesResource(a.edgeId, b.edgeId));
 
     // 1. Victim-local pairs.
+    const tLocal = performance.now();
     for (const item of activeUpdates) {
       if (onlyImprovedSignals && !item.improved) continue;
       if (item.buyOffer) {
@@ -1056,6 +1059,11 @@ export class BackrunOverlayGraph {
       }
     }
 
+    const localMs = performance.now() - tLocal;
+    const tEndpoint = performance.now();
+    let endpointTokens = 0;
+    let endpointCacheMisses = 0;
+    const endpointCached = useDefaultFundingCache && !allowRepeatedPools;
     // 2. Endpoint pairs: existing spreads (b: T->C, s: C->Y) or (b: X->C, s: C->T)
     //    whose open end is a victim token T.
     let endpointSignalPairs = 0;
@@ -1065,7 +1073,7 @@ export class BackrunOverlayGraph {
         victimTokens.add(item.edge.tokenIn);
         victimTokens.add(item.edge.tokenOut);
       }
-      const useEndpointCache = useDefaultFundingCache && !allowRepeatedPools;
+      const useEndpointCache = endpointCached;
       // Overlay offers can beat the book extremes, so the uncached prefilter
       // bound is max/min(book extreme, overlaid offers on that token).
       const overlayBestSell = new Map<string, number>();
@@ -1091,6 +1099,8 @@ export class BackrunOverlayGraph {
           // against the post-victim offers. Pairs created by an overlaid edge are
           // seeded by the victim-local stage above.
           pairs = [];
+          endpointTokens++;
+          if (!this.endpointPairsCache.has(token)) endpointCacheMisses++;
           for (const p of this.cachedEndpointPairs(token)) {
             const b = effectiveBuy(p.b);
             const s = effectiveSell(p.s);
@@ -1153,6 +1163,7 @@ export class BackrunOverlayGraph {
     }
 
     const seedMs = performance.now() - t0;
+    const seedDetail = { localMs, endpointMs: performance.now() - tEndpoint, endpointTokens, endpointCacheMisses, endpointCached };
     const tRust = performance.now();
     const dedup = new Map<string, BackrunOverlayCycleCandidate>();
     let rejectedResourceCollisions = 0;
@@ -1223,6 +1234,7 @@ export class BackrunOverlayGraph {
       rejectedWithoutOverlayEdge,
       elapsedMs: performance.now() - t0,
       seedMs,
+      seedDetail,
       rustMs,
     };
   }

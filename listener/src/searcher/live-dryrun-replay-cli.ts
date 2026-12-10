@@ -2793,6 +2793,9 @@ async function main(): Promise<void> {
         });
         try {
           const overlayHead = await victimRuntime.ready();
+          // Live evaluates against a settled block (authority + endpoint prewarm done
+          // between blocks); replay waits for the same state instead of racing it.
+          await victimRuntime.settled();
           const victim = await loadHistoricalVictim(victimRuntime.rpc, backrunVictimTx);
           assert(victim.minedBlock === targetBlock,
             `--backrun-victim-tx was mined in block ${victim.minedBlock}, not --target-block ${targetBlock}`);

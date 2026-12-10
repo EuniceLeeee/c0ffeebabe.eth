@@ -293,6 +293,8 @@ export interface BackrunEvaluationReport {
     /** TS seed-pair phase / Rust DFS phase of `enumerate`. */
     readonly enumerateSeed?: number;
     readonly enumerateRust?: number;
+    readonly enumerateSeedLocal?: number;
+    readonly enumerateSeedEndpoint?: number;
     readonly round3a?: number;
     readonly round3b?: number;
   };
@@ -957,6 +959,8 @@ export class VictimOverlayEvaluator {
             enumerate: enumRes.elapsedMs,
             enumerateSeed: enumRes.seedMs,
             enumerateRust: enumRes.rustMs,
+            enumerateSeedLocal: enumRes.seedDetail.localMs,
+            enumerateSeedEndpoint: enumRes.seedDetail.endpointMs,
           },
         };
       }
@@ -1137,6 +1141,8 @@ export class VictimOverlayEvaluator {
             enumerate: enumRes.elapsedMs,
             enumerateSeed: enumRes.seedMs,
             enumerateRust: enumRes.rustMs,
+            enumerateSeedLocal: enumRes.seedDetail.localMs,
+            enumerateSeedEndpoint: enumRes.seedDetail.endpointMs,
             round3a: performance.now() - r3aStart,
           },
         };
@@ -1347,6 +1353,8 @@ export class VictimOverlayEvaluator {
             enumerate: enumRes.elapsedMs,
             enumerateSeed: enumRes.seedMs,
             enumerateRust: enumRes.rustMs,
+            enumerateSeedLocal: enumRes.seedDetail.localMs,
+            enumerateSeedEndpoint: enumRes.seedDetail.endpointMs,
             round3a: round3aMs,
           },
         };
@@ -2133,6 +2141,8 @@ export class VictimOverlayEvaluator {
             enumerate: enumRes.elapsedMs,
             enumerateSeed: enumRes.seedMs,
             enumerateRust: enumRes.rustMs,
+            enumerateSeedLocal: enumRes.seedDetail.localMs,
+            enumerateSeedEndpoint: enumRes.seedDetail.endpointMs,
             round3a: round3aMs,
             round3b: performance.now() - r3bStart,
           },
@@ -2160,6 +2170,8 @@ export class VictimOverlayEvaluator {
           enumerate: enumRes.elapsedMs,
           enumerateSeed: enumRes.seedMs,
           enumerateRust: enumRes.rustMs,
+          enumerateSeedLocal: enumRes.seedDetail.localMs,
+          enumerateSeedEndpoint: enumRes.seedDetail.endpointMs,
           round3a: round3aMs,
           round3b: performance.now() - r3bStart,
         },

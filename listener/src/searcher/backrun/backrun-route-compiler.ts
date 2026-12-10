@@ -72,7 +72,6 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
   readonly ownerAddress: string;
   readonly executorRuntimeCode?: string;
   readonly preferRawEntry: boolean;
-  readonly supportedFundingTokens: readonly string[];
   readonly nativeCoinbaseSweepSupported: boolean;
   readonly fastV3SweepSupported: boolean;
   readonly simulator?: EthSimulateV1Simulator;
@@ -92,12 +91,15 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
     this.executorRuntimeCode = opts.executorRuntimeCode;
     this.preferRawEntry = opts.preferRawEntry ?? true;
     this.quoteProbeWeth = opts.quoteProbeWeth ?? DEFAULT_QUOTE_PROBE_WETH;
-    this.supportedFundingTokens = opts.supportedFundingTokens?.length
-      ? [...opts.supportedFundingTokens]
-      : [WETH_LOWER];
     this.nativeCoinbaseSweepSupported = supportsBotVmNativeCoinbaseSweep(opts.executorRuntimeCode);
     this.fastV3SweepSupported = supportsBotVmV3FastOpcodes(opts.executorRuntimeCode);
     this.simulator = opts.simulator;
+  }
+
+  /** Read live: the runtime refreshes its Funding authority after construction. */
+  get supportedFundingTokens(): readonly string[] {
+    const tokens = this.opts.supportedFundingTokens;
+    return tokens && tokens.length > 0 ? tokens : [WETH_LOWER];
   }
 
   clearCaches(): void {

@@ -57,6 +57,7 @@ import {
   type CompiledStartupBatchItem,
 } from "../simulator/startup-prefix-batch-probe.js";
 import { compileStartupPrefix } from "../simulator/startup-prefix-program.js";
+import { BackrunRouteCompilerImpl } from "../backrun/backrun-route-compiler.js";
 
 const WETH = ADDR.WETH.toLowerCase();
 const USDC = ADDR.USDC.toLowerCase();
@@ -2231,4 +2232,22 @@ test("StandingGuard gates credit backruns at the submit gate: evaluated and repo
   } finally {
     rmSync(markerDir, { recursive: true, force: true });
   }
+});
+
+test("Route compiler reads the runtime's Funding tokens live (authority refresh after construction reaches enumeration)", () => {
+  let funding: string[] = [WETH];
+  const compiler = new BackrunRouteCompilerImpl({
+    graph: new BackrunOverlayGraph(),
+    getFundingSession: () => undefined,
+    getLegSession: () => undefined,
+    tokenEdgeById: new Map(),
+    executorAddress: EXECUTOR,
+    ownerAddress: OWNER,
+    get supportedFundingTokens() {
+      return funding;
+    },
+  });
+  assert.deepEqual([...compiler.supportedFundingTokens], [WETH]);
+  funding = [WETH, USDC, DAI];
+  assert.deepEqual([...compiler.supportedFundingTokens], [WETH, USDC, DAI]);
 });

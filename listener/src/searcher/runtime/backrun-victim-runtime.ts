@@ -72,6 +72,8 @@ export interface BackrunVictimRuntime {
   currentHead(): BackrunBlockHeader | undefined;
   /** Wait until the overlay reflects a complete pricing publication. */
   ready(): Promise<BackrunBlockHeader>;
+  /** Resolves once the in-flight authority refresh and endpoint prewarm (if any) have finished. */
+  settled(): Promise<void>;
   evaluate(input: {
     readonly tx: BackrunPendingTxEvent;
     readonly head?: BackrunBlockHeader;
@@ -232,7 +234,11 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
       prewarmAgain = true;
       return;
     }
+    const prewarmStartedAt = performance.now();
     prewarmInFlight = graph.prewarmEndpointSignals()
+      .then((warmed) => {
+        if (warmed > 0) log(`endpoint prewarm block=${graph.currentSourceBlock} tokens=${warmed} ms=${(performance.now() - prewarmStartedAt).toFixed(1)}`);
+      })
       .catch((error) => {
         log(`endpoint prewarm failed: ${error instanceof Error ? error.message : String(error)}`);
       })
@@ -322,6 +328,13 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     ready: async () => {
       if (head && graph.ready) return head;
       return new Promise((resolve) => headWaiters.push(resolve));
+    },
+    async settled() {
+      for (;;) {
+        const pending = authorityRefreshInFlight ?? prewarmInFlight;
+        if (!pending) return;
+        await pending.catch(() => {});
+      }
     },
     async evaluate(input) {
       const evalHead = input.head ?? head;
