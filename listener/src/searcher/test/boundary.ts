@@ -100,6 +100,17 @@ const DISALLOWED_TX_HASH_BRANCH = /if\s*\([^)]*txHash[^)]*={2,3}\s*["']0x[0-9a-f
 const DISALLOWED_FIXED_SPLIT = /\botherHalf\s*=.*\/\s*2n/;
 const DISALLOWED_IMPACT_DIRECTION = /\bimpact\.direction\s*===/;
 
+const FORBIDDEN_CLAIM_IMPORTS = [
+  "blockscan-effective-mid",
+  "sql-edge-live-producer",
+  "live-sql-pricing-admission",
+  "quoted-edge-funnel-gate",
+  "planner/planner",
+  "solver/solver",
+  "blockscan-rust-artifact",
+  "selector-native/",
+];
+
 /**
  * Live-vs-Test Single-Source Parity Guard:
  * Rules shared with Live MUST live in isolated Live modules (`live-conversion-physics.mjs`
@@ -547,6 +558,16 @@ function main(): void {
         if (reimplPattern.test(text)) {
           failures.push(
             `[live-test-parity] ${rel}: must not re-implement 1-in-1-out conversion physics (${reimplPattern}); import src/searcher/live-conversion-physics.mjs instead`,
+          );
+        }
+      }
+    }
+
+    if (rel.startsWith("src/searcher/claim/") && !/\.test\./.test(rel)) {
+      for (const forbidden of FORBIDDEN_CLAIM_IMPORTS) {
+        if (text.includes(forbidden)) {
+          failures.push(
+            `[claim-boundary] ${rel}: claim module must not import swap-gate/DFS/effective-mid/family internals ("${forbidden}")`,
           );
         }
       }

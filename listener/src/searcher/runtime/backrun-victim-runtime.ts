@@ -291,8 +291,13 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     }
   };
 
+  const initial = runtime.latestPricingSnapshot();
+  let latestPublishedSnapshot: BlockScanStateSnapshot | null = initial?.effectiveMids?.complete
+    ? initial
+    : null;
   const onPricing = (snapshot: BlockScanStateSnapshot): void => {
     if (!snapshot.effectiveMids?.complete || stopped) return;
+    latestPublishedSnapshot = snapshot;
     const seq = ++pricingSeq;
     const targetHash = snapshot.sourceBlockHash.toLowerCase();
     if (head && head.hash === targetHash) {
@@ -314,7 +319,6 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
   };
 
   const unsubscribe = runtime.onPricingPublished(onPricing);
-  const initial = runtime.latestPricingSnapshot();
   if (initial?.effectiveMids?.complete) onPricing(initial);
 
   const root = runtime.strictRuntimeRoot();
@@ -344,6 +348,73 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     ...(options.round3bTailBudgetMs !== undefined ? { round3bTailBudgetMs: options.round3bTailBudgetMs } : {}),
     ...(options.getOwnerAvailableEthWei ? { getOwnerAvailableEthWei: options.getOwnerAvailableEthWei } : {}),
     ...(options.onWaveReady ? { onWaveReady: options.onWaveReady } : {}),
+    ...(options.dryRun && runtime.claimEnabled && runtime.evaluateClaimsForSnapshot
+      ? {
+          onVictimLogsClaimCheck: async ({
+            victimTx,
+            head: evalHead,
+            victimLogs,
+            prefixVictimCalls,
+            ethPrefixCalls,
+            emitWave,
+            signal: claimSignal,
+            deadlineAtMs: claimDeadline,
+          }) => {
+            const snap = latestPublishedSnapshot ?? runtime.latestPricingSnapshot();
+            if (!snap?.effectiveMids?.complete) return null;
+            const report = await runtime.evaluateClaimsForSnapshot({
+              snapshot: snap,
+              header: {
+                number: evalHead.number,
+                hash: evalHead.hash,
+                parentHash: evalHead.parentHash,
+                transactionHashes: [],
+                timestamp: evalHead.timestamp,
+                baseFeePerGas: evalHead.baseFeePerGas,
+                gasUsed: evalHead.gasUsed,
+                gasLimit: evalHead.gasLimit,
+              },
+              logs: victimLogs,
+              readPrefixCalls: prefixVictimCalls,
+              simPrefixCalls: ethPrefixCalls,
+              victimTxHash: victimTx.hash,
+              simulator,
+              onWaveReady: emitWave,
+              signal: claimSignal,
+              deadlineAtMs: claimDeadline,
+            }).catch((err) => {
+              log(`claim check failed victim=${victimTx.hash}: ${err instanceof Error ? err.message : String(err)}`);
+              return null;
+            });
+            if (!report?.winner) return null;
+            const best = report.winner;
+            return {
+              wave: 1,
+              victimTxHash: victimTx.hash,
+              targetBlock: evalHead.number + 1,
+              replacementUuid: `claim:${best.claimQuote.instance.instanceId}`,
+              edgeIds: best.candidate.exitEdgeIds,
+              amountInWeth: 0n,
+              profitToken: best.built.plan.profitToken,
+              expectedGrossProfitRaw: best.simulation.netProfit,
+              bribeMode: best.effectiveBribeMode,
+              maxPriorityFeePerGas:
+                best.effectiveBribeMode === "gas-priority-fee" && best.ev.gasUnits > 0n
+                  ? best.ev.bidEth / best.ev.gasUnits
+                  : 0n,
+              executeCalldataHex: best.built.calldata,
+              sweepCalldataHex: "0x",
+              expectedGrossProfitWeth: best.ev.expectedProfitEth,
+              expectedBaseGasCostWei: best.ev.gasCostEth,
+              coinbaseBidWei: best.ev.bidEth,
+              expectedNetProfitWei: best.ev.netEvWei,
+              gasUsed: best.ev.gasUnits,
+              nextBaseFeePerGas: best.ev.maxBaseFeePerGas,
+              evalMs: 0,
+            };
+          },
+        }
+      : {}),
   });
   const defaultEvaluator = evaluatorFor();
 
@@ -467,6 +538,9 @@ export function pendingTxFromRpc(raw: Record<string, unknown>): BackrunPendingTx
     ...(Array.isArray(raw.accessList) ? { accessList: raw.accessList as BackrunPendingTxEvent["accessList"] } : {}),
     ...(Array.isArray(raw.authorizationList)
       ? { authorizationList: raw.authorizationList as BackrunPendingTxEvent["authorizationList"] }
+      : {}),
+    ...(Array.isArray(raw.blobVersionedHashes) && raw.blobVersionedHashes.length > 0
+      ? { blobVersionedHashes: raw.blobVersionedHashes as readonly string[] }
       : {}),
   };
 }

@@ -3,7 +3,7 @@ import type { AllowedTaxonomy } from "../venues/route-leg-adapter.js";
 import { PRODUCTION_STRICT_FAMILY_DECLARATIONS } from
   "../strict-production-family-declarations.js";
 
-export type TemplateSlotKind = "flash" | "lend" | "swap" | "repay" | "guard";
+export type TemplateSlotKind = "flash" | "lend" | "claim" | "swap" | "repay" | "guard";
 
 export interface TemplateConstraint {
   type: "token-continuity" | "final-token-equals-start-token";
@@ -55,6 +55,26 @@ function isTemplateTradeTaxonomy(input: {
 const TRADE_LEG_ADAPTERS = deriveTemplateTradeAdapterIds(
   PRODUCTION_STRICT_FAMILY_DECLARATIONS.routeFamilies,
 );
+
+const CLAIM_ADAPTER_IDS = [
+  ...PRODUCTION_STRICT_FAMILY_DECLARATIONS.claimActionIds,
+];
+
+export const CLAIM_EXIT: PathTemplate = {
+  name: "claim-exit",
+  slots: [
+    {
+      id: "claim",
+      kind: "claim",
+      adapters: CLAIM_ADAPTER_IDS,
+      min: 1,
+      max: 1,
+    },
+    { id: "swap", kind: "swap", adapters: TRADE_LEG_ADAPTERS, min: 0, max: 2 },
+    { id: "guard", kind: "guard", adapters: ["runtime-claim-exit-flow", "assert-balance"] },
+  ],
+  constraints: [{ type: "token-continuity" }],
+};
 
 export const FLASH_LEND_SWAP_REPAY: PathTemplate = {
   name: "flash-lend-swap-repay",

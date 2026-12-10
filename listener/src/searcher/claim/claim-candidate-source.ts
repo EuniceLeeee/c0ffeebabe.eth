@@ -1,0 +1,536 @@
+import { getAddress } from "ethers";
+import {
+  canPayBribeViaCoinbase,
+  type BribePaymentMode,
+} from "../../shared/coinbase-bribe.js";
+import {
+  resolveBlockScanExecutionRounding,
+} from "../../shared/executor/amount-rounding.js";
+import type { BlockScanObservedHeader } from "../blockscan-observed-header.js";
+import type { BlockScanStateSnapshot } from "../blockscan-state-coordinator.js";
+import { publishedEffectiveEnumerationMids } from "../blockscan-eth-view.js";
+import { createBlockScanHistoricalScreen } from "../detector/blockscan-scanner-production.js";
+import type { ResolvedBlockScanQuote } from "../detector/blockscan-scanner-core.js";
+import {
+  evaluateEv,
+  type EvEvaluation,
+  type EvPolicy,
+} from "../ev-evaluator.js";
+import {
+  DryRunBundleRouter,
+  type BundleSubmission,
+} from "../execution/bundle-router.js";
+import type { BackrunEvaluatedWave } from "../backrun/victim-evaluator.js";
+import type { TokenEdge } from "../planner/token-graph.js";
+import type { ProfitTokenValuation } from "../profit-token-valuation.js";
+import { createScannedProfitTokenValuation } from "../scanned-profit-token-valuation.js";
+import type {
+  EthSimulateV1PrefixCall,
+  EthSimulateV1Simulator,
+} from "../simulator/eth-simulate-v1.js";
+import type { SimulationResult } from "../simulator/botvm-simulator.js";
+import type { BlockTouchedObservation } from "../blockscan-touched-state.js";
+import type { ObservedLogLike } from "../backrun/victim-touch.js";
+import {
+  verifyEthSimulateV1ClaimProof,
+} from "../venues/declarative-claim-proof.js";
+import type { CanonicalSource } from "../venues/adapter-request-program.js";
+import {
+  buildClaimExitPlan,
+  extractExitScreenEdges,
+  selectClaimExitPaths,
+  type ClaimBuiltPlan,
+  type ClaimCompiledExitLeg,
+  type ClaimExitCandidate,
+} from "./claim-exit-planner.js";
+import type {
+  ClaimEthCallBatchTransport,
+  ClaimInstance,
+  ClaimRegistry,
+} from "./claim-registry.js";
+import {
+  readClaimSurplus,
+  type ClaimQuote,
+  type ClaimSurplusBatchTransport,
+  type ClaimSurplusSnapshot,
+} from "./claim-surplus-reader.js";
+
+export interface ClaimEvCandidateResult {
+  readonly claimQuote: ClaimQuote;
+  readonly candidate: ClaimExitCandidate;
+  readonly built: ClaimBuiltPlan;
+  readonly simulation: SimulationResult;
+  readonly ev: EvEvaluation;
+  readonly effectiveBribeMode: BribePaymentMode;
+}
+
+export interface ClaimInstanceDiagnostic {
+  readonly target: string;
+  readonly tokenOut: string;
+  readonly sideKey: string;
+  readonly surplus: bigint;
+  readonly status:
+    | "proof_failed"
+    | "no_exit_path"
+    | "compile_failed"
+    | "sim_failed"
+    | "below_ev_gate"
+    | "admitted";
+  readonly reason?: string;
+}
+
+export interface ClaimEvaluationReport {
+  readonly source: CanonicalSource;
+  readonly dirtyInstancesCount: number;
+  readonly positiveSurplusCount: number;
+  readonly snapshot: ClaimSurplusSnapshot;
+  readonly diagnostics: readonly ClaimInstanceDiagnostic[];
+  readonly winner: ClaimEvCandidateResult | null;
+  readonly recordedSubmissions: readonly BundleSubmission[];
+}
+
+export interface EvaluateClaimOpportunitiesInput {
+  readonly registry: ClaimRegistry;
+  readonly source: CanonicalSource;
+  readonly header: BlockScanObservedHeader;
+  readonly pricingSnapshot: BlockScanStateSnapshot;
+  readonly settlementTokens: ReadonlySet<string>;
+  readonly executor: string;
+  readonly owner: string;
+  readonly rpcUrl: string;
+  readonly provider: Parameters<typeof evaluateEv>[0];
+  readonly simulator: Pick<EthSimulateV1Simulator, "simulate">;
+  readonly dryRunOnly: boolean;
+  readonly bundleRouter?: DryRunBundleRouter;
+  readonly victimTxHash?: string;
+  readonly bribeBps: number;
+  readonly configuredBribeMode?: BribePaymentMode;
+  readonly minNetEth?: bigint;
+  readonly profitHaircutBps?: number;
+  readonly evGate?: boolean;
+  readonly bribeAllAboveGas?: boolean;
+  readonly preferRawEntry?: boolean;
+  readonly executionRoundingRawUnits?: bigint;
+  readonly valuation?: ProfitTokenValuation;
+  readonly dirtyInput?: {
+    readonly observations?: readonly BlockTouchedObservation[];
+    readonly logs?: readonly ObservedLogLike[];
+    readonly calledAddresses?: readonly string[];
+    readonly touchedAddresses?: readonly string[];
+    readonly targetKeys?: readonly string[];
+  };
+  readonly preverifiedInstances?: readonly ClaimInstance[];
+  readonly identityBatchTransport?: ClaimEthCallBatchTransport;
+  readonly surplusTransport?: ClaimSurplusBatchTransport;
+  readonly readPrefixCalls?: readonly EthSimulateV1PrefixCall[];
+  readonly simPrefixCalls?: readonly EthSimulateV1PrefixCall[];
+  readonly postVictimQuotes?: ReadonlyMap<
+    string,
+    { readonly edge: TokenEdge; readonly amountIn: bigint; readonly amountOut: bigint }
+  >;
+  readonly compileExitLeg: (edge: TokenEdge) => ClaimCompiledExitLeg | null;
+  readonly prepareExitEdges?: (edgeIds: readonly string[]) => Promise<void>;
+  readonly verifyClaimProof?: (input: {
+    readonly quote: ClaimQuote;
+    readonly source: CanonicalSource;
+    readonly executor: string;
+    readonly prefixCalls?: readonly EthSimulateV1PrefixCall[];
+  }) => Promise<void>;
+  readonly onWaveReady?: (wave: BackrunEvaluatedWave) => Promise<void> | void;
+  readonly signal?: AbortSignal;
+  readonly deadlineAtMs?: number;
+}
+
+function emptyReport(source: CanonicalSource): ClaimEvaluationReport {
+  return Object.freeze({
+    source,
+    dirtyInstancesCount: 0,
+    positiveSurplusCount: 0,
+    snapshot: Object.freeze({
+      source,
+      quotes: Object.freeze([]),
+      claimByToken: new Map(),
+      instancesRead: 0,
+      batchedCallsCount: 0,
+    }),
+    diagnostics: Object.freeze([]),
+    winner: null,
+    recordedSubmissions: Object.freeze([]),
+  });
+}
+
+function sharedQuoteScreen(
+  pricingSnapshot: BlockScanStateSnapshot,
+): ReadonlyMap<string, ResolvedBlockScanQuote> {
+  const publishedMids =
+    pricingSnapshot.effectiveMids !== undefined
+      ? publishedEffectiveEnumerationMids(pricingSnapshot)
+      : undefined;
+  const currentMap = publishedMids ?? new Map<string, ResolvedBlockScanQuote>();
+  const screen = createBlockScanHistoricalScreen(
+    pricingSnapshot.effectiveMids,
+    pricingSnapshot.graph.edges,
+    currentMap,
+  );
+  return screen?.mids ?? currentMap;
+}
+
+/**
+ * Evaluates dirty claim instances at `source` (top-of-block for BlockScan OR post-victim
+ * for Backrun), verifies positive claims via the declarative claim proof gate, selects the
+ * best <=2-hop `CLAIM_EXIT` plan against the flash-loanable settlement set, final-simulates
+ * with `EthSimulateV1Simulator`, and evaluates net EV + bribe policy (coinbase-transfer only
+ * when settling in WETH; otherwise gas-priority-fee). Dry-run only in P0.
+ */
+export async function evaluateClaimOpportunities(
+  input: EvaluateClaimOpportunitiesInput,
+): Promise<ClaimEvaluationReport> {
+  if (!input.dryRunOnly) {
+    throw new Error("claim candidate source supports dry-run mode only in P0");
+  }
+  if (input.bundleRouter !== undefined && !(input.bundleRouter instanceof DryRunBundleRouter)) {
+    throw new Error("claim candidate source requires DryRunBundleRouter in P0");
+  }
+
+  const evalStartedAt = performance.now();
+  const executor = getAddress(input.executor).toLowerCase();
+  const dirtyInstances =
+    input.preverifiedInstances ??
+    (await input.registry.resolveDirtyInstances({
+      ...(input.dirtyInput ?? {}),
+      source: input.source,
+      ethCallBatch: input.identityBatchTransport,
+      signal: input.signal,
+    }));
+
+  if (dirtyInstances.length === 0) {
+    return emptyReport(input.source);
+  }
+
+  const readPrefixCalls = input.readPrefixCalls ?? [];
+  const simPrefixCalls = input.simPrefixCalls ?? readPrefixCalls;
+
+  const surplusSnapshot = await readClaimSurplus(dirtyInstances, {
+    source: input.source,
+    prefixCalls: readPrefixCalls,
+    transport: input.surplusTransport,
+    rpcUrl: input.rpcUrl,
+    blockOverrides: {
+      number: `0x${(input.source.number + 1).toString(16)}`,
+      time: `0x${(input.header.timestamp + 12).toString(16)}`,
+      baseFeePerGas: "0x0",
+    },
+    signal: input.signal,
+  });
+
+  if (surplusSnapshot.quotes.length === 0) {
+    return Object.freeze({
+      source: input.source,
+      dirtyInstancesCount: dirtyInstances.length,
+      positiveSurplusCount: 0,
+      snapshot: surplusSnapshot,
+      diagnostics: Object.freeze([]),
+      winner: null,
+      recordedSubmissions: Object.freeze([]),
+    });
+  }
+
+  const screenMap = sharedQuoteScreen(input.pricingSnapshot);
+  const exitEdges = extractExitScreenEdges(screenMap, input.postVictimQuotes);
+  const valuation =
+    input.valuation ??
+    createScannedProfitTokenValuation(input.pricingSnapshot, input.source);
+  const configuredBribeMode = input.configuredBribeMode ?? "gas-priority-fee";
+  const minNetEth = input.minNetEth ?? 0n;
+  const deadlineAtMs = input.deadlineAtMs ?? Date.now() + 10_000;
+  const signal = input.signal ?? new AbortController().signal;
+  const executionRoundingRawUnits =
+    input.executionRoundingRawUnits ?? resolveBlockScanExecutionRounding();
+
+  const verifyProof =
+    input.verifyClaimProof ??
+    (async (proofInput: {
+      readonly quote: ClaimQuote;
+      readonly source: CanonicalSource;
+      readonly executor: string;
+      readonly prefixCalls?: readonly EthSimulateV1PrefixCall[];
+    }) => {
+      await verifyEthSimulateV1ClaimProof({
+        rpcUrl: input.rpcUrl,
+        claimSemantics: proofInput.quote.instance.claim,
+        source: proofInput.source,
+        executor: proofInput.executor,
+        target: proofInput.quote.instance.target,
+        tokenOut: proofInput.quote.instance.tokenOut,
+        otherTokens: proofInput.quote.instance.otherTokens,
+        sideKey: proofInput.quote.instance.sideKey,
+        metadata: proofInput.quote.instance.metadata,
+        quotedSurplus: proofInput.quote.amount,
+        executionRoundingRawUnits,
+        prefixCalls: proofInput.prefixCalls,
+        blockOverrides: {
+          number: `0x${(input.source.number + 1).toString(16)}`,
+          time: `0x${(input.header.timestamp + 12).toString(16)}`,
+          baseFeePerGas: "0x0",
+        },
+        signal,
+      });
+    });
+
+  const diagnostics: ClaimInstanceDiagnostic[] = [];
+  let bestResult: ClaimEvCandidateResult | null = null;
+  let bestReasonForPositiveProof = "";
+
+  for (const quote of surplusSnapshot.quotes) {
+    if (signal.aborted || Date.now() >= deadlineAtMs) break;
+
+    try {
+      await verifyProof({
+        quote,
+        source: input.source,
+        executor,
+        prefixCalls: readPrefixCalls,
+      });
+    } catch (err) {
+      diagnostics.push(
+        Object.freeze({
+          target: quote.instance.target,
+          tokenOut: quote.instance.tokenOut,
+          sideKey: quote.instance.sideKey,
+          surplus: quote.amount,
+          status: "proof_failed",
+          reason: err instanceof Error ? err.message : String(err),
+        }),
+      );
+      continue;
+    }
+
+    const candidates = selectClaimExitPaths({
+      claimToken: quote.instance.tokenOut,
+      surplusAmount: quote.amount,
+      settlementTokens: input.settlementTokens,
+      exitEdges,
+      valuation,
+      configuredBribeMode,
+      maxCandidates: 3,
+    });
+
+    if (candidates.length === 0) {
+      diagnostics.push(
+        Object.freeze({
+          target: quote.instance.target,
+          tokenOut: quote.instance.tokenOut,
+          sideKey: quote.instance.sideKey,
+          surplus: quote.amount,
+          status: "no_exit_path",
+          reason: `no <=2-hop exit path from ${quote.instance.tokenOut} to flash-loanable settlement asset`,
+        }),
+      );
+      continue;
+    }
+
+    if (input.prepareExitEdges) {
+      const neededIds = [...new Set(candidates.flatMap((c) => c.exitEdgeIds))];
+      if (neededIds.length > 0) {
+        await input.prepareExitEdges(neededIds);
+      }
+    }
+
+    let instanceStatus: ClaimInstanceDiagnostic["status"] = "compile_failed";
+    let instanceReason: string | undefined;
+    let instanceBest: ClaimEvCandidateResult | null = null;
+
+    for (const candidate of candidates) {
+      if (signal.aborted || Date.now() >= deadlineAtMs) break;
+
+      const built = buildClaimExitPlan({
+        claimQuote: quote,
+        candidate,
+        executor,
+        compileExitLeg: input.compileExitLeg,
+        quoteToleranceRawUnits: executionRoundingRawUnits,
+        preferRawEntry: input.preferRawEntry,
+      });
+      if (!built) {
+        if (instanceBest === null && instanceStatus === "compile_failed") {
+          instanceReason = "exit leg compilation returned null";
+        }
+        continue;
+      }
+
+      let sim: SimulationResult;
+      try {
+        sim = await input.simulator.simulate(built.plan, {
+          source: input.source,
+          header: input.header,
+          captureAmountEvidence: false,
+          ...(simPrefixCalls.length > 0 ? { prefixCalls: simPrefixCalls } : {}),
+          signal,
+          deadlineAtMs,
+        });
+      } catch (err) {
+        if (instanceBest === null) {
+          instanceStatus = "sim_failed";
+          instanceReason = err instanceof Error ? err.message : String(err);
+        }
+        continue;
+      }
+
+      if (!sim.success || sim.netProfit <= 0n) {
+        if (instanceBest === null) {
+          instanceStatus = "sim_failed";
+          instanceReason = sim.revertReason ?? `non-positive simulated profit ${sim.netProfit}`;
+        }
+        continue;
+      }
+
+      const effectiveBribeMode: BribePaymentMode = canPayBribeViaCoinbase(
+        configuredBribeMode,
+        built.plan.profitToken,
+      )
+        ? "coinbase-transfer"
+        : "gas-priority-fee";
+
+      const evPolicy: EvPolicy = {
+        profitMode: "positive-ev",
+        profitHaircutBps: input.profitHaircutBps ?? 0,
+        evGate: input.evGate ?? true,
+        bribeAllAboveGas: input.bribeAllAboveGas ?? false,
+        bribeBps: input.bribeBps,
+      };
+      const ev = await evaluateEv(
+        input.provider,
+        built.plan.profitToken,
+        sim.netProfit,
+        sim.gasUsed,
+        evPolicy,
+        valuation,
+        input.source.number,
+        { mode: "source-block", sourceBlockHash: input.source.hash },
+        {
+          number: input.header.number,
+          hash: input.header.hash,
+          timestamp: input.header.timestamp,
+          baseFeePerGas: input.header.baseFeePerGas ?? 0n,
+          gasUsed: input.header.gasUsed,
+          gasLimit: input.header.gasLimit,
+        },
+      );
+
+      const gateOk =
+        !evPolicy.evGate ||
+        (ev.valuationAvailable &&
+          ev.gasMeasurementAvailable &&
+          ev.feeStateAvailable &&
+          ev.netEvWei > minNetEth);
+
+      if (!gateOk) {
+        if (instanceBest === null) {
+          instanceStatus = "below_ev_gate";
+          instanceReason = !ev.valuationAvailable
+            ? `unpriceable settlement token ${built.plan.profitToken}`
+            : `netEvWei ${ev.netEvWei} <= minNetEth ${minNetEth}`;
+        }
+        continue;
+      }
+
+      const candidateResult: ClaimEvCandidateResult = Object.freeze({
+        claimQuote: quote,
+        candidate,
+        built,
+        simulation: sim,
+        ev,
+        effectiveBribeMode,
+      });
+
+      instanceStatus = "admitted";
+      if (instanceBest === null || candidateResult.ev.netEvWei > instanceBest.ev.netEvWei) {
+        instanceBest = candidateResult;
+        instanceReason = effectiveBribeMode;
+      }
+
+      if (
+        bestResult === null ||
+        candidateResult.ev.netEvWei > bestResult.ev.netEvWei
+      ) {
+        bestResult = candidateResult;
+      }
+    }
+
+    bestReasonForPositiveProof = instanceReason ?? instanceStatus;
+    diagnostics.push(
+      Object.freeze({
+        target: quote.instance.target,
+        tokenOut: quote.instance.tokenOut,
+        sideKey: quote.instance.sideKey,
+        surplus: quote.amount,
+        status: instanceStatus,
+        ...(bestReasonForPositiveProof ? { reason: bestReasonForPositiveProof } : {}),
+      }),
+    );
+  }
+
+  const recordedSubmissions: BundleSubmission[] = [];
+  if (bestResult) {
+    const submission: BundleSubmission = {
+      victimTxHash: input.victimTxHash ?? "",
+      mode: "standalone",
+      profitMode: "positive-ev",
+      profitToken: bestResult.built.plan.profitToken,
+      backrunCalldata: bestResult.built.calldata,
+      targetBlock: input.source.number + 1,
+      expectedProfit: bestResult.simulation.netProfit,
+      expectedProfitEth: bestResult.ev.expectedProfitEth,
+      bribeBps: input.bribeBps,
+      bribeWei: bestResult.ev.bidEth,
+      maxBaseFeePerGas: bestResult.ev.maxBaseFeePerGas,
+      gasUsed: bestResult.ev.gasUnits,
+      safety: {
+        leavesStandingPosition: false,
+        authorized: true,
+      },
+    };
+    if (input.bundleRouter) {
+      await input.bundleRouter.submit(submission);
+      recordedSubmissions.push(submission);
+    }
+    if (input.onWaveReady) {
+      const wave: BackrunEvaluatedWave = {
+        wave: 1,
+        victimTxHash: input.victimTxHash ?? "",
+        targetBlock: input.source.number + 1,
+        replacementUuid: `claim:${bestResult.claimQuote.instance.instanceId}`,
+        edgeIds: bestResult.candidate.exitEdgeIds,
+        amountInWeth: 0n,
+        profitToken: bestResult.built.plan.profitToken,
+        expectedGrossProfitRaw: bestResult.simulation.netProfit,
+        bribeMode: bestResult.effectiveBribeMode,
+        maxPriorityFeePerGas:
+          bestResult.effectiveBribeMode === "gas-priority-fee" &&
+          bestResult.ev.gasUnits > 0n
+            ? bestResult.ev.bidEth / bestResult.ev.gasUnits
+            : 0n,
+        executeCalldataHex: bestResult.built.calldata,
+        sweepCalldataHex: "0x",
+        expectedGrossProfitWeth: bestResult.ev.expectedProfitEth,
+        expectedBaseGasCostWei: bestResult.ev.gasCostEth,
+        coinbaseBidWei: bestResult.ev.bidEth,
+        expectedNetProfitWei: bestResult.ev.netEvWei,
+        gasUsed: bestResult.ev.gasUnits,
+        nextBaseFeePerGas: bestResult.ev.maxBaseFeePerGas,
+        evalMs: Math.round(performance.now() - evalStartedAt),
+      };
+      await input.onWaveReady(wave);
+    }
+  }
+
+  return Object.freeze({
+    source: input.source,
+    dirtyInstancesCount: dirtyInstances.length,
+    positiveSurplusCount: surplusSnapshot.quotes.length,
+    snapshot: surplusSnapshot,
+    diagnostics: Object.freeze(diagnostics),
+    winner: bestResult,
+    recordedSubmissions: Object.freeze(recordedSubmissions),
+  });
+}

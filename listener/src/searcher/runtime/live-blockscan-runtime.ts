@@ -158,6 +158,12 @@ import {
 } from "../blind-production-audit.js";
 import type { PreparedBlindProductionArtifacts } from "../blind-production-runtime.js";
 import type { BlockScanCoreConfig } from "../detector/blockscan-scanner-core.js";
+import { ClaimRegistry } from "../claim/claim-registry.js";
+import { evaluateClaimOpportunities, type ClaimEvaluationReport } from "../claim/claim-candidate-source.js";
+import { compileClaimExitRuntimeLeg } from "../claim/claim-exit-planner.js";
+import type { ObservedLogLike } from "../backrun/victim-touch.js";
+import type { BackrunEvaluatedWave } from "../backrun/victim-evaluator.js";
+import type { EthSimulateV1PrefixCall } from "../simulator/eth-simulate-v1.js";
 import {
   resolvePairedEnumerationBackend,
   resolveRustEnumerationScratchMb,
@@ -2958,6 +2964,17 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     env.SEARCHER_BLOCKSCAN_EXACT_REFINE_ENABLED,
     false,
   );
+  const claimEnabled = booleanEnvFlag(
+    "SEARCHER_CLAIM_ENABLED",
+    env.SEARCHER_CLAIM_ENABLED,
+    false,
+  );
+  if (claimEnabled) {
+    assert(
+      atomicPolicy.dryRun && !atomicPolicy.blockScanSubmit,
+      "SEARCHER_CLAIM_ENABLED=1 supports dry-run mode only in P0 (SEARCHER_BLOCKSCAN_SUBMIT must not be 1)",
+    );
+  }
   if (!blockScanExactRefineEnabled && blockScanNMinusOneFallback) {
     throw new Error(
       "SEARCHER_BLOCKSCAN_EXACT_REFINE_ENABLED=0 is incompatible with N-minus-one fallback",
@@ -4831,6 +4848,8 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     if (shutdownPromise) return shutdownPromise;
     shutdownPromise = (async () => {
       closeTraceShadow();
+      unsubscribeClaimListener?.();
+      await pendingClaimPass?.catch(() => {});
       try {
         const settled = await Promise.allSettled([
           blockScanRuntimeLoop.shutdown(),
@@ -5055,6 +5074,177 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     };
   };
 
+  let claimRegistry: ClaimRegistry | undefined;
+  let unsubscribeClaimListener: (() => void) | undefined;
+  let pendingClaimPass: Promise<void> | undefined;
+  let latestClaimSourceHash = "";
+
+  const evaluateClaimsForSnapshot = async (params: {
+    readonly snapshot: BlockScanStateSnapshot;
+    readonly header?: BlockScanObservedHeader;
+    readonly logs?: readonly ObservedLogLike[];
+    readonly readPrefixCalls?: readonly EthSimulateV1PrefixCall[];
+    readonly simPrefixCalls?: readonly EthSimulateV1PrefixCall[];
+    readonly victimTxHash?: string;
+    readonly simulator?: EthSimulateV1Simulator;
+    readonly onWaveReady?: (wave: BackrunEvaluatedWave) => Promise<void> | void;
+    readonly signal?: AbortSignal;
+    readonly deadlineAtMs?: number;
+  }): Promise<ClaimEvaluationReport | null> => {
+    if (!claimEnabled || !claimRegistry) return null;
+    const { snapshot } = params;
+    const source: CanonicalSource = {
+      number: snapshot.sourceBlock,
+      hash: snapshot.sourceBlockHash.toLowerCase(),
+      generation: snapshot.generation,
+    };
+    const header =
+      params.header ??
+      verifiedObservedHeaders.get(source.hash) ??
+      (await readBlockScanObservedHeader(
+        rpcUrl,
+        blockScanChainId,
+        source.hash,
+        {
+          signal: params.signal ?? blockScanRuntimeAbort.signal,
+          deadlineAtMs: params.deadlineAtMs ?? Date.now() + 8_000,
+        },
+      ));
+    let lazyStageBSession: StageBProbeSession | undefined;
+    const getOrOpenSession = async (): Promise<StageBProbeSession> => {
+      if (!lazyStageBSession) {
+        lazyStageBSession = await openStageBProbeSession(source, {
+          signal: params.signal ?? blockScanRuntimeAbort.signal,
+          deadlineAtMs: params.deadlineAtMs ?? Date.now() + 30_000,
+        });
+      }
+      return lazyStageBSession;
+    };
+    const claimSimulator =
+      params.simulator ??
+      directFinalSimulation ??
+      new EthSimulateV1Simulator(
+        rpcUrl,
+        executionIdentity.executor,
+        executionIdentity.transactionOrigin,
+        finalSimulationExecutorRuntimeCode,
+        rawExecutionEntry,
+        chainDiagnosticCode,
+      );
+    const claimSettlementTokens = new Set<string>(
+      [...flashEntryTokens].filter(
+        (t) => t.toLowerCase() !== ethers.ZeroAddress.toLowerCase(),
+      ),
+    );
+    try {
+      const report = await evaluateClaimOpportunities({
+        registry: claimRegistry,
+        source,
+        header,
+        pricingSnapshot: snapshot,
+        settlementTokens: claimSettlementTokens,
+        executor: executionIdentity.executor,
+        owner: executionIdentity.transactionOrigin,
+        rpcUrl,
+        provider,
+        simulator: claimSimulator,
+        dryRunOnly: atomicPolicy.dryRun && !atomicPolicy.blockScanSubmit,
+        bundleRouter:
+          bundleRouter instanceof DryRunBundleRouter && !params.onWaveReady
+            ? bundleRouter
+            : undefined,
+        victimTxHash: params.victimTxHash,
+        bribeBps: runtimeAtomicPolicy.bribeBps,
+        configuredBribeMode: runtimeAtomicPolicy.bribePaymentMode,
+        minNetEth: runtimeAtomicPolicy.minNetEth,
+        profitHaircutBps: runtimeAtomicPolicy.profitHaircutBps,
+        evGate: runtimeAtomicPolicy.evGate,
+        bribeAllAboveGas: runtimeAtomicPolicy.bribeAllAboveGas,
+        preferRawEntry: rawExecutionEntry,
+        dirtyInput: {
+          logs: params.logs ?? [],
+        },
+        readPrefixCalls: params.readPrefixCalls,
+        simPrefixCalls: params.simPrefixCalls,
+        prepareExitEdges: async (edgeIds) => {
+          if (edgeIds.length === 0) return;
+          const sess = await getOrOpenSession();
+          await sess.sessions.prepareQuote(new Set(edgeIds));
+        },
+        compileExitLeg: (edge) => {
+          if (!lazyStageBSession) return null;
+          return compileClaimExitRuntimeLeg(
+            lazyStageBSession.sessions.sessionFor(edge),
+            edge,
+            executionIdentity.executor,
+          );
+        },
+        onWaveReady: params.onWaveReady,
+        signal: params.signal ?? blockScanRuntimeAbort.signal,
+        deadlineAtMs: params.deadlineAtMs ?? Date.now() + 20_000,
+      });
+      if (report.dirtyInstancesCount > 0 || params.victimTxHash !== undefined) {
+        console.log(
+          `[searcher/claim] block=${source.number} victim=${params.victimTxHash ?? "none"} ` +
+            `dirty=${report.dirtyInstancesCount} positive=${report.positiveSurplusCount} ` +
+            `batchedCalls=${report.snapshot.batchedCallsCount} winner=${report.winner ? report.winner.claimQuote.instance.target : "none"}`,
+        );
+      }
+      for (const diag of report.diagnostics) {
+        console.log(
+          `[searcher/claim] block=${source.number} target=${diag.target} ` +
+            `token=${diag.tokenOut} side=${diag.sideKey} surplus=${diag.surplus} ` +
+            `status=${diag.status}${diag.reason ? ` reason=${diag.reason}` : ""}`,
+        );
+      }
+      return report;
+    } finally {
+      if (lazyStageBSession) {
+        await lazyStageBSession.close().catch(() => {});
+      }
+    }
+  };
+
+  if (claimEnabled) {
+    claimRegistry = await ClaimRegistry.build({
+      edges: graph,
+      touchBindings: sqlProducer.touchBindings,
+      rpcUrl,
+    });
+    console.log(
+      `[searcher/claim] enabled (dry-run only) targets=${claimRegistry.targets.length} families=${claimRegistry.families.length}`,
+    );
+    if (!priceWarmOnly) {
+      unsubscribeClaimListener = onPricingPublished((snapshot) => {
+        if (!snapshot.effectiveMids?.complete || blockScanRuntimeAbort.signal.aborted) {
+          return;
+        }
+        const h = snapshot.sourceBlockHash.toLowerCase();
+        if (h === latestClaimSourceHash) return;
+        latestClaimSourceHash = h;
+        const p = (async () => {
+          const logs = await provider.getLogs({ blockHash: snapshot.sourceBlockHash });
+          await evaluateClaimsForSnapshot({
+            snapshot,
+            logs: logs.map((l) => ({
+              address: l.address,
+              topics: l.topics,
+              data: l.data,
+              transactionHash: l.transactionHash,
+            })),
+          });
+        })().catch((err) => {
+          console.warn(
+            `[searcher/claim] block=${snapshot.sourceBlock} pass failed: ${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          );
+        });
+        pendingClaimPass = p;
+      });
+    }
+  }
+
   const stepBlock = async (sourceBlockNumber: number): Promise<StepBlockResult> => {
     assert(!priceWarmOnly, "stepBlock() is disabled when priceWarmOnly=true");
     assert(enableBlockScan, "stepBlock() requires SEARCHER_ENABLE_BLOCK_SCAN=1");
@@ -5094,6 +5284,10 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
         },
       },
     );
+
+    if (claimEnabled && pendingClaimPass) {
+      await pendingClaimPass.catch(() => {});
+    }
 
     const rawNewSubmissions = dryRouter ? dryRouter.submissions.slice(beforeCount) : [];
     const recordedSubmissions = Object.freeze(
@@ -5159,6 +5353,9 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     blockScanNMinusOneStateBudgetMs,
     blockScanNMinusOneMaxGraphLagBlocks,
     blockScanExactRefineEnabled,
+    claimEnabled,
+    claimRegistry,
+    evaluateClaimsForSnapshot,
     discoveryToBlock,
     startupDexSourceBlockHash,
     blockScanChainId,
