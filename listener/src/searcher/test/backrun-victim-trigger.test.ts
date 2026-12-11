@@ -2842,7 +2842,7 @@ test("MevBlockerExecutor enforces BoundedLiveSession permit window and fails clo
   }
 });
 
-test("importReadyPackageToIsolatedDir auto-copies ../touch-bindings/edge-touch-bindings.ndjson.gz (0444) and resolveVerifiedTouchBindingsFromEnvOrReceipt loads it in isolated SEARCHER_READY_ROOT", async () => {
+test("importReadyPackageToIsolatedDir auto-copies ../touch-bindings/edge-touch-bindings.ndjson.gz (0444); enforce mode requires env/receipt SHA while non-enforce loads sibling", async () => {
   const root = mkdtempSync(join(tmpdir(), "touch-bindings-iso-"));
   const shaHex = (buf: Buffer | string) => createHash("sha256").update(buf).digest("hex");
   const m = sqlSelectorModules.get("0x128acb08")!;
@@ -2961,7 +2961,7 @@ test("importReadyPackageToIsolatedDir auto-copies ../touch-bindings/edge-touch-b
       out: join(edgesDir, "sql-live-input.json"),
     });
 
-    writeTouchBindingsTableAtomic({
+    const writtenBindings = writeTouchBindingsTableAtomic({
       filePath: join(touchBindingsDir, "edge-touch-bindings.ndjson.gz"),
       sourceEdgesSha256: edgeSha256,
       fromBlock: 100,
@@ -2982,6 +2982,16 @@ test("importReadyPackageToIsolatedDir auto-copies ../touch-bindings/edge-touch-b
       resourceKeysByEdgeKey: new Map([[edgeKey, ["res:external:pool-b"]]]),
     });
 
+    await assert.rejects(
+      importReadyPackageToIsolatedDir({
+        sourceReadyDir: edgesDir,
+        targetReadyRoot: isolatedReadyRoot,
+        subDirName: "bad-sha",
+        touchBindingsSha256: "0".repeat(64),
+      }),
+      /SHA-256 mismatch/,
+    );
+
     const imported = await importReadyPackageToIsolatedDir({
       sourceReadyDir: edgesDir,
       targetReadyRoot: isolatedReadyRoot,
@@ -2990,16 +3000,91 @@ test("importReadyPackageToIsolatedDir auto-copies ../touch-bindings/edge-touch-b
     const copiedPath = join(imported.readyDir, "edge-touch-bindings.ndjson.gz");
     assert.equal(statSync(copiedPath).mode & 0o777, 0o444);
 
-    const loaded = resolveVerifiedTouchBindingsFromEnvOrReceipt({
+    // Enforce mode with only a sibling file present (no env SHA, no receipt) MUST fail closed.
+    assert.throws(
+      () =>
+        resolveVerifiedTouchBindingsFromEnvOrReceipt({
+          env: { SEARCHER_READY_ROOT: isolatedReadyRoot },
+          sqlInputPath: imported.inputPath,
+          enforceTouchBindings: true,
+          enforceSourceEdgesSha256: edgeSha256,
+        }),
+      /live \/ enforce mode requires verified SEARCHER_TOUCH_BINDINGS_PATH and SEARCHER_TOUCH_BINDINGS_SHA256/,
+    );
+
+    // Enforce mode with path-only env (no SHA) MUST also fail closed rather than self-certifying.
+    assert.throws(
+      () =>
+        resolveVerifiedTouchBindingsFromEnvOrReceipt({
+          env: { SEARCHER_READY_ROOT: isolatedReadyRoot, SEARCHER_TOUCH_BINDINGS_PATH: copiedPath },
+          sqlInputPath: imported.inputPath,
+          enforceTouchBindings: true,
+          enforceSourceEdgesSha256: edgeSha256,
+        }),
+      /live \/ enforce mode requires verified SEARCHER_TOUCH_BINDINGS_PATH and SEARCHER_TOUCH_BINDINGS_SHA256/,
+    );
+
+    // Enforce mode with receipt lacking touchBindings MUST fail closed even when sibling file exists.
+    const emptyReceiptPath = join(root, "receipt-no-bindings.json");
+    writeFileSync(emptyReceiptPath, JSON.stringify({ schemaVersion: 1 }));
+    assert.throws(
+      () =>
+        resolveVerifiedTouchBindingsFromEnvOrReceipt({
+          env: { SEARCHER_READY_ROOT: isolatedReadyRoot },
+          receiptPath: emptyReceiptPath,
+          sqlInputPath: imported.inputPath,
+          enforceTouchBindings: true,
+          enforceSourceEdgesSha256: edgeSha256,
+        }),
+      /live \/ enforce mode requires verified SEARCHER_TOUCH_BINDINGS_PATH and SEARCHER_TOUCH_BINDINGS_SHA256/,
+    );
+
+    // Non-enforce (dry-run/replay) auto-discovers the sibling file inside SEARCHER_READY_ROOT.
+    const loadedDryRun = resolveVerifiedTouchBindingsFromEnvOrReceipt({
       env: { SEARCHER_READY_ROOT: isolatedReadyRoot },
+      sqlInputPath: imported.inputPath,
+      enforceTouchBindings: false,
+      enforceSourceEdgesSha256: edgeSha256,
+    });
+    assert(loadedDryRun, "non-enforce mode must load copied edge-touch-bindings.ndjson.gz inside SEARCHER_READY_ROOT");
+    assert.equal(loadedDryRun.header.boundEdgeCount, 1);
+    assert.equal(loadedDryRun.sqlExtraPoolTouches.get(edgeKey)?.[0]?.poolAddress, POOL_B);
+    assert.deepEqual(loadedDryRun.sqlExtraResourceKeys.get(edgeKey), ["res:external:pool-b"]);
+
+    // Enforce mode with receipt-pinned SHA succeeds.
+    const pinnedReceiptPath = join(root, "receipt-with-bindings.json");
+    writeFileSync(
+      pinnedReceiptPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        touchBindings: {
+          path: "tables/touch-bindings/edge-touch-bindings.ndjson.gz",
+          sha256: writtenBindings.sha256,
+        },
+      }),
+    );
+    const loadedFromReceipt = resolveVerifiedTouchBindingsFromEnvOrReceipt({
+      env: {},
+      receiptPath: pinnedReceiptPath,
       sqlInputPath: imported.inputPath,
       enforceTouchBindings: true,
       enforceSourceEdgesSha256: edgeSha256,
     });
-    assert(loaded, "must load copied edge-touch-bindings.ndjson.gz inside SEARCHER_READY_ROOT");
-    assert.equal(loaded.header.boundEdgeCount, 1);
-    assert.equal(loaded.sqlExtraPoolTouches.get(edgeKey)?.[0]?.poolAddress, POOL_B);
-    assert.deepEqual(loaded.sqlExtraResourceKeys.get(edgeKey), ["res:external:pool-b"]);
+    assert(loadedFromReceipt, "enforce mode must load when receipt provides path and sha256");
+    assert.equal(loadedFromReceipt.sha256, writtenBindings.sha256);
+
+    // Enforce mode with env-pinned SHA succeeds.
+    const loadedFromEnv = resolveVerifiedTouchBindingsFromEnvOrReceipt({
+      env: {
+        SEARCHER_TOUCH_BINDINGS_PATH: copiedPath,
+        SEARCHER_TOUCH_BINDINGS_SHA256: writtenBindings.sha256,
+      },
+      sqlInputPath: imported.inputPath,
+      enforceTouchBindings: true,
+      enforceSourceEdgesSha256: edgeSha256,
+    });
+    assert(loadedFromEnv, "enforce mode must load when env provides path and sha256");
+    assert.equal(loadedFromEnv.sha256, writtenBindings.sha256);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
