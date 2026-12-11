@@ -36,10 +36,12 @@ import {
 import { assertFamilyActivationEnvironment } from "./venues/production-families/activation.js";
 import { PRODUCTION_STRICT_FAMILY_DECLARATIONS } from "./strict-production-family-declarations.js";
 import {
-  resolveBackrunTriggerSource,
-  startMevBlockerBackrunTrigger,
   type MevBlockerBackrunTrigger,
 } from "./runtime/mev-blocker-backrun-trigger.js";
+import {
+  parseBackrunTriggerConfig,
+  startPublicMempoolBackrunTrigger,
+} from "./runtime/public-mempool-backrun-trigger.js";
 import { createBundleRouter, type BundleRouter } from "./execution/bundle-router.js";
 import { liveExecutionSigner } from "./live-signer.js";
 import { SubmissionCoordinator } from "./execution/submission-coordinator.js";
@@ -437,7 +439,8 @@ async function main(): Promise<void> {
 
   // One strategy per process: the victim trigger reuses the BlockScan runtime
   // (pricing, touch, compile, simulate, guard) but replaces per-head scanning.
-  const backrunTrigger = resolveBackrunTriggerSource(process.env.SEARCHER_BACKRUN_TRIGGER);
+  const backrunTriggerConfig = parseBackrunTriggerConfig(process.env.SEARCHER_BACKRUN_TRIGGER);
+  const backrunTrigger = backrunTriggerConfig.mode;
   if (backrunTrigger !== "off") {
     if (!enableBlockScan) throw new Error("SEARCHER_BACKRUN_TRIGGER requires SEARCHER_ENABLE_BLOCK_SCAN=1 (shared runtime)");
     if (blindProductionAudit) throw new Error("SEARCHER_BACKRUN_TRIGGER is incompatible with blind production audit");
@@ -874,16 +877,18 @@ async function main(): Promise<void> {
     submissionFollowup?.noteHead(startupHead, null, "startup");
     blockScanRuntimeLoop.schedule(startupHead);
     rearmHeadWatchdog(false);
-    if (backrunTrigger === "mev-blocker") {
-      void startMevBlockerBackrunTrigger({
+    if (backrunTrigger !== "off") {
+      void startPublicMempoolBackrunTrigger({
         runtime: liveBlockScan,
         provider,
         rpcUrl: config.rpcUrl,
+        wsUrl: config.wsUrl,
         executorAddress: config.botvmAddress,
         ownerAddress: config.wallet.address,
         ...(config.wallet instanceof ethers.Wallet ? { signerPrivateKey: config.wallet.privateKey } : {}),
         dryRun: config.dryRun,
         env: process.env,
+        evidence: recordSubmissionEvidence,
       }).then((handle) => {
         backrunTriggerHandle = handle;
         if (shuttingDown) void handle.stop();

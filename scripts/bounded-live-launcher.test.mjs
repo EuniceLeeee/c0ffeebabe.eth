@@ -578,6 +578,19 @@ test('strategy is explicit per run: backrun reuses the guarded runtime and binds
   const window = new RunWindow({ runId: 'backrun-run', profile, blocks: 100, balance: baseline, now: 100000, strategy: 'backrun' });
   assert.equal(window.permit.mode, 'backrun');
   assert.equal(fresh().permit.mode, 'standalone');
+
+  const publicMempool = makeRunConfig(baseConfig, profile, '/runs/test', undefined, 'positive-ev', 'rpc', 'public-mempool');
+  assert.equal(publicMempool.SEARCHER_BACKRUN_TRIGGER, 'public-mempool');
+  assert.equal(publicMempool.SEARCHER_BACKRUN_ALLOW_LIVE, '1');
+  assert.equal(publicMempool.SEARCHER_PUBLIC_MEMPOOL_SHADOW_LOG, '/runs/test/backrun-builder-shadow.jsonl');
+  assert.equal(publicMempool.SEARCHER_BACKRUN_SHADOW_LOG, undefined);
+
+  const dual = makeRunConfig(baseConfig, profile, '/runs/test', undefined, 'positive-ev', 'rpc', 'backrun-all');
+  assert.equal(dual.SEARCHER_BACKRUN_TRIGGER, 'mev-blocker,public-mempool');
+  assert.equal(dual.SEARCHER_BACKRUN_ALLOW_LIVE, '1');
+  assert.equal(dual.SEARCHER_BACKRUN_SHADOW_LOG, '/runs/test/backrun-shadow.jsonl');
+  assert.equal(dual.SEARCHER_PUBLIC_MEMPOOL_SHADOW_LOG, '/runs/test/backrun-builder-shadow.jsonl');
+  assert.equal(new RunWindow({ runId: 'dual-run', profile, blocks: 100, balance: baseline, now: 100000, strategy: 'backrun-all' }).permit.mode, 'backrun');
 });
 
 test('receiveKey and redactLauncherLine handle OWNER_PRIVATE_KEY and MEV_BLOCKER_KEY safely', async () => {

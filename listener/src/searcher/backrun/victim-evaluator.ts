@@ -476,6 +476,7 @@ export class VictimOverlayEvaluator {
     readonly skipSenderNonceCheck?: boolean;
     /** Historical replay only: successful transactions mined before the victim in its block. */
     readonly blockPrefixTxs?: readonly BackrunPendingTxEvent[];
+    readonly onWaveReady?: (wave: BackrunEvaluatedWave) => Promise<void> | void;
     readonly signal?: AbortSignal;
   }): Promise<BackrunEvaluationReport> {
     const startedAt = performance.now();
@@ -697,8 +698,9 @@ export class VictimOverlayEvaluator {
         buildVictimSimCall(ptx, { gasPriceHex: toHexQuantity(computeVictimEffectiveGasPrice(ptx, nextBaseFee)) }),
       );
 
+      const dispatchWaveReady = input.onWaveReady ?? this.opts.onWaveReady;
       const emitClaimWave = async (wave: BackrunEvaluatedWave): Promise<void> => {
-        await this.opts.onWaveReady?.(wave);
+        await dispatchWaveReady?.(wave);
       };
       const claimPromise = this.opts.onVictimLogsClaimCheck
         ? this.opts
@@ -1939,7 +1941,7 @@ export class VictimOverlayEvaluator {
           standingBlocked = true;
           return;
         }
-        await this.opts.onWaveReady?.(wave);
+        await dispatchWaveReady?.(wave);
       };
       let winningWave: BackrunEvaluatedWave | undefined;
       let terminalFailedOutcome: BackrunEvaluationOutcome = "final_verification_failed";

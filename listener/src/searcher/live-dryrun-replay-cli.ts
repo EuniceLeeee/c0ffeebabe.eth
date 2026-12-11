@@ -528,6 +528,7 @@ const HELP_TEXT = [
   "  --backrun-victim-tx <HASH>  Backrun replay of one victim mined in --target-block N: warm at N-1,",
   "                              then run the victim trigger (eth_simulateV1 prefix = earlier successful",
   "                              txs of block N + victim) on the same BlockScan runtime. No Anvil.",
+  "  --backrun-channel <CH>      Backrun dry-run channel for --backrun-victim-tx: mev-blocker (default) or builder.",
   "  --warm-only                 Warm mainnet state at anchorBlock, sync companion live-state/, and exit.",
   "  --no-shared-live-state      Disable lazy companion live-state/ continuation on shared 7,200 Ready.",
   "  --shared-live-state-dir <D> Explicit companion live-state/ directory to seed from and sync to.",
@@ -2356,6 +2357,7 @@ async function main(): Promise<void> {
       "prefix-through-index": { type: "string" },
       "prefix-tx-indices": { type: "string" },
       "backrun-victim-tx": { type: "string" },
+      "backrun-channel": { type: "string" },
       "backrun-eval-budget-ms": { type: "string" },
       "warm-only": { type: "boolean" },
       "no-shared-live-state": { type: "boolean" },
@@ -2418,11 +2420,21 @@ async function main(): Promise<void> {
   const prefixTxIndices = parsePrefixTxIndices(values["prefix-tx-indices"]);
   const isPrefixReplay = prefixThroughIndex !== undefined || prefixTxIndices !== undefined;
   const backrunVictimTx = values["backrun-victim-tx"];
+  const backrunChannelRaw = values["backrun-channel"];
   if (backrunVictimTx !== undefined) {
     assert(/^0x[0-9a-fA-F]{64}$/.test(backrunVictimTx), `Invalid --backrun-victim-tx: ${backrunVictimTx}`);
     assert(!isPrefixReplay && !warmOnly, "--backrun-victim-tx cannot be combined with prefix replay or --warm-only");
     assert(values["through-block"] === undefined, "--backrun-victim-tx is a single-block replay");
   }
+  if (backrunChannelRaw !== undefined) {
+    assert(backrunVictimTx !== undefined, "--backrun-channel requires --backrun-victim-tx");
+    assert(
+      backrunChannelRaw === "mev-blocker" || backrunChannelRaw === "builder",
+      `Invalid --backrun-channel: ${backrunChannelRaw} (expected mev-blocker or builder)`,
+    );
+  }
+  const backrunChannel: "mev-blocker" | "builder" =
+    backrunChannelRaw === "builder" ? "builder" : "mev-blocker";
   if (warmOnly) {
     assert(!isPrefixReplay, "--warm-only cannot be combined with prefix replay flags");
   }
@@ -3415,6 +3427,31 @@ async function main(): Promise<void> {
         assert(runtime, "backrun replay requires a warmed runtime");
         // Dynamic import: like every runtime module here, only after env isolation is sealed.
         const { createBackrunVictimRuntime, loadHistoricalVictim } = await import("./runtime/backrun-victim-runtime.js");
+        const { BuilderBundleExecutor } = await import("./execution/builder-bundle-channel.js");
+        const { serializeBackrunTxToRawHex } = await import("./orderflow/public-mempool-source.js");
+        let victimRuntimeRef: Awaited<ReturnType<typeof createBackrunVictimRuntime>> | undefined;
+        let victimRawSignedTx: string | undefined;
+        const builderShadowLogPath = join(logsDir, "backrun-builder-shadow.jsonl");
+        const builderExecutor =
+          backrunChannel === "builder"
+            ? new BuilderBundleExecutor({
+                dryRun: true,
+                targetBlockSpan: 1,
+                minNetProfitWei: runtime.claimEnabled ? 1n : 1_000_000_000_000n,
+                shadowLogPath: builderShadowLogPath,
+                resolveEdgeForStandingGuard: (id) => {
+                  const te = victimRuntimeRef?.graph.getEdge(id)?.tokenEdge;
+                  return te
+                    ? {
+                        leavesStandingPosition: te.leavesStandingPosition,
+                        slotKind: te.slotKind,
+                        protocolAction: te.protocolAction,
+                      }
+                    : { leavesStandingPosition: true };
+                },
+                onLog: (_level, msg) => console.log(`[searcher/replay-live] builder-channel ${redactSecrets(msg, rpcUrl)}`),
+              })
+            : undefined;
         const victimRuntime = await createBackrunVictimRuntime({
           runtime,
           provider,
@@ -3423,11 +3460,15 @@ async function main(): Promise<void> {
           ownerAddress: wallet.address,
           dryRun: true,
           evalBudgetMs,
-          onWaveReady: (wave) => {
+          onWaveReady: async (wave) => {
             waves.push(wave);
+            if (builderExecutor && victimRawSignedTx) {
+              await builderExecutor.submitEvaluatedWave(wave, victimRawSignedTx);
+            }
           },
           log: (line) => console.log(`[searcher/replay-live] backrun ${redactSecrets(line, rpcUrl)}`),
         });
+        victimRuntimeRef = victimRuntime;
         try {
           const overlayHead = await victimRuntime.ready();
           // Live evaluates against a settled block (authority + endpoint prewarm done
@@ -3438,6 +3479,23 @@ async function main(): Promise<void> {
             `--backrun-victim-tx was mined in block ${victim.minedBlock}, not --target-block ${targetBlock}`);
           assert(victim.parentHead.hash === overlayHead.hash,
             `overlay head ${overlayHead.number}:${overlayHead.hash} differs from victim parent ${victim.parentHead.hash}`);
+          if (backrunChannel === "builder") {
+            const rawRes = await victimRuntime.rpc.postSingle({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "eth_getRawTransactionByHash",
+              params: [backrunVictimTx],
+            });
+            if (typeof rawRes.result === "string" && /^0x[0-9a-fA-F]{10,}$/.test(rawRes.result)) {
+              victimRawSignedTx = rawRes.result.toLowerCase();
+            } else {
+              victimRawSignedTx = serializeBackrunTxToRawHex(victim.tx) ?? undefined;
+            }
+            assert(
+              victimRawSignedTx && /^0x[0-9a-fA-F]{10,}$/.test(victimRawSignedTx),
+              `Failed to resolve raw signed tx for historical victim ${backrunVictimTx}`,
+            );
+          }
           const report = await victimRuntime.evaluate({
             tx: victim.tx,
             head: victim.parentHead,
@@ -3445,11 +3503,13 @@ async function main(): Promise<void> {
             blockPrefixTxs: victim.blockPrefixTxs,
             evalBudgetMs,
           });
+          const builderBundles = builderExecutor?.dryRunBundles ?? [];
           const summary = {
             schema: "backrun-replay-summary/v1",
             runDir,
             targetBlock,
             anchorBlock,
+            backrunChannel,
             victimTx: victim.tx.hash,
             victimIndex: victim.txIndex,
             blockPrefixTxs: victim.blockPrefixTxs.length,
@@ -3462,18 +3522,26 @@ async function main(): Promise<void> {
             warm: warmSummary,
             report,
             waves,
+            ...(backrunChannel === "builder"
+              ? {
+                  builderShadowLogPath,
+                  builderBundles,
+                }
+              : {}),
           };
           const summaryPath = join(logsDir, "backrun-replay-summary.json");
           await writeFile(summaryPath, serializeBigIntJson(summary, 2) + "\n", { mode: 0o600 });
           console.log(`[searcher/replay-live] ${serializeBigIntJson({
             phase: "finished",
             mode: "backrun",
+            backrunChannel,
             summaryPath,
             outcome: report.outcome,
             impactedEdges: report.impact?.triggeredEdgeIds.length ?? 0,
             probedEdges: report.probedEdgesCount ?? 0,
             overlayCandidates: report.overlayCandidatesCount ?? 0,
             waves: waves.length,
+            ...(backrunChannel === "builder" ? { builderBundles } : {}),
             bestGrossWeth: report.diagnostics?.bestGrossWeth ?? 0n,
             timingsMs: report.timingsMs,
           })}`);

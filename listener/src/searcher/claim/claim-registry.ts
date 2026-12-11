@@ -567,6 +567,11 @@ export class ClaimRegistry {
     return Object.freeze(out);
   }
 
+  /** All physical claim target and external touch-dependency addresses tracked by this registry. */
+  dependencyAddresses(): readonly string[] {
+    return Object.freeze([...this.pairAndDependencyIndex.addresses]);
+  }
+
   getInstancesForToken(token: string): readonly ClaimInstance[] {
     const low = normAddr(token);
     if (!low) return [];

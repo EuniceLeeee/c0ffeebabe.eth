@@ -2,6 +2,8 @@ import "../../shared/adapters/index.js";
 import "../../adapters/index.js";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { createServer as createHttpServer } from "node:http";
+import type { Duplex } from "node:stream";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -30,12 +32,36 @@ import {
   MevBlockerWsCollector,
 } from "../orderflow/mev-blocker-source.js";
 import {
+  buildPublicMempoolTouchAddressSet,
+  IndirectCallerTracker,
+  normalizePublicPendingTx,
+  PublicMempoolAdmissionFilter,
+  PublicMempoolWsCollector,
+  serializeBackrunTxToRawHex,
+} from "../orderflow/public-mempool-source.js";
+import {
   MevBlockerExecutor,
   type MevBlockerBundleTransport,
 } from "../execution/mev-blocker-channel.js";
+import {
+  assertBuilderBundleRevertSafe,
+  BuilderBundleExecutor,
+  buildSafeBuilderBundlePayload,
+  resolveConfiguredBuilderEndpoints,
+} from "../execution/builder-bundle-channel.js";
+import {
+  parseBackrunTriggerConfig,
+  parsePublicMempoolTriggerEnv,
+  routeBackrunWaveBySource,
+} from "../runtime/public-mempool-backrun-trigger.js";
+import { parseShadowSubmissionGroups } from "../competitor-triage.js";
+import { buildSqlPoolLegResolver } from "../sql-pool-leg-resolver.js";
+import { ClaimRegistry } from "../claim/claim-registry.js";
+import { PRODUCTION_STRICT_FAMILY_DECLARATIONS } from "../strict-production-family-declarations.js";
 import { BackrunOverlayGraph } from "../backrun/backrun-overlay-graph.js";
 import {
   scrubBackrunSecrets,
+  toHexQuantity,
   type BackrunBlockHeader,
   type BackrunPendingTxEvent,
 } from "../backrun/types.js";
@@ -72,7 +98,15 @@ import {
 } from "../blockscan-startup-execution-preflight.js";
 import type { StartupNodeInvocation, StartupNodeSimulation } from "../blockscan-startup-node-simulation.js";
 import type { BlockScanStateSnapshot } from "../blockscan-state-coordinator.js";
-import type { BlockTouchedStateKeyResolver } from "../blockscan-touched-state.js";
+import {
+  observedBlockTxTargets,
+  parseBlockScanObservedHeader,
+} from "../blockscan-observed-header.js";
+import {
+  readBlockTouchedStateKeys,
+  type BlockTouchedProvider,
+  type BlockTouchedStateKeyResolver,
+} from "../blockscan-touched-state.js";
 import { writeTouchBindingsTableAtomic } from "../parquet-edge-touch-bindings.js";
 import type { PoolLogScopes } from "../pool-leg-refresh.js";
 import type { TokenEdge } from "../planner/token-graph.js";
@@ -3521,4 +3555,968 @@ test("createBackrunVictimRuntime applies pricing synchronously via headerFor/pub
     srv.closeAllConnections?.();
     await new Promise<void>((resolveClose) => srv.close(() => resolveClose()));
   }
+});
+
+function startMockWsServer(onFrame: (sendJson: (payload: unknown) => void, msg: Record<string, unknown>) => void) {
+  const sockets = new Set<Duplex>();
+  const server = createHttpServer((_req, res) => {
+    res.writeHead(404);
+    res.end();
+  });
+
+  const encodeTextFrame = (text: string): Buffer => {
+    const body = Buffer.from(text, "utf8");
+    if (body.length < 126) {
+      return Buffer.concat([Buffer.from([0x81, body.length]), body]);
+    }
+    const hdr = Buffer.alloc(4);
+    hdr[0] = 0x81;
+    hdr[1] = 126;
+    hdr.writeUInt16BE(body.length, 2);
+    return Buffer.concat([hdr, body]);
+  };
+
+  let activeSendJson: ((payload: unknown) => void) | undefined;
+  server.on("upgrade", (req, socket) => {
+    const key = req.headers["sec-websocket-key"];
+    if (typeof key !== "string") {
+      socket.destroy();
+      return;
+    }
+    const accept = createHash("sha1")
+      .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+      .digest("base64");
+    socket.write(
+      [
+        "HTTP/1.1 101 Switching Protocols",
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+        `Sec-WebSocket-Accept: ${accept}`,
+        "",
+        "",
+      ].join("\r\n"),
+    );
+    sockets.add(socket);
+    const sendJson = (payload: unknown) => {
+      if (!socket.destroyed) socket.write(encodeTextFrame(JSON.stringify(payload)));
+    };
+    activeSendJson = sendJson;
+    let buf = Buffer.alloc(0);
+    socket.on("data", (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      while (buf.length >= 2) {
+        const opcode = buf[0]! & 0x0f;
+        const masked = (buf[1]! & 0x80) !== 0;
+        let len = buf[1]! & 0x7f;
+        let off = 2;
+        if (len === 126) {
+          if (buf.length < 4) return;
+          len = buf.readUInt16BE(2);
+          off = 4;
+        } else if (len === 127) {
+          if (buf.length < 10) return;
+          len = Number(buf.readBigUInt64BE(2));
+          off = 10;
+        }
+        const need = off + (masked ? 4 : 0) + len;
+        if (buf.length < need) return;
+        const mask = masked ? buf.subarray(off, off + 4) : null;
+        const dataStart = off + (masked ? 4 : 0);
+        const payload = Buffer.from(buf.subarray(dataStart, dataStart + len));
+        buf = buf.subarray(need);
+        if (mask) {
+          for (let i = 0; i < payload.length; i++) payload[i]! ^= mask[i % 4]!;
+        }
+        if (opcode === 0x8) {
+          socket.end();
+          return;
+        }
+        if (opcode === 0x1) {
+          const parsed = JSON.parse(payload.toString("utf8"));
+          if (Array.isArray(parsed)) {
+            onFrame(sendJson, { batch: parsed } as unknown as Record<string, unknown>);
+          } else if (parsed && typeof parsed === "object") {
+            onFrame(sendJson, parsed as Record<string, unknown>);
+          }
+        }
+      }
+    });
+    socket.on("close", () => sockets.delete(socket));
+  });
+
+  return {
+    async listen(): Promise<string> {
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const addr = server.address();
+      assert(addr && typeof addr === "object");
+      return `ws://127.0.0.1:${addr.port}`;
+    },
+    pushJson(payload: unknown): void {
+      activeSendJson?.(payload);
+    },
+    async close(): Promise<void> {
+      for (const s of sockets) s.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+test("PublicMempool source normalizes and round-trips real signed Type 0/1/2/4 txs to exact same hash and raw bytes", async () => {
+  const wallet = new ethers.Wallet("0x" + "2a".repeat(32));
+  const delegateAddr = "0x9999999999999999999999999999999999999999";
+
+  const rawType0Legacy = await wallet.signTransaction({
+    type: 0,
+    to: POOL_A,
+    value: 1_000n,
+    gasLimit: 65_000n,
+    gasPrice: 2_000_000_000n,
+    nonce: 0,
+    data: "0x12345678",
+  });
+  const rawType0Eip155 = await wallet.signTransaction({
+    type: 0,
+    chainId: 1,
+    to: POOL_A,
+    value: 2_000n,
+    gasLimit: 75_000n,
+    gasPrice: 2_500_000_000n,
+    nonce: 1,
+    data: "0xabcdef01",
+  });
+  const rawType1 = await wallet.signTransaction({
+    type: 1,
+    chainId: 1,
+    to: POOL_A,
+    value: 0n,
+    gasLimit: 90_000n,
+    gasPrice: 3_000_000_000n,
+    nonce: 2,
+    data: "0x3593564c",
+    accessList: [{ address: POOL_B, storageKeys: ["0x" + "00".repeat(31) + "05"] }],
+  });
+  const rawType2 = await wallet.signTransaction({
+    type: 2,
+    chainId: 1,
+    to: POOL_A,
+    value: 5_000n,
+    gasLimit: 120_000n,
+    maxFeePerGas: 4_000_000_000n,
+    maxPriorityFeePerGas: 250_000_000n,
+    nonce: 3,
+    data: "0x3593564c11223344",
+    accessList: [{ address: USDC, storageKeys: ["0x" + "00".repeat(31) + "01"] }],
+  });
+  const auth = await wallet.authorize({ address: delegateAddr, nonce: 0, chainId: 1 });
+  const rawType4 = await wallet.signTransaction({
+    type: 4,
+    chainId: 1,
+    to: wallet.address,
+    value: 0n,
+    gasLimit: 150_000n,
+    maxFeePerGas: 5_000_000_000n,
+    maxPriorityFeePerGas: 300_000_000n,
+    nonce: 4,
+    data: "0x3593564cdeadbeef",
+    authorizationList: [auth],
+  });
+
+  const stripLeadingZeros = (hex: string) => {
+    const clean = hex.replace(/^0x/i, "").replace(/^0+/, "");
+    return clean.length === 0 ? "0x0" : `0x${clean}`;
+  };
+
+  for (const [label, signedRaw] of [
+    ["type0-legacy", rawType0Legacy],
+    ["type0-eip155", rawType0Eip155],
+    ["type1-accesslist", rawType1],
+    ["type2-eip1559", rawType2],
+    ["type4-eip7702", rawType4],
+  ] as const) {
+    const parsed = ethers.Transaction.from(signedRaw);
+    assert(parsed.hash && parsed.signature);
+    const vHex =
+      parsed.type === 0
+        ? toHexQuantity(parsed.chainId ? Number(parsed.chainId) * 2 + 35 + parsed.signature.yParity : parsed.signature.v)
+        : toHexQuantity(parsed.signature.yParity);
+    const rpcWire: Record<string, unknown> = {
+      hash: parsed.hash,
+      from: wallet.address,
+      to: parsed.to,
+      input: parsed.data,
+      value: toHexQuantity(parsed.value),
+      gas: toHexQuantity(parsed.gasLimit),
+      nonce: toHexQuantity(parsed.nonce),
+      type: toHexQuantity(parsed.type ?? 0),
+      ...(parsed.chainId ? { chainId: toHexQuantity(parsed.chainId) } : {}),
+      ...(parsed.gasPrice != null ? { gasPrice: toHexQuantity(parsed.gasPrice) } : {}),
+      ...(parsed.maxFeePerGas != null ? { maxFeePerGas: toHexQuantity(parsed.maxFeePerGas) } : {}),
+      ...(parsed.maxPriorityFeePerGas != null
+        ? { maxPriorityFeePerGas: toHexQuantity(parsed.maxPriorityFeePerGas) }
+        : {}),
+      ...(parsed.accessList?.length ? { accessList: parsed.accessList } : {}),
+      ...(parsed.authorizationList?.length
+        ? {
+            authorizationList: parsed.authorizationList.map((a) => ({
+              chainId: toHexQuantity(a.chainId),
+              address: a.address,
+              nonce: toHexQuantity(a.nonce),
+              yParity: toHexQuantity(a.signature.yParity),
+              r: stripLeadingZeros(a.signature.r),
+              s: stripLeadingZeros(a.signature.s),
+            })),
+          }
+        : {}),
+      r: stripLeadingZeros(parsed.signature.r),
+      s: stripLeadingZeros(parsed.signature.s),
+      ...(parsed.type === 0 ? { v: vHex } : { yParity: toHexQuantity(parsed.signature.yParity), v: vHex }),
+    };
+
+    const normalized = normalizePublicPendingTx(rpcWire);
+    assert(normalized, `${label}: normalizePublicPendingTx returned null`);
+    assert.equal(normalized.source, "public-mempool");
+    const reserialized = serializeBackrunTxToRawHex(normalized);
+    assert.equal(reserialized, signedRaw.toLowerCase(), `${label}: raw bytes must round-trip identically`);
+    assert.equal(ethers.keccak256(reserialized!).toLowerCase(), parsed.hash.toLowerCase(), `${label}: hash mismatch`);
+  }
+});
+
+test("PublicMempoolAdmissionFilter admits/drops purely from shared touch/claim/intake/router data and tracks counters", async () => {
+  const m = sqlSelectorModules.get("0x128acb08")!;
+  assert(isEnabledSqlExecutionLeg(m));
+  const poolDirect = "0x1111111111111111111111111111111111111111";
+  const poolExtraTouch = "0x2222222222222222222222222222222222222222";
+  const claimPair = "0x3333333333333333333333333333333333333333";
+  const claimDep = "0x4444444444444444444444444444444444444444";
+  const forceRouter = "0x5555555555555555555555555555555555555555";
+  const unknownTarget = "0x9999999999999999999999999999999999999999";
+
+  const sqlEdges: SqlPriceEdge[] = [
+    {
+      candidateInstanceKey: "edge:v3:1",
+      chainId: 1,
+      selector: "0x128acb08",
+      poolAddress: poolDirect,
+      poolId: null,
+      poolNamespace: null,
+      tokenIn: WETH,
+      tokenOut: USDC,
+      tokenInId: null,
+      tokenOutId: null,
+    },
+    {
+      candidateInstanceKey: "edge:v2:claim",
+      chainId: 1,
+      selector: "0x022c0d9f",
+      poolAddress: claimPair,
+      poolId: null,
+      poolNamespace: null,
+      tokenIn: WETH,
+      tokenOut: DAI,
+      tokenInId: null,
+      tokenOutId: null,
+    },
+  ];
+
+  const touchBindings = {
+    quarantinedEdgeKeys: new Set<string>(),
+    sqlExtraPoolTouches: new Map([
+      ["edge:v3:1", [{ poolAddress: poolExtraTouch, poolId: null, activity: { on: ["call-target", "log-emitter"] as const, assets: [] } }]],
+      [
+        "edge:v2:claim",
+        [
+          { poolAddress: DAI, activity: { on: ["call-target", "log-emitter"] as const, assets: [] } },
+          { poolAddress: claimDep, activity: { on: ["call-target", "log-emitter"] as const, assets: [] } },
+        ],
+      ],
+    ]),
+  } as any;
+
+  const resolver = buildSqlPoolLegResolver({ edges: sqlEdges, touchBindings });
+  const claimRegistry = await ClaimRegistry.build({ edges: sqlEdges, touchBindings, verifyEagerly: false });
+  const filter = new PublicMempoolAdmissionFilter({
+    poolLegResolver: resolver,
+    claimRegistry,
+    forceIncludeRouters: [forceRouter],
+  });
+
+  const canonicalIntake = PRODUCTION_STRICT_FAMILY_DECLARATIONS.canonicalIntakeTargets[0]!.toLowerCase();
+  assert(filter.evaluate({ to: poolDirect }).admitted, "admits direct pool");
+  assert(filter.evaluate({ to: poolExtraTouch }).admitted, "admits extra touch dep");
+  assert(filter.evaluate({ to: claimPair }).admitted, "admits claim pair");
+  assert(filter.evaluate({ to: claimDep }).admitted, "admits claim external dep");
+  assert(filter.evaluate({ to: canonicalIntake }).admitted, "admits canonicalIntakeTarget");
+  assert(filter.evaluate({ to: forceRouter }).admitted, "admits forceIncludeRouter");
+  assert(
+    filter.evaluate({
+      to: unknownTarget,
+      authorizationList: [
+        { chainId: "0x1", address: poolExtraTouch, nonce: "0x0", yParity: "0x0", r: "0x1", s: "0x2" },
+      ],
+    }).admitted,
+    "admits EIP-7702 delegate matching touch address",
+  );
+  assert.equal(filter.evaluate({ to: unknownTarget }).admitted, false, "drops unknown target");
+  assert.equal(filter.evaluate({ to: null }).admitted, false, "drops contract creation");
+
+  const mMetrics = filter.metrics();
+  assert.equal(mMetrics.admittedCount, 7);
+  assert.equal(mMetrics.admittedByDirectCount, 7);
+  assert.equal(mMetrics.admittedByLearnedCount, 0);
+  assert.equal(mMetrics.admittedByToCount, 6);
+  assert.equal(mMetrics.admittedByDelegateCount, 1);
+  assert.equal(mMetrics.droppedCount, 2);
+  assert.equal(mMetrics.droppedUnmatchedAddressCount, 1);
+  assert.equal(mMetrics.droppedNoTargetCount, 1);
+});
+
+test("IndirectCallerTracker learns callers from synthetic mined blocks, ignores failed/WETH-only txs, reloads persisted JSON, and enforces LRU eviction", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "indirect-caller-test-"));
+  const seedPath = join(dir, "indirect-callers-seed.json");
+  const persistPath = join(dir, "learned-callers.json");
+
+  const poolAddr = "0x1111111111111111111111111111111111111111";
+  const claimDep = "0x2222222222222222222222222222222222222222";
+  const seedCaller = "0xaaaa000000000000000000000000000000000001";
+  const indirectA = "0xbbbb000000000000000000000000000000000002";
+  const indirectEoa7702 = "0xcccc000000000000000000000000000000000003";
+  const delegate7702 = "0xdddd000000000000000000000000000000000004";
+  const wethOnlyCaller = "0xeeee000000000000000000000000000000000005";
+  const revertedCaller = "0xffff000000000000000000000000000000000006";
+
+  try {
+    writeFileSync(
+      seedPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        callers: [{ address: seedCaller, txCount: 4, lastBlock: 90 }],
+      }),
+      "utf8",
+    );
+
+    const tracker = new IndirectCallerTracker({
+      triggerAddresses: [poolAddr, claimDep, WETH],
+      directAddresses: [poolAddr, claimDep, WETH],
+      maxEntries: 3,
+      seedPath,
+      persistPath,
+    });
+    assert.equal(tracker.seededCount, 1);
+    assert.equal(tracker.has(seedCaller), true);
+    // WETH is excluded from default nonTriggerLogEmitters
+    assert.equal(tracker.triggerAddresses.has(WETH.toLowerCase()), false);
+
+    // Block 100: learn indirectA (log on poolAddr) + indirectEoa7702 & delegate7702 (log on claimDep),
+    // ignore wethOnlyCaller (only WETH log) and revertedCaller (status: 0).
+    const hA = "0x" + "1a".repeat(32);
+    const h7702 = "0x" + "2b".repeat(32);
+    const hWeth = "0x" + "3c".repeat(32);
+    const hRev = "0x" + "4d".repeat(32);
+
+    const obs100 = tracker.observeCanonicalBlock({
+      blockNumber: 100,
+      logs: [
+        { address: poolAddr, topics: [], transactionHash: hA },
+        { address: claimDep, topics: [], transactionHash: h7702 },
+        { address: WETH, topics: [], transactionHash: hWeth },
+        { address: poolAddr, topics: [], transactionHash: hRev },
+      ],
+      txTargetsByHash: new Map([
+        [hA, { to: indirectA }],
+        [h7702, { to: indirectEoa7702, delegates: [delegate7702] }],
+        [hWeth, { to: wethOnlyCaller }],
+        [hRev, { to: revertedCaller, status: 0 }],
+      ]),
+    });
+
+    assert.equal(obs100.matchedTxHashes, 3);
+    assert.equal(obs100.recordedCallers, 3);
+    assert.equal(tracker.has(indirectA), true);
+    assert.equal(tracker.has(indirectEoa7702), true);
+    assert.equal(tracker.has(delegate7702), true);
+    assert.equal(tracker.has(wethOnlyCaller), false);
+    assert.equal(tracker.has(revertedCaller), false);
+    // LRU maxEntries = 3: inserting indirectA + indirectEoa7702 + delegate7702 evicted seedCaller!
+    assert.equal(tracker.size, 3);
+    assert.equal(tracker.has(seedCaller), false, "oldest seedCaller evicted at capacity=3");
+    assert.equal(tracker.evictionCount, 1);
+
+    // Block 101: refresh indirectA to MRU, then add a new caller -> evicts oldest (indirectEoa7702)
+    const callerNew = "0x9999000000000000000000000000000000000007";
+    const hA2 = "0x" + "5e".repeat(32);
+    const hNew = "0x" + "6f".repeat(32);
+    tracker.observeCanonicalBlock({
+      blockNumber: 101,
+      logs: [
+        { address: poolAddr, topics: [], transactionHash: hA2 },
+        { address: claimDep, topics: [], transactionHash: hNew },
+      ],
+      txTargetsByHash: new Map([
+        [hA2, { to: indirectA }],
+        [hNew, { to: callerNew }],
+      ]),
+    });
+    assert.equal(tracker.size, 3);
+    assert.equal(tracker.has(indirectA), true, "refreshed MRU entry survives eviction");
+    assert.equal(tracker.get(indirectA)?.lastSeenBlock, 101);
+    assert.equal(tracker.get(indirectA)?.hits, 2);
+    assert.equal(tracker.has(indirectEoa7702), false, "oldest unrefreshed entry evicted");
+    assert.equal(tracker.has(delegate7702), true);
+    assert.equal(tracker.has(callerNew), true);
+    assert.equal(tracker.evictionCount, 2);
+
+    // Restart reload from persisted JSON (without seedPath to prove persistence alone restores state)
+    const reloaded = new IndirectCallerTracker({
+      triggerAddresses: [poolAddr, claimDep],
+      directAddresses: [poolAddr, claimDep],
+      maxEntries: 3,
+      persistPath,
+    });
+    assert.equal(reloaded.size, 3);
+    assert.equal(reloaded.has(indirectA), true);
+    assert.equal(reloaded.get(indirectA)?.lastSeenBlock, 101);
+    assert.equal(reloaded.get(indirectA)?.hits, 2);
+    assert.equal(reloaded.has(delegate7702), true);
+    assert.equal(reloaded.has(callerNew), true);
+    assert.equal(reloaded.has(indirectEoa7702), false);
+
+    // Admission filter tiering & metrics split: direct vs learned vs dropped
+    const filter = new PublicMempoolAdmissionFilter({
+      addresses: new Set([poolAddr, claimDep]),
+      indirectCallerTracker: reloaded,
+    });
+    const unknownTarget = "0x7777000000000000000000000000000000000008";
+
+    const dDirect = filter.evaluate({ to: poolAddr });
+    assert.equal(dDirect.admitted, true);
+    assert.equal(dDirect.tier, "direct");
+    assert.equal(dDirect.reason, "to");
+
+    const dDirectDel = filter.evaluate({
+      to: unknownTarget,
+      authorizationList: [{ chainId: "0x1", address: claimDep, nonce: "0x0", yParity: "0x0", r: "0x1", s: "0x2" }],
+    });
+    assert.equal(dDirectDel.admitted, true);
+    assert.equal(dDirectDel.tier, "direct");
+    assert.equal(dDirectDel.reason, "eip7702_delegate");
+
+    const dLearned = filter.evaluate({ to: indirectA });
+    assert.equal(dLearned.admitted, true);
+    assert.equal(dLearned.tier, "learned");
+    assert.equal(dLearned.reason, "learned_to");
+
+    const dLearnedDel = filter.evaluate({
+      to: unknownTarget,
+      authorizationList: [{ chainId: "0x1", address: delegate7702, nonce: "0x0", yParity: "0x0", r: "0x1", s: "0x2" }],
+    });
+    assert.equal(dLearnedDel.admitted, true);
+    assert.equal(dLearnedDel.tier, "learned");
+    assert.equal(dLearnedDel.reason, "learned_eip7702_delegate");
+
+    assert.equal(filter.evaluate({ to: unknownTarget }).admitted, false);
+    assert.equal(filter.evaluate({ to: null }).admitted, false);
+
+    const stats = filter.metrics();
+    assert.equal(stats.admittedCount, 4);
+    assert.equal(stats.admittedByDirectCount, 2);
+    assert.equal(stats.admittedByLearnedCount, 2);
+    assert.equal(stats.admittedByToCount, 2);
+    assert.equal(stats.admittedByDelegateCount, 2);
+    assert.equal(stats.droppedCount, 2);
+    assert.equal(stats.learnedCallerCount, 3);
+
+    // Verify end-to-end zero-RPC wiring from parseBlockScanObservedHeader + readBlockTouchedStateKeys onCanonicalBlockLogs
+    const zeroRpcPool = "0x3333000000000000000000000000000000000009";
+    const zeroRpcCaller = "0x8888000000000000000000000000000000000010";
+    const zeroRpcTxHash = "0x" + "9a".repeat(32);
+    const parentHash = "0x" + "01".repeat(32);
+    const blockHash = "0x" + "02".repeat(32);
+    const rawHeader = {
+      number: "0x200",
+      hash: blockHash,
+      parentHash,
+      timestamp: "0x" + (1767747672).toString(16),
+      gasUsed: "0x1000",
+      gasLimit: "0x2000",
+      baseFeePerGas: "0x400",
+      transactions: [
+        {
+          hash: zeroRpcTxHash,
+          from: "0x" + "12".repeat(20),
+          to: zeroRpcCaller,
+          type: "0x2",
+          transactionIndex: "0x0",
+          chainId: "0x1",
+          maxFeePerGas: "0x2",
+          maxPriorityFeePerGas: "0x1",
+        },
+      ],
+    };
+    const parsedHeader = parseBlockScanObservedHeader(rawHeader, 0x200, 1n);
+    const txTargets = observedBlockTxTargets(parsedHeader);
+    assert(txTargets && txTargets.get(zeroRpcTxHash)?.to === zeroRpcCaller);
+
+    const touchSet = buildPublicMempoolTouchAddressSet({
+      canonicalIntakeTargets: [],
+      forceIncludeRouters: [],
+      additionalAddresses: [zeroRpcPool],
+    });
+    const blockTracker = new IndirectCallerTracker({
+      triggerAddresses: touchSet.learnTriggerAddresses,
+      directAddresses: touchSet.addresses,
+    });
+    const mockProvider: BlockTouchedProvider = {
+      async getLogs() {
+        return [{ address: zeroRpcPool, topics: [], data: "0x", blockHash, transactionHash: zeroRpcTxHash }];
+      },
+      async send() {
+        return [];
+      },
+    };
+    await readBlockTouchedStateKeys(
+      mockProvider,
+      0x200,
+      ADDR.UNISWAP_V4_POOL_MANAGER,
+      parsedHeader,
+      undefined,
+      undefined,
+      {
+        mode: "logs",
+        onCanonicalBlockLogs: (ev) => {
+          blockTracker.observeCanonicalBlock({
+            blockNumber: ev.blockNumber,
+            logs: ev.logs,
+            txTargetsByHash: txTargets,
+          });
+        },
+      },
+    );
+    assert.equal(blockTracker.has(zeroRpcCaller), true, "canonical block logs learned caller with zero extra RPC");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("PublicMempoolWsCollector handles full-tx fallback to hash batching, dedupe, stale drops, and bounded drop-oldest queue", async () => {
+  const wallet = new ethers.Wallet("0x" + "3b".repeat(32));
+  const rawList: string[] = [];
+  const hashes: string[] = [];
+  for (let i = 0; i < 6; i++) {
+    const raw = await wallet.signTransaction({
+      type: 2,
+      chainId: 1,
+      to: POOL_A,
+      value: 0n,
+      gasLimit: 80_000n,
+      maxFeePerGas: 2_000_000_000n,
+      maxPriorityFeePerGas: 100_000_000n,
+      nonce: i,
+      data: "0x3593564c00",
+    });
+    rawList.push(raw);
+    hashes.push(ethers.keccak256(raw).toLowerCase());
+  }
+
+  const rpcByHash = new Map<string, Record<string, unknown>>();
+  for (let i = 0; i < rawList.length; i++) {
+    const p = ethers.Transaction.from(rawList[i]!);
+    rpcByHash.set(hashes[i]!, {
+      hash: hashes[i]!,
+      from: wallet.address,
+      to: p.to,
+      input: p.data,
+      value: toHexQuantity(p.value),
+      gas: toHexQuantity(p.gasLimit),
+      nonce: toHexQuantity(p.nonce),
+      type: "0x2",
+      chainId: "0x1",
+      maxFeePerGas: toHexQuantity(p.maxFeePerGas!),
+      maxPriorityFeePerGas: toHexQuantity(p.maxPriorityFeePerGas!),
+      r: p.signature!.r,
+      s: p.signature!.s,
+      yParity: toHexQuantity(p.signature!.yParity),
+      // Mark index 0 as already mined!
+      ...(i === 0 ? { blockNumber: "0x100" } : {}),
+    });
+  }
+
+  const srv = startMockWsServer((sendJson, msg: any) => {
+    if (msg.batch) {
+      sendJson(
+        msg.batch.map((req: any) => ({
+          jsonrpc: "2.0",
+          id: req.id,
+          result:
+            req.method === "eth_getTransactionByHash"
+              ? rpcByHash.get(String(req.params[0]).toLowerCase()) ?? null
+              : null,
+        })),
+      );
+      return;
+    }
+    if (msg.method === "eth_subscribe") {
+      if (msg.params?.[1] === true) {
+        // Simulate node rejecting full-tx flag -> triggers hash-only fallback
+        sendJson({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "invalid params" } });
+      } else {
+        sendJson({ jsonrpc: "2.0", id: msg.id, result: "0xsub_hashes" });
+      }
+    }
+  });
+
+  const wsUrl = await srv.listen();
+  const filter = new PublicMempoolAdmissionFilter({
+    canonicalIntakeTargets: [],
+    forceIncludeRouters: [],
+    additionalAddresses: [POOL_A],
+  });
+  const collector = new PublicMempoolWsCollector({
+    wsUrl,
+    admissionFilter: filter,
+    maxDispatchQueueSize: 2,
+    fetchBatchSize: 10,
+    fetchBatchDelayMs: 5,
+  });
+
+  const delivered: BackrunPendingTxEvent[] = [];
+  collector.onPendingTx((tx) => delivered.push(tx));
+
+  try {
+    await collector.start();
+    assert.equal(collector.getSubscriptionId(), "0xsub_hashes");
+
+    // Pre-mark nonce < 2 as already used on-chain so nonce 1 is dropped as stale.
+    collector.pruneSenderNoncesBelow(wallet.address, 2n);
+
+    // Pause dispatch while pushing batch so bounded drop-oldest queue (max=2) keeps newest 2 (nonces 4 and 5).
+    collector.setDispatchPaused(true);
+    for (const h of [hashes[0]!, hashes[1]!, hashes[2]!, hashes[2]!, hashes[3]!, hashes[4]!, hashes[5]!]) {
+      srv.pushJson({
+        jsonrpc: "2.0",
+        method: "eth_subscription",
+        params: { subscription: "0xsub_hashes", result: h },
+      });
+    }
+
+    // Wait for batched eth_getTransactionByHash to finish
+    await new Promise((r) => setTimeout(r, 80));
+    collector.setDispatchPaused(false);
+    await collector.flushDispatchQueue();
+
+    assert.equal(delivered.length, 2);
+    assert.deepEqual(
+      delivered.map((d) => d.hash),
+      [hashes[4]!, hashes[5]!],
+      "bounded drop-oldest queue must retain the newest 2 admitted txs",
+    );
+    assert.equal(delivered[0]!.rawSignedTx, rawList[4]!.toLowerCase());
+    assert.equal(collector.duplicateDropped, 1);
+    assert.equal(collector.staleMinedDropped, 1);
+    assert.equal(collector.staleNonceDropped, 1);
+    assert.equal(collector.queueDroppedOldest, 2);
+  } finally {
+    await collector.stop();
+    await srv.close();
+  }
+});
+
+test("BuilderBundleExecutor enforces [victim, ours] ordering, revert protection, StandingGuard/permit fail-closed, and shadow fields", async () => {
+  const prevPath = process.env.SEARCHER_LIVE_SESSION_PATH;
+  const prevId = process.env.SEARCHER_LIVE_SESSION_ID;
+  const permitDir = mkdtempSync(join(process.cwd(), ".builder-permit-test."));
+  const permitPath = join(permitDir, "permit.json");
+  const shadowPath = join(permitDir, "backrun-builder-shadow.jsonl");
+  const ourWallet = new ethers.Wallet("0x" + "11".repeat(32));
+  const victimWallet = new ethers.Wallet("0x" + "44".repeat(32));
+
+  const victimRawSignedTx = await victimWallet.signTransaction({
+    type: 2,
+    chainId: 1,
+    to: POOL_A,
+    value: 0n,
+    gasLimit: 100_000n,
+    maxFeePerGas: 3_000_000_000n,
+    maxPriorityFeePerGas: 100_000_000n,
+    nonce: 10,
+    data: "0x3593564c00",
+  });
+  const victimHash = ethers.keccak256(victimRawSignedTx).toLowerCase();
+
+  const writePermit = (overrides: Record<string, unknown> = {}) => {
+    const now = Date.now();
+    writeFileSync(
+      permitPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        runId: "test-builder-permit-1",
+        mode: "backrun",
+        profitMode: "positive-ev",
+        wallet: ourWallet.address,
+        executor: EXECUTOR,
+        chainId: 1,
+        status: "active",
+        firstTargetBlock: 100,
+        lastTargetBlock: 106,
+        maxBlocks: 7,
+        startedAtMs: now - 1_000,
+        deadlineAtMs: now + 60_000,
+        validUntilMs: now + 20_000,
+        baselineBalanceWei: "100000000000000000",
+        minimumBalanceWei: "80000000000000000",
+        maxWalletWei: "200000000000000000",
+        ...overrides,
+      }),
+      { mode: 0o600 },
+    );
+    chmodSync(permitPath, 0o600);
+  };
+
+  try {
+    chmodSync(permitDir, 0o700);
+    writePermit();
+    process.env.SEARCHER_LIVE_SESSION_PATH = permitPath;
+    process.env.SEARCHER_LIVE_SESSION_ID = "test-builder-permit-1";
+
+    // Refuses live mode without allowLiveSubmission=true
+    assert.throws(
+      () => new BuilderBundleExecutor({ dryRun: false, signerPrivateKey: ourWallet.privateKey, executorAddress: EXECUTOR }),
+      /allowLiveSubmission=true/,
+    );
+
+    const sentRequests: Array<{ builder: string; url: string; headers: Record<string, string>; body: any }> = [];
+    const mockFetch: typeof fetch = async (url, init) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      const u = String(url);
+      const builder = u.includes("flashbots") ? "flashbots" : u.includes("titan") ? "titan" : "beaverbuild";
+      sentRequests.push({ builder, url: u, headers, body });
+      return new Response(
+        JSON.stringify({ jsonrpc: "2.0", id: 1, result: { bundleHash: "0x" + "cc".repeat(32) } }),
+        { status: 200 },
+      );
+    };
+
+    const exec = new BuilderBundleExecutor({
+      builderNames: "flashbots,titan,beaverbuild",
+      fetch: mockFetch,
+      dryRun: false,
+      allowLiveSubmission: true,
+      allowOurTxRevert: true,
+      targetBlockSpan: 2,
+      shadowLogPath: shadowPath,
+      signerPrivateKey: ourWallet.privateKey,
+      executorAddress: EXECUTOR,
+      creditLiveMarkerPath: MISSING_CREDIT_MARKER,
+      resolveEdgeForStandingGuard: (id) =>
+        id === "credit-edge"
+          ? { leavesStandingPosition: true, slotKind: "lend" }
+          : { leavesStandingPosition: false, slotKind: "swap" },
+      getOwnerNonce: async () => 12,
+      getOwnerBalanceWei: async () => 100_000_000_000_000_000n,
+    });
+
+    const mkWave = (targetBlock: number, edgeIds = ["e1", "e2"]) => {
+      const baseFee = 1_000_000_000n;
+      const gasUsed = 250_000n;
+      const baseCost = gasUsed * baseFee;
+      const gross = 1_000_000_000_000_000n;
+      const bid = ((gross - baseCost) * 9500n) / 10_000n;
+      return {
+        wave: 1 as const,
+        victimTxHash: victimHash,
+        targetBlock,
+        replacementUuid: `${victimHash}:${targetBlock}`,
+        edgeIds,
+        amountInWeth: E18,
+        profitToken: WETH,
+        expectedGrossProfitRaw: gross,
+        bribeMode: "coinbase-transfer" as const,
+        maxPriorityFeePerGas: 0n,
+        fastV3SweepSupported: true,
+        preWethBalance: 1n,
+        executeCalldataHex: buildExecuteCalldata(new Uint8Array([0x00])),
+        sweepCalldataHex: buildExecuteCalldata(new Uint8Array([0x00])),
+        expectedGrossProfitWeth: gross,
+        expectedBaseGasCostWei: baseCost,
+        coinbaseBidWei: bid,
+        expectedNetProfitWei: gross - baseCost - bid,
+        gasUsed,
+        nextBaseFeePerGas: baseFee,
+        evalMs: 15,
+      };
+    };
+
+    // 1. Refuses missing victimRawSignedTx
+    const noVictim = await exec.submitEvaluatedWave(mkWave(103));
+    assert.equal(noVictim.accepted, false);
+    assert.equal(noVictim.rejectedReason, "missing_victim_raw_tx");
+    assert.equal(sentRequests.length, 0);
+
+    // 2. Refuses mismatched victimRawSignedTx
+    const wrongHash = await exec.submitEvaluatedWave({ ...mkWave(103), victimTxHash: "0x" + "aa".repeat(32) }, victimRawSignedTx);
+    assert.equal(wrongHash.accepted, false);
+    assert.equal(wrongHash.rejectedReason, "victim_raw_tx_hash_mismatch");
+    assert.equal(sentRequests.length, 0);
+
+    // 3. StandingGuard rejects unauthorized credit edge before signing
+    const standingBlocked = await exec.submitEvaluatedWave(mkWave(103, ["e1", "credit-edge"]), victimRawSignedTx);
+    assert.equal(standingBlocked.accepted, false);
+    assert.equal(standingBlocked.rejectedReason, "standing_position_unauthorized");
+    assert.equal(sentRequests.length, 0);
+
+    // 4. Valid live submission fans out to all 3 builders with [victimRawSignedTx, ourSignedBackrunTx],
+    //    Flashbots auth header, and revertingTxHashes containing ONLY our tx (never victim!).
+    const okRes = await exec.submitEvaluatedWave(mkWave(103), victimRawSignedTx);
+    assert.equal(okRes.accepted, true);
+    assert.equal(sentRequests.length, 6, "3 builders x 2 target blocks (103, 104)");
+    for (const r of sentRequests) {
+      const bundleParam = r.body.params[0];
+      assert.equal(bundleParam.txs.length, 2);
+      assert.equal(bundleParam.txs[0], victimRawSignedTx, "txs[0] must be victim");
+      const ourSignedTx = bundleParam.txs[1];
+      const ourTxHash = ethers.keccak256(ourSignedTx).toLowerCase();
+      assert.equal(ethers.Transaction.from(ourSignedTx).nonce, 12);
+      assert.deepEqual(bundleParam.revertingTxHashes, [ourTxHash], "only our tx may be in revertingTxHashes");
+      assert(!bundleParam.revertingTxHashes.includes(victimHash));
+      if (r.builder === "flashbots") {
+        assert(r.headers["X-Flashbots-Signature"]?.startsWith(`${ourWallet.address}:`));
+      } else {
+        assert.equal(r.headers["X-Flashbots-Signature"], undefined);
+      }
+    }
+
+    // Check shadow log fields + compatibility with --shadow-log parser
+    const shadowLines = readFileSync(shadowPath, "utf8").trim().split("\n");
+    assert.equal(shadowLines.length, 2);
+    const parsedShadow = JSON.parse(shadowLines[0]!) as Record<string, unknown>;
+    assert.equal(parsedShadow.channel, "builder");
+    assert.equal(parsedShadow.txCount, 2);
+    assert.deepEqual(parsedShadow.builders, ["flashbots", "titan", "beaverbuild"]);
+    const groups = parseShadowSubmissionGroups(shadowPath);
+    assert.equal(groups.length, 1);
+    assert.equal(groups[0]!.victimTxHash, victimHash);
+    assert.equal(groups[0]!.submissionCount, 2);
+
+    // 5. Permit failure fails closed with zero HTTP calls
+    sentRequests.length = 0;
+    writePermit({ status: "pending" });
+    await assert.rejects(() => exec.submitEvaluatedWave(mkWave(103), victimRawSignedTx), /bounded-live:inactive/);
+    assert.equal(sentRequests.length, 0);
+
+    // 6. Verify revert safety helper rejects victim hash in revertingTxHashes or wrong order
+    const { payload } = buildSafeBuilderBundlePayload({
+      victimTxHash: victimHash,
+      victimRawSignedTx,
+      signedBackrunRawTx: victimRawSignedTx.replace(/00$/, "00") === victimRawSignedTx
+        ? await ourWallet.signTransaction({ type: 2, chainId: 1, to: EXECUTOR, nonce: 99, gasLimit: 50_000n, maxFeePerGas: 2_000_000_000n, maxPriorityFeePerGas: 100_000_000n, data: "0x" })
+        : victimRawSignedTx,
+      targetBlock: 103,
+      allowOurTxRevert: false,
+    });
+    assert.equal(payload.revertingTxHashes, undefined);
+    assert.throws(
+      () => assertBuilderBundleRevertSafe({ ...payload, revertingTxHashes: [victimHash] }, victimHash, ethers.keccak256(payload.txs[1]!)),
+      /victim tx must NEVER be in revertingTxHashes/,
+    );
+  } finally {
+    if (prevPath === undefined) delete process.env.SEARCHER_LIVE_SESSION_PATH;
+    else process.env.SEARCHER_LIVE_SESSION_PATH = prevPath;
+    if (prevId === undefined) delete process.env.SEARCHER_LIVE_SESSION_ID;
+    else process.env.SEARCHER_LIVE_SESSION_ID = prevId;
+    rmSync(permitDir, { recursive: true, force: true });
+  }
+});
+
+test("PublicMempool trigger config parsing and per-source wave routing isolate MEV Blocker vs Public Mempool", async () => {
+  assert.deepEqual(parseBackrunTriggerConfig(undefined), { mode: "off", mevBlocker: false, publicMempool: false });
+  assert.deepEqual(parseBackrunTriggerConfig("off"), { mode: "off", mevBlocker: false, publicMempool: false });
+  assert.deepEqual(parseBackrunTriggerConfig("mev-blocker"), { mode: "mev-blocker", mevBlocker: true, publicMempool: false });
+  assert.deepEqual(parseBackrunTriggerConfig("public-mempool"), { mode: "public-mempool", mevBlocker: false, publicMempool: true });
+  assert.deepEqual(parseBackrunTriggerConfig("mev-blocker,public-mempool"), {
+    mode: "mev-blocker,public-mempool",
+    mevBlocker: true,
+    publicMempool: true,
+  });
+  assert.deepEqual(parseBackrunTriggerConfig("public-mempool, mev-blocker"), {
+    mode: "mev-blocker,public-mempool",
+    mevBlocker: true,
+    publicMempool: true,
+  });
+  assert.throws(() => parseBackrunTriggerConfig("ofa"), /SEARCHER_BACKRUN_TRIGGER/);
+  assert.throws(() => parseBackrunTriggerConfig("mev-blocker,mev-blocker"), /duplicate/);
+
+  const settings = parsePublicMempoolTriggerEnv({
+    env: {
+      SEARCHER_PUBLIC_MEMPOOL_CONCURRENCY: "4",
+      SEARCHER_PUBLIC_MEMPOOL_QUEUE_SIZE: "128",
+      SEARCHER_PUBLIC_MEMPOOL_BUILDERS: "flashbots,titan",
+      SEARCHER_BACKRUN_SHADOW_LOG: "/tmp/run-1/backrun-shadow.jsonl",
+    },
+    rpcUrl: "https://node.example.invalid/v2/key",
+    cwd: "/tmp/app",
+  });
+  assert.equal(settings.wsUrl, "wss://node.example.invalid/v2/key");
+  assert.equal(settings.concurrency, 4);
+  assert.equal(settings.queueSize, 128);
+  assert.deepEqual(settings.builders.map((b) => b.name), ["flashbots", "titan"]);
+  assert.equal(settings.shadowLogPath, "/tmp/run-1/backrun-builder-shadow.jsonl");
+  assert.throws(() => resolveConfiguredBuilderEndpoints("unknown-builder"), /unknown builder endpoint/);
+
+  // Routing by source: MEV Blocker -> mevBlockerExecutor only; public-mempool -> builderExecutor only
+  const mevRouted: string[] = [];
+  const builderRouted: Array<{ victim: string; raw?: string }> = [];
+  const mevExec = {
+    async submitEvaluatedWave(w: { victimTxHash: string }) {
+      mevRouted.push(w.victimTxHash);
+      return { mode: "dry-run" as const, accepted: true, replacementUuid: w.victimTxHash, targetBlock: 100 };
+    },
+  };
+  const bExec = {
+    async submitEvaluatedWave(w: { victimTxHash: string }, raw?: string) {
+      builderRouted.push({ victim: w.victimTxHash, raw });
+      return { channel: "builder" as const, mode: "dry-run" as const, accepted: true, replacementUuid: w.victimTxHash, targetBlock: 100 };
+    },
+  };
+
+  const baseTx: BackrunPendingTxEvent = {
+    source: "mev-blocker",
+    receivedAtMs: Date.now(),
+    hash: "0x" + "11".repeat(32),
+    from: VICTIM_FROM,
+    to: POOL_A,
+    data: "0x3593564c",
+    value: "0x0",
+    gas: "0x50000",
+    nonce: "0x1",
+  };
+  const dummyWave = {
+    wave: 1 as const,
+    victimTxHash: baseTx.hash,
+    targetBlock: 100,
+    replacementUuid: `${baseTx.hash}:100`,
+    edgeIds: ["e1"],
+    amountInWeth: E18,
+    executeCalldataHex: "0x",
+    sweepCalldataHex: "0x",
+    expectedGrossProfitWeth: 10n,
+    expectedBaseGasCostWei: 1n,
+    coinbaseBidWei: 5n,
+    expectedNetProfitWei: 4n,
+    gasUsed: 10n,
+    nextBaseFeePerGas: 1n,
+    evalMs: 1,
+  };
+
+  await routeBackrunWaveBySource({ tx: baseTx, wave: dummyWave, mevBlockerExecutor: mevExec as any, builderExecutor: bExec as any });
+  assert.deepEqual(mevRouted, [baseTx.hash]);
+  assert.deepEqual(builderRouted, []);
+
+  await routeBackrunWaveBySource({
+    tx: { ...baseTx, source: "public-mempool", rawSignedTx: "0x02deadbeef" },
+    wave: dummyWave,
+    mevBlockerExecutor: mevExec as any,
+    builderExecutor: bExec as any,
+  });
+  assert.deepEqual(mevRouted, [baseTx.hash]);
+  assert.deepEqual(builderRouted, [{ victim: baseTx.hash, raw: "0x02deadbeef" }]);
 });

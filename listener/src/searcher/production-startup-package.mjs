@@ -164,7 +164,7 @@ export function buildSealedLiveRunConfig({
     `invalid resumePrices: ${resumePrices}`,
   );
   assert(
-    strategy === "blockscan" || strategy === "backrun",
+    ["blockscan", "backrun", "public-mempool", "backrun-all"].includes(strategy),
     `invalid strategy: ${strategy}`,
   );
   const config = {
@@ -196,13 +196,20 @@ export function buildSealedLiveRunConfig({
     SEARCHER_CREDIT_LIVE_MARKER_PATH: join(runDir, "standing-credit-not-authorized"),
     SEARCHER_LIVE_SESSION_PATH: join(runDir, "permit.json"),
     SEARCHER_LIVE_SESSION_ID: runDir.split("/").pop(),
-    ...(strategy === "backrun"
-      ? {
-          SEARCHER_BACKRUN_TRIGGER: "mev-blocker",
+    ...(strategy === "blockscan"
+      ? {}
+      : {
+          SEARCHER_BACKRUN_TRIGGER: strategy === "backrun" ? "mev-blocker"
+            : strategy === "public-mempool" ? "public-mempool"
+              : "mev-blocker,public-mempool",
           SEARCHER_BACKRUN_ALLOW_LIVE: "1",
-          SEARCHER_BACKRUN_SHADOW_LOG: join(runDir, "backrun-shadow.jsonl"),
-        }
-      : {}),
+          ...(strategy === "backrun" || strategy === "backrun-all"
+            ? { SEARCHER_BACKRUN_SHADOW_LOG: join(runDir, "backrun-shadow.jsonl") }
+            : {}),
+          ...(strategy === "public-mempool" || strategy === "backrun-all"
+            ? { SEARCHER_PUBLIC_MEMPOOL_SHADOW_LOG: join(runDir, "backrun-builder-shadow.jsonl") }
+            : {}),
+        }),
   };
   assertValidPublicEnvRecord(config);
   return config;

@@ -30,10 +30,10 @@ export const EXECUTOR = PRODUCTION_BOTVM_ADDRESS.toLowerCase();
 export const CODE = PRODUCTION_BOTVM_CODE_HASH.toLowerCase();
 export const BLOCKS = PRODUCTION_MAX_BLOCKS;
 export const PROFIT_MODE = PRODUCTION_DEFAULT_PROFIT_MODE;
-export const STRATEGIES = Object.freeze(['blockscan', 'backrun']);
+export const STRATEGIES = Object.freeze(['blockscan', 'backrun', 'public-mempool', 'backrun-all']);
 export function permitModeForStrategy(strategy = 'blockscan') {
   assert(STRATEGIES.includes(strategy), 'invalid strategy');
-  return strategy === 'backrun' ? 'backrun' : 'standalone';
+  return strategy === 'blockscan' ? 'standalone' : 'backrun';
 }
 export const STARTUP_MS = PRODUCTION_STARTUP_PREWARM_BUDGET_MS;
 export const FORMAL_MS = PRODUCTION_FORMAL_RUNTIME_BUDGET_MS;

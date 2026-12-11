@@ -110,11 +110,30 @@ export async function readBlockScanObservedHeader(
   }
 }
 
+export interface ObservedBlockTxTarget {
+  readonly to: string | null;
+  readonly delegates?: readonly string[];
+}
+
 const observedHeaderStateRoots = new WeakMap<BlockScanObservedHeader, string>();
+const observedHeaderTxTargets = new WeakMap<
+  BlockScanObservedHeader,
+  ReadonlyMap<string, ObservedBlockTxTarget>
+>();
 
 /** Returns the cached `stateRoot` captured alongside `parseBlockScanObservedHeader`, if available. */
 export function observedBlockStateRoot(header: BlockScanObservedHeader): string | undefined {
   return observedHeaderStateRoots.get(header);
+}
+
+/**
+ * Returns the cached per-tx `{ to, delegates }` map extracted alongside
+ * `parseBlockScanObservedHeader` when the RPC returned full transaction objects.
+ */
+export function observedBlockTxTargets(
+  header: BlockScanObservedHeader,
+): ReadonlyMap<string, ObservedBlockTxTarget> | undefined {
+  return observedHeaderTxTargets.get(header);
 }
 
 /** Normalize the existing header RPC without discarding its transaction list or
@@ -140,8 +159,36 @@ export function parseBlockScanObservedHeader(value: unknown, expectedNumber: num
   if (!Array.isArray(block.transactions)) {
     throw new Error("source header lacks full activity anchors");
   }
-  const transactionHashes = block.transactions.map(tx => hash(
-    tx !== null && typeof tx === "object" && !Array.isArray(tx) ? tx.hash : tx));
+  const rawTxTargets = new Map<string, ObservedBlockTxTarget>();
+  const transactionHashes = block.transactions.map((tx) => {
+    if (tx !== null && typeof tx === "object" && !Array.isArray(tx)) {
+      const txObj = tx as Record<string, unknown>;
+      const txHash = hash(txObj.hash);
+      const to =
+        typeof txObj.to === "string" && /^0x[0-9a-fA-F]{40}$/.test(txObj.to)
+          ? txObj.to.toLowerCase()
+          : null;
+      let delegates: readonly string[] | undefined;
+      if (Array.isArray(txObj.authorizationList) && txObj.authorizationList.length > 0) {
+        const seen = new Set<string>();
+        for (const auth of txObj.authorizationList) {
+          if (auth !== null && typeof auth === "object" && !Array.isArray(auth)) {
+            const addr = (auth as Record<string, unknown>).address;
+            if (typeof addr === "string" && /^0x[0-9a-fA-F]{40}$/.test(addr)) {
+              seen.add(addr.toLowerCase());
+            }
+          }
+        }
+        if (seen.size > 0) delegates = Object.freeze([...seen]);
+      }
+      rawTxTargets.set(
+        txHash,
+        Object.freeze(delegates === undefined ? { to } : { to, delegates }),
+      );
+      return txHash;
+    }
+    return hash(tx);
+  });
   if (new Set(transactionHashes).size !== transactionHashes.length) throw new Error("duplicate source transaction");
   // No strong coverage means fresh amount quotes; it need not stop raw pricing.
   const coverage = ethereumBlockActivityCoverage(chainId, block);
@@ -153,6 +200,9 @@ export function parseBlockScanObservedHeader(value: unknown, expectedNumber: num
   });
   if (typeof block.stateRoot === "string" && /^0x[0-9a-fA-F]{64}$/.test(block.stateRoot)) {
     observedHeaderStateRoots.set(parsed, block.stateRoot.toLowerCase());
+  }
+  if (rawTxTargets.size > 0) {
+    observedHeaderTxTargets.set(parsed, rawTxTargets);
   }
   return parsed;
 }

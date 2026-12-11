@@ -88,9 +88,11 @@ import {
 } from "../blockscan-live-stage-settings.js";
 import {
   observedBlockStateRoot,
+  observedBlockTxTargets,
   parseBlockScanObservedHeader,
   readBlockScanObservedHeader,
   type BlockScanObservedHeader,
+  type ObservedBlockTxTarget,
 } from "../blockscan-observed-header.js";
 import {
   awaitBlockScanDeadline,
@@ -140,6 +142,7 @@ import { JsonRpcBlockScanStateReadBackend } from "../blockscan-state-read-backen
 import {
   readBlockTouchedStateKeys,
   readRetainedBlockTouchedStateKeys,
+  type BlockTouchedLog,
   type BlockTouchedProvider,
   type BlockTouchedReadOptions,
   type BlockTouchedStateKeyResolver,
@@ -3768,6 +3771,44 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     blockScanActivitySettings.mode,
   );
 
+  const observedTxTargetsByBlockHash = new Map<
+    string,
+    ReadonlyMap<string, ObservedBlockTxTarget>
+  >();
+  const recordObservedBlockTxTargets = (header: BlockScanObservedHeader): void => {
+    const targets = observedBlockTxTargets(header);
+    if (!targets) return;
+    const h = header.hash.toLowerCase();
+    observedTxTargetsByBlockHash.delete(h);
+    observedTxTargetsByBlockHash.set(h, targets);
+    while (observedTxTargetsByBlockHash.size > 64) {
+      const oldest = observedTxTargetsByBlockHash.keys().next().value;
+      if (oldest === undefined) break;
+      observedTxTargetsByBlockHash.delete(oldest);
+    }
+  };
+  const canonicalBlockLogsListeners = new Set<
+    (event: {
+      readonly blockNumber: number;
+      readonly blockHash: string;
+      readonly logs: readonly BlockTouchedLog[];
+      readonly txTargetsByHash?: ReadonlyMap<string, ObservedBlockTxTarget>;
+    }) => void
+  >();
+  const onCanonicalBlockLogs = (
+    listener: (event: {
+      readonly blockNumber: number;
+      readonly blockHash: string;
+      readonly logs: readonly BlockTouchedLog[];
+      readonly txTargetsByHash?: ReadonlyMap<string, ObservedBlockTxTarget>;
+    }) => void,
+  ): (() => void) => {
+    canonicalBlockLogsListeners.add(listener);
+    return () => {
+      canonicalBlockLogsListeners.delete(listener);
+    };
+  };
+
   const frozenProducerTopology: BlockScanFrozenTopologyDependencies = Object.freeze({
     topologyKey: sqlProducer.topologyKey,
     async observeHeader(blockNumber: number, control?: StateCallControl) {
@@ -3796,6 +3837,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
           if (control?.deadlineAtMs !== undefined && Date.now() >= control.deadlineAtMs) {
             throw new StateCallAbortedError("source header deadline aborted", "deadline");
           }
+          recordObservedBlockTxTargets(block);
           console.log(
             `[searcher/source-header] ${JSON.stringify({
               sourceBlock: block.number,
@@ -3877,9 +3919,26 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
               })}`,
             ),
         });
-  const blockScanTouchedReadOptions: BlockTouchedReadOptions = Object.freeze({
+  const blockScanTouchedReadOptions: BlockTouchedReadOptions = Object.freeze<BlockTouchedReadOptions>({
     mode: blockScanActivitySettings.mode,
     shadow: blockScanTraceShadow,
+    onCanonicalBlockLogs: (event) => {
+      if (canonicalBlockLogsListeners.size === 0) return;
+      const txTargetsByHash = observedTxTargetsByBlockHash.get(event.blockHash.toLowerCase());
+      const payload = Object.freeze({
+        blockNumber: event.blockNumber,
+        blockHash: event.blockHash,
+        logs: event.logs,
+        ...(txTargetsByHash ? { txTargetsByHash } : {}),
+      });
+      for (const listener of canonicalBlockLogsListeners) {
+        try {
+          listener(payload);
+        } catch {
+          /* Non-authoritative observer never interrupts live block processing. */
+        }
+      }
+    },
   });
   let traceShadowClosed = false;
   const closeTraceShadow = (): void => {
@@ -4356,7 +4415,9 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
       ),
     ).catch(activityReadFailed);
     check();
-    return rememberObservedHeader(parseBlockScanObservedHeader(raw, number, blockScanChainId));
+    const header = rememberObservedHeader(parseBlockScanObservedHeader(raw, number, blockScanChainId));
+    recordObservedBlockTxTargets(header);
+    return header;
   };
   const requireStartupCoverage = <
     T extends { readonly passiveTouchedAddresses?: readonly string[] },
@@ -4499,8 +4560,8 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
         signal: range.signal,
         deadlineAtMs: range.deadlineAtMs!,
         readCanonicalHeader: (n) => readStartupHeader(n, range),
-        readHeaderByHash: async (hash) =>
-          requireStartupCoverage(
+        readHeaderByHash: async (hash) => {
+          const header = requireStartupCoverage(
             rememberObservedHeader(
               await readBlockScanObservedHeader(
                 rpcUrl,
@@ -4509,7 +4570,10 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
                 range,
               ).catch(activityReadFailed),
             ),
-          ),
+          );
+          recordObservedBlockTxTargets(header);
+          return header;
+        },
         readTouched: (n, anchor, control) =>
           blockScanActivityProvider.withBlockActivity(
             anchor.hash,
@@ -5395,6 +5459,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     onPricingPublished,
     headerFor: (hash: string): BlockScanObservedHeader | undefined =>
       verifiedObservedHeaders.get(hash.toLowerCase()),
+    onCanonicalBlockLogs,
     latestPricingSnapshot: () => currentRuntimeCoordinator.latestPricingSnapshot(),
     strictRuntimeRoot: () => strictRuntimeRoot,
     strictSessionFor,

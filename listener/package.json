@@ -35,6 +35,7 @@
     "searcher:ac3": "tsx src/searcher/test/ac3.ts",
     "auto-close-route-gap": "node --import tsx src/searcher/auto-close-route-gap.ts",
     "discover-routers": "node --import tsx src/searcher/discover-routers.ts",
+    "discover-indirect-callers": "node --import tsx src/searcher/discover-indirect-callers.ts",
     "route-gap-watcher": "node --import tsx src/searcher/route-gap-watcher.ts",
     "searcher:pooluniverse": "tsx src/searcher/test/pool-universe.ts",
     "searcher:auto-close-route-gap": "node --import tsx src/searcher/test/auto-close-route-gap.ts",
