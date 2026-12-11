@@ -490,6 +490,31 @@ const FORBIDDEN_LEGACY_BACKRUN_ENV_VARS = [
   "SEARCHER_ENABLE_MEV_SHARE",
 ];
 
+const FORBIDDEN_DELETED_LEGACY_MODULES = [
+  "mempool-intake",
+  "mempool-intake-refresh-signal",
+  "backrun-candidate-pipeline",
+  "backrun-execution-source",
+  "backrun-live-policy",
+  "victim-source-quality",
+  "hybrid-live-backend",
+  "rpc-anvil-live-backend",
+  "rpc-victim-replay",
+  "pending-evidence-admission-queue",
+  "pending-evidence-session",
+  "mempool-router-filter",
+  "victim-source-filter",
+  "hashonly-submit-gate",
+];
+
+const BUILDER_ENDPOINT_TOKENS = [
+  "relay.flashbots.net",
+  "titanbuilder.xyz",
+  "rpc.beaverbuild.org",
+  "rpc.bombora.build",
+  "rpc.bobthebuilder.xyz",
+];
+
 function checkLegacyBackrunRemovalBoundary(failures: string[]): void {
   const repoRoot = resolve("..");
   for (const file of walkSourceFiles(LISTENER_SRC_ROOT)) {
@@ -598,6 +623,35 @@ function main(): void {
       !rel.startsWith("src/searcher/test/")
     ) {
       failures.push(`[unified-backrun] ${rel}: MEV Blocker endpoints belong to orderflow/ (source) and execution/ (channel) only`);
+    }
+    for (const builderToken of BUILDER_ENDPOINT_TOKENS) {
+      if (
+        text.includes(builderToken) &&
+        !rel.startsWith("src/searcher/execution/") &&
+        !rel.startsWith("src/searcher/test/")
+      ) {
+        failures.push(
+          `[unified-backrun] ${rel}: builder endpoint URL "${builderToken}" belongs to execution/ and test/ only`,
+        );
+      }
+    }
+    if (
+      (text.includes("newPendingTransactions") ||
+        (rel.includes("mempool-source") && !rel.startsWith("src/searcher/orderflow/"))) &&
+      !rel.startsWith("src/searcher/orderflow/") &&
+      !rel.startsWith("src/searcher/test/")
+    ) {
+      failures.push(
+        `[unified-backrun] ${rel}: public mempool orderflow source belongs strictly in src/searcher/orderflow/`,
+      );
+    }
+    for (const deletedMod of FORBIDDEN_DELETED_LEGACY_MODULES) {
+      const importRe = new RegExp(`from\\s+["'][^"']*\\b${deletedMod}\\b`);
+      if (importRe.test(text)) {
+        failures.push(
+          `[unified-backrun] ${rel}: must not import deleted legacy module "${deletedMod}"`,
+        );
+      }
     }
 
     if (rel === "src/searcher/test/protocol-acceptance-test.ts") {
