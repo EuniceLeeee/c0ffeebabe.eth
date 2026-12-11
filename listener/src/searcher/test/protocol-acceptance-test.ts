@@ -170,6 +170,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const listenerDir = resolve(__dirname, "../../..");
 const defaultVenuesRoot = resolve(listenerDir, "src/searcher/venues/selector-native");
 const ERC20_BAL_IFACE = new Interface(["function balanceOf(address) view returns (uint256)"]);
+const ERC20_TRANSFER_IFACE = new Interface(["function transfer(address to, uint256 amount) returns (bool)"]);
 const MULTICALL3_ADDRESS = "0xca11bde05977b3631167028862be2a173976ca11";
 const MULTICALL3_IFACE = new Interface(["function getEthBalance(address) view returns (uint256)"]);
 const sha256Hex = (data: Buffer | string) => createHash("sha256").update(data).digest("hex");
@@ -318,6 +319,7 @@ export interface CachedBackrunProof {
   readonly witnessTxHash: string | null;
   readonly preStateExactMatch: boolean;
   readonly postVictimBackrunOk: boolean;
+  readonly verifiedBranchIds?: readonly string[];
   readonly failureReason?: string;
 }
 
@@ -2170,6 +2172,187 @@ export function priorBlockReceiptsTouchWatchedAddresses(
   return seenPrior < targetTxIndex;
 }
 
+export interface ScaledDonorTransferResult {
+  readonly donorTransferCall: { readonly from: string; readonly to: string; readonly data: string };
+  readonly fundedAmountIn: bigint;
+}
+
+const SYNTHETIC_MINT_DONOR = "0x00000000000000000000000000000000005a5ed0";
+
+/**
+ * Pure conservation validator for Stage 5B post-victim replay:
+ * - Credit families MUST match compiler-derived `expectedCreditOut` within 2 wei.
+ * - Swap / protocol families MUST meet >= 25% of conservative reference rate
+ *   (min of witness rate and anchor quote rate when reference >= 100 wei),
+ *   rejecting 1-wei dust, 10^-6 decimal bugs, and 90%-loss misconfigurations.
+ */
+export function verify5BOutputConservation(input: {
+  readonly outDelta: bigint;
+  readonly effectiveAmountIn: bigint;
+  readonly isReverse: boolean;
+  readonly expectedCreditOut?: bigint;
+  readonly cachedAmounts?: { readonly amountIn: bigint; readonly amountOut: bigint } | null;
+  readonly quotedRow?: { readonly amountIn?: bigint | null; readonly amountOut: bigint } | undefined;
+}): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
+  if (input.outDelta <= 0n) {
+    return { ok: false, reason: "zero output delta" };
+  }
+  if (input.expectedCreditOut !== undefined) {
+    const diff =
+      input.outDelta >= input.expectedCreditOut
+        ? input.outDelta - input.expectedCreditOut
+        : input.expectedCreditOut - input.outDelta;
+    if (diff > 2n) {
+      return {
+        ok: false,
+        reason: `credit 5B amountOut mismatch: BotVM=${input.outDelta} vs expected=${input.expectedCreditOut} (tolerance=2)`,
+      };
+    }
+    return { ok: true };
+  }
+  if (input.effectiveAmountIn > 0n) {
+    const witnessRef =
+      input.cachedAmounts && input.cachedAmounts.amountIn > 0n && input.cachedAmounts.amountOut > 0n
+        ? input.isReverse
+          ? (input.effectiveAmountIn * input.cachedAmounts.amountIn) / input.cachedAmounts.amountOut
+          : (input.effectiveAmountIn * input.cachedAmounts.amountOut) / input.cachedAmounts.amountIn
+        : null;
+    const quoteRef =
+      input.quotedRow && input.quotedRow.amountIn && input.quotedRow.amountIn > 0n && input.quotedRow.amountOut > 0n
+        ? (input.effectiveAmountIn * input.quotedRow.amountOut) / input.quotedRow.amountIn
+        : null;
+    let refOut: bigint | null = null;
+    if (witnessRef !== null && witnessRef > 0n && quoteRef !== null && quoteRef > 0n) {
+      refOut = witnessRef < quoteRef ? witnessRef : quoteRef;
+    } else if (witnessRef !== null && witnessRef > 0n) {
+      refOut = witnessRef;
+    } else if (quoteRef !== null && quoteRef > 0n) {
+      refOut = quoteRef;
+    }
+    if (refOut !== null && refOut >= 100n && input.outDelta * 4n < refOut) {
+      return {
+        ok: false,
+        reason: `5B output conservation failed: BotVM=${input.outDelta} < 25% of reference=${refOut} (in=${input.effectiveAmountIn})`,
+      };
+    }
+  }
+  return { ok: true };
+}
+
+/**
+ * Fallback Stage 5A funding helper for rebasing / scaled-balance ERC20s whose
+ * storage slots are rejected by `NodeInputFunding` (`unsupported balance layout`):
+ * probes impersonated `ERC20.transfer(executor, targetAmountIn)` from `witnessTxFrom`
+ * and up to 8 other known pools holding the same token in `allEdges`.
+ */
+export async function tryResolve5AScaledDonorTransfer(input: {
+  readonly rpcSend: (method: string, params: readonly unknown[]) => Promise<unknown>;
+  readonly blockSpec: unknown;
+  readonly blockOverrides?: Record<string, unknown>;
+  readonly observerFrom: string;
+  readonly tokenIn: string;
+  readonly executor: string;
+  readonly poolAddress: string;
+  readonly targetAmountIn: bigint;
+  readonly witnessTxFrom?: string | null;
+  readonly allEdges?: readonly SqlPriceEdge[];
+}): Promise<ScaledDonorTransferResult | null> {
+  if (input.targetAmountIn <= 0n) return null;
+  const zero = "0x0000000000000000000000000000000000000000";
+  const addrRe = /^0x[0-9a-f]{40}$/;
+  const tokenInLower = input.tokenIn.toLowerCase();
+  const executorLower = input.executor.toLowerCase();
+  const poolLower = input.poolAddress.toLowerCase();
+  const seen = new Set<string>([zero, executorLower, poolLower]);
+  const donors: string[] = [];
+
+  const pushCandidate = (raw: unknown): boolean => {
+    if (typeof raw !== "string") return false;
+    const low = raw.toLowerCase();
+    if (!addrRe.test(low) || seen.has(low)) return false;
+    seen.add(low);
+    donors.push(low);
+    return true;
+  };
+
+  pushCandidate(input.witnessTxFrom);
+  let edgePoolCount = 0;
+  for (const edge of input.allEdges ?? []) {
+    if (edgePoolCount >= 8) break;
+    if (edge.tokenIn.toLowerCase() === tokenInLower || edge.tokenOut.toLowerCase() === tokenInLower) {
+      if (pushCandidate(edge.poolAddress)) {
+        edgePoolCount++;
+      }
+    }
+  }
+
+  const balData = ERC20_BAL_IFACE.encodeFunctionData("balanceOf", [input.executor]);
+  const xferData = ERC20_TRANSFER_IFACE.encodeFunctionData("transfer", [input.executor, input.targetAmountIn]);
+  for (const donor of donors) {
+    const donorTransferCall = { from: donor, to: tokenInLower, data: xferData };
+    try {
+      const sim = (await input.rpcSend("eth_simulateV1", [
+        {
+          blockStateCalls: [
+            {
+              ...(input.blockOverrides ? { blockOverrides: input.blockOverrides } : {}),
+              calls: [
+                { from: input.observerFrom, to: tokenInLower, data: balData },
+                donorTransferCall,
+                { from: input.observerFrom, to: tokenInLower, data: balData },
+              ],
+            },
+          ],
+          validation: false,
+        },
+        input.blockSpec,
+      ])) as Array<{ calls?: Array<{ status: string; returnData: string }> }>;
+      const calls = sim?.[0]?.calls ?? [];
+      if (calls[0]?.status !== "0x1" || calls[1]?.status !== "0x1" || calls[2]?.status !== "0x1") {
+        continue;
+      }
+      const fundedIn = BigInt(calls[2].returnData) - BigInt(calls[0].returnData);
+      const diff = fundedIn >= input.targetAmountIn ? fundedIn - input.targetAmountIn : input.targetAmountIn - fundedIn;
+      if (fundedIn > 0n && diff <= 2n) {
+        return { donorTransferCall, fundedAmountIn: fundedIn };
+      }
+    } catch (err) {
+      if (isRpcRateLimitError(err)) throw err;
+    }
+  }
+  return null;
+}
+
+/**
+ * Partition edges bound to a single `.program.json` into distinct verification
+ * branches (by native vs ERC20 asset pair shape, and token order `asc`/`desc` when
+ * `independentIdentity` or `routes.directions` declares multiple directions).
+ */
+export function partitionProgramEdgesIntoVerificationBranches(
+  definition: SelectorNativeExecutionDefinition,
+  entry: SelectedExecutionProgram,
+  boundEdges: readonly SqlPriceEdge[],
+): readonly { readonly branchId: string; readonly edges: readonly SqlPriceEdge[] }[] {
+  if (boundEdges.length === 0) return [];
+  const ZERO_ADDR = "0x0000000000000000000000000000000000000000";
+  const identityCount = definition.programs.filter((p) => p.type === "independentIdentity").length;
+  const routeDirCount = Array.isArray(entry.program.routes?.directions)
+    ? entry.program.routes!.directions.length
+    : 0;
+  const hasMultiDirection = identityCount > 1 || routeDirCount > 1;
+  const groups = new Map<string, SqlPriceEdge[]>();
+  for (const edge of boundEdges) {
+    const tIn = edge.tokenIn.toLowerCase();
+    const tOut = edge.tokenOut.toLowerCase();
+    const assetTag = `${tIn === ZERO_ADDR ? "nat" : "erc20"}->${tOut === ZERO_ADDR ? "nat" : "erc20"}`;
+    const branchId = hasMultiDirection ? `${assetTag}:${tIn < tOut ? "asc" : "desc"}` : assetTag;
+    const bucket = groups.get(branchId);
+    if (bucket) bucket.push(edge);
+    else groups.set(branchId, [edge]);
+  }
+  return [...groups.entries()].map(([branchId, edges]) => ({ branchId, edges }));
+}
+
 /**
  * Lossless zero-Anvil 5A fast path for non-credit witnesses:
  * - Strictly requires `txIndex === 0` (pre-tx state is mathematically identical to `parentBlockHash`),
@@ -2286,16 +2469,47 @@ export async function tryZeroAnvil5AReplay(input: {
     const flowHash5A = keccak256(toUtf8Bytes(`acceptance-5a:${txHash}:${witnessInput.programEntry.programKey}`));
     const prog5A = new RuntimeAmountProgram()
       .run(withRuntimeHopContext(0, flowHash5A, forwardLeg.program), 0, 1);
-    const call5A = buildExecuteCalldata(runtimeProgramScript(prog5A.bytes(), amounts.amountIn));
-    const fundingOverrides5A = isNativeIn
-      ? {}
-      : (
+    const blockOverrides5A = {
+      number: `0x${blockNumber.toString(16)}`,
+      time: `0x${blockTs.toString(16)}`,
+      gasLimit: blockGasLimit ?? "0x1c9c380",
+      baseFeePerGas: blockBaseFee ?? "0x3b9aca00",
+    };
+
+    let fundingOverrides5A: Record<string, unknown> = {};
+    const prefixCalls5A: Array<{ readonly from: string; readonly to: string; readonly data: string }> = [];
+    let effectiveAmountIn5A = amounts.amountIn;
+
+    if (!isNativeIn) {
+      try {
+        fundingOverrides5A = (
           await new NodeInputFunding(
             rpcSend,
             { blockHash: parentBlockHash, requireCanonical: true },
             input.fundingCache ?? sharedGate3FundingCache,
           ).prepare([{ token: tokenInLower, to: witnessInput.executor, amount: amounts.amountIn.toString() }])
         ).overrides;
+      } catch (fundErr) {
+        if (isRpcRateLimitError(fundErr)) throw fundErr;
+        const donorRes = await tryResolve5AScaledDonorTransfer({
+          rpcSend,
+          blockSpec: { blockHash: parentBlockHash, requireCanonical: true },
+          blockOverrides: blockOverrides5A,
+          observerFrom: witnessInput.transactionOrigin,
+          tokenIn: tokenInLower,
+          executor: witnessInput.executor,
+          poolAddress: witnessInput.edge.poolAddress,
+          targetAmountIn: amounts.amountIn,
+          witnessTxFrom: loaded.tx?.from,
+          allEdges: (witnessInput as { readonly allEdges?: readonly SqlPriceEdge[] }).allEdges,
+        });
+        if (!donorRes) return null;
+        prefixCalls5A.push(donorRes.donorTransferCall);
+        effectiveAmountIn5A = donorRes.fundedAmountIn;
+      }
+    }
+
+    const call5A = buildExecuteCalldata(runtimeProgramScript(prog5A.bytes(), effectiveAmountIn5A));
 
     const outBalanceTarget = isNativeOut ? MULTICALL3_ADDRESS : tokenOutLower;
     const outBalanceData = isNativeOut
@@ -2306,22 +2520,18 @@ export async function tryZeroAnvil5AReplay(input: {
       {
         blockStateCalls: [
           {
-            blockOverrides: {
-              number: `0x${blockNumber.toString(16)}`,
-              time: `0x${blockTs.toString(16)}`,
-              gasLimit: blockGasLimit ?? "0x1c9c380",
-              baseFeePerGas: blockBaseFee ?? "0x3b9aca00",
-            },
+            blockOverrides: blockOverrides5A,
             stateOverrides: {
               ...fundingOverrides5A,
               [witnessInput.transactionOrigin]: { balance: toBeHex(10_000n * 10n ** 18n) },
               [witnessInput.executor]: {
                 ...((fundingOverrides5A[witnessInput.executor] as Record<string, unknown> | undefined) ?? {}),
-                balance: isNativeIn ? toBeHex(amounts.amountIn) : "0x0",
+                balance: isNativeIn ? toBeHex(effectiveAmountIn5A) : "0x0",
                 code: botCode.code,
               },
             },
             calls: [
+              ...prefixCalls5A,
               { from: witnessInput.transactionOrigin, to: outBalanceTarget, data: outBalanceData },
               { from: witnessInput.transactionOrigin, to: witnessInput.executor, data: call5A },
               { from: witnessInput.transactionOrigin, to: outBalanceTarget, data: outBalanceData },
@@ -2333,19 +2543,30 @@ export async function tryZeroAnvil5AReplay(input: {
       { blockHash: parentBlockHash, requireCanonical: true },
     ])) as Array<{ calls?: Array<{ status: string; returnData: string }> }>;
 
+    const callOffset5A = prefixCalls5A.length;
     const sim5ACalls = sim5A[0]?.calls ?? [];
-    if (sim5ACalls[1]?.status !== "0x1" || sim5ACalls[0]?.status !== "0x1" || sim5ACalls[2]?.status !== "0x1") {
+    if (
+      sim5ACalls[callOffset5A + 1]?.status !== "0x1" ||
+      sim5ACalls[callOffset5A]?.status !== "0x1" ||
+      sim5ACalls[callOffset5A + 2]?.status !== "0x1"
+    ) {
       return null;
     }
-    const simulatedOut5A = BigInt(sim5ACalls[2]!.returnData) - BigInt(sim5ACalls[0]!.returnData);
+    const simulatedOut5A = BigInt(sim5ACalls[callOffset5A + 2]!.returnData) - BigInt(sim5ACalls[callOffset5A]!.returnData);
     const variableRateTolerance =
       txIndex === 0 && programDeclaresVariableRateDebit(witnessInput.programEntry.program as unknown as Record<string, any>)
         ? 2n
         : 0n;
-    const diff5A = simulatedOut5A > amounts.amountOut
-      ? simulatedOut5A - amounts.amountOut
-      : amounts.amountOut - simulatedOut5A;
-    if (simulatedOut5A > 0n && diff5A <= variableRateTolerance) {
+    const effectiveExpectedOut5A =
+      effectiveAmountIn5A === amounts.amountIn
+        ? amounts.amountOut
+        : (amounts.amountOut * effectiveAmountIn5A) / amounts.amountIn;
+    const effectiveTolerance5A =
+      prefixCalls5A.length > 0 && variableRateTolerance < 2n ? 2n : variableRateTolerance;
+    const diff5A = simulatedOut5A > effectiveExpectedOut5A
+      ? simulatedOut5A - effectiveExpectedOut5A
+      : effectiveExpectedOut5A - simulatedOut5A;
+    if (simulatedOut5A > 0n && diff5A <= effectiveTolerance5A) {
       return {
         passed: true,
         witnessTxHash: txHash,
@@ -2557,7 +2778,7 @@ export const defaultAnvilPrefixReplayer: PrefixReplayerFn = async (input) => {
         postVictimBackrunOk: false,
         failureReason: reason,
       }),
-      evaluate5A: async ({ headSource: preSource, receipt, fundingSend }) => {
+      evaluate5A: async ({ headSource: preSource, tx, receipt, fundingSend }) => {
         const rawIn = input.witnessExample?.amountPayerInRaw;
         const rawOut = input.witnessExample?.amountReceivedOutRaw ?? input.witnessExample?.amountPoolOutRaw;
         cachedAmounts =
@@ -2606,17 +2827,177 @@ export const defaultAnvilPrefixReplayer: PrefixReplayerFn = async (input) => {
         const flowHash5A = keccak256(toUtf8Bytes(`acceptance-5a:${txHash}:${input.programEntry.programKey}`));
         const prog5A = new RuntimeAmountProgram()
           .run(withRuntimeHopContext(0, flowHash5A, forwardProgramHex), 0, 1);
-        const script5A = runtimeProgramScript(prog5A.bytes(), cachedAmounts.amountIn);
-        const call5A = buildExecuteCalldata(script5A);
-        const fundingOverrides5A = isNativeIn
-          ? {}
-          : (
+
+        let fundingOverrides5A: Record<string, unknown> = {};
+        let extraStateOverrides5A: Record<string, unknown> = {};
+        const prefixCalls5A: Array<{ readonly from: string; readonly to: string; readonly data: string }> = [];
+        let effectiveAmountIn5A = cachedAmounts.amountIn;
+
+        if (!isNativeIn) {
+          try {
+            fundingOverrides5A = (
               await new NodeInputFunding(
                 fundingSend,
                 { blockHash: preSource.hash, requireCanonical: true },
                 fundingCache,
               ).prepare([{ token: tokenInLower, to: input.executor, amount: cachedAmounts.amountIn.toString() }])
             ).overrides;
+          } catch (fundErr) {
+            if (isRpcRateLimitError(fundErr)) throw fundErr;
+            const donorRes = await tryResolve5AScaledDonorTransfer({
+              rpcSend: fundingSend,
+              blockSpec: "latest",
+              observerFrom: input.transactionOrigin,
+              tokenIn: tokenInLower,
+              executor: input.executor,
+              poolAddress: input.edge.poolAddress,
+              targetAmountIn: cachedAmounts.amountIn,
+              witnessTxFrom: tx.from,
+              allEdges: input.allEdges,
+            });
+            if (donorRes) {
+              prefixCalls5A.push(donorRes.donorTransferCall);
+              effectiveAmountIn5A = donorRes.fundedAmountIn;
+            } else {
+              // Tier-B: upstream-edge mint fallback via dedicated synthetic donor executor
+              const venuesDir = dirname(input.family.familyDir);
+              const upstreamCandidates = (input.allEdges ?? []).filter(
+                (e) =>
+                  e.tokenOut.toLowerCase() === tokenInLower &&
+                  e.tokenIn.toLowerCase() !== tokenInLower &&
+                  e.selector.toLowerCase() !== input.edge.selector.toLowerCase() &&
+                  input.continuation.quotedRows.has(e.candidateInstanceKey),
+              );
+              let upstreamFunded = false;
+              for (const supEdge of upstreamCandidates) {
+                const supSel = supEdge.selector.toLowerCase();
+                const supFamDir = join(venuesDir, `selector-${supSel.slice(2)}-family`);
+                if (!existsSync(join(supFamDir, `selector-${supSel.slice(2)}.json`))) continue;
+                const supDef = loadFamilyDefinitionFromDisk({
+                  selector: supSel,
+                  familyDir: supFamDir,
+                  enabled: true,
+                  defaultEnabled: true,
+                  envKey: null,
+                  semanticDigest: "",
+                  discoveryHash: "",
+                  pricingHash: "",
+                  programIds: [],
+                  programFiles: [],
+                });
+                const supIdentity = await resolveAnvilEdgeSourceIdentity(supDef, supEdge, preSource, state.provider).catch(() => null);
+                if (!supIdentity) continue;
+                const supTrial = compileSqlTrialLegs({
+                  definition: supDef,
+                  edge: supEdge,
+                  source: preSource,
+                  executor: SYNTHETIC_MINT_DONOR,
+                  transactionOrigin: input.transactionOrigin,
+                  sourceIdentity: supIdentity,
+                  ignoreBindingCache: true,
+                });
+                const supLeg = supTrial.legs[0]?.leg;
+                if (!supLeg) continue;
+                const supTokIn = supEdge.tokenIn.toLowerCase();
+                const supIsNat = supTokIn === "0x0000000000000000000000000000000000000000";
+                const supAmtIn = input.continuation.quotedRows.get(supEdge.candidateInstanceKey)?.amountIn ?? cachedAmounts.amountIn;
+                let supFund: Record<string, unknown> = {};
+                if (!supIsNat) {
+                  try {
+                    supFund = (
+                      await new NodeInputFunding(
+                        fundingSend,
+                        { blockHash: preSource.hash, requireCanonical: true },
+                        fundingCache,
+                      ).prepare([{ token: supTokIn, to: SYNTHETIC_MINT_DONOR, amount: supAmtIn.toString() }])
+                    ).overrides;
+                  } catch {
+                    continue;
+                  }
+                }
+                try {
+                  const fhSup = keccak256(toUtf8Bytes(`acceptance-5a-sup:${txHash}:${supEdge.candidateInstanceKey}`));
+                  const progSup = new RuntimeAmountProgram().run(withRuntimeHopContext(0, fhSup, supLeg.program), 0, 1);
+                  const callSup = buildExecuteCalldata(runtimeProgramScript(progSup.bytes(), supAmtIn));
+                  const readDonorBal = ERC20_BAL_IFACE.encodeFunctionData("balanceOf", [SYNTHETIC_MINT_DONOR]);
+                  const readExecBal = ERC20_BAL_IFACE.encodeFunctionData("balanceOf", [input.executor]);
+                  const transferToExec = ERC20_TRANSFER_IFACE.encodeFunctionData("transfer", [input.executor, cachedAmounts.amountIn]);
+                  const donorOverrides: Record<string, unknown> = {
+                    ...supFund,
+                    [input.transactionOrigin]: { balance: toBeHex(10_000n * 10n ** 18n) },
+                    [SYNTHETIC_MINT_DONOR]: {
+                      ...((supFund[SYNTHETIC_MINT_DONOR] as Record<string, unknown> | undefined) ?? {}),
+                      balance: supIsNat ? toBeHex(supAmtIn) : "0x0",
+                      code: botCode.code,
+                    },
+                  };
+                  const simMint = await state.provider.send("eth_simulateV1", [
+                    {
+                      blockStateCalls: [
+                        {
+                          stateOverrides: donorOverrides,
+                          calls: [
+                            { from: input.transactionOrigin, to: tokenInLower, data: readDonorBal },
+                            { from: input.transactionOrigin, to: SYNTHETIC_MINT_DONOR, data: callSup },
+                            { from: input.transactionOrigin, to: tokenInLower, data: readDonorBal },
+                            { from: input.transactionOrigin, to: tokenInLower, data: readExecBal },
+                            { from: SYNTHETIC_MINT_DONOR, to: tokenInLower, data: transferToExec },
+                            { from: input.transactionOrigin, to: tokenInLower, data: readExecBal },
+                          ],
+                        },
+                      ],
+                      validation: false,
+                    },
+                    "latest",
+                  ]) as Array<{ calls?: Array<{ status: string; returnData: string }> }>;
+                  const mCalls = simMint[0]?.calls ?? [];
+                  if (
+                    mCalls[0]?.status !== "0x1" ||
+                    mCalls[1]?.status !== "0x1" ||
+                    mCalls[2]?.status !== "0x1" ||
+                    mCalls[3]?.status !== "0x1" ||
+                    mCalls[4]?.status !== "0x1" ||
+                    mCalls[5]?.status !== "0x1"
+                  ) {
+                    continue;
+                  }
+                  const mintedIn = BigInt(mCalls[2]!.returnData) - BigInt(mCalls[0]!.returnData);
+                  const fundedIn = BigInt(mCalls[5]!.returnData) - BigInt(mCalls[3]!.returnData);
+                  const fundDiff = fundedIn >= cachedAmounts.amountIn ? fundedIn - cachedAmounts.amountIn : cachedAmounts.amountIn - fundedIn;
+                  if (mintedIn >= cachedAmounts.amountIn && fundedIn > 0n && fundDiff <= 2n) {
+                    fundingOverrides5A = supFund;
+                    extraStateOverrides5A = {
+                      [SYNTHETIC_MINT_DONOR]: {
+                        ...((supFund[SYNTHETIC_MINT_DONOR] as Record<string, unknown> | undefined) ?? {}),
+                        balance: supIsNat ? toBeHex(supAmtIn) : "0x0",
+                        code: botCode.code,
+                      },
+                    };
+                    prefixCalls5A.push(
+                      { from: input.transactionOrigin, to: SYNTHETIC_MINT_DONOR, data: callSup },
+                      { from: SYNTHETIC_MINT_DONOR, to: tokenInLower, data: transferToExec },
+                    );
+                    effectiveAmountIn5A = fundedIn;
+                    upstreamFunded = true;
+                    break;
+                  }
+                } catch (mintErr) {
+                  if (isRpcRateLimitError(mintErr)) throw mintErr;
+                  continue;
+                }
+              }
+              if (!upstreamFunded) {
+                return {
+                  shortCircuit: false,
+                  detail: `5A unable to fund scaled-balance token ${tokenInLower} for witness ${txHash}`,
+                };
+              }
+            }
+          }
+        }
+
+        const script5A = runtimeProgramScript(prog5A.bytes(), effectiveAmountIn5A);
+        const call5A = buildExecuteCalldata(script5A);
 
         const outBalanceTarget = isNativeOut ? MULTICALL3_ADDRESS : tokenOutLower;
         const outBalanceData = isNativeOut
@@ -2629,13 +3010,16 @@ export const defaultAnvilPrefixReplayer: PrefixReplayerFn = async (input) => {
               {
                 stateOverrides: {
                   ...fundingOverrides5A,
+                  ...extraStateOverrides5A,
                   [input.transactionOrigin]: { balance: toBeHex(10_000n * 10n ** 18n) },
                   [input.executor]: {
-                    balance: isNativeIn ? toBeHex(cachedAmounts.amountIn) : "0x0",
+                    ...((fundingOverrides5A[input.executor] as Record<string, unknown> | undefined) ?? {}),
+                    balance: isNativeIn ? toBeHex(effectiveAmountIn5A) : "0x0",
                     code: botCode.code,
                   },
                 },
                 calls: [
+                  ...prefixCalls5A,
                   { from: input.transactionOrigin, to: outBalanceTarget, data: outBalanceData },
                   { from: input.transactionOrigin, to: input.executor, data: call5A },
                   { from: input.transactionOrigin, to: outBalanceTarget, data: outBalanceData },
@@ -2647,19 +3031,30 @@ export const defaultAnvilPrefixReplayer: PrefixReplayerFn = async (input) => {
           "latest",
         ]) as Array<{ calls?: Array<{ status: string; returnData: string }> }>;
 
+        const callOffset5A = prefixCalls5A.length;
         const sim5ACalls = sim5A[0]?.calls ?? [];
-        if (sim5ACalls[1]?.status !== "0x1" || sim5ACalls[0]?.status !== "0x1" || sim5ACalls[2]?.status !== "0x1") {
+        if (
+          sim5ACalls[callOffset5A + 1]?.status !== "0x1" ||
+          sim5ACalls[callOffset5A]?.status !== "0x1" ||
+          sim5ACalls[callOffset5A + 2]?.status !== "0x1"
+        ) {
           return { shortCircuit: false, detail: `5A pre-state BotVM execution reverted for witness ${txHash}` };
         }
-        const simulatedOut5A = BigInt(sim5ACalls[2]!.returnData) - BigInt(sim5ACalls[0]!.returnData);
+        const simulatedOut5A = BigInt(sim5ACalls[callOffset5A + 2]!.returnData) - BigInt(sim5ACalls[callOffset5A]!.returnData);
         const variableRateTolerance =
           isCreditFamily || programDeclaresVariableRateDebit(input.programEntry.program as unknown as Record<string, any>)
             ? 2n
             : 0n;
-        const diff5A = simulatedOut5A > expectedOut5A
-          ? simulatedOut5A - expectedOut5A
-          : expectedOut5A - simulatedOut5A;
-        if (simulatedOut5A > 0n && diff5A <= variableRateTolerance) {
+        const effectiveExpectedOut5A =
+          effectiveAmountIn5A === cachedAmounts.amountIn
+            ? expectedOut5A
+            : (expectedOut5A * effectiveAmountIn5A) / cachedAmounts.amountIn;
+        const effectiveTolerance5A =
+          prefixCalls5A.length > 0 && variableRateTolerance < 2n ? 2n : variableRateTolerance;
+        const diff5A = simulatedOut5A > effectiveExpectedOut5A
+          ? simulatedOut5A - effectiveExpectedOut5A
+          : effectiveExpectedOut5A - simulatedOut5A;
+        if (simulatedOut5A > 0n && diff5A <= effectiveTolerance5A) {
           return {
             shortCircuit: true,
             result: {
@@ -2672,7 +3067,7 @@ export const defaultAnvilPrefixReplayer: PrefixReplayerFn = async (input) => {
         }
         return {
           shortCircuit: false,
-          detail: `5A exact amountOut mismatch: BotVM=${simulatedOut5A} vs expected=${expectedOut5A} (tolerance=${variableRateTolerance})`,
+          detail: `5A exact amountOut mismatch: BotVM=${simulatedOut5A} vs expected=${effectiveExpectedOut5A} (tolerance=${effectiveTolerance5A})`,
         };
       },
       evaluate5B: async ({ headSource: postSource, fundingSend, prior5ADetail }) => {
@@ -2682,6 +3077,7 @@ export const defaultAnvilPrefixReplayer: PrefixReplayerFn = async (input) => {
           readonly isReverse: boolean;
           readonly programKey: string;
           readonly leg: NonNullable<ReturnType<typeof compileSqlTrialLegs>["legs"][number]>["leg"];
+          readonly expectedOut?: bigint;
         };
         const attempts5B: BackrunCandidateAttempt[] = [];
         const compileIssues5B: string[] = [];
@@ -2701,6 +3097,7 @@ export const defaultAnvilPrefixReplayer: PrefixReplayerFn = async (input) => {
               edge: input.edge,
               isReverse: false,
               programKey: input.programEntry.programKey,
+              expectedOut: credit5B.expectedOut,
               leg: {
                 tokenIn: input.edge.tokenIn,
                 tokenOut: input.edge.tokenOut,
@@ -2812,6 +3209,7 @@ export const defaultAnvilPrefixReplayer: PrefixReplayerFn = async (input) => {
                 e.selector.toLowerCase() !== backrunEdge.selector.toLowerCase() &&
                 input.continuation.quotedRows.has(e.candidateInstanceKey),
             );
+            let twoStepFailure: string | null = null;
             for (const supEdge of upstreamCandidates) {
               const supSel = supEdge.selector.toLowerCase();
               const supFamDir = join(venuesDir, `selector-${supSel.slice(2)}-family`);
@@ -2926,7 +3324,15 @@ export const defaultAnvilPrefixReplayer: PrefixReplayerFn = async (input) => {
                   tCalls[3]?.status === "0x1"
                 ) {
                   const outDelta = BigInt(tCalls[3]!.returnData) - BigInt(tCalls[1]!.returnData);
-                  if (outDelta > 0n) {
+                  const chk = verify5BOutputConservation({
+                    outDelta,
+                    effectiveAmountIn: mintedIn,
+                    isReverse: attempt.isReverse,
+                    expectedCreditOut: attempt.expectedOut,
+                    cachedAmounts,
+                    quotedRow: input.continuation.quotedRows.get(backrunEdge.candidateInstanceKey),
+                  });
+                  if (chk.ok) {
                     return {
                       passed: true,
                       witnessTxHash: txHash,
@@ -2934,12 +3340,14 @@ export const defaultAnvilPrefixReplayer: PrefixReplayerFn = async (input) => {
                       postVictimBackrunOk: true,
                     };
                   }
+                  twoStepFailure = `${chk.reason} on ${backrunEdge.candidateInstanceKey} (${attempt.programKey})`;
                 }
               } catch {
                 continue;
               }
             }
-            lastBackrunError = `unable to fund scaled-balance token ${backrunTokenIn} on ${backrunEdge.candidateInstanceKey}`;
+            lastBackrunError =
+              twoStepFailure ?? `unable to fund scaled-balance token ${backrunTokenIn} on ${backrunEdge.candidateInstanceKey}`;
             continue;
           }
 
@@ -2974,7 +3382,15 @@ export const defaultAnvilPrefixReplayer: PrefixReplayerFn = async (input) => {
           const calls5B = res5B[0]?.calls ?? [];
           if (calls5B[1]?.status === "0x1" && calls5B[0]?.status === "0x1" && calls5B[2]?.status === "0x1") {
             const outDelta5B = BigInt(calls5B[2]!.returnData) - BigInt(calls5B[0]!.returnData);
-            if (outDelta5B > 0n) {
+            const chk5B = verify5BOutputConservation({
+              outDelta: outDelta5B,
+              effectiveAmountIn: backrunAmountIn,
+              isReverse: attempt.isReverse,
+              expectedCreditOut: attempt.expectedOut,
+              cachedAmounts,
+              quotedRow: input.continuation.quotedRows.get(backrunEdge.candidateInstanceKey),
+            });
+            if (chk5B.ok) {
               return {
                 passed: true,
                 witnessTxHash: txHash,
@@ -2982,7 +3398,7 @@ export const defaultAnvilPrefixReplayer: PrefixReplayerFn = async (input) => {
                 postVictimBackrunOk: true,
               };
             }
-            lastBackrunError = `zero output delta on ${backrunEdge.candidateInstanceKey} (${attempt.programKey})`;
+            lastBackrunError = `${chk5B.reason} on ${backrunEdge.candidateInstanceKey} (${attempt.programKey})`;
           } else {
             lastBackrunError = `call reverted on ${backrunEdge.candidateInstanceKey} (${attempt.programKey})`;
           }
@@ -3969,6 +4385,31 @@ export async function runUnifiedProtocolAcceptance(
       return g1Ok && g2Ok;
     };
 
+    const collectZeroHitChallengeEdges = (
+      ctx: FamilyEvaluationContext,
+      entry: SelectedExecutionProgram,
+    ): SqlPriceEdge[] => {
+      if (!isFamilyGate1And2Passing(ctx) || ctx.dormantZeroTx || ctx.depletedNoViableDepth) {
+        return [];
+      }
+      const unquotedGapEdges = ctx.selEdges.filter(
+        (e) =>
+          !bundle.continuation.quotedRows.has(e.candidateInstanceKey) &&
+          !funnelReport.objectiveExcludedEdgeIds.has(e.candidateInstanceKey) &&
+          bundle.exclusionStore.getValidExclusion(ctx.def, e.candidateInstanceKey, {
+            currentBlock: bundle.anchorBlock,
+            maxAgeBlocks: ACCEPTANCE_REFRESH_INTERVAL_BLOCKS,
+          }) === undefined,
+      );
+      if (unquotedGapEdges.length === 0) return [];
+      return unquotedGapEdges.filter((e) => {
+        const boundKey =
+          bundle.programBindings.getValidProgramKey(ctx.def, e.candidateInstanceKey) ??
+          defaultProgramBindingStore.getValidProgramKey(ctx.def, e.candidateInstanceKey);
+        return boundKey === undefined || boundKey === entry.programKey;
+      });
+    };
+
     const refreshZeroHitProgramStatuses = () => {
       for (const ctx of familyContexts) {
         const g12Ok = isFamilyGate1And2Passing(ctx);
@@ -3980,7 +4421,22 @@ export async function runUnifiedProtocolAcceptance(
             continue;
           }
           if (rec.quotedEdges === 0) {
-            if (g12Ok) {
+            if (rec.failureReason) {
+              ctx.programRecords[i] = {
+                ...rec,
+                quotedEdges: 0,
+                backrunReplayOk: false,
+                standbyZeroHit: false,
+              };
+              allOk = false;
+            } else if (rec.backrunReplayOk) {
+              ctx.programRecords[i] = {
+                ...rec,
+                quotedEdges: 0,
+                backrunReplayOk: true,
+                standbyZeroHit: true,
+              };
+            } else if (g12Ok) {
               ctx.programRecords[i] = {
                 programId: rec.programId,
                 programKey: rec.programKey,
@@ -4027,7 +4483,9 @@ export async function runUnifiedProtocolAcceptance(
           readonly programId: string;
           readonly programHash: string;
           readonly cacheKey: string;
-          readonly boundEdges: readonly SqlPriceEdge[];
+          readonly quotedEdgesCount: number;
+          readonly isZeroQuoteChallenge: boolean;
+          readonly branches: readonly { readonly branchId: string; readonly edges: readonly SqlPriceEdge[] }[];
         }
         const pendingReplayJobs: PendingProgramReplayJob[] = [];
 
@@ -4039,7 +4497,10 @@ export async function runUnifiedProtocolAcceptance(
             const programHash = computeIndependentProgramHash(ctx.family.familyDir, programFile, entry.programKey);
             const boundEdges = ctx.edgesByProgramKey.get(entry.programKey) ?? [];
             const pQuotedCount = boundEdges.length;
-            if (pQuotedCount === 0) {
+            const isZeroQuoteChallenge = pQuotedCount === 0;
+            const evalEdges = isZeroQuoteChallenge ? collectZeroHitChallengeEdges(ctx, entry) : boundEdges;
+
+            if (evalEdges.length === 0) {
               ctx.programRecords[i] = {
                 programId,
                 programKey: entry.programKey,
@@ -4053,15 +4514,24 @@ export async function runUnifiedProtocolAcceptance(
               continue;
             }
 
+            const branches = partitionProgramEdgesIntoVerificationBranches(ctx.def, entry, evalEdges);
             const cacheKey = `${ctx.sel}:${programHash}`;
             const cached = replayCache[cacheKey];
-            if (cached && cached.passed && cached.programHash === programHash) {
+            const branchesCached =
+              cached !== undefined &&
+              cached.passed &&
+              cached.programHash === programHash &&
+              (branches.length <= 1 ||
+                (Array.isArray(cached.verifiedBranchIds) &&
+                  branches.every((b) => cached.verifiedBranchIds!.includes(b.branchId))));
+            if (branchesCached) {
               ctx.programRecords[i] = {
                 programId,
                 programKey: entry.programKey,
                 programHash,
                 quotedEdges: pQuotedCount,
                 backrunReplayOk: true,
+                ...(isZeroQuoteChallenge ? { standbyZeroHit: true } : {}),
                 witnessTxHash: cached.witnessTxHash,
                 preStateExactMatch: cached.preStateExactMatch,
                 postVictimBackrunOk: cached.postVictimBackrunOk,
@@ -4076,7 +4546,9 @@ export async function runUnifiedProtocolAcceptance(
               programId,
               programHash,
               cacheKey,
-              boundEdges,
+              quotedEdgesCount: pQuotedCount,
+              isZeroQuoteChallenge,
+              branches,
             });
           }
         }
@@ -4088,61 +4560,102 @@ export async function runUnifiedProtocolAcceptance(
           const runBatch = () =>
             Promise.all(
             pendingReplayJobs.map(async (job) => {
-              const { familyCtx, slotIndex, entry, programId, programHash, cacheKey, boundEdges } = job;
+              const {
+                familyCtx,
+                slotIndex,
+                entry,
+                programId,
+                programHash,
+                cacheKey,
+                quotedEdgesCount,
+                isZeroQuoteChallenge,
+                branches,
+              } = job;
               const { family, sel, selEdges, def } = familyCtx;
-              const pQuotedCount = boundEdges.length;
 
-              const candidates = await replayLimiter.run(() =>
-                rankWitnessCandidatesByTxIndex({
-                  quotedProgramEdges: boundEdges,
-                  upstreamWitnesses: resolvedGate3Witnesses,
-                  txIndexCache,
-                  sourceStore: bundle.witnessSourceStore,
-                  lookupTxIndices,
-                  poolSize: 8,
-                  maxCandidates: 3,
-                }),
-              );
+              const branchResults: PrefixReplayWitnessResult[] = [];
+              let failedBranchId: string | null = null;
+              let lastBranchResult: PrefixReplayWitnessResult | null = null;
 
-              let replayRes: PrefixReplayWitnessResult | null = null;
-              for (const witnessEdge of candidates) {
-                const witnessExample = resolvedGate3Witnesses?.get(upstreamWitnessKey(witnessEdge));
-                const revCandidate = findReverseEdgeOnSamePool(witnessEdge, selEdges);
-                const revRow = revCandidate ? bundle.continuation.quotedRows.get(revCandidate.candidateInstanceKey) : undefined;
-                const revProgKey =
-                  revCandidate && revRow
-                    ? resolveProgramKeyForQuotedEdge(revCandidate, revRow, def, familyCtx.execEntries, bundle.programBindings)
-                    : null;
-                const sameProgramReverseEdge =
-                  revCandidate && (revProgKey === entry.programKey || familyCtx.execEntries.length === 1)
-                    ? revCandidate
-                    : undefined;
-
-                const attempt = await replayLimiter.run(
-                  () =>
-                    withProgramBindingStore(bundle.programBindings, () =>
-                      prefixReplayer({
-                        family,
-                        programEntry: entry,
-                        programId,
-                        edge: witnessEdge,
-                        witnessExample,
-                        reverseEdge: sameProgramReverseEdge,
-                        allEdges: bundle.edges,
-                        continuation: bundle.continuation,
-                        definition: def,
-                        rpcUrl: options.rpcUrl,
-                        executor,
-                        transactionOrigin,
-                        sourceStore: bundle.witnessSourceStore,
-                      }),
-                    ),
-                  (res) => !res.passed && isRpcRateLimitError(res.failureReason),
+              for (const branch of branches) {
+                const candidates = await replayLimiter.run(() =>
+                  rankWitnessCandidatesByTxIndex({
+                    quotedProgramEdges: branch.edges,
+                    upstreamWitnesses: resolvedGate3Witnesses,
+                    txIndexCache,
+                    sourceStore: bundle.witnessSourceStore,
+                    lookupTxIndices,
+                    poolSize: 8,
+                    maxCandidates: 3,
+                  }),
                 );
-                replayRes = attempt;
-                if (attempt.passed) break;
+
+                let branchRes: PrefixReplayWitnessResult | null = null;
+                for (const witnessEdge of candidates) {
+                  const witnessExample = resolvedGate3Witnesses?.get(upstreamWitnessKey(witnessEdge));
+                  const revCandidate = findReverseEdgeOnSamePool(witnessEdge, selEdges);
+                  const revRow = revCandidate ? bundle.continuation.quotedRows.get(revCandidate.candidateInstanceKey) : undefined;
+                  const revProgKey =
+                    revCandidate && revRow
+                      ? resolveProgramKeyForQuotedEdge(revCandidate, revRow, def, familyCtx.execEntries, bundle.programBindings)
+                      : null;
+                  const sameProgramReverseEdge =
+                    revCandidate && (revProgKey === entry.programKey || familyCtx.execEntries.length === 1)
+                      ? revCandidate
+                      : undefined;
+
+                  const attempt = await replayLimiter.run(
+                    () =>
+                      withProgramBindingStore(bundle.programBindings, () =>
+                        prefixReplayer({
+                          family,
+                          programEntry: entry,
+                          programId,
+                          edge: witnessEdge,
+                          witnessExample,
+                          reverseEdge: sameProgramReverseEdge,
+                          allEdges: bundle.edges,
+                          continuation: bundle.continuation,
+                          definition: def,
+                          rpcUrl: options.rpcUrl,
+                          executor,
+                          transactionOrigin,
+                          sourceStore: bundle.witnessSourceStore,
+                        }),
+                      ),
+                    (res) => !res.passed && isRpcRateLimitError(res.failureReason),
+                  );
+                  branchRes = attempt;
+                  if (attempt.passed) break;
+                }
+                assert(branchRes, `no witness candidate evaluated for ${programId} (${branch.branchId})`);
+                lastBranchResult = branchRes;
+                if (!branchRes.passed) {
+                  failedBranchId = branch.branchId;
+                  break;
+                }
+                branchResults.push(branchRes);
               }
-              assert(replayRes, `no witness candidate evaluated for ${programId}`);
+
+              const allBranchesPassed = failedBranchId === null && branchResults.length === branches.length;
+              const replayRes: PrefixReplayWitnessResult = allBranchesPassed
+                ? {
+                    passed: true,
+                    witnessTxHash: branchResults[0]!.witnessTxHash,
+                    preStateExactMatch: branchResults.every((r) => r.preStateExactMatch),
+                    postVictimBackrunOk: branchResults.some((r) => r.postVictimBackrunOk),
+                  }
+                : {
+                    passed: false,
+                    witnessTxHash: lastBranchResult?.witnessTxHash ?? null,
+                    preStateExactMatch: false,
+                    postVictimBackrunOk: false,
+                    failureReason:
+                      branches.length > 1 && failedBranchId !== null
+                        ? `branch [${failedBranchId}] ${lastBranchResult?.failureReason ?? `program ${programId} prefix/backrun replay failed`}`
+                        : lastBranchResult?.failureReason,
+                  };
+
               if (options.rpcUrl) {
                 const txLower = replayRes.witnessTxHash?.toLowerCase();
                 const txIdxInfo = txLower && txIndexCache.has(txLower) ? ` txIdx=${txIndexCache.get(txLower)}` : "";
@@ -4152,7 +4665,7 @@ export async function runUnifiedProtocolAcceptance(
                     : " mode=Backrun(5B)"
                   : "";
                 console.error(
-                  `[accept/replay] ${sel} ${programId} quoted=${pQuotedCount} status=${replayRes.passed ? "PASS" : "FAIL"}${modeInfo}${txIdxInfo} conc=${replayLimiter.currentLimit} tx=${replayRes.witnessTxHash ?? "n/a"}${replayRes.failureReason ? " reason=" + replayRes.failureReason : ""}`,
+                  `[accept/replay] ${sel} ${programId} quoted=${quotedEdgesCount}${isZeroQuoteChallenge ? "(0-hit-challenge)" : ""} branches=${branches.length} status=${replayRes.passed ? "PASS" : "FAIL"}${modeInfo}${txIdxInfo} conc=${replayLimiter.currentLimit} tx=${replayRes.witnessTxHash ?? "n/a"}${replayRes.failureReason ? " reason=" + replayRes.failureReason : ""}`,
                 );
               }
 
@@ -4168,6 +4681,7 @@ export async function runUnifiedProtocolAcceptance(
                   witnessTxHash: replayRes.witnessTxHash,
                   preStateExactMatch: replayRes.preStateExactMatch,
                   postVictimBackrunOk: replayRes.postVictimBackrunOk,
+                  verifiedBranchIds: branches.map((b) => b.branchId),
                 };
                 replayCacheDirty = true;
                 writeJsonAtomic(layout.backrunReplayCacheFile, {
@@ -4178,11 +4692,27 @@ export async function runUnifiedProtocolAcceptance(
                   programId,
                   programKey: entry.programKey,
                   programHash,
-                  quotedEdges: pQuotedCount,
+                  quotedEdges: quotedEdgesCount,
                   backrunReplayOk: true,
+                  ...(isZeroQuoteChallenge ? { standbyZeroHit: true } : {}),
                   witnessTxHash: replayRes.witnessTxHash,
                   preStateExactMatch: replayRes.preStateExactMatch,
                   postVictimBackrunOk: replayRes.postVictimBackrunOk,
+                };
+              } else if (isZeroQuoteChallenge) {
+                const baseReason = replayRes.failureReason ?? `program ${programId} prefix/backrun replay failed`;
+                const reason = `zero-hit program ${programId} failed witness verification on unquoted gap edge: ${baseReason}`;
+                familyCtx.programRecords[slotIndex] = {
+                  programId,
+                  programKey: entry.programKey,
+                  programHash,
+                  quotedEdges: 0,
+                  backrunReplayOk: false,
+                  standbyZeroHit: false,
+                  witnessTxHash: replayRes.witnessTxHash,
+                  preStateExactMatch: false,
+                  postVictimBackrunOk: false,
+                  failureReason: reason,
                 };
               } else {
                 const reason = replayRes.failureReason ?? `program ${programId} prefix/backrun replay failed`;
@@ -4191,7 +4721,7 @@ export async function runUnifiedProtocolAcceptance(
                   programId,
                   programKey: entry.programKey,
                   programHash,
-                  quotedEdges: pQuotedCount,
+                  quotedEdges: quotedEdgesCount,
                   backrunReplayOk: false,
                   witnessTxHash: replayRes.witnessTxHash,
                   preStateExactMatch: replayRes.preStateExactMatch,

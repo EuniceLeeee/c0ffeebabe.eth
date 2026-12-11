@@ -47,11 +47,14 @@ import {
   loadFamilyDefinitionFromDisk,
   loadUpstreamWitnessMap,
   priorBlockReceiptsTouchWatchedAddresses,
+  partitionProgramEdgesIntoVerificationBranches,
   rankWitnessCandidatesByTxIndex,
   resolveAcceptanceStartupRevertFilter,
   runAcceptanceGatePipeline,
   runUnifiedProtocolAcceptance,
+  tryResolve5AScaledDonorTransfer,
   tryZeroAnvil5AReplay,
+  verify5BOutputConservation,
   type AcceptanceGate,
   type AcceptanceTableBundle,
   type AcceptanceTableMeta,
@@ -3086,6 +3089,468 @@ test("Claim family enters unified acceptance receipt & launch gate without bypas
         }),
       /0xbc25cf77: semanticDigest changed/,
     );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Gate 3 Gap 1: verify5BOutputConservation rejects dust/mismatch outputs and tryZeroAnvil5AReplay falls back to scaled donor transfer", async () => {
+  // 1. Pure verify5BOutputConservation unit assertions
+  assert.equal(
+    verify5BOutputConservation({
+      outDelta: 0n,
+      effectiveAmountIn: 1_000_000n,
+      isReverse: false,
+    }).ok,
+    false,
+  );
+  const creditMismatch = verify5BOutputConservation({
+    outDelta: 999_000n,
+    effectiveAmountIn: 1_000_000n,
+    isReverse: false,
+    expectedCreditOut: 1_000_000n,
+  });
+  assert.equal(creditMismatch.ok, false);
+  if (!creditMismatch.ok) {
+    assert.match(creditMismatch.reason, /credit 5B amountOut mismatch/);
+  }
+  assert.equal(
+    verify5BOutputConservation({
+      outDelta: 999_998n,
+      effectiveAmountIn: 1_000_000n,
+      isReverse: false,
+      expectedCreditOut: 1_000_000n,
+    }).ok,
+    true,
+  );
+  const dustReject = verify5BOutputConservation({
+    outDelta: 1n,
+    effectiveAmountIn: 1_000_000_000_000_000_000n,
+    isReverse: false,
+    cachedAmounts: { amountIn: 1_000_000_000_000_000_000n, amountOut: 2_000_000_000n },
+  });
+  assert.equal(dustReject.ok, false);
+  if (!dustReject.ok) {
+    assert.match(dustReject.reason, /5B output conservation failed/);
+  }
+  assert.equal(
+    verify5BOutputConservation({
+      outDelta: 200_000_000n,
+      effectiveAmountIn: 1_000_000_000_000_000_000n,
+      isReverse: false,
+      cachedAmounts: { amountIn: 1_000_000_000_000_000_000n, amountOut: 2_000_000_000n },
+    }).ok,
+    false,
+  );
+  assert.equal(
+    verify5BOutputConservation({
+      outDelta: 1_900_000_000n,
+      effectiveAmountIn: 1_000_000_000_000_000_000n,
+      isReverse: false,
+      cachedAmounts: { amountIn: 1_000_000_000_000_000_000n, amountOut: 2_000_000_000n },
+    }).ok,
+    true,
+  );
+
+  // 2. tryResolve5AScaledDonorTransfer + tryZeroAnvil5AReplay donor fallback when NodeInputFunding fails on scaled token
+  const dir = mkdtempSync(join(tmpdir(), "gate3-gap1-donor-"));
+  const prevDisable = process.env.MEV_ACCEPTANCE_DISABLE_ZERO_ANVIL_5A;
+  delete process.env.MEV_ACCEPTANCE_DISABLE_ZERO_ANVIL_5A;
+  try {
+    const venuesRoot = join(dir, "venues");
+    const fam = writeSyntheticFamily(venuesRoot, SIG_1, { enabled: true, programIds: ["p1"] });
+    const famDir = join(venuesRoot, `selector-${fam.selector.slice(2)}-family`);
+    const defFile = join(famDir, `selector-${fam.selector.slice(2)}.json`);
+    const defJson = JSON.parse(readFileSync(defFile, "utf8")) as Record<string, any>;
+    const fastProg = {
+      type: "execution",
+      resourceValues: { inputs: ["sqlEdge"] },
+      routes: {
+        directions: [
+          {
+            id: "swap",
+            enabled: true,
+            tokenIn: "$descriptor.tokenIn",
+            tokenOut: "$descriptor.tokenOut",
+            taxonomy: { slotKind: "swap" },
+          },
+        ],
+        resource: { target: "$descriptor.target" },
+      },
+      execution: {
+        version: 2,
+        requireCanonicalSource: true,
+        settlement: { directOutput: false },
+        protectedAddresses: ["$target", "$route.tokenOut"],
+        steps: [
+          {
+            id: "swap",
+            call: {
+              target: "$target",
+              signature: "function swap(uint256,uint256)",
+              args: [{ runtime: "amountIn" }, 0],
+            },
+          },
+        ],
+        effects: [
+          { kind: "debit", token: "$route.tokenIn", account: "$executor", equals: { runtime: "amountIn" } },
+          { kind: "credit", token: "$route.tokenOut", account: "$executor", minimum: "$minAmountOut" },
+        ],
+      },
+      refreshPolicy: "on-touch",
+      sourceRefreshPolicy: "on-touch",
+      projection: {
+        descriptor: {
+          allowNativeToken: true,
+          tokenIn: { op: "address", args: ["$sqlEdge.tokenIn"] },
+          tokenOut: { op: "address", args: ["$sqlEdge.tokenOut"] },
+        },
+      },
+    };
+    defJson.domain = "protocol";
+    defJson.programs = [fastProg];
+    writeFileSync(defFile, JSON.stringify(defJson, null, 2) + "\n");
+    const famInfo = discoverAdaptedSelectorFamilies(venuesRoot)[0]!;
+    const famDef = loadFamilyDefinitionFromDisk(famInfo);
+    const progEntry = selectExecutionPrograms(famDef)[0]!;
+
+    const REBASE_TOKEN = "0x35fa164735182de50811e8e2e824cfb9b6118ac2";
+    const DONOR_POOL = "0x0000000000000000000000000000000000007777";
+    const TX_FROM = "0x000000000000000000000000000000000000e300";
+    const edge: SqlPriceEdge = {
+      chainId: 1,
+      candidateInstanceKey: "edge-rebase-5a",
+      selector: fam.selector,
+      poolAddress: POOL_A,
+      poolNamespace: null,
+      poolId: null,
+      tokenIn: REBASE_TOKEN,
+      tokenOut: WETH,
+      tokenInId: null,
+      tokenOutId: null,
+    };
+    const otherPoolEdge: SqlPriceEdge = {
+      ...edge,
+      candidateInstanceKey: "edge-donor-pool",
+      poolAddress: DONOR_POOL,
+      tokenIn: USDC,
+      tokenOut: REBASE_TOKEN,
+    };
+
+    const simPayloads: any[] = [];
+    const amountIn = 1_000_000n;
+    const fundedInMinus1Wei = 999_999n;
+    const expectedScaledOut = (5_000_000n * fundedInMinus1Wei) / amountIn;
+    const rpcSend = async (method: string, params: readonly unknown[]) => {
+      if (method === "eth_getStorageAt") return toBeHex(0n, 32);
+      if (method === "eth_call") return toBeHex(0n, 32);
+      if (method === "debug_traceCall") return {}; // Force NodeInputFunding unsupported balance layout
+      if (method === "eth_simulateV1") {
+        const req = params[0] as { blockStateCalls: Array<{ calls: Array<{ from: string; to: string; data: string }> }> };
+        const calls = req.blockStateCalls[0]!.calls;
+        simPayloads.push(calls);
+        // Donor probe from TX_FROM -> insufficient balance (0 delta)
+        if (calls.length === 3 && calls[1]!.from.toLowerCase() === TX_FROM) {
+          return [{ calls: [{ status: "0x1", returnData: toBeHex(0n, 32) }, { status: "0x0", returnData: "0x" }, { status: "0x1", returnData: toBeHex(0n, 32) }] }];
+        }
+        // Donor probe from DONOR_POOL -> rebasing 1-wei rounded transfer succeeds
+        if (calls.length === 3 && calls[1]!.from.toLowerCase() === DONOR_POOL) {
+          return [{ calls: [{ status: "0x1", returnData: toBeHex(0n, 32) }, { status: "0x1", returnData: toBeHex(1n, 32) }, { status: "0x1", returnData: toBeHex(fundedInMinus1Wei, 32) }] }];
+        }
+        // Actual 5A execution with prefix transfer call + pre/bot/post
+        if (calls.length === 4) {
+          return [{
+            calls: [
+              { status: "0x1", returnData: toBeHex(1n, 32) },
+              { status: "0x1", returnData: toBeHex(0n, 32) },
+              { status: "0x1", returnData: "0x" },
+              { status: "0x1", returnData: toBeHex(expectedScaledOut - 1n, 32) },
+            ],
+          }];
+        }
+      }
+      throw new Error(`unexpected rpc ${method}`);
+    };
+
+    const txHash = "0x" + "f".repeat(64);
+    const parentHash = "0x" + "e".repeat(64);
+    const res = await tryZeroAnvil5AReplay({
+      witnessInput: {
+        family: famInfo,
+        definition: famDef,
+        programEntry: progEntry,
+        programId: "p1",
+        edge,
+        allEdges: [edge, otherPoolEdge],
+        continuation: {
+          source: { number: 26579699, hash: parentHash, generation: 1 },
+          maxInputPathHops: 4,
+          referenceWethInput: 20_000_000_000_000_000n,
+          entryTokens: new Set([WETH]),
+          quotedRows: new Map(),
+          rowStatusByEdgeId: new Map(),
+          disabledEdgeIds: new Set(),
+          simRejectPools: new Set(),
+          startupObservations: new Map(),
+        },
+        witnessExample: {
+          txHash,
+          callPath: "",
+          amountPayerInRaw: amountIn.toString(),
+          amountReceivedOutRaw: "5000000",
+        },
+        executor: "0x000000000000000000000000000000000000e100",
+        transactionOrigin: "0x000000000000000000000000000000000000e200",
+      },
+      txHash,
+      rpc: {} as any,
+      botCode: { code: "0x6000" },
+      fundingCache: undefined,
+      fetchTx: async () => ({
+        hash: txHash,
+        from: TX_FROM,
+        to: POOL_A,
+        data: "0x",
+        value: 0n,
+        nonce: 1,
+        blockNumber: 26579700,
+        blockHash: "0x" + "a".repeat(64),
+      }),
+      fetchReceipt: async () => ({
+        status: 1,
+        blockNumber: 26579700,
+        blockHash: "0x" + "a".repeat(64),
+        index: 0,
+        logs: [],
+      }),
+      fetchBlockByNumber: async () => ({
+        parentHash,
+        timestamp: "0x67000000",
+        gasLimit: "0x1c9c380",
+        baseFeePerGas: "0x3b9aca00",
+      }),
+      resolveIdentity: async () => undefined,
+      rpcSend,
+    });
+    assert.deepEqual(res, {
+      passed: true,
+      witnessTxHash: txHash,
+      preStateExactMatch: true,
+      postVictimBackrunOk: false,
+    });
+    assert.equal(simPayloads.length, 3, "must probe tx.from, then DONOR_POOL, then execute 4-call prefixed 5A simulation");
+    assert.equal(simPayloads[2]![0]!.from.toLowerCase(), DONOR_POOL);
+  } finally {
+    if (prevDisable === undefined) delete process.env.MEV_ACCEPTANCE_DISABLE_ZERO_ANVIL_5A;
+    else process.env.MEV_ACCEPTANCE_DISABLE_ZERO_ANVIL_5A = prevDisable;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Gate 3 Gap 2: partitionProgramEdgesIntoVerificationBranches verifies all direction branches of one program", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gate3-gap2-branches-"));
+  try {
+    const venuesRoot = join(dir, "venues");
+    const accFail = join(dir, "acc-fail");
+    const accPass = join(dir, "acc-pass");
+    const fam = writeSyntheticFamily(venuesRoot, SIG_1, { enabled: true, programIds: ["p0"] });
+    const famDir = join(venuesRoot, `selector-${fam.selector.slice(2)}-family`);
+    const defPath = join(famDir, `selector-${fam.selector.slice(2)}.json`);
+    const defJson = JSON.parse(readFileSync(defPath, "utf8")) as Record<string, any>;
+    // Reuse 2 valid independentIdentity entries so partitioner splits ascending vs descending directions
+    const realV3Def = JSON.parse(
+      readFileSync(
+        fileURLToPath(new URL("../venues/selector-native/selector-128acb08-family/selector-128acb08.json", import.meta.url)),
+        "utf8",
+      ),
+    ) as { programs: Array<Record<string, unknown>> };
+    const realIdentities = realV3Def.programs.filter((p) => p.type === "independentIdentity");
+    assert.equal(realIdentities.length, 2);
+    defJson.programs = [...realIdentities, ...defJson.programs];
+    writeFileSync(defPath, JSON.stringify(defJson, null, 2) + "\n");
+    const famInfo = discoverAdaptedSelectorFamilies(venuesRoot)[0]!;
+    const famDef = loadFamilyDefinitionFromDisk(famInfo);
+    const execEntry = selectExecutionPrograms(famDef)[0]!;
+    const p0Key = execEntry.programKey;
+
+    const eAsc: SqlPriceEdge = { ...makeEdge("e-asc", SEL_1, POOL_A), tokenIn: USDC, tokenOut: WETH };
+    const eDesc: SqlPriceEdge = { ...makeEdge("e-desc", SEL_1, POOL_A), tokenIn: WETH, tokenOut: USDC };
+    const eNat: SqlPriceEdge = {
+      ...makeEdge("e-nat", SEL_1, POOL_B),
+      tokenIn: "0x0000000000000000000000000000000000000000",
+      tokenOut: WETH,
+    };
+
+    const parts = partitionProgramEdgesIntoVerificationBranches(famDef, execEntry, [eAsc, eDesc, eNat]);
+    assert.deepEqual(
+      parts.map((p) => p.branchId),
+      ["erc20->erc20:asc", "erc20->erc20:desc", "nat->erc20:asc"],
+    );
+
+    const txCounts = new Map<string, PhysicalSelectorCensusEntry>([[SEL_1, makeCensus(10, 10)]]);
+    // 1. Failing second branch (eDesc) must FAIL the entire program & family!
+    const failRes = await runUnifiedProtocolAcceptance({
+      venuesRoot,
+      acceptanceRoot: accFail,
+      currentHead: 22_000_000,
+      tableProvider: buildMockProvider({
+        anchorBlock: 22_000_000,
+        edges: [eAsc, eDesc],
+        quotedProgramKeyByEdgeId: new Map([
+          ["e-asc", p0Key],
+          ["e-desc", p0Key],
+        ]),
+        txCountsBySelector: txCounts,
+      }),
+      prefixReplayer: async ({ edge }) =>
+        edge.candidateInstanceKey === "e-asc"
+          ? { passed: true, witnessTxHash: `0x${"1".repeat(64)}`, preStateExactMatch: true, postVictimBackrunOk: false }
+          : { passed: false, witnessTxHash: `0x${"2".repeat(64)}`, preStateExactMatch: false, postVictimBackrunOk: false, failureReason: "bad reverse dir" },
+    });
+    assert.equal(failRes.receipt.families[SEL_1]?.status, "FAIL");
+    assert.equal(failRes.receipt.families[SEL_1]?.programs[0]?.backrunReplayOk, false);
+    assert.match(failRes.receipt.families[SEL_1]?.programs[0]?.failureReason ?? "", /branch \[erc20->erc20:desc\] bad reverse dir/);
+
+    // 2. Both branches pass -> cached with verifiedBranchIds; unchanged rerun skips replay; new branch triggers re-replay!
+    let calls = 0;
+    const passProvider = buildMockProvider({
+      anchorBlock: 22_000_000,
+      edges: [eAsc, eDesc],
+      quotedProgramKeyByEdgeId: new Map([
+        ["e-asc", p0Key],
+        ["e-desc", p0Key],
+      ]),
+      txCountsBySelector: txCounts,
+    });
+    const okReplayer: PrefixReplayerFn = async () => {
+      calls++;
+      return { passed: true, witnessTxHash: `0x${"3".repeat(64)}`, preStateExactMatch: true, postVictimBackrunOk: false };
+    };
+    const passRes = await runUnifiedProtocolAcceptance({
+      venuesRoot,
+      acceptanceRoot: accPass,
+      currentHead: 22_000_000,
+      tableProvider: passProvider,
+      prefixReplayer: okReplayer,
+    });
+    assert.equal(passRes.receipt.families[SEL_1]?.status, "PASS");
+    assert.equal(calls, 2, "must verify both asc and desc branches");
+
+    await runUnifiedProtocolAcceptance({
+      venuesRoot,
+      acceptanceRoot: accPass,
+      currentHead: 22_000_010,
+      tableProvider: passProvider,
+      prefixReplayer: okReplayer,
+    });
+    assert.equal(calls, 2, "cached verifiedBranchIds covers both branches -> 0 replays");
+
+    // Introduce 3rd branch (nat->erc20:asc) -> missing from cached verifiedBranchIds -> must replay!
+    await runUnifiedProtocolAcceptance({
+      venuesRoot,
+      acceptanceRoot: accPass,
+      currentHead: 22_000_010,
+      tableProvider: buildMockProvider({
+        anchorBlock: 22_000_000,
+        edges: [eAsc, eDesc, eNat],
+        quotedProgramKeyByEdgeId: new Map([
+          ["e-asc", p0Key],
+          ["e-desc", p0Key],
+          ["e-nat", p0Key],
+        ]),
+        txCountsBySelector: txCounts,
+      }),
+      prefixReplayer: okReplayer,
+    });
+    assert.equal(calls, 5, "new untested branch invalidates branch cache coverage and verifies all 3 branches");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Gate 3 Gap 3: 0-quoted program is challenged when unquoted non-excluded gap edges exist", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gate3-gap3-zero-hit-"));
+  try {
+    const venuesRoot = join(dir, "venues");
+    const fam = writeSyntheticFamily(venuesRoot, SIG_1, { enabled: true, programIds: ["q0", "q1"] });
+    const q0Key = fam.programKeysById.get("q0")!;
+    const edges = Array.from({ length: 10 }, (_, i) => makeEdge(`e-${i}`, SEL_1, POOL_A));
+    const quoted9 = new Map(Array.from({ length: 9 }, (_, i) => [`e-${i}`, q0Key] as const));
+    const txCounts = new Map<string, PhysicalSelectorCensusEntry>([[SEL_1, makeCensus(10, 10)]]);
+
+    // Case A: q0 passes 9/10 (90% >= 85%), e-9 is an unquoted non-excluded gap edge, and q1 fails on e-9 -> MUST FAIL!
+    const failRes = await runUnifiedProtocolAcceptance({
+      venuesRoot,
+      acceptanceRoot: join(dir, "acc-fail"),
+      currentHead: 22_000_000,
+      tableProvider: buildMockProvider({
+        anchorBlock: 22_000_000,
+        edges,
+        quotedProgramKeyByEdgeId: quoted9,
+        txCountsBySelector: txCounts,
+      }),
+      prefixReplayer: async ({ programId }) =>
+        programId === "q0"
+          ? { passed: true, witnessTxHash: `0x${"4".repeat(64)}`, preStateExactMatch: true, postVictimBackrunOk: false }
+          : { passed: false, witnessTxHash: `0x${"5".repeat(64)}`, preStateExactMatch: false, postVictimBackrunOk: false, failureReason: "broken variant q1" },
+    });
+    assert.equal(failRes.receipt.families[SEL_1]?.status, "FAIL");
+    const q1FailRec = failRes.receipt.families[SEL_1]?.programs.find((p) => p.programId === "q1");
+    assert.equal(q1FailRec?.quotedEdges, 0);
+    assert.equal(q1FailRec?.backrunReplayOk, false);
+    assert.equal(q1FailRec?.standbyZeroHit, false);
+    assert.match(q1FailRec?.failureReason ?? "", /zero-hit program q1 failed witness verification/);
+    assert.ok(
+      failRes.receipt.families[SEL_1]?.failureReasons.some((r) => /Rule 3 FAIL: zero-hit program q1 failed witness verification/.test(r)),
+    );
+
+    // Case B: q1 passes challenge on gap edge e-9 -> standbyZeroHit=true, backrunReplayOk=true, family PASS!
+    const passRes = await runUnifiedProtocolAcceptance({
+      venuesRoot,
+      acceptanceRoot: join(dir, "acc-pass"),
+      currentHead: 22_000_000,
+      tableProvider: buildMockProvider({
+        anchorBlock: 22_000_000,
+        edges,
+        quotedProgramKeyByEdgeId: quoted9,
+        txCountsBySelector: txCounts,
+      }),
+      prefixReplayer: async ({ programId }) => ({
+        passed: true,
+        witnessTxHash: `0x${(programId === "q0" ? "6" : "7").repeat(64)}`,
+        preStateExactMatch: true,
+        postVictimBackrunOk: false,
+      }),
+    });
+    assert.equal(passRes.receipt.families[SEL_1]?.status, "PASS");
+    const q1PassRec = passRes.receipt.families[SEL_1]?.programs.find((p) => p.programId === "q1");
+    assert.equal(q1PassRec?.quotedEdges, 0);
+    assert.equal(q1PassRec?.backrunReplayOk, true);
+    assert.equal(q1PassRec?.standbyZeroHit, true);
+
+    // Case C: e-9 is objectively excluded -> 0 unquoted gap edges -> q1 stays pure standby (no replay call)!
+    let replayPrograms: string[] = [];
+    const standbyRes = await runUnifiedProtocolAcceptance({
+      venuesRoot,
+      acceptanceRoot: join(dir, "acc-standby"),
+      currentHead: 22_000_000,
+      tableProvider: buildMockProvider({
+        anchorBlock: 22_000_000,
+        edges,
+        quotedProgramKeyByEdgeId: quoted9,
+        txCountsBySelector: txCounts,
+        excludedEdges: new Set(["e-9"]),
+      }),
+      prefixReplayer: async ({ programId }) => {
+        replayPrograms.push(programId);
+        return { passed: true, witnessTxHash: `0x${"8".repeat(64)}`, preStateExactMatch: true, postVictimBackrunOk: false };
+      },
+    });
+    assert.equal(standbyRes.receipt.families[SEL_1]?.status, "PASS");
+    assert.deepEqual(replayPrograms, ["q0"]);
+    const q1Standby = standbyRes.receipt.families[SEL_1]?.programs.find((p) => p.programId === "q1");
+    assert.equal(q1Standby?.standbyZeroHit, true);
+    assert.equal(q1Standby?.backrunReplayOk, false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
