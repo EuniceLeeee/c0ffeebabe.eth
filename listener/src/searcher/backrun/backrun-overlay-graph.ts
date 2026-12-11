@@ -6,7 +6,6 @@ import {
   type RawTokenRate,
 } from "../blockscan-amount-reference.js";
 import {
-  effectiveRestoredPoolOrigins,
   visitEffectiveEnumerationQuotes,
   type EffectiveEnumerationPricing,
 } from "../blockscan-effective-mid.js";
@@ -328,9 +327,9 @@ export class BackrunOverlayGraph {
         ...(variantId ? { variantId } : {}),
       }));
     });
-    // Untouched edges keep only a historical ranking hint after each block; the
-    // production scanner merges those back into its search screen, and so must
-    // the backrun search, or it would only see the few edges re-quoted this block.
+    // Untouched and restored edges keep historical ranking hints inside the shared
+    // production screen (`createBlockScanHistoricalScreen`); consuming only that
+    // shared screen guarantees BlockScan and backrun see identical quote sets.
     let historical = 0;
     const screen = createBlockScanHistoricalScreen(pricing.effectiveMids, pricing.graph.edges, current);
     if (screen) {
@@ -339,35 +338,6 @@ export class BackrunOverlayGraph {
         if (!q || quotes.has(id) || q.quoteAmountIn <= 0n || q.quoteAmountOut <= 0n) continue;
         quotes.set(id, Object.freeze({ amountIn: q.quoteAmountIn, amountOut: q.quoteAmountOut, historical: true as const }));
         historical++;
-      }
-    }
-    const restoredOrigins = pricing.effectiveMids
-      ? effectiveRestoredPoolOrigins(pricing.effectiveMids, pricing.graph.edges)
-      : undefined;
-    if (restoredOrigins) {
-      for (const [id, originRow] of restoredOrigins) {
-        if (quotes.has(id)) continue;
-        const curRow = rows?.get(id);
-        if (curRow && curRow.status !== "missing-valuation") continue;
-        if (
-          originRow.status === "quoted" &&
-          typeof originRow.amountIn === "bigint" &&
-          originRow.amountIn > 0n &&
-          typeof originRow.amountOut === "bigint" &&
-          originRow.amountOut > 0n
-        ) {
-          const variantId = originRow.executionVerification?.variantId;
-          quotes.set(
-            id,
-            Object.freeze({
-              amountIn: originRow.amountIn,
-              amountOut: originRow.amountOut,
-              ...(variantId ? { variantId } : {}),
-              historical: true as const,
-            }),
-          );
-          historical++;
-        }
       }
     }
     this.historicalQuoteCount = historical;

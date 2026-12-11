@@ -54,10 +54,17 @@ import {
   bindVerifiedSqlNativePoolRestore,
   buildEffectiveMids,
   countEffectiveUsableQuotes,
+  effectiveEnumerationMids,
   exportEffectiveMidReplayState,
   restoreEffectiveMidReplayState,
   type EffectiveMidRow,
 } from "../blockscan-effective-mid.js";
+import {
+  createBlockScanHistoricalScreen,
+  detectProductionBlockScanOpportunities,
+} from "../detector/blockscan-scanner-production.js";
+import type { AdapterRuntimeSnapshot } from "../adapter-runtime-coordinator.js";
+import { createVerifiedGraphView, exactSetHash } from "../venues/blockscan-state-capability.js";
 import { BlockScanSimRejectCache } from "../blockscan-sim-reject-cache.js";
 import {
   createBlockScanStartupExecutionPreflight,
@@ -2547,6 +2554,241 @@ test("BackrunOverlayGraph.applyPricing immediately hydrates same-block restoredP
   assert.equal(overlay.getQuote("fund-A")?.historical, true);
   assert.equal(overlay.getQuote("fund-B")?.historical, true);
   assert.equal(overlay.getQuote("market")?.historical, undefined);
+});
+
+test("createBlockScanHistoricalScreen and detectProductionBlockScanOpportunities share restoredPoolOrigins with BackrunOverlayGraph at restore snapshots", async () => {
+  const mkEdge = (id: string, tokenIn: string, tokenOut: string, target: string): TokenEdge =>
+    Object.freeze({
+      canonicalEdgeId: id as TokenEdge["canonicalEdgeId"],
+      instanceKey: target,
+      tokenIn,
+      tokenOut,
+      target,
+      adapterId: "fixture",
+      slotKind: "swap",
+      edgeKind: "swap",
+      leavesStandingPosition: false,
+      executionVerification: "startup-simulation",
+    });
+  const rawEdges = Object.freeze([
+    mkEdge("fund-A", WETH, USDC, POOL_A),
+    mkEdge("fund-B", WETH, DAI, POOL_B),
+    mkEdge("market", USDC, DAI, P1),
+    mkEdge("close", DAI, WETH, P2),
+  ]);
+  const verifiedGraph = createVerifiedGraphView({
+    id: "restore-parity-graph",
+    edges: rawEdges,
+    sourceBlock: 102,
+    sourceBlockHash: `0x${(102).toString(16).padStart(64, "0")}`,
+    generation: 3,
+    completenessWatermark: 102,
+    perSourceCoverage: [{
+      familyId: "fixture",
+      sourceId: "fixture",
+      sourceFingerprint: "fixture-v1",
+      completeThroughBlock: 102,
+      completeThroughHash: `0x${(102).toString(16).padStart(64, "0")}`,
+    }],
+  });
+  const edges = verifiedGraph.edges;
+  const graphEdges = edges;
+  const ids = (e: TokenEdge) => String(e.canonicalEdgeId);
+  const sim = Object.assign(
+    async (q: StartupNodeInvocation) => {
+      let amt = q.amount;
+      const receipts = [{ hop: -1, amountIn: amt, amountSpent: amt, amountOut: amt }];
+      q.legs.forEach((_leg, i) => {
+        const nextAmt = amt * 2n;
+        receipts.push({ hop: i, amountIn: amt, amountSpent: amt, amountOut: nextAmt });
+        amt = nextAmt;
+      });
+      return {
+        kind: "success" as const,
+        receipts,
+        returnData: "0x",
+        gasUsed: 1n,
+        targetBlock: q.source.number + 1,
+        scriptHash: `0x${"4".repeat(64)}`,
+        inputFundingMode: "native-prefix" as const,
+        simulationMs: 1,
+        nodeQueueMs: 0,
+      };
+    },
+    { stats: () => ({ requests: 0, retries: 0, simulations: 0, headers: 1, maxCuIn1000Ms: 1 }) },
+  ) as StartupNodeSimulation;
+  const pre = createBlockScanStartupExecutionPreflight({
+    executor: EXECUTOR,
+    transactionOrigin: OWNER,
+    simRejects: new BlockScanSimRejectCache(),
+    concurrency: 1,
+    simulateStandalone: sim,
+  });
+  const sessionFor = () =>
+    ({
+      executionVariantIds: (e: TokenEdge) => ["v" + ids(e)],
+      confirmExecutionVariant() {},
+      buildRuntimeAmountLeg: ({ edge: e }: { edge: TokenEdge }) => ({
+        program: "0x0" + (edges.indexOf(e) + 1),
+      }),
+    }) as unknown as StrictProductionRuntimeSession;
+  const buildSnap = (n: number, prev: Awaited<ReturnType<typeof buildEffectiveMids>> | undefined, choose?: string[]) => {
+    const hash = `0x${n.toString(16).padStart(64, "0")}`;
+    return buildEffectiveMids({
+      pricing: {
+        sourceBlock: n,
+        sourceBlockHash: hash,
+        generation: n - 99,
+        graph: { edges },
+        mids: new Map(),
+        coverage: { resolvedEdgeKeys: [] },
+        pricingStateKeyByEdgeKey: new Map(edges.map((e) => [ids(e), ids(e)])),
+      },
+      previous: prev,
+      touchedStateKeys: prev ? new Set(choose ?? []) : undefined,
+      ...(choose ? { poolPriceRefreshPlan: { shouldRefresh: (e) => choose.includes(ids(e)) } } : {}),
+      weth: WETH,
+      fixedWethInput: 100n,
+      maxInputPathHops: 4,
+      gasCostWei: null,
+      enumerationSpreadBps: 0,
+      concurrency: 1,
+      control: {},
+      disabledEdgeIds: new Set(),
+      quote: async (q) => {
+        const r = await pre.quoteEffective({ ...q, edges, prepareQuote: async () => {}, sessionFor });
+        assert(r);
+        return r;
+      },
+    });
+  };
+
+  const b100 = await buildSnap(100, undefined);
+  const b101 = await buildSnap(101, b100, []);
+  const b102 = await buildSnap(102, b101, ["market"]);
+  const exported = structuredClone(exportEffectiveMidReplayState(b102)!);
+  const disk = structuredClone(b102);
+  restoreEffectiveMidReplayState(disk, exported, graphEdges, WETH);
+  const owns = (e: TokenEdge, v: string) => v === "v" + ids(e);
+  assert.equal(bindVerifiedSqlNativePoolRestore(disk, graphEdges, disk.source, owns), 4);
+  const pricingSnap = {
+    generation: disk.source.generation,
+    sourceBlock: disk.source.number,
+    sourceBlockHash: disk.source.hash,
+    graph: verifiedGraph,
+    mids: new Map(),
+    effectiveMids: disk,
+    rawMidSource: disk.source,
+    coverageByReadKey: new Map(),
+    coverageByEdgeKey: new Map(
+      graphEdges.map((e) => [
+        ids(e),
+        { status: "rejected" as const, reason: "missing-valuation" },
+      ]),
+    ),
+    freshnessByReadKey: new Map(),
+    stateByStateKey: new Map(),
+    resolvedFamilyIds: ["fixture"],
+    incompleteFamilyIds: [],
+    coverage: {
+      expectedStateKeys: [],
+      resolvedStateKeys: [],
+      unresolvedStateKeys: [],
+      expectedReadKeys: [],
+      resolvedReadKeys: [],
+      unresolvedReadKeys: [],
+      expectedEdgeKeys: graphEdges.map(ids),
+      resolvedEdgeKeys: [],
+      unresolvedEdgeKeys: [],
+      unavailableEdgeKeys: graphEdges.map(ids),
+      expectedStateKeyHash: exactSetHash([]),
+      resolvedStateKeyHash: exactSetHash([]),
+      unresolvedStateKeyHash: exactSetHash([]),
+      expectedReadKeyHash: exactSetHash([]),
+      resolvedReadKeyHash: exactSetHash([]),
+      unresolvedReadKeyHash: exactSetHash([]),
+      expectedEdgeKeyHash: exactSetHash(graphEdges.map(ids)),
+      resolvedEdgeKeyHash: exactSetHash([]),
+      unresolvedEdgeKeyHash: exactSetHash([]),
+      unavailableEdgeKeyHash: exactSetHash(graphEdges.map(ids)),
+    },
+    laneTelemetry: [],
+  } as unknown as BlockScanStateSnapshot;
+
+  // 1. Backrun overlay consumes only the shared screen and sees all 4 restored edges.
+  const overlay = new BackrunOverlayGraph({ hopTokensPerStep: 0 });
+  overlay.applyPricing(pricingSnap);
+  const overlayQuotes = new Map<string, readonly [bigint, bigint]>();
+  for (const e of graphEdges) {
+    const q = overlay.getQuote(ids(e));
+    if (q) overlayQuotes.set(ids(e), [q.amountIn, q.amountOut]);
+  }
+  assert.equal(overlayQuotes.size, 4);
+
+  // 2. Shared screen builder directly produces the exact same 4 quotes.
+  const current = effectiveEnumerationMids(pricingSnap);
+  assert.deepEqual([...current.keys()], []);
+  const sharedScreen = createBlockScanHistoricalScreen(disk, graphEdges, current);
+  assert(sharedScreen, "createBlockScanHistoricalScreen must hydrate restored origins");
+  const screenQuotes = new Map<string, readonly [bigint, bigint]>();
+  for (const [id, q] of sharedScreen.mids) screenQuotes.set(id, [q.quoteAmountIn, q.quoteAmountOut]);
+  assert.deepEqual(screenQuotes, overlayQuotes);
+
+  // 3. BlockScan production scanner (detectProductionBlockScanOpportunities) sees the exact same quote set and closes fund-A -> market -> close!
+  const emptyHash = exactSetHash([]);
+  const runtime: AdapterRuntimeSnapshot = {
+    completeness: "complete",
+    generation: disk.source.generation,
+    sourceBlock: disk.source.number,
+    sourceBlockHash: disk.source.hash,
+    graph: verifiedGraph,
+    pricing: pricingSnap,
+    funding: {
+      generation: disk.source.generation,
+      sourceBlock: disk.source.number,
+      sourceBlockHash: disk.source.hash,
+      coverage: {
+        expectedKeys: [],
+        resolvedKeys: [],
+        unresolvedKeys: [],
+        expectedHash: emptyHash,
+        resolvedHash: emptyHash,
+        unresolvedHash: emptyHash,
+      },
+      coverageByFundingId: new Map(),
+      freshnessByFundingId: new Map(),
+      sources: new Map(),
+      borrowable: () => 0n,
+      source: () => null,
+    },
+  };
+  const cfg = {
+    maxHops: 4,
+    minSpreadBps: 10,
+    maxCandidates: 20,
+    budgetMs: 5_000,
+    pricedTokens: new Map([[WETH, { maxBorrow: 10_000n * E18 }]]),
+  };
+  const blockScanResult = detectProductionBlockScanOpportunities({
+    runtime,
+    swapTouched: null,
+    cfg,
+    allowHistoricalRankingHints: true,
+  });
+  assert.deepEqual(
+    new Set(blockScanResult.historicalRankingEdgeIds),
+    new Set(graphEdges.map(ids)),
+    "BlockScan production scanner must retain all restoredPoolOrigins as historical hints at the restore block",
+  );
+  assert.equal(blockScanResult.enumeration.quotedDirections, overlay.quotedEdgeCount);
+  assert.equal(blockScanResult.selection.notIncludedEdgeIds?.length ?? 0, 0);
+  const expectedCycleIds = [ids(graphEdges[0]!), ids(graphEdges[2]!), ids(graphEdges[3]!)].join(",");
+  assert(
+    blockScanResult.opportunities.some(
+      (opp) => opp.seedEdges.map(ids).join(",") === expectedCycleIds,
+    ),
+    "BlockScan must find the cycle spanning restoredPoolOrigins + current quote at restore block",
+  );
 });
 
 test("BackrunRouteCompilerImpl injects live creditRuntimeRate and bypasses legCache for credit legs", () => {
