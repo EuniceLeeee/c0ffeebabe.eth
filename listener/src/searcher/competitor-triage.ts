@@ -106,7 +106,13 @@ export interface CompetitorProfitMetrics {
   readonly ethWethGrossWei: bigint;
   readonly coinbaseInternalBribeWei: bigint;
   readonly erc20Deltas: ReadonlyMap<string, bigint>;
+  readonly erc20GrossIn: ReadonlyMap<string, bigint>;
   readonly profitMode: "ETH_WETH" | "TOKEN_RETAINED_OR_MIXED";
+}
+
+export function relativeErc20DustToleranceWei(grossInWei: bigint): bigint {
+  const ppm = grossInWei > 0n ? grossInWei / 1_000_000n : 0n;
+  return ppm > DUST_WEI ? ppm : DUST_WEI;
 }
 
 export type NonAtomicExclusionReason = "EXCLUDED_INVENTORY_SPEND" | "EXCLUDED_SANDWICH";
@@ -572,6 +578,7 @@ export function computeEthWethGrossProfit(input: {
   const actors = actorSet(input.txFrom, input.txTo);
   const miner = input.blockMiner.toLowerCase();
   const erc20Deltas = new Map<string, bigint>();
+  const erc20GrossIn = new Map<string, bigint>();
   let wethDelta = 0n;
   let nativeDelta = 0n;
   let coinbaseInternalBribeWei = 0n;
@@ -592,6 +599,9 @@ export function computeEthWethGrossProfit(input: {
       wethDelta += signed;
     } else {
       erc20Deltas.set(token, (erc20Deltas.get(token) ?? 0n) + signed);
+      if (toIn) {
+        erc20GrossIn.set(token, (erc20GrossIn.get(token) ?? 0n) + amount);
+      }
     }
   }
 
@@ -644,6 +654,7 @@ export function computeEthWethGrossProfit(input: {
     ethWethGrossWei: wethDelta + nativeDelta,
     coinbaseInternalBribeWei,
     erc20Deltas,
+    erc20GrossIn,
     profitMode: hasPositiveNonWeth ? "TOKEN_RETAINED_OR_MIXED" : "ETH_WETH",
   });
 }
@@ -665,7 +676,8 @@ export function classifyCompetitorNonAtomic(input: {
 }): NonAtomicCheckResult {
   const profit = computeEthWethGrossProfit(input);
   for (const [token, delta] of profit.erc20Deltas) {
-    if (delta < -DUST_WEI) {
+    const dustTol = relativeErc20DustToleranceWei(profit.erc20GrossIn.get(token) ?? 0n);
+    if (delta < -dustTol) {
       return Object.freeze({
         excluded: true,
         reason: "EXCLUDED_INVENTORY_SPEND",

@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { ethers } from "ethers";
 import { ADDR } from "../../shared/constants/addresses.js";
 import { recordAlchemyWsEvent } from "../../shared/state/alchemy-rpc-meter.js";
+import type { ObservedTxJournalEvent } from "./observed-orderflow-journal.js";
 import {
   parseHexQuantity,
   scrubBackrunSecrets,
@@ -1020,6 +1021,7 @@ export interface PublicMempoolWsCollectorOptions {
   readonly maxFetchQueueSize?: number;
   readonly maxDispatchQueueSize?: number;
   readonly maxSeenHashes?: number;
+  readonly onOrderflowObserved?: (ev: ObservedTxJournalEvent) => void;
   readonly onLog?: (level: "info" | "warn" | "error", msg: string) => void;
 }
 
@@ -1574,6 +1576,13 @@ export class PublicMempoolWsCollector implements BackrunCollector {
     if (this.opts.admissionFilter) {
       const decision = this.opts.admissionFilter.evaluate(ev);
       if (!decision.admitted) {
+        this.opts.onOrderflowObserved?.({
+          kind: "tx_filtered_drop",
+          source: "public-mempool",
+          dropReason: decision.reason === "no_target" ? "no_target" : "unmatched_address",
+          txHash: ev.hash,
+          seenAtMs: ev.receivedAtMs,
+        });
         return false;
       }
     }
@@ -1601,6 +1610,13 @@ export class PublicMempoolWsCollector implements BackrunCollector {
 
     if (this.requireRawSignedTx && !finalEv.rawSignedTx) {
       this.rawSerializeFailedDropped++;
+      this.opts.onOrderflowObserved?.({
+        kind: "tx_filtered_drop",
+        source: "public-mempool",
+        dropReason: "raw_serialize_failed",
+        txHash: ev.hash,
+        seenAtMs: ev.receivedAtMs,
+      });
       return false;
     }
 
@@ -1610,8 +1626,17 @@ export class PublicMempoolWsCollector implements BackrunCollector {
 
   private enqueueForDispatch(ev: BackrunPendingTxEvent): void {
     while (this.dispatchQueue.length >= this.maxDispatchQueueSize) {
-      this.dispatchQueue.shift();
+      const evicted = this.dispatchQueue.shift();
       this.queueDroppedOldest++;
+      if (evicted) {
+        this.opts.onOrderflowObserved?.({
+          kind: "tx_filtered_drop",
+          source: "public-mempool",
+          dropReason: "queue_dropped",
+          txHash: evicted.hash,
+          seenAtMs: Date.now(),
+        });
+      }
     }
     this.dispatchQueue.push(ev);
     if (!this.dispatchPaused) {
@@ -1633,6 +1658,12 @@ export class PublicMempoolWsCollector implements BackrunCollector {
     while (this.dispatchQueue.length > 0 && !this.stopped && !this.dispatchPaused) {
       const ev = this.dispatchQueue.shift()!;
       this.admittedDispatched++;
+      this.opts.onOrderflowObserved?.({
+        kind: "tx_admitted",
+        source: "public-mempool",
+        txHash: ev.hash,
+        seenAtMs: ev.receivedAtMs,
+      });
       for (const handler of this.handlers) {
         try {
           handler(ev);

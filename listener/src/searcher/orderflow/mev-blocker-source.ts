@@ -6,6 +6,7 @@ import {
   type BackrunCollector,
   type BackrunPendingTxEvent,
 } from "../backrun/types.js";
+import type { ObservedTxJournalEvent } from "./observed-orderflow-journal.js";
 
 export const DEFAULT_MEV_BLOCKER_WS_URL = "wss://searchers.mevblocker.io";
 export const ALLOWED_MEV_BLOCKER_HOSTS: ReadonlySet<string> = new Set([
@@ -61,6 +62,7 @@ export interface MevBlockerWsClientOptions {
   readonly reconnectMaxMs?: number;
   readonly rpcTimeoutMs?: number;
   readonly minContractGas?: bigint;
+  readonly onOrderflowObserved?: (ev: ObservedTxJournalEvent) => void;
   readonly onLog?: (level: "info" | "warn" | "error", msg: string) => void;
 }
 
@@ -390,9 +392,22 @@ export class MevBlockerWsCollector implements BackrunCollector {
     const minGas = this.opts.minContractGas ?? MIN_CONTRACT_TX_GAS;
     if (!to || data.length < 10 || gasBig < minGas) {
       this.staticFilteredDropped++;
+      this.opts.onOrderflowObserved?.({
+        kind: "tx_filtered_drop",
+        source: "mev-blocker",
+        dropReason: "static_gas_filtered",
+        txHash: hash,
+        seenAtMs: ev.receivedAtMs,
+      });
       return;
     }
 
+    this.opts.onOrderflowObserved?.({
+      kind: "tx_admitted",
+      source: "mev-blocker",
+      txHash: hash,
+      seenAtMs: ev.receivedAtMs,
+    });
     for (const handler of this.handlers) {
       try {
         handler(ev);

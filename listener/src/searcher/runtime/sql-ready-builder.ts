@@ -40,6 +40,8 @@ export interface ReadyPoolEntry {
   readonly fromBlock: number;
   readonly toBlock: number;
   readonly seedStateDir?: string;
+  readonly acceptanceDir?: string | null;
+  readonly orderflowWindowPath?: string | null;
 }
 
 export type TxReadyResolutionStatus =

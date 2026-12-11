@@ -7,6 +7,10 @@ import {
 import { resolveProfitMode } from "../../shared/profit-mode.js";
 import { MevBlockerExecutor } from "../execution/mev-blocker-channel.js";
 import { MevBlockerWsCollector } from "../orderflow/mev-blocker-source.js";
+import {
+  ObservedOrderflowJournal,
+  resolveOrderflowJournalDirFromContinuationDir,
+} from "../orderflow/observed-orderflow-journal.js";
 import type { BackrunPendingTxEvent } from "../backrun/types.js";
 import { scrubBackrunSecrets } from "../backrun/types.js";
 import type { BackrunEvaluationOutcome } from "../backrun/victim-evaluator.js";
@@ -81,9 +85,31 @@ export async function startMevBlockerBackrunTrigger(input: {
   const minNetProfitWei = positiveBigInt(env.SEARCHER_BACKRUN_MIN_NET_WEI, 1_000_000_000_000n);
   const ownerAddress = input.ownerAddress.toLowerCase();
 
+  const targetBlockSpan: 1 | 2 = env.SEARCHER_BACKRUN_TARGET_BLOCK_SPAN === "1" ? 1 : 2;
+  const orderflowJournalDir = resolveOrderflowJournalDirFromContinuationDir(
+    env.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR,
+  );
+  const orderflowJournal = orderflowJournalDir
+    ? new ObservedOrderflowJournal({
+        directory: orderflowJournalDir,
+        onError: (err) => log(`orderflow journal error: ${err.message}`),
+      })
+    : undefined;
+
+  let ownerSnapshot: { hash: string; balanceWei: bigint; nonce: number } | undefined;
+  let victimRuntime: BackrunVictimRuntime | undefined;
+
   const collector = new MevBlockerWsCollector({
     ...(env.MEV_BLOCKER_WS_URL ? { wsUrl: env.MEV_BLOCKER_WS_URL } : {}),
     apiKey,
+    ...(orderflowJournal
+      ? {
+          onOrderflowObserved: (ev) => {
+            const headNum = victimRuntime?.currentHead()?.number ?? 0;
+            if (headNum > 0) orderflowJournal.recordTxEvent(headNum, ev);
+          },
+        }
+      : {}),
     onLog: (level, msg) => {
       const line = `[searcher/backrun-source] ${safe(msg)}`;
       if (level === "error") console.error(line);
@@ -91,9 +117,6 @@ export async function startMevBlockerBackrunTrigger(input: {
       else console.log(line);
     },
   });
-
-  let ownerSnapshot: { hash: string; balanceWei: bigint; nonce: number } | undefined;
-  let victimRuntime: BackrunVictimRuntime | undefined;
   const ownerState = async (): Promise<{ balanceWei: bigint; nonce: number }> => {
     const head = victimRuntime?.currentHead();
     const tag = head?.hash ?? "latest";
@@ -116,7 +139,7 @@ export async function startMevBlockerBackrunTrigger(input: {
     },
     dryRun: input.dryRun,
     allowLiveSubmission: !input.dryRun && allowLive,
-    targetBlockSpan: env.SEARCHER_BACKRUN_TARGET_BLOCK_SPAN === "1" ? 1 : 2,
+    targetBlockSpan,
     minNetProfitWei,
     profitMode,
     shadowLogPath: env.SEARCHER_BACKRUN_SHADOW_LOG ?? join(process.cwd(), "logs", "backrun-shadow.jsonl"),
@@ -276,6 +299,28 @@ export async function startMevBlockerBackrunTrigger(input: {
     }
   }
   await collector.start();
+  const recordHeadForJournal = (blockNumber: number, blockHash: string): void => {
+    orderflowJournal?.recordHeadObserved({
+      headBlock: blockNumber,
+      blockHash,
+      flags: {
+        mevBlockerConnected: collector.isConnected(),
+        publicMempoolConnected: false,
+        publicMempoolSpan2: false,
+        mevBlockerSpan2: targetBlockSpan === 2,
+      },
+    });
+  };
+  const unsubscribeOrderflowHead = orderflowJournal
+    ? input.runtime.onPricingPublished((snap) => {
+        if (!snap.effectiveMids?.complete) return;
+        recordHeadForJournal(snap.sourceBlock, snap.sourceBlockHash);
+      })
+    : undefined;
+  const currentAfterStart = victimRuntime.currentHead();
+  if (currentAfterStart) {
+    recordHeadForJournal(currentAfterStart.number, currentAfterStart.hash);
+  }
   log(`started mode=${input.dryRun ? "dry-run" : "live"} concurrency=${concurrency} head=${victimRuntime.currentHead()?.number}`);
 
   return {
@@ -284,9 +329,11 @@ export async function startMevBlockerBackrunTrigger(input: {
     async stop() {
       if (stopped) return;
       stopped = true;
+      unsubscribeOrderflowHead?.();
       clearInterval(headTimer);
       clearInterval(statsTimer);
       await collector.stop().catch(() => {});
+      await orderflowJournal?.close().catch(() => {});
       await victimRuntime?.shutdown().catch(() => {});
       log(`stopped final_metrics=${JSON.stringify(metrics())}`);
     },

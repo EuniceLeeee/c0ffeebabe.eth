@@ -57,6 +57,15 @@ export interface LiveSnapshotExportManifest {
   readonly deltaCount: number;
   readonly readyFromBlock: number | null;
   readonly readyToBlock: number | null;
+  readonly hasOrderflow?: boolean;
+  readonly orderflowRecordCount?: number;
+}
+
+export interface LiveSnapshotAcceptanceEnv {
+  readonly acceptanceRoot: string;
+  readonly receiptPath: string;
+  readonly touchBindingsPath?: string;
+  readonly touchBindingsSha256?: string;
 }
 
 export interface UnpackedLiveSnapshot {
@@ -67,6 +76,8 @@ export interface UnpackedLiveSnapshot {
   readonly continuationDir: string;
   readonly staticBindingsDir: string;
   readonly acceptanceDir: string | null;
+  readonly orderflowWindowPath: string | null;
+  readonly acceptanceEnv: LiveSnapshotAcceptanceEnv | null;
   readonly extractedFiles: readonly string[];
 }
 
@@ -257,7 +268,17 @@ function parseOctalField(header: Buffer, offset: number, length: number): number
 function mapExportedTarPathToDestination(
   tarPath: string,
   targetDir: string,
-): { readonly destPath: string; readonly bucket: "manifest" | "continuation" | "cache" | "ready" | "static-bindings" | "acceptance" } {
+): {
+  readonly destPath: string;
+  readonly bucket:
+    | "manifest"
+    | "continuation"
+    | "orderflow"
+    | "cache"
+    | "ready"
+    | "static-bindings"
+    | "acceptance";
+} {
   assert(
     typeof tarPath === "string" &&
       tarPath.length > 0 &&
@@ -271,7 +292,14 @@ function mapExportedTarPathToDestination(
   assert(!norm.startsWith("../") && norm !== "..", `tar entry escapes destination: ${tarPath}`);
 
   let destPath: string;
-  let bucket: "manifest" | "continuation" | "cache" | "ready" | "static-bindings" | "acceptance";
+  let bucket:
+    | "manifest"
+    | "continuation"
+    | "orderflow"
+    | "cache"
+    | "ready"
+    | "static-bindings"
+    | "acceptance";
   if (norm === "export-manifest.json") {
     destPath = join(targetDir, "export-manifest.json");
     bucket = "manifest";
@@ -280,6 +308,9 @@ function mapExportedTarPathToDestination(
     assert(!file.includes("/") && /^[a-zA-Z0-9.-]+\.bin$/.test(file), `invalid continuation entry: ${norm}`);
     destPath = join(targetDir, "state", "continuation", file);
     bucket = "continuation";
+  } else if (norm === "orderflow/window.bin") {
+    destPath = join(targetDir, "state", "orderflow", "window.bin");
+    bucket = "orderflow";
   } else if (norm === "caches/program-bindings-cache.json") {
     destPath = join(targetDir, "state", "program-bindings.json");
     bucket = "cache";
@@ -319,13 +350,19 @@ function mapExportedTarPathToDestination(
 export async function extractLiveSnapshotTarStream(
   readable: Readable,
   targetDir: string,
-): Promise<{ readonly extractedFiles: string[]; readonly hasReady: boolean; readonly hasAcceptance: boolean }> {
+): Promise<{
+  readonly extractedFiles: string[];
+  readonly hasReady: boolean;
+  readonly hasAcceptance: boolean;
+  readonly hasOrderflow: boolean;
+}> {
   await mkdir(join(targetDir, "state", "continuation"), { recursive: true, mode: 0o700 });
   await mkdir(join(targetDir, "state", "static-program-bindings"), { recursive: true, mode: 0o700 });
 
   const extractedFiles: string[] = [];
   let hasReady = false;
   let hasAcceptance = false;
+  let hasOrderflow = false;
   const createdDirs = new Set<string>([
     resolve(targetDir),
     resolve(join(targetDir, "state")),
@@ -427,6 +464,7 @@ export async function extractLiveSnapshotTarStream(
           const mapped = mapExportedTarPathToDestination(tarPath, targetDir);
           if (mapped.bucket === "ready") hasReady = true;
           if (mapped.bucket === "acceptance") hasAcceptance = true;
+          if (mapped.bucket === "orderflow") hasOrderflow = true;
           const parent = dirname(mapped.destPath);
           if (!createdDirs.has(parent)) {
             await mkdir(parent, { recursive: true, mode: 0o700 });
@@ -471,7 +509,65 @@ export async function extractLiveSnapshotTarStream(
     }
   }
 
-  return { extractedFiles, hasReady, hasAcceptance };
+  return { extractedFiles, hasReady, hasAcceptance, hasOrderflow };
+}
+
+export function resolveUnpackedSnapshotAcceptanceEnv(
+  acceptanceDir: string | null | undefined,
+  readyDir?: string | null,
+): LiveSnapshotAcceptanceEnv | null {
+  if (!acceptanceDir) return null;
+  const absAcc = resolve(acceptanceDir);
+  const receiptPath = join(absAcc, "protocol-acceptance-receipt.json");
+  if (!existsSync(receiptPath)) return null;
+
+  let touchBindingsPath: string | undefined;
+  let touchBindingsSha256: string | undefined;
+  try {
+    const receiptDoc = JSON.parse(readFileSync(receiptPath, "utf8")) as {
+      touchBindings?: { path?: string; sha256?: string };
+    };
+    const rawSha = receiptDoc?.touchBindings?.sha256?.trim().toLowerCase();
+    if (rawSha && /^[a-f0-9]{64}$/.test(rawSha)) {
+      const candidates: string[] = [];
+      if (typeof receiptDoc.touchBindings?.path === "string" && receiptDoc.touchBindings.path.trim()) {
+        candidates.push(resolve(absAcc, receiptDoc.touchBindings.path.trim()));
+      }
+      candidates.push(join(absAcc, "tables", "touch-bindings", "edge-touch-bindings.ndjson.gz"));
+      if (readyDir) {
+        candidates.push(join(resolve(readyDir), "edge-touch-bindings.ndjson.gz"));
+      }
+      const found = candidates.find((p) => existsSync(p));
+      if (found) {
+        touchBindingsPath = found;
+        touchBindingsSha256 = rawSha;
+      }
+    }
+  } catch {
+    // Keep base acceptanceRoot + receiptPath if JSON parse fails.
+  }
+
+  return Object.freeze({
+    acceptanceRoot: absAcc,
+    receiptPath,
+    ...(touchBindingsPath && touchBindingsSha256
+      ? { touchBindingsPath, touchBindingsSha256 }
+      : {}),
+  });
+}
+
+export function applyLiveSnapshotAcceptanceEnv(
+  env: NodeJS.ProcessEnv,
+  acceptanceEnv: LiveSnapshotAcceptanceEnv | null | undefined,
+): void {
+  if (!acceptanceEnv) return;
+  // Bind receipt-verified touch-bindings SHA & path for sql-live-intake enforce mode,
+  // while intentionally leaving SEARCHER_PROTOCOL_ACCEPTANCE_RECEIPT_PATH unset in dry-run
+  // replay so newly authored working-tree families are not rejected by launch-readiness gate.
+  if (acceptanceEnv.touchBindingsPath && acceptanceEnv.touchBindingsSha256) {
+    env.SEARCHER_TOUCH_BINDINGS_PATH = acceptanceEnv.touchBindingsPath;
+    env.SEARCHER_TOUCH_BINDINGS_SHA256 = acceptanceEnv.touchBindingsSha256;
+  }
 }
 
 export async function exportAndUnpackLiveSnapshot(input: {
@@ -479,6 +575,7 @@ export async function exportAndUnpackLiveSnapshot(input: {
   readonly anchorBlock: number;
   readonly includeReady: boolean;
   readonly targetDir: string;
+  readonly orderflowTargetBlocks?: readonly number[];
   readonly exporterOptions?: LiveSnapshotExporterOptions;
 }): Promise<UnpackedLiveSnapshot> {
   assert(POINTER_FILE_RE.test(input.pointerFile), `invalid pointerFile: ${input.pointerFile}`);
@@ -488,18 +585,25 @@ export async function exportAndUnpackLiveSnapshot(input: {
   );
   await mkdir(input.targetDir, { recursive: true, mode: 0o700 });
 
-  const { cmd, argv } = buildExporterCommand(
-    [
-      "--export",
-      "--pointer",
-      input.pointerFile,
-      "--anchor-block",
-      String(input.anchorBlock),
-      "--include-ready",
-      input.includeReady ? "1" : "0",
-    ],
-    input.exporterOptions,
-  );
+  const exporterArgs = [
+    "--export",
+    "--pointer",
+    input.pointerFile,
+    "--anchor-block",
+    String(input.anchorBlock),
+    "--include-ready",
+    input.includeReady ? "1" : "0",
+  ];
+  if (input.orderflowTargetBlocks && input.orderflowTargetBlocks.length > 0) {
+    const cleanBlocks = [...new Set(input.orderflowTargetBlocks)]
+      .filter((b) => Number.isSafeInteger(b) && b > 0)
+      .sort((a, b) => a - b);
+    if (cleanBlocks.length > 0) {
+      exporterArgs.push("--orderflow-target-blocks", cleanBlocks.join(","));
+    }
+  }
+
+  const { cmd, argv } = buildExporterCommand(exporterArgs, input.exporterOptions);
 
   const child = spawn(cmd, argv, {
     stdio: ["ignore", "pipe", "pipe"],
@@ -534,14 +638,23 @@ export async function exportAndUnpackLiveSnapshot(input: {
   const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as LiveSnapshotExportManifest;
   assert.equal(manifest.schema, "live-readonly-export/v1", "unexpected export manifest schema");
 
+  const readyDir = extracted.hasReady ? resolve(join(input.targetDir, "ready")) : null;
+  const acceptanceDir = extracted.hasAcceptance ? resolve(join(input.targetDir, "acceptance")) : null;
+  const orderflowWindowPath = extracted.hasOrderflow
+    ? resolve(join(input.targetDir, "state", "orderflow", "window.bin"))
+    : null;
+  const acceptanceEnv = resolveUnpackedSnapshotAcceptanceEnv(acceptanceDir, readyDir);
+
   return {
     manifest,
     rootDir: resolve(input.targetDir),
-    readyDir: extracted.hasReady ? resolve(join(input.targetDir, "ready")) : null,
+    readyDir,
     stateDir: resolve(join(input.targetDir, "state")),
     continuationDir: resolve(join(input.targetDir, "state", "continuation")),
     staticBindingsDir: resolve(join(input.targetDir, "state", "static-program-bindings")),
-    acceptanceDir: extracted.hasAcceptance ? resolve(join(input.targetDir, "acceptance")) : null,
+    acceptanceDir,
+    orderflowWindowPath,
+    acceptanceEnv,
     extractedFiles: extracted.extractedFiles,
   };
 }

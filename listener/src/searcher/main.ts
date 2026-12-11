@@ -42,6 +42,10 @@ import {
   parseBackrunTriggerConfig,
   startPublicMempoolBackrunTrigger,
 } from "./runtime/public-mempool-backrun-trigger.js";
+import {
+  ObservedOrderflowJournal,
+  resolveOrderflowJournalDirFromContinuationDir,
+} from "./orderflow/observed-orderflow-journal.js";
 import { createBundleRouter, type BundleRouter } from "./execution/bundle-router.js";
 import { ContinuationMismatchError } from "./blockscan-live-continuation.js";
 import { liveExecutionSigner } from "./live-signer.js";
@@ -896,6 +900,34 @@ async function main(): Promise<void> {
       }).catch((error) => {
         requestRuntimeStop.fail(error instanceof Error ? error : new Error(String(error)));
       });
+    } else {
+      const passiveJournalDir = resolveOrderflowJournalDirFromContinuationDir(
+        process.env.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR,
+      );
+      if (passiveJournalDir) {
+        const passiveJournal = new ObservedOrderflowJournal({ directory: passiveJournalDir });
+        const unsubPassive = liveBlockScan.onPricingPublished((snap) => {
+          if (!snap.effectiveMids?.complete) return;
+          passiveJournal.recordHeadObserved({
+            headBlock: snap.sourceBlock,
+            blockHash: snap.sourceBlockHash,
+            flags: {
+              mevBlockerConnected: false,
+              publicMempoolConnected: false,
+              publicMempoolSpan2: false,
+              mevBlockerSpan2: false,
+            },
+          });
+        });
+        backrunTriggerHandle = {
+          victimRuntime: undefined as never,
+          metrics: () => ({ mode: "off" }),
+          async stop() {
+            unsubPassive();
+            await passiveJournal.close().catch(() => {});
+          },
+        };
+      }
     }
   } else if (!blindProductionAudit) {
     provider.on("block", (blockNumber: number) => {

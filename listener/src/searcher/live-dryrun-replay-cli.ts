@@ -38,6 +38,16 @@ import type {
   ReadyPoolEntry,
   TxReadyResolutionStatus,
 } from "./runtime/sql-ready-builder.js";
+import {
+  classifyVictimOrderflowVisibility,
+  indexOrderflowWindowRecords,
+  readOrderflowWindowFile,
+  selectUnconsumedObservedVictimsForBlock,
+  type IndexedOrderflowWindow,
+  type OrderflowDropReason,
+  type OrderflowTxSource,
+  type OrderflowVisibilityStatus,
+} from "./orderflow/observed-orderflow-journal.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const listenerRoot = resolve(__dirname, "../..");
@@ -167,6 +177,15 @@ async function seedIsolatedStateDir(input: {
       await copyFile(srcFile, dstFile);
       await chmod(dstFile, 0o600);
     }
+  }
+
+  const srcOrderflowWin = join(src, "orderflow", "window.bin");
+  if (existsSync(srcOrderflowWin) && lstatSync(srcOrderflowWin).isFile()) {
+    const dstOrderflowDir = join(input.targetStateDir, "orderflow");
+    await mkdir(dstOrderflowDir, { recursive: true, mode: 0o700 });
+    const dstOrderflowWin = join(dstOrderflowDir, "window.bin");
+    await copyFile(srcOrderflowWin, dstOrderflowWin);
+    await chmod(dstOrderflowWin, 0o600);
   }
 
   const srcCont = existsSync(join(src, "continuation", "current.bin"))
@@ -466,8 +485,101 @@ export type CompetitorCoreVerdict =
 
 export type LiveLaneStatus = "BLOCKSCAN_ENABLED" | "BACKRUN_ENABLED" | "EXCLUDED";
 
+export type ReplayOrderflowVisibilityStatus =
+  | OrderflowVisibilityStatus
+  | "TOP_OF_BLOCK_CANONICAL"
+  | "UNRESOLVED_CAUSAL_VICTIM";
+
+export type DualColumnOrderflowVerdict =
+  | "EXCLUDED"
+  | "BLOCKSCAN_TOP_OF_BLOCK"
+  | "ORDERFLOW_JOURNAL_UNAVAILABLE"
+  | "ORDERFLOW_TRIGGER_DISABLED_IN_LIVE"
+  | "ORDERFLOW_NOT_OBSERVED"
+  | "ORDERFLOW_SEEN_TOO_LATE"
+  | "ORDERFLOW_DROPPED_BY_ADMISSION"
+  | "ORDERFLOW_BUNDLE_SPAN_EXPIRED"
+  | "ORDERFLOW_UNRESOLVED_VICTIM"
+  | "OBSERVED_BLOCKED_BY_ROUTE_GAP"
+  | "OBSERVED_NOT_REPLAYED"
+  | "OBSERVED_POSITIVE_EV"
+  | "OBSERVED_SIM_POSITIVE_EV_GATED"
+  | "OBSERVED_MISSING_IN_BLOCK_PREDECESSOR"
+  | "OBSERVED_NO_PROFIT";
+
+export interface ReplayOrderflowVisibilitySummary {
+  readonly status: ReplayOrderflowVisibilityStatus;
+  readonly victimTxHash: string | null;
+  readonly firstSeenHeadBlock: number | null;
+  readonly firstSeenAtMs: number | null;
+  readonly headObservedAtMs: number | null;
+  readonly source: OrderflowTxSource | null;
+  readonly dropReason: OrderflowDropReason | null;
+}
+
+export interface DualColumnObservedReplaySummary {
+  readonly executed: boolean;
+  readonly mode: "top-of-block-shared" | "pure-observed-victim" | "not-triggered";
+  readonly outcome: string | null;
+  readonly bestSimGrossWei: string;
+  readonly bestSubmittedNetEvWei: string;
+  readonly simPositiveCount: number;
+  readonly replayRunDir: string | null;
+  readonly error: string | null;
+}
+
+export function resolveDualColumnOrderflowVerdict(input: {
+  readonly strategyKind: CompetitorTriageRecord["strategyKind"] | null;
+  readonly staticVerdict: CompetitorCoreVerdict | null;
+  readonly visibilityStatus: ReplayOrderflowVisibilityStatus | null;
+  readonly actualReplay: ReplayExecutionSummary | undefined;
+  readonly observedReplay: DualColumnObservedReplaySummary | null;
+}): DualColumnOrderflowVerdict {
+  if (!input.strategyKind || input.strategyKind === "EXCLUDED") return "EXCLUDED";
+  if (input.strategyKind === "BLOCKSCAN") return "BLOCKSCAN_TOP_OF_BLOCK";
+  switch (input.visibilityStatus) {
+    case null:
+    case "JOURNAL_UNAVAILABLE":
+      return "ORDERFLOW_JOURNAL_UNAVAILABLE";
+    case "TRIGGER_DISABLED_IN_LIVE":
+      return "ORDERFLOW_TRIGGER_DISABLED_IN_LIVE";
+    case "NOT_SEEN_IN_WINDOW":
+      return "ORDERFLOW_NOT_OBSERVED";
+    case "SEEN_TOO_LATE":
+      return "ORDERFLOW_SEEN_TOO_LATE";
+    case "SEEN_DROPPED_BY_ADMISSION":
+      return "ORDERFLOW_DROPPED_BY_ADMISSION";
+    case "SEEN_ADMITTED_SPAN_EXPIRED":
+      return "ORDERFLOW_BUNDLE_SPAN_EXPIRED";
+    case "UNRESOLVED_CAUSAL_VICTIM":
+      return "ORDERFLOW_UNRESOLVED_VICTIM";
+    case "TOP_OF_BLOCK_CANONICAL":
+      return "BLOCKSCAN_TOP_OF_BLOCK";
+    case "SEEN_ADMITTED": {
+      if (input.staticVerdict && input.staticVerdict !== "ALL_COVERED_TRIAGE_ONLY") {
+        return "OBSERVED_BLOCKED_BY_ROUTE_GAP";
+      }
+      if (!input.observedReplay || !input.observedReplay.executed) {
+        return "OBSERVED_NOT_REPLAYED";
+      }
+      if (BigInt(input.observedReplay.bestSubmittedNetEvWei) > 0n) {
+        return "OBSERVED_POSITIVE_EV";
+      }
+      if (BigInt(input.observedReplay.bestSimGrossWei) > 0n) {
+        return "OBSERVED_SIM_POSITIVE_EV_GATED";
+      }
+      if (input.actualReplay && BigInt(input.actualReplay.bestSimGrossWei) > 0n) {
+        return "OBSERVED_MISSING_IN_BLOCK_PREDECESSOR";
+      }
+      return "OBSERVED_NO_PROFIT";
+    }
+  }
+}
+
 export interface CompetitorGapDetail extends CompetitorTriageRecord {
   readonly coreVerdict: CompetitorCoreVerdict;
+  readonly dualColumnVerdict: DualColumnOrderflowVerdict;
+  readonly orderflowVisibility: ReplayOrderflowVisibilitySummary | null;
   readonly liveLaneStatus: LiveLaneStatus;
   readonly readyStatus: TxReadyResolutionStatus;
   readonly readyWindow: { readonly fromBlock: number; readonly toBlock: number } | null;
@@ -477,6 +589,8 @@ export interface CompetitorGapDetail extends CompetitorTriageRecord {
   readonly ourBestSubmittedNetEvWei: string;
   readonly ourSimPositiveCount: number;
   readonly replayError: string | null;
+  readonly actualPrefixReplay: ReplayExecutionSummary | null;
+  readonly liveObservedReplay: DualColumnObservedReplaySummary | null;
 }
 
 export interface ShadowCompetitorGapDetail {
@@ -538,6 +652,10 @@ export interface ShadowCompetitorGapDetail {
   readonly ourBestSubmittedNetEvWei: string;
   readonly ourSimPositiveCount: number;
   readonly replayError: string | null;
+  readonly dualColumnVerdict: DualColumnOrderflowVerdict | null;
+  readonly orderflowVisibility: ReplayOrderflowVisibilitySummary | null;
+  readonly actualPrefixReplay: ReplayExecutionSummary | null;
+  readonly liveObservedReplay: DualColumnObservedReplaySummary | null;
 }
 
 const HELP_TEXT = [
@@ -557,6 +675,8 @@ const HELP_TEXT = [
   "                              then run the victim trigger (eth_simulateV1 prefix = earlier successful",
   "                              txs of block N + victim) on the same BlockScan runtime. No Anvil.",
   "  --backrun-channel <CH>      Backrun dry-run channel for --backrun-victim-tx: mev-blocker (default) or builder.",
+  "  --backrun-ignore-block-prefix Evaluate --backrun-victim-tx strictly on N-1 parent state with empty blockPrefixTxs.",
+  "  --replay-observed-victims   Evaluate all unconsumed Live-admitted victims from [N-2, N-1] for --target-block N.",
   "  --warm-only                 Warm mainnet state at anchorBlock, sync companion live-state/, and exit.",
   "  --no-shared-live-state      Disable lazy companion live-state/ continuation on shared 7,200 Ready.",
   "  --shared-live-state-dir <D> Explicit companion live-state/ directory to seed from and sync to.",
@@ -1183,6 +1303,8 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       values["prefix-through-index"] === undefined &&
       values["prefix-tx-indices"] === undefined &&
       values["backrun-victim-tx"] === undefined &&
+      values["backrun-ignore-block-prefix"] !== true &&
+      values["replay-observed-victims"] !== true &&
       values["window-file"] === undefined &&
       values["from-block"] === undefined &&
       values["to-block"] === undefined &&
@@ -1306,8 +1428,10 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       verifyReadyPackage,
     },
     {
+      applyLiveSnapshotAcceptanceEnv,
       exportAndUnpackLiveSnapshot,
       probeLiveSnapshotEpochs,
+      resolveUnpackedSnapshotAcceptanceEnv,
       selectBestLiveEpoch,
     },
   ] = await Promise.all([
@@ -1500,6 +1624,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
                   anchorBlock: group.maxAnchorBlock,
                   includeReady: !(extraReadyDir && extraReadyMeta),
                   targetDir: exportTargetDir,
+                  orderflowTargetBlocks: group.blocks,
                 });
                 let pkgEntry: ReadyPoolEntry;
                 if (extraReadyDir && extraReadyMeta) {
@@ -1509,6 +1634,8 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
                     fromBlock: extraReadyMeta.fromBlock,
                     toBlock: extraReadyMeta.toBlock,
                     seedStateDir: unpacked.stateDir,
+                    acceptanceDir: null,
+                    orderflowWindowPath: unpacked.orderflowWindowPath,
                   };
                 } else {
                   assert(unpacked.readyDir !== null, `live snapshot ${pointerFile} missing ready/`);
@@ -1519,6 +1646,8 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
                     fromBlock: verified.fromBlock,
                     toBlock: verified.toBlock,
                     seedStateDir: unpacked.stateDir,
+                    acceptanceDir: unpacked.acceptanceDir,
+                    orderflowWindowPath: unpacked.orderflowWindowPath,
                   };
                 }
                 for (const blk of group.blocks) {
@@ -1619,6 +1748,128 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       return undefined;
     };
 
+    const orderflowIndexCache = new Map<string, IndexedOrderflowWindow | null>();
+    const loadOrderflowIndexForPkg = (pkg: ReadyPoolEntry | null | undefined): IndexedOrderflowWindow | null => {
+      const winPath =
+        pkg?.orderflowWindowPath ??
+        (pkg?.seedStateDir && existsSync(join(pkg.seedStateDir, "orderflow", "window.bin"))
+          ? join(pkg.seedStateDir, "orderflow", "window.bin")
+          : null);
+      if (!winPath || !existsSync(winPath)) return null;
+      if (orderflowIndexCache.has(winPath)) return orderflowIndexCache.get(winPath) ?? null;
+      try {
+        const idx = indexOrderflowWindowRecords(readOrderflowWindowFile(winPath));
+        orderflowIndexCache.set(winPath, idx);
+        return idx;
+      } catch {
+        orderflowIndexCache.set(winPath, null);
+        return null;
+      }
+    };
+
+    const evaluateOrderflowVisibility = (
+      rec: CompetitorTriageRecord | null,
+      pkg: ReadyPoolEntry | null | undefined,
+      victimHashOverride?: string | null,
+      targetBlockOverride?: number | null,
+    ): ReplayOrderflowVisibilitySummary | null => {
+      if (!rec && !victimHashOverride) return null;
+      if (rec?.strategyKind === "EXCLUDED") return null;
+      const targetBlk = targetBlockOverride ?? rec?.replayTargetBlock ?? rec?.blockNumber ?? null;
+      if (targetBlk === null) return null;
+      const winIdx = loadOrderflowIndexForPkg(pkg);
+      if (rec?.strategyKind === "BLOCKSCAN" && !victimHashOverride) {
+        const parentHead = winIdx?.headByBlock.get(targetBlk - 1);
+        return Object.freeze({
+          status: parentHead ? "TOP_OF_BLOCK_CANONICAL" : "JOURNAL_UNAVAILABLE",
+          victimTxHash: null,
+          firstSeenHeadBlock: parentHead ? targetBlk - 1 : null,
+          firstSeenAtMs: parentHead?.seenAtMs ?? null,
+          headObservedAtMs: winIdx?.headByBlock.get(targetBlk)?.seenAtMs ?? null,
+          source: null,
+          dropReason: null,
+        });
+      }
+      const victimHash = victimHashOverride ?? rec?.victimTxHash ?? null;
+      if (!victimHash) {
+        const hasParentHead = Boolean(winIdx?.headByBlock.has(targetBlk - 1));
+        return Object.freeze({
+          status: hasParentHead ? "UNRESOLVED_CAUSAL_VICTIM" : "JOURNAL_UNAVAILABLE",
+          victimTxHash: null,
+          firstSeenHeadBlock: null,
+          firstSeenAtMs: null,
+          headObservedAtMs: winIdx?.headByBlock.get(targetBlk)?.seenAtMs ?? null,
+          source: null,
+          dropReason: null,
+        });
+      }
+      const vis = classifyVictimOrderflowVisibility(winIdx, targetBlk, victimHash);
+      return Object.freeze({
+        status: vis.status,
+        victimTxHash: vis.victimTxHash,
+        firstSeenHeadBlock: vis.firstSeenHeadBlock,
+        firstSeenAtMs: vis.firstSeenAtMs,
+        headObservedAtMs: vis.headObservedAtMs,
+        source: vis.source,
+        dropReason: vis.dropReason,
+      });
+    };
+
+    const buildObservedReplayColumn = (input: {
+      readonly strategyKind: CompetitorTriageRecord["strategyKind"] | null;
+      readonly visibility: ReplayOrderflowVisibilitySummary | null;
+      readonly actualReplay: ReplayExecutionSummary | undefined;
+      readonly pureObservedReplay: ReplayExecutionSummary | undefined;
+    }): DualColumnObservedReplaySummary | null => {
+      if (!input.strategyKind || input.strategyKind === "EXCLUDED") return null;
+      if (input.strategyKind === "BLOCKSCAN") {
+        if (!input.actualReplay) {
+          return Object.freeze({
+            executed: false,
+            mode: "top-of-block-shared",
+            outcome: null,
+            bestSimGrossWei: "0",
+            bestSubmittedNetEvWei: "0",
+            simPositiveCount: 0,
+            replayRunDir: null,
+            error: null,
+          });
+        }
+        return Object.freeze({
+          executed: true,
+          mode: "top-of-block-shared",
+          outcome: input.actualReplay.outcome,
+          bestSimGrossWei: input.actualReplay.bestSimGrossWei,
+          bestSubmittedNetEvWei: input.actualReplay.bestSubmittedNetEvWei,
+          simPositiveCount: input.actualReplay.simPositiveCount,
+          replayRunDir: input.actualReplay.replayRunDir,
+          error: input.actualReplay.error,
+        });
+      }
+      if (input.visibility?.status === "SEEN_ADMITTED" && input.pureObservedReplay) {
+        return Object.freeze({
+          executed: true,
+          mode: "pure-observed-victim",
+          outcome: input.pureObservedReplay.outcome,
+          bestSimGrossWei: input.pureObservedReplay.bestSimGrossWei,
+          bestSubmittedNetEvWei: input.pureObservedReplay.bestSubmittedNetEvWei,
+          simPositiveCount: input.pureObservedReplay.simPositiveCount,
+          replayRunDir: input.pureObservedReplay.replayRunDir,
+          error: input.pureObservedReplay.error,
+        });
+      }
+      return Object.freeze({
+        executed: false,
+        mode: "not-triggered",
+        outcome: input.visibility?.status ?? "JOURNAL_UNAVAILABLE",
+        bestSimGrossWei: "0",
+        bestSubmittedNetEvWei: "0",
+        simPositiveCount: 0,
+        replayRunDir: null,
+        error: null,
+      });
+    };
+
     interface BatchReplayGroup {
       readonly key: string;
       readonly groupKey: string;
@@ -1626,6 +1877,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       readonly prefixThroughIndex: number | null;
       readonly prefixTxIndices: readonly number[] | null;
       readonly backrunVictimTx: string | null;
+      readonly ignoreBlockPrefix?: boolean;
       readonly anchorBlock: number;
       readonly readyPkg: ReadyPoolEntry;
     }
@@ -1644,7 +1896,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
         replaysExecuted++;
 
         const sliceTag = grp.backrunVictimTx
-          ? `bv-${grp.backrunVictimTx.slice(2, 10)}-g${replaysExecuted}`
+          ? `${grp.ignoreBlockPrefix ? "bvpure" : "bv"}-${grp.backrunVictimTx.slice(2, 10)}-g${replaysExecuted}`
           : grp.prefixTxIndices && grp.prefixTxIndices.length > 0
             ? `s${grp.prefixTxIndices.length}-${grp.prefixTxIndices[grp.prefixTxIndices.length - 1]}-g${replaysExecuted}`
             : `p${grp.prefixThroughIndex ?? "top"}-g${replaysExecuted}`;
@@ -1680,6 +1932,9 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
         ];
         if (grp.backrunVictimTx !== null) {
           childArgs.push("--backrun-victim-tx", grp.backrunVictimTx);
+          if (grp.ignoreBlockPrefix) {
+            childArgs.push("--backrun-ignore-block-prefix");
+          }
         } else {
           if (grp.prefixThroughIndex !== null) {
             childArgs.push("--prefix-through-index", String(grp.prefixThroughIndex));
@@ -1705,13 +1960,20 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
         }
 
         try {
+          const childEnv: NodeJS.ProcessEnv = {
+            ...process.env,
+            SEARCHER_LIVE_RPC_URL: rpcUrl,
+            MAINNET_RPC_URL: rpcUrl,
+          };
+          if (grp.readyPkg.acceptanceDir) {
+            applyLiveSnapshotAcceptanceEnv(
+              childEnv,
+              resolveUnpackedSnapshotAcceptanceEnv(grp.readyPkg.acceptanceDir, grp.readyPkg.readyDir),
+            );
+          }
           await runChildTsxProcess(
             childArgs,
-            {
-              ...process.env,
-              SEARCHER_LIVE_RPC_URL: rpcUrl,
-              MAINNET_RPC_URL: rpcUrl,
-            },
+            childEnv,
             rpcUrl,
             grp.backrunVictimTx ? `Backrun replay ${grp.groupKey}` : `DryRun replay ${grp.groupKey}`,
           );
@@ -2018,6 +2280,29 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
                 readyPkg: resolvedReady.pkg,
               });
             }
+            const vis = evaluateOrderflowVisibility(
+              rec,
+              resolvedReady.pkg,
+              victimForReplay,
+              s0.victimBlockNumber,
+            );
+            if (vis?.status === "SEEN_ADMITTED") {
+              const pureGroupKey = `${s0.victimBlockNumber}:backrun-pure:${victimForReplay}`;
+              const pureMapKey = `${resolve(resolvedReady.pkg.readyDir)}::${pureGroupKey}`;
+              if (!replayGroupsMap.has(pureMapKey)) {
+                replayGroupsMap.set(pureMapKey, {
+                  key: pureMapKey,
+                  groupKey: pureGroupKey,
+                  targetBlock: s0.victimBlockNumber,
+                  prefixThroughIndex: null,
+                  prefixTxIndices: null,
+                  backrunVictimTx: victimForReplay,
+                  ignoreBlockPrefix: true,
+                  anchorBlock: s0.victimBlockNumber - 1,
+                  readyPkg: resolvedReady.pkg,
+                });
+              }
+            }
           } else if (rec.strategyKind === "BLOCKSCAN" && rec.replayTargetBlock !== null) {
             const groupKey = replayGroupKey(rec);
             const mapKey = `${resolve(resolvedReady.pkg.readyDir)}::${groupKey}`;
@@ -2051,6 +2336,8 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
 
       const shadowDetails: ShadowCompetitorGapDetail[] = [];
       const verdictCounts = new Map<string, number>();
+      const dualColumnVerdictCounts = new Map<string, number>();
+      const orderflowVisibilityCounts = new Map<string, number>();
       const laneCounts = new Map<string, number>();
       const readyStatusCounts = new Map<string, number>();
       const shadowOutcomeCounts = new Map<string, number>();
@@ -2070,11 +2357,29 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
         const rec = selection.winnerRecord;
 
         let coreVerdict: CompetitorCoreVerdict | null = null;
+        let staticVerdict: CompetitorCoreVerdict | null = null;
         let liveLaneStatus: LiveLaneStatus | null = null;
         let rep: ReplayExecutionSummary | undefined;
+        let pureObservedRep: ReplayExecutionSummary | undefined;
 
         if (resolvedReady) {
           readyStatusCounts.set(resolvedReady.status, (readyStatusCounts.get(resolvedReady.status) ?? 0) + 1);
+        }
+
+        const orderflowVisibility =
+          s0.victimBlockNumber !== null
+            ? evaluateOrderflowVisibility(
+                rec,
+                resolvedReady?.pkg,
+                grp.victimTxHash,
+                s0.victimBlockNumber,
+              )
+            : null;
+        if (orderflowVisibility) {
+          orderflowVisibilityCounts.set(
+            orderflowVisibility.status,
+            (orderflowVisibilityCounts.get(orderflowVisibility.status) ?? 0) + 1,
+          );
         }
 
         if (rec && resolvedReady) {
@@ -2086,11 +2391,21 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
             resolvedReady.pkg && groupKey
               ? `${resolve(resolvedReady.pkg.readyDir)}::${groupKey}`
               : "";
-          const staticVerdict = classifyTriageStaticGap(rec, resolvedReady.status);
+          staticVerdict = classifyTriageStaticGap(rec, resolvedReady.status);
           rep =
             staticVerdict === "ALL_COVERED_TRIAGE_ONLY" && mapKey
               ? replayResultsByGroup.get(mapKey)
               : undefined;
+          if (
+            staticVerdict === "ALL_COVERED_TRIAGE_ONLY" &&
+            rec.strategyKind === "BACKRUN" &&
+            s0.victimBlockNumber !== null &&
+            resolvedReady.pkg &&
+            orderflowVisibility?.status === "SEEN_ADMITTED"
+          ) {
+            const pureKey = `${resolve(resolvedReady.pkg.readyDir)}::${s0.victimBlockNumber}:backrun-pure:${grp.victimTxHash}`;
+            pureObservedRep = replayResultsByGroup.get(pureKey);
+          }
           coreVerdict = await resolvePostReplayCoreVerdict(rec, resolvedReady, rep);
           liveLaneStatus = liveLaneForRecord(rec);
 
@@ -2110,6 +2425,30 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
           botStat.grossWei += BigInt(rec.ethWethGrossWei);
           botStat.bidWei += BigInt(rec.priorityFeeCostWei) + BigInt(rec.coinbaseInternalBribeWei);
           competitorBotStats.set(botKey, botStat);
+        }
+
+        const liveObservedReplay = rec
+          ? buildObservedReplayColumn({
+              strategyKind: rec.strategyKind,
+              visibility: orderflowVisibility,
+              actualReplay: rep,
+              pureObservedReplay: pureObservedRep,
+            })
+          : null;
+        const dualColumnVerdict = rec
+          ? resolveDualColumnOrderflowVerdict({
+              strategyKind: rec.strategyKind,
+              staticVerdict,
+              visibilityStatus: orderflowVisibility?.status ?? null,
+              actualReplay: rep,
+              observedReplay: liveObservedReplay,
+            })
+          : null;
+        if (dualColumnVerdict) {
+          dualColumnVerdictCounts.set(
+            dualColumnVerdict,
+            (dualColumnVerdictCounts.get(dualColumnVerdict) ?? 0) + 1,
+          );
         }
 
         shadowOutcomeCounts.set(
@@ -2184,6 +2523,10 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
           ourBestSubmittedNetEvWei: rep?.bestSubmittedNetEvWei ?? "0",
           ourSimPositiveCount: rep?.simPositiveCount ?? 0,
           replayError: rep?.error ?? null,
+          dualColumnVerdict,
+          orderflowVisibility,
+          actualPrefixReplay: rep ?? null,
+          liveObservedReplay,
         });
         shadowDetails.push(detail);
         await appendFile(detailsPath, JSON.stringify(detail) + "\n", { mode: 0o600 });
@@ -2226,6 +2569,8 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
         readyPool: summarizeReadyPoolEntries(),
         readyStatusCounts: Object.fromEntries([...readyStatusCounts.entries()].sort()),
         verdictCounts: Object.fromEntries([...verdictCounts.entries()].sort()),
+        dualColumnVerdictCounts: Object.fromEntries([...dualColumnVerdictCounts.entries()].sort()),
+        orderflowVisibilityCounts: Object.fromEntries([...orderflowVisibilityCounts.entries()].sort()),
         liveLaneCounts: Object.fromEntries([...laneCounts.entries()].sort()),
         replayGroupsExecuted: replayResultsByGroup.size,
         topStaticGaps,
@@ -2273,6 +2618,10 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
           replayOutcome: d.replayOutcome,
           replayRunDir: d.replayRunDir,
           replayError: d.replayError,
+          dualColumnVerdict: d.dualColumnVerdict,
+          orderflowVisibility: d.orderflowVisibility,
+          actualPrefixReplay: d.actualPrefixReplay,
+          liveObservedReplay: d.liveObservedReplay,
         })),
       };
       await writeFile(join(outDir, "replay-analysis-report.json"), JSON.stringify(report, null, 2) + "\n", { mode: 0o600 });
@@ -2399,6 +2748,26 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
           readyPkg: resolvedReady.pkg,
         });
       }
+      if (rec.strategyKind === "BACKRUN" && rec.victimTxHash) {
+        const vis = evaluateOrderflowVisibility(rec, resolvedReady.pkg);
+        if (vis?.status === "SEEN_ADMITTED") {
+          const pureGroupKey = `${rec.replayTargetBlock}:backrun-pure:${rec.victimTxHash}`;
+          const pureMapKey = `${resolve(resolvedReady.pkg.readyDir)}::${pureGroupKey}`;
+          if (!groupsMap.has(pureMapKey)) {
+            groupsMap.set(pureMapKey, {
+              key: pureMapKey,
+              groupKey: pureGroupKey,
+              targetBlock: rec.replayTargetBlock,
+              prefixThroughIndex: null,
+              prefixTxIndices: null,
+              backrunVictimTx: rec.victimTxHash,
+              ignoreBlockPrefix: true,
+              anchorBlock: rec.replayTargetBlock - 1,
+              readyPkg: resolvedReady.pkg,
+            });
+          }
+        }
+      }
     }
 
     const sortedGroups = [...groupsMap.values()].sort(
@@ -2406,7 +2775,8 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
         a.readyPkg.readyDir.localeCompare(b.readyPkg.readyDir) ||
         a.anchorBlock - b.anchorBlock ||
         a.targetBlock - b.targetBlock ||
-        (a.prefixThroughIndex ?? -1) - (b.prefixThroughIndex ?? -1),
+        (a.prefixThroughIndex ?? -1) - (b.prefixThroughIndex ?? -1) ||
+        a.groupKey.localeCompare(b.groupKey),
     );
 
     // Stage 3: Execute historical DryRun replays via single-target entrypoint with lazy live-state/.
@@ -2417,6 +2787,8 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
 
     const details: CompetitorGapDetail[] = [];
     const verdictCounts = new Map<string, number>();
+    const dualColumnVerdictCounts = new Map<string, number>();
+    const orderflowVisibilityCounts = new Map<string, number>();
     const laneCounts = new Map<string, number>();
     const readyStatusCounts = new Map<string, number>();
     const verdictRecords: Array<{ readonly rec: CompetitorTriageRecord; readonly coreVerdict: CompetitorCoreVerdict }> = [];
@@ -2434,12 +2806,50 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
         staticVerdict === "ALL_COVERED_TRIAGE_ONLY" && mapKey
           ? replayResultsByGroup.get(mapKey)
           : undefined;
+      const orderflowVisibility = evaluateOrderflowVisibility(rec, resolvedReady.pkg);
+      if (orderflowVisibility) {
+        orderflowVisibilityCounts.set(
+          orderflowVisibility.status,
+          (orderflowVisibilityCounts.get(orderflowVisibility.status) ?? 0) + 1,
+        );
+      }
+      let pureObservedRep: ReplayExecutionSummary | undefined;
+      if (
+        staticVerdict === "ALL_COVERED_TRIAGE_ONLY" &&
+        rec.strategyKind === "BACKRUN" &&
+        rec.victimTxHash &&
+        rec.replayTargetBlock !== null &&
+        resolvedReady.pkg &&
+        orderflowVisibility?.status === "SEEN_ADMITTED"
+      ) {
+        const pureMapKey = `${resolve(resolvedReady.pkg.readyDir)}::${rec.replayTargetBlock}:backrun-pure:${rec.victimTxHash}`;
+        pureObservedRep = replayResultsByGroup.get(pureMapKey);
+      }
       const coreVerdict = await resolvePostReplayCoreVerdict(rec, resolvedReady, rep);
+      const liveObservedReplay = buildObservedReplayColumn({
+        strategyKind: rec.strategyKind,
+        visibility: orderflowVisibility,
+        actualReplay: rep,
+        pureObservedReplay: pureObservedRep,
+      });
+      const dualColumnVerdict = resolveDualColumnOrderflowVerdict({
+        strategyKind: rec.strategyKind,
+        staticVerdict,
+        visibilityStatus: orderflowVisibility?.status ?? null,
+        actualReplay: rep,
+        observedReplay: liveObservedReplay,
+      });
+      dualColumnVerdictCounts.set(
+        dualColumnVerdict,
+        (dualColumnVerdictCounts.get(dualColumnVerdict) ?? 0) + 1,
+      );
 
       const liveLaneStatus = liveLaneForRecord(rec);
       const detail: CompetitorGapDetail = Object.freeze({
         ...rec,
         coreVerdict,
+        dualColumnVerdict,
+        orderflowVisibility,
         liveLaneStatus,
         readyStatus: resolvedReady.status,
         readyWindow: resolvedReady.pkg
@@ -2451,6 +2861,8 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
         ourBestSubmittedNetEvWei: rep?.bestSubmittedNetEvWei ?? "0",
         ourSimPositiveCount: rep?.simPositiveCount ?? 0,
         replayError: rep?.error ?? null,
+        actualPrefixReplay: rep ?? null,
+        liveObservedReplay,
       });
       details.push(detail);
       await appendFile(detailsPath, JSON.stringify(detail) + "\n", { mode: 0o600 });
@@ -2525,6 +2937,8 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
           `${d.backrunSubkind ? `(${d.backrunSubkind})` : ""} victim=${d.victimTxIndex ?? "-"} prefix=${prefixLabel} ` +
           `comp=${formatEth(d.ethWethGrossWei)}ETH${d.profitMode === "ETH_WETH" ? "" : "+tokens"} ` +
           `ourSim=${formatEth(d.ourBestSimGrossWei)}ETH ourNet=${formatEth(d.ourBestSubmittedNetEvWei)}ETH ` +
+          `obsSim=${formatEth(d.liveObservedReplay?.bestSimGrossWei ?? "0")}ETH ` +
+          `flow=${d.orderflowVisibility?.status ?? "-"} dual=${d.dualColumnVerdict} ` +
           `verdict=${d.coreVerdict} live=${d.liveLaneStatus}`,
       );
     }
@@ -2546,6 +2960,8 @@ async function main(): Promise<void> {
       "backrun-victim-tx": { type: "string" },
       "backrun-channel": { type: "string" },
       "backrun-eval-budget-ms": { type: "string" },
+      "backrun-ignore-block-prefix": { type: "boolean" },
+      "replay-observed-victims": { type: "boolean" },
       "warm-only": { type: "boolean" },
       "no-shared-live-state": { type: "boolean" },
       "shared-live-state-dir": { type: "string" },
@@ -2607,7 +3023,18 @@ async function main(): Promise<void> {
   const prefixTxIndices = parsePrefixTxIndices(values["prefix-tx-indices"]);
   const isPrefixReplay = prefixThroughIndex !== undefined || prefixTxIndices !== undefined;
   const backrunVictimTx = values["backrun-victim-tx"];
+  const backrunIgnoreBlockPrefix = values["backrun-ignore-block-prefix"] === true;
+  const replayObservedVictims = values["replay-observed-victims"] === true;
   const backrunChannelRaw = values["backrun-channel"];
+  if (backrunIgnoreBlockPrefix) {
+    assert(backrunVictimTx !== undefined, "--backrun-ignore-block-prefix requires --backrun-victim-tx");
+  }
+  if (replayObservedVictims) {
+    assert(
+      backrunVictimTx === undefined && !isPrefixReplay && !warmOnly && values["through-block"] === undefined,
+      "--replay-observed-victims requires single-block --target-block without prefix, --backrun-victim-tx, or --warm-only",
+    );
+  }
   if (backrunVictimTx !== undefined) {
     assert(/^0x[0-9a-fA-F]{64}$/.test(backrunVictimTx), `Invalid --backrun-victim-tx: ${backrunVictimTx}`);
     assert(!isPrefixReplay && !warmOnly, "--backrun-victim-tx cannot be combined with prefix replay or --warm-only");
@@ -2641,7 +3068,10 @@ async function main(): Promise<void> {
       `--prefix-tx-indices max index ${prefixTxIndices[prefixTxIndices.length - 1]} exceeds --prefix-through-index ${prefixThroughIndex}`,
     );
   }
-  const anchorBlock = isPrefixReplay || backrunVictimTx !== undefined ? targetBlock - 1 : targetBlock - 2;
+  const anchorBlock =
+    isPrefixReplay || backrunVictimTx !== undefined || replayObservedVictims
+      ? targetBlock - 1
+      : targetBlock - 2;
   const strictCutoff = values["strict-cutoff"] === true;
 
   const readySourceModes = [
@@ -2805,8 +3235,10 @@ async function main(): Promise<void> {
       serializeBigIntJson,
     },
     {
+      applyLiveSnapshotAcceptanceEnv,
       exportAndUnpackLiveSnapshot,
       probeLiveSnapshotEpochs,
+      resolveUnpackedSnapshotAcceptanceEnv,
       selectBestLiveEpoch,
     },
   ] = await Promise.all([
@@ -3076,9 +3508,13 @@ async function main(): Promise<void> {
               anchorBlock,
               includeReady: !values["ready-dir"],
               targetDir: join(runDir, "live-snapshot"),
+              orderflowTargetBlocks: [targetBlock],
             });
             if (existsSync(unpacked.staticBindingsDir)) {
               await cp(unpacked.staticBindingsDir, staticBindingsDir, { recursive: true, force: true });
+            }
+            if (!values["ready-dir"] && unpacked.acceptanceEnv) {
+              applyLiveSnapshotAcceptanceEnv(process.env, unpacked.acceptanceEnv);
             }
             liveSeedStateDir = unpacked.stateDir;
             if (!values["ready-dir"] && unpacked.readyDir) {
@@ -3792,11 +4228,12 @@ async function main(): Promise<void> {
               `Failed to resolve raw signed tx for historical victim ${backrunVictimTx}`,
             );
           }
+          const effectivePrefixTxs = backrunIgnoreBlockPrefix ? [] : victim.blockPrefixTxs;
           const report = await victimRuntime.evaluate({
             tx: victim.tx,
             head: victim.parentHead,
             skipSenderNonceCheck: true,
-            blockPrefixTxs: victim.blockPrefixTxs,
+            blockPrefixTxs: effectivePrefixTxs,
             evalBudgetMs,
           });
           const builderBundles = builderExecutor?.dryRunBundles ?? [];
@@ -3806,9 +4243,11 @@ async function main(): Promise<void> {
             targetBlock,
             anchorBlock,
             backrunChannel,
+            ignoreBlockPrefix: backrunIgnoreBlockPrefix,
             victimTx: victim.tx.hash,
             victimIndex: victim.txIndex,
-            blockPrefixTxs: victim.blockPrefixTxs.length,
+            blockPrefixTxs: effectivePrefixTxs.length,
+            onChainBlockPrefixTxs: victim.blockPrefixTxs.length,
             skippedRevertedPrefixTxs: victim.skippedRevertedPrefixTxs,
             truncatedPrefixTxs: victim.truncatedPrefixTxs,
             overlay: {
@@ -3841,6 +4280,132 @@ async function main(): Promise<void> {
             bestGrossWeth: report.diagnostics?.bestGrossWeth ?? 0n,
             timingsMs: report.timingsMs,
           })}`);
+        } finally {
+          await victimRuntime.shutdown();
+        }
+        return;
+      }
+
+      if (replayObservedVictims) {
+        const evalBudgetMs = Number(values["backrun-eval-budget-ms"] ?? "20000");
+        assert(Number.isSafeInteger(evalBudgetMs) && evalBudgetMs > 0, "--backrun-eval-budget-ms must be a positive integer");
+        assert(runtime, "observed-victims replay requires a warmed runtime");
+        const orderflowWinFile = join(stateDir, "orderflow", "window.bin");
+        const winRecords = readOrderflowWindowFile(orderflowWinFile);
+        const winIdx = indexOrderflowWindowRecords(winRecords);
+
+        // Build O(1) consumed-tx filter from block N-1 (and N-2) so zero already-mined victims enter simulation.
+        const consumedTxHashes = new Set<string>();
+        for (const priorBlk of [targetBlock - 2, targetBlock - 1]) {
+          if (priorBlk < 1) continue;
+          const blkResp = await postJsonRpc(rpcUrl, {
+            jsonrpc: "2.0",
+            id: 1,
+            method: "eth_getBlockByNumber",
+            params: [`0x${priorBlk.toString(16)}`, false],
+          });
+          const txList = blkResp?.result?.transactions;
+          if (Array.isArray(txList)) {
+            for (const h of txList) {
+              if (typeof h === "string") consumedTxHashes.add(h.toLowerCase());
+              else if (h && typeof h.hash === "string") consumedTxHashes.add(h.hash.toLowerCase());
+            }
+          }
+        }
+
+        const unconsumedCandidates = selectUnconsumedObservedVictimsForBlock({
+          windowIndex: winIdx,
+          targetBlock,
+          consumedTxHashes,
+        });
+
+        const { createBackrunVictimRuntime, pendingTxFromRpc } = await import("./runtime/backrun-victim-runtime.js");
+        const victimRuntime = await createBackrunVictimRuntime({
+          runtime,
+          provider,
+          rpcUrl,
+          executorAddress: botvmAddress,
+          ownerAddress: wallet.address,
+          dryRun: true,
+          evalBudgetMs,
+          log: (line) => console.log(`[searcher/replay-live] observed-backrun ${redactSecrets(line, rpcUrl)}`),
+        });
+
+        try {
+          const overlayHead = await victimRuntime.ready();
+          await victimRuntime.settled();
+          const evaluated: Array<Record<string, unknown>> = [];
+          let missingRpcTxCount = 0;
+          let bestSimGrossWei = 0n;
+          let bestNetWei = 0n;
+
+          for (const cand of unconsumedCandidates) {
+            const txRes = await victimRuntime.rpc.postSingle({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "eth_getTransactionByHash",
+              params: [cand.txHash],
+            });
+            if (txRes.error || !txRes.result || typeof txRes.result !== "object") {
+              missingRpcTxCount++;
+              continue;
+            }
+            const txEv = pendingTxFromRpc(txRes.result as Record<string, unknown>);
+            if (!txEv.to) continue;
+            const waves: BackrunEvaluatedWave[] = [];
+            const report = await victimRuntime.evaluate({
+              tx: txEv,
+              head: overlayHead,
+              skipSenderNonceCheck: true,
+              blockPrefixTxs: [],
+              evalBudgetMs,
+              onWaveReady: async (w) => {
+                waves.push(w);
+              },
+            });
+            const gross = report.diagnostics?.bestGrossWeth ?? 0n;
+            const net = waves.reduce((acc, w) => (w.expectedNetProfitWei > acc ? w.expectedNetProfitWei : acc), 0n);
+            if (gross > bestSimGrossWei) bestSimGrossWei = gross;
+            if (net > bestNetWei) bestNetWei = net;
+            evaluated.push({
+              victimTxHash: cand.txHash,
+              source: cand.source,
+              firstSeenHeadBlock: cand.firstSeenHeadBlock,
+              outcome: report.outcome,
+              impactedEdges: report.impact?.triggeredEdgeIds.length ?? 0,
+              waves: waves.length,
+              bestGrossWeth: gross.toString(),
+              bestNetProfitWei: net.toString(),
+            });
+          }
+
+          const summary = {
+            schema: "observed-victims-replay-summary/v1",
+            runDir,
+            targetBlock,
+            anchorBlock,
+            hasOrderflowJournal: existsSync(orderflowWinFile) && winIdx.headByBlock.has(targetBlock - 1),
+            totalWindowRecords: winRecords.length,
+            unconsumedAdmittedCandidates: unconsumedCandidates.length,
+            missingRpcTxCount,
+            evaluatedCount: evaluated.length,
+            bestSimGrossProfitWei: bestSimGrossWei.toString(),
+            bestSubmittedNetEvWei: bestNetWei.toString(),
+            victims: evaluated,
+          };
+          const summaryPath = join(logsDir, "observed-victims-replay-summary.json");
+          await writeFile(summaryPath, serializeBigIntJson(summary, 2) + "\n", { mode: 0o600 });
+          console.log(
+            `[searcher/replay-live] ${serializeBigIntJson({
+              phase: "finished",
+              mode: "observed-victims",
+              summaryPath,
+              unconsumedAdmittedCandidates: unconsumedCandidates.length,
+              evaluatedCount: evaluated.length,
+              bestSimGrossProfitWei: bestSimGrossWei.toString(),
+              bestSubmittedNetEvWei: bestNetWei.toString(),
+            })}`,
+          );
         } finally {
           await victimRuntime.shutdown();
         }

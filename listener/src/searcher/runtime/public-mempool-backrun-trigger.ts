@@ -20,6 +20,10 @@ import {
 import { MevBlockerExecutor } from "../execution/mev-blocker-channel.js";
 import { MevBlockerWsCollector } from "../orderflow/mev-blocker-source.js";
 import {
+  ObservedOrderflowJournal,
+  resolveOrderflowJournalDirFromContinuationDir,
+} from "../orderflow/observed-orderflow-journal.js";
+import {
   buildPublicMempoolTouchAddressSet,
   defaultIndirectCallersPath,
   IndirectCallerTracker,
@@ -312,12 +316,34 @@ export async function startPublicMempoolBackrunTrigger(input: {
       `learnedCallers=${indirectCallerTracker.size} seededCallers=${indirectCallerTracker.seededCount}`,
   );
 
+  const mevTargetBlockSpan: 1 | 2 = env.SEARCHER_BACKRUN_TARGET_BLOCK_SPAN === "1" ? 1 : 2;
+  const orderflowJournalDir = resolveOrderflowJournalDirFromContinuationDir(
+    env.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR,
+  );
+  const orderflowJournal = orderflowJournalDir
+    ? new ObservedOrderflowJournal({
+        directory: orderflowJournalDir,
+        onError: (err) => log(`orderflow journal error: ${err.message}`),
+      })
+    : undefined;
+
+  let ownerSnapshot: { hash: string; balanceWei: bigint; nonce: number } | undefined;
+  let victimRuntime: BackrunVictimRuntime | undefined;
+
   const publicCollector = new PublicMempoolWsCollector({
     wsUrl: settings.wsUrl,
     httpRpcUrl: input.rpcUrl,
     admissionFilter,
     requireRawSignedTx: !input.dryRun,
     maxDispatchQueueSize: settings.queueSize,
+    ...(orderflowJournal
+      ? {
+          onOrderflowObserved: (ev) => {
+            const headNum = victimRuntime?.currentHead()?.number ?? 0;
+            if (headNum > 0) orderflowJournal.recordTxEvent(headNum, ev);
+          },
+        }
+      : {}),
     onLog: (level, msg) => {
       const line = `[searcher/public-mempool-source] ${safe(msg)}`;
       if (level === "error") console.error(line);
@@ -330,6 +356,14 @@ export async function startPublicMempoolBackrunTrigger(input: {
     ? new MevBlockerWsCollector({
         ...(env.MEV_BLOCKER_WS_URL ? { wsUrl: env.MEV_BLOCKER_WS_URL } : {}),
         apiKey: apiKey!,
+        ...(orderflowJournal
+          ? {
+              onOrderflowObserved: (ev) => {
+                const headNum = victimRuntime?.currentHead()?.number ?? 0;
+                if (headNum > 0) orderflowJournal.recordTxEvent(headNum, ev);
+              },
+            }
+          : {}),
         onLog: (level, msg) => {
           const line = `[searcher/backrun-source] ${safe(msg)}`;
           if (level === "error") console.error(line);
@@ -338,9 +372,6 @@ export async function startPublicMempoolBackrunTrigger(input: {
         },
       })
     : undefined;
-
-  let ownerSnapshot: { hash: string; balanceWei: bigint; nonce: number } | undefined;
-  let victimRuntime: BackrunVictimRuntime | undefined;
   const ownerState = async (): Promise<{ balanceWei: bigint; nonce: number }> => {
     const head = victimRuntime?.currentHead();
     const tag = head?.hash ?? "latest";
@@ -402,7 +433,7 @@ export async function startPublicMempoolBackrunTrigger(input: {
         },
         dryRun: input.dryRun,
         allowLiveSubmission: !input.dryRun && allowLive,
-        targetBlockSpan: env.SEARCHER_BACKRUN_TARGET_BLOCK_SPAN === "1" ? 1 : 2,
+        targetBlockSpan: mevTargetBlockSpan,
         minNetProfitWei: settings.minNetProfitWei,
         profitMode,
         shadowLogPath: env.SEARCHER_BACKRUN_SHADOW_LOG ?? join(process.cwd(), "logs", "backrun-shadow.jsonl"),
@@ -612,6 +643,28 @@ export async function startPublicMempoolBackrunTrigger(input: {
     publicCollector.start(),
     ...(mevCollector ? [mevCollector.start()] : []),
   ]);
+  const recordHeadForJournal = (blockNumber: number, blockHash: string): void => {
+    orderflowJournal?.recordHeadObserved({
+      headBlock: blockNumber,
+      blockHash,
+      flags: {
+        mevBlockerConnected: mevCollector?.isConnected() ?? false,
+        publicMempoolConnected: publicCollector.isConnected(),
+        publicMempoolSpan2: settings.targetBlockSpan === 2,
+        mevBlockerSpan2: mevTargetBlockSpan === 2,
+      },
+    });
+  };
+  const unsubscribeOrderflowHead = orderflowJournal
+    ? input.runtime.onPricingPublished((snap) => {
+        if (!snap.effectiveMids?.complete) return;
+        recordHeadForJournal(snap.sourceBlock, snap.sourceBlockHash);
+      })
+    : undefined;
+  const currentAfterStart = victimRuntime.currentHead();
+  if (currentAfterStart) {
+    recordHeadForJournal(currentAfterStart.number, currentAfterStart.hash);
+  }
   log(
     `started trigger=${triggerConfig.mode} mode=${input.dryRun ? "dry-run" : "live"} ` +
       `concurrency=${settings.concurrency} queueSize=${settings.queueSize} ` +
@@ -625,10 +678,12 @@ export async function startPublicMempoolBackrunTrigger(input: {
       if (stopped) return;
       stopped = true;
       unsubscribeCanonicalLogs();
+      unsubscribeOrderflowHead?.();
       clearInterval(headTimer);
       clearInterval(statsTimer);
       await publicCollector.stop().catch(() => {});
       await mevCollector?.stop().catch(() => {});
+      await orderflowJournal?.close().catch(() => {});
       indirectCallerTracker.flush();
       await victimRuntime?.shutdown().catch(() => {});
       log(`stopped final_metrics=${JSON.stringify(metrics())}`);

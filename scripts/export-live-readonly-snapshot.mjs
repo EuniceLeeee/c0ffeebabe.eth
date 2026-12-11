@@ -48,6 +48,10 @@ const ALLOWED_CACHE_FILES = new Set([
   "program-bindings-cache.json",
   "sql-topology-cache.json",
 ]);
+const ORDERFLOW_RECORD_VERSION = 1;
+const ORDERFLOW_RECORD_BYTES = 48;
+const ORDERFLOW_SEGMENT_BLOCKS = 64;
+const ORDERFLOW_SEGMENT_RE = /^segment-([0-9]+)\.bin$/;
 const FORBIDDEN_NAME_RE =
   /(?:^|\/)(?:\.\.|rpc-private\.json|permit\.json|config\.json|.*\.credential\.json|\.env(?:\..*)?|.*private.*key.*)$/i;
 
@@ -395,6 +399,76 @@ function collectLatestRunCacheEntries(rootReal) {
   return entries;
 }
 
+function buildOrderflowAllowedHeadBlocks(anchorBlock, orderflowTargetBlocks) {
+  const allowed = new Set();
+  if (Array.isArray(orderflowTargetBlocks) && orderflowTargetBlocks.length > 0) {
+    for (const blk of orderflowTargetBlocks) {
+      if (!Number.isSafeInteger(blk) || blk <= 0) continue;
+      if (blk > 2) allowed.add(blk - 2);
+      if (blk > 1) allowed.add(blk - 1);
+      allowed.add(blk);
+    }
+    return allowed;
+  }
+  // Default 2-block lookback window covering both anchor=N-1 (backrun/prefix) and anchor=N-2 (blockscan).
+  for (let b = Math.max(1, anchorBlock - 1); b <= anchorBlock + 2; b++) {
+    allowed.add(b);
+  }
+  return allowed;
+}
+
+function collectFilteredOrderflowWindow(rootReal, anchorBlock, orderflowTargetBlocks) {
+  const journalDir = join(rootReal, "orderflow-journal");
+  if (!existsSync(journalDir)) return null;
+  let journalReal;
+  try {
+    journalReal = assertContainedRealDir(rootReal, journalDir);
+  } catch {
+    return null;
+  }
+
+  const allowedHeadBlocks = buildOrderflowAllowedHeadBlocks(anchorBlock, orderflowTargetBlocks);
+  if (allowedHeadBlocks.size === 0) {
+    return { buffer: Buffer.alloc(0), recordCount: 0 };
+  }
+
+  const neededSegBases = new Set();
+  for (const blk of allowedHeadBlocks) {
+    neededSegBases.add(Math.floor(blk / ORDERFLOW_SEGMENT_BLOCKS) * ORDERFLOW_SEGMENT_BLOCKS);
+  }
+
+  const sortedSegBases = [...neededSegBases].sort((a, b) => a - b);
+  const slices = [];
+  for (const segBase of sortedSegBases) {
+    const fileName = `segment-${segBase}.bin`;
+    assert(ORDERFLOW_SEGMENT_RE.test(fileName), `invalid orderflow segment name: ${fileName}`);
+    const segPath = join(journalReal, fileName);
+    if (!existsSync(segPath)) continue;
+    let info;
+    try {
+      info = assertContainedRealFile(rootReal, segPath);
+    } catch {
+      continue;
+    }
+    const fullLen = Math.floor(info.size / ORDERFLOW_RECORD_BYTES) * ORDERFLOW_RECORD_BYTES;
+    if (fullLen <= 0) continue;
+    const raw = readFileSync(info.real);
+    const limit = Math.min(fullLen, Math.floor(raw.length / ORDERFLOW_RECORD_BYTES) * ORDERFLOW_RECORD_BYTES);
+    for (let off = 0; off < limit; off += ORDERFLOW_RECORD_BYTES) {
+      if (raw[off] !== ORDERFLOW_RECORD_VERSION) continue;
+      const headBlk = raw.readUInt32BE(off + 4);
+      if (allowedHeadBlocks.has(headBlk)) {
+        slices.push(Buffer.from(raw.subarray(off, off + ORDERFLOW_RECORD_BYTES)));
+      }
+    }
+  }
+
+  return {
+    buffer: slices.length > 0 ? Buffer.concat(slices) : Buffer.alloc(0),
+    recordCount: slices.length,
+  };
+}
+
 /**
  * Stream a rewound read-only snapshot tar archive to `outStream` (stdout).
  * Selects the last committed delta with `delta.source.number <= anchorBlock` (merged-delta safe).
@@ -404,6 +478,7 @@ export async function exportLiveSnapshotTarToStream({
   pointerFile,
   anchorBlock,
   includeReady = true,
+  orderflowTargetBlocks = null,
   outStream = process.stdout,
 }) {
   assert(
@@ -510,6 +585,8 @@ export async function exportLiveSnapshotTarToStream({
     rewoundPayload,
   ]);
 
+  const orderflowWindow = collectFilteredOrderflowWindow(rootReal, anchorBlock, orderflowTargetBlocks);
+
   const manifest = {
     schema: "live-readonly-export/v1",
     pointerFile,
@@ -520,6 +597,8 @@ export async function exportLiveSnapshotTarToStream({
     deltaCount: selectedChainDesc.length,
     readyFromBlock: readyMeta.readyFromBlock,
     readyToBlock: readyMeta.readyToBlock,
+    hasOrderflow: orderflowWindow !== null,
+    orderflowRecordCount: orderflowWindow ? orderflowWindow.recordCount : 0,
   };
   await writeTarBufferEntry(
     outStream,
@@ -549,6 +628,9 @@ export async function exportLiveSnapshotTarToStream({
       item.info.size,
     );
   }
+  if (orderflowWindow !== null) {
+    await writeTarBufferEntry(outStream, "orderflow/window.bin", orderflowWindow.buffer);
+  }
 
   if (includeReady && readyMeta.readyDir) {
     for (const entry of collectAllowlistedReleaseEntries(rootReal, readyMeta.readyDir)) {
@@ -569,6 +651,7 @@ function parseCliArgs(argv) {
   let pointerFile = null;
   let anchorBlock = null;
   let includeReady = true;
+  let orderflowTargetBlocks = null;
   let liveRootOverride = null;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -588,6 +671,15 @@ function parseCliArgs(argv) {
       const raw = argv[++i] ?? "";
       assert(raw === "0" || raw === "1", `invalid --include-ready: ${raw}`);
       includeReady = raw === "1";
+    } else if (arg === "--orderflow-target-blocks") {
+      const raw = argv[++i] ?? "";
+      assert(raw.length > 0 && raw.length <= 16_384, "invalid --orderflow-target-blocks");
+      const parts = raw.split(",").map((s) => s.trim()).filter((s) => s.length > 0);
+      assert(parts.length > 0 && parts.length <= 1_000, "--orderflow-target-blocks count must be in [1, 1000]");
+      orderflowTargetBlocks = parts.map((p) => {
+        assert(/^[1-9][0-9]*$/.test(p), `invalid block in --orderflow-target-blocks: ${p}`);
+        return Number(p);
+      });
     } else if (arg === "--live-root") {
       assert(
         typeof process.getuid === "function" && process.getuid() !== 0,
@@ -605,6 +697,7 @@ function parseCliArgs(argv) {
     pointerFile,
     anchorBlock,
     includeReady,
+    orderflowTargetBlocks,
     liveRoot: liveRootOverride ?? DEFAULT_MANUAL_LIVE_ROOT,
   };
 }
@@ -621,6 +714,7 @@ async function runCli(argv) {
     pointerFile: opts.pointerFile,
     anchorBlock: opts.anchorBlock,
     includeReady: opts.includeReady,
+    orderflowTargetBlocks: opts.orderflowTargetBlocks,
     outStream: process.stdout,
   });
 }
