@@ -1,0 +1,39 @@
+{
+  "format": "selector-program/v1",
+  "id": "fermi-swap-with-allowances",
+  "directOutput": true,
+  "protectedAddresses": [
+    "$target",
+    "$route.tokenIn",
+    "$route.tokenOut"
+  ],
+  "debitMaximum": {
+    "runtime": "amountIn"
+  },
+  "unchangedExternalTokens": true,
+  "unchangedNative": true,
+  "steps": [
+    {
+      "id": "fermiSwapWithAllowances",
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "verifyAllowance": true
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function fermiSwapWithAllowances(address, address, int256, uint256, address) returns (uint256, uint256)",
+        "args": [
+          "$route.tokenIn",
+          "$route.tokenOut",
+          {
+            "runtime": "amountIn"
+          },
+          "$minAmountOut",
+          "$recipient"
+        ]
+      }
+    }
+  ]
+}

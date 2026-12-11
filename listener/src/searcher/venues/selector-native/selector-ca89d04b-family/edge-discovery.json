@@ -1,0 +1,100 @@
+{
+  "type": "eventSwap",
+  "source": {
+    "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+    "inputs": [
+      "0xca89d04b",
+      "0x23b872dd",
+      "0xa9059cbb"
+    ],
+    "outputs": [
+      "0xca89d04b"
+    ],
+    "call": {
+      "exactArgs": 5,
+      "nonZeroSender": true,
+      "senderNotTarget": true,
+      "addrArgs": {
+        "tokIn": {
+          "index": 0,
+          "notTarget": true
+        },
+        "tokOut": {
+          "index": 1,
+          "notTarget": true
+        },
+        "recipient": {
+          "index": 4,
+          "notTarget": true,
+          "zeroFallbackToSender": true
+        }
+      },
+      "uintArgs": {
+        "amtArg": 2,
+        "minOut": {
+          "index": 3,
+          "allowZero": true
+        }
+      }
+    },
+    "variantMode": "first",
+    "eventVariants": [
+      {
+        "topic0": "0x1eeaa4acf3c225a4033105c2647625dbb298dec93b14e16253c4231e26c02b1d",
+        "topicCount": 4,
+        "dataWords": 3,
+        "matchAddr": {
+          "topic1": "$sender",
+          "topic2": "$tokIn",
+          "topic3": "$tokOut",
+          "data2": "$recipient"
+        },
+        "matchUint": {
+          "data0": "$amtArg"
+        },
+        "uintFields": {
+          "amountIn": "data0",
+          "amountOut": "data1"
+        },
+        "evidence": "fermi-swap-with-allowances-exact-in"
+      },
+      {
+        "topic0": "0x1eeaa4acf3c225a4033105c2647625dbb298dec93b14e16253c4231e26c02b1d",
+        "topicCount": 4,
+        "dataWords": 3,
+        "matchAddr": {
+          "topic1": "$sender",
+          "topic2": "$tokIn",
+          "topic3": "$tokOut",
+          "data2": "$recipient"
+        },
+        "uintFields": {
+          "amountIn": "data0",
+          "amountOut": "data1"
+        },
+        "evidence": "fermi-swap-with-allowances-signed"
+      }
+    ],
+    "settlement": {
+      "order": "transfersBeforeEvent",
+      "afterPrevEvent": true,
+      "in": {
+        "scope": "subtree",
+        "beforeEvent": true,
+        "token": "$tokIn",
+        "from": "$sender",
+        "notTo": "$sender",
+        "amount": "$amountIn"
+      },
+      "out": {
+        "scope": "subtree",
+        "beforeEvent": true,
+        "token": "$tokOut",
+        "notFrom": "$recipient",
+        "to": "$recipient",
+        "amount": "$amountOut"
+      }
+    },
+    "evidence": "fermi-swap-with-allowances-swapped-event"
+  }
+}

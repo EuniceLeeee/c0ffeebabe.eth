@@ -1,0 +1,452 @@
+{
+  "format": "selector-family/v2",
+  "selector": "0x9908fc8b",
+  "signature": "function swap(address, address, uint256, uint256, address, uint256) returns (uint256)",
+  "domain": "swap",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_9908FC8B_ENABLED"
+  },
+  "directState": {
+    "pool": "edge.poolAddress",
+    "assets": [
+      "edge.tokenIn",
+      "edge.tokenOut"
+    ],
+    "watch": "pool-touch",
+    "on": [
+      "call-target",
+      "log-emitter",
+      "asset-transfer-endpoint",
+      "oracle"
+    ],
+    "unclassifiedWatch": "each-block",
+    "discoveryRuleHash": "4e745c1164c8debcb8e205d5ea6cbd7c50f8b55a30aaebf518a10a3934e82515"
+  },
+  "oracleTouch": {
+    "format": "selector-oracle-touch/v1",
+    "probes": [
+      {
+        "id": "prop-amm-oracle-and-vault",
+        "kind": "oracle-getters",
+        "rootCalls": [
+          {
+            "to": "$pool",
+            "call": "function oracle() view returns (address)"
+          },
+          {
+            "to": "$pool",
+            "call": "function vault() view returns (address)"
+          },
+          {
+            "to": "$pool",
+            "call": "function fermi() view returns (address)"
+          },
+          {
+            "to": "$pool",
+            "call": "function traderVault() view returns (address)"
+          },
+          {
+            "to": "$pool",
+            "call": "function propAMM() view returns (address)"
+          },
+          {
+            "to": "$pool",
+            "call": "function getVault(address, address) view returns (address)",
+            "args": [
+              "$tokenIn",
+              "$tokenOut"
+            ]
+          },
+          {
+            "to": "$pool",
+            "call": "function getVault(address, address) view returns (address)",
+            "args": [
+              "$tokenOut",
+              "$tokenIn"
+            ]
+          },
+          {
+            "to": "$pool",
+            "call": "function vaultFor(address, address) view returns (address)",
+            "args": [
+              "$tokenIn",
+              "$tokenOut"
+            ]
+          },
+          {
+            "to": "$pool",
+            "call": "function vaultFor(address, address) view returns (address)",
+            "args": [
+              "$tokenOut",
+              "$tokenIn"
+            ]
+          }
+        ],
+        "traceCalls": [
+          {
+            "to": "$pool",
+            "call": "function quote(address, address, uint256) returns (uint256)",
+            "args": [
+              "$tokenIn",
+              "$tokenOut",
+              "1000000"
+            ]
+          },
+          {
+            "to": "$pool",
+            "call": "function quote(address, address, uint256) returns (uint256)",
+            "args": [
+              "$tokenIn",
+              "$tokenOut",
+              "1000000000000000"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "programs": [
+    {
+      "type": "independentIdentity",
+      "values": {
+        "abi": {
+          "pairListRead": [
+            "function getPairs() view returns ((address, address)[])"
+          ]
+        }
+      },
+      "binding": {
+        "flow": {
+          "version": 1,
+          "steps": [
+            {
+              "id": "identity",
+              "requirements": {
+                "transports": [
+                  "eth-call"
+                ]
+              },
+              "requests": [
+                {
+                  "id": "identity:pairList",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "pairListRead",
+                      "getPairs()",
+                      []
+                    ]
+                  },
+                  "completion": "return-data"
+                }
+              ],
+              "decode": [
+                {
+                  "let": "pairs",
+                  "value": {
+                    "op": "decodeCanonical",
+                    "args": [
+                      "pairListRead",
+                      "getPairs()",
+                      {
+                        "op": "get",
+                        "args": [
+                          {
+                            "op": "returned",
+                            "args": [
+                              "identity:pairList"
+                            ]
+                          },
+                          "data"
+                        ]
+                      },
+                      0
+                    ]
+                  }
+                },
+                {
+                  "assert": {
+                    "op": "some",
+                    "args": [
+                      "$pairs",
+                      "pair",
+                      {
+                        "op": "or",
+                        "args": [
+                          {
+                            "op": "and",
+                            "args": [
+                              {
+                                "op": "sameAddress",
+                                "args": [
+                                  {
+                                    "op": "at",
+                                    "args": [
+                                      "$pair",
+                                      0
+                                    ]
+                                  },
+                                  "$scope.tokenIn"
+                                ]
+                              },
+                              {
+                                "op": "sameAddress",
+                                "args": [
+                                  {
+                                    "op": "at",
+                                    "args": [
+                                      "$pair",
+                                      1
+                                    ]
+                                  },
+                                  "$scope.tokenOut"
+                                ]
+                              }
+                            ]
+                          },
+                          {
+                            "op": "and",
+                            "args": [
+                              {
+                                "op": "sameAddress",
+                                "args": [
+                                  {
+                                    "op": "at",
+                                    "args": [
+                                      "$pair",
+                                      0
+                                    ]
+                                  },
+                                  "$scope.tokenOut"
+                                ]
+                              },
+                              {
+                                "op": "sameAddress",
+                                "args": [
+                                  {
+                                    "op": "at",
+                                    "args": [
+                                      "$pair",
+                                      1
+                                    ]
+                                  },
+                                  "$scope.tokenIn"
+                                ]
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  "error": "token pair not in pool pairList"
+                },
+                {
+                  "return": {
+                    "direction": "prop-amm-pair-list",
+                    "tokenIn": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            "$scope.tokenIn"
+                          ]
+                        }
+                      ]
+                    },
+                    "tokenOut": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            "$scope.tokenOut"
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                }
+              ]
+            }
+          ],
+          "result": "$steps.identity"
+        },
+        "descriptor": {
+          "direction": "prop-amm-pair-list",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$binding.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$binding.tokenOut"
+            ]
+          }
+        }
+      },
+      "checks": [
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenIn",
+              "$scope.tokenIn"
+            ]
+          },
+          "error": "identity input differs from edge"
+        },
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenOut",
+              "$scope.tokenOut"
+            ]
+          },
+          "error": "identity output differs from edge"
+        }
+      ]
+    },
+    {
+      "type": "execution",
+      "resourceValues": {
+        "inputs": [
+          "sqlEdge"
+        ]
+      },
+      "routes": {
+        "target": "$descriptor.pool",
+        "directions": [
+          {
+            "id": "swap",
+            "enabled": true,
+            "tokenIn": "$descriptor.tokenIn",
+            "tokenOut": "$descriptor.tokenOut",
+            "taxonomy": {
+              "slotKind": "swap"
+            },
+            "fields": {
+              "pool": "$descriptor.pool"
+            }
+          }
+        ],
+        "venue": {
+          "kind": "address-pool",
+          "pool": {
+            "op": "lower",
+            "args": [
+              {
+                "op": "address",
+                "args": [
+                  "$descriptor.pool"
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "execution": {
+        "version": 2,
+        "requireCanonicalSource": true,
+        "settlement": {
+          "directOutput": true
+        },
+        "protectedAddresses": [
+          "$target",
+          "$route.tokenIn",
+          "$route.tokenOut"
+        ],
+        "steps": [
+          {
+            "id": "transferInput",
+            "call": {
+              "target": "$route.tokenIn",
+              "signature": "function transfer(address, uint256) returns (bool)",
+              "args": [
+                "$target",
+                {
+                  "runtime": "amountIn"
+                }
+              ]
+            }
+          },
+          {
+            "id": "swap",
+            "call": {
+              "target": "$target",
+              "signature": "function swap(address, address, uint256, uint256, address, uint256) returns (uint256)",
+              "args": [
+                "$route.tokenIn",
+                "$route.tokenOut",
+                {
+                  "runtime": "amountIn"
+                },
+                "$minAmountOut",
+                "$recipient",
+                "115792089237316195423570985008687907853269984665640564039457584007913129639935"
+              ]
+            }
+          }
+        ],
+        "effects": [
+          {
+            "kind": "debit",
+            "token": "$route.tokenIn",
+            "account": "$executor",
+            "maximum": {
+              "runtime": "amountIn"
+            }
+          },
+          {
+            "kind": "credit",
+            "token": "$route.tokenOut",
+            "account": "$recipient",
+            "minimum": "$minAmountOut"
+          },
+          {
+            "kind": "unchanged-token",
+            "token": "$route.tokenOut",
+            "account": "$executor",
+            "when": "$externalRecipient"
+          },
+          {
+            "kind": "unchanged-token",
+            "token": "$route.tokenIn",
+            "account": "$recipient",
+            "when": "$externalRecipient"
+          },
+          {
+            "kind": "unchanged-native"
+          }
+        ]
+      },
+      "refreshPolicy": "on-touch",
+      "sourceRefreshPolicy": "on-touch",
+      "projection": {
+        "descriptor": {
+          "pool": "$target",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenOut"
+            ]
+          }
+        }
+      }
+    }
+  ]
+}

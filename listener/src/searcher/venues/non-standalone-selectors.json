@@ -857,11 +857,6 @@
       "category": "fallback-selector",
       "reason": "Zero 4-byte selector / custom gas-mined bot & NFT fallback entrypoint"
     },
-    "0x9908fc8b": {
-      "signature": "swap(address,address,uint256,uint256,address,uint256)",
-      "category": "permissioned-pmm-rfq",
-      "reason": "Whitelisted PMM pool; verified on-chain to revert for unprivileged callers"
-    },
     "0x865f5093": {
       "signature": "exactInputSingle((address,address,address,bool,uint128,uint128,address,uint256,uint128,bytes))",
       "category": "permissioned-pmm-rfq",

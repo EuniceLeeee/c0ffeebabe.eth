@@ -127,5 +127,5 @@ test("every swap/protocol selector family with discover.mjs + edge-discovery.jso
   );
   assert.deepEqual(discoveredCredit, ["032d2276", "10259f26", "4b3fd148", "4b8a3529", "50d8cd4b", "a415bcad", "f3fef3a3"]);
   assert.deepEqual(discoveredClaim, ["bc25cf77"]);
-  assert.equal(discoveredSwapProtocol.length, 95);
+  assert.equal(discoveredSwapProtocol.length, 97);
 });

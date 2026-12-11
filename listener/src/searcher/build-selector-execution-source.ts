@@ -526,6 +526,9 @@ export function compileIdentitySource(identitySource: unknown, expected?: { read
     if (Object.hasOwn(option, "tokenList")) {
       return compileTokenListIdentityOption(option, { allowNativeToken: allowNative });
     }
+    if (Object.hasOwn(option, "pairList")) {
+      return compilePairListIdentityOption(option, { allowNativeToken: allowNative });
+    }
     if (option.tokenIn === null) {
       need(expected?.domain === undefined || expected.domain === "claim", "tokenIn: null identity option is only valid for domain='claim'");
       return compileEndpointIdentityOption(option, { allowNativeToken: allowNative, zeroInputClaim: true });
@@ -778,6 +781,86 @@ function compileTokenListIdentityOption(option: Data, config: { allowNativeToken
             { let: "tokens", value: op("map", "$rawTokens", "tok", op("lower", op("address", "$tok"))) },
             { assert: op("some", "$tokens", "tok", op("sameAddress", "$tok", "$scope.tokenIn")), error: "tokenIn not in pool tokenList" },
             { assert: op("some", "$tokens", "tok", op("sameAddress", "$tok", "$scope.tokenOut")), error: "tokenOut not in pool tokenList" },
+            { return: { direction: option.id, tokenIn: op("lower", op("address", "$scope.tokenIn")), tokenOut: op("lower", op("address", "$scope.tokenOut")) } },
+          ],
+        }],
+        result: "$steps.identity",
+      },
+      descriptor: {
+        direction: option.id,
+        tokenIn: op("address", "$binding.tokenIn"),
+        tokenOut: op("address", "$binding.tokenOut"),
+        ...(config.allowNativeToken ? { allowNativeToken: true } : {}),
+      },
+    },
+    checks: [
+      { assert: op("sameAddress", "$descriptor.tokenIn", "$scope.tokenIn"), error: "identity input differs from edge" },
+      { assert: op("sameAddress", "$descriptor.tokenOut", "$scope.tokenOut"), error: "identity output differs from edge" },
+    ],
+  };
+}
+
+function compilePairListIdentityOption(option: Data, config: { allowNativeToken: boolean }): Data {
+  keys(option, ["id", "pairList"]);
+  const isStr = typeof option.pairList === "string";
+  need(isStr || obj(option.pairList), "invalid pairList getter");
+  const sigStr = isStr ? option.pairList : option.pairList.call;
+  const rawArgs: unknown[] = isStr ? [] : (option.pairList.args ?? []);
+  const outIdx: number = isStr ? 0 : (option.pairList.output ?? 0);
+  if (!isStr) {
+    const allowed = new Set(["call", "args", "output"]);
+    need(Object.keys(option.pairList).every(k => allowed.has(k)), "unexpected fields on pairList specification");
+  }
+  need(typeof sigStr === "string" && Array.isArray(rawArgs) && Number.isSafeInteger(outIdx) && outIdx >= 0,
+    "invalid pairList specification");
+  for (const arg of rawArgs) validateIdentityCallArg(arg);
+  const fn = FunctionFragment.from(sigStr);
+  const outParam = fn.outputs[outIdx];
+  need(
+    fn.stateMutability === "view" &&
+      fn.inputs.length === rawArgs.length &&
+      outIdx < fn.outputs.length &&
+      outParam?.baseType === "array" &&
+      outParam.arrayChildren?.baseType === "tuple" &&
+      outParam.arrayChildren.components?.length === 2 &&
+      outParam.arrayChildren.components[0]?.type === "address" &&
+      outParam.arrayChildren.components[1]?.type === "address",
+    "pairList getter must be a view returning (address,address)[]",
+  );
+  const alias = "pairListRead", reqId = "identity:pairList", signature = fn.format("sighash");
+  return {
+    type: "independentIdentity",
+    values: { abi: { [alias]: [fn.format("full")] } },
+    binding: {
+      flow: {
+        version: 1,
+        steps: [{
+          id: "identity",
+          requirements: { transports: ["eth-call"] },
+          requests: [{ id: reqId, kind: "eth-call", to: "$target", data: op("encode", alias, signature, rawArgs), completion: "return-data" }],
+          decode: [
+            { let: "pairs", value: op("decodeCanonical", alias, signature, op("get", op("returned", reqId), "data"), outIdx) },
+            {
+              assert: op(
+                "some",
+                "$pairs",
+                "pair",
+                op(
+                  "or",
+                  op(
+                    "and",
+                    op("sameAddress", op("at", "$pair", 0), "$scope.tokenIn"),
+                    op("sameAddress", op("at", "$pair", 1), "$scope.tokenOut"),
+                  ),
+                  op(
+                    "and",
+                    op("sameAddress", op("at", "$pair", 0), "$scope.tokenOut"),
+                    op("sameAddress", op("at", "$pair", 1), "$scope.tokenIn"),
+                  ),
+                ),
+              ),
+              error: "token pair not in pool pairList",
+            },
             { return: { direction: option.id, tokenIn: op("lower", op("address", "$scope.tokenIn")), tokenOut: op("lower", op("address", "$scope.tokenOut")) } },
           ],
         }],

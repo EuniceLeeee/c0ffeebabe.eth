@@ -1,0 +1,47 @@
+{
+  "format": "selector-program/v1",
+  "id": "prop-amm-swap",
+  "directOutput": true,
+  "protectedAddresses": [
+    "$target",
+    "$route.tokenIn",
+    "$route.tokenOut"
+  ],
+  "debitMaximum": {
+    "runtime": "amountIn"
+  },
+  "unchangedExternalTokens": true,
+  "unchangedNative": true,
+  "steps": [
+    {
+      "id": "transferInput",
+      "call": {
+        "target": "$route.tokenIn",
+        "signature": "function transfer(address, uint256) returns (bool)",
+        "args": [
+          "$target",
+          {
+            "runtime": "amountIn"
+          }
+        ]
+      }
+    },
+    {
+      "id": "swap",
+      "call": {
+        "target": "$target",
+        "signature": "function swap(address, address, uint256, uint256, address, uint256) returns (uint256)",
+        "args": [
+          "$route.tokenIn",
+          "$route.tokenOut",
+          {
+            "runtime": "amountIn"
+          },
+          "$minAmountOut",
+          "$recipient",
+          "115792089237316195423570985008687907853269984665640564039457584007913129639935"
+        ]
+      }
+    }
+  ]
+}

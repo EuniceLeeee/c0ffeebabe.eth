@@ -1,0 +1,20 @@
+{
+  "format": "selector-oracle-touch/v1",
+  "selector": "0xca89d04b",
+  "probes": [
+    {
+      "id": "fermi-oracle-and-vault",
+      "kind": "oracle-getters",
+      "rootCalls": [
+        {
+          "to": "$pool",
+          "call": "function fermi() view returns (address)"
+        },
+        {
+          "to": "$pool",
+          "call": "function traderVault() view returns (address)"
+        }
+      ]
+    }
+  ]
+}

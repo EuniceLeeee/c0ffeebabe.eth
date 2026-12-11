@@ -1,0 +1,41 @@
+{
+  "format": "identity-options/v1",
+  "selector": "0xca89d04b",
+  "signature": "function fermiSwapWithAllowances(address, address, int256, uint256, address) returns (uint256, uint256)",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_CA89D04B_ENABLED"
+  },
+  "options": [
+    {
+      "id": "fermi-enabled-forward",
+      "tokenIn": "$scope.tokenIn",
+      "tokenOut": "$scope.tokenOut",
+      "checks": [
+        {
+          "call": "function isEnabled(address, address) view returns (bool)",
+          "args": [
+            "$scope.tokenIn",
+            "$scope.tokenOut"
+          ],
+          "equals": true
+        }
+      ]
+    },
+    {
+      "id": "fermi-enabled-reverse",
+      "tokenIn": "$scope.tokenIn",
+      "tokenOut": "$scope.tokenOut",
+      "checks": [
+        {
+          "call": "function isEnabled(address, address) view returns (bool)",
+          "args": [
+            "$scope.tokenOut",
+            "$scope.tokenIn"
+          ],
+          "equals": true
+        }
+      ]
+    }
+  ]
+}
