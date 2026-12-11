@@ -1,6 +1,6 @@
 import { lstat, mkdir, readFile, readdir, realpath, writeFile } from "node:fs/promises";
 import { basename, dirname, relative, resolve, sep } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { readSelectorDiscoveryRuleHash } from "./venues/selector-discovery-rule-hash.js";
 import { isDeepStrictEqual } from "node:util";
 import { compileSelectorExecutionSource } from "./build-selector-execution-source.js";
@@ -8,11 +8,82 @@ import type { FamilyDomain } from "./venues/adapter-family-plugin.js";
 import { selectorNativeFamilyId } from "./venues/selector-native-definition.js";
 import { selectorNativeFundingFamilyId } from "./venues/selector-native-funding-definition.js";
 import { selectorNativeCreditFamilyId } from "./venues/selector-native-credit-definition.js";
-import { selectorNativeClaimFamilyId } from "./venues/selector-native-claim-definition.js";
 import { normalizeSelectorFamilyDefinition } from "./venues/selector-family-definition.js";
 import { productionFamilySourceDirectory } from "./venues/production-families/tracked-sources.js";
 
 const MARKER = "// Generated from selector-native JSON. Do not edit.";
+const REPO_SELECTOR_NATIVE_REGISTRY = resolve(dirname(fileURLToPath(import.meta.url)), "venues/selector-native");
+
+/**
+ * Explicitly frozen historical single-file (`selector-<hex>.json` without `execution.source.json`)
+ * family directories. Shrink-only ratchet: NEVER add new families here.
+ * Every new `swap` / `protocol` / `credit` / `claim` family MUST be authored as the unified
+ * 4-file source bundle (`execution.source.json`, `identity.source.json`, `programs/*.program.json`,
+ * `edge-discovery.json`) compiled through `compileSelectorExecutionSource`.
+ * Only `domain === "funding"` (flash-loan infrastructure) is exempt.
+ */
+export const FROZEN_LEGACY_SINGLE_FILE_FAMILY_DIRS: ReadonlySet<string> = new Set([
+  // Legacy credit (7)
+  "selector-032d2276-family",
+  "selector-10259f26-family",
+  "selector-4b3fd148-family",
+  "selector-4b8a3529-family",
+  "selector-50d8cd4b-family",
+  "selector-a415bcad-family",
+  "selector-f3fef3a3-family",
+  // Legacy protocol (47)
+  "selector-013efd8b-family",
+  "selector-01ec954a-family",
+  "selector-04e45aaf-family",
+  "selector-0b0d9c09-family",
+  "selector-10d1e85c-family",
+  "selector-11da60b4-family",
+  "selector-158ef93e-family",
+  "selector-1c2a0e40-family",
+  "selector-1d6e11f2-family",
+  "selector-1e1401f8-family",
+  "selector-22109682-family",
+  "selector-2adcb0c6-family",
+  "selector-38ed1739-family",
+  "selector-3bc52842-family",
+  "selector-441a3e70-family",
+  "selector-4d44e663-family",
+  "selector-52180208-family",
+  "selector-5c833bfd-family",
+  "selector-5cecb5f7-family",
+  "selector-66ae5880-family",
+  "selector-6b1d4db7-family",
+  "selector-6d0cb613-family",
+  "selector-73088bf7-family",
+  "selector-7c5e9ea4-family",
+  "selector-8033d687-family",
+  "selector-82ad56cb-family",
+  "selector-8433ea22-family",
+  "selector-852a12e3-family",
+  "selector-867904b4-family",
+  "selector-8e65b383-family",
+  "selector-91dd7346-family",
+  "selector-978d5f79-family",
+  "selector-9d2c110c-family",
+  "selector-a5841194-family",
+  "selector-a9059cbb-family",
+  "selector-aa9d21cb-family",
+  "selector-adc9772e-family",
+  "selector-bd6d894d-family",
+  "selector-c2a672e0-family",
+  "selector-c6a5026a-family",
+  "selector-cb495064-family",
+  "selector-cb70e273-family",
+  "selector-d0e30db0-family",
+  "selector-dfcd412e-family",
+  "selector-ee9c79da-family",
+  "selector-f3cd914c-family",
+  "selector-fa461e33-family",
+  // Legacy swap (3)
+  "selector-2bfb780c-family",
+  "selector-a88f90c1-family",
+  "selector-f4d2d412-family",
+]);
 export interface DeclarativeProductionEntry {
   readonly format: "selector-family/v2";
   readonly definitionFile: string;
@@ -54,7 +125,6 @@ export function renderDeclarativeProductionEntry(input: {
   const familyId = String(
     funding ? selectorNativeFundingFamilyId(doc)
       : doc.domain === "credit" ? selectorNativeCreditFamilyId(doc)
-      : doc.domain === "claim" ? selectorNativeClaimFamilyId(doc)
       : selectorNativeFamilyId(doc),
   );
   const moduleFile = resolve(sourceRoot, "searcher/venues/selector-family-module.ts");
@@ -86,9 +156,13 @@ export async function syncDeclarativeProductionEntries(input: {
   readonly rootDirectory: string;
   readonly productionDirectory?: string;
   readonly mode: "write" | "check";
+  /** Enforce the shrink-only legacy single-file freeze (defaults to true for the real repo registry). */
+  readonly enforceSourceAuthored?: boolean;
 }): Promise<ReadonlyMap<string, DeclarativeProductionEntry>> {
   const root = resolve(input.rootDirectory), sourceRoot = resolve(root, "src");
   const registry = resolve(sourceRoot, "searcher/venues/selector-native");
+  const enforceFrozenLegacy =
+    input.enforceSourceAuthored ?? (registry === REPO_SELECTOR_NATIVE_REGISTRY);
   const production = resolve(input.productionDirectory ?? productionFamilySourceDirectory(root));
   const entries = new Map<string, DeclarativeProductionEntry>(), ids = new Set<string>();
   async function regular(path: string) {
@@ -174,6 +248,12 @@ export async function syncDeclarativeProductionEntries(input: {
       if(hasOracle)throw Error("oracle.json requires its matching execution.source.json with state.on 'oracle'");
       await regular(definitionFile);
       const rawDoc=JSON.parse(await readFile(definitionFile,"utf8"));
+      if((rawDoc as any)?.domain==="claim"||Object.hasOwn((rawDoc??{}) as object,"claim"))
+        throw Error("domain='claim' must use authored execution.source.json + identity.source.json + programs/*.program.json (single-file claim JSON is forbidden)");
+      if(enforceFrozenLegacy&&(rawDoc as any)?.domain!=="funding"&&!FROZEN_LEGACY_SINGLE_FILE_FAMILY_DIRS.has(item.name))
+        throw Error(
+          `unfrozen single-file ${String((rawDoc as any)?.domain)} family "${item.name}" is forbidden: must author execution.source.json + identity.source.json + programs/*.program.json + edge-discovery.json`,
+        );
       if((rawDoc as any)?.directState||(rawDoc as any)?.programs?.some((p:any)=>p.type!==undefined))
         throw Error('source-owned generated programs cannot replace missing authored source files');
       document=rawDoc;

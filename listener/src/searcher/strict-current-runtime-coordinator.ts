@@ -425,6 +425,8 @@ export class StrictCurrentRuntimeCoordinator
     readonly reconcileReady?: {
       readonly force?: boolean;
       readonly entryTokens?: ReadonlySet<string>;
+      readonly priorEdgePricingDigests?: ReadonlyMap<string, string>;
+      readonly nextEdgePricingDigests?: ReadonlyMap<string, string>;
       readonly ownsPaidVariant: (edge: VerifiedGraphView["edges"][number], variantId: string) => boolean;
       readonly retainUnquotedUnchangedEdge?: (edge: VerifiedGraphView["edges"][number]) => boolean;
     };
@@ -432,6 +434,11 @@ export class StrictCurrentRuntimeCoordinator
     readonly readyReconciled: boolean;
     readonly retainedBoundEdgeIds: ReadonlySet<string>;
     readonly unboundEdgeIds: ReadonlySet<string>;
+    readonly unsupportedEdgeIds: ReadonlySet<string>;
+    readonly priorConsumedDirections: number;
+    readonly nextConsumedDirections: number;
+    readonly addedDirections: number;
+    readonly removedDirections: number;
   }> {
     assert(this.publishedPricing === null && this.bootstrapRawPricing === null && baseline.version === 1,
       "historical pricing restore requires an empty coordinator");
@@ -454,7 +461,17 @@ export class StrictCurrentRuntimeCoordinator
     ])));
     const sameGraph = strictGraphPublicationFingerprint(prior.graph) === strictGraphPublicationFingerprint(graph) &&
       strictGraphPublicationFingerprint(raw.graph) === strictGraphPublicationFingerprint(rawGraph);
-    const sameReady = sameGraph &&
+    const nextDigests = input.reconcileReady?.nextEdgePricingDigests;
+    const priorDigests = input.reconcileReady?.priorEdgePricingDigests;
+    const sameEdgeDigests =
+      nextDigests === undefined
+        ? true
+        : priorDigests !== undefined &&
+          expectedRows.every((id) => {
+            const nextDigest = nextDigests.get(id);
+            return nextDigest !== undefined && priorDigests.get(id) === nextDigest;
+          });
+    const sameReady = sameGraph && sameEdgeDigests &&
       isDeepStrictEqual(entries(prior.pricingStateKeyByEdgeKey), entries(index.stateKeyByEdgeKey)) &&
       isDeepStrictEqual(entries(prior.pricingFamilyIdByEdgeKey), entries(index.familyIdByEdgeKey)) &&
       isDeepStrictEqual([...(prior.perBlockRefreshStateKeys ?? [])].sort(), [...index.perBlockRefreshStateKeys].sort()) &&
@@ -480,7 +497,16 @@ export class StrictCurrentRuntimeCoordinator
       for (const key of baseline.disabledInstances) this.disabledEffectiveInstances.add(key);
       this.bootstrapRawPricing = restoredRaw;
       this.publishedPricing = built.snapshot;
-      return { readyReconciled: false, retainedBoundEdgeIds: new Set(), unboundEdgeIds: new Set() };
+      return {
+        readyReconciled: false,
+        retainedBoundEdgeIds: new Set(),
+        unboundEdgeIds: new Set(),
+        unsupportedEdgeIds: new Set(),
+        priorConsumedDirections: prior.effectiveMids.rows.size,
+        nextConsumedDirections: expectedRows.length,
+        addedDirections: 0,
+        removedDirections: 0,
+      };
     }
     assert(Array.isArray(baseline.disabledInstances), "baseline run exclusions differ from Ready");
     const rawSession = await this.sessionFor({ purpose: "exact-execution", source: sourceFor(rawGraph),
@@ -494,6 +520,8 @@ export class StrictCurrentRuntimeCoordinator
       priorEdges: prior.graph.edges,
       nextEdges: graph.edges,
       nextPricingStateKeyByEdgeKey: index.stateKeyByEdgeKey,
+      ...(priorDigests ? { priorEdgePricingDigests: priorDigests } : {}),
+      ...(nextDigests ? { nextEdgePricingDigests: nextDigests } : {}),
       weth: input.weth,
       entryTokens: input.reconcileReady.entryTokens,
       ownsPaidVariant: input.reconcileReady.ownsPaidVariant,
@@ -522,6 +550,11 @@ export class StrictCurrentRuntimeCoordinator
       readyReconciled: true,
       retainedBoundEdgeIds: reconciled.retainedBoundEdgeIds,
       unboundEdgeIds: reconciled.unboundEdgeIds,
+      unsupportedEdgeIds: reconciled.unsupportedEdgeIds,
+      priorConsumedDirections: reconciled.priorConsumedDirections,
+      nextConsumedDirections: reconciled.nextConsumedDirections,
+      addedDirections: reconciled.addedDirections,
+      removedDirections: reconciled.removedDirections,
     };
   }
 

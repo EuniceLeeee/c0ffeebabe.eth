@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { VICTIM_FIXTURES, assertVictimFixturesAreNotArbs } from "../fixtures/victims.js";
+import { FROZEN_LEGACY_SINGLE_FILE_FAMILY_DIRS } from "../build-declarative-production.js";
 
 const LISTENER_SRC_ROOT = resolve("src");
 const SEARCHER_ROOT = resolve("src/searcher");
@@ -555,6 +556,103 @@ function checkLegacyBackrunRemovalBoundary(failures: string[]): void {
   }
 }
 
+function checkAuthoringAndClaimBypassBoundary(failures: string[]): void {
+  // 1. Private claim schema fork must stay permanently deleted.
+  const privateClaimSchema = resolve(SEARCHER_ROOT, "venues/selector-native-claim-definition.ts");
+  if (existsSync(privateClaimSchema)) {
+    failures.push(
+      `[authoring-boundary] src/searcher/venues/selector-native-claim-definition.ts must not be reintroduced; domain='claim' shares selector-native-definition.ts`,
+    );
+  }
+  const familyDefRouter = readFileSync(resolve(SEARCHER_ROOT, "venues/selector-family-definition.ts"), "utf8");
+  if (familyDefRouter.includes("selector-native-claim-definition") || familyDefRouter.includes("normalizeSelectorNativeClaimDefinition")) {
+    failures.push(
+      `[authoring-boundary] src/searcher/venues/selector-family-definition.ts must route domain='claim' through shared normalizeSelectorNativeExecutionDefinition, not a private parser`,
+    );
+  }
+
+  // 2. Claim families must NEVER bypass unified acceptance / launch gates.
+  const gateFiles = [
+    "src/searcher/production-startup-package.mjs",
+    "src/searcher/protocol-acceptance-guard-core.mjs",
+    "src/searcher/test/protocol-acceptance-cli.ts",
+  ];
+  for (const rel of gateFiles) {
+    const text = readFileSync(resolve(rel), "utf8");
+    if (/domain\s*===\s*["']funding["']\s*\|\|\s*(?:\w+\.)?domain\s*===\s*["']claim["']/.test(text)) {
+      failures.push(
+        `[claim-acceptance-gate] ${rel}: domain='claim' must not share funding's acceptance bypass; claim must pass unified receipt + semanticDigest gating`,
+      );
+    }
+  }
+
+  // 3. Shrink-only single-file ratchet: every non-funding family outside FROZEN_LEGACY_SINGLE_FILE_FAMILY_DIRS
+  //    (and EVERY domain='claim' family without exception) must own the unified 4-file source bundle.
+  const seenFamilyDirs = new Set<string>();
+  for (const entry of readdirSync(VENUES_ROOT, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    if (!entry.isDirectory() || !/^selector-[0-9a-f]{8}-family$/.test(entry.name)) continue;
+    seenFamilyDirs.add(entry.name);
+    const famDir = join(VENUES_ROOT, entry.name);
+    const hex = entry.name.slice(9, 17);
+    const defPath = join(famDir, `selector-${hex}.json`);
+    if (!existsSync(defPath)) {
+      failures.push(`[authoring-boundary] ${entry.name}: missing generated selector-${hex}.json`);
+      continue;
+    }
+    const def = JSON.parse(readFileSync(defPath, "utf8")) as { readonly domain?: string };
+    const hasExecSrc = existsSync(join(famDir, "execution.source.json"));
+    const hasIdSrc = existsSync(join(famDir, "identity.source.json"));
+    const hasEdgeDisc = existsSync(join(famDir, "edge-discovery.json"));
+    const progsDir = join(famDir, "programs");
+    const hasProgFiles =
+      existsSync(progsDir) &&
+      readdirSync(progsDir).some((name) => name.endsWith(".program.json"));
+
+    if (def.domain === "claim") {
+      if (FROZEN_LEGACY_SINGLE_FILE_FAMILY_DIRS.has(entry.name)) {
+        failures.push(`[authoring-boundary] ${entry.name}: domain='claim' is forbidden in FROZEN_LEGACY_SINGLE_FILE_FAMILY_DIRS`);
+      }
+      if (!hasExecSrc || !hasIdSrc || !hasEdgeDisc || !hasProgFiles) {
+        failures.push(
+          `[authoring-boundary] ${entry.name}: domain='claim' must own execution.source.json, identity.source.json, edge-discovery.json, and programs/*.program.json`,
+        );
+      } else {
+        const edgeDisc = JSON.parse(readFileSync(join(famDir, "edge-discovery.json"), "utf8")) as { readonly type?: unknown };
+        if (edgeDisc.type !== "claimTargetSource") {
+          failures.push(`[authoring-boundary] ${entry.name}: claim edge-discovery.json must declare type='claimTargetSource'`);
+        }
+      }
+      continue;
+    }
+
+    if (def.domain === "funding") continue;
+
+    if (hasExecSrc) {
+      if (FROZEN_LEGACY_SINGLE_FILE_FAMILY_DIRS.has(entry.name)) {
+        failures.push(
+          `[authoring-boundary] ${entry.name}: migrated to execution.source.json — remove it from FROZEN_LEGACY_SINGLE_FILE_FAMILY_DIRS (shrink-only ratchet)`,
+        );
+      }
+      if (!hasEdgeDisc || !hasProgFiles) {
+        failures.push(
+          `[authoring-boundary] ${entry.name}: execution.source.json requires edge-discovery.json and programs/*.program.json`,
+        );
+      }
+    } else if (!FROZEN_LEGACY_SINGLE_FILE_FAMILY_DIRS.has(entry.name)) {
+      failures.push(
+        `[authoring-boundary] ${entry.name} (domain=${String(def.domain)}): new single-file JSON family is forbidden; author execution.source.json + identity.source.json + programs/*.program.json + edge-discovery.json`,
+      );
+    }
+  }
+  for (const frozenDir of FROZEN_LEGACY_SINGLE_FILE_FAMILY_DIRS) {
+    if (!seenFamilyDirs.has(frozenDir)) {
+      failures.push(
+        `[authoring-boundary] FROZEN_LEGACY_SINGLE_FILE_FAMILY_DIRS contains missing directory "${frozenDir}" — prune stale entries`,
+      );
+    }
+  }
+}
+
 function main(): void {
   assertVictimFixturesAreNotArbs();
   const failures: string[] = [];
@@ -565,6 +663,7 @@ function main(): void {
   checkLiveTestSingleSourceParity(failures);
   checkProjectWideBigQueryBanGate(failures);
   checkLegacyBackrunRemovalBoundary(failures);
+  checkAuthoringAndClaimBypassBoundary(failures);
 
   for (const file of walk(SEARCHER_ROOT)) {
     const rel = relative(process.cwd(), file);

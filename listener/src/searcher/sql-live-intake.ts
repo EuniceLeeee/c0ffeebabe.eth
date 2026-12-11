@@ -316,6 +316,13 @@ export async function initializeSqlLiveProducer(input: {
     return {
       ...producer,
       ...(touchBindings ? { touchBindings } : {}),
+      sqlEdges: edges,
+      fundingAssets,
+      readyMeta: Object.freeze({
+        readyDir: dirname(realpathSync(resolve(path))),
+        readyFromBlock: manifest.fromBlock,
+        readyToBlock: manifest.toBlock,
+      }),
       unavailable: effectiveUnavailable,
       trials,
       selectedAuthority,

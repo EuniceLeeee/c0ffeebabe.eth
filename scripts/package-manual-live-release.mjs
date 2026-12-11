@@ -38,13 +38,9 @@ import {
   PRODUCTION_BOTVM_V3_FAST_OPCODES_MAGIC_HEX,
   PRODUCTION_BOTVM_OWNER,
   PRODUCTION_BOTVM_RUNTIME_BYTES,
-  PRODUCTION_LIVE_CONTINUATION_DIR,
   PRODUCTION_MAX_BLOCKS,
   PRODUCTION_SQL_RUNTIME_INPUT_FILES,
   buildSealedLiveSettings,
-  decodeContinuationEnvelope,
-  inspectLiveContinuationJournal,
-  resolveContinuationPinnedDiscoveryToBlock,
   resolveSealedPackageFamilyActivation,
 } from './production-startup-package.mjs';
 
@@ -185,10 +181,10 @@ test('cold fallback archives prior continuation checkpoint cleanly',()=>{
 
 test('resumed continuation Run #1 and Run #2 handle 0-gap, catch-up, and reorg recovery cleanly',()=>{
   const id='c'.repeat(64);
-  const handoff={raw:{number:95,hash:hash('9'),generation:1},price:{number:100,hash:hash('a'),generation:10,identity:id}};
-  const makeResumed=(expectedTip=handoff.price)=>new RunWindow({
+  const initialTip={number:100,hash:hash('a'),generation:10};
+  const makeResumed=(expectedTip=initialTip)=>new RunWindow({
     runId:'resumed-fixture',profile,blocks:10,balance:2_000_000_000_000_000n,now:start,profitMode:PROFIT_MODE,ready,pin,
-    resumePrices:'1',handoff,expectedTip,
+    resumePrices:'1',expectedTip,expectedIdentity:id,
   });
   const initResumed = () => [
     '[searcher/live] mode=live-submit',
@@ -241,6 +237,26 @@ test('resumed continuation Run #1 and Run #2 handle 0-gap, catch-up, and reorg r
   assert.throws(()=>feed(badFallback,[...initResumed(),prefix('live-continuation',{phase:'new-logical-round',previousCheckpointArchived:null})]));
   const badSave=makeResumed();
   assert.throws(()=>feed(badSave,[...initResumed(),prefix('live-continuation',{phase:'save-failed'})]));
+
+  // Shared live journal cross-Ready L1 reconciliation (ready-reconciled -> restored -> catching-up -> caught-up)
+  const winRec=new RunWindow({
+    runId:'reconciled-fixture',profile,blocks:10,balance:2_000_000_000_000_000n,now:start,profitMode:PROFIT_MODE,ready,pin,
+    resumePrices:'1',expectedTip:{number:100,hash:hash('a'),generation:10},expectedIdentity:id,
+  });
+  feed(winRec,[
+    ...initResumed(),
+    prefix('live-continuation',{phase:'ready-reconciled',retainedBoundDirections:5,unboundFreshDirections:2,unsupportedDirections:0,priorConsumedDirections:6,nextConsumedDirections:7,addedDirections:2,removedDirections:1,removedSimRejectPools:0}),
+    prefix('live-continuation',{phase:'restored',sourceBlock:100,sourceBlockHash:hash('a'),observations:3,readyReconciled:true,trading:false,identity:id}),
+    prefix('sql-price-publication',{sourceBlock:102,usable:7,complete:true}),
+    prefix('effective-mid',{sourceBlock:102,sourceBlockHash:hash('b'),generation:12,complete:true,quoted:7,directions:7,referenceWethInput:'20000000000000000',cascadeAmountChanges:false}),
+    prefix('live-continuation',{phase:'catching-up-prices',trading:false,startupSimulation:false,from:100,to:102,head:102}),
+    prefix('live-continuation',{phase:'revalidating-startup',sourceBlock:102,trading:false}),
+    prefix('live-continuation',{phase:'caught-up',sourceBlock:102,head:102,nextHead:'full-production-pipeline'}),
+    one(103),
+    prefix('effective-mid',{sourceBlock:103,sourceBlockHash:hash('b'),generation:13,complete:true,quoted:7,directions:7,referenceWethInput:'20000000000000000',cascadeAmountChanges:false}),
+  ]);
+  const recAck=winRec.observe(timing(103),start+8);
+  assert(recAck.verifyHead);
 });
 
 test('incompatible source, old price, mismatched emitted count and stale head fail closed',()=>{
@@ -337,8 +353,6 @@ export async function packageManualLiveRelease({
   switchCurrent = false,
   discoveryToBlock,
   discoveryHash,
-  handoffDir,
-  seedLiveContinuation = false,
   disabledSelectors = [],
 }) {
   assert.equal(process.getuid(), 0, 'package-manual-live-release must run as root');
@@ -346,9 +360,6 @@ export async function packageManualLiveRelease({
     typeof releaseName === 'string' && /^[a-z0-9][a-z0-9._-]{2,80}$/.test(releaseName),
     `invalid --release-name: ${releaseName}`,
   );
-  if (seedLiveContinuation) {
-    assert(handoffDir, '--seed-live-continuation requires --handoff-dir');
-  }
   const targetRelease = join(RELEASES_ROOT, releaseName);
   const stagingRelease = join(RELEASES_ROOT, `.${releaseName}-staging`);
   assert(!existsSync(targetRelease), `target release already exists: ${targetRelease}`);
@@ -467,10 +478,8 @@ export async function packageManualLiveRelease({
     'runtime/listener/src/searcher/venues/selector-native',
   );
   const receiptDoc = JSON.parse(readFileSync(stagedReceiptPath, 'utf8'));
-  const inferredDiscovery =
-    discoveryToBlock === undefined && handoffDir ? resolveContinuationPinnedDiscoveryToBlock(handoffDir) : undefined;
   const pin = await resolvePinBlock({
-    discoveryToBlock: discoveryToBlock ?? inferredDiscovery,
+    discoveryToBlock,
     discoveryHash,
     fallbackBlock: receiptDoc.tableAnchorBlock,
     fallbackHash: receiptDoc.tableAnchorBlockHash,
@@ -500,81 +509,6 @@ export async function packageManualLiveRelease({
   const headCommit = execFileSync('git', ['-C', REPO_ROOT, 'rev-parse', 'HEAD'], {
     encoding: 'utf8',
   }).trim();
-
-  // 4.5 Optional sealed continuation handoff price table
-  let handoffReceipt = null;
-  let signedlessFreshTable = null;
-  if (handoffDir) {
-    assert(existsSync(join(handoffDir, 'current.bin')), `missing handoff current.bin in ${handoffDir}`);
-    const pinnedBlock = resolveContinuationPinnedDiscoveryToBlock(handoffDir);
-    assert.equal(pinnedBlock, pin.number, `handoff discovery block ${pinnedBlock} !== pin ${pin.number}`);
-    const cur = decodeContinuationEnvelope(join(handoffDir, 'current.bin'), true);
-    assert(cur?.version === 2 && cur.pointer?.version === 2 && cur.pointer.baseline?.file, 'invalid handoff pointer');
-    const ptr = cur.pointer;
-    const baseEnv = decodeContinuationEnvelope(join(handoffDir, ptr.baseline.file), true);
-    const deltaFiles = [];
-    let tipDeltaSource = null;
-    let headRef = ptr.head;
-    while (headRef) {
-      assert(typeof headRef.file === 'string' && /^delta-\d+-[a-f0-9]{64}\.bin$/.test(headRef.file));
-      const rec = decodeContinuationEnvelope(join(handoffDir, headRef.file), true);
-      if (tipDeltaSource === null) tipDeltaSource = rec.delta?.source ?? null;
-      deltaFiles.push(headRef.file);
-      headRef = rec.previous ?? null;
-    }
-    deltaFiles.reverse();
-    const committedFiles = ['current.bin', ptr.baseline.file, ...deltaFiles];
-    const handoffDstDir = join(stagingRelease, 'price-handoff');
-    mkdirSync(handoffDstDir, { mode: 0o700 });
-    const fileEntries = [];
-    for (const file of committedFiles) {
-      const dest = join(handoffDstDir, file);
-      copyFileSync(join(handoffDir, file), dest);
-      fileEntries.push({ file, sha256: shaFile(dest) });
-    }
-    const rawPricing = baseEnv.pricing?.raw;
-    const basePricing = baseEnv.pricing?.pricing;
-    assert(rawPricing?.sourceBlock && rawPricing?.sourceBlockHash && basePricing?.sourceBlock);
-    const tipSource = ptr.head === null ? basePricing : tipDeltaSource;
-    assert(tipSource?.sourceBlock ?? tipSource?.number, 'missing handoff tip source');
-    handoffReceipt = {
-      format: 'botvm-v2-abc-dryrun-handoff/v1',
-      createdAt: new Date().toISOString(),
-      sqlInputSha256,
-      executor: PRODUCTION_BOTVM_ADDRESS,
-      owner: PRODUCTION_BOTVM_OWNER,
-      deployedRuntimeKeccak: PRODUCTION_BOTVM_CODE_HASH,
-      sourceCommit: headCommit,
-      noRuntimeOverride: true,
-      signing: false,
-      broadcast: false,
-      binding: { number: pin.number, hash: pin.hash.toLowerCase() },
-      raw: {
-        number: rawPricing.sourceBlock,
-        hash: rawPricing.sourceBlockHash.toLowerCase(),
-        generation: rawPricing.generation,
-      },
-      price: {
-        number: tipSource.sourceBlock ?? tipSource.number,
-        hash: (tipSource.sourceBlockHash ?? tipSource.hash).toLowerCase(),
-        generation: tipSource.generation,
-        identity: ptr.identity,
-        headSequence: ptr.head?.sequence ?? 0,
-      },
-      files: fileEntries,
-    };
-    const receiptPath = join(handoffDstDir, 'receipt.json');
-    writeFileSync(receiptPath, JSON.stringify(handoffReceipt, null, 2) + '\n');
-    const verifiedJournal = inspectLiveContinuationJournal(handoffDstDir, handoffReceipt);
-    assert.equal(verifiedJournal.status, 'ready');
-    assert.equal(verifiedJournal.tip.number, handoffReceipt.price.number);
-    assert.equal(verifiedJournal.tip.hash, handoffReceipt.price.hash);
-    assert.equal(verifiedJournal.tip.generation, handoffReceipt.price.generation);
-    signedlessFreshTable = {
-      receipt: 'price-handoff/receipt.json',
-      receiptSha256: shaFile(receiptPath),
-    };
-  }
 
   // 5. Copy checked-in production-startup-package.mjs & sql-live-policy.mjs directly from scripts/ (zero inline config duplication)
   copyFileSync(
@@ -621,7 +555,6 @@ export async function packageManualLiveRelease({
         bribePaymentMode: 'coinbase-transfer',
         nativeCoinbaseSweep: true,
         sharedStartupPackageImported: true,
-        handoffReceipt,
         readiness: activationResult.readiness,
         boundaryTestOutputSha256: sha(Buffer.from(testRun.stdout)),
       },
@@ -642,7 +575,6 @@ export async function packageManualLiveRelease({
         independentReview: true,
         botvmV2NativeSweep: true,
         sharedStartupPackageImported: true,
-        continuationHandoffVerified: Boolean(handoffReceipt),
         qualificationSha256: sha(qualificationBytes),
       },
       null,
@@ -706,12 +638,9 @@ export async function packageManualLiveRelease({
       toBlock: sqlInputDoc.swaps.toBlock,
       cutoffHash: sqlInputDoc.swaps.cutoffHash,
     },
-    priceSource: handoffReceipt ? 'continuation-handoff' : 'native-fresh',
-    ...(signedlessFreshTable ? { signedlessFreshTable } : {}),
+    priceSource: 'shared-live-journal',
     blocks: PRODUCTION_MAX_BLOCKS,
-    config: handoffReceipt
-      ? policyMod.settings
-      : buildSealedLiveSettings({ SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_ENABLED: '0' }),
+    config: policyMod.settings,
     files,
   };
   const releaseBytes = Buffer.from(JSON.stringify(releaseDoc, null, 2) + '\n');
@@ -738,30 +667,8 @@ export async function packageManualLiveRelease({
   chownSync(profileJsonPath, 0, 0);
   chmodSync(profileJsonPath, 0o400);
 
-  // 8. Atomically promote stagingRelease -> targetRelease and optionally seed live continuation & switch /opt/mev-cloud/manual-live/current
+  // 8. Atomically promote stagingRelease -> targetRelease and optionally switch /opt/mev-cloud/manual-live/current
   renameSync(stagingRelease, targetRelease);
-
-  let seededContinuation = false;
-  if (seedLiveContinuation && handoffReceipt) {
-    if (existsSync(PRODUCTION_LIVE_CONTINUATION_DIR)) {
-      const backupDir = existsSync('/opt/mev-cloud/manual-live/price-continuation.prev-20261208')
-        ? `/opt/mev-cloud/manual-live/price-continuation.prev-${process.pid}`
-        : '/opt/mev-cloud/manual-live/price-continuation.prev-20261208';
-      renameSync(PRODUCTION_LIVE_CONTINUATION_DIR, backupDir);
-    }
-    mkdirSync(PRODUCTION_LIVE_CONTINUATION_DIR, { recursive: true, mode: 0o700 });
-    chownSync(PRODUCTION_LIVE_CONTINUATION_DIR, 0, 0);
-    chmodSync(PRODUCTION_LIVE_CONTINUATION_DIR, 0o700);
-    for (const { file, sha256 } of handoffReceipt.files) {
-      const dest = join(PRODUCTION_LIVE_CONTINUATION_DIR, file);
-      copyFileSync(join(targetRelease, 'price-handoff', file), dest);
-      chownSync(dest, 0, 0);
-      chmodSync(dest, 0o600);
-      assert.equal(shaFile(dest), sha256, `seeded continuation checksum mismatch: ${file}`);
-    }
-    assert.equal(inspectLiveContinuationJournal(PRODUCTION_LIVE_CONTINUATION_DIR, handoffReceipt).status, 'ready');
-    seededContinuation = true;
-  }
 
   let previousCurrent = existsSync(CURRENT_LINK) ? readlinkSync(CURRENT_LINK) : '';
   if (switchCurrent) {
@@ -792,9 +699,6 @@ export async function packageManualLiveRelease({
     sealed: true,
     release: targetRelease,
     priceSource: releaseDoc.priceSource,
-    seededContinuation,
-    handoffPriceBlock: handoffReceipt?.price?.number ?? null,
-    handoffHeadSequence: handoffReceipt?.price?.headSequence ?? null,
     switchedCurrent: switchCurrent,
     currentLinkTarget: existsSync(CURRENT_LINK) ? readlinkSync(CURRENT_LINK) : null,
     previousCurrent,
@@ -819,9 +723,7 @@ if (process.argv[1] && pathToFileURL(realpathSync(resolve(process.argv[1]))).hre
       'acceptance-root': { type: 'string' },
       'discovery-to-block': { type: 'string' },
       'discovery-hash': { type: 'string' },
-      'handoff-dir': { type: 'string' },
       'disable-selectors': { type: 'string' },
-      'seed-live-continuation': { type: 'boolean' },
       'switch-current': { type: 'boolean' },
     },
   });
@@ -833,9 +735,7 @@ if (process.argv[1] && pathToFileURL(realpathSync(resolve(process.argv[1]))).hre
     discoveryToBlock:
       values['discovery-to-block'] !== undefined ? Number(values['discovery-to-block']) : undefined,
     discoveryHash: values['discovery-hash'],
-    handoffDir: values['handoff-dir'],
     disabledSelectors: values['disable-selectors'] ?? [],
-    seedLiveContinuation: values['seed-live-continuation'] === true,
     switchCurrent: values['switch-current'] === true,
   });
   process.stdout.write(JSON.stringify(summary, null, 2) + '\n');

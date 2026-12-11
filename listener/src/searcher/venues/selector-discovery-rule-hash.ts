@@ -7,7 +7,7 @@ const owners = "./selector-direct-f3/receipt-call-owners.mjs";
 const hexMod = "./selector-discovery/hex.mjs";
 const settlementMod = "./selector-discovery/settlement.mjs";
 const enginesMod = "./selector-discovery/engines.mjs";
-const DECLARATIVE_TYPES = new Set(["eventSwap", "vaultMintBurn", "sameTxCreditPair"]);
+const DECLARATIVE_TYPES = new Set(["eventSwap", "vaultMintBurn", "sameTxCreditPair", "claimTargetSource"]);
 
 async function bytes(dir: URL, name: string) {
   const path = new URL(name, dir);

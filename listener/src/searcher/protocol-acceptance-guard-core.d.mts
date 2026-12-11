@@ -27,7 +27,7 @@ export interface AcceptanceLayout {
 
 export interface AdaptedSelectorFamilyInfo {
   readonly selector: string;
-  readonly domain?: "swap" | "protocol" | "credit";
+  readonly domain?: "swap" | "protocol" | "credit" | "claim";
   readonly familyDir: string;
   readonly enabled: boolean;
   readonly defaultEnabled: boolean;
@@ -66,6 +66,7 @@ export interface FamilyAcceptanceMetrics {
   readonly quotedEdges: number;
   readonly effectiveQuotedPct: number | null;
   readonly allProgramsVerified: boolean;
+  readonly claimVerified?: boolean;
   readonly refreshCompletenessOk?: boolean;
   readonly depletedNoViableDepth?: boolean;
   readonly dormantZeroTx?: boolean;
@@ -105,6 +106,8 @@ export interface ProtocolAcceptanceReceipt {
 }
 
 export function resolveAcceptanceLayout(acceptanceRoot?: string): AcceptanceLayout;
+export function computeFamilyBundleSha256(selector: string, venuesRoot: string): string;
+export function computeFamilyBundleSha256FromDir(familyDir: string): string;
 export function computeFamilyDiscoveryHash(familyDir: string): string;
 export function computeFamilyPricingHash(familyDir: string): string;
 export function computeFamilySemanticDigest(familyDir: string): string;
@@ -163,6 +166,7 @@ export interface UnifiedAcceptanceRuntimeInputs {
   readonly familyEnv: Readonly<Record<string, "0" | "1">>;
   readonly activeSelectors: readonly string[];
   readonly creditSelectors: readonly string[];
+  readonly claimSelectors: readonly string[];
   readonly disabledSelectors: readonly string[];
   readonly infraSelectors: readonly string[];
   readonly activeProgramsBySelector?: Readonly<Record<string, readonly string[]>>;

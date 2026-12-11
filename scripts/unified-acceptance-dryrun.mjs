@@ -256,7 +256,6 @@ export function buildDryRunEnvironment({
     SEARCHER_PROGRAM_BINDINGS_CACHE_FILE: join(runDir, 'program-bindings-cache.json'),
     SEARCHER_SQL_TOPOLOGY_CACHE_FILE: join(runsDir, 'price-continuation', 'topology-fold-cache.json'),
     SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR: join(runsDir, 'price-continuation'),
-    ...(resumePrices === '1' ? { SEARCHER_DRYRUN_ALLOW_CROSS_IDENTITY_RESUME: '1' } : {}),
     ...resolveDiscoveryToBlockEnv({
       acceptanceInputs,
       continuationDir: join(runsDir, 'price-continuation'),

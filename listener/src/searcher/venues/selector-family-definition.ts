@@ -9,10 +9,9 @@ import {
   type SelectorNativeFundingDefinition,
 } from "./selector-native-funding-definition.js";
 import { normalizeSelectorNativeCreditDefinition, type SelectorNativeCreditDefinition } from "./selector-native-credit-definition.js";
-import { normalizeSelectorNativeClaimDefinition, type SelectorNativeClaimDefinition } from "./selector-native-claim-definition.js";
 
 export const SELECTOR_FAMILY_FORMAT = "selector-family/v2" as const;
-export type SelectorFamilyDefinition = SelectorNativeExecutionDefinition | SelectorNativeFundingDefinition | SelectorNativeCreditDefinition | SelectorNativeClaimDefinition;
+export type SelectorFamilyDefinition = SelectorNativeExecutionDefinition | SelectorNativeFundingDefinition | SelectorNativeCreditDefinition;
 
 /** The same semantic normalization is used by runtime, discovery and build
  * fingerprints. Metadata is removed by the domain normalizer, never by a
@@ -28,8 +27,6 @@ export function normalizeSelectorFamilyDefinition(raw: unknown): SelectorFamilyD
     ? normalizeSelectorNativeFundingDefinition(raw)
     : value.domain === "credit"
     ? normalizeSelectorNativeCreditDefinition(raw)
-    : value.domain === "claim"
-    ? normalizeSelectorNativeClaimDefinition(raw)
     : normalizeSelectorNativeExecutionDefinition(raw);
 }
 

@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { SelectorNativeExecutionDefinition } from "./venues/selector-native-definition.js";
 import { compileSqlExecutionParamPlan } from "./venues/selector-native-execution-param-plan.js";
+import { computeFamilyBundleSha256 } from "./protocol-acceptance-guard-core.mjs";
 
 const sha256 = (data: string | Buffer): string =>
   createHash("sha256").update(data).digest("hex");
@@ -440,20 +441,15 @@ export function computeSelectorIncrementalFingerprints(
     } = def as unknown as Record<string, unknown>;
     const paramPlan = compileSqlExecutionParamPlan(def);
     const paramPlanSha256 = sha256(JSON.stringify({ meta: discoveryDefMeta, recipes: paramPlan.recipes }));
-    const famDir = path.join(
-      repoRoot,
-      "listener/src/searcher/venues/selector-native",
-      `selector-${selector.slice(2)}-family`,
-    );
+    const venuesRoot = path.join(repoRoot, "listener/src/searcher/venues/selector-native");
+    const famDir = path.join(venuesRoot, `selector-${selector.slice(2)}-family`);
+    const familyBundleSha = computeFamilyBundleSha256(selector, venuesRoot);
     const edgeDiscPath = path.join(famDir, "edge-discovery.json");
-    const discMjsPath = path.join(famDir, "discover.mjs");
-    const parts: string[] = [];
+    const parts: string[] = [`family-bundle:${familyBundleSha}`];
     if (fs.existsSync(edgeDiscPath)) {
       if (physicalCoreSha !== null) parts.push("physical-core:" + physicalCoreSha);
-      parts.push("edge-discovery:" + sha256(fs.readFileSync(edgeDiscPath)));
       if (eventDiscRuntimeSha !== null) parts.push("event-discovery-runtime:" + eventDiscRuntimeSha);
     }
-    if (fs.existsSync(discMjsPath)) parts.push("discover.mjs:" + sha256(fs.readFileSync(discMjsPath)));
     const discoverySha256 = sha256(parts.join("|"));
     out.set(selector, { selector, definitionSha256, discoverySha256, paramPlanSha256 });
   }

@@ -74,13 +74,18 @@ import {
 import type { BlockScanStateSnapshot } from "../blockscan-state-coordinator.js";
 import { resolveBlockScanFinalSimulationMethod } from "../blockscan-final-simulation-method.js";
 import {
+  CONTINUATION_RETAIN_WINDOW_BLOCKS,
+  ContinuationMismatchError,
+  LIVE_AUTO_CONTINUATION_MAX_LAG_BLOCKS,
   LivePricingContinuationStore,
   LivePricingContinuationWriter,
+  computeEdgePricingDigests,
   liveContinuationEnabled,
   liveContinuationIdentity,
   reconcileContinuationAuxiliaryToReady,
-  reviewedNativeSqlResume,
   validateLiveContinuationAnchors,
+  type EdgePricingDescriptorInput,
+  type EdgePricingTouchInput,
 } from "../blockscan-live-continuation.js";
 import {
   resolveBlockScanLiveStageSettings,
@@ -2850,14 +2855,6 @@ export interface StepBlockResult {
   readonly recordedSubmissions: readonly SerializedDryRunSubmission[];
 }
 
-export interface AcceptanceIncrementalResumeSpec {
-  readonly changedSelectors: ReadonlySet<string>;
-  readonly computeExtraRefresh?: (restored: EffectiveMidSnapshot) => {
-    readonly touchedStateKeys: ReadonlySet<string>;
-    readonly requireFreshEdgeIds: ReadonlySet<string>;
-  };
-}
-
 export interface AssembleLiveBlockScanRuntimeInput {
   readonly env?: NodeJS.ProcessEnv;
   readonly cliArgs?: readonly string[];
@@ -2886,7 +2883,13 @@ export interface AssembleLiveBlockScanRuntimeInput {
   readonly dryRunRecordOnly?: boolean;
   readonly priceWarmOnly?: boolean;
   readonly admitCandidateSelectors?: boolean;
-  readonly acceptanceIncrementalResume?: AcceptanceIncrementalResumeSpec;
+  /** Optional CLI-requested selectors to force re-quote on warm (e.g. replay --refresh-selectors). */
+  readonly forceRefreshSelectors?: ReadonlySet<string>;
+  /** Optional extra-refresh hook for acceptance tests (runs within L0-matched continuation only). */
+  readonly computeExtraRefresh?: (restored: EffectiveMidSnapshot) => {
+    readonly touchedStateKeys: ReadonlySet<string>;
+    readonly requireFreshEdgeIds: ReadonlySet<string>;
+  };
   /** Victim-trigger strategy: every head advances current-N pricing (same catch-up,
    * touch, reorg and continuation path) but stops before BlockScan enumeration. */
   readonly pricesOnlyHeads?: boolean;
@@ -2899,6 +2902,58 @@ export interface AssembleLiveBlockScanRuntimeInput {
     readonly preparedArtifacts: () => PreparedBlindProductionArtifacts | null;
     readonly dynamicResetNonce: () => string | null;
   };
+}
+
+export async function computeLiveEngineIdentity(input: {
+  readonly env: NodeJS.ProcessEnv;
+  readonly botvmAddress: string;
+  readonly walletAddress: string;
+  readonly readExecutorCode?: () => Promise<string>;
+  readonly chainId?: number;
+}): Promise<string> {
+  const env = input.env;
+  const atomicPolicy = resolveBlockScanAtomicPolicy(env);
+  const blockScanMaxHops = Number(
+    env.SEARCHER_BLOCKSCAN_MAX_HOPS ?? DEFAULT_BLOCKSCAN_MAX_HOPS,
+  );
+  const blockScanCfg = resolveBlockScanCoreConfig(env, blockScanMaxHops);
+  const blockScanStageSettings = resolveBlockScanLiveStageSettings(
+    env,
+    blockScanCfg.maxCandidates,
+  );
+  const blockScanActivitySettings = resolveBlockScanActivitySettings(env);
+  const executionIdentity = {
+    executor: ethers.getAddress(input.botvmAddress).toLowerCase(),
+    transactionOrigin: normalizeTransactionOrigin(input.walletAddress),
+  };
+  const dryRunBotVmCodeOverride = dryRunBotVmCodeOverrideEnabled(
+    env.SEARCHER_DRY_RUN_BOTVM_CODE_OVERRIDE,
+    atomicPolicy.dryRun,
+    atomicPolicy.blockScanSubmit,
+  );
+  const executorRuntimeCode = dryRunBotVmCodeOverride
+    ? loadBotVmRuntimeCode(executionIdentity.transactionOrigin).code
+    : await (async () => {
+        assert(
+          typeof input.readExecutorCode === "function",
+          "readExecutorCode is required when dry-run BotVM code override is disabled",
+        );
+        return await input.readExecutorCode();
+      })();
+  const fixedWethInputStr = blockScanStageSettings.fixedEffectiveWethInput?.toString() ?? null;
+  return liveContinuationIdentity({
+    chainId: String(input.chainId ?? Number(env.SEARCHER_CHAIN_ID ?? 1)),
+    activityMode: blockScanActivitySettings.mode,
+    ...executionIdentity,
+    executorCode: ethers.keccak256(executorRuntimeCode),
+    rawExecutionEntry: rawExecutionEntryEnabled(env.SEARCHER_BOTVM_RAW_ENTRY),
+    fixedWethInput: fixedWethInputStr,
+    maxInputPathHops: resolveLiveSqlInputPathHops(),
+    ...(fixedWethInputStr === null ? { spreadBps: blockScanCfg.minSpreadBps } : {}),
+    cascade: resolveEffectiveAmountCascade(
+      env.SEARCHER_BLOCKSCAN_EFFECTIVE_AMOUNT_CASCADE_ENABLED,
+    ),
+  });
 }
 
 export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanRuntimeInput) {
@@ -2929,17 +2984,12 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
   const dryRunRecordOnly = input.dryRunRecordOnly === true;
   const priceWarmOnly = input.priceWarmOnly === true;
   const admitCandidateSelectors = input.admitCandidateSelectors === true;
-  const acceptanceResume = input.acceptanceIncrementalResume;
-  if (priceWarmOnly || admitCandidateSelectors || acceptanceResume !== undefined) {
+  const forceRefreshSelectors = input.forceRefreshSelectors;
+  const computeExtraRefresh = input.computeExtraRefresh;
+  if (priceWarmOnly || admitCandidateSelectors || forceRefreshSelectors !== undefined || computeExtraRefresh !== undefined) {
     assert(
       historicalReadOnly && atomicPolicy.dryRun && !atomicPolicy.blockScanSubmit,
-      "priceWarmOnly / admitCandidateSelectors / acceptanceIncrementalResume require non-submitting historical dry-run",
-    );
-  }
-  if (acceptanceResume !== undefined) {
-    assert(
-      priceWarmOnly || dryRunRecordOnly,
-      "acceptanceIncrementalResume requires priceWarmOnly=true or dryRunRecordOnly=true",
+      "priceWarmOnly / admitCandidateSelectors / forceRefreshSelectors require non-submitting historical dry-run",
     );
   }
   const maxCandidates = input.maxCandidates ?? 8;
@@ -3501,6 +3551,8 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
   let continuationWriter: LivePricingContinuationWriter | undefined;
   let deferredPriceWarmFreshRound = false;
   let priceWarmCompleted = false;
+  let reconciledCatchupCommitted = true;
+  let currentEdgePricingDigests: ReadonlyMap<string, string> | undefined;
   const verifiedObservedHeaders = new Map<string, BlockScanObservedHeader>();
   const rememberObservedHeader = (block: BlockScanObservedHeader): BlockScanObservedHeader => {
     const hash = block.hash.toLowerCase();
@@ -3635,6 +3687,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
           );
           samplePricesPublished = true;
         }
+        reconciledCatchupCommitted = true;
         if (!priceWarmOnly || priceWarmCompleted) {
           continuationWriter?.capture({ fromHotRecordPricing: true });
         }
@@ -3994,23 +4047,6 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     env.SEARCHER_BLOCKSCAN_STARTUP_CATCHUP_SOURCE,
   );
   const continuationDirectory = env.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR;
-  const nativePath = env.SEARCHER_SQL_NATIVE_RESUME_REVIEW;
-  const nativePin = env.SEARCHER_SQL_NATIVE_RESUME_REVIEW_SHA256;
-  if (
-    (nativePath !== undefined || nativePin !== undefined) &&
-    (!nativePath ||
-      !nativePin ||
-      !continuePrices ||
-      !continuationDirectory ||
-      env.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_COMPATIBILITY !== undefined ||
-      env.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_COMPATIBILITY_SHA256 !== undefined ||
-      !atomicPolicy.dryRun ||
-      atomicPolicy.blockScanSubmit)
-  ) {
-    throw new Error(
-      "native SQL resume requires one exclusive pinned proof and non-submitting dry-run",
-    );
-  }
   if (continuePrices && !continuationDirectory) {
     throw new Error("live continuation directory is required");
   }
@@ -4024,54 +4060,82 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     ) {
       throw new Error("live continuation supports ordinary source-N blockscan only");
     }
+    const fixedWethInputStr = blockScanStageSettings.fixedEffectiveWethInput?.toString() ?? null;
     const continuationContext = {
       chainId: String(blockScanChainId),
-      topology: frozenProducerTopology.topologyKey,
       activityMode: blockScanActivitySettings.mode,
       ...executionIdentity,
       executorCode: ethers.keccak256(
         finalSimulationExecutorRuntimeCode?.code ?? (await readStartupExecutorCode()),
       ),
       rawExecutionEntry,
-      fixedWethInput: blockScanStageSettings.fixedEffectiveWethInput?.toString() ?? null,
+      fixedWethInput: fixedWethInputStr,
       maxInputPathHops: resolveLiveSqlInputPathHops(),
-      spreadBps: blockScanCfg.minSpreadBps,
+      ...(fixedWethInputStr === null ? { spreadBps: blockScanCfg.minSpreadBps } : {}),
       cascade: resolveEffectiveAmountCascade(
         env.SEARCHER_BLOCKSCAN_EFFECTIVE_AMOUNT_CASCADE_ENABLED,
       ),
-      sqlInputFingerprint: sqlProducer.fingerprint,
     };
     const identity = liveContinuationIdentity(continuationContext);
-    const native = nativePath
-      ? reviewedNativeSqlResume({
-          manifest: nativePath,
-          releasePin: nativePin!,
-          directory: continuationDirectory,
-          sqlInputSha256: env.SEARCHER_SQL_LIVE_INPUT_SHA256,
-          dryOnly: atomicPolicy.dryRun && !atomicPolicy.blockScanSubmit,
-          context: continuationContext,
-        })
-      : undefined;
-    const dryRunCrossIdentityResume =
-      continuePrices &&
-      acceptanceResume === undefined &&
-      env.SEARCHER_DRYRUN_ALLOW_CROSS_IDENTITY_RESUME === "1";
-    if (dryRunCrossIdentityResume) {
-      assert(
-        atomicPolicy.dryRun && !atomicPolicy.blockScanSubmit && !blindProductionAudit,
-        "SEARCHER_DRYRUN_ALLOW_CROSS_IDENTITY_RESUME requires non-submitting dry-run",
-      );
+
+    const fundingByProviderAsset = new Map<string, unknown[]>();
+    for (const fa of sqlProducer.fundingAssets) {
+      const binding = fa.binding;
+      const providerAddr = binding?.provider?.toLowerCase();
+      const assetAddr = (binding?.asset ?? fa.asset)?.toLowerCase();
+      if (!providerAddr || !assetAddr) continue;
+      const key = `${providerAddr}:${assetAddr}`;
+      const list = fundingByProviderAsset.get(key) ?? [];
+      list.push({
+        familyId: fa.familyId,
+        asset: assetAddr,
+        binding,
+      });
+      fundingByProviderAsset.set(key, list);
     }
-    const store = new LivePricingContinuationStore(
-      continuationDirectory,
-      identity,
-      native?.producerIdentities,
-      acceptanceResume !== undefined || dryRunCrossIdentityResume
-        ? { allowCrossIdentityRead: true }
-        : undefined,
-    );
+    const sqlRowByEdgeId = new Map<string, EdgePricingDescriptorInput>();
+    for (const sqlEdge of sqlProducer.sqlEdges) {
+      const fundingOffer =
+        fundingByProviderAsset.get(
+          `${sqlEdge.poolAddress.toLowerCase()}:${sqlEdge.tokenIn.toLowerCase()}`,
+        ) ?? null;
+      sqlRowByEdgeId.set(sqlEdge.candidateInstanceKey, {
+        selector: sqlEdge.selector,
+        poolAddress: sqlEdge.poolAddress,
+        poolId: sqlEdge.poolId,
+        callTarget: (sqlEdge as { callTarget?: string | null }).callTarget ?? null,
+        hookData: sqlEdge.hookData ?? null,
+        executionParams: sqlEdge.executionParamEvidence
+          ? JSON.stringify(sqlEdge.executionParamEvidence)
+          : null,
+        fundingOffer,
+      });
+    }
+    const touchByEdgeId = new Map<string, EdgePricingTouchInput>();
+    const tb = sqlProducer.touchBindings;
+    if (tb) {
+      const touchKeys = new Set<string>([
+        ...tb.sqlExtraPoolTouches.keys(),
+        ...tb.sqlExtraResourceKeys.keys(),
+        ...tb.quarantinedEdgeKeys,
+      ]);
+      for (const k of touchKeys) {
+        touchByEdgeId.set(k, {
+          extraPoolTouches: tb.sqlExtraPoolTouches.get(k) ?? null,
+          extraResourceKeys: tb.sqlExtraResourceKeys.get(k) ?? null,
+          quarantined: tb.quarantinedEdgeKeys.has(k),
+        });
+      }
+    }
+    currentEdgePricingDigests = computeEdgePricingDigests({
+      edges: graph,
+      sqlRowByEdgeId,
+      touchByEdgeId,
+    });
+
+    const store = new LivePricingContinuationStore(continuationDirectory, identity);
     continuationStore = store;
-    if (!continuePrices && acceptanceResume === undefined) {
+    if (!continuePrices) {
       if (priceWarmOnly) {
         deferredPriceWarmFreshRound = true;
       } else {
@@ -4084,21 +4148,14 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
         );
       }
     }
-    const restored = continuePrices || acceptanceResume !== undefined ? await store.read() : null;
-    native?.checkRead(store, restored);
-    if (continuePrices && !restored && acceptanceResume === undefined) {
-      throw new Error("no matching continuation for these SQL tables");
-    }
-    if (!restored && acceptanceResume !== undefined) {
+    const restored = continuePrices ? await store.read() : null;
+    if (continuePrices && !restored) {
       if (priceWarmOnly) {
         deferredPriceWarmFreshRound = true;
       } else {
-        const archived = await store.beginFreshRound();
-        console.log(
-          `[searcher/live-continuation] ${JSON.stringify({
-            phase: "acceptance-no-checkpoint-fresh-round",
-            previousCheckpointArchived: archived,
-          })}`,
+        throw new ContinuationMismatchError(
+          "no matching continuation for these SQL tables; use --fresh-prices explicitly",
+          "no-checkpoint",
         );
       }
     }
@@ -4116,58 +4173,61 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
         sourceBlockHash: at.sourceBlockHash,
       });
     let writerRestored = false;
+    let rotateOnFirstBaseline:
+      | {
+          readonly prevMeta?: Partial<import("../blockscan-live-continuation.js").ContinuationEpochMeta>;
+          readonly nextMeta?: Partial<
+            Omit<
+              import("../blockscan-live-continuation.js").ContinuationEpochMeta,
+              "baselineBlock" | "headBlock" | "rotatedAtMs"
+            >
+          >;
+        }
+      | undefined;
     if (restored) {
+      if (!historicalReadOnly) {
+        const currentHeadNumber = await provider.getBlockNumber();
+        const lagBlocks = currentHeadNumber - restored.pricing.pricing.sourceBlock;
+        if (lagBlocks > LIVE_AUTO_CONTINUATION_MAX_LAG_BLOCKS) {
+          throw new ContinuationMismatchError(
+            `live continuation lag ${lagBlocks} blocks exceeds max auto-catchup bound ${LIVE_AUTO_CONTINUATION_MAX_LAG_BLOCKS}; use --fresh-prices explicitly`,
+            "lag-exceeded",
+          );
+        }
+      }
       await validateLiveContinuationAnchors(restored, blockScanAmountReference, (number) =>
         frozenProducerTopology.observeHeader(number),
       );
       const restoredVerifiedQuotedIds = new Set<string>();
-      const effectiveChangedSelectors =
-        acceptanceResume?.changedSelectors ?? native?.changedSelectors;
-      const shouldReconcileReady = Boolean(
-        native || acceptanceResume !== undefined || dryRunCrossIdentityResume,
-      );
+      const normalizedRefreshSelectors =
+        forceRefreshSelectors && forceRefreshSelectors.size > 0
+          ? new Set([...forceRefreshSelectors].map((s) => s.toLowerCase()))
+          : undefined;
       const restoreOutcome = await currentRuntimeCoordinator.restoreHistoricalBaseline(
         restored.pricing,
         {
           graph: view(restored.pricing.pricing),
           rawGraph: view(restored.pricing.raw),
           weth: ADDR.WETH,
-          ...(shouldReconcileReady
-            ? {
-                reconcileReady: {
-                  force:
-                    (effectiveChangedSelectors?.size ?? 0) > 0 ||
-                    ((acceptanceResume !== undefined || dryRunCrossIdentityResume) &&
-                      restored.identity !== identity),
-                  entryTokens: flashEntryTokens,
-                  ownsPaidVariant: (edge, variant) =>
-                    strictRuntimeRoot.ownsSqlMarketVariant(edge, variant),
-                  ...(effectiveChangedSelectors !== undefined
-                    ? {
-                        retainUnquotedUnchangedEdge: (edge: TokenEdge) => {
-                          if (effectiveChangedSelectors.size === 0) return true;
-                          const adapterLower = edge.adapterId.toLowerCase();
-                          const selMatch = /^execution:(0x[0-9a-f]{8}):/i.exec(adapterLower)?.[1];
-                          return !(
-                            effectiveChangedSelectors.has(adapterLower) ||
-                            (selMatch !== undefined &&
-                              effectiveChangedSelectors.has(selMatch))
-                          );
-                        },
-                      }
-                    : dryRunCrossIdentityResume
-                      ? {
-                          // Dry-run cross-identity continuation keeps unchanged
-                          // unquoted dead edges (0 RPC, preserves simRejectPools);
-                          // newly added/modified edges, valuation-path changes,
-                          // and any dead edge touched on-chain during catch-up
-                          // still re-probe losslessly.
-                          retainUnquotedUnchangedEdge: () => true,
-                        }
-                      : {}),
-                },
-              }
-            : {}),
+          reconcileReady: {
+            force: (normalizedRefreshSelectors?.size ?? 0) > 0,
+            entryTokens: flashEntryTokens,
+            ...(restored.edgePricingDigests
+              ? { priorEdgePricingDigests: restored.edgePricingDigests }
+              : {}),
+            nextEdgePricingDigests: currentEdgePricingDigests,
+            ownsPaidVariant: (edge, variant) =>
+              strictRuntimeRoot.ownsSqlMarketVariant(edge, variant),
+            retainUnquotedUnchangedEdge: (edge: TokenEdge) => {
+              if (!normalizedRefreshSelectors || normalizedRefreshSelectors.size === 0) return true;
+              const adapterLower = edge.adapterId.toLowerCase();
+              const selMatch = /^execution:(0x[0-9a-f]{8}):/i.exec(adapterLower)?.[1];
+              return !(
+                normalizedRefreshSelectors.has(adapterLower) ||
+                (selMatch !== undefined && normalizedRefreshSelectors.has(selMatch))
+              );
+            },
+          },
           onVerifiedEffectiveRestore: (table, restoredGraph) => {
             syncRadarQuotedEdges(table);
             if (store.ownsAnchoredEffectiveTable(restored, table)) {
@@ -4212,14 +4272,19 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
         startupExecutionPreflight.restoreContinuation(aux.startup);
         blockScanSimRejects.restoreContinuation(aux.simRejects, graph);
         if (restoreOutcome.unboundEdgeIds.size > 0) {
-          pendingFreshStartupDirections = restoreOutcome.unboundEdgeIds;
+          currentRuntimeCoordinator.reopenDisabledEdges(restoreOutcome.unboundEdgeIds);
+          pendingFreshStartupDirections = new Set(restoreOutcome.unboundEdgeIds);
         }
         console.log(
           `[searcher/live-continuation] ${JSON.stringify({
             phase: "ready-reconciled",
-            selectors: [...(effectiveChangedSelectors ?? [])].sort(),
             retainedBoundDirections: restoreOutcome.retainedBoundEdgeIds.size,
             unboundFreshDirections: restoreOutcome.unboundEdgeIds.size,
+            unsupportedDirections: restoreOutcome.unsupportedEdgeIds.size,
+            priorConsumedDirections: restoreOutcome.priorConsumedDirections,
+            nextConsumedDirections: restoreOutcome.nextConsumedDirections,
+            addedDirections: restoreOutcome.addedDirections,
+            removedDirections: restoreOutcome.removedDirections,
             removedSimRejectPools: aux.removedSimRejectPools,
           })}`,
         );
@@ -4227,28 +4292,18 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
         startupExecutionPreflight.restoreContinuation(restored.startup);
         blockScanSimRejects.restoreContinuation(restored.simRejects, graph);
       }
-      if (acceptanceResume !== undefined) {
+      if (normalizedRefreshSelectors && normalizedRefreshSelectors.size > 0) {
         const mergedFresh = new Set<string>(pendingFreshStartupDirections ?? []);
-        const mergedTouched = new Set<string>();
-        if (acceptanceResume.changedSelectors.size > 0) {
-          for (const edge of graph) {
-            const adapterLower = edge.adapterId.toLowerCase();
-            const selectorMatch = /^execution:(0x[0-9a-f]{8}):/i.exec(adapterLower)?.[1];
-            if (
-              acceptanceResume.changedSelectors.has(adapterLower) ||
-              (selectorMatch !== undefined && acceptanceResume.changedSelectors.has(selectorMatch))
-            ) {
-              mergedTouched.add((edge.stateResourceKey ?? edge.target).toLowerCase());
-              mergedFresh.add(blockScanEdgeKey(edge));
-            }
-          }
-        }
-        if (acceptanceResume.computeExtraRefresh) {
-          const latestEff = currentRuntimeCoordinator.latestPricingSnapshot()?.effectiveMids;
-          if (latestEff) {
-            const extra = acceptanceResume.computeExtraRefresh(latestEff);
-            for (const k of extra.touchedStateKeys) mergedTouched.add(k.toLowerCase());
-            for (const id of extra.requireFreshEdgeIds) mergedFresh.add(id);
+        const mergedTouched = new Set<string>(pendingExtraTouchedStateKeys ?? []);
+        for (const edge of graph) {
+          const adapterLower = edge.adapterId.toLowerCase();
+          const selectorMatch = /^execution:(0x[0-9a-f]{8}):/i.exec(adapterLower)?.[1];
+          if (
+            normalizedRefreshSelectors.has(adapterLower) ||
+            (selectorMatch !== undefined && normalizedRefreshSelectors.has(selectorMatch))
+          ) {
+            mergedTouched.add((edge.stateResourceKey ?? edge.target).toLowerCase());
+            mergedFresh.add(blockScanEdgeKey(edge));
           }
         }
         if (mergedFresh.size > 0) {
@@ -4258,35 +4313,22 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
         if (mergedTouched.size > 0) {
           pendingExtraTouchedStateKeys = mergedTouched;
         }
-      } else if (
-        dryRunCrossIdentityResume &&
-        restored.identity !== identity &&
-        sqlProducer.touchBindings
-      ) {
-        // Cross-identity dry-run resume: force one catch-up refresh via requireFreshEdgeIds
-        // (pendingFreshStartupDirections) on previously-quoted edges that have external
-        // TouchBindings so pre-fix stale prices carried in an older checkpoint cannot survive
-        // into the new identity round even if quiet during the catch-up gap, while keeping
-        // effectiveTouchedStateKeys === reuse.touchedStateKeys so poolPriceRefreshPlan stays active.
-        const indirectFresh = new Set<string>(pendingFreshStartupDirections ?? []);
-        for (const edgeId of restoredVerifiedQuotedIds) {
-          if (sqlProducer.touchBindings.sqlExtraPoolTouches.has(edgeId)) {
-            indirectFresh.add(edgeId);
-          }
-        }
+      }
+      if (computeExtraRefresh) {
         const latestEff = currentRuntimeCoordinator.latestPricingSnapshot()?.effectiveMids;
         if (latestEff) {
-          for (const [edgeId, row] of latestEff.rows) {
-            if (
-              row.status === "quoted" &&
-              sqlProducer.touchBindings.sqlExtraPoolTouches.has(edgeId)
-            ) {
-              indirectFresh.add(edgeId);
-            }
+          const extra = computeExtraRefresh(latestEff);
+          const mergedFresh = new Set<string>(pendingFreshStartupDirections ?? []);
+          const mergedTouched = new Set<string>(pendingExtraTouchedStateKeys ?? []);
+          for (const k of extra.touchedStateKeys) mergedTouched.add(k.toLowerCase());
+          for (const id of extra.requireFreshEdgeIds) mergedFresh.add(id);
+          if (mergedFresh.size > 0) {
+            currentRuntimeCoordinator.reopenDisabledEdges(mergedFresh);
+            pendingFreshStartupDirections = mergedFresh;
           }
-        }
-        if (indirectFresh.size > 0) {
-          pendingFreshStartupDirections = indirectFresh;
+          if (mergedTouched.size > 0) {
+            pendingExtraTouchedStateKeys = mergedTouched;
+          }
         }
       }
       startupExecutionPreflight.defer(true);
@@ -4294,54 +4336,17 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
       restoredVerifiedQuotedCount = restoredVerifiedQuotedIds.size;
       const needsBaselineRotation =
         restoreOutcome.readyReconciled ||
-        (dryRunCrossIdentityResume && restored.identity !== identity) ||
-        (acceptanceResume !== undefined &&
-          (restored.identity !== identity ||
-            (pendingFreshStartupDirections?.size ?? 0) > 0 ||
-            (pendingExtraTouchedStateKeys?.size ?? 0) > 0));
+        (normalizedRefreshSelectors?.size ?? 0) > 0 ||
+        (pendingFreshStartupDirections?.size ?? 0) > 0 ||
+        (pendingExtraTouchedStateKeys?.size ?? 0) > 0;
       acceptanceForceBaselineRefresh = needsBaselineRotation;
       writerRestored = !needsBaselineRotation;
-      if (native && native.producerIdentities.length >= 2) {
-        if (
-          !atomicPolicy.dryRun ||
-          atomicPolicy.blockScanSubmit ||
-          (native.currentWriterTailVerified
-            ? native.producerIdentity !== identity
-            : native.producerIdentities.includes(identity)) ||
-          restored.identity !== native.producerIdentities[0] ||
-          !store.restoredNativePointerSha256()
-        ) {
-          throw new Error("mixed native restore lacks a distinct source-bound dry-run consumer");
-        }
-        const c = continuationContext;
-        const publicContext = {
-          chainId: c.chainId,
-          topology: c.topology,
-          activityMode: c.activityMode,
-          executor: c.executor,
-          transactionOrigin: c.transactionOrigin,
-          executorCode: c.executorCode,
-          rawExecutionEntry: c.rawExecutionEntry,
-          fixedWethInput: c.fixedWethInput,
-          maxInputPathHops: c.maxInputPathHops,
-          spreadBps: c.spreadBps,
-          cascade: c.cascade,
-          sqlInputFingerprint: c.sqlInputFingerprint,
+      reconciledCatchupCommitted = !needsBaselineRotation;
+      if (needsBaselineRotation) {
+        rotateOnFirstBaseline = {
+          prevMeta: store.currentMeta() ?? undefined,
+          nextMeta: sqlProducer.readyMeta,
         };
-        console.log(
-          `[searcher/live-continuation] ${JSON.stringify({
-            phase: "native-binding-verified",
-            dry: true,
-            trading: false,
-            sqlInputSha256: env.SEARCHER_SQL_LIVE_INPUT_SHA256,
-            proofSha256: nativePin,
-            pointerSha256: store.restoredNativePointerSha256(),
-            source: restored.pricing.pricing.effectiveMids!.source,
-            archivedProducers: native.producerIdentities,
-            consumerIdentity: identity,
-            context: publicContext,
-          })}`,
-        );
       }
       console.log(
         `[searcher/live-continuation] ${JSON.stringify({
@@ -4354,20 +4359,6 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
           identity,
         })}`,
       );
-      if (needsBaselineRotation) {
-        if (priceWarmOnly) {
-          deferredPriceWarmFreshRound = true;
-        } else {
-          const archived = await store.beginFreshRound();
-          blockScanAmountReference.startContinuationTracking();
-          console.log(
-            `[searcher/live-continuation] ${JSON.stringify({
-              phase: "ready-reconciled-baseline-rotation",
-              previousCheckpointArchived: archived,
-            })}`,
-          );
-        }
-      }
     } else {
       console.log(
         `[searcher/live-continuation] ${JSON.stringify({
@@ -4384,6 +4375,9 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
         startup: startupExecutionPreflight,
         simRejects: blockScanSimRejects,
         restored: writerRestored,
+        edgePricingDigests: currentEdgePricingDigests,
+        baselineMeta: sqlProducer.readyMeta,
+        ...(rotateOnFirstBaseline ? { rotateOnFirstBaseline } : {}),
         onEvent: (event) =>
           console.log(`[searcher/live-continuation] ${JSON.stringify(event)}`),
       });
@@ -4941,7 +4935,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
             `${error instanceof Error ? error.message : String(error)}`,
         );
       }
-      if (!priceWarmOnly || priceWarmCompleted) {
+      if (reconciledCatchupCommitted && (!priceWarmOnly || priceWarmCompleted)) {
         try {
           continuationWriter?.capture();
           await continuationWriter?.flush();
@@ -4990,11 +4984,17 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
       const prior = currentRuntimeCoordinator.latestPricingSnapshot();
       assert(prior?.effectiveMids?.complete, "restored continuation lacks complete pricing");
       priorForWarmCheck = prior;
+      if (anchorBlockNumber - prior.sourceBlock > CONTINUATION_RETAIN_WINDOW_BLOCKS) {
+        throw new ContinuationMismatchError(
+          `continuation lag ${anchorBlockNumber - prior.sourceBlock} blocks exceeds max window ${CONTINUATION_RETAIN_WINDOW_BLOCKS}; use --fresh-prices explicitly`,
+          "lag-exceeded",
+        );
+      }
       if (prior.sourceBlock === anchorBlockNumber) {
         const needsSameAnchorRefresh =
           (pendingFreshStartupDirections?.size ?? 0) > 0 ||
           (pendingExtraTouchedStateKeys?.size ?? 0) > 0 ||
-          (priceWarmOnly && acceptanceForceBaselineRefresh);
+          acceptanceForceBaselineRefresh;
         if (!needsSameAnchorRefresh) {
           if (restoredVerifiedQuotedCount > 0) {
             console.log(
@@ -5063,14 +5063,6 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
       `BlockScan warm at block ${anchorBlockNumber} did not publish a complete initial price snapshot`,
     );
     if (priceWarmOnly && deferredPriceWarmFreshRound && continuationStore && startupExecutionPreflight) {
-      const archived = await continuationStore.beginFreshRound();
-      blockScanAmountReference.startContinuationTracking();
-      console.log(
-        `[searcher/live-continuation] ${JSON.stringify({
-          phase: "price-warm-committed-baseline-rotation",
-          previousCheckpointArchived: archived,
-        })}`,
-      );
       continuationWriter = new LivePricingContinuationWriter({
         store: continuationStore,
         coordinator: currentRuntimeCoordinator,
@@ -5078,11 +5070,18 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
         startup: startupExecutionPreflight,
         simRejects: blockScanSimRejects,
         restored: false,
+        edgePricingDigests: currentEdgePricingDigests,
+        baselineMeta: sqlProducer.readyMeta,
+        rotateOnFirstBaseline: {
+          prevMeta: continuationStore.currentMeta() ?? undefined,
+          nextMeta: sqlProducer.readyMeta,
+        },
         onEvent: (event) =>
           console.log(`[searcher/live-continuation] ${JSON.stringify(event)}`),
       });
       deferredPriceWarmFreshRound = false;
     }
+    reconciledCatchupCommitted = true;
     continuationWriter?.capture();
     await continuationWriter?.flush();
     if (priceWarmOnly) {

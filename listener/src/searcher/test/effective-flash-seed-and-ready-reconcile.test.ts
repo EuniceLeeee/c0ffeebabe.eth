@@ -27,8 +27,6 @@ import {
   LivePricingContinuationStore,
   liveContinuationIdentity,
   reconcileContinuationAuxiliaryToReady,
-  reviewedNativeSqlResume,
-  sqlContinuationSourceFiles,
   validateLiveContinuationAnchors,
 } from "../blockscan-live-continuation.js";
 import { BlockScanSimRejectCache } from "../blockscan-sim-reject-cache.js";
@@ -539,105 +537,116 @@ test("Module 2: Cross-live Ready reconciliation applies one-cut rule (!retainedB
   }
 });
 
-test("Module 2: reviewedNativeSqlResume accepts Ready-only topology + fingerprint migration with 0 code changes", async () => {
-  const sha = (data: Buffer | string) => createHash("sha256").update(data).digest("hex");
-  const dir = await mkdtemp(join(tmpdir(), "native-sql-ready-only-"));
+test("Module 2: L0 decouples Ready topology/fingerprint so Ready updates reconcile via L1 digests with exact conservation", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "l0-l1-ready-reconcile-"));
   try {
-    const srcRoot = join(dir, "src");
-    await writeFile(join(dir, "evidence.json"), '{"ok":true}\n');
-    await rm(srcRoot, { recursive: true, force: true });
-    await import("node:fs/promises").then(fs => fs.mkdir(join(srcRoot, "searcher"), { recursive: true }));
-    // Minimal source tree with required liveContinuationFiles layout is not needed if we copy tiny dummy or use real src:
-    // Use actual listener/src directory as both producerRoot and consumer root (0 code changes, Ready-only update)!
     const realRoot = new URL("../../", import.meta.url).pathname;
     const oldCtx = {
       chainId: "1",
+      fixedWethInput: "20000000000000000",
       topology: "sql-edges:100:" + "1".repeat(64),
       sqlInputFingerprint: "a".repeat(64),
     };
     const newCtx = {
       chainId: "1",
+      fixedWethInput: "20000000000000000",
       topology: "sql-edges:100:" + "2".repeat(64),
       sqlInputFingerprint: "b".repeat(64),
     };
     const producerId = liveContinuationIdentity(oldCtx, realRoot);
     const consumerId = liveContinuationIdentity(newCtx, realRoot);
-    assert.notEqual(producerId, consumerId);
+    assert.equal(producerId, consumerId, "L0 must be invariant to Ready topology and sqlInputFingerprint");
 
-    const contDir = join(dir, "cont");
-    const store = new LivePricingContinuationStore(contDir, producerId);
-    const e = makeEdge("only", WETH, USDC);
+    const tokA = token(21);
+    const tokB = token(22);
+    const tokC = token(23);
+    const eStable = makeEdge("stable-weth-usdc", WETH, USDC, "pool:stable");
+    const eChanged = makeEdge("changed-weth-a", WETH, tokA, "pool:changed");
+    const eDownstream = makeEdge("downstream-a-b", tokA, tokB, "pool:downstream");
+    const eDeadChanged = makeEdge("dead-usdc-c", USDC, tokC, "pool:dead-changed");
+    const eRemoved = makeEdge("removed-weth-c", WETH, tokC, "pool:removed");
+    const eAdded = makeEdge("added-weth-b", WETH, tokB, "pool:added");
+    const priorEdges = [eStable, eChanged, eDownstream, eDeadChanged, eRemoved];
+    const nextEdges = [eStable, eChanged, eDownstream, eDeadChanged, eAdded];
+
     const src = sourceAt(700);
-    const snap = await buildEffectiveMids({
-      pricing: pricingFor([e], src),
+    const h = createSimHarness(priorEdges, {
+      "stable-weth-usdc": () => 60_000_000n,
+      "changed-weth-a": () => 50_000_000n,
+      "downstream-a-b": (amt) => amt * 2n,
+      "dead-usdc-c": () => "revert",
+      "removed-weth-c": () => 40_000_000n,
+    });
+    const entryTokens = new Set([USDC]);
+    const s1 = await buildEffectiveMids({
+      pricing: pricingFor(priorEdges, src),
       weth: WETH,
-      fixedWethInput: 100n,
+      entryTokens,
+      fixedWethInput: 20_000_000_000_000_000n,
+      maxInputPathHops: 4,
       gasCostWei: null,
-      enumerationSpreadBps: 0,
+      enumerationSpreadBps: 10,
       control: {},
-      concurrency: 1,
-      quote: async ({ amountIn }) => ({ source: src, amountIn, amountOut: amountIn * 2n }),
-    });
-    // Override edge verification check not needed for plain swap edge in store.write
-    await store.write({
-      version: 1,
-      identity: producerId,
-      pricing: {
-        version: 1,
-        raw: pricingFor([e], src) as any,
-        pricing: { ...pricingFor([e], src), effectiveMids: snap } as any,
-        lineage: exportEffectiveMidReplayState(snap),
-        disabledInstances: [],
-      },
-      startup: { version: 1, rows: [] },
-      simRejects: { version: 1, routes: [], pools: [] },
-      amounts: { version: 1, headers: [], samples: [] },
+      concurrency: 2,
+      prepareQuote: h.prepareQuote,
+      quote: async (req) =>
+        (await h.preflight.quoteEffective({
+          ...req,
+          entryTokens,
+          edges: priorEdges,
+          control: {},
+          prepareQuote: h.prepareQuote,
+          sessionFor: h.sessionFor,
+        }))!,
     });
 
-    const files = sqlContinuationSourceFiles(realRoot);
-    const filesSha = sha(JSON.stringify(files));
-    const curBytes = await import("node:fs/promises").then(fs => fs.readFile(join(contDir, "current.bin")));
-    const pointerSha256 = sha(curBytes);
-    const evPath = join(dir, "evidence.json");
-    const evSha = sha(await import("node:fs/promises").then(fs => fs.readFile(evPath)));
-    const newSqlSha = "c".repeat(64);
-    const manifestObj = {
-      schema: "reviewed-native-sql-resume-v1",
-      verdict: "approved-for-bounded-dry-run",
-      pointerFormat: 2,
-      scope: "native-source-bound-pricing-only",
-      executionAuthorityUpgrade: false,
-      sqlInputSha256: newSqlSha,
-      consumerAllSourceSha256: filesSha,
-      pointerSha256,
-      source: src,
-      rawSource: src,
-      producerRoot: realRoot,
-      producerAllSourceSha256: filesSha,
-      producerIdentity: producerId,
-      producerTopology: oldCtx.topology,
-      producerSqlInputFingerprint: oldCtx.sqlInputFingerprint,
-      changes: [],
-      independentEvidencePath: evPath,
-      independentEvidenceSha256: evSha,
-    };
-    const manifestPath = join(dir, "proof.json");
-    const manifestBytes = Buffer.from(JSON.stringify(manifestObj, null, 2));
-    await writeFile(manifestPath, manifestBytes);
+    const priorDigests = new Map<string, string>([
+      ["stable-weth-usdc", "dig-stable"],
+      ["changed-weth-a", "dig-changed-v1"],
+      ["downstream-a-b", "dig-downstream"],
+      ["dead-usdc-c", "dig-dead-v1"],
+      ["removed-weth-c", "dig-removed"],
+    ]);
+    const nextDigests = new Map<string, string>([
+      ["stable-weth-usdc", "dig-stable"],
+      ["changed-weth-a", "dig-changed-v2"], // L1 changed!
+      ["downstream-a-b", "dig-downstream"], // own L1 unchanged, but ref.path crosses changed-weth-a!
+      ["dead-usdc-c", "dig-dead-v2"], // previously unquoted dead edge whose L1 changed -> must revive/re-probe!
+      ["added-weth-b", "dig-added"],
+    ]);
 
-    const reviewed = reviewedNativeSqlResume({
-      manifest: manifestPath,
-      releasePin: sha(manifestBytes),
-      directory: contDir,
-      dryOnly: true,
-      sqlInputSha256: newSqlSha,
-      context: newCtx,
-      root: realRoot,
+    const rec = reconcileEffectiveMidSnapshotToReady({
+      priorSnapshot: s1,
+      priorLineage: exportEffectiveMidReplayState(s1),
+      priorEdges,
+      nextEdges,
+      weth: WETH,
+      entryTokens,
+      ownsPaidVariant: () => true,
+      priorEdgePricingDigests: priorDigests,
+      nextEdgePricingDigests: nextDigests,
+      retainUnquotedUnchangedEdge: () => true,
     });
-    assert.deepEqual(reviewed.producerIdentities, [producerId]);
-    const consumerStore = new LivePricingContinuationStore(contDir, consumerId, reviewed.producerIdentities);
-    const readBack = await consumerStore.read();
-    reviewed.checkRead(consumerStore, readBack);
+
+    // Exact set verification:
+    assert.equal(rec.retainedBoundEdgeIds.has("stable-weth-usdc"), true, "unchanged family edge keeps quote (0 RPC)");
+    assert.equal(rec.unboundEdgeIds.has("changed-weth-a"), true, "L1-changed edge must be unbound");
+    assert.equal(rec.unboundEdgeIds.has("downstream-a-b"), true, "downstream edge crossing L1-changed ref.path must be unbound");
+    assert.equal(rec.unboundEdgeIds.has("dead-usdc-c"), true, "previously unquoted dead edge with L1 change must be unbound to re-probe");
+    assert.equal(rec.unboundEdgeIds.has("added-weth-b"), true, "newly added edge must be unbound");
+    assert.equal(rec.removedDirections, 1);
+    assert.equal(rec.addedDirections, 1);
+    assert.equal(rec.snapshot.rows.has("removed-weth-c"), false);
+
+    // Exact conservation equations:
+    assert.equal(
+      rec.retainedBoundEdgeIds.size + rec.unboundEdgeIds.size + rec.unsupportedEdgeIds.size,
+      rec.nextConsumedDirections,
+    );
+    assert.equal(
+      rec.priorConsumedDirections - rec.removedDirections + rec.addedDirections,
+      rec.nextConsumedDirections,
+    );
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

@@ -23,6 +23,7 @@ import {
   parseDisabledSelectors,
   resolvePreferredStartupPackageBinding,
   resolveSealedPackageFamilyActivation,
+  verifySealedPackageAcceptedFamilies,
 } from './production-startup-package.mjs';
 import { CODE, EXECUTOR, OWNER, settings as livePolicySettings } from './sql-live-policy.mjs';
 import {
@@ -431,4 +432,95 @@ test('resolvePreferredStartupPackageBinding prefers recent live/dryrun package w
   assert.equal(chosenFallbackLive.activeFamilyCount, 2);
   assert.equal(chosenFallbackLive.edgesDir, edgesLive);
   assert.equal(chosenFallbackLive.continuationDir, liveContDir);
+});
+
+test('verifySealedPackageAcceptedFamilies accepts PASS claim alongside swap/protocol and rejects unaccepted claim', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'startup-pkg-claim-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const releaseDir = join(root, 'release');
+  const venuesRoot = join(releaseDir, 'runtime/listener/src/searcher/venues/selector-native');
+  const acceptanceRoot = join(releaseDir, 'acceptance');
+
+  const swapPass = writeFamily(venuesRoot, '11111111', { domain: 'swap', enabled: true });
+  const claimPass = writeFamily(venuesRoot, 'bc25cf77', { domain: 'claim', enabled: true });
+  const claimFail = writeFamily(venuesRoot, 'deadbeef', { domain: 'claim', enabled: true });
+
+  const anchorBlock = 26_604_000;
+  const receiptPath = join(acceptanceRoot, 'protocol-acceptance-receipt.json');
+  writeAcceptanceReceiptAtomic(receiptPath, {
+    schemaVersion: 1,
+    tableAnchorBlock: anchorBlock,
+    tableAnchorBlockHash: '0x' + 'ee'.repeat(32),
+    tableUpdatedAtMs: Date.now(),
+    refreshIntervalBlocks: 14400,
+    families: {
+      [swapPass.selector]: {
+        selector: swapPass.selector,
+        status: 'PASS',
+        semanticDigest: computeFamilySemanticDigest(swapPass.familyDir),
+        verifiedAtMs: Date.now(),
+        anchorBlock,
+        metrics: {
+          selectorTxCount: 10,
+          physicalExcludedTxCount: 0,
+          validSelectorTxCount: 10,
+          coveredTxCount: 10,
+          txDiscoveryPct: 100,
+          discoveredEdges: 5,
+          objectiveExcludedEdges: 0,
+          effectiveQuotableEdges: 5,
+          quotedEdges: 5,
+          effectiveQuotedPct: 100,
+          allProgramsVerified: true,
+        },
+        programs: [],
+        failureReasons: [],
+      },
+      [claimPass.selector]: {
+        selector: claimPass.selector,
+        status: 'PASS',
+        semanticDigest: computeFamilySemanticDigest(claimPass.familyDir),
+        verifiedAtMs: Date.now(),
+        anchorBlock,
+        metrics: {
+          selectorTxCount: 0,
+          physicalExcludedTxCount: 0,
+          validSelectorTxCount: 0,
+          coveredTxCount: 0,
+          txDiscoveryPct: null,
+          discoveredEdges: 10,
+          objectiveExcludedEdges: 0,
+          effectiveQuotableEdges: 10,
+          quotedEdges: 10,
+          effectiveQuotedPct: null,
+          allProgramsVerified: true,
+          claimVerified: true,
+        },
+        programs: [],
+        failureReasons: [],
+      },
+    },
+  });
+
+  const activation = resolveSealedPackageFamilyActivation({
+    venuesRoot,
+    acceptanceRoot,
+    receiptPath,
+    currentHead: anchorBlock,
+    enforceLaunchReady: true,
+  });
+  assert.deepEqual(activation.activeSelectors, [swapPass.selector, claimPass.selector]);
+  assert.equal(activation.familyEnv[claimPass.envKey], '1');
+  assert.equal(activation.familyEnv[claimFail.envKey], '0');
+
+  const verified = verifySealedPackageAcceptedFamilies({
+    releaseDir,
+    activationDoc: {
+      activeSelectors: activation.activeSelectors,
+      familyEnv: activation.familyEnv,
+    },
+    currentHead: anchorBlock + 5,
+  });
+  assert.equal(verified.passed, true);
+  assert.equal(verified.activeCount, 2);
 });

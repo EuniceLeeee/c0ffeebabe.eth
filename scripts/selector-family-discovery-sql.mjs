@@ -15,6 +15,7 @@ export function familyDiscoveryCatalogFromEntries(definitions, familyDirForSelec
     if(!existsSync(path))continue;
     const famDef=JSON.parse(readFileSync(new URL('selector-'+id.slice(2)+'.json',dir),'utf8'));
     assert.equal(famDef.selector,id);
+    if(famDef.domain==='claim')continue;
     if(famDef.domain==='credit')creditSelectors.add(id);
     assert(!Object.hasOwn(rules,id),'duplicate discovery owner');
     const rule=JSON.parse(readFileSync(path,'utf8')),s=rule.source;

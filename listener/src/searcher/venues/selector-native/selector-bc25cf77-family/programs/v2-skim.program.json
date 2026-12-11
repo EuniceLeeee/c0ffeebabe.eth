@@ -1,0 +1,37 @@
+{
+  "format": "selector-program/v1",
+  "id": "v2-skim",
+  "parameters": [
+    {
+      "path": [0],
+      "role": "recipient"
+    }
+  ],
+  "directOutput": true,
+  "debitMaximum": "0",
+  "unchangedExternalTokens": true,
+  "unchangedNative": true,
+  "refreshPolicy": "each-block",
+  "surplus": {
+    "balance": {
+      "call": "function balanceOf(address) view returns (uint256)",
+      "to": "$tokenOut",
+      "args": ["$target"]
+    },
+    "subtract": {
+      "call": "function getReserves() view returns (uint112,uint112,uint32)",
+      "to": "$target",
+      "output": "$metadata.reserveIndex"
+    }
+  },
+  "steps": [
+    {
+      "id": "skim",
+      "call": {
+        "target": "$target",
+        "signature": "function skim(address to)",
+        "args": ["$recipient"]
+      }
+    }
+  ]
+}

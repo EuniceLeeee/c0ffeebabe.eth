@@ -11,203 +11,308 @@
     "label": "Uniswap V2 style skim surplus claim",
     "description": "Collects positive ERC20 surplus above reserves via skim(executor) with zero input"
   },
-  "parameters": [
+  "targetSource": {
+    "kind": "ready-edge-pools",
+    "selectors": [
+      "0x022c0d9f"
+    ]
+  },
+  "directState": {
+    "pool": "edge.poolAddress",
+    "assets": [
+      "edge.tokenOut"
+    ],
+    "watch": "pool-touch",
+    "on": [
+      "call-target",
+      "log-emitter",
+      "asset-transfer-endpoint"
+    ],
+    "unclassifiedWatch": "each-block",
+    "discoveryRuleHash": "bc22f338767c30aa20ecd55fdc30c59d86e32f6b1a0c46197b97d4fb9a3b4df2"
+  },
+  "programs": [
     {
-      "path": [
-        0
-      ],
-      "role": "recipient"
-    }
-  ],
-  "claim": {
-    "version": 1,
-    "targetSource": {
-      "kind": "ready-edge-pools",
-      "selectors": [
-        "0x022c0d9f"
-      ]
-    },
-    "values": {
-      "abi": {
-        "pair": [
-          "function token0() view returns (address)",
-          "function token1() view returns (address)",
-          "function getReserves() view returns (uint112,uint112,uint32)"
-        ],
-        "erc20": [
-          "function balanceOf(address) view returns (uint256)"
-        ]
+      "type": "independentIdentity",
+      "values": {
+        "abi": {
+          "endpointRead0": [
+            "function token0() view returns (address)"
+          ]
+        }
       },
-      "constants": {},
-      "expressions": {}
-    },
-    "identity": {
-      "flow": {
-        "version": 1,
-        "steps": [
-          {
-            "id": "tokens",
-            "requirements": {
-              "transports": [
-                "eth-call"
-              ]
-            },
-            "requests": [
-              {
-                "id": "identity:token0",
-                "kind": "eth-call",
-                "to": "$target",
-                "data": {
-                  "op": "encode",
-                  "args": [
-                    "pair",
-                    "token0",
-                    []
-                  ]
-                },
-                "completion": "return-data"
-              },
-              {
-                "id": "identity:token1",
-                "kind": "eth-call",
-                "to": "$target",
-                "data": {
-                  "op": "encode",
-                  "args": [
-                    "pair",
-                    "token1",
-                    []
-                  ]
-                },
-                "completion": "return-data"
-              }
-            ],
-            "decode": [
-              {
-                "let": "token0",
-                "value": {
-                  "op": "lower",
-                  "args": [
-                    {
-                      "op": "address",
-                      "args": [
-                        {
-                          "op": "decodeCanonical",
-                          "args": [
-                            "pair",
-                            "token0",
-                            {
-                              "op": "get",
-                              "args": [
-                                {
-                                  "op": "returned",
-                                  "args": [
-                                    "identity:token0"
-                                  ]
-                                },
-                                "data"
-                              ]
-                            },
-                            0
-                          ]
-                        }
-                      ]
-                    }
-                  ]
-                }
-              },
-              {
-                "let": "token1",
-                "value": {
-                  "op": "lower",
-                  "args": [
-                    {
-                      "op": "address",
-                      "args": [
-                        {
-                          "op": "decodeCanonical",
-                          "args": [
-                            "pair",
-                            "token1",
-                            {
-                              "op": "get",
-                              "args": [
-                                {
-                                  "op": "returned",
-                                  "args": [
-                                    "identity:token1"
-                                  ]
-                                },
-                                "data"
-                              ]
-                            },
-                            0
-                          ]
-                        }
-                      ]
-                    }
-                  ]
-                }
-              },
-              {
-                "assert": {
-                  "op": "and",
-                  "args": [
-                    {
-                      "op": "ne",
-                      "args": [
-                        "$token0",
-                        "0x0000000000000000000000000000000000000000"
-                      ]
-                    },
-                    {
-                      "op": "ne",
-                      "args": [
-                        "$token1",
-                        "0x0000000000000000000000000000000000000000"
-                      ]
-                    },
-                    {
-                      "op": "ne",
-                      "args": [
-                        "$token0",
-                        "$token1"
-                      ]
-                    }
-                  ]
-                },
-                "error": "claim pair tokens must be nonzero and distinct"
-              },
-              {
-                "return": [
-                  {
-                    "sideKey": "token0",
-                    "tokenOut": "$token0",
-                    "reserveIndex": 0
-                  },
-                  {
-                    "sideKey": "token1",
-                    "tokenOut": "$token1",
-                    "reserveIndex": 1
-                  }
+      "binding": {
+        "flow": {
+          "version": 1,
+          "steps": [
+            {
+              "id": "identity",
+              "requirements": {
+                "transports": [
+                  "eth-call"
                 ]
-              }
+              },
+              "requests": [
+                {
+                  "id": "identity:ep0",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "endpointRead0",
+                      "token0()",
+                      []
+                    ]
+                  },
+                  "completion": "return-data"
+                }
+              ],
+              "decode": [
+                {
+                  "let": "r",
+                  "value": {
+                    "ep0": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            {
+                              "op": "decodeCanonical",
+                              "args": [
+                                "endpointRead0",
+                                "token0()",
+                                {
+                                  "op": "get",
+                                  "args": [
+                                    {
+                                      "op": "returned",
+                                      "args": [
+                                        "identity:ep0"
+                                      ]
+                                    },
+                                    "data"
+                                  ]
+                                },
+                                0
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "return": {
+                    "direction": "token0",
+                    "tokenOut": "$r.ep0",
+                    "metadata": {
+                      "reserveIndex": 0
+                    }
+                  }
+                }
+              ]
+            }
+          ],
+          "result": "$steps.identity"
+        },
+        "descriptor": {
+          "direction": "token0",
+          "tokenIn": null,
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$binding.tokenOut"
             ]
+          },
+          "metadata": {
+            "reserveIndex": 0
+          }
+        }
+      }
+    },
+    {
+      "type": "independentIdentity",
+      "values": {
+        "abi": {
+          "endpointRead0": [
+            "function token1() view returns (address)"
+          ]
+        }
+      },
+      "binding": {
+        "flow": {
+          "version": 1,
+          "steps": [
+            {
+              "id": "identity",
+              "requirements": {
+                "transports": [
+                  "eth-call"
+                ]
+              },
+              "requests": [
+                {
+                  "id": "identity:ep0",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "endpointRead0",
+                      "token1()",
+                      []
+                    ]
+                  },
+                  "completion": "return-data"
+                }
+              ],
+              "decode": [
+                {
+                  "let": "r",
+                  "value": {
+                    "ep0": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            {
+                              "op": "decodeCanonical",
+                              "args": [
+                                "endpointRead0",
+                                "token1()",
+                                {
+                                  "op": "get",
+                                  "args": [
+                                    {
+                                      "op": "returned",
+                                      "args": [
+                                        "identity:ep0"
+                                      ]
+                                    },
+                                    "data"
+                                  ]
+                                },
+                                0
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "return": {
+                    "direction": "token1",
+                    "tokenOut": "$r.ep0",
+                    "metadata": {
+                      "reserveIndex": 1
+                    }
+                  }
+                }
+              ]
+            }
+          ],
+          "result": "$steps.identity"
+        },
+        "descriptor": {
+          "direction": "token1",
+          "tokenIn": null,
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$binding.tokenOut"
+            ]
+          },
+          "metadata": {
+            "reserveIndex": 1
+          }
+        }
+      }
+    },
+    {
+      "type": "execution",
+      "routes": {
+        "target": "$target",
+        "directions": [
+          {
+            "id": "v2-skim",
+            "enabled": true,
+            "tokenIn": null,
+            "tokenOut": "$descriptor.tokenOut",
+            "taxonomy": {
+              "slotKind": "protocol",
+              "protocolAction": "convert"
+            }
           }
         ],
-        "result": "$steps.tokens"
-      }
-    },
-    "output": {
-      "tokenOut": "$side.tokenOut",
-      "sideKey": "$side.sideKey",
-      "metadata": {
-        "reserveIndex": "$side.reserveIndex"
-      }
-    },
-    "pricing": {
-      "refreshPolicy": "each-block",
-      "flow": {
+        "resource": {
+          "target": "$target"
+        }
+      },
+      "execution": {
+        "version": 2,
+        "requireCanonicalSource": true,
+        "settlement": {
+          "directOutput": true
+        },
+        "protectedAddresses": [
+          "$target",
+          "$tokenOut"
+        ],
+        "steps": [
+          {
+            "id": "skim",
+            "call": {
+              "target": "$target",
+              "signature": "function skim(address to)",
+              "args": [
+                "$recipient"
+              ]
+            }
+          }
+        ],
+        "effects": [
+          {
+            "kind": "debit",
+            "token": "$tokenOut",
+            "account": "$executor",
+            "maximum": "0"
+          },
+          {
+            "kind": "credit",
+            "token": "$tokenOut",
+            "account": "$recipient",
+            "minimum": "1"
+          },
+          {
+            "kind": "unchanged-token",
+            "token": "$tokenOut",
+            "account": "$executor",
+            "when": "$externalRecipient"
+          },
+          {
+            "kind": "unchanged-native"
+          }
+        ]
+      },
+      "values": {
+        "abi": {
+          "claimBalanceRead": [
+            "function balanceOf(address) view returns (uint256)"
+          ],
+          "claimReserveRead": [
+            "function getReserves() view returns (uint112, uint112, uint32)"
+          ]
+        },
+        "constants": {},
+        "expressions": {}
+      },
+      "surplusFlow": {
         "version": 1,
         "steps": [
           {
@@ -219,31 +324,31 @@
             },
             "requests": [
               {
-                "id": "reserves",
-                "kind": "eth-call",
-                "to": "$target",
-                "data": {
-                  "op": "encode",
-                  "args": [
-                    "pair",
-                    "getReserves",
-                    []
-                  ]
-                },
-                "completion": "return-data"
-              },
-              {
                 "id": "balance",
                 "kind": "eth-call",
                 "to": "$tokenOut",
                 "data": {
                   "op": "encode",
                   "args": [
-                    "erc20",
-                    "balanceOf",
+                    "claimBalanceRead",
+                    "balanceOf(address)",
                     [
                       "$target"
                     ]
+                  ]
+                },
+                "completion": "return-data"
+              },
+              {
+                "id": "reserve",
+                "kind": "eth-call",
+                "to": "$target",
+                "data": {
+                  "op": "encode",
+                  "args": [
+                    "claimReserveRead",
+                    "getReserves()",
+                    []
                   ]
                 },
                 "completion": "return-data"
@@ -251,44 +356,12 @@
             ],
             "decode": [
               {
-                "let": "reserves",
-                "value": {
-                  "op": "decodeCanonical",
-                  "args": [
-                    "pair",
-                    "getReserves",
-                    {
-                      "op": "get",
-                      "args": [
-                        {
-                          "op": "returned",
-                          "args": [
-                            "reserves"
-                          ]
-                        },
-                        "data"
-                      ]
-                    }
-                  ]
-                }
-              },
-              {
-                "let": "reserve",
-                "value": {
-                  "op": "at",
-                  "args": [
-                    "$reserves",
-                    "$metadata.reserveIndex"
-                  ]
-                }
-              },
-              {
                 "let": "balance",
                 "value": {
                   "op": "decodeCanonical",
                   "args": [
-                    "erc20",
-                    "balanceOf",
+                    "claimBalanceRead",
+                    "balanceOf(address)",
                     {
                       "op": "get",
                       "args": [
@@ -302,6 +375,34 @@
                       ]
                     },
                     0
+                  ]
+                }
+              },
+              {
+                "let": "reserve",
+                "value": {
+                  "op": "at",
+                  "args": [
+                    {
+                      "op": "decodeCanonical",
+                      "args": [
+                        "claimReserveRead",
+                        "getReserves()",
+                        {
+                          "op": "get",
+                          "args": [
+                            {
+                              "op": "returned",
+                              "args": [
+                                "reserve"
+                              ]
+                            },
+                            "data"
+                          ]
+                        }
+                      ]
+                    },
+                    "$metadata.reserveIndex"
                   ]
                 }
               },
@@ -338,17 +439,28 @@
           }
         ],
         "result": "$steps.state"
-      }
-    },
-    "execution": {
-      "version": 1,
-      "call": {
-        "target": "$target",
-        "signature": "function skim(address to)",
-        "args": [
-          "$recipient"
-        ]
+      },
+      "parameters": [
+        {
+          "path": [
+            0
+          ],
+          "role": "recipient"
+        }
+      ],
+      "refreshPolicy": "each-block",
+      "sourceRefreshPolicy": "on-touch",
+      "projection": {
+        "descriptor": {
+          "tokenIn": null,
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$tokenOut"
+            ]
+          }
+        }
       }
     }
-  }
+  ]
 }

@@ -665,6 +665,7 @@ async function computeCorpusTxCoverage(
     const dirUrl = new URL(`selector-${tag}-family/`, nativeRoot);
     if (!existsSync(new URL("edge-discovery.json", dirUrl))) continue;
     const rule = JSON.parse(readFileSync(new URL("edge-discovery.json", dirUrl), "utf8"));
+    if (rule.type === "claimTargetSource") continue;
     const discoverUrl = new URL("discover.mjs", dirUrl);
     const discoverFn = rule.type === "familyModule" ? (await import(discoverUrl.href)).discover : undefined;
 

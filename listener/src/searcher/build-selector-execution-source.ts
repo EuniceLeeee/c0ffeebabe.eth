@@ -77,9 +77,105 @@ const PROGRAM_V1_ALLOWED = new Set([
   "steps", "effects", "creditReturn", "creditAccount", "debitEquals", "debitMaximum", "unchangedNative", "unchangedExternalTokens",
   "resourceValues", "projection", "routes", "execution",
   "refreshPolicy", "sourceRefreshPolicy",
+  "surplus",
   "values", "parameters", "payment", "runtimeMath", "math", "quoteOutput",
   "observations", "receiptChecks", "context", "checks", "meta",
 ]);
+
+function compileSurplusCallSpec(
+  spec: unknown,
+  reqId: string,
+  alias: string,
+  abi: Data,
+  requests: Data[],
+): { readonly expr: unknown; readonly decodeVar: string } {
+  need(obj(spec) && typeof spec.call === "string", `claim surplus ${reqId} requires view call signature`);
+  const allowed = new Set(["call", "to", "args", "output"]);
+  need(Object.keys(spec).every((k) => allowed.has(k)), `unexpected fields on claim surplus ${reqId}`);
+  const fn = FunctionFragment.from(spec.call);
+  const rawArgs: unknown[] = spec.args ?? [];
+  need(
+    fn.stateMutability === "view" &&
+      Array.isArray(rawArgs) &&
+      fn.inputs.length === rawArgs.length &&
+      fn.outputs.length >= 1,
+    `invalid claim surplus view call for ${reqId}`,
+  );
+  const to = spec.to ?? "$target";
+  const sig = fn.format("sighash");
+  abi[alias] = [fn.format("full")];
+  requests.push({
+    id: reqId,
+    kind: "eth-call",
+    to,
+    data: op("encode", alias, sig, rawArgs),
+    completion: "return-data",
+  });
+  const output = spec.output ?? 0;
+  if (typeof output === "number") {
+    need(Number.isSafeInteger(output) && output >= 0 && output < fn.outputs.length, `invalid output index on ${reqId}`);
+    return {
+      decodeVar: reqId,
+      expr: op("decodeCanonical", alias, sig, op("get", op("returned", reqId), "data"), output),
+    };
+  }
+  need(typeof output === "string" && output.startsWith("$"), `claim surplus ${reqId} output must be integer or $expr`);
+  return {
+    decodeVar: reqId,
+    expr: op("at", op("decodeCanonical", alias, sig, op("get", op("returned", reqId), "data")), output),
+  };
+}
+
+function compileClaimSurplusSource(surplusSpec: unknown): { readonly surplusFlow: Data; readonly abi: Data } {
+  need(obj(surplusSpec), "claim program requires surplus specification object");
+  const abi: Data = {};
+  const requests: Data[] = [];
+  const decode: Data[] = [];
+
+  if (Object.hasOwn(surplusSpec, "call")) {
+    const direct = compileSurplusCallSpec(surplusSpec, "surplus", "claimSurplusRead", abi, requests);
+    decode.push(
+      { let: direct.decodeVar, value: direct.expr },
+      { return: { surplus: `$${direct.decodeVar}` } },
+    );
+  } else if (Object.hasOwn(surplusSpec, "balance") && Object.hasOwn(surplusSpec, "subtract")) {
+    keys(surplusSpec, ["balance", "subtract"]);
+    const bal = compileSurplusCallSpec(surplusSpec.balance, "balance", "claimBalanceRead", abi, requests);
+    const sub = compileSurplusCallSpec(surplusSpec.subtract, "reserve", "claimReserveRead", abi, requests);
+    decode.push(
+      { let: bal.decodeVar, value: bal.expr },
+      { let: sub.decodeVar, value: sub.expr },
+      {
+        return: {
+          surplus: op(
+            "if",
+            op("gt", `$${bal.decodeVar}`, `$${sub.decodeVar}`),
+            op("sub", `$${bal.decodeVar}`, `$${sub.decodeVar}`),
+            op("uint", "0"),
+          ),
+        },
+      },
+    );
+  } else {
+    throw Error("selector simulation source: claim surplus must declare either { call } or { balance, subtract }");
+  }
+
+  return {
+    abi,
+    surplusFlow: {
+      version: 1,
+      steps: [
+        {
+          id: "state",
+          requirements: { transports: ["eth-call"] },
+          requests,
+          decode,
+        },
+      ],
+      result: "$steps.state",
+    },
+  };
+}
 
 function compileProgramSource(progSource: unknown, header: Data): Data | null {
   assertModuleData(progSource);
@@ -106,6 +202,15 @@ function compileProgramSource(progSource: unknown, header: Data): Data | null {
     need(Array.isArray(progSource.steps) && progSource.steps.length > 0, "steps must be a non-empty array");
   }
 
+  const isClaim = header.domain === "claim";
+  if (isClaim) {
+    need(Object.hasOwn(progSource, "surplus"), "domain='claim' program requires surplus declaration");
+    need(progSource.debitEquals === undefined && String(progSource.debitMaximum ?? "") === "0",
+      "domain='claim' program must declare debitMaximum: '0' (zero input)");
+  } else {
+    need(!Object.hasOwn(progSource, "surplus"), "surplus is only valid for domain='claim'");
+  }
+
   let resourceValues: Data | undefined;
   if (Object.hasOwn(progSource, "sqlEdgeInput")) {
     need(typeof progSource.sqlEdgeInput === "boolean" && !Object.hasOwn(progSource, "resourceValues"),
@@ -115,7 +220,7 @@ function compileProgramSource(progSource: unknown, header: Data): Data | null {
     need(progSource.resourceValues === null || obj(progSource.resourceValues), "invalid resourceValues");
     resourceValues = progSource.resourceValues ?? undefined;
   } else {
-    resourceValues = { inputs: ["sqlEdge"] };
+    resourceValues = isClaim ? undefined : { inputs: ["sqlEdge"] };
   }
 
   const slotKind = progSource.route?.slotKind ?? (header.domain === "swap" ? "swap" : "protocol");
@@ -130,6 +235,14 @@ function compileProgramSource(progSource: unknown, header: Data): Data | null {
     need(obj(progSource.projection) && !Object.hasOwn(progSource, "allowNativeToken") && !Object.hasOwn(progSource, "poolField"),
       "explicit projection cannot be combined with allowNativeToken/poolField shortcuts");
     projection = progSource.projection;
+  } else if (isClaim) {
+    projection = {
+      descriptor: {
+        ...(progSource.allowNativeToken ? { allowNativeToken: true } : {}),
+        tokenIn: null,
+        tokenOut: { op: "address", args: ["$tokenOut"] },
+      },
+    };
   } else {
     const hasPoolField = progSource.poolField ?? (venue === "address-pool");
     projection = {
@@ -147,6 +260,20 @@ function compileProgramSource(progSource: unknown, header: Data): Data | null {
     need(obj(progSource.routes) && !Object.hasOwn(progSource, "route"),
       "explicit routes cannot be combined with route shortcut");
     routes = progSource.routes;
+  } else if (isClaim) {
+    routes = {
+      target: "$target",
+      directions: [
+        {
+          id: progSource.id,
+          enabled: true,
+          tokenIn: null,
+          tokenOut: "$descriptor.tokenOut",
+          taxonomy: { slotKind: "protocol", protocolAction: "convert" },
+        },
+      ],
+      resource: { target: "$target" },
+    };
   } else {
     const route = progSource.route;
     if (route !== undefined) {
@@ -185,29 +312,38 @@ function compileProgramSource(progSource: unknown, header: Data): Data | null {
   } else {
     const directOutput = progSource.directOutput === undefined ? false
       : (need(typeof progSource.directOutput === "boolean", "directOutput must be boolean"), progSource.directOutput);
-    const protectedAddresses = progSource.protectedAddresses ?? ["$target", "$route.tokenIn", "$route.tokenOut"];
+    const protectedAddresses =
+      progSource.protectedAddresses ?? (isClaim ? ["$target", "$tokenOut"] : ["$target", "$route.tokenIn", "$route.tokenOut"]);
     need(!Object.hasOwn(progSource, "callerOnlyError") || !Object.hasOwn(progSource, "contextChecks"),
       "callerOnlyError cannot be combined with contextChecks");
     const contextChecks = progSource.callerOnlyError !== undefined
       ? [{ condition: op("not", "$externalRecipient"), error: String(progSource.callerOnlyError) }]
       : progSource.contextChecks;
+    const debitToken = isClaim ? "$tokenOut" : "$route.tokenIn";
+    const creditToken = isClaim ? "$tokenOut" : "$route.tokenOut";
     const debitEffect = progSource.debitMaximum !== undefined
-      ? { kind: "debit", token: "$route.tokenIn", account: "$executor", maximum: progSource.debitMaximum }
-      : { kind: "debit", token: "$route.tokenIn", account: "$executor", equals: progSource.debitEquals ?? ref("amountIn") };
+      ? { kind: "debit", token: debitToken, account: "$executor", maximum: progSource.debitMaximum }
+      : { kind: "debit", token: debitToken, account: "$executor", equals: progSource.debitEquals ?? ref("amountIn") };
     const creditAccount = progSource.creditAccount ?? (directOutput ? "$recipient" : "$executor");
     const creditEffect = {
       kind: "credit",
-      token: "$route.tokenOut",
+      token: creditToken,
       account: creditAccount,
       ...(progSource.creditReturn ? { equals: ref(String(progSource.creditReturn)) } : {}),
-      minimum: "$minAmountOut",
+      minimum: isClaim ? "1" : "$minAmountOut",
     };
     const extraEffects: Data[] = [];
     if (progSource.unchangedExternalTokens) {
-      extraEffects.push(
-        { kind: "unchanged-token", token: "$route.tokenOut", account: "$executor", when: "$externalRecipient" },
-        { kind: "unchanged-token", token: "$route.tokenIn", account: "$recipient", when: "$externalRecipient" },
-      );
+      if (isClaim) {
+        extraEffects.push(
+          { kind: "unchanged-token", token: "$tokenOut", account: "$executor", when: "$externalRecipient" },
+        );
+      } else {
+        extraEffects.push(
+          { kind: "unchanged-token", token: "$route.tokenOut", account: "$executor", when: "$externalRecipient" },
+          { kind: "unchanged-token", token: "$route.tokenIn", account: "$recipient", when: "$externalRecipient" },
+        );
+      }
     }
     if (progSource.unchangedNative) extraEffects.push({ kind: "unchanged-native" });
     const effects = progSource.effects ?? [debitEffect, creditEffect, ...extraEffects];
@@ -232,13 +368,26 @@ function compileProgramSource(progSource: unknown, header: Data): Data | null {
     need(sourceRefreshPolicy === "on-touch" || sourceRefreshPolicy === "each-block", "invalid sourceRefreshPolicy");
   }
 
+  const compiledSurplus = isClaim ? compileClaimSurplusSource(progSource.surplus) : undefined;
+  const mergedValues =
+    compiledSurplus !== undefined
+      ? {
+          abi: { ...(progSource.values?.abi ?? {}), ...compiledSurplus.abi },
+          constants: progSource.values?.constants ?? {},
+          expressions: progSource.values?.expressions ?? {},
+          ...(progSource.values?.inputs ? { inputs: progSource.values.inputs } : {}),
+          ...(progSource.values?.programs ? { programs: progSource.values.programs } : {}),
+        }
+      : progSource.values;
+
   return {
     id: progSource.id,
     ...(resourceValues !== undefined ? { resourceValues } : {}),
     projection,
     routes,
     execution,
-    ...(progSource.values !== undefined ? { values: progSource.values } : {}),
+    ...(mergedValues !== undefined ? { values: mergedValues } : {}),
+    ...(compiledSurplus !== undefined ? { surplusFlow: compiledSurplus.surplusFlow } : {}),
     ...(progSource.parameters !== undefined ? { parameters: progSource.parameters } : {}),
     ...(progSource.payment !== undefined ? { payment: progSource.payment } : {}),
     ...(progSource.runtimeMath !== undefined ? { runtimeMath: progSource.runtimeMath } : {}),
@@ -274,7 +423,7 @@ function compileTemplateSource(
   oracleSource?: unknown,
 ): Data {
   const isSingle = source.format === "selector-execution-template/v1";
-  const optional = ["managerCustody", "physicalPoolActivity", "directionSupport"].filter(k => Object.hasOwn(source, k));
+  const optional = ["managerCustody", "physicalPoolActivity", "directionSupport", "targetSource", "meta"].filter(k => Object.hasOwn(source, k));
   let list: unknown[];
   if (programSources !== undefined) {
     need(isSingle, "standalone program sources require format selector-execution-template/v1 header");
@@ -309,6 +458,7 @@ function compileTemplateSource(
   const allowed = new Set([
     "id", "projection", "routes", "execution", "refreshPolicy", "sourceRefreshPolicy", "values", "resourceValues",
     "parameters", "payment", "runtimeMath", "math", "quoteOutput", "observations", "receiptChecks", "context", "checks", "meta",
+    "surplusFlow",
   ]);
   const seenKeys = new Set<string>();
   const programs = list.map(recipe => {
@@ -334,16 +484,18 @@ function compileTemplateSource(
     signature: source.signature,
     domain: source.domain,
     activation: source.activation,
+    ...(Object.hasOwn(source, "meta") ? { meta: source.meta } : {}),
+    ...(Object.hasOwn(source, "targetSource") ? { targetSource: source.targetSource } : {}),
     directState: state,
     ...(oracleTouch === undefined ? {} : { oracleTouch }),
     programs,
-    ...Object.fromEntries(optional.map(k => [k, source[k]])),
+    ...Object.fromEntries(optional.filter(k => k !== "targetSource" && k !== "meta").map(k => [k, source[k]])),
   };
   normalizeSelectorNativeExecutionDefinition(raw);
   return raw;
 }
 
-export function compileIdentitySource(identitySource: unknown, expected?: { readonly selector?: unknown; readonly signature?: unknown; readonly activation?: unknown }): Data[] {
+export function compileIdentitySource(identitySource: unknown, expected?: { readonly selector?: unknown; readonly signature?: unknown; readonly activation?: unknown; readonly domain?: unknown }): Data[] {
   assertModuleData(identitySource);
   need(obj(identitySource), "invalid identity source");
   need(identitySource.format === "identity-options/v1", "identity source requires format identity-options/v1");
@@ -374,6 +526,10 @@ export function compileIdentitySource(identitySource: unknown, expected?: { read
     if (Object.hasOwn(option, "tokenList")) {
       return compileTokenListIdentityOption(option, { allowNativeToken: allowNative });
     }
+    if (option.tokenIn === null) {
+      need(expected?.domain === undefined || expected.domain === "claim", "tokenIn: null identity option is only valid for domain='claim'");
+      return compileEndpointIdentityOption(option, { allowNativeToken: allowNative, zeroInputClaim: true });
+    }
     if (!allowNative && !Object.hasOwn(option, "checks") &&
         typeof option.tokenIn === "string" && typeof option.tokenOut === "string" &&
         !option.tokenIn.startsWith("$") && !option.tokenOut.startsWith("$") &&
@@ -392,9 +548,17 @@ function validateIdentityCallArg(arg: unknown): void {
     "unsupported identity call argument");
 }
 
-function compileEndpointIdentityOption(option: Data, config: { allowNativeToken: boolean }): Data {
+function compileEndpointIdentityOption(option: Data, config: { allowNativeToken: boolean; zeroInputClaim?: boolean }): Data {
   const hasChecks = Object.hasOwn(option, "checks");
-  keys(option, ["id", "tokenIn", "tokenOut", ...(hasChecks ? ["checks"] : [])]);
+  const hasMetadata = Object.hasOwn(option, "metadata");
+  need(!hasMetadata || config.zeroInputClaim === true, "identity option metadata is only valid for domain='claim'");
+  keys(option, [
+    "id",
+    "tokenIn",
+    "tokenOut",
+    ...(hasChecks ? ["checks"] : []),
+    ...(hasMetadata ? ["metadata"] : []),
+  ]);
   const abi: Data = {}, decoded: Data = {}, requests: Data[] = [], checkAssertions: Data[] = [];
   const transports = new Set<string>();
   let callCount = 0, storageCount = 0;
@@ -464,7 +628,7 @@ function compileEndpointIdentityOption(option: Data, config: { allowNativeToken:
       : op("if", op("sameAddress", addrExpr, nativeSentinel), ZeroAddress, addrExpr);
     return `$r.${field}`;
   };
-  const exprIn = resolveEndpoint(option.tokenIn, "in");
+  const exprIn = config.zeroInputClaim ? null : resolveEndpoint(option.tokenIn, "in");
   const exprOut = resolveEndpoint(option.tokenOut, "out");
   if (hasChecks) {
     need(Array.isArray(option.checks) && option.checks.length > 0 && option.checks.length <= 8, "invalid identity option checks");
@@ -509,8 +673,46 @@ function compileEndpointIdentityOption(option: Data, config: { allowNativeToken:
     }
   }
   need(requests.length > 0, "identity option must perform at least one contract read");
-  need(JSON.stringify(option.tokenIn) !== JSON.stringify(option.tokenOut), "identity endpoints must be distinct");
+  if (!config.zeroInputClaim) {
+    need(JSON.stringify(option.tokenIn) !== JSON.stringify(option.tokenOut), "identity endpoints must be distinct");
+  }
   const transportList = [...transports];
+  if (config.zeroInputClaim) {
+    const claimDescriptor: Data = {
+      direction: option.id,
+      tokenIn: null,
+      tokenOut: op("address", "$binding.tokenOut"),
+      ...(hasMetadata ? { metadata: option.metadata } : {}),
+      ...(config.allowNativeToken ? { allowNativeToken: true } : {}),
+    };
+    return {
+      type: "independentIdentity",
+      ...(Object.keys(abi).length ? { values: { abi } } : {}),
+      binding: {
+        flow: {
+          version: 1,
+          steps: [{
+            id: "identity",
+            requirements: { transports: transportList },
+            requests,
+            decode: [
+              { let: "r", value: decoded },
+              ...checkAssertions,
+              {
+                return: {
+                  direction: option.id,
+                  tokenOut: exprOut,
+                  ...(hasMetadata ? { metadata: option.metadata } : {}),
+                },
+              },
+            ],
+          }],
+          result: "$steps.identity",
+        },
+        descriptor: claimDescriptor,
+      },
+    };
+  }
   return {
     type: "independentIdentity",
     ...(Object.keys(abi).length ? { values: { abi } } : {}),

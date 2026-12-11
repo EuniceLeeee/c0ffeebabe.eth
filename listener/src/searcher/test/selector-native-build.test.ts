@@ -101,3 +101,29 @@ test("funding metadata is isolated by the same capability and Ready normalizatio
   assert.notEqual(after.artifactHash, before.artifactHash);
   assert.deepEqual(await calculateReadyRuleDefinitions({ rootDirectory: f.root, artifact: after, definitionBoundaryHashes: { [f.entry.familyId]: boundary } }), ready);
 });
+
+test("single-file fallback rejects domain='claim' unconditionally and blocks unfrozen non-funding families when enforced", async t => {
+  const f = await fixture(t);
+  // 1. Unfrozen non-funding single-file JSON is rejected when enforceSourceAuthored is enabled.
+  await assert.rejects(
+    syncDeclarativeProductionEntries({ rootDirectory: f.root, mode: "check", enforceSourceAuthored: true }),
+    /unfrozen single-file protocol family .* is forbidden/,
+  );
+
+  // 2. Funding single-file JSON remains permitted under enforceSourceAuthored.
+  const funding = JSON.parse(await readFile(new URL("../venues/selector-native/selector-5c38449e-family/selector-5c38449e.json", import.meta.url), "utf8"));
+  const fFunding = await fixture(t, funding);
+  await syncDeclarativeProductionEntries({ rootDirectory: fFunding.root, mode: "check", enforceSourceAuthored: true });
+
+  // 3. Single-file domain='claim' (or custom 'claim' key smuggling) is unconditionally rejected even without enforceSourceAuthored.
+  const claimDir = join(f.venues, "selector-native/selector-bc25cf77-family");
+  await mkdir(claimDir, { recursive: true });
+  await writeFile(
+    join(claimDir, "selector-bc25cf77.json"),
+    JSON.stringify({ format: "selector-family/v2", selector: "0xbc25cf77", signature: "function skim(address)", domain: "claim", claim: {} }),
+  );
+  await assert.rejects(
+    syncDeclarativeProductionEntries({ rootDirectory: f.root, mode: "check" }),
+    /single-file claim JSON is forbidden/,
+  );
+});

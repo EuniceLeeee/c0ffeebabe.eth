@@ -1,11 +1,25 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, readFile, writeFile, cp } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, readFile, writeFile, cp, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { createHash } from "node:crypto";
-import { LivePricingContinuationStore, liveContinuationEnabled, liveReadySubsetPriceMode, validateLiveContinuationAnchors, liveContinuationIdentity,
-  liveContinuationFiles, compatibleLiveContinuationIdentity, compatibleLiveContinuationIdentities } from "../blockscan-live-continuation.js";
+import {
+  CONTINUATION_GC_GRACE_MS,
+  CONTINUATION_RETAIN_WINDOW_BLOCKS,
+  ContinuationMismatchError,
+  EXIT_CONTINUATION_MISMATCH,
+  LivePricingContinuationStore,
+  computeEdgePricingDigests,
+  computeFamilyBundleSha256,
+  gcContinuationDirectory,
+  listContinuationEpochs,
+  liveContinuationEnabled,
+  liveContinuationFiles,
+  liveContinuationIdentity,
+  liveReadySubsetPriceMode,
+  validateLiveContinuationAnchors,
+} from "../blockscan-live-continuation.js";
 import { BlockScanAmountReference } from "../blockscan-amount-reference.js";
 import { buildEffectiveMids, effectiveRowAmountReference, exportEffectiveMidReplayState,
   restoreEffectiveMidReplayState } from "../blockscan-effective-mid.js";
@@ -158,140 +172,340 @@ test("live anchor wiring restores amounts before observing headers and rejects a
     async () => ({ hash: hash(99) })), /anchor reorged/);
 });
 
-test("compiler and execution boundary changes invalidate continuation identity", async () => {
-  const root = await mkdtemp(join(tmpdir(), "continuation-identity-"));
+test("Test 1: L0 pricing kernel identity subtraction gate, spreadBps rule, and exit code 78 on mismatch", async () => {
+  const root = await mkdtemp(join(tmpdir(), "continuation-l0-identity-"));
   try {
     await cp(new URL("../../", import.meta.url), root, { recursive: true });
-    const context = { chainId: "1", topology: "fixture" };
-    const logsIdentity = liveContinuationIdentity({ ...context, activityMode: "logs-shadow" }, root);
-    assert.equal(logsIdentity, liveContinuationIdentity({ ...context, activityMode: "logs-shadow" }, root));
-    assert.notEqual(logsIdentity, liveContinuationIdentity({ ...context, activityMode: "trace" }, root),
-      "the existing context hash binds the selected touched reader");
-    let previous = liveContinuationIdentity(context, root);
-    for (const file of ["compiler.ts", "encoder.ts", "searcher/execution-asset-boundary.ts", "searcher/exact-prefix-plan.ts", "searcher/main.ts"]) {
-      await writeFile(join(root, file), (await readFile(join(root, file), "utf8")) + "\n// changed fixture\n");
-      const current = liveContinuationIdentity(context, root);
-      assert.notEqual(current, previous, file); previous = current;
+    const fixedCtx = {
+      chainId: "1",
+      activityMode: "logs",
+      fixedWethInput: "20000000000000000",
+      spreadBps: 10,
+      topology: "sql-edges:100:aaa",
+      sqlInputFingerprint: "1".repeat(64),
+    };
+    const baseFixedId = liveContinuationIdentity(fixedCtx, root);
+    assert.equal(baseFixedId, liveContinuationIdentity(fixedCtx, root));
+
+    // Ready topology, sqlInputFingerprint, and spreadBps (when fixedWethInput !== null) MUST NOT change L0.
+    assert.equal(
+      liveContinuationIdentity({ ...fixedCtx, topology: "sql-edges:200:bbb", sqlInputFingerprint: "2".repeat(64), spreadBps: 50 }, root),
+      baseFixedId,
+      "topology, sqlInputFingerprint, and spreadBps (with fixedWethInput) are decoupled from L0",
+    );
+
+    // Changing fixedWethInput or activityMode MUST change L0.
+    assert.notEqual(
+      liveContinuationIdentity({ ...fixedCtx, fixedWethInput: "50000000000000000" }, root),
+      baseFixedId,
+      "fixedWethInput change must invalidate L0",
+    );
+    assert.notEqual(
+      liveContinuationIdentity({ ...fixedCtx, activityMode: "trace" }, root),
+      baseFixedId,
+      "activityMode change must invalidate L0",
+    );
+
+    // When fixedWethInput === null (gas-derived dynamic input), spreadBps MUST change L0!
+    const dynBase = liveContinuationIdentity({ chainId: "1", fixedWethInput: null, spreadBps: 10 }, root);
+    const dynChanged = liveContinuationIdentity({ chainId: "1", fixedWethInput: null, spreadBps: 25 }, root);
+    assert.notEqual(dynBase, dynChanged, "spreadBps must stay in L0 when fixedWethInput is null");
+
+    // Non-pricing files excluded from L0 MUST NOT change L0.
+    for (const excluded of [
+      "searcher/main.ts",
+      "searcher/venues/non-standalone-selectors.json",
+      "shared/coinbase-bribe.ts",
+      "shared/submission-fees.ts",
+      "shared/bounded-live-session.ts",
+      "shared/executor/botvm-execution-optimizer.ts",
+      "searcher/venues/selector-native/selector-04e45aaf-family/selector-04e45aaf.json",
+      "searcher/venues/production-families/selector-04e45aaf.production.ts",
+    ]) {
+      const full = join(root, excluded);
+      const orig = await readFile(full, "utf8");
+      await writeFile(full, orig + (excluded.endsWith(".json") ? " " : "\n// non-L0 edit\n"));
+      assert.equal(liveContinuationIdentity(fixedCtx, root), baseFixedId, `L0 must ignore ${excluded}`);
+      await writeFile(full, orig);
     }
+
+    // Core pricing kernel files retained in L0 MUST invalidate L0.
+    let previous = baseFixedId;
+    for (const included of [
+      "compiler.ts",
+      "encoder.ts",
+      "searcher/execution-asset-boundary.ts",
+      "searcher/exact-prefix-plan.ts",
+      "searcher/blockscan-runtime-loop.ts",
+      "searcher/simulator/eth-simulate-v1.ts",
+      "searcher/venues/declarative-execution.ts",
+      "shared/executor/botvm-static-lowering.ts",
+      "searcher/venues/production-families/activation.ts",
+      "searcher/venues/selector-native/paid-ranking-registry.ts",
+    ]) {
+      const full = join(root, included);
+      await writeFile(full, (await readFile(full, "utf8")) + "\n// L0 kernel edit\n");
+      const nextId = liveContinuationIdentity(fixedCtx, root);
+      assert.notEqual(nextId, previous, `L0 must bind ${included}`);
+      previous = nextId;
+    }
+
+    // Store read on L0 mismatch must throw ContinuationMismatchError with exitCode === 78.
+    const contDir = join(root, "cont");
+    const storeA = new LivePricingContinuationStore(contDir, baseFixedId);
+    const eff = await build(10);
+    await storeA.write({
+      version: 1,
+      identity: baseFixedId,
+      pricing: { version: 1, pricing: { ...prices(10), effectiveMids: eff } as any, raw: prices(10) as any, disabledInstances: [], lineage: exportEffectiveMidReplayState(eff) },
+      startup: { version: 1, rows: [] },
+      simRejects: { version: 1, routes: [], pools: [] },
+      amounts: { version: 1, headers: [], samples: [] },
+    });
+    const storeB = new LivePricingContinuationStore(contDir, previous);
+    await assert.rejects(
+      () => storeB.read(),
+      (err: unknown) => err instanceof ContinuationMismatchError && err.exitCode === EXIT_CONTINUATION_MISMATCH && err.exitCode === 78,
+    );
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
-test("explicit continuation restores the existing route/pool filter; a new round stays empty", () => {
-  const prior = new BlockScanSimRejectCache();
-  const reverted: any = { success: false, failure: { kind: "revert", code: "TRANSACTION_REVERTED" } };
-  prior.record("route-1", reverted, { amount: 1n, p: 1n });
-  prior.recordPool(edges[0]!, reverted, { amount: 1n, p: 1n });
-  const resumed = new BlockScanSimRejectCache();
-  resumed.restoreContinuation(prior.exportContinuation(), edges);
-  assert(resumed.has("route-1")); assert(resumed.hasPool(edges[0]!)); assert(!resumed.hasPool(edges[1]!));
-  const fresh = new BlockScanSimRejectCache();
-  assert(!fresh.has("route-1")); assert(!fresh.hasPool(edges[0]!));
-  assert.throws(() => fresh.restoreContinuation(prior.exportContinuation(), edges.slice(1)), /differs from Ready/);
+test("Test 2 & 3: L1 family bundle hash (v2 single-file JSON, oracle.json, .production.ts), TouchBindings, and zero digests in delta-*.bin", async () => {
+  const root = await mkdtemp(join(tmpdir(), "continuation-l1-delta-"));
+  try {
+    const selDir = join(root, "searcher/venues/selector-native/selector-12345678-family");
+    const prodDir = join(root, "searcher/venues/production-families");
+    await mkdir(selDir, { recursive: true });
+    await mkdir(prodDir, { recursive: true });
+
+    const specPath = join(selDir, "selector-12345678.json");
+    const oraclePath = join(selDir, "oracle.json");
+    const prodPath = join(prodDir, "selector-12345678.production.ts");
+    const writeSpec = (obj: unknown) => writeFile(specPath, JSON.stringify(obj, null, 2) + "\n");
+
+    await writeSpec({
+      format: "selector-family/v2",
+      selector: "0x12345678",
+      activation: { enabled: true, envKey: "ENV_12345678" },
+      meta: { note: "v1" },
+      directState: { mode: "pool-logs" },
+    });
+    await writeFile(oraclePath, '{"oracle":"v1"}\n');
+    await writeFile(prodPath, "export const FAMILY_V = 1;\n");
+
+    const h0 = computeFamilyBundleSha256("0x12345678", root);
+    // Changing ONLY activation and meta must NOT invalidate L1.
+    await writeSpec({
+      format: "selector-family/v2",
+      selector: "0x12345678",
+      activation: { enabled: false, envKey: "ENV_12345678" },
+      meta: { note: "v2-updated-comment" },
+      directState: { mode: "pool-logs" },
+    });
+    assert.equal(computeFamilyBundleSha256("0x12345678", root), h0, "activation/meta edits must not invalidate L1");
+
+    // Changing directState in single-file v2 JSON (no programs/ dir!) MUST change L1.
+    await writeSpec({
+      format: "selector-family/v2",
+      selector: "0x12345678",
+      activation: { enabled: true, envKey: "ENV_12345678" },
+      directState: { mode: "vault-scoped" },
+    });
+    const h1 = computeFamilyBundleSha256("0x12345678", root);
+    assert.notEqual(h1, h0, "directState change must invalidate L1");
+
+    // Changing companion oracle.json MUST change L1.
+    await writeFile(oraclePath, '{"oracle":"v2"}\n');
+    const h2 = computeFamilyBundleSha256("0x12345678", root);
+    assert.notEqual(h2, h1, "oracle.json change must invalidate L1");
+
+    // Changing selector-<hex>.production.ts MUST change L1.
+    await writeFile(prodPath, "export const FAMILY_V = 2;\n");
+    const h3 = computeFamilyBundleSha256("0x12345678", root);
+    assert.notEqual(h3, h2, ".production.ts change must invalidate L1");
+
+    // Test 3: edgePricingDigests persisted ONLY in baseline-*.bin, NEVER in delta-*.bin.
+    const e1 = { ...edge("e1", ADDR.WETH, token(1)), adapterId: "execution:0x12345678:pool" } as TokenEdge;
+    const digests1 = computeEdgePricingDigests({ edges: [e1], root });
+    const digestsTouchChanged = computeEdgePricingDigests({
+      edges: [e1],
+      touchByEdgeId: new Map([["e1", { extraPoolTouches: [{ address: token(99) }], extraResourceKeys: ["res:x"], quarantined: false }]]),
+      root,
+    });
+    assert.notEqual(digests1.get("e1"), digestsTouchChanged.get("e1"), "TouchBindings change must alter edge L1 digest");
+
+    const contDir = join(root, "cont");
+    const id = "d".repeat(64);
+    const store = new LivePricingContinuationStore(contDir, id);
+    const eff10 = await build(10);
+    await store.write({
+      version: 1,
+      identity: id,
+      edgePricingDigests: digests1,
+      pricing: { version: 1, pricing: { ...prices(10), effectiveMids: eff10 } as any, raw: prices(10) as any, disabledInstances: [], lineage: exportEffectiveMidReplayState(eff10) },
+      startup: { version: 1, rows: [] },
+      simRejects: { version: 1, routes: [], pools: [] },
+      amounts: { version: 1, headers: [], samples: [] },
+    });
+    const restored = (await store.read())!;
+    assert.deepEqual([...(restored.edgePricingDigests ?? [])], [...digests1.entries()]);
+
+    const eff11 = await build(11, { previous: eff10, touchedStateKeys: new Set(["a"]) });
+    const { exportEffectiveMidReplayDelta } = await import("../blockscan-effective-mid.js");
+    const emptyDelta = { reset: false, rows: [], routes: [], pools: [], headers: [], samples: [], removedHeaders: [], removedSamples: [] };
+    // Attempting to smuggle edgePricingDigests into delta-*.bin MUST fail closed!
+    await assert.rejects(
+      () => store.append({
+        version: 2,
+        previous: eff10.source,
+        source: eff11.source,
+        effective: exportEffectiveMidReplayDelta(eff11, eff10),
+        disabled: [],
+        amounts: emptyDelta,
+        startup: emptyDelta,
+        simRejects: emptyDelta,
+        edgePricingDigests: digests1,
+      } as any),
+      /edgePricingDigests must only be persisted in baseline/,
+    );
+    await store.append({
+      version: 2,
+      previous: eff10.source,
+      source: eff11.source,
+      effective: exportEffectiveMidReplayDelta(eff11, eff10),
+      disabled: [],
+      amounts: emptyDelta,
+      startup: emptyDelta,
+      simRejects: emptyDelta,
+    });
+    const { readdirSync } = await import("node:fs");
+    const deltaFiles = readdirSync(contDir).filter((f) => f.startsWith("delta-"));
+    assert.equal(deltaFiles.length, 1);
+    const deltaBytes = await readFile(join(contDir, deltaFiles[0]!));
+    assert.equal(deltaBytes.includes(Buffer.from("edgePricingDigests")), false, "delta-*.bin must not serialize edgePricingDigests");
+  } finally { await rm(root, { recursive: true, force: true }); }
 });
 
-test("reviewed migration binds both complete file inventories, exact changes and review evidence", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "continuation-migration-"));
+test("Test 5: 3 consecutive atomic rotations preserve previous-*.bin history and reference-counted GC respects 10-min grace window", async () => {
+  const { exportEffectiveMidReplayDelta } = await import("../blockscan-effective-mid.js");
+  const { readdirSync } = await import("node:fs");
+  const dir = await mkdtemp(join(tmpdir(), "continuation-rotate-gc-"));
   try {
-    const producer = join(directory, "producer"), consumer = join(directory, "consumer");
-    await cp(new URL("../../", import.meta.url), producer, { recursive: true });
-    await cp(producer, consumer, { recursive: true });
-    const sha = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
-    const context = { chainId: "1", topology: "fixture" };
-    const change = async (name: string) => writeFile(join(consumer, name),
-      (await readFile(join(consumer, name), "utf8")) + "\n// migration fixture\n");
-    await change("searcher/blockscan-live-continuation.ts");
-    const transport = "searcher/pinned-reth-quote-backend.ts";
-    await change(transport);
-    for (const name of ["blockscan-startup-catchup", "blockscan-bigquery-activity"])
-      await change(`searcher/${name}.ts`);
-    await change("shared/state/ethereum-block-activity.ts");
-    for (const name of ["bounded-live-session", "submission-fees", "profit-mode"])
-      await change(`shared/${name}.ts`);
-    await writeFile(join(directory, "review.txt"), "fixture review evidence");
-    const before = liveContinuationFiles(producer);
-    const manifest = join(directory, "compatibility.json");
-    const proof = () => {
-      const after = liveContinuationFiles(consumer), prior = new Map(before);
-      return { schema: "reviewed-live-continuation-v1", producerSourceRoot: producer,
-        producerFilesSha256: sha(JSON.stringify(before)), consumerFilesSha256: sha(JSON.stringify(after)),
-        changes: after.filter(([file, digest]) => prior.get(file) !== digest)
-          .map(([file, afterSha256]) => ({ file, beforeSha256: prior.get(file) ?? null, afterSha256 })),
-        review: { verdict: "compatible", evidencePath: "review.txt", evidenceSha256: sha("fixture review evidence") } };
+    const id = "e".repeat(64);
+    const emptyDelta = { reset: false, rows: [], routes: [], pools: [], headers: [], samples: [], removedHeaders: [], removedSamples: [] };
+    const mkBaseline = async (blk: number) => {
+      const eff = await build(blk);
+      return {
+        eff,
+        data: {
+          version: 1 as const,
+          identity: id,
+          edgePricingDigests: new Map<string, string>([["a", `digest-${blk}`]]),
+          pricing: { version: 1 as const, pricing: { ...prices(blk), effectiveMids: eff } as any, raw: prices(blk) as any, disabledInstances: [], lineage: exportEffectiveMidReplayState(eff) },
+          startup: { version: 1 as const, rows: [] },
+          simRejects: { version: 1 as const, routes: [], pools: [] },
+          amounts: { version: 1 as const, headers: [], samples: [] },
+        },
+      };
     };
-    assert.notEqual(liveContinuationIdentity(context, consumer), liveContinuationIdentity(context, producer),
-      "transport changes still invalidate ordinary continuation identity");
-    await writeFile(manifest, JSON.stringify({ ...proof(), review: { ...proof().review, verdict: "pending" } }));
-    assert.throws(() => compatibleLiveContinuationIdentity(context, manifest, consumer), /invalid continuation compatibility manifest/);
-    await writeFile(manifest, JSON.stringify(proof()));
-    assert.equal(compatibleLiveContinuationIdentity(context, manifest, consumer), liveContinuationIdentity(context, producer));
-    await writeFile(manifest, JSON.stringify({ ...proof(), changes: proof().changes.filter(change => change.file !== transport) }));
-    assert.throws(() => compatibleLiveContinuationIdentity(context, manifest, consumer), /changes differ/);
-    await writeFile(manifest, JSON.stringify(proof()));
-    const producerTransport = await readFile(join(producer, transport));
-    await writeFile(join(producer, transport), producerTransport.toString("utf8") + "\n// unreviewed producer change\n");
-    assert.throws(() => compatibleLiveContinuationIdentity(context, manifest, consumer), /code changed/);
-    await writeFile(join(producer, transport), producerTransport);
-    const thresholdContext = { ...context, fixedWethInput: "100", spreadBps: 10 };
-    const thresholdReview = JSON.stringify({ producerSpreadBps: 0, consumerSpreadBps: 10, fixedWethInput: "100" });
-    await writeFile(join(directory, "review.txt"), thresholdReview);
-    await writeFile(manifest, JSON.stringify({ ...proof(), producerSpreadBps: 0,
-      review: { ...proof().review, evidenceSha256: sha(thresholdReview) } }));
-    assert.equal(compatibleLiveContinuationIdentity(thresholdContext, manifest, consumer),
-      liveContinuationIdentity({ ...thresholdContext, spreadBps: 0 }, producer));
-    const earlier = join(directory, "earlier.json");
-    await cp(manifest, earlier);
-    const current = join(directory, "current.json");
-    await writeFile(current, JSON.stringify({ ...proof(), review: { ...proof().review, evidenceSha256: sha(thresholdReview) } }));
-    const setPath = join(directory, "set.json");
-    const refs = await Promise.all([earlier, current].map(async path => ({ path, sha256: sha(await readFile(path)) })));
-    await writeFile(setPath, JSON.stringify({ schema: "reviewed-live-continuation-set-v1", manifests: refs }));
-    assert.deepEqual(compatibleLiveContinuationIdentities(thresholdContext, setPath, consumer), [
-      liveContinuationIdentity({ ...thresholdContext, spreadBps: 0 }, producer),
-      liveContinuationIdentity(thresholdContext, producer),
-    ]);
-    assert.deepEqual(compatibleLiveContinuationIdentities(thresholdContext, earlier, consumer), [
-      liveContinuationIdentity({ ...thresholdContext, spreadBps: 0 }, producer),
-    ], "single-producer manifests remain supported");
-    const reviewedCurrent = await readFile(current);
-    const incomplete = JSON.parse(reviewedCurrent.toString("utf8"));
-    incomplete.changes = incomplete.changes.filter((change: { file: string }) => change.file !== transport);
-    await writeFile(current, JSON.stringify(incomplete));
-    await writeFile(setPath, JSON.stringify({ schema: "reviewed-live-continuation-set-v1", manifests: [
-      refs[0], { path: current, sha256: sha(await readFile(current)) },
-    ] }));
-    assert.throws(() => compatibleLiveContinuationIdentities(thresholdContext, setPath, consumer), /changes differ/,
-      "each producer proof is checked directly even when its outer reference hash is valid");
-    await writeFile(current, reviewedCurrent);
-    await writeFile(setPath, JSON.stringify({ schema: "reviewed-live-continuation-set-v1", manifests: refs }));
-    await writeFile(current, (await readFile(current, "utf8")) + "\n");
-    assert.throws(() => compatibleLiveContinuationIdentities(thresholdContext, setPath, consumer), /proof changed/);
-    await writeFile(setPath, JSON.stringify({ schema: "reviewed-live-continuation-set-v1", manifests: [
-      { path: current, sha256: sha(await readFile(current)) }, { path: earlier, sha256: sha(await readFile(earlier)) },
-    ] }));
-    const nested = join(directory, "nested.json");
-    await writeFile(nested, JSON.stringify({ schema: "reviewed-live-continuation-set-v1", manifests: [
-      { path: setPath, sha256: sha(await readFile(setPath)) },
-    ] }));
-    assert.throws(() => compatibleLiveContinuationIdentities(thresholdContext, nested, consumer), /invalid continuation compatibility manifest/);
-    for (const fixedWethInput of [null, undefined, "0", "101"]) {
-      assert.throws(() => compatibleLiveContinuationIdentity({ ...thresholdContext, fixedWethInput }, manifest, consumer), /threshold change/);
-    }
-    assert.throws(() => compatibleLiveContinuationIdentity({ ...thresholdContext, spreadBps: 11 }, manifest, consumer), /threshold change/);
-    await writeFile(join(directory, "review.txt"), "fixture review evidence");
-    await writeFile(manifest, JSON.stringify(proof()));
-    await writeFile(join(directory, "review.txt"), "tampered");
-    assert.throws(() => compatibleLiveContinuationIdentity(context, manifest, consumer), /evidence changed/);
-    await writeFile(join(directory, "review.txt"), "fixture review evidence");
-    await change(transport);
-    assert.throws(() => compatibleLiveContinuationIdentity(context, manifest, consumer), /code changed/);
-    for (const file of ["compiler.ts", "encoder.ts", "searcher/venues/declarative-execution.ts", "searcher/execution-asset-boundary.ts"]) {
-      const original = await readFile(join(consumer, file));
-      await change(file);
-      await writeFile(manifest, JSON.stringify(proof()));
-      assert.throws(() => compatibleLiveContinuationIdentity(context, manifest, consumer), /execution semantics/, file);
-      await writeFile(join(consumer, file), original);
-    }
-  } finally { await rm(directory, { recursive: true, force: true }); }
+
+    const store = new LivePricingContinuationStore(dir, id);
+    // Epoch 0: expired old epoch at block 100 (will fall outside 15,600 window once head reaches 20,000)
+    const e0 = await mkBaseline(100);
+    await store.write(e0.data, { readyDir: "/ready/v0", readyFromBlock: 1, readyToBlock: 90 });
+
+    // Rotation 1: block 10,000 + delta 10,001
+    const e1 = await mkBaseline(10_000);
+    await store.rotateReconciledBaseline(e1.data, { nextMeta: { readyDir: "/ready/v1", readyFromBlock: 1000, readyToBlock: 9900 } });
+    const e1d = await build(10_001, { previous: e1.eff, touchedStateKeys: new Set(["a"]) });
+    await store.append({ version: 2, previous: e1.eff.source, source: e1d.source, effective: exportEffectiveMidReplayDelta(e1d, e1.eff), disabled: [], amounts: emptyDelta, startup: emptyDelta, simRejects: emptyDelta });
+
+    // Rotation 2: block 15,000
+    const e2 = await mkBaseline(15_000);
+    await store.rotateReconciledBaseline(e2.data, { nextMeta: { readyDir: "/ready/v2", readyFromBlock: 5000, readyToBlock: 14900 } });
+
+    // Rotation 3: block 20,000 (now epoch 0 at block 100 is > 15,600 blocks behind -> expired!)
+    const e3 = await mkBaseline(20_000);
+    await store.rotateReconciledBaseline(e3.data, { nextMeta: { readyDir: "/ready/v3", readyFromBlock: 10000, readyToBlock: 19900 } });
+
+    // Immediately after rotation 3, expired epoch 0 is still inside the 10-minute grace window so concurrent tar exports succeed!
+    const epochsRightAfter = listContinuationEpochs(dir);
+    assert.equal(epochsRightAfter.length, 4, "within 10-min grace window, concurrent tar export of epoch 0 remains safe");
+    assert.deepEqual(
+      epochsRightAfter.map((e) => e.readyDir),
+      ["/ready/v3", "/ready/v2", "/ready/v1", "/ready/v0"],
+      "every rotated epoch must persist its non-empty readyDir metadata",
+    );
+    const baselineFiles = readdirSync(dir).filter((f) => f.startsWith("baseline-"));
+    assert.equal(baselineFiles.length, 4);
+
+    // Advance virtual clock by 11 minutes, while keeping baseline-*.bin mtime fresh (simulating active reference window):
+    // expired previous-*.bin is pruned, unreachable baseline-*.bin is still preserved until its mtime ages past 10min!
+    const nowMs = Date.now();
+    const futureNowMs = nowMs + CONTINUATION_GC_GRACE_MS + 60_000;
+    const gcStep1 = await gcContinuationDirectory({
+      directory: dir,
+      currentHead: 20_000,
+      retainBlocks: CONTINUATION_RETAIN_WINDOW_BLOCKS,
+      graceMs: CONTINUATION_GC_GRACE_MS,
+      nowMs: futureNowMs,
+    });
+    assert.equal(gcStep1.deletedPrevious.length, 1, "expired epoch 0 previous-*.bin must be pruned after grace period");
+    assert.equal(gcStep1.deletedOrphans.length, 1, "expired unreachable epoch 0 baseline-*.bin aged past 10min must be deleted");
+
+    const epochsAfterGc = listContinuationEpochs(dir);
+    assert.equal(epochsAfterGc.length, 3, "current + 2 in-window previous epochs must remain");
+    assert.deepEqual(epochsAfterGc.map((e) => e.baselineBlock), [20_000, 15_000, 10_000]);
+    assert.equal(epochsAfterGc[2]!.headBlock, 10_001);
+
+    // Also verify fresh unreachable orphan (< 10min old) is NOT deleted during concurrent export grace window!
+    const freshOrphan = join(dir, "baseline-fresh-orphan.bin");
+    await writeFile(freshOrphan, "orphan-in-flight");
+    const freshSec = (futureNowMs - 60_000) / 1000; // only 1 minute old relative to futureNowMs
+    await utimes(freshOrphan, freshSec, freshSec);
+    const gcFresh = await gcContinuationDirectory({
+      directory: dir,
+      currentHead: 20_000,
+      retainBlocks: CONTINUATION_RETAIN_WINDOW_BLOCKS,
+      graceMs: CONTINUATION_GC_GRACE_MS,
+      nowMs: futureNowMs,
+    });
+    assert.equal(gcFresh.deletedOrphans.length, 0, "fresh unreachable baseline within 10-min grace window must be kept for concurrent tar export");
+    // Once aged past 10min, it is deleted cleanly while all 3 referenced baselines remain untouched!
+    const oldSec = (futureNowMs - CONTINUATION_GC_GRACE_MS - 60_000) / 1000;
+    await utimes(freshOrphan, oldSec, oldSec);
+    const gcAged = await gcContinuationDirectory({
+      directory: dir,
+      currentHead: 20_000,
+      retainBlocks: CONTINUATION_RETAIN_WINDOW_BLOCKS,
+      graceMs: CONTINUATION_GC_GRACE_MS,
+      nowMs: futureNowMs,
+    });
+    assert.deepEqual(gcAged.deletedOrphans, ["baseline-fresh-orphan.bin"]);
+    const filesAfterAgedGc = readdirSync(dir).filter((f) => f.startsWith("baseline-"));
+    assert.equal(filesAfterAgedGc.length, 3, "all 3 referenced baselines remain intact even when older than 10min");
+    const finalRead = await store.read();
+    assert.equal(finalRead?.pricing.pricing.sourceBlock, 20_000);
+
+    // Fail-closed GC test: corrupting a delta on a surviving chain MUST abort GC and delete 0 files (even aged orphans).
+    const deltaFile = readdirSync(dir).find((f) => f.startsWith("delta-"));
+    assert(deltaFile, "expected surviving epoch 1 delta-*.bin");
+    const agedOrphan = join(dir, "baseline-aged-orphan-when-corrupt.bin");
+    await writeFile(agedOrphan, "orphan-bytes");
+    await utimes(agedOrphan, oldSec, oldSec);
+    await writeFile(join(dir, deltaFile), "corrupted-delta-checksum-mismatch");
+    const gcCorrupt = await gcContinuationDirectory({
+      directory: dir,
+      currentHead: 20_000, // keeps epoch 1 (10,000..10,001) surviving; corrupt delta must abort GC fail-closed
+      retainBlocks: CONTINUATION_RETAIN_WINDOW_BLOCKS,
+      graceMs: CONTINUATION_GC_GRACE_MS,
+      nowMs: futureNowMs,
+    });
+    assert.equal(gcCorrupt.deletedPrevious.length, 0, "corrupt delta chain must abort GC with 0 deleted previous-*");
+    assert.equal(gcCorrupt.deletedOrphans.length, 0, "corrupt delta chain must abort GC with 0 deleted orphans");
+    assert.match(gcCorrupt.abortedReason ?? "", /^corrupt-delta:/);
+    assert(readdirSync(dir).includes("baseline-aged-orphan-when-corrupt.bin"), "aged orphan must remain untouched when GC aborts fail-closed");
+  } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
 test("an old observe-only target revert cannot filter a currently unpriced direction", async () => {

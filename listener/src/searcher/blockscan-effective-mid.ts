@@ -987,6 +987,8 @@ export function reconcileEffectiveMidSnapshotToReady(input: {
   readonly priorEdges: readonly TokenEdge[];
   readonly nextEdges: readonly TokenEdge[];
   readonly nextPricingStateKeyByEdgeKey?: ReadonlyMap<string, string>;
+  readonly priorEdgePricingDigests?: ReadonlyMap<string, string>;
+  readonly nextEdgePricingDigests?: ReadonlyMap<string, string>;
   readonly weth: string;
   readonly entryTokens?: ReadonlySet<string>;
   readonly ownsPaidVariant: (edge: TokenEdge, variantId: string) => boolean;
@@ -995,14 +997,26 @@ export function reconcileEffectiveMidSnapshotToReady(input: {
   readonly snapshot: EffectiveMidSnapshot;
   readonly retainedBoundEdgeIds: ReadonlySet<string>;
   readonly unboundEdgeIds: ReadonlySet<string>;
+  readonly unsupportedEdgeIds: ReadonlySet<string>;
+  readonly priorConsumedDirections: number;
+  readonly nextConsumedDirections: number;
+  readonly addedDirections: number;
+  readonly removedDirections: number;
 } {
   restoreEffectiveMidReplayState(input.priorSnapshot, input.priorLineage, input.priorEdges, input.weth);
   const priorState = amountReferenceState.get(input.priorSnapshot)!;
   const priorReplayOrigins = restoredReplayPoolOrigins.get(input.priorSnapshot);
   anchoredReplayGraphs.delete(input.priorSnapshot);
   restoredReplayPoolOrigins.delete(input.priorSnapshot);
-  const priorIndex = input.retainUnquotedUnchangedEdge ? graphEdgeIndex(input.priorEdges) : undefined;
+  const priorIndex = (input.retainUnquotedUnchangedEdge || input.nextEdgePricingDigests) ? graphEdgeIndex(input.priorEdges) : undefined;
   const nextIndex = graphEdgeIndex(input.nextEdges);
+  const edgeDigestMatches = (id: string): boolean => {
+    if (!input.nextEdgePricingDigests) return true;
+    const nextDigest = input.nextEdgePricingDigests.get(id);
+    if (!nextDigest) return false;
+    const priorDigest = input.priorEdgePricingDigests?.get(id);
+    return priorDigest !== undefined && priorDigest === nextDigest;
+  };
   const maxInputPathHops = effectiveInputPathHops(input.priorSnapshot.maxInputPathHops);
   const entryList = normalizeEffectiveEntryTokens([
     ...(input.entryTokens ? [...input.entryTokens] : []),
@@ -1016,6 +1030,7 @@ export function reconcileEffectiveMidSnapshotToReady(input: {
     return !!bound && !bound.leavesStandingPosition &&
       bound.executionVerification === "startup-simulation" &&
       (scannerConsumesEdge(bound) || !!input.nextPricingStateKeyByEdgeKey?.has(step.edgeId)) &&
+      edgeDigestMatches(step.edgeId) &&
       step.instanceKey === edgeInstanceKey(bound) &&
       step.tokenIn === bound.tokenIn.toLowerCase() &&
       step.tokenOut === bound.tokenOut.toLowerCase() &&
@@ -1027,6 +1042,7 @@ export function reconcileEffectiveMidSnapshotToReady(input: {
   const nextVerifiedExecutions = new Set<string>();
   const retainedBoundEdgeIds = new Set<string>();
   const unboundEdgeIds = new Set<string>();
+  const unsupportedEdgeIds = new Set<string>();
   const wethRoot = priorState.references.get(priorState.weth) ??
     Object.freeze({ amountIn: input.priorSnapshot.referenceWethInput, path: Object.freeze([]) });
   const nextTokens = new Map<string, EffectiveAmountReference>([[priorState.weth, wethRoot]]);
@@ -1040,7 +1056,8 @@ export function reconcileEffectiveMidSnapshotToReady(input: {
     }
   }
   const changedOrAddedOutputTokens = new Set<string>();
-  if (input.retainUnquotedUnchangedEdge !== undefined && priorIndex !== undefined) {
+  const retainUnquotedCheck = input.retainUnquotedUnchangedEdge ?? (input.nextEdgePricingDigests ? (() => true) : undefined);
+  if (retainUnquotedCheck !== undefined && priorIndex !== undefined) {
     for (const [id, edge] of nextIndex) {
       if (!scannerConsumesEdge(edge) && !input.nextPricingStateKeyByEdgeKey?.has(id)) continue;
       const priorEdge = priorIndex.get(id);
@@ -1056,18 +1073,22 @@ export function reconcileEffectiveMidSnapshotToReady(input: {
         priorEdge.stateResourceKey === edge.stateResourceKey &&
         Boolean(priorEdge.leavesStandingPosition) === Boolean(edge.leavesStandingPosition) &&
         priorEdge.executionVerification === edge.executionVerification &&
-        input.retainUnquotedUnchangedEdge(edge);
+        edgeDigestMatches(id) &&
+        retainUnquotedCheck(edge);
       if (!unchangedMeta || (rawRow?.status === "quoted" && !stepRemainsBound(rawRow))) {
         changedOrAddedOutputTokens.add(tokenOut);
       }
     }
   }
+  const nextConsumedKeys = new Set<string>();
   for (const [id, edge] of nextIndex) {
     if (!scannerConsumesEdge(edge) && !input.nextPricingStateKeyByEdgeKey?.has(id)) continue;
+    nextConsumedKeys.add(id);
     const instanceKey = edgeInstanceKey(edge);
     const tokenIn = edge.tokenIn.toLowerCase();
     const tokenOut = edge.tokenOut.toLowerCase();
     if (edge.leavesStandingPosition && !input.nextPricingStateKeyByEdgeKey?.has(id)) {
+      unsupportedEdgeIds.add(id);
       nextRows.set(id, Object.freeze({ edgeId: id, instanceKey, tokenIn, tokenOut,
         amountIn: null, amountOut: null, effectiveMid: null, status: "unsupported" }));
       continue;
@@ -1099,7 +1120,7 @@ export function reconcileEffectiveMidSnapshotToReady(input: {
         (priorState.references.has(tokenIn) && !nextTokens.has(tokenIn)) ||
         (!priorState.references.has(tokenIn) && changedOrAddedOutputTokens.has(tokenIn));
       const keepUnquotedUnchanged =
-        input.retainUnquotedUnchangedEdge !== undefined &&
+        retainUnquotedCheck !== undefined &&
         !tokenInValuationPathChanged &&
         rawRow !== undefined &&
         rawRow.status !== "quoted" &&
@@ -1111,7 +1132,8 @@ export function reconcileEffectiveMidSnapshotToReady(input: {
         priorEdge.stateResourceKey === edge.stateResourceKey &&
         Boolean(priorEdge.leavesStandingPosition) === Boolean(edge.leavesStandingPosition) &&
         priorEdge.executionVerification === edge.executionVerification &&
-        input.retainUnquotedUnchangedEdge(edge);
+        edgeDigestMatches(id) &&
+        retainUnquotedCheck(edge);
       if (keepUnquotedUnchanged) {
         retainedBoundEdgeIds.add(id);
         nextRows.set(id, rawRow);
@@ -1122,6 +1144,26 @@ export function reconcileEffectiveMidSnapshotToReady(input: {
       }
     }
   }
+  const priorConsumedDirections = input.priorSnapshot.rows.size;
+  const nextConsumedDirections = nextConsumedKeys.size;
+  let addedDirections = 0;
+  for (const id of nextConsumedKeys) {
+    if (!input.priorSnapshot.rows.has(id)) addedDirections++;
+  }
+  let removedDirections = 0;
+  for (const id of input.priorSnapshot.rows.keys()) {
+    if (!nextConsumedKeys.has(id)) removedDirections++;
+  }
+  assert.equal(
+    retainedBoundEdgeIds.size + unboundEdgeIds.size + unsupportedEdgeIds.size,
+    nextConsumedDirections,
+    "ready reconciliation partition does not conserve nextConsumedDirections",
+  );
+  assert.equal(
+    priorConsumedDirections - removedDirections + addedDirections,
+    nextConsumedDirections,
+    "ready reconciliation delta does not conserve consumed directions",
+  );
   const snapshot: EffectiveMidSnapshot = Object.freeze({
     source: Object.freeze({ ...input.priorSnapshot.source }),
     maxInputPathHops,
@@ -1137,7 +1179,16 @@ export function reconcileEffectiveMidSnapshotToReady(input: {
   anchoredReplayGraphs.set(snapshot, input.nextEdges);
   if (nextReplayOrigins.size > 0) restoredReplayPoolOrigins.set(snapshot, nextReplayOrigins);
   reconciledFromAnchored.set(snapshot, input.priorSnapshot);
-  return { snapshot, retainedBoundEdgeIds, unboundEdgeIds };
+  return {
+    snapshot,
+    retainedBoundEdgeIds,
+    unboundEdgeIds,
+    unsupportedEdgeIds,
+    priorConsumedDirections,
+    nextConsumedDirections,
+    addedDirections,
+    removedDirections,
+  };
 }
 
 /** SQL native-store caller only, AFTER its exact read/anchor/producer checks and strict

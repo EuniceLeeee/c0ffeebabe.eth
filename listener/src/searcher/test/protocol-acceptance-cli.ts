@@ -280,7 +280,7 @@ async function main(): Promise<void> {
           typeof act?.envKey === "string"
             ? act.envKey
             : `SEARCHER_FAMILY_SELECTOR_${hex.toUpperCase()}_ENABLED`;
-        if (def.domain === "funding" || def.domain === "claim") {
+        if (def.domain === "funding") {
           process.env[envKey] ??= act?.enabled ? "1" : "0";
         } else {
           const hasEdgeDiscovery = existsSync(join(familyDir, "edge-discovery.json"));

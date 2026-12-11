@@ -759,18 +759,22 @@ test("importReadyPackageToIsolatedDir rewrites externally referenced source pack
   assert.equal(loadedAfterDelete.fundingAssets.length, 1);
 });
 
-test("priceWarmOnly incremental resume defers baseline rotation until warm() succeeds and keeps old checkpoint intact on failure", async () => {
+test("Test 4: L0 mismatch fails closed with exit code 78 and L1-changed mid-warm failure preserves prior current.bin byte-for-byte", async () => {
   const { createServer } = await import("node:http");
   const { chmod } = await import("node:fs/promises");
   const { JsonRpcProvider, VoidSigner, getAddress } = await import("ethers");
   const { buildEffectiveMids, exportEffectiveMidReplayState } = await import("../blockscan-effective-mid.js");
-  const { LivePricingContinuationStore } = await import("../blockscan-live-continuation.js");
+  const {
+    ContinuationMismatchError,
+    EXIT_CONTINUATION_MISMATCH,
+    LivePricingContinuationStore,
+  } = await import("../blockscan-live-continuation.js");
   const { createBundleRouter } = await import("../execution/bundle-router.js");
   const { SubmissionCoordinator } = await import("../execution/submission-coordinator.js");
   const { initEvents } = await import("../events.js");
   const { TemplatePlanner } = await import("../planner/planner.js");
   const { createProfitTokenValuation } = await import("../profit-token-valuation.js");
-  const { assembleLiveBlockScanRuntime } = await import("../runtime/live-blockscan-runtime.js");
+  const { assembleLiveBlockScanRuntime, computeLiveEngineIdentity } = await import("../runtime/live-blockscan-runtime.js");
 
   const pkg = await makeCanonicalReadyPackage(105);
   const runRoot = await mkdtemp(join(tmpdir(), "price-warm-atomic-"));
@@ -845,8 +849,6 @@ test("priceWarmOnly incremental resume defers baseline rotation until warm() suc
   const provider = new JsonRpcProvider(rpcUrl, 1, { staticNetwork: true });
   let runtime: Awaited<ReturnType<typeof assembleLiveBlockScanRuntime>> | undefined;
   try {
-    // Seed a valid old checkpoint with a distinct identity (simulating prior version baseline).
-    const oldIdentity = "c".repeat(64);
     const loadedTables = await loadLiveSqlTables(pkg.inputPath, pkg.sha256);
     const sqlEdge = loadedTables.edges[0]!;
     const mockTokenEdge = {
@@ -885,22 +887,6 @@ test("priceWarmOnly incremental resume defers baseline rotation until warm() suc
         amountOut: amountIn * 2n,
       }),
     });
-    const seedStore = new LivePricingContinuationStore(continuationDir, oldIdentity);
-    await seedStore.write({
-      version: 1,
-      identity: oldIdentity,
-      pricing: {
-        version: 1,
-        pricing: { ...oldRawPricing, effectiveMids: oldEffective },
-        raw: oldRawPricing,
-        disabledInstances: [],
-        lineage: exportEffectiveMidReplayState(oldEffective),
-      },
-      startup: { version: 1, rows: [] },
-      simRejects: { version: 1, routes: [], pools: [] },
-      amounts: { version: 1, headers: [], samples: [] },
-    } as never);
-    const beforeBytes = await readFile(join(continuationDir, "current.bin"));
 
     const runEnv: NodeJS.ProcessEnv = {
       ...process.env,
@@ -930,8 +916,7 @@ test("priceWarmOnly incremental resume defers baseline rotation until warm() suc
 
     const wallet = new VoidSigner(owner, provider);
     const atomicPolicy = resolveBlockScanAtomicPolicy(runEnv);
-    const runtimeAbort = new AbortController();
-    runtime = await assembleLiveBlockScanRuntime({
+    const makeAssembleInput = () => ({
       env: runEnv,
       dirs: { readyDir: pkg.dir, logsDir, stateDir },
       provider,
@@ -953,7 +938,7 @@ test("priceWarmOnly incremental resume defers baseline rotation until warm() suc
       }),
       submissionCoordinator: new SubmissionCoordinator({ blockscanPreemptMarginBps: 0 }),
       eventContext: initEvents(join(logsDir, "events.jsonl")),
-      runtimeAbort,
+      runtimeAbort: new AbortController(),
       requestRuntimeStop: {
         fatal() {},
         installDrain() {},
@@ -968,23 +953,71 @@ test("priceWarmOnly incremental resume defers baseline rotation until warm() suc
       dryRunRecordOnly: true,
       priceWarmOnly: true,
       admitCandidateSelectors: true,
-      acceptanceIncrementalResume: {
-        changedSelectors: new Set([sqlEdge.selector.toLowerCase()]),
-      },
+      forceRefreshSelectors: new Set([sqlEdge.selector.toLowerCase()]),
     });
 
-    // Trigger warm() failure on block header read, then run shutdown() cleanup.
+    // Sub-case A: L0 mismatch fails closed with ContinuationMismatchError (exitCode === 78) and keeps current.bin intact.
+    const mismatchedL0 = "c".repeat(64);
+    await new LivePricingContinuationStore(continuationDir, mismatchedL0).write({
+      version: 1,
+      identity: mismatchedL0,
+      edgePricingDigests: new Map([[sqlEdge.candidateInstanceKey, "stale-digest"]]),
+      pricing: {
+        version: 1,
+        pricing: { ...oldRawPricing, effectiveMids: oldEffective },
+        raw: oldRawPricing,
+        disabledInstances: [],
+        lineage: exportEffectiveMidReplayState(oldEffective),
+      },
+      startup: { version: 1, rows: [] },
+      simRejects: { version: 1, routes: [], pools: [] },
+      amounts: { version: 1, headers: [], samples: [] },
+    } as never);
+    const mismatchBeforeBytes = await readFile(join(continuationDir, "current.bin"));
+    await assert.rejects(
+      () => assembleLiveBlockScanRuntime(makeAssembleInput()),
+      (err: unknown) => err instanceof ContinuationMismatchError && err.exitCode === EXIT_CONTINUATION_MISMATCH && err.exitCode === 78,
+    );
+    assert.deepEqual(await readFile(join(continuationDir, "current.bin")), mismatchBeforeBytes);
+
+    // Sub-case B: L0 matches, L1 differs -> warm() fails mid-catchup -> shutdown() MUST NOT rotate or corrupt current.bin!
+    await rm(continuationDir, { recursive: true, force: true });
+    await mkdir(continuationDir, { recursive: true, mode: 0o700 });
+    await chmod(continuationDir, 0o700);
+    const matchingL0 = await computeLiveEngineIdentity({
+      env: runEnv,
+      botvmAddress: executor,
+      walletAddress: owner,
+    });
+    await new LivePricingContinuationStore(continuationDir, matchingL0).write({
+      version: 1,
+      identity: matchingL0,
+      edgePricingDigests: new Map([[sqlEdge.candidateInstanceKey, "old-l1-digest"]]),
+      pricing: {
+        version: 1,
+        pricing: { ...oldRawPricing, effectiveMids: oldEffective },
+        raw: oldRawPricing,
+        disabledInstances: [],
+        lineage: exportEffectiveMidReplayState(oldEffective),
+      },
+      startup: { version: 1, rows: [] },
+      simRejects: { version: 1, routes: [], pools: [] },
+      amounts: { version: 1, headers: [], samples: [] },
+    } as never);
+    const beforeBytes = await readFile(join(continuationDir, "current.bin"));
+
+    runtime = await assembleLiveBlockScanRuntime(makeAssembleInput());
     failWarmBlockRead = true;
     await assert.rejects(() => runtime!.warm(anchorBlock));
     await runtime.shutdown();
 
-    // Old checkpoint pointer & identity must remain byte-for-byte intact (never rotated to new identity!).
     const afterBytes = await readFile(join(continuationDir, "current.bin"));
-    assert.deepEqual(afterBytes, beforeBytes);
-    const stillOld = await new LivePricingContinuationStore(continuationDir, oldIdentity).read();
-    assert.ok(stillOld !== null);
-    assert.equal(stillOld.identity, oldIdentity);
-    assert.equal(stillOld.pricing.pricing.sourceBlock, anchorBlock);
+    assert.deepEqual(afterBytes, beforeBytes, "mid-catchup crash must leave current.bin byte-for-byte intact");
+    const stillPrior = await new LivePricingContinuationStore(continuationDir, matchingL0).read();
+    assert.ok(stillPrior !== null);
+    assert.equal(stillPrior.identity, matchingL0);
+    assert.deepEqual([...(stillPrior.edgePricingDigests ?? [])], [[sqlEdge.candidateInstanceKey, "old-l1-digest"]]);
+    assert.equal(stillPrior.pricing.pricing.sourceBlock, anchorBlock);
   } finally {
     await runtime?.shutdown().catch(() => {});
     provider.destroy();
@@ -996,9 +1029,13 @@ test("priceWarmOnly incremental resume defers baseline rotation until warm() suc
   }
 });
 
-test("live-dryrun-replay-cli imports startup config only and never reads Live/DryRun/Acceptance runtime data stores", async () => {
+test("live-dryrun-replay-cli imports startup config only and accesses Live exclusively via controlled readonly snapshot exporter", async () => {
   const cliSource = await readFile(
     new URL("../live-dryrun-replay-cli.ts", import.meta.url),
+    "utf8",
+  );
+  const clientSource = await readFile(
+    new URL("../runtime/live-snapshot-client.ts", import.meta.url),
     "utf8",
   );
   // Config/policy import MUST remain intact.
@@ -1006,10 +1043,13 @@ test("live-dryrun-replay-cli imports startup config only and never reads Live/Dr
   assert.match(cliSource, /\bresolveSealedPackageFamilyActivation\b/);
   assert.match(cliSource, /\bresolveDisabledSelectorEnvOverrides\b/);
 
-  // Runtime data stores (edges, price-continuation, bindings/topology caches from Live/DryRun/Acceptance) MUST NEVER be read by replay.
+  // Runtime data stores (edges, price-continuation, bindings/topology caches from Live/DryRun/Acceptance) MUST NEVER be directly opened by replay.
   assert.doesNotMatch(cliSource, /\bresolvePreferredStartupPackageBinding\b/);
   assert.doesNotMatch(cliSource, /\bseedStartupPackageBindingsAndCaches\b/);
   assert.doesNotMatch(cliSource, /\bacceptanceLayout\b/);
   assert.doesNotMatch(cliSource, /unified-dryrun-runs/);
   assert.doesNotMatch(cliSource, /manual-live/);
+  // Live snapshot client must only invoke the controlled read-only exporter, never open /opt/mev-cloud/manual-live directly.
+  assert.match(clientSource, /\/usr\/local\/libexec\/mev-export-live-snapshot/);
+  assert.doesNotMatch(clientSource, /manual-live/);
 });

@@ -15,6 +15,8 @@ export const {
   ACCEPTANCE_REFRESH_INTERVAL_BLOCKS,
   DEFAULT_PROTOCOL_ACCEPTANCE_ROOT,
   assertProtocolAcceptanceLaunchReady,
+  computeFamilyBundleSha256,
+  computeFamilyBundleSha256FromDir,
   computeFamilyDiscoveryHash,
   computeFamilyPricingHash,
   computeFamilySemanticDigest,

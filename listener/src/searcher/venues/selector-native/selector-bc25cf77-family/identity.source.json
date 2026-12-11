@@ -1,0 +1,27 @@
+{
+  "format": "identity-options/v1",
+  "selector": "0xbc25cf77",
+  "signature": "function skim(address to)",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_BC25CF77_ENABLED"
+  },
+  "options": [
+    {
+      "id": "token0",
+      "tokenIn": null,
+      "tokenOut": "function token0() view returns (address)",
+      "metadata": {
+        "reserveIndex": 0
+      }
+    },
+    {
+      "id": "token1",
+      "tokenIn": null,
+      "tokenOut": "function token1() view returns (address)",
+      "metadata": {
+        "reserveIndex": 1
+      }
+    }
+  ]
+}

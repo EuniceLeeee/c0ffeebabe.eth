@@ -47,7 +47,6 @@ import {
   loadFamilyDefinitionFromDisk,
   loadUpstreamWitnessMap,
   priorBlockReceiptsTouchWatchedAddresses,
-  pruneArchivedAcceptanceBaselines,
   rankWitnessCandidatesByTxIndex,
   resolveAcceptanceStartupRevertFilter,
   runAcceptanceGatePipeline,
@@ -2334,7 +2333,9 @@ test("Module 1: manifest input fingerprint skips unchanged rebuilds and detects 
   }
 });
 
-test("Module 2: loadUpstreamWitnessMap caches witness-index.ndjson.gz and pruneArchivedAcceptanceBaselines retains active + newest archive", async () => {
+test("Module 2: loadUpstreamWitnessMap caches witness-index.ndjson.gz and oracle.json / single-file v2 families propagate through unified computeFamilyBundleSha256", async () => {
+  const { computeFamilyBundleSha256 } = await import("../protocol-acceptance-guard-core.mjs");
+  const { computeSelectorIncrementalFingerprints } = await import("../sql-incremental-merge.js");
   const dir = mkdtempSync(join(tmpdir(), "acc-mod2-"));
   try {
     const upstreamDir = join(dir, "upstream");
@@ -2408,28 +2409,30 @@ test("Module 2: loadUpstreamWitnessMap caches witness-index.ndjson.gz and pruneA
     assert.equal(third.get(expectedKey)?.txHash, "0x" + "2".repeat(64));
     assert.equal(third.get(expectedKey)?.callPath, "0.2");
 
-    // Prune archived baseline-*.bin files: keep active (in current.bin) + 1 newest archive, delete older ones
-    const contDir = join(dir, "continuation");
-    mkdirSync(contDir, { recursive: true });
-    writeFileSync(join(contDir, "baseline-active.bin"), "active");
-    writeFileSync(join(contDir, "baseline-old-1.bin"), "old1");
-    writeFileSync(join(contDir, "baseline-old-2.bin"), "old2");
-    writeFileSync(join(contDir, "baseline-newest-archive.bin"), "newest");
-    writeFileSync(join(contDir, "other-state.bin"), "keep");
-    const pointerPayload = v8Serialize({ pointer: { baseline: { file: "baseline-active.bin" } } });
-    writeFileSync(join(contDir, "current.bin"), Buffer.concat([Buffer.from("0".repeat(64) + "\n"), pointerPayload]));
-    const nowSec = Math.floor(Date.now() / 1000);
-    utimesSync(join(contDir, "baseline-old-1.bin"), nowSec - 300, nowSec - 300);
-    utimesSync(join(contDir, "baseline-old-2.bin"), nowSec - 200, nowSec - 200);
-    utimesSync(join(contDir, "baseline-newest-archive.bin"), nowSec - 50, nowSec - 50);
+    // Unified computeFamilyBundleSha256 covers single-file v2 families (no programs/ dir) AND oracle.json across all 3 callers.
+    const fakeRepo = join(dir, "repo");
+    const venuesDir = join(fakeRepo, "listener/src/searcher/venues/selector-native");
+    const singleV2Dir = join(venuesDir, "selector-04e45aaf-family");
+    mkdirSync(singleV2Dir, { recursive: true });
+    writeFileSync(
+      join(singleV2Dir, "selector-04e45aaf.json"),
+      JSON.stringify({ format: "selector-family/v2", selector: "0x04e45aaf", domain: "swap", activation: { enabled: true, envKey: "ENV_04E45AAF" } }),
+    );
+    writeFileSync(join(singleV2Dir, "oracle.json"), '{"format":"selector-oracle-touch/v1","probes":[]}\n');
+    const b0 = computeFamilyBundleSha256("0x04e45aaf", venuesDir);
+    assert.equal(computeFamilySemanticDigest(singleV2Dir), b0);
+    const p0 = computeFamilyPricingHash(singleV2Dir);
+    const mockDef = { selector: "0x04e45aaf", signature: "function exactInputSingle(address)", domain: "swap", programs: [] } as any;
+    const fp0 = computeSelectorIncrementalFingerprints([mockDef], fakeRepo).get("0x04e45aaf")!;
 
-    const removed = pruneArchivedAcceptanceBaselines(contDir, 1);
-    assert.equal(removed, 2);
-    assert.equal(existsSync(join(contDir, "baseline-active.bin")), true);
-    assert.equal(existsSync(join(contDir, "baseline-newest-archive.bin")), true);
-    assert.equal(existsSync(join(contDir, "other-state.bin")), true);
-    assert.equal(existsSync(join(contDir, "baseline-old-1.bin")), false);
-    assert.equal(existsSync(join(contDir, "baseline-old-2.bin")), false);
+    // Mutating oracle.json invalidates bundle hash, pricingHash, semanticDigest, AND incremental ledger discoverySha256!
+    writeFileSync(join(singleV2Dir, "oracle.json"), '{"format":"selector-oracle-touch/v1","probes":[{"id":"p1"}]}\n');
+    const b1 = computeFamilyBundleSha256("0x04e45aaf", venuesDir);
+    assert.notEqual(b1, b0);
+    assert.equal(computeFamilySemanticDigest(singleV2Dir), b1);
+    assert.notEqual(computeFamilyPricingHash(singleV2Dir), p0);
+    const fp1 = computeSelectorIncrementalFingerprints([mockDef], fakeRepo).get("0x04e45aaf")!;
+    assert.notEqual(fp1.discoverySha256, fp0.discoverySha256);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -2968,6 +2971,121 @@ test("Gate 1 Rule 1 rejects non-credit nested wrapper masking when txDiscoveryPc
     });
     assert.equal(passRes.receipt.families[fSwap.selector]?.status, "PASS");
     assert.equal(passRes.receipt.families[fCredit.selector]?.status, "PASS");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Claim family enters unified acceptance receipt & launch gate without bypass (4-file unified format)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "proto-accept-claim-gate-"));
+  const venuesRoot = join(dir, "venues");
+  const acceptanceRoot = join(dir, "acceptance");
+  try {
+    const fSwap = writeSyntheticFamily(venuesRoot, "function swap(uint256,uint256,address,bytes)", {
+      enabled: true,
+      programIds: ["prog-a"],
+    });
+    const realClaimDir = fileURLToPath(
+      new URL("../venues/selector-native/selector-bc25cf77-family/", import.meta.url),
+    );
+    const claimDir = join(venuesRoot, "selector-bc25cf77-family");
+    mkdirSync(join(claimDir, "programs"), { recursive: true });
+    for (const rel of [
+      "selector-bc25cf77.json",
+      "execution.source.json",
+      "identity.source.json",
+      "edge-discovery.json",
+      "programs/v2-skim.program.json",
+    ]) {
+      writeFileSync(join(claimDir, rel), readFileSync(join(realClaimDir, rel)));
+    }
+
+    const pKeySwap = fSwap.programKeysById.get("prog-a")!;
+    const edges = [
+      makeEdge("e-v2-1", "0x022c0d9f", "0x0000000000000000000000000000000000001001"),
+      makeEdge("e-v2-2", "0x022c0d9f", "0x0000000000000000000000000000000000001002"),
+    ];
+    const quoted = new Map([
+      ["e-v2-1", pKeySwap],
+      ["e-v2-2", pKeySwap],
+    ]);
+    const txCounts = new Map<string, PhysicalSelectorCensusEntry>([
+      ["0x022c0d9f", makeCensus(100, 100)],
+    ]);
+    const okReplayer: PrefixReplayerFn = async () => ({
+      passed: true,
+      witnessTxHash: `0x${"8".repeat(64)}`,
+      preStateExactMatch: true,
+      postVictimBackrunOk: true,
+    });
+
+    const res = await runUnifiedProtocolAcceptance({
+      venuesRoot,
+      acceptanceRoot,
+      currentHead: 22_000_000,
+      tableProvider: buildMockProvider({
+        anchorBlock: 22_000_000,
+        edges,
+        quotedProgramKeyByEdgeId: quoted,
+        txCountsBySelector: txCounts,
+      }),
+      prefixReplayer: okReplayer,
+    });
+
+    const claimRec = res.receipt.families["0xbc25cf77"];
+    assert.ok(claimRec, "0xbc25cf77 claim family must receive an acceptance record");
+    assert.equal(claimRec.status, "PASS");
+    assert.equal(claimRec.metrics.claimVerified, true);
+    assert.equal(claimRec.metrics.allProgramsVerified, true);
+    assert.equal(claimRec.metrics.discoveredEdges, 2, "must count unique ready-edge-pools matching 0x022c0d9f");
+    assert.equal(claimRec.programs.length, 1);
+    assert.equal(claimRec.programs[0]?.programId, "v2-skim");
+    assert.equal(claimRec.semanticDigest, computeFamilySemanticDigest(claimDir));
+
+    // Runtime inputs & launch gate accept PASS claim family with matching semanticDigest
+    const layout = resolveAcceptanceLayout(acceptanceRoot);
+    mkdirSync(layout.edgesDir, { recursive: true });
+    mkdirSync(layout.programBindingsDir, { recursive: true });
+    writeFileSync(join(layout.edgesDir, "sql-live-input.json"), JSON.stringify({ format: "sql-live-input/v2" }) + "\n");
+    const runtimeOk = resolveUnifiedAcceptanceRuntimeInputs({
+      venuesRoot,
+      acceptanceRoot,
+      currentHead: 22_000_010,
+      enforcement: "enforce",
+    });
+    assert.equal(runtimeOk.familyEnv["SEARCHER_FAMILY_SELECTOR_BC25CF77_ENABLED"], "1");
+    assert.deepEqual(runtimeOk.claimSelectors, ["0xbc25cf77"]);
+
+    // Modifying programs/v2-skim.program.json invalidates semanticDigest -> NO bypass in enforce mode!
+    const progPath = join(claimDir, "programs/v2-skim.program.json");
+    const progJson = JSON.parse(readFileSync(progPath, "utf8")) as Record<string, unknown>;
+    writeFileSync(progPath, JSON.stringify({ ...progJson, refreshPolicy: "on-touch" }, null, 2) + "\n");
+    const runtimeAfterDrift = resolveUnifiedAcceptanceRuntimeInputs({
+      venuesRoot,
+      acceptanceRoot,
+      currentHead: 22_000_010,
+      enforcement: "enforce",
+    });
+    assert.equal(
+      runtimeAfterDrift.familyEnv["SEARCHER_FAMILY_SELECTOR_BC25CF77_ENABLED"],
+      "0",
+      "claim family MUST be disabled when semanticDigest drifts (no launch-gate bypass)",
+    );
+    assert.deepEqual(runtimeAfterDrift.claimSelectors, []);
+    assert.throws(
+      () =>
+        assertProtocolAcceptanceLaunchReady({
+          venuesRoot,
+          receiptPath: layout.receiptFile,
+          currentHead: 22_000_010,
+          environment: {
+            SEARCHER_FAMILY_SELECTOR_022C0D9F_ENABLED: "1",
+            SEARCHER_FAMILY_SELECTOR_BC25CF77_ENABLED: "1",
+          },
+          enforcement: "enforce",
+        }),
+      /0xbc25cf77: semanticDigest changed/,
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -1,0 +1,10 @@
+{
+  "type": "claimTargetSource",
+  "selector": "0xbc25cf77",
+  "targetSource": {
+    "kind": "ready-edge-pools",
+    "selectors": [
+      "0x022c0d9f"
+    ]
+  }
+}

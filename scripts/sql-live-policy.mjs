@@ -60,7 +60,7 @@ export function assertTaskProfile(p, r) {
   assert.equal(p.rpcFile, '/opt/mev-cloud/manual-live/rpc-private.json');
   assert.equal(r.blocks, BLOCKS);
   assert(
-    r.priceSource === 'continuation-handoff' || r.priceSource === 'native-fresh',
+    r.priceSource === 'shared-live-journal' || r.priceSource === 'native-fresh',
     'unsupported priceSource: ' + r.priceSource,
   );
   assert.equal(r.ready24.inputPath, join(RELEASE, 'runtime-input/sql-live-input.json'));
@@ -73,24 +73,14 @@ export function assertTaskProfile(p, r) {
   );
   assert(/^[a-f0-9]{40}$/.test(r.head) && digest(r.sourceBundleSha256));
   const expectedConfig =
-    r.priceSource === 'continuation-handoff'
-      ? settings
-      : buildSealedLiveSettings({ SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_ENABLED: '0' });
+    r.priceSource === 'native-fresh'
+      ? buildSealedLiveSettings({ SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_ENABLED: '0' })
+      : settings;
   assert.deepEqual(r.config, expectedConfig);
   assert(!Object.hasOwn(r, 'scopedResume'));
   const inventory = new Map(r.files);
   assert.equal(inventory.size, r.files.length);
-  if (r.priceSource === 'continuation-handoff') {
-    assert(
-      r.signedlessFreshTable &&
-        r.signedlessFreshTable.receipt === 'price-handoff/receipt.json' &&
-        digest(r.signedlessFreshTable.receiptSha256),
-      'missing signedlessFreshTable',
-    );
-    assert.equal(inventory.get('price-handoff/receipt.json'), r.signedlessFreshTable.receiptSha256);
-  } else {
-    assert(!Object.hasOwn(r, 'signedlessFreshTable') && !r.files.some(([name]) => name.startsWith('price-handoff/')));
-  }
+  assert(!Object.hasOwn(r, 'signedlessFreshTable') && !r.files.some(([name]) => name.startsWith('price-handoff/')));
   assert.equal(
     sha(JSON.stringify(r.files.filter(([name]) => name.startsWith('runtime/')))),
     r.sourceBundleSha256,
@@ -114,53 +104,6 @@ export function assertTaskProfile(p, r) {
     assert(digest(inventory.get(name)), 'not pinned: ' + name);
   }
   assert.equal(inventory.get('runtime-input/sql-live-input.json'), r.ready24.inputSha256);
-}
-
-export function handoffFor(r, shaFileFn) {
-  if (r.priceSource !== 'continuation-handoff') return null;
-  const x = r.signedlessFreshTable;
-  assert(x && typeof x === 'object', 'missing signedlessFreshTable');
-  assert.deepEqual(Object.keys(x).sort(), ['receipt', 'receiptSha256']);
-  assert.equal(x.receipt, 'price-handoff/receipt.json');
-  assert(digest(x.receiptSha256));
-  const inv = new Map(r.files);
-  assert.equal(inv.get(x.receipt), x.receiptSha256);
-  const f = join(RELEASE, x.receipt);
-  assert.equal(realpathSync(f), f);
-  assert.equal(shaFileFn(f), x.receiptSha256);
-  const t = json(f);
-  assert.equal(t.format, 'botvm-v2-abc-dryrun-handoff/v1');
-  assert.equal(t.sqlInputSha256, r.ready24.inputSha256);
-  assert.equal(t.executor.toLowerCase(), EXECUTOR);
-  assert.equal(t.owner.toLowerCase(), OWNER);
-  assert.equal(t.deployedRuntimeKeccak.toLowerCase(), CODE);
-  assert.equal(t.sourceCommit, r.head);
-  assert(t.noRuntimeOverride === true && t.signing === false && t.broadcast === false);
-  assert(pos(t.binding?.number) && hash(t.binding?.hash));
-  assert(pos(t.raw?.number) && hash(t.raw?.hash) && pos(t.raw?.generation));
-  assert(pos(t.price?.number) && hash(t.price?.hash) && pos(t.price?.generation) && digest(t.price?.identity));
-  assert(Array.isArray(t.files) && t.files.length >= 2);
-  const files = new Set();
-  for (const { file, sha256 } of t.files) {
-    assert(
-      typeof file === 'string' &&
-        /^(?:current|baseline-[a-f0-9-]{36}|delta-\d+-[a-f0-9]{64})\.bin$/.test(file) &&
-        digest(sha256) &&
-        !files.has(file),
-      'invalid handoff file entry: ' + file,
-    );
-    assert.equal(inv.get('price-handoff/' + file), sha256, 'handoff file not pinned: ' + file);
-    files.add(file);
-  }
-  assert(files.has('current.bin'), 'handoff missing current.bin');
-  const archivedBins = [...inv.keys()].filter((name) => name.startsWith('price-handoff/') && name.endsWith('.bin'));
-  assert.equal(archivedBins.length, files.size, 'unaccounted .bin file in price-handoff');
-  const journal = inspectLiveContinuationJournal(join(RELEASE, 'price-handoff'), t);
-  assert.equal(journal.status, 'ready');
-  assert.equal(journal.tip.number, t.price.number);
-  assert.equal(journal.tip.hash.toLowerCase(), t.price.hash.toLowerCase());
-  assert.equal(journal.tip.generation, t.price.generation);
-  return t;
 }
 
 export function verifySql(r, shaFile) {
@@ -201,17 +144,16 @@ export async function verifyAcceptedFamilies(head) {
 
 export function configFor(p, run, r, options = {}) {
   assertTaskProfile(p, r);
-  const defaultResume = r.priceSource === 'continuation-handoff' ? '1' : '0';
-  const resumePrices = options.resumePrices ?? defaultResume;
+  const resumePrices = options.resumePrices ?? '0';
   assert(resumePrices === '0' || resumePrices === '1', 'invalid resumePrices');
   if (r.priceSource === 'native-fresh') assert.equal(resumePrices, '0');
   const continuationDir =
     options.continuationDir ??
-    (r.priceSource === 'continuation-handoff' ? PRODUCTION_LIVE_CONTINUATION_DIR : join(run, 'continuation'));
+    (r.priceSource === 'native-fresh' ? join(run, 'continuation') : PRODUCTION_LIVE_CONTINUATION_DIR);
   const baseSettings =
-    r.priceSource === 'continuation-handoff'
-      ? settings
-      : buildSealedLiveSettings({ SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_ENABLED: '0' });
+    r.priceSource === 'native-fresh'
+      ? buildSealedLiveSettings({ SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_ENABLED: '0' })
+      : settings;
   const a = activation();
   assert(a.activeSelectors.length > 0 && pos(a.discoveryToBlock) && hash(a.discoveryHash));
   for (const [key, value] of Object.entries(a.familyEnv)) {
@@ -248,17 +190,17 @@ export class SqlPublications {
     this.readyInput = ready;
     this.pin = pin;
     this.resumedMode = resumePrices === '1';
-    this.handoff = options.handoff ?? null;
-    this.expectedTip = options.expectedTip ?? this.handoff?.price ?? null;
+    this.expectedTip = options.expectedTip ?? null;
+    this.expectedIdentity = options.expectedIdentity ?? null;
+    this.reconciled = null;
     if (this.resumedMode) {
       assert(
-        this.handoff &&
-          this.expectedTip &&
+        this.expectedTip &&
           pos(this.expectedTip.number) &&
           hash(this.expectedTip.hash) &&
           pos(this.expectedTip.generation) &&
-          digest(this.handoff.price?.identity),
-        'resumed continuation mode requires verified handoff table and tip',
+          (this.expectedIdentity === null || digest(this.expectedIdentity)),
+        'resumed continuation mode requires verified expectedTip',
       );
     }
     this.transitions = new Map();
@@ -420,21 +362,44 @@ export class SqlPublications {
     if (v) {
       if (this.resumedMode) {
         if (
-          ['new-logical-round', 'disabled-cold-start', 'no-checkpoint-cold-start', 'save-failed', 'ready-reconciled'].includes(
+          ['new-logical-round', 'disabled-cold-start', 'no-checkpoint-cold-start', 'save-failed'].includes(
             v.phase,
           )
         ) {
           throw Error('resumed continuation cannot fall back or fail saving: ' + v.phase);
         }
-        if (v.phase === 'restored') {
+        if (v.phase === 'ready-reconciled') {
+          assert(
+            this.ready &&
+              !this.restored &&
+              !this.reconciled &&
+              count(v.retainedBoundDirections) &&
+              count(v.unboundFreshDirections) &&
+              count(v.unsupportedDirections) &&
+              count(v.priorConsumedDirections) &&
+              pos(v.nextConsumedDirections) &&
+              count(v.addedDirections) &&
+              count(v.removedDirections) &&
+              v.retainedBoundDirections + v.unboundFreshDirections + v.unsupportedDirections ===
+                v.nextConsumedDirections &&
+              v.priorConsumedDirections - v.removedDirections + v.addedDirections ===
+                v.nextConsumedDirections &&
+              v.nextConsumedDirections <=
+                this.dispositions.boundDirections + this.dispositions.trialDirections,
+            'invalid continuation ready-reconciled conservation counts',
+          );
+          this.reconciled = v;
+          this.lastProgressAt = now;
+        } else if (v.phase === 'restored') {
           assert(
             this.ready &&
               !this.restored &&
               v.trading === false &&
-              v.readyReconciled === false &&
+              v.readyReconciled === Boolean(this.reconciled) &&
               v.sourceBlock === this.expectedTip.number &&
               v.sourceBlockHash.toLowerCase() === this.expectedTip.hash.toLowerCase() &&
-              v.identity === this.handoff.price.identity &&
+              digest(v.identity) &&
+              (this.expectedIdentity === null || v.identity === this.expectedIdentity) &&
               count(v.observations),
             'invalid continuation restore',
           );
@@ -490,7 +455,7 @@ export class SqlPublications {
           );
           this.warm = this.price;
           this.publishedAt = this.lastProgressAt = now;
-        } else if (v.phase === 'hot-prices-advanced' || v.phase === 'hot-prices-ready') {
+        } else if (v.phase === 'saved' || v.phase === 'hot-prices-advanced' || v.phase === 'hot-prices-ready') {
           if (this.initialWarm) this.lastProgressAt = now;
         }
       } else {

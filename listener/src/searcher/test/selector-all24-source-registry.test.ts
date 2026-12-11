@@ -18,6 +18,7 @@ test("every swap/protocol selector family with discover.mjs + edge-discovery.jso
     .sort();
 
   const discoveredSwapProtocol: string[] = [];
+  const discoveredClaim: string[] = [];
   const discoveredCredit: string[] = [];
   const expectedPrograms: Record<string, number> = {
     "selector-022c0d9f-family": 10,
@@ -76,8 +77,15 @@ test("every swap/protocol selector family with discover.mjs + edge-discovery.jso
       continue;
     }
 
-    assert(generated.domain === "swap" || generated.domain === "protocol", `unexpected domain ${generated.domain} in ${dirName}`);
-    discoveredSwapProtocol.push(tag);
+    assert(
+      generated.domain === "swap" || generated.domain === "protocol" || generated.domain === "claim",
+      `unexpected domain ${generated.domain} in ${dirName}`,
+    );
+    if (generated.domain === "claim") {
+      discoveredClaim.push(tag);
+    } else {
+      discoveredSwapProtocol.push(tag);
+    }
 
     const execSourcePath = path.join(fullDir, "execution.source.json");
     const idSourcePath = path.join(fullDir, "identity.source.json");
@@ -118,5 +126,6 @@ test("every swap/protocol selector family with discover.mjs + edge-discovery.jso
     `expected ${Object.keys(expectedPrograms).length} multi-program families, found ${multiProgramCount}`,
   );
   assert.deepEqual(discoveredCredit, ["032d2276", "10259f26", "4b3fd148", "4b8a3529", "50d8cd4b", "a415bcad", "f3fef3a3"]);
-  assert.equal(discoveredSwapProtocol.length, 89);
+  assert.deepEqual(discoveredClaim, ["bc25cf77"]);
+  assert.equal(discoveredSwapProtocol.length, 95);
 });

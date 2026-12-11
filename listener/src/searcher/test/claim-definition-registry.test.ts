@@ -8,8 +8,13 @@ import { defineClaimFamily } from "../venues/adapter-family-plugin.js";
 import {
   normalizeSelectorNativeClaimDefinition,
   validateSelectorNativeClaimDefinition,
-} from "../venues/selector-native-claim-definition.js";
-import { compileSelectorNativeClaimFamily } from "../venues/selector-native-claim.js";
+  compileSelectorNativeClaimFamily,
+} from "../venues/selector-native-claim.js";
+import {
+  compileSelectorExecutionSource,
+  readSelectorProgramSourcesSync,
+} from "../build-selector-execution-source.js";
+import { readSelectorDiscoveryRuleHash } from "../venues/selector-discovery-rule-hash.js";
 import { defineSelectorFamilyModule } from "../venues/selector-family-module.js";
 import { selectorFamilySemanticHash } from "../venues/selector-family-definition.js";
 import { ClaimRegistry } from "../claim/claim-registry.js";
@@ -61,13 +66,23 @@ function loadSkimDef() {
   );
 }
 
-test("selector-native-claim normalization accepts valid JSON, isolates meta, and rejects amountIn", () => {
+test("selector-native-claim unified 4-file source compiles, isolates meta, supports multi-program + oracle, and rejects amountIn", async () => {
+  const famDirUrl = new URL("../venues/selector-native/selector-bc25cf77-family/", import.meta.url);
+  const scriptsDirUrl = new URL("../../../../scripts/", import.meta.url);
+  const execSrc = JSON.parse(readFileSync(new URL("execution.source.json", famDirUrl), "utf8"));
+  const idSrc = JSON.parse(readFileSync(new URL("identity.source.json", famDirUrl), "utf8"));
+  const programSources = readSelectorProgramSourcesSync(famDirUrl);
+  const ruleHash = await readSelectorDiscoveryRuleHash(famDirUrl, scriptsDirUrl);
+  const compiledFromSources = compileSelectorExecutionSource(execSrc, ruleHash, idSrc, programSources);
+
   const raw = loadSkimDef();
+  assert.deepEqual(raw, compiledFromSources, "generated selector-bc25cf77.json must match compiled 4-file source JSON");
+
   const normalized = normalizeSelectorNativeClaimDefinition(raw);
   assert.equal(normalized.domain, "claim");
   assert.equal(normalized.selector, "0xbc25cf77");
-  assert.equal(normalized.claim.targetSource.kind, "ready-edge-pools");
-  assert.deepEqual(normalized.claim.targetSource.selectors, [UNIV2_SWAP_SELECTOR]);
+  assert.equal(normalized.targetSource?.kind, "ready-edge-pools");
+  assert.deepEqual(normalized.targetSource?.selectors, [UNIV2_SWAP_SELECTOR]);
 
   // Idempotent normalization + meta edits do not affect semantic hash.
   assert.deepEqual(normalizeSelectorNativeClaimDefinition(normalized), normalized);
@@ -80,10 +95,7 @@ test("selector-native-claim normalization accepts valid JSON, isolates meta, and
   // Changing targetSource selector DOES alter semantic hash.
   const targetChanged = {
     ...raw,
-    claim: {
-      ...raw.claim,
-      targetSource: { kind: "ready-edge-pools", selectors: [UNIV3_SWAP_SELECTOR] },
-    },
+    targetSource: { kind: "ready-edge-pools", selectors: [UNIV3_SWAP_SELECTOR] },
   };
   assert.notEqual(selectorFamilySemanticHash(targetChanged), selectorFamilySemanticHash(raw));
 
@@ -93,78 +105,137 @@ test("selector-native-claim normalization accepts valid JSON, isolates meta, and
   assert.equal(plugin.actionAdapters[0]?.descriptor.edgeKind, "protocol");
   assert.equal(plugin.actionAdapters[0]?.descriptor.action, "convert");
   assert.equal(plugin.actionAdapters[0]?.descriptor.leavesStandingPositionDefault, false);
+  assert.equal(plugin.claim.targetSource.kind, "ready-edge-pools");
+  assert.deepEqual(plugin.claim.targetSource.selectors, [UNIV2_SWAP_SELECTOR]);
 
   const mod = defineSelectorFamilyModule(raw);
   assert.equal(mod.definition.domain, "claim");
 
-  // Reject wrong domain, missing parameters, amountIn roles/refs, mismatched execution selector.
+  // Multi-program variant + oracle.json compilation works cleanly through the unified compiler.
+  const altProgram = {
+    ...programSources[0],
+    id: "v2-skim-alt",
+    surplus: { call: "function balanceOf(address) view returns (uint256)", to: "$tokenOut", args: ["$target"], output: 0 },
+  };
+  const compiledMulti = compileSelectorExecutionSource(
+    { ...execSrc, state: { ...execSrc.state, on: ["call-target", "log-emitter", "asset-transfer-endpoint", "oracle"] } },
+    ruleHash,
+    idSrc,
+    [programSources[0], altProgram],
+    {
+      format: "selector-oracle-touch/v1",
+      selector: "0xbc25cf77",
+      probes: [
+        {
+          id: "claim-oracle-probe",
+          kind: "oracle-getters",
+          rootCalls: [
+            { to: "$pool", call: "function token0() view returns (address)" },
+          ],
+        },
+      ],
+    },
+  );
+  const normalizedMulti = normalizeSelectorNativeClaimDefinition(compiledMulti);
+  assert.equal(
+    normalizedMulti.programs.filter((p) => p.type !== "independentIdentity").length,
+    2,
+    "multi-program claim must compile all execution programs",
+  );
+  assert.equal(normalizedMulti.oracleTouch?.probes[0]?.id, "claim-oracle-probe");
+
+  const execProgIdx = raw.programs.findIndex((p: Record<string, unknown>) => p.type !== "independentIdentity");
+  assert(execProgIdx >= 0);
+  const baseExecProg = raw.programs[execProgIdx];
+  const withModifiedExec = (patch: Record<string, unknown>) => ({
+    ...raw,
+    programs: raw.programs.map((p: Record<string, unknown>, idx: number) => (idx === execProgIdx ? { ...p, ...patch } : p)),
+  });
+
+  // Reject wrong domain, amountIn roles/refs, missing debitMaximum="0", mismatched execution selector.
   assert.throws(
     () => validateSelectorNativeClaimDefinition({ ...raw, domain: "protocol" }),
     /domain='claim'/,
   );
   assert.throws(
     () =>
-      validateSelectorNativeClaimDefinition({
-        ...raw,
-        parameters: [{ path: [0], role: "amountIn" }],
-      }),
+      validateSelectorNativeClaimDefinition(
+        withModifiedExec({
+          parameters: [{ path: [0], role: "amountIn" }],
+        }),
+      ),
     /amountIn|role/,
   );
   assert.throws(
     () =>
-      validateSelectorNativeClaimDefinition({
-        ...raw,
-        claim: {
-          ...raw.claim,
+      validateSelectorNativeClaimDefinition(
+        withModifiedExec({
           execution: {
-            ...raw.claim.execution,
-            call: {
-              ...raw.claim.execution.call,
-              args: ["$amountIn"],
-            },
-          },
-        },
-      }),
-    /amountIn/,
-  );
-  assert.throws(
-    () =>
-      validateSelectorNativeClaimDefinition({
-        ...raw,
-        claim: {
-          ...raw.claim,
-          pricing: {
-            ...raw.claim.pricing,
-            flow: {
-              ...raw.claim.pricing.flow,
-              steps: [
-                {
-                  ...raw.claim.pricing.flow.steps[0],
-                  requests: [{ id: "x", kind: "eth-call", to: "$target", data: { runtime: "amountIn" }, completion: "return-data" }],
+            ...baseExecProg.execution,
+            steps: [
+              {
+                ...baseExecProg.execution.steps[0],
+                call: {
+                  ...baseExecProg.execution.steps[0].call,
+                  args: ["$amountIn"],
                 },
-              ],
-            },
+              },
+            ],
           },
-        },
-      }),
+        }),
+      ),
     /amountIn/,
   );
   assert.throws(
     () =>
-      validateSelectorNativeClaimDefinition({
-        ...raw,
-        claim: {
-          ...raw.claim,
-          execution: {
-            version: 1,
-            call: {
-              target: "$target",
-              signature: "function swap(uint256,uint256,address,bytes)",
-              args: [0, 0, "$recipient", "0x"],
-            },
+      validateSelectorNativeClaimDefinition(
+        withModifiedExec({
+          surplusFlow: {
+            ...baseExecProg.surplusFlow,
+            steps: [
+              {
+                ...baseExecProg.surplusFlow.steps[0],
+                requests: [{ id: "x", kind: "eth-call", to: "$target", data: { runtime: "amountIn" }, completion: "return-data" }],
+              },
+            ],
           },
-        },
-      }),
+        }),
+      ),
+    /amountIn/,
+  );
+  assert.throws(
+    () =>
+      validateSelectorNativeClaimDefinition(
+        withModifiedExec({
+          execution: {
+            ...baseExecProg.execution,
+            effects: [
+              { kind: "debit", token: "$tokenOut", account: "$executor", maximum: "1" },
+            ],
+          },
+        }),
+      ),
+    /debitMaximum='0'/,
+  );
+  assert.throws(
+    () =>
+      validateSelectorNativeClaimDefinition(
+        withModifiedExec({
+          execution: {
+            ...baseExecProg.execution,
+            steps: [
+              {
+                id: "skim",
+                call: {
+                  target: "$target",
+                  signature: "function swap(uint256,uint256,address,bytes)",
+                  args: [0, 0, "$recipient", "0x"],
+                },
+              },
+            ],
+          },
+        }),
+      ),
     /selector differs/,
   );
 });

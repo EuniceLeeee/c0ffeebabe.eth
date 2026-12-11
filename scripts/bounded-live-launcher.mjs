@@ -43,7 +43,6 @@ import {
   SqlPublications,
   assertTaskProfile as assertSqlTaskProfile,
   configFor as sqlConfigFor,
-  handoffFor as sqlHandoffFor,
   inspectLiveContinuationJournal,
   seedBindingsCacheFromContinuation,
   verifyAcceptedFamilies as verifySqlAcceptedFamilies,
@@ -194,7 +193,7 @@ export function parseArguments(args, { profileMode, defaultProfile, maxBlocks } 
   const expectedDefaultProfile = defaultProfile ?? DEFAULT_PROFILE;
   const effectiveMaxBlocks = maxBlocks ?? MAX_SOURCE_BLOCKS;
   let mode = 'check', blocks = sqlMode ? effectiveMaxBlocks : 2500, profile = expectedDefaultProfile;
-  let run, resumePrices, profitMode, catchupSource, strategy, releasePin;
+  let run, resumePrices, freshPrices = false, profitMode, catchupSource, strategy, releasePin;
   const seen = new Set();
   for (let i = 0; i < args.length; i++) {
     const key = args[i];
@@ -212,6 +211,8 @@ export function parseArguments(args, { profileMode, defaultProfile, maxBlocks } 
     } else if (key === '--resume-prices') {
       resumePrices = args[++i];
       assert(['0', '1'].includes(resumePrices), '--resume-prices must be 0 or 1');
+    } else if (key === '--fresh-prices') {
+      freshPrices = true;
     } else if (key === '--profit-mode') {
       profitMode = args[++i];
       if (sqlMode) {
@@ -233,11 +234,13 @@ export function parseArguments(args, { profileMode, defaultProfile, maxBlocks } 
   assert(typeof profile === 'string' && isAbsolute(profile), 'absolute profile required');
   if (sqlMode) assert.equal(profile, expectedDefaultProfile);
   assert(mode === 'supervise' ? typeof run === 'string' && isAbsolute(run) : run === undefined, 'invalid run option');
+  assert(!(freshPrices && resumePrices === '1'), 'cannot combine --fresh-prices with --resume-prices 1');
+  if (freshPrices) resumePrices = '0';
   assert(resumePrices === undefined || ['check', 'broadcast'].includes(mode), 'resume-prices is a start/check option');
   assert(profitMode === undefined || ['check', 'broadcast'].includes(mode), 'profit-mode is a start/check option');
   assert(catchupSource === undefined || ['check', 'broadcast'].includes(mode), 'catchup-source is a start/check option');
   assert(strategy === undefined || ['check', 'broadcast'].includes(mode), 'strategy is a start/check option');
-  return { mode, blocks, profile, run, resumePrices, profitMode, catchupSource, strategy, releasePin };
+  return { mode, blocks, profile, run, resumePrices, freshPrices, profitMode, catchupSource, strategy, releasePin };
 }
 
 /** One strategy per process. Backrun reuses the BlockScan runtime with the configured victim trigger(s). */
@@ -247,7 +250,13 @@ export function permitModeForStrategy(strategy = 'blockscan') {
   return strategy === 'blockscan' ? 'standalone' : 'backrun';
 }
 
-export function resolveResumePrices(release, requestedResumePrices) {
+export const EXIT_CONTINUATION_MISMATCH = 78;
+
+export function resolveResumePrices(release, requestedResumePrices, options = {}) {
+  if (options.freshPrices === true) {
+    assert(requestedResumePrices !== '1', 'cannot combine --fresh-prices with --resume-prices 1');
+    return '0';
+  }
   if (requestedResumePrices !== undefined) {
     assert(requestedResumePrices === '0' || requestedResumePrices === '1', '--resume-prices must be 0 or 1');
     if (release.priceSource === 'native-fresh') {
@@ -255,7 +264,16 @@ export function resolveResumePrices(release, requestedResumePrices) {
     }
     return requestedResumePrices;
   }
-  return release.priceSource === 'continuation-handoff' ? '1' : '0';
+  if (release.priceSource === 'shared-live-journal') {
+    const dir = options.continuationDir ?? SQL_CONTINUATION_DIR;
+    try {
+      const inspected = inspectLiveContinuationJournal(dir, null);
+      return inspected.status === 'ready' ? '1' : '0';
+    } catch {
+      return existsSync(join(dir, 'current.bin')) ? '1' : '0';
+    }
+  }
+  return '0';
 }
 
 export function makeRunConfig(arg0, arg1, arg2, arg3, arg4, arg5, arg6) {
@@ -350,8 +368,8 @@ export class RunWindow {
     ready,
     pin,
     resumePrices = '0',
-    handoff = null,
     expectedTip = null,
+    expectedIdentity = null,
     SqlPublicationsClass = SqlPublications,
   }) {
     const sqlMode = ready !== undefined || pin !== undefined;
@@ -363,7 +381,7 @@ export class RunWindow {
     this.blocks = blocks; this.first = null; this.last = null;
     if (sqlMode) {
       this.pendingHead = null;
-      this.evidence = new SqlPublicationsClass(now, ready, pin, { resumePrices, handoff, expectedTip });
+      this.evidence = new SqlPublicationsClass(now, ready, pin, { resumePrices, expectedTip, expectedIdentity });
     } else {
       this.ready = false; this.mode = false; this.transitions = new Map();
       this.scopedResume = scopedResume;
@@ -549,15 +567,9 @@ function verifyRelease(profile, checkDisk = true) {
       assert.equal(checks[flag], true, 'required release check: ' + flag);
     }
     assert(!Object.hasOwn(release, 'verifiedFreshTable'));
-    const verifiedFreshTable = sqlHandoffFor(release, shaFile);
-    if (release.priceSource === 'continuation-handoff') {
-      assert.equal(checks.continuationHandoffVerified, true, 'required release check: continuationHandoffVerified');
-      assert(verifiedFreshTable, 'sealed continuation handoff table is required');
-    } else {
-      assert(!Object.hasOwn(release, 'signedlessFreshTable'), 'native-fresh release cannot carry a prebuilt price table');
-    }
+    assert(!Object.hasOwn(release, 'signedlessFreshTable'), 'sealed release cannot carry a prebuilt price-handoff table');
     if (checkDisk) assertStartDisk(profile.runs);
-    return { ...release, verifiedFreshTable };
+    return release;
   }
   assert.equal(shaFile(profile.ready), release.readySha256, 'Ready reference changed');
   if (release.config.SEARCHER_BLOCKSCAN_LIVE_READY_SUBSET === '1') {
@@ -621,25 +633,12 @@ async function inspector(profile, releaseOrScoped, resumePrices = '0') {
         assert.equal(anchors.get(a.discoveryToBlock).toLowerCase(), a.discoveryHash.toLowerCase());
       }
       anchors.set(a.discoveryToBlock, a.discoveryHash);
-      if (release.verifiedFreshTable) {
-        for (const anchor of [
-          release.verifiedFreshTable.binding,
-          release.verifiedFreshTable.raw,
-          release.verifiedFreshTable.price,
-        ]) {
-          assert(head.number >= anchor.number, 'handoff anchor is ahead of the head');
-          if (anchors.has(anchor.number)) {
-            assert.equal(anchors.get(anchor.number).toLowerCase(), anchor.hash.toLowerCase());
-          }
-          anchors.set(anchor.number, anchor.hash.toLowerCase());
-        }
-      }
       for (const [number, expected] of anchors) {
         const historical = await provider.getBlock(number);
         assert.equal(historical?.hash?.toLowerCase(), expected.toLowerCase(), 'startup/SQL anchor is not canonical at ' + number);
       }
-      if (resumePrices === '1' && release.verifiedFreshTable) {
-        journal = inspectLiveContinuationJournal(SQL_CONTINUATION_DIR, release.verifiedFreshTable);
+      if (resumePrices === '1') {
+        journal = inspectLiveContinuationJournal(SQL_CONTINUATION_DIR, null);
         if (journal.status === 'ready') {
           assert(head.number >= journal.tip.number, 'continuation journal tip is ahead of the head');
           const tipBlk = await provider.getBlock(journal.tip.number);
@@ -648,6 +647,8 @@ async function inspector(profile, releaseOrScoped, resumePrices = '0') {
             journal.tip.hash.toLowerCase(),
             'continuation journal tip reorged at ' + journal.tip.number,
           );
+        } else {
+          throw new Error('continuation journal is empty; pass --fresh-prices to build a fresh baseline');
         }
       }
       startupPin = { number: a.discoveryToBlock, hash: a.discoveryHash };
@@ -861,27 +862,9 @@ async function supervise(options, profile, release) {
     let runReady;
     if (isSql) {
       if (resumePrices === '1') {
-        assert(release.verifiedFreshTable, 'resumed continuation requires verifiedFreshTable');
-        let journal = inspectLiveContinuationJournal(
-          config.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR,
-          release.verifiedFreshTable,
-        );
-        if (journal.status === 'needs-seed') {
-          rmSync(config.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR, { recursive: true, force: true });
-          mkdirSync(config.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR, { recursive: true, mode: 0o700 });
-          for (const { file, sha256 } of release.verifiedFreshTable.files) {
-            const dest = join(config.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR, file);
-            copyFileSync(join(profile.release, 'price-handoff', file), dest, constants.COPYFILE_EXCL);
-            chmodSync(dest, 0o600);
-            privateRegular(dest);
-            assert.equal(shaFile(dest), sha256, 'copied continuation table changed: ' + file);
-          }
-          journal = inspectLiveContinuationJournal(
-            config.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR,
-            release.verifiedFreshTable,
-          );
-          assert.equal(journal.status, 'ready', 'seeded continuation journal must be ready');
-        }
+        assert.equal(release.priceSource, 'shared-live-journal', 'resumed continuation requires shared-live-journal');
+        const journal = inspectLiveContinuationJournal(config.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR, null);
+        assert.equal(journal.status, 'ready', 'shared live continuation journal is not ready; pass --fresh-prices');
         seedBindingsCacheFromContinuation(
           config.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR,
           config.SEARCHER_PROGRAM_BINDINGS_CACHE_FILE,
@@ -893,12 +876,12 @@ async function supervise(options, profile, release) {
       record('sql-intake', {
         path: config.SEARCHER_SQL_LIVE_INPUT_PATH,
         sha256: config.SEARCHER_SQL_LIVE_INPUT_SHA256,
-        mode: resumePrices === '1' ? 'continuation-handoff' : 'native-fresh',
+        mode: release.priceSource,
         resumePrices,
         strategy,
         journalHeadSequence: check.journal?.headSequence ?? 0,
         expectedTip: check.journal?.tip ?? null,
-        receipt: release.signedlessFreshTable ?? null,
+        receipt: null,
       });
     } else {
       // The scoped receiver verifies the original Ready's exact Family proofs and
@@ -929,7 +912,9 @@ async function supervise(options, profile, release) {
       ? new RunWindow({
           runId: request.runId, profile, blocks: request.blocks, balance: check.balance, now,
           profitMode: config.SEARCHER_BLOCKSCAN_PROFIT_MODE, ready: release.ready24, pin: check.startupPin,
-          resumePrices, handoff: release.verifiedFreshTable, expectedTip: check.journal?.tip ?? null, strategy,
+          resumePrices, expectedTip: check.journal?.tip ?? null,
+          expectedIdentity: check.journal?.identity ?? null,
+          strategy,
         })
       : new RunWindow({
           runId: request.runId, profile, blocks: request.blocks, balance: check.balance, now,
@@ -946,8 +931,9 @@ async function supervise(options, profile, release) {
           strategy, permitMode: window.permit.mode, config,
           baselineBalanceWei: check.balance.toString(), minimumBalanceWei: window.permit.minimumBalanceWei,
           releaseSha256: profile.releaseSha256, sourceBundleSha256: release.sourceBundleSha256,
-          ready24: release.ready24, priceSource: resumePrices === '1' ? 'continuation-handoff' : 'native-fresh',
-          resumePrices, receipt: release.signedlessFreshTable ?? null, createdAt: new Date(now).toISOString(),
+          ready24: release.ready24,
+          priceSource: release.priceSource,
+          resumePrices, receipt: null, createdAt: new Date(now).toISOString(),
         }
       : {
           schemaVersion: 1, runId: request.runId, broadcast: true, signing: true,
@@ -1088,13 +1074,33 @@ async function supervise(options, profile, release) {
     const ended = await new Promise((resolveResult, reject) => {
       child.once('close', (code, signal) => resolveResult({ code, signal })); child.once('error', reject);
     });
-    if (!stopping) stopDetails = { phase: 'searcher_exit', ...ended };
-    stop(reason ?? (ended.signal ? 'searcher_signal' : 'searcher_exited'));
+    if (!stopping) {
+      stopDetails = {
+        phase: 'searcher_exit',
+        ...ended,
+        ...(ended.code === EXIT_CONTINUATION_MISMATCH
+          ? { actionRequired: 'rerun with --fresh-prices (L0 pricing kernel changed or continuation lag exceeded limit)' }
+          : {}),
+      };
+    }
+    const exitReason =
+      ended.code === EXIT_CONTINUATION_MISMATCH
+        ? 'continuation_mismatch_requires_fresh_prices'
+        : ended.signal
+          ? 'searcher_signal'
+          : 'searcher_exited';
+    stop(reason ?? exitReason);
+    if (ended.code === EXIT_CONTINUATION_MISMATCH) {
+      console.error(
+        'Live continuation mismatch or catch-up window exceeded (exit 78). Re-run explicitly with --fresh-prices to rebuild baseline.',
+      );
+    }
     record('ended', {
       ...ended, reason, details: stopDetails, first: window.first, last: window.last,
       ...(isSql ? { strategy } : {}), at: new Date().toISOString(),
     });
-    if (reason !== 'completed_source_window') process.exitCode = 1;
+    if (ended.code === EXIT_CONTINUATION_MISMATCH) process.exitCode = EXIT_CONTINUATION_MISMATCH;
+    else if (reason !== 'completed_source_window') process.exitCode = 1;
   } catch (error) {
     if (!stopping) stopDetails = failureEvidence(error, 'supervisor');
     stop('supervisor_failed');
@@ -1167,7 +1173,7 @@ export async function main(args) {
       continuationDir: preflightCfg.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR,
       restoredSourceBlock: resumePrices === '1' ? check.journal?.tip?.number ?? null : null,
       journalStatus: check.journal?.status ?? null, journalHeadSequence: check.journal?.headSequence ?? null,
-      receipt: release.signedlessFreshTable ?? null,
+      receipt: null,
       startupLimitSeconds: SQL_STARTUP_MS / 1000, formalLimitSeconds: SQL_FORMAL_MS / 1000,
       idleLimitSeconds: SQL_IDLE_MS / 1000, automaticRestart: false,
       referenceWethInput: '0.02', rpcTransportMaxConcurrency: 96, rustEnumeration: true,

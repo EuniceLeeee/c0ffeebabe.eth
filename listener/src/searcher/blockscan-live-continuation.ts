@@ -7,8 +7,8 @@ import { restoreEffectiveMidReplayState, exportEffectiveMidReplayState,
   isReconciledFromAnchoredEffectiveTable } from "./blockscan-effective-mid.js";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import { open, readFile, mkdir, rename, lstat, unlink, copyFile } from "node:fs/promises";
-import { readFileSync, readdirSync, existsSync, createReadStream } from "node:fs";
+import { open, readFile, mkdir, rename, lstat, unlink, copyFile, readdir } from "node:fs/promises";
+import { readFileSync, readdirSync, existsSync, createReadStream, lstatSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { serialize, deserialize } from "node:v8";
@@ -20,6 +20,51 @@ import { type SimRejectContinuation, BlockScanSimRejectCache } from "./blockscan
 import { exportEffectiveMidReplayDelta, type EffectiveMidReplayDelta,
   type EffectiveAmountReference, type EffectiveMidSnapshot } from "./blockscan-effective-mid.js";
 import type { BlockScanStateSnapshot } from "./blockscan-state-coordinator.js";
+import {
+  ACCEPTANCE_MAX_LAUNCH_AGE_BLOCKS,
+  computeFamilyBundleSha256 as computeCanonicalFamilyBundleSha256,
+} from "./protocol-acceptance-guard-core.mjs";
+
+export const EXIT_CONTINUATION_MISMATCH = 78;
+/** Live automatic catch-up cap (~24h) to remain safely below PRODUCTION_STARTUP_PREWARM_BUDGET_MS (90m). */
+export const LIVE_AUTO_CONTINUATION_MAX_LAG_BLOCKS = 7_200;
+/** Shared retention and offline/replay catch-up bound (~52h). */
+export const CONTINUATION_RETAIN_WINDOW_BLOCKS = ACCEPTANCE_MAX_LAUNCH_AGE_BLOCKS;
+/** Minimum grace period before GC deletes unreachable .bin files (protects concurrent tar exports). */
+export const CONTINUATION_GC_GRACE_MS = 10 * 60_000;
+
+export class ContinuationMismatchError extends Error {
+  readonly exitCode = EXIT_CONTINUATION_MISMATCH;
+  readonly reason: string;
+  constructor(message: string, reason = "continuation-mismatch") {
+    super(message);
+    this.name = "ContinuationMismatchError";
+    this.reason = reason;
+  }
+}
+
+export interface ContinuationEpochMeta {
+  readonly readyDir: string | null;
+  readonly readyFromBlock: number | null;
+  readonly readyToBlock: number | null;
+  readonly baselineBlock: number;
+  readonly headBlock: number;
+  readonly rotatedAtMs?: number;
+}
+
+export interface ContinuationEpochSummary {
+  readonly pointerFile: string;
+  readonly identity: string;
+  readonly baselineFile: string;
+  readonly headFile: string | null;
+  readonly headSequence: number;
+  readonly baselineBlock: number;
+  readonly headBlock: number;
+  readonly readyDir: string | null;
+  readonly readyFromBlock: number | null;
+  readonly readyToBlock: number | null;
+  readonly rotatedAtMs: number | null;
+}
 
 export interface LivePricingContinuation {
   readonly version: 1;
@@ -28,6 +73,8 @@ export interface LivePricingContinuation {
   readonly amounts: ReturnType<BlockScanAmountReference["exportHistoricalBaseline"]>;
   readonly startup: StartupContinuationState;
   readonly simRejects: SimRejectContinuation;
+  /** L1 per-edge pricing digest (persisted ONLY in baseline-*.bin, never in delta-*.bin). */
+  readonly edgePricingDigests?: ReadonlyMap<string, string>;
 }
 const sha = (data: Buffer | string) => createHash("sha256").update(data).digest("hex");
 // Process-local, read-side provenance. A copy or a file's digest alone isn't a
@@ -52,6 +99,11 @@ interface JournalPointer {
   baseline: { file: string; digest: string; identity: string;
     historical?: { file: string; digest: string } };
   head: { file: string; digest: string; sequence: number } | null;
+}
+interface JournalEnvelope {
+  version: 2;
+  pointer: JournalPointer | null;
+  meta?: ContinuationEpochMeta;
 }
 interface WriterSegment { readonly identity:string; readonly first:number; readonly last:number }
 const sameSource = (a: EffectiveMidSnapshot["source"], b: EffectiveMidSnapshot["source"]) =>
@@ -97,208 +149,241 @@ export async function validateLiveContinuationAnchors(
     hash:data.pricing.pricing.sourceBlockHash,generation:data.pricing.pricing.generation}))checkedAnchors.set(data,table);
 }
 
-/** Semantic producers, not consumer ranking/solver code. A pricing, Family,
- * compiler or simulation edit invalidates old data; unrelated CLI/telemetry
- * changes need not force another bootstrap. No stored execution authority. */
-export function liveContinuationIdentity(context: unknown,
-  root = fileURLToPath(new URL("../", import.meta.url))): string {
-  return sha(JSON.stringify([1, context, liveContinuationFiles(root)]));
+/**
+ * Normalize the L0 pricing-kernel context:
+ * - Strip Ready-specific fields (`topology`, `sqlInputFingerprint`), handled by L1 reconciliation.
+ * - Strip `spreadBps` ONLY when `fixedWethInput` is a fixed positive integer wei amount
+ *   (e.g., 0.02 ETH); retain `spreadBps` when input sizing is gas-derived (`fixedWethInput == null`).
+ */
+export function normalizePricingKernelContext(context: unknown): unknown {
+  if (!context || typeof context !== "object" || Array.isArray(context)) return context;
+  const raw = context as Record<string, unknown>;
+  const hasFixedInput =
+    typeof raw.fixedWethInput === "string" && /^[1-9][0-9]*$/.test(raw.fixedWethInput);
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(raw).sort()) {
+    if (key === "topology" || key === "sqlInputFingerprint") continue;
+    if (key === "spreadBps" && hasFixedInput) continue;
+    out[key] = raw[key];
+  }
+  return out;
 }
 
+const EXCLUDED_PRICING_KERNEL_FILES = new Set<string>([
+  "searcher/venues/non-standalone-selectors.json",
+  "searcher/main.ts",
+  "shared/coinbase-bribe.ts",
+  "shared/submission-fees.ts",
+  "shared/submission-followup.ts",
+  "shared/bounded-live-session.ts",
+  "shared/builder-observations.ts",
+  "shared/profit-mode.ts",
+  "shared/executor/botvm-execution-optimizer.ts",
+]);
+
+function isExcludedFromPricingKernel(relPath: string): boolean {
+  const normalized = relPath.replace(/\\/g, "/");
+  if (EXCLUDED_PRICING_KERNEL_FILES.has(normalized)) return true;
+  if (/^searcher\/venues\/selector-native\/selector-[0-9a-f]{8}-family\//i.test(normalized)) return true;
+  if (/^searcher\/venues\/production-families\/selector-[0-9a-f]{8}\.production\.ts$/i.test(normalized)) return true;
+  return false;
+}
+
+/** L0 global pricing-kernel identity. Changes only when shared pricing/simulation/dirty-tracking
+ * kernel code or global probe parameters change; per-family and Ready updates are tracked by L1. */
+export function liveContinuationIdentity(context: unknown,
+  root = fileURLToPath(new URL("../", import.meta.url))): string {
+  return sha(JSON.stringify([2, normalizePricingKernelContext(context), liveContinuationFiles(root)]));
+}
+
+/**
+ * L0 kernel file inventory via directory-walk subtraction:
+ * Keeps all shared compiler/simulator/venues/declarative/log-scope modules, including
+ * `blockscan-runtime-loop.ts`, `shared/executor/botvm-static-lowering.ts`,
+ * `venues/production-families/{activation,loader,tracked-sources}.ts`, and
+ * `venues/selector-native/paid-ranking-registry.ts`.
+ * Excludes only per-family modules (owned by L1), `non-standalone-selectors.json`,
+ * `main.ts`, and outer submission/bribe/permit policy modules.
+ */
 export function liveContinuationFiles(root = fileURLToPath(new URL("../", import.meta.url))): [string, string][] {
   const files: string[] = [];
-  const walk = (path: string) => {
-    for (const entry of readdirSync(path, { withFileTypes: true })) {
+  const maybeAdd = (fullPath: string) => {
+    if (!existsSync(fullPath)) return;
+    const rel = relative(root, fullPath).replace(/\\/g, "/");
+    if (isExcludedFromPricingKernel(rel)) return;
+    files.push(fullPath);
+  };
+  const walk = (dirPath: string) => {
+    if (!existsSync(dirPath)) return;
+    for (const entry of readdirSync(dirPath, { withFileTypes: true })) {
       if (["test", "tests", "fixtures"].includes(entry.name) || /\.test\./.test(entry.name)) continue;
-      const child = join(path, entry.name);
-      if (entry.isDirectory()) walk(child);
-      else if (entry.isFile() && /\.(ts|js|json)$/.test(entry.name)) files.push(child);
+      const child = join(dirPath, entry.name);
+      if (entry.isDirectory()) {
+        const relDir = relative(root, child).replace(/\\/g, "/");
+        if (/^searcher\/venues\/selector-native\/selector-[0-9a-f]{8}-family$/i.test(relDir)) continue;
+        walk(child);
+      } else if (entry.isFile() && /\.(ts|js|json)$/.test(entry.name)) {
+        maybeAdd(child);
+      }
     }
   };
   for (const dir of ["adapters", "shared", "searcher/venues", "searcher/simulator"]) walk(join(root, dir));
-  for (const name of ["compiler.ts", "encoder.ts", "types.ts"]) files.push(join(root, name));
-  for (const name of ["main", "blockscan-runtime-loop", "pinned-reth-quote-backend",
-    "blockscan-observed-header", "strict-ready-graph-view",
-    "blockscan-effective-mid", "blockscan-amount-reference", "strict-current-runtime-coordinator",
-    "strict-production-runtime-session", "strict-central-adapter-runtime", "adapter-family-exact-quote-cache",
-    "blockscan-startup-execution-preflight", "blockscan-startup-node-simulation", "blockscan-live-continuation",
-    "blockscan-touched-state", "blockscan-sim-reject-cache", "execution-asset-boundary",
-    "exact-prefix-plan"]) files.push(join(root, "searcher", name + ".ts"));
-  // Absent in the sealed v1 producer. Its original identity is still computed
-  // exactly, while new consumers bind the new shared wiring as well.
-  for (const name of ["blockscan-activity-transport", "blockscan-startup-filter", "blockscan-startup-catchup", "blockscan-bigquery-activity", "blockscan-reorg-activity"]) {
-    const path = join(root, "searcher", name + ".ts");
-    if (existsSync(path)) files.push(path);
+  for (const name of ["compiler.ts", "encoder.ts", "types.ts"]) maybeAdd(join(root, name));
+  for (const name of [
+    "blockscan-runtime-loop",
+    "pinned-reth-quote-backend",
+    "blockscan-observed-header",
+    "strict-ready-graph-view",
+    "blockscan-effective-mid",
+    "blockscan-amount-reference",
+    "strict-current-runtime-coordinator",
+    "strict-production-runtime-session",
+    "strict-central-adapter-runtime",
+    "adapter-family-exact-quote-cache",
+    "blockscan-startup-execution-preflight",
+    "blockscan-startup-node-simulation",
+    "blockscan-live-continuation",
+    "blockscan-touched-state",
+    "blockscan-sim-reject-cache",
+    "execution-asset-boundary",
+    "exact-prefix-plan",
+    "blockscan-activity-transport",
+    "blockscan-startup-filter",
+    "blockscan-startup-catchup",
+    "blockscan-bigquery-activity",
+    "blockscan-reorg-activity",
+    "startup-prefix-failure",
+    "pool-leg-refresh",
+  ]) {
+    maybeAdd(join(root, "searcher", name + ".ts"));
   }
-  // Legacy producer inventories predate the shared pool-price scheduler.
-  // Preserve those historical identities; bind both modules for the new producer.
-  const prefixFailure=join(root,"searcher/startup-prefix-failure.ts");
-  if(existsSync(prefixFailure))files.push(prefixFailure,join(root,"searcher/pool-leg-refresh.ts"));
-  return files.sort().map(path => [relative(root, path), sha(readFileSync(path))]);
+  const unique = [...new Set(files)].sort((a, b) => {
+    const ra = relative(root, a).replace(/\\/g, "/");
+    const rb = relative(root, b).replace(/\\/g, "/");
+    return ra < rb ? -1 : ra > rb ? 1 : 0;
+  });
+  return unique.map(filePath => [relative(root, filePath).replace(/\\/g, "/"), sha(readFileSync(filePath))]);
 }
 
-/** Explicit, reviewed migration only: old evidence keeps its producer identity.
- * All semantic producer files are compared, not just a caller-provided subset.
- * Family/compiler changes are rejected. Simulator diagnosis-only changes need
- * the same exact inventory comparison and independent compatibility review. */
-export function compatibleLiveContinuationIdentity(context: unknown, manifestPath: string,
-  root = fileURLToPath(new URL("../", import.meta.url))): string {
-  const proof = JSON.parse(readFileSync(manifestPath, "utf8"));
-  assert(proof.schema === "reviewed-live-continuation-v1" && proof.review?.verdict === "compatible" &&
-    isAbsolute(proof.producerSourceRoot), "invalid continuation compatibility manifest");
-  const producer = liveContinuationFiles(proof.producerSourceRoot), consumer = liveContinuationFiles(root);
-  assert(sha(JSON.stringify(producer)) === proof.producerFilesSha256 &&
-    sha(JSON.stringify(consumer)) === proof.consumerFilesSha256, "continuation code changed after review");
-  const before = new Map(producer), after = new Map(consumer);
-  const changes = [...new Set([...before.keys(), ...after.keys()])].sort().filter(file => before.get(file) !== after.get(file))
-    .map(file => ({ file, beforeSha256: before.get(file) ?? null, afterSha256: after.get(file) ?? null }));
-  const eligible = new Set(["main", "blockscan-runtime-loop", "blockscan-live-continuation",
-    "blockscan-effective-mid", "blockscan-amount-reference", "strict-current-runtime-coordinator",
-    "blockscan-startup-execution-preflight", "blockscan-sim-reject-cache", "blockscan-activity-transport",
-    "blockscan-startup-filter", "blockscan-startup-catchup", "blockscan-bigquery-activity",
-    "blockscan-touched-state", "strict-production-runtime-session", "blockscan-reorg-activity",
-    "blockscan-observed-header"].map(name => `searcher/${name}.ts`));
-  // Only an explicitly reviewed transport-scheduling migration is eligible;
-  // this is not automatic permission to reuse prices across quote-semantic edits.
-  // The complete inventories, exact changes and independent review still bind it.
-  eligible.add("searcher/pinned-reth-quote-backend.ts");
-  eligible.add("searcher/simulator/eth-simulate-v1.ts");
-  eligible.add("searcher/simulator/direct-revert-hop.ts");
-  // Activity coverage is re-established over the entire restored B→T range;
-  // no persisted activity proof is trusted. Still require the exact source diff
-  // and independent review, including any consensus-profile expansion.
-  eligible.add("shared/state/ethereum-block-activity.ts");
-  // Submission policy is not persisted execution authority. These files still
-  // require an exact source diff and independent review, like all migrations.
-  for (const name of ["bounded-live-session", "submission-fees", "profit-mode"])
-    eligible.add(`shared/${name}.ts`);
-  assert(changes.length && changes.every(change => eligible.has(change.file) && change.afterSha256 !== null),
-    "continuation migration changed execution semantics or an unreviewed file");
-  assert.deepEqual(changes, proof.changes, "continuation changes differ from reviewed manifest");
-  const reviewBytes = readFileSync(resolve(dirname(manifestPath), proof.review.evidencePath));
-  assert(sha(reviewBytes) === proof.review.evidenceSha256,
-    "continuation migration evidence changed");
-  if (proof.producerSpreadBps !== undefined) {
-    const current = context as { fixedWethInput?: unknown; spreadBps?: unknown };
-    const review = JSON.parse(reviewBytes.toString("utf8"));
-    // An enumeration threshold cannot change a fixed input amount. Gas-derived
-    // reference amounts are NOT eligible for this context-only migration.
-    assert(typeof current.fixedWethInput === "string" && /^[1-9][0-9]*$/.test(current.fixedWethInput) &&
-      Number.isFinite(current.spreadBps) && Number(current.spreadBps) >= 0 &&
-      Number.isFinite(proof.producerSpreadBps) && proof.producerSpreadBps >= 0 &&
-      review.producerSpreadBps === proof.producerSpreadBps && review.consumerSpreadBps === current.spreadBps &&
-      review.fixedWethInput === current.fixedWethInput, "unreviewed or non-fixed continuation threshold change");
-    return liveContinuationIdentity({ ...current, spreadBps: proof.producerSpreadBps }, proof.producerSourceRoot);
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return typeof value === "bigint" ? JSON.stringify(value.toString()) : JSON.stringify(value);
   }
-  return liveContinuationIdentity(context, proof.producerSourceRoot);
+  if (Array.isArray(value)) {
+    return "[" + value.map((item) => canonicalJson(item)).join(",") + "]";
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  const parts: string[] = [];
+  for (const key of keys) {
+    if (obj[key] === undefined) continue;
+    parts.push(`${JSON.stringify(key)}:${canonicalJson(obj[key])}`);
+  }
+  return "{" + parts.join(",") + "}";
 }
 
-/** Independent review for SQL native stores, never inferred from an unreviewed change.
- * The immutable release must pin an independently accepted manifest, not compute
- * its expected digest from a file it has just received. Policy, diff review and
- * evidence of read-side/forward semantics live in that external verifier. */
-export function reviewedNativeSqlResume(input:{
-  manifest:string; releasePin:string; directory:string; dryOnly:boolean; sqlInputSha256:string|undefined;
-  context:unknown; root?:string;
-}):{producerIdentity:string; producerIdentities:readonly string[]; readonly currentWriterTailVerified:boolean;
-  readonly changedSelectors:ReadonlySet<string>;
-  checkRead:(store:LivePricingContinuationStore,data:LivePricingContinuation|null)=>void} {
-  const hex=(s:unknown)=>typeof s==="string"&&/^[a-f0-9]{64}$/.test(s);
-  assert(input.dryOnly&&isAbsolute(input.directory)&&isAbsolute(input.manifest)&&hex(input.releasePin)&&hex(input.sqlInputSha256),
-    "incomplete or non-dry native SQL resume request");
-  const bytes=readFileSync(input.manifest);
-  assert.equal(sha(bytes),input.releasePin,"native SQL release pin mismatch");
-  const r=JSON.parse(bytes.toString("utf8")),ctx=input.context as {topology?:string;sqlInputFingerprint?:string};
-  // Reopening a mixed journal written lastly by this exact version does not
-  // make this version an independently compatible historical revision.
-  const identicalTail=r.schema==="reviewed-native-sql-current-tail-v5";
-  const ordered=identicalTail||r.schema==="reviewed-native-sql-ordered-resume-v4";
-  const three=r.schema==="reviewed-native-sql-mixed-resume-v3",mixed=ordered||three||r.schema==="reviewed-native-sql-mixed-resume-v2";
-  assert((r.schema==="reviewed-native-sql-resume-v1"||mixed)&&r.verdict==="approved-for-bounded-dry-run"&&r.pointerFormat===2&&
-    r.scope==="native-source-bound-pricing-only"&&r.executionAuthorityUpgrade===false&&
-    hex(r.independentEvidenceSha256)&&
-    typeof r.independentEvidencePath==="string"&&isAbsolute(r.independentEvidencePath),"ineligible native SQL review");
-  assert.equal(sha(readFileSync(r.independentEvidencePath)),r.independentEvidenceSha256,"independent evidence changed");
-  assert(typeof ctx?.topology==="string"&&ctx.topology.startsWith("sql-edges:")&&hex(ctx.sqlInputFingerprint)&&
-    r.sqlInputSha256===input.sqlInputSha256,"native SQL input differs");
-  const root=input.root??fileURLToPath(new URL("../",import.meta.url));
-  const b=sqlContinuationSourceFiles(root),bb=new Map(b);
-  assert.equal(sha(JSON.stringify(b)),r.consumerAllSourceSha256,"native consumer inventory differs");
-  const changedSelectorSet=new Set<string>();
-  // Compare BOTH actual historical source inventories directly against this
-  // consumer. No inheritance of one producer's previous acceptance, naked ID,
-  // renaming or checkpoint conversion. Roles aren't interchangeable.
-  const reviewProducer=(p:{producerRoot:string;producerAllSourceSha256:string;producerIdentity:string;producerSqlInputFingerprint?:string;producerTopology?:string;changes:unknown}):string=>{
-    assert(typeof p?.producerRoot==="string"&&isAbsolute(p.producerRoot),"missing native producer source");
-    if(p.producerSqlInputFingerprint!==undefined){
-      assert(hex(p.producerSqlInputFingerprint)&&p.producerSqlInputFingerprint!==ctx.sqlInputFingerprint,
-        "invalid or redundant native producer SQL fingerprint");
-    }
-    if(p.producerTopology!==undefined){
-      assert(typeof p.producerTopology==="string"&&p.producerTopology.startsWith("sql-edges:")&&p.producerTopology!==ctx.topology,
-        "invalid or redundant native producer SQL topology");
-    }
-    const a=sqlContinuationSourceFiles(p.producerRoot),aa=new Map(a);
-    assert.equal(sha(JSON.stringify(a)),p.producerAllSourceSha256,"native producer inventory differs");
-    const changes=[...new Set([...aa.keys(),...bb.keys()])].sort().filter(k=>aa.get(k)!==bb.get(k))
-      .map(file=>({file,beforeSha256:aa.get(file)??null,afterSha256:bb.get(file)??null}));
-    assert(changes.length>0||p.producerSqlInputFingerprint!==undefined||p.producerTopology!==undefined,"native migration is not required");
-    assert.deepEqual(changes,p.changes,"native migration changed outside the independently reviewed bytes");
-    for(const {file} of changes){
-      const m=/^searcher\/venues\/selector-native\/selector-([0-9a-f]{8})-family\//.exec(file);
-      if(m)changedSelectorSet.add(`0x${m[1]}`);
-    }
-    const pCtx={
-      ...ctx,
-      ...(p.producerTopology!==undefined?{topology:p.producerTopology}:{}),
-      ...(p.producerSqlInputFingerprint!==undefined?{sqlInputFingerprint:p.producerSqlInputFingerprint}:{}),
-    };
-    const id=liveContinuationIdentity(pCtx,p.producerRoot);
-    assert.equal(id,p.producerIdentity,"native producer identity differs");
-    return id;
+function extractSelectorHexTag(input: string | undefined | null): string | null {
+  if (!input) return null;
+  const direct = /^0x([0-9a-f]{8})$/i.exec(input.trim());
+  if (direct) return direct[1]!.toLowerCase();
+  const fromAdapter = /0x([0-9a-f]{8})/i.exec(input);
+  return fromAdapter ? fromAdapter[1]!.toLowerCase() : null;
+}
+
+/**
+ * L1 per-family bundle hash: delegates directly to the single repository-wide
+ * `computeFamilyBundleSha256` in `protocol-acceptance-guard-core.mjs` covering
+ * `venues/selector-native/selector-<hex>-family/**` (stripping ONLY `activation`/`meta`)
+ * PLUS `venues/production-families/selector-<hex>.production.ts`.
+ */
+export function computeFamilyBundleSha256(
+  selectorOrAdapterId: string,
+  root = fileURLToPath(new URL("../", import.meta.url)),
+): string {
+  return computeCanonicalFamilyBundleSha256(
+    selectorOrAdapterId,
+    join(root, "searcher/venues/selector-native"),
+  );
+}
+
+export interface EdgePricingDescriptorInput {
+  readonly selector?: string | null;
+  readonly poolAddress?: string | null;
+  readonly poolId?: string | null;
+  readonly callTarget?: string | null;
+  readonly hookData?: string | null;
+  readonly executionParams?: string | null;
+  readonly fundingOffer?: unknown;
+}
+
+export interface EdgePricingTouchInput {
+  readonly extraPoolTouches?: readonly unknown[] | null;
+  readonly extraResourceKeys?: readonly string[] | null;
+  readonly quarantined?: boolean;
+}
+
+export function computeEdgePricingDigests(input: {
+  readonly edges: readonly TokenEdge[];
+  readonly sqlRowByEdgeId?: ReadonlyMap<string, EdgePricingDescriptorInput>;
+  readonly touchByEdgeId?: ReadonlyMap<string, EdgePricingTouchInput>;
+  readonly root?: string;
+}): ReadonlyMap<string, string> {
+  const root = input.root ?? fileURLToPath(new URL("../", import.meta.url));
+  const familyCache = new Map<string, string>();
+  const getFamilyHash = (selectorKey: string): string => {
+    const cached = familyCache.get(selectorKey);
+    if (cached !== undefined) return cached;
+    const computed = computeFamilyBundleSha256(selectorKey, root);
+    familyCache.set(selectorKey, computed);
+    return computed;
   };
-  if(ordered)assert(Array.isArray(r.producers)&&r.producers.length>=2&&
-    !["baselineProducer","intermediateProducer","pointerProducer"].some(k=>Object.hasOwn(r,k)),
-    "expected only the ordered list of independently reviewed historical writers");
-  const roles=ordered?r.producers:three?[r.baselineProducer,r.intermediateProducer,r.pointerProducer]:
-    mixed?[r.baselineProducer,r.pointerProducer]:[r];
-  const current=liveContinuationIdentity(ctx,root);
-  const producerIdentities:readonly string[]=Object.freeze(roles.map((p:Parameters<typeof reviewProducer>[0],i:number)=>{
-    if(!identicalTail||i!==roles.length-1)return reviewProducer(p);
-    assert(p.producerRoot===resolve(root)&&p.producerIdentity===current&&p.producerAllSourceSha256===r.consumerAllSourceSha256,
-      "current archive tail is not the running source");
-    assert.deepEqual(p.changes,[],"current source cannot have a migration diff");
-    return current;
-  }));
-  const baselineId=producerIdentities[0],producerIdentity=producerIdentities[producerIdentities.length-1];
-  assert(!mixed||producerIdentity!==baselineId,"mixed native review requires distinct producers");
-  if(three||ordered){
-    assert(new Set(producerIdentities).size===producerIdentities.length && (identicalTail?
-      producerIdentity===current:!producerIdentities.includes(current)),
-      "distinct archive writers and a distinct consumer required");
-    assert(Array.isArray(r.writerSegments)&&r.writerSegments.length===producerIdentities.length,"missing native writer segments");
-    let next=1;
-    for(const [i,s] of r.writerSegments.entries()){
-      assert(s && s.identity===producerIdentities[i] && s.first===next && Number.isSafeInteger(s.last)&&s.last>=next,
-        "invalid native writer segment");
-      next=s.last+1;
-    }
+  const out = new Map<string, string>();
+  for (const edge of input.edges) {
+    const edgeId = blockScanEdgeKey(edge);
+    const sqlRow = input.sqlRowByEdgeId?.get(edgeId);
+    const selectorTag = sqlRow?.selector?.toLowerCase() ?? extractSelectorHexTag(edge.adapterId);
+    const familyKey = selectorTag ? (selectorTag.startsWith("0x") ? selectorTag : `0x${selectorTag}`) : edge.adapterId.toLowerCase();
+    const familyHash = getFamilyHash(familyKey);
+    const descriptorHash = sha(
+      canonicalJson({
+        candidateInstanceKey: edgeId,
+        adapterId: edge.adapterId.toLowerCase(),
+        selector: familyKey,
+        poolAddress: (sqlRow?.poolAddress ?? edge.target).toLowerCase(),
+        poolId: (sqlRow?.poolId ?? edge.poolId ?? null)?.toLowerCase() ?? null,
+        callTarget: sqlRow?.callTarget?.toLowerCase() ?? null,
+        tokenIn: edge.tokenIn.toLowerCase(),
+        tokenOut: edge.tokenOut.toLowerCase(),
+        hookData: sqlRow?.hookData ?? null,
+        executionParams: sqlRow?.executionParams ?? null,
+        leavesStandingPosition: Boolean(edge.leavesStandingPosition),
+        stateResourceKey: (edge.stateResourceKey ?? edge.target).toLowerCase(),
+        fundingOffer: sqlRow?.fundingOffer ?? null,
+      }),
+    );
+    const touch = input.touchByEdgeId?.get(edgeId);
+    const extraTouchesNorm = (touch?.extraPoolTouches ?? [])
+      .map((entry) => canonicalJson(entry))
+      .sort();
+    const extraResNorm = [
+      ...new Set([
+        ...(edge.stateResourceKeys ?? []).map((k: string) => k.toLowerCase()),
+        ...(touch?.extraResourceKeys ?? []).map((k: string) => k.toLowerCase()),
+      ]),
+    ].sort();
+    const touchHash = sha(
+      canonicalJson({
+        extraPoolTouches: extraTouchesNorm,
+        extraResourceKeys: extraResNorm,
+        quarantined: Boolean(touch?.quarantined),
+      }),
+    );
+    out.set(edgeId, sha(canonicalJson(["edge-pricing-v1", familyHash, descriptorHash, touchHash])));
   }
-  // The archived identity already authenticates the actual entire argument object
-  // (including SQL fingerprint), not a reconstruction of it supplied by an author.
-  const ptr=liveContinuationPointer(input.directory);
-  assert(hex(r.pointerSha256)&&ptr.identity===producerIdentity&&ptr.digest===r.pointerSha256,"wrong native journal");
-  return {producerIdentity,producerIdentities,currentWriterTailVerified:identicalTail,changedSelectors:changedSelectorSet,checkRead:(store,data)=>{
-    assert(store.restoredNativePointerSha256()===r.pointerSha256&&data?.identity===baselineId,
-      "actual native read differs from reviewed journal");
-    if(three||ordered)assert.deepEqual(store.restoredWriterSegments(),r.writerSegments,"actual native writer history differs");
-    assert.deepEqual(data.pricing.pricing.effectiveMids?.source,r.source,"actual native pricing source differs");
-    assert.deepEqual({number:data.pricing.raw.sourceBlock,hash:data.pricing.raw.sourceBlockHash,generation:data.pricing.raw.generation},
-      r.rawSource,"actual native raw source differs");
-  }};
+  return out;
 }
 
-/** Used only by explicit SQL restore/migration review, never on ordinary startup. */
+/** Used only by explicit tooling or diagnostics, never on ordinary startup. */
 export function sqlContinuationSourceFiles(root: string): [string, string][] {
   const out: [string, string][] = [];
   const walk = (dir: string) => {
@@ -313,25 +398,6 @@ export function sqlContinuationSourceFiles(root: string): [string, string][] {
   };
   walk(root);
   return out.sort(([a],[b]) => a < b ? -1 : a > b ? 1 : 0);
-}
-
-/** A journal can retain a baseline and deltas from multiple reviewed producers.
- * Each producer must be checked directly against this consumer, not transitively
- * trusted via another release. Nested sets and bare identity lists are rejected. */
-export function compatibleLiveContinuationIdentities(context: unknown, manifestPath: string,
-  root = fileURLToPath(new URL("../", import.meta.url))): readonly string[] {
-  const proof = JSON.parse(readFileSync(manifestPath, "utf8"));
-  if (proof.schema === "reviewed-live-continuation-v1")
-    return [compatibleLiveContinuationIdentity(context, manifestPath, root)];
-  assert(proof.schema === "reviewed-live-continuation-set-v1" && Array.isArray(proof.manifests) &&
-    proof.manifests.length > 0 && proof.manifests.length <= 16, "invalid continuation compatibility set");
-  return [...new Set<string>(proof.manifests.map((entry: { path: string; sha256: string }) => {
-    assert(typeof entry?.path === "string" && /^[a-f0-9]{64}$/.test(entry.sha256),
-      "invalid continuation compatibility reference");
-    const path = resolve(dirname(manifestPath), entry.path);
-    assert(sha(readFileSync(path)) === entry.sha256, "continuation compatibility proof changed");
-    return compatibleLiveContinuationIdentity(context, path, root);
-  }))];
 }
 
 
@@ -376,6 +442,7 @@ export class LivePricingContinuationStore {
   private lastNativeRead?:WeakRef<LivePricingContinuation>;
   private readPointerSha256:string|null=null;
   private pointer: JournalPointer | null = null;
+  private meta: ContinuationEpochMeta | null = null;
   private source: EffectiveMidSnapshot["source"] | null = null;
   private readonly acceptedIdentities: ReadonlySet<string>;
   private readonly allowCrossIdentityRead: boolean;
@@ -414,6 +481,43 @@ export class LivePricingContinuationStore {
     try { await this.privatePath(this.file(name), false); return true; }
     catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
   }
+  private async withWriterLock<T>(fn: () => Promise<T>): Promise<T> {
+    await mkdir(this.directory, { recursive: true, mode: 0o700 });
+    await this.privatePath(this.directory, true);
+    const lockPath = join(this.directory, ".writer.lock");
+    let handle: Awaited<ReturnType<typeof open>> | null = null;
+    for (let attempt = 0; attempt < 20; attempt++) {
+      try {
+        handle = await open(lockPath, "wx", 0o600);
+        await handle.writeFile(Buffer.from(JSON.stringify({ pid: process.pid, atMs: Date.now() }) + "\n"));
+        await handle.sync();
+        break;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+        try {
+          const content = JSON.parse(await readFile(lockPath, "utf8")) as { pid?: number };
+          if (typeof content.pid === "number" && content.pid > 0 && content.pid !== process.pid) {
+            let alive = true;
+            try { process.kill(content.pid, 0); } catch (e) { if ((e as NodeJS.ErrnoException).code === "ESRCH") alive = false; }
+            if (!alive) {
+              await unlink(lockPath).catch(() => {});
+              continue;
+            }
+          }
+        } catch {
+          // Lock file mid-write or corrupted; wait briefly and retry.
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    }
+    assert(handle !== null, `failed to acquire continuation writer lock at ${lockPath}`);
+    try {
+      return await fn();
+    } finally {
+      await handle.close().catch(() => {});
+      await unlink(lockPath).catch((err) => { if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err; });
+    }
+  }
   private async atomic(name: string, payload: Buffer): Promise<void> {
     await mkdir(this.directory, { recursive: true, mode: 0o700 });
     await this.privatePath(this.directory, true);
@@ -439,11 +543,21 @@ export class LivePricingContinuationStore {
     checkedBytes?.(bytes);
     return { value: deserialize(bytes.subarray(65)), digest };
   }
-  private async commit(pointer: JournalPointer | null): Promise<void> {
-    await this.atomic("current.bin", serialize({ version: 2, pointer }));
+  private async commit(pointer: JournalPointer | null, meta?: ContinuationEpochMeta | null): Promise<void> {
+    const resolvedMeta = meta === undefined ? this.meta : meta;
+    const envelope: JournalEnvelope = {
+      version: 2,
+      pointer,
+      ...(pointer !== null && resolvedMeta ? { meta: resolvedMeta } : {}),
+    };
+    await this.atomic("current.bin", serialize(envelope));
     this.readPointerSha256=null;
     this.lastNativeRead=undefined;
     this.pointer = pointer;
+    this.meta = pointer !== null ? (resolvedMeta ?? null) : null;
+  }
+  currentMeta(): ContinuationEpochMeta | null {
+    return this.meta;
   }
   async read(): Promise<LivePricingContinuation | null> {
     this.lastNativeRead=undefined;
@@ -452,13 +566,20 @@ export class LivePricingContinuationStore {
     try { await this.privatePath(this.directory, true); }
     catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
     let pointer: JournalPointer | null;
+    let envelopeMeta: ContinuationEpochMeta | null = null;
     let legacy: LivePricingContinuation | undefined;
     if (await this.exists("current.bin")) {
-      const current = (await this.decode("current.bin",undefined,bytes=>{consumedPointerSha256=sha(bytes);})).value;
+      const current = (await this.decode("current.bin",undefined,bytes=>{consumedPointerSha256=sha(bytes);})).value as JournalEnvelope;
       assert(current.version === 2, "invalid continuation pointer version");
       pointer = current.pointer;
+      envelopeMeta = current.meta ?? null;
       if (!pointer) return null; // Explicit fresh round, even if an old v1 file remains.
-      assert(pointer.version === 2 && this.acceptsIdentity(pointer.identity), "live continuation is incompatible");
+      if (pointer.version !== 2 || !this.acceptsIdentity(pointer.identity)) {
+        throw new ContinuationMismatchError(
+          `live continuation is incompatible (L0 identity mismatch: stored=${String(pointer.identity ?? "unknown")}, current=${this.identity}); use --fresh-prices explicitly`,
+          "l0-identity-mismatch",
+        );
+      }
     } else {
       if (!await this.exists("latest.bin")) return null;
       const old = await this.decode("latest.bin");
@@ -477,9 +598,12 @@ export class LivePricingContinuationStore {
       assert(baseline.version === 1 && seed.version === 1, "historical continuation baseline version mismatch");
       data = { ...seed, pricing: baseline.pricing };
     } else data = legacy ?? (await this.decode(pointer.baseline.file, pointer.baseline.digest)).value;
-    assert(data.version === 1 && data.identity === pointer.baseline.identity &&
-      this.acceptsIdentity(data.identity),
-      "live continuation is incompatible; use fresh-prices explicitly");
+    if (data.version !== 1 || data.identity !== pointer.baseline.identity || !this.acceptsIdentity(data.identity)) {
+      throw new ContinuationMismatchError(
+        "live continuation is incompatible; use fresh-prices explicitly",
+        "l0-identity-mismatch",
+      );
+    }
     assert(data.pricing.pricing.effectiveMids?.complete && data.startup.version === 1 && data.simRejects?.version === 1,
       "live continuation is incomplete");
     // Walk only committed records. Uncommitted/partial side files are ignored;
@@ -490,7 +614,13 @@ export class LivePricingContinuationStore {
     while (head) {
       assert(Number.isSafeInteger(head.sequence) && head.sequence > 0, "invalid continuation sequence");
       const record = (await this.decode(head.file, head.digest)).value;
-      assert(record.version === 2 && this.acceptsIdentity(record.identity) && record.sequence === head.sequence &&
+      if (record.version !== 2 || !this.acceptsIdentity(record.identity)) {
+        throw new ContinuationMismatchError(
+          "live continuation delta is incompatible (L0 identity mismatch); use --fresh-prices explicitly",
+          "l0-identity-mismatch",
+        );
+      }
+      assert(record.sequence === head.sequence &&
         (chain.length !== 0 || record.identity === pointer.identity) &&
         record.baseline === sha(JSON.stringify(pointer.baseline)) &&
         (record.previous === null ? head.sequence === 1 : record.previous.sequence === head.sequence - 1),
@@ -500,10 +630,18 @@ export class LivePricingContinuationStore {
       else history.push({identity:record.identity,first:head.sequence,last:head.sequence});
       chain.push(head); head = record.previous;
     }
+    const baseBlock = data.pricing.pricing.sourceBlock;
     const replay = new ContinuationReplay(data);
     for (const record of chain.reverse()) replay.apply((await this.decode(record.file, record.digest)).value.delta);
     const restored = replay.finish();
     this.pointer = pointer; this.source = restored.pricing.pricing.effectiveMids!.source;
+    this.meta = envelopeMeta ?? {
+      readyDir: null,
+      readyFromBlock: null,
+      readyToBlock: null,
+      baselineBlock: baseBlock,
+      headBlock: this.source.number,
+    };
     const shared=shareContinuationStrings(restored);
     if(consumedPointerSha256)this.lastNativeRead=new WeakRef(shared);
     this.writerHistory=Object.freeze(history.reverse().map(s=>Object.freeze(s)));
@@ -523,53 +661,216 @@ export class LivePricingContinuationStore {
     return this.readPointerSha256;
   }
   restoredWriterSegments():readonly WriterSegment[]{return this.readPointerSha256?this.writerHistory:[];}
-  /** Explicit new logical round: retire the old pointer before any warmup.
-   * A failed fresh startup must not resume an older round on the next launch. */
-  async beginFreshRound(): Promise<string | null> {
-    await mkdir(this.directory, { recursive: true, mode: 0o700 });
-    await this.privatePath(this.directory, true);
-    const previous = await this.exists("current.bin") ? "current.bin" : await this.exists("latest.bin") ? "latest.bin" : null;
-    const archived = previous ? this.file("previous-" + randomUUID() + ".bin") : null;
-    if (previous && archived) await copyFile(this.file(previous), archived);
-    // Atomic tombstone prevents resuming any older round after a failed startup.
-    await this.commit(null); this.source = null;
-    return archived;
+  /** Explicit new logical round (fresh-prices cold start ONLY): retire the old pointer before any warmup.
+   * NEVER call this on L1 reconciled recovery; use rotateReconciledBaseline() after catch-up succeeds. */
+  async beginFreshRound(archiveMeta?: Partial<ContinuationEpochMeta>): Promise<string | null> {
+    return await this.withWriterLock(async () => {
+      const previous = await this.exists("current.bin") ? "current.bin" : await this.exists("latest.bin") ? "latest.bin" : null;
+      let archived: string | null = null;
+      if (previous === "current.bin") {
+        const prevEnv = (await this.decode("current.bin")).value as JournalEnvelope;
+        if (prevEnv?.version === 2 && prevEnv.pointer) {
+          const archivedName = "previous-" + randomUUID() + ".bin";
+          const mergedMeta = await this.resolveArchiveMeta(prevEnv.pointer, prevEnv.meta, archiveMeta, Date.now());
+          await this.atomic(archivedName, serialize({ version: 2, pointer: prevEnv.pointer, meta: mergedMeta }));
+          archived = this.file(archivedName);
+        }
+      } else if (previous) {
+        archived = this.file("previous-" + randomUUID() + ".bin");
+        await copyFile(this.file(previous), archived);
+      }
+      // Atomic tombstone prevents resuming any older round after a failed fresh startup.
+      await this.commit(null, null); this.source = null;
+      return archived;
+    });
+  }
+  private async resolveArchiveMeta(
+    oldPointer: JournalPointer,
+    existingMeta: ContinuationEpochMeta | undefined,
+    overrideMeta: Partial<ContinuationEpochMeta> | undefined,
+    nowMs: number,
+  ): Promise<ContinuationEpochMeta> {
+    let baselineBlock = overrideMeta?.baselineBlock ?? existingMeta?.baselineBlock;
+    let headBlock = overrideMeta?.headBlock ?? existingMeta?.headBlock;
+    if (baselineBlock === undefined) {
+      try {
+        const base = (await this.decode(oldPointer.baseline.file, oldPointer.baseline.digest)).value as LivePricingContinuation;
+        baselineBlock = base?.pricing?.pricing?.sourceBlock ?? 0;
+      } catch {
+        baselineBlock = 0;
+      }
+    }
+    const resolvedBaselineBlock = baselineBlock ?? 0;
+    if (headBlock === undefined) {
+      if (oldPointer.head) {
+        try {
+          const headRec = (await this.decode(oldPointer.head.file, oldPointer.head.digest)).value;
+          headBlock = headRec?.delta?.source?.number ?? resolvedBaselineBlock;
+        } catch {
+          headBlock = resolvedBaselineBlock;
+        }
+      } else {
+        headBlock = resolvedBaselineBlock;
+      }
+    }
+    return {
+      readyDir: overrideMeta?.readyDir ?? existingMeta?.readyDir ?? null,
+      readyFromBlock: overrideMeta?.readyFromBlock ?? existingMeta?.readyFromBlock ?? null,
+      readyToBlock: overrideMeta?.readyToBlock ?? existingMeta?.readyToBlock ?? null,
+      baselineBlock: resolvedBaselineBlock,
+      headBlock: headBlock ?? resolvedBaselineBlock,
+      rotatedAtMs: overrideMeta?.rotatedAtMs ?? nowMs,
+    };
   }
   /** Initial baseline ONLY. Repeated calls fail instead of copying the table. */
-  async write(data: LivePricingContinuation): Promise<void> {
+  async write(
+    data: LivePricingContinuation,
+    meta?: Partial<Omit<ContinuationEpochMeta, "baselineBlock" | "headBlock" | "rotatedAtMs">>,
+  ): Promise<void> {
     assert(this.pointer === null && data.version === 1 && data.identity === this.identity && data.pricing.pricing.effectiveMids?.complete,
       "only complete compatible pricing can be checkpointed");
-    if (await this.exists("current.bin")) assert((await this.decode("current.bin")).value.pointer === null,
-      "full baseline already exists; append native deltas instead");
-    else assert(!await this.exists("latest.bin"), "existing baseline must be restored, not overwritten");
-    const payload = serialize(historicalBaselineData(data));
-    const file = "baseline-" + randomUUID() + ".bin";
-    await this.atomic(file, payload);
-    await this.commit({ version: 2, identity: this.identity,
-      baseline: { file, digest: sha(payload), identity: data.identity }, head: null });
-    this.source = data.pricing.pricing.effectiveMids!.source;
+    let sourceBlock = 0;
+    await this.withWriterLock(async () => {
+      if (await this.exists("current.bin")) assert((await this.decode("current.bin")).value.pointer === null,
+        "full baseline already exists; append native deltas instead");
+      else assert(!await this.exists("latest.bin"), "existing baseline must be restored, not overwritten");
+      const payload = serialize(historicalBaselineData(data));
+      const file = "baseline-" + randomUUID() + ".bin";
+      await this.atomic(file, payload);
+      sourceBlock = data.pricing.pricing.effectiveMids!.source.number;
+      await this.commit(
+        { version: 2, identity: this.identity,
+          baseline: { file, digest: sha(payload), identity: data.identity }, head: null },
+        {
+          readyDir: meta?.readyDir ?? null,
+          readyFromBlock: meta?.readyFromBlock ?? null,
+          readyToBlock: meta?.readyToBlock ?? null,
+          baselineBlock: sourceBlock,
+          headBlock: sourceBlock,
+        },
+      );
+      this.source = data.pricing.pricing.effectiveMids!.source;
+    });
+    // Run reference-counted GC outside `.writer.lock` after cold baseline commit.
+    await gcContinuationDirectory({
+      directory: this.directory,
+      currentHead: sourceBlock,
+      retainBlocks: CONTINUATION_RETAIN_WINDOW_BLOCKS,
+      graceMs: CONTINUATION_GC_GRACE_MS,
+    }).catch(() => {});
+  }
+  /**
+   * Crash-safe tombstone-free baseline rotation after L1 reconciliation + catch-up finishes 100%:
+   * 1. Write & fsync new baseline-*.bin.
+   * 2. Archive outgoing current.bin to previous-<uuid>.bin with ContinuationEpochMeta.
+   * 3. Atomically rename current.bin -> new baseline (head: null) + fsync dir.
+   * 4. After releasing `.writer.lock`, run fail-closed reference-counted GC with 10-minute grace period.
+   */
+  async rotateReconciledBaseline(
+    data: LivePricingContinuation,
+    options?: {
+      readonly prevMeta?: Partial<ContinuationEpochMeta>;
+      readonly nextMeta?: Partial<Omit<ContinuationEpochMeta, "baselineBlock" | "headBlock" | "rotatedAtMs">>;
+      readonly retainBlocks?: number;
+      readonly graceMs?: number;
+      readonly nowMs?: number;
+    },
+  ): Promise<{
+    readonly baselineFile: string;
+    readonly archivedPointer: string | null;
+    readonly deletedPrevious: readonly string[];
+    readonly deletedOrphans: readonly string[];
+  }> {
+    assert(data.version === 1 && data.identity === this.identity && data.pricing.pricing.effectiveMids?.complete,
+      "only complete compatible pricing can be rotated");
+    const nowMs = options?.nowMs ?? Date.now();
+    const { baselineFile, archivedPointer, nextBlock } = await this.withWriterLock(async () => {
+      const payload = serialize(historicalBaselineData(data));
+      const newBaselineFile = "baseline-" + randomUUID() + ".bin";
+      await this.atomic(newBaselineFile, payload);
+      let prevPointer: string | null = null;
+      if (await this.exists("current.bin")) {
+        const oldEnv = (await this.decode("current.bin")).value as JournalEnvelope;
+        if (oldEnv?.version === 2 && oldEnv.pointer) {
+          const archivedName = "previous-" + randomUUID() + ".bin";
+          const resolvedPrevMeta = await this.resolveArchiveMeta(
+            oldEnv.pointer,
+            oldEnv.meta ?? this.meta ?? undefined,
+            options?.prevMeta,
+            nowMs,
+          );
+          await this.atomic(
+            archivedName,
+            serialize({ version: 2, pointer: oldEnv.pointer, meta: resolvedPrevMeta }),
+          );
+          prevPointer = archivedName;
+        }
+      }
+      const committedBlock = data.pricing.pricing.effectiveMids!.source.number;
+      await this.commit(
+        {
+          version: 2,
+          identity: this.identity,
+          baseline: { file: newBaselineFile, digest: sha(payload), identity: data.identity },
+          head: null,
+        },
+        {
+          readyDir: options?.nextMeta?.readyDir ?? null,
+          readyFromBlock: options?.nextMeta?.readyFromBlock ?? null,
+          readyToBlock: options?.nextMeta?.readyToBlock ?? null,
+          baselineBlock: committedBlock,
+          headBlock: committedBlock,
+        },
+      );
+      this.source = data.pricing.pricing.effectiveMids!.source;
+      return { baselineFile: newBaselineFile, archivedPointer: prevPointer, nextBlock: committedBlock };
+    });
+    const gc = await gcContinuationDirectory({
+      directory: this.directory,
+      currentHead: nextBlock,
+      retainBlocks: options?.retainBlocks ?? CONTINUATION_RETAIN_WINDOW_BLOCKS,
+      graceMs: options?.graceMs ?? CONTINUATION_GC_GRACE_MS,
+      nowMs,
+    });
+    return {
+      baselineFile,
+      archivedPointer,
+      deletedPrevious: gc.deletedPrevious,
+      deletedOrphans: gc.deletedOrphans,
+    };
   }
   /** Existing historical CLI baseline: copy already serialized bytes using the
    * filesystem, without exporting/duplicating the live price table. The small
    * envelope carries current auxiliary state and the exact original checksum. */
   async seedHistorical(file: string, digest: string, state: Omit<LivePricingContinuation, "pricing">,
-    source: EffectiveMidSnapshot["source"]): Promise<void> {
+    source: EffectiveMidSnapshot["source"],
+    meta?: Partial<Omit<ContinuationEpochMeta, "baselineBlock" | "headBlock" | "rotatedAtMs">>): Promise<void> {
     assert(this.pointer === null && state.identity === this.identity && /^[a-f0-9]{64}$/.test(digest), "invalid historical seed");
-    if (await this.exists("current.bin")) assert((await this.decode("current.bin")).value.pointer === null, "baseline already exists");
-    await mkdir(this.directory, { recursive: true, mode: 0o700 }); await this.privatePath(this.directory, true);
-    const name = "historical-" + randomUUID() + ".bin";
-    await copyFile(file, this.file(name));
-    await this.privatePath(this.file(name), false);
-    const hasher = createHash("sha256");
-    for await (const bytes of createReadStream(this.file(name))) hasher.update(bytes);
-    assert(hasher.digest("hex") === digest, "historical seed changed while copying");
-    const handle = await open(this.file(name), "r");
-    try { await handle.sync(); } finally { await handle.close(); }
-    const envelope = serialize(state), seed = "seed-" + randomUUID() + ".bin";
-    await this.atomic(seed, envelope);
-    await this.commit({ version: 2, identity: this.identity, head: null,
-      baseline: { file: seed, digest: sha(envelope), identity: this.identity, historical: { file: name, digest } } });
-    this.source = source;
+    await this.withWriterLock(async () => {
+      if (await this.exists("current.bin")) assert((await this.decode("current.bin")).value.pointer === null, "baseline already exists");
+      const name = "historical-" + randomUUID() + ".bin";
+      await copyFile(file, this.file(name));
+      await this.privatePath(this.file(name), false);
+      const hasher = createHash("sha256");
+      for await (const bytes of createReadStream(this.file(name))) hasher.update(bytes);
+      assert(hasher.digest("hex") === digest, "historical seed changed while copying");
+      const handle = await open(this.file(name), "r");
+      try { await handle.sync(); } finally { await handle.close(); }
+      const envelope = serialize(state), seed = "seed-" + randomUUID() + ".bin";
+      await this.atomic(seed, envelope);
+      await this.commit(
+        { version: 2, identity: this.identity, head: null,
+          baseline: { file: seed, digest: sha(envelope), identity: this.identity, historical: { file: name, digest } } },
+        {
+          readyDir: meta?.readyDir ?? null,
+          readyFromBlock: meta?.readyFromBlock ?? null,
+          readyToBlock: meta?.readyToBlock ?? null,
+          baselineBlock: source.number,
+          headBlock: source.number,
+        },
+      );
+      this.source = source;
+    });
   }
   async append(delta: LiveContinuationDelta): Promise<number> {
     assert(this.pointer && this.source && delta.version === 2 && sameSource(delta.previous, this.source),
@@ -578,16 +879,232 @@ export class LivePricingContinuationStore {
       (delta.source.number !== this.source.number || delta.source.hash === this.source.hash) &&
       (delta.effective ? sameSource(delta.effective.source, delta.source) : sameSource(delta.source, this.source)),
     "continuation source changed without a valid pricing delta");
+    assert(!("edgePricingDigests" in (delta as unknown as Record<string, unknown>)),
+      "edgePricingDigests must only be persisted in baseline-*.bin, never in delta-*.bin");
     const pointer = this.pointer;
     const sequence = (pointer.head?.sequence ?? 0) + 1;
     const payload = serialize(historicalBaselineData({ version: 2, identity: this.identity, sequence,
       baseline: sha(JSON.stringify(pointer.baseline)), previous: pointer.head, delta }));
     const digest = sha(payload), file = `delta-${sequence}-${digest}.bin`;
     await this.atomic(file, payload);
-    await this.commit({ ...pointer, identity: this.identity, head: { file, digest, sequence } });
+    const nextMeta: ContinuationEpochMeta | null = this.meta
+      ? { ...this.meta, headBlock: delta.source.number }
+      : null;
+    await this.commit({ ...pointer, identity: this.identity, head: { file, digest, sequence } }, nextMeta);
     this.source = delta.source;
     return payload.length;
   }
+}
+
+function decodeContinuationFileSync(filePath: string): any | null {
+  try {
+    const bytes = readFileSync(filePath);
+    if (bytes.length <= 65 || bytes[64] !== 10) return null;
+    const expected = bytes.subarray(0, 64).toString("utf8");
+    if (sha(bytes.subarray(65)) !== expected) return null;
+    return deserialize(bytes.subarray(65));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Fail-closed reference-counted continuation GC:
+ * 1. Inspect `current.bin`, every `previous-*.bin`, and every surviving delta chain BEFORE unlinking anything.
+ *    If ANY pointer or delta record on a live/surviving chain is missing, unreadable, or fails checksum
+ *    verification (`decodeContinuationFileSync` returns `null`), abort immediately and delete 0 files.
+ * 2. Delete expired `previous-*.bin` where `headBlock < currentHead - retainBlocks` AND older than `graceMs`.
+ * 3. Delete only unreachable `.bin` files whose `mtimeMs < nowMs - graceMs` (protects concurrent tar exports).
+ */
+export async function gcContinuationDirectory(input: {
+  readonly directory: string;
+  readonly currentHead: number;
+  readonly retainBlocks?: number;
+  readonly graceMs?: number;
+  readonly nowMs?: number;
+}): Promise<{
+  readonly deletedPrevious: readonly string[];
+  readonly deletedOrphans: readonly string[];
+  readonly reachableCount: number;
+  readonly abortedReason?: string;
+}> {
+  const retainBlocks = input.retainBlocks ?? CONTINUATION_RETAIN_WINDOW_BLOCKS;
+  const graceMs = input.graceMs ?? CONTINUATION_GC_GRACE_MS;
+  const nowMs = input.nowMs ?? Date.now();
+  const minRetainedBlock = Math.max(0, input.currentHead - retainBlocks);
+  const cutoffMs = nowMs - graceMs;
+  const entries = await readdir(input.directory);
+  const previousFiles = entries.filter((name) => /^previous-[a-zA-Z0-9-]+\.bin$/.test(name)).sort();
+  const expiredPrevious: string[] = [];
+  const survivingPrevious: string[] = [];
+
+  for (const name of previousFiles) {
+    const full = join(input.directory, name);
+    let st;
+    try {
+      st = await lstat(full);
+      if (!st.isFile() || st.isSymbolicLink()) continue;
+    } catch {
+      return { deletedPrevious: [], deletedOrphans: [], reachableCount: 0, abortedReason: `unreadable-previous:${name}` };
+    }
+    const env = decodeContinuationFileSync(full) as JournalEnvelope | null;
+    if (!env || env.version !== 2) {
+      return { deletedPrevious: [], deletedOrphans: [], reachableCount: 0, abortedReason: `corrupt-previous:${name}` };
+    }
+    const headBlock = env.meta?.headBlock;
+    const rotatedAtMs = env.meta?.rotatedAtMs ?? st.mtimeMs;
+    const expired =
+      Number.isSafeInteger(headBlock) &&
+      (headBlock as number) < minRetainedBlock &&
+      rotatedAtMs < cutoffMs &&
+      st.mtimeMs < cutoffMs;
+    if (expired) {
+      expiredPrevious.push(name);
+    } else {
+      survivingPrevious.push(name);
+    }
+  }
+
+  const reachable = new Set<string>();
+  const markPointerFile = (pointerName: string): string | null => {
+    const full = join(input.directory, pointerName);
+    if (!existsSync(full)) {
+      return pointerName === "current.bin" ? null : `missing-pointer:${pointerName}`;
+    }
+    reachable.add(pointerName);
+    const env = decodeContinuationFileSync(full) as JournalEnvelope | null;
+    if (!env || env.version !== 2) {
+      return `corrupt-pointer:${pointerName}`;
+    }
+    const ptr = env.pointer;
+    if (ptr === null) return null;
+    if (!ptr || ptr.version !== 2 || !ptr.baseline?.file) {
+      return `invalid-pointer:${pointerName}`;
+    }
+    if (!existsSync(join(input.directory, ptr.baseline.file))) {
+      return `missing-baseline:${ptr.baseline.file}`;
+    }
+    reachable.add(ptr.baseline.file);
+    if (ptr.baseline.historical?.file) {
+      if (!existsSync(join(input.directory, ptr.baseline.historical.file))) {
+        return `missing-historical:${ptr.baseline.historical.file}`;
+      }
+      reachable.add(ptr.baseline.historical.file);
+    }
+    let head = ptr.head;
+    const seen = new Set<string>();
+    while (head?.file) {
+      if (seen.has(head.file)) {
+        return `delta-cycle:${head.file}`;
+      }
+      seen.add(head.file);
+      reachable.add(head.file);
+      const deltaFull = join(input.directory, head.file);
+      if (!existsSync(deltaFull)) {
+        return `missing-delta:${head.file}`;
+      }
+      const rec = decodeContinuationFileSync(deltaFull);
+      if (!rec) {
+        return `corrupt-delta:${head.file}`;
+      }
+      head = rec.previous ?? null;
+    }
+    return null;
+  };
+
+  const curErr = markPointerFile("current.bin");
+  if (curErr !== null) {
+    return { deletedPrevious: [], deletedOrphans: [], reachableCount: 0, abortedReason: curErr };
+  }
+  for (const prev of survivingPrevious) {
+    const prevErr = markPointerFile(prev);
+    if (prevErr !== null) {
+      return { deletedPrevious: [], deletedOrphans: [], reachableCount: 0, abortedReason: prevErr };
+    }
+  }
+
+  const deletedPrevious: string[] = [];
+  for (const name of expiredPrevious) {
+    const full = join(input.directory, name);
+    await unlink(full).catch((err) => { if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err; });
+    deletedPrevious.push(name);
+  }
+
+  const deletedOrphans: string[] = [];
+  for (const name of entries) {
+    if (!/^(?:baseline|seed|historical|delta)-[a-zA-Z0-9.-]+\.bin$/.test(name)) continue;
+    if (reachable.has(name)) continue;
+    const full = join(input.directory, name);
+    try {
+      const st = await lstat(full);
+      if (!st.isFile() || st.isSymbolicLink()) continue;
+      if (st.mtimeMs < cutoffMs) {
+        await unlink(full).catch((err) => { if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err; });
+        deletedOrphans.push(name);
+      }
+    } catch {
+      // Ignore vanished file.
+    }
+  }
+  return { deletedPrevious, deletedOrphans, reachableCount: reachable.size };
+}
+
+/** Enumerate `current.bin` and all valid `previous-*.bin` epochs in a continuation directory. */
+export function listContinuationEpochs(directory: string): ContinuationEpochSummary[] {
+  if (!existsSync(directory)) return [];
+  const names = readdirSync(directory).filter(
+    (name) => name === "current.bin" || /^previous-[a-zA-Z0-9-]+\.bin$/.test(name),
+  );
+  const out: ContinuationEpochSummary[] = [];
+  for (const pointerFile of names) {
+    const full = join(directory, pointerFile);
+    try {
+      const st = lstatSync(full);
+      if (!st.isFile() || st.isSymbolicLink()) continue;
+    } catch {
+      continue;
+    }
+    const env = decodeContinuationFileSync(full) as JournalEnvelope | null;
+    const ptr = env?.pointer;
+    if (!env || env.version !== 2 || !ptr || ptr.version !== 2 || !ptr.baseline?.file) continue;
+    let baselineBlock = env.meta?.baselineBlock;
+    let headBlock = env.meta?.headBlock;
+    if (!Number.isSafeInteger(baselineBlock)) {
+      const base = decodeContinuationFileSync(join(directory, ptr.baseline.file));
+      baselineBlock =
+        base?.pricing?.pricing?.effectiveMids?.source?.number ??
+        base?.pricing?.pricing?.sourceBlock ??
+        base?.pricing?.raw?.sourceBlock;
+    }
+    if (!Number.isSafeInteger(headBlock)) {
+      if (ptr.head?.file) {
+        const headRec = decodeContinuationFileSync(join(directory, ptr.head.file));
+        headBlock = headRec?.delta?.source?.number ?? baselineBlock;
+      } else {
+        headBlock = baselineBlock;
+      }
+    }
+    if (!Number.isSafeInteger(baselineBlock) || !Number.isSafeInteger(headBlock)) continue;
+    out.push({
+      pointerFile,
+      identity: ptr.identity,
+      baselineFile: ptr.baseline.file,
+      headFile: ptr.head?.file ?? null,
+      headSequence: ptr.head?.sequence ?? 0,
+      baselineBlock: baselineBlock as number,
+      headBlock: headBlock as number,
+      readyDir: env.meta?.readyDir ?? null,
+      readyFromBlock: env.meta?.readyFromBlock ?? null,
+      readyToBlock: env.meta?.readyToBlock ?? null,
+      rotatedAtMs: env.meta?.rotatedAtMs ?? null,
+    });
+  }
+  out.sort((a, b) => {
+    if (a.pointerFile === "current.bin" && b.pointerFile !== "current.bin") return -1;
+    if (b.pointerFile === "current.bin" && a.pointerFile !== "current.bin") return 1;
+    return b.headBlock - a.headBlock || b.baselineBlock - a.baselineBlock;
+  });
+  return out;
 }
 
 /** Startup-only reconstruction. Mutates exclusively decoded data; never clones
@@ -703,12 +1220,22 @@ export class LivePricingContinuationWriter {
     store: LivePricingContinuationStore; coordinator: StrictCurrentRuntimeCoordinator;
     amounts: BlockScanAmountReference; startup: Pick<StartupExecutionPreflight, "exportContinuation" | "takeContinuationDelta">;
     simRejects: BlockScanSimRejectCache; restored?: boolean;
+    edgePricingDigests?: ReadonlyMap<string, string>;
+    baselineMeta?: Partial<Omit<ContinuationEpochMeta, "baselineBlock" | "headBlock" | "rotatedAtMs">>;
+    rotateOnFirstBaseline?: {
+      readonly prevMeta?: Partial<ContinuationEpochMeta>;
+      readonly nextMeta?: Partial<Omit<ContinuationEpochMeta, "baselineBlock" | "headBlock" | "rotatedAtMs">>;
+      readonly retainBlocks?: number;
+      readonly graceMs?: number;
+    };
     onEvent: (event: Record<string, unknown>) => void;
   }) {
     if (input.restored) {
       const current = input.coordinator.continuationPricing();
       this.previous = current.pricing; this.raw = current.raw;
       assert(this.previous?.effectiveMids?.complete && this.raw, "restored journal requires installed pricing");
+      input.amounts.startContinuationTracking();
+    } else if (input.rotateOnFirstBaseline) {
       input.amounts.startContinuationTracking();
     }
   }
@@ -740,11 +1267,32 @@ export class LivePricingContinuationWriter {
       const disabled = this.input.coordinator.takeContinuationDisabled();
       const reopenedDisabled = this.input.coordinator.takeContinuationReopenedDisabled?.() ?? [];
       let write: () => Promise<unknown>, kind: string;
+      let extraEvent: Record<string, unknown> | undefined;
       if (!this.previous) {
-        const baseline: LivePricingContinuation = { version: 1, identity: this.input.store.identity,
-          pricing: this.input.coordinator.exportHistoricalBaseline(), amounts: this.input.amounts.exportHistoricalBaseline(),
-          startup: this.input.startup.exportContinuation(), simRejects: this.input.simRejects.exportContinuation() };
-        write = () => this.input.store.write(baseline); kind = "baseline";
+        const baseline: LivePricingContinuation = {
+          version: 1,
+          identity: this.input.store.identity,
+          pricing: this.input.coordinator.exportHistoricalBaseline(),
+          amounts: this.input.amounts.exportHistoricalBaseline(),
+          startup: this.input.startup.exportContinuation(),
+          simRejects: this.input.simRejects.exportContinuation(),
+          ...(this.input.edgePricingDigests ? { edgePricingDigests: new Map(this.input.edgePricingDigests) } : {}),
+        };
+        if (this.input.rotateOnFirstBaseline) {
+          const rot = this.input.rotateOnFirstBaseline;
+          write = async () => {
+            const res = await this.input.store.rotateReconciledBaseline(baseline, rot);
+            extraEvent = {
+              archivedPointer: res.archivedPointer,
+              deletedPrevious: res.deletedPrevious.length,
+              deletedOrphans: res.deletedOrphans.length,
+            };
+          };
+          kind = "baseline-rotated";
+        } else {
+          write = () => this.input.store.write(baseline, this.input.baselineMeta);
+          kind = "baseline";
+        }
       } else {
         const effective = pricing === this.previous ? null : exportEffectiveMidReplayDelta(pricing.effectiveMids, this.previous.effectiveMids!);
         if (!effective && !disabled.length && !reopenedDisabled.length && !startup.reset && !startup.rows.length && !simRejects.reset &&
@@ -764,6 +1312,7 @@ export class LivePricingContinuationWriter {
         const start = performance.now();
         const bytes = await write();
         this.input.onEvent({ phase: "saved", kind, sourceBlock, captureMs, wallMs: performance.now() - start,
+          ...(extraEvent ?? {}),
           ...(typeof bytes === "number" ? { bytes } : {}) });
       }).catch(error => this.fail(error)).finally(() => { this.queued--; });
     } catch (error) { this.fail(error); }

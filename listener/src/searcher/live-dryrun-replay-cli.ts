@@ -209,17 +209,30 @@ async function seedIsolatedStateDir(input: {
   }
 
   if (effectiveBlock === undefined) {
+    const metaBase = current?.meta?.baselineBlock;
     const canUseHint =
       input.hintedBaselineBlock !== undefined &&
       Number.isSafeInteger(input.hintedBaselineBlock) &&
       input.hintedBaselineBlock > 0 &&
       input.hintedBaselineBlock <= input.anchorBlock;
-    const baselineBlock: number = canUseHint
+    let baselineBlock: number | undefined = canUseHint
       ? input.hintedBaselineBlock!
-      : decodeSignedContinuationFile(join(srcCont, pointer.baseline.file)).value?.pricing?.pricing
-          ?.effectiveMids?.source?.number;
+      : Number.isSafeInteger(metaBase) && metaBase > 0
+        ? metaBase
+        : undefined;
+    if (baselineBlock === undefined) {
+      if (typeof pointer.baseline.historical?.file === "string") {
+        const histObj = deserialize(readFileSync(join(srcCont, pointer.baseline.historical.file)));
+        baselineBlock =
+          histObj?.pricing?.pricing?.effectiveMids?.source?.number ??
+          histObj?.pricing?.pricing?.sourceBlock;
+      } else {
+        baselineBlock = decodeSignedContinuationFile(join(srcCont, pointer.baseline.file)).value
+          ?.pricing?.pricing?.effectiveMids?.source?.number;
+      }
+    }
     assert(
-      Number.isSafeInteger(baselineBlock) && baselineBlock <= input.anchorBlock,
+      Number.isSafeInteger(baselineBlock) && baselineBlock! <= input.anchorBlock,
       `Seed continuation baseline block ${baselineBlock} is ahead of warm anchor ${input.anchorBlock}`,
     );
     effectiveBlock = baselineBlock;
@@ -283,11 +296,26 @@ export function resolveContinuationHeadBlock(continuationDir: string): Continuat
   const pointer = current.pointer;
   const baselinePath = join(continuationDir, pointer.baseline.file);
   if (!existsSync(baselinePath)) return null;
-  const baselineData = decodeSignedContinuationFile(baselinePath).value;
-  const baselineBlock = baselineData?.pricing?.pricing?.effectiveMids?.source?.number;
+  let baselineBlock: number | undefined = Number.isSafeInteger(current?.meta?.baselineBlock)
+    ? current.meta.baselineBlock
+    : undefined;
+  if (baselineBlock === undefined) {
+    if (typeof pointer.baseline.historical?.file === "string") {
+      const histPath = join(continuationDir, pointer.baseline.historical.file);
+      if (!existsSync(histPath)) return null;
+      const histObj = deserialize(readFileSync(histPath));
+      baselineBlock =
+        histObj?.pricing?.pricing?.effectiveMids?.source?.number ??
+        histObj?.pricing?.pricing?.sourceBlock;
+    } else {
+      const baselineData = decodeSignedContinuationFile(baselinePath).value;
+      baselineBlock = baselineData?.pricing?.pricing?.effectiveMids?.source?.number;
+    }
+  }
   if (!Number.isSafeInteger(baselineBlock)) return null;
+  const resolvedBaselineBlock = baselineBlock!;
 
-  let headBlock: number = baselineBlock;
+  let headBlock: number = resolvedBaselineBlock;
   if (pointer.head?.file) {
     const headPath = join(continuationDir, pointer.head.file);
     if (!existsSync(headPath)) return null;
@@ -302,7 +330,7 @@ export function resolveContinuationHeadBlock(continuationDir: string): Continuat
   return {
     identity: String(pointer.identity ?? current.identity ?? ""),
     baselineDigest: String(pointer.baseline.digest ?? ""),
-    baselineBlock,
+    baselineBlock: resolvedBaselineBlock,
     headBlock,
   };
 }
@@ -1266,7 +1294,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       selectShadowArbitrageWinner,
       triageCompetitorTx,
     },
-    { inspectStaticRouteCoverage },
+    { computeLiveEngineIdentity, inspectStaticRouteCoverage },
     {
       DEFAULT_REPLAY_RUNS_ROOT,
       DEFAULT_SHARED_READY_7200_ROOT,
@@ -1275,11 +1303,18 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       loadSharedReady7200Pool,
       planMinimalReadyWindows,
       selectReadyFromPool,
+      verifyReadyPackage,
+    },
+    {
+      exportAndUnpackLiveSnapshot,
+      probeLiveSnapshotEpochs,
+      selectBestLiveEpoch,
     },
   ] = await Promise.all([
     import("./competitor-triage.js"),
     import("./runtime/live-blockscan-runtime.js"),
     import("./runtime/sql-ready-builder.js"),
+    import("./runtime/live-snapshot-client.js"),
   ]);
 
   const readyPoolDir =
@@ -1320,22 +1355,27 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       fromBlock: pkg.fromBlock,
       toBlock: pkg.toBlock,
     }));
+    const liveReadyByBlock = new Map<number, ReadyPoolEntry>();
+    let extraReadyMeta: { readonly inputPath: string; readonly fromBlock: number; readonly toBlock: number } | null = null;
     if (extraReadyDir) {
       const inputPath = join(extraReadyDir, "sql-live-input.json");
       if (existsSync(inputPath)) {
         const meta = await inspectStaticRouteCoverage({ readyInputPath: inputPath, legs: [] });
-        if (
-          meta.readyFromBlock !== null &&
-          meta.readyToBlock !== null &&
-          !readyPool.some((p) => resolve(p.readyDir) === resolve(extraReadyDir))
-        ) {
-          readyPool.push({
-            readyDir: extraReadyDir,
+        if (meta.readyFromBlock !== null && meta.readyToBlock !== null) {
+          extraReadyMeta = {
             inputPath,
             fromBlock: meta.readyFromBlock,
             toBlock: meta.readyToBlock,
-            ...(extraSeedStateDir ? { seedStateDir: extraSeedStateDir } : {}),
-          });
+          };
+          if (!readyPool.some((p) => resolve(p.readyDir) === resolve(extraReadyDir))) {
+            readyPool.push({
+              readyDir: extraReadyDir,
+              inputPath,
+              fromBlock: meta.readyFromBlock,
+              toBlock: meta.readyToBlock,
+              ...(extraSeedStateDir ? { seedStateDir: extraSeedStateDir } : {}),
+            });
+          }
         }
       }
     }
@@ -1343,6 +1383,9 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
     const resolveReadyForTx = async (
       txBlock: number,
     ): Promise<{ readonly status: TxReadyResolutionStatus; readonly pkg: ReadyPoolEntry | null }> => {
+      const liveHit = liveReadyByBlock.get(txBlock);
+      if (liveHit) return { status: "COVERED", pkg: liveHit };
+
       const hit = selectReadyFromPool(readyPool, txBlock, {
         strictCutoff,
         windowBlocks: readyWindowBlocks,
@@ -1374,8 +1417,150 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
     const parquetBounds = await getParquetBounds();
     const blockCache: BlockRpcCache = new Map();
 
-    const ensureReadyPoolWindowsForBlocks = async (targetBlocks: readonly number[]) => {
-      const plannedWindows = planMinimalReadyWindows(targetBlocks, readyPool, {
+    const ensureReadyPoolWindowsForBlocks = async (
+      targetBlocks: readonly number[],
+      opts: { readonly isBackrunOnly?: boolean } = {},
+    ) => {
+      let remainingBlocks: number[] = [...targetBlocks];
+      if (!noSharedLiveState && extraSeedStateDir === undefined && targetBlocks.length > 0) {
+        const liveProbe = await probeLiveSnapshotEpochs();
+        if (liveProbe.available && liveProbe.epochs.length > 0) {
+          const probeEnv: NodeJS.ProcessEnv = { ...process.env };
+          applyReplayStartupEnvFromPackage({
+            env: probeEnv,
+            botvmAddress,
+            botvmOwner,
+            codeOverride,
+            profitMode,
+            wethInput,
+            isPrefixReplay: false,
+            maxHops: maxHopsRaw !== undefined ? Number(maxHopsRaw) : undefined,
+            venuesRoot: join(listenerRoot, "src/searcher/venues/selector-native"),
+            acceptanceRoot:
+              process.env.SEARCHER_PROTOCOL_ACCEPTANCE_ROOT ?? DEFAULT_PROTOCOL_ACCEPTANCE_ROOT,
+            disabledSelectors,
+            startupRevertFilter: "0",
+          });
+          const expectedEngineIdentity = await computeLiveEngineIdentity({
+            env: probeEnv,
+            botvmAddress,
+            walletAddress: botvmOwner,
+            readExecutorCode:
+              codeOverride === "0"
+                ? async () => {
+                    const resp = await postJsonRpc(rpcUrl, {
+                      jsonrpc: "2.0",
+                      id: 1,
+                      method: "eth_getCode",
+                      params: [botvmAddress, "latest"],
+                    });
+                    assert(typeof resp?.result === "string", "eth_getCode failed");
+                    return resp.result;
+                  }
+                : undefined,
+          });
+
+          const uniqueBlocks = [...new Set(targetBlocks)].sort((a, b) => a - b);
+          const matchedByPointer = new Map<
+            string,
+            { readonly blocks: number[]; maxAnchorBlock: number }
+          >();
+          const fallbackReasons = new Map<string, number>();
+
+          for (const blk of uniqueBlocks) {
+            const primaryAnchor = opts.isBackrunOnly ? blk - 1 : blk - 2;
+            const sel = selectBestLiveEpoch(liveProbe.epochs, {
+              expectedEngineIdentity,
+              txBlock: blk,
+              anchorBlock: primaryAnchor,
+              hasExplicitReadyDir: Boolean(extraReadyDir && extraReadyMeta),
+              strictCutoff,
+            });
+            if (sel.matched) {
+              const cur = matchedByPointer.get(sel.matched.pointerFile) ?? {
+                blocks: [],
+                maxAnchorBlock: primaryAnchor,
+              };
+              cur.blocks.push(blk);
+              if (primaryAnchor > cur.maxAnchorBlock) cur.maxAnchorBlock = primaryAnchor;
+              matchedByPointer.set(sel.matched.pointerFile, cur);
+            } else {
+              fallbackReasons.set(sel.reason, (fallbackReasons.get(sel.reason) ?? 0) + 1);
+            }
+          }
+
+          if (matchedByPointer.size > 0) {
+            const matchedBlockSet = new Set<number>();
+            for (const [pointerFile, group] of matchedByPointer.entries()) {
+              const pointerSlug = pointerFile.replace(/[^a-zA-Z0-9._-]/g, "_");
+              const exportTargetDir = join(outDir, "live-snapshots", pointerSlug);
+              try {
+                const unpacked = await exportAndUnpackLiveSnapshot({
+                  pointerFile,
+                  anchorBlock: group.maxAnchorBlock,
+                  includeReady: !(extraReadyDir && extraReadyMeta),
+                  targetDir: exportTargetDir,
+                });
+                let pkgEntry: ReadyPoolEntry;
+                if (extraReadyDir && extraReadyMeta) {
+                  pkgEntry = {
+                    readyDir: extraReadyDir,
+                    inputPath: extraReadyMeta.inputPath,
+                    fromBlock: extraReadyMeta.fromBlock,
+                    toBlock: extraReadyMeta.toBlock,
+                    seedStateDir: unpacked.stateDir,
+                  };
+                } else {
+                  assert(unpacked.readyDir !== null, `live snapshot ${pointerFile} missing ready/`);
+                  const verified = await verifyReadyPackage(unpacked.readyDir);
+                  pkgEntry = {
+                    readyDir: unpacked.readyDir,
+                    inputPath: verified.inputPath,
+                    fromBlock: verified.fromBlock,
+                    toBlock: verified.toBlock,
+                    seedStateDir: unpacked.stateDir,
+                  };
+                }
+                for (const blk of group.blocks) {
+                  liveReadyByBlock.set(blk, pkgEntry);
+                  matchedBlockSet.add(blk);
+                }
+              } catch (exportErr) {
+                console.warn(
+                  `[searcher/replay-live] ${JSON.stringify({
+                    phase: "live-snapshot-export-fallback",
+                    pointerFile,
+                    reason: redactSecrets(
+                      exportErr instanceof Error ? exportErr.message : String(exportErr),
+                      rpcUrl,
+                    ),
+                  })}`,
+                );
+              }
+            }
+            remainingBlocks = targetBlocks.filter((b) => !matchedBlockSet.has(b));
+          }
+
+          console.log(
+            `[searcher/replay-live] ${JSON.stringify({
+              phase: "live-snapshot-batch-plan",
+              epochsProbed: liveProbe.epochs.length,
+              matchedBlocks: uniqueBlocks.length - new Set(remainingBlocks).size,
+              fallbackBlocks: new Set(remainingBlocks).size,
+              fallbackReasons: Object.fromEntries(fallbackReasons),
+            })}`,
+          );
+        } else if (liveProbe.error) {
+          console.log(
+            `[searcher/replay-live] ${JSON.stringify({
+              phase: "live-snapshot-unavailable",
+              reason: redactSecrets(liveProbe.error, rpcUrl),
+            })}`,
+          );
+        }
+      }
+
+      const plannedWindows = planMinimalReadyWindows(remainingBlocks, readyPool, {
         windowBlocks: readyWindowBlocks,
         strictCutoff,
         minFromBlock: parquetBounds?.fromBlock,
@@ -1693,7 +1878,9 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
           `mode=${strictCutoff ? "strict-cutoff" : "forward-causal"} noReplay=${noReplay}`,
       );
 
-      const plannedWindows = await ensureReadyPoolWindowsForBlocks(minedVictimBlocks);
+      const plannedWindows = await ensureReadyPoolWindowsForBlocks(minedVictimBlocks, {
+        isBackrunOnly: true,
+      });
       const victimReadyResolutions: Array<{
         readonly status: TxReadyResolutionStatus;
         readonly pkg: ReadyPoolEntry | null;
@@ -2613,8 +2800,14 @@ async function main(): Promise<void> {
     {
       assembleLiveBlockScanRuntime,
       assertIsolatedRuntimeDirs,
+      computeLiveEngineIdentity,
       resolveBlockScanAtomicPolicy,
       serializeBigIntJson,
+    },
+    {
+      exportAndUnpackLiveSnapshot,
+      probeLiveSnapshotEpochs,
+      selectBestLiveEpoch,
     },
   ] = await Promise.all([
     import("ethers"),
@@ -2633,6 +2826,7 @@ async function main(): Promise<void> {
     import("./venues/selector-program-bindings.js"),
     import("./runtime/sql-ready-builder.js"),
     import("./runtime/live-blockscan-runtime.js"),
+    import("./runtime/live-snapshot-client.js"),
   ]);
 
   assertFamilyActivationEnvironment(PRODUCTION_FAMILY_ACTIVATIONS, process.env);
@@ -2835,8 +3029,109 @@ async function main(): Promise<void> {
         ? parseSafeBlock(values["ready-window-blocks"], "--ready-window-blocks", 100)
         : SHARED_READY_WINDOW_BLOCKS;
     let sharedReadySourceDir: string | undefined;
+    let liveReadySourceDir: string | undefined;
+    let liveSeedStateDir: string | undefined;
 
-    // Stage 1 (SQL Module): Import or reuse/build a shared 7,200-block Ready package inside <runDir>/ready/package.
+    const canAutoProbeLiveSnapshot =
+      !warmOnly &&
+      values["no-shared-live-state"] !== true &&
+      seedStateDir === undefined &&
+      values["shared-live-state-dir"] === undefined &&
+      values["window-file"] === undefined &&
+      values["from-block"] === undefined &&
+      values["to-block"] === undefined;
+
+    if (canAutoProbeLiveSnapshot) {
+      const liveProbe = await probeLiveSnapshotEpochs();
+      if (liveProbe.available && liveProbe.epochs.length > 0) {
+        const expectedEngineIdentity = await computeLiveEngineIdentity({
+          env: process.env,
+          botvmAddress,
+          walletAddress: botvmOwner,
+          readExecutorCode:
+            codeOverride === "0"
+              ? async () => {
+                  const resp = await postJsonRpc(upstreamRpcUrl, {
+                    jsonrpc: "2.0",
+                    id: 1,
+                    method: "eth_getCode",
+                    params: [botvmAddress, `0x${anchorBlock.toString(16)}`],
+                  });
+                  assert(typeof resp?.result === "string", "eth_getCode failed");
+                  return resp.result;
+                }
+              : undefined,
+        });
+        const sel = selectBestLiveEpoch(liveProbe.epochs, {
+          expectedEngineIdentity,
+          txBlock: targetBlock,
+          anchorBlock,
+          hasExplicitReadyDir: Boolean(values["ready-dir"]),
+          strictCutoff,
+        });
+        if (sel.matched) {
+          try {
+            const unpacked = await exportAndUnpackLiveSnapshot({
+              pointerFile: sel.matched.pointerFile,
+              anchorBlock,
+              includeReady: !values["ready-dir"],
+              targetDir: join(runDir, "live-snapshot"),
+            });
+            if (existsSync(unpacked.staticBindingsDir)) {
+              await cp(unpacked.staticBindingsDir, staticBindingsDir, { recursive: true, force: true });
+            }
+            liveSeedStateDir = unpacked.stateDir;
+            if (!values["ready-dir"] && unpacked.readyDir) {
+              liveReadySourceDir = unpacked.readyDir;
+            }
+            console.log(
+              `[searcher/replay-live] ${JSON.stringify({
+                phase: "live-snapshot-hit",
+                pointerFile: sel.matched.pointerFile,
+                targetBlock,
+                anchorBlock,
+                baselineBlock: sel.matched.baselineBlock,
+                selectedHeadBlock: unpacked.manifest.selectedHeadBlock,
+                catchupBlocks: Math.max(0, anchorBlock - unpacked.manifest.selectedHeadBlock),
+                counterfactualExplicitReady: Boolean(values["ready-dir"]),
+              })}`,
+            );
+          } catch (exportErr) {
+            console.warn(
+              `[searcher/replay-live] ${JSON.stringify({
+                phase: "live-snapshot-export-fallback",
+                pointerFile: sel.matched.pointerFile,
+                reason: redactSecrets(
+                  exportErr instanceof Error ? exportErr.message : String(exportErr),
+                  upstreamRpcUrl,
+                ),
+              })}`,
+            );
+          }
+        } else {
+          console.log(
+            `[searcher/replay-live] ${JSON.stringify({
+              phase: "live-snapshot-fallback",
+              reason: sel.reason,
+              targetBlock,
+              anchorBlock,
+              epochsProbed: liveProbe.epochs.length,
+              l0MatchedCount: sel.l0MatchedCount,
+              rangeMatchedCount: sel.rangeMatchedCount,
+            })}`,
+          );
+        }
+      } else if (liveProbe.error) {
+        console.log(
+          `[searcher/replay-live] ${JSON.stringify({
+            phase: "live-snapshot-unavailable",
+            reason: redactSecrets(liveProbe.error, upstreamRpcUrl),
+          })}`,
+        );
+      }
+    }
+
+    // Stage 1 (SQL Module): Import Live snapshot Ready, explicit --ready-dir, or reuse/build a shared 7,200-block Ready package inside <runDir>/ready/package.
     const readyRef = values["ready-dir"]
       ? await (async () => {
           const absReadyDir = resolve(values["ready-dir"]!);
@@ -2851,7 +3146,14 @@ async function main(): Promise<void> {
             strictMaxToBlock,
           });
         })()
-      : values["window-file"]
+      : liveReadySourceDir !== undefined
+        ? await importReadyPackageToIsolatedDir({
+            sourceReadyDir: liveReadySourceDir,
+            targetReadyRoot: dirs.readyDir,
+            subDirName: "package",
+            strictMaxToBlock,
+          })
+        : values["window-file"]
         ? await buildSqlReadyPackage({
             window: JSON.parse(readFileSync(resolve(values["window-file"]), "utf8")),
             outReadyRoot: dirs.readyDir,
@@ -2941,16 +3243,17 @@ async function main(): Promise<void> {
             });
           })();
 
+  const effectiveSeedStateDir = seedStateDir ?? liveSeedStateDir;
   const explicitSharedLiveStateDir =
     values["shared-live-state-dir"] !== undefined
       ? resolve(values["shared-live-state-dir"])
       : undefined;
   const sharedLiveStateDir =
-    values["no-shared-live-state"] === true
+    values["no-shared-live-state"] === true || liveSeedStateDir !== undefined
       ? undefined
       : explicitSharedLiveStateDir !== undefined
         ? explicitSharedLiveStateDir
-        : seedStateDir === undefined && sharedReadySourceDir !== undefined
+        : effectiveSeedStateDir === undefined && sharedReadySourceDir !== undefined
           ? join(sharedReadySourceDir, "live-state")
           : undefined;
   const baseAnchor = strictCutoff
@@ -3031,9 +3334,9 @@ async function main(): Promise<void> {
 
   const prepareContinuationSeedState = async (): Promise<void> => {
     seededStateInfo = { seededContinuation: false };
-    if (seedStateDir !== undefined) {
+    if (effectiveSeedStateDir !== undefined) {
       seededStateInfo = await seedIsolatedStateDir({
-        sourceStateDir: seedStateDir,
+        sourceStateDir: effectiveSeedStateDir,
         targetStateDir: stateDir,
         targetContinuationDir: continuationDir,
         anchorBlock,
@@ -3259,9 +3562,6 @@ async function main(): Promise<void> {
         runtimeAbort = new AbortController();
         const discoveryAnchor = resolveDiscoveryAnchorBlock();
         process.env.SEARCHER_DISCOVERY_TO_BLOCK = String(discoveryAnchor);
-        const useAcceptanceIncrementalResume =
-          seededStateInfo.seededContinuation &&
-          (refreshSelectors.size > 0 || seedStateDir !== undefined || sharedLiveStateDir === undefined);
         try {
           runtime = await assembleLiveBlockScanRuntime({
             env: process.env,
@@ -3285,12 +3585,8 @@ async function main(): Promise<void> {
             allowDiscoveryWindowAfterAnchor: !strictCutoff,
             historicalReadOnly: true,
             dryRunRecordOnly: true,
-            ...(useAcceptanceIncrementalResume
-              ? {
-                  acceptanceIncrementalResume: {
-                    changedSelectors: refreshSelectors,
-                  },
-                }
+            ...(refreshSelectors.size > 0
+              ? { forceRefreshSelectors: refreshSelectors }
               : {}),
           });
 
@@ -3302,7 +3598,7 @@ async function main(): Promise<void> {
           const canRebuildSharedContinuation =
             contAttempt === 1 &&
             sharedLiveStateDir !== undefined &&
-            seedStateDir === undefined &&
+            effectiveSeedStateDir === undefined &&
             seededStateInfo.seededContinuation &&
             /no matching continuation for these SQL tables|live continuation is incompatible|live continuation anchor reorged|Seed continuation baseline block/i.test(
               warmMsg,

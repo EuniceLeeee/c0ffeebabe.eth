@@ -1,0 +1,33 @@
+{
+  "format": "selector-execution-template/v1",
+  "selector": "0xbc25cf77",
+  "signature": "function skim(address to)",
+  "domain": "claim",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_BC25CF77_ENABLED"
+  },
+  "meta": {
+    "label": "Uniswap V2 style skim surplus claim",
+    "description": "Collects positive ERC20 surplus above reserves via skim(executor) with zero input"
+  },
+  "targetSource": {
+    "kind": "ready-edge-pools",
+    "selectors": [
+      "0x022c0d9f"
+    ]
+  },
+  "state": {
+    "pool": "edge.poolAddress",
+    "assets": [
+      "edge.tokenOut"
+    ],
+    "watch": "pool-touch",
+    "on": [
+      "call-target",
+      "log-emitter",
+      "asset-transfer-endpoint"
+    ],
+    "unclassifiedWatch": "each-block"
+  }
+}

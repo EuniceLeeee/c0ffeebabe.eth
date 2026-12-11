@@ -43,6 +43,7 @@ import {
   startPublicMempoolBackrunTrigger,
 } from "./runtime/public-mempool-backrun-trigger.js";
 import { createBundleRouter, type BundleRouter } from "./execution/bundle-router.js";
+import { ContinuationMismatchError } from "./blockscan-live-continuation.js";
 import { liveExecutionSigner } from "./live-signer.js";
 import { SubmissionCoordinator } from "./execution/submission-coordinator.js";
 import { TemplatePlanner } from "./planner/planner.js";
@@ -985,6 +986,6 @@ async function readLatestBlockAnchor(
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main().catch((err) => {
     console.error(`[searcher/live] fatal: ${err instanceof Error ? err.message : String(err)}`);
-    process.exit(1);
+    process.exit(err instanceof ContinuationMismatchError ? err.exitCode : 1);
   });
 }

@@ -165,10 +165,10 @@ export interface ContinuationJournalInspection {
 }
 export function inspectLiveContinuationJournal(
   continuationDir: string,
-  handoffTable: {
+  handoffTable?: {
     readonly raw: { readonly number: number; readonly hash: string };
     readonly price: { readonly number: number; readonly hash: string; readonly generation: number; readonly identity: string };
-  },
+  } | null,
 ): ContinuationJournalInspection;
 export function resolveContinuationPinnedDiscoveryToBlock(continuationDir: string): number | null;
 export function seedBindingsCacheFromContinuation(

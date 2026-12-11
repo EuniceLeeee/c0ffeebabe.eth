@@ -397,14 +397,14 @@ export function resolveSealedPackageFamilyActivation({
       familyEnv[envKey] = environment[envKey];
       if (
         environment[envKey] === "1" &&
-        (def.domain === "swap" || def.domain === "protocol")
+        (def.domain === "swap" || def.domain === "protocol" || def.domain === "claim")
       ) {
         activeSelectors.push(selector);
       }
       continue;
     }
 
-    if (def.domain === "funding" || def.domain === "claim") {
+    if (def.domain === "funding") {
       familyEnv[envKey] = act?.enabled ? "1" : "0";
     } else if (def.domain === "credit") {
       familyEnv[envKey] = "0";
@@ -474,7 +474,7 @@ export function verifySealedPackageAcceptedFamilies({ releaseDir, activationDoc,
   const active = discoverAdaptedSelectorFamilies(venuesRoot, activationDoc.familyEnv).filter(
     (f) => f.enabled,
   );
-  assert(active.every((f) => f.domain === "swap" || f.domain === "protocol"));
+  assert(active.every((f) => f.domain === "swap" || f.domain === "protocol" || f.domain === "claim"));
   assert.deepEqual(
     active.map((f) => f.selector).sort(),
     [...activationDoc.activeSelectors].sort(),
@@ -599,33 +599,44 @@ export function decodeContinuationEnvelope(filePath, verifyChecksum = false) {
 }
 
 /**
- * Inspect a live-continuation journal directory against a sealed handoff receipt.
+ * Inspect a live-continuation journal directory, either against an optional sealed handoff receipt
+ * or dynamically (for `shared-live-journal` cross-Ready continuation).
  * Validates current.bin, baseline-*.bin, and the full hash-chained delta-*.bin tip.
  */
-export function inspectLiveContinuationJournal(continuationDir, handoffTable) {
-  assert(
-    handoffTable &&
+export function inspectLiveContinuationJournal(continuationDir, handoffTable = null) {
+  const hasHandoff = handoffTable !== null && handoffTable !== undefined;
+  if (hasHandoff) {
+    assert(
       typeof handoffTable.price?.identity === "string" &&
-      /^[a-f0-9]{64}$/.test(handoffTable.price.identity) &&
-      Number.isSafeInteger(handoffTable.raw?.number) &&
-      typeof handoffTable.raw?.hash === "string" &&
-      /^0x[a-f0-9]{64}$/i.test(handoffTable.raw.hash),
-    "valid handoffTable required to inspect continuation journal",
-  );
+        /^[a-f0-9]{64}$/.test(handoffTable.price.identity) &&
+        Number.isSafeInteger(handoffTable.raw?.number) &&
+        typeof handoffTable.raw?.hash === "string" &&
+        /^0x[a-f0-9]{64}$/i.test(handoffTable.raw.hash),
+      "valid handoffTable required to inspect continuation journal",
+    );
+  }
   const currentPath = join(continuationDir, "current.bin");
   if (!existsSync(continuationDir) || !existsSync(currentPath)) {
-    return { status: "needs-seed", tip: handoffTable.price, headSequence: 0 };
+    return hasHandoff
+      ? { status: "needs-seed", tip: handoffTable.price, headSequence: 0 }
+      : { status: "empty", tip: null, identity: null, baselineBlock: null, headSequence: 0 };
   }
   const cur = decodeContinuationEnvelope(currentPath, true);
   assert.equal(cur?.version, 2, "invalid current.bin envelope version");
   if (cur.pointer === null) {
-    return { status: "needs-seed", tip: handoffTable.price, headSequence: 0 };
+    return hasHandoff
+      ? { status: "needs-seed", tip: handoffTable.price, headSequence: 0 }
+      : { status: "empty", tip: null, identity: null, baselineBlock: null, headSequence: 0 };
   }
   const ptr = cur.pointer;
   assert(
-    ptr.version === 2 && ptr.identity === handoffTable.price.identity,
-    "continuation journal identity mismatch",
+    ptr.version === 2 && typeof ptr.identity === "string" && /^[a-f0-9]{64}$/.test(ptr.identity),
+    "invalid continuation journal pointer",
   );
+  if (hasHandoff) {
+    assert(ptr.identity === handoffTable.price.identity, "continuation journal identity mismatch");
+  }
+  const expectedIdentity = hasHandoff ? handoffTable.price.identity : ptr.identity;
   const baselineFile = ptr.baseline?.file;
   assert(
     typeof baselineFile === "string" && /^[a-zA-Z0-9.-]+$/.test(baselineFile),
@@ -640,21 +651,39 @@ export function inspectLiveContinuationJournal(continuationDir, handoffTable) {
       baselineBytes.subarray(0, 64).toString("utf8") === ptr.baseline.digest,
     `continuation baseline digest mismatch: ${baselineFile}`,
   );
-  const baseline = decodeContinuationEnvelope(baselinePath, true);
+  let baseline = decodeContinuationEnvelope(baselinePath, true);
+  if (ptr.baseline.historical) {
+    const histFile = ptr.baseline.historical.file;
+    assert(
+      typeof histFile === "string" && /^[a-zA-Z0-9.-]+$/.test(histFile),
+      "invalid historical continuation baseline filename",
+    );
+    const histPath = join(continuationDir, histFile);
+    assert(existsSync(histPath), `missing historical continuation baseline: ${histFile}`);
+    const histBytes = readFileSync(histPath);
+    assert.equal(
+      createHash("sha256").update(histBytes).digest("hex"),
+      ptr.baseline.historical.digest,
+      "historical continuation baseline checksum mismatch",
+    );
+    const histObj = deserialize(histBytes);
+    assert(histObj?.version === 1 && baseline?.version === 1, "historical baseline version mismatch");
+    baseline = { ...baseline, pricing: histObj.pricing };
+  }
   assert(
-    baseline?.version === 1 && baseline.identity === handoffTable.price.identity,
+    baseline?.version === 1 && baseline.identity === expectedIdentity,
     "continuation baseline identity mismatch",
   );
-  assert.equal(
-    baseline.pricing?.raw?.sourceBlock,
-    handoffTable.raw.number,
-    "continuation baseline raw sourceBlock mismatch",
+  const rawNumber = baseline.pricing?.raw?.sourceBlock;
+  const rawHash = baseline.pricing?.raw?.sourceBlockHash?.toLowerCase();
+  assert(
+    Number.isSafeInteger(rawNumber) && rawNumber > 0 && typeof rawHash === "string" && /^0x[a-f0-9]{64}$/.test(rawHash),
+    "invalid continuation baseline raw source",
   );
-  assert.equal(
-    baseline.pricing?.raw?.sourceBlockHash?.toLowerCase(),
-    handoffTable.raw.hash.toLowerCase(),
-    "continuation baseline raw sourceBlockHash mismatch",
-  );
+  if (hasHandoff) {
+    assert.equal(rawNumber, handoffTable.raw.number, "continuation baseline raw sourceBlock mismatch");
+    assert.equal(rawHash, handoffTable.raw.hash.toLowerCase(), "continuation baseline raw sourceBlockHash mismatch");
+  }
 
   const expectedBaselineDigest = createHash("sha256")
     .update(JSON.stringify(ptr.baseline))
@@ -685,7 +714,7 @@ export function inspectLiveContinuationJournal(continuationDir, handoffTable) {
     const rec = decodeContinuationEnvelope(deltaPath, true);
     assert(
       rec?.version === 2 &&
-        rec.identity === handoffTable.price.identity &&
+        rec.identity === expectedIdentity &&
         rec.sequence === head.sequence &&
         rec.baseline === expectedBaselineDigest,
       `corrupt continuation delta record: ${head.file}`,
@@ -705,10 +734,11 @@ export function inspectLiveContinuationJournal(continuationDir, handoffTable) {
     head = rec.previous;
   }
 
+  const baselineBlock = baseline.pricing?.pricing?.sourceBlock;
   const tip =
     ptr.head === null
       ? {
-          number: baseline.pricing?.pricing?.sourceBlock,
+          number: baselineBlock,
           hash: baseline.pricing?.pricing?.sourceBlockHash?.toLowerCase(),
           generation: baseline.pricing?.pricing?.generation,
         }
@@ -719,14 +749,21 @@ export function inspectLiveContinuationJournal(continuationDir, handoffTable) {
         };
   assert(
     Number.isSafeInteger(tip.number) &&
-      tip.number >= handoffTable.raw.number &&
+      tip.number >= rawNumber &&
       typeof tip.hash === "string" &&
       /^0x[a-f0-9]{64}$/.test(tip.hash) &&
       Number.isSafeInteger(tip.generation) &&
       tip.generation >= 1,
     "invalid continuation journal tip",
   );
-  return { status: "ready", tip, headSequence: ptr.head?.sequence ?? 0 };
+  return {
+    status: "ready",
+    identity: expectedIdentity,
+    baselineBlock,
+    raw: { number: rawNumber, hash: rawHash },
+    tip,
+    headSequence: ptr.head?.sequence ?? 0,
+  };
 }
 
 export function resolveContinuationPinnedDiscoveryToBlock(continuationDir) {
@@ -852,7 +889,7 @@ function extractFamilyEnvAndActiveCount(configObj, venueMetaList = null) {
   if (venueMetaList) {
     let activeSelectorCount = 0;
     for (const item of venueMetaList) {
-      if (item.domain === "funding" || item.domain === "claim") continue;
+      if (item.domain === "funding") continue;
       if (familyEnv[item.envKey] === "1") activeSelectorCount++;
     }
     return { familyEnv, activeFamilyCount: activeSelectorCount };

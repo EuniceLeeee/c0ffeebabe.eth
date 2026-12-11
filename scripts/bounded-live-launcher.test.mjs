@@ -7,9 +7,22 @@ import { Readable } from 'node:stream';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer } from 'node:http';
-import { RunWindow, makeRunConfig, parseArguments, permitModeForStrategy, receiveKey,
-  redactLauncherLine, resolveResumePrices, shaFile, classifyStopReason, failureEvidence,
-  readWalletBalance, verifyLaunchProtocolAcceptance } from './bounded-live-launcher.mjs';
+import {
+  EXIT_CONTINUATION_MISMATCH,
+  RunWindow,
+  classifyStopReason,
+  failureEvidence,
+  makeRunConfig,
+  parseArguments,
+  permitModeForStrategy,
+  readWalletBalance,
+  receiveKey,
+  redactLauncherLine,
+  resolveResumePrices,
+  shaFile,
+  verifyLaunchProtocolAcceptance,
+} from './bounded-live-launcher.mjs';
+import { SqlPublications } from './sql-live-policy.mjs';
 import { buildFreshBoundaryTestSource } from './package-manual-live-release.mjs';
 import { PRODUCTION_BOTVM_ADDRESS, PRODUCTION_BOTVM_CODE_HASH, PRODUCTION_BOTVM_OWNER } from './production-startup-package.mjs';
 import { computeFamilySemanticDigest, writeAcceptanceReceiptAtomic } from './protocol-acceptance-guard.mjs';
@@ -648,8 +661,143 @@ test('SQL-policy profile supports blockscan|backrun strategies, pin checks, and 
     /invalid release pin/,
   );
   assert.equal(resolveResumePrices({ priceSource: 'native-fresh' }, undefined), '0');
-  assert.equal(resolveResumePrices({ priceSource: 'continuation-handoff' }, undefined), '1');
   assert.throws(() => resolveResumePrices({ priceSource: 'native-fresh' }, '1'), /native-fresh release requires/);
+  assert.equal(EXIT_CONTINUATION_MISMATCH, 78);
+
+  // Test 7A: shared-live-journal auto-resumes when current.bin exists and forces cold start on --fresh-prices.
+  for (const parse of [parseArguments, parseClientArgs]) {
+    assert.equal(parse(['--check', '--fresh-prices']).freshPrices, true);
+    assert.equal(parse(['--check', '--fresh-prices']).resumePrices, '0');
+    assert.throws(() => parse(['--check', '--fresh-prices', '--resume-prices', '1']), /cannot combine/);
+    assert.throws(() => parse(['--stop', '--fresh-prices']));
+  }
+  const contFixture = mkdtempSync(join(tmpdir(), 'mev-shared-journal-'));
+  try {
+    assert.equal(resolveResumePrices({ priceSource: 'shared-live-journal' }, undefined, { continuationDir: contFixture }), '0');
+    writeFileSync(join(contFixture, 'current.bin'), 'placeholder', { mode: 0o600 });
+    assert.equal(resolveResumePrices({ priceSource: 'shared-live-journal' }, undefined, { continuationDir: contFixture }), '1');
+    assert.equal(resolveResumePrices({ priceSource: 'shared-live-journal' }, '0', { continuationDir: contFixture }), '0');
+    assert.equal(resolveResumePrices({ priceSource: 'shared-live-journal' }, undefined, { continuationDir: contFixture, freshPrices: true }), '0');
+  } finally {
+    rmSync(contFixture, { recursive: true, force: true });
+  }
+
+  // Test 7B: SqlPublications audits ready-reconciled exact set conservation -> restored -> catching-up-prices -> caught-up.
+  const now0 = 1_000_000;
+  const hPin = '0x' + 'aa'.repeat(32);
+  const hTip = '0x' + 'bb'.repeat(32);
+  const hHead = '0x' + 'cc'.repeat(32);
+  const l0Id = 'd'.repeat(64);
+  const makePub = () =>
+    new SqlPublications(
+      now0,
+      { rows: 100 },
+      { number: 90, hash: hPin },
+      {
+        resumePrices: '1',
+        expectedTip: { number: 100, hash: hTip, generation: 10 },
+        expectedIdentity: l0Id,
+      },
+    );
+  const feedStartupPrefix = (pub) => {
+    pub.observe('[searcher/live] mode=live-submit', now0 + 10);
+    pub.observe(`[searcher/sql-source-index] ${JSON.stringify({ rows: 100, processed: 100, sourceBlock: 90, identityReads: 0, candidateDirections: 95, unavailable: 5 })}`, now0 + 20);
+    pub.observe(`[searcher/sql-startup-intake] ${JSON.stringify({ rows: 100, sourceBlock: 90, identityMode: 'source-lazy-on-quote', sourceBound: 0, candidateDirections: 95, unavailable: 5 })}`, now0 + 30);
+    pub.observe(`[searcher/live] SQL input dispositions: ${JSON.stringify({ rows: 100, boundDirections: 0, trialDirections: 95, unavailableDirections: 5, identityReads: 0, privateRecipes: 0, fundingOffers: 10 })}`, now0 + 40);
+    pub.observe(`[searcher/live] strict startup coverage restored: cutoff=90:${hPin} sources=95`, now0 + 50);
+    pub.observe(`[searcher/live] SQL runtime catalog loaded: generation=90 cutoff=90 catalog_hash=${'f'.repeat(64)} instances=95 edges=95`, now0 + 60);
+  };
+
+  // Broken conservation equation MUST be rejected by SqlPublications!
+  const brokenPub = makePub();
+  feedStartupPrefix(brokenPub);
+  assert.throws(
+    () =>
+      brokenPub.observe(
+        `[searcher/live-continuation] ${JSON.stringify({
+          phase: 'ready-reconciled',
+          retainedBoundDirections: 80,
+          unboundFreshDirections: 10,
+          unsupportedDirections: 1, // 80 + 10 + 1 = 91 !== 95!
+          priorConsumedDirections: 90,
+          nextConsumedDirections: 95,
+          addedDirections: 7,
+          removedDirections: 2,
+        })}`,
+        now0 + 70,
+      ),
+    /ready-reconciled conservation/,
+  );
+
+  // Exact conservation + full reconciled lifecycle transitions cleanly to warm!
+  const okPub = makePub();
+  feedStartupPrefix(okPub);
+  okPub.observe(
+    `[searcher/live-continuation] ${JSON.stringify({
+      phase: 'ready-reconciled',
+      retainedBoundDirections: 80,
+      unboundFreshDirections: 15,
+      unsupportedDirections: 0,
+      priorConsumedDirections: 90,
+      nextConsumedDirections: 95,
+      addedDirections: 7,
+      removedDirections: 2,
+    })}`,
+    now0 + 70,
+  );
+  okPub.observe(
+    `[searcher/live-continuation] ${JSON.stringify({
+      phase: 'restored',
+      sourceBlock: 100,
+      sourceBlockHash: hTip,
+      observations: 80,
+      readyReconciled: true,
+      trading: false,
+      identity: l0Id,
+    })}`,
+    now0 + 80,
+  );
+  assert.equal(okPub.warm, undefined, 'must not mark warm before caught-up');
+  okPub.observe(
+    `[searcher/effective-mid] ${JSON.stringify({
+      complete: true,
+      sourceBlock: 102,
+      sourceBlockHash: hHead,
+      generation: 12,
+      quoted: 95,
+      directions: 95,
+      referenceWethInput: '20000000000000000',
+      cascadeAmountChanges: false,
+    })}`,
+    now0 + 90,
+  );
+  okPub.observe(
+    `[searcher/live-continuation] ${JSON.stringify({
+      phase: 'catching-up-prices',
+      trading: false,
+      startupSimulation: false,
+      from: 100,
+      to: 102,
+      head: 102,
+    })}`,
+    now0 + 100,
+  );
+  okPub.observe(
+    `[searcher/live-continuation] ${JSON.stringify({
+      phase: 'caught-up',
+      sourceBlock: 102,
+      head: 102,
+      nextHead: 'full-production-pipeline',
+    })}`,
+    now0 + 110,
+  );
+  assert.equal(okPub.warm?.sourceBlock, 102);
+
+  // Verify launcher maps Searcher exit code 78 to explicit fail-closed stop reason.
+  const launcherSrc = readFileSync(new URL('./bounded-live-launcher.mjs', import.meta.url), 'utf8');
+  assert.match(launcherSrc, /EXIT_CONTINUATION_MISMATCH\s*=\s*78/);
+  assert.match(launcherSrc, /continuation_mismatch_requires_fresh_prices/);
+
   assert.equal(permitModeForStrategy('blockscan'), 'standalone');
   assert.equal(permitModeForStrategy('backrun'), 'backrun');
 

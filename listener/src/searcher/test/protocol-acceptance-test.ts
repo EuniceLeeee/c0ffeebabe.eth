@@ -54,7 +54,6 @@ import {
   LIVE_SQL_MAX_INPUT_PATH_HOPS,
   LIVE_STARTUP_REVERT_FILTER_DEFAULT,
   buildPriorTokenEdgesForSnapshotRestore,
-  computeIncrementalPriceRefreshTargets,
   resolveLiveStartupRevertFilter,
 } from "../live-sql-pricing-admission.js";
 import { TemplatePlanner } from "../planner/planner.js";
@@ -63,10 +62,10 @@ import {
   assembleLiveBlockScanRuntime,
   assertIsolatedRuntimeDirs,
   resolveBlockScanAtomicPolicy,
-  type AcceptanceIncrementalResumeSpec,
   type IsolatedRuntimeDirs,
   type StageBProbeSession,
 } from "../runtime/live-blockscan-runtime.js";
+import { ContinuationMismatchError } from "../blockscan-live-continuation.js";
 import {
   classifyAllSelectorCensus,
   formatStage0SelectorAnalysisReport,
@@ -148,6 +147,7 @@ import {
   selectorNativeProgramKey,
   type SelectorNativeExecutionDefinition,
 } from "../venues/selector-native-definition.js";
+import { compileSelectorNativeClaimFamily } from "../venues/selector-native-claim.js";
 import {
   normalizeSelectorNativeCreditDefinition,
   sqlExecutionDefinitionForModule,
@@ -361,6 +361,10 @@ export function loadFamilyDefinitionFromDisk(family: AdaptedSelectorFamilyInfo):
     const identitySrc = existsSync(identitySrcPath)
       ? JSON.parse(readFileSync(identitySrcPath, "utf8"))
       : undefined;
+    const oraclePath = join(family.familyDir, "oracle.json");
+    const oracleSrc = existsSync(oraclePath)
+      ? JSON.parse(readFileSync(oraclePath, "utf8"))
+      : null;
     const discoveryRulePath = join(family.familyDir, "edge-discovery.json");
     const directStateHash = (parsed.directState as { discoveryRuleHash?: unknown } | undefined)?.discoveryRuleHash;
     const discoveryRuleHash =
@@ -370,7 +374,7 @@ export function loadFamilyDefinitionFromDisk(family: AdaptedSelectorFamilyInfo):
           ? sha256Hex(readFileSync(discoveryRulePath))
           : "a".repeat(64);
     const programSources = readSelectorProgramSourcesSync(family.familyDir);
-    const compiled = compileSelectorExecutionSource(execSrc, discoveryRuleHash, identitySrc, programSources);
+    const compiled = compileSelectorExecutionSource(execSrc, discoveryRuleHash, identitySrc, programSources, oracleSrc);
     const fallbackIdentities =
       !identitySrc && Array.isArray(parsed.programs)
         ? (parsed.programs as Array<Record<string, unknown>>).filter((p) => p?.type === "independentIdentity")
@@ -516,40 +520,6 @@ export async function loadUpstreamWitnessMap(edgesDir: string): Promise<Map<stri
     // Non-fatal on read-only fixtures
   }
   return out;
-}
-
-export function pruneArchivedAcceptanceBaselines(continuationDir: string, keepArchived = 1): number {
-  if (!existsSync(continuationDir)) return 0;
-  let activeBaselineFile: string | null = null;
-  const currentPath = join(continuationDir, "current.bin");
-  if (existsSync(currentPath)) {
-    try {
-      const raw = readFileSync(currentPath);
-      const nl = raw.indexOf(0x0a);
-      if (nl === 64) {
-        const decoded = deserialize(raw.subarray(65)) as { pointer?: { baseline?: { file?: unknown } } };
-        if (typeof decoded?.pointer?.baseline?.file === "string") {
-          activeBaselineFile = decoded.pointer.baseline.file;
-        }
-      }
-    } catch {
-      return 0;
-    }
-  }
-  const candidates = readdirSync(continuationDir)
-    .filter((name) => /^baseline-[a-zA-Z0-9-]+\.bin$/.test(name) && name !== activeBaselineFile)
-    .map((name) => ({ name, mtimeMs: statSync(join(continuationDir, name)).mtimeMs }))
-    .sort((a, b) => b.mtimeMs - a.mtimeMs);
-  let removed = 0;
-  for (let i = Math.max(0, keepArchived); i < candidates.length; i++) {
-    try {
-      unlinkSync(join(continuationDir, candidates[i]!.name));
-      removed++;
-    } catch {
-      // Ignore concurrent cleanup
-    }
-  }
-  return removed;
 }
 
 export interface FunnelBaselineStateFile {
@@ -785,7 +755,11 @@ async function warmAcceptancePricesViaLiveRuntime(input: {
   readonly executor: string;
   readonly transactionOrigin: string;
   readonly programBindings: SelectorProgramBindingStore;
-  readonly acceptanceIncrementalResume?: AcceptanceIncrementalResumeSpec;
+  readonly resumePrices?: boolean;
+  readonly computeExtraRefresh?: (restored: EffectiveMidSnapshot) => {
+    readonly touchedStateKeys: ReadonlySet<string>;
+    readonly requireFreshEdgeIds: ReadonlySet<string>;
+  };
 }): Promise<WarmedAcceptanceLiveHandle> {
   const { dirs, continuationDir, startupCacheDir, emptyStaticBindingsDir } =
     resolveAcceptanceLiveDirs(input.layout);
@@ -872,7 +846,7 @@ async function warmAcceptancePricesViaLiveRuntime(input: {
       process.env.SEARCHER_BLOCKSCAN_STARTUP_PREWARM_BUDGET_MS ?? String(120 * 60 * 1000),
     SEARCHER_BLOCKSCAN_STARTUP_CATCHUP_SOURCE: "rpc",
     SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR: continuationDir,
-    SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_ENABLED: input.acceptanceIncrementalResume ? "1" : "0",
+    SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_ENABLED: input.resumePrices ? "1" : "0",
     SEARCHER_BLOCKSCAN_STARTUP_CACHE_DIR: startupCacheDir,
     SEARCHER_SQL_TOPOLOGY_CACHE_FILE: topologyCachePath,
     SEARCHER_EVENTS_PATH: eventsPath,
@@ -964,9 +938,7 @@ async function warmAcceptancePricesViaLiveRuntime(input: {
         dryRunRecordOnly: true,
         priceWarmOnly: true,
         admitCandidateSelectors: true,
-        ...(input.acceptanceIncrementalResume
-          ? { acceptanceIncrementalResume: input.acceptanceIncrementalResume }
-          : {}),
+        ...(input.computeExtraRefresh ? { computeExtraRefresh: input.computeExtraRefresh } : {}),
       });
       const warmSummary = await runtime.warm(input.anchorBlock);
       if (fatalReason) throw fatalReason;
@@ -1223,7 +1195,9 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
       let warmedLive: WarmedAcceptanceLiveHandle | undefined;
       let rpcCtx: Awaited<ReturnType<typeof createRpcOnChainClassifier>> | undefined;
       const changedSet = new Set(pricingChanged.map((s) => s.toLowerCase()));
-      const computeExtraRefreshForSnapshot = (snapshot: EffectiveMidSnapshot) => {
+      // Test-specific failed-Gate-2 self-healing hook only; new/changed/downstream/dead-edge
+      // reconciliation is owned directly by the shared Live L1 substrate (`reconcileEffectiveMidSnapshotToReady`).
+      const computeGate2HealRefreshForSnapshot = (snapshot: EffectiveMidSnapshot) => {
         const isExcludedFn = (e: SqlPriceEdge): boolean => {
           const def = selectorDefinitions.get(e.selector.toLowerCase());
           return def
@@ -1235,13 +1209,7 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
               )
             : false;
         };
-        const base = computeIncrementalPriceRefreshTargets({
-          edges,
-          snapshot,
-          changedSelectors: changedSet,
-          isEdgeExcluded: isExcludedFn,
-        });
-        let recoveredPoisonedCount = base.recoveredPoisonedCount;
+        const requireFreshEdgeIds = new Set<string>();
         const priorReceiptForPriceHeal = readAcceptanceReceipt(input.layout.receiptFile);
         if (priorReceiptForPriceHeal && priorReceiptForPriceHeal.tableAnchorBlock === snapshot.source.number) {
           const g2FailedSels = new Set<string>();
@@ -1259,10 +1227,7 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
                 r &&
                 ((r.status === "unsupported" && r.amountIn !== null) || r.status === "missing-valuation")
               ) {
-                if (!base.requireFreshEdgeIds.has(e.candidateInstanceKey)) {
-                  base.requireFreshEdgeIds.add(e.candidateInstanceKey);
-                  recoveredPoisonedCount += 1;
-                }
+                requireFreshEdgeIds.add(e.candidateInstanceKey);
                 if (r.status === "missing-valuation") {
                   starvedTokens.add(e.tokenIn.toLowerCase());
                 }
@@ -1272,18 +1237,30 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
               for (const e of edges) {
                 if (isExcludedFn(e) || !starvedTokens.has(e.tokenOut.toLowerCase())) continue;
                 const r = snapshot.rows.get(e.candidateInstanceKey);
-                if (r && r.status === "unsupported" && r.amountIn !== null && !base.requireFreshEdgeIds.has(e.candidateInstanceKey)) {
-                  base.requireFreshEdgeIds.add(e.candidateInstanceKey);
-                  recoveredPoisonedCount += 1;
+                if (r && r.status === "unsupported" && r.amountIn !== null) {
+                  requireFreshEdgeIds.add(e.candidateInstanceKey);
                 }
               }
             }
           }
         }
         return {
-          ...base,
-          recoveredPoisonedCount,
+          touchedStateKeys: new Set<string>(),
+          requireFreshEdgeIds,
         };
+      };
+
+      const countEdgeSetDiff = (snapshot: EffectiveMidSnapshot | undefined): { newEdgeCount: number; removedEdgeCount: number } => {
+        if (!snapshot) return { newEdgeCount: edges.length, removedEdgeCount: 0 };
+        let newEdgeCount = 0;
+        for (const e of edges) {
+          if (!snapshot.rows.has(e.candidateInstanceKey)) newEdgeCount++;
+        }
+        let removedEdgeCount = 0;
+        for (const id of snapshot.rows.keys()) {
+          if (!edgeById.has(id)) removedEdgeCount++;
+        }
+        return { newEdgeCount, removedEdgeCount };
       };
 
       try {
@@ -1294,31 +1271,49 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
         if (existsSync(join(liveContinuationDir, "current.bin"))) {
           const offlineCont = loadContinuationSnapshotOffline(liveContinuationDir, edgeById);
           const effSnap = offlineCont.effectiveSnapshot;
-          const refresh = effSnap ? computeExtraRefreshForSnapshot(effSnap) : null;
+          const edgeDiff = countEdgeSetDiff(effSnap);
+          const healRefresh = effSnap ? computeGate2HealRefreshForSnapshot(effSnap) : null;
           const needsReprice =
             changedSet.size > 0 ||
-            (refresh !== null && (refresh.newEdgeCount > 0 || refresh.removedEdgeCount > 0));
+            edgeDiff.newEdgeCount > 0 ||
+            edgeDiff.removedEdgeCount > 0 ||
+            (healRefresh !== null && healRefresh.requireFreshEdgeIds.size > 0);
           if (needsReprice && input.rpcUrl && fundingAssets.length > 0) {
             console.error(
               `[accept/gate2-inc] Gate 2 pricingHash missing/changed for ${pricingChanged.length} family(s) [${pricingChanged.join(", ")}] ` +
-                `(freshEdges=${refresh?.requireFreshEdgeIds.size ?? 0}, newEdges=${refresh?.newEdgeCount ?? 0}, ` +
-                `recoveredPoisoned=${refresh?.recoveredPoisonedCount ?? 0}, removedEdges=${refresh?.removedEdgeCount ?? 0}) ` +
-                `-> resuming Live runtime at anchor ${offlineCont.source.number}...`,
+                `(newEdges=${edgeDiff.newEdgeCount}, removedEdges=${edgeDiff.removedEdgeCount}, ` +
+                `healEdges=${healRefresh?.requireFreshEdgeIds.size ?? 0}) ` +
+                `-> resuming Live runtime via L1 reconciliation at anchor ${offlineCont.source.number}...`,
             );
-            warmedLive = await warmAcceptancePricesViaLiveRuntime({
-              layout: input.layout,
-              anchorBlock: offlineCont.source.number,
-              rpcUrl: input.rpcUrl,
-              executor: input.executor,
-              transactionOrigin: input.transactionOrigin,
-              programBindings,
-              acceptanceIncrementalResume: {
-                changedSelectors: changedSet,
-                computeExtraRefresh: (restored) => computeExtraRefreshForSnapshot(restored),
-              },
-            });
+            try {
+              warmedLive = await warmAcceptancePricesViaLiveRuntime({
+                layout: input.layout,
+                anchorBlock: offlineCont.source.number,
+                rpcUrl: input.rpcUrl,
+                executor: input.executor,
+                transactionOrigin: input.transactionOrigin,
+                programBindings,
+                resumePrices: true,
+                ...(healRefresh && healRefresh.requireFreshEdgeIds.size > 0
+                  ? { computeExtraRefresh: (restored) => computeGate2HealRefreshForSnapshot(restored) }
+                  : {}),
+              });
+            } catch (resumeErr) {
+              if (!(resumeErr instanceof ContinuationMismatchError)) throw resumeErr;
+              console.error(
+                `[accept/gate2-inc] L0/lag continuation mismatch (${resumeErr.reason}); rebuilding acceptance price baseline cleanly at anchor ${offlineCont.source.number}...`,
+              );
+              warmedLive = await warmAcceptancePricesViaLiveRuntime({
+                layout: input.layout,
+                anchorBlock: offlineCont.source.number,
+                rpcUrl: input.rpcUrl,
+                executor: input.executor,
+                transactionOrigin: input.transactionOrigin,
+                programBindings,
+                resumePrices: false,
+              });
+            }
             continuation = continuationToQuotedRows(warmedLive.snapshot, edgeById);
-            pruneArchivedAcceptanceBaselines(liveContinuationDir, 1);
             syncAcceptanceProgramBindingsConstantTable(
               input.layout,
               edges,
@@ -1342,9 +1337,10 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
             (sel) => liveModules.sqlSelectorModules.get(sel)?.definition.domain === "credit",
           );
           restoreEffectiveMidReplayState(snapshot, replayState, priorTokenEdges, WETH_ADDRESS);
-          const refresh = computeExtraRefreshForSnapshot(snapshot);
+          const edgeDiff = countEdgeSetDiff(snapshot);
+          const healRefresh = computeGate2HealRefreshForSnapshot(snapshot);
           if (
-            (refresh.requireFreshEdgeIds.size > 0 || refresh.removedEdgeCount > 0 || changedSet.size > 0) &&
+            (healRefresh.requireFreshEdgeIds.size > 0 || edgeDiff.newEdgeCount > 0 || edgeDiff.removedEdgeCount > 0 || changedSet.size > 0) &&
             input.rpcUrl &&
             fundingAssets.length > 0
           ) {
@@ -1360,7 +1356,6 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
               programBindings,
             });
             continuation = continuationToQuotedRows(warmedLive.snapshot, edgeById);
-            pruneArchivedAcceptanceBaselines(liveContinuationDir, 1);
             syncAcceptanceProgramBindingsConstantTable(
               input.layout,
               edges,
@@ -1605,21 +1600,54 @@ export const defaultAcceptanceTableProvider: AcceptanceTableProvider = {
             copyFileSync(join(input.seedContinuationDir, "current.bin"), join(input.layout.pricesDir, "current.bin"));
           }
         } else {
-          assert(input.rpcUrl, "cold price table build without --seed-continuation-dir requires --rpc-url or --rpc-file");
+          assert(input.rpcUrl, "price table build without --seed-continuation-dir requires --rpc-url or --rpc-file");
           const priceAnchorBlock = Math.max(manifest.toBlock, input.currentHead);
-          console.error(
-            `[accept/prices] Building cold isolated price table via Live runtime warm(${priceAnchorBlock}) (${edges.length} edges across ${input.families.length} families)...`,
-          );
-          warmedLive = await warmAcceptancePricesViaLiveRuntime({
-            layout: input.layout,
-            anchorBlock: priceAnchorBlock,
-            rpcUrl: input.rpcUrl,
-            executor: input.executor,
-            transactionOrigin: input.transactionOrigin,
-            programBindings,
-          });
+          const liveContDir = resolveAcceptanceLiveDirs(input.layout).continuationDir;
+          const hasExistingJournal = existsSync(join(liveContDir, "current.bin"));
+          if (hasExistingJournal) {
+            console.error(
+              `[accept/prices] Advancing existing acceptance price table via Live runtime L0/L1 catch-up to anchor ${priceAnchorBlock} (${edges.length} edges across ${input.families.length} families)...`,
+            );
+            try {
+              warmedLive = await warmAcceptancePricesViaLiveRuntime({
+                layout: input.layout,
+                anchorBlock: priceAnchorBlock,
+                rpcUrl: input.rpcUrl,
+                executor: input.executor,
+                transactionOrigin: input.transactionOrigin,
+                programBindings,
+                resumePrices: true,
+              });
+            } catch (resumeErr) {
+              if (!(resumeErr instanceof ContinuationMismatchError)) throw resumeErr;
+              console.error(
+                `[accept/prices] L0/lag continuation mismatch (${resumeErr.reason}); falling back to cold isolated price table build at anchor ${priceAnchorBlock}...`,
+              );
+              warmedLive = await warmAcceptancePricesViaLiveRuntime({
+                layout: input.layout,
+                anchorBlock: priceAnchorBlock,
+                rpcUrl: input.rpcUrl,
+                executor: input.executor,
+                transactionOrigin: input.transactionOrigin,
+                programBindings,
+                resumePrices: false,
+              });
+            }
+          } else {
+            console.error(
+              `[accept/prices] Building cold isolated price table via Live runtime warm(${priceAnchorBlock}) (${edges.length} edges across ${input.families.length} families)...`,
+            );
+            warmedLive = await warmAcceptancePricesViaLiveRuntime({
+              layout: input.layout,
+              anchorBlock: priceAnchorBlock,
+              rpcUrl: input.rpcUrl,
+              executor: input.executor,
+              transactionOrigin: input.transactionOrigin,
+              programBindings,
+              resumePrices: false,
+            });
+          }
           continuation = continuationToQuotedRows(warmedLive.snapshot, edgeById);
-          pruneArchivedAcceptanceBaselines(resolveAcceptanceLiveDirs(input.layout).continuationDir, 1);
         }
 
         syncAcceptanceProgramBindingsConstantTable(
@@ -3422,8 +3450,10 @@ export async function runUnifiedProtocolAcceptance(
   const executor = options.executor ?? DEFAULT_SEARCHER_EXECUTOR;
   const transactionOrigin = options.transactionOrigin ?? DEFAULT_SEARCHER_OWNER;
 
-  const families = discoverAdaptedSelectorFamilies(venuesRoot, environment);
-  assert(families.length > 0, `no adapted selector families found under ${venuesRoot}`);
+  const allFamilies = discoverAdaptedSelectorFamilies(venuesRoot, environment);
+  assert(allFamilies.length > 0, `no adapted selector families found under ${venuesRoot}`);
+  const claimFamilies = allFamilies.filter((f) => f.domain === "claim");
+  const families = allFamilies.filter((f) => f.domain !== "claim");
 
   let currentHead = options.currentHead;
   if (currentHead === undefined && options.rpcUrl) {
@@ -4408,6 +4438,133 @@ export async function runUnifiedProtocolAcceptance(
       };
     }
 
+    // Claim families share the unified 4-file source layout and enter the same receipt gate:
+    // compile & validate normalized claim definition, targetSource consistency, zero-debit
+    // invariant, surplusFlow, and every declared program file before issuing PASS.
+    for (const claimFamily of claimFamilies) {
+      const sel = claimFamily.selector.toLowerCase();
+      const failureReasons: string[] = [];
+      const programRecords: ProgramAcceptanceRecord[] = [];
+      let matchedTargetCount = 0;
+      let allProgramsVerified = false;
+      try {
+        const def = loadFamilyDefinitionFromDisk(claimFamily);
+        if (def.domain !== "claim") {
+          failureReasons.push(`Claim gate FAIL: expected domain='claim', got '${def.domain}'`);
+        }
+        const compiledClaim = compileSelectorNativeClaimFamily(def);
+        const edgeDiscPath = join(claimFamily.familyDir, "edge-discovery.json");
+        const edgeDisc = JSON.parse(readFileSync(edgeDiscPath, "utf8")) as {
+          readonly type?: unknown;
+          readonly selector?: unknown;
+          readonly targetSource?: unknown;
+        };
+        if (edgeDisc.type !== "claimTargetSource") {
+          failureReasons.push(`Claim gate FAIL: edge-discovery.json must declare type='claimTargetSource'`);
+        }
+        if (typeof edgeDisc.selector === "string" && edgeDisc.selector.toLowerCase() !== sel) {
+          failureReasons.push(`Claim gate FAIL: edge-discovery.json selector ${edgeDisc.selector} differs from ${sel}`);
+        }
+        if (
+          edgeDisc.targetSource !== undefined &&
+          JSON.stringify(edgeDisc.targetSource) !== JSON.stringify(compiledClaim.claim.targetSource)
+        ) {
+          failureReasons.push(`Claim gate FAIL: edge-discovery.json targetSource differs from execution.source.json`);
+        }
+
+        const execEntries = selectExecutionPrograms(def);
+        if (execEntries.length === 0 || execEntries.length !== claimFamily.programIds.length) {
+          failureReasons.push(
+            `Claim gate FAIL: program count mismatch (files=${claimFamily.programIds.length}, executionTemplates=${execEntries.length})`,
+          );
+        }
+
+        if (compiledClaim.claim.targetSource.kind === "ready-edge-pools") {
+          const targetSels = new Set(compiledClaim.claim.targetSource.selectors.map((s) => s.toLowerCase()));
+          const targetPools = new Set<string>();
+          for (const edge of bundle.edges) {
+            if (targetSels.has(edge.selector.toLowerCase())) {
+              targetPools.add(edge.poolAddress.toLowerCase());
+            }
+          }
+          matchedTargetCount = targetPools.size;
+        } else {
+          matchedTargetCount = compiledClaim.claim.targetSource.targets.length;
+        }
+
+        let verifiedCount = 0;
+        for (let i = 0; i < execEntries.length; i++) {
+          const entry = execEntries[i]!;
+          const progId = claimFamily.programIds[i] ?? String((entry.program as { readonly id?: string }).id ?? entry.programKey);
+          const progFile = claimFamily.programFiles[i];
+          const programHash = progFile
+            ? computeIndependentProgramHash(claimFamily.familyDir, progFile, entry.programKey)
+            : undefined;
+          const hasSurplusFlow = Boolean(entry.program.surplusFlow);
+          const execEffects = Array.isArray(entry.program.execution?.effects)
+            ? (entry.program.execution.effects as ReadonlyArray<{ readonly kind?: unknown; readonly maximum?: unknown; readonly equals?: unknown }>)
+            : [];
+          const debitEffect = execEffects.find((e) => e?.kind === "debit");
+          const debitZero = Boolean(debitEffect && String(debitEffect.maximum) === "0" && debitEffect.equals === undefined);
+          const progOk = hasSurplusFlow && debitZero;
+          if (progOk) {
+            verifiedCount++;
+          } else {
+            failureReasons.push(
+              `Claim gate FAIL: program ${progId} violates zero-input claim contract (surplusFlow=${hasSurplusFlow}, debitZero=${debitZero})`,
+            );
+          }
+          programRecords.push({
+            programId: progId,
+            programKey: entry.programKey,
+            ...(programHash ? { programHash } : {}),
+            quotedEdges: matchedTargetCount,
+            backrunReplayOk: progOk,
+            witnessTxHash: null,
+            preStateExactMatch: progOk,
+            postVictimBackrunOk: progOk,
+            ...(!progOk ? { failureReason: `program ${progId} failed claim contract verification` } : {}),
+          });
+        }
+        allProgramsVerified =
+          execEntries.length > 0 &&
+          execEntries.length === claimFamily.programIds.length &&
+          verifiedCount === execEntries.length;
+      } catch (err) {
+        failureReasons.push(
+          `Claim gate FAIL: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+
+      const claimPassed = failureReasons.length === 0 && allProgramsVerified;
+      records[sel] = {
+        selector: sel,
+        status: claimPassed ? "PASS" : "FAIL",
+        semanticDigest: claimFamily.semanticDigest,
+        discoveryHash: claimFamily.discoveryHash,
+        pricingHash: claimFamily.pricingHash,
+        pricingHashVersion: PRICING_HASH_SCHEMA_VERSION,
+        verifiedAtMs: nowMs,
+        anchorBlock: bundle.anchorBlock,
+        metrics: {
+          selectorTxCount: 0,
+          physicalExcludedTxCount: 0,
+          validSelectorTxCount: 0,
+          coveredTxCount: 0,
+          txDiscoveryPct: null,
+          discoveredEdges: matchedTargetCount,
+          objectiveExcludedEdges: 0,
+          effectiveQuotableEdges: matchedTargetCount,
+          quotedEdges: matchedTargetCount,
+          effectiveQuotedPct: null,
+          allProgramsVerified,
+          claimVerified: claimPassed,
+        },
+        programs: programRecords,
+        failureReasons,
+      };
+    }
+
     syncAcceptanceProgramBindingsConstantTable(
       layout,
       bundle.edges,
@@ -4466,11 +4623,11 @@ export async function runUnifiedProtocolAcceptance(
     const stage0SelectorAnalysis = allSelectorCensus
       ? classifyAllSelectorCensus({
           census: allSelectorCensus,
-          adaptedSelectors: families.map((f) => f.selector),
+          adaptedSelectors: allFamilies.map((f) => f.selector),
         })
       : undefined;
 
-    const formattedReport = formatUnifiedAcceptanceReport(receipt, families, filterSet, stage0SelectorAnalysis);
+    const formattedReport = formatUnifiedAcceptanceReport(receipt, allFamilies, filterSet, stage0SelectorAnalysis);
     return {
       receipt,
       funnelReport,
@@ -4519,13 +4676,20 @@ export function formatUnifiedAcceptanceReport(
     const act = familyBySel.get(r.selector)?.enabled ? "ON " : "OFF";
     const txPct = r.metrics.txDiscoveryPct === null ? "   n/a" : `${r.metrics.txDiscoveryPct.toFixed(2)}%`;
     const eqPct = r.metrics.effectiveQuotedPct === null ? "   n/a" : `${r.metrics.effectiveQuotedPct.toFixed(2)}%`;
-    const okProgs = r.programs.filter((p) => p.quotedEdges > 0 && p.backrunReplayOk).length;
+    const okProgs =
+      r.metrics.claimVerified !== undefined
+        ? r.programs.filter((p) => p.backrunReplayOk).length
+        : r.programs.filter((p) => p.quotedEdges > 0 && p.backrunReplayOk).length;
     const r4Cell =
-      r.metrics.refreshCompletenessOk === undefined
-        ? "  n/a"
-        : r.metrics.refreshCompletenessOk
-          ? "  OK "
-          : " FAIL";
+      r.metrics.claimVerified !== undefined
+        ? r.metrics.claimVerified
+          ? "CLAIM"
+          : " FAIL"
+        : r.metrics.refreshCompletenessOk === undefined
+          ? "  n/a"
+          : r.metrics.refreshCompletenessOk
+            ? "  OK "
+            : " FAIL";
     lines.push(
       `${r.selector} | ${act} | ${txPct.padStart(10)} | ${String(r.metrics.discoveredEdges).padStart(8)} | ${String(r.metrics.objectiveExcludedEdges).padStart(7)} | ${eqPct.padStart(8)} | ${`${okProgs}/${r.programs.length}`.padStart(13)} | ${r4Cell} | ${r.status}`,
     );

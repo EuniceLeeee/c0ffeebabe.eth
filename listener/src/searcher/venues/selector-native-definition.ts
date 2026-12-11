@@ -1,6 +1,7 @@
 import { EventFragment, FunctionFragment, ZeroAddress, getAddress, type ParamType } from "ethers";
 import { hashCanonical } from "./canonical-value.js";
 import { familyId, type FamilyId } from "./adapter-family-identifiers.js";
+import type { ClaimTargetSource } from "./adapter-family-plugin.js";
 import { selectorFamilyIdentity } from "./selector-execution-keys.js";
 import { validateDeclarativeValue } from "./declarative-value-validation.js";
 import { assertModuleData } from "./declarative-modules.js";
@@ -60,6 +61,8 @@ export interface SelectorNativeProgram {
   readonly dependencies?: unknown;
   readonly refreshPolicy?: "on-touch" | "each-block";
   readonly sourceRefreshPolicy?: "on-touch" | "each-block";
+  /** Claim-domain declarative surplus read flow (compiled from selector-program/v1 `surplus`). */
+  readonly surplusFlow?: SelectorNativeData;
   readonly ethCall?: { readonly signature: string; readonly arguments: readonly unknown[]; readonly outputWord: number };
 }
 /** An address-scoped direct execution state contract. Describes how to
@@ -69,7 +72,7 @@ export interface SelectorDirectState {
   readonly pool:"edge.poolAddress";
   readonly poolId?:"edge.poolId";
   readonly poolNamespace?:string;
-  readonly assets:readonly ["edge.tokenIn","edge.tokenOut"];
+  readonly assets:readonly ["edge.tokenIn","edge.tokenOut"] | readonly ["edge.tokenOut"];
   readonly watch:"pool-touch";
   readonly on:readonly ("call-target"|"log-emitter"|"asset-transfer-endpoint"|"pool-id-event"|"oracle")[];
   readonly unclassifiedWatch:"each-block";
@@ -122,8 +125,9 @@ export interface SelectorNativeExecutionDefinition {
   readonly format: "selector-family/v2";
   readonly selector: string;
   readonly signature: string;
-  readonly domain: "swap" | "protocol";
+  readonly domain: "swap" | "protocol" | "claim";
   readonly activation?: { readonly enabled: boolean; readonly envKey: string };
+  readonly targetSource?: ClaimTargetSource;
   readonly directState?:SelectorDirectState;
   readonly oracleTouch?: SelectorOracleTouchDeclaration;
   /** Physical manager custody, not an admission rule or a leg program. These
@@ -137,7 +141,57 @@ export interface SelectorNativeExecutionDefinition {
   readonly directionSupport?: SelectorNativeData;
   readonly unsupportedReason?: string;
 }
-const PROGRAM_FIELDS = ["type","projection","parameters", "payment", "values", "resourceValues", "binding", "routes", "context", "state", "checks", "execution", "math", "runtimeMath", "quoteOutput", "runtimeEvidence", "observations", "receiptChecks", "dependencies", "refreshPolicy", "sourceRefreshPolicy", "ethCall"];
+const PROGRAM_FIELDS = ["type","projection","parameters", "payment", "values", "resourceValues", "binding", "routes", "context", "state", "checks", "execution", "math", "runtimeMath", "quoteOutput", "runtimeEvidence", "observations", "receiptChecks", "dependencies", "refreshPolicy", "sourceRefreshPolicy", "surplusFlow", "ethCall"];
+const FORBIDDEN_CLAIM_INPUT_RUNTIME_REFS = new Set<string>(["amountIn", "minimumOut", "tokenIn"]);
+const ALLOWED_CLAIM_PARAMETER_ROLES = new Set<string>(["recipient", "executor", "tokenOut", "poolId", "bound"]);
+
+function assertNoClaimAmountInReference(value: unknown): void {
+  if (typeof value === "string") {
+    if (
+      value === "$amountIn" ||
+      value.startsWith("$amountIn.") ||
+      value === "$quote.amountIn" ||
+      value.startsWith("$quote.amountIn.")
+    ) {
+      throw new Error("selector-family Claim cannot reference amountIn");
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    value.forEach(assertNoClaimAmountInReference);
+    return;
+  }
+  if (value && typeof value === "object") {
+    const rec = value as Record<string, unknown>;
+    if (typeof rec.runtime === "string" && FORBIDDEN_CLAIM_INPUT_RUNTIME_REFS.has(rec.runtime)) {
+      throw new Error(`selector-family Claim cannot reference runtime ${rec.runtime}`);
+    }
+    Object.values(rec).forEach(assertNoClaimAmountInReference);
+  }
+}
+
+function normalizeClaimTargetSource(raw: unknown): ClaimTargetSource {
+  shape(raw, ["kind", "selectors"], [], "claim targetSource");
+  const ts = raw as Record<string, unknown>;
+  if (ts.kind !== "ready-edge-pools") {
+    throw new Error(`selector-family Claim unsupported targetSource kind: ${String(ts.kind)}`);
+  }
+  if (!Array.isArray(ts.selectors) || ts.selectors.length === 0 || ts.selectors.length > 64) {
+    throw new Error("selector-family Claim targetSource selectors must be a non-empty bounded array");
+  }
+  const normalized: string[] = [];
+  const seen = new Set<string>();
+  for (const s of ts.selectors) {
+    if (typeof s !== "string" || !/^0x[0-9a-fA-F]{8}$/.test(s)) {
+      throw new Error("selector-family Claim targetSource selector must be 4-byte hex");
+    }
+    const lower = s.toLowerCase();
+    if (seen.has(lower)) throw new Error("selector-family Claim duplicate selector in targetSource");
+    seen.add(lower);
+    normalized.push(lower);
+  }
+  return { kind: "ready-edge-pools", selectors: normalized };
+}
 function shape(value: any, required: readonly string[], optional: readonly string[], label: string): void {
   if (!value || typeof value !== "object" || Array.isArray(value) || required.some(key => !Object.hasOwn(value,key)) ||
       Object.keys(value).some(key => !required.includes(key) && !optional.includes(key))) throw new Error(`selector-native ${label} fields`);
@@ -241,7 +295,7 @@ export function validateSelectorDirectState(value:unknown):asserts value is Sele
   }
   if(typeof s.discoveryRuleHash!=="string"||!/^[a-f0-9]{64}$/.test(s.discoveryRuleHash)||
     s.pool!=="edge.poolAddress"||s.watch!=="pool-touch"||s.unclassifiedWatch!=="each-block"||
-    !tuple(s.assets,["edge.tokenIn","edge.tokenOut"])||
+    !(tuple(s.assets,["edge.tokenIn","edge.tokenOut"])||tuple(s.assets,["edge.tokenOut"]))||
     (s.poolId===undefined? s.poolNamespace!==undefined||(!tuple(s.on,["call-target","log-emitter","asset-transfer-endpoint"])&&!tuple(s.on,["call-target","log-emitter","asset-transfer-endpoint","oracle"])):
       s.poolId!=="edge.poolId"||typeof s.poolNamespace!=="string"||!/^[a-z0-9][a-z0-9:._-]{0,127}$/.test(s.poolNamespace)||(!tuple(s.on,["pool-id-event"])&&!tuple(s.on,["pool-id-event","oracle"]))))
     throw Error("invalid selector direct execution state");
@@ -337,7 +391,7 @@ export function normalizeSelectorNativeExecutionDefinition(raw: unknown): Select
     if (hit !== undefined) return hit;
   }
   assertModuleData(raw);
-  shape(raw,["selector","signature"],["format","domain","programs","activation","managerCustody","physicalPoolActivity","unsupportedReason","meta","directionSupport","directState","oracleTouch",...PROGRAM_FIELDS],"definition");
+  shape(raw,["selector","signature"],["format","domain","programs","activation","targetSource","managerCustody","physicalPoolActivity","unsupportedReason","meta","directionSupport","directState","oracleTouch",...PROGRAM_FIELDS],"definition");
   const author=raw as Record<string,any>;
   if(Object.hasOwn(author,"directState"))validateSelectorDirectState(author.directState);
   if(Object.hasOwn(author,"oracleTouch")&&author.oracleTouch!==undefined)validateSelectorOracleTouch(author.oracleTouch);
@@ -347,7 +401,9 @@ export function normalizeSelectorNativeExecutionDefinition(raw: unknown): Select
   const programs=Object.hasOwn(author,'programs')?author.programs:inline.length?[Object.fromEntries(inline.map(field=>[field,author[field]]))]:[];
   if(!Array.isArray(programs))throw new Error('selector-family programs must be an array');
   const value={format:'selector-family/v2',selector:author.selector,signature:author.signature,domain:author.domain===undefined?'swap':author.domain,
-    ...(author.activation===undefined?{}:{activation:author.activation}),...(author.unsupportedReason===undefined?{}:{unsupportedReason:author.unsupportedReason}),
+    ...(author.activation===undefined?{}:{activation:author.activation}),
+    ...(author.targetSource===undefined?{}:{targetSource:normalizeClaimTargetSource(author.targetSource)}),
+    ...(author.unsupportedReason===undefined?{}:{unsupportedReason:author.unsupportedReason}),
     ...(author.managerCustody===undefined?{}:{managerCustody:author.managerCustody}),
     ...(author.directionSupport===undefined?{}:{directionSupport:author.directionSupport}),
     ...(author.directState===undefined?{}:{directState:author.directState}),
@@ -363,7 +419,14 @@ export function normalizeSelectorNativeExecutionDefinition(raw: unknown): Select
         semantic.routes={target:'$descriptor.target',...semantic.routes};}
       return semantic;
     })} as SelectorNativeExecutionDefinition;
-  if(!["swap","protocol"].includes(value.domain)) throw new Error("selector-family execution domain");
+  if(!["swap","protocol","claim"].includes(value.domain)) throw new Error("selector-family execution domain");
+  const isClaim = value.domain === "claim";
+  if(isClaim){
+    if(value.targetSource===undefined) throw new Error("selector-family Claim requires targetSource");
+    assertNoClaimAmountInReference(value);
+  }else if(value.targetSource!==undefined){
+    throw new Error("targetSource is only valid for domain='claim'");
+  }
   if(value.managerCustody!==undefined){
     const c=value.managerCustody;
     shape(c,["manager","erc20Transfers","ledgerEvents"],["physicalPoolEvents","additionalManagers"],"manager custody");
@@ -480,7 +543,33 @@ export function normalizeSelectorNativeExecutionDefinition(raw: unknown): Select
     if(p.ethCall){shape(p.ethCall,["signature","arguments","outputWord"],[],"eth-call");
       const fn=FunctionFragment.from(p.ethCall.signature);if(!Array.isArray(p.ethCall.arguments)||fn.inputs.length!==p.ethCall.arguments.length||!Number.isSafeInteger(p.ethCall.outputWord)||p.ethCall.outputWord<0)throw new Error("selector-native eth-call ABI");}
     if(p.parameters){if(!Array.isArray(p.parameters)||p.parameters.length>256)throw new Error("selector-native parameters");
-      for(const parameter of p.parameters){shape(parameter,["path","role"],[],"parameter");if(!Array.isArray(parameter.path)||!parameter.path.length||parameter.path.some((n:number)=>!Number.isSafeInteger(n)||n<0)||!['amountIn','minimumOut','recipient','executor','tokenIn','tokenOut','poolId','tokenInId','tokenOutId','bound'].includes(parameter.role))throw new Error("selector-native parameter role/path");}}
+      for(const parameter of p.parameters){shape(parameter,["path","role"],[],"parameter");if(!Array.isArray(parameter.path)||!parameter.path.length||parameter.path.some((n:number)=>!Number.isSafeInteger(n)||n<0)||!['amountIn','minimumOut','recipient','executor','tokenIn','tokenOut','poolId','tokenInId','tokenOutId','bound'].includes(parameter.role))throw new Error("selector-native parameter role/path");
+        if(isClaim&&!ALLOWED_CLAIM_PARAMETER_ROLES.has(parameter.role))throw new Error(`selector-family Claim forbids parameter role ${parameter.role}`);}}
+    if(p.surplusFlow!==undefined){
+      if(!isClaim||p.type==="independentIdentity")throw new Error("surplusFlow is only valid on domain='claim' execution programs");
+      shape(p.surplusFlow,["version","steps","result"],[],"claim surplus flow");
+      if(p.surplusFlow.version!==1||!Array.isArray(p.surplusFlow.steps)||!p.surplusFlow.steps.length||p.surplusFlow.steps.length>128)
+        throw new Error("selector-native claim surplus flow bounds");
+      validateDeclarativeValue(p.surplusFlow);
+    }
+    if(isClaim){
+      if(p.type==="independentIdentity"){
+        if(!p.binding?.flow)throw new Error("selector-family Claim identity program requires binding.flow");
+        validateDeclarativeValue(p.binding.flow);
+      }else{
+        if(!p.surplusFlow)throw new Error("selector-family Claim execution program requires surplusFlow");
+        if(!p.execution||!Array.isArray(p.execution.steps)||p.execution.steps.length===0)throw new Error("selector-family Claim execution program requires execution.steps");
+        const effects=Array.isArray(p.execution.effects)?p.execution.effects:[];
+        const debit=effects.find((e:any)=>e&&e.kind==="debit");
+        if(!debit||String(debit.maximum)!=="0"||debit.equals!==undefined)throw new Error("selector-family Claim execution must enforce debitMaximum='0'");
+        const mainCall=p.execution.steps.find((s:any)=>s&&s.call)?.call;
+        if(!mainCall||typeof mainCall.signature!=="string"||!Array.isArray(mainCall.args))throw new Error("selector-family Claim execution step requires call");
+        const callFn=FunctionFragment.from(mainCall.signature);
+        if(callFn.selector.toLowerCase()!==value.selector.toLowerCase())throw new Error("selector-family Claim execution call selector differs from family selector");
+        if(callFn.inputs.length!==mainCall.args.length)throw new Error("selector-family Claim execution call args length differs from ABI");
+        validateDeclarativeValue(mainCall);
+      }
+    }
     if(p.type!=='independentIdentity')validateParameters(value.signature,p);
     const key=selectorNativeProgramKey(p);if(keys.has(key))throw new Error("duplicate selector-native parameter program");keys.add(key);
   }

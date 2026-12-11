@@ -21,15 +21,20 @@ export function normalizeMevBlockerKey(value) {
 }
 
 export function parseClientArgs(args) {
-  let mode = 'check', blocks = 2500, resumePrices, profitMode, catchupSource, strategy;
+  let mode = 'check', blocks = 2500, resumePrices, freshPrices = false, profitMode, catchupSource, strategy;
   const modes = args.filter(value => ['--check', '--broadcast', '--status', '--stop'].includes(value));
   assert(modes.length <= 1, 'choose one mode');
   if (modes.length) mode = modes[0].slice(2);
   const other = args.filter(value => !modes.includes(value));
   const seen = new Set();
-  for (let i = 0; i < other.length; i += 2) {
-    const key = other[i], value = other[i + 1];
+  for (let i = 0; i < other.length; i++) {
+    const key = other[i];
     assert(!seen.has(key), 'duplicate option'); seen.add(key);
+    if (key === '--fresh-prices') {
+      freshPrices = true;
+      continue;
+    }
+    const value = other[++i];
     if (key === '--blocks') {
       assert(/^[1-9][0-9]*$/.test(value ?? ''), 'invalid block count');
       blocks = Number(value);
@@ -43,23 +48,25 @@ export function parseClientArgs(args) {
       assert(value === 'rpc', 'BIGQUERY_PROHIBITED: only rpc catchup source is allowed');
       catchupSource = value;
     } else if (key === '--strategy' || key === '--mode') {
-      assert(['blockscan', 'backrun'].includes(value), 'strategy must be blockscan or backrun');
+      assert(['blockscan', 'backrun', 'public-mempool', 'backrun-all'].includes(value), 'strategy must be blockscan, backrun, public-mempool, or backrun-all');
       assert(strategy === undefined, 'duplicate strategy');
       strategy = value;
     } else throw new Error('unknown option');
   }
+  assert(!(freshPrices && resumePrices === '1'), 'cannot combine --fresh-prices with --resume-prices 1');
+  if (freshPrices) resumePrices = '0';
   assert(Number.isSafeInteger(blocks) && blocks >= 1 && blocks <= 3000);
   assert(resumePrices === undefined || ['check', 'broadcast'].includes(mode), 'resume-prices is a start/check option');
   assert(profitMode === undefined || ['check', 'broadcast'].includes(mode), 'profit-mode is a start/check option');
   assert(catchupSource === undefined || ['check', 'broadcast'].includes(mode), 'catchup-source is a start/check option');
   assert(strategy === undefined || ['check', 'broadcast'].includes(mode), 'strategy is a start/check option');
-  return { mode, blocks, resumePrices, profitMode, catchupSource, strategy };
+  return { mode, blocks, resumePrices, freshPrices, profitMode, catchupSource, strategy };
 }
 
 export async function main(args) {
   failureStage = 'argument validation';
-  const { mode, blocks, resumePrices, profitMode, catchupSource, strategy } = parseClientArgs(args);
-  const backrun = strategy === 'backrun';
+  const { mode, blocks, resumePrices, freshPrices, profitMode, catchupSource, strategy } = parseClientArgs(args);
+  const backrun = strategy === 'backrun' || strategy === 'backrun-all';
   failureStage = 'reading public launcher configuration';
   const folder = dirname(new URL(import.meta.url).pathname);
   const config = JSON.parse(readFileSync(join(folder, 'cloud-live-client.json'), 'utf8'));
@@ -90,7 +97,7 @@ export async function main(args) {
   }
   failureStage = 'connecting to cloud';
   const remote = ['sudo', '-n', config.node, config.launcher, '--' + mode, '--blocks', String(blocks),
-    ...(resumePrices === undefined ? [] : ['--resume-prices', resumePrices]),
+    ...(freshPrices ? ['--fresh-prices'] : resumePrices === undefined ? [] : ['--resume-prices', resumePrices]),
     ...(profitMode === undefined ? [] : ['--profit-mode', profitMode]),
     ...(catchupSource === undefined ? [] : ['--catchup-source', catchupSource]),
     ...(strategy === undefined ? [] : ['--strategy', strategy]),
