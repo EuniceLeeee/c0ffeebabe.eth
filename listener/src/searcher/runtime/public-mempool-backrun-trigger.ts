@@ -20,6 +20,9 @@ import {
 import { MevBlockerExecutor } from "../execution/mev-blocker-channel.js";
 import { MevBlockerWsCollector } from "../orderflow/mev-blocker-source.js";
 import {
+  buildPublicMempoolTouchAddressSet,
+  defaultIndirectCallersPath,
+  IndirectCallerTracker,
   PublicMempoolAdmissionFilter,
   PublicMempoolWsCollector,
   serializeBackrunTxToRawHex,
@@ -119,6 +122,9 @@ export interface PublicMempoolTriggerEnvSettings {
   readonly targetBlockSpan: 1 | 2;
   readonly minNetProfitWei: bigint;
   readonly shadowLogPath: string;
+  readonly indirectCallersSeedPath: string;
+  readonly learnedCallersPath: string;
+  readonly learnedCallersMaxEntries: number;
 }
 
 export function parsePublicMempoolTriggerEnv(input: {
@@ -153,6 +159,17 @@ export function parsePublicMempoolTriggerEnv(input: {
     : env.SEARCHER_BACKRUN_SHADOW_LOG?.trim()
       ? join(dirname(env.SEARCHER_BACKRUN_SHADOW_LOG.trim()), "backrun-builder-shadow.jsonl")
       : join(cwd, "logs", "backrun-builder-shadow.jsonl");
+  const indirectCallersSeedPath =
+    env.SEARCHER_PUBLIC_MEMPOOL_INDIRECT_CALLERS_PATH?.trim() || defaultIndirectCallersPath();
+  const learnedCallersPath =
+    env.SEARCHER_PUBLIC_MEMPOOL_LEARNED_CALLERS_PATH?.trim() ||
+    (env.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR?.trim()
+      ? join(env.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR.trim(), "backrun-learned-callers.json")
+      : join(dirname(shadowLogPath), "backrun-learned-callers.json"));
+  const learnedCallersMaxEntries = positiveInt(
+    env.SEARCHER_PUBLIC_MEMPOOL_LEARNED_CALLERS_MAX,
+    40_960,
+  );
 
   return {
     wsUrl: resolvePublicMempoolWsUrl(env, input.rpcUrl, input.fallbackWsUrl),
@@ -163,6 +180,9 @@ export function parsePublicMempoolTriggerEnv(input: {
     targetBlockSpan,
     minNetProfitWei,
     shadowLogPath,
+    indirectCallersSeedPath,
+    learnedCallersPath,
+    learnedCallersMaxEntries,
   };
 }
 
@@ -253,16 +273,43 @@ export async function startPublicMempoolBackrunTrigger(input: {
   const log = (line: string) => console.log(`[searcher/backrun-mempool] ${safe(line)}`);
   const ownerAddress = input.ownerAddress.toLowerCase();
 
-  const admissionFilter = new PublicMempoolAdmissionFilter({
+  const touchSet = buildPublicMempoolTouchAddressSet({
     runtimeRoot: input.runtime.strictRuntimeRoot(),
     claimRegistry: input.runtime.claimRegistry,
+  });
+  const indirectCallerTracker = new IndirectCallerTracker({
+    triggerAddresses: touchSet.learnTriggerAddresses,
+    directAddresses: touchSet.addresses,
+    maxEntries: settings.learnedCallersMaxEntries,
+    seedPath: settings.indirectCallersSeedPath,
+    persistPath: settings.learnedCallersPath,
+    persistMinIntervalMs: 15_000,
+    onLog: (level, msg) => {
+      const line = `[searcher/indirect-callers] ${safe(msg)}`;
+      if (level === "error") console.error(line);
+      else if (level === "warn") console.warn(line);
+      else console.log(line);
+    },
+  });
+  const admissionFilter = new PublicMempoolAdmissionFilter({
+    addresses: touchSet.addresses,
+    breakdown: touchSet.breakdown,
+    indirectCallerTracker,
+  });
+  const unsubscribeCanonicalLogs = input.runtime.onCanonicalBlockLogs((event) => {
+    indirectCallerTracker.observeCanonicalBlock({
+      blockNumber: event.blockNumber,
+      logs: event.logs,
+      txTargetsByHash: event.txTargetsByHash,
+    });
   });
   log(
     `admission prefilter ready touchAddresses=${admissionFilter.touchAddresses.size} ` +
       `poolsAndDeps=${admissionFilter.breakdown.poolAndDependencyCount} ` +
       `claimDeps=${admissionFilter.breakdown.claimDependencyCount} ` +
       `intake=${admissionFilter.breakdown.canonicalIntakeCount} ` +
-      `routers=${admissionFilter.breakdown.forceIncludeRouterCount}`,
+      `routers=${admissionFilter.breakdown.forceIncludeRouterCount} ` +
+      `learnedCallers=${indirectCallerTracker.size} seededCallers=${indirectCallerTracker.seededCount}`,
   );
 
   const publicCollector = new PublicMempoolWsCollector({
@@ -504,6 +551,11 @@ export async function startPublicMempoolBackrunTrigger(input: {
       quoted: victimRuntime?.graph.quotedEdgeCount ?? 0,
       publicWsConnected: publicCollector.isConnected(),
       ...(mevCollector ? { mevBlockerWsConnected: mevCollector.isConnected() } : {}),
+      admittedByDirect: admissionFilter.admittedByDirectCount,
+      admittedByLearned: admissionFilter.admittedByLearnedCount,
+      dropped: admissionFilter.droppedCount,
+      learnedCallerCount: indirectCallerTracker.size,
+      indirectCallerTracker: indirectCallerTracker.metrics(),
       publicMempool: publicCollector.metrics(),
       ...(mevCollector ? { mevBlockerTxReceived: mevCollector.txEventsReceived } : {}),
       evalQueueDepth: queue.length,
@@ -572,10 +624,12 @@ export async function startPublicMempoolBackrunTrigger(input: {
     async stop() {
       if (stopped) return;
       stopped = true;
+      unsubscribeCanonicalLogs();
       clearInterval(headTimer);
       clearInterval(statsTimer);
       await publicCollector.stop().catch(() => {});
       await mevCollector?.stop().catch(() => {});
+      indirectCallerTracker.flush();
       await victimRuntime?.shutdown().catch(() => {});
       log(`stopped final_metrics=${JSON.stringify(metrics())}`);
     },

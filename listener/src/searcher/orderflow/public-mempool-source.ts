@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ethers } from "ethers";
+import { ADDR } from "../../shared/constants/addresses.js";
 import { recordAlchemyWsEvent } from "../../shared/state/alchemy-rpc-meter.js";
 import {
   parseHexQuantity,
@@ -34,6 +36,8 @@ const DEFAULT_MAX_DISPATCH_QUEUE_SIZE = 512;
 const ADDRESS_RE = /^0x[0-9a-f]{40}$/i;
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
 const HASH_RE = /^0x[0-9a-f]{64}$/i;
+const WETH_MAINNET_LOWER = ADDR.WETH.toLowerCase();
+const DEFAULT_INDIRECT_CALLERS_MAX_ENTRIES = 40_960;
 
 function normalizeNonZeroAddress(raw: unknown): string | null {
   if (typeof raw !== "string" || !ADDRESS_RE.test(raw)) return null;
@@ -96,6 +100,7 @@ export interface PublicMempoolTouchAddressSetInput {
   readonly forceIncludeRouters?: readonly string[];
   readonly forceIncludeRoutersPath?: string;
   readonly additionalAddresses?: Iterable<string>;
+  readonly indirectCallerTracker?: IndirectCallerTracker;
 }
 
 export interface PublicMempoolTouchAddressBreakdown {
@@ -107,15 +112,398 @@ export interface PublicMempoolTouchAddressBreakdown {
   readonly additionalCount: number;
 }
 
+export type PublicMempoolAdmissionTier = "direct" | "learned";
+
 export type PublicMempoolAdmissionDecision =
-  | { readonly admitted: true; readonly reason: "to" | "eip7702_delegate"; readonly matchedAddress: string }
+  | {
+      readonly admitted: true;
+      readonly tier: PublicMempoolAdmissionTier;
+      readonly reason: "to" | "eip7702_delegate" | "learned_to" | "learned_eip7702_delegate";
+      readonly matchedAddress: string;
+    }
   | { readonly admitted: false; readonly reason: "no_target" | "unmatched_address" };
+
+export interface IndirectCallerEntry {
+  readonly address: string;
+  readonly lastSeenBlock: number;
+  readonly hits: number;
+}
+
+export interface IndirectCallerSeedEntry {
+  readonly address: string;
+  readonly txCount?: number;
+  readonly hits?: number;
+  readonly lastBlock?: number;
+  readonly lastSeenBlock?: number;
+}
+
+export interface IndirectCallerBlockTxTarget {
+  readonly to: string | null;
+  readonly delegates?: readonly string[];
+  readonly status?: number | null;
+}
+
+export interface ObserveCanonicalBlockLogsInput {
+  readonly blockNumber: number;
+  readonly logs: readonly {
+    readonly address: string;
+    readonly topics?: readonly string[];
+    readonly transactionHash?: string;
+  }[];
+  readonly txTargetsByHash?: ReadonlyMap<string, IndirectCallerBlockTxTarget>;
+}
+
+export interface IndirectCallerTrackerOptions {
+  readonly triggerAddresses: Iterable<string>;
+  readonly directAddresses?: Iterable<string>;
+  readonly nonTriggerLogEmitters?: Iterable<string>;
+  readonly maxEntries?: number;
+  readonly seedAddresses?: Iterable<string | IndirectCallerSeedEntry>;
+  readonly seedPath?: string;
+  readonly persistPath?: string;
+  readonly persistMinIntervalMs?: number;
+  readonly loadPersisted?: boolean;
+  readonly onLog?: (level: "info" | "warn" | "error", msg: string) => void;
+}
 
 function defaultForceIncludeRoutersPath(): string {
   if (existsSync(DEFAULT_FORCE_INCLUDE_ROUTERS_PATH)) {
     return DEFAULT_FORCE_INCLUDE_ROUTERS_PATH;
   }
   return fileURLToPath(new URL("../../../searcher/pools/force-include-routers.json", import.meta.url));
+}
+
+export function defaultIndirectCallersPath(): string {
+  const rel = resolve("searcher", "pools", "indirect-callers.json");
+  if (existsSync(rel)) {
+    return rel;
+  }
+  return fileURLToPath(new URL("../../../searcher/pools/indirect-callers.json", import.meta.url));
+}
+
+function parseIndirectCallerEntries(raw: unknown): IndirectCallerEntry[] {
+  const items = Array.isArray(raw)
+    ? raw
+    : raw && typeof raw === "object"
+      ? ((raw as Record<string, unknown>).entries ?? (raw as Record<string, unknown>).callers)
+      : undefined;
+  if (!Array.isArray(items)) return [];
+  const out: IndirectCallerEntry[] = [];
+  for (const item of items) {
+    if (typeof item === "string") {
+      const addr = normalizeNonZeroAddress(item);
+      if (addr) out.push({ address: addr, lastSeenBlock: 0, hits: 1 });
+      continue;
+    }
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const addr = normalizeNonZeroAddress(rec.address);
+    if (!addr) continue;
+    const rawBlk = Number(rec.lastSeenBlock ?? rec.lastBlock ?? 0);
+    const lastSeenBlock = Number.isSafeInteger(rawBlk) && rawBlk >= 0 ? rawBlk : 0;
+    const rawHits = Number(rec.hits ?? rec.txCount ?? 1);
+    const hits = Number.isSafeInteger(rawHits) && rawHits >= 1 ? rawHits : 1;
+    out.push({ address: addr, lastSeenBlock, hits });
+  }
+  return out;
+}
+
+/**
+ * Data-driven bounded-LRU tracker of indirect callers (`tx.to` and EIP-7702 delegates)
+ * whose canonical mined transactions emitted logs on addresses in the live touch set.
+ * Seeds optionally from historical Parquet discovery (`indirect-callers.json`), updates from
+ * live BlockScan canonical blocks with zero extra RPC, and persists atomically across restarts.
+ */
+export class IndirectCallerTracker {
+  readonly maxEntries: number;
+  readonly triggerAddresses: ReadonlySet<string>;
+  readonly directAddresses: ReadonlySet<string>;
+  readonly nonTriggerLogEmitters: ReadonlySet<string>;
+  readonly persistPath?: string;
+  readonly persistMinIntervalMs: number;
+
+  // Map preserves insertion order: index 0 is LRU, last key is MRU.
+  private readonly entries = new Map<string, IndirectCallerEntry>();
+  private dirty = false;
+  private lastPersistAtMs = 0;
+
+  public seededCount = 0;
+  public learnedNewCount = 0;
+  public evictionCount = 0;
+  public blockObservations = 0;
+  public triggerLogHits = 0;
+  public persistWriteCount = 0;
+  public lastObservedBlock: number | null = null;
+
+  constructor(opts: IndirectCallerTrackerOptions) {
+    const max = opts.maxEntries ?? DEFAULT_INDIRECT_CALLERS_MAX_ENTRIES;
+    if (!Number.isSafeInteger(max) || max <= 0) {
+      throw new Error(`IndirectCallerTracker maxEntries must be positive integer, got ${max}`);
+    }
+    this.maxEntries = max;
+
+    const nonTriggers = new Set<string>();
+    const rawNonTriggers = opts.nonTriggerLogEmitters ?? [WETH_MAINNET_LOWER];
+    for (const addr of rawNonTriggers) {
+      const norm = normalizeNonZeroAddress(addr);
+      if (norm) nonTriggers.add(norm);
+    }
+    this.nonTriggerLogEmitters = nonTriggers;
+
+    const triggers = new Set<string>();
+    for (const addr of opts.triggerAddresses) {
+      const norm = normalizeNonZeroAddress(addr);
+      if (norm && !nonTriggers.has(norm)) triggers.add(norm);
+    }
+    this.triggerAddresses = triggers;
+
+    const directs = new Set<string>();
+    if (opts.directAddresses) {
+      for (const addr of opts.directAddresses) {
+        const norm = normalizeNonZeroAddress(addr);
+        if (norm) directs.add(norm);
+      }
+    }
+    this.directAddresses = directs;
+
+    this.persistPath = opts.persistPath?.trim() || undefined;
+    this.persistMinIntervalMs = Math.max(0, opts.persistMinIntervalMs ?? 0);
+
+    // 1. Load static Parquet historical seeds (oldest/least-frequent inserted first so
+    //    highest-block / most-frequent seeds sit toward MRU if bounded).
+    const seeds: IndirectCallerEntry[] = [];
+    if (opts.seedPath && existsSync(opts.seedPath)) {
+      try {
+        const raw = JSON.parse(readFileSync(opts.seedPath, "utf8")) as unknown;
+        seeds.push(...parseIndirectCallerEntries(raw));
+      } catch (err) {
+        opts.onLog?.("warn", `failed reading indirect-caller seed ${opts.seedPath}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    if (opts.seedAddresses) {
+      for (const item of opts.seedAddresses) {
+        if (typeof item === "string") {
+          const norm = normalizeNonZeroAddress(item);
+          if (norm) seeds.push({ address: norm, lastSeenBlock: 0, hits: 1 });
+        } else {
+          const norm = normalizeNonZeroAddress(item.address);
+          if (norm) {
+            const rawBlk = Number(item.lastSeenBlock ?? item.lastBlock ?? 0);
+            const rawHits = Number(item.hits ?? item.txCount ?? 1);
+            seeds.push({
+              address: norm,
+              lastSeenBlock: Number.isSafeInteger(rawBlk) && rawBlk >= 0 ? rawBlk : 0,
+              hits: Number.isSafeInteger(rawHits) && rawHits >= 1 ? rawHits : 1,
+            });
+          }
+        }
+      }
+    }
+    if (seeds.length > 0) {
+      seeds.sort(
+        (a, b) =>
+          a.lastSeenBlock - b.lastSeenBlock ||
+          a.hits - b.hits ||
+          a.address.localeCompare(b.address),
+      );
+      for (const s of seeds) {
+        if (this.directAddresses.has(s.address)) continue;
+        this.upsertInternal(s.address, s.lastSeenBlock, s.hits, false);
+      }
+      this.seededCount = this.entries.size;
+    }
+
+    // 2. Load persisted dynamic learned entries AFTER seeds so live recency takes MRU precedence.
+    if (opts.loadPersisted !== false && this.persistPath && existsSync(this.persistPath)) {
+      try {
+        const raw = JSON.parse(readFileSync(this.persistPath, "utf8")) as unknown;
+        const persisted = parseIndirectCallerEntries(raw);
+        for (const p of persisted) {
+          if (this.directAddresses.has(p.address)) continue;
+          this.upsertInternal(p.address, p.lastSeenBlock, p.hits, false);
+        }
+      } catch (err) {
+        opts.onLog?.("warn", `failed reading learned-caller file ${this.persistPath}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    this.dirty = false;
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
+
+  has(address: string): boolean {
+    const norm = normalizeNonZeroAddress(address);
+    return norm !== null && this.entries.has(norm);
+  }
+
+  get(address: string): IndirectCallerEntry | undefined {
+    const norm = normalizeNonZeroAddress(address);
+    return norm ? this.entries.get(norm) : undefined;
+  }
+
+  snapshot(): readonly IndirectCallerEntry[] {
+    return [...this.entries.values()];
+  }
+
+  private upsertInternal(
+    address: string,
+    blockNumber: number,
+    hitIncrement: number,
+    countEviction: boolean,
+  ): boolean {
+    const prev = this.entries.get(address);
+    if (prev !== undefined) {
+      this.entries.delete(address);
+      this.entries.set(address, {
+        address,
+        lastSeenBlock: Math.max(prev.lastSeenBlock, blockNumber),
+        hits: prev.hits + hitIncrement,
+      });
+      return false;
+    }
+    while (this.entries.size >= this.maxEntries) {
+      const oldest = this.entries.keys().next().value;
+      if (oldest === undefined) break;
+      this.entries.delete(oldest);
+      if (countEviction) this.evictionCount++;
+    }
+    this.entries.set(address, {
+      address,
+      lastSeenBlock: blockNumber,
+      hits: Math.max(1, hitIncrement),
+    });
+    return true;
+  }
+
+  /**
+   * Observes one validated canonical block's logs + per-tx target map.
+   * For every tx whose status isn't failed and whose logs emitted on an address
+   * in `triggerAddresses`, adds `tx.to` and EIP-7702 delegates into the bounded LRU.
+   */
+  observeCanonicalBlock(input: ObserveCanonicalBlockLogsInput): {
+    readonly matchedTxHashes: number;
+    readonly recordedCallers: number;
+    readonly newCallers: number;
+  } {
+    this.blockObservations++;
+    if (Number.isSafeInteger(input.blockNumber)) {
+      this.lastObservedBlock =
+        this.lastObservedBlock === null
+          ? input.blockNumber
+          : Math.max(this.lastObservedBlock, input.blockNumber);
+    }
+    if (!input.txTargetsByHash || input.txTargetsByHash.size === 0 || input.logs.length === 0) {
+      return { matchedTxHashes: 0, recordedCallers: 0, newCallers: 0 };
+    }
+
+    const hitTxHashes = new Set<string>();
+    for (const log of input.logs) {
+      const logAddr = normalizeNonZeroAddress(log.address);
+      if (!logAddr || this.nonTriggerLogEmitters.has(logAddr) || !this.triggerAddresses.has(logAddr)) {
+        continue;
+      }
+      this.triggerLogHits++;
+      if (typeof log.transactionHash !== "string" || !HASH_RE.test(log.transactionHash)) continue;
+      hitTxHashes.add(log.transactionHash.toLowerCase());
+    }
+
+    if (hitTxHashes.size === 0) {
+      return { matchedTxHashes: 0, recordedCallers: 0, newCallers: 0 };
+    }
+
+    let recordedCallers = 0;
+    let newCallers = 0;
+    for (const txHash of hitTxHashes) {
+      const target = input.txTargetsByHash.get(txHash);
+      if (!target || target.status === 0) continue;
+
+      const candidates = new Set<string>();
+      const to = normalizeNonZeroAddress(target.to);
+      if (to && !this.directAddresses.has(to)) {
+        candidates.add(to);
+      }
+      if (Array.isArray(target.delegates)) {
+        for (const d of target.delegates) {
+          const delAddr = normalizeNonZeroAddress(d);
+          if (delAddr && !this.directAddresses.has(delAddr)) {
+            candidates.add(delAddr);
+          }
+        }
+      }
+
+      for (const caller of candidates) {
+        const added = this.upsertInternal(caller, input.blockNumber, 1, true);
+        recordedCallers++;
+        if (added) {
+          this.learnedNewCount++;
+          newCallers++;
+        }
+        this.dirty = true;
+      }
+    }
+
+    if (this.dirty && this.persistPath) {
+      const now = Date.now();
+      if (
+        (newCallers > 0 && this.persistMinIntervalMs === 0) ||
+        now - this.lastPersistAtMs >= this.persistMinIntervalMs
+      ) {
+        this.flush();
+      }
+    }
+
+    return {
+      matchedTxHashes: hitTxHashes.size,
+      recordedCallers,
+      newCallers,
+    };
+  }
+
+  flush(): boolean {
+    if (!this.persistPath || !this.dirty) return false;
+    try {
+      const dir = dirname(this.persistPath);
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const tmp = `${this.persistPath}.tmp.${process.pid}.${Date.now()}`;
+      const doc: IndirectCallerPersistedDocument = {
+        schemaVersion: 1,
+        maxEntries: this.maxEntries,
+        updatedAt: new Date().toISOString(),
+        entries: [...this.entries.values()],
+      };
+      writeFileSync(tmp, JSON.stringify(doc, null, 2) + "\n", { mode: 0o600 });
+      renameSync(tmp, this.persistPath);
+      this.dirty = false;
+      this.lastPersistAtMs = Date.now();
+      this.persistWriteCount++;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  metrics(): Record<string, number | null> {
+    return {
+      count: this.entries.size,
+      maxEntries: this.maxEntries,
+      seededCount: this.seededCount,
+      learnedNewCount: this.learnedNewCount,
+      evictionCount: this.evictionCount,
+      blockObservations: this.blockObservations,
+      triggerLogHits: this.triggerLogHits,
+      persistWriteCount: this.persistWriteCount,
+      lastObservedBlock: this.lastObservedBlock,
+    };
+  }
+}
+
+export interface IndirectCallerPersistedDocument {
+  readonly schemaVersion: 1;
+  readonly maxEntries: number;
+  readonly updatedAt: string;
+  readonly entries: readonly IndirectCallerEntry[];
 }
 
 /**
@@ -125,6 +513,7 @@ function defaultForceIncludeRoutersPath(): string {
  */
 export function buildPublicMempoolTouchAddressSet(input: PublicMempoolTouchAddressSetInput): {
   readonly addresses: ReadonlySet<string>;
+  readonly learnTriggerAddresses: ReadonlySet<string>;
   readonly breakdown: PublicMempoolTouchAddressBreakdown;
 } {
   const poolAndDep = new Set<string>();
@@ -177,6 +566,13 @@ export function buildPublicMempoolTouchAddressSet(input: PublicMempoolTouchAddre
     }
   }
 
+  const learnTriggerAddresses = new Set<string>([
+    ...poolAndDep,
+    ...claimDeps,
+    ...extraSet,
+  ]);
+  learnTriggerAddresses.delete(WETH_MAINNET_LOWER);
+
   const addresses = new Set<string>([
     ...poolAndDep,
     ...claimDeps,
@@ -187,6 +583,7 @@ export function buildPublicMempoolTouchAddressSet(input: PublicMempoolTouchAddre
 
   return {
     addresses,
+    learnTriggerAddresses,
     breakdown: Object.freeze({
       total: addresses.size,
       poolAndDependencyCount: poolAndDep.size,
@@ -200,21 +597,33 @@ export function buildPublicMempoolTouchAddressSet(input: PublicMempoolTouchAddre
 
 /**
  * Cheap zero-RPC admission prefilter applied before any simulation or queue entry.
- * Admits a pending tx only when `to` or an EIP-7702 `authorizationList` delegate
- * matches a known graph/claim touch address or declared router/intake target.
+ * Tier 1 (`direct`): `to` or EIP-7702 delegate matches a known graph/claim touch address or declared router/intake target.
+ * Tier 2 (`learned`): `to` or EIP-7702 delegate matches a data-driven indirect caller learned from mined blocks or Parquet seed.
  */
 export class PublicMempoolAdmissionFilter {
   readonly touchAddresses: ReadonlySet<string>;
   readonly breakdown: PublicMempoolTouchAddressBreakdown;
+  readonly indirectCallerTracker?: IndirectCallerTracker;
 
   public admittedCount = 0;
+  public admittedByDirectCount = 0;
+  public admittedByLearnedCount = 0;
   public droppedCount = 0;
   public admittedByToCount = 0;
   public admittedByDelegateCount = 0;
   public droppedNoTargetCount = 0;
   public droppedUnmatchedAddressCount = 0;
 
-  constructor(input: PublicMempoolTouchAddressSetInput | { readonly addresses: ReadonlySet<string>; readonly breakdown?: PublicMempoolTouchAddressBreakdown }) {
+  constructor(
+    input:
+      | PublicMempoolTouchAddressSetInput
+      | {
+          readonly addresses: ReadonlySet<string>;
+          readonly breakdown?: PublicMempoolTouchAddressBreakdown;
+          readonly indirectCallerTracker?: IndirectCallerTracker;
+        },
+  ) {
+    this.indirectCallerTracker = input.indirectCallerTracker;
     if ("addresses" in input) {
       this.touchAddresses = new Set([...input.addresses].map((a) => a.toLowerCase()));
       this.breakdown = input.breakdown ?? Object.freeze({
@@ -237,14 +646,32 @@ export class PublicMempoolAdmissionFilter {
   ): PublicMempoolAdmissionDecision {
     const to = normalizeNonZeroAddress(tx.to);
     if (to && this.touchAddresses.has(to)) {
-      return { admitted: true, reason: "to", matchedAddress: to };
+      return { admitted: true, tier: "direct", reason: "to", matchedAddress: to };
     }
     const auths = tx.authorizationList;
     if (Array.isArray(auths)) {
       for (const auth of auths) {
         const delegate = normalizeNonZeroAddress(auth?.address);
         if (delegate && this.touchAddresses.has(delegate)) {
-          return { admitted: true, reason: "eip7702_delegate", matchedAddress: delegate };
+          return { admitted: true, tier: "direct", reason: "eip7702_delegate", matchedAddress: delegate };
+        }
+      }
+    }
+    if (this.indirectCallerTracker) {
+      if (to && this.indirectCallerTracker.has(to)) {
+        return { admitted: true, tier: "learned", reason: "learned_to", matchedAddress: to };
+      }
+      if (Array.isArray(auths)) {
+        for (const auth of auths) {
+          const delegate = normalizeNonZeroAddress(auth?.address);
+          if (delegate && this.indirectCallerTracker.has(delegate)) {
+            return {
+              admitted: true,
+              tier: "learned",
+              reason: "learned_eip7702_delegate",
+              matchedAddress: delegate,
+            };
+          }
         }
       }
     }
@@ -260,7 +687,9 @@ export class PublicMempoolAdmissionFilter {
     const decision = this.check(tx);
     if (decision.admitted) {
       this.admittedCount++;
-      if (decision.reason === "to") this.admittedByToCount++;
+      if (decision.tier === "direct") this.admittedByDirectCount++;
+      else this.admittedByLearnedCount++;
+      if (decision.reason === "to" || decision.reason === "learned_to") this.admittedByToCount++;
       else this.admittedByDelegateCount++;
     } else {
       this.droppedCount++;
@@ -277,7 +706,11 @@ export class PublicMempoolAdmissionFilter {
       claimDependencyCount: this.breakdown.claimDependencyCount,
       canonicalIntakeCount: this.breakdown.canonicalIntakeCount,
       forceIncludeRouterCount: this.breakdown.forceIncludeRouterCount,
+      learnedCallerCount: this.indirectCallerTracker?.size ?? 0,
+      seededCallerCount: this.indirectCallerTracker?.seededCount ?? 0,
       admittedCount: this.admittedCount,
+      admittedByDirectCount: this.admittedByDirectCount,
+      admittedByLearnedCount: this.admittedByLearnedCount,
       droppedCount: this.droppedCount,
       admittedByToCount: this.admittedByToCount,
       admittedByDelegateCount: this.admittedByDelegateCount,
