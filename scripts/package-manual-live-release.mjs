@@ -92,7 +92,7 @@ function copyTreeFiltered(src, dst) {
   }
 }
 
-function buildFreshBoundaryTestSource(discoveryToBlock, sqlRows) {
+export function buildFreshBoundaryTestSource(discoveryToBlock, sqlRows) {
   const candidateDirections = Math.min(95_000, sqlRows - 1);
   const unavailable = sqlRows - candidateDirections;
   return `import assert from 'node:assert/strict';
@@ -586,7 +586,7 @@ export async function packageManualLiveRelease({
     join(stagingRelease, 'sql-live-policy.mjs'),
   );
   copyFileSync(
-    join(REPO_ROOT, 'scripts/sql-bounded-live-launcher.mjs'),
+    join(REPO_ROOT, 'scripts/bounded-live-launcher.mjs'),
     join(stagingRelease, 'bounded-live-launcher.mjs'),
   );
   writeFileSync(

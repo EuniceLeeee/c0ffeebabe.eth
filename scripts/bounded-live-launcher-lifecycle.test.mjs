@@ -5,7 +5,8 @@ import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { RunWindow, makeRunConfig, sha, shaFile, classifyStopReason, failureEvidence,
-  retryableBalanceFailure, RENEW_RPC_DEADLINE_MS, RENEW_RETRY_MS, RENEW_INTERVAL_MS } from './bounded-live-launcher.mjs';
+  retryableBalanceFailure, RENEW_RPC_DEADLINE_MS, RENEW_RETRY_MS, RENEW_INTERVAL_MS,
+  STRATEGIES, permitModeForStrategy, resolveResumePrices } from './bounded-live-launcher.mjs';
 
 const source = readFileSync(new URL('./bounded-live-launcher.mjs', import.meta.url), 'utf8');
 function between(start, end) {
@@ -80,6 +81,9 @@ async function lifecycle(scenario) {
     return 2_000_000_000_000_000n;
   };
   const deps = { dirname, join, assert, sha, shaFile: file => sha(files.get(file)), RunWindow, makeRunConfig,
+    STRATEGIES, permitModeForStrategy, resolveResumePrices, SQL_BLOCKS: 3000, SQL_PROFIT_MODE: 'positive-ev',
+    verifySqlTables() {}, inspectLiveContinuationJournal() {}, seedBindingsCacheFromContinuation() {},
+    chmodSync() {}, rmSync() {},
     prepareRunReady: async () => {
       events.push('ready-activation');
       assert(!files.has(marker)&&!files.has(join(run,'permit.json')));
@@ -272,12 +276,14 @@ for (const outcome of ['success', 'nonzero', 'throws', 'active-service', 'cleanu
     const options = { profile: '/mock/profile.json', blocks: 3 }, release = { config: base, readySha256: sha('ready') };
     const files = new Map([[options.profile, 'profile'], [profile.ready, 'ready']]);
     let destroyed = 0, invoked = 0, cleaned = 0, diskChecked = 0; const logged = [];
-    const deps = { assert, join, sha, shaFile: file => sha(files.get(file)), makeRunConfig, MARKER: '/mock/marker', UNIT: 'mock.service',
+    const deps = { assert, join, sha, shaFile: file => sha(files.get(file)), makeRunConfig,
+      STRATEGIES, permitModeForStrategy, resolveResumePrices, SQL_PROFIT_MODE: 'positive-ev',
+      MARKER: '/mock/marker', UNIT: 'mock.service',
       MANUAL_RUNS: profile.runs,
       process: { getuid: () => 0 }, assertNoSearcher() {}, existsSync: file => files.has(file),
       inspector: async () => ({ provider: { destroy() { destroyed++; } },
         ethers: { Wallet: class { constructor() { this.address = profile.wallet; } } } }),
-      receiveKey: async () => { if (outcome === 'no-confirmation') throw new Error('not confirmed'); return 'mock-not-a-key'; },
+      receiveKey: async () => { if (outcome === 'no-confirmation') throw new Error('not confirmed'); return { owner: 'mock-not-a-key' }; },
       randomUUID: () => '00000000-0000-0000-0000-000000000000',
       statfsSync: () => ({ bavail: ['low-disk', 'cleanup-failure'].includes(outcome) ? 3 : 80, bsize: 1024 ** 3 }),
       cleanupOldRunLogs(root, current, options) {

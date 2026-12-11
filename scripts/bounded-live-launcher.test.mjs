@@ -2,12 +2,16 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { spawnSync } from 'node:child_process';
-import { closeSync, ftruncateSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, closeSync, ftruncateSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { Readable } from 'node:stream';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer } from 'node:http';
-import { RunWindow, makeRunConfig, parseArguments, shaFile, classifyStopReason, failureEvidence,
+import { RunWindow, makeRunConfig, parseArguments, permitModeForStrategy, receiveKey,
+  redactLauncherLine, resolveResumePrices, shaFile, classifyStopReason, failureEvidence,
   readWalletBalance, verifyLaunchProtocolAcceptance } from './bounded-live-launcher.mjs';
+import { buildFreshBoundaryTestSource } from './package-manual-live-release.mjs';
+import { PRODUCTION_BOTVM_ADDRESS, PRODUCTION_BOTVM_CODE_HASH, PRODUCTION_BOTVM_OWNER } from './production-startup-package.mjs';
 import { computeFamilySemanticDigest, writeAcceptanceReceiptAtomic } from './protocol-acceptance-guard.mjs';
 import { parseClientArgs } from './cloud-live.mjs';
 import { captureBoundedLiveSession } from '../listener/src/shared/bounded-live-session.ts';
@@ -574,4 +578,159 @@ test('strategy is explicit per run: backrun reuses the guarded runtime and binds
   const window = new RunWindow({ runId: 'backrun-run', profile, blocks: 100, balance: baseline, now: 100000, strategy: 'backrun' });
   assert.equal(window.permit.mode, 'backrun');
   assert.equal(fresh().permit.mode, 'standalone');
+});
+
+test('receiveKey and redactLauncherLine handle OWNER_PRIVATE_KEY and MEV_BLOCKER_KEY safely', async () => {
+  const ownerKey = '0x' + 'ab'.repeat(32);
+  const mevBlockerKey = '0x' + 'cd'.repeat(24);
+  const parsedOwnerOnly = await receiveKey(
+    Readable.from([JSON.stringify({ OWNER_PRIVATE_KEY: ownerKey, confirmation: 'human-start' })]),
+  );
+  assert.deepEqual(parsedOwnerOnly, { owner: ownerKey });
+
+  const parsedWithBlocker = await receiveKey(
+    Readable.from([JSON.stringify({ OWNER_PRIVATE_KEY: ownerKey, MEV_BLOCKER_KEY: mevBlockerKey, confirmation: 'human-start' })]),
+  );
+  assert.deepEqual(parsedWithBlocker, { owner: ownerKey, mevBlocker: mevBlockerKey });
+
+  await assert.rejects(
+    receiveKey(Readable.from([JSON.stringify({ OWNER_PRIVATE_KEY: ownerKey, MEV_BLOCKER_KEY: 'not-hex', confirmation: 'human-start' })])),
+    /MEV Blocker/,
+  );
+  await assert.rejects(
+    receiveKey(Readable.from([JSON.stringify({ OWNER_PRIVATE_KEY: ownerKey, confirmation: 'wrong' })])),
+  );
+
+  const rpc = 'https://eth-mainnet.example.invalid/v2/secret_token_123';
+  const redacted = redactLauncherLine(
+    `connecting ${rpc} pk=${ownerKey} mb=${mevBlockerKey} other=https://searchers.mevblocker.io/foo`,
+    { secret: ownerKey, endpoint: rpc, mevBlockerKey },
+  );
+  assert(!redacted.includes(ownerKey));
+  assert(!redacted.includes(mevBlockerKey));
+  assert(!redacted.includes('secret_token_123'));
+  assert(redacted.includes('[KEY_REDACTED]'));
+  assert(redacted.includes('[MEV_BLOCKER_KEY_REDACTED]'));
+  assert(redacted.includes('[RPC_REDACTED]'));
+  assert(redacted.includes('[URL_REDACTED]'));
+});
+
+test('SQL-policy profile supports blockscan|backrun strategies, pin checks, and exact packaged release boundary tests', async () => {
+  const sqlProfile = '/sealed/release/profile.json';
+  const pinHex = 'a'.repeat(64);
+  assert.equal(parseArguments(['--check'], { profileMode: 'sql', defaultProfile: sqlProfile }).blocks, 3000);
+  assert.equal(
+    parseArguments(['--check', '--profile', sqlProfile, '--release-sha256', pinHex, '--strategy', 'backrun'], {
+      profileMode: 'sql',
+      defaultProfile: sqlProfile,
+    }).strategy,
+    'backrun',
+  );
+  assert.throws(
+    () => parseArguments(['--check', '--profit-mode', 'positive-gross-profit'], { profileMode: 'sql', defaultProfile: sqlProfile }),
+    /only positive-ev/,
+  );
+  assert.throws(
+    () => parseArguments(['--check', '--release-sha256', 'bad'], { profileMode: 'sql', defaultProfile: sqlProfile }),
+    /invalid release pin/,
+  );
+  assert.equal(resolveResumePrices({ priceSource: 'native-fresh' }, undefined), '0');
+  assert.equal(resolveResumePrices({ priceSource: 'continuation-handoff' }, undefined), '1');
+  assert.throws(() => resolveResumePrices({ priceSource: 'native-fresh' }, '1'), /native-fresh release requires/);
+  assert.equal(permitModeForStrategy('blockscan'), 'standalone');
+  assert.equal(permitModeForStrategy('backrun'), 'backrun');
+
+  // Verify packager copies the single canonical bounded-live-launcher.mjs and the packaged file passes fresh-boundary tests
+  const packagerSrc = readFileSync(new URL('./package-manual-live-release.mjs', import.meta.url), 'utf8');
+  assert(packagerSrc.includes("join(REPO_ROOT, 'scripts/bounded-live-launcher.mjs')"));
+  assert(!packagerSrc.includes('sql-bounded-live-launcher.mjs'));
+
+  const staging = mkdtempSync(join(tmpdir(), 'mev-packaged-launcher-'));
+  try {
+    for (const file of [
+      'bounded-live-launcher.mjs',
+      'sql-live-policy.mjs',
+      'production-startup-package.mjs',
+      'bounded-live-run-cleanup.mjs',
+    ]) {
+      copyFileSync(new URL('./' + file, import.meta.url), join(staging, file));
+    }
+    // production-startup-package.mjs inside a packaged release loads from ./runtime/listener/src/searcher/production-startup-package.mjs
+    mkdirSync(join(staging, 'runtime/listener/src/searcher'), { recursive: true });
+    copyFileSync(
+      new URL('../listener/src/searcher/production-startup-package.mjs', import.meta.url),
+      join(staging, 'runtime/listener/src/searcher/production-startup-package.mjs'),
+    );
+    copyFileSync(
+      new URL('../listener/src/searcher/protocol-acceptance-guard-core.mjs', import.meta.url),
+      join(staging, 'runtime/listener/src/searcher/protocol-acceptance-guard-core.mjs'),
+    );
+    mkdirSync(join(staging, 'acceptance'), { recursive: true });
+    const cutoffHash = '0x' + 'b'.repeat(64);
+    writeFileSync(
+      join(staging, 'acceptance/activation.json'),
+      JSON.stringify({
+        activeSelectors: ['0x128acb08'],
+        familyEnv: { SEARCHER_FAMILY_SELECTOR_128ACB08_ENABLED: '1' },
+        discoveryToBlock: 100,
+        discoveryHash: cutoffHash,
+      }) + '\n',
+    );
+    writeFileSync(join(staging, 'fresh-boundary.test.mjs'), buildFreshBoundaryTestSource(100, 100_000));
+
+    // Notice bounded-live-ready.mjs and protocol-acceptance-guard.mjs are intentionally absent in staging,
+    // matching what package-manual-live-release.mjs seals.
+    const packagedBoundary = spawnSync(process.execPath, ['--test', join(staging, 'fresh-boundary.test.mjs')], {
+      encoding: 'utf8',
+    });
+    assert.equal(packagedBoundary.status, 0, packagedBoundary.stderr || packagedBoundary.stdout);
+
+    // Also verify packaged makeRunConfig for both blockscan and backrun strategies directly via Node
+    const cfgProbe = spawnSync(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        `
+        import assert from 'node:assert/strict';
+        import { createHash } from 'node:crypto';
+        import { realpathSync } from 'node:fs';
+        import { makeRunConfig, parseArguments } from ${JSON.stringify(join(staging, 'bounded-live-launcher.mjs'))};
+        assert.equal(parseArguments(['--check']).blocks, 3000);
+        const releaseDir = realpathSync(${JSON.stringify(staging)});
+        const profile = { wallet: ${JSON.stringify(PRODUCTION_BOTVM_OWNER)}, executor: ${JSON.stringify(PRODUCTION_BOTVM_ADDRESS)},
+          executorCodeHash: ${JSON.stringify(PRODUCTION_BOTVM_CODE_HASH)}, release: releaseDir,
+          node: releaseDir + '/bin/node',
+          runs: '/opt/mev-cloud/manual-live/runs', rpcFile: '/opt/mev-cloud/manual-live/rpc-private.json' };
+        const files = [['bin/node', ${JSON.stringify('0'.repeat(64))}], ['checks.json', ${JSON.stringify('0'.repeat(64))}],
+            ['production-startup-package.mjs', ${JSON.stringify('0'.repeat(64))}], ['sql-live-policy.mjs', ${JSON.stringify('0'.repeat(64))}],
+            ['bounded-live-launcher.mjs', ${JSON.stringify('0'.repeat(64))}], ['bounded-live-run-cleanup.mjs', ${JSON.stringify('0'.repeat(64))}],
+            ['acceptance/activation.json', ${JSON.stringify('0'.repeat(64))}], ['acceptance/protocol-acceptance-receipt.json', ${JSON.stringify('0'.repeat(64))}],
+            ['runtime/out/BotVM.sol/BotVM.json', ${JSON.stringify('0'.repeat(64))}], ['runtime/listener/src/searcher/production-startup-package.mjs', ${JSON.stringify('0'.repeat(64))}],
+            ['runtime/listener/src/searcher/main.ts', ${JSON.stringify('0'.repeat(64))}], ['runtime/listener/rust-enumerator/blockscan_enumerator.node', ${JSON.stringify('0'.repeat(64))}],
+            ['runtime/listener/rust-enumerator/blockscan_enumerator.build.json', ${JSON.stringify('0'.repeat(64))}],
+            ['runtime-input/candidate-instances.ndjson.gz', ${JSON.stringify('0'.repeat(64))}], ['runtime-input/fixed-edge-manifest.json', ${JSON.stringify('0'.repeat(64))}],
+            ['runtime-input/funding.json', ${JSON.stringify('0'.repeat(64))}], ['runtime-input/sql-live-input.json', ${JSON.stringify('d'.repeat(64))}]];
+        const sourceBundleSha256 = createHash('sha256').update(JSON.stringify(files.filter(([name]) => name.startsWith('runtime/')))).digest('hex');
+        const release = { schemaVersion: 1, head: ${JSON.stringify('a'.repeat(40))}, sourceBundleSha256,
+          ready24: { inputPath: releaseDir + '/runtime-input/sql-live-input.json', inputSha256: ${JSON.stringify('d'.repeat(64))},
+            rows: 10, fromBlock: 90, toBlock: 100, cutoffHash: ${JSON.stringify(cutoffHash)} },
+          priceSource: 'native-fresh', blocks: 3000,
+          config: (await import(${JSON.stringify(join(staging, 'production-startup-package.mjs'))})).buildSealedLiveSettings({ SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_ENABLED: '0' }),
+          files };
+        const bs = makeRunConfig(profile, '/runs/bs', release, { resumePrices: '0', strategy: 'blockscan' });
+        const br = makeRunConfig(profile, '/runs/br', release, { resumePrices: '0', strategy: 'backrun' });
+        assert.equal(bs.SEARCHER_BACKRUN_TRIGGER, undefined);
+        assert.equal(bs.SEARCHER_BACKRUN_ALLOW_LIVE, undefined);
+        assert.equal(br.SEARCHER_BACKRUN_TRIGGER, 'mev-blocker');
+        assert.equal(br.SEARCHER_BACKRUN_ALLOW_LIVE, '1');
+        assert.equal(br.SEARCHER_BACKRUN_SHADOW_LOG, '/runs/br/backrun-shadow.jsonl');
+        `,
+      ],
+      { encoding: 'utf8' },
+    );
+    assert.equal(cfgProbe.status, 0, cfgProbe.stderr || cfgProbe.stdout);
+  } finally {
+    rmSync(staging, { recursive: true, force: true });
+  }
 });
