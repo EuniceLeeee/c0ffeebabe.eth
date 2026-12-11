@@ -80,6 +80,7 @@ export interface BackrunVictimRuntime {
     readonly skipSenderNonceCheck?: boolean;
     readonly blockPrefixTxs?: readonly BackrunPendingTxEvent[];
     readonly evalBudgetMs?: number;
+    readonly onWaveReady?: (wave: BackrunEvaluatedWave) => Promise<void> | void;
     readonly signal?: AbortSignal;
   }): Promise<BackrunEvaluationReport>;
   shutdown(): Promise<void>;
@@ -444,6 +445,7 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
         ...(input.minedTxHashes ? { minedTxHashes: input.minedTxHashes } : {}),
         ...(input.skipSenderNonceCheck ? { skipSenderNonceCheck: true } : {}),
         ...(input.blockPrefixTxs ? { blockPrefixTxs: input.blockPrefixTxs } : {}),
+        ...(input.onWaveReady ? { onWaveReady: input.onWaveReady } : {}),
         ...(input.signal ? { signal: input.signal } : {}),
       });
     },

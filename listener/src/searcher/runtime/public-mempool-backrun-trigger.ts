@@ -1,0 +1,583 @@
+import { dirname, join } from "node:path";
+import { ethers } from "ethers";
+import {
+  assertPendingBoundedLiveSession,
+  captureBoundedLiveSession,
+} from "../../shared/bounded-live-session.js";
+import type { BuilderEvidenceSink } from "../../shared/builder-observations.js";
+import { resolveProfitMode } from "../../shared/profit-mode.js";
+import type { BuilderEndpoint } from "../../submitter.js";
+import {
+  scrubBackrunSecrets,
+  type BackrunCollector,
+  type BackrunPendingTxEvent,
+} from "../backrun/types.js";
+import type { BackrunEvaluatedWave, BackrunEvaluationOutcome } from "../backrun/victim-evaluator.js";
+import {
+  BuilderBundleExecutor,
+  resolveConfiguredBuilderEndpoints,
+} from "../execution/builder-bundle-channel.js";
+import { MevBlockerExecutor } from "../execution/mev-blocker-channel.js";
+import { MevBlockerWsCollector } from "../orderflow/mev-blocker-source.js";
+import {
+  PublicMempoolAdmissionFilter,
+  PublicMempoolWsCollector,
+  serializeBackrunTxToRawHex,
+} from "../orderflow/public-mempool-source.js";
+import { createBackrunVictimRuntime, type BackrunVictimRuntime } from "./backrun-victim-runtime.js";
+import type { assembleLiveBlockScanRuntime } from "./live-blockscan-runtime.js";
+import {
+  startMevBlockerBackrunTrigger,
+  type MevBlockerBackrunTrigger,
+} from "./mev-blocker-backrun-trigger.js";
+
+type LiveBlockScanRuntime = Awaited<ReturnType<typeof assembleLiveBlockScanRuntime>>;
+
+export type BackrunTriggerMode =
+  | "off"
+  | "mev-blocker"
+  | "public-mempool"
+  | "mev-blocker,public-mempool";
+
+export interface BackrunTriggerConfig {
+  readonly mode: BackrunTriggerMode;
+  readonly mevBlocker: boolean;
+  readonly publicMempool: boolean;
+}
+
+/**
+ * Parses `SEARCHER_BACKRUN_TRIGGER`.
+ * Accepts `off` (or unset/empty), `mev-blocker`, `public-mempool`, or `mev-blocker,public-mempool`.
+ */
+export function parseBackrunTriggerConfig(raw: string | undefined): BackrunTriggerConfig {
+  if (raw === undefined || raw.trim() === "" || raw.trim() === "off") {
+    return Object.freeze({ mode: "off", mevBlocker: false, publicMempool: false });
+  }
+  const tokens = raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  if (tokens.length === 0) {
+    return Object.freeze({ mode: "off", mevBlocker: false, publicMempool: false });
+  }
+  const seen = new Set<string>();
+  for (const tok of tokens) {
+    if (tok !== "mev-blocker" && tok !== "public-mempool") {
+      throw new Error(
+        "SEARCHER_BACKRUN_TRIGGER must be off, mev-blocker, public-mempool, or mev-blocker,public-mempool",
+      );
+    }
+    if (seen.has(tok)) {
+      throw new Error(`duplicate trigger source in SEARCHER_BACKRUN_TRIGGER: ${tok}`);
+    }
+    seen.add(tok);
+  }
+  const mevBlocker = seen.has("mev-blocker");
+  const publicMempool = seen.has("public-mempool");
+  const mode: BackrunTriggerMode =
+    mevBlocker && publicMempool
+      ? "mev-blocker,public-mempool"
+      : mevBlocker
+        ? "mev-blocker"
+        : "public-mempool";
+  return Object.freeze({ mode, mevBlocker, publicMempool });
+}
+
+function positiveBigInt(raw: string | undefined, fallback: bigint): bigint {
+  if (raw === undefined || raw === "") return fallback;
+  if (!/^\d+$/.test(raw)) throw new Error(`invalid integer: ${raw}`);
+  return BigInt(raw);
+}
+
+function positiveInt(raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw === "") return fallback;
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n <= 0) throw new Error(`invalid positive integer: ${raw}`);
+  return n;
+}
+
+export function resolvePublicMempoolWsUrl(
+  env: NodeJS.ProcessEnv,
+  rpcUrl: string,
+  fallbackWsUrl?: string,
+): string {
+  const configured =
+    env.SEARCHER_PUBLIC_MEMPOOL_WS_URL?.trim() ||
+    fallbackWsUrl?.trim() ||
+    env.SEARCHER_LIVE_WS_URL?.trim() ||
+    env.MAINNET_WS_URL?.trim();
+  if (configured) return configured;
+  return rpcUrl.replace(/^http(s?):\/\//, (_m, s) => (s ? "wss://" : "ws://"));
+}
+
+export interface PublicMempoolTriggerEnvSettings {
+  readonly wsUrl: string;
+  readonly concurrency: number;
+  readonly queueSize: number;
+  readonly builders: readonly BuilderEndpoint[];
+  readonly allowOurTxRevert: boolean;
+  readonly targetBlockSpan: 1 | 2;
+  readonly minNetProfitWei: bigint;
+  readonly shadowLogPath: string;
+}
+
+export function parsePublicMempoolTriggerEnv(input: {
+  readonly env: NodeJS.ProcessEnv;
+  readonly rpcUrl: string;
+  readonly fallbackWsUrl?: string;
+  readonly cwd?: string;
+}): PublicMempoolTriggerEnvSettings {
+  const { env } = input;
+  const concurrency = positiveInt(
+    env.SEARCHER_PUBLIC_MEMPOOL_CONCURRENCY ?? env.SEARCHER_BACKRUN_CONCURRENCY,
+    6,
+  );
+  const queueSize = positiveInt(
+    env.SEARCHER_PUBLIC_MEMPOOL_QUEUE_SIZE,
+    Math.max(256, concurrency * 32),
+  );
+  const builders = resolveConfiguredBuilderEndpoints(env.SEARCHER_PUBLIC_MEMPOOL_BUILDERS);
+  const minNetProfitWei = positiveBigInt(env.SEARCHER_BACKRUN_MIN_NET_WEI, 1_000_000_000_000n);
+  const targetBlockSpan: 1 | 2 =
+    (env.SEARCHER_PUBLIC_MEMPOOL_TARGET_BLOCK_SPAN ?? env.SEARCHER_BACKRUN_TARGET_BLOCK_SPAN) === "2"
+      ? 2
+      : 1;
+  const allowOurTxRevert = env.SEARCHER_PUBLIC_MEMPOOL_ALLOW_OUR_REVERT === "1";
+
+  const cwd = input.cwd ?? process.cwd();
+  const explicitShadow =
+    env.SEARCHER_PUBLIC_MEMPOOL_SHADOW_LOG?.trim() ||
+    env.SEARCHER_BACKRUN_BUILDER_SHADOW_LOG?.trim();
+  const shadowLogPath = explicitShadow
+    ? explicitShadow
+    : env.SEARCHER_BACKRUN_SHADOW_LOG?.trim()
+      ? join(dirname(env.SEARCHER_BACKRUN_SHADOW_LOG.trim()), "backrun-builder-shadow.jsonl")
+      : join(cwd, "logs", "backrun-builder-shadow.jsonl");
+
+  return {
+    wsUrl: resolvePublicMempoolWsUrl(env, input.rpcUrl, input.fallbackWsUrl),
+    concurrency,
+    queueSize,
+    builders,
+    allowOurTxRevert,
+    targetBlockSpan,
+    minNetProfitWei,
+    shadowLogPath,
+  };
+}
+
+/** Routes evaluated waves strictly to the channel corresponding to the victim's orderflow source. */
+export async function routeBackrunWaveBySource(input: {
+  readonly tx: BackrunPendingTxEvent;
+  readonly wave: BackrunEvaluatedWave;
+  readonly mevBlockerExecutor?: Pick<MevBlockerExecutor, "submitEvaluatedWave">;
+  readonly builderExecutor?: Pick<BuilderBundleExecutor, "submitEvaluatedWave">;
+}): Promise<void> {
+  if (input.tx.source === "mev-blocker") {
+    if (!input.mevBlockerExecutor) {
+      throw new Error("MEV Blocker wave produced without MEV Blocker executor");
+    }
+    await input.mevBlockerExecutor.submitEvaluatedWave(input.wave);
+    return;
+  }
+  if (input.tx.source === "public-mempool") {
+    if (!input.builderExecutor) {
+      throw new Error("Public mempool wave produced without builder executor");
+    }
+    const rawTx = input.tx.rawSignedTx ?? serializeBackrunTxToRawHex(input.tx) ?? undefined;
+    await input.builderExecutor.submitEvaluatedWave(input.wave, rawTx);
+    return;
+  }
+  throw new Error(`Unsupported live backrun tx source for channel routing: ${input.tx.source}`);
+}
+
+/**
+ * Starts the configured backrun trigger(s) (`mev-blocker`, `public-mempool`, or both in one
+ * process sharing a single `BackrunVictimRuntime` and routing each victim to its own channel).
+ */
+export async function startPublicMempoolBackrunTrigger(input: {
+  readonly runtime: LiveBlockScanRuntime;
+  readonly provider: ethers.JsonRpcProvider;
+  readonly rpcUrl: string;
+  readonly wsUrl?: string;
+  readonly executorAddress: string;
+  readonly ownerAddress: string;
+  /** Required only for live submission. */
+  readonly signerPrivateKey?: string;
+  readonly dryRun: boolean;
+  readonly env: NodeJS.ProcessEnv;
+  readonly evidence?: BuilderEvidenceSink;
+}): Promise<MevBlockerBackrunTrigger> {
+  const { env } = input;
+  const triggerConfig = parseBackrunTriggerConfig(env.SEARCHER_BACKRUN_TRIGGER);
+  if (triggerConfig.mode === "off") {
+    throw new Error("startPublicMempoolBackrunTrigger called with SEARCHER_BACKRUN_TRIGGER=off");
+  }
+  if (triggerConfig.mevBlocker && !triggerConfig.publicMempool) {
+    return startMevBlockerBackrunTrigger(input);
+  }
+
+  const allowLive = env.SEARCHER_BACKRUN_ALLOW_LIVE === "1";
+  if (!input.dryRun) {
+    if (!env.SEARCHER_LIVE_SESSION_PATH?.trim() || !env.SEARCHER_LIVE_SESSION_ID?.trim()) {
+      throw new Error(
+        "live backrun submission requires SEARCHER_LIVE_SESSION_PATH and SEARCHER_LIVE_SESSION_ID (bounded-live permit)",
+      );
+    }
+    if (!allowLive) {
+      throw new Error("live backrun submission requires SEARCHER_BACKRUN_ALLOW_LIVE=1");
+    }
+    if (!input.signerPrivateKey) {
+      throw new Error("live backrun submission requires a signer key");
+    }
+  }
+
+  const apiKey = triggerConfig.mevBlocker ? env.MEV_BLOCKER_KEY?.trim() : undefined;
+  if (triggerConfig.mevBlocker && !apiKey) {
+    throw new Error("SEARCHER_BACKRUN_TRIGGER with mev-blocker requires MEV_BLOCKER_KEY");
+  }
+
+  const settings = parsePublicMempoolTriggerEnv({
+    env,
+    rpcUrl: input.rpcUrl,
+    fallbackWsUrl: input.wsUrl,
+  });
+
+  const secrets = {
+    ...(apiKey ? { apiKey } : {}),
+    rpcUrl: settings.wsUrl,
+    ...(input.signerPrivateKey ? { privateKey: input.signerPrivateKey } : {}),
+  };
+  const safe = (msg: string) =>
+    scrubBackrunSecrets(scrubBackrunSecrets(msg, { rpcUrl: input.rpcUrl }), secrets);
+  const log = (line: string) => console.log(`[searcher/backrun-mempool] ${safe(line)}`);
+  const ownerAddress = input.ownerAddress.toLowerCase();
+
+  const admissionFilter = new PublicMempoolAdmissionFilter({
+    runtimeRoot: input.runtime.strictRuntimeRoot(),
+    claimRegistry: input.runtime.claimRegistry,
+  });
+  log(
+    `admission prefilter ready touchAddresses=${admissionFilter.touchAddresses.size} ` +
+      `poolsAndDeps=${admissionFilter.breakdown.poolAndDependencyCount} ` +
+      `claimDeps=${admissionFilter.breakdown.claimDependencyCount} ` +
+      `intake=${admissionFilter.breakdown.canonicalIntakeCount} ` +
+      `routers=${admissionFilter.breakdown.forceIncludeRouterCount}`,
+  );
+
+  const publicCollector = new PublicMempoolWsCollector({
+    wsUrl: settings.wsUrl,
+    httpRpcUrl: input.rpcUrl,
+    admissionFilter,
+    requireRawSignedTx: !input.dryRun,
+    maxDispatchQueueSize: settings.queueSize,
+    onLog: (level, msg) => {
+      const line = `[searcher/public-mempool-source] ${safe(msg)}`;
+      if (level === "error") console.error(line);
+      else if (level === "warn") console.warn(line);
+      else console.log(line);
+    },
+  });
+
+  const mevCollector = triggerConfig.mevBlocker
+    ? new MevBlockerWsCollector({
+        ...(env.MEV_BLOCKER_WS_URL ? { wsUrl: env.MEV_BLOCKER_WS_URL } : {}),
+        apiKey: apiKey!,
+        onLog: (level, msg) => {
+          const line = `[searcher/backrun-source] ${safe(msg)}`;
+          if (level === "error") console.error(line);
+          else if (level === "warn") console.warn(line);
+          else console.log(line);
+        },
+      })
+    : undefined;
+
+  let ownerSnapshot: { hash: string; balanceWei: bigint; nonce: number } | undefined;
+  let victimRuntime: BackrunVictimRuntime | undefined;
+  const ownerState = async (): Promise<{ balanceWei: bigint; nonce: number }> => {
+    const head = victimRuntime?.currentHead();
+    const tag = head?.hash ?? "latest";
+    if (ownerSnapshot && head && ownerSnapshot.hash === head.hash) return ownerSnapshot;
+    const [balance, nonce] = await Promise.all([
+      input.provider.send("eth_getBalance", [ownerAddress, tag]),
+      input.provider.send("eth_getTransactionCount", [ownerAddress, tag]),
+    ]);
+    const snap = { hash: head?.hash ?? "", balanceWei: BigInt(balance), nonce: Number(BigInt(nonce)) };
+    ownerSnapshot = snap;
+    return snap;
+  };
+
+  const profitMode = resolveProfitMode(env.SEARCHER_BLOCKSCAN_PROFIT_MODE ?? env.SEARCHER_PROFIT_MODE);
+  const resolveEdgeForStandingGuard = (id: string) => {
+    const te = victimRuntime?.graph.getEdge(id)?.tokenEdge;
+    return te
+      ? {
+          leavesStandingPosition: te.leavesStandingPosition,
+          slotKind: te.slotKind,
+          protocolAction: te.protocolAction,
+        }
+      : { leavesStandingPosition: true };
+  };
+
+  const builderExecutor = new BuilderBundleExecutor({
+    builders: settings.builders,
+    evidence: input.evidence,
+    dryRun: input.dryRun,
+    allowLiveSubmission: !input.dryRun && allowLive,
+    allowOurTxRevert: settings.allowOurTxRevert,
+    targetBlockSpan: settings.targetBlockSpan,
+    minNetProfitWei: settings.minNetProfitWei,
+    profitMode,
+    shadowLogPath: settings.shadowLogPath,
+    ...(input.dryRun || !input.signerPrivateKey ? {} : { signerPrivateKey: input.signerPrivateKey }),
+    executorAddress: input.executorAddress,
+    redactionSecrets: secrets,
+    ...(env.SEARCHER_CREDIT_LIVE_MARKER_PATH
+      ? { creditLiveMarkerPath: env.SEARCHER_CREDIT_LIVE_MARKER_PATH }
+      : {}),
+    resolveEdgeForStandingGuard,
+    getOwnerBalanceWei: async () => (await ownerState()).balanceWei,
+    getOwnerNonce: async () => (await ownerState()).nonce,
+    onLog: (level, msg) => {
+      const line = `[searcher/builder-channel] ${safe(msg)}`;
+      if (level === "error") console.error(line);
+      else if (level === "warn") console.warn(line);
+      else console.log(line);
+    },
+  });
+
+  const mevExecutor = mevCollector
+    ? new MevBlockerExecutor({
+        transport: {
+          endpointUrl: mevCollector.wsUrl,
+          sendBundleOverWs: (p) => mevCollector.sendBundleOverWs(p),
+          cancelBundleOverWs: (u) => mevCollector.cancelBundleOverWs(u),
+        },
+        dryRun: input.dryRun,
+        allowLiveSubmission: !input.dryRun && allowLive,
+        targetBlockSpan: env.SEARCHER_BACKRUN_TARGET_BLOCK_SPAN === "1" ? 1 : 2,
+        minNetProfitWei: settings.minNetProfitWei,
+        profitMode,
+        shadowLogPath: env.SEARCHER_BACKRUN_SHADOW_LOG ?? join(process.cwd(), "logs", "backrun-shadow.jsonl"),
+        ...(input.dryRun || !input.signerPrivateKey ? {} : { signerPrivateKey: input.signerPrivateKey }),
+        executorAddress: input.executorAddress,
+        redactionSecrets: secrets,
+        ...(env.SEARCHER_CREDIT_LIVE_MARKER_PATH
+          ? { creditLiveMarkerPath: env.SEARCHER_CREDIT_LIVE_MARKER_PATH }
+          : {}),
+        resolveEdgeForStandingGuard,
+        getOwnerBalanceWei: async () => (await ownerState()).balanceWei,
+        getOwnerNonce: async () => (await ownerState()).nonce,
+        onLog: (level, msg) => {
+          const line = `[searcher/backrun-channel] ${safe(msg)}`;
+          if (level === "error") console.error(line);
+          else if (level === "warn") console.warn(line);
+          else console.log(line);
+        },
+      })
+    : undefined;
+
+  const sharedCollectorView: Pick<
+    BackrunCollector,
+    "recordBlockRevert" | "isKnownBlockRevert" | "getPendingSenderTx"
+  > = {
+    recordBlockRevert(blockNumber, tx) {
+      publicCollector.recordBlockRevert(blockNumber, tx);
+      mevCollector?.recordBlockRevert(blockNumber, tx);
+    },
+    isKnownBlockRevert(blockNumber, tx) {
+      return (
+        publicCollector.isKnownBlockRevert(blockNumber, tx) ||
+        (mevCollector?.isKnownBlockRevert(blockNumber, tx) ?? false)
+      );
+    },
+    getPendingSenderTx(from, nonce) {
+      return publicCollector.getPendingSenderTx(from, nonce) ?? mevCollector?.getPendingSenderTx(from, nonce);
+    },
+  };
+
+  victimRuntime = await createBackrunVictimRuntime({
+    runtime: input.runtime,
+    provider: input.provider,
+    rpcUrl: input.rpcUrl,
+    executorAddress: input.executorAddress,
+    ownerAddress,
+    dryRun: input.dryRun,
+    collector: sharedCollectorView,
+    minNetProfitWei: settings.minNetProfitWei,
+    ...(env.SEARCHER_BACKRUN_BRIBE_BPS ? { bribeBps: positiveInt(env.SEARCHER_BACKRUN_BRIBE_BPS, 9500) } : {}),
+    ...(env.SEARCHER_BACKRUN_EVAL_BUDGET_MS
+      ? { evalBudgetMs: positiveInt(env.SEARCHER_BACKRUN_EVAL_BUDGET_MS, 450) }
+      : {}),
+    getOwnerAvailableEthWei: () => ownerSnapshot?.balanceWei ?? null,
+    log,
+  });
+
+  const outcomeCounts = new Map<BackrunEvaluationOutcome, number>();
+  const evalMs: number[] = [];
+  const queue: BackrunPendingTxEvent[] = [];
+  let active = 0;
+  let noHeadDropped = 0;
+  let queueDroppedOldest = 0;
+  let stopped = false;
+  let lastHeadNumber = -1;
+
+  const drain = (): void => {
+    while (!stopped && active < settings.concurrency && queue.length > 0) {
+      const tx = queue.shift()!;
+      active++;
+      void victimRuntime!
+        .evaluate({
+          tx,
+          onWaveReady: async (wave) => {
+            await routeBackrunWaveBySource({
+              tx,
+              wave,
+              mevBlockerExecutor: mevExecutor,
+              builderExecutor,
+            });
+          },
+        })
+        .then((report) => {
+          outcomeCounts.set(report.outcome, (outcomeCounts.get(report.outcome) ?? 0) + 1);
+          evalMs.push(report.timingsMs.total);
+          if (evalMs.length > 2000) evalMs.shift();
+          if (report.onChainNonce !== undefined) {
+            if (tx.source === "public-mempool") {
+              publicCollector.pruneSenderNoncesBelow(tx.from, report.onChainNonce);
+            } else if (tx.source === "mev-blocker") {
+              mevCollector?.pruneSenderNoncesBelow(tx.from, report.onChainNonce);
+            }
+          }
+          if (report.impact && report.impact.triggeredEdgeIds.length > 0) {
+            const d = report.diagnostics;
+            log(
+              `source=${tx.source} victim=${tx.hash.slice(0, 14)} outcome=${report.outcome} ` +
+                `edges=${report.impact.triggeredEdgeIds.length} probed=${report.probedEdgesCount ?? 0} ` +
+                `cycles=${report.overlayCandidatesCount ?? 0} total=${report.timingsMs.total.toFixed(1)}ms` +
+                (d && d.bestGrossWeth > 0n ? ` bestGross=${d.bestGrossWeth} gas=${d.bestGasUsed}` : ""),
+            );
+          }
+        })
+        .catch((error) => log(`eval error: ${error instanceof Error ? error.message : String(error)}`))
+        .finally(() => {
+          active--;
+          drain();
+        });
+    }
+  };
+
+  const enqueueTx = (tx: BackrunPendingTxEvent): void => {
+    if (stopped) return;
+    if (!victimRuntime?.currentHead()) {
+      noHeadDropped++;
+      return;
+    }
+    while (queue.length >= settings.queueSize) {
+      queue.shift();
+      queueDroppedOldest++;
+    }
+    queue.push(tx);
+    drain();
+  };
+
+  publicCollector.onPendingTx(enqueueTx);
+  mevCollector?.onPendingTx(enqueueTx);
+
+  const headTimer = setInterval(() => {
+    const head = victimRuntime?.currentHead();
+    if (!head || head.number === lastHeadNumber) return;
+    lastHeadNumber = head.number;
+    void builderExecutor.cancelExpiredBundles(head.number + 1).catch(() => {});
+    if (mevExecutor) {
+      void mevExecutor.cancelExpiredBundles(head.number + 1).catch(() => {});
+    }
+  }, 500);
+  headTimer.unref?.();
+
+  const metrics = (): Record<string, unknown> => {
+    const sorted = [...evalMs].sort((a, b) => a - b);
+    return {
+      mode: triggerConfig.mode,
+      head: victimRuntime?.currentHead()?.number ?? null,
+      overlayBlock: victimRuntime?.graph.currentSourceBlock ?? null,
+      quoted: victimRuntime?.graph.quotedEdgeCount ?? 0,
+      publicWsConnected: publicCollector.isConnected(),
+      ...(mevCollector ? { mevBlockerWsConnected: mevCollector.isConnected() } : {}),
+      publicMempool: publicCollector.metrics(),
+      ...(mevCollector ? { mevBlockerTxReceived: mevCollector.txEventsReceived } : {}),
+      evalQueueDepth: queue.length,
+      evalQueueDroppedOldest: queueDroppedOldest,
+      noHeadDropped,
+      builderDryRunLogged: builderExecutor.dryRunLoggedCount,
+      builderLiveSubmitted: builderExecutor.submittedCount,
+      builderRejected: builderExecutor.rejectedCount,
+      ...(mevExecutor
+        ? {
+            mevBlockerDryRunLogged: mevExecutor.dryRunLoggedCount,
+            mevBlockerLiveSubmitted: mevExecutor.submittedCount,
+          }
+        : {}),
+      evalP50Ms: sorted.length ? Math.round(sorted[Math.floor(sorted.length * 0.5)]!) : null,
+      evalP90Ms: sorted.length ? Math.round(sorted[Math.floor(sorted.length * 0.9)]!) : null,
+      outcomes: Object.fromEntries(outcomeCounts),
+    };
+  };
+  const statsTimer = setInterval(() => log(`metrics ${JSON.stringify(metrics())}`), 15_000);
+  statsTimer.unref?.();
+
+  const initialHead = await victimRuntime.ready();
+  if (!input.dryRun) {
+    try {
+      const startupSession = captureBoundedLiveSession({
+        wallet: ownerAddress,
+        executor: input.executorAddress,
+        chainId: 1,
+        targetBlock: initialHead.number + 1,
+        mode: "backrun",
+        profitMode,
+      });
+      if (!startupSession) {
+        throw new Error("live backrun submission requires an active BoundedLiveSession permit");
+      }
+      startupSession.assertActive();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg === "bounded-live:inactive") {
+        assertPendingBoundedLiveSession({
+          wallet: ownerAddress,
+          executor: input.executorAddress,
+          profitMode,
+          mode: "backrun",
+        });
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  await Promise.all([
+    publicCollector.start(),
+    ...(mevCollector ? [mevCollector.start()] : []),
+  ]);
+  log(
+    `started trigger=${triggerConfig.mode} mode=${input.dryRun ? "dry-run" : "live"} ` +
+      `concurrency=${settings.concurrency} queueSize=${settings.queueSize} ` +
+      `builders=${settings.builders.map((b) => b.name).join(",")} head=${victimRuntime.currentHead()?.number}`,
+  );
+
+  return {
+    victimRuntime,
+    metrics,
+    async stop() {
+      if (stopped) return;
+      stopped = true;
+      clearInterval(headTimer);
+      clearInterval(statsTimer);
+      await publicCollector.stop().catch(() => {});
+      await mevCollector?.stop().catch(() => {});
+      await victimRuntime?.shutdown().catch(() => {});
+      log(`stopped final_metrics=${JSON.stringify(metrics())}`);
+    },
+  };
+}

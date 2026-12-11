@@ -160,7 +160,7 @@ export function parseArguments(args) {
       assert(catchupSource === 'rpc', 'BIGQUERY_PROHIBITED: only rpc catchup source is allowed');
     } else if (key === '--strategy') {
       strategy = args[++i];
-      assert(STRATEGIES.includes(strategy), 'strategy must be blockscan or backrun');
+      assert(STRATEGIES.includes(strategy), `strategy must be one of: ${STRATEGIES.join(', ')}`);
     } else if (key === '--profile') profile = args[++i];
     else if (key === '--run') run = args[++i];
     else throw new Error('unknown option');
@@ -175,11 +175,11 @@ export function parseArguments(args) {
   return { mode, blocks, profile, run, resumePrices, profitMode, catchupSource, strategy };
 }
 
-/** One strategy per process. Backrun reuses the BlockScan runtime with the MEV Blocker victim trigger. */
-export const STRATEGIES = Object.freeze(['blockscan', 'backrun']);
+/** One strategy per process. Backrun reuses the BlockScan runtime with the configured victim trigger(s). */
+export const STRATEGIES = Object.freeze(['blockscan', 'backrun', 'public-mempool', 'backrun-all']);
 export function permitModeForStrategy(strategy = 'blockscan') {
   assert(STRATEGIES.includes(strategy), 'invalid strategy');
-  return strategy === 'backrun' ? 'backrun' : 'standalone';
+  return strategy === 'blockscan' ? 'standalone' : 'backrun';
 }
 
 export function makeRunConfig(base, profile, run, resumePrices, profitMode = 'positive-ev', catchupSource = 'rpc', strategy = 'blockscan') {
@@ -208,10 +208,16 @@ export function makeRunConfig(base, profile, run, resumePrices, profitMode = 'po
     MEV_LIVE_MAX_WALLET_ETH: '0.2', BOTVM_OWNER: profile.wallet, BOTVM_ADDRESS: profile.executor,
     SEARCHER_UNIVERSE_REBUILD_CHECKPOINT_PATH: join(run, 'checkpoint.json'),
     SEARCHER_BLOCKSCAN_STARTUP_CACHE_DIR: join(dirname(run), '..', 'startup-cache'),
-    // Backrun: same runtime/pricing/guards; heads advance prices only and victims come from MEV Blocker.
-    SEARCHER_BACKRUN_TRIGGER: strategy === 'backrun' ? 'mev-blocker' : 'off',
-    ...(strategy === 'backrun'
+    // Backrun: same runtime/pricing/guards; heads advance prices only and victims come from MEV Blocker and/or public mempool.
+    SEARCHER_BACKRUN_TRIGGER: strategy === 'backrun' ? 'mev-blocker'
+      : strategy === 'public-mempool' ? 'public-mempool'
+        : strategy === 'backrun-all' ? 'mev-blocker,public-mempool'
+          : 'off',
+    ...(strategy === 'backrun' || strategy === 'backrun-all'
       ? { SEARCHER_BACKRUN_ALLOW_LIVE: '1', SEARCHER_BACKRUN_SHADOW_LOG: join(run, 'backrun-shadow.jsonl') }
+      : {}),
+    ...(strategy === 'public-mempool' || strategy === 'backrun-all'
+      ? { SEARCHER_BACKRUN_ALLOW_LIVE: '1', SEARCHER_PUBLIC_MEMPOOL_SHADOW_LOG: join(run, 'backrun-builder-shadow.jsonl') }
       : {}),
     SEARCHER_BLOCKSCAN_STARTUP_CACHE_NAMESPACE: sha(JSON.stringify([profile.release, profile.ready, profile.executor])),
     SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_ENABLED: resumePrices ?? base.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_ENABLED ?? '0',
@@ -456,7 +462,8 @@ async function start(options, profile, release) {
     const key = received.owner;
     assert.equal(new check.ethers.Wallet(key).address.toLowerCase(), profile.wallet.toLowerCase(), 'signer mismatch');
     const strategy = options.strategy ?? 'blockscan';
-    assert(strategy !== 'backrun' || received.mevBlocker !== undefined, 'backrun strategy requires MEV_BLOCKER_KEY');
+    const needsMevBlockerKey = strategy === 'backrun' || strategy === 'backrun-all';
+    assert(!needsMevBlockerKey || received.mevBlocker !== undefined, 'backrun strategy requires MEV_BLOCKER_KEY');
     // Repeat after network/human input waits; never clean while a previous supervisor is starting/stopping.
     assertNoSearcher(); assert(!existsSync(MARKER), 'existing live marker');
     const service = spawnSync('/usr/bin/systemctl', ['show', UNIT, '-p', 'MainPID', '-p', 'ActiveState'],
@@ -474,7 +481,7 @@ async function start(options, profile, release) {
     assertStartDisk(profile.runs);
     const credential = '/run/' + runId + '.credential.json';
     exclusiveJson(credential, { OWNER_PRIVATE_KEY: key,
-      ...(strategy === 'backrun' ? { MEV_BLOCKER_KEY: received.mevBlocker } : {}) });
+      ...(needsMevBlockerKey ? { MEV_BLOCKER_KEY: received.mevBlocker } : {}) });
     try {
       copyFileSync(profile.ready, join(run, 'checkpoint.json'), constants.COPYFILE_EXCL);
       assert.equal(shaFile(join(run, 'checkpoint.json')), release.readySha256);
@@ -586,8 +593,9 @@ async function supervise(options, profile, release) {
     privateRegular(credential);
     const credentialValue = json(credential);
     const secret = credentialValue.OWNER_PRIVATE_KEY;
-    const mevBlockerKey = strategy === 'backrun' ? credentialValue.MEV_BLOCKER_KEY : undefined;
-    assert(strategy !== 'backrun' || typeof mevBlockerKey === 'string', 'backrun strategy requires MEV_BLOCKER_KEY');
+    const needsMevBlockerKey = strategy === 'backrun' || strategy === 'backrun-all';
+    const mevBlockerKey = needsMevBlockerKey ? credentialValue.MEV_BLOCKER_KEY : undefined;
+    assert(!needsMevBlockerKey || typeof mevBlockerKey === 'string', 'backrun strategy requires MEV_BLOCKER_KEY');
     assert.equal(new check.ethers.Wallet(secret).address.toLowerCase(), profile.wallet.toLowerCase());
     assert.equal(shaFile(config.SEARCHER_UNIVERSE_REBUILD_CHECKPOINT_PATH), runReady.readySha256);
     assert(!stopping, 'stopped during preflight');
