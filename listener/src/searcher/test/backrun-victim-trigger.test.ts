@@ -2168,17 +2168,61 @@ test("Endpoint seeds are cached per pricing generation: prewarm fills hubs, a de
   assert(after.seedMs >= 0 && after.rustMs >= 0);
 });
 
-test("Cycles that do not traverse a victim-updated edge are never returned to the backrun stage", () => {
+test("Cycles that do not traverse a victim-updated edge are pruned natively in Rust before top-N admission", () => {
   // R:W>C at -10 bps creates a standalone W->C->D->W (+25 bps) BlockScan cycle.
   const graph = overlayGraph(caseCItems(-10));
   const victim = [{ edgeId: "V:W>B", amountIn: E18, amountOut: bpsRate(-10) }];
   const r = graph.enumerateWithPostVictimOverlay(victim, { fundingTokens: [WETH], minSpreadBps: 1 });
-  assert(r.rejectedWithoutOverlayEdge > 0);
+  assert.equal(r.rejectedWithoutOverlayEdge, 0, "Rust native requireOverlayEdge must filter before JS callback");
   for (const c of r.candidates) assert(c.edgeIds.includes("V:W>B"), `standalone cycle leaked: ${c.edgeIds.join(",")}`);
   const unfiltered = graph.enumerateWithPostVictimOverlay(victim, {
     fundingTokens: [WETH], minSpreadBps: 1, requireOverlayEdge: false,
   });
   assert(unfiltered.candidates.some((c) => !c.edgeIds.includes("V:W>B")));
+
+  // >32 high-spread non-overlay cycles must NEVER evict a lower-spread victim cycle when maxCandidates is small.
+  const addrN = (n: number) => `0x${n.toString(16).padStart(40, "0")}`;
+  const items: GraphItem[] = [
+    caseItem("V:W>B", PV, WETH, TB, -50),
+    caseItem("V_close:B>W", P1, TB, WETH, -20),
+  ];
+  for (let i = 0; i < 40; i++) {
+    const tok = addrN(0x9000 + i);
+    const buyPool = addrN(0xa000 + i);
+    const sellPool = addrN(0xb000 + i);
+    items.push(caseItem(`NB_${i}:W>T`, buyPool, WETH, tok, 0));
+    items.push(caseItem(`NS_${i}:T>W`, sellPool, tok, WETH, 500 + i));
+  }
+  const bigGraph = overlayGraph(items);
+  const victimImpact = [{ edgeId: "V:W>B", amountIn: E18, amountOut: bpsRate(40) }]; // +20 bps net with V_close
+
+  const withoutNativeFilter = bigGraph.enumerateWithPostVictimOverlay(victimImpact, {
+    fundingTokens: [WETH],
+    maxHops: 4,
+    minSpreadBps: 1,
+    maxCandidates: 4,
+    endpointSignalsPerToken: 50,
+    requireOverlayEdge: false,
+  });
+  assert.equal(withoutNativeFilter.candidates.length, 4);
+  assert(
+    withoutNativeFilter.candidates.every((c) => !c.edgeIds.includes("V:W>B")),
+    "unfiltered mode fills cap with high-spread non-overlay cycles",
+  );
+
+  const withNativeFilter = bigGraph.enumerateWithPostVictimOverlay(victimImpact, {
+    fundingTokens: [WETH],
+    maxHops: 4,
+    minSpreadBps: 1,
+    maxCandidates: 4,
+    endpointSignalsPerToken: 50,
+    requireOverlayEdge: true,
+  });
+  assert.equal(withNativeFilter.rejectedWithoutOverlayEdge, 0);
+  assert(
+    withNativeFilter.candidates.some((c) => c.edgeIds.join(",") === "V:W>B,V_close:B>W"),
+    "lower-spread overlay cycle must not be evicted by high-spread non-overlay cycles",
+  );
 });
 
 test("Legs sharing an explicit state resource cannot close one cycle (composite pool self-collision)", () => {

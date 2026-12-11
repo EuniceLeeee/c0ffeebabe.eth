@@ -1975,6 +1975,7 @@ struct CompactJointOverlaySlices<'a> {
     threads: u32,
     memory_limit_bytes: f64,
     max_results: Option<u32>,
+    require_overlay_edge: bool,
 }
 
 struct OverlayHopNeighbor {
@@ -3846,6 +3847,7 @@ impl JointSessionState {
                 threads: overlay.threads,
                 memory_limit_bytes: overlay.memory_limit_bytes,
                 max_results: overlay.max_results,
+                require_overlay_edge: overlay.require_overlay_edge.unwrap_or(false),
             },
             emit,
         )
@@ -4093,6 +4095,7 @@ impl JointSessionState {
             deadline_at_ms: overlay.deadline_at_ms,
         };
 
+        let require_overlay_edge = overlay.require_overlay_edge;
         if let Some(max_res) = overlay.max_results.filter(|&k| k > 0) {
             let cap = max_res as usize;
             let mut best_by_pool_set: FxHashMap<Vec<u32>, (Vec<usize>, BigUint, BigUint, f64)> =
@@ -4100,6 +4103,11 @@ impl JointSessionState {
             let mut min_kept_ratio = 0.0f64;
 
             let mut collect = |g: &JointGraph<'_>, path: &[usize], n: &BigUint, d: &BigUint| {
+                if require_overlay_edge
+                    && !g.overlay.is_some_and(|ov| path.iter().any(|idx| ov.edges.contains_key(idx)))
+                {
+                    return;
+                }
                 let ratio = fast_positive_ratio_float(n, d);
                 if best_by_pool_set.len() >= cap && ratio.is_finite() && ratio < min_kept_ratio * 0.9999 {
                     return;
@@ -4203,6 +4211,23 @@ impl JointSessionState {
             for (path, n, d, _) in &final_list {
                 emit(path, n, d)?;
             }
+        } else if require_overlay_edge {
+            execute_joint_graph(
+                &graph,
+                eff_threads,
+                overlay.memory_limit_bytes,
+                &mut stats,
+                None,
+                |path, n, d| {
+                    if !path
+                        .iter()
+                        .any(|idx| graph_overlay.edges.contains_key(idx))
+                    {
+                        return Ok(());
+                    }
+                    emit(path, n, d)
+                },
+            )?;
         } else {
             execute_joint_graph(
                 &graph,
@@ -4754,6 +4779,7 @@ mod tests {
                 threads,
                 memory_limit_bytes: 512.0 * 1024.0 * 1024.0,
                 max_results: None,
+                require_overlay_edge: false,
             };
             let mut actual = Vec::new();
             let act_stats = session
@@ -4795,6 +4821,7 @@ mod tests {
                     threads: 1,
                     memory_limit_bytes: 512.0 * 1024.0 * 1024.0,
                     max_results: None,
+                    require_overlay_edge: false,
                 },
                 |path, n, d| {
                     base_cycles_after.push((path.to_vec(), n.clone(), d.clone()));
@@ -4885,6 +4912,7 @@ mod tests {
                     threads: 1,
                     memory_limit_bytes: 512.0 * 1024.0 * 1024.0,
                     max_results: Some(1),
+                    require_overlay_edge: false,
                 },
                 |path, _, _| {
                     overlay_cycles.push(path.to_vec());
@@ -4893,5 +4921,113 @@ mod tests {
             )
             .unwrap();
         assert_eq!(overlay_cycles, vec![vec![0usize, 2, 3]]);
+    }
+
+    #[test]
+    fn require_overlay_edge_prevents_non_overlay_cycles_from_evicting_victim_cycle() {
+        // Tokens: 0(WETH), 1(USDC)
+        // Base graph has 4 high-spread non-overlay cycles (pools 0..7):
+        //   buy (0, 1) rate 1.00, sells (1, 0) rates 1.50, 1.40, 1.30, 1.20 -> +5000..+2000 bps
+        // Plus one lower-spread victim cycle using overlay edge 8 (WETH->USDC pool 8, base 0.90, overlaid 1.05)
+        // paired with edge 9 (USDC->WETH pool 9, rate 1.00) -> +500 bps.
+        let tokens = ["WETH", "USDC"];
+        let base_edges = vec![
+            (0u32, 1u32, 0u32, 100u32, 100u32, Some((100u32, 100u32))),
+            (1, 0, 1, 150, 100, Some((150, 100))),
+            (1, 0, 2, 140, 100, Some((140, 100))),
+            (1, 0, 3, 130, 100, Some((130, 100))),
+            (1, 0, 4, 120, 100, Some((120, 100))),
+            (0, 1, 5, 100, 100, Some((100, 100))),
+            (0, 1, 6, 100, 100, Some((100, 100))),
+            (0, 1, 7, 100, 100, Some((100, 100))),
+            (0, 1, 8, 90, 100, Some((90, 100))),
+            (1, 0, 9, 100, 100, Some((100, 100))),
+        ];
+        let sigs = [(1u32, 0u32), (2, 5), (3, 6), (4, 7), (9, 8)];
+        let funding = [0u32];
+        let owned = OwnedCompact::new(&base_edges, &tokens, 10, &sigs, &funding, 0.0, 1);
+
+        let mut session = JointSessionState::new();
+        session
+            .reset_and_enumerate_slices(owned.as_slices(), |_, _, _| Ok(()))
+            .unwrap();
+
+        let (ov_words, ov_offsets) = pack_u32_words(&[(105, 100, Some((105, 100)))]);
+        let sig_buys: Vec<u32> = sigs.iter().map(|s| s.0).collect();
+        let sig_sells: Vec<u32> = sigs.iter().map(|s| s.1).collect();
+
+        // Without require_overlay_edge, max_results=2 is filled by the top +5000/+4000 bps non-overlay cycles.
+        let mut unfiltered = Vec::new();
+        session
+            .enumerate_with_overlay_slices(
+                CompactJointOverlaySlices {
+                    indices: &[8],
+                    has_value: &[1],
+                    val_float: &[1.05],
+                    quote_float: &[1.05],
+                    bigint_words: &ov_words,
+                    bigint_offsets: &ov_offsets,
+                    signal_buys: &sig_buys,
+                    signal_sells: &sig_sells,
+                    funding_tokens: &funding,
+                    funding_empty: false,
+                    min_spread_bps: 10.0,
+                    max_hops: 4.0,
+                    allow_repeated_pools: false,
+                    allow_repeated_tokens: false,
+                    prefix_pruning_enabled: true,
+                    max_prefix_drawdown_bps: 2000.0,
+                    hop_tokens_per_step: 0.0,
+                    deadline_at_ms: f64::INFINITY,
+                    threads: 1,
+                    memory_limit_bytes: 512.0 * 1024.0 * 1024.0,
+                    max_results: Some(2),
+                    require_overlay_edge: false,
+                },
+                |path, _, _| {
+                    unfiltered.push(path.to_vec());
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(unfiltered.len(), 2);
+        assert!(unfiltered.iter().all(|p| !p.contains(&8)));
+
+        // With require_overlay_edge=true and max_results=2, non-overlay cycles are rejected before admission
+        // so the lower-spread overlay cycle [8, 1] / [8, 9] is retained!
+        let mut filtered = Vec::new();
+        session
+            .enumerate_with_overlay_slices(
+                CompactJointOverlaySlices {
+                    indices: &[8],
+                    has_value: &[1],
+                    val_float: &[1.05],
+                    quote_float: &[1.05],
+                    bigint_words: &ov_words,
+                    bigint_offsets: &ov_offsets,
+                    signal_buys: &sig_buys,
+                    signal_sells: &sig_sells,
+                    funding_tokens: &funding,
+                    funding_empty: false,
+                    min_spread_bps: 10.0,
+                    max_hops: 4.0,
+                    allow_repeated_pools: false,
+                    allow_repeated_tokens: false,
+                    prefix_pruning_enabled: true,
+                    max_prefix_drawdown_bps: 2000.0,
+                    hop_tokens_per_step: 0.0,
+                    deadline_at_ms: f64::INFINITY,
+                    threads: 1,
+                    memory_limit_bytes: 512.0 * 1024.0 * 1024.0,
+                    max_results: Some(2),
+                    require_overlay_edge: true,
+                },
+                |path, _, _| {
+                    filtered.push(path.to_vec());
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(filtered, vec![vec![8usize, 9]]);
     }
 }

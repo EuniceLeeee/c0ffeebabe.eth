@@ -1284,7 +1284,8 @@ export class BackrunOverlayGraph {
       deadlineAtMs: Math.max(deadlineAtMs, Date.now() + Math.max(0, options.minRustBudgetMs ?? 10)),
       threads,
       memoryLimitBytes,
-      // Native DFS prunes shared extra_resources inline; keep modest headroom above maxCandidates.
+      requireOverlayEdge,
+      // Native DFS prunes shared extra_resources and non-overlay cycles inline; keep modest headroom above maxCandidates.
       maxResults: Math.max(32, maxCandidates * 2),
     }, (slotPath, num, den) => {
       const edgeIds: string[] = [];
