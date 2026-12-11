@@ -53,9 +53,34 @@ export interface BuilderBundleTransport {
   ): Promise<boolean>;
 }
 
+export type BuilderBundleMode = "victim-backrun" | "state-stream-atomic";
+
+export interface StateStreamBundleSubmissionRequest {
+  readonly signalId: string;
+  readonly signedArbRawTx: string;
+  readonly targetBlock: number;
+  readonly replacementUuid: string;
+  readonly expectedGrossProfitWeth: bigint;
+  readonly expectedBaseGasCostWei: bigint;
+  readonly coinbaseBidWei: bigint;
+  readonly expectedNetProfitWei: bigint;
+  readonly gasUsed: bigint;
+  readonly edgeIds: readonly string[];
+  readonly amountInWeth: bigint;
+  readonly profitToken?: string;
+  readonly expectedGrossProfitRaw?: bigint;
+  readonly bribeMode?: "coinbase-transfer" | "gas-priority-fee";
+  readonly tokenEdges?: readonly StandingGuardEdge[];
+  readonly leavesStandingPosition?: boolean;
+  readonly liveSession?: BoundedLiveSession;
+  readonly wave: 1 | 2;
+  readonly evalMs: number;
+}
+
 export interface BuilderBundleSubmissionResult extends BackrunBundleSubmissionResult {
   readonly channel: "builder";
-  readonly bundleOrder?: readonly [string, string];
+  readonly bundleMode?: BuilderBundleMode;
+  readonly bundleOrder?: readonly [string] | readonly [string, string];
   readonly revertingTxHashes?: readonly string[];
   readonly builderResults?: readonly SubmitResult[];
 }
@@ -63,10 +88,11 @@ export interface BuilderBundleSubmissionResult extends BackrunBundleSubmissionRe
 export interface BuilderDryRunBundleRecord {
   readonly channel: "builder";
   readonly mode: "dry-run";
+  readonly bundleMode?: BuilderBundleMode;
   readonly victimTxHash: string;
   readonly targetBlock: number;
   readonly replacementUuid: string;
-  readonly bundleOrder: readonly [string, string];
+  readonly bundleOrder: readonly [string] | readonly [string, string];
   readonly revertingTxHashes: readonly string[];
   readonly builders: readonly string[];
   readonly bribeMode: "coinbase-transfer" | "gas-priority-fee";
@@ -79,6 +105,7 @@ export interface BuilderDryRunBundleRecord {
 }
 
 export interface BuilderBundleExecutorOptions {
+  readonly bundleMode?: BuilderBundleMode;
   readonly builders?: readonly BuilderEndpoint[];
   readonly builderNames?: string | readonly string[];
   readonly transport?: BuilderBundleTransport;
@@ -88,6 +115,10 @@ export interface BuilderBundleExecutorOptions {
   readonly allowLiveSubmission?: boolean;
   readonly allowOurTxRevert?: boolean;
   readonly minNetProfitWei?: bigint;
+  /** Minimum relative bid improvement (bps) for same-block state-stream replacement (default 500 = +5%). */
+  readonly stateStreamMinBidStepBps?: number;
+  /** Minimum absolute bid improvement (wei) for same-block state-stream replacement (default 5e12 wei). */
+  readonly stateStreamMinBidStepWei?: bigint;
   readonly shadowLogPath?: string;
   readonly signerPrivateKey?: string;
   readonly executorAddress?: string;
@@ -232,6 +263,72 @@ export function assertBuilderBundleRevertSafe(
   }
 }
 
+/**
+ * Validates and constructs a strictly atomic 1-tx `[ourSignedArbTx]` payload for `builder-state-stream`.
+ *
+ * Hard safety invariant: `revertingTxHashes` is ALWAYS forbidden (`undefined`). If a builder does not
+ * hold the maker's quote update, the bundle MUST revert-drop at 0 gas cost rather than land on chain.
+ */
+export function buildSafeStateStreamBundlePayload(input: {
+  readonly signedArbRawTx: string;
+  readonly targetBlock: number;
+  readonly replacementUuid?: string;
+  readonly allowOurTxRevert?: false;
+  readonly revertingTxHashes?: undefined;
+}): { readonly payload: BuilderBundlePayload; readonly arbTxHash: string } {
+  if ((input as { allowOurTxRevert?: unknown }).allowOurTxRevert === true) {
+    throw new Error("state-stream bundle safety violation: allowOurTxRevert=true is strictly forbidden");
+  }
+  if ((input as { revertingTxHashes?: unknown }).revertingTxHashes !== undefined) {
+    throw new Error("state-stream bundle safety violation: revertingTxHashes MUST be undefined");
+  }
+  if (!RAW_TX_RE.test(input.signedArbRawTx)) {
+    throw new Error("state-stream bundle requires signedArbRawTx");
+  }
+  if (!Number.isSafeInteger(input.targetBlock) || input.targetBlock <= 0) {
+    throw new Error(`state-stream bundle requires positive targetBlock, got ${input.targetBlock}`);
+  }
+  const arbTxHash = ethers.keccak256(input.signedArbRawTx).toLowerCase();
+  const payload: BuilderBundlePayload = {
+    txs: [input.signedArbRawTx],
+    blockNumber: `0x${input.targetBlock.toString(16)}`,
+    ...(input.replacementUuid ? { replacementUuid: input.replacementUuid } : {}),
+  };
+  assertStateStreamBundleRevertSafe(payload, arbTxHash);
+  return { payload, arbTxHash };
+}
+
+export function assertStateStreamBundleRevertSafe(
+  payload: BuilderBundlePayload,
+  arbTxHash: string,
+): void {
+  const arbLower = arbTxHash.toLowerCase();
+  if (payload.txs.length !== 1) {
+    throw new Error(`state-stream bundle must contain exactly 1 tx [ourArbTx], got ${payload.txs.length} txs`);
+  }
+  if (ethers.keccak256(payload.txs[0]!).toLowerCase() !== arbLower) {
+    throw new Error("state-stream bundle txs[0] must be ourSignedArbTx");
+  }
+  if (payload.revertingTxHashes !== undefined) {
+    throw new Error("state-stream bundle safety violation: revertingTxHashes MUST be undefined");
+  }
+}
+
+function dryRunStateStreamArbId(req: StateStreamBundleSubmissionRequest): string {
+  return ethers.id(
+    JSON.stringify({
+      schema: "state-stream-dry-run-v1",
+      signalId: req.signalId.toLowerCase(),
+      targetBlock: req.targetBlock,
+      replacementUuid: req.replacementUuid,
+      coinbaseBidWei: req.coinbaseBidWei.toString(),
+      gasUsed: req.gasUsed.toString(),
+      edgeIds: req.edgeIds,
+      wave: req.wave,
+    }),
+  );
+}
+
 function dryRunBackrunId(req: BackrunBundleSubmissionRequest): string {
   return ethers.id(
     JSON.stringify({
@@ -262,14 +359,23 @@ function dryRunBackrunId(req: BackrunBundleSubmissionRequest): string {
  */
 export class BuilderBundleExecutor implements BackrunBundleExecutor {
   readonly name = "builder-bundle-executor";
+  readonly bundleMode: BuilderBundleMode;
   readonly dryRun: boolean;
   readonly allowOurTxRevert: boolean;
   readonly targetBlockSpan: 1 | 2;
   readonly builders: readonly BuilderEndpoint[];
   private readonly minNetProfitWei: bigint;
+  private readonly stateStreamMinBidStepBps: bigint;
+  private readonly stateStreamMinBidStepWei: bigint;
   private readonly creditMarkerPath: string;
   private readonly wallet?: ethers.Wallet;
   private readonly activeBundles = new Map<string, ActiveBundleRecord>();
+  private activeStateStreamBundle: {
+    readonly targetBlock: number;
+    readonly replacementUuid: string;
+    readonly coinbaseBidWei: bigint;
+    readonly edgeIds: readonly string[];
+  } | null = null;
   private readonly transport: BuilderBundleTransport;
 
   public submittedCount = 0;
@@ -279,14 +385,20 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
   public readonly dryRunBundles: BuilderDryRunBundleRecord[] = [];
 
   constructor(private readonly opts: BuilderBundleExecutorOptions) {
+    this.bundleMode = opts.bundleMode ?? "victim-backrun";
+    if (this.bundleMode === "state-stream-atomic" && opts.allowOurTxRevert === true) {
+      throw new Error("BuilderBundleExecutor state-stream-atomic mode forbids allowOurTxRevert=true");
+    }
     this.builders = opts.builders ?? resolveConfiguredBuilderEndpoints(opts.builderNames);
     if (this.builders.length === 0) {
       throw new Error("BuilderBundleExecutor requires at least one builder endpoint");
     }
     this.dryRun = opts.dryRun ?? true;
-    this.allowOurTxRevert = opts.allowOurTxRevert ?? false;
-    this.targetBlockSpan = opts.targetBlockSpan === 2 ? 2 : 1;
+    this.allowOurTxRevert = this.bundleMode === "state-stream-atomic" ? false : (opts.allowOurTxRevert ?? false);
+    this.targetBlockSpan = this.bundleMode === "state-stream-atomic" ? 1 : (opts.targetBlockSpan === 2 ? 2 : 1);
     this.minNetProfitWei = opts.minNetProfitWei ?? 1_000_000_000_000n;
+    this.stateStreamMinBidStepBps = BigInt(Math.max(0, Math.floor(opts.stateStreamMinBidStepBps ?? 500)));
+    this.stateStreamMinBidStepWei = opts.stateStreamMinBidStepWei ?? 5_000_000_000_000n;
     this.creditMarkerPath =
       opts.creditLiveMarkerPath ??
       process.env.SEARCHER_CREDIT_LIVE_MARKER_PATH?.trim() ??
@@ -424,6 +536,9 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
     wave: BackrunEvaluatedWave,
     victimRawSignedTx?: string,
   ): Promise<BuilderBundleSubmissionResult> {
+    if (this.bundleMode !== "victim-backrun") {
+      throw new Error("submitEvaluatedWave requires bundleMode=victim-backrun");
+    }
     if (!this.dryRun) {
       const standingReject = this.checkLiveStandingGuard(wave.edgeIds);
       if (standingReject) {
@@ -621,6 +736,9 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
   }
 
   async submitBackrun(req: BackrunBundleSubmissionRequest): Promise<BuilderBundleSubmissionResult> {
+    if (this.bundleMode !== "victim-backrun") {
+      throw new Error("submitBackrun requires bundleMode=victim-backrun");
+    }
     const rejectReason = this.validateEconomicGate(req);
     if (rejectReason) {
       this.rejectedCount++;
@@ -838,6 +956,435 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
 
     return {
       channel: "builder",
+      mode: "live",
+      accepted: anyAccepted,
+      ...(bundleHash ? { bundleHash } : {}),
+      replacementUuid: req.replacementUuid,
+      targetBlock: req.targetBlock,
+      rpcRttMs: rttMs,
+      bundleOrder,
+      revertingTxHashes,
+      builderResults,
+      ...(!anyAccepted ? { rejectedReason: "all_builders_rejected" } : {}),
+    };
+  }
+
+  private validateStateStreamEconomicGate(req: StateStreamBundleSubmissionRequest): string | null {
+    if (!HASH_RE.test(req.signalId)) {
+      return "invalid_signal_id";
+    }
+    if (!Number.isSafeInteger(req.targetBlock) || req.targetBlock <= 0) {
+      return "invalid_target_block";
+    }
+    const standingReject = this.checkLiveStandingGuard(
+      req.edgeIds,
+      req.tokenEdges,
+      req.leavesStandingPosition,
+    );
+    if (standingReject) {
+      return standingReject;
+    }
+    if (req.expectedGrossProfitWeth <= 0n) {
+      return "non_positive_gross_profit";
+    }
+    if (req.coinbaseBidWei < 0n || req.coinbaseBidWei >= req.expectedGrossProfitWeth) {
+      return "invalid_coinbase_bid";
+    }
+    const computedNet =
+      req.expectedGrossProfitWeth - req.expectedBaseGasCostWei - req.coinbaseBidWei;
+    if (computedNet !== req.expectedNetProfitWei || computedNet < this.minNetProfitWei) {
+      return "net_profit_below_min_threshold";
+    }
+    const prior = this.activeStateStreamBundle;
+    if (prior && prior.targetBlock === req.targetBlock) {
+      const bpsStep = (prior.coinbaseBidWei * this.stateStreamMinBidStepBps + 9_999n) / 10_000n;
+      const step = bpsStep > this.stateStreamMinBidStepWei ? bpsStep : this.stateStreamMinBidStepWei;
+      const minRequiredBid = prior.coinbaseBidWei + (step > 0n ? step : 1n);
+      if (req.coinbaseBidWei < minRequiredBid) {
+        return "state_stream_bid_below_step_threshold";
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Signs and submits a strictly atomic 1-tx `[ourSignedArbTx]` bundle for `builder-state-stream`.
+   * Reuses deterministic `replacementUuid` per block with bid-step replacement; never sends active cancels.
+   */
+  async submitStateStreamWave(wave: BackrunEvaluatedWave): Promise<BuilderBundleSubmissionResult> {
+    if (this.bundleMode !== "state-stream-atomic") {
+      throw new Error("submitStateStreamWave requires bundleMode=state-stream-atomic");
+    }
+    if (!this.dryRun) {
+      const standingReject = this.checkLiveStandingGuard(wave.edgeIds);
+      if (standingReject) {
+        this.rejectedCount++;
+        return {
+          channel: "builder",
+          bundleMode: "state-stream-atomic",
+          mode: "live",
+          accepted: false,
+          replacementUuid: wave.replacementUuid,
+          targetBlock: wave.targetBlock,
+          rejectedReason: standingReject,
+        };
+      }
+    }
+
+    let signedRawTx = "0x";
+    let appliedCoinbaseBidWei = wave.coinbaseBidWei;
+    let appliedNetProfitWei = wave.expectedNetProfitWei;
+    let activeSession: BoundedLiveSession | null = this.opts.boundedSession ?? null;
+
+    if (!this.dryRun) {
+      if (!this.wallet || !this.opts.executorAddress || !this.opts.getOwnerNonce) {
+        throw new Error("live state-stream signing requires wallet, executorAddress, and getOwnerNonce");
+      }
+      // Check bid-step BEFORE signing / hitting RPC nonce.
+      const preGateReject = this.validateStateStreamEconomicGate({
+        signalId: wave.victimTxHash,
+        signedArbRawTx: "0x",
+        targetBlock: wave.targetBlock,
+        replacementUuid: wave.replacementUuid,
+        expectedGrossProfitWeth: wave.expectedGrossProfitWeth,
+        expectedBaseGasCostWei: wave.expectedBaseGasCostWei,
+        coinbaseBidWei: wave.coinbaseBidWei,
+        expectedNetProfitWei: wave.expectedNetProfitWei,
+        gasUsed: wave.gasUsed,
+        edgeIds: wave.edgeIds,
+        amountInWeth: wave.amountInWeth,
+        profitToken: wave.profitToken,
+        expectedGrossProfitRaw: wave.expectedGrossProfitRaw,
+        bribeMode: wave.bribeMode,
+        wave: wave.wave,
+        evalMs: wave.evalMs,
+      });
+      if (preGateReject) {
+        this.rejectedCount++;
+        return {
+          channel: "builder",
+          bundleMode: "state-stream-atomic",
+          mode: "live",
+          accepted: false,
+          replacementUuid: wave.replacementUuid,
+          targetBlock: wave.targetBlock,
+          rejectedReason: preGateReject,
+        };
+      }
+
+      this.opts.boundedSession?.assertActive();
+      const primarySession = captureBoundedLiveSession({
+        wallet: this.wallet.address,
+        executor: this.opts.executorAddress,
+        chainId: this.opts.chainId ?? 1,
+        targetBlock: wave.targetBlock,
+        mode: "backrun",
+        profitMode: resolveProfitMode(this.opts.profitMode),
+      });
+      primarySession?.assertActive();
+      const nonce = await this.opts.getOwnerNonce(this.wallet.address);
+      const walletBalance = this.opts.getOwnerBalanceWei
+        ? await this.opts.getOwnerBalanceWei(this.wallet.address)
+        : 100n * 10n ** 18n;
+
+      try {
+        this.opts.boundedSession?.assertActive();
+        const signed = await buildSignedBackrunTx({
+          calldataHex: wave.executeCalldataHex,
+          gasUsed: Number(wave.gasUsed),
+          wallet: this.wallet,
+          botvmAddress: this.opts.executorAddress,
+          bribeWei: wave.coinbaseBidWei,
+          maxBaseFeePerGas: wave.nextBaseFeePerGas,
+          targetBlock: wave.targetBlock,
+          chainId: this.opts.chainId ?? 1,
+          submissionMode: "backrun",
+          profitMode: resolveProfitMode(this.opts.profitMode),
+          bribeGasBasis: "measured-gas",
+          bribePaymentMode: wave.bribeMode ?? "coinbase-transfer",
+          nativeCoinbaseSweep: true,
+          fastV3SweepSupported: wave.fastV3SweepSupported ?? true,
+          preWethBalance: wave.preWethBalance,
+          profitToken: wave.profitToken ?? ADDR.WETH,
+          expectedProfit: wave.expectedGrossProfitRaw ?? wave.expectedGrossProfitWeth,
+          expectedProfitEth: wave.expectedGrossProfitWeth,
+          nonceOverride: nonce,
+          walletBalanceOverride: walletBalance,
+          evidence: this.opts.evidence,
+        });
+        signedRawTx = signed.signedBackrunTx;
+        activeSession = signed.liveSession ?? primarySession ?? this.opts.boundedSession ?? null;
+        if ((wave.bribeMode ?? "coinbase-transfer") === "gas-priority-fee") {
+          appliedCoinbaseBidWei = signed.fees.estimatedBribeWei;
+          appliedNetProfitWei =
+            wave.expectedGrossProfitWeth - wave.expectedBaseGasCostWei - appliedCoinbaseBidWei;
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/wallet cannot cover/i.test(msg)) {
+          this.rejectedCount++;
+          this.log(
+            "warn",
+            `rejected state-stream target=${wave.targetBlock}: wallet_gas_reserve_insufficient (${msg})`,
+          );
+          return {
+            channel: "builder",
+            bundleMode: "state-stream-atomic",
+            mode: "live",
+            accepted: false,
+            replacementUuid: wave.replacementUuid,
+            targetBlock: wave.targetBlock,
+            rejectedReason: "wallet_gas_reserve_insufficient",
+          };
+        }
+        throw err;
+      }
+    }
+
+    return this.submitStateStreamBundle({
+      signalId: wave.victimTxHash,
+      signedArbRawTx: signedRawTx,
+      targetBlock: wave.targetBlock,
+      replacementUuid: wave.replacementUuid,
+      expectedGrossProfitWeth: wave.expectedGrossProfitWeth,
+      expectedBaseGasCostWei: wave.expectedBaseGasCostWei,
+      coinbaseBidWei: appliedCoinbaseBidWei,
+      expectedNetProfitWei: appliedNetProfitWei,
+      gasUsed: wave.gasUsed,
+      edgeIds: wave.edgeIds,
+      amountInWeth: wave.amountInWeth,
+      profitToken: wave.profitToken,
+      expectedGrossProfitRaw: wave.expectedGrossProfitRaw,
+      bribeMode: wave.bribeMode,
+      wave: wave.wave,
+      evalMs: wave.evalMs,
+      ...(activeSession ? { liveSession: activeSession } : {}),
+    });
+  }
+
+  async submitStateStreamBundle(
+    req: StateStreamBundleSubmissionRequest,
+  ): Promise<BuilderBundleSubmissionResult> {
+    if (this.bundleMode !== "state-stream-atomic") {
+      throw new Error("submitStateStreamBundle requires bundleMode=state-stream-atomic");
+    }
+    const rejectReason = this.validateStateStreamEconomicGate(req);
+    if (rejectReason) {
+      this.rejectedCount++;
+      return {
+        channel: "builder",
+        bundleMode: "state-stream-atomic",
+        mode: this.dryRun ? "dry-run" : "live",
+        accepted: false,
+        replacementUuid: req.replacementUuid,
+        targetBlock: req.targetBlock,
+        rejectedReason: rejectReason,
+      };
+    }
+
+    const builderNames = this.builders.map((b) => b.name);
+    if (this.dryRun) {
+      this.dryRunLoggedCount++;
+      this.activeStateStreamBundle = {
+        targetBlock: req.targetBlock,
+        replacementUuid: req.replacementUuid,
+        coinbaseBidWei: req.coinbaseBidWei,
+        edgeIds: req.edgeIds,
+      };
+      const arbDiagId = dryRunStateStreamArbId(req);
+      const bundleOrder: readonly [string] = [arbDiagId];
+      const revertingTxHashes: readonly string[] = [];
+      this.dryRunBundles.push(
+        Object.freeze({
+          channel: "builder",
+          bundleMode: "state-stream-atomic",
+          mode: "dry-run",
+          victimTxHash: req.signalId.toLowerCase(),
+          targetBlock: req.targetBlock,
+          replacementUuid: req.replacementUuid,
+          bundleOrder,
+          revertingTxHashes,
+          builders: builderNames,
+          bribeMode: req.bribeMode ?? "coinbase-transfer",
+          grossProfitWeth: req.expectedGrossProfitWeth,
+          baseGasCostWei: req.expectedBaseGasCostWei,
+          coinbaseBidWei: req.coinbaseBidWei,
+          netProfitWei: req.expectedNetProfitWei,
+          gasUsed: req.gasUsed,
+          edgeIds: req.edgeIds,
+        }),
+      );
+      this.appendShadowRecord({
+        ts: new Date().toISOString(),
+        channel: "builder",
+        bundleMode: "state-stream-atomic",
+        mode: "dry-run",
+        signalId: req.signalId,
+        targetBlock: req.targetBlock,
+        replacementUuid: req.replacementUuid,
+        wave: req.wave,
+        bundleOrder,
+        txCount: 1,
+        revertingTxHashes,
+        builders: builderNames,
+        profitToken: req.profitToken ?? "WETH",
+        bribeMode: req.bribeMode ?? "coinbase-transfer",
+        amountInWeth: req.amountInWeth.toString(),
+        grossProfitRaw: req.expectedGrossProfitRaw?.toString(),
+        grossProfitWeth: req.expectedGrossProfitWeth.toString(),
+        baseGasCostWei: req.expectedBaseGasCostWei.toString(),
+        coinbaseBidWei: req.coinbaseBidWei.toString(),
+        netProfitWei: req.expectedNetProfitWei.toString(),
+        gasUsed: req.gasUsed.toString(),
+        hops: req.edgeIds.length,
+        edgeIds: req.edgeIds,
+        evalMs: Math.round(req.evalMs * 100) / 100,
+      });
+      this.log(
+        "info",
+        `[STATE-STREAM DRY-RUN] wave=${req.wave} target=${req.targetBlock} uuid=${req.replacementUuid} ` +
+          `builders=${builderNames.join(",")} gross=${ethers.formatEther(req.expectedGrossProfitWeth)} ` +
+          `bid=${ethers.formatEther(req.coinbaseBidWei)} net=${ethers.formatEther(req.expectedNetProfitWei)} ETH evalMs=${req.evalMs.toFixed(1)}`,
+      );
+      return {
+        channel: "builder",
+        bundleMode: "state-stream-atomic",
+        mode: "dry-run",
+        accepted: true,
+        replacementUuid: req.replacementUuid,
+        targetBlock: req.targetBlock,
+        bundleOrder,
+        revertingTxHashes,
+      };
+    }
+
+    if (!RAW_TX_RE.test(req.signedArbRawTx)) {
+      this.rejectedCount++;
+      return {
+        channel: "builder",
+        bundleMode: "state-stream-atomic",
+        mode: "live",
+        accepted: false,
+        replacementUuid: req.replacementUuid,
+        targetBlock: req.targetBlock,
+        rejectedReason: "missing_signed_raw_tx",
+      };
+    }
+
+    const { payload, arbTxHash } = buildSafeStateStreamBundlePayload({
+      signedArbRawTx: req.signedArbRawTx,
+      targetBlock: req.targetBlock,
+      replacementUuid: req.replacementUuid,
+    });
+
+    const priorRec = this.activeStateStreamBundle;
+    const nextRec = {
+      targetBlock: req.targetBlock,
+      replacementUuid: req.replacementUuid,
+      coinbaseBidWei: req.coinbaseBidWei,
+      edgeIds: req.edgeIds,
+    };
+    this.activeStateStreamBundle = nextRec;
+
+    const t0 = performance.now();
+    const activeSession =
+      req.liveSession ??
+      this.opts.boundedSession ??
+      captureBoundedLiveSession({
+        wallet: this.wallet!.address,
+        executor: this.opts.executorAddress!,
+        chainId: this.opts.chainId ?? 1,
+        targetBlock: req.targetBlock,
+        mode: "backrun",
+        profitMode: resolveProfitMode(this.opts.profitMode),
+      });
+    activeSession?.assertActive();
+
+    const settled = await Promise.allSettled(
+      this.builders.map((b) =>
+        this.transport.sendToBuilder(b, payload, this.wallet!, activeSession, {
+          evidence: this.opts.evidence,
+          txHash: arbTxHash,
+          submissionId: req.replacementUuid,
+          targetBlock: req.targetBlock,
+        }),
+      ),
+    );
+    const rttMs = performance.now() - t0;
+
+    const builderResults: SubmitResult[] = settled.map((r, i) => {
+      const b = this.builders[i]!;
+      if (r.status === "fulfilled") return { ...r.value, backrunTxHash: arbTxHash };
+      return {
+        builder: b.name,
+        accepted: false,
+        ...(b.name === "titan" ? { receiptStatus: "unconfirmed" as const } : {}),
+        backrunTxHash: arbTxHash,
+        error: r.reason instanceof Error ? r.reason.message : String(r.reason),
+      };
+    });
+
+    const anyAccepted = builderResults.some((r) => r.accepted);
+    const bundleHash = builderResults.find((r) => r.accepted && r.bundleHash)?.bundleHash;
+    if (!anyAccepted) {
+      if (this.activeStateStreamBundle === nextRec) {
+        this.activeStateStreamBundle = priorRec;
+      }
+      this.rejectedCount++;
+    } else {
+      this.submittedCount++;
+    }
+
+    const bundleOrder: readonly [string] = [arbTxHash];
+    const revertingTxHashes: readonly string[] = [];
+    this.appendShadowRecord({
+      ts: new Date().toISOString(),
+      channel: "builder",
+      bundleMode: "state-stream-atomic",
+      mode: "live",
+      accepted: anyAccepted,
+      ...(bundleHash ? { bundleHash } : {}),
+      signalId: req.signalId,
+      arbTxHash,
+      targetBlock: req.targetBlock,
+      replacementUuid: req.replacementUuid,
+      wave: req.wave,
+      bundleOrder,
+      txCount: 1,
+      revertingTxHashes,
+      builders: builderNames,
+      builderResults: builderResults.map((r) => ({
+        builder: r.builder,
+        accepted: r.accepted,
+        ...(r.receiptStatus ? { receiptStatus: r.receiptStatus } : {}),
+        ...(r.bundleHash ? { bundleHash: r.bundleHash } : {}),
+        ...(r.error ? { error: r.error } : {}),
+      })),
+      profitToken: req.profitToken ?? "WETH",
+      bribeMode: req.bribeMode ?? "coinbase-transfer",
+      amountInWeth: req.amountInWeth.toString(),
+      grossProfitRaw: req.expectedGrossProfitRaw?.toString(),
+      grossProfitWeth: req.expectedGrossProfitWeth.toString(),
+      baseGasCostWei: req.expectedBaseGasCostWei.toString(),
+      coinbaseBidWei: req.coinbaseBidWei.toString(),
+      netProfitWei: req.expectedNetProfitWei.toString(),
+      gasUsed: req.gasUsed.toString(),
+      hops: req.edgeIds.length,
+      edgeIds: req.edgeIds,
+      rpcRttMs: Math.round(rttMs * 100) / 100,
+      evalMs: Math.round(req.evalMs * 100) / 100,
+    });
+    this.log(
+      anyAccepted ? "info" : "warn",
+      `[STATE-STREAM LIVE] ${anyAccepted ? "submitted" : "rejected"} wave=${req.wave} target=${req.targetBlock} ` +
+        `accepted=${builderResults.filter((r) => r.accepted).length}/${builderResults.length} ` +
+        `profitTok=${(req.profitToken ?? "WETH").slice(0, 10)} mode=${req.bribeMode ?? "coinbase-transfer"} ` +
+        `bid=${ethers.formatEther(req.coinbaseBidWei)} net=${ethers.formatEther(req.expectedNetProfitWei)} ETH rtt=${rttMs.toFixed(1)}ms`,
+    );
+
+    return {
+      channel: "builder",
+      bundleMode: "state-stream-atomic",
       mode: "live",
       accepted: anyAccepted,
       ...(bundleHash ? { bundleHash } : {}),

@@ -514,6 +514,9 @@ const BUILDER_ENDPOINT_TOKENS = [
   "rpc.beaverbuild.org",
   "rpc.bombora.build",
   "rpc.bobthebuilder.xyz",
+  "rpc.buildernet.org",
+  "rpc.quasar.win",
+  "rpc.eurekabuilder.xyz",
 ];
 
 function checkLegacyBackrunRemovalBoundary(failures: string[]): void {
@@ -727,12 +730,26 @@ function main(): void {
       if (
         text.includes(builderToken) &&
         !rel.startsWith("src/searcher/execution/") &&
-        !rel.startsWith("src/searcher/test/")
+        !rel.startsWith("src/searcher/test/") &&
+        !(
+          rel === "src/searcher/orderflow/builder-state-stream-source.ts" &&
+          builderToken === "rpc.bombora.build" &&
+          !text.includes("https://rpc.bombora.build")
+        )
       ) {
         failures.push(
           `[unified-backrun] ${rel}: builder endpoint URL "${builderToken}" belongs to execution/ and test/ only`,
         );
       }
+    }
+    if (
+      text.includes("pamm_quote_stream") &&
+      !rel.startsWith("src/searcher/orderflow/") &&
+      !rel.startsWith("src/searcher/test/")
+    ) {
+      failures.push(
+        `[unified-backrun] ${rel}: builder state-stream quote WS belongs strictly in src/searcher/orderflow/`,
+      );
     }
     if (
       (text.includes("newPendingTransactions") ||

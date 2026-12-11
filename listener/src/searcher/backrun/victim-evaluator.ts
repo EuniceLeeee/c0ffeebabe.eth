@@ -47,6 +47,11 @@ import {
 } from "../simulator/startup-prefix-batch-probe.js";
 import type { StartupPrefixInput } from "../simulator/startup-prefix-program.js";
 import type { ResolvedPlan } from "../solver/solver.js";
+import {
+  isNonEmptyStateDiffOverrides,
+  mergeExternalStateDiffWithInternal,
+  type SanitizedStateDiffOverrides,
+} from "../simulator/state-diff-override.js";
 import type { CanonicalSource } from "../venues/adapter-request-program.js";
 import type { CycleFlashRotationCandidate } from "./backrun-route-compiler.js";
 import type { BackrunOverlayGraph } from "./backrun-overlay-graph.js";
@@ -755,6 +760,266 @@ export class VictimOverlayEvaluator {
         };
       }
 
+      return await this.evaluateFromImpact({
+        evalTxHash: tx.hash,
+        replacementUuid: `${tx.hash}:${targetBlock}`,
+        head,
+        targetBlock,
+        nextBaseFee,
+        simSource,
+        simHeader,
+        startedAt,
+        round1Ms,
+        evalBudgetMs: this.evalBudgetMs,
+        deadlineAtMs,
+        controller,
+        externalSignal: input.signal,
+        onChainNonce,
+        chainedPriorNonce,
+        impact,
+        prefixVictimCalls,
+        ethPrefixCalls,
+        effectivePrefixRawCalls,
+        dispatchWaveReady,
+        claimPromise,
+        deferredBackgroundWarmEdges,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const aborted = controller.signal.aborted || /abort|budget/i.test(msg);
+      return {
+        victimTxHash: tx.hash,
+        outcome: aborted ? "deadline_or_aborted" : "rpc_error",
+        targetBlock,
+        timingsMs: { total: performance.now() - startedAt },
+        errorMessage: msg,
+      };
+    } finally {
+      clearTimeout(timer);
+      input.signal?.removeEventListener("abort", onExternalAbort);
+      const compiler = this.opts.routeCompiler;
+      if (deferredBackgroundWarmEdges.size > 0 && compiler?.prepareEdges) {
+        const bgEdges = [...deferredBackgroundWarmEdges];
+        setImmediate(() => {
+          void compiler.prepareEdges!(bgEdges).catch(() => {});
+        });
+      }
+    }
+  }
+
+  /**
+   * Evaluates a 0-victim builder state-stream update (`prefixCalls = []`, `extraStateDiffOverrides = stateDiff`).
+   *
+   * Skips Round 1 entirely, probes only `pricedEdgeIds` (priority) + `stateDiffEdgeIds` via Round 2 with
+   * `extraStateDiffOverrides`, allocates dormant standby slots (`ensureStandbySlots`) so same-block oracle
+   * pools wake up lock-free in Rust `enumerateWithPostVictimOverlay`, and runs the exact shared Round 3
+   * solver + final sim + BotVM v3 static lowering pipeline (with no Claim hook).
+   */
+  async evaluateStateOverride(input: {
+    readonly streamName: string;
+    readonly snapshotSeq: number;
+    readonly head: BackrunBlockHeader;
+    readonly stateDiff: SanitizedStateDiffOverrides;
+    readonly pricedEdgeIds: readonly string[];
+    readonly stateDiffEdgeIds?: readonly string[];
+    readonly evalBudgetMs?: number;
+    readonly maxProbeEdges?: number;
+    readonly onWaveReady?: (wave: BackrunEvaluatedWave) => Promise<void> | void;
+    readonly signal?: AbortSignal;
+  }): Promise<BackrunEvaluationReport> {
+    const startedAt = performance.now();
+    const { head } = input;
+    const targetBlock = head.number + 1;
+    const nextBaseFee = nextBlockBaseFee(head) ?? head.baseFeePerGas;
+    const evalTxHash = ethers.id(`state-stream:${input.streamName}:${targetBlock}:${input.snapshotSeq}`);
+    const replacementUuid = `state-stream:${input.streamName}:${targetBlock}`;
+
+    if (head.number !== this.lastRejectCacheBlock) {
+      this.simRejectCache.clear();
+      this.lastRejectCacheBlock = head.number;
+    }
+
+    const budgetMs = input.evalBudgetMs ?? this.evalBudgetMs;
+    const deadlineAtMs = Date.now() + budgetMs;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error("state-stream eval budget exceeded")), budgetMs);
+    const onExternalAbort = () => controller.abort(input.signal?.reason ?? new Error("external abort"));
+    input.signal?.addEventListener("abort", onExternalAbort, { once: true });
+
+    const simSource: CanonicalSource = {
+      number: head.number,
+      hash: head.hash,
+      generation: head.number,
+    };
+    const simHeader: BlockScanObservedHeader = {
+      number: head.number,
+      hash: head.hash,
+      parentHash: head.parentHash,
+      timestamp: head.timestamp,
+      baseFeePerGas: head.baseFeePerGas,
+      gasUsed: head.gasUsed,
+      gasLimit: head.gasLimit,
+      transactionHashes: [],
+    };
+    const deferredBackgroundWarmEdges = new Set<string>();
+
+    try {
+      if (!isNonEmptyStateDiffOverrides(input.stateDiff)) {
+        return {
+          victimTxHash: evalTxHash,
+          outcome: "no_impacted_pools",
+          targetBlock,
+          timingsMs: { total: performance.now() - startedAt, round1: 0 },
+        };
+      }
+
+      const direct = new Set<string>();
+      for (const id of input.pricedEdgeIds) direct.add(id);
+      const dependency = new Set<string>();
+      for (const id of input.stateDiffEdgeIds ?? []) {
+        if (!direct.has(id)) dependency.add(id);
+      }
+      const directPhysicalEdgeIds = [...direct];
+      const dependencyEdgeIds = [...dependency];
+      const impact: VictimLogImpact = {
+        triggeredEdgeIds: [...directPhysicalEdgeIds, ...dependencyEdgeIds],
+        directPhysicalEdgeIds,
+        dependencyEdgeIds,
+      };
+      if (impact.triggeredEdgeIds.length === 0) {
+        return {
+          victimTxHash: evalTxHash,
+          outcome: "no_impacted_pools",
+          targetBlock,
+          impact,
+          timingsMs: { total: performance.now() - startedAt, round1: 0 },
+        };
+      }
+
+      return await this.evaluateFromImpact({
+        evalTxHash,
+        replacementUuid,
+        head,
+        targetBlock,
+        nextBaseFee,
+        simSource,
+        simHeader,
+        startedAt,
+        round1Ms: 0,
+        evalBudgetMs: budgetMs,
+        deadlineAtMs,
+        controller,
+        externalSignal: input.signal,
+        onChainNonce: null,
+        chainedPriorNonce: undefined,
+        impact,
+        prefixVictimCalls: [],
+        ethPrefixCalls: [],
+        effectivePrefixRawCalls: [],
+        extraStateDiffOverrides: input.stateDiff,
+        ensureStandbyBeforeEnumerate: true,
+        onlyImprovedSignals: true,
+        maxRound2EdgesOverride: input.maxProbeEdges ?? 128,
+        allowFullDependencyProbe: true,
+        dispatchWaveReady: input.onWaveReady ?? this.opts.onWaveReady,
+        claimPromise: undefined,
+        deferredBackgroundWarmEdges,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const aborted = controller.signal.aborted || /abort|budget/i.test(msg);
+      return {
+        victimTxHash: evalTxHash,
+        outcome: aborted ? "deadline_or_aborted" : "rpc_error",
+        targetBlock,
+        timingsMs: { total: performance.now() - startedAt, round1: 0 },
+        errorMessage: msg,
+      };
+    } finally {
+      clearTimeout(timer);
+      input.signal?.removeEventListener("abort", onExternalAbort);
+      const compiler = this.opts.routeCompiler;
+      if (deferredBackgroundWarmEdges.size > 0 && compiler?.prepareEdges) {
+        const bgEdges = [...deferredBackgroundWarmEdges];
+        setImmediate(() => {
+          void compiler.prepareEdges!(bgEdges).catch(() => {});
+        });
+      }
+    }
+  }
+
+  private async evaluateFromImpact(ctx: {
+    readonly evalTxHash: string;
+    readonly replacementUuid: string;
+    readonly head: BackrunBlockHeader;
+    readonly targetBlock: number;
+    readonly nextBaseFee: bigint;
+    readonly simSource: CanonicalSource;
+    readonly simHeader: BlockScanObservedHeader;
+    readonly startedAt: number;
+    readonly round1Ms: number;
+    readonly evalBudgetMs: number;
+    readonly deadlineAtMs: number;
+    readonly controller: AbortController;
+    readonly externalSignal?: AbortSignal;
+    readonly onChainNonce: bigint | null;
+    readonly chainedPriorNonce?: bigint;
+    readonly impact: VictimLogImpact;
+    readonly prefixVictimCalls: readonly Record<string, unknown>[];
+    readonly ethPrefixCalls: readonly EthSimulateV1PrefixCall[];
+    readonly effectivePrefixRawCalls: readonly Record<string, unknown>[];
+    readonly extraStateDiffOverrides?: SanitizedStateDiffOverrides;
+    readonly ensureStandbyBeforeEnumerate?: boolean;
+    readonly onlyImprovedSignals?: boolean;
+    readonly maxRound2EdgesOverride?: number;
+    readonly allowFullDependencyProbe?: boolean;
+    readonly dispatchWaveReady?: (wave: BackrunEvaluatedWave) => Promise<void> | void;
+    readonly claimPromise?: Promise<BackrunEvaluatedWave | null>;
+    readonly deferredBackgroundWarmEdges: Set<string>;
+  }): Promise<BackrunEvaluationReport> {
+    const {
+      evalTxHash,
+      replacementUuid,
+      head,
+      targetBlock,
+      nextBaseFee,
+      simSource,
+      simHeader,
+      startedAt,
+      round1Ms,
+      evalBudgetMs,
+      deadlineAtMs,
+      controller,
+      externalSignal,
+      onChainNonce,
+      chainedPriorNonce,
+      impact,
+      prefixVictimCalls,
+      ethPrefixCalls,
+      effectivePrefixRawCalls,
+      extraStateDiffOverrides,
+      ensureStandbyBeforeEnumerate,
+      onlyImprovedSignals,
+      maxRound2EdgesOverride,
+      allowFullDependencyProbe,
+      dispatchWaveReady,
+      claimPromise,
+      deferredBackgroundWarmEdges,
+    } = ctx;
+    const tx = { hash: evalTxHash };
+    const hasExtraStateDiff = isNonEmptyStateDiffOverrides(extraStateDiffOverrides);
+    const finalizeWithClaim = async (report: BackrunEvaluationReport): Promise<BackrunEvaluationReport> => {
+      const claimWinner = claimPromise ? await claimPromise : null;
+      if (claimWinner) {
+        return {
+          ...report,
+          outcome: "profitable_opportunity",
+          winningWave: claimWinner,
+        };
+      }
+      return report;
+    };
+
       const compiler = this.opts.routeCompiler;
       const hasSharedSimProbe = Boolean(compiler?.simulator && compiler?.compileStartupPrefixInput);
       if (!compiler || (!hasSharedSimProbe && !compiler.compileQuoteProbeItem)) {
@@ -787,9 +1052,11 @@ export class VictimOverlayEvaluator {
       //    never consume 14 slots, prioritize direct physical swap pools BEFORE oracle fan-out, and probe up to 90 edges
       //    in parallel batches within a single RTT while deferring cold slow router-wrappers asynchronously.
       const r2Start = performance.now();
-      const maxRound2Edges = hasSharedSimProbe
-        ? STARTUP_BATCH_MAX_ITEMS_PER_CALL * 3 // 90 edges = 3 parallel batches in 1 RTT
-        : STARTUP_BATCH_MAX_ITEMS_PER_CALL;
+      const maxRound2Edges =
+        maxRound2EdgesOverride ??
+        (hasSharedSimProbe
+          ? STARTUP_BATCH_MAX_ITEMS_PER_CALL * 3 // 90 edges = 3 parallel batches in 1 RTT
+          : STARTUP_BATCH_MAX_ITEMS_PER_CALL);
       const dedupByPoolDir = (edgeIds: readonly string[]): string[] => {
         const bestByKey = new Map<string, { eid: string; out: bigint; inp: bigint }>();
         const order: string[] = [];
@@ -832,7 +1099,9 @@ export class VictimOverlayEvaluator {
         if (fastTargetSlice.length >= maxRound2Edges) break;
         fastTargetSlice.push(eid);
       }
-      const indirectCap = Math.min(maxRound2Edges, fastTargetSlice.length + 12);
+      const indirectCap = allowFullDependencyProbe
+        ? maxRound2Edges
+        : Math.min(maxRound2Edges, fastTargetSlice.length + 12);
       for (const eid of indirectEdges) {
         if (fastTargetSlice.length >= indirectCap) break;
         if (compiler.isEdgeFastReady?.(eid) !== false) {
@@ -893,6 +1162,7 @@ export class VictimOverlayEvaluator {
             source: simSource,
             header: simHeader,
             prefixCalls: ethPrefixCalls,
+            ...(hasExtraStateDiff ? { extraStateDiffOverrides } : {}),
           },
           { signal: controller.signal, deadlineAtMs },
         );
@@ -931,16 +1201,21 @@ export class VictimOverlayEvaluator {
           STARTUP_BATCH_ITEM_GAS_CAP,
         );
         const batchRecorderCode = buildBatchRecorderCode(compiler.executorAddress, compiler.ownerAddress);
-        const r2StateOverrides: Record<string, unknown> = {
+        const internalR2Overrides: Record<string, unknown> = {
           [compiler.ownerAddress]: {
             balance: OWNER_SIM_BALANCE_HEX,
             code: buildBatchProbeOwnerCode(compiler.executorAddress),
           },
           ...(compiler.executorRuntimeCode ? { [compiler.executorAddress]: { code: compiler.executorRuntimeCode } } : {}),
         };
+        const r2Protected: string[] = [compiler.ownerAddress, compiler.executorAddress];
         for (const p of probeItems) {
-          r2StateOverrides[p.item.compiled.recorder] = { code: batchRecorderCode };
+          internalR2Overrides[p.item.compiled.recorder] = { code: batchRecorderCode };
+          r2Protected.push(p.item.compiled.recorder);
         }
+        const r2StateOverrides = hasExtraStateDiff
+          ? mergeExternalStateDiffWithInternal(extraStateDiffOverrides, internalR2Overrides, r2Protected)
+          : internalR2Overrides;
         const r2Resp = await this.opts.rpc.postSingle(
           {
             jsonrpc: "2.0",
@@ -1019,13 +1294,16 @@ export class VictimOverlayEvaluator {
       }
       const round2Ms = performance.now() - r2Start;
       const postVictimQuoteMap = new Map(postVictimQuotes.map((q) => [q.edgeId, q]));
+      if (ensureStandbyBeforeEnumerate && postVictimQuotes.length > 0) {
+        this.opts.graph.ensureStandbySlots(postVictimQuotes.map((q) => q.edgeId));
+      }
 
       // 3. CPU Lock-Free Read-Only Rust Overlay Enumeration (< 2ms, ALL 212 verified flashloan tokens)
       const fundingTokens =
         compiler.supportedFundingTokens && compiler.supportedFundingTokens.length > 0
           ? compiler.supportedFundingTokens
           : this.opts.graph.getDefaultFundingTokens();
-      const remainingBeforeEnumMs = Math.max(25, this.evalBudgetMs - (performance.now() - startedAt));
+      const remainingBeforeEnumMs = Math.max(25, evalBudgetMs - (performance.now() - startedAt));
       const enumBudgetMs = Math.min(60, Math.max(25, Math.floor(remainingBeforeEnumMs / 3)));
       const enumRes = this.opts.graph.enumerateWithPostVictimOverlay(postVictimQuotes, {
         fundingTokens,
@@ -1033,6 +1311,8 @@ export class VictimOverlayEvaluator {
         minSpreadBps: this.minSpreadBps,
         maxCandidates: Math.max(8, this.maxCyclesToEvaluate * 2),
         deadlineAtMs: Date.now() + enumBudgetMs,
+        ...(onlyImprovedSignals ? { onlyImprovedSignals: true } : {}),
+        requireOverlayEdge: true,
       });
       if (enumRes.candidates.length === 0) {
         const claimWinner = claimPromise ? await claimPromise : null;
@@ -1330,6 +1610,7 @@ export class VictimOverlayEvaluator {
               header: simHeader,
               captureAmountEvidence: true,
               prefixCalls: ethPrefixCalls,
+              ...(hasExtraStateDiff ? { extraStateDiffOverrides } : {}),
               signal: control.signal,
               deadlineAtMs: control.deadlineAtMs,
             },
@@ -1372,15 +1653,29 @@ export class VictimOverlayEvaluator {
                             baseFeePerGas: "0x0",
                             feeRecipient: BACKRUN_COINBASE_SENTINEL,
                           },
-                          stateOverrides: {
-                            [compiler.ownerAddress]: {
-                              balance: OWNER_SIM_BALANCE_HEX,
-                              code: buildSolverBatchOwnerCode(compiler.executorAddress),
-                            },
-                            ...(compiler.executorRuntimeCode
-                              ? { [compiler.executorAddress]: { code: compiler.executorRuntimeCode } }
-                              : {}),
-                          },
+                          stateOverrides: hasExtraStateDiff
+                            ? mergeExternalStateDiffWithInternal(
+                                extraStateDiffOverrides,
+                                {
+                                  [compiler.ownerAddress]: {
+                                    balance: OWNER_SIM_BALANCE_HEX,
+                                    code: buildSolverBatchOwnerCode(compiler.executorAddress),
+                                  },
+                                  ...(compiler.executorRuntimeCode
+                                    ? { [compiler.executorAddress]: { code: compiler.executorRuntimeCode } }
+                                    : {}),
+                                },
+                                [compiler.ownerAddress, compiler.executorAddress],
+                              )
+                            : {
+                                [compiler.ownerAddress]: {
+                                  balance: OWNER_SIM_BALANCE_HEX,
+                                  code: buildSolverBatchOwnerCode(compiler.executorAddress),
+                                },
+                                ...(compiler.executorRuntimeCode
+                                  ? { [compiler.executorAddress]: { code: compiler.executorRuntimeCode } }
+                                  : {}),
+                              },
                           calls: [
                             ...prefixVictimCalls,
                             {
@@ -1475,7 +1770,6 @@ export class VictimOverlayEvaluator {
 
       // 5. Round 3b: Unified Final Verification + Dual-Track Early Wave 1 + BotVM v3 Lowering / Rescue + Wave 2 Refine
       const r3bStart = performance.now();
-      const replacementUuid = `${tx.hash}:${targetBlock}`;
       const effectiveWalletBalance =
         this.opts.getOwnerAvailableEthWei?.() ?? VIRTUAL_DRYRUN_WALLET_BALANCE_WEI;
 
@@ -1674,13 +1968,25 @@ export class VictimOverlayEvaluator {
                         baseFeePerGas: toHexQuantity(nextBaseFee),
                         feeRecipient: BACKRUN_COINBASE_SENTINEL,
                       },
-                      stateOverrides: {
-                        [compiler.ownerAddress]: { balance: OWNER_SIM_BALANCE_HEX },
-                        [BALANCE_PAIR_OBSERVER]: { code: observerCode },
-                        ...(compiler.executorRuntimeCode
-                          ? { [compiler.executorAddress]: { code: compiler.executorRuntimeCode } }
-                          : {}),
-                      },
+                      stateOverrides: hasExtraStateDiff
+                        ? mergeExternalStateDiffWithInternal(
+                            extraStateDiffOverrides,
+                            {
+                              [compiler.ownerAddress]: { balance: OWNER_SIM_BALANCE_HEX },
+                              [BALANCE_PAIR_OBSERVER]: { code: observerCode },
+                              ...(compiler.executorRuntimeCode
+                                ? { [compiler.executorAddress]: { code: compiler.executorRuntimeCode } }
+                                : {}),
+                            },
+                            [compiler.ownerAddress, compiler.executorAddress, BALANCE_PAIR_OBSERVER, BALANCE_PAIR_SENDER],
+                          )
+                        : {
+                            [compiler.ownerAddress]: { balance: OWNER_SIM_BALANCE_HEX },
+                            [BALANCE_PAIR_OBSERVER]: { code: observerCode },
+                            ...(compiler.executorRuntimeCode
+                              ? { [compiler.executorAddress]: { code: compiler.executorRuntimeCode } }
+                              : {}),
+                          },
                       calls: [
                         ...effectivePrefixRawCalls,
                         obsCall,
@@ -1805,13 +2111,25 @@ export class VictimOverlayEvaluator {
                       baseFeePerGas: toHexQuantity(nextBaseFee),
                       feeRecipient: BACKRUN_COINBASE_SENTINEL,
                     },
-                    stateOverrides: {
-                      [compiler.ownerAddress]: { balance: OWNER_SIM_BALANCE_HEX },
-                      [BALANCE_PAIR_OBSERVER]: { code: observerCode },
-                      ...(compiler.executorRuntimeCode
-                        ? { [compiler.executorAddress]: { code: compiler.executorRuntimeCode } }
-                        : {}),
-                    },
+                    stateOverrides: hasExtraStateDiff
+                      ? mergeExternalStateDiffWithInternal(
+                          extraStateDiffOverrides,
+                          {
+                            [compiler.ownerAddress]: { balance: OWNER_SIM_BALANCE_HEX },
+                            [BALANCE_PAIR_OBSERVER]: { code: observerCode },
+                            ...(compiler.executorRuntimeCode
+                              ? { [compiler.executorAddress]: { code: compiler.executorRuntimeCode } }
+                              : {}),
+                          },
+                          [compiler.ownerAddress, compiler.executorAddress, BALANCE_PAIR_OBSERVER, BALANCE_PAIR_SENDER],
+                        )
+                      : {
+                          [compiler.ownerAddress]: { balance: OWNER_SIM_BALANCE_HEX },
+                          [BALANCE_PAIR_OBSERVER]: { code: observerCode },
+                          ...(compiler.executorRuntimeCode
+                            ? { [compiler.executorAddress]: { code: compiler.executorRuntimeCode } }
+                            : {}),
+                        },
                     calls: [
                       ...effectivePrefixRawCalls,
                       obsCall,
@@ -1962,9 +2280,9 @@ export class VictimOverlayEvaluator {
           r3bTimeoutMs,
         );
         const onR3bExternalAbort = () =>
-          r3bController.abort(input.signal?.reason ?? new Error("external abort"));
-        if (input.signal?.aborted) onR3bExternalAbort();
-        else input.signal?.addEventListener("abort", onR3bExternalAbort, { once: true });
+          r3bController.abort(externalSignal?.reason ?? new Error("external abort"));
+        if (externalSignal?.aborted) onR3bExternalAbort();
+        else externalSignal?.addEventListener("abort", onR3bExternalAbort, { once: true });
 
         const pendingDispatches: Promise<void>[] = [];
         const dispatchWaveAsync = (wave: BackrunEvaluatedWave): Promise<void> => {
@@ -1986,6 +2304,7 @@ export class VictimOverlayEvaluator {
             header: simHeader,
             captureAmountEvidence: false,
             prefixCalls: ethPrefixCalls,
+            ...(hasExtraStateDiff ? { extraStateDiffOverrides } : {}),
             signal: r3bController.signal,
             deadlineAtMs: r3bDeadlineAtMs,
           });
@@ -2121,6 +2440,7 @@ export class VictimOverlayEvaluator {
                     header: simHeader,
                     captureAmountEvidence: false,
                     prefixCalls: ethPrefixCalls,
+                    ...(hasExtraStateDiff ? { extraStateDiffOverrides } : {}),
                     signal: r3bController.signal,
                     deadlineAtMs: r3bDeadlineAtMs,
                   });
@@ -2150,7 +2470,7 @@ export class VictimOverlayEvaluator {
           }
         } finally {
           clearTimeout(r3bTimer);
-          input.signal?.removeEventListener("abort", onR3bExternalAbort);
+          externalSignal?.removeEventListener("abort", onR3bExternalAbort);
           // All waves are already dispatched on the wire; drain async promises before returning
           // so worker concurrency and unit tests observe settled submissions cleanly.
           if (pendingDispatches.length > 0) {
@@ -2170,7 +2490,7 @@ export class VictimOverlayEvaluator {
           if (
             this.enableWave2Refine &&
             !controller.signal.aborted &&
-            performance.now() - startedAt < this.evalBudgetMs - 80
+            performance.now() - startedAt < evalBudgetMs - 80
           ) {
             const bestTrial = bestCoarse.trial;
             const cycleRawGrid = cycleRawGridByIndex.get(bestTrial.cycleIndex) ?? [bestTrial.amountInRaw];
@@ -2299,27 +2619,6 @@ export class VictimOverlayEvaluator {
           round3b: performance.now() - r3bStart,
         },
       };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      const aborted = controller.signal.aborted || /abort|budget/i.test(msg);
-      return {
-        victimTxHash: tx.hash,
-        outcome: aborted ? "deadline_or_aborted" : "rpc_error",
-        targetBlock,
-        timingsMs: { total: performance.now() - startedAt },
-        errorMessage: msg,
-      };
-    } finally {
-      clearTimeout(timer);
-      input.signal?.removeEventListener("abort", onExternalAbort);
-      const compiler = this.opts.routeCompiler;
-      if (deferredBackgroundWarmEdges.size > 0 && compiler?.prepareEdges) {
-        const bgEdges = [...deferredBackgroundWarmEdges];
-        setImmediate(() => {
-          void compiler.prepareEdges!(bgEdges).catch(() => {});
-        });
-      }
-    }
   }
 }
 

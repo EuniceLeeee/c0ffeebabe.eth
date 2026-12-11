@@ -34,6 +34,9 @@ import {
 import { createBackrunVictimRuntime, type BackrunVictimRuntime } from "./backrun-victim-runtime.js";
 import type { assembleLiveBlockScanRuntime } from "./live-blockscan-runtime.js";
 import {
+  startBuilderStateStreamTrigger,
+} from "./builder-state-stream-trigger.js";
+import {
   startMevBlockerBackrunTrigger,
   type MevBlockerBackrunTrigger,
 } from "./mev-blocker-backrun-trigger.js";
@@ -44,34 +47,40 @@ export type BackrunTriggerMode =
   | "off"
   | "mev-blocker"
   | "public-mempool"
-  | "mev-blocker,public-mempool";
+  | "builder-state-stream"
+  | "mev-blocker,public-mempool"
+  | "mev-blocker,builder-state-stream"
+  | "public-mempool,builder-state-stream"
+  | "mev-blocker,public-mempool,builder-state-stream";
 
 export interface BackrunTriggerConfig {
   readonly mode: BackrunTriggerMode;
   readonly mevBlocker: boolean;
   readonly publicMempool: boolean;
+  readonly builderStateStream: boolean;
 }
 
 /**
  * Parses `SEARCHER_BACKRUN_TRIGGER`.
- * Accepts `off` (or unset/empty), `mev-blocker`, `public-mempool`, or `mev-blocker,public-mempool`.
+ * Accepts `off` (or unset/empty), or any comma-separated combination of:
+ *   `mev-blocker`, `public-mempool`, `builder-state-stream`.
  */
 export function parseBackrunTriggerConfig(raw: string | undefined): BackrunTriggerConfig {
   if (raw === undefined || raw.trim() === "" || raw.trim() === "off") {
-    return Object.freeze({ mode: "off", mevBlocker: false, publicMempool: false });
+    return Object.freeze({ mode: "off", mevBlocker: false, publicMempool: false, builderStateStream: false });
   }
   const tokens = raw
     .split(",")
     .map((s) => s.trim())
     .filter((s) => s.length > 0);
   if (tokens.length === 0) {
-    return Object.freeze({ mode: "off", mevBlocker: false, publicMempool: false });
+    return Object.freeze({ mode: "off", mevBlocker: false, publicMempool: false, builderStateStream: false });
   }
   const seen = new Set<string>();
   for (const tok of tokens) {
-    if (tok !== "mev-blocker" && tok !== "public-mempool") {
+    if (tok !== "mev-blocker" && tok !== "public-mempool" && tok !== "builder-state-stream") {
       throw new Error(
-        "SEARCHER_BACKRUN_TRIGGER must be off, mev-blocker, public-mempool, or mev-blocker,public-mempool",
+        "SEARCHER_BACKRUN_TRIGGER must be off or a comma-separated subset of mev-blocker, public-mempool, builder-state-stream",
       );
     }
     if (seen.has(tok)) {
@@ -81,13 +90,13 @@ export function parseBackrunTriggerConfig(raw: string | undefined): BackrunTrigg
   }
   const mevBlocker = seen.has("mev-blocker");
   const publicMempool = seen.has("public-mempool");
-  const mode: BackrunTriggerMode =
-    mevBlocker && publicMempool
-      ? "mev-blocker,public-mempool"
-      : mevBlocker
-        ? "mev-blocker"
-        : "public-mempool";
-  return Object.freeze({ mode, mevBlocker, publicMempool });
+  const builderStateStream = seen.has("builder-state-stream");
+  const ordered: string[] = [];
+  if (mevBlocker) ordered.push("mev-blocker");
+  if (publicMempool) ordered.push("public-mempool");
+  if (builderStateStream) ordered.push("builder-state-stream");
+  const mode = ordered.join(",") as BackrunTriggerMode;
+  return Object.freeze({ mode, mevBlocker, publicMempool, builderStateStream });
 }
 
 function positiveBigInt(raw: string | undefined, fallback: bigint): bigint {
@@ -237,8 +246,30 @@ export async function startPublicMempoolBackrunTrigger(input: {
   if (triggerConfig.mode === "off") {
     throw new Error("startPublicMempoolBackrunTrigger called with SEARCHER_BACKRUN_TRIGGER=off");
   }
+  if (triggerConfig.builderStateStream && !triggerConfig.mevBlocker && !triggerConfig.publicMempool) {
+    return startBuilderStateStreamTrigger(input);
+  }
   if (triggerConfig.mevBlocker && !triggerConfig.publicMempool) {
-    return startMevBlockerBackrunTrigger(input);
+    const mevHandle = await startMevBlockerBackrunTrigger(input);
+    if (!triggerConfig.builderStateStream) {
+      return mevHandle;
+    }
+    const stateStreamHandle = await startBuilderStateStreamTrigger({
+      ...input,
+      sharedVictimRuntime: mevHandle.victimRuntime,
+    });
+    return {
+      victimRuntime: mevHandle.victimRuntime,
+      metrics: () => ({
+        ...mevHandle.metrics(),
+        mode: triggerConfig.mode,
+        builderStateStream: stateStreamHandle.metrics(),
+      }),
+      async stop() {
+        await stateStreamHandle.stop().catch(() => {});
+        await mevHandle.stop().catch(() => {});
+      },
+    };
   }
 
   const allowLive = env.SEARCHER_BACKRUN_ALLOW_LIVE === "1";
@@ -671,12 +702,24 @@ export async function startPublicMempoolBackrunTrigger(input: {
       `builders=${settings.builders.map((b) => b.name).join(",")} head=${victimRuntime.currentHead()?.number}`,
   );
 
+  let stateStreamHandle: MevBlockerBackrunTrigger | undefined;
+  if (triggerConfig.builderStateStream) {
+    stateStreamHandle = await startBuilderStateStreamTrigger({
+      ...input,
+      sharedVictimRuntime: victimRuntime,
+    });
+  }
+
   return {
     victimRuntime,
-    metrics,
+    metrics: () => ({
+      ...metrics(),
+      ...(stateStreamHandle ? { builderStateStream: stateStreamHandle.metrics() } : {}),
+    }),
     async stop() {
       if (stopped) return;
       stopped = true;
+      await stateStreamHandle?.stop().catch(() => {});
       unsubscribeCanonicalLogs();
       unsubscribeOrderflowHead?.();
       clearInterval(headTimer);

@@ -23,6 +23,10 @@ import { classifyVictimLogs } from "../backrun/victim-touch.js";
 import { PinnedRethQuoteBackend } from "../pinned-reth-quote-backend.js";
 import type { TokenEdge } from "../planner/token-graph.js";
 import { EthSimulateV1Simulator } from "../simulator/eth-simulate-v1.js";
+import {
+  isPrecompileOrZeroAddress,
+  type SanitizedStateDiffOverrides,
+} from "../simulator/state-diff-override.js";
 import { DEFAULT_CREDIT_LIVE_MARKER_PATH } from "../standing-guard.js";
 import type { StrictProductionRuntimeSession } from "../strict-production-runtime-session.js";
 import type { CanonicalSource } from "../venues/adapter-request-program.js";
@@ -81,6 +85,29 @@ export interface BackrunVictimRuntime {
     readonly skipSenderNonceCheck?: boolean;
     readonly blockPrefixTxs?: readonly BackrunPendingTxEvent[];
     readonly evalBudgetMs?: number;
+    readonly onWaveReady?: (wave: BackrunEvaluatedWave) => Promise<void> | void;
+    readonly signal?: AbortSignal;
+  }): Promise<BackrunEvaluationReport>;
+  /** Resolves conversion edges (including unquoted standby PropAMM edges) from address-only state-stream keys. */
+  resolveStateStreamEdges(input: {
+    readonly pricedAddresses: readonly string[];
+    readonly stateDiffAddresses: readonly string[];
+    readonly head: BackrunBlockHeader;
+  }): {
+    readonly pricedEdgeIds: readonly string[];
+    readonly stateDiffEdgeIds: readonly string[];
+    readonly skippedBlockMismatch: boolean;
+  };
+  /** Evaluates a 0-victim builder state-stream update (`prefixCalls = []`, `stateDiff` overlay). */
+  evaluateStateOverride(input: {
+    readonly streamName: string;
+    readonly snapshotSeq: number;
+    readonly head?: BackrunBlockHeader;
+    readonly stateDiff: SanitizedStateDiffOverrides;
+    readonly pricedEdgeIds: readonly string[];
+    readonly stateDiffEdgeIds?: readonly string[];
+    readonly evalBudgetMs?: number;
+    readonly maxProbeEdges?: number;
     readonly onWaveReady?: (wave: BackrunEvaluatedWave) => Promise<void> | void;
     readonly signal?: AbortSignal;
   }): Promise<BackrunEvaluationReport>;
@@ -498,6 +525,74 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
         ...(input.minedTxHashes ? { minedTxHashes: input.minedTxHashes } : {}),
         ...(input.skipSenderNonceCheck ? { skipSenderNonceCheck: true } : {}),
         ...(input.blockPrefixTxs ? { blockPrefixTxs: input.blockPrefixTxs } : {}),
+        ...(input.onWaveReady ? { onWaveReady: input.onWaveReady } : {}),
+        ...(input.signal ? { signal: input.signal } : {}),
+      });
+    },
+    resolveStateStreamEdges(input) {
+      if (!graph.ready || graph.currentSourceBlock !== input.head.number) {
+        return { pricedEdgeIds: [], stateDiffEdgeIds: [], skippedBlockMismatch: true };
+      }
+      const passive = root.resolveBlockTouchedStateKeys.passiveStateKeys;
+      if (!passive) {
+        return { pricedEdgeIds: [], stateDiffEdgeIds: [], skippedBlockMismatch: false };
+      }
+      const wethLower = ADDR.WETH.toLowerCase();
+      const filterAddrs = (addrs: readonly string[]): string[] => {
+        const out: string[] = [];
+        const seen = new Set<string>();
+        for (const raw of addrs) {
+          const lower = raw.toLowerCase();
+          if (seen.has(lower) || lower === wethLower || isPrecompileOrZeroAddress(lower)) continue;
+          seen.add(lower);
+          out.push(lower);
+        }
+        return out;
+      };
+      const cleanPriced = filterAddrs(input.pricedAddresses);
+      const cleanDiff = filterAddrs(input.stateDiffAddresses);
+      const block = { number: input.head.number, hash: input.head.hash.toLowerCase() };
+      const isCandidateEdge = (id: string): boolean => {
+        const edge = graph.getEdge(id);
+        return edge !== undefined && edge.conversion && edge.tokenEdge.target.toLowerCase() !== wethLower;
+      };
+      try {
+        const pricedSet = new Set<string>();
+        if (cleanPriced.length > 0) {
+          for (const id of passive(cleanPriced, block)) {
+            if (isCandidateEdge(id)) pricedSet.add(id);
+          }
+        }
+        const diffSet = new Set<string>();
+        if (cleanDiff.length > 0) {
+          for (const id of passive(cleanDiff, block)) {
+            if (!pricedSet.has(id) && isCandidateEdge(id)) diffSet.add(id);
+          }
+        }
+        return {
+          pricedEdgeIds: [...pricedSet],
+          stateDiffEdgeIds: [...diffSet],
+          skippedBlockMismatch: false,
+        };
+      } catch {
+        // Concurrent head/generation transition while invoking assertCanonicalSource: drop frame cleanly.
+        return { pricedEdgeIds: [], stateDiffEdgeIds: [], skippedBlockMismatch: true };
+      }
+    },
+    async evaluateStateOverride(input) {
+      const evalHead = input.head ?? head;
+      if (!evalHead) throw new Error("backrun overlay has no published head yet");
+      if (authorityRefreshInFlight && !fundingSession) await authorityRefreshInFlight;
+      const evaluator = input.evalBudgetMs !== undefined ? evaluatorFor(input.evalBudgetMs) : defaultEvaluator;
+      return evaluator.evaluateStateOverride({
+        streamName: input.streamName,
+        snapshotSeq: input.snapshotSeq,
+        head: evalHead,
+        stateDiff: input.stateDiff,
+        pricedEdgeIds: input.pricedEdgeIds,
+        ...(input.stateDiffEdgeIds ? { stateDiffEdgeIds: input.stateDiffEdgeIds } : {}),
+        ...(input.evalBudgetMs !== undefined ? { evalBudgetMs: input.evalBudgetMs } : {}),
+        ...(input.maxProbeEdges !== undefined ? { maxProbeEdges: input.maxProbeEdges } : {}),
         ...(input.onWaveReady ? { onWaveReady: input.onWaveReady } : {}),
         ...(input.signal ? { signal: input.signal } : {}),
       });

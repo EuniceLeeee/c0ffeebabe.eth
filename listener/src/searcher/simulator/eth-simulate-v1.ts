@@ -48,6 +48,14 @@ import {
   type CompiledSolverBatchItem,
 } from "./solver-batch-probe.js";
 
+import {
+  computeStateDiffDigest,
+  isNonEmptyStateDiffOverrides,
+  mergeExternalStateDiffWithInternal,
+  validateSanitizedStateDiffOverrides,
+  type SanitizedStateDiffOverrides,
+} from "./state-diff-override.js";
+
 const ERC20 = new Interface([
   "function balanceOf(address) view returns (uint256)",
   "function allowance(address,address) view returns (uint256)",
@@ -253,6 +261,8 @@ export type EthSimulateV1Context = {
   captureAmountEvidence?: boolean;
   /** Optional victim-overlay prefix calls (mode = "victim-overlay" when non-empty; default = "blockscan"). */
   prefixCalls?: readonly EthSimulateV1PrefixCall[];
+  /** Optional sanitized external storage-slot diffs (e.g. from builder state stream). */
+  extraStateDiffOverrides?: SanitizedStateDiffOverrides;
   onSimulationTiming?: (timing: SimulationPhaseTiming) => void;
   source: CanonicalSource;
   header: BlockScanObservedHeader;
@@ -337,6 +347,7 @@ export function buildEthSimulateV1ExecutionInput(input: {
   diagnosticKey?: string;
   executionEntry?: "raw";
   prefixCalls?: readonly EthSimulateV1PrefixCall[];
+  extraStateDiffOverrides?: SanitizedStateDiffOverrides;
 }) {
   const prepared = freezeInput(prepareExecutionInput(input));
   issuedExecutionInputs.add(prepared);
@@ -351,6 +362,7 @@ type PreparationInput = {
   diagnosticKey?: string;
   executionEntry?: "raw";
   prefixCalls?: readonly EthSimulateV1PrefixCall[];
+  extraStateDiffOverrides?: SanitizedStateDiffOverrides;
 };
 
 function prepareExecutionInput(input: PreparationInput) {
@@ -400,24 +412,42 @@ function prepareExecutionInput(input: PreparationInput) {
       !diagnosticCode || !supportsHopDiagnostics(diagnosticCode.code))) {
     throw new Error("invalid final simulation hop diagnostic key or executor");
   }
-  const schemaVersion = hasPrefix
-    ? (input.executionEntry === "raw" ? (10 as const) : (9 as const))
-    : chainExecutorRuntimeCode
-      ? (input.executionEntry === "raw" ? (8 as const) : (7 as const))
-      : input.executionEntry === "raw"
-        ? (diagnosticKey === undefined ? (5 as const) : (6 as const))
-        : (diagnosticKey === undefined ? (3 as const) : (4 as const));
+  const extraStateDiffOverrides = validateSanitizedStateDiffOverrides(
+    input.extraStateDiffOverrides,
+    [input.owner, input.executor, OBSERVER, OBSERVER_SENDER],
+  );
+  const hasStateDiff = isNonEmptyStateDiffOverrides(extraStateDiffOverrides);
+  const schemaVersion = hasStateDiff
+    ? (input.executionEntry === "raw" ? (12 as const) : (11 as const))
+    : hasPrefix
+      ? (input.executionEntry === "raw" ? (10 as const) : (9 as const))
+      : chainExecutorRuntimeCode
+        ? (input.executionEntry === "raw" ? (8 as const) : (7 as const))
+        : input.executionEntry === "raw"
+          ? (diagnosticKey === undefined ? (5 as const) : (6 as const))
+          : (diagnosticKey === undefined ? (3 as const) : (4 as const));
+  const internalStateOverrides = {
+    ...block.stateOverrides,
+    ...(diagnosticKey === undefined ? {} : { [input.executor]: {
+      ...(input.executorRuntimeCode ? { code: input.executorRuntimeCode.code } : {}),
+      stateDiff: { [HOP_DIAGNOSTIC_SLOT]: diagnosticKey },
+    } }),
+    [OBSERVER]: { code: observerCode(input.profitToken, input.executor) },
+  };
+  const stateOverrides = hasStateDiff
+    ? mergeExternalStateDiffWithInternal(
+        extraStateDiffOverrides,
+        internalStateOverrides,
+        [input.owner, input.executor, OBSERVER, OBSERVER_SENDER],
+      )
+    : internalStateOverrides;
   return { ...primary, schemaVersion,
     ...(diagnosticKey === undefined ? {} : { diagnosticKey }),
     ...(chainExecutorRuntimeCode === undefined ? {} : { chainExecutorRuntimeCode }),
     ...(hasPrefix ? { prefixCalls: normalizedPrefix as unknown as readonly EthSimulateV1PrefixCall[] } : {}),
+    ...(hasStateDiff ? { extraStateDiffOverrides } : {}),
     simulateParams: [{ ...simulateParams[0], blockStateCalls: [{ ...block,
-      stateOverrides: { ...block.stateOverrides,
-        ...(diagnosticKey === undefined ? {} : { [input.executor]: {
-          ...(input.executorRuntimeCode ? { code: input.executorRuntimeCode.code } : {}),
-          stateDiff: { [HOP_DIAGNOSTIC_SLOT]: diagnosticKey },
-        } }),
-        [OBSERVER]: { code: observerCode(input.profitToken, input.executor) } },
+      stateOverrides,
       calls: hasPrefix
         ? [...normalizedPrefix, { ...observer, gas: hex(preGas) }, overlayMainCall, { ...observer, gas: hex(postGas) }]
         : ([{ ...observer, gas: hex(preGas) }, block.calls[0], { ...observer, gas: hex(postGas) }] as const),
@@ -478,7 +508,7 @@ export function validateEthSimulateV1ExecutionInput(value: unknown): EthSimulate
   if (value !== null && typeof value === "object" && issuedExecutionInputs.has(value)) return value as EthSimulateV1ExecutionInput;
   try {
     const saved = record(value), source = record(saved?.source), header = record(saved?.sourceHeader);
-    if (!saved || ![1, 2, 3, 4, 5, 6, 7, 8, 9, 10].includes(saved.schemaVersion as number) || !source || !header ||
+    if (!saved || ![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].includes(saved.schemaVersion as number) || !source || !header ||
         typeof source.number !== "number" || typeof source.hash !== "string" ||
         typeof source.generation !== "number" || typeof header.hash !== "string" ||
         typeof header.parentHash !== "string" || typeof saved.executor !== "string" ||
@@ -489,7 +519,11 @@ export function validateEthSimulateV1ExecutionInput(value: unknown): EthSimulate
       return BigInt(field);
     };
     const isOverlaySchema = saved.schemaVersion === 9 || saved.schemaVersion === 10;
+    const isStateDiffSchema = saved.schemaVersion === 11 || saved.schemaVersion === 12;
     if (isOverlaySchema && (!Array.isArray(saved.prefixCalls) || saved.prefixCalls.length === 0)) {
+      throw new Error();
+    }
+    if (isStateDiffSchema && !isNonEmptyStateDiffOverrides(saved.extraStateDiffOverrides as SanitizedStateDiffOverrides | undefined)) {
       throw new Error();
     }
     const canonical = freezeInput(((saved.schemaVersion as number) >= 3 ? prepareExecutionInput : prepareLegacyExecutionInput)({
@@ -501,13 +535,18 @@ export function validateEthSimulateV1ExecutionInput(value: unknown): EthSimulate
       ...(saved.executorRuntimeCode === undefined ? {} : {
         executorRuntimeCode: validateExecutorRuntimeCode(saved.executorRuntimeCode),
       }),
-      ...(saved.schemaVersion === 7 || saved.schemaVersion === 8 || (isOverlaySchema && saved.chainExecutorRuntimeCode !== undefined) ? {
+      ...(saved.schemaVersion === 7 || saved.schemaVersion === 8 || ((isOverlaySchema || isStateDiffSchema) && saved.chainExecutorRuntimeCode !== undefined) ? {
         chainExecutorRuntimeCode: validateExecutorRuntimeCode(saved.chainExecutorRuntimeCode),
       } : {}),
-      ...(saved.schemaVersion === 5 || saved.schemaVersion === 6 || saved.schemaVersion === 8 || saved.schemaVersion === 10 ? { executionEntry: "raw" as const } : {}),
-      ...([4, 6, 7, 8].includes(saved.schemaVersion as number) || (isOverlaySchema && saved.diagnosticKey !== undefined) ? { diagnosticKey: typeof saved.diagnosticKey === "string"
+      ...(saved.schemaVersion === 5 || saved.schemaVersion === 6 || saved.schemaVersion === 8 || saved.schemaVersion === 10 || saved.schemaVersion === 12 ? { executionEntry: "raw" as const } : {}),
+      ...([4, 6, 7, 8].includes(saved.schemaVersion as number) || ((isOverlaySchema || isStateDiffSchema) && saved.diagnosticKey !== undefined) ? { diagnosticKey: typeof saved.diagnosticKey === "string"
         ? saved.diagnosticKey : "invalid" } : {}),
-      ...(isOverlaySchema ? { prefixCalls: saved.prefixCalls as readonly EthSimulateV1PrefixCall[] } : {}),
+      ...(isOverlaySchema || (isStateDiffSchema && Array.isArray(saved.prefixCalls) && saved.prefixCalls.length > 0)
+        ? { prefixCalls: saved.prefixCalls as readonly EthSimulateV1PrefixCall[] }
+        : {}),
+      ...(isStateDiffSchema
+        ? { extraStateDiffOverrides: saved.extraStateDiffOverrides as SanitizedStateDiffOverrides }
+        : {}),
     }));
     if (!isDeepStrictEqual(value, canonical)) throw new Error();
     issuedExecutionInputs.add(canonical);
@@ -665,7 +704,8 @@ export class EthSimulateV1Simulator {
       ...(this.chainExecutorRuntimeCode ? { chainExecutorRuntimeCode: this.chainExecutorRuntimeCode } : {}),
       ...((this.executorRuntimeCode && supportsHopDiagnostics(this.executorRuntimeCode.code)) || this.chainExecutorRuntimeCode
         ? { diagnosticKey: priorDiagnosticKey ?? `0x${randomBytes(32).toString("hex")}` } : {}),
-      ...(context.prefixCalls && context.prefixCalls.length > 0 ? { prefixCalls: context.prefixCalls } : {}) });
+      ...(context.prefixCalls && context.prefixCalls.length > 0 ? { prefixCalls: context.prefixCalls } : {}),
+      ...(isNonEmptyStateDiffOverrides(context.extraStateDiffOverrides) ? { extraStateDiffOverrides: context.extraStateDiffOverrides } : {}) });
     reportPhase(context, { phase: "prepare", wallMs: performance.now() - prepareStart });
     return input;
   }
@@ -834,6 +874,7 @@ export class EthSimulateV1Simulator {
       header.gasLimit.toString(),
       header.parentHash.toLowerCase(),
       computePrefixCallsDigest(context.prefixCalls),
+      computeStateDiffDigest(context.extraStateDiffOverrides),
     ].join(":");
 
     return new Promise<EthSimulateV1SimulationResult>((resolve, reject) => {
@@ -1002,6 +1043,7 @@ export class EthSimulateV1Simulator {
     try {
       const firstHeader = live[0]!.context.header;
       const rawPrefixCalls = live[0]!.context.prefixCalls;
+      const rawExtraStateDiffOverrides = live[0]!.context.extraStateDiffOverrides;
       const defaultTargetBaseFeeHex = hex(nextBlockBaseFee(firstHeader) ?? 1n);
       const normalizedPrefix = normalizePrefixCalls(rawPrefixCalls, defaultTargetBaseFeeHex);
       const prefixLen = normalizedPrefix.length;
@@ -1041,7 +1083,7 @@ export class EthSimulateV1Simulator {
         const templateSaved = getSavedInput(envelopes[0]![0]![0]!);
         const block = templateSaved.simulateParams[0].blockStateCalls[0];
         const envPrefix = normalizePrefixCalls(rawPrefixCalls, block.blockOverrides.baseFeePerGas);
-        const stateOverrides: Record<string, unknown> = {
+        const internalStateOverrides: Record<string, unknown> = {
           [this.owner]: {
             balance: hex(OWNER_GAS_BALANCE),
             code: this.solverBatchOwnerCode,
@@ -1055,6 +1097,13 @@ export class EthSimulateV1Simulator {
               }
             : {}),
         };
+        const stateOverrides: Record<string, unknown> = isNonEmptyStateDiffOverrides(rawExtraStateDiffOverrides)
+          ? mergeExternalStateDiffWithInternal(
+              rawExtraStateDiffOverrides,
+              internalStateOverrides,
+              [this.owner, this.executor, OBSERVER, OBSERVER_SENDER],
+            )
+          : internalStateOverrides;
 
         const waveRetryTail: number[][] = await Promise.all(
           envelopes.map(async (callChunks) => {
@@ -1491,6 +1540,11 @@ export class EthSimulateV1Simulator {
       const prefixCalls = "prefixCalls" in saved && Array.isArray(saved.prefixCalls) && saved.prefixCalls.length > 0
         ? (saved.prefixCalls as readonly EthSimulateV1PrefixCall[])
         : undefined;
+      const extraStateDiffOverrides =
+        "extraStateDiffOverrides" in saved &&
+        isNonEmptyStateDiffOverrides(saved.extraStateDiffOverrides as SanitizedStateDiffOverrides | undefined)
+          ? (saved.extraStateDiffOverrides as SanitizedStateDiffOverrides)
+          : undefined;
 
       // Lazily verify & cache warm MaxUint256 allowances for (token, spender) pairs on-chain.
       await warmPlanAllowances({
@@ -1584,6 +1638,7 @@ export class EthSimulateV1Simulator {
           ...(saved.executorRuntimeCode ? { executorRuntimeCode: saved.executorRuntimeCode } : {}),
           ...("chainExecutorRuntimeCode" in saved && saved.chainExecutorRuntimeCode ? { chainExecutorRuntimeCode: saved.chainExecutorRuntimeCode } : {}),
           ...(prefixCalls ? { prefixCalls } : {}),
+          ...(extraStateDiffOverrides ? { extraStateDiffOverrides } : {}),
         });
         const loweredSim = await this.#executeInput(loweredInput, control);
         if (
@@ -1625,6 +1680,7 @@ export class EthSimulateV1Simulator {
       source: CanonicalSource;
       header: BlockScanObservedHeader;
       prefixCalls?: readonly EthSimulateV1PrefixCall[];
+      extraStateDiffOverrides?: SanitizedStateDiffOverrides;
     },
     control: Pick<Context, "signal" | "deadlineAtMs">,
   ): Promise<StartupPrefixExecutionResult> {
@@ -1643,11 +1699,18 @@ export class EthSimulateV1Simulator {
     // The diagnostic slot only changes failure envelopes on supporting
     // production executors. Missing support yields an unattributed revert.
     // No executable code is silently substituted when the caller supplied none.
-    const stateOverrides = { [this.owner]: { balance: hex(OWNER_GAS_BALANCE) },
+    const internalOverrides = { [this.owner]: { balance: hex(OWNER_GAS_BALANCE) },
       [this.executor]: { balance: hex(compiled.amount),
         ...(this.executorRuntimeCode ? { code: this.executorRuntimeCode.code } : {}),
         stateDiff: { [HOP_DIAGNOSTIC_SLOT]: key } },
       [compiled.recorder]: { code: compiled.recorderCode } };
+    const stateOverrides = isNonEmptyStateDiffOverrides(input.extraStateDiffOverrides)
+      ? mergeExternalStateDiffWithInternal(
+          input.extraStateDiffOverrides,
+          internalOverrides,
+          [this.owner, this.executor, OBSERVER, OBSERVER_SENDER, compiled.recorder],
+        )
+      : internalOverrides;
     const { perCallGas: singleStartupGas } = computeBatchBudgetAfterPrefix(
       input.header.gasLimit,
       normalizedPrefix,
@@ -1705,6 +1768,7 @@ export class EthSimulateV1Simulator {
       source: CanonicalSource;
       header: BlockScanObservedHeader;
       prefixCalls?: readonly EthSimulateV1PrefixCall[];
+      extraStateDiffOverrides?: SanitizedStateDiffOverrides;
     },
     control: Pick<Context, "signal" | "deadlineAtMs">,
     initialItemsPerCall = STARTUP_BATCH_MAX_ITEMS_PER_CALL,
@@ -1759,6 +1823,7 @@ export class EthSimulateV1Simulator {
         context.header.gasUsed.toString(),
         context.header.gasLimit.toString(),
         computePrefixCallsDigest(context.prefixCalls),
+        computeStateDiffDigest(context.extraStateDiffOverrides),
       ].join(":");
       if (this.cachedStartupTemplate?.key === templateKey) {
         templateSaved = this.cachedStartupTemplate.saved;
@@ -1816,7 +1881,7 @@ export class EthSimulateV1Simulator {
       const waveRetryTail = await Promise.all(
         envelopes.map(async (callChunks) => {
           const key = `0x${randomBytes(32).toString("hex")}`;
-          const stateOverrides: Record<string, unknown> = {
+          const internalOverrides: Record<string, unknown> = {
             [this.owner]: {
               balance: hex(OWNER_GAS_BALANCE),
               code: ownerProbeCode,
@@ -1827,10 +1892,12 @@ export class EthSimulateV1Simulator {
               stateDiff: { [HOP_DIAGNOSTIC_SLOT]: key },
             },
           };
+          const protectedAddrs: string[] = [this.owner, this.executor, OBSERVER, OBSERVER_SENDER];
           const batchCalls = callChunks.map((chunk) => {
             const items = chunk.map((idx) => {
               const item = prepared.get(idx)!;
-              stateOverrides[item.compiled.recorder] = { code: recorderCode };
+              internalOverrides[item.compiled.recorder] = { code: recorderCode };
+              protectedAddrs.push(item.compiled.recorder);
               return item;
             });
             return {
@@ -1842,6 +1909,13 @@ export class EthSimulateV1Simulator {
               gasPrice: block.blockOverrides.baseFeePerGas,
             };
           });
+          const stateOverrides = isNonEmptyStateDiffOverrides(context.extraStateDiffOverrides)
+            ? mergeExternalStateDiffWithInternal(
+                context.extraStateDiffOverrides,
+                internalOverrides,
+                protectedAddrs,
+              )
+            : internalOverrides;
           const calls = prefixLen > 0 ? [...normalizedPrefix, ...batchCalls] : batchCalls;
           const params = [
             {

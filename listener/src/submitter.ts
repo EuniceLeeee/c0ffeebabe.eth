@@ -47,6 +47,18 @@ export const DEFAULT_BUILDER_ENDPOINTS: readonly BuilderEndpoint[] = Object.free
   Object.freeze({ name: "beaverbuild", url: "https://rpc.beaverbuild.org", authSigner: false }),
   Object.freeze({ name: "bombora", url: "https://rpc.bombora.build", authSigner: false }),
   Object.freeze({ name: "bobthebuilder", url: "https://rpc.bobthebuilder.xyz", authSigner: false }),
+  Object.freeze({ name: "buildernet", url: "https://rpc.buildernet.org", authSigner: true }),
+  Object.freeze({ name: "quasar", url: "https://rpc.quasar.win", authSigner: false }),
+  Object.freeze({ name: "eureka", url: "https://rpc.eurekabuilder.xyz", authSigner: false }),
+]);
+
+/** Default PropAMM-capable builder subset for 1-tx atomic `builder-state-stream` bundles. */
+export const DEFAULT_STATE_STREAM_BUILDER_NAMES: readonly string[] = Object.freeze([
+  "bombora",
+  "titan",
+  "buildernet",
+  "quasar",
+  "eureka",
 ]);
 
 const BUILDERS: BuilderEndpoint[] = [...DEFAULT_BUILDER_ENDPOINTS];

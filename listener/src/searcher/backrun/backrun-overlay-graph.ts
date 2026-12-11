@@ -217,6 +217,7 @@ export class BackrunOverlayGraph {
   private readonly edgeIdBySlot: Array<string | undefined> = [];
   private readonly slotOrder: number[] = [];
   private readonly freeSlots: number[] = [];
+  private readonly standbyEdgeIds = new Set<string>();
 
   private readonly buyOffersByToken = new Map<string, Map<string, Offer>>();
   private readonly sellOffersByToken = new Map<string, Map<string, Offer>>();
@@ -251,6 +252,11 @@ export class BackrunOverlayGraph {
 
   get quotedEdgeCount(): number {
     return this.quotesById.size;
+  }
+
+  /** Number of conversion edges pinned with dormant/active standby slots for state-stream overlay wakeup. */
+  get standbyEdgeCount(): number {
+    return this.standbyEdgeIds.size;
   }
 
   /** Of `quotedEdgeCount`, edges carried as historical ranking hints. */
@@ -407,6 +413,10 @@ export class BackrunOverlayGraph {
       inc.push(record.edgeId);
       const quote = quotes.get(record.edgeId);
       if (quote && quote.amountIn > 0n && quote.amountOut > 0n) this.quotesById.set(record.edgeId, quote);
+    }
+    for (const eid of [...this.standbyEdgeIds]) {
+      const e = this.edgesById.get(eid);
+      if (!e || !e.conversion) this.standbyEdgeIds.delete(eid);
     }
     this.graphEdges = edges;
     this.refIndex = new DirectedRateReferenceIndex(
@@ -672,11 +682,106 @@ export class BackrunOverlayGraph {
     };
   }
 
+  /**
+   * Allocates dormant Rust slots (`slot_active = true, has_value = 0`) for base-unquoted
+   * conversion edges (e.g. same-block oracle PropAMM pools) so lock-free `enumerateWithPostVictimOverlay`
+   * can wake them up (`has_value = 1`) without rebuilding the base graph or touching base DFS offers.
+   */
+  ensureStandbySlots(edgeIds: readonly string[]): number {
+    if (!this.session || edgeIds.length === 0) return 0;
+    const toAllocate: string[] = [];
+    const seen = new Set<string>();
+    for (const edgeId of edgeIds) {
+      if (seen.has(edgeId)) continue;
+      seen.add(edgeId);
+      const edge = this.edgesById.get(edgeId);
+      if (!edge || !edge.conversion) continue;
+      this.standbyEdgeIds.add(edgeId);
+      if (!this.slotByEdgeId.has(edgeId)) {
+        toAllocate.push(edgeId);
+      }
+    }
+    if (toAllocate.length === 0) return 0;
+
+    const prevTokenCount = this.tokenNames.length;
+    const m = toAllocate.length;
+    const indices = new Uint32Array(m);
+    const fromArr = new Uint32Array(m);
+    const toArr = new Uint32Array(m);
+    const poolArr = new Uint32Array(m);
+    const extraResourceOffsets = new Uint32Array(m + 1);
+    const extraResourcePoolsList: number[] = [];
+    const hasValArr = new Uint8Array(m);
+    const valFloatArr = new Float64Array(m);
+    const quoteFloatArr = new Float64Array(m);
+    const valueOnlyArr = new Uint8Array(m);
+    const slotOrdersArr = new Float64Array(m);
+    const offsets = new Uint32Array(m * 4 + 1);
+    const words: number[] = [];
+
+    for (let i = 0; i < m; i++) {
+      const edgeId = toAllocate[i]!;
+      const edge = this.edgesById.get(edgeId)!;
+      const slot = this.freeSlots.length > 0 ? this.freeSlots.pop()! : this.edgeIdBySlot.length;
+      this.slotByEdgeId.set(edgeId, slot);
+      if (slot === this.edgeIdBySlot.length) {
+        this.edgeIdBySlot.push(edgeId);
+        this.slotOrder.push((this.slotOrder.length + 1) * SLOT_ORDER_STEP);
+      } else {
+        this.edgeIdBySlot[slot] = edgeId;
+      }
+      indices[i] = slot;
+      fromArr[i] = this.getOrAddTokenId(edge.tokenIn);
+      toArr[i] = this.getOrAddTokenId(edge.tokenOut);
+      const { primaryPoolId, extraPoolIds } = this.resolveEdgePoolIds(edge);
+      poolArr[i] = primaryPoolId;
+      extraResourceOffsets[i] = extraResourcePoolsList.length;
+      for (const ep of extraPoolIds) extraResourcePoolsList.push(ep);
+      hasValArr[i] = 0;
+      valFloatArr[i] = 1.0;
+      quoteFloatArr[i] = 1.0;
+      valueOnlyArr[i] = 0;
+      slotOrdersArr[i] = this.slotOrder[slot]!;
+      const base = i * 4;
+      offsets[base] = words.length;
+      pushBigUintWords(words, 1n);
+      offsets[base + 1] = words.length;
+      pushBigUintWords(words, 1n);
+      offsets[base + 2] = words.length;
+      offsets[base + 3] = words.length;
+      offsets[base + 4] = words.length;
+    }
+    extraResourceOffsets[m] = extraResourcePoolsList.length;
+    offsets[m * 4] = words.length;
+    this.session.updateAndEnumerate({
+      indices,
+      from: fromArr,
+      to: toArr,
+      pool: poolArr,
+      extraResourceOffsets,
+      extraResourcePools: Uint32Array.from(extraResourcePoolsList),
+      hasValue: hasValArr,
+      valFloat: valFloatArr,
+      quoteFloat: quoteFloatArr,
+      bigintWords: Uint32Array.from(words),
+      bigintOffsets: offsets,
+      newTokenNames: this.tokenNames.slice(prevTokenCount),
+      poolsLen: Math.max(1, this.poolIdByInstance.size),
+      ...this.sessionOptions(),
+      valueOnly: valueOnlyArr,
+      slotOrders: slotOrdersArr,
+      slotsLen: this.edgeIdBySlot.length,
+    }, () => {});
+    return m;
+  }
+
   private initializeRustSessionAndOffers(): void {
     this.getOrAddTokenId(WETH_LOWER);
     const activeIds: string[] = [];
     for (const [edgeId, edge] of this.edgesById) {
-      if (edge.conversion && this.quotesById.has(edgeId)) activeIds.push(edgeId);
+      if (edge.conversion && (this.quotesById.has(edgeId) || this.standbyEdgeIds.has(edgeId))) {
+        activeIds.push(edgeId);
+      }
     }
     const n = activeIds.length;
     const fromArr = new Uint32Array(n);
@@ -692,7 +797,7 @@ export class BackrunOverlayGraph {
     for (let i = 0; i < n; i++) {
       const edgeId = activeIds[i]!;
       const edge = this.edgesById.get(edgeId)!;
-      const q = this.quotesById.get(edgeId)!;
+      const q = this.quotesById.get(edgeId);
       this.slotByEdgeId.set(edgeId, i);
       this.edgeIdBySlot.push(edgeId);
       this.slotOrder.push((i + 1) * SLOT_ORDER_STEP);
@@ -702,25 +807,38 @@ export class BackrunOverlayGraph {
       poolArr[i] = primaryPoolId;
       extraResourceOffsets[i] = extraResourcePoolsList.length;
       for (const ep of extraPoolIds) extraResourcePoolsList.push(ep);
-      const v = this.computeValuation(edge, q.amountIn, q.amountOut);
-      hasValArr[i] = v.hasValue ? 1 : 0;
-      valFloatArr[i] = v.valFloat;
-      quoteFloatArr[i] = v.quoteFloat;
       const base = i * 4;
-      offsets[base] = words.length;
-      pushBigUintWords(words, q.amountOut);
-      offsets[base + 1] = words.length;
-      pushBigUintWords(words, q.amountIn);
-      offsets[base + 2] = words.length;
-      if (v.hasValue) {
-        pushBigUintWords(words, v.valNum);
-        offsets[base + 3] = words.length;
-        pushBigUintWords(words, v.valDen);
+      if (q) {
+        const v = this.computeValuation(edge, q.amountIn, q.amountOut);
+        hasValArr[i] = v.hasValue ? 1 : 0;
+        valFloatArr[i] = v.valFloat;
+        quoteFloatArr[i] = v.quoteFloat;
+        offsets[base] = words.length;
+        pushBigUintWords(words, q.amountOut);
+        offsets[base + 1] = words.length;
+        pushBigUintWords(words, q.amountIn);
+        offsets[base + 2] = words.length;
+        if (v.hasValue) {
+          pushBigUintWords(words, v.valNum);
+          offsets[base + 3] = words.length;
+          pushBigUintWords(words, v.valDen);
+        } else {
+          offsets[base + 3] = words.length;
+        }
+        offsets[base + 4] = words.length;
+        this.upsertOffersForSlot(i, edge, q.amountIn, q.amountOut, v.mIn, v.mOut);
       } else {
+        hasValArr[i] = 0;
+        valFloatArr[i] = 1.0;
+        quoteFloatArr[i] = 1.0;
+        offsets[base] = words.length;
+        pushBigUintWords(words, 1n);
+        offsets[base + 1] = words.length;
+        pushBigUintWords(words, 1n);
+        offsets[base + 2] = words.length;
         offsets[base + 3] = words.length;
+        offsets[base + 4] = words.length;
       }
-      offsets[base + 4] = words.length;
-      this.upsertOffersForSlot(i, edge, q.amountIn, q.amountOut, v.mIn, v.mOut);
     }
     extraResourceOffsets[n] = extraResourcePoolsList.length;
     offsets[n * 4] = words.length;
@@ -747,6 +865,7 @@ export class BackrunOverlayGraph {
     const rateChanges = new Map<string, RawTokenRate | undefined>();
     const removedSlots: number[] = [];
     const updatedEdgeIds = new Set<string>();
+    const demotedStandbyEdgeIds = new Set<string>();
     let applied = 0;
     let removed = 0;
     for (const { edgeId, quote } of changes) {
@@ -758,11 +877,16 @@ export class BackrunOverlayGraph {
           this.removeOffers(edge);
           const slot = this.slotByEdgeId.get(edgeId);
           if (slot !== undefined) {
-            removedSlots.push(slot);
-            this.slotByEdgeId.delete(edgeId);
-            this.edgeIdBySlot[slot] = undefined;
-            this.freeSlots.push(slot);
+            if (this.standbyEdgeIds.has(edgeId)) {
+              demotedStandbyEdgeIds.add(edgeId);
+            } else {
+              removedSlots.push(slot);
+              this.slotByEdgeId.delete(edgeId);
+              this.edgeIdBySlot[slot] = undefined;
+              this.freeSlots.push(slot);
+            }
           }
+          updatedEdgeIds.delete(edgeId);
           removed++;
         }
         continue;
@@ -770,6 +894,7 @@ export class BackrunOverlayGraph {
       if (quote.amountIn <= 0n || quote.amountOut <= 0n) continue;
       this.quotesById.set(edgeId, quote);
       rateChanges.set(edgeId, { num: quote.amountOut, den: quote.amountIn });
+      demotedStandbyEdgeIds.delete(edgeId);
       updatedEdgeIds.add(edgeId);
       applied++;
     }
@@ -783,13 +908,15 @@ export class BackrunOverlayGraph {
       for (const book of [this.buyOffersByToken.get(tok), this.sellOffersByToken.get(tok)]) {
         if (!book) continue;
         for (const eid of book.keys()) {
-          if (!updatedEdgeIds.has(eid) && this.slotByEdgeId.has(eid)) valueOnlyEdgeIds.add(eid);
+          if (!updatedEdgeIds.has(eid) && !demotedStandbyEdgeIds.has(eid) && this.slotByEdgeId.has(eid)) {
+            valueOnlyEdgeIds.add(eid);
+          }
         }
       }
     }
 
     const prevTokenCount = this.tokenNames.length;
-    const allDeltaIds = [...updatedEdgeIds, ...valueOnlyEdgeIds];
+    const allDeltaIds = [...updatedEdgeIds, ...valueOnlyEdgeIds, ...demotedStandbyEdgeIds];
     const m = allDeltaIds.length;
     const indices = new Uint32Array(m);
     const fromArr = new Uint32Array(m);
@@ -807,8 +934,9 @@ export class BackrunOverlayGraph {
     for (let i = 0; i < m; i++) {
       const edgeId = allDeltaIds[i]!;
       const edge = this.edgesById.get(edgeId)!;
-      const q = this.quotesById.get(edgeId)!;
-      const isValOnly = !updatedEdgeIds.has(edgeId);
+      const isDemotedStandby = demotedStandbyEdgeIds.has(edgeId);
+      const q = isDemotedStandby ? undefined : this.quotesById.get(edgeId);
+      const isValOnly = !isDemotedStandby && !updatedEdgeIds.has(edgeId);
       let slot = this.slotByEdgeId.get(edgeId);
       if (slot === undefined) {
         slot = this.freeSlots.length > 0 ? this.freeSlots.pop()! : this.edgeIdBySlot.length;
@@ -820,7 +948,6 @@ export class BackrunOverlayGraph {
           this.edgeIdBySlot[slot] = edgeId;
         }
       }
-      const v = this.computeValuation(edge, q.amountIn, q.amountOut);
       indices[i] = slot;
       fromArr[i] = this.getOrAddTokenId(edge.tokenIn);
       toArr[i] = this.getOrAddTokenId(edge.tokenOut);
@@ -830,26 +957,40 @@ export class BackrunOverlayGraph {
       if (!isValOnly) {
         for (const ep of extraPoolIds) extraResourcePoolsList.push(ep);
       }
-      hasValArr[i] = v.hasValue ? 1 : 0;
-      valFloatArr[i] = v.valFloat;
-      quoteFloatArr[i] = v.quoteFloat;
       valueOnlyArr[i] = isValOnly ? 1 : 0;
       slotOrdersArr[i] = this.slotOrder[slot]!;
       const base = i * 4;
-      offsets[base] = words.length;
-      if (!isValOnly) pushBigUintWords(words, q.amountOut);
-      offsets[base + 1] = words.length;
-      if (!isValOnly) pushBigUintWords(words, q.amountIn);
-      offsets[base + 2] = words.length;
-      if (v.hasValue) {
-        pushBigUintWords(words, v.valNum);
-        offsets[base + 3] = words.length;
-        pushBigUintWords(words, v.valDen);
+      if (q) {
+        const v = this.computeValuation(edge, q.amountIn, q.amountOut);
+        hasValArr[i] = v.hasValue ? 1 : 0;
+        valFloatArr[i] = v.valFloat;
+        quoteFloatArr[i] = v.quoteFloat;
+        offsets[base] = words.length;
+        if (!isValOnly) pushBigUintWords(words, q.amountOut);
+        offsets[base + 1] = words.length;
+        if (!isValOnly) pushBigUintWords(words, q.amountIn);
+        offsets[base + 2] = words.length;
+        if (v.hasValue) {
+          pushBigUintWords(words, v.valNum);
+          offsets[base + 3] = words.length;
+          pushBigUintWords(words, v.valDen);
+        } else {
+          offsets[base + 3] = words.length;
+        }
+        offsets[base + 4] = words.length;
+        this.upsertOffersForSlot(slot, edge, q.amountIn, q.amountOut, v.mIn, v.mOut);
       } else {
+        hasValArr[i] = 0;
+        valFloatArr[i] = 1.0;
+        quoteFloatArr[i] = 1.0;
+        offsets[base] = words.length;
+        pushBigUintWords(words, 1n);
+        offsets[base + 1] = words.length;
+        pushBigUintWords(words, 1n);
+        offsets[base + 2] = words.length;
         offsets[base + 3] = words.length;
+        offsets[base + 4] = words.length;
       }
-      offsets[base + 4] = words.length;
-      this.upsertOffersForSlot(slot, edge, q.amountIn, q.amountOut, v.mIn, v.mOut);
     }
     extraResourceOffsets[m] = extraResourcePoolsList.length;
     offsets[m * 4] = words.length;

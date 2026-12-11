@@ -1,0 +1,505 @@
+import { dirname, join } from "node:path";
+import { ethers } from "ethers";
+import {
+  assertPendingBoundedLiveSession,
+  captureBoundedLiveSession,
+} from "../../shared/bounded-live-session.js";
+import type { BuilderEvidenceSink } from "../../shared/builder-observations.js";
+import { resolveProfitMode } from "../../shared/profit-mode.js";
+import {
+  DEFAULT_STATE_STREAM_BUILDER_NAMES,
+  type BuilderEndpoint,
+} from "../../submitter.js";
+import { scrubBackrunSecrets, type BackrunBlockHeader } from "../backrun/types.js";
+import type {
+  BackrunEvaluatedWave,
+  BackrunEvaluationOutcome,
+  BackrunEvaluationReport,
+} from "../backrun/victim-evaluator.js";
+import {
+  BuilderBundleExecutor,
+  resolveConfiguredBuilderEndpoints,
+} from "../execution/builder-bundle-channel.js";
+import {
+  BuilderStateStreamSource,
+  DEFAULT_BUILDER_STATE_STREAM_URL,
+  DEFAULT_STATE_STREAM_VENUE_TTL_MS,
+  type BuilderStateStreamSnapshot,
+  type BuilderStateStreamWebSocketLike,
+} from "../orderflow/builder-state-stream-source.js";
+import { createBackrunVictimRuntime, type BackrunVictimRuntime } from "./backrun-victim-runtime.js";
+import type { assembleLiveBlockScanRuntime } from "./live-blockscan-runtime.js";
+import type { MevBlockerBackrunTrigger } from "./mev-blocker-backrun-trigger.js";
+
+type LiveBlockScanRuntime = Awaited<ReturnType<typeof assembleLiveBlockScanRuntime>>;
+
+export interface BuilderStateStreamTriggerEnvSettings {
+  readonly wsUrl: string;
+  readonly builders: readonly BuilderEndpoint[];
+  readonly liveRequested: boolean;
+  readonly evalTimeoutMs: number;
+  readonly venueTtlMs: number;
+  readonly maxProbeEdges: number;
+  readonly minNetProfitWei: bigint;
+  readonly minBidStepBps: number;
+  readonly minBidStepWei: bigint;
+  readonly shadowLogPath: string;
+}
+
+function positiveBigInt(raw: string | undefined, fallback: bigint): bigint {
+  if (raw === undefined || raw === "") return fallback;
+  if (!/^\d+$/.test(raw)) throw new Error(`invalid integer: ${raw}`);
+  return BigInt(raw);
+}
+
+function positiveInt(raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw === "") return fallback;
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n <= 0) throw new Error(`invalid positive integer: ${raw}`);
+  return n;
+}
+
+function nonNegativeInt(raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw === "") return fallback;
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n < 0) throw new Error(`invalid non-negative integer: ${raw}`);
+  return n;
+}
+
+export function parseBuilderStateStreamTriggerEnv(input: {
+  readonly env: NodeJS.ProcessEnv;
+  readonly cwd?: string;
+}): BuilderStateStreamTriggerEnvSettings {
+  const { env } = input;
+  const wsUrl = env.SEARCHER_BUILDER_STATE_STREAM_URL?.trim() || DEFAULT_BUILDER_STATE_STREAM_URL;
+  const buildersRaw = env.SEARCHER_STATE_STREAM_BUILDERS?.trim();
+  const builders = resolveConfiguredBuilderEndpoints(
+    buildersRaw ? buildersRaw : DEFAULT_STATE_STREAM_BUILDER_NAMES,
+  );
+  const liveRequested = env.SEARCHER_BUILDER_STATE_STREAM_LIVE === "1";
+  const evalTimeoutMs = positiveInt(env.SEARCHER_STATE_STREAM_EVAL_TIMEOUT_MS, 180);
+  const venueTtlMs = positiveInt(env.SEARCHER_STATE_STREAM_VENUE_TTL_MS, DEFAULT_STATE_STREAM_VENUE_TTL_MS);
+  const maxProbeEdges = positiveInt(env.SEARCHER_STATE_STREAM_MAX_PROBE_EDGES, 128);
+  const minNetProfitWei = positiveBigInt(env.SEARCHER_BACKRUN_MIN_NET_WEI, 1_000_000_000_000n);
+  const minBidStepBps = nonNegativeInt(env.SEARCHER_STATE_STREAM_MIN_BID_STEP_BPS, 500);
+  const minBidStepWei = positiveBigInt(env.SEARCHER_STATE_STREAM_MIN_BID_STEP_WEI, 5_000_000_000_000n);
+
+  const cwd = input.cwd ?? process.cwd();
+  const explicitShadow = env.SEARCHER_STATE_STREAM_SHADOW_LOG?.trim();
+  const shadowLogPath = explicitShadow
+    ? explicitShadow
+    : env.SEARCHER_BACKRUN_SHADOW_LOG?.trim()
+      ? join(dirname(env.SEARCHER_BACKRUN_SHADOW_LOG.trim()), "state-stream-shadow.jsonl")
+      : join(cwd, "logs", "state-stream-shadow.jsonl");
+
+  return {
+    wsUrl,
+    builders,
+    liveRequested,
+    evalTimeoutMs,
+    venueTtlMs,
+    maxProbeEdges,
+    minNetProfitWei,
+    minBidStepBps,
+    minBidStepWei,
+    shadowLogPath,
+  };
+}
+
+export interface StateStreamRunnerRuntimeLike {
+  currentHead(): BackrunBlockHeader | undefined;
+  readonly graph: { readonly currentSourceBlock: number; readonly quotedEdgeCount: number; readonly standbyEdgeCount: number };
+  resolveStateStreamEdges: BackrunVictimRuntime["resolveStateStreamEdges"];
+  evaluateStateOverride: BackrunVictimRuntime["evaluateStateOverride"];
+}
+
+/**
+ * Single-stream Latest-Wins serial evaluator:
+ *   - While an evaluation is in flight, newer snapshots overwrite a single pending slot
+ *     (dropping superseded intermediate frames rather than queueing stale work).
+ *   - Enforces head-vs-overlay block consistency before calling `passiveStateKeys` and
+ *     drops stale pre-block-flip waves before signing/submitting.
+ */
+export class LatestWinsStateStreamRunner {
+  private inFlight = false;
+  private pendingSnapshot: BuilderStateStreamSnapshot | null = null;
+  private activeAbort: AbortController | null = null;
+  private stopped = false;
+  private readonly outcomeCounts = new Map<BackrunEvaluationOutcome, number>();
+  private readonly evalMs: number[] = [];
+
+  public snapshotsReceived = 0;
+  public coalescedReplaced = 0;
+  public noHeadDropped = 0;
+  public blockMismatchDropped = 0;
+  public staleBlockPostEvalDropped = 0;
+  public evaluatedCount = 0;
+  public wavesDispatched = 0;
+
+  constructor(
+    private readonly opts: {
+      readonly victimRuntime: StateStreamRunnerRuntimeLike;
+      readonly evalTimeoutMs: number;
+      readonly maxProbeEdges: number;
+      readonly onWave: (wave: BackrunEvaluatedWave) => Promise<void>;
+      readonly onReport?: (snapshot: BuilderStateStreamSnapshot, report: BackrunEvaluationReport) => void;
+      readonly onLog?: (msg: string) => void;
+    },
+  ) {}
+
+  enqueue(snapshot: BuilderStateStreamSnapshot): void {
+    if (this.stopped) return;
+    this.snapshotsReceived++;
+    if (this.inFlight) {
+      if (this.pendingSnapshot !== null) {
+        this.coalescedReplaced++;
+      }
+      this.pendingSnapshot = snapshot;
+      return;
+    }
+    void this.drain(snapshot);
+  }
+
+  stop(): void {
+    this.stopped = true;
+    this.pendingSnapshot = null;
+    this.activeAbort?.abort(new Error("state-stream trigger stopped"));
+  }
+
+  metrics(): Record<string, unknown> {
+    const sorted = [...this.evalMs].sort((a, b) => a - b);
+    return {
+      inFlight: this.inFlight,
+      hasPending: this.pendingSnapshot !== null,
+      snapshotsReceived: this.snapshotsReceived,
+      coalescedReplaced: this.coalescedReplaced,
+      noHeadDropped: this.noHeadDropped,
+      blockMismatchDropped: this.blockMismatchDropped,
+      staleBlockPostEvalDropped: this.staleBlockPostEvalDropped,
+      evaluatedCount: this.evaluatedCount,
+      wavesDispatched: this.wavesDispatched,
+      standbyEdges: this.opts.victimRuntime.graph.standbyEdgeCount,
+      evalP50Ms: sorted.length ? Math.round(sorted[Math.floor(sorted.length * 0.5)]!) : null,
+      evalP90Ms: sorted.length ? Math.round(sorted[Math.floor(sorted.length * 0.9)]!) : null,
+      outcomes: Object.fromEntries(this.outcomeCounts),
+    };
+  }
+
+  private async drain(initial: BuilderStateStreamSnapshot): Promise<void> {
+    this.inFlight = true;
+    let snap: BuilderStateStreamSnapshot | null = initial;
+    try {
+      while (snap && !this.stopped) {
+        const head = this.opts.victimRuntime.currentHead();
+        if (!head) {
+          this.noHeadDropped++;
+          snap = this.pendingSnapshot;
+          this.pendingSnapshot = null;
+          continue;
+        }
+        if (this.opts.victimRuntime.graph.currentSourceBlock !== head.number) {
+          this.blockMismatchDropped++;
+          snap = this.pendingSnapshot;
+          this.pendingSnapshot = null;
+          continue;
+        }
+        const resolved = this.opts.victimRuntime.resolveStateStreamEdges({
+          pricedAddresses: snap.pricedAddresses,
+          stateDiffAddresses: snap.stateDiffAddresses,
+          head,
+        });
+        if (resolved.skippedBlockMismatch) {
+          this.blockMismatchDropped++;
+          snap = this.pendingSnapshot;
+          this.pendingSnapshot = null;
+          continue;
+        }
+        if (resolved.pricedEdgeIds.length === 0 && resolved.stateDiffEdgeIds.length === 0) {
+          this.outcomeCounts.set(
+            "no_impacted_pools",
+            (this.outcomeCounts.get("no_impacted_pools") ?? 0) + 1,
+          );
+          snap = this.pendingSnapshot;
+          this.pendingSnapshot = null;
+          continue;
+        }
+
+        const evalCtrl = new AbortController();
+        this.activeAbort = evalCtrl;
+        const evalTimer = setTimeout(
+          () => evalCtrl.abort(new Error("state-stream frame timeout")),
+          this.opts.evalTimeoutMs,
+        );
+        try {
+          this.evaluatedCount++;
+          const report = await this.opts.victimRuntime.evaluateStateOverride({
+            streamName: snap.streamName,
+            snapshotSeq: snap.seq,
+            head,
+            stateDiff: snap.mergedStateDiff,
+            pricedEdgeIds: resolved.pricedEdgeIds,
+            stateDiffEdgeIds: resolved.stateDiffEdgeIds,
+            evalBudgetMs: this.opts.evalTimeoutMs,
+            maxProbeEdges: this.opts.maxProbeEdges,
+            signal: evalCtrl.signal,
+            onWaveReady: async (wave) => {
+              if (this.stopped) return;
+              const liveHead = this.opts.victimRuntime.currentHead();
+              if (liveHead && liveHead.number !== head.number) {
+                this.staleBlockPostEvalDropped++;
+                return;
+              }
+              this.wavesDispatched++;
+              await this.opts.onWave(wave);
+            },
+          });
+          this.outcomeCounts.set(report.outcome, (this.outcomeCounts.get(report.outcome) ?? 0) + 1);
+          this.evalMs.push(report.timingsMs.total);
+          if (this.evalMs.length > 1000) this.evalMs.shift();
+          this.opts.onReport?.(snap, report);
+        } catch (err) {
+          this.opts.onLog?.(
+            `eval error seq=${snap.seq}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        } finally {
+          clearTimeout(evalTimer);
+          if (this.activeAbort === evalCtrl) this.activeAbort = null;
+        }
+
+        snap = this.pendingSnapshot;
+        this.pendingSnapshot = null;
+      }
+    } finally {
+      this.inFlight = false;
+    }
+  }
+}
+
+/**
+ * Starts the independent Trigger 3 (`builder-state-stream`) on top of the shared `BackrunVictimRuntime`.
+ *
+ * Defaults to `dryRun = true` unless BOTH `input.dryRun === false` AND `SEARCHER_BUILDER_STATE_STREAM_LIVE=1`
+ * AND a valid active/pending `BoundedLiveSession` permit is verified before opening the WS stream.
+ */
+export async function startBuilderStateStreamTrigger(input: {
+  readonly runtime: LiveBlockScanRuntime;
+  readonly provider: ethers.JsonRpcProvider;
+  readonly rpcUrl: string;
+  readonly executorAddress: string;
+  readonly ownerAddress: string;
+  readonly signerPrivateKey?: string;
+  readonly dryRun: boolean;
+  readonly env: NodeJS.ProcessEnv;
+  readonly evidence?: BuilderEvidenceSink;
+  /** Optional shared BackrunVictimRuntime when composed with mev-blocker / public-mempool in one process. */
+  readonly sharedVictimRuntime?: BackrunVictimRuntime;
+  readonly webSocketFactory?: (url: string) => BuilderStateStreamWebSocketLike;
+}): Promise<MevBlockerBackrunTrigger> {
+  const { env } = input;
+  const settings = parseBuilderStateStreamTriggerEnv({ env });
+  const effectiveDryRun = input.dryRun || !settings.liveRequested;
+  const allowLive = !effectiveDryRun;
+
+  if (!effectiveDryRun) {
+    if (!env.SEARCHER_LIVE_SESSION_PATH?.trim() || !env.SEARCHER_LIVE_SESSION_ID?.trim()) {
+      throw new Error(
+        "live builder-state-stream submission requires SEARCHER_LIVE_SESSION_PATH and SEARCHER_LIVE_SESSION_ID (bounded-live permit)",
+      );
+    }
+    if (!input.signerPrivateKey) {
+      throw new Error("live builder-state-stream submission requires a signer key");
+    }
+  }
+
+  const secrets = {
+    rpcUrl: settings.wsUrl,
+    ...(input.signerPrivateKey ? { privateKey: input.signerPrivateKey } : {}),
+  };
+  const safe = (msg: string) =>
+    scrubBackrunSecrets(scrubBackrunSecrets(msg, { rpcUrl: input.rpcUrl }), secrets);
+  const log = (line: string) => console.log(`[searcher/state-stream] ${safe(line)}`);
+  const ownerAddress = input.ownerAddress.toLowerCase();
+  const executorAddress = input.executorAddress.toLowerCase();
+
+  let ownerSnapshot: { hash: string; balanceWei: bigint; nonce: number } | undefined;
+  let victimRuntime: BackrunVictimRuntime | undefined = input.sharedVictimRuntime;
+  const ownsVictimRuntime = !input.sharedVictimRuntime;
+
+  const ownerState = async (): Promise<{ balanceWei: bigint; nonce: number }> => {
+    const head = victimRuntime?.currentHead();
+    const tag = head?.hash ?? "latest";
+    if (ownerSnapshot && head && ownerSnapshot.hash === head.hash) return ownerSnapshot;
+    const [balance, nonce] = await Promise.all([
+      input.provider.send("eth_getBalance", [ownerAddress, tag]),
+      input.provider.send("eth_getTransactionCount", [ownerAddress, tag]),
+    ]);
+    const snap = { hash: head?.hash ?? "", balanceWei: BigInt(balance), nonce: Number(BigInt(nonce)) };
+    ownerSnapshot = snap;
+    return snap;
+  };
+
+  const profitMode = resolveProfitMode(env.SEARCHER_BLOCKSCAN_PROFIT_MODE ?? env.SEARCHER_PROFIT_MODE);
+  const resolveEdgeForStandingGuard = (id: string) => {
+    const te = victimRuntime?.graph.getEdge(id)?.tokenEdge;
+    return te
+      ? {
+          leavesStandingPosition: te.leavesStandingPosition,
+          slotKind: te.slotKind,
+          protocolAction: te.protocolAction,
+        }
+      : { leavesStandingPosition: true };
+  };
+
+  if (!victimRuntime) {
+    victimRuntime = await createBackrunVictimRuntime({
+      runtime: input.runtime,
+      provider: input.provider,
+      rpcUrl: input.rpcUrl,
+      executorAddress: input.executorAddress,
+      ownerAddress,
+      dryRun: input.dryRun,
+      minNetProfitWei: settings.minNetProfitWei,
+      ...(env.SEARCHER_BACKRUN_BRIBE_BPS ? { bribeBps: positiveInt(env.SEARCHER_BACKRUN_BRIBE_BPS, 9500) } : {}),
+      evalBudgetMs: settings.evalTimeoutMs,
+      getOwnerAvailableEthWei: () => ownerSnapshot?.balanceWei ?? null,
+      log,
+    });
+  }
+
+  const builderExecutor = new BuilderBundleExecutor({
+    bundleMode: "state-stream-atomic",
+    builders: settings.builders,
+    evidence: input.evidence,
+    dryRun: effectiveDryRun,
+    allowLiveSubmission: allowLive,
+    allowOurTxRevert: false,
+    minNetProfitWei: settings.minNetProfitWei,
+    stateStreamMinBidStepBps: settings.minBidStepBps,
+    stateStreamMinBidStepWei: settings.minBidStepWei,
+    profitMode,
+    shadowLogPath: settings.shadowLogPath,
+    ...(effectiveDryRun || !input.signerPrivateKey ? {} : { signerPrivateKey: input.signerPrivateKey }),
+    executorAddress: input.executorAddress,
+    redactionSecrets: secrets,
+    ...(env.SEARCHER_CREDIT_LIVE_MARKER_PATH
+      ? { creditLiveMarkerPath: env.SEARCHER_CREDIT_LIVE_MARKER_PATH }
+      : {}),
+    resolveEdgeForStandingGuard,
+    getOwnerBalanceWei: async () => (await ownerState()).balanceWei,
+    getOwnerNonce: async () => (await ownerState()).nonce,
+    onLog: (level, msg) => {
+      const line = `[searcher/state-stream-channel] ${safe(msg)}`;
+      if (level === "error") console.error(line);
+      else if (level === "warn") console.warn(line);
+      else console.log(line);
+    },
+  });
+
+  const streamSource = new BuilderStateStreamSource({
+    wsUrl: settings.wsUrl,
+    venueTtlMs: settings.venueTtlMs,
+    protectedAddresses: [ownerAddress, executorAddress],
+    ...(input.webSocketFactory ? { webSocketFactory: input.webSocketFactory } : {}),
+    onLog: (level, msg) => {
+      const line = `[searcher/state-stream-source] ${safe(msg)}`;
+      if (level === "error") console.error(line);
+      else if (level === "warn") console.warn(line);
+      else console.log(line);
+    },
+  });
+
+  const runner = new LatestWinsStateStreamRunner({
+    victimRuntime,
+    evalTimeoutMs: settings.evalTimeoutMs,
+    maxProbeEdges: settings.maxProbeEdges,
+    onWave: async (wave) => {
+      await builderExecutor.submitStateStreamWave(wave);
+    },
+    onReport: (snap, report) => {
+      const d = report.diagnostics;
+      if (report.winningWave || (report.overlayCandidatesCount ?? 0) > 0) {
+        log(
+          `stream=${snap.streamName} seq=${snap.seq} target=${report.targetBlock} outcome=${report.outcome} ` +
+            `venues=${snap.activeVenueCount} slots=${snap.slotCount} ` +
+            `probed=${report.probedEdgesCount ?? 0} cycles=${report.overlayCandidatesCount ?? 0} ` +
+            `total=${report.timingsMs.total.toFixed(1)}ms` +
+            (d && d.bestGrossWeth > 0n ? ` bestGross=${d.bestGrossWeth} gas=${d.bestGasUsed}` : ""),
+        );
+      }
+    },
+    onLog: log,
+  });
+
+  const unsubscribeStream = streamSource.onSnapshot((snap) => runner.enqueue(snap));
+
+  const initialHead = await victimRuntime.ready();
+  if (!effectiveDryRun) {
+    try {
+      const startupSession = captureBoundedLiveSession({
+        wallet: ownerAddress,
+        executor: input.executorAddress,
+        chainId: 1,
+        targetBlock: initialHead.number + 1,
+        mode: "backrun",
+        profitMode,
+      });
+      if (!startupSession) {
+        throw new Error("live builder-state-stream submission requires an active BoundedLiveSession permit");
+      }
+      startupSession.assertActive();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg === "bounded-live:inactive") {
+        assertPendingBoundedLiveSession({
+          wallet: ownerAddress,
+          executor: input.executorAddress,
+          profitMode,
+          mode: "backrun",
+        });
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  let stopped = false;
+  const metrics = (): Record<string, unknown> => ({
+    mode: "builder-state-stream",
+    effectiveDryRun,
+    head: victimRuntime?.currentHead()?.number ?? null,
+    overlayBlock: victimRuntime?.graph.currentSourceBlock ?? null,
+    quoted: victimRuntime?.graph.quotedEdgeCount ?? 0,
+    stream: streamSource.metrics(),
+    runner: runner.metrics(),
+    builderDryRunLogged: builderExecutor.dryRunLoggedCount,
+    builderLiveSubmitted: builderExecutor.submittedCount,
+    builderRejected: builderExecutor.rejectedCount,
+  });
+
+  const statsTimer = setInterval(() => log(`metrics ${JSON.stringify(metrics())}`), 15_000);
+  statsTimer.unref?.();
+
+  await streamSource.start();
+  log(
+    `started stream=${streamSource.streamName} mode=${effectiveDryRun ? "dry-run" : "live"} ` +
+      `timeoutMs=${settings.evalTimeoutMs} ttlMs=${settings.venueTtlMs} ` +
+      `builders=${settings.builders.map((b) => b.name).join(",")} head=${initialHead.number}`,
+  );
+
+  return {
+    victimRuntime,
+    metrics,
+    async stop() {
+      if (stopped) return;
+      stopped = true;
+      clearInterval(statsTimer);
+      unsubscribeStream();
+      runner.stop();
+      await streamSource.stop().catch(() => {});
+      if (ownsVictimRuntime) {
+        await victimRuntime?.shutdown().catch(() => {});
+      }
+      log(`stopped final_metrics=${JSON.stringify(metrics())}`);
+    },
+  };
+}
