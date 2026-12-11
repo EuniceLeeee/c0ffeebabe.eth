@@ -19,6 +19,26 @@ export { assertVerifiedSelectorSourceCall, type VerifiedSelectorSourceCall };
 type SourceRpc={send:(method:WitnessMethod|'debug_traceTransaction',params:unknown[],signal?:AbortSignal)=>Promise<unknown>};
 type Locator={readonly txHash:string;readonly callPath:string;readonly edge:Edge;readonly source:CanonicalSource;readonly signal?:AbortSignal};
 const address=/^0x[0-9a-f]{40}$/, hash=/^0x[0-9a-f]{64}$/, bytes=/^0x(?:[0-9a-f]{2})*$/;
+const TRANSFER_TOPIC='0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
+const ZERO_ADDR='0x'+'0'.repeat(40);
+function wordAddr(input:string,index:number):string|null{const s=input.slice(10+index*64,10+(index+1)*64).toLowerCase();return /^0{24}[0-9a-f]{40}$/.test(s)?'0x'+s.slice(24):null;}
+function wordUint(input:string,index:number):bigint|null{const s=input.slice(10+index*64,10+(index+1)*64).toLowerCase();return /^[0-9a-f]{64}$/.test(s)?BigInt('0x'+s):null;}
+function contradictsErc20TransferLog(f:Frame,log:FlatLog):boolean{
+  const t0=log.topics[0]?.toLowerCase(),t1=log.topics[1]?.toLowerCase(),t2=log.topics[2]?.toLowerCase(),data=log.data.toLowerCase();
+  if(f.kind!=='call'||log.topics.length!==3||t0!==TRANSFER_TOPIC||data.length!==66)return false;
+  if(!t1||!t2||!/^0x0{24}[0-9a-f]{40}$/.test(t1)||!/^0x0{24}[0-9a-f]{40}$/.test(t2))return false;
+  const logFrom='0x'+t1.slice(-40),logTo='0x'+t2.slice(-40),logAmt=BigInt(data);
+  const sel=f.input.slice(0,10).toLowerCase(),sender=f.sender.toLowerCase();
+  let from:string|null=null,to:string|null=null,amt:bigint|null=null;
+  if(sel==='0xa9059cbb'&&f.input.length===138){from=sender;to=wordAddr(f.input,0);amt=wordUint(f.input,1);}
+  else if(sel==='0x23b872dd'&&f.input.length===202){from=wordAddr(f.input,0);to=wordAddr(f.input,1);amt=wordUint(f.input,2);}
+  else if(sel==='0x40c10f19'&&f.input.length===138){from=ZERO_ADDR;to=wordAddr(f.input,0);amt=wordUint(f.input,1);}
+  else if(sel==='0x9dc29fac'&&f.input.length===138){from=wordAddr(f.input,0);to=ZERO_ADDR;amt=wordUint(f.input,1);}
+  else if(sel==='0x42966c68'&&f.input.length===74){from=sender;to=ZERO_ADDR;amt=wordUint(f.input,0);}
+  else return false;
+  if(!from||!to||amt===null)return false;
+  return !(from===logFrom&&to===logTo&&amt===logAmt);
+}
 function need(ok:unknown,reason:string):asserts ok{if(!ok)throw Error('selector source witness: '+reason);}
 function record(v:unknown):Record<string,any>{need(v&&typeof v==='object'&&!Array.isArray(v),'invalid RPC object');return v as Record<string,any>;}
 function nat(x:unknown){need((typeof x==='string'&&/^0x[0-9a-f]+$/.test(x))||typeof x==='number','missing trace log coordinate');const n=Number(x);need(Number.isSafeInteger(n)&&n>=0,'invalid trace log coordinate');return n;}
@@ -103,7 +123,8 @@ export function createSelectorSourceCallWitnessReader(rpc:SourceRpc){
   // action may justify current admission. Delegate/implementation frames share its owner.
   for(const id of ids){const log=logs.find(l=>l.idx===id),owner=owners.get(id);
     need(log&&owner!==undefined&&subtree(owner),'receipt belongs to another action');
-    const plausible=frames.filter(f=>f.ok&&subtree(f.path)&&f.target===log.emitter&&['call','create','create2'].includes(f.kind));
+    const rawPlausible=frames.filter(f=>f.ok&&subtree(f.path)&&f.target===log.emitter&&['call','create','create2'].includes(f.kind));
+    const plausible=rawPlausible.length>1?rawPlausible.filter(f=>!contradictsErc20TransferLog(f,log)):rawPlausible;
     need(plausible.length===1&&plausible[0]!.path===owner,'ambiguous or mismatched receipt-emitting frame');}
   need(r!.paramPayload,'missing independently reconstructed execution parameters');
   const executionParamEvidence=freezeSelectorNative({consensus:'uniform',...JSON.parse(r!.paramPayload),txHash,callPath,innerSwapPath:r!.innerSwapPath??null});

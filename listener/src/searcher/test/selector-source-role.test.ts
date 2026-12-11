@@ -66,7 +66,7 @@ test('source generator supports 0..N identity options, checks mismatches and rej
  const root=join(temp,'listener'),dir=join(root,'src/searcher/venues/selector-native/selector-95991276-family');
  await mkdir(dir,{recursive:true});await writeFile(join(root,'src/searcher/venues/selector-family-module.ts'),'export {};');
  const family=new URL('../venues/selector-native/selector-95991276-family/',import.meta.url),scripts=new URL('../../../../scripts/',import.meta.url);
- for(const [dest,from,names] of [[dir,family,['edge-discovery.json','discover.mjs','programs/sell-gem.program.json']],
+ for(const [dest,from,names] of [[dir,family,['edge-discovery.json','programs/sell-gem.program.json']],
    [join(temp,'scripts'),scripts,['selector-family-event-discovery.mjs','selector-discovery/hex.mjs','selector-discovery/settlement.mjs','selector-discovery/engines.mjs','selector-direct-f3/receipt-call-owners.mjs']]] as const)
   for(const name of names){const file=join(dest,name);await mkdir(dirname(file),{recursive:true});await writeFile(file,await readFile(new URL(name,from)));}
  const ef=join(dir,'execution.source.json'),idf=join(dir,'identity.source.json'),ir=join(dir,'selector-95991276.json');

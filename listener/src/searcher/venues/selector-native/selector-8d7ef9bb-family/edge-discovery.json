@@ -1,38 +1,117 @@
 {
-  "type": "familyModule",
+  "type": "eventSwap",
   "source": {
     "eventTopic0": "0x085d06ecf4c34b237767a31c0888e121d89546a77f186f1987c6b8715e1a8caa",
     "eventTopics": [
       "0x085d06ecf4c34b237767a31c0888e121d89546a77f186f1987c6b8715e1a8caa",
+      "0x0e64978d073561c3dfd4d4e3e4dce066cde2ab246a44f990fabb0a21a4a3bd95",
       "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925"
     ],
     "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
-    "topicCount": 2,
-    "dataWords": 2,
-    "bind": {
-      "topic1": "arg0",
-      "data0": "arg1"
-    },
-    "recipient": "arg0",
-    "amountOut": "arg1",
-    "inputSelector": "0x23b872dd",
-    "outputSelector": "0xa9059cbb",
-    "approval": {
-      "callSelector": "0x095ea7b3",
-      "eventTopic0": "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925",
-      "topicCount": 3,
-      "dataWords": 1,
-      "bind": {
-        "topic1": "sender",
-        "topic2": "arg0",
-        "data0": "arg1"
+    "call": {
+      "minArgs": 2,
+      "addrArgs": {
+        "usr": 0
+      },
+      "uintArgs": {
+        "gemAmt": 1
       }
+    },
+    "variantMode": "exclusive",
+    "eventVariants": [
+      {
+        "topic0": "0x085d06ecf4c34b237767a31c0888e121d89546a77f186f1987c6b8715e1a8caa",
+        "strictOrderedEvent": true,
+        "topicCount": 2,
+        "dataWords": 2,
+        "matchAddr": {
+          "topic1": "$usr"
+        },
+        "matchUint": {
+          "data0": "$gemAmt"
+        },
+        "evidence": "family-ordered-child-transfers",
+        "settlement": {
+          "order": "inBeforeOutBeforeEvent",
+          "directTransferChildCount": 2,
+          "in": {
+            "scope": "directChildCall",
+            "callSelectors": [
+              "0x23b872dd"
+            ],
+            "from": "$sender"
+          },
+          "out": {
+            "scope": "directChildCall",
+            "callSelectors": [
+              "0xa9059cbb",
+              "0x23b872dd"
+            ],
+            "notFrom": "$usr",
+            "to": "$usr",
+            "amount": "$gemAmt"
+          }
+        }
+      },
+      {
+        "topic0": "0x0e64978d073561c3dfd4d4e3e4dce066cde2ab246a44f990fabb0a21a4a3bd95",
+        "emitterScope": "directChild",
+        "topicCount": 3,
+        "dataWords": 1,
+        "matchAddr": {
+          "topic1": "$target",
+          "topic2": "$target"
+        },
+        "uintFields": {
+          "inAmt": "data0"
+        },
+        "evidence": "family-ordered-child-transfers",
+        "settlement": {
+          "order": "inBeforeEventBeforeOut",
+          "in": {
+            "scope": "directChildCall",
+            "callSelectors": [
+              "0x23b872dd"
+            ],
+            "from": "$sender",
+            "to": "$target",
+            "amount": "$inAmt"
+          },
+          "out": {
+            "scope": "sameSelectorChildCall",
+            "callSelectors": [
+              "0xa9059cbb",
+              "0x23b872dd"
+            ],
+            "notFrom": "$usr",
+            "to": "$usr",
+            "amount": "$gemAmt",
+            "afterEvent": true
+          }
+        }
+      }
+    ],
+    "settlement": {
+      "order": "inBeforeOutBeforeEvent",
+      "in": {
+        "from": "$sender"
+      },
+      "out": {
+        "to": "$usr",
+        "amount": "$gemAmt"
+      }
+    },
+    "outputCheck": {
+      "equals": "$settledIn"
     },
     "inputs": [
       "0x8d7ef9bb",
       "0x23b872dd",
       "0xa9059cbb",
-      "0x095ea7b3"
+      "0x095ea7b3",
+      "0x40c10f19",
+      "0x9dc29fac",
+      "0x42966c68"
     ],
     "outputs": [
       "0x8d7ef9bb"

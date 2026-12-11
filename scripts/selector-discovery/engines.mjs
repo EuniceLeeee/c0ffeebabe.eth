@@ -209,36 +209,119 @@ function matchDataLength(data, dataWords) {
   return data?.length === 2 + dataWords * 64;
 }
 
-function matchEventVariants(node, variants, variantMode, baseEnv, ctx) {
+function doesEventMatchEnv(l, v, env, emitterTarget) {
+  if (l.emitter !== emitterTarget) return false;
+  if (v.topicCount !== undefined && l.topics.length !== v.topicCount) return false;
+  if (!matchDataLength(l.data, v.dataWords)) return false;
+  for (const [lRef, eRef] of Object.entries(v.matchAddr ?? {})) {
+    const expected = resolveAddrVal(eRef, env);
+    if (!expected || readLogAddr(l, lRef) !== expected) return false;
+  }
+  for (const [lRef, eRef] of Object.entries(v.matchUint ?? {})) {
+    const expected = resolveBigIntVal(eRef, env);
+    const actual = uint(readLogWord(l, lRef));
+    if (expected === undefined || actual === undefined || actual !== expected) return false;
+  }
+  return true;
+}
+
+function orderedEventMatch(calls, records, v, getEnvForCall, ctx) {
+  if (calls.length === 0 || calls.length !== records.length) return undefined;
+  const ops = new Set(calls);
+  const bindings = new Map();
+  for (let i = 0; i < calls.length; i++) {
+    const op = calls[i];
+    const l = records[i];
+    const owners = ctx.owners.get(l);
+    for (let p = op.parent; p; p = p.parent) if (ops.has(p)) return undefined;
+    const env = getEnvForCall(op);
+    if (!env || !owners?.has(op) || !doesEventMatchEnv(l, v, env, op.target) || Array.from(owners).some(o => !ops.has(o))) {
+      return undefined;
+    }
+    bindings.set(l, op);
+  }
+  if (!ctx.model.canPlace(bindings)) return undefined;
+  return new Map(Array.from(bindings, ([l, op]) => [op, l]));
+}
+
+function matchSingleVariantEvent(node, v, baseEnv, callCfg, ctx) {
+  if (v.emitterScope === 'directChild') {
+    const childFrames = (node.children ?? []).filter(
+      ch => ch.valid && ch.kind === 'call' && ch.sender === node.target && ch.target !== node.target && (!v.childSelector || ch.selector === v.childSelector),
+    );
+    const matched = [];
+    for (const ch of childFrames) {
+      let ev = ctx.uniqueLog(ch, v.topic0, (f, l) => {
+        if (f === ch) return doesEventMatchEnv(l, v, baseEnv, ch.target);
+        if (f.kind !== 'call') return undefined;
+        const pCall = f.parent?.own;
+        if (pCall && pCall.valid && pCall.kind === 'call' && pCall.selector === node.selector) {
+          const pEnv = extractCallEnv(pCall, callCfg);
+          return pEnv ? doesEventMatchEnv(l, v, pEnv, f.target) : false;
+        }
+        return undefined;
+      });
+      if (!ev) {
+        const calls = ctx.nodes.filter(op => {
+          const pCall = op.parent?.own;
+          return (
+            op.valid &&
+            op.kind === 'call' &&
+            op.target === ch.target &&
+            (!v.childSelector || op.selector === v.childSelector) &&
+            pCall &&
+            pCall.valid &&
+            pCall.kind === 'call' &&
+            pCall.selector === node.selector &&
+            pCall.target !== op.target
+          );
+        });
+        const records = (ctx.byTopic.get(v.topic0) ?? []).filter(l => l.emitter === ch.target);
+        ev = orderedEventMatch(calls, records, v, op => extractCallEnv(op.parent.own, callCfg), ctx)?.get(ch);
+      }
+      if (ev) matched.push({ ev, evFrame: ch });
+    }
+    return matched.length === 1 ? matched[0] : null;
+  }
+
+  let ev = ctx.uniqueLog(node, v.topic0, (f, l) => {
+    if (f === node) return doesEventMatchEnv(l, v, baseEnv, node.target);
+    if (v.strictOrderedEvent) {
+      if (f.kind !== 'call') return undefined;
+      if (f.selector === node.selector && f.target === node.target) {
+        const oEnv = extractCallEnv(f, callCfg);
+        return oEnv ? doesEventMatchEnv(l, v, oEnv, f.target) : false;
+      }
+      return undefined;
+    }
+    return false;
+  });
+  if (!ev && v.strictOrderedEvent) {
+    const calls = ctx.nodes.filter(
+      op => op.valid && op.kind === 'call' && op.target === node.target && op.selector === node.selector,
+    );
+    const records = (ctx.byTopic.get(v.topic0) ?? []).filter(l => l.emitter === node.target);
+    ev = orderedEventMatch(calls, records, v, op => extractCallEnv(op, callCfg), ctx)?.get(node);
+  }
+  return ev ? { ev, evFrame: node } : null;
+}
+
+function matchEventVariants(node, variants, variantMode, baseEnv, callCfg, ctx) {
   if (!variants || variants.length === 0) {
-    return { ev: null, env: baseEnv, variant: null };
+    return { ev: null, evFrame: node, env: baseEnv, variant: null };
   }
   const hits = [];
   for (const v of variants) {
-    const ev = ctx.uniqueLog(node, v.topic0, (f, l) => {
-      if (f !== node || l.emitter !== node.target) return false;
-      if (v.topicCount !== undefined && l.topics.length !== v.topicCount) return false;
-      if (!matchDataLength(l.data, v.dataWords)) return false;
-      for (const [lRef, eRef] of Object.entries(v.matchAddr ?? {})) {
-        const expected = resolveAddrVal(eRef, baseEnv);
-        if (!expected || readLogAddr(l, lRef) !== expected) return false;
-      }
-      for (const [lRef, eRef] of Object.entries(v.matchUint ?? {})) {
-        const expected = resolveBigIntVal(eRef, baseEnv);
-        const actual = uint(readLogWord(l, lRef));
-        if (expected === undefined || actual === undefined || actual !== expected) return false;
-      }
-      return true;
-    });
-    if (ev) {
-      hits.push({ ev, variant: v });
+    const m = matchSingleVariantEvent(node, v, baseEnv, callCfg, ctx);
+    if (m) {
+      hits.push({ ev: m.ev, evFrame: m.evFrame, variant: v });
       if (variantMode === 'first') break;
     }
   }
   if (hits.length === 0) return null;
   if (variantMode !== 'first' && hits.length !== 1) return null;
 
-  const { ev, variant } = hits[0];
+  const { ev, evFrame, variant } = hits[0];
   const env = { ...baseEnv };
 
   if (variant.decode === 'univ2Swap') {
@@ -291,7 +374,7 @@ function matchEventVariants(node, variants, variantMode, baseEnv, ctx) {
     if (!compareVals(left, chk.op, right)) return null;
   }
 
-  return { ev, env, variant };
+  return { ev, evFrame, env, variant };
 }
 
 function hydrateTier(rawTier, env) {
@@ -376,7 +459,9 @@ function checkOutputReturn(node, outputCheck, env, settled) {
   const expected =
     outputCheck.equals === '$settledOut'
       ? BigInt(settled.amountReceivedOutRaw)
-      : resolveBigIntVal(outputCheck.equals, env);
+      : outputCheck.equals === '$settledIn'
+        ? BigInt(settled.amountPayerInRaw)
+        : resolveBigIntVal(outputCheck.equals, env);
   if (expected === undefined) return false;
   if (outputCheck.gteWithMaxDiff !== undefined) {
     const maxDiff = BigInt(outputCheck.gteWithMaxDiff);
@@ -402,12 +487,13 @@ function executeConversionBranch(node, branchCfg, transferTopic, ctx) {
 
   const variants = branchCfg.eventVariants ?? (branchCfg.event ? [branchCfg.event] : []);
   let ev = null;
+  let evFrame = node;
   let env = baseEnv;
   let variant = null;
   let usedReturnFallback = false;
 
   if (variants.length > 0) {
-    const m = matchEventVariants(node, variants, branchCfg.variantMode ?? 'exclusive', baseEnv, ctx);
+    const m = matchEventVariants(node, variants, branchCfg.variantMode ?? 'exclusive', baseEnv, branchCfg.call, ctx);
     if (!m) {
       if (branchCfg.returnFallback?.kind === 'signedPairZeroForOneArg' && node.output?.length === 2 + 2 * 64) {
         const z = argWord(node.input, branchCfg.returnFallback.zeroForOneArg);
@@ -430,28 +516,31 @@ function executeConversionBranch(node, branchCfg, transferTopic, ctx) {
       }
     } else {
       ev = m.ev;
+      evFrame = m.evFrame ?? node;
       env = m.env;
       variant = m.variant;
     }
   }
 
-  const inLeg = hydrateLeg(branchCfg.settlement.in, env);
-  const outLeg = hydrateLeg(branchCfg.settlement.out, env);
+  const rawSettlement = variant?.settlement ?? branchCfg.settlement;
+  const inLeg = hydrateLeg(rawSettlement.in, env);
+  const outLeg = hydrateLeg(rawSettlement.out, env);
   if (!inLeg || !outLeg) return { matchedEvent: !!ev, edge: null };
 
   const settled = matchSettlement(
     node,
     {
-      ...branchCfg.settlement,
+      ...rawSettlement,
       transferTopic,
       event: ev,
+      eventFrame: evFrame,
       in: inLeg,
       out: outLeg,
     },
     ctx,
   );
   if (!settled) return { matchedEvent: !!ev, edge: null };
-  if (!checkOutputReturn(node, branchCfg.outputCheck, env, settled)) {
+  if (!checkOutputReturn(node, variant?.outputCheck ?? branchCfg.outputCheck, env, settled)) {
     return { matchedEvent: !!ev, edge: null };
   }
 

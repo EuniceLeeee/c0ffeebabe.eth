@@ -7,6 +7,60 @@ const addr = hex.ADDR_RE;
 const entry = (rules, method) => (Object.hasOwn(rules, method) ? rules[method] : undefined);
 const sub = (n, p) => p && ((p.path === '' && n.path !== '') || n.path.startsWith(p.path + ','));
 
+function isStrictAncestorPath(anc, desc) {
+  if (typeof anc !== 'string' || typeof desc !== 'string' || anc === desc) return false;
+  return anc === '' || desc.startsWith(anc + ',');
+}
+
+function areDisjointPaths(a, b) {
+  return a !== b && !isStrictAncestorPath(a, b) && !isStrictAncestorPath(b, a);
+}
+
+function pathDepth(p) {
+  return p === '' ? 0 : p.split(',').length;
+}
+
+// Nested same-role receipt sharing is valid only across a strict ancestor-descendant
+// chain of distinct pools converting distinct asset pairs (e.g. wrapper USDS->USDC
+// delegating output delivery to inner pool DAI->USDC).
+function isValidNestedRoleChain(group) {
+  if (group.length <= 1) return true;
+  const sorted = [...group].sort((a, b) => pathDepth(a.callPath) - pathDepth(b.callPath));
+  for (let i = 0; i + 1 < sorted.length; i++) {
+    if (!isStrictAncestorPath(sorted[i].callPath, sorted[i + 1].callPath)) return false;
+  }
+  for (let i = 0; i < sorted.length; i++) {
+    for (let j = i + 1; j < sorted.length; j++) {
+      if (sorted[i].poolAddress === sorted[j].poolAddress) return false;
+      if (sorted[i].tokenIn === sorted[j].tokenIn && sorted[i].tokenOut === sorted[j].tokenOut) return false;
+    }
+  }
+  return true;
+}
+
+function isValidReceiptClaimSet(claims) {
+  if (!claims || claims.length === 0) return false;
+  if (claims.length === 1) return true;
+  const inClaims = [];
+  const outClaims = [];
+  const eventClaims = [];
+  for (const c of claims) {
+    if (c.role === 'in') inClaims.push(c);
+    else if (c.role === 'out') outClaims.push(c);
+    else eventClaims.push(c);
+  }
+  if (eventClaims.length > 0) {
+    return inClaims.length === 0 && outClaims.length === 0 && isValidNestedRoleChain(eventClaims);
+  }
+  if (!isValidNestedRoleChain(inClaims) || !isValidNestedRoleChain(outClaims)) return false;
+  for (const ic of inClaims) {
+    for (const oc of outClaims) {
+      if (!areDisjointPaths(ic.callPath, oc.callPath)) return false;
+    }
+  }
+  return true;
+}
+
 // 'own' is a logical CALL context, including implementation delegate frames.
 // Thus a proxy emits at its proxy address, but does not count twice; a nested
 // router/callback CALL is not transparent and cannot donate a sibling's legs.
@@ -160,15 +214,16 @@ export function discoverFamilyEventEdges(frames, logs, rules, modules = {}) {
       }
       ids.forEach((id, j) => {
         if (!seen.has(id)) seen.set(id, []);
-        seen.get(id).push(roles[j]);
+        seen.get(id).push({
+          role: roles[j],
+          callPath: clean.callPath,
+          poolAddress: clean.poolAddress,
+          tokenIn: clean.tokenIn,
+          tokenOut: clean.tokenOut,
+        });
       });
       rows.push(clean);
     }
   }
-  return rows.filter(row =>
-    row.receiptIndices.split(',').every(i => {
-      const claims = seen.get(i);
-      return claims.length === 1 || (claims.length === 2 && claims.includes('in') && claims.includes('out'));
-    }),
-  );
+  return rows.filter(row => row.receiptIndices.split(',').every(i => isValidReceiptClaimSet(seen.get(i))));
 }

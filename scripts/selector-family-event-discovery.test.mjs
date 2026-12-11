@@ -4,7 +4,6 @@ import {readFileSync} from 'node:fs';
 import {createRequire} from 'node:module';
 import {discoverFamilyEventEdges} from './selector-family-event-discovery.mjs';
 import {composeFamilyObservations} from './selector-family-discovery-compose.mjs';
-import {discover as psmDiscover} from '../listener/src/searcher/venues/selector-native/selector-95991276-family/discover.mjs';
 import {discover as creditDiscover} from '../listener/src/searcher/venues/selector-native/selector-032d2276-family/discover.mjs';
 const {Interface,id}=createRequire(new URL('../listener/package.json',import.meta.url))('ethers');
 const SEL='0x95991276',CREDIT='0x032d2276',OPERATE='0xad967e15';
@@ -46,7 +45,7 @@ function credit(two=false){
  }
  return {frames,logs};
 }
-const modules={[SEL]:psmDiscover,[CREDIT]:creditDiscover};
+const modules={[CREDIT]:creditDiscover};
 const run=({frames,logs})=>discoverFamilyEventEdges(frames,logs,rules,modules);
 test('registered families: Solidity signatures match the declared selectors and topics',()=>{
  assert.equal(abi.getFunction('sellGem').selector,SEL);
@@ -412,4 +411,131 @@ test('0xde0e9a3e vaultMintBurn supports both self-burn wrapper (including 0xf64a
  assert.equal(selfEdges[0].tokenIn,selfWrap);
  assert.equal(selfEdges[0].tokenOut,baseTok);
  assert.equal(selfEdges[0].evidence,'wrapper-unwrap');
+});
+
+test('Sky UsdsPsmWrapper sellGem (0x95991276) & buyGem (0x8d7ef9bb): nested wrapper + inner DssLitePsm pass discovery and Live conversion physics for usr===sender and usr!==sender',async()=>{
+ const {verifyDiscoveredEdgePhysical1In1Out,classifyPhysicalNonConversionFrame,createPhysicalTxContext}=await import('../listener/src/searcher/live-conversion-physics.mjs');
+ const withSqlDiscoveryFields=(frames,rule)=>{
+  const inSels=new Set(rule.source.inputs??[]);
+  const outSels=new Set(rule.source.outputs??[]);
+  return frames.map(fr=>{
+   const sel=fr.input?.slice(0,10);
+   return {...fr,discoveryInput:inSels.has(sel)?fr.input:null,discoveryOutput:outSels.has(sel)?(fr.output??null):null};
+  });
+ };
+ const sellRule=JSON.parse(readFileSync(new URL('../listener/src/searcher/venues/selector-native/selector-95991276-family/edge-discovery.json',import.meta.url),'utf8'));
+ const buyRule=JSON.parse(readFileSync(new URL('../listener/src/searcher/venues/selector-native/selector-8d7ef9bb-family/edge-discovery.json',import.meta.url),'utf8'));
+ const skyIface=new Interface([
+  'function sellGem(address,uint256) returns(uint256)',
+  'function buyGem(address,uint256) returns(uint256)',
+  'function join(address,uint256)',
+  'function exit(address,uint256)',
+  'function transferFrom(address,address,uint256) returns(bool)',
+  'function transfer(address,uint256) returns(bool)',
+  'function mint(address,uint256)',
+  'function burn(address,uint256)',
+  'event Transfer(address indexed from,address indexed to,uint256 amt)',
+  'event SellGem(address indexed usr,uint256 value,uint256 fee)',
+  'event BuyGem(address indexed usr,uint256 value,uint256 fee)',
+  'event Exit(address indexed sender,address indexed usr,uint256 wad)',
+  'event Join(address indexed sender,address indexed usr,uint256 wad)',
+ ]);
+ const wrapper=A(70),psmVenue=A(71),usdsTok=A(72),daiJoin=A(73),usdsJoin=A(74),extUsr=A(75);
+ const sellGemAmt=1_000_000_000n,outAmt=1_000_000_000_000_000_000_000n;
+ const buyGemAmt=500_000_000n,inAmt=500_000_000_000_000_000_000n;
+ const wordU256=n=>'0x'+n.toString(16).padStart(64,'0');
+ const skyLog=(idx,emitter,name,args)=>({idx,emitter,...skyIface.encodeEventLog(skyIface.getEvent(name),args)});
+
+ for(const beneficiary of [router,extUsr]){
+  const sellFrames=[
+   f('',payer,router,'0x12345678'),
+   {...f('0',router,wrapper,skyIface.encodeFunctionData('sellGem',[beneficiary,sellGemAmt])),output:wordU256(outAmt)},
+   f('0,0',wrapper,tokenIn,skyIface.encodeFunctionData('transferFrom',[router,wrapper,sellGemAmt])),
+   {...f('0,1',wrapper,psmVenue,skyIface.encodeFunctionData('sellGem',[wrapper,sellGemAmt])),output:wordU256(outAmt)},
+   f('0,1,0',psmVenue,tokenIn,skyIface.encodeFunctionData('transferFrom',[wrapper,pocket,sellGemAmt])),
+   f('0,1,1',psmVenue,tokenOut,skyIface.encodeFunctionData('transfer',[wrapper,outAmt])),
+   f('0,2',wrapper,daiJoin,skyIface.encodeFunctionData('join',[wrapper,outAmt])),
+   f('0,2,0',daiJoin,tokenOut,skyIface.encodeFunctionData('burn',[wrapper,outAmt])),
+   f('0,3',wrapper,usdsJoin,skyIface.encodeFunctionData('exit',[beneficiary,outAmt])),
+   f('0,3,0',usdsJoin,usdsTok,skyIface.encodeFunctionData('mint',[beneficiary,outAmt])),
+  ];
+  const sellLogs=[
+   skyLog(10,tokenIn,'Transfer',[router,wrapper,sellGemAmt]),
+   skyLog(11,tokenIn,'Transfer',[wrapper,pocket,sellGemAmt]),
+   skyLog(12,tokenOut,'Transfer',[psmVenue,wrapper,outAmt]),
+   skyLog(13,psmVenue,'SellGem',[wrapper,sellGemAmt,0n]),
+   skyLog(14,tokenOut,'Transfer',[wrapper,zero,outAmt]),
+   skyLog(15,usdsTok,'Transfer',[zero,beneficiary,outAmt]),
+   skyLog(16,usdsJoin,'Exit',[wrapper,beneficiary,outAmt]),
+  ];
+  const sellComposed=composeFamilyObservations([],withSqlDiscoveryFields(sellFrames,sellRule),sellLogs,{'0x95991276':sellRule},{});
+  assert.equal(sellComposed.length,2,`sellGem usr=${beneficiary} should compose wrapper + psm`);
+  const wrapSell=sellComposed.find(e=>e.poolAddress===wrapper);
+  const psmSell=sellComposed.find(e=>e.poolAddress===psmVenue);
+  assert.deepEqual([wrapSell?.tokenIn,wrapSell?.tokenOut,wrapSell?.amountPayerInRaw,wrapSell?.amountReceivedOutRaw],[tokenIn,usdsTok,String(sellGemAmt),String(outAmt)]);
+  assert.deepEqual([psmSell?.tokenIn,psmSell?.tokenOut,psmSell?.amountPayerInRaw,psmSell?.amountReceivedOutRaw],[tokenIn,tokenOut,String(sellGemAmt),String(outAmt)]);
+  const sellPhysCtx=createPhysicalTxContext(sellFrames,sellLogs);
+  assert.equal(verifyDiscoveredEdgePhysical1In1Out(wrapSell,sellPhysCtx),null);
+  assert.equal(verifyDiscoveredEdgePhysical1In1Out(psmSell,sellPhysCtx),null);
+  assert.equal(classifyPhysicalNonConversionFrame({path:'0'},sellPhysCtx),null);
+  assert.equal(classifyPhysicalNonConversionFrame({path:'0,1'},sellPhysCtx),null);
+
+  // Wrong return amount must reject outer wrapper
+  const badSellFrames=structuredClone(sellFrames);
+  badSellFrames[1].output=wordU256(outAmt+1n);
+  const badSell=discoverFamilyEventEdges(badSellFrames,sellLogs,{'0x95991276':sellRule},{});
+  assert.equal(badSell.some(e=>e.poolAddress===wrapper),false);
+
+  const buyFrames=[
+   f('',payer,router,'0x12345678'),
+   {...f('0',router,wrapper,skyIface.encodeFunctionData('buyGem',[beneficiary,buyGemAmt])),output:wordU256(inAmt)},
+   f('0,0',wrapper,usdsTok,skyIface.encodeFunctionData('transferFrom',[router,wrapper,inAmt])),
+   f('0,1',wrapper,usdsJoin,skyIface.encodeFunctionData('join',[wrapper,inAmt])),
+   f('0,1,0',usdsJoin,usdsTok,skyIface.encodeFunctionData('burn',[wrapper,inAmt])),
+   f('0,2',wrapper,daiJoin,skyIface.encodeFunctionData('exit',[wrapper,inAmt])),
+   f('0,2,0',daiJoin,tokenOut,skyIface.encodeFunctionData('mint',[wrapper,inAmt])),
+   {...f('0,3',wrapper,psmVenue,skyIface.encodeFunctionData('buyGem',[beneficiary,buyGemAmt])),output:wordU256(inAmt)},
+   f('0,3,0',psmVenue,tokenOut,skyIface.encodeFunctionData('transferFrom',[wrapper,psmVenue,inAmt])),
+   f('0,3,1',psmVenue,tokenIn,skyIface.encodeFunctionData('transferFrom',[pocket,beneficiary,buyGemAmt])),
+  ];
+  const buyLogs=[
+   skyLog(20,usdsTok,'Transfer',[router,wrapper,inAmt]),
+   skyLog(21,usdsTok,'Transfer',[wrapper,zero,inAmt]),
+   skyLog(22,usdsJoin,'Join',[wrapper,wrapper,inAmt]),
+   skyLog(23,tokenOut,'Transfer',[zero,wrapper,inAmt]),
+   skyLog(24,tokenOut,'Transfer',[wrapper,psmVenue,inAmt]),
+   skyLog(25,tokenIn,'Transfer',[pocket,beneficiary,buyGemAmt]),
+   skyLog(26,psmVenue,'BuyGem',[beneficiary,buyGemAmt,0n]),
+  ];
+  const buyComposed=composeFamilyObservations([],withSqlDiscoveryFields(buyFrames,buyRule),buyLogs,{'0x8d7ef9bb':buyRule},{});
+  assert.equal(buyComposed.length,2,`buyGem usr=${beneficiary} should compose wrapper + psm sharing USDC out receipt`);
+  const wrapBuy=buyComposed.find(e=>e.poolAddress===wrapper);
+  const psmBuy=buyComposed.find(e=>e.poolAddress===psmVenue);
+  assert.deepEqual([wrapBuy?.tokenIn,wrapBuy?.tokenOut,wrapBuy?.amountPayerInRaw,wrapBuy?.amountReceivedOutRaw],[usdsTok,tokenIn,String(inAmt),String(buyGemAmt)]);
+  assert.deepEqual([psmBuy?.tokenIn,psmBuy?.tokenOut,psmBuy?.amountPayerInRaw,psmBuy?.amountReceivedOutRaw],[tokenOut,tokenIn,String(inAmt),String(buyGemAmt)]);
+  const buyPhysCtx=createPhysicalTxContext(buyFrames,buyLogs);
+  assert.equal(verifyDiscoveredEdgePhysical1In1Out(wrapBuy,buyPhysCtx),null);
+  assert.equal(verifyDiscoveredEdgePhysical1In1Out(psmBuy,buyPhysCtx),null);
+  assert.equal(classifyPhysicalNonConversionFrame({path:'0'},buyPhysCtx),null);
+  assert.equal(classifyPhysicalNonConversionFrame({path:'0,3'},buyPhysCtx),null);
+ }
+
+ // Negative: same-pair stateless pass-through wrapper claiming the exact child (tokenIn, tokenOut) receipt must fail dedup
+ const dupFrames=[
+  f('',payer,router,'0x12345678'),
+  {...f('0',router,wrapper,skyIface.encodeFunctionData('buyGem',[router,buyGemAmt])),output:wordU256(inAmt)},
+  f('0,0',wrapper,tokenOut,skyIface.encodeFunctionData('transferFrom',[router,wrapper,inAmt])),
+  f('0,1',wrapper,usdsJoin,skyIface.encodeFunctionData('join',[wrapper,inAmt])),
+  {...f('0,2',wrapper,psmVenue,skyIface.encodeFunctionData('buyGem',[router,buyGemAmt])),output:wordU256(inAmt)},
+  f('0,2,0',psmVenue,tokenOut,skyIface.encodeFunctionData('transferFrom',[wrapper,psmVenue,inAmt])),
+  f('0,2,1',psmVenue,tokenIn,skyIface.encodeFunctionData('transferFrom',[pocket,router,buyGemAmt])),
+ ];
+ const dupLogs=[
+  skyLog(30,tokenOut,'Transfer',[router,wrapper,inAmt]),
+  skyLog(31,usdsJoin,'Join',[wrapper,wrapper,inAmt]),
+  skyLog(32,tokenOut,'Transfer',[wrapper,psmVenue,inAmt]),
+  skyLog(33,tokenIn,'Transfer',[pocket,router,buyGemAmt]),
+  skyLog(34,psmVenue,'BuyGem',[router,buyGemAmt,0n]),
+ ];
+ assert.deepEqual(discoverFamilyEventEdges(dupFrames,dupLogs,{'0x8d7ef9bb':buyRule},{}),[]);
 });

@@ -18,7 +18,6 @@ import v4Rule from '../venues/selector-native/selector-48c89491-family/edge-disc
 import {discover as discoverV4} from '../venues/selector-native/selector-48c89491-family/discover.mjs';
 import v4DefRaw from '../venues/selector-native/selector-48c89491-family/selector-48c89491.json';
 import buyGemRule from '../venues/selector-native/selector-8d7ef9bb-family/edge-discovery.json';
-import {discover as discoverBuyGem} from '../venues/selector-native/selector-8d7ef9bb-family/discover.mjs';
 
 const sha=(x:Buffer|string)=>createHash('sha256').update(x).digest('hex');
 const addr=(n:number)=>toBeHex(n,20).toLowerCase();
@@ -265,7 +264,7 @@ test('PSM buyGem (0x8d7ef9bb) discover.mjs proves ordered DAI transferFrom + gem
   {idx:1,emitter:usdc,topics:l1.topics.map(t=>t.toLowerCase()),data:l1.data.toLowerCase()},
   {idx:2,emitter:psm,topics:l2.topics.map(t=>t.toLowerCase()),data:l2.data.toLowerCase()},
  ];
- const edges=discoverFamilyEventEdges(frames,logs,{'0x8d7ef9bb':buyGemRule},{'0x8d7ef9bb':discoverBuyGem});
+ const edges=discoverFamilyEventEdges(frames,logs,{'0x8d7ef9bb':buyGemRule},{});
  assert.equal(edges.length,1);
  assert.deepEqual({
   selector:edges[0].selector,
@@ -286,7 +285,7 @@ test('PSM buyGem (0x8d7ef9bb) discover.mjs proves ordered DAI transferFrom + gem
  // Wrong BuyGem gemAmt rejects
  const badLog=psmIface.encodeEventLog('BuyGem',[usr,gemOut+1n,fee]);
  const badLogs=[logs[0]!,logs[1]!,{idx:2,emitter:psm,topics:badLog.topics.map(t=>t.toLowerCase()),data:badLog.data.toLowerCase()}];
- assert.deepEqual(discoverFamilyEventEdges(frames,badLogs,{'0x8d7ef9bb':buyGemRule},{'0x8d7ef9bb':discoverBuyGem}),[]);
+ assert.deepEqual(discoverFamilyEventEdges(frames,badLogs,{'0x8d7ef9bb':buyGemRule},{}),[]);
 });
 
 test('V4 0-RPC direct binding accepts legacy graphToken missing entries and rejects tampered fee or mismatched tokenOut',()=>{

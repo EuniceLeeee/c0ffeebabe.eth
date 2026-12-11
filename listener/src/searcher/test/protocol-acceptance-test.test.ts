@@ -2881,3 +2881,94 @@ test("Module 6: tryZeroAnvil5AReplay verifies txIndex=0 & disjoint txIndex>0 wit
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Gate 1 Rule 1 rejects non-credit nested wrapper masking when txDiscoveryPct >= 85% but fullyCoveredTxCount < 85% (without breaking credit families)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mev-accept-gate1-nested-"));
+  try {
+    const venuesRoot = join(dir, "venues");
+    const acceptanceFailRoot = join(dir, "acceptance-fail");
+    const acceptancePassRoot = join(dir, "acceptance-pass");
+    const fSwap = writeSyntheticFamily(venuesRoot, SIG_1, { enabled: true, programIds: ["p0"] });
+
+    // Also include a real credit family whose partial multi-call coverage (<85% fullPct, >=85% txPct) remains valid
+    const realVenuesRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../venues/selector-native");
+    const famCreditDir = join(venuesRoot, "selector-032d2276-family");
+    mkdirSync(famCreditDir, { recursive: true });
+    for (const f of ["selector-032d2276.json", "edge-discovery.json", "discover.mjs"]) {
+      writeFileSync(join(famCreditDir, f), readFileSync(join(realVenuesRoot, "selector-032d2276-family", f)));
+    }
+    const fCredit = discoverAdaptedSelectorFamilies(venuesRoot).find((f) => f.selector === "0x032d2276")!;
+    const pKeyCredit = selectExecutionPrograms(loadFamilyDefinitionFromDisk(fCredit))[0]!.programKey;
+    const pKeySwap = fSwap.programKeysById.get("p0")!;
+
+    const edges = [
+      makeEdge("e-swap", fSwap.selector, POOL_A),
+      makeEdge("e-credit", fCredit.selector, POOL_B),
+    ];
+    const quoted = new Map([
+      ["e-swap", pKeySwap],
+      ["e-credit", pKeyCredit],
+    ]);
+    const okReplayer: PrefixReplayerFn = async () => ({
+      passed: true,
+      witnessTxHash: `0x${"7".repeat(64)}`,
+      preStateExactMatch: true,
+      postVictimBackrunOk: false,
+    });
+
+    const failTxCounts = new Map<string, PhysicalSelectorCensusEntry>([
+      [
+        fSwap.selector,
+        {
+          ...makeCensus(97, 100),
+          rawFullyCoveredTxCount: 47,
+          fullyCoveredTxCount: 47,
+        },
+      ],
+      [
+        fCredit.selector,
+        {
+          ...makeCensus(98, 100),
+          rawFullyCoveredTxCount: 82,
+          fullyCoveredTxCount: 82,
+        },
+      ],
+    ]);
+    const failRes = await runUnifiedProtocolAcceptance({
+      venuesRoot,
+      acceptanceRoot: acceptanceFailRoot,
+      currentHead: 22_000_000,
+      tableProvider: buildMockProvider({ anchorBlock: 22_000_000, edges, quotedProgramKeyByEdgeId: quoted, txCountsBySelector: failTxCounts }),
+      prefixReplayer: okReplayer,
+    });
+    assert.equal(failRes.receipt.families[fSwap.selector]?.status, "FAIL");
+    assert.ok(
+      failRes.receipt.families[fSwap.selector]?.failureReasons.some((r) => r.includes("full-call Tx discovery coverage 47.00% < 85.00%")),
+      `expected full-call masking failure, got: ${failRes.receipt.families[fSwap.selector]?.failureReasons.join("; ")}`,
+    );
+    assert.equal(failRes.receipt.families[fCredit.selector]?.status, "PASS");
+
+    const passTxCounts = new Map<string, PhysicalSelectorCensusEntry>([
+      [
+        fSwap.selector,
+        {
+          ...makeCensus(97, 100),
+          rawFullyCoveredTxCount: 86,
+          fullyCoveredTxCount: 86,
+        },
+      ],
+      failTxCounts.get(fCredit.selector) ? [fCredit.selector, failTxCounts.get(fCredit.selector)!] : [fCredit.selector, makeCensus(98, 100)],
+    ]);
+    const passRes = await runUnifiedProtocolAcceptance({
+      venuesRoot,
+      acceptanceRoot: acceptancePassRoot,
+      currentHead: 22_000_000,
+      tableProvider: buildMockProvider({ anchorBlock: 22_000_000, edges, quotedProgramKeyByEdgeId: quoted, txCountsBySelector: passTxCounts }),
+      prefixReplayer: okReplayer,
+    });
+    assert.equal(passRes.receipt.families[fSwap.selector]?.status, "PASS");
+    assert.equal(passRes.receipt.families[fCredit.selector]?.status, "PASS");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

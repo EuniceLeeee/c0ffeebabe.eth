@@ -3537,7 +3537,9 @@ export async function runUnifiedProtocolAcceptance(
       creditUnwindExcludedTxCount: number;
       validSelectorTxCount: number;
       coveredTxCount: number;
+      fullyCoveredTxCount: number;
       txDiscoveryPct: number | null;
+      fullTxDiscoveryPct: number | null;
       dormantZeroTx: boolean;
       discoveredEdges: number;
       objectiveExcludedEdges: number;
@@ -3571,7 +3573,9 @@ export async function runUnifiedProtocolAcceptance(
         creditUnwindExcludedTxCount: 0,
         validSelectorTxCount: 0,
         coveredTxCount: 0,
+        fullyCoveredTxCount: 0,
         txDiscoveryPct: null,
+        fullTxDiscoveryPct: null,
         dormantZeroTx: false,
         discoveredEdges: 0,
         objectiveExcludedEdges: 0,
@@ -3617,11 +3621,18 @@ export async function runUnifiedProtocolAcceptance(
         ctx.creditUnwindExcludedTxCount = creditUnwindExcludedTxCount;
         ctx.coveredTxCount = coveredTxCount;
         ctx.validSelectorTxCount = validSelectorTxCount;
+        const rawFullyCovered = ctx.census?.fullyCoveredTxCount ?? coveredTxCount;
+        const effectiveFullyCoveredTxCount = Math.min(coveredTxCount, rawFullyCovered + crossFamilyExcludedTxCount);
+        ctx.fullyCoveredTxCount = effectiveFullyCoveredTxCount;
         ctx.dormantZeroTx = validSelectorTxCount === 0 && coveredTxCount === 0 && ctx.selEdges.length === 0;
         ctx.txDiscoveryPct =
           validSelectorTxCount === 0
             ? null
             : Number(((coveredTxCount / validSelectorTxCount) * 100).toFixed(2));
+        ctx.fullTxDiscoveryPct =
+          validSelectorTxCount === 0
+            ? null
+            : Number(((effectiveFullyCoveredTxCount / validSelectorTxCount) * 100).toFixed(2));
       }
       return true;
     };
@@ -4328,6 +4339,14 @@ export async function runUnifiedProtocolAcceptance(
         if (ctx.txDiscoveryPct === null || ctx.txDiscoveryPct < ACCEPTANCE_GATE1_MIN_DISCOVERY_PCT) {
           failureReasons.push(
             `Rule 1 FAIL: valid Tx discovery coverage ${ctx.txDiscoveryPct === null ? "n/a" : ctx.txDiscoveryPct.toFixed(2) + "%"} < ${ACCEPTANCE_GATE1_MIN_DISCOVERY_PCT.toFixed(2)}% (${ctx.coveredTxCount}/${ctx.validSelectorTxCount})`,
+          );
+        } else if (
+          (ctx.family.domain ?? ctx.def.domain) !== "credit" &&
+          ctx.fullTxDiscoveryPct !== null &&
+          ctx.fullTxDiscoveryPct < ACCEPTANCE_GATE1_MIN_DISCOVERY_PCT
+        ) {
+          failureReasons.push(
+            `Rule 1 FAIL: full-call Tx discovery coverage ${ctx.fullTxDiscoveryPct.toFixed(2)}% < ${ACCEPTANCE_GATE1_MIN_DISCOVERY_PCT.toFixed(2)}% (${ctx.fullyCoveredTxCount}/${ctx.validSelectorTxCount}; uncovered nested/multi-call frames masked by partial tx match)`,
           );
         }
         if (

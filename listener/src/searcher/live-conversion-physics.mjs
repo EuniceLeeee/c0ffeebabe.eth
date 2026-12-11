@@ -1085,6 +1085,63 @@ function shouldVetoSplitLegOutflow(n, subTargets, hasRealReserveOut, ctx) {
   return false;
 }
 
+function buildCallerSideAndVenueTargets(n, touchedTargetsInSubtree, venueSubtreeTargets, movements, ctx) {
+  const T = n.target;
+  const subTargets = new Set([T]);
+  for (const t of touchedTargetsInSubtree) subTargets.add(t);
+
+  const callerSide = new Set();
+  if (n.sender && n.sender !== T) callerSide.add(n.sender);
+  for (let p = n.parent; p; p = p.parent) {
+    if (p.target && p.target !== T) callerSide.add(p.target);
+    if (p.sender && p.sender !== T) callerSide.add(p.sender);
+  }
+  const venueTargets = new Set([T]);
+  for (const t of venueSubtreeTargets) {
+    if (!callerSide.has(t)) venueTargets.add(t);
+  }
+  // Recognize uncalled custody reserves/pockets from which an active venue contract pulls ERC-20 payouts.
+  for (let ord = n.order + 1; ord <= n.subEnd; ord++) {
+    const c = ctx.nodes[ord];
+    if (
+      c &&
+      c.valid &&
+      c.kind === "call" &&
+      c.selector === "0x23b872dd" &&
+      c.erc20Transfer !== null &&
+      venueTargets.has(c.sender) &&
+      c.erc20Transfer.from !== ZERO_ADDRESS &&
+      !callerSide.has(c.erc20Transfer.from) &&
+      !venueTargets.has(c.erc20Transfer.to)
+    ) {
+      venueTargets.add(c.erc20Transfer.from);
+      subTargets.add(c.erc20Transfer.from);
+    }
+  }
+  const externalInAssetsToT = new Set();
+  for (const m of movements) {
+    if (m.to === T && m.from !== ZERO_ADDRESS && !venueTargets.has(m.from)) {
+      externalInAssetsToT.add(m.asset);
+    }
+  }
+  return { subTargets, callerSide, venueTargets, externalInAssetsToT };
+}
+
+function extractForwardedCustodyPair(n, callerDebits, venueCredits, deltaVenue, deltaByAcct) {
+  const singleCallerIn = extractSinglePositiveAsset(callerDebits);
+  const frameOnlyNegAsset = extractSingleNegativeAsset(deltaVenue);
+  if (!singleCallerIn || !frameOnlyNegAsset || singleCallerIn === frameOnlyNegAsset) return null;
+  if (!venueCredits.has(frameOnlyNegAsset)) return null;
+  const senderInDelta = deltaByAcct.get(n.sender)?.get(singleCallerIn) ?? 0n;
+  if (senderInDelta >= 0n) return null;
+  const maxDebited = callerDebits.get(singleCallerIn) ?? 0n;
+  for (const [credAsset, credAmt] of venueCredits.entries()) {
+    if (credAsset === frameOnlyNegAsset) continue;
+    if (credAsset !== singleCallerIn || credAmt > maxDebited) return null;
+  }
+  return [singleCallerIn, frameOnlyNegAsset];
+}
+
 /** Classify an uncovered valid selector call frame against physical two-asset conversion invariants.
  * Returns a non-null reason ONLY when proven non-conversion (never excludes opposite distinct-asset flows). */
 export function classifyPhysicalNonConversionFrame(frame, ctx, options = {}) {
@@ -1261,20 +1318,44 @@ export function classifyPhysicalNonConversionFrame(frame, ctx, options = {}) {
     return "zero-value-movement";
   }
 
-  const subTargets = new Set([T]);
-  for (const t of touchedTargetsInSubtree) subTargets.add(t);
+  const { subTargets, callerSide, venueTargets, externalInAssetsToT } = buildCallerSideAndVenueTargets(
+    n,
+    touchedTargetsInSubtree,
+    touchedTargetsInSubtree,
+    movements,
+    ctx,
+  );
 
   const deltaP = new Map();
+  const deltaVenue = new Map();
   const deltaByAcct = new Map();
+  const callerDebits = new Map();
+  const venueCredits = new Map();
   const distinctAssets = new Set();
   let hasRealReserveOut = false;
 
   for (const m of movements) {
     distinctAssets.add(m.asset);
     const fromInP = m.from === T || m.from === ZERO_ADDRESS;
-    const toInP = m.to === T || (m.to === ZERO_ADDRESS && (m.from === T || m.from === n.sender));
+    const toInP =
+      m.to === T ||
+      (m.to === ZERO_ADDRESS && (m.from === n.sender || (m.from === T && externalInAssetsToT.has(m.asset))));
     if (toInP && !fromInP) addDelta(deltaP, m.asset, m.amount);
     else if (fromInP && !toInP) addDelta(deltaP, m.asset, -m.amount);
+
+    const fromInV = venueTargets.has(m.from) || m.from === ZERO_ADDRESS;
+    const toInV =
+      venueTargets.has(m.to) ||
+      (m.to === ZERO_ADDRESS && (m.from === n.sender || venueTargets.has(m.from)));
+    if (toInV && !fromInV) addDelta(deltaVenue, m.asset, m.amount);
+    else if (fromInV && !toInV) addDelta(deltaVenue, m.asset, -m.amount);
+
+    if (callerSide.has(m.from) && !callerSide.has(m.to)) {
+      addDelta(callerDebits, m.asset, m.amount);
+    }
+    if (fromInV && !toInV && m.to !== ZERO_ADDRESS) {
+      addDelta(venueCredits, m.asset, m.amount);
+    }
 
     if (
       !hasRealReserveOut &&
@@ -1293,6 +1374,13 @@ export function classifyPhysicalNonConversionFrame(frame, ctx, options = {}) {
 
   const pKind = classifyAssetDeltaMap(deltaP);
   if (pKind === "strict-1in1out") {
+    return null;
+  }
+  const vKind = classifyAssetDeltaMap(deltaVenue);
+  if (vKind === "strict-1in1out") {
+    return null;
+  }
+  if (extractForwardedCustodyPair(n, callerDebits, venueCredits, deltaVenue, deltaByAcct) !== null) {
     return null;
   }
   let sawMultiAsset = pKind === "multi-asset";
@@ -1683,19 +1771,13 @@ export function extractPhysicalFrameConversionPairs(frame, ctx, options = {}) {
     }
   }
 
-  const subTargets = new Set([T]);
-  for (const t of touchedTargetsInSubtree) subTargets.add(t);
-
-  const callerSide = new Set();
-  if (n.sender && n.sender !== T) callerSide.add(n.sender);
-  for (let p = n.parent; p; p = p.parent) {
-    if (p.target && p.target !== T) callerSide.add(p.target);
-    if (p.sender && p.sender !== T) callerSide.add(p.sender);
-  }
-  const venueTargets = new Set([T]);
-  for (const t of venueSubtreeTargets) {
-    if (!callerSide.has(t)) venueTargets.add(t);
-  }
+  const { subTargets, callerSide, venueTargets, externalInAssetsToT } = buildCallerSideAndVenueTargets(
+    n,
+    touchedTargetsInSubtree,
+    venueSubtreeTargets,
+    movements,
+    ctx,
+  );
 
   const deltaP = new Map();
   const deltaVenue = new Map();
@@ -1727,14 +1809,17 @@ export function extractPhysicalFrameConversionPairs(frame, ctx, options = {}) {
 
     const fromInP = m.from === T || (!realReserveOnly && m.from === ZERO_ADDRESS);
     const toInP =
-      m.to === T || (!realReserveOnly && m.to === ZERO_ADDRESS && (m.from === T || m.from === n.sender));
+      m.to === T ||
+      (!realReserveOnly && m.to === ZERO_ADDRESS && (m.from === n.sender || (m.from === T && externalInAssetsToT.has(m.asset))));
     if (toInP && !fromInP) addDelta(deltaP, m.asset, m.amount);
     else if (fromInP && !toInP) addDelta(deltaP, m.asset, -m.amount);
 
     const fromInV = venueTargets.has(m.from) || (!realReserveOnly && m.from === ZERO_ADDRESS);
     const toInV =
       venueTargets.has(m.to) ||
-      (!realReserveOnly && m.to === ZERO_ADDRESS && (venueTargets.has(m.from) || m.from === n.sender));
+      (!realReserveOnly &&
+        m.to === ZERO_ADDRESS &&
+        (m.from === n.sender || venueTargets.has(m.from)));
     if (toInV && !fromInV) addDelta(deltaVenue, m.asset, m.amount);
     else if (fromInV && !toInV) addDelta(deltaVenue, m.asset, -m.amount);
 
@@ -1760,6 +1845,10 @@ export function extractPhysicalFrameConversionPairs(frame, ctx, options = {}) {
   const singleVenueOut = extractSinglePositiveAsset(venueCredits);
   if (singleCallerIn && singleVenueOut && singleCallerIn !== singleVenueOut) {
     pairs.add(singleCallerIn + "|" + singleVenueOut);
+  }
+  const forwardedPair = extractForwardedCustodyPair(n, callerDebits, venueCredits, deltaVenue, deltaByAcct);
+  if (forwardedPair) {
+    pairs.add(forwardedPair[0] + "|" + forwardedPair[1]);
   }
 
   for (const [acct, acctMap] of deltaByAcct.entries()) {
