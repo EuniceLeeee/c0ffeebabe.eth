@@ -249,7 +249,7 @@ export function physicalRankingScope(keys:ReadonlySet<string>,resolver:BlockTouc
     uncertainAsset:(a:string,thirdPartySupplyIndependent=false)=>p.data.uncertainAssets.has(a)||(!thirdPartySupplyIndependent&&p.data.possibleSupply.has(a))};
 }
 
-interface BlockTouchedLog {
+export interface BlockTouchedLog {
   readonly address: string;
   readonly topics: readonly string[];
   readonly data?: string;
@@ -288,6 +288,13 @@ export interface BlockTouchedReadOptions {
   /** Skip non-authoritative diagnostic observers (radar / pool touch counters)
    * during large multi-block historical catch-up scans. Defaults to false. */
   readonly skipDiagnostics?: boolean;
+  /** Non-authoritative observer notified once per freshly processed canonical
+   * block with its validated logs. Errors are ignored so live reads never block. */
+  readonly onCanonicalBlockLogs?: (event: {
+    readonly blockNumber: number;
+    readonly blockHash: string;
+    readonly logs: readonly BlockTouchedLog[];
+  }) => void;
   readonly shadow?: {
     begin(number: number, anchor: BlockTouchedCanonicalAnchor): {
       observeLogs(keys: Iterable<string>): void;
@@ -569,7 +576,7 @@ export async function readBlockTouchedStateKeys(
         let blockTouched: ReadonlySet<string>;
         try {
           blockTouched = processTouchedBlockActivity(
-            provider, b, uniswapV4PoolManager, header, assertOpen, resolver, mode, blockLogs, undefined, options?.skipDiagnostics === true,
+            provider, b, uniswapV4PoolManager, header, assertOpen, resolver, mode, blockLogs, undefined, options?.skipDiagnostics === true, options?.onCanonicalBlockLogs,
           );
           try { void Promise.resolve(ticket?.observeLogs(new Set(blockTouched))).catch(() => {}); } catch { /* Diagnostic only. */ }
         } catch (error) {
@@ -750,7 +757,7 @@ export async function readBlockTouchedStateKeys(
         let blockTouched: ReadonlySet<string>;
         try {
           blockTouched = processTouchedBlockActivity(
-            provider, number, uniswapV4PoolManager, header, assertOpen, resolver, mode, logs, traces, options?.skipDiagnostics === true,
+            provider, number, uniswapV4PoolManager, header, assertOpen, resolver, mode, logs, traces, options?.skipDiagnostics === true, options?.onCanonicalBlockLogs,
           );
           try { void Promise.resolve(ticket?.observeLogs(new Set(blockTouched))).catch(() => {}); } catch { /* Diagnostic only. */ }
         } catch (error) {
@@ -808,7 +815,7 @@ async function readTouchedBlock(
   }
   try {
     const touched = await readTouchedBlockActivity(provider, blockNumber, uniswapV4PoolManager,
-      pinned, assertOpen, resolver, mode, options?.skipDiagnostics === true);
+      pinned, assertOpen, resolver, mode, options?.skipDiagnostics === true, options?.onCanonicalBlockLogs);
     try { void Promise.resolve(ticket?.observeLogs(new Set(touched))).catch(() => {}); } catch { /* Diagnostic only. */ }
     return touched;
   } catch (error) {
@@ -861,10 +868,11 @@ async function readTouchedBlockActivity(
   resolver: BlockTouchedStateKeyResolver | undefined,
   mode: "trace" | "logs-shadow" | "logs",
   skipDiagnostics = false,
+  onCanonicalBlockLogs?: BlockTouchedReadOptions["onCanonicalBlockLogs"],
 ): Promise<ReadonlySet<string>> {
   const { logs, traces } = await fetchRawBlockActivity(provider, blockNumber, pinned, assertOpen, mode);
   return processTouchedBlockActivity(
-    provider, blockNumber, uniswapV4PoolManager, pinned, assertOpen, resolver, mode, logs, traces, skipDiagnostics,
+    provider, blockNumber, uniswapV4PoolManager, pinned, assertOpen, resolver, mode, logs, traces, skipDiagnostics, onCanonicalBlockLogs,
   );
 }
 
@@ -879,6 +887,7 @@ function processTouchedBlockActivity(
   logs: readonly BlockTouchedLog[],
   traces: unknown,
   skipDiagnostics: boolean,
+  onCanonicalBlockLogs?: BlockTouchedReadOptions["onCanonicalBlockLogs"],
 ): ReadonlySet<string> {
   // Keep hash-bound completed facts independently of the canonical range memo.
   // Invalidating a range must not erase the old branch needed to repair it.
@@ -1059,6 +1068,17 @@ function processTouchedBlockActivity(
     }
     while (retained.blocks.size > MAX_ACTIVITY_TRANSITIONS)
       retained.blocks.delete(retained.blocks.keys().next().value!);
+  }
+  if (pinned !== undefined && onCanonicalBlockLogs !== undefined) {
+    try {
+      onCanonicalBlockLogs({
+        blockNumber,
+        blockHash: pinned.hash,
+        logs,
+      });
+    } catch {
+      /* Non-authoritative observer never interrupts canonical block processing. */
+    }
   }
   measured?.seal(pinned?.passiveTouchedAddresses!==undefined);
   return touched;
