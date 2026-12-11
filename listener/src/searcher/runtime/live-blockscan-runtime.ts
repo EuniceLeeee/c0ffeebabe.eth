@@ -3485,8 +3485,12 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
   const blockScanSimRejects = new BlockScanSimRejectCache();
   /** In-process consumers of each complete pricing publication (e.g. the backrun
    * overlay). Listeners observe the published snapshot; they never alter it. */
-  const pricingListeners = new Set<(snapshot: BlockScanStateSnapshot) => void>();
-  const onPricingPublished = (listener: (snapshot: BlockScanStateSnapshot) => void): (() => void) => {
+  const pricingListeners = new Set<
+    (snapshot: BlockScanStateSnapshot, header?: BlockScanObservedHeader) => void
+  >();
+  const onPricingPublished = (
+    listener: (snapshot: BlockScanStateSnapshot, header?: BlockScanObservedHeader) => void,
+  ): (() => void) => {
     pricingListeners.add(listener);
     return () => pricingListeners.delete(listener);
   };
@@ -3495,6 +3499,28 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
   let deferredPriceWarmFreshRound = false;
   let priceWarmCompleted = false;
   const verifiedObservedHeaders = new Map<string, BlockScanObservedHeader>();
+  const rememberObservedHeader = (block: BlockScanObservedHeader): BlockScanObservedHeader => {
+    const hash = block.hash.toLowerCase();
+    const observed: BlockScanObservedHeader = Object.freeze({
+      number: block.number,
+      hash,
+      parentHash: block.parentHash.toLowerCase(),
+      transactionHashes: block.transactionHashes,
+      passiveTouchedAddresses: block.passiveTouchedAddresses,
+      timestamp: block.timestamp,
+      baseFeePerGas: block.baseFeePerGas,
+      gasUsed: block.gasUsed,
+      gasLimit: block.gasLimit,
+    });
+    verifiedObservedHeaders.delete(hash);
+    verifiedObservedHeaders.set(hash, observed);
+    while (verifiedObservedHeaders.size > 16) {
+      const oldest = verifiedObservedHeaders.keys().next().value;
+      if (oldest === undefined) break;
+      verifiedObservedHeaders.delete(oldest);
+    }
+    return observed;
+  };
   const startupExecutionPreflight = blockScanRethTransportScheduler
     ? createLiveStartupExecutionPreflight({
         rpcUrl,
@@ -3609,9 +3635,12 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
         if (!priceWarmOnly || priceWarmCompleted) {
           continuationWriter?.capture({ fromHotRecordPricing: true });
         }
+        const publishedHeader = verifiedObservedHeaders.get(
+          publication.snapshot.sourceBlockHash.toLowerCase(),
+        );
         for (const listener of pricingListeners) {
           try {
-            listener(publication.snapshot);
+            listener(publication.snapshot, publishedHeader);
           } catch (error) {
             console.warn(
               `[searcher/pricing-listener] listener failed: ` +
@@ -3796,24 +3825,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
               chainId: blockScanChainId,
             });
           }
-          const observed: BlockScanObservedHeader = Object.freeze({
-            number: block.number,
-            hash: block.hash.toLowerCase(),
-            parentHash: block.parentHash.toLowerCase(),
-            transactionHashes: block.transactionHashes,
-            passiveTouchedAddresses: block.passiveTouchedAddresses,
-            timestamp: block.timestamp,
-            baseFeePerGas: block.baseFeePerGas,
-            gasUsed: block.gasUsed,
-            gasLimit: block.gasLimit,
-          });
-          verifiedObservedHeaders.delete(observed.hash);
-          verifiedObservedHeaders.set(observed.hash, observed);
-          while (verifiedObservedHeaders.size > 16) {
-            const oldest = verifiedObservedHeaders.keys().next().value;
-            if (oldest === undefined) break;
-            verifiedObservedHeaders.delete(oldest);
-          }
+          const observed = rememberObservedHeader(block);
           input.onObservedBlockTimestamp?.(observed.timestamp);
           return observed;
         },
@@ -4344,7 +4356,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
       ),
     ).catch(activityReadFailed);
     check();
-    return parseBlockScanObservedHeader(raw, number, blockScanChainId);
+    return rememberObservedHeader(parseBlockScanObservedHeader(raw, number, blockScanChainId));
   };
   const requireStartupCoverage = <
     T extends { readonly passiveTouchedAddresses?: readonly string[] },
@@ -4489,12 +4501,14 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
         readCanonicalHeader: (n) => readStartupHeader(n, range),
         readHeaderByHash: async (hash) =>
           requireStartupCoverage(
-            await readBlockScanObservedHeader(
-              rpcUrl,
-              blockScanChainId,
-              hash,
-              range,
-            ).catch(activityReadFailed),
+            rememberObservedHeader(
+              await readBlockScanObservedHeader(
+                rpcUrl,
+                blockScanChainId,
+                hash,
+                range,
+              ).catch(activityReadFailed),
+            ),
           ),
         readTouched: (n, anchor, control) =>
           blockScanActivityProvider.withBlockActivity(
@@ -5379,6 +5393,8 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     updateReadyPackage,
     getRecordedDryRunSubmissions,
     onPricingPublished,
+    headerFor: (hash: string): BlockScanObservedHeader | undefined =>
+      verifiedObservedHeaders.get(hash.toLowerCase()),
     latestPricingSnapshot: () => currentRuntimeCoordinator.latestPricingSnapshot(),
     strictRuntimeRoot: () => strictRuntimeRoot,
     strictSessionFor,

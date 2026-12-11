@@ -3,6 +3,7 @@ import "../../adapters/index.js";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -78,7 +79,9 @@ import { sealSqlLiveInput } from "../sql-live-input-cli.js";
 import { resolveVerifiedTouchBindingsFromEnvOrReceipt } from "../sql-live-intake.js";
 import type { StrictProductionRuntimeSession } from "../strict-production-runtime-session.js";
 import { deriveEdgeTaxonomy } from "../strategy-taxonomy.js";
-import { loadHistoricalVictim } from "../runtime/backrun-victim-runtime.js";
+import { createBackrunVictimRuntime, loadHistoricalVictim } from "../runtime/backrun-victim-runtime.js";
+import type { BlockScanObservedHeader } from "../blockscan-observed-header.js";
+import { RethTransportScheduler } from "../reth-transport-scheduler.js";
 import { selectorAssetOfferKey } from "../venues/selector-execution-keys.js";
 import { compileSqlExecutionParamPlan } from "../venues/selector-native-execution-param-plan.js";
 import { selectorFundingInstanceKey } from "../venues/selector-native-funding-definition.js";
@@ -3131,5 +3134,149 @@ test("importReadyPackageToIsolatedDir auto-copies ../touch-bindings/edge-touch-b
     assert.equal(loadedFromEnv.sha256, writtenBindings.sha256);
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("createBackrunVictimRuntime applies pricing synchronously via headerFor/publication with zero extra RTT, and applies pricing even if fallback header read fails + recovers head on retry", async () => {
+  const hash100 = "0x" + "10".repeat(32);
+  const hash101 = "0x" + "11".repeat(32);
+  const hash102 = "0x" + "12".repeat(32);
+  const parent100 = "0x" + "09".repeat(32);
+
+  let headerAttempts = 0;
+  let block100ShouldFailFirst = true;
+  let block102AlwaysFail = false;
+
+  const srv = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { id: number; method: string; params: unknown[] };
+      res.setHeader("content-type", "application/json");
+      if (parsed.method === "eth_getBlockByHash") {
+        headerAttempts++;
+        const reqHash = String(parsed.params[0] ?? "").toLowerCase();
+        if (reqHash === hash100 && block100ShouldFailFirst) {
+          block100ShouldFailFirst = false;
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: parsed.id, error: { code: -32000, message: "header not found" } }));
+          return;
+        }
+        if (reqHash === hash102 && block102AlwaysFail) {
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: parsed.id, error: { code: -32000, message: "header unavailable" } }));
+          return;
+        }
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: parsed.id,
+            result: {
+              number: reqHash === hash100 ? "0x64" : "0x66",
+              hash: reqHash,
+              parentHash: parent100,
+              timestamp: "0x67000000",
+              baseFeePerGas: "0xbebc200", // 200_000_000n
+              gasLimit: "0x1c9c380",
+              gasUsed: "0xe4e1c0",
+            },
+          }),
+        );
+        return;
+      }
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: parsed.id, result: "0x" }));
+    });
+  });
+  await new Promise<void>((resolveListen) => srv.listen(0, "127.0.0.1", resolveListen));
+  srv.unref();
+  const { port } = srv.address() as { port: number };
+  const rpcUrl = `http://127.0.0.1:${port}`;
+
+  let backrunRuntime: Awaited<ReturnType<typeof createBackrunVictimRuntime>> | undefined;
+  try {
+    const items = makeBaseGraphItems().slice(0, 2);
+    const snap100 = testPublication(items, { number: 100, hash: hash100 });
+    const snap101 = testPublication(items, { number: 101, hash: hash101 });
+    const snap102 = testPublication(items, { number: 102, hash: hash102 });
+
+    const headerMap = new Map<string, BlockScanObservedHeader>();
+    const listeners = new Set<(s: BlockScanStateSnapshot, h?: BlockScanObservedHeader) => void>();
+    const logs: string[] = [];
+    const scheduler = new RethTransportScheduler({ capacity: 4, producerReserved: 1 });
+    const mockRuntime = {
+      sqlProducer: { trials: { ids: new Set<string>() }, flashTokens: [] as string[] },
+      rethTransportScheduler: scheduler,
+      enumerationMaxHops: 4,
+      latestPricingSnapshot: () => snap100,
+      onPricingPublished: (fn: (s: BlockScanStateSnapshot, h?: BlockScanObservedHeader) => void) => {
+        listeners.add(fn);
+        return () => listeners.delete(fn);
+      },
+      headerFor: (h: string) => headerMap.get(h.toLowerCase()),
+      strictRuntimeRoot: () => ({ resolveBlockTouchedStateKeys: () => [] }),
+      openStageBProbeSession: async () => ({
+        sessions: { sessionFor: () => undefined, prepareQuote: async () => {} },
+        close: async () => {},
+      }),
+      strictSessionFor: async () => ({
+        fundingChoices: () => [],
+        fundingLiquidityView: () => ({ borrowable: () => 0n, source: () => null }),
+      }),
+    } as unknown as Parameters<typeof createBackrunVictimRuntime>[0]["runtime"];
+    const mockProvider = { getCode: async () => "0x" } as unknown as ethers.JsonRpcProvider;
+
+    backrunRuntime = await createBackrunVictimRuntime({
+      runtime: mockRuntime,
+      provider: mockProvider,
+      rpcUrl,
+      executorAddress: EXECUTOR,
+      ownerAddress: OWNER,
+      dryRun: true,
+      log: (line) => logs.push(line),
+    });
+
+    // 1. Block 100 had no inline header and attempt #1 fails: pricing MUST already be applied,
+    //    and head becomes consistent with block 100 after the single retry succeeds.
+    assert.equal(backrunRuntime.graph.currentSourceBlock, 100, "pricing must apply immediately without waiting on header RPC");
+    assert.equal(backrunRuntime.graph.quotedEdgeCount, 2);
+    const readyHead = await backrunRuntime.ready();
+    await backrunRuntime.settled();
+    assert.equal(headerAttempts, 2, "fallback header read retries once on failure");
+    assert.equal(readyHead.number, 100);
+    assert.equal(readyHead.hash, hash100);
+    assert.equal(readyHead.baseFeePerGas, 200_000_000n);
+    assert.equal(backrunRuntime.currentHead()?.number, 100);
+
+    // 2. Block 101 carries header via headerFor/publication: ZERO extra header RPC RTT and atomic update!
+    const obs101: BlockScanObservedHeader = {
+      number: 101,
+      hash: hash101,
+      parentHash: hash100,
+      timestamp: 0x6700000c,
+      baseFeePerGas: 300_000_000n,
+      gasLimit: 30_000_000n,
+      gasUsed: 15_000_000n,
+      transactionHashes: [],
+    };
+    headerMap.set(hash101, obs101);
+    for (const fn of listeners) fn(snap101, obs101);
+    assert.equal(backrunRuntime.graph.currentSourceBlock, 101);
+    assert.equal(backrunRuntime.currentHead()?.number, 101);
+    assert.equal(backrunRuntime.currentHead()?.hash, hash101);
+    assert.equal(backrunRuntime.currentHead()?.baseFeePerGas, 300_000_000n);
+    assert.equal(headerAttempts, 2, "inline/cached header must perform zero extra RPCs");
+
+    // 3. Block 102 has no inline header and BOTH initial read and retry fail:
+    //    pricing MUST STILL be applied (never dropped!), head stays cleared until resolved.
+    block102AlwaysFail = true;
+    for (const fn of listeners) fn(snap102);
+    assert.equal(backrunRuntime.graph.currentSourceBlock, 102, "pricing must still apply even when header reads fail");
+    assert.equal(backrunRuntime.graph.quotedEdgeCount, 2);
+    await backrunRuntime.settled();
+    assert.equal(headerAttempts, 4, "must attempt once + one retry (2 calls)");
+    assert.equal(backrunRuntime.currentHead(), undefined);
+    assert(logs.some((l) => l.includes("header read failed after retry block=102")));
+  } finally {
+    await backrunRuntime?.shutdown();
+    srv.closeAllConnections?.();
+    await new Promise<void>((resolveClose) => srv.close(() => resolveClose()));
   }
 });
