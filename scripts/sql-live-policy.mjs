@@ -262,6 +262,7 @@ export class SqlPublications {
       );
     }
     this.transitions = new Map();
+    this.quarantinedSilentEdges = new Set();
     this.pendingReorg = false;
     this.recoveryFloor = null;
   }
@@ -305,8 +306,22 @@ export class SqlPublications {
         else this.indexed = v;
       }
     }
+    v = parse(line, '[searcher/sql-leg-disposition]');
+    if (v && v.reason === 'gate4-untrackable-silent-state') {
+      assert(
+        this.indexed &&
+          !this.intake &&
+          v.sourceBlock === this.pin.number &&
+          Array.isArray(v.sqlEdgeKeys),
+      );
+      for (const edgeKey of v.sqlEdgeKeys) {
+        assert(typeof edgeKey === 'string' && edgeKey.length > 0);
+        this.quarantinedSilentEdges.add(edgeKey);
+      }
+    }
     v = parse(line, '[searcher/sql-startup-intake]');
     if (v) {
+      const quarantined = this.quarantinedSilentEdges.size;
       assert(
         this.indexed &&
           !this.intake &&
@@ -316,9 +331,10 @@ export class SqlPublications {
           count(v.sourceBound) &&
           count(v.candidateDirections) &&
           v.sourceBound + v.candidateDirections > 0 &&
-          v.candidateDirections === this.indexed.candidateDirections &&
+          v.sourceBound + v.candidateDirections === this.indexed.candidateDirections - quarantined &&
           count(v.unavailable) &&
-          v.unavailable === this.indexed.unavailable,
+          v.unavailable === this.indexed.unavailable + quarantined &&
+          v.sourceBound + v.candidateDirections + v.unavailable === v.rows,
       );
       this.intake = v;
     }

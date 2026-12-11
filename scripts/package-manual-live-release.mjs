@@ -50,7 +50,7 @@ import {
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(__dirname, '..');
-const DEFAULT_BASE_RELEASE = '/opt/mev-cloud/manual-live/releases/jsonall-contlive-3000-fresh-20261204-r2';
+const DEFAULT_NODE_BIN = '/opt/mev-cloud/node-v26.0.0-linux-x64/bin/node';
 const RELEASES_ROOT = '/opt/mev-cloud/manual-live/releases';
 const CURRENT_LINK = '/opt/mev-cloud/manual-live/current';
 const BACKUP_NOTE = '/opt/mev-cloud/manual-live/current.prev-20261208.txt';
@@ -90,457 +90,6 @@ function copyTreeFiltered(src, dst) {
     mkdirSync(dirname(dst), { recursive: true, mode: 0o700 });
     copyFileSync(src, dst);
   }
-}
-
-function replaceExact(src, target, replacement, label) {
-  assert(src.includes(target), `launcher template missing expected segment: ${label}`);
-  return src.replace(target, replacement);
-}
-
-function buildCompatibleBoundedLauncherSource(baseReleaseDir) {
-  let launcherSource = readFileSync(join(baseReleaseDir, 'bounded-live-launcher.mjs'), 'utf8').replace(
-    /\r\n/g,
-    '\n',
-  );
-
-  launcherSource = replaceExact(
-    launcherSource,
-    `import { appendFileSync, chmodSync, closeSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync,
-  openSync, fsyncSync, readFileSync, readlinkSync, readdirSync, readSync, realpathSync, renameSync,
-  statfsSync, unlinkSync, writeFileSync } from 'node:fs';`,
-    `import { appendFileSync, chmodSync, closeSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync,
-  openSync, readFileSync, readlinkSync, readdirSync, readSync, realpathSync, renameSync,
-  rmSync, statfsSync, unlinkSync, writeFileSync } from 'node:fs';`,
-    'fs-imports',
-  );
-
-  launcherSource = replaceExact(
-    launcherSource,
-    `import {RELEASE, BLOCKS, PROFIT_MODE, STARTUP_MS, FORMAL_MS, IDLE_MS, SqlPublications,
-  assertTaskProfile, verifySql, verifyAcceptedFamilies, configFor} from './sql-live-policy.mjs';`,
-    `import {RELEASE, CONTINUATION_DIR, BLOCKS, PROFIT_MODE, STARTUP_MS, FORMAL_MS, IDLE_MS, SqlPublications,
-  assertTaskProfile, verifySql, verifyAcceptedFamilies, configFor, handoffFor,
-  inspectLiveContinuationJournal, seedBindingsCacheFromContinuation} from './sql-live-policy.mjs';`,
-    'policy-imports',
-  );
-
-  launcherSource = replaceExact(
-    launcherSource,
-    `const claimFile=runs=>join(runs,\`.\${basename(RELEASE)}.once.json\`);
-export function claimOneRun(runs,request){
-  const p=claimFile(runs);const fd=openSync(p,'wx',0o600);
-  try{writeFileSync(fd,JSON.stringify(request)+'\\n');fsyncSync(fd);}finally{closeSync(fd);}
-  const d=openSync(runs,'r');try{fsyncSync(d);}finally{closeSync(d);}
-}`,
-    `// Multi-run cross-live continuation enabled: sequential operator runs share CONTINUATION_DIR while concurrency stays hard-blocked.`,
-    'remove-claim-helper',
-  );
-
-  launcherSource = replaceExact(
-    launcherSource,
-    `export function parseArguments(args) {
-  let mode = 'check', blocks = BLOCKS, profile = DEFAULT_PROFILE, run, releasePin;
-  const seen = new Set();
-  for (let i = 0; i < args.length; i++) {
-    const key = args[i];
-    assert(!seen.has(key), 'duplicate option'); seen.add(key);
-    if (['--check', '--broadcast', '--status', '--stop', '--supervise'].includes(key)) {
-      assert(mode === 'check' && !seen.has('mode'), 'one mode only');
-      seen.add('mode'); mode = key.slice(2);
-    } else if (key === '--blocks') {
-      assert(/^[1-9][0-9]*$/.test(args[i + 1] ?? ''), 'invalid block limit');
-      blocks = Number(args[++i]);
-    } else if (key === '--release-sha256') releasePin = args[++i];
-    else if (key === '--profile') profile = args[++i];
-    else if (key === '--run') run = args[++i];
-    else throw new Error('unknown option');
-  }
-  assert.equal(blocks, BLOCKS, 'only the sealed 3000 source-height window is authorized');
-  assert.equal(profile, DEFAULT_PROFILE);
-  if (mode !== 'supervise') assert(/^[a-f0-9]{64}$/.test(releasePin ?? ''), 'explicit release pin required');
-  assert(mode === 'supervise' ? typeof run === 'string' && isAbsolute(run) : run === undefined, 'invalid run option');
-  return { mode, blocks, profile, run, releasePin };
-}`,
-    `export function parseArguments(args) {
-  let mode = 'check', blocks = BLOCKS, profile = DEFAULT_PROFILE, run, releasePin, resumePrices;
-  const seen = new Set();
-  for (let i = 0; i < args.length; i++) {
-    const key = args[i];
-    assert(!seen.has(key), 'duplicate option'); seen.add(key);
-    if (['--check', '--broadcast', '--status', '--stop', '--supervise'].includes(key)) {
-      assert(mode === 'check' && !seen.has('mode'), 'one mode only');
-      seen.add('mode'); mode = key.slice(2);
-    } else if (key === '--blocks') {
-      assert(/^[1-9][0-9]*$/.test(args[i + 1] ?? ''), 'invalid block limit');
-      blocks = Number(args[++i]);
-    } else if (key === '--release-sha256') {
-      releasePin = args[++i];
-      assert(/^[a-f0-9]{64}$/.test(releasePin ?? ''), 'invalid release pin');
-    } else if (key === '--resume-prices') {
-      resumePrices = args[++i];
-      assert(resumePrices === '0' || resumePrices === '1', '--resume-prices must be 0 or 1');
-    } else if (key === '--profit-mode') {
-      const val = args[++i];
-      assert.equal(val, PROFIT_MODE, 'only positive-ev is authorized on this sealed release');
-    } else if (key === '--catchup-source') {
-      const val = args[++i];
-      assert.equal(val, 'rpc', 'BIGQUERY_PROHIBITED: only rpc catchup source is allowed');
-    } else if (key === '--profile') profile = args[++i];
-    else if (key === '--run') run = args[++i];
-    else throw new Error('unknown option');
-  }
-  assert(Number.isSafeInteger(blocks) && blocks >= 1 && blocks <= BLOCKS, 'block limit must be 1..3000');
-  assert.equal(profile, DEFAULT_PROFILE);
-  assert(resumePrices === undefined || ['check', 'broadcast'].includes(mode), 'resume-prices is a start/check option');
-  assert(mode === 'supervise' ? typeof run === 'string' && isAbsolute(run) : run === undefined, 'invalid run option');
-  return { mode, blocks, profile, run, releasePin, resumePrices };
-}`,
-    'parseArguments',
-  );
-
-  launcherSource = replaceExact(
-    launcherSource,
-    `export function makeRunConfig(profile, run, release){return configFor(profile,run,release);}
-
-export class RunWindow {
-  constructor({ runId, profile, blocks, balance, now, profitMode, ready, pin }) {
-    assert.equal(blocks, BLOCKS); assert.equal(profitMode, PROFIT_MODE);
-    assert(balance > 2n * RESERVE && balance <= MAX_WALLET, 'wallet outside bounded range');
-    this.blocks = blocks; this.first = null; this.last = null;
-    this.evidence = new SqlPublications(now, ready, pin);`,
-    `export function resolveResumePrices(release, requestedResumePrices) {
-  if (requestedResumePrices !== undefined) {
-    assert(requestedResumePrices === '0' || requestedResumePrices === '1', '--resume-prices must be 0 or 1');
-    if (release.priceSource === 'native-fresh') {
-      assert.equal(requestedResumePrices, '0', 'native-fresh release requires --resume-prices 0');
-    }
-    return requestedResumePrices;
-  }
-  return release.priceSource === 'continuation-handoff' ? '1' : '0';
-}
-
-export function makeRunConfig(profile, run, release, options = {}) {
-  return configFor(profile, run, release, options);
-}
-
-export class RunWindow {
-  constructor({ runId, profile, blocks, balance, now, profitMode, ready, pin, resumePrices = '0', handoff = null, expectedTip = null }) {
-    assert(Number.isSafeInteger(blocks) && blocks >= 1 && blocks <= BLOCKS); assert.equal(profitMode, PROFIT_MODE);
-    assert(balance > 2n * RESERVE && balance <= MAX_WALLET, 'wallet outside bounded range');
-    this.blocks = blocks; this.first = null; this.last = null;
-    this.evidence = new SqlPublications(now, ready, pin, { resumePrices, handoff, expectedTip });`,
-    'RunWindow-constructor',
-  );
-
-  launcherSource = replaceExact(
-    launcherSource,
-    `  assert(!Object.hasOwn(release,'verifiedFreshTable'));
-  assert(!Object.hasOwn(release,'signedlessFreshTable'),'Ready24 always starts without a prebuilt price table');
-  return release;`,
-    `  assert(!Object.hasOwn(release,'verifiedFreshTable'));
-  const verifiedFreshTable = handoffFor(release, shaFile);
-  if (release.priceSource === 'continuation-handoff') {
-    assert.equal(checks.continuationHandoffVerified, true, 'required release check: continuationHandoffVerified');
-    assert(verifiedFreshTable, 'sealed continuation handoff table is required');
-  } else {
-    assert(!Object.hasOwn(release,'signedlessFreshTable'),'native-fresh release cannot carry a prebuilt price table');
-  }
-  return { ...release, verifiedFreshTable };`,
-    'verifyRelease-handoff',
-  );
-
-  launcherSource = replaceExact(
-    launcherSource,
-    `async function inspector(profile, release) {
-  privateRegular(profile.rpcFile);
-  const endpoint = json(profile.rpcFile).MAINNET_RPC_URL;
-  assert(typeof endpoint === 'string' && endpoint.length > 0);
-  const ethers = await import(pathToFileURL(join(profile.release, 'runtime/listener/node_modules/ethers/lib.esm/index.js')).href);
-  const req = new ethers.FetchRequest(endpoint); req.timeout = 20000;
-  const provider = new ethers.JsonRpcProvider(req);
-  try {
-    assert.equal(BigInt(await provider.send('eth_chainId', [])), 1n);
-    const head = await provider.getBlock('latest'); assert(head?.hash);
-    const readiness = await verifyAcceptedFamilies(head.number);
-    const a = json(join(RELEASE, 'acceptance/activation.json'));
-    assert(head.number >= a.discoveryToBlock, 'startup pin is ahead of the head');
-    const anchors = new Map([[release.ready24.toBlock, release.ready24.cutoffHash]]);
-    if (anchors.has(a.discoveryToBlock)) assert.equal(anchors.get(a.discoveryToBlock), a.discoveryHash);
-    anchors.set(a.discoveryToBlock, a.discoveryHash);
-    for (const [number, expected] of anchors) {
-      const historical = await provider.getBlock(number);
-      assert.equal(historical?.hash, expected, 'startup/SQL anchor is not canonical');
-    }
-    const pin = { blockHash: head.hash, requireCanonical: true };
-    const [code, owner, balance] = await Promise.all([
-      provider.send('eth_getCode', [profile.executor, pin]),
-      provider.send('eth_call', [{ to: profile.executor, data: '0x8da5cb5b' }, pin]),
-      provider.send('eth_getBalance', [profile.wallet, pin]),
-    ]);
-    assert.equal(ethers.keccak256(code), profile.executorCodeHash, 'deployed executor changed');
-    assert.equal(ethers.AbiCoder.defaultAbiCoder().decode(['address'], owner)[0].toLowerCase(), profile.wallet.toLowerCase(), 'owner mismatch');
-    assert(BigInt(balance) > 2n * RESERVE && BigInt(balance) <= MAX_WALLET, 'wallet outside bounded range');
-    return {provider,endpoint,ethers,balance:BigInt(balance),head:head.number,readiness,
-      startupPin:{number:a.discoveryToBlock,hash:a.discoveryHash}};`,
-    `async function inspector(profile, release, resumePrices = '0') {
-  privateRegular(profile.rpcFile);
-  const endpoint = json(profile.rpcFile).MAINNET_RPC_URL;
-  assert(typeof endpoint === 'string' && endpoint.length > 0);
-  const ethers = await import(pathToFileURL(join(profile.release, 'runtime/listener/node_modules/ethers/lib.esm/index.js')).href);
-  const req = new ethers.FetchRequest(endpoint); req.timeout = 20000;
-  const provider = new ethers.JsonRpcProvider(req);
-  try {
-    assert.equal(BigInt(await provider.send('eth_chainId', [])), 1n);
-    const head = await provider.getBlock('latest'); assert(head?.hash);
-    const readiness = await verifyAcceptedFamilies(head.number);
-    const a = json(join(RELEASE, 'acceptance/activation.json'));
-    assert(head.number >= a.discoveryToBlock, 'startup pin is ahead of the head');
-    const anchors = new Map([[release.ready24.toBlock, release.ready24.cutoffHash]]);
-    if (anchors.has(a.discoveryToBlock)) assert.equal(anchors.get(a.discoveryToBlock), a.discoveryHash);
-    anchors.set(a.discoveryToBlock, a.discoveryHash);
-    if (release.verifiedFreshTable) {
-      for (const anchor of [release.verifiedFreshTable.binding, release.verifiedFreshTable.raw, release.verifiedFreshTable.price]) {
-        assert(head.number >= anchor.number, 'handoff anchor is ahead of the head');
-        if (anchors.has(anchor.number)) assert.equal(anchors.get(anchor.number).toLowerCase(), anchor.hash.toLowerCase());
-        anchors.set(anchor.number, anchor.hash.toLowerCase());
-      }
-    }
-    for (const [number, expected] of anchors) {
-      const historical = await provider.getBlock(number);
-      assert.equal(historical?.hash?.toLowerCase(), expected.toLowerCase(), 'startup/SQL anchor is not canonical at ' + number);
-    }
-    let journal = null;
-    if (resumePrices === '1' && release.verifiedFreshTable) {
-      journal = inspectLiveContinuationJournal(CONTINUATION_DIR, release.verifiedFreshTable);
-      if (journal.status === 'ready') {
-        assert(head.number >= journal.tip.number, 'continuation journal tip is ahead of the head');
-        const tipBlk = await provider.getBlock(journal.tip.number);
-        assert.equal(tipBlk?.hash?.toLowerCase(), journal.tip.hash.toLowerCase(), 'continuation journal tip reorged at ' + journal.tip.number);
-      }
-    }
-    const pin = { blockHash: head.hash, requireCanonical: true };
-    const [code, owner, balance] = await Promise.all([
-      provider.send('eth_getCode', [profile.executor, pin]),
-      provider.send('eth_call', [{ to: profile.executor, data: '0x8da5cb5b' }, pin]),
-      provider.send('eth_getBalance', [profile.wallet, pin]),
-    ]);
-    assert.equal(ethers.keccak256(code), profile.executorCodeHash, 'deployed executor changed');
-    assert(code.toLowerCase().includes('${PRODUCTION_BOTVM_NATIVE_SWEEP_MAGIC_HEX}'), 'deployed executor missing BotVM v2/v3 native 0x10 sweep');
-    assert(code.toLowerCase().includes('${PRODUCTION_BOTVM_V3_FAST_OPCODES_MAGIC_HEX}'), 'deployed executor missing BotVM v3 0x11/0x12 fast opcodes');
-    assert.equal(ethers.AbiCoder.defaultAbiCoder().decode(['address'], owner)[0].toLowerCase(), profile.wallet.toLowerCase(), 'owner mismatch');
-    assert(BigInt(balance) > 2n * RESERVE && BigInt(balance) <= MAX_WALLET, 'wallet outside bounded range');
-    return {provider,endpoint,ethers,balance:BigInt(balance),head:head.number,readiness,journal,
-      startupPin:{number:a.discoveryToBlock,hash:a.discoveryHash}};`,
-    'inspector',
-  );
-
-  launcherSource = replaceExact(
-    launcherSource,
-    `  makeRunConfig(profile,join(profile.runs,'preflight'),release);
-  assertNoSearcher(); assert(!existsSync(MARKER), 'existing live marker: review active owner first');
-  const check = await inspector(profile, release);`,
-    `  const resumePrices = resolveResumePrices(release, options.resumePrices);
-  makeRunConfig(profile,join(profile.runs,'preflight'),release,{resumePrices});
-  assertNoSearcher(); assert(!existsSync(MARKER), 'existing live marker: review active owner first');
-  const check = await inspector(profile, release, resumePrices);`,
-    'start-preflight',
-  );
-
-  launcherSource = replaceExact(
-    launcherSource,
-    `    claimOneRun(profile.runs,{runId,releaseSha256:profile.releaseSha256,userInitiated:true,blocks:BLOCKS});
-    const credential = '/run/' + runId + '.credential.json';
-    exclusiveJson(credential, { OWNER_PRIVATE_KEY: key });
-    try {
-      exclusiveJson(join(run, 'request.json'), { schemaVersion: 1, runId, profilePath: options.profile,
-        profileSha256: sha(readFileSync(options.profile)), releaseSha256: profile.releaseSha256,
-        blocks: BLOCKS, profitMode:PROFIT_MODE, inputSha256:release.ready24.inputSha256,
-        catchupSource:'rpc',
-        credentialName: 'owner', userInitiated: true, requestedAt: new Date().toISOString() });
-      exclusiveJson(join(run, 'config.json'), makeRunConfig(profile,run,release));`,
-    `    const credential = '/run/' + runId + '.credential.json';
-    exclusiveJson(credential, { OWNER_PRIVATE_KEY: key });
-    try {
-      exclusiveJson(join(run, 'request.json'), { schemaVersion: 1, runId, profilePath: options.profile,
-        profileSha256: sha(readFileSync(options.profile)), releaseSha256: profile.releaseSha256,
-        blocks: options.blocks, resumePrices, profitMode:PROFIT_MODE, inputSha256:release.ready24.inputSha256,
-        catchupSource:'rpc',
-        credentialName: 'owner', userInitiated: true, requestedAt: new Date().toISOString() });
-      exclusiveJson(join(run, 'config.json'), makeRunConfig(profile,run,release,{resumePrices}));`,
-    'start-request',
-  );
-
-  launcherSource = replaceExact(
-    launcherSource,
-    `      console.log(JSON.stringify({ requested: true, unit: UNIT, run, blocks: options.blocks, automaticRestart: false }));`,
-    `      console.log(JSON.stringify({ requested: true, unit: UNIT, run, blocks: options.blocks, resumePrices, automaticRestart: false }));`,
-    'start-requested-log',
-  );
-
-  launcherSource = replaceExact(
-    launcherSource,
-    `  assert.equal(request.userInitiated,true);assert.equal(request.blocks,BLOCKS);assert.equal(request.profitMode,PROFIT_MODE);assert.equal(request.catchupSource,'rpc');assert.equal(request.inputSha256,release.ready24.inputSha256);
-  privateRegular(claimFile(profile.runs));assert.deepEqual(json(claimFile(profile.runs)),{runId:request.runId,releaseSha256:profile.releaseSha256,userInitiated:true,blocks:BLOCKS});`,
-    `  const resumePrices = resolveResumePrices(release, request.resumePrices);
-  assert(request.resumePrices === undefined || request.resumePrices === resumePrices, 'resumePrices mismatch');
-  assert.equal(request.userInitiated,true);assert(Number.isSafeInteger(request.blocks)&&request.blocks>=1&&request.blocks<=BLOCKS);assert.equal(request.profitMode,PROFIT_MODE);assert.equal(request.catchupSource,'rpc');assert.equal(request.inputSha256,release.ready24.inputSha256);`,
-    'supervise-request-validation',
-  );
-
-  launcherSource = replaceExact(
-    launcherSource,
-    `  try {
-    const config = makeRunConfig(profile,run,release);
-    assert.deepEqual(config, json(join(run, 'config.json')));
-    assert(!existsSync(config.SEARCHER_CREDIT_LIVE_MARKER_PATH));
-    verifySql(release,shaFile);
-    privateRegular(profile.rpcFile);
-    fd = openSync(join(run, 'live.log'), 'wx', 0o600);
-    assert(!existsSync(config.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR),'new run must have an empty price journal');
-    record('sql-intake',{path:config.SEARCHER_SQL_LIVE_INPUT_PATH,sha256:config.SEARCHER_SQL_LIVE_INPUT_SHA256,mode:'native-fresh',receipt:null});
-    check = await inspector(profile, release);
-    const credentialDirectory = process.env.CREDENTIALS_DIRECTORY;
-    assert.equal(credentialDirectory, '/run/credentials/' + UNIT);
-    const credential = join(credentialDirectory, request.credentialName);
-    privateRegular(credential);
-    const secret = json(credential).OWNER_PRIVATE_KEY;
-    assert.equal(new check.ethers.Wallet(secret).address.toLowerCase(), profile.wallet.toLowerCase());
-    verifySql(release,shaFile);
-    assert(!stopping, 'stopped during preflight');
-    const now = Date.now();
-    window = new RunWindow({ runId: request.runId, profile, blocks: request.blocks, balance: check.balance, now,
-      profitMode: config.SEARCHER_BLOCKSCAN_PROFIT_MODE, ready: release.ready24, pin: check.startupPin });
-    exclusiveJson(permitPath, window.permit);
-    armPermitExpiry();
-    markerContent = JSON.stringify({ runId: request.runId, permitPath });
-    writeFileSync(MARKER, markerContent, { flag: 'wx', mode: 0o600 });
-    record('run-contract', { schemaVersion: 1, runId: request.runId, broadcast: true, signing: true,
-      userInitiated: true, blockLimit: request.blocks, maxWallMs: WALL_MS, wallet: profile.wallet,
-      executor: profile.executor, config, baselineBalanceWei: check.balance.toString(),
-      minimumBalanceWei: window.permit.minimumBalanceWei, releaseSha256: profile.releaseSha256,
-      sourceBundleSha256:release.sourceBundleSha256,ready24:release.ready24,priceSource:'native-fresh',receipt:null,`,
-    `  try {
-    const config = makeRunConfig(profile,run,release,{resumePrices});
-    assert.deepEqual(config, json(join(run, 'config.json')));
-    assert(!existsSync(config.SEARCHER_CREDIT_LIVE_MARKER_PATH));
-    verifySql(release,shaFile);
-    privateRegular(profile.rpcFile);
-    fd = openSync(join(run, 'live.log'), 'wx', 0o600);
-    if (resumePrices === '1') {
-      assert(release.verifiedFreshTable, 'resumed continuation requires verifiedFreshTable');
-      let journal = inspectLiveContinuationJournal(
-        config.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR,
-        release.verifiedFreshTable,
-      );
-      if (journal.status === 'needs-seed') {
-        rmSync(config.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR, { recursive: true, force: true });
-        mkdirSync(config.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR, { recursive: true, mode: 0o700 });
-        for (const { file, sha256 } of release.verifiedFreshTable.files) {
-          const dest = join(config.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR, file);
-          copyFileSync(join(profile.release, 'price-handoff', file), dest, constants.COPYFILE_EXCL);
-          chmodSync(dest, 0o600);
-          privateRegular(dest);
-          assert.equal(shaFile(dest), sha256, 'copied continuation table changed: ' + file);
-        }
-        journal = inspectLiveContinuationJournal(
-          config.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR,
-          release.verifiedFreshTable,
-        );
-        assert.equal(journal.status, 'ready', 'seeded continuation journal must be ready');
-      }
-      seedBindingsCacheFromContinuation(
-        config.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR,
-        config.SEARCHER_PROGRAM_BINDINGS_CACHE_FILE,
-      );
-    } else if (release.priceSource === 'native-fresh') {
-      assert(!existsSync(config.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR),'new run must have an empty price journal');
-    }
-    check = await inspector(profile, release, resumePrices);
-    record('sql-intake',{path:config.SEARCHER_SQL_LIVE_INPUT_PATH,sha256:config.SEARCHER_SQL_LIVE_INPUT_SHA256,mode:resumePrices==='1'?'continuation-handoff':'native-fresh',resumePrices,journalHeadSequence:check.journal?.headSequence??0,expectedTip:check.journal?.tip??null,receipt:release.signedlessFreshTable??null});
-    const credentialDirectory = process.env.CREDENTIALS_DIRECTORY;
-    assert.equal(credentialDirectory, '/run/credentials/' + UNIT);
-    const credential = join(credentialDirectory, request.credentialName);
-    privateRegular(credential);
-    const secret = json(credential).OWNER_PRIVATE_KEY;
-    assert.equal(new check.ethers.Wallet(secret).address.toLowerCase(), profile.wallet.toLowerCase());
-    verifySql(release,shaFile);
-    assert(!stopping, 'stopped during preflight');
-    const now = Date.now();
-    window = new RunWindow({ runId: request.runId, profile, blocks: request.blocks, balance: check.balance, now,
-      profitMode: config.SEARCHER_BLOCKSCAN_PROFIT_MODE, ready: release.ready24, pin: check.startupPin,
-      resumePrices, handoff: release.verifiedFreshTable, expectedTip: check.journal?.tip ?? null });
-    exclusiveJson(permitPath, window.permit);
-    armPermitExpiry();
-    markerContent = JSON.stringify({ runId: request.runId, permitPath });
-    writeFileSync(MARKER, markerContent, { flag: 'wx', mode: 0o600 });
-    record('run-contract', { schemaVersion: 1, runId: request.runId, broadcast: true, signing: true,
-      userInitiated: true, blockLimit: request.blocks, maxWallMs: WALL_MS, wallet: profile.wallet,
-      executor: profile.executor, config, baselineBalanceWei: check.balance.toString(),
-      minimumBalanceWei: window.permit.minimumBalanceWei, releaseSha256: profile.releaseSha256,
-      sourceBundleSha256:release.sourceBundleSha256,ready24:release.ready24,priceSource:resumePrices==='1'?'continuation-handoff':'native-fresh',resumePrices,receipt:release.signedlessFreshTable??null,`,
-    'supervise-setup',
-  );
-
-  launcherSource = replaceExact(
-    launcherSource,
-    `    assert.equal(p.releaseSha256, options.releasePin);`,
-    `    if (options.releasePin !== undefined) assert.equal(p.releaseSha256, options.releasePin);`,
-    'stop-release-pin',
-  );
-
-  launcherSource = replaceExact(
-    launcherSource,
-    `  if (options.mode !== 'supervise') assert.equal(profile.releaseSha256, options.releasePin);
-  const release = verifyRelease(profile, options.mode !== 'broadcast');
-  assert.equal(realpathSync(process.argv[1]), join(profile.release, 'bounded-live-launcher.mjs'), 'entry point differs from configured release');
-  if (options.mode === 'supervise') return supervise(options, profile, release);
-  assert(!existsSync(claimFile(profile.runs)),'this fixed release has already consumed its only operator start');
-  assertNoSearcher(); assert(!existsSync(MARKER), 'existing live marker');
-  if (options.mode === 'broadcast') return start(options, profile, release);
-  assert.equal(profile.runs, MANUAL_RUNS);
-  makeRunConfig(profile,join(profile.runs,'preflight'),release);
-  const cleanup = cleanupOldRunLogs(profile.runs);
-  const check = await inspector(profile, release);
-  try { console.log(JSON.stringify({ checkOnly:true,signing:false,broadcast:false,head:check.head,preflightPart:'ready24-bounded-operator',launchReady:true,
-    blocks: options.blocks, walletBalanceWei: check.balance.toString(), release: profile.release,
-    profitMode:PROFIT_MODE,catchupSource:'rpc',bribeBasis:'positive-ev-after-gas-only',
-    bribeBps: 9900, bribeGasBasis: 'measured-gas', gasLimitBufferBps: 3000,
-    nodeHeapMiB: 11264, serviceMemoryMaxGiB: 13,
-    ready24:release.ready24,releaseSha256:profile.releaseSha256,sourceBundleSha256:release.sourceBundleSha256,
-    priceSource:'native-fresh',receipt:null,startupLimitSeconds:STARTUP_MS/1000,formalLimitSeconds:FORMAL_MS/1000,
-    idleLimitSeconds:IDLE_MS/1000,automaticRestart:false,referenceWethInput:'0.02',rpcTransportMaxConcurrency:44,
-    maxCandidates:100,refineCandidates:512,maxPrefixDrawdownBps:100,
-    activeSelectors:check.readiness.activeCount,acceptanceAnchor:check.readiness.tableAnchorBlock,`,
-    `  if (options.mode !== 'supervise' && options.releasePin !== undefined) assert.equal(profile.releaseSha256, options.releasePin);
-  const release = verifyRelease(profile, options.mode !== 'broadcast');
-  assert.equal(realpathSync(process.argv[1]), join(profile.release, 'bounded-live-launcher.mjs'), 'entry point differs from configured release');
-  if (options.mode === 'supervise') return supervise(options, profile, release);
-  assertNoSearcher(); assert(!existsSync(MARKER), 'existing live marker');
-  if (options.mode === 'broadcast') return start(options, profile, release);
-  assert.equal(profile.runs, MANUAL_RUNS);
-  const resumePrices = resolveResumePrices(release, options.resumePrices);
-  const preflightCfg = makeRunConfig(profile,join(profile.runs,'preflight'),release,{resumePrices});
-  const cleanup = cleanupOldRunLogs(profile.runs);
-  const check = await inspector(profile, release, resumePrices);
-  try { console.log(JSON.stringify({ checkOnly:true,signing:false,broadcast:false,head:check.head,preflightPart:'ready24-bounded-operator',launchReady:true,
-    blocks: options.blocks, walletBalanceWei: check.balance.toString(), release: profile.release,
-    executor: profile.executor, executorCodeHash: profile.executorCodeHash,
-    botvmRawEntry: true, bribeMode: 'coinbase-transfer', nativeCoinbaseSweep: true,
-    profitMode:PROFIT_MODE,catchupSource:'rpc',bribeBasis:'positive-ev-after-gas-only',
-    bribeBps: 9900, bribeGasBasis: 'measured-gas', gasLimitBufferBps: 3000,
-    nodeHeapMiB: 11264, serviceMemoryMaxGiB: 13,
-    ready24:release.ready24,releaseSha256:profile.releaseSha256,sourceBundleSha256:release.sourceBundleSha256,
-    priceSource:release.priceSource,resumePrices,continuationDir:preflightCfg.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR,
-    restoredSourceBlock:resumePrices==='1'?check.journal?.tip?.number??null:null,
-    journalStatus:check.journal?.status??null,journalHeadSequence:check.journal?.headSequence??null,
-    receipt:release.signedlessFreshTable??null,startupLimitSeconds:STARTUP_MS/1000,formalLimitSeconds:FORMAL_MS/1000,
-    idleLimitSeconds:IDLE_MS/1000,automaticRestart:false,referenceWethInput:'0.02',rpcTransportMaxConcurrency:60,
-    rustEnumeration:true,maxCandidates:256,solverTopKAfterP:32,earlySubmit:true,refineCandidates:512,maxPrefixDrawdownBps:100,
-    activeSelectors:check.readiness.activeCount,acceptanceAnchor:check.readiness.tableAnchorBlock,`,
-    'main-check',
-  );
-
-  return launcherSource;
 }
 
 function buildFreshBoundaryTestSource(discoveryToBlock, sqlRows) {
@@ -592,9 +141,14 @@ test('sql-live-policy imports production-startup-package directly and enforces b
   assert.equal(parseArguments(['--check','--blocks','2500']).blocks, 2500);
   assert.equal(parseArguments(['--check','--blocks','500','--catchup-source','rpc','--profit-mode','positive-ev','--resume-prices','0']).blocks, 500);
   assert.equal(parseArguments(['--check','--resume-prices','1']).resumePrices, '1');
-  for(const x of [['--blocks','0'],['--blocks','3001'],['--resume-prices','2'],['--profit-mode','positive-gross-profit'],['--catchup-source','bigquery'],['--release-sha256','bad']]){
+  assert.equal(parseArguments(['--check','--strategy','backrun']).strategy, 'backrun');
+  assert.equal(parseArguments(['--broadcast','--blocks','500','--strategy','blockscan']).strategy, 'blockscan');
+  for(const x of [['--blocks','0'],['--blocks','3001'],['--resume-prices','2'],['--profit-mode','positive-gross-profit'],['--catchup-source','bigquery'],['--release-sha256','bad'],['--strategy','ofa'],['--status','--strategy','backrun']]){
     assert.throws(()=>parseArguments(x));
   }
+  const backrunWin = new RunWindow({runId:'backrun-fixture',profile,blocks:100,balance:2_000_000_000_000_000n,now:start,profitMode:PROFIT_MODE,ready,pin,strategy:'backrun'});
+  assert.equal(backrunWin.permit.mode, 'backrun');
+  assert.equal(create().permit.mode, 'standalone');
   assert.equal(EXECUTOR, PRODUCTION_BOTVM_ADDRESS.toLowerCase());
   assert.equal(CODE, PRODUCTION_BOTVM_CODE_HASH.toLowerCase());
   assert.deepEqual(settings, buildSealedLiveSettings());
@@ -719,6 +273,26 @@ test('serialized lazy intake event from sealed release does not trip observer', 
   assert.equal(win.observe(lines[1],start+5),null);
   assert.throws(() => win.observe(lines[1].replace(String(candidateDirections),String(candidateDirections-1)),start+5));
   assert.equal(win.permit.status,'pending');
+
+  // Gate-4 TouchBindings quarantine of silent-state edges must reconcile cleanly while unexplained drops still fail closed.
+  const winQ = new RunWindow({runId:'live-gate4-quarantine-regression',profile,blocks:BLOCKS,
+    balance:2_000_000_000_000_000n,now:start,profitMode:PROFIT_MODE,ready:{rows},pin:{number:sourceBlock,hash:hash('a')}});
+  feed(winQ, [
+    '[searcher/live] mode=live-submit',
+    prefix('sql-source-index',{sourceBlock,rows,processed:rows,candidateDirections,unavailable,identityReads:0}),
+    prefix('sql-leg-disposition',{sourceBlock,reason:'gate4-untrackable-silent-state',sqlEdgeKeys:['e1','e2']}),
+    prefix('sql-startup-intake',{sourceBlock,rows,sourceBound:0,candidateDirections:candidateDirections-2,unavailable:unavailable+2,identityMode:'source-lazy-on-quote'}),
+    '[searcher/live] SQL input dispositions: ' + JSON.stringify({
+      rows,boundDirections:0,privateRecipes:0,trialDirections:candidateDirections-2,unavailableDirections:unavailable+2,identityReads:0,fundingOffers:249,
+    }),
+  ]);
+  const winBad = new RunWindow({runId:'live-gate4-unexplained-drop',profile,blocks:BLOCKS,
+    balance:2_000_000_000_000_000n,now:start,profitMode:PROFIT_MODE,ready:{rows},pin:{number:sourceBlock,hash:hash('a')}});
+  assert.throws(() => feed(winBad, [
+    '[searcher/live] mode=live-submit',
+    prefix('sql-source-index',{sourceBlock,rows,processed:rows,candidateDirections,unavailable,identityReads:0}),
+    prefix('sql-startup-intake',{sourceBlock,rows,sourceBound:0,candidateDirections:candidateDirections-2,unavailable:unavailable+2,identityMode:'source-lazy-on-quote'}),
+  ]));
 });
 `;
 }
@@ -758,7 +332,7 @@ async function resolvePinBlock({ rpcFile = '/opt/mev-cloud/manual-live/rpc-priva
 
 export async function packageManualLiveRelease({
   releaseName,
-  baseRelease = DEFAULT_BASE_RELEASE,
+  baseRelease,
   acceptanceRoot = DEFAULT_PROTOCOL_ACCEPTANCE_ROOT,
   switchCurrent = false,
   discoveryToBlock,
@@ -784,19 +358,25 @@ export async function packageManualLiveRelease({
   }
   mkdirSync(stagingRelease, { mode: 0o700 });
 
-  // 1. Copy node binary, cleanup helper, and pruned runtime dependencies from base release
+  // 1. Copy node binary, cleanup helper, and runtime dependencies directly from REPO_ROOT (self-contained, no legacy baseRelease required)
+  const nodeBinarySrc =
+    baseRelease && existsSync(join(baseRelease, 'bin/node'))
+      ? join(baseRelease, 'bin/node')
+      : existsSync(DEFAULT_NODE_BIN)
+        ? DEFAULT_NODE_BIN
+        : process.execPath;
   mkdirSync(join(stagingRelease, 'bin'), { mode: 0o700 });
-  copyFileSync(join(baseRelease, 'bin/node'), join(stagingRelease, 'bin/node'));
+  copyFileSync(nodeBinarySrc, join(stagingRelease, 'bin/node'));
   chmodSync(join(stagingRelease, 'bin/node'), 0o500);
   copyFileSync(
-    join(baseRelease, 'bounded-live-run-cleanup.mjs'),
+    join(REPO_ROOT, 'scripts/bounded-live-run-cleanup.mjs'),
     join(stagingRelease, 'bounded-live-run-cleanup.mjs'),
   );
 
   mkdirSync(join(stagingRelease, 'runtime/listener'), { recursive: true, mode: 0o700 });
-  execFileSync('cp', ['-a', join(baseRelease, 'runtime/listener/node_modules'), join(stagingRelease, 'runtime/listener/node_modules')]);
-  execFileSync('cp', ['-a', join(baseRelease, 'runtime/listener/revm-sim'), join(stagingRelease, 'runtime/listener/revm-sim')]);
-  execFileSync('cp', ['-a', join(baseRelease, 'runtime/listener/searcher'), join(stagingRelease, 'runtime/listener/searcher')]);
+  execFileSync('cp', ['-a', join(REPO_ROOT, 'listener/node_modules'), join(stagingRelease, 'runtime/listener/node_modules')]);
+  copyTreeFiltered(join(REPO_ROOT, 'listener/revm-sim'), join(stagingRelease, 'runtime/listener/revm-sim'));
+  copyTreeFiltered(join(REPO_ROOT, 'listener/searcher'), join(stagingRelease, 'runtime/listener/searcher'));
 
   // Copy native Rust enumerator source + compiled release artifact (excluding cargo target/)
   const rustSrcDir = join(REPO_ROOT, 'listener/rust-enumerator');
@@ -1005,9 +585,9 @@ export async function packageManualLiveRelease({
     join(REPO_ROOT, 'scripts/sql-live-policy.mjs'),
     join(stagingRelease, 'sql-live-policy.mjs'),
   );
-  writeFileSync(
+  copyFileSync(
+    join(REPO_ROOT, 'scripts/sql-bounded-live-launcher.mjs'),
     join(stagingRelease, 'bounded-live-launcher.mjs'),
-    buildCompatibleBoundedLauncherSource(baseRelease),
   );
   writeFileSync(
     join(stagingRelease, 'fresh-boundary.test.mjs'),
@@ -1248,7 +828,7 @@ if (process.argv[1] && pathToFileURL(realpathSync(resolve(process.argv[1]))).hre
   assert(values['release-name'], '--release-name is required');
   const summary = await packageManualLiveRelease({
     releaseName: values['release-name'],
-    baseRelease: values['base-release'] ?? DEFAULT_BASE_RELEASE,
+    baseRelease: values['base-release'],
     acceptanceRoot: values['acceptance-root'] ?? DEFAULT_PROTOCOL_ACCEPTANCE_ROOT,
     discoveryToBlock:
       values['discovery-to-block'] !== undefined ? Number(values['discovery-to-block']) : undefined,
