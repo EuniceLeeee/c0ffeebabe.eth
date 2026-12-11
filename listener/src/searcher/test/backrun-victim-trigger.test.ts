@@ -31,6 +31,8 @@ import {
   MevBlockerWsCollector,
 } from "../orderflow/mev-blocker-source.js";
 import {
+  buildPublicMempoolTouchAddressSet,
+  IndirectCallerTracker,
   normalizePublicPendingTx,
   PublicMempoolAdmissionFilter,
   PublicMempoolWsCollector,
@@ -88,7 +90,15 @@ import {
 } from "../blockscan-startup-execution-preflight.js";
 import type { StartupNodeInvocation, StartupNodeSimulation } from "../blockscan-startup-node-simulation.js";
 import type { BlockScanStateSnapshot } from "../blockscan-state-coordinator.js";
-import type { BlockTouchedStateKeyResolver } from "../blockscan-touched-state.js";
+import {
+  observedBlockTxTargets,
+  parseBlockScanObservedHeader,
+} from "../blockscan-observed-header.js";
+import {
+  readBlockTouchedStateKeys,
+  type BlockTouchedProvider,
+  type BlockTouchedStateKeyResolver,
+} from "../blockscan-touched-state.js";
 import { writeTouchBindingsTableAtomic } from "../parquet-edge-touch-bindings.js";
 import type { PoolLogScopes } from "../pool-leg-refresh.js";
 import type { TokenEdge } from "../planner/token-graph.js";
@@ -3333,11 +3343,240 @@ test("PublicMempoolAdmissionFilter admits/drops purely from shared touch/claim/i
 
   const mMetrics = filter.metrics();
   assert.equal(mMetrics.admittedCount, 7);
+  assert.equal(mMetrics.admittedByDirectCount, 7);
+  assert.equal(mMetrics.admittedByLearnedCount, 0);
   assert.equal(mMetrics.admittedByToCount, 6);
   assert.equal(mMetrics.admittedByDelegateCount, 1);
   assert.equal(mMetrics.droppedCount, 2);
   assert.equal(mMetrics.droppedUnmatchedAddressCount, 1);
   assert.equal(mMetrics.droppedNoTargetCount, 1);
+});
+
+test("IndirectCallerTracker learns callers from synthetic mined blocks, ignores failed/WETH-only txs, reloads persisted JSON, and enforces LRU eviction", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "indirect-caller-test-"));
+  const seedPath = join(dir, "indirect-callers-seed.json");
+  const persistPath = join(dir, "learned-callers.json");
+
+  const poolAddr = "0x1111111111111111111111111111111111111111";
+  const claimDep = "0x2222222222222222222222222222222222222222";
+  const seedCaller = "0xaaaa000000000000000000000000000000000001";
+  const indirectA = "0xbbbb000000000000000000000000000000000002";
+  const indirectEoa7702 = "0xcccc000000000000000000000000000000000003";
+  const delegate7702 = "0xdddd000000000000000000000000000000000004";
+  const wethOnlyCaller = "0xeeee000000000000000000000000000000000005";
+  const revertedCaller = "0xffff000000000000000000000000000000000006";
+
+  try {
+    writeFileSync(
+      seedPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        callers: [{ address: seedCaller, txCount: 4, lastBlock: 90 }],
+      }),
+      "utf8",
+    );
+
+    const tracker = new IndirectCallerTracker({
+      triggerAddresses: [poolAddr, claimDep, WETH],
+      directAddresses: [poolAddr, claimDep, WETH],
+      maxEntries: 3,
+      seedPath,
+      persistPath,
+    });
+    assert.equal(tracker.seededCount, 1);
+    assert.equal(tracker.has(seedCaller), true);
+    // WETH is excluded from default nonTriggerLogEmitters
+    assert.equal(tracker.triggerAddresses.has(WETH.toLowerCase()), false);
+
+    // Block 100: learn indirectA (log on poolAddr) + indirectEoa7702 & delegate7702 (log on claimDep),
+    // ignore wethOnlyCaller (only WETH log) and revertedCaller (status: 0).
+    const hA = "0x" + "1a".repeat(32);
+    const h7702 = "0x" + "2b".repeat(32);
+    const hWeth = "0x" + "3c".repeat(32);
+    const hRev = "0x" + "4d".repeat(32);
+
+    const obs100 = tracker.observeCanonicalBlock({
+      blockNumber: 100,
+      logs: [
+        { address: poolAddr, topics: [], transactionHash: hA },
+        { address: claimDep, topics: [], transactionHash: h7702 },
+        { address: WETH, topics: [], transactionHash: hWeth },
+        { address: poolAddr, topics: [], transactionHash: hRev },
+      ],
+      txTargetsByHash: new Map([
+        [hA, { to: indirectA }],
+        [h7702, { to: indirectEoa7702, delegates: [delegate7702] }],
+        [hWeth, { to: wethOnlyCaller }],
+        [hRev, { to: revertedCaller, status: 0 }],
+      ]),
+    });
+
+    assert.equal(obs100.matchedTxHashes, 3);
+    assert.equal(obs100.recordedCallers, 3);
+    assert.equal(tracker.has(indirectA), true);
+    assert.equal(tracker.has(indirectEoa7702), true);
+    assert.equal(tracker.has(delegate7702), true);
+    assert.equal(tracker.has(wethOnlyCaller), false);
+    assert.equal(tracker.has(revertedCaller), false);
+    // LRU maxEntries = 3: inserting indirectA + indirectEoa7702 + delegate7702 evicted seedCaller!
+    assert.equal(tracker.size, 3);
+    assert.equal(tracker.has(seedCaller), false, "oldest seedCaller evicted at capacity=3");
+    assert.equal(tracker.evictionCount, 1);
+
+    // Block 101: refresh indirectA to MRU, then add a new caller -> evicts oldest (indirectEoa7702)
+    const callerNew = "0x9999000000000000000000000000000000000007";
+    const hA2 = "0x" + "5e".repeat(32);
+    const hNew = "0x" + "6f".repeat(32);
+    tracker.observeCanonicalBlock({
+      blockNumber: 101,
+      logs: [
+        { address: poolAddr, topics: [], transactionHash: hA2 },
+        { address: claimDep, topics: [], transactionHash: hNew },
+      ],
+      txTargetsByHash: new Map([
+        [hA2, { to: indirectA }],
+        [hNew, { to: callerNew }],
+      ]),
+    });
+    assert.equal(tracker.size, 3);
+    assert.equal(tracker.has(indirectA), true, "refreshed MRU entry survives eviction");
+    assert.equal(tracker.get(indirectA)?.lastSeenBlock, 101);
+    assert.equal(tracker.get(indirectA)?.hits, 2);
+    assert.equal(tracker.has(indirectEoa7702), false, "oldest unrefreshed entry evicted");
+    assert.equal(tracker.has(delegate7702), true);
+    assert.equal(tracker.has(callerNew), true);
+    assert.equal(tracker.evictionCount, 2);
+
+    // Restart reload from persisted JSON (without seedPath to prove persistence alone restores state)
+    const reloaded = new IndirectCallerTracker({
+      triggerAddresses: [poolAddr, claimDep],
+      directAddresses: [poolAddr, claimDep],
+      maxEntries: 3,
+      persistPath,
+    });
+    assert.equal(reloaded.size, 3);
+    assert.equal(reloaded.has(indirectA), true);
+    assert.equal(reloaded.get(indirectA)?.lastSeenBlock, 101);
+    assert.equal(reloaded.get(indirectA)?.hits, 2);
+    assert.equal(reloaded.has(delegate7702), true);
+    assert.equal(reloaded.has(callerNew), true);
+    assert.equal(reloaded.has(indirectEoa7702), false);
+
+    // Admission filter tiering & metrics split: direct vs learned vs dropped
+    const filter = new PublicMempoolAdmissionFilter({
+      addresses: new Set([poolAddr, claimDep]),
+      indirectCallerTracker: reloaded,
+    });
+    const unknownTarget = "0x7777000000000000000000000000000000000008";
+
+    const dDirect = filter.evaluate({ to: poolAddr });
+    assert.equal(dDirect.admitted, true);
+    assert.equal(dDirect.tier, "direct");
+    assert.equal(dDirect.reason, "to");
+
+    const dDirectDel = filter.evaluate({
+      to: unknownTarget,
+      authorizationList: [{ chainId: "0x1", address: claimDep, nonce: "0x0", yParity: "0x0", r: "0x1", s: "0x2" }],
+    });
+    assert.equal(dDirectDel.admitted, true);
+    assert.equal(dDirectDel.tier, "direct");
+    assert.equal(dDirectDel.reason, "eip7702_delegate");
+
+    const dLearned = filter.evaluate({ to: indirectA });
+    assert.equal(dLearned.admitted, true);
+    assert.equal(dLearned.tier, "learned");
+    assert.equal(dLearned.reason, "learned_to");
+
+    const dLearnedDel = filter.evaluate({
+      to: unknownTarget,
+      authorizationList: [{ chainId: "0x1", address: delegate7702, nonce: "0x0", yParity: "0x0", r: "0x1", s: "0x2" }],
+    });
+    assert.equal(dLearnedDel.admitted, true);
+    assert.equal(dLearnedDel.tier, "learned");
+    assert.equal(dLearnedDel.reason, "learned_eip7702_delegate");
+
+    assert.equal(filter.evaluate({ to: unknownTarget }).admitted, false);
+    assert.equal(filter.evaluate({ to: null }).admitted, false);
+
+    const stats = filter.metrics();
+    assert.equal(stats.admittedCount, 4);
+    assert.equal(stats.admittedByDirectCount, 2);
+    assert.equal(stats.admittedByLearnedCount, 2);
+    assert.equal(stats.admittedByToCount, 2);
+    assert.equal(stats.admittedByDelegateCount, 2);
+    assert.equal(stats.droppedCount, 2);
+    assert.equal(stats.learnedCallerCount, 3);
+
+    // Verify end-to-end zero-RPC wiring from parseBlockScanObservedHeader + readBlockTouchedStateKeys onCanonicalBlockLogs
+    const zeroRpcPool = "0x3333000000000000000000000000000000000009";
+    const zeroRpcCaller = "0x8888000000000000000000000000000000000010";
+    const zeroRpcTxHash = "0x" + "9a".repeat(32);
+    const parentHash = "0x" + "01".repeat(32);
+    const blockHash = "0x" + "02".repeat(32);
+    const rawHeader = {
+      number: "0x200",
+      hash: blockHash,
+      parentHash,
+      timestamp: "0x" + (1767747672).toString(16),
+      gasUsed: "0x1000",
+      gasLimit: "0x2000",
+      baseFeePerGas: "0x400",
+      transactions: [
+        {
+          hash: zeroRpcTxHash,
+          from: "0x" + "12".repeat(20),
+          to: zeroRpcCaller,
+          type: "0x2",
+          transactionIndex: "0x0",
+          chainId: "0x1",
+          maxFeePerGas: "0x2",
+          maxPriorityFeePerGas: "0x1",
+        },
+      ],
+    };
+    const parsedHeader = parseBlockScanObservedHeader(rawHeader, 0x200, 1n);
+    const txTargets = observedBlockTxTargets(parsedHeader);
+    assert(txTargets && txTargets.get(zeroRpcTxHash)?.to === zeroRpcCaller);
+
+    const touchSet = buildPublicMempoolTouchAddressSet({
+      canonicalIntakeTargets: [],
+      forceIncludeRouters: [],
+      additionalAddresses: [zeroRpcPool],
+    });
+    const blockTracker = new IndirectCallerTracker({
+      triggerAddresses: touchSet.learnTriggerAddresses,
+      directAddresses: touchSet.addresses,
+    });
+    const mockProvider: BlockTouchedProvider = {
+      async getLogs() {
+        return [{ address: zeroRpcPool, topics: [], data: "0x", blockHash, transactionHash: zeroRpcTxHash }];
+      },
+      async send() {
+        return [];
+      },
+    };
+    await readBlockTouchedStateKeys(
+      mockProvider,
+      0x200,
+      ADDR.UNISWAP_V4_POOL_MANAGER,
+      parsedHeader,
+      undefined,
+      undefined,
+      {
+        mode: "logs",
+        onCanonicalBlockLogs: (ev) => {
+          blockTracker.observeCanonicalBlock({
+            blockNumber: ev.blockNumber,
+            logs: ev.logs,
+            txTargetsByHash: txTargets,
+          });
+        },
+      },
+    );
+    assert.equal(blockTracker.has(zeroRpcCaller), true, "canonical block logs learned caller with zero extra RPC");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("PublicMempoolWsCollector handles full-tx fallback to hash batching, dedupe, stale drops, and bounded drop-oldest queue", async () => {
