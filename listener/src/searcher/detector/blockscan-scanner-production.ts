@@ -8,9 +8,11 @@ import {
   effectiveHistoricalRankingDeltaSince,
   effectiveHistoricalRankingHint,
   effectiveNativeChangesSince,
+  effectiveRestoredPoolOrigins,
   isPartialFillQuote,
   type EffectiveEnumerationPricing,
   type EffectiveHistoricalRankingHint,
+  type EffectiveMidRow,
   type EffectiveMidSnapshot,
 } from "../blockscan-effective-mid.js";
 import type { BlockScanStateSnapshot } from "../blockscan-state-coordinator.js";
@@ -85,7 +87,48 @@ export interface AtomicBlockScanPricingValidationTiming {
 }
 
 const screenQuoteCache = new WeakMap<object, WeakMap<TokenEdge, ResolvedBlockScanQuote>>();
+const restoredOriginHintCache = new WeakMap<EffectiveMidRow, EffectiveHistoricalRankingHint>();
 const buildIncrementalScreenEthView = createIncrementalBlockScanEthViewBuilder();
+
+function restoredOriginHintForRow(
+  effective: EffectiveMidSnapshot,
+  edgeId: string,
+  edge: TokenEdge,
+  originRow: EffectiveMidRow,
+): EffectiveHistoricalRankingHint | undefined {
+  const curRow = effective.rows.get(edgeId);
+  if (curRow && curRow.status !== "missing-valuation") return undefined;
+  if (
+    originRow.status !== "quoted" ||
+    typeof originRow.amountIn !== "bigint" ||
+    originRow.amountIn <= 0n ||
+    typeof originRow.amountOut !== "bigint" ||
+    originRow.amountOut <= 0n
+  ) {
+    return undefined;
+  }
+  if (Object.isFrozen(originRow)) {
+    const cached = restoredOriginHintCache.get(originRow);
+    if (cached) return cached;
+  }
+  const built: EffectiveHistoricalRankingHint = Object.freeze({
+    kind: "historical-ranking-only",
+    edgeId,
+    instanceKey: originRow.instanceKey,
+    tokenIn: originRow.tokenIn ?? edge.tokenIn.toLowerCase(),
+    tokenOut: originRow.tokenOut ?? edge.tokenOut.toLowerCase(),
+    amountIn: originRow.amountIn,
+    amountOut: originRow.amountOut,
+    ...(originRow.amountSpent === undefined ? {} : { amountSpent: originRow.amountSpent }),
+    effectiveMid:
+      originRow.effectiveMid ?? Number(originRow.amountOut) / Number(originRow.amountIn),
+    quotedAt: originRow.quotedAt ?? effective.source,
+    receiptHash: originRow.executionVerification?.receiptHash ?? "",
+    variantId: originRow.executionVerification?.variantId ?? "",
+  });
+  if (Object.isFrozen(originRow)) restoredOriginHintCache.set(originRow, built);
+  return built;
+}
 type ScannerEdgeMetaItem = {
   readonly edge: TokenEdge;
   readonly id: string;
@@ -233,6 +276,7 @@ let recentProductionScreen: {
   hintedByToken: Map<string, Set<string>>;
   refStartByToken: Map<string, bigint | null>;
   activeRefTokens: Set<string>;
+  hasRestoredOrigins: boolean;
 } | undefined;
 
 function buildIncrementalProductionScreen(
@@ -255,6 +299,25 @@ function buildIncrementalProductionScreen(
   if (!effective?.complete) return undefined;
   const rankById = Object.isFrozen(edges) ? effectiveHistoricalRankingById(effective, edges) : undefined;
   if (!rankById) return createBlockScanHistoricalScreen(effective, edges, current);
+  const restoredOrigins = effectiveRestoredPoolOrigins(effective, edges);
+  const hasRestoredOrigins = (restoredOrigins?.size ?? 0) > 0;
+  const meta = hasRestoredOrigins ? getScannerEdgeMeta(edges) : undefined;
+  const staticIndex = meta ? getScannerEdgeStaticIndex(meta) : undefined;
+  const resolveEffectiveEntry = (
+    id: string,
+  ): { readonly hint: EffectiveHistoricalRankingHint; readonly edge: TokenEdge } | undefined => {
+    const ranked = rankById.get(id);
+    if (ranked) return ranked;
+    if (!restoredOrigins || !meta || !staticIndex) return undefined;
+    const originRow = restoredOrigins.get(id);
+    if (!originRow) return undefined;
+    const idx = staticIndex.indexById.get(id);
+    if (idx === undefined) return undefined;
+    const m = meta[idx]!;
+    if (!m.startupSim) return undefined;
+    const hint = restoredOriginHintForRow(effective, id, m.edge, originRow);
+    return hint ? { hint, edge: m.edge } : undefined;
+  };
   const resolveRefStart = makeRefStartResolver(effective, current);
   const prev = recentProductionScreen;
   const forward = prev !== undefined &&
@@ -351,7 +414,7 @@ function buildIncrementalProductionScreen(
         for (let i = 0; i < nativeDelta.removals.length; i++) {
           const id = nativeDelta.removals[i]!;
           if (current.has(id)) continue;
-          const entry = rankById.get(id);
+          const entry = resolveEffectiveEntry(id);
           if (entry && entry.edge.executionVerification === "startup-simulation") {
             upsertHint(id, entry);
           } else {
@@ -368,7 +431,7 @@ function buildIncrementalProductionScreen(
             if (priorHint !== undefined) removeHint(id, priorHint.tokenIn);
             applyMid(id, quote);
           } else {
-            const entry = rankById.get(id);
+            const entry = resolveEffectiveEntry(id);
             if (entry && entry.edge.executionVerification === "startup-simulation") {
               upsertHint(id, entry);
             } else {
@@ -381,7 +444,7 @@ function buildIncrementalProductionScreen(
       } else {
         for (const id of prev.currentQuotes.keys()) {
           if (!current.has(id)) {
-            const entry = rankById.get(id);
+            const entry = resolveEffectiveEntry(id);
             if (entry && entry.edge.executionVerification === "startup-simulation") {
               upsertHint(id, entry);
             } else {
@@ -399,7 +462,7 @@ function buildIncrementalProductionScreen(
       }
     }
 
-    if (deltaIds !== undefined) {
+    if (deltaIds !== undefined && !hasRestoredOrigins && !prev.hasRestoredOrigins) {
       for (let i = 0; i < deltaIds.length; i++) {
         const id = deltaIds[i]!;
         if (current.has(id)) continue;
@@ -414,7 +477,7 @@ function buildIncrementalProductionScreen(
       }
     } else {
       for (const [id, priorHint] of [...byId.entries()]) {
-        if (!rankById.has(id)) {
+        if (!resolveEffectiveEntry(id)) {
           removeHint(id, priorHint.tokenIn);
           if (!current.has(id)) applyMid(id, undefined);
         }
@@ -423,6 +486,13 @@ function buildIncrementalProductionScreen(
         if (current.has(id)) continue;
         if (entry.edge.executionVerification !== "startup-simulation") continue;
         upsertHint(id, entry);
+      }
+      if (restoredOrigins && hasRestoredOrigins) {
+        for (const id of restoredOrigins.keys()) {
+          if (current.has(id) || rankById.has(id)) continue;
+          const entry = resolveEffectiveEntry(id);
+          if (entry) upsertHint(id, entry);
+        }
       }
     }
     for (const tokenIn of maybeEmptyTokens) {
@@ -499,6 +569,7 @@ function buildIncrementalProductionScreen(
       hintedByToken,
       refStartByToken,
       activeRefTokens,
+      hasRestoredOrigins,
     };
     return hinted.size > 0
       ? {
@@ -527,12 +598,11 @@ function buildIncrementalProductionScreen(
   const refStartByToken = new Map<string, bigint | null>();
   const activeRefTokens = new Set<string>();
 
-  for (const [id, entry] of rankById) {
-    if (current.has(id) || entry.edge.executionVerification !== "startup-simulation") continue;
-    const tokenIn = entry.hint.tokenIn.toLowerCase();
-    byId.set(id, { hint: entry.hint, tokenIn });
+  const addInitialHint = (id: string, hint: EffectiveHistoricalRankingHint, edge: TokenEdge) => {
+    const tokenIn = hint.tokenIn.toLowerCase();
+    byId.set(id, { hint, tokenIn });
     hinted.add(id);
-    if (isPartialFillQuote(entry.hint.amountIn, entry.hint.amountSpent)) partialFilled.add(id);
+    if (isPartialFillQuote(hint.amountIn, hint.amountSpent)) partialFilled.add(id);
     let tokSet = hintedByToken.get(tokenIn);
     if (!tokSet) { tokSet = new Set(); hintedByToken.set(tokenIn, tokSet); }
     tokSet.add(id);
@@ -542,7 +612,24 @@ function buildIncrementalProductionScreen(
       activeRefTokens.add(tokenIn);
       startAmounts.set(id, rs);
     }
-    mids.set(id, getHintScreenQuote(entry.hint, entry.edge));
+    mids.set(id, getHintScreenQuote(hint, edge));
+  };
+
+  for (const [id, entry] of rankById) {
+    if (current.has(id) || entry.edge.executionVerification !== "startup-simulation") continue;
+    addInitialHint(id, entry.hint, entry.edge);
+  }
+  if (restoredOrigins && hasRestoredOrigins && meta && staticIndex) {
+    for (const [id, originRow] of restoredOrigins) {
+      if (current.has(id) || byId.has(id)) continue;
+      const idx = staticIndex.indexById.get(id);
+      if (idx === undefined) continue;
+      const m = meta[idx]!;
+      if (!m.startupSim) continue;
+      const hint = restoredOriginHintForRow(effective, id, m.edge, originRow);
+      if (!hint) continue;
+      addInitialHint(id, hint, m.edge);
+    }
   }
 
   recentProductionScreen = {
@@ -563,6 +650,7 @@ function buildIncrementalProductionScreen(
     hintedByToken,
     refStartByToken,
     activeRefTokens,
+    hasRestoredOrigins,
   };
   return hinted.size > 0 ? { mids, hinted, partialFilled, startAmounts, screenSeq, incremental: false } : undefined;
 }
@@ -600,10 +688,16 @@ export function createBlockScanHistoricalScreen(effective:EffectiveMidSnapshot|u
       validRefTokens.set(tokenIn, out);
       return out;
     };
+    const restoredOrigins = effectiveRestoredPoolOrigins(effective, edges);
     for (let i = 0; i < meta.length; i++) {
       const { edge, id, tokenIn, startupSim } = meta[i]!;
       if(!startupSim || current.has(id))continue;
-      const hint=effectiveHistoricalRankingHint(effective,edge);if(!hint)continue;
+      let hint=effectiveHistoricalRankingHint(effective,edge);
+      if(!hint && restoredOrigins){
+        const originRow=restoredOrigins.get(id);
+        if(originRow)hint=restoredOriginHintForRow(effective,id,edge,originRow);
+      }
+      if(!hint)continue;
       if(isPartialFillQuote(hint.amountIn,hint.amountSpent))partialFilled.add(id);
       let quote:ResolvedBlockScanQuote|undefined;
       if(Object.isFrozen(hint)&&Object.isFrozen(edge)){

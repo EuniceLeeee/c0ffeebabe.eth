@@ -115,7 +115,7 @@ abort_runtime() {
   exit 9
 }
 
-NON_SEARCHER_KEYS="MAINNET_RPC_URL PRIVATE_KEY OWNER_PRIVATE_KEY BOTVM_ADDRESS BOTVM_OWNER MEV_SHARE_SSE_URL MEV_LIVE_MAX_WALLET_ETH"
+NON_SEARCHER_KEYS="MAINNET_RPC_URL PRIVATE_KEY OWNER_PRIVATE_KEY BOTVM_ADDRESS BOTVM_OWNER MEV_LIVE_MAX_WALLET_ETH"
 OPP_TTL_MS="${SEARCHER_OPP_TTL_MS:-5000}"
 # Pool-universe topN: how many ranked active-pools enter the runtime graph. Default 20000 (operator
 # 2026-07-12) — the running value; the old 6000 default silently reset a 20000 .env on every deploy
@@ -141,7 +141,6 @@ AUTHORIZED_MAX_WALLET_ETH=0.2
 MEV_LIVE_MAX_WALLET_ETH=${MEV_LIVE_MAX_WALLET_ETH:-$AUTHORIZED_MAX_WALLET_ETH}
 DEFAULT_EVENTS_PATH=/var/log/mev/events/searcher-live.jsonl
 DEFAULT_BLOCKSCAN_ROUTE_EVENTS_PATH=/var/log/mev/events/searcher-live.blockscan-routes.jsonl
-ANVIL_PORT=8555
 BLOCKSCAN_ANVIL_PORT=8556
 # Mode is fixed before any marker/env validation so every later failure can safely stop an old live A.
 if [ -f "$LIVE_MARKER" ]; then MODE=LIVE; DRY_VAL=0; else MODE=DRY; DRY_VAL=1; fi
@@ -189,15 +188,9 @@ PY
   fi
 fi
 
-if { [ -f "$REPO/.mempool" ] || [ -f "$REPO/.mev-share" ]; } && [ ! -f "$REPO/.backrun" ]; then
-  abort_runtime "victim-source markers require .backrun"
+if [ -f "$REPO/.backrun" ] || [ -f "$REPO/.mempool" ] || [ -f "$REPO/.mev-share" ] || [ -f "$REPO/.hash-only" ]; then
+  abort_runtime "legacy victim-source markers (.backrun/.mempool/.mev-share/.hash-only) are retired; remove them before deploy"
 fi
-if [ -f "$REPO/.backrun" ] && [ ! -f "$REPO/.mempool" ] && [ ! -f "$REPO/.mev-share" ]; then
-  abort_runtime ".backrun requires .mempool and/or .mev-share"
-fi
-if [ -f "$REPO/.backrun" ]; then BACKRUN_VAL=1; else BACKRUN_VAL=0; fi
-if [ -f "$REPO/.mempool" ]; then MEMPOOL_VAL=1; else MEMPOOL_VAL=0; fi
-if [ -f "$REPO/.mev-share" ]; then MEV_SHARE_VAL=1; else MEV_SHARE_VAL=0; fi
 
 cd "$REPO" || abort_runtime "missing repository $REPO"
 DISCOVERY_TO_BLOCK=$(curl -sS "$LOCAL_RPC" -H 'content-type: application/json' \
@@ -211,7 +204,7 @@ recover_running_env() {
     [ -n "$line" ] || continue
     key=${line%%=*}
     case "$key" in
-      SEARCHER_DRY_RUN|SEARCHER_OPP_TTL_MS|SEARCHER_POOL_UNIVERSE_TOP_N|SEARCHER_POOL_UNIVERSE_MANIFEST_PATH|SEARCHER_UNIVERSE_REBUILD_CHECKPOINT_PATH|SEARCHER_PROFIT_HAIRCUT_BPS|SEARCHER_DISCOVERY_TO_BLOCK|SEARCHER_EVENTS_PATH|SEARCHER_BLOCKSCAN_ROUTE_EVENTS_PATH|SEARCHER_LIVE_RPC_URL|SEARCHER_LIVE_WS_URL|SEARCHER_RUNTIME_COMMIT|SEARCHER_FORCE_INCLUDE_ROUTERS_PATH|SEARCHER_BRIBE_ALL_ABOVE_GAS|SEARCHER_ETH_USD|SEARCHER_GAS_BUFFER_MULT_X10|SEARCHER_ENABLE_HASH_ONLY|SEARCHER_ENABLE_BACKRUN|SEARCHER_ENABLE_MEMPOOL|SEARCHER_ENABLE_MEV_SHARE|SEARCHER_EAGER_STATE_BACKEND|SEARCHER_ANVIL_PORT|SEARCHER_BLOCKSCAN_ANVIL_PORT|SEARCHER_ENABLE_BLOCK_SCAN|SEARCHER_BLOCKSCAN_SUBMIT|SEARCHER_BLOCKSCAN_N_MINUS_ONE_FALLBACK|SEARCHER_BLOCKSCAN_STATE_MULTICALL|SEARCHER_BLOCKSCAN_PROTOCOL_TOUCH_MODE|SEARCHER_DEPLOY_REF) continue ;;
+      SEARCHER_DRY_RUN|SEARCHER_OPP_TTL_MS|SEARCHER_POOL_UNIVERSE_TOP_N|SEARCHER_POOL_UNIVERSE_MANIFEST_PATH|SEARCHER_UNIVERSE_REBUILD_CHECKPOINT_PATH|SEARCHER_PROFIT_HAIRCUT_BPS|SEARCHER_DISCOVERY_TO_BLOCK|SEARCHER_EVENTS_PATH|SEARCHER_BLOCKSCAN_ROUTE_EVENTS_PATH|SEARCHER_LIVE_RPC_URL|SEARCHER_LIVE_WS_URL|SEARCHER_RUNTIME_COMMIT|SEARCHER_FORCE_INCLUDE_ROUTERS_PATH|SEARCHER_BRIBE_ALL_ABOVE_GAS|SEARCHER_ETH_USD|SEARCHER_GAS_BUFFER_MULT_X10|SEARCHER_BLOCKSCAN_ANVIL_PORT|SEARCHER_ENABLE_BLOCK_SCAN|SEARCHER_BLOCKSCAN_SUBMIT|SEARCHER_BLOCKSCAN_N_MINUS_ONE_FALLBACK|SEARCHER_BLOCKSCAN_STATE_MULTICALL|SEARCHER_BLOCKSCAN_PROTOCOL_TOUCH_MODE|SEARCHER_DEPLOY_REF) continue ;;
       SEARCHER_*) echo "$line"; continue ;;
     esac
     for wanted in $NON_SEARCHER_KEYS; do
@@ -265,16 +258,6 @@ if [ -n "$PID" ] && [ "$PID" != "0" ] && [ -r "/proc/$PID/environ" ]; then
   # N-1 is a reversible degraded coarse-pricing diagnostic. Source-N code stays
   # available; removing the marker restores the normal current-N path.
   [ -f "$N_MINUS_ONE_MARKER" ] && echo "SEARCHER_BLOCKSCAN_N_MINUS_ONE_FALLBACK=1" >> "$tmp"
-  # hash-only (MEV-Share consumption) is marker-controlled ($REPO/.hash-only), DEFAULT OFF (2026-07-07:
-  # measured 100% phantom-victim rate — pure ghost flow that starved the mempool/atomic paths of CPU).
-  # Ingest+sim only (submission also gated by allowHashOnlySubmit). Create the marker to re-enable.
-  [ -f "$REPO/.hash-only" ] && echo "SEARCHER_ENABLE_HASH_ONLY=1" >> "$tmp"
-  # Victim sources are independently marker-controlled behind the shared backrun lane.
-  echo "SEARCHER_ENABLE_BACKRUN=$BACKRUN_VAL" >> "$tmp"
-  echo "SEARCHER_ENABLE_MEMPOOL=$MEMPOOL_VAL" >> "$tmp"
-  echo "SEARCHER_ENABLE_MEV_SHARE=$MEV_SHARE_VAL" >> "$tmp"
-  echo "SEARCHER_EAGER_STATE_BACKEND=$BACKRUN_VAL" >> "$tmp"
-  echo "SEARCHER_ANVIL_PORT=$ANVIL_PORT" >> "$tmp"
   echo "SEARCHER_BLOCKSCAN_ANVIL_PORT=$BLOCKSCAN_ANVIL_PORT" >> "$tmp"
   echo "SEARCHER_BLOCKSCAN_STATE_MULTICALL=$BLOCKSCAN_STATE_MULTICALL" >> "$tmp"
   echo "SEARCHER_BLOCKSCAN_PROTOCOL_TOUCH_MODE=$PROTOCOL_TOUCH_MODE" >> "$tmp"
@@ -300,7 +283,7 @@ else
   case "$PROTOCOL_TOUCH_MODE" in off|shadow|enabled) ;; *) abort_runtime "SEARCHER_BLOCKSCAN_PROTOCOL_TOUCH_MODE must be off, shadow or enabled" ;; esac
   tmp=$(mktemp)
   cp -f "$ENVF" "$ENVF.bak-$TS" 2>/dev/null
-  [ -f "$ENVF" ] && grep -v -E '^(SEARCHER_DRY_RUN|SEARCHER_OPP_TTL_MS|SEARCHER_POOL_UNIVERSE_TOP_N|SEARCHER_POOL_UNIVERSE_MANIFEST_PATH|SEARCHER_UNIVERSE_REBUILD_CHECKPOINT_PATH|SEARCHER_PROFIT_HAIRCUT_BPS|SEARCHER_DISCOVERY_TO_BLOCK|SEARCHER_EVENTS_PATH|SEARCHER_BLOCKSCAN_ROUTE_EVENTS_PATH|SEARCHER_LIVE_RPC_URL|SEARCHER_LIVE_WS_URL|SEARCHER_RUNTIME_COMMIT|SEARCHER_FORCE_INCLUDE_ROUTERS_PATH|SEARCHER_BRIBE_ALL_ABOVE_GAS|SEARCHER_ETH_USD|SEARCHER_GAS_BUFFER_MULT_X10|SEARCHER_ENABLE_HASH_ONLY|SEARCHER_ENABLE_BACKRUN|SEARCHER_ENABLE_MEMPOOL|SEARCHER_ENABLE_MEV_SHARE|SEARCHER_EAGER_STATE_BACKEND|SEARCHER_ANVIL_PORT|SEARCHER_BLOCKSCAN_ANVIL_PORT|SEARCHER_ENABLE_BLOCK_SCAN|SEARCHER_BLOCKSCAN_SUBMIT|SEARCHER_BLOCKSCAN_N_MINUS_ONE_FALLBACK|SEARCHER_BLOCKSCAN_STATE_MULTICALL|SEARCHER_BLOCKSCAN_PROTOCOL_TOUCH_MODE|SEARCHER_DEPLOY_REF)=' "$ENVF" > "$tmp"
+  [ -f "$ENVF" ] && grep -v -E '^(SEARCHER_DRY_RUN|SEARCHER_OPP_TTL_MS|SEARCHER_POOL_UNIVERSE_TOP_N|SEARCHER_POOL_UNIVERSE_MANIFEST_PATH|SEARCHER_UNIVERSE_REBUILD_CHECKPOINT_PATH|SEARCHER_PROFIT_HAIRCUT_BPS|SEARCHER_DISCOVERY_TO_BLOCK|SEARCHER_EVENTS_PATH|SEARCHER_BLOCKSCAN_ROUTE_EVENTS_PATH|SEARCHER_LIVE_RPC_URL|SEARCHER_LIVE_WS_URL|SEARCHER_RUNTIME_COMMIT|SEARCHER_FORCE_INCLUDE_ROUTERS_PATH|SEARCHER_BRIBE_ALL_ABOVE_GAS|SEARCHER_ETH_USD|SEARCHER_GAS_BUFFER_MULT_X10|SEARCHER_BLOCKSCAN_ANVIL_PORT|SEARCHER_ENABLE_BLOCK_SCAN|SEARCHER_BLOCKSCAN_SUBMIT|SEARCHER_BLOCKSCAN_N_MINUS_ONE_FALLBACK|SEARCHER_BLOCKSCAN_STATE_MULTICALL|SEARCHER_BLOCKSCAN_PROTOCOL_TOUCH_MODE|SEARCHER_DEPLOY_REF)=' "$ENVF" > "$tmp"
   echo "SEARCHER_OPP_TTL_MS=$OPP_TTL_MS" >> "$tmp"
   echo "SEARCHER_POOL_UNIVERSE_TOP_N=$POOL_UNIVERSE_TOP_N" >> "$tmp"
   echo "SEARCHER_UNIVERSE_REBUILD_CHECKPOINT_PATH=$UNIVERSE_REBUILD_CHECKPOINT_PATH" >> "$tmp"
@@ -314,12 +297,6 @@ else
   [ -f "$REPO/.block-scan" ] && echo "SEARCHER_ENABLE_BLOCK_SCAN=1" >> "$tmp"  # BS-lane Pass A log-only, marker-gated
   [ -f "$REPO/.blockscan-submit" ] && echo "SEARCHER_BLOCKSCAN_SUBMIT=1" >> "$tmp"  # BS-lane Pass B atomic submit, marker-gated
   [ -f "$N_MINUS_ONE_MARKER" ] && echo "SEARCHER_BLOCKSCAN_N_MINUS_ONE_FALLBACK=1" >> "$tmp"  # reversible degraded coarse-pricing diagnostic
-  [ -f "$REPO/.hash-only" ] && echo "SEARCHER_ENABLE_HASH_ONLY=1" >> "$tmp"  # MEV-Share consumption marker-gated, DEFAULT OFF (2026-07-07 ghost flow)
-  echo "SEARCHER_ENABLE_BACKRUN=$BACKRUN_VAL" >> "$tmp"
-  echo "SEARCHER_ENABLE_MEMPOOL=$MEMPOOL_VAL" >> "$tmp"
-  echo "SEARCHER_ENABLE_MEV_SHARE=$MEV_SHARE_VAL" >> "$tmp"
-  echo "SEARCHER_EAGER_STATE_BACKEND=$BACKRUN_VAL" >> "$tmp"
-  echo "SEARCHER_ANVIL_PORT=$ANVIL_PORT" >> "$tmp"
   echo "SEARCHER_BLOCKSCAN_ANVIL_PORT=$BLOCKSCAN_ANVIL_PORT" >> "$tmp"
   echo "SEARCHER_BLOCKSCAN_STATE_MULTICALL=$BLOCKSCAN_STATE_MULTICALL" >> "$tmp"
   echo "SEARCHER_BLOCKSCAN_PROTOCOL_TOUCH_MODE=$PROTOCOL_TOUCH_MODE" >> "$tmp"
@@ -392,7 +369,7 @@ find "$REPO" -type f -name '._*' -delete 2>/dev/null || true
 # the exact-SHA clean contract stays re-entrant; the searcher is already
 # stopped above, so nothing regenerates them before restart.
 git -C "$REPO" ls-files -o --exclude-standard | \
-  grep -v -E '^\.(backrun|block-scan|blockscan-nminus1|blockscan-submit|deploy-live|protocol-edges|live-start-balance-eth|mempool)$' | \
+  grep -v -E '^\.(block-scan|blockscan-nminus1|blockscan-submit|deploy-live|protocol-edges|live-start-balance-eth)$' | \
   while IFS= read -r artifact; do
     [ -n "$artifact" ] || continue
     rm -rf "$REPO/$artifact" 2>/dev/null || true
@@ -421,7 +398,7 @@ DEPLOY_COMMIT=$(git rev-parse HEAD)
 # the worktree by design; they drive env generation below and are not source
 # dirt. Any other tracked or untracked change fails the exact-SHA contract.
 DEPLOY_DIRTY=$(git status --porcelain --untracked-files=normal | \
-  grep -v -E '^\?\? (\.(backrun|block-scan|blockscan-nminus1|blockscan-submit|deploy-live|protocol-edges|live-start-balance-eth|mempool)|listener/out/?)$' | \
+  grep -v -E '^\?\? (\.(block-scan|blockscan-nminus1|blockscan-submit|deploy-live|protocol-edges|live-start-balance-eth)|listener/out/?)$' | \
   head -1)
 [ -z "$DEPLOY_DIRTY" ] \
   || abort_runtime "approved deployment checkout is not clean: $DEPLOY_DIRTY"
@@ -614,15 +591,7 @@ sleep 8
 ACTIVE=$(systemctl is-active mev-searcher)
 NEWPID=$(systemctl show -p MainPID --value mev-searcher)
 DRY=$(tr '\0' '\n' < "/proc/$NEWPID/environ" 2>/dev/null | grep -c "^SEARCHER_DRY_RUN=$DRY_VAL")
-BACKRUN_EXPECTED=$BACKRUN_VAL
-MEMPOOL_EXPECTED=$MEMPOOL_VAL
-MEV_SHARE_EXPECTED=$MEV_SHARE_VAL
-BACKRUN=$(tr '\0' '\n' < "/proc/$NEWPID/environ" 2>/dev/null | grep -c "^SEARCHER_ENABLE_BACKRUN=$BACKRUN_EXPECTED")
-MEMPOOL=$(tr '\0' '\n' < "/proc/$NEWPID/environ" 2>/dev/null | grep -c "^SEARCHER_ENABLE_MEMPOOL=$MEMPOOL_EXPECTED")
-MEV_SHARE=$(tr '\0' '\n' < "/proc/$NEWPID/environ" 2>/dev/null | grep -c "^SEARCHER_ENABLE_MEV_SHARE=$MEV_SHARE_EXPECTED")
-PROCESS_ANVIL_PORT=$(tr '\0' '\n' < "/proc/$NEWPID/environ" 2>/dev/null | sed -n 's/^SEARCHER_ANVIL_PORT=//p' | tail -1)
 PROCESS_BLOCKSCAN_ANVIL_PORT=$(tr '\0' '\n' < "/proc/$NEWPID/environ" 2>/dev/null | sed -n 's/^SEARCHER_BLOCKSCAN_ANVIL_PORT=//p' | tail -1)
-PROCESS_EAGER_STATE=$(tr '\0' '\n' < "/proc/$NEWPID/environ" 2>/dev/null | sed -n 's/^SEARCHER_EAGER_STATE_BACKEND=//p' | tail -1)
 PROCESS_RUNTIME_COMMIT=$(process_env_value SEARCHER_RUNTIME_COMMIT "$NEWPID")
 PROCESS_REBUILD_CHECKPOINT=$(process_env_value \
   SEARCHER_UNIVERSE_REBUILD_CHECKPOINT_PATH "$NEWPID")
@@ -635,23 +604,8 @@ say "restarted: active=$ACTIVE pid=$NEWPID mode=$MODE dry_run_env=$(tr '\0' '\n'
 if [ "$DRY" != "1" ]; then
   abort_runtime "restarted process SEARCHER_DRY_RUN != $DRY_VAL"
 fi
-if [ "$BACKRUN" != "1" ]; then
-  abort_runtime "restarted process SEARCHER_ENABLE_BACKRUN != $BACKRUN_EXPECTED"
-fi
-if [ "$MEMPOOL" != "1" ]; then
-  abort_runtime "restarted process SEARCHER_ENABLE_MEMPOOL != $MEMPOOL_EXPECTED"
-fi
-if [ "$MEV_SHARE" != "1" ]; then
-  abort_runtime "restarted process SEARCHER_ENABLE_MEV_SHARE != $MEV_SHARE_EXPECTED"
-fi
-if [ "$PROCESS_ANVIL_PORT" != "$ANVIL_PORT" ]; then
-  abort_runtime "restarted process SEARCHER_ANVIL_PORT != $ANVIL_PORT"
-fi
 if [ "$PROCESS_BLOCKSCAN_ANVIL_PORT" != "$BLOCKSCAN_ANVIL_PORT" ]; then
   abort_runtime "restarted process SEARCHER_BLOCKSCAN_ANVIL_PORT != $BLOCKSCAN_ANVIL_PORT"
-fi
-if [ "$PROCESS_EAGER_STATE" != "$BACKRUN_EXPECTED" ]; then
-  abort_runtime "restarted process SEARCHER_EAGER_STATE_BACKEND != $BACKRUN_EXPECTED"
 fi
 if [ "$PROCESS_RUNTIME_COMMIT" != "$DEPLOY_COMMIT" ]; then
   abort_runtime "restarted process runtime commit does not match deployed checkout"
@@ -737,19 +691,6 @@ fi
 printf '%s\n' "$STARTUP_LOG" \
   | grep -F "[searcher/live] runtime_commit=$DEPLOY_SHA" >/dev/null \
   || abort_runtime "startup log runtime commit does not match approved deployment SHA"
-tail -c "+$((LOG_OFFSET + 1))" "$LOGF" 2>/dev/null \
-  | grep "\[searcher/live\] backrun=$( [ "$BACKRUN_EXPECTED" = "1" ] && echo enabled || echo disabled )" >/dev/null \
-  || abort_runtime "backrun startup banner does not match marker-controlled posture"
-tail -c "+$((LOG_OFFSET + 1))" "$LOGF" 2>/dev/null \
-  | grep "\[searcher/live\] mempool=$( [ "$MEMPOOL_EXPECTED" = "1" ] && echo enabled || echo disabled )" >/dev/null \
-  || abort_runtime "mempool startup banner does not match marker-controlled posture"
-tail -c "+$((LOG_OFFSET + 1))" "$LOGF" 2>/dev/null \
-  | grep "\[searcher/live\] mevshare=$( [ "$MEV_SHARE_EXPECTED" = "1" ] && echo enabled || echo disabled )" >/dev/null \
-  || abort_runtime "MEV-Share startup banner does not match marker-controlled posture"
-if [ "$MEV_SHARE_EXPECTED" = "0" ]; then
-  ! tail -c "+$((LOG_OFFSET + 1))" "$LOGF" 2>/dev/null | grep -q 'MEV-Share SSE connected' \
-    || abort_runtime "MEV-Share connected despite disabled marker posture"
-fi
 tail -c "+$((LOG_OFFSET + 1))" "$LOGF" 2>/dev/null \
   | grep -F "[searcher/live] events emit → $EVENTS_PATH" >/dev/null \
   || abort_runtime "events telemetry banner missing for $EVENTS_PATH"

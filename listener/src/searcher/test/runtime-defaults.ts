@@ -2,7 +2,6 @@ import { readFileSync } from "node:fs";
 import { evaluateEv } from "../ev-evaluator.js";
 import { DEFAULT_BRIBE_BPS } from "../live-envelope.js";
 import { BLOCKSCAN_ENUMERATION_DEFAULTS } from "../blockscan-enumeration-config.js";
-import { resolveLiveBackrunSettings } from "../backrun-live-policy.js";
 import { resolveBlockScanAtomicPolicy } from "../main.js";
 
 const WETH = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
@@ -96,8 +95,6 @@ for (const read of blockscanHopReads) {
 assert(BLOCKSCAN_ENUMERATION_DEFAULTS.budgetMs === 2000 &&
   /SEARCHER_BLOCKSCAN_SCAN_BUDGET_MS \?\? BLOCKSCAN_ENUMERATION_DEFAULTS\.budgetMs/.test(liveBlockScanRuntime),
   "hop policy must preserve the configured 2000ms enumeration budget");
-assert(resolveLiveBackrunSettings({}).planner.maxHops === 6,
-  "backrun keeps its shared six-hop production default");
 assert(/resolvePairedEnumerationMethod\(\s*env\.SEARCHER_BLOCKSCAN_ENUMERATION_METHOD,?\s*\)/.test(liveBlockScanRuntime),
   "live blockscan runtime forwards the shared DFS/layered switch");
 console.log("[runtime-defaults] shared six-hop blockscan default and explicit overrides: PASS");
@@ -105,11 +102,11 @@ const profitRatioDefault = combinedLiveSource.match(
   /SEARCHER_MAX_PROFIT_BPS_OF_FLASH\s*\?\? "(\d+)"/,
 );
 assert(profitRatioDefault?.[1] === "10000", "profit ratio guard defaults to 100%, not 20%");
-// Execute both production guard expressions, keeping the strict > boundary.
+// Execute the blockscan guard expression, keeping the strict > boundary.
 const profitRatioGuards = [...combinedLiveSource.matchAll(
   /resolved\.flashAmount > 0n &&\s+sim\.netProfit \* 10000n > resolved\.flashAmount \* (?:ctx\.)?config\.maxProfitBpsOfFlash/g,
 )];
-assert(profitRatioGuards.length === 2, "both live and blockscan retain their ratio guards");
+assert(profitRatioGuards.length === 1, "blockscan retains its ratio guard");
 for (const [index, match] of profitRatioGuards.entries()) {
   const rejects = new Function("resolved", "sim", "config", "ctx", `return (${match[0]});`) as
     (resolved: { flashAmount: bigint }, sim: { netProfit: bigint }, config: { maxProfitBpsOfFlash: bigint }, ctx: { config: { maxProfitBpsOfFlash: bigint } }) => boolean;

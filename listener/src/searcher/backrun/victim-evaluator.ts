@@ -326,6 +326,18 @@ export interface VictimOverlayEvaluatorOptions {
   readonly enableWave2Refine?: boolean;
   readonly getOwnerAvailableEthWei?: () => bigint | null;
   readonly onWaveReady?: (wave: BackrunEvaluatedWave) => Promise<void> | void;
+  /** Optional dry-run post-victim claim check hook (enabled only via SEARCHER_CLAIM_ENABLED=1). */
+  readonly onVictimLogsClaimCheck?: (input: {
+    readonly victimTx: BackrunPendingTxEvent;
+    readonly head: BackrunBlockHeader;
+    readonly nextBaseFee: bigint;
+    readonly victimLogs: readonly ObservedLogLike[];
+    readonly prefixVictimCalls: readonly EthSimulateV1PrefixCall[];
+    readonly ethPrefixCalls: readonly EthSimulateV1PrefixCall[];
+    readonly emitWave: (wave: BackrunEvaluatedWave) => Promise<void>;
+    readonly signal: AbortSignal;
+    readonly deadlineAtMs: number;
+  }) => Promise<BackrunEvaluatedWave | null>;
 }
 
 /** 6-point log-spaced coarse grid spanning 0.01 WETH (micro swaps) through 64 WETH (whale trades). */
@@ -367,6 +379,9 @@ export function buildVictimSimCall(
   if (tx.authorizationList && tx.authorizationList.length > 0) {
     call.authorizationList = tx.authorizationList;
   }
+  if (tx.blobVersionedHashes && tx.blobVersionedHashes.length > 0) {
+    call.blobVersionedHashes = tx.blobVersionedHashes;
+  }
   return call;
 }
 
@@ -386,6 +401,9 @@ export function buildVictimPrefixCall(tx: BackrunPendingTxEvent, nextBaseFee: bi
       : {}),
     ...(tx.authorizationList && tx.authorizationList.length > 0
       ? { authorizationList: tx.authorizationList as unknown as readonly Record<string, unknown>[] }
+      : {}),
+    ...(tx.blobVersionedHashes && tx.blobVersionedHashes.length > 0
+      ? { blobVersionedHashes: tx.blobVersionedHashes }
       : {}),
   };
 }
@@ -458,6 +476,7 @@ export class VictimOverlayEvaluator {
     readonly skipSenderNonceCheck?: boolean;
     /** Historical replay only: successful transactions mined before the victim in its block. */
     readonly blockPrefixTxs?: readonly BackrunPendingTxEvent[];
+    readonly onWaveReady?: (wave: BackrunEvaluatedWave) => Promise<void> | void;
     readonly signal?: AbortSignal;
   }): Promise<BackrunEvaluationReport> {
     const startedAt = performance.now();
@@ -672,8 +691,59 @@ export class VictimOverlayEvaluator {
       }
 
       const victimLogs = Array.isArray(victimSimCall.logs) ? victimSimCall.logs : [];
+      const ethPrefixCalls: readonly EthSimulateV1PrefixCall[] = pendingTxsInChain.map((ptx) =>
+        buildVictimPrefixCall(ptx, nextBaseFee),
+      );
+      const effectivePrefixRawCalls: Record<string, unknown>[] = pendingTxsInChain.map((ptx) =>
+        buildVictimSimCall(ptx, { gasPriceHex: toHexQuantity(computeVictimEffectiveGasPrice(ptx, nextBaseFee)) }),
+      );
+
+      const dispatchWaveReady = input.onWaveReady ?? this.opts.onWaveReady;
+      const emitClaimWave = async (wave: BackrunEvaluatedWave): Promise<void> => {
+        await dispatchWaveReady?.(wave);
+      };
+      const claimPromise = this.opts.onVictimLogsClaimCheck
+        ? this.opts
+            .onVictimLogsClaimCheck({
+              victimTx: tx,
+              head,
+              nextBaseFee,
+              victimLogs,
+              prefixVictimCalls: prefixVictimCalls as unknown as readonly EthSimulateV1PrefixCall[],
+              ethPrefixCalls,
+              emitWave: emitClaimWave,
+              signal: controller.signal,
+              deadlineAtMs,
+            })
+            .catch(() => null)
+        : undefined;
+      const finalizeWithClaim = async (report: BackrunEvaluationReport): Promise<BackrunEvaluationReport> => {
+        const claimWinner = claimPromise ? await claimPromise : null;
+        if (claimWinner) {
+          return {
+            ...report,
+            outcome: "profitable_opportunity",
+            winningWave: claimWinner,
+          };
+        }
+        return report;
+      };
+
       const impact = this.opts.classifyVictimLogs(victimLogs, { number: head.number, hash: head.hash });
       if (impact.triggeredEdgeIds.length === 0) {
+        const claimWinner = claimPromise ? await claimPromise : null;
+        if (claimWinner) {
+          return {
+            victimTxHash: tx.hash,
+            outcome: "profitable_opportunity",
+            targetBlock,
+            onChainNonce: onChainNonce ?? undefined,
+            chainedPriorNonce,
+            impact,
+            winningWave: claimWinner,
+            timingsMs: { total: performance.now() - startedAt, round1: round1Ms },
+          };
+        }
         return {
           victimTxHash: tx.hash,
           outcome: "no_impacted_pools",
@@ -688,6 +758,19 @@ export class VictimOverlayEvaluator {
       const compiler = this.opts.routeCompiler;
       const hasSharedSimProbe = Boolean(compiler?.simulator && compiler?.compileStartupPrefixInput);
       if (!compiler || (!hasSharedSimProbe && !compiler.compileQuoteProbeItem)) {
+        const claimWinner = claimPromise ? await claimPromise : null;
+        if (claimWinner) {
+          return {
+            victimTxHash: tx.hash,
+            outcome: "profitable_opportunity",
+            targetBlock,
+            onChainNonce: onChainNonce ?? undefined,
+            chainedPriorNonce,
+            impact,
+            winningWave: claimWinner,
+            timingsMs: { total: performance.now() - startedAt, round1: round1Ms },
+          };
+        }
         return {
           victimTxHash: tx.hash,
           outcome: "impacted_pools_observed_no_compiler",
@@ -698,14 +781,6 @@ export class VictimOverlayEvaluator {
           timingsMs: { total: performance.now() - startedAt, round1: round1Ms },
         };
       }
-
-      // Build realistic EIP-1559 effective-gas-price prefixCalls for Round 2 & Round 3
-      const ethPrefixCalls: readonly EthSimulateV1PrefixCall[] = pendingTxsInChain.map((ptx) =>
-        buildVictimPrefixCall(ptx, nextBaseFee),
-      );
-      const effectivePrefixRawCalls: Record<string, unknown>[] = pendingTxsInChain.map((ptx) =>
-        buildVictimSimCall(ptx, { gasPriceHex: toHexQuantity(computeVictimEffectiveGasPrice(ptx, nextBaseFee)) }),
-      );
 
       // 2. Round 2: Post-victim edge quote probing via shared EthSimulateV1Simulator.simulateStartupPrefixBatch.
       //    Deduplicate by (poolAddress, poolId, tokenIn, tokenOut) so multi-selector Curve pools (8 selectors on 1 pool)
@@ -789,6 +864,19 @@ export class VictimOverlayEvaluator {
           }
         }
         if (probeInputs.length === 0) {
+          const claimWinner = claimPromise ? await claimPromise : null;
+          if (claimWinner) {
+            return {
+              victimTxHash: tx.hash,
+              outcome: "profitable_opportunity",
+              targetBlock,
+              onChainNonce: onChainNonce ?? undefined,
+              chainedPriorNonce,
+              impact,
+              winningWave: claimWinner,
+              timingsMs: { total: performance.now() - startedAt, round1: round1Ms, round2: performance.now() - r2Start },
+            };
+          }
           return {
             victimTxHash: tx.hash,
             outcome: "no_probeable_edges",
@@ -828,7 +916,7 @@ export class VictimOverlayEvaluator {
           if (compiled) probeItems.push({ edgeId, item: compiled });
         }
         if (probeItems.length === 0) {
-          return {
+          return finalizeWithClaim({
             victimTxHash: tx.hash,
             outcome: "no_probeable_edges",
             targetBlock,
@@ -836,7 +924,7 @@ export class VictimOverlayEvaluator {
             chainedPriorNonce,
             impact,
             timingsMs: { total: performance.now() - startedAt, round1: round1Ms, round2: performance.now() - r2Start },
-          };
+          });
         }
         const startupBatchCalldata = encodeStartupBatchCalldata(
           probeItems.map((p) => p.item),
@@ -890,25 +978,25 @@ export class VictimOverlayEvaluator {
           controller.signal,
         );
         if (r2Resp.error) {
-          return {
+          return finalizeWithClaim({
             victimTxHash: tx.hash,
             outcome: "rpc_error",
             targetBlock,
             impact,
             timingsMs: { total: performance.now() - startedAt, round1: round1Ms, round2: performance.now() - r2Start },
             errorMessage: r2Resp.error.message,
-          };
+          });
         }
         const r2Calls = (r2Resp.result as Array<{ calls?: Array<{ status?: string; returnData?: string }> }>)?.[0]?.calls;
         const r2BatchCall = r2Calls?.[r2Calls.length - 1];
         if (!r2BatchCall || r2BatchCall.status !== "0x1" || typeof r2BatchCall.returnData !== "string") {
-          return {
+          return finalizeWithClaim({
             victimTxHash: tx.hash,
             outcome: "no_probeable_edges",
             targetBlock,
             impact,
             timingsMs: { total: performance.now() - startedAt, round1: round1Ms, round2: performance.now() - r2Start },
-          };
+          });
         }
         const decodedProbes = decodeStartupBatchReturnData(
           r2BatchCall.returnData,
@@ -947,6 +1035,28 @@ export class VictimOverlayEvaluator {
         deadlineAtMs: Date.now() + enumBudgetMs,
       });
       if (enumRes.candidates.length === 0) {
+        const claimWinner = claimPromise ? await claimPromise : null;
+        if (claimWinner) {
+          return {
+            victimTxHash: tx.hash,
+            outcome: "profitable_opportunity",
+            targetBlock,
+            impact,
+            probedEdgesCount: postVictimQuotes.length,
+            overlayCandidatesCount: 0,
+            winningWave: claimWinner,
+            timingsMs: {
+              total: performance.now() - startedAt,
+              round1: round1Ms,
+              round2: round2Ms,
+              enumerate: enumRes.elapsedMs,
+              enumerateSeed: enumRes.seedMs,
+              enumerateRust: enumRes.rustMs,
+              enumerateSeedLocal: enumRes.seedDetail.localMs,
+              enumerateSeedEndpoint: enumRes.seedDetail.endpointMs,
+            },
+          };
+        }
         return {
           victimTxHash: tx.hash,
           outcome: "no_overlay_cycles",
@@ -1123,7 +1233,7 @@ export class VictimOverlayEvaluator {
       }
 
       if (coarseTrials.length === 0) {
-        return {
+        return finalizeWithClaim({
           victimTxHash: tx.hash,
           outcome: "no_profitable_amount",
           targetBlock,
@@ -1148,7 +1258,7 @@ export class VictimOverlayEvaluator {
             enumerateSeedEndpoint: enumRes.seedDetail.endpointMs,
             round3a: performance.now() - r3aStart,
           },
-        };
+        });
       }
 
       const runSolverTrials = async (
@@ -1831,7 +1941,7 @@ export class VictimOverlayEvaluator {
           standingBlocked = true;
           return;
         }
-        await this.opts.onWaveReady?.(wave);
+        await dispatchWaveReady?.(wave);
       };
       let winningWave: BackrunEvaluatedWave | undefined;
       let terminalFailedOutcome: BackrunEvaluationOutcome = "final_verification_failed";
@@ -2126,6 +2236,14 @@ export class VictimOverlayEvaluator {
           : {}),
         ...(diagSweepMode ? { sweepMode: diagSweepMode } : {}),
       };
+
+      const claimWinner = claimPromise ? await claimPromise : null;
+      if (
+        claimWinner &&
+        (!winningWave || claimWinner.expectedNetProfitWei > winningWave.expectedNetProfitWei)
+      ) {
+        winningWave = claimWinner;
+      }
 
       if (!winningWave) {
         return {

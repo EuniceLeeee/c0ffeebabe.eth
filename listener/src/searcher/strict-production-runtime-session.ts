@@ -462,8 +462,8 @@ export class StrictProductionRuntimeRoot {
     for (let index = 0; index < input.readyInstances.length; index++) {
       const instance = input.readyInstances[index]!;
       const family = input.catalog.forStrictFamily(instance.familyId);
-      if (family.plugin.manifest.domain === "funding") {
-        throw new Error("Funding Family cannot enter the ready instance set");
+      if (family.plugin.manifest.domain === "funding" || family.plugin.manifest.domain === "claim") {
+        throw new Error("Funding/Claim Family cannot enter the ready instance set");
       }
       const key = `${instance.familyId}\u0000${instance.instanceKey}`;
       if (instanceKeys.has(key)) {

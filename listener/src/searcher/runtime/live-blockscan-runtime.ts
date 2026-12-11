@@ -88,9 +88,11 @@ import {
 } from "../blockscan-live-stage-settings.js";
 import {
   observedBlockStateRoot,
+  observedBlockTxTargets,
   parseBlockScanObservedHeader,
   readBlockScanObservedHeader,
   type BlockScanObservedHeader,
+  type ObservedBlockTxTarget,
 } from "../blockscan-observed-header.js";
 import {
   awaitBlockScanDeadline,
@@ -140,9 +142,12 @@ import { JsonRpcBlockScanStateReadBackend } from "../blockscan-state-read-backen
 import {
   readBlockTouchedStateKeys,
   readRetainedBlockTouchedStateKeys,
+  type BlockTouchedLog,
   type BlockTouchedProvider,
   type BlockTouchedReadOptions,
+  type BlockTouchedStateKeyResolver,
 } from "../blockscan-touched-state.js";
+import { classifyVictimLogs, type ObservedLogLike } from "../backrun/victim-touch.js";
 import { BlockScanTraceShadow } from "../blockscan-trace-shadow.js";
 import {
   createWorkerBlockScanShadowTraceReader,
@@ -156,6 +161,11 @@ import {
 } from "../blind-production-audit.js";
 import type { PreparedBlindProductionArtifacts } from "../blind-production-runtime.js";
 import type { BlockScanCoreConfig } from "../detector/blockscan-scanner-core.js";
+import { ClaimRegistry } from "../claim/claim-registry.js";
+import { evaluateClaimOpportunities, type ClaimEvaluationReport } from "../claim/claim-candidate-source.js";
+import { compileClaimExitRuntimeLeg } from "../claim/claim-exit-planner.js";
+import type { BackrunEvaluatedWave } from "../backrun/victim-evaluator.js";
+import type { EthSimulateV1PrefixCall } from "../simulator/eth-simulate-v1.js";
 import {
   resolvePairedEnumerationBackend,
   resolveRustEnumerationScratchMb,
@@ -242,7 +252,9 @@ import {
 } from "../solver/final-verify-gate.js";
 import { AnvilSolver, type ResolvedPlan } from "../solver/solver.js";
 import { createSolverExecutionInputRecorder } from "../solver-execution-input-recorder.js";
-import { initializeSqlLiveProducer } from "../sql-live-intake.js";
+import { initializeSqlLiveProducer, resolveVerifiedTouchBindingsFromEnvOrReceipt } from "../sql-live-intake.js";
+import type { LoadedTouchBindingsTable } from "../parquet-edge-touch-bindings.js";
+import { buildSqlPoolLegResolver } from "../sql-pool-leg-resolver.js";
 import { isCapableSqlSourceTemplateLeg, isEnabledSqlExecutionLeg } from "../sql-execution-selectors.js";
 import { buildSqlEdgeLiveProducer, sqlSelectorModules } from "../sql-edge-live-producer.js";
 import type { SqlPriceEdge } from "../sql-edge-price-index.js";
@@ -730,12 +742,6 @@ export function resolveBlockScanAtomicPolicy(
     inclusionWatchBlocks: Number(env.SEARCHER_INCLUSION_WATCH_BLOCKS ?? "3"),
   };
   validatePositiveGrossProfitMode({ ...policy, profitMode: policy.blockScanProfitMode });
-  if (
-    policy.blockScanProfitMode === "positive-gross-profit" &&
-    (env.SEARCHER_ENABLE_BACKRUN !== "0" || env.SEARCHER_ENABLE_MEMPOOL === "1")
-  ) {
-    throw new Error("positive-gross-profit experiment is block-scan only");
-  }
   return policy;
 }
 
@@ -2960,6 +2966,17 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     env.SEARCHER_BLOCKSCAN_EXACT_REFINE_ENABLED,
     false,
   );
+  const claimEnabled = booleanEnvFlag(
+    "SEARCHER_CLAIM_ENABLED",
+    env.SEARCHER_CLAIM_ENABLED,
+    false,
+  );
+  if (claimEnabled) {
+    assert(
+      atomicPolicy.dryRun && !atomicPolicy.blockScanSubmit,
+      "SEARCHER_CLAIM_ENABLED=1 supports dry-run mode only in P0 (SEARCHER_BLOCKSCAN_SUBMIT must not be 1)",
+    );
+  }
   if (!blockScanExactRefineEnabled && blockScanNMinusOneFallback) {
     throw new Error(
       "SEARCHER_BLOCKSCAN_EXACT_REFINE_ENABLED=0 is incompatible with N-minus-one fallback",
@@ -3471,8 +3488,12 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
   const blockScanSimRejects = new BlockScanSimRejectCache();
   /** In-process consumers of each complete pricing publication (e.g. the backrun
    * overlay). Listeners observe the published snapshot; they never alter it. */
-  const pricingListeners = new Set<(snapshot: BlockScanStateSnapshot) => void>();
-  const onPricingPublished = (listener: (snapshot: BlockScanStateSnapshot) => void): (() => void) => {
+  const pricingListeners = new Set<
+    (snapshot: BlockScanStateSnapshot, header?: BlockScanObservedHeader) => void
+  >();
+  const onPricingPublished = (
+    listener: (snapshot: BlockScanStateSnapshot, header?: BlockScanObservedHeader) => void,
+  ): (() => void) => {
     pricingListeners.add(listener);
     return () => pricingListeners.delete(listener);
   };
@@ -3481,6 +3502,28 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
   let deferredPriceWarmFreshRound = false;
   let priceWarmCompleted = false;
   const verifiedObservedHeaders = new Map<string, BlockScanObservedHeader>();
+  const rememberObservedHeader = (block: BlockScanObservedHeader): BlockScanObservedHeader => {
+    const hash = block.hash.toLowerCase();
+    const observed: BlockScanObservedHeader = Object.freeze({
+      number: block.number,
+      hash,
+      parentHash: block.parentHash.toLowerCase(),
+      transactionHashes: block.transactionHashes,
+      passiveTouchedAddresses: block.passiveTouchedAddresses,
+      timestamp: block.timestamp,
+      baseFeePerGas: block.baseFeePerGas,
+      gasUsed: block.gasUsed,
+      gasLimit: block.gasLimit,
+    });
+    verifiedObservedHeaders.delete(hash);
+    verifiedObservedHeaders.set(hash, observed);
+    while (verifiedObservedHeaders.size > 16) {
+      const oldest = verifiedObservedHeaders.keys().next().value;
+      if (oldest === undefined) break;
+      verifiedObservedHeaders.delete(oldest);
+    }
+    return observed;
+  };
   const startupExecutionPreflight = blockScanRethTransportScheduler
     ? createLiveStartupExecutionPreflight({
         rpcUrl,
@@ -3595,9 +3638,12 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
         if (!priceWarmOnly || priceWarmCompleted) {
           continuationWriter?.capture({ fromHotRecordPricing: true });
         }
+        const publishedHeader = verifiedObservedHeaders.get(
+          publication.snapshot.sourceBlockHash.toLowerCase(),
+        );
         for (const listener of pricingListeners) {
           try {
-            listener(publication.snapshot);
+            listener(publication.snapshot, publishedHeader);
           } catch (error) {
             console.warn(
               `[searcher/pricing-listener] listener failed: ` +
@@ -3725,6 +3771,44 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     blockScanActivitySettings.mode,
   );
 
+  const observedTxTargetsByBlockHash = new Map<
+    string,
+    ReadonlyMap<string, ObservedBlockTxTarget>
+  >();
+  const recordObservedBlockTxTargets = (header: BlockScanObservedHeader): void => {
+    const targets = observedBlockTxTargets(header);
+    if (!targets) return;
+    const h = header.hash.toLowerCase();
+    observedTxTargetsByBlockHash.delete(h);
+    observedTxTargetsByBlockHash.set(h, targets);
+    while (observedTxTargetsByBlockHash.size > 64) {
+      const oldest = observedTxTargetsByBlockHash.keys().next().value;
+      if (oldest === undefined) break;
+      observedTxTargetsByBlockHash.delete(oldest);
+    }
+  };
+  const canonicalBlockLogsListeners = new Set<
+    (event: {
+      readonly blockNumber: number;
+      readonly blockHash: string;
+      readonly logs: readonly BlockTouchedLog[];
+      readonly txTargetsByHash?: ReadonlyMap<string, ObservedBlockTxTarget>;
+    }) => void
+  >();
+  const onCanonicalBlockLogs = (
+    listener: (event: {
+      readonly blockNumber: number;
+      readonly blockHash: string;
+      readonly logs: readonly BlockTouchedLog[];
+      readonly txTargetsByHash?: ReadonlyMap<string, ObservedBlockTxTarget>;
+    }) => void,
+  ): (() => void) => {
+    canonicalBlockLogsListeners.add(listener);
+    return () => {
+      canonicalBlockLogsListeners.delete(listener);
+    };
+  };
+
   const frozenProducerTopology: BlockScanFrozenTopologyDependencies = Object.freeze({
     topologyKey: sqlProducer.topologyKey,
     async observeHeader(blockNumber: number, control?: StateCallControl) {
@@ -3753,6 +3837,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
           if (control?.deadlineAtMs !== undefined && Date.now() >= control.deadlineAtMs) {
             throw new StateCallAbortedError("source header deadline aborted", "deadline");
           }
+          recordObservedBlockTxTargets(block);
           console.log(
             `[searcher/source-header] ${JSON.stringify({
               sourceBlock: block.number,
@@ -3782,24 +3867,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
               chainId: blockScanChainId,
             });
           }
-          const observed: BlockScanObservedHeader = Object.freeze({
-            number: block.number,
-            hash: block.hash.toLowerCase(),
-            parentHash: block.parentHash.toLowerCase(),
-            transactionHashes: block.transactionHashes,
-            passiveTouchedAddresses: block.passiveTouchedAddresses,
-            timestamp: block.timestamp,
-            baseFeePerGas: block.baseFeePerGas,
-            gasUsed: block.gasUsed,
-            gasLimit: block.gasLimit,
-          });
-          verifiedObservedHeaders.delete(observed.hash);
-          verifiedObservedHeaders.set(observed.hash, observed);
-          while (verifiedObservedHeaders.size > 16) {
-            const oldest = verifiedObservedHeaders.keys().next().value;
-            if (oldest === undefined) break;
-            verifiedObservedHeaders.delete(oldest);
-          }
+          const observed = rememberObservedHeader(block);
           input.onObservedBlockTimestamp?.(observed.timestamp);
           return observed;
         },
@@ -3851,9 +3919,26 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
               })}`,
             ),
         });
-  const blockScanTouchedReadOptions: BlockTouchedReadOptions = Object.freeze({
+  const blockScanTouchedReadOptions: BlockTouchedReadOptions = Object.freeze<BlockTouchedReadOptions>({
     mode: blockScanActivitySettings.mode,
     shadow: blockScanTraceShadow,
+    onCanonicalBlockLogs: (event) => {
+      if (canonicalBlockLogsListeners.size === 0) return;
+      const txTargetsByHash = observedTxTargetsByBlockHash.get(event.blockHash.toLowerCase());
+      const payload = Object.freeze({
+        blockNumber: event.blockNumber,
+        blockHash: event.blockHash,
+        logs: event.logs,
+        ...(txTargetsByHash ? { txTargetsByHash } : {}),
+      });
+      for (const listener of canonicalBlockLogsListeners) {
+        try {
+          listener(payload);
+        } catch {
+          /* Non-authoritative observer never interrupts live block processing. */
+        }
+      }
+    },
   });
   let traceShadowClosed = false;
   const closeTraceShadow = (): void => {
@@ -4330,7 +4415,9 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
       ),
     ).catch(activityReadFailed);
     check();
-    return parseBlockScanObservedHeader(raw, number, blockScanChainId);
+    const header = rememberObservedHeader(parseBlockScanObservedHeader(raw, number, blockScanChainId));
+    recordObservedBlockTxTargets(header);
+    return header;
   };
   const requireStartupCoverage = <
     T extends { readonly passiveTouchedAddresses?: readonly string[] },
@@ -4473,15 +4560,20 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
         signal: range.signal,
         deadlineAtMs: range.deadlineAtMs!,
         readCanonicalHeader: (n) => readStartupHeader(n, range),
-        readHeaderByHash: async (hash) =>
-          requireStartupCoverage(
-            await readBlockScanObservedHeader(
-              rpcUrl,
-              blockScanChainId,
-              hash,
-              range,
-            ).catch(activityReadFailed),
-          ),
+        readHeaderByHash: async (hash) => {
+          const header = requireStartupCoverage(
+            rememberObservedHeader(
+              await readBlockScanObservedHeader(
+                rpcUrl,
+                blockScanChainId,
+                hash,
+                range,
+              ).catch(activityReadFailed),
+            ),
+          );
+          recordObservedBlockTxTargets(header);
+          return header;
+        },
         readTouched: (n, anchor, control) =>
           blockScanActivityProvider.withBlockActivity(
             anchor.hash,
@@ -4833,6 +4925,8 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     if (shutdownPromise) return shutdownPromise;
     shutdownPromise = (async () => {
       closeTraceShadow();
+      unsubscribeClaimListener?.();
+      await pendingClaimPass?.catch(() => {});
       try {
         const settled = await Promise.allSettled([
           blockScanRuntimeLoop.shutdown(),
@@ -5057,6 +5151,177 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     };
   };
 
+  let claimRegistry: ClaimRegistry | undefined;
+  let unsubscribeClaimListener: (() => void) | undefined;
+  let pendingClaimPass: Promise<void> | undefined;
+  let latestClaimSourceHash = "";
+
+  const evaluateClaimsForSnapshot = async (params: {
+    readonly snapshot: BlockScanStateSnapshot;
+    readonly header?: BlockScanObservedHeader;
+    readonly logs?: readonly ObservedLogLike[];
+    readonly readPrefixCalls?: readonly EthSimulateV1PrefixCall[];
+    readonly simPrefixCalls?: readonly EthSimulateV1PrefixCall[];
+    readonly victimTxHash?: string;
+    readonly simulator?: EthSimulateV1Simulator;
+    readonly onWaveReady?: (wave: BackrunEvaluatedWave) => Promise<void> | void;
+    readonly signal?: AbortSignal;
+    readonly deadlineAtMs?: number;
+  }): Promise<ClaimEvaluationReport | null> => {
+    if (!claimEnabled || !claimRegistry) return null;
+    const { snapshot } = params;
+    const source: CanonicalSource = {
+      number: snapshot.sourceBlock,
+      hash: snapshot.sourceBlockHash.toLowerCase(),
+      generation: snapshot.generation,
+    };
+    const header =
+      params.header ??
+      verifiedObservedHeaders.get(source.hash) ??
+      (await readBlockScanObservedHeader(
+        rpcUrl,
+        blockScanChainId,
+        source.hash,
+        {
+          signal: params.signal ?? blockScanRuntimeAbort.signal,
+          deadlineAtMs: params.deadlineAtMs ?? Date.now() + 8_000,
+        },
+      ));
+    let lazyStageBSession: StageBProbeSession | undefined;
+    const getOrOpenSession = async (): Promise<StageBProbeSession> => {
+      if (!lazyStageBSession) {
+        lazyStageBSession = await openStageBProbeSession(source, {
+          signal: params.signal ?? blockScanRuntimeAbort.signal,
+          deadlineAtMs: params.deadlineAtMs ?? Date.now() + 30_000,
+        });
+      }
+      return lazyStageBSession;
+    };
+    const claimSimulator =
+      params.simulator ??
+      directFinalSimulation ??
+      new EthSimulateV1Simulator(
+        rpcUrl,
+        executionIdentity.executor,
+        executionIdentity.transactionOrigin,
+        finalSimulationExecutorRuntimeCode,
+        rawExecutionEntry,
+        chainDiagnosticCode,
+      );
+    const claimSettlementTokens = new Set<string>(
+      [...flashEntryTokens].filter(
+        (t) => t.toLowerCase() !== ethers.ZeroAddress.toLowerCase(),
+      ),
+    );
+    try {
+      const report = await evaluateClaimOpportunities({
+        registry: claimRegistry,
+        source,
+        header,
+        pricingSnapshot: snapshot,
+        settlementTokens: claimSettlementTokens,
+        executor: executionIdentity.executor,
+        owner: executionIdentity.transactionOrigin,
+        rpcUrl,
+        provider,
+        simulator: claimSimulator,
+        dryRunOnly: atomicPolicy.dryRun && !atomicPolicy.blockScanSubmit,
+        bundleRouter:
+          bundleRouter instanceof DryRunBundleRouter && !params.onWaveReady
+            ? bundleRouter
+            : undefined,
+        victimTxHash: params.victimTxHash,
+        bribeBps: runtimeAtomicPolicy.bribeBps,
+        configuredBribeMode: runtimeAtomicPolicy.bribePaymentMode,
+        minNetEth: runtimeAtomicPolicy.minNetEth,
+        profitHaircutBps: runtimeAtomicPolicy.profitHaircutBps,
+        evGate: runtimeAtomicPolicy.evGate,
+        bribeAllAboveGas: runtimeAtomicPolicy.bribeAllAboveGas,
+        preferRawEntry: rawExecutionEntry,
+        dirtyInput: {
+          logs: params.logs ?? [],
+        },
+        readPrefixCalls: params.readPrefixCalls,
+        simPrefixCalls: params.simPrefixCalls,
+        prepareExitEdges: async (edgeIds) => {
+          if (edgeIds.length === 0) return;
+          const sess = await getOrOpenSession();
+          await sess.sessions.prepareQuote(new Set(edgeIds));
+        },
+        compileExitLeg: (edge) => {
+          if (!lazyStageBSession) return null;
+          return compileClaimExitRuntimeLeg(
+            lazyStageBSession.sessions.sessionFor(edge),
+            edge,
+            executionIdentity.executor,
+          );
+        },
+        onWaveReady: params.onWaveReady,
+        signal: params.signal ?? blockScanRuntimeAbort.signal,
+        deadlineAtMs: params.deadlineAtMs ?? Date.now() + 20_000,
+      });
+      if (report.dirtyInstancesCount > 0 || params.victimTxHash !== undefined) {
+        console.log(
+          `[searcher/claim] block=${source.number} victim=${params.victimTxHash ?? "none"} ` +
+            `dirty=${report.dirtyInstancesCount} positive=${report.positiveSurplusCount} ` +
+            `batchedCalls=${report.snapshot.batchedCallsCount} winner=${report.winner ? report.winner.claimQuote.instance.target : "none"}`,
+        );
+      }
+      for (const diag of report.diagnostics) {
+        console.log(
+          `[searcher/claim] block=${source.number} target=${diag.target} ` +
+            `token=${diag.tokenOut} side=${diag.sideKey} surplus=${diag.surplus} ` +
+            `status=${diag.status}${diag.reason ? ` reason=${diag.reason}` : ""}`,
+        );
+      }
+      return report;
+    } finally {
+      if (lazyStageBSession) {
+        await lazyStageBSession.close().catch(() => {});
+      }
+    }
+  };
+
+  if (claimEnabled) {
+    claimRegistry = await ClaimRegistry.build({
+      edges: graph,
+      touchBindings: sqlProducer.touchBindings,
+      rpcUrl,
+    });
+    console.log(
+      `[searcher/claim] enabled (dry-run only) targets=${claimRegistry.targets.length} families=${claimRegistry.families.length}`,
+    );
+    if (!priceWarmOnly) {
+      unsubscribeClaimListener = onPricingPublished((snapshot) => {
+        if (!snapshot.effectiveMids?.complete || blockScanRuntimeAbort.signal.aborted) {
+          return;
+        }
+        const h = snapshot.sourceBlockHash.toLowerCase();
+        if (h === latestClaimSourceHash) return;
+        latestClaimSourceHash = h;
+        const p = (async () => {
+          const logs = await provider.getLogs({ blockHash: snapshot.sourceBlockHash });
+          await evaluateClaimsForSnapshot({
+            snapshot,
+            logs: logs.map((l) => ({
+              address: l.address,
+              topics: l.topics,
+              data: l.data,
+              transactionHash: l.transactionHash,
+            })),
+          });
+        })().catch((err) => {
+          console.warn(
+            `[searcher/claim] block=${snapshot.sourceBlock} pass failed: ${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          );
+        });
+        pendingClaimPass = p;
+      });
+    }
+  }
+
   const stepBlock = async (sourceBlockNumber: number): Promise<StepBlockResult> => {
     assert(!priceWarmOnly, "stepBlock() is disabled when priceWarmOnly=true");
     assert(enableBlockScan, "stepBlock() requires SEARCHER_ENABLE_BLOCK_SCAN=1");
@@ -5096,6 +5361,10 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
         },
       },
     );
+
+    if (claimEnabled && pendingClaimPass) {
+      await pendingClaimPass.catch(() => {});
+    }
 
     const rawNewSubmissions = dryRouter ? dryRouter.submissions.slice(beforeCount) : [];
     const recordedSubmissions = Object.freeze(
@@ -5161,6 +5430,9 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     blockScanNMinusOneStateBudgetMs,
     blockScanNMinusOneMaxGraphLagBlocks,
     blockScanExactRefineEnabled,
+    claimEnabled,
+    claimRegistry,
+    evaluateClaimsForSnapshot,
     discoveryToBlock,
     startupDexSourceBlockHash,
     blockScanChainId,
@@ -5185,6 +5457,9 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     updateReadyPackage,
     getRecordedDryRunSubmissions,
     onPricingPublished,
+    headerFor: (hash: string): BlockScanObservedHeader | undefined =>
+      verifiedObservedHeaders.get(hash.toLowerCase()),
+    onCanonicalBlockLogs,
     latestPricingSnapshot: () => currentRuntimeCoordinator.latestPricingSnapshot(),
     strictRuntimeRoot: () => strictRuntimeRoot,
     strictSessionFor,
@@ -5245,6 +5520,8 @@ interface CachedSqlTablesSummary {
   readonly edgesByPoolSelector: Map<string, readonly SqlPriceEdge[]>;
   readonly edgesByPool: Map<string, readonly SqlPriceEdge[]>;
   readonly fundingAssetsLower: ReadonlySet<string>;
+  readonly nonPriceImpactEdgeIds: ReadonlySet<string>;
+  readonly getTouchResolver: () => BlockTouchedStateKeyResolver;
 }
 
 interface CachedContinuationSummary {
@@ -5275,8 +5552,13 @@ async function loadCachedSqlTablesSummary(readyInputPath: string): Promise<Cache
       const loaded = await loadLiveSqlTables(resolved, sha);
       const edgesByPoolSelector = new Map<string, SqlPriceEdge[]>();
       const edgesByPool = new Map<string, SqlPriceEdge[]>();
+      const wethLower = ADDR.WETH.toLowerCase();
+      const nonPriceImpactEdgeIds = new Set<string>();
       for (const edge of loaded.edges) {
         const poolLower = edge.poolAddress.toLowerCase();
+        if (poolLower === wethLower) {
+          nonPriceImpactEdgeIds.add(edge.candidateInstanceKey);
+        }
         const selectorLower = edge.selector.toLowerCase();
         const key = `${poolLower}:${selectorLower}`;
         const list = edgesByPoolSelector.get(key);
@@ -5294,6 +5576,37 @@ async function loadCachedSqlTablesSummary(readyInputPath: string): Promise<Cache
           else edgesByPool.set(poolLower, [edge]);
         }
       }
+      let touchBindings: LoadedTouchBindingsTable | undefined;
+      try {
+        touchBindings = resolveVerifiedTouchBindingsFromEnvOrReceipt({
+          sqlInputPath: resolved,
+          enforceTouchBindings: false,
+          enforceSourceEdgesSha256: loaded.manifest.edgeSha256,
+        });
+      } catch {
+        try {
+          touchBindings = resolveVerifiedTouchBindingsFromEnvOrReceipt({
+            env: {},
+            sqlInputPath: resolved,
+            enforceTouchBindings: false,
+            enforceSourceEdgesSha256: loaded.manifest.edgeSha256,
+          });
+        } catch {
+          touchBindings = undefined;
+        }
+      }
+      let cachedResolver: BlockTouchedStateKeyResolver | undefined;
+      let rawEdges: readonly SqlPriceEdge[] | undefined = loaded.edges;
+      const getTouchResolver = (): BlockTouchedStateKeyResolver => {
+        if (!cachedResolver) {
+          cachedResolver = buildSqlPoolLegResolver({
+            edges: rawEdges ?? [],
+            touchBindings,
+          }).resolver;
+          rawEdges = undefined;
+        }
+        return cachedResolver;
+      };
       const fundingAssetsLower = new Set<string>(
         loaded.fundingAssets.map((f) => f.asset.toLowerCase()),
       );
@@ -5303,6 +5616,8 @@ async function loadCachedSqlTablesSummary(readyInputPath: string): Promise<Cache
         edgesByPoolSelector,
         edgesByPool,
         fundingAssetsLower,
+        nonPriceImpactEdgeIds,
+        getTouchResolver,
       };
     })();
     pending.catch(() => staticSqlTableCache.delete(cacheKey));
@@ -5557,4 +5872,27 @@ export async function inspectStaticRouteCoverage(
     continuationSourceBlock: contSummary?.sourceBlock ?? null,
     legs: Object.freeze(results),
   });
+}
+
+/**
+ * Pure read-only narrow facade classifying receipt logs into physical Ready edge IDs
+ * using the live `#poolLegs` + `#extraSqlPoolLegs` touch resolver (respecting
+ * `fallbackLegIds` so unscoped singleton managers never fan out).
+ */
+export async function classifyReceiptPhysicalPoolEdges(input: {
+  readonly readyInputPath?: string;
+  readonly source: { readonly number: number; readonly hash: string };
+  readonly logs: readonly ObservedLogLike[];
+}): Promise<readonly string[]> {
+  if (!input.readyInputPath || !existsSync(input.readyInputPath)) {
+    return Object.freeze([]);
+  }
+  const readySummary = await loadCachedSqlTablesSummary(input.readyInputPath);
+  return classifyVictimLogs({
+    resolver: readySummary.getTouchResolver(),
+    source: input.source,
+    logs: input.logs,
+    isRoutable: () => true,
+    isNonPriceImpactEdge: (id) => readySummary.nonPriceImpactEdgeIds.has(id),
+  }).directPhysicalEdgeIds;
 }

@@ -20,16 +20,13 @@ import {
 } from "./parquet-trace-engine.js";
 import { EXT_ADDR_TABLE_PLACEHOLDER, WITNESS_TX_TABLE_PLACEHOLDER } from "./parquet-trace-worker.mjs";
 import {
-  PoolLegRefreshIndex,
   canonicalPhysicalPoolId,
-  observePoolLegRefresh,
   padAssetPoolId,
-  publishedPoolLegIndex,
   touchedPoolKey,
   type PoolActivityRule,
-  type PoolLegBinding,
   type PoolLogScopes,
 } from "./pool-leg-refresh.js";
+import { buildSqlPoolLegResolverFromActivity } from "./sql-pool-leg-resolver.js";
 import type { SqlPriceEdge } from "./sql-edge-price-index.js";
 import { streamJsonArray } from "./sql-incremental-window-cli.js";
 import type { SqlExtraPoolTouch } from "./strict-production-runtime-session.js";
@@ -1898,8 +1895,6 @@ export function evaluateRule4RefreshCompleteness(input: {
   readonly singletonTopicFacts: readonly SingletonTopicSampleFact[];
 }): Rule4AuditReport {
   // Build production-identical `#poolLegs` (`publishedPoolLegIndex`) and `#extraSqlPoolLegs`.
-  const primaryBindings: PoolLegBinding[] = [];
-  const extraBindings: PoolLegBinding[] = [];
   const edgesByPhysicalPool = new Map<string, string[]>();
   const selectorsByManagerAddr = new Map<string, Set<string>>();
   const unrelatedPairsByUnscopedContract = new Map<string, Set<string>>();
@@ -1932,24 +1927,7 @@ export function evaluateRule4RefreshCompleteness(input: {
     const id = e.candidateInstanceKey;
     const sel = e.selector.toLowerCase();
     const targetAddr = e.poolAddress.toLowerCase();
-    const stateKey = selectorExecutionResourceKey({
-      chainId: 1,
-      target: targetAddr,
-      ...(e.poolId === null
-        ? {}
-        : {
-            poolId: e.poolId,
-            ...(e.poolNamespace === null ? {} : { poolNamespace: e.poolNamespace }),
-          }),
-    });
     const activity = input.primaryPoolActivity.get(id);
-    primaryBindings.push({
-      legId: id,
-      stateKey,
-      poolAddress: targetAddr,
-      poolId: e.poolId,
-      activity,
-    });
     const physKey = touchedPoolKey(targetAddr, e.poolId);
     const siblingGroupKey = activity?.on.includes("asset-scoped-pool")
       ? `${targetAddr}|asset-pair:${pairGroupKey(e.tokenIn, e.tokenOut)}`
@@ -1988,14 +1966,6 @@ export function evaluateRule4RefreshCompleteness(input: {
         extra.poolId != null
           ? extra.activity ?? { on: ["pool-id-event"], assets: [] }
           : extra.activity;
-      extraBindings.push({
-        legId: id,
-        stateKey,
-        poolAddress: addr,
-        poolId: extra.poolId ?? null,
-        poolNamespace: extra.poolNamespace ?? null,
-        activity: effActivity,
-      });
       if (extra.poolId != null) {
         recordManagerOwner(addr, sel);
       } else if (!effActivity?.on.includes("asset-scoped-pool")) {
@@ -2014,22 +1984,29 @@ export function evaluateRule4RefreshCompleteness(input: {
     }
   }
 
-  const primaryIndex = publishedPoolLegIndex(primaryBindings);
-  const extraIndex = extraBindings.length > 0 ? new PoolLegRefreshIndex(extraBindings, false) : null;
+  const { resolver } = buildSqlPoolLegResolverFromActivity({
+    edges: input.activeEdges,
+    primaryPoolActivity: input.primaryPoolActivity,
+    extraPoolTouches: input.runtimeExtraPoolTouches,
+    poolLogScopes: input.poolLogScopes,
+  });
 
+  const evalBlock = { number: 0, hash: "0x" + "0".repeat(64) };
   const evalLogsOnRuntime = (logs: readonly WitnessLogSample[]) => {
     const hitLegs = new Set<string>();
     const fallbackManagers = new Set<string>();
     for (const l of logs) {
       const obs = { kind: "log" as const, address: l.address, topics: l.topics, data: l.data };
-      const p = observePoolLegRefresh(primaryIndex, obs, input.poolLogScopes);
-      for (const id of p.legIds) hitLegs.add(id);
-      for (const fm of p.fallbackManagers) fallbackManagers.add(fm);
-      if (extraIndex) {
-        const x = observePoolLegRefresh(extraIndex, obs, input.poolLogScopes);
-        for (const id of x.legIds) hitLegs.add(id);
-        for (const fm of x.fallbackManagers) fallbackManagers.add(fm);
-      }
+      resolver(
+        obs,
+        evalBlock,
+        (hit) => {
+          for (const fm of hit.fallbackManagers) fallbackManagers.add(fm);
+        },
+        (ids) => {
+          for (const id of ids) hitLegs.add(id);
+        },
+      );
     }
     return { hitLegs, fallbackManagers };
   };

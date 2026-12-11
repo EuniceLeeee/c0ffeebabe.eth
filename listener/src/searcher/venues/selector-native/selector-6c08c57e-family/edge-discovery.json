@@ -1,0 +1,58 @@
+{
+  "type": "eventSwap",
+  "source": {
+    "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+    "inputs": [
+      "0x6c08c57e",
+      "0x23b872dd",
+      "0xa9059cbb"
+    ],
+    "outputs": [
+      "0x6c08c57e"
+    ],
+    "call": {
+      "exactArgs": 5,
+      "nonZeroSender": true,
+      "senderNotTarget": true,
+      "addrArgs": {
+        "tokIn": {
+          "index": 0,
+          "notTarget": true
+        },
+        "tokOut": {
+          "index": 1,
+          "notTarget": true
+        },
+        "recipient": {
+          "index": 4,
+          "notTarget": true
+        }
+      },
+      "uintArgs": {
+        "amtIn": 2,
+        "minOut": {
+          "index": 3,
+          "allowZero": true
+        }
+      }
+    },
+    "settlement": {
+      "order": "inBeforeOut",
+      "in": {
+        "scope": "subtree",
+        "token": "$tokIn",
+        "from": "$sender",
+        "to": "$target",
+        "amount": "$amtIn"
+      },
+      "out": {
+        "scope": "subtree",
+        "token": "$tokOut",
+        "from": "$target",
+        "to": "$recipient",
+        "minAmount": "$minOut"
+      }
+    },
+    "evidence": "origin-arm-swap-exact-tokens"
+  }
+}

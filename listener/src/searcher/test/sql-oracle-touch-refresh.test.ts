@@ -688,6 +688,78 @@ test("resolveSqlOracleTouchDependencies resolves oracle-getters probes when edge
   assert.deepEqual(touches, new Set([priceOracle, usdcVault, wethVault, feedProxy, feedAgg]));
 });
 
+test("resolveSqlOracleTouchDependencies resolves $tokenIn and $tokenOut getter targets and skips native ETH (0x0) endpoints", async () => {
+  const pool = addr(0x711);
+  const wrappedToken = addr(0x712);
+  const underlyingPool = addr(0x713);
+  const activeMarket = addr(0x714);
+  const weth = ADDR.WETH.toLowerCase();
+
+  const probeIface = new Interface([
+    "function activeMarket() view returns (address)",
+    "function liquidityPool() view returns (address)",
+  ]);
+
+  const resolved = await resolveSqlOracleTouchDependencies({
+    edges: [
+      {
+        candidateInstanceKey: "wrapped-to-weth",
+        selector: "0x6c08c57e",
+        poolAddress: pool,
+        tokenIn: wrappedToken,
+        tokenOut: weth,
+      },
+      {
+        candidateInstanceKey: "native-to-wrapped",
+        selector: "0x6c08c57e",
+        poolAddress: pool,
+        tokenIn: "0x0000000000000000000000000000000000000000",
+        tokenOut: wrappedToken,
+      },
+    ],
+    declarationsBySelector: new Map([
+      [
+        "0x6c08c57e",
+        {
+          format: "selector-oracle-touch/v1",
+          probes: [
+            {
+              id: "token-endpoint-getters",
+              kind: "oracle-getters",
+              rootCalls: [
+                { to: "$pool", call: "function activeMarket() view returns (address)" },
+                { to: "$tokenIn", call: "function liquidityPool() view returns (address)" },
+                { to: "$tokenOut", call: "function liquidityPool() view returns (address)" },
+              ],
+            },
+          ],
+        },
+      ],
+    ]),
+    call: async (toRaw, dataRaw) => {
+      const to = toRaw.toLowerCase();
+      const data = dataRaw.toLowerCase();
+      assert.notEqual(to, "0x0000000000000000000000000000000000000000", "must skip native ETH 0x0 getter target");
+      if (to === pool && data === probeIface.encodeFunctionData("activeMarket").toLowerCase()) {
+        return probeIface.encodeFunctionResult("activeMarket", [activeMarket]);
+      }
+      if (to === wrappedToken && data === probeIface.encodeFunctionData("liquidityPool").toLowerCase()) {
+        return probeIface.encodeFunctionResult("liquidityPool", [underlyingPool]);
+      }
+      throw new Error("reverted");
+    },
+  });
+
+  assert.deepEqual(
+    new Set((resolved.get("wrapped-to-weth") ?? []).map(t => t.poolAddress)),
+    new Set([activeMarket, underlyingPool]),
+  );
+  assert.deepEqual(
+    new Set((resolved.get("native-to-wrapped") ?? []).map(t => t.poolAddress)),
+    new Set([activeMarket, underlyingPool]),
+  );
+});
+
 test("resolveUniswapV4CustomHookTouchDependencies discovers underlying V3 pools via PoolManager-stubbed beforeSwap trace with strict fan-out guard and zero each-block", async () => {
   const pm = "0x000000000004444c5dc75cb358380d2e3de08a90";
   const cur0 = addr(0x801);

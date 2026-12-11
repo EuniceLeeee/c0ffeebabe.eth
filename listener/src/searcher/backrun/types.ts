@@ -16,8 +16,15 @@ export interface Eip2930AccessListEntry {
   readonly storageKeys: readonly string[];
 }
 
+export interface TxSignatureFields {
+  readonly r: string;
+  readonly s: string;
+  readonly v?: string;
+  readonly yParity?: string;
+}
+
 export interface BackrunPendingTxEvent {
-  readonly source: "mev-blocker" | "servo" | "historical-replay";
+  readonly source: "mev-blocker" | "public-mempool" | "servo" | "historical-replay";
   readonly receivedAtMs: number;
   readonly hash: string;
   readonly from: string;
@@ -33,6 +40,10 @@ export interface BackrunPendingTxEvent {
   readonly chainId?: string;
   readonly accessList?: readonly Eip2930AccessListEntry[];
   readonly authorizationList?: readonly Eip7702Authorization[];
+  readonly blobVersionedHashes?: readonly string[];
+  readonly maxFeePerBlobGas?: string;
+  readonly signature?: TxSignatureFields;
+  readonly rawSignedTx?: string;
 }
 
 export interface BackrunBlockHeader {
@@ -93,6 +104,7 @@ export interface BackrunOverlayCycleCandidate {
 
 export interface BackrunBundleSubmissionRequest {
   readonly victimTxHash: string;
+  readonly victimRawSignedTx?: string;
   readonly signedBackrunRawTx: string;
   readonly targetBlock: number;
   readonly replacementUuid: string;

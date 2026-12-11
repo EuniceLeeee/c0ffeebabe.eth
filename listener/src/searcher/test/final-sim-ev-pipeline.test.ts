@@ -185,7 +185,7 @@ function fixture(t: TestContext, options: FixtureOptions = {}) {
     historicalReadOnly: options.historical,
     ...(options.historical ? { historicalExecutionMode: "source-block" as const } : {}),
     config: { ...resolveBlockScanAtomicPolicy({ SEARCHER_BLOCKSCAN_PROFIT_MODE: options.mode ?? "positive-ev",
-      SEARCHER_ENABLE_BACKRUN: "0", SEARCHER_EV_GATE: "1",
+      SEARCHER_EV_GATE: "1",
       SEARCHER_BRIBE_BPS: options.mode === "positive-gross-profit" ? "9900" : "5000" }),
       dryRun: true, blockScanSubmit: options.submit ?? false, finalVerifyFloorBps: 0n },
     provider: provider as unknown as AtomicParams["provider"],

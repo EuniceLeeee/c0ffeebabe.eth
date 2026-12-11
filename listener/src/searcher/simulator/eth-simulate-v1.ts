@@ -69,6 +69,7 @@ export interface EthSimulateV1PrefixCall {
   readonly type?: string;
   readonly accessList?: readonly { readonly address: string; readonly storageKeys: readonly string[] }[];
   readonly authorizationList?: readonly Record<string, unknown>[];
+  readonly blobVersionedHashes?: readonly string[];
 }
 export interface StaticLoweringSimReceipt {
   readonly mode: string;
@@ -139,6 +140,9 @@ function normalizePrefixCalls(
     }
     if (raw.authorizationList && raw.authorizationList.length > 0) {
       out.authorizationList = JSON.parse(JSON.stringify(raw.authorizationList));
+    }
+    if (raw.blobVersionedHashes && raw.blobVersionedHashes.length > 0) {
+      out.blobVersionedHashes = [...raw.blobVersionedHashes];
     }
     return out;
   });

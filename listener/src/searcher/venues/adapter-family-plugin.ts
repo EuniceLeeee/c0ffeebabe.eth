@@ -213,10 +213,19 @@ export interface CreditCaptureVector {
   readonly runtimeEvidence: readonly RuntimeEvidence[];
 }
 
+export interface ClaimCaptureVector {
+  readonly kind: "claim";
+  readonly target: string;
+  readonly tokenOut: string;
+  readonly quotedSurplus: bigint;
+  readonly executor: string;
+}
+
 export type FamilyCaptureVector =
   | RouteCaptureVector
   | FundingCaptureVector
-  | CreditCaptureVector;
+  | CreditCaptureVector
+  | ClaimCaptureVector;
 
 export interface CaptureMaterializationSemantics {
   materialize(descriptor: FamilyCaptureDescriptor): FamilyCaptureVector;
@@ -1271,7 +1280,7 @@ export interface OptionalFamilySemantics<
   >;
 }
 
-export type FamilyDomain = "swap" | "protocol" | "funding" | "credit";
+export type FamilyDomain = "swap" | "protocol" | "funding" | "credit" | "claim";
 
 /**
  * Deliberate extension boundary: the frozen inventory has no active liquidity
@@ -1686,6 +1695,73 @@ export interface CreditDomainSemantics<
   readonly risk: CreditRiskSemantics<Descriptor, Route, Evidence>;
 }
 
+export type ClaimTargetSource = {
+  readonly kind: "ready-edge-pools";
+  readonly selectors: readonly string[];
+};
+
+export interface ClaimIdentitySide {
+  readonly sideKey: string;
+  readonly tokenOut: string;
+  readonly metadata?: CanonicalValue;
+}
+
+export interface ClaimDomainSemantics {
+  readonly version: 1;
+  readonly targetSource: ClaimTargetSource;
+  readonly identity: {
+    requirements(input: {
+      readonly target: string;
+      readonly source: CanonicalSource;
+    }): RequestRequirements;
+    buildRequests(input: {
+      readonly target: string;
+      readonly source: CanonicalSource;
+    }): readonly AdapterRequest[];
+    decode(input: {
+      readonly target: string;
+      readonly source: CanonicalSource;
+      readonly results: readonly AdapterRequestResult[];
+    }): readonly ClaimIdentitySide[];
+  };
+  readonly pricing: {
+    readonly refreshPolicy: "each-block" | "on-touch";
+    buildRequests(input: {
+      readonly target: string;
+      readonly tokenOut: string;
+      readonly sideKey: string;
+      readonly metadata?: CanonicalValue;
+      readonly source: CanonicalSource;
+    }): readonly AdapterRequest[];
+    decodeSurplus(input: {
+      readonly target: string;
+      readonly tokenOut: string;
+      readonly sideKey: string;
+      readonly metadata?: CanonicalValue;
+      readonly source: CanonicalSource;
+      readonly results: readonly AdapterRequestResult[];
+    }): bigint;
+  };
+  readonly execution: {
+    buildCalldata(input: {
+      readonly target: string;
+      readonly tokenOut: string;
+      readonly executor: string;
+      readonly recipient: string;
+      readonly sideKey?: string;
+      readonly metadata?: CanonicalValue;
+    }): string;
+    buildPseudoLegProgram(input: {
+      readonly target: string;
+      readonly tokenOut: string;
+      readonly executor: string;
+      readonly recipient?: string;
+      readonly sideKey?: string;
+      readonly metadata?: CanonicalValue;
+    }): string;
+  };
+}
+
 /**
  * Capability applicability table: the single source of truth deciding which
  * plugin slots each Family domain requires, allows, or forbids. Every
@@ -1712,6 +1788,7 @@ export const FAMILY_CAPABILITY_APPLICABILITY = Object.freeze({
     protocol: "never",
     credit: "never",
     funding: "never",
+    claim: "never",
   }),
   protocol: Object.freeze({
     manifest: "required",
@@ -1730,6 +1807,7 @@ export const FAMILY_CAPABILITY_APPLICABILITY = Object.freeze({
     protocol: "required",
     credit: "never",
     funding: "never",
+    claim: "never",
   }),
   credit: Object.freeze({
     manifest: "required",
@@ -1748,6 +1826,7 @@ export const FAMILY_CAPABILITY_APPLICABILITY = Object.freeze({
     protocol: "never",
     credit: "required",
     funding: "never",
+    claim: "never",
   }),
   funding: Object.freeze({
     manifest: "required",
@@ -1766,6 +1845,26 @@ export const FAMILY_CAPABILITY_APPLICABILITY = Object.freeze({
     protocol: "never",
     credit: "never",
     funding: "required",
+    claim: "never",
+  }),
+  claim: Object.freeze({
+    manifest: "required",
+    capture: "optional",
+    discovery: "required",
+    identity: "never",
+    instance: "never",
+    routes: "never",
+    pricing: "never",
+    exact: "never",
+    execution: "never",
+    sharedBindings: "never",
+    optional: "never",
+    actionAdapters: "required",
+    swap: "never",
+    protocol: "never",
+    credit: "never",
+    funding: "never",
+    claim: "required",
   }),
 } as const satisfies Readonly<Record<FamilyDomain, Readonly<Record<FamilyCapabilityKey, FamilyCapabilityRequirement>>>>);
 
@@ -1773,7 +1872,7 @@ export type FamilyCapabilityKey =
   | "manifest" | "capture" | "discovery" | "identity" | "instance"
   | "routes" | "pricing" | "exact" | "execution"
   | "sharedBindings" | "optional" | "actionAdapters"
-  | "swap" | "protocol" | "credit" | "funding";
+  | "swap" | "protocol" | "credit" | "funding" | "claim";
 
 export type FamilyCapabilityApplicability = Readonly<
   Record<FamilyDomain, Readonly<Record<FamilyCapabilityKey, FamilyCapabilityRequirement>>>
@@ -1789,6 +1888,8 @@ type FamilyCapabilityRequirementFor<
   ? (typeof FAMILY_CAPABILITY_APPLICABILITY)["protocol"][Key]
   : Domain extends "credit"
   ? (typeof FAMILY_CAPABILITY_APPLICABILITY)["credit"][Key]
+  : Domain extends "claim"
+  ? (typeof FAMILY_CAPABILITY_APPLICABILITY)["claim"][Key]
   : (typeof FAMILY_CAPABILITY_APPLICABILITY)["funding"][Key];
 
 /** One capability slot projected through the applicability table. */
@@ -1855,7 +1956,8 @@ export type MasterTemplate<
   FamilyCapabilitySlice<Domain, "swap", SwapDomainSemantics<Descriptor, Route>> &
   FamilyCapabilitySlice<Domain, "protocol", ProtocolDomainSemantics> &
   FamilyCapabilitySlice<Domain, "credit", CreditDomainSemantics<Descriptor, Route, RiskEvidence>> &
-  FamilyCapabilitySlice<Domain, "funding", FundingDomainSemantics<Source, LiquidityEvidence>>;
+  FamilyCapabilitySlice<Domain, "funding", FundingDomainSemantics<Source, LiquidityEvidence>> &
+  FamilyCapabilitySlice<Domain, "claim", ClaimDomainSemantics>;
 
 /**
  * Swap projection: MasterTemplate<"swap"> with pricing/exact required by the
@@ -1971,6 +2073,27 @@ export type FundingFamilyPlugin<
   unknown
 >;
 
+/** Claim projection: MasterTemplate<"claim"> (no graph routes / flash). */
+export type ClaimFamilyPlugin<
+  Candidate extends FamilyCandidate = FamilyCandidate,
+> = MasterTemplate<
+  "claim",
+  Candidate,
+  VerifiedIdentity,
+  CompiledInstanceDescriptor,
+  FamilyRouteDescriptor,
+  object,
+  object,
+  unknown,
+  object,
+  object,
+  unknown,
+  object,
+  FundingSourceDescriptor,
+  unknown,
+  unknown
+>;
+
 export type AdapterFamilyPlugin<
   Candidate extends FamilyCandidate,
   Identity extends VerifiedIdentity,
@@ -2040,6 +2163,8 @@ export type FamilyPlugin<Domain extends FamilyDomain> =
     ? AnyProtocolFamilyPlugin
     : Domain extends "credit"
     ? AnyCreditFamilyPlugin
+    : Domain extends "claim"
+    ? AnyClaimFamilyPlugin
     : AnyFundingFamilyPlugin;
 
 export type AnySwapFamilyPlugin = SwapFamilyPlugin<
@@ -2086,9 +2211,12 @@ export type AnyFundingFamilyPlugin = FundingFamilyPlugin<
   FundingTokenCandidate
 >;
 
+export type AnyClaimFamilyPlugin = ClaimFamilyPlugin<FamilyCandidate>;
+
 export type AnyStrictFamilyPlugin =
   | AdapterFamilyPlugin<any, any, any, any, any, any, any, any, any, any, any>
   | FundingFamilyPlugin<FundingSourceDescriptor, unknown>
+  | ClaimFamilyPlugin<FamilyCandidate>
   | CreditFamilyPlugin<
       FamilyCandidate,
       VerifiedIdentity,
@@ -2217,6 +2345,12 @@ export function defineFundingFamily<
   return defineFamily(plugin);
 }
 
+export function defineClaimFamily<C extends FamilyCandidate>(
+  plugin: ClaimFamilyPlugin<C>,
+): DefinedFamilyPlugin<ClaimFamilyPlugin<C>> {
+  return defineFamily(plugin);
+}
+
 export function defineCreditFamily<
   C extends FamilyCandidate,
   I extends VerifiedIdentity,
@@ -2245,7 +2379,7 @@ export function assertDefinedFamilyPlugin(
   if (!stored) {
     throw new Error(
       "family plugin must come from defineSwapFamily or defineProtocolFamily " +
-        "or defineFundingFamily or defineCreditFamily",
+        "or defineFundingFamily or defineCreditFamily or defineClaimFamily",
     );
   }
   if (!Object.isFrozen(value)) {
@@ -2336,6 +2470,24 @@ function installSynchronousGuards(
       guardSynchronousMethod(funding.repayment, "executionResource", "funding.repayment.executionResource");
     }
     for (const action of fundingPlugin.actionAdapters) {
+      assertBoundFamilyOwnedAction(action);
+    }
+    return;
+  }
+
+  if (domain === "claim") {
+    const claimPlugin = pluginForDomain(plugin, "claim");
+    const claim = claimPlugin.claim;
+    guardSynchronousMethod(claimPlugin.discovery, "decodeCandidate", "discovery.decodeCandidate");
+    guardSynchronousMethod(claimPlugin.discovery, "candidateKey", "discovery.candidateKey");
+    guardSynchronousMethod(claim.identity, "requirements", "claim.identity.requirements");
+    guardSynchronousMethod(claim.identity, "buildRequests", "claim.identity.buildRequests");
+    guardSynchronousMethod(claim.identity, "decode", "claim.identity.decode");
+    guardSynchronousMethod(claim.pricing, "buildRequests", "claim.pricing.buildRequests");
+    guardSynchronousMethod(claim.pricing, "decodeSurplus", "claim.pricing.decodeSurplus");
+    guardSynchronousMethod(claim.execution, "buildCalldata", "claim.execution.buildCalldata");
+    guardSynchronousMethod(claim.execution, "buildPseudoLegProgram", "claim.execution.buildPseudoLegProgram");
+    for (const action of claimPlugin.actionAdapters) {
       assertBoundFamilyOwnedAction(action);
     }
     return;
@@ -2771,6 +2923,10 @@ function validateFamilyPlugin(
       fundingPlugin.funding,
       manifest,
     );
+  } else if (expectedDomain === "claim") {
+    const claimPlugin = pluginForDomain(plugin, "claim");
+    validateDiscovery(claimPlugin.discovery, expectedDomain);
+    validateClaimDomain(claimPlugin.claim, manifest);
   } else {
     const routedPlugin = expectedDomain === "credit"
       ? pluginForDomain(plugin, "credit")
@@ -2834,6 +2990,8 @@ function validateFamilyPlugin(
   );
   const discoveryPlugin = expectedDomain === "funding"
     ? pluginForDomain(plugin, "funding")
+    : expectedDomain === "claim"
+    ? pluginForDomain(plugin, "claim")
     : expectedDomain === "credit"
     ? pluginForDomain(plugin, "credit")
     : expectedDomain === "swap"
@@ -2841,6 +2999,8 @@ function validateFamilyPlugin(
     : pluginForDomain(plugin, "protocol");
   const domainPolicy: CanonicalValue = expectedDomain === "funding"
     ? fundingDomainBoundary(pluginForDomain(plugin, "funding").funding)
+    : expectedDomain === "claim"
+    ? claimDomainBoundary(pluginForDomain(plugin, "claim").claim)
     : expectedDomain === "credit"
     ? creditDomainBoundary(pluginForDomain(plugin, "credit").credit)
     : null;
@@ -2850,7 +3010,7 @@ function validateFamilyPlugin(
       : expectedDomain === "protocol"
       ? pricedOptionalCapabilityNames(pluginForDomain(plugin, "protocol"))
       : [];
-  const identityVariants = expectedDomain === "funding"
+  const identityVariants = expectedDomain === "funding" || expectedDomain === "claim"
     ? []
     : (expectedDomain === "credit"
       ? pluginForDomain(plugin, "credit")
@@ -2938,6 +3098,8 @@ function validateCaptureMaterializationResult(
   const vector = result as FamilyCaptureVector;
   if (plugin.manifest.domain === "funding") {
     validateFundingCaptureVector(vector);
+  } else if (plugin.manifest.domain === "claim") {
+    validateClaimCaptureVector(vector);
   } else if (plugin.manifest.domain === "credit") {
     validateCreditCaptureVector(plugin, captureDescriptor, vector);
   } else {
@@ -3003,6 +3165,21 @@ function validateFundingCaptureVector(vector: FamilyCaptureVector): void {
   }
   validatePositiveBigint(vector.amount, "funding capture amount");
   validateNonnegativeBigint(vector.minProfit, "funding capture minProfit");
+}
+
+function validateClaimCaptureVector(vector: FamilyCaptureVector): void {
+  if (vector.kind !== "claim") {
+    throw new Error("claim capture must return a claim vector");
+  }
+  assertExactKeys(
+    vector,
+    ["executor", "kind", "quotedSurplus", "target", "tokenOut"],
+    "claim capture vector",
+  );
+  validateAddress(vector.target, "claim capture target");
+  validateAddress(vector.tokenOut, "claim capture tokenOut");
+  validateAddress(vector.executor, "claim capture executor");
+  validatePositiveBigint(vector.quotedSurplus, "claim capture quotedSurplus");
 }
 
 function validateCreditCaptureVector(
@@ -3364,6 +3541,16 @@ function validateNonnegativeBigint(value: unknown, label: string): void {
   }
 }
 
+function claimDomainBoundary(
+  claim: FamilyPluginForDomain<"claim">["claim"],
+): CanonicalValue {
+  return {
+    version: claim.version,
+    targetSource: claim.targetSource,
+    refreshPolicy: claim.pricing.refreshPolicy,
+  };
+}
+
 function fundingDomainBoundary(
   funding: FamilyPluginForDomain<"funding">["funding"],
 ): CanonicalValue {
@@ -3562,6 +3749,11 @@ function validateManifest(
       throw new Error(
         `${manifest.familyId} protocol taxonomy requires protocolAction`,
       );
+    } else if (expectedDomain === "claim" &&
+        (item.slotKind !== "protocol" || item.protocolAction === undefined)) {
+      throw new Error(
+        `${manifest.familyId} claim taxonomy requires protocol/action`,
+      );
     } else if (
       expectedDomain === "funding" &&
       (item.slotKind !== "flash" || item.protocolAction !== undefined)
@@ -3662,7 +3854,7 @@ function validateDiscovery(
   // lender asset inventory and does not materialize venue instances through
   // this retain channel. A missing declaration is therefore a definition-
   // time failure only for non-funding families.
-  if (domain !== "funding" && discovery.reverseBinding === undefined) {
+  if (domain !== "funding" && domain !== "claim" && discovery.reverseBinding === undefined) {
     throw new Error(
       "discovery must declare reverseBinding (implementation or " +
         "explicitly-unsupported) for swap/protocol/credit families",
@@ -4492,6 +4684,16 @@ function validateActions(
         );
       }
     }
+    if (manifest.domain === "claim") {
+      if (
+        action.descriptor.action !== "convert" ||
+        action.descriptor.leavesStandingPositionDefault
+      ) {
+        throw new Error(
+          `ActionAdapter ${id} claim descriptor must be an atomic convert action`,
+        );
+      }
+    }
     if (manifest.domain === "credit") {
       const creditActions = new Set(["borrow", "repay", "supply", "withdraw"]);
       if (
@@ -4520,12 +4722,55 @@ function edgeKindForDomain(
     case "swap":
       return "swap";
     case "protocol":
+    case "claim":
       return "protocol";
     case "funding":
       return "flash";
     case "credit":
       return "credit";
   }
+}
+
+function validateClaimDomain(
+  claim: ClaimDomainSemantics,
+  manifest: FamilyManifest<FamilyDomain>,
+): void {
+  assertPlainRecord(claim, "claim domain semantics");
+  assertExactKeys(
+    claim,
+    ["execution", "identity", "pricing", "targetSource", "version"],
+    "claim domain semantics",
+  );
+  if (claim.version !== 1) {
+    throw new Error(`${manifest.familyId} claim version must be 1`);
+  }
+  assertPlainRecord(claim.targetSource, "claim.targetSource");
+  assertExactKeys(claim.targetSource, ["kind", "selectors"], "claim.targetSource");
+  if (claim.targetSource.kind !== "ready-edge-pools") {
+    throw new Error(`${manifest.familyId} unsupported claim.targetSource.kind`);
+  }
+  if (!Array.isArray(claim.targetSource.selectors) || claim.targetSource.selectors.length === 0) {
+    throw new Error(`${manifest.familyId} claim.targetSource.selectors must be non-empty`);
+  }
+  for (const selector of claim.targetSource.selectors) {
+    assertHex(selector, 4, "claim.targetSource selector");
+  }
+  assertPlainRecord(claim.identity, "claim.identity");
+  assertExactKeys(claim.identity, ["buildRequests", "decode", "requirements"], "claim.identity");
+  assertSynchronousFunction(claim.identity.requirements, "claim.identity.requirements");
+  assertSynchronousFunction(claim.identity.buildRequests, "claim.identity.buildRequests");
+  assertSynchronousFunction(claim.identity.decode, "claim.identity.decode");
+  assertPlainRecord(claim.pricing, "claim.pricing");
+  assertExactKeys(claim.pricing, ["buildRequests", "decodeSurplus", "refreshPolicy"], "claim.pricing");
+  if (claim.pricing.refreshPolicy !== "each-block" && claim.pricing.refreshPolicy !== "on-touch") {
+    throw new Error(`${manifest.familyId} invalid claim.pricing.refreshPolicy`);
+  }
+  assertSynchronousFunction(claim.pricing.buildRequests, "claim.pricing.buildRequests");
+  assertSynchronousFunction(claim.pricing.decodeSurplus, "claim.pricing.decodeSurplus");
+  assertPlainRecord(claim.execution, "claim.execution");
+  assertExactKeys(claim.execution, ["buildCalldata", "buildPseudoLegProgram"], "claim.execution");
+  assertSynchronousFunction(claim.execution.buildCalldata, "claim.execution.buildCalldata");
+  assertSynchronousFunction(claim.execution.buildPseudoLegProgram, "claim.execution.buildPseudoLegProgram");
 }
 
 function validateFundingDomain(

@@ -225,6 +225,7 @@ export interface ImportReadyPackageInput {
   readonly targetReadyRoot: string;
   readonly subDirName?: string;
   readonly strictMaxToBlock?: number;
+  readonly touchBindingsSha256?: string;
 }
 
 export interface BuildSqlReadyInput {
@@ -543,6 +544,8 @@ export async function importReadyPackageToIsolatedDir(
   await copyFile(srcEdgePath, destEdgePath, constants.COPYFILE_EXCL);
   await copyFile(srcFundingPath, destFundingPath, constants.COPYFILE_EXCL);
 
+  // Copy verified sibling touch-bindings for isolated non-enforced dry-run/replay packages.
+  // Live/enforce mode never trusts an unpinned sibling file without env or receipt SHA.
   const candidateTouchDirs = [
     dirname(sourceInputPath),
     dirname(srcEdgePath),
@@ -556,10 +559,11 @@ export async function importReadyPackageToIsolatedDir(
     const srcTouchBindingsPath = join(resolvedDir, "edge-touch-bindings.ndjson.gz");
     if (existsSync(srcTouchBindingsPath) && statSync(srcTouchBindingsPath).isFile()) {
       try {
-        loadVerifiedTouchBindingsTableSync(srcTouchBindingsPath, undefined, {
+        loadVerifiedTouchBindingsTableSync(srcTouchBindingsPath, input.touchBindingsSha256, {
           enforceSourceEdgesSha256: loadedSource.manifest.edgeSha256,
         });
-      } catch {
+      } catch (err) {
+        if (input.touchBindingsSha256 !== undefined) throw err;
         continue;
       }
       const destTouchBindingsPath = join(destDir, "edge-touch-bindings.ndjson.gz");

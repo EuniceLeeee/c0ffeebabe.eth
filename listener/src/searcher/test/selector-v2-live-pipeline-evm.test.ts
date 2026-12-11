@@ -264,7 +264,7 @@ test("minimal v2 swap and selector funding reach natural enumeration, Solver and
     generationFence: { assertCurrent(generation, observed) { assert.equal(generation, source.generation); assert.deepEqual(observed, source); } },
     planIdentity: { bytesHex: plan => hexlify(compilePlan(plan.root, executorAddress)), resultBytesHex: result => result.scriptHex! },
     parentSignal: control.signal, timeoutMs: 60_000, maxQueued: 1 });
-  const result = await maybeSubmitBlockScanAtomic({ config: { ...resolveBlockScanAtomicPolicy({ SEARCHER_ENABLE_BACKRUN: "0", SEARCHER_EV_GATE: "1" }),
+  const result = await maybeSubmitBlockScanAtomic({ config: { ...resolveBlockScanAtomicPolicy({ SEARCHER_EV_GATE: "1" }),
       dryRun: true, blockScanSubmit: false, finalVerifyFloorBps: 0n }, provider, finalSimulationRuntime: finalRuntime,
     sourceGeneration: source.generation, sourceBlock: source.number, sourceBlockHash: source.hash, opp: opportunity, resolved,
     ring: "local-v2-cycle", protoRing: false, plans: plans.length, passDeadlineAtMs: control.deadlineAtMs,

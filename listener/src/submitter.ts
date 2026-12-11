@@ -34,20 +34,22 @@ export async function assertCoinbaseTipperDeployed(
 
 // ─── Builder Endpoints ─────────────────────────────────────────
 
-interface BuilderEndpoint {
-  name: string;
-  url: string;
-  endpointId?: string;
-  authSigner: boolean; // needs X-Flashbots-Signature
+export interface BuilderEndpoint {
+  readonly name: string;
+  readonly url: string;
+  readonly endpointId?: string;
+  readonly authSigner: boolean; // needs X-Flashbots-Signature
 }
 
-const BUILDERS: BuilderEndpoint[] = [
-  { name: "flashbots", url: "https://relay.flashbots.net", authSigner: true },
-  { name: "titan", url: "https://us.rpc.titanbuilder.xyz", endpointId: "titan-us", authSigner: false },
-  { name: "beaverbuild", url: "https://rpc.beaverbuild.org", authSigner: false },
-  { name: "bombora", url: "https://rpc.bombora.build", authSigner: false },
-  { name: "bobthebuilder", url: "https://rpc.bobthebuilder.xyz", authSigner: false },
-];
+export const DEFAULT_BUILDER_ENDPOINTS: readonly BuilderEndpoint[] = Object.freeze([
+  Object.freeze({ name: "flashbots", url: "https://relay.flashbots.net", authSigner: true }),
+  Object.freeze({ name: "titan", url: "https://us.rpc.titanbuilder.xyz", endpointId: "titan-us", authSigner: false }),
+  Object.freeze({ name: "beaverbuild", url: "https://rpc.beaverbuild.org", authSigner: false }),
+  Object.freeze({ name: "bombora", url: "https://rpc.bombora.build", authSigner: false }),
+  Object.freeze({ name: "bobthebuilder", url: "https://rpc.bobthebuilder.xyz", authSigner: false }),
+]);
+
+const BUILDERS: BuilderEndpoint[] = [...DEFAULT_BUILDER_ENDPOINTS];
 
 // ─── Bundle Submission ─────────────────────────────────────────
 
@@ -547,12 +549,26 @@ export async function buildSignedBackrunTx(params: {
 
 // ─── Per-Builder Send ──────────────────────────────────────────
 
-async function sendToBuilder(
+export interface BuilderBundlePayload {
+  txs: string[];
+  blockNumber: string;
+  replacementUuid?: string;
+  revertingTxHashes?: string[];
+}
+
+export async function sendBundleToBuilder(
   builder: BuilderEndpoint,
-  bundle: { txs: string[]; blockNumber: string; replacementUuid?: string },
+  bundle: BuilderBundlePayload,
   wallet: ethers.Wallet,
   liveSession: BoundedLiveSession | null,
-  observation: { evidence?: BuilderEvidenceSink; txHash: string; submissionId: string; targetBlock: number },
+  observation: {
+    evidence?: BuilderEvidenceSink;
+    txHash: string;
+    submissionId: string;
+    targetBlock: number;
+    fetch?: typeof fetch;
+    timeoutMs?: number;
+  },
 ): Promise<SubmitResult> {
   const body = JSON.stringify({
     jsonrpc: "2.0",
@@ -600,4 +616,58 @@ async function sendToBuilder(
     accepted: true,
     bundleHash: json.result?.bundleHash,
   };
+}
+
+export async function cancelBundleAtBuilder(
+  builder: BuilderEndpoint,
+  replacementUuid: string,
+  wallet: ethers.Wallet,
+  observation: {
+    evidence?: BuilderEvidenceSink;
+    txHash: string;
+    targetBlock?: number;
+    fetch?: typeof fetch;
+    timeoutMs?: number;
+  },
+): Promise<boolean> {
+  const body = JSON.stringify({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "eth_cancelBundle",
+    params: [{ replacementUuid }],
+  });
+  const res = await observedBuilderRequest({
+    ...observation,
+    builder: builder.name,
+    purpose: "submission",
+    method: "eth_cancelBundle",
+    endpointId: builder.endpointId,
+    url: builder.url,
+    body,
+    headers: async () => {
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (builder.authSigner) {
+        const sig = await wallet.signMessage(ethers.id(body));
+        headers["X-Flashbots-Signature"] = `${wallet.address}:${sig}`;
+      }
+      return headers;
+    },
+  });
+  if (!res.ok) return false;
+  try {
+    const json = JSON.parse(res.redactedBody) as { error?: unknown };
+    return !json.error;
+  } catch {
+    return true;
+  }
+}
+
+async function sendToBuilder(
+  builder: BuilderEndpoint,
+  bundle: { txs: string[]; blockNumber: string; replacementUuid?: string },
+  wallet: ethers.Wallet,
+  liveSession: BoundedLiveSession | null,
+  observation: { evidence?: BuilderEvidenceSink; txHash: string; submissionId: string; targetBlock: number },
+): Promise<SubmitResult> {
+  return sendBundleToBuilder(builder, bundle, wallet, liveSession, observation);
 }

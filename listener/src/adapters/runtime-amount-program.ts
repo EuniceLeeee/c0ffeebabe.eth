@@ -489,3 +489,137 @@ export const runtimeAmountFlowAdapter: ActionAdapter = {
     return concatBytes(new Uint8Array([0x0c]), uint24ToBytes(data.length), data);
   },
 };
+
+export const runtimeClaimExitFlowAdapter: ActionAdapter = {
+  id: "runtime-claim-exit-flow",
+  isWrapper: false,
+  field2Offset: null,
+  descriptor: {
+    adapterId: "runtime-claim-exit-flow",
+    lineage: "erc20-infra",
+    edgeKind: null,
+    action: "guard",
+    canSendValue: false,
+    leavesStandingPositionDefault: false,
+  },
+  matchTrace: () => false,
+  encode(node, executor) {
+    if (
+      typeof node.params.claimProgram !== "string" ||
+      typeof node.params.exitLegs !== "string" ||
+      node.children.length > 0 ||
+      node.amount !== 0n
+    ) {
+      throw new Error("runtime claim exit flow shape");
+    }
+    const tolerance = node.params.quoteToleranceRawUnits ?? 0n;
+    if (typeof tolerance !== "bigint") throw new Error("runtime claim exit tolerance type");
+    assertExecutionRounding(tolerance);
+    const minimumReturn = node.params.minimumReturn;
+    if (typeof minimumReturn !== "bigint" || minimumReturn < 1n || minimumReturn > ethers.MaxUint256) {
+      throw new Error("runtime claim exit return constraint");
+    }
+    const claimProgramBytes = fastBytes(node.params.claimProgram);
+    if (claimProgramBytes.length < 2 || claimProgramBytes.length > 65536 || claimProgramBytes[0] !== 1) {
+      throw new Error("runtime claim exit claim program shape");
+    }
+    const rawExitLegs = JSON.parse(node.params.exitLegs) as {
+      tokenIn: string;
+      tokenOut: string;
+      program: string;
+      inputMode?: "maximum";
+    }[];
+    if (!Array.isArray(rawExitLegs) || rawExitLegs.length > 4) {
+      throw new Error("runtime claim exit legs length");
+    }
+    const claimTokenCs = cachedGetAddress(node.tokenIn);
+    const settlementTokenCs = cachedGetAddress(node.tokenOut);
+    const claimTokenLower = claimTokenCs.toLowerCase();
+    const settlementTokenLower = settlementTokenCs.toLowerCase();
+    let expectedTokenLower = claimTokenLower;
+    const exitLegs = rawExitLegs.map((leg) => {
+      if (leg.inputMode !== undefined && leg.inputMode !== "maximum") {
+        throw new Error("runtime claim exit input mode");
+      }
+      const inCs = cachedGetAddress(leg.tokenIn);
+      const outCs = cachedGetAddress(leg.tokenOut);
+      const inLower = inCs.toLowerCase();
+      const outLower = outCs.toLowerCase();
+      if (inLower !== expectedTokenLower || outLower === inLower) {
+        throw new Error("runtime claim exit continuity");
+      }
+      expectedTokenLower = outLower;
+      const bytes = fastBytes(leg.program);
+      if (bytes.length < 2 || bytes.length > 65536 || bytes[0] !== 1) {
+        throw new Error("runtime claim exit leg program bounds");
+      }
+      return {
+        tokenIn: leg.tokenIn,
+        tokenOut: leg.tokenOut,
+        tokenInChecksum: inCs,
+        tokenOutChecksum: outCs,
+        tokenInLower: inLower,
+        tokenOutLower: outLower,
+        program: leg.program,
+        inputMode: leg.inputMode,
+      };
+    });
+    if (expectedTokenLower !== settlementTokenLower) {
+      throw new Error("runtime claim exit settlement token mismatch");
+    }
+
+    const actor = cachedGetAddress(executor);
+    const zero = ethers.ZeroAddress.toLowerCase();
+    const balanceCalldata = BALANCE.encodeFunctionData("balanceOf", [actor]);
+    const readBal = (p: RuntimeAmountProgram, assetLower: string, assetChecksum: string, dst: number) =>
+      assetLower === zero
+        ? p.nativeBalance(dst)
+        : p.call(assetChecksum, balanceCalldata, { static: true }).load(dst, 0);
+
+    const flowHash = runtimeSettlementFlowHash(
+      0n,
+      minimumReturn,
+      [
+        { tokenIn: claimTokenCs, tokenOut: claimTokenCs, program: node.params.claimProgram },
+        ...exitLegs.map((leg) => ({
+          tokenIn: leg.tokenIn,
+          tokenOut: leg.tokenOut,
+          program: leg.program,
+        })),
+      ],
+    );
+    const prog = new RuntimeAmountProgram();
+    prog.constant(14, 0n).constant(15, 1n);
+    prog.run(withRuntimeHopContext(0, flowHash, claimProgramBytes), 0, 0);
+    // Require claimed surplus >= 1 (reverts underflow if r0 == 0).
+    prog.math("sub", 11, 0, 15);
+
+    if (exitLegs.length === 0) {
+      if (minimumReturn > 1n) {
+        prog.constant(11, minimumReturn).math("sub", 11, 0, 11);
+      }
+      return runtimeProgramScript(prog.bytes(), 0n);
+    }
+
+    for (let i = 0; i < exitLegs.length; i++) {
+      const leg = exitLegs[i]!;
+      readBal(prog, leg.tokenInLower, leg.tokenInChecksum, 7);
+      readBal(prog, leg.tokenOutLower, leg.tokenOutChecksum, 6);
+      prog.run(withRuntimeHopContext(i + 1, flowHash, leg.program), 0, 8);
+      readBal(prog, leg.tokenInLower, leg.tokenInChecksum, 8);
+      // spent (r9) = beforeIn (r7) - afterIn (r8); require 1 <= spent <= r0.
+      prog.math("sub", 9, 7, 8).math("sub", 10, 9, 15).math("sub", 10, 0, 9);
+      if (leg.inputMode !== "maximum") {
+        if (tolerance === 0n) prog.equal(10, 14);
+        else prog.constant(11, tolerance).math("sub", 11, 11, 10);
+      }
+      readBal(prog, leg.tokenOutLower, leg.tokenOutChecksum, 8);
+      // actualOut (r0) = afterOut (r8) - beforeOut (r6); enforce hop minimum.
+      prog.math("sub", 0, 8, 6);
+      const floor = i === exitLegs.length - 1 ? minimumReturn : 1n;
+      if (floor === 1n) prog.math("sub", 11, 0, 15);
+      else prog.constant(11, floor).math("sub", 11, 0, 11);
+    }
+    return runtimeProgramScript(prog.bytes(), 0n);
+  },
+};

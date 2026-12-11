@@ -1,28 +1,80 @@
-// Reusable, explicitly human-started bounded session. Importing this file has no side effects.
+// Reusable, explicitly human-started bounded session (supports both Ready24 and sealed SQL-policy profiles).
+// Importing this file has no side effects.
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { appendFileSync, closeSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync,
-  openSync, readFileSync, readlinkSync, readdirSync, readSync, realpathSync, renameSync,
-  statfsSync, unlinkSync, writeFileSync } from 'node:fs';
+import {
+  appendFileSync,
+  chmodSync,
+  closeSync,
+  constants,
+  copyFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readlinkSync,
+  readdirSync,
+  readSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statfsSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { cleanupOldRunLogs, MANUAL_RUNS } from './bounded-live-run-cleanup.mjs';
-import { prepareRunReady } from './bounded-live-ready.mjs';
 import {
-  assertProtocolAcceptanceLaunchReady,
-  DEFAULT_PROTOCOL_ACCEPTANCE_ROOT,
-  resolveAcceptanceLayout,
-} from './protocol-acceptance-guard.mjs';
+  PRODUCTION_BOTVM_NATIVE_SWEEP_MAGIC_HEX,
+  PRODUCTION_BOTVM_V3_FAST_OPCODES_MAGIC_HEX,
+} from './production-startup-package.mjs';
+import {
+  BLOCKS as SQL_BLOCKS,
+  CONTINUATION_DIR as SQL_CONTINUATION_DIR,
+  FORMAL_MS as SQL_FORMAL_MS,
+  IDLE_MS as SQL_IDLE_MS,
+  PROFIT_MODE as SQL_PROFIT_MODE,
+  RELEASE as SQL_RELEASE_DIR,
+  STARTUP_MS as SQL_STARTUP_MS,
+  SqlPublications,
+  assertTaskProfile as assertSqlTaskProfile,
+  configFor as sqlConfigFor,
+  handoffFor as sqlHandoffFor,
+  inspectLiveContinuationJournal,
+  seedBindingsCacheFromContinuation,
+  verifyAcceptedFamilies as verifySqlAcceptedFamilies,
+  verifySql as verifySqlTables,
+} from './sql-live-policy.mjs';
 
-const DEFAULT_PROFILE = '/opt/mev-cloud/manual-live/profile.json';
+const LAUNCHER_DIR = dirname(fileURLToPathSafe(import.meta.url));
+function fileURLToPathSafe(url) {
+  return new URL(url).pathname;
+}
+const PACKAGED_SQL_RELEASE = existsSync(join(SQL_RELEASE_DIR, 'acceptance/activation.json'));
+const legacyReadyMod =
+  !PACKAGED_SQL_RELEASE && existsSync(join(LAUNCHER_DIR, 'bounded-live-ready.mjs'))
+    ? await import('./bounded-live-ready.mjs')
+    : null;
+const legacyAcceptanceMod =
+  !PACKAGED_SQL_RELEASE && existsSync(join(LAUNCHER_DIR, 'protocol-acceptance-guard.mjs'))
+    ? await import('./protocol-acceptance-guard.mjs')
+    : null;
+const prepareRunReady = legacyReadyMod?.prepareRunReady;
+
+const DEFAULT_PROFILE = PACKAGED_SQL_RELEASE
+  ? join(SQL_RELEASE_DIR, 'profile.json')
+  : '/opt/mev-cloud/manual-live/profile.json';
 const UNIT = 'mev-manual-bounded-live.service';
 const MARKER = '/opt/MEV/.deploy-live';
 const MAX_WALLET = 200000000000000000n;
 const RESERVE = 500000000000000n;
-const WALL_MS = 12 * 60 * 60 * 1000;
-const MAX_SOURCE_BLOCKS = 3000;
+const WALL_MS = PACKAGED_SQL_RELEASE ? SQL_STARTUP_MS + SQL_FORMAL_MS : 12 * 60 * 60 * 1000;
+const MAX_SOURCE_BLOCKS = PACKAGED_SQL_RELEASE ? SQL_BLOCKS : 3000;
+
 export const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 export function shaFile(file) {
   const hash = createHash('sha256'), fd = openSync(file, 'r'), chunk = Buffer.allocUnsafe(1024 * 1024);
@@ -137,8 +189,12 @@ export function recordRenewal(run, value) {
   try { appendFileSync(join(run, 'renewals.jsonl'), JSON.stringify(value) + '\n'); } catch {}
 }
 
-export function parseArguments(args) {
-  let mode = 'check', blocks = 2500, profile = DEFAULT_PROFILE, run, resumePrices, profitMode, catchupSource, strategy;
+export function parseArguments(args, { profileMode, defaultProfile, maxBlocks } = {}) {
+  const sqlMode = profileMode === 'sql' || (profileMode === undefined && PACKAGED_SQL_RELEASE);
+  const expectedDefaultProfile = defaultProfile ?? DEFAULT_PROFILE;
+  const effectiveMaxBlocks = maxBlocks ?? MAX_SOURCE_BLOCKS;
+  let mode = 'check', blocks = sqlMode ? effectiveMaxBlocks : 2500, profile = expectedDefaultProfile;
+  let run, resumePrices, profitMode, catchupSource, strategy, releasePin;
   const seen = new Set();
   for (let i = 0; i < args.length; i++) {
     const key = args[i];
@@ -149,53 +205,77 @@ export function parseArguments(args) {
     } else if (key === '--blocks') {
       assert(/^[1-9][0-9]*$/.test(args[i + 1] ?? ''), 'invalid block limit');
       blocks = Number(args[++i]);
+    } else if (key === '--release-sha256') {
+      assert(sqlMode, 'unknown option');
+      releasePin = args[++i];
+      assert(/^[a-f0-9]{64}$/.test(releasePin ?? ''), 'invalid release pin');
     } else if (key === '--resume-prices') {
       resumePrices = args[++i];
       assert(['0', '1'].includes(resumePrices), '--resume-prices must be 0 or 1');
     } else if (key === '--profit-mode') {
       profitMode = args[++i];
-      assert(['positive-ev', 'positive-gross-profit'].includes(profitMode), 'invalid profit mode');
+      if (sqlMode) {
+        assert.equal(profitMode, SQL_PROFIT_MODE, 'only positive-ev is authorized on this sealed release');
+      } else {
+        assert(['positive-ev', 'positive-gross-profit'].includes(profitMode), 'invalid profit mode');
+      }
     } else if (key === '--catchup-source') {
       catchupSource = args[++i];
       assert(catchupSource === 'rpc', 'BIGQUERY_PROHIBITED: only rpc catchup source is allowed');
     } else if (key === '--strategy') {
       strategy = args[++i];
-      assert(STRATEGIES.includes(strategy), 'strategy must be blockscan or backrun');
+      assert(STRATEGIES.includes(strategy), `strategy must be one of: ${STRATEGIES.join(', ')}`);
     } else if (key === '--profile') profile = args[++i];
     else if (key === '--run') run = args[++i];
     else throw new Error('unknown option');
   }
-  assert(Number.isSafeInteger(blocks) && blocks >= 1 && blocks <= MAX_SOURCE_BLOCKS, 'block limit must be 1..3000');
+  assert(Number.isSafeInteger(blocks) && blocks >= 1 && blocks <= effectiveMaxBlocks, 'block limit must be 1..3000');
   assert(typeof profile === 'string' && isAbsolute(profile), 'absolute profile required');
+  if (sqlMode) assert.equal(profile, expectedDefaultProfile);
   assert(mode === 'supervise' ? typeof run === 'string' && isAbsolute(run) : run === undefined, 'invalid run option');
   assert(resumePrices === undefined || ['check', 'broadcast'].includes(mode), 'resume-prices is a start/check option');
   assert(profitMode === undefined || ['check', 'broadcast'].includes(mode), 'profit-mode is a start/check option');
   assert(catchupSource === undefined || ['check', 'broadcast'].includes(mode), 'catchup-source is a start/check option');
   assert(strategy === undefined || ['check', 'broadcast'].includes(mode), 'strategy is a start/check option');
-  return { mode, blocks, profile, run, resumePrices, profitMode, catchupSource, strategy };
+  return { mode, blocks, profile, run, resumePrices, profitMode, catchupSource, strategy, releasePin };
 }
 
-/** One strategy per process. Backrun reuses the BlockScan runtime with the MEV Blocker victim trigger. */
-export const STRATEGIES = Object.freeze(['blockscan', 'backrun']);
+/** One strategy per process. Backrun reuses the BlockScan runtime with the configured victim trigger(s). */
+export const STRATEGIES = Object.freeze(['blockscan', 'backrun', 'public-mempool', 'backrun-all']);
 export function permitModeForStrategy(strategy = 'blockscan') {
   assert(STRATEGIES.includes(strategy), 'invalid strategy');
-  return strategy === 'backrun' ? 'backrun' : 'standalone';
+  return strategy === 'blockscan' ? 'standalone' : 'backrun';
 }
 
-export function makeRunConfig(base, profile, run, resumePrices, profitMode = 'positive-ev', catchupSource = 'rpc', strategy = 'blockscan') {
+export function resolveResumePrices(release, requestedResumePrices) {
+  if (requestedResumePrices !== undefined) {
+    assert(requestedResumePrices === '0' || requestedResumePrices === '1', '--resume-prices must be 0 or 1');
+    if (release.priceSource === 'native-fresh') {
+      assert.equal(requestedResumePrices, '0', 'native-fresh release requires --resume-prices 0');
+    }
+    return requestedResumePrices;
+  }
+  return release.priceSource === 'continuation-handoff' ? '1' : '0';
+}
+
+export function makeRunConfig(arg0, arg1, arg2, arg3, arg4, arg5, arg6) {
+  if (typeof arg2 === 'object' && arg2 !== null && (arg2.ready24 !== undefined || arg3?.sqlPolicy !== undefined)) {
+    const configFor = arg3?.sqlPolicy?.configFor ?? sqlConfigFor;
+    return configFor(arg0, arg1, arg2, arg3);
+  }
+  const base = arg0, profile = arg1, run = arg2, resumePrices = arg3;
+  const profitMode = arg4 ?? 'positive-ev', catchupSource = arg5 ?? 'rpc', strategy = arg6 ?? 'blockscan';
   assert(STRATEGIES.includes(strategy), 'invalid strategy');
   assert(resumePrices === undefined || ['0', '1'].includes(resumePrices), 'invalid resume-prices');
   assert(['positive-ev', 'positive-gross-profit'].includes(profitMode), 'invalid profit mode');
   assert(catchupSource === 'rpc', 'BIGQUERY_PROHIBITED: only rpc catchup source is allowed');
-  const scopedResume = base.SEARCHER_BLOCKSCAN_LIVE_READY_SUBSET === "1";
-  if (scopedResume) assert.equal(resumePrices, "1", "scoped live requires an explicit price resume");
+  const scopedResume = base.SEARCHER_BLOCKSCAN_LIVE_READY_SUBSET === '1';
+  if (scopedResume) assert.equal(resumePrices, '1', 'scoped live requires an explicit price resume');
   // The frozen base contains only public, reviewed options; no inherited process environment.
   const result = { ...base,
     SEARCHER_DRY_RUN: '0', SEARCHER_BLOCKSCAN_SUBMIT: '1', SEARCHER_EV_GATE: '1',
     SEARCHER_USE_READY_GENERATION: '1', SEARCHER_DRY_RUN_USE_READY_GENERATION: '0',
     SEARCHER_DRY_RUN_BOTVM_CODE_OVERRIDE: '0', SEARCHER_TEST_DISABLE_DOTENV: '1',
-    SEARCHER_ENABLE_BACKRUN: '0', SEARCHER_ENABLE_MEMPOOL: '0',
-    SEARCHER_ENABLE_MEV_SHARE: '0', SEARCHER_ENABLE_HASH_ONLY: '0',
     SEARCHER_BRIBE_BPS: '9900', SEARCHER_BRIBE_ALL_ABOVE_GAS: '0',
     SEARCHER_BRIBE_GAS_BASIS: 'measured-gas',
     // Never inherit the loss-accepting experiment from an older release.
@@ -210,10 +290,16 @@ export function makeRunConfig(base, profile, run, resumePrices, profitMode = 'po
     MEV_LIVE_MAX_WALLET_ETH: '0.2', BOTVM_OWNER: profile.wallet, BOTVM_ADDRESS: profile.executor,
     SEARCHER_UNIVERSE_REBUILD_CHECKPOINT_PATH: join(run, 'checkpoint.json'),
     SEARCHER_BLOCKSCAN_STARTUP_CACHE_DIR: join(dirname(run), '..', 'startup-cache'),
-    // Backrun: same runtime/pricing/guards; heads advance prices only and victims come from MEV Blocker.
-    SEARCHER_BACKRUN_TRIGGER: strategy === 'backrun' ? 'mev-blocker' : 'off',
-    ...(strategy === 'backrun'
+    // Backrun: same runtime/pricing/guards; heads advance prices only and victims come from MEV Blocker and/or public mempool.
+    SEARCHER_BACKRUN_TRIGGER: strategy === 'backrun' ? 'mev-blocker'
+      : strategy === 'public-mempool' ? 'public-mempool'
+        : strategy === 'backrun-all' ? 'mev-blocker,public-mempool'
+          : 'off',
+    ...(strategy === 'backrun' || strategy === 'backrun-all'
       ? { SEARCHER_BACKRUN_ALLOW_LIVE: '1', SEARCHER_BACKRUN_SHADOW_LOG: join(run, 'backrun-shadow.jsonl') }
+      : {}),
+    ...(strategy === 'public-mempool' || strategy === 'backrun-all'
+      ? { SEARCHER_BACKRUN_ALLOW_LIVE: '1', SEARCHER_PUBLIC_MEMPOOL_SHADOW_LOG: join(run, 'backrun-builder-shadow.jsonl') }
       : {}),
     SEARCHER_BLOCKSCAN_STARTUP_CACHE_NAMESPACE: sha(JSON.stringify([profile.release, profile.ready, profile.executor])),
     SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_ENABLED: resumePrices ?? base.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_ENABLED ?? '0',
@@ -252,31 +338,76 @@ export function makeRunConfig(base, profile, run, resumePrices, profitMode = 'po
 }
 
 export class RunWindow {
-  constructor({ runId, profile, blocks, balance, now, profitMode = 'positive-ev', scopedResume, strategy = 'blockscan' }) {
+  constructor({
+    runId,
+    profile,
+    blocks,
+    balance,
+    now,
+    profitMode = 'positive-ev',
+    scopedResume,
+    strategy = 'blockscan',
+    ready,
+    pin,
+    resumePrices = '0',
+    handoff = null,
+    expectedTip = null,
+    SqlPublicationsClass = SqlPublications,
+  }) {
+    const sqlMode = ready !== undefined || pin !== undefined;
     assert(Number.isSafeInteger(blocks) && blocks >= 1 && blocks <= MAX_SOURCE_BLOCKS);
-    assert(['positive-ev', 'positive-gross-profit'].includes(profitMode), 'invalid profit mode');
+    if (sqlMode) assert.equal(profitMode, SQL_PROFIT_MODE);
+    else assert(['positive-ev', 'positive-gross-profit'].includes(profitMode), 'invalid profit mode');
+    assert(STRATEGIES.includes(strategy), 'invalid strategy');
     assert(balance > 2n * RESERVE && balance <= MAX_WALLET, 'wallet outside bounded range');
     this.blocks = blocks; this.first = null; this.last = null;
-    this.ready = false; this.mode = false; this.transitions = new Map();
-    this.scopedResume = scopedResume;
-    this.scopedReady = false; this.restored = false; this.caughtUp = null;
-    this.scopedPrice = null;
-    this.permit = { schemaVersion: 1, runId, mode: permitModeForStrategy(strategy), profitMode, wallet: profile.wallet,
+    if (sqlMode) {
+      this.pendingHead = null;
+      this.evidence = new SqlPublicationsClass(now, ready, pin, { resumePrices, handoff, expectedTip });
+    } else {
+      this.ready = false; this.mode = false; this.transitions = new Map();
+      this.scopedResume = scopedResume;
+      this.scopedReady = false; this.restored = false; this.caughtUp = null;
+      this.scopedPrice = null;
+    }
+    this.permit = {
+      schemaVersion: 1, runId, mode: permitModeForStrategy(strategy), profitMode, wallet: profile.wallet,
       executor: profile.executor, chainId: 1, status: 'pending',
       firstTargetBlock: 1, lastTargetBlock: blocks, maxBlocks: blocks,
       startedAtMs: now, deadlineAtMs: now + WALL_MS, validUntilMs: now + 30000,
       baselineBalanceWei: balance.toString(), minimumBalanceWei: ((balance + 1n) / 2n).toString(),
-      maxWalletWei: MAX_WALLET.toString() };
+      maxWalletWei: MAX_WALLET.toString(),
+    };
   }
   renew(now, balance) {
     assert(this.permit.status !== 'stopped');
     assert(now >= this.permit.startedAtMs && now < this.permit.deadlineAtMs, 'wall limit');
     assert(now < this.permit.validUntilMs, 'permit expired');
     assert(balance >= BigInt(this.permit.minimumBalanceWei) && balance <= MAX_WALLET, 'wallet circuit breaker');
+    if (this.evidence) this.evidence.checkClock(now);
     this.permit.validUntilMs = Math.min(now + 30000, this.permit.deadlineAtMs);
     return { ...this.permit };
   }
-  observe(line, generation) {
+  observe(line, generationOrNow) {
+    if (this.evidence) {
+      const obs = this.evidence.observe(line, generationOrNow);
+      if (!obs) return null;
+      if (obs.activate) {
+        assert(this.first === null && this.permit.status === 'pending');
+        const proposal = {
+          number: obs.source,
+          hash: this.evidence.price.sourceBlockHash.toLowerCase(),
+        };
+        this.pendingHead = proposal;
+        return { verifyHead: proposal };
+      }
+      if (this.first !== null) {
+        this.last = obs.source;
+        return this.last >= this.first + this.blocks - 1 ? { completed: true } : null;
+      }
+      return null;
+    }
+    const generation = generationOrNow;
     if (line === '[searcher/live] mode=live-submit') this.mode = true;
     if (line === '[searcher/live] mode=dry-run') throw new Error('unexpected dry-run mode');
     if (line.startsWith('[searcher/live] strict ready catalog loaded:')) {
@@ -343,6 +474,42 @@ export class RunWindow {
     }
     return this.last >= this.first + this.blocks - 1 ? { completed: true } : null;
   }
+  confirmHead(proposal, canonicalHead, now) {
+    assert(this.evidence, 'confirmHead requires SQL-policy RunWindow');
+    assert(this.permit.status === 'pending' && this.first === null, 'permit already active or stopped');
+    assert(
+      this.pendingHead &&
+        proposal &&
+        proposal.number === this.pendingHead.number &&
+        proposal.hash.toLowerCase() === this.pendingHead.hash.toLowerCase(),
+      'unexpected head proposal',
+    );
+    assert(
+      canonicalHead &&
+        Number.isSafeInteger(canonicalHead.number) &&
+        canonicalHead.number > 0 &&
+        typeof canonicalHead.hash === 'string' &&
+        /^0x[0-9a-f]{64}$/i.test(canonicalHead.hash),
+      'invalid canonical head',
+    );
+    this.evidence.checkClock(now);
+    if (canonicalHead.number !== proposal.number) {
+      this.pendingHead = null;
+      this.evidence.armed = false;
+      return null;
+    }
+    assert.equal(
+      canonicalHead.hash.toLowerCase(),
+      proposal.hash.toLowerCase(),
+      'proposed head hash is not canonical',
+    );
+    this.pendingHead = null;
+    this.first = proposal.number + 1;
+    this.permit.firstTargetBlock = this.first + 1;
+    this.permit.lastTargetBlock = this.first + this.blocks;
+    this.permit.status = 'active';
+    return { activated: true, from: this.first, to: this.first + this.blocks - 1, count: this.blocks };
+  }
   stop() { this.permit.status = 'stopped'; this.permit.validUntilMs = 0; return { ...this.permit }; }
 }
 
@@ -357,18 +524,42 @@ function assertStartDisk(runs) {
 function verifyRelease(profile, checkDisk = true) {
   assert.equal(profile.schemaVersion, 1); assert.equal(profile.chainId, 1);
   assert(/^0x[0-9a-f]{40}$/i.test(profile.wallet) && /^0x[0-9a-f]{40}$/i.test(profile.executor));
-  for (const key of ['release', 'ready', 'runs', 'node', 'rpcFile']) assert(isAbsolute(profile[key]));
-  assert.equal(realpathSync(profile.release), profile.release, 'release path must be physical');
   const release = json(join(profile.release, 'release.json'));
+  const isSql = Boolean(release.ready24);
+  if (isSql) assert(/^0x[0-9a-f]{64}$/i.test(profile.executorCodeHash));
+  for (const key of (isSql ? ['release', 'runs', 'node', 'rpcFile'] : ['release', 'ready', 'runs', 'node', 'rpcFile'])) {
+    assert(isAbsolute(profile[key]));
+  }
+  assert.equal(realpathSync(profile.release), profile.release, 'release path must be physical');
   assert.equal(sha(readFileSync(join(profile.release, 'release.json'))), profile.releaseSha256, 'release manifest changed');
+  if (isSql) assertSqlTaskProfile(profile, release);
   for (const [path, expected] of release.files) {
     assert(!isAbsolute(path) && !path.split('/').includes('..'));
     const file = join(profile.release, path);
     const digest = lstatSync(file).isSymbolicLink() ? sha(Buffer.from(readlinkSync(file))) : shaFile(file);
     assert.equal(digest, expected, 'release file changed: ' + path);
   }
+  const checks = json(join(profile.release, 'checks.json'));
+  assert.equal(checks.passed, true, 'release checks incomplete');
+  if (isSql) {
+    for (const flag of [
+      'ready24Input', 'frozenRuntimeIdentity', 'coldStartGateTests', 'boundedLauncherTests',
+      'independentReview', 'botvmV2NativeSweep', 'sharedStartupPackageImported',
+    ]) {
+      assert.equal(checks[flag], true, 'required release check: ' + flag);
+    }
+    assert(!Object.hasOwn(release, 'verifiedFreshTable'));
+    const verifiedFreshTable = sqlHandoffFor(release, shaFile);
+    if (release.priceSource === 'continuation-handoff') {
+      assert.equal(checks.continuationHandoffVerified, true, 'required release check: continuationHandoffVerified');
+      assert(verifiedFreshTable, 'sealed continuation handoff table is required');
+    } else {
+      assert(!Object.hasOwn(release, 'signedlessFreshTable'), 'native-fresh release cannot carry a prebuilt price table');
+    }
+    if (checkDisk) assertStartDisk(profile.runs);
+    return { ...release, verifiedFreshTable };
+  }
   assert.equal(shaFile(profile.ready), release.readySha256, 'Ready reference changed');
-  assert.equal(json(join(profile.release, 'checks.json')).passed, true, 'release checks incomplete');
   if (release.config.SEARCHER_BLOCKSCAN_LIVE_READY_SUBSET === '1') {
     const resume = release.scopedResume;
     assert(resume && Array.isArray(resume.families) && resume.families.length > 0);
@@ -390,13 +581,16 @@ function assertNoSearcher() {
   }
 }
 export function verifyLaunchProtocolAcceptance(profile, currentHead, environment) {
+  assert(legacyAcceptanceMod, 'protocol-acceptance-guard.mjs is unavailable in this environment');
   const releaseManifestPath = join(profile.release, 'release.json');
   const releaseEnv = environment ?? (existsSync(releaseManifestPath) ? (json(releaseManifestPath).config ?? {}) : {});
   const venuesRoot = profile.venuesRoot ?? join(profile.release, 'runtime/listener/src/searcher/venues/selector-native');
   const receiptPath =
     profile.acceptanceReceiptPath ??
-    resolveAcceptanceLayout(profile.acceptanceRoot ?? DEFAULT_PROTOCOL_ACCEPTANCE_ROOT).receiptFile;
-  return assertProtocolAcceptanceLaunchReady({
+    legacyAcceptanceMod.resolveAcceptanceLayout(
+      profile.acceptanceRoot ?? legacyAcceptanceMod.DEFAULT_PROTOCOL_ACCEPTANCE_ROOT,
+    ).receiptFile;
+  return legacyAcceptanceMod.assertProtocolAcceptanceLaunchReady({
     venuesRoot,
     receiptPath,
     currentHead,
@@ -404,7 +598,10 @@ export function verifyLaunchProtocolAcceptance(profile, currentHead, environment
   });
 }
 
-async function inspector(profile, scopedResume) {
+async function inspector(profile, releaseOrScoped, resumePrices = '0') {
+  const isSql = Boolean(releaseOrScoped?.ready24);
+  const release = isSql ? releaseOrScoped : null;
+  const scopedResume = isSql ? null : releaseOrScoped;
   privateRegular(profile.rpcFile);
   const endpoint = json(profile.rpcFile).MAINNET_RPC_URL;
   assert(typeof endpoint === 'string' && endpoint.length > 0);
@@ -414,10 +611,52 @@ async function inspector(profile, scopedResume) {
   try {
     assert.equal(BigInt(await provider.send('eth_chainId', [])), 1n);
     const head = await provider.getBlock('latest'); assert(head?.hash);
-    verifyLaunchProtocolAcceptance(profile, head.number);
-    if (scopedResume) {
-      const anchor = await provider.getBlock(scopedResume.sourceBlock);
-      assert.equal(anchor?.hash, scopedResume.sourceBlockHash, 'price checkpoint reorged');
+    let readiness, journal = null, startupPin;
+    if (isSql) {
+      readiness = await verifySqlAcceptedFamilies(head.number);
+      const a = json(join(SQL_RELEASE_DIR, 'acceptance/activation.json'));
+      assert(head.number >= a.discoveryToBlock, 'startup pin is ahead of the head');
+      const anchors = new Map([[release.ready24.toBlock, release.ready24.cutoffHash]]);
+      if (anchors.has(a.discoveryToBlock)) {
+        assert.equal(anchors.get(a.discoveryToBlock).toLowerCase(), a.discoveryHash.toLowerCase());
+      }
+      anchors.set(a.discoveryToBlock, a.discoveryHash);
+      if (release.verifiedFreshTable) {
+        for (const anchor of [
+          release.verifiedFreshTable.binding,
+          release.verifiedFreshTable.raw,
+          release.verifiedFreshTable.price,
+        ]) {
+          assert(head.number >= anchor.number, 'handoff anchor is ahead of the head');
+          if (anchors.has(anchor.number)) {
+            assert.equal(anchors.get(anchor.number).toLowerCase(), anchor.hash.toLowerCase());
+          }
+          anchors.set(anchor.number, anchor.hash.toLowerCase());
+        }
+      }
+      for (const [number, expected] of anchors) {
+        const historical = await provider.getBlock(number);
+        assert.equal(historical?.hash?.toLowerCase(), expected.toLowerCase(), 'startup/SQL anchor is not canonical at ' + number);
+      }
+      if (resumePrices === '1' && release.verifiedFreshTable) {
+        journal = inspectLiveContinuationJournal(SQL_CONTINUATION_DIR, release.verifiedFreshTable);
+        if (journal.status === 'ready') {
+          assert(head.number >= journal.tip.number, 'continuation journal tip is ahead of the head');
+          const tipBlk = await provider.getBlock(journal.tip.number);
+          assert.equal(
+            tipBlk?.hash?.toLowerCase(),
+            journal.tip.hash.toLowerCase(),
+            'continuation journal tip reorged at ' + journal.tip.number,
+          );
+        }
+      }
+      startupPin = { number: a.discoveryToBlock, hash: a.discoveryHash };
+    } else {
+      verifyLaunchProtocolAcceptance(profile, head.number);
+      if (scopedResume) {
+        const anchor = await provider.getBlock(scopedResume.sourceBlock);
+        assert.equal(anchor?.hash, scopedResume.sourceBlockHash, 'price checkpoint reorged');
+      }
     }
     const pin = { blockHash: head.hash, requireCanonical: true };
     const [code, owner, balance] = await Promise.all([
@@ -426,16 +665,23 @@ async function inspector(profile, scopedResume) {
       provider.send('eth_getBalance', [profile.wallet, pin]),
     ]);
     assert.equal(ethers.keccak256(code), profile.executorCodeHash, 'deployed executor changed');
+    if (isSql) {
+      assert(code.toLowerCase().includes(PRODUCTION_BOTVM_NATIVE_SWEEP_MAGIC_HEX), 'deployed executor missing BotVM v2/v3 native 0x10 sweep');
+      assert(code.toLowerCase().includes(PRODUCTION_BOTVM_V3_FAST_OPCODES_MAGIC_HEX), 'deployed executor missing BotVM v3 0x11/0x12 fast opcodes');
+    }
     assert.equal(ethers.AbiCoder.defaultAbiCoder().decode(['address'], owner)[0].toLowerCase(), profile.wallet.toLowerCase(), 'owner mismatch');
     assert(BigInt(balance) > 2n * RESERVE && BigInt(balance) <= MAX_WALLET, 'wallet outside bounded range');
-    return { provider, endpoint, ethers, balance: BigInt(balance), head: head.number };
+    return {
+      provider, endpoint, ethers, balance: BigInt(balance), head: head.number,
+      ...(isSql ? { readiness, journal, startupPin } : {}),
+    };
   } catch (error) { provider.destroy(); throw error; }
 }
 
-async function receiveKey() {
+export async function receiveKey(inputStream = process.stdin) {
   // Only the user-operated client invokes this mode. Never put credentials in argv or output.
   let input = '';
-  for await (const data of process.stdin) { input += data; assert(input.length <= 1024, 'credential input too large'); }
+  for await (const data of inputStream) { input += data; assert(input.length <= 1024, 'credential input too large'); }
   const value = JSON.parse(input);
   const keys = Object.keys(value).sort();
   assert(keys.length === 2 ? keys.join() === 'OWNER_PRIVATE_KEY,confirmation'
@@ -446,19 +692,33 @@ async function receiveKey() {
   return { owner: value.OWNER_PRIVATE_KEY, ...(value.MEV_BLOCKER_KEY === undefined ? {} : { mevBlocker: value.MEV_BLOCKER_KEY }) };
 }
 
+export function redactLauncherLine(line, { secret, endpoint, mevBlockerKey }) {
+  return (mevBlockerKey === undefined ? line : line.replaceAll(mevBlockerKey, '[MEV_BLOCKER_KEY_REDACTED]'))
+    .replaceAll(secret, '[KEY_REDACTED]').replaceAll(endpoint, '[RPC_REDACTED]')
+    .replace(/https?:\/\/[^\s"<>]+/g, '[URL_REDACTED]');
+}
+
 async function start(options, profile, release) {
   assert.equal(process.getuid(), 0, 'root required');
   assert.equal(profile.runs, MANUAL_RUNS, 'cleanup is limited to the manual-live runs directory');
-  if (release.scopedResume) makeRunConfig(release.config, profile, join(profile.runs, 'preflight'),
-    options.resumePrices, options.profitMode, options.catchupSource);
+  const isSql = Boolean(release.ready24);
+  const strategy = options.strategy ?? 'blockscan';
+  assert(STRATEGIES.includes(strategy), 'invalid strategy');
+  const resumePrices = isSql ? resolveResumePrices(release, options.resumePrices) : options.resumePrices;
+  if (isSql) {
+    makeRunConfig(profile, join(profile.runs, 'preflight'), release, { resumePrices, strategy });
+  } else if (release.scopedResume) {
+    makeRunConfig(release.config, profile, join(profile.runs, 'preflight'),
+      options.resumePrices, options.profitMode, options.catchupSource, strategy);
+  }
   assertNoSearcher(); assert(!existsSync(MARKER), 'existing live marker: review active owner first');
-  const check = await inspector(profile, release.scopedResume);
+  const check = await inspector(profile, isSql ? release : release.scopedResume, resumePrices);
   try {
     const received = await receiveKey();
     const key = received.owner;
     assert.equal(new check.ethers.Wallet(key).address.toLowerCase(), profile.wallet.toLowerCase(), 'signer mismatch');
-    const strategy = options.strategy ?? 'blockscan';
-    assert(strategy !== 'backrun' || received.mevBlocker !== undefined, 'backrun strategy requires MEV_BLOCKER_KEY');
+    const needsMevBlockerKey = strategy === 'backrun' || strategy === 'backrun-all';
+    assert(!needsMevBlockerKey || received.mevBlocker !== undefined, 'backrun strategy requires MEV_BLOCKER_KEY');
     // Repeat after network/human input waits; never clean while a previous supervisor is starting/stopping.
     assertNoSearcher(); assert(!existsSync(MARKER), 'existing live marker');
     const service = spawnSync('/usr/bin/systemctl', ['show', UNIT, '-p', 'MainPID', '-p', 'ActiveState'],
@@ -476,28 +736,36 @@ async function start(options, profile, release) {
     assertStartDisk(profile.runs);
     const credential = '/run/' + runId + '.credential.json';
     exclusiveJson(credential, { OWNER_PRIVATE_KEY: key,
-      ...(strategy === 'backrun' ? { MEV_BLOCKER_KEY: received.mevBlocker } : {}) });
+      ...(needsMevBlockerKey ? { MEV_BLOCKER_KEY: received.mevBlocker } : {}) });
     try {
-      copyFileSync(profile.ready, join(run, 'checkpoint.json'), constants.COPYFILE_EXCL);
-      assert.equal(shaFile(join(run, 'checkpoint.json')), release.readySha256);
-      if (release.scopedResume) {
-        const directory = join(run, 'price-continuation');
-        mkdirSync(directory, { mode: 0o700 });
-        for (const [name, digest] of release.files) {
-          if (!name.startsWith('resume/')) continue;
-          const file = name.slice('resume/'.length);
-          assert(/^[a-zA-Z0-9.-]+$/.test(file));
-          const target = join(directory, file);
-          copyFileSync(join(profile.release, name), target, constants.COPYFILE_EXCL);
-          assert.equal(shaFile(target), digest, 'copied journal changed');
+      if (!isSql) {
+        copyFileSync(profile.ready, join(run, 'checkpoint.json'), constants.COPYFILE_EXCL);
+        assert.equal(shaFile(join(run, 'checkpoint.json')), release.readySha256);
+        if (release.scopedResume) {
+          const directory = join(run, 'price-continuation');
+          mkdirSync(directory, { mode: 0o700 });
+          for (const [name, digest] of release.files) {
+            if (!name.startsWith('resume/')) continue;
+            const file = name.slice('resume/'.length);
+            assert(/^[a-zA-Z0-9.-]+$/.test(file));
+            const target = join(directory, file);
+            copyFileSync(join(profile.release, name), target, constants.COPYFILE_EXCL);
+            assert.equal(shaFile(target), digest, 'copied journal changed');
+          }
         }
       }
-      exclusiveJson(join(run, 'request.json'), { schemaVersion: 1, runId, profilePath: options.profile,
+      exclusiveJson(join(run, 'request.json'), {
+        schemaVersion: 1, runId, profilePath: options.profile,
         profileSha256: sha(readFileSync(options.profile)), releaseSha256: profile.releaseSha256,
-        blocks: options.blocks, resumePrices: options.resumePrices ?? null, profitMode: options.profitMode ?? 'positive-ev',
+        blocks: options.blocks, resumePrices: resumePrices ?? null,
+        profitMode: isSql ? SQL_PROFIT_MODE : (options.profitMode ?? 'positive-ev'),
         catchupSource: options.catchupSource ?? 'rpc', strategy,
-        credentialName: 'owner', userInitiated: true, requestedAt: new Date().toISOString() });
-      exclusiveJson(join(run, 'config.json'), makeRunConfig(release.config, profile, run, options.resumePrices, options.profitMode, options.catchupSource, strategy));
+        ...(isSql ? { inputSha256: release.ready24.inputSha256 } : {}),
+        credentialName: 'owner', userInitiated: true, requestedAt: new Date().toISOString(),
+      });
+      exclusiveJson(join(run, 'config.json'), isSql
+        ? makeRunConfig(profile, run, release, { resumePrices, strategy })
+        : makeRunConfig(release.config, profile, run, options.resumePrices, options.profitMode, options.catchupSource, strategy));
       const result = spawnSync('/usr/bin/systemd-run', ['--quiet', '--collect', '--unit=' + UNIT,
         '--property=Restart=no', '--property=Type=exec', '--property=RuntimeMaxSec=43200',
         '--property=TimeoutStopSec=75', '--property=KillMode=control-group', '--property=UMask=0077',
@@ -508,7 +776,11 @@ async function start(options, profile, release) {
         profile.node, join(profile.release, 'bounded-live-launcher.mjs'), '--supervise', '--profile', options.profile, '--run', run],
         { encoding: 'utf8', timeout: 15000 });
       assert.equal(result.status, 0, 'supervisor did not start');
-      console.log(JSON.stringify({ requested: true, unit: UNIT, run, blocks: options.blocks, automaticRestart: false }));
+      console.log(JSON.stringify({
+        requested: true, unit: UNIT, run, blocks: options.blocks,
+        ...(isSql ? { resumePrices, strategy, permitMode: permitModeForStrategy(strategy) } : {}),
+        automaticRestart: false,
+      }));
     } finally {
       // Type=exec returns only after systemd loaded its private credential copy.
       // Its copy is removed by systemd even if the supervisor fails before JS cleanup.
@@ -519,17 +791,26 @@ async function start(options, profile, release) {
 
 async function supervise(options, profile, release) {
   const run = options.run;
+  const isSql = Boolean(release.ready24);
   assert.equal(dirname(run), profile.runs); assert.equal(realpathSync(run), run);
   const request = json(join(run, 'request.json'));
   assert.equal(request.profileSha256, sha(readFileSync(options.profile)));
   assert.equal(request.releaseSha256, profile.releaseSha256);
   assert.equal(request.credentialName, 'owner');
   assert.equal(join(profile.runs, request.runId), run);
+  const strategy = request.strategy ?? 'blockscan';
+  assert(STRATEGIES.includes(strategy), 'invalid strategy');
   assert.equal(request.userInitiated, true);
+  if (isSql) {
+    assert(Number.isSafeInteger(request.blocks) && request.blocks >= 1 && request.blocks <= SQL_BLOCKS);
+    assert.equal(request.profitMode, SQL_PROFIT_MODE);
+    assert.equal(request.catchupSource, 'rpc');
+    assert.equal(request.inputSha256, release.ready24.inputSha256);
+  }
   assert(!existsSync(join(run, 'run-contract.json')), 'a run cannot be started twice');
   assertNoSearcher(); assert(!existsSync(MARKER), 'existing live marker');
   let child, check, window, timer, hardTimer, killTimer, expiryTimer, fd, markerContent, stopping = false, reason = null;
-  let stopDetails = null;
+  let stopDetails = null, headVerifyInFlight = false;
   const memoryBaseline = readMemoryState();
   const permitPath = join(run, 'permit.json');
   const record = (name, value) => exclusiveJson(join(run, name + '.json'), value);
@@ -566,56 +847,132 @@ async function supervise(options, profile, release) {
   };
   process.on('SIGTERM', onSignal); process.on('SIGINT', onSignal);
   try {
-    const strategy = request.strategy ?? 'blockscan';
-    const config = makeRunConfig(release.config, profile, run, request.resumePrices ?? undefined, request.profitMode ?? 'positive-ev', request.catchupSource ?? 'bigquery', strategy);
+    const resumePrices = isSql ? resolveResumePrices(release, request.resumePrices) : undefined;
+    if (isSql) assert(request.resumePrices === undefined || request.resumePrices === resumePrices, 'resumePrices mismatch');
+    const config = isSql
+      ? makeRunConfig(profile, run, release, { resumePrices, strategy })
+      : makeRunConfig(release.config, profile, run, request.resumePrices ?? undefined, request.profitMode ?? 'positive-ev', request.catchupSource ?? 'rpc', strategy);
     assert.deepEqual(config, json(join(run, 'config.json')));
     assert(!existsSync(config.SEARCHER_CREDIT_LIVE_MARKER_PATH));
-    assert.equal(shaFile(config.SEARCHER_UNIVERSE_REBUILD_CHECKPOINT_PATH), release.readySha256);
+    if (isSql) verifySqlTables(release, shaFile);
+    else assert.equal(shaFile(config.SEARCHER_UNIVERSE_REBUILD_CHECKPOINT_PATH), release.readySha256);
     privateRegular(profile.rpcFile);
     fd = openSync(join(run, 'live.log'), 'wx', 0o600);
-    // The scoped receiver verifies the original Ready's exact Family proofs and
-    // graph before restoring. Re-activating it here changes the sealed identity.
-    const runReady = release.scopedResume
-      ? { generation: release.readyGeneration, readySha256: release.readySha256 }
-      : await prepareRunReady({profile,release,config,run,
-        onChild: value => { child = value; }, log: text => writeFileSync(fd,text)});
-    record('ready-activation', runReady);
-    assert(!stopping, 'stopped during Ready activation');
-    check = await inspector(profile, release.scopedResume);
+    let runReady;
+    if (isSql) {
+      if (resumePrices === '1') {
+        assert(release.verifiedFreshTable, 'resumed continuation requires verifiedFreshTable');
+        let journal = inspectLiveContinuationJournal(
+          config.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR,
+          release.verifiedFreshTable,
+        );
+        if (journal.status === 'needs-seed') {
+          rmSync(config.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR, { recursive: true, force: true });
+          mkdirSync(config.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR, { recursive: true, mode: 0o700 });
+          for (const { file, sha256 } of release.verifiedFreshTable.files) {
+            const dest = join(config.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR, file);
+            copyFileSync(join(profile.release, 'price-handoff', file), dest, constants.COPYFILE_EXCL);
+            chmodSync(dest, 0o600);
+            privateRegular(dest);
+            assert.equal(shaFile(dest), sha256, 'copied continuation table changed: ' + file);
+          }
+          journal = inspectLiveContinuationJournal(
+            config.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR,
+            release.verifiedFreshTable,
+          );
+          assert.equal(journal.status, 'ready', 'seeded continuation journal must be ready');
+        }
+        seedBindingsCacheFromContinuation(
+          config.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR,
+          config.SEARCHER_PROGRAM_BINDINGS_CACHE_FILE,
+        );
+      } else if (release.priceSource === 'native-fresh') {
+        assert(!existsSync(config.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR), 'new run must have an empty price journal');
+      }
+      check = await inspector(profile, release, resumePrices);
+      record('sql-intake', {
+        path: config.SEARCHER_SQL_LIVE_INPUT_PATH,
+        sha256: config.SEARCHER_SQL_LIVE_INPUT_SHA256,
+        mode: resumePrices === '1' ? 'continuation-handoff' : 'native-fresh',
+        resumePrices,
+        strategy,
+        journalHeadSequence: check.journal?.headSequence ?? 0,
+        expectedTip: check.journal?.tip ?? null,
+        receipt: release.signedlessFreshTable ?? null,
+      });
+    } else {
+      // The scoped receiver verifies the original Ready's exact Family proofs and
+      // graph before restoring. Re-activating it here changes the sealed identity.
+      runReady = release.scopedResume
+        ? { generation: release.readyGeneration, readySha256: release.readySha256 }
+        : await prepareRunReady({profile,release,config,run,
+          onChild: value => { child = value; }, log: text => writeFileSync(fd,text)});
+      record('ready-activation', runReady);
+      assert(!stopping, 'stopped during Ready activation');
+      check = await inspector(profile, release.scopedResume);
+    }
     const credentialDirectory = process.env.CREDENTIALS_DIRECTORY;
     assert.equal(credentialDirectory, '/run/credentials/' + UNIT);
     const credential = join(credentialDirectory, request.credentialName);
     privateRegular(credential);
     const credentialValue = json(credential);
     const secret = credentialValue.OWNER_PRIVATE_KEY;
-    const mevBlockerKey = strategy === 'backrun' ? credentialValue.MEV_BLOCKER_KEY : undefined;
-    assert(strategy !== 'backrun' || typeof mevBlockerKey === 'string', 'backrun strategy requires MEV_BLOCKER_KEY');
+    const needsMevBlockerKey = strategy === 'backrun' || strategy === 'backrun-all';
+    const mevBlockerKey = needsMevBlockerKey ? credentialValue.MEV_BLOCKER_KEY : undefined;
+    assert(!needsMevBlockerKey || typeof mevBlockerKey === 'string', 'backrun strategy requires MEV_BLOCKER_KEY');
     assert.equal(new check.ethers.Wallet(secret).address.toLowerCase(), profile.wallet.toLowerCase());
-    assert.equal(shaFile(config.SEARCHER_UNIVERSE_REBUILD_CHECKPOINT_PATH), runReady.readySha256);
+    if (isSql) verifySqlTables(release, shaFile);
+    else assert.equal(shaFile(config.SEARCHER_UNIVERSE_REBUILD_CHECKPOINT_PATH), runReady.readySha256);
     assert(!stopping, 'stopped during preflight');
     const now = Date.now();
-    window = new RunWindow({ runId: request.runId, profile, blocks: request.blocks, balance: check.balance, now,
-      profitMode: config.SEARCHER_BLOCKSCAN_PROFIT_MODE, scopedResume: release.scopedResume, strategy });
+    window = isSql
+      ? new RunWindow({
+          runId: request.runId, profile, blocks: request.blocks, balance: check.balance, now,
+          profitMode: config.SEARCHER_BLOCKSCAN_PROFIT_MODE, ready: release.ready24, pin: check.startupPin,
+          resumePrices, handoff: release.verifiedFreshTable, expectedTip: check.journal?.tip ?? null, strategy,
+        })
+      : new RunWindow({
+          runId: request.runId, profile, blocks: request.blocks, balance: check.balance, now,
+          profitMode: config.SEARCHER_BLOCKSCAN_PROFIT_MODE, scopedResume: release.scopedResume, strategy,
+        });
     exclusiveJson(permitPath, window.permit);
     armPermitExpiry();
     markerContent = JSON.stringify({ runId: request.runId, permitPath });
     writeFileSync(MARKER, markerContent, { flag: 'wx', mode: 0o600 });
-    record('run-contract', { schemaVersion: 1, runId: request.runId, broadcast: true, signing: true,
-      userInitiated: true, blockLimit: request.blocks, maxWallMs: WALL_MS, wallet: profile.wallet,
-      executor: profile.executor, config, baselineBalanceWei: check.balance.toString(),
-      minimumBalanceWei: window.permit.minimumBalanceWei, releaseSha256: profile.releaseSha256,
-      sourceBundleSha256: release.sourceBundleSha256, readySourceSha256: release.readySha256,
-      readySha256: runReady.readySha256, readyGeneration: runReady.generation,
-      counting: 'source heights beginning after first state-ready single-transition pass; gaps count',
-      createdAt: new Date(now).toISOString() });
-    const env = { PATH: '/usr/local/bin:/usr/bin:/bin', ...config, MAINNET_RPC_URL: check.endpoint,
+    record('run-contract', isSql
+      ? {
+          schemaVersion: 1, runId: request.runId, broadcast: true, signing: true, userInitiated: true,
+          blockLimit: request.blocks, maxWallMs: WALL_MS, wallet: profile.wallet, executor: profile.executor,
+          strategy, permitMode: window.permit.mode, config,
+          baselineBalanceWei: check.balance.toString(), minimumBalanceWei: window.permit.minimumBalanceWei,
+          releaseSha256: profile.releaseSha256, sourceBundleSha256: release.sourceBundleSha256,
+          ready24: release.ready24, priceSource: resumePrices === '1' ? 'continuation-handoff' : 'native-fresh',
+          resumePrices, receipt: release.signedlessFreshTable ?? null, createdAt: new Date(now).toISOString(),
+        }
+      : {
+          schemaVersion: 1, runId: request.runId, broadcast: true, signing: true,
+          userInitiated: true, blockLimit: request.blocks, maxWallMs: WALL_MS, wallet: profile.wallet,
+          executor: profile.executor, config, baselineBalanceWei: check.balance.toString(),
+          minimumBalanceWei: window.permit.minimumBalanceWei, releaseSha256: profile.releaseSha256,
+          sourceBundleSha256: release.sourceBundleSha256, readySourceSha256: release.readySha256,
+          readySha256: runReady.readySha256, readyGeneration: runReady.generation,
+          counting: 'source heights beginning after first state-ready single-transition pass; gaps count',
+          createdAt: new Date(now).toISOString(),
+        });
+    const env = {
+      PATH: '/usr/local/bin:/usr/bin:/bin', ...config, MAINNET_RPC_URL: check.endpoint,
       OWNER_PRIVATE_KEY: secret, ...(mevBlockerKey === undefined ? {} : { MEV_BLOCKER_KEY: mevBlockerKey }),
       SEARCHER_RUNTIME_COMMIT: release.head,
-      SEARCHER_PREPARED_READY_GENERATION: String(runReady.generation),
-      SEARCHER_PREPARED_READY_SHA256: runReady.readySha256 };
+      ...(isSql ? {} : {
+        SEARCHER_PREPARED_READY_GENERATION: String(runReady.generation),
+        SEARCHER_PREPARED_READY_SHA256: runReady.readySha256,
+      }),
+    };
     child = spawn(profile.node, ['--expose-gc', '--max-old-space-size=11264', '--max-semi-space-size=128', '--import', 'tsx', 'src/searcher/main.ts'],
       { cwd: join(profile.release, 'runtime/listener'), env, stdio: ['ignore', 'pipe', 'pipe'] });
-    record('process', { pid: child.pid, unit: UNIT, startedAt: new Date().toISOString() });
+    record('process', {
+      pid: child.pid, unit: UNIT, ...(isSql ? { strategy } : {}), startedAt: new Date().toISOString(),
+    });
     const redact = line => (mevBlockerKey === undefined ? line : line.replaceAll(mevBlockerKey, '[MEV_BLOCKER_KEY_REDACTED]'))
       .replaceAll(secret, '[KEY_REDACTED]').replaceAll(check.endpoint, '[RPC_REDACTED]')
       .replace(/https?:\/\/[^\s"<>]+/g, '[URL_REDACTED]');
@@ -624,14 +981,53 @@ async function supervise(options, profile, release) {
         try {
           writeFileSync(fd, redact(line) + '\n');
           if (checkPermitExpiry()) return;
-          const observed = window.observe(line, runReady.generation);
-          if (observed?.activated) { writeAtomic(permitPath, window.permit); record('window', observed); }
+          const observed = window.observe(line, isSql ? Date.now() : runReady.generation);
+          if (isSql && observed?.verifyHead && !headVerifyInFlight) {
+            headVerifyInFlight = true;
+            const proposal = observed.verifyHead;
+            check.provider.getBlock('latest').then(
+              latest => {
+                headVerifyInFlight = false;
+                if (stopping || checkPermitExpiry()) return;
+                try {
+                  assert(
+                    latest && Number.isSafeInteger(latest.number) && typeof latest.hash === 'string',
+                    'missing latest block',
+                  );
+                  const confirmed = window.confirmHead(
+                    proposal,
+                    { number: latest.number, hash: latest.hash },
+                    Date.now(),
+                  );
+                  if (confirmed?.activated) {
+                    writeAtomic(permitPath, window.permit);
+                    record('window', confirmed);
+                  }
+                } catch (error) {
+                  stopDetails = { ...failureEvidence(error, 'confirm_canonical_head'), proposal };
+                  stop('observer_failed');
+                }
+              },
+              error => {
+                headVerifyInFlight = false;
+                if (stopping) return;
+                stopDetails = { ...failureEvidence(error, 'fetch_canonical_head'), proposal };
+                stop('observer_failed');
+              },
+            );
+          } else if (!isSql && observed?.activated) {
+            writeAtomic(permitPath, window.permit); record('window', observed);
+          }
           if (observed?.completed) stop('completed_source_window');
         } catch (error) {
-          stopDetails = { ...failureEvidence(error, 'observe_searcher_output'),
-            expectedReadyGeneration: runReady.generation,
-            observedReadyGeneration: /strict ready catalog loaded: generation=(\d+)/.exec(line)?.[1] ?? null,
-            lineSha256: sha(redact(line)) };
+          stopDetails = {
+            ...failureEvidence(error, 'observe_searcher_output'),
+            ...(!isSql ? {
+              expectedReadyGeneration: runReady.generation,
+              observedReadyGeneration: /strict ready catalog loaded: generation=(\d+)/.exec(line)?.[1] ?? null,
+            } : {}),
+            lineSha256: sha(redact(line)),
+          };
           stop('observer_failed');
         }
       });
@@ -694,12 +1090,17 @@ async function supervise(options, profile, release) {
     });
     if (!stopping) stopDetails = { phase: 'searcher_exit', ...ended };
     stop(reason ?? (ended.signal ? 'searcher_signal' : 'searcher_exited'));
-    record('ended', { ...ended, reason, details: stopDetails, first: window.first, last: window.last, at: new Date().toISOString() });
+    record('ended', {
+      ...ended, reason, details: stopDetails, first: window.first, last: window.last,
+      ...(isSql ? { strategy } : {}), at: new Date().toISOString(),
+    });
     if (reason !== 'completed_source_window') process.exitCode = 1;
   } catch (error) {
     if (!stopping) stopDetails = failureEvidence(error, 'supervisor');
     stop('supervisor_failed');
-    if (!existsSync(join(run, 'ended.json'))) record('ended', { reason, details: stopDetails, at: new Date().toISOString() });
+    if (!existsSync(join(run, 'ended.json'))) {
+      record('ended', { reason, details: stopDetails, ...(isSql ? { strategy } : {}), at: new Date().toISOString() });
+    }
     process.exitCode = 1;
   } finally {
     if (child && child.exitCode === null && child.signalCode === null) {
@@ -720,6 +1121,7 @@ async function supervise(options, profile, release) {
 export async function main(args) {
   const options = parseArguments(args);
   if (options.mode === 'stop') {
+    if (options.releasePin !== undefined) assert.equal(json(options.profile).releaseSha256, options.releasePin);
     const result = spawnSync('/usr/bin/systemctl', ['stop', UNIT], { stdio: 'ignore', timeout: 90000 });
     assert.equal(result.status, 0, 'stop failed'); console.log('Stopped the bounded session; no next run scheduled.'); return;
   }
@@ -727,28 +1129,67 @@ export async function main(args) {
     const result = spawnSync('/usr/bin/systemctl', ['show', UNIT, '-p', 'ActiveState', '-p', 'SubState', '-p', 'MainPID'], { encoding: 'utf8' });
     console.log(result.stdout.trim()); return;
   }
-  const profile = json(options.profile), release = verifyRelease(profile, options.mode !== 'broadcast');
+  const profile = json(options.profile);
+  if (options.mode !== 'supervise' && options.releasePin !== undefined) {
+    assert.equal(profile.releaseSha256, options.releasePin);
+  }
+  const release = verifyRelease(profile, options.mode !== 'broadcast');
   assert.equal(realpathSync(process.argv[1]), join(profile.release, 'bounded-live-launcher.mjs'), 'entry point differs from configured release');
   if (options.mode === 'supervise') return supervise(options, profile, release);
   assertNoSearcher(); assert(!existsSync(MARKER), 'existing live marker');
   if (options.mode === 'broadcast') return start(options, profile, release);
   assert.equal(profile.runs, MANUAL_RUNS);
-  if (release.scopedResume) makeRunConfig(release.config, profile, join(profile.runs, 'preflight'),
-    options.resumePrices, options.profitMode, options.catchupSource);
+  const isSql = Boolean(release.ready24);
+  const strategy = options.strategy ?? 'blockscan';
+  const resumePrices = isSql ? resolveResumePrices(release, options.resumePrices) : undefined;
+  let preflightCfg;
+  if (isSql) {
+    preflightCfg = makeRunConfig(profile, join(profile.runs, 'preflight'), release, { resumePrices, strategy });
+  } else if (release.scopedResume) {
+    makeRunConfig(release.config, profile, join(profile.runs, 'preflight'),
+      options.resumePrices, options.profitMode, options.catchupSource, strategy);
+  }
   const cleanup = cleanupOldRunLogs(profile.runs);
-  const check = await inspector(profile, release.scopedResume);
-  try { console.log(JSON.stringify({ checkOnly: true, signing: false, broadcast: false, head: check.head,
-    blocks: options.blocks, walletBalanceWei: check.balance.toString(), release: profile.release,
-    profitMode: options.profitMode ?? 'positive-ev',
-    catchupSource: options.catchupSource ?? 'rpc',
-    strategy: options.strategy ?? 'blockscan',
-    bribeBasis: options.profitMode === 'positive-gross-profit' ? 'positive-ev-after-gas-first; gross-before-gas-fallback' : 'profit-after-gas',
-    bribeBps: 9900, bribeGasBasis: 'measured-gas', gasLimitBufferBps: 3000,
-    nodeHeapMiB: 11264, serviceMemoryMaxGiB: 13,
-    readyGeneration: release.readyGeneration, readyReused: true, automaticRestart: false,
-    oldRunCleanup: { mode: 'preview', eligibleFiles: cleanup.files.length,
-      eligibleAllocatedBytes: cleanup.eligibleAllocatedBytes, skipped: cleanup.skipped } })); }
-  finally { check.provider.destroy(); }
+  const check = await inspector(profile, isSql ? release : release.scopedResume, resumePrices);
+  try {
+    console.log(JSON.stringify(isSql ? {
+      checkOnly: true, signing: false, broadcast: false, head: check.head,
+      preflightPart: 'ready24-bounded-operator', launchReady: true, blocks: options.blocks,
+      strategy, permitMode: permitModeForStrategy(strategy),
+      walletBalanceWei: check.balance.toString(), release: profile.release,
+      executor: profile.executor, executorCodeHash: profile.executorCodeHash,
+      botvmRawEntry: true, bribeMode: 'coinbase-transfer', nativeCoinbaseSweep: true,
+      profitMode: SQL_PROFIT_MODE, catchupSource: 'rpc',
+      bribeBasis: 'positive-ev-after-gas-only', bribeBps: 9900, bribeGasBasis: 'measured-gas',
+      gasLimitBufferBps: 3000, nodeHeapMiB: 11264, serviceMemoryMaxGiB: 13,
+      ready24: release.ready24, releaseSha256: profile.releaseSha256, sourceBundleSha256: release.sourceBundleSha256,
+      priceSource: release.priceSource, resumePrices,
+      continuationDir: preflightCfg.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR,
+      restoredSourceBlock: resumePrices === '1' ? check.journal?.tip?.number ?? null : null,
+      journalStatus: check.journal?.status ?? null, journalHeadSequence: check.journal?.headSequence ?? null,
+      receipt: release.signedlessFreshTable ?? null,
+      startupLimitSeconds: SQL_STARTUP_MS / 1000, formalLimitSeconds: SQL_FORMAL_MS / 1000,
+      idleLimitSeconds: SQL_IDLE_MS / 1000, automaticRestart: false,
+      referenceWethInput: '0.02', rpcTransportMaxConcurrency: 96, rustEnumeration: true,
+      maxCandidates: 256, solverTopKAfterP: 32, earlySubmit: true, refineCandidates: 512,
+      maxPrefixDrawdownBps: 100, activeSelectors: check.readiness.activeCount,
+      acceptanceAnchor: check.readiness.tableAnchorBlock,
+      oldRunCleanup: { mode: 'preview', eligibleFiles: cleanup.files.length,
+        eligibleAllocatedBytes: cleanup.eligibleAllocatedBytes, skipped: cleanup.skipped },
+    } : {
+      checkOnly: true, signing: false, broadcast: false, head: check.head,
+      blocks: options.blocks, walletBalanceWei: check.balance.toString(), release: profile.release,
+      profitMode: options.profitMode ?? 'positive-ev',
+      catchupSource: options.catchupSource ?? 'rpc',
+      strategy,
+      bribeBasis: options.profitMode === 'positive-gross-profit' ? 'positive-ev-after-gas-first; gross-before-gas-fallback' : 'profit-after-gas',
+      bribeBps: 9900, bribeGasBasis: 'measured-gas', gasLimitBufferBps: 3000,
+      nodeHeapMiB: 11264, serviceMemoryMaxGiB: 13,
+      readyGeneration: release.readyGeneration, readyReused: true, automaticRestart: false,
+      oldRunCleanup: { mode: 'preview', eligibleFiles: cleanup.files.length,
+        eligibleAllocatedBytes: cleanup.eligibleAllocatedBytes, skipped: cleanup.skipped },
+    }));
+  } finally { check.provider.destroy(); }
 }
 
 if (process.argv[1] && pathToFileURL(realpathSync(resolve(process.argv[1]))).href === import.meta.url) {

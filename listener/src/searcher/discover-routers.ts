@@ -5,8 +5,8 @@ import { ethers } from "ethers";
 import {
   appendForceIncludeRouters,
   DEFAULT_FORCE_INCLUDE_ROUTERS_PATH,
+  loadForceIncludeRouters,
 } from "./force-include.js";
-import { buildMempoolToAddressFilter } from "./main.js";
 import { PRODUCTION_STRICT_FAMILY_DECLARATIONS } from
   "./strict-production-family-declarations.js";
 
@@ -321,7 +321,10 @@ async function main(): Promise<void> {
   const fromBlock = Math.max(0, latest - args.blocks + 1);
   const forceIncludePath = args.forceIncludePath ?? DEFAULT_FORCE_INCLUDE_ROUTERS_PATH;
   const allowlist = new Set(
-    buildMempoolToAddressFilter([], forceIncludePath).map((addr) => addr.toLowerCase()),
+    [
+      ...PRODUCTION_STRICT_FAMILY_DECLARATIONS.canonicalIntakeTargets,
+      ...loadForceIncludeRouters(forceIncludePath),
+    ].map((addr) => addr.toLowerCase()),
   );
 
   const result = await discoverRouters({

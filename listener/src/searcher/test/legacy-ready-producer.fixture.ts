@@ -71,8 +71,7 @@ export async function initializeReadyProducer({
   const liveResume = boundedLiveReadyResume && subsetPriceMode === "resume" &&
     process.env.SEARCHER_DRY_RUN === "0" && process.env.SEARCHER_BLOCKSCAN_SUBMIT === "1";
   if (liveSubset && (!useReadyGeneration || blindUseIncumbentReady ||
-      (!drySubset && !liveResume) ||
-      process.env.SEARCHER_ENABLE_BACKRUN !== "0" || process.env.SEARCHER_ENABLE_MEMPOOL !== "0")) {
+      (!drySubset && !liveResume))) {
     throw new Error("Ready subset requires a sealed dry-run or a bounded live resume");
   }
   if (preparedReady) {

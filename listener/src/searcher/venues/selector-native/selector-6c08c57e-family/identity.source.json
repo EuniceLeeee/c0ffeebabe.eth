@@ -1,0 +1,87 @@
+{
+  "format": "identity-options/v1",
+  "selector": "0x6c08c57e",
+  "signature": "function swapExactTokensForTokens(address, address, uint256, uint256, address)",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_6C08C57E_ENABLED"
+  },
+  "options": [
+    {
+      "id": "single-base-to-liquidity",
+      "tokenIn": "function baseAsset() view returns (address)",
+      "tokenOut": "function liquidityAsset() view returns (address)",
+      "checks": [
+        {
+          "call": "function paused() view returns (bool)",
+          "equals": false
+        },
+        {
+          "call": "function claimDelay() view returns (uint256)",
+          "min": 1
+        }
+      ]
+    },
+    {
+      "id": "single-liquidity-to-base",
+      "tokenIn": "function liquidityAsset() view returns (address)",
+      "tokenOut": "function baseAsset() view returns (address)",
+      "checks": [
+        {
+          "call": "function paused() view returns (bool)",
+          "equals": false
+        },
+        {
+          "call": "function claimDelay() view returns (uint256)",
+          "min": 1
+        }
+      ]
+    },
+    {
+      "id": "multi-base-to-liquidity",
+      "tokenIn": "$scope.tokenIn",
+      "tokenOut": "function liquidityAsset() view returns (address)",
+      "checks": [
+        {
+          "call": "function paused() view returns (bool)",
+          "equals": false
+        },
+        {
+          "call": "function claimDelay() view returns (uint256)",
+          "min": 1
+        },
+        {
+          "call": "function getReserves(address) view returns (uint256, uint256)",
+          "args": [
+            "$scope.tokenIn"
+          ],
+          "output": 0,
+          "min": 0
+        }
+      ]
+    },
+    {
+      "id": "multi-liquidity-to-base",
+      "tokenIn": "function liquidityAsset() view returns (address)",
+      "tokenOut": "$scope.tokenOut",
+      "checks": [
+        {
+          "call": "function paused() view returns (bool)",
+          "equals": false
+        },
+        {
+          "call": "function claimDelay() view returns (uint256)",
+          "min": 1
+        },
+        {
+          "call": "function getReserves(address) view returns (uint256, uint256)",
+          "args": [
+            "$scope.tokenOut"
+          ],
+          "output": 0,
+          "min": 0
+        }
+      ]
+    }
+  ]
+}

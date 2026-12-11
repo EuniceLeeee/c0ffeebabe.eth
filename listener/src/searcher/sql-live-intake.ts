@@ -108,7 +108,7 @@ export function resolveVerifiedTouchBindingsFromEnvOrReceipt(options: {
   let touchBindingsPath = env.SEARCHER_TOUCH_BINDINGS_PATH?.trim() || "";
   let touchBindingsSha256 = env.SEARCHER_TOUCH_BINDINGS_SHA256?.trim().toLowerCase() || "";
   const candidateReceipt = options.receiptPath?.trim() || env.SEARCHER_PROTOCOL_ACCEPTANCE_RECEIPT_PATH?.trim() || "";
-  if ((!touchBindingsPath || !touchBindingsSha256) && candidateReceipt) {
+  if (!touchBindingsPath && !touchBindingsSha256 && candidateReceipt) {
     const receiptPath = resolve(candidateReceipt);
     if (existsSync(receiptPath)) {
       const receiptDoc = JSON.parse(readFileSync(receiptPath, "utf8")) as {
@@ -120,15 +120,20 @@ export function resolveVerifiedTouchBindingsFromEnvOrReceipt(options: {
       ) {
         const candidatePath = resolve(dirname(receiptPath), receiptDoc.touchBindings.path);
         if (existsSync(candidatePath) || enforceTouchBindings) {
-          touchBindingsPath ||= candidatePath;
-          touchBindingsSha256 ||= receiptDoc.touchBindings.sha256.toLowerCase();
+          touchBindingsPath = candidatePath;
+          touchBindingsSha256 = receiptDoc.touchBindings.sha256.toLowerCase();
         }
       }
     }
   }
   const candidateSqlInput = options.sqlInputPath?.trim() || env.SEARCHER_SQL_LIVE_INPUT_PATH?.trim() || "";
-  if ((!touchBindingsPath || !touchBindingsSha256) && candidateSqlInput) {
+  // Sibling auto-discovery (self-computed SHA) is strictly limited to non-enforcing dry-run/replay/analysis.
+  // In live / enforce mode the SHA must come from env or the sealed acceptance receipt.
+  if (!enforceTouchBindings && !touchBindingsPath && !touchBindingsSha256 && candidateSqlInput) {
     const sqlInputDir = dirname(resolve(candidateSqlInput));
+    const readyRootReal = env.SEARCHER_READY_ROOT?.trim()
+      ? realpathSync(resolve(env.SEARCHER_READY_ROOT))
+      : undefined;
     const candidateBindingsPaths = [
       join(sqlInputDir, "edge-touch-bindings.ndjson.gz"),
       ...(env.SEARCHER_READY_ROOT
@@ -137,16 +142,19 @@ export function resolveVerifiedTouchBindingsFromEnvOrReceipt(options: {
     ];
     for (const candidateBindings of candidateBindingsPaths) {
       if (existsSync(candidateBindings) && statSync(candidateBindings).isFile()) {
+        if (readyRootReal && !realpathSync(candidateBindings).startsWith(readyRootReal + "/")) {
+          continue;
+        }
         touchBindingsPath = candidateBindings;
         touchBindingsSha256 = createHash("sha256").update(readFileSync(candidateBindings)).digest("hex");
         break;
       }
     }
   }
-  if (!enforceTouchBindings && !touchBindingsPath) return undefined;
+  if (!enforceTouchBindings && !touchBindingsPath && !touchBindingsSha256) return undefined;
   assert(
     touchBindingsPath && /^[a-f0-9]{64}$/.test(touchBindingsSha256),
-    "live / enforce mode requires verified SEARCHER_TOUCH_BINDINGS_PATH and SEARCHER_TOUCH_BINDINGS_SHA256",
+    "live / enforce mode requires verified SEARCHER_TOUCH_BINDINGS_PATH and SEARCHER_TOUCH_BINDINGS_SHA256 (or receipt touchBindings)",
   );
   const touchBindings = loadVerifiedTouchBindingsTableSync(
     touchBindingsPath,

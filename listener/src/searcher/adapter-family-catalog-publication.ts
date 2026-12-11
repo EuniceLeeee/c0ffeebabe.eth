@@ -2506,7 +2506,8 @@ function assertFamilyDomain(domain: FamilyDomain): void {
     domain !== "swap" &&
     domain !== "protocol" &&
     domain !== "funding" &&
-    domain !== "credit"
+    domain !== "credit" &&
+    domain !== "claim"
   ) {
     throw new Error(`invalid Family domain ${String(domain)}`);
   }

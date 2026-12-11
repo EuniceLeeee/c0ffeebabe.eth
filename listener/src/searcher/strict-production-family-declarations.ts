@@ -72,7 +72,7 @@ export interface StrictSwapObservationGroup {
 type RoutePluginProjection = {
   readonly manifest: {
     readonly familyId: FamilyId;
-    readonly domain: "swap" | "protocol" | "credit" | "funding";
+    readonly domain: "swap" | "protocol" | "credit" | "funding" | "claim";
     readonly poolAdapterIds?: readonly string[];
     readonly edgeAdapterIds?: readonly string[];
     readonly ownedActionAdapterIds: readonly string[];
@@ -105,6 +105,7 @@ export class StrictProductionFamilyDeclarations {
   readonly routeFamilies: readonly StrictRouteFamilyDeclaration[];
   readonly fundingActionIds: readonly string[];
   readonly creditActionIds: readonly string[];
+  readonly claimActionIds: readonly string[];
   readonly oracleVictims: readonly StrictOracleVictimDescriptor[];
   readonly swapObservationGroups: readonly StrictSwapObservationGroup[];
 
@@ -129,6 +130,7 @@ export class StrictProductionFamilyDeclarations {
       readonly planningPriority: number;
     }> = [];
     const creditActionIds: string[] = [];
+    const claimActionIds: string[] = [];
     const oracleVictims: StrictOracleVictimDescriptor[] = [];
     const oracleVictimIds = new Set<string>();
     const swapObservationGroups: StrictSwapObservationGroup[] = [];
@@ -154,6 +156,10 @@ export class StrictProductionFamilyDeclarations {
             planningPriority,
           }),
         ));
+        continue;
+      }
+      if (manifest.domain === "claim") {
+        claimActionIds.push(...manifest.ownedActionAdapterIds);
         continue;
       }
       if (manifest.domain !== "swap" && manifest.domain !== "protocol" &&
@@ -277,6 +283,7 @@ export class StrictProductionFamilyDeclarations {
       ).map((entry) => entry.actionId),
     );
     this.creditActionIds = uniqueActionIds("credit", creditActionIds);
+    this.claimActionIds = uniqueActionIds("claim", claimActionIds);
     this.oracleVictims = Object.freeze(oracleVictims);
     this.swapObservationGroups = Object.freeze(swapObservationGroups);
     this.routeFamilies = Object.freeze(routeFamilies);
@@ -461,7 +468,7 @@ function createStrictOracleVictimDescriptor(
 }
 
 function uniqueActionIds(
-  domain: "funding" | "credit",
+  domain: "funding" | "credit" | "claim",
   actionIds: readonly string[],
 ): readonly string[] {
   const unique = [...new Set(actionIds)];

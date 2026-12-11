@@ -1,0 +1,40 @@
+{
+  "format": "selector-oracle-touch/v1",
+  "selector": "0x6c08c57e",
+  "probes": [
+    {
+      "id": "origin-arm-market-and-underlying",
+      "kind": "oracle-getters",
+      "rootCalls": [
+        {
+          "to": "$pool",
+          "call": "function activeMarket() view returns (address)"
+        },
+        {
+          "to": "$tokenIn",
+          "call": "function liquidityPool() view returns (address)"
+        },
+        {
+          "to": "$tokenOut",
+          "call": "function liquidityPool() view returns (address)"
+        },
+        {
+          "to": "$tokenIn",
+          "call": "function eETH() view returns (address)"
+        },
+        {
+          "to": "$tokenOut",
+          "call": "function eETH() view returns (address)"
+        },
+        {
+          "to": "$tokenIn",
+          "call": "function stETH() view returns (address)"
+        },
+        {
+          "to": "$tokenOut",
+          "call": "function stETH() view returns (address)"
+        }
+      ]
+    }
+  ]
+}

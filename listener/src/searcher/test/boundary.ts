@@ -100,6 +100,17 @@ const DISALLOWED_TX_HASH_BRANCH = /if\s*\([^)]*txHash[^)]*={2,3}\s*["']0x[0-9a-f
 const DISALLOWED_FIXED_SPLIT = /\botherHalf\s*=.*\/\s*2n/;
 const DISALLOWED_IMPACT_DIRECTION = /\bimpact\.direction\s*===/;
 
+const FORBIDDEN_CLAIM_IMPORTS = [
+  "blockscan-effective-mid",
+  "sql-edge-live-producer",
+  "live-sql-pricing-admission",
+  "quoted-edge-funnel-gate",
+  "planner/planner",
+  "solver/solver",
+  "blockscan-rust-artifact",
+  "selector-native/",
+];
+
 /**
  * Live-vs-Test Single-Source Parity Guard:
  * Rules shared with Live MUST live in isolated Live modules (`live-conversion-physics.mjs`
@@ -473,6 +484,77 @@ function checkProjectWideBigQueryBanGate(failures: string[]): void {
   }
 }
 
+const FORBIDDEN_LEGACY_BACKRUN_ENV_VARS = [
+  "SEARCHER_ENABLE_BACKRUN",
+  "SEARCHER_ENABLE_MEMPOOL",
+  "SEARCHER_ENABLE_MEV_SHARE",
+];
+
+const FORBIDDEN_DELETED_LEGACY_MODULES = [
+  "mempool-intake",
+  "mempool-intake-refresh-signal",
+  "backrun-candidate-pipeline",
+  "backrun-execution-source",
+  "backrun-live-policy",
+  "victim-source-quality",
+  "hybrid-live-backend",
+  "rpc-anvil-live-backend",
+  "rpc-victim-replay",
+  "pending-evidence-admission-queue",
+  "pending-evidence-session",
+  "mempool-router-filter",
+  "victim-source-filter",
+  "hashonly-submit-gate",
+];
+
+const BUILDER_ENDPOINT_TOKENS = [
+  "relay.flashbots.net",
+  "titanbuilder.xyz",
+  "rpc.beaverbuild.org",
+  "rpc.bombora.build",
+  "rpc.bobthebuilder.xyz",
+];
+
+function checkLegacyBackrunRemovalBoundary(failures: string[]): void {
+  const repoRoot = resolve("..");
+  for (const file of walkSourceFiles(LISTENER_SRC_ROOT)) {
+    const rel = relative(process.cwd(), file);
+    if (
+      rel.startsWith("src/searcher/test/") ||
+      rel.includes("/test/") ||
+      /\.test\./.test(rel)
+    ) {
+      continue;
+    }
+    const text = readFileSync(file, "utf8");
+    for (const envVar of FORBIDDEN_LEGACY_BACKRUN_ENV_VARS) {
+      if (text.includes(envVar)) {
+        failures.push(
+          `[legacy-backrun-removal] ${rel}: forbidden legacy backrun env "${envVar}" must not be reintroduced outside tests`,
+        );
+      }
+    }
+  }
+  for (const file of walkSourceFiles(SCRIPTS_ROOT)) {
+    const relFromRepo = relative(repoRoot, file);
+    if (
+      /\.test\./.test(relFromRepo) ||
+      relFromRepo.includes("/test/") ||
+      relFromRepo.includes("/tests/")
+    ) {
+      continue;
+    }
+    const text = readFileSync(file, "utf8");
+    for (const envVar of FORBIDDEN_LEGACY_BACKRUN_ENV_VARS) {
+      if (text.includes(envVar)) {
+        failures.push(
+          `[legacy-backrun-removal] ${relFromRepo}: forbidden legacy backrun env "${envVar}" must not be reintroduced outside tests`,
+        );
+      }
+    }
+  }
+}
+
 function main(): void {
   assertVictimFixturesAreNotArbs();
   const failures: string[] = [];
@@ -482,6 +564,7 @@ function main(): void {
 
   checkLiveTestSingleSourceParity(failures);
   checkProjectWideBigQueryBanGate(failures);
+  checkLegacyBackrunRemovalBoundary(failures);
 
   for (const file of walk(SEARCHER_ROOT)) {
     const rel = relative(process.cwd(), file);
@@ -500,6 +583,16 @@ function main(): void {
         if (reimplPattern.test(text)) {
           failures.push(
             `[live-test-parity] ${rel}: must not re-implement 1-in-1-out conversion physics (${reimplPattern}); import src/searcher/live-conversion-physics.mjs instead`,
+          );
+        }
+      }
+    }
+
+    if (rel.startsWith("src/searcher/claim/") && !/\.test\./.test(rel)) {
+      for (const forbidden of FORBIDDEN_CLAIM_IMPORTS) {
+        if (text.includes(forbidden)) {
+          failures.push(
+            `[claim-boundary] ${rel}: claim module must not import swap-gate/DFS/effective-mid/family internals ("${forbidden}")`,
           );
         }
       }
@@ -530,6 +623,35 @@ function main(): void {
       !rel.startsWith("src/searcher/test/")
     ) {
       failures.push(`[unified-backrun] ${rel}: MEV Blocker endpoints belong to orderflow/ (source) and execution/ (channel) only`);
+    }
+    for (const builderToken of BUILDER_ENDPOINT_TOKENS) {
+      if (
+        text.includes(builderToken) &&
+        !rel.startsWith("src/searcher/execution/") &&
+        !rel.startsWith("src/searcher/test/")
+      ) {
+        failures.push(
+          `[unified-backrun] ${rel}: builder endpoint URL "${builderToken}" belongs to execution/ and test/ only`,
+        );
+      }
+    }
+    if (
+      (text.includes("newPendingTransactions") ||
+        (rel.includes("mempool-source") && !rel.startsWith("src/searcher/orderflow/"))) &&
+      !rel.startsWith("src/searcher/orderflow/") &&
+      !rel.startsWith("src/searcher/test/")
+    ) {
+      failures.push(
+        `[unified-backrun] ${rel}: public mempool orderflow source belongs strictly in src/searcher/orderflow/`,
+      );
+    }
+    for (const deletedMod of FORBIDDEN_DELETED_LEGACY_MODULES) {
+      const importRe = new RegExp(`from\\s+["'][^"']*\\b${deletedMod}\\b`);
+      if (importRe.test(text)) {
+        failures.push(
+          `[unified-backrun] ${rel}: must not import deleted legacy module "${deletedMod}"`,
+        );
+      }
     }
 
     if (rel === "src/searcher/test/protocol-acceptance-test.ts") {

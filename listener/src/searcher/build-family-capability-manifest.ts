@@ -40,7 +40,7 @@ import {
   productionFamilySourceDirectory,
 } from "./venues/production-families/tracked-sources.js";
 import { syncDeclarativeProductionEntries, type DeclarativeProductionEntry } from "./build-declarative-production.js";
-type StrictFamilyDomain = "swap" | "protocol" | "funding" | "credit";
+type StrictFamilyDomain = "swap" | "protocol" | "funding" | "credit" | "claim";
 
 const STRICT_DOMAIN_CONSTRUCTORS: Readonly<
   Record<string, StrictFamilyDomain>
@@ -49,6 +49,7 @@ const STRICT_DOMAIN_CONSTRUCTORS: Readonly<
   defineProtocolFamily: "protocol",
   defineFundingFamily: "funding",
   defineCreditFamily: "credit",
+  defineClaimFamily: "claim",
 });
 
 export interface BuildFamilyCapabilityShadowOptions {
@@ -544,7 +545,7 @@ async function declarativeProtocolRecords(input: {
     input.issues.push(issue(sourceLabel, "invalid_production_entry", message));
     return [];
   };
-  if (input.source.text !== entry.source || !["protocol", "swap", "funding", "credit"].includes(entry.domain) ||
+  if (input.source.text !== entry.source || !["protocol", "swap", "funding", "credit", "claim"].includes(entry.domain) ||
       !ts.isIdentifier(call.expression) || call.expression.text !== "defineSelectorFamilyModule" ||
       call.arguments.length !== 1 || (call.typeArguments?.length ?? 0) !== 0)
     return fail("selector-native production source/domain differs from its validated entry");

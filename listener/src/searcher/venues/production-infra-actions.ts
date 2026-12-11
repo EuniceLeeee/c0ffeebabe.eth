@@ -1,5 +1,8 @@
 import { assertBalanceAdapter } from "../../adapters/assert-balance.js";
-import { runtimeAmountFlowAdapter } from "../../adapters/runtime-amount-program.js";
+import {
+  runtimeAmountFlowAdapter,
+  runtimeClaimExitFlowAdapter,
+} from "../../adapters/runtime-amount-program.js";
 import { executionAssetBoundaryAdapter } from "../execution-asset-boundary.js";
 import { actualAmountCaseAdapter, actualAmountStepAdapter, actualAmountFlowAdapter } from "../../adapters/actual-amount-flow.js";
 import {
@@ -20,6 +23,7 @@ import type { ActionAdapter } from "../../types.js";
 export const PRODUCTION_INFRA_ACTION_ADAPTERS = Object.freeze([
   assertBalanceAdapter,
   runtimeAmountFlowAdapter,
+  runtimeClaimExitFlowAdapter,
   executionAssetBoundaryAdapter,
   actualAmountCaseAdapter,
   actualAmountStepAdapter,

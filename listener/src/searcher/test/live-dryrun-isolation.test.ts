@@ -277,7 +277,6 @@ function buildAtomicFixture(
       config: {
         ...resolveBlockScanAtomicPolicy({
           SEARCHER_BLOCKSCAN_PROFIT_MODE: "positive-ev",
-          SEARCHER_ENABLE_BACKRUN: "0",
           SEARCHER_EV_GATE: "1",
           SEARCHER_BRIBE_BPS: "5000",
         }),
@@ -910,10 +909,6 @@ test("priceWarmOnly incremental resume defers baseline rotation until warm() suc
       SEARCHER_BLOCKSCAN_SUBMIT: "0",
       SEARCHER_DRY_RUN_BOTVM_CODE_OVERRIDE: "1",
       SEARCHER_ENABLE_BLOCK_SCAN: "1",
-      SEARCHER_ENABLE_BACKRUN: "0",
-      SEARCHER_ENABLE_MEMPOOL: "0",
-      SEARCHER_ENABLE_MEV_SHARE: "0",
-      SEARCHER_ENABLE_HASH_ONLY: "0",
       SEARCHER_LIVE_BACKEND: "rpc",
       SEARCHER_BLOCKSCAN_FINAL_SIM_METHOD: "eth_simulateV1",
       SEARCHER_BLOCKSCAN_ACTIVITY_MODE: "logs",

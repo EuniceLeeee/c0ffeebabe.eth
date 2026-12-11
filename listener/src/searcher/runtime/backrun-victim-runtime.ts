@@ -1,6 +1,7 @@
 import { ethers } from "ethers";
 import { ADDR } from "../../shared/constants/addresses.js";
 import { loadBotVmRuntimeCode } from "../../shared/executor/botvm-executor.js";
+import type { BlockScanObservedHeader } from "../blockscan-observed-header.js";
 import type { BlockScanStateSnapshot } from "../blockscan-state-coordinator.js";
 import { BackrunOverlayGraph } from "../backrun/backrun-overlay-graph.js";
 import { BackrunRouteCompilerImpl } from "../backrun/backrun-route-compiler.js";
@@ -80,9 +81,24 @@ export interface BackrunVictimRuntime {
     readonly skipSenderNonceCheck?: boolean;
     readonly blockPrefixTxs?: readonly BackrunPendingTxEvent[];
     readonly evalBudgetMs?: number;
+    readonly onWaveReady?: (wave: BackrunEvaluatedWave) => Promise<void> | void;
     readonly signal?: AbortSignal;
   }): Promise<BackrunEvaluationReport>;
   shutdown(): Promise<void>;
+}
+
+function toBackrunBlockHeader(
+  raw: Pick<BlockScanObservedHeader, "number" | "hash" | "parentHash" | "timestamp" | "baseFeePerGas" | "gasLimit" | "gasUsed">,
+): BackrunBlockHeader {
+  return {
+    number: raw.number,
+    hash: raw.hash.toLowerCase(),
+    parentHash: raw.parentHash.toLowerCase(),
+    timestamp: raw.timestamp,
+    baseFeePerGas: raw.baseFeePerGas ?? 0n,
+    gasLimit: raw.gasLimit,
+    gasUsed: raw.gasUsed,
+  };
 }
 
 function parseHeader(raw: Record<string, unknown>): BackrunBlockHeader {
@@ -254,7 +270,14 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
   let stopped = false;
   let pricingApplyInFlight: Promise<void> | undefined;
 
-  const applyResolvedPricing = (snapshot: BlockScanStateSnapshot, resolvedHead: BackrunBlockHeader): void => {
+  const resolveHead = (resolvedHead: BackrunBlockHeader): void => {
+    head = resolvedHead;
+    const waiters = headWaiters;
+    headWaiters = [];
+    for (const w of waiters) w(resolvedHead);
+  };
+
+  const applyPricingSnapshot = (snapshot: BlockScanStateSnapshot): void => {
     const result = graph.applyPricing(snapshot);
     if (result.mode === "initial" || result.mode === "rebuild") {
       tokenEdgeById = new Map(graph.tokenEdgeIndex());
@@ -266,10 +289,6 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
       generation: snapshot.generation,
     };
     compiler.advanceHeadSource(source);
-    head = resolvedHead;
-    const waiters = headWaiters;
-    headWaiters = [];
-    for (const w of waiters) w(resolvedHead);
 
     const due =
       !authoritySource ||
@@ -291,21 +310,61 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     }
   };
 
-  const onPricing = (snapshot: BlockScanStateSnapshot): void => {
+  const initial = runtime.latestPricingSnapshot();
+  let latestPublishedSnapshot: BlockScanStateSnapshot | null = initial?.effectiveMids?.complete
+    ? initial
+    : null;
+  const resolveInlineHeader = (
+    targetHash: string,
+    publishedHeader?: BlockScanObservedHeader,
+  ): BackrunBlockHeader | undefined => {
+    if (head && head.hash === targetHash) return head;
+    if (publishedHeader && publishedHeader.hash.toLowerCase() === targetHash) {
+      return toBackrunBlockHeader(publishedHeader);
+    }
+    const runtimeHeader = runtime.headerFor?.(targetHash);
+    if (runtimeHeader && runtimeHeader.hash.toLowerCase() === targetHash) {
+      return toBackrunBlockHeader(runtimeHeader);
+    }
+    return undefined;
+  };
+  const fetchBackrunHeaderWithRetry = async (
+    blockNumber: number,
+    blockHash: string,
+    seq: number,
+  ): Promise<BackrunBlockHeader> => {
+    try {
+      return await readBackrunHeader(rpc, blockHash);
+    } catch (firstError) {
+      if (stopped || seq !== pricingSeq) throw firstError;
+      log(
+        `header read failed block=${blockNumber} (retrying once): ` +
+          `${firstError instanceof Error ? firstError.message : String(firstError)}`,
+      );
+      return readBackrunHeader(rpc, blockHash);
+    }
+  };
+  const onPricing = (snapshot: BlockScanStateSnapshot, publishedHeader?: BlockScanObservedHeader): void => {
     if (!snapshot.effectiveMids?.complete || stopped) return;
+    latestPublishedSnapshot = snapshot;
     const seq = ++pricingSeq;
     const targetHash = snapshot.sourceBlockHash.toLowerCase();
-    if (head && head.hash === targetHash) {
-      applyResolvedPricing(snapshot, head);
+    const inlineHeader = resolveInlineHeader(targetHash, publishedHeader);
+    // Always apply the pricing publication immediately; never drop or delay a block's graph update.
+    applyPricingSnapshot(snapshot);
+    if (inlineHeader) {
+      resolveHead(inlineHeader);
       return;
     }
-    const p = readBackrunHeader(rpc, snapshot.sourceBlockHash)
+    head = undefined;
+    const p = fetchBackrunHeaderWithRetry(snapshot.sourceBlock, snapshot.sourceBlockHash, seq)
       .then((h) => {
         if (stopped || seq !== pricingSeq) return;
-        applyResolvedPricing(snapshot, h);
+        resolveHead(h);
       })
       .catch((error) => {
-        log(`header read failed block=${snapshot.sourceBlock}: ${error instanceof Error ? error.message : String(error)}`);
+        if (stopped || seq !== pricingSeq) return;
+        log(`header read failed after retry block=${snapshot.sourceBlock}: ${error instanceof Error ? error.message : String(error)}`);
       })
       .finally(() => {
         if (pricingApplyInFlight === p) pricingApplyInFlight = undefined;
@@ -314,7 +373,6 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
   };
 
   const unsubscribe = runtime.onPricingPublished(onPricing);
-  const initial = runtime.latestPricingSnapshot();
   if (initial?.effectiveMids?.complete) onPricing(initial);
 
   const root = runtime.strictRuntimeRoot();
@@ -344,6 +402,73 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     ...(options.round3bTailBudgetMs !== undefined ? { round3bTailBudgetMs: options.round3bTailBudgetMs } : {}),
     ...(options.getOwnerAvailableEthWei ? { getOwnerAvailableEthWei: options.getOwnerAvailableEthWei } : {}),
     ...(options.onWaveReady ? { onWaveReady: options.onWaveReady } : {}),
+    ...(options.dryRun && runtime.claimEnabled && runtime.evaluateClaimsForSnapshot
+      ? {
+          onVictimLogsClaimCheck: async ({
+            victimTx,
+            head: evalHead,
+            victimLogs,
+            prefixVictimCalls,
+            ethPrefixCalls,
+            emitWave,
+            signal: claimSignal,
+            deadlineAtMs: claimDeadline,
+          }) => {
+            const snap = latestPublishedSnapshot ?? runtime.latestPricingSnapshot();
+            if (!snap?.effectiveMids?.complete) return null;
+            const report = await runtime.evaluateClaimsForSnapshot({
+              snapshot: snap,
+              header: {
+                number: evalHead.number,
+                hash: evalHead.hash,
+                parentHash: evalHead.parentHash,
+                transactionHashes: [],
+                timestamp: evalHead.timestamp,
+                baseFeePerGas: evalHead.baseFeePerGas,
+                gasUsed: evalHead.gasUsed,
+                gasLimit: evalHead.gasLimit,
+              },
+              logs: victimLogs,
+              readPrefixCalls: prefixVictimCalls,
+              simPrefixCalls: ethPrefixCalls,
+              victimTxHash: victimTx.hash,
+              simulator,
+              onWaveReady: emitWave,
+              signal: claimSignal,
+              deadlineAtMs: claimDeadline,
+            }).catch((err) => {
+              log(`claim check failed victim=${victimTx.hash}: ${err instanceof Error ? err.message : String(err)}`);
+              return null;
+            });
+            if (!report?.winner) return null;
+            const best = report.winner;
+            return {
+              wave: 1,
+              victimTxHash: victimTx.hash,
+              targetBlock: evalHead.number + 1,
+              replacementUuid: `claim:${best.claimQuote.instance.instanceId}`,
+              edgeIds: best.candidate.exitEdgeIds,
+              amountInWeth: 0n,
+              profitToken: best.built.plan.profitToken,
+              expectedGrossProfitRaw: best.simulation.netProfit,
+              bribeMode: best.effectiveBribeMode,
+              maxPriorityFeePerGas:
+                best.effectiveBribeMode === "gas-priority-fee" && best.ev.gasUnits > 0n
+                  ? best.ev.bidEth / best.ev.gasUnits
+                  : 0n,
+              executeCalldataHex: best.built.calldata,
+              sweepCalldataHex: "0x",
+              expectedGrossProfitWeth: best.ev.expectedProfitEth,
+              expectedBaseGasCostWei: best.ev.gasCostEth,
+              coinbaseBidWei: best.ev.bidEth,
+              expectedNetProfitWei: best.ev.netEvWei,
+              gasUsed: best.ev.gasUnits,
+              nextBaseFeePerGas: best.ev.maxBaseFeePerGas,
+              evalMs: 0,
+            };
+          },
+        }
+      : {}),
   });
   const defaultEvaluator = evaluatorFor();
 
@@ -373,6 +498,7 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
         ...(input.minedTxHashes ? { minedTxHashes: input.minedTxHashes } : {}),
         ...(input.skipSenderNonceCheck ? { skipSenderNonceCheck: true } : {}),
         ...(input.blockPrefixTxs ? { blockPrefixTxs: input.blockPrefixTxs } : {}),
+        ...(input.onWaveReady ? { onWaveReady: input.onWaveReady } : {}),
         ...(input.signal ? { signal: input.signal } : {}),
       });
     },
@@ -467,6 +593,9 @@ export function pendingTxFromRpc(raw: Record<string, unknown>): BackrunPendingTx
     ...(Array.isArray(raw.accessList) ? { accessList: raw.accessList as BackrunPendingTxEvent["accessList"] } : {}),
     ...(Array.isArray(raw.authorizationList)
       ? { authorizationList: raw.authorizationList as BackrunPendingTxEvent["authorizationList"] }
+      : {}),
+    ...(Array.isArray(raw.blobVersionedHashes) && raw.blobVersionedHashes.length > 0
+      ? { blobVersionedHashes: raw.blobVersionedHashes as readonly string[] }
       : {}),
   };
 }

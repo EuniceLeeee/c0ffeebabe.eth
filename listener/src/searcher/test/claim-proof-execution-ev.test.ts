@@ -1,0 +1,731 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import { ethers } from "ethers";
+import { compilePlan } from "../../compiler.js";
+import { ADDR } from "../../shared/constants/addresses.js";
+import type { ResolvedBlockScanQuote } from "../detector/blockscan-scanner-core.js";
+import type { BlockScanStateSnapshot } from "../blockscan-state-coordinator.js";
+import type { TokenEdge } from "../planner/token-graph.js";
+import { createProfitTokenValuation, DEFAULT_PROFIT_TOKEN_VALUATION } from "../profit-token-valuation.js";
+import { DryRunBundleRouter } from "../execution/bundle-router.js";
+import type { EthSimulateV1Simulator } from "../simulator/eth-simulate-v1.js";
+import {
+  buildDeclarativeClaimProofRequest,
+  runDeclarativeClaimProof,
+  verifyDeclarativeClaimProof,
+} from "../venues/declarative-claim-proof.js";
+import { compileSelectorNativeClaimFamily } from "../venues/selector-native-claim.js";
+import type { CanonicalSource } from "../venues/adapter-request-program.js";
+import type { CanonicalEdgeId } from "../venues/blockscan-state-capability.js";
+import { CLAIM_EXIT } from "../templates/path-template.js";
+import { ClaimRegistry } from "../claim/claim-registry.js";
+import { evaluateClaimOpportunities } from "../claim/claim-candidate-source.js";
+import {
+  buildClaimExitPlan,
+  extractExitScreenEdges,
+  selectClaimExitPaths,
+} from "../claim/claim-exit-planner.js";
+import { inspectRuntime } from "./runtime-program-testkit.js";
+
+const WETH = ADDR.WETH.toLowerCase();
+const USDC = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
+const TOKEN_X = "0x000000000000000000000000000000000000aaaa";
+const TOKEN_M = "0x000000000000000000000000000000000000bbbb";
+const PAIR = "0x0000000000000000000000000000000000006db0";
+const EXECUTOR = "0x00000000000000000000000000000000b07c0de5";
+const OWNER = "0x1000000000000000000000000000000000000001";
+
+const SOURCE: CanonicalSource = {
+  number: 26_591_514,
+  hash: `0x${"cd".repeat(32)}`,
+  generation: 1,
+};
+
+const HEADER = {
+  number: SOURCE.number,
+  hash: SOURCE.hash,
+  parentHash: `0x${"12".repeat(32)}`,
+  transactionHashes: [],
+  timestamp: 1_750_000_000,
+  baseFeePerGas: 1_000_000_000n,
+  gasUsed: 10_000_000n,
+  gasLimit: 30_000_000n,
+};
+
+const ERC20_IFACE = new ethers.Interface([
+  "function balanceOf(address) view returns (uint256)",
+]);
+const SKIM_IFACE = new ethers.Interface([
+  "function skim(address to)",
+]);
+
+function loadClaimPlugin() {
+  const def = JSON.parse(
+    readFileSync(
+      new URL(
+        "../venues/selector-native/selector-bc25cf77-family/selector-bc25cf77.json",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  return compileSelectorNativeClaimFamily(def).claim;
+}
+
+function makeEdge(
+  id: string,
+  target: string,
+  tokenIn: string,
+  tokenOut: string,
+  amountIn: bigint,
+  amountOut: bigint,
+): [string, ResolvedBlockScanQuote] {
+  const edge: TokenEdge = {
+    canonicalEdgeId: id as CanonicalEdgeId,
+    instanceKey: target,
+    adapterId: "execution:0x022c0d9f:test",
+    target,
+    observationTarget: target,
+    stateResourceKey: `res:${target}`,
+    tokenIn,
+    tokenOut,
+    slotKind: "swap",
+    edgeKind: "swap",
+    leavesStandingPosition: false,
+  };
+  return [
+    id,
+    {
+      kind: "external-swap",
+      pool: target,
+      edges: [edge],
+      mid: Number(amountOut) / Number(amountIn),
+      feeBps: 30,
+      depthProxy: 100,
+      quoteAmountIn: amountIn,
+      quoteAmountOut: amountOut,
+    },
+  ];
+}
+
+test("declarative-claim-proof enforces positive surplus, zero side effects, and zero seeded input", async () => {
+  const claimSemantics = loadClaimPlugin();
+  const quotedSurplus = 203_240_000_000_000n;
+  const calldata = claimSemantics.execution.buildCalldata({
+    target: PAIR,
+    tokenOut: TOKEN_X,
+    executor: EXECUTOR,
+    recipient: EXECUTOR,
+    sideKey: "token0",
+    metadata: { reserveIndex: 0 },
+  });
+  const request = buildDeclarativeClaimProofRequest({
+    id: "proof-1",
+    target: PAIR,
+    tokenOut: TOKEN_X,
+    otherTokens: [WETH],
+    calldata,
+  });
+
+  assert.equal(request.overrideIntent.tokenBalances?.length, 0);
+  assert.equal(request.overrideIntent.nativeBalanceWei, undefined);
+
+  const okResult = {
+    id: "proof-1",
+    ok: true as const,
+    completion: "returned" as const,
+    source: SOURCE,
+    data: "0x",
+    provenance: { kind: "revm-strict" as const, fingerprint: "fp-1" },
+    effects: {
+      tokenDeltas: [
+        { token: TOKEN_X, account: EXECUTOR, delta: quotedSurplus },
+        { token: WETH, account: EXECUTOR, delta: 0n },
+      ],
+      nativeDeltas: [{ account: EXECUTOR, delta: 0n }],
+    },
+  };
+  assert.doesNotThrow(() =>
+    verifyDeclarativeClaimProof({
+      request,
+      result: okResult,
+      source: SOURCE,
+      tokenOut: TOKEN_X,
+      otherTokens: [WETH],
+      executor: EXECUTOR,
+      quotedSurplus,
+    }),
+  );
+
+  // Also allows ETH strictly <= 0 (gas-only native change)
+  assert.doesNotThrow(() =>
+    verifyDeclarativeClaimProof({
+      request,
+      result: {
+        ...okResult,
+        effects: {
+          ...okResult.effects,
+          nativeDeltas: [{ account: EXECUTOR, delta: -21_000n }],
+        },
+      },
+      source: SOURCE,
+      tokenOut: TOKEN_X,
+      otherTokens: [WETH],
+      executor: EXECUTOR,
+      quotedSurplus,
+    }),
+  );
+
+  // Rejection cases:
+  assert.throws(
+    () =>
+      verifyDeclarativeClaimProof({
+        request,
+        result: okResult,
+        source: SOURCE,
+        tokenOut: TOKEN_X,
+        otherTokens: [WETH],
+        executor: EXECUTOR,
+        quotedSurplus: 0n,
+      }),
+    /positive quoted surplus/,
+  );
+
+  assert.throws(
+    () =>
+      verifyDeclarativeClaimProof({
+        request,
+        result: {
+          ...okResult,
+          effects: {
+            tokenDeltas: [
+              { token: TOKEN_X, account: EXECUTOR, delta: quotedSurplus - 1n },
+              { token: WETH, account: EXECUTOR, delta: 0n },
+            ],
+            nativeDeltas: [{ account: EXECUTOR, delta: 0n }],
+          },
+        },
+        source: SOURCE,
+        tokenOut: TOKEN_X,
+        otherTokens: [WETH],
+        executor: EXECUTOR,
+        quotedSurplus,
+      }),
+    /differs from quoted surplus/,
+  );
+
+  // Share-based rebasing tokens (e.g. eETH/stETH) may round by 1 raw unit on transfer;
+  // executionRoundingRawUnits=1n admits 1n wei discrepancy while rejecting >= 2n wei.
+  assert.doesNotThrow(() =>
+    verifyDeclarativeClaimProof({
+      request,
+      result: {
+        ...okResult,
+        effects: {
+          tokenDeltas: [
+            { token: TOKEN_X, account: EXECUTOR, delta: quotedSurplus - 1n },
+            { token: WETH, account: EXECUTOR, delta: 0n },
+          ],
+          nativeDeltas: [{ account: EXECUTOR, delta: 0n }],
+        },
+      },
+      source: SOURCE,
+      tokenOut: TOKEN_X,
+      otherTokens: [WETH],
+      executor: EXECUTOR,
+      quotedSurplus,
+      executionRoundingRawUnits: 1n,
+    }),
+  );
+  assert.throws(
+    () =>
+      verifyDeclarativeClaimProof({
+        request,
+        result: {
+          ...okResult,
+          effects: {
+            tokenDeltas: [
+              { token: TOKEN_X, account: EXECUTOR, delta: quotedSurplus - 2n },
+              { token: WETH, account: EXECUTOR, delta: 0n },
+            ],
+            nativeDeltas: [{ account: EXECUTOR, delta: 0n }],
+          },
+        },
+        source: SOURCE,
+        tokenOut: TOKEN_X,
+        otherTokens: [WETH],
+        executor: EXECUTOR,
+        quotedSurplus,
+        executionRoundingRawUnits: 1n,
+      }),
+    /differs from quoted surplus/,
+  );
+
+  assert.throws(
+    () =>
+      verifyDeclarativeClaimProof({
+        request,
+        result: {
+          ...okResult,
+          effects: {
+            tokenDeltas: [
+              { token: TOKEN_X, account: EXECUTOR, delta: quotedSurplus },
+              { token: WETH, account: EXECUTOR, delta: 1n },
+            ],
+            nativeDeltas: [{ account: EXECUTOR, delta: 0n }],
+          },
+        },
+        source: SOURCE,
+        tokenOut: TOKEN_X,
+        otherTokens: [WETH],
+        executor: EXECUTOR,
+        quotedSurplus,
+      }),
+    /non-zero side effect/,
+  );
+
+  assert.throws(
+    () =>
+      verifyDeclarativeClaimProof({
+        request,
+        result: {
+          ...okResult,
+          effects: {
+            ...okResult.effects,
+            nativeDeltas: [{ account: EXECUTOR, delta: 1n }],
+          },
+        },
+        source: SOURCE,
+        tokenOut: TOKEN_X,
+        otherTokens: [WETH],
+        executor: EXECUTOR,
+        quotedSurplus,
+      }),
+    /positive native ETH side effect/,
+  );
+
+  assert.throws(
+    () =>
+      verifyDeclarativeClaimProof({
+        request: {
+          ...request,
+          overrideIntent: {
+            caller: { kind: "executor" },
+            tokenBalances: [{ token: WETH, amount: 1n }],
+          },
+        },
+        result: okResult,
+        source: SOURCE,
+        tokenOut: TOKEN_X,
+        otherTokens: [WETH],
+        executor: EXECUTOR,
+        quotedSurplus,
+      }),
+    /zero seeded input/,
+  );
+
+  // runDeclarativeClaimProof integration against mock StrictSimulationTransport
+  let seenTokenBalances = -1;
+  await runDeclarativeClaimProof({
+    transport: {
+      async simulate({ request: simReq }) {
+        seenTokenBalances = simReq.overrideIntent.tokenBalances?.length ?? 0;
+        return {
+          data: "0x",
+          effects: okResult.effects,
+        };
+      },
+    },
+    claimSemantics,
+    source: SOURCE,
+    callerAuthority: { executor: EXECUTOR, transactionOrigin: OWNER },
+    target: PAIR,
+    tokenOut: TOKEN_X,
+    otherTokens: [WETH],
+    quotedSurplus,
+  });
+  assert.equal(seenTokenBalances, 0);
+});
+
+test("CLAIM_EXIT exit-path selection selects 0-hop when flash-loanable and best 1-2 hop otherwise", () => {
+  const screen = new Map<string, ResolvedBlockScanQuote>([
+    makeEdge("e-x-m", "0x0000000000000000000000000000000000000101", TOKEN_X, TOKEN_M, 1_000n, 2_000n),
+    makeEdge("e-m-weth", "0x0000000000000000000000000000000000000102", TOKEN_M, WETH, 2_000n, 1_900n),
+    // Worse direct 1-hop X -> WETH
+    makeEdge("e-x-weth-low", "0x0000000000000000000000000000000000000103", TOKEN_X, WETH, 1_000n, 1_500n),
+    // Same-pool 2-hop MUST be skipped (resource conflict)
+    makeEdge("e-x-m-conflict", "0x0000000000000000000000000000000000000102", TOKEN_X, TOKEN_M, 1_000n, 5_000n),
+    // USDC direct swap
+    makeEdge("e-usdc-weth", "0x0000000000000000000000000000000000000104", USDC, WETH, 2_000_000n, 990_000_000_000_000n),
+  ]);
+  const exitEdges = extractExitScreenEdges(screen);
+  const settlementTokens = new Set([WETH, USDC]);
+  const valuation = createProfitTokenValuation([], );
+
+  // 1. When T = USDC is in flash-loanable set -> primary 0-hop exit selected (plus WETH comparison if coinbase-transfer)
+  const forUsdc = selectClaimExitPaths({
+    claimToken: USDC,
+    surplusAmount: 2_000_000n,
+    settlementTokens,
+    exitEdges,
+    valuation,
+    ethUsd: 2000,
+    configuredBribeMode: "coinbase-transfer",
+  });
+  assert.equal(forUsdc[0]!.hops, 0);
+  assert.equal(forUsdc[0]!.settlementToken, USDC);
+  assert.equal(forUsdc[0]!.effectiveBribeMode, "gas-priority-fee");
+  assert.ok(forUsdc.some((c) => c.hops === 1 && c.settlementToken === WETH && c.effectiveBribeMode === "coinbase-transfer"));
+
+  // 2. When T = TOKEN_X is NOT in flash-loanable set -> picks 2-hop (1900n) over 1-hop (1500n), skipping conflicting pool (5000n)
+  const forX = selectClaimExitPaths({
+    claimToken: TOKEN_X,
+    surplusAmount: 1_000n,
+    settlementTokens,
+    exitEdges,
+    valuation,
+    ethUsd: 2000,
+    configuredBribeMode: "coinbase-transfer",
+  });
+  assert.equal(forX[0]!.hops, 2);
+  assert.equal(forX[0]!.expectedOut, 1_900n);
+  assert.deepEqual(forX[0]!.exitEdgeIds, ["e-x-m", "e-m-weth"]);
+  assert.equal(forX[0]!.settlementToken, WETH);
+  assert.equal(forX[0]!.effectiveBribeMode, "coinbase-transfer");
+});
+
+test("Claim pseudo-leg and runtime-claim-exit-flow compile cleanly and execute in RuntimeAmountProgram", async () => {
+  await import("../../adapters/index.js");
+  const claimSemantics = loadClaimPlugin();
+  const registry = await ClaimRegistry.build({
+    edges: [{ candidateInstanceKey: "e0", selector: "0x022c0d9f", poolAddress: PAIR, tokenIn: TOKEN_X, tokenOut: WETH }],
+    verifyEagerly: false,
+  });
+  const [instance] = registry.seedVerifiedTarget(registry.targets[0]!.targetKey, [
+    { sideKey: "token0", tokenOut: TOKEN_X, metadata: { reserveIndex: 0 } },
+  ]);
+
+  const fakeSwapProg = ethers.hexlify(
+    new Uint8Array([
+      1, // version 1
+      10, ...ethers.getBytes("0x0000000000000000000000000000000000001234"), 0, 0, 0,
+    ]),
+  );
+
+  const exitCandidate = {
+    settlementToken: WETH,
+    hops: 1 as const,
+    exitEdges: [
+      {
+        canonicalEdgeId: "exit-1" as CanonicalEdgeId,
+        instanceKey: "0x0000000000000000000000000000000000001234",
+        adapterId: "execution:0x022c0d9f:test",
+        target: "0x0000000000000000000000000000000000001234",
+        tokenIn: TOKEN_X,
+        tokenOut: WETH,
+        slotKind: "swap" as const,
+        edgeKind: "swap" as const,
+        leavesStandingPosition: false,
+      },
+    ],
+    exitEdgeIds: ["exit-1"],
+    expectedOut: 100n,
+    expectedEthValue: 100n,
+    effectiveBribeMode: "coinbase-transfer" as const,
+  };
+
+  const built = buildClaimExitPlan({
+    claimQuote: { instance: instance!, amount: 500n, source: SOURCE },
+    candidate: exitCandidate,
+    executor: EXECUTOR,
+    precompiledExitLegs: [{ tokenIn: TOKEN_X, tokenOut: WETH, program: fakeSwapProg }],
+    minimumReturn: 90n,
+  });
+  assert.ok(built);
+  assert.equal(built.plan.flashAmount, 0n);
+  assert.equal(built.plan.templateName, CLAIM_EXIT.name);
+  assert.equal(built.scriptBytes[0], 0x0e);
+  // First 32 bytes after 0x0e = amount (0n), followed by 3-byte program length
+  assert.equal(BigInt(ethers.hexlify(built.scriptBytes.slice(1, 33))), 0n);
+
+  // Execute the compiled RuntimeAmountProgram bytecode via inspectRuntime!
+  const runtimeProgHex = ethers.hexlify(built.scriptBytes.slice(36));
+  let execBalX = 0n;
+  let execBalWeth = 1_000n;
+  const observedCalls: string[] = [];
+  const res = inspectRuntime(
+    runtimeProgHex,
+    0n,
+    {
+      call(c) {
+        observedCalls.push(`${c.static ? "STATIC" : "CALL"}:${c.target.toLowerCase()}:${c.data.slice(0, 10).toLowerCase()}`);
+        const sel = c.data.slice(0, 10).toLowerCase();
+        if (sel === ERC20_IFACE.getFunction("balanceOf")!.selector.toLowerCase()) {
+          const bal = c.target.toLowerCase() === TOKEN_X ? execBalX : execBalWeth;
+          return ERC20_IFACE.encodeFunctionResult("balanceOf", [bal]);
+        }
+        if (sel === SKIM_IFACE.getFunction("skim")!.selector.toLowerCase() && c.target.toLowerCase() === PAIR) {
+          const [recip] = SKIM_IFACE.decodeFunctionData("skim", c.data);
+          assert.equal(recip.toLowerCase(), EXECUTOR);
+          execBalX += 500n; // skim sends 500 TOKEN_X to executor
+          return "0x";
+        }
+        if (c.target.toLowerCase() === "0x0000000000000000000000000000000000001234") {
+          execBalX -= 500n; // exit swap consumes exact 500 TOKEN_X
+          execBalWeth += 100n; // exit swap delivers 100 WETH (> minimumReturn 90n)
+          return "0x";
+        }
+        return "0x";
+      },
+    },
+    { output: true },
+  );
+  assert.equal(res.registers[0], 100n);
+  assert.ok(observedCalls.includes(`CALL:${PAIR}:0xbc25cf77`));
+
+  // Also ensure compilePlan accepts 0-hop standalone claim cleanly without exit legs.
+  const claimOnly = buildClaimExitPlan({
+    claimQuote: { instance: instance!, amount: 500n, source: SOURCE },
+    candidate: {
+      settlementToken: TOKEN_X,
+      hops: 0,
+      exitEdges: [],
+      exitEdgeIds: [],
+      expectedOut: 500n,
+      expectedEthValue: 500n,
+      effectiveBribeMode: "gas-priority-fee",
+    },
+    executor: EXECUTOR,
+  });
+  assert.ok(claimOnly);
+  const zeroHopProg = ethers.hexlify(compilePlan(claimOnly.plan.root, EXECUTOR).slice(36));
+  execBalX = 0n;
+  const zeroHopRes = inspectRuntime(
+    zeroHopProg,
+    0n,
+    {
+      call(c) {
+        const sel = c.data.slice(0, 10).toLowerCase();
+        if (sel === ERC20_IFACE.getFunction("balanceOf")!.selector.toLowerCase()) {
+          return ERC20_IFACE.encodeFunctionResult("balanceOf", [execBalX]);
+        }
+        if (sel === SKIM_IFACE.getFunction("skim")!.selector.toLowerCase()) {
+          execBalX += 500n;
+          return "0x";
+        }
+        return "0x";
+      },
+    },
+    { output: true },
+  );
+  assert.equal(zeroHopRes.registers[0], 500n);
+  // Suppress unused import notice if claimSemantics check stays explicit
+  assert.equal(claimSemantics.version, 1);
+});
+
+test("ClaimCandidateSource records dry-run submissions and compares bribe modes by net EV", async () => {
+  await import("../../adapters/index.js");
+  const registry = await ClaimRegistry.build({
+    edges: [{ candidateInstanceKey: "e0", selector: "0x022c0d9f", poolAddress: PAIR, tokenIn: USDC, tokenOut: WETH }],
+    verifyEagerly: false,
+  });
+  const [usdcInst] = registry.seedVerifiedTarget(registry.targets[0]!.targetKey, [
+    { sideKey: "token0", tokenOut: USDC, metadata: { reserveIndex: 0 } },
+  ]);
+
+  const screen = new Map<string, ResolvedBlockScanQuote>([
+    // Exit USDC -> WETH yields 0.005 ETH after swap fee while 0-hop USDC yields 0.006 ETH ($12 at $2000/ETH)
+    makeEdge("e-usdc-weth", "0x0000000000000000000000000000000000000999", USDC, WETH, 12_000_000n, 5_000_000_000_000_000n),
+  ]);
+  const [edgeId, quote] = [...screen.entries()][0]!;
+  const pricingSnapshot = {
+    sourceBlock: SOURCE.number,
+    sourceBlockHash: SOURCE.hash,
+    generation: SOURCE.generation,
+    graph: { edges: [quote.edges[0]!] },
+    coverage: { resolvedEdgeKeys: [edgeId] },
+    effectiveMids: {
+      complete: true,
+      source: SOURCE,
+      referenceWethInput: 20_000_000_000_000_000n,
+      rows: new Map([
+        [
+          edgeId,
+          {
+            status: "quoted" as const,
+            edgeId,
+            instanceKey: quote.pool,
+            tokenIn: USDC,
+            tokenOut: WETH,
+            amountIn: quote.quoteAmountIn,
+            amountOut: quote.quoteAmountOut,
+            quotedAt: SOURCE,
+          },
+        ],
+      ]),
+    },
+  } as unknown as BlockScanStateSnapshot;
+
+  const router = new DryRunBundleRouter(EXECUTOR);
+  const mockSim: Pick<EthSimulateV1Simulator, "simulate"> = {
+    async simulate(plan) {
+      return {
+        success: true,
+        profitToken: plan.profitToken,
+        grossProfit: plan.netProfit,
+        gasUsed: 120_000n,
+        netProfit: plan.netProfit,
+        calldata: "0x09c5eabe",
+        scriptHex: "0x01",
+      };
+    },
+  };
+  const ethUsdIface = new ethers.Interface([
+    "function latestRoundData() view returns (uint80,int256,uint256,uint256,uint80)",
+  ]);
+  const mockProvider = {
+    async getBlock() {
+      return {
+        number: SOURCE.number,
+        hash: SOURCE.hash,
+        timestamp: HEADER.timestamp,
+        baseFeePerGas: 1_000_000_000n,
+        gasUsed: HEADER.gasUsed,
+        gasLimit: HEADER.gasLimit,
+      };
+    },
+    async call() {
+      return ethUsdIface.encodeFunctionResult("latestRoundData", [1n, 2000n * 10n ** 8n, 1n, BigInt(HEADER.timestamp), 1n]);
+    },
+  };
+
+  // Both 0-hop USDC (gas-priority-fee -> $12 = 0.006 ETH) and 1-hop WETH (coinbase-transfer -> 0.005 ETH)
+  // are simulated; 0-hop USDC nets higher EV and uses gas-priority-fee because profitToken != WETH.
+  const report = await evaluateClaimOpportunities({
+    registry,
+    source: SOURCE,
+    header: HEADER,
+    pricingSnapshot,
+    settlementTokens: new Set([WETH, USDC]),
+    executor: EXECUTOR,
+    owner: OWNER,
+    rpcUrl: "http://127.0.0.1:1",
+    provider: mockProvider,
+    simulator: mockSim,
+    dryRunOnly: true,
+    bundleRouter: router,
+    bribeBps: 5_000,
+    configuredBribeMode: "coinbase-transfer",
+    valuation: DEFAULT_PROFIT_TOKEN_VALUATION,
+    preverifiedInstances: [usdcInst!],
+    surplusTransport: async ({ calls }) =>
+      calls.map((c) => {
+        const sel = c.data.slice(0, 10).toLowerCase();
+        if (sel === "0x0902f1ac") {
+          return {
+            id: c.id,
+            ok: true as const,
+            completion: "returned" as const,
+            source: SOURCE,
+            provenance: { kind: "revm-strict", fingerprint: "test-surplus" },
+            data: new ethers.Interface(["function getReserves() view returns (uint112,uint112,uint32)"])
+              .encodeFunctionResult("getReserves", [100_000_000n, 100n, 1]),
+          };
+        }
+        return {
+          id: c.id,
+          ok: true as const,
+          completion: "returned" as const,
+          source: SOURCE,
+          provenance: { kind: "revm-strict", fingerprint: "test-surplus" },
+          data: ERC20_IFACE.encodeFunctionResult("balanceOf", [112_000_000n]),
+        };
+      }),
+    verifyClaimProof: async () => {},
+    compileExitLeg: (edge) => ({
+      tokenIn: edge.tokenIn,
+      tokenOut: edge.tokenOut,
+      program: ethers.hexlify(new Uint8Array([1, 10, ...ethers.getBytes(edge.target), 0, 0, 0])),
+    }),
+  });
+
+  assert.equal(report.winner?.effectiveBribeMode, "gas-priority-fee");
+  assert.equal(report.winner?.built.plan.profitToken.toLowerCase(), USDC);
+  assert.equal(report.diagnostics[0]?.status, "admitted");
+  assert.equal(report.diagnostics[0]?.reason, "gas-priority-fee");
+  assert.equal(router.submissions.length, 1);
+  assert.equal(router.submissions[0]!.mode, "standalone");
+  assert.equal(router.submissions[0]!.profitToken?.toLowerCase(), USDC);
+  assert.equal(router.submissions[0]!.safety?.leavesStandingPosition, false);
+
+  // Cleanly reports no_exit_path when no exit path to settlement asset exists
+  const noExitReport = await evaluateClaimOpportunities({
+    registry,
+    source: SOURCE,
+    header: HEADER,
+    pricingSnapshot: {
+      ...pricingSnapshot,
+      graph: { edges: [] },
+      effectiveMids: undefined,
+    } as unknown as BlockScanStateSnapshot,
+    settlementTokens: new Set([WETH]),
+    executor: EXECUTOR,
+    owner: OWNER,
+    rpcUrl: "http://127.0.0.1:1",
+    provider: mockProvider,
+    simulator: mockSim,
+    dryRunOnly: true,
+    bundleRouter: new DryRunBundleRouter(EXECUTOR),
+    bribeBps: 5_000,
+    preverifiedInstances: [usdcInst!],
+    surplusTransport: async ({ calls }) =>
+      calls.map((c) => {
+        const sel = c.data.slice(0, 10).toLowerCase();
+        if (sel === "0x0902f1ac") {
+          return {
+            id: c.id,
+            ok: true as const,
+            completion: "returned" as const,
+            source: SOURCE,
+            provenance: { kind: "revm-strict", fingerprint: "test-surplus" },
+            data: new ethers.Interface(["function getReserves() view returns (uint112,uint112,uint32)"])
+              .encodeFunctionResult("getReserves", [100_000_000n, 100n, 1]),
+          };
+        }
+        return {
+          id: c.id,
+          ok: true as const,
+          completion: "returned" as const,
+          source: SOURCE,
+          provenance: { kind: "revm-strict", fingerprint: "test-surplus" },
+          data: ERC20_IFACE.encodeFunctionResult("balanceOf", [112_000_000n]),
+        };
+      }),
+    verifyClaimProof: async () => {},
+    compileExitLeg: () => null,
+  });
+  assert.equal(noExitReport.diagnostics[0]?.status, "no_exit_path");
+  assert.equal(noExitReport.winner, null);
+
+  // Fail-closed if dryRunOnly=false
+  await assert.rejects(
+    () =>
+      evaluateClaimOpportunities({
+        registry,
+        source: SOURCE,
+        header: HEADER,
+        pricingSnapshot,
+        settlementTokens: new Set([WETH]),
+        executor: EXECUTOR,
+        owner: OWNER,
+        rpcUrl: "http://127.0.0.1:1",
+        provider: mockProvider,
+        simulator: mockSim,
+        dryRunOnly: false,
+        bribeBps: 5_000,
+        compileExitLeg: () => null,
+      }),
+    /dry-run mode only/,
+  );
+});

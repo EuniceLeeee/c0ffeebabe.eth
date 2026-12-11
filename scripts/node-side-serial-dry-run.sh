@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Runs one serial S1 dry-run side on the node. Reads the live searcher's
 # environment through a strict whitelist (never copies the private key),
-# forces SEARCHER_DRY_RUN=1 and disables submit/MEV-Share, then runs the
+# forces SEARCHER_DRY_RUN=1 and disables submit, then runs the
 # worktree searcher for a bounded window and prints a machine-readable
 # SERIAL_SIDE_JSON summary. Dry-run only; live process untouched.
 #
@@ -45,8 +45,6 @@ fi
 env_lines="$(sudo tr '\0' '\n' < "/proc/${live_pid}/environ")"
 export SEARCHER_DRY_RUN=1
 export SEARCHER_BLOCKSCAN_SUBMIT=0
-export SEARCHER_ENABLE_MEV_SHARE=0
-export SEARCHER_SUBMIT_HASHONLY_MEVSHARE=0
 export SEARCHER_EVENTS_PATH="${outdir}/events.jsonl"
 export SEARCHER_BLOCKSCAN_ROUTE_EVENTS_PATH="${outdir}/routes.jsonl"
 export SEARCHER_DISCOVERY_CONTINUITY_COMPOSITION_PATH="${outdir}/discovery-checkpoint.json"
@@ -65,15 +63,14 @@ for var in \
   SEARCHER_BLOCKSCAN_STARTUP_PREWARM_BUDGET_MS \
   SEARCHER_DISCOVERY_BLOCKS \
   SEARCHER_REFRESH_INTERVAL_MS SEARCHER_OPP_TTL_MS \
-  SEARCHER_ENABLE_BLOCK_SCAN SEARCHER_ENABLE_BACKRUN \
-  SEARCHER_ENABLE_MEMPOOL SEARCHER_ENABLE_PROTOCOL_EDGES \
-  SEARCHER_ENABLE_HASH_ONLY SEARCHER_EXCLUDE_NON_STATE_INSTANCE_FAMILIES \
-  SEARCHER_EAGER_STATE_BACKEND SEARCHER_LIVE_BACKEND \
+  SEARCHER_ENABLE_BLOCK_SCAN SEARCHER_ENABLE_PROTOCOL_EDGES \
+  SEARCHER_EXCLUDE_NON_STATE_INSTANCE_FAMILIES \
+  SEARCHER_LIVE_BACKEND \
   SEARCHER_BLOCKSCAN_EXACT_PRODUCER_LAG_YIELD_BUDGET_MS \
   SEARCHER_BLOCKSCAN_EXACT_PRODUCER_LAG_YIELD_MS \
   SEARCHER_BLOCKSCAN_STATE_MULTICALL SEARCHER_BLOCKSCAN_PROTOCOL_TOUCH_MODE \
   SEARCHER_PROTOCOL_DISCOVERY_CACHE_PATH \
-  SEARCHER_BLOCKSCAN_ANVIL_PORT SEARCHER_ANVIL_PORT; do
+  SEARCHER_BLOCKSCAN_ANVIL_PORT; do
   value="$(printf '%s\n' "${env_lines}" | sed -n "s/^${var}=//p" | head -1)"
   if [ -n "${value}" ]; then
     export "${var}=${value}"
@@ -104,8 +101,7 @@ fi
 export OWNER_PRIVATE_KEY="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
 export BOTVM_OWNER="$(cd "${dir}/listener" && node -e "const {Wallet}=require('ethers'); console.log(new Wallet(process.argv[1]).address)" "${OWNER_PRIVATE_KEY}")"
 export BOTVM_ADDRESS="${BOTVM_OWNER}"
-# Move anvil forks off the live process's ports (serial run owns them here).
-export SEARCHER_ANVIL_PORT=9555
+# Move anvil fork off the live process's port (serial run owns it here).
 export SEARCHER_BLOCKSCAN_ANVIL_PORT=9556
 
 cd "${dir}/listener"

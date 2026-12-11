@@ -724,7 +724,7 @@ function familyIsMatureDex(
 }
 
 function bridgeTaxonomy(
-  manifest: FamilyManifest<"swap" | "protocol" | "funding" | "credit">,
+  manifest: FamilyManifest<"swap" | "protocol" | "funding" | "credit" | "claim">,
 ): readonly AllowedTaxonomy[] {
   return Object.freeze([...manifest.allowedTaxonomy]);
 }
@@ -1140,6 +1140,8 @@ function projectFamily(
       return projectProtocolFamily(family);
     case "credit":
       return projectCreditFamily(family);
+    case "claim":
+      return projectProtocolFamily(family);
     case "funding":
       return projectFundingFamily(family);
     default: {

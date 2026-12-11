@@ -65,10 +65,6 @@ export const PRODUCTION_STARTUP_PIPELINE_SETTINGS = Object.freeze({
   SEARCHER_BOTVM_STATIC_LOWERING: "1",
   SEARCHER_CHAIN_ID: String(PRODUCTION_CHAIN_ID),
   SEARCHER_ENABLE_BLOCK_SCAN: "1",
-  SEARCHER_ENABLE_BACKRUN: "0",
-  SEARCHER_ENABLE_MEMPOOL: "0",
-  SEARCHER_ENABLE_MEV_SHARE: "0",
-  SEARCHER_ENABLE_HASH_ONLY: "0",
   SEARCHER_LIVE_BACKEND: "rpc",
   SEARCHER_BLOCKSCAN_RUST_ENABLED: "1",
   SEARCHER_BLOCKSCAN_ENUMERATION_BACKEND: "rust",
@@ -168,7 +164,7 @@ export function buildSealedLiveRunConfig({
     `invalid resumePrices: ${resumePrices}`,
   );
   assert(
-    strategy === "blockscan" || strategy === "backrun",
+    ["blockscan", "backrun", "public-mempool", "backrun-all"].includes(strategy),
     `invalid strategy: ${strategy}`,
   );
   const config = {
@@ -200,13 +196,20 @@ export function buildSealedLiveRunConfig({
     SEARCHER_CREDIT_LIVE_MARKER_PATH: join(runDir, "standing-credit-not-authorized"),
     SEARCHER_LIVE_SESSION_PATH: join(runDir, "permit.json"),
     SEARCHER_LIVE_SESSION_ID: runDir.split("/").pop(),
-    ...(strategy === "backrun"
-      ? {
-          SEARCHER_BACKRUN_TRIGGER: "mev-blocker",
+    ...(strategy === "blockscan"
+      ? {}
+      : {
+          SEARCHER_BACKRUN_TRIGGER: strategy === "backrun" ? "mev-blocker"
+            : strategy === "public-mempool" ? "public-mempool"
+              : "mev-blocker,public-mempool",
           SEARCHER_BACKRUN_ALLOW_LIVE: "1",
-          SEARCHER_BACKRUN_SHADOW_LOG: join(runDir, "backrun-shadow.jsonl"),
-        }
-      : {}),
+          ...(strategy === "backrun" || strategy === "backrun-all"
+            ? { SEARCHER_BACKRUN_SHADOW_LOG: join(runDir, "backrun-shadow.jsonl") }
+            : {}),
+          ...(strategy === "public-mempool" || strategy === "backrun-all"
+            ? { SEARCHER_PUBLIC_MEMPOOL_SHADOW_LOG: join(runDir, "backrun-builder-shadow.jsonl") }
+            : {}),
+        }),
   };
   assertValidPublicEnvRecord(config);
   return config;
@@ -401,7 +404,7 @@ export function resolveSealedPackageFamilyActivation({
       continue;
     }
 
-    if (def.domain === "funding") {
+    if (def.domain === "funding" || def.domain === "claim") {
       familyEnv[envKey] = act?.enabled ? "1" : "0";
     } else if (def.domain === "credit") {
       familyEnv[envKey] = "0";
@@ -542,10 +545,6 @@ export function applyReplayStartupEnvFromPackage({
     "BOTVM_ADDRESS",
     "BOTVM_OWNER",
     "SEARCHER_ENABLE_BLOCK_SCAN",
-    "SEARCHER_ENABLE_BACKRUN",
-    "SEARCHER_ENABLE_MEMPOOL",
-    "SEARCHER_ENABLE_MEV_SHARE",
-    "SEARCHER_ENABLE_HASH_ONLY",
     "SEARCHER_BLOCKSCAN_EFFECTIVE_WETH_INPUT",
     "SEARCHER_BLOCKSCAN_PROFIT_MODE",
   ]);
@@ -853,7 +852,7 @@ function extractFamilyEnvAndActiveCount(configObj, venueMetaList = null) {
   if (venueMetaList) {
     let activeSelectorCount = 0;
     for (const item of venueMetaList) {
-      if (item.domain === "funding") continue;
+      if (item.domain === "funding" || item.domain === "claim") continue;
       if (familyEnv[item.envKey] === "1") activeSelectorCount++;
     }
     return { familyEnv, activeFamilyCount: activeSelectorCount };

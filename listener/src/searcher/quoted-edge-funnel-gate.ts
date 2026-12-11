@@ -1583,8 +1583,10 @@ export async function createRpcOnChainClassifier(config: {
         const m = sqlSelectorModules.get(fullEdge.selector);
         if (!m) return null;
         if (
-          m.definition.domain !== "credit" &&
-          (!m.definition.directState || (m.definition.domain !== "swap" && m.definition.domain !== "protocol"))
+          m.definition.domain === "funding" ||
+          m.definition.domain === "claim" ||
+          (m.definition.domain !== "credit" &&
+            (!m.definition.directState || (m.definition.domain !== "swap" && m.definition.domain !== "protocol")))
         ) {
           return null;
         }
