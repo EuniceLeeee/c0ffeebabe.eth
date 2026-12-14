@@ -61,7 +61,7 @@
       "kind": "debit",
       "token": "$route.tokenIn",
       "account": "$executor",
-      "equals": {
+      "maximum": {
         "runtime": "amountIn"
       }
     },

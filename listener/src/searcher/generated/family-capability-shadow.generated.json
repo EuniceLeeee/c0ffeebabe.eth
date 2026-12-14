@@ -20499,7 +20499,7 @@
         "familyId": "execution:0x1a4d01d2:abi-3d0774d3c7a2df86603e30bdfee70d6b9fcf29cc407035ed8cd650d5cb2f2370",
         "capability": "capture",
         "contractVersion": "s1-capture-v1",
-        "contentHash": "e54bc533570d7cc53886e0c5b27b1efe4a82be2947acc90d96e4438f22542485",
+        "contentHash": "ed92dbdae2db534164bd51963ab3dd35a035d8220fc3641aab6f6e305e943a27",
         "semanticDependencies": [
           "contract:adapter-family/capture@s1-capture-v1",
           "package:ethers@6.16.0",
@@ -20606,7 +20606,7 @@
         "authoringIntegrity": [
           {
             "sourceFile": "src/searcher/venues/selector-native/selector-1a4d01d2-family/selector-1a4d01d2.json",
-            "sha256": "c78ad835da23870c5487a6fd9309e783aa5890d3fb8462f58f1659677f7f8711"
+            "sha256": "a5ab39878d72c3a623cfa90d7efab3dbf953b999bc4e770c50d17603f7d0b6d2"
           }
         ]
       }
@@ -20637,7 +20637,7 @@
         "familyId": "execution:0x1a4d01d2:abi-3d0774d3c7a2df86603e30bdfee70d6b9fcf29cc407035ed8cd650d5cb2f2370",
         "capability": "discovery",
         "contractVersion": "s1-discovery-v1",
-        "contentHash": "718677ea585d09ffa42206aa45bb8e805821426e139846470ed6c8b0413853ff",
+        "contentHash": "e124fdd59cb7c78d40d055922e73f622d74465e331e60f73a8931d9b116b427a",
         "semanticDependencies": [
           "contract:adapter-family/discovery@s1-discovery-v1",
           "package:ethers@6.16.0",
@@ -20744,7 +20744,7 @@
         "authoringIntegrity": [
           {
             "sourceFile": "src/searcher/venues/selector-native/selector-1a4d01d2-family/selector-1a4d01d2.json",
-            "sha256": "c78ad835da23870c5487a6fd9309e783aa5890d3fb8462f58f1659677f7f8711"
+            "sha256": "a5ab39878d72c3a623cfa90d7efab3dbf953b999bc4e770c50d17603f7d0b6d2"
           }
         ]
       }
@@ -20755,7 +20755,7 @@
         "familyId": "execution:0x1a4d01d2:abi-3d0774d3c7a2df86603e30bdfee70d6b9fcf29cc407035ed8cd650d5cb2f2370",
         "capability": "exact",
         "contractVersion": "s1-exact-v2",
-        "contentHash": "1cee43fc4ec492966f26d44cd265b9fc678dddb1b7eeeff4258ee751dbd82864",
+        "contentHash": "3e6c5ea4b4ab8bfdd5dbdadd92d3c4aeb6aec0cb5c8179b3fdf924d8e7171db1",
         "semanticDependencies": [
           "contract:adapter-family/exact@s1-exact-v2",
           "package:ethers@6.16.0",
@@ -20862,7 +20862,7 @@
         "authoringIntegrity": [
           {
             "sourceFile": "src/searcher/venues/selector-native/selector-1a4d01d2-family/selector-1a4d01d2.json",
-            "sha256": "c78ad835da23870c5487a6fd9309e783aa5890d3fb8462f58f1659677f7f8711"
+            "sha256": "a5ab39878d72c3a623cfa90d7efab3dbf953b999bc4e770c50d17603f7d0b6d2"
           }
         ]
       }
@@ -20873,7 +20873,7 @@
         "familyId": "execution:0x1a4d01d2:abi-3d0774d3c7a2df86603e30bdfee70d6b9fcf29cc407035ed8cd650d5cb2f2370",
         "capability": "execution",
         "contractVersion": "s1-execution-v2",
-        "contentHash": "53ae3d5971f97f4ad52263f5ebe8a6df4b1e969d375794740beae07777b9b284",
+        "contentHash": "b411488f4848d01bbfb59a7c8f912c5596f30e305550ecaa8026cd5b0b78ac1b",
         "semanticDependencies": [
           "contract:action-adapter@s1-action-adapter-v1",
           "contract:adapter-family/execution@s1-execution-v2",
@@ -20981,7 +20981,7 @@
         "authoringIntegrity": [
           {
             "sourceFile": "src/searcher/venues/selector-native/selector-1a4d01d2-family/selector-1a4d01d2.json",
-            "sha256": "c78ad835da23870c5487a6fd9309e783aa5890d3fb8462f58f1659677f7f8711"
+            "sha256": "a5ab39878d72c3a623cfa90d7efab3dbf953b999bc4e770c50d17603f7d0b6d2"
           }
         ]
       }
@@ -21012,7 +21012,7 @@
         "familyId": "execution:0x1a4d01d2:abi-3d0774d3c7a2df86603e30bdfee70d6b9fcf29cc407035ed8cd650d5cb2f2370",
         "capability": "identity",
         "contractVersion": "s1-identity-v1",
-        "contentHash": "b7ce72e63f2aa20aaad0a901cca20a10b77bb26eca99c169bb7c3909732c51b5",
+        "contentHash": "b4636b67c02e021c5aad530204a34cecb1d4916e924e85bf3e13879abbc43268",
         "semanticDependencies": [
           "contract:adapter-family/identity@s1-identity-v1",
           "package:ethers@6.16.0",
@@ -21119,7 +21119,7 @@
         "authoringIntegrity": [
           {
             "sourceFile": "src/searcher/venues/selector-native/selector-1a4d01d2-family/selector-1a4d01d2.json",
-            "sha256": "c78ad835da23870c5487a6fd9309e783aa5890d3fb8462f58f1659677f7f8711"
+            "sha256": "a5ab39878d72c3a623cfa90d7efab3dbf953b999bc4e770c50d17603f7d0b6d2"
           }
         ]
       }
@@ -21130,7 +21130,7 @@
         "familyId": "execution:0x1a4d01d2:abi-3d0774d3c7a2df86603e30bdfee70d6b9fcf29cc407035ed8cd650d5cb2f2370",
         "capability": "instance",
         "contractVersion": "s1-instance-v1",
-        "contentHash": "293c5013672ccde36255ceb44441c34598ec4dea595007db1f6ef5ae2b4d5919",
+        "contentHash": "7fc85ea2d60306bdc8e2ddb986b44fb4b63783314a37177e70570dbb4fb11d04",
         "semanticDependencies": [
           "contract:adapter-family/instance@s1-instance-v1",
           "package:ethers@6.16.0",
@@ -21237,7 +21237,7 @@
         "authoringIntegrity": [
           {
             "sourceFile": "src/searcher/venues/selector-native/selector-1a4d01d2-family/selector-1a4d01d2.json",
-            "sha256": "c78ad835da23870c5487a6fd9309e783aa5890d3fb8462f58f1659677f7f8711"
+            "sha256": "a5ab39878d72c3a623cfa90d7efab3dbf953b999bc4e770c50d17603f7d0b6d2"
           }
         ]
       }
@@ -21248,7 +21248,7 @@
         "familyId": "execution:0x1a4d01d2:abi-3d0774d3c7a2df86603e30bdfee70d6b9fcf29cc407035ed8cd650d5cb2f2370",
         "capability": "pricing",
         "contractVersion": "s1-pricing-v1",
-        "contentHash": "28d3a4f31b0d763065399602e4a063855c2e5239056ae6616ec538368793bf1a",
+        "contentHash": "e04e7127e4b9cb642313a505f912437087247ab27ae7ef3b214d04753a3a6a45",
         "semanticDependencies": [
           "contract:adapter-family/pricing@s1-pricing-v1",
           "package:ethers@6.16.0",
@@ -21355,7 +21355,7 @@
         "authoringIntegrity": [
           {
             "sourceFile": "src/searcher/venues/selector-native/selector-1a4d01d2-family/selector-1a4d01d2.json",
-            "sha256": "c78ad835da23870c5487a6fd9309e783aa5890d3fb8462f58f1659677f7f8711"
+            "sha256": "a5ab39878d72c3a623cfa90d7efab3dbf953b999bc4e770c50d17603f7d0b6d2"
           }
         ]
       }
@@ -21366,7 +21366,7 @@
         "familyId": "execution:0x1a4d01d2:abi-3d0774d3c7a2df86603e30bdfee70d6b9fcf29cc407035ed8cd650d5cb2f2370",
         "capability": "routes",
         "contractVersion": "s1-routes-v2",
-        "contentHash": "ca1cfa5b7d4656b0cea4afa1d6d26a4f3fb8c306fe1b23d378ee4f0fd24c085a",
+        "contentHash": "40cb516196019a6bc45edfcb57ecb5dbc1afc0d6db6d167cf534232fc128c6ec",
         "semanticDependencies": [
           "contract:adapter-family/routes@s1-routes-v2",
           "package:ethers@6.16.0",
@@ -21473,7 +21473,7 @@
         "authoringIntegrity": [
           {
             "sourceFile": "src/searcher/venues/selector-native/selector-1a4d01d2-family/selector-1a4d01d2.json",
-            "sha256": "c78ad835da23870c5487a6fd9309e783aa5890d3fb8462f58f1659677f7f8711"
+            "sha256": "a5ab39878d72c3a623cfa90d7efab3dbf953b999bc4e770c50d17603f7d0b6d2"
           }
         ]
       }
@@ -21484,7 +21484,7 @@
         "familyId": "execution:0x1a4d01d2:abi-3d0774d3c7a2df86603e30bdfee70d6b9fcf29cc407035ed8cd650d5cb2f2370",
         "capability": "victim",
         "contractVersion": "s1-victim-v2",
-        "contentHash": "81ece2d9d8a6cee88dbf09192cadc3bc6ce25e8a65bb550f2fc57fe1c5b414a2",
+        "contentHash": "07e559284e16d9200e1bc790d99067fa15a657dd5951695b2f6eabee51e6e8b6",
         "semanticDependencies": [
           "contract:adapter-family/victim@s1-victim-v2",
           "package:ethers@6.16.0",
@@ -21591,7 +21591,7 @@
         "authoringIntegrity": [
           {
             "sourceFile": "src/searcher/venues/selector-native/selector-1a4d01d2-family/selector-1a4d01d2.json",
-            "sha256": "c78ad835da23870c5487a6fd9309e783aa5890d3fb8462f58f1659677f7f8711"
+            "sha256": "a5ab39878d72c3a623cfa90d7efab3dbf953b999bc4e770c50d17603f7d0b6d2"
           }
         ]
       }
@@ -55026,6 +55026,1109 @@
           {
             "sourceFile": "src/searcher/venues/selector-native/selector-59a87bc1-family/selector-59a87bc1.json",
             "sha256": "d264dd5a752c54c273191e232f185b9421b578f023b23d8b31f9cefa188a15e2"
+          }
+        ]
+      }
+    },
+    {
+      "precision": "capability-exact",
+      "identity": {
+        "familyId": "execution:0x5a837efd:abi-3e3924c85304d630d9191a382570388994b25856c123965bebd800dcb14b848d",
+        "capability": "capture",
+        "contractVersion": "s1-capture-v1",
+        "contentHash": "19fcf7a26d6eda3fa789eb98e2d498892c8eb185633f7f498342a9ba9b9a3ddd",
+        "semanticDependencies": [
+          "contract:adapter-family/capture@s1-capture-v1",
+          "package:ethers@6.16.0",
+          "runtime:node:crypto@node-es2022-v1",
+          "runtime:node:fs/promises@node-es2022-v1",
+          "runtime:node:fs@node-es2022-v1",
+          "runtime:node:util@node-es2022-v1",
+          "src/adapters/runtime-amount-program.ts",
+          "src/encoder.ts",
+          "src/searcher/blockscan-multicall.ts",
+          "src/searcher/exact-trial-state.ts",
+          "src/searcher/execution-asset-boundary.ts",
+          "src/searcher/ready-selector-census.ts",
+          "src/searcher/rpc-throttle-guard.ts",
+          "src/searcher/runtime-evidence.ts",
+          "src/searcher/solver/plan-fragment-requirements.ts",
+          "src/searcher/venues/adapter-family-identifiers.ts",
+          "src/searcher/venues/adapter-family-plugin.ts",
+          "src/searcher/venues/adapter-request-failure.ts",
+          "src/searcher/venues/address-fast.ts",
+          "src/searcher/venues/canonical-value.ts",
+          "src/searcher/venues/capture-materialization.ts",
+          "src/searcher/venues/declarative-byte-layout.ts",
+          "src/searcher/venues/declarative-bytecode.ts",
+          "src/searcher/venues/declarative-call-codec.ts",
+          "src/searcher/venues/declarative-callback-frames.ts",
+          "src/searcher/venues/declarative-callback.ts",
+          "src/searcher/venues/declarative-credit-domain.ts",
+          "src/searcher/venues/declarative-event-codec.ts",
+          "src/searcher/venues/declarative-execution.ts",
+          "src/searcher/venues/declarative-immutable-topology.ts",
+          "src/searcher/venues/declarative-immutable.ts",
+          "src/searcher/venues/declarative-instance-evidence.ts",
+          "src/searcher/venues/declarative-math.ts",
+          "src/searcher/venues/declarative-modules.ts",
+          "src/searcher/venues/declarative-multicall-proof.ts",
+          "src/searcher/venues/declarative-nomination.ts",
+          "src/searcher/venues/declarative-pricing-projection.ts",
+          "src/searcher/venues/declarative-quote-proof.ts",
+          "src/searcher/venues/declarative-read-flow.ts",
+          "src/searcher/venues/declarative-runtime-evidence.ts",
+          "src/searcher/venues/declarative-runtime-math.ts",
+          "src/searcher/venues/declarative-simulation.ts",
+          "src/searcher/venues/declarative-swap-domain.ts",
+          "src/searcher/venues/declarative-value-validation.ts",
+          "src/searcher/venues/declarative-values.ts",
+          "src/searcher/venues/declarative-verified-getter-decode.ts",
+          "src/searcher/venues/family-owned-action.ts",
+          "src/searcher/venues/landed-event-registry.ts",
+          "src/searcher/venues/observed-execution-mutation.ts",
+          "src/searcher/venues/production-families/activation.ts",
+          "src/searcher/venues/production-families/selector-5a837efd.production.ts",
+          "src/searcher/venues/route-observation-identity.ts",
+          "src/searcher/venues/route-state-resources.ts",
+          "src/searcher/venues/runtime-execution.ts",
+          "src/searcher/venues/selector-discovery-rule-hash.ts",
+          "src/searcher/venues/selector-execution-evidence.ts",
+          "src/searcher/venues/selector-execution-keys.ts",
+          "src/searcher/venues/selector-execution-observation.ts",
+          "src/searcher/venues/selector-family-definition.ts",
+          "src/searcher/venues/selector-native-claim-discovery.ts",
+          "src/searcher/venues/selector-native-claim.ts",
+          "src/searcher/venues/selector-native-credit-definition.ts",
+          "src/searcher/venues/selector-native-credit.ts",
+          "src/searcher/venues/selector-native-definition.ts",
+          "src/searcher/venues/selector-native-discovery.ts",
+          "src/searcher/venues/selector-native-execution-param-plan.ts",
+          "src/searcher/venues/selector-native-family.ts",
+          "src/searcher/venues/selector-native-funding-definition.ts",
+          "src/searcher/venues/selector-native-funding.ts",
+          "src/searcher/venues/selector-native-math.ts",
+          "src/searcher/venues/selector-native-pricing-activity.ts",
+          "src/searcher/venues/selector-native-runtime.ts",
+          "src/searcher/venues/selector-native-sql-param-hints.ts",
+          "src/searcher/venues/selector-native/paid-ranking-registry.ts",
+          "src/searcher/venues/selector-native/selector-022c0d9f-family/historical-ranking.ts",
+          "src/searcher/venues/selector-native/selector-48c89491-family/historical-ranking.ts",
+          "src/searcher/venues/selector-native/selector-5a837efd-family/selector-5a837efd.json",
+          "src/searcher/venues/selector-program-role.ts",
+          "src/searcher/venues/selector-source-call-witness-seal.ts",
+          "src/searcher/venues/selector-source-call-witness.ts",
+          "src/searcher/venues/selector-source-identity-seal.ts",
+          "src/searcher/venues/selector-source-identity.ts",
+          "src/searcher/venues/selector-source-parameters.ts",
+          "src/searcher/venues/selector-sql-call-witness.ts",
+          "src/searcher/venues/selector-sql-pair-shape.ts",
+          "src/searcher/venues/sql-edge-price-log-scopes.ts",
+          "src/searcher/venues/swap-observation.ts",
+          "src/shared/constants/addresses.ts",
+          "src/shared/executor/amount-rounding.ts",
+          "src/shared/executor/botvm-program-entry.ts"
+        ],
+        "provenanceCommit": null
+      },
+      "root": {
+        "capability": "capture",
+        "entrySourceFile": "src/searcher/venues/selector-family-module.ts",
+        "entryExport": "defineSelectorFamilyModule",
+        "additionalSourceFiles": [
+          "src/searcher/venues/production-families/selector-5a837efd.production.ts",
+          "src/searcher/venues/selector-native/selector-5a837efd-family/selector-5a837efd.json"
+        ],
+        "absence": null,
+        "authoringIntegrity": [
+          {
+            "sourceFile": "src/searcher/venues/selector-native/selector-5a837efd-family/selector-5a837efd.json",
+            "sha256": "3a95dffc786098db6c108589ba87c88c361710e41a82359d100c9d4cd79bbb86"
+          }
+        ]
+      }
+    },
+    {
+      "precision": "capability-exact",
+      "identity": {
+        "familyId": "execution:0x5a837efd:abi-3e3924c85304d630d9191a382570388994b25856c123965bebd800dcb14b848d",
+        "capability": "credit",
+        "contractVersion": "s1-credit-v1",
+        "contentHash": "c7b0053ca9a0ec9237c4805fb9aa049ef3f087c93fc22adccc7f767d8cde4cde",
+        "semanticDependencies": [
+          "contract:adapter-family/credit@s1-credit-v1"
+        ],
+        "provenanceCommit": null
+      },
+      "root": {
+        "capability": "credit",
+        "entrySourceFile": null,
+        "entryExport": null,
+        "additionalSourceFiles": [],
+        "absence": "declared-absent"
+      }
+    },
+    {
+      "precision": "capability-exact",
+      "identity": {
+        "familyId": "execution:0x5a837efd:abi-3e3924c85304d630d9191a382570388994b25856c123965bebd800dcb14b848d",
+        "capability": "discovery",
+        "contractVersion": "s1-discovery-v1",
+        "contentHash": "8b9bb51deb9dd7439176aa6195f83b6063b1d6e76db68cdef109387d5a7ff175",
+        "semanticDependencies": [
+          "contract:adapter-family/discovery@s1-discovery-v1",
+          "package:ethers@6.16.0",
+          "runtime:node:crypto@node-es2022-v1",
+          "runtime:node:fs/promises@node-es2022-v1",
+          "runtime:node:fs@node-es2022-v1",
+          "runtime:node:util@node-es2022-v1",
+          "src/adapters/runtime-amount-program.ts",
+          "src/encoder.ts",
+          "src/searcher/blockscan-multicall.ts",
+          "src/searcher/exact-trial-state.ts",
+          "src/searcher/execution-asset-boundary.ts",
+          "src/searcher/ready-selector-census.ts",
+          "src/searcher/rpc-throttle-guard.ts",
+          "src/searcher/runtime-evidence.ts",
+          "src/searcher/solver/plan-fragment-requirements.ts",
+          "src/searcher/venues/adapter-family-identifiers.ts",
+          "src/searcher/venues/adapter-family-plugin.ts",
+          "src/searcher/venues/adapter-request-failure.ts",
+          "src/searcher/venues/address-fast.ts",
+          "src/searcher/venues/canonical-value.ts",
+          "src/searcher/venues/capture-materialization.ts",
+          "src/searcher/venues/declarative-byte-layout.ts",
+          "src/searcher/venues/declarative-bytecode.ts",
+          "src/searcher/venues/declarative-call-codec.ts",
+          "src/searcher/venues/declarative-callback-frames.ts",
+          "src/searcher/venues/declarative-callback.ts",
+          "src/searcher/venues/declarative-credit-domain.ts",
+          "src/searcher/venues/declarative-event-codec.ts",
+          "src/searcher/venues/declarative-execution.ts",
+          "src/searcher/venues/declarative-immutable-topology.ts",
+          "src/searcher/venues/declarative-immutable.ts",
+          "src/searcher/venues/declarative-instance-evidence.ts",
+          "src/searcher/venues/declarative-math.ts",
+          "src/searcher/venues/declarative-modules.ts",
+          "src/searcher/venues/declarative-multicall-proof.ts",
+          "src/searcher/venues/declarative-nomination.ts",
+          "src/searcher/venues/declarative-pricing-projection.ts",
+          "src/searcher/venues/declarative-quote-proof.ts",
+          "src/searcher/venues/declarative-read-flow.ts",
+          "src/searcher/venues/declarative-runtime-evidence.ts",
+          "src/searcher/venues/declarative-runtime-math.ts",
+          "src/searcher/venues/declarative-simulation.ts",
+          "src/searcher/venues/declarative-swap-domain.ts",
+          "src/searcher/venues/declarative-value-validation.ts",
+          "src/searcher/venues/declarative-values.ts",
+          "src/searcher/venues/declarative-verified-getter-decode.ts",
+          "src/searcher/venues/family-owned-action.ts",
+          "src/searcher/venues/landed-event-registry.ts",
+          "src/searcher/venues/observed-execution-mutation.ts",
+          "src/searcher/venues/production-families/activation.ts",
+          "src/searcher/venues/production-families/selector-5a837efd.production.ts",
+          "src/searcher/venues/route-observation-identity.ts",
+          "src/searcher/venues/route-state-resources.ts",
+          "src/searcher/venues/runtime-execution.ts",
+          "src/searcher/venues/selector-discovery-rule-hash.ts",
+          "src/searcher/venues/selector-execution-evidence.ts",
+          "src/searcher/venues/selector-execution-keys.ts",
+          "src/searcher/venues/selector-execution-observation.ts",
+          "src/searcher/venues/selector-family-definition.ts",
+          "src/searcher/venues/selector-native-claim-discovery.ts",
+          "src/searcher/venues/selector-native-claim.ts",
+          "src/searcher/venues/selector-native-credit-definition.ts",
+          "src/searcher/venues/selector-native-credit.ts",
+          "src/searcher/venues/selector-native-definition.ts",
+          "src/searcher/venues/selector-native-discovery.ts",
+          "src/searcher/venues/selector-native-execution-param-plan.ts",
+          "src/searcher/venues/selector-native-family.ts",
+          "src/searcher/venues/selector-native-funding-definition.ts",
+          "src/searcher/venues/selector-native-funding.ts",
+          "src/searcher/venues/selector-native-math.ts",
+          "src/searcher/venues/selector-native-pricing-activity.ts",
+          "src/searcher/venues/selector-native-runtime.ts",
+          "src/searcher/venues/selector-native-sql-param-hints.ts",
+          "src/searcher/venues/selector-native/paid-ranking-registry.ts",
+          "src/searcher/venues/selector-native/selector-022c0d9f-family/historical-ranking.ts",
+          "src/searcher/venues/selector-native/selector-48c89491-family/historical-ranking.ts",
+          "src/searcher/venues/selector-native/selector-5a837efd-family/selector-5a837efd.json",
+          "src/searcher/venues/selector-program-role.ts",
+          "src/searcher/venues/selector-source-call-witness-seal.ts",
+          "src/searcher/venues/selector-source-call-witness.ts",
+          "src/searcher/venues/selector-source-identity-seal.ts",
+          "src/searcher/venues/selector-source-identity.ts",
+          "src/searcher/venues/selector-source-parameters.ts",
+          "src/searcher/venues/selector-sql-call-witness.ts",
+          "src/searcher/venues/selector-sql-pair-shape.ts",
+          "src/searcher/venues/sql-edge-price-log-scopes.ts",
+          "src/searcher/venues/swap-observation.ts",
+          "src/shared/constants/addresses.ts",
+          "src/shared/executor/amount-rounding.ts",
+          "src/shared/executor/botvm-program-entry.ts"
+        ],
+        "provenanceCommit": null
+      },
+      "root": {
+        "capability": "discovery",
+        "entrySourceFile": "src/searcher/venues/selector-family-module.ts",
+        "entryExport": "defineSelectorFamilyModule",
+        "additionalSourceFiles": [
+          "src/searcher/venues/production-families/selector-5a837efd.production.ts",
+          "src/searcher/venues/selector-native/selector-5a837efd-family/selector-5a837efd.json"
+        ],
+        "absence": null,
+        "authoringIntegrity": [
+          {
+            "sourceFile": "src/searcher/venues/selector-native/selector-5a837efd-family/selector-5a837efd.json",
+            "sha256": "3a95dffc786098db6c108589ba87c88c361710e41a82359d100c9d4cd79bbb86"
+          }
+        ]
+      }
+    },
+    {
+      "precision": "capability-exact",
+      "identity": {
+        "familyId": "execution:0x5a837efd:abi-3e3924c85304d630d9191a382570388994b25856c123965bebd800dcb14b848d",
+        "capability": "exact",
+        "contractVersion": "s1-exact-v2",
+        "contentHash": "5df672f870f0902748c847bd7681900077197657b3a38e7c40f4f965d5cd2f77",
+        "semanticDependencies": [
+          "contract:adapter-family/exact@s1-exact-v2",
+          "package:ethers@6.16.0",
+          "runtime:node:crypto@node-es2022-v1",
+          "runtime:node:fs/promises@node-es2022-v1",
+          "runtime:node:fs@node-es2022-v1",
+          "runtime:node:util@node-es2022-v1",
+          "src/adapters/runtime-amount-program.ts",
+          "src/encoder.ts",
+          "src/searcher/blockscan-multicall.ts",
+          "src/searcher/exact-trial-state.ts",
+          "src/searcher/execution-asset-boundary.ts",
+          "src/searcher/ready-selector-census.ts",
+          "src/searcher/rpc-throttle-guard.ts",
+          "src/searcher/runtime-evidence.ts",
+          "src/searcher/solver/plan-fragment-requirements.ts",
+          "src/searcher/venues/adapter-family-identifiers.ts",
+          "src/searcher/venues/adapter-family-plugin.ts",
+          "src/searcher/venues/adapter-request-failure.ts",
+          "src/searcher/venues/address-fast.ts",
+          "src/searcher/venues/canonical-value.ts",
+          "src/searcher/venues/capture-materialization.ts",
+          "src/searcher/venues/declarative-byte-layout.ts",
+          "src/searcher/venues/declarative-bytecode.ts",
+          "src/searcher/venues/declarative-call-codec.ts",
+          "src/searcher/venues/declarative-callback-frames.ts",
+          "src/searcher/venues/declarative-callback.ts",
+          "src/searcher/venues/declarative-credit-domain.ts",
+          "src/searcher/venues/declarative-event-codec.ts",
+          "src/searcher/venues/declarative-execution.ts",
+          "src/searcher/venues/declarative-immutable-topology.ts",
+          "src/searcher/venues/declarative-immutable.ts",
+          "src/searcher/venues/declarative-instance-evidence.ts",
+          "src/searcher/venues/declarative-math.ts",
+          "src/searcher/venues/declarative-modules.ts",
+          "src/searcher/venues/declarative-multicall-proof.ts",
+          "src/searcher/venues/declarative-nomination.ts",
+          "src/searcher/venues/declarative-pricing-projection.ts",
+          "src/searcher/venues/declarative-quote-proof.ts",
+          "src/searcher/venues/declarative-read-flow.ts",
+          "src/searcher/venues/declarative-runtime-evidence.ts",
+          "src/searcher/venues/declarative-runtime-math.ts",
+          "src/searcher/venues/declarative-simulation.ts",
+          "src/searcher/venues/declarative-swap-domain.ts",
+          "src/searcher/venues/declarative-value-validation.ts",
+          "src/searcher/venues/declarative-values.ts",
+          "src/searcher/venues/declarative-verified-getter-decode.ts",
+          "src/searcher/venues/family-owned-action.ts",
+          "src/searcher/venues/landed-event-registry.ts",
+          "src/searcher/venues/observed-execution-mutation.ts",
+          "src/searcher/venues/production-families/activation.ts",
+          "src/searcher/venues/production-families/selector-5a837efd.production.ts",
+          "src/searcher/venues/route-observation-identity.ts",
+          "src/searcher/venues/route-state-resources.ts",
+          "src/searcher/venues/runtime-execution.ts",
+          "src/searcher/venues/selector-discovery-rule-hash.ts",
+          "src/searcher/venues/selector-execution-evidence.ts",
+          "src/searcher/venues/selector-execution-keys.ts",
+          "src/searcher/venues/selector-execution-observation.ts",
+          "src/searcher/venues/selector-family-definition.ts",
+          "src/searcher/venues/selector-native-claim-discovery.ts",
+          "src/searcher/venues/selector-native-claim.ts",
+          "src/searcher/venues/selector-native-credit-definition.ts",
+          "src/searcher/venues/selector-native-credit.ts",
+          "src/searcher/venues/selector-native-definition.ts",
+          "src/searcher/venues/selector-native-discovery.ts",
+          "src/searcher/venues/selector-native-execution-param-plan.ts",
+          "src/searcher/venues/selector-native-family.ts",
+          "src/searcher/venues/selector-native-funding-definition.ts",
+          "src/searcher/venues/selector-native-funding.ts",
+          "src/searcher/venues/selector-native-math.ts",
+          "src/searcher/venues/selector-native-pricing-activity.ts",
+          "src/searcher/venues/selector-native-runtime.ts",
+          "src/searcher/venues/selector-native-sql-param-hints.ts",
+          "src/searcher/venues/selector-native/paid-ranking-registry.ts",
+          "src/searcher/venues/selector-native/selector-022c0d9f-family/historical-ranking.ts",
+          "src/searcher/venues/selector-native/selector-48c89491-family/historical-ranking.ts",
+          "src/searcher/venues/selector-native/selector-5a837efd-family/selector-5a837efd.json",
+          "src/searcher/venues/selector-program-role.ts",
+          "src/searcher/venues/selector-source-call-witness-seal.ts",
+          "src/searcher/venues/selector-source-call-witness.ts",
+          "src/searcher/venues/selector-source-identity-seal.ts",
+          "src/searcher/venues/selector-source-identity.ts",
+          "src/searcher/venues/selector-source-parameters.ts",
+          "src/searcher/venues/selector-sql-call-witness.ts",
+          "src/searcher/venues/selector-sql-pair-shape.ts",
+          "src/searcher/venues/sql-edge-price-log-scopes.ts",
+          "src/searcher/venues/swap-observation.ts",
+          "src/shared/constants/addresses.ts",
+          "src/shared/executor/amount-rounding.ts",
+          "src/shared/executor/botvm-program-entry.ts"
+        ],
+        "provenanceCommit": null
+      },
+      "root": {
+        "capability": "exact",
+        "entrySourceFile": "src/searcher/venues/selector-family-module.ts",
+        "entryExport": "defineSelectorFamilyModule",
+        "additionalSourceFiles": [
+          "src/searcher/venues/production-families/selector-5a837efd.production.ts",
+          "src/searcher/venues/selector-native/selector-5a837efd-family/selector-5a837efd.json"
+        ],
+        "absence": null,
+        "authoringIntegrity": [
+          {
+            "sourceFile": "src/searcher/venues/selector-native/selector-5a837efd-family/selector-5a837efd.json",
+            "sha256": "3a95dffc786098db6c108589ba87c88c361710e41a82359d100c9d4cd79bbb86"
+          }
+        ]
+      }
+    },
+    {
+      "precision": "capability-exact",
+      "identity": {
+        "familyId": "execution:0x5a837efd:abi-3e3924c85304d630d9191a382570388994b25856c123965bebd800dcb14b848d",
+        "capability": "execution",
+        "contractVersion": "s1-execution-v2",
+        "contentHash": "13d402488e936da7c186e058df68b065b84e947c85e40d56abfd339d716de5de",
+        "semanticDependencies": [
+          "contract:action-adapter@s1-action-adapter-v1",
+          "contract:adapter-family/execution@s1-execution-v2",
+          "package:ethers@6.16.0",
+          "runtime:node:crypto@node-es2022-v1",
+          "runtime:node:fs/promises@node-es2022-v1",
+          "runtime:node:fs@node-es2022-v1",
+          "runtime:node:util@node-es2022-v1",
+          "src/adapters/runtime-amount-program.ts",
+          "src/encoder.ts",
+          "src/searcher/blockscan-multicall.ts",
+          "src/searcher/exact-trial-state.ts",
+          "src/searcher/execution-asset-boundary.ts",
+          "src/searcher/ready-selector-census.ts",
+          "src/searcher/rpc-throttle-guard.ts",
+          "src/searcher/runtime-evidence.ts",
+          "src/searcher/solver/plan-fragment-requirements.ts",
+          "src/searcher/venues/adapter-family-identifiers.ts",
+          "src/searcher/venues/adapter-family-plugin.ts",
+          "src/searcher/venues/adapter-request-failure.ts",
+          "src/searcher/venues/address-fast.ts",
+          "src/searcher/venues/canonical-value.ts",
+          "src/searcher/venues/capture-materialization.ts",
+          "src/searcher/venues/declarative-byte-layout.ts",
+          "src/searcher/venues/declarative-bytecode.ts",
+          "src/searcher/venues/declarative-call-codec.ts",
+          "src/searcher/venues/declarative-callback-frames.ts",
+          "src/searcher/venues/declarative-callback.ts",
+          "src/searcher/venues/declarative-credit-domain.ts",
+          "src/searcher/venues/declarative-event-codec.ts",
+          "src/searcher/venues/declarative-execution.ts",
+          "src/searcher/venues/declarative-immutable-topology.ts",
+          "src/searcher/venues/declarative-immutable.ts",
+          "src/searcher/venues/declarative-instance-evidence.ts",
+          "src/searcher/venues/declarative-math.ts",
+          "src/searcher/venues/declarative-modules.ts",
+          "src/searcher/venues/declarative-multicall-proof.ts",
+          "src/searcher/venues/declarative-nomination.ts",
+          "src/searcher/venues/declarative-pricing-projection.ts",
+          "src/searcher/venues/declarative-quote-proof.ts",
+          "src/searcher/venues/declarative-read-flow.ts",
+          "src/searcher/venues/declarative-runtime-evidence.ts",
+          "src/searcher/venues/declarative-runtime-math.ts",
+          "src/searcher/venues/declarative-simulation.ts",
+          "src/searcher/venues/declarative-swap-domain.ts",
+          "src/searcher/venues/declarative-value-validation.ts",
+          "src/searcher/venues/declarative-values.ts",
+          "src/searcher/venues/declarative-verified-getter-decode.ts",
+          "src/searcher/venues/family-owned-action.ts",
+          "src/searcher/venues/landed-event-registry.ts",
+          "src/searcher/venues/observed-execution-mutation.ts",
+          "src/searcher/venues/production-families/activation.ts",
+          "src/searcher/venues/production-families/selector-5a837efd.production.ts",
+          "src/searcher/venues/route-observation-identity.ts",
+          "src/searcher/venues/route-state-resources.ts",
+          "src/searcher/venues/runtime-execution.ts",
+          "src/searcher/venues/selector-discovery-rule-hash.ts",
+          "src/searcher/venues/selector-execution-evidence.ts",
+          "src/searcher/venues/selector-execution-keys.ts",
+          "src/searcher/venues/selector-execution-observation.ts",
+          "src/searcher/venues/selector-family-definition.ts",
+          "src/searcher/venues/selector-native-claim-discovery.ts",
+          "src/searcher/venues/selector-native-claim.ts",
+          "src/searcher/venues/selector-native-credit-definition.ts",
+          "src/searcher/venues/selector-native-credit.ts",
+          "src/searcher/venues/selector-native-definition.ts",
+          "src/searcher/venues/selector-native-discovery.ts",
+          "src/searcher/venues/selector-native-execution-param-plan.ts",
+          "src/searcher/venues/selector-native-family.ts",
+          "src/searcher/venues/selector-native-funding-definition.ts",
+          "src/searcher/venues/selector-native-funding.ts",
+          "src/searcher/venues/selector-native-math.ts",
+          "src/searcher/venues/selector-native-pricing-activity.ts",
+          "src/searcher/venues/selector-native-runtime.ts",
+          "src/searcher/venues/selector-native-sql-param-hints.ts",
+          "src/searcher/venues/selector-native/paid-ranking-registry.ts",
+          "src/searcher/venues/selector-native/selector-022c0d9f-family/historical-ranking.ts",
+          "src/searcher/venues/selector-native/selector-48c89491-family/historical-ranking.ts",
+          "src/searcher/venues/selector-native/selector-5a837efd-family/selector-5a837efd.json",
+          "src/searcher/venues/selector-program-role.ts",
+          "src/searcher/venues/selector-source-call-witness-seal.ts",
+          "src/searcher/venues/selector-source-call-witness.ts",
+          "src/searcher/venues/selector-source-identity-seal.ts",
+          "src/searcher/venues/selector-source-identity.ts",
+          "src/searcher/venues/selector-source-parameters.ts",
+          "src/searcher/venues/selector-sql-call-witness.ts",
+          "src/searcher/venues/selector-sql-pair-shape.ts",
+          "src/searcher/venues/sql-edge-price-log-scopes.ts",
+          "src/searcher/venues/swap-observation.ts",
+          "src/shared/constants/addresses.ts",
+          "src/shared/executor/amount-rounding.ts",
+          "src/shared/executor/botvm-program-entry.ts"
+        ],
+        "provenanceCommit": null
+      },
+      "root": {
+        "capability": "execution",
+        "entrySourceFile": "src/searcher/venues/selector-family-module.ts",
+        "entryExport": "defineSelectorFamilyModule",
+        "additionalSourceFiles": [
+          "src/searcher/venues/production-families/selector-5a837efd.production.ts",
+          "src/searcher/venues/selector-native/selector-5a837efd-family/selector-5a837efd.json"
+        ],
+        "absence": null,
+        "authoringIntegrity": [
+          {
+            "sourceFile": "src/searcher/venues/selector-native/selector-5a837efd-family/selector-5a837efd.json",
+            "sha256": "3a95dffc786098db6c108589ba87c88c361710e41a82359d100c9d4cd79bbb86"
+          }
+        ]
+      }
+    },
+    {
+      "precision": "capability-exact",
+      "identity": {
+        "familyId": "execution:0x5a837efd:abi-3e3924c85304d630d9191a382570388994b25856c123965bebd800dcb14b848d",
+        "capability": "funding",
+        "contractVersion": "s1-funding-v1",
+        "contentHash": "8b575a912e9a8c194b0370c31f2d62948833d705a1dbacef3dd79821c86f9d86",
+        "semanticDependencies": [
+          "contract:adapter-family/funding@s1-funding-v1"
+        ],
+        "provenanceCommit": null
+      },
+      "root": {
+        "capability": "funding",
+        "entrySourceFile": null,
+        "entryExport": null,
+        "additionalSourceFiles": [],
+        "absence": "declared-absent"
+      }
+    },
+    {
+      "precision": "capability-exact",
+      "identity": {
+        "familyId": "execution:0x5a837efd:abi-3e3924c85304d630d9191a382570388994b25856c123965bebd800dcb14b848d",
+        "capability": "identity",
+        "contractVersion": "s1-identity-v1",
+        "contentHash": "79b5a92a8a7d0d20b4a4f65f2e49e33a737b09e9c734e7a33bd162741c704009",
+        "semanticDependencies": [
+          "contract:adapter-family/identity@s1-identity-v1",
+          "package:ethers@6.16.0",
+          "runtime:node:crypto@node-es2022-v1",
+          "runtime:node:fs/promises@node-es2022-v1",
+          "runtime:node:fs@node-es2022-v1",
+          "runtime:node:util@node-es2022-v1",
+          "src/adapters/runtime-amount-program.ts",
+          "src/encoder.ts",
+          "src/searcher/blockscan-multicall.ts",
+          "src/searcher/exact-trial-state.ts",
+          "src/searcher/execution-asset-boundary.ts",
+          "src/searcher/ready-selector-census.ts",
+          "src/searcher/rpc-throttle-guard.ts",
+          "src/searcher/runtime-evidence.ts",
+          "src/searcher/solver/plan-fragment-requirements.ts",
+          "src/searcher/venues/adapter-family-identifiers.ts",
+          "src/searcher/venues/adapter-family-plugin.ts",
+          "src/searcher/venues/adapter-request-failure.ts",
+          "src/searcher/venues/address-fast.ts",
+          "src/searcher/venues/canonical-value.ts",
+          "src/searcher/venues/capture-materialization.ts",
+          "src/searcher/venues/declarative-byte-layout.ts",
+          "src/searcher/venues/declarative-bytecode.ts",
+          "src/searcher/venues/declarative-call-codec.ts",
+          "src/searcher/venues/declarative-callback-frames.ts",
+          "src/searcher/venues/declarative-callback.ts",
+          "src/searcher/venues/declarative-credit-domain.ts",
+          "src/searcher/venues/declarative-event-codec.ts",
+          "src/searcher/venues/declarative-execution.ts",
+          "src/searcher/venues/declarative-immutable-topology.ts",
+          "src/searcher/venues/declarative-immutable.ts",
+          "src/searcher/venues/declarative-instance-evidence.ts",
+          "src/searcher/venues/declarative-math.ts",
+          "src/searcher/venues/declarative-modules.ts",
+          "src/searcher/venues/declarative-multicall-proof.ts",
+          "src/searcher/venues/declarative-nomination.ts",
+          "src/searcher/venues/declarative-pricing-projection.ts",
+          "src/searcher/venues/declarative-quote-proof.ts",
+          "src/searcher/venues/declarative-read-flow.ts",
+          "src/searcher/venues/declarative-runtime-evidence.ts",
+          "src/searcher/venues/declarative-runtime-math.ts",
+          "src/searcher/venues/declarative-simulation.ts",
+          "src/searcher/venues/declarative-swap-domain.ts",
+          "src/searcher/venues/declarative-value-validation.ts",
+          "src/searcher/venues/declarative-values.ts",
+          "src/searcher/venues/declarative-verified-getter-decode.ts",
+          "src/searcher/venues/family-owned-action.ts",
+          "src/searcher/venues/landed-event-registry.ts",
+          "src/searcher/venues/observed-execution-mutation.ts",
+          "src/searcher/venues/production-families/activation.ts",
+          "src/searcher/venues/production-families/selector-5a837efd.production.ts",
+          "src/searcher/venues/route-observation-identity.ts",
+          "src/searcher/venues/route-state-resources.ts",
+          "src/searcher/venues/runtime-execution.ts",
+          "src/searcher/venues/selector-discovery-rule-hash.ts",
+          "src/searcher/venues/selector-execution-evidence.ts",
+          "src/searcher/venues/selector-execution-keys.ts",
+          "src/searcher/venues/selector-execution-observation.ts",
+          "src/searcher/venues/selector-family-definition.ts",
+          "src/searcher/venues/selector-native-claim-discovery.ts",
+          "src/searcher/venues/selector-native-claim.ts",
+          "src/searcher/venues/selector-native-credit-definition.ts",
+          "src/searcher/venues/selector-native-credit.ts",
+          "src/searcher/venues/selector-native-definition.ts",
+          "src/searcher/venues/selector-native-discovery.ts",
+          "src/searcher/venues/selector-native-execution-param-plan.ts",
+          "src/searcher/venues/selector-native-family.ts",
+          "src/searcher/venues/selector-native-funding-definition.ts",
+          "src/searcher/venues/selector-native-funding.ts",
+          "src/searcher/venues/selector-native-math.ts",
+          "src/searcher/venues/selector-native-pricing-activity.ts",
+          "src/searcher/venues/selector-native-runtime.ts",
+          "src/searcher/venues/selector-native-sql-param-hints.ts",
+          "src/searcher/venues/selector-native/paid-ranking-registry.ts",
+          "src/searcher/venues/selector-native/selector-022c0d9f-family/historical-ranking.ts",
+          "src/searcher/venues/selector-native/selector-48c89491-family/historical-ranking.ts",
+          "src/searcher/venues/selector-native/selector-5a837efd-family/selector-5a837efd.json",
+          "src/searcher/venues/selector-program-role.ts",
+          "src/searcher/venues/selector-source-call-witness-seal.ts",
+          "src/searcher/venues/selector-source-call-witness.ts",
+          "src/searcher/venues/selector-source-identity-seal.ts",
+          "src/searcher/venues/selector-source-identity.ts",
+          "src/searcher/venues/selector-source-parameters.ts",
+          "src/searcher/venues/selector-sql-call-witness.ts",
+          "src/searcher/venues/selector-sql-pair-shape.ts",
+          "src/searcher/venues/sql-edge-price-log-scopes.ts",
+          "src/searcher/venues/swap-observation.ts",
+          "src/shared/constants/addresses.ts",
+          "src/shared/executor/amount-rounding.ts",
+          "src/shared/executor/botvm-program-entry.ts"
+        ],
+        "provenanceCommit": null
+      },
+      "root": {
+        "capability": "identity",
+        "entrySourceFile": "src/searcher/venues/selector-family-module.ts",
+        "entryExport": "defineSelectorFamilyModule",
+        "additionalSourceFiles": [
+          "src/searcher/venues/production-families/selector-5a837efd.production.ts",
+          "src/searcher/venues/selector-native/selector-5a837efd-family/selector-5a837efd.json"
+        ],
+        "absence": null,
+        "authoringIntegrity": [
+          {
+            "sourceFile": "src/searcher/venues/selector-native/selector-5a837efd-family/selector-5a837efd.json",
+            "sha256": "3a95dffc786098db6c108589ba87c88c361710e41a82359d100c9d4cd79bbb86"
+          }
+        ]
+      }
+    },
+    {
+      "precision": "capability-exact",
+      "identity": {
+        "familyId": "execution:0x5a837efd:abi-3e3924c85304d630d9191a382570388994b25856c123965bebd800dcb14b848d",
+        "capability": "instance",
+        "contractVersion": "s1-instance-v1",
+        "contentHash": "979989fdd30a8980d92cc9d3c83e2bab4edeb99c9f05d902c847a59fb2af255e",
+        "semanticDependencies": [
+          "contract:adapter-family/instance@s1-instance-v1",
+          "package:ethers@6.16.0",
+          "runtime:node:crypto@node-es2022-v1",
+          "runtime:node:fs/promises@node-es2022-v1",
+          "runtime:node:fs@node-es2022-v1",
+          "runtime:node:util@node-es2022-v1",
+          "src/adapters/runtime-amount-program.ts",
+          "src/encoder.ts",
+          "src/searcher/blockscan-multicall.ts",
+          "src/searcher/exact-trial-state.ts",
+          "src/searcher/execution-asset-boundary.ts",
+          "src/searcher/ready-selector-census.ts",
+          "src/searcher/rpc-throttle-guard.ts",
+          "src/searcher/runtime-evidence.ts",
+          "src/searcher/solver/plan-fragment-requirements.ts",
+          "src/searcher/venues/adapter-family-identifiers.ts",
+          "src/searcher/venues/adapter-family-plugin.ts",
+          "src/searcher/venues/adapter-request-failure.ts",
+          "src/searcher/venues/address-fast.ts",
+          "src/searcher/venues/canonical-value.ts",
+          "src/searcher/venues/capture-materialization.ts",
+          "src/searcher/venues/declarative-byte-layout.ts",
+          "src/searcher/venues/declarative-bytecode.ts",
+          "src/searcher/venues/declarative-call-codec.ts",
+          "src/searcher/venues/declarative-callback-frames.ts",
+          "src/searcher/venues/declarative-callback.ts",
+          "src/searcher/venues/declarative-credit-domain.ts",
+          "src/searcher/venues/declarative-event-codec.ts",
+          "src/searcher/venues/declarative-execution.ts",
+          "src/searcher/venues/declarative-immutable-topology.ts",
+          "src/searcher/venues/declarative-immutable.ts",
+          "src/searcher/venues/declarative-instance-evidence.ts",
+          "src/searcher/venues/declarative-math.ts",
+          "src/searcher/venues/declarative-modules.ts",
+          "src/searcher/venues/declarative-multicall-proof.ts",
+          "src/searcher/venues/declarative-nomination.ts",
+          "src/searcher/venues/declarative-pricing-projection.ts",
+          "src/searcher/venues/declarative-quote-proof.ts",
+          "src/searcher/venues/declarative-read-flow.ts",
+          "src/searcher/venues/declarative-runtime-evidence.ts",
+          "src/searcher/venues/declarative-runtime-math.ts",
+          "src/searcher/venues/declarative-simulation.ts",
+          "src/searcher/venues/declarative-swap-domain.ts",
+          "src/searcher/venues/declarative-value-validation.ts",
+          "src/searcher/venues/declarative-values.ts",
+          "src/searcher/venues/declarative-verified-getter-decode.ts",
+          "src/searcher/venues/family-owned-action.ts",
+          "src/searcher/venues/landed-event-registry.ts",
+          "src/searcher/venues/observed-execution-mutation.ts",
+          "src/searcher/venues/production-families/activation.ts",
+          "src/searcher/venues/production-families/selector-5a837efd.production.ts",
+          "src/searcher/venues/route-observation-identity.ts",
+          "src/searcher/venues/route-state-resources.ts",
+          "src/searcher/venues/runtime-execution.ts",
+          "src/searcher/venues/selector-discovery-rule-hash.ts",
+          "src/searcher/venues/selector-execution-evidence.ts",
+          "src/searcher/venues/selector-execution-keys.ts",
+          "src/searcher/venues/selector-execution-observation.ts",
+          "src/searcher/venues/selector-family-definition.ts",
+          "src/searcher/venues/selector-native-claim-discovery.ts",
+          "src/searcher/venues/selector-native-claim.ts",
+          "src/searcher/venues/selector-native-credit-definition.ts",
+          "src/searcher/venues/selector-native-credit.ts",
+          "src/searcher/venues/selector-native-definition.ts",
+          "src/searcher/venues/selector-native-discovery.ts",
+          "src/searcher/venues/selector-native-execution-param-plan.ts",
+          "src/searcher/venues/selector-native-family.ts",
+          "src/searcher/venues/selector-native-funding-definition.ts",
+          "src/searcher/venues/selector-native-funding.ts",
+          "src/searcher/venues/selector-native-math.ts",
+          "src/searcher/venues/selector-native-pricing-activity.ts",
+          "src/searcher/venues/selector-native-runtime.ts",
+          "src/searcher/venues/selector-native-sql-param-hints.ts",
+          "src/searcher/venues/selector-native/paid-ranking-registry.ts",
+          "src/searcher/venues/selector-native/selector-022c0d9f-family/historical-ranking.ts",
+          "src/searcher/venues/selector-native/selector-48c89491-family/historical-ranking.ts",
+          "src/searcher/venues/selector-native/selector-5a837efd-family/selector-5a837efd.json",
+          "src/searcher/venues/selector-program-role.ts",
+          "src/searcher/venues/selector-source-call-witness-seal.ts",
+          "src/searcher/venues/selector-source-call-witness.ts",
+          "src/searcher/venues/selector-source-identity-seal.ts",
+          "src/searcher/venues/selector-source-identity.ts",
+          "src/searcher/venues/selector-source-parameters.ts",
+          "src/searcher/venues/selector-sql-call-witness.ts",
+          "src/searcher/venues/selector-sql-pair-shape.ts",
+          "src/searcher/venues/sql-edge-price-log-scopes.ts",
+          "src/searcher/venues/swap-observation.ts",
+          "src/shared/constants/addresses.ts",
+          "src/shared/executor/amount-rounding.ts",
+          "src/shared/executor/botvm-program-entry.ts"
+        ],
+        "provenanceCommit": null
+      },
+      "root": {
+        "capability": "instance",
+        "entrySourceFile": "src/searcher/venues/selector-family-module.ts",
+        "entryExport": "defineSelectorFamilyModule",
+        "additionalSourceFiles": [
+          "src/searcher/venues/production-families/selector-5a837efd.production.ts",
+          "src/searcher/venues/selector-native/selector-5a837efd-family/selector-5a837efd.json"
+        ],
+        "absence": null,
+        "authoringIntegrity": [
+          {
+            "sourceFile": "src/searcher/venues/selector-native/selector-5a837efd-family/selector-5a837efd.json",
+            "sha256": "3a95dffc786098db6c108589ba87c88c361710e41a82359d100c9d4cd79bbb86"
+          }
+        ]
+      }
+    },
+    {
+      "precision": "capability-exact",
+      "identity": {
+        "familyId": "execution:0x5a837efd:abi-3e3924c85304d630d9191a382570388994b25856c123965bebd800dcb14b848d",
+        "capability": "pricing",
+        "contractVersion": "s1-pricing-v1",
+        "contentHash": "019dc3e3ee78caa90001d1c2b4b0de50d94c90b4416eab0d79eff2cdbb0af3ae",
+        "semanticDependencies": [
+          "contract:adapter-family/pricing@s1-pricing-v1",
+          "package:ethers@6.16.0",
+          "runtime:node:crypto@node-es2022-v1",
+          "runtime:node:fs/promises@node-es2022-v1",
+          "runtime:node:fs@node-es2022-v1",
+          "runtime:node:util@node-es2022-v1",
+          "src/adapters/runtime-amount-program.ts",
+          "src/encoder.ts",
+          "src/searcher/blockscan-multicall.ts",
+          "src/searcher/exact-trial-state.ts",
+          "src/searcher/execution-asset-boundary.ts",
+          "src/searcher/ready-selector-census.ts",
+          "src/searcher/rpc-throttle-guard.ts",
+          "src/searcher/runtime-evidence.ts",
+          "src/searcher/solver/plan-fragment-requirements.ts",
+          "src/searcher/venues/adapter-family-identifiers.ts",
+          "src/searcher/venues/adapter-family-plugin.ts",
+          "src/searcher/venues/adapter-request-failure.ts",
+          "src/searcher/venues/address-fast.ts",
+          "src/searcher/venues/canonical-value.ts",
+          "src/searcher/venues/capture-materialization.ts",
+          "src/searcher/venues/declarative-byte-layout.ts",
+          "src/searcher/venues/declarative-bytecode.ts",
+          "src/searcher/venues/declarative-call-codec.ts",
+          "src/searcher/venues/declarative-callback-frames.ts",
+          "src/searcher/venues/declarative-callback.ts",
+          "src/searcher/venues/declarative-credit-domain.ts",
+          "src/searcher/venues/declarative-event-codec.ts",
+          "src/searcher/venues/declarative-execution.ts",
+          "src/searcher/venues/declarative-immutable-topology.ts",
+          "src/searcher/venues/declarative-immutable.ts",
+          "src/searcher/venues/declarative-instance-evidence.ts",
+          "src/searcher/venues/declarative-math.ts",
+          "src/searcher/venues/declarative-modules.ts",
+          "src/searcher/venues/declarative-multicall-proof.ts",
+          "src/searcher/venues/declarative-nomination.ts",
+          "src/searcher/venues/declarative-pricing-projection.ts",
+          "src/searcher/venues/declarative-quote-proof.ts",
+          "src/searcher/venues/declarative-read-flow.ts",
+          "src/searcher/venues/declarative-runtime-evidence.ts",
+          "src/searcher/venues/declarative-runtime-math.ts",
+          "src/searcher/venues/declarative-simulation.ts",
+          "src/searcher/venues/declarative-swap-domain.ts",
+          "src/searcher/venues/declarative-value-validation.ts",
+          "src/searcher/venues/declarative-values.ts",
+          "src/searcher/venues/declarative-verified-getter-decode.ts",
+          "src/searcher/venues/family-owned-action.ts",
+          "src/searcher/venues/landed-event-registry.ts",
+          "src/searcher/venues/observed-execution-mutation.ts",
+          "src/searcher/venues/production-families/activation.ts",
+          "src/searcher/venues/production-families/selector-5a837efd.production.ts",
+          "src/searcher/venues/route-observation-identity.ts",
+          "src/searcher/venues/route-state-resources.ts",
+          "src/searcher/venues/runtime-execution.ts",
+          "src/searcher/venues/selector-discovery-rule-hash.ts",
+          "src/searcher/venues/selector-execution-evidence.ts",
+          "src/searcher/venues/selector-execution-keys.ts",
+          "src/searcher/venues/selector-execution-observation.ts",
+          "src/searcher/venues/selector-family-definition.ts",
+          "src/searcher/venues/selector-native-claim-discovery.ts",
+          "src/searcher/venues/selector-native-claim.ts",
+          "src/searcher/venues/selector-native-credit-definition.ts",
+          "src/searcher/venues/selector-native-credit.ts",
+          "src/searcher/venues/selector-native-definition.ts",
+          "src/searcher/venues/selector-native-discovery.ts",
+          "src/searcher/venues/selector-native-execution-param-plan.ts",
+          "src/searcher/venues/selector-native-family.ts",
+          "src/searcher/venues/selector-native-funding-definition.ts",
+          "src/searcher/venues/selector-native-funding.ts",
+          "src/searcher/venues/selector-native-math.ts",
+          "src/searcher/venues/selector-native-pricing-activity.ts",
+          "src/searcher/venues/selector-native-runtime.ts",
+          "src/searcher/venues/selector-native-sql-param-hints.ts",
+          "src/searcher/venues/selector-native/paid-ranking-registry.ts",
+          "src/searcher/venues/selector-native/selector-022c0d9f-family/historical-ranking.ts",
+          "src/searcher/venues/selector-native/selector-48c89491-family/historical-ranking.ts",
+          "src/searcher/venues/selector-native/selector-5a837efd-family/selector-5a837efd.json",
+          "src/searcher/venues/selector-program-role.ts",
+          "src/searcher/venues/selector-source-call-witness-seal.ts",
+          "src/searcher/venues/selector-source-call-witness.ts",
+          "src/searcher/venues/selector-source-identity-seal.ts",
+          "src/searcher/venues/selector-source-identity.ts",
+          "src/searcher/venues/selector-source-parameters.ts",
+          "src/searcher/venues/selector-sql-call-witness.ts",
+          "src/searcher/venues/selector-sql-pair-shape.ts",
+          "src/searcher/venues/sql-edge-price-log-scopes.ts",
+          "src/searcher/venues/swap-observation.ts",
+          "src/shared/constants/addresses.ts",
+          "src/shared/executor/amount-rounding.ts",
+          "src/shared/executor/botvm-program-entry.ts"
+        ],
+        "provenanceCommit": null
+      },
+      "root": {
+        "capability": "pricing",
+        "entrySourceFile": "src/searcher/venues/selector-family-module.ts",
+        "entryExport": "defineSelectorFamilyModule",
+        "additionalSourceFiles": [
+          "src/searcher/venues/production-families/selector-5a837efd.production.ts",
+          "src/searcher/venues/selector-native/selector-5a837efd-family/selector-5a837efd.json"
+        ],
+        "absence": null,
+        "authoringIntegrity": [
+          {
+            "sourceFile": "src/searcher/venues/selector-native/selector-5a837efd-family/selector-5a837efd.json",
+            "sha256": "3a95dffc786098db6c108589ba87c88c361710e41a82359d100c9d4cd79bbb86"
+          }
+        ]
+      }
+    },
+    {
+      "precision": "capability-exact",
+      "identity": {
+        "familyId": "execution:0x5a837efd:abi-3e3924c85304d630d9191a382570388994b25856c123965bebd800dcb14b848d",
+        "capability": "routes",
+        "contractVersion": "s1-routes-v2",
+        "contentHash": "f37aaaa1d56af8427213717942d68913166f55b41e588f0ce49dd8c161bf2d65",
+        "semanticDependencies": [
+          "contract:adapter-family/routes@s1-routes-v2",
+          "package:ethers@6.16.0",
+          "runtime:node:crypto@node-es2022-v1",
+          "runtime:node:fs/promises@node-es2022-v1",
+          "runtime:node:fs@node-es2022-v1",
+          "runtime:node:util@node-es2022-v1",
+          "src/adapters/runtime-amount-program.ts",
+          "src/encoder.ts",
+          "src/searcher/blockscan-multicall.ts",
+          "src/searcher/exact-trial-state.ts",
+          "src/searcher/execution-asset-boundary.ts",
+          "src/searcher/ready-selector-census.ts",
+          "src/searcher/rpc-throttle-guard.ts",
+          "src/searcher/runtime-evidence.ts",
+          "src/searcher/solver/plan-fragment-requirements.ts",
+          "src/searcher/venues/adapter-family-identifiers.ts",
+          "src/searcher/venues/adapter-family-plugin.ts",
+          "src/searcher/venues/adapter-request-failure.ts",
+          "src/searcher/venues/address-fast.ts",
+          "src/searcher/venues/canonical-value.ts",
+          "src/searcher/venues/capture-materialization.ts",
+          "src/searcher/venues/declarative-byte-layout.ts",
+          "src/searcher/venues/declarative-bytecode.ts",
+          "src/searcher/venues/declarative-call-codec.ts",
+          "src/searcher/venues/declarative-callback-frames.ts",
+          "src/searcher/venues/declarative-callback.ts",
+          "src/searcher/venues/declarative-credit-domain.ts",
+          "src/searcher/venues/declarative-event-codec.ts",
+          "src/searcher/venues/declarative-execution.ts",
+          "src/searcher/venues/declarative-immutable-topology.ts",
+          "src/searcher/venues/declarative-immutable.ts",
+          "src/searcher/venues/declarative-instance-evidence.ts",
+          "src/searcher/venues/declarative-math.ts",
+          "src/searcher/venues/declarative-modules.ts",
+          "src/searcher/venues/declarative-multicall-proof.ts",
+          "src/searcher/venues/declarative-nomination.ts",
+          "src/searcher/venues/declarative-pricing-projection.ts",
+          "src/searcher/venues/declarative-quote-proof.ts",
+          "src/searcher/venues/declarative-read-flow.ts",
+          "src/searcher/venues/declarative-runtime-evidence.ts",
+          "src/searcher/venues/declarative-runtime-math.ts",
+          "src/searcher/venues/declarative-simulation.ts",
+          "src/searcher/venues/declarative-swap-domain.ts",
+          "src/searcher/venues/declarative-value-validation.ts",
+          "src/searcher/venues/declarative-values.ts",
+          "src/searcher/venues/declarative-verified-getter-decode.ts",
+          "src/searcher/venues/family-owned-action.ts",
+          "src/searcher/venues/landed-event-registry.ts",
+          "src/searcher/venues/observed-execution-mutation.ts",
+          "src/searcher/venues/production-families/activation.ts",
+          "src/searcher/venues/production-families/selector-5a837efd.production.ts",
+          "src/searcher/venues/route-observation-identity.ts",
+          "src/searcher/venues/route-state-resources.ts",
+          "src/searcher/venues/runtime-execution.ts",
+          "src/searcher/venues/selector-discovery-rule-hash.ts",
+          "src/searcher/venues/selector-execution-evidence.ts",
+          "src/searcher/venues/selector-execution-keys.ts",
+          "src/searcher/venues/selector-execution-observation.ts",
+          "src/searcher/venues/selector-family-definition.ts",
+          "src/searcher/venues/selector-native-claim-discovery.ts",
+          "src/searcher/venues/selector-native-claim.ts",
+          "src/searcher/venues/selector-native-credit-definition.ts",
+          "src/searcher/venues/selector-native-credit.ts",
+          "src/searcher/venues/selector-native-definition.ts",
+          "src/searcher/venues/selector-native-discovery.ts",
+          "src/searcher/venues/selector-native-execution-param-plan.ts",
+          "src/searcher/venues/selector-native-family.ts",
+          "src/searcher/venues/selector-native-funding-definition.ts",
+          "src/searcher/venues/selector-native-funding.ts",
+          "src/searcher/venues/selector-native-math.ts",
+          "src/searcher/venues/selector-native-pricing-activity.ts",
+          "src/searcher/venues/selector-native-runtime.ts",
+          "src/searcher/venues/selector-native-sql-param-hints.ts",
+          "src/searcher/venues/selector-native/paid-ranking-registry.ts",
+          "src/searcher/venues/selector-native/selector-022c0d9f-family/historical-ranking.ts",
+          "src/searcher/venues/selector-native/selector-48c89491-family/historical-ranking.ts",
+          "src/searcher/venues/selector-native/selector-5a837efd-family/selector-5a837efd.json",
+          "src/searcher/venues/selector-program-role.ts",
+          "src/searcher/venues/selector-source-call-witness-seal.ts",
+          "src/searcher/venues/selector-source-call-witness.ts",
+          "src/searcher/venues/selector-source-identity-seal.ts",
+          "src/searcher/venues/selector-source-identity.ts",
+          "src/searcher/venues/selector-source-parameters.ts",
+          "src/searcher/venues/selector-sql-call-witness.ts",
+          "src/searcher/venues/selector-sql-pair-shape.ts",
+          "src/searcher/venues/sql-edge-price-log-scopes.ts",
+          "src/searcher/venues/swap-observation.ts",
+          "src/shared/constants/addresses.ts",
+          "src/shared/executor/amount-rounding.ts",
+          "src/shared/executor/botvm-program-entry.ts"
+        ],
+        "provenanceCommit": null
+      },
+      "root": {
+        "capability": "routes",
+        "entrySourceFile": "src/searcher/venues/selector-family-module.ts",
+        "entryExport": "defineSelectorFamilyModule",
+        "additionalSourceFiles": [
+          "src/searcher/venues/production-families/selector-5a837efd.production.ts",
+          "src/searcher/venues/selector-native/selector-5a837efd-family/selector-5a837efd.json"
+        ],
+        "absence": null,
+        "authoringIntegrity": [
+          {
+            "sourceFile": "src/searcher/venues/selector-native/selector-5a837efd-family/selector-5a837efd.json",
+            "sha256": "3a95dffc786098db6c108589ba87c88c361710e41a82359d100c9d4cd79bbb86"
+          }
+        ]
+      }
+    },
+    {
+      "precision": "capability-exact",
+      "identity": {
+        "familyId": "execution:0x5a837efd:abi-3e3924c85304d630d9191a382570388994b25856c123965bebd800dcb14b848d",
+        "capability": "victim",
+        "contractVersion": "s1-victim-v2",
+        "contentHash": "0ae5261f50b85eb47913b4ec290734ddf66dec4c19606707f0bee901e92997c5",
+        "semanticDependencies": [
+          "contract:adapter-family/victim@s1-victim-v2",
+          "package:ethers@6.16.0",
+          "runtime:node:crypto@node-es2022-v1",
+          "runtime:node:fs/promises@node-es2022-v1",
+          "runtime:node:fs@node-es2022-v1",
+          "runtime:node:util@node-es2022-v1",
+          "src/adapters/runtime-amount-program.ts",
+          "src/encoder.ts",
+          "src/searcher/blockscan-multicall.ts",
+          "src/searcher/exact-trial-state.ts",
+          "src/searcher/execution-asset-boundary.ts",
+          "src/searcher/ready-selector-census.ts",
+          "src/searcher/rpc-throttle-guard.ts",
+          "src/searcher/runtime-evidence.ts",
+          "src/searcher/solver/plan-fragment-requirements.ts",
+          "src/searcher/venues/adapter-family-identifiers.ts",
+          "src/searcher/venues/adapter-family-plugin.ts",
+          "src/searcher/venues/adapter-request-failure.ts",
+          "src/searcher/venues/address-fast.ts",
+          "src/searcher/venues/canonical-value.ts",
+          "src/searcher/venues/capture-materialization.ts",
+          "src/searcher/venues/declarative-byte-layout.ts",
+          "src/searcher/venues/declarative-bytecode.ts",
+          "src/searcher/venues/declarative-call-codec.ts",
+          "src/searcher/venues/declarative-callback-frames.ts",
+          "src/searcher/venues/declarative-callback.ts",
+          "src/searcher/venues/declarative-credit-domain.ts",
+          "src/searcher/venues/declarative-event-codec.ts",
+          "src/searcher/venues/declarative-execution.ts",
+          "src/searcher/venues/declarative-immutable-topology.ts",
+          "src/searcher/venues/declarative-immutable.ts",
+          "src/searcher/venues/declarative-instance-evidence.ts",
+          "src/searcher/venues/declarative-math.ts",
+          "src/searcher/venues/declarative-modules.ts",
+          "src/searcher/venues/declarative-multicall-proof.ts",
+          "src/searcher/venues/declarative-nomination.ts",
+          "src/searcher/venues/declarative-pricing-projection.ts",
+          "src/searcher/venues/declarative-quote-proof.ts",
+          "src/searcher/venues/declarative-read-flow.ts",
+          "src/searcher/venues/declarative-runtime-evidence.ts",
+          "src/searcher/venues/declarative-runtime-math.ts",
+          "src/searcher/venues/declarative-simulation.ts",
+          "src/searcher/venues/declarative-swap-domain.ts",
+          "src/searcher/venues/declarative-value-validation.ts",
+          "src/searcher/venues/declarative-values.ts",
+          "src/searcher/venues/declarative-verified-getter-decode.ts",
+          "src/searcher/venues/family-owned-action.ts",
+          "src/searcher/venues/landed-event-registry.ts",
+          "src/searcher/venues/observed-execution-mutation.ts",
+          "src/searcher/venues/production-families/activation.ts",
+          "src/searcher/venues/production-families/selector-5a837efd.production.ts",
+          "src/searcher/venues/route-observation-identity.ts",
+          "src/searcher/venues/route-state-resources.ts",
+          "src/searcher/venues/runtime-execution.ts",
+          "src/searcher/venues/selector-discovery-rule-hash.ts",
+          "src/searcher/venues/selector-execution-evidence.ts",
+          "src/searcher/venues/selector-execution-keys.ts",
+          "src/searcher/venues/selector-execution-observation.ts",
+          "src/searcher/venues/selector-family-definition.ts",
+          "src/searcher/venues/selector-native-claim-discovery.ts",
+          "src/searcher/venues/selector-native-claim.ts",
+          "src/searcher/venues/selector-native-credit-definition.ts",
+          "src/searcher/venues/selector-native-credit.ts",
+          "src/searcher/venues/selector-native-definition.ts",
+          "src/searcher/venues/selector-native-discovery.ts",
+          "src/searcher/venues/selector-native-execution-param-plan.ts",
+          "src/searcher/venues/selector-native-family.ts",
+          "src/searcher/venues/selector-native-funding-definition.ts",
+          "src/searcher/venues/selector-native-funding.ts",
+          "src/searcher/venues/selector-native-math.ts",
+          "src/searcher/venues/selector-native-pricing-activity.ts",
+          "src/searcher/venues/selector-native-runtime.ts",
+          "src/searcher/venues/selector-native-sql-param-hints.ts",
+          "src/searcher/venues/selector-native/paid-ranking-registry.ts",
+          "src/searcher/venues/selector-native/selector-022c0d9f-family/historical-ranking.ts",
+          "src/searcher/venues/selector-native/selector-48c89491-family/historical-ranking.ts",
+          "src/searcher/venues/selector-native/selector-5a837efd-family/selector-5a837efd.json",
+          "src/searcher/venues/selector-program-role.ts",
+          "src/searcher/venues/selector-source-call-witness-seal.ts",
+          "src/searcher/venues/selector-source-call-witness.ts",
+          "src/searcher/venues/selector-source-identity-seal.ts",
+          "src/searcher/venues/selector-source-identity.ts",
+          "src/searcher/venues/selector-source-parameters.ts",
+          "src/searcher/venues/selector-sql-call-witness.ts",
+          "src/searcher/venues/selector-sql-pair-shape.ts",
+          "src/searcher/venues/sql-edge-price-log-scopes.ts",
+          "src/searcher/venues/swap-observation.ts",
+          "src/shared/constants/addresses.ts",
+          "src/shared/executor/amount-rounding.ts",
+          "src/shared/executor/botvm-program-entry.ts"
+        ],
+        "provenanceCommit": null
+      },
+      "root": {
+        "capability": "victim",
+        "entrySourceFile": "src/searcher/venues/selector-family-module.ts",
+        "entryExport": "defineSelectorFamilyModule",
+        "additionalSourceFiles": [
+          "src/searcher/venues/production-families/selector-5a837efd.production.ts",
+          "src/searcher/venues/selector-native/selector-5a837efd-family/selector-5a837efd.json"
+        ],
+        "absence": null,
+        "authoringIntegrity": [
+          {
+            "sourceFile": "src/searcher/venues/selector-native/selector-5a837efd-family/selector-5a837efd.json",
+            "sha256": "3a95dffc786098db6c108589ba87c88c361710e41a82359d100c9d4cd79bbb86"
           }
         ]
       }
@@ -99941,7 +101044,7 @@
         "familyId": "execution:0x9908fc8b:abi-789ab9a0fb95d39287825f02bbe4b2744e1daad809f15966a714b00279691f8b",
         "capability": "capture",
         "contractVersion": "s1-capture-v1",
-        "contentHash": "19bf10b0876f8ed7bae348b3d97727758cb8d5dc42afad9f9ef1bb3f97c7dda6",
+        "contentHash": "ac6a195b34b8319edb20dee325344fa0995ade3279139b0a77475aa17419e7fd",
         "semanticDependencies": [
           "contract:adapter-family/capture@s1-capture-v1",
           "package:ethers@6.16.0",
@@ -100048,7 +101151,7 @@
         "authoringIntegrity": [
           {
             "sourceFile": "src/searcher/venues/selector-native/selector-9908fc8b-family/selector-9908fc8b.json",
-            "sha256": "f6b1aaf7e2871fcea049e83d869bfe41b771ca6e0c93354d5f6acb43201764ad"
+            "sha256": "e285eb5e15d9c7cc1c9cc8b958afa843700834616b66cc437dd2d6c2581aabfc"
           }
         ]
       }
@@ -100079,7 +101182,7 @@
         "familyId": "execution:0x9908fc8b:abi-789ab9a0fb95d39287825f02bbe4b2744e1daad809f15966a714b00279691f8b",
         "capability": "discovery",
         "contractVersion": "s1-discovery-v1",
-        "contentHash": "42dd9e1b6f091984f4255386bb194dcc6733bca24d09c63d5ed9e349c24f1747",
+        "contentHash": "b620681b954ca7f126b2cc98f963f32916fb0f74db58713cba5db8f412d32d26",
         "semanticDependencies": [
           "contract:adapter-family/discovery@s1-discovery-v1",
           "package:ethers@6.16.0",
@@ -100186,7 +101289,7 @@
         "authoringIntegrity": [
           {
             "sourceFile": "src/searcher/venues/selector-native/selector-9908fc8b-family/selector-9908fc8b.json",
-            "sha256": "f6b1aaf7e2871fcea049e83d869bfe41b771ca6e0c93354d5f6acb43201764ad"
+            "sha256": "e285eb5e15d9c7cc1c9cc8b958afa843700834616b66cc437dd2d6c2581aabfc"
           }
         ]
       }
@@ -100197,7 +101300,7 @@
         "familyId": "execution:0x9908fc8b:abi-789ab9a0fb95d39287825f02bbe4b2744e1daad809f15966a714b00279691f8b",
         "capability": "exact",
         "contractVersion": "s1-exact-v2",
-        "contentHash": "bb614968cec162ed80a08daf4ae9a5c3091d0b0d20e76cc18d56d81964c86514",
+        "contentHash": "3b931d475c716af8cf9ea640a33c55aac01c4d2c6f60dfb20657239de02ee843",
         "semanticDependencies": [
           "contract:adapter-family/exact@s1-exact-v2",
           "package:ethers@6.16.0",
@@ -100304,7 +101407,7 @@
         "authoringIntegrity": [
           {
             "sourceFile": "src/searcher/venues/selector-native/selector-9908fc8b-family/selector-9908fc8b.json",
-            "sha256": "f6b1aaf7e2871fcea049e83d869bfe41b771ca6e0c93354d5f6acb43201764ad"
+            "sha256": "e285eb5e15d9c7cc1c9cc8b958afa843700834616b66cc437dd2d6c2581aabfc"
           }
         ]
       }
@@ -100315,7 +101418,7 @@
         "familyId": "execution:0x9908fc8b:abi-789ab9a0fb95d39287825f02bbe4b2744e1daad809f15966a714b00279691f8b",
         "capability": "execution",
         "contractVersion": "s1-execution-v2",
-        "contentHash": "528828ae8b7870e870baa5db59fb91240eb7f718df7669a07894105ae54838d4",
+        "contentHash": "141dc10a9902c27dbdf706170e54d46def3c51eec9c76eda5867210c38f3310b",
         "semanticDependencies": [
           "contract:action-adapter@s1-action-adapter-v1",
           "contract:adapter-family/execution@s1-execution-v2",
@@ -100423,7 +101526,7 @@
         "authoringIntegrity": [
           {
             "sourceFile": "src/searcher/venues/selector-native/selector-9908fc8b-family/selector-9908fc8b.json",
-            "sha256": "f6b1aaf7e2871fcea049e83d869bfe41b771ca6e0c93354d5f6acb43201764ad"
+            "sha256": "e285eb5e15d9c7cc1c9cc8b958afa843700834616b66cc437dd2d6c2581aabfc"
           }
         ]
       }
@@ -100454,7 +101557,7 @@
         "familyId": "execution:0x9908fc8b:abi-789ab9a0fb95d39287825f02bbe4b2744e1daad809f15966a714b00279691f8b",
         "capability": "identity",
         "contractVersion": "s1-identity-v1",
-        "contentHash": "9519dd8c608ec69cf47df5476310ab8099f14ee90549416a0e5257a63a3f5641",
+        "contentHash": "2ead674a281831db4e96b054c2e9f8764d912b1f35d1f12858561862d523bd96",
         "semanticDependencies": [
           "contract:adapter-family/identity@s1-identity-v1",
           "package:ethers@6.16.0",
@@ -100561,7 +101664,7 @@
         "authoringIntegrity": [
           {
             "sourceFile": "src/searcher/venues/selector-native/selector-9908fc8b-family/selector-9908fc8b.json",
-            "sha256": "f6b1aaf7e2871fcea049e83d869bfe41b771ca6e0c93354d5f6acb43201764ad"
+            "sha256": "e285eb5e15d9c7cc1c9cc8b958afa843700834616b66cc437dd2d6c2581aabfc"
           }
         ]
       }
@@ -100572,7 +101675,7 @@
         "familyId": "execution:0x9908fc8b:abi-789ab9a0fb95d39287825f02bbe4b2744e1daad809f15966a714b00279691f8b",
         "capability": "instance",
         "contractVersion": "s1-instance-v1",
-        "contentHash": "222b4a6b863b12604355adf82abba18cf92ac8a4246ff036017473688ff81876",
+        "contentHash": "c2b6ec32e6c16a1420f47c66ce7e529e484b6a766f205face0b74eef76088923",
         "semanticDependencies": [
           "contract:adapter-family/instance@s1-instance-v1",
           "package:ethers@6.16.0",
@@ -100679,7 +101782,7 @@
         "authoringIntegrity": [
           {
             "sourceFile": "src/searcher/venues/selector-native/selector-9908fc8b-family/selector-9908fc8b.json",
-            "sha256": "f6b1aaf7e2871fcea049e83d869bfe41b771ca6e0c93354d5f6acb43201764ad"
+            "sha256": "e285eb5e15d9c7cc1c9cc8b958afa843700834616b66cc437dd2d6c2581aabfc"
           }
         ]
       }
@@ -100690,7 +101793,7 @@
         "familyId": "execution:0x9908fc8b:abi-789ab9a0fb95d39287825f02bbe4b2744e1daad809f15966a714b00279691f8b",
         "capability": "pricing",
         "contractVersion": "s1-pricing-v1",
-        "contentHash": "2898acf39fc91156691d8f1a9015496ba5a1ce05bbc1fff2f1c5dd8b373d7df3",
+        "contentHash": "3ba8997be74a1c75fca3604ae81c9bb9ba5b1229da6cf4287f83efd6ee56394d",
         "semanticDependencies": [
           "contract:adapter-family/pricing@s1-pricing-v1",
           "package:ethers@6.16.0",
@@ -100797,7 +101900,7 @@
         "authoringIntegrity": [
           {
             "sourceFile": "src/searcher/venues/selector-native/selector-9908fc8b-family/selector-9908fc8b.json",
-            "sha256": "f6b1aaf7e2871fcea049e83d869bfe41b771ca6e0c93354d5f6acb43201764ad"
+            "sha256": "e285eb5e15d9c7cc1c9cc8b958afa843700834616b66cc437dd2d6c2581aabfc"
           }
         ]
       }
@@ -100808,7 +101911,7 @@
         "familyId": "execution:0x9908fc8b:abi-789ab9a0fb95d39287825f02bbe4b2744e1daad809f15966a714b00279691f8b",
         "capability": "routes",
         "contractVersion": "s1-routes-v2",
-        "contentHash": "cb8668dfc68413fd65292a76b46063f1cb9a77e40cd765de44f4cfd725d3f3bc",
+        "contentHash": "28ef218ef22430aeaf52603d30bfda6c8ef8709de8d0625597d15f5e723191e8",
         "semanticDependencies": [
           "contract:adapter-family/routes@s1-routes-v2",
           "package:ethers@6.16.0",
@@ -100915,7 +102018,7 @@
         "authoringIntegrity": [
           {
             "sourceFile": "src/searcher/venues/selector-native/selector-9908fc8b-family/selector-9908fc8b.json",
-            "sha256": "f6b1aaf7e2871fcea049e83d869bfe41b771ca6e0c93354d5f6acb43201764ad"
+            "sha256": "e285eb5e15d9c7cc1c9cc8b958afa843700834616b66cc437dd2d6c2581aabfc"
           }
         ]
       }
@@ -100926,7 +102029,7 @@
         "familyId": "execution:0x9908fc8b:abi-789ab9a0fb95d39287825f02bbe4b2744e1daad809f15966a714b00279691f8b",
         "capability": "victim",
         "contractVersion": "s1-victim-v2",
-        "contentHash": "a3b121b571f029bde3ff73eee76d53936cfbda0a1095bccee5d691e6c2bfe8f3",
+        "contentHash": "00eefde66d9abda1f871774f99ca7e054c5d144f117e2da38222c1dbb7ae4a49",
         "semanticDependencies": [
           "contract:adapter-family/victim@s1-victim-v2",
           "package:ethers@6.16.0",
@@ -101033,7 +102136,7 @@
         "authoringIntegrity": [
           {
             "sourceFile": "src/searcher/venues/selector-native/selector-9908fc8b-family/selector-9908fc8b.json",
-            "sha256": "f6b1aaf7e2871fcea049e83d869bfe41b771ca6e0c93354d5f6acb43201764ad"
+            "sha256": "e285eb5e15d9c7cc1c9cc8b958afa843700834616b66cc437dd2d6c2581aabfc"
           }
         ]
       }
@@ -119918,7 +121021,7 @@
         "familyId": "execution:0xba087652:abi-6225d388973c291bd342ac03367aa9c0b1c6e27293daeac2f043b5634b0cb236",
         "capability": "capture",
         "contractVersion": "s1-capture-v1",
-        "contentHash": "3e6dab62f4aa6da58e10ee89fe35aba6a24463b33d604f6f225a72d6ac4f4534",
+        "contentHash": "eb7e9510d2b552aba92e875a3bd01d10d119ced621ff8e92b2ba1a59ded82ff3",
         "semanticDependencies": [
           "contract:adapter-family/capture@s1-capture-v1",
           "package:ethers@6.16.0",
@@ -120025,7 +121128,7 @@
         "authoringIntegrity": [
           {
             "sourceFile": "src/searcher/venues/selector-native/selector-ba087652-family/selector-ba087652.json",
-            "sha256": "0119adc313a3b7d4d32bf102813b40ae8bdf5a810c1c59a372c934b8fa7de156"
+            "sha256": "b1a34441ea0a1bd73fe2f57890affa02b09b410f196daede3710cc92b9367f4c"
           }
         ]
       }
@@ -120056,7 +121159,7 @@
         "familyId": "execution:0xba087652:abi-6225d388973c291bd342ac03367aa9c0b1c6e27293daeac2f043b5634b0cb236",
         "capability": "discovery",
         "contractVersion": "s1-discovery-v1",
-        "contentHash": "c6e4e8a8833d97ff09e69785dd21c27896a5f409152a019db170d2176ac23c3e",
+        "contentHash": "9896157f02c5674335a2c151e58af46482a1f1ad725740801479b27aa61ca9d0",
         "semanticDependencies": [
           "contract:adapter-family/discovery@s1-discovery-v1",
           "package:ethers@6.16.0",
@@ -120163,7 +121266,7 @@
         "authoringIntegrity": [
           {
             "sourceFile": "src/searcher/venues/selector-native/selector-ba087652-family/selector-ba087652.json",
-            "sha256": "0119adc313a3b7d4d32bf102813b40ae8bdf5a810c1c59a372c934b8fa7de156"
+            "sha256": "b1a34441ea0a1bd73fe2f57890affa02b09b410f196daede3710cc92b9367f4c"
           }
         ]
       }
@@ -120174,7 +121277,7 @@
         "familyId": "execution:0xba087652:abi-6225d388973c291bd342ac03367aa9c0b1c6e27293daeac2f043b5634b0cb236",
         "capability": "exact",
         "contractVersion": "s1-exact-v2",
-        "contentHash": "b92f61844b182ce8b83afc01db14090fb6a080b6968425b99356543ed0db37b4",
+        "contentHash": "2259cf2049ef6f353f0819d3951afcc526d67cbba1f2125f848444f909e9f20e",
         "semanticDependencies": [
           "contract:adapter-family/exact@s1-exact-v2",
           "package:ethers@6.16.0",
@@ -120281,7 +121384,7 @@
         "authoringIntegrity": [
           {
             "sourceFile": "src/searcher/venues/selector-native/selector-ba087652-family/selector-ba087652.json",
-            "sha256": "0119adc313a3b7d4d32bf102813b40ae8bdf5a810c1c59a372c934b8fa7de156"
+            "sha256": "b1a34441ea0a1bd73fe2f57890affa02b09b410f196daede3710cc92b9367f4c"
           }
         ]
       }
@@ -120292,7 +121395,7 @@
         "familyId": "execution:0xba087652:abi-6225d388973c291bd342ac03367aa9c0b1c6e27293daeac2f043b5634b0cb236",
         "capability": "execution",
         "contractVersion": "s1-execution-v2",
-        "contentHash": "9aac15d3b09c72b9c281121ae399ba1c3270c724ca4f0b7787221394f7913bb2",
+        "contentHash": "821f7c988abadcd1759c3351a1be90f9eae61ec31edb7c16b334bf5244aa2311",
         "semanticDependencies": [
           "contract:action-adapter@s1-action-adapter-v1",
           "contract:adapter-family/execution@s1-execution-v2",
@@ -120400,7 +121503,7 @@
         "authoringIntegrity": [
           {
             "sourceFile": "src/searcher/venues/selector-native/selector-ba087652-family/selector-ba087652.json",
-            "sha256": "0119adc313a3b7d4d32bf102813b40ae8bdf5a810c1c59a372c934b8fa7de156"
+            "sha256": "b1a34441ea0a1bd73fe2f57890affa02b09b410f196daede3710cc92b9367f4c"
           }
         ]
       }
@@ -120431,7 +121534,7 @@
         "familyId": "execution:0xba087652:abi-6225d388973c291bd342ac03367aa9c0b1c6e27293daeac2f043b5634b0cb236",
         "capability": "identity",
         "contractVersion": "s1-identity-v1",
-        "contentHash": "b99f795349cf53b0a1e367cb7685162387d7ccf1f596bf74106cd57326f3ded3",
+        "contentHash": "0b41a065e4356fb9675994ff05edccae63c09ab1b1b924e84d9ec89982e35912",
         "semanticDependencies": [
           "contract:adapter-family/identity@s1-identity-v1",
           "package:ethers@6.16.0",
@@ -120538,7 +121641,7 @@
         "authoringIntegrity": [
           {
             "sourceFile": "src/searcher/venues/selector-native/selector-ba087652-family/selector-ba087652.json",
-            "sha256": "0119adc313a3b7d4d32bf102813b40ae8bdf5a810c1c59a372c934b8fa7de156"
+            "sha256": "b1a34441ea0a1bd73fe2f57890affa02b09b410f196daede3710cc92b9367f4c"
           }
         ]
       }
@@ -120549,7 +121652,7 @@
         "familyId": "execution:0xba087652:abi-6225d388973c291bd342ac03367aa9c0b1c6e27293daeac2f043b5634b0cb236",
         "capability": "instance",
         "contractVersion": "s1-instance-v1",
-        "contentHash": "e14919e7eccdd4a760aa10d6f490306c3c9f1a6e4446ea97f36d7f950e1f07f4",
+        "contentHash": "8a864e039c5984f5bab94835920276fb20c531929ba171b6443f87261cac096a",
         "semanticDependencies": [
           "contract:adapter-family/instance@s1-instance-v1",
           "package:ethers@6.16.0",
@@ -120656,7 +121759,7 @@
         "authoringIntegrity": [
           {
             "sourceFile": "src/searcher/venues/selector-native/selector-ba087652-family/selector-ba087652.json",
-            "sha256": "0119adc313a3b7d4d32bf102813b40ae8bdf5a810c1c59a372c934b8fa7de156"
+            "sha256": "b1a34441ea0a1bd73fe2f57890affa02b09b410f196daede3710cc92b9367f4c"
           }
         ]
       }
@@ -120667,7 +121770,7 @@
         "familyId": "execution:0xba087652:abi-6225d388973c291bd342ac03367aa9c0b1c6e27293daeac2f043b5634b0cb236",
         "capability": "pricing",
         "contractVersion": "s1-pricing-v1",
-        "contentHash": "6eecf7b3961d3cf5a73988993f8beb04d3b65fc5723f60d9505421b3c9e553b3",
+        "contentHash": "bdfc79eba1391ee036ddf9fc379ed64a5aadc83a73d931303d52b8dea4ed3ae9",
         "semanticDependencies": [
           "contract:adapter-family/pricing@s1-pricing-v1",
           "package:ethers@6.16.0",
@@ -120774,7 +121877,7 @@
         "authoringIntegrity": [
           {
             "sourceFile": "src/searcher/venues/selector-native/selector-ba087652-family/selector-ba087652.json",
-            "sha256": "0119adc313a3b7d4d32bf102813b40ae8bdf5a810c1c59a372c934b8fa7de156"
+            "sha256": "b1a34441ea0a1bd73fe2f57890affa02b09b410f196daede3710cc92b9367f4c"
           }
         ]
       }
@@ -120785,7 +121888,7 @@
         "familyId": "execution:0xba087652:abi-6225d388973c291bd342ac03367aa9c0b1c6e27293daeac2f043b5634b0cb236",
         "capability": "routes",
         "contractVersion": "s1-routes-v2",
-        "contentHash": "bd5c35c2837884b1e685a087e1bc9b3947c54a98db3e49215301d5421cf46ba7",
+        "contentHash": "78d1183a8937ecbad3ced5e94d31112c4dda1e526aae0901cb6388ff7ddf9b91",
         "semanticDependencies": [
           "contract:adapter-family/routes@s1-routes-v2",
           "package:ethers@6.16.0",
@@ -120892,7 +121995,7 @@
         "authoringIntegrity": [
           {
             "sourceFile": "src/searcher/venues/selector-native/selector-ba087652-family/selector-ba087652.json",
-            "sha256": "0119adc313a3b7d4d32bf102813b40ae8bdf5a810c1c59a372c934b8fa7de156"
+            "sha256": "b1a34441ea0a1bd73fe2f57890affa02b09b410f196daede3710cc92b9367f4c"
           }
         ]
       }
@@ -144944,7 +146047,7 @@
         "familyId": "execution:0xe24f0884:abi-92c0470271824a59854534c1366f8051b4ee9ca07adaec2478bf399609774acf",
         "capability": "capture",
         "contractVersion": "s1-capture-v1",
-        "contentHash": "493acf0933b1077eec2b667bc425bdc383729abc24bea0cd815d7dab3f6494db",
+        "contentHash": "44223c56bdb72c03f296c80505a6b0646c6a993066f83e7f4d33a0cfe3c72009",
         "semanticDependencies": [
           "contract:adapter-family/capture@s1-capture-v1",
           "package:ethers@6.16.0",
@@ -145051,7 +146154,7 @@
         "authoringIntegrity": [
           {
             "sourceFile": "src/searcher/venues/selector-native/selector-e24f0884-family/selector-e24f0884.json",
-            "sha256": "eb8785cc920335e03037c20923fa8d6e7e5b95334c1adfa8ca30d3808c1d8148"
+            "sha256": "f4f625dae28733a790faa7916903af7738d84cde1710b69b60251e011da9adf9"
           }
         ]
       }
@@ -145082,7 +146185,7 @@
         "familyId": "execution:0xe24f0884:abi-92c0470271824a59854534c1366f8051b4ee9ca07adaec2478bf399609774acf",
         "capability": "discovery",
         "contractVersion": "s1-discovery-v1",
-        "contentHash": "956464b4ac76c7dc9d70296a1977299867919c93a78968d67b97a28c46da2618",
+        "contentHash": "44fc09d7439c3324b647e16f3b56b1206a5f6ea13a0ff2b72cbdbc58ba15447d",
         "semanticDependencies": [
           "contract:adapter-family/discovery@s1-discovery-v1",
           "package:ethers@6.16.0",
@@ -145189,7 +146292,7 @@
         "authoringIntegrity": [
           {
             "sourceFile": "src/searcher/venues/selector-native/selector-e24f0884-family/selector-e24f0884.json",
-            "sha256": "eb8785cc920335e03037c20923fa8d6e7e5b95334c1adfa8ca30d3808c1d8148"
+            "sha256": "f4f625dae28733a790faa7916903af7738d84cde1710b69b60251e011da9adf9"
           }
         ]
       }
@@ -145200,7 +146303,7 @@
         "familyId": "execution:0xe24f0884:abi-92c0470271824a59854534c1366f8051b4ee9ca07adaec2478bf399609774acf",
         "capability": "exact",
         "contractVersion": "s1-exact-v2",
-        "contentHash": "c732129b4e0d25dde609e2d854ad29d806bcf4ff31148a3f807d8e2d731091bd",
+        "contentHash": "62fcba2307c35fda9cdffcd60d20fa908797fa070b9b3228946585643bf70aef",
         "semanticDependencies": [
           "contract:adapter-family/exact@s1-exact-v2",
           "package:ethers@6.16.0",
@@ -145307,7 +146410,7 @@
         "authoringIntegrity": [
           {
             "sourceFile": "src/searcher/venues/selector-native/selector-e24f0884-family/selector-e24f0884.json",
-            "sha256": "eb8785cc920335e03037c20923fa8d6e7e5b95334c1adfa8ca30d3808c1d8148"
+            "sha256": "f4f625dae28733a790faa7916903af7738d84cde1710b69b60251e011da9adf9"
           }
         ]
       }
@@ -145318,7 +146421,7 @@
         "familyId": "execution:0xe24f0884:abi-92c0470271824a59854534c1366f8051b4ee9ca07adaec2478bf399609774acf",
         "capability": "execution",
         "contractVersion": "s1-execution-v2",
-        "contentHash": "482f885e1c558482c05157f2664d2edf40b8c9e8045c1bd7215230799481f2b0",
+        "contentHash": "c8f245a19981dadb0ac3252694d59cbd1e854fc3f8dc93ac42b2e1a288af513f",
         "semanticDependencies": [
           "contract:action-adapter@s1-action-adapter-v1",
           "contract:adapter-family/execution@s1-execution-v2",
@@ -145426,7 +146529,7 @@
         "authoringIntegrity": [
           {
             "sourceFile": "src/searcher/venues/selector-native/selector-e24f0884-family/selector-e24f0884.json",
-            "sha256": "eb8785cc920335e03037c20923fa8d6e7e5b95334c1adfa8ca30d3808c1d8148"
+            "sha256": "f4f625dae28733a790faa7916903af7738d84cde1710b69b60251e011da9adf9"
           }
         ]
       }
@@ -145457,7 +146560,7 @@
         "familyId": "execution:0xe24f0884:abi-92c0470271824a59854534c1366f8051b4ee9ca07adaec2478bf399609774acf",
         "capability": "identity",
         "contractVersion": "s1-identity-v1",
-        "contentHash": "958b5f4755fc539775bbf512c4e1006ea015e6581549be660e37f6ced692099e",
+        "contentHash": "a8ee46c89f1703a20fe3289c88b0a7fb6fc17500c58d5d060826996986ed65dc",
         "semanticDependencies": [
           "contract:adapter-family/identity@s1-identity-v1",
           "package:ethers@6.16.0",
@@ -145564,7 +146667,7 @@
         "authoringIntegrity": [
           {
             "sourceFile": "src/searcher/venues/selector-native/selector-e24f0884-family/selector-e24f0884.json",
-            "sha256": "eb8785cc920335e03037c20923fa8d6e7e5b95334c1adfa8ca30d3808c1d8148"
+            "sha256": "f4f625dae28733a790faa7916903af7738d84cde1710b69b60251e011da9adf9"
           }
         ]
       }
@@ -145575,7 +146678,7 @@
         "familyId": "execution:0xe24f0884:abi-92c0470271824a59854534c1366f8051b4ee9ca07adaec2478bf399609774acf",
         "capability": "instance",
         "contractVersion": "s1-instance-v1",
-        "contentHash": "30647f889283527177f53e2aec6270544aa65d1832c9513230f5e58bfeab05d5",
+        "contentHash": "4f7d600a43e6f4b39e18b9e224f3ba3335d26daadfbbaf469b7238c48a060f4e",
         "semanticDependencies": [
           "contract:adapter-family/instance@s1-instance-v1",
           "package:ethers@6.16.0",
@@ -145682,7 +146785,7 @@
         "authoringIntegrity": [
           {
             "sourceFile": "src/searcher/venues/selector-native/selector-e24f0884-family/selector-e24f0884.json",
-            "sha256": "eb8785cc920335e03037c20923fa8d6e7e5b95334c1adfa8ca30d3808c1d8148"
+            "sha256": "f4f625dae28733a790faa7916903af7738d84cde1710b69b60251e011da9adf9"
           }
         ]
       }
@@ -145693,7 +146796,7 @@
         "familyId": "execution:0xe24f0884:abi-92c0470271824a59854534c1366f8051b4ee9ca07adaec2478bf399609774acf",
         "capability": "pricing",
         "contractVersion": "s1-pricing-v1",
-        "contentHash": "ec1f01377f9713ce2807ee9503d37ec90fb6d59fe7fad10cf7e461e6f379ccdc",
+        "contentHash": "687f129096e142e367a2107944f5b9b9afcabafb0284ea6f285dd0ac6362edf3",
         "semanticDependencies": [
           "contract:adapter-family/pricing@s1-pricing-v1",
           "package:ethers@6.16.0",
@@ -145800,7 +146903,7 @@
         "authoringIntegrity": [
           {
             "sourceFile": "src/searcher/venues/selector-native/selector-e24f0884-family/selector-e24f0884.json",
-            "sha256": "eb8785cc920335e03037c20923fa8d6e7e5b95334c1adfa8ca30d3808c1d8148"
+            "sha256": "f4f625dae28733a790faa7916903af7738d84cde1710b69b60251e011da9adf9"
           }
         ]
       }
@@ -145811,7 +146914,7 @@
         "familyId": "execution:0xe24f0884:abi-92c0470271824a59854534c1366f8051b4ee9ca07adaec2478bf399609774acf",
         "capability": "routes",
         "contractVersion": "s1-routes-v2",
-        "contentHash": "3b6b4f4fcfd7d243bf1d188ef7a0b3b836ad1d1a1e147e6996c754cfdf9618b9",
+        "contentHash": "636c7b7d09ff1591b7338382beabc04d913f721925bdfaaf31f13bfbeea9b06a",
         "semanticDependencies": [
           "contract:adapter-family/routes@s1-routes-v2",
           "package:ethers@6.16.0",
@@ -145918,7 +147021,7 @@
         "authoringIntegrity": [
           {
             "sourceFile": "src/searcher/venues/selector-native/selector-e24f0884-family/selector-e24f0884.json",
-            "sha256": "eb8785cc920335e03037c20923fa8d6e7e5b95334c1adfa8ca30d3808c1d8148"
+            "sha256": "f4f625dae28733a790faa7916903af7738d84cde1710b69b60251e011da9adf9"
           }
         ]
       }
@@ -145929,7 +147032,7 @@
         "familyId": "execution:0xe24f0884:abi-92c0470271824a59854534c1366f8051b4ee9ca07adaec2478bf399609774acf",
         "capability": "victim",
         "contractVersion": "s1-victim-v2",
-        "contentHash": "383a7d1c82359c2bd24d1f8db7a73e488e9b49846cb6e0dbacb73f15a26253ac",
+        "contentHash": "7722d164420e99a15b5fa037487183dd55605bf1319a5ade8f7eec3ffe719702",
         "semanticDependencies": [
           "contract:adapter-family/victim@s1-victim-v2",
           "package:ethers@6.16.0",
@@ -146036,7 +147139,7 @@
         "authoringIntegrity": [
           {
             "sourceFile": "src/searcher/venues/selector-native/selector-e24f0884-family/selector-e24f0884.json",
-            "sha256": "eb8785cc920335e03037c20923fa8d6e7e5b95334c1adfa8ca30d3808c1d8148"
+            "sha256": "f4f625dae28733a790faa7916903af7738d84cde1710b69b60251e011da9adf9"
           }
         ]
       }
@@ -162713,5 +163816,5 @@
   "legacy": [],
   "issues": [],
   "complete": true,
-  "artifactHash": "f97988e1bbfe530c68fd2e7e4f4010a8573f797ff1c3d0db14e5d26be0f38598"
+  "artifactHash": "23dc1b5f02f76bdabd2ae1cb7836379373d6c1a07f5dc5947fd9cebf16e68fe4"
 }

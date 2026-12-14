@@ -4137,14 +4137,16 @@ export async function runUnifiedProtocolAcceptance(
         const objectiveExcludedEdges = fRow?.objectiveExcluded ?? 0;
         const effectiveQuotableEdges = fRow?.effectiveDenominator ?? 0;
         const isCreditFamily = (ctx.family.domain ?? ctx.def.domain) === "credit";
+        const isOracleStandbyCapable = Boolean(ctx.def.oracleTouch);
 
         const byProg = new Map<string, SqlPriceEdge[]>();
+        const pendingOracleStandbyFacts: QuotedEdgeFactInput[] = [];
         let validQuotedCount = 0;
         let invalidatedEdgeCount = 0;
         for (const edge of ctx.selEdges) {
           const quotedRow = bundle.continuation.quotedRows.get(edge.candidateInstanceKey);
           if (!quotedRow) {
-            if (isCreditFamily) {
+            if (isCreditFamily || isOracleStandbyCapable) {
               const pKeyExcl = resolveProgramKeyForQuotedEdge(
                 edge,
                 undefined,
@@ -4160,13 +4162,24 @@ export async function runUnifiedProtocolAcceptance(
                     currentBlock: bundle.anchorBlock,
                     maxAgeBlocks: ACCEPTANCE_REFRESH_INTERVAL_BLOCKS,
                   }) !== undefined);
-              verifiedCreditFacts.push({
-                selector: ctx.sel,
-                poolAddress: edge.poolAddress,
-                tokenIn: edge.tokenIn,
-                tokenOut: edge.tokenOut,
-                verifiedForward: validExcl,
-              });
+              if (isCreditFamily) {
+                verifiedCreditFacts.push({
+                  selector: ctx.sel,
+                  poolAddress: edge.poolAddress,
+                  tokenIn: edge.tokenIn,
+                  tokenOut: edge.tokenOut,
+                  verifiedForward: validExcl,
+                });
+              }
+              if (isOracleStandbyCapable && validExcl) {
+                pendingOracleStandbyFacts.push({
+                  edgeId: edge.candidateInstanceKey,
+                  selector: ctx.sel,
+                  poolAddress: edge.poolAddress,
+                  poolId: edge.poolId,
+                  programKey: pKeyExcl,
+                });
+              }
             }
             continue;
           }
@@ -4223,6 +4236,16 @@ export async function runUnifiedProtocolAcceptance(
           invalidatedEdgeCount === 0 &&
           effectiveQuotableEdges === 0 &&
           (fRow?.effectiveUnquotedGap ?? 0) === 0;
+        const oracleFamilyGate2Passing =
+          invalidatedEdgeCount === 0 &&
+          (ctx.depletedNoViableDepth ||
+            (validQuotedCount > 0 &&
+              effectiveQuotableEdges > 0 &&
+              ctx.effectiveQuotedPct !== null &&
+              ctx.effectiveQuotedPct >= ACCEPTANCE_GATE2_MIN_QUOTED_PCT));
+        if (isOracleStandbyCapable && oracleFamilyGate2Passing && pendingOracleStandbyFacts.length > 0) {
+          verifiedQuotedFacts.push(...pendingOracleStandbyFacts);
+        }
       }
       facts.publishQuotedEdges(verifiedQuotedFacts);
       facts.publishVerifiedCreditEdges(verifiedCreditFacts);

@@ -1,0 +1,378 @@
+{
+  "format": "selector-program/v1",
+  "id": "metric-omm-swap-one-for-zero",
+  "projection": {
+    "descriptor": {
+      "pool": "$target",
+      "tokenIn": {
+        "op": "address",
+        "args": [
+          "$sqlEdge.tokenIn"
+        ]
+      },
+      "tokenOut": {
+        "op": "address",
+        "args": [
+          "$sqlEdge.tokenOut"
+        ]
+      }
+    }
+  },
+  "routes": {
+    "target": "$descriptor.pool",
+    "directions": [
+      {
+        "id": "one-for-zero",
+        "enabled": true,
+        "tokenIn": "$descriptor.tokenIn",
+        "tokenOut": "$descriptor.tokenOut",
+        "taxonomy": {
+          "slotKind": "swap"
+        },
+        "fields": {
+          "pool": "$descriptor.pool"
+        }
+      }
+    ],
+    "venue": {
+      "kind": "address-pool",
+      "pool": {
+        "op": "lower",
+        "args": [
+          {
+            "op": "address",
+            "args": [
+              "$descriptor.pool"
+            ]
+          }
+        ]
+      }
+    },
+    "checks": [
+      {
+        "assert": {
+          "op": "not",
+          "args": [
+            {
+              "op": "sameAddress",
+              "args": [
+                "$descriptor.pool",
+                "0x0000000000000000000000000000000000000000"
+              ]
+            }
+          ]
+        },
+        "error": "metric omm descriptor requires a pool"
+      },
+      {
+        "assert": {
+          "op": "not",
+          "args": [
+            {
+              "op": "sameAddress",
+              "args": [
+                "$descriptor.tokenIn",
+                "$descriptor.tokenOut"
+              ]
+            }
+          ]
+        },
+        "error": "metric omm descriptor requires distinct tokens"
+      }
+    ]
+  },
+  "execution": {
+    "version": 2,
+    "settlement": {
+      "directOutput": true
+    },
+    "protectedAddresses": [
+      "$descriptor.pool"
+    ],
+    "requireCanonicalSource": true,
+    "contextChecks": [
+      {
+        "condition": {
+          "op": "and",
+          "args": [
+            {
+              "op": "not",
+              "args": [
+                {
+                  "op": "sameAddress",
+                  "args": [
+                    "$descriptor.pool",
+                    "0x0000000000000000000000000000000000000000"
+                  ]
+                }
+              ]
+            },
+            {
+              "op": "not",
+              "args": [
+                {
+                  "op": "sameAddress",
+                  "args": [
+                    "$descriptor.tokenIn",
+                    "0x0000000000000000000000000000000000000000"
+                  ]
+                }
+              ]
+            },
+            {
+              "op": "not",
+              "args": [
+                {
+                  "op": "sameAddress",
+                  "args": [
+                    "$descriptor.tokenOut",
+                    "0x0000000000000000000000000000000000000000"
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        "error": "metric omm runtime invalid execution addresses"
+      },
+      {
+        "condition": {
+          "op": "not",
+          "args": [
+            {
+              "op": "sameAddress",
+              "args": [
+                "$descriptor.pool",
+                "$executor"
+              ]
+            }
+          ]
+        },
+        "error": "metric omm runtime invalid execution addresses"
+      }
+    ],
+    "steps": [
+      {
+        "id": "verifyOneForZeroImmutables",
+        "static": true,
+        "call": {
+          "target": "$descriptor.pool",
+          "signature": "function getImmutables() view returns ((address,address,address,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256))",
+          "args": [],
+          "save": {
+            "immToken0": 1,
+            "immToken1": 2
+          },
+          "checks": [
+            {
+              "left": {
+                "runtime": "immToken1"
+              },
+              "operator": "eq",
+              "right": {
+                "op": "uint",
+                "args": [
+                  "$route.tokenIn"
+                ]
+              }
+            },
+            {
+              "left": {
+                "runtime": "immToken0"
+              },
+              "operator": "eq",
+              "right": {
+                "op": "uint",
+                "args": [
+                  "$route.tokenOut"
+                ]
+              }
+            }
+          ]
+        }
+      },
+      {
+        "id": "swapOneForZero",
+        "frame": {
+          "call": {
+            "target": "$descriptor.pool",
+            "signature": "function swap(address recipient,bool zeroForOne,int128 amountSpecified,uint128 sqrtPriceLimit,bytes callbackData,bytes hookData) returns (int256 amount0, int256 amount1)",
+            "args": [
+              "$recipient",
+              false,
+              {
+                "runtime": "amountIn"
+              },
+              "340282366920938463463374607431768211455",
+              "0x"
+            ],
+            "dataArgument": 4,
+            "save": {
+              "returnedDebt": 1,
+              "returnedCreditWord": 0
+            },
+            "checks": [
+              {
+                "left": {
+                  "runtime": "amountIn"
+                },
+                "operator": "gte",
+                "right": {
+                  "runtime": "returnedDebt"
+                }
+              },
+              {
+                "left": {
+                  "runtime": "returnedCreditWord"
+                },
+                "operator": "gte",
+                "right": "57896044618658097711785492504343953926634992332820282019728792003956564819968"
+              }
+            ]
+          },
+          "callback": {
+            "signature": "function metricOmmSwapCallback(int256 amount0Delta,int256 amount1Delta,bytes data)",
+            "dataArgument": 2,
+            "captures": {
+              "capital": {
+                "runtime": "amountIn"
+              }
+            },
+            "arguments": [
+              {
+                "index": 1,
+                "name": "debt",
+                "encoding": "positive",
+                "maximum": {
+                  "runtime": "capital"
+                }
+              },
+              {
+                "index": 0,
+                "name": "credit",
+                "encoding": "negative",
+                "minimum": 1
+              }
+            ],
+            "steps": [
+              {
+                "id": "pay",
+                "call": {
+                  "target": "$route.tokenIn",
+                  "signature": "function transfer(address to,uint256 amount) returns(bool)",
+                  "args": [
+                    "$descriptor.pool",
+                    {
+                      "runtime": "debt"
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "effects": [
+      {
+        "kind": "debit",
+        "token": "$route.tokenIn",
+        "account": "$executor",
+        "maximum": {
+          "runtime": "amountIn"
+        }
+      },
+      {
+        "kind": "credit",
+        "token": "$route.tokenOut",
+        "account": "$recipient"
+      }
+    ],
+    "framedSettlement": {
+      "version": 1,
+      "recipient": "target",
+      "debtInput": true,
+      "returnedWords": {
+        "debt": "returnedDebt",
+        "negativeOutput": "returnedCreditWord"
+      },
+      "frame": {
+        "call": {
+          "target": "$descriptor.pool",
+          "signature": "function swap(address recipient,bool zeroForOne,int128 amountSpecified,uint128 sqrtPriceLimit,bytes callbackData,bytes hookData) returns (int256 amount0, int256 amount1)",
+          "args": [
+            "$recipient",
+            false,
+            {
+              "runtime": "amountIn"
+            },
+            "340282366920938463463374607431768211455",
+            "0x"
+          ],
+          "dataArgument": 4,
+          "save": {
+            "returnedDebt": 1,
+            "returnedCreditWord": 0
+          },
+          "checks": [
+            {
+              "left": {
+                "runtime": "amountIn"
+              },
+              "operator": "gte",
+              "right": {
+                "runtime": "returnedDebt"
+              }
+            },
+            {
+              "left": {
+                "runtime": "returnedCreditWord"
+              },
+              "operator": "gte",
+              "right": "57896044618658097711785492504343953926634992332820282019728792003956564819968"
+            }
+          ]
+        },
+        "callback": {
+          "signature": "function metricOmmSwapCallback(int256 amount0Delta,int256 amount1Delta,bytes data)",
+          "dataArgument": 2,
+          "captures": {
+            "capital": {
+              "runtime": "amountIn"
+            }
+          },
+          "arguments": [
+            {
+              "index": 1,
+              "name": "debt",
+              "encoding": "positive",
+              "maximum": {
+                "runtime": "capital"
+              }
+            },
+            {
+              "index": 0,
+              "name": "credit",
+              "encoding": "negative",
+              "minimum": 1
+            }
+          ],
+          "steps": [
+            {
+              "id": "continuePayment",
+              "continuation": {
+                "debt": {
+                  "runtime": "debt"
+                },
+                "output": {
+                  "runtime": "credit"
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+  },
+  "sourceRefreshPolicy": null
+}

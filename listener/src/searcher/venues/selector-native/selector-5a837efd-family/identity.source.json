@@ -1,0 +1,21 @@
+{
+  "format": "identity-options/v1",
+  "selector": "0x5a837efd",
+  "signature": "function swap(address, uint256, address, address) returns (uint256)",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_5A837EFD_ENABLED"
+  },
+  "options": [
+    {
+      "id": "kipseli-base-to-quote",
+      "tokenIn": "$scope.tokenIn",
+      "tokenOut": "function QUOTE_TOKEN() view returns (address)"
+    },
+    {
+      "id": "kipseli-quote-to-base",
+      "tokenIn": "function QUOTE_TOKEN() view returns (address)",
+      "tokenOut": "$scope.tokenOut"
+    }
+  ]
+}

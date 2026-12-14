@@ -270,13 +270,17 @@ test("0xe24f0884 Metric PropAMM getImmutables identity, oracle touch dependencie
     new Set([METRIC_HELPER_B, METRIC_ORACLE_2]),
   );
 
-  // BotVM callback execution in both zero-for-one (WETH -> USDC) and one-for-zero (USDC -> WETH) + direct-output
+  // BotVM callback execution in both zero-for-one (WETH -> USDC on non-canonical token0=WETH > token1=USDC!)
+  // and one-for-zero (USDC -> WETH) + direct-output, exercising Live/Acceptance 0-RPC directExecution=true
   for (const [tokenIn, tokenOut, isZfo, amountIn, amountOut, recipient] of [
     [WETH, USDC, true, 10_000_000_000_000_000n, 14_632_139n, EXECUTOR],
     [USDC, WETH, false, 14_632_139n, 9_990_000_000_000_000n, EXECUTOR],
     [WETH, USDC, true, 10_000_000_000_000_000n, 14_632_139n, EXTERNAL_RECIPIENT],
   ] as const) {
     const edge = { chainId: 1 as const, selector: "0xe24f0884", poolAddress: METRIC_POOL_A, tokenIn, tokenOut };
+    const noRpc = async () => {
+      throw new Error("0-RPC directExecution must not issue eth_call/getCode");
+    };
     const issued = await issueSelectorCurrentSourceRoutes({
       catalog,
       definition: f.definition,
@@ -284,99 +288,118 @@ test("0xe24f0884 Metric PropAMM getImmutables identity, oracle touch dependencie
       source: SOURCE,
       executor: EXECUTOR,
       transactionOrigin: ORIGIN,
-      read: async (to, data) => {
-        assert.equal(to.toLowerCase(), METRIC_POOL_A);
-        assert.equal(data.slice(0, 10).toLowerCase(), "0xbcdb4dad");
-        return immHex;
-      },
-      readCode: async () => "0x6001",
+      directExecution: true,
+      read: noRpc,
+      readCode: noRpc,
     });
-    assert.equal(issued.alternatives.length, 1, issued.issues.join("; "));
-    const alt = issued.alternatives[0]!;
-    const handle = alt.instance.routeHandles.find((h) => h.routeKey === alt.routeKey)!;
+    assert.equal(issued.alternatives.length, 2, issued.issues.join("; "));
     const rt = createStrictCentralAdapterRuntime({
       executor: EXECUTOR,
       transactionOrigin: ORIGIN,
       provider: {
-        call: async () => { throw new Error("no rpc"); },
-        getCode: async () => { throw new Error("no rpc"); },
-        getStorage: async () => { throw new Error("no rpc"); },
+        call: noRpc,
+        getCode: noRpc,
+        getStorage: noRpc,
       },
       generationFence: { assertCurrent() {} },
     });
-    const leg = buildFamilyRuntimeAmountLeg({
-      family: catalog.forFamily(alt.instance.familyId),
-      route: handle,
-      source: SOURCE,
-      runtime: rt,
-      executor: EXECUTOR,
-      runtimeEvidence: [],
-      actionOwnership: catalog,
-      ...(recipient !== EXECUTOR ? { settlement: { kind: "direct-output" as const, recipient } } : {}),
-    });
-    assert(leg?.program, "expected compiled runtime amount leg");
 
-    let execIn = amountIn;
-    let poolIn = 0n;
-    let execOut = 0n;
-    let extOut = 0n;
-    const host = {
-      nativeBalance: () => 0n,
-      call(c: any): string {
-        const tgt = c.target.toLowerCase();
-        if (c.static && c.data.startsWith("0x70a08231")) {
-          const who = ("0x" + c.data.slice(-40)).toLowerCase();
-          if (tgt === tokenIn) return u256(who === EXECUTOR ? execIn : who === METRIC_POOL_A ? poolIn : 0n);
-          if (tgt === tokenOut) return u256(who === EXECUTOR ? execOut : who === EXTERNAL_RECIPIENT ? extOut : 0n);
-        }
-        if (!c.static && tgt === tokenIn && c.data.startsWith("0xa9059cbb")) {
-          const [to, amt] = ERC20_IFACE.decodeFunctionData("transfer", c.data);
-          assert.equal(String(to).toLowerCase(), METRIC_POOL_A);
-          assert.equal(amt, amountIn);
-          execIn -= amt;
-          poolIn += amt;
-          return u256(1n);
-        }
-        assert(!c.static && tgt === METRIC_POOL_A && c.data.startsWith("0xe24f0884"), `unexpected call ${tgt} ${c.data.slice(0, 10)}`);
-        assert.equal(c.incoming, 132);
-        const [decRec, decZfo, decAmt, decLim, decCb, decHook] = METRIC_POOL_IFACE.decodeFunctionData("swap", c.data);
-        assert.equal(String(decRec).toLowerCase(), recipient);
-        assert.equal(decZfo, isZfo);
-        assert.equal(decAmt, amountIn);
-        assert.equal(decLim, isZfo ? 0n : (1n << 128n) - 1n);
-        assert.equal(decHook, "0x");
-        // Pool sends tokenOut first, then invokes metricOmmSwapCallback
-        if (recipient === EXECUTOR) execOut += amountOut;
-        else extOut += amountOut;
-        const d0 = isZfo ? amountIn : -amountOut;
-        const d1 = isZfo ? -amountOut : amountIn;
-        const cbCalldata = METRIC_CB_IFACE.encodeFunctionData("metricOmmSwapCallback", [d0, d1, decCb]);
-        runEmbeddedBotVmCallback(getBytes(decCb), cbCalldata, host);
-        assert.equal(poolIn, amountIn, "callback must pay exact debt to Metric pool");
-        return METRIC_POOL_IFACE.encodeFunctionResult("swap", [d0, d1]);
-      },
-    };
-    inspectRuntime(leg.program, amountIn, host);
-    assert.equal(execIn, 0n);
-    assert.equal(recipient === EXECUTOR ? execOut : extOut, amountOut);
+    let matchedCount = 0;
+    let mismatchedRejectedCount = 0;
+    for (const alt of issued.alternatives) {
+      const handle = alt.instance.routeHandles.find((h) => h.routeKey === alt.routeKey)!;
+      const routeObj = alt.instance.routes.find((r) => r.routeKey === alt.routeKey) ?? alt.instance.routes[0]!;
+      const altIsZfo = routeObj.direction === "zero-for-one";
+      const leg = buildFamilyRuntimeAmountLeg({
+        family: catalog.forFamily(alt.instance.familyId),
+        route: handle,
+        source: SOURCE,
+        runtime: rt,
+        executor: EXECUTOR,
+        runtimeEvidence: [],
+        actionOwnership: catalog,
+        ...(recipient !== EXECUTOR ? { settlement: { kind: "direct-output" as const, recipient } } : {}),
+      });
+      assert(leg?.program, "expected compiled runtime amount leg");
 
-    // Guard rejects if callback requests 1 wei more than amountIn
-    if (recipient === EXECUTOR && isZfo) {
-      assertRuntimeGuardRejects(() => {
-        let badIn = amountIn + 10n;
-        const badHost = {
-          nativeBalance: () => 0n,
-          call(c: any): string {
-            const tgt = c.target.toLowerCase();
-            if (c.static && c.data.startsWith("0x70a08231")) return u256(tgt === tokenIn ? badIn : 0n);
-            const [, , , , decCb] = METRIC_POOL_IFACE.decodeFunctionData("swap", c.data);
-            const cbCalldata = METRIC_CB_IFACE.encodeFunctionData("metricOmmSwapCallback", [amountIn + 1n, -amountOut, decCb]);
-            runEmbeddedBotVmCallback(getBytes(decCb), cbCalldata, badHost);
-            return METRIC_POOL_IFACE.encodeFunctionResult("swap", [amountIn + 1n, -amountOut]);
-          },
-        };
-        inspectRuntime(leg.program, amountIn, badHost);
-      }, "uint256-range");
+      let execIn = amountIn;
+      let poolIn = 0n;
+      let execOut = 0n;
+      let extOut = 0n;
+      let swapInvoked = false;
+      const host = {
+        nativeBalance: () => 0n,
+        call(c: any): string {
+          const tgt = c.target.toLowerCase();
+          if (c.static && tgt === METRIC_POOL_A && c.data.startsWith("0xbcdb4dad")) {
+            return immHex;
+          }
+          if (c.static && c.data.startsWith("0x70a08231")) {
+            const who = ("0x" + c.data.slice(-40)).toLowerCase();
+            if (tgt === tokenIn) return u256(who === EXECUTOR ? execIn : who === METRIC_POOL_A ? poolIn : 0n);
+            if (tgt === tokenOut) return u256(who === EXECUTOR ? execOut : who === EXTERNAL_RECIPIENT ? extOut : 0n);
+          }
+          if (!c.static && tgt === tokenIn && c.data.startsWith("0xa9059cbb")) {
+            const [to, amt] = ERC20_IFACE.decodeFunctionData("transfer", c.data);
+            assert.equal(String(to).toLowerCase(), METRIC_POOL_A);
+            assert.equal(amt, amountIn);
+            execIn -= amt;
+            poolIn += amt;
+            return u256(1n);
+          }
+          assert(!c.static && tgt === METRIC_POOL_A && c.data.startsWith("0xe24f0884"), `unexpected call ${tgt} ${c.data.slice(0, 10)}`);
+          swapInvoked = true;
+          assert.equal(c.incoming, 132);
+          const [decRec, decZfo, decAmt, decLim, decCb, decHook] = METRIC_POOL_IFACE.decodeFunctionData("swap", c.data);
+          assert.equal(String(decRec).toLowerCase(), recipient);
+          assert.equal(decZfo, isZfo);
+          assert.equal(decAmt, amountIn);
+          assert.equal(decLim, isZfo ? 0n : (1n << 128n) - 1n);
+          assert.equal(decHook, "0x");
+          if (recipient === EXECUTOR) execOut += amountOut;
+          else extOut += amountOut;
+          const d0 = isZfo ? amountIn : -amountOut;
+          const d1 = isZfo ? -amountOut : amountIn;
+          const cbCalldata = METRIC_CB_IFACE.encodeFunctionData("metricOmmSwapCallback", [d0, d1, decCb]);
+          runEmbeddedBotVmCallback(getBytes(decCb), cbCalldata, host);
+          assert.equal(poolIn, amountIn, "callback must pay exact debt to Metric pool");
+          return METRIC_POOL_IFACE.encodeFunctionResult("swap", [d0, d1]);
+        },
+      };
+
+      if (altIsZfo === isZfo) {
+        inspectRuntime(leg.program, amountIn, host);
+        assert.equal(swapInvoked, true);
+        assert.equal(execIn, 0n);
+        assert.equal(recipient === EXECUTOR ? execOut : extOut, amountOut);
+        matchedCount++;
+
+        // Guard rejects if callback requests 1 wei more than amountIn
+        if (recipient === EXECUTOR && isZfo) {
+          assertRuntimeGuardRejects(() => {
+            let badIn = amountIn + 10n;
+            const badHost = {
+              nativeBalance: () => 0n,
+              call(c: any): string {
+                const tgt = c.target.toLowerCase();
+                if (c.static && tgt === METRIC_POOL_A && c.data.startsWith("0xbcdb4dad")) return immHex;
+                if (c.static && c.data.startsWith("0x70a08231")) return u256(tgt === tokenIn ? badIn : 0n);
+                const [, , , , decCb] = METRIC_POOL_IFACE.decodeFunctionData("swap", c.data);
+                const cbCalldata = METRIC_CB_IFACE.encodeFunctionData("metricOmmSwapCallback", [amountIn + 1n, -amountOut, decCb]);
+                runEmbeddedBotVmCallback(getBytes(decCb), cbCalldata, badHost);
+                return METRIC_POOL_IFACE.encodeFunctionResult("swap", [amountIn + 1n, -amountOut]);
+              },
+            };
+            inspectRuntime(leg.program, amountIn, badHost);
+          }, "uint256-range");
+        }
+      } else {
+        assertRuntimeGuardRejects(() => inspectRuntime(leg.program, amountIn, host), "equality");
+        assert.equal(swapInvoked, false, "wrong-direction program must abort at getImmutables check before calling swap");
+        mismatchedRejectedCount++;
+      }
     }
+    assert.equal(matchedCount, 1);
+    assert.equal(mismatchedRejectedCount, 1);
   }
 });

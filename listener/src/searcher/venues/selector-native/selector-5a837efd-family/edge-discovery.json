@@ -1,0 +1,97 @@
+{
+  "type": "eventSwap",
+  "source": {
+    "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+    "inputs": [
+      "0x5a837efd",
+      "0x23b872dd",
+      "0xa9059cbb"
+    ],
+    "outputs": [
+      "0x5a837efd"
+    ],
+    "call": {
+      "exactArgs": 4,
+      "nonZeroSender": true,
+      "senderNotTarget": true,
+      "addrArgs": {
+        "tokIn": {
+          "index": 0,
+          "notTarget": true
+        },
+        "tokOut": {
+          "index": 2,
+          "notTarget": true
+        },
+        "recipient": {
+          "index": 3,
+          "notTarget": true,
+          "zeroFallbackToSender": true
+        }
+      },
+      "uintArgs": {
+        "amtIn": 1
+      }
+    },
+    "event": {
+      "emitterScope": "directChild",
+      "childSelector": "0xcce096f3",
+      "topic0": "0xa441699ef46589494a7167a03b4dc78a5adfb1dbf33323acd42fbdd30a27c5b0",
+      "topicCount": 1,
+      "strictOrderedEvent": true,
+      "matchAddr": {
+        "data0": "$tokIn",
+        "data1": "$tokOut",
+        "data5": "$recipient"
+      },
+      "matchUint": {
+        "data2": "$amtIn"
+      },
+      "uintFields": {
+        "amountIn": "data2",
+        "amountOut": "data3"
+      }
+    },
+    "settlement": {
+      "order": "inBeforeOutBeforeEvent",
+      "afterPrevEvent": true,
+      "in": {
+        "scope": "tx",
+        "beforeEvent": true,
+        "token": "$tokIn",
+        "to": "$target",
+        "amount": "$amountIn",
+        "pick": "last"
+      },
+      "out": {
+        "scope": "subtree",
+        "beforeEvent": true,
+        "token": "$tokOut",
+        "notFrom": "$recipient",
+        "to": "$recipient",
+        "amount": "$amountOut"
+      }
+    },
+    "settlementFallback": {
+      "order": "transfersBeforeEvent",
+      "afterPrevEvent": true,
+      "in": {
+        "scope": "subtree",
+        "beforeEvent": true,
+        "token": "$tokIn",
+        "from": "$target",
+        "notTo": "$target",
+        "amount": "$amountIn"
+      },
+      "out": {
+        "scope": "subtree",
+        "beforeEvent": true,
+        "token": "$tokOut",
+        "notFrom": "$recipient",
+        "to": "$recipient",
+        "amount": "$amountOut"
+      }
+    },
+    "evidence": "kipseli-propamm-swap-event"
+  }
+}

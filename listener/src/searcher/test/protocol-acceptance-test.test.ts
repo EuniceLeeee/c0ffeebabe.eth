@@ -3700,14 +3700,24 @@ test("oracleTouch PropAMM family with 100% pool-inactive-at-anchor edges passes 
     };
     writeFileSync(oracleDefPath, JSON.stringify(oracleDefRaw, null, 2) + "\n");
 
+    const propPool = "0x0000000000000000000000000000000000003003";
     const edges = [
       makeEdge("e-active", SEL_1, POOL_A),
       makeEdge("e-static", selStatic, POOL_B),
-      makeEdge("e-propamm", selOracle, "0x0000000000000000000000000000000000003003"),
+      makeEdge("e-propamm", selOracle, propPool),
     ];
     const quoted = new Map([["e-active", fActive.programKeysById.get("p0")!]]);
     const txCounts = new Map<string, PhysicalSelectorCensusEntry>([
-      [SEL_1, makeCensus(20, 20)],
+      [
+        SEL_1,
+        {
+          ...makeCensus(100, 82),
+          crossFamilyCollisionBuckets: {
+            [`${propPool}||${selOracle}`]: 10,
+            [`${POOL_B}||${selStatic}`]: 5,
+          },
+        },
+      ],
       [selStatic, makeCensus(20, 20)],
       [selOracle, makeCensus(20, 20)],
     ]);
@@ -3750,6 +3760,12 @@ test("oracleTouch PropAMM family with 100% pool-inactive-at-anchor edges passes 
     });
     assert.equal(res.receipt.families[selOracle]?.status, "PASS");
     assert.equal(res.receipt.families[selOracle]?.metrics.depletedNoViableDepth, true);
+    assert.equal(res.receipt.families[SEL_1]?.status, "PASS");
+    assert.equal(
+      res.receipt.families[SEL_1]?.metrics.crossFamilyExcludedTxCount,
+      10,
+      "Gate-2-verified oracleTouch standby PropAMM pool must satisfy cross-family exclusion while non-oracleTouch depleted static pool must not",
+    );
 
     const layout = resolveAcceptanceLayout(acceptanceRoot);
     mkdirSync(layout.edgesDir, { recursive: true });

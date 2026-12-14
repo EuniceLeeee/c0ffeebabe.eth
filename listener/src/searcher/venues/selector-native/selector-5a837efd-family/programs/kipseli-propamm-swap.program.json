@@ -1,0 +1,58 @@
+{
+  "format": "selector-program/v1",
+  "id": "kipseli-propamm-swap",
+  "directOutput": true,
+  "protectedAddresses": [
+    "$target",
+    "$route.tokenIn",
+    "$route.tokenOut"
+  ],
+  "debitMaximum": {
+    "runtime": "amountIn"
+  },
+  "creditReturn": "amountOut",
+  "unchangedExternalTokens": true,
+  "unchangedNative": true,
+  "steps": [
+    {
+      "id": "transferInput",
+      "call": {
+        "target": "$route.tokenIn",
+        "signature": "function transfer(address, uint256) returns (bool)",
+        "args": [
+          "$target",
+          {
+            "runtime": "amountIn"
+          }
+        ]
+      }
+    },
+    {
+      "id": "swap",
+      "call": {
+        "target": "$target",
+        "signature": "function swap(address, uint256, address, address) returns (uint256)",
+        "args": [
+          "$route.tokenIn",
+          {
+            "runtime": "amountIn"
+          },
+          "$route.tokenOut",
+          "$recipient"
+        ],
+        "save": {
+          "amountOut": 0
+        },
+        "checks": [
+          {
+            "left": {
+              "runtime": "amountOut"
+            },
+            "operator": "gte",
+            "right": 1
+          }
+        ]
+      }
+    }
+  ]
+}

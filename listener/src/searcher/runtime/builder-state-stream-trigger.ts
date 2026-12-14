@@ -44,7 +44,7 @@ import type { MevBlockerBackrunTrigger } from "./mev-blocker-backrun-trigger.js"
 
 type LiveBlockScanRuntime = Awaited<ReturnType<typeof assembleLiveBlockScanRuntime>>;
 
-export const DEFAULT_STATE_STREAM_EVAL_TIMEOUT_MS = 260;
+export const DEFAULT_STATE_STREAM_EVAL_TIMEOUT_MS = 380;
 export const DEFAULT_STATE_STREAM_MAX_PROBE_EDGES = 60;
 export const DEFAULT_TITAN_EU_STATE_STREAM_HTTP_TIMEOUT_MS = 400;
 

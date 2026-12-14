@@ -892,6 +892,11 @@
       "category": "protocol-hook-helper",
       "reason": "Metric OMM pool internal price feed helper invoked inside adapted 0xe24f0884 swap"
     },
+    "0xcce096f3": {
+      "signature": "0xcce096f3(address,uint256,address,address,uint256,bytes)",
+      "category": "protocol-hook-helper",
+      "reason": "Kipseli PropAMM internal whitelisted swapImpl called inside adapted 0x5a837efd swap"
+    },
     "0x4dcebcba": {
       "signature": "swapSingle((uint256,address,address,uint256,address,address,uint256,uint256,address,uint256,uint256),(bytes,uint256),uint256)",
       "category": "permissioned-pmm-rfq",

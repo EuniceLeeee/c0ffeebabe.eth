@@ -14,6 +14,10 @@
       "exactArgs": 6,
       "nonZeroSender": true,
       "senderNotTarget": true,
+      "forbidTargets": [
+        "0x71e790dd841c8a9061487cb3e78c288e75ce0b3d",
+        "0x99ab7c1c5eab47801f7937075998527a550fba8a"
+      ],
       "addrArgs": {
         "tokIn": {
           "index": 0,
@@ -41,6 +45,7 @@
       "topic0": "0x1eeaa4acf3c225a4033105c2647625dbb298dec93b14e16253c4231e26c02b1d",
       "topicCount": 4,
       "dataWords": 3,
+      "strictOrderedEvent": true,
       "matchAddr": {
         "topic1": "$sender",
         "topic2": "$tokIn",

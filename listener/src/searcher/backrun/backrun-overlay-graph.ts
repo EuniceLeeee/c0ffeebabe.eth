@@ -49,10 +49,14 @@ export interface BackrunEdgeRecord {
   readonly edgeId: string;
   readonly tokenIn: string;
   readonly tokenOut: string;
-  /** Rust pool identity: the same resource identity BlockScan's ETH view uses. */
+  /** Physical pool identity: the same resource identity BlockScan's ETH view uses. */
   readonly instanceKey: string;
-  /** Explicit state resources; two legs sharing one cannot appear in one cycle. */
+  /** Physical state resources used for dirty/related edge expansion. */
   readonly resources: readonly string[];
+  /** Cycle-enumeration conflict identity (splits #lp-mint vs #lp-burn on multi-coin LP pools). */
+  readonly conflictKey: string;
+  /** Cycle-enumeration conflict resources passed to Rust DFS and signal pairing. */
+  readonly conflictResources: readonly string[];
   readonly leavesStandingPosition: boolean;
   /** Searchable cash-flow leg under the shared BlockScan taxonomy (credit included). */
   readonly conversion: boolean;
@@ -242,15 +246,113 @@ function resourceIdentityOf(edge: TokenEdge): string {
 }
 
 export function backrunEdgeRecord(edge: TokenEdge): BackrunEdgeRecord {
+  const instanceKey = resourceIdentityOf(edge);
+  const resources = Object.freeze([...resourceKeysOf(edge)]);
   return Object.freeze({
     edgeId: blockScanEdgeKey(edge),
     tokenIn: edge.tokenIn.toLowerCase(),
     tokenOut: edge.tokenOut.toLowerCase(),
-    instanceKey: resourceIdentityOf(edge),
-    resources: Object.freeze([...resourceKeysOf(edge)]),
+    instanceKey,
+    resources,
+    conflictKey: instanceKey,
+    conflictResources: resources,
     leavesStandingPosition: edge.leavesStandingPosition,
     conversion: isBlockScanConversionEdge(edge),
     tokenEdge: edge,
+  });
+}
+
+/**
+ * Refines cycle-conflict resource keys on multi-coin LP pools (e.g. Curve pools where
+ * distinct `add_liquidity` and `remove_liquidity_one_coin` adapters mint and burn an LP token
+ * across >= 2 distinct underlying coins). Splitting `P` into `P#lp-mint` (for mint edges),
+ * `P#lp-burn` (for burn edges), and `[P#lp-mint, P#lp-burn]` (for direct swap edges on `P`)
+ * unlocks `coin_i -> LP -> coin_j` fee-bypass hops under `allowRepeatedPools = false` while
+ * still blocking `swap <-> swap`, `swap <-> mint/burn`, `mint <-> mint`, `burn <-> burn`,
+ * and single-asset ERC4626/PSM round-trips.
+ */
+function refineMultiCoinLpConflictRecords(records: readonly BackrunEdgeRecord[]): readonly BackrunEdgeRecord[] {
+  const byPool = new Map<string, BackrunEdgeRecord[]>();
+  for (const r of records) {
+    if (!r.conversion || r.leavesStandingPosition) continue;
+    let list = byPool.get(r.instanceKey);
+    if (!list) byPool.set(r.instanceKey, (list = []));
+    list.push(r);
+  }
+  const overrides = new Map<string, { readonly conflictKey: string; readonly conflictResources: readonly string[] }>();
+  for (const [, poolEdges] of byPool) {
+    if (poolEdges.length < 2) continue;
+    const byAdapter = new Map<string, BackrunEdgeRecord[]>();
+    for (const e of poolEdges) {
+      const aid = e.tokenEdge.adapterId;
+      let list = byAdapter.get(aid);
+      if (!list) byAdapter.set(aid, (list = []));
+      list.push(e);
+    }
+    if (byAdapter.size < 2) continue;
+    const pureMintAdaptersByLp = new Map<string, Set<string>>();
+    const pureBurnAdaptersByLp = new Map<string, Set<string>>();
+    for (const [aid, aEdges] of byAdapter) {
+      const firstOut = aEdges[0]!.tokenOut;
+      if (aEdges.every((e) => e.tokenOut === firstOut && e.tokenIn !== firstOut)) {
+        let s = pureMintAdaptersByLp.get(firstOut);
+        if (!s) pureMintAdaptersByLp.set(firstOut, (s = new Set()));
+        s.add(aid);
+      }
+      const firstIn = aEdges[0]!.tokenIn;
+      if (aEdges.every((e) => e.tokenIn === firstIn && e.tokenOut !== firstIn)) {
+        let s = pureBurnAdaptersByLp.get(firstIn);
+        if (!s) pureBurnAdaptersByLp.set(firstIn, (s = new Set()));
+        s.add(aid);
+      }
+    }
+    let chosenLp: string | undefined;
+    let mintAdapters: Set<string> | undefined;
+    let burnAdapters: Set<string> | undefined;
+    for (const [lp, mSet] of pureMintAdaptersByLp) {
+      const bSet = pureBurnAdaptersByLp.get(lp);
+      if (!bSet) continue;
+      const disjointMint = new Set([...mSet].filter((a) => !bSet.has(a)));
+      const disjointBurn = new Set([...bSet].filter((a) => !mSet.has(a)));
+      if (disjointMint.size === 0 || disjointBurn.size === 0) continue;
+      const underlying = new Set<string>();
+      for (const e of poolEdges) {
+        if (disjointMint.has(e.tokenEdge.adapterId)) underlying.add(e.tokenIn);
+        if (disjointBurn.has(e.tokenEdge.adapterId)) underlying.add(e.tokenOut);
+      }
+      underlying.delete(lp);
+      if (underlying.size >= 2) {
+        chosenLp = lp;
+        mintAdapters = disjointMint;
+        burnAdapters = disjointBurn;
+        break;
+      }
+    }
+    if (!chosenLp || !mintAdapters || !burnAdapters) continue;
+    for (const e of poolEdges) {
+      const aid = e.tokenEdge.adapterId;
+      if (mintAdapters.has(aid)) {
+        overrides.set(e.edgeId, {
+          conflictKey: `${e.instanceKey}#lp-mint`,
+          conflictResources: Object.freeze(e.resources.map((rk) => `${rk}#lp-mint`)),
+        });
+      } else if (burnAdapters.has(aid)) {
+        overrides.set(e.edgeId, {
+          conflictKey: `${e.instanceKey}#lp-burn`,
+          conflictResources: Object.freeze(e.resources.map((rk) => `${rk}#lp-burn`)),
+        });
+      } else {
+        overrides.set(e.edgeId, {
+          conflictKey: e.instanceKey,
+          conflictResources: Object.freeze(e.resources.flatMap((rk) => [`${rk}#lp-mint`, `${rk}#lp-burn`])),
+        });
+      }
+    }
+  }
+  if (overrides.size === 0) return records;
+  return records.map((r) => {
+    const ov = overrides.get(r.edgeId);
+    return ov ? Object.freeze({ ...r, conflictKey: ov.conflictKey, conflictResources: ov.conflictResources }) : r;
   });
 }
 
@@ -482,10 +584,17 @@ export class BackrunOverlayGraph {
 
   private rebuild(edges: readonly TokenEdge[], quotes: ReadonlyMap<string, BackrunEdgeQuote>): void {
     this.resetState();
-    const routable: TokenEdge[] = [];
+    const rawRecords: BackrunEdgeRecord[] = [];
+    const seenIds = new Set<string>();
     for (const edge of edges) {
       const record = backrunEdgeRecord(edge);
-      if (this.edgesById.has(record.edgeId)) continue;
+      if (seenIds.has(record.edgeId)) continue;
+      seenIds.add(record.edgeId);
+      rawRecords.push(record);
+    }
+    const refinedRecords = refineMultiCoinLpConflictRecords(rawRecords);
+    const routable: TokenEdge[] = [];
+    for (const record of refinedRecords) {
       this.edgesById.set(record.edgeId, record);
       if (!record.conversion) continue;
       const addRes = (rk: string) => {
@@ -495,7 +604,7 @@ export class BackrunOverlayGraph {
       };
       addRes(record.instanceKey);
       for (const rk of record.resources) addRes(rk);
-      routable.push(edge);
+      routable.push(record.tokenEdge);
       let out = this.outgoingEdgesByToken.get(record.tokenIn);
       if (!out) this.outgoingEdgesByToken.set(record.tokenIn, out = []);
       out.push(record.edgeId);
@@ -543,14 +652,14 @@ export class BackrunOverlayGraph {
     readonly primaryPoolId: number;
     readonly extraPoolIds: readonly number[];
   } {
-    const primaryKey = edge.resources[0] ?? edge.instanceKey;
+    const primaryKey = edge.conflictResources[0] ?? edge.conflictKey;
     const primaryPoolId = this.getOrAddPoolId(primaryKey);
-    if (edge.resources.length <= 1) {
+    if (edge.conflictResources.length <= 1) {
       return { primaryPoolId, extraPoolIds: [] };
     }
     const extraPoolIds: number[] = [];
-    for (let k = 1; k < edge.resources.length; k++) {
-      const pid = this.getOrAddPoolId(edge.resources[k]!);
+    for (let k = 1; k < edge.conflictResources.length; k++) {
+      const pid = this.getOrAddPoolId(edge.conflictResources[k]!);
       if (pid !== primaryPoolId && !extraPoolIds.includes(pid)) {
         extraPoolIds.push(pid);
       }
@@ -585,7 +694,7 @@ export class BackrunOverlayGraph {
     const priceDen = amountOut * mIn.den;
     const pf = fastPositiveRatioFloat(mIn.num, mIn.den) / fastPositiveRatioFloat(amountOut, amountIn);
     return {
-      edgeId: edge.edgeId, slot, instanceKey: edge.instanceKey, priceNum, priceDen,
+      edgeId: edge.edgeId, slot, instanceKey: edge.conflictKey, priceNum, priceDen,
       priceFloat: pf > 0 && Number.isFinite(pf) ? pf : fastPositiveRatioFloat(priceNum, priceDen),
     };
   }
@@ -595,7 +704,7 @@ export class BackrunOverlayGraph {
     const priceDen = amountIn * mOut.den;
     const pf = fastPositiveRatioFloat(amountOut, amountIn) * fastPositiveRatioFloat(mOut.num, mOut.den);
     return {
-      edgeId: edge.edgeId, slot, instanceKey: edge.instanceKey, priceNum, priceDen,
+      edgeId: edge.edgeId, slot, instanceKey: edge.conflictKey, priceNum, priceDen,
       priceFloat: pf > 0 && Number.isFinite(pf) ? pf : fastPositiveRatioFloat(priceNum, priceDen),
     };
   }
@@ -1245,7 +1354,7 @@ export class BackrunOverlayGraph {
     return bucket;
   }
 
-  private sharesResource(a: string, b: string): boolean {
+  private sharesPhysicalResource(a: string, b: string): boolean {
     const ea = this.edgesById.get(a);
     const eb = this.edgesById.get(b);
     if (!ea || !eb) return false;
@@ -1254,15 +1363,24 @@ export class BackrunOverlayGraph {
     return false;
   }
 
+  private sharesResource(a: string, b: string): boolean {
+    const ea = this.edgesById.get(a);
+    const eb = this.edgesById.get(b);
+    if (!ea || !eb) return false;
+    if (ea.conflictKey === eb.conflictKey) return true;
+    for (const r of ea.conflictResources) if (eb.conflictResources.includes(r)) return true;
+    return false;
+  }
+
   private cycleHasResourceCollision(edgeIds: readonly string[]): boolean {
     const seen = new Set<string>();
     for (const id of edgeIds) {
       const e = this.edgesById.get(id);
       if (!e) return true;
-      for (const r of e.resources) {
+      for (const r of e.conflictResources) {
         if (seen.has(r)) return true;
       }
-      for (const r of e.resources) seen.add(r);
+      for (const r of e.conflictResources) seen.add(r);
     }
     return false;
   }
@@ -1586,7 +1704,7 @@ export class BackrunOverlayGraph {
         // Also skip any passive edge sharing pool/state resources with an active victim edge.
         let conflictsWithActive = false;
         for (const actId of activeByEdgeId.keys()) {
-          if (this.sharesResource(p.edgeId, actId)) {
+          if (this.sharesPhysicalResource(p.edgeId, actId)) {
             conflictsWithActive = true;
             disabledEdgeSet.add(p.edgeId);
             break;

@@ -5784,13 +5784,24 @@ export async function inspectStaticRouteCoverage(
       ? loadCachedContinuationSummary(input.continuationDir)
       : null;
 
+  const isOracleStandbySelector = (sel: string): boolean => {
+    const m = sqlSelectorModules.get(sel.toLowerCase());
+    const def = m?.definition as unknown as {
+      readonly oracleTouch?: unknown;
+      readonly directState?: { readonly on?: readonly string[] };
+    } | undefined;
+    return Boolean(def?.oracleTouch || (Array.isArray(def?.directState?.on) && def.directState.on.includes("oracle")));
+  };
+
   const results: StaticRouteLegResult[] = [];
+  const legIsOracleStandby: boolean[] = [];
   for (const leg of input.legs) {
     const selectorLower = leg.selector.toLowerCase();
     const poolLower = leg.pool.toLowerCase();
     const mod = sqlSelectorModules.get(selectorLower);
     if (mod?.definition.domain === "funding") {
       results.push(Object.freeze({ ...leg, status: "FUNDING_CALL", matchedEdgeIds: [] }));
+      legIsOracleStandby.push(false);
       continue;
     }
     const isAdaptedCapable = Boolean(mod && (isCapableSqlSourceTemplateLeg(mod) || isEnabledSqlExecutionLeg(mod)));
@@ -5802,6 +5813,7 @@ export async function inspectStaticRouteCoverage(
           matchedEdgeIds: [],
         }),
       );
+      legIsOracleStandby.push(isOracleStandbySelector(selectorLower));
       continue;
     }
 
@@ -5859,12 +5871,16 @@ export async function inspectStaticRouteCoverage(
           matchedEdgeIds: [],
         }),
       );
+      legIsOracleStandby.push(false);
       continue;
     }
 
-    const matchedEdgeIds = matched.map((e) => e.candidateInstanceKey);
+    let matchedEdgeIds = matched.map((e) => e.candidateInstanceKey);
+    const oracleStandby =
+      isOracleStandbySelector(selectorLower) || matched.some((e) => isOracleStandbySelector(e.selector));
     if (!contSummary) {
       results.push(Object.freeze({ ...leg, status: "ADAPTED_DISCOVERED", matchedEdgeIds }));
+      legIsOracleStandby.push(oracleStandby);
       continue;
     }
 
@@ -5889,7 +5905,48 @@ export async function inspectStaticRouteCoverage(
       else if (statuses.includes("missing-valuation")) status = "UNQUOTED_MISSING_VALUATION";
       else status = "UNQUOTED_FAILED";
     }
+
+    // If the exact selector on this pool is unquoted (e.g. ERC4626 redeem disabled while withdraw is quoted),
+    // promote to ADAPTED_QUOTED when an adapted sibling edge on the exact same (pool, poolId, tokenIn, tokenOut) is quoted.
+    if (status !== "ADAPTED_QUOTED" && leg.tokenIn && leg.tokenOut) {
+      const samePoolEdges = readySummary.edgesByPool.get(poolLower) ?? [];
+      const quotedAlt = samePoolEdges.filter(
+        (e) => filterByLegCoords(e) && contSummary.statusByEdgeId.get(e.candidateInstanceKey) === "quoted",
+      );
+      if (quotedAlt.length > 0) {
+        status = "ADAPTED_QUOTED";
+        matchedEdgeIds = [...new Set([...matchedEdgeIds, ...quotedAlt.map((e) => e.candidateInstanceKey)])];
+      } else if (!leg.poolId) {
+        const tokenInLower = leg.tokenIn.toLowerCase();
+        const tokenOutLower = leg.tokenOut.toLowerCase();
+        const quotedIn = samePoolEdges.filter(
+          (e) =>
+            !e.poolId &&
+            e.tokenIn.toLowerCase() === tokenInLower &&
+            e.tokenOut.toLowerCase() === poolLower &&
+            contSummary.statusByEdgeId.get(e.candidateInstanceKey) === "quoted",
+        );
+        const quotedOut = samePoolEdges.filter(
+          (e) =>
+            !e.poolId &&
+            e.tokenIn.toLowerCase() === poolLower &&
+            e.tokenOut.toLowerCase() === tokenOutLower &&
+            contSummary.statusByEdgeId.get(e.candidateInstanceKey) === "quoted",
+        );
+        if (quotedIn.length > 0 && quotedOut.length > 0) {
+          status = "ADAPTED_QUOTED";
+          matchedEdgeIds = [
+            ...new Set([
+              ...matchedEdgeIds,
+              ...quotedIn.map((e) => e.candidateInstanceKey),
+              ...quotedOut.map((e) => e.candidateInstanceKey),
+            ]),
+          ];
+        }
+      }
+    }
     results.push(Object.freeze({ ...leg, status, matchedEdgeIds }));
+    legIsOracleStandby.push(oracleStandby);
   }
 
   let routeVerdict: StaticRouteVerdict = "ALL_COVERED";
@@ -5898,7 +5955,10 @@ export async function inspectStaticRouteCoverage(
   } else if (results.some((r) => r.status === "UNDISCOVERED_EDGE")) {
     routeVerdict = "GAP_UNDISCOVERED_EDGE";
   } else if (
-    results.some((r) => r.status === "UNQUOTED_MISSING_VALUATION" || r.status === "UNQUOTED_FAILED")
+    results.some(
+      (r, idx) =>
+        !legIsOracleStandby[idx] && (r.status === "UNQUOTED_MISSING_VALUATION" || r.status === "UNQUOTED_FAILED"),
+    )
   ) {
     routeVerdict = "GAP_UNQUOTED_EDGE";
   }

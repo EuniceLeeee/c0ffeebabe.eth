@@ -25,6 +25,7 @@
       "topic0": "0x9734819749a91fc3be03ea83205f924ee08479bd3f0da48efc91d94d050cac1e",
       "topicCount": 3,
       "dataWords": 3,
+      "strictOrderedEvent": true,
       "matchAddr": {
         "topic1": "$sender",
         "topic2": "$recipient"

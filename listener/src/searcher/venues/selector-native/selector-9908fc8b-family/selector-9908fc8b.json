@@ -21,7 +21,7 @@
       "oracle"
     ],
     "unclassifiedWatch": "each-block",
-    "discoveryRuleHash": "2a9de7e3c950249aa36447c017138721e3c004301089d98e03a10747308a1a9a"
+    "discoveryRuleHash": "3d0277666530f0d7877768b18ed12f4f0da7eec4978b289608cadd1b7bf06f86"
   },
   "oracleTouch": {
     "format": "selector-oracle-touch/v1",
@@ -391,7 +391,7 @@
                 },
                 "$minAmountOut",
                 "$recipient",
-                "115792089237316195423570985008687907853269984665640564039457584007913129639935"
+                "4294967295"
               ]
             }
           }

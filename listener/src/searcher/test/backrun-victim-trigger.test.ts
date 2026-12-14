@@ -4814,3 +4814,61 @@ test("Commit 1: N=100 preserves N+1/N+2 bundles, same-height reorg cancels old p
   assert.equal(s1, s2);
   assert.equal(s2, s3);
 });
+
+test("BackrunOverlayGraph permits Curve multi-coin LP add_liquidity -> remove_liquidity_one_coin while blocking same-pool swap-swap and swap-mint collisions", () => {
+  const curvePool = "0xa1f8a6807c402e4a15ef4eba36528a3fed24e577";
+  const curveLp = "0xf43211935c781d5ca1a41d2041f397b8a7366c7a";
+  const frxEth = "0x5e8422345238f34275888049021821e8e08caa1f";
+  const E18 = 10n ** 18n;
+
+  const graph = new BackrunOverlayGraph();
+  const pub = testPublication([
+    // Curve multi-coin LP pool: add_liquidity (0x0b4c7e4d), remove_liquidity_one_coin (0x1a4d01d2), plus exchange (0x3df02124)
+    {
+      edge: { edgeId: "curve-mint-weth", selector: "0x0b4c7e4d", poolAddress: curvePool, instanceKey: curvePool, tokenIn: WETH, tokenOut: curveLp, leavesStandingPosition: false },
+      quote: { amountIn: E18, amountOut: E18 },
+    },
+    {
+      edge: { edgeId: "curve-mint-frx", selector: "0x0b4c7e4d", poolAddress: curvePool, instanceKey: curvePool, tokenIn: frxEth, tokenOut: curveLp, leavesStandingPosition: false },
+      quote: { amountIn: E18, amountOut: E18 },
+    },
+    {
+      edge: { edgeId: "curve-burn-frx", selector: "0x1a4d01d2", poolAddress: curvePool, instanceKey: curvePool, tokenIn: curveLp, tokenOut: frxEth, leavesStandingPosition: false },
+      quote: { amountIn: E18, amountOut: (E18 * 102n) / 100n },
+    },
+    {
+      edge: { edgeId: "curve-burn-weth", selector: "0x1a4d01d2", poolAddress: curvePool, instanceKey: curvePool, tokenIn: curveLp, tokenOut: WETH, leavesStandingPosition: false },
+      quote: { amountIn: E18, amountOut: E18 },
+    },
+    {
+      edge: { edgeId: "curve-swap-frx-weth", selector: "0x3df02124", poolAddress: curvePool, instanceKey: curvePool, tokenIn: frxEth, tokenOut: WETH, leavesStandingPosition: false },
+      quote: { amountIn: E18, amountOut: (E18 * 110n) / 100n },
+    },
+    // External pool B closing frxEth -> WETH
+    {
+      edge: { edgeId: "ext-frx-weth", selector: "0x128acb08", poolAddress: POOL_B, instanceKey: POOL_B, tokenIn: frxEth, tokenOut: WETH, leavesStandingPosition: false },
+      quote: { amountIn: E18, amountOut: (E18 * 99n) / 100n },
+    },
+  ]);
+  graph.applyPricing(pub);
+
+  // Victim improves external pool B (frxEth -> WETH) to 1.03, making WETH -> curveLp -> frxEth -> WETH profitable (+5%)
+  const res = graph.enumerateWithPostVictimOverlay(
+    [{ edgeId: "ext-frx-weth", amountIn: E18, amountOut: (E18 * 103n) / 100n }],
+    { maxHops: 4, minSpreadBps: 10 },
+  );
+  const paths = res.candidates.map((c) => c.edgeIds.join("->"));
+  assert(
+    paths.includes("curve-mint-weth->curve-burn-frx->ext-frx-weth"),
+    `expected mint->burn->ext cycle, got: ${JSON.stringify(paths)}`,
+  );
+  // Swap on the same Curve pool MUST NOT combine with mint or burn on that Curve pool
+  assert(
+    !paths.some((p) => p.includes("curve-swap-frx-weth") && (p.includes("curve-mint-") || p.includes("curve-burn-"))),
+    `must block swap+mint/burn on same pool, got: ${JSON.stringify(paths)}`,
+  );
+  // Related edge expansion on physical pool must still cover all mint, burn, and swap edges
+  const expanded = graph.expandRelatedEdgeIds(["curve-mint-weth"]);
+  assert(expanded.has("curve-burn-frx"));
+  assert(expanded.has("curve-swap-frx-weth"));
+});

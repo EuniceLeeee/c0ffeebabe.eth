@@ -1722,3 +1722,149 @@ test("liveLaneForRecord uses BACKRUN_ENABLED and parseBackrunReplaySummary toler
   assert.equal(withWaves.bestSubmittedNetEvWei, "700");
   assert.equal(withWaves.simPositiveCount, 2);
 });
+
+test("inspectStaticRouteCoverage promotes unquoted leg via same-pool quoted alternative selector and exempts oracleTouch standby legs from GAP_UNQUOTED_EDGE", async () => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-standby-cov-"));
+  const writeSigned = async (dir: string, name: string, value: unknown) => {
+    const payload = serialize(value);
+    const digest = createHash("sha256").update(payload).digest("hex");
+    await writeFile(join(dir, name), Buffer.concat([Buffer.from(digest + "\n"), payload]), { mode: 0o600 });
+  };
+  try {
+    const sUsde = "0x9d39a5de30e57443bff2a8307a4256c8797a3497";
+    const usde = "0x4c9edd5852cd905f086c759e8383e09bff1e68b3";
+    const elZorro = "0x79d282a96a0e965fc50ab25fcda0a569a28ad0aa";
+    const makeEdge = (selector: string, poolAddress: string, tokenIn: string, tokenOut: string) => {
+      const base = { chainId: 1 as const, selector, poolAddress, poolNamespace: null, poolId: null, tokenIn, tokenInId: null, tokenOut, tokenOutId: null };
+      return { candidateInstanceKey: sqlDirectionId(base), ...base };
+    };
+    const eRedeemDisabled = makeEdge("0xba087652", sUsde, sUsde, usde);
+    const eWithdrawQuoted = makeEdge("0xb460af94", sUsde, sUsde, usde);
+    const ePropAmmStandby = makeEdge("0x9908fc8b", elZorro, USDC, WETH);
+    const edgeBuf = Buffer.from([eRedeemDisabled, eWithdrawQuoted, ePropAmmStandby].map((e) => JSON.stringify(e)).join("\n") + "\n", "utf8");
+    const edgeSha = createHash("sha256").update(edgeBuf).digest("hex");
+    const cutoffHash = "0x" + "ee".repeat(32);
+    await writeFile(join(root, "edges.jsonl"), edgeBuf);
+    const manifestBuf = Buffer.from(
+      JSON.stringify({
+        format: "ready-fixed-edges/v1",
+        edgeFile: "edges.jsonl",
+        edgeSha256: edgeSha,
+        cutoffHash,
+        fromBlock: 100,
+        toBlock: 105,
+        rows: 3,
+      }),
+      "utf8",
+    );
+    const manifestSha = createHash("sha256").update(manifestBuf).digest("hex");
+    await writeFile(join(root, "fixed-edge-manifest.json"), manifestBuf);
+
+    const flashMod = GENERATED_PRODUCTION_FAMILY_ENTRIES.find(
+      (e) => e.module.selectorFamilyModule.definition.selector === "0xe0232b42",
+    )!.module.selectorFamilyModule.definition as unknown as SelectorNativeFundingDefinition;
+    const flashInput = new Interface(["function flashLoan(address,uint256,bytes)"])
+      .encodeFunctionData("flashLoan", [WETH, 1_000_000n, "0x"])
+      .toLowerCase();
+    const binding = fundingBindingsFromCall(flashMod, 1, { target: MORPHO_BLUE, calldata: flashInput })[0]!;
+    const offerKey = selectorAssetOfferKey(selectorFundingInstanceKey(binding), { address: binding.asset });
+    const fundingBuf = Buffer.from(
+      JSON.stringify({
+        format: "sql-live-funding/v1",
+        chainId: 1,
+        window: { fromBlock: 100, toBlock: 105, headHash: cutoffHash },
+        sourceCoverage: {
+          transactions: "1",
+          distinctTx: "1",
+          firstBlock: 100,
+          lastBlock: 105,
+          head: cutoffHash,
+          activeHashes: 6,
+          missingTraces: "0",
+        },
+        rows: [
+          {
+            offerKey,
+            asset: WETH,
+            provider: MORPHO_BLUE,
+            selector: "0xe0232b42",
+            callback: "0x31f57072",
+            block_number: 102,
+            block_hash: "0x" + "cc".repeat(32),
+            tx_hash: "0x" + "dd".repeat(32),
+            transaction_index: 0,
+            trace_address: "0",
+            callback_path: "0,0",
+            input: flashInput,
+            observations: 1,
+          },
+        ],
+        failures: [],
+      }),
+      "utf8",
+    );
+    const fundingSha = createHash("sha256").update(fundingBuf).digest("hex");
+    await writeFile(join(root, "funding.json"), fundingBuf);
+
+    const readyPath = join(root, "sql-live-input.json");
+    await writeFile(
+      readyPath,
+      JSON.stringify({
+        format: "sql-live-input/v2",
+        chainId: 1,
+        swaps: {
+          manifest: "fixed-edge-manifest.json",
+          manifestSha256: manifestSha,
+          edgeSha256: edgeSha,
+          fromBlock: 100,
+          toBlock: 105,
+          cutoffHash,
+          rows: 3,
+        },
+        funding: { path: "funding.json", sha256: fundingSha },
+      }),
+    );
+
+    const contDir = join(root, "continuation");
+    await mkdir(contDir, { recursive: true });
+    await writeSigned(contDir, "baseline-100.bin", {
+      pricing: {
+        lineage: { poolOrigins: [] },
+        pricing: {
+          effectiveMids: {
+            source: { number: 100 },
+            rows: new Map([
+              [eRedeemDisabled.candidateInstanceKey, { status: "disabled-for-run" }],
+              [eWithdrawQuoted.candidateInstanceKey, { status: "quoted" }],
+              [ePropAmmStandby.candidateInstanceKey, { status: "missing-valuation" }],
+            ]),
+          },
+        },
+      },
+    });
+    await writeSigned(contDir, "current.bin", {
+      version: 2,
+      pointer: {
+        identity: "id-oracle-standby",
+        baseline: { file: "baseline-100.bin", digest: "d-base", identity: "id-oracle-standby" },
+        head: null,
+      },
+    });
+
+    const cov = await inspectStaticRouteCoverage({
+      readyInputPath: readyPath,
+      continuationDir: contDir,
+      flashAsset: WETH,
+      legs: [
+        { pool: sUsde, selector: "0xba087652", tokenIn: sUsde, tokenOut: usde },
+        { pool: elZorro, selector: "0x9908fc8b", tokenIn: USDC, tokenOut: WETH },
+      ],
+    });
+    assert.equal(cov.legs[0]?.status, "ADAPTED_QUOTED");
+    assert(cov.legs[0]?.matchedEdgeIds.includes(eWithdrawQuoted.candidateInstanceKey));
+    assert.equal(cov.legs[1]?.status, "UNQUOTED_MISSING_VALUATION");
+    assert.equal(cov.routeVerdict, "ALL_COVERED");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
