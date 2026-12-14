@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { parseEnv } from 'node:util';
-import { normalizeOwnerPrivateKey, parseClientArgs } from './cloud-live.mjs';
+import { normalizeMevBlockerKey, normalizeOwnerPrivateKey, parseClientArgs } from './cloud-live.mjs';
 
 const dummyKey = '12'.repeat(32);
 test('bare and prefixed keys produce the same canonical value', () => {
@@ -26,19 +26,19 @@ assert(start >= 0 && end > start);
 const mainSource = source.slice(start, end).replace('export ', '')
   .replaceAll('import.meta.url', JSON.stringify(new URL('./cloud-live.mjs', import.meta.url).href));
 
-async function runMock({ args, key = dummyKey, answer = 'START 2500', tty = true, envReadable = true }) {
+async function runMock({ args, key = dummyKey, mevKey = 'ab'.repeat(24), includeMevKey = false, answer = 'START 2500', tty = true, envReadable = true }) {
   const reads = [], commands = [], payloads = [];
   const profile = { configuration: 'fixture', instance: 'fixture', project: 'fixture', zone: 'fixture',
     node: '/fixture/node', launcher: '/fixture/launcher.mjs', envFile: '/fixture/owner.env' };
   const deps = {
-    assert, dirname, join, URL, JSON, Promise, parseEnv, normalizeOwnerPrivateKey, parseClientArgs,
+    assert, dirname, join, URL, JSON, Promise, parseEnv, normalizeOwnerPrivateKey, normalizeMevBlockerKey, parseClientArgs,
     process: { stdin: { isTTY: tty }, stdout: { isTTY: tty } },
     readFileSync(path) {
       reads.push(path);
       if (path.endsWith('cloud-live-client.json')) return JSON.stringify(profile);
       assert.equal(path, profile.envFile);
       assert(envReadable, 'fixture forbids credential read');
-      return `export OWNER_PRIVATE_KEY=${key}\nUNRELATED_KEY=do-not-forward\n`;
+      return `export OWNER_PRIVATE_KEY=${key}\n${includeMevKey ? `export MEV_BLOCKER_KEY=${mevKey}\n` : ''}UNRELATED_KEY=do-not-forward\n`;
     },
     createInterface() { return { async question() { return answer; }, close() {} }; },
     spawn(command, argv, options) {
@@ -109,5 +109,59 @@ test('check and status never read or send credentials', async () => {
 });
 test('malformed dummy key is refused before cloud connection', async () => {
   const result = await runMock({ args: ['--broadcast'], key: 'bad-fixture' });
-  assert(result.error); assert.equal(result.commands.length, 0); assert.deepEqual(result.payloads, []);
+  assert.equal(result.error ? true : false, true); assert.equal(result.commands.length, 0); assert.deepEqual(result.payloads, []);
+});
+test('6-strategy client routing separates human BACKRUN confirmation from MEV_BLOCKER_KEY requirement', async () => {
+  // state-stream and public-mempool require START <blocks> BACKRUN confirmation, yet NEVER read or forward MEV_BLOCKER_KEY!
+  for (const strategy of ['state-stream', 'public-mempool']) {
+    const wrongConfirm = await runMock({
+      args: ['--broadcast', '--blocks', '500', '--strategy', strategy],
+      answer: 'START 500',
+      envReadable: false,
+    });
+    assert(wrongConfirm.error);
+    assert.equal(wrongConfirm.commands.length, 0);
+
+    const ok = await runMock({
+      args: ['--broadcast', '--blocks', '500', '--strategy', strategy],
+      answer: 'START 500 BACKRUN',
+      includeMevKey: false,
+    });
+    assert.equal(ok.error, undefined);
+    assert.deepEqual(JSON.parse(ok.payloads[0]), {
+      OWNER_PRIVATE_KEY: '0x' + dummyKey,
+      confirmation: 'human-start',
+    });
+    assert(ok.commands[0].argv.join(' ').includes(`--strategy ${strategy}`));
+
+    const chk = await runMock({
+      args: ['--check', '--strategy', strategy],
+      envReadable: false,
+    });
+    assert.equal(chk.error, undefined);
+    assert.deepEqual(chk.payloads, []);
+  }
+
+  // backrun-pamm requires MEV_BLOCKER_KEY and forwards --pamm-overlay
+  const missingBlocker = await runMock({
+    args: ['--broadcast', '--blocks', '500', '--strategy', 'backrun-pamm', '--pamm-overlay', 'shadow'],
+    answer: 'START 500 BACKRUN',
+    includeMevKey: false,
+  });
+  assert(missingBlocker.error);
+  assert.equal(missingBlocker.commands.length, 0);
+
+  const pammOk = await runMock({
+    args: ['--broadcast', '--blocks', '500', '--strategy', 'backrun-pamm', '--pamm-overlay', 'shadow'],
+    answer: 'START 500 BACKRUN',
+    includeMevKey: true,
+    mevKey: 'cd'.repeat(24),
+  });
+  assert.equal(pammOk.error, undefined);
+  assert.deepEqual(JSON.parse(pammOk.payloads[0]), {
+    OWNER_PRIVATE_KEY: '0x' + dummyKey,
+    MEV_BLOCKER_KEY: '0x' + 'cd'.repeat(24),
+    confirmation: 'human-start',
+  });
+  assert(pammOk.commands[0].argv.join(' ').includes('--strategy backrun-pamm --pamm-overlay shadow'));
 });

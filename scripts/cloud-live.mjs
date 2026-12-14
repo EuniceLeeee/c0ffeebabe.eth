@@ -10,6 +10,88 @@ import { spawn } from 'node:child_process';
 
 let failureStage = 'argument validation';
 
+export const CLOUD_LIVE_STRATEGIES = Object.freeze([
+  'blockscan',
+  'backrun',
+  'public-mempool',
+  'backrun-all',
+  'state-stream',
+  'backrun-pamm',
+]);
+
+export const CLOUD_PAMM_OVERLAY_MODES = Object.freeze(['off', 'shadow', 'live']);
+
+export const CLOUD_LIVE_STRATEGY_MATRIX = Object.freeze({
+  blockscan: Object.freeze({
+    permitMode: 'standalone',
+    backrunTrigger: 'off',
+    requiresMevBlockerKey: false,
+    independentStateStream: false,
+    allowsPublicPammOverlay: false,
+  }),
+  backrun: Object.freeze({
+    permitMode: 'backrun',
+    backrunTrigger: 'mev-blocker',
+    requiresMevBlockerKey: true,
+    independentStateStream: false,
+    allowsPublicPammOverlay: false,
+  }),
+  'public-mempool': Object.freeze({
+    permitMode: 'backrun',
+    backrunTrigger: 'public-mempool',
+    requiresMevBlockerKey: false,
+    independentStateStream: false,
+    allowsPublicPammOverlay: false,
+  }),
+  'backrun-all': Object.freeze({
+    permitMode: 'backrun',
+    backrunTrigger: 'mev-blocker,public-mempool',
+    requiresMevBlockerKey: true,
+    independentStateStream: false,
+    allowsPublicPammOverlay: false,
+  }),
+  'state-stream': Object.freeze({
+    permitMode: 'backrun',
+    backrunTrigger: 'builder-state-stream',
+    requiresMevBlockerKey: false,
+    independentStateStream: true,
+    allowsPublicPammOverlay: false,
+  }),
+  'backrun-pamm': Object.freeze({
+    permitMode: 'backrun',
+    backrunTrigger: 'mev-blocker,public-mempool,builder-state-stream',
+    requiresMevBlockerKey: true,
+    independentStateStream: true,
+    allowsPublicPammOverlay: true,
+  }),
+});
+
+export function strategyRequiresMevBlockerKey(strategy = 'blockscan') {
+  const entry = CLOUD_LIVE_STRATEGY_MATRIX[strategy];
+  assert(entry !== undefined, `invalid strategy: ${strategy}`);
+  return entry.requiresMevBlockerKey;
+}
+
+export function resolveClientPammOverlayMode(strategy = 'blockscan', requestedMode = undefined) {
+  const entry = CLOUD_LIVE_STRATEGY_MATRIX[strategy];
+  assert(entry !== undefined, `invalid strategy: ${strategy}`);
+  let normalized;
+  if (requestedMode !== undefined) {
+    if (requestedMode === '0') normalized = 'off';
+    else if (requestedMode === '1') normalized = 'live';
+    else if (CLOUD_PAMM_OVERLAY_MODES.includes(requestedMode)) normalized = requestedMode;
+    else assert.fail(`invalid pamm-overlay: ${requestedMode}`);
+  }
+  if (!entry.allowsPublicPammOverlay) {
+    assert(
+      normalized === undefined || normalized === 'off',
+      `pamm-overlay=${requestedMode} requires --strategy backrun-pamm`,
+    );
+    return 'off';
+  }
+  return normalized ?? 'shadow';
+}
+
 export function normalizeOwnerPrivateKey(value) {
   assert(typeof value === 'string' && /^(?:0x)?[0-9a-f]{64}$/i.test(value), 'primary OWNER_PRIVATE_KEY must be 64 hexadecimal digits, optionally prefixed by 0x');
   return '0x' + value.replace(/^0x/i, '');
@@ -21,7 +103,7 @@ export function normalizeMevBlockerKey(value) {
 }
 
 export function parseClientArgs(args) {
-  let mode = 'check', blocks = 2500, resumePrices, freshPrices = false, profitMode, catchupSource, strategy;
+  let mode = 'check', blocks = 2500, resumePrices, freshPrices = false, profitMode, catchupSource, strategy, pammOverlay;
   const modes = args.filter(value => ['--check', '--broadcast', '--status', '--stop'].includes(value));
   assert(modes.length <= 1, 'choose one mode');
   if (modes.length) mode = modes[0].slice(2);
@@ -48,9 +130,12 @@ export function parseClientArgs(args) {
       assert(value === 'rpc', 'BIGQUERY_PROHIBITED: only rpc catchup source is allowed');
       catchupSource = value;
     } else if (key === '--strategy' || key === '--mode') {
-      assert(['blockscan', 'backrun', 'public-mempool', 'backrun-all'].includes(value), 'strategy must be blockscan, backrun, public-mempool, or backrun-all');
+      assert(CLOUD_LIVE_STRATEGIES.includes(value), `strategy must be one of: ${CLOUD_LIVE_STRATEGIES.join(', ')}`);
       assert(strategy === undefined, 'duplicate strategy');
       strategy = value;
+    } else if (key === '--pamm-overlay') {
+      assert(['off', 'shadow', 'live', '0', '1'].includes(value), 'pamm-overlay must be off, shadow, live, 0, or 1');
+      pammOverlay = value === '0' ? 'off' : value === '1' ? 'live' : value;
     } else throw new Error('unknown option');
   }
   assert(!(freshPrices && resumePrices === '1'), 'cannot combine --fresh-prices with --resume-prices 1');
@@ -60,13 +145,18 @@ export function parseClientArgs(args) {
   assert(profitMode === undefined || ['check', 'broadcast'].includes(mode), 'profit-mode is a start/check option');
   assert(catchupSource === undefined || ['check', 'broadcast'].includes(mode), 'catchup-source is a start/check option');
   assert(strategy === undefined || ['check', 'broadcast'].includes(mode), 'strategy is a start/check option');
-  return { mode, blocks, resumePrices, freshPrices, profitMode, catchupSource, strategy };
+  assert(pammOverlay === undefined || ['check', 'broadcast'].includes(mode), 'pamm-overlay is a start/check option');
+  if (pammOverlay !== undefined) {
+    resolveClientPammOverlayMode(strategy ?? 'blockscan', pammOverlay);
+  }
+  return { mode, blocks, resumePrices, freshPrices, profitMode, catchupSource, strategy, pammOverlay };
 }
 
 export async function main(args) {
   failureStage = 'argument validation';
-  const { mode, blocks, resumePrices, freshPrices, profitMode, catchupSource, strategy } = parseClientArgs(args);
-  const backrun = strategy === 'backrun' || strategy === 'backrun-all';
+  const { mode, blocks, resumePrices, freshPrices, profitMode, catchupSource, strategy, pammOverlay } = parseClientArgs(args);
+  const isBackrunPermit = strategy !== undefined && strategy !== 'blockscan';
+  const needsMevBlockerKey = strategy === 'backrun' || strategy === 'backrun-all' || strategy === 'backrun-pamm';
   failureStage = 'reading public launcher configuration';
   const folder = dirname(new URL(import.meta.url).pathname);
   const config = JSON.parse(readFileSync(join(folder, 'cloud-live-client.json'), 'utf8'));
@@ -81,7 +171,7 @@ export async function main(args) {
     const prompt = createInterface({ input: process.stdin, output: process.stdout });
     try {
       const gross = profitMode === 'positive-gross-profit';
-      const confirmation = `START ${blocks}${backrun ? ' BACKRUN' : ''}${gross ? ' POSITIVE-GROSS-PROFIT' : ''}`;
+      const confirmation = `START ${blocks}${isBackrunPermit ? ' BACKRUN' : ''}${gross ? ' POSITIVE-GROSS-PROFIT' : ''}`;
       const economics = gross
         ? 'EV-first trading: bid 99% AFTER gas for positive-EV candidates; only if none is sent, fall back to 99% BEFORE gas for positive gross profit. Gas losses accepted on fallback.'
         : 'Net-positive EV-gated trading.';
@@ -92,7 +182,7 @@ export async function main(args) {
     const secrets = parseEnv(readFileSync(config.envFile, 'utf8'));
     failureStage = 'validating credential format';
     input = JSON.stringify({ OWNER_PRIVATE_KEY: normalizeOwnerPrivateKey(secrets.OWNER_PRIVATE_KEY),
-      ...(backrun ? { MEV_BLOCKER_KEY: normalizeMevBlockerKey(secrets.MEV_BLOCKER_KEY) } : {}),
+      ...(needsMevBlockerKey ? { MEV_BLOCKER_KEY: normalizeMevBlockerKey(secrets.MEV_BLOCKER_KEY) } : {}),
       confirmation: 'human-start' });
   }
   failureStage = 'connecting to cloud';
@@ -101,6 +191,7 @@ export async function main(args) {
     ...(profitMode === undefined ? [] : ['--profit-mode', profitMode]),
     ...(catchupSource === undefined ? [] : ['--catchup-source', catchupSource]),
     ...(strategy === undefined ? [] : ['--strategy', strategy]),
+    ...(pammOverlay === undefined ? [] : ['--pamm-overlay', pammOverlay]),
     ...(config.profile === undefined ? [] : ['--profile', config.profile])].join(' ');
   const child = spawn('gcloud', ['--configuration=' + config.configuration, 'compute', 'ssh', config.instance,
     '--project=' + config.project, '--zone=' + config.zone, '--tunnel-through-iap', '--quiet', '--command=' + remote, '--', '-T'],

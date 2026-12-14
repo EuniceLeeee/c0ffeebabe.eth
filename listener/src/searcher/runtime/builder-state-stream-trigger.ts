@@ -173,7 +173,13 @@ export class LatestWinsStateStreamRunner {
       readonly evalTimeoutMs: number;
       readonly maxProbeEdges: number;
       readonly requireTrustedMetadataForWave?: boolean;
-      readonly onWave: (wave: BackrunEvaluatedWave) => Promise<void>;
+      readonly onWave: (
+        wave: BackrunEvaluatedWave,
+        context: {
+          readonly snapshot: BuilderStateStreamSnapshot;
+          readonly checkStillValid: () => string | null;
+        },
+      ) => Promise<void>;
       readonly onReport?: (snapshot: BuilderStateStreamSnapshot, report: BackrunEvaluationReport) => void;
       readonly onLog?: (msg: string) => void;
     },
@@ -350,11 +356,11 @@ export class LatestWinsStateStreamRunner {
         try {
           this.evaluatedCount++;
           this.lastEvaluatedKey = evalDedupKey;
-          const onWaveReady = async (wave: BackrunEvaluatedWave): Promise<void> => {
-            if (this.stopped) return;
+          const expectedGraphGen = this.opts.victimRuntime.graph.currentSourceGeneration ?? head.number;
+          const checkWaveStillValid = (waveGen?: number): string | null => {
+            if (this.stopped) return "runner_stopped";
             if (this.opts.requireTrustedMetadataForWave && !currentSnap.hasTrustedMetadata) {
-              this.untrustedLiveDropped++;
-              return;
+              return "untrusted_live_metadata";
             }
             if (currentSnap.earliestExpiresAtMs !== undefined) {
               const nowWall = Date.now();
@@ -362,8 +368,7 @@ export class LatestWinsStateStreamRunner {
                 ? nowWall >= currentSnap.earliestExpiresAtMs
                 : nowWall - drainWallStartMs >= Math.max(0, currentSnap.earliestExpiresAtMs - currentSnap.receivedAtMs);
               if (expired) {
-                this.staleBlockPostEvalDropped++;
-                return;
+                return "quote_expired";
               }
             }
             const liveHead = this.opts.victimRuntime.currentHead();
@@ -372,11 +377,30 @@ export class LatestWinsStateStreamRunner {
               liveHead.number !== head.number ||
               liveHead.hash.toLowerCase() !== head.hash.toLowerCase()
             ) {
+              return "stale_canonical_head";
+            }
+            const curGen = this.opts.victimRuntime.graph.currentSourceGeneration ?? liveHead.number;
+            if (curGen !== (waveGen ?? expectedGraphGen)) {
+              return "stale_graph_generation";
+            }
+            return null;
+          };
+          const onWaveReady = async (wave: BackrunEvaluatedWave): Promise<void> => {
+            if (this.stopped) return;
+            const err = checkWaveStillValid(wave.sourceGeneration);
+            if (err === "untrusted_live_metadata") {
+              this.untrustedLiveDropped++;
+              return;
+            }
+            if (err !== null) {
               this.staleBlockPostEvalDropped++;
               return;
             }
             this.wavesDispatched++;
-            await this.opts.onWave(wave);
+            await this.opts.onWave(wave, {
+              snapshot: currentSnap,
+              checkStillValid: () => checkWaveStillValid(wave.sourceGeneration),
+            });
           };
 
           const report = this.opts.victimRuntime.evaluateStateStreamSnapshot
@@ -448,13 +472,17 @@ export async function startBuilderStateStreamTrigger(input: {
   const { env } = input;
   const settings = parseBuilderStateStreamTriggerEnv({ env });
   const effectiveDryRun = input.dryRun || !settings.liveRequested;
-  const allowLive = !effectiveDryRun;
+  const backrunAllowLive = env.SEARCHER_BACKRUN_ALLOW_LIVE === "1";
+  const allowLive = !effectiveDryRun && backrunAllowLive;
 
   if (!effectiveDryRun) {
     if (!env.SEARCHER_LIVE_SESSION_PATH?.trim() || !env.SEARCHER_LIVE_SESSION_ID?.trim()) {
       throw new Error(
         "live builder-state-stream submission requires SEARCHER_LIVE_SESSION_PATH and SEARCHER_LIVE_SESSION_ID (bounded-live permit)",
       );
+    }
+    if (!backrunAllowLive) {
+      throw new Error("live builder-state-stream submission requires SEARCHER_BACKRUN_ALLOW_LIVE=1");
     }
     if (!input.signerPrivateKey) {
       throw new Error("live builder-state-stream submission requires a signer key");
@@ -559,8 +587,16 @@ export async function startBuilderStateStreamTrigger(input: {
     evalTimeoutMs: settings.evalTimeoutMs,
     maxProbeEdges: settings.maxProbeEdges,
     requireTrustedMetadataForWave: !effectiveDryRun,
-    onWave: async (wave) => {
-      await builderExecutor.submitStateStreamWave(wave);
+    onWave: async (wave, ctx) => {
+      await builderExecutor.enqueueStateStreamWave(wave, {
+        dequeueGuard: () => {
+          if (!streamSource.isConnected()) return "stream_disconnected";
+          if (streamSource.currentConnectionEpoch() !== ctx.snapshot.connectionEpoch) {
+            return "stale_connection_epoch";
+          }
+          return ctx.checkStillValid();
+        },
+      });
     },
     onReport: (snap, report) => {
       const d = report.diagnostics;
@@ -646,6 +682,9 @@ export async function startBuilderStateStreamTrigger(input: {
     builderDryRunLogged: builderExecutor.dryRunLoggedCount,
     builderLiveSubmitted: builderExecutor.submittedCount,
     builderRejected: builderExecutor.rejectedCount,
+    builderPendingDeliveries: builderExecutor.pendingDeliveryCount,
+    builderCoalescedPending: builderExecutor.coalescedPendingCount,
+    builderRemoteOrderUnknown: builderExecutor.remoteOrderUnknownCount,
   });
 
   const statsTimer = setInterval(() => log(`metrics ${JSON.stringify(metrics())}`), 15_000);
@@ -670,6 +709,8 @@ export async function startBuilderStateStreamTrigger(input: {
       unsubscribeKeepalive();
       unsubscribeStream();
       runner.stop();
+      builderExecutor.close();
+      await builderExecutor.flushDeliveries().catch(() => {});
       await streamSource.stop().catch(() => {});
       if (ownsVictimRuntime) {
         await victimRuntime?.shutdown().catch(() => {});

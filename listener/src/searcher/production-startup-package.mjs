@@ -58,6 +58,154 @@ export const PRODUCTION_SQL_CLAIM_RUNTIME_INPUT_FILES = Object.freeze([
   "claim-manifest.json",
 ]);
 
+export const PRODUCTION_LIVE_STRATEGIES = Object.freeze([
+  "blockscan",
+  "backrun",
+  "public-mempool",
+  "backrun-all",
+  "state-stream",
+  "backrun-pamm",
+]);
+
+export const PRODUCTION_PAMM_OVERLAY_MODES = Object.freeze(["off", "shadow", "live"]);
+
+export const PRODUCTION_LIVE_STRATEGY_MATRIX = Object.freeze({
+  blockscan: Object.freeze({
+    permitMode: "standalone",
+    backrunTrigger: "off",
+    requiresMevBlockerKey: false,
+    independentStateStream: false,
+    allowsPublicPammOverlay: false,
+  }),
+  backrun: Object.freeze({
+    permitMode: "backrun",
+    backrunTrigger: "mev-blocker",
+    requiresMevBlockerKey: true,
+    independentStateStream: false,
+    allowsPublicPammOverlay: false,
+  }),
+  "public-mempool": Object.freeze({
+    permitMode: "backrun",
+    backrunTrigger: "public-mempool",
+    requiresMevBlockerKey: false,
+    independentStateStream: false,
+    allowsPublicPammOverlay: false,
+  }),
+  "backrun-all": Object.freeze({
+    permitMode: "backrun",
+    backrunTrigger: "mev-blocker,public-mempool",
+    requiresMevBlockerKey: true,
+    independentStateStream: false,
+    allowsPublicPammOverlay: false,
+  }),
+  "state-stream": Object.freeze({
+    permitMode: "backrun",
+    backrunTrigger: "builder-state-stream",
+    requiresMevBlockerKey: false,
+    independentStateStream: true,
+    allowsPublicPammOverlay: false,
+  }),
+  "backrun-pamm": Object.freeze({
+    permitMode: "backrun",
+    backrunTrigger: "mev-blocker,public-mempool,builder-state-stream",
+    requiresMevBlockerKey: true,
+    independentStateStream: true,
+    allowsPublicPammOverlay: true,
+  }),
+});
+
+export function permitModeForLiveStrategy(strategy = "blockscan") {
+  const entry = PRODUCTION_LIVE_STRATEGY_MATRIX[strategy];
+  assert(entry !== undefined, `invalid strategy: ${strategy}`);
+  return entry.permitMode;
+}
+
+export function strategyRequiresMevBlockerKey(strategy = "blockscan") {
+  const entry = PRODUCTION_LIVE_STRATEGY_MATRIX[strategy];
+  assert(entry !== undefined, `invalid strategy: ${strategy}`);
+  return entry.requiresMevBlockerKey;
+}
+
+export function resolveStrategyPammOverlayMode(strategy = "blockscan", requestedMode = undefined) {
+  const entry = PRODUCTION_LIVE_STRATEGY_MATRIX[strategy];
+  assert(entry !== undefined, `invalid strategy: ${strategy}`);
+  let normalized;
+  if (requestedMode !== undefined) {
+    if (requestedMode === "0") normalized = "off";
+    else if (requestedMode === "1") normalized = "live";
+    else if (PRODUCTION_PAMM_OVERLAY_MODES.includes(requestedMode)) normalized = requestedMode;
+    else assert.fail(`invalid pammOverlayMode: ${requestedMode}`);
+  }
+  if (!entry.allowsPublicPammOverlay) {
+    assert(
+      normalized === undefined || normalized === "off",
+      `pammOverlayMode=${requestedMode} requires strategy=backrun-pamm (got ${strategy})`,
+    );
+    return "off";
+  }
+  return normalized ?? "shadow";
+}
+
+const BACKRUN_AUTH_ENV_KEYS = Object.freeze([
+  "SEARCHER_BACKRUN_TRIGGER",
+  "SEARCHER_BACKRUN_ALLOW_LIVE",
+  "SEARCHER_BUILDER_STATE_STREAM_LIVE",
+  "SEARCHER_PUBLIC_MEMPOOL_OVERLAY_PAMM",
+  "SEARCHER_PUBLIC_MEMPOOL_OVERLAY_PAMM_MODE",
+  "SEARCHER_BACKRUN_SHADOW_LOG",
+  "SEARCHER_PUBLIC_MEMPOOL_SHADOW_LOG",
+  "SEARCHER_STATE_STREAM_SHADOW_LOG",
+  "SEARCHER_PUBLIC_MEMPOOL_OVERLAY_PAMM_SHADOW_LOG",
+]);
+
+export function stripInheritedBackrunLiveAuthEnv(record) {
+  const out = { ...record };
+  for (const key of BACKRUN_AUTH_ENV_KEYS) {
+    delete out[key];
+  }
+  return out;
+}
+
+export function buildStrategyLiveBackrunEnv(
+  strategy,
+  runDir,
+  { pammOverlayMode = undefined, includeOffTrigger = false } = {},
+) {
+  const entry = PRODUCTION_LIVE_STRATEGY_MATRIX[strategy];
+  assert(entry !== undefined, `invalid strategy: ${strategy}`);
+  const effectivePammOverlay = resolveStrategyPammOverlayMode(strategy, pammOverlayMode);
+  if (strategy === "blockscan") {
+    return includeOffTrigger ? { SEARCHER_BACKRUN_TRIGGER: "off" } : {};
+  }
+  const hasMevBlocker = entry.requiresMevBlockerKey;
+  const hasPublicMempool =
+    strategy === "public-mempool" || strategy === "backrun-all" || strategy === "backrun-pamm";
+  return {
+    SEARCHER_BACKRUN_TRIGGER: entry.backrunTrigger,
+    SEARCHER_BACKRUN_ALLOW_LIVE: "1",
+    ...(hasMevBlocker ? { SEARCHER_BACKRUN_SHADOW_LOG: join(runDir, "backrun-shadow.jsonl") } : {}),
+    ...(hasPublicMempool
+      ? { SEARCHER_PUBLIC_MEMPOOL_SHADOW_LOG: join(runDir, "backrun-builder-shadow.jsonl") }
+      : {}),
+    ...(entry.independentStateStream
+      ? {
+          SEARCHER_BUILDER_STATE_STREAM_LIVE: "1",
+          SEARCHER_STATE_STREAM_SHADOW_LOG: join(runDir, "state-stream-shadow.jsonl"),
+        }
+      : {}),
+    ...(entry.allowsPublicPammOverlay
+      ? {
+          SEARCHER_PUBLIC_MEMPOOL_OVERLAY_PAMM_MODE: effectivePammOverlay,
+          SEARCHER_PUBLIC_MEMPOOL_OVERLAY_PAMM: effectivePammOverlay === "live" ? "1" : "0",
+          SEARCHER_PUBLIC_MEMPOOL_OVERLAY_PAMM_SHADOW_LOG: join(
+            runDir,
+            "backrun-pamm-overlay-shadow.jsonl",
+          ),
+        }
+      : {}),
+  };
+}
+
 /**
  * Single canonical BlockScan & StartupBatchProbe pipeline configuration shared across:
  *   1. Sealed live startup releases (/opt/mev-cloud/manual-live/current/sql-live-policy.mjs)
@@ -163,17 +311,23 @@ export function buildSealedLiveRunConfig({
   continuationDir = PRODUCTION_LIVE_CONTINUATION_DIR,
   solverInputsPath = "",
   strategy = "blockscan",
+  pammOverlayMode = undefined,
 }) {
   assert(
     resumePrices === "0" || resumePrices === "1",
     `invalid resumePrices: ${resumePrices}`,
   );
   assert(
-    ["blockscan", "backrun", "public-mempool", "backrun-all"].includes(strategy),
+    PRODUCTION_LIVE_STRATEGIES.includes(strategy),
     `invalid strategy: ${strategy}`,
   );
+  const sanitizedBase = stripInheritedBackrunLiveAuthEnv(baseSettings);
+  const strategyEnv = buildStrategyLiveBackrunEnv(strategy, runDir, {
+    pammOverlayMode,
+    includeOffTrigger: false,
+  });
   const config = {
-    ...baseSettings,
+    ...sanitizedBase,
     ...familyEnv,
     BOTVM_OWNER: wallet,
     BOTVM_ADDRESS: executor,
@@ -201,20 +355,7 @@ export function buildSealedLiveRunConfig({
     SEARCHER_CREDIT_LIVE_MARKER_PATH: join(runDir, "standing-credit-not-authorized"),
     SEARCHER_LIVE_SESSION_PATH: join(runDir, "permit.json"),
     SEARCHER_LIVE_SESSION_ID: runDir.split("/").pop(),
-    ...(strategy === "blockscan"
-      ? {}
-      : {
-          SEARCHER_BACKRUN_TRIGGER: strategy === "backrun" ? "mev-blocker"
-            : strategy === "public-mempool" ? "public-mempool"
-              : "mev-blocker,public-mempool",
-          SEARCHER_BACKRUN_ALLOW_LIVE: "1",
-          ...(strategy === "backrun" || strategy === "backrun-all"
-            ? { SEARCHER_BACKRUN_SHADOW_LOG: join(runDir, "backrun-shadow.jsonl") }
-            : {}),
-          ...(strategy === "public-mempool" || strategy === "backrun-all"
-            ? { SEARCHER_PUBLIC_MEMPOOL_SHADOW_LOG: join(runDir, "backrun-builder-shadow.jsonl") }
-            : {}),
-        }),
+    ...strategyEnv,
   };
   assertValidPublicEnvRecord(config);
   return config;

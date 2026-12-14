@@ -31,6 +31,14 @@ import { cleanupOldRunLogs, MANUAL_RUNS } from './bounded-live-run-cleanup.mjs';
 import {
   PRODUCTION_BOTVM_NATIVE_SWEEP_MAGIC_HEX,
   PRODUCTION_BOTVM_V3_FAST_OPCODES_MAGIC_HEX,
+  PRODUCTION_LIVE_STRATEGIES,
+  PRODUCTION_LIVE_STRATEGY_MATRIX,
+  PRODUCTION_PAMM_OVERLAY_MODES,
+  buildStrategyLiveBackrunEnv,
+  permitModeForLiveStrategy,
+  resolveStrategyPammOverlayMode,
+  strategyRequiresMevBlockerKey,
+  stripInheritedBackrunLiveAuthEnv,
 } from './production-startup-package.mjs';
 import {
   BLOCKS as SQL_BLOCKS,
@@ -193,7 +201,7 @@ export function parseArguments(args, { profileMode, defaultProfile, maxBlocks } 
   const expectedDefaultProfile = defaultProfile ?? DEFAULT_PROFILE;
   const effectiveMaxBlocks = maxBlocks ?? MAX_SOURCE_BLOCKS;
   let mode = 'check', blocks = sqlMode ? effectiveMaxBlocks : 2500, profile = expectedDefaultProfile;
-  let run, resumePrices, freshPrices = false, profitMode, catchupSource, strategy, releasePin;
+  let run, resumePrices, freshPrices = false, profitMode, catchupSource, strategy, pammOverlay, releasePin;
   const seen = new Set();
   for (let i = 0; i < args.length; i++) {
     const key = args[i];
@@ -226,6 +234,13 @@ export function parseArguments(args, { profileMode, defaultProfile, maxBlocks } 
     } else if (key === '--strategy') {
       strategy = args[++i];
       assert(STRATEGIES.includes(strategy), `strategy must be one of: ${STRATEGIES.join(', ')}`);
+    } else if (key === '--pamm-overlay') {
+      const rawOverlay = args[++i];
+      assert(
+        ['off', 'shadow', 'live', '0', '1'].includes(rawOverlay),
+        'pamm-overlay must be off, shadow, live, 0, or 1',
+      );
+      pammOverlay = rawOverlay === '0' ? 'off' : rawOverlay === '1' ? 'live' : rawOverlay;
     } else if (key === '--profile') profile = args[++i];
     else if (key === '--run') run = args[++i];
     else throw new Error('unknown option');
@@ -240,15 +255,22 @@ export function parseArguments(args, { profileMode, defaultProfile, maxBlocks } 
   assert(profitMode === undefined || ['check', 'broadcast'].includes(mode), 'profit-mode is a start/check option');
   assert(catchupSource === undefined || ['check', 'broadcast'].includes(mode), 'catchup-source is a start/check option');
   assert(strategy === undefined || ['check', 'broadcast'].includes(mode), 'strategy is a start/check option');
-  return { mode, blocks, profile, run, resumePrices, freshPrices, profitMode, catchupSource, strategy, releasePin };
+  assert(pammOverlay === undefined || ['check', 'broadcast'].includes(mode), 'pamm-overlay is a start/check option');
+  if (pammOverlay !== undefined) {
+    resolveStrategyPammOverlayMode(strategy ?? 'blockscan', pammOverlay);
+  }
+  return { mode, blocks, profile, run, resumePrices, freshPrices, profitMode, catchupSource, strategy, pammOverlay, releasePin };
 }
 
 /** One strategy per process. Backrun reuses the BlockScan runtime with the configured victim trigger(s). */
-export const STRATEGIES = Object.freeze(['blockscan', 'backrun', 'public-mempool', 'backrun-all']);
-export function permitModeForStrategy(strategy = 'blockscan') {
-  assert(STRATEGIES.includes(strategy), 'invalid strategy');
-  return strategy === 'blockscan' ? 'standalone' : 'backrun';
-}
+export const STRATEGIES = PRODUCTION_LIVE_STRATEGIES;
+export const PAMM_OVERLAY_MODES = PRODUCTION_PAMM_OVERLAY_MODES;
+export {
+  PRODUCTION_LIVE_STRATEGY_MATRIX,
+  resolveStrategyPammOverlayMode,
+  strategyRequiresMevBlockerKey,
+};
+export const permitModeForStrategy = permitModeForLiveStrategy;
 
 export const EXIT_CONTINUATION_MISMATCH = 78;
 
@@ -276,21 +298,27 @@ export function resolveResumePrices(release, requestedResumePrices, options = {}
   return '0';
 }
 
-export function makeRunConfig(arg0, arg1, arg2, arg3, arg4, arg5, arg6) {
+export function makeRunConfig(arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7) {
   if (typeof arg2 === 'object' && arg2 !== null && (arg2.ready24 !== undefined || arg3?.sqlPolicy !== undefined)) {
     const configFor = arg3?.sqlPolicy?.configFor ?? sqlConfigFor;
     return configFor(arg0, arg1, arg2, arg3);
   }
   const base = arg0, profile = arg1, run = arg2, resumePrices = arg3;
   const profitMode = arg4 ?? 'positive-ev', catchupSource = arg5 ?? 'rpc', strategy = arg6 ?? 'blockscan';
+  const pammOverlay = arg7;
   assert(STRATEGIES.includes(strategy), 'invalid strategy');
   assert(resumePrices === undefined || ['0', '1'].includes(resumePrices), 'invalid resume-prices');
   assert(['positive-ev', 'positive-gross-profit'].includes(profitMode), 'invalid profit mode');
   assert(catchupSource === 'rpc', 'BIGQUERY_PROHIBITED: only rpc catchup source is allowed');
   const scopedResume = base.SEARCHER_BLOCKSCAN_LIVE_READY_SUBSET === '1';
   if (scopedResume) assert.equal(resumePrices, '1', 'scoped live requires an explicit price resume');
+  const sanitizedBase = stripInheritedBackrunLiveAuthEnv(base);
+  const strategyEnv = buildStrategyLiveBackrunEnv(strategy, run, {
+    pammOverlayMode: pammOverlay,
+    includeOffTrigger: true,
+  });
   // The frozen base contains only public, reviewed options; no inherited process environment.
-  const result = { ...base,
+  const result = { ...sanitizedBase,
     SEARCHER_DRY_RUN: '0', SEARCHER_BLOCKSCAN_SUBMIT: '1', SEARCHER_EV_GATE: '1',
     SEARCHER_USE_READY_GENERATION: '1', SEARCHER_DRY_RUN_USE_READY_GENERATION: '0',
     SEARCHER_DRY_RUN_BOTVM_CODE_OVERRIDE: '0', SEARCHER_TEST_DISABLE_DOTENV: '1',
@@ -308,17 +336,8 @@ export function makeRunConfig(arg0, arg1, arg2, arg3, arg4, arg5, arg6) {
     MEV_LIVE_MAX_WALLET_ETH: '0.2', BOTVM_OWNER: profile.wallet, BOTVM_ADDRESS: profile.executor,
     SEARCHER_UNIVERSE_REBUILD_CHECKPOINT_PATH: join(run, 'checkpoint.json'),
     SEARCHER_BLOCKSCAN_STARTUP_CACHE_DIR: join(dirname(run), '..', 'startup-cache'),
-    // Backrun: same runtime/pricing/guards; heads advance prices only and victims come from MEV Blocker and/or public mempool.
-    SEARCHER_BACKRUN_TRIGGER: strategy === 'backrun' ? 'mev-blocker'
-      : strategy === 'public-mempool' ? 'public-mempool'
-        : strategy === 'backrun-all' ? 'mev-blocker,public-mempool'
-          : 'off',
-    ...(strategy === 'backrun' || strategy === 'backrun-all'
-      ? { SEARCHER_BACKRUN_ALLOW_LIVE: '1', SEARCHER_BACKRUN_SHADOW_LOG: join(run, 'backrun-shadow.jsonl') }
-      : {}),
-    ...(strategy === 'public-mempool' || strategy === 'backrun-all'
-      ? { SEARCHER_BACKRUN_ALLOW_LIVE: '1', SEARCHER_PUBLIC_MEMPOOL_SHADOW_LOG: join(run, 'backrun-builder-shadow.jsonl') }
-      : {}),
+    // Backrun: same runtime/pricing/guards; heads advance prices only and victims come from MEV Blocker / public mempool / builder state-stream.
+    ...strategyEnv,
     SEARCHER_BLOCKSCAN_STARTUP_CACHE_NAMESPACE: sha(JSON.stringify([profile.release, profile.ready, profile.executor])),
     SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_ENABLED: resumePrices ?? base.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_ENABLED ?? '0',
     SEARCHER_BLOCKSCAN_STARTUP_CATCHUP_SOURCE: catchupSource,
@@ -704,13 +723,14 @@ async function start(options, profile, release) {
   assert.equal(profile.runs, MANUAL_RUNS, 'cleanup is limited to the manual-live runs directory');
   const isSql = Boolean(release.ready24);
   const strategy = options.strategy ?? 'blockscan';
+  const pammOverlay = options.pammOverlay;
   assert(STRATEGIES.includes(strategy), 'invalid strategy');
   const resumePrices = isSql ? resolveResumePrices(release, options.resumePrices) : options.resumePrices;
   if (isSql) {
-    makeRunConfig(profile, join(profile.runs, 'preflight'), release, { resumePrices, strategy });
+    makeRunConfig(profile, join(profile.runs, 'preflight'), release, { resumePrices, strategy, pammOverlay });
   } else if (release.scopedResume) {
     makeRunConfig(release.config, profile, join(profile.runs, 'preflight'),
-      options.resumePrices, options.profitMode, options.catchupSource, strategy);
+      options.resumePrices, options.profitMode, options.catchupSource, strategy, pammOverlay);
   }
   assertNoSearcher(); assert(!existsSync(MARKER), 'existing live marker: review active owner first');
   const check = await inspector(profile, isSql ? release : release.scopedResume, resumePrices);
@@ -718,7 +738,7 @@ async function start(options, profile, release) {
     const received = await receiveKey();
     const key = received.owner;
     assert.equal(new check.ethers.Wallet(key).address.toLowerCase(), profile.wallet.toLowerCase(), 'signer mismatch');
-    const needsMevBlockerKey = strategy === 'backrun' || strategy === 'backrun-all';
+    const needsMevBlockerKey = strategy === 'backrun' || strategy === 'backrun-all' || strategy === 'backrun-pamm';
     assert(!needsMevBlockerKey || received.mevBlocker !== undefined, 'backrun strategy requires MEV_BLOCKER_KEY');
     // Repeat after network/human input waits; never clean while a previous supervisor is starting/stopping.
     assertNoSearcher(); assert(!existsSync(MARKER), 'existing live marker');
@@ -761,12 +781,13 @@ async function start(options, profile, release) {
         blocks: options.blocks, resumePrices: resumePrices ?? null,
         profitMode: isSql ? SQL_PROFIT_MODE : (options.profitMode ?? 'positive-ev'),
         catchupSource: options.catchupSource ?? 'rpc', strategy,
+        ...(pammOverlay === undefined ? {} : { pammOverlay }),
         ...(isSql ? { inputSha256: release.ready24.inputSha256 } : {}),
         credentialName: 'owner', userInitiated: true, requestedAt: new Date().toISOString(),
       });
       exclusiveJson(join(run, 'config.json'), isSql
-        ? makeRunConfig(profile, run, release, { resumePrices, strategy })
-        : makeRunConfig(release.config, profile, run, options.resumePrices, options.profitMode, options.catchupSource, strategy));
+        ? makeRunConfig(profile, run, release, { resumePrices, strategy, pammOverlay })
+        : makeRunConfig(release.config, profile, run, options.resumePrices, options.profitMode, options.catchupSource, strategy, pammOverlay));
       const result = spawnSync('/usr/bin/systemd-run', ['--quiet', '--collect', '--unit=' + UNIT,
         '--property=Restart=no', '--property=Type=exec', '--property=RuntimeMaxSec=43200',
         '--property=TimeoutStopSec=75', '--property=KillMode=control-group', '--property=UMask=0077',
@@ -800,6 +821,7 @@ async function supervise(options, profile, release) {
   assert.equal(request.credentialName, 'owner');
   assert.equal(join(profile.runs, request.runId), run);
   const strategy = request.strategy ?? 'blockscan';
+  const pammOverlay = request.pammOverlay;
   assert(STRATEGIES.includes(strategy), 'invalid strategy');
   assert.equal(request.userInitiated, true);
   if (isSql) {
@@ -851,8 +873,8 @@ async function supervise(options, profile, release) {
     const resumePrices = isSql ? resolveResumePrices(release, request.resumePrices) : undefined;
     if (isSql) assert(request.resumePrices === undefined || request.resumePrices === resumePrices, 'resumePrices mismatch');
     const config = isSql
-      ? makeRunConfig(profile, run, release, { resumePrices, strategy })
-      : makeRunConfig(release.config, profile, run, request.resumePrices ?? undefined, request.profitMode ?? 'positive-ev', request.catchupSource ?? 'rpc', strategy);
+      ? makeRunConfig(profile, run, release, { resumePrices, strategy, pammOverlay })
+      : makeRunConfig(release.config, profile, run, request.resumePrices ?? undefined, request.profitMode ?? 'positive-ev', request.catchupSource ?? 'rpc', strategy, pammOverlay);
     assert.deepEqual(config, json(join(run, 'config.json')));
     assert(!existsSync(config.SEARCHER_CREDIT_LIVE_MARKER_PATH));
     if (isSql) verifySqlTables(release, shaFile);
@@ -900,7 +922,7 @@ async function supervise(options, profile, release) {
     privateRegular(credential);
     const credentialValue = json(credential);
     const secret = credentialValue.OWNER_PRIVATE_KEY;
-    const needsMevBlockerKey = strategy === 'backrun' || strategy === 'backrun-all';
+    const needsMevBlockerKey = strategy === 'backrun' || strategy === 'backrun-all' || strategy === 'backrun-pamm';
     const mevBlockerKey = needsMevBlockerKey ? credentialValue.MEV_BLOCKER_KEY : undefined;
     assert(!needsMevBlockerKey || typeof mevBlockerKey === 'string', 'backrun strategy requires MEV_BLOCKER_KEY');
     assert.equal(new check.ethers.Wallet(secret).address.toLowerCase(), profile.wallet.toLowerCase());

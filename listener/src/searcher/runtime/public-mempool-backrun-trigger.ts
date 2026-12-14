@@ -208,7 +208,8 @@ export async function routeBackrunWaveBySource(input: {
   readonly tx: BackrunPendingTxEvent;
   readonly wave: BackrunEvaluatedWave;
   readonly mevBlockerExecutor?: Pick<MevBlockerExecutor, "submitEvaluatedWave">;
-  readonly builderExecutor?: Pick<BuilderBundleExecutor, "submitEvaluatedWave">;
+  readonly builderExecutor?: Pick<BuilderBundleExecutor, "submitEvaluatedWave"> &
+    Partial<Pick<BuilderBundleExecutor, "enqueueEvaluatedWave">>;
 }): Promise<void> {
   if (input.tx.source === "mev-blocker") {
     if (!input.mevBlockerExecutor) {
@@ -232,7 +233,11 @@ export async function routeBackrunWaveBySource(input: {
     if (!rawTx) {
       return;
     }
-    await input.builderExecutor.submitEvaluatedWave(input.wave, rawTx);
+    if (typeof input.builderExecutor.enqueueEvaluatedWave === "function") {
+      await input.builderExecutor.enqueueEvaluatedWave(input.wave, rawTx);
+    } else {
+      await input.builderExecutor.submitEvaluatedWave(input.wave, rawTx);
+    }
     return;
   }
   throw new Error(`Unsupported live backrun tx source for channel routing: ${input.tx.source}`);
@@ -752,6 +757,8 @@ export async function startPublicMempoolBackrunTrigger(input: {
       clearInterval(statsTimer);
       await publicCollector.stop().catch(() => {});
       await mevCollector?.stop().catch(() => {});
+      builderExecutor.close();
+      await builderExecutor.flushDeliveries().catch(() => {});
       await orderflowJournal?.close().catch(() => {});
       indirectCallerTracker.flush();
       await victimRuntime?.shutdown().catch(() => {});

@@ -47,6 +47,7 @@ import {
   assertBuilderBundleRevertSafe,
   BuilderBundleExecutor,
   buildSafeBuilderBundlePayload,
+  encodeBuilderWireReplacementUuid,
   resolveConfiguredBuilderEndpoints,
 } from "../execution/builder-bundle-channel.js";
 import {
@@ -4721,9 +4722,14 @@ test("Commit 1: N=100 preserves N+1/N+2 bundles, same-height reorg cancels old p
   // Passing head=100 MUST ONLY cancel target<=100, preserving 101 and 102, and Bombora MUST be included in cancel targets!
   const evictedAt100 = await exec.cancelExpiredBundles(100, hash100A);
   assert.equal(evictedAt100, 1);
+  const expectedWireUuid100 = encodeBuilderWireReplacementUuid(`${victimHash}:100`, "public-a");
+  assert.match(
+    expectedWireUuid100,
+    /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+  );
   assert.deepEqual(
     cancelCalls.map((c) => `${c.builder}:${c.uuid}`),
-    [`bombora:${victimHash}:100`, `titan:${victimHash}:100`],
+    [`bombora:${expectedWireUuid100}`, `titan:${expectedWireUuid100}`],
   );
   assert.equal(exec.expiredEvictedCount, 1);
   assert.equal(exec.cancelRequestedCount, 2);

@@ -11,7 +11,10 @@ import {
   PRODUCTION_FORMAL_RUNTIME_BUDGET_MS,
   PRODUCTION_IDLE_PROGRESS_BUDGET_MS,
   PRODUCTION_LIVE_CONTINUATION_DIR,
+  PRODUCTION_LIVE_STRATEGIES,
+  PRODUCTION_LIVE_STRATEGY_MATRIX,
   PRODUCTION_MAX_BLOCKS,
+  PRODUCTION_PAMM_OVERLAY_MODES,
   PRODUCTION_REFERENCE_WETH_INPUT_WEI,
   PRODUCTION_SQL_CLAIM_RUNTIME_INPUT_FILES,
   PRODUCTION_SQL_RUNTIME_INPUT_FILES,
@@ -19,23 +22,30 @@ import {
   buildSealedLiveRunConfig,
   buildSealedLiveSettings,
   inspectLiveContinuationJournal,
+  permitModeForLiveStrategy,
+  resolveStrategyPammOverlayMode,
   seedBindingsCacheFromContinuation,
+  strategyRequiresMevBlockerKey,
   verifySealedPackageAcceptedFamilies,
 } from './production-startup-package.mjs';
 
 export const RELEASE = realpathSync(dirname(fileURLToPath(import.meta.url)));
 export const CONTINUATION_DIR = PRODUCTION_LIVE_CONTINUATION_DIR;
-export { inspectLiveContinuationJournal, seedBindingsCacheFromContinuation };
+export {
+  PRODUCTION_LIVE_STRATEGY_MATRIX,
+  inspectLiveContinuationJournal,
+  resolveStrategyPammOverlayMode,
+  seedBindingsCacheFromContinuation,
+  strategyRequiresMevBlockerKey,
+};
 export const OWNER = PRODUCTION_BOTVM_OWNER.toLowerCase();
 export const EXECUTOR = PRODUCTION_BOTVM_ADDRESS.toLowerCase();
 export const CODE = PRODUCTION_BOTVM_CODE_HASH.toLowerCase();
 export const BLOCKS = PRODUCTION_MAX_BLOCKS;
 export const PROFIT_MODE = PRODUCTION_DEFAULT_PROFIT_MODE;
-export const STRATEGIES = Object.freeze(['blockscan', 'backrun', 'public-mempool', 'backrun-all']);
-export function permitModeForStrategy(strategy = 'blockscan') {
-  assert(STRATEGIES.includes(strategy), 'invalid strategy');
-  return strategy === 'blockscan' ? 'standalone' : 'backrun';
-}
+export const STRATEGIES = PRODUCTION_LIVE_STRATEGIES;
+export const PAMM_OVERLAY_MODES = PRODUCTION_PAMM_OVERLAY_MODES;
+export const permitModeForStrategy = permitModeForLiveStrategy;
 export const STARTUP_MS = PRODUCTION_STARTUP_PREWARM_BUDGET_MS;
 export const FORMAL_MS = PRODUCTION_FORMAL_RUNTIME_BUDGET_MS;
 export const IDLE_MS = PRODUCTION_IDLE_PROGRESS_BUDGET_MS;
@@ -181,6 +191,7 @@ export function configFor(p, run, r, options = {}) {
   }
   const strategy = options.strategy ?? 'blockscan';
   assert(STRATEGIES.includes(strategy), 'invalid strategy');
+  const pammOverlayMode = resolveStrategyPammOverlayMode(strategy, options.pammOverlay);
   return buildSealedLiveRunConfig({
     releaseDir: RELEASE,
     runDir: run,
@@ -195,6 +206,7 @@ export function configFor(p, run, r, options = {}) {
     continuationDir,
     solverInputsPath: '',
     strategy,
+    pammOverlayMode,
   });
 }
 

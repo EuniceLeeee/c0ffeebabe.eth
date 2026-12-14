@@ -21,6 +21,7 @@ import {
   BuilderBundleExecutor,
   buildSafeBuilderBundlePayload,
   buildSafeStateStreamBundlePayload,
+  encodeBuilderWireReplacementUuid,
   resolveConfiguredBuilderEndpoints,
 } from "../execution/builder-bundle-channel.js";
 import {
@@ -41,6 +42,7 @@ import type { TokenEdge } from "../planner/token-graph.js";
 import {
   LatestWinsStateStreamRunner,
   parseBuilderStateStreamTriggerEnv,
+  startBuilderStateStreamTrigger,
 } from "../runtime/builder-state-stream-trigger.js";
 import { parseBackrunTriggerConfig } from "../runtime/public-mempool-backrun-trigger.js";
 import {
@@ -1285,7 +1287,10 @@ test("BuilderBundleExecutor state-stream-atomic: 1-tx hard lock, forbids reverti
       const bundleParam = req.body.params[0]!;
       assert.equal((bundleParam.txs as string[]).length, 1);
       assert.equal("revertingTxHashes" in bundleParam, false);
-      assert.equal(bundleParam.replacementUuid, "state-stream:bombora:200");
+      assert.equal(
+        bundleParam.replacementUuid,
+        encodeBuilderWireReplacementUuid("state-stream:bombora:200", "state-stream"),
+      );
       if (req.url.includes("buildernet")) {
         assert.ok(req.headers["X-Flashbots-Signature"], "BuilderNet must receive X-Flashbots-Signature");
       } else {
@@ -1850,5 +1855,294 @@ test("Commit 2: PropAmmBlockQuoteCache incremental R2 (X->Y coalesced, last with
     assert.ok(ethSimulateV1AmountFeeBasis(r1, src300), "batched getSavedInput must produce valid authenticated fee basis");
   } finally {
     await new Promise<void>((r) => srv.close(() => r()));
+  }
+});
+
+test("Commit 3 replacement lanes: RFC-4122 wire UUID domain isolation, same-signal +1%/+4% & dual Wave 2 upgrades, endpoint isolation, out-of-order coalescing, HTTP timeout unknown order, dequeue re-verification, cancel bid-floor release, and unauthorized live fail-closed", async () => {
+  // 1. Wire UUID format & disjoint domain namespaces (`public-a`, `public-b-pamm`, `state-stream`)
+  const logical = "0x" + "11".repeat(32) + ":200";
+  const uA = encodeBuilderWireReplacementUuid(logical, "public-a");
+  const uB = encodeBuilderWireReplacementUuid(logical, "public-b-pamm");
+  const uS = encodeBuilderWireReplacementUuid(logical, "state-stream");
+  const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+  assert.match(uA, uuidRe);
+  assert.match(uB, uuidRe);
+  assert.match(uS, uuidRe);
+  assert.equal(new Set([uA, uB, uS]).size, 3, "A, B, and state-stream wire UUIDs must be strictly disjoint");
+  assert.equal(encodeBuilderWireReplacementUuid(logical, "state-stream"), uS, "deterministic across send and cancel");
+
+  // 2. Same-signal strict upgrade (+1%, +4%, and two Wave 2 revisions) vs cross-signal +5% step, plus cancel bid-floor release
+  const dryExec = new BuilderBundleExecutor({
+    bundleMode: "state-stream-atomic",
+    builderNames: "bombora,titan",
+    dryRun: true,
+    stateStreamMinBidStepBps: 500, // +5%
+    stateStreamMinBidStepWei: 5_000_000_000_000n,
+  });
+  const sigA = ethers.id("same-signal-A");
+  const sigB = ethers.id("other-signal-B");
+  const mkDry = (signalId: string, bid: bigint, wave: 1 | 2) => ({
+    signalId,
+    signedArbRawTx: "0x",
+    targetBlock: 500,
+    replacementUuid: "state-stream:bombora:500",
+    expectedGrossProfitWeth: bid + 50_000_000_000_000n,
+    expectedBaseGasCostWei: 20_000_000_000_000n,
+    coinbaseBidWei: bid,
+    expectedNetProfitWei: 30_000_000_000_000n,
+    gasUsed: 200_000n,
+    edgeIds: ["e1"],
+    amountInWeth: E18,
+    wave,
+    evalMs: 4,
+  });
+
+  const base100 = await dryExec.submitStateStreamBundle(mkDry(sigA, 100_000_000_000_000n, 1));
+  assert.equal(base100.accepted, true);
+  // Same signal +1% (Wave 2 static lowering) -> ACCEPTED!
+  const samePlus1 = await dryExec.submitStateStreamBundle(mkDry(sigA, 101_000_000_000_000n, 2));
+  assert.equal(samePlus1.accepted, true);
+  // Same signal +4% (second Wave 2 amount refinement, monotonic revision > prior revision) -> ACCEPTED!
+  const samePlus4 = await dryExec.submitStateStreamBundle(mkDry(sigA, 104_000_000_000_000n, 2));
+  assert.equal(samePlus4.accepted, true);
+  assert.ok((samePlus4.revision ?? 0) > (samePlus1.revision ?? 0));
+  // Same signal equal or lower bid -> REJECTED (`non_improving_replacement_bid`)
+  const sameFlat = await dryExec.submitStateStreamBundle(mkDry(sigA, 104_000_000_000_000n, 2));
+  assert.equal(sameFlat.accepted, false);
+  assert.equal(sameFlat.rejectedReason, "non_improving_replacement_bid");
+  // Different signal +2% (< +5% step) -> REJECTED (`state_stream_bid_below_step_threshold`)
+  const otherPlus2 = await dryExec.submitStateStreamBundle(mkDry(sigB, 106_000_000_000_000n, 1));
+  assert.equal(otherPlus2.accepted, false);
+  assert.equal(otherPlus2.rejectedReason, "state_stream_bid_below_step_threshold");
+  // Cancel releases bid floor -> lower-bid rebuild (60 < 104) SUCCEEDS!
+  assert.equal(await dryExec.cancelStateStreamBundle("state-stream:bombora:500"), true);
+  const rebuildLower = await dryExec.submitStateStreamBundle(mkDry(sigB, 60_000_000_000_000n, 1));
+  assert.equal(rebuildLower.accepted, true);
+
+  // 3. Live non-blocking per-(builder, wireUuid) single-flight lanes:
+  //    endpoint isolation + coalescing + slow low-bid failure cannot roll back newer revision + HTTP timeout + dequeue check + cancel pending purge
+  const wallet = new ethers.Wallet("0x" + "55".repeat(32));
+  const mkRawArb = async (nonce: number, dataSuffix: string) =>
+    wallet.signTransaction({
+      type: 2,
+      chainId: 1,
+      to: EXECUTOR,
+      value: 0n,
+      gasLimit: 250_000n,
+      maxFeePerGas: 2_000_000_000n,
+      maxPriorityFeePerGas: 0n,
+      nonce,
+      data: `0x061cf194${dataSuffix}`,
+    });
+  const raw1 = await mkRawArb(1, "01");
+  const raw2 = await mkRawArb(1, "02");
+  const raw3 = await mkRawArb(1, "03");
+  const raw4 = await mkRawArb(1, "04");
+  const raw5 = await mkRawArb(1, "05");
+
+  const prevPath = process.env.SEARCHER_LIVE_SESSION_PATH;
+  const prevId = process.env.SEARCHER_LIVE_SESSION_ID;
+  const permitDir = mkdtempSync(join(process.cwd(), ".commit3-lanes-test."));
+  const permitPath = join(permitDir, "permit.json");
+  try {
+    chmodSync(permitDir, 0o700);
+    const now = Date.now();
+    writeFileSync(
+      permitPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        runId: "commit3-lane-run",
+        mode: "backrun",
+        profitMode: "positive-ev",
+        wallet: wallet.address,
+        executor: EXECUTOR,
+        chainId: 1,
+        status: "active",
+        firstTargetBlock: 600,
+        lastTargetBlock: 610,
+        maxBlocks: 11,
+        startedAtMs: now - 1000,
+        deadlineAtMs: now + 60_000,
+        validUntilMs: now + 20_000,
+        baselineBalanceWei: "100000000000000000",
+        minimumBalanceWei: "80000000000000000",
+        maxWalletWei: "200000000000000000",
+      }),
+      { mode: 0o600 },
+    );
+    chmodSync(permitPath, 0o600);
+    process.env.SEARCHER_LIVE_SESSION_PATH = permitPath;
+    process.env.SEARCHER_LIVE_SESSION_ID = "commit3-lane-run";
+
+    let head = { number: 599, hash: "0x" + "a9".repeat(32) };
+    const wireLog: Array<{ builder: string; txHash: string; wireUuid: string }> = [];
+    const cancelWireLog: Array<{ builder: string; wireUuid: string }> = [];
+    const titanGates: Array<() => void> = [];
+    let failNextTitan = true;
+    let timeoutNextBombora = false;
+
+    const laneExec = new BuilderBundleExecutor({
+      bundleMode: "state-stream-atomic",
+      builderNames: "bombora,titan",
+      dryRun: false,
+      allowLiveSubmission: true,
+      signerPrivateKey: wallet.privateKey,
+      executorAddress: EXECUTOR,
+      creditLiveMarkerPath: MISSING_CREDIT_MARKER,
+      getCurrentHead: () => head,
+      transport: {
+        async sendToBuilder(builder, bundle, _w, _s, obs) {
+          wireLog.push({
+            builder: builder.name,
+            txHash: obs.txHash,
+            wireUuid: bundle.replacementUuid ?? "",
+          });
+          if (builder.name === "bombora" && timeoutNextBombora) {
+            timeoutNextBombora = false;
+            const err = new Error("request timed out");
+            err.name = "TimeoutError";
+            throw err;
+          }
+          if (builder.name === "titan") {
+            await new Promise<void>((r) => titanGates.push(r));
+            if (failNextTitan) {
+              failNextTitan = false;
+              return { builder: "titan", accepted: false, error: "http_502" };
+            }
+          }
+          return { builder: builder.name, accepted: true, bundleHash: `0x${"cc".repeat(32)}` };
+        },
+        async cancelAtBuilder(builder, wireUuid) {
+          cancelWireLog.push({ builder: builder.name, wireUuid });
+          return true;
+        },
+      },
+    });
+
+    const mkLiveReq = (rawTx: string, bid: bigint, guard?: () => string | null) => ({
+      signalId: sigA,
+      signedArbRawTx: rawTx,
+      targetBlock: 600,
+      originHeadNumber: 599,
+      parentBlockHash: head.hash,
+      replacementUuid: "state-stream:bombora:600",
+      expectedGrossProfitWeth: bid + 50_000_000_000_000n,
+      expectedBaseGasCostWei: 20_000_000_000_000n,
+      coinbaseBidWei: bid,
+      expectedNetProfitWei: 30_000_000_000_000n,
+      gasUsed: 200_000n,
+      edgeIds: ["e1"],
+      amountInWeth: E18,
+      wave: 2 as const,
+      evalMs: 3,
+      ...(guard ? { dequeueGuard: guard } : {}),
+    });
+
+    // Enqueue rev 1 (non-blocking!): bombora finishes immediately while titan holds rev 1 open!
+    const q1 = await laneExec.enqueueStateStreamBundle(mkLiveReq(raw1, 100_000_000_000_000n));
+    assert.equal(q1.accepted, true);
+    assert.equal(q1.queued, true);
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(titanGates.length, 1, "titan has rev 1 in-flight");
+
+    // Endpoint isolation + coalescing: enqueue rev 2 (+1%) and rev 3 (+4%) while titan is STILL stuck on rev 1!
+    const q2 = await laneExec.enqueueStateStreamBundle(mkLiveReq(raw2, 101_000_000_000_000n));
+    const q3 = await laneExec.enqueueStateStreamBundle(mkLiveReq(raw3, 104_000_000_000_000n));
+    assert.equal(q2.accepted, true);
+    assert.equal(q3.accepted, true);
+    await new Promise((r) => setTimeout(r, 5));
+
+    // Bombora already received rev 1, rev 2, AND rev 3 without waiting for slow titan!
+    const bomboraSends = wireLog.filter((w) => w.builder === "bombora");
+    assert.equal(bomboraSends.length, 3, "fast bombora endpoint must not be blocked by slow titan");
+    // Meanwhile titan has ONLY sent rev 1 so far (rev 2 was coalesced into rev 3 in titan's pending slot)!
+    assert.equal(wireLog.filter((w) => w.builder === "titan").length, 1);
+    assert.equal(laneExec.coalescedPendingCount, 1);
+
+    // Release titan rev 1 (which returns accepted=false!):
+    // rev 1 failing on titan MUST NOT roll back active bid floor (104), and titan immediately dequeues rev 3 (skipping coalesced rev 2)!
+    titanGates.shift()!();
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(titanGates.length, 1, "titan dequeued rev 3 directly after rev 1");
+    const titanSends = wireLog.filter((w) => w.builder === "titan");
+    assert.equal(titanSends.length, 2);
+    assert.equal(titanSends[1]!.txHash, ethers.keccak256(raw3).toLowerCase(), "titan skipped superseded rev 2 and sent rev 3 in strict order");
+    titanGates.shift()!();
+    await laneExec.flushDeliveries();
+
+    // Verify bid floor is STILL 104 (not rolled back by titan's rev 1 failure): bidding 102 is rejected!
+    const below104 = await laneExec.enqueueStateStreamBundle(mkLiveReq(raw4, 102_000_000_000_000n));
+    assert.equal(below104.accepted, false);
+    assert.equal(below104.rejectedReason, "non_improving_replacement_bid");
+
+    // HTTP timeout records remoteOrderUnknownCount
+    timeoutNextBombora = true;
+    const pTimeout = laneExec.submitStateStreamBundle(mkLiveReq(raw4, 108_000_000_000_000n));
+    await new Promise((r) => setTimeout(r, 5));
+    titanGates.shift()!();
+    const resTimeout = await pTimeout;
+    assert.equal(resTimeout.accepted, true);
+    assert.deepEqual(resTimeout.remoteOrderUnknownEndpoints, ["bombora"]);
+    assert.equal(laneExec.remoteOrderUnknownCount, 1);
+
+    // Dequeue re-verification + cancel pending purge: hold titan in-flight on rev A, queue rev B with expiring guard -> dropped at dequeue (0 wire send)!
+    let guardDisconnected = false;
+    void laneExec.enqueueStateStreamBundle(mkLiveReq(raw4, 110_000_000_000_000n));
+    await new Promise((r) => setTimeout(r, 5));
+    void laneExec.enqueueStateStreamBundle(
+      mkLiveReq(raw5, 112_000_000_000_000n, () => (guardDisconnected ? "stream_disconnected" : null)),
+    );
+    guardDisconnected = true;
+    const titanCountBefore = wireLog.filter((w) => w.builder === "titan").length;
+    titanGates.shift()!();
+    await laneExec.flushDeliveries();
+    assert.equal(
+      wireLog.filter((w) => w.builder === "titan").length,
+      titanCountBefore,
+      "disconnected/expired queued item must be dropped at dequeue with 0 wire sends",
+    );
+    assert.ok(laneExec.dequeueDroppedCount >= 1);
+
+    // Cancel sends the EXACT SAME RFC-4122 wireUuid as eth_sendBundle!
+    const expectedWire600 = encodeBuilderWireReplacementUuid("state-stream:bombora:600", "state-stream");
+    assert.equal(bomboraSends[0]!.wireUuid, expectedWire600);
+    await laneExec.cancelStateStreamBundle("state-stream:bombora:600");
+    assert.deepEqual(
+      cancelWireLog.map((c) => `${c.builder}:${c.wireUuid}`),
+      [`bombora:${expectedWire600}`, `titan:${expectedWire600}`],
+    );
+
+    // 4. Unauthorized live safety: missing SEARCHER_BACKRUN_ALLOW_LIVE=1 refuses startup before opening WS (0 signatures, 0 sends)
+    let wsOpened = 0;
+    await assert.rejects(
+      () =>
+        startBuilderStateStreamTrigger({
+          runtime: {} as never,
+          provider: {} as never,
+          rpcUrl: "http://127.0.0.1:8545",
+          executorAddress: EXECUTOR,
+          ownerAddress: wallet.address,
+          signerPrivateKey: wallet.privateKey,
+          dryRun: false,
+          env: {
+            SEARCHER_BUILDER_STATE_STREAM_LIVE: "1",
+            SEARCHER_LIVE_SESSION_PATH: permitPath,
+            SEARCHER_LIVE_SESSION_ID: "commit3-lane-run",
+            // SEARCHER_BACKRUN_ALLOW_LIVE intentionally omitted!
+          },
+          webSocketFactory: () => {
+            wsOpened++;
+            throw new Error("must not open WS");
+          },
+        }),
+      /requires SEARCHER_BACKRUN_ALLOW_LIVE=1/,
+    );
+    assert.equal(wsOpened, 0);
+  } finally {
+    if (prevPath === undefined) delete process.env.SEARCHER_LIVE_SESSION_PATH;
+    else process.env.SEARCHER_LIVE_SESSION_PATH = prevPath;
+    if (prevId === undefined) delete process.env.SEARCHER_LIVE_SESSION_ID;
+    else process.env.SEARCHER_LIVE_SESSION_ID = prevId;
+    rmSync(permitDir, { recursive: true, force: true });
   }
 });

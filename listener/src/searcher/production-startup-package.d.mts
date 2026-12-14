@@ -26,6 +26,44 @@ export declare const PRODUCTION_FORMAL_RUNTIME_BUDGET_MS: number;
 export declare const PRODUCTION_IDLE_PROGRESS_BUDGET_MS: number;
 export declare const PRODUCTION_SQL_RUNTIME_INPUT_FILES: readonly string[];
 export declare const PRODUCTION_SQL_CLAIM_RUNTIME_INPUT_FILES: readonly string[];
+export declare const PRODUCTION_LIVE_STRATEGIES: readonly [
+  "blockscan",
+  "backrun",
+  "public-mempool",
+  "backrun-all",
+  "state-stream",
+  "backrun-pamm",
+];
+export declare const PRODUCTION_PAMM_OVERLAY_MODES: readonly ["off", "shadow", "live"];
+export declare const PRODUCTION_LIVE_STRATEGY_MATRIX: Readonly<
+  Record<
+    (typeof PRODUCTION_LIVE_STRATEGIES)[number],
+    {
+      readonly permitMode: "standalone" | "backrun";
+      readonly backrunTrigger: string;
+      readonly requiresMevBlockerKey: boolean;
+      readonly independentStateStream: boolean;
+      readonly allowsPublicPammOverlay: boolean;
+    }
+  >
+>;
+export function permitModeForLiveStrategy(strategy?: string): "standalone" | "backrun";
+export function strategyRequiresMevBlockerKey(strategy?: string): boolean;
+export function resolveStrategyPammOverlayMode(
+  strategy?: string,
+  requestedMode?: string,
+): "off" | "shadow" | "live";
+export function stripInheritedBackrunLiveAuthEnv(
+  record: Readonly<Record<string, string | undefined>>,
+): Record<string, string | undefined>;
+export function buildStrategyLiveBackrunEnv(
+  strategy: string,
+  runDir: string,
+  options?: {
+    readonly pammOverlayMode?: string;
+    readonly includeOffTrigger?: boolean;
+  },
+): Record<string, string>;
 
 export declare const PRODUCTION_STARTUP_PIPELINE_SETTINGS: Readonly<Record<string, string>>;
 

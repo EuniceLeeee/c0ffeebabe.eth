@@ -139,12 +139,18 @@ test('sql-live-policy imports production-startup-package directly and enforces b
   assert.equal(parseArguments(['--check','--blocks','500','--catchup-source','rpc','--profit-mode','positive-ev','--resume-prices','0']).blocks, 500);
   assert.equal(parseArguments(['--check','--resume-prices','1']).resumePrices, '1');
   assert.equal(parseArguments(['--check','--strategy','backrun']).strategy, 'backrun');
+  assert.equal(parseArguments(['--check','--strategy','state-stream']).strategy, 'state-stream');
+  assert.equal(parseArguments(['--check','--strategy','backrun-pamm','--pamm-overlay','shadow']).pammOverlay, 'shadow');
   assert.equal(parseArguments(['--broadcast','--blocks','500','--strategy','blockscan']).strategy, 'blockscan');
-  for(const x of [['--blocks','0'],['--blocks','3001'],['--resume-prices','2'],['--profit-mode','positive-gross-profit'],['--catchup-source','bigquery'],['--release-sha256','bad'],['--strategy','ofa'],['--status','--strategy','backrun']]){
+  for(const x of [['--blocks','0'],['--blocks','3001'],['--resume-prices','2'],['--profit-mode','positive-gross-profit'],['--catchup-source','bigquery'],['--release-sha256','bad'],['--strategy','ofa'],['--status','--strategy','backrun'],['--check','--strategy','state-stream','--pamm-overlay','live']]){
     assert.throws(()=>parseArguments(x));
   }
   const backrunWin = new RunWindow({runId:'backrun-fixture',profile,blocks:100,balance:2_000_000_000_000_000n,now:start,profitMode:PROFIT_MODE,ready,pin,strategy:'backrun'});
+  const streamWin = new RunWindow({runId:'stream-fixture',profile,blocks:100,balance:2_000_000_000_000_000n,now:start,profitMode:PROFIT_MODE,ready,pin,strategy:'state-stream'});
+  const pammWin = new RunWindow({runId:'pamm-fixture',profile,blocks:100,balance:2_000_000_000_000_000n,now:start,profitMode:PROFIT_MODE,ready,pin,strategy:'backrun-pamm'});
   assert.equal(backrunWin.permit.mode, 'backrun');
+  assert.equal(streamWin.permit.mode, 'backrun');
+  assert.equal(pammWin.permit.mode, 'backrun');
   assert.equal(create().permit.mode, 'standalone');
   assert.equal(EXECUTOR, PRODUCTION_BOTVM_ADDRESS.toLowerCase());
   assert.equal(CODE, PRODUCTION_BOTVM_CODE_HASH.toLowerCase());
