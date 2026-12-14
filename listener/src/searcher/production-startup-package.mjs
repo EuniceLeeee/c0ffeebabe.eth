@@ -797,38 +797,48 @@ export function inspectLiveContinuationJournal(continuationDir, handoffTable = n
   );
   const baselinePath = join(continuationDir, baselineFile);
   assert(existsSync(baselinePath), `missing continuation baseline: ${baselineFile}`);
-  const baselineBytes = readFileSync(baselinePath);
-  assert(
-    baselineBytes.length > 65 &&
-      baselineBytes[64] === 10 &&
-      baselineBytes.subarray(0, 64).toString("utf8") === ptr.baseline.digest,
-    `continuation baseline digest mismatch: ${baselineFile}`,
-  );
-  let baseline = decodeContinuationEnvelope(baselinePath, true);
-  if (ptr.baseline.historical) {
-    const histFile = ptr.baseline.historical.file;
+  let baselineBlock;
+  let baselineSourceHash;
+  let baselineGeneration;
+  let rawNumber;
+  let rawHash;
+  {
+    const baselineBytes = readFileSync(baselinePath);
     assert(
-      typeof histFile === "string" && /^[a-zA-Z0-9.-]+$/.test(histFile),
-      "invalid historical continuation baseline filename",
+      baselineBytes.length > 65 &&
+        baselineBytes[64] === 10 &&
+        baselineBytes.subarray(0, 64).toString("utf8") === ptr.baseline.digest,
+      `continuation baseline digest mismatch: ${baselineFile}`,
     );
-    const histPath = join(continuationDir, histFile);
-    assert(existsSync(histPath), `missing historical continuation baseline: ${histFile}`);
-    const histBytes = readFileSync(histPath);
-    assert.equal(
-      createHash("sha256").update(histBytes).digest("hex"),
-      ptr.baseline.historical.digest,
-      "historical continuation baseline checksum mismatch",
+    let baseline = decodeContinuationEnvelope(baselinePath, true);
+    if (ptr.baseline.historical) {
+      const histFile = ptr.baseline.historical.file;
+      assert(
+        typeof histFile === "string" && /^[a-zA-Z0-9.-]+$/.test(histFile),
+        "invalid historical continuation baseline filename",
+      );
+      const histPath = join(continuationDir, histFile);
+      assert(existsSync(histPath), `missing historical continuation baseline: ${histFile}`);
+      const histBytes = readFileSync(histPath);
+      assert.equal(
+        createHash("sha256").update(histBytes).digest("hex"),
+        ptr.baseline.historical.digest,
+        "historical continuation baseline checksum mismatch",
+      );
+      const histObj = deserialize(histBytes);
+      assert(histObj?.version === 1 && baseline?.version === 1, "historical baseline version mismatch");
+      baseline = { ...baseline, pricing: histObj.pricing };
+    }
+    assert(
+      baseline?.version === 1 && baseline.identity === expectedIdentity,
+      "continuation baseline identity mismatch",
     );
-    const histObj = deserialize(histBytes);
-    assert(histObj?.version === 1 && baseline?.version === 1, "historical baseline version mismatch");
-    baseline = { ...baseline, pricing: histObj.pricing };
+    rawNumber = baseline.pricing?.raw?.sourceBlock;
+    rawHash = baseline.pricing?.raw?.sourceBlockHash?.toLowerCase();
+    baselineBlock = baseline.pricing?.pricing?.sourceBlock;
+    baselineSourceHash = baseline.pricing?.pricing?.sourceBlockHash?.toLowerCase();
+    baselineGeneration = baseline.pricing?.pricing?.generation;
   }
-  assert(
-    baseline?.version === 1 && baseline.identity === expectedIdentity,
-    "continuation baseline identity mismatch",
-  );
-  const rawNumber = baseline.pricing?.raw?.sourceBlock;
-  const rawHash = baseline.pricing?.raw?.sourceBlockHash?.toLowerCase();
   assert(
     Number.isSafeInteger(rawNumber) && rawNumber > 0 && typeof rawHash === "string" && /^0x[a-f0-9]{64}$/.test(rawHash),
     "invalid continuation baseline raw source",
@@ -857,13 +867,15 @@ export function inspectLiveContinuationJournal(continuationDir, handoffTable = n
     );
     const deltaPath = join(continuationDir, head.file);
     assert(existsSync(deltaPath), `missing continuation delta: ${head.file}`);
-    const deltaBytes = readFileSync(deltaPath);
-    assert(
-      deltaBytes.length > 65 &&
-        deltaBytes[64] === 10 &&
-        deltaBytes.subarray(0, 64).toString("utf8") === head.digest,
-      `continuation delta digest mismatch: ${head.file}`,
-    );
+    {
+      const deltaBytes = readFileSync(deltaPath);
+      assert(
+        deltaBytes.length > 65 &&
+          deltaBytes[64] === 10 &&
+          deltaBytes.subarray(0, 64).toString("utf8") === head.digest,
+        `continuation delta digest mismatch: ${head.file}`,
+      );
+    }
     const rec = decodeContinuationEnvelope(deltaPath, true);
     assert(
       rec?.version === 2 &&
@@ -887,13 +899,12 @@ export function inspectLiveContinuationJournal(continuationDir, handoffTable = n
     head = rec.previous;
   }
 
-  const baselineBlock = baseline.pricing?.pricing?.sourceBlock;
   const tip =
     ptr.head === null
       ? {
           number: baselineBlock,
-          hash: baseline.pricing?.pricing?.sourceBlockHash?.toLowerCase(),
-          generation: baseline.pricing?.pricing?.generation,
+          hash: baselineSourceHash,
+          generation: baselineGeneration,
         }
       : {
           number: tipDeltaSource?.number,
@@ -1333,24 +1344,52 @@ export function seedBindingsCacheFromContinuation(continuationDir, destBindingsC
     }
   };
 
-  const baseline = decodeContinuationEnvelope(baselinePath);
-  const baseRows = baseline?.pricing?.pricing?.effectiveMids?.rows;
-  if (baseRows && typeof baseRows[Symbol.iterator] === "function") {
-    for (const [edgeId, row] of baseRows) recordRow(edgeId, row);
-  }
-
-  const chain = [];
+  // Walk delta chain newest-to-oldest WITHOUT retaining full delta envelopes in an array
+  // (retaining hundreds of full decoded delta envelopes alongside baseline exceeds default 2 GiB V8 heap).
+  const latestDeltaProgramKeyByEdge = new Map();
   let head = pointer.head;
   while (head && typeof head.file === "string") {
     const deltaPath = join(continuationDir, head.file);
     if (!existsSync(deltaPath)) break;
     const rec = decodeContinuationEnvelope(deltaPath);
-    chain.push(rec);
+    const updates = rec?.delta?.effective?.updates;
+    if (Array.isArray(updates)) {
+      for (let i = updates.length - 1; i >= 0; i--) {
+        const item = updates[i];
+        if (!Array.isArray(item) || item.length < 2) continue;
+        const edgeId = item[0];
+        if (typeof edgeId !== "string" || latestDeltaProgramKeyByEdge.has(edgeId)) continue;
+        const v = item[1]?.executionVerification?.variantId;
+        if (typeof v === "string" && v.startsWith("sql-source-template:v1:")) {
+          latestDeltaProgramKeyByEdge.set(
+            edgeId,
+            `parameters:${v.slice("sql-source-template:v1:".length)}`,
+          );
+        }
+      }
+    }
     head = rec?.previous ?? null;
   }
-  for (const rec of chain.reverse()) {
-    for (const item of rec?.delta?.effective?.updates ?? []) {
-      if (Array.isArray(item) && item.length >= 2) recordRow(item[0], item[1]);
+
+  {
+    const baseline = decodeContinuationEnvelope(baselinePath);
+    const baseRows = baseline?.pricing?.pricing?.effectiveMids?.rows;
+    if (baseRows && typeof baseRows[Symbol.iterator] === "function") {
+      for (const [edgeId, row] of baseRows) {
+        if (!latestDeltaProgramKeyByEdge.has(edgeId)) {
+          recordRow(edgeId, row);
+        }
+      }
+    }
+  }
+
+  for (const [edgeId, programKey] of latestDeltaProgramKeyByEdge) {
+    const prev = merged.get(edgeId);
+    if (!prev || prev.programKey !== programKey) {
+      merged.set(
+        edgeId,
+        prev?.programId !== undefined ? { programKey, programId: prev.programId } : { programKey },
+      );
     }
   }
 

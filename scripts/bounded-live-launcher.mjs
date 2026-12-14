@@ -795,7 +795,7 @@ async function start(options, profile, release) {
         // this service for buffers, native allocations and simulator children.
         '--property=MemoryMax=13G', '--property=MemorySwapMax=0', '--property=OOMScoreAdjust=-900',
         '--property=LoadCredential=owner:' + credential,
-        profile.node, join(profile.release, 'bounded-live-launcher.mjs'), '--supervise', '--profile', options.profile, '--run', run],
+        profile.node, '--max-old-space-size=4096', join(profile.release, 'bounded-live-launcher.mjs'), '--supervise', '--profile', options.profile, '--run', run],
         { encoding: 'utf8', timeout: 15000 });
       assert.equal(result.status, 0, 'supervisor did not start');
       console.log(JSON.stringify({
@@ -885,16 +885,17 @@ async function supervise(options, profile, release) {
     if (isSql) {
       if (resumePrices === '1') {
         assert.equal(release.priceSource, 'shared-live-journal', 'resumed continuation requires shared-live-journal');
-        const journal = inspectLiveContinuationJournal(config.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR, null);
-        assert.equal(journal.status, 'ready', 'shared live continuation journal is not ready; pass --fresh-prices');
-        seedBindingsCacheFromContinuation(
-          config.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR,
-          config.SEARCHER_PROGRAM_BINDINGS_CACHE_FILE,
-        );
       } else if (release.priceSource === 'native-fresh') {
         assert(!existsSync(config.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR), 'new run must have an empty price journal');
       }
       check = await inspector(profile, release, resumePrices);
+      if (resumePrices === '1') {
+        assert.equal(check.journal?.status, 'ready', 'shared live continuation journal is not ready; pass --fresh-prices');
+        seedBindingsCacheFromContinuation(
+          config.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR,
+          config.SEARCHER_PROGRAM_BINDINGS_CACHE_FILE,
+        );
+      }
       record('sql-intake', {
         path: config.SEARCHER_SQL_LIVE_INPUT_PATH,
         sha256: config.SEARCHER_SQL_LIVE_INPUT_SHA256,
