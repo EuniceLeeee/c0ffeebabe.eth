@@ -53,13 +53,32 @@ export const DEFAULT_BUILDER_ENDPOINTS: readonly BuilderEndpoint[] = Object.free
   Object.freeze({ name: "eureka", url: "https://rpc.eurekabuilder.xyz", authSigner: false, supportsCancel: false }),
 ]);
 
-/** Default PropAMM-capable builder subset for 1-tx atomic `builder-state-stream` bundles. */
+/** Regional Titan EU builder endpoint holding EU-only PropAMM makers (`disable_cross_region_sharing = true`, e.g. Goliath / Kaliber / Jolt). */
+export const TITAN_EU_BUILDER_ENDPOINT: BuilderEndpoint = Object.freeze({
+  name: "titan-eu",
+  url: "https://eu.rpc.titanbuilder.xyz",
+  endpointId: "titan-eu",
+  authSigner: false,
+  supportsCancel: true,
+});
+
+export const ALL_KNOWN_BUILDER_ENDPOINTS: readonly BuilderEndpoint[] = Object.freeze([
+  ...DEFAULT_BUILDER_ENDPOINTS,
+  TITAN_EU_BUILDER_ENDPOINT,
+]);
+
+/** Default PropAMM-capable builder subset for 1-tx atomic `builder-state-stream` bundles (US / Bombora stream). */
 export const DEFAULT_STATE_STREAM_BUILDER_NAMES: readonly string[] = Object.freeze([
   "bombora",
   "titan",
   "buildernet",
   "quasar",
   "eureka",
+]);
+
+/** Direct target builder for the regional `titan-eu` PropAMM state stream (`eu.data.titanbuilder.xyz` -> `eu.rpc.titanbuilder.xyz`). */
+export const DEFAULT_TITAN_EU_STREAM_BUILDER_NAMES: readonly string[] = Object.freeze([
+  "titan-eu",
 ]);
 
 const BUILDERS: BuilderEndpoint[] = [...DEFAULT_BUILDER_ENDPOINTS];
@@ -151,7 +170,9 @@ export async function submitBundle(params: {
     return {
       builder: BUILDERS[i].name,
       accepted: false,
-      ...(BUILDERS[i].name === "titan" ? { receiptStatus: "unconfirmed" as const } : {}),
+      ...(BUILDERS[i].name === "titan" || BUILDERS[i].name === "titan-eu"
+        ? { receiptStatus: "unconfirmed" as const }
+        : {}),
       backrunTxHash,
       error: r.reason?.message ?? String(r.reason),
     };
@@ -369,7 +390,9 @@ export async function submitStandaloneBundle(params: {
     return {
       builder: BUILDERS[i].name,
       accepted: false,
-      ...(BUILDERS[i].name === "titan" ? { receiptStatus: "unconfirmed" as const } : {}),
+      ...(BUILDERS[i].name === "titan" || BUILDERS[i].name === "titan-eu"
+        ? { receiptStatus: "unconfirmed" as const }
+        : {}),
       backrunTxHash,
       error: r.reason?.message ?? String(r.reason),
     };
@@ -607,7 +630,7 @@ export async function sendBundleToBuilder(
     },
   });
 
-  if (builder.name === "titan") {
+  if (builder.name === "titan" || builder.name === "titan-eu") {
     return { builder: builder.name, ...classifyTitanSubmissionReceipt(res, 1) };
   }
 

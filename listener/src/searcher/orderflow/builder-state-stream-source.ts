@@ -7,15 +7,22 @@ import {
 import { scrubBackrunSecrets } from "../backrun/types.js";
 
 export const DEFAULT_BUILDER_STATE_STREAM_URL = "wss://us-rpc.bombora.build/ws/pamm_quote_stream_v2";
+export const DEFAULT_TITAN_EU_STATE_STREAM_URL = "wss://eu.data.titanbuilder.xyz/ws/pamm_quote_stream_v2";
+export const DEFAULT_DUAL_BUILDER_STATE_STREAM_URLS: readonly string[] = Object.freeze([
+  DEFAULT_BUILDER_STATE_STREAM_URL,
+  DEFAULT_TITAN_EU_STATE_STREAM_URL,
+]);
 /**
  * Calibrated per-venue local safety ceiling (1,500ms):
- * Bombora enforces 400ms maker keepalive server-side and pushes authoritative `maker: null`
+ * Bombora/Titan enforce 400ms maker keepalive server-side and push authoritative `maker: null`
  * withdrawals, while active unchanged makers tick every 100-301ms. 1,500ms tolerates minor
  * network jitter without keeping multi-second ghost quotes.
  */
 export const DEFAULT_STATE_STREAM_VENUE_TTL_MS = 1_500;
 /** Official Bombora PropAMM taker block coinbase (`feeRecipient`) per Bombora docs. */
 export const DEFAULT_BOMBORA_FEE_RECIPIENT = "0x85c2e985a4fb5c3ff25ee27ee424abd851e4cb33";
+/** Official Titan Builder block coinbase (`titanbuilder.eth`) per https://docs.titanbuilder.xyz/general.md. */
+export const DEFAULT_TITAN_FEE_RECIPIENT = "0x4838b106fce9647bdf1e7877bf73ce8b0bad5f97";
 const MAX_VENUE_CLOCK_SKEW_MS = 250;
 
 const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
@@ -86,8 +93,10 @@ export interface BuilderStateStreamSourceOptions {
   readonly streamName?: string;
   /** Per-venue local safety expiration ceiling in milliseconds (default 1,500 ms). */
   readonly venueTtlMs?: number;
-  /** Optional builder coinbase `feeRecipient` for simulation (defaults to Bombora coinbase for bombora stream; `null` disables). */
+  /** Optional builder coinbase `feeRecipient` for simulation (defaults to Bombora/Titan coinbase by stream; `null` disables). */
   readonly feeRecipient?: string | null;
+  /** Optional HTTP handshake headers for permissioned WS feeds (e.g. `{ Authorization: "<key>" }`). */
+  readonly wsHeaders?: Readonly<Record<string, string>>;
   /** When true, rejects any venue entry lacking a valid 20-byte `quoteAddress` or positive `blockNumber`. */
   readonly strictWireProtocol?: boolean;
   /** Addresses that external stateDiff overrides must never touch (e.g. executor, owner). */
@@ -249,11 +258,16 @@ function normalizeTimestampComparableNs(raw: unknown): bigint | null {
   return null;
 }
 
-function deriveStreamName(wsUrl: string): string {
+export function deriveStreamName(wsUrl: string): string {
   try {
     const host = new URL(wsUrl).hostname.toLowerCase();
     if (host.includes("bombora")) return "bombora";
-    if (host.includes("titan")) return "titan";
+    if (host.includes("titan")) {
+      if (host === "eu.data.titanbuilder.xyz" || host.startsWith("eu.")) return "titan-eu";
+      if (host === "us.data.titanbuilder.xyz" || host.startsWith("us.")) return "titan-us";
+      if (host === "ap.data.titanbuilder.xyz" || host.startsWith("ap.")) return "titan-ap";
+      return "titan";
+    }
     if (host.includes("buildernet")) return "buildernet";
     if (host.includes("quasar")) return "quasar";
     if (host.includes("eureka")) return "eureka";
@@ -372,18 +386,35 @@ export class BuilderStateStreamSource {
       this.feeRecipient = f;
     } else if (this.streamName === "bombora") {
       this.feeRecipient = DEFAULT_BOMBORA_FEE_RECIPIENT;
+    } else if (this.streamName === "titan" || this.streamName.startsWith("titan-")) {
+      this.feeRecipient = DEFAULT_TITAN_FEE_RECIPIENT;
     }
     this.protectedAddresses = Object.freeze((opts.protectedAddresses ?? []).map((a) => a.toLowerCase()));
     this.reconnectBaseMs = opts.reconnectBaseMs ?? 500;
     this.reconnectMaxMs = opts.reconnectMaxMs ?? 15_000;
     this.watchdogTimeoutMs = opts.watchdogTimeoutMs ?? 30_000;
+    const wsHeaders =
+      opts.wsHeaders && Object.keys(opts.wsHeaders).length > 0 ? { ...opts.wsHeaders } : undefined;
     this.wsFactory =
       opts.webSocketFactory ??
-      ((url: string) => new WebSocket(url) as unknown as BuilderStateStreamWebSocketLike);
+      ((url: string) =>
+        (wsHeaders
+          ? new (WebSocket as unknown as new (u: string, init?: unknown) => BuilderStateStreamWebSocketLike)(
+              url,
+              { headers: wsHeaders },
+            )
+          : (new WebSocket(url) as unknown as BuilderStateStreamWebSocketLike)));
   }
 
   private log(level: "info" | "warn" | "error", msg: string): void {
-    const clean = scrubBackrunSecrets(msg, { rpcUrl: this.wsUrl });
+    let clean = scrubBackrunSecrets(msg, { rpcUrl: this.wsUrl });
+    if (this.opts.wsHeaders) {
+      for (const secretVal of Object.values(this.opts.wsHeaders)) {
+        if (secretVal && secretVal.length >= 4) {
+          clean = clean.replaceAll(secretVal, "[WS_HEADER_REDACTED]");
+        }
+      }
+    }
     if (this.opts.onLog) {
       this.opts.onLog(level, clean);
       return;

@@ -8,6 +8,7 @@ import type { BuilderEvidenceSink } from "../../shared/builder-observations.js";
 import { resolveProfitMode } from "../../shared/profit-mode.js";
 import {
   DEFAULT_STATE_STREAM_BUILDER_NAMES,
+  DEFAULT_TITAN_EU_STREAM_BUILDER_NAMES,
   type BuilderEndpoint,
 } from "../../submitter.js";
 import { scrubBackrunSecrets, type BackrunBlockHeader } from "../backrun/types.js";
@@ -20,11 +21,15 @@ import {
   BuilderBundleExecutor,
   DEFAULT_PROPAMM_BUILDER_HTTP_TIMEOUT_MS,
   resolveConfiguredBuilderEndpoints,
+  type BuilderBundleTransport,
 } from "../execution/builder-bundle-channel.js";
 import {
   BuilderStateStreamSource,
   DEFAULT_BUILDER_STATE_STREAM_URL,
+  DEFAULT_DUAL_BUILDER_STATE_STREAM_URLS,
   DEFAULT_STATE_STREAM_VENUE_TTL_MS,
+  DEFAULT_TITAN_EU_STATE_STREAM_URL,
+  deriveStreamName,
   type BuilderStateStreamSnapshot,
   type BuilderStateStreamWebSocketLike,
 } from "../orderflow/builder-state-stream-source.js";
@@ -41,10 +46,22 @@ type LiveBlockScanRuntime = Awaited<ReturnType<typeof assembleLiveBlockScanRunti
 
 export const DEFAULT_STATE_STREAM_EVAL_TIMEOUT_MS = 260;
 export const DEFAULT_STATE_STREAM_MAX_PROBE_EDGES = 60;
+export const DEFAULT_TITAN_EU_STATE_STREAM_HTTP_TIMEOUT_MS = 400;
+
+export interface BuilderStateStreamInstanceConfig {
+  readonly streamName: string;
+  readonly wsUrl: string;
+  readonly builders: readonly BuilderEndpoint[];
+  readonly httpTimeoutMs: number;
+  readonly feeRecipient?: string | null;
+  readonly wsHeaders?: Readonly<Record<string, string>>;
+}
 
 export interface BuilderStateStreamTriggerEnvSettings {
   readonly wsUrl: string;
+  readonly wsUrls: readonly string[];
   readonly builders: readonly BuilderEndpoint[];
+  readonly streams: readonly BuilderStateStreamInstanceConfig[];
   readonly liveRequested: boolean;
   readonly evalTimeoutMs: number;
   readonly httpTimeoutMs: number;
@@ -77,24 +94,71 @@ function nonNegativeInt(raw: string | undefined, fallback: number): number {
   return n;
 }
 
+function parseConfiguredStateStreamWsUrls(env: NodeJS.ProcessEnv): readonly string[] {
+  const rawList =
+    env.SEARCHER_BUILDER_STATE_STREAM_URLS?.trim() ||
+    env.SEARCHER_BUILDER_STATE_STREAM_URL?.trim();
+  if (!rawList) {
+    return DEFAULT_DUAL_BUILDER_STATE_STREAM_URLS;
+  }
+  const tokens = rawList
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (tokens.length === 0) {
+    return DEFAULT_DUAL_BUILDER_STATE_STREAM_URLS;
+  }
+  const resolved: string[] = [];
+  const seenLower = new Set<string>();
+  for (const tok of tokens) {
+    const lower = tok.toLowerCase();
+    const url =
+      lower === "bombora"
+        ? DEFAULT_BUILDER_STATE_STREAM_URL
+        : lower === "titan-eu"
+          ? DEFAULT_TITAN_EU_STATE_STREAM_URL
+          : tok;
+    if (!/^wss?:\/\//i.test(url)) {
+      throw new Error(`invalid state-stream WebSocket URL (expected ws:// or wss://): ${tok}`);
+    }
+    const normKey = url.toLowerCase();
+    if (seenLower.has(normKey)) {
+      throw new Error(`duplicate state-stream WebSocket URL: ${url}`);
+    }
+    seenLower.add(normKey);
+    resolved.push(url);
+  }
+  return Object.freeze(resolved);
+}
+
 export function parseBuilderStateStreamTriggerEnv(input: {
   readonly env: NodeJS.ProcessEnv;
   readonly cwd?: string;
 }): BuilderStateStreamTriggerEnvSettings {
   const { env } = input;
-  const wsUrl = env.SEARCHER_BUILDER_STATE_STREAM_URL?.trim() || DEFAULT_BUILDER_STATE_STREAM_URL;
+  const wsUrls = parseConfiguredStateStreamWsUrls(env);
+  const wsUrl = wsUrls[0]!;
   const buildersRaw = env.SEARCHER_STATE_STREAM_BUILDERS?.trim();
   const builders = resolveConfiguredBuilderEndpoints(
     buildersRaw ? buildersRaw : DEFAULT_STATE_STREAM_BUILDER_NAMES,
+  );
+  const titanEuBuildersRaw = env.SEARCHER_STATE_STREAM_TITAN_EU_BUILDERS?.trim();
+  const titanEuBuilders = resolveConfiguredBuilderEndpoints(
+    titanEuBuildersRaw ? titanEuBuildersRaw : DEFAULT_TITAN_EU_STREAM_BUILDER_NAMES,
   );
   const liveRequested = env.SEARCHER_BUILDER_STATE_STREAM_LIVE === "1";
   const evalTimeoutMs = positiveInt(
     env.SEARCHER_STATE_STREAM_EVAL_TIMEOUT_MS,
     DEFAULT_STATE_STREAM_EVAL_TIMEOUT_MS,
   );
+  const explicitHttpTimeout = env.SEARCHER_STATE_STREAM_HTTP_TIMEOUT_MS?.trim();
   const httpTimeoutMs = positiveInt(
-    env.SEARCHER_STATE_STREAM_HTTP_TIMEOUT_MS,
+    explicitHttpTimeout,
     DEFAULT_PROPAMM_BUILDER_HTTP_TIMEOUT_MS,
+  );
+  const titanEuHttpTimeoutMs = positiveInt(
+    env.SEARCHER_STATE_STREAM_TITAN_EU_HTTP_TIMEOUT_MS?.trim() || explicitHttpTimeout,
+    DEFAULT_TITAN_EU_STATE_STREAM_HTTP_TIMEOUT_MS,
   );
   const venueTtlMs = positiveInt(env.SEARCHER_STATE_STREAM_VENUE_TTL_MS, DEFAULT_STATE_STREAM_VENUE_TTL_MS);
   const maxProbeEdges = positiveInt(
@@ -112,6 +176,30 @@ export function parseBuilderStateStreamTriggerEnv(input: {
         ? null
         : feeRecipientRaw.toLowerCase();
 
+  const bomboraApiKey = env.SEARCHER_BOMBORA_STATE_STREAM_API_KEY?.trim();
+  const titanApiKey = env.SEARCHER_TITAN_STATE_STREAM_API_KEY?.trim();
+
+  const usedStreamNames = new Set<string>();
+  const streams: BuilderStateStreamInstanceConfig[] = wsUrls.map((itemUrl) => {
+    const baseName = deriveStreamName(itemUrl);
+    let streamName = baseName;
+    let suffix = 2;
+    while (usedStreamNames.has(streamName)) {
+      streamName = `${baseName}-${suffix++}`;
+    }
+    usedStreamNames.add(streamName);
+    const isTitanEu = streamName === "titan-eu" || baseName === "titan-eu";
+    const apiKey = baseName === "bombora" ? bomboraApiKey : baseName.startsWith("titan") ? titanApiKey : undefined;
+    return Object.freeze({
+      streamName,
+      wsUrl: itemUrl,
+      builders: isTitanEu ? titanEuBuilders : builders,
+      httpTimeoutMs: isTitanEu ? titanEuHttpTimeoutMs : httpTimeoutMs,
+      ...(feeRecipient !== undefined ? { feeRecipient } : {}),
+      ...(apiKey ? { wsHeaders: Object.freeze({ Authorization: apiKey }) } : {}),
+    });
+  });
+
   const cwd = input.cwd ?? process.cwd();
   const explicitShadow = env.SEARCHER_STATE_STREAM_SHADOW_LOG?.trim();
   const shadowLogPath = explicitShadow
@@ -122,7 +210,9 @@ export function parseBuilderStateStreamTriggerEnv(input: {
 
   return {
     wsUrl,
+    wsUrls,
     builders,
+    streams: Object.freeze(streams),
     liveRequested,
     evalTimeoutMs,
     httpTimeoutMs,
@@ -209,7 +299,7 @@ export class LatestWinsStateStreamRunner {
       if (this.pendingSnapshot && (snapshot.targetBlock === null || this.pendingSnapshot.targetBlock === snapshot.targetBlock)) {
         this.pendingSnapshot = null;
       }
-      this.opts.victimRuntime.clearPropAmmOverlay?.();
+      this.opts.victimRuntime.clearPropAmmOverlay?.(snapshot.streamName);
       return;
     }
     if (this.inFlight) {
@@ -484,6 +574,8 @@ export async function startBuilderStateStreamTrigger(input: {
   /** Optional shared PinnedOwnerStateReader when composed in one process. */
   readonly sharedOwnerStateReader?: PinnedOwnerStateReader;
   readonly webSocketFactory?: (url: string) => BuilderStateStreamWebSocketLike;
+  /** Optional custom builder bundle transport (used by deterministic multi-stream unit tests). */
+  readonly builderTransport?: BuilderBundleTransport;
 }): Promise<MevBlockerBackrunTrigger> {
   const { env } = input;
   const settings = parseBuilderStateStreamTriggerEnv({ env });
@@ -505,12 +597,23 @@ export async function startBuilderStateStreamTrigger(input: {
     }
   }
 
-  const secrets = {
+  const primarySecrets = {
     rpcUrl: settings.wsUrl,
     ...(input.signerPrivateKey ? { privateKey: input.signerPrivateKey } : {}),
   };
-  const safe = (msg: string) =>
-    scrubBackrunSecrets(scrubBackrunSecrets(msg, { rpcUrl: input.rpcUrl }), secrets);
+  const safe = (msg: string): string => {
+    let out = scrubBackrunSecrets(msg, { rpcUrl: input.rpcUrl });
+    out = scrubBackrunSecrets(out, primarySecrets);
+    for (const s of settings.streams) {
+      out = scrubBackrunSecrets(out, { rpcUrl: s.wsUrl });
+      if (s.wsHeaders) {
+        for (const val of Object.values(s.wsHeaders)) {
+          if (val && val.length >= 4) out = out.replaceAll(val, "[WS_HEADER_REDACTED]");
+        }
+      }
+    }
+    return out;
+  };
   const log = (line: string) => console.log(`[searcher/state-stream] ${safe(line)}`);
   const ownerAddress = input.ownerAddress.toLowerCase();
   const executorAddress = input.executorAddress.toLowerCase();
@@ -553,86 +656,117 @@ export async function startBuilderStateStreamTrigger(input: {
     });
   }
 
-  const builderExecutor = new BuilderBundleExecutor({
-    bundleMode: "state-stream-atomic",
-    builders: settings.builders,
-    httpTimeoutMs: settings.httpTimeoutMs,
-    evidence: input.evidence,
-    dryRun: effectiveDryRun,
-    allowLiveSubmission: allowLive,
-    allowOurTxRevert: false,
-    minNetProfitWei: settings.minNetProfitWei,
-    stateStreamMinBidStepBps: settings.minBidStepBps,
-    stateStreamMinBidStepWei: settings.minBidStepWei,
-    profitMode,
-    shadowLogPath: settings.shadowLogPath,
-    ...(effectiveDryRun || !input.signerPrivateKey ? {} : { signerPrivateKey: input.signerPrivateKey }),
-    executorAddress: input.executorAddress,
-    redactionSecrets: secrets,
-    ...(env.SEARCHER_CREDIT_LIVE_MARKER_PATH
-      ? { creditLiveMarkerPath: env.SEARCHER_CREDIT_LIVE_MARKER_PATH }
-      : {}),
-    resolveEdgeForStandingGuard,
-    getCurrentHead: () => victimRuntime?.currentHead(),
-    getOwnerBalanceWei: async (_addr, headHash) => (await ownerStateReader.read(headHash)).balanceWei,
-    getOwnerNonce: async (_addr, headHash) => (await ownerStateReader.read(headHash)).nonce,
-    onLog: (level, msg) => {
-      const line = `[searcher/state-stream-channel] ${safe(msg)}`;
-      if (level === "error") console.error(line);
-      else if (level === "warn") console.warn(line);
-      else console.log(line);
-    },
-  });
+  // Spawn 1 strictly isolated (BuilderStateStreamSource, LatestWinsStateStreamRunner, BuilderBundleExecutor)
+  // pipeline per configured stream (e.g. Bombora US + Titan EU), sharing ONLY the canonical base graph
+  // and frozen (owner, headHash) nonce — zero cross-stream stateDiff or quote mixing!
+  interface ActiveStreamPipeline {
+    readonly config: BuilderStateStreamInstanceConfig;
+    readonly streamSource: BuilderStateStreamSource;
+    readonly runner: LatestWinsStateStreamRunner;
+    readonly builderExecutor: BuilderBundleExecutor;
+    readonly unsubscribeStream: () => void;
+    readonly unsubscribeKeepalive: () => void;
+  }
 
-  const streamSource = new BuilderStateStreamSource({
-    wsUrl: settings.wsUrl,
-    venueTtlMs: settings.venueTtlMs,
-    strictWireProtocol: true,
-    ...(settings.feeRecipient !== undefined ? { feeRecipient: settings.feeRecipient } : {}),
-    protectedAddresses: [ownerAddress, executorAddress],
-    ...(input.webSocketFactory ? { webSocketFactory: input.webSocketFactory } : {}),
-    onLog: (level, msg) => {
-      const line = `[searcher/state-stream-source] ${safe(msg)}`;
-      if (level === "error") console.error(line);
-      else if (level === "warn") console.warn(line);
-      else console.log(line);
-    },
-  });
+  const activeRuntime = victimRuntime;
+  const pipelines: ActiveStreamPipeline[] = settings.streams.map((streamCfg) => {
+    const streamSecrets = {
+      rpcUrl: streamCfg.wsUrl,
+      ...(input.signerPrivateKey ? { privateKey: input.signerPrivateKey } : {}),
+    };
+    const builderExecutor = new BuilderBundleExecutor({
+      bundleMode: "state-stream-atomic",
+      builders: streamCfg.builders,
+      httpTimeoutMs: streamCfg.httpTimeoutMs,
+      ...(input.builderTransport ? { transport: input.builderTransport } : {}),
+      evidence: input.evidence,
+      dryRun: effectiveDryRun,
+      allowLiveSubmission: allowLive,
+      allowOurTxRevert: false,
+      minNetProfitWei: settings.minNetProfitWei,
+      stateStreamMinBidStepBps: settings.minBidStepBps,
+      stateStreamMinBidStepWei: settings.minBidStepWei,
+      profitMode,
+      shadowLogPath: settings.shadowLogPath,
+      ...(effectiveDryRun || !input.signerPrivateKey ? {} : { signerPrivateKey: input.signerPrivateKey }),
+      executorAddress: input.executorAddress,
+      redactionSecrets: streamSecrets,
+      ...(env.SEARCHER_CREDIT_LIVE_MARKER_PATH
+        ? { creditLiveMarkerPath: env.SEARCHER_CREDIT_LIVE_MARKER_PATH }
+        : {}),
+      resolveEdgeForStandingGuard,
+      getCurrentHead: () => activeRuntime.currentHead(),
+      getOwnerBalanceWei: async (_addr, headHash) => (await ownerStateReader.read(headHash)).balanceWei,
+      getOwnerNonce: async (_addr, headHash) => (await ownerStateReader.read(headHash)).nonce,
+      onLog: (level, msg) => {
+        const line = `[searcher/state-stream-channel:${streamCfg.streamName}] ${safe(msg)}`;
+        if (level === "error") console.error(line);
+        else if (level === "warn") console.warn(line);
+        else console.log(line);
+      },
+    });
 
-  const runner = new LatestWinsStateStreamRunner({
-    victimRuntime,
-    evalTimeoutMs: settings.evalTimeoutMs,
-    maxProbeEdges: settings.maxProbeEdges,
-    requireTrustedMetadataForWave: !effectiveDryRun,
-    onWave: async (wave, ctx) => {
-      await builderExecutor.enqueueStateStreamWave(wave, {
-        dequeueGuard: () => {
-          if (!streamSource.isConnected()) return "stream_disconnected";
-          if (streamSource.currentConnectionEpoch() !== ctx.snapshot.connectionEpoch) {
-            return "stale_connection_epoch";
-          }
-          return ctx.checkStillValid();
-        },
-      });
-    },
-    onReport: (snap, report) => {
-      const d = report.diagnostics;
-      if (report.winningWave || (report.overlayCandidatesCount ?? 0) > 0) {
-        log(
-          `stream=${snap.streamName} seq=${snap.seq} target=${report.targetBlock} outcome=${report.outcome} ` +
-            `venues=${snap.activeVenueCount} slots=${snap.slotCount} ` +
-            `probed=${report.probedEdgesCount ?? 0} cycles=${report.overlayCandidatesCount ?? 0} ` +
-            `total=${report.timingsMs.total.toFixed(1)}ms` +
-            (d && d.bestGrossWeth > 0n ? ` bestGross=${d.bestGrossWeth} gas=${d.bestGasUsed}` : ""),
-        );
-      }
-    },
-    onLog: log,
-  });
+    const streamSource = new BuilderStateStreamSource({
+      wsUrl: streamCfg.wsUrl,
+      streamName: streamCfg.streamName,
+      venueTtlMs: settings.venueTtlMs,
+      strictWireProtocol: true,
+      ...(streamCfg.feeRecipient !== undefined ? { feeRecipient: streamCfg.feeRecipient } : {}),
+      ...(streamCfg.wsHeaders ? { wsHeaders: streamCfg.wsHeaders } : {}),
+      protectedAddresses: [ownerAddress, executorAddress],
+      ...(input.webSocketFactory ? { webSocketFactory: input.webSocketFactory } : {}),
+      onLog: (level, msg) => {
+        const line = `[searcher/state-stream-source:${streamCfg.streamName}] ${safe(msg)}`;
+        if (level === "error") console.error(line);
+        else if (level === "warn") console.warn(line);
+        else console.log(line);
+      },
+    });
 
-  const unsubscribeStream = streamSource.onSnapshot((snap) => runner.enqueue(snap));
-  const unsubscribeKeepalive = streamSource.onKeepalive((ev) => {
-    victimRuntime?.applyPropAmmKeepalive(ev);
+    const runner = new LatestWinsStateStreamRunner({
+      victimRuntime: activeRuntime,
+      evalTimeoutMs: settings.evalTimeoutMs,
+      maxProbeEdges: settings.maxProbeEdges,
+      requireTrustedMetadataForWave: !effectiveDryRun,
+      onWave: async (wave, ctx) => {
+        await builderExecutor.enqueueStateStreamWave(wave, {
+          dequeueGuard: () => {
+            if (!streamSource.isConnected()) return "stream_disconnected";
+            if (streamSource.currentConnectionEpoch() !== ctx.snapshot.connectionEpoch) {
+              return "stale_connection_epoch";
+            }
+            return ctx.checkStillValid();
+          },
+        });
+      },
+      onReport: (snap, report) => {
+        const d = report.diagnostics;
+        if (report.winningWave || (report.overlayCandidatesCount ?? 0) > 0) {
+          log(
+            `stream=${snap.streamName} seq=${snap.seq} target=${report.targetBlock} outcome=${report.outcome} ` +
+              `venues=${snap.activeVenueCount} slots=${snap.slotCount} ` +
+              `probed=${report.probedEdgesCount ?? 0} cycles=${report.overlayCandidatesCount ?? 0} ` +
+              `total=${report.timingsMs.total.toFixed(1)}ms` +
+              (d && d.bestGrossWeth > 0n ? ` bestGross=${d.bestGrossWeth} gas=${d.bestGasUsed}` : ""),
+          );
+        }
+      },
+      onLog: (msg) => log(`[${streamCfg.streamName}] ${msg}`),
+    });
+
+    const unsubscribeStream = streamSource.onSnapshot((snap) => runner.enqueue(snap));
+    const unsubscribeKeepalive = streamSource.onKeepalive((ev) => {
+      activeRuntime.applyPropAmmKeepalive(ev);
+    });
+
+    return {
+      config: streamCfg,
+      streamSource,
+      runner,
+      builderExecutor,
+      unsubscribeStream,
+      unsubscribeKeepalive,
+    };
   });
 
   const initialHead = await victimRuntime.ready();
@@ -673,9 +807,11 @@ export async function startBuilderStateStreamTrigger(input: {
     if (headNumber === lastHeadNumber && hashLower === lastHeadHash) return;
     lastHeadNumber = headNumber;
     lastHeadHash = hashLower;
-    streamSource.onCanonicalHeadAdvanced(headNumber);
-    void builderExecutor.cancelExpiredBundles(headNumber, hashLower).catch(() => {});
-    runner.notifyCanonicalHeadReady();
+    for (const p of pipelines) {
+      p.streamSource.onCanonicalHeadAdvanced(headNumber);
+      void p.builderExecutor.cancelExpiredBundles(headNumber, hashLower).catch(() => {});
+      p.runner.notifyCanonicalHeadReady();
+    }
   };
   const unsubscribeHeadResolved = victimRuntime.onHeadResolved((head) => {
     onCanonicalHeadTransition(head.number, head.hash);
@@ -687,6 +823,7 @@ export async function startBuilderStateStreamTrigger(input: {
   }, 500);
   headTimer.unref?.();
 
+  const primary = pipelines[0]!;
   const metrics = (): Record<string, unknown> => ({
     mode: "builder-state-stream",
     effectiveDryRun,
@@ -694,25 +831,46 @@ export async function startBuilderStateStreamTrigger(input: {
     overlayBlock: victimRuntime?.graph.currentSourceBlock ?? null,
     timeline: victimRuntime?.timeline() ?? null,
     quoted: victimRuntime?.graph.quotedEdgeCount ?? 0,
-    stream: streamSource.metrics(),
-    runner: runner.metrics(),
-    builderDryRunLogged: builderExecutor.dryRunLoggedCount,
-    builderLiveSubmitted: builderExecutor.submittedCount,
-    builderRejected: builderExecutor.rejectedCount,
-    builderPendingDeliveries: builderExecutor.pendingDeliveryCount,
-    builderCoalescedPending: builderExecutor.coalescedPendingCount,
-    builderRemoteOrderUnknown: builderExecutor.remoteOrderUnknownCount,
+    activeStreamCount: pipelines.length,
+    stream: primary.streamSource.metrics(),
+    runner: primary.runner.metrics(),
+    streams: Object.fromEntries(
+      pipelines.map((p) => [
+        p.config.streamName,
+        {
+          builders: p.config.builders.map((b) => b.name),
+          httpTimeoutMs: p.config.httpTimeoutMs,
+          stream: p.streamSource.metrics(),
+          runner: p.runner.metrics(),
+          builderDryRunLogged: p.builderExecutor.dryRunLoggedCount,
+          builderLiveSubmitted: p.builderExecutor.submittedCount,
+          builderRejected: p.builderExecutor.rejectedCount,
+          builderPendingDeliveries: p.builderExecutor.pendingDeliveryCount,
+          builderCoalescedPending: p.builderExecutor.coalescedPendingCount,
+          builderRemoteOrderUnknown: p.builderExecutor.remoteOrderUnknownCount,
+        },
+      ]),
+    ),
+    builderDryRunLogged: pipelines.reduce((sum, p) => sum + p.builderExecutor.dryRunLoggedCount, 0),
+    builderLiveSubmitted: pipelines.reduce((sum, p) => sum + p.builderExecutor.submittedCount, 0),
+    builderRejected: pipelines.reduce((sum, p) => sum + p.builderExecutor.rejectedCount, 0),
+    builderPendingDeliveries: pipelines.reduce((sum, p) => sum + p.builderExecutor.pendingDeliveryCount, 0),
+    builderCoalescedPending: pipelines.reduce((sum, p) => sum + p.builderExecutor.coalescedPendingCount, 0),
+    builderRemoteOrderUnknown: pipelines.reduce((sum, p) => sum + p.builderExecutor.remoteOrderUnknownCount, 0),
   });
 
   const statsTimer = setInterval(() => log(`metrics ${JSON.stringify(metrics())}`), 15_000);
   statsTimer.unref?.();
 
-  await streamSource.start();
-  log(
-    `started stream=${streamSource.streamName} mode=${effectiveDryRun ? "dry-run" : "live"} ` +
-      `timeoutMs=${settings.evalTimeoutMs} ttlMs=${settings.venueTtlMs} ` +
-      `builders=${settings.builders.map((b) => b.name).join(",")} head=${initialHead.number}`,
-  );
+  await Promise.all(pipelines.map((p) => p.streamSource.start()));
+  for (const p of pipelines) {
+    log(
+      `started stream=${p.streamSource.streamName} mode=${effectiveDryRun ? "dry-run" : "live"} ` +
+        `timeoutMs=${settings.evalTimeoutMs} httpTimeoutMs=${p.config.httpTimeoutMs} ttlMs=${settings.venueTtlMs} ` +
+        `feeRecipient=${p.streamSource.feeRecipient ?? "none"} ` +
+        `builders=${p.config.builders.map((b) => b.name).join(",")} head=${initialHead.number}`,
+    );
+  }
 
   return {
     victimRuntime,
@@ -723,12 +881,14 @@ export async function startBuilderStateStreamTrigger(input: {
       unsubscribeHeadResolved();
       clearInterval(headTimer);
       clearInterval(statsTimer);
-      unsubscribeKeepalive();
-      unsubscribeStream();
-      runner.stop();
-      builderExecutor.close();
-      await builderExecutor.flushDeliveries().catch(() => {});
-      await streamSource.stop().catch(() => {});
+      for (const p of pipelines) {
+        p.unsubscribeKeepalive();
+        p.unsubscribeStream();
+        p.runner.stop();
+        p.builderExecutor.close();
+      }
+      await Promise.allSettled(pipelines.map((p) => p.builderExecutor.flushDeliveries()));
+      await Promise.allSettled(pipelines.map((p) => p.streamSource.stop()));
       if (ownsVictimRuntime) {
         await victimRuntime?.shutdown().catch(() => {});
       }

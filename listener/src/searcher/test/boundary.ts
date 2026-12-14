@@ -761,8 +761,8 @@ function main(): void {
         !rel.startsWith("src/searcher/test/") &&
         !(
           rel === "src/searcher/orderflow/builder-state-stream-source.ts" &&
-          builderToken === "rpc.bombora.build" &&
-          !text.includes("https://rpc.bombora.build")
+          ((builderToken === "rpc.bombora.build" && !text.includes("https://rpc.bombora.build")) ||
+            (builderToken === "titanbuilder.xyz" && !text.includes("rpc.titanbuilder.xyz")))
         )
       ) {
         failures.push(

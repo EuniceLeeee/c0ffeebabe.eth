@@ -12,6 +12,8 @@ import { deriveEdgeTaxonomy } from "../strategy-taxonomy.js";
 import {
   DEFAULT_BUILDER_ENDPOINTS,
   DEFAULT_STATE_STREAM_BUILDER_NAMES,
+  DEFAULT_TITAN_EU_STREAM_BUILDER_NAMES,
+  TITAN_EU_BUILDER_ENDPOINT,
 } from "../../submitter.js";
 import { BackrunOverlayGraph } from "../backrun/backrun-overlay-graph.js";
 import type { BackrunBlockHeader, BackrunPendingTxEvent } from "../backrun/types.js";
@@ -34,7 +36,11 @@ import {
   BuilderStateStreamSource,
   DEFAULT_BOMBORA_FEE_RECIPIENT,
   DEFAULT_BUILDER_STATE_STREAM_URL,
+  DEFAULT_DUAL_BUILDER_STATE_STREAM_URLS,
   DEFAULT_STATE_STREAM_VENUE_TTL_MS,
+  DEFAULT_TITAN_EU_STATE_STREAM_URL,
+  DEFAULT_TITAN_FEE_RECIPIENT,
+  deriveStreamName,
   normalizeAssetPairKey,
   normalizeStreamTimestampMs,
   parseStateStreamJsonLossless,
@@ -42,7 +48,11 @@ import {
   type BuilderStateStreamSnapshot,
   type BuilderStateStreamWebSocketLike,
 } from "../orderflow/builder-state-stream-source.js";
-import { PropAmmBlockQuoteCache } from "../runtime/backrun-victim-runtime.js";
+import {
+  createBackrunVictimRuntime,
+  createPinnedOwnerStateReader,
+  PropAmmBlockQuoteCache,
+} from "../runtime/backrun-victim-runtime.js";
 import { ethSimulateV1AmountFeeBasis } from "../simulator/eth-simulate-v1.js";
 import type { TokenEdge } from "../planner/token-graph.js";
 import {
@@ -2942,6 +2952,605 @@ test("PropAMM builder HTTP timeout defaults to 350ms on state-stream & public-b-
     assert.equal(res.accepted, false);
     assert.equal(fastTimeoutExec.remoteOrderUnknownCount, 1);
   } finally {
+    if (prevPath === undefined) delete process.env.SEARCHER_LIVE_SESSION_PATH;
+    else process.env.SEARCHER_LIVE_SESSION_PATH = prevPath;
+    if (prevId === undefined) delete process.env.SEARCHER_LIVE_SESSION_ID;
+    else process.env.SEARCHER_LIVE_SESSION_ID = prevId;
+    rmSync(permitDir, { recursive: true, force: true });
+  }
+});
+
+test("Dual isolated streams (Bombora US Fermi + Titan EU Goliath): 0 cross-stream stateDiff mixing, per-stream cache & disconnect isolation, shared frozen nonce, distinct wire UUIDs, and direct eu.rpc.titanbuilder.xyz routing (1-tx + Bucket B)", async () => {
+  // 1. Default env & endpoint catalog checks
+  assert.equal(DEFAULT_BUILDER_ENDPOINTS.length, 8, "DEFAULT_BUILDER_ENDPOINTS stays 8 for public-a");
+  assert.equal(resolveConfiguredBuilderEndpoints().length, 8);
+  const resolvedTitanEu = resolveConfiguredBuilderEndpoints(["titan-eu"]);
+  assert.equal(resolvedTitanEu.length, 1);
+  assert.deepEqual(resolvedTitanEu[0], TITAN_EU_BUILDER_ENDPOINT);
+  assert.equal(TITAN_EU_BUILDER_ENDPOINT.url, "https://eu.rpc.titanbuilder.xyz");
+
+  assert.equal(deriveStreamName(DEFAULT_BUILDER_STATE_STREAM_URL), "bombora");
+  assert.equal(deriveStreamName(DEFAULT_TITAN_EU_STATE_STREAM_URL), "titan-eu");
+  assert.equal(deriveStreamName("wss://us.data.titanbuilder.xyz/ws/pamm_quote_stream_v2"), "titan-us");
+  assert.equal(deriveStreamName("wss://ap.data.titanbuilder.xyz/ws/pamm_quote_stream_v2"), "titan-ap");
+
+  const defaultSettings = parseBuilderStateStreamTriggerEnv({ env: {} });
+  assert.deepEqual(defaultSettings.wsUrls, DEFAULT_DUAL_BUILDER_STATE_STREAM_URLS);
+  assert.equal(defaultSettings.streams.length, 2);
+  assert.equal(defaultSettings.streams[0]!.streamName, "bombora");
+  assert.equal(defaultSettings.streams[0]!.wsUrl, DEFAULT_BUILDER_STATE_STREAM_URL);
+  assert.equal(defaultSettings.streams[0]!.httpTimeoutMs, 350);
+  assert.deepEqual(
+    defaultSettings.streams[0]!.builders.map((b) => b.name),
+    [...DEFAULT_STATE_STREAM_BUILDER_NAMES],
+  );
+  assert.equal(defaultSettings.streams[1]!.streamName, "titan-eu");
+  assert.equal(defaultSettings.streams[1]!.wsUrl, DEFAULT_TITAN_EU_STATE_STREAM_URL);
+  assert.equal(defaultSettings.streams[1]!.httpTimeoutMs, 400);
+  assert.deepEqual(
+    defaultSettings.streams[1]!.builders.map((b) => b.name),
+    [...DEFAULT_TITAN_EU_STREAM_BUILDER_NAMES],
+  );
+
+  // Shorthand alias & duplicate URL rejection
+  const aliasSettings = parseBuilderStateStreamTriggerEnv({
+    env: { SEARCHER_BUILDER_STATE_STREAM_URLS: "bombora, titan-eu" },
+  });
+  assert.deepEqual(aliasSettings.wsUrls, DEFAULT_DUAL_BUILDER_STATE_STREAM_URLS);
+  assert.throws(
+    () =>
+      parseBuilderStateStreamTriggerEnv({
+        env: { SEARCHER_BUILDER_STATE_STREAM_URLS: "bombora, wss://us-rpc.bombora.build/ws/pamm_quote_stream_v2" },
+      }),
+    /duplicate state-stream WebSocket URL/,
+  );
+
+  const srcBombora = new BuilderStateStreamSource({ wsUrl: DEFAULT_BUILDER_STATE_STREAM_URL });
+  const srcTitanEu = new BuilderStateStreamSource({ wsUrl: DEFAULT_TITAN_EU_STATE_STREAM_URL });
+  assert.equal(srcBombora.feeRecipient, DEFAULT_BOMBORA_FEE_RECIPIENT);
+  assert.equal(srcTitanEu.feeRecipient, DEFAULT_TITAN_FEE_RECIPIENT);
+
+  // 2. End-to-end dual-stream startBuilderStateStreamTrigger: Fermi on Bombora US + Goliath on Titan EU
+  const POOL_FERMI = "0xf6d5b2fefec7b420d9990b95790adfd3d4c4f977";
+  const POOL_GOLIATH = "0x4367985a63063fc970b009c6e599e9225181f551";
+  const SLOT_FERMI = "0x" + "f1".repeat(32);
+  const SLOT_GOLIATH = "0x" + "e2".repeat(32);
+  const VAL_FERMI = "0x" + "0".repeat(62) + "aa";
+  const VAL_GOLIATH = "0x" + "0".repeat(62) + "bb";
+
+  const eFermiBuy = makeSwapEdge("fermi-buy", POOL_FERMI, ADDR.WETH, ADDR.USDC);
+  const eGoliathBuy = makeSwapEdge("goliath-buy", POOL_GOLIATH, ADDR.WETH, ADDR.USDC);
+  const eOnchainSell = makeSwapEdge("onchain-sell", POOL_BASE_BACK, ADDR.USDC, ADDR.WETH);
+  const eVictimBuy = makeSwapEdge("victim-buy", POOL_UNI, ADDR.WETH, ADDR.USDC);
+  const eGoliathExit = makeSwapEdge("goliath-exit", POOL_GOLIATH, ADDR.USDC, ADDR.WETH);
+  const eFermiExit = makeSwapEdge("fermi-exit", POOL_FERMI, ADDR.USDC, ADDR.WETH);
+
+  const graph = new BackrunOverlayGraph({ hopTokensPerStep: 0 });
+  graph.applyPricing(
+    makePricingPublication(
+      SAMPLE_HEAD.number,
+      SAMPLE_HEAD.hash,
+      [eFermiBuy, eGoliathBuy, eOnchainSell, eVictimBuy, eGoliathExit, eFermiExit],
+      [
+        // Fermi & Goliath start unquoted on standby; only on-chain pools are quoted in base graph!
+        [eOnchainSell.id, 3_000_000_000n, E18],
+        [eVictimBuy.id, E18, 2_980_000_000n],
+      ],
+    ),
+  );
+  assert.equal(graph.quotedEdgeCount, 2, "only 2 on-chain edges quoted initially; Fermi & Goliath unquoted");
+  assert.equal(graph.standbyEdgeCount, 0, "0 standby slots allocated before first PropAMM frame");
+
+  const bomboraCache = new PropAmmBlockQuoteCache();
+  const titanEuCache = new PropAmmBlockQuoteCache();
+  const observedSimDiffs: Array<{ streamTag: string; diffKeys: string[]; feeRecipient?: string }> = [];
+
+  const ourWallet = ethers.Wallet.createRandom();
+  const mockSim = {
+    simulateStartupPrefixBatch: async (
+      inputs: ReadonlyArray<{ readonly edgeId?: string }>,
+      ctx: { extraStateDiffOverrides?: SanitizedStateDiffOverrides; blockFeeRecipient?: string },
+    ) => {
+      const slots = Object.keys(ctx.extraStateDiffOverrides?.[ORACLE_DA7] ?? {});
+      // CRITICAL INVARIANT: a single R2 batch MUST NEVER contain both Fermi and Goliath slots!
+      assert.equal(
+        slots.includes(SLOT_FERMI) && slots.includes(SLOT_GOLIATH),
+        false,
+        "CROSS-STREAM MIXING VIOLATION in Round 2!",
+      );
+      observedSimDiffs.push({
+        streamTag: slots.includes(SLOT_GOLIATH) ? "titan-eu-r2" : "bombora-r2",
+        diffKeys: slots,
+        feeRecipient: ctx.blockFeeRecipient,
+      });
+      const isTitan = slots.includes(SLOT_GOLIATH);
+      return inputs.map((inp) => {
+        const isExit = typeof inp.edgeId === "string" && inp.edgeId.endsWith("-exit");
+        return {
+          kind: "success" as const,
+          returnData: "0x",
+          gasUsed: 95_000n,
+          targetBlock: SAMPLE_HEAD.number + 1,
+          scriptHash: "0x" + "22".repeat(32),
+          inputFundingMode: "native-prefix" as const,
+          receipts: [
+            isExit
+              ? {
+                  amountIn: 3_000_000_000n,
+                  amountOut: isTitan ? 1_100_000_000_000_000_000n : 1_050_000_000_000_000_000n,
+                }
+              : {
+                  amountIn: E18,
+                  amountOut: isTitan ? 3_300_000_000n : 3_200_000_000n,
+                },
+          ],
+        };
+      });
+    },
+    simulateBatch: async (
+      plans: ReadonlyArray<{ templateName?: string }>,
+      ctx: { extraStateDiffOverrides?: SanitizedStateDiffOverrides; blockFeeRecipient?: string },
+    ) => {
+      const slots = Object.keys(ctx.extraStateDiffOverrides?.[ORACLE_DA7] ?? {});
+      assert.equal(
+        slots.includes(SLOT_FERMI) && slots.includes(SLOT_GOLIATH),
+        false,
+        "CROSS-STREAM MIXING VIOLATION in Round 3a!",
+      );
+      const isTitan = slots.includes(SLOT_GOLIATH);
+      const isBombora = slots.includes(SLOT_FERMI);
+      if (isTitan || isBombora) {
+        observedSimDiffs.push({
+          streamTag: isTitan ? "titan-eu-r3a" : "bombora-r3a",
+          diffKeys: slots,
+          feeRecipient: ctx.blockFeeRecipient,
+        });
+      }
+      const gross = isTitan ? 900_000_000_000_000n : isBombora ? 600_000_000_000_000n : 250_000_000_000_000n;
+      return plans.map(() => ({
+        success: true,
+        profitToken: ADDR.WETH,
+        preProfitTokenBalance: 2n * E18,
+        grossProfit: gross,
+        netProfit: gross,
+        gasUsed: 150_000n,
+        calldata: isTitan ? "0x061cf194ee" : isBombora ? "0x061cf194bb" : "0x061cf194aa",
+        scriptHex: "0x05",
+      }));
+    },
+    simulate: async (
+      _plan: unknown,
+      ctx: { extraStateDiffOverrides?: SanitizedStateDiffOverrides; blockFeeRecipient?: string },
+    ) => {
+      const slots = Object.keys(ctx.extraStateDiffOverrides?.[ORACLE_DA7] ?? {});
+      assert.equal(
+        slots.includes(SLOT_FERMI) && slots.includes(SLOT_GOLIATH),
+        false,
+        "CROSS-STREAM MIXING VIOLATION in Round 3b!",
+      );
+      const isTitan = slots.includes(SLOT_GOLIATH);
+      const isBombora = slots.includes(SLOT_FERMI);
+      const gross = isTitan ? 900_000_000_000_000n : isBombora ? 600_000_000_000_000n : 250_000_000_000_000n;
+      return {
+        success: true,
+        profitToken: ADDR.WETH,
+        preProfitTokenBalance: 2n * E18,
+        grossProfit: gross,
+        netProfit: gross,
+        gasUsed: 150_000n,
+        calldata: isTitan ? "0x061cf194ee" : isBombora ? "0x061cf194bb" : "0x061cf194aa",
+        scriptHex: "0x05",
+      };
+    },
+    tryLowerProfitablePlan: async (_plan: unknown, original: unknown) => original,
+  };
+
+  const evaluator = new VictimOverlayEvaluator({
+    rpc: {
+      postBatch: async () => [
+        { id: 1, result: [{ calls: [{ status: "0x1", logs: [{ address: POOL_UNI, topics: [], data: "0x" }] }] }] },
+        { id: 2, result: "0x0" },
+      ],
+      postSingle: async () => ({ id: 1, result: [] }),
+    },
+    graph,
+    classifyVictimLogs: () => ({
+      triggeredEdgeIds: [eVictimBuy.id],
+      directPhysicalEdgeIds: [eVictimBuy.id],
+      dependencyEdgeIds: [],
+      rawTouchedEdgeIds: [eVictimBuy.id],
+      rawTouchedPoolKeys: [POOL_UNI],
+      rawTouchedAddresses: [POOL_UNI],
+    }),
+    standingMarkerPath: MISSING_CREDIT_MARKER,
+    enableWave2Refine: false,
+    routeCompiler: {
+      executorAddress: EXECUTOR,
+      ownerAddress: ourWallet.address.toLowerCase(),
+      preferRawEntry: true,
+      supportedFundingTokens: [ADDR.WETH],
+      simulator: mockSim as unknown as EthSimulateV1Simulator,
+      compileStartupPrefixInput: (eid) => ({ amount: 20_000_000_000_000_000n, legs: [], edgeId: eid } as never),
+      resolveCycleFlashRotations: (edgeIds) => [
+        { rotatedEdgeIds: edgeIds, flashToken: ADDR.WETH, maxFlashAmount: 5n * E18, maxFlashAmountWeth: 5n * E18 },
+      ],
+      compileCycleExecution: ({ edgeIds, amountInWeth }) => ({
+        executeCalldataHex: edgeIds.some((id) => id.startsWith("goliath"))
+          ? "0x061cf194ee"
+          : edgeIds.some((id) => id.startsWith("fermi"))
+            ? "0x061cf194bb"
+            : "0x061cf194aa",
+        profitToken: ADDR.WETH,
+        rotatedEdgeIds: edgeIds,
+        maxFlashAmount: 5n * E18,
+        maxFlashAmountWeth: 5n * E18,
+        plan: {
+          root: { adapterId: "mock", target: EXECUTOR, tokenIn: ADDR.WETH, tokenOut: ADDR.WETH, amount: amountInWeth, params: {}, children: [] },
+          netProfit: 0n,
+          profitToken: ADDR.WETH,
+          flashAmount: amountInWeth,
+          templateName: "dual-stream-plan",
+        },
+      }),
+    },
+  });
+
+  const resolveAddrEdges = (addrs: readonly string[]) => {
+    const out: string[] = [];
+    for (const a of addrs.map((x) => x.toLowerCase())) {
+      if (a === POOL_FERMI) out.push(eFermiBuy.id, eFermiExit.id);
+      if (a === POOL_GOLIATH) out.push(eGoliathBuy.id, eGoliathExit.id);
+    }
+    return { edgeIds: out, skippedBlockMismatch: false };
+  };
+
+  // Shared mock BackrunVictimRuntime with per-stream isolated caches
+  const caches = new Map<string, PropAmmBlockQuoteCache>([
+    ["bombora", bomboraCache],
+    ["titan-eu", titanEuCache],
+  ]);
+  const sharedVictimRuntime = {
+    graph,
+    rpc: { postSingle: async () => ({ id: 1 }), postBatch: async () => [] },
+    propAmmCache: bomboraCache,
+    getPropAmmCacheForStream: (s: string) => caches.get(s)! ?? bomboraCache,
+    currentHead: () => SAMPLE_HEAD,
+    timeline: () => ({
+      observedHeadNumber: SAMPLE_HEAD.number,
+      observedHeadHash: SAMPLE_HEAD.hash,
+      pricedHeadNumber: SAMPLE_HEAD.number,
+      pricedHeadHash: SAMPLE_HEAD.hash,
+      graphSourceBlock: SAMPLE_HEAD.number,
+      graphSourceHash: SAMPLE_HEAD.hash,
+      graphGeneration: SAMPLE_HEAD.number,
+      lastHeaderWaitMs: 0,
+    }),
+    onHeadResolved: () => () => {},
+    ready: async () => SAMPLE_HEAD,
+    settled: async () => {},
+    evaluate: (inp: Parameters<VictimOverlayEvaluator["evaluate"]>[0]) => evaluator.evaluate(inp),
+    resolveStateStreamEdges: (inp: { pricedAddresses: readonly string[]; stateDiffAddresses: readonly string[] }) => ({
+      pricedEdgeIds: resolveAddrEdges(inp.pricedAddresses).edgeIds,
+      stateDiffEdgeIds: [],
+      skippedBlockMismatch: false,
+    }),
+    evaluateStateOverride: (inp: Parameters<VictimOverlayEvaluator["evaluateStateOverride"]>[0]) =>
+      evaluator.evaluateStateOverride(inp),
+    evaluateStateStreamSnapshot: async (inp: {
+      snapshot: BuilderStateStreamSnapshot;
+      evalBudgetMs?: number;
+      maxProbeEdges?: number;
+      onWaveReady?: (w: BackrunEvaluatedWave) => Promise<void> | void;
+      signal?: AbortSignal;
+    }) => {
+      const c = caches.get(inp.snapshot.streamName)!;
+      const plan = c.prepareSnapshot({
+        snapshot: inp.snapshot,
+        head: SAMPLE_HEAD,
+        graphGeneration: SAMPLE_HEAD.number,
+        expandRelatedEdgeIds: (ids) => new Set(ids),
+        resolveEdgesForAddresses: (addrs) => resolveAddrEdges(addrs),
+      });
+      if (plan.status !== "ready") {
+        return {
+          victimTxHash: "0x" + "00".repeat(32),
+          outcome: "no_impacted_pools" as const,
+          targetBlock: SAMPLE_HEAD.number + 1,
+          timingsMs: { total: 0, round1: 0 },
+        };
+      }
+      return evaluator.evaluateStateOverride({
+        streamName: inp.snapshot.streamName,
+        snapshotSeq: inp.snapshot.seq,
+        head: SAMPLE_HEAD,
+        stateDiff: inp.snapshot.mergedStateDiff,
+        pricedEdgeIds: plan.dirtyPricedEdgeIds,
+        stateDiffEdgeIds: plan.dirtyStateDiffEdgeIds,
+        preCachedQuotes: plan.preCachedQuotes,
+        disabledOverlayEdgeIds: plan.disabledEdgeIds,
+        ...(inp.snapshot.feeRecipient ? { blockFeeRecipient: inp.snapshot.feeRecipient } : {}),
+        onRound2Measured: (m) => {
+          c.commitMeasurement(plan, m, (ids) => new Set(ids));
+        },
+        ...(inp.onWaveReady ? { onWaveReady: inp.onWaveReady } : {}),
+        ...(inp.signal ? { signal: inp.signal } : {}),
+      });
+    },
+    applyPropAmmKeepalive: (ev: BuilderStateStreamKeepaliveEvent) => {
+      caches.get(ev.streamName)?.applyKeepalive(ev);
+    },
+    clearPropAmmOverlay: (streamName?: string) => {
+      if (streamName) caches.get(streamName)?.clear();
+      else for (const c of caches.values()) c.clear();
+    },
+    getFreshBlockPropAmmOverlay: (h: BackrunBlockHeader) =>
+      bomboraCache.getFreshOverlay(h, SAMPLE_HEAD.number) ?? titanEuCache.getFreshOverlay(h, SAMPLE_HEAD.number),
+    getFreshBlockPropAmmOverlays: (h: BackrunBlockHeader) =>
+      [bomboraCache.getFreshOverlay(h, SAMPLE_HEAD.number), titanEuCache.getFreshOverlay(h, SAMPLE_HEAD.number)].filter(
+        (x): x is NonNullable<typeof x> => x !== null,
+      ),
+    shutdown: async () => {},
+  };
+
+  const permitDir = mkdtempSync("/tmp/dual-stream-live-test-");
+  const permitPath = join(permitDir, "permit.json");
+  const shadowPath = join(permitDir, "state-stream-shadow.jsonl");
+  const prevPath = process.env.SEARCHER_LIVE_SESSION_PATH;
+  const prevId = process.env.SEARCHER_LIVE_SESSION_ID;
+  chmodSync(permitDir, 0o700);
+  const nowMs = Date.now();
+  writeFileSync(
+    permitPath,
+    JSON.stringify({
+      schemaVersion: 1,
+      runId: "dual-stream-run",
+      mode: "backrun",
+      profitMode: "positive-ev",
+      wallet: ourWallet.address,
+      executor: EXECUTOR,
+      chainId: 1,
+      status: "active",
+      firstTargetBlock: SAMPLE_HEAD.number + 1,
+      lastTargetBlock: SAMPLE_HEAD.number + 5,
+      maxBlocks: 5,
+      startedAtMs: nowMs - 1000,
+      deadlineAtMs: nowMs + 60_000,
+      validUntilMs: nowMs + 20_000,
+      baselineBalanceWei: "100000000000000000",
+      minimumBalanceWei: "80000000000000000",
+      maxWalletWei: "200000000000000000",
+    }),
+    { mode: 0o600 },
+  );
+  chmodSync(permitPath, 0o600);
+  process.env.SEARCHER_LIVE_SESSION_PATH = permitPath;
+  process.env.SEARCHER_LIVE_SESSION_ID = "dual-stream-run";
+
+  let rpcNonceCalls = 0;
+  const sharedOwnerReader = createPinnedOwnerStateReader({
+    provider: {
+      send: async (method: string) => {
+        if (method === "eth_getTransactionCount") {
+          rpcNonceCalls++;
+          return "0x55"; // nonce 85
+        }
+        return "0x16345785d8a0000"; // 0.1 ETH
+      },
+    },
+    ownerAddress: ourWallet.address,
+    getCurrentHead: () => SAMPLE_HEAD,
+  });
+
+  const socketsByUrl = new Map<string, BuilderStateStreamWebSocketLike & { emitFrame(data: string): void; triggerClose(): void }>();
+  const wireDeliveries: Array<{ builder: string; url: string; wireUuid: string; nonce: number; calldata: string }> = [];
+
+  let triggerHandle: Awaited<ReturnType<typeof startBuilderStateStreamTrigger>> | undefined;
+  try {
+    triggerHandle = await startBuilderStateStreamTrigger({
+      runtime: {} as never,
+      provider: {} as never,
+      rpcUrl: "http://127.0.0.1:8545",
+      executorAddress: EXECUTOR,
+      ownerAddress: ourWallet.address,
+      signerPrivateKey: ourWallet.privateKey,
+      dryRun: false,
+      env: {
+        SEARCHER_LIVE_SESSION_PATH: permitPath,
+        SEARCHER_LIVE_SESSION_ID: "dual-stream-run",
+        SEARCHER_BACKRUN_ALLOW_LIVE: "1",
+        SEARCHER_BUILDER_STATE_STREAM_LIVE: "1",
+        SEARCHER_STATE_STREAM_SHADOW_LOG: shadowPath,
+        SEARCHER_CREDIT_LIVE_MARKER_PATH: MISSING_CREDIT_MARKER,
+        // Intentionally omit SEARCHER_BUILDER_STATE_STREAM_URL(S) so default dual-stream activates!
+      },
+      sharedVictimRuntime: sharedVictimRuntime as never,
+      sharedOwnerStateReader: sharedOwnerReader,
+      webSocketFactory: (url) => {
+        const sock = {
+          readyState: 1,
+          onopen: null as ((ev: unknown) => void) | null,
+          onmessage: null as ((ev: { data: unknown }) => void) | null,
+          onerror: null as ((ev: unknown) => void) | null,
+          onclose: null as ((ev: unknown) => void) | null,
+          close() {
+            this.readyState = 3;
+          },
+          emitFrame(data: string) {
+            this.onmessage?.({ data });
+          },
+          triggerClose() {
+            this.readyState = 3;
+            this.onclose?.({});
+          },
+        };
+        socketsByUrl.set(url, sock);
+        queueMicrotask(() => sock.onopen?.({}));
+        return sock;
+      },
+      builderTransport: {
+        async sendToBuilder(builder, bundle) {
+          const parsedTx = ethers.Transaction.from(bundle.txs[0]!);
+          wireDeliveries.push({
+            builder: builder.name,
+            url: builder.url,
+            wireUuid: bundle.replacementUuid ?? "",
+            nonce: parsedTx.nonce,
+            calldata: parsedTx.data,
+          });
+          return { builder: builder.name, accepted: true, bundleHash: "0x" + "dd".repeat(32) };
+        },
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(socketsByUrl.size, 2, "must open both Bombora US and Titan EU WebSockets concurrently");
+    const bomboraSock = socketsByUrl.get(DEFAULT_BUILDER_STATE_STREAM_URL)!;
+    const titanEuSock = socketsByUrl.get(DEFAULT_TITAN_EU_STATE_STREAM_URL)!;
+    assert.ok(bomboraSock && titanEuSock);
+
+    const frameTsNs = BigInt(Date.now()) * 1_000_000n;
+    const fermiFrame = JSON.stringify({
+      venues: [
+        {
+          maker: "Fermi",
+          quoteAddress: POOL_FERMI,
+          blockNumber: SAMPLE_HEAD.number + 1,
+          slot: 12_345_678,
+          timestamp: frameTsNs.toString(),
+          pricedAddresses: [POOL_FERMI],
+          assetPairs: [{ token_1: ADDR.WETH, token_2: ADDR.USDC }],
+          pairSequences: [101],
+          stateOverride: { [ORACLE_DA7]: { stateDiff: { [SLOT_FERMI]: VAL_FERMI } } },
+        },
+      ],
+    });
+    const goliathFrame = JSON.stringify({
+      venues: [
+        {
+          maker: "Goliath",
+          quoteAddress: POOL_GOLIATH,
+          blockNumber: SAMPLE_HEAD.number + 1,
+          slot: 12_345_678,
+          timestamp: frameTsNs.toString(),
+          pricedAddresses: [POOL_GOLIATH],
+          assetPairs: [{ token_1: ADDR.WETH, token_2: ADDR.USDC }],
+          pairSequences: [202],
+          stateOverride: { [ORACLE_DA7]: { stateDiff: { [SLOT_GOLIATH]: VAL_GOLIATH } } },
+        },
+      ],
+    });
+
+    // Push Fermi on Bombora US and Goliath on Titan EU concurrently!
+    bomboraSock.emitFrame(fermiFrame);
+    titanEuSock.emitFrame(goliathFrame);
+
+    for (let i = 0; i < 40 && wireDeliveries.length < 6; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    // Bombora US sends Fermi 1-tx bundle to the 5 US PropAMM builders; Titan EU sends Goliath 1-tx bundle ONLY to titan-eu!
+    const fermiSends = wireDeliveries.filter((d) => d.builder !== "titan-eu");
+    const goliathSends = wireDeliveries.filter((d) => d.builder === "titan-eu");
+    assert.equal(fermiSends.length, 5, "Fermi on Bombora US must go to the 5 US PropAMM builders");
+    assert.deepEqual(
+      fermiSends.map((s) => s.builder).sort(),
+      [...DEFAULT_STATE_STREAM_BUILDER_NAMES].sort(),
+    );
+    assert.equal(goliathSends.length, 1, "Goliath on Titan EU must go exclusively to eu.rpc.titanbuilder.xyz");
+    assert.equal(goliathSends[0]!.url, "https://eu.rpc.titanbuilder.xyz");
+    assert.ok(graph.standbyEdgeCount >= 2, "ensureStandbySlots woke unquoted Fermi & Goliath edges");
+
+    // Both streams share the single frozen (owner, headHash) nonce (1 RPC read total) & use distinct wire replacement UUIDs!
+    assert.equal(rpcNonceCalls, 1, "PinnedOwnerStateReader must read owner nonce once across both streams");
+    assert.equal(fermiSends[0]!.nonce, 85);
+    assert.equal(goliathSends[0]!.nonce, 85);
+    assert.equal(
+      fermiSends[0]!.wireUuid,
+      encodeBuilderWireReplacementUuid(`state-stream:bombora:${SAMPLE_HEAD.number + 1}`, "state-stream"),
+    );
+    assert.equal(
+      goliathSends[0]!.wireUuid,
+      encodeBuilderWireReplacementUuid(`state-stream:titan-eu:${SAMPLE_HEAD.number + 1}`, "state-stream"),
+    );
+    assert.notEqual(fermiSends[0]!.wireUuid, goliathSends[0]!.wireUuid);
+
+    // Verify per-stream feeRecipients & zero stateDiff mixing across all simulation calls
+    for (const obs of observedSimDiffs) {
+      if (obs.streamTag.startsWith("bombora")) {
+        assert.deepEqual(obs.diffKeys, [SLOT_FERMI]);
+        assert.equal(obs.feeRecipient, DEFAULT_BOMBORA_FEE_RECIPIENT);
+      } else {
+        assert.deepEqual(obs.diffKeys, [SLOT_GOLIATH]);
+        assert.equal(obs.feeRecipient, DEFAULT_TITAN_FEE_RECIPIENT);
+      }
+    }
+
+    // 3. Bucket B multi-stream evaluation: evaluates Bombora and Titan EU overlays separately (0 mixing!) and picks higher-bid Goliath (`titan-eu`)
+    const victimSigner = ethers.Wallet.createRandom();
+    const rawVictimTx = await victimSigner.signTransaction({
+      type: 2,
+      chainId: 1,
+      nonce: 0,
+      to: POOL_UNI,
+      data: "0x12345678",
+      value: 0n,
+      gasLimit: 200_000n,
+      maxFeePerGas: 2_000_000_000n,
+      maxPriorityFeePerGas: 100_000_000n,
+    });
+    const parsedVictim = ethers.Transaction.from(rawVictimTx);
+    const victimEvent: BackrunPendingTxEvent = {
+      source: "public-mempool",
+      receivedAtMs: Date.now(),
+      hash: parsedVictim.hash!.toLowerCase(),
+      from: victimSigner.address.toLowerCase(),
+      to: POOL_UNI,
+      data: "0x12345678",
+      value: "0x0",
+      gas: "0x30d40",
+      nonce: "0x0",
+      maxFeePerGas: "0x77359400",
+      maxPriorityFeePerGas: "0x5f5e100",
+      type: "0x2",
+      rawSignedTx: rawVictimTx,
+    };
+
+    const activeOverlays = sharedVictimRuntime.getFreshBlockPropAmmOverlays(SAMPLE_HEAD);
+    assert.equal(activeOverlays.length, 2, "both Bombora and Titan EU overlays are independently fresh");
+
+    let winningBStream = "";
+    let stillValidErr: string | null = "not-checked";
+    const repDualB = await evaluator.evaluate({
+      tx: victimEvent,
+      head: SAMPLE_HEAD,
+      publicBucketB: {
+        getFreshOverlay: (h) => sharedVictimRuntime.getFreshBlockPropAmmOverlay(h),
+        getFreshOverlays: (h) => sharedVictimRuntime.getFreshBlockPropAmmOverlays(h),
+        onBucketBWaveReady: (_wave, ctx) => {
+          winningBStream = ctx.overlay.streamName;
+          stillValidErr = ctx.checkOverlayStillValid();
+        },
+      },
+    });
+    assert.equal(repDualB.bucketB?.decision, "submitted_dual_dominant");
+    assert.equal(winningBStream, "titan-eu", "Goliath on titan-eu beat Fermi on bombora without mixing stateDiff");
+    assert.equal(stillValidErr, null, "checkOverlayStillValid must validate against titan-eu's own overlay");
+
+    // 4. Per-stream disconnect isolation: disconnecting Titan EU clears ONLY titan-eu cache while Bombora's Fermi overlay stays live!
+    titanEuSock.triggerClose();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(titanEuCache.getFreshOverlay(SAMPLE_HEAD, SAMPLE_HEAD.number), null, "titan-eu cache cleared on disconnect");
+    assert.notEqual(
+      bomboraCache.getFreshOverlay(SAMPLE_HEAD, SAMPLE_HEAD.number),
+      null,
+      "bombora Fermi overlay must remain untouched when titan-eu disconnects",
+    );
+
+    const m = triggerHandle.metrics() as { activeStreamCount: number; streams: Record<string, unknown> };
+    assert.equal(m.activeStreamCount, 2);
+    assert.ok("bombora" in m.streams && "titan-eu" in m.streams);
+  } finally {
+    await triggerHandle?.stop().catch(() => {});
     if (prevPath === undefined) delete process.env.SEARCHER_LIVE_SESSION_PATH;
     else process.env.SEARCHER_LIVE_SESSION_PATH = prevPath;
     if (prevId === undefined) delete process.env.SEARCHER_LIVE_SESSION_ID;

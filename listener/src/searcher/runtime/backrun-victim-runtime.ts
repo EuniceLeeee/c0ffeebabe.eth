@@ -634,18 +634,29 @@ export interface BackrunVictimRuntime {
   }): Promise<BackrunEvaluationReport>;
   /** Renews same-block PropAMM venue deadlines on 0-RPC keepalive frames. */
   applyPropAmmKeepalive(ev: BuilderStateStreamKeepaliveEvent): void;
-  /** Clears cached PropAMM overlay state immediately (e.g. on WS disconnect or withdrawal). */
-  clearPropAmmOverlay(): void;
+  /** Clears cached PropAMM overlay state immediately (for a specific `streamName`, or all streams when omitted). */
+  clearPropAmmOverlay(streamName?: string): void;
   /** Read-only same-block PropAMM overlay accessor for Bucket B (returns matching fresh snapshot or null). */
   getFreshBlockPropAmmOverlay(
+    head: BackrunBlockHeader,
+    opts?: {
+      readonly streamName?: string;
+      readonly nowMs?: number;
+      readonly maxAgeMs?: number;
+      readonly requireTrustedMetadata?: boolean;
+    },
+  ): PropAmmPublishedOverlay | null;
+  /** Read-only per-stream fresh PropAMM overlays (1 per active stream, never merged across streams). */
+  getFreshBlockPropAmmOverlays(
     head: BackrunBlockHeader,
     opts?: {
       readonly nowMs?: number;
       readonly maxAgeMs?: number;
       readonly requireTrustedMetadata?: boolean;
     },
-  ): PropAmmPublishedOverlay | null;
+  ): readonly PropAmmPublishedOverlay[];
   readonly propAmmCache: PropAmmBlockQuoteCache;
+  getPropAmmCacheForStream(streamName: string): PropAmmBlockQuoteCache;
   shutdown(): Promise<void>;
 }
 
@@ -723,7 +734,19 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
   );
 
   const graph = new BackrunOverlayGraph({ hopTokensPerStep: 0 });
-  const propAmmCache = new PropAmmBlockQuoteCache();
+  const normalizeStreamCacheKey = (streamName?: string): string =>
+    streamName && streamName.trim() ? streamName.trim().toLowerCase() : "bombora";
+  const propAmmCachesByStream = new Map<string, PropAmmBlockQuoteCache>();
+  const getOrCreatePropAmmCache = (streamName?: string): PropAmmBlockQuoteCache => {
+    const key = normalizeStreamCacheKey(streamName);
+    let cache = propAmmCachesByStream.get(key);
+    if (!cache) {
+      cache = new PropAmmBlockQuoteCache();
+      propAmmCachesByStream.set(key, cache);
+    }
+    return cache;
+  };
+  const propAmmCache = getOrCreatePropAmmCache("bombora");
   let tokenEdgeById = new Map<string, TokenEdge>();
   let head: BackrunBlockHeader | undefined;
   let headWaiters: Array<(h: BackrunBlockHeader) => void> = [];
@@ -850,7 +873,9 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     const changedHead = !head || head.number !== resolvedHead.number || head.hash !== resolvedHead.hash;
     head = resolvedHead;
     if (changedHead) {
-      propAmmCache.clear();
+      for (const cache of propAmmCachesByStream.values()) {
+        cache.clear();
+      }
     }
     lastObservedHeader = resolvedHead;
     lastHeaderWaitMs = Math.max(0, Math.round(waitMs * 100) / 100);
@@ -1159,6 +1184,9 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     graph,
     rpc,
     propAmmCache,
+    getPropAmmCacheForStream(streamName) {
+      return getOrCreatePropAmmCache(streamName);
+    },
     currentHead: () => head,
     timeline: () => ({
       observedHeadNumber: lastObservedHeader?.number ?? null,
@@ -1237,7 +1265,8 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
       const evalTxHash = ethers.id(
         `state-stream:${input.snapshot.streamName}:${targetBlock}:${input.snapshot.seq}`,
       );
-      const prepared = propAmmCache.prepareSnapshot({
+      const streamCache = getOrCreatePropAmmCache(input.snapshot.streamName);
+      const prepared = streamCache.prepareSnapshot({
         snapshot: input.snapshot,
         head: evalHead,
         graphGeneration: graph.currentSourceGeneration,
@@ -1265,7 +1294,7 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
         prepared.dirtyStateDiffEdgeIds.length === 0 &&
         prepared.preCachedQuotes.length === 0
       ) {
-        propAmmCache.commitMeasurement(
+        streamCache.commitMeasurement(
           prepared,
           { quotes: [], attemptedEdgeIds: [], failedEdgeIds: [], deferredEdgeIds: [], cappedEdgeIds: [], round2Ms: 0 },
           (ids) => graph.expandRelatedEdgeIds(ids),
@@ -1291,20 +1320,46 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
         ...(input.evalBudgetMs !== undefined ? { evalBudgetMs: input.evalBudgetMs } : {}),
         ...(input.maxProbeEdges !== undefined ? { maxProbeEdges: input.maxProbeEdges } : {}),
         onRound2Measured: (measured) => {
-          propAmmCache.commitMeasurement(prepared, measured, (ids) => graph.expandRelatedEdgeIds(ids));
+          streamCache.commitMeasurement(prepared, measured, (ids) => graph.expandRelatedEdgeIds(ids));
         },
         ...(input.onWaveReady ? { onWaveReady: input.onWaveReady } : {}),
         ...(input.signal ? { signal: input.signal } : {}),
       });
     },
     applyPropAmmKeepalive(ev) {
-      propAmmCache.applyKeepalive(ev);
+      propAmmCachesByStream.get(normalizeStreamCacheKey(ev.streamName))?.applyKeepalive(ev);
     },
-    clearPropAmmOverlay() {
-      propAmmCache.clear();
+    clearPropAmmOverlay(streamName?: string) {
+      if (streamName !== undefined) {
+        propAmmCachesByStream.get(normalizeStreamCacheKey(streamName))?.clear();
+        return;
+      }
+      for (const cache of propAmmCachesByStream.values()) {
+        cache.clear();
+      }
     },
     getFreshBlockPropAmmOverlay(queryHead, opts) {
-      return propAmmCache.getFreshOverlay(queryHead, graph.currentSourceGeneration, opts);
+      const gen = graph.currentSourceGeneration;
+      if (opts?.streamName !== undefined) {
+        return propAmmCachesByStream.get(normalizeStreamCacheKey(opts.streamName))?.getFreshOverlay(queryHead, gen, opts) ?? null;
+      }
+      const primary = propAmmCache.getFreshOverlay(queryHead, gen, opts);
+      if (primary) return primary;
+      for (const cache of propAmmCachesByStream.values()) {
+        if (cache === propAmmCache) continue;
+        const ov = cache.getFreshOverlay(queryHead, gen, opts);
+        if (ov) return ov;
+      }
+      return null;
+    },
+    getFreshBlockPropAmmOverlays(queryHead, opts) {
+      const gen = graph.currentSourceGeneration;
+      const out: PropAmmPublishedOverlay[] = [];
+      for (const cache of propAmmCachesByStream.values()) {
+        const ov = cache.getFreshOverlay(queryHead, gen, opts);
+        if (ov) out.push(ov);
+      }
+      return Object.freeze(out);
     },
     async shutdown() {
       stopped = true;

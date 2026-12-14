@@ -8,6 +8,7 @@ import type { BuilderEvidenceSink } from "../../shared/builder-observations.js";
 import { resolveProfitMode } from "../../shared/profit-mode.js";
 import {
   DEFAULT_STATE_STREAM_BUILDER_NAMES,
+  DEFAULT_TITAN_EU_STREAM_BUILDER_NAMES,
   type BuilderEndpoint,
 } from "../../submitter.js";
 import {
@@ -46,6 +47,7 @@ import {
 } from "./backrun-victim-runtime.js";
 import type { assembleLiveBlockScanRuntime } from "./live-blockscan-runtime.js";
 import {
+  DEFAULT_TITAN_EU_STATE_STREAM_HTTP_TIMEOUT_MS,
   startBuilderStateStreamTrigger,
 } from "./builder-state-stream-trigger.js";
 import {
@@ -180,6 +182,8 @@ export interface PublicMempoolTriggerEnvSettings {
   readonly pammOverlayMode: PublicMempoolPammOverlayMode;
   readonly pammOverlayBuilders: readonly BuilderEndpoint[];
   readonly pammOverlayHttpTimeoutMs: number;
+  readonly titanEuPammOverlayBuilders: readonly BuilderEndpoint[];
+  readonly titanEuPammOverlayHttpTimeoutMs: number;
   readonly pammOverlayShadowLogPath: string;
   readonly indirectCallersSeedPath: string;
   readonly learnedCallersPath: string;
@@ -225,9 +229,20 @@ export function parsePublicMempoolTriggerEnv(input: {
   const pammOverlayBuilders = resolveConfiguredBuilderEndpoints(
     pammBuildersRaw ? pammBuildersRaw : DEFAULT_STATE_STREAM_BUILDER_NAMES,
   );
+  const explicitHttpTimeout = env.SEARCHER_STATE_STREAM_HTTP_TIMEOUT_MS?.trim();
   const pammOverlayHttpTimeoutMs = positiveInt(
-    env.SEARCHER_STATE_STREAM_HTTP_TIMEOUT_MS,
+    explicitHttpTimeout,
     DEFAULT_PROPAMM_BUILDER_HTTP_TIMEOUT_MS,
+  );
+  const titanEuPammBuildersRaw =
+    env.SEARCHER_PUBLIC_MEMPOOL_TITAN_EU_PAMM_BUILDERS?.trim() ||
+    env.SEARCHER_STATE_STREAM_TITAN_EU_BUILDERS?.trim();
+  const titanEuPammOverlayBuilders = resolveConfiguredBuilderEndpoints(
+    titanEuPammBuildersRaw ? titanEuPammBuildersRaw : DEFAULT_TITAN_EU_STREAM_BUILDER_NAMES,
+  );
+  const titanEuPammOverlayHttpTimeoutMs = positiveInt(
+    env.SEARCHER_STATE_STREAM_TITAN_EU_HTTP_TIMEOUT_MS?.trim() || explicitHttpTimeout,
+    DEFAULT_TITAN_EU_STATE_STREAM_HTTP_TIMEOUT_MS,
   );
   const pammOverlayShadowLogPath =
     env.SEARCHER_PUBLIC_MEMPOOL_OVERLAY_PAMM_SHADOW_LOG?.trim() ||
@@ -256,6 +271,8 @@ export function parsePublicMempoolTriggerEnv(input: {
     pammOverlayMode,
     pammOverlayBuilders,
     pammOverlayHttpTimeoutMs,
+    titanEuPammOverlayBuilders,
+    titanEuPammOverlayHttpTimeoutMs,
     pammOverlayShadowLogPath,
     indirectCallersSeedPath,
     learnedCallersPath,
@@ -571,6 +588,43 @@ export async function startPublicMempoolBackrunTrigger(input: {
         })
       : undefined;
 
+  const titanEuPammOverlayBuilderExecutor =
+    settings.pammOverlayMode !== "off"
+      ? new BuilderBundleExecutor({
+          bundleMode: "victim-backrun",
+          replacementDomain: "public-b-pamm",
+          builders: settings.titanEuPammOverlayBuilders,
+          httpTimeoutMs: settings.titanEuPammOverlayHttpTimeoutMs,
+          evidence: input.evidence,
+          dryRun: pammOverlayEffectiveDryRun,
+          allowLiveSubmission: !pammOverlayEffectiveDryRun && allowLive,
+          // Hard-locked safety invariants for Bucket B: N+1 only (span=1), 0 revertingTxHashes!
+          allowOurTxRevert: false,
+          targetBlockSpan: 1,
+          minNetProfitWei: settings.minNetProfitWei,
+          profitMode,
+          shadowLogPath: settings.pammOverlayShadowLogPath,
+          ...(pammOverlayEffectiveDryRun || !input.signerPrivateKey
+            ? {}
+            : { signerPrivateKey: input.signerPrivateKey }),
+          executorAddress: input.executorAddress,
+          redactionSecrets: secrets,
+          ...(env.SEARCHER_CREDIT_LIVE_MARKER_PATH
+            ? { creditLiveMarkerPath: env.SEARCHER_CREDIT_LIVE_MARKER_PATH }
+            : {}),
+          resolveEdgeForStandingGuard,
+          getCurrentHead: () => victimRuntime?.currentHead(),
+          getOwnerBalanceWei: async (_addr, headHash) => (await ownerStateReader.read(headHash)).balanceWei,
+          getOwnerNonce: async (_addr, headHash) => (await ownerStateReader.read(headHash)).nonce,
+          onLog: (level, msg) => {
+            const line = `[searcher/pamm-overlay-channel:titan-eu] ${safe(msg)}`;
+            if (level === "error") console.error(line);
+            else if (level === "warn") console.warn(line);
+            else console.log(line);
+          },
+        })
+      : undefined;
+
   const mevExecutor = mevCollector
     ? new MevBlockerExecutor({
         transport: {
@@ -678,10 +732,18 @@ export async function startPublicMempoolBackrunTrigger(input: {
                     victimRuntime!.getFreshBlockPropAmmOverlay(h, {
                       requireTrustedMetadata: !pammOverlayBuilderExecutor.dryRun,
                     }),
+                  getFreshOverlays: (h) =>
+                    victimRuntime!.getFreshBlockPropAmmOverlays(h, {
+                      requireTrustedMetadata: !pammOverlayBuilderExecutor.dryRun,
+                    }),
                   onBucketBWaveReady: async (wave, ctx) => {
                     const rawTx = tx.rawSignedTx ?? serializeBackrunTxToRawHex(tx) ?? undefined;
                     if (!rawTx) return;
-                    await pammOverlayBuilderExecutor.enqueueEvaluatedWave(wave, rawTx, {
+                    const targetExec =
+                      ctx.overlay.streamName === "titan-eu" && titanEuPammOverlayBuilderExecutor
+                        ? titanEuPammOverlayBuilderExecutor
+                        : pammOverlayBuilderExecutor;
+                    await targetExec.enqueueEvaluatedWave(wave, rawTx, {
                       dequeueGuard: ctx.checkOverlayStillValid,
                     });
                   },
@@ -750,6 +812,9 @@ export async function startPublicMempoolBackrunTrigger(input: {
     if (pammOverlayBuilderExecutor) {
       void pammOverlayBuilderExecutor.cancelExpiredBundles(headNumber, hashLower).catch(() => {});
     }
+    if (titanEuPammOverlayBuilderExecutor) {
+      void titanEuPammOverlayBuilderExecutor.cancelExpiredBundles(headNumber, hashLower).catch(() => {});
+    }
     if (mevExecutor) {
       void mevExecutor.cancelExpiredBundles(headNumber, hashLower).catch(() => {});
     }
@@ -789,9 +854,16 @@ export async function startPublicMempoolBackrunTrigger(input: {
       pammOverlayMode: settings.pammOverlayMode,
       ...(pammOverlayBuilderExecutor
         ? {
-            pammOverlayDryRunLogged: pammOverlayBuilderExecutor.dryRunLoggedCount,
-            pammOverlayLiveSubmitted: pammOverlayBuilderExecutor.submittedCount,
-            pammOverlayRejected: pammOverlayBuilderExecutor.rejectedCount,
+            pammOverlayDryRunLogged:
+              pammOverlayBuilderExecutor.dryRunLoggedCount +
+              (titanEuPammOverlayBuilderExecutor?.dryRunLoggedCount ?? 0),
+            pammOverlayLiveSubmitted:
+              pammOverlayBuilderExecutor.submittedCount +
+              (titanEuPammOverlayBuilderExecutor?.submittedCount ?? 0),
+            pammOverlayRejected:
+              pammOverlayBuilderExecutor.rejectedCount +
+              (titanEuPammOverlayBuilderExecutor?.rejectedCount ?? 0),
+            pammOverlayTitanEuLiveSubmitted: titanEuPammOverlayBuilderExecutor?.submittedCount ?? 0,
             pammOverlayDecisions: Object.fromEntries(bucketBDecisionCounts),
           }
         : {}),
@@ -902,6 +974,10 @@ export async function startPublicMempoolBackrunTrigger(input: {
       if (pammOverlayBuilderExecutor) {
         pammOverlayBuilderExecutor.close();
         await pammOverlayBuilderExecutor.flushDeliveries().catch(() => {});
+      }
+      if (titanEuPammOverlayBuilderExecutor) {
+        titanEuPammOverlayBuilderExecutor.close();
+        await titanEuPammOverlayBuilderExecutor.flushDeliveries().catch(() => {});
       }
       await orderflowJournal?.close().catch(() => {});
       indirectCallerTracker.flush();

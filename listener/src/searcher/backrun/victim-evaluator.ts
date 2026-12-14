@@ -347,6 +347,12 @@ export interface BucketBEvaluationSummary {
 
 export interface PublicBucketBOptions {
   readonly getFreshOverlay: (head: BackrunBlockHeader) => PublicPammOverlaySnapshotView | null;
+  /**
+   * Optional multi-stream accessor returning independent per-stream fresh overlays
+   * (e.g. `bombora` and `titan-eu`). Evaluated in strict per-stream isolation —
+   * NEVER merged across streams! Falls back to `[getFreshOverlay(head)]` when omitted.
+   */
+  readonly getFreshOverlays?: (head: BackrunBlockHeader) => readonly PublicPammOverlaySnapshotView[];
   readonly onBucketBWaveReady: (
     wave: BackrunEvaluatedWave,
     context: {
@@ -2929,8 +2935,16 @@ export class VictimOverlayEvaluator {
         } else {
           this.activeBucketBCount++;
           try {
-            const overlay = bucketBCfg.getFreshOverlay(head);
-            if (!overlay || overlay.quotes.length === 0) {
+            const rawOverlays = bucketBCfg.getFreshOverlays
+              ? bucketBCfg.getFreshOverlays(head)
+              : (() => {
+                  const single = bucketBCfg.getFreshOverlay(head);
+                  return single ? [single] : [];
+                })();
+            const freshOverlays = rawOverlays.filter(
+              (ov): ov is PublicPammOverlaySnapshotView => Boolean(ov && ov.quotes.length > 0),
+            );
+            if (freshOverlays.length === 0) {
               bucketBSummary = {
                 attempted: false,
                 decision: "skipped_no_fresh_overlay",
@@ -2942,28 +2956,31 @@ export class VictimOverlayEvaluator {
             } else {
               const rawVictimAddresses = new Set<string>(impact.rawTouchedAddresses ?? []);
               if (ctx.victimTarget) rawVictimAddresses.add(ctx.victimTarget);
-              const stateDiffOrderConflict = Object.keys(overlay.mergedStateDiff).some((addr) =>
-                rawVictimAddresses.has(addr.toLowerCase()),
-              );
-              if (stateDiffOrderConflict) {
-                bucketBSummary = {
-                  attempted: false,
-                  decision: "skipped_victim_state_diff_order_conflict",
-                  decisionId,
-                  passiveQuotesCount: 0,
-                  overlayCandidatesCount: 0,
-                  timingsMs: { total: performance.now() - bStart },
-                };
-              } else {
-                const measuredPostVictimIds = new Set<string>(postVictimQuotes.map((q) => q.edgeId));
-                const victimConflictEdges = this.opts.graph.expandRelatedEdgeIds([
-                  ...(impact.rawTouchedEdgeIds ?? []),
-                  ...impact.triggeredEdgeIds,
-                  ...attemptedEdgeIds,
-                  ...failedEdgeIds,
-                  ...cappedEdgeIds,
-                ]);
-                const victimRawPools = new Set<string>(impact.rawTouchedPoolKeys ?? []);
+              const measuredPostVictimIds = new Set<string>(postVictimQuotes.map((q) => q.edgeId));
+              const victimConflictEdges = this.opts.graph.expandRelatedEdgeIds([
+                ...(impact.rawTouchedEdgeIds ?? []),
+                ...impact.triggeredEdgeIds,
+                ...attemptedEdgeIds,
+                ...failedEdgeIds,
+                ...cappedEdgeIds,
+              ]);
+              const victimRawPools = new Set<string>(impact.rawTouchedPoolKeys ?? []);
+
+              interface PreparedSingleStreamBucketB {
+                readonly overlay: PublicPammOverlaySnapshotView;
+                readonly cleanPassiveQuotes: readonly BackrunPostVictimEdgeQuote[];
+                readonly bucketBDisabled: ReadonlySet<string>;
+              }
+
+              const preparedStreams: PreparedSingleStreamBucketB[] = [];
+              let sawNoUnconflictedPassive = false;
+              for (const overlay of freshOverlays) {
+                const stateDiffOrderConflict = Object.keys(overlay.mergedStateDiff).some((addr) =>
+                  rawVictimAddresses.has(addr.toLowerCase()),
+                );
+                if (stateDiffOrderConflict) {
+                  continue;
+                }
                 const passiveConflictEdges = new Set<string>([
                   ...effectiveDisabledIds,
                   ...overlay.disabledEdgeIds,
@@ -2994,179 +3011,245 @@ export class VictimOverlayEvaluator {
                 for (const measuredId of measuredPostVictimIds) {
                   bucketBDisabled.delete(measuredId);
                 }
-
                 if (cleanPassiveQuotes.length === 0) {
+                  sawNoUnconflictedPassive = true;
+                  continue;
+                }
+                preparedStreams.push({
+                  overlay,
+                  cleanPassiveQuotes,
+                  bucketBDisabled,
+                });
+              }
+
+              if (preparedStreams.length === 0) {
+                bucketBSummary = {
+                  attempted: false,
+                  decision: sawNoUnconflictedPassive
+                    ? "skipped_no_unconflicted_passive_quotes"
+                    : "skipped_victim_state_diff_order_conflict",
+                  decisionId,
+                  passiveQuotesCount: 0,
+                  overlayCandidatesCount: 0,
+                  timingsMs: { total: performance.now() - bStart },
+                };
+              } else {
+                // Evaluate each stream's PropAMM overlay in strict per-stream isolation — NEVER merging stateDiff across streams!
+                for (const ps of preparedStreams) {
+                  this.opts.graph.ensureStandbySlots(ps.cleanPassiveQuotes.map((q) => q.edgeId));
+                }
+                const perStreamOutcomes = await Promise.all(
+                  preparedStreams.map(async (ps) => {
+                    const streamHardDeadlineAtMs = Math.min(deadlineAtMs, ps.overlay.earliestExpiresAtMs);
+                    const streamEnumDeadlineAtMs = Math.min(
+                      streamHardDeadlineAtMs,
+                      Date.now() + Math.min(40, enumBudgetMs),
+                    );
+                    const bController = new AbortController();
+                    const bRemainMs = streamHardDeadlineAtMs - Date.now();
+                    const bTimer =
+                      bRemainMs > 0
+                        ? setTimeout(() => bController.abort(new Error("Bucket B deadline exceeded")), bRemainMs)
+                        : null;
+                    if (bRemainMs <= 0 || controller.signal.aborted) {
+                      bController.abort(new Error("Bucket B expired before start"));
+                    }
+                    const onParentAbort = () =>
+                      bController.abort(controller.signal.reason ?? new Error("parent eval aborted"));
+                    controller.signal.addEventListener("abort", onParentAbort, { once: true });
+
+                    const bCandidates: BackrunEvaluatedWave[] = [];
+                    let resB: BucketPipelineResult;
+                    try {
+                      resB = await executeOverlayBucket({
+                        bucketTag: "public-b-pamm",
+                        includeDecisionMeta: true,
+                        activeQuotes: postVictimQuotes,
+                        passiveQuotes: ps.cleanPassiveQuotes,
+                        requirePassiveEdge: true,
+                        disabledIds: ps.bucketBDisabled,
+                        extraStateDiff: ps.overlay.mergedStateDiff,
+                        ...(ps.overlay.feeRecipient ? { feeRecipient: ps.overlay.feeRecipient } : {}),
+                        maxCycles: Math.min(4, this.maxCyclesToEvaluate),
+                        strictEnumDeadline: true,
+                        enumDeadlineAtMs: streamEnumDeadlineAtMs,
+                        solverSignal: bController.signal,
+                        solverDeadlineAtMs: streamHardDeadlineAtMs,
+                        allowTailBudget: false,
+                        onQualifiedWave: async (w) => {
+                          bCandidates.push(w);
+                        },
+                      });
+                    } finally {
+                      if (bTimer) clearTimeout(bTimer);
+                      controller.signal.removeEventListener("abort", onParentAbort);
+                    }
+
+                    let streamBest: BackrunEvaluatedWave | undefined;
+                    for (const cand of bCandidates) {
+                      if (
+                        !streamBest ||
+                        cand.coinbaseBidWei > streamBest.coinbaseBidWei ||
+                        (cand.coinbaseBidWei === streamBest.coinbaseBidWei &&
+                          cand.expectedNetProfitWei > streamBest.expectedNetProfitWei)
+                      ) {
+                        streamBest = cand;
+                      }
+                    }
+                    return {
+                      ps,
+                      resB,
+                      streamBest,
+                      streamHardDeadlineAtMs,
+                    };
+                  }),
+                );
+
+                const totalPassiveQuotes = preparedStreams.reduce(
+                  (sum, ps) => sum + ps.cleanPassiveQuotes.length,
+                  0,
+                );
+                const totalOverlayCandidates = perStreamOutcomes.reduce(
+                  (sum, r) => sum + r.resB.enumRes.candidates.length,
+                  0,
+                );
+                const maxEnumMs = perStreamOutcomes.reduce(
+                  (mx, r) => Math.max(mx, r.resB.enumRes.elapsedMs),
+                  0,
+                );
+
+                let winnerEntry: (typeof perStreamOutcomes)[number] | undefined;
+                for (const entry of perStreamOutcomes) {
+                  if (!entry.streamBest) continue;
+                  if (
+                    !winnerEntry ||
+                    !winnerEntry.streamBest ||
+                    entry.streamBest.coinbaseBidWei > winnerEntry.streamBest.coinbaseBidWei ||
+                    (entry.streamBest.coinbaseBidWei === winnerEntry.streamBest.coinbaseBidWei &&
+                      entry.streamBest.expectedNetProfitWei > winnerEntry.streamBest.expectedNetProfitWei)
+                  ) {
+                    winnerEntry = entry;
+                  }
+                }
+
+                if (!winnerEntry || !winnerEntry.streamBest) {
                   bucketBSummary = {
-                    attempted: false,
-                    decision: "skipped_no_unconflicted_passive_quotes",
+                    attempted: true,
+                    decision: totalOverlayCandidates === 0 ? "no_dual_role_cycles" : "no_profitable_b_wave",
                     decisionId,
-                    passiveQuotesCount: 0,
-                    overlayCandidatesCount: 0,
-                    timingsMs: { total: performance.now() - bStart },
+                    passiveQuotesCount: totalPassiveQuotes,
+                    overlayCandidatesCount: totalOverlayCandidates,
+                    timingsMs: { enumerate: maxEnumMs, total: performance.now() - bStart },
                   };
                 } else {
-                  this.opts.graph.ensureStandbySlots(cleanPassiveQuotes.map((q) => q.edgeId));
-                  const bHardDeadlineAtMs = Math.min(deadlineAtMs, overlay.earliestExpiresAtMs);
-                  const bEnumDeadlineAtMs = Math.min(
-                    bHardDeadlineAtMs,
-                    Date.now() + Math.min(40, enumBudgetMs),
-                  );
-                  const bController = new AbortController();
-                  const bRemainMs = bHardDeadlineAtMs - Date.now();
-                  const bTimer =
-                    bRemainMs > 0
-                      ? setTimeout(() => bController.abort(new Error("Bucket B deadline exceeded")), bRemainMs)
-                      : null;
-                  if (bRemainMs <= 0 || controller.signal.aborted) {
-                    bController.abort(new Error("Bucket B expired before start"));
-                  }
-                  const onParentAbort = () =>
-                    bController.abort(controller.signal.reason ?? new Error("parent eval aborted"));
-                  controller.signal.addEventListener("abort", onParentAbort, { once: true });
+                  const bestB = winnerEntry.streamBest;
+                  const winningOverlay = winnerEntry.ps.overlay;
+                  const winningPassiveCount = winnerEntry.ps.cleanPassiveQuotes.length;
+                  const winningCandidatesCount = winnerEntry.resB.enumRes.candidates.length;
+                  const winningEnumMs = winnerEntry.resB.enumRes.elapsedMs;
+                  const bHardDeadlineAtMs = winnerEntry.streamHardDeadlineAtMs;
 
-                  const bCandidates: BackrunEvaluatedWave[] = [];
-                  let resB: BucketPipelineResult;
-                  try {
-                    resB = await executeOverlayBucket({
-                      bucketTag: "public-b-pamm",
-                      includeDecisionMeta: true,
-                      activeQuotes: postVictimQuotes,
-                      passiveQuotes: cleanPassiveQuotes,
-                      requirePassiveEdge: true,
-                      disabledIds: bucketBDisabled,
-                      extraStateDiff: overlay.mergedStateDiff,
-                      ...(overlay.feeRecipient ? { feeRecipient: overlay.feeRecipient } : {}),
-                      maxCycles: Math.min(4, this.maxCyclesToEvaluate),
-                      strictEnumDeadline: true,
-                      enumDeadlineAtMs: bEnumDeadlineAtMs,
-                      solverSignal: bController.signal,
-                      solverDeadlineAtMs: bHardDeadlineAtMs,
-                      allowTailBudget: false,
-                      onQualifiedWave: async (w) => {
-                        bCandidates.push(w);
-                      },
-                    });
-                  } finally {
-                    if (bTimer) clearTimeout(bTimer);
-                    controller.signal.removeEventListener("abort", onParentAbort);
-                  }
+                  // Wait for Bucket A to finish candidate updates, bounded strictly by winning B's quote expiry / deadline!
+                  const waitLeftMs = Math.max(0, bHardDeadlineAtMs - Date.now());
+                  let aWaitTimer: ReturnType<typeof setTimeout> | null = null;
+                  const racedA =
+                    waitLeftMs > 0
+                      ? await Promise.race([
+                          promiseA.then((r) => ({ settled: true as const, resA: r })),
+                          new Promise<{ readonly settled: false }>((resolve) => {
+                            aWaitTimer = setTimeout(() => resolve({ settled: false }), waitLeftMs);
+                          }),
+                        ])
+                      : { settled: false as const };
+                  if (aWaitTimer) clearTimeout(aWaitTimer);
 
-                  let bestB: BackrunEvaluatedWave | undefined;
-                  for (const cand of bCandidates) {
-                    if (
-                      !bestB ||
-                      cand.coinbaseBidWei > bestB.coinbaseBidWei ||
-                      (cand.coinbaseBidWei === bestB.coinbaseBidWei &&
-                        cand.expectedNetProfitWei > bestB.expectedNetProfitWei)
-                    ) {
-                      bestB = cand;
-                    }
-                  }
-
-                  if (!bestB) {
+                  if (
+                    !racedA.settled ||
+                    racedA.resA.abortedOrFailed ||
+                    aDispatchFailed ||
+                    controller.signal.aborted
+                  ) {
                     bucketBSummary = {
                       attempted: true,
-                      decision: resB.enumRes.candidates.length === 0 ? "no_dual_role_cycles" : "no_profitable_b_wave",
+                      decision: "dropped_a_timeout_or_unresolved",
                       decisionId,
-                      passiveQuotesCount: cleanPassiveQuotes.length,
-                      overlayCandidatesCount: resB.enumRes.candidates.length,
-                      timingsMs: { enumerate: resB.enumRes.elapsedMs, total: performance.now() - bStart },
+                      passiveQuotesCount: winningPassiveCount,
+                      overlayCandidatesCount: winningCandidatesCount,
+                      bestBWave: bestB,
+                      timingsMs: { enumerate: winningEnumMs, total: performance.now() - bStart },
                     };
                   } else {
-                    // Wait for Bucket A to finish candidate updates, bounded strictly by B's quote expiry / deadline!
-                    const waitLeftMs = Math.max(0, bHardDeadlineAtMs - Date.now());
-                    let aWaitTimer: ReturnType<typeof setTimeout> | null = null;
-                    const racedA =
-                      waitLeftMs > 0
-                        ? await Promise.race([
-                            promiseA.then((r) => ({ settled: true as const, resA: r })),
-                            new Promise<{ readonly settled: false }>((resolve) => {
-                              aWaitTimer = setTimeout(() => resolve({ settled: false }), waitLeftMs);
-                            }),
-                          ])
-                        : { settled: false as const };
-                    if (aWaitTimer) clearTimeout(aWaitTimer);
-
-                    if (
-                      !racedA.settled ||
-                      racedA.resA.abortedOrFailed ||
-                      aDispatchFailed ||
-                      controller.signal.aborted
+                    const bestASnapshot =
+                      aQualifiedSwapCount > 0
+                        ? { coinbaseBidWei: aBestBidWei, expectedNetProfitWei: aBestNetWei }
+                        : undefined;
+                    const readFreshWinningStreamOverlay = (): PublicPammOverlaySnapshotView | null => {
+                      if (bucketBCfg.getFreshOverlays) {
+                        const list = bucketBCfg.getFreshOverlays(head);
+                        return list.find((ov) => ov.streamName === winningOverlay.streamName) ?? null;
+                      }
+                      const cur = bucketBCfg.getFreshOverlay(head);
+                      return cur && cur.streamName === winningOverlay.streamName ? cur : null;
+                    };
+                    const checkOverlayStillValid = (): string | null => {
+                      const cur = readFreshWinningStreamOverlay();
+                      if (!cur) return "propamm_overlay_expired";
+                      if (
+                        cur.headNumber !== winningOverlay.headNumber ||
+                        cur.headHash !== winningOverlay.headHash ||
+                        cur.graphGeneration !== winningOverlay.graphGeneration ||
+                        cur.stateDiffDigest !== winningOverlay.stateDiffDigest ||
+                        Date.now() >= cur.earliestExpiresAtMs
+                      ) {
+                        return "propamm_overlay_version_changed";
+                      }
+                      return null;
+                    };
+                    const freshErr = checkOverlayStillValid();
+                    if (freshErr !== null) {
+                      bucketBSummary = {
+                        attempted: true,
+                        decision: "dropped_overlay_expired_or_stale_head",
+                        decisionId,
+                        passiveQuotesCount: winningPassiveCount,
+                        overlayCandidatesCount: winningCandidatesCount,
+                        ...(bestASnapshot ? { bestAWave: bestASnapshot } : {}),
+                        bestBWave: bestB,
+                        timingsMs: { enumerate: winningEnumMs, total: performance.now() - bStart },
+                      };
+                    } else if (
+                      aQualifiedSwapCount > 0 &&
+                      !(bestB.coinbaseBidWei > aBestBidWei && bestB.expectedNetProfitWei > aBestNetWei)
                     ) {
                       bucketBSummary = {
                         attempted: true,
-                        decision: "dropped_a_timeout_or_unresolved",
+                        decision: "dropped_not_strictly_dominant_over_a",
                         decisionId,
-                        passiveQuotesCount: cleanPassiveQuotes.length,
-                        overlayCandidatesCount: resB.enumRes.candidates.length,
+                        passiveQuotesCount: winningPassiveCount,
+                        overlayCandidatesCount: winningCandidatesCount,
+                        ...(bestASnapshot ? { bestAWave: bestASnapshot } : {}),
                         bestBWave: bestB,
-                        timingsMs: { enumerate: resB.enumRes.elapsedMs, total: performance.now() - bStart },
+                        timingsMs: { enumerate: winningEnumMs, total: performance.now() - bStart },
                       };
                     } else {
-                      const bestASnapshot =
-                        aQualifiedSwapCount > 0
-                          ? { coinbaseBidWei: aBestBidWei, expectedNetProfitWei: aBestNetWei }
-                          : undefined;
-                      const checkOverlayStillValid = (): string | null => {
-                        const cur = bucketBCfg.getFreshOverlay(head);
-                        if (!cur) return "propamm_overlay_expired";
-                        if (
-                          cur.headNumber !== overlay.headNumber ||
-                          cur.headHash !== overlay.headHash ||
-                          cur.graphGeneration !== overlay.graphGeneration ||
-                          cur.stateDiffDigest !== overlay.stateDiffDigest ||
-                          Date.now() >= cur.earliestExpiresAtMs
-                        ) {
-                          return "propamm_overlay_version_changed";
-                        }
-                        return null;
+                      const decision: BucketBDecisionReason =
+                        aQualifiedSwapCount > 0 ? "submitted_dual_dominant" : "submitted_a_no_solution";
+                      const latestOverlay = readFreshWinningStreamOverlay() ?? winningOverlay;
+                      await bucketBCfg.onBucketBWaveReady(bestB, {
+                        overlay: latestOverlay,
+                        checkOverlayStillValid,
+                      });
+                      bucketBSummary = {
+                        attempted: true,
+                        decision,
+                        decisionId,
+                        passiveQuotesCount: winningPassiveCount,
+                        overlayCandidatesCount: winningCandidatesCount,
+                        ...(bestASnapshot ? { bestAWave: bestASnapshot } : {}),
+                        bestBWave: bestB,
+                        submittedBWave: bestB,
+                        timingsMs: { enumerate: winningEnumMs, total: performance.now() - bStart },
                       };
-                      const freshErr = checkOverlayStillValid();
-                      if (freshErr !== null) {
-                        bucketBSummary = {
-                          attempted: true,
-                          decision: "dropped_overlay_expired_or_stale_head",
-                          decisionId,
-                          passiveQuotesCount: cleanPassiveQuotes.length,
-                          overlayCandidatesCount: resB.enumRes.candidates.length,
-                          ...(bestASnapshot ? { bestAWave: bestASnapshot } : {}),
-                          bestBWave: bestB,
-                          timingsMs: { enumerate: resB.enumRes.elapsedMs, total: performance.now() - bStart },
-                        };
-                      } else if (
-                        aQualifiedSwapCount > 0 &&
-                        !(bestB.coinbaseBidWei > aBestBidWei && bestB.expectedNetProfitWei > aBestNetWei)
-                      ) {
-                        bucketBSummary = {
-                          attempted: true,
-                          decision: "dropped_not_strictly_dominant_over_a",
-                          decisionId,
-                          passiveQuotesCount: cleanPassiveQuotes.length,
-                          overlayCandidatesCount: resB.enumRes.candidates.length,
-                          ...(bestASnapshot ? { bestAWave: bestASnapshot } : {}),
-                          bestBWave: bestB,
-                          timingsMs: { enumerate: resB.enumRes.elapsedMs, total: performance.now() - bStart },
-                        };
-                      } else {
-                        const decision: BucketBDecisionReason =
-                          aQualifiedSwapCount > 0 ? "submitted_dual_dominant" : "submitted_a_no_solution";
-                        const latestOverlay = bucketBCfg.getFreshOverlay(head)!;
-                        await bucketBCfg.onBucketBWaveReady(bestB, {
-                          overlay: latestOverlay,
-                          checkOverlayStillValid,
-                        });
-                        bucketBSummary = {
-                          attempted: true,
-                          decision,
-                          decisionId,
-                          passiveQuotesCount: cleanPassiveQuotes.length,
-                          overlayCandidatesCount: resB.enumRes.candidates.length,
-                          ...(bestASnapshot ? { bestAWave: bestASnapshot } : {}),
-                          bestBWave: bestB,
-                          submittedBWave: bestB,
-                          timingsMs: { enumerate: resB.enumRes.elapsedMs, total: performance.now() - bStart },
-                        };
-                      }
                     }
                   }
                 }

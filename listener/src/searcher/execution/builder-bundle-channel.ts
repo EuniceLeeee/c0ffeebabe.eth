@@ -7,6 +7,7 @@ import type { BuilderEvidenceSink } from "../../shared/builder-observations.js";
 import { ADDR } from "../../shared/constants/addresses.js";
 import { resolveProfitMode, type ProfitMode } from "../../shared/profit-mode.js";
 import {
+  ALL_KNOWN_BUILDER_ENDPOINTS,
   buildSignedBackrunTx,
   cancelBundleAtBuilder,
   DEFAULT_BUILDER_ENDPOINTS,
@@ -279,12 +280,14 @@ const RAW_TX_RE = /^0x[0-9a-fA-F]{10,}$/;
 const HASH_RE = /^0x[0-9a-fA-F]{64}$/;
 
 /**
- * Resolves builder endpoints from `DEFAULT_BUILDER_ENDPOINTS` by name (comma-separated string or array).
- * Fails closed on unknown builder names; defaults to all configured builders when omitted/empty.
+ * Resolves builder endpoints by name (comma-separated string or array).
+ * Fails closed on unknown builder names; defaults to `DEFAULT_BUILDER_ENDPOINTS` (8 public builders)
+ * when `names` is omitted/empty, while allowing explicit regional endpoints (e.g. `titan-eu`) from
+ * `ALL_KNOWN_BUILDER_ENDPOINTS` when `names` is specified without a custom `catalog`.
  */
 export function resolveConfiguredBuilderEndpoints(
   names?: string | readonly string[],
-  catalog: readonly BuilderEndpoint[] = DEFAULT_BUILDER_ENDPOINTS,
+  catalog?: readonly BuilderEndpoint[],
 ): readonly BuilderEndpoint[] {
   const tokens =
     typeof names === "string"
@@ -295,8 +298,9 @@ export function resolveConfiguredBuilderEndpoints(
       : Array.isArray(names)
         ? names.map((s) => s.trim().toLowerCase()).filter(Boolean)
         : [];
-  if (tokens.length === 0) return catalog;
-  const byName = new Map(catalog.map((b) => [b.name.toLowerCase(), b]));
+  if (tokens.length === 0) return catalog ?? DEFAULT_BUILDER_ENDPOINTS;
+  const lookupCatalog = catalog ?? ALL_KNOWN_BUILDER_ENDPOINTS;
+  const byName = new Map(lookupCatalog.map((b) => [b.name.toLowerCase(), b]));
   const out: BuilderEndpoint[] = [];
   const seen = new Set<string>();
   for (const name of tokens) {
