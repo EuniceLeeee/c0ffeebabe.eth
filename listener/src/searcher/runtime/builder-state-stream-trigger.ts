@@ -18,6 +18,7 @@ import type {
 } from "../backrun/victim-evaluator.js";
 import {
   BuilderBundleExecutor,
+  DEFAULT_PROPAMM_BUILDER_HTTP_TIMEOUT_MS,
   resolveConfiguredBuilderEndpoints,
 } from "../execution/builder-bundle-channel.js";
 import {
@@ -43,6 +44,7 @@ export interface BuilderStateStreamTriggerEnvSettings {
   readonly builders: readonly BuilderEndpoint[];
   readonly liveRequested: boolean;
   readonly evalTimeoutMs: number;
+  readonly httpTimeoutMs: number;
   readonly venueTtlMs: number;
   readonly maxProbeEdges: number;
   readonly minNetProfitWei: bigint;
@@ -84,6 +86,10 @@ export function parseBuilderStateStreamTriggerEnv(input: {
   );
   const liveRequested = env.SEARCHER_BUILDER_STATE_STREAM_LIVE === "1";
   const evalTimeoutMs = positiveInt(env.SEARCHER_STATE_STREAM_EVAL_TIMEOUT_MS, 180);
+  const httpTimeoutMs = positiveInt(
+    env.SEARCHER_STATE_STREAM_HTTP_TIMEOUT_MS,
+    DEFAULT_PROPAMM_BUILDER_HTTP_TIMEOUT_MS,
+  );
   const venueTtlMs = positiveInt(env.SEARCHER_STATE_STREAM_VENUE_TTL_MS, DEFAULT_STATE_STREAM_VENUE_TTL_MS);
   const maxProbeEdges = positiveInt(env.SEARCHER_STATE_STREAM_MAX_PROBE_EDGES, 128);
   const minNetProfitWei = positiveBigInt(env.SEARCHER_BACKRUN_MIN_NET_WEI, 1_000_000_000_000n);
@@ -110,6 +116,7 @@ export function parseBuilderStateStreamTriggerEnv(input: {
     builders,
     liveRequested,
     evalTimeoutMs,
+    httpTimeoutMs,
     venueTtlMs,
     maxProbeEdges,
     minNetProfitWei,
@@ -540,6 +547,7 @@ export async function startBuilderStateStreamTrigger(input: {
   const builderExecutor = new BuilderBundleExecutor({
     bundleMode: "state-stream-atomic",
     builders: settings.builders,
+    httpTimeoutMs: settings.httpTimeoutMs,
     evidence: input.evidence,
     dryRun: effectiveDryRun,
     allowLiveSubmission: allowLive,

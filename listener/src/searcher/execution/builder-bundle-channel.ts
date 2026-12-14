@@ -29,6 +29,8 @@ import {
   type StandingGuardEdge,
 } from "../standing-guard.js";
 
+export const DEFAULT_PROPAMM_BUILDER_HTTP_TIMEOUT_MS = 350;
+
 export interface BuilderBundleTransport {
   sendToBuilder(
     builder: BuilderEndpoint,
@@ -148,6 +150,8 @@ export interface BuilderBundleExecutorOptions {
   readonly builderNames?: string | readonly string[];
   readonly transport?: BuilderBundleTransport;
   readonly fetch?: typeof fetch;
+  /** Per-request HTTP timeout (ms) for builder send/cancel calls. Defaults to 350ms on PropAMM domains (`state-stream`, `public-b-pamm`) and 5,000ms on `public-a`. */
+  readonly httpTimeoutMs?: number;
   readonly evidence?: BuilderEvidenceSink;
   readonly dryRun?: boolean;
   readonly allowLiveSubmission?: boolean;
@@ -491,6 +495,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
   readonly dryRun: boolean;
   readonly allowOurTxRevert: boolean;
   readonly targetBlockSpan: 1 | 2;
+  readonly httpTimeoutMs: number | undefined;
   readonly builders: readonly BuilderEndpoint[];
   private readonly minNetProfitWei: bigint;
   private readonly stateStreamMinBidStepBps: bigint;
@@ -542,6 +547,16 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
     this.dryRun = opts.dryRun ?? true;
     this.allowOurTxRevert = this.bundleMode === "state-stream-atomic" ? false : (opts.allowOurTxRevert ?? false);
     this.targetBlockSpan = this.bundleMode === "state-stream-atomic" ? 1 : (opts.targetBlockSpan === 2 ? 2 : 1);
+    if (opts.httpTimeoutMs !== undefined) {
+      if (!Number.isFinite(opts.httpTimeoutMs) || opts.httpTimeoutMs <= 0) {
+        throw new Error(`BuilderBundleExecutor httpTimeoutMs must be a positive number, got ${opts.httpTimeoutMs}`);
+      }
+      this.httpTimeoutMs = Math.floor(opts.httpTimeoutMs);
+    } else if (this.replacementDomain === "state-stream" || this.replacementDomain === "public-b-pamm") {
+      this.httpTimeoutMs = DEFAULT_PROPAMM_BUILDER_HTTP_TIMEOUT_MS;
+    } else {
+      this.httpTimeoutMs = undefined;
+    }
     this.minNetProfitWei = opts.minNetProfitWei ?? 1_000_000_000_000n;
     this.stateStreamMinBidStepBps = BigInt(Math.max(0, Math.floor(opts.stateStreamMinBidStepBps ?? 500)));
     this.stateStreamMinBidStepWei = opts.stateStreamMinBidStepWei ?? 5_000_000_000_000n;
@@ -553,11 +568,13 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
     this.transport = opts.transport ?? {
       sendToBuilder: (builder, bundle, wallet, liveSession, observation) =>
         sendBundleToBuilder(builder, bundle, wallet, liveSession, {
+          ...(this.httpTimeoutMs !== undefined ? { timeoutMs: this.httpTimeoutMs } : {}),
           ...observation,
           ...(opts.fetch ? { fetch: opts.fetch } : {}),
         }),
       cancelAtBuilder: (builder, replacementUuid, wallet, observation) =>
         cancelBundleAtBuilder(builder, replacementUuid, wallet, {
+          ...(this.httpTimeoutMs !== undefined ? { timeoutMs: this.httpTimeoutMs } : {}),
           ...observation,
           ...(opts.fetch ? { fetch: opts.fetch } : {}),
         }),

@@ -22,6 +22,7 @@ import type {
 } from "../backrun/victim-evaluator.js";
 import {
   BuilderBundleExecutor,
+  DEFAULT_PROPAMM_BUILDER_HTTP_TIMEOUT_MS,
   resolveConfiguredBuilderEndpoints,
 } from "../execution/builder-bundle-channel.js";
 import { MevBlockerExecutor } from "../execution/mev-blocker-channel.js";
@@ -178,6 +179,7 @@ export interface PublicMempoolTriggerEnvSettings {
   readonly shadowLogPath: string;
   readonly pammOverlayMode: PublicMempoolPammOverlayMode;
   readonly pammOverlayBuilders: readonly BuilderEndpoint[];
+  readonly pammOverlayHttpTimeoutMs: number;
   readonly pammOverlayShadowLogPath: string;
   readonly indirectCallersSeedPath: string;
   readonly learnedCallersPath: string;
@@ -223,6 +225,10 @@ export function parsePublicMempoolTriggerEnv(input: {
   const pammOverlayBuilders = resolveConfiguredBuilderEndpoints(
     pammBuildersRaw ? pammBuildersRaw : DEFAULT_STATE_STREAM_BUILDER_NAMES,
   );
+  const pammOverlayHttpTimeoutMs = positiveInt(
+    env.SEARCHER_STATE_STREAM_HTTP_TIMEOUT_MS,
+    DEFAULT_PROPAMM_BUILDER_HTTP_TIMEOUT_MS,
+  );
   const pammOverlayShadowLogPath =
     env.SEARCHER_PUBLIC_MEMPOOL_OVERLAY_PAMM_SHADOW_LOG?.trim() ||
     join(dirname(shadowLogPath), "backrun-pamm-overlay-shadow.jsonl");
@@ -249,6 +255,7 @@ export function parsePublicMempoolTriggerEnv(input: {
     shadowLogPath,
     pammOverlayMode,
     pammOverlayBuilders,
+    pammOverlayHttpTimeoutMs,
     pammOverlayShadowLogPath,
     indirectCallersSeedPath,
     learnedCallersPath,
@@ -533,6 +540,7 @@ export async function startPublicMempoolBackrunTrigger(input: {
           bundleMode: "victim-backrun",
           replacementDomain: "public-b-pamm",
           builders: settings.pammOverlayBuilders,
+          httpTimeoutMs: settings.pammOverlayHttpTimeoutMs,
           evidence: input.evidence,
           dryRun: pammOverlayEffectiveDryRun,
           allowLiveSubmission: !pammOverlayEffectiveDryRun && allowLive,

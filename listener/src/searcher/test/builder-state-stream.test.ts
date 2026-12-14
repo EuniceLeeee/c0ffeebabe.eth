@@ -26,6 +26,7 @@ import {
   BuilderBundleExecutor,
   buildSafeBuilderBundlePayload,
   buildSafeStateStreamBundlePayload,
+  DEFAULT_PROPAMM_BUILDER_HTTP_TIMEOUT_MS,
   encodeBuilderWireReplacementUuid,
   resolveConfiguredBuilderEndpoints,
 } from "../execution/builder-bundle-channel.js";
@@ -52,6 +53,7 @@ import {
 import {
   parseBackrunTriggerConfig,
   parsePublicMempoolPammOverlayMode,
+  parsePublicMempoolTriggerEnv,
 } from "../runtime/public-mempool-backrun-trigger.js";
 import {
   buildEthSimulateV1ExecutionInput,
@@ -2801,6 +2803,143 @@ test("Commit 4 dual-bucket A/B & Rust dual-role mask: 32+1 retention, 0 extra R1
     assert.equal(logA.decisionId, logB.decisionId);
     assert.equal(logA.bucket, "public-a");
     assert.equal(logB.bucket, "public-b-pamm");
+  } finally {
+    if (prevPath === undefined) delete process.env.SEARCHER_LIVE_SESSION_PATH;
+    else process.env.SEARCHER_LIVE_SESSION_PATH = prevPath;
+    if (prevId === undefined) delete process.env.SEARCHER_LIVE_SESSION_ID;
+    else process.env.SEARCHER_LIVE_SESSION_ID = prevId;
+    rmSync(permitDir, { recursive: true, force: true });
+  }
+});
+
+test("PropAMM builder HTTP timeout defaults to 350ms on state-stream & public-b-pamm, preserves 5s default on public-a, and aborts hung endpoint fast", async () => {
+  assert.equal(DEFAULT_PROPAMM_BUILDER_HTTP_TIMEOUT_MS, 350);
+
+  const execPublicA = new BuilderBundleExecutor({ replacementDomain: "public-a" });
+  const execBucketB = new BuilderBundleExecutor({ replacementDomain: "public-b-pamm" });
+  const execStateStream = new BuilderBundleExecutor({ bundleMode: "state-stream-atomic" });
+  assert.equal(execPublicA.httpTimeoutMs, undefined, "public-a keeps 5s block-level default");
+  assert.equal(execBucketB.httpTimeoutMs, 350, "public-b-pamm defaults to 350ms");
+  assert.equal(execStateStream.httpTimeoutMs, 350, "state-stream defaults to 350ms");
+
+  const ssEnvDefault = parseBuilderStateStreamTriggerEnv({ env: {} });
+  assert.equal(ssEnvDefault.httpTimeoutMs, 350);
+  const ssEnvCustom = parseBuilderStateStreamTriggerEnv({
+    env: { SEARCHER_STATE_STREAM_HTTP_TIMEOUT_MS: "280" },
+  });
+  assert.equal(ssEnvCustom.httpTimeoutMs, 280);
+
+  const pmEnvDefault = parsePublicMempoolTriggerEnv({
+    env: {},
+    rpcUrl: "http://127.0.0.1:8545",
+  });
+  assert.equal(pmEnvDefault.pammOverlayHttpTimeoutMs, 350);
+  const pmEnvCustom = parsePublicMempoolTriggerEnv({
+    env: { SEARCHER_STATE_STREAM_HTTP_TIMEOUT_MS: "300" },
+    rpcUrl: "http://127.0.0.1:8545",
+  });
+  assert.equal(pmEnvCustom.pammOverlayHttpTimeoutMs, 300);
+
+  // Verify real fetch AbortSignal cuts off a stalled builder endpoint fast instead of blocking lane for 5,000ms
+  const wallet = ethers.Wallet.createRandom();
+  const permitDir = mkdtempSync("/tmp/propamm-http-timeout-");
+  const permitPath = join(permitDir, "session.json");
+  const sessionId = "propamm-http-timeout-session";
+  const now = Date.now();
+  chmodSync(permitDir, 0o700);
+  writeFileSync(
+    permitPath,
+    JSON.stringify({
+      schemaVersion: 1,
+      runId: sessionId,
+      mode: "backrun",
+      profitMode: "positive-ev",
+      wallet: wallet.address,
+      executor: EXECUTOR,
+      chainId: 1,
+      status: "active",
+      firstTargetBlock: SAMPLE_HEAD.number + 1,
+      lastTargetBlock: SAMPLE_HEAD.number + 5,
+      maxBlocks: 5,
+      startedAtMs: now - 1000,
+      deadlineAtMs: now + 60_000,
+      validUntilMs: now + 20_000,
+      baselineBalanceWei: "100000000000000000",
+      minimumBalanceWei: "80000000000000000",
+      maxWalletWei: "200000000000000000",
+    }),
+    { mode: 0o600 },
+  );
+  chmodSync(permitPath, 0o600);
+  const prevPath = process.env.SEARCHER_LIVE_SESSION_PATH;
+  const prevId = process.env.SEARCHER_LIVE_SESSION_ID;
+  process.env.SEARCHER_LIVE_SESSION_PATH = permitPath;
+  process.env.SEARCHER_LIVE_SESSION_ID = sessionId;
+
+  try {
+    let abortedQuickly = false;
+    const hungFetch: typeof fetch = (_url, init) =>
+      new Promise((_resolve, reject) => {
+        const sig = init?.signal;
+        if (sig?.aborted) {
+          abortedQuickly = true;
+          reject(sig.reason ?? new DOMException("The operation was aborted.", "AbortError"));
+          return;
+        }
+        sig?.addEventListener(
+          "abort",
+          () => {
+            abortedQuickly = true;
+            reject(sig.reason ?? new DOMException("The operation was aborted.", "AbortError"));
+          },
+          { once: true },
+        );
+      });
+
+    const fastTimeoutExec = new BuilderBundleExecutor({
+      bundleMode: "state-stream-atomic",
+      builderNames: ["bombora"],
+      httpTimeoutMs: 60,
+      dryRun: false,
+      allowLiveSubmission: true,
+      signerPrivateKey: wallet.privateKey,
+      executorAddress: EXECUTOR,
+      creditLiveMarkerPath: MISSING_CREDIT_MARKER,
+      resolveEdgeForStandingGuard: () => ({ leavesStandingPosition: false, slotKind: "swap" }),
+      getOwnerNonce: async () => 7,
+      getOwnerBalanceWei: async () => 100_000_000_000_000_000n,
+      fetch: hungFetch,
+    });
+
+    const t0 = performance.now();
+    const wave: BackrunEvaluatedWave = {
+      wave: 1,
+      victimTxHash: "0x" + "77".repeat(32),
+      targetBlock: SAMPLE_HEAD.number + 1,
+      replacementUuid: `state-stream:bombora:${SAMPLE_HEAD.number + 1}`,
+      edgeIds: ["prop-timeout-edge"],
+      amountInWeth: 20_000_000_000_000_000n,
+      profitToken: ADDR.WETH,
+      expectedGrossProfitRaw: 300_000_000_000_000n,
+      bribeMode: "coinbase-transfer",
+      maxPriorityFeePerGas: 0n,
+      fastV3SweepSupported: true,
+      executeCalldataHex: "0x061cf194",
+      sweepCalldataHex: "0x061cf194",
+      expectedGrossProfitWeth: 300_000_000_000_000n,
+      expectedBaseGasCostWei: 20_000_000_000_000n,
+      coinbaseBidWei: 250_000_000_000_000n,
+      expectedNetProfitWei: 30_000_000_000_000n,
+      gasUsed: 200_000n,
+      nextBaseFeePerGas: 100_000_000n,
+      evalMs: 4,
+    };
+    const res = await fastTimeoutExec.submitStateStreamWave(wave);
+    const elapsedMs = performance.now() - t0;
+    assert.equal(abortedQuickly, true, "hung builder fetch must abort on httpTimeoutMs");
+    assert.ok(elapsedMs < 500, `hung builder fetch must release lane well below 5000ms (took ${elapsedMs.toFixed(1)}ms)`);
+    assert.equal(res.accepted, false);
+    assert.equal(fastTimeoutExec.remoteOrderUnknownCount, 1);
   } finally {
     if (prevPath === undefined) delete process.env.SEARCHER_LIVE_SESSION_PATH;
     else process.env.SEARCHER_LIVE_SESSION_PATH = prevPath;
