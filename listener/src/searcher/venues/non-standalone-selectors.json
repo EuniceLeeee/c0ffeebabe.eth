@@ -270,7 +270,7 @@
     "0xc3251075": {
       "signature": "metricOmmSwapCallback(int256,int256,bytes)",
       "category": "amm-callback",
-      "reason": "Metric OMM permissioned pool swap callback"
+      "reason": "Metric OMM Pool swap settlement callback invoked on caller during 0xe24f0884 swap"
     },
     "0x31f57072": {
       "signature": "onMorphoFlashLoan(uint256,bytes)",
@@ -859,43 +859,38 @@
     },
     "0x865f5093": {
       "signature": "exactInputSingle((address,address,address,bool,uint128,uint128,address,uint256,uint128,bytes))",
-      "category": "permissioned-pmm-rfq",
-      "reason": "Metric OMM permissioned router; verified on-chain to revert for unprivileged callers"
-    },
-    "0xe24f0884": {
-      "signature": "swap(address,bool,int128,uint128,bytes,bytes)",
-      "category": "permissioned-pmm-rfq",
-      "reason": "Metric OMM permissioned pool swap; reverts outside whitelisted Metric router"
+      "category": "outer-router",
+      "reason": "Metric OMM outer router wrapper; underlying Metric OMM pool swaps are adapted directly at 0xe24f0884"
     },
     "0xa991dd8b": {
       "signature": "afterSwap((address,address,bool,int256,uint160,bytes,uint160,int24),(int256,int256,uint24,bool,uint256,uint128,uint128,uint128,int56,uint128,bool))",
-      "category": "permissioned-pmm-rfq",
-      "reason": "Metric OMM permissioned pool afterSwap hook"
+      "category": "v4-pool-manager-inner",
+      "reason": "Uniswap V4 / Metric hook internal afterSwap lifecycle callback"
     },
     "0xd3e6bf58": {
       "signature": "beforeSwap((address,address,bool,int256,uint160,bytes,uint160,int24))",
-      "category": "permissioned-pmm-rfq",
-      "reason": "Metric OMM permissioned pool beforeSwap hook"
+      "category": "v4-pool-manager-inner",
+      "reason": "Uniswap V4 / Metric hook internal beforeSwap lifecycle callback"
     },
     "0xe6a7bba0": {
       "signature": "afterSwap(address,address,bool,int128,uint128,uint256,uint256,uint128,uint128,uint128,int128,int128,uint256,bytes)",
-      "category": "permissioned-pmm-rfq",
-      "reason": "Metric OMM permissioned pool afterSwap hook"
+      "category": "protocol-hook-helper",
+      "reason": "Metric OMM pool internal afterSwap hook invoked inside adapted 0xe24f0884 swap"
     },
     "0x3b9009e0": {
       "signature": "beforeSwap(address,address,bool,int128,uint128,uint256,uint128,uint128,uint128,bytes)",
-      "category": "permissioned-pmm-rfq",
-      "reason": "Metric OMM permissioned pool beforeSwap hook"
+      "category": "protocol-hook-helper",
+      "reason": "Metric OMM pool internal beforeSwap hook invoked inside adapted 0xe24f0884 swap"
     },
     "0x171755b1": {
       "signature": "getQuote()",
-      "category": "permissioned-pmm-rfq",
-      "reason": "Metric OMM permissioned oracle/quote helper"
+      "category": "protocol-hook-helper",
+      "reason": "Metric OMM pool internal oracle quote helper invoked inside adapted 0xe24f0884 swap"
     },
     "0xe3079c1b": {
       "signature": "price(bytes32,address)",
-      "category": "permissioned-pmm-rfq",
-      "reason": "Metric OMM permissioned price feed helper"
+      "category": "protocol-hook-helper",
+      "reason": "Metric OMM pool internal price feed helper invoked inside adapted 0xe24f0884 swap"
     },
     "0x4dcebcba": {
       "signature": "swapSingle((uint256,address,address,uint256,address,address,uint256,uint256,address,uint256,uint256),(bytes,uint256),uint256)",

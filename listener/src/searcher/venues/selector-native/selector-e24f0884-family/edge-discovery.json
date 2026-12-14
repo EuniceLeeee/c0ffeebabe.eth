@@ -1,0 +1,58 @@
+{
+  "type": "eventSwap",
+  "source": {
+    "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+    "inputs": [
+      "0xe24f0884",
+      "0x23b872dd",
+      "0xa9059cbb"
+    ],
+    "outputs": [
+      "0xe24f0884"
+    ],
+    "call": {
+      "minArgs": 6,
+      "nonZeroSender": true,
+      "senderNotTarget": true,
+      "addrArgs": {
+        "recipient": {
+          "index": 0,
+          "notTarget": true
+        }
+      }
+    },
+    "event": {
+      "topic0": "0x9734819749a91fc3be03ea83205f924ee08479bd3f0da48efc91d94d050cac1e",
+      "topicCount": 3,
+      "dataWords": 3,
+      "matchAddr": {
+        "topic1": "$sender",
+        "topic2": "$recipient"
+      }
+    },
+    "returnFallback": {
+      "kind": "signedPairZeroForOneArg",
+      "zeroForOneArg": 1,
+      "evidence": "metric-omm-swap-return-fallback"
+    },
+    "settlement": {
+      "order": "transfersBeforeEvent",
+      "afterPrevEvent": true,
+      "in": {
+        "scope": "subtree",
+        "beforeEvent": true,
+        "forbidZeroEmitter": false,
+        "notFrom": "$target",
+        "to": "$target"
+      },
+      "out": {
+        "scope": "subtree",
+        "beforeEvent": true,
+        "forbidZeroEmitter": false,
+        "from": "$target",
+        "to": "$recipient"
+      }
+    },
+    "evidence": "metric-omm-swap-event-transfer-pair"
+  }
+}

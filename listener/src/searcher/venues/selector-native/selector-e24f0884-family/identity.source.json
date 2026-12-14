@@ -1,0 +1,33 @@
+{
+  "format": "identity-options/v1",
+  "selector": "0xe24f0884",
+  "signature": "function swap(address, bool, int128, uint128, bytes, bytes) returns (int256, int256)",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_E24F0884_ENABLED"
+  },
+  "options": [
+    {
+      "id": "zero-for-one",
+      "tokenIn": {
+        "call": "function getImmutables() view returns ((address,address,address,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256))",
+        "tupleField": 1
+      },
+      "tokenOut": {
+        "call": "function getImmutables() view returns ((address,address,address,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256))",
+        "tupleField": 2
+      }
+    },
+    {
+      "id": "one-for-zero",
+      "tokenIn": {
+        "call": "function getImmutables() view returns ((address,address,address,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256))",
+        "tupleField": 2
+      },
+      "tokenOut": {
+        "call": "function getImmutables() view returns ((address,address,address,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256))",
+        "tupleField": 1
+      }
+    }
+  ]
+}

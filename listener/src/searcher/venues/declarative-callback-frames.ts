@@ -430,7 +430,7 @@ export function emitDeclarativeCallbackFrame(spec: DeclarativeCallbackFrame, emi
   const { dataArgument: _, dataLayout: _layout, ...outerCall } = spec.call;
   const outgoingPayload = encodeCallbackPayload(spec.call.dataLayout, payload), incomingPayload = encodeCallbackPayload(cb.dataLayout, payload);
   const args = [...spec.call.args]; args.splice(spec.call.dataArgument, 0, outgoingPayload.data);
-  const encoded = encodeDeclarativeCall(spec.call.signature, args);
+  const encoded = encodeDeclarativeCall(spec.call.signature, args, { checkedIntegers: true });
   const outgoingOffset = payloadOffset(spec.call.signature, spec.call.dataArgument, encoded.data) + outgoingPayload.payloadOffset;
   const incomingOffset = incomingBaseOffset(cb.signature, cb.dataArgument, incoming) + incomingPayload.payloadOffset;
   const held = [emit.word(ref("amountIn")), ...seeds.map(seed => emit.word(seed.value))];
