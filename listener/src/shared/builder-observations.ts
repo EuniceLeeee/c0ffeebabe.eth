@@ -48,6 +48,97 @@ export function classifyTitanSubmissionReceipt(input: {
   return { accepted: true, receiptStatus: "rpc_acknowledged", bundleHash: hash };
 }
 
+/**
+ * Validates standard JSON-RPC 2.0 `eth_sendBundle` / `mev_sendBundle` receipts for non-Titan builders.
+ * Rejects HTTP 200 non-JSON, empty objects, missing/null `result`, mismatched `id`, or invalid `bundleHash`
+ * as `receiptStatus: "unconfirmed"` (`accepted: false`) rather than false-positive `accepted: true`.
+ */
+export function classifyJsonRpcSubmissionReceipt(input: {
+  ok: boolean;
+  status: number;
+  redactedBody: string;
+}, expectedId: number | string): SubmissionReceipt {
+  const unconfirmed = (reason: string): SubmissionReceipt => ({
+    accepted: false,
+    receiptStatus: "unconfirmed",
+    error: reason,
+  });
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(input.redactedBody);
+  } catch {
+    return unconfirmed(input.ok ? "malformed_response" : `http_error:${input.status}`);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return unconfirmed(input.ok ? "malformed_response" : `http_error:${input.status}`);
+  }
+  const rpc = parsed as Record<string, unknown>;
+  if (rpc.jsonrpc !== undefined && rpc.jsonrpc !== "2.0") {
+    return unconfirmed("invalid_rpc_version");
+  }
+  if (rpc.error != null) {
+    if (rpc.result != null) {
+      return unconfirmed("conflicting_rpc_result_and_error");
+    }
+    if (rpc.id !== undefined && rpc.id !== null && rpc.id !== expectedId) {
+      return unconfirmed("response_id_mismatch");
+    }
+    const errObj =
+      typeof rpc.error === "object" && !Array.isArray(rpc.error)
+        ? (rpc.error as Record<string, unknown>)
+        : null;
+    const errMsg =
+      errObj && typeof errObj.message === "string" && errObj.message.trim().length > 0
+        ? errObj.message
+        : JSON.stringify(rpc.error);
+    return {
+      accepted: false,
+      receiptStatus: input.ok ? "rpc_rejected" : "unconfirmed",
+      error: errMsg,
+    };
+  }
+  if (!input.ok) {
+    return unconfirmed(`http_error:${input.status}`);
+  }
+  if (rpc.id !== expectedId) {
+    return unconfirmed("response_id_mismatch");
+  }
+  if (!Object.hasOwn(rpc, "result") || rpc.result === null || rpc.result === undefined) {
+    return unconfirmed("missing_rpc_result");
+  }
+  const result = rpc.result;
+  if (typeof result === "string") {
+    const trimmed = result.trim();
+    if (trimmed.length === 0) return unconfirmed("empty_rpc_result");
+    if (trimmed.startsWith("0x") && !/^0x[0-9a-f]{64}$/i.test(trimmed)) {
+      return unconfirmed("invalid_bundle_hash");
+    }
+    return {
+      accepted: true,
+      receiptStatus: "rpc_acknowledged",
+      ...(/^0x[0-9a-f]{64}$/i.test(trimmed) ? { bundleHash: trimmed } : {}),
+    };
+  }
+  if (typeof result === "object" && !Array.isArray(result)) {
+    const obj = result as Record<string, unknown>;
+    if (Object.keys(obj).length === 0) {
+      return unconfirmed("empty_rpc_result");
+    }
+    if (obj.bundleHash !== undefined && obj.bundleHash !== null) {
+      if (typeof obj.bundleHash !== "string" || !/^0x[0-9a-f]{64}$/i.test(obj.bundleHash)) {
+        return unconfirmed("invalid_bundle_hash");
+      }
+      return {
+        accepted: true,
+        receiptStatus: "rpc_acknowledged",
+        bundleHash: obj.bundleHash,
+      };
+    }
+    return { accepted: true, receiptStatus: "rpc_acknowledged" };
+  }
+  return unconfirmed("invalid_rpc_result");
+}
+
 class BuilderResponseTooLargeError extends Error {
   override name = "BuilderResponseTooLargeError";
   constructor(readonly observedBytes: number, readonly limitBytes: number) {
@@ -125,7 +216,15 @@ export async function observedBuilderRequest(input: {
   readonly timeoutMs?: number;
   readonly signal?: AbortSignal;
   readonly maxResponseBytes?: number;
-}): Promise<{ ok: boolean; status: number; redactedBody: string; requestId: string }> {
+}): Promise<{
+  ok: boolean;
+  status: number;
+  redactedBody: string;
+  requestId: string;
+  requestStartedAtMs: number;
+  sendStartedAtMs: number | null;
+  responseAtMs: number;
+}> {
   const requestId = randomUUID();
   const started = performance.now();
   const base = {
@@ -205,7 +304,15 @@ export async function observedBuilderRequest(input: {
     response_bytes: Buffer.byteLength(result.rawBody), response_truncated: false,
     response_sha256: createHash("sha256").update(result.rawBody).digest("hex"),
   });
-  return { ok: result.ok, status: result.status, redactedBody, requestId };
+  return {
+    ok: result.ok,
+    status: result.status,
+    redactedBody,
+    requestId,
+    requestStartedAtMs: base.request_started_at_ms,
+    sendStartedAtMs: sentAt,
+    responseAtMs: completedAt,
+  };
 }
 
 /** Read-only: the verified Titan stats API needs neither a key nor a signature. */

@@ -157,15 +157,15 @@ async function main(): Promise<void> {
       victimTxHash: "", backrunCalldata: params.calldataHex, targetBlock: params.targetBlock,
       expectedProfit: 64_001n, expectedProfitEth: positiveGrossProfit, bribeWei: grossParams.bribeWei,
       maxBaseFeePerGas: params.maxBaseFeePerGas, gasUsed: params.gasUsed });
-    assert.equal(grossResult.filter(r => r.accepted).length, 5);
-    assert.equal(signs, 1); assert.equal(sends, 5);
+    assert.equal(grossResult.filter(r => r.accepted).length, 8);
+    assert.equal(signs, 1); assert.equal(sends, 8);
     reset(); write({ profitMode: "positive-gross-profit" });
     const evFirst = await router.submit({ mode: "standalone", profitMode: "positive-ev",
       victimTxHash: "", backrunCalldata: params.calldataHex, targetBlock: params.targetBlock + 1,
       expectedProfit: 64_001n, expectedProfitEth: 1_000_000_000_000_000n, bribeWei: 1n,
       maxBaseFeePerGas: params.maxBaseFeePerGas, gasUsed: params.gasUsed });
-    assert.equal(evFirst.filter(r => r.accepted).length, 5);
-    assert.equal(signs, 1); assert.equal(sends, 5);
+    assert.equal(evFirst.filter(r => r.accepted).length, 8);
+    assert.equal(signs, 1); assert.equal(sends, 8);
     reset(); write({ profitMode: "positive-gross-profit" });
     const unsafeEv = await router.submit({ mode: "standalone", profitMode: "positive-ev",
       victimTxHash: "", backrunCalldata: params.calldataHex, targetBlock: params.targetBlock,
@@ -197,11 +197,11 @@ async function main(): Promise<void> {
     reset();
     const result = await submitStandaloneBundle(params);
     assert.equal(signs, 1);
-    assert.equal(auths, 1);
-    assert.equal(sends, 5);
-    assert.equal(result.filter((entry) => entry.accepted).length, 5);
+    assert.equal(auths, 2);
+    assert.equal(sends, 8);
+    assert.equal(result.filter((entry) => entry.accepted).length, 8);
     assert.deepEqual(result.map((entry) => entry.builder), [
-      "flashbots", "titan", "beaverbuild", "bombora", "bobthebuilder",
+      "flashbots", "titan", "beaverbuild", "bombora", "bobthebuilder", "buildernet", "quasar", "eureka",
     ]);
     const expectedUrls = [
       "https://relay.flashbots.net",
@@ -209,6 +209,9 @@ async function main(): Promise<void> {
       "https://rpc.beaverbuild.org",
       "https://rpc.bombora.build",
       "https://rpc.bobthebuilder.xyz",
+      "https://rpc.buildernet.org",
+      "https://rpc.quasar.win",
+      "https://rpc.eurekabuilder.xyz",
     ].sort();
     function assertRequests(txs: string[]): void {
       assert.deepEqual(requests.map((request) => request.url).sort(), expectedUrls);
@@ -218,7 +221,9 @@ async function main(): Promise<void> {
         assert.deepEqual(body.params, [{ txs, blockNumber: "0x65" }]);
         const headers = request.init?.headers as Record<string, string>;
         assert.equal(headers["X-Flashbots-Signature"],
-          request.url === "https://relay.flashbots.net" ? WALLET + ":mock-auth" : undefined);
+          request.url === "https://relay.flashbots.net" || request.url === "https://rpc.buildernet.org"
+            ? WALLET + ":mock-auth"
+            : undefined);
       }
     }
     assertRequests(["0x01"]);
@@ -227,7 +232,7 @@ async function main(): Promise<void> {
     reset();
     failingBuilderUrl = TITAN_URL;
     const transportFailure = await submitStandaloneBundle(params);
-    assert.equal(transportFailure.filter((entry) => entry.accepted).length, 4);
+    assert.equal(transportFailure.filter((entry) => entry.accepted).length, 7);
     assert.equal(transportFailure.find((entry) => entry.builder === "titan")?.error, "fetch failed");
     assertRequests(["0x01"]);
     checks++;
@@ -240,7 +245,7 @@ async function main(): Promise<void> {
       reset();
       titanReceipt = JSON.stringify(receipt);
       const invalid = await submitStandaloneBundle(params);
-      assert.equal(invalid.filter((entry) => entry.accepted).length, 4);
+      assert.equal(invalid.filter((entry) => entry.accepted).length, 7);
       const titan = invalid.find((entry) => entry.builder === "titan");
       assert.equal(titan?.accepted, false);
       assert.equal(titan?.receiptStatus, "unconfirmed");
@@ -253,7 +258,7 @@ async function main(): Promise<void> {
     delete process.env.SEARCHER_LIVE_SESSION_PATH;
     delete process.env.SEARCHER_LIVE_SESSION_ID;
     const backrun = await submitBundle({ ...params, victimRawTx: "0x02" });
-    assert.equal(backrun.filter((entry) => entry.accepted).length, 5);
+    assert.equal(backrun.filter((entry) => entry.accepted).length, 8);
     assertRequests(["0x02", "0x01"]);
     checks++;
 

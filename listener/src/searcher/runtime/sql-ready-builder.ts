@@ -5,6 +5,11 @@ import { chmod, copyFile, mkdir, readdir, readFile, rm, writeFile } from "node:f
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
+  CLAIM_INSTANCES_FORMAT,
+  loadVerifiedClaimBindingStoreSync,
+  loadVerifiedClaimTouchBindingsTableSync,
+} from "../sql-claim-tables.js";
+import {
   DEFAULT_PARQUET_STORE_URI,
   getGcsBearerToken,
   parseGcsUri,
@@ -210,11 +215,14 @@ export interface ReadyPackageRef {
   readonly manifestPath: string;
   readonly edgeFilePath: string;
   readonly fundingPath: string;
+  readonly claimManifestPath?: string;
+  readonly claimFilePath?: string;
   readonly fromBlock: number;
   readonly toBlock: number;
   readonly cutoffHash: string;
   readonly edgeRows: number;
   readonly fundingOffers: number;
+  readonly claimRows?: number;
 }
 
 export interface VerifyReadyPackageOptions {
@@ -228,6 +236,8 @@ export interface ImportReadyPackageInput {
   readonly subDirName?: string;
   readonly strictMaxToBlock?: number;
   readonly touchBindingsSha256?: string;
+  readonly claimBindingsSha256?: string;
+  readonly claimTouchBindingsSha256?: string;
 }
 
 export interface BuildSqlReadyInput {
@@ -471,11 +481,14 @@ export async function verifyReadyPackage(
     manifestPath: contained.manifestPath,
     edgeFilePath: contained.edgeFilePath,
     fundingPath: contained.fundingPath,
+    ...(contained.claimManifestPath !== undefined ? { claimManifestPath: contained.claimManifestPath } : {}),
+    ...(contained.claimFilePath !== undefined ? { claimFilePath: contained.claimFilePath } : {}),
     fromBlock: loaded.manifest.fromBlock,
     toBlock: loaded.manifest.toBlock,
     cutoffHash: loaded.manifest.cutoffHash,
     edgeRows: loaded.edges.length,
     fundingOffers: loaded.fundingAssets.length,
+    ...(loaded.format === "sql-live-input/v3" ? { claimRows: loaded.claimInstances.length } : {}),
   });
 }
 
@@ -503,19 +516,41 @@ export async function importReadyPackageToIsolatedDir(
   }
 
   const rawInput = JSON.parse(sourceInputBytes.toString("utf8")) as Record<string, any>;
+  const isV3 = loadedSource.format === "sql-live-input/v3";
   const srcManifestPath = resolve(dirname(sourceInputPath), String(rawInput.swaps.manifest));
   const srcFundingPath = resolve(dirname(sourceInputPath), String(rawInput.funding.path));
   const rawManifestBytes = await readFile(srcManifestPath);
   const rawManifest = JSON.parse(rawManifestBytes.toString("utf8")) as Record<string, any>;
   const srcEdgePath = resolve(dirname(srcManifestPath), String(rawManifest.edgeFile));
 
+  let srcClaimManifestPath: string | undefined;
+  let rawClaimManifest: Record<string, any> | undefined;
+  let srcClaimFilePath: string | undefined;
+  if (isV3) {
+    assert(
+      typeof rawInput.claims?.manifest === "string" && rawInput.claims.manifest.length > 0,
+      "missing claims.manifest in sql-live-input/v3",
+    );
+    srcClaimManifestPath = resolve(dirname(sourceInputPath), String(rawInput.claims.manifest));
+    const rawClaimManifestBytes = await readFile(srcClaimManifestPath);
+    rawClaimManifest = JSON.parse(rawClaimManifestBytes.toString("utf8")) as Record<string, any>;
+    assert(
+      typeof rawClaimManifest?.claimFile === "string" && rawClaimManifest.claimFile.length > 0,
+      "missing claimFile in claim manifest",
+    );
+    srcClaimFilePath = resolve(dirname(srcClaimManifestPath), String(rawClaimManifest.claimFile));
+  }
+
   const targetRoot = resolve(input.targetReadyRoot);
-  for (const srcDir of [
+  const sourceDirsToCheck = [
     dirname(sourceInputPath),
     dirname(srcManifestPath),
     dirname(srcFundingPath),
     dirname(srcEdgePath),
-  ]) {
+    ...(srcClaimManifestPath ? [dirname(srcClaimManifestPath)] : []),
+    ...(srcClaimFilePath ? [dirname(srcClaimFilePath)] : []),
+  ];
+  for (const srcDir of sourceDirsToCheck) {
     assert(
       srcDir !== targetRoot &&
         !targetRoot.startsWith(srcDir + "/") &&
@@ -544,7 +579,21 @@ export async function importReadyPackageToIsolatedDir(
   const destInputPath = join(destDir, "sql-live-input.json");
 
   await copyFile(srcEdgePath, destEdgePath, constants.COPYFILE_EXCL);
+  await chmod(destEdgePath, 0o444);
   await copyFile(srcFundingPath, destFundingPath, constants.COPYFILE_EXCL);
+  await chmod(destFundingPath, 0o444);
+
+  let localClaimFileName: string | undefined;
+  let destClaimManifestPath: string | undefined;
+  if (isV3 && srcClaimFilePath) {
+    localClaimFileName = srcClaimFilePath.endsWith(".gz")
+      ? "claim-instances.ndjson.gz"
+      : "claim-instances.ndjson";
+    const destClaimFilePath = join(destDir, localClaimFileName);
+    destClaimManifestPath = join(destDir, "claim-manifest.json");
+    await copyFile(srcClaimFilePath, destClaimFilePath, constants.COPYFILE_EXCL);
+    await chmod(destClaimFilePath, 0o444);
+  }
 
   // Copy verified sibling touch-bindings for isolated non-enforced dry-run/replay packages.
   // Live/enforce mode never trusts an unpinned sibling file without env or receipt SHA.
@@ -552,8 +601,10 @@ export async function importReadyPackageToIsolatedDir(
     dirname(sourceInputPath),
     dirname(srcEdgePath),
     join(dirname(dirname(sourceInputPath)), "touch-bindings"),
+    join(dirname(dirname(dirname(sourceInputPath))), "touch-bindings"),
   ];
   const seenCandidateTouchDirs = new Set<string>();
+  let copiedTouchBindings = false;
   for (const candidateTouchDir of candidateTouchDirs) {
     const resolvedDir = resolve(candidateTouchDir);
     if (seenCandidateTouchDirs.has(resolvedDir)) continue;
@@ -575,7 +626,97 @@ export async function importReadyPackageToIsolatedDir(
         constants.COPYFILE_EXCL,
       );
       await chmod(destTouchBindingsPath, 0o444);
+      copiedTouchBindings = true;
       break;
+    }
+  }
+  if (input.touchBindingsSha256 !== undefined && !copiedTouchBindings) {
+    throw new Error(`Required edge-touch-bindings.ndjson.gz (${input.touchBindingsSha256}) not found`);
+  }
+
+  // Copy verified optional sibling Claim bindings + Claim touch-bindings when v3 claims are present.
+  // Never copy orphaned claim-touch-bindings without a verified matching claim-bindings store.
+  if (isV3 && loadedSource.claimTableSha256 && srcClaimFilePath) {
+    const candidateClaimBindingsDirs = [
+      dirname(sourceInputPath),
+      dirname(srcClaimFilePath),
+      join(dirname(dirname(sourceInputPath)), "acceptance"),
+      join(dirname(dirname(sourceInputPath)), "claim-bindings"),
+      dirname(dirname(dirname(dirname(sourceInputPath)))),
+    ];
+    const seenClaimBindingsDirs = new Set<string>();
+    let copiedClaimBindingsSha256: string | undefined;
+    for (const candidateDir of candidateClaimBindingsDirs) {
+      const resolvedDir = resolve(candidateDir);
+      if (seenClaimBindingsDirs.has(resolvedDir)) continue;
+      seenClaimBindingsDirs.add(resolvedDir);
+      const srcClaimBindingsPath = join(resolvedDir, "claim-bindings.json");
+      if (existsSync(srcClaimBindingsPath) && statSync(srcClaimBindingsPath).isFile()) {
+        let verifiedStore: ReturnType<typeof loadVerifiedClaimBindingStoreSync>;
+        try {
+          verifiedStore = loadVerifiedClaimBindingStoreSync(
+            srcClaimBindingsPath,
+            input.claimBindingsSha256,
+            { enforceSourceClaimsSha256: loadedSource.claimTableSha256 },
+          );
+        } catch (err) {
+          if (input.claimBindingsSha256 !== undefined) throw err;
+          continue;
+        }
+        const destClaimBindingsPath = join(destDir, "claim-bindings.json");
+        await copyFile(srcClaimBindingsPath, destClaimBindingsPath, constants.COPYFILE_EXCL);
+        await chmod(destClaimBindingsPath, 0o444);
+        copiedClaimBindingsSha256 = verifiedStore.sha256;
+        break;
+      }
+    }
+    if (input.claimBindingsSha256 !== undefined && copiedClaimBindingsSha256 === undefined) {
+      throw new Error(`Required claim-bindings.json (${input.claimBindingsSha256}) not found`);
+    }
+
+    if (copiedClaimBindingsSha256 !== undefined) {
+      const candidateClaimTouchDirs = [
+        dirname(sourceInputPath),
+        dirname(srcClaimFilePath),
+        join(dirname(dirname(sourceInputPath)), "touch-bindings"),
+        join(dirname(dirname(dirname(sourceInputPath))), "touch-bindings"),
+        join(dirname(dirname(sourceInputPath)), "acceptance", "tables", "touch-bindings"),
+      ];
+      const seenClaimTouchDirs = new Set<string>();
+      let copiedClaimTouch = false;
+      for (const candidateDir of candidateClaimTouchDirs) {
+        const resolvedDir = resolve(candidateDir);
+        if (seenClaimTouchDirs.has(resolvedDir)) continue;
+        seenClaimTouchDirs.add(resolvedDir);
+        const srcClaimTouchPath = join(resolvedDir, "claim-touch-bindings.ndjson.gz");
+        if (existsSync(srcClaimTouchPath) && statSync(srcClaimTouchPath).isFile()) {
+          try {
+            loadVerifiedClaimTouchBindingsTableSync(
+              srcClaimTouchPath,
+              input.claimTouchBindingsSha256,
+              {
+                enforceSourceClaimsSha256: loadedSource.claimTableSha256,
+                enforceSourceClaimBindingsSha256: copiedClaimBindingsSha256,
+              },
+            );
+          } catch (err) {
+            if (input.claimTouchBindingsSha256 !== undefined) throw err;
+            continue;
+          }
+          const destClaimTouchPath = join(destDir, "claim-touch-bindings.ndjson.gz");
+          await copyFile(srcClaimTouchPath, destClaimTouchPath, constants.COPYFILE_EXCL);
+          await chmod(destClaimTouchPath, 0o444);
+          copiedClaimTouch = true;
+          break;
+        }
+      }
+      if (input.claimTouchBindingsSha256 !== undefined && !copiedClaimTouch) {
+        throw new Error(`Required claim-touch-bindings.ndjson.gz (${input.claimTouchBindingsSha256}) not found`);
+      }
+    } else if (input.claimTouchBindingsSha256 !== undefined) {
+      throw new Error(
+        "Cannot import claim-touch-bindings.ndjson.gz without a verified matching claim-bindings.json",
+      );
     }
   }
 
@@ -583,13 +724,23 @@ export async function importReadyPackageToIsolatedDir(
     rawInput.swaps.manifest === "fixed-edge-manifest.json" &&
     rawInput.funding.path === "funding.json" &&
     rawManifest.edgeFile === localEdgeName &&
-    basename(sourceInputPath) === "sql-live-input.json";
+    basename(sourceInputPath) === "sql-live-input.json" &&
+    (!isV3 ||
+      (rawInput.claims?.manifest === "claim-manifest.json" &&
+        rawClaimManifest?.claimFile === localClaimFileName));
 
   if (alreadyCanonicalLocal) {
     await copyFile(srcManifestPath, destManifestPath, constants.COPYFILE_EXCL);
+    await chmod(destManifestPath, 0o444);
+    if (isV3 && srcClaimManifestPath && destClaimManifestPath) {
+      await copyFile(srcClaimManifestPath, destClaimManifestPath, constants.COPYFILE_EXCL);
+      await chmod(destClaimManifestPath, 0o444);
+    }
     await copyFile(sourceInputPath, destInputPath, constants.COPYFILE_EXCL);
+    await chmod(destInputPath, 0o444);
   } else {
     const localizedManifest = {
+      ...rawManifest,
       format: "ready-fixed-edges/v1",
       edgeFile: localEdgeName,
       edgeSha256: loadedSource.manifest.edgeSha256,
@@ -602,11 +753,43 @@ export async function importReadyPackageToIsolatedDir(
       flag: "wx",
       mode: 0o600,
     });
-    await sealSqlLiveInput({
-      manifest: destManifestPath,
-      funding: destFundingPath,
-      out: destInputPath,
-    });
+    await chmod(destManifestPath, 0o444);
+
+    if (isV3 && loadedSource.claimManifest && destClaimManifestPath && localClaimFileName) {
+      const localizedClaimManifest = {
+        ...(rawClaimManifest ?? {}),
+        format: CLAIM_INSTANCES_FORMAT,
+        chainId: 1,
+        claimFile: localClaimFileName,
+        claimSha256: loadedSource.claimManifest.claimSha256,
+        fromBlock: loadedSource.claimManifest.fromBlock,
+        toBlock: loadedSource.claimManifest.toBlock,
+        cutoffHash: loadedSource.claimManifest.cutoffHash,
+        rows: loadedSource.claimManifest.rows,
+        selectors: [...loadedSource.claimManifest.selectors],
+        ...(loadedSource.claimManifest.claimCensus !== undefined
+          ? { claimCensus: loadedSource.claimManifest.claimCensus }
+          : {}),
+      };
+      await writeFile(destClaimManifestPath, JSON.stringify(localizedClaimManifest, null, 2) + "\n", {
+        flag: "wx",
+        mode: 0o600,
+      });
+      await chmod(destClaimManifestPath, 0o444);
+      await sealSqlLiveInput({
+        manifest: destManifestPath,
+        funding: destFundingPath,
+        claims: destClaimManifestPath,
+        out: destInputPath,
+      });
+    } else {
+      await sealSqlLiveInput({
+        manifest: destManifestPath,
+        funding: destFundingPath,
+        out: destInputPath,
+      });
+    }
+    await chmod(destInputPath, 0o444);
   }
 
   return verifyReadyPackage(destDir, {

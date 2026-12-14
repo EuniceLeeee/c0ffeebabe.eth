@@ -6,7 +6,14 @@ import { join } from "node:path";
 import { ethers } from "ethers";
 import { runBuilderStatsCli } from "../../builder-stats.js";
 import { buildSignedBackrunTx, submitBundle, submitMevShareBundle, submitStandaloneBundle } from "../../submitter.js";
-import { classifyTitanSubmissionReceipt, observedBuilderRequest, queryTitanBundleStats, redactBuilderText, type BuilderEvidence } from "../../shared/builder-observations.js";
+import {
+  classifyJsonRpcSubmissionReceipt,
+  classifyTitanSubmissionReceipt,
+  observedBuilderRequest,
+  queryTitanBundleStats,
+  redactBuilderText,
+  type BuilderEvidence,
+} from "../../shared/builder-observations.js";
 import { emitSubmissionEvidence, initEvents } from "../events.js";
 
 // All transaction/auth signing, provider and HTTP calls below are mock-only.
@@ -229,8 +236,8 @@ test("every existing submit mode keeps payload, fees, builder fan-out and receip
     const result = mode === "standalone" ? await submitStandaloneBundle({ ...params, evidence }) :
       mode === "victim" ? await submitBundle({ ...params, evidence, victimRawTx: VICTIM }) :
       [await submitMevShareBundle({ ...params, evidence, victimHash: TX })];
-    assert.equal(calls.length, mode === "hash-only" ? 1 : 5);
-    assert.equal(state.signs, 1); assert.equal(state.reads, 1); assert.equal(state.auths, 1);
+    assert.equal(calls.length, mode === "hash-only" ? 1 : 8);
+    assert.equal(state.signs, 1); assert.equal(state.reads, 1); assert.equal(state.auths, mode === "hash-only" ? 1 : 2);
     assert.ok(result.every(row => row.accepted && row.bundleHash === BUNDLE));
     const completed = rows.filter(row => row.type === "builder_request" && row.phase === "completed");
     assert.equal(completed.length, calls.length);
@@ -286,25 +293,37 @@ test("Titan accepts only a matching RPC acknowledgement with a valid bundle hash
     { accepted: false, receiptStatus: "rpc_rejected", error: "invalid block number" });
 });
 
-test("Titan malformed receipts and network failures stay unconfirmed without retry or polling", async () => {
+test("Titan and non-Titan malformed receipts and network failures stay unconfirmed without retry or polling", async () => {
   const { params } = fakeSubmit(), { rows, evidence } = collect();
-  for (const body of ["{}", "not-json", JSON.stringify({ id: 9, result: { bundleHash: BUNDLE } })]) {
+  for (const body of ["{}", "not-json", JSON.stringify({ id: 9, result: { bundleHash: BUNDLE } }), JSON.stringify({ id: 1, result: null })]) {
     let sends = 0;
     globalThis.fetch = async () => { sends++; return response(body); };
     const results = await submitStandaloneBundle({ ...params, evidence });
-    const titan = results.find(row => row.builder === "titan")!;
-    assert.equal(sends, 5);
-    assert.equal(titan.accepted, false);
-    assert.equal(titan.receiptStatus, "unconfirmed");
+    assert.equal(sends, 8);
+    for (const row of results) {
+      assert.equal(row.accepted, false, `builder ${row.builder} must reject ${body}`);
+      assert.equal(row.receiptStatus, "unconfirmed", `builder ${row.builder} must classify ${body} as unconfirmed`);
+    }
     assert.ok(rows.some(row => row.builder === "titan" && row.phase === "completed" && row.response_body === body));
+  }
+  assert.deepEqual(
+    classifyJsonRpcSubmissionReceipt({ ok: true, status: 200, redactedBody: JSON.stringify({ jsonrpc: "2.0", id: 1, result: { bundleHash: BUNDLE } }) }, 1),
+    { accepted: true, receiptStatus: "rpc_acknowledged", bundleHash: BUNDLE },
+  );
+  assert.deepEqual(
+    classifyJsonRpcSubmissionReceipt({ ok: true, status: 200, redactedBody: JSON.stringify({ jsonrpc: "2.0", id: 1, result: BUNDLE }) }, 1),
+    { accepted: true, receiptStatus: "rpc_acknowledged", bundleHash: BUNDLE },
+  );
+  for (const bad of ["<html>200 OK</html>", "", "{}", '{"id":1}', '{"id":1,"result":null}', '{"id":1,"result":{}}', '{"id":2,"result":{"bundleHash":"' + BUNDLE + '"}}', '{"id":1,"result":{"bundleHash":"0x1234"}}']) {
+    const c = classifyJsonRpcSubmissionReceipt({ ok: true, status: 200, redactedBody: bad }, 1);
+    assert.equal(c.accepted, false, bad);
+    assert.equal(c.receiptStatus, "unconfirmed", bad);
   }
   let sends = 0;
   globalThis.fetch = async () => { sends++; throw new Error("transport unavailable"); };
   const results = await submitStandaloneBundle({ ...params, evidence });
-  assert.equal(sends, 5);
-  assert.ok(results.every(row => !row.accepted));
-  assert.equal(results.find(row => row.builder === "titan")?.receiptStatus, "unconfirmed");
-  assert.ok(results.filter(row => row.builder !== "titan").every(row => row.receiptStatus === undefined));
+  assert.equal(sends, 8);
+  assert.ok(results.every(row => !row.accepted && row.receiptStatus === "unconfirmed"));
 });
 
 test("legacy rejection logs/results are redacted but full errors survive in events", async () => {

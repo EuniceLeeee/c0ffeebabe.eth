@@ -701,6 +701,16 @@ export async function startPublicMempoolBackrunTrigger(input: {
 
   const outcomeCounts = new Map<BackrunEvaluationOutcome, number>();
   const bucketBDecisionCounts = new Map<BucketBDecisionReason, number>();
+  const bucketBFunnel = {
+    eligibleVictims: 0,
+    freshOverlay: 0,
+    victimEdgeMatched: 0,
+    passiveEdgeMatched: 0,
+    cycles: 0,
+    simulationPassed: 0,
+    abDominance: 0,
+    enqueueAccepted: 0,
+  };
   const evalMs: number[] = [];
   const queue: BackrunPendingTxEvent[] = [];
   let active = 0;
@@ -738,14 +748,15 @@ export async function startPublicMempoolBackrunTrigger(input: {
                     }),
                   onBucketBWaveReady: async (wave, ctx) => {
                     const rawTx = tx.rawSignedTx ?? serializeBackrunTxToRawHex(tx) ?? undefined;
-                    if (!rawTx) return;
+                    if (!rawTx) return false;
                     const targetExec =
                       ctx.overlay.streamName === "titan-eu" && titanEuPammOverlayBuilderExecutor
                         ? titanEuPammOverlayBuilderExecutor
                         : pammOverlayBuilderExecutor;
-                    await targetExec.enqueueEvaluatedWave(wave, rawTx, {
+                    const subRes = await targetExec.enqueueEvaluatedWave(wave, rawTx, {
                       dequeueGuard: ctx.checkOverlayStillValid,
                     });
+                    return subRes.accepted;
                   },
                 },
               }
@@ -753,11 +764,36 @@ export async function startPublicMempoolBackrunTrigger(input: {
         })
         .then((report) => {
           outcomeCounts.set(report.outcome, (outcomeCounts.get(report.outcome) ?? 0) + 1);
+          if (tx.source === "public-mempool" && report.impact && report.impact.triggeredEdgeIds.length > 0) {
+            bucketBFunnel.eligibleVictims++;
+            if ((report.probedEdgesCount ?? 0) > 0) {
+              bucketBFunnel.victimEdgeMatched++;
+            }
+          }
           if (report.bucketB) {
+            const b = report.bucketB;
             bucketBDecisionCounts.set(
-              report.bucketB.decision,
-              (bucketBDecisionCounts.get(report.bucketB.decision) ?? 0) + 1,
+              b.decision,
+              (bucketBDecisionCounts.get(b.decision) ?? 0) + 1,
             );
+            if (b.decision !== "skipped_no_fresh_overlay" && b.decision !== "skipped_not_public_mempool" && b.decision !== "skipped_multi_tx_prefix" && b.decision !== "skipped_concurrency_busy") {
+              bucketBFunnel.freshOverlay++;
+            }
+            if (b.passiveQuotesCount > 0) {
+              bucketBFunnel.passiveEdgeMatched++;
+            }
+            if (b.overlayCandidatesCount > 0) {
+              bucketBFunnel.cycles++;
+            }
+            if (b.bestBWave !== undefined) {
+              bucketBFunnel.simulationPassed++;
+            }
+            if (b.decision === "submitted_dual_dominant" || b.decision === "submitted_a_no_solution") {
+              bucketBFunnel.abDominance++;
+            }
+            if (b.enqueueAccepted) {
+              bucketBFunnel.enqueueAccepted++;
+            }
           }
           evalMs.push(report.timingsMs.total);
           if (evalMs.length > 2000) evalMs.shift();
@@ -865,8 +901,25 @@ export async function startPublicMempoolBackrunTrigger(input: {
               (titanEuPammOverlayBuilderExecutor?.rejectedCount ?? 0),
             pammOverlayTitanEuLiveSubmitted: titanEuPammOverlayBuilderExecutor?.submittedCount ?? 0,
             pammOverlayDecisions: Object.fromEntries(bucketBDecisionCounts),
+            pammOverlayFunnel: {
+              mode: settings.pammOverlayMode,
+              ...bucketBFunnel,
+              wireSent:
+                pammOverlayBuilderExecutor.wireSentCount +
+                (titanEuPammOverlayBuilderExecutor?.wireSentCount ?? 0),
+              rpcAcknowledged:
+                pammOverlayBuilderExecutor.submittedCount +
+                (titanEuPammOverlayBuilderExecutor?.submittedCount ?? 0),
+            },
           }
-        : {}),
+        : {
+            pammOverlayFunnel: {
+              mode: settings.pammOverlayMode,
+              ...bucketBFunnel,
+              wireSent: 0,
+              rpcAcknowledged: 0,
+            },
+          }),
       ...(mevExecutor
         ? {
             mevBlockerDryRunLogged: mevExecutor.dryRunLoggedCount,

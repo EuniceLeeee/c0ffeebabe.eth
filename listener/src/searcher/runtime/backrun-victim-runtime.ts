@@ -185,11 +185,14 @@ export interface PropAmmPublishedOverlay {
   readonly publishedAtMs: number;
   readonly earliestExpiresAtMs: number;
   readonly venueExpiresAtMs: Readonly<Record<string, number>>;
+  readonly venueInputDigests?: Readonly<Record<string, string>>;
+  readonly venueKeysByEdgeId?: ReadonlyMap<string, ReadonlySet<string>>;
 }
 
 export interface PreparedPropAmmSnapshotPlan {
   readonly status: "ready";
   readonly scopeKey: string;
+  readonly cacheEpoch: number;
   readonly snapshot: BuilderStateStreamSnapshot;
   readonly head: BackrunBlockHeader;
   readonly graphGeneration: number;
@@ -198,6 +201,7 @@ export interface PreparedPropAmmSnapshotPlan {
   readonly preCachedQuotes: readonly BackrunPostVictimEdgeQuote[];
   readonly disabledEdgeIds: readonly string[];
   readonly depDigestByEdgeId: ReadonlyMap<string, string>;
+  readonly venueKeysByEdgeId: ReadonlyMap<string, ReadonlySet<string>>;
 }
 
 /**
@@ -212,12 +216,14 @@ export interface PreparedPropAmmSnapshotPlan {
  */
 export class PropAmmBlockQuoteCache {
   private currentScopeKey = "";
+  private cacheEpoch = 0;
   private readonly measuredByEdgeId = new Map<
     string,
     | { readonly depDigest: string; readonly status: "quoted"; readonly quote: BackrunPostVictimEdgeQuote }
     | { readonly depDigest: string; readonly status: "failed" }
   >();
   private readonly everActiveEdgeIds = new Set<string>();
+  private lastVenueKeysByEdgeId: ReadonlyMap<string, ReadonlySet<string>> = new Map();
   private publishedOverlay: PropAmmPublishedOverlay | null = null;
 
   public cacheHits = 0;
@@ -226,10 +232,24 @@ export class PropAmmBlockQuoteCache {
   public keepaliveRenewals = 0;
 
   clear(): void {
+    this.cacheEpoch++;
     this.currentScopeKey = "";
     this.measuredByEdgeId.clear();
     this.everActiveEdgeIds.clear();
+    this.lastVenueKeysByEdgeId = new Map();
     this.publishedOverlay = null;
+  }
+
+  resolveVenueKeysForEdges(edgeIds: readonly string[]): ReadonlySet<string> {
+    const out = new Set<string>();
+    const map = this.publishedOverlay?.venueKeysByEdgeId ?? this.lastVenueKeysByEdgeId;
+    for (const eid of edgeIds) {
+      const vks = map.get(eid);
+      if (vks) {
+        for (const vk of vks) out.add(vk);
+      }
+    }
+    return out;
   }
 
   prepareSnapshot(input: {
@@ -271,7 +291,9 @@ export class PropAmmBlockQuoteCache {
     }
 
     if (snapshot.activeVenueCount === 0 || snapshot.slotCount === 0) {
+      this.cacheEpoch++;
       this.measuredByEdgeId.clear();
+      this.lastVenueKeysByEdgeId = new Map();
       this.publishedOverlay = null;
       this.cacheInvalidations++;
       return { status: "empty_cleared" };
@@ -289,13 +311,22 @@ export class PropAmmBlockQuoteCache {
       }
     }
 
-    // Link each advertised pricedAddress to the stateDiff addresses of venues advertising it
+    // Link each advertised pricedAddress / stateDiffAddress to the venueKeys & stateDiff addresses advertising it
     const venueDiffAddrsByPriced = new Map<string, Set<string>>();
+    const venueKeysByAddr = new Map<string, Set<string>>();
     for (const v of snapshot.venues) {
       for (const pAddr of v.pricedAddresses) {
         let s = venueDiffAddrsByPriced.get(pAddr);
         if (!s) venueDiffAddrsByPriced.set(pAddr, (s = new Set()));
         for (const dAddr of v.stateDiffAddresses) s.add(dAddr);
+        let vkSet = venueKeysByAddr.get(pAddr);
+        if (!vkSet) venueKeysByAddr.set(pAddr, (vkSet = new Set()));
+        vkSet.add(v.venueKey);
+      }
+      for (const dAddr of v.stateDiffAddresses) {
+        let vkSet = venueKeysByAddr.get(dAddr);
+        if (!vkSet) venueKeysByAddr.set(dAddr, (vkSet = new Set()));
+        vkSet.add(v.venueKey);
       }
     }
 
@@ -305,6 +336,7 @@ export class PropAmmBlockQuoteCache {
     }
 
     const depAddrsByEdge = new Map<string, Set<string>>();
+    const venueKeysByEdge = new Map<string, Set<string>>();
     const pricedEdgeOrder: string[] = [];
     const pricedEdgeSet = new Set<string>();
     const diffEdgeOrder: string[] = [];
@@ -314,11 +346,17 @@ export class PropAmmBlockQuoteCache {
       const res = input.resolveEdgesForAddresses([pAddr], { excludeFallbackOnly: true });
       if (res.skippedBlockMismatch) return { status: "block_mismatch" };
       const linkedDiffs = venueDiffAddrsByPriced.get(pAddr);
+      const addrVks = venueKeysByAddr.get(pAddr);
       for (const eid of res.edgeIds) {
         activeCandidateSet.add(eid);
         if (!pricedEdgeSet.has(eid)) {
           pricedEdgeSet.add(eid);
           pricedEdgeOrder.push(eid);
+        }
+        if (addrVks) {
+          let evks = venueKeysByEdge.get(eid);
+          if (!evks) venueKeysByEdge.set(eid, (evks = new Set()));
+          for (const vk of addrVks) evks.add(vk);
         }
         let deps = depAddrsByEdge.get(eid);
         if (!deps) depAddrsByEdge.set(eid, (deps = new Set()));
@@ -334,10 +372,16 @@ export class PropAmmBlockQuoteCache {
     for (const dAddr of snapshot.stateDiffAddresses) {
       const res = input.resolveEdgesForAddresses([dAddr], { excludeFallbackOnly: true });
       if (res.skippedBlockMismatch) return { status: "block_mismatch" };
+      const addrVks = venueKeysByAddr.get(dAddr);
       for (const eid of res.edgeIds) {
         activeCandidateSet.add(eid);
         if (!pricedEdgeSet.has(eid) && !diffEdgeOrder.includes(eid)) {
           diffEdgeOrder.push(eid);
+        }
+        if (addrVks) {
+          let evks = venueKeysByEdge.get(eid);
+          if (!evks) venueKeysByEdge.set(eid, (evks = new Set()));
+          for (const vk of addrVks) evks.add(vk);
         }
         let deps = depAddrsByEdge.get(eid);
         if (!deps) depAddrsByEdge.set(eid, (deps = new Set()));
@@ -410,9 +454,16 @@ export class PropAmmBlockQuoteCache {
     for (const d of dirtyPricedEdgeIds) expandedDisabled.delete(d);
     for (const d of dirtyStateDiffEdgeIds) expandedDisabled.delete(d);
 
+    const frozenVenueKeysByEdge = new Map<string, ReadonlySet<string>>();
+    for (const [eid, s] of venueKeysByEdge) {
+      frozenVenueKeysByEdge.set(eid, s);
+    }
+    this.lastVenueKeysByEdgeId = frozenVenueKeysByEdge;
+
     return {
       status: "ready",
       scopeKey,
+      cacheEpoch: this.cacheEpoch,
       snapshot,
       head,
       graphGeneration,
@@ -421,6 +472,7 @@ export class PropAmmBlockQuoteCache {
       preCachedQuotes,
       disabledEdgeIds: [...expandedDisabled],
       depDigestByEdgeId,
+      venueKeysByEdgeId: frozenVenueKeysByEdge,
     };
   }
 
@@ -430,7 +482,7 @@ export class PropAmmBlockQuoteCache {
     expandRelatedEdgeIds: (ids: Iterable<string>) => ReadonlySet<string>,
     nowMs = Date.now(),
   ): PropAmmPublishedOverlay | null {
-    if (plan.scopeKey !== this.currentScopeKey) {
+    if (plan.scopeKey !== this.currentScopeKey || plan.cacheEpoch !== this.cacheEpoch) {
       return this.publishedOverlay;
     }
     const quoteById = new Map<string, BackrunPostVictimEdgeQuote>();
@@ -477,8 +529,10 @@ export class PropAmmBlockQuoteCache {
     }
 
     const venueExpires: Record<string, number> = {};
+    const venueDigests: Record<string, string> = {};
     for (const v of plan.snapshot.venues) {
       venueExpires[v.venueKey] = v.expiresAtMs;
+      venueDigests[v.venueKey] = v.inputDigest;
     }
     const depAddrs = [
       ...new Set([...plan.snapshot.pricedAddresses, ...plan.snapshot.stateDiffAddresses]),
@@ -504,6 +558,8 @@ export class PropAmmBlockQuoteCache {
       publishedAtMs: nowMs,
       earliestExpiresAtMs: plan.snapshot.earliestExpiresAtMs,
       venueExpiresAtMs: Object.freeze(venueExpires),
+      venueInputDigests: Object.freeze(venueDigests),
+      venueKeysByEdgeId: plan.venueKeysByEdgeId,
     });
 
     this.publishedOverlay = published;
@@ -520,6 +576,18 @@ export class PropAmmBlockQuoteCache {
       cur.targetSlot !== ev.targetSlot
     ) {
       return;
+    }
+    // Bind keepalive strictly to the published quote content version: Quote Y's keepalive
+    // must NEVER extend Quote X's expiry while Quote Y is still awaiting evaluation.
+    if (ev.stateDiffDigest !== undefined && ev.stateDiffDigest !== cur.stateDiffDigest) {
+      return;
+    }
+    if (cur.venueInputDigests && ev.venueInputDigests) {
+      for (const [vk, expectedDigest] of Object.entries(cur.venueInputDigests)) {
+        if (ev.venueInputDigests[vk] !== expectedDigest) {
+          return;
+        }
+      }
     }
     this.keepaliveRenewals++;
     this.publishedOverlay = Object.freeze({
@@ -636,6 +704,8 @@ export interface BackrunVictimRuntime {
   applyPropAmmKeepalive(ev: BuilderStateStreamKeepaliveEvent): void;
   /** Clears cached PropAMM overlay state immediately (for a specific `streamName`, or all streams when omitted). */
   clearPropAmmOverlay(streamName?: string): void;
+  /** Resolves the PropAMM `venueKey`s backing any subset of candidate `edgeIds` for quote-withdrawal checks. */
+  resolvePropAmmVenueKeysForEdges?(streamName: string, edgeIds: readonly string[]): ReadonlySet<string>;
   /** Read-only same-block PropAMM overlay accessor for Bucket B (returns matching fresh snapshot or null). */
   getFreshBlockPropAmmOverlay(
     head: BackrunBlockHeader,
@@ -1337,6 +1407,9 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
       for (const cache of propAmmCachesByStream.values()) {
         cache.clear();
       }
+    },
+    resolvePropAmmVenueKeysForEdges(streamName: string, edgeIds: readonly string[]) {
+      return propAmmCachesByStream.get(normalizeStreamCacheKey(streamName))?.resolveVenueKeysForEdges(edgeIds) ?? new Set();
     },
     getFreshBlockPropAmmOverlay(queryHead, opts) {
       const gen = graph.currentSourceGeneration;

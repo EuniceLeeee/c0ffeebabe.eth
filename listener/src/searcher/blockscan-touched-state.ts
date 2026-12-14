@@ -275,6 +275,8 @@ export interface BlockTouchedCanonicalAnchor {
    * and any protocol-level writes not represented by transaction callTracer).
    * Omission contributes no additional passive addresses to the refresh set. */
   readonly passiveTouchedAddresses?: readonly string[];
+  /** Deduplicated top-level transaction `to` addresses from the observed full-tx header (for 0-log `call-target` refresh in logs mode). */
+  readonly topLevelCallTargets?: readonly string[];
 }
 
 /** Shadow is an observation sink only. Its result can never enter the reader's
@@ -1031,6 +1033,17 @@ function processTouchedBlockActivity(
       rank?.uncertainAssets.add(target);
       holderFacts?.uncertainAssets.add(target);
     }
+  } else if (pinned?.topLevelCallTargets !== undefined && pinned.topLevelCallTargets.length > 0) {
+    for (const targetAddr of pinned.topLevelCallTargets) {
+      const clean = targetAddr.toLowerCase();
+      touched.add(clean);
+      resolve?.({
+        kind: "call",
+        target: clean,
+        sender: "0x0000000000000000000000000000000000000000",
+        data: "0x",
+      });
+    }
   }
 
   for (const address of pinned?.passiveTouchedAddresses ?? []) touched.add(address);
@@ -1170,12 +1183,13 @@ function collectTraceTouchedStateKeys(
 }
 
 function sameAnchor(left: BlockTouchedCanonicalAnchor, right: BlockTouchedCanonicalAnchor): boolean {
-  const passive = (addresses: readonly string[] | undefined) => addresses === undefined
+  const addrSetKey = (addresses: readonly string[] | undefined) => addresses === undefined
     ? undefined : JSON.stringify([...new Set(addresses)].sort());
   return left.hash === right.hash && left.parentHash === right.parentHash &&
     left.transactionHashes.length === right.transactionHashes.length &&
     left.transactionHashes.every((hash, index) => hash === right.transactionHashes[index]) &&
-    passive(left.passiveTouchedAddresses) === passive(right.passiveTouchedAddresses);
+    addrSetKey(left.passiveTouchedAddresses) === addrSetKey(right.passiveTouchedAddresses) &&
+    addrSetKey(left.topLevelCallTargets) === addrSetKey(right.topLevelCallTargets);
 }
 
 function snapshotAnchor(anchor: BlockTouchedCanonicalAnchor, number: number): BlockTouchedCanonicalAnchor {
@@ -1196,9 +1210,19 @@ function snapshotAnchor(anchor: BlockTouchedCanonicalAnchor, number: number): Bl
       passiveSnapshot.push(address.toLowerCase());
     }
   }
+  const topCalls = anchor.topLevelCallTargets;
+  const topCallsSnapshot: string[] = [];
+  if (topCalls !== undefined) {
+    if (!Array.isArray(topCalls)) throw new Error("malformed top-level call target addresses");
+    for (const address of topCalls) {
+      if (!matches(ADDRESS_RE, address)) throw new Error("malformed top-level call target addresses");
+      topCallsSnapshot.push(address.toLowerCase());
+    }
+  }
   return Object.freeze({ hash: anchor.hash.toLowerCase(), parentHash: anchor.parentHash.toLowerCase(),
     transactionHashes: Object.freeze([...hashes]),
     ...(passive === undefined ? {} : { passiveTouchedAddresses: Object.freeze(passiveSnapshot) }),
+    ...(topCalls === undefined ? {} : { topLevelCallTargets: Object.freeze(topCallsSnapshot) }),
   });
 }
 

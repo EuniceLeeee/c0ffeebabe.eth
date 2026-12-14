@@ -96,6 +96,12 @@ export interface ZeroLogLeafWriteFact {
   readonly writeCount: number;
   readonly coEmittingLogAddrs: readonly string[];
   readonly coEmittingSampleLogs?: Readonly<Record<string, WitnessLogSample>>;
+  /** Count of leaf-write transactions to `target` that emitted 0 business/non-WETH/non-Permit2 logs. */
+  readonly zeroLogWriteCount?: number;
+  /** Distinct top-level `tx.to` addresses across all 0-log leaf-write transactions to `target` (up to 32). */
+  readonly zeroLogTopLevelTargets?: readonly string[];
+  /** Count of 0-log leaf-write transactions to `target` with missing/null `tx.to` (e.g. contract creation). */
+  readonly missingTopLevelZeroLogWrites?: number;
 }
 
 export interface SingletonTopicSampleFact {
@@ -110,6 +116,8 @@ export interface GroundTruthExternalDependency {
   readonly kind: "call" | "staticcall";
   readonly resourceKey?: string;
   readonly witnessLog: WitnessLogSample | null;
+  /** Verified non-log top-level `call-target` write witness when `target` is a proven `oracleTouch` 0-log dependency. */
+  readonly witnessCallTarget?: string | null;
   readonly sourceContract: string;
 }
 
@@ -413,13 +421,14 @@ function subtreeMatchesMultiTxEdge(edge: SqlPriceEdge, rec: ExtractedSubtreeReco
   const tIn = edge.tokenIn.toLowerCase();
   const tOut = edge.tokenOut.toLowerCase();
   const settled = new Set(rec.settledTokens.map((t) => t.toLowerCase()));
+  const useSettled = settled.size <= 2;
   const inMatched =
     tIn === ZERO_ADDR ||
-    settled.has(tIn) ||
+    (useSettled && settled.has(tIn)) ||
     rec.rootInputHead.includes(tIn.slice(2));
   const outMatched =
     tOut === ZERO_ADDR ||
-    settled.has(tOut) ||
+    (useSettled && settled.has(tOut)) ||
     rec.rootInputHead.includes(tOut.slice(2));
   return inMatched && outMatched;
 }
@@ -510,6 +519,7 @@ export function resolveEdgeGroundTruthFromSubtrees(input: {
   readonly poolLogScopes: PoolLogScopes;
   readonly scopedSingletonAddresses: ReadonlySet<string>;
   readonly assetScopedAddresses: ReadonlySet<string>;
+  readonly verifiedOracleTouchTargets?: ReadonlySet<string>;
 }): {
   readonly touches: readonly SqlExtraPoolTouch[];
   readonly resourceKeys: readonly string[];
@@ -833,7 +843,49 @@ export function resolveEdgeGroundTruthFromSubtrees(input: {
             (input.externalContractFacts.get(w)?.nonErc20LogCount ?? 1) > 0,
         );
         if (writers.length === 0) {
-          silentExternalTargets.push(target);
+          const topTargets = lw.zeroLogTopLevelTargets ?? [];
+          const hasOracleIdentityProof = Boolean(input.verifiedOracleTouchTargets?.has(target));
+          const hasCompleteBoundedTopLevelWriters =
+            (lw.zeroLogWriteCount ?? 0) > 0 &&
+            (lw.missingTopLevelZeroLogWrites ?? 0) === 0 &&
+            topTargets.length >= 1 &&
+            topTargets.length <= 8 &&
+            topTargets.every((tw) => {
+              if (!isNonZeroAddress(tw)) return false;
+              if (tw === WETH_LOWER || tw === PERMIT2_LOWER) return false;
+              if (input.scopedSingletonAddresses.has(tw) || input.assetScopedAddresses.has(tw)) return false;
+              const twFact = input.externalContractFacts.get(tw);
+              if ((twFact?.distinctTransferTokens ?? 0) > 12) return false;
+              // Reject pure ERC-20 tokens (emitting Transfer/Approval logs with 0 business logs).
+              if (twFact && twFact.logCount > 0 && twFact.nonErc20LogCount === 0) return false;
+              return true;
+            });
+          if (hasOracleIdentityProof && hasCompleteBoundedTopLevelWriters) {
+            for (const tw of topTargets) {
+              if (tw === selfAddr) continue; // Primary pool already watches call-target on selfAddr.
+              const tKey = touchedPoolKey(tw, null);
+              if (seenTouchKey.has(tKey)) continue;
+              seenTouchKey.add(tKey);
+              const touch: SqlExtraPoolTouch = Object.freeze({
+                poolAddress: tw,
+                poolId: null,
+                activity: Object.freeze({
+                  on: Object.freeze(["call-target"] as const),
+                  assets: Object.freeze([] as const),
+                }),
+              });
+              touches.push(touch);
+              dependencies.push({
+                touch,
+                kind: "staticcall",
+                witnessLog: null,
+                witnessCallTarget: tw,
+                sourceContract: target,
+              });
+            }
+          } else {
+            silentExternalTargets.push(target);
+          }
         } else {
           for (const w of writers) {
             const tKey = touchedPoolKey(w, null);
@@ -1131,6 +1183,8 @@ export async function extractParquetTouchBindingsAndFacts(options: {
   readonly fallbackWitnesses?: ReadonlyMap<string, { readonly txHash: string; readonly callPath: string; readonly innerSwapPath?: string | null }>;
   readonly definitions: ReadonlyMap<string, SelectorNativeExecutionDefinition>;
   readonly poolLogScopes: PoolLogScopes;
+  /** Sealed offline `oracleTouch` reachability facts (`edgeKey -> verified oracle target addresses`, 0 RPC in Gate 4). */
+  readonly verifiedOracleTouchTargetsByEdge?: ReadonlyMap<string, ReadonlySet<string>>;
   readonly extraScopedSingletonAddresses?: Iterable<string>;
   readonly extraAssetScopedAddresses?: Iterable<string>;
   readonly colabConfig?: Partial<ColabRunnerConfig>;
@@ -1625,7 +1679,8 @@ FULL OUTER JOIN tok_agg t USING (address);\n`;
   const leafWriteFacts = new Map<string, ZeroLogLeafWriteFact>();
   if (zeroLogStaticTargets.length > 0) {
     const extAddressesCompact = zeroLogStaticTargets.join("\n");
-    const selectBodySql = `  traces,
+    const selectBodySql = `  to_address,
+  traces,
   logs`;
     const buildLeafWriteSql = (shardUris: readonly string[], localFrom: number, localTo: number, remote: boolean) =>
       `${EXT_ADDR_TABLE_PLACEHOLDER}\n` +
@@ -1647,7 +1702,7 @@ FULL OUTER JOIN tok_agg t USING (address);\n`;
       winFrom,
       winTo,
       manifest,
-      workloadKey: "touch_bindings_leaf_writes",
+      workloadKey: "touch_bindings_leaf_writes_v2",
       label: `parquet-zero-log-leaf-writes ${winFrom}..${winTo} (${zeroLogStaticTargets.length} addrs)`,
       shardsPerBatch: 64,
       stageBatchLimit: 16,
@@ -1682,6 +1737,14 @@ FULL OUTER JOIN tok_agg t USING (address);\n`;
                 ...(prev.coEmittingSampleLogs ?? {}),
                 ...(item.coEmittingSampleLogs ?? {}),
               },
+              zeroLogWriteCount: (prev.zeroLogWriteCount ?? 0) + (item.zeroLogWriteCount ?? 0),
+              zeroLogTopLevelTargets: [
+                ...new Set([...(prev.zeroLogTopLevelTargets ?? []), ...(item.zeroLogTopLevelTargets ?? [])]),
+              ]
+                .sort()
+                .slice(0, 32),
+              missingTopLevelZeroLogWrites:
+                (prev.missingTopLevelZeroLogWrites ?? 0) + (item.missingTopLevelZeroLogWrites ?? 0),
             });
           }
         }
@@ -1779,6 +1842,7 @@ FULL OUTER JOIN tok_agg t USING (address);\n`;
       poolLogScopes: options.poolLogScopes,
       scopedSingletonAddresses,
       assetScopedAddresses,
+      verifiedOracleTouchTargets: options.verifiedOracleTouchTargetsByEdge?.get(edge.candidateInstanceKey),
     });
     if (resolved.touches.length > 0) {
       touchesByEdgeKey.set(edge.candidateInstanceKey, resolved.touches);
@@ -2010,6 +2074,21 @@ export function evaluateRule4RefreshCompleteness(input: {
     }
     return { hitLegs, fallbackManagers };
   };
+  const evalCallTargetOnRuntime = (targetAddress: string) => {
+    const hitLegs = new Set<string>();
+    const fallbackManagers = new Set<string>();
+    resolver(
+      { kind: "call" as const, target: targetAddress.toLowerCase(), sender: ZERO_ADDR, data: "0x" },
+      evalBlock,
+      (hit) => {
+        for (const fm of hit.fallbackManagers) fallbackManagers.add(fm);
+      },
+      (ids) => {
+        for (const id of ids) hitLegs.add(id);
+      },
+    );
+    return { hitLegs, fallbackManagers };
+  };
 
   const failuresBySelector = new Map<string, Set<string>>();
   const failedProgsBySelector = new Map<string, Map<string, string>>();
@@ -2119,12 +2198,17 @@ export function evaluateRule4RefreshCompleteness(input: {
     // Assertion 4.2 & 4.3: Per-dependency isolated witness log test (anti-masking) + pure-ERC20/infra misbinding guard
     for (const extra of input.runtimeExtraPoolTouches?.get(id) ?? []) {
       const addr = extra.poolAddress.toLowerCase();
+      const extFact = input.externalContractFacts.get(addr);
+      const isCallTargetOnlyZeroLogFeeder =
+        extra.activity?.on.length === 1 &&
+        extra.activity.on[0] === "call-target" &&
+        (extFact?.logCount ?? 0) === 0;
       if (
         extra.poolId == null &&
         !extra.activity?.on.includes("asset-scoped-pool") &&
         (addr === WETH_LOWER ||
           addr === PERMIT2_LOWER ||
-          (input.externalContractFacts.has(addr) && input.externalContractFacts.get(addr)!.nonErc20LogCount === 0))
+          (!isCallTargetOnlyZeroLogFeeder && extFact !== undefined && extFact.nonErc20LogCount === 0))
       ) {
         addFailure(
           sel,
@@ -2137,6 +2221,24 @@ export function evaluateRule4RefreshCompleteness(input: {
     for (const dep of fact.dependencies) {
       const depAddr = dep.touch.poolAddress.toLowerCase();
       if (!dep.witnessLog) {
+        if (dep.witnessCallTarget && dep.touch.activity?.on.includes("call-target")) {
+          const isoCallEval = evalCallTargetOnRuntime(dep.witnessCallTarget);
+          if (!isoCallEval.hitLegs.has(id)) {
+            addFailure(
+              sel,
+              id,
+              `Rule 4.2 FAIL: isolated call-target write on external ${dep.kind.toUpperCase()} dependency ${depAddr} (source=${dep.sourceContract}) did NOT refresh edge on ${e.poolAddress}`,
+            );
+          }
+          if (isoCallEval.fallbackManagers.size > 0) {
+            addFailure(
+              sel,
+              id,
+              `Rule 4.3 FAIL: isolated call-target write on ${depAddr} triggered unscoped fallback fan-out on [${[...isoCallEval.fallbackManagers].join(", ")}]`,
+            );
+          }
+          continue;
+        }
         addFailure(
           sel,
           id,

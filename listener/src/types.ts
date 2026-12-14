@@ -34,6 +34,10 @@ export interface SubmitResult {
   bundleHash?: string;
   /** Signed transaction hash in production; stable unsigned diagnostic ID in dry-run. */
   backrunTxHash?: string;
+  /** Wall-clock ms when actual HTTP fetch started (after queue wait and async header auth). */
+  sendStartedAtMs?: number;
+  /** Wall-clock ms when HTTP response body finished reading (or failed). */
+  responseAtMs?: number;
   error?: string;
 }
 

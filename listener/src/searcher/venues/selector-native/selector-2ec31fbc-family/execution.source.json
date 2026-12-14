@@ -1,0 +1,50 @@
+{
+  "format": "selector-execution-template/v1",
+  "selector": "0x2ec31fbc",
+  "signature": "function swap(address, address, uint256, int256, address, uint256, uint256, bytes) returns (uint256, uint256)",
+  "domain": "swap",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_2EC31FBC_ENABLED"
+  },
+  "state": {
+    "pool": "edge.poolAddress",
+    "poolId": "edge.poolId",
+    "poolNamespace": "contract-pool-id",
+    "assets": [
+      "edge.tokenIn",
+      "edge.tokenOut"
+    ],
+    "watch": "pool-touch",
+    "on": [
+      "pool-id-event"
+    ],
+    "unclassifiedWatch": "each-block"
+  },
+  "managerCustody": {
+    "manager": "0x6690384822aff0b65fe0c21a809f187f5c3fcdd8",
+    "erc20Transfers": "settlement-only",
+    "physicalPoolEvents": [
+      {
+        "signature": "event Swap(bytes32 indexed poolId,address indexed sender,address indexed recipient,uint256 senderAccRefId,uint256 recipientAccRefId,int256 amount0,int256 amount1,uint256 protocolFee0,uint256 protocolFee1,uint256[] tierData)",
+        "indexedPoolId": "poolId"
+      },
+      {
+        "signature": "event Mint(bytes32 indexed poolId,address indexed sender,uint256 indexed recipientAccRefId,uint8 tierId,int24 tickLower,int24 tickUpper,uint256 senderAccRefId,uint8 limitOrderType,uint128 liquidityD8,uint256 amount0,uint256 amount1)",
+        "indexedPoolId": "poolId"
+      },
+      {
+        "signature": "event Burn(bytes32 indexed poolId,address indexed sender,uint256 indexed accRefId,uint8 tierId,int24 tickLower,int24 tickUpper,uint256 recipientAccRefId,uint128 liquidityD8,uint256 amount0,uint256 amount1)",
+        "indexedPoolId": "poolId"
+      },
+      {
+        "signature": "event CollectSettled(bytes32 indexed poolId,address indexed sender,uint256 indexed accRefId,uint8 tierId,int24 tickLower,int24 tickUpper,uint8 limitOrderType,uint128 liquidityD8,uint256 amount0,uint256 amount1)",
+        "indexedPoolId": "poolId"
+      }
+    ],
+    "ledgerEvents": [
+      "event Deposit(address indexed sender,address indexed token,uint256 indexed recipientAccRefHash,uint256 amount)",
+      "event Withdraw(address indexed sender,address indexed token,uint256 indexed senderAccRefHash,address recipient,uint256 amount)"
+    ]
+  }
+}

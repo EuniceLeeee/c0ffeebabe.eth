@@ -239,13 +239,23 @@ export function resolveVerifiedClaimBindingsFromEnvOrReceipt(options: {
   const candidateSqlInput = options.sqlInputPath?.trim() || env.SEARCHER_SQL_LIVE_INPUT_PATH?.trim() || "";
   if (!enforce && !bindingsPath && !bindingsSha256 && candidateSqlInput) {
     const sqlInputDir = dirname(resolve(candidateSqlInput));
+    const readyRootReal = env.SEARCHER_READY_ROOT?.trim()
+      ? realpathSync(resolve(env.SEARCHER_READY_ROOT))
+      : undefined;
     const candidates = [
       join(sqlInputDir, "claim-bindings.json"),
-      join(dirname(sqlInputDir), "acceptance", "claim-bindings.json"),
-      join(dirname(sqlInputDir), "claim-bindings", "claim-bindings.json"),
+      ...(env.SEARCHER_READY_ROOT
+        ? []
+        : [
+            join(dirname(sqlInputDir), "acceptance", "claim-bindings.json"),
+            join(dirname(sqlInputDir), "claim-bindings", "claim-bindings.json"),
+          ]),
     ];
     for (const c of candidates) {
       if (existsSync(c) && statSync(c).isFile()) {
+        if (readyRootReal && !realpathSync(c).startsWith(readyRootReal + "/")) {
+          continue;
+        }
         bindingsPath = c;
         bindingsSha256 = createHash("sha256").update(readFileSync(c)).digest("hex");
         break;
@@ -296,13 +306,23 @@ export function resolveVerifiedClaimTouchBindingsFromEnvOrReceipt(options: {
   const candidateSqlInput = options.sqlInputPath?.trim() || env.SEARCHER_SQL_LIVE_INPUT_PATH?.trim() || "";
   if (!enforce && !touchPath && !touchSha256 && candidateSqlInput) {
     const sqlInputDir = dirname(resolve(candidateSqlInput));
+    const readyRootReal = env.SEARCHER_READY_ROOT?.trim()
+      ? realpathSync(resolve(env.SEARCHER_READY_ROOT))
+      : undefined;
     const candidates = [
       join(sqlInputDir, "claim-touch-bindings.ndjson.gz"),
-      join(dirname(sqlInputDir), "touch-bindings", "claim-touch-bindings.ndjson.gz"),
-      join(dirname(sqlInputDir), "acceptance", "tables", "touch-bindings", "claim-touch-bindings.ndjson.gz"),
+      ...(env.SEARCHER_READY_ROOT
+        ? []
+        : [
+            join(dirname(sqlInputDir), "touch-bindings", "claim-touch-bindings.ndjson.gz"),
+            join(dirname(sqlInputDir), "acceptance", "tables", "touch-bindings", "claim-touch-bindings.ndjson.gz"),
+          ]),
     ];
     for (const c of candidates) {
       if (existsSync(c) && statSync(c).isFile()) {
+        if (readyRootReal && !realpathSync(c).startsWith(readyRootReal + "/")) {
+          continue;
+        }
         touchPath = c;
         touchSha256 = createHash("sha256").update(readFileSync(c)).digest("hex");
         break;

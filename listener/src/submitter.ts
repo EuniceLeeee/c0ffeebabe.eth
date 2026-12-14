@@ -1,6 +1,11 @@
 import { ethers } from "ethers";
 import { randomUUID } from "node:crypto";
-import { classifyTitanSubmissionReceipt, observedBuilderRequest, type BuilderEvidenceSink } from "./shared/builder-observations.js";
+import {
+  classifyJsonRpcSubmissionReceipt,
+  classifyTitanSubmissionReceipt,
+  observedBuilderRequest,
+  type BuilderEvidenceSink,
+} from "./shared/builder-observations.js";
 import { computeSubmissionFees, BRIBE_WALLET_RESERVE, type BribeGasBasis } from "./shared/submission-fees.js";
 import {
   buildOptimalWethSweepCalldata,
@@ -170,9 +175,7 @@ export async function submitBundle(params: {
     return {
       builder: BUILDERS[i].name,
       accepted: false,
-      ...(BUILDERS[i].name === "titan" || BUILDERS[i].name === "titan-eu"
-        ? { receiptStatus: "unconfirmed" as const }
-        : {}),
+      receiptStatus: "unconfirmed" as const,
       backrunTxHash,
       error: r.reason?.message ?? String(r.reason),
     };
@@ -269,24 +272,16 @@ export async function submitMevShareBundle(params: {
     },
   });
 
-  const rawBody = res.redactedBody;
-  let json: { result?: { bundleHash?: string }; error?: { message?: string } };
-  try { json = JSON.parse(rawBody); } catch { json = {}; }
-
-  if (!res.ok || json.error) {
-    console.log(`[submitter] flashbots-mev-share http=${res.status} body=${rawBody.slice(0, 300)}`);
-    return {
-      builder: "flashbots-mev-share",
-      accepted: false,
-      backrunTxHash,
-      error: (json.error as any)?.message ?? JSON.stringify(json.error) ?? rawBody.slice(0, 100),
-    };
+  const classified = classifyJsonRpcSubmissionReceipt(res, 1);
+  if (!classified.accepted) {
+    console.log(`[submitter] flashbots-mev-share http=${res.status} body=${res.redactedBody.slice(0, 300)}`);
   }
   return {
     builder: "flashbots-mev-share",
-    accepted: true,
+    ...classified,
     backrunTxHash,
-    bundleHash: json.result?.bundleHash,
+    ...(res.sendStartedAtMs !== null ? { sendStartedAtMs: res.sendStartedAtMs } : {}),
+    responseAtMs: res.responseAtMs,
   };
 }
 
@@ -390,9 +385,7 @@ export async function submitStandaloneBundle(params: {
     return {
       builder: BUILDERS[i].name,
       accepted: false,
-      ...(BUILDERS[i].name === "titan" || BUILDERS[i].name === "titan-eu"
-        ? { receiptStatus: "unconfirmed" as const }
-        : {}),
+      receiptStatus: "unconfirmed" as const,
       backrunTxHash,
       error: r.reason?.message ?? String(r.reason),
     };
@@ -604,6 +597,7 @@ export async function sendBundleToBuilder(
     targetBlock: number;
     fetch?: typeof fetch;
     timeoutMs?: number;
+    beforeSend?: () => void;
   },
 ): Promise<SubmitResult> {
   const body = JSON.stringify({
@@ -617,40 +611,42 @@ export async function sendBundleToBuilder(
     ...observation, builder: builder.name, purpose: "submission", method: "eth_sendBundle",
     endpointId: builder.endpointId,
     url: builder.url, body, secrets: bundle.txs,
-    beforeSend: () => liveSession?.assertActive(),
+    beforeSend: () => {
+      liveSession?.assertActive();
+      observation.beforeSend?.();
+    },
     headers: async () => {
       const headers: Record<string, string> = { "Content-Type": "application/json" };
       // Preserve the existing auth scheme and recheck every asynchronous boundary.
+      liveSession?.assertActive();
+      observation.beforeSend?.();
       if (builder.authSigner) {
-        liveSession?.assertActive();
         const sig = await wallet.signMessage(ethers.id(body));
+        liveSession?.assertActive();
+        observation.beforeSend?.();
         headers["X-Flashbots-Signature"] = `${wallet.address}:${sig}`;
       }
       return headers;
     },
   });
 
+  const timing = {
+    ...(res.sendStartedAtMs !== null ? { sendStartedAtMs: res.sendStartedAtMs } : {}),
+    responseAtMs: res.responseAtMs,
+  };
+
   if (builder.name === "titan" || builder.name === "titan-eu") {
-    return { builder: builder.name, ...classifyTitanSubmissionReceipt(res, 1) };
+    return { builder: builder.name, ...classifyTitanSubmissionReceipt(res, 1), ...timing };
   }
 
-  const rawBody = res.redactedBody;
-  let json: { result?: { bundleHash?: string }; error?: { message?: string } };
-  try { json = JSON.parse(rawBody); } catch { json = {}; }
-
-  if (!res.ok || json.error) {
-    console.log(`[submitter] ${builder.name} http=${res.status} body=${rawBody.slice(0, 200)}`);
-    return {
-      builder: builder.name,
-      accepted: false,
-      error: (json.error as { message?: string } | undefined)?.message ?? JSON.stringify(json.error) ?? rawBody.slice(0, 100),
-    };
+  const classified = classifyJsonRpcSubmissionReceipt(res, 1);
+  if (!classified.accepted) {
+    console.log(`[submitter] ${builder.name} http=${res.status} body=${res.redactedBody.slice(0, 200)}`);
   }
-
   return {
     builder: builder.name,
-    accepted: true,
-    bundleHash: json.result?.bundleHash,
+    ...classified,
+    ...timing,
   };
 }
 

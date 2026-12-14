@@ -22,6 +22,7 @@ import {
   DEFAULT_PROPAMM_BUILDER_HTTP_TIMEOUT_MS,
   resolveConfiguredBuilderEndpoints,
   type BuilderBundleTransport,
+  type StateStreamWaveDispositionEvent,
 } from "../execution/builder-bundle-channel.js";
 import {
   BuilderStateStreamSource,
@@ -47,6 +48,55 @@ type LiveBlockScanRuntime = Awaited<ReturnType<typeof assembleLiveBlockScanRunti
 export const DEFAULT_STATE_STREAM_EVAL_TIMEOUT_MS = 380;
 export const DEFAULT_STATE_STREAM_MAX_PROBE_EDGES = 60;
 export const DEFAULT_TITAN_EU_STATE_STREAM_HTTP_TIMEOUT_MS = 400;
+export const DEFAULT_STATE_STREAM_SLOT_CUTOFF_GRACE_MS = 1_200;
+export const MAX_STATE_STREAM_SLOT_CUTOFF_GRACE_MS = 12_000;
+const MAINNET_BEACON_GENESIS_TIME_SEC = 1_606_824_023;
+const MAINNET_SLOT_DURATION_SEC = 12;
+
+export function computeStateStreamEffectiveDeadlineMs(input: {
+  readonly earliestExpiresAtMs?: number;
+  readonly headTimestampSec?: number;
+  readonly targetSlot?: number | null;
+  readonly slotCutoffGraceMs?: number;
+}): {
+  readonly effectiveDeadlineMs: number;
+  readonly quoteDeadlineMs: number;
+  readonly slotDeadlineMs: number;
+} {
+  const quoteDeadlineMs =
+    input.earliestExpiresAtMs !== undefined && Number.isFinite(input.earliestExpiresAtMs)
+      ? input.earliestExpiresAtMs
+      : Number.POSITIVE_INFINITY;
+  let slotDeadlineMs = Number.POSITIVE_INFINITY;
+  if (
+    input.slotCutoffGraceMs !== undefined &&
+    input.headTimestampSec !== undefined &&
+    Number.isFinite(input.headTimestampSec) &&
+    input.headTimestampSec > 0
+  ) {
+    const boundedGraceMs = Math.min(
+      MAX_STATE_STREAM_SLOT_CUTOFF_GRACE_MS,
+      Math.max(0, Math.floor(input.slotCutoffGraceMs)),
+    );
+    let expectedTargetSlotStartSec = input.headTimestampSec + MAINNET_SLOT_DURATION_SEC;
+    if (typeof input.targetSlot === "number" && Number.isSafeInteger(input.targetSlot) && input.targetSlot > 0) {
+      const beaconSlotSec = MAINNET_BEACON_GENESIS_TIME_SEC + input.targetSlot * MAINNET_SLOT_DURATION_SEC;
+      // Use verified Mainnet beacon slot start when consistent with head timestamp (handles missed slots cleanly).
+      if (
+        beaconSlotSec >= input.headTimestampSec + MAINNET_SLOT_DURATION_SEC &&
+        beaconSlotSec <= input.headTimestampSec + 32 * MAINNET_SLOT_DURATION_SEC
+      ) {
+        expectedTargetSlotStartSec = beaconSlotSec;
+      }
+    }
+    slotDeadlineMs = expectedTargetSlotStartSec * 1_000 + boundedGraceMs;
+  }
+  return {
+    effectiveDeadlineMs: Math.min(quoteDeadlineMs, slotDeadlineMs),
+    quoteDeadlineMs,
+    slotDeadlineMs,
+  };
+}
 
 export interface BuilderStateStreamInstanceConfig {
   readonly streamName: string;
@@ -67,6 +117,8 @@ export interface BuilderStateStreamTriggerEnvSettings {
   readonly httpTimeoutMs: number;
   readonly venueTtlMs: number;
   readonly maxProbeEdges: number;
+  readonly slotCutoffGraceMs: number;
+  readonly enableTitanBundleStatsObservation: boolean;
   readonly minNetProfitWei: bigint;
   readonly minBidStepBps: number;
   readonly minBidStepWei: bigint;
@@ -165,6 +217,17 @@ export function parseBuilderStateStreamTriggerEnv(input: {
     env.SEARCHER_STATE_STREAM_MAX_PROBE_EDGES,
     DEFAULT_STATE_STREAM_MAX_PROBE_EDGES,
   );
+  const rawSlotGrace = nonNegativeInt(
+    env.SEARCHER_STATE_STREAM_SLOT_CUTOFF_GRACE_MS?.trim(),
+    DEFAULT_STATE_STREAM_SLOT_CUTOFF_GRACE_MS,
+  );
+  if (rawSlotGrace > MAX_STATE_STREAM_SLOT_CUTOFF_GRACE_MS) {
+    throw new Error(
+      `SEARCHER_STATE_STREAM_SLOT_CUTOFF_GRACE_MS (${rawSlotGrace}) exceeds bounded max ${MAX_STATE_STREAM_SLOT_CUTOFF_GRACE_MS}`,
+    );
+  }
+  const slotCutoffGraceMs = rawSlotGrace;
+  const enableTitanBundleStatsObservation = env.SEARCHER_STATE_STREAM_OBSERVE_TITAN_STATS === "1";
   const minNetProfitWei = positiveBigInt(env.SEARCHER_BACKRUN_MIN_NET_WEI, 1_000_000_000_000n);
   const minBidStepBps = nonNegativeInt(env.SEARCHER_STATE_STREAM_MIN_BID_STEP_BPS, 500);
   const minBidStepWei = positiveBigInt(env.SEARCHER_STATE_STREAM_MIN_BID_STEP_WEI, 5_000_000_000_000n);
@@ -218,6 +281,8 @@ export function parseBuilderStateStreamTriggerEnv(input: {
     httpTimeoutMs,
     venueTtlMs,
     maxProbeEdges,
+    slotCutoffGraceMs,
+    enableTitanBundleStatsObservation,
     minNetProfitWei,
     minBidStepBps,
     minBidStepWei,
@@ -239,6 +304,7 @@ export interface StateStreamRunnerRuntimeLike {
   evaluateStateOverride: BackrunVictimRuntime["evaluateStateOverride"];
   evaluateStateStreamSnapshot?: BackrunVictimRuntime["evaluateStateStreamSnapshot"];
   clearPropAmmOverlay?: BackrunVictimRuntime["clearPropAmmOverlay"];
+  resolvePropAmmVenueKeysForEdges?: BackrunVictimRuntime["resolvePropAmmVenueKeysForEdges"];
 }
 
 /**
@@ -258,6 +324,7 @@ export class LatestWinsStateStreamRunner {
   private stopped = false;
   private lastEvaluatedKey = "";
   private readonly outcomeCounts = new Map<BackrunEvaluationOutcome, number>();
+  private readonly waveDropCounts = new Map<string, number>();
   private readonly evalMs: number[] = [];
 
   public snapshotsReceived = 0;
@@ -267,18 +334,35 @@ export class LatestWinsStateStreamRunner {
   public deferredForCatchup = 0;
   public deferredWakeups = 0;
   public expiredDeferredDropped = 0;
+  public preEvalExpiredDropped = 0;
+  public slotDeadlineDropped = 0;
+  public quoteWithdrawnDropped = 0;
   public staleTargetDropped = 0;
   public untrustedLiveDropped = 0;
   public staleBlockPostEvalDropped = 0;
   public evaluatedCount = 0;
   public wavesDispatched = 0;
 
+  private readonly clock: () => number;
+
   constructor(
     private readonly opts: {
       readonly victimRuntime: StateStreamRunnerRuntimeLike;
       readonly evalTimeoutMs: number;
       readonly maxProbeEdges: number;
+      readonly slotCutoffGraceMs?: number;
+      readonly nowMs?: () => number;
       readonly requireTrustedMetadataForWave?: boolean;
+      readonly checkQuoteSourceValid?: (
+        snapshot: BuilderStateStreamSnapshot,
+        edgeIds?: readonly string[],
+        nowMs?: number,
+      ) => string | null;
+      readonly onWaveDropped?: (
+        wave: BackrunEvaluatedWave,
+        snapshot: BuilderStateStreamSnapshot,
+        reason: string,
+      ) => void;
       readonly onWave: (
         wave: BackrunEvaluatedWave,
         context: {
@@ -289,7 +373,9 @@ export class LatestWinsStateStreamRunner {
       readonly onReport?: (snapshot: BuilderStateStreamSnapshot, report: BackrunEvaluationReport) => void;
       readonly onLog?: (msg: string) => void;
     },
-  ) {}
+  ) {
+    this.clock = opts.nowMs ?? Date.now;
+  }
 
   enqueue(snapshot: BuilderStateStreamSnapshot): void {
     if (this.stopped) return;
@@ -316,7 +402,7 @@ export class LatestWinsStateStreamRunner {
    * Wakes any deferred next-block snapshot once `head` and `graph` catch up to `targetBlock - 1`.
    * Expired frames (`nowMs >= earliestExpiresAtMs`) are dropped rather than replayed late.
    */
-  notifyCanonicalHeadReady(nowMs = Date.now()): void {
+  notifyCanonicalHeadReady(nowMs = this.clock()): void {
     if (this.stopped || !this.deferredSnapshot) return;
     const head = this.opts.victimRuntime.currentHead();
     if (!head || this.opts.victimRuntime.graph.currentSourceBlock !== head.number) {
@@ -332,8 +418,25 @@ export class LatestWinsStateStreamRunner {
       return;
     }
     this.deferredSnapshot = null;
-    if (snap.earliestExpiresAtMs !== undefined && nowMs >= snap.earliestExpiresAtMs) {
+    const deadlines = computeStateStreamEffectiveDeadlineMs({
+      earliestExpiresAtMs: snap.earliestExpiresAtMs,
+      headTimestampSec: head.timestamp,
+      targetSlot: snap.targetSlot,
+      slotCutoffGraceMs: this.opts.slotCutoffGraceMs,
+    });
+    if (nowMs >= deadlines.effectiveDeadlineMs) {
       this.expiredDeferredDropped++;
+      if (nowMs >= deadlines.slotDeadlineMs && deadlines.slotDeadlineMs < deadlines.quoteDeadlineMs) {
+        this.slotDeadlineDropped++;
+      }
+      return;
+    }
+    const sourceErr = this.opts.checkQuoteSourceValid?.(snap, undefined, nowMs) ?? null;
+    if (sourceErr !== null) {
+      this.expiredDeferredDropped++;
+      if (sourceErr === "quote_withdrawn" || sourceErr === "quote_superseded") {
+        this.quoteWithdrawnDropped++;
+      }
       return;
     }
     this.deferredWakeups++;
@@ -364,11 +467,15 @@ export class LatestWinsStateStreamRunner {
       deferredForCatchup: this.deferredForCatchup,
       deferredWakeups: this.deferredWakeups,
       expiredDeferredDropped: this.expiredDeferredDropped,
+      preEvalExpiredDropped: this.preEvalExpiredDropped,
+      slotDeadlineDropped: this.slotDeadlineDropped,
+      quoteWithdrawnDropped: this.quoteWithdrawnDropped,
       staleTargetDropped: this.staleTargetDropped,
       untrustedLiveDropped: this.untrustedLiveDropped,
       staleBlockPostEvalDropped: this.staleBlockPostEvalDropped,
       evaluatedCount: this.evaluatedCount,
       wavesDispatched: this.wavesDispatched,
+      waveDrops: Object.fromEntries(this.waveDropCounts),
       standbyEdges: this.opts.victimRuntime.graph.standbyEdgeCount,
       evalP50Ms: sorted.length ? Math.round(sorted[Math.floor(sorted.length * 0.5)]!) : null,
       evalP90Ms: sorted.length ? Math.round(sorted[Math.floor(sorted.length * 0.9)]!) : null,
@@ -450,37 +557,68 @@ export class LatestWinsStateStreamRunner {
           resolvedDiff = resolved.stateDiffEdgeIds;
         }
 
+        const currentSnap = snap;
+        const drainStartMs = this.clock();
+        const deadlines = computeStateStreamEffectiveDeadlineMs({
+          earliestExpiresAtMs: currentSnap.earliestExpiresAtMs,
+          headTimestampSec: head.timestamp,
+          targetSlot: currentSnap.targetSlot,
+          slotCutoffGraceMs: this.opts.slotCutoffGraceMs,
+        });
+        if (drainStartMs >= deadlines.effectiveDeadlineMs) {
+          this.preEvalExpiredDropped++;
+          if (drainStartMs >= deadlines.slotDeadlineMs && deadlines.slotDeadlineMs <= deadlines.quoteDeadlineMs) {
+            this.slotDeadlineDropped++;
+          }
+          snap = this.pendingSnapshot;
+          this.pendingSnapshot = null;
+          continue;
+        }
+        const preEvalSourceErr = this.opts.checkQuoteSourceValid?.(currentSnap, undefined, drainStartMs) ?? null;
+        if (preEvalSourceErr !== null) {
+          this.preEvalExpiredDropped++;
+          if (preEvalSourceErr === "quote_withdrawn" || preEvalSourceErr === "quote_superseded") {
+            this.quoteWithdrawnDropped++;
+          }
+          snap = this.pendingSnapshot;
+          this.pendingSnapshot = null;
+          continue;
+        }
+
+        const remainingUntilDeadlineMs = Number.isFinite(deadlines.effectiveDeadlineMs)
+          ? Math.max(1, deadlines.effectiveDeadlineMs - drainStartMs)
+          : Number.POSITIVE_INFINITY;
+        const effectiveEvalBudgetMs = Math.min(this.opts.evalTimeoutMs, remainingUntilDeadlineMs);
+
         const evalCtrl = new AbortController();
         this.activeAbort = evalCtrl;
-        // Keep `evalBudgetMs = evalTimeoutMs` strictly bounding Round 2 + Enum + Round 3a inside the
-        // evaluator, while giving the outer runner failsafe enough headroom for Round 3b's tail
-        // budget so a profitable candidate found near the end of Round 3a isn't killed mid-submit.
-        const outerHardTimeoutMs =
+        // Keep `evalBudgetMs` strictly bounded by both `evalTimeoutMs` and `effectiveDeadlineMs`,
+        // while giving the outer runner failsafe enough headroom for Round 3b's tail budget
+        // without exceeding `effectiveDeadlineMs`.
+        const nominalOuterMs =
           this.opts.evalTimeoutMs + Math.min(350, Math.max(150, this.opts.evalTimeoutMs));
+        const outerHardTimeoutMs = Number.isFinite(remainingUntilDeadlineMs)
+          ? Math.min(nominalOuterMs, Math.max(1, remainingUntilDeadlineMs))
+          : nominalOuterMs;
         const evalTimer = setTimeout(
           () => evalCtrl.abort(new Error("state-stream frame timeout")),
           outerHardTimeoutMs,
         );
-        const currentSnap = snap;
-        const drainWallStartMs = Date.now();
-        const usesRealWallClock = Math.abs(drainWallStartMs - currentSnap.receivedAtMs) < 60_000;
         try {
           this.evaluatedCount++;
           this.lastEvaluatedKey = evalDedupKey;
           const expectedGraphGen = this.opts.victimRuntime.graph.currentSourceGeneration ?? head.number;
-          const checkWaveStillValid = (waveGen?: number): string | null => {
+          const checkWaveStillValid = (waveGen?: number, waveEdgeIds?: readonly string[]): string | null => {
             if (this.stopped) return "runner_stopped";
             if (this.opts.requireTrustedMetadataForWave && !currentSnap.hasTrustedMetadata) {
               return "untrusted_live_metadata";
             }
-            if (currentSnap.earliestExpiresAtMs !== undefined) {
-              const nowWall = Date.now();
-              const expired = usesRealWallClock
-                ? nowWall >= currentSnap.earliestExpiresAtMs
-                : nowWall - drainWallStartMs >= Math.max(0, currentSnap.earliestExpiresAtMs - currentSnap.receivedAtMs);
-              if (expired) {
-                return "quote_expired";
-              }
+            const nowWall = this.clock();
+            if (nowWall >= deadlines.slotDeadlineMs) {
+              return "slot_deadline_exceeded";
+            }
+            if (nowWall >= deadlines.quoteDeadlineMs) {
+              return "quote_expired";
             }
             const liveHead = this.opts.victimRuntime.currentHead();
             if (
@@ -494,23 +632,31 @@ export class LatestWinsStateStreamRunner {
             if (curGen !== (waveGen ?? expectedGraphGen)) {
               return "stale_graph_generation";
             }
+            const quoteSourceErr = this.opts.checkQuoteSourceValid?.(currentSnap, waveEdgeIds, nowWall) ?? null;
+            if (quoteSourceErr !== null) {
+              return quoteSourceErr;
+            }
             return null;
           };
           const onWaveReady = async (wave: BackrunEvaluatedWave): Promise<void> => {
             if (this.stopped) return;
-            const err = checkWaveStillValid(wave.sourceGeneration);
-            if (err === "untrusted_live_metadata") {
-              this.untrustedLiveDropped++;
-              return;
-            }
+            const err = checkWaveStillValid(wave.sourceGeneration, wave.edgeIds);
             if (err !== null) {
-              this.staleBlockPostEvalDropped++;
+              this.waveDropCounts.set(err, (this.waveDropCounts.get(err) ?? 0) + 1);
+              if (err === "untrusted_live_metadata") {
+                this.untrustedLiveDropped++;
+              } else {
+                this.staleBlockPostEvalDropped++;
+                if (err === "slot_deadline_exceeded") this.slotDeadlineDropped++;
+                if (err === "quote_withdrawn" || err === "quote_superseded") this.quoteWithdrawnDropped++;
+              }
+              this.opts.onWaveDropped?.(wave, currentSnap, err);
               return;
             }
             this.wavesDispatched++;
             await this.opts.onWave(wave, {
               snapshot: currentSnap,
-              checkStillValid: () => checkWaveStillValid(wave.sourceGeneration),
+              checkStillValid: () => checkWaveStillValid(wave.sourceGeneration, wave.edgeIds),
             });
           };
 
@@ -518,7 +664,7 @@ export class LatestWinsStateStreamRunner {
             ? await this.opts.victimRuntime.evaluateStateStreamSnapshot({
                 snapshot: currentSnap,
                 head,
-                evalBudgetMs: this.opts.evalTimeoutMs,
+                evalBudgetMs: effectiveEvalBudgetMs,
                 maxProbeEdges: this.opts.maxProbeEdges,
                 signal: evalCtrl.signal,
                 onWaveReady,
@@ -531,7 +677,7 @@ export class LatestWinsStateStreamRunner {
                 pricedEdgeIds: resolvedPriced,
                 stateDiffEdgeIds: resolvedDiff,
                 ...(currentSnap.feeRecipient ? { blockFeeRecipient: currentSnap.feeRecipient } : {}),
-                evalBudgetMs: this.opts.evalTimeoutMs,
+                evalBudgetMs: effectiveEvalBudgetMs,
                 maxProbeEdges: this.opts.maxProbeEdges,
                 signal: evalCtrl.signal,
                 onWaveReady,
@@ -703,6 +849,17 @@ export async function startBuilderStateStreamTrigger(input: {
       getCurrentHead: () => activeRuntime.currentHead(),
       getOwnerBalanceWei: async (_addr, headHash) => (await ownerStateReader.read(headHash)).balanceWei,
       getOwnerNonce: async (_addr, headHash) => (await ownerStateReader.read(headHash)).nonce,
+      enableTitanBundleStatsObservation: settings.enableTitanBundleStatsObservation,
+      onWaveDisposition: (ev: StateStreamWaveDispositionEvent) => {
+        if (ev.disposition !== "submitted_ack" && ev.disposition !== "dry_run_logged") {
+          log(
+            `wave_disposition stream=${ev.streamName ?? streamCfg.streamName} seq=${ev.snapshotSeq ?? "na"} ` +
+              `target=${ev.targetBlock} signal=${ev.signalId.slice(0, 10)} rev=${ev.revision ?? "na"} ` +
+              `disposition=${ev.disposition}` +
+              (ev.reason ? ` reason=${ev.reason}` : ""),
+          );
+        }
+      },
       onLog: (level, msg) => {
         const line = `[searcher/state-stream-channel:${streamCfg.streamName}] ${safe(msg)}`;
         if (level === "error") console.error(line);
@@ -732,16 +889,27 @@ export async function startBuilderStateStreamTrigger(input: {
       victimRuntime: activeRuntime,
       evalTimeoutMs: settings.evalTimeoutMs,
       maxProbeEdges: settings.maxProbeEdges,
+      slotCutoffGraceMs: settings.slotCutoffGraceMs,
+      nowMs: () => Date.now(),
       requireTrustedMetadataForWave: !effectiveDryRun,
+      checkQuoteSourceValid: (snap, edgeIds, nowWall) => {
+        const reqVks =
+          edgeIds && edgeIds.length > 0
+            ? activeRuntime.resolvePropAmmVenueKeysForEdges?.(snap.streamName, edgeIds)
+            : undefined;
+        return streamSource.checkSnapshotQuotesStillActive(snap, reqVks, nowWall);
+      },
+      onWaveDropped: (wave, snap, reason) => {
+        log(
+          `wave_disposition stream=${snap.streamName} seq=${snap.seq} target=${wave.targetBlock} ` +
+            `signal=${wave.victimTxHash.slice(0, 10)} rev=pre_enqueue disposition=dropped_pre_enqueue reason=${reason}`,
+        );
+      },
       onWave: async (wave, ctx) => {
         await builderExecutor.enqueueStateStreamWave(wave, {
-          dequeueGuard: () => {
-            if (!streamSource.isConnected()) return "stream_disconnected";
-            if (streamSource.currentConnectionEpoch() !== ctx.snapshot.connectionEpoch) {
-              return "stale_connection_epoch";
-            }
-            return ctx.checkStillValid();
-          },
+          streamName: ctx.snapshot.streamName,
+          snapshotSeq: ctx.snapshot.seq,
+          dequeueGuard: () => ctx.checkStillValid(),
         });
       },
       onReport: (snap, report) => {
@@ -860,6 +1028,7 @@ export async function startBuilderStateStreamTrigger(input: {
           builderPendingDeliveries: p.builderExecutor.pendingDeliveryCount,
           builderCoalescedPending: p.builderExecutor.coalescedPendingCount,
           builderRemoteOrderUnknown: p.builderExecutor.remoteOrderUnknownCount,
+          waveDispositions: Object.fromEntries(p.builderExecutor.waveDispositionCounts),
         },
       ]),
     ),

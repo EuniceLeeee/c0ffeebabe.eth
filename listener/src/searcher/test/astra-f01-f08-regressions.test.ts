@@ -1,0 +1,1080 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import zlib from "node:zlib";
+import { ethers } from "ethers";
+import { ADDR } from "../../shared/constants/addresses.js";
+import { classifyJsonRpcSubmissionReceipt } from "../../shared/builder-observations.js";
+import { sendBundleToBuilder, type BuilderEndpoint } from "../../submitter.js";
+import { BackrunOverlayGraph } from "../backrun/backrun-overlay-graph.js";
+import { BackrunRouteCompilerImpl } from "../backrun/backrun-route-compiler.js";
+import type { BackrunBlockHeader } from "../backrun/types.js";
+import {
+  VictimOverlayEvaluator,
+  type BackrunEvaluatedWave,
+} from "../backrun/victim-evaluator.js";
+import { computeEdgePricingDigests } from "../blockscan-live-continuation.js";
+import { parseBlockScanObservedHeader, observedBlockTopLevelTargets } from "../blockscan-observed-header.js";
+import { readBlockTouchedStateKeys } from "../blockscan-touched-state.js";
+import {
+  BuilderBundleExecutor,
+  type StateStreamWaveDispositionEvent,
+} from "../execution/builder-bundle-channel.js";
+import {
+  BuilderStateStreamSource,
+  DEFAULT_BUILDER_STATE_STREAM_URL,
+} from "../orderflow/builder-state-stream-source.js";
+import {
+  evaluateRule4RefreshCompleteness,
+  type EdgeGroundTruthRefreshFact,
+} from "../parquet-edge-touch-bindings.js";
+import type { TokenEdge } from "../planner/token-graph.js";
+import { blockScanEdgeKey } from "../venues/blockscan-state-capability.js";
+import { edgeInstanceKey } from "../venues/route-instance-identity.js";
+import { deriveEdgeTaxonomy } from "../strategy-taxonomy.js";
+import { PropAmmBlockQuoteCache } from "../runtime/backrun-victim-runtime.js";
+import {
+  computeStateStreamEffectiveDeadlineMs,
+  LatestWinsStateStreamRunner,
+} from "../runtime/builder-state-stream-trigger.js";
+import { importReadyPackageToIsolatedDir, verifyReadyPackage } from "../runtime/sql-ready-builder.js";
+import {
+  claimInstanceKey,
+  writeClaimBindingStoreSync,
+  writeClaimInstancesAndManifest,
+  writeClaimTouchBindingsTableSync,
+} from "../sql-claim-tables.js";
+import { sqlDirectionId, type SqlPriceEdge } from "../sql-edge-price-index.js";
+import { sealSqlLiveInput } from "../sql-live-input-cli.js";
+import {
+  resolveVerifiedClaimBindingsFromEnvOrReceipt,
+  resolveVerifiedClaimTouchBindingsFromEnvOrReceipt,
+} from "../sql-live-intake.js";
+import { loadLiveSqlTables } from "../sql-live-tables.js";
+import { StrictCurrentRuntimeCoordinator } from "../strict-current-runtime-coordinator.js";
+import { productionPoolLogScopes } from "../venues/production-pool-log-scopes.js";
+
+const sha256Hex = (b: Buffer | string) => createHash("sha256").update(b).digest("hex");
+
+function makeValidMinimalFundingDoc(fromBlock: number, toBlock: number, cutoffHash: string) {
+  // Real Balancer V2 flashLoan (0x5c38449e) on 0xba12222222228d8ba445958a75a0704d566bf2c8 for WETH
+  const balVault = "0xba12222222228d8ba445958a75a0704d566bf2c8";
+  const weth = ADDR.WETH.toLowerCase();
+  const iface = new ethers.Interface([
+    "function flashLoan(address recipient, address[] tokens, uint256[] amounts, bytes userData)",
+  ]);
+  const calldata = iface.encodeFunctionData("flashLoan", [
+    "0x1111111111111111111111111111111111111111",
+    [weth],
+    [1000000000000000000n],
+    "0x",
+  ]);
+  const callbackSel = new ethers.Interface([
+    "function receiveFlashLoan(address[],uint256[],uint256[],bytes)",
+  ]).getFunction("receiveFlashLoan")!.selector;
+  return {
+    format: "sql-live-funding/v1",
+    chainId: 1,
+    window: {
+      chainId: 1,
+      fromBlock,
+      toBlock,
+      headHash: cutoffHash,
+    },
+    sourceCoverage: {
+      firstBlock: String(fromBlock),
+      lastBlock: String(toBlock),
+      head: cutoffHash,
+      activeHashes: String(toBlock - fromBlock + 1),
+      transactions: "10",
+      distinctTx: "10",
+      missingTraces: "0",
+    },
+    rows: [
+      {
+        selector: "0x5c38449e",
+        provider: balVault,
+        asset: weth,
+        callback: callbackSel,
+        input: calldata,
+        block_number: toBlock,
+        block_hash: cutoffHash,
+        tx_hash: "0x" + "aa".repeat(32),
+        transaction_index: 1,
+        trace_address: "0",
+        callback_path: "0,1",
+        observations: 5,
+        offerKey: "", // filled dynamically below if needed
+      },
+    ],
+    failures: [],
+  };
+}
+
+test("F01: importReadyPackageToIsolatedDir preserves v2 as v2 and imports v3 claims (canonical & external paths) independently of source dir", async () => {
+  const workRoot = mkdtempSync(join(tmpdir(), "f01-ready-import-"));
+  try {
+    const fromBlock = 100;
+    const toBlock = 105;
+    const cutoffHash = "0x" + "cc".repeat(32);
+
+    // Load a real funding row offerKey from existing funding helper
+    const { fundingBindingsFromCall, selectorFundingInstanceKey } = await import(
+      "../venues/selector-native-funding-definition.js"
+    );
+    const { selectorAssetOfferKey } = await import("../venues/selector-execution-keys.js");
+    const { GENERATED_PRODUCTION_FAMILY_ENTRIES } = await import(
+      "../generated/production-family-entries.generated.js"
+    );
+    const balMod = GENERATED_PRODUCTION_FAMILY_ENTRIES.map((e) => e.module.selectorFamilyModule).find(
+      (m) => m.definition.selector === "0x5c38449e",
+    )!;
+    const fundDoc = makeValidMinimalFundingDoc(fromBlock, toBlock, cutoffHash);
+    const binding = fundingBindingsFromCall(balMod.definition as any, 1, {
+      target: fundDoc.rows[0]!.provider,
+      calldata: fundDoc.rows[0]!.input,
+    })[0]!;
+    fundDoc.rows[0]!.offerKey = selectorAssetOfferKey(selectorFundingInstanceKey(binding), {
+      address: binding.asset,
+    });
+
+    const sampleEdge: SqlPriceEdge = {
+      candidateInstanceKey: "",
+      chainId: 1,
+      selector: "0x128acb08",
+      poolAddress: "0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640",
+      poolNamespace: null,
+      poolId: null,
+      tokenIn: ADDR.WETH.toLowerCase(),
+      tokenInId: null,
+      tokenOut: ADDR.USDC.toLowerCase(),
+      tokenOutId: null,
+    };
+    (sampleEdge as { candidateInstanceKey: string }).candidateInstanceKey = sqlDirectionId(sampleEdge);
+    const edgeGz = zlib.gzipSync(Buffer.from(JSON.stringify(sampleEdge) + "\n", "utf8"));
+    const edgeSha = sha256Hex(edgeGz);
+
+    // 1. V2 Ready package stays V2 after isolated import
+    const srcV2Dir = join(workRoot, "src-v2");
+    mkdirSync(srcV2Dir, { recursive: true });
+    writeFileSync(join(srcV2Dir, "edges-custom.ndjson.gz"), edgeGz);
+    writeFileSync(
+      join(srcV2Dir, "swap-manifest.json"),
+      JSON.stringify({
+        format: "ready-fixed-edges/v1",
+        edgeFile: "edges-custom.ndjson.gz",
+        edgeSha256: edgeSha,
+        rows: 1,
+        fromBlock,
+        toBlock,
+        cutoffHash,
+      }) + "\n",
+    );
+    writeFileSync(join(srcV2Dir, "funding-custom.json"), JSON.stringify(fundDoc) + "\n");
+    await sealSqlLiveInput({
+      manifest: join(srcV2Dir, "swap-manifest.json"),
+      funding: join(srcV2Dir, "funding-custom.json"),
+      out: join(srcV2Dir, "sql-live-input.json"),
+    });
+
+    const destRootV2 = join(workRoot, "dest-v2-root");
+    const importedV2 = await importReadyPackageToIsolatedDir({
+      sourceReadyDir: srcV2Dir,
+      targetReadyRoot: destRootV2,
+      subDirName: "pkg-v2",
+    });
+    rmSync(srcV2Dir, { recursive: true, force: true });
+    const loadedV2 = await loadLiveSqlTables(importedV2.inputPath, importedV2.inputSha256);
+    assert.equal(loadedV2.format, "sql-live-input/v2");
+    assert.equal(importedV2.claimRows, undefined);
+
+    // 2. V3 Ready package (both canonical AND non-canonical external relative paths + claim-bindings + claim-touch-bindings)
+    const srcV3External = join(workRoot, "src-v3-ext");
+    const srcV3Nested = join(srcV3External, "sub");
+    mkdirSync(srcV3Nested, { recursive: true });
+    writeFileSync(join(srcV3Nested, "candidate-instances.ndjson.gz"), edgeGz);
+    writeFileSync(
+      join(srcV3Nested, "fixed-edge-manifest.json"),
+      JSON.stringify({
+        format: "ready-fixed-edges/v1",
+        edgeFile: "candidate-instances.ndjson.gz",
+        edgeSha256: edgeSha,
+        rows: 1,
+        fromBlock,
+        toBlock,
+        cutoffHash,
+      }) + "\n",
+    );
+    writeFileSync(join(srcV3Nested, "funding.json"), JSON.stringify(fundDoc) + "\n");
+
+    const claimTarget = "0x6db0fe375ccb8ac3c2a0984d678bcd99981ddcb6";
+    const cKey = claimInstanceKey({
+      chainId: 1,
+      selector: "0xbc25cf77",
+      target: claimTarget,
+      poolNamespace: null,
+      poolId: null,
+      tokenOut: ADDR.WETH.toLowerCase(),
+    });
+    const claimWritten = await writeClaimInstancesAndManifest({
+      outDir: srcV3Nested,
+      fromBlock,
+      toBlock,
+      cutoffHash,
+      selectors: ["0xbc25cf77"],
+      claimCensus: {
+        "0xbc25cf77": {
+          selectorTxCount: 10,
+          coveredTxCount: 9,
+          fullyCoveredTxCount: 9,
+          classifiedExcludedTxCount: 1,
+          uncoveredTargets: [],
+        },
+      },
+      instances: [
+        {
+          claimInstanceKey: cKey,
+          familyId: "selector-bc25cf77",
+          chainId: 1,
+          selector: "0xbc25cf77",
+          target: claimTarget,
+          poolNamespace: null,
+          poolId: null,
+          tokenOut: ADDR.WETH.toLowerCase(),
+          observations: 2,
+          witnesses: [
+            {
+              blockNumber: toBlock,
+              blockHash: cutoffHash,
+              txHash: "0x" + "bb".repeat(32),
+              transactionIndex: 2,
+              traceAddress: "0",
+              calldata: "0xbc25cf77" + "00".repeat(20) + "11".repeat(12),
+              recipient: "0x1111111111111111111111111111111111111111",
+              amountOutRaw: "1000",
+              netClaimRaw: "1000",
+              prepaidInRaw: "0",
+            },
+          ],
+        },
+      ],
+    });
+    const cbWritten = writeClaimBindingStoreSync(join(srcV3External, "claim-bindings.json"), {
+      format: "claim-bindings/v1",
+      chainId: 1,
+      anchorBlock: toBlock,
+      anchorBlockHash: cutoffHash,
+      sourceClaimsSha256: claimWritten.claimSha256,
+      entries: {
+        [cKey]: {
+          claimInstanceKey: cKey,
+          selector: "0xbc25cf77",
+          target: claimTarget,
+          poolNamespace: null,
+          poolId: null,
+          tokenOut: ADDR.WETH.toLowerCase(),
+          programKey: "v2-skim",
+          programId: "v2-skim",
+          programHash: "a".repeat(64),
+          sideKey: "token0",
+          actionGroupKey: `claim:0xbc25cf77:${claimTarget}`,
+          anchorBlock: toBlock,
+          anchorBlockHash: cutoffHash,
+        },
+      },
+    });
+    writeClaimTouchBindingsTableSync(join(srcV3External, "claim-touch-bindings.ndjson.gz"), {
+      sourceClaimsSha256: claimWritten.claimSha256,
+      sourceClaimBindingsSha256: cbWritten.sha256,
+      fromBlock,
+      toBlock,
+      rows: [
+        {
+          claimInstanceKey: cKey,
+          selector: "0xbc25cf77",
+          target: claimTarget,
+          touches: [],
+          resourceKeys: [],
+          quarantined: false,
+        },
+      ],
+    });
+
+    // Seal non-canonical input in parent dir referencing sub/...
+    await sealSqlLiveInput({
+      manifest: join(srcV3Nested, "fixed-edge-manifest.json"),
+      funding: join(srcV3Nested, "funding.json"),
+      claims: claimWritten.manifestPath,
+      out: join(srcV3External, "sql-live-input.json"),
+    });
+
+    const destRootV3 = join(workRoot, "dest-v3-root");
+    const destRootV3Canon = join(workRoot, "dest-v3-canon-root");
+    const importedNonCanon = await importReadyPackageToIsolatedDir({
+      sourceReadyDir: srcV3External,
+      targetReadyRoot: destRootV3,
+      subDirName: "pkg-v3-noncanon",
+    });
+    // Also test canonical re-import from importedNonCanon -> pkg-v3-canon in disjoint target root
+    const importedCanon = await importReadyPackageToIsolatedDir({
+      sourceReadyDir: importedNonCanon.readyDir,
+      targetReadyRoot: destRootV3Canon,
+      subDirName: "pkg-v3-canon",
+    });
+
+    // Delete original source completely to prove 100% isolated self-containment!
+    rmSync(srcV3External, { recursive: true, force: true });
+
+    for (const [pkg, root] of [
+      [importedNonCanon, destRootV3],
+      [importedCanon, destRootV3Canon],
+    ] as const) {
+      const verified = await verifyReadyPackage(pkg.readyDir, { readyRoot: root });
+      assert.equal(verified.claimRows, 1);
+      const loaded = await loadLiveSqlTables(verified.inputPath, verified.inputSha256);
+      assert.equal(loaded.format, "sql-live-input/v3");
+      assert.equal(loaded.claimInstances.length, 1);
+      assert.equal(loaded.claimManifest?.claimCensus?.["0xbc25cf77"]?.coveredTxCount, 9);
+
+      const isolatedEnv = { SEARCHER_READY_ROOT: pkg.readyDir };
+      const cb = resolveVerifiedClaimBindingsFromEnvOrReceipt({
+        env: isolatedEnv,
+        sqlInputPath: verified.inputPath,
+        enforceClaimArtifacts: false,
+        enforceSourceClaimsSha256: loaded.claimTableSha256,
+      });
+      assert.ok(cb, "claim-bindings.json must load inside isolated SEARCHER_READY_ROOT");
+      const ctb = resolveVerifiedClaimTouchBindingsFromEnvOrReceipt({
+        env: isolatedEnv,
+        sqlInputPath: verified.inputPath,
+        enforceClaimArtifacts: false,
+        enforceSourceClaimsSha256: loaded.claimTableSha256,
+        enforceSourceClaimBindingsSha256: cb!.sha256,
+      });
+      assert.ok(ctb, "claim-touch-bindings.ndjson.gz must load inside isolated SEARCHER_READY_ROOT");
+    }
+  } finally {
+    rmSync(workRoot, { recursive: true, force: true });
+  }
+});
+
+test("F02 + F03 + F04: strict non-Titan JSON-RPC receipts, per-endpoint sendStartedAtMs/responseAtMs, pre-wire beforeSend abort after async auth, slot cutoff grace=0, quote withdrawal & keepalive version safety", async () => {
+  const wallet = ethers.Wallet.createRandom();
+  const builderWithAuth: BuilderEndpoint = {
+    name: "buildernet",
+    url: "https://rpc.buildernet.org",
+    authSigner: true,
+    supportsCancel: true,
+  };
+
+  // 1. F02: HTTP 200 HTML / missing result / null result must NOT return accepted: true
+  for (const badBody of ["200 OK", "{}", '{"jsonrpc":"2.0","id":1}', '{"jsonrpc":"2.0","id":1,"result":null}']) {
+    const res = await sendBundleToBuilder(
+      builderWithAuth,
+      { txs: ["0x02f800"], blockNumber: "0x100" },
+      wallet,
+      null,
+      {
+        txHash: "0x" + "11".repeat(32),
+        submissionId: "sub-1",
+        targetBlock: 256,
+        fetch: async () => new Response(badBody, { status: 200 }),
+      },
+    );
+    assert.equal(res.accepted, false);
+    assert.equal(res.receiptStatus, "unconfirmed");
+    assert.equal(typeof res.sendStartedAtMs, "number");
+    assert.equal(typeof res.responseAtMs, "number");
+  }
+
+  // 2. F04: beforeSend abort AFTER async X-Flashbots-Signature prevents HTTP fetch completely
+  let expiredDuringAuth = false;
+  let fetchCalled = false;
+  const origSign = wallet.signMessage.bind(wallet);
+  (wallet as { signMessage: typeof wallet.signMessage }).signMessage = async (msg) => {
+    const sig = await origSign(msg);
+    expiredDuringAuth = true; // quote expires or slot deadline passes while signing header!
+    return sig;
+  };
+  await assert.rejects(
+    sendBundleToBuilder(
+      builderWithAuth,
+      { txs: ["0x02f800"], blockNumber: "0x100" },
+      wallet,
+      null,
+      {
+        txHash: "0x" + "22".repeat(32),
+        submissionId: "sub-2",
+        targetBlock: 256,
+        beforeSend: () => {
+          if (expiredDuringAuth) throw new Error("pre_wire_aborted:slot_deadline_exceeded");
+        },
+        fetch: async () => {
+          fetchCalled = true;
+          return new Response('{"jsonrpc":"2.0","id":1,"result":{"bundleHash":"0x' + "aa".repeat(32) + '"}}', { status: 200 });
+        },
+      },
+    ),
+    /pre_wire_aborted:slot_deadline_exceeded/,
+  );
+  assert.equal(fetchCalled, false, "HTTP fetch must never fire if quote/slot expired during async header signing");
+
+  // 3. F04: Slot deadline with grace=0 and beacon missed-slot calculation
+  const headTs = 1_606_824_023 + 10_000 * 12;
+  const d0 = computeStateStreamEffectiveDeadlineMs({
+    earliestExpiresAtMs: (headTs + 15) * 1_000,
+    headTimestampSec: headTs,
+    targetSlot: 10_001,
+    slotCutoffGraceMs: 0,
+  });
+  assert.equal(d0.slotDeadlineMs, (headTs + 12) * 1_000);
+  assert.equal(d0.effectiveDeadlineMs, (headTs + 12) * 1_000);
+
+  const dMissedSlot = computeStateStreamEffectiveDeadlineMs({
+    earliestExpiresAtMs: (headTs + 30) * 1_000,
+    headTimestampSec: headTs,
+    targetSlot: 10_002, // slot 10_001 was missed -> targetSlot is +24s!
+    slotCutoffGraceMs: 250,
+  });
+  assert.equal(dMissedSlot.slotDeadlineMs, (headTs + 24) * 1_000 + 250);
+
+  // 4. F04 S3: Quote Y keepalive must NOT extend Quote X TTL, and maker withdrawal invalidates in-flight wave
+  const poolA = "0x111111111111111111111111111111111111111a";
+  const oracleA = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1";
+  const slotA = "0x" + "01".repeat(32);
+  const t0Ms = 1_800_000_000_000;
+  const head: BackrunBlockHeader = {
+    number: 500,
+    hash: "0x" + "55".repeat(32),
+    parentHash: "0x" + "44".repeat(32),
+    timestamp: Math.floor(t0Ms / 1_000),
+    baseFeePerGas: 100_000_000n,
+    gasLimit: 36_000_000n,
+    gasUsed: 18_000_000n,
+  };
+  const src = new BuilderStateStreamSource({
+    wsUrl: DEFAULT_BUILDER_STATE_STREAM_URL,
+    venueTtlMs: 1_500,
+  });
+  (src as unknown as { connected: boolean }).connected = true;
+  const snapX = src.ingestMessage(
+    {
+      venues: [
+        {
+          maker: "MakerA",
+          quoteAddress: poolA,
+          blockNumber: 501,
+          slot: 9001,
+          timestamp: t0Ms * 1_000_000,
+          pricedAddresses: [poolA],
+          stateOverride: { [oracleA]: { stateDiff: { [slotA]: "0x10" } } },
+        },
+      ],
+    },
+    t0Ms,
+  )!;
+  const cache = new PropAmmBlockQuoteCache();
+  const planX = cache.prepareSnapshot({
+    snapshot: snapX,
+    head,
+    graphGeneration: 500,
+    expandRelatedEdgeIds: (ids) => new Set(ids),
+    resolveEdgesForAddresses: (addrs) => ({
+      edgeIds: addrs.includes(poolA) ? ["edge-a"] : [],
+      skippedBlockMismatch: false,
+    }),
+  });
+  assert.equal(planX.status, "ready");
+  if (planX.status === "ready") {
+    cache.commitMeasurement(
+      planX,
+      {
+        quotes: [{ edgeId: "edge-a", amountIn: 1_000n, amountOut: 2_000n }],
+        attemptedEdgeIds: ["edge-a"],
+        failedEdgeIds: [],
+        deferredEdgeIds: [],
+        cappedEdgeIds: [],
+        round2Ms: 1,
+      },
+      (ids) => new Set(ids),
+      t0Ms,
+    );
+  }
+  const origExpiry = cache.getFreshOverlay(head, 500, { nowMs: t0Ms + 100 })!.earliestExpiresAtMs;
+
+  // Quote Y arrives (different slot value 0x20), BEFORE Y is evaluated/committed, Y's keepalive arrives:
+  let lastKeepalive: any = null;
+  src.onKeepalive((ev) => {
+    lastKeepalive = ev;
+  });
+  src.ingestMessage(
+    {
+      venues: [
+        {
+          maker: "MakerA",
+          quoteAddress: poolA,
+          blockNumber: 501,
+          slot: 9001,
+          timestamp: (t0Ms + 200) * 1_000_000,
+          pricedAddresses: [poolA],
+          stateOverride: { [oracleA]: { stateDiff: { [slotA]: "0x20" } } },
+        },
+      ],
+    },
+    t0Ms + 200,
+  );
+  src.ingestMessage(
+    {
+      venues: [
+        {
+          maker: "MakerA",
+          quoteAddress: poolA,
+          blockNumber: 501,
+          slot: 9001,
+          timestamp: (t0Ms + 400) * 1_000_000,
+          pricedAddresses: [poolA],
+          stateOverride: { [oracleA]: { stateDiff: { [slotA]: "0x20" } } },
+        },
+      ],
+    },
+    t0Ms + 400,
+  );
+  assert.ok(lastKeepalive, "keepalive for Quote Y must fire");
+  cache.applyKeepalive(lastKeepalive);
+  assert.equal(
+    cache.getFreshOverlay(head, 500, { nowMs: t0Ms + 100 })!.earliestExpiresAtMs,
+    origExpiry,
+    "Quote Y keepalive must NEVER extend Quote X's cached overlay TTL",
+  );
+  // Also checkSnapshotQuotesStillActive catches Quote X superseded by Quote Y on required venueKey!
+  const reqVks = cache.resolveVenueKeysForEdges(["edge-a"]);
+  assert.equal(src.checkSnapshotQuotesStillActive(snapX, reqVks, t0Ms + 400), "quote_superseded");
+
+  // 5. F03: Wave terminal disposition tracking on BuilderBundleExecutor
+  const dispositions: StateStreamWaveDispositionEvent[] = [];
+  const exec = new BuilderBundleExecutor({
+    bundleMode: "state-stream-atomic",
+    builders: [builderWithAuth],
+    dryRun: true,
+    onWaveDisposition: (ev) => dispositions.push(ev),
+  });
+  const sampleWave: BackrunEvaluatedWave = {
+    wave: 1,
+    victimTxHash: ethers.id("disp-test"),
+    targetBlock: 501,
+    replacementUuid: "state-stream:bombora:501",
+    edgeIds: ["edge-a"],
+    amountInWeth: 10n ** 18n,
+    executeCalldataHex: "0x061cf19405",
+    sweepCalldataHex: "0x061cf19405",
+    expectedGrossProfitWeth: 200_000_000_000_000n,
+    expectedBaseGasCostWei: 20_000_000_000_000n,
+    coinbaseBidWei: 150_000_000_000_000n,
+    expectedNetProfitWei: 30_000_000_000_000n,
+    gasUsed: 200_000n,
+    nextBaseFeePerGas: 100_000_000n,
+    evalMs: 4,
+  };
+  await exec.enqueueStateStreamWave(sampleWave, { streamName: "bombora", snapshotSeq: 1 });
+  await exec.enqueueStateStreamWave(sampleWave, { streamName: "bombora", snapshotSeq: 2 }); // non-improving bid!
+  assert.equal(dispositions.length, 2);
+  assert.equal(dispositions[0]!.disposition, "dry_run_logged");
+  assert.equal(dispositions[1]!.disposition, "dropped_bid_step");
+
+  // 6. F04: Runner drops wave when slot deadline exceeded via injected clock (zero 60s heuristic)
+  let fakeClock = head.timestamp * 1_000 + 5_000;
+  const droppedReasons: string[] = [];
+  const slotRunner = new LatestWinsStateStreamRunner({
+    victimRuntime: {
+      currentHead: () => head,
+      graph: { currentSourceBlock: head.number, quotedEdgeCount: 10, standbyEdgeCount: 1 },
+      resolveStateStreamEdges: () => ({ pricedEdgeIds: ["edge-a"], stateDiffEdgeIds: [], skippedBlockMismatch: false }),
+      evaluateStateOverride: async (inp) => {
+        fakeClock = (head.timestamp + 12) * 1_000 + 300; // past slot start + 250ms grace!
+        await inp.onWaveReady?.(sampleWave);
+        return { victimTxHash: sampleWave.victimTxHash, outcome: "profitable_opportunity", targetBlock: 501, timingsMs: { total: 5 } };
+      },
+    },
+    evalTimeoutMs: 380,
+    maxProbeEdges: 60,
+    slotCutoffGraceMs: 250,
+    nowMs: () => fakeClock,
+    onWaveDropped: (_w, _s, reason) => droppedReasons.push(reason),
+    onWave: async () => {
+      throw new Error("expired slot wave must not dispatch");
+    },
+  });
+  slotRunner.enqueue({
+    ...snapX,
+    receivedAtMs: head.timestamp * 1_000 + 5_000,
+    earliestExpiresAtMs: (head.timestamp + 20) * 1_000,
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  slotRunner.stop();
+  assert.deepEqual(droppedReasons, ["slot_deadline_exceeded"]);
+  assert.equal(slotRunner.slotDeadlineDropped, 1);
+});
+
+test("F05: transient quote-failed does NOT enter permanent disabledEffectiveInstances (full & native-delta parity), while structural unsupported/no-output still disable", () => {
+  const mkPricing = (
+    blockNum: number,
+    edges: readonly TokenEdge[],
+    statuses: Readonly<Record<string, "quoted" | "quote-failed" | "no-output">>,
+  ) => {
+    const rows = new Map<string, any>();
+    const sourceHash = "0x" + blockNum.toString(16).padStart(64, "0");
+    for (const e of edges) {
+      const eKey = blockScanEdgeKey(e);
+      const st = statuses[e.adapterId]!;
+      rows.set(eKey, {
+        edgeId: eKey,
+        status: st,
+        effectiveMid: st === "quoted" ? 1 : null,
+        tokenIn: e.tokenIn,
+        tokenOut: e.tokenOut,
+        instanceKey: edgeInstanceKey(e),
+        amountIn: 10_000n,
+        amountOut: st === "quoted" ? 10_000n : null,
+      });
+    }
+    return {
+      sourceBlock: blockNum,
+      sourceBlockHash: sourceHash,
+      generation: 1,
+      graph: { edges },
+      pricingFamilyIdByEdgeKey: new Map(edges.map((e) => [blockScanEdgeKey(e), "selector-95991276"])),
+      pricingStateKeyByEdgeKey: new Map(edges.map((e) => [blockScanEdgeKey(e), `state:${e.target}`])),
+      perBlockRefreshStateKeys: [],
+      effectiveMids: {
+        source: { number: blockNum, hash: sourceHash, generation: 1 },
+        reference: "default" as const,
+        referenceWethInput: 1n,
+        complete: true,
+        wallMs: 0,
+        rows,
+      },
+    };
+  };
+
+  const psmEdge: TokenEdge = {
+    adapterId: "candidate-edge:v1:" + "1".repeat(64),
+    target: "0x89b78cfa322f6c5de0abceecab66aee45393cc5a",
+    tokenIn: ADDR.USDC.toLowerCase(),
+    tokenOut: "0x6b175474e89094c44da98b954eedeac495271d0f",
+    slotKind: "swap",
+    leavesStandingPosition: false,
+  };
+  const deadEdge: TokenEdge = {
+    adapterId: "candidate-edge:v1:" + "2".repeat(64),
+    target: "0x000000000000000000000000000000000000dead",
+    tokenIn: ADDR.WETH.toLowerCase(),
+    tokenOut: ADDR.USDC.toLowerCase(),
+    slotKind: "swap",
+    leavesStandingPosition: false,
+  };
+  const sharedEdges = Object.freeze([psmEdge, deadEdge]);
+
+  const coord = new StrictCurrentRuntimeCoordinator({} as any) as any;
+  // Block 26629255: PSM quoted, deadEdge quoted initially
+  const p255 = mkPricing(26629255, sharedEdges, {
+    [psmEdge.adapterId]: "quoted",
+    [deadEdge.adapterId]: "quoted",
+  });
+  coord.recordFailedEffectiveInstances(p255);
+  coord.publishedPricing = p255;
+  assert.equal(coord.disabledEffectiveInstances.size, 0);
+
+  // Block 26629256 (native delta path): PSM hits transient quote-failed, deadEdge hits structural no-output
+  const p256 = mkPricing(26629256, sharedEdges, {
+    [psmEdge.adapterId]: "quote-failed",
+    [deadEdge.adapterId]: "no-output",
+  });
+  coord.recordFailedEffectiveInstances(p256);
+  coord.publishedPricing = p256;
+
+  const index = coord.effectiveInstanceIndexFor(p256);
+  const psmGroupKey = index.groupKeyByEdgeId.get(blockScanEdgeKey(psmEdge));
+  const deadGroupKey = index.groupKeyByEdgeId.get(blockScanEdgeKey(deadEdge));
+  assert.equal(
+    coord.disabledEffectiveInstances.has(psmGroupKey),
+    false,
+    "transient quote-failed must NEVER permanently lock PSM into disabledEffectiveInstances",
+  );
+  assert.equal(
+    coord.disabledEffectiveInstances.has(deadGroupKey),
+    true,
+    "structural no-output continues to enter disabledEffectiveInstances",
+  );
+
+  // Full-table path parity check (without prior publishedPricing)
+  const coordCold = new StrictCurrentRuntimeCoordinator({} as any) as any;
+  coordCold.recordFailedEffectiveInstances(p256);
+  assert.equal(
+    [...coordCold.disabledEffectiveInstances].sort().join(","),
+    [...coord.disabledEffectiveInstances].sort().join(","),
+    "cold full-table and incremental native-delta disabled sets must match identically",
+  );
+});
+
+test("F06: BackrunRouteCompiler fails closed on unbound multi-variant dormant edge instead of caching wrong direction, and L1 computeEdgePricingDigests invalidates on programBinding change", () => {
+  const edgeId = "candidate-edge:v1:" + "3".repeat(64);
+  const tokenEdge = Object.freeze({
+    id: edgeId,
+    canonicalEdgeId: edgeId as TokenEdge["canonicalEdgeId"],
+    instanceKey: "0x0337da0796be8b0ee666baceb70667c2953fa4b1:0xe24f0884",
+    adapterId: edgeId,
+    target: "0x0337da0796be8b0ee666baceb70667c2953fa4b1",
+    tokenIn: ADDR.WETH.toLowerCase(),
+    tokenOut: ADDR.USDC.toLowerCase(),
+    slotKind: "swap" as const,
+    ...deriveEdgeTaxonomy("swap"),
+  }) as unknown as TokenEdge;
+  const graph = new BackrunOverlayGraph({ hopTokensPerStep: 0 });
+  const src100 = { number: 100, hash: "0x" + "aa".repeat(32), generation: 100 };
+  graph.applyPricing({
+    graph: { edges: Object.freeze([tokenEdge]) },
+    sourceBlock: src100.number,
+    sourceBlockHash: src100.hash,
+    generation: src100.generation,
+    effectiveMids: {
+      source: src100,
+      reference: "default" as const,
+      referenceWethInput: 1n,
+      complete: true,
+      wallMs: 0,
+      rows: new Map(),
+    },
+  } as never);
+  graph.ensureStandbySlots([edgeId]);
+
+  let buildCalls = 0;
+  // 1. Unbound multi-variant dormant edge (2 variants, no baseQuote.variantId) -> must return null without poisoning legCache
+  const compilerUnbound = new BackrunRouteCompilerImpl({
+    executorAddress: "0x1111111111111111111111111111111111111111",
+    ownerAddress: "0x2222222222222222222222222222222222222222",
+    graph,
+    tokenEdgeById: new Map([[edgeId, tokenEdge]]),
+    getLegSession: () => ({
+      executionVariantIds: () => ["one-for-zero", "zero-for-one"],
+      ownsExecutionVariant: () => true,
+      buildRuntimeAmountLeg: () => {
+        buildCalls++;
+        return { program: "0xdeadbeef" } as any;
+      },
+    } as any),
+  });
+  assert.equal(compilerUnbound.compileQuoteProbeItem(edgeId), null);
+  assert.equal(buildCalls, 0, "must not guess alphabetical variant #0 when multiple variants remain unbound");
+
+  // 2. Once offline direction binding narrows executionVariantIds to 1 verified variant -> compiles cleanly at 0 RPC
+  const compilerBound = new BackrunRouteCompilerImpl({
+    executorAddress: "0x1111111111111111111111111111111111111111",
+    ownerAddress: "0x2222222222222222222222222222222222222222",
+    graph,
+    tokenEdgeById: new Map([[edgeId, tokenEdge]]),
+    getLegSession: () => ({
+      executionVariantIds: () => ["zero-for-one"],
+      ownsExecutionVariant: (_e: TokenEdge, v: string) => v === "zero-for-one",
+      buildRuntimeAmountLeg: () => {
+        buildCalls++;
+        return { program: "0x" + "00".repeat(32) } as any;
+      },
+    } as any),
+  });
+  // Direct leg compile via startup prefix (WETH -> USDC has WETH as tokenIn, so 0 prefix hops needed!)
+  const probeInput = compilerBound.compileStartupPrefixInput(edgeId);
+  assert.ok(probeInput, "uniquely bound dormant WETH->USDC edge must compile cleanly at 0 RPC");
+  assert.equal(buildCalls, 1);
+
+  // 3. L1 digest changes whenever programBinding changes
+  const dUnbound = computeEdgePricingDigests({ edges: [tokenEdge] }).get(edgeId);
+  const dBoundA = computeEdgePricingDigests({
+    edges: [tokenEdge],
+    programBindingByEdgeId: new Map([[edgeId, "parameters:" + "a".repeat(64)]]),
+  }).get(edgeId);
+  const dBoundB = computeEdgePricingDigests({
+    edges: [tokenEdge],
+    programBindingByEdgeId: new Map([[edgeId, "parameters:" + "b".repeat(64)]]),
+  }).get(edgeId);
+  assert.notEqual(dUnbound, dBoundA);
+  assert.notEqual(dBoundA, dBoundB);
+});
+
+test("F07: logs-mode readBlockTouchedStateKeys observes topLevelCallTargets from observed header & Gate 4 verifies call-target oracle witnesses while quarantining true silent poison pools", async () => {
+  const feeder = "0x3bfd45d8c80fc8566253ffae7fd781b102c9493f";
+  const goliathPool = "0x4367985a63063fc970b009c6e599e9225181f551";
+  const silentOracle = "0xb0b0c665e91c77caf6c593552392ca0de7f31c79";
+
+  // 1. Verify parseBlockScanObservedHeader + readBlockTouchedStateKeys in logs mode triggers call-target on 0-log tx.to!
+  const bHash = "0x" + "ab".repeat(32);
+  const pHash = "0x" + "cd".repeat(32);
+  const txHash = "0x" + "ef".repeat(32);
+  const rawHeader = {
+    number: "0x100",
+    hash: bHash,
+    parentHash: pHash,
+    timestamp: "0x" + (1767747672).toString(16),
+    miner: "0x" + "cc".repeat(20),
+    transactions: [
+      {
+        blockHash: bHash,
+        blockNumber: "0x100",
+        hash: txHash,
+        type: "0x2",
+        transactionIndex: "0x0",
+        chainId: "0x1",
+        from: "0x" + "11".repeat(20),
+        to: feeder,
+        nonce: "0x1",
+        gas: "0x5208",
+        gasPrice: "0x1",
+        maxFeePerGas: "0x2",
+        maxPriorityFeePerGas: "0x1",
+        value: "0x0",
+        input: "0x12345678",
+        accessList: [],
+        v: "0x0",
+        r: "0x1",
+        s: "0x2",
+      },
+    ],
+    withdrawals: [],
+    withdrawalsRoot: "0x" + "03".repeat(32),
+    parentBeaconBlockRoot: "0x" + "04".repeat(32),
+    requestsHash: "0x" + "05".repeat(32),
+    blobGasUsed: "0x0",
+    excessBlobGas: "0x0",
+    difficulty: "0x0",
+    nonce: "0x0000000000000000",
+    uncles: [],
+    sha3Uncles: "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+    logsBloom: "0x" + "00".repeat(256),
+    extraData: "0x",
+    mixHash: "0x" + "06".repeat(32),
+    stateRoot: "0x" + "07".repeat(32),
+    transactionsRoot: "0x" + "08".repeat(32),
+    receiptsRoot: "0x" + "09".repeat(32),
+    gasUsed: "0x1000",
+    gasLimit: "0x2000",
+    baseFeePerGas: "0x400",
+  };
+  const obsHeader = parseBlockScanObservedHeader(rawHeader, 0x100, 1n);
+  const topTargets = observedBlockTopLevelTargets(obsHeader);
+  assert.deepEqual(topTargets, [feeder]);
+
+  const seenCallObs: string[] = [];
+  const touched = await readBlockTouchedStateKeys(
+    {
+      getLogs: async () => [], // 0 logs in block!
+      send: async () => {
+        throw new Error("logs mode must never call debug_traceBlock");
+      },
+    } as any,
+    0x100,
+    ADDR.UNISWAP_V4_POOL_MANAGER,
+    {
+      hash: obsHeader.hash,
+      parentHash: obsHeader.parentHash,
+      transactionHashes: obsHeader.transactionHashes,
+      passiveTouchedAddresses: obsHeader.passiveTouchedAddresses,
+      topLevelCallTargets: topTargets,
+    },
+    undefined,
+    ((obs: any) => {
+      if (obs.kind === "call") {
+        seenCallObs.push(obs.target);
+        if (obs.target === feeder) return ["state:goliath-edge"];
+      }
+      return [];
+    }) as any,
+    { mode: "logs" },
+  );
+  assert.deepEqual(seenCallObs, [feeder]);
+  assert.equal(touched.has("state:goliath-edge"), true);
+
+  // 2. Verify Gate 4 evaluateRule4RefreshCompleteness passes proven call-target oracle witness while failing unverified/silent ones
+  const edgeOk: SqlPriceEdge = {
+    candidateInstanceKey: "",
+    chainId: 1,
+    selector: "0x9908fc8b",
+    poolAddress: goliathPool,
+    poolNamespace: null,
+    poolId: null,
+    tokenIn: ADDR.WETH.toLowerCase(),
+    tokenInId: null,
+    tokenOut: ADDR.USDC.toLowerCase(),
+    tokenOutId: null,
+  };
+  (edgeOk as { candidateInstanceKey: string }).candidateInstanceKey = sqlDirectionId(edgeOk);
+
+  const transferLog = {
+    address: ADDR.USDC.toLowerCase(),
+    topics: [
+      "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+      "0x000000000000000000000000" + goliathPool.slice(2),
+      "0x000000000000000000000000" + "11".repeat(20),
+    ],
+    data: "0x" + "00".repeat(31) + "64",
+  };
+  const poolSwapLog = {
+    address: goliathPool,
+    topics: ["0x" + "22".repeat(32)],
+    data: "0x01",
+  };
+  const callTouch = {
+    poolAddress: feeder,
+    poolId: null,
+    activity: { on: ["call-target"] as const, assets: [] as const },
+  };
+  const factOk: EdgeGroundTruthRefreshFact = {
+    edgeKey: edgeOk.candidateInstanceKey,
+    selector: "0x9908fc8b",
+    poolAddress: goliathPool,
+    poolId: null,
+    witnessTxHash: "0x" + "99".repeat(32),
+    witnessRootPath: "0",
+    selfSwapLogs: [poolSwapLog, transferLog],
+    dependencies: [
+      {
+        touch: callTouch,
+        kind: "staticcall",
+        witnessLog: null,
+        witnessCallTarget: feeder,
+        sourceContract: silentOracle,
+      },
+    ],
+    silentExternalTargets: [],
+    unresolvedSingletonTargets: [],
+  };
+
+  const reportOk = evaluateRule4RefreshCompleteness({
+    activeEdges: [edgeOk],
+    edgeProgramKeyByEdgeId: new Map(),
+    primaryPoolActivity: new Map([
+      [
+        edgeOk.candidateInstanceKey,
+        {
+          on: ["call-target", "log-emitter", "asset-transfer-endpoint"],
+          assets: [edgeOk.tokenIn, edgeOk.tokenOut],
+        },
+      ],
+    ]),
+    runtimeExtraPoolTouches: new Map([[edgeOk.candidateInstanceKey, [callTouch]]]),
+    poolLogScopes: productionPoolLogScopes(),
+    scopedSingletonAddresses: new Set(),
+    assetScopedAddresses: new Set(),
+    edgeFacts: new Map([[edgeOk.candidateInstanceKey, factOk]]),
+    externalContractFacts: new Map([[feeder, { address: feeder, logCount: 0, nonErc20LogCount: 0, distinctTransferTokens: 0, sampleLog: null }]]),
+    singletonTopicFacts: [],
+  });
+  assert.equal(reportOk.passed, true, JSON.stringify([...reportOk.familyResults.values()]));
+
+  // Negative check: true silent external target without proven call-target witness MUST FAIL Rule 4.4
+  const factSilent: EdgeGroundTruthRefreshFact = {
+    ...factOk,
+    dependencies: [],
+    silentExternalTargets: [silentOracle],
+  };
+  const reportSilent = evaluateRule4RefreshCompleteness({
+    activeEdges: [edgeOk],
+    edgeProgramKeyByEdgeId: new Map(),
+    primaryPoolActivity: new Map([
+      [
+        edgeOk.candidateInstanceKey,
+        {
+          on: ["call-target", "log-emitter", "asset-transfer-endpoint"],
+          assets: [edgeOk.tokenIn, edgeOk.tokenOut],
+        },
+      ],
+    ]),
+    runtimeExtraPoolTouches: new Map(),
+    poolLogScopes: productionPoolLogScopes(),
+    scopedSingletonAddresses: new Set(),
+    assetScopedAddresses: new Set(),
+    edgeFacts: new Map([[edgeOk.candidateInstanceKey, factSilent]]),
+    externalContractFacts: new Map(),
+    singletonTopicFacts: [],
+  });
+  assert.equal(reportSilent.passed, false);
+  assert.match(reportSilent.familyResults.get("0x9908fc8b")!.failureReasons.join("\n"), /Rule 4\.4 FAIL/);
+});
+
+test("F08: maxRound2Edges < 8 cap is strictly respected on fallback dependency probes and round2Funnel stage telemetry is recorded", async () => {
+  const head: BackrunBlockHeader = {
+    number: 600,
+    hash: "0x" + "66".repeat(32),
+    parentHash: "0x" + "55".repeat(32),
+    timestamp: Math.floor(Date.now() / 1_000) - 1,
+    baseFeePerGas: 100_000_000n,
+    gasLimit: 36_000_000n,
+    gasUsed: 18_000_000n,
+  };
+  const depEdges = Array.from({ length: 6 }, (_, i) =>
+    Object.freeze({
+      id: `dep-${i}`,
+      canonicalEdgeId: `dep-${i}` as TokenEdge["canonicalEdgeId"],
+      instanceKey: `0x000000000000000000000000000000000000010${i}:0x9908fc8b`,
+      adapterId: `dep-${i}`,
+      target: `0x000000000000000000000000000000000000010${i}`,
+      tokenIn: ADDR.WETH.toLowerCase(),
+      tokenOut: ADDR.USDC.toLowerCase(),
+      slotKind: "swap" as const,
+      ...deriveEdgeTaxonomy("swap"),
+    }) as unknown as TokenEdge,
+  );
+  const graph = new BackrunOverlayGraph({ hopTokensPerStep: 0 });
+  const src600 = { number: 600, hash: head.hash, generation: 600 };
+  graph.applyPricing({
+    graph: { edges: Object.freeze(depEdges) },
+    sourceBlock: 600,
+    sourceBlockHash: head.hash,
+    generation: 600,
+    effectiveMids: {
+      source: src600,
+      reference: "default" as const,
+      referenceWethInput: 1n,
+      complete: true,
+      wallMs: 0,
+      rows: new Map(),
+    },
+  } as never);
+
+  const compiledIds: string[] = [];
+  const evaluator = new VictimOverlayEvaluator({
+    graph,
+    executorAddress: "0x1111111111111111111111111111111111111111",
+    ownerAddress: "0x2222222222222222222222222222222222222222",
+    routeCompiler: {
+      compileQuoteProbeItem: (edgeId: string) => {
+        compiledIds.push(edgeId);
+        return null; // stop right after cap selection!
+      },
+    } as any,
+    simulator: {} as any,
+    logImpact: {} as any,
+  });
+
+  // Pass 0 pricedEdgeIds + 6 stateDiffEdgeIds with maxProbeEdges=3 (< 8) and allowFullDependencyProbe=false via victim fallback:
+  // Even on state-stream with maxProbeEdges=3, cap must NEVER exceed 3!
+  const report = await evaluator.evaluateStateOverride({
+    streamName: "bombora",
+    snapshotSeq: 1,
+    head,
+    stateDiff: {
+      "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1": {
+        stateDiff: { ["0x" + "01".repeat(32)]: "0x" + "02".repeat(32) },
+      },
+    },
+    pricedEdgeIds: [],
+    stateDiffEdgeIds: depEdges.map((e) => e.id),
+    maxProbeEdges: 3,
+  });
+  assert.equal(compiledIds.length, 3, "maxProbeEdges=3 (< 8) must cap compiled Round 2 probes to 3");
+  assert.ok(report.round2Funnel, "round2Funnel telemetry must be populated");
+  assert.equal(report.round2Funnel!.resolved, 6);
+  assert.equal(report.round2Funnel!.capped, 3);
+  assert.equal(report.round2Funnel!.compiled, 0);
+});

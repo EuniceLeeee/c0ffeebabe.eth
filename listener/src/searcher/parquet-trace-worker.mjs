@@ -1446,16 +1446,37 @@ export async function runTouchBindingsLeafWritesTask(task, workerInit = {}) {
         });
       }
     }
+    const txToRaw = String(tx.to_address ?? "").toLowerCase();
+    const validTopLevelTxTo =
+      txToRaw.length === 42 && txToRaw.startsWith("0x") && txToRaw !== "0x0000000000000000000000000000000000000000"
+        ? txToRaw
+        : null;
     for (const t of hitTargets) {
       let entry = byTarget.get(t);
       if (!entry) {
-        entry = { writeCount: 0, coEmittingSamples: new Map() };
+        entry = {
+          writeCount: 0,
+          coEmittingSamples: new Map(),
+          zeroLogWriteCount: 0,
+          zeroLogTopLevelTargets: new Set(),
+          missingTopLevelZeroLogWrites: 0,
+        };
         byTarget.set(t, entry);
       }
       entry.writeCount += 1;
       for (const [a, samp] of coLogSamples.entries()) {
         if (!entry.coEmittingSamples.has(a) && entry.coEmittingSamples.size < 32) {
           entry.coEmittingSamples.set(a, samp);
+        }
+      }
+      if (coLogSamples.size === 0) {
+        entry.zeroLogWriteCount += 1;
+        if (validTopLevelTxTo !== null) {
+          if (entry.zeroLogTopLevelTargets.size < 32) {
+            entry.zeroLogTopLevelTargets.add(validTopLevelTxTo);
+          }
+        } else {
+          entry.missingTopLevelZeroLogWrites += 1;
         }
       }
     }
@@ -1471,6 +1492,9 @@ export async function runTouchBindingsLeafWritesTask(task, workerInit = {}) {
       writeCount: entry.writeCount,
       coEmittingLogAddrs: sortedAddrs,
       coEmittingSampleLogs: sampleLogs,
+      zeroLogWriteCount: entry.zeroLogWriteCount,
+      zeroLogTopLevelTargets: [...entry.zeroLogTopLevelTargets].sort(),
+      missingTopLevelZeroLogWrites: entry.missingTopLevelZeroLogWrites,
     });
   }
   return { leafWrites };

@@ -135,7 +135,7 @@ test("all 51 active swap/protocol families use header-only execution.source.json
     }
   }
 
-  assert.equal(activeCount, 76, `expected 76 active split execution families, found ${activeCount}`);
+  assert.equal(activeCount, 99, `expected 99 active split execution families, found ${activeCount}`);
   assert.deepEqual(multiProgramFamilies.sort(), [
     "0x022c0d9f",
     "0x029b2f34",
@@ -143,24 +143,26 @@ test("all 51 active swap/protocol families use header-only execution.source.json
     "0x081579a5",
     "0x0b4c7e4d",
     "0x0c3e4b54",
-    "0x0e08bda6",
     "0x0fbcee6e",
     "0x128acb08",
     "0x1a4d01d2",
     "0x24b31a0c",
     "0x3df02124",
+    "0x3edd1128",
+    "0x40c10f19",
     "0x44ee1986",
     "0x4515cef3",
     "0x65b2489b",
-    "0x75b96abc",
     "0x7e3db030",
     "0xa6417ed6",
     "0xa7256d09",
     "0xafb43012",
     "0xb72df5de",
     "0xce7d6503",
+    "0xdb006a75",
     "0xddc1f59d",
     "0xde0e9a3e",
+    "0xe24f0884",
     "0xe2ad025a",
     "0xea598cb0",
     "0xf1dc3cc9",

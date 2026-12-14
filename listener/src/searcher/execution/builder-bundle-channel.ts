@@ -3,7 +3,7 @@ import { appendFileSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { ethers } from "ethers";
 import { captureBoundedLiveSession, type BoundedLiveSession } from "../../shared/bounded-live-session.js";
-import type { BuilderEvidenceSink } from "../../shared/builder-observations.js";
+import { queryTitanBundleStats, type BuilderEvidenceSink } from "../../shared/builder-observations.js";
 import { ADDR } from "../../shared/constants/addresses.js";
 import { resolveProfitMode, type ProfitMode } from "../../shared/profit-mode.js";
 import {
@@ -43,6 +43,7 @@ export interface BuilderBundleTransport {
       txHash: string;
       submissionId: string;
       targetBlock: number;
+      beforeSend?: () => void;
     },
   ): Promise<SubmitResult>;
   cancelAtBuilder?(
@@ -82,8 +83,40 @@ export function encodeBuilderWireReplacementUuid(
 }
 
 export interface BuilderDequeueOptions {
-  /** Re-evaluated immediately before dequeuing an HTTP request to each builder endpoint. */
+  /** Re-evaluated before signing, after signing, on lane dequeue, and immediately before HTTP wire send. */
   readonly dequeueGuard?: () => string | null;
+  readonly streamName?: string;
+  readonly snapshotSeq?: number;
+}
+
+export type StateStreamWaveTerminalDisposition =
+  | "submitted_ack"
+  | "dry_run_logged"
+  | "rejected_unconfirmed"
+  | "superseded_in_queue"
+  | "dropped_standing_guard"
+  | "dropped_bid_step"
+  | "dropped_economic_gate"
+  | "dropped_wallet_reserve"
+  | "dropped_quote_expired"
+  | "dropped_slot_deadline"
+  | "dropped_quote_withdrawn"
+  | "dropped_stale_head"
+  | "dropped_permit_inactive"
+  | "dropped_pre_wire_guard";
+
+export interface StateStreamWaveDispositionEvent {
+  readonly streamName?: string;
+  readonly snapshotSeq?: number;
+  readonly targetBlock: number;
+  readonly signalId: string;
+  readonly replacementUuid: string;
+  readonly wave: 1 | 2;
+  readonly revision?: number;
+  readonly disposition: StateStreamWaveTerminalDisposition;
+  readonly reason?: string;
+  readonly acceptedBuilders?: number;
+  readonly totalBuilders?: number;
 }
 
 export interface StateStreamBundleSubmissionRequest {
@@ -107,6 +140,8 @@ export interface StateStreamBundleSubmissionRequest {
   readonly leavesStandingPosition?: boolean;
   readonly liveSession?: BoundedLiveSession;
   readonly dequeueGuard?: () => string | null;
+  readonly streamName?: string;
+  readonly snapshotSeq?: number;
   readonly wave: 1 | 2;
   readonly evalMs: number;
 }
@@ -178,6 +213,9 @@ export interface BuilderBundleExecutorOptions {
   readonly boundedSession?: BoundedLiveSession | null;
   readonly profitMode?: ProfitMode;
   readonly redactionSecrets?: BackrunRedactionSecrets;
+  readonly enableTitanBundleStatsObservation?: boolean;
+  readonly titanBundleStatsDelayMs?: number;
+  readonly onWaveDisposition?: (event: StateStreamWaveDispositionEvent) => void;
   readonly onLog?: (level: "info" | "warn" | "error", msg: string) => void;
 }
 
@@ -227,6 +265,7 @@ interface QueuedEndpointTask {
   readonly tokenEdges?: readonly StandingGuardEdge[];
   readonly leavesStandingPosition?: boolean;
   readonly dequeueGuard?: () => string | null;
+  readonly enqueuedAtMs: number;
   readonly resolve: (outcome: EndpointDeliveryOutcome) => void;
 }
 
@@ -525,6 +564,8 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
   private readonly transport: BuilderBundleTransport;
 
   public submittedCount = 0;
+  public enqueueAcceptedCount = 0;
+  public wireSentCount = 0;
   public dryRunLoggedCount = 0;
   public rejectedCount = 0;
   public cancelledCount = 0;
@@ -535,6 +576,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
   public pendingCancelledCount = 0;
   public dequeueDroppedCount = 0;
   public remoteOrderUnknownCount = 0;
+  public readonly waveDispositionCounts = new Map<StateStreamWaveTerminalDisposition, number>();
   public readonly dryRunBundles: BuilderDryRunBundleRecord[] = [];
 
   constructor(private readonly opts: BuilderBundleExecutorOptions) {
@@ -843,14 +885,49 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
     return null;
   }
 
-  private scheduleEndpointDelivery(input: Omit<QueuedEndpointTask, "resolve">): Promise<EndpointDeliveryOutcome> {
+  private recordWaveDisposition(event: StateStreamWaveDispositionEvent): void {
+    this.waveDispositionCounts.set(
+      event.disposition,
+      (this.waveDispositionCounts.get(event.disposition) ?? 0) + 1,
+    );
+    try {
+      this.opts.onWaveDisposition?.(event);
+    } catch {
+      // Never let telemetry throw into bundle execution.
+    }
+  }
+
+  private classifyGuardDisposition(reason: string): StateStreamWaveTerminalDisposition {
+    if (reason === "slot_deadline_exceeded") return "dropped_slot_deadline";
+    if (reason === "quote_expired") return "dropped_quote_expired";
+    if (reason === "quote_withdrawn" || reason === "quote_superseded") return "dropped_quote_withdrawn";
+    if (
+      reason === "stale_canonical_head" ||
+      reason === "stale_graph_generation" ||
+      reason === "stale_target_block" ||
+      reason === "stale_target_slot" ||
+      reason.startsWith("stale_")
+    ) {
+      return "dropped_stale_head";
+    }
+    if (reason.startsWith("permit_inactive") || reason.startsWith("bounded-live:")) {
+      return "dropped_permit_inactive";
+    }
+    if (reason === "non_improving_replacement_bid" || reason === "state_stream_bid_below_step_threshold") {
+      return "dropped_bid_step";
+    }
+    return "dropped_pre_wire_guard";
+  }
+
+  private scheduleEndpointDelivery(input: Omit<QueuedEndpointTask, "resolve" | "enqueuedAtMs">): Promise<EndpointDeliveryOutcome> {
     let lane = this.deliveryLanes.get(input.laneKey);
     if (!lane) {
       lane = { inFlight: false, everDispatchedOnWire: false, pending: null };
       this.deliveryLanes.set(input.laneKey, lane);
     }
+    const enqueuedAtMs = Date.now();
     return new Promise<EndpointDeliveryOutcome>((resolve) => {
-      const task: QueuedEndpointTask = { ...input, resolve };
+      const task: QueuedEndpointTask = { ...input, enqueuedAtMs, resolve };
       if (lane.pending !== null) {
         if (task.revision > lane.pending.revision) {
           const supersededTask = lane.pending;
@@ -916,7 +993,8 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
           });
           continue;
         }
-        lane.everDispatchedOnWire = true;
+        let sentOnWire = false;
+        const wireAttemptStartedAtMs = Date.now();
         try {
           const res = await this.transport.sendToBuilder(
             task.builder,
@@ -928,8 +1006,19 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
               txHash: task.txHash,
               submissionId: task.logicalKey,
               targetBlock: task.targetBlock,
+              beforeSend: () => {
+                const preWireErr = this.checkTaskBeforeDequeue(task);
+                if (preWireErr !== null) {
+                  throw new Error(`pre_wire_aborted:${preWireErr}`);
+                }
+                sentOnWire = true;
+              },
             },
           );
+          // Custom transports in unit tests may not invoke observation.beforeSend; if sendToBuilder resolved, it reached transport.
+          sentOnWire = true;
+          lane.everDispatchedOnWire = true;
+          const wireCompletedAtMs = Date.now();
           const timedOut = !res.accepted && isTimeoutErrorText(res.error);
           if (timedOut) {
             this.remoteOrderUnknownCount++;
@@ -949,14 +1038,61 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
                 ...(res.bundleHash ? { bundleHash: res.bundleHash } : {}),
               });
             }
+            if (
+              this.opts.enableTitanBundleStatsObservation &&
+              this.opts.evidence &&
+              res.bundleHash &&
+              (task.builder.name === "titan" || task.builder.name === "titan-eu")
+            ) {
+              const delayMs = Math.max(0, this.opts.titanBundleStatsDelayMs ?? 15_000);
+              const statsTimer = setTimeout(() => {
+                if (this.closed || !this.opts.evidence) return;
+                void queryTitanBundleStats({
+                  txHash: task.txHash,
+                  bundleHash: res.bundleHash!,
+                  evidence: this.opts.evidence,
+                  fetch: this.opts.fetch,
+                  targetBlock: task.targetBlock,
+                  submissionId: task.logicalKey,
+                }).catch(() => {});
+              }, delayMs);
+              statsTimer.unref?.();
+            }
           }
           task.resolve({
-            result: { ...res, backrunTxHash: task.txHash },
+            result: {
+              ...res,
+              backrunTxHash: task.txHash,
+              sendStartedAtMs: res.sendStartedAtMs ?? wireAttemptStartedAtMs,
+              responseAtMs: res.responseAtMs ?? wireCompletedAtMs,
+            },
             superseded: false,
             timedOut,
           });
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
+          const preWirePrefix = "pre_wire_aborted:";
+          if (!sentOnWire && msg.startsWith(preWirePrefix)) {
+            const preWireReason = msg.slice(preWirePrefix.length);
+            if (preWireReason === "cancelled_before_dequeue" || preWireReason === "executor_closed") {
+              this.pendingCancelledCount++;
+            } else {
+              this.dequeueDroppedCount++;
+            }
+            task.resolve({
+              result: {
+                builder: task.builder.name,
+                accepted: false,
+                backrunTxHash: task.txHash,
+                error: preWireReason,
+              },
+              superseded: preWireReason === "superseded_by_endpoint_revision",
+              timedOut: false,
+            });
+            continue;
+          }
+          lane.everDispatchedOnWire = true;
+          const failedAtMs = Date.now();
           const timedOut = isTimeoutErrorLike(err, msg);
           if (timedOut) {
             this.remoteOrderUnknownCount++;
@@ -969,8 +1105,10 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
             result: {
               builder: task.builder.name,
               accepted: false,
-              ...(task.builder.name === "titan" ? { receiptStatus: "unconfirmed" as const } : {}),
+              receiptStatus: "unconfirmed" as const,
               backrunTxHash: task.txHash,
+              ...(sentOnWire ? { sendStartedAtMs: wireAttemptStartedAtMs } : {}),
+              responseAtMs: failedAtMs,
               error: msg,
             },
             superseded: false,
@@ -1469,6 +1607,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
     }
 
     const t0 = performance.now();
+    this.enqueueAcceptedCount++;
     const bundleOrder: readonly [string, string] = [req.victimTxHash.toLowerCase(), backrunTxHash];
     const revertingTxHashes = payload.revertingTxHashes ?? [];
     const endpointPromises = this.builders.map((b) =>
@@ -1505,6 +1644,9 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         .filter((o) => o.superseded)
         .map((o) => o.result.builder);
 
+      if (builderResults.some((r) => r.sendStartedAtMs !== undefined)) {
+        this.wireSentCount++;
+      }
       if (!anyAccepted) {
         const cur = this.activeBundles.get(req.replacementUuid);
         if (cur && cur.revision === revision) {
@@ -1696,6 +1838,16 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
       const standingReject = this.checkLiveStandingGuard(wave.edgeIds);
       if (standingReject) {
         this.rejectedCount++;
+        this.recordWaveDisposition({
+          streamName: dequeueOpts?.streamName,
+          snapshotSeq: dequeueOpts?.snapshotSeq,
+          targetBlock: wave.targetBlock,
+          signalId: wave.victimTxHash,
+          replacementUuid: wave.replacementUuid,
+          wave: wave.wave,
+          disposition: "dropped_standing_guard",
+          reason: standingReject,
+        });
         return {
           channel: "builder",
           bundleMode: "state-stream-atomic",
@@ -1704,6 +1856,29 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
           replacementUuid: wave.replacementUuid,
           targetBlock: wave.targetBlock,
           rejectedReason: standingReject,
+        };
+      }
+      const preSignGuard = dequeueOpts?.dequeueGuard?.() ?? null;
+      if (preSignGuard !== null) {
+        this.rejectedCount++;
+        this.recordWaveDisposition({
+          streamName: dequeueOpts?.streamName,
+          snapshotSeq: dequeueOpts?.snapshotSeq,
+          targetBlock: wave.targetBlock,
+          signalId: wave.victimTxHash,
+          replacementUuid: wave.replacementUuid,
+          wave: wave.wave,
+          disposition: this.classifyGuardDisposition(preSignGuard),
+          reason: preSignGuard,
+        });
+        return {
+          channel: "builder",
+          bundleMode: "state-stream-atomic",
+          mode: "live",
+          accepted: false,
+          replacementUuid: wave.replacementUuid,
+          targetBlock: wave.targetBlock,
+          rejectedReason: preSignGuard,
         };
       }
     }
@@ -1740,6 +1915,22 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
       });
       if (preGateReject) {
         this.rejectedCount++;
+        this.recordWaveDisposition({
+          streamName: dequeueOpts?.streamName,
+          snapshotSeq: dequeueOpts?.snapshotSeq,
+          targetBlock: wave.targetBlock,
+          signalId: wave.victimTxHash,
+          replacementUuid: wave.replacementUuid,
+          wave: wave.wave,
+          disposition:
+            preGateReject === "non_improving_replacement_bid" ||
+            preGateReject === "state_stream_bid_below_step_threshold"
+              ? "dropped_bid_step"
+              : preGateReject.startsWith("stale_")
+                ? "dropped_stale_head"
+                : "dropped_economic_gate",
+          reason: preGateReject,
+        });
         return {
           channel: "builder",
           bundleMode: "state-stream-atomic",
@@ -1765,13 +1956,22 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
       const walletBalance = this.opts.getOwnerBalanceWei
         ? await this.opts.getOwnerBalanceWei(this.wallet.address, wave.parentBlockHash)
         : 100n * 10n ** 18n;
-      const postNonceHeadErr = this.checkHeadFreshness(
-        wave.targetBlock,
-        wave.parentBlockHash,
-        wave.originHeadNumber,
-      );
+      const postNonceHeadErr =
+        this.checkHeadFreshness(wave.targetBlock, wave.parentBlockHash, wave.originHeadNumber) ??
+        dequeueOpts?.dequeueGuard?.() ??
+        null;
       if (postNonceHeadErr) {
         this.rejectedCount++;
+        this.recordWaveDisposition({
+          streamName: dequeueOpts?.streamName,
+          snapshotSeq: dequeueOpts?.snapshotSeq,
+          targetBlock: wave.targetBlock,
+          signalId: wave.victimTxHash,
+          replacementUuid: wave.replacementUuid,
+          wave: wave.wave,
+          disposition: this.classifyGuardDisposition(postNonceHeadErr),
+          reason: postNonceHeadErr,
+        });
         return {
           channel: "builder",
           bundleMode: "state-stream-atomic",
@@ -1819,6 +2019,16 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         const msg = err instanceof Error ? err.message : String(err);
         if (/wallet cannot cover/i.test(msg)) {
           this.rejectedCount++;
+          this.recordWaveDisposition({
+            streamName: dequeueOpts?.streamName,
+            snapshotSeq: dequeueOpts?.snapshotSeq,
+            targetBlock: wave.targetBlock,
+            signalId: wave.victimTxHash,
+            replacementUuid: wave.replacementUuid,
+            wave: wave.wave,
+            disposition: "dropped_wallet_reserve",
+            reason: "wallet_gas_reserve_insufficient",
+          });
           this.log(
             "warn",
             `rejected state-stream target=${wave.targetBlock}: wallet_gas_reserve_insufficient (${msg})`,
@@ -1833,7 +2043,44 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
             rejectedReason: "wallet_gas_reserve_insufficient",
           };
         }
+        if (/^bounded-live:/i.test(msg)) {
+          this.rejectedCount++;
+          this.recordWaveDisposition({
+            streamName: dequeueOpts?.streamName,
+            snapshotSeq: dequeueOpts?.snapshotSeq,
+            targetBlock: wave.targetBlock,
+            signalId: wave.victimTxHash,
+            replacementUuid: wave.replacementUuid,
+            wave: wave.wave,
+            disposition: "dropped_permit_inactive",
+            reason: msg,
+          });
+        }
         throw err;
+      }
+
+      const postSignGuard = dequeueOpts?.dequeueGuard?.() ?? null;
+      if (postSignGuard !== null) {
+        this.rejectedCount++;
+        this.recordWaveDisposition({
+          streamName: dequeueOpts?.streamName,
+          snapshotSeq: dequeueOpts?.snapshotSeq,
+          targetBlock: wave.targetBlock,
+          signalId: wave.victimTxHash,
+          replacementUuid: wave.replacementUuid,
+          wave: wave.wave,
+          disposition: this.classifyGuardDisposition(postSignGuard),
+          reason: postSignGuard,
+        });
+        return {
+          channel: "builder",
+          bundleMode: "state-stream-atomic",
+          mode: "live",
+          accepted: false,
+          replacementUuid: wave.replacementUuid,
+          targetBlock: wave.targetBlock,
+          rejectedReason: postSignGuard,
+        };
       }
     }
 
@@ -1859,6 +2106,8 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         evalMs: wave.evalMs,
         ...(activeSession ? { liveSession: activeSession } : {}),
         ...(dequeueOpts?.dequeueGuard ? { dequeueGuard: dequeueOpts.dequeueGuard } : {}),
+        ...(dequeueOpts?.streamName ? { streamName: dequeueOpts.streamName } : {}),
+        ...(dequeueOpts?.snapshotSeq !== undefined ? { snapshotSeq: dequeueOpts.snapshotSeq } : {}),
       },
       waitForHttp,
     );
@@ -1886,6 +2135,22 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
     const rejectReason = this.validateStateStreamEconomicGate(req);
     if (rejectReason) {
       this.rejectedCount++;
+      this.recordWaveDisposition({
+        streamName: req.streamName,
+        snapshotSeq: req.snapshotSeq,
+        targetBlock: req.targetBlock,
+        signalId: req.signalId,
+        replacementUuid: req.replacementUuid,
+        wave: req.wave,
+        disposition:
+          rejectReason === "non_improving_replacement_bid" ||
+          rejectReason === "state_stream_bid_below_step_threshold"
+            ? "dropped_bid_step"
+            : rejectReason.startsWith("stale_")
+              ? "dropped_stale_head"
+              : "dropped_economic_gate",
+        reason: rejectReason,
+      });
       return {
         channel: "builder",
         bundleMode: "state-stream-atomic",
@@ -1964,6 +2229,18 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         edgeIds: req.edgeIds,
         evalMs: Math.round(req.evalMs * 100) / 100,
       });
+      this.recordWaveDisposition({
+        streamName: req.streamName,
+        snapshotSeq: req.snapshotSeq,
+        targetBlock: req.targetBlock,
+        signalId: req.signalId,
+        replacementUuid: req.replacementUuid,
+        wave: req.wave,
+        revision,
+        disposition: "dry_run_logged",
+        acceptedBuilders: 0,
+        totalBuilders: builderNames.length,
+      });
       this.log(
         "info",
         `[STATE-STREAM DRY-RUN] wave=${req.wave} rev=${revision} target=${req.targetBlock} uuid=${req.replacementUuid} ` +
@@ -2033,6 +2310,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
     this.activeStateStreamBundle = nextRec;
 
     const t0 = performance.now();
+    this.enqueueAcceptedCount++;
     const bundleOrder: readonly [string] = [arbTxHash];
     const revertingTxHashes: readonly string[] = [];
     const endpointPromises = this.builders.map((b) =>
@@ -2069,6 +2347,9 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         .filter((o) => o.superseded)
         .map((o) => o.result.builder);
 
+      if (builderResults.some((r) => r.sendStartedAtMs !== undefined)) {
+        this.wireSentCount++;
+      }
       if (!anyAccepted) {
         const cur = this.activeStateStreamBundle;
         if (cur && cur.revision === revision) {
@@ -2086,8 +2367,43 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         this.submittedCount++;
       }
 
+      const enqueuedAtMs = Date.now();
+      const acceptedCount = builderResults.filter((r) => r.accepted).length;
+      const terminalDisposition: StateStreamWaveTerminalDisposition = anyAccepted
+        ? "submitted_ack"
+        : allSuperseded
+          ? "superseded_in_queue"
+          : "rejected_unconfirmed";
+      this.recordWaveDisposition({
+        streamName: req.streamName,
+        snapshotSeq: req.snapshotSeq,
+        targetBlock: req.targetBlock,
+        signalId: req.signalId,
+        replacementUuid: req.replacementUuid,
+        wave: req.wave,
+        revision,
+        disposition: terminalDisposition,
+        ...(!anyAccepted ? { reason: allSuperseded ? "superseded_by_newer_revision" : "all_builders_rejected" } : {}),
+        acceptedBuilders: acceptedCount,
+        totalBuilders: builderResults.length,
+      });
+
+      const earliestWireStartMs = builderResults.reduce<number | null>(
+        (acc, r) =>
+          typeof r.sendStartedAtMs === "number" && (acc === null || r.sendStartedAtMs < acc)
+            ? r.sendStartedAtMs
+            : acc,
+        null,
+      );
+
       this.appendShadowRecord({
         ts: new Date().toISOString(),
+        enqueuedAtMs,
+        ...(earliestWireStartMs !== null ? { firstSendStartedAtMs: earliestWireStartMs } : {}),
+        summaryCompletedAtMs: Date.now(),
+        ...(req.streamName ? { streamName: req.streamName } : {}),
+        ...(req.snapshotSeq !== undefined ? { snapshotSeq: req.snapshotSeq } : {}),
+        disposition: terminalDisposition,
         channel: "builder",
         bundleMode: "state-stream-atomic",
         mode: "live",
@@ -2111,6 +2427,8 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
           accepted: r.accepted,
           ...(r.receiptStatus ? { receiptStatus: r.receiptStatus } : {}),
           ...(r.bundleHash ? { bundleHash: r.bundleHash } : {}),
+          ...(r.sendStartedAtMs !== undefined ? { sendStartedAtMs: r.sendStartedAtMs } : {}),
+          ...(r.responseAtMs !== undefined ? { responseAtMs: r.responseAtMs } : {}),
           ...(r.error ? { error: r.error } : {}),
         })),
         profitToken: req.profitToken ?? "WETH",

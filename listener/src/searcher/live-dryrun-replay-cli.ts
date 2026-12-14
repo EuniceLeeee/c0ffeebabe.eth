@@ -3757,6 +3757,12 @@ async function main(): Promise<void> {
     delete childEnv.SEARCHER_DISCOVERY_TO_BLOCK;
     delete childEnv.SEARCHER_SQL_LIVE_INPUT_PATH;
     delete childEnv.SEARCHER_SQL_LIVE_INPUT_SHA256;
+    delete childEnv.SEARCHER_TOUCH_BINDINGS_PATH;
+    delete childEnv.SEARCHER_TOUCH_BINDINGS_SHA256;
+    delete childEnv.SEARCHER_CLAIM_BINDINGS_PATH;
+    delete childEnv.SEARCHER_CLAIM_BINDINGS_SHA256;
+    delete childEnv.SEARCHER_CLAIM_TOUCH_BINDINGS_PATH;
+    delete childEnv.SEARCHER_CLAIM_TOUCH_BINDINGS_SHA256;
     delete childEnv.SEARCHER_READY_ROOT;
     delete childEnv.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR;
     delete childEnv.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_ENABLED;
@@ -3851,6 +3857,38 @@ async function main(): Promise<void> {
 
   process.env.SEARCHER_SQL_LIVE_INPUT_PATH = readyRef.inputPath;
   process.env.SEARCHER_SQL_LIVE_INPUT_SHA256 = readyRef.inputSha256;
+  const importedTouchBindingsPath = join(readyRef.readyDir, "edge-touch-bindings.ndjson.gz");
+  if (existsSync(importedTouchBindingsPath)) {
+    process.env.SEARCHER_TOUCH_BINDINGS_PATH = importedTouchBindingsPath;
+    process.env.SEARCHER_TOUCH_BINDINGS_SHA256 = createHash("sha256")
+      .update(readFileSync(importedTouchBindingsPath))
+      .digest("hex");
+  } else {
+    delete process.env.SEARCHER_TOUCH_BINDINGS_PATH;
+    delete process.env.SEARCHER_TOUCH_BINDINGS_SHA256;
+  }
+  const importedClaimBindingsPath = join(readyRef.readyDir, "claim-bindings.json");
+  if (existsSync(importedClaimBindingsPath)) {
+    process.env.SEARCHER_CLAIM_BINDINGS_PATH = importedClaimBindingsPath;
+    process.env.SEARCHER_CLAIM_BINDINGS_SHA256 = createHash("sha256")
+      .update(readFileSync(importedClaimBindingsPath))
+      .digest("hex");
+    const importedClaimTouchPath = join(readyRef.readyDir, "claim-touch-bindings.ndjson.gz");
+    if (existsSync(importedClaimTouchPath)) {
+      process.env.SEARCHER_CLAIM_TOUCH_BINDINGS_PATH = importedClaimTouchPath;
+      process.env.SEARCHER_CLAIM_TOUCH_BINDINGS_SHA256 = createHash("sha256")
+        .update(readFileSync(importedClaimTouchPath))
+        .digest("hex");
+    } else {
+      delete process.env.SEARCHER_CLAIM_TOUCH_BINDINGS_PATH;
+      delete process.env.SEARCHER_CLAIM_TOUCH_BINDINGS_SHA256;
+    }
+  } else {
+    delete process.env.SEARCHER_CLAIM_BINDINGS_PATH;
+    delete process.env.SEARCHER_CLAIM_BINDINGS_SHA256;
+    delete process.env.SEARCHER_CLAIM_TOUCH_BINDINGS_PATH;
+    delete process.env.SEARCHER_CLAIM_TOUCH_BINDINGS_SHA256;
+  }
   process.env.SEARCHER_DISCOVERY_TO_BLOCK = String(resolveDiscoveryAnchorBlock());
 
   console.log(

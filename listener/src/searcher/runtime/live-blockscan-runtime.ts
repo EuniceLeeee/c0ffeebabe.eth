@@ -93,6 +93,7 @@ import {
 } from "../blockscan-live-stage-settings.js";
 import {
   observedBlockStateRoot,
+  observedBlockTopLevelTargets,
   observedBlockTxTargets,
   parseBlockScanObservedHeader,
   readBlockScanObservedHeader,
@@ -4119,12 +4120,19 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
       });
       fundingByProviderAsset.set(key, list);
     }
+    const { defaultProgramBindingStore } = await import("../venues/selector-program-bindings.js");
+    const { sqlSelectorModules } = await import("../sql-edge-live-producer.js");
     const sqlRowByEdgeId = new Map<string, EdgePricingDescriptorInput>();
     for (const sqlEdge of sqlProducer.sqlEdges) {
       const fundingOffer =
         fundingByProviderAsset.get(
           `${sqlEdge.poolAddress.toLowerCase()}:${sqlEdge.tokenIn.toLowerCase()}`,
         ) ?? null;
+      const mod = sqlSelectorModules.get(sqlEdge.selector.toLowerCase());
+      const programBinding =
+        mod && mod.definition.domain !== "funding" && mod.definition.domain !== "credit" && mod.definition.domain !== "claim"
+          ? defaultProgramBindingStore.getValidProgramKey(mod.definition, sqlEdge.candidateInstanceKey) ?? null
+          : null;
       sqlRowByEdgeId.set(sqlEdge.candidateInstanceKey, {
         selector: sqlEdge.selector,
         poolAddress: sqlEdge.poolAddress,
@@ -4135,6 +4143,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
           ? JSON.stringify(sqlEdge.executionParamEvidence)
           : null,
         fundingOffer,
+        programBinding,
       });
     }
     const touchByEdgeId = new Map<string, EdgePricingTouchInput>();
@@ -4489,12 +4498,18 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
           ADDR.UNISWAP_V4_POOL_MANAGER,
           header?.transactionHashes === undefined
             ? undefined
-            : {
-                hash: header.hash,
-                parentHash: header.parentHash,
-                transactionHashes: header.transactionHashes,
-                passiveTouchedAddresses: header.passiveTouchedAddresses,
-              },
+            : (() => {
+                const topTargets =
+                  (header as { topLevelCallTargets?: readonly string[] }).topLevelCallTargets ??
+                  observedBlockTopLevelTargets(header as BlockScanObservedHeader);
+                return {
+                  hash: header.hash,
+                  parentHash: header.parentHash,
+                  transactionHashes: header.transactionHashes,
+                  passiveTouchedAddresses: header.passiveTouchedAddresses,
+                  ...(topTargets !== undefined ? { topLevelCallTargets: topTargets } : {}),
+                };
+              })(),
           range === undefined
             ? undefined
             : {

@@ -136,6 +136,23 @@ export function observedBlockTxTargets(
   return observedHeaderTxTargets.get(header);
 }
 
+/**
+ * Returns the deduplicated, sorted non-null top-level transaction `to` targets
+ * captured alongside `parseBlockScanObservedHeader` (0 extra RPCs) so `"logs"`-mode
+ * Live, catch-up, and reorg refresh also observe 0-log top-level `call-target` writes.
+ */
+export function observedBlockTopLevelTargets(
+  header: BlockScanObservedHeader,
+): readonly string[] | undefined {
+  const txTargets = observedHeaderTxTargets.get(header);
+  if (!txTargets) return undefined;
+  const set = new Set<string>();
+  for (const entry of txTargets.values()) {
+    if (entry.to) set.add(entry.to.toLowerCase());
+  }
+  return Object.freeze([...set].sort());
+}
+
 /** Normalize the existing header RPC without discarding its transaction list or
  * withdrawal recipients. The provider remains the canonical observation source. */
 export function parseBlockScanObservedHeader(value: unknown, expectedNumber: number, chainId: bigint): BlockScanObservedHeader {

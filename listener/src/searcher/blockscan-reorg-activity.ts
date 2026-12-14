@@ -48,9 +48,18 @@ function header(value: ReorgActivityHeader | null | undefined): ReorgActivityHea
       value.passiveTouchedAddresses.some(address => typeof address !== "string" || !ADDRESS.test(address))) {
     invalid("missing or invalid passive activity coverage");
   }
+  let topLevelCallTargets: readonly string[] | undefined;
+  if (value.topLevelCallTargets !== undefined) {
+    if (!Array.isArray(value.topLevelCallTargets) ||
+        value.topLevelCallTargets.some(address => typeof address !== "string" || !ADDRESS.test(address))) {
+      invalid("invalid top-level call target coverage");
+    }
+    topLevelCallTargets = Object.freeze(value.topLevelCallTargets.map(address => address.toLowerCase()));
+  }
   return Object.freeze({ ...identity, parentHash: value.parentHash.toLowerCase(),
     transactionHashes: Object.freeze(value.transactionHashes.map(hash => hash.toLowerCase())),
     passiveTouchedAddresses: Object.freeze(value.passiveTouchedAddresses.map(address => address.toLowerCase())),
+    ...(topLevelCallTargets !== undefined ? { topLevelCallTargets } : {}),
   });
 }
 

@@ -1,0 +1,26 @@
+{
+  "format": "identity-options/v1",
+  "selector": "0x3c173a4f",
+  "signature": "function mint(address, uint256, address, uint256)",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_3C173A4F_ENABLED"
+  },
+  "options": [
+    {
+      "id": "fx-usd-mint",
+      "tokenIn": "$scope.tokenIn",
+      "tokenOut": "$target",
+      "checks": [
+        {
+          "call": "function markets(address) view returns (address, address, address, uint256, uint256)",
+          "args": [
+            "$scope.tokenIn"
+          ],
+          "output": 3,
+          "min": 1
+        }
+      ]
+    }
+  ]
+}

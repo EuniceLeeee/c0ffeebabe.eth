@@ -605,6 +605,8 @@ export interface ClaimGate3BotVmReplayOutcome {
   readonly naturalSurplus: bigint;
   readonly actualClaimed: bigint;
   readonly reason?: string;
+  /** True ONLY when an independent 0-synthetic-state raw `tokenOut.transfer(executor, naturalSurplus)` from `target` loses tokens (fee-on-transfer token). */
+  readonly tokenTransferTaxed?: boolean;
 }
 
 export type ClaimGate3ReplayFn = (
@@ -967,12 +969,70 @@ export function createJsonRpcClaimGate3Replayer(options: {
       maxRoundingRawUnits: params.maxRoundingRawUnits,
     });
     if (!conservation.ok) {
+      let tokenTransferTaxed = false;
+      if (tokenOutLow !== ZERO_ADDR && actualClaimed > 0n && actualClaimed < naturalSurplus) {
+        try {
+          const rawXferIface = new Interface(["function transfer(address to, uint256 amount) returns (bool)"]);
+          const rawXferCall = {
+            from: binding.target.toLowerCase(),
+            to: tokenOutLow,
+            data: rawXferIface.encodeFunctionData("transfer", [executor, naturalSurplus]).toLowerCase(),
+            value: "0x0",
+            gas: CLAIM_PROBE_GAS,
+            gasPrice: "0x0",
+          };
+          const singleBalCall = {
+            from: PROBE_SENDER,
+            to: tokenOutLow,
+            data: balData,
+            value: "0x0",
+            gas: CLAIM_PROBE_GAS,
+            gasPrice: "0x0",
+          };
+          const taxCheckCalls = [...normPrefix, singleBalCall, rawXferCall, singleBalCall];
+          const taxOutcomes = await postEthSimulateV1({
+            rpcUrl: options.rpcUrl,
+            blockStateCalls: [
+              {
+                ...(params.blockOverrides ? { blockOverrides: params.blockOverrides } : {}),
+                stateOverrides: {
+                  [binding.target.toLowerCase()]: { balance: MAX_SIM_NATIVE_BALANCE_HEX },
+                },
+                calls: taxCheckCalls,
+              },
+            ],
+            sourceHash: parentSource.hash,
+            timeoutMs: 15_000,
+          });
+          if (taxOutcomes.length === taxCheckCalls.length) {
+            const preTaxCall = taxOutcomes[normPrefix.length];
+            const xferOut = taxOutcomes[normPrefix.length + 1];
+            const postTaxCall = taxOutcomes[normPrefix.length + 2];
+            if (preTaxCall?.status === "0x1" && xferOut?.status === "0x1" && postTaxCall?.status === "0x1") {
+              const preTaxBal = ERC20_BAL_IFACE.decodeFunctionResult("balanceOf", preTaxCall.returnData ?? "0x")[0] as bigint;
+              const postTaxBal = ERC20_BAL_IFACE.decodeFunctionResult("balanceOf", postTaxCall.returnData ?? "0x")[0] as bigint;
+              const rawReceived = postTaxBal - preTaxBal;
+              const rawTransferCheck = evaluateClaimConservation({
+                naturalSurplus,
+                actualClaimed: rawReceived,
+                maxRoundingRawUnits: params.maxRoundingRawUnits,
+              });
+              if (rawReceived > 0n && !rawTransferCheck.ok) {
+                tokenTransferTaxed = true;
+              }
+            }
+          }
+        } catch {
+          // Fail closed: leave tokenTransferTaxed = false so any uncertain mismatch fails the cluster.
+        }
+      }
       return {
         ok: false,
         mode: params.mode,
         naturalSurplus,
         actualClaimed,
         reason: `${conservation.reason} [target=${binding.target} tokenOut=${tokenOutLow}]`,
+        ...(tokenTransferTaxed ? { tokenTransferTaxed: true } : {}),
       };
     }
 
@@ -1175,10 +1235,15 @@ export async function evaluateClaimGate3(input: {
     };
     let winningTxHash: string | null = null;
 
-    // Try up to 4 top witnesses in case the latest witness had 1-wei dust rounding to 0.
-    const maxAttempts = Math.min(4, candidates.length);
-    for (let i = 0; i < maxAttempts; i++) {
+    // Try up to 8 top witnesses in case recent witnesses had 1-wei dust rounding to 0 or a chain-proven fee-on-transfer tokenOut.
+    const taxedTokensInBucket = new Set<string>();
+    const maxAttempts = Math.min(8, candidates.length);
+    let attemptsRun = 0;
+    for (let i = 0; i < candidates.length && attemptsRun < maxAttempts; i++) {
       const cand = candidates[i]!;
+      const candTokenLow = cand.entry.tokenOut.toLowerCase();
+      if (taxedTokensInBucket.has(candTokenLow)) continue;
+      attemptsRun++;
       try {
         const outcome = await input.replay({
           witness: cand.witness,
@@ -1191,6 +1256,15 @@ export async function evaluateClaimGate3(input: {
           passed = true;
           winningTxHash = cand.witness.txHash;
           break;
+        }
+        if (outcome.tokenTransferTaxed === true) {
+          taxedTokensInBucket.add(candTokenLow);
+          for (const entry of bucket.entries) {
+            if (entry.tokenOut.toLowerCase() === candTokenLow) {
+              revokedKeys.add(entry.claimInstanceKey);
+            }
+          }
+          continue;
         }
         // Only try next witness if this witness was 0/1-wei natural dust; genuine mismatch fails fast!
         const isDust = outcome.naturalSurplus <= 1n;

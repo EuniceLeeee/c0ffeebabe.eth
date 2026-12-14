@@ -317,6 +317,7 @@ export interface EdgePricingDescriptorInput {
   readonly hookData?: string | null;
   readonly executionParams?: string | null;
   readonly fundingOffer?: unknown;
+  readonly programBinding?: string | null;
 }
 
 export interface EdgePricingTouchInput {
@@ -329,6 +330,7 @@ export function computeEdgePricingDigests(input: {
   readonly edges: readonly TokenEdge[];
   readonly sqlRowByEdgeId?: ReadonlyMap<string, EdgePricingDescriptorInput>;
   readonly touchByEdgeId?: ReadonlyMap<string, EdgePricingTouchInput>;
+  readonly programBindingByEdgeId?: ReadonlyMap<string, string | null>;
   readonly root?: string;
 }): ReadonlyMap<string, string> {
   const root = input.root ?? fileURLToPath(new URL("../", import.meta.url));
@@ -362,6 +364,10 @@ export function computeEdgePricingDigests(input: {
         leavesStandingPosition: Boolean(edge.leavesStandingPosition),
         stateResourceKey: (edge.stateResourceKey ?? edge.target).toLowerCase(),
         fundingOffer: sqlRow?.fundingOffer ?? null,
+        ...((): { readonly programBinding?: string } => {
+          const pb = input.programBindingByEdgeId?.get(edgeId) ?? sqlRow?.programBinding ?? null;
+          return pb ? { programBinding: pb } : {};
+        })(),
       }),
     );
     const touch = input.touchByEdgeId?.get(edgeId);

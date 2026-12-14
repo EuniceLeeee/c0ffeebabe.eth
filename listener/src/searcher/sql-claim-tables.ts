@@ -592,7 +592,10 @@ export async function loadSqlClaimInstances(
   const claimPath = path.resolve(path.dirname(absManifest), manifest.claimFile);
   const gzBytes = await fsp.readFile(claimPath);
   assert.equal(sha256Hex(gzBytes), manifest.claimSha256, `claim instances file digest mismatch: ${claimPath}`);
-  const plain = zlib.gunzipSync(gzBytes);
+  const plain =
+    gzBytes.length >= 2 && gzBytes[0] === 0x1f && gzBytes[1] === 0x8b
+      ? zlib.gunzipSync(gzBytes)
+      : gzBytes;
   const instances: ClaimInstanceRow[] = [];
   const seenKeys = new Set<string>();
   const window = { fromBlock: manifest.fromBlock, toBlock: manifest.toBlock, cutoffHash: manifest.cutoffHash };

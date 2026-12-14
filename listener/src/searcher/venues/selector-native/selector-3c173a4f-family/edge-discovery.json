@@ -1,0 +1,98 @@
+{
+  "type": "vaultMintBurn",
+  "source": {
+    "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+    "inputs": [
+      "0x3c173a4f",
+      "0x23b872dd",
+      "0xa9059cbb"
+    ],
+    "outputs": [
+      "0x3c173a4f"
+    ],
+    "call": {
+      "exactArgs": 4,
+      "addrArgs": {
+        "baseToken": {
+          "index": 0,
+          "notTarget": true
+        },
+        "receiver": {
+          "index": 2
+        }
+      },
+      "uintArgs": {
+        "amountIn": 1
+      }
+    },
+    "event": {
+      "topic0": "0xbfa61fc27bb37f6f94529a9d0f81f1cc1a422648a9febe15aa90d13c33ed9ad7",
+      "topicCount": 4,
+      "dataWords": 1,
+      "addrFields": {
+        "asset": {
+          "ref": "topic1",
+          "notTarget": true
+        },
+        "eventReceiver": {
+          "ref": "topic3"
+        }
+      },
+      "uintFields": {
+        "mintedOut": "data0"
+      }
+    },
+    "settlement": {
+      "in": {
+        "scope": "subtree",
+        "tiers": [
+          {
+            "forbidZeroEmitter": false,
+            "token": "$asset",
+            "from": "$sender",
+            "notFrom": "$zero",
+            "amount": "$amountIn",
+            "pick": "first"
+          },
+          {
+            "forbidZeroEmitter": false,
+            "token": "$asset",
+            "notFrom": "$zero",
+            "amount": "$amountIn",
+            "pick": "first"
+          },
+          {
+            "forbidZeroEmitter": false,
+            "token": "$asset",
+            "notFrom": "$zero",
+            "pick": "first"
+          }
+        ]
+      },
+      "out": {
+        "scope": "subtree",
+        "tiers": [
+          {
+            "forbidZeroEmitter": false,
+            "token": "$target",
+            "from": "$zero",
+            "to": "$eventReceiver",
+            "amount": "$mintedOut",
+            "pick": "last"
+          },
+          {
+            "forbidZeroEmitter": false,
+            "token": "$target",
+            "to": "$receiver",
+            "amount": "$mintedOut",
+            "pick": "last"
+          }
+        ]
+      }
+    },
+    "outputCheck": {
+      "equals": "$settledOut"
+    },
+    "evidence": "fx-usd-mint"
+  }
+}

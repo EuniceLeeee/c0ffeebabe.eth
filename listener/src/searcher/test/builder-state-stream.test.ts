@@ -94,7 +94,7 @@ const SAMPLE_HEAD: BackrunBlockHeader = {
   number: 26_606_000,
   hash: "0x" + "ab".repeat(32),
   parentHash: "0x" + "cd".repeat(32),
-  timestamp: 1_796_985_000,
+  timestamp: Math.floor(Date.now() / 1_000) - 2,
   baseFeePerGas: 100_000_000n,
   gasLimit: 36_000_000n,
   gasUsed: 18_000_000n,
@@ -759,6 +759,7 @@ test("BuilderStateStreamSource + LatestWinsStateStreamRunner: slot-level deep me
     },
     evalTimeoutMs: 180,
     maxProbeEdges: 128,
+    nowMs: () => nowMs + 150,
     onWave: async (w) => {
       wavesOut.push(w);
     },
@@ -824,6 +825,7 @@ test("BuilderStateStreamSource + LatestWinsStateStreamRunner: slot-level deep me
     },
     evalTimeoutMs: 180,
     maxProbeEdges: 128,
+    nowMs: () => nowMs + 150,
     onWave: async () => {
       throw new Error("stale pre-block-flip wave must NOT be dispatched");
     },
@@ -1514,6 +1516,7 @@ test("Commit 2: Bombora v2 protocol (1,1,0,1 sequence, lossless 27-digit pairSeq
   // 5. Graph catch-up rescheduling (`deferredSnapshot` -> `notifyCanonicalHeadReady`) & expired skip
   let headCur: BackrunBlockHeader | undefined = { ...SAMPLE_HEAD, number: 204 };
   let graphBlockCur = 204;
+  let deferClockMs = nowMs;
   const wokenSeqs: number[] = [];
   const deferRunner = new LatestWinsStateStreamRunner({
     victimRuntime: {
@@ -1533,6 +1536,7 @@ test("Commit 2: Bombora v2 protocol (1,1,0,1 sequence, lossless 27-digit pairSeq
     },
     evalTimeoutMs: 100,
     maxProbeEdges: 32,
+    nowMs: () => deferClockMs,
     onWave: async () => {},
   });
   // Next-block frame (targetBlock = 206) arrives while head & graph are still at 204!
@@ -1549,7 +1553,8 @@ test("Commit 2: Bombora v2 protocol (1,1,0,1 sequence, lossless 27-digit pairSeq
   // Head + graph catch up to 205 -> wakes immediately while fresh!
   headCur = { ...SAMPLE_HEAD, number: 205 };
   graphBlockCur = 205;
-  deferRunner.notifyCanonicalHeadReady(nowMs + 1_000);
+  deferClockMs = nowMs + 1_000;
+  deferRunner.notifyCanonicalHeadReady(deferClockMs);
   await new Promise((r) => setTimeout(r, 10));
   assert.deepEqual(wokenSeqs, [77]);
   assert.equal(deferRunner.deferredWakeups, 1);
@@ -1563,7 +1568,8 @@ test("Commit 2: Bombora v2 protocol (1,1,0,1 sequence, lossless 27-digit pairSeq
   });
   headCur = { ...SAMPLE_HEAD, number: 206 };
   graphBlockCur = 206;
-  deferRunner.notifyCanonicalHeadReady(nowMs + 1_600); // past earliestExpiresAtMs!
+  deferClockMs = nowMs + 1_600;
+  deferRunner.notifyCanonicalHeadReady(deferClockMs); // past earliestExpiresAtMs!
   await new Promise((r) => setTimeout(r, 10));
   assert.deepEqual(wokenSeqs, [77]);
   assert.equal(deferRunner.expiredDeferredDropped, 1);

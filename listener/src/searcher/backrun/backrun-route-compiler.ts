@@ -188,16 +188,33 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
     if (!legSession) return null;
 
     const candidates: Array<string | undefined> = [];
-    if (variantId) candidates.push(variantId);
-    let availableVariants: readonly string[] | undefined;
-    try {
-      availableVariants = legSession.executionVariantIds?.(tokenEdge);
-    } catch {
-      availableVariants = undefined;
-    }
-    if (availableVariants && availableVariants.length > 0) {
-      for (const v of availableVariants) {
-        if (!candidates.includes(v)) candidates.push(v);
+    if (variantId) {
+      candidates.push(variantId);
+    } else {
+      let availableVariants: readonly string[] | undefined;
+      try {
+        availableVariants = legSession.executionVariantIds?.(tokenEdge);
+      } catch {
+        availableVariants = undefined;
+      }
+      if (availableVariants && availableVariants.length > 0) {
+        const ownedVariants = legSession.ownsExecutionVariant
+          ? availableVariants.filter((v) => {
+              try {
+                return legSession.ownsExecutionVariant!(tokenEdge, v);
+              } catch {
+                return false;
+              }
+            })
+          : availableVariants;
+        // Multi-variant edge without a verified single variantId or offline direction binding:
+        // fail closed rather than guessing direction #0 and poisoning legCache before EVM simulation.
+        if (ownedVariants.length > 1) {
+          return null;
+        }
+        for (const v of ownedVariants) {
+          if (!candidates.includes(v)) candidates.push(v);
+        }
       }
     }
     if (candidates.length === 0) candidates.push(undefined);

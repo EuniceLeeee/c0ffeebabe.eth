@@ -187,6 +187,8 @@ import {
   prepareCreditFamilyRoutes,
 } from "../adapter-credit-runtime.js";
 import { createNodeStrictSourceSimulation } from "../node-strict-source-simulation.js";
+import { resolveSqlOracleTouchDependencies } from "../sql-oracle-touch-dependencies.js";
+import type { AdapterRequest, AdapterRequestResult } from "../venues/adapter-request-program.js";
 import { issueDirectSelectorSourceIdentity, readSelectorSourceIdentity, type SelectorSourceIdentity } from "../venues/selector-source-identity.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -3485,6 +3487,234 @@ function resolveProgramKeyForQuotedEdge(
   return null;
 }
 
+function findUniqueProgramEntryByDirectionId(
+  execEntries: readonly SelectedExecutionProgram[],
+  directionId: string,
+  selector: string,
+  invalidatedPrograms: ReadonlySet<string>,
+): SelectedExecutionProgram | null {
+  if (!directionId) return null;
+  const matches: SelectedExecutionProgram[] = [];
+  for (const entry of execEntries) {
+    if (invalidatedPrograms.has(`${selector}:${entry.programKey}`)) continue;
+    const dirs = (
+      entry.program as {
+        readonly routes?: {
+          readonly directions?: ReadonlyArray<{ readonly id?: string; readonly enabled?: boolean }>;
+        };
+      }
+    ).routes?.directions;
+    if (Array.isArray(dirs) && dirs.some((d) => d.enabled !== false && d.id === directionId)) {
+      matches.push(entry);
+    }
+  }
+  return matches.length === 1 ? matches[0]! : null;
+}
+
+function createBatchedJsonRpcIdentityReader(
+  rpcUrl: string,
+): (requests: readonly AdapterRequest[], source: CanonicalSource) => Promise<readonly AdapterRequestResult[]> {
+  return async (requests, source) => {
+    if (requests.length === 0) return [];
+    const blockTag = source.hash;
+    const payload = requests.map((req, idx) => {
+      if (req.kind === "eth-call") {
+        return {
+          jsonrpc: "2.0",
+          id: idx + 1,
+          method: "eth_call",
+          params: [{ to: req.to, data: req.data }, blockTag],
+        };
+      }
+      if (req.kind === "get-code") {
+        return {
+          jsonrpc: "2.0",
+          id: idx + 1,
+          method: "eth_getCode",
+          params: [req.address, blockTag],
+        };
+      }
+      return {
+        jsonrpc: "2.0",
+        id: idx + 1,
+        method: "eth_getStorageAt",
+        params: [req.address, req.slot, blockTag],
+      };
+    });
+    const res = await fetch(rpcUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(15_000),
+    });
+    const provenance = Object.freeze({ kind: "acceptance-rpc", fingerprint: blockTag.toLowerCase() });
+    if (!res.ok) {
+      return requests.map((req): AdapterRequestResult => ({
+        id: req.id,
+        ok: false,
+        source,
+        failure: "rpc",
+      }));
+    }
+    const raw = (await res.json()) as unknown;
+    const arr = Array.isArray(raw) ? raw : [raw];
+    const byId = new Map<number, Record<string, unknown>>();
+    for (const item of arr) {
+      if (item && typeof item === "object" && typeof (item as { id?: unknown }).id === "number") {
+        byId.set((item as { id: number }).id, item as Record<string, unknown>);
+      }
+    }
+    return requests.map((req, idx): AdapterRequestResult => {
+      const item = byId.get(idx + 1);
+      if (!item) return { id: req.id, ok: false, source, failure: "rpc" };
+      if (item.error != null) {
+        if (req.kind === "eth-call" && req.completion === "return-or-revert-data") {
+          return { id: req.id, ok: true, source, provenance, completion: "reverted-as-declared", data: "0x" };
+        }
+        return { id: req.id, ok: false, source, failure: "rpc" };
+      }
+      const hex = typeof item.result === "string" ? item.result : "0x";
+      return {
+        id: req.id,
+        ok: true,
+        source,
+        provenance,
+        completion: "returned",
+        data: hex,
+      };
+    });
+  };
+}
+
+async function resolveVerifiedOfflineOracleTouchFacts(input: {
+  readonly rpcUrl: string;
+  readonly anchorBlock: number;
+  readonly anchorBlockHash: string;
+  readonly cacheDir: string;
+  readonly edges: readonly SqlPriceEdge[];
+  readonly definitions: ReadonlyMap<string, SelectorNativeExecutionDefinition>;
+}): Promise<ReadonlyMap<string, ReadonlySet<string>>> {
+  const declarationsBySelector = new Map<string, NonNullable<SelectorNativeExecutionDefinition["oracleTouch"]>>();
+  const declPayload: Array<[string, unknown]> = [];
+  for (const [sel, def] of [...input.definitions.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+    if (def.oracleTouch) {
+      declarationsBySelector.set(sel.toLowerCase(), def.oracleTouch);
+      declPayload.push([sel.toLowerCase(), def.oracleTouch]);
+    }
+  }
+  if (declarationsBySelector.size === 0) return new Map();
+
+  const oracleEdges = input.edges.filter((e) => declarationsBySelector.has(e.selector.toLowerCase()));
+  if (oracleEdges.length === 0) return new Map();
+
+  const cacheFingerprint = sha256Hex(
+    JSON.stringify({
+      v: 1,
+      anchorBlock: input.anchorBlock,
+      anchorBlockHash: input.anchorBlockHash.toLowerCase(),
+      decls: declPayload,
+      edgeKeys: oracleEdges.map((e) => e.candidateInstanceKey).sort(),
+    }),
+  );
+  const cachePath = join(input.cacheDir, "verified-oracle-touch-facts.json");
+  if (existsSync(cachePath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(cachePath, "utf8")) as {
+        format?: string;
+        fingerprint?: string;
+        targetsByEdge?: Record<string, string[]>;
+      };
+      if (
+        parsed.format === "verified-oracle-touch-facts/v1" &&
+        parsed.fingerprint === cacheFingerprint &&
+        parsed.targetsByEdge &&
+        typeof parsed.targetsByEdge === "object"
+      ) {
+        const restored = new Map<string, ReadonlySet<string>>();
+        for (const [ek, addrs] of Object.entries(parsed.targetsByEdge)) {
+          if (Array.isArray(addrs) && addrs.length > 0) {
+            restored.set(ek, new Set(addrs.map((a) => String(a).toLowerCase())));
+          }
+        }
+        return restored;
+      }
+    } catch {
+      // Recompute cleanly on corrupt cache.
+    }
+  }
+
+  const blockTag = input.anchorBlockHash;
+  let rpcCounter = 1;
+  const rpcSingle = async (method: string, params: unknown[]): Promise<unknown> => {
+    const res = await fetch(input.rpcUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: rpcCounter++, method, params }),
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (!res.ok) throw new Error(`oracle fact RPC HTTP ${res.status}`);
+    const body = (await res.json()) as { result?: unknown; error?: unknown };
+    if (body.error != null) throw new Error("oracle fact RPC reverted");
+    return body.result;
+  };
+
+  const resolvedTouches = await resolveSqlOracleTouchDependencies({
+    edges: oracleEdges,
+    declarationsBySelector,
+    concurrency: 16,
+    call: async (to, data) => {
+      const out = await rpcSingle("eth_call", [{ to, data }, blockTag]);
+      return typeof out === "string" ? out : "0x";
+    },
+    traceCall: async (to, data, from) => {
+      return rpcSingle("debug_traceCall", [
+        { ...(from ? { from } : {}), to, data },
+        blockTag,
+        { tracer: "callTracer" },
+      ]);
+    },
+  });
+
+  const targetsByEdgeObj: Record<string, string[]> = {};
+  const out = new Map<string, ReadonlySet<string>>();
+  for (const [edgeKey, touches] of resolvedTouches.entries()) {
+    const set = new Set<string>();
+    for (const t of touches) {
+      if (t.poolAddress) set.add(t.poolAddress.toLowerCase());
+    }
+    if (set.size > 0) {
+      const sorted = [...set].sort();
+      targetsByEdgeObj[edgeKey] = sorted;
+      out.set(edgeKey, new Set(sorted));
+    }
+  }
+
+  try {
+    mkdirSync(input.cacheDir, { recursive: true });
+    const tmp = `${cachePath}.tmp.${process.pid}.${randomUUID()}`;
+    writeFileSync(
+      tmp,
+      JSON.stringify(
+        {
+          format: "verified-oracle-touch-facts/v1",
+          anchorBlock: input.anchorBlock,
+          anchorBlockHash: input.anchorBlockHash.toLowerCase(),
+          fingerprint: cacheFingerprint,
+          targetsByEdge: targetsByEdgeObj,
+        },
+        null,
+        2,
+      ) + "\n",
+      "utf8",
+    );
+    renameSync(tmp, cachePath);
+  } catch {
+    // Non-fatal on read-only test fixtures.
+  }
+
+  return out;
+}
+
 function resolveEdgeWitnessTxHash(
   edge: SqlPriceEdge,
   upstreamWitnesses?: ReadonlyMap<string, UpstreamWitnessExample>,
@@ -4027,6 +4257,8 @@ export async function runUnifiedProtocolAcceptance(
       effectiveQuotedPct: number | null;
       depletedNoViableDepth: boolean;
       edgesByProgramKey: Map<string, SqlPriceEdge[]>;
+      standbyEdgesByProgramKey: Map<string, SqlPriceEdge[]>;
+      bindingConflictErrors: string[];
       readonly programRecords: Array<ProgramAcceptanceRecord | undefined>;
       programCountMismatch: boolean;
       allProgramsVerified: boolean;
@@ -4063,6 +4295,8 @@ export async function runUnifiedProtocolAcceptance(
         effectiveQuotedPct: null,
         depletedNoViableDepth: false,
         edgesByProgramKey: new Map(),
+        standbyEdgesByProgramKey: new Map(),
+        bindingConflictErrors: [],
         programRecords: new Array<ProgramAcceptanceRecord | undefined>(execEntries.length),
         programCountMismatch: execEntries.length !== family.programIds.length,
         allProgramsVerified: execEntries.length > 0 && execEntries.length === family.programIds.length,
@@ -4140,9 +4374,10 @@ export async function runUnifiedProtocolAcceptance(
         const isOracleStandbyCapable = Boolean(ctx.def.oracleTouch);
 
         const byProg = new Map<string, SqlPriceEdge[]>();
+        const standbyByProg = new Map<string, SqlPriceEdge[]>();
         const pendingOracleStandbyFacts: QuotedEdgeFactInput[] = [];
         let validQuotedCount = 0;
-        let invalidatedEdgeCount = 0;
+        let invalidatedEdgeCount = ctx.bindingConflictErrors.length;
         for (const edge of ctx.selEdges) {
           const quotedRow = bundle.continuation.quotedRows.get(edge.candidateInstanceKey);
           if (!quotedRow) {
@@ -4172,6 +4407,11 @@ export async function runUnifiedProtocolAcceptance(
                 });
               }
               if (isOracleStandbyCapable && validExcl) {
+                if (pKeyExcl) {
+                  const sList = standbyByProg.get(pKeyExcl) ?? [];
+                  sList.push(edge);
+                  standbyByProg.set(pKeyExcl, sList);
+                }
                 pendingOracleStandbyFacts.push({
                   edgeId: edge.candidateInstanceKey,
                   selector: ctx.sel,
@@ -4245,6 +4485,9 @@ export async function runUnifiedProtocolAcceptance(
               ctx.effectiveQuotedPct >= ACCEPTANCE_GATE2_MIN_QUOTED_PCT));
         if (isOracleStandbyCapable && oracleFamilyGate2Passing && pendingOracleStandbyFacts.length > 0) {
           verifiedQuotedFacts.push(...pendingOracleStandbyFacts);
+          ctx.standbyEdgesByProgramKey = standbyByProg;
+        } else {
+          ctx.standbyEdgesByProgramKey = new Map();
         }
       }
       facts.publishQuotedEdges(verifiedQuotedFacts);
@@ -4424,6 +4667,107 @@ export async function runUnifiedProtocolAcceptance(
             }
           }
         }
+
+        // Offline unique direction -> programKey identity binding for unquoted multi-program standby/excluded edges.
+        // Never pairs by array index, never counts identity binding as quotedEdges, and rejects conflicting bindings.
+        if (options.rpcUrl && /^0x[0-9a-f]{64}$/i.test(bundle.anchorBlockHash)) {
+          const identityReadRequests = createBatchedJsonRpcIdentityReader(options.rpcUrl);
+          const source: CanonicalSource = {
+            number: bundle.anchorBlock,
+            hash: bundle.anchorBlockHash.toLowerCase(),
+            generation: 1,
+          };
+          const candidatesToBind: Array<{ readonly ctx: FamilyEvaluationContext; readonly edge: SqlPriceEdge }> = [];
+          const selectorByEdgeKey = new Map<string, string>();
+          for (const ctx of familyContexts) {
+            const isCreditFamily = (ctx.family.domain ?? ctx.def.domain) === "credit";
+            for (const edge of ctx.selEdges) {
+              selectorByEdgeKey.set(edge.candidateInstanceKey, ctx.sel);
+              if (isCreditFamily || ctx.execEntries.length <= 1) continue;
+              if (bundle.continuation.quotedRows.has(edge.candidateInstanceKey)) continue;
+              const isValidObjectiveExcluded =
+                funnelReport.objectiveExcludedEdgeIds.has(edge.candidateInstanceKey) ||
+                bundle.exclusionStore.getValidExclusion(ctx.def, edge.candidateInstanceKey, {
+                  currentBlock: bundle.anchorBlock,
+                  maxAgeBlocks: ACCEPTANCE_REFRESH_INTERVAL_BLOCKS,
+                }) !== undefined;
+              if (!isValidObjectiveExcluded) continue;
+              candidatesToBind.push({ ctx, edge });
+            }
+          }
+          if (candidatesToBind.length > 0) {
+            let newlyBoundCount = 0;
+            const BATCH = 24;
+            const resolvedBindings: Array<{
+              readonly ctx: FamilyEvaluationContext;
+              readonly edgeKey: string;
+              readonly programKey: string;
+              readonly programId: string;
+            }> = [];
+            for (let i = 0; i < candidatesToBind.length; i += BATCH) {
+              const slice = candidatesToBind.slice(i, i + BATCH);
+              await Promise.all(
+                slice.map(async ({ ctx, edge }) => {
+                  try {
+                    const idRes = await readSelectorSourceIdentity({
+                      definition: ctx.def,
+                      edge,
+                      source,
+                      readRequests: identityReadRequests,
+                    });
+                    if (idRes.matches.length !== 1) return;
+                    const directionId = idRes.matches[0]!.direction;
+                    if (typeof directionId !== "string" || directionId.length === 0) return;
+                    const matchedEntry = findUniqueProgramEntryByDirectionId(
+                      ctx.execEntries,
+                      directionId,
+                      ctx.sel,
+                      facts.invalidatedPrograms,
+                    );
+                    if (!matchedEntry) return;
+                    const existingBound =
+                      bundle.programBindings.getValidProgramKey(ctx.def, edge.candidateInstanceKey) ??
+                      defaultProgramBindingStore.getValidProgramKey(ctx.def, edge.candidateInstanceKey);
+                    if (existingBound && existingBound !== matchedEntry.programKey) {
+                      ctx.bindingConflictErrors.push(
+                        `program binding conflict on ${edge.candidateInstanceKey}: existing=${existingBound} vs verifiedIdentity(${directionId})=${matchedEntry.programKey}`,
+                      );
+                      return;
+                    }
+                    if (existingBound === matchedEntry.programKey) return;
+                    const matchedIdx = ctx.execEntries.indexOf(matchedEntry);
+                    const programId = String(
+                      (matchedEntry.program as { readonly id?: string }).id ??
+                        (matchedIdx >= 0 ? ctx.family.programIds[matchedIdx] : undefined) ??
+                        matchedEntry.programKey,
+                    );
+                    resolvedBindings.push({
+                      ctx,
+                      edgeKey: edge.candidateInstanceKey,
+                      programKey: matchedEntry.programKey,
+                      programId,
+                    });
+                  } catch {
+                    // Unverified / failed identity reads never produce a binding.
+                  }
+                }),
+              );
+            }
+            if (resolvedBindings.length > 0) {
+              bundle.programBindings.withDeferredFlush(() => {
+                for (const b of resolvedBindings) {
+                  bundle.programBindings.bind(b.edgeKey, b.programKey, b.programId, b.ctx.sel);
+                  newlyBoundCount++;
+                }
+              });
+              bundle.programBindings.exportSelectorFiles(layout.programBindingsDir, selectorByEdgeKey);
+              console.error(
+                `[accept/gate2] Verified unique offline direction bindings for ${newlyBoundCount} dormant multi-program edges.`,
+              );
+            }
+          }
+        }
+
         recomputeGate2BindingsAndFacts(facts);
       },
       async onUpdate(facts) {
@@ -4827,6 +5171,17 @@ export async function runUnifiedProtocolAcceptance(
           const resolvedWitnesses =
             bundle.upstreamWitnesses ??
             (bundle.getUpstreamWitnesses ? await bundle.getUpstreamWitnesses() : undefined);
+          const verifiedOracleTouchTargetsByEdge =
+            options.rpcUrl && /^0x[0-9a-f]{64}$/i.test(bundle.anchorBlockHash)
+              ? await resolveVerifiedOfflineOracleTouchFacts({
+                  rpcUrl: options.rpcUrl,
+                  anchorBlock: bundle.anchorBlock,
+                  anchorBlockHash: bundle.anchorBlockHash.toLowerCase(),
+                  cacheDir: layout.pricesDir,
+                  edges: bundle.edges,
+                  definitions: bundle.selectorDefinitions,
+                })
+              : undefined;
           console.error(
             `[accept/gate4] Extracting 0-RPC Parquet TouchBindings & Rule 4 ground-truth facts for ${bundle.edges.length} edges from ${effectiveParquetStoreUri}...`,
           );
@@ -4843,6 +5198,7 @@ export async function runUnifiedProtocolAcceptance(
             fallbackWitnesses: resolvedWitnesses,
             definitions: bundle.selectorDefinitions,
             poolLogScopes: productionPoolLogScopes(),
+            ...(verifiedOracleTouchTargetsByEdge ? { verifiedOracleTouchTargetsByEdge } : {}),
           });
           touchBindingsReceipt = {
             path: "tables/touch-bindings/edge-touch-bindings.ndjson.gz",
@@ -4859,15 +5215,24 @@ export async function runUnifiedProtocolAcceptance(
 
       const activeAllQuotedEdges: SqlPriceEdge[] = [];
       const activeSwapOrProtocolEdges: SqlPriceEdge[] = [];
+      const seenGate4EdgeIds = new Set<string>();
       const edgeProgramKeyByEdgeId = new Map<string, string | undefined>();
       for (const ctx of familyContexts) {
         const isCredit = (ctx.family.domain ?? ctx.def.domain) === "credit";
+        const addAuditedEdge = (pKey: string, e: SqlPriceEdge) => {
+          if (seenGate4EdgeIds.has(e.candidateInstanceKey)) return;
+          seenGate4EdgeIds.add(e.candidateInstanceKey);
+          edgeProgramKeyByEdgeId.set(e.candidateInstanceKey, pKey);
+          activeAllQuotedEdges.push(e);
+          if (!isCredit) activeSwapOrProtocolEdges.push(e);
+        };
         for (const [pKey, pEdges] of ctx.edgesByProgramKey.entries()) {
-          for (const e of pEdges) {
-            edgeProgramKeyByEdgeId.set(e.candidateInstanceKey, pKey);
-            activeAllQuotedEdges.push(e);
-            if (!isCredit) activeSwapOrProtocolEdges.push(e);
-          }
+          for (const e of pEdges) addAuditedEdge(pKey, e);
+        }
+        // Include identity-verified dormant standby edges in Gate 4 refresh completeness audit.
+        for (const [pKey, sEdges] of ctx.standbyEdgesByProgramKey.entries()) {
+          if (facts.invalidatedPrograms.has(`${ctx.sel}:${pKey}`)) continue;
+          for (const e of sEdges) addAuditedEdge(pKey, e);
         }
       }
 
@@ -4986,6 +5351,9 @@ export async function runUnifiedProtocolAcceptance(
         if (p?.failureReason) {
           failureReasons.push(`Rule 3 FAIL: ${p.failureReason}`);
         }
+      }
+      for (const bc of ctx.bindingConflictErrors) {
+        failureReasons.push(`Rule 2 FAIL: ${bc}`);
       }
       for (const r4 of ctx.rule4FailureReasons) {
         failureReasons.push(r4);

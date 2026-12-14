@@ -1050,7 +1050,7 @@ export class StrictCurrentRuntimeCoordinator
         if (
           row.amountIn !== null &&
           row.amountIn > 0n &&
-          (row.status === "quote-failed" || row.status === "unsupported" || row.status === "no-output")
+          (row.status === "unsupported" || row.status === "no-output")
         ) {
           const gk = index.groupKeyByEdgeId.get(edgeId);
           if (gk !== undefined && !this.disabledEffectiveInstances.has(gk)) touchedGroupKeys.add(gk);
@@ -1075,7 +1075,7 @@ export class StrictCurrentRuntimeCoordinator
       const allFailed = edges.every(edgeId => {
         const row = effective.rows.get(edgeId);
         if (row === undefined || row.amountIn === null || row.amountIn <= 0n ||
-            (row.status !== "quote-failed" && row.status !== "unsupported" && row.status !== "no-output")) return false;
+            (row.status !== "unsupported" && row.status !== "no-output")) return false;
         const stateKey = pricing.pricingStateKeyByEdgeKey?.get(edgeId);
         // Each-block pricing always gets a fresh attempt at its next source.
         return stateKey === undefined || !perBlockRefresh.has(stateKey);

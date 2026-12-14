@@ -66,6 +66,8 @@ export interface BuilderStateStreamSnapshot {
   readonly mergedStateDiff: SanitizedStateDiffOverrides;
   readonly stateDiffDigest: string;
   readonly slotCount: number;
+  /** Exact per-venue content digest (`venueKey -> inputDigest`) for quote-version & withdrawal tracking. */
+  readonly venueInputDigests?: Readonly<Record<string, string>>;
 }
 
 export interface BuilderStateStreamKeepaliveEvent {
@@ -76,6 +78,10 @@ export interface BuilderStateStreamKeepaliveEvent {
   readonly receivedAtMs: number;
   readonly earliestExpiresAtMs: number;
   readonly venueExpiresAtMs: Readonly<Record<string, number>>;
+  /** Merged stateDiff digest of the active venues being renewed by this keepalive. */
+  readonly stateDiffDigest?: string;
+  /** Per-venue content digests (`venueKey -> inputDigest`) active at keepalive time. */
+  readonly venueInputDigests?: Readonly<Record<string, string>>;
 }
 
 export interface BuilderStateStreamWebSocketLike {
@@ -863,8 +869,10 @@ export class BuilderStateStreamSource {
         this.keepaliveFramesRenewed++;
         let earliest = Number.POSITIVE_INFINITY;
         const deadlines: Record<string, number> = {};
+        const digests: Record<string, string> = {};
         for (const [vk, entry] of this.venuesByKey) {
           deadlines[vk] = entry.expiresAtMs;
+          digests[vk] = entry.inputDigest;
           if (entry.expiresAtMs < earliest) earliest = entry.expiresAtMs;
         }
         const ev: BuilderStateStreamKeepaliveEvent = Object.freeze({
@@ -875,6 +883,8 @@ export class BuilderStateStreamSource {
           receivedAtMs: nowMs,
           earliestExpiresAtMs: Number.isFinite(earliest) ? earliest : nowMs,
           venueExpiresAtMs: Object.freeze(deadlines),
+          ...(this.currentSnapshot ? { stateDiffDigest: this.currentSnapshot.stateDiffDigest } : {}),
+          venueInputDigests: Object.freeze(digests),
         });
         for (const kh of this.keepaliveHandlers) {
           try {
@@ -1025,9 +1035,11 @@ export class BuilderStateStreamSource {
 
     let earliestExpiresAtMs = Number.POSITIVE_INFINITY;
     let allTrusted = orderedVenues.length > 0;
+    const venueInputDigests: Record<string, string> = {};
     const venueSnapshots: BuilderStateStreamVenueSnapshot[] = orderedVenues.map((entry) => {
       if (entry.expiresAtMs < earliestExpiresAtMs) earliestExpiresAtMs = entry.expiresAtMs;
       if (!entry.hasTrustedVenueMeta) allTrusted = false;
+      venueInputDigests[entry.venueKey] = entry.inputDigest;
       return Object.freeze({
         venueKey: entry.venueKey,
         quoteAddress: entry.quoteAddress,
@@ -1061,6 +1073,7 @@ export class BuilderStateStreamSource {
       mergedStateDiff,
       stateDiffDigest,
       slotCount: totalSlotCount,
+      venueInputDigests: Object.freeze(venueInputDigests),
     });
     this.currentSnapshot = snapshot;
 
@@ -1072,6 +1085,49 @@ export class BuilderStateStreamSource {
       }
     }
     return snapshot;
+  }
+
+  /**
+   * Verifies that a previously emitted snapshot's stream epoch, target block/slot, and dependent
+   * PropAMM venue quote versions are still live and un-withdrawn right now.
+   *
+   * Note: Unrelated venue mutations do NOT invalidate a wave whose `requiredVenueKeys` remain active
+   * at the exact `inputDigest` from `snapshot` (preventing cross-venue starvation).
+   */
+  checkSnapshotQuotesStillActive(
+    snapshot: BuilderStateStreamSnapshot,
+    requiredVenueKeys?: ReadonlySet<string>,
+    nowMs = Date.now(),
+  ): string | null {
+    if (this.stopped || !this.connected) return "stream_disconnected";
+    if (this.connectionEpoch !== snapshot.connectionEpoch) return "stale_connection_epoch";
+    if (
+      this.currentTargetBlock !== null &&
+      snapshot.targetBlock !== null &&
+      this.currentTargetBlock !== snapshot.targetBlock
+    ) {
+      return "stale_target_block";
+    }
+    if (
+      this.currentTargetSlot !== null &&
+      snapshot.targetSlot !== null &&
+      this.currentTargetSlot !== snapshot.targetSlot
+    ) {
+      return "stale_target_slot";
+    }
+    if (this.venuesByKey.size === 0) return "quote_withdrawn";
+    if (requiredVenueKeys && requiredVenueKeys.size > 0) {
+      for (const vk of requiredVenueKeys) {
+        const cur = this.venuesByKey.get(vk);
+        if (!cur) return "quote_withdrawn";
+        if (nowMs >= cur.expiresAtMs) return "quote_expired";
+        const expectedDigest = snapshot.venueInputDigests?.[vk];
+        if (expectedDigest !== undefined && cur.inputDigest !== expectedDigest) {
+          return "quote_superseded";
+        }
+      }
+    }
+    return null;
   }
 
   async start(): Promise<void> {

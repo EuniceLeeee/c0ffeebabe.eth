@@ -1,0 +1,292 @@
+{
+  "format": "selector-program/v1",
+  "id": "muffin-hub-swap",
+  "projection": {
+    "descriptor": {
+      "hub": {
+        "op": "lower",
+        "args": [
+          {
+            "op": "address",
+            "args": [
+              "$target"
+            ]
+          }
+        ]
+      },
+      "poolId": {
+        "op": "lower",
+        "args": [
+          "$scope.poolId"
+        ]
+      },
+      "tokenIn": {
+        "op": "address",
+        "args": [
+          "$sqlEdge.tokenIn"
+        ]
+      },
+      "tokenOut": {
+        "op": "address",
+        "args": [
+          "$sqlEdge.tokenOut"
+        ]
+      }
+    },
+    "stateBinding": {
+      "poolNamespace": "contract-pool-id",
+      "candidate": {
+        "manager": "$target",
+        "poolId": "$scope.poolId"
+      }
+    }
+  },
+  "routes": {
+    "target": "$descriptor.hub",
+    "directions": [
+      {
+        "id": "muffin-hub-swap",
+        "enabled": true,
+        "tokenIn": "$descriptor.tokenIn",
+        "tokenOut": "$descriptor.tokenOut",
+        "taxonomy": {
+          "slotKind": "swap"
+        },
+        "fields": {
+          "poolId": "$descriptor.poolId"
+        }
+      }
+    ],
+    "venue": {
+      "kind": "manager-pool-id",
+      "manager": "$descriptor.hub",
+      "poolId": "$descriptor.poolId"
+    },
+    "checks": [
+      {
+        "assert": {
+          "op": "sameAddress",
+          "args": [
+            "$descriptor.hub",
+            "0x6690384822aff0b65fe0c21a809f187f5c3fcdd8"
+          ]
+        },
+        "error": "muffin-hub descriptor requires canonical MuffinHub"
+      },
+      {
+        "assert": {
+          "op": "not",
+          "args": [
+            {
+              "op": "sameAddress",
+              "args": [
+                "$descriptor.tokenIn",
+                "$descriptor.tokenOut"
+              ]
+            }
+          ]
+        },
+        "error": "muffin-hub descriptor requires distinct tokens"
+      }
+    ],
+    "resource": {
+      "target": "$descriptor.hub",
+      "poolId": "$descriptor.poolId",
+      "poolNamespace": "contract-pool-id"
+    }
+  },
+  "directOutput": true,
+  "rejectRuntimeEvidence": true,
+  "protectedAddresses": [
+    "$target",
+    "$route.tokenIn",
+    "$route.tokenOut"
+  ],
+  "steps": [
+    {
+      "id": "guard",
+      "math": {
+        "model": "swapAmountGuard",
+        "inputs": {
+          "amount": {
+            "runtime": "amountIn"
+          }
+        },
+        "outputs": {
+          "high": "muffinHighBit"
+        },
+        "checks": [
+          {
+            "left": {
+              "runtime": "muffinHighBit"
+            },
+            "operator": "eq",
+            "right": 0
+          }
+        ]
+      }
+    },
+    {
+      "id": "swap",
+      "frame": {
+        "call": {
+          "target": "$target",
+          "signature": "function swap(address tokenIn,address tokenOut,uint256 tierChoices,int256 amountDesired,address recipient,uint256 senderAccRefId,uint256 recipientAccRefId,bytes data) returns (uint256 amountIn,uint256 amountOut)",
+          "args": [
+            "$route.tokenIn",
+            "$route.tokenOut",
+            "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+            {
+              "runtime": "amountIn"
+            },
+            "$recipient",
+            0,
+            0
+          ],
+          "dataArgument": 7,
+          "save": {
+            "returnedDebt": 0,
+            "returnedOut": 1
+          },
+          "checks": [
+            {
+              "left": {
+                "runtime": "amountIn"
+              },
+              "operator": "gte",
+              "right": {
+                "runtime": "returnedDebt"
+              }
+            },
+            {
+              "left": {
+                "runtime": "returnedOut"
+              },
+              "operator": "gte",
+              "right": 1
+            }
+          ]
+        },
+        "callback": {
+          "signature": "function muffinSwapCallback(address tokenIn,address tokenOut,uint256 amountIn,uint256 amountOut,bytes data)",
+          "dataArgument": 4,
+          "captures": {},
+          "arguments": [
+            {
+              "index": 0,
+              "name": "cbTokenIn",
+              "encoding": "word",
+              "equals": "$route.tokenIn"
+            },
+            {
+              "index": 1,
+              "name": "cbTokenOut",
+              "encoding": "word",
+              "equals": "$route.tokenOut"
+            },
+            {
+              "index": 2,
+              "name": "debt",
+              "encoding": "word",
+              "minimum": 1,
+              "maximum": {
+                "runtime": "amountIn"
+              }
+            },
+            {
+              "index": 3,
+              "name": "credit",
+              "encoding": "word",
+              "minimum": 1
+            }
+          ],
+          "steps": [
+            {
+              "id": "pay",
+              "call": {
+                "target": "$route.tokenIn",
+                "signature": "function transfer(address to,uint256 amount) returns (bool)",
+                "args": [
+                  "$target",
+                  {
+                    "runtime": "debt"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "effects": [
+    {
+      "kind": "debit",
+      "token": "$route.tokenIn",
+      "account": "$executor",
+      "equals": {
+        "runtime": "returnedDebt"
+      },
+      "maximum": {
+        "runtime": "amountIn"
+      }
+    },
+    {
+      "kind": "credit",
+      "token": "$route.tokenOut",
+      "account": "$recipient",
+      "equals": {
+        "runtime": "returnedOut"
+      },
+      "minimum": "$minAmountOut"
+    },
+    {
+      "kind": "unchanged-token",
+      "token": "$route.tokenIn",
+      "account": "$recipient",
+      "when": "$externalRecipient"
+    },
+    {
+      "kind": "unchanged-token",
+      "token": "$route.tokenOut",
+      "account": "$executor",
+      "when": "$externalRecipient"
+    },
+    {
+      "kind": "unchanged-native"
+    }
+  ],
+  "runtimeMath": {
+    "version": 1,
+    "entries": {
+      "swapAmountGuard": {
+        "model": "muffin-hub:swap-amount-guard",
+        "version": 1
+      }
+    },
+    "models": [
+      {
+        "id": "muffin-hub:swap-amount-guard",
+        "version": 1,
+        "inputs": [
+          "amount"
+        ],
+        "outputs": [
+          "high"
+        ],
+        "operations": [
+          {
+            "name": "high",
+            "op": "shr",
+            "left": {
+              "input": "amount"
+            },
+            "right": {
+              "constant": "255"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

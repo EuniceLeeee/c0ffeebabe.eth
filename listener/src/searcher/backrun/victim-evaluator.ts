@@ -285,6 +285,20 @@ export type BackrunEvaluationOutcome =
   | "deadline_or_aborted"
   | "rpc_error";
 
+export interface BackrunRound2FunnelStats {
+  readonly resolved: number;
+  readonly eligible: number;
+  readonly deduplicated: number;
+  readonly cached: number;
+  readonly capped: number;
+  readonly compiled: number;
+  readonly simulated: number;
+  readonly positive: number;
+  readonly enumerated: number;
+  readonly finalSim: number;
+  readonly submitted: number;
+}
+
 export interface BackrunEvaluationDiagnostics {
   readonly cyclesTested: number;
   readonly trialsSimulated: number;
@@ -294,6 +308,7 @@ export interface BackrunEvaluationDiagnostics {
   readonly loweredMode?: string;
   readonly loweredSavedGas?: bigint;
   readonly sweepMode?: WethSweepEncodingMode;
+  readonly round2Funnel?: BackrunRound2FunnelStats;
 }
 
 export interface PublicPammOverlaySnapshotView {
@@ -339,6 +354,7 @@ export interface BucketBEvaluationSummary {
   readonly bestAWave?: { readonly coinbaseBidWei: bigint; readonly expectedNetProfitWei: bigint };
   readonly bestBWave?: BackrunEvaluatedWave;
   readonly submittedBWave?: BackrunEvaluatedWave;
+  readonly enqueueAccepted?: boolean;
   readonly timingsMs: {
     readonly enumerate?: number;
     readonly total: number;
@@ -375,6 +391,7 @@ export interface BackrunEvaluationReport {
   readonly topCandidates?: readonly BackrunOverlayCycleCandidate[];
   readonly winningWave?: BackrunEvaluatedWave;
   readonly diagnostics?: BackrunEvaluationDiagnostics;
+  readonly round2Funnel?: BackrunRound2FunnelStats;
   readonly bucketB?: BucketBEvaluationSummary;
   readonly timingsMs: {
     readonly total: number;
@@ -1282,7 +1299,7 @@ export class VictimOverlayEvaluator {
         fastTargetSlice.length > 0
           ? fastTargetSlice
           : impact.triggeredEdgeIds.length > 0
-            ? impact.triggeredEdgeIds.slice(0, Math.min(8, STARTUP_BATCH_MAX_ITEMS_PER_CALL))
+            ? impact.triggeredEdgeIds.slice(0, Math.min(maxRound2Edges, 8, STARTUP_BATCH_MAX_ITEMS_PER_CALL))
             : [];
       for (const eid of coldIndirectWarmQueue) {
         deferredBackgroundWarmEdges.add(eid);
@@ -1294,6 +1311,21 @@ export class VictimOverlayEvaluator {
       const newlyProbedQuotes: BackrunPostVictimEdgeQuote[] = [];
       const attemptedEdgeIds: string[] = [];
       const failedEdgeIds: string[] = [];
+      let compiledProbeCount = 0;
+      const buildEarlyRound2Funnel = (): BackrunRound2FunnelStats =>
+        Object.freeze({
+          resolved: impact.triggeredEdgeIds.length,
+          eligible: impact.directPhysicalEdgeIds.length + impact.dependencyEdgeIds.length,
+          deduplicated: allDedupCandidates.length,
+          cached: preCachedQuotes?.length ?? 0,
+          capped: cappedEdgeIds.length,
+          compiled: compiledProbeCount,
+          simulated: attemptedEdgeIds.length,
+          positive: newlyProbedQuotes.length,
+          enumerated: 0,
+          finalSim: 0,
+          submitted: 0,
+        });
 
       if (targetSlice.length > 0) {
         if (hasSharedSimProbe) {
@@ -1308,6 +1340,7 @@ export class VictimOverlayEvaluator {
               failedEdgeIds.push(edgeId);
             }
           }
+          compiledProbeCount = probeInputs.length;
           if (probeInputs.length === 0 && (!preCachedQuotes || preCachedQuotes.length === 0)) {
             onRound2Measured?.({
               quotes: [],
@@ -1317,6 +1350,7 @@ export class VictimOverlayEvaluator {
               cappedEdgeIds,
               round2Ms: performance.now() - r2Start,
             });
+            const earlyFunnel = buildEarlyRound2Funnel();
             const claimWinner = claimPromise ? await claimPromise : null;
             if (claimWinner) {
               return {
@@ -1327,6 +1361,7 @@ export class VictimOverlayEvaluator {
                 chainedPriorNonce,
                 impact,
                 winningWave: claimWinner,
+                round2Funnel: earlyFunnel,
                 timingsMs: { total: performance.now() - startedAt, round1: round1Ms, round2: performance.now() - r2Start },
               };
             }
@@ -1337,6 +1372,7 @@ export class VictimOverlayEvaluator {
               onChainNonce: onChainNonce ?? undefined,
               chainedPriorNonce,
               impact,
+              round2Funnel: earlyFunnel,
               timingsMs: { total: performance.now() - startedAt, round1: round1Ms, round2: performance.now() - r2Start },
             };
           }
@@ -1383,6 +1419,7 @@ export class VictimOverlayEvaluator {
               failedEdgeIds.push(edgeId);
             }
           }
+          compiledProbeCount = probeItems.length;
           if (probeItems.length === 0 && (!preCachedQuotes || preCachedQuotes.length === 0)) {
             onRound2Measured?.({
               quotes: [],
@@ -1399,6 +1436,7 @@ export class VictimOverlayEvaluator {
               onChainNonce: onChainNonce ?? undefined,
               chainedPriorNonce,
               impact,
+              round2Funnel: buildEarlyRound2Funnel(),
               timingsMs: { total: performance.now() - startedAt, round1: round1Ms, round2: performance.now() - r2Start },
             });
           }
@@ -1489,6 +1527,7 @@ export class VictimOverlayEvaluator {
                   outcome: "no_probeable_edges",
                   targetBlock,
                   impact,
+                  round2Funnel: buildEarlyRound2Funnel(),
                   timingsMs: { total: performance.now() - startedAt, round1: round1Ms, round2: performance.now() - r2Start },
                 });
               }
@@ -3242,10 +3281,16 @@ export class VictimOverlayEvaluator {
                       const decision: BucketBDecisionReason =
                         aQualifiedSwapCount > 0 ? "submitted_dual_dominant" : "submitted_a_no_solution";
                       const latestOverlay = readFreshWinningStreamOverlay() ?? winningOverlay;
-                      await bucketBCfg.onBucketBWaveReady(bestB, {
+                      const callbackRes = await bucketBCfg.onBucketBWaveReady(bestB, {
                         overlay: latestOverlay,
                         checkOverlayStillValid,
                       });
+                      const enqueueAccepted =
+                        typeof callbackRes === "boolean"
+                          ? callbackRes
+                          : callbackRes && typeof callbackRes === "object" && "accepted" in callbackRes
+                            ? Boolean((callbackRes as { accepted?: unknown }).accepted)
+                            : true;
                       bucketBSummary = {
                         attempted: true,
                         decision,
@@ -3254,7 +3299,8 @@ export class VictimOverlayEvaluator {
                         overlayCandidatesCount: winningCandidatesCount,
                         ...(bestASnapshot ? { bestAWave: bestASnapshot } : {}),
                         bestBWave: bestB,
-                        submittedBWave: bestB,
+                        ...(enqueueAccepted ? { submittedBWave: bestB } : {}),
+                        enqueueAccepted,
                         timingsMs: { enumerate: winningEnumMs, total: performance.now() - bStart },
                       };
                     }
@@ -3291,6 +3337,30 @@ export class VictimOverlayEvaluator {
         ...(resA.round3bMs !== undefined ? { round3b: resA.round3bMs } : {}),
       };
 
+      const usedClaimWinner = claimWinner !== null && winningWave === claimWinner;
+      const round2Funnel: BackrunRound2FunnelStats = Object.freeze({
+        resolved: impact.triggeredEdgeIds.length,
+        eligible: impact.directPhysicalEdgeIds.length + impact.dependencyEdgeIds.length,
+        deduplicated: allDedupCandidates.length,
+        cached: preCachedQuotes?.length ?? 0,
+        capped: cappedEdgeIds.length,
+        compiled: compiledProbeCount,
+        simulated: attemptedEdgeIds.length,
+        positive: newlyProbedQuotes.length,
+        enumerated: resA.enumRes.candidates.length,
+        finalSim: resA.diagnostics?.trialsSimulated ?? 0,
+        submitted: winningWave ? 1 : 0,
+      });
+      const enrichedDiagnostics: BackrunEvaluationDiagnostics | undefined = resA.diagnostics
+        ? { ...resA.diagnostics, round2Funnel }
+        : {
+            cyclesTested: resA.distinctCycles.length,
+            trialsSimulated: 0,
+            bestGrossWeth: 0n,
+            bestGasUsed: 0n,
+            round2Funnel,
+          };
+
       if (!winningWave) {
         return {
           victimTxHash: tx.hash,
@@ -3302,13 +3372,13 @@ export class VictimOverlayEvaluator {
           probedEdgesCount: postVictimQuotes.length,
           overlayCandidatesCount: resA.enumRes.candidates.length,
           ...(resA.distinctCycles.length > 0 ? { topCandidates: resA.distinctCycles } : {}),
-          ...(resA.diagnostics ? { diagnostics: resA.diagnostics } : {}),
+          diagnostics: enrichedDiagnostics,
+          round2Funnel,
           ...(bucketBSummary ? { bucketB: bucketBSummary } : {}),
           timingsMs: baseTimings,
         };
       }
 
-      const usedClaimWinner = claimWinner !== null && winningWave === claimWinner;
       return {
         victimTxHash: tx.hash,
         outcome:
@@ -3323,7 +3393,8 @@ export class VictimOverlayEvaluator {
         overlayCandidatesCount: resA.enumRes.candidates.length,
         ...(resA.distinctCycles.length > 0 ? { topCandidates: resA.distinctCycles } : {}),
         winningWave,
-        ...(resA.diagnostics ? { diagnostics: resA.diagnostics } : {}),
+        diagnostics: enrichedDiagnostics,
+        round2Funnel,
         ...(bucketBSummary ? { bucketB: bucketBSummary } : {}),
         timingsMs: baseTimings,
       };
