@@ -39,6 +39,9 @@ import type { MevBlockerBackrunTrigger } from "./mev-blocker-backrun-trigger.js"
 
 type LiveBlockScanRuntime = Awaited<ReturnType<typeof assembleLiveBlockScanRuntime>>;
 
+export const DEFAULT_STATE_STREAM_EVAL_TIMEOUT_MS = 260;
+export const DEFAULT_STATE_STREAM_MAX_PROBE_EDGES = 60;
+
 export interface BuilderStateStreamTriggerEnvSettings {
   readonly wsUrl: string;
   readonly builders: readonly BuilderEndpoint[];
@@ -85,13 +88,19 @@ export function parseBuilderStateStreamTriggerEnv(input: {
     buildersRaw ? buildersRaw : DEFAULT_STATE_STREAM_BUILDER_NAMES,
   );
   const liveRequested = env.SEARCHER_BUILDER_STATE_STREAM_LIVE === "1";
-  const evalTimeoutMs = positiveInt(env.SEARCHER_STATE_STREAM_EVAL_TIMEOUT_MS, 180);
+  const evalTimeoutMs = positiveInt(
+    env.SEARCHER_STATE_STREAM_EVAL_TIMEOUT_MS,
+    DEFAULT_STATE_STREAM_EVAL_TIMEOUT_MS,
+  );
   const httpTimeoutMs = positiveInt(
     env.SEARCHER_STATE_STREAM_HTTP_TIMEOUT_MS,
     DEFAULT_PROPAMM_BUILDER_HTTP_TIMEOUT_MS,
   );
   const venueTtlMs = positiveInt(env.SEARCHER_STATE_STREAM_VENUE_TTL_MS, DEFAULT_STATE_STREAM_VENUE_TTL_MS);
-  const maxProbeEdges = positiveInt(env.SEARCHER_STATE_STREAM_MAX_PROBE_EDGES, 128);
+  const maxProbeEdges = positiveInt(
+    env.SEARCHER_STATE_STREAM_MAX_PROBE_EDGES,
+    DEFAULT_STATE_STREAM_MAX_PROBE_EDGES,
+  );
   const minNetProfitWei = positiveBigInt(env.SEARCHER_BACKRUN_MIN_NET_WEI, 1_000_000_000_000n);
   const minBidStepBps = nonNegativeInt(env.SEARCHER_STATE_STREAM_MIN_BID_STEP_BPS, 500);
   const minBidStepWei = positiveBigInt(env.SEARCHER_STATE_STREAM_MIN_BID_STEP_WEI, 5_000_000_000_000n);

@@ -1037,7 +1037,7 @@ export class VictimOverlayEvaluator {
         ...(input.onRound2Measured ? { onRound2Measured: input.onRound2Measured } : {}),
         ensureStandbyBeforeEnumerate: true,
         onlyImprovedSignals: false,
-        maxRound2EdgesOverride: input.maxProbeEdges ?? 128,
+        maxRound2EdgesOverride: input.maxProbeEdges ?? 60,
         allowFullDependencyProbe: true,
         dispatchWaveReady: input.onWaveReady ?? this.opts.onWaveReady,
         claimPromise: undefined,
