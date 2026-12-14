@@ -47,8 +47,9 @@ export interface MevBlockerExecutorOptions {
   readonly targetBlockSpan?: 1 | 2;
   readonly creditLiveMarkerPath?: string;
   readonly resolveEdgeForStandingGuard?: (edgeId: string) => StandingGuardEdge | undefined;
-  readonly getOwnerNonce?: (ownerAddress: string) => Promise<number>;
-  readonly getOwnerBalanceWei?: (ownerAddress: string) => Promise<bigint> | bigint;
+  readonly getOwnerNonce?: (ownerAddress: string, pinnedHeadHash?: string) => Promise<number>;
+  readonly getOwnerBalanceWei?: (ownerAddress: string, pinnedHeadHash?: string) => Promise<bigint> | bigint;
+  readonly getCurrentHead?: () => { readonly number: number; readonly hash: string } | undefined;
   readonly boundedSession?: BoundedLiveSession | null;
   readonly profitMode?: ProfitMode;
   readonly redactionSecrets?: BackrunRedactionSecrets;
@@ -58,8 +59,29 @@ export interface MevBlockerExecutorOptions {
 interface ActiveBundleRecord {
   readonly replacementUuid: string;
   readonly targetBlock: number;
+  readonly parentBlockHash?: string;
+  readonly originHeadNumber?: number;
   readonly coinbaseBidWei: bigint;
   readonly wave: 1 | 2;
+}
+
+function isMevBlockerBundleStaleForHead(
+  rec: ActiveBundleRecord,
+  newHeadBlock: number,
+  canonicalHeadHash?: string,
+): boolean {
+  if (rec.targetBlock <= newHeadBlock) return true;
+  if (canonicalHeadHash && rec.parentBlockHash) {
+    const originBlock = rec.originHeadNumber ?? rec.targetBlock - 1;
+    if (originBlock > newHeadBlock) return true;
+    if (
+      originBlock === newHeadBlock &&
+      rec.parentBlockHash.toLowerCase() !== canonicalHeadHash.toLowerCase()
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -88,6 +110,9 @@ export class MevBlockerExecutor implements BackrunBundleExecutor {
   public dryRunLoggedCount = 0;
   public rejectedCount = 0;
   public cancelledCount = 0;
+  public expiredEvictedCount = 0;
+  public cancelRequestedCount = 0;
+  public cancelConfirmedCount = 0;
 
   constructor(private readonly opts: MevBlockerExecutorOptions) {
     assertMevBlockerEndpointAllowed(opts.transport.endpointUrl || DEFAULT_MEV_BLOCKER_WS_URL, {
@@ -153,9 +178,39 @@ export class MevBlockerExecutor implements BackrunBundleExecutor {
     return guard.allowed ? null : guard.reason;
   }
 
+  private checkHeadFreshness(
+    targetBlock: number,
+    parentBlockHash?: string,
+    originHeadNumber?: number,
+  ): string | null {
+    if (!this.opts.getCurrentHead) return null;
+    const liveHead = this.opts.getCurrentHead();
+    if (!liveHead) return "missing_canonical_head";
+    if (targetBlock <= liveHead.number) return "stale_target_block";
+    if (parentBlockHash) {
+      const expectedOrigin = originHeadNumber ?? targetBlock - 1;
+      if (liveHead.number > expectedOrigin) return "stale_target_block";
+      if (
+        liveHead.number !== expectedOrigin ||
+        liveHead.hash.toLowerCase() !== parentBlockHash.toLowerCase()
+      ) {
+        return "stale_parent_block_hash";
+      }
+    }
+    return null;
+  }
+
   private validateEconomicGate(req: BackrunBundleSubmissionRequest): string | null {
     if (!/^0x[0-9a-fA-F]{64}$/.test(req.victimTxHash)) {
       return "invalid_victim_tx_hash";
+    }
+    const headErr = this.checkHeadFreshness(
+      req.targetBlock,
+      req.parentBlockHash,
+      req.originHeadNumber,
+    );
+    if (headErr) {
+      return headErr;
     }
     if (!Number.isSafeInteger(req.targetBlock) || req.targetBlock <= 0) {
       return "invalid_target_block";
@@ -205,6 +260,21 @@ export class MevBlockerExecutor implements BackrunBundleExecutor {
    * for worst-case EIP-1559 +12.5% baseFee growth so delayed-inclusion victims still land safely.
    */
   async submitEvaluatedWave(wave: BackrunEvaluatedWave): Promise<BackrunBundleSubmissionResult> {
+    const preSignHeadErr = this.checkHeadFreshness(
+      wave.targetBlock,
+      wave.parentBlockHash,
+      wave.originHeadNumber,
+    );
+    if (preSignHeadErr) {
+      this.rejectedCount++;
+      return {
+        mode: this.dryRun ? "dry-run" : "live",
+        accepted: false,
+        replacementUuid: wave.replacementUuid,
+        targetBlock: wave.targetBlock,
+        rejectedReason: preSignHeadErr,
+      };
+    }
     if (!this.dryRun) {
       const standingReject = this.checkLiveStandingGuard(wave.edgeIds);
       if (standingReject) {
@@ -235,10 +305,25 @@ export class MevBlockerExecutor implements BackrunBundleExecutor {
         profitMode: resolveProfitMode(this.opts.profitMode),
       });
       primarySession?.assertActive();
-      sharedNonce = await this.opts.getOwnerNonce(this.wallet.address);
+      sharedNonce = await this.opts.getOwnerNonce(this.wallet.address, wave.parentBlockHash);
       sharedWalletBalance = this.opts.getOwnerBalanceWei
-        ? await this.opts.getOwnerBalanceWei(this.wallet.address)
+        ? await this.opts.getOwnerBalanceWei(this.wallet.address, wave.parentBlockHash)
         : 100n * 10n ** 18n;
+      const postNonceHeadErr = this.checkHeadFreshness(
+        wave.targetBlock,
+        wave.parentBlockHash,
+        wave.originHeadNumber,
+      );
+      if (postNonceHeadErr) {
+        this.rejectedCount++;
+        return {
+          mode: "live",
+          accepted: false,
+          replacementUuid: wave.replacementUuid,
+          targetBlock: wave.targetBlock,
+          rejectedReason: postNonceHeadErr,
+        };
+      }
     }
 
     const submitSingleTarget = async (target: {
@@ -325,6 +410,8 @@ export class MevBlockerExecutor implements BackrunBundleExecutor {
         signedBackrunRawTx: signedRawTx,
         targetBlock: target.targetBlock,
         replacementUuid: target.replacementUuid,
+        ...(wave.parentBlockHash ? { parentBlockHash: wave.parentBlockHash } : {}),
+        ...(wave.originHeadNumber !== undefined ? { originHeadNumber: wave.originHeadNumber } : {}),
         expectedGrossProfitWeth: wave.expectedGrossProfitWeth,
         expectedBaseGasCostWei: target.expectedBaseGasCostWei,
         coinbaseBidWei: appliedCoinbaseBidWei,
@@ -404,6 +491,8 @@ export class MevBlockerExecutor implements BackrunBundleExecutor {
       this.activeBundles.set(req.replacementUuid, {
         replacementUuid: req.replacementUuid,
         targetBlock: req.targetBlock,
+        ...(req.parentBlockHash ? { parentBlockHash: req.parentBlockHash.toLowerCase() } : {}),
+        ...(req.originHeadNumber !== undefined ? { originHeadNumber: req.originHeadNumber } : {}),
         coinbaseBidWei: req.coinbaseBidWei,
         wave: req.wave,
       });
@@ -456,6 +545,8 @@ export class MevBlockerExecutor implements BackrunBundleExecutor {
     const nextRec: ActiveBundleRecord = {
       replacementUuid: req.replacementUuid,
       targetBlock: req.targetBlock,
+      ...(req.parentBlockHash ? { parentBlockHash: req.parentBlockHash.toLowerCase() } : {}),
+      ...(req.originHeadNumber !== undefined ? { originHeadNumber: req.originHeadNumber } : {}),
       coinbaseBidWei: req.coinbaseBidWei,
       wave: req.wave,
     };
@@ -541,16 +632,24 @@ export class MevBlockerExecutor implements BackrunBundleExecutor {
       this.cancelledCount++;
       return true;
     }
+    this.cancelRequestedCount++;
     const ok = await this.opts.transport.cancelBundleOverWs(replacementUuid);
-    if (ok) this.cancelledCount++;
+    if (ok) {
+      this.cancelConfirmedCount++;
+      this.cancelledCount++;
+    }
     return ok;
   }
 
-  /** Cancels any active bundles whose targetBlock is <= newHeadBlock (no longer eligible). */
-  async cancelExpiredBundles(newHeadBlock: number): Promise<number> {
+  /**
+   * Cancels any active bundles whose targetBlock is <= newHeadBlock OR whose parentBlockHash
+   * was invalidated by a same-height reorg at `newHeadBlock`.
+   */
+  async cancelExpiredBundles(newHeadBlock: number, canonicalHeadHash?: string): Promise<number> {
     let count = 0;
     for (const [uuid, rec] of [...this.activeBundles.entries()]) {
-      if (rec.targetBlock <= newHeadBlock) {
+      if (isMevBlockerBundleStaleForHead(rec, newHeadBlock, canonicalHeadHash)) {
+        this.expiredEvictedCount++;
         await this.cancelBackrun(uuid).catch(() => {});
         count++;
       }

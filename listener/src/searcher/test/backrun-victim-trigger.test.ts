@@ -54,6 +54,7 @@ import {
   parsePublicMempoolTriggerEnv,
   routeBackrunWaveBySource,
 } from "../runtime/public-mempool-backrun-trigger.js";
+import { createPinnedOwnerStateReader } from "../runtime/backrun-victim-runtime.js";
 import { parseShadowSubmissionGroups } from "../competitor-triage.js";
 import { buildSqlPoolLegResolver } from "../sql-pool-leg-resolver.js";
 import { ClaimRegistry } from "../claim/claim-registry.js";
@@ -4576,4 +4577,234 @@ test("PublicMempool trigger config parsing and per-source wave routing isolate M
   });
   assert.deepEqual(mevRouted, [baseTx.hash]);
   assert.deepEqual(builderRouted, [{ victim: baseTx.hash, raw: "0x02deadbeef" }]);
+
+  // Multi-tx / unmined chained prior nonce or wrong source must NOT route to 2-tx public builder channel
+  await routeBackrunWaveBySource({
+    tx: { ...baseTx, source: "public-mempool", rawSignedTx: "0x02deadbeef" },
+    wave: { ...dummyWave, chainedPriorNonce: 0n },
+    mevBlockerExecutor: mevExec as any,
+    builderExecutor: bExec as any,
+  });
+  await routeBackrunWaveBySource({
+    tx: { ...baseTx, source: "public-mempool", rawSignedTx: "0x02deadbeef" },
+    wave: { ...dummyWave, prefixTxCount: 2 },
+    mevBlockerExecutor: mevExec as any,
+    builderExecutor: bExec as any,
+  });
+  await routeBackrunWaveBySource({
+    tx: { ...baseTx, source: "public-mempool", rawSignedTx: "0x02deadbeef" },
+    wave: { ...dummyWave, victimSource: "mev-blocker" },
+    mevBlockerExecutor: mevExec as any,
+    builderExecutor: bExec as any,
+  });
+  assert.equal(builderRouted.length, 1);
+});
+
+test("Commit 1: N=100 preserves N+1/N+2 bundles, same-height reorg cancels old parentHash + Bombora + state-stream, and pinned ownerState deduplicates RPCs", async () => {
+  const wallet = new ethers.Wallet("0x" + "44".repeat(32));
+  const victimSigner = new ethers.Wallet("0x" + "55".repeat(32));
+  const victimRaw = await victimSigner.signTransaction({
+    to: POOL_A,
+    data: "0x3593564c",
+    value: 0n,
+    nonce: 7,
+    chainId: 1,
+    type: 2,
+    gasLimit: 120_000n,
+    maxFeePerGas: 30_000_000_000n,
+    maxPriorityFeePerGas: 1_000_000_000n,
+  });
+  const victimHash = ethers.keccak256(victimRaw).toLowerCase();
+  const ourRaw100 = await wallet.signTransaction({
+    to: EXECUTOR,
+    data: "0x1234",
+    value: 0n,
+    nonce: 1,
+    chainId: 1,
+    type: 2,
+    gasLimit: 200_000n,
+    maxFeePerGas: 20_000_000_000n,
+    maxPriorityFeePerGas: 0n,
+  });
+
+  let currentHead: { number: number; hash: string } | undefined = {
+    number: 99,
+    hash: "0x" + "99".repeat(32),
+  };
+  const cancelCalls: Array<{ builder: string; uuid: string }> = [];
+  const builders = resolveConfiguredBuilderEndpoints("bombora,titan,quasar");
+  const exec = new BuilderBundleExecutor({
+    builders,
+    dryRun: false,
+    allowLiveSubmission: true,
+    signerPrivateKey: wallet.privateKey,
+    executorAddress: EXECUTOR,
+    minNetProfitWei: 1_000_000_000_000n,
+    getCurrentHead: () => currentHead,
+    boundedSession: {
+      assertActive() {},
+    } as any,
+    transport: {
+      async sendToBuilder(b) {
+        return { builder: b.name, accepted: true, bundleHash: "0x" + "ab".repeat(32) };
+      },
+      async cancelAtBuilder(b, uuid) {
+        cancelCalls.push({ builder: b.name, uuid });
+        return true;
+      },
+    },
+  });
+
+  // 1. Submit target 100 on head 99
+  const sub100 = await exec.submitBackrun({
+    victimTxHash: victimHash,
+    victimRawSignedTx: victimRaw,
+    signedBackrunRawTx: ourRaw100,
+    targetBlock: 100,
+    originHeadNumber: 99,
+    parentBlockHash: "0x" + "99".repeat(32),
+    replacementUuid: `${victimHash}:100`,
+    expectedGrossProfitWeth: 20_000_000_000_000_000n,
+    expectedBaseGasCostWei: 100_000_000_000_000n,
+    coinbaseBidWei: 15_000_000_000_000_000n,
+    expectedNetProfitWei: 4_900_000_000_000_000n,
+    gasUsed: 200_000n,
+    edgeIds: [],
+    amountInWeth: E18,
+    wave: 1,
+    evalMs: 5,
+  });
+  assert.equal(sub100.accepted, true);
+
+  // 2. Head advances to (100, hashA), and before 500ms cleanup fires, bundles for 101 & 102 are submitted!
+  const hash100A = "0x" + "a0".repeat(32);
+  currentHead = { number: 100, hash: hash100A };
+  const sub101 = await exec.submitBackrun({
+    victimTxHash: victimHash,
+    victimRawSignedTx: victimRaw,
+    signedBackrunRawTx: ourRaw100,
+    targetBlock: 101,
+    originHeadNumber: 100,
+    parentBlockHash: hash100A,
+    replacementUuid: `${victimHash}:101`,
+    expectedGrossProfitWeth: 20_000_000_000_000_000n,
+    expectedBaseGasCostWei: 100_000_000_000_000n,
+    coinbaseBidWei: 15_000_000_000_000_000n,
+    expectedNetProfitWei: 4_900_000_000_000_000n,
+    gasUsed: 200_000n,
+    edgeIds: [],
+    amountInWeth: E18,
+    wave: 1,
+    evalMs: 5,
+  });
+  const sub102 = await exec.submitBackrun({
+    victimTxHash: victimHash,
+    victimRawSignedTx: victimRaw,
+    signedBackrunRawTx: ourRaw100,
+    targetBlock: 102,
+    originHeadNumber: 100,
+    parentBlockHash: hash100A,
+    replacementUuid: `${victimHash}:102`,
+    expectedGrossProfitWeth: 20_000_000_000_000_000n,
+    expectedBaseGasCostWei: 100_000_000_000_000n,
+    coinbaseBidWei: 14_000_000_000_000_000n,
+    expectedNetProfitWei: 5_900_000_000_000_000n,
+    gasUsed: 200_000n,
+    edgeIds: [],
+    amountInWeth: E18,
+    wave: 1,
+    evalMs: 5,
+  });
+  assert.equal(sub101.accepted, true);
+  assert.equal(sub102.accepted, true);
+
+  // Passing head=100 MUST ONLY cancel target<=100, preserving 101 and 102, and Bombora MUST be included in cancel targets!
+  const evictedAt100 = await exec.cancelExpiredBundles(100, hash100A);
+  assert.equal(evictedAt100, 1);
+  assert.deepEqual(
+    cancelCalls.map((c) => `${c.builder}:${c.uuid}`),
+    [`bombora:${victimHash}:100`, `titan:${victimHash}:100`],
+  );
+  assert.equal(exec.expiredEvictedCount, 1);
+  assert.equal(exec.cancelRequestedCount, 2);
+  assert.equal(exec.cancelConfirmedCount, 2);
+
+  // 3. Same-height reorg at 100 (hash100A -> hash100B): must cancel 101 & 102 and block stale parentHash sends!
+  cancelCalls.length = 0;
+  const hash100B = "0x" + "b0".repeat(32);
+  currentHead = { number: 100, hash: hash100B };
+  const staleReject = await exec.submitBackrun({
+    victimTxHash: victimHash,
+    victimRawSignedTx: victimRaw,
+    signedBackrunRawTx: ourRaw100,
+    targetBlock: 101,
+    originHeadNumber: 100,
+    parentBlockHash: hash100A,
+    replacementUuid: `${victimHash}:101`,
+    expectedGrossProfitWeth: 20_000_000_000_000_000n,
+    expectedBaseGasCostWei: 100_000_000_000_000n,
+    coinbaseBidWei: 16_000_000_000_000_000n,
+    expectedNetProfitWei: 3_900_000_000_000_000n,
+    gasUsed: 200_000n,
+    edgeIds: [],
+    amountInWeth: E18,
+    wave: 2,
+    evalMs: 5,
+  });
+  assert.equal(staleReject.accepted, false);
+  assert.equal(staleReject.rejectedReason, "stale_parent_block_hash");
+
+  const reorgEvicted = await exec.cancelExpiredBundles(100, hash100B);
+  assert.equal(reorgEvicted, 2);
+  assert.equal(cancelCalls.length, 4); // bombora + titan for 101 and 102
+
+  // 4. Head disappearance (`undefined`) blocks submission pre-send
+  currentHead = undefined;
+  const noHeadReject = await exec.submitBackrun({
+    victimTxHash: victimHash,
+    victimRawSignedTx: victimRaw,
+    signedBackrunRawTx: ourRaw100,
+    targetBlock: 101,
+    originHeadNumber: 100,
+    parentBlockHash: hash100B,
+    replacementUuid: `${victimHash}:101`,
+    expectedGrossProfitWeth: 20_000_000_000_000_000n,
+    expectedBaseGasCostWei: 100_000_000_000_000n,
+    coinbaseBidWei: 16_000_000_000_000_000n,
+    expectedNetProfitWei: 3_900_000_000_000_000n,
+    gasUsed: 200_000n,
+    edgeIds: [],
+    amountInWeth: E18,
+    wave: 1,
+    evalMs: 5,
+  });
+  assert.equal(noHeadReject.accepted, false);
+  assert.equal(noHeadReject.rejectedReason, "missing_canonical_head");
+
+  // 5. PinnedOwnerStateReader deduplicates concurrent in-flight RPCs per headHash
+  let rpcCalls = 0;
+  const reader = createPinnedOwnerStateReader({
+    provider: {
+      async send(method: string) {
+        rpcCalls++;
+        await new Promise((r) => setTimeout(r, 10));
+        return method === "eth_getBalance" ? "0xde0b6b3a7640000" : "0x2a";
+      },
+    },
+    ownerAddress: wallet.address,
+    getCurrentHead: () => ({
+      number: 100,
+      hash: hash100B,
+      parentHash: "0x" + "99".repeat(32),
+      timestamp: 1000,
+      baseFeePerGas: 1n,
+      gasLimit: 30_000_000n,
+      gasUsed: 15_000_000n,
+    }),
+  });
+  const [s1, s2, s3] = await Promise.all([reader.read(hash100B), reader.read(hash100B), reader.read()]);
+  assert.equal(rpcCalls, 2); // exactly 1 eth_getBalance + 1 eth_getTransactionCount!
+  assert.equal(s1.nonce, 42);
+  assert.equal(s1, s2);
+  assert.equal(s2, s3);
 });

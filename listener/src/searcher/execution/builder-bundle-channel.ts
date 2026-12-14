@@ -60,6 +60,8 @@ export interface StateStreamBundleSubmissionRequest {
   readonly signedArbRawTx: string;
   readonly targetBlock: number;
   readonly replacementUuid: string;
+  readonly parentBlockHash?: string;
+  readonly originHeadNumber?: number;
   readonly expectedGrossProfitWeth: bigint;
   readonly expectedBaseGasCostWei: bigint;
   readonly coinbaseBidWei: bigint;
@@ -129,8 +131,9 @@ export interface BuilderBundleExecutorOptions {
   readonly creditLiveMarkerPath?: string;
   readonly resolveEdgeForStandingGuard?: (edgeId: string) => StandingGuardEdge | undefined;
   readonly resolveVictimRawTx?: (victimTxHash: string) => string | undefined;
-  readonly getOwnerNonce?: (ownerAddress: string) => Promise<number>;
-  readonly getOwnerBalanceWei?: (ownerAddress: string) => Promise<bigint> | bigint;
+  readonly getOwnerNonce?: (ownerAddress: string, pinnedHeadHash?: string) => Promise<number>;
+  readonly getOwnerBalanceWei?: (ownerAddress: string, pinnedHeadHash?: string) => Promise<bigint> | bigint;
+  readonly getCurrentHead?: () => { readonly number: number; readonly hash: string } | undefined;
   readonly boundedSession?: BoundedLiveSession | null;
   readonly profitMode?: ProfitMode;
   readonly redactionSecrets?: BackrunRedactionSecrets;
@@ -140,8 +143,33 @@ export interface BuilderBundleExecutorOptions {
 interface ActiveBundleRecord {
   readonly replacementUuid: string;
   readonly targetBlock: number;
+  readonly parentBlockHash?: string;
+  readonly originHeadNumber?: number;
   readonly coinbaseBidWei: bigint;
   readonly wave: 1 | 2;
+}
+
+function isBundleStaleForCanonicalHead(
+  rec: {
+    readonly targetBlock: number;
+    readonly parentBlockHash?: string;
+    readonly originHeadNumber?: number;
+  },
+  newHeadBlock: number,
+  canonicalHeadHash?: string,
+): boolean {
+  if (rec.targetBlock <= newHeadBlock) return true;
+  if (canonicalHeadHash && rec.parentBlockHash) {
+    const originBlock = rec.originHeadNumber ?? rec.targetBlock - 1;
+    if (originBlock > newHeadBlock) return true;
+    if (
+      originBlock === newHeadBlock &&
+      rec.parentBlockHash.toLowerCase() !== canonicalHeadHash.toLowerCase()
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 const RAW_TX_RE = /^0x[0-9a-fA-F]{10,}$/;
@@ -371,7 +399,10 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
   private readonly wallet?: ethers.Wallet;
   private readonly activeBundles = new Map<string, ActiveBundleRecord>();
   private activeStateStreamBundle: {
+    readonly signalId: string;
     readonly targetBlock: number;
+    readonly parentBlockHash?: string;
+    readonly originHeadNumber?: number;
     readonly replacementUuid: string;
     readonly coinbaseBidWei: bigint;
     readonly edgeIds: readonly string[];
@@ -382,6 +413,9 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
   public dryRunLoggedCount = 0;
   public rejectedCount = 0;
   public cancelledCount = 0;
+  public expiredEvictedCount = 0;
+  public cancelRequestedCount = 0;
+  public cancelConfirmedCount = 0;
   public readonly dryRunBundles: BuilderDryRunBundleRecord[] = [];
 
   constructor(private readonly opts: BuilderBundleExecutorOptions) {
@@ -485,9 +519,68 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
     return null;
   }
 
+  private checkHeadFreshness(
+    targetBlock: number,
+    parentBlockHash?: string,
+    originHeadNumber?: number,
+  ): string | null {
+    if (!this.opts.getCurrentHead) return null;
+    const liveHead = this.opts.getCurrentHead();
+    if (!liveHead) {
+      return "missing_canonical_head";
+    }
+    if (targetBlock <= liveHead.number) {
+      return "stale_target_block";
+    }
+    if (parentBlockHash) {
+      const expectedOrigin = originHeadNumber ?? targetBlock - 1;
+      if (liveHead.number > expectedOrigin) {
+        return "stale_target_block";
+      }
+      if (
+        liveHead.number !== expectedOrigin ||
+        liveHead.hash.toLowerCase() !== parentBlockHash.toLowerCase()
+      ) {
+        return "stale_parent_block_hash";
+      }
+    }
+    return null;
+  }
+
+  private validatePrefixIsolation(input: {
+    readonly chainedPriorNonce?: bigint;
+    readonly prefixTxCount?: number;
+    readonly victimSource?: string;
+  }): string | null {
+    if (input.chainedPriorNonce !== undefined) {
+      return "unsupported_multi_tx_prefix";
+    }
+    if (!this.dryRun) {
+      if (input.prefixTxCount !== undefined && input.prefixTxCount !== 1) {
+        return "unsupported_multi_tx_prefix";
+      }
+      if (input.victimSource !== undefined && input.victimSource !== "public-mempool") {
+        return "invalid_public_victim_source";
+      }
+    }
+    return null;
+  }
+
   private validateEconomicGate(req: BackrunBundleSubmissionRequest): string | null {
     if (!HASH_RE.test(req.victimTxHash)) {
       return "invalid_victim_tx_hash";
+    }
+    const prefixErr = this.validatePrefixIsolation(req);
+    if (prefixErr) {
+      return prefixErr;
+    }
+    const headErr = this.checkHeadFreshness(
+      req.targetBlock,
+      req.parentBlockHash,
+      req.originHeadNumber,
+    );
+    if (headErr) {
+      return headErr;
     }
     const victimRawErr = this.validateVictimRawTx(req.victimTxHash, req.victimRawSignedTx);
     if (victimRawErr) {
@@ -554,6 +647,36 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
       }
     }
 
+    const prefixErr = this.validatePrefixIsolation(wave);
+    if (prefixErr) {
+      this.rejectedCount++;
+      return {
+        channel: "builder",
+        mode: this.dryRun ? "dry-run" : "live",
+        accepted: false,
+        replacementUuid: wave.replacementUuid,
+        targetBlock: wave.targetBlock,
+        rejectedReason: prefixErr,
+      };
+    }
+
+    const preSignHeadErr = this.checkHeadFreshness(
+      wave.targetBlock,
+      wave.parentBlockHash,
+      wave.originHeadNumber,
+    );
+    if (preSignHeadErr) {
+      this.rejectedCount++;
+      return {
+        channel: "builder",
+        mode: this.dryRun ? "dry-run" : "live",
+        accepted: false,
+        replacementUuid: wave.replacementUuid,
+        targetBlock: wave.targetBlock,
+        rejectedReason: preSignHeadErr,
+      };
+    }
+
     const resolvedVictimRawTx =
       victimRawSignedTx ?? this.opts.resolveVictimRawTx?.(wave.victimTxHash);
     const victimRawErr = this.validateVictimRawTx(wave.victimTxHash, resolvedVictimRawTx);
@@ -586,10 +709,26 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         profitMode: resolveProfitMode(this.opts.profitMode),
       });
       primarySession?.assertActive();
-      sharedNonce = await this.opts.getOwnerNonce(this.wallet.address);
+      sharedNonce = await this.opts.getOwnerNonce(this.wallet.address, wave.parentBlockHash);
       sharedWalletBalance = this.opts.getOwnerBalanceWei
-        ? await this.opts.getOwnerBalanceWei(this.wallet.address)
+        ? await this.opts.getOwnerBalanceWei(this.wallet.address, wave.parentBlockHash)
         : 100n * 10n ** 18n;
+      const postNonceHeadErr = this.checkHeadFreshness(
+        wave.targetBlock,
+        wave.parentBlockHash,
+        wave.originHeadNumber,
+      );
+      if (postNonceHeadErr) {
+        this.rejectedCount++;
+        return {
+          channel: "builder",
+          mode: "live",
+          accepted: false,
+          replacementUuid: wave.replacementUuid,
+          targetBlock: wave.targetBlock,
+          rejectedReason: postNonceHeadErr,
+        };
+      }
     }
 
     const submitSingleTarget = async (target: {
@@ -681,6 +820,11 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         signedBackrunRawTx: signedRawTx,
         targetBlock: target.targetBlock,
         replacementUuid: target.replacementUuid,
+        ...(wave.parentBlockHash ? { parentBlockHash: wave.parentBlockHash } : {}),
+        ...(wave.originHeadNumber !== undefined ? { originHeadNumber: wave.originHeadNumber } : {}),
+        ...(wave.victimSource ? { victimSource: wave.victimSource } : {}),
+        ...(wave.prefixTxCount !== undefined ? { prefixTxCount: wave.prefixTxCount } : {}),
+        ...(wave.chainedPriorNonce !== undefined ? { chainedPriorNonce: wave.chainedPriorNonce } : {}),
         expectedGrossProfitWeth: wave.expectedGrossProfitWeth,
         expectedBaseGasCostWei: target.expectedBaseGasCostWei,
         coinbaseBidWei: appliedCoinbaseBidWei,
@@ -758,6 +902,8 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
       this.activeBundles.set(req.replacementUuid, {
         replacementUuid: req.replacementUuid,
         targetBlock: req.targetBlock,
+        ...(req.parentBlockHash ? { parentBlockHash: req.parentBlockHash.toLowerCase() } : {}),
+        ...(req.originHeadNumber !== undefined ? { originHeadNumber: req.originHeadNumber } : {}),
         coinbaseBidWei: req.coinbaseBidWei,
         wave: req.wave,
       });
@@ -850,6 +996,8 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
     const nextRec: ActiveBundleRecord = {
       replacementUuid: req.replacementUuid,
       targetBlock: req.targetBlock,
+      ...(req.parentBlockHash ? { parentBlockHash: req.parentBlockHash.toLowerCase() } : {}),
+      ...(req.originHeadNumber !== undefined ? { originHeadNumber: req.originHeadNumber } : {}),
       coinbaseBidWei: req.coinbaseBidWei,
       wave: req.wave,
     };
@@ -976,6 +1124,14 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
     if (!Number.isSafeInteger(req.targetBlock) || req.targetBlock <= 0) {
       return "invalid_target_block";
     }
+    const headErr = this.checkHeadFreshness(
+      req.targetBlock,
+      req.parentBlockHash,
+      req.originHeadNumber,
+    );
+    if (headErr) {
+      return headErr;
+    }
     const standingReject = this.checkLiveStandingGuard(
       req.edgeIds,
       req.tokenEdges,
@@ -1046,6 +1202,8 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         signedArbRawTx: "0x",
         targetBlock: wave.targetBlock,
         replacementUuid: wave.replacementUuid,
+        ...(wave.parentBlockHash ? { parentBlockHash: wave.parentBlockHash } : {}),
+        ...(wave.originHeadNumber !== undefined ? { originHeadNumber: wave.originHeadNumber } : {}),
         expectedGrossProfitWeth: wave.expectedGrossProfitWeth,
         expectedBaseGasCostWei: wave.expectedBaseGasCostWei,
         coinbaseBidWei: wave.coinbaseBidWei,
@@ -1082,10 +1240,27 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         profitMode: resolveProfitMode(this.opts.profitMode),
       });
       primarySession?.assertActive();
-      const nonce = await this.opts.getOwnerNonce(this.wallet.address);
+      const nonce = await this.opts.getOwnerNonce(this.wallet.address, wave.parentBlockHash);
       const walletBalance = this.opts.getOwnerBalanceWei
-        ? await this.opts.getOwnerBalanceWei(this.wallet.address)
+        ? await this.opts.getOwnerBalanceWei(this.wallet.address, wave.parentBlockHash)
         : 100n * 10n ** 18n;
+      const postNonceHeadErr = this.checkHeadFreshness(
+        wave.targetBlock,
+        wave.parentBlockHash,
+        wave.originHeadNumber,
+      );
+      if (postNonceHeadErr) {
+        this.rejectedCount++;
+        return {
+          channel: "builder",
+          bundleMode: "state-stream-atomic",
+          mode: "live",
+          accepted: false,
+          replacementUuid: wave.replacementUuid,
+          targetBlock: wave.targetBlock,
+          rejectedReason: postNonceHeadErr,
+        };
+      }
 
       try {
         this.opts.boundedSession?.assertActive();
@@ -1146,6 +1321,8 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
       signedArbRawTx: signedRawTx,
       targetBlock: wave.targetBlock,
       replacementUuid: wave.replacementUuid,
+      ...(wave.parentBlockHash ? { parentBlockHash: wave.parentBlockHash } : {}),
+      ...(wave.originHeadNumber !== undefined ? { originHeadNumber: wave.originHeadNumber } : {}),
       expectedGrossProfitWeth: wave.expectedGrossProfitWeth,
       expectedBaseGasCostWei: wave.expectedBaseGasCostWei,
       coinbaseBidWei: appliedCoinbaseBidWei,
@@ -1186,7 +1363,10 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
     if (this.dryRun) {
       this.dryRunLoggedCount++;
       this.activeStateStreamBundle = {
+        signalId: req.signalId.toLowerCase(),
         targetBlock: req.targetBlock,
+        ...(req.parentBlockHash ? { parentBlockHash: req.parentBlockHash.toLowerCase() } : {}),
+        ...(req.originHeadNumber !== undefined ? { originHeadNumber: req.originHeadNumber } : {}),
         replacementUuid: req.replacementUuid,
         coinbaseBidWei: req.coinbaseBidWei,
         edgeIds: req.edgeIds,
@@ -1279,7 +1459,10 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
 
     const priorRec = this.activeStateStreamBundle;
     const nextRec = {
+      signalId: req.signalId.toLowerCase(),
       targetBlock: req.targetBlock,
+      ...(req.parentBlockHash ? { parentBlockHash: req.parentBlockHash.toLowerCase() } : {}),
+      ...(req.originHeadNumber !== undefined ? { originHeadNumber: req.originHeadNumber } : {}),
       replacementUuid: req.replacementUuid,
       coinbaseBidWei: req.coinbaseBidWei,
       edgeIds: req.edgeIds,
@@ -1398,35 +1581,82 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
     };
   }
 
-  async cancelBackrun(replacementUuid: string): Promise<boolean> {
-    this.activeBundles.delete(replacementUuid);
+  private resolveCancelTargetBuilders(): readonly BuilderEndpoint[] {
+    return this.builders.filter(
+      (b) =>
+        b.supportsCancel === true ||
+        b.authSigner ||
+        b.name === "titan" ||
+        b.name === "beaverbuild" ||
+        b.name === "bombora",
+    );
+  }
+
+  private async dispatchRemoteCancel(replacementUuid: string, targetBlock?: number): Promise<boolean> {
     if (this.dryRun) {
       this.cancelledCount++;
       return true;
     }
     if (!this.wallet || !this.transport.cancelAtBuilder) return false;
-    const cancelTargets = this.builders.filter((b) => b.authSigner || b.name === "titan" || b.name === "beaverbuild");
+    const cancelTargets = this.resolveCancelTargetBuilders();
+    if (cancelTargets.length === 0) return false;
+    this.cancelRequestedCount += cancelTargets.length;
     const settled = await Promise.allSettled(
       cancelTargets.map((b) =>
         this.transport.cancelAtBuilder!(b, replacementUuid, this.wallet!, {
           evidence: this.opts.evidence,
           txHash: replacementUuid,
+          ...(targetBlock !== undefined ? { targetBlock } : {}),
         }),
       ),
     );
-    const anyOk = settled.some((r) => r.status === "fulfilled" && r.value === true);
+    const confirmedOnBuilders = settled.filter(
+      (r) => r.status === "fulfilled" && r.value === true,
+    ).length;
+    this.cancelConfirmedCount += confirmedOnBuilders;
+    const anyOk = confirmedOnBuilders > 0;
     if (anyOk) this.cancelledCount++;
     return anyOk;
   }
 
-  /** Cancels any active bundles whose targetBlock is <= newHeadBlock (no longer eligible). */
-  async cancelExpiredBundles(newHeadBlock: number): Promise<number> {
+  async cancelBackrun(replacementUuid: string): Promise<boolean> {
+    const rec = this.activeBundles.get(replacementUuid);
+    this.activeBundles.delete(replacementUuid);
+    return this.dispatchRemoteCancel(replacementUuid, rec?.targetBlock);
+  }
+
+  /** Cancels the active 1-tx state-stream bundle (if matching or any) and clears local bid floor. */
+  async cancelStateStreamBundle(replacementUuid?: string): Promise<boolean> {
+    const rec = this.activeStateStreamBundle;
+    if (!rec) return false;
+    if (replacementUuid !== undefined && rec.replacementUuid !== replacementUuid) {
+      return false;
+    }
+    this.activeStateStreamBundle = null;
+    return this.dispatchRemoteCancel(rec.replacementUuid, rec.targetBlock);
+  }
+
+  /**
+   * Cancels and evicts any active bundles whose targetBlock is <= newHeadBlock OR whose
+   * parentBlockHash was invalidated by a same-height reorg at `newHeadBlock`.
+   */
+  async cancelExpiredBundles(newHeadBlock: number, canonicalHeadHash?: string): Promise<number> {
     let count = 0;
     for (const [uuid, rec] of [...this.activeBundles.entries()]) {
-      if (rec.targetBlock <= newHeadBlock) {
+      if (isBundleStaleForCanonicalHead(rec, newHeadBlock, canonicalHeadHash)) {
+        this.expiredEvictedCount++;
         await this.cancelBackrun(uuid).catch(() => {});
         count++;
       }
+    }
+    if (
+      this.activeStateStreamBundle &&
+      isBundleStaleForCanonicalHead(this.activeStateStreamBundle, newHeadBlock, canonicalHeadHash)
+    ) {
+      const uuid = this.activeStateStreamBundle.replacementUuid;
+      this.expiredEvictedCount++;
+      await this.cancelStateStreamBundle(uuid).catch(() => {});
+      count++;
     }
     return count;
   }

@@ -227,6 +227,12 @@ export interface BackrunEvaluatedWave {
   readonly victimTxHash: string;
   readonly targetBlock: number;
   readonly replacementUuid: string;
+  readonly parentBlockHash?: string;
+  readonly originHeadNumber?: number;
+  readonly sourceGeneration?: number;
+  readonly victimSource?: BackrunPendingTxEvent["source"] | "builder-state-stream";
+  readonly prefixTxCount?: number;
+  readonly chainedPriorNonce?: bigint;
   readonly edgeIds: readonly string[];
   readonly amountInWeth: bigint;
   readonly profitToken?: string;
@@ -456,6 +462,7 @@ export class VictimOverlayEvaluator {
   private readonly enableWave2Refine: boolean;
   private readonly simRejectCache: BlockScanSimRejectCache;
   private lastRejectCacheBlock = -1;
+  private lastRejectCacheHash = "";
 
   constructor(private readonly opts: VictimOverlayEvaluatorOptions) {
     const bps = opts.bribeBps ?? 9500;
@@ -489,9 +496,11 @@ export class VictimOverlayEvaluator {
     const targetBlock = head.number + 1;
     const nextBaseFee = nextBlockBaseFee(head) ?? head.baseFeePerGas;
 
-    if (head.number !== this.lastRejectCacheBlock) {
+    const headHashLower = head.hash.toLowerCase();
+    if (head.number !== this.lastRejectCacheBlock || headHashLower !== this.lastRejectCacheHash) {
       this.simRejectCache.clear();
       this.lastRejectCacheBlock = head.number;
+      this.lastRejectCacheHash = headHashLower;
     }
 
     const deadlineAtMs = Date.now() + this.evalBudgetMs;
@@ -500,10 +509,14 @@ export class VictimOverlayEvaluator {
     const onExternalAbort = () => controller.abort(input.signal?.reason ?? new Error("external abort"));
     input.signal?.addEventListener("abort", onExternalAbort, { once: true });
 
+    const graphGen =
+      this.opts.graph.currentSourceBlock === head.number && this.opts.graph.currentSourceGeneration > 0
+        ? this.opts.graph.currentSourceGeneration
+        : head.number;
     const simSource: CanonicalSource = {
       number: head.number,
       hash: head.hash,
-      generation: head.number,
+      generation: graphGen,
     };
     const simHeader: BlockScanObservedHeader = {
       number: head.number,
@@ -636,8 +649,18 @@ export class VictimOverlayEvaluator {
           };
         }
         if (txNonce === onChainNonce + 1n) {
-          const prior = this.opts.collector?.getPendingSenderTx?.(tx.from, onChainNonce);
-          if (!prior || !prior.to) {
+          // Public 2-tx builder bundles only package [victim, ours] and cannot carry an unmined prior tx.
+          if (tx.source === "public-mempool") {
+            return {
+              victimTxHash: tx.hash,
+              outcome: "queued_nonce_deferred",
+              targetBlock,
+              onChainNonce,
+              timingsMs: { total: performance.now() - startedAt, round1: performance.now() - r1Start },
+            };
+          }
+          const prior = this.opts.collector?.getPendingSenderTx?.(tx.from, onChainNonce, tx.source);
+          if (!prior || !prior.to || prior.source !== tx.source) {
             return {
               victimTxHash: tx.hash,
               outcome: "queued_nonce_deferred",
@@ -763,6 +786,7 @@ export class VictimOverlayEvaluator {
       return await this.evaluateFromImpact({
         evalTxHash: tx.hash,
         replacementUuid: `${tx.hash}:${targetBlock}`,
+        victimSource: tx.source,
         head,
         targetBlock,
         nextBaseFee,
@@ -834,9 +858,11 @@ export class VictimOverlayEvaluator {
     const evalTxHash = ethers.id(`state-stream:${input.streamName}:${targetBlock}:${input.snapshotSeq}`);
     const replacementUuid = `state-stream:${input.streamName}:${targetBlock}`;
 
-    if (head.number !== this.lastRejectCacheBlock) {
+    const headHashLower = head.hash.toLowerCase();
+    if (head.number !== this.lastRejectCacheBlock || headHashLower !== this.lastRejectCacheHash) {
       this.simRejectCache.clear();
       this.lastRejectCacheBlock = head.number;
+      this.lastRejectCacheHash = headHashLower;
     }
 
     const budgetMs = input.evalBudgetMs ?? this.evalBudgetMs;
@@ -846,10 +872,14 @@ export class VictimOverlayEvaluator {
     const onExternalAbort = () => controller.abort(input.signal?.reason ?? new Error("external abort"));
     input.signal?.addEventListener("abort", onExternalAbort, { once: true });
 
+    const graphGen =
+      this.opts.graph.currentSourceBlock === head.number && this.opts.graph.currentSourceGeneration > 0
+        ? this.opts.graph.currentSourceGeneration
+        : head.number;
     const simSource: CanonicalSource = {
       number: head.number,
       hash: head.hash,
-      generation: head.number,
+      generation: graphGen,
     };
     const simHeader: BlockScanObservedHeader = {
       number: head.number,
@@ -899,6 +929,7 @@ export class VictimOverlayEvaluator {
       return await this.evaluateFromImpact({
         evalTxHash,
         replacementUuid,
+        victimSource: "builder-state-stream",
         head,
         targetBlock,
         nextBaseFee,
@@ -951,6 +982,7 @@ export class VictimOverlayEvaluator {
   private async evaluateFromImpact(ctx: {
     readonly evalTxHash: string;
     readonly replacementUuid: string;
+    readonly victimSource?: BackrunPendingTxEvent["source"] | "builder-state-stream";
     readonly head: BackrunBlockHeader;
     readonly targetBlock: number;
     readonly nextBaseFee: bigint;
@@ -1007,6 +1039,14 @@ export class VictimOverlayEvaluator {
       deferredBackgroundWarmEdges,
     } = ctx;
     const tx = { hash: evalTxHash };
+    const waveOriginMeta = {
+      parentBlockHash: head.hash.toLowerCase(),
+      originHeadNumber: head.number,
+      sourceGeneration: simSource.generation,
+      ...(ctx.victimSource ? { victimSource: ctx.victimSource } : {}),
+      prefixTxCount: prefixVictimCalls.length,
+      ...(chainedPriorNonce !== undefined ? { chainedPriorNonce } : {}),
+    };
     const hasExtraStateDiff = isNonEmptyStateDiffOverrides(extraStateDiffOverrides);
     const finalizeWithClaim = async (report: BackrunEvaluationReport): Promise<BackrunEvaluationReport> => {
       const claimWinner = claimPromise ? await claimPromise : null;
@@ -1828,6 +1868,7 @@ export class VictimOverlayEvaluator {
             victimTxHash: tx.hash,
             targetBlock,
             replacementUuid,
+            ...waveOriginMeta,
             edgeIds: trial.edgeIds,
             amountInWeth: trial.amountInWeth,
             profitToken: ADDR.WETH,
@@ -1888,6 +1929,7 @@ export class VictimOverlayEvaluator {
           victimTxHash: tx.hash,
           targetBlock,
           replacementUuid,
+          ...waveOriginMeta,
           edgeIds: trial.edgeIds,
           amountInWeth: trial.amountInWeth,
           profitToken,
@@ -2044,6 +2086,7 @@ export class VictimOverlayEvaluator {
             victimTxHash: tx.hash,
             targetBlock,
             replacementUuid,
+            ...waveOriginMeta,
             edgeIds: candidate.trial.edgeIds,
             amountInWeth: candidate.trial.amountInWeth,
             profitToken: ADDR.WETH,
@@ -2223,6 +2266,7 @@ export class VictimOverlayEvaluator {
           victimTxHash: tx.hash,
           targetBlock,
           replacementUuid,
+          ...waveOriginMeta,
           edgeIds: candidate.trial.edgeIds,
           amountInWeth: candidate.trial.amountInWeth,
           profitToken,

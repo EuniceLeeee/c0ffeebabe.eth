@@ -69,11 +69,112 @@ export interface BackrunVictimRuntimeOptions {
   readonly log?: (line: string) => void;
 }
 
+export interface PinnedOwnerHeadState {
+  readonly headHash: string;
+  readonly balanceWei: bigint;
+  readonly nonce: number;
+}
+
+export interface PinnedOwnerStateReader {
+  read(pinnedHeadHash?: string): Promise<PinnedOwnerHeadState>;
+  latestCachedBalanceWei(): bigint | null;
+}
+
+/**
+ * Deduplicates concurrent in-flight `eth_getBalance` + `eth_getTransactionCount` queries per
+ * `(ownerAddress, headHash)` and freezes the returned snapshot so parallel waves / A+B buckets
+ * pin the exact same nonce and balance for a given canonical parent block hash.
+ */
+export function createPinnedOwnerStateReader(input: {
+  readonly provider: Pick<ethers.JsonRpcProvider, "send">;
+  readonly ownerAddress: string;
+  readonly getCurrentHead: () => BackrunBlockHeader | undefined;
+  readonly maxCachedHeads?: number;
+}): PinnedOwnerStateReader {
+  const ownerLower = input.ownerAddress.toLowerCase();
+  const maxCached = Math.max(2, input.maxCachedHeads ?? 8);
+  const cacheByHash = new Map<string, PinnedOwnerHeadState>();
+  const inFlightByTag = new Map<string, Promise<PinnedOwnerHeadState>>();
+  let latestBalanceWei: bigint | null = null;
+
+  return {
+    latestCachedBalanceWei: () => latestBalanceWei,
+    async read(pinnedHeadHash?: string): Promise<PinnedOwnerHeadState> {
+      const normalizedPin =
+        pinnedHeadHash && /^0x[0-9a-fA-F]{64}$/.test(pinnedHeadHash)
+          ? pinnedHeadHash.toLowerCase()
+          : undefined;
+      const head = input.getCurrentHead();
+      const targetHash = normalizedPin ?? (head ? head.hash.toLowerCase() : undefined);
+      if (targetHash) {
+        const hit = cacheByHash.get(targetHash);
+        if (hit) return hit;
+      }
+      const rpcTag = targetHash ?? "latest";
+      const existing = inFlightByTag.get(rpcTag);
+      if (existing) return existing;
+
+      const task = Promise.all([
+        input.provider.send("eth_getBalance", [ownerLower, rpcTag]),
+        input.provider.send("eth_getTransactionCount", [ownerLower, rpcTag]),
+      ])
+        .then(([balance, nonce]) => {
+          const snap: PinnedOwnerHeadState = Object.freeze({
+            headHash: targetHash ?? "",
+            balanceWei: BigInt(balance),
+            nonce: Number(BigInt(nonce)),
+          });
+          latestBalanceWei = snap.balanceWei;
+          if (targetHash) {
+            cacheByHash.set(targetHash, snap);
+            while (cacheByHash.size > maxCached) {
+              const oldest = cacheByHash.keys().next().value;
+              if (oldest === undefined) break;
+              cacheByHash.delete(oldest);
+            }
+          }
+          return snap;
+        })
+        .finally(() => {
+          inFlightByTag.delete(rpcTag);
+        });
+
+      inFlightByTag.set(rpcTag, task);
+      return task;
+    },
+  };
+}
+
+export interface BackrunHeadTimeline {
+  readonly observedHeadNumber: number | null;
+  readonly observedHeadHash: string | null;
+  readonly pricedHeadNumber: number | null;
+  readonly pricedHeadHash: string | null;
+  readonly graphSourceBlock: number;
+  readonly graphSourceHash: string;
+  readonly graphGeneration: number;
+  readonly lastHeaderWaitMs: number;
+}
+
 export interface BackrunVictimRuntime {
   readonly graph: BackrunOverlayGraph;
   readonly rpc: BackrunRpcTransport;
   /** Latest head whose complete pricing the overlay reflects. */
   currentHead(): BackrunBlockHeader | undefined;
+  /** Timeline diagnostic snapshot separating observed head, priced head, and graph generation. */
+  timeline(): BackrunHeadTimeline;
+  /** Subscribes to canonical head + pricing publication transitions (including same-height reorgs). */
+  onHeadResolved(
+    listener: (
+      head: BackrunBlockHeader,
+      meta: {
+        readonly sourceBlock: number;
+        readonly sourceBlockHash: string;
+        readonly generation: number;
+        readonly headerWaitMs: number;
+      },
+    ) => void,
+  ): () => void;
   /** Wait until the overlay reflects a complete pricing publication. */
   ready(): Promise<BackrunBlockHeader>;
   /** Resolves once the in-flight authority refresh and endpoint prewarm (if any) have finished. */
@@ -296,12 +397,40 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
   let pricingSeq = 0;
   let stopped = false;
   let pricingApplyInFlight: Promise<void> | undefined;
+  let lastObservedHeader: BackrunBlockHeader | undefined;
+  let lastHeaderWaitMs = 0;
+  const headListeners = new Set<
+    (
+      resolvedHead: BackrunBlockHeader,
+      meta: {
+        readonly sourceBlock: number;
+        readonly sourceBlockHash: string;
+        readonly generation: number;
+        readonly headerWaitMs: number;
+      },
+    ) => void
+  >();
 
-  const resolveHead = (resolvedHead: BackrunBlockHeader): void => {
+  const resolveHead = (resolvedHead: BackrunBlockHeader, waitMs = 0): void => {
     head = resolvedHead;
+    lastObservedHeader = resolvedHead;
+    lastHeaderWaitMs = Math.max(0, Math.round(waitMs * 100) / 100);
     const waiters = headWaiters;
     headWaiters = [];
     for (const w of waiters) w(resolvedHead);
+    const meta = {
+      sourceBlock: graph.currentSourceBlock,
+      sourceBlockHash: graph.currentSourceBlockHash,
+      generation: graph.currentSourceGeneration,
+      headerWaitMs: lastHeaderWaitMs,
+    };
+    for (const listener of [...headListeners]) {
+      try {
+        listener(resolvedHead, meta);
+      } catch {
+        // Isolate subscriber exceptions from the pricing publication path.
+      }
+    }
   };
 
   const applyPricingSnapshot = (snapshot: BlockScanStateSnapshot): void => {
@@ -380,14 +509,15 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     // Always apply the pricing publication immediately; never drop or delay a block's graph update.
     applyPricingSnapshot(snapshot);
     if (inlineHeader) {
-      resolveHead(inlineHeader);
+      resolveHead(inlineHeader, 0);
       return;
     }
     head = undefined;
+    const waitStartedAt = performance.now();
     const p = fetchBackrunHeaderWithRetry(snapshot.sourceBlock, snapshot.sourceBlockHash, seq)
       .then((h) => {
         if (stopped || seq !== pricingSeq) return;
-        resolveHead(h);
+        resolveHead(h, performance.now() - waitStartedAt);
       })
       .catch((error) => {
         if (stopped || seq !== pricingSeq) return;
@@ -503,6 +633,22 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     graph,
     rpc,
     currentHead: () => head,
+    timeline: () => ({
+      observedHeadNumber: lastObservedHeader?.number ?? null,
+      observedHeadHash: lastObservedHeader?.hash ?? null,
+      pricedHeadNumber: head?.number ?? null,
+      pricedHeadHash: head?.hash ?? null,
+      graphSourceBlock: graph.currentSourceBlock,
+      graphSourceHash: graph.currentSourceBlockHash,
+      graphGeneration: graph.currentSourceGeneration,
+      lastHeaderWaitMs,
+    }),
+    onHeadResolved: (listener) => {
+      headListeners.add(listener);
+      return () => {
+        headListeners.delete(listener);
+      };
+    },
     ready: async () => {
       if (head && graph.ready) return head;
       return new Promise((resolve) => headWaiters.push(resolve));

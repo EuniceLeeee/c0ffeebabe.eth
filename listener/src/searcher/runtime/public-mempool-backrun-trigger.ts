@@ -31,7 +31,11 @@ import {
   PublicMempoolWsCollector,
   serializeBackrunTxToRawHex,
 } from "../orderflow/public-mempool-source.js";
-import { createBackrunVictimRuntime, type BackrunVictimRuntime } from "./backrun-victim-runtime.js";
+import {
+  createBackrunVictimRuntime,
+  createPinnedOwnerStateReader,
+  type BackrunVictimRuntime,
+} from "./backrun-victim-runtime.js";
 import type { assembleLiveBlockScanRuntime } from "./live-blockscan-runtime.js";
 import {
   startBuilderStateStreamTrigger,
@@ -217,7 +221,17 @@ export async function routeBackrunWaveBySource(input: {
     if (!input.builderExecutor) {
       throw new Error("Public mempool wave produced without builder executor");
     }
+    if (
+      input.wave.chainedPriorNonce !== undefined ||
+      (input.wave.prefixTxCount !== undefined && input.wave.prefixTxCount !== 1) ||
+      (input.wave.victimSource !== undefined && input.wave.victimSource !== "public-mempool")
+    ) {
+      return;
+    }
     const rawTx = input.tx.rawSignedTx ?? serializeBackrunTxToRawHex(input.tx) ?? undefined;
+    if (!rawTx) {
+      return;
+    }
     await input.builderExecutor.submitEvaluatedWave(input.wave, rawTx);
     return;
   }
@@ -358,8 +372,12 @@ export async function startPublicMempoolBackrunTrigger(input: {
       })
     : undefined;
 
-  let ownerSnapshot: { hash: string; balanceWei: bigint; nonce: number } | undefined;
   let victimRuntime: BackrunVictimRuntime | undefined;
+  const ownerStateReader = createPinnedOwnerStateReader({
+    provider: input.provider,
+    ownerAddress,
+    getCurrentHead: () => victimRuntime?.currentHead(),
+  });
 
   const publicCollector = new PublicMempoolWsCollector({
     wsUrl: settings.wsUrl,
@@ -403,18 +421,6 @@ export async function startPublicMempoolBackrunTrigger(input: {
         },
       })
     : undefined;
-  const ownerState = async (): Promise<{ balanceWei: bigint; nonce: number }> => {
-    const head = victimRuntime?.currentHead();
-    const tag = head?.hash ?? "latest";
-    if (ownerSnapshot && head && ownerSnapshot.hash === head.hash) return ownerSnapshot;
-    const [balance, nonce] = await Promise.all([
-      input.provider.send("eth_getBalance", [ownerAddress, tag]),
-      input.provider.send("eth_getTransactionCount", [ownerAddress, tag]),
-    ]);
-    const snap = { hash: head?.hash ?? "", balanceWei: BigInt(balance), nonce: Number(BigInt(nonce)) };
-    ownerSnapshot = snap;
-    return snap;
-  };
 
   const profitMode = resolveProfitMode(env.SEARCHER_BLOCKSCAN_PROFIT_MODE ?? env.SEARCHER_PROFIT_MODE);
   const resolveEdgeForStandingGuard = (id: string) => {
@@ -445,8 +451,9 @@ export async function startPublicMempoolBackrunTrigger(input: {
       ? { creditLiveMarkerPath: env.SEARCHER_CREDIT_LIVE_MARKER_PATH }
       : {}),
     resolveEdgeForStandingGuard,
-    getOwnerBalanceWei: async () => (await ownerState()).balanceWei,
-    getOwnerNonce: async () => (await ownerState()).nonce,
+    getCurrentHead: () => victimRuntime?.currentHead(),
+    getOwnerBalanceWei: async (_addr, headHash) => (await ownerStateReader.read(headHash)).balanceWei,
+    getOwnerNonce: async (_addr, headHash) => (await ownerStateReader.read(headHash)).nonce,
     onLog: (level, msg) => {
       const line = `[searcher/builder-channel] ${safe(msg)}`;
       if (level === "error") console.error(line);
@@ -475,8 +482,9 @@ export async function startPublicMempoolBackrunTrigger(input: {
           ? { creditLiveMarkerPath: env.SEARCHER_CREDIT_LIVE_MARKER_PATH }
           : {}),
         resolveEdgeForStandingGuard,
-        getOwnerBalanceWei: async () => (await ownerState()).balanceWei,
-        getOwnerNonce: async () => (await ownerState()).nonce,
+        getCurrentHead: () => victimRuntime?.currentHead(),
+        getOwnerBalanceWei: async (_addr, headHash) => (await ownerStateReader.read(headHash)).balanceWei,
+        getOwnerNonce: async (_addr, headHash) => (await ownerStateReader.read(headHash)).nonce,
         onLog: (level, msg) => {
           const line = `[searcher/backrun-channel] ${safe(msg)}`;
           if (level === "error") console.error(line);
@@ -500,8 +508,14 @@ export async function startPublicMempoolBackrunTrigger(input: {
         (mevCollector?.isKnownBlockRevert(blockNumber, tx) ?? false)
       );
     },
-    getPendingSenderTx(from, nonce) {
-      return publicCollector.getPendingSenderTx(from, nonce) ?? mevCollector?.getPendingSenderTx(from, nonce);
+    getPendingSenderTx(from, nonce, source) {
+      if (source === "public-mempool") {
+        return publicCollector.getPendingSenderTx(from, nonce);
+      }
+      if (source === "mev-blocker") {
+        return mevCollector?.getPendingSenderTx(from, nonce);
+      }
+      return undefined;
     },
   };
 
@@ -518,7 +532,7 @@ export async function startPublicMempoolBackrunTrigger(input: {
     ...(env.SEARCHER_BACKRUN_EVAL_BUDGET_MS
       ? { evalBudgetMs: positiveInt(env.SEARCHER_BACKRUN_EVAL_BUDGET_MS, 450) }
       : {}),
-    getOwnerAvailableEthWei: () => ownerSnapshot?.balanceWei ?? null,
+    getOwnerAvailableEthWei: () => ownerStateReader.latestCachedBalanceWei(),
     log,
   });
 
@@ -530,6 +544,7 @@ export async function startPublicMempoolBackrunTrigger(input: {
   let queueDroppedOldest = 0;
   let stopped = false;
   let lastHeadNumber = -1;
+  let lastHeadHash = "";
 
   const drain = (): void => {
     while (!stopped && active < settings.concurrency && queue.length > 0) {
@@ -593,14 +608,23 @@ export async function startPublicMempoolBackrunTrigger(input: {
   publicCollector.onPendingTx(enqueueTx);
   mevCollector?.onPendingTx(enqueueTx);
 
+  const onCanonicalHeadTransition = (headNumber: number, headHash: string): void => {
+    const hashLower = headHash.toLowerCase();
+    if (headNumber === lastHeadNumber && hashLower === lastHeadHash) return;
+    lastHeadNumber = headNumber;
+    lastHeadHash = hashLower;
+    void builderExecutor.cancelExpiredBundles(headNumber, hashLower).catch(() => {});
+    if (mevExecutor) {
+      void mevExecutor.cancelExpiredBundles(headNumber, hashLower).catch(() => {});
+    }
+  };
+  const unsubscribeHeadResolved = victimRuntime.onHeadResolved((head) => {
+    onCanonicalHeadTransition(head.number, head.hash);
+  });
   const headTimer = setInterval(() => {
     const head = victimRuntime?.currentHead();
-    if (!head || head.number === lastHeadNumber) return;
-    lastHeadNumber = head.number;
-    void builderExecutor.cancelExpiredBundles(head.number + 1).catch(() => {});
-    if (mevExecutor) {
-      void mevExecutor.cancelExpiredBundles(head.number + 1).catch(() => {});
-    }
+    if (!head) return;
+    onCanonicalHeadTransition(head.number, head.hash);
   }, 500);
   headTimer.unref?.();
 
@@ -707,6 +731,7 @@ export async function startPublicMempoolBackrunTrigger(input: {
     stateStreamHandle = await startBuilderStateStreamTrigger({
       ...input,
       sharedVictimRuntime: victimRuntime,
+      sharedOwnerStateReader: ownerStateReader,
     });
   }
 
@@ -720,6 +745,7 @@ export async function startPublicMempoolBackrunTrigger(input: {
       if (stopped) return;
       stopped = true;
       await stateStreamHandle?.stop().catch(() => {});
+      unsubscribeHeadResolved();
       unsubscribeCanonicalLogs();
       unsubscribeOrderflowHead?.();
       clearInterval(headTimer);

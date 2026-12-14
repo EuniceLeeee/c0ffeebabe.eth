@@ -27,7 +27,12 @@ import {
   type BuilderStateStreamSnapshot,
   type BuilderStateStreamWebSocketLike,
 } from "../orderflow/builder-state-stream-source.js";
-import { createBackrunVictimRuntime, type BackrunVictimRuntime } from "./backrun-victim-runtime.js";
+import {
+  createBackrunVictimRuntime,
+  createPinnedOwnerStateReader,
+  type BackrunVictimRuntime,
+  type PinnedOwnerStateReader,
+} from "./backrun-victim-runtime.js";
 import type { assembleLiveBlockScanRuntime } from "./live-blockscan-runtime.js";
 import type { MevBlockerBackrunTrigger } from "./mev-blocker-backrun-trigger.js";
 
@@ -245,7 +250,11 @@ export class LatestWinsStateStreamRunner {
             onWaveReady: async (wave) => {
               if (this.stopped) return;
               const liveHead = this.opts.victimRuntime.currentHead();
-              if (liveHead && liveHead.number !== head.number) {
+              if (
+                !liveHead ||
+                liveHead.number !== head.number ||
+                liveHead.hash.toLowerCase() !== head.hash.toLowerCase()
+              ) {
                 this.staleBlockPostEvalDropped++;
                 return;
               }
@@ -293,6 +302,8 @@ export async function startBuilderStateStreamTrigger(input: {
   readonly evidence?: BuilderEvidenceSink;
   /** Optional shared BackrunVictimRuntime when composed with mev-blocker / public-mempool in one process. */
   readonly sharedVictimRuntime?: BackrunVictimRuntime;
+  /** Optional shared PinnedOwnerStateReader when composed in one process. */
+  readonly sharedOwnerStateReader?: PinnedOwnerStateReader;
   readonly webSocketFactory?: (url: string) => BuilderStateStreamWebSocketLike;
 }): Promise<MevBlockerBackrunTrigger> {
   const { env } = input;
@@ -321,22 +332,15 @@ export async function startBuilderStateStreamTrigger(input: {
   const ownerAddress = input.ownerAddress.toLowerCase();
   const executorAddress = input.executorAddress.toLowerCase();
 
-  let ownerSnapshot: { hash: string; balanceWei: bigint; nonce: number } | undefined;
   let victimRuntime: BackrunVictimRuntime | undefined = input.sharedVictimRuntime;
   const ownsVictimRuntime = !input.sharedVictimRuntime;
-
-  const ownerState = async (): Promise<{ balanceWei: bigint; nonce: number }> => {
-    const head = victimRuntime?.currentHead();
-    const tag = head?.hash ?? "latest";
-    if (ownerSnapshot && head && ownerSnapshot.hash === head.hash) return ownerSnapshot;
-    const [balance, nonce] = await Promise.all([
-      input.provider.send("eth_getBalance", [ownerAddress, tag]),
-      input.provider.send("eth_getTransactionCount", [ownerAddress, tag]),
-    ]);
-    const snap = { hash: head?.hash ?? "", balanceWei: BigInt(balance), nonce: Number(BigInt(nonce)) };
-    ownerSnapshot = snap;
-    return snap;
-  };
+  const ownerStateReader =
+    input.sharedOwnerStateReader ??
+    createPinnedOwnerStateReader({
+      provider: input.provider,
+      ownerAddress,
+      getCurrentHead: () => victimRuntime?.currentHead(),
+    });
 
   const profitMode = resolveProfitMode(env.SEARCHER_BLOCKSCAN_PROFIT_MODE ?? env.SEARCHER_PROFIT_MODE);
   const resolveEdgeForStandingGuard = (id: string) => {
@@ -361,7 +365,7 @@ export async function startBuilderStateStreamTrigger(input: {
       minNetProfitWei: settings.minNetProfitWei,
       ...(env.SEARCHER_BACKRUN_BRIBE_BPS ? { bribeBps: positiveInt(env.SEARCHER_BACKRUN_BRIBE_BPS, 9500) } : {}),
       evalBudgetMs: settings.evalTimeoutMs,
-      getOwnerAvailableEthWei: () => ownerSnapshot?.balanceWei ?? null,
+      getOwnerAvailableEthWei: () => ownerStateReader.latestCachedBalanceWei(),
       log,
     });
   }
@@ -385,8 +389,9 @@ export async function startBuilderStateStreamTrigger(input: {
       ? { creditLiveMarkerPath: env.SEARCHER_CREDIT_LIVE_MARKER_PATH }
       : {}),
     resolveEdgeForStandingGuard,
-    getOwnerBalanceWei: async () => (await ownerState()).balanceWei,
-    getOwnerNonce: async () => (await ownerState()).nonce,
+    getCurrentHead: () => victimRuntime?.currentHead(),
+    getOwnerBalanceWei: async (_addr, headHash) => (await ownerStateReader.read(headHash)).balanceWei,
+    getOwnerNonce: async (_addr, headHash) => (await ownerStateReader.read(headHash)).nonce,
     onLog: (level, msg) => {
       const line = `[searcher/state-stream-channel] ${safe(msg)}`;
       if (level === "error") console.error(line);
@@ -463,11 +468,31 @@ export async function startBuilderStateStreamTrigger(input: {
   }
 
   let stopped = false;
+  let lastHeadNumber = -1;
+  let lastHeadHash = "";
+  const onCanonicalHeadTransition = (headNumber: number, headHash: string): void => {
+    const hashLower = headHash.toLowerCase();
+    if (headNumber === lastHeadNumber && hashLower === lastHeadHash) return;
+    lastHeadNumber = headNumber;
+    lastHeadHash = hashLower;
+    void builderExecutor.cancelExpiredBundles(headNumber, hashLower).catch(() => {});
+  };
+  const unsubscribeHeadResolved = victimRuntime.onHeadResolved((head) => {
+    onCanonicalHeadTransition(head.number, head.hash);
+  });
+  const headTimer = setInterval(() => {
+    const head = victimRuntime?.currentHead();
+    if (!head) return;
+    onCanonicalHeadTransition(head.number, head.hash);
+  }, 500);
+  headTimer.unref?.();
+
   const metrics = (): Record<string, unknown> => ({
     mode: "builder-state-stream",
     effectiveDryRun,
     head: victimRuntime?.currentHead()?.number ?? null,
     overlayBlock: victimRuntime?.graph.currentSourceBlock ?? null,
+    timeline: victimRuntime?.timeline() ?? null,
     quoted: victimRuntime?.graph.quotedEdgeCount ?? 0,
     stream: streamSource.metrics(),
     runner: runner.metrics(),
@@ -492,6 +517,8 @@ export async function startBuilderStateStreamTrigger(input: {
     async stop() {
       if (stopped) return;
       stopped = true;
+      unsubscribeHeadResolved();
+      clearInterval(headTimer);
       clearInterval(statsTimer);
       unsubscribeStream();
       runner.stop();

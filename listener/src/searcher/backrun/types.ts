@@ -108,6 +108,11 @@ export interface BackrunBundleSubmissionRequest {
   readonly signedBackrunRawTx: string;
   readonly targetBlock: number;
   readonly replacementUuid: string;
+  readonly parentBlockHash?: string;
+  readonly originHeadNumber?: number;
+  readonly victimSource?: BackrunPendingTxEvent["source"] | "builder-state-stream";
+  readonly prefixTxCount?: number;
+  readonly chainedPriorNonce?: bigint;
   readonly expectedGrossProfitWeth: bigint;
   readonly expectedBaseGasCostWei: bigint;
   readonly coinbaseBidWei: bigint;
@@ -142,7 +147,11 @@ export interface BackrunCollector {
   onPendingTx(handler: (tx: BackrunPendingTxEvent) => void): () => void;
   recordBlockRevert?(blockNumber: number, tx: Pick<BackrunPendingTxEvent, "to" | "data">): void;
   isKnownBlockRevert?(blockNumber: number, tx: Pick<BackrunPendingTxEvent, "to" | "data">): boolean;
-  getPendingSenderTx?(from: string, nonce: bigint): BackrunPendingTxEvent | undefined;
+  getPendingSenderTx?(
+    from: string,
+    nonce: bigint,
+    source?: BackrunPendingTxEvent["source"],
+  ): BackrunPendingTxEvent | undefined;
 }
 
 export interface BackrunBundleExecutor {

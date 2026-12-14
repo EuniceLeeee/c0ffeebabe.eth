@@ -14,7 +14,11 @@ import {
 import type { BackrunPendingTxEvent } from "../backrun/types.js";
 import { scrubBackrunSecrets } from "../backrun/types.js";
 import type { BackrunEvaluationOutcome } from "../backrun/victim-evaluator.js";
-import { createBackrunVictimRuntime, type BackrunVictimRuntime } from "./backrun-victim-runtime.js";
+import {
+  createBackrunVictimRuntime,
+  createPinnedOwnerStateReader,
+  type BackrunVictimRuntime,
+} from "./backrun-victim-runtime.js";
 import type { assembleLiveBlockScanRuntime } from "./live-blockscan-runtime.js";
 
 type LiveBlockScanRuntime = Awaited<ReturnType<typeof assembleLiveBlockScanRuntime>>;
@@ -96,8 +100,12 @@ export async function startMevBlockerBackrunTrigger(input: {
       })
     : undefined;
 
-  let ownerSnapshot: { hash: string; balanceWei: bigint; nonce: number } | undefined;
   let victimRuntime: BackrunVictimRuntime | undefined;
+  const ownerStateReader = createPinnedOwnerStateReader({
+    provider: input.provider,
+    ownerAddress,
+    getCurrentHead: () => victimRuntime?.currentHead(),
+  });
 
   const collector = new MevBlockerWsCollector({
     ...(env.MEV_BLOCKER_WS_URL ? { wsUrl: env.MEV_BLOCKER_WS_URL } : {}),
@@ -117,18 +125,6 @@ export async function startMevBlockerBackrunTrigger(input: {
       else console.log(line);
     },
   });
-  const ownerState = async (): Promise<{ balanceWei: bigint; nonce: number }> => {
-    const head = victimRuntime?.currentHead();
-    const tag = head?.hash ?? "latest";
-    if (ownerSnapshot && head && ownerSnapshot.hash === head.hash) return ownerSnapshot;
-    const [balance, nonce] = await Promise.all([
-      input.provider.send("eth_getBalance", [ownerAddress, tag]),
-      input.provider.send("eth_getTransactionCount", [ownerAddress, tag]),
-    ]);
-    const snap = { hash: head?.hash ?? "", balanceWei: BigInt(balance), nonce: Number(BigInt(nonce)) };
-    ownerSnapshot = snap;
-    return snap;
-  };
 
   const profitMode = resolveProfitMode(env.SEARCHER_BLOCKSCAN_PROFIT_MODE ?? env.SEARCHER_PROFIT_MODE);
   const executor = new MevBlockerExecutor({
@@ -159,8 +155,9 @@ export async function startMevBlockerBackrunTrigger(input: {
           }
         : { leavesStandingPosition: true };
     },
-    getOwnerBalanceWei: async () => (await ownerState()).balanceWei,
-    getOwnerNonce: async () => (await ownerState()).nonce,
+    getCurrentHead: () => victimRuntime?.currentHead(),
+    getOwnerBalanceWei: async (_addr, headHash) => (await ownerStateReader.read(headHash)).balanceWei,
+    getOwnerNonce: async (_addr, headHash) => (await ownerStateReader.read(headHash)).nonce,
     onLog: (level, msg) => {
       const line = `[searcher/backrun-channel] ${safe(msg)}`;
       if (level === "error") console.error(line);
@@ -182,7 +179,7 @@ export async function startMevBlockerBackrunTrigger(input: {
     ...(env.SEARCHER_BACKRUN_EVAL_BUDGET_MS
       ? { evalBudgetMs: positiveInt(env.SEARCHER_BACKRUN_EVAL_BUDGET_MS, 450) }
       : {}),
-    getOwnerAvailableEthWei: () => ownerSnapshot?.balanceWei ?? null,
+    getOwnerAvailableEthWei: () => ownerStateReader.latestCachedBalanceWei(),
     onWaveReady: async (wave) => {
       await executor.submitEvaluatedWave(wave);
     },
@@ -196,6 +193,7 @@ export async function startMevBlockerBackrunTrigger(input: {
   let dropped = 0;
   let stopped = false;
   let lastHeadNumber = -1;
+  let lastHeadHash = "";
 
   const drain = (): void => {
     while (!stopped && active < concurrency && queue.length > 0) {
@@ -239,11 +237,20 @@ export async function startMevBlockerBackrunTrigger(input: {
     drain();
   });
 
+  const onCanonicalHeadTransition = (headNumber: number, headHash: string): void => {
+    const hashLower = headHash.toLowerCase();
+    if (headNumber === lastHeadNumber && hashLower === lastHeadHash) return;
+    lastHeadNumber = headNumber;
+    lastHeadHash = hashLower;
+    void executor.cancelExpiredBundles(headNumber, hashLower).catch(() => {});
+  };
+  const unsubscribeHeadResolved = victimRuntime.onHeadResolved((head) => {
+    onCanonicalHeadTransition(head.number, head.hash);
+  });
   const headTimer = setInterval(() => {
     const head = victimRuntime?.currentHead();
-    if (!head || head.number === lastHeadNumber) return;
-    lastHeadNumber = head.number;
-    void executor.cancelExpiredBundles(head.number + 1).catch(() => {});
+    if (!head) return;
+    onCanonicalHeadTransition(head.number, head.hash);
   }, 500);
   headTimer.unref?.();
 
@@ -329,6 +336,7 @@ export async function startMevBlockerBackrunTrigger(input: {
     async stop() {
       if (stopped) return;
       stopped = true;
+      unsubscribeHeadResolved();
       unsubscribeOrderflowHead?.();
       clearInterval(headTimer);
       clearInterval(statsTimer);

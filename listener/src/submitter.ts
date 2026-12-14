@@ -39,17 +39,18 @@ export interface BuilderEndpoint {
   readonly url: string;
   readonly endpointId?: string;
   readonly authSigner: boolean; // needs X-Flashbots-Signature
+  readonly supportsCancel?: boolean; // accepts eth_cancelBundle({ replacementUuid })
 }
 
 export const DEFAULT_BUILDER_ENDPOINTS: readonly BuilderEndpoint[] = Object.freeze([
-  Object.freeze({ name: "flashbots", url: "https://relay.flashbots.net", authSigner: true }),
-  Object.freeze({ name: "titan", url: "https://us.rpc.titanbuilder.xyz", endpointId: "titan-us", authSigner: false }),
-  Object.freeze({ name: "beaverbuild", url: "https://rpc.beaverbuild.org", authSigner: false }),
-  Object.freeze({ name: "bombora", url: "https://rpc.bombora.build", authSigner: false }),
-  Object.freeze({ name: "bobthebuilder", url: "https://rpc.bobthebuilder.xyz", authSigner: false }),
-  Object.freeze({ name: "buildernet", url: "https://rpc.buildernet.org", authSigner: true }),
-  Object.freeze({ name: "quasar", url: "https://rpc.quasar.win", authSigner: false }),
-  Object.freeze({ name: "eureka", url: "https://rpc.eurekabuilder.xyz", authSigner: false }),
+  Object.freeze({ name: "flashbots", url: "https://relay.flashbots.net", authSigner: true, supportsCancel: true }),
+  Object.freeze({ name: "titan", url: "https://us.rpc.titanbuilder.xyz", endpointId: "titan-us", authSigner: false, supportsCancel: true }),
+  Object.freeze({ name: "beaverbuild", url: "https://rpc.beaverbuild.org", authSigner: false, supportsCancel: true }),
+  Object.freeze({ name: "bombora", url: "https://rpc.bombora.build", authSigner: false, supportsCancel: true }),
+  Object.freeze({ name: "bobthebuilder", url: "https://rpc.bobthebuilder.xyz", authSigner: false, supportsCancel: false }),
+  Object.freeze({ name: "buildernet", url: "https://rpc.buildernet.org", authSigner: true, supportsCancel: true }),
+  Object.freeze({ name: "quasar", url: "https://rpc.quasar.win", authSigner: false, supportsCancel: false }),
+  Object.freeze({ name: "eureka", url: "https://rpc.eurekabuilder.xyz", authSigner: false, supportsCancel: false }),
 ]);
 
 /** Default PropAMM-capable builder subset for 1-tx atomic `builder-state-stream` bundles. */
