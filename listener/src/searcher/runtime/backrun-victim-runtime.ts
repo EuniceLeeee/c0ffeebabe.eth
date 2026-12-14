@@ -11,6 +11,7 @@ import {
   type BackrunBlockHeader,
   type BackrunCollector,
   type BackrunPendingTxEvent,
+  type BackrunPostVictimEdgeQuote,
 } from "../backrun/types.js";
 import {
   createHttpBackrunRpcTransport,
@@ -18,12 +19,18 @@ import {
   type BackrunEvaluatedWave,
   type BackrunEvaluationReport,
   type BackrunRpcTransport,
+  type Round2ProbeMeasurement,
 } from "../backrun/victim-evaluator.js";
 import { classifyVictimLogs } from "../backrun/victim-touch.js";
+import type {
+  BuilderStateStreamKeepaliveEvent,
+  BuilderStateStreamSnapshot,
+} from "../orderflow/builder-state-stream-source.js";
 import { PinnedRethQuoteBackend } from "../pinned-reth-quote-backend.js";
 import type { TokenEdge } from "../planner/token-graph.js";
 import { EthSimulateV1Simulator } from "../simulator/eth-simulate-v1.js";
 import {
+  computeStateDiffDigest,
   isPrecompileOrZeroAddress,
   type SanitizedStateDiffOverrides,
 } from "../simulator/state-diff-override.js";
@@ -156,6 +163,403 @@ export interface BackrunHeadTimeline {
   readonly lastHeaderWaitMs: number;
 }
 
+export interface PropAmmPublishedOverlay {
+  readonly streamName: string;
+  readonly connectionEpoch: number;
+  readonly snapshotSeq: number;
+  readonly headNumber: number;
+  readonly headHash: string;
+  readonly targetBlock: number;
+  readonly targetSlot: number | null;
+  readonly graphGeneration: number;
+  readonly feeRecipient?: string;
+  readonly hasTrustedMetadata: boolean;
+  readonly stateDiffDigest: string;
+  readonly mergedStateDiff: SanitizedStateDiffOverrides;
+  readonly quotes: readonly BackrunPostVictimEdgeQuote[];
+  readonly quotesByEdgeId: ReadonlyMap<string, BackrunPostVictimEdgeQuote>;
+  readonly disabledEdgeIds: readonly string[];
+  /** Raw addresses touched by active PropAMM stateDiff/priced sets for victim-conflict detection. */
+  readonly dependencyAddresses: readonly string[];
+  readonly publishedAtMs: number;
+  readonly earliestExpiresAtMs: number;
+  readonly venueExpiresAtMs: Readonly<Record<string, number>>;
+}
+
+export interface PreparedPropAmmSnapshotPlan {
+  readonly status: "ready";
+  readonly scopeKey: string;
+  readonly snapshot: BuilderStateStreamSnapshot;
+  readonly head: BackrunBlockHeader;
+  readonly graphGeneration: number;
+  readonly dirtyPricedEdgeIds: readonly string[];
+  readonly dirtyStateDiffEdgeIds: readonly string[];
+  readonly preCachedQuotes: readonly BackrunPostVictimEdgeQuote[];
+  readonly disabledEdgeIds: readonly string[];
+  readonly depDigestByEdgeId: ReadonlyMap<string, string>;
+}
+
+/**
+ * Same-block incremental PropAMM R2 quote cache & immutable overlay publisher.
+ *
+ * Scoped strictly to `(streamName, connectionEpoch, headNumber, headHash, targetBlock, targetSlot,
+ * graphGeneration, feeRecipient)`. Tracks dependency digests relative to the **last actually measured**
+ * R2 probes (so intermediate frames coalesced by Latest-Wins never cause missed probes, capped edges
+ * automatically retry when probe budget frees up, unchanged venues cost 0 R2 RPCs while renewing
+ * deadlines via `applyKeepalive`, and withdrawn/failed/conflicting/capped edges are masked via
+ * `disabledEdgeIds` so stale base-graph quotes cannot leak back in).
+ */
+export class PropAmmBlockQuoteCache {
+  private currentScopeKey = "";
+  private readonly measuredByEdgeId = new Map<
+    string,
+    | { readonly depDigest: string; readonly status: "quoted"; readonly quote: BackrunPostVictimEdgeQuote }
+    | { readonly depDigest: string; readonly status: "failed" }
+  >();
+  private readonly everActiveEdgeIds = new Set<string>();
+  private publishedOverlay: PropAmmPublishedOverlay | null = null;
+
+  public cacheHits = 0;
+  public cacheDirtyProbes = 0;
+  public cacheInvalidations = 0;
+  public keepaliveRenewals = 0;
+
+  clear(): void {
+    this.currentScopeKey = "";
+    this.measuredByEdgeId.clear();
+    this.everActiveEdgeIds.clear();
+    this.publishedOverlay = null;
+  }
+
+  prepareSnapshot(input: {
+    readonly snapshot: BuilderStateStreamSnapshot;
+    readonly head: BackrunBlockHeader;
+    readonly graphGeneration: number;
+    readonly expandRelatedEdgeIds: (ids: Iterable<string>) => ReadonlySet<string>;
+    readonly resolveEdgesForAddresses: (
+      addresses: readonly string[],
+      opts?: { readonly excludeFallbackOnly?: boolean },
+    ) => { readonly edgeIds: readonly string[]; readonly skippedBlockMismatch: boolean };
+  }):
+    | PreparedPropAmmSnapshotPlan
+    | { readonly status: "block_mismatch" | "empty_cleared" } {
+    const { snapshot, head, graphGeneration } = input;
+    const headHash = head.hash.toLowerCase();
+    const expectedTargetBlock = head.number + 1;
+    if (snapshot.targetBlock !== null && snapshot.targetBlock !== expectedTargetBlock) {
+      if (snapshot.targetBlock <= head.number) {
+        this.clear();
+      }
+      return { status: "block_mismatch" };
+    }
+    const effectiveTargetBlock = snapshot.targetBlock ?? expectedTargetBlock;
+    const scopeKey = [
+      snapshot.streamName,
+      snapshot.connectionEpoch,
+      head.number,
+      headHash,
+      effectiveTargetBlock,
+      snapshot.targetSlot ?? "none",
+      graphGeneration,
+      snapshot.feeRecipient ?? "none",
+    ].join("|");
+
+    if (scopeKey !== this.currentScopeKey) {
+      this.clear();
+      this.currentScopeKey = scopeKey;
+    }
+
+    if (snapshot.activeVenueCount === 0 || snapshot.slotCount === 0) {
+      this.measuredByEdgeId.clear();
+      this.publishedOverlay = null;
+      this.cacheInvalidations++;
+      return { status: "empty_cleared" };
+    }
+
+    const disabledRaw = new Set<string>();
+    if (snapshot.withdrawnAddresses.length > 0) {
+      const wRes = input.resolveEdgesForAddresses(snapshot.withdrawnAddresses, {
+        excludeFallbackOnly: false,
+      });
+      if (wRes.skippedBlockMismatch) return { status: "block_mismatch" };
+      for (const eid of input.expandRelatedEdgeIds(wRes.edgeIds)) {
+        this.measuredByEdgeId.delete(eid);
+        disabledRaw.add(eid);
+      }
+    }
+
+    // Link each advertised pricedAddress to the stateDiff addresses of venues advertising it
+    const venueDiffAddrsByPriced = new Map<string, Set<string>>();
+    for (const v of snapshot.venues) {
+      for (const pAddr of v.pricedAddresses) {
+        let s = venueDiffAddrsByPriced.get(pAddr);
+        if (!s) venueDiffAddrsByPriced.set(pAddr, (s = new Set()));
+        for (const dAddr of v.stateDiffAddresses) s.add(dAddr);
+      }
+    }
+
+    const slotDigestByAddr = new Map<string, string>();
+    for (const [addr, slots] of Object.entries(snapshot.mergedStateDiff)) {
+      slotDigestByAddr.set(addr, computeStateDiffDigest({ [addr]: slots }));
+    }
+
+    const depAddrsByEdge = new Map<string, Set<string>>();
+    const pricedEdgeOrder: string[] = [];
+    const pricedEdgeSet = new Set<string>();
+    const diffEdgeOrder: string[] = [];
+    const activeCandidateSet = new Set<string>();
+
+    for (const pAddr of snapshot.pricedAddresses) {
+      const res = input.resolveEdgesForAddresses([pAddr], { excludeFallbackOnly: true });
+      if (res.skippedBlockMismatch) return { status: "block_mismatch" };
+      const linkedDiffs = venueDiffAddrsByPriced.get(pAddr);
+      for (const eid of res.edgeIds) {
+        activeCandidateSet.add(eid);
+        if (!pricedEdgeSet.has(eid)) {
+          pricedEdgeSet.add(eid);
+          pricedEdgeOrder.push(eid);
+        }
+        let deps = depAddrsByEdge.get(eid);
+        if (!deps) depAddrsByEdge.set(eid, (deps = new Set()));
+        if (slotDigestByAddr.has(pAddr)) deps.add(pAddr);
+        if (linkedDiffs) {
+          for (const da of linkedDiffs) {
+            if (slotDigestByAddr.has(da)) deps.add(da);
+          }
+        }
+      }
+    }
+
+    for (const dAddr of snapshot.stateDiffAddresses) {
+      const res = input.resolveEdgesForAddresses([dAddr], { excludeFallbackOnly: true });
+      if (res.skippedBlockMismatch) return { status: "block_mismatch" };
+      for (const eid of res.edgeIds) {
+        activeCandidateSet.add(eid);
+        if (!pricedEdgeSet.has(eid) && !diffEdgeOrder.includes(eid)) {
+          diffEdgeOrder.push(eid);
+        }
+        let deps = depAddrsByEdge.get(eid);
+        if (!deps) depAddrsByEdge.set(eid, (deps = new Set()));
+        if (slotDigestByAddr.has(dAddr)) deps.add(dAddr);
+      }
+    }
+
+    // Any edge previously active in this block that is no longer in the active candidate set was withdrawn/dropped
+    for (const prevId of this.everActiveEdgeIds) {
+      if (!activeCandidateSet.has(prevId)) {
+        this.measuredByEdgeId.delete(prevId);
+        disabledRaw.add(prevId);
+      }
+    }
+    for (const activeId of activeCandidateSet) {
+      this.everActiveEdgeIds.add(activeId);
+    }
+
+    const depDigestByEdgeId = new Map<string, string>();
+    const preCachedQuotes: BackrunPostVictimEdgeQuote[] = [];
+    const dirtyPricedEdgeIds: string[] = [];
+    const dirtyStateDiffEdgeIds: string[] = [];
+
+    const classifyCandidate = (eid: string, isPriced: boolean): void => {
+      if (disabledRaw.has(eid)) {
+        // If this edge is actively re-supplied by a non-conflicting venue, allow re-probe unless conflicting!
+        if (snapshot.conflictingAddresses.length > 0) {
+          const confRes = input.resolveEdgesForAddresses(snapshot.conflictingAddresses, {
+            excludeFallbackOnly: false,
+          });
+          if (input.expandRelatedEdgeIds(confRes.edgeIds).has(eid)) {
+            this.measuredByEdgeId.delete(eid);
+            return;
+          }
+        }
+        disabledRaw.delete(eid);
+      }
+      const deps = depAddrsByEdge.get(eid);
+      const depParts =
+        deps && deps.size > 0
+          ? [...deps]
+              .sort()
+              .map((a) => `${a}:${slotDigestByAddr.get(a) ?? "none"}`)
+              .join(",")
+          : `full:${snapshot.stateDiffDigest}`;
+      const depDigest = `${eid}|${snapshot.feeRecipient ?? "none"}|${depParts}`;
+      depDigestByEdgeId.set(eid, depDigest);
+
+      const prior = this.measuredByEdgeId.get(eid);
+      if (prior && prior.depDigest === depDigest) {
+        this.cacheHits++;
+        if (prior.status === "quoted") {
+          preCachedQuotes.push(prior.quote);
+        } else {
+          disabledRaw.add(eid);
+        }
+        return;
+      }
+      this.cacheDirtyProbes++;
+      if (isPriced) dirtyPricedEdgeIds.push(eid);
+      else dirtyStateDiffEdgeIds.push(eid);
+    };
+
+    for (const eid of pricedEdgeOrder) classifyCandidate(eid, true);
+    for (const eid of diffEdgeOrder) classifyCandidate(eid, false);
+
+    // Expand disabled set across reverse/sibling/shared-resource edges, minus any valid preCached or dirty candidates
+    const expandedDisabled = new Set<string>(input.expandRelatedEdgeIds(disabledRaw));
+    for (const q of preCachedQuotes) expandedDisabled.delete(q.edgeId);
+    for (const d of dirtyPricedEdgeIds) expandedDisabled.delete(d);
+    for (const d of dirtyStateDiffEdgeIds) expandedDisabled.delete(d);
+
+    return {
+      status: "ready",
+      scopeKey,
+      snapshot,
+      head,
+      graphGeneration,
+      dirtyPricedEdgeIds,
+      dirtyStateDiffEdgeIds,
+      preCachedQuotes,
+      disabledEdgeIds: [...expandedDisabled],
+      depDigestByEdgeId,
+    };
+  }
+
+  commitMeasurement(
+    plan: PreparedPropAmmSnapshotPlan,
+    measured: Round2ProbeMeasurement,
+    expandRelatedEdgeIds: (ids: Iterable<string>) => ReadonlySet<string>,
+    nowMs = Date.now(),
+  ): PropAmmPublishedOverlay | null {
+    if (plan.scopeKey !== this.currentScopeKey) {
+      return this.publishedOverlay;
+    }
+    const quoteById = new Map<string, BackrunPostVictimEdgeQuote>();
+    for (const q of measured.quotes) {
+      if (q.amountIn > 0n && q.amountOut > 0n) {
+        quoteById.set(q.edgeId, Object.freeze({ edgeId: q.edgeId, amountIn: q.amountIn, amountOut: q.amountOut }));
+      }
+    }
+
+    for (const eid of measured.attemptedEdgeIds) {
+      const depDigest = plan.depDigestByEdgeId.get(eid);
+      if (!depDigest) continue;
+      const q = quoteById.get(eid);
+      if (q) {
+        this.measuredByEdgeId.set(eid, { depDigest, status: "quoted", quote: q });
+      } else {
+        this.measuredByEdgeId.set(eid, { depDigest, status: "failed" });
+      }
+    }
+
+    const finalQuotes: BackrunPostVictimEdgeQuote[] = [];
+    const finalQuoteMap = new Map<string, BackrunPostVictimEdgeQuote>();
+    const rawDisabled = new Set<string>([
+      ...plan.disabledEdgeIds,
+      ...measured.failedEdgeIds,
+      ...measured.cappedEdgeIds,
+      ...measured.deferredEdgeIds,
+    ]);
+
+    for (const [eid, expectedDigest] of plan.depDigestByEdgeId) {
+      const entry = this.measuredByEdgeId.get(eid);
+      if (entry && entry.depDigest === expectedDigest && entry.status === "quoted") {
+        finalQuotes.push(entry.quote);
+        finalQuoteMap.set(eid, entry.quote);
+        rawDisabled.delete(eid);
+      } else {
+        rawDisabled.add(eid);
+      }
+    }
+
+    const expandedDisabled = new Set<string>(expandRelatedEdgeIds(rawDisabled));
+    for (const eid of finalQuoteMap.keys()) {
+      expandedDisabled.delete(eid);
+    }
+
+    const venueExpires: Record<string, number> = {};
+    for (const v of plan.snapshot.venues) {
+      venueExpires[v.venueKey] = v.expiresAtMs;
+    }
+    const depAddrs = [
+      ...new Set([...plan.snapshot.pricedAddresses, ...plan.snapshot.stateDiffAddresses]),
+    ].sort();
+
+    const published: PropAmmPublishedOverlay = Object.freeze({
+      streamName: plan.snapshot.streamName,
+      connectionEpoch: plan.snapshot.connectionEpoch,
+      snapshotSeq: plan.snapshot.seq,
+      headNumber: plan.head.number,
+      headHash: plan.head.hash.toLowerCase(),
+      targetBlock: plan.snapshot.targetBlock ?? plan.head.number + 1,
+      targetSlot: plan.snapshot.targetSlot,
+      graphGeneration: plan.graphGeneration,
+      ...(plan.snapshot.feeRecipient ? { feeRecipient: plan.snapshot.feeRecipient } : {}),
+      hasTrustedMetadata: plan.snapshot.hasTrustedMetadata,
+      stateDiffDigest: plan.snapshot.stateDiffDigest,
+      mergedStateDiff: plan.snapshot.mergedStateDiff,
+      quotes: Object.freeze(finalQuotes),
+      quotesByEdgeId: finalQuoteMap,
+      disabledEdgeIds: Object.freeze([...expandedDisabled].sort()),
+      dependencyAddresses: Object.freeze(depAddrs),
+      publishedAtMs: nowMs,
+      earliestExpiresAtMs: plan.snapshot.earliestExpiresAtMs,
+      venueExpiresAtMs: Object.freeze(venueExpires),
+    });
+
+    this.publishedOverlay = published;
+    return published;
+  }
+
+  applyKeepalive(ev: BuilderStateStreamKeepaliveEvent): void {
+    const cur = this.publishedOverlay;
+    if (!cur) return;
+    if (
+      cur.streamName !== ev.streamName ||
+      cur.connectionEpoch !== ev.connectionEpoch ||
+      (ev.targetBlock !== null && cur.targetBlock !== ev.targetBlock) ||
+      cur.targetSlot !== ev.targetSlot
+    ) {
+      return;
+    }
+    this.keepaliveRenewals++;
+    this.publishedOverlay = Object.freeze({
+      ...cur,
+      earliestExpiresAtMs: ev.earliestExpiresAtMs,
+      venueExpiresAtMs: ev.venueExpiresAtMs,
+    });
+  }
+
+  getFreshOverlay(
+    head: BackrunBlockHeader,
+    currentGraphGeneration: number,
+    opts?: {
+      readonly nowMs?: number;
+      readonly maxAgeMs?: number;
+      readonly requireTrustedMetadata?: boolean;
+    },
+  ): PropAmmPublishedOverlay | null {
+    const ov = this.publishedOverlay;
+    if (!ov || ov.quotes.length === 0) return null;
+    if (
+      ov.headNumber !== head.number ||
+      ov.headHash !== head.hash.toLowerCase() ||
+      ov.targetBlock !== head.number + 1 ||
+      ov.graphGeneration !== currentGraphGeneration
+    ) {
+      return null;
+    }
+    if (opts?.requireTrustedMetadata && !ov.hasTrustedMetadata) {
+      return null;
+    }
+    const now = opts?.nowMs ?? Date.now();
+    const expiry =
+      opts?.maxAgeMs !== undefined
+        ? Math.min(ov.earliestExpiresAtMs, ov.publishedAtMs + Math.max(0, opts.maxAgeMs))
+        : ov.earliestExpiresAtMs;
+    if (now >= expiry) return null;
+    return ov;
+  }
+}
+
 export interface BackrunVictimRuntime {
   readonly graph: BackrunOverlayGraph;
   readonly rpc: BackrunRpcTransport;
@@ -194,6 +598,7 @@ export interface BackrunVictimRuntime {
     readonly pricedAddresses: readonly string[];
     readonly stateDiffAddresses: readonly string[];
     readonly head: BackrunBlockHeader;
+    readonly excludeFallbackOnly?: boolean;
   }): {
     readonly pricedEdgeIds: readonly string[];
     readonly stateDiffEdgeIds: readonly string[];
@@ -207,11 +612,38 @@ export interface BackrunVictimRuntime {
     readonly stateDiff: SanitizedStateDiffOverrides;
     readonly pricedEdgeIds: readonly string[];
     readonly stateDiffEdgeIds?: readonly string[];
+    readonly preCachedQuotes?: readonly BackrunPostVictimEdgeQuote[];
+    readonly disabledOverlayEdgeIds?: readonly string[];
+    readonly blockFeeRecipient?: string;
+    readonly evalBudgetMs?: number;
+    readonly maxProbeEdges?: number;
+    readonly onRound2Measured?: (measured: Round2ProbeMeasurement) => void;
+    readonly onWaveReady?: (wave: BackrunEvaluatedWave) => Promise<void> | void;
+    readonly signal?: AbortSignal;
+  }): Promise<BackrunEvaluationReport>;
+  /** Evaluates a full `BuilderStateStreamSnapshot` using the runtime's same-block incremental R2 cache. */
+  evaluateStateStreamSnapshot(input: {
+    readonly snapshot: BuilderStateStreamSnapshot;
+    readonly head?: BackrunBlockHeader;
     readonly evalBudgetMs?: number;
     readonly maxProbeEdges?: number;
     readonly onWaveReady?: (wave: BackrunEvaluatedWave) => Promise<void> | void;
     readonly signal?: AbortSignal;
   }): Promise<BackrunEvaluationReport>;
+  /** Renews same-block PropAMM venue deadlines on 0-RPC keepalive frames. */
+  applyPropAmmKeepalive(ev: BuilderStateStreamKeepaliveEvent): void;
+  /** Clears cached PropAMM overlay state immediately (e.g. on WS disconnect or withdrawal). */
+  clearPropAmmOverlay(): void;
+  /** Read-only same-block PropAMM overlay accessor for Bucket B (returns matching fresh snapshot or null). */
+  getFreshBlockPropAmmOverlay(
+    head: BackrunBlockHeader,
+    opts?: {
+      readonly nowMs?: number;
+      readonly maxAgeMs?: number;
+      readonly requireTrustedMetadata?: boolean;
+    },
+  ): PropAmmPublishedOverlay | null;
+  readonly propAmmCache: PropAmmBlockQuoteCache;
   shutdown(): Promise<void>;
 }
 
@@ -289,6 +721,7 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
   );
 
   const graph = new BackrunOverlayGraph({ hopTokensPerStep: 0 });
+  const propAmmCache = new PropAmmBlockQuoteCache();
   let tokenEdgeById = new Map<string, TokenEdge>();
   let head: BackrunBlockHeader | undefined;
   let headWaiters: Array<(h: BackrunBlockHeader) => void> = [];
@@ -412,7 +845,11 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
   >();
 
   const resolveHead = (resolvedHead: BackrunBlockHeader, waitMs = 0): void => {
+    const changedHead = !head || head.number !== resolvedHead.number || head.hash !== resolvedHead.hash;
     head = resolvedHead;
+    if (changedHead) {
+      propAmmCache.clear();
+    }
     lastObservedHeader = resolvedHead;
     lastHeaderWaitMs = Math.max(0, Math.round(waitMs * 100) / 100);
     const waiters = headWaiters;
@@ -629,9 +1066,90 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
   });
   const defaultEvaluator = evaluatorFor();
 
+  const resolveStateStreamEdgesInternal = (input: {
+    readonly pricedAddresses: readonly string[];
+    readonly stateDiffAddresses: readonly string[];
+    readonly head: BackrunBlockHeader;
+    readonly excludeFallbackOnly?: boolean;
+  }): {
+    readonly pricedEdgeIds: readonly string[];
+    readonly stateDiffEdgeIds: readonly string[];
+    readonly skippedBlockMismatch: boolean;
+  } => {
+    if (!graph.ready || graph.currentSourceBlock !== input.head.number) {
+      return { pricedEdgeIds: [], stateDiffEdgeIds: [], skippedBlockMismatch: true };
+    }
+    const passive = root.resolveBlockTouchedStateKeys.passiveStateKeys;
+    if (!passive) {
+      return { pricedEdgeIds: [], stateDiffEdgeIds: [], skippedBlockMismatch: false };
+    }
+    const excludeFallback = input.excludeFallbackOnly !== false;
+    const wethLower = ADDR.WETH.toLowerCase();
+    const filterAddrs = (addrs: readonly string[]): string[] => {
+      const out: string[] = [];
+      const seen = new Set<string>();
+      for (const raw of addrs) {
+        const lower = raw.toLowerCase();
+        if (seen.has(lower) || lower === wethLower || isPrecompileOrZeroAddress(lower)) continue;
+        seen.add(lower);
+        out.push(lower);
+      }
+      return out;
+    };
+    const cleanPriced = filterAddrs(input.pricedAddresses);
+    const cleanDiff = filterAddrs(input.stateDiffAddresses);
+    const block = { number: input.head.number, hash: input.head.hash.toLowerCase() };
+    const isCandidateEdge = (id: string): boolean => {
+      const edge = graph.getEdge(id);
+      return edge !== undefined && edge.conversion && edge.tokenEdge.target.toLowerCase() !== wethLower;
+    };
+    const collectWithPassive = (addrs: readonly string[]): string[] => {
+      if (addrs.length === 0) return [];
+      let fallbackOnly: Set<string> | undefined;
+      const keys = passive(
+        addrs,
+        block,
+        excludeFallback
+          ? (poolObs) => {
+              if (poolObs.fallbackLegIds.length > 0) {
+                const directSet = new Set(poolObs.directLegIds);
+                for (const fid of poolObs.fallbackLegIds) {
+                  if (!directSet.has(fid)) {
+                    (fallbackOnly ??= new Set()).add(fid);
+                  }
+                }
+              }
+            }
+          : undefined,
+      );
+      const out: string[] = [];
+      for (const id of keys) {
+        if (excludeFallback && fallbackOnly?.has(id)) continue;
+        if (isCandidateEdge(id)) out.push(id);
+      }
+      return out;
+    };
+    try {
+      const pricedSet = new Set<string>(collectWithPassive(cleanPriced));
+      const diffSet = new Set<string>();
+      for (const id of collectWithPassive(cleanDiff)) {
+        if (!pricedSet.has(id)) diffSet.add(id);
+      }
+      return {
+        pricedEdgeIds: [...pricedSet],
+        stateDiffEdgeIds: [...diffSet],
+        skippedBlockMismatch: false,
+      };
+    } catch {
+      // Concurrent head/generation transition while invoking assertCanonicalSource: drop frame cleanly.
+      return { pricedEdgeIds: [], stateDiffEdgeIds: [], skippedBlockMismatch: true };
+    }
+  };
+
   return {
     graph,
     rpc,
+    propAmmCache,
     currentHead: () => head,
     timeline: () => ({
       observedHeadNumber: lastObservedHeader?.number ?? null,
@@ -676,54 +1194,7 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
       });
     },
     resolveStateStreamEdges(input) {
-      if (!graph.ready || graph.currentSourceBlock !== input.head.number) {
-        return { pricedEdgeIds: [], stateDiffEdgeIds: [], skippedBlockMismatch: true };
-      }
-      const passive = root.resolveBlockTouchedStateKeys.passiveStateKeys;
-      if (!passive) {
-        return { pricedEdgeIds: [], stateDiffEdgeIds: [], skippedBlockMismatch: false };
-      }
-      const wethLower = ADDR.WETH.toLowerCase();
-      const filterAddrs = (addrs: readonly string[]): string[] => {
-        const out: string[] = [];
-        const seen = new Set<string>();
-        for (const raw of addrs) {
-          const lower = raw.toLowerCase();
-          if (seen.has(lower) || lower === wethLower || isPrecompileOrZeroAddress(lower)) continue;
-          seen.add(lower);
-          out.push(lower);
-        }
-        return out;
-      };
-      const cleanPriced = filterAddrs(input.pricedAddresses);
-      const cleanDiff = filterAddrs(input.stateDiffAddresses);
-      const block = { number: input.head.number, hash: input.head.hash.toLowerCase() };
-      const isCandidateEdge = (id: string): boolean => {
-        const edge = graph.getEdge(id);
-        return edge !== undefined && edge.conversion && edge.tokenEdge.target.toLowerCase() !== wethLower;
-      };
-      try {
-        const pricedSet = new Set<string>();
-        if (cleanPriced.length > 0) {
-          for (const id of passive(cleanPriced, block)) {
-            if (isCandidateEdge(id)) pricedSet.add(id);
-          }
-        }
-        const diffSet = new Set<string>();
-        if (cleanDiff.length > 0) {
-          for (const id of passive(cleanDiff, block)) {
-            if (!pricedSet.has(id) && isCandidateEdge(id)) diffSet.add(id);
-          }
-        }
-        return {
-          pricedEdgeIds: [...pricedSet],
-          stateDiffEdgeIds: [...diffSet],
-          skippedBlockMismatch: false,
-        };
-      } catch {
-        // Concurrent head/generation transition while invoking assertCanonicalSource: drop frame cleanly.
-        return { pricedEdgeIds: [], stateDiffEdgeIds: [], skippedBlockMismatch: true };
-      }
+      return resolveStateStreamEdgesInternal(input);
     },
     async evaluateStateOverride(input) {
       const evalHead = input.head ?? head;
@@ -737,11 +1208,93 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
         stateDiff: input.stateDiff,
         pricedEdgeIds: input.pricedEdgeIds,
         ...(input.stateDiffEdgeIds ? { stateDiffEdgeIds: input.stateDiffEdgeIds } : {}),
+        ...(input.preCachedQuotes ? { preCachedQuotes: input.preCachedQuotes } : {}),
+        ...(input.disabledOverlayEdgeIds ? { disabledOverlayEdgeIds: input.disabledOverlayEdgeIds } : {}),
+        ...(input.blockFeeRecipient ? { blockFeeRecipient: input.blockFeeRecipient } : {}),
         ...(input.evalBudgetMs !== undefined ? { evalBudgetMs: input.evalBudgetMs } : {}),
         ...(input.maxProbeEdges !== undefined ? { maxProbeEdges: input.maxProbeEdges } : {}),
+        ...(input.onRound2Measured ? { onRound2Measured: input.onRound2Measured } : {}),
         ...(input.onWaveReady ? { onWaveReady: input.onWaveReady } : {}),
         ...(input.signal ? { signal: input.signal } : {}),
       });
+    },
+    async evaluateStateStreamSnapshot(input) {
+      const evalHead = input.head ?? head;
+      if (!evalHead) throw new Error("backrun overlay has no published head yet");
+      if (authorityRefreshInFlight && !fundingSession) await authorityRefreshInFlight;
+      const startedAt = performance.now();
+      const targetBlock = evalHead.number + 1;
+      const evalTxHash = ethers.id(
+        `state-stream:${input.snapshot.streamName}:${targetBlock}:${input.snapshot.seq}`,
+      );
+      const prepared = propAmmCache.prepareSnapshot({
+        snapshot: input.snapshot,
+        head: evalHead,
+        graphGeneration: graph.currentSourceGeneration,
+        expandRelatedEdgeIds: (ids) => graph.expandRelatedEdgeIds(ids),
+        resolveEdgesForAddresses: (addresses, opts) => {
+          const r = resolveStateStreamEdgesInternal({
+            pricedAddresses: addresses,
+            stateDiffAddresses: [],
+            head: evalHead,
+            excludeFallbackOnly: opts?.excludeFallbackOnly,
+          });
+          return { edgeIds: r.pricedEdgeIds, skippedBlockMismatch: r.skippedBlockMismatch };
+        },
+      });
+      if (prepared.status !== "ready") {
+        return {
+          victimTxHash: evalTxHash,
+          outcome: "no_impacted_pools",
+          targetBlock,
+          timingsMs: { total: performance.now() - startedAt, round1: 0 },
+        };
+      }
+      if (
+        prepared.dirtyPricedEdgeIds.length === 0 &&
+        prepared.dirtyStateDiffEdgeIds.length === 0 &&
+        prepared.preCachedQuotes.length === 0
+      ) {
+        propAmmCache.commitMeasurement(
+          prepared,
+          { quotes: [], attemptedEdgeIds: [], failedEdgeIds: [], deferredEdgeIds: [], cappedEdgeIds: [], round2Ms: 0 },
+          (ids) => graph.expandRelatedEdgeIds(ids),
+        );
+        return {
+          victimTxHash: evalTxHash,
+          outcome: "no_impacted_pools",
+          targetBlock,
+          timingsMs: { total: performance.now() - startedAt, round1: 0 },
+        };
+      }
+      const evaluator = input.evalBudgetMs !== undefined ? evaluatorFor(input.evalBudgetMs) : defaultEvaluator;
+      return evaluator.evaluateStateOverride({
+        streamName: input.snapshot.streamName,
+        snapshotSeq: input.snapshot.seq,
+        head: evalHead,
+        stateDiff: input.snapshot.mergedStateDiff,
+        pricedEdgeIds: prepared.dirtyPricedEdgeIds,
+        stateDiffEdgeIds: prepared.dirtyStateDiffEdgeIds,
+        preCachedQuotes: prepared.preCachedQuotes,
+        disabledOverlayEdgeIds: prepared.disabledEdgeIds,
+        ...(input.snapshot.feeRecipient ? { blockFeeRecipient: input.snapshot.feeRecipient } : {}),
+        ...(input.evalBudgetMs !== undefined ? { evalBudgetMs: input.evalBudgetMs } : {}),
+        ...(input.maxProbeEdges !== undefined ? { maxProbeEdges: input.maxProbeEdges } : {}),
+        onRound2Measured: (measured) => {
+          propAmmCache.commitMeasurement(prepared, measured, (ids) => graph.expandRelatedEdgeIds(ids));
+        },
+        ...(input.onWaveReady ? { onWaveReady: input.onWaveReady } : {}),
+        ...(input.signal ? { signal: input.signal } : {}),
+      });
+    },
+    applyPropAmmKeepalive(ev) {
+      propAmmCache.applyKeepalive(ev);
+    },
+    clearPropAmmOverlay() {
+      propAmmCache.clear();
+    },
+    getFreshBlockPropAmmOverlay(queryHead, opts) {
+      return propAmmCache.getFreshOverlay(queryHead, graph.currentSourceGeneration, opts);
     },
     async shutdown() {
       stopped = true;

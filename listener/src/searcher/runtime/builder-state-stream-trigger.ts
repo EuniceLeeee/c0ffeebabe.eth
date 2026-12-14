@@ -48,6 +48,7 @@ export interface BuilderStateStreamTriggerEnvSettings {
   readonly minNetProfitWei: bigint;
   readonly minBidStepBps: number;
   readonly minBidStepWei: bigint;
+  readonly feeRecipient?: string | null;
   readonly shadowLogPath: string;
 }
 
@@ -88,6 +89,13 @@ export function parseBuilderStateStreamTriggerEnv(input: {
   const minNetProfitWei = positiveBigInt(env.SEARCHER_BACKRUN_MIN_NET_WEI, 1_000_000_000_000n);
   const minBidStepBps = nonNegativeInt(env.SEARCHER_STATE_STREAM_MIN_BID_STEP_BPS, 500);
   const minBidStepWei = positiveBigInt(env.SEARCHER_STATE_STREAM_MIN_BID_STEP_WEI, 5_000_000_000_000n);
+  const feeRecipientRaw = env.SEARCHER_STATE_STREAM_FEE_RECIPIENT?.trim();
+  const feeRecipient =
+    feeRecipientRaw === undefined || feeRecipientRaw === ""
+      ? undefined
+      : /^(?:none|off|0|false)$/i.test(feeRecipientRaw)
+        ? null
+        : feeRecipientRaw.toLowerCase();
 
   const cwd = input.cwd ?? process.cwd();
   const explicitShadow = env.SEARCHER_STATE_STREAM_SHADOW_LOG?.trim();
@@ -107,29 +115,42 @@ export function parseBuilderStateStreamTriggerEnv(input: {
     minNetProfitWei,
     minBidStepBps,
     minBidStepWei,
+    ...(feeRecipient !== undefined ? { feeRecipient } : {}),
     shadowLogPath,
   };
 }
 
 export interface StateStreamRunnerRuntimeLike {
   currentHead(): BackrunBlockHeader | undefined;
-  readonly graph: { readonly currentSourceBlock: number; readonly quotedEdgeCount: number; readonly standbyEdgeCount: number };
+  readonly graph: {
+    readonly currentSourceBlock: number;
+    readonly currentSourceBlockHash?: string;
+    readonly currentSourceGeneration?: number;
+    readonly quotedEdgeCount: number;
+    readonly standbyEdgeCount: number;
+  };
   resolveStateStreamEdges: BackrunVictimRuntime["resolveStateStreamEdges"];
   evaluateStateOverride: BackrunVictimRuntime["evaluateStateOverride"];
+  evaluateStateStreamSnapshot?: BackrunVictimRuntime["evaluateStateStreamSnapshot"];
+  clearPropAmmOverlay?: BackrunVictimRuntime["clearPropAmmOverlay"];
 }
 
 /**
- * Single-stream Latest-Wins serial evaluator:
+ * Single-stream Latest-Wins serial evaluator with graph-catchup rescheduling:
  *   - While an evaluation is in flight, newer snapshots overwrite a single pending slot
  *     (dropping superseded intermediate frames rather than queueing stale work).
- *   - Enforces head-vs-overlay block consistency before calling `passiveStateKeys` and
- *     drops stale pre-block-flip waves before signing/submitting.
+ *   - If a next-block snapshot arrives before local `head` or `graph` catches up, stores it in
+ *     `deferredSnapshot` (Latest-Wins) and wakes on `notifyCanonicalHeadReady()` as soon as the
+ *     matching head+graph is published, skipping expired frames (`nowMs >= earliestExpiresAtMs`).
+ *   - Enforces head-vs-overlay block/hash consistency and drops stale/reorged waves pre-submit.
  */
 export class LatestWinsStateStreamRunner {
   private inFlight = false;
   private pendingSnapshot: BuilderStateStreamSnapshot | null = null;
+  private deferredSnapshot: BuilderStateStreamSnapshot | null = null;
   private activeAbort: AbortController | null = null;
   private stopped = false;
+  private lastEvaluatedKey = "";
   private readonly outcomeCounts = new Map<BackrunEvaluationOutcome, number>();
   private readonly evalMs: number[] = [];
 
@@ -137,6 +158,11 @@ export class LatestWinsStateStreamRunner {
   public coalescedReplaced = 0;
   public noHeadDropped = 0;
   public blockMismatchDropped = 0;
+  public deferredForCatchup = 0;
+  public deferredWakeups = 0;
+  public expiredDeferredDropped = 0;
+  public staleTargetDropped = 0;
+  public untrustedLiveDropped = 0;
   public staleBlockPostEvalDropped = 0;
   public evaluatedCount = 0;
   public wavesDispatched = 0;
@@ -146,6 +172,7 @@ export class LatestWinsStateStreamRunner {
       readonly victimRuntime: StateStreamRunnerRuntimeLike;
       readonly evalTimeoutMs: number;
       readonly maxProbeEdges: number;
+      readonly requireTrustedMetadataForWave?: boolean;
       readonly onWave: (wave: BackrunEvaluatedWave) => Promise<void>;
       readonly onReport?: (snapshot: BuilderStateStreamSnapshot, report: BackrunEvaluationReport) => void;
       readonly onLog?: (msg: string) => void;
@@ -155,6 +182,14 @@ export class LatestWinsStateStreamRunner {
   enqueue(snapshot: BuilderStateStreamSnapshot): void {
     if (this.stopped) return;
     this.snapshotsReceived++;
+    if (snapshot.activeVenueCount === 0 || snapshot.slotCount === 0) {
+      this.deferredSnapshot = null;
+      if (this.pendingSnapshot && (snapshot.targetBlock === null || this.pendingSnapshot.targetBlock === snapshot.targetBlock)) {
+        this.pendingSnapshot = null;
+      }
+      this.opts.victimRuntime.clearPropAmmOverlay?.();
+      return;
+    }
     if (this.inFlight) {
       if (this.pendingSnapshot !== null) {
         this.coalescedReplaced++;
@@ -165,9 +200,42 @@ export class LatestWinsStateStreamRunner {
     void this.drain(snapshot);
   }
 
+  /**
+   * Wakes any deferred next-block snapshot once `head` and `graph` catch up to `targetBlock - 1`.
+   * Expired frames (`nowMs >= earliestExpiresAtMs`) are dropped rather than replayed late.
+   */
+  notifyCanonicalHeadReady(nowMs = Date.now()): void {
+    if (this.stopped || !this.deferredSnapshot) return;
+    const head = this.opts.victimRuntime.currentHead();
+    if (!head || this.opts.victimRuntime.graph.currentSourceBlock !== head.number) {
+      return;
+    }
+    const snap = this.deferredSnapshot;
+    if (snap.targetBlock !== null && snap.targetBlock <= head.number) {
+      this.deferredSnapshot = null;
+      this.staleTargetDropped++;
+      return;
+    }
+    if (snap.targetBlock !== null && snap.targetBlock > head.number + 1) {
+      return;
+    }
+    this.deferredSnapshot = null;
+    if (snap.earliestExpiresAtMs !== undefined && nowMs >= snap.earliestExpiresAtMs) {
+      this.expiredDeferredDropped++;
+      return;
+    }
+    this.deferredWakeups++;
+    if (this.inFlight) {
+      this.pendingSnapshot = snap;
+      return;
+    }
+    void this.drain(snap);
+  }
+
   stop(): void {
     this.stopped = true;
     this.pendingSnapshot = null;
+    this.deferredSnapshot = null;
     this.activeAbort?.abort(new Error("state-stream trigger stopped"));
   }
 
@@ -176,10 +244,16 @@ export class LatestWinsStateStreamRunner {
     return {
       inFlight: this.inFlight,
       hasPending: this.pendingSnapshot !== null,
+      hasDeferred: this.deferredSnapshot !== null,
       snapshotsReceived: this.snapshotsReceived,
       coalescedReplaced: this.coalescedReplaced,
       noHeadDropped: this.noHeadDropped,
       blockMismatchDropped: this.blockMismatchDropped,
+      deferredForCatchup: this.deferredForCatchup,
+      deferredWakeups: this.deferredWakeups,
+      expiredDeferredDropped: this.expiredDeferredDropped,
+      staleTargetDropped: this.staleTargetDropped,
+      untrustedLiveDropped: this.untrustedLiveDropped,
       staleBlockPostEvalDropped: this.staleBlockPostEvalDropped,
       evaluatedCount: this.evaluatedCount,
       wavesDispatched: this.wavesDispatched,
@@ -198,35 +272,70 @@ export class LatestWinsStateStreamRunner {
         const head = this.opts.victimRuntime.currentHead();
         if (!head) {
           this.noHeadDropped++;
+          this.deferredForCatchup++;
+          this.deferredSnapshot = snap;
           snap = this.pendingSnapshot;
           this.pendingSnapshot = null;
           continue;
         }
-        if (this.opts.victimRuntime.graph.currentSourceBlock !== head.number) {
+        if (snap.targetBlock !== null && snap.targetBlock <= head.number) {
+          this.staleTargetDropped++;
           this.blockMismatchDropped++;
           snap = this.pendingSnapshot;
           this.pendingSnapshot = null;
           continue;
         }
-        const resolved = this.opts.victimRuntime.resolveStateStreamEdges({
-          pricedAddresses: snap.pricedAddresses,
-          stateDiffAddresses: snap.stateDiffAddresses,
-          head,
-        });
-        if (resolved.skippedBlockMismatch) {
+        if (
+          this.opts.victimRuntime.graph.currentSourceBlock !== head.number ||
+          (snap.targetBlock !== null && snap.targetBlock > head.number + 1)
+        ) {
           this.blockMismatchDropped++;
+          this.deferredForCatchup++;
+          this.deferredSnapshot = snap;
           snap = this.pendingSnapshot;
           this.pendingSnapshot = null;
           continue;
         }
-        if (resolved.pricedEdgeIds.length === 0 && resolved.stateDiffEdgeIds.length === 0) {
-          this.outcomeCounts.set(
-            "no_impacted_pools",
-            (this.outcomeCounts.get("no_impacted_pools") ?? 0) + 1,
-          );
+        const evalDedupKey = [
+          snap.seq,
+          snap.connectionEpoch ?? 0,
+          head.number,
+          head.hash.toLowerCase(),
+          this.opts.victimRuntime.graph.currentSourceGeneration ?? head.number,
+        ].join("|");
+        if (evalDedupKey === this.lastEvaluatedKey) {
           snap = this.pendingSnapshot;
           this.pendingSnapshot = null;
           continue;
+        }
+
+        let resolvedPriced: readonly string[] = [];
+        let resolvedDiff: readonly string[] = [];
+        if (!this.opts.victimRuntime.evaluateStateStreamSnapshot) {
+          const resolved = this.opts.victimRuntime.resolveStateStreamEdges({
+            pricedAddresses: snap.pricedAddresses,
+            stateDiffAddresses: snap.stateDiffAddresses,
+            head,
+          });
+          if (resolved.skippedBlockMismatch) {
+            this.blockMismatchDropped++;
+            this.deferredForCatchup++;
+            this.deferredSnapshot = snap;
+            snap = this.pendingSnapshot;
+            this.pendingSnapshot = null;
+            continue;
+          }
+          if (resolved.pricedEdgeIds.length === 0 && resolved.stateDiffEdgeIds.length === 0) {
+            this.outcomeCounts.set(
+              "no_impacted_pools",
+              (this.outcomeCounts.get("no_impacted_pools") ?? 0) + 1,
+            );
+            snap = this.pendingSnapshot;
+            this.pendingSnapshot = null;
+            continue;
+          }
+          resolvedPriced = resolved.pricedEdgeIds;
+          resolvedDiff = resolved.stateDiffEdgeIds;
         }
 
         const evalCtrl = new AbortController();
@@ -235,40 +344,70 @@ export class LatestWinsStateStreamRunner {
           () => evalCtrl.abort(new Error("state-stream frame timeout")),
           this.opts.evalTimeoutMs,
         );
+        const currentSnap = snap;
+        const drainWallStartMs = Date.now();
+        const usesRealWallClock = Math.abs(drainWallStartMs - currentSnap.receivedAtMs) < 60_000;
         try {
           this.evaluatedCount++;
-          const report = await this.opts.victimRuntime.evaluateStateOverride({
-            streamName: snap.streamName,
-            snapshotSeq: snap.seq,
-            head,
-            stateDiff: snap.mergedStateDiff,
-            pricedEdgeIds: resolved.pricedEdgeIds,
-            stateDiffEdgeIds: resolved.stateDiffEdgeIds,
-            evalBudgetMs: this.opts.evalTimeoutMs,
-            maxProbeEdges: this.opts.maxProbeEdges,
-            signal: evalCtrl.signal,
-            onWaveReady: async (wave) => {
-              if (this.stopped) return;
-              const liveHead = this.opts.victimRuntime.currentHead();
-              if (
-                !liveHead ||
-                liveHead.number !== head.number ||
-                liveHead.hash.toLowerCase() !== head.hash.toLowerCase()
-              ) {
+          this.lastEvaluatedKey = evalDedupKey;
+          const onWaveReady = async (wave: BackrunEvaluatedWave): Promise<void> => {
+            if (this.stopped) return;
+            if (this.opts.requireTrustedMetadataForWave && !currentSnap.hasTrustedMetadata) {
+              this.untrustedLiveDropped++;
+              return;
+            }
+            if (currentSnap.earliestExpiresAtMs !== undefined) {
+              const nowWall = Date.now();
+              const expired = usesRealWallClock
+                ? nowWall >= currentSnap.earliestExpiresAtMs
+                : nowWall - drainWallStartMs >= Math.max(0, currentSnap.earliestExpiresAtMs - currentSnap.receivedAtMs);
+              if (expired) {
                 this.staleBlockPostEvalDropped++;
                 return;
               }
-              this.wavesDispatched++;
-              await this.opts.onWave(wave);
-            },
-          });
+            }
+            const liveHead = this.opts.victimRuntime.currentHead();
+            if (
+              !liveHead ||
+              liveHead.number !== head.number ||
+              liveHead.hash.toLowerCase() !== head.hash.toLowerCase()
+            ) {
+              this.staleBlockPostEvalDropped++;
+              return;
+            }
+            this.wavesDispatched++;
+            await this.opts.onWave(wave);
+          };
+
+          const report = this.opts.victimRuntime.evaluateStateStreamSnapshot
+            ? await this.opts.victimRuntime.evaluateStateStreamSnapshot({
+                snapshot: currentSnap,
+                head,
+                evalBudgetMs: this.opts.evalTimeoutMs,
+                maxProbeEdges: this.opts.maxProbeEdges,
+                signal: evalCtrl.signal,
+                onWaveReady,
+              })
+            : await this.opts.victimRuntime.evaluateStateOverride({
+                streamName: currentSnap.streamName,
+                snapshotSeq: currentSnap.seq,
+                head,
+                stateDiff: currentSnap.mergedStateDiff,
+                pricedEdgeIds: resolvedPriced,
+                stateDiffEdgeIds: resolvedDiff,
+                ...(currentSnap.feeRecipient ? { blockFeeRecipient: currentSnap.feeRecipient } : {}),
+                evalBudgetMs: this.opts.evalTimeoutMs,
+                maxProbeEdges: this.opts.maxProbeEdges,
+                signal: evalCtrl.signal,
+                onWaveReady,
+              });
           this.outcomeCounts.set(report.outcome, (this.outcomeCounts.get(report.outcome) ?? 0) + 1);
           this.evalMs.push(report.timingsMs.total);
           if (this.evalMs.length > 1000) this.evalMs.shift();
-          this.opts.onReport?.(snap, report);
+          this.opts.onReport?.(currentSnap, report);
         } catch (err) {
           this.opts.onLog?.(
-            `eval error seq=${snap.seq}: ${err instanceof Error ? err.message : String(err)}`,
+            `eval error seq=${currentSnap.seq}: ${err instanceof Error ? err.message : String(err)}`,
           );
         } finally {
           clearTimeout(evalTimer);
@@ -403,6 +542,8 @@ export async function startBuilderStateStreamTrigger(input: {
   const streamSource = new BuilderStateStreamSource({
     wsUrl: settings.wsUrl,
     venueTtlMs: settings.venueTtlMs,
+    strictWireProtocol: true,
+    ...(settings.feeRecipient !== undefined ? { feeRecipient: settings.feeRecipient } : {}),
     protectedAddresses: [ownerAddress, executorAddress],
     ...(input.webSocketFactory ? { webSocketFactory: input.webSocketFactory } : {}),
     onLog: (level, msg) => {
@@ -417,6 +558,7 @@ export async function startBuilderStateStreamTrigger(input: {
     victimRuntime,
     evalTimeoutMs: settings.evalTimeoutMs,
     maxProbeEdges: settings.maxProbeEdges,
+    requireTrustedMetadataForWave: !effectiveDryRun,
     onWave: async (wave) => {
       await builderExecutor.submitStateStreamWave(wave);
     },
@@ -436,6 +578,9 @@ export async function startBuilderStateStreamTrigger(input: {
   });
 
   const unsubscribeStream = streamSource.onSnapshot((snap) => runner.enqueue(snap));
+  const unsubscribeKeepalive = streamSource.onKeepalive((ev) => {
+    victimRuntime?.applyPropAmmKeepalive(ev);
+  });
 
   const initialHead = await victimRuntime.ready();
   if (!effectiveDryRun) {
@@ -475,7 +620,9 @@ export async function startBuilderStateStreamTrigger(input: {
     if (headNumber === lastHeadNumber && hashLower === lastHeadHash) return;
     lastHeadNumber = headNumber;
     lastHeadHash = hashLower;
+    streamSource.onCanonicalHeadAdvanced(headNumber);
     void builderExecutor.cancelExpiredBundles(headNumber, hashLower).catch(() => {});
+    runner.notifyCanonicalHeadReady();
   };
   const unsubscribeHeadResolved = victimRuntime.onHeadResolved((head) => {
     onCanonicalHeadTransition(head.number, head.hash);
@@ -520,6 +667,7 @@ export async function startBuilderStateStreamTrigger(input: {
       unsubscribeHeadResolved();
       clearInterval(headTimer);
       clearInterval(statsTimer);
+      unsubscribeKeepalive();
       unsubscribeStream();
       runner.stop();
       await streamSource.stop().catch(() => {});

@@ -16,6 +16,10 @@ export interface VictimLogImpact {
   readonly directPhysicalEdgeIds: readonly string[];
   /** Edges reached only through a declared dependency (oracle, shared state). */
   readonly dependencyEdgeIds: readonly string[];
+  /** Unfiltered physical + dependency edge hits (including standby/unquoted edges) for cache invalidation. */
+  readonly rawTouchedEdgeIds?: readonly string[];
+  /** Unfiltered physical pool keys touched by the victim logs. */
+  readonly rawTouchedPoolKeys?: readonly string[];
 }
 
 /**
@@ -36,6 +40,8 @@ export function classifyVictimLogs(input: {
 }): VictimLogImpact {
   const direct = new Set<string>();
   const dependency = new Set<string>();
+  const rawEdges = new Set<string>();
+  const rawPools = new Set<string>();
   const block = { number: input.source.number, hash: input.source.hash.toLowerCase() };
   for (const raw of input.logs) {
     if (typeof raw.address !== "string" || !/^0x[0-9a-fA-F]{40}$/.test(raw.address)) continue;
@@ -62,10 +68,17 @@ export function classifyVictimLogs(input: {
           }
         }
       },
-      (ids) => {
-        for (const id of ids) physical.push(id);
+      (ids, poolKeys) => {
+        for (const id of ids) {
+          physical.push(id);
+          rawEdges.add(id);
+        }
+        if (poolKeys) {
+          for (const pk of poolKeys) rawPools.add(pk);
+        }
       },
     );
+    for (const id of keys) rawEdges.add(id);
     const physicalSet = new Set(physical);
     for (const id of physical) {
       if (fallbackOnly?.has(id) || input.isNonPriceImpactEdge?.(id)) continue;
@@ -91,5 +104,7 @@ export function classifyVictimLogs(input: {
     triggeredEdgeIds: [...directPhysicalEdgeIds, ...dependencyEdgeIds],
     directPhysicalEdgeIds,
     dependencyEdgeIds,
+    rawTouchedEdgeIds: [...rawEdges],
+    rawTouchedPoolKeys: [...rawPools],
   };
 }

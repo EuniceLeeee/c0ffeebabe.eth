@@ -263,6 +263,8 @@ export type EthSimulateV1Context = {
   prefixCalls?: readonly EthSimulateV1PrefixCall[];
   /** Optional sanitized external storage-slot diffs (e.g. from builder state stream). */
   extraStateDiffOverrides?: SanitizedStateDiffOverrides;
+  /** Optional builder coinbase override for `blockOverrides.feeRecipient` (e.g. Bombora PropAMM simulation). */
+  blockFeeRecipient?: string;
   onSimulationTiming?: (timing: SimulationPhaseTiming) => void;
   source: CanonicalSource;
   header: BlockScanObservedHeader;
@@ -348,6 +350,7 @@ export function buildEthSimulateV1ExecutionInput(input: {
   executionEntry?: "raw";
   prefixCalls?: readonly EthSimulateV1PrefixCall[];
   extraStateDiffOverrides?: SanitizedStateDiffOverrides;
+  blockFeeRecipient?: string;
 }) {
   const prepared = freezeInput(prepareExecutionInput(input));
   issuedExecutionInputs.add(prepared);
@@ -363,6 +366,7 @@ type PreparationInput = {
   executionEntry?: "raw";
   prefixCalls?: readonly EthSimulateV1PrefixCall[];
   extraStateDiffOverrides?: SanitizedStateDiffOverrides;
+  blockFeeRecipient?: string;
 };
 
 function prepareExecutionInput(input: PreparationInput) {
@@ -417,6 +421,23 @@ function prepareExecutionInput(input: PreparationInput) {
     [input.owner, input.executor, OBSERVER, OBSERVER_SENDER],
   );
   const hasStateDiff = isNonEmptyStateDiffOverrides(extraStateDiffOverrides);
+  let blockFeeRecipient: string | undefined;
+  if (input.blockFeeRecipient !== undefined) {
+    if (
+      typeof input.blockFeeRecipient !== "string" ||
+      !ADDRESS.test(input.blockFeeRecipient) ||
+      input.blockFeeRecipient.toLowerCase() === ZERO_ADDRESS
+    ) {
+      throw new Error("invalid final simulation feeRecipient");
+    }
+    if (!hasPrefix && !hasStateDiff) {
+      throw new Error("blockFeeRecipient override requires overlay or stateDiff schema");
+    }
+    blockFeeRecipient = input.blockFeeRecipient.toLowerCase();
+  }
+  const effectiveBlockOverrides = blockFeeRecipient
+    ? { ...block.blockOverrides, feeRecipient: blockFeeRecipient }
+    : block.blockOverrides;
   const schemaVersion = hasStateDiff
     ? (input.executionEntry === "raw" ? (12 as const) : (11 as const))
     : hasPrefix
@@ -446,7 +467,9 @@ function prepareExecutionInput(input: PreparationInput) {
     ...(chainExecutorRuntimeCode === undefined ? {} : { chainExecutorRuntimeCode }),
     ...(hasPrefix ? { prefixCalls: normalizedPrefix as unknown as readonly EthSimulateV1PrefixCall[] } : {}),
     ...(hasStateDiff ? { extraStateDiffOverrides } : {}),
+    ...(blockFeeRecipient === undefined ? {} : { blockFeeRecipient }),
     simulateParams: [{ ...simulateParams[0], blockStateCalls: [{ ...block,
+      blockOverrides: effectiveBlockOverrides,
       stateOverrides,
       calls: hasPrefix
         ? [...normalizedPrefix, { ...observer, gas: hex(preGas) }, overlayMainCall, { ...observer, gas: hex(postGas) }]
@@ -546,6 +569,9 @@ export function validateEthSimulateV1ExecutionInput(value: unknown): EthSimulate
         : {}),
       ...(isStateDiffSchema
         ? { extraStateDiffOverrides: saved.extraStateDiffOverrides as SanitizedStateDiffOverrides }
+        : {}),
+      ...((isOverlaySchema || isStateDiffSchema) && saved.blockFeeRecipient !== undefined
+        ? { blockFeeRecipient: typeof saved.blockFeeRecipient === "string" ? saved.blockFeeRecipient : "invalid" }
         : {}),
     }));
     if (!isDeepStrictEqual(value, canonical)) throw new Error();
@@ -705,7 +731,8 @@ export class EthSimulateV1Simulator {
       ...((this.executorRuntimeCode && supportsHopDiagnostics(this.executorRuntimeCode.code)) || this.chainExecutorRuntimeCode
         ? { diagnosticKey: priorDiagnosticKey ?? `0x${randomBytes(32).toString("hex")}` } : {}),
       ...(context.prefixCalls && context.prefixCalls.length > 0 ? { prefixCalls: context.prefixCalls } : {}),
-      ...(isNonEmptyStateDiffOverrides(context.extraStateDiffOverrides) ? { extraStateDiffOverrides: context.extraStateDiffOverrides } : {}) });
+      ...(isNonEmptyStateDiffOverrides(context.extraStateDiffOverrides) ? { extraStateDiffOverrides: context.extraStateDiffOverrides } : {}),
+      ...(context.blockFeeRecipient ? { blockFeeRecipient: context.blockFeeRecipient } : {}) });
     reportPhase(context, { phase: "prepare", wallMs: performance.now() - prepareStart });
     return input;
   }
@@ -875,6 +902,7 @@ export class EthSimulateV1Simulator {
       header.parentHash.toLowerCase(),
       computePrefixCallsDigest(context.prefixCalls),
       computeStateDiffDigest(context.extraStateDiffOverrides),
+      context.blockFeeRecipient?.toLowerCase() ?? "none",
     ].join(":");
 
     return new Promise<EthSimulateV1SimulationResult>((resolve, reject) => {
@@ -995,6 +1023,10 @@ export class EthSimulateV1Simulator {
           ...(this.chainExecutorRuntimeCode ? { chainExecutorRuntimeCode: this.chainExecutorRuntimeCode } : {}),
           ...(batchDiagKey === undefined ? {} : { diagnosticKey: batchDiagKey }),
           ...(it.context.prefixCalls && it.context.prefixCalls.length > 0 ? { prefixCalls: it.context.prefixCalls } : {}),
+          ...(isNonEmptyStateDiffOverrides(it.context.extraStateDiffOverrides)
+            ? { extraStateDiffOverrides: it.context.extraStateDiffOverrides }
+            : {}),
+          ...(it.context.blockFeeRecipient ? { blockFeeRecipient: it.context.blockFeeRecipient } : {}),
         });
         savedInputs.set(idx, saved);
       }
@@ -1545,6 +1577,10 @@ export class EthSimulateV1Simulator {
         isNonEmptyStateDiffOverrides(saved.extraStateDiffOverrides as SanitizedStateDiffOverrides | undefined)
           ? (saved.extraStateDiffOverrides as SanitizedStateDiffOverrides)
           : undefined;
+      const blockFeeRecipient =
+        "blockFeeRecipient" in saved && typeof saved.blockFeeRecipient === "string"
+          ? saved.blockFeeRecipient
+          : undefined;
 
       // Lazily verify & cache warm MaxUint256 allowances for (token, spender) pairs on-chain.
       await warmPlanAllowances({
@@ -1639,6 +1675,7 @@ export class EthSimulateV1Simulator {
           ...("chainExecutorRuntimeCode" in saved && saved.chainExecutorRuntimeCode ? { chainExecutorRuntimeCode: saved.chainExecutorRuntimeCode } : {}),
           ...(prefixCalls ? { prefixCalls } : {}),
           ...(extraStateDiffOverrides ? { extraStateDiffOverrides } : {}),
+          ...(blockFeeRecipient ? { blockFeeRecipient } : {}),
         });
         const loweredSim = await this.#executeInput(loweredInput, control);
         if (
@@ -1681,6 +1718,7 @@ export class EthSimulateV1Simulator {
       header: BlockScanObservedHeader;
       prefixCalls?: readonly EthSimulateV1PrefixCall[];
       extraStateDiffOverrides?: SanitizedStateDiffOverrides;
+      blockFeeRecipient?: string;
     },
     control: Pick<Context, "signal" | "deadlineAtMs">,
   ): Promise<StartupPrefixExecutionResult> {
@@ -1693,7 +1731,21 @@ export class EthSimulateV1Simulator {
       scriptHex: compiled.scriptHex,
       ...(this.executorRuntimeCode ? { executorRuntimeCode: this.executorRuntimeCode } : {}),
       ...(this.preferRawEntry && canUseRawExecuteCalldata(getBytes(compiled.scriptHex)) ? { executionEntry: "raw" as const } : {}) });
-    const block = saved.simulateParams[0].blockStateCalls[0];
+    const rawBlock = saved.simulateParams[0].blockStateCalls[0];
+    let normalizedFeeRecipient: string | undefined;
+    if (input.blockFeeRecipient !== undefined) {
+      if (
+        typeof input.blockFeeRecipient !== "string" ||
+        !ADDRESS.test(input.blockFeeRecipient) ||
+        input.blockFeeRecipient.toLowerCase() === ZERO_ADDRESS
+      ) {
+        throw new Error("invalid final simulation feeRecipient");
+      }
+      normalizedFeeRecipient = input.blockFeeRecipient.toLowerCase();
+    }
+    const block = normalizedFeeRecipient
+      ? { ...rawBlock, blockOverrides: { ...rawBlock.blockOverrides, feeRecipient: normalizedFeeRecipient } }
+      : rawBlock;
     const normalizedPrefix = normalizePrefixCalls(input.prefixCalls, block.blockOverrides.baseFeePerGas);
     const prefixLen = normalizedPrefix.length;
     // The diagnostic slot only changes failure envelopes on supporting
@@ -1769,6 +1821,7 @@ export class EthSimulateV1Simulator {
       header: BlockScanObservedHeader;
       prefixCalls?: readonly EthSimulateV1PrefixCall[];
       extraStateDiffOverrides?: SanitizedStateDiffOverrides;
+      blockFeeRecipient?: string;
     },
     control: Pick<Context, "signal" | "deadlineAtMs">,
     initialItemsPerCall = STARTUP_BATCH_MAX_ITEMS_PER_CALL,
@@ -1810,6 +1863,18 @@ export class EthSimulateV1Simulator {
         : undefined;
     upfrontStandalonePromise?.catch(() => {});
 
+    let normalizedBatchFeeRecipient: string | undefined;
+    if (context.blockFeeRecipient !== undefined) {
+      if (
+        typeof context.blockFeeRecipient !== "string" ||
+        !ADDRESS.test(context.blockFeeRecipient) ||
+        context.blockFeeRecipient.toLowerCase() === ZERO_ADDRESS
+      ) {
+        throw new Error("invalid final simulation feeRecipient");
+      }
+      normalizedBatchFeeRecipient = context.blockFeeRecipient.toLowerCase();
+    }
+
     let templateSaved: EthSimulateV1ExecutionInput | undefined;
     if (batchQueue.length > 0) {
       const templateKey = [
@@ -1824,6 +1889,7 @@ export class EthSimulateV1Simulator {
         context.header.gasLimit.toString(),
         computePrefixCallsDigest(context.prefixCalls),
         computeStateDiffDigest(context.extraStateDiffOverrides),
+        normalizedBatchFeeRecipient ?? "none",
       ].join(":");
       if (this.cachedStartupTemplate?.key === templateKey) {
         templateSaved = this.cachedStartupTemplate.saved;
@@ -1877,7 +1943,10 @@ export class EthSimulateV1Simulator {
       }
       if (envelopes.length === 0) break;
 
-      const block = templateSaved!.simulateParams[0].blockStateCalls[0];
+      const rawBlock = templateSaved!.simulateParams[0].blockStateCalls[0];
+      const block = normalizedBatchFeeRecipient
+        ? { ...rawBlock, blockOverrides: { ...rawBlock.blockOverrides, feeRecipient: normalizedBatchFeeRecipient } }
+        : rawBlock;
       const waveRetryTail = await Promise.all(
         envelopes.map(async (callChunks) => {
           const key = `0x${randomBytes(32).toString("hex")}`;

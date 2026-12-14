@@ -25,10 +25,18 @@ import {
 } from "../execution/builder-bundle-channel.js";
 import {
   BuilderStateStreamSource,
+  DEFAULT_BOMBORA_FEE_RECIPIENT,
   DEFAULT_BUILDER_STATE_STREAM_URL,
+  DEFAULT_STATE_STREAM_VENUE_TTL_MS,
+  normalizeAssetPairKey,
   normalizeStreamTimestampMs,
+  parseStateStreamJsonLossless,
+  type BuilderStateStreamKeepaliveEvent,
   type BuilderStateStreamSnapshot,
+  type BuilderStateStreamWebSocketLike,
 } from "../orderflow/builder-state-stream-source.js";
+import { PropAmmBlockQuoteCache } from "../runtime/backrun-victim-runtime.js";
+import { ethSimulateV1AmountFeeBasis } from "../simulator/eth-simulate-v1.js";
 import type { TokenEdge } from "../planner/token-graph.js";
 import {
   LatestWinsStateStreamRunner,
@@ -1330,7 +1338,8 @@ test("parseBackrunTriggerConfig & parseBuilderStateStreamTriggerEnv: all valid c
   assert.equal(defaults.wsUrl, DEFAULT_BUILDER_STATE_STREAM_URL);
   assert.equal(defaults.liveRequested, false);
   assert.equal(defaults.evalTimeoutMs, 180);
-  assert.equal(defaults.venueTtlMs, 24_000);
+  assert.equal(defaults.venueTtlMs, DEFAULT_STATE_STREAM_VENUE_TTL_MS);
+  assert.equal(defaults.venueTtlMs, 1_500);
   assert.deepEqual(
     defaults.builders.map((b) => b.name),
     ["bombora", "titan", "buildernet", "quasar", "eureka"],
@@ -1339,4 +1348,507 @@ test("parseBackrunTriggerConfig & parseBuilderStateStreamTriggerEnv: all valid c
     parseBuilderStateStreamTriggerEnv({ env: { SEARCHER_BUILDER_STATE_STREAM_LIVE: "1" } }).liveRequested,
     true,
   );
+  assert.equal(
+    parseBuilderStateStreamTriggerEnv({ env: { SEARCHER_STATE_STREAM_FEE_RECIPIENT: "none" } }).feeRecipient,
+    null,
+  );
+});
+
+test("Commit 2: Bombora v2 protocol (1,1,0,1 sequence, lossless 27-digit pairSequences, WS disconnect reset, slot conflict quarantine, keepalive renewal, and deferred graph catchup)", async () => {
+  const nowMs = 1_797_217_000_000;
+  const quoteA = "0x00000003f1ec2379e79f58e12ec6c4f51ee92149";
+  const quoteB = "0x77047af6cd8f7f84d96a020a2833d24916b75fde";
+  const poolA = "0x111111111111111111111111111111111111111a";
+  const poolB = "0x222222222222222222222222222222222222222b";
+  const poolC = "0x333333333333333333333333333333333333333c";
+  const poolD = "0x444444444444444444444444444444444444444d";
+  const slot1 = "0x" + "11".repeat(32);
+  const slot2 = "0x" + "22".repeat(32);
+
+  // 1. Lossless 27-digit pairSequences (...082 vs ...083) & Bombora { token_1, token_2 } normalization
+  const rawFrame082 = `{"venues":[{"maker":"Tempest","quoteAddress":"${quoteA}","blockNumber":200,"slot":1000,"timestamp":1797217000000000000,"pricedAddresses":["${poolA}","${poolB}"],"assetPairs":[{"token_1":"${ADDR.WETH}","token_2":"${ADDR.USDC}"}],"pairSequences":[292677664786954232379998082],"stateOverride":{"${ORACLE_DA7}":{"stateDiff":{"${slot1}":"0x10"}}}}]}`;
+  const rawFrame083 = `{"venues":[{"maker":"Tempest","quoteAddress":"${quoteA}","blockNumber":200,"slot":1000,"timestamp":1797217000100000000,"pricedAddresses":["${poolA}","${poolC}"],"assetPairs":[{"token_1":"${ADDR.USDC}","token_2":"${ADDR.WETH}"}],"pairSequences":[292677664786954232379998083],"stateOverride":{"${ORACLE_DA7}":{"stateDiff":{"${slot1}":"0x20"}}}}]}`;
+  const decoded082 = parseStateStreamJsonLossless(rawFrame082) as { venues: Array<{ pairSequences: bigint[] }> };
+  const decoded083 = parseStateStreamJsonLossless(rawFrame083) as { venues: Array<{ pairSequences: bigint[] }> };
+  assert.equal(decoded082.venues[0]!.pairSequences[0], 292677664786954232379998082n);
+  assert.equal(decoded083.venues[0]!.pairSequences[0], 292677664786954232379998083n);
+  assert.notEqual(decoded082.venues[0]!.pairSequences[0], decoded083.venues[0]!.pairSequences[0]);
+  assert.equal(
+    normalizeAssetPairKey({ token_1: ADDR.WETH, token_2: ADDR.USDC }),
+    normalizeAssetPairKey({ token_1: ADDR.USDC, token_2: ADDR.WETH }),
+  );
+
+  // 2. Sequence [A,B] -> [A,C] -> maker=null -> next block [D] MUST yield activeVenueCount = 1, 1, 0, 1!
+  const src = new BuilderStateStreamSource({
+    wsUrl: DEFAULT_BUILDER_STATE_STREAM_URL,
+    strictWireProtocol: true,
+    protectedAddresses: [OWNER, EXECUTOR],
+  });
+  assert.equal(src.feeRecipient, DEFAULT_BOMBORA_FEE_RECIPIENT);
+
+  const s1 = src.ingestMessage(rawFrame082, nowMs)!;
+  assert.equal(s1.activeVenueCount, 1);
+  assert.equal(s1.hasTrustedMetadata, true);
+  assert.deepEqual(s1.pricedAddresses, [poolA, poolB]);
+
+  // Out-of-order lower sequence (...081 < ...082) is rejected!
+  const rawFrame081Stale = `{"venues":[{"maker":"Tempest","quoteAddress":"${quoteA}","blockNumber":200,"slot":1000,"timestamp":1797217000050000000,"pricedAddresses":["${poolA}"],"assetPairs":[{"token_1":"${ADDR.WETH}","token_2":"${ADDR.USDC}"}],"pairSequences":[292677664786954232379998081],"stateOverride":{"${ORACLE_DA7}":{"stateDiff":{"${slot1}":"0x99"}}}}]}`;
+  assert.equal(src.ingestMessage(rawFrame081Stale, nowMs + 50), null);
+  assert.equal(src.outOfOrderVenuesDropped, 1);
+
+  const s2 = src.ingestMessage(rawFrame083, nowMs + 100)!;
+  assert.equal(s2.activeVenueCount, 1);
+  assert.deepEqual(s2.pricedAddresses, [poolA, poolC]);
+  assert.deepEqual(s2.withdrawnAddresses, [poolB], "shrunk pricedAddress poolB must be marked withdrawn");
+
+  // Authoritative maker: null withdrawal on last venue emits activeVenueCount = 0 empty state!
+  const s3 = src.ingestMessage(
+    `{"venues":[{"maker":null,"quoteAddress":"${quoteA}","blockNumber":200}]}`,
+    nowMs + 200,
+  )!;
+  assert.ok(s3, "withdrawal of the last active venue MUST emit empty state snapshot");
+  assert.equal(s3.activeVenueCount, 0);
+  assert.equal(s3.slotCount, 0);
+  assert.equal(s3.withdrawnAddresses.includes(poolA), true);
+  assert.equal(s3.withdrawnAddresses.includes(poolC), true);
+
+  // Next block 201 with D -> activeVenueCount = 1, AND same stateDiff across blocks is NOT dedup-dropped!
+  const rawBlock201 = `{"venues":[{"maker":"Stelaxis","quoteAddress":"${quoteB}","blockNumber":201,"slot":1001,"timestamp":1797217000300000000,"pricedAddresses":["${poolD}"],"stateOverride":{"${ORACLE_DA7}":{"stateDiff":{"${slot1}":"0x20"}}}}]}`;
+  const s4 = src.ingestMessage(rawBlock201, nowMs + 300)!;
+  assert.equal(s4.activeVenueCount, 1);
+  assert.equal(s4.targetBlock, 201);
+  assert.deepEqual(s4.pricedAddresses, [poolD]);
+
+  // Same exact price re-sent on block 202 MUST emit (dedup key includes targetBlock!)
+  const rawBlock202SamePrice = `{"venues":[{"maker":"Stelaxis","quoteAddress":"${quoteB}","blockNumber":202,"slot":1002,"timestamp":1797217000400000000,"pricedAddresses":["${poolD}"],"stateOverride":{"${ORACLE_DA7}":{"stateDiff":{"${slot1}":"0x20"}}}}]}`;
+  const s5 = src.ingestMessage(rawBlock202SamePrice, nowMs + 400);
+  assert.ok(s5, "identical price on a new targetBlock must never be dropped as duplicate");
+  assert.equal(s5.targetBlock, 202);
+
+  // Keepalive-only frame (same price & block 202, newer timestamp) fires onKeepalive without emitting snapshot!
+  const keepalives: BuilderStateStreamKeepaliveEvent[] = [];
+  src.onKeepalive((ev) => keepalives.push(ev));
+  const rawBlock202Keepalive = `{"venues":[{"maker":"Stelaxis","quoteAddress":"${quoteB}","blockNumber":202,"slot":1002,"timestamp":1797217000500000000,"pricedAddresses":["${poolD}"],"stateOverride":{"${ORACLE_DA7}":{"stateDiff":{"${slot1}":"0x20"}}}}]}`;
+  assert.equal(src.ingestMessage(rawBlock202Keepalive, nowMs + 500), null);
+  assert.equal(keepalives.length, 1);
+  assert.equal(keepalives[0]!.earliestExpiresAtMs, nowMs + 500 + 1_500);
+
+  // 3. Cross-venue same-slot value conflict MUST quarantine both conflicting venues (never silently merge!)
+  const rawConflict = JSON.stringify({
+    venues: [
+      {
+        maker: "Tempest",
+        quoteAddress: quoteA,
+        blockNumber: 203,
+        timestamp: (nowMs + 600) * 1_000_000,
+        pricedAddresses: [poolA],
+        stateOverride: { [ORACLE_DA7]: { stateDiff: { [slot1]: "0xaaaa" } } },
+      },
+      {
+        maker: "Stelaxis",
+        quoteAddress: quoteB,
+        blockNumber: 203,
+        timestamp: (nowMs + 600) * 1_000_000,
+        pricedAddresses: [poolB],
+        stateOverride: { [ORACLE_DA7]: { stateDiff: { [slot1]: "0xbbbb" } } }, // same slot1, different value!
+      },
+    ],
+  });
+  const conflictSnap = src.ingestMessage(rawConflict, nowMs + 600)!;
+  assert.equal(conflictSnap.activeVenueCount, 0, "conflicting shared-slot venues must both be quarantined");
+  assert.equal(src.slotConflictsQuarantined, 2);
+
+  // 4. WS disconnect (`onclose`) immediately clears active table and bumps connectionEpoch
+  let mockWs: BuilderStateStreamWebSocketLike | null = null;
+  const wsSrc = new BuilderStateStreamSource({
+    wsUrl: DEFAULT_BUILDER_STATE_STREAM_URL,
+    strictWireProtocol: true,
+    reconnectBaseMs: 60_000,
+    webSocketFactory: () => {
+      mockWs = { readyState: 1, onopen: null, onmessage: null, onerror: null, onclose: null, close() {} };
+      return mockWs;
+    },
+  });
+  const wsSnapshots: BuilderStateStreamSnapshot[] = [];
+  wsSrc.onSnapshot((sn) => wsSnapshots.push(sn));
+  await wsSrc.start();
+  mockWs!.onopen?.({});
+  const epoch1 = wsSrc.currentConnectionEpoch();
+  const liveTsNs = (BigInt(Date.now()) * 1_000_000n).toString();
+  mockWs!.onmessage?.({
+    data: `{"venues":[{"maker":"Tempest","quoteAddress":"${quoteA}","blockNumber":204,"timestamp":${liveTsNs},"pricedAddresses":["${poolA}"],"stateOverride":{"${ORACLE_DA7}":{"stateDiff":{"${slot2}":"0x55"}}}}]}`,
+  });
+  assert.equal(wsSnapshots.at(-1)?.activeVenueCount, 1);
+  mockWs!.onclose?.({});
+  assert.equal(wsSrc.currentConnectionEpoch(), epoch1 + 1);
+  assert.equal(wsSrc.latestSnapshot(), null);
+  assert.equal(wsSnapshots.at(-1)?.activeVenueCount, 0, "WS disconnect must emit empty withdrawal snapshot");
+  await wsSrc.stop();
+
+  // 5. Graph catch-up rescheduling (`deferredSnapshot` -> `notifyCanonicalHeadReady`) & expired skip
+  let headCur: BackrunBlockHeader | undefined = { ...SAMPLE_HEAD, number: 204 };
+  let graphBlockCur = 204;
+  const wokenSeqs: number[] = [];
+  const deferRunner = new LatestWinsStateStreamRunner({
+    victimRuntime: {
+      currentHead: () => headCur,
+      graph: {
+        get currentSourceBlock() {
+          return graphBlockCur;
+        },
+        quotedEdgeCount: 10,
+        standbyEdgeCount: 1,
+      },
+      resolveStateStreamEdges: () => ({ pricedEdgeIds: ["e1"], stateDiffEdgeIds: [], skippedBlockMismatch: false }),
+      evaluateStateOverride: async (inp) => {
+        wokenSeqs.push(inp.snapshotSeq);
+        return { victimTxHash: "0x" + "01".repeat(32), outcome: "no_overlay_cycles", targetBlock: inp.head!.number + 1, timingsMs: { total: 1 } };
+      },
+    },
+    evalTimeoutMs: 100,
+    maxProbeEdges: 32,
+    onWave: async () => {},
+  });
+  // Next-block frame (targetBlock = 206) arrives while head & graph are still at 204!
+  deferRunner.enqueue({
+    ...s4,
+    seq: 77,
+    targetBlock: 206,
+    earliestExpiresAtMs: nowMs + 2_000,
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(wokenSeqs, []);
+  assert.equal(deferRunner.deferredForCatchup, 1);
+
+  // Head + graph catch up to 205 -> wakes immediately while fresh!
+  headCur = { ...SAMPLE_HEAD, number: 205 };
+  graphBlockCur = 205;
+  deferRunner.notifyCanonicalHeadReady(nowMs + 1_000);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(wokenSeqs, [77]);
+  assert.equal(deferRunner.deferredWakeups, 1);
+
+  // Another frame (targetBlock = 207) arrives early, then expires BEFORE head reaches 206 -> skipped!
+  deferRunner.enqueue({
+    ...s4,
+    seq: 88,
+    targetBlock: 207,
+    earliestExpiresAtMs: nowMs + 1_500,
+  });
+  headCur = { ...SAMPLE_HEAD, number: 206 };
+  graphBlockCur = 206;
+  deferRunner.notifyCanonicalHeadReady(nowMs + 1_600); // past earliestExpiresAtMs!
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(wokenSeqs, [77]);
+  assert.equal(deferRunner.expiredDeferredDropped, 1);
+});
+
+test("Commit 2: PropAmmBlockQuoteCache incremental R2 (X->Y coalesced, last withdraw clear, cap retry, 0-probe unchanged, disabled base-quote mask, and batch getSavedInput evidence)", async () => {
+  const nowMs = 1_797_217_500_000;
+  const cache = new PropAmmBlockQuoteCache();
+  const poolX = "0x111111111111111111111111111111111111111a";
+  const poolY = "0x222222222222222222222222222222222222222b";
+  const poolZ = "0x333333333333333333333333333333333333333c";
+  const oracleX = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1";
+  const oracleY = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2";
+  const oracleZ = "0xccccccccccccccccccccccccccccccccccccccc3";
+  const slot0 = "0x" + "01".repeat(32);
+
+  const edgeMap: Record<string, string[]> = {
+    [poolX]: ["edgeX"],
+    [oracleX]: ["edgeX"],
+    [poolY]: ["edgeY"],
+    [oracleY]: ["edgeY"],
+    [poolZ]: ["edgeZ"],
+    [oracleZ]: ["edgeZ"],
+  };
+  const expand = (ids: Iterable<string>) => {
+    const s = new Set<string>();
+    for (const id of ids) {
+      s.add(id);
+      if (id === "edgeX") s.add("edgeX_rev");
+    }
+    return s;
+  };
+  const resolveAddrs = (addrs: readonly string[]) => {
+    const out: string[] = [];
+    for (const a of addrs) {
+      for (const e of edgeMap[a.toLowerCase()] ?? []) {
+        if (!out.includes(e)) out.push(e);
+      }
+    }
+    return { edgeIds: out, skippedBlockMismatch: false };
+  };
+
+  const src = new BuilderStateStreamSource({
+    wsUrl: DEFAULT_BUILDER_STATE_STREAM_URL,
+    strictWireProtocol: true,
+  });
+  const head: BackrunBlockHeader = { ...SAMPLE_HEAD, number: 300 };
+
+  // Step 0: Initial frame with X=1, Y=1, Z=1, but R2 budget caps Z (`cappedEdgeIds: ["edgeZ"]`)
+  const snap0 = src.ingestMessage(
+    JSON.stringify({
+      venues: [
+        { maker: "MX", quoteAddress: poolX, blockNumber: 301, timestamp: nowMs * 1_000_000, pricedAddresses: [poolX], stateOverride: { [oracleX]: { stateDiff: { [slot0]: "0x01" } } } },
+        { maker: "MY", quoteAddress: poolY, blockNumber: 301, timestamp: nowMs * 1_000_000, pricedAddresses: [poolY], stateOverride: { [oracleY]: { stateDiff: { [slot0]: "0x01" } } } },
+        { maker: "MZ", quoteAddress: poolZ, blockNumber: 301, timestamp: nowMs * 1_000_000, pricedAddresses: [poolZ], stateOverride: { [oracleZ]: { stateDiff: { [slot0]: "0x01" } } } },
+      ],
+    }),
+    nowMs,
+  )!;
+  const plan0 = cache.prepareSnapshot({ snapshot: snap0, head, graphGeneration: 300, expandRelatedEdgeIds: expand, resolveEdgesForAddresses: resolveAddrs });
+  assert.equal(plan0.status, "ready");
+  if (plan0.status !== "ready") throw new Error("expected ready");
+  assert.deepEqual(plan0.dirtyPricedEdgeIds, ["edgeX", "edgeY", "edgeZ"]);
+  cache.commitMeasurement(
+    plan0,
+    {
+      quotes: [
+        { edgeId: "edgeX", amountIn: 100n, amountOut: 110n },
+        { edgeId: "edgeY", amountIn: 100n, amountOut: 120n },
+      ],
+      attemptedEdgeIds: ["edgeX", "edgeY"],
+      failedEdgeIds: [],
+      deferredEdgeIds: [],
+      cappedEdgeIds: ["edgeZ"], // Z was capped!
+      round2Ms: 3,
+    },
+    expand,
+    nowMs,
+  );
+  // Capped edgeZ must be masked in disabledEdgeIds until measured!
+  const ov0 = cache.getFreshOverlay(head, 300, { nowMs: nowMs + 10 })!;
+  assert.equal(ov0.quotes.length, 2);
+  assert.equal(ov0.disabledEdgeIds.includes("edgeZ"), true);
+
+  // Step 1: Capped edgeZ retries automatically on next prepare when X & Y are unchanged (0 probes for X & Y)!
+  const planRetryZ = cache.prepareSnapshot({ snapshot: snap0, head, graphGeneration: 300, expandRelatedEdgeIds: expand, resolveEdgesForAddresses: resolveAddrs });
+  assert.equal(planRetryZ.status, "ready");
+  if (planRetryZ.status !== "ready") throw new Error("expected ready");
+  assert.deepEqual(planRetryZ.dirtyPricedEdgeIds, ["edgeZ"], "only capped edgeZ should be probed; unchanged X & Y hit cache!");
+  assert.equal(planRetryZ.preCachedQuotes.length, 2);
+  cache.commitMeasurement(
+    planRetryZ,
+    {
+      quotes: [{ edgeId: "edgeZ", amountIn: 100n, amountOut: 130n }],
+      attemptedEdgeIds: ["edgeZ"],
+      failedEdgeIds: [],
+      deferredEdgeIds: [],
+      cappedEdgeIds: [],
+      round2Ms: 1,
+    },
+    expand,
+    nowMs + 20,
+  );
+
+  // Step 2: Completely unchanged prepare -> 0 new R2 probes!
+  const planUnchanged = cache.prepareSnapshot({ snapshot: snap0, head, graphGeneration: 300, expandRelatedEdgeIds: expand, resolveEdgesForAddresses: resolveAddrs });
+  assert.equal(planUnchanged.status, "ready");
+  if (planUnchanged.status !== "ready") throw new Error("expected ready");
+  assert.deepEqual(planUnchanged.dirtyPricedEdgeIds, []);
+  assert.equal(planUnchanged.preCachedQuotes.length, 3);
+
+  // Step 3: Change X in snap1 (SKIPPED by Latest-Wins solver!), then change Y in snap2 -> prepare(snap2) MUST detect BOTH X and Y dirty!
+  const _snap1Skipped = src.ingestMessage(
+    JSON.stringify({
+      venues: [
+        { maker: "MX", quoteAddress: poolX, blockNumber: 301, timestamp: (nowMs + 100) * 1_000_000, pricedAddresses: [poolX], stateOverride: { [oracleX]: { stateDiff: { [slot0]: "0x02" } } } },
+      ],
+    }),
+    nowMs + 100,
+  )!;
+  const snap2AfterSkip = src.ingestMessage(
+    JSON.stringify({
+      venues: [
+        { maker: "MY", quoteAddress: poolY, blockNumber: 301, timestamp: (nowMs + 200) * 1_000_000, pricedAddresses: [poolY], stateOverride: { [oracleY]: { stateDiff: { [slot0]: "0x02" } } } },
+      ],
+    }),
+    nowMs + 200,
+  )!;
+  const planAfterSkip = cache.prepareSnapshot({ snapshot: snap2AfterSkip, head, graphGeneration: 300, expandRelatedEdgeIds: expand, resolveEdgesForAddresses: resolveAddrs });
+  assert.equal(planAfterSkip.status, "ready");
+  if (planAfterSkip.status !== "ready") throw new Error("expected ready");
+  assert.deepEqual(
+    [...planAfterSkip.dirtyPricedEdgeIds].sort(),
+    ["edgeX", "edgeY"],
+    "coalesced X update MUST still be detected dirty alongside Y while Z stays cached",
+  );
+  assert.deepEqual(planAfterSkip.preCachedQuotes.map((q) => q.edgeId), ["edgeZ"]);
+
+  // Step 4: Withdraw X (`maker: null`) -> X and its reverse sibling `edgeX_rev` are added to disabledEdgeIds!
+  const snapWithdrawX = src.ingestMessage(
+    JSON.stringify({ venues: [{ maker: null, quoteAddress: poolX, blockNumber: 301 }] }),
+    nowMs + 300,
+  )!;
+  const planWithdrawX = cache.prepareSnapshot({ snapshot: snapWithdrawX, head, graphGeneration: 300, expandRelatedEdgeIds: expand, resolveEdgesForAddresses: resolveAddrs });
+  assert.equal(planWithdrawX.status, "ready");
+  if (planWithdrawX.status !== "ready") throw new Error("expected ready");
+  assert.equal(planWithdrawX.disabledEdgeIds.includes("edgeX"), true);
+  assert.equal(planWithdrawX.disabledEdgeIds.includes("edgeX_rev"), true);
+
+  // Step 5: Withdraw remaining Y & Z -> published overlay clears to null!
+  const snapClearAll = src.ingestMessage(
+    JSON.stringify({
+      venues: [
+        { maker: null, quoteAddress: poolY, blockNumber: 301 },
+        { maker: null, quoteAddress: poolZ, blockNumber: 301 },
+      ],
+    }),
+    nowMs + 400,
+  )!;
+  const planEmpty = cache.prepareSnapshot({ snapshot: snapClearAll, head, graphGeneration: 300, expandRelatedEdgeIds: expand, resolveEdgesForAddresses: resolveAddrs });
+  assert.equal(planEmpty.status, "empty_cleared");
+  assert.equal(cache.getFreshOverlay(head, 300, { nowMs: nowMs + 410 }), null);
+
+  // Step 6: BackrunOverlayGraph disabledOverlayEdgeIds prevents borrowing stale base-graph quotes,
+  // AND onlyImprovedSignals=false keeps continuous active PropAMM pools!
+  const eProp = makeSwapEdge("prop:weth->usdc", POOL_TEMPEST, ADDR.WETH, ADDR.USDC);
+  const eDex = makeSwapEdge("dex:usdc->weth", POOL_UNI, ADDR.USDC, ADDR.WETH);
+  const g = new BackrunOverlayGraph({ hopTokensPerStep: 0 });
+  // Block N base graph had prop=105 USDC, dex=1.0 WETH per 102 USDC
+  g.applyPricing(
+    makePricingPublication(300, SAMPLE_HEAD.hash, [eProp, eDex], [
+      ["prop:weth->usdc", E18, 105_000_000n],
+      ["dex:usdc->weth", 102_000_000n, E18],
+    ]),
+  );
+  // In block N+1, prop slightly worsened from 105 -> 104 USDC (improved === false vs stale block-N 105!),
+  // yet 104 -> 102 is STILL profitable (+196 bps)! With onlyImprovedSignals=false, it MUST be found!
+  const resContinuous = g.enumerateWithPostVictimOverlay(
+    [{ edgeId: "prop:weth->usdc", amountIn: E18, amountOut: 104_000_000n }],
+    { onlyImprovedSignals: false, requireOverlayEdge: true },
+  );
+  assert.equal(resContinuous.candidates.length, 1, "onlyImprovedSignals=false must keep profitable continuous active PropAMM pool");
+
+  // Conversely, if prop withdrew (`disabledOverlayEdgeIds: ["prop:weth->usdc"]`) and dex updated,
+  // enumeration MUST NOT fall back to prop's stale block-N 105 USDC quote in quotesById!
+  const resMasked = g.enumerateWithPostVictimOverlay(
+    [{ edgeId: "dex:usdc->weth", amountIn: 101_000_000n, amountOut: E18 }],
+    { disabledOverlayEdgeIds: ["prop:weth->usdc"], requireOverlayEdge: true },
+  );
+  assert.equal(resMasked.candidates.length, 0, "disabledOverlayEdgeIds must block fallback to stale base-graph quote");
+
+  // Step 7: EthSimulateV1Simulator batch getSavedInput preserves extraStateDiffOverrides AND blockFeeRecipient!
+  const runtimeImg = loadBotVmRuntimeCode(OWNER);
+  const diffFee: SanitizedStateDiffOverrides = {
+    [ORACLE_DA7]: { [slot0]: "0x" + "c".repeat(64) },
+  };
+  let seenFeeRecipient: string | undefined;
+  const balanceTag = ethers.keccak256(ethers.toUtf8Bytes("mev.static-balance-observer.result.v3"));
+  const srv = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      const blockCall = body.params[0].blockStateCalls[0];
+      seenFeeRecipient = blockCall.blockOverrides?.feeRecipient;
+      const calls: Array<{ data: string }> = blockCall.calls;
+      if (calls.length === 3) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: [{
+            number: blockCall.blockOverrides.number,
+            timestamp: blockCall.blockOverrides.time,
+            gasLimit: blockCall.blockOverrides.gasLimit,
+            baseFeePerGas: blockCall.blockOverrides.baseFeePerGas,
+            parentHash: SAMPLE_HEAD.hash,
+            calls: [
+              { status: "0x1", gasUsed: "0x8000", returnData: balanceTag + "0".repeat(64), logs: [] },
+              { status: "0x1", gasUsed: "0x20000", returnData: "0x", logs: [] },
+              { status: "0x1", gasUsed: "0x8000", returnData: balanceTag + (10n ** 15n).toString(16).padStart(64, "0"), logs: [] },
+            ],
+          }],
+        }));
+        return;
+      }
+      const batchRet = encodeMockSolverBatchResults([
+        { ok: true, gasUsed: 150_000n, preBal: 0n, postBal: 10n ** 15n },
+        { ok: true, gasUsed: 150_000n, preBal: 0n, postBal: 10n ** 15n },
+      ]);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        jsonrpc: "2.0",
+        id: body.id,
+        result: [{
+          number: blockCall.blockOverrides.number,
+          timestamp: blockCall.blockOverrides.time,
+          gasLimit: blockCall.blockOverrides.gasLimit,
+          baseFeePerGas: blockCall.blockOverrides.baseFeePerGas,
+          parentHash: SAMPLE_HEAD.hash,
+          calls: calls.map(() => ({ status: "0x1", gasUsed: "0x50000", returnData: batchRet, logs: [] })),
+        }],
+      }));
+    });
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const port = (srv.address() as { port: number }).port;
+  const sim = new EthSimulateV1Simulator(`http://127.0.0.1:${port}`, EXECUTOR, OWNER, runtimeImg, true, undefined, {
+    solverBatchProbe: true,
+    staticLowering: false,
+  });
+  try {
+    const { concatBytes, uint24ToBytes, uint256ToBytes } = await import("../../encoder.js");
+    const abi = ethers.AbiCoder.defaultAbiCoder();
+    const templateBytes = ethers.getBytes("0x38ed1739" + abi.encode(["uint256", "address"], [0n, EXECUTOR]).slice(2));
+    const mkProg = (tokIn: string, pool: string) =>
+      ethers.hexlify(
+        concatBytes(
+          Uint8Array.of(1),
+          Uint8Array.of(4),
+          ethers.getBytes(tokIn),
+          ethers.getBytes(pool),
+          Uint8Array.of(0),
+          uint256ToBytes(ethers.MaxUint256),
+          Uint8Array.of(1),
+          ethers.getBytes(pool),
+          Uint8Array.of(0, 255, 0, 0, 0, 0, 0, 0, 1),
+          uint24ToBytes(4),
+          Uint8Array.of(0),
+          uint24ToBytes(templateBytes.length),
+          templateBytes,
+        ),
+      );
+    const dummyPlan = {
+      root: {
+        adapterId: "runtime-amount-flow",
+        target: EXECUTOR,
+        tokenIn: ADDR.WETH,
+        tokenOut: ADDR.WETH,
+        amount: E18,
+        params: {
+          legs: JSON.stringify([
+            { tokenIn: ADDR.WETH, tokenOut: ADDR.USDC, program: mkProg(ADDR.WETH, POOL_UNI) },
+            { tokenIn: ADDR.USDC, tokenOut: ADDR.WETH, program: mkProg(ADDR.USDC, POOL_TEMPEST) },
+          ]),
+          quoteToleranceRawUnits: 0n,
+          minimumReturn: E18 + 1n,
+        },
+        children: [],
+      },
+      netProfit: 10n ** 15n,
+      profitToken: ADDR.WETH,
+      flashAmount: E18,
+      templateName: "batch-saved-input-test",
+    };
+    const src300 = { number: SAMPLE_HEAD.number, hash: SAMPLE_HEAD.hash, generation: SAMPLE_HEAD.number };
+    const hdr300 = { ...SAMPLE_HEAD, transactionHashes: [] };
+    const [r1, r2] = await sim.simulateBatch([dummyPlan, dummyPlan], {
+      source: src300,
+      header: hdr300,
+      captureAmountEvidence: true,
+      extraStateDiffOverrides: diffFee,
+      blockFeeRecipient: DEFAULT_BOMBORA_FEE_RECIPIENT,
+      signal: new AbortController().signal,
+      deadlineAtMs: Date.now() + 5000,
+    });
+    assert.equal(r1!.success, true);
+    assert.equal(r2!.success, true);
+    assert.equal(seenFeeRecipient, DEFAULT_BOMBORA_FEE_RECIPIENT);
+    assert.ok(ethSimulateV1AmountFeeBasis(r1, src300), "batched getSavedInput must produce valid authenticated fee basis");
+  } finally {
+    await new Promise<void>((r) => srv.close(() => r()));
+  }
 });

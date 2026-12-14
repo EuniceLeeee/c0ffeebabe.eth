@@ -222,6 +222,15 @@ export interface BackrunRouteCompiler {
   } | null;
 }
 
+export interface Round2ProbeMeasurement {
+  readonly quotes: readonly BackrunPostVictimEdgeQuote[];
+  readonly attemptedEdgeIds: readonly string[];
+  readonly failedEdgeIds: readonly string[];
+  readonly deferredEdgeIds: readonly string[];
+  readonly cappedEdgeIds: readonly string[];
+  readonly round2Ms: number;
+}
+
 export interface BackrunEvaluatedWave {
   readonly wave: 1 | 2;
   readonly victimTxHash: string;
@@ -846,8 +855,12 @@ export class VictimOverlayEvaluator {
     readonly stateDiff: SanitizedStateDiffOverrides;
     readonly pricedEdgeIds: readonly string[];
     readonly stateDiffEdgeIds?: readonly string[];
+    readonly preCachedQuotes?: readonly BackrunPostVictimEdgeQuote[];
+    readonly disabledOverlayEdgeIds?: readonly string[];
+    readonly blockFeeRecipient?: string;
     readonly evalBudgetMs?: number;
     readonly maxProbeEdges?: number;
+    readonly onRound2Measured?: (measured: Round2ProbeMeasurement) => void;
     readonly onWaveReady?: (wave: BackrunEvaluatedWave) => Promise<void> | void;
     readonly signal?: AbortSignal;
   }): Promise<BackrunEvaluationReport> {
@@ -916,7 +929,8 @@ export class VictimOverlayEvaluator {
         directPhysicalEdgeIds,
         dependencyEdgeIds,
       };
-      if (impact.triggeredEdgeIds.length === 0) {
+      const hasPreCached = Boolean(input.preCachedQuotes && input.preCachedQuotes.length > 0);
+      if (impact.triggeredEdgeIds.length === 0 && !hasPreCached) {
         return {
           victimTxHash: evalTxHash,
           outcome: "no_impacted_pools",
@@ -948,8 +962,12 @@ export class VictimOverlayEvaluator {
         ethPrefixCalls: [],
         effectivePrefixRawCalls: [],
         extraStateDiffOverrides: input.stateDiff,
+        ...(input.blockFeeRecipient ? { blockFeeRecipient: input.blockFeeRecipient } : {}),
+        ...(input.preCachedQuotes ? { preCachedQuotes: input.preCachedQuotes } : {}),
+        ...(input.disabledOverlayEdgeIds ? { disabledOverlayEdgeIds: input.disabledOverlayEdgeIds } : {}),
+        ...(input.onRound2Measured ? { onRound2Measured: input.onRound2Measured } : {}),
         ensureStandbyBeforeEnumerate: true,
-        onlyImprovedSignals: true,
+        onlyImprovedSignals: false,
         maxRound2EdgesOverride: input.maxProbeEdges ?? 128,
         allowFullDependencyProbe: true,
         dispatchWaveReady: input.onWaveReady ?? this.opts.onWaveReady,
@@ -1001,6 +1019,10 @@ export class VictimOverlayEvaluator {
     readonly ethPrefixCalls: readonly EthSimulateV1PrefixCall[];
     readonly effectivePrefixRawCalls: readonly Record<string, unknown>[];
     readonly extraStateDiffOverrides?: SanitizedStateDiffOverrides;
+    readonly blockFeeRecipient?: string;
+    readonly preCachedQuotes?: readonly BackrunPostVictimEdgeQuote[];
+    readonly disabledOverlayEdgeIds?: readonly string[];
+    readonly onRound2Measured?: (measured: Round2ProbeMeasurement) => void;
     readonly ensureStandbyBeforeEnumerate?: boolean;
     readonly onlyImprovedSignals?: boolean;
     readonly maxRound2EdgesOverride?: number;
@@ -1030,6 +1052,10 @@ export class VictimOverlayEvaluator {
       ethPrefixCalls,
       effectivePrefixRawCalls,
       extraStateDiffOverrides,
+      blockFeeRecipient,
+      preCachedQuotes,
+      disabledOverlayEdgeIds,
+      onRound2Measured,
       ensureStandbyBeforeEnumerate,
       onlyImprovedSignals,
       maxRound2EdgesOverride,
@@ -1128,211 +1154,310 @@ export class VictimOverlayEvaluator {
       const directPhysicalSet = new Set<string>(directPhysical);
       const oracleEdges: string[] = [];
       const indirectEdges = dedupByPoolDir(impact.dependencyEdgeIds.filter((id) => !directPhysicalSet.has(id)));
+      const allDedupCandidates = [...directPhysical, ...oracleEdges, ...indirectEdges];
 
       const fastTargetSlice: string[] = [];
       const coldIndirectWarmQueue: string[] = [];
+      const cappedEdgeIds: string[] = [];
       for (const eid of directPhysical) {
-        if (fastTargetSlice.length >= maxRound2Edges) break;
+        if (fastTargetSlice.length >= maxRound2Edges) {
+          cappedEdgeIds.push(eid);
+          continue;
+        }
         fastTargetSlice.push(eid);
       }
       for (const eid of oracleEdges) {
-        if (fastTargetSlice.length >= maxRound2Edges) break;
+        if (fastTargetSlice.length >= maxRound2Edges) {
+          cappedEdgeIds.push(eid);
+          continue;
+        }
         fastTargetSlice.push(eid);
       }
       const indirectCap = allowFullDependencyProbe
         ? maxRound2Edges
         : Math.min(maxRound2Edges, fastTargetSlice.length + 12);
       for (const eid of indirectEdges) {
-        if (fastTargetSlice.length >= indirectCap) break;
+        if (fastTargetSlice.length >= indirectCap) {
+          cappedEdgeIds.push(eid);
+          continue;
+        }
         if (compiler.isEdgeFastReady?.(eid) !== false) {
           fastTargetSlice.push(eid);
-        } else if (coldIndirectWarmQueue.length < 8) {
-          coldIndirectWarmQueue.push(eid);
+        } else {
+          if (coldIndirectWarmQueue.length < 8) {
+            coldIndirectWarmQueue.push(eid);
+          }
+          cappedEdgeIds.push(eid);
         }
       }
       const targetSlice =
         fastTargetSlice.length > 0
           ? fastTargetSlice
-          : impact.triggeredEdgeIds.slice(0, Math.min(8, STARTUP_BATCH_MAX_ITEMS_PER_CALL));
+          : impact.triggeredEdgeIds.length > 0
+            ? impact.triggeredEdgeIds.slice(0, Math.min(8, STARTUP_BATCH_MAX_ITEMS_PER_CALL))
+            : [];
       for (const eid of coldIndirectWarmQueue) {
         deferredBackgroundWarmEdges.add(eid);
       }
-      if (compiler.prepareEdges) {
+      if (targetSlice.length > 0 && compiler.prepareEdges) {
         await compiler.prepareEdges(targetSlice, controller.signal);
       }
 
-      const postVictimQuotes: BackrunPostVictimEdgeQuote[] = [];
-      if (hasSharedSimProbe) {
-        const probeEdgeIds: string[] = [];
-        const probeInputs: StartupPrefixInput[] = [];
-        for (const edgeId of targetSlice) {
-          const pInput = compiler.compileStartupPrefixInput!(edgeId);
-          if (pInput) {
-            probeEdgeIds.push(edgeId);
-            probeInputs.push(pInput);
+      const newlyProbedQuotes: BackrunPostVictimEdgeQuote[] = [];
+      const attemptedEdgeIds: string[] = [];
+      const failedEdgeIds: string[] = [];
+
+      if (targetSlice.length > 0) {
+        if (hasSharedSimProbe) {
+          const probeEdgeIds: string[] = [];
+          const probeInputs: StartupPrefixInput[] = [];
+          for (const edgeId of targetSlice) {
+            const pInput = compiler.compileStartupPrefixInput!(edgeId);
+            if (pInput) {
+              probeEdgeIds.push(edgeId);
+              probeInputs.push(pInput);
+            } else {
+              failedEdgeIds.push(edgeId);
+            }
           }
-        }
-        if (probeInputs.length === 0) {
-          const claimWinner = claimPromise ? await claimPromise : null;
-          if (claimWinner) {
+          if (probeInputs.length === 0 && (!preCachedQuotes || preCachedQuotes.length === 0)) {
+            onRound2Measured?.({
+              quotes: [],
+              attemptedEdgeIds: targetSlice,
+              failedEdgeIds,
+              deferredEdgeIds: [...coldIndirectWarmQueue],
+              cappedEdgeIds,
+              round2Ms: performance.now() - r2Start,
+            });
+            const claimWinner = claimPromise ? await claimPromise : null;
+            if (claimWinner) {
+              return {
+                victimTxHash: tx.hash,
+                outcome: "profitable_opportunity",
+                targetBlock,
+                onChainNonce: onChainNonce ?? undefined,
+                chainedPriorNonce,
+                impact,
+                winningWave: claimWinner,
+                timingsMs: { total: performance.now() - startedAt, round1: round1Ms, round2: performance.now() - r2Start },
+              };
+            }
             return {
               victimTxHash: tx.hash,
-              outcome: "profitable_opportunity",
+              outcome: "no_probeable_edges",
               targetBlock,
               onChainNonce: onChainNonce ?? undefined,
               chainedPriorNonce,
               impact,
-              winningWave: claimWinner,
               timingsMs: { total: performance.now() - startedAt, round1: round1Ms, round2: performance.now() - r2Start },
             };
           }
-          return {
-            victimTxHash: tx.hash,
-            outcome: "no_probeable_edges",
-            targetBlock,
-            onChainNonce: onChainNonce ?? undefined,
-            chainedPriorNonce,
-            impact,
-            timingsMs: { total: performance.now() - startedAt, round1: round1Ms, round2: performance.now() - r2Start },
-          };
-        }
-        const simResults = await compiler.simulator!.simulateStartupPrefixBatch(
-          probeInputs,
-          {
-            source: simSource,
-            header: simHeader,
-            prefixCalls: ethPrefixCalls,
-            ...(hasExtraStateDiff ? { extraStateDiffOverrides } : {}),
-          },
-          { signal: controller.signal, deadlineAtMs },
-        );
-        for (let i = 0; i < simResults.length; i++) {
-          const res = simResults[i]!;
-          if (res.kind !== "success" || res.receipts.length === 0) continue;
-          const last = res.receipts[res.receipts.length - 1]!;
-          if (last.amountIn > 0n && last.amountOut > 0n) {
-            postVictimQuotes.push({
-              edgeId: probeEdgeIds[i]!,
-              amountIn: last.amountIn,
-              amountOut: last.amountOut,
+          if (probeInputs.length > 0) {
+            attemptedEdgeIds.push(...probeEdgeIds);
+            const simResults = await compiler.simulator!.simulateStartupPrefixBatch(
+              probeInputs,
+              {
+                source: simSource,
+                header: simHeader,
+                prefixCalls: ethPrefixCalls,
+                ...(hasExtraStateDiff ? { extraStateDiffOverrides } : {}),
+                ...(blockFeeRecipient ? { blockFeeRecipient } : {}),
+              },
+              { signal: controller.signal, deadlineAtMs },
+            );
+            for (let i = 0; i < simResults.length; i++) {
+              const res = simResults[i]!;
+              const eid = probeEdgeIds[i]!;
+              if (res.kind !== "success" || res.receipts.length === 0) {
+                failedEdgeIds.push(eid);
+                continue;
+              }
+              const last = res.receipts[res.receipts.length - 1]!;
+              if (last.amountIn > 0n && last.amountOut > 0n) {
+                newlyProbedQuotes.push({
+                  edgeId: eid,
+                  amountIn: last.amountIn,
+                  amountOut: last.amountOut,
+                });
+              } else {
+                failedEdgeIds.push(eid);
+              }
+            }
+          }
+        } else {
+          // Fallback path for lightweight mock unit-test compilers
+          const probeItems: Array<{ edgeId: string; item: CompiledStartupBatchItem }> = [];
+          for (const edgeId of targetSlice) {
+            const compiled = compiler.compileQuoteProbeItem!(edgeId);
+            if (compiled) {
+              probeItems.push({ edgeId, item: compiled });
+            } else {
+              failedEdgeIds.push(edgeId);
+            }
+          }
+          if (probeItems.length === 0 && (!preCachedQuotes || preCachedQuotes.length === 0)) {
+            onRound2Measured?.({
+              quotes: [],
+              attemptedEdgeIds: targetSlice,
+              failedEdgeIds,
+              deferredEdgeIds: [...coldIndirectWarmQueue],
+              cappedEdgeIds,
+              round2Ms: performance.now() - r2Start,
+            });
+            return finalizeWithClaim({
+              victimTxHash: tx.hash,
+              outcome: "no_probeable_edges",
+              targetBlock,
+              onChainNonce: onChainNonce ?? undefined,
+              chainedPriorNonce,
+              impact,
+              timingsMs: { total: performance.now() - startedAt, round1: round1Ms, round2: performance.now() - r2Start },
             });
           }
-        }
-      } else {
-        // Fallback path for lightweight mock unit-test compilers
-        const probeItems: Array<{ edgeId: string; item: CompiledStartupBatchItem }> = [];
-        for (const edgeId of targetSlice) {
-          const compiled = compiler.compileQuoteProbeItem!(edgeId);
-          if (compiled) probeItems.push({ edgeId, item: compiled });
-        }
-        if (probeItems.length === 0) {
-          return finalizeWithClaim({
-            victimTxHash: tx.hash,
-            outcome: "no_probeable_edges",
-            targetBlock,
-            onChainNonce: onChainNonce ?? undefined,
-            chainedPriorNonce,
-            impact,
-            timingsMs: { total: performance.now() - startedAt, round1: round1Ms, round2: performance.now() - r2Start },
-          });
-        }
-        const startupBatchCalldata = encodeStartupBatchCalldata(
-          probeItems.map((p) => p.item),
-          STARTUP_BATCH_ITEM_GAS_CAP,
-        );
-        const batchRecorderCode = buildBatchRecorderCode(compiler.executorAddress, compiler.ownerAddress);
-        const internalR2Overrides: Record<string, unknown> = {
-          [compiler.ownerAddress]: {
-            balance: OWNER_SIM_BALANCE_HEX,
-            code: buildBatchProbeOwnerCode(compiler.executorAddress),
-          },
-          ...(compiler.executorRuntimeCode ? { [compiler.executorAddress]: { code: compiler.executorRuntimeCode } } : {}),
-        };
-        const r2Protected: string[] = [compiler.ownerAddress, compiler.executorAddress];
-        for (const p of probeItems) {
-          internalR2Overrides[p.item.compiled.recorder] = { code: batchRecorderCode };
-          r2Protected.push(p.item.compiled.recorder);
-        }
-        const r2StateOverrides = hasExtraStateDiff
-          ? mergeExternalStateDiffWithInternal(extraStateDiffOverrides, internalR2Overrides, r2Protected)
-          : internalR2Overrides;
-        const r2Resp = await this.opts.rpc.postSingle(
-          {
-            jsonrpc: "2.0",
-            id: 1,
-            method: "eth_simulateV1",
-            params: [
+          if (probeItems.length > 0) {
+            for (const p of probeItems) attemptedEdgeIds.push(p.edgeId);
+            const startupBatchCalldata = encodeStartupBatchCalldata(
+              probeItems.map((p) => p.item),
+              STARTUP_BATCH_ITEM_GAS_CAP,
+            );
+            const batchRecorderCode = buildBatchRecorderCode(compiler.executorAddress, compiler.ownerAddress);
+            const internalR2Overrides: Record<string, unknown> = {
+              [compiler.ownerAddress]: {
+                balance: OWNER_SIM_BALANCE_HEX,
+                code: buildBatchProbeOwnerCode(compiler.executorAddress),
+              },
+              ...(compiler.executorRuntimeCode ? { [compiler.executorAddress]: { code: compiler.executorRuntimeCode } } : {}),
+            };
+            const r2Protected: string[] = [compiler.ownerAddress, compiler.executorAddress];
+            for (const p of probeItems) {
+              internalR2Overrides[p.item.compiled.recorder] = { code: batchRecorderCode };
+              r2Protected.push(p.item.compiled.recorder);
+            }
+            const r2StateOverrides = hasExtraStateDiff
+              ? mergeExternalStateDiffWithInternal(extraStateDiffOverrides, internalR2Overrides, r2Protected)
+              : internalR2Overrides;
+            const r2Resp = await this.opts.rpc.postSingle(
               {
-                blockStateCalls: [
+                jsonrpc: "2.0",
+                id: 1,
+                method: "eth_simulateV1",
+                params: [
                   {
-                    blockOverrides: {
-                      number: toHexQuantity(targetBlock),
-                      time: toHexQuantity(head.timestamp + 12),
-                      baseFeePerGas: "0x0",
-                    },
-                    stateOverrides: r2StateOverrides,
-                    calls: [
-                      ...prefixVictimCalls,
+                    blockStateCalls: [
                       {
-                        from: compiler.ownerAddress,
-                        to: compiler.ownerAddress,
-                        value: "0x0",
-                        data: startupBatchCalldata,
-                        gas: toHexQuantity(DEFAULT_BATCH_TX_GAS),
-                        gasPrice: "0x0",
+                        blockOverrides: {
+                          number: toHexQuantity(targetBlock),
+                          time: toHexQuantity(head.timestamp + 12),
+                          baseFeePerGas: "0x0",
+                          ...(blockFeeRecipient ? { feeRecipient: blockFeeRecipient } : {}),
+                        },
+                        stateOverrides: r2StateOverrides,
+                        calls: [
+                          ...prefixVictimCalls,
+                          {
+                            from: compiler.ownerAddress,
+                            to: compiler.ownerAddress,
+                            value: "0x0",
+                            data: startupBatchCalldata,
+                            gas: toHexQuantity(DEFAULT_BATCH_TX_GAS),
+                            gasPrice: "0x0",
+                          },
+                        ],
                       },
                     ],
+                    validation: false,
+                    traceTransfers: false,
                   },
+                  { blockHash: head.hash, requireCanonical: true },
                 ],
-                validation: false,
-                traceTransfers: false,
               },
-              { blockHash: head.hash, requireCanonical: true },
-            ],
-          },
-          controller.signal,
-        );
-        if (r2Resp.error) {
-          return finalizeWithClaim({
-            victimTxHash: tx.hash,
-            outcome: "rpc_error",
-            targetBlock,
-            impact,
-            timingsMs: { total: performance.now() - startedAt, round1: round1Ms, round2: performance.now() - r2Start },
-            errorMessage: r2Resp.error.message,
-          });
-        }
-        const r2Calls = (r2Resp.result as Array<{ calls?: Array<{ status?: string; returnData?: string }> }>)?.[0]?.calls;
-        const r2BatchCall = r2Calls?.[r2Calls.length - 1];
-        if (!r2BatchCall || r2BatchCall.status !== "0x1" || typeof r2BatchCall.returnData !== "string") {
-          return finalizeWithClaim({
-            victimTxHash: tx.hash,
-            outcome: "no_probeable_edges",
-            targetBlock,
-            impact,
-            timingsMs: { total: performance.now() - startedAt, round1: round1Ms, round2: performance.now() - r2Start },
-          });
-        }
-        const decodedProbes = decodeStartupBatchReturnData(
-          r2BatchCall.returnData,
-          probeItems.map((p) => p.item),
-          "0x0000000000000000000000000000000000000000000000000000000000000001",
-          STARTUP_BATCH_ITEM_GAS_CAP,
-        );
-        for (let i = 0; i < decodedProbes.length; i++) {
-          const outcome = decodedProbes[i]!;
-          if (!outcome.ok || outcome.receipts.length === 0) continue;
-          const last = outcome.receipts[outcome.receipts.length - 1]!;
-          if (last.amountIn > 0n && last.amountOut > 0n) {
-            postVictimQuotes.push({
-              edgeId: probeItems[i]!.edgeId,
-              amountIn: last.amountIn,
-              amountOut: last.amountOut,
-            });
+              controller.signal,
+            );
+            if (r2Resp.error) {
+              return finalizeWithClaim({
+                victimTxHash: tx.hash,
+                outcome: "rpc_error",
+                targetBlock,
+                impact,
+                timingsMs: { total: performance.now() - startedAt, round1: round1Ms, round2: performance.now() - r2Start },
+                errorMessage: r2Resp.error.message,
+              });
+            }
+            const r2Calls = (r2Resp.result as Array<{ calls?: Array<{ status?: string; returnData?: string }> }>)?.[0]?.calls;
+            const r2BatchCall = r2Calls?.[r2Calls.length - 1];
+            if (!r2BatchCall || r2BatchCall.status !== "0x1" || typeof r2BatchCall.returnData !== "string") {
+              for (const p of probeItems) failedEdgeIds.push(p.edgeId);
+              if (!preCachedQuotes || preCachedQuotes.length === 0) {
+                onRound2Measured?.({
+                  quotes: [],
+                  attemptedEdgeIds,
+                  failedEdgeIds,
+                  deferredEdgeIds: [...coldIndirectWarmQueue],
+                  cappedEdgeIds,
+                  round2Ms: performance.now() - r2Start,
+                });
+                return finalizeWithClaim({
+                  victimTxHash: tx.hash,
+                  outcome: "no_probeable_edges",
+                  targetBlock,
+                  impact,
+                  timingsMs: { total: performance.now() - startedAt, round1: round1Ms, round2: performance.now() - r2Start },
+                });
+              }
+            } else {
+              const decodedProbes = decodeStartupBatchReturnData(
+                r2BatchCall.returnData,
+                probeItems.map((p) => p.item),
+                "0x0000000000000000000000000000000000000000000000000000000000000001",
+                STARTUP_BATCH_ITEM_GAS_CAP,
+              );
+              for (let i = 0; i < decodedProbes.length; i++) {
+                const outcome = decodedProbes[i]!;
+                const eid = probeItems[i]!.edgeId;
+                if (!outcome.ok || outcome.receipts.length === 0) {
+                  failedEdgeIds.push(eid);
+                  continue;
+                }
+                const last = outcome.receipts[outcome.receipts.length - 1]!;
+                if (last.amountIn > 0n && last.amountOut > 0n) {
+                  newlyProbedQuotes.push({
+                    edgeId: eid,
+                    amountIn: last.amountIn,
+                    amountOut: last.amountOut,
+                  });
+                } else {
+                  failedEdgeIds.push(eid);
+                }
+              }
+            }
           }
         }
       }
       const round2Ms = performance.now() - r2Start;
+      onRound2Measured?.({
+        quotes: newlyProbedQuotes,
+        attemptedEdgeIds,
+        failedEdgeIds,
+        deferredEdgeIds: [...coldIndirectWarmQueue],
+        cappedEdgeIds,
+        round2Ms,
+      });
+
+      const attemptedOrFailedSet = new Set<string>([...attemptedEdgeIds, ...failedEdgeIds, ...(disabledOverlayEdgeIds ?? [])]);
+      const postVictimQuotes: BackrunPostVictimEdgeQuote[] = [...newlyProbedQuotes];
+      if (preCachedQuotes && preCachedQuotes.length > 0) {
+        for (const cachedQ of preCachedQuotes) {
+          if (!attemptedOrFailedSet.has(cachedQ.edgeId)) {
+            postVictimQuotes.push(cachedQ);
+          }
+        }
+      }
+      const effectiveDisabledIds = new Set<string>([
+        ...(disabledOverlayEdgeIds ?? []),
+        ...failedEdgeIds,
+        ...cappedEdgeIds,
+        ...allDedupCandidates.filter((eid) => !postVictimQuotes.some((q) => q.edgeId === eid)),
+      ]);
       const postVictimQuoteMap = new Map(postVictimQuotes.map((q) => [q.edgeId, q]));
       if (ensureStandbyBeforeEnumerate && postVictimQuotes.length > 0) {
         this.opts.graph.ensureStandbySlots(postVictimQuotes.map((q) => q.edgeId));
@@ -1352,6 +1477,11 @@ export class VictimOverlayEvaluator {
         maxCandidates: Math.max(8, this.maxCyclesToEvaluate * 2),
         deadlineAtMs: Date.now() + enumBudgetMs,
         ...(onlyImprovedSignals ? { onlyImprovedSignals: true } : {}),
+        ...(hasExtraStateDiff && effectiveDisabledIds.size > 0
+          ? { disabledOverlayEdgeIds: effectiveDisabledIds }
+          : disabledOverlayEdgeIds && disabledOverlayEdgeIds.length > 0
+            ? { disabledOverlayEdgeIds }
+            : {}),
         requireOverlayEdge: true,
       });
       if (enumRes.candidates.length === 0) {
@@ -1651,6 +1781,7 @@ export class VictimOverlayEvaluator {
               captureAmountEvidence: true,
               prefixCalls: ethPrefixCalls,
               ...(hasExtraStateDiff ? { extraStateDiffOverrides } : {}),
+              ...(blockFeeRecipient ? { blockFeeRecipient } : {}),
               signal: control.signal,
               deadlineAtMs: control.deadlineAtMs,
             },
@@ -1691,7 +1822,7 @@ export class VictimOverlayEvaluator {
                             number: toHexQuantity(targetBlock),
                             time: toHexQuantity(head.timestamp + 12),
                             baseFeePerGas: "0x0",
-                            feeRecipient: BACKRUN_COINBASE_SENTINEL,
+                            feeRecipient: blockFeeRecipient ?? BACKRUN_COINBASE_SENTINEL,
                           },
                           stateOverrides: hasExtraStateDiff
                             ? mergeExternalStateDiffWithInternal(
@@ -2349,6 +2480,7 @@ export class VictimOverlayEvaluator {
             captureAmountEvidence: false,
             prefixCalls: ethPrefixCalls,
             ...(hasExtraStateDiff ? { extraStateDiffOverrides } : {}),
+            ...(blockFeeRecipient ? { blockFeeRecipient } : {}),
             signal: r3bController.signal,
             deadlineAtMs: r3bDeadlineAtMs,
           });
@@ -2485,6 +2617,7 @@ export class VictimOverlayEvaluator {
                     captureAmountEvidence: false,
                     prefixCalls: ethPrefixCalls,
                     ...(hasExtraStateDiff ? { extraStateDiffOverrides } : {}),
+                    ...(blockFeeRecipient ? { blockFeeRecipient } : {}),
                     signal: r3bController.signal,
                     deadlineAtMs: r3bDeadlineAtMs,
                   });
