@@ -20,6 +20,8 @@ export interface VictimLogImpact {
   readonly rawTouchedEdgeIds?: readonly string[];
   /** Unfiltered physical pool keys touched by the victim logs. */
   readonly rawTouchedPoolKeys?: readonly string[];
+  /** Unfiltered lowercase contract addresses that emitted logs during victim simulation. */
+  readonly rawTouchedAddresses?: readonly string[];
 }
 
 /**
@@ -42,13 +44,16 @@ export function classifyVictimLogs(input: {
   const dependency = new Set<string>();
   const rawEdges = new Set<string>();
   const rawPools = new Set<string>();
+  const rawAddresses = new Set<string>();
   const block = { number: input.source.number, hash: input.source.hash.toLowerCase() };
   for (const raw of input.logs) {
     if (typeof raw.address !== "string" || !/^0x[0-9a-fA-F]{40}$/.test(raw.address)) continue;
+    const addrLower = raw.address.toLowerCase();
+    rawAddresses.add(addrLower);
     const topics = Array.isArray(raw.topics) ? raw.topics.map((t) => String(t).toLowerCase()) : [];
     const observation = {
       kind: "log" as const,
-      address: raw.address.toLowerCase(),
+      address: addrLower,
       topics,
       data: typeof raw.data === "string" ? raw.data.toLowerCase() : "0x",
       ...(typeof raw.transactionHash === "string" ? { transactionHash: raw.transactionHash.toLowerCase() } : {}),
@@ -106,5 +111,6 @@ export function classifyVictimLogs(input: {
     dependencyEdgeIds,
     rawTouchedEdgeIds: [...rawEdges],
     rawTouchedPoolKeys: [...rawPools],
+    rawTouchedAddresses: [...rawAddresses],
   };
 }

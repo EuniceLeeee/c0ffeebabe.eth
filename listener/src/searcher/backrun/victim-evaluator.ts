@@ -242,6 +242,8 @@ export interface BackrunEvaluatedWave {
   readonly victimSource?: BackrunPendingTxEvent["source"] | "builder-state-stream";
   readonly prefixTxCount?: number;
   readonly chainedPriorNonce?: bigint;
+  readonly decisionId?: string;
+  readonly bucket?: "public-a" | "public-b-pamm" | "mev-blocker" | "state-stream";
   readonly edgeIds: readonly string[];
   readonly amountInWeth: bigint;
   readonly profitToken?: string;
@@ -294,6 +296,67 @@ export interface BackrunEvaluationDiagnostics {
   readonly sweepMode?: WethSweepEncodingMode;
 }
 
+export interface PublicPammOverlaySnapshotView {
+  readonly streamName: string;
+  readonly connectionEpoch: number;
+  readonly snapshotSeq: number;
+  readonly headNumber: number;
+  readonly headHash: string;
+  readonly targetBlock: number;
+  readonly targetSlot: number | null;
+  readonly graphGeneration: number;
+  readonly feeRecipient?: string;
+  readonly hasTrustedMetadata: boolean;
+  readonly stateDiffDigest: string;
+  readonly mergedStateDiff: SanitizedStateDiffOverrides;
+  readonly quotes: readonly BackrunPostVictimEdgeQuote[];
+  readonly disabledEdgeIds: readonly string[];
+  readonly publishedAtMs: number;
+  readonly earliestExpiresAtMs: number;
+}
+
+export type BucketBDecisionReason =
+  | "submitted_dual_dominant"
+  | "submitted_a_no_solution"
+  | "skipped_not_public_mempool"
+  | "skipped_multi_tx_prefix"
+  | "skipped_concurrency_busy"
+  | "skipped_no_fresh_overlay"
+  | "skipped_victim_state_diff_order_conflict"
+  | "skipped_no_unconflicted_passive_quotes"
+  | "no_dual_role_cycles"
+  | "no_profitable_b_wave"
+  | "dropped_a_timeout_or_unresolved"
+  | "dropped_not_strictly_dominant_over_a"
+  | "dropped_overlay_expired_or_stale_head";
+
+export interface BucketBEvaluationSummary {
+  readonly attempted: boolean;
+  readonly decision: BucketBDecisionReason;
+  readonly decisionId: string;
+  readonly passiveQuotesCount: number;
+  readonly overlayCandidatesCount: number;
+  readonly bestAWave?: { readonly coinbaseBidWei: bigint; readonly expectedNetProfitWei: bigint };
+  readonly bestBWave?: BackrunEvaluatedWave;
+  readonly submittedBWave?: BackrunEvaluatedWave;
+  readonly timingsMs: {
+    readonly enumerate?: number;
+    readonly total: number;
+  };
+}
+
+export interface PublicBucketBOptions {
+  readonly getFreshOverlay: (head: BackrunBlockHeader) => PublicPammOverlaySnapshotView | null;
+  readonly onBucketBWaveReady: (
+    wave: BackrunEvaluatedWave,
+    context: {
+      readonly overlay: PublicPammOverlaySnapshotView;
+      readonly checkOverlayStillValid: () => string | null;
+    },
+  ) => Promise<unknown> | unknown;
+  readonly maxConcurrentBucketB?: number;
+}
+
 export interface BackrunEvaluationReport {
   readonly victimTxHash: string;
   readonly outcome: BackrunEvaluationOutcome;
@@ -306,6 +369,7 @@ export interface BackrunEvaluationReport {
   readonly topCandidates?: readonly BackrunOverlayCycleCandidate[];
   readonly winningWave?: BackrunEvaluatedWave;
   readonly diagnostics?: BackrunEvaluationDiagnostics;
+  readonly bucketB?: BucketBEvaluationSummary;
   readonly timingsMs: {
     readonly total: number;
     readonly round1?: number;
@@ -345,7 +409,8 @@ export interface VictimOverlayEvaluatorOptions {
   readonly round3bTailBudgetMs?: number;
   readonly enableWave2Refine?: boolean;
   readonly getOwnerAvailableEthWei?: () => bigint | null;
-  readonly onWaveReady?: (wave: BackrunEvaluatedWave) => Promise<void> | void;
+  readonly onWaveReady?: (wave: BackrunEvaluatedWave) => Promise<unknown> | unknown;
+  readonly publicBucketB?: PublicBucketBOptions;
   /** Optional dry-run post-victim claim check hook (enabled only via SEARCHER_CLAIM_ENABLED=1). */
   readonly onVictimLogsClaimCheck?: (input: {
     readonly victimTx: BackrunPendingTxEvent;
@@ -472,6 +537,7 @@ export class VictimOverlayEvaluator {
   private readonly simRejectCache: BlockScanSimRejectCache;
   private lastRejectCacheBlock = -1;
   private lastRejectCacheHash = "";
+  private activeBucketBCount = 0;
 
   constructor(private readonly opts: VictimOverlayEvaluatorOptions) {
     const bps = opts.bribeBps ?? 9500;
@@ -497,7 +563,8 @@ export class VictimOverlayEvaluator {
     readonly skipSenderNonceCheck?: boolean;
     /** Historical replay only: successful transactions mined before the victim in its block. */
     readonly blockPrefixTxs?: readonly BackrunPendingTxEvent[];
-    readonly onWaveReady?: (wave: BackrunEvaluatedWave) => Promise<void> | void;
+    readonly onWaveReady?: (wave: BackrunEvaluatedWave) => Promise<unknown> | unknown;
+    readonly publicBucketB?: PublicBucketBOptions;
     readonly signal?: AbortSignal;
   }): Promise<BackrunEvaluationReport> {
     const startedAt = performance.now();
@@ -796,6 +863,7 @@ export class VictimOverlayEvaluator {
         evalTxHash: tx.hash,
         replacementUuid: `${tx.hash}:${targetBlock}`,
         victimSource: tx.source,
+        ...(tx.to ? { victimTarget: tx.to.toLowerCase() } : {}),
         head,
         targetBlock,
         nextBaseFee,
@@ -814,6 +882,7 @@ export class VictimOverlayEvaluator {
         ethPrefixCalls,
         effectivePrefixRawCalls,
         dispatchWaveReady,
+        publicBucketB: input.publicBucketB ?? this.opts.publicBucketB,
         claimPromise,
         deferredBackgroundWarmEdges,
       });
@@ -1001,6 +1070,7 @@ export class VictimOverlayEvaluator {
     readonly evalTxHash: string;
     readonly replacementUuid: string;
     readonly victimSource?: BackrunPendingTxEvent["source"] | "builder-state-stream";
+    readonly victimTarget?: string;
     readonly head: BackrunBlockHeader;
     readonly targetBlock: number;
     readonly nextBaseFee: bigint;
@@ -1027,7 +1097,8 @@ export class VictimOverlayEvaluator {
     readonly onlyImprovedSignals?: boolean;
     readonly maxRound2EdgesOverride?: number;
     readonly allowFullDependencyProbe?: boolean;
-    readonly dispatchWaveReady?: (wave: BackrunEvaluatedWave) => Promise<void> | void;
+    readonly dispatchWaveReady?: (wave: BackrunEvaluatedWave) => Promise<unknown> | unknown;
+    readonly publicBucketB?: PublicBucketBOptions;
     readonly claimPromise?: Promise<BackrunEvaluatedWave | null>;
     readonly deferredBackgroundWarmEdges: Set<string>;
   }): Promise<BackrunEvaluationReport> {
@@ -1458,358 +1529,662 @@ export class VictimOverlayEvaluator {
         ...cappedEdgeIds,
         ...allDedupCandidates.filter((eid) => !postVictimQuotes.some((q) => q.edgeId === eid)),
       ]);
-      const postVictimQuoteMap = new Map(postVictimQuotes.map((q) => [q.edgeId, q]));
       if (ensureStandbyBeforeEnumerate && postVictimQuotes.length > 0) {
         this.opts.graph.ensureStandbySlots(postVictimQuotes.map((q) => q.edgeId));
       }
 
-      // 3. CPU Lock-Free Read-Only Rust Overlay Enumeration (< 2ms, ALL 212 verified flashloan tokens)
       const fundingTokens =
         compiler.supportedFundingTokens && compiler.supportedFundingTokens.length > 0
           ? compiler.supportedFundingTokens
           : this.opts.graph.getDefaultFundingTokens();
       const remainingBeforeEnumMs = Math.max(25, evalBudgetMs - (performance.now() - startedAt));
       const enumBudgetMs = Math.min(60, Math.max(25, Math.floor(remainingBeforeEnumMs / 3)));
-      const enumRes = this.opts.graph.enumerateWithPostVictimOverlay(postVictimQuotes, {
-        fundingTokens,
-        maxHops: this.maxHops,
-        minSpreadBps: this.minSpreadBps,
-        maxCandidates: Math.max(8, this.maxCyclesToEvaluate * 2),
-        deadlineAtMs: Date.now() + enumBudgetMs,
-        ...(onlyImprovedSignals ? { onlyImprovedSignals: true } : {}),
-        ...(hasExtraStateDiff && effectiveDisabledIds.size > 0
-          ? { disabledOverlayEdgeIds: effectiveDisabledIds }
-          : disabledOverlayEdgeIds && disabledOverlayEdgeIds.length > 0
-            ? { disabledOverlayEdgeIds }
-            : {}),
-        requireOverlayEdge: true,
-      });
-      if (enumRes.candidates.length === 0) {
-        const claimWinner = claimPromise ? await claimPromise : null;
-        if (claimWinner) {
-          return {
-            victimTxHash: tx.hash,
-            outcome: "profitable_opportunity",
-            targetBlock,
-            impact,
-            probedEdgesCount: postVictimQuotes.length,
-            overlayCandidatesCount: 0,
-            winningWave: claimWinner,
-            timingsMs: {
-              total: performance.now() - startedAt,
-              round1: round1Ms,
-              round2: round2Ms,
-              enumerate: enumRes.elapsedMs,
-              enumerateSeed: enumRes.seedMs,
-              enumerateRust: enumRes.rustMs,
-              enumerateSeedLocal: enumRes.seedDetail.localMs,
-              enumerateSeedEndpoint: enumRes.seedDetail.endpointMs,
-            },
-          };
-        }
-        return {
-          victimTxHash: tx.hash,
-          outcome: "no_overlay_cycles",
-          targetBlock,
-          impact,
-          probedEdgesCount: postVictimQuotes.length,
-          overlayCandidatesCount: 0,
-          timingsMs: {
-            total: performance.now() - startedAt,
-            round1: round1Ms,
-            round2: round2Ms,
-            enumerate: enumRes.elapsedMs,
-            enumerateSeed: enumRes.seedMs,
-            enumerateRust: enumRes.rustMs,
-            enumerateSeedLocal: enumRes.seedDetail.localMs,
-            enumerateSeedEndpoint: enumRes.seedDetail.endpointMs,
-          },
-        };
-      }
-
-      // Deduplicate enumerated candidates by canonical pool-set fingerprint to Top-4 distinct cycles (NO early break!).
-      // Direct-0rpc pools always have isEdgeFastReady=true; only unprepared slow multi-RPC wrapper cycles (0x5c38449e)
-      // are deferred behind fast cycles and warmed asynchronously after evaluate() completes.
-      const fastDistinctCycles: BackrunOverlayCycleCandidate[] = [];
-      const slowWrapperCycles: BackrunOverlayCycleCandidate[] = [];
-      const seenPoolSets = new Set<string>();
+      const decisionId = `${evalTxHash.toLowerCase()}:${targetBlock}:${head.hash.slice(0, 10).toLowerCase()}`;
       const impactedInstances = new Set<string>(
         impact.triggeredEdgeIds.map((id) => this.opts.graph.getEdge(id)?.instanceKey ?? id),
       );
-      for (const cand of enumRes.candidates) {
-        const poolSetKey = cand.edgeIds
-          .map((id) => this.opts.graph.getEdge(id)?.instanceKey ?? id)
-          .sort()
-          .join("|");
-        if (seenPoolSets.has(poolSetKey)) continue;
-        seenPoolSets.add(poolSetKey);
-        const allFast =
-          !compiler.isEdgeFastReady || cand.edgeIds.every((eid) => compiler.isEdgeFastReady!(eid));
-        if (allFast) {
-          fastDistinctCycles.push(cand);
-        } else {
-          slowWrapperCycles.push(cand);
-        }
-        if (fastDistinctCycles.length >= this.maxCyclesToEvaluate) break;
-      }
-      for (const c of slowWrapperCycles.slice(0, 2)) {
-        for (const eid of c.edgeIds) deferredBackgroundWarmEdges.add(eid);
-      }
-      const distinctCycles: BackrunOverlayCycleCandidate[] = (
-        fastDistinctCycles.length > 0 ? fastDistinctCycles : slowWrapperCycles
-      ).slice(0, this.maxCyclesToEvaluate);
-
-      // 4. Round 3a: Multi-Candidate Parallel Coarse Grid across ALL Top-4 distinct cycles
-      const r3aStart = performance.now();
       const nativeSweep =
         compiler.nativeCoinbaseSweepSupported ?? supportsBotVmNativeCoinbaseSweep(compiler.executorRuntimeCode);
       const fastV3Sweep =
         compiler.fastV3SweepSupported ?? supportsBotVmV3FastOpcodes(compiler.executorRuntimeCode);
 
-      const coarseTrials: SolverTrial[] = [];
-      const cycleRawGridByIndex = new Map<number, bigint[]>();
-      let cyclesTested = 0;
+      type BucketPipelineResult = {
+        readonly outcome: BackrunEvaluationOutcome;
+        readonly enumRes: ReturnType<BackrunOverlayGraph["enumerateWithPostVictimOverlay"]>;
+        readonly distinctCycles: readonly BackrunOverlayCycleCandidate[];
+        readonly winningWave?: BackrunEvaluatedWave;
+        readonly diagnostics?: BackrunEvaluationDiagnostics;
+        readonly standingBlocked: boolean;
+        readonly standingAllowedWinning: boolean;
+        readonly abortedOrFailed: boolean;
+        readonly round3aMs?: number;
+        readonly round3bMs?: number;
+      };
 
-      // Pre-prepare all distinct cycle edges in a single batch call before compiling grid trials.
-      if (compiler.prepareEdges) {
-        const allCycleEdges = new Set<string>();
-        for (const c of distinctCycles) {
-          for (const eid of c.edgeIds) allCycleEdges.add(eid);
+      const executeOverlayBucket = async (bucketCfg: {
+        readonly bucketTag?: "public-a" | "public-b-pamm" | "mev-blocker" | "state-stream";
+        readonly includeDecisionMeta: boolean;
+        readonly activeQuotes: readonly BackrunPostVictimEdgeQuote[];
+        readonly passiveQuotes?: readonly BackrunPostVictimEdgeQuote[];
+        readonly requirePassiveEdge: boolean;
+        readonly disabledIds?: Iterable<string>;
+        readonly extraStateDiff?: SanitizedStateDiffOverrides;
+        readonly feeRecipient?: string;
+        readonly maxCycles: number;
+        readonly strictEnumDeadline: boolean;
+        readonly enumDeadlineAtMs: number;
+        readonly solverSignal: AbortSignal;
+        readonly solverDeadlineAtMs: number;
+        readonly allowTailBudget: boolean;
+        readonly onQualifiedWave: (wave: BackrunEvaluatedWave) => Promise<void>;
+      }): Promise<BucketPipelineResult> => {
+        const bucketHasStateDiff = isNonEmptyStateDiffOverrides(bucketCfg.extraStateDiff);
+        const bucketWaveMeta = {
+          ...waveOriginMeta,
+          ...(bucketCfg.includeDecisionMeta
+            ? {
+                decisionId,
+                ...(bucketCfg.bucketTag ? { bucket: bucketCfg.bucketTag } : {}),
+              }
+            : {}),
+        };
+        const mergedQuoteMap = new Map<string, BackrunPostVictimEdgeQuote>();
+        if (bucketCfg.passiveQuotes) {
+          for (const pq of bucketCfg.passiveQuotes) mergedQuoteMap.set(pq.edgeId, pq);
         }
-        await compiler.prepareEdges([...allCycleEdges], controller.signal);
-      }
+        // Measured active victim quotes always override passive cached quotes.
+        for (const aq of bucketCfg.activeQuotes) mergedQuoteMap.set(aq.edgeId, aq);
 
-      for (let cIdx = 0; cIdx < distinctCycles.length; cIdx++) {
-        const candidateCycle = distinctCycles[cIdx]!;
-        const rotations = compiler.resolveCycleFlashRotations
-          ? compiler.resolveCycleFlashRotations(candidateCycle.edgeIds, 2)
-          : (() => {
-              const single = compiler.resolveCycleFlashRotation?.(candidateCycle.edgeIds);
-              return single
-                ? [
-                    {
-                      rotatedEdgeIds: single.rotatedEdgeIds,
-                      flashToken: single.flashToken,
-                      maxFlashAmount: single.maxFlashAmount ?? 0n,
-                      maxFlashAmountWeth: single.maxFlashAmountWeth ?? 0n,
-                    },
-                  ]
-                : [
-                    {
-                      rotatedEdgeIds: candidateCycle.edgeIds,
-                      flashToken: ADDR.WETH,
-                      maxFlashAmount: 0n,
-                      maxFlashAmountWeth: 0n,
-                    },
-                  ];
-            })();
-        if (rotations.length === 0) continue;
-
-        // Pick primary rotation (WETH first when available, else deepest non-conflicting flashloan pool).
-        const primaryRot = rotations[0]!;
-        const cycleEdgeIds = primaryRot.rotatedEdgeIds;
-        const flashToken = primaryRot.flashToken;
-        const routeId = cycleEdgeIds.join("->");
-        const touchesImpactedPool = cycleEdgeIds.some((id) =>
-          impactedInstances.has(this.opts.graph.getEdge(id)?.instanceKey ?? id),
-        );
-        if (!touchesImpactedPool && this.simRejectCache.has(routeId)) {
-          continue;
-        }
-
-        // Credit legs are searched and simulated like any other leg; the shared
-        // StandingGuard is applied at wave emission (the submit gate), as in BlockScan.
-
-        const seenAmountsRaw = new Set<bigint>();
-        const cycleTrials: SolverTrial[] = [];
-        for (const wethAmt of this.coarseGridWeth) {
-          let amountInRaw =
-            flashToken.toLowerCase() === WETH_LOWER
-              ? wethAmt
-              : (this.opts.graph.wethToTokenAmount(flashToken, wethAmt) ?? 0n);
-          if (amountInRaw <= 0n) continue;
-          if (primaryRot.maxFlashAmount > 0n && amountInRaw > primaryRot.maxFlashAmount) {
-            amountInRaw = primaryRot.maxFlashAmount;
-          }
-          if (seenAmountsRaw.has(amountInRaw)) continue;
-          seenAmountsRaw.add(amountInRaw);
-
-          const effectiveWethAmt =
-            flashToken.toLowerCase() === WETH_LOWER
-              ? amountInRaw
-              : (this.opts.graph.valueTokenInWeth(flashToken, amountInRaw) ?? wethAmt);
-
-          const compiled = compiler.compileCycleExecution({
-            edgeIds: cycleEdgeIds,
-            amountInWeth: effectiveWethAmt,
-            amountIn: amountInRaw,
-            sourceBlock: head.number,
-            sourceBlockHash: head.hash,
-            alreadyRotated: Boolean(compiler.resolveCycleFlashRotations),
-            quoteOverrides: postVictimQuoteMap,
-          });
-          if (!compiled) continue;
-
-          const item = compiler.simulator
-            ? undefined
-            : (buildSolverBatchItem(compiled.profitToken, compiled.executeCalldataHex) ?? undefined);
-          if (!compiler.simulator && !item) continue;
-
-          cycleTrials.push({
-            cycleIndex: cIdx,
-            routeId,
-            edgeIds: compiled.rotatedEdgeIds ?? cycleEdgeIds,
-            profitToken: compiled.profitToken,
-            amountInRaw,
-            amountInWeth: effectiveWethAmt,
-            seedAmountRaw: 0n,
-            maxFlashAmount: compiled.maxFlashAmount ?? primaryRot.maxFlashAmount,
-            executeCalldataHex: compiled.executeCalldataHex,
-            ...(compiled.plan ? { plan: compiled.plan } : {}),
-            ...(item ? { item } : {}),
-          });
-        }
-
-        if (cycleTrials.length > 0) {
-          cyclesTested++;
-          const sortedRaw = cycleTrials.map((t) => t.amountInRaw).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-          const seedRaw = sortedRaw[0]!;
-          cycleRawGridByIndex.set(cIdx, sortedRaw);
-          for (const ct of cycleTrials) {
-            coarseTrials.push({ ...ct, seedAmountRaw: seedRaw });
-          }
-          // CRITICAL: DO NOT break here — evaluate ALL Top-4 distinct candidate cycles in parallel!
-        }
-      }
-
-      if (coarseTrials.length === 0) {
-        return finalizeWithClaim({
-          victimTxHash: tx.hash,
-          outcome: "no_profitable_amount",
-          targetBlock,
-          impact,
-          probedEdgesCount: postVictimQuotes.length,
-          overlayCandidatesCount: enumRes.candidates.length,
-          topCandidates: distinctCycles,
-          diagnostics: {
-            cyclesTested,
-            trialsSimulated: 0,
-            bestGrossWeth: 0n,
-            bestGasUsed: 0n,
-          },
-          timingsMs: {
-            total: performance.now() - startedAt,
-            round1: round1Ms,
-            round2: round2Ms,
-            enumerate: enumRes.elapsedMs,
-            enumerateSeed: enumRes.seedMs,
-            enumerateRust: enumRes.rustMs,
-            enumerateSeedLocal: enumRes.seedDetail.localMs,
-            enumerateSeedEndpoint: enumRes.seedDetail.endpointMs,
-            round3a: performance.now() - r3aStart,
-          },
+        const enumRes = this.opts.graph.enumerateWithPostVictimOverlay(bucketCfg.activeQuotes, {
+          fundingTokens,
+          maxHops: this.maxHops,
+          minSpreadBps: this.minSpreadBps,
+          maxCandidates: Math.max(8, bucketCfg.maxCycles * 2),
+          deadlineAtMs: bucketCfg.enumDeadlineAtMs,
+          ...(bucketCfg.strictEnumDeadline ? { strictDeadline: true } : {}),
+          ...(onlyImprovedSignals ? { onlyImprovedSignals: true } : {}),
+          ...(bucketCfg.passiveQuotes && bucketCfg.passiveQuotes.length > 0
+            ? { passiveOverlayQuotes: bucketCfg.passiveQuotes }
+            : {}),
+          ...(bucketCfg.requirePassiveEdge ? { requirePassiveEdge: true } : {}),
+          ...(bucketCfg.disabledIds ? { disabledOverlayEdgeIds: bucketCfg.disabledIds } : {}),
+          requireOverlayEdge: true,
         });
-      }
+        if (enumRes.candidates.length === 0) {
+          return {
+            outcome: bucketCfg.solverSignal.aborted ? "deadline_or_aborted" : "no_overlay_cycles",
+            enumRes,
+            distinctCycles: [],
+            standingBlocked: false,
+            standingAllowedWinning: true,
+            abortedOrFailed: bucketCfg.solverSignal.aborted,
+          };
+        }
 
-      const runSolverTrials = async (
-        trials: readonly SolverTrial[],
-        control: { readonly signal: AbortSignal; readonly deadlineAtMs: number } = {
-          signal: controller.signal,
-          deadlineAtMs,
-        },
-      ): Promise<{
-        readonly winners: CoarseWinner[];
-        readonly highestGrossWeth: bigint;
-        readonly highestGrossGasUsed: bigint;
-        readonly highestGrossToken?: string;
-      }> => {
-        const winners: CoarseWinner[] = [];
-        let highestGrossWeth = 0n;
-        let highestGrossGasUsed = 0n;
-        let highestGrossToken: string | undefined;
+        const fastDistinctCycles: BackrunOverlayCycleCandidate[] = [];
+        const slowWrapperCycles: BackrunOverlayCycleCandidate[] = [];
+        const seenPoolSets = new Set<string>();
+        for (const cand of enumRes.candidates) {
+          const poolSetKey = cand.edgeIds
+            .map((id) => this.opts.graph.getEdge(id)?.instanceKey ?? id)
+            .sort()
+            .join("|");
+          if (seenPoolSets.has(poolSetKey)) continue;
+          seenPoolSets.add(poolSetKey);
+          const allFast =
+            !compiler.isEdgeFastReady || cand.edgeIds.every((eid) => compiler.isEdgeFastReady!(eid));
+          if (allFast) {
+            fastDistinctCycles.push(cand);
+          } else {
+            slowWrapperCycles.push(cand);
+          }
+          if (fastDistinctCycles.length >= bucketCfg.maxCycles) break;
+        }
+        for (const c of slowWrapperCycles.slice(0, 2)) {
+          for (const eid of c.edgeIds) deferredBackgroundWarmEdges.add(eid);
+        }
+        const distinctCycles: BackrunOverlayCycleCandidate[] = (
+          fastDistinctCycles.length > 0 ? fastDistinctCycles : slowWrapperCycles
+        ).slice(0, bucketCfg.maxCycles);
 
-        const scoreSimOutcome = (
-          trial: SolverTrial,
-          grossRaw: bigint,
-          gasUsed: bigint,
-          preBalance?: bigint,
-          simForRejectCache?: SimulationResult,
-        ) => {
-          if (simForRejectCache && trial.seedAmountRaw > 0n && trial.amountInRaw === trial.seedAmountRaw) {
-            const touchesVictim = trial.edgeIds.some((id) =>
+        const r3aStart = performance.now();
+        const coarseTrials: SolverTrial[] = [];
+        const cycleRawGridByIndex = new Map<number, bigint[]>();
+        let cyclesTested = 0;
+
+        try {
+          if (compiler.prepareEdges) {
+            const allCycleEdges = new Set<string>();
+            for (const c of distinctCycles) {
+              for (const eid of c.edgeIds) allCycleEdges.add(eid);
+            }
+            await compiler.prepareEdges([...allCycleEdges], bucketCfg.solverSignal);
+          }
+
+          for (let cIdx = 0; cIdx < distinctCycles.length; cIdx++) {
+            const candidateCycle = distinctCycles[cIdx]!;
+            const rotations = compiler.resolveCycleFlashRotations
+              ? compiler.resolveCycleFlashRotations(candidateCycle.edgeIds, 2)
+              : (() => {
+                  const single = compiler.resolveCycleFlashRotation?.(candidateCycle.edgeIds);
+                  return single
+                    ? [
+                        {
+                          rotatedEdgeIds: single.rotatedEdgeIds,
+                          flashToken: single.flashToken,
+                          maxFlashAmount: single.maxFlashAmount ?? 0n,
+                          maxFlashAmountWeth: single.maxFlashAmountWeth ?? 0n,
+                        },
+                      ]
+                    : [
+                        {
+                          rotatedEdgeIds: candidateCycle.edgeIds,
+                          flashToken: ADDR.WETH,
+                          maxFlashAmount: 0n,
+                          maxFlashAmountWeth: 0n,
+                        },
+                      ];
+                })();
+            if (rotations.length === 0) continue;
+
+            const primaryRot = rotations[0]!;
+            const cycleEdgeIds = primaryRot.rotatedEdgeIds;
+            const flashToken = primaryRot.flashToken;
+            const routeId = cycleEdgeIds.join("->");
+            const touchesImpactedPool = cycleEdgeIds.some((id) =>
               impactedInstances.has(this.opts.graph.getEdge(id)?.instanceKey ?? id),
             );
-            if (!touchesVictim) {
-              this.simRejectCache.record(trial.routeId, simForRejectCache, {
-                amount: trial.amountInRaw,
-                p: trial.seedAmountRaw,
+            if (!bucketHasStateDiff && !touchesImpactedPool && this.simRejectCache.has(routeId)) {
+              continue;
+            }
+
+            const seenAmountsRaw = new Set<bigint>();
+            const cycleTrials: SolverTrial[] = [];
+            for (const wethAmt of this.coarseGridWeth) {
+              let amountInRaw =
+                flashToken.toLowerCase() === WETH_LOWER
+                  ? wethAmt
+                  : (this.opts.graph.wethToTokenAmount(flashToken, wethAmt) ?? 0n);
+              if (amountInRaw <= 0n) continue;
+              if (primaryRot.maxFlashAmount > 0n && amountInRaw > primaryRot.maxFlashAmount) {
+                amountInRaw = primaryRot.maxFlashAmount;
+              }
+              if (seenAmountsRaw.has(amountInRaw)) continue;
+              seenAmountsRaw.add(amountInRaw);
+
+              const effectiveWethAmt =
+                flashToken.toLowerCase() === WETH_LOWER
+                  ? amountInRaw
+                  : (this.opts.graph.valueTokenInWeth(flashToken, amountInRaw) ?? wethAmt);
+
+              const compiled = compiler.compileCycleExecution({
+                edgeIds: cycleEdgeIds,
+                amountInWeth: effectiveWethAmt,
+                amountIn: amountInRaw,
+                sourceBlock: head.number,
+                sourceBlockHash: head.hash,
+                alreadyRotated: Boolean(compiler.resolveCycleFlashRotations),
+                quoteOverrides: mergedQuoteMap,
+              });
+              if (!compiled) continue;
+
+              const item = compiler.simulator
+                ? undefined
+                : (buildSolverBatchItem(compiled.profitToken, compiled.executeCalldataHex) ?? undefined);
+              if (!compiler.simulator && !item) continue;
+
+              cycleTrials.push({
+                cycleIndex: cIdx,
+                routeId,
+                edgeIds: compiled.rotatedEdgeIds ?? cycleEdgeIds,
+                profitToken: compiled.profitToken,
+                amountInRaw,
+                amountInWeth: effectiveWethAmt,
+                seedAmountRaw: 0n,
+                maxFlashAmount: compiled.maxFlashAmount ?? primaryRot.maxFlashAmount,
+                executeCalldataHex: compiled.executeCalldataHex,
+                ...(compiled.plan ? { plan: compiled.plan } : {}),
+                ...(item ? { item } : {}),
               });
             }
-          }
-          if (grossRaw <= 0n) return;
-          const isWeth = trial.profitToken.toLowerCase() === WETH_LOWER;
-          const grossWeth = isWeth
-            ? grossRaw
-            : this.opts.graph.valueTokenInWeth(trial.profitToken, grossRaw);
-          if (grossWeth === null || grossWeth <= 0n) return;
-          if (grossWeth > highestGrossWeth) {
-            highestGrossWeth = grossWeth;
-            highestGrossGasUsed = gasUsed;
-            highestGrossToken = trial.profitToken;
-          }
-          const useFast = isWeth && canUseFastV3WethSweep(fastV3Sweep, preBalance, grossWeth);
-          const sweepGas = isWeth ? resolveCoinbaseSweepGasOverhead(nativeSweep, useFast) : 0n;
-          const gasLowerBound = minPostRefundGasUnits(gasUsed) + sweepGas;
-          const estNet = grossWeth - gasLowerBound * nextBaseFee;
-          winners.push({
-            trial,
-            grossProfitRaw: grossRaw,
-            grossProfitWeth: grossWeth,
-            ...(preBalance !== undefined ? { preProfitTokenBalance: preBalance } : {}),
-            gasUsed,
-            estNetWei: estNet,
-          });
-        };
 
-        const canUseSharedBatch = Boolean(compiler.simulator && trials.every((t) => t.plan !== undefined));
-        if (canUseSharedBatch) {
-          const simResults = await compiler.simulator!.simulateBatch(
-            trials.map((t) => t.plan!),
-            {
-              source: simSource,
-              header: simHeader,
-              captureAmountEvidence: true,
-              prefixCalls: ethPrefixCalls,
-              ...(hasExtraStateDiff ? { extraStateDiffOverrides } : {}),
-              ...(blockFeeRecipient ? { blockFeeRecipient } : {}),
-              signal: control.signal,
-              deadlineAtMs: control.deadlineAtMs,
+            if (cycleTrials.length > 0) {
+              cyclesTested++;
+              const sortedRaw = cycleTrials.map((t) => t.amountInRaw).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+              const seedRaw = sortedRaw[0]!;
+              cycleRawGridByIndex.set(cIdx, sortedRaw);
+              for (const ct of cycleTrials) {
+                coarseTrials.push({ ...ct, seedAmountRaw: seedRaw });
+              }
+            }
+          }
+
+          if (coarseTrials.length === 0) {
+            return {
+              outcome: "no_profitable_amount",
+              enumRes,
+              distinctCycles,
+              diagnostics: {
+                cyclesTested,
+                trialsSimulated: 0,
+                bestGrossWeth: 0n,
+                bestGasUsed: 0n,
+              },
+              standingBlocked: false,
+              standingAllowedWinning: true,
+              abortedOrFailed: bucketCfg.solverSignal.aborted,
+              round3aMs: performance.now() - r3aStart,
+            };
+          }
+
+          const runSolverTrials = async (
+            trials: readonly SolverTrial[],
+            control: { readonly signal: AbortSignal; readonly deadlineAtMs: number } = {
+              signal: bucketCfg.solverSignal,
+              deadlineAtMs: bucketCfg.solverDeadlineAtMs,
             },
-          );
-          for (let i = 0; i < simResults.length; i++) {
-            const r = simResults[i]!;
-            const trial = trials[i]!;
-            scoreSimOutcome(
-              trial,
-              r.success ? r.grossProfit : 0n,
-              r.gasUsed,
-              r.preProfitTokenBalance,
-              r,
-            );
-          }
-        } else {
-          // Chunk into <= SOLVER_BATCH_MAX_ITEMS_PER_CALL (4) items per call to prevent 1.6M assembly early-stop truncation!
-          const chunks: SolverTrial[][] = [];
-          for (let i = 0; i < trials.length; i += SOLVER_BATCH_MAX_ITEMS_PER_CALL) {
-            chunks.push(trials.slice(i, i + SOLVER_BATCH_MAX_ITEMS_PER_CALL));
-          }
-          await Promise.all(
-            chunks.map(async (chunk) => {
-              const batchCalldata = encodeSolverBatchCalldata(
-                chunk.map((t) => t.item!),
-                SOLVER_BATCH_ITEM_GAS_CAP,
+          ): Promise<{
+            readonly winners: CoarseWinner[];
+            readonly highestGrossWeth: bigint;
+            readonly highestGrossGasUsed: bigint;
+            readonly highestGrossToken?: string;
+          }> => {
+            const winners: CoarseWinner[] = [];
+            let highestGrossWeth = 0n;
+            let highestGrossGasUsed = 0n;
+            let highestGrossToken: string | undefined;
+
+            const scoreSimOutcome = (
+              trial: SolverTrial,
+              grossRaw: bigint,
+              gasUsed: bigint,
+              preBalance?: bigint,
+              simForRejectCache?: SimulationResult,
+            ) => {
+              if (
+                !bucketHasStateDiff &&
+                simForRejectCache &&
+                trial.seedAmountRaw > 0n &&
+                trial.amountInRaw === trial.seedAmountRaw
+              ) {
+                const touchesVictim = trial.edgeIds.some((id) =>
+                  impactedInstances.has(this.opts.graph.getEdge(id)?.instanceKey ?? id),
+                );
+                if (!touchesVictim) {
+                  this.simRejectCache.record(trial.routeId, simForRejectCache, {
+                    amount: trial.amountInRaw,
+                    p: trial.seedAmountRaw,
+                  });
+                }
+              }
+              if (grossRaw <= 0n) return;
+              const isWeth = trial.profitToken.toLowerCase() === WETH_LOWER;
+              const grossWeth = isWeth
+                ? grossRaw
+                : this.opts.graph.valueTokenInWeth(trial.profitToken, grossRaw);
+              if (grossWeth === null || grossWeth <= 0n) return;
+              if (grossWeth > highestGrossWeth) {
+                highestGrossWeth = grossWeth;
+                highestGrossGasUsed = gasUsed;
+                highestGrossToken = trial.profitToken;
+              }
+              const useFast = isWeth && canUseFastV3WethSweep(fastV3Sweep, preBalance, grossWeth);
+              const sweepGas = isWeth ? resolveCoinbaseSweepGasOverhead(nativeSweep, useFast) : 0n;
+              const gasLowerBound = minPostRefundGasUnits(gasUsed) + sweepGas;
+              const estNet = grossWeth - gasLowerBound * nextBaseFee;
+              winners.push({
+                trial,
+                grossProfitRaw: grossRaw,
+                grossProfitWeth: grossWeth,
+                ...(preBalance !== undefined ? { preProfitTokenBalance: preBalance } : {}),
+                gasUsed,
+                estNetWei: estNet,
+              });
+            };
+
+            const canUseSharedBatch = Boolean(compiler.simulator && trials.every((t) => t.plan !== undefined));
+            if (canUseSharedBatch) {
+              const simResults = await compiler.simulator!.simulateBatch(
+                trials.map((t) => t.plan!),
+                {
+                  source: simSource,
+                  header: simHeader,
+                  captureAmountEvidence: true,
+                  prefixCalls: ethPrefixCalls,
+                  ...(bucketHasStateDiff ? { extraStateDiffOverrides: bucketCfg.extraStateDiff } : {}),
+                  ...(bucketCfg.feeRecipient ? { blockFeeRecipient: bucketCfg.feeRecipient } : {}),
+                  signal: control.signal,
+                  deadlineAtMs: control.deadlineAtMs,
+                },
               );
-              const resp = await this.opts.rpc.postSingle(
+              for (let i = 0; i < simResults.length; i++) {
+                const r = simResults[i]!;
+                const trial = trials[i]!;
+                scoreSimOutcome(
+                  trial,
+                  r.success ? r.grossProfit : 0n,
+                  r.gasUsed,
+                  r.preProfitTokenBalance,
+                  r,
+                );
+              }
+            } else {
+              const chunks: SolverTrial[][] = [];
+              for (let i = 0; i < trials.length; i += SOLVER_BATCH_MAX_ITEMS_PER_CALL) {
+                chunks.push(trials.slice(i, i + SOLVER_BATCH_MAX_ITEMS_PER_CALL));
+              }
+              await Promise.all(
+                chunks.map(async (chunk) => {
+                  const batchCalldata = encodeSolverBatchCalldata(
+                    chunk.map((t) => t.item!),
+                    SOLVER_BATCH_ITEM_GAS_CAP,
+                  );
+                  const resp = await this.opts.rpc.postSingle(
+                    {
+                      jsonrpc: "2.0",
+                      id: 1,
+                      method: "eth_simulateV1",
+                      params: [
+                        {
+                          blockStateCalls: [
+                            {
+                              blockOverrides: {
+                                number: toHexQuantity(targetBlock),
+                                time: toHexQuantity(head.timestamp + 12),
+                                baseFeePerGas: "0x0",
+                                feeRecipient: bucketCfg.feeRecipient ?? BACKRUN_COINBASE_SENTINEL,
+                              },
+                              stateOverrides: bucketHasStateDiff
+                                ? mergeExternalStateDiffWithInternal(
+                                    bucketCfg.extraStateDiff,
+                                    {
+                                      [compiler.ownerAddress]: {
+                                        balance: OWNER_SIM_BALANCE_HEX,
+                                        code: buildSolverBatchOwnerCode(compiler.executorAddress),
+                                      },
+                                      ...(compiler.executorRuntimeCode
+                                        ? { [compiler.executorAddress]: { code: compiler.executorRuntimeCode } }
+                                        : {}),
+                                    },
+                                    [compiler.ownerAddress, compiler.executorAddress],
+                                  )
+                                : {
+                                    [compiler.ownerAddress]: {
+                                      balance: OWNER_SIM_BALANCE_HEX,
+                                      code: buildSolverBatchOwnerCode(compiler.executorAddress),
+                                    },
+                                    ...(compiler.executorRuntimeCode
+                                      ? { [compiler.executorAddress]: { code: compiler.executorRuntimeCode } }
+                                      : {}),
+                                  },
+                              calls: [
+                                ...prefixVictimCalls,
+                                {
+                                  from: compiler.ownerAddress,
+                                  to: compiler.ownerAddress,
+                                  value: "0x0",
+                                  data: batchCalldata,
+                                  gas: toHexQuantity(DEFAULT_BATCH_TX_GAS),
+                                  gasPrice: "0x0",
+                                },
+                              ],
+                            },
+                          ],
+                          validation: false,
+                          traceTransfers: false,
+                        },
+                        { blockHash: head.hash, requireCanonical: true },
+                      ],
+                    },
+                    control.signal,
+                  );
+                  if (resp.error) throw new Error(resp.error.message ?? "solver batch rpc error");
+                  const calls = (resp.result as Array<{ calls?: Array<{ status?: string; returnData?: string }> }>)?.[0]?.calls;
+                  if (!calls || calls.length < prefixVictimCalls.length + 1) return;
+                  for (let p = 0; p < prefixVictimCalls.length; p++) {
+                    if (calls[p]?.status !== "0x1") return;
+                  }
+                  const batchCall = calls[calls.length - 1];
+                  if (!batchCall || batchCall.status !== "0x1" || typeof batchCall.returnData !== "string") return;
+                  const decoded = decodeSolverBatchReturnData(
+                    batchCall.returnData,
+                    chunk.length,
+                    SOLVER_BATCH_ITEM_GAS_CAP,
+                  );
+                  for (let i = 0; i < decoded.length; i++) {
+                    const d = decoded[i]!;
+                    if (d.status !== "success") continue;
+                    const grossRaw = d.postBalance > d.preBalance ? d.postBalance - d.preBalance : 0n;
+                    scoreSimOutcome(chunk[i]!, grossRaw, d.gasUsed, d.preBalance);
+                  }
+                }),
+              );
+            }
+
+            winners.sort((a, b) => {
+              const aPos = a.estNetWei > 0n;
+              const bPos = b.estNetWei > 0n;
+              if (aPos !== bPos) return aPos ? -1 : 1;
+              if (aPos) {
+                if (b.estNetWei !== a.estNetWei) return b.estNetWei > a.estNetWei ? 1 : -1;
+                return b.grossProfitWeth > a.grossProfitWeth ? 1 : b.grossProfitWeth < a.grossProfitWeth ? -1 : 0;
+              }
+              if (b.grossProfitWeth !== a.grossProfitWeth) return b.grossProfitWeth > a.grossProfitWeth ? 1 : -1;
+              return b.estNetWei > a.estNetWei ? 1 : b.estNetWei < a.estNetWei ? -1 : 0;
+            });
+            return { winners, highestGrossWeth, highestGrossGasUsed, highestGrossToken };
+          };
+
+          const coarseBatchRes = await runSolverTrials(coarseTrials);
+          const round3aMs = performance.now() - r3aStart;
+          const bestCoarse = coarseBatchRes.winners[0];
+
+          const physicalGasFloorWei = MIN_PHYSICAL_ARB_GAS_FLOOR * nextBaseFee;
+          if (!bestCoarse || bestCoarse.grossProfitWeth <= physicalGasFloorWei) {
+            return {
+              outcome: "no_profitable_amount",
+              enumRes,
+              distinctCycles,
+              diagnostics: {
+                cyclesTested,
+                trialsSimulated: coarseTrials.length,
+                bestGrossWeth: coarseBatchRes.highestGrossWeth,
+                bestGasUsed: coarseBatchRes.highestGrossGasUsed,
+                ...(coarseBatchRes.highestGrossToken ? { flashToken: coarseBatchRes.highestGrossToken } : {}),
+              },
+              standingBlocked: false,
+              standingAllowedWinning: true,
+              abortedOrFailed: bucketCfg.solverSignal.aborted,
+              round3aMs,
+            };
+          }
+
+          const r3bStart = performance.now();
+          const effectiveWalletBalance =
+            this.opts.getOwnerAvailableEthWei?.() ?? VIRTUAL_DRYRUN_WALLET_BALANCE_WEI;
+
+          const buildEvaluatedWaveFromSimResult = (
+            trial: SolverTrial,
+            sim: SimulationResult,
+            waveNum: 1 | 2,
+            loweringReceipt?: StaticLoweringSimReceipt,
+          ): BackrunEvaluatedWave | { readonly failedOutcome: BackrunEvaluationOutcome } => {
+            if (!sim.success || sim.grossProfit <= 0n || sim.gasUsed <= 0n) {
+              return { failedOutcome: "final_verification_failed" };
+            }
+            const profitToken = trial.profitToken;
+            const isWethProfit = profitToken.toLowerCase() === WETH_LOWER;
+
+            if (isWethProfit) {
+              const grossWeth = sim.grossProfit;
+              const useFast0x12 = canUseFastV3WethSweep(fastV3Sweep, sim.preProfitTokenBalance, grossWeth);
+              const sweepOverhead = resolveCoinbaseSweepGasOverhead(nativeSweep, useFast0x12);
+              const totalGasUsed = sim.gasUsed + sweepOverhead;
+              const baseGasCost = totalGasUsed * nextBaseFee;
+              if (grossWeth <= baseGasCost + this.minNetProfitWei) {
+                return { failedOutcome: "net_profit_below_threshold" };
+              }
+              const distributable = grossWeth - baseGasCost;
+              const coinbaseBidWei = (distributable * this.bribeBps) / 10_000n;
+              const netProfitWei = grossWeth - baseGasCost - coinbaseBidWei;
+              if (netProfitWei < this.minNetProfitWei) {
+                return { failedOutcome: "net_profit_below_threshold" };
+              }
+              try {
+                computeSubmissionFees({
+                  measuredGasUsed: totalGasUsed,
+                  targetBaseFee: nextBaseFee,
+                  bribeWei: coinbaseBidWei,
+                  walletBalance: effectiveWalletBalance,
+                  basis: "measured-gas",
+                  paymentMode: "coinbase-transfer",
+                  expectedProfitEth: grossWeth,
+                });
+              } catch {
+                return { failedOutcome: "net_profit_below_threshold" };
+              }
+              const optimalSweep = buildOptimalWethSweepCalldata({
+                executeCalldataHex: sim.calldata,
+                botvmAddress: compiler.executorAddress,
+                ownerAddress: compiler.ownerAddress,
+                grossProfitWeth: grossWeth,
+                bribeWei: coinbaseBidWei,
+                preWethBalance: sim.preProfitTokenBalance,
+                nativeSweepSupported: nativeSweep,
+                fastV3SweepSupported: fastV3Sweep,
+              });
+              return {
+                wave: waveNum,
+                victimTxHash: tx.hash,
+                targetBlock,
+                replacementUuid,
+                ...bucketWaveMeta,
+                edgeIds: trial.edgeIds,
+                amountInWeth: trial.amountInWeth,
+                profitToken: ADDR.WETH,
+                expectedGrossProfitRaw: grossWeth,
+                bribeMode: "coinbase-transfer",
+                maxPriorityFeePerGas: 0n,
+                fastV3SweepSupported: fastV3Sweep,
+                ...(sim.preProfitTokenBalance !== undefined ? { preWethBalance: sim.preProfitTokenBalance } : {}),
+                sweepMode: optimalSweep.mode,
+                ...(loweringReceipt
+                  ? { loweredMode: loweringReceipt.mode, loweredSavedGas: loweringReceipt.savedGas }
+                  : {}),
+                executeCalldataHex: sim.calldata,
+                sweepCalldataHex: optimalSweep.calldataHex,
+                expectedGrossProfitWeth: grossWeth,
+                expectedBaseGasCostWei: baseGasCost,
+                coinbaseBidWei,
+                expectedNetProfitWei: netProfitWei,
+                gasUsed: totalGasUsed,
+                nextBaseFeePerGas: nextBaseFee,
+                evalMs: performance.now() - startedAt,
+              };
+            }
+
+            const grossWeth = this.opts.graph.valueTokenInWeth(profitToken, sim.grossProfit);
+            if (grossWeth === null || grossWeth <= 0n) {
+              return { failedOutcome: "final_verification_failed" };
+            }
+            const totalGasUsed = sim.gasUsed;
+            const baseGasCost = totalGasUsed * nextBaseFee;
+            if (grossWeth <= baseGasCost + this.minNetProfitWei) {
+              return { failedOutcome: "net_profit_below_threshold" };
+            }
+            const distributable = grossWeth - baseGasCost;
+            const desiredBidWei = (distributable * this.bribeBps) / 10_000n;
+            let fees: ReturnType<typeof computeSubmissionFees>;
+            try {
+              fees = computeSubmissionFees({
+                measuredGasUsed: totalGasUsed,
+                targetBaseFee: nextBaseFee,
+                bribeWei: desiredBidWei,
+                walletBalance: effectiveWalletBalance,
+                basis: "measured-gas",
+                paymentMode: "gas-priority-fee",
+                expectedProfitEth: grossWeth,
+              });
+            } catch {
+              return { failedOutcome: "net_profit_below_threshold" };
+            }
+            const coinbaseBidWei = fees.estimatedBribeWei;
+            const netProfitWei = grossWeth - baseGasCost - coinbaseBidWei;
+            if (coinbaseBidWei <= 0n || netProfitWei < this.minNetProfitWei) {
+              return { failedOutcome: "net_profit_below_threshold" };
+            }
+            return {
+              wave: waveNum,
+              victimTxHash: tx.hash,
+              targetBlock,
+              replacementUuid,
+              ...bucketWaveMeta,
+              edgeIds: trial.edgeIds,
+              amountInWeth: trial.amountInWeth,
+              profitToken,
+              expectedGrossProfitRaw: sim.grossProfit,
+              bribeMode: "gas-priority-fee",
+              maxPriorityFeePerGas: fees.priorityFee,
+              fastV3SweepSupported: fastV3Sweep,
+              ...(loweringReceipt
+                ? { loweredMode: loweringReceipt.mode, loweredSavedGas: loweringReceipt.savedGas }
+                : {}),
+              executeCalldataHex: sim.calldata,
+              sweepCalldataHex: sim.calldata,
+              expectedGrossProfitWeth: grossWeth,
+              expectedBaseGasCostWei: baseGasCost,
+              coinbaseBidWei,
+              expectedNetProfitWei: netProfitWei,
+              gasUsed: totalGasUsed,
+              nextBaseFeePerGas: nextBaseFee,
+              evalMs: performance.now() - startedAt,
+            };
+          };
+
+          const verifyMockFallbackWave = async (
+            candidate: CoarseWinner,
+            wave: 1 | 2,
+          ): Promise<BackrunEvaluatedWave | { readonly failedOutcome: BackrunEvaluationOutcome }> => {
+            const profitToken = candidate.trial.profitToken;
+            const isWethProfit = profitToken.toLowerCase() === WETH_LOWER;
+            const useFast0x12 =
+              isWethProfit &&
+              canUseFastV3WethSweep(fastV3Sweep, candidate.preProfitTokenBalance, candidate.grossProfitWeth);
+            const sweepGasOverhead = isWethProfit
+              ? resolveCoinbaseSweepGasOverhead(nativeSweep, useFast0x12)
+              : 0n;
+            const estGasUnits = candidate.gasUsed + sweepGasOverhead + 21_000n;
+            const estBaseCost = estGasUnits * nextBaseFee;
+            if (candidate.grossProfitWeth <= estBaseCost + this.minNetProfitWei) {
+              return { failedOutcome: "net_profit_below_threshold" };
+            }
+            const distributable = candidate.grossProfitWeth - estBaseCost;
+            let coinbaseBidWei = (distributable * this.bribeBps) / 10_000n;
+
+            const mockCoinbase = bucketCfg.feeRecipient ?? BACKRUN_COINBASE_SENTINEL;
+            const observerCode = buildBalancePairObserverCode(compiler.ownerAddress, mockCoinbase);
+            const obsCall = {
+              from: BALANCE_PAIR_SENDER,
+              to: BALANCE_PAIR_OBSERVER,
+              value: "0x0",
+              data: "0x",
+              gas: "0x30000",
+              gasPrice: "0x0",
+            };
+
+            if (isWethProfit) {
+              const sweep = buildOptimalWethSweepCalldata({
+                executeCalldataHex: candidate.trial.executeCalldataHex,
+                botvmAddress: compiler.executorAddress,
+                ownerAddress: compiler.ownerAddress,
+                grossProfitWeth: candidate.grossProfitWeth,
+                bribeWei: coinbaseBidWei,
+                preWethBalance: candidate.preProfitTokenBalance,
+                nativeSweepSupported: nativeSweep,
+                fastV3SweepSupported: fastV3Sweep,
+                useRawEntry: compiler.preferRawEntry,
+              });
+              const finalResp = await this.opts.rpc.postSingle(
                 {
                   jsonrpc: "2.0",
                   id: 1,
@@ -1821,42 +2196,40 @@ export class VictimOverlayEvaluator {
                           blockOverrides: {
                             number: toHexQuantity(targetBlock),
                             time: toHexQuantity(head.timestamp + 12),
-                            baseFeePerGas: "0x0",
-                            feeRecipient: blockFeeRecipient ?? BACKRUN_COINBASE_SENTINEL,
+                            baseFeePerGas: toHexQuantity(nextBaseFee),
+                            feeRecipient: mockCoinbase,
                           },
-                          stateOverrides: hasExtraStateDiff
+                          stateOverrides: bucketHasStateDiff
                             ? mergeExternalStateDiffWithInternal(
-                                extraStateDiffOverrides,
+                                bucketCfg.extraStateDiff,
                                 {
-                                  [compiler.ownerAddress]: {
-                                    balance: OWNER_SIM_BALANCE_HEX,
-                                    code: buildSolverBatchOwnerCode(compiler.executorAddress),
-                                  },
+                                  [compiler.ownerAddress]: { balance: OWNER_SIM_BALANCE_HEX },
+                                  [BALANCE_PAIR_OBSERVER]: { code: observerCode },
                                   ...(compiler.executorRuntimeCode
                                     ? { [compiler.executorAddress]: { code: compiler.executorRuntimeCode } }
                                     : {}),
                                 },
-                                [compiler.ownerAddress, compiler.executorAddress],
+                                [compiler.ownerAddress, compiler.executorAddress, BALANCE_PAIR_OBSERVER, BALANCE_PAIR_SENDER],
                               )
                             : {
-                                [compiler.ownerAddress]: {
-                                  balance: OWNER_SIM_BALANCE_HEX,
-                                  code: buildSolverBatchOwnerCode(compiler.executorAddress),
-                                },
+                                [compiler.ownerAddress]: { balance: OWNER_SIM_BALANCE_HEX },
+                                [BALANCE_PAIR_OBSERVER]: { code: observerCode },
                                 ...(compiler.executorRuntimeCode
                                   ? { [compiler.executorAddress]: { code: compiler.executorRuntimeCode } }
                                   : {}),
                               },
                           calls: [
-                            ...prefixVictimCalls,
+                            ...effectivePrefixRawCalls,
+                            obsCall,
                             {
                               from: compiler.ownerAddress,
-                              to: compiler.ownerAddress,
+                              to: compiler.executorAddress,
                               value: "0x0",
-                              data: batchCalldata,
-                              gas: toHexQuantity(DEFAULT_BATCH_TX_GAS),
-                              gasPrice: "0x0",
+                              data: sweep.calldataHex,
+                              gas: toHexQuantity(DEFAULT_BOT_TX_GAS),
+                              gasPrice: toHexQuantity(nextBaseFee),
                             },
+                            obsCall,
                           ],
                         },
                       ],
@@ -1866,874 +2239,936 @@ export class VictimOverlayEvaluator {
                     { blockHash: head.hash, requireCanonical: true },
                   ],
                 },
-                control.signal,
+                bucketCfg.solverSignal,
               );
-              if (resp.error) throw new Error(resp.error.message ?? "solver batch rpc error");
-              const calls = (resp.result as Array<{ calls?: Array<{ status?: string; returnData?: string }> }>)?.[0]?.calls;
-              const batchCall = calls?.[calls.length - 1];
-              if (!batchCall || batchCall.status !== "0x1" || typeof batchCall.returnData !== "string") return;
-              const decoded = decodeSolverBatchReturnData(
-                batchCall.returnData,
-                chunk.length,
-                SOLVER_BATCH_ITEM_GAS_CAP,
-              );
-              for (let i = 0; i < decoded.length; i++) {
-                const d = decoded[i]!;
-                if (d.status !== "success") continue;
-                const grossRaw = d.postBalance > d.preBalance ? d.postBalance - d.preBalance : 0n;
-                scoreSimOutcome(chunk[i]!, grossRaw, d.gasUsed, d.preBalance);
+              if (finalResp.error) return { failedOutcome: "final_verification_failed" };
+              const fCalls = (
+                finalResp.result as Array<{ calls?: Array<{ status?: string; returnData?: string; gasUsed?: string }> }>
+              )?.[0]?.calls;
+              if (!fCalls || fCalls.length < effectivePrefixRawCalls.length + 3) {
+                return { failedOutcome: "final_verification_failed" };
               }
-            }),
-          );
-        }
+              for (let p = 0; p < effectivePrefixRawCalls.length; p++) {
+                if (fCalls[p]?.status !== "0x1") return { failedOutcome: "final_verification_failed" };
+              }
+              const preCall = fCalls[effectivePrefixRawCalls.length]!;
+              const botCall = fCalls[effectivePrefixRawCalls.length + 1]!;
+              const postCall = fCalls[effectivePrefixRawCalls.length + 2]!;
+              if (preCall.status !== "0x1" || botCall.status !== "0x1" || postCall.status !== "0x1") {
+                return { failedOutcome: "final_verification_failed" };
+              }
+              const preBal = decodeBalancePair(preCall.returnData ?? "");
+              const postBal = decodeBalancePair(postCall.returnData ?? "");
+              const actualGasUsed = parseHexQuantity(botCall.gasUsed);
+              if (!preBal || !postBal || actualGasUsed === null || actualGasUsed <= 0n) {
+                return { failedOutcome: "final_verification_failed" };
+              }
+              const actualCoinbaseDelta = postBal.coinbaseBal - preBal.coinbaseBal;
+              if (actualCoinbaseDelta !== coinbaseBidWei) {
+                return { failedOutcome: "final_verification_failed" };
+              }
+              const actualBaseGasCost = actualGasUsed * nextBaseFee;
+              const actualOwnerNetDelta = postBal.ownerBal - preBal.ownerBal;
+              const expectedOwnerNet = candidate.grossProfitWeth - coinbaseBidWei - actualBaseGasCost;
+              if (actualOwnerNetDelta < expectedOwnerNet || actualOwnerNetDelta < this.minNetProfitWei) {
+                return { failedOutcome: "net_profit_below_threshold" };
+              }
+              return {
+                wave,
+                victimTxHash: tx.hash,
+                targetBlock,
+                replacementUuid,
+                ...bucketWaveMeta,
+                edgeIds: candidate.trial.edgeIds,
+                amountInWeth: candidate.trial.amountInWeth,
+                profitToken: ADDR.WETH,
+                expectedGrossProfitRaw: candidate.grossProfitRaw,
+                bribeMode: "coinbase-transfer",
+                maxPriorityFeePerGas: 0n,
+                fastV3SweepSupported: fastV3Sweep,
+                ...(candidate.preProfitTokenBalance !== undefined
+                  ? { preWethBalance: candidate.preProfitTokenBalance }
+                  : {}),
+                sweepMode: sweep.mode,
+                executeCalldataHex: candidate.trial.executeCalldataHex,
+                sweepCalldataHex: sweep.calldataHex,
+                expectedGrossProfitWeth: candidate.grossProfitWeth,
+                expectedBaseGasCostWei: actualBaseGasCost,
+                coinbaseBidWei,
+                expectedNetProfitWei: actualOwnerNetDelta,
+                gasUsed: actualGasUsed,
+                nextBaseFeePerGas: nextBaseFee,
+                evalMs: performance.now() - startedAt,
+              };
+            }
 
-        winners.sort((a, b) => {
-          const aPos = a.estNetWei > 0n;
-          const bPos = b.estNetWei > 0n;
-          if (aPos !== bPos) return aPos ? -1 : 1;
-          if (aPos) {
-            if (b.estNetWei !== a.estNetWei) return b.estNetWei > a.estNetWei ? 1 : -1;
-            return b.grossProfitWeth > a.grossProfitWeth ? 1 : b.grossProfitWeth < a.grossProfitWeth ? -1 : 0;
-          }
-          if (b.grossProfitWeth !== a.grossProfitWeth) return b.grossProfitWeth > a.grossProfitWeth ? 1 : -1;
-          return b.estNetWei > a.estNetWei ? 1 : b.estNetWei < a.estNetWei ? -1 : 0;
-        });
-        return { winners, highestGrossWeth, highestGrossGasUsed, highestGrossToken };
-      };
-
-      const coarseBatchRes = await runSolverTrials(coarseTrials);
-      const round3aMs = performance.now() - r3aStart;
-      const bestCoarse = coarseBatchRes.winners[0];
-
-      // Zero-guesswork physical admission floor (60k gas): never guess how much gas lowering
-      // will save — every candidate above bare physical tx gas enters Round 3b for actual
-      // BotVM v3 lowering and is judged purely by its real measured lowered `gasUsed`.
-      const physicalGasFloorWei = MIN_PHYSICAL_ARB_GAS_FLOOR * nextBaseFee;
-      if (!bestCoarse || bestCoarse.grossProfitWeth <= physicalGasFloorWei) {
-        return {
-          victimTxHash: tx.hash,
-          outcome: "no_profitable_amount",
-          targetBlock,
-          impact,
-          probedEdgesCount: postVictimQuotes.length,
-          overlayCandidatesCount: enumRes.candidates.length,
-          topCandidates: distinctCycles,
-          diagnostics: {
-            cyclesTested,
-            trialsSimulated: coarseTrials.length,
-            bestGrossWeth: coarseBatchRes.highestGrossWeth,
-            bestGasUsed: coarseBatchRes.highestGrossGasUsed,
-            ...(coarseBatchRes.highestGrossToken ? { flashToken: coarseBatchRes.highestGrossToken } : {}),
-          },
-          timingsMs: {
-            total: performance.now() - startedAt,
-            round1: round1Ms,
-            round2: round2Ms,
-            enumerate: enumRes.elapsedMs,
-            enumerateSeed: enumRes.seedMs,
-            enumerateRust: enumRes.rustMs,
-            enumerateSeedLocal: enumRes.seedDetail.localMs,
-            enumerateSeedEndpoint: enumRes.seedDetail.endpointMs,
-            round3a: round3aMs,
-          },
-        };
-      }
-
-      // 5. Round 3b: Unified Final Verification + Dual-Track Early Wave 1 + BotVM v3 Lowering / Rescue + Wave 2 Refine
-      const r3bStart = performance.now();
-      const effectiveWalletBalance =
-        this.opts.getOwnerAvailableEthWei?.() ?? VIRTUAL_DRYRUN_WALLET_BALANCE_WEI;
-
-      const buildEvaluatedWaveFromSimResult = (
-        trial: SolverTrial,
-        sim: SimulationResult,
-        waveNum: 1 | 2,
-        loweringReceipt?: StaticLoweringSimReceipt,
-      ): BackrunEvaluatedWave | { readonly failedOutcome: BackrunEvaluationOutcome } => {
-        if (!sim.success || sim.grossProfit <= 0n || sim.gasUsed <= 0n) {
-          return { failedOutcome: "final_verification_failed" };
-        }
-        const profitToken = trial.profitToken;
-        const isWethProfit = profitToken.toLowerCase() === WETH_LOWER;
-
-        if (isWethProfit) {
-          const grossWeth = sim.grossProfit;
-          const useFast0x12 = canUseFastV3WethSweep(fastV3Sweep, sim.preProfitTokenBalance, grossWeth);
-          const sweepOverhead = resolveCoinbaseSweepGasOverhead(nativeSweep, useFast0x12);
-          const totalGasUsed = sim.gasUsed + sweepOverhead;
-          const baseGasCost = totalGasUsed * nextBaseFee;
-          if (grossWeth <= baseGasCost + this.minNetProfitWei) {
-            return { failedOutcome: "net_profit_below_threshold" };
-          }
-          const distributable = grossWeth - baseGasCost;
-          const coinbaseBidWei = (distributable * this.bribeBps) / 10_000n;
-          const netProfitWei = grossWeth - baseGasCost - coinbaseBidWei;
-          if (netProfitWei < this.minNetProfitWei) {
-            return { failedOutcome: "net_profit_below_threshold" };
-          }
-          try {
-            computeSubmissionFees({
-              measuredGasUsed: totalGasUsed,
-              targetBaseFee: nextBaseFee,
-              bribeWei: coinbaseBidWei,
-              walletBalance: effectiveWalletBalance,
-              basis: "measured-gas",
-              paymentMode: "coinbase-transfer",
-              expectedProfitEth: grossWeth,
-            });
-          } catch {
-            return { failedOutcome: "net_profit_below_threshold" };
-          }
-          const optimalSweep = buildOptimalWethSweepCalldata({
-            executeCalldataHex: sim.calldata,
-            botvmAddress: compiler.executorAddress,
-            ownerAddress: compiler.ownerAddress,
-            grossProfitWeth: grossWeth,
-            bribeWei: coinbaseBidWei,
-            preWethBalance: sim.preProfitTokenBalance,
-            nativeSweepSupported: nativeSweep,
-            fastV3SweepSupported: fastV3Sweep,
-          });
-          return {
-            wave: waveNum,
-            victimTxHash: tx.hash,
-            targetBlock,
-            replacementUuid,
-            ...waveOriginMeta,
-            edgeIds: trial.edgeIds,
-            amountInWeth: trial.amountInWeth,
-            profitToken: ADDR.WETH,
-            expectedGrossProfitRaw: grossWeth,
-            bribeMode: "coinbase-transfer",
-            maxPriorityFeePerGas: 0n,
-            fastV3SweepSupported: fastV3Sweep,
-            ...(sim.preProfitTokenBalance !== undefined ? { preWethBalance: sim.preProfitTokenBalance } : {}),
-            sweepMode: optimalSweep.mode,
-            ...(loweringReceipt
-              ? { loweredMode: loweringReceipt.mode, loweredSavedGas: loweringReceipt.savedGas }
-              : {}),
-            executeCalldataHex: sim.calldata,
-            sweepCalldataHex: optimalSweep.calldataHex,
-            expectedGrossProfitWeth: grossWeth,
-            expectedBaseGasCostWei: baseGasCost,
-            coinbaseBidWei,
-            expectedNetProfitWei: netProfitWei,
-            gasUsed: totalGasUsed,
-            nextBaseFeePerGas: nextBaseFee,
-            evalMs: performance.now() - startedAt,
-          };
-        }
-
-        // Non-WETH flashloan profit token: compute exact fees via shared computeSubmissionFees
-        const grossWeth = this.opts.graph.valueTokenInWeth(profitToken, sim.grossProfit);
-        if (grossWeth === null || grossWeth <= 0n) {
-          return { failedOutcome: "final_verification_failed" };
-        }
-        const totalGasUsed = sim.gasUsed;
-        const baseGasCost = totalGasUsed * nextBaseFee;
-        if (grossWeth <= baseGasCost + this.minNetProfitWei) {
-          return { failedOutcome: "net_profit_below_threshold" };
-        }
-        const distributable = grossWeth - baseGasCost;
-        const desiredBidWei = (distributable * this.bribeBps) / 10_000n;
-        let fees: ReturnType<typeof computeSubmissionFees>;
-        try {
-          fees = computeSubmissionFees({
-            measuredGasUsed: totalGasUsed,
-            targetBaseFee: nextBaseFee,
-            bribeWei: desiredBidWei,
-            walletBalance: effectiveWalletBalance,
-            basis: "measured-gas",
-            paymentMode: "gas-priority-fee",
-            expectedProfitEth: grossWeth,
-          });
-        } catch {
-          return { failedOutcome: "net_profit_below_threshold" };
-        }
-        const coinbaseBidWei = fees.estimatedBribeWei;
-        const netProfitWei = grossWeth - baseGasCost - coinbaseBidWei;
-        if (coinbaseBidWei <= 0n || netProfitWei < this.minNetProfitWei) {
-          return { failedOutcome: "net_profit_below_threshold" };
-        }
-        return {
-          wave: waveNum,
-          victimTxHash: tx.hash,
-          targetBlock,
-          replacementUuid,
-          ...waveOriginMeta,
-          edgeIds: trial.edgeIds,
-          amountInWeth: trial.amountInWeth,
-          profitToken,
-          expectedGrossProfitRaw: sim.grossProfit,
-          bribeMode: "gas-priority-fee",
-          maxPriorityFeePerGas: fees.priorityFee,
-          fastV3SweepSupported: fastV3Sweep,
-          ...(loweringReceipt
-            ? { loweredMode: loweringReceipt.mode, loweredSavedGas: loweringReceipt.savedGas }
-            : {}),
-          executeCalldataHex: sim.calldata,
-          sweepCalldataHex: sim.calldata,
-          expectedGrossProfitWeth: grossWeth,
-          expectedBaseGasCostWei: baseGasCost,
-          coinbaseBidWei,
-          expectedNetProfitWei: netProfitWei,
-          gasUsed: totalGasUsed,
-          nextBaseFeePerGas: nextBaseFee,
-          evalMs: performance.now() - startedAt,
-        };
-      };
-
-      // Mock fallback verifier (used ONLY when unit-test mock compiler lacks EthSimulateV1Simulator)
-      const verifyMockFallbackWave = async (
-        candidate: CoarseWinner,
-        wave: 1 | 2,
-      ): Promise<BackrunEvaluatedWave | { readonly failedOutcome: BackrunEvaluationOutcome }> => {
-        const profitToken = candidate.trial.profitToken;
-        const isWethProfit = profitToken.toLowerCase() === WETH_LOWER;
-        const useFast0x12 =
-          isWethProfit &&
-          canUseFastV3WethSweep(fastV3Sweep, candidate.preProfitTokenBalance, candidate.grossProfitWeth);
-        const sweepGasOverhead = isWethProfit
-          ? resolveCoinbaseSweepGasOverhead(nativeSweep, useFast0x12)
-          : 0n;
-        const estGasUnits = candidate.gasUsed + sweepGasOverhead + 21_000n;
-        const estBaseCost = estGasUnits * nextBaseFee;
-        if (candidate.grossProfitWeth <= estBaseCost + this.minNetProfitWei) {
-          return { failedOutcome: "net_profit_below_threshold" };
-        }
-        const distributable = candidate.grossProfitWeth - estBaseCost;
-        let coinbaseBidWei = (distributable * this.bribeBps) / 10_000n;
-
-        const observerCode = buildBalancePairObserverCode(compiler.ownerAddress, BACKRUN_COINBASE_SENTINEL);
-        const obsCall = {
-          from: BALANCE_PAIR_SENDER,
-          to: BALANCE_PAIR_OBSERVER,
-          value: "0x0",
-          data: "0x",
-          gas: "0x30000",
-          gasPrice: "0x0",
-        };
-
-        if (isWethProfit) {
-          const sweep = buildOptimalWethSweepCalldata({
-            executeCalldataHex: candidate.trial.executeCalldataHex,
-            botvmAddress: compiler.executorAddress,
-            ownerAddress: compiler.ownerAddress,
-            grossProfitWeth: candidate.grossProfitWeth,
-            bribeWei: coinbaseBidWei,
-            preWethBalance: candidate.preProfitTokenBalance,
-            nativeSweepSupported: nativeSweep,
-            fastV3SweepSupported: fastV3Sweep,
-            useRawEntry: compiler.preferRawEntry,
-          });
-          const finalResp = await this.opts.rpc.postSingle(
-            {
-              jsonrpc: "2.0",
-              id: 1,
-              method: "eth_simulateV1",
-              params: [
-                {
-                  blockStateCalls: [
-                    {
-                      blockOverrides: {
-                        number: toHexQuantity(targetBlock),
-                        time: toHexQuantity(head.timestamp + 12),
-                        baseFeePerGas: toHexQuantity(nextBaseFee),
-                        feeRecipient: BACKRUN_COINBASE_SENTINEL,
-                      },
-                      stateOverrides: hasExtraStateDiff
-                        ? mergeExternalStateDiffWithInternal(
-                            extraStateDiffOverrides,
-                            {
+            let fees: ReturnType<typeof computeSubmissionFees>;
+            try {
+              fees = computeSubmissionFees({
+                measuredGasUsed: estGasUnits,
+                targetBaseFee: nextBaseFee,
+                bribeWei: coinbaseBidWei,
+                walletBalance: effectiveWalletBalance,
+                basis: "measured-gas",
+                paymentMode: "gas-priority-fee",
+                expectedProfitEth: candidate.grossProfitWeth,
+              });
+            } catch {
+              return { failedOutcome: "net_profit_below_threshold" };
+            }
+            coinbaseBidWei = fees.estimatedBribeWei;
+            const priorityFeePerGas = fees.priorityFee;
+            if (priorityFeePerGas <= 0n) {
+              return { failedOutcome: "net_profit_below_threshold" };
+            }
+            const balOfCalldata =
+              "0x70a08231" + compiler.executorAddress.toLowerCase().replace(/^0x/, "").padStart(64, "0");
+            const tokBalCall = {
+              from: BALANCE_PAIR_SENDER,
+              to: profitToken,
+              value: "0x0",
+              data: balOfCalldata,
+              gas: "0x30000",
+              gasPrice: "0x0",
+            };
+            const finalResp = await this.opts.rpc.postSingle(
+              {
+                jsonrpc: "2.0",
+                id: 1,
+                method: "eth_simulateV1",
+                params: [
+                  {
+                    blockStateCalls: [
+                      {
+                        blockOverrides: {
+                          number: toHexQuantity(targetBlock),
+                          time: toHexQuantity(head.timestamp + 12),
+                          baseFeePerGas: toHexQuantity(nextBaseFee),
+                          feeRecipient: mockCoinbase,
+                        },
+                        stateOverrides: bucketHasStateDiff
+                          ? mergeExternalStateDiffWithInternal(
+                              bucketCfg.extraStateDiff,
+                              {
+                                [compiler.ownerAddress]: { balance: OWNER_SIM_BALANCE_HEX },
+                                [BALANCE_PAIR_OBSERVER]: { code: observerCode },
+                                ...(compiler.executorRuntimeCode
+                                  ? { [compiler.executorAddress]: { code: compiler.executorRuntimeCode } }
+                                  : {}),
+                              },
+                              [compiler.ownerAddress, compiler.executorAddress, BALANCE_PAIR_OBSERVER, BALANCE_PAIR_SENDER],
+                            )
+                          : {
                               [compiler.ownerAddress]: { balance: OWNER_SIM_BALANCE_HEX },
                               [BALANCE_PAIR_OBSERVER]: { code: observerCode },
                               ...(compiler.executorRuntimeCode
                                 ? { [compiler.executorAddress]: { code: compiler.executorRuntimeCode } }
                                 : {}),
                             },
-                            [compiler.ownerAddress, compiler.executorAddress, BALANCE_PAIR_OBSERVER, BALANCE_PAIR_SENDER],
-                          )
-                        : {
-                            [compiler.ownerAddress]: { balance: OWNER_SIM_BALANCE_HEX },
-                            [BALANCE_PAIR_OBSERVER]: { code: observerCode },
-                            ...(compiler.executorRuntimeCode
-                              ? { [compiler.executorAddress]: { code: compiler.executorRuntimeCode } }
-                              : {}),
-                          },
-                      calls: [
-                        ...effectivePrefixRawCalls,
-                        obsCall,
-                        {
-                          from: compiler.ownerAddress,
-                          to: compiler.executorAddress,
-                          value: "0x0",
-                          data: sweep.calldataHex,
-                          gas: toHexQuantity(DEFAULT_BOT_TX_GAS),
-                          gasPrice: toHexQuantity(nextBaseFee),
-                        },
-                        obsCall,
-                      ],
-                    },
-                  ],
-                  validation: false,
-                  traceTransfers: false,
-                },
-                { blockHash: head.hash, requireCanonical: true },
-              ],
-            },
-            controller.signal,
-          );
-          if (finalResp.error) return { failedOutcome: "final_verification_failed" };
-          const fCalls = (
-            finalResp.result as Array<{ calls?: Array<{ status?: string; returnData?: string; gasUsed?: string }> }>
-          )?.[0]?.calls;
-          if (!fCalls || fCalls.length < effectivePrefixRawCalls.length + 3) {
-            return { failedOutcome: "final_verification_failed" };
-          }
-          const preCall = fCalls[effectivePrefixRawCalls.length]!;
-          const botCall = fCalls[effectivePrefixRawCalls.length + 1]!;
-          const postCall = fCalls[effectivePrefixRawCalls.length + 2]!;
-          if (preCall.status !== "0x1" || botCall.status !== "0x1" || postCall.status !== "0x1") {
-            return { failedOutcome: "final_verification_failed" };
-          }
-          const preBal = decodeBalancePair(preCall.returnData ?? "");
-          const postBal = decodeBalancePair(postCall.returnData ?? "");
-          const actualGasUsed = parseHexQuantity(botCall.gasUsed);
-          if (!preBal || !postBal || actualGasUsed === null || actualGasUsed <= 0n) {
-            return { failedOutcome: "final_verification_failed" };
-          }
-          const actualCoinbaseDelta = postBal.coinbaseBal - preBal.coinbaseBal;
-          if (actualCoinbaseDelta !== coinbaseBidWei) {
-            return { failedOutcome: "final_verification_failed" };
-          }
-          const actualBaseGasCost = actualGasUsed * nextBaseFee;
-          const actualOwnerNetDelta = postBal.ownerBal - preBal.ownerBal;
-          const expectedOwnerNet = candidate.grossProfitWeth - coinbaseBidWei - actualBaseGasCost;
-          if (actualOwnerNetDelta < expectedOwnerNet || actualOwnerNetDelta < this.minNetProfitWei) {
-            return { failedOutcome: "net_profit_below_threshold" };
-          }
-          return {
-            wave,
-            victimTxHash: tx.hash,
-            targetBlock,
-            replacementUuid,
-            ...waveOriginMeta,
-            edgeIds: candidate.trial.edgeIds,
-            amountInWeth: candidate.trial.amountInWeth,
-            profitToken: ADDR.WETH,
-            expectedGrossProfitRaw: candidate.grossProfitRaw,
-            bribeMode: "coinbase-transfer",
-            maxPriorityFeePerGas: 0n,
-            fastV3SweepSupported: fastV3Sweep,
-            ...(candidate.preProfitTokenBalance !== undefined
-              ? { preWethBalance: candidate.preProfitTokenBalance }
-              : {}),
-            sweepMode: sweep.mode,
-            executeCalldataHex: candidate.trial.executeCalldataHex,
-            sweepCalldataHex: sweep.calldataHex,
-            expectedGrossProfitWeth: candidate.grossProfitWeth,
-            expectedBaseGasCostWei: actualBaseGasCost,
-            coinbaseBidWei,
-            expectedNetProfitWei: actualOwnerNetDelta,
-            gasUsed: actualGasUsed,
-            nextBaseFeePerGas: nextBaseFee,
-            evalMs: performance.now() - startedAt,
-          };
-        }
-
-        let fees: ReturnType<typeof computeSubmissionFees>;
-        try {
-          fees = computeSubmissionFees({
-            measuredGasUsed: estGasUnits,
-            targetBaseFee: nextBaseFee,
-            bribeWei: coinbaseBidWei,
-            walletBalance: effectiveWalletBalance,
-            basis: "measured-gas",
-            paymentMode: "gas-priority-fee",
-            expectedProfitEth: candidate.grossProfitWeth,
-          });
-        } catch {
-          return { failedOutcome: "net_profit_below_threshold" };
-        }
-        coinbaseBidWei = fees.estimatedBribeWei;
-        const priorityFeePerGas = fees.priorityFee;
-        if (priorityFeePerGas <= 0n) {
-          return { failedOutcome: "net_profit_below_threshold" };
-        }
-        const balOfCalldata =
-          "0x70a08231" + compiler.executorAddress.toLowerCase().replace(/^0x/, "").padStart(64, "0");
-        const tokBalCall = {
-          from: BALANCE_PAIR_SENDER,
-          to: profitToken,
-          value: "0x0",
-          data: balOfCalldata,
-          gas: "0x30000",
-          gasPrice: "0x0",
-        };
-        const finalResp = await this.opts.rpc.postSingle(
-          {
-            jsonrpc: "2.0",
-            id: 1,
-            method: "eth_simulateV1",
-            params: [
-              {
-                blockStateCalls: [
-                  {
-                    blockOverrides: {
-                      number: toHexQuantity(targetBlock),
-                      time: toHexQuantity(head.timestamp + 12),
-                      baseFeePerGas: toHexQuantity(nextBaseFee),
-                      feeRecipient: BACKRUN_COINBASE_SENTINEL,
-                    },
-                    stateOverrides: hasExtraStateDiff
-                      ? mergeExternalStateDiffWithInternal(
-                          extraStateDiffOverrides,
+                        calls: [
+                          ...effectivePrefixRawCalls,
+                          obsCall,
+                          tokBalCall,
                           {
-                            [compiler.ownerAddress]: { balance: OWNER_SIM_BALANCE_HEX },
-                            [BALANCE_PAIR_OBSERVER]: { code: observerCode },
-                            ...(compiler.executorRuntimeCode
-                              ? { [compiler.executorAddress]: { code: compiler.executorRuntimeCode } }
-                              : {}),
+                            from: compiler.ownerAddress,
+                            to: compiler.executorAddress,
+                            value: "0x0",
+                            data: candidate.trial.executeCalldataHex,
+                            gas: toHexQuantity(DEFAULT_BOT_TX_GAS),
+                            maxFeePerGas: toHexQuantity(nextBaseFee + priorityFeePerGas),
+                            maxPriorityFeePerGas: toHexQuantity(priorityFeePerGas),
                           },
-                          [compiler.ownerAddress, compiler.executorAddress, BALANCE_PAIR_OBSERVER, BALANCE_PAIR_SENDER],
-                        )
-                      : {
-                          [compiler.ownerAddress]: { balance: OWNER_SIM_BALANCE_HEX },
-                          [BALANCE_PAIR_OBSERVER]: { code: observerCode },
-                          ...(compiler.executorRuntimeCode
-                            ? { [compiler.executorAddress]: { code: compiler.executorRuntimeCode } }
-                            : {}),
-                        },
-                    calls: [
-                      ...effectivePrefixRawCalls,
-                      obsCall,
-                      tokBalCall,
-                      {
-                        from: compiler.ownerAddress,
-                        to: compiler.executorAddress,
-                        value: "0x0",
-                        data: candidate.trial.executeCalldataHex,
-                        gas: toHexQuantity(DEFAULT_BOT_TX_GAS),
-                        maxFeePerGas: toHexQuantity(nextBaseFee + priorityFeePerGas),
-                        maxPriorityFeePerGas: toHexQuantity(priorityFeePerGas),
+                          obsCall,
+                          tokBalCall,
+                        ],
                       },
-                      obsCall,
-                      tokBalCall,
                     ],
+                    validation: false,
+                    traceTransfers: false,
                   },
+                  { blockHash: head.hash, requireCanonical: true },
                 ],
-                validation: false,
-                traceTransfers: false,
               },
-              { blockHash: head.hash, requireCanonical: true },
-            ],
-          },
-          controller.signal,
-        );
-        if (finalResp.error) return { failedOutcome: "final_verification_failed" };
-        const fCalls = (
-          finalResp.result as Array<{ calls?: Array<{ status?: string; returnData?: string; gasUsed?: string }> }>
-        )?.[0]?.calls;
-        if (!fCalls || fCalls.length < effectivePrefixRawCalls.length + 5) {
-          return { failedOutcome: "final_verification_failed" };
-        }
-        const preObs = fCalls[effectivePrefixRawCalls.length]!;
-        const preTok = fCalls[effectivePrefixRawCalls.length + 1]!;
-        const botCall = fCalls[effectivePrefixRawCalls.length + 2]!;
-        const postObs = fCalls[effectivePrefixRawCalls.length + 3]!;
-        const postTok = fCalls[effectivePrefixRawCalls.length + 4]!;
-        if (
-          preObs.status !== "0x1" ||
-          preTok.status !== "0x1" ||
-          botCall.status !== "0x1" ||
-          postObs.status !== "0x1" ||
-          postTok.status !== "0x1"
-        ) {
-          return { failedOutcome: "final_verification_failed" };
-        }
-        const preBal = decodeBalancePair(preObs.returnData ?? "");
-        const postBal = decodeBalancePair(postObs.returnData ?? "");
-        const preTokBal = parseHexQuantity(preTok.returnData);
-        const postTokBal = parseHexQuantity(postTok.returnData);
-        const actualGasUsed = parseHexQuantity(botCall.gasUsed);
-        if (
-          !preBal ||
-          !postBal ||
-          preTokBal === null ||
-          postTokBal === null ||
-          actualGasUsed === null ||
-          actualGasUsed <= 0n
-        ) {
-          return { failedOutcome: "final_verification_failed" };
-        }
-        const actualTokenProfit = postTokBal > preTokBal ? postTokBal - preTokBal : 0n;
-        if (actualTokenProfit <= 0n || actualTokenProfit < candidate.grossProfitRaw) {
-          return { failedOutcome: "final_verification_failed" };
-        }
-        const actualGrossWeth =
-          this.opts.graph.valueTokenInWeth(profitToken, actualTokenProfit) ?? candidate.grossProfitWeth;
-        const actualBaseGasCost = actualGasUsed * nextBaseFee;
-        let actualFees: ReturnType<typeof computeSubmissionFees>;
-        try {
-          actualFees = computeSubmissionFees({
-            measuredGasUsed: actualGasUsed,
-            targetBaseFee: nextBaseFee,
-            bribeWei: ((actualGrossWeth - actualBaseGasCost) * this.bribeBps) / 10_000n,
-            walletBalance: effectiveWalletBalance,
-            basis: "measured-gas",
-            paymentMode: "gas-priority-fee",
-            expectedProfitEth: actualGrossWeth,
-          });
-        } catch {
-          return { failedOutcome: "net_profit_below_threshold" };
-        }
-        const appliedBid = actualFees.estimatedBribeWei;
-        const actualNetWeth = actualGrossWeth - actualBaseGasCost - appliedBid;
-        if (appliedBid <= 0n || actualNetWeth < this.minNetProfitWei) {
-          return { failedOutcome: "net_profit_below_threshold" };
-        }
-        return {
-          wave,
-          victimTxHash: tx.hash,
-          targetBlock,
-          replacementUuid,
-          ...waveOriginMeta,
-          edgeIds: candidate.trial.edgeIds,
-          amountInWeth: candidate.trial.amountInWeth,
-          profitToken,
-          expectedGrossProfitRaw: actualTokenProfit,
-          bribeMode: "gas-priority-fee",
-          maxPriorityFeePerGas: actualFees.priorityFee,
-          fastV3SweepSupported: fastV3Sweep,
-          executeCalldataHex: candidate.trial.executeCalldataHex,
-          sweepCalldataHex: candidate.trial.executeCalldataHex,
-          expectedGrossProfitWeth: actualGrossWeth,
-          expectedBaseGasCostWei: actualBaseGasCost,
-          coinbaseBidWei: appliedBid,
-          expectedNetProfitWei: actualNetWeth,
-          gasUsed: actualGasUsed,
-          nextBaseFeePerGas: nextBaseFee,
-          evalMs: performance.now() - startedAt,
-        };
-      };
-
-      // Shared StandingGuard at the submit gate: unauthorized standing positions are
-      // evaluated and reported, never handed to the bundle channel.
-      let standingBlocked = false;
-      const standingAllowed = (edgeIds: readonly string[]): boolean => evaluateStandingGuard(
-        edgeIds.map((id) => {
-          const te = this.opts.graph.getEdge(id)?.tokenEdge;
-          return te
-            ? { leavesStandingPosition: te.leavesStandingPosition, slotKind: te.slotKind, protocolAction: te.protocolAction }
-            : { leavesStandingPosition: true };
-        }),
-        this.opts.standingMarkerPath,
-      ).allowed;
-      const emitWave = async (wave: BackrunEvaluatedWave): Promise<void> => {
-        if (!standingAllowed(wave.edgeIds)) {
-          standingBlocked = true;
-          return;
-        }
-        await dispatchWaveReady?.(wave);
-      };
-      let winningWave: BackrunEvaluatedWave | undefined;
-      let terminalFailedOutcome: BackrunEvaluationOutcome = "final_verification_failed";
-      let totalTrialsSimulated = coarseTrials.length;
-      let diagBestGrossWeth = bestCoarse.grossProfitWeth;
-      let diagBestGasUsed = bestCoarse.gasUsed;
-      let diagLoweredReceipt: StaticLoweringSimReceipt | undefined;
-      let diagSweepMode: WethSweepEncodingMode | undefined;
-
-      if (compiler.simulator && bestCoarse.trial.plan) {
-        // Dedicated Round 3b tail budget so slow Round 1-3a never starves BotVM v3 static lowering
-        // or Wave 2 amount refinement, while still honoring external cancellation.
-        const r3bDeadlineAtMs = Math.max(deadlineAtMs, Date.now() + this.round3bTailBudgetMs);
-        const r3bController = new AbortController();
-        const r3bTimeoutMs = Math.max(1, r3bDeadlineAtMs - Date.now());
-        const r3bTimer = setTimeout(
-          () => r3bController.abort(new Error("backrun Round 3b tail budget exceeded")),
-          r3bTimeoutMs,
-        );
-        const onR3bExternalAbort = () =>
-          r3bController.abort(externalSignal?.reason ?? new Error("external abort"));
-        if (externalSignal?.aborted) onR3bExternalAbort();
-        else externalSignal?.addEventListener("abort", onR3bExternalAbort, { once: true });
-
-        const pendingDispatches: Promise<void>[] = [];
-        const dispatchWaveAsync = (wave: BackrunEvaluatedWave): Promise<void> => {
-          const p = Promise.resolve()
-            .then(() => emitWave(wave))
-            .then(
-              () => undefined,
-              () => undefined,
+              bucketCfg.solverSignal,
             );
-          pendingDispatches.push(p);
-          return p;
-        };
-
-        try {
-          // Unified Single-Engine Path: Round 3b-1 standalone simulation + shared dual-mode
-          // `runFinalSimWithLowering` (async non-blocking Wave 1 + unconditional real-gas lowering).
-          const unloweredSim = await compiler.simulator.simulate(bestCoarse.trial.plan, {
-            source: simSource,
-            header: simHeader,
-            captureAmountEvidence: false,
-            prefixCalls: ethPrefixCalls,
-            ...(hasExtraStateDiff ? { extraStateDiffOverrides } : {}),
-            ...(blockFeeRecipient ? { blockFeeRecipient } : {}),
-            signal: r3bController.signal,
-            deadlineAtMs: r3bDeadlineAtMs,
-          });
-          totalTrialsSimulated++;
-
-          if (unloweredSim.success && unloweredSim.grossProfit > 0n) {
-            const gWeth =
-              bestCoarse.trial.profitToken.toLowerCase() === WETH_LOWER
-                ? unloweredSim.grossProfit
-                : (this.opts.graph.valueTokenInWeth(bestCoarse.trial.profitToken, unloweredSim.grossProfit) ?? 0n);
-            if (gWeth >= diagBestGrossWeth) {
-              diagBestGrossWeth = gWeth;
+            if (finalResp.error) return { failedOutcome: "final_verification_failed" };
+            const fCalls = (
+              finalResp.result as Array<{ calls?: Array<{ status?: string; returnData?: string; gasUsed?: string }> }>
+            )?.[0]?.calls;
+            if (!fCalls || fCalls.length < effectivePrefixRawCalls.length + 5) {
+              return { failedOutcome: "final_verification_failed" };
             }
-            diagBestGasUsed = unloweredSim.gasUsed;
-
-            const loweringOutcome = await runFinalSimWithLowering<BackrunEvaluatedWave>({
-              mode: "early-wave1-plus-lowered",
-              plan: bestCoarse.trial.plan,
-              unloweredSim,
-              grossProfitWeth: gWeth,
-              nextBaseFee,
-              lowerProfitableSimulation: (plan, sim, ctrl) =>
-                compiler.simulator!.tryLowerProfitablePlan(plan, sim, ctrl),
-              signal: r3bController.signal,
-              loweringDeadlineAtMs: r3bDeadlineAtMs,
-              buildEarlyWave: (sim) => {
-                const wave1Candidate = buildEvaluatedWaveFromSimResult(bestCoarse.trial, sim, 1);
-                if ("failedOutcome" in wave1Candidate) {
-                  terminalFailedOutcome = wave1Candidate.failedOutcome;
-                  return null;
-                }
-                diagSweepMode = wave1Candidate.sweepMode;
-                return wave1Candidate;
-              },
-              dispatchEarlyWaveAsync: (wave1) => dispatchWaveAsync(wave1),
-            });
-
-            if (loweringOutcome.earlyWave) {
-              winningWave = loweringOutcome.earlyWave;
+            for (let p = 0; p < effectivePrefixRawCalls.length; p++) {
+              if (fCalls[p]?.status !== "0x1") return { failedOutcome: "final_verification_failed" };
             }
-
-            if (loweringOutcome.lowered) {
-              const receipt = loweringOutcome.loweringReceipt ?? getStaticLoweringReceipt(loweringOutcome.finalSim);
-              diagLoweredReceipt = receipt;
-              diagBestGasUsed = loweringOutcome.finalSim.gasUsed;
-              const loweredWave = buildEvaluatedWaveFromSimResult(
-                bestCoarse.trial,
-                loweringOutcome.finalSim,
-                winningWave ? 2 : 1,
-                receipt,
-              );
-              if (!("failedOutcome" in loweredWave)) {
-                diagSweepMode = loweredWave.sweepMode ?? diagSweepMode;
-                if (!winningWave || loweredWave.coinbaseBidWei > winningWave.coinbaseBidWei) {
-                  // Fire lowered Wave 1 (real-gas rescue) or Wave 2 (higher bid) immediately without blocking!
-                  dispatchWaveAsync(loweredWave);
-                  winningWave = loweredWave;
-                }
-              } else if (!winningWave) {
-                terminalFailedOutcome = loweredWave.failedOutcome;
-              }
-            }
-
-            // Round 3b-2b: Parallel 4-point section refinement (`selectParallelSectionProbes`) around bestCoarse.amountInRaw
+            const preObs = fCalls[effectivePrefixRawCalls.length]!;
+            const preTok = fCalls[effectivePrefixRawCalls.length + 1]!;
+            const botCall = fCalls[effectivePrefixRawCalls.length + 2]!;
+            const postObs = fCalls[effectivePrefixRawCalls.length + 3]!;
+            const postTok = fCalls[effectivePrefixRawCalls.length + 4]!;
             if (
-              this.enableWave2Refine &&
-              winningWave &&
-              !r3bController.signal.aborted &&
-              Date.now() + 70 < r3bDeadlineAtMs
+              preObs.status !== "0x1" ||
+              preTok.status !== "0x1" ||
+              botCall.status !== "0x1" ||
+              postObs.status !== "0x1" ||
+              postTok.status !== "0x1"
             ) {
-              const bestTrial = bestCoarse.trial;
-              const cycleRawGrid = cycleRawGridByIndex.get(bestTrial.cycleIndex) ?? [bestTrial.amountInRaw];
-              const evaluatedSet = new Set<bigint>(cycleRawGrid);
-              const pos = cycleRawGrid.indexOf(bestTrial.amountInRaw);
-              const curLo = pos > 0 ? cycleRawGrid[pos - 1]! : bestTrial.amountInRaw / 3n;
-              const rawUpper = bestTrial.amountInRaw * 3n;
-              const maxCap = bestTrial.maxFlashAmount > 0n ? bestTrial.maxFlashAmount : rawUpper;
-              const curHi =
-                pos >= 0 && pos + 1 < cycleRawGrid.length
-                  ? cycleRawGrid[pos + 1]!
-                  : rawUpper < maxCap
-                    ? rawUpper
-                    : maxCap;
+              return { failedOutcome: "final_verification_failed" };
+            }
+            const preBal = decodeBalancePair(preObs.returnData ?? "");
+            const postBal = decodeBalancePair(postObs.returnData ?? "");
+            const preTokBal = parseHexQuantity(preTok.returnData);
+            const postTokBal = parseHexQuantity(postTok.returnData);
+            const actualGasUsed = parseHexQuantity(botCall.gasUsed);
+            if (
+              !preBal ||
+              !postBal ||
+              preTokBal === null ||
+              postTokBal === null ||
+              actualGasUsed === null ||
+              actualGasUsed <= 0n
+            ) {
+              return { failedOutcome: "final_verification_failed" };
+            }
+            const actualTokenProfit = postTokBal > preTokBal ? postTokBal - preTokBal : 0n;
+            if (actualTokenProfit <= 0n || actualTokenProfit < candidate.grossProfitRaw) {
+              return { failedOutcome: "final_verification_failed" };
+            }
+            const actualGrossWeth =
+              this.opts.graph.valueTokenInWeth(profitToken, actualTokenProfit) ?? candidate.grossProfitWeth;
+            const actualBaseGasCost = actualGasUsed * nextBaseFee;
+            let actualFees: ReturnType<typeof computeSubmissionFees>;
+            try {
+              actualFees = computeSubmissionFees({
+                measuredGasUsed: actualGasUsed,
+                targetBaseFee: nextBaseFee,
+                bribeWei: ((actualGrossWeth - actualBaseGasCost) * this.bribeBps) / 10_000n,
+                walletBalance: effectiveWalletBalance,
+                basis: "measured-gas",
+                paymentMode: "gas-priority-fee",
+                expectedProfitEth: actualGrossWeth,
+              });
+            } catch {
+              return { failedOutcome: "net_profit_below_threshold" };
+            }
+            const appliedBid = actualFees.estimatedBribeWei;
+            const actualNetWeth = actualGrossWeth - actualBaseGasCost - appliedBid;
+            if (appliedBid <= 0n || actualNetWeth < this.minNetProfitWei) {
+              return { failedOutcome: "net_profit_below_threshold" };
+            }
+            return {
+              wave,
+              victimTxHash: tx.hash,
+              targetBlock,
+              replacementUuid,
+              ...bucketWaveMeta,
+              edgeIds: candidate.trial.edgeIds,
+              amountInWeth: candidate.trial.amountInWeth,
+              profitToken,
+              expectedGrossProfitRaw: actualTokenProfit,
+              bribeMode: "gas-priority-fee",
+              maxPriorityFeePerGas: actualFees.priorityFee,
+              fastV3SweepSupported: fastV3Sweep,
+              executeCalldataHex: candidate.trial.executeCalldataHex,
+              sweepCalldataHex: candidate.trial.executeCalldataHex,
+              expectedGrossProfitWeth: actualGrossWeth,
+              expectedBaseGasCostWei: actualBaseGasCost,
+              coinbaseBidWei: appliedBid,
+              expectedNetProfitWei: actualNetWeth,
+              gasUsed: actualGasUsed,
+              nextBaseFeePerGas: nextBaseFee,
+              evalMs: performance.now() - startedAt,
+            };
+          };
 
-              const probeAmountsRaw = selectParallelSectionProbes(
-                curLo,
-                curHi,
-                bestTrial.amountInRaw,
-                4,
-                evaluatedSet,
-              );
-              const refineTrials: SolverTrial[] = [];
-              for (const amtRaw of probeAmountsRaw) {
-                if (amtRaw <= 0n) continue;
-                const amtWeth =
-                  bestTrial.profitToken.toLowerCase() === WETH_LOWER
-                    ? amtRaw
-                    : (this.opts.graph.valueTokenInWeth(bestTrial.profitToken, amtRaw) ?? bestTrial.amountInWeth);
-                const compiled = compiler.compileCycleExecution({
-                  edgeIds: bestTrial.edgeIds,
-                  amountInWeth: amtWeth,
-                  amountIn: amtRaw,
-                  sourceBlock: head.number,
-                  sourceBlockHash: head.hash,
-                  alreadyRotated: true,
-                  quoteOverrides: postVictimQuoteMap,
-                });
-                if (!compiled || !compiled.plan) continue;
-                refineTrials.push({
-                  cycleIndex: bestTrial.cycleIndex,
-                  routeId: bestTrial.routeId,
-                  edgeIds: compiled.rotatedEdgeIds ?? bestTrial.edgeIds,
-                  profitToken: compiled.profitToken,
-                  amountInRaw: amtRaw,
-                  amountInWeth: amtWeth,
-                  seedAmountRaw: 0n,
-                  maxFlashAmount: compiled.maxFlashAmount ?? bestTrial.maxFlashAmount,
-                  executeCalldataHex: compiled.executeCalldataHex,
-                  plan: compiled.plan,
-                });
-              }
+          let standingBlocked = false;
+          const standingAllowed = (edgeIds: readonly string[]): boolean =>
+            evaluateStandingGuard(
+              edgeIds.map((id) => {
+                const te = this.opts.graph.getEdge(id)?.tokenEdge;
+                return te
+                  ? {
+                      leavesStandingPosition: te.leavesStandingPosition,
+                      slotKind: te.slotKind,
+                      protocolAction: te.protocolAction,
+                    }
+                  : { leavesStandingPosition: true };
+              }),
+              this.opts.standingMarkerPath,
+            ).allowed;
+          const emitWave = async (wave: BackrunEvaluatedWave): Promise<void> => {
+            if (!standingAllowed(wave.edgeIds)) {
+              standingBlocked = true;
+              return;
+            }
+            await bucketCfg.onQualifiedWave(wave);
+          };
 
-              if (refineTrials.length > 0) {
-                totalTrialsSimulated += refineTrials.length;
-                const refineBatchRes = await runSolverTrials(refineTrials, {
+          let winningWave: BackrunEvaluatedWave | undefined;
+          let terminalFailedOutcome: BackrunEvaluationOutcome = "final_verification_failed";
+          let totalTrialsSimulated = coarseTrials.length;
+          let diagBestGrossWeth = bestCoarse.grossProfitWeth;
+          let diagBestGasUsed = bestCoarse.gasUsed;
+          let diagLoweredReceipt: StaticLoweringSimReceipt | undefined;
+          let diagSweepMode: WethSweepEncodingMode | undefined;
+
+          if (compiler.simulator && bestCoarse.trial.plan) {
+            const r3bDeadlineAtMs = bucketCfg.allowTailBudget
+              ? Math.max(bucketCfg.solverDeadlineAtMs, Date.now() + this.round3bTailBudgetMs)
+              : bucketCfg.solverDeadlineAtMs;
+            const r3bController = new AbortController();
+            const r3bTimeoutMs = Math.max(1, r3bDeadlineAtMs - Date.now());
+            const r3bTimer = setTimeout(
+              () => r3bController.abort(new Error("backrun Round 3b tail budget exceeded")),
+              r3bTimeoutMs,
+            );
+            const parentAbortSignal = bucketCfg.allowTailBudget ? externalSignal : bucketCfg.solverSignal;
+            const onR3bExternalAbort = () =>
+              r3bController.abort(parentAbortSignal?.reason ?? new Error("external abort"));
+            if (parentAbortSignal?.aborted) onR3bExternalAbort();
+            else parentAbortSignal?.addEventListener("abort", onR3bExternalAbort, { once: true });
+
+            const pendingDispatches: Promise<void>[] = [];
+            const dispatchWaveAsync = (wave: BackrunEvaluatedWave): Promise<void> => {
+              const p = Promise.resolve()
+                .then(() => emitWave(wave))
+                .then(
+                  () => undefined,
+                  () => undefined,
+                );
+              pendingDispatches.push(p);
+              return p;
+            };
+
+            try {
+              const unloweredSim = await compiler.simulator.simulate(bestCoarse.trial.plan, {
+                source: simSource,
+                header: simHeader,
+                captureAmountEvidence: false,
+                prefixCalls: ethPrefixCalls,
+                ...(bucketHasStateDiff ? { extraStateDiffOverrides: bucketCfg.extraStateDiff } : {}),
+                ...(bucketCfg.feeRecipient ? { blockFeeRecipient: bucketCfg.feeRecipient } : {}),
+                signal: r3bController.signal,
+                deadlineAtMs: r3bDeadlineAtMs,
+              });
+              totalTrialsSimulated++;
+
+              if (unloweredSim.success && unloweredSim.grossProfit > 0n) {
+                const gWeth =
+                  bestCoarse.trial.profitToken.toLowerCase() === WETH_LOWER
+                    ? unloweredSim.grossProfit
+                    : (this.opts.graph.valueTokenInWeth(bestCoarse.trial.profitToken, unloweredSim.grossProfit) ?? 0n);
+                if (gWeth >= diagBestGrossWeth) {
+                  diagBestGrossWeth = gWeth;
+                }
+                diagBestGasUsed = unloweredSim.gasUsed;
+
+                const loweringOutcome = await runFinalSimWithLowering<BackrunEvaluatedWave>({
+                  mode: "early-wave1-plus-lowered",
+                  plan: bestCoarse.trial.plan,
+                  unloweredSim,
+                  grossProfitWeth: gWeth,
+                  nextBaseFee,
+                  lowerProfitableSimulation: (plan, sim, ctrl) =>
+                    compiler.simulator!.tryLowerProfitablePlan(plan, sim, ctrl),
                   signal: r3bController.signal,
-                  deadlineAtMs: r3bDeadlineAtMs,
+                  loweringDeadlineAtMs: r3bDeadlineAtMs,
+                  buildEarlyWave: (sim) => {
+                    const wave1Candidate = buildEvaluatedWaveFromSimResult(bestCoarse.trial, sim, 1);
+                    if ("failedOutcome" in wave1Candidate) {
+                      terminalFailedOutcome = wave1Candidate.failedOutcome;
+                      return null;
+                    }
+                    diagSweepMode = wave1Candidate.sweepMode;
+                    return wave1Candidate;
+                  },
+                  dispatchEarlyWaveAsync: (wave1) => dispatchWaveAsync(wave1),
                 });
-                const bestRefine = refineBatchRes.winners[0];
-                if (bestRefine && bestRefine.grossProfitWeth > winningWave.expectedGrossProfitWeth) {
-                  const refSim0 = await compiler.simulator.simulate(bestRefine.trial.plan!, {
-                    source: simSource,
-                    header: simHeader,
-                    captureAmountEvidence: false,
-                    prefixCalls: ethPrefixCalls,
-                    ...(hasExtraStateDiff ? { extraStateDiffOverrides } : {}),
-                    ...(blockFeeRecipient ? { blockFeeRecipient } : {}),
-                    signal: r3bController.signal,
-                    deadlineAtMs: r3bDeadlineAtMs,
+
+                if (loweringOutcome.earlyWave) {
+                  winningWave = loweringOutcome.earlyWave;
+                }
+
+                if (loweringOutcome.lowered) {
+                  const receipt = loweringOutcome.loweringReceipt ?? getStaticLoweringReceipt(loweringOutcome.finalSim);
+                  diagLoweredReceipt = receipt;
+                  diagBestGasUsed = loweringOutcome.finalSim.gasUsed;
+                  const loweredWave = buildEvaluatedWaveFromSimResult(
+                    bestCoarse.trial,
+                    loweringOutcome.finalSim,
+                    winningWave ? 2 : 1,
+                    receipt,
+                  );
+                  if (!("failedOutcome" in loweredWave)) {
+                    diagSweepMode = loweredWave.sweepMode ?? diagSweepMode;
+                    if (!winningWave || loweredWave.coinbaseBidWei > winningWave.coinbaseBidWei) {
+                      dispatchWaveAsync(loweredWave);
+                      winningWave = loweredWave;
+                    }
+                  } else if (!winningWave) {
+                    terminalFailedOutcome = loweredWave.failedOutcome;
+                  }
+                }
+
+                if (
+                  this.enableWave2Refine &&
+                  winningWave &&
+                  !r3bController.signal.aborted &&
+                  Date.now() + 70 < r3bDeadlineAtMs
+                ) {
+                  const bestTrial = bestCoarse.trial;
+                  const cycleRawGrid = cycleRawGridByIndex.get(bestTrial.cycleIndex) ?? [bestTrial.amountInRaw];
+                  const evaluatedSet = new Set<bigint>(cycleRawGrid);
+                  const pos = cycleRawGrid.indexOf(bestTrial.amountInRaw);
+                  const curLo = pos > 0 ? cycleRawGrid[pos - 1]! : bestTrial.amountInRaw / 3n;
+                  const rawUpper = bestTrial.amountInRaw * 3n;
+                  const maxCap = bestTrial.maxFlashAmount > 0n ? bestTrial.maxFlashAmount : rawUpper;
+                  const curHi =
+                    pos >= 0 && pos + 1 < cycleRawGrid.length
+                      ? cycleRawGrid[pos + 1]!
+                      : rawUpper < maxCap
+                        ? rawUpper
+                        : maxCap;
+
+                  const probeAmountsRaw = selectParallelSectionProbes(
+                    curLo,
+                    curHi,
+                    bestTrial.amountInRaw,
+                    4,
+                    evaluatedSet,
+                  );
+                  const refineTrials: SolverTrial[] = [];
+                  for (const amtRaw of probeAmountsRaw) {
+                    if (amtRaw <= 0n) continue;
+                    const amtWeth =
+                      bestTrial.profitToken.toLowerCase() === WETH_LOWER
+                        ? amtRaw
+                        : (this.opts.graph.valueTokenInWeth(bestTrial.profitToken, amtRaw) ?? bestTrial.amountInWeth);
+                    const compiled = compiler.compileCycleExecution({
+                      edgeIds: bestTrial.edgeIds,
+                      amountInWeth: amtWeth,
+                      amountIn: amtRaw,
+                      sourceBlock: head.number,
+                      sourceBlockHash: head.hash,
+                      alreadyRotated: true,
+                      quoteOverrides: mergedQuoteMap,
+                    });
+                    if (!compiled || !compiled.plan) continue;
+                    refineTrials.push({
+                      cycleIndex: bestTrial.cycleIndex,
+                      routeId: bestTrial.routeId,
+                      edgeIds: compiled.rotatedEdgeIds ?? bestTrial.edgeIds,
+                      profitToken: compiled.profitToken,
+                      amountInRaw: amtRaw,
+                      amountInWeth: amtWeth,
+                      seedAmountRaw: 0n,
+                      maxFlashAmount: compiled.maxFlashAmount ?? bestTrial.maxFlashAmount,
+                      executeCalldataHex: compiled.executeCalldataHex,
+                      plan: compiled.plan,
+                    });
+                  }
+
+                  if (refineTrials.length > 0) {
+                    totalTrialsSimulated += refineTrials.length;
+                    const refineBatchRes = await runSolverTrials(refineTrials, {
+                      signal: r3bController.signal,
+                      deadlineAtMs: r3bDeadlineAtMs,
+                    });
+                    const bestRefine = refineBatchRes.winners[0];
+                    if (bestRefine && bestRefine.grossProfitWeth > winningWave.expectedGrossProfitWeth) {
+                      const refSim0 = await compiler.simulator.simulate(bestRefine.trial.plan!, {
+                        source: simSource,
+                        header: simHeader,
+                        captureAmountEvidence: false,
+                        prefixCalls: ethPrefixCalls,
+                        ...(bucketHasStateDiff ? { extraStateDiffOverrides: bucketCfg.extraStateDiff } : {}),
+                        ...(bucketCfg.feeRecipient ? { blockFeeRecipient: bucketCfg.feeRecipient } : {}),
+                        signal: r3bController.signal,
+                        deadlineAtMs: r3bDeadlineAtMs,
+                      });
+                      const refLowered = await runFinalSimWithLowering({
+                        mode: "single-lowered",
+                        plan: bestRefine.trial.plan!,
+                        unloweredSim: refSim0,
+                        grossProfitWeth: bestRefine.grossProfitWeth,
+                        nextBaseFee,
+                        lowerProfitableSimulation: (plan, sim, ctrl) =>
+                          compiler.simulator!.tryLowerProfitablePlan(plan, sim, ctrl),
+                        signal: r3bController.signal,
+                        loweringDeadlineAtMs: r3bDeadlineAtMs,
+                      });
+                      const refSim = refLowered.finalSim;
+                      const refReceipt = refLowered.loweringReceipt ?? getStaticLoweringReceipt(refSim);
+                      if (refReceipt) diagLoweredReceipt = refReceipt;
+                      const refWave = buildEvaluatedWaveFromSimResult(bestRefine.trial, refSim, 2, refReceipt);
+                      if (!("failedOutcome" in refWave) && refWave.coinbaseBidWei > winningWave.coinbaseBidWei) {
+                        diagSweepMode = refWave.sweepMode ?? diagSweepMode;
+                        dispatchWaveAsync(refWave);
+                        winningWave = refWave;
+                      }
+                    }
+                  }
+                }
+              }
+            } finally {
+              clearTimeout(r3bTimer);
+              parentAbortSignal?.removeEventListener("abort", onR3bExternalAbort);
+              if (pendingDispatches.length > 0) {
+                await Promise.allSettled(pendingDispatches);
+              }
+            }
+          } else {
+            const wave1Res = await verifyMockFallbackWave(bestCoarse, 1);
+            if ("failedOutcome" in wave1Res) {
+              terminalFailedOutcome = wave1Res.failedOutcome;
+            } else {
+              diagSweepMode = wave1Res.sweepMode;
+              await emitWave(wave1Res);
+              winningWave = wave1Res;
+
+              if (
+                this.enableWave2Refine &&
+                !bucketCfg.solverSignal.aborted &&
+                Date.now() + 80 < bucketCfg.solverDeadlineAtMs
+              ) {
+                const bestTrial = bestCoarse.trial;
+                const cycleRawGrid = cycleRawGridByIndex.get(bestTrial.cycleIndex) ?? [bestTrial.amountInRaw];
+                const evaluatedSet = new Set<bigint>(cycleRawGrid);
+                const pos = cycleRawGrid.indexOf(bestTrial.amountInRaw);
+                const curLo = pos > 0 ? cycleRawGrid[pos - 1]! : bestTrial.amountInRaw / 3n;
+                const curHi =
+                  pos >= 0 && pos + 1 < cycleRawGrid.length ? cycleRawGrid[pos + 1]! : bestTrial.amountInRaw * 3n;
+                const probeAmountsRaw = selectParallelSectionProbes(curLo, curHi, bestTrial.amountInRaw, 4, evaluatedSet);
+                const refineTrials: SolverTrial[] = [];
+                for (const amtRaw of probeAmountsRaw) {
+                  const amtWeth = (bestTrial.amountInWeth * amtRaw) / (bestTrial.amountInRaw || 1n);
+                  if (amtRaw <= 0n) continue;
+                  const compiled = compiler.compileCycleExecution({
+                    edgeIds: bestTrial.edgeIds,
+                    amountInWeth: amtWeth,
+                    amountIn: amtRaw,
+                    sourceBlock: head.number,
+                    sourceBlockHash: head.hash,
+                    quoteOverrides: mergedQuoteMap,
                   });
-                  const refLowered = await runFinalSimWithLowering({
-                    mode: "single-lowered",
-                    plan: bestRefine.trial.plan!,
-                    unloweredSim: refSim0,
-                    grossProfitWeth: bestRefine.grossProfitWeth,
-                    nextBaseFee,
-                    lowerProfitableSimulation: (plan, sim, ctrl) =>
-                      compiler.simulator!.tryLowerProfitablePlan(plan, sim, ctrl),
-                    signal: r3bController.signal,
-                    loweringDeadlineAtMs: r3bDeadlineAtMs,
-                  });
-                  const refSim = refLowered.finalSim;
-                  const refReceipt = refLowered.loweringReceipt ?? getStaticLoweringReceipt(refSim);
-                  if (refReceipt) diagLoweredReceipt = refReceipt;
-                  const refWave = buildEvaluatedWaveFromSimResult(bestRefine.trial, refSim, 2, refReceipt);
-                  if (!("failedOutcome" in refWave) && refWave.coinbaseBidWei > winningWave.coinbaseBidWei) {
-                    diagSweepMode = refWave.sweepMode ?? diagSweepMode;
-                    dispatchWaveAsync(refWave);
-                    winningWave = refWave;
+                  if (!compiled) continue;
+                  const item = buildSolverBatchItem(compiled.profitToken, compiled.executeCalldataHex);
+                  if (item) {
+                    refineTrials.push({
+                      cycleIndex: bestTrial.cycleIndex,
+                      routeId: bestTrial.routeId,
+                      edgeIds: compiled.rotatedEdgeIds ?? bestTrial.edgeIds,
+                      profitToken: compiled.profitToken,
+                      amountInRaw: amtRaw,
+                      amountInWeth: amtWeth,
+                      seedAmountRaw: 0n,
+                      maxFlashAmount: bestTrial.maxFlashAmount,
+                      executeCalldataHex: compiled.executeCalldataHex,
+                      item,
+                    });
+                  }
+                }
+                if (refineTrials.length > 0) {
+                  totalTrialsSimulated += refineTrials.length;
+                  const refineBatchRes = await runSolverTrials(refineTrials);
+                  const bestRefine = refineBatchRes.winners[0];
+                  if (bestRefine && bestRefine.grossProfitWeth > winningWave.expectedGrossProfitWeth) {
+                    const wave2Res = await verifyMockFallbackWave(bestRefine, 2);
+                    if (!("failedOutcome" in wave2Res) && wave2Res.coinbaseBidWei > winningWave.coinbaseBidWei) {
+                      await emitWave(wave2Res);
+                      winningWave = wave2Res;
+                    }
                   }
                 }
               }
             }
           }
-        } finally {
-          clearTimeout(r3bTimer);
-          externalSignal?.removeEventListener("abort", onR3bExternalAbort);
-          // All waves are already dispatched on the wire; drain async promises before returning
-          // so worker concurrency and unit tests observe settled submissions cleanly.
-          if (pendingDispatches.length > 0) {
-            await Promise.allSettled(pendingDispatches);
-          }
-        }
-      } else {
-        // Mock compiler fallback path
-        const wave1Res = await verifyMockFallbackWave(bestCoarse, 1);
-        if ("failedOutcome" in wave1Res) {
-          terminalFailedOutcome = wave1Res.failedOutcome;
-        } else {
-          diagSweepMode = wave1Res.sweepMode;
-          await emitWave(wave1Res);
-          winningWave = wave1Res;
 
-          if (
-            this.enableWave2Refine &&
-            !controller.signal.aborted &&
-            performance.now() - startedAt < evalBudgetMs - 80
-          ) {
-            const bestTrial = bestCoarse.trial;
-            const cycleRawGrid = cycleRawGridByIndex.get(bestTrial.cycleIndex) ?? [bestTrial.amountInRaw];
-            const evaluatedSet = new Set<bigint>(cycleRawGrid);
-            const pos = cycleRawGrid.indexOf(bestTrial.amountInRaw);
-            const curLo = pos > 0 ? cycleRawGrid[pos - 1]! : bestTrial.amountInRaw / 3n;
-            const curHi =
-              pos >= 0 && pos + 1 < cycleRawGrid.length ? cycleRawGrid[pos + 1]! : bestTrial.amountInRaw * 3n;
-            const probeAmountsRaw = selectParallelSectionProbes(curLo, curHi, bestTrial.amountInRaw, 4, evaluatedSet);
-            const refineTrials: SolverTrial[] = [];
-            for (const amtRaw of probeAmountsRaw) {
-              const amtWeth = (bestTrial.amountInWeth * amtRaw) / (bestTrial.amountInRaw || 1n);
-              if (amtRaw <= 0n) continue;
-              const compiled = compiler.compileCycleExecution({
-                edgeIds: bestTrial.edgeIds,
-                amountInWeth: amtWeth,
-                amountIn: amtRaw,
-                sourceBlock: head.number,
-                sourceBlockHash: head.hash,
-                quoteOverrides: postVictimQuoteMap,
-              });
-              if (!compiled) continue;
-              const item = buildSolverBatchItem(compiled.profitToken, compiled.executeCalldataHex);
-              if (item) {
-                refineTrials.push({
-                  cycleIndex: bestTrial.cycleIndex,
-                  routeId: bestTrial.routeId,
-                  edgeIds: compiled.rotatedEdgeIds ?? bestTrial.edgeIds,
-                  profitToken: compiled.profitToken,
-                  amountInRaw: amtRaw,
-                  amountInWeth: amtWeth,
-                  seedAmountRaw: 0n,
-                  maxFlashAmount: bestTrial.maxFlashAmount,
-                  executeCalldataHex: compiled.executeCalldataHex,
-                  item,
-                });
-              }
+          const diagnostics: BackrunEvaluationDiagnostics = {
+            cyclesTested,
+            trialsSimulated: totalTrialsSimulated,
+            bestGrossWeth: winningWave?.expectedGrossProfitWeth ?? diagBestGrossWeth,
+            bestGasUsed: winningWave?.gasUsed ?? diagBestGasUsed,
+            flashToken: winningWave?.profitToken ?? bestCoarse.trial.profitToken,
+            ...(diagLoweredReceipt
+              ? { loweredMode: diagLoweredReceipt.mode, loweredSavedGas: diagLoweredReceipt.savedGas }
+              : {}),
+            ...(diagSweepMode ? { sweepMode: diagSweepMode } : {}),
+          };
+          const abortedNow = !winningWave && bucketCfg.solverSignal.aborted;
+          return {
+            outcome: winningWave
+              ? standingBlocked && !standingAllowed(winningWave.edgeIds)
+                ? "standing_position_unauthorized"
+                : "profitable_opportunity"
+              : abortedNow
+                ? "deadline_or_aborted"
+                : terminalFailedOutcome,
+            enumRes,
+            distinctCycles,
+            winningWave,
+            diagnostics,
+            standingBlocked,
+            standingAllowedWinning: winningWave ? standingAllowed(winningWave.edgeIds) : true,
+            abortedOrFailed: abortedNow,
+            round3aMs,
+            round3bMs: performance.now() - r3bStart,
+          };
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const isAbort = bucketCfg.solverSignal.aborted || /abort|budget/i.test(msg);
+          return {
+            outcome: isAbort ? "deadline_or_aborted" : "rpc_error",
+            enumRes,
+            distinctCycles,
+            standingBlocked: false,
+            standingAllowedWinning: true,
+            abortedOrFailed: true,
+          };
+        }
+      };
+
+      const bucketBCfg = ctx.victimSource === "public-mempool" ? ctx.publicBucketB : undefined;
+      let aQualifiedSwapCount = 0;
+      let aBestBidWei = 0n;
+      let aBestNetWei = 0n;
+      let aDispatchFailed = false;
+
+      const onQualifiedWaveA = async (wave: BackrunEvaluatedWave): Promise<void> => {
+        if (!dispatchWaveReady) {
+          aQualifiedSwapCount++;
+          if (wave.coinbaseBidWei > aBestBidWei) aBestBidWei = wave.coinbaseBidWei;
+          if (wave.expectedNetProfitWei > aBestNetWei) aBestNetWei = wave.expectedNetProfitWei;
+          return;
+        }
+        try {
+          const res = await dispatchWaveReady(wave);
+          if (res && typeof res === "object" && "accepted" in res && (res as { accepted?: unknown }).accepted === false) {
+            const reason = String((res as { rejectedReason?: unknown }).rejectedReason ?? "");
+            if (reason === "all_builders_rejected") {
+              aDispatchFailed = true;
             }
-            if (refineTrials.length > 0) {
-              totalTrialsSimulated += refineTrials.length;
-              const refineBatchRes = await runSolverTrials(refineTrials);
-              const bestRefine = refineBatchRes.winners[0];
-              if (bestRefine && bestRefine.grossProfitWeth > winningWave.expectedGrossProfitWeth) {
-                const wave2Res = await verifyMockFallbackWave(bestRefine, 2);
-                if (!("failedOutcome" in wave2Res) && wave2Res.coinbaseBidWei > winningWave.coinbaseBidWei) {
-                  await emitWave(wave2Res);
-                  winningWave = wave2Res;
+            return;
+          }
+          aQualifiedSwapCount++;
+          if (wave.coinbaseBidWei > aBestBidWei) aBestBidWei = wave.coinbaseBidWei;
+          if (wave.expectedNetProfitWei > aBestNetWei) aBestNetWei = wave.expectedNetProfitWei;
+        } catch {
+          aDispatchFailed = true;
+        }
+      };
+
+      // Priority start Bucket A FIRST: A enumerates and queues its R3 RPCs before B touches overlay cache,
+      // and A dispatches qualifying waves immediately without waiting for B!
+      const primaryDisabled =
+        hasExtraStateDiff && effectiveDisabledIds.size > 0
+          ? effectiveDisabledIds
+          : disabledOverlayEdgeIds && disabledOverlayEdgeIds.length > 0
+            ? disabledOverlayEdgeIds
+            : undefined;
+      const promiseA = executeOverlayBucket({
+        ...(bucketBCfg ? { bucketTag: "public-a" as const } : {}),
+        includeDecisionMeta: Boolean(bucketBCfg),
+        activeQuotes: postVictimQuotes,
+        requirePassiveEdge: false,
+        disabledIds: primaryDisabled,
+        ...(hasExtraStateDiff ? { extraStateDiff: extraStateDiffOverrides } : {}),
+        ...(blockFeeRecipient ? { feeRecipient: blockFeeRecipient } : {}),
+        maxCycles: this.maxCyclesToEvaluate,
+        strictEnumDeadline: false,
+        enumDeadlineAtMs: Date.now() + enumBudgetMs,
+        solverSignal: controller.signal,
+        solverDeadlineAtMs: deadlineAtMs,
+        allowTailBudget: true,
+        onQualifiedWave: onQualifiedWaveA,
+      });
+
+      // Fork Bucket B BEFORE inspecting whether Bucket A had 0 cycles ("先分叉，后判空")!
+      let bucketBSummary: BucketBEvaluationSummary | undefined;
+      if (bucketBCfg) {
+        const bStart = performance.now();
+        const maxConcurrentB = Math.max(1, bucketBCfg.maxConcurrentBucketB ?? 2);
+        if (chainedPriorNonce !== undefined || prefixVictimCalls.length !== 1) {
+          bucketBSummary = {
+            attempted: false,
+            decision: "skipped_multi_tx_prefix",
+            decisionId,
+            passiveQuotesCount: 0,
+            overlayCandidatesCount: 0,
+            timingsMs: { total: performance.now() - bStart },
+          };
+        } else if (postVictimQuotes.length === 0) {
+          bucketBSummary = {
+            attempted: false,
+            decision: "no_dual_role_cycles",
+            decisionId,
+            passiveQuotesCount: 0,
+            overlayCandidatesCount: 0,
+            timingsMs: { total: performance.now() - bStart },
+          };
+        } else if (this.activeBucketBCount >= maxConcurrentB) {
+          bucketBSummary = {
+            attempted: false,
+            decision: "skipped_concurrency_busy",
+            decisionId,
+            passiveQuotesCount: 0,
+            overlayCandidatesCount: 0,
+            timingsMs: { total: performance.now() - bStart },
+          };
+        } else {
+          this.activeBucketBCount++;
+          try {
+            const overlay = bucketBCfg.getFreshOverlay(head);
+            if (!overlay || overlay.quotes.length === 0) {
+              bucketBSummary = {
+                attempted: false,
+                decision: "skipped_no_fresh_overlay",
+                decisionId,
+                passiveQuotesCount: 0,
+                overlayCandidatesCount: 0,
+                timingsMs: { total: performance.now() - bStart },
+              };
+            } else {
+              const rawVictimAddresses = new Set<string>(impact.rawTouchedAddresses ?? []);
+              if (ctx.victimTarget) rawVictimAddresses.add(ctx.victimTarget);
+              const stateDiffOrderConflict = Object.keys(overlay.mergedStateDiff).some((addr) =>
+                rawVictimAddresses.has(addr.toLowerCase()),
+              );
+              if (stateDiffOrderConflict) {
+                bucketBSummary = {
+                  attempted: false,
+                  decision: "skipped_victim_state_diff_order_conflict",
+                  decisionId,
+                  passiveQuotesCount: 0,
+                  overlayCandidatesCount: 0,
+                  timingsMs: { total: performance.now() - bStart },
+                };
+              } else {
+                const measuredPostVictimIds = new Set<string>(postVictimQuotes.map((q) => q.edgeId));
+                const victimConflictEdges = this.opts.graph.expandRelatedEdgeIds([
+                  ...(impact.rawTouchedEdgeIds ?? []),
+                  ...impact.triggeredEdgeIds,
+                  ...attemptedEdgeIds,
+                  ...failedEdgeIds,
+                  ...cappedEdgeIds,
+                ]);
+                const victimRawPools = new Set<string>(impact.rawTouchedPoolKeys ?? []);
+                const passiveConflictEdges = new Set<string>([
+                  ...effectiveDisabledIds,
+                  ...overlay.disabledEdgeIds,
+                  ...victimConflictEdges,
+                ]);
+                const bucketBDisabled = new Set<string>([
+                  ...effectiveDisabledIds,
+                  ...overlay.disabledEdgeIds,
+                ]);
+                const cleanPassiveQuotes: BackrunPostVictimEdgeQuote[] = [];
+                for (const pq of overlay.quotes) {
+                  const e = this.opts.graph.getEdge(pq.edgeId);
+                  if (
+                    passiveConflictEdges.has(pq.edgeId) ||
+                    !e ||
+                    victimRawPools.has(e.instanceKey) ||
+                    rawVictimAddresses.has(e.tokenEdge.target.toLowerCase())
+                  ) {
+                    for (const rel of this.opts.graph.expandRelatedEdgeIds([pq.edgeId])) {
+                      if (!measuredPostVictimIds.has(rel)) {
+                        bucketBDisabled.add(rel);
+                      }
+                    }
+                    continue;
+                  }
+                  cleanPassiveQuotes.push(pq);
+                }
+                for (const measuredId of measuredPostVictimIds) {
+                  bucketBDisabled.delete(measuredId);
+                }
+
+                if (cleanPassiveQuotes.length === 0) {
+                  bucketBSummary = {
+                    attempted: false,
+                    decision: "skipped_no_unconflicted_passive_quotes",
+                    decisionId,
+                    passiveQuotesCount: 0,
+                    overlayCandidatesCount: 0,
+                    timingsMs: { total: performance.now() - bStart },
+                  };
+                } else {
+                  this.opts.graph.ensureStandbySlots(cleanPassiveQuotes.map((q) => q.edgeId));
+                  const bHardDeadlineAtMs = Math.min(deadlineAtMs, overlay.earliestExpiresAtMs);
+                  const bEnumDeadlineAtMs = Math.min(
+                    bHardDeadlineAtMs,
+                    Date.now() + Math.min(40, enumBudgetMs),
+                  );
+                  const bController = new AbortController();
+                  const bRemainMs = bHardDeadlineAtMs - Date.now();
+                  const bTimer =
+                    bRemainMs > 0
+                      ? setTimeout(() => bController.abort(new Error("Bucket B deadline exceeded")), bRemainMs)
+                      : null;
+                  if (bRemainMs <= 0 || controller.signal.aborted) {
+                    bController.abort(new Error("Bucket B expired before start"));
+                  }
+                  const onParentAbort = () =>
+                    bController.abort(controller.signal.reason ?? new Error("parent eval aborted"));
+                  controller.signal.addEventListener("abort", onParentAbort, { once: true });
+
+                  const bCandidates: BackrunEvaluatedWave[] = [];
+                  let resB: BucketPipelineResult;
+                  try {
+                    resB = await executeOverlayBucket({
+                      bucketTag: "public-b-pamm",
+                      includeDecisionMeta: true,
+                      activeQuotes: postVictimQuotes,
+                      passiveQuotes: cleanPassiveQuotes,
+                      requirePassiveEdge: true,
+                      disabledIds: bucketBDisabled,
+                      extraStateDiff: overlay.mergedStateDiff,
+                      ...(overlay.feeRecipient ? { feeRecipient: overlay.feeRecipient } : {}),
+                      maxCycles: Math.min(4, this.maxCyclesToEvaluate),
+                      strictEnumDeadline: true,
+                      enumDeadlineAtMs: bEnumDeadlineAtMs,
+                      solverSignal: bController.signal,
+                      solverDeadlineAtMs: bHardDeadlineAtMs,
+                      allowTailBudget: false,
+                      onQualifiedWave: async (w) => {
+                        bCandidates.push(w);
+                      },
+                    });
+                  } finally {
+                    if (bTimer) clearTimeout(bTimer);
+                    controller.signal.removeEventListener("abort", onParentAbort);
+                  }
+
+                  let bestB: BackrunEvaluatedWave | undefined;
+                  for (const cand of bCandidates) {
+                    if (
+                      !bestB ||
+                      cand.coinbaseBidWei > bestB.coinbaseBidWei ||
+                      (cand.coinbaseBidWei === bestB.coinbaseBidWei &&
+                        cand.expectedNetProfitWei > bestB.expectedNetProfitWei)
+                    ) {
+                      bestB = cand;
+                    }
+                  }
+
+                  if (!bestB) {
+                    bucketBSummary = {
+                      attempted: true,
+                      decision: resB.enumRes.candidates.length === 0 ? "no_dual_role_cycles" : "no_profitable_b_wave",
+                      decisionId,
+                      passiveQuotesCount: cleanPassiveQuotes.length,
+                      overlayCandidatesCount: resB.enumRes.candidates.length,
+                      timingsMs: { enumerate: resB.enumRes.elapsedMs, total: performance.now() - bStart },
+                    };
+                  } else {
+                    // Wait for Bucket A to finish candidate updates, bounded strictly by B's quote expiry / deadline!
+                    const waitLeftMs = Math.max(0, bHardDeadlineAtMs - Date.now());
+                    let aWaitTimer: ReturnType<typeof setTimeout> | null = null;
+                    const racedA =
+                      waitLeftMs > 0
+                        ? await Promise.race([
+                            promiseA.then((r) => ({ settled: true as const, resA: r })),
+                            new Promise<{ readonly settled: false }>((resolve) => {
+                              aWaitTimer = setTimeout(() => resolve({ settled: false }), waitLeftMs);
+                            }),
+                          ])
+                        : { settled: false as const };
+                    if (aWaitTimer) clearTimeout(aWaitTimer);
+
+                    if (
+                      !racedA.settled ||
+                      racedA.resA.abortedOrFailed ||
+                      aDispatchFailed ||
+                      controller.signal.aborted
+                    ) {
+                      bucketBSummary = {
+                        attempted: true,
+                        decision: "dropped_a_timeout_or_unresolved",
+                        decisionId,
+                        passiveQuotesCount: cleanPassiveQuotes.length,
+                        overlayCandidatesCount: resB.enumRes.candidates.length,
+                        bestBWave: bestB,
+                        timingsMs: { enumerate: resB.enumRes.elapsedMs, total: performance.now() - bStart },
+                      };
+                    } else {
+                      const bestASnapshot =
+                        aQualifiedSwapCount > 0
+                          ? { coinbaseBidWei: aBestBidWei, expectedNetProfitWei: aBestNetWei }
+                          : undefined;
+                      const checkOverlayStillValid = (): string | null => {
+                        const cur = bucketBCfg.getFreshOverlay(head);
+                        if (!cur) return "propamm_overlay_expired";
+                        if (
+                          cur.headNumber !== overlay.headNumber ||
+                          cur.headHash !== overlay.headHash ||
+                          cur.graphGeneration !== overlay.graphGeneration ||
+                          cur.stateDiffDigest !== overlay.stateDiffDigest ||
+                          Date.now() >= cur.earliestExpiresAtMs
+                        ) {
+                          return "propamm_overlay_version_changed";
+                        }
+                        return null;
+                      };
+                      const freshErr = checkOverlayStillValid();
+                      if (freshErr !== null) {
+                        bucketBSummary = {
+                          attempted: true,
+                          decision: "dropped_overlay_expired_or_stale_head",
+                          decisionId,
+                          passiveQuotesCount: cleanPassiveQuotes.length,
+                          overlayCandidatesCount: resB.enumRes.candidates.length,
+                          ...(bestASnapshot ? { bestAWave: bestASnapshot } : {}),
+                          bestBWave: bestB,
+                          timingsMs: { enumerate: resB.enumRes.elapsedMs, total: performance.now() - bStart },
+                        };
+                      } else if (
+                        aQualifiedSwapCount > 0 &&
+                        !(bestB.coinbaseBidWei > aBestBidWei && bestB.expectedNetProfitWei > aBestNetWei)
+                      ) {
+                        bucketBSummary = {
+                          attempted: true,
+                          decision: "dropped_not_strictly_dominant_over_a",
+                          decisionId,
+                          passiveQuotesCount: cleanPassiveQuotes.length,
+                          overlayCandidatesCount: resB.enumRes.candidates.length,
+                          ...(bestASnapshot ? { bestAWave: bestASnapshot } : {}),
+                          bestBWave: bestB,
+                          timingsMs: { enumerate: resB.enumRes.elapsedMs, total: performance.now() - bStart },
+                        };
+                      } else {
+                        const decision: BucketBDecisionReason =
+                          aQualifiedSwapCount > 0 ? "submitted_dual_dominant" : "submitted_a_no_solution";
+                        const latestOverlay = bucketBCfg.getFreshOverlay(head)!;
+                        await bucketBCfg.onBucketBWaveReady(bestB, {
+                          overlay: latestOverlay,
+                          checkOverlayStillValid,
+                        });
+                        bucketBSummary = {
+                          attempted: true,
+                          decision,
+                          decisionId,
+                          passiveQuotesCount: cleanPassiveQuotes.length,
+                          overlayCandidatesCount: resB.enumRes.candidates.length,
+                          ...(bestASnapshot ? { bestAWave: bestASnapshot } : {}),
+                          bestBWave: bestB,
+                          submittedBWave: bestB,
+                          timingsMs: { enumerate: resB.enumRes.elapsedMs, total: performance.now() - bStart },
+                        };
+                      }
+                    }
+                  }
                 }
               }
             }
+          } finally {
+            this.activeBucketBCount--;
           }
         }
       }
 
-      const diagnostics: BackrunEvaluationDiagnostics = {
-        cyclesTested,
-        trialsSimulated: totalTrialsSimulated,
-        bestGrossWeth: winningWave?.expectedGrossProfitWeth ?? diagBestGrossWeth,
-        bestGasUsed: winningWave?.gasUsed ?? diagBestGasUsed,
-        flashToken: winningWave?.profitToken ?? bestCoarse.trial.profitToken,
-        ...(diagLoweredReceipt
-          ? { loweredMode: diagLoweredReceipt.mode, loweredSavedGas: diagLoweredReceipt.savedGas }
-          : {}),
-        ...(diagSweepMode ? { sweepMode: diagSweepMode } : {}),
-      };
-
+      const resA = await promiseA;
+      let winningWave = resA.winningWave;
       const claimWinner = claimPromise ? await claimPromise : null;
       if (
         claimWinner &&
@@ -2742,59 +3177,54 @@ export class VictimOverlayEvaluator {
         winningWave = claimWinner;
       }
 
+      const baseTimings = {
+        total: performance.now() - startedAt,
+        round1: round1Ms,
+        round2: round2Ms,
+        enumerate: resA.enumRes.elapsedMs,
+        enumerateSeed: resA.enumRes.seedMs,
+        enumerateRust: resA.enumRes.rustMs,
+        enumerateSeedLocal: resA.enumRes.seedDetail.localMs,
+        enumerateSeedEndpoint: resA.enumRes.seedDetail.endpointMs,
+        ...(resA.round3aMs !== undefined ? { round3a: resA.round3aMs } : {}),
+        ...(resA.round3bMs !== undefined ? { round3b: resA.round3bMs } : {}),
+      };
+
       if (!winningWave) {
         return {
           victimTxHash: tx.hash,
-          outcome: terminalFailedOutcome,
+          outcome: resA.outcome,
           targetBlock,
           onChainNonce: onChainNonce ?? undefined,
           chainedPriorNonce,
           impact,
           probedEdgesCount: postVictimQuotes.length,
-          overlayCandidatesCount: enumRes.candidates.length,
-          topCandidates: distinctCycles,
-          diagnostics,
-          timingsMs: {
-            total: performance.now() - startedAt,
-            round1: round1Ms,
-            round2: round2Ms,
-            enumerate: enumRes.elapsedMs,
-            enumerateSeed: enumRes.seedMs,
-            enumerateRust: enumRes.rustMs,
-            enumerateSeedLocal: enumRes.seedDetail.localMs,
-            enumerateSeedEndpoint: enumRes.seedDetail.endpointMs,
-            round3a: round3aMs,
-            round3b: performance.now() - r3bStart,
-          },
+          overlayCandidatesCount: resA.enumRes.candidates.length,
+          ...(resA.distinctCycles.length > 0 ? { topCandidates: resA.distinctCycles } : {}),
+          ...(resA.diagnostics ? { diagnostics: resA.diagnostics } : {}),
+          ...(bucketBSummary ? { bucketB: bucketBSummary } : {}),
+          timingsMs: baseTimings,
         };
       }
 
+      const usedClaimWinner = claimWinner !== null && winningWave === claimWinner;
       return {
         victimTxHash: tx.hash,
-        outcome: standingBlocked && !standingAllowed(winningWave.edgeIds)
-          ? "standing_position_unauthorized"
-          : "profitable_opportunity",
+        outcome:
+          !usedClaimWinner && resA.standingBlocked && !resA.standingAllowedWinning
+            ? "standing_position_unauthorized"
+            : "profitable_opportunity",
         targetBlock,
         onChainNonce: onChainNonce ?? undefined,
         chainedPriorNonce,
         impact,
         probedEdgesCount: postVictimQuotes.length,
-        overlayCandidatesCount: enumRes.candidates.length,
-        topCandidates: distinctCycles,
+        overlayCandidatesCount: resA.enumRes.candidates.length,
+        ...(resA.distinctCycles.length > 0 ? { topCandidates: resA.distinctCycles } : {}),
         winningWave,
-        diagnostics,
-        timingsMs: {
-          total: performance.now() - startedAt,
-          round1: round1Ms,
-          round2: round2Ms,
-          enumerate: enumRes.elapsedMs,
-          enumerateSeed: enumRes.seedMs,
-          enumerateRust: enumRes.rustMs,
-          enumerateSeedLocal: enumRes.seedDetail.localMs,
-          enumerateSeedEndpoint: enumRes.seedDetail.endpointMs,
-          round3a: round3aMs,
-          round3b: performance.now() - r3bStart,
-        },
+        ...(resA.diagnostics ? { diagnostics: resA.diagnostics } : {}),
+        ...(bucketBSummary ? { bucketB: bucketBSummary } : {}),
+        timingsMs: baseTimings,
       };
   }
 }

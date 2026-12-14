@@ -19,6 +19,7 @@ import {
   type BackrunEvaluatedWave,
   type BackrunEvaluationReport,
   type BackrunRpcTransport,
+  type PublicBucketBOptions,
   type Round2ProbeMeasurement,
 } from "../backrun/victim-evaluator.js";
 import { classifyVictimLogs } from "../backrun/victim-touch.js";
@@ -590,7 +591,8 @@ export interface BackrunVictimRuntime {
     readonly skipSenderNonceCheck?: boolean;
     readonly blockPrefixTxs?: readonly BackrunPendingTxEvent[];
     readonly evalBudgetMs?: number;
-    readonly onWaveReady?: (wave: BackrunEvaluatedWave) => Promise<void> | void;
+    readonly onWaveReady?: (wave: BackrunEvaluatedWave) => Promise<unknown> | unknown;
+    readonly publicBucketB?: PublicBucketBOptions;
     readonly signal?: AbortSignal;
   }): Promise<BackrunEvaluationReport>;
   /** Resolves conversion edges (including unquoted standby PropAMM edges) from address-only state-stream keys. */
@@ -1190,6 +1192,7 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
         ...(input.skipSenderNonceCheck ? { skipSenderNonceCheck: true } : {}),
         ...(input.blockPrefixTxs ? { blockPrefixTxs: input.blockPrefixTxs } : {}),
         ...(input.onWaveReady ? { onWaveReady: input.onWaveReady } : {}),
+        ...(input.publicBucketB ? { publicBucketB: input.publicBucketB } : {}),
         ...(input.signal ? { signal: input.signal } : {}),
       });
     },

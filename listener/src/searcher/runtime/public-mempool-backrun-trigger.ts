@@ -6,13 +6,20 @@ import {
 } from "../../shared/bounded-live-session.js";
 import type { BuilderEvidenceSink } from "../../shared/builder-observations.js";
 import { resolveProfitMode } from "../../shared/profit-mode.js";
-import type { BuilderEndpoint } from "../../submitter.js";
+import {
+  DEFAULT_STATE_STREAM_BUILDER_NAMES,
+  type BuilderEndpoint,
+} from "../../submitter.js";
 import {
   scrubBackrunSecrets,
   type BackrunCollector,
   type BackrunPendingTxEvent,
 } from "../backrun/types.js";
-import type { BackrunEvaluatedWave, BackrunEvaluationOutcome } from "../backrun/victim-evaluator.js";
+import type {
+  BackrunEvaluatedWave,
+  BackrunEvaluationOutcome,
+  BucketBDecisionReason,
+} from "../backrun/victim-evaluator.js";
 import {
   BuilderBundleExecutor,
   resolveConfiguredBuilderEndpoints,
@@ -130,6 +137,36 @@ export function resolvePublicMempoolWsUrl(
   return rpcUrl.replace(/^http(s?):\/\//, (_m, s) => (s ? "wss://" : "ws://"));
 }
 
+export type PublicMempoolPammOverlayMode = "off" | "shadow" | "live";
+
+export function parsePublicMempoolPammOverlayMode(env: NodeJS.ProcessEnv): PublicMempoolPammOverlayMode {
+  const modeRaw = env.SEARCHER_PUBLIC_MEMPOOL_OVERLAY_PAMM_MODE?.trim().toLowerCase();
+  const flagRaw = env.SEARCHER_PUBLIC_MEMPOOL_OVERLAY_PAMM?.trim();
+  if (
+    modeRaw !== undefined &&
+    modeRaw !== "" &&
+    modeRaw !== "off" &&
+    modeRaw !== "shadow" &&
+    modeRaw !== "live"
+  ) {
+    throw new Error(
+      `SEARCHER_PUBLIC_MEMPOOL_OVERLAY_PAMM_MODE must be off, shadow, or live (got ${modeRaw})`,
+    );
+  }
+  if (flagRaw !== undefined && flagRaw !== "" && flagRaw !== "0" && flagRaw !== "1") {
+    throw new Error(
+      `SEARCHER_PUBLIC_MEMPOOL_OVERLAY_PAMM must be 0 or 1 (got ${flagRaw})`,
+    );
+  }
+  if (modeRaw === "off") return "off";
+  if (modeRaw === "shadow") return "shadow";
+  if (modeRaw === "live") {
+    return flagRaw === "1" ? "live" : "shadow";
+  }
+  if (flagRaw === "1") return "live";
+  return "off";
+}
+
 export interface PublicMempoolTriggerEnvSettings {
   readonly wsUrl: string;
   readonly concurrency: number;
@@ -139,6 +176,9 @@ export interface PublicMempoolTriggerEnvSettings {
   readonly targetBlockSpan: 1 | 2;
   readonly minNetProfitWei: bigint;
   readonly shadowLogPath: string;
+  readonly pammOverlayMode: PublicMempoolPammOverlayMode;
+  readonly pammOverlayBuilders: readonly BuilderEndpoint[];
+  readonly pammOverlayShadowLogPath: string;
   readonly indirectCallersSeedPath: string;
   readonly learnedCallersPath: string;
   readonly learnedCallersMaxEntries: number;
@@ -176,6 +216,16 @@ export function parsePublicMempoolTriggerEnv(input: {
     : env.SEARCHER_BACKRUN_SHADOW_LOG?.trim()
       ? join(dirname(env.SEARCHER_BACKRUN_SHADOW_LOG.trim()), "backrun-builder-shadow.jsonl")
       : join(cwd, "logs", "backrun-builder-shadow.jsonl");
+  const pammOverlayMode = parsePublicMempoolPammOverlayMode(env);
+  const pammBuildersRaw =
+    env.SEARCHER_PUBLIC_MEMPOOL_PAMM_BUILDERS?.trim() ||
+    env.SEARCHER_STATE_STREAM_BUILDERS?.trim();
+  const pammOverlayBuilders = resolveConfiguredBuilderEndpoints(
+    pammBuildersRaw ? pammBuildersRaw : DEFAULT_STATE_STREAM_BUILDER_NAMES,
+  );
+  const pammOverlayShadowLogPath =
+    env.SEARCHER_PUBLIC_MEMPOOL_OVERLAY_PAMM_SHADOW_LOG?.trim() ||
+    join(dirname(shadowLogPath), "backrun-pamm-overlay-shadow.jsonl");
   const indirectCallersSeedPath =
     env.SEARCHER_PUBLIC_MEMPOOL_INDIRECT_CALLERS_PATH?.trim() || defaultIndirectCallersPath();
   const learnedCallersPath =
@@ -197,6 +247,9 @@ export function parsePublicMempoolTriggerEnv(input: {
     targetBlockSpan,
     minNetProfitWei,
     shadowLogPath,
+    pammOverlayMode,
+    pammOverlayBuilders,
+    pammOverlayShadowLogPath,
     indirectCallersSeedPath,
     learnedCallersPath,
     learnedCallersMaxEntries,
@@ -316,6 +369,11 @@ export async function startPublicMempoolBackrunTrigger(input: {
     rpcUrl: input.rpcUrl,
     fallbackWsUrl: input.wsUrl,
   });
+  if (settings.pammOverlayMode === "live" && !triggerConfig.builderStateStream) {
+    throw new Error(
+      "SEARCHER_PUBLIC_MEMPOOL_OVERLAY_PAMM=1 requires builder-state-stream in SEARCHER_BACKRUN_TRIGGER",
+    );
+  }
 
   const secrets = {
     ...(apiKey ? { apiKey } : {}),
@@ -440,6 +498,7 @@ export async function startPublicMempoolBackrunTrigger(input: {
   };
 
   const builderExecutor = new BuilderBundleExecutor({
+    replacementDomain: "public-a",
     builders: settings.builders,
     evidence: input.evidence,
     dryRun: input.dryRun,
@@ -466,6 +525,43 @@ export async function startPublicMempoolBackrunTrigger(input: {
       else console.log(line);
     },
   });
+
+  const pammOverlayEffectiveDryRun = input.dryRun || settings.pammOverlayMode !== "live";
+  const pammOverlayBuilderExecutor =
+    settings.pammOverlayMode !== "off"
+      ? new BuilderBundleExecutor({
+          bundleMode: "victim-backrun",
+          replacementDomain: "public-b-pamm",
+          builders: settings.pammOverlayBuilders,
+          evidence: input.evidence,
+          dryRun: pammOverlayEffectiveDryRun,
+          allowLiveSubmission: !pammOverlayEffectiveDryRun && allowLive,
+          // Hard-locked safety invariants for Bucket B: N+1 only (span=1), 0 revertingTxHashes!
+          allowOurTxRevert: false,
+          targetBlockSpan: 1,
+          minNetProfitWei: settings.minNetProfitWei,
+          profitMode,
+          shadowLogPath: settings.pammOverlayShadowLogPath,
+          ...(pammOverlayEffectiveDryRun || !input.signerPrivateKey
+            ? {}
+            : { signerPrivateKey: input.signerPrivateKey }),
+          executorAddress: input.executorAddress,
+          redactionSecrets: secrets,
+          ...(env.SEARCHER_CREDIT_LIVE_MARKER_PATH
+            ? { creditLiveMarkerPath: env.SEARCHER_CREDIT_LIVE_MARKER_PATH }
+            : {}),
+          resolveEdgeForStandingGuard,
+          getCurrentHead: () => victimRuntime?.currentHead(),
+          getOwnerBalanceWei: async (_addr, headHash) => (await ownerStateReader.read(headHash)).balanceWei,
+          getOwnerNonce: async (_addr, headHash) => (await ownerStateReader.read(headHash)).nonce,
+          onLog: (level, msg) => {
+            const line = `[searcher/pamm-overlay-channel] ${safe(msg)}`;
+            if (level === "error") console.error(line);
+            else if (level === "warn") console.warn(line);
+            else console.log(line);
+          },
+        })
+      : undefined;
 
   const mevExecutor = mevCollector
     ? new MevBlockerExecutor({
@@ -542,6 +638,7 @@ export async function startPublicMempoolBackrunTrigger(input: {
   });
 
   const outcomeCounts = new Map<BackrunEvaluationOutcome, number>();
+  const bucketBDecisionCounts = new Map<BucketBDecisionReason, number>();
   const evalMs: number[] = [];
   const queue: BackrunPendingTxEvent[] = [];
   let active = 0;
@@ -566,9 +663,32 @@ export async function startPublicMempoolBackrunTrigger(input: {
               builderExecutor,
             });
           },
+          ...(tx.source === "public-mempool" && pammOverlayBuilderExecutor
+            ? {
+                publicBucketB: {
+                  getFreshOverlay: (h) =>
+                    victimRuntime!.getFreshBlockPropAmmOverlay(h, {
+                      requireTrustedMetadata: !pammOverlayBuilderExecutor.dryRun,
+                    }),
+                  onBucketBWaveReady: async (wave, ctx) => {
+                    const rawTx = tx.rawSignedTx ?? serializeBackrunTxToRawHex(tx) ?? undefined;
+                    if (!rawTx) return;
+                    await pammOverlayBuilderExecutor.enqueueEvaluatedWave(wave, rawTx, {
+                      dequeueGuard: ctx.checkOverlayStillValid,
+                    });
+                  },
+                },
+              }
+            : {}),
         })
         .then((report) => {
           outcomeCounts.set(report.outcome, (outcomeCounts.get(report.outcome) ?? 0) + 1);
+          if (report.bucketB) {
+            bucketBDecisionCounts.set(
+              report.bucketB.decision,
+              (bucketBDecisionCounts.get(report.bucketB.decision) ?? 0) + 1,
+            );
+          }
           evalMs.push(report.timingsMs.total);
           if (evalMs.length > 2000) evalMs.shift();
           if (report.onChainNonce !== undefined) {
@@ -619,6 +739,9 @@ export async function startPublicMempoolBackrunTrigger(input: {
     lastHeadNumber = headNumber;
     lastHeadHash = hashLower;
     void builderExecutor.cancelExpiredBundles(headNumber, hashLower).catch(() => {});
+    if (pammOverlayBuilderExecutor) {
+      void pammOverlayBuilderExecutor.cancelExpiredBundles(headNumber, hashLower).catch(() => {});
+    }
     if (mevExecutor) {
       void mevExecutor.cancelExpiredBundles(headNumber, hashLower).catch(() => {});
     }
@@ -655,6 +778,15 @@ export async function startPublicMempoolBackrunTrigger(input: {
       builderDryRunLogged: builderExecutor.dryRunLoggedCount,
       builderLiveSubmitted: builderExecutor.submittedCount,
       builderRejected: builderExecutor.rejectedCount,
+      pammOverlayMode: settings.pammOverlayMode,
+      ...(pammOverlayBuilderExecutor
+        ? {
+            pammOverlayDryRunLogged: pammOverlayBuilderExecutor.dryRunLoggedCount,
+            pammOverlayLiveSubmitted: pammOverlayBuilderExecutor.submittedCount,
+            pammOverlayRejected: pammOverlayBuilderExecutor.rejectedCount,
+            pammOverlayDecisions: Object.fromEntries(bucketBDecisionCounts),
+          }
+        : {}),
       ...(mevExecutor
         ? {
             mevBlockerDryRunLogged: mevExecutor.dryRunLoggedCount,
@@ -759,6 +891,10 @@ export async function startPublicMempoolBackrunTrigger(input: {
       await mevCollector?.stop().catch(() => {});
       builderExecutor.close();
       await builderExecutor.flushDeliveries().catch(() => {});
+      if (pammOverlayBuilderExecutor) {
+        pammOverlayBuilderExecutor.close();
+        await pammOverlayBuilderExecutor.flushDeliveries().catch(() => {});
+      }
       await orderflowJournal?.close().catch(() => {});
       indirectCallerTracker.flush();
       await victimRuntime?.shutdown().catch(() => {});

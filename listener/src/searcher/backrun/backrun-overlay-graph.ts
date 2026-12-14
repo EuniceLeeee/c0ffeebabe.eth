@@ -518,13 +518,18 @@ export class BackrunOverlayGraph {
     return { primaryPoolId, extraPoolIds };
   }
 
-  private computeValuation(edge: BackrunEdgeRecord, amountIn: bigint, amountOut: bigint): {
+  private computeValuation(
+    edge: BackrunEdgeRecord,
+    amountIn: bigint,
+    amountOut: bigint,
+    extraMarks?: ReadonlyMap<string, RawTokenRate>,
+  ): {
     hasValue: boolean; valNum: bigint; valDen: bigint; valFloat: number; quoteFloat: number;
     mIn?: RawTokenRate; mOut?: RawTokenRate;
   } {
     const quoteFloat = fastPositiveRatioFloat(amountOut, amountIn);
-    const mIn = this.refIndex?.marks.get(edge.tokenIn);
-    const mOut = this.refIndex?.marks.get(edge.tokenOut);
+    const mIn = this.refIndex?.marks.get(edge.tokenIn) ?? extraMarks?.get(edge.tokenIn);
+    const mOut = this.refIndex?.marks.get(edge.tokenOut) ?? extraMarks?.get(edge.tokenOut);
     if (mIn && mOut) {
       const valNum = amountOut * mOut.num * mIn.den;
       const valDen = amountIn * mOut.den * mIn.num;
@@ -1227,6 +1232,82 @@ export class BackrunOverlayGraph {
     const passiveByEdgeId = new Map<string, Active>();
     const mergedOverlaidByEdgeId = new Map<string, Active>();
 
+    // Fast check: only derive transient marks when an overlay quote touches a token lacking a base-graph mark,
+    // and strictly require bidirectional (marked -> T and T -> marked) liquidity so 1-sided unquoted tokens stay unvalued.
+    let extraMarks: Map<string, RawTokenRate> | undefined;
+    const baseMarks = this.refIndex?.marks;
+    if (baseMarks) {
+      const unmarkedTokens = new Set<string>();
+      const collectUnmarked = (list: readonly BackrunPostVictimEdgeQuote[] | undefined) => {
+        if (!list) return;
+        for (const q of list) {
+          if (q.amountIn <= 0n || q.amountOut <= 0n || disabledEdgeSet.has(q.edgeId)) continue;
+          const e = this.edgesById.get(q.edgeId);
+          if (!e || !e.conversion) continue;
+          if (!baseMarks.has(e.tokenIn)) unmarkedTokens.add(e.tokenIn);
+          if (!baseMarks.has(e.tokenOut)) unmarkedTokens.add(e.tokenOut);
+        }
+      };
+      collectUnmarked(updates);
+      collectUnmarked(options.passiveOverlayQuotes);
+      if (unmarkedTokens.size > 0) {
+        const overlayQuoteById = new Map<string, BackrunPostVictimEdgeQuote>();
+        if (options.passiveOverlayQuotes) {
+          for (const pq of options.passiveOverlayQuotes) {
+            if (pq.amountIn > 0n && pq.amountOut > 0n && !disabledEdgeSet.has(pq.edgeId)) {
+              overlayQuoteById.set(pq.edgeId, pq);
+            }
+          }
+        }
+        for (const uq of updates) {
+          if (uq.amountIn > 0n && uq.amountOut > 0n && !disabledEdgeSet.has(uq.edgeId)) {
+            overlayQuoteById.set(uq.edgeId, uq);
+          }
+        }
+        const getMark = (tok: string): RawTokenRate | undefined =>
+          baseMarks.get(tok) ?? extraMarks?.get(tok);
+        const effQuote = (eid: string): BackrunEdgeQuote | undefined => {
+          if (disabledEdgeSet.has(eid)) return undefined;
+          return overlayQuoteById.get(eid) ?? this.quotesById.get(eid);
+        };
+        for (let pass = 0; pass < 2 && unmarkedTokens.size > 0; pass++) {
+          let progressed = false;
+          for (const tok of [...unmarkedTokens]) {
+            let hasInFromMarked = false;
+            for (const eid of this.incomingEdgesByToken.get(tok) ?? []) {
+              const e = this.edgesById.get(eid);
+              const q = effQuote(eid);
+              if (e && e.conversion && !e.leavesStandingPosition && q && q.amountIn > 0n && q.amountOut > 0n && getMark(e.tokenIn)) {
+                hasInFromMarked = true;
+                break;
+              }
+            }
+            if (!hasInFromMarked) continue;
+            let bestMark: RawTokenRate | undefined;
+            for (const eid of this.outgoingEdgesByToken.get(tok) ?? []) {
+              const e = this.edgesById.get(eid);
+              const q = effQuote(eid);
+              const mOut = e ? getMark(e.tokenOut) : undefined;
+              if (!e || !e.conversion || e.leavesStandingPosition || !q || q.amountIn <= 0n || q.amountOut <= 0n || !mOut) continue;
+              const num = q.amountOut * mOut.num;
+              const den = q.amountIn * mOut.den;
+              if (num <= 0n || den <= 0n) continue;
+              if (!bestMark || num * bestMark.den > bestMark.num * den) {
+                bestMark = { num, den };
+              }
+            }
+            if (bestMark) {
+              if (!extraMarks) extraMarks = new Map();
+              extraMarks.set(tok, bestMark);
+              unmarkedTokens.delete(tok);
+              progressed = true;
+            }
+          }
+          if (!progressed) break;
+        }
+      }
+    }
+
     for (const u of updates) {
       if (u.amountIn <= 0n || u.amountOut <= 0n) continue;
       if (disabledEdgeSet.has(u.edgeId)) continue;
@@ -1235,7 +1316,7 @@ export class BackrunOverlayGraph {
       if (!edge || slot === undefined || !edge.conversion) continue;
       const baseQ = this.quotesById.get(u.edgeId);
       const improved = !baseQ || u.amountOut * baseQ.amountIn > baseQ.amountOut * u.amountIn;
-      const val = this.computeValuation(edge, u.amountIn, u.amountOut);
+      const val = this.computeValuation(edge, u.amountIn, u.amountOut, extraMarks);
       if (!val.hasValue) continue;
       const rec: Active = {
         slot,
@@ -1274,7 +1355,7 @@ export class BackrunOverlayGraph {
         if (!edge || slot === undefined || !edge.conversion) continue;
         const baseQ = this.quotesById.get(p.edgeId);
         const improved = !baseQ || p.amountOut * baseQ.amountIn > baseQ.amountOut * p.amountIn;
-        const val = this.computeValuation(edge, p.amountIn, p.amountOut);
+        const val = this.computeValuation(edge, p.amountIn, p.amountOut, extraMarks);
         // Never force hasValue=1 without a reliable valuation mark.
         if (!val.hasValue) continue;
         const rec: Active = {
@@ -1345,6 +1426,15 @@ export class BackrunOverlayGraph {
         for (const other of allPositiveOverlays) if (other.edge.tokenIn === item.edge.tokenOut) consider(other.sellOffer);
         direct.sort((x, y) => compareOfferPrice(y, x));
         for (const s of direct.slice(0, directClosePerSide)) addSignalPair(b.slot, s.slot);
+        if (passiveByEdgeId.size > 0) {
+          let passiveDirect = 0;
+          for (const s of direct) {
+            if (passiveDirect >= directClosePerSide) break;
+            if (!passiveByEdgeId.has(s.edgeId)) continue;
+            addSignalPair(b.slot, s.slot);
+            passiveDirect++;
+          }
+        }
         general.sort((x, y) => compareOfferPrice(y, x));
         const perNeighbor = new Map<string, number>();
         let added = 0;
@@ -1356,6 +1446,20 @@ export class BackrunOverlayGraph {
           perNeighbor.set(next, cnt + 1);
           addSignalPair(b.slot, s.slot);
           added++;
+        }
+        if (passiveByEdgeId.size > 0) {
+          const passivePerNeighbor = new Map<string, number>();
+          let passiveAdded = 0;
+          for (const s of general) {
+            if (passiveAdded >= signalPairsPerSide) break;
+            if (!passiveByEdgeId.has(s.edgeId)) continue;
+            const next = this.edgesById.get(s.edgeId)?.tokenOut ?? "";
+            const cnt = passivePerNeighbor.get(next) ?? 0;
+            if (cnt >= 2) continue;
+            passivePerNeighbor.set(next, cnt + 1);
+            addSignalPair(b.slot, s.slot);
+            passiveAdded++;
+          }
         }
       }
       if (item.sellOffer) {
@@ -1376,6 +1480,15 @@ export class BackrunOverlayGraph {
         for (const other of allPositiveOverlays) if (other.edge.tokenOut === item.edge.tokenIn) consider(other.buyOffer);
         direct.sort((x, y) => compareOfferPrice(x, y));
         for (const b of direct.slice(0, directClosePerSide)) addSignalPair(b.slot, s.slot);
+        if (passiveByEdgeId.size > 0) {
+          let passiveDirect = 0;
+          for (const b of direct) {
+            if (passiveDirect >= directClosePerSide) break;
+            if (!passiveByEdgeId.has(b.edgeId)) continue;
+            addSignalPair(b.slot, s.slot);
+            passiveDirect++;
+          }
+        }
         general.sort((x, y) => compareOfferPrice(x, y));
         const perNeighbor = new Map<string, number>();
         let added = 0;
@@ -1387,6 +1500,20 @@ export class BackrunOverlayGraph {
           perNeighbor.set(prev, cnt + 1);
           addSignalPair(b.slot, s.slot);
           added++;
+        }
+        if (passiveByEdgeId.size > 0) {
+          const passivePerNeighbor = new Map<string, number>();
+          let passiveAdded = 0;
+          for (const b of general) {
+            if (passiveAdded >= signalPairsPerSide) break;
+            if (!passiveByEdgeId.has(b.edgeId)) continue;
+            const prev = this.edgesById.get(b.edgeId)?.tokenIn ?? "";
+            const cnt = passivePerNeighbor.get(prev) ?? 0;
+            if (cnt >= 2) continue;
+            passivePerNeighbor.set(prev, cnt + 1);
+            addSignalPair(b.slot, s.slot);
+            passiveAdded++;
+          }
         }
       }
     }
@@ -1453,84 +1580,84 @@ export class BackrunOverlayGraph {
             if (!b || !s || compareOfferPrice(s, b) <= 0) continue;
             pairs.push(b === p.b && s === p.s ? p : { b, s, spread: s.priceFloat / b.priceFloat });
           }
-          if (passiveUpdates.length > 0) {
-            // Supplement 1: passive edge is (b: token -> C), pair with best (s: C -> Y)
-            for (const p of passiveByTokenIn.get(token) ?? []) {
-              const b = p.buyOffer;
-              if (!b) continue;
-              const bucket = this.topOffersBucket("sell", p.edge.tokenOut, fundingSet, useDefaultFundingCache);
-              for (const list of [bucket.direct, bucket.general]) {
-                for (const rawSell of list) {
-                  const s = effectiveSell(rawSell);
-                  if (!s || s.edgeId === b.edgeId || !compatible(s, b)) continue;
-                  if (compareOfferPrice(s, b) > 0) pairs.push({ b, s, spread: s.priceFloat / b.priceFloat });
-                  break;
-                }
-              }
-              for (const ov of allPositiveOverlays) {
-                if (ov.edge.tokenIn !== p.edge.tokenOut || !ov.sellOffer) continue;
-                const s = ov.sellOffer;
-                if (s.edgeId !== b.edgeId && compatible(s, b) && compareOfferPrice(s, b) > 0) {
-                  pairs.push({ b, s, spread: s.priceFloat / b.priceFloat });
-                }
-              }
-            }
-            // Supplement 2: passive edge is (s: C -> Y), pair with any (b: token -> C)
-            for (const eid of this.outgoingEdgesByToken.get(token) ?? []) {
-              const e = this.edgesById.get(eid)!;
-              const pasSells = passiveByTokenIn.get(e.tokenOut);
-              if (!pasSells || pasSells.length === 0) continue;
-              const rawBuy = mergedOverlaidByEdgeId.get(eid)?.buyOffer ?? this.buyOffersByToken.get(e.tokenOut)?.get(eid);
-              const b = rawBuy && effectiveBuy(rawBuy);
-              if (!b) continue;
-              for (const p of pasSells) {
-                const s = p.sellOffer;
-                if (s && s.edgeId !== b.edgeId && compatible(s, b) && compareOfferPrice(s, b) > 0) {
-                  pairs.push({ b, s, spread: s.priceFloat / b.priceFloat });
-                }
-              }
-            }
-            // Supplement 3: passive edge is (s: C -> token), pair with best (b: X -> C)
-            for (const p of passiveByTokenOut.get(token) ?? []) {
-              const s = p.sellOffer;
-              if (!s) continue;
-              const bucket = this.topOffersBucket("buy", p.edge.tokenIn, fundingSet, useDefaultFundingCache);
-              for (const list of [bucket.direct, bucket.general]) {
-                for (const rawBuy of list) {
-                  const b = effectiveBuy(rawBuy);
-                  if (!b || s.edgeId === b.edgeId || !compatible(s, b)) continue;
-                  if (compareOfferPrice(s, b) > 0) pairs.push({ b, s, spread: s.priceFloat / b.priceFloat });
-                  break;
-                }
-              }
-              for (const ov of allPositiveOverlays) {
-                if (ov.edge.tokenOut !== p.edge.tokenIn || !ov.buyOffer) continue;
-                const b = ov.buyOffer;
-                if (s.edgeId !== b.edgeId && compatible(s, b) && compareOfferPrice(s, b) > 0) {
-                  pairs.push({ b, s, spread: s.priceFloat / b.priceFloat });
-                }
-              }
-            }
-            // Supplement 4: passive edge is (b: X -> C), pair with any (s: C -> token)
-            for (const eid of this.incomingEdgesByToken.get(token) ?? []) {
-              const e = this.edgesById.get(eid)!;
-              const pasBuys = passiveByTokenOut.get(e.tokenIn);
-              if (!pasBuys || pasBuys.length === 0) continue;
-              const rawSell = mergedOverlaidByEdgeId.get(eid)?.sellOffer ?? this.sellOffersByToken.get(e.tokenIn)?.get(eid);
-              const s = rawSell && effectiveSell(rawSell);
-              if (!s) continue;
-              for (const p of pasBuys) {
-                const b = p.buyOffer;
-                if (b && s.edgeId !== b.edgeId && compatible(s, b) && compareOfferPrice(s, b) > 0) {
-                  pairs.push({ b, s, spread: s.priceFloat / b.priceFloat });
-                }
-              }
-            }
-          }
         } else {
           pairs = this.scanEndpointPairs(token, {
             fundingSet, useDefaultFundingCache, compatible, effectiveBuy, effectiveSell, overlayBestBuy, overlayBestSell,
           });
+        }
+        if (passiveUpdates.length > 0) {
+          // Supplement 1: passive edge is (b: token -> C), pair with best (s: C -> Y)
+          for (const p of passiveByTokenIn.get(token) ?? []) {
+            const b = p.buyOffer;
+            if (!b) continue;
+            const bucket = this.topOffersBucket("sell", p.edge.tokenOut, fundingSet, useDefaultFundingCache);
+            for (const list of [bucket.direct, bucket.general]) {
+              for (const rawSell of list) {
+                const s = effectiveSell(rawSell);
+                if (!s || s.edgeId === b.edgeId || !compatible(s, b)) continue;
+                if (compareOfferPrice(s, b) > 0) pairs.push({ b, s, spread: s.priceFloat / b.priceFloat });
+                break;
+              }
+            }
+            for (const ov of allPositiveOverlays) {
+              if (ov.edge.tokenIn !== p.edge.tokenOut || !ov.sellOffer) continue;
+              const s = ov.sellOffer;
+              if (s.edgeId !== b.edgeId && compatible(s, b) && compareOfferPrice(s, b) > 0) {
+                pairs.push({ b, s, spread: s.priceFloat / b.priceFloat });
+              }
+            }
+          }
+          // Supplement 2: passive edge is (s: C -> Y), pair with any (b: token -> C)
+          for (const eid of this.outgoingEdgesByToken.get(token) ?? []) {
+            const e = this.edgesById.get(eid)!;
+            const pasSells = passiveByTokenIn.get(e.tokenOut);
+            if (!pasSells || pasSells.length === 0) continue;
+            const rawBuy = mergedOverlaidByEdgeId.get(eid)?.buyOffer ?? this.buyOffersByToken.get(e.tokenOut)?.get(eid);
+            const b = rawBuy && effectiveBuy(rawBuy);
+            if (!b) continue;
+            for (const p of pasSells) {
+              const s = p.sellOffer;
+              if (s && s.edgeId !== b.edgeId && compatible(s, b) && compareOfferPrice(s, b) > 0) {
+                pairs.push({ b, s, spread: s.priceFloat / b.priceFloat });
+              }
+            }
+          }
+          // Supplement 3: passive edge is (s: C -> token), pair with best (b: X -> C)
+          for (const p of passiveByTokenOut.get(token) ?? []) {
+            const s = p.sellOffer;
+            if (!s) continue;
+            const bucket = this.topOffersBucket("buy", p.edge.tokenIn, fundingSet, useDefaultFundingCache);
+            for (const list of [bucket.direct, bucket.general]) {
+              for (const rawBuy of list) {
+                const b = effectiveBuy(rawBuy);
+                if (!b || s.edgeId === b.edgeId || !compatible(s, b)) continue;
+                if (compareOfferPrice(s, b) > 0) pairs.push({ b, s, spread: s.priceFloat / b.priceFloat });
+                break;
+              }
+            }
+            for (const ov of allPositiveOverlays) {
+              if (ov.edge.tokenOut !== p.edge.tokenIn || !ov.buyOffer) continue;
+              const b = ov.buyOffer;
+              if (s.edgeId !== b.edgeId && compatible(s, b) && compareOfferPrice(s, b) > 0) {
+                pairs.push({ b, s, spread: s.priceFloat / b.priceFloat });
+              }
+            }
+          }
+          // Supplement 4: passive edge is (b: X -> C), pair with any (s: C -> token)
+          for (const eid of this.incomingEdgesByToken.get(token) ?? []) {
+            const e = this.edgesById.get(eid)!;
+            const pasBuys = passiveByTokenOut.get(e.tokenIn);
+            if (!pasBuys || pasBuys.length === 0) continue;
+            const rawSell = mergedOverlaidByEdgeId.get(eid)?.sellOffer ?? this.sellOffersByToken.get(e.tokenIn)?.get(eid);
+            const s = rawSell && effectiveSell(rawSell);
+            if (!s) continue;
+            for (const p of pasBuys) {
+              const b = p.buyOffer;
+              if (b && s.edgeId !== b.edgeId && compatible(s, b) && compareOfferPrice(s, b) > 0) {
+                pairs.push({ b, s, spread: s.priceFloat / b.priceFloat });
+              }
+            }
+          }
         }
         pairs.sort((x, y) => y.spread - x.spread);
         let taken = 0;
@@ -1539,6 +1666,18 @@ export class BackrunOverlayGraph {
           if (addSignalPair(p.b.slot, p.s.slot)) {
             endpointSignalPairs++;
             taken++;
+          }
+        }
+        if (passiveByEdgeId.size > 0) {
+          const passiveEndpointQuota = Math.min(8, endpointSignalsPerToken);
+          let passiveTaken = 0;
+          for (const p of pairs) {
+            if (passiveTaken >= passiveEndpointQuota) break;
+            if (!passiveByEdgeId.has(p.b.edgeId) && !passiveByEdgeId.has(p.s.edgeId)) continue;
+            if (addSignalPair(p.b.slot, p.s.slot)) {
+              endpointSignalPairs++;
+              passiveTaken++;
+            }
           }
         }
       }

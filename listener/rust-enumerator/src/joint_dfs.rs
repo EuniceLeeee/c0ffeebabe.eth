@@ -500,6 +500,7 @@ struct TokenAdjOverride {
 
 struct GraphOverlay<'a> {
     edges: FxHashMap<usize, JointEdge>,
+    roles: FxHashMap<usize, u8>,
     bigint_words: &'a [u32],
     outgoing_override: FxHashMap<usize, TokenAdjOverride>,
     incoming_override: FxHashMap<usize, TokenAdjOverride>,
@@ -1976,6 +1977,8 @@ struct CompactJointOverlaySlices<'a> {
     memory_limit_bytes: f64,
     max_results: Option<u32>,
     require_overlay_edge: bool,
+    overlay_role_mask: Option<&'a [u8]>,
+    required_role_mask: u8,
 }
 
 struct OverlayHopNeighbor {
@@ -3848,6 +3851,8 @@ impl JointSessionState {
                 memory_limit_bytes: overlay.memory_limit_bytes,
                 max_results: overlay.max_results,
                 require_overlay_edge: overlay.require_overlay_edge.unwrap_or(false),
+                overlay_role_mask: overlay.overlay_role_mask.as_ref().map(|a| a.as_ref()),
+                required_role_mask: (overlay.required_role_mask.unwrap_or(0) & 0xff) as u8,
             },
             emit,
         )
@@ -3900,6 +3905,7 @@ impl JointSessionState {
             || overlay.quote_float.len() != ov_count
             || overlay.bigint_offsets.len() != ov_count * 4 + 1
             || overlay.signal_buys.len() != overlay.signal_sells.len()
+            || overlay.overlay_role_mask.is_some_and(|m| m.len() != ov_count)
         {
             return Err(Error::from_reason("malformed compact joint overlay input"));
         }
@@ -3908,6 +3914,8 @@ impl JointSessionState {
         let tokens_len = self.token_names.len();
         let words_len = overlay.bigint_words.len();
         let mut overlay_edges: FxHashMap<usize, JointEdge> =
+            FxHashMap::with_capacity_and_hasher(ov_count, Default::default());
+        let mut overlay_roles: FxHashMap<usize, u8> =
             FxHashMap::with_capacity_and_hasher(ov_count, Default::default());
         let mut dirty_out: FxHashSet<usize> = FxHashSet::default();
         let mut dirty_in: FxHashSet<usize> = FxHashSet::default();
@@ -3951,6 +3959,16 @@ impl JointSessionState {
                     quote_exact_only: !qf.is_finite() || qf <= 0.0,
                 },
             );
+            let role_bits = if has_value {
+                overlay.overlay_role_mask.map(|m| m[i]).unwrap_or(1)
+            } else {
+                0
+            };
+            if role_bits != 0 {
+                overlay_roles.insert(idx, role_bits);
+            } else {
+                overlay_roles.remove(&idx);
+            }
             dirty_out.insert(prev.from as usize);
             dirty_in.insert(prev.to as usize);
         }
@@ -4060,6 +4078,7 @@ impl JointSessionState {
 
         let graph_overlay = GraphOverlay {
             edges: overlay_edges,
+            roles: overlay_roles,
             bigint_words: overlay.bigint_words,
             outgoing_override,
             incoming_override,
@@ -4095,7 +4114,32 @@ impl JointSessionState {
             deadline_at_ms: overlay.deadline_at_ms,
         };
 
-        let require_overlay_edge = overlay.require_overlay_edge;
+        let effective_required_mask: u8 = if overlay.required_role_mask != 0 {
+            overlay.required_role_mask
+        } else if overlay.require_overlay_edge {
+            1
+        } else {
+            0
+        };
+        let path_satisfies_roles = |ov: Option<&GraphOverlay<'_>>, path: &[usize]| -> bool {
+            if effective_required_mask == 0 {
+                return true;
+            }
+            let Some(ov_ref) = ov else {
+                return false;
+            };
+            let mut seen: u8 = 0;
+            for idx in path {
+                if let Some(&r) = ov_ref.roles.get(idx) {
+                    seen |= r;
+                    if (seen & effective_required_mask) == effective_required_mask {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+
         if let Some(max_res) = overlay.max_results.filter(|&k| k > 0) {
             let cap = max_res as usize;
             let mut best_by_pool_set: FxHashMap<Vec<u32>, (Vec<usize>, BigUint, BigUint, f64)> =
@@ -4103,9 +4147,7 @@ impl JointSessionState {
             let mut min_kept_ratio = 0.0f64;
 
             let mut collect = |g: &JointGraph<'_>, path: &[usize], n: &BigUint, d: &BigUint| {
-                if require_overlay_edge
-                    && !g.overlay.is_some_and(|ov| path.iter().any(|idx| ov.edges.contains_key(idx)))
-                {
+                if !path_satisfies_roles(g.overlay, path) {
                     return;
                 }
                 let ratio = fast_positive_ratio_float(n, d);
@@ -4211,7 +4253,7 @@ impl JointSessionState {
             for (path, n, d, _) in &final_list {
                 emit(path, n, d)?;
             }
-        } else if require_overlay_edge {
+        } else if effective_required_mask != 0 {
             execute_joint_graph(
                 &graph,
                 eff_threads,
@@ -4219,10 +4261,7 @@ impl JointSessionState {
                 &mut stats,
                 None,
                 |path, n, d| {
-                    if !path
-                        .iter()
-                        .any(|idx| graph_overlay.edges.contains_key(idx))
-                    {
+                    if !path_satisfies_roles(Some(&graph_overlay), path) {
                         return Ok(());
                     }
                     emit(path, n, d)
@@ -4780,6 +4819,8 @@ mod tests {
                 memory_limit_bytes: 512.0 * 1024.0 * 1024.0,
                 max_results: None,
                 require_overlay_edge: false,
+                overlay_role_mask: None,
+                required_role_mask: 0,
             };
             let mut actual = Vec::new();
             let act_stats = session
@@ -4822,6 +4863,8 @@ mod tests {
                     memory_limit_bytes: 512.0 * 1024.0 * 1024.0,
                     max_results: None,
                     require_overlay_edge: false,
+                    overlay_role_mask: None,
+                    required_role_mask: 0,
                 },
                 |path, n, d| {
                     base_cycles_after.push((path.to_vec(), n.clone(), d.clone()));
@@ -4913,6 +4956,8 @@ mod tests {
                     memory_limit_bytes: 512.0 * 1024.0 * 1024.0,
                     max_results: Some(1),
                     require_overlay_edge: false,
+                    overlay_role_mask: None,
+                    required_role_mask: 0,
                 },
                 |path, _, _| {
                     overlay_cycles.push(path.to_vec());
@@ -4983,6 +5028,8 @@ mod tests {
                     memory_limit_bytes: 512.0 * 1024.0 * 1024.0,
                     max_results: Some(2),
                     require_overlay_edge: false,
+                    overlay_role_mask: None,
+                    required_role_mask: 0,
                 },
                 |path, _, _| {
                     unfiltered.push(path.to_vec());
@@ -5021,6 +5068,8 @@ mod tests {
                     memory_limit_bytes: 512.0 * 1024.0 * 1024.0,
                     max_results: Some(2),
                     require_overlay_edge: true,
+                    overlay_role_mask: None,
+                    required_role_mask: 0,
                 },
                 |path, _, _| {
                     filtered.push(path.to_vec());
@@ -5029,5 +5078,137 @@ mod tests {
             )
             .unwrap();
         assert_eq!(filtered, vec![vec![8usize, 9]]);
+    }
+
+    #[test]
+    fn required_dual_role_mask_retains_33rd_hybrid_cycle_and_protects_same_pool_set() {
+        // Tokens: 0(WETH), 1(USDC)
+        // Slot 0: active victim buy edge WETH -> USDC (pool 0, rate 1.10, role = 1)
+        // Slots 1..=32: 32 pure base sell edges USDC -> WETH (pools 1..=32, rates 1.50..=1.19 -> high spread, role = 0)
+        // Slot 33: PropAMM passive sell edge USDC -> WETH (pool 33, dormant in base 0.50, overlaid 1.00 -> +1000 bps, role = 2)
+        // Slot 34: higher-spread base sell edge on SAME pool 33 (rate 1.60, role = 0) to prove same-pool-set competition
+        //          cannot overwrite the dual-role path [0, 33] with single-role [0, 34]!
+        // Slot 35: pure PropAMM buy edge WETH -> USDC (pool 35, overlaid 1.30, role = 2) so [35, 33] has role 2 only (no victim)!
+        let tokens = ["WETH", "USDC"];
+        let mut base_edges = Vec::new();
+        // Slot 0 (victim buy)
+        base_edges.push((0u32, 1u32, 0u32, 90u32, 100u32, Some((90u32, 100u32))));
+        // Slots 1..=32 (32 higher-spread base sells)
+        for i in 1..=32u32 {
+            let rate = 151 - i; // 150 down to 119
+            base_edges.push((1, 0, i, rate, 100, Some((rate, 100))));
+        }
+        // Slot 33 (PropAMM passive sell on pool 33)
+        base_edges.push((1, 0, 33, 50, 100, Some((50, 100))));
+        // Slot 34 (same pool 33, higher base rate 1.60, non-PropAMM)
+        base_edges.push((1, 0, 33, 160, 100, Some((160, 100))));
+        // Slot 35 (PropAMM buy on pool 35)
+        base_edges.push((0, 1, 35, 50, 100, Some((50, 100))));
+
+        let mut sigs = Vec::new();
+        for s in 1..=34u32 {
+            sigs.push((s, 0u32));
+        }
+        sigs.push((33u32, 35u32)); // pure PropAMM [35, 33]
+        let funding = [0u32];
+        let owned = OwnedCompact::new(&base_edges, &tokens, 36, &sigs, &funding, 0.0, 1);
+
+        let mut session = JointSessionState::new();
+        session
+            .reset_and_enumerate_slices(owned.as_slices(), |_, _, _| Ok(()))
+            .unwrap();
+
+        // Overlay slots: 0 (role 1, rate 1.10), 33 (role 2, rate 1.00), 35 (role 2, rate 1.30)
+        let (ov_words, ov_offsets) = pack_u32_words(&[
+            (110, 100, Some((110, 100))),
+            (100, 100, Some((100, 100))),
+            (130, 100, Some((130, 100))),
+        ]);
+        let sig_buys: Vec<u32> = sigs.iter().map(|s| s.0).collect();
+        let sig_sells: Vec<u32> = sigs.iter().map(|s| s.1).collect();
+
+        // 1. Without dual-role mask (`require_overlay_edge=true` only, `max_results=4`), the 32 higher-spread
+        //    pure-victim cycles + pure PropAMM cycle completely evict [0, 33]!
+        let mut without_roles = Vec::new();
+        session
+            .enumerate_with_overlay_slices(
+                CompactJointOverlaySlices {
+                    indices: &[0, 33, 35],
+                    has_value: &[1, 1, 1],
+                    val_float: &[1.10, 1.00, 1.30],
+                    quote_float: &[1.10, 1.00, 1.30],
+                    bigint_words: &ov_words,
+                    bigint_offsets: &ov_offsets,
+                    signal_buys: &sig_buys,
+                    signal_sells: &sig_sells,
+                    funding_tokens: &funding,
+                    funding_empty: false,
+                    min_spread_bps: 10.0,
+                    max_hops: 4.0,
+                    allow_repeated_pools: false,
+                    allow_repeated_tokens: false,
+                    prefix_pruning_enabled: true,
+                    max_prefix_drawdown_bps: 2000.0,
+                    hop_tokens_per_step: 0.0,
+                    deadline_at_ms: f64::INFINITY,
+                    threads: 1,
+                    memory_limit_bytes: 512.0 * 1024.0 * 1024.0,
+                    max_results: Some(4),
+                    require_overlay_edge: true,
+                    overlay_role_mask: None,
+                    required_role_mask: 0,
+                },
+                |path, _, _| {
+                    without_roles.push(path.to_vec());
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(without_roles.len(), 4);
+        assert!(
+            !without_roles.contains(&vec![0usize, 33]),
+            "32+1 baseline confirms [0, 33] is evicted without pre-cap dual-role filter"
+        );
+
+        // 2. With `overlay_role_mask: Some(&[1, 2, 2])` and `required_role_mask: 3` (both capped and uncapped):
+        //    ONLY the hybrid [victim(0) + PropAMM(33)] cycle passes!
+        for max_res in [Some(4), Some(1), None] {
+            let mut dual_role_cycles = Vec::new();
+            session
+                .enumerate_with_overlay_slices(
+                    CompactJointOverlaySlices {
+                        indices: &[0, 33, 35],
+                        has_value: &[1, 1, 1],
+                        val_float: &[1.10, 1.00, 1.30],
+                        quote_float: &[1.10, 1.00, 1.30],
+                        bigint_words: &ov_words,
+                        bigint_offsets: &ov_offsets,
+                        signal_buys: &sig_buys,
+                        signal_sells: &sig_sells,
+                        funding_tokens: &funding,
+                        funding_empty: false,
+                        min_spread_bps: 10.0,
+                        max_hops: 4.0,
+                        allow_repeated_pools: false,
+                        allow_repeated_tokens: false,
+                        prefix_pruning_enabled: true,
+                        max_prefix_drawdown_bps: 2000.0,
+                        hop_tokens_per_step: 0.0,
+                        deadline_at_ms: f64::INFINITY,
+                        threads: 1,
+                        memory_limit_bytes: 512.0 * 1024.0 * 1024.0,
+                        max_results: max_res,
+                        require_overlay_edge: true,
+                        overlay_role_mask: Some(&[1, 2, 2]),
+                        required_role_mask: 3,
+                    },
+                    |path, _, _| {
+                        dual_role_cycles.push(path.to_vec());
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert_eq!(dual_role_cycles, vec![vec![0usize, 33]]);
+        }
     }
 }

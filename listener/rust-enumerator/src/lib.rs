@@ -159,6 +159,8 @@ pub struct CompactJointOverlayInput {
     pub memory_limit_bytes: f64,
     pub max_results: Option<u32>,
     pub require_overlay_edge: Option<bool>,
+    pub overlay_role_mask: Option<Uint8Array>,
+    pub required_role_mask: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -113,6 +113,8 @@ export interface BackrunBundleSubmissionRequest {
   readonly victimSource?: BackrunPendingTxEvent["source"] | "builder-state-stream";
   readonly prefixTxCount?: number;
   readonly chainedPriorNonce?: bigint;
+  readonly decisionId?: string;
+  readonly bucket?: "public-a" | "public-b-pamm" | "mev-blocker" | "state-stream";
   readonly expectedGrossProfitWeth: bigint;
   readonly expectedBaseGasCostWei: bigint;
   readonly coinbaseBidWei: bigint;

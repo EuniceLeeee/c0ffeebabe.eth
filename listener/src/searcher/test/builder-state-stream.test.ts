@@ -14,8 +14,13 @@ import {
   DEFAULT_STATE_STREAM_BUILDER_NAMES,
 } from "../../submitter.js";
 import { BackrunOverlayGraph } from "../backrun/backrun-overlay-graph.js";
-import type { BackrunBlockHeader } from "../backrun/types.js";
-import { VictimOverlayEvaluator, type BackrunEvaluatedWave, type BackrunRouteCompiler } from "../backrun/victim-evaluator.js";
+import type { BackrunBlockHeader, BackrunPendingTxEvent } from "../backrun/types.js";
+import {
+  VictimOverlayEvaluator,
+  type BackrunEvaluatedWave,
+  type BackrunRouteCompiler,
+  type PublicPammOverlaySnapshotView,
+} from "../backrun/victim-evaluator.js";
 import {
   assertStateStreamBundleRevertSafe,
   BuilderBundleExecutor,
@@ -44,7 +49,10 @@ import {
   parseBuilderStateStreamTriggerEnv,
   startBuilderStateStreamTrigger,
 } from "../runtime/builder-state-stream-trigger.js";
-import { parseBackrunTriggerConfig } from "../runtime/public-mempool-backrun-trigger.js";
+import {
+  parseBackrunTriggerConfig,
+  parsePublicMempoolPammOverlayMode,
+} from "../runtime/public-mempool-backrun-trigger.js";
 import {
   buildEthSimulateV1ExecutionInput,
   EthSimulateV1Simulator,
@@ -2138,6 +2146,661 @@ test("Commit 3 replacement lanes: RFC-4122 wire UUID domain isolation, same-sign
       /requires SEARCHER_BACKRUN_ALLOW_LIVE=1/,
     );
     assert.equal(wsOpened, 0);
+  } finally {
+    if (prevPath === undefined) delete process.env.SEARCHER_LIVE_SESSION_PATH;
+    else process.env.SEARCHER_LIVE_SESSION_PATH = prevPath;
+    if (prevId === undefined) delete process.env.SEARCHER_LIVE_SESSION_ID;
+    else process.env.SEARCHER_LIVE_SESSION_ID = prevId;
+    rmSync(permitDir, { recursive: true, force: true });
+  }
+});
+
+test("Commit 4 dual-bucket A/B & Rust dual-role mask: 32+1 retention, 0 extra R1/R2 RPCs, A no-cycle B has-cycle, B-first then A upgrades, strict dual-dominance, A timeout drop, victim/R2 conflict exclusion, private source isolation, and same-nonce distinct-UUID span=1 5-builder B delivery", async () => {
+  // 0. parsePublicMempoolPammOverlayMode gating rules
+  assert.equal(parsePublicMempoolPammOverlayMode({}), "off");
+  assert.equal(parsePublicMempoolPammOverlayMode({ SEARCHER_PUBLIC_MEMPOOL_OVERLAY_PAMM: "0" }), "off");
+  assert.equal(
+    parsePublicMempoolPammOverlayMode({
+      SEARCHER_PUBLIC_MEMPOOL_OVERLAY_PAMM_MODE: "shadow",
+      SEARCHER_PUBLIC_MEMPOOL_OVERLAY_PAMM: "0",
+    }),
+    "shadow",
+  );
+  assert.equal(
+    parsePublicMempoolPammOverlayMode({
+      SEARCHER_PUBLIC_MEMPOOL_OVERLAY_PAMM_MODE: "live",
+      SEARCHER_PUBLIC_MEMPOOL_OVERLAY_PAMM: "0",
+    }),
+    "shadow",
+  );
+  assert.equal(
+    parsePublicMempoolPammOverlayMode({
+      SEARCHER_PUBLIC_MEMPOOL_OVERLAY_PAMM_MODE: "live",
+      SEARCHER_PUBLIC_MEMPOOL_OVERLAY_PAMM: "1",
+    }),
+    "live",
+  );
+  assert.throws(() =>
+    parsePublicMempoolPammOverlayMode({ SEARCHER_PUBLIC_MEMPOOL_OVERLAY_PAMM_MODE: "invalid" }),
+  );
+
+  // 1. JS -> Native Rust 32+1 dual-role retention via BackrunOverlayGraph.enumerateWithPostVictimOverlay:
+  //    32 higher-spread pure-victim cycles + 1 pure-PropAMM cycle MUST NOT evict the 33rd [victim + PropAMM] hybrid cycle!
+  const g33 = new BackrunOverlayGraph({ hopTokensPerStep: 0 });
+  const victimBuyEdge = makeSwapEdge("v-buy", POOL_UNI, ADDR.WETH, ADDR.USDC);
+  const pureVictimSells = Array.from({ length: 32 }, (_, idx) =>
+    makeSwapEdge(
+      `base-sell-${idx}`,
+      `0x${(0x9000 + idx).toString(16).padStart(40, "0")}`,
+      ADDR.USDC,
+      ADDR.WETH,
+    ),
+  );
+  const propSellEdge = makeSwapEdge("prop-sell-33", POOL_TEMPEST, ADDR.USDC, ADDR.WETH);
+  const propBuyOnlyEdge = makeSwapEdge(
+    "prop-buy-only",
+    "0x" + "88".repeat(20),
+    ADDR.WETH,
+    ADDR.USDC,
+  );
+  const all33Edges = Object.freeze([victimBuyEdge, ...pureVictimSells, propSellEdge, propBuyOnlyEdge]);
+  const base33Quotes: Array<readonly [string, bigint, bigint]> = [
+    [victimBuyEdge.canonicalEdgeId as string, E18, 2_700_000_000n],
+    ...pureVictimSells.map(
+      (e, idx) =>
+        [
+          e.canonicalEdgeId as string,
+          3_000_000_000n,
+          // Rates 1.50 down to 1.19 ETH per 3000 USDC (all far higher than PropAMM's 1.01 ETH!)
+          BigInt(150 - idx) * 10_000_000_000_000_000n,
+        ] as const,
+    ),
+  ];
+  g33.applyPricing(makePricingPublication(SAMPLE_HEAD.number, SAMPLE_HEAD.hash, all33Edges, base33Quotes) as never);
+  g33.ensureStandbySlots([propSellEdge.id, propBuyOnlyEdge.id]);
+
+  const active33 = [{ edgeId: victimBuyEdge.id, amountIn: E18, amountOut: 3_300_000_000n }];
+  const passive33 = [
+    { edgeId: propSellEdge.id, amountIn: 3_000_000_000n, amountOut: 1_000_000_000_000_000_000n }, // +1000 bps with victimBuy
+    { edgeId: propBuyOnlyEdge.id, amountIn: E18, amountOut: 3_900_000_000n }, // pure PropAMM +3000 bps without victim!
+  ];
+
+  const enumA33 = g33.enumerateWithPostVictimOverlay(active33, {
+    fundingTokens: [ADDR.WETH],
+    maxHops: 4,
+    minSpreadBps: 5,
+    maxCandidates: 4,
+    requireOverlayEdge: true,
+  });
+  assert.equal(enumA33.candidates.length, 4);
+  assert.ok(enumA33.candidates.every((c) => !c.edgeIds.includes(propSellEdge.id)));
+
+  const enumB33 = g33.enumerateWithPostVictimOverlay(active33, {
+    fundingTokens: [ADDR.WETH],
+    passiveOverlayQuotes: passive33,
+    maxHops: 4,
+    minSpreadBps: 5,
+    maxCandidates: 4,
+    requireOverlayEdge: true,
+    requirePassiveEdge: true,
+  });
+  assert.equal(enumB33.candidates.length, 1, "Rust pre-cap dual-role filter must retain the 33rd [victim + PropAMM] cycle");
+  assert.deepEqual(enumB33.candidates[0]!.edgeIds, [victimBuyEdge.id, propSellEdge.id]);
+  assert.equal(enumB33.rejectedWithoutOverlayEdge, 0);
+  assert.equal(enumB33.rejectedWithoutPassiveEdge, 0);
+
+  // 2. Full Dual-Bucket A/B evaluator + live 8-builder A (span=2) & 5-builder B (span=1) execution matrix
+  const victimWallet = new ethers.Wallet("0x" + "61".repeat(32));
+  const ourWallet = new ethers.Wallet("0x" + "62".repeat(32));
+  const rawVictim = await victimWallet.signTransaction({
+    type: 2,
+    chainId: 1,
+    to: POOL_UNI,
+    value: 0n,
+    gasLimit: 200_000n,
+    maxFeePerGas: 5_000_000_000n,
+    maxPriorityFeePerGas: 100_000_000n,
+    nonce: 0,
+    data: "0x128acb08",
+  });
+  const parsedVictim = ethers.Transaction.from(rawVictim);
+  const mkVictimEvent = (source: BackrunPendingTxEvent["source"] = "public-mempool"): BackrunPendingTxEvent => ({
+    source,
+    receivedAtMs: Date.now(),
+    hash: parsedVictim.hash!.toLowerCase(),
+    from: victimWallet.address.toLowerCase(),
+    to: POOL_UNI,
+    data: "0x128acb08",
+    value: "0x0",
+    gas: "0x30d40",
+    nonce: "0x0",
+    maxFeePerGas: "0x12a05f200",
+    maxPriorityFeePerGas: "0x5f5e100",
+    type: "0x2",
+    rawSignedTx: rawVictim,
+  });
+
+  const graph = new BackrunOverlayGraph({ hopTokensPerStep: 0 });
+  const eVictim = makeSwapEdge("v-uni", POOL_UNI, ADDR.WETH, ADDR.USDC);
+  const eBaseExit = makeSwapEdge("base-exit", POOL_BASE_BACK, ADDR.USDC, ADDR.WETH);
+  const ePropExit = makeSwapEdge("prop-exit", POOL_TEMPEST, ADDR.USDC, ADDR.WETH);
+  const setBaseExitRate = (usdcOutWeth: bigint) => {
+    graph.applyPricing(
+      makePricingPublication(
+        SAMPLE_HEAD.number,
+        SAMPLE_HEAD.hash,
+        Object.freeze([eVictim, eBaseExit, ePropExit]),
+        [
+          [eVictim.canonicalEdgeId as string, E18, 2_900_000_000n],
+          ...(usdcOutWeth > 0n ? [[eBaseExit.canonicalEdgeId as string, 3_000_000_000n, usdcOutWeth] as const] : []),
+        ],
+      ) as never,
+    );
+  };
+  setBaseExitRate(990_000_000_000_000_000n);
+
+  const propDiff: SanitizedStateDiffOverrides = {
+    [ORACLE_DA7]: { ["0x" + "22".repeat(32)]: "0x" + "bb".repeat(32) },
+  };
+  const mkOverlay = (overrides: Partial<PublicPammOverlaySnapshotView> = {}): PublicPammOverlaySnapshotView => ({
+    streamName: "bombora",
+    connectionEpoch: 1,
+    snapshotSeq: 9,
+    headNumber: SAMPLE_HEAD.number,
+    headHash: SAMPLE_HEAD.hash.toLowerCase(),
+    targetBlock: SAMPLE_HEAD.number + 1,
+    targetSlot: 12_000_001,
+    graphGeneration: SAMPLE_HEAD.number,
+    feeRecipient: DEFAULT_BOMBORA_FEE_RECIPIENT,
+    hasTrustedMetadata: true,
+    stateDiffDigest: computeStateDiffDigest(propDiff),
+    mergedStateDiff: propDiff,
+    quotes: [{ edgeId: ePropExit.id, amountIn: 3_000_000_000n, amountOut: 1_050_000_000_000_000_000n }],
+    disabledEdgeIds: [],
+    publishedAtMs: Date.now(),
+    earliestExpiresAtMs: Date.now() + 2_000,
+    ...overrides,
+  });
+
+  // Configurable mock Round 1 / Round 2 / Round 3 profits & delays for Bucket A vs Bucket B
+  let r1Count = 0;
+  let r2Count = 0;
+  let aCoarseGross = 300_000_000_000_000n;
+  let aFinalGross = 300_000_000_000_000n;
+  let aRefineGross = 0n;
+  let aRefineDelayMs = 0;
+  let aFinalDelayMs = 0;
+  let bGross = 600_000_000_000_000n;
+  let bGas = 200_000n;
+  let aGas = 200_000n;
+  let customImpact = {
+    triggeredEdgeIds: [eVictim.id],
+    directPhysicalEdgeIds: [eVictim.id],
+    dependencyEdgeIds: [] as string[],
+    rawTouchedEdgeIds: [eVictim.id],
+    rawTouchedPoolKeys: [eVictim.poolId ?? POOL_UNI],
+    rawTouchedAddresses: [POOL_UNI],
+  };
+  let claimStubWave: BackrunEvaluatedWave | null = null;
+
+  const mockSim = {
+    simulateStartupPrefixBatch: async (inputs: readonly unknown[]) => {
+      r2Count++;
+      return inputs.map(() => ({
+        kind: "success" as const,
+        returnData: "0x",
+        gasUsed: 100_000n,
+        targetBlock: SAMPLE_HEAD.number + 1,
+        scriptHash: "0x" + "11".repeat(32),
+        inputFundingMode: "native-prefix" as const,
+        receipts: [{ amountIn: E18, amountOut: 3_200_000_000n }],
+      }));
+    },
+    simulateBatch: async (
+      plans: ReadonlyArray<{ templateName?: string; flashAmount?: bigint }>,
+      ctx: { extraStateDiffOverrides?: SanitizedStateDiffOverrides; signal?: AbortSignal },
+    ) => {
+      const isB = Boolean(ctx.extraStateDiffOverrides);
+      if (!isB && aRefineDelayMs > 0 && plans.length === 4) {
+        await new Promise((r) => setTimeout(r, aRefineDelayMs));
+      }
+      ctx.signal?.throwIfAborted();
+      return plans.map((p) => {
+        const isRefine = !isB && plans.length === 4;
+        const gross = isB ? bGross : isRefine && aRefineGross > 0n ? aRefineGross : aCoarseGross;
+        const gas = isB ? bGas : aGas;
+        return {
+          success: gross > 0n,
+          profitToken: ADDR.WETH,
+          preProfitTokenBalance: 2n * E18,
+          grossProfit: gross,
+          netProfit: gross,
+          gasUsed: gas,
+          calldata: isB ? "0x061cf194bb" : `0x061cf194aa${(p.flashAmount ?? 0n) > E18 ? "02" : "01"}`,
+          scriptHex: "0x05",
+        };
+      });
+    },
+    simulate: async (
+      plan: { flashAmount?: bigint },
+      ctx: { extraStateDiffOverrides?: SanitizedStateDiffOverrides; signal?: AbortSignal },
+    ) => {
+      const isB = Boolean(ctx.extraStateDiffOverrides);
+      if (!isB && aFinalDelayMs > 0) {
+        await new Promise((r) => setTimeout(r, aFinalDelayMs));
+      }
+      ctx.signal?.throwIfAborted();
+      const isRefinedCall = !isB && aRefineGross > 0n && (plan.flashAmount ?? 0n) !== 10_000_000_000_000_000n;
+      const gross = isB ? bGross : isRefinedCall ? aRefineGross : aFinalGross;
+      const gas = isB ? bGas : aGas;
+      return {
+        success: gross > 0n,
+        profitToken: ADDR.WETH,
+        preProfitTokenBalance: 2n * E18,
+        grossProfit: gross,
+        netProfit: gross,
+        gasUsed: gas,
+        calldata: isB ? "0x061cf194bb" : isRefinedCall ? "0x061cf194aa02" : "0x061cf194aa01",
+        scriptHex: "0x05",
+      };
+    },
+    tryLowerProfitablePlan: async (_plan: unknown, original: unknown) => original,
+  };
+
+  const makeEval = (budgetMs = 450, enableRefine = true) =>
+    new VictimOverlayEvaluator({
+      rpc: {
+        postBatch: async () => {
+          r1Count++;
+          return [
+            { id: 1, result: [{ calls: [{ status: "0x1", logs: [{ address: POOL_UNI, topics: [], data: "0x" }] }] }] },
+            { id: 2, result: "0x0" },
+          ];
+        },
+        postSingle: async () => ({ id: 1, result: [] }),
+      },
+      graph,
+      classifyVictimLogs: () => customImpact,
+      standingMarkerPath: MISSING_CREDIT_MARKER,
+      evalBudgetMs: budgetMs,
+      round3bTailBudgetMs: Math.min(120, budgetMs),
+      enableWave2Refine: enableRefine,
+      onVictimLogsClaimCheck: async () => claimStubWave,
+      routeCompiler: {
+        executorAddress: EXECUTOR,
+        ownerAddress: ourWallet.address.toLowerCase(),
+        preferRawEntry: true,
+        supportedFundingTokens: [ADDR.WETH],
+        simulator: mockSim as unknown as EthSimulateV1Simulator,
+        compileStartupPrefixInput: () => ({ amount: 20_000_000_000_000_000n, legs: [] }),
+        resolveCycleFlashRotations: (edgeIds) => [
+          { rotatedEdgeIds: edgeIds, flashToken: ADDR.WETH, maxFlashAmount: 10n * E18, maxFlashAmountWeth: 10n * E18 },
+        ],
+        compileCycleExecution: ({ edgeIds, amountInWeth }) => ({
+          executeCalldataHex: edgeIds.includes(ePropExit.id) ? "0x061cf194bb" : "0x061cf194aa",
+          profitToken: ADDR.WETH,
+          rotatedEdgeIds: edgeIds,
+          maxFlashAmount: 10n * E18,
+          maxFlashAmountWeth: 10n * E18,
+          plan: {
+            root: { adapterId: "mock", target: EXECUTOR, tokenIn: ADDR.WETH, tokenOut: ADDR.WETH, amount: amountInWeth, params: {}, children: [] },
+            netProfit: 0n,
+            profitToken: ADDR.WETH,
+            flashAmount: amountInWeth,
+            templateName: edgeIds.includes(ePropExit.id) ? "b-plan" : "a-plan",
+          },
+        }),
+      },
+    });
+
+  // 2A. Baseline equivalence ("A 与关闭 B 的基线同输入同结果") + 0 extra R1/R2 RPCs + A callback never waits on slow B
+  const evalBase = makeEval(450, false);
+  r1Count = 0;
+  r2Count = 0;
+  const wavesOff: BackrunEvaluatedWave[] = [];
+  const repOff = await evalBase.evaluate({
+    tx: mkVictimEvent("public-mempool"),
+    head: SAMPLE_HEAD,
+    onWaveReady: (w) => {
+      wavesOff.push(w);
+    },
+  });
+  assert.equal(r1Count, 1);
+  assert.equal(r2Count, 1);
+  assert.equal(wavesOff.length, 1);
+
+  r1Count = 0;
+  r2Count = 0;
+  let aCallbackAt = 0;
+  let bCallbackFinishedAt = 0;
+  const wavesOnA: BackrunEvaluatedWave[] = [];
+  const wavesOnB: BackrunEvaluatedWave[] = [];
+  const repOn = await evalBase.evaluate({
+    tx: mkVictimEvent("public-mempool"),
+    head: SAMPLE_HEAD,
+    onWaveReady: (w) => {
+      aCallbackAt = performance.now();
+      wavesOnA.push(w);
+    },
+    publicBucketB: {
+      getFreshOverlay: () => mkOverlay(),
+      onBucketBWaveReady: async (w) => {
+        await new Promise((r) => setTimeout(r, 25)); // Slow B delivery
+        bCallbackFinishedAt = performance.now();
+        wavesOnB.push(w);
+      },
+    },
+  });
+  assert.equal(r1Count, 1, "Bucket B must issue 0 extra Round 1 RPCs");
+  assert.equal(r2Count, 1, "Bucket B must issue 0 extra Round 2 RPCs");
+  assert.equal(repOn.outcome, repOff.outcome);
+  assert.equal(wavesOnA[0]!.coinbaseBidWei, wavesOff[0]!.coinbaseBidWei);
+  assert.equal(wavesOnA[0]!.expectedNetProfitWei, wavesOff[0]!.expectedNetProfitWei);
+  assert.ok(aCallbackAt > 0 && aCallbackAt < bCallbackFinishedAt, "Bucket A callback must fire before slow Bucket B delivery");
+  assert.equal(repOn.bucketB?.decision, "submitted_dual_dominant");
+  assert.equal(wavesOnB.length, 1);
+  assert.equal(wavesOnA[0]!.decisionId, wavesOnB[0]!.decisionId, "shared decisionId across A and B");
+
+  // 2B. "A 无环而 B 有环" (Fork before empty return!) + Claim winner does NOT pollute A/B comparison
+  setBaseExitRate(0n); // Base exit unquoted -> Bucket A has 0 cycles!
+  claimStubWave = {
+    ...wavesOnA[0]!,
+    coinbaseBidWei: 9_000_000_000_000_000n,
+    expectedNetProfitWei: 9_000_000_000_000_000n, // Huge dry-run claim winner MUST NOT block B!
+  };
+  const bWhenANoCycle: BackrunEvaluatedWave[] = [];
+  const repANoCycle = await evalBase.evaluate({
+    tx: mkVictimEvent("public-mempool"),
+    head: SAMPLE_HEAD,
+    publicBucketB: {
+      getFreshOverlay: () => mkOverlay(),
+      onBucketBWaveReady: (w) => {
+        bWhenANoCycle.push(w);
+      },
+    },
+  });
+  assert.equal(repANoCycle.overlayCandidatesCount, 0, "Bucket A had 0 cycles");
+  assert.equal(repANoCycle.bucketB?.decision, "submitted_a_no_solution");
+  assert.equal(bWhenANoCycle.length, 1, "Bucket B closes hybrid cycle via PropAMM when A has 0 cycles");
+  claimStubWave = null;
+  setBaseExitRate(990_000_000_000_000_000n);
+
+  // 2C. "B 先完成，A 后续升价": A Wave 1 = 300e12, B finishes = 600e12 while A is refining, then A Wave 2 upgrades to 800e12 -> B DROPPED!
+  aCoarseGross = 300_000_000_000_000n;
+  aFinalGross = 300_000_000_000_000n;
+  aRefineGross = 800_000_000_000_000n;
+  aRefineDelayMs = 30;
+  bGross = 600_000_000_000_000n;
+  const evalRefine = makeEval(450, true);
+  const bUpgradeDropped: BackrunEvaluatedWave[] = [];
+  const aUpgradedWaves: BackrunEvaluatedWave[] = [];
+  const repBFirstThenAUpgrades = await evalRefine.evaluate({
+    tx: mkVictimEvent("public-mempool"),
+    head: SAMPLE_HEAD,
+    onWaveReady: (w) => {
+      aUpgradedWaves.push(w);
+    },
+    publicBucketB: {
+      getFreshOverlay: () => mkOverlay(),
+      onBucketBWaveReady: (w) => {
+        bUpgradeDropped.push(w);
+      },
+    },
+  });
+  assert.equal(aUpgradedWaves.length, 2, "A emitted Wave 1 then upgraded Wave 2");
+  assert.equal(repBFirstThenAUpgrades.bucketB?.decision, "dropped_not_strictly_dominant_over_a");
+  assert.equal(bUpgradeDropped.length, 0, "B must wait for A's Wave 2 upgrade and drop when A surpasses B");
+  aRefineGross = 0n;
+  aRefineDelayMs = 0;
+
+  // 2D. "B 任一指标相等或更差": equal gross/bid/net -> REJECTED!
+  aCoarseGross = 600_000_000_000_000n;
+  aFinalGross = 600_000_000_000_000n;
+  bGross = 600_000_000_000_000n;
+  const bEqualDropped: BackrunEvaluatedWave[] = [];
+  const repEqual = await evalBase.evaluate({
+    tx: mkVictimEvent("public-mempool"),
+    head: SAMPLE_HEAD,
+    publicBucketB: {
+      getFreshOverlay: () => mkOverlay(),
+      onBucketBWaveReady: (w) => {
+        bEqualDropped.push(w);
+      },
+    },
+  });
+  assert.equal(repEqual.bucketB?.decision, "dropped_not_strictly_dominant_over_a");
+  assert.equal(bEqualDropped.length, 0);
+
+  // 2E. "A 超时": A stalls past budget -> B MUST NOT treat A timeout as "no solution" and MUST DROP B!
+  aFinalDelayMs = 120;
+  const evalShort = makeEval(35, false);
+  bGross = 900_000_000_000_000n;
+  const bOnATimeout: BackrunEvaluatedWave[] = [];
+  const repATimeout = await evalShort.evaluate({
+    tx: mkVictimEvent("public-mempool"),
+    head: SAMPLE_HEAD,
+    publicBucketB: {
+      getFreshOverlay: () => mkOverlay({ earliestExpiresAtMs: Date.now() + 30 }),
+      onBucketBWaveReady: (w) => {
+        bOnATimeout.push(w);
+      },
+    },
+  });
+  assert.equal(repATimeout.bucketB?.decision, "dropped_a_timeout_or_unresolved");
+  assert.equal(bOnATimeout.length, 0, "A timeout must never authorize B as A-no-solution");
+  aFinalDelayMs = 0;
+  aCoarseGross = 300_000_000_000_000n;
+  aFinalGross = 300_000_000_000_000n;
+
+  // 2F. Victim touches shared PropAMM pool or stateDiff address -> B excludes/skips cleanly
+  customImpact = {
+    triggeredEdgeIds: [eVictim.id],
+    directPhysicalEdgeIds: [eVictim.id],
+    dependencyEdgeIds: [],
+    rawTouchedEdgeIds: [eVictim.id, ePropExit.id], // Unfiltered standby touch on PropAMM pool!
+    rawTouchedPoolKeys: [eVictim.poolId ?? POOL_UNI, ePropExit.poolId ?? POOL_TEMPEST],
+    rawTouchedAddresses: [POOL_UNI, POOL_TEMPEST],
+  };
+  const repPoolConflict = await evalBase.evaluate({
+    tx: mkVictimEvent("public-mempool"),
+    head: SAMPLE_HEAD,
+    publicBucketB: {
+      getFreshOverlay: () => mkOverlay(),
+      onBucketBWaveReady: () => {
+        throw new Error("must not emit B on shared pool touch conflict");
+      },
+    },
+  });
+  assert.equal(repPoolConflict.bucketB?.decision, "skipped_no_unconflicted_passive_quotes");
+
+  customImpact = {
+    triggeredEdgeIds: [eVictim.id],
+    directPhysicalEdgeIds: [eVictim.id],
+    dependencyEdgeIds: [],
+    rawTouchedEdgeIds: [eVictim.id],
+    rawTouchedPoolKeys: [eVictim.poolId ?? POOL_UNI],
+    rawTouchedAddresses: [POOL_UNI, ORACLE_DA7], // Victim log touched stateDiff contract!
+  };
+  const repOrderConflict = await evalBase.evaluate({
+    tx: mkVictimEvent("public-mempool"),
+    head: SAMPLE_HEAD,
+    publicBucketB: {
+      getFreshOverlay: () => mkOverlay(),
+      onBucketBWaveReady: () => {
+        throw new Error("must not emit B on stateDiff order conflict");
+      },
+    },
+  });
+  assert.equal(repOrderConflict.bucketB?.decision, "skipped_victim_state_diff_order_conflict");
+  customImpact = {
+    triggeredEdgeIds: [eVictim.id],
+    directPhysicalEdgeIds: [eVictim.id],
+    dependencyEdgeIds: [],
+    rawTouchedEdgeIds: [eVictim.id],
+    rawTouchedPoolKeys: [eVictim.poolId ?? POOL_UNI],
+    rawTouchedAddresses: [POOL_UNI],
+  };
+
+  // 2G. MEV Blocker source isolation: NEVER calls getFreshOverlay or onBucketBWaveReady!
+  let mevOverlayReads = 0;
+  const repMev = await evalBase.evaluate({
+    tx: mkVictimEvent("mev-blocker"),
+    head: SAMPLE_HEAD,
+    publicBucketB: {
+      getFreshOverlay: () => {
+        mevOverlayReads++;
+        return mkOverlay();
+      },
+      onBucketBWaveReady: () => {
+        throw new Error("MEV Blocker must NEVER invoke Bucket B");
+      },
+    },
+  });
+  assert.equal(mevOverlayReads, 0, "MEV Blocker must never read PropAMM overlay cache");
+  assert.equal(repMev.bucketB, undefined);
+
+  // 2H. Live end-to-end A (8-builder, span=2) + B (5-builder, span=1, allowOurTxRevert=false):
+  //     verifies SAME frozen nonce, DISTINCT RFC-4122 wire UUIDs, B strictly N+1 (1 block only), 2-tx [victim, txB], 0 revertingTxHashes!
+  const prevPath = process.env.SEARCHER_LIVE_SESSION_PATH;
+  const prevId = process.env.SEARCHER_LIVE_SESSION_ID;
+  const permitDir = mkdtempSync(join(process.cwd(), ".commit4-ab-live-test."));
+  const permitPath = join(permitDir, "permit.json");
+  const shadowA = join(permitDir, "backrun-builder-shadow.jsonl");
+  const shadowB = join(permitDir, "backrun-pamm-overlay-shadow.jsonl");
+  try {
+    chmodSync(permitDir, 0o700);
+    const now = Date.now();
+    writeFileSync(
+      permitPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        runId: "commit4-ab-run",
+        mode: "backrun",
+        profitMode: "positive-ev",
+        wallet: ourWallet.address,
+        executor: EXECUTOR,
+        chainId: 1,
+        status: "active",
+        firstTargetBlock: SAMPLE_HEAD.number + 1,
+        lastTargetBlock: SAMPLE_HEAD.number + 5,
+        maxBlocks: 5,
+        startedAtMs: now - 1000,
+        deadlineAtMs: now + 60_000,
+        validUntilMs: now + 20_000,
+        baselineBalanceWei: "100000000000000000",
+        minimumBalanceWei: "80000000000000000",
+        maxWalletWei: "200000000000000000",
+      }),
+      { mode: 0o600 },
+    );
+    chmodSync(permitPath, 0o600);
+    process.env.SEARCHER_LIVE_SESSION_PATH = permitPath;
+    process.env.SEARCHER_LIVE_SESSION_ID = "commit4-ab-run";
+
+    const sentA: Array<{ builder: string; blockNumber: string; wireUuid: string; txs: readonly string[]; reverting?: readonly string[] }> = [];
+    const sentB: Array<{ builder: string; blockNumber: string; wireUuid: string; txs: readonly string[]; reverting?: readonly string[] }> = [];
+    let nonceReads = 0;
+    const sharedFrozenNonce = async (_addr: string, pinnedHash?: string) => {
+      assert.equal(pinnedHash, SAMPLE_HEAD.hash.toLowerCase());
+      nonceReads++;
+      return 42;
+    };
+
+    const execA = new BuilderBundleExecutor({
+      bundleMode: "victim-backrun",
+      replacementDomain: "public-a",
+      builders: DEFAULT_BUILDER_ENDPOINTS, // 8 public builders
+      targetBlockSpan: 2, // A covers N+1 and N+2
+      allowOurTxRevert: true,
+      dryRun: false,
+      allowLiveSubmission: true,
+      shadowLogPath: shadowA,
+      signerPrivateKey: ourWallet.privateKey,
+      executorAddress: EXECUTOR,
+      creditLiveMarkerPath: MISSING_CREDIT_MARKER,
+      getCurrentHead: () => SAMPLE_HEAD,
+      getOwnerNonce: sharedFrozenNonce,
+      getOwnerBalanceWei: async () => 100_000_000_000_000_000n,
+      transport: {
+        async sendToBuilder(b, bundle) {
+          sentA.push({
+            builder: b.name,
+            blockNumber: bundle.blockNumber,
+            wireUuid: bundle.replacementUuid ?? "",
+            txs: bundle.txs,
+            reverting: bundle.revertingTxHashes,
+          });
+          return { builder: b.name, accepted: true, bundleHash: "0x" + "aa".repeat(32) };
+        },
+      },
+    });
+
+    const execB = new BuilderBundleExecutor({
+      bundleMode: "victim-backrun",
+      replacementDomain: "public-b-pamm",
+      builderNames: DEFAULT_STATE_STREAM_BUILDER_NAMES, // 5 PropAMM builders only
+      targetBlockSpan: 1, // Hard-locked N+1 only!
+      allowOurTxRevert: false, // Hard-locked 0 revertingTxHashes!
+      dryRun: false,
+      allowLiveSubmission: true,
+      shadowLogPath: shadowB,
+      signerPrivateKey: ourWallet.privateKey,
+      executorAddress: EXECUTOR,
+      creditLiveMarkerPath: MISSING_CREDIT_MARKER,
+      getCurrentHead: () => SAMPLE_HEAD,
+      getOwnerNonce: sharedFrozenNonce,
+      getOwnerBalanceWei: async () => 100_000_000_000_000_000n,
+      transport: {
+        async sendToBuilder(b, bundle) {
+          sentB.push({
+            builder: b.name,
+            blockNumber: bundle.blockNumber,
+            wireUuid: bundle.replacementUuid ?? "",
+            txs: bundle.txs,
+            reverting: bundle.revertingTxHashes,
+          });
+          return { builder: b.name, accepted: true, bundleHash: "0x" + "bb".repeat(32) };
+        },
+      },
+    });
+
+    const repLiveAB = await evalBase.evaluate({
+      tx: mkVictimEvent("public-mempool"),
+      head: SAMPLE_HEAD,
+      onWaveReady: async (w) => execA.enqueueEvaluatedWave(w, rawVictim),
+      publicBucketB: {
+        getFreshOverlay: () => mkOverlay(),
+        onBucketBWaveReady: async (w, ctx) =>
+          execB.enqueueEvaluatedWave(w, rawVictim, { dequeueGuard: ctx.checkOverlayStillValid }),
+      },
+    });
+    await execA.flushDeliveries();
+    await execB.flushDeliveries();
+
+    assert.equal(repLiveAB.bucketB?.decision, "submitted_dual_dominant");
+    // A sent to 8 builders * 2 blocks (N+1 & N+2) = 16 requests
+    assert.equal(sentA.length, 16);
+    // B sent to 5 PropAMM builders * 1 block (strictly N+1 only!) = 5 requests
+    assert.equal(sentB.length, 5);
+    const expectedHexBlockN1 = `0x${(SAMPLE_HEAD.number + 1).toString(16)}`;
+    for (const reqB of sentB) {
+      assert.equal(reqB.blockNumber, expectedHexBlockN1, "Bucket B must NEVER target N+2");
+      assert.equal(reqB.txs.length, 2, "Bucket B must be a 2-tx [victim, txB] bundle");
+      assert.equal(reqB.txs[0], rawVictim);
+      assert.equal(reqB.reverting, undefined, "Bucket B must NEVER include revertingTxHashes");
+    }
+    const txA = ethers.Transaction.from(sentA[0]!.txs[1]!);
+    const txB = ethers.Transaction.from(sentB[0]!.txs[1]!);
+    assert.equal(txA.nonce, 42);
+    assert.equal(txB.nonce, 42, "Bucket A and Bucket B must compete on the exact same frozen owner nonce");
+    assert.notEqual(txA.hash, txB.hash);
+    assert.notEqual(sentA[0]!.wireUuid, sentB[0]!.wireUuid, "Bucket A and Bucket B must use disjoint wire replacement UUIDs");
+
+    const logA = JSON.parse(readFileSync(shadowA, "utf8").trim().split("\n")[0]!);
+    const logB = JSON.parse(readFileSync(shadowB, "utf8").trim().split("\n")[0]!);
+    assert.equal(logA.decisionId, logB.decisionId);
+    assert.equal(logA.bucket, "public-a");
+    assert.equal(logB.bucket, "public-b-pamm");
   } finally {
     if (prevPath === undefined) delete process.env.SEARCHER_LIVE_SESSION_PATH;
     else process.env.SEARCHER_LIVE_SESSION_PATH = prevPath;
