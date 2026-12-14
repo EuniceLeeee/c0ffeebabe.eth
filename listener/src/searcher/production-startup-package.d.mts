@@ -44,6 +44,7 @@ export declare const PRODUCTION_LIVE_STRATEGY_MATRIX: Readonly<
       readonly requiresMevBlockerKey: boolean;
       readonly independentStateStream: boolean;
       readonly allowsPublicPammOverlay: boolean;
+      readonly defaultPammOverlayMode?: "off" | "shadow" | "live";
     }
   >
 >;

@@ -79,10 +79,11 @@ export const PRODUCTION_LIVE_STRATEGY_MATRIX = Object.freeze({
   }),
   backrun: Object.freeze({
     permitMode: "backrun",
-    backrunTrigger: "mev-blocker",
+    backrunTrigger: "mev-blocker,public-mempool,builder-state-stream",
     requiresMevBlockerKey: true,
-    independentStateStream: false,
-    allowsPublicPammOverlay: false,
+    independentStateStream: true,
+    allowsPublicPammOverlay: true,
+    defaultPammOverlayMode: "live",
   }),
   "public-mempool": Object.freeze({
     permitMode: "backrun",
@@ -111,6 +112,7 @@ export const PRODUCTION_LIVE_STRATEGY_MATRIX = Object.freeze({
     requiresMevBlockerKey: true,
     independentStateStream: true,
     allowsPublicPammOverlay: true,
+    defaultPammOverlayMode: "shadow",
   }),
 });
 
@@ -139,11 +141,11 @@ export function resolveStrategyPammOverlayMode(strategy = "blockscan", requested
   if (!entry.allowsPublicPammOverlay) {
     assert(
       normalized === undefined || normalized === "off",
-      `pammOverlayMode=${requestedMode} requires strategy=backrun-pamm (got ${strategy})`,
+      `pammOverlayMode=${requestedMode} requires strategy=backrun or backrun-pamm (got ${strategy})`,
     );
     return "off";
   }
-  return normalized ?? "shadow";
+  return normalized ?? entry.defaultPammOverlayMode ?? "shadow";
 }
 
 const BACKRUN_AUTH_ENV_KEYS = Object.freeze([
@@ -177,9 +179,9 @@ export function buildStrategyLiveBackrunEnv(
   if (strategy === "blockscan") {
     return includeOffTrigger ? { SEARCHER_BACKRUN_TRIGGER: "off" } : {};
   }
-  const hasMevBlocker = entry.requiresMevBlockerKey;
-  const hasPublicMempool =
-    strategy === "public-mempool" || strategy === "backrun-all" || strategy === "backrun-pamm";
+  const triggers = entry.backrunTrigger.split(",");
+  const hasMevBlocker = triggers.includes("mev-blocker");
+  const hasPublicMempool = triggers.includes("public-mempool");
   return {
     SEARCHER_BACKRUN_TRIGGER: entry.backrunTrigger,
     SEARCHER_BACKRUN_ALLOW_LIVE: "1",

@@ -587,9 +587,19 @@ test('strategy is explicit per run: backrun reuses the guarded runtime and binds
   const backrun = makeRunConfig(baseConfig, profile, '/runs/test', undefined, 'positive-ev', 'rpc', 'backrun');
   assert.equal(blockscan.SEARCHER_BACKRUN_TRIGGER, 'off');
   assert.equal(blockscan.SEARCHER_BACKRUN_ALLOW_LIVE, undefined);
-  assert.equal(backrun.SEARCHER_BACKRUN_TRIGGER, 'mev-blocker');
+  // Default `backrun` strategy turns on private flow (MEV Blocker) + dual PropAMM state-stream + Public Mempool A/B (Bucket B live)
+  assert.equal(backrun.SEARCHER_BACKRUN_TRIGGER, 'mev-blocker,public-mempool,builder-state-stream');
   assert.equal(backrun.SEARCHER_BACKRUN_ALLOW_LIVE, '1');
+  assert.equal(backrun.SEARCHER_BUILDER_STATE_STREAM_LIVE, '1');
   assert.equal(backrun.SEARCHER_BACKRUN_SHADOW_LOG, '/runs/test/backrun-shadow.jsonl');
+  assert.equal(backrun.SEARCHER_PUBLIC_MEMPOOL_SHADOW_LOG, '/runs/test/backrun-builder-shadow.jsonl');
+  assert.equal(backrun.SEARCHER_STATE_STREAM_SHADOW_LOG, '/runs/test/state-stream-shadow.jsonl');
+  assert.equal(backrun.SEARCHER_PUBLIC_MEMPOOL_OVERLAY_PAMM_MODE, 'live');
+  assert.equal(backrun.SEARCHER_PUBLIC_MEMPOOL_OVERLAY_PAMM, '1');
+  assert.equal(backrun.SEARCHER_PUBLIC_MEMPOOL_OVERLAY_PAMM_SHADOW_LOG, '/runs/test/backrun-pamm-overlay-shadow.jsonl');
+  const backrunShadowB = makeRunConfig(baseConfig, profile, '/runs/test', undefined, 'positive-ev', 'rpc', 'backrun', 'shadow');
+  assert.equal(backrunShadowB.SEARCHER_PUBLIC_MEMPOOL_OVERLAY_PAMM_MODE, 'shadow');
+  assert.equal(backrunShadowB.SEARCHER_PUBLIC_MEMPOOL_OVERLAY_PAMM, '0');
   // Every BlockScan guard is unchanged: EV gate, permit and credit marker.
   for (const key of ['SEARCHER_EV_GATE', 'SEARCHER_LIVE_SESSION_PATH',
     'SEARCHER_CREDIT_LIVE_MARKER_PATH', 'SEARCHER_BRIBE_BPS', 'SEARCHER_BLOCKSCAN_PROFIT_MODE']) {
@@ -976,9 +986,15 @@ test('SQL-policy profile supports blockscan|backrun strategies, pin checks, and 
         const bpLive = makeRunConfig(profile, '/runs/bpl', release, { resumePrices: '0', strategy: 'backrun-pamm', pammOverlay: 'live' });
         assert.equal(bs.SEARCHER_BACKRUN_TRIGGER, undefined);
         assert.equal(bs.SEARCHER_BACKRUN_ALLOW_LIVE, undefined);
-        assert.equal(br.SEARCHER_BACKRUN_TRIGGER, 'mev-blocker');
+        assert.equal(br.SEARCHER_BACKRUN_TRIGGER, 'mev-blocker,public-mempool,builder-state-stream');
         assert.equal(br.SEARCHER_BACKRUN_ALLOW_LIVE, '1');
+        assert.equal(br.SEARCHER_BUILDER_STATE_STREAM_LIVE, '1');
         assert.equal(br.SEARCHER_BACKRUN_SHADOW_LOG, '/runs/br/backrun-shadow.jsonl');
+        assert.equal(br.SEARCHER_PUBLIC_MEMPOOL_SHADOW_LOG, '/runs/br/backrun-builder-shadow.jsonl');
+        assert.equal(br.SEARCHER_STATE_STREAM_SHADOW_LOG, '/runs/br/state-stream-shadow.jsonl');
+        assert.equal(br.SEARCHER_PUBLIC_MEMPOOL_OVERLAY_PAMM_MODE, 'live');
+        assert.equal(br.SEARCHER_PUBLIC_MEMPOOL_OVERLAY_PAMM, '1');
+        assert.equal(br.SEARCHER_PUBLIC_MEMPOOL_OVERLAY_PAMM_SHADOW_LOG, '/runs/br/backrun-pamm-overlay-shadow.jsonl');
         assert.equal(ss.SEARCHER_BACKRUN_TRIGGER, 'builder-state-stream');
         assert.equal(ss.SEARCHER_BUILDER_STATE_STREAM_LIVE, '1');
         assert.equal(ss.SEARCHER_STATE_STREAM_SHADOW_LOG, '/runs/ss/state-stream-shadow.jsonl');

@@ -31,10 +31,11 @@ export const CLOUD_LIVE_STRATEGY_MATRIX = Object.freeze({
   }),
   backrun: Object.freeze({
     permitMode: 'backrun',
-    backrunTrigger: 'mev-blocker',
+    backrunTrigger: 'mev-blocker,public-mempool,builder-state-stream',
     requiresMevBlockerKey: true,
-    independentStateStream: false,
-    allowsPublicPammOverlay: false,
+    independentStateStream: true,
+    allowsPublicPammOverlay: true,
+    defaultPammOverlayMode: 'live',
   }),
   'public-mempool': Object.freeze({
     permitMode: 'backrun',
@@ -63,6 +64,7 @@ export const CLOUD_LIVE_STRATEGY_MATRIX = Object.freeze({
     requiresMevBlockerKey: true,
     independentStateStream: true,
     allowsPublicPammOverlay: true,
+    defaultPammOverlayMode: 'shadow',
   }),
 });
 
@@ -85,11 +87,11 @@ export function resolveClientPammOverlayMode(strategy = 'blockscan', requestedMo
   if (!entry.allowsPublicPammOverlay) {
     assert(
       normalized === undefined || normalized === 'off',
-      `pamm-overlay=${requestedMode} requires --strategy backrun-pamm`,
+      `pamm-overlay=${requestedMode} requires --strategy backrun or backrun-pamm`,
     );
     return 'off';
   }
-  return normalized ?? 'shadow';
+  return normalized ?? entry.defaultPammOverlayMode ?? 'shadow';
 }
 
 export function normalizeOwnerPrivateKey(value) {
