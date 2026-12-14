@@ -67,6 +67,8 @@ export interface BuildClaimRegistryOptions {
     | Readonly<Record<string, ClaimBindingEntry>>;
   /** Verified Gate 4 independent Claim touch bindings (`claim-touch-bindings.ndjson.gz`). */
   readonly claimTouchBindings?: LoadedClaimTouchBindingsTable | ReadonlyMap<string, ClaimTouchBindingRow>;
+  /** Optional environment map overriding per-selector `SEARCHER_FAMILY_SELECTOR_*_ENABLED` flags. */
+  readonly env?: Readonly<Record<string, string | undefined>>;
   readonly claimFamilies?: readonly RegisteredClaimFamily[];
 }
 
@@ -79,12 +81,17 @@ function normAddr(addr: string): string | null {
   }
 }
 
-export function loadRegisteredClaimFamiliesFromCatalog(): readonly RegisteredClaimFamily[] {
+export function loadRegisteredClaimFamiliesFromCatalog(
+  env?: Readonly<Record<string, string | undefined>>,
+): readonly RegisteredClaimFamily[] {
   const out: RegisteredClaimFamily[] = [];
   for (const entry of GENERATED_PRODUCTION_FAMILY_ENTRIES) {
     const mod = entry.module.selectorFamilyModule;
-    if (!mod.activation.enabled) continue;
     if (mod.definition.domain !== "claim" || mod.plugin.manifest.domain !== "claim") continue;
+    const envVal = env && mod.activation.envKey ? env[mod.activation.envKey] : undefined;
+    const enabled =
+      envVal !== undefined ? envVal === "1" : mod.activation.enabled;
+    if (!enabled) continue;
     if (!("claim" in mod.plugin) || mod.plugin.claim === undefined) continue;
     const actionAdapterId = mod.plugin.manifest.ownedActionAdapterIds[0];
     if (!actionAdapterId) continue;
@@ -146,7 +153,7 @@ export class ClaimRegistry {
   }
 
   static buildSync(options: BuildClaimRegistryOptions): ClaimRegistry {
-    const families = options.claimFamilies ?? loadRegisteredClaimFamiliesFromCatalog();
+    const families = options.claimFamilies ?? loadRegisteredClaimFamiliesFromCatalog(options.env);
     const familyBySelector = new Map(families.map((f) => [f.selector.toLowerCase(), f]));
 
     const rawBindings: Readonly<Record<string, ClaimBindingEntry>> =

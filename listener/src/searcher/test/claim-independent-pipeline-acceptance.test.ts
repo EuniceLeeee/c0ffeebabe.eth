@@ -47,7 +47,8 @@ import {
   evaluateClaimRule4,
   extractClaimTouchBindings,
 } from "../claim/claim-touch-bindings.js";
-import { ClaimRegistry } from "../claim/claim-registry.js";
+import { ClaimRegistry, loadRegisteredClaimFamiliesFromCatalog } from "../claim/claim-registry.js";
+import { PRODUCTION_STARTUP_PIPELINE_SETTINGS } from "../production-startup-package.mjs";
 import { readClaimSurplus } from "../claim/claim-surplus-reader.js";
 import { processClaimTraceRow } from "../parquet-trace-worker.mjs";
 import {
@@ -684,6 +685,17 @@ test("Orthogonal Claim Gates 1-4: bytecode cluster revocation drops Gate 2, zero
       enforceSourceClaimBindingsSha256: sealed.claimBindingsSha256,
     });
     assert.deepEqual(Object.keys(loadedBindings.doc.entries).sort(), [...loadedTouches.rowsByKey.keys()].sort());
+
+    // Claim activation is strictly selector-driven (no redundant global SEARCHER_CLAIM_ENABLED toggle)
+    assert.equal(Object.hasOwn(PRODUCTION_STARTUP_PIPELINE_SETTINGS, "SEARCHER_CLAIM_ENABLED"), false);
+    assert.deepEqual(
+      loadRegisteredClaimFamiliesFromCatalog({ SEARCHER_FAMILY_SELECTOR_BC25CF77_ENABLED: "0" }),
+      [],
+    );
+    assert.deepEqual(
+      loadRegisteredClaimFamiliesFromCatalog({ SEARCHER_FAMILY_SELECTOR_BC25CF77_ENABLED: "1" }).map((f) => f.selector),
+      [SKIM_SEL],
+    );
 
     // ClaimRegistry.buildSync must unwrap LoadedClaimBindingStore directly (0 identity RPCs)
     const regFromLoaded = ClaimRegistry.buildSync({

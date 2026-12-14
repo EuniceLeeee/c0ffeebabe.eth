@@ -166,7 +166,7 @@ import {
 } from "../blind-production-audit.js";
 import type { PreparedBlindProductionArtifacts } from "../blind-production-runtime.js";
 import type { BlockScanCoreConfig } from "../detector/blockscan-scanner-core.js";
-import { ClaimRegistry } from "../claim/claim-registry.js";
+import { ClaimRegistry, loadRegisteredClaimFamiliesFromCatalog } from "../claim/claim-registry.js";
 import { evaluateClaimOpportunities, type ClaimEvaluationReport } from "../claim/claim-candidate-source.js";
 import { compileClaimExitRuntimeLeg } from "../claim/claim-exit-planner.js";
 import type { BackrunEvaluatedWave } from "../backrun/victim-evaluator.js";
@@ -3016,15 +3016,14 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     env.SEARCHER_BLOCKSCAN_EXACT_REFINE_ENABLED,
     false,
   );
-  const claimEnabled = booleanEnvFlag(
-    "SEARCHER_CLAIM_ENABLED",
-    env.SEARCHER_CLAIM_ENABLED,
-    false,
-  );
+  // Claim activation is purely selector-driven (via SEARCHER_FAMILY_SELECTOR_<HEX>_ENABLED,
+  // identical to Swap selectors — no separate global claim toggle or entrypoint coupling).
+  const enabledClaimFamilies = loadRegisteredClaimFamiliesFromCatalog(env);
+  const claimEnabled = enabledClaimFamilies.length > 0;
   if (claimEnabled && !atomicPolicy.dryRun) {
     assert(
       atomicPolicy.evGate,
-      "live SEARCHER_CLAIM_ENABLED=1 requires SEARCHER_EV_GATE=1",
+      "live enabled Claim selector(s) require SEARCHER_EV_GATE=1",
     );
   }
   if (!blockScanExactRefineEnabled && blockScanNMinusOneFallback) {
@@ -5315,6 +5314,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
       claimInstances: sqlProducer.claimInstances,
       claimBindings: sqlProducer.claimBindings,
       claimTouchBindings: sqlProducer.claimTouchBindings,
+      claimFamilies: enabledClaimFamilies,
     });
     if (
       !atomicPolicy.dryRun &&
@@ -5323,7 +5323,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     ) {
       assert(
         Boolean(sqlProducer.claimBindingsSha256 && sqlProducer.claimTouchBindings),
-        "live SEARCHER_CLAIM_ENABLED=1 requires receipt-verified claimBindings and claimTouchBindings",
+        "live enabled Claim selector(s) require receipt-verified claimBindings and claimTouchBindings",
       );
     }
     const verifiedClaimCount = claimRegistry.getVerifiedInstances().length;
@@ -5475,7 +5475,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     blockScanNMinusOneStateBudgetMs,
     blockScanNMinusOneMaxGraphLagBlocks,
     blockScanExactRefineEnabled,
-    claimEnabled,
+    claimEnabled: claimEnabled && Boolean(claimRegistry && claimRegistry.getVerifiedInstances().length > 0),
     claimRegistry,
     evaluateClaimsForSnapshot,
     discoveryToBlock,

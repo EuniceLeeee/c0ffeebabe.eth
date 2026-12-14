@@ -417,7 +417,7 @@ export interface VictimOverlayEvaluatorOptions {
   readonly getOwnerAvailableEthWei?: () => bigint | null;
   readonly onWaveReady?: (wave: BackrunEvaluatedWave) => Promise<unknown> | unknown;
   readonly publicBucketB?: PublicBucketBOptions;
-  /** Optional post-victim claim check hook (enabled via SEARCHER_CLAIM_ENABLED=1 across dry-run & live). */
+  /** Optional post-victim claim check hook (automatically active whenever any Claim selector family is enabled). */
   readonly onVictimLogsClaimCheck?: (input: {
     readonly victimTx: BackrunPendingTxEvent;
     readonly head: BackrunBlockHeader;
