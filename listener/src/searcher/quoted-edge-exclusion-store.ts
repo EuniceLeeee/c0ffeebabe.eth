@@ -39,6 +39,16 @@ export const HISTORICAL_IMMUTABLE_EXCLUSION_REASONS = new Set<OnChainObjectiveEx
   "caller-allowlisted-or-privileged",
 ]);
 
+/**
+ * Pure physical token/pool holding or transfer exclusions whose validity depends solely
+ * on on-chain ERC-20 balance / transfer physics (`lastTouchBlock` / `maxAgeBlocks` / `isCurrentlyQuoted`)
+ * and does NOT depend on the selector's execution `.program.json` encoding.
+ */
+export const PROGRAM_INDEPENDENT_PHYSICAL_EXCLUSION_REASONS = new Set<OnChainObjectiveExclusionReason>([
+  "zero-pool-token-holding",
+  "token-transfer-frozen-or-taxed",
+]);
+
 export interface QuotedEdgeExclusionEntry {
   readonly selector: string;
   readonly reason: OnChainObjectiveExclusionReason;
@@ -264,7 +274,12 @@ export class QuotedEdgeExclusionStore {
     const entry = this.#exclusions.get(edgeKey);
     if (!entry) return undefined;
     if (entry.selector !== definition.selector.toLowerCase()) return undefined;
-    if (entry.definitionDigest !== definitionExecutionDigest(definition)) return undefined;
+    if (
+      !PROGRAM_INDEPENDENT_PHYSICAL_EXCLUSION_REASONS.has(entry.reason) &&
+      entry.definitionDigest !== definitionExecutionDigest(definition)
+    ) {
+      return undefined;
+    }
     if (HISTORICAL_IMMUTABLE_EXCLUSION_REASONS.has(entry.reason)) {
       return entry;
     }

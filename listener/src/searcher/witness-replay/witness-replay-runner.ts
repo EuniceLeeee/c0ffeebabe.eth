@@ -16,6 +16,10 @@ const ERC20_IFACE = new Interface([
   "function transfer(address to, uint256 amount) returns (bool)",
   "function approve(address spender, uint256 amount) returns (bool)",
 ]);
+const MULTICALL3_ADDRESS = "0xca11bde05977b3631167028862be2a173976ca11";
+const MULTICALL3_IFACE = new Interface([
+  "function aggregate3(tuple(address target, bool allowFailure, bytes callData)[] calls) view returns (tuple(bool success, bytes returnData)[] returnData)",
+]);
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
 
 export interface ResolvedWitnessCallFrame {
@@ -441,6 +445,9 @@ function collectWitnessCandidateHolders(
   return out;
 }
 
+export type HolderBalanceRow = { readonly holder: string; readonly bal: bigint };
+export type HolderBalanceCache = Map<string, Promise<ReadonlyArray<HolderBalanceRow>>>;
+
 export async function findWitnessTokenHolderAtBlock(input: {
   readonly blockHash: string;
   readonly tokIn: string;
@@ -452,6 +459,9 @@ export async function findWitnessTokenHolderAtBlock(input: {
   readonly extraCandidates?: readonly string[];
   readonly rpcSend: (method: string, params: readonly unknown[]) => Promise<unknown>;
   readonly isTransientRpcError: (err: unknown) => boolean;
+  readonly stateCacheKey?: string;
+  readonly holderBalanceCache?: HolderBalanceCache;
+  readonly readBalancesAtState?: (tokIn: string, holders: readonly string[]) => Promise<ReadonlyArray<HolderBalanceRow>>;
 }): Promise<{ readonly holder: string; readonly amount: bigint } | null> {
   const tokInLower = input.tokIn.toLowerCase();
   if (tokInLower === ZERO_ADDRESS) return null;
@@ -478,26 +488,81 @@ export async function findWitnessTokenHolderAtBlock(input: {
   }
   const limited = candidates.slice(0, 24);
   if (limited.length === 0) return null;
-  const balances = await Promise.all(
-    limited.map(async (holder) => {
+
+  const fetchBalances = async (): Promise<ReadonlyArray<HolderBalanceRow>> => {
+    if (input.readBalancesAtState) {
+      return input.readBalancesAtState(input.tokIn, limited);
+    }
+    if (limited.length > 1) {
       try {
-        const res = await input.rpcSend("eth_call", [
+        const mcCalls = limited.map((holder) => ({
+          target: input.tokIn,
+          allowFailure: true,
+          callData: ERC20_IFACE.encodeFunctionData("balanceOf", [holder]),
+        }));
+        const raw = await input.rpcSend("eth_call", [
           {
-            to: input.tokIn,
-            data: ERC20_IFACE.encodeFunctionData("balanceOf", [holder]),
-            gas: "0x30d40",
+            to: MULTICALL3_ADDRESS,
+            data: MULTICALL3_IFACE.encodeFunctionData("aggregate3", [mcCalls]),
+            gas: "0x1e8480",
           },
           { blockHash: input.blockHash, requireCanonical: true },
         ]);
-        if (typeof res === "string" && /^0x[0-9a-fA-F]{64}$/.test(res)) {
-          return { holder, bal: BigInt(res) };
+        if (typeof raw === "string" && raw.startsWith("0x") && raw.length >= 130) {
+          const [decoded] = MULTICALL3_IFACE.decodeFunctionResult("aggregate3", raw) as unknown as [
+            ReadonlyArray<{ readonly success: boolean; readonly returnData: string }>,
+          ];
+          if (Array.isArray(decoded) && decoded.length === limited.length) {
+            return limited.map((holder, idx) => {
+              const item = decoded[idx];
+              const ret = item?.returnData;
+              if (item?.success && typeof ret === "string" && /^0x[0-9a-fA-F]{64}$/.test(ret)) {
+                return { holder, bal: BigInt(ret) };
+              }
+              return { holder, bal: 0n };
+            });
+          }
         }
       } catch (err) {
         if (input.isTransientRpcError(err)) throw err;
       }
-      return { holder, bal: 0n };
-    }),
-  );
+    }
+    return Promise.all(
+      limited.map(async (holder) => {
+        try {
+          const res = await input.rpcSend("eth_call", [
+            {
+              to: input.tokIn,
+              data: ERC20_IFACE.encodeFunctionData("balanceOf", [holder]),
+              gas: "0x30d40",
+            },
+            { blockHash: input.blockHash, requireCanonical: true },
+          ]);
+          if (typeof res === "string" && /^0x[0-9a-fA-F]{64}$/.test(res)) {
+            return { holder, bal: BigInt(res) };
+          }
+        } catch (err) {
+          if (input.isTransientRpcError(err)) throw err;
+        }
+        return { holder, bal: 0n };
+      }),
+    );
+  };
+
+  const cacheKey = `${input.stateCacheKey ?? input.blockHash.toLowerCase()}:${tokInLower}:${limited.join(",")}`;
+  let balancesPromise = input.holderBalanceCache?.get(cacheKey);
+  if (!balancesPromise) {
+    balancesPromise = fetchBalances();
+    if (input.holderBalanceCache) {
+      input.holderBalanceCache.set(cacheKey, balancesPromise);
+      void balancesPromise.catch(() => {
+        if (input.holderBalanceCache?.get(cacheKey) === balancesPromise) {
+          input.holderBalanceCache.delete(cacheKey);
+        }
+      });
+    }
+  }
+  const balances = await balancesPromise;
   let bestHolder: string | undefined;
   let bestBal = 0n;
   for (const row of balances) {
@@ -543,6 +608,13 @@ export async function runStageFCallerDifferentialProbes(input: {
   readonly anchorFundingCache: ReturnType<typeof createNodeFundingCache>;
   readonly isTransientRpcError: (err: unknown) => boolean;
   readonly checkAnchorIfForwarderOk: boolean;
+  readonly histStateCacheKey?: string;
+  readonly holderBalanceCache?: HolderBalanceCache;
+  readonly readBalancesAtHistState?: (
+    tokIn: string,
+    holders: readonly string[],
+  ) => Promise<ReadonlyArray<HolderBalanceRow>>;
+  readonly coalesceSimBatch?: boolean;
 }): Promise<CallerDifferentialTelemetry> {
   const isNatIn = input.tokIn.toLowerCase() === ZERO_ADDRESS;
   let frameSender: string | null = null;
@@ -616,11 +688,16 @@ export async function runStageFCallerDifferentialProbes(input: {
     }
   };
 
-  const findOnChainHolderAtBlock = async (blockHash: string): Promise<{ holder: string; amount: bigint } | null> => {
-    const primaryAmt = effectiveFundAmt > 0n ? effectiveFundAmt : input.histAmtIn;
+  const findOnChainHolderAtBlock = async (
+    blockHash: string,
+    isHistState: boolean,
+    multiplier = 1n,
+  ): Promise<{ holder: string; amount: bigint } | null> => {
+    const primaryAmt = (effectiveFundAmt > 0n ? effectiveFundAmt : input.histAmtIn) * multiplier;
+    const fallbackAmt = input.histAmtIn * multiplier;
     const requiredAmounts =
-      input.histAmtIn > 0n && input.histAmtIn !== primaryAmt ? [primaryAmt, input.histAmtIn] : [primaryAmt];
-    return findWitnessTokenHolderAtBlock({
+      fallbackAmt > 0n && fallbackAmt !== primaryAmt ? [primaryAmt, fallbackAmt] : [primaryAmt];
+    const baseFound = await findWitnessTokenHolderAtBlock({
       blockHash,
       tokIn: input.tokIn,
       requiredAmounts,
@@ -630,18 +707,52 @@ export async function runStageFCallerDifferentialProbes(input: {
       excludeAddresses: [frameTarget],
       rpcSend: input.rpcSend,
       isTransientRpcError: input.isTransientRpcError,
+      stateCacheKey: blockHash.toLowerCase(),
+      ...(input.holderBalanceCache ? { holderBalanceCache: input.holderBalanceCache } : {}),
     });
+    if (baseFound || !isHistState || !input.readBalancesAtHistState) {
+      return baseFound ? { holder: baseFound.holder, amount: baseFound.amount / multiplier } : null;
+    }
+    const postFound = await findWitnessTokenHolderAtBlock({
+      blockHash,
+      tokIn: input.tokIn,
+      requiredAmounts,
+      tx: input.tx,
+      callTrace: input.callTrace,
+      frameInput,
+      excludeAddresses: [frameTarget],
+      rpcSend: input.rpcSend,
+      isTransientRpcError: input.isTransientRpcError,
+      stateCacheKey: input.histStateCacheKey ?? `${blockHash.toLowerCase()}:hist`,
+      ...(input.holderBalanceCache ? { holderBalanceCache: input.holderBalanceCache } : {}),
+      readBalancesAtState: input.readBalancesAtHistState,
+    });
+    return postFound ? { holder: postFound.holder, amount: postFound.amount / multiplier } : null;
   };
 
-  const bothOverrides = await prepareFundingWithFallback(input.preHash, input.histFundingCache, [freshEoa, fwdContract]);
+  const canCoalesceSender = input.coalesceSimBatch === true && frameSender !== freshEoa && frameSender !== frameTarget;
+  const fundingAccounts = canCoalesceSender ? [freshEoa, fwdContract, frameSender] : [freshEoa, fwdContract];
+  const bothOverrides = await prepareFundingWithFallback(input.preHash, input.histFundingCache, fundingAccounts);
   let histHolderTransfer: { holder: string; amount: bigint } | null = null;
+  let holderCanFundCoalesced = false;
   if (Object.keys(bothOverrides).length === 0 && !isNatIn && (effectiveFundAmt > 0n || input.histAmtIn > 0n)) {
-    histHolderTransfer = await findOnChainHolderAtBlock(input.preHash);
+    if (input.coalesceSimBatch === true) {
+      const mult = BigInt(fundingAccounts.length);
+      const multiFound = await findOnChainHolderAtBlock(input.preHash, true, mult);
+      if (multiFound && multiFound.amount > 0n) {
+        histHolderTransfer = multiFound;
+        holderCanFundCoalesced = true;
+      }
+    }
+    if (!histHolderTransfer) {
+      histHolderTransfer = await findOnChainHolderAtBlock(input.preHash, true, 1n);
+    }
   }
   const eoaOverrides = bothOverrides;
   const fwdOverrides = bothOverrides;
 
   const ethBalHex = toBeHex(frameValue + 10n * 10n ** 18n);
+  const coalescedEthBalHex = toBeHex(frameValue * 3n + 10n * 10n ** 18n);
   const valHex = frameValue > 0n ? toBeHex(frameValue) : "0x0";
 
   const buildCallSeq = (
@@ -690,38 +801,100 @@ export async function runStageFCallerDifferentialProbes(input: {
 
   const eoaCalls = buildCallSeq(freshEoa, frameTarget, eoaInput, false, histHolderTransfer);
   const fwdCalls = buildCallSeq(fwdContract, fwdContract, fwdInput, true, histHolderTransfer);
+  const fwdIsolatedStateOverrides: Record<string, unknown> = {
+    ...fwdOverrides,
+    [freshEoa]: { code: "0x", balance: ethBalHex },
+    [fwdContract]: {
+      ...((fwdOverrides[fwdContract] as Record<string, unknown> | undefined) ?? {}),
+      code: fwdCode,
+      balance: "0x0",
+    },
+  };
 
-  const [eoaRes, fwdRes] = await Promise.all([
-    input.simAtPreBlock(eoaCalls, {
-      ...eoaOverrides,
+  let eoaOkAtHist = false;
+  let forwarderOkAtHist = false;
+  let witnessSenderOkAtHist: boolean | undefined;
+
+  // Coalesce EOA + Forwarder (+ Sender) into 1 single historical simulation when funded via direct slot overrides, native ETH, or >=Nx holder balance.
+  if (input.coalesceSimBatch === true && (isNatIn || Object.keys(bothOverrides).length > 0 || holderCanFundCoalesced)) {
+    const sndCalls = canCoalesceSender
+      ? buildCallSeq(frameSender, frameTarget, frameInput, false, Object.keys(bothOverrides).length > 0 ? null : histHolderTransfer)
+      : [];
+    const combinedCalls = [...eoaCalls, ...fwdCalls, ...sndCalls];
+    const holderGasOverrides =
+      holderCanFundCoalesced && histHolderTransfer
+        ? { [histHolderTransfer.holder]: { balance: ethBalHex } }
+        : {};
+    const combinedOverrides: Record<string, unknown> = {
+      ...bothOverrides,
+      ...holderGasOverrides,
       [freshEoa]: {
-        ...((eoaOverrides[freshEoa] as Record<string, unknown> | undefined) ?? {}),
+        ...((bothOverrides[freshEoa] as Record<string, unknown> | undefined) ?? {}),
         code: "0x",
-        balance: ethBalHex,
+        balance: coalescedEthBalHex,
       },
-    }),
-    input.simAtPreBlock(fwdCalls, {
-      ...fwdOverrides,
-      [freshEoa]: { code: "0x", balance: ethBalHex },
       [fwdContract]: {
-        ...((fwdOverrides[fwdContract] as Record<string, unknown> | undefined) ?? {}),
+        ...((bothOverrides[fwdContract] as Record<string, unknown> | undefined) ?? {}),
         code: fwdCode,
         balance: "0x0",
       },
-    }),
-  ]);
+      ...(canCoalesceSender
+        ? {
+            [frameSender]: {
+              ...((bothOverrides[frameSender] as Record<string, unknown> | undefined) ?? {}),
+              balance: ethBalHex,
+            },
+          }
+        : {}),
+    };
+    const combinedRes = await input.simAtPreBlock(combinedCalls, combinedOverrides);
+    const eoaEnd = eoaCalls.length;
+    const fwdEnd = eoaEnd + fwdCalls.length;
+    const sndEnd = fwdEnd + sndCalls.length;
+    eoaOkAtHist = combinedRes.length >= eoaEnd && combinedRes[eoaEnd - 1]?.status === "0x1";
+    forwarderOkAtHist = combinedRes.length >= fwdEnd && combinedRes[fwdEnd - 1]?.status === "0x1";
+    if (eoaOkAtHist && !forwarderOkAtHist) {
+      // Confirm in isolation so a one-shot quote consumed by eoaCalls never triggers a false eoa-only-target.
+      const isolatedFwdRes = await input.simAtPreBlock(fwdCalls, fwdIsolatedStateOverrides);
+      forwarderOkAtHist = isolatedFwdRes.at(-1)?.status === "0x1";
+    }
+    if (!eoaOkAtHist && canCoalesceSender) {
+      if (!forwarderOkAtHist && combinedRes.length >= sndEnd) {
+        witnessSenderOkAtHist = combinedRes[sndEnd - 1]?.status === "0x1";
+      } else {
+        const isolatedSndRes = await input.simAtPreBlock(sndCalls, {
+          ...bothOverrides,
+          [frameSender]: {
+            ...((bothOverrides[frameSender] as Record<string, unknown> | undefined) ?? {}),
+            balance: ethBalHex,
+          },
+        });
+        witnessSenderOkAtHist = isolatedSndRes.at(-1)?.status === "0x1";
+      }
+    }
+  } else {
+    const [eoaRes, fwdRes] = await Promise.all([
+      input.simAtPreBlock(eoaCalls, {
+        ...eoaOverrides,
+        [freshEoa]: {
+          ...((eoaOverrides[freshEoa] as Record<string, unknown> | undefined) ?? {}),
+          code: "0x",
+          balance: ethBalHex,
+        },
+      }),
+      input.simAtPreBlock(fwdCalls, fwdIsolatedStateOverrides),
+    ]);
+    eoaOkAtHist = eoaRes.at(-1)?.status === "0x1";
+    forwarderOkAtHist = fwdRes.at(-1)?.status === "0x1";
+  }
 
-  const eoaOkAtHist = eoaRes.at(-1)?.status === "0x1";
-  const forwarderOkAtHist = fwdRes.at(-1)?.status === "0x1";
-
-  let witnessSenderOkAtHist: boolean | undefined;
-  if (!eoaOkAtHist && frameSender !== freshEoa) {
+  if (!eoaOkAtHist && witnessSenderOkAtHist === undefined && frameSender !== freshEoa) {
     const senderOverrides = await prepareFundingWithFallback(input.preHash, input.histFundingCache, [frameSender]);
     let senderHolderTransfer: { holder: string; amount: bigint } | null = histHolderTransfer;
     if (Object.keys(senderOverrides).length > 0) {
       senderHolderTransfer = null;
     } else if (!senderHolderTransfer && !isNatIn && (effectiveFundAmt > 0n || input.histAmtIn > 0n)) {
-      senderHolderTransfer = await findOnChainHolderAtBlock(input.preHash);
+      senderHolderTransfer = await findOnChainHolderAtBlock(input.preHash, true);
     }
     const sndCalls = buildCallSeq(frameSender, frameTarget, frameInput, false, senderHolderTransfer);
     const sndRes = await input.simAtPreBlock(sndCalls, {
@@ -739,7 +912,7 @@ export async function runStageFCallerDifferentialProbes(input: {
     const anchorFwdOverrides = await prepareFundingWithFallback(input.anchorHash, input.anchorFundingCache, [fwdContract]);
     let anchorHolderTransfer: { holder: string; amount: bigint } | null = null;
     if (Object.keys(anchorFwdOverrides).length === 0 && !isNatIn && (effectiveFundAmt > 0n || input.histAmtIn > 0n)) {
-      anchorHolderTransfer = await findOnChainHolderAtBlock(input.anchorHash);
+      anchorHolderTransfer = await findOnChainHolderAtBlock(input.anchorHash, false);
     }
     const anchorFwdCalls = buildCallSeq(fwdContract, fwdContract, fwdInput, true, anchorHolderTransfer);
     const ancRes = await input.simAtAnchor(anchorFwdCalls, {

@@ -904,4 +904,135 @@ test("Stage F intra-block prefix 5B classifies same-block pull-oracle PropAMM po
   );
   assert.equal(fullBlockRequests, 1, "full block bHist with txs must be memoized across multiple edges sharing bHist");
   assert.ok(intraBlockPrefixSimCount >= 2, "intra-block prefix simulation ran with maker feed tx_0");
+  assert.ok(
+    intraBlockPrefixSimCount <= 5,
+    `coalesced Step 2 must replay intra-block prefix <= 5 times across 2 edges instead of 11+, got ${intraBlockPrefixSimCount}`,
+  );
+});
+
+test("PROGRAM_INDEPENDENT_PHYSICAL_EXCLUSION_REASONS survive program edits while expiring on TTL/touch/quoted, and alreadyRevertedAtReference skips redundant Step1-StdConfirm", async () => {
+  const sel = "0x128acb08";
+  const defV1 = buildRealFamilyDef(sel, "on-touch");
+  const defV2 = buildRealFamilyDef(sel, "each-block");
+  assert.notEqual(definitionExecutionDigest(defV1), definitionExecutionDigest(defV2));
+
+  const store = new QuotedEdgeExclusionStore();
+  store.recordBatch([
+    [
+      "e-zero-bal",
+      {
+        selector: sel,
+        reason: "zero-pool-token-holding",
+        definitionDigest: definitionExecutionDigest(defV1),
+        verifiedBlock: 26620000,
+      },
+    ],
+    [
+      "e-frozen-tok",
+      {
+        selector: sel,
+        reason: "token-transfer-frozen-or-taxed",
+        definitionDigest: definitionExecutionDigest(defV1),
+        verifiedBlock: 26620000,
+      },
+    ],
+    [
+      "e-shallow",
+      {
+        selector: sel,
+        reason: "shallow-pool-depth",
+        definitionDigest: definitionExecutionDigest(defV1),
+        verifiedBlock: 26620000,
+      },
+    ],
+  ]);
+
+  // Program edit invalidates shallow-pool-depth, but preserves pure physical holding/transfer exclusions!
+  assert.equal(store.getValidExclusion(defV2, "e-shallow"), undefined);
+  assert.equal(
+    store.getValidExclusion(defV2, "e-zero-bal", { currentBlock: 26621000, maxAgeBlocks: 14400 })?.reason,
+    "zero-pool-token-holding",
+  );
+  assert.equal(
+    store.getValidExclusion(defV2, "e-frozen-tok", { currentBlock: 26621000, maxAgeBlocks: 14400 })?.reason,
+    "token-transfer-frozen-or-taxed",
+  );
+  // Physical exclusions still respect TTL, touch, and isCurrentlyQuoted!
+  assert.equal(store.getValidExclusion(defV2, "e-zero-bal", { currentBlock: 26640000, maxAgeBlocks: 14400 }), undefined);
+  assert.equal(store.getValidExclusion(defV2, "e-zero-bal", { lastTouchBlock: 26620001 }), undefined);
+  assert.equal(store.getValidExclusion(defV2, "e-frozen-tok", { isCurrentlyQuoted: true }), undefined);
+
+  // Verify analyzeQuotedEdgeFunnel passes alreadyRevertedAtReference = true for disabled / reverted startup edges
+  // and false for rescuable multihop conflicts!
+  const tokA = addr(0xaaa1);
+  const tokB = addr(0xbbb1);
+  const eQuoted: FunnelEdgeInput = {
+    candidateInstanceKey: "e-q",
+    selector: sel,
+    poolAddress: addr(0x1001),
+    poolNamespace: null,
+    poolId: null,
+    tokenIn: WETH_ADDRESS,
+    tokenOut: tokA,
+  };
+  const eDisabled: FunnelEdgeInput = {
+    candidateInstanceKey: "e-disabled",
+    selector: sel,
+    poolAddress: addr(0x1002),
+    poolNamespace: null,
+    poolId: null,
+    tokenIn: WETH_ADDRESS,
+    tokenOut: tokB,
+  };
+  const eRescuable: FunnelEdgeInput = {
+    candidateInstanceKey: "e-rescuable",
+    selector: sel,
+    poolAddress: addr(0x1003),
+    poolNamespace: null,
+    poolId: null,
+    tokenIn: tokA,
+    tokenOut: tokB,
+  };
+  let capturedTargets: readonly any[] = [];
+  await analyzeQuotedEdgeFunnel({
+    edges: [eQuoted, eDisabled, eRescuable],
+    continuation: {
+      source: { number: 26621000, hash: "0x" + "11".repeat(32), generation: 1 },
+      maxInputPathHops: 4,
+      referenceWethInput: 20_000_000_000_000_000n,
+      entryTokens: new Set([WETH_ADDRESS]),
+      quotedRows: new Map([
+        [
+          "e-q",
+          {
+            edgeId: "e-q",
+            tokenIn: WETH_ADDRESS,
+            tokenOut: tokA,
+            poolKey: edgePoolKey(eQuoted),
+            amountIn: 20_000_000_000_000_000n,
+            amountOut: 50_000_000n,
+          },
+        ],
+      ]),
+      rowStatusByEdgeId: new Map([
+        ["e-q", "quoted"],
+        ["e-disabled", "unquoted"],
+        ["e-rescuable", "missing-valuation"],
+      ]),
+      disabledEdgeIds: new Set(["e-disabled"]),
+      simRejectPools: new Set(),
+      startupObservations: new Map([["e-disabled", { status: "reverted" }]]),
+    },
+    selectorDefinitions: new Map([[sel, defV2]]),
+    store: new QuotedEdgeExclusionStore(),
+    classifier: {
+      async classifyTargets(targets) {
+        capturedTargets = targets;
+        return new Map();
+      },
+    },
+  });
+  const byId = new Map(capturedTargets.map((t) => [t.edge.candidateInstanceKey, t]));
+  assert.equal(byId.get("e-disabled")?.alreadyRevertedAtReference, true);
+  assert.equal(byId.get("e-rescuable")?.alreadyRevertedAtReference, undefined);
 });

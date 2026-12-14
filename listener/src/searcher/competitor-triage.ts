@@ -140,7 +140,13 @@ export interface CompetitorTriageRecord {
   readonly exclusionDetail: string | null;
   readonly victimTxHash: string | null;
   readonly victimTxIndex: number | null;
-  readonly causalMethod: "top-of-block" | "resource-overlap-critical" | "prefix-binary-search" | "excluded" | "unresolved";
+  readonly causalMethod:
+    | "top-of-block"
+    | "resource-overlap-critical"
+    | "prestate-write-intersection"
+    | "prefix-binary-search"
+    | "excluded"
+    | "unresolved";
   readonly replayTargetBlock: number | null;
   readonly prefixThroughIndex: number | null;
   readonly prefixTxIndices: readonly number[] | null;
@@ -855,9 +861,323 @@ async function loadBlockAndReceipts(
   return entry;
 }
 
-export async function fetchOptionalTxReceipt(rpcUrl: string, txHash: string): Promise<any | null> {
+function findReceiptInBlockCache(cache: BlockRpcCache | undefined, txHashLower: string): any | null {
+  if (!cache) return null;
+  for (const entry of cache.values()) {
+    const txs = Array.isArray(entry.block?.transactions) ? entry.block.transactions : [];
+    for (let i = 0; i < entry.receipts.length; i++) {
+      const r = entry.receipts[i];
+      if (!r) continue;
+      const rHash =
+        typeof r.transactionHash === "string"
+          ? r.transactionHash.toLowerCase()
+          : typeof txs[i]?.hash === "string"
+            ? String(txs[i].hash).toLowerCase()
+            : "";
+      if (rHash === txHashLower) {
+        return r.blockNumber
+          ? r
+          : {
+              ...r,
+              blockNumber: entry.block?.number,
+              transactionIndex: r.transactionIndex ?? `0x${i.toString(16)}`,
+            };
+      }
+    }
+  }
+  return null;
+}
+
+const blockPrestateCacheByBlockCache = new WeakMap<BlockRpcCache, Map<number, Promise<readonly any[] | null>>>();
+
+async function tryOptionalTraceRpc(
+  rpcUrl: string,
+  rpcCall: ((method: string, params: unknown[]) => Promise<any>) | undefined,
+  method: string,
+  params: unknown[],
+): Promise<any | null> {
+  if (rpcCall) {
+    try {
+      return await rpcCall(method, params);
+    } catch {
+      return null;
+    }
+  }
+  const prepared = prepareGzipJsonRpcFetchInit(
+    rpcUrl,
+    JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+  );
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const res = await fetch(rpcUrl, {
+        method: "POST",
+        headers: prepared.headers,
+        body: prepared.body,
+        signal: AbortSignal.timeout(45_000),
+      });
+      if (res.status === 429 || res.status >= 500) {
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, 300));
+          continue;
+        }
+        return null;
+      }
+      const parsed = (await res.json()) as { result?: unknown; error?: { code?: number; message?: string } };
+      if (parsed.error) return null;
+      return parsed.result ?? null;
+    } catch {
+      if (attempt < 2) await new Promise((r) => setTimeout(r, 300));
+    }
+  }
+  return null;
+}
+
+function normalizePaddedSlotHex(slot: string): string | null {
+  if (typeof slot !== "string") return null;
+  const clean = slot.startsWith("0x") || slot.startsWith("0X") ? slot.slice(2) : slot;
+  if (clean.length === 0 || clean.length > 64 || !/^[0-9a-fA-F]+$/.test(clean)) return null;
+  return `0x${clean.toLowerCase().padStart(64, "0")}`;
+}
+
+async function resolvePrestateCausalSlice(input: {
+  readonly rpcUrl: string;
+  readonly rpcCall?: (method: string, params: unknown[]) => Promise<any>;
+  readonly blockCache: BlockRpcCache;
+  readonly blockNumber: number;
+  readonly block: any;
+  readonly receipts: readonly any[];
+  readonly txIndex: number;
+  readonly txHashLower: string;
+  readonly blockMiner: string;
+  readonly actors: ReadonlySet<string>;
+}): Promise<number[] | null> {
+  const tag = `0x${input.blockNumber.toString(16)}`;
+  let perBlockMap = blockPrestateCacheByBlockCache.get(input.blockCache);
+  if (!perBlockMap) {
+    perBlockMap = new Map();
+    blockPrestateCacheByBlockCache.set(input.blockCache, perBlockMap);
+  }
+  let blockTracePromise = perBlockMap.get(input.blockNumber);
+  if (!blockTracePromise) {
+    blockTracePromise = (async () => {
+      // `diffMode: false` in a single block RPC yields BOTH complete pure-SLOAD read sets
+      // for every tx in the block AND exact net storage/code/balance writes via pre-value transitions!
+      const preTrace = await tryOptionalTraceRpc(input.rpcUrl, input.rpcCall, "debug_traceBlockByNumber", [
+        tag,
+        { tracer: "prestateTracer", tracerConfig: { diffMode: false } },
+      ]);
+      if (Array.isArray(preTrace) && preTrace.length > 0) return preTrace;
+      const defaultPreTrace = await tryOptionalTraceRpc(input.rpcUrl, input.rpcCall, "debug_traceBlockByNumber", [
+        tag,
+        { tracer: "prestateTracer" },
+      ]);
+      if (Array.isArray(defaultPreTrace) && defaultPreTrace.length > 0) return defaultPreTrace;
+      const parityReplay = await tryOptionalTraceRpc(input.rpcUrl, input.rpcCall, "trace_replayBlockTransactions", [
+        tag,
+        ["stateDiff"],
+      ]);
+      return Array.isArray(parityReplay) && parityReplay.length > 0 ? parityReplay : null;
+    })();
+    perBlockMap.set(input.blockNumber, blockTracePromise);
+  }
+
+  const blockTraces = await blockTracePromise;
+  if (!blockTraces || blockTraces.length <= input.txIndex) return null;
+
+  const isIgnoredAddr = (addrLower: string): boolean =>
+    !addrLower ||
+    addrLower === ZERO_ADDRESS ||
+    addrLower === input.blockMiner ||
+    isEvmPrecompileAddress(addrLower);
+
+  const collectAccountReadKeys = (acctMap: Record<string, any> | null | undefined, out: Set<string>) => {
+    if (!acctMap || typeof acctMap !== "object") return;
+    for (const [rawAddr, acct] of Object.entries(acctMap)) {
+      const addr = rawAddr.toLowerCase();
+      if (!/^0x[0-9a-f]{40}$/.test(addr) || isIgnoredAddr(addr)) continue;
+      if (acct && typeof acct === "object") {
+        if (acct.storage && typeof acct.storage === "object") {
+          for (const rawSlot of Object.keys(acct.storage as Record<string, unknown>)) {
+            const slot = normalizePaddedSlotHex(rawSlot);
+            if (slot) out.add(`${addr}|s|${slot}`);
+          }
+        }
+        if (acct.code !== undefined) out.add(`${addr}|code`);
+        if (acct.balance !== undefined && !input.actors.has(addr)) out.add(`${addr}|bal`);
+      }
+    }
+  };
+
+  const unwrapTraceItem = (item: any): any => (item && typeof item === "object" && "result" in item ? item.result : item);
+  const compEntry = unwrapTraceItem(blockTraces[input.txIndex]);
+
+  const wantedKeys = new Set<string>();
+  if (compEntry && typeof compEntry === "object") {
+    if ("pre" in compEntry || "post" in compEntry) {
+      collectAccountReadKeys(compEntry.pre as Record<string, any>, wantedKeys);
+      collectAccountReadKeys(compEntry.post as Record<string, any>, wantedKeys);
+    } else if (!("stateDiff" in compEntry)) {
+      collectAccountReadKeys(compEntry as Record<string, any>, wantedKeys);
+    }
+  }
+  if (wantedKeys.size === 0) return null;
+
+  // Build per-tx write sets and pre-read sets for 0 .. txIndex - 1
+  const writeSets: Array<Set<string>> = Array.from({ length: input.txIndex }, () => new Set<string>());
+  const readSets: Array<Set<string>> = Array.from({ length: input.txIndex }, () => new Set<string>());
+
+  // Track next subsequent pre-value across the block so pure shared SLOAD reads (e.g. proxy impl slot) are NOT treated as writes!
+  const nextPreVal = new Map<string, string>();
+  const seedNextPreVals = (acctMap: Record<string, any> | null | undefined) => {
+    if (!acctMap || typeof acctMap !== "object") return;
+    for (const [rawAddr, acct] of Object.entries(acctMap)) {
+      const addr = rawAddr.toLowerCase();
+      if (!/^0x[0-9a-f]{40}$/.test(addr) || isIgnoredAddr(addr) || !acct || typeof acct !== "object") continue;
+      if (acct.storage && typeof acct.storage === "object") {
+        for (const [rawSlot, rawVal] of Object.entries(acct.storage as Record<string, unknown>)) {
+          const slot = normalizePaddedSlotHex(rawSlot);
+          const val = typeof rawVal === "string" ? normalizePaddedSlotHex(rawVal) ?? rawVal.toLowerCase() : "";
+          if (slot) nextPreVal.set(`${addr}|s|${slot}`, val);
+        }
+      }
+      if (typeof acct.code === "string") {
+        nextPreVal.set(`${addr}|code`, acct.code.toLowerCase());
+      }
+      if (typeof acct.balance === "string") {
+        nextPreVal.set(`${addr}|bal`, BigInt(acct.balance).toString());
+      }
+    }
+  };
+  if (compEntry && typeof compEntry === "object" && !("pre" in compEntry) && !("stateDiff" in compEntry)) {
+    seedNextPreVals(compEntry as Record<string, any>);
+  }
+
+  for (let j = input.txIndex - 1; j >= 0; j--) {
+    const r = input.receipts[j];
+    if (!r || Number(BigInt(r.status ?? "0x0")) !== 1) continue;
+    const txSender = String(input.block.transactions[j]?.from ?? r.from ?? "").toLowerCase();
+    const rawItem = unwrapTraceItem(blockTraces[j]);
+    if (!rawItem || typeof rawItem !== "object") continue;
+
+    if ("post" in rawItem || "pre" in rawItem) {
+      // Geth/Reth prestateTracer diffMode: true ({ pre, post })
+      const preMap = (rawItem.pre ?? {}) as Record<string, any>;
+      const postMap = (rawItem.post ?? {}) as Record<string, any>;
+      collectAccountReadKeys(preMap, readSets[j]!);
+      for (const [rawAddr, postAcct] of Object.entries(postMap)) {
+        const addr = rawAddr.toLowerCase();
+        if (!/^0x[0-9a-f]{40}$/.test(addr) || isIgnoredAddr(addr) || !postAcct || typeof postAcct !== "object") continue;
+        const preAcct = preMap[rawAddr] ?? preMap[addr];
+        if (postAcct.storage && typeof postAcct.storage === "object") {
+          for (const [rawSlot, postVal] of Object.entries(postAcct.storage as Record<string, unknown>)) {
+            const slot = normalizePaddedSlotHex(rawSlot);
+            if (!slot) continue;
+            const preVal = preAcct?.storage?.[rawSlot] ?? preAcct?.storage?.[slot];
+            if (preVal === undefined || String(preVal).toLowerCase() !== String(postVal).toLowerCase()) {
+              writeSets[j]!.add(`${addr}|s|${slot}`);
+            }
+          }
+        }
+        if (postAcct.code !== undefined && postAcct.code !== preAcct?.code) {
+          writeSets[j]!.add(`${addr}|code`);
+        }
+        if (addr !== txSender && postAcct.balance !== undefined && postAcct.balance !== preAcct?.balance) {
+          writeSets[j]!.add(`${addr}|bal`);
+        }
+      }
+    } else if ("stateDiff" in rawItem && rawItem.stateDiff && typeof rawItem.stateDiff === "object") {
+      // Parity trace_replayBlockTransactions stateDiff
+      for (const [rawAddr, diffAcct] of Object.entries(rawItem.stateDiff as Record<string, any>)) {
+        const addr = rawAddr.toLowerCase();
+        if (!/^0x[0-9a-f]{40}$/.test(addr) || isIgnoredAddr(addr) || !diffAcct || typeof diffAcct !== "object") continue;
+        if (diffAcct.storage && typeof diffAcct.storage === "object") {
+          for (const [rawSlot, slotDiff] of Object.entries(diffAcct.storage as Record<string, any>)) {
+            const slot = normalizePaddedSlotHex(rawSlot);
+            if (slot && slotDiff && slotDiff !== "=") writeSets[j]!.add(`${addr}|s|${slot}`);
+          }
+        }
+        if (diffAcct.code && diffAcct.code !== "=") writeSets[j]!.add(`${addr}|code`);
+        if (addr !== txSender && diffAcct.balance && diffAcct.balance !== "=") writeSets[j]!.add(`${addr}|bal`);
+      }
+    } else {
+      // prestateTracer diffMode: false — exact read set + net-write detection via next subsequent pre-value!
+      for (const [rawAddr, acct] of Object.entries(rawItem as Record<string, any>)) {
+        const addr = rawAddr.toLowerCase();
+        if (!/^0x[0-9a-f]{40}$/.test(addr) || isIgnoredAddr(addr) || !acct || typeof acct !== "object") continue;
+        if (acct.storage && typeof acct.storage === "object") {
+          for (const [rawSlot, rawVal] of Object.entries(acct.storage as Record<string, unknown>)) {
+            const slot = normalizePaddedSlotHex(rawSlot);
+            if (!slot) continue;
+            const key = `${addr}|s|${slot}`;
+            readSets[j]!.add(key);
+            const curPreVal = typeof rawVal === "string" ? normalizePaddedSlotHex(rawVal) ?? rawVal.toLowerCase() : "";
+            const laterPreVal = nextPreVal.get(key);
+            if (laterPreVal !== undefined && laterPreVal !== curPreVal) {
+              writeSets[j]!.add(key);
+            }
+            nextPreVal.set(key, curPreVal);
+          }
+        }
+        if (typeof acct.code === "string") {
+          const codeKey = `${addr}|code`;
+          readSets[j]!.add(codeKey);
+          const curCode = acct.code.toLowerCase();
+          const laterCode = nextPreVal.get(codeKey);
+          if (laterCode !== undefined && laterCode !== curCode) {
+            writeSets[j]!.add(codeKey);
+          }
+          nextPreVal.set(codeKey, curCode);
+        }
+        if (typeof acct.balance === "string") {
+          const balKey = `${addr}|bal`;
+          if (!input.actors.has(addr)) readSets[j]!.add(balKey);
+          const curBal = BigInt(acct.balance).toString();
+          const laterBal = nextPreVal.get(balKey);
+          if (addr !== txSender && laterBal !== undefined && laterBal !== curBal) {
+            writeSets[j]!.add(balKey);
+          }
+          nextPreVal.set(balKey, curBal);
+        }
+      }
+    }
+  }
+
+  const selected = new Set<number>();
+  const wantedSenders = new Set<string>();
+  for (let j = input.txIndex - 1; j >= 0; j--) {
+    const r = input.receipts[j];
+    if (!r || Number(BigInt(r.status ?? "0x0")) !== 1) continue;
+    const txSender = String(input.block.transactions[j]?.from ?? r.from ?? "").toLowerCase();
+    let hit = wantedSenders.has(txSender);
+    if (!hit) {
+      for (const wKey of writeSets[j]!) {
+        if (wantedKeys.has(wKey)) {
+          hit = true;
+          break;
+        }
+      }
+    }
+    if (hit) {
+      selected.add(j);
+      if (txSender) wantedSenders.add(txSender);
+      for (const rKey of readSets[j]!) wantedKeys.add(rKey);
+    }
+  }
+
+  if (selected.size === 0) return null;
+  return [...selected].sort((a, b) => a - b);
+}
+
+export async function fetchOptionalTxReceipt(
+  rpcUrl: string,
+  txHash: string,
+  blockCache?: BlockRpcCache,
+): Promise<any | null> {
   assert(/^0x[0-9a-fA-F]{64}$/.test(txHash), `Invalid tx hash: ${txHash}`);
-  const receipt = await callJsonRpc(rpcUrl, "eth_getTransactionReceipt", [txHash.toLowerCase()]);
+  const lower = txHash.toLowerCase();
+  const cached = findReceiptInBlockCache(blockCache, lower);
+  if (cached) return cached;
+  const receipt = await callJsonRpc(rpcUrl, "eth_getTransactionReceipt", [lower]);
   return receipt && receipt.blockNumber ? receipt : null;
 }
 
@@ -991,18 +1311,23 @@ export async function triageCompetitorTx(input: {
   readonly readyInputPath?: string;
   readonly continuationDir?: string;
   readonly blockCache?: BlockRpcCache;
+  readonly rpcCall?: (method: string, params: unknown[]) => Promise<any>;
 }): Promise<CompetitorTriageRecord> {
   const txHashLower = input.txHash.toLowerCase();
   const blockCache = input.blockCache ?? new Map<number, BlockRpcCacheEntry>();
-  const receipt = await callJsonRpc(input.rpcUrl, "eth_getTransactionReceipt", [txHashLower]);
+  const invokeRpc =
+    input.rpcCall ?? ((method: string, params: unknown[]) => callJsonRpc(input.rpcUrl, method, params));
+  const receipt =
+    findReceiptInBlockCache(blockCache, txHashLower) ??
+    (await invokeRpc("eth_getTransactionReceipt", [txHashLower]));
   assert(receipt && receipt.blockNumber, `Receipt not found for ${txHashLower}`);
   const blockNumber = Number(BigInt(receipt.blockNumber));
   const txIndex = Number(receipt.transactionIndex);
   assert(Number.isSafeInteger(blockNumber) && blockNumber >= 3, `Unsupported block ${blockNumber}`);
 
   const [{ block, receipts }, rawTraces, extractor] = await Promise.all([
-    loadBlockAndReceipts(input.rpcUrl, blockNumber, blockCache),
-    callJsonRpc(input.rpcUrl, "trace_transaction", [txHashLower]),
+    loadBlockAndReceipts(input.rpcUrl, blockNumber, blockCache, invokeRpc),
+    invokeRpc("trace_transaction", [txHashLower]),
     getOrCreateLiveTxEdgeExtractor({ sqlInputPath: input.readyInputPath }),
   ]);
 
@@ -1162,7 +1487,7 @@ export async function triageCompetitorTx(input: {
     if (cached !== undefined) return cached;
 
     const prefixCalls = indices.map((i) => toSimCallObject(block.transactions[i]));
-    const simRes = await callJsonRpc(input.rpcUrl, "eth_simulateV1", [
+    const simRes = await invokeRpc("eth_simulateV1", [
       {
         blockStateCalls: [{ blockOverrides, calls: [...prefixCalls, toSimCallObject(txObj)] }],
         validation: false,
@@ -1315,22 +1640,70 @@ export async function triageCompetitorTx(input: {
         }
       }
     } else if (txIndex > 0) {
-      // Tier 3 fallback: full-prefix eth_simulateV1 binary search when indirect oracle/cross-contract deps apply.
-      prefixMode = "full-prefix-fallback";
-      prefixTxIndices = null;
-      const fullPrefixOk = await simWithFullPrefix(txIndex - 1);
-      if (fullPrefixOk) {
-        let lo = 0;
-        let hi = txIndex - 1;
-        while (lo < hi) {
-          const mid = (lo + hi) >> 1;
-          if (await simWithFullPrefix(mid)) hi = mid;
-          else lo = mid + 1;
+      // Tier 3a: O(1) prestateTracer / trace_block write-read intersection (catches silent 0-log PropAMM / oracle updates in 1 trace + 1 light eth_simulateV1!).
+      let prestateResolved = false;
+      const prestateSlice = await resolvePrestateCausalSlice({
+        rpcUrl: input.rpcUrl,
+        rpcCall: input.rpcCall,
+        blockCache,
+        blockNumber,
+        block,
+        receipts,
+        txIndex,
+        txHashLower,
+        blockMiner,
+        actors,
+      });
+      if (prestateSlice && prestateSlice.length > 0 && (await runEthSimWithIndices(prestateSlice, false))) {
+        prestateResolved = true;
+        prefixMode = "sparse-transitive";
+        prefixTxIndices = Object.freeze(prestateSlice);
+        const thirdPartyInPrestate = prestateSlice.filter((idx) => {
+          const r = receipts[idx];
+          if (!r || Number(BigInt(r.status ?? "0x0")) !== 1) return false;
+          const rFrom = String(r.from ?? "").toLowerCase();
+          const rTo = String(r.to ?? "").toLowerCase();
+          return !actors.has(rFrom) && (rTo === "" || !actors.has(rTo));
+        });
+        for (let k = thirdPartyInPrestate.length - 1; k >= 0; k--) {
+          const vCand = thirdPartyInPrestate[k]!;
+          const withoutCand = prestateSlice.filter((idx) => idx < vCand);
+          const beforeOk = withoutCand.length === 0 ? topOk : await runEthSimWithIndices(withoutCand, false);
+          if (!beforeOk) {
+            victimTxIndex = vCand;
+            causalMethod = "prestate-write-intersection";
+            break;
+          }
         }
-        victimTxIndex = lo;
-        causalMethod = "prefix-binary-search";
-      } else {
-        causalMethod = "unresolved";
+        if (victimTxIndex === null) {
+          if (thirdPartyInPrestate.length === 0) {
+            causalMethod = "prestate-write-intersection";
+            activeSelfBundleOnly = true;
+          } else {
+            victimTxIndex = thirdPartyInPrestate[thirdPartyInPrestate.length - 1]!;
+            causalMethod = "prestate-write-intersection";
+          }
+        }
+      }
+
+      if (!prestateResolved) {
+        // Tier 3b fallback: full-prefix eth_simulateV1 binary search when trace RPC is unavailable.
+        prefixMode = "full-prefix-fallback";
+        prefixTxIndices = null;
+        const fullPrefixOk = await simWithFullPrefix(txIndex - 1);
+        if (fullPrefixOk) {
+          let lo = 0;
+          let hi = txIndex - 1;
+          while (lo < hi) {
+            const mid = (lo + hi) >> 1;
+            if (await simWithFullPrefix(mid)) hi = mid;
+            else lo = mid + 1;
+          }
+          victimTxIndex = lo;
+          causalMethod = "prefix-binary-search";
+        } else {
+          causalMethod = "unresolved";
+        }
       }
     } else {
       causalMethod = "unresolved";
@@ -1677,7 +2050,8 @@ export async function resolveShadowVictimWinner(input: {
   const victimReceipt =
     input.victimReceipt !== undefined
       ? input.victimReceipt
-      : await rpcCall("eth_getTransactionReceipt", [victimLower]);
+      : (findReceiptInBlockCache(blockCache, victimLower) ??
+        (await rpcCall("eth_getTransactionReceipt", [victimLower])));
   if (!victimReceipt || !victimReceipt.blockNumber) {
     return Object.freeze({
       status: "VICTIM_UNMINED_OR_REVERTED",

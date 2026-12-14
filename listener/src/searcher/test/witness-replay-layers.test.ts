@@ -894,3 +894,152 @@ test("findWitnessTokenHolderAtBlock picks highest-balance holder across callTrac
   });
   assert.deepEqual(foundTraceOnly, { holder: traceBestHolder, amount: 50_000n });
 });
+
+test("findWitnessTokenHolderAtBlock batches multiple holder checks into 1 Multicall3 aggregate3 eth_call and hits holderBalanceCache with 0 RPCs", async () => {
+  const mcIface = new Interface([
+    "function aggregate3(tuple(address target, bool allowFailure, bytes callData)[] calls) view returns (tuple(bool success, bytes returnData)[] returnData)",
+  ]);
+  const erc20 = new Interface(["function balanceOf(address owner) view returns (uint256)"]);
+  const tokenIn = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
+  const h1 = "0x1111111111111111111111111111111111111111";
+  const h2 = "0x2222222222222222222222222222222222222222";
+  const h3 = "0x3333333333333333333333333333333333333333";
+  const balByHolder = new Map<string, bigint>([
+    [h1, 1_000n],
+    [h2, 900_000n],
+    [h3, 50_000n],
+  ]);
+
+  let ethCallCount = 0;
+  const cache = new Map();
+  const rpcSend = async (method: string, params: readonly unknown[]) => {
+    assert.equal(method, "eth_call");
+    ethCallCount++;
+    const req = (params as any)[0];
+    assert.equal(String(req.to).toLowerCase(), "0xca11bde05977b3631167028862be2a173976ca11");
+    const [calls] = mcIface.decodeFunctionData("aggregate3", req.data) as unknown as [
+      ReadonlyArray<{ target: string; allowFailure: boolean; callData: string }>,
+    ];
+    const results = calls.map((c) => {
+      const [owner] = erc20.decodeFunctionData("balanceOf", c.callData) as unknown as [string];
+      const bal = balByHolder.get(owner.toLowerCase()) ?? 0n;
+      return { success: true, returnData: "0x" + bal.toString(16).padStart(64, "0") };
+    });
+    return mcIface.encodeFunctionResult("aggregate3", [results]);
+  };
+
+  const tx = {
+    hash: TX_D,
+    from: h1,
+    to: h2,
+    data: "0x",
+    value: "0x0",
+    nonce: 1,
+    blockNumber: 26500001,
+    transactionIndex: 1,
+  };
+  const first = await findWitnessTokenHolderAtBlock({
+    blockHash: "0x" + "a".repeat(64),
+    tokIn: tokenIn,
+    requiredAmounts: [500_000n],
+    tx,
+    extraCandidates: [h3],
+    rpcSend,
+    isTransientRpcError: () => false,
+    holderBalanceCache: cache,
+  });
+  assert.deepEqual(first, { holder: h2, amount: 500_000n });
+  assert.equal(ethCallCount, 1, "all 3 holder balances must be read in 1 single Multicall3 aggregate3 eth_call");
+
+  // Second query at different requiredAmounts hits holderBalanceCache with 0 extra RPC calls!
+  const second = await findWitnessTokenHolderAtBlock({
+    blockHash: "0x" + "a".repeat(64),
+    tokIn: tokenIn,
+    requiredAmounts: [5_000n],
+    tx,
+    extraCandidates: [h3],
+    rpcSend,
+    isTransientRpcError: () => false,
+    holderBalanceCache: cache,
+  });
+  assert.deepEqual(second, { holder: h2, amount: 5_000n });
+  assert.equal(ethCallCount, 1, "cached holder balances must incur 0 additional eth_call RPCs");
+});
+
+test("runStageFCallerDifferentialProbes coalesceSimBatch packs EOA+Forwarder+Sender into 1 sim and confirms one-shot quotes in isolation", async () => {
+  const targetPool = "0x9999999999999999999999999999999999999999";
+  const witnessSender = "0x4444444444444444444444444444444444444444";
+  const tx = {
+    hash: TX_A,
+    from: witnessSender,
+    to: targetPool,
+    data: "0x128acb08" + "00".repeat(32),
+    value: "0x0",
+    nonce: 0,
+    blockNumber: 26500300,
+    transactionIndex: 2,
+  };
+
+  // Case A: Allowlisted target — EOA reverts, Forwarder reverts, Sender succeeds -> ALL 3 packed in 1 simAtPreBlock call!
+  let allowlistedSimCalls = 0;
+  const telAllow = await runStageFCallerDifferentialProbes({
+    selector: "0x128acb08",
+    poolAddress: targetPool,
+    callPath: "",
+    tx,
+    preHash: "0x" + "7".repeat(64),
+    anchorHash: "0x" + "f".repeat(64),
+    tokIn: "0x0000000000000000000000000000000000000000",
+    histAmtIn: 1000n,
+    rpcSend: async () => null,
+    simAtPreBlock: async (calls) => {
+      allowlistedSimCalls++;
+      return calls.map((c) => ({
+        status: String(c.from ?? "").toLowerCase() === witnessSender ? "0x1" : "0x0",
+        returnData: "0x",
+      }));
+    },
+    simAtAnchor: async () => [{ status: "0x0", returnData: "0x" }],
+    histFundingCache: createNodeFundingCache(),
+    anchorFundingCache: createNodeFundingCache(),
+    isTransientRpcError: () => false,
+    checkAnchorIfForwarderOk: false,
+    coalesceSimBatch: true,
+  });
+  assert.equal(allowlistedSimCalls, 1, "coalesceSimBatch must pack EOA + Forwarder + Sender into 1 simAtPreBlock call");
+  assert.equal(telAllow.eoaOkAtHist, false);
+  assert.equal(telAllow.forwarderOkAtHist, false);
+  assert.equal(telAllow.witnessSenderOkAtHist, true);
+
+  // Case B: One-shot quote consumed by first sub-call in a batch -> isolated confirmation prevents false eoa-only-target!
+  let oneShotSimCalls = 0;
+  const telOneShot = await runStageFCallerDifferentialProbes({
+    selector: "0x128acb08",
+    poolAddress: targetPool,
+    callPath: "",
+    tx,
+    preHash: "0x" + "7".repeat(64),
+    anchorHash: "0x" + "f".repeat(64),
+    tokIn: "0x0000000000000000000000000000000000000000",
+    histAmtIn: 1000n,
+    rpcSend: async () => null,
+    simAtPreBlock: async (calls) => {
+      oneShotSimCalls++;
+      // Only the first call in any simulated block succeeds (simulating a one-shot PropAMM quote consumed on first fill)
+      return calls.map((_, idx) => ({
+        status: idx === 0 ? "0x1" : "0x0",
+        returnData: "0x",
+      }));
+    },
+    simAtAnchor: async () => [{ status: "0x0", returnData: "0x" }],
+    histFundingCache: createNodeFundingCache(),
+    anchorFundingCache: createNodeFundingCache(),
+    isTransientRpcError: () => false,
+    checkAnchorIfForwarderOk: true,
+    coalesceSimBatch: true,
+  });
+  assert.equal(oneShotSimCalls, 2, "must issue 1 isolated forwarder confirmation when combined batch sees eoaOk && !fwdOk");
+  assert.equal(telOneShot.eoaOkAtHist, true);
+  assert.equal(telOneShot.forwarderOkAtHist, true, "one-shot quote must NOT be misclassified as eoa-only-target");
+  assert.equal(telOneShot.forwarderOkAtAnchor, false);
+});
