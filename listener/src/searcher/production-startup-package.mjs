@@ -190,6 +190,7 @@ export function buildStrategyLiveBackrunEnv(
     SEARCHER_STARTUP_BATCH_HOT_CALLS_PER_SIM: "2",
     SEARCHER_EACH_BLOCK_BATCH_ITEMS_PER_CALL: "10",
     SEARCHER_BLOCKSCAN_STATE_RPC_BATCH_CONCURRENCY: "16",
+    SEARCHER_RPC_TRANSPORT_MAX_CONCURRENCY: "64",
     ...(hasMevBlocker ? { SEARCHER_BACKRUN_SHADOW_LOG: join(runDir, "backrun-shadow.jsonl") } : {}),
     ...(hasPublicMempool
       ? { SEARCHER_PUBLIC_MEMPOOL_SHADOW_LOG: join(runDir, "backrun-builder-shadow.jsonl") }

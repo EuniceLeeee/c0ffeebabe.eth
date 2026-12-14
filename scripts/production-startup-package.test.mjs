@@ -19,6 +19,7 @@ import {
   applyReplayStartupEnvFromPackage,
   buildKeylessDryRunBaseSettings,
   buildSealedLiveSettings,
+  buildStrategyLiveBackrunEnv,
   inspectLiveContinuationJournal,
   parseDisabledSelectors,
   resolvePreferredStartupPackageBinding,
@@ -541,4 +542,15 @@ test('verifySealedPackageAcceptedFamilies accepts PASS claim alongside swap/prot
   });
   assert.equal(verified.passed, true);
   assert.equal(verified.activeCount, 2);
+
+  for (const strat of ['blockscan', 'backrun', 'public-mempool', 'backrun-all', 'state-stream', 'backrun-pamm']) {
+    const merged = {
+      ...buildSealedLiveSettings(),
+      ...buildStrategyLiveBackrunEnv(strat, '/tmp/run'),
+    };
+    const stateC = Number(merged.SEARCHER_BLOCKSCAN_STATE_RPC_BATCH_CONCURRENCY);
+    const exactC = Number(merged.SEARCHER_BLOCKSCAN_EXACT_RPC_BATCH_CONCURRENCY);
+    const maxCap = Number(merged.SEARCHER_RPC_TRANSPORT_MAX_CONCURRENCY);
+    assert(maxCap >= 1 && maxCap <= stateC + exactC, `strategy ${strat}: transport cap ${maxCap} > ${stateC} + ${exactC}`);
+  }
 });
