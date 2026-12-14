@@ -1554,8 +1554,10 @@ export class VictimOverlayEvaluator {
         compiler.supportedFundingTokens && compiler.supportedFundingTokens.length > 0
           ? compiler.supportedFundingTokens
           : this.opts.graph.getDefaultFundingTokens();
-      const remainingBeforeEnumMs = Math.max(25, evalBudgetMs - (performance.now() - startedAt));
-      const enumBudgetMs = Math.min(60, Math.max(25, Math.floor(remainingBeforeEnumMs / 3)));
+      const remainingBeforeEnumMs = Math.max(15, evalBudgetMs - (performance.now() - startedAt));
+      const enumBudgetCapMs = ctx.victimSource === "builder-state-stream" ? 28 : 50;
+      const enumBudgetFloorMs = ctx.victimSource === "builder-state-stream" ? 15 : 20;
+      const enumBudgetMs = Math.min(enumBudgetCapMs, Math.max(enumBudgetFloorMs, Math.floor(remainingBeforeEnumMs / 4)));
       const decisionId = `${evalTxHash.toLowerCase()}:${targetBlock}:${head.hash.slice(0, 10).toLowerCase()}`;
       const impactedInstances = new Set<string>(
         impact.triggeredEdgeIds.map((id) => this.opts.graph.getEdge(id)?.instanceKey ?? id),
@@ -1612,12 +1614,13 @@ export class VictimOverlayEvaluator {
         // Measured active victim quotes always override passive cached quotes.
         for (const aq of bucketCfg.activeQuotes) mergedQuoteMap.set(aq.edgeId, aq);
 
-        const enumRes = this.opts.graph.enumerateWithPostVictimOverlay(bucketCfg.activeQuotes, {
+        const enumOpts = {
           fundingTokens,
           maxHops: this.maxHops,
           minSpreadBps: this.minSpreadBps,
           maxCandidates: Math.max(8, bucketCfg.maxCycles * 2),
           deadlineAtMs: bucketCfg.enumDeadlineAtMs,
+          skipColdEndpointScan: true,
           ...(bucketCfg.strictEnumDeadline ? { strictDeadline: true } : {}),
           ...(onlyImprovedSignals ? { onlyImprovedSignals: true } : {}),
           ...(bucketCfg.passiveQuotes && bucketCfg.passiveQuotes.length > 0
@@ -1626,7 +1629,11 @@ export class VictimOverlayEvaluator {
           ...(bucketCfg.requirePassiveEdge ? { requirePassiveEdge: true } : {}),
           ...(bucketCfg.disabledIds ? { disabledOverlayEdgeIds: bucketCfg.disabledIds } : {}),
           requireOverlayEdge: true,
-        });
+        };
+        const enumRes =
+          typeof this.opts.graph.enumerateWithPostVictimOverlayAsync === "function"
+            ? await this.opts.graph.enumerateWithPostVictimOverlayAsync(bucketCfg.activeQuotes, enumOpts)
+            : this.opts.graph.enumerateWithPostVictimOverlay(bucketCfg.activeQuotes, enumOpts);
         if (enumRes.candidates.length === 0) {
           return {
             outcome: bucketCfg.solverSignal.aborted ? "deadline_or_aborted" : "no_overlay_cycles",

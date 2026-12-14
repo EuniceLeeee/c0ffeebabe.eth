@@ -452,9 +452,14 @@ export class LatestWinsStateStreamRunner {
 
         const evalCtrl = new AbortController();
         this.activeAbort = evalCtrl;
+        // Keep `evalBudgetMs = evalTimeoutMs` strictly bounding Round 2 + Enum + Round 3a inside the
+        // evaluator, while giving the outer runner failsafe enough headroom for Round 3b's tail
+        // budget so a profitable candidate found near the end of Round 3a isn't killed mid-submit.
+        const outerHardTimeoutMs =
+          this.opts.evalTimeoutMs + Math.min(350, Math.max(150, this.opts.evalTimeoutMs));
         const evalTimer = setTimeout(
           () => evalCtrl.abort(new Error("state-stream frame timeout")),
-          this.opts.evalTimeoutMs,
+          outerHardTimeoutMs,
         );
         const currentSnap = snap;
         const drainWallStartMs = Date.now();
@@ -741,12 +746,19 @@ export async function startBuilderStateStreamTrigger(input: {
       },
       onReport: (snap, report) => {
         const d = report.diagnostics;
+        const t = report.timingsMs;
         if (report.winningWave || (report.overlayCandidatesCount ?? 0) > 0) {
           log(
             `stream=${snap.streamName} seq=${snap.seq} target=${report.targetBlock} outcome=${report.outcome} ` +
               `venues=${snap.activeVenueCount} slots=${snap.slotCount} ` +
               `probed=${report.probedEdgesCount ?? 0} cycles=${report.overlayCandidatesCount ?? 0} ` +
-              `total=${report.timingsMs.total.toFixed(1)}ms` +
+              `total=${t.total.toFixed(1)}ms` +
+              (t.round2 !== undefined ? ` r2=${t.round2.toFixed(1)}ms` : "") +
+              (t.enumerate !== undefined
+                ? ` enum=${t.enumerate.toFixed(1)}ms(seed=${(t.enumerateSeed ?? 0).toFixed(1)},rust=${(t.enumerateRust ?? 0).toFixed(1)})`
+                : "") +
+              (t.round3a !== undefined ? ` r3a=${t.round3a.toFixed(1)}ms` : "") +
+              (t.round3b !== undefined ? ` r3b=${t.round3b.toFixed(1)}ms` : "") +
               (d && d.bestGrossWeth > 0n ? ` bestGross=${d.bestGrossWeth} gas=${d.bestGasUsed}` : ""),
           );
         }

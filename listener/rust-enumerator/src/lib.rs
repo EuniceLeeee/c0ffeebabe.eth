@@ -3,13 +3,13 @@ use std::mem::size_of;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use napi::{
-    bindgen_prelude::{BigInt, Float64Array, Uint32Array, Uint8Array},
-    Env, Error, JsFunction, Result,
+    bindgen_prelude::{AsyncTask, BigInt, Float64Array, Uint32Array, Uint8Array},
+    Env, Error, JsFunction, Result, Task,
 };
 use napi_derive::napi;
 use num_bigint::BigUint;
@@ -493,12 +493,15 @@ fn expired(stats: &mut EnumerationStats, deadline_at_ms: f64) -> bool {
     stats.deadline_hit
 }
 
-fn deadline_expired(deadline_at_ms: f64) -> bool {
-    let now = match SystemTime::now().duration_since(UNIX_EPOCH) {
+pub(crate) fn now_unix_ms() -> f64 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(duration) => duration.as_millis() as f64,
         Err(error) => -(error.duration().as_millis() as f64),
-    };
-    now >= deadline_at_ms
+    }
+}
+
+fn deadline_expired(deadline_at_ms: f64) -> bool {
+    now_unix_ms() >= deadline_at_ms
 }
 
 fn above_spread(n: &BigUint, d: &BigUint, threshold: &BigUint) -> bool {
@@ -1445,9 +1448,119 @@ fn emit_js_cycle(
     })
 }
 
+#[napi(object)]
+pub struct AsyncOverlayCycle {
+    pub indices: Vec<u32>,
+    pub num: BigInt,
+    pub den: BigInt,
+}
+
+#[napi(object)]
+pub struct AsyncOverlayResult {
+    pub stats: EnumerationStats,
+    pub cycles: Vec<AsyncOverlayCycle>,
+}
+
+pub struct OverlayEnumerateTask {
+    session: Arc<RwLock<joint_dfs::JointSessionState>>,
+    indices: Vec<u32>,
+    has_value: Vec<u8>,
+    val_float: Vec<f64>,
+    quote_float: Vec<f64>,
+    bigint_words: Vec<u32>,
+    bigint_offsets: Vec<u32>,
+    signal_buys: Vec<u32>,
+    signal_sells: Vec<u32>,
+    funding_tokens: Vec<u32>,
+    funding_empty: bool,
+    min_spread_bps: f64,
+    max_hops: f64,
+    allow_repeated_pools: bool,
+    allow_repeated_tokens: bool,
+    prefix_pruning_enabled: bool,
+    max_prefix_drawdown_bps: f64,
+    hop_tokens_per_step: f64,
+    deadline_at_ms: f64,
+    threads: u32,
+    memory_limit_bytes: f64,
+    max_results: Option<u32>,
+    require_overlay_edge: bool,
+    overlay_role_mask: Option<Vec<u8>>,
+    required_role_mask: u8,
+}
+
+#[napi]
+impl Task for OverlayEnumerateTask {
+    type Output = (EnumerationStats, Vec<(Vec<u32>, BigUint, BigUint)>);
+    type JsValue = AsyncOverlayResult;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        let guard = self
+            .session
+            .read()
+            .map_err(|_| Error::from_reason("joint graph session lock poisoned"))?;
+        let mut cycles: Vec<(Vec<u32>, BigUint, BigUint)> = Vec::new();
+        let stats = guard.enumerate_with_overlay_slices(
+            joint_dfs::CompactJointOverlaySlices {
+                indices: &self.indices,
+                has_value: &self.has_value,
+                val_float: &self.val_float,
+                quote_float: &self.quote_float,
+                bigint_words: &self.bigint_words,
+                bigint_offsets: &self.bigint_offsets,
+                signal_buys: &self.signal_buys,
+                signal_sells: &self.signal_sells,
+                funding_tokens: &self.funding_tokens,
+                funding_empty: self.funding_empty,
+                min_spread_bps: self.min_spread_bps,
+                max_hops: self.max_hops,
+                allow_repeated_pools: self.allow_repeated_pools,
+                allow_repeated_tokens: self.allow_repeated_tokens,
+                prefix_pruning_enabled: self.prefix_pruning_enabled,
+                max_prefix_drawdown_bps: self.max_prefix_drawdown_bps,
+                hop_tokens_per_step: self.hop_tokens_per_step,
+                deadline_at_ms: self.deadline_at_ms,
+                threads: self.threads,
+                memory_limit_bytes: self.memory_limit_bytes,
+                max_results: self.max_results,
+                require_overlay_edge: self.require_overlay_edge,
+                overlay_role_mask: self.overlay_role_mask.as_deref(),
+                required_role_mask: self.required_role_mask,
+            },
+            |path, n, d| {
+                cycles.push((
+                    path.iter().map(|&idx| idx as u32).collect(),
+                    n.clone(),
+                    d.clone(),
+                ));
+                Ok(())
+            },
+        )?;
+        Ok((stats, cycles))
+    }
+
+    fn resolve(&mut self, _env: Env, (stats, raw_cycles): Self::Output) -> Result<Self::JsValue> {
+        let cycles = raw_cycles
+            .into_iter()
+            .map(|(indices, n, d)| AsyncOverlayCycle {
+                indices,
+                num: BigInt {
+                    sign_bit: false,
+                    words: n.to_u64_digits(),
+                },
+                den: BigInt {
+                    sign_bit: false,
+                    words: d.to_u64_digits(),
+                },
+            })
+            .collect();
+        Ok(AsyncOverlayResult { stats, cycles })
+    }
+}
+
 #[napi]
 pub struct JointGraphSession {
-    inner: joint_dfs::JointSessionState,
+    inner: Arc<RwLock<joint_dfs::JointSessionState>>,
 }
 
 #[napi]
@@ -1455,7 +1568,7 @@ impl JointGraphSession {
     #[napi(constructor)]
     pub fn new() -> Self {
         Self {
-            inner: joint_dfs::JointSessionState::new(),
+            inner: Arc::new(RwLock::new(joint_dfs::JointSessionState::new())),
         }
     }
 
@@ -1466,7 +1579,11 @@ impl JointGraphSession {
         input: CompactJointInput,
         on_cycle: JsFunction,
     ) -> Result<EnumerationStats> {
-        self.inner.reset_and_enumerate(input, |indices, n, d| {
+        let mut guard = self
+            .inner
+            .write()
+            .map_err(|_| Error::from_reason("joint graph session lock poisoned"))?;
+        guard.reset_and_enumerate(input, |indices, n, d| {
             emit_js_cycle(&env, &on_cycle, indices, n, d)
         })
     }
@@ -1478,7 +1595,11 @@ impl JointGraphSession {
         delta: CompactJointDeltaInput,
         on_cycle: JsFunction,
     ) -> Result<EnumerationStats> {
-        self.inner.update_and_enumerate(delta, |indices, n, d| {
+        let mut guard = self
+            .inner
+            .write()
+            .map_err(|_| Error::from_reason("joint graph session lock poisoned"))?;
+        guard.update_and_enumerate(delta, |indices, n, d| {
             emit_js_cycle(&env, &on_cycle, indices, n, d)
         })
     }
@@ -1490,8 +1611,46 @@ impl JointGraphSession {
         overlay: CompactJointOverlayInput,
         on_cycle: JsFunction,
     ) -> Result<EnumerationStats> {
-        self.inner.enumerate_with_overlay(overlay, |indices, n, d| {
+        let guard = self
+            .inner
+            .read()
+            .map_err(|_| Error::from_reason("joint graph session lock poisoned"))?;
+        guard.enumerate_with_overlay(overlay, |indices, n, d| {
             emit_js_cycle(&env, &on_cycle, indices, n, d)
+        })
+    }
+
+    #[napi]
+    pub fn enumerate_with_overlay_async(
+        &self,
+        overlay: CompactJointOverlayInput,
+    ) -> AsyncTask<OverlayEnumerateTask> {
+        AsyncTask::new(OverlayEnumerateTask {
+            session: Arc::clone(&self.inner),
+            indices: overlay.indices.as_ref().to_vec(),
+            has_value: overlay.has_value.as_ref().to_vec(),
+            val_float: overlay.val_float.as_ref().to_vec(),
+            quote_float: overlay.quote_float.as_ref().to_vec(),
+            bigint_words: overlay.bigint_words.as_ref().to_vec(),
+            bigint_offsets: overlay.bigint_offsets.as_ref().to_vec(),
+            signal_buys: overlay.signal_buys.as_ref().to_vec(),
+            signal_sells: overlay.signal_sells.as_ref().to_vec(),
+            funding_tokens: overlay.funding_tokens.as_ref().to_vec(),
+            funding_empty: overlay.funding_empty,
+            min_spread_bps: overlay.min_spread_bps,
+            max_hops: overlay.max_hops,
+            allow_repeated_pools: overlay.allow_repeated_pools,
+            allow_repeated_tokens: overlay.allow_repeated_tokens,
+            prefix_pruning_enabled: overlay.prefix_pruning_enabled,
+            max_prefix_drawdown_bps: overlay.max_prefix_drawdown_bps,
+            hop_tokens_per_step: overlay.hop_tokens_per_step,
+            deadline_at_ms: overlay.deadline_at_ms,
+            threads: overlay.threads,
+            memory_limit_bytes: overlay.memory_limit_bytes,
+            max_results: overlay.max_results,
+            require_overlay_edge: overlay.require_overlay_edge.unwrap_or(false),
+            overlay_role_mask: overlay.overlay_role_mask.map(|m| m.as_ref().to_vec()),
+            required_role_mask: (overlay.required_role_mask.unwrap_or(0) & 0xff) as u8,
         })
     }
 }

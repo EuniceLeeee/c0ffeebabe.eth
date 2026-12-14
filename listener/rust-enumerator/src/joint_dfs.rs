@@ -1954,31 +1954,31 @@ struct CompactJointSlices<'a> {
     extra_resource_pools: Option<&'a [u32]>,
 }
 
-struct CompactJointOverlaySlices<'a> {
-    indices: &'a [u32],
-    has_value: &'a [u8],
-    val_float: &'a [f64],
-    quote_float: &'a [f64],
-    bigint_words: &'a [u32],
-    bigint_offsets: &'a [u32],
-    signal_buys: &'a [u32],
-    signal_sells: &'a [u32],
-    funding_tokens: &'a [u32],
-    funding_empty: bool,
-    min_spread_bps: f64,
-    max_hops: f64,
-    allow_repeated_pools: bool,
-    allow_repeated_tokens: bool,
-    prefix_pruning_enabled: bool,
-    max_prefix_drawdown_bps: f64,
-    hop_tokens_per_step: f64,
-    deadline_at_ms: f64,
-    threads: u32,
-    memory_limit_bytes: f64,
-    max_results: Option<u32>,
-    require_overlay_edge: bool,
-    overlay_role_mask: Option<&'a [u8]>,
-    required_role_mask: u8,
+pub(super) struct CompactJointOverlaySlices<'a> {
+    pub(super) indices: &'a [u32],
+    pub(super) has_value: &'a [u8],
+    pub(super) val_float: &'a [f64],
+    pub(super) quote_float: &'a [f64],
+    pub(super) bigint_words: &'a [u32],
+    pub(super) bigint_offsets: &'a [u32],
+    pub(super) signal_buys: &'a [u32],
+    pub(super) signal_sells: &'a [u32],
+    pub(super) funding_tokens: &'a [u32],
+    pub(super) funding_empty: bool,
+    pub(super) min_spread_bps: f64,
+    pub(super) max_hops: f64,
+    pub(super) allow_repeated_pools: bool,
+    pub(super) allow_repeated_tokens: bool,
+    pub(super) prefix_pruning_enabled: bool,
+    pub(super) max_prefix_drawdown_bps: f64,
+    pub(super) hop_tokens_per_step: f64,
+    pub(super) deadline_at_ms: f64,
+    pub(super) threads: u32,
+    pub(super) memory_limit_bytes: f64,
+    pub(super) max_results: Option<u32>,
+    pub(super) require_overlay_edge: bool,
+    pub(super) overlay_role_mask: Option<&'a [u8]>,
+    pub(super) required_role_mask: u8,
 }
 
 struct OverlayHopNeighbor {
@@ -3858,7 +3858,7 @@ impl JointSessionState {
         )
     }
 
-    fn enumerate_with_overlay_slices<F>(
+    pub(super) fn enumerate_with_overlay_slices<F>(
         &self,
         overlay: CompactJointOverlaySlices<'_>,
         mut emit: F,
@@ -4187,8 +4187,9 @@ impl JointSessionState {
                 }
             };
 
-            // Layered search: exhaust 2-hop & 3-hop completely first (~1-4ms) so 4-hop explosion
-            // can never starve or deadline-truncate shorter backrun cycles!
+            // Layered search: exhaust 2-hop & 3-hop completely first (~6-8ms), then give 4-hop a
+            // dedicated time slice when target_max_hops >= 5 so deep 5-6 hop DFS cannot starve 4-hop
+            // backrun cycles, and finish with target_max_hops on the remaining deadline.
             if target_max_hops >= 4 {
                 graph.max_hops = 3;
                 execute_joint_graph(
@@ -4202,8 +4203,40 @@ impl JointSessionState {
                         Ok(())
                     },
                 )?;
+                if target_max_hops >= 5
+                    && overlay.deadline_at_ms.is_finite()
+                    && !deadline_expired(overlay.deadline_at_ms)
+                {
+                    let now_ms = super::now_unix_ms();
+                    let remaining_ms = (overlay.deadline_at_ms - now_ms).max(0.0);
+                    if remaining_ms > 2.0 {
+                        graph.max_hops = 4;
+                        graph.deadline_at_ms = now_ms + remaining_ms * 0.5;
+                        let mut tier4_stats = EnumerationStats::new_joint_fields(
+                            overlay.prefix_pruning_enabled,
+                            overlay.max_prefix_drawdown_bps,
+                            allow_repeated_tokens,
+                            overlay.hop_tokens_per_step,
+                        );
+                        execute_joint_graph(
+                            &graph,
+                            eff_threads,
+                            overlay.memory_limit_bytes,
+                            &mut tier4_stats,
+                            None,
+                            |path, n, d| {
+                                collect(&graph, path, n, d);
+                                Ok(())
+                            },
+                        )?;
+                        stats.expanded += tier4_stats.expanded;
+                        stats.closed += tier4_stats.closed;
+                        graph.deadline_at_ms = overlay.deadline_at_ms;
+                    }
+                }
                 if !deadline_expired(overlay.deadline_at_ms) {
                     graph.max_hops = target_max_hops;
+                    graph.deadline_at_ms = overlay.deadline_at_ms;
                     let mut phase2_stats = EnumerationStats::new_joint_fields(
                         overlay.prefix_pruning_enabled,
                         overlay.max_prefix_drawdown_bps,

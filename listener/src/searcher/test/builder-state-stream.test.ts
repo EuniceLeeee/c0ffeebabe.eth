@@ -3558,3 +3558,158 @@ test("Dual isolated streams (Bombora US Fermi + Titan EU Goliath): 0 cross-strea
     rmSync(permitDir, { recursive: true, force: true });
   }
 });
+
+test("Async off-thread Rust overlay DFS matches sync parity, chunked prewarm warms hubs, and state-stream runner preserves Round 3b tail budget", async () => {
+  // 1. Verify async off-thread Rust enumerateWithPostVictimOverlayAsync matches sync bit-for-bit
+  //    and supports concurrent parallel calls (bombora + titan-eu) without locking errors.
+  const graph = new BackrunOverlayGraph({ hopTokensPerStep: 0 });
+  const poolBase = "0x3333333333333333333333333333333333333331";
+  const poolPamm = "0x3333333333333333333333333333333333333332";
+  const poolMid = "0x3333333333333333333333333333333333333333";
+  const TOK_A = "0x4444444444444444444444444444444444444441";
+  const TOK_B = "0x4444444444444444444444444444444444444442";
+  const eWethToA = makeSwapEdge("weth-a", poolBase, ADDR.WETH, TOK_A);
+  const eAToWeth = makeSwapEdge("a-weth", poolBase, TOK_A, ADDR.WETH);
+  const eAToB = makeSwapEdge("a-b", poolMid, TOK_A, TOK_B);
+  const eBToA = makeSwapEdge("b-a", poolMid, TOK_B, TOK_A);
+  const eBToWeth = makeSwapEdge("b-weth", poolPamm, TOK_B, ADDR.WETH);
+  const eWethToB = makeSwapEdge("weth-b", poolPamm, ADDR.WETH, TOK_B);
+
+  const idWethToA = eWethToA.id;
+  const idAToWeth = eAToWeth.id;
+  const idAToB = eAToB.id;
+  const idBToA = eBToA.id;
+  const idBToWeth = eBToWeth.id;
+  const idWethToB = eWethToB.id;
+
+  const allEdges = [eWethToA, eAToWeth, eAToB, eBToA, eBToWeth, eWethToB];
+  graph.applyPricing(
+    makePricingPublication(
+      300,
+      "0x" + "33".repeat(32),
+      allEdges,
+      [
+        [idWethToA, E18, E18],
+        [idAToWeth, E18, 999_000_000_000_000_000n],
+        [idAToB, E18, E18],
+        [idBToA, E18, 999_000_000_000_000_000n],
+        [idWethToB, E18, 999_000_000_000_000_000n],
+      ],
+    ),
+  );
+  graph.ensureStandbySlots([idBToWeth]);
+
+  const warmed = await graph.prewarmEndpointSignals(4);
+  assert.ok(warmed >= 1, "chunked prewarmEndpointSignals must warm hub tokens");
+
+  const overlayQuote = [{ edgeId: idBToWeth, amountIn: 1_000_000_000_000_000_000n, amountOut: 1_015_000_000_000_000_000n }];
+  const syncRes = graph.enumerateWithPostVictimOverlay(overlayQuote, {
+    maxHops: 6,
+    minSpreadBps: 2,
+    maxCandidates: 8,
+    requireOverlayEdge: true,
+  });
+  const [asyncRes1, asyncRes2] = await Promise.all([
+    graph.enumerateWithPostVictimOverlayAsync(overlayQuote, {
+      maxHops: 6,
+      minSpreadBps: 2,
+      maxCandidates: 8,
+      requireOverlayEdge: true,
+    }),
+    graph.enumerateWithPostVictimOverlayAsync(overlayQuote, {
+      maxHops: 6,
+      minSpreadBps: 2,
+      maxCandidates: 8,
+      requireOverlayEdge: true,
+    }),
+  ]);
+  assert.ok(syncRes.candidates.length >= 1, "sync enumeration must find the 3-hop PropAMM cycle");
+  assert.deepEqual(
+    asyncRes1.candidates.map((c) => ({ edgeIds: c.edgeIds, spreadNum: c.spreadNum, spreadDen: c.spreadDen })),
+    syncRes.candidates.map((c) => ({ edgeIds: c.edgeIds, spreadNum: c.spreadNum, spreadDen: c.spreadDen })),
+    "async off-thread Rust DFS must match sync bit-for-bit",
+  );
+  assert.deepEqual(
+    asyncRes2.candidates.map((c) => ({ edgeIds: c.edgeIds, spreadNum: c.spreadNum, spreadDen: c.spreadDen })),
+    syncRes.candidates.map((c) => ({ edgeIds: c.edgeIds, spreadNum: c.spreadNum, spreadDen: c.spreadDen })),
+    "concurrent second async off-thread Rust DFS must match sync bit-for-bit",
+  );
+
+  // 2. Verify LatestWinsStateStreamRunner passes evalBudgetMs = evalTimeoutMs (100ms) while NOT
+  //    prematurely aborting externalSignal at 100ms so Round 3b's tail budget completes & emits.
+  let seenEvalBudgetMs = 0;
+  let signalAbortedAt130ms = true;
+  let emittedWaves = 0;
+  const tailRunner = new LatestWinsStateStreamRunner({
+    victimRuntime: {
+      currentHead: () => SAMPLE_HEAD,
+      graph: { currentSourceBlock: SAMPLE_HEAD.number, quotedEdgeCount: 10, standbyEdgeCount: 1 },
+      resolveStateStreamEdges: () => ({ pricedEdgeIds: [idBToWeth], stateDiffEdgeIds: [], skippedBlockMismatch: false }),
+      evaluateStateOverride: async (inp) => {
+        seenEvalBudgetMs = inp.evalBudgetMs ?? 0;
+        await new Promise((r) => setTimeout(r, 130));
+        signalAbortedAt130ms = Boolean(inp.signal?.aborted);
+        if (!signalAbortedAt130ms && inp.onWaveReady) {
+          await inp.onWaveReady({
+            wave: 1,
+            victimTxHash: ethers.id("tail-wave"),
+            targetBlock: SAMPLE_HEAD.number + 1,
+            replacementUuid: "state-stream:bombora:tail",
+            parentBlockHash: SAMPLE_HEAD.hash,
+            originHeadNumber: SAMPLE_HEAD.number,
+            sourceGeneration: SAMPLE_HEAD.number,
+            edgeIds: [idWethToA, idAToB, idBToWeth],
+            amountInWeth: 100_000_000_000_000_000n,
+            profitToken: ADDR.WETH,
+            expectedGrossProfitRaw: 200_000_000_000_000n,
+            bribeMode: "coinbase-transfer",
+            maxPriorityFeePerGas: 0n,
+            executeCalldataHex: "0x05",
+            sweepCalldataHex: "0x05",
+            expectedGrossProfitWeth: 200_000_000_000_000n,
+            expectedBaseGasCostWei: 20_000_000_000_000n,
+            coinbaseBidWei: 150_000_000_000_000n,
+            expectedNetProfitWei: 30_000_000_000_000n,
+            gasUsed: 200_000n,
+            nextBaseFeePerGas: 100_000_000n,
+            evalMs: 130,
+          });
+        }
+        return {
+          victimTxHash: ethers.id("tail-wave"),
+          outcome: signalAbortedAt130ms ? "deadline_or_aborted" : "profitable_opportunity",
+          targetBlock: SAMPLE_HEAD.number + 1,
+          timingsMs: { total: 130, round2: 30, enumerate: 15, round3a: 45, round3b: 40 },
+        };
+      },
+    },
+    evalTimeoutMs: 100,
+    maxProbeEdges: 32,
+    onWave: async () => {
+      emittedWaves++;
+    },
+  });
+  tailRunner.enqueue({
+    streamName: "bombora",
+    connectionEpoch: 1,
+    seq: 901,
+    targetBlock: SAMPLE_HEAD.number + 1,
+    targetSlot: 1,
+    activeVenueCount: 1,
+    slotCount: 1,
+    receivedAtMs: Date.now(),
+    earliestExpiresAtMs: Date.now() + 2_000,
+    hasTrustedMetadata: true,
+    mergedStateDiff: { [poolPamm]: { ["0x" + "00".repeat(32)]: "0x" + "01".repeat(32) } },
+    pricedAddresses: [poolPamm],
+    stateDiffAddresses: [poolPamm],
+    withdrawnAddresses: [],
+    conflictingAddresses: [],
+    venues: [],
+  });
+  await new Promise((r) => setTimeout(r, 200));
+  tailRunner.stop();
+  assert.equal(seenEvalBudgetMs, 100, "inner evalBudgetMs must still match evalTimeoutMs");
+  assert.equal(signalAbortedAt130ms, false, "outer failsafe timer must not abort Round 3b tail budget at evalTimeoutMs");
+  assert.equal(emittedWaves, 1, "Round 3b tail wave must dispatch cleanly");
+});

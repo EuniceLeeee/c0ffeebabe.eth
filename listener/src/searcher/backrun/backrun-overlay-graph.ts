@@ -102,8 +102,34 @@ export interface OverlayEnumerateOptions {
   readonly strictDeadline?: boolean;
   /** Minimum DFS time left after seeding, so a slow seed phase never starves Rust (default 10). */
   readonly minRustBudgetMs?: number;
+  /**
+   * When true and async `prewarmEndpointSignals` is actively warming the current block in the
+   * background, skip cold synchronous endpoint-pair scans on uncached hub tokens so hot real-time
+   * frames never stall the event loop waiting for a full-hub scan.
+   */
+  readonly skipColdEndpointScan?: boolean;
   readonly threads?: number;
   readonly memoryLimitBytes?: number;
+}
+
+export interface OverlayEnumerateResult {
+  readonly candidates: readonly BackrunOverlayCycleCandidate[];
+  readonly signalPairs: number;
+  readonly endpointSignalPairs: number;
+  readonly rejectedResourceCollisions: number;
+  readonly rejectedWithoutOverlayEdge: number;
+  readonly rejectedWithoutPassiveEdge: number;
+  readonly rustCapReached: boolean;
+  readonly elapsedMs: number;
+  readonly seedMs: number;
+  readonly seedDetail: {
+    readonly localMs: number;
+    readonly endpointMs: number;
+    readonly endpointTokens: number;
+    readonly endpointCacheMisses: number;
+    readonly endpointCached: boolean;
+  };
+  readonly rustMs: number;
 }
 
 export interface ApplyPricingResult {
@@ -129,6 +155,7 @@ interface EndpointPair {
 }
 
 const ENDPOINT_PAIRS_CACHE_LIMIT = 64;
+const PREWARM_EDGE_CHUNK = 1_500;
 
 /** The default funding set always contains WETH, so compare ignoring a missing WETH. */
 function sameFundingSetModuloWeth(tokens: readonly string[], defaults: ReadonlySet<string>): boolean {
@@ -139,10 +166,22 @@ function sameFundingSetModuloWeth(tokens: readonly string[], defaults: ReadonlyS
   return true;
 }
 
+interface NativeAsyncOverlayCycle {
+  readonly indices: readonly number[];
+  readonly num: bigint;
+  readonly den: bigint;
+}
+
+interface NativeAsyncOverlayResult {
+  readonly stats: unknown;
+  readonly cycles: readonly NativeAsyncOverlayCycle[];
+}
+
 interface NativeJointGraphSession {
   resetAndEnumerate(input: Record<string, unknown>, onCycle: (indices: number[], num: bigint, den: bigint) => void): unknown;
   updateAndEnumerate(input: Record<string, unknown>, onCycle: (indices: number[], num: bigint, den: bigint) => void): unknown;
   enumerateWithOverlay(input: Record<string, unknown>, onCycle: (indices: number[], num: bigint, den: bigint) => void): unknown;
+  enumerateWithOverlayAsync?(input: Record<string, unknown>): Promise<NativeAsyncOverlayResult>;
 }
 
 interface NativeAddon {
@@ -249,6 +288,7 @@ export class BackrunOverlayGraph {
   // Existing current-N endpoint spreads per token (base book, default funding,
   // strict resource compatibility), cleared on every pricing change.
   private readonly endpointPairsCache = new Map<string, readonly EndpointPair[]>();
+  private prewarmInProgress = false;
   private defaultFundingSet: ReadonlySet<string> = new Set([WETH_LOWER]);
   private defaultFundingTokens: readonly string[] = [WETH_LOWER];
 
@@ -606,6 +646,7 @@ export class BackrunOverlayGraph {
     const pairs: EndpointPair[] = [];
     // (b: T->C, s: C->Y): an existing spread at C whose open start is T.
     for (const eid of this.outgoingEdgesByToken.get(token) ?? []) {
+      if (!this.quotesById.has(eid)) continue;
       const e = this.edgesById.get(eid)!;
       const raw = this.buyOffersByToken.get(e.tokenOut)?.get(eid);
       const b = raw && effectiveBuy(raw);
@@ -631,6 +672,7 @@ export class BackrunOverlayGraph {
     }
     // (b: X->C, s: C->T): an existing spread at C whose open end is T.
     for (const eid of this.incomingEdgesByToken.get(token) ?? []) {
+      if (!this.quotesById.has(eid)) continue;
       const e = this.edgesById.get(eid)!;
       const raw = this.sellOffersByToken.get(e.tokenIn)?.get(eid);
       const s = raw && effectiveSell(raw);
@@ -674,10 +716,85 @@ export class BackrunOverlayGraph {
   }
 
   /**
+   * Chunked async version of `cachedEndpointPairs` for background hub prewarming: yields to the
+   * event loop every `PREWARM_EDGE_CHUNK` edges so scanning high-degree hubs like WETH (86k edges)
+   * never stalls incoming WebSocket frames or RPC callbacks for > ~5ms.
+   */
+  private async warmEndpointPairsAsync(token: string, generation: number, block: number): Promise<boolean> {
+    if (this.endpointPairsCache.has(token)) return false;
+    const fundingSet = this.defaultFundingSet;
+    const SLACK = 1e-9;
+    const compatible = (a: Offer, b: Offer) => a.instanceKey !== b.instanceKey && !this.sharesResource(a.edgeId, b.edgeId);
+    const pairs: EndpointPair[] = [];
+    let processed = 0;
+
+    const outgoing = this.outgoingEdgesByToken.get(token) ?? [];
+    for (let i = 0; i < outgoing.length; i++) {
+      if (processed > 0 && processed % PREWARM_EDGE_CHUNK === 0) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        if (this.sourceGeneration !== generation || this.sourceBlock !== block) return false;
+        if (this.endpointPairsCache.has(token)) return false;
+      }
+      processed++;
+      const eid = outgoing[i]!;
+      if (!this.quotesById.has(eid)) continue;
+      const e = this.edgesById.get(eid)!;
+      const b = this.buyOffersByToken.get(e.tokenOut)?.get(eid);
+      if (!b) continue;
+      const sellBound = this.bestOfferFloat("sell", e.tokenOut);
+      if (b.priceFloat > 0 && Number.isFinite(b.priceFloat) && sellBound < b.priceFloat * (1 - SLACK)) continue;
+      const bucket = this.topOffersBucket("sell", e.tokenOut, fundingSet, true);
+      const pick = (list: readonly Offer[]): boolean | undefined => {
+        for (const s of list) {
+          if (s.edgeId === b.edgeId || !compatible(s, b)) continue;
+          if (compareOfferPrice(s, b) <= 0) return false;
+          pairs.push({ b, s, spread: s.priceFloat / b.priceFloat });
+          return true;
+        }
+        return undefined;
+      };
+      if (pick(bucket.direct) === undefined) pick(bucket.general);
+    }
+
+    const incoming = this.incomingEdgesByToken.get(token) ?? [];
+    for (let i = 0; i < incoming.length; i++) {
+      if (processed > 0 && processed % PREWARM_EDGE_CHUNK === 0) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        if (this.sourceGeneration !== generation || this.sourceBlock !== block) return false;
+        if (this.endpointPairsCache.has(token)) return false;
+      }
+      processed++;
+      const eid = incoming[i]!;
+      if (!this.quotesById.has(eid)) continue;
+      const e = this.edgesById.get(eid)!;
+      const s = this.sellOffersByToken.get(e.tokenIn)?.get(eid);
+      if (!s) continue;
+      const buyBound = this.bestOfferFloat("buy", e.tokenIn);
+      if (s.priceFloat > 0 && Number.isFinite(s.priceFloat) && buyBound > s.priceFloat * (1 + SLACK)) continue;
+      const bucket = this.topOffersBucket("buy", e.tokenIn, fundingSet, true);
+      const pick = (list: readonly Offer[]): boolean | undefined => {
+        for (const b of list) {
+          if (s.edgeId === b.edgeId || !compatible(s, b)) continue;
+          if (compareOfferPrice(s, b) <= 0) return false;
+          pairs.push({ b, s, spread: s.priceFloat / b.priceFloat });
+          return true;
+        }
+        return undefined;
+      };
+      if (pick(bucket.direct) === undefined) pick(bucket.general);
+    }
+
+    if (this.sourceGeneration !== generation || this.sourceBlock !== block) return false;
+    if (this.endpointPairsCache.has(token)) return false;
+    pairs.sort((x, y) => y.spread - x.spread);
+    this.endpointPairsCache.set(token, Object.freeze(pairs.slice(0, ENDPOINT_PAIRS_CACHE_LIMIT)));
+    return true;
+  }
+
+  /**
    * Precompute endpoint spreads for the highest-degree tokens of the current
    * pricing generation (the block path, off the per-victim path). Yields between
-   * tokens so a victim arriving meanwhile is not blocked; a victim that needs a
-   * token first simply computes and caches it itself.
+   * tokens and edge chunks so live frames arriving meanwhile are never stalled.
    */
   async prewarmEndpointSignals(maxTokens = 8): Promise<number> {
     const generation = this.sourceGeneration;
@@ -687,15 +804,21 @@ export class BackrunOverlayGraph {
     for (const [t, inc] of this.incomingEdgesByToken) degree.set(t, (degree.get(t) ?? 0) + inc.length);
     const hubs = [...degree].sort((a, b) => b[1] - a[1]).slice(0, Math.max(0, maxTokens)).map(([t]) => t);
     let warmed = 0;
-    for (const t of hubs) {
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      if (this.sourceGeneration !== generation || this.sourceBlock !== block) break;
-      if (!this.endpointPairsCache.has(t)) {
-        this.cachedEndpointPairs(t);
-        warmed++;
+    this.prewarmInProgress = true;
+    try {
+      for (const t of hubs) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        if (this.sourceGeneration !== generation || this.sourceBlock !== block) break;
+        if (!this.endpointPairsCache.has(t)) {
+          if (await this.warmEndpointPairsAsync(t, generation, block)) {
+            warmed++;
+          }
+        }
       }
+      return warmed;
+    } finally {
+      this.prewarmInProgress = false;
     }
-    return warmed;
   }
 
   /** Lowest buy price (side "buy") or highest sell price (side "sell") on `token`. */
@@ -1160,26 +1283,146 @@ export class BackrunOverlayGraph {
   enumerateWithPostVictimOverlay(
     updates: readonly BackrunPostVictimEdgeQuote[],
     options: OverlayEnumerateOptions = {},
-  ): {
-    readonly candidates: readonly BackrunOverlayCycleCandidate[];
+  ): OverlayEnumerateResult {
+    const prepared = this.prepareOverlayEnumerate(updates, options);
+    if ("early" in prepared) return prepared.early;
+    const tRust = performance.now();
+    const collected = this.createOverlayCycleCollector(prepared);
+    this.session!.enumerateWithOverlay(prepared.rustInput, collected.onCycle);
+    return collected.finalize(performance.now() - tRust);
+  }
+
+  /**
+   * Non-blocking variant of `enumerateWithPostVictimOverlay`: runs Rust joint-DFS on a libuv
+   * worker thread via `JointGraphSession.enumerateWithOverlayAsync` (holding a shared read lock
+   * so concurrent streams evaluate in parallel with 0ms Node.js main-thread blocking).
+   */
+  async enumerateWithPostVictimOverlayAsync(
+    updates: readonly BackrunPostVictimEdgeQuote[],
+    options: OverlayEnumerateOptions = {},
+  ): Promise<OverlayEnumerateResult> {
+    const prepared = this.prepareOverlayEnumerate(updates, options);
+    if ("early" in prepared) return prepared.early;
+    const tRust = performance.now();
+    const collected = this.createOverlayCycleCollector(prepared);
+    if (typeof this.session!.enumerateWithOverlayAsync === "function") {
+      const asyncRes = await this.session!.enumerateWithOverlayAsync(prepared.rustInput);
+      for (const cycle of asyncRes.cycles) {
+        collected.onCycle(cycle.indices, cycle.num, cycle.den);
+      }
+    } else {
+      this.session!.enumerateWithOverlay(prepared.rustInput, collected.onCycle);
+    }
+    return collected.finalize(performance.now() - tRust);
+  }
+
+  private createOverlayCycleCollector(prepared: {
+    readonly t0: number;
+    readonly seedMs: number;
+    readonly seedDetail: OverlayEnumerateResult["seedDetail"];
     readonly signalPairs: number;
     readonly endpointSignalPairs: number;
-    readonly rejectedResourceCollisions: number;
-    readonly rejectedWithoutOverlayEdge: number;
-    readonly rejectedWithoutPassiveEdge: number;
-    readonly rustCapReached: boolean;
-    readonly elapsedMs: number;
-    readonly seedMs: number;
-    readonly seedDetail: { readonly localMs: number; readonly endpointMs: number; readonly endpointTokens: number; readonly endpointCacheMisses: number; readonly endpointCached: boolean };
-    readonly rustMs: number;
-  } {
+    readonly maxCandidates: number;
+    readonly maxResultsCap: number;
+    readonly allowRepeatedPools: boolean;
+    readonly requireOverlayEdge: boolean;
+    readonly requirePassiveEdge: boolean;
+    readonly activeByEdgeId: ReadonlyMap<string, unknown>;
+    readonly passiveByEdgeId: ReadonlyMap<string, unknown>;
+    readonly disabledEdgeSet: ReadonlySet<string>;
+  }) {
+    const dedup = new Map<string, BackrunOverlayCycleCandidate>();
+    let rejectedResourceCollisions = 0;
+    let rejectedWithoutOverlayEdge = 0;
+    let rejectedWithoutPassiveEdge = 0;
+    let rawEmittedFromRust = 0;
+    const onCycle = (slotPath: readonly number[], num: bigint, den: bigint): void => {
+      rawEmittedFromRust++;
+      const edgeIds: string[] = [];
+      for (const s of slotPath) {
+        const eid = this.edgeIdBySlot[s];
+        if (!eid) return;
+        if (prepared.disabledEdgeSet.has(eid)) return;
+        edgeIds.push(eid);
+      }
+      const key = edgeIds.join("->");
+      if (dedup.has(key)) return;
+      if (prepared.requireOverlayEdge && !edgeIds.some((id) => prepared.activeByEdgeId.has(id))) {
+        rejectedWithoutOverlayEdge++;
+        return;
+      }
+      if (prepared.requirePassiveEdge && !edgeIds.some((id) => prepared.passiveByEdgeId.has(id))) {
+        rejectedWithoutPassiveEdge++;
+        return;
+      }
+      if (!prepared.allowRepeatedPools && this.cycleHasResourceCollision(edgeIds)) {
+        rejectedResourceCollisions++;
+        return;
+      }
+      const ratio = fastPositiveRatioFloat(num, den);
+      dedup.set(key, {
+        edgeIds,
+        spreadNum: num,
+        spreadDen: den,
+        spreadBps: Number.isFinite(ratio) ? (ratio - 1) * 10_000 : 0,
+        hops: edgeIds.length,
+      });
+    };
+    const finalize = (rustMs: number): OverlayEnumerateResult => {
+      const candidates = [...dedup.values()]
+        .sort((a, b) => {
+          const diff = b.spreadNum * a.spreadDen - a.spreadNum * b.spreadDen;
+          if (diff !== 0n) return diff > 0n ? 1 : -1;
+          return a.hops - b.hops;
+        })
+        .slice(0, prepared.maxCandidates);
+      return {
+        candidates,
+        signalPairs: prepared.signalPairs,
+        endpointSignalPairs: prepared.endpointSignalPairs,
+        rejectedResourceCollisions,
+        rejectedWithoutOverlayEdge,
+        rejectedWithoutPassiveEdge,
+        rustCapReached: rawEmittedFromRust >= prepared.maxResultsCap,
+        elapsedMs: performance.now() - prepared.t0,
+        seedMs: prepared.seedMs,
+        seedDetail: prepared.seedDetail,
+        rustMs,
+      };
+    };
+    return { onCycle, finalize };
+  }
+
+  private prepareOverlayEnumerate(
+    updates: readonly BackrunPostVictimEdgeQuote[],
+    options: OverlayEnumerateOptions = {},
+  ):
+    | { readonly early: OverlayEnumerateResult }
+    | {
+        readonly t0: number;
+        readonly seedMs: number;
+        readonly seedDetail: OverlayEnumerateResult["seedDetail"];
+        readonly signalPairs: number;
+        readonly endpointSignalPairs: number;
+        readonly maxCandidates: number;
+        readonly maxResultsCap: number;
+        readonly allowRepeatedPools: boolean;
+        readonly requireOverlayEdge: boolean;
+        readonly requirePassiveEdge: boolean;
+        readonly activeByEdgeId: ReadonlyMap<string, unknown>;
+        readonly passiveByEdgeId: ReadonlyMap<string, unknown>;
+        readonly disabledEdgeSet: ReadonlySet<string>;
+        readonly rustInput: Record<string, unknown>;
+      } {
     const t0 = performance.now();
-    const empty = (endpointSignalPairs = 0) => ({
-      candidates: [], signalPairs: 0, endpointSignalPairs, rejectedResourceCollisions: 0,
-      rejectedWithoutOverlayEdge: 0, rejectedWithoutPassiveEdge: 0, rustCapReached: false,
-      elapsedMs: performance.now() - t0,
-      seedMs: performance.now() - t0, rustMs: 0,
-      seedDetail: { localMs: 0, endpointMs: 0, endpointTokens: 0, endpointCacheMisses: 0, endpointCached: false },
+    const empty = (endpointSignalPairs = 0): { readonly early: OverlayEnumerateResult } => ({
+      early: {
+        candidates: [], signalPairs: 0, endpointSignalPairs, rejectedResourceCollisions: 0,
+        rejectedWithoutOverlayEdge: 0, rejectedWithoutPassiveEdge: 0, rustCapReached: false,
+        elapsedMs: performance.now() - t0,
+        seedMs: performance.now() - t0, rustMs: 0,
+        seedDetail: { localMs: 0, endpointMs: 0, endpointTokens: 0, endpointCacheMisses: 0, endpointCached: false },
+      },
     });
     if (!this.session) return empty();
     const deadlineAtMs = options.deadlineAtMs ?? Date.now() + 250;
@@ -1573,8 +1816,14 @@ export class BackrunOverlayGraph {
           // seeded by the victim-local stage above.
           pairs = [];
           endpointTokens++;
-          if (!this.endpointPairsCache.has(token)) endpointCacheMisses++;
-          for (const p of this.cachedEndpointPairs(token)) {
+          const cached = this.endpointPairsCache.get(token);
+          if (!cached) {
+            endpointCacheMisses++;
+            if (options.skipColdEndpointScan && this.prewarmInProgress) {
+              continue;
+            }
+          }
+          for (const p of cached ?? this.cachedEndpointPairs(token)) {
             const b = effectiveBuy(p.b);
             const s = effectiveSell(p.s);
             if (!b || !s || compareOfferPrice(s, b) <= 0) continue;
@@ -1752,17 +2001,19 @@ export class BackrunOverlayGraph {
     const seedDetail = { localMs, endpointMs: performance.now() - tEndpoint, endpointTokens, endpointCacheMisses, endpointCached };
     if (options.strictDeadline && Date.now() >= deadlineAtMs) {
       return {
-        candidates: [],
-        signalPairs: signalBuys.length,
-        endpointSignalPairs,
-        rejectedResourceCollisions: 0,
-        rejectedWithoutOverlayEdge: 0,
-        rejectedWithoutPassiveEdge: 0,
-        rustCapReached: false,
-        elapsedMs: performance.now() - t0,
-        seedMs,
-        seedDetail,
-        rustMs: 0,
+        early: {
+          candidates: [],
+          signalPairs: signalBuys.length,
+          endpointSignalPairs,
+          rejectedResourceCollisions: 0,
+          rejectedWithoutOverlayEdge: 0,
+          rejectedWithoutPassiveEdge: 0,
+          rustCapReached: false,
+          elapsedMs: performance.now() - t0,
+          seedMs,
+          seedDetail,
+          rustMs: 0,
+        },
       };
     }
     const effectiveDeadlineAtMs = options.strictDeadline
@@ -1771,90 +2022,46 @@ export class BackrunOverlayGraph {
     const maxResultsCap = Math.max(32, maxCandidates * 2);
     const requiredRoleBits = (requireOverlayEdge ? 1 : 0) | (requirePassiveEdge ? 2 : 0);
 
-    const tRust = performance.now();
-    const dedup = new Map<string, BackrunOverlayCycleCandidate>();
-    let rejectedResourceCollisions = 0;
-    let rejectedWithoutOverlayEdge = 0;
-    let rejectedWithoutPassiveEdge = 0;
-    let rawEmittedFromRust = 0;
-    this.session.enumerateWithOverlay({
-      indices,
-      hasValue,
-      valFloat,
-      quoteFloat,
-      bigintWords: Uint32Array.from(words),
-      bigintOffsets,
-      signalBuys: Uint32Array.from(signalBuys),
-      signalSells: Uint32Array.from(signalSells),
-      fundingTokens: Uint32Array.from(fundingIds),
-      fundingEmpty: fundingIds.length === 0,
-      minSpreadBps,
-      maxHops,
-      allowRepeatedPools,
-      allowRepeatedTokens,
-      prefixPruningEnabled,
-      maxPrefixDrawdownBps,
-      hopTokensPerStep: this.hopTokensPerStep,
-      deadlineAtMs: effectiveDeadlineAtMs,
-      threads,
-      memoryLimitBytes,
-      requireOverlayEdge,
-      ...(requiredRoleBits > 1 ? { overlayRoleMask: roleMask, requiredRoleMask: requiredRoleBits } : {}),
-      // Native DFS prunes shared extra_resources and non-overlay cycles inline; keep modest headroom above maxCandidates.
-      maxResults: maxResultsCap,
-    }, (slotPath, num, den) => {
-      rawEmittedFromRust++;
-      const edgeIds: string[] = [];
-      for (const s of slotPath) {
-        const eid = this.edgeIdBySlot[s];
-        if (!eid) return;
-        if (disabledEdgeSet.has(eid)) return;
-        edgeIds.push(eid);
-      }
-      const key = edgeIds.join("->");
-      if (dedup.has(key)) return;
-      if (requireOverlayEdge && !edgeIds.some((id) => activeByEdgeId.has(id))) {
-        rejectedWithoutOverlayEdge++;
-        return;
-      }
-      if (requirePassiveEdge && !edgeIds.some((id) => passiveByEdgeId.has(id))) {
-        rejectedWithoutPassiveEdge++;
-        return;
-      }
-      if (!allowRepeatedPools && this.cycleHasResourceCollision(edgeIds)) {
-        rejectedResourceCollisions++;
-        return;
-      }
-      const ratio = fastPositiveRatioFloat(num, den);
-      dedup.set(key, {
-        edgeIds,
-        spreadNum: num,
-        spreadDen: den,
-        spreadBps: Number.isFinite(ratio) ? (ratio - 1) * 10_000 : 0,
-        hops: edgeIds.length,
-      });
-    });
-    const rustMs = performance.now() - tRust;
-
-    const candidates = [...dedup.values()]
-      .sort((a, b) => {
-        const diff = b.spreadNum * a.spreadDen - a.spreadNum * b.spreadDen;
-        if (diff !== 0n) return diff > 0n ? 1 : -1;
-        return a.hops - b.hops;
-      })
-      .slice(0, maxCandidates);
     return {
-      candidates,
-      signalPairs: signalBuys.length,
-      endpointSignalPairs,
-      rejectedResourceCollisions,
-      rejectedWithoutOverlayEdge,
-      rejectedWithoutPassiveEdge,
-      rustCapReached: rawEmittedFromRust >= maxResultsCap,
-      elapsedMs: performance.now() - t0,
+      t0,
       seedMs,
       seedDetail,
-      rustMs,
+      signalPairs: signalBuys.length,
+      endpointSignalPairs,
+      maxCandidates,
+      maxResultsCap,
+      allowRepeatedPools,
+      requireOverlayEdge,
+      requirePassiveEdge,
+      activeByEdgeId,
+      passiveByEdgeId,
+      disabledEdgeSet,
+      rustInput: {
+        indices,
+        hasValue,
+        valFloat,
+        quoteFloat,
+        bigintWords: Uint32Array.from(words),
+        bigintOffsets,
+        signalBuys: Uint32Array.from(signalBuys),
+        signalSells: Uint32Array.from(signalSells),
+        fundingTokens: Uint32Array.from(fundingIds),
+        fundingEmpty: fundingIds.length === 0,
+        minSpreadBps,
+        maxHops,
+        allowRepeatedPools,
+        allowRepeatedTokens,
+        prefixPruningEnabled,
+        maxPrefixDrawdownBps,
+        hopTokensPerStep: this.hopTokensPerStep,
+        deadlineAtMs: effectiveDeadlineAtMs,
+        threads,
+        memoryLimitBytes,
+        requireOverlayEdge,
+        ...(requiredRoleBits > 1 ? { overlayRoleMask: roleMask, requiredRoleMask: requiredRoleBits } : {}),
+        // Native DFS prunes shared extra_resources and non-overlay cycles inline; keep modest headroom above maxCandidates.
+        maxResults: maxResultsCap,
+      },
     };
   }
 
