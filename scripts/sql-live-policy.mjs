@@ -13,6 +13,7 @@ import {
   PRODUCTION_LIVE_CONTINUATION_DIR,
   PRODUCTION_MAX_BLOCKS,
   PRODUCTION_REFERENCE_WETH_INPUT_WEI,
+  PRODUCTION_SQL_CLAIM_RUNTIME_INPUT_FILES,
   PRODUCTION_SQL_RUNTIME_INPUT_FILES,
   PRODUCTION_STARTUP_PREWARM_BUDGET_MS,
   buildSealedLiveRunConfig,
@@ -47,6 +48,7 @@ const pos = (value) => Number.isSafeInteger(value) && value > 0;
 const count = (value) => Number.isSafeInteger(value) && value >= 0;
 const json = (file) => JSON.parse(readFileSync(file, 'utf8'));
 const inputNames = PRODUCTION_SQL_RUNTIME_INPUT_FILES;
+const claimInputNames = PRODUCTION_SQL_CLAIM_RUNTIME_INPUT_FILES;
 
 export const settings = buildSealedLiveSettings();
 
@@ -117,7 +119,7 @@ export function verifySql(r, shaFile) {
   }
   const d = json(r.ready24.inputPath);
   const m = json(join(root, 'fixed-edge-manifest.json'));
-  assert.equal(d.format, 'sql-live-input/v2');
+  assert(d.format === 'sql-live-input/v3' || d.format === 'sql-live-input/v2', 'unsupported sql-live-input format: ' + String(d.format));
   assert.equal(d.chainId, 1);
   assert.deepEqual(d.funding, { path: 'funding.json', sha256: inv.get('runtime-input/funding.json') });
   assert.equal(d.swaps.manifest, 'fixed-edge-manifest.json');
@@ -127,6 +129,24 @@ export function verifySql(r, shaFile) {
   for (const k of ['fromBlock', 'toBlock', 'cutoffHash', 'rows']) {
     assert.equal(d.swaps[k], r.ready24[k]);
     assert.equal(m[k], r.ready24[k]);
+  }
+  if (d.format === 'sql-live-input/v3') {
+    for (const name of claimInputNames) {
+      const f = join(root, name);
+      assert.equal(realpathSync(f), f);
+      assert(lstatSync(f).isFile());
+      assert.equal(shaFile(f), inv.get('runtime-input/' + name));
+    }
+    const cm = json(join(root, 'claim-manifest.json'));
+    assert.equal(d.claims.manifest, 'claim-manifest.json');
+    assert.equal(cm.claimFile, 'claim-instances.ndjson.gz');
+    assert.equal(d.claims.manifestSha256, inv.get('runtime-input/claim-manifest.json'));
+    assert.equal(d.claims.claimSha256, inv.get('runtime-input/claim-instances.ndjson.gz'));
+    for (const k of ['fromBlock', 'toBlock', 'cutoffHash']) {
+      assert.equal(d.claims[k], r.ready24[k]);
+      assert.equal(cm[k], r.ready24[k]);
+    }
+    assert.equal(d.claims.rows, cm.rows);
   }
 }
 

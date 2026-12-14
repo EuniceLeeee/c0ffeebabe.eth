@@ -20,7 +20,7 @@
       "asset-transfer-endpoint"
     ],
     "unclassifiedWatch": "each-block",
-    "discoveryRuleHash": "8885f22c3c75a638d53557fd394579c4ac9ec586dc08699f99de7e6b0404d8cd"
+    "discoveryRuleHash": "ca2c01fce8bb23373d90d1408c8312e469280dc54887a0e0a3d16b36f8bd05c2"
   },
   "programs": [
     {

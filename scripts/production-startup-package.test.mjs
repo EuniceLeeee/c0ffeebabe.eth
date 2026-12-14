@@ -446,6 +446,15 @@ test('verifySealedPackageAcceptedFamilies accepts PASS claim alongside swap/prot
   const claimFail = writeFamily(venuesRoot, 'deadbeef', { domain: 'claim', enabled: true });
 
   const anchorBlock = 26_604_000;
+  const layout = resolveAcceptanceLayout(acceptanceRoot);
+  mkdirSync(layout.touchBindingsDir, { recursive: true });
+  const claimBindingsContent = JSON.stringify({ format: 'claim-bindings/v1', anchorBlock, entries: {} }) + '\n';
+  const claimTouchContent = Buffer.from('claim-touch-fixture');
+  writeFileSync(layout.claimBindingsFile, claimBindingsContent);
+  writeFileSync(layout.claimTouchBindingsFile, claimTouchContent);
+  const claimBindingsSha = createHash('sha256').update(claimBindingsContent).digest('hex');
+  const claimTouchSha = createHash('sha256').update(claimTouchContent).digest('hex');
+
   const receiptPath = join(acceptanceRoot, 'protocol-acceptance-receipt.json');
   writeAcceptanceReceiptAtomic(receiptPath, {
     schemaVersion: 1,
@@ -453,6 +462,8 @@ test('verifySealedPackageAcceptedFamilies accepts PASS claim alongside swap/prot
     tableAnchorBlockHash: '0x' + 'ee'.repeat(32),
     tableUpdatedAtMs: Date.now(),
     refreshIntervalBlocks: 14400,
+    claimBindings: { path: 'claim-bindings.json', sha256: claimBindingsSha },
+    claimTouchBindings: { path: 'tables/touch-bindings/claim-touch-bindings.ndjson.gz', sha256: claimTouchSha },
     families: {
       [swapPass.selector]: {
         selector: swapPass.selector,
@@ -483,18 +494,25 @@ test('verifySealedPackageAcceptedFamilies accepts PASS claim alongside swap/prot
         verifiedAtMs: Date.now(),
         anchorBlock,
         metrics: {
-          selectorTxCount: 0,
-          physicalExcludedTxCount: 0,
-          validSelectorTxCount: 0,
-          coveredTxCount: 0,
-          txDiscoveryPct: null,
+          claimAcceptanceSchemaVersion: 2,
+          selectorTxCount: 10,
+          physicalExcludedTxCount: 2,
+          validSelectorTxCount: 8,
+          coveredTxCount: 8,
+          fullyCoveredTxCount: 8,
+          txDiscoveryPct: 100,
+          fullTxDiscoveryPct: 100,
           discoveredEdges: 10,
           objectiveExcludedEdges: 0,
           effectiveQuotableEdges: 10,
           quotedEdges: 10,
-          effectiveQuotedPct: null,
+          effectiveQuotedPct: 100,
           allProgramsVerified: true,
-          claimVerified: true,
+          refreshCompletenessOk: true,
+          touchBindingsTotal: 10,
+          touchBindingsTrackable: 10,
+          touchBindingsTrackablePct: 100,
+          precursorRegressionPassed: true,
         },
         programs: [],
         failureReasons: [],

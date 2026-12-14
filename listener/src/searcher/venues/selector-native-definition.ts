@@ -171,26 +171,12 @@ function assertNoClaimAmountInReference(value: unknown): void {
 }
 
 function normalizeClaimTargetSource(raw: unknown): ClaimTargetSource {
-  shape(raw, ["kind", "selectors"], [], "claim targetSource");
+  shape(raw, ["kind"], [], "claim targetSource");
   const ts = raw as Record<string, unknown>;
-  if (ts.kind !== "ready-edge-pools") {
+  if (ts.kind !== "claim-instances") {
     throw new Error(`selector-family Claim unsupported targetSource kind: ${String(ts.kind)}`);
   }
-  if (!Array.isArray(ts.selectors) || ts.selectors.length === 0 || ts.selectors.length > 64) {
-    throw new Error("selector-family Claim targetSource selectors must be a non-empty bounded array");
-  }
-  const normalized: string[] = [];
-  const seen = new Set<string>();
-  for (const s of ts.selectors) {
-    if (typeof s !== "string" || !/^0x[0-9a-fA-F]{8}$/.test(s)) {
-      throw new Error("selector-family Claim targetSource selector must be 4-byte hex");
-    }
-    const lower = s.toLowerCase();
-    if (seen.has(lower)) throw new Error("selector-family Claim duplicate selector in targetSource");
-    seen.add(lower);
-    normalized.push(lower);
-  }
-  return { kind: "ready-edge-pools", selectors: normalized };
+  return { kind: "claim-instances" };
 }
 function shape(value: any, required: readonly string[], optional: readonly string[], label: string): void {
   if (!value || typeof value !== "object" || Array.isArray(value) || required.some(key => !Object.hasOwn(value,key)) ||

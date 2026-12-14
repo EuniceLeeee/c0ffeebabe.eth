@@ -39,6 +39,7 @@ import {
   type UpstreamEdgeRow,
 } from "./sql-incremental-merge.js";
 import type { SelectorTxCensusEntry } from "./sql-incremental-window-cli.js";
+import type { RawClaimObservationRow } from "./sql-claim-tables.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const listenerDir = path.resolve(__dirname, "../..");
@@ -2302,6 +2303,172 @@ export async function runParquetFundingSources(options: {
 
   return {
     rows: accRows,
+    shardCount: schedRes.shardCount,
+    elapsedMs: Date.now() - t0,
+    ...(schedRes.colabSession ? { colabSession: schedRes.colabSession } : {}),
+  };
+}
+
+export async function runParquetClaimSources(options: {
+  readonly storeUri?: string;
+  readonly selectors: readonly string[];
+  readonly udfBody: string;
+  readonly allowedDiscoveryTopics: readonly string[];
+  readonly winFrom: number;
+  readonly winTo: number;
+  readonly uncoveredLimit?: number;
+  readonly concurrency?: number;
+  readonly shardsPerBatch?: number;
+  readonly colabConfig?: Partial<ColabRunnerConfig>;
+  readonly mergeCensus: (
+    prior: Record<string, SelectorTxCensusEntry>,
+    delta: Record<string, SelectorTxCensusEntry>,
+    limit: number,
+  ) => Record<string, SelectorTxCensusEntry>;
+}): Promise<{
+  readonly observations: readonly RawClaimObservationRow[];
+  readonly census: Record<string, SelectorTxCensusEntry>;
+  readonly shardCount: number;
+  readonly elapsedMs: number;
+  readonly colabSession?: ColabSessionReceipt;
+}> {
+  const t0 = Date.now();
+  const storeUri = options.storeUri ?? DEFAULT_PARQUET_STORE_URI;
+  assertAllowedParquetStoreUri(storeUri);
+  const isCloud = isCloudParquetStoreUri(storeUri);
+  const sortedSelectors = [...new Set(options.selectors.map((s) => s.toLowerCase()))].sort();
+  if (sortedSelectors.length === 0) {
+    return {
+      observations: [],
+      census: {},
+      shardCount: 0,
+      elapsedMs: Date.now() - t0,
+    };
+  }
+  const uncoveredLimit = options.uncoveredLimit ?? 200;
+  const quotedSelectors = sortedSelectors.map((s) => `'${s}'`).join(",");
+  const batchSize = options.shardsPerBatch ?? (isCloud ? 64 : 96);
+
+  // Full trace tree (for ancestor rollback + global intra-tx prepaidIn accounting) and
+  // full ordered logs (with topics + data) for txs calling any enabled Claim selector.
+  const selectBodySql = `  block_number AS blockNumber,
+  lower(block_hash) AS blockHash,
+  lower(tx_hash) AS txHash,
+  transaction_index AS transactionIndex,
+  list_transform(traces, lambda _f: {
+    'path': coalesce(_f.trace_address, ''),
+    'ok': coalesce(_f.status = 1, false),
+    'kind': lower(coalesce(nullif(_f.call_type, ''), _f.trace_type, '')),
+    'sender': lower(coalesce(_f.from_address, '')),
+    'target': lower(coalesce(_f.to_address, '')),
+    'input': lower(coalesce(_f.input, '0x')),
+    'value': coalesce(CAST(_f.value AS VARCHAR), '0'),
+    'output': lower(coalesce(_f.output, '0x'))
+  }) AS frames,
+  list_transform(logs, lambda _l: {
+    'idx': CAST(_l.log_index AS DOUBLE),
+    'emitter': lower(coalesce(_l.log_address, '')),
+    'topics': list_transform(coalesce(_l.topics, []), lambda _t: lower(_t)),
+    'data': lower(coalesce(_l.data, '0x'))
+  }) AS logs`;
+
+  const buildClaimWhereSql = (localFrom: number, localTo: number) => `block_number BETWEEN ${localFrom} AND ${localTo}
+  AND receipt_status = 1
+  AND list_bool_or(list_transform(traces, lambda _sf: coalesce(_sf.status = 1 AND _sf.trace_type = 'call' AND _sf.call_type = 'call' AND left(_sf.input, 10) IN (${quotedSelectors}), false)))`;
+
+  const obsByKey = new Map<string, RawClaimObservationRow>();
+  let accCensus: Record<string, SelectorTxCensusEntry> = Object.fromEntries(
+    sortedSelectors.map((s) => [
+      s,
+      {
+        censusSchemaVersion: 2,
+        selectorTxCount: 0,
+        coveredTxCount: 0,
+        rawFullyCoveredTxCount: 0,
+        fullyCoveredTxCount: 0,
+        classifiedExcludedTxCount: 0,
+        selectorCallCount: 0,
+        preDedupDiscoveredCallCount: 0,
+        classifiedExcludedCallCount: 0,
+        classifiedExcludedByReason: {},
+        rawUncoveredTargets: [],
+        uncoveredTargets: [],
+      },
+    ]),
+  );
+
+  const workerInit = {
+    udfBody: options.udfBody,
+    allowedDiscoveryTopics: options.allowedDiscoveryTopics,
+  };
+
+  type LocalClaimTask = {
+    batch: readonly string[];
+    localFrom: number;
+    localTo: number;
+    mode: string;
+    duckdbSql?: string;
+    selectors: readonly string[];
+    uncoveredLimit: number;
+  };
+
+  const schedRes = await runParquetSegmentSchedule<
+    Record<string, unknown>,
+    LocalClaimTask,
+    { observations: RawClaimObservationRow[]; census: Record<string, SelectorTxCensusEntry> }
+  >({
+    storeUri,
+    winFrom: options.winFrom,
+    winTo: options.winTo,
+    workloadKey: "claim_instances_and_census",
+    label: `parquet-claims ${options.winFrom}..${options.winTo}`,
+    shardsPerBatch: batchSize,
+    concurrency: options.concurrency,
+    colabConfig: options.colabConfig,
+    workerInit,
+    buildCloudTask: ({ localFrom, localTo, shardUris: batch }) => ({
+      mode: "claim_instances_and_census",
+      duckdbSql: buildStreamingParquetSelectSql({
+        shardUris: batch,
+        selectBodySql,
+        whereSql: buildClaimWhereSql(localFrom, localTo),
+        threads: 2,
+        filesPerStatement: 4,
+        remoteSecretPlaceholder: true,
+      }),
+      selectors: sortedSelectors,
+      uncoveredLimit,
+    }),
+    buildLocalTask: ({ localFrom, localTo, shardUris: batch }) => ({
+      batch,
+      localFrom,
+      localTo,
+      mode: "claim_instances_and_census",
+      selectors: sortedSelectors,
+      uncoveredLimit,
+    }),
+    prepareLocalTask: (task) => ({
+      ...task,
+      duckdbSql: buildStreamingParquetSelectSql({
+        shardUris: task.batch,
+        selectBodySql,
+        whereSql: buildClaimWhereSql(task.localFrom, task.localTo),
+        filesPerStatement: 24,
+      }),
+    }),
+    onBatchResult: (res) => {
+      for (const obs of res.observations ?? []) {
+        const k = `1:${obs.blockHash.toLowerCase()}:${obs.txHash.toLowerCase()}:${obs.traceAddress}:${obs.tokenOut.toLowerCase()}`;
+        if (!obsByKey.has(k)) obsByKey.set(k, obs);
+      }
+      accCensus = options.mergeCensus(accCensus, res.census ?? {}, uncoveredLimit);
+    },
+  });
+
+  const finalCensus = options.mergeCensus(accCensus, {}, 25);
+  return {
+    observations: [...obsByKey.values()],
+    census: finalCensus,
     shardCount: schedRes.shardCount,
     elapsedMs: Date.now() - t0,
     ...(schedRes.colabSession ? { colabSession: schedRes.colabSession } : {}),

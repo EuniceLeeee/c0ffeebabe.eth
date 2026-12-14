@@ -24,6 +24,13 @@ export function enabledDiscoveryDefinitions() {
     .map(m=>m.definition);
 }
 
+// Independent Claim discovery catalog (separate execution batch from swaps/credit).
+export function enabledClaimDefinitions() {
+  return GENERATED_PRODUCTION_FAMILY_ENTRIES.map(e=>e.module.selectorFamilyModule)
+    .filter(m=>m.activation.enabled && m.definition.domain==='claim')
+    .map(m=>m.definition);
+}
+
 // Pure edge-discovery scans (independent-trace-edges & sql-ready-builder) skip
 // hardcoded ERC-20 transfer/approval helper selectors that traceCallFlows never
 // registers as actions, unless the family owns an explicit edge-discovery.json recipe.

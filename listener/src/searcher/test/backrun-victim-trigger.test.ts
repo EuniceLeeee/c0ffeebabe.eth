@@ -57,6 +57,7 @@ import {
 import { parseShadowSubmissionGroups } from "../competitor-triage.js";
 import { buildSqlPoolLegResolver } from "../sql-pool-leg-resolver.js";
 import { ClaimRegistry } from "../claim/claim-registry.js";
+import { claimInstanceKey } from "../sql-claim-tables.js";
 import { PRODUCTION_STRICT_FAMILY_DECLARATIONS } from "../strict-production-family-declarations.js";
 import { BackrunOverlayGraph } from "../backrun/backrun-overlay-graph.js";
 import {
@@ -3833,7 +3834,61 @@ test("PublicMempoolAdmissionFilter admits/drops purely from shared touch/claim/i
   } as any;
 
   const resolver = buildSqlPoolLegResolver({ edges: sqlEdges, touchBindings });
-  const claimRegistry = await ClaimRegistry.build({ edges: sqlEdges, touchBindings, verifyEagerly: false });
+  const claimKey = claimInstanceKey({
+    chainId: 1,
+    selector: "0xbc25cf77",
+    target: claimPair,
+    poolNamespace: null,
+    poolId: null,
+    tokenOut: DAI,
+  });
+  const claimRegistry = await ClaimRegistry.build({
+    claimInstances: [
+      {
+        claimInstanceKey: claimKey,
+        familyId: "selector-native-0xbc25cf77",
+        chainId: 1,
+        selector: "0xbc25cf77",
+        target: claimPair,
+        poolNamespace: null,
+        poolId: null,
+        tokenOut: DAI,
+        observations: 1,
+        witnesses: [],
+      },
+    ],
+    claimBindings: {
+      [claimKey]: {
+        claimInstanceKey: claimKey,
+        selector: "0xbc25cf77",
+        target: claimPair,
+        tokenOut: DAI,
+        programKey: "parameters:" + "a".repeat(64),
+        programId: "v2-skim",
+        programHash: "b".repeat(64),
+        sideKey: "token0",
+        otherTokens: [WETH],
+        metadata: { reserveIndex: 0, programId: "v2-skim" },
+        actionGroupKey: `v2-skim:${claimPair}`,
+        anchorBlockHash: `0x${"1".repeat(64)}`,
+      },
+    },
+    claimTouchBindings: new Map([
+      [
+        claimKey,
+        {
+          claimInstanceKey: claimKey,
+          selector: "0xbc25cf77",
+          target: claimPair,
+          tokenOut: DAI,
+          actionGroupKey: `v2-skim:${claimPair}`,
+          touches: [{ poolAddress: claimDep, activity: { on: ["call-target", "log-emitter"] as const, assets: [] } }],
+          resourceKeys: [`v2-skim:${claimPair}`, claimPair, claimDep],
+          quarantined: false,
+        },
+      ],
+    ]),
+  });
   const filter = new PublicMempoolAdmissionFilter({
     poolLegResolver: resolver,
     claimRegistry,

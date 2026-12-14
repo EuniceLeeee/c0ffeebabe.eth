@@ -3802,14 +3802,41 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
           signal: blockScanRuntimeAbort.signal,
         },
   );
+  const recentBlockLogsByHash = new Map<string, readonly ObservedLogLike[]>();
+  const recordFullBlockLogs = (blockHash: string, logs: readonly any[]): void => {
+    const h = blockHash.toLowerCase();
+    recentBlockLogsByHash.delete(h);
+    recentBlockLogsByHash.set(
+      h,
+      logs.map((l) => ({
+        address: String(l.address),
+        topics: Array.isArray(l.topics) ? l.topics.map((t: unknown) => String(t)) : [],
+        data: typeof l.data === "string" ? l.data : "0x",
+        ...(typeof l.transactionHash === "string" ? { transactionHash: l.transactionHash } : {}),
+      })),
+    );
+    while (recentBlockLogsByHash.size > 8) {
+      const oldest = recentBlockLogsByHash.keys().next().value;
+      if (oldest === undefined) break;
+      recentBlockLogsByHash.delete(oldest);
+    }
+  };
   const blockScanRawActivityProvider: BlockTouchedProvider = {
     getLogs(filter) {
       blockScanRuntimeAbort.signal.throwIfAborted();
-      return timedActivityRead(
+      const read = timedActivityRead(
         "eth_getLogs",
         "blockHash" in filter ? filter.blockHash : filter.fromBlock,
         () => activityTransport.getLogs(filter),
       ).catch(activityReadFailed);
+      if ("blockHash" in filter && typeof filter.blockHash === "string") {
+        const bh = filter.blockHash;
+        return read.then((logs) => {
+          if (Array.isArray(logs)) recordFullBlockLogs(bh, logs);
+          return logs;
+        });
+      }
+      return read;
     },
     send(method, params) {
       blockScanRuntimeAbort.signal.throwIfAborted();
@@ -5283,12 +5310,12 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
 
   if (claimEnabled) {
     claimRegistry = await ClaimRegistry.build({
-      edges: graph,
-      touchBindings: sqlProducer.touchBindings,
-      rpcUrl,
+      claimInstances: sqlProducer.claimInstances,
+      claimBindings: sqlProducer.claimBindings,
+      claimTouchBindings: sqlProducer.claimTouchBindings,
     });
     console.log(
-      `[searcher/claim] enabled (dry-run only) targets=${claimRegistry.targets.length} families=${claimRegistry.families.length}`,
+      `[searcher/claim] enabled (dry-run only, 0-identity-RPC) groups=${claimRegistry.targets.length} instances=${claimRegistry.getVerifiedInstances().length} families=${claimRegistry.families.length}`,
     );
     if (!priceWarmOnly) {
       unsubscribeClaimListener = onPricingPublished((snapshot) => {
@@ -5299,15 +5326,20 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
         if (h === latestClaimSourceHash) return;
         latestClaimSourceHash = h;
         const p = (async () => {
-          const logs = await provider.getLogs({ blockHash: snapshot.sourceBlockHash });
-          await evaluateClaimsForSnapshot({
-            snapshot,
-            logs: logs.map((l) => ({
+          // Reuse already-fetched full block logs from the block-activity pass (0 duplicate eth_getLogs RPCs).
+          let logs = recentBlockLogsByHash.get(h);
+          if (!logs) {
+            const fetched = await provider.getLogs({ blockHash: snapshot.sourceBlockHash });
+            logs = fetched.map((l) => ({
               address: l.address,
               topics: l.topics,
               data: l.data,
               transactionHash: l.transactionHash,
-            })),
+            }));
+          }
+          await evaluateClaimsForSnapshot({
+            snapshot,
+            logs,
           });
         })().catch((err) => {
           console.warn(

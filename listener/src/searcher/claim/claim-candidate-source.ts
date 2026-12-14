@@ -44,7 +44,6 @@ import {
   type ClaimExitCandidate,
 } from "./claim-exit-planner.js";
 import type {
-  ClaimEthCallBatchTransport,
   ClaimInstance,
   ClaimRegistry,
 } from "./claim-registry.js";
@@ -120,7 +119,6 @@ export interface EvaluateClaimOpportunitiesInput {
     readonly targetKeys?: readonly string[];
   };
   readonly preverifiedInstances?: readonly ClaimInstance[];
-  readonly identityBatchTransport?: ClaimEthCallBatchTransport;
   readonly surplusTransport?: ClaimSurplusBatchTransport;
   readonly readPrefixCalls?: readonly EthSimulateV1PrefixCall[];
   readonly simPrefixCalls?: readonly EthSimulateV1PrefixCall[];
@@ -150,6 +148,8 @@ function emptyReport(source: CanonicalSource): ClaimEvaluationReport {
       source,
       quotes: Object.freeze([]),
       claimByToken: new Map(),
+      quotesByActionGroup: new Map(),
+      skippedDeficitGroups: Object.freeze([]),
       instancesRead: 0,
       batchedCallsCount: 0,
     }),
@@ -199,8 +199,6 @@ export async function evaluateClaimOpportunities(
     (await input.registry.resolveDirtyInstances({
       ...(input.dirtyInput ?? {}),
       source: input.source,
-      ethCallBatch: input.identityBatchTransport,
-      signal: input.signal,
     }));
 
   if (dirtyInstances.length === 0) {
@@ -212,6 +210,7 @@ export async function evaluateClaimOpportunities(
 
   const surplusSnapshot = await readClaimSurplus(dirtyInstances, {
     source: input.source,
+    registry: input.registry,
     prefixCalls: readPrefixCalls,
     transport: input.surplusTransport,
     rpcUrl: input.rpcUrl,
@@ -255,6 +254,7 @@ export async function evaluateClaimOpportunities(
       readonly executor: string;
       readonly prefixCalls?: readonly EthSimulateV1PrefixCall[];
     }) => {
+      const groupQuotes = surplusSnapshot.quotesByActionGroup.get(proofInput.quote.instance.actionGroupKey) ?? [];
       await verifyEthSimulateV1ClaimProof({
         rpcUrl: input.rpcUrl,
         claimSemantics: proofInput.quote.instance.claim,
@@ -267,6 +267,7 @@ export async function evaluateClaimOpportunities(
         metadata: proofInput.quote.instance.metadata,
         quotedSurplus: proofInput.quote.amount,
         executionRoundingRawUnits,
+        allowSiblingPositiveInflow: groupQuotes.length > 1,
         prefixCalls: proofInput.prefixCalls,
         blockOverrides: {
           number: `0x${(input.source.number + 1).toString(16)}`,
@@ -281,7 +282,24 @@ export async function evaluateClaimOpportunities(
   let bestResult: ClaimEvCandidateResult | null = null;
   let bestReasonForPositiveProof = "";
 
-  for (const quote of surplusSnapshot.quotes) {
+  // Evaluate grouped by atomic `actionGroupKey`: if both sides of one group have positive surplus,
+  // pick the single highest-value side/exit plan and execute at most ONE `CLAIM_EXIT` per group.
+  const evaluatedGroups = new Set<string>();
+  const orderedQuotes: ClaimQuote[] = [];
+  for (const [groupKey, groupQuotes] of surplusSnapshot.quotesByActionGroup.entries()) {
+    if (evaluatedGroups.has(groupKey)) continue;
+    evaluatedGroups.add(groupKey);
+    // Rank sides in this atomic group by estimated ETH value so dual-surplus groups pick their best leg once.
+    const rankedSides = [...groupQuotes].sort((a, b) => {
+      const va = valuation.valueInEth(a.instance.tokenOut, a.amount, 0) ?? 0n;
+      const vb = valuation.valueInEth(b.instance.tokenOut, b.amount, 0) ?? 0n;
+      if (va !== vb) return va > vb ? -1 : 1;
+      return b.amount > a.amount ? 1 : b.amount < a.amount ? -1 : 0;
+    });
+    if (rankedSides[0]) orderedQuotes.push(rankedSides[0]);
+  }
+
+  for (const quote of orderedQuotes) {
     if (signal.aborted || Date.now() >= deadlineAtMs) break;
 
     try {

@@ -12,10 +12,7 @@
     "description": "Collects positive ERC20 surplus above reserves via skim(executor) with zero input"
   },
   "targetSource": {
-    "kind": "ready-edge-pools",
-    "selectors": [
-      "0x022c0d9f"
-    ]
+    "kind": "claim-instances"
   },
   "directState": {
     "pool": "edge.poolAddress",
@@ -29,7 +26,7 @@
       "asset-transfer-endpoint"
     ],
     "unclassifiedWatch": "each-block",
-    "discoveryRuleHash": "bc22f338767c30aa20ecd55fdc30c59d86e32f6b1a0c46197b97d4fb9a3b4df2"
+    "discoveryRuleHash": "800c160e719b94b5d3d10af3690c3eeb3df62c41f00e338afb1138eebbfdfaac"
   },
   "programs": [
     {
@@ -431,6 +428,13 @@
                           "0"
                         ]
                       }
+                    ]
+                  },
+                  "deficit": {
+                    "op": "lt",
+                    "args": [
+                      "$balance",
+                      "$reserve"
                     ]
                   }
                 }

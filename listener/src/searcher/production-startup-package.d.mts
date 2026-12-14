@@ -25,6 +25,7 @@ export declare const PRODUCTION_WALL_CLOCK_BUDGET_MS: number;
 export declare const PRODUCTION_FORMAL_RUNTIME_BUDGET_MS: number;
 export declare const PRODUCTION_IDLE_PROGRESS_BUDGET_MS: number;
 export declare const PRODUCTION_SQL_RUNTIME_INPUT_FILES: readonly string[];
+export declare const PRODUCTION_SQL_CLAIM_RUNTIME_INPUT_FILES: readonly string[];
 
 export declare const PRODUCTION_STARTUP_PIPELINE_SETTINGS: Readonly<Record<string, string>>;
 

@@ -5,6 +5,14 @@ import { dirname, join, resolve } from "node:path";
 import { getAddress, keccak256 } from "ethers";
 import { loadBotVmRuntimeCode } from "../shared/executor/botvm-executor.js";
 import { loadLiveSqlTables } from "./sql-live-tables.js";
+import {
+  loadVerifiedClaimBindingStoreSync,
+  loadVerifiedClaimTouchBindingsTableSync,
+  type ClaimBindingStoreDocument,
+  type ClaimInstanceRow,
+  type ClaimManifestDocument,
+  type LoadedClaimTouchBindingsTable,
+} from "./sql-claim-tables.js";
 import { buildSqlEdgeLiveProducer, sqlSelectorModules } from "./sql-edge-live-producer.js";
 import { loadVerifiedTouchBindingsTableSync, type LoadedTouchBindingsTable } from "./parquet-edge-touch-bindings.js";
 import { prepareSqlSourceStartupInputs } from "./sql-startup-price-input.js";
@@ -21,6 +29,8 @@ export interface ContainedReadyPackagePaths {
   readonly manifestPath: string;
   readonly edgeFilePath: string;
   readonly fundingPath: string;
+  readonly claimManifestPath?: string;
+  readonly claimFilePath?: string;
 }
 
 /**
@@ -85,12 +95,34 @@ export function assertReadyInputContainedInRoot(
   const lexicalEdge = resolve(dirname(lexicalManifest), edgeRef);
   const realEdge = assertInside(lexicalEdge, "manifest.edgeFile");
 
+  let realClaimManifest: string | undefined;
+  let realClaimFile: string | undefined;
+  if (rawInput?.format === "sql-live-input/v3") {
+    const claimManifestRef = rawInput?.claims?.manifest;
+    assert(
+      typeof claimManifestRef === "string" && claimManifestRef.length > 0,
+      "missing claims.manifest in sql-live-input/v3",
+    );
+    const lexicalClaimManifest = resolve(dirname(lexicalInput), claimManifestRef);
+    realClaimManifest = assertInside(lexicalClaimManifest, "claims.manifest");
+    const rawClaimManifest = JSON.parse(readFileSync(realClaimManifest, "utf8")) as Record<string, any>;
+    const claimFileRef = rawClaimManifest?.claimFile;
+    assert(
+      typeof claimFileRef === "string" && claimFileRef.length > 0,
+      "missing claimFile in claim manifest",
+    );
+    const lexicalClaimFile = resolve(dirname(lexicalClaimManifest), claimFileRef);
+    realClaimFile = assertInside(lexicalClaimFile, "claimManifest.claimFile");
+  }
+
   return Object.freeze({
     readyRoot: canonicalRoot,
     inputPath: realInput,
     manifestPath: realManifest,
     edgeFilePath: realEdge,
     fundingPath: realFunding,
+    ...(realClaimManifest !== undefined ? { claimManifestPath: realClaimManifest } : {}),
+    ...(realClaimFile !== undefined ? { claimFilePath: realClaimFile } : {}),
   });
 }
 
@@ -174,6 +206,122 @@ export function resolveVerifiedTouchBindingsFromEnvOrReceipt(options: {
   return touchBindings;
 }
 
+export function resolveVerifiedClaimBindingsFromEnvOrReceipt(options: {
+  readonly env?: NodeJS.ProcessEnv;
+  readonly receiptPath?: string;
+  readonly sqlInputPath?: string;
+  readonly enforceClaimArtifacts?: boolean;
+  readonly enforceSourceClaimsSha256?: string;
+}): { readonly doc: ClaimBindingStoreDocument; readonly sha256: string } | undefined {
+  const env = options.env ?? process.env;
+  const enforce = Boolean(options.enforceClaimArtifacts);
+  let bindingsPath = env.SEARCHER_CLAIM_BINDINGS_PATH?.trim() || "";
+  let bindingsSha256 = env.SEARCHER_CLAIM_BINDINGS_SHA256?.trim().toLowerCase() || "";
+  const candidateReceipt = options.receiptPath?.trim() || env.SEARCHER_PROTOCOL_ACCEPTANCE_RECEIPT_PATH?.trim() || "";
+  if (!bindingsPath && !bindingsSha256 && candidateReceipt) {
+    const receiptPath = resolve(candidateReceipt);
+    if (existsSync(receiptPath)) {
+      const receiptDoc = JSON.parse(readFileSync(receiptPath, "utf8")) as {
+        claimBindings?: { path?: string; sha256?: string };
+      };
+      if (
+        typeof receiptDoc.claimBindings?.path === "string" &&
+        typeof receiptDoc.claimBindings?.sha256 === "string"
+      ) {
+        const candidatePath = resolve(dirname(receiptPath), receiptDoc.claimBindings.path);
+        if (existsSync(candidatePath) || enforce) {
+          bindingsPath = candidatePath;
+          bindingsSha256 = receiptDoc.claimBindings.sha256.toLowerCase();
+        }
+      }
+    }
+  }
+  const candidateSqlInput = options.sqlInputPath?.trim() || env.SEARCHER_SQL_LIVE_INPUT_PATH?.trim() || "";
+  if (!enforce && !bindingsPath && !bindingsSha256 && candidateSqlInput) {
+    const sqlInputDir = dirname(resolve(candidateSqlInput));
+    const candidates = [
+      join(sqlInputDir, "claim-bindings.json"),
+      join(dirname(sqlInputDir), "acceptance", "claim-bindings.json"),
+      join(dirname(sqlInputDir), "claim-bindings", "claim-bindings.json"),
+    ];
+    for (const c of candidates) {
+      if (existsSync(c) && statSync(c).isFile()) {
+        bindingsPath = c;
+        bindingsSha256 = createHash("sha256").update(readFileSync(c)).digest("hex");
+        break;
+      }
+    }
+  }
+  if (!enforce && !bindingsPath && !bindingsSha256) return undefined;
+  assert(
+    bindingsPath && /^[a-f0-9]{64}$/.test(bindingsSha256),
+    "claim enforce mode requires verified claim-bindings.json path and SHA-256 (from env or acceptance receipt)",
+  );
+  return loadVerifiedClaimBindingStoreSync(bindingsPath, bindingsSha256, {
+    ...(options.enforceSourceClaimsSha256 ? { enforceSourceClaimsSha256: options.enforceSourceClaimsSha256 } : {}),
+  });
+}
+
+export function resolveVerifiedClaimTouchBindingsFromEnvOrReceipt(options: {
+  readonly env?: NodeJS.ProcessEnv;
+  readonly receiptPath?: string;
+  readonly sqlInputPath?: string;
+  readonly enforceClaimArtifacts?: boolean;
+  readonly enforceSourceClaimsSha256?: string;
+  readonly enforceSourceClaimBindingsSha256?: string;
+}): LoadedClaimTouchBindingsTable | undefined {
+  const env = options.env ?? process.env;
+  const enforce = Boolean(options.enforceClaimArtifacts);
+  let touchPath = env.SEARCHER_CLAIM_TOUCH_BINDINGS_PATH?.trim() || "";
+  let touchSha256 = env.SEARCHER_CLAIM_TOUCH_BINDINGS_SHA256?.trim().toLowerCase() || "";
+  const candidateReceipt = options.receiptPath?.trim() || env.SEARCHER_PROTOCOL_ACCEPTANCE_RECEIPT_PATH?.trim() || "";
+  if (!touchPath && !touchSha256 && candidateReceipt) {
+    const receiptPath = resolve(candidateReceipt);
+    if (existsSync(receiptPath)) {
+      const receiptDoc = JSON.parse(readFileSync(receiptPath, "utf8")) as {
+        claimTouchBindings?: { path?: string; sha256?: string };
+      };
+      if (
+        typeof receiptDoc.claimTouchBindings?.path === "string" &&
+        typeof receiptDoc.claimTouchBindings?.sha256 === "string"
+      ) {
+        const candidatePath = resolve(dirname(receiptPath), receiptDoc.claimTouchBindings.path);
+        if (existsSync(candidatePath) || enforce) {
+          touchPath = candidatePath;
+          touchSha256 = receiptDoc.claimTouchBindings.sha256.toLowerCase();
+        }
+      }
+    }
+  }
+  const candidateSqlInput = options.sqlInputPath?.trim() || env.SEARCHER_SQL_LIVE_INPUT_PATH?.trim() || "";
+  if (!enforce && !touchPath && !touchSha256 && candidateSqlInput) {
+    const sqlInputDir = dirname(resolve(candidateSqlInput));
+    const candidates = [
+      join(sqlInputDir, "claim-touch-bindings.ndjson.gz"),
+      join(dirname(sqlInputDir), "touch-bindings", "claim-touch-bindings.ndjson.gz"),
+      join(dirname(sqlInputDir), "acceptance", "tables", "touch-bindings", "claim-touch-bindings.ndjson.gz"),
+    ];
+    for (const c of candidates) {
+      if (existsSync(c) && statSync(c).isFile()) {
+        touchPath = c;
+        touchSha256 = createHash("sha256").update(readFileSync(c)).digest("hex");
+        break;
+      }
+    }
+  }
+  if (!enforce && !touchPath && !touchSha256) return undefined;
+  assert(
+    touchPath && /^[a-f0-9]{64}$/.test(touchSha256),
+    "claim enforce mode requires verified claim-touch-bindings.ndjson.gz path and SHA-256 (from env or acceptance receipt)",
+  );
+  return loadVerifiedClaimTouchBindingsTableSync(touchPath, touchSha256, {
+    ...(options.enforceSourceClaimsSha256 ? { enforceSourceClaimsSha256: options.enforceSourceClaimsSha256 } : {}),
+    ...(options.enforceSourceClaimBindingsSha256
+      ? { enforceSourceClaimBindingsSha256: options.enforceSourceClaimBindingsSha256 }
+      : {}),
+  });
+}
+
 /** SQL supplies candidate topology. Pool identity is independently checked only
  * when forward pricing actually reaches a leg; each selector owns one template. */
 export async function initializeSqlLiveProducer(input: {
@@ -192,7 +340,15 @@ export async function initializeSqlLiveProducer(input: {
   assert(path && digest, "live requires SEARCHER_SQL_LIVE_INPUT_PATH and SEARCHER_SQL_LIVE_INPUT_SHA256 (swap and funding tables)");
   signal.throwIfAborted();
   assertReadyInputContainedInRoot(path, input.readyRoot ?? env.SEARCHER_READY_ROOT);
-  const { manifest, edges, fundingAssets, fundingTableSha256 } = await loadLiveSqlTables(path, digest);
+  const {
+    manifest,
+    edges,
+    fundingAssets,
+    fundingTableSha256,
+    claimManifest,
+    claimInstances,
+    claimTableSha256,
+  } = await loadLiveSqlTables(path, digest);
   assert(Number.isSafeInteger(input.currentHead) && input.currentHead >= 0, "invalid startup source");
   if (input.allowDiscoveryWindowAfterAnchor) {
     assert(
@@ -313,11 +469,33 @@ export async function initializeSqlLiveProducer(input: {
         directStateFundingHolders.add(getAddress(entry.binding.provider).toLowerCase());
       }
     }
+    const claimBindingsLoaded = claimTableSha256
+      ? resolveVerifiedClaimBindingsFromEnvOrReceipt({
+          env,
+          sqlInputPath: path,
+          enforceClaimArtifacts: false,
+          enforceSourceClaimsSha256: claimTableSha256,
+        })
+      : undefined;
+    const claimTouchBindingsLoaded = claimTableSha256
+      ? resolveVerifiedClaimTouchBindingsFromEnvOrReceipt({
+          env,
+          sqlInputPath: path,
+          enforceClaimArtifacts: false,
+          enforceSourceClaimsSha256: claimTableSha256,
+          ...(claimBindingsLoaded ? { enforceSourceClaimBindingsSha256: claimBindingsLoaded.sha256 } : {}),
+        })
+      : undefined;
     return {
       ...producer,
       ...(touchBindings ? { touchBindings } : {}),
       sqlEdges: edges,
       fundingAssets,
+      claimInstances: claimInstances as readonly ClaimInstanceRow[],
+      ...(claimManifest ? { claimManifest: claimManifest as ClaimManifestDocument } : {}),
+      ...(claimTableSha256 ? { claimTableSha256 } : {}),
+      ...(claimBindingsLoaded ? { claimBindings: claimBindingsLoaded.doc, claimBindingsSha256: claimBindingsLoaded.sha256 } : {}),
+      ...(claimTouchBindingsLoaded ? { claimTouchBindings: claimTouchBindingsLoaded } : {}),
       readyMeta: Object.freeze({
         readyDir: dirname(realpathSync(resolve(path))),
         readyFromBlock: manifest.fromBlock,

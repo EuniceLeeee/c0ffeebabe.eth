@@ -21,7 +21,7 @@
       "oracle"
     ],
     "unclassifiedWatch": "each-block",
-    "discoveryRuleHash": "cc967c0daa1649c8760005d0fa20b4e2a308757f4ce0902a142e3878ce5826fb"
+    "discoveryRuleHash": "7cd45664b2cda7baf01e80b123c57139804bf9108ccdcb78caed2e6c50676497"
   },
   "oracleTouch": {
     "format": "selector-oracle-touch/v1",

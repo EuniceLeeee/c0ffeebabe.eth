@@ -5,6 +5,7 @@ export declare const ACCEPTANCE_RECEIPT_FILENAME: "protocol-acceptance-receipt.j
 export declare const PRICING_HASH_SCHEMA_VERSION: 2;
 export declare const ACCEPTANCE_GATE1_MIN_DISCOVERY_PCT: 85;
 export declare const ACCEPTANCE_GATE2_MIN_QUOTED_PCT: 85;
+export declare const CLAIM_ACCEPTANCE_SCHEMA_VERSION: 2;
 
 export interface AcceptanceLayout {
   readonly root: string;
@@ -14,8 +15,10 @@ export interface AcceptanceLayout {
   readonly exclusionsCacheFile: string;
   readonly programBindingsDir: string;
   readonly programBindingsCacheFile: string;
+  readonly claimBindingsFile: string;
   readonly touchBindingsDir: string;
   readonly touchBindingsFile: string;
+  readonly claimTouchBindingsFile: string;
   readonly priceMetaFile: string;
   readonly effectiveSnapshotFile: string;
   readonly effectiveReplayFile: string;
@@ -59,7 +62,9 @@ export interface FamilyAcceptanceMetrics {
   readonly creditUnwindExcludedTxCount?: number;
   readonly validSelectorTxCount: number;
   readonly coveredTxCount: number;
+  readonly fullyCoveredTxCount?: number;
   readonly txDiscoveryPct: number | null;
+  readonly fullTxDiscoveryPct?: number | null;
   readonly discoveredEdges: number;
   readonly objectiveExcludedEdges: number;
   readonly effectiveQuotableEdges: number;
@@ -67,6 +72,7 @@ export interface FamilyAcceptanceMetrics {
   readonly effectiveQuotedPct: number | null;
   readonly allProgramsVerified: boolean;
   readonly claimVerified?: boolean;
+  readonly claimAcceptanceSchemaVersion?: number;
   readonly refreshCompletenessOk?: boolean;
   readonly depletedNoViableDepth?: boolean;
   readonly dormantZeroTx?: boolean;
@@ -95,6 +101,22 @@ export interface TouchBindingsReceiptEntry {
   readonly boundEdgeCount: number;
 }
 
+export interface ClaimBindingsReceiptEntry {
+  readonly path: string;
+  readonly sha256: string;
+  readonly sourceClaimsSha256: string;
+  readonly boundClaimCount: number;
+}
+
+export interface ClaimTouchBindingsReceiptEntry {
+  readonly path: string;
+  readonly sha256: string;
+  readonly sourceClaimsSha256: string;
+  readonly sourceClaimBindingsSha256: string;
+  readonly boundClaimCount: number;
+  readonly quarantinedClaimCount: number;
+}
+
 export interface ProtocolAcceptanceReceipt {
   readonly schemaVersion: 1;
   readonly tableAnchorBlock: number;
@@ -102,6 +124,8 @@ export interface ProtocolAcceptanceReceipt {
   readonly tableUpdatedAtMs: number;
   readonly refreshIntervalBlocks: number;
   readonly touchBindings?: TouchBindingsReceiptEntry;
+  readonly claimBindings?: ClaimBindingsReceiptEntry;
+  readonly claimTouchBindings?: ClaimTouchBindingsReceiptEntry;
   readonly families: Readonly<Record<string, FamilyAcceptanceRecord>>;
 }
 
@@ -163,6 +187,10 @@ export interface UnifiedAcceptanceRuntimeInputs {
   readonly programBindingsCacheFile: string;
   readonly touchBindingsPath?: string;
   readonly touchBindingsSha256?: string;
+  readonly claimBindingsPath?: string;
+  readonly claimBindingsSha256?: string;
+  readonly claimTouchBindingsPath?: string;
+  readonly claimTouchBindingsSha256?: string;
   readonly familyEnv: Readonly<Record<string, "0" | "1">>;
   readonly activeSelectors: readonly string[];
   readonly creditSelectors: readonly string[];

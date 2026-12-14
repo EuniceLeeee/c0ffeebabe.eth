@@ -1,10 +1,18 @@
 {
-  "type": "claimTargetSource",
-  "selector": "0xbc25cf77",
-  "targetSource": {
-    "kind": "ready-edge-pools",
-    "selectors": [
-      "0x022c0d9f"
-    ]
+  "type": "zeroInOutClaim",
+  "source": {
+    "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+    "evidence": "v2-skim-zero-in-claim",
+    "outputs": [],
+    "call": {
+      "exactArgs": 1,
+      "noValue": true,
+      "nonZeroSender": true,
+      "addrArgs": {
+        "recipient": {
+          "index": 0
+        }
+      }
+    }
   }
 }

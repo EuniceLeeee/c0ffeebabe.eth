@@ -171,6 +171,9 @@ export function normalizePricingKernelContext(context: unknown): unknown {
 
 const EXCLUDED_PRICING_KERNEL_FILES = new Set<string>([
   "searcher/venues/non-standalone-selectors.json",
+  "searcher/venues/selector-native-claim.ts",
+  "searcher/venues/selector-native-claim-discovery.ts",
+  "searcher/venues/declarative-claim-proof.ts",
   "searcher/main.ts",
   "shared/coinbase-bribe.ts",
   "shared/submission-fees.ts",

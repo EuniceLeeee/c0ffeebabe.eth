@@ -1,13 +1,10 @@
 import { FunctionFragment, getAddress, getBytes, hexlify, Interface, ZeroAddress } from "ethers";
 import { RuntimeAmountProgram, runtimeProgramScript } from "../../adapters/runtime-amount-program.js";
 import type { ActionAdapter } from "../../types.js";
-import { lineageId, type FamilyId } from "./adapter-family-identifiers.js";
+import type { FamilyId } from "./adapter-family-identifiers.js";
 import type {
   ClaimFamilyPlugin,
   ClaimIdentitySide,
-  DiscoverySemantics,
-  FamilyCandidate,
-  FamilyManifest,
 } from "./adapter-family-plugin.js";
 import type { CanonicalValue } from "./canonical-value.js";
 import { createClaimCaptureMaterialization } from "./capture-materialization.js";
@@ -18,24 +15,22 @@ import {
 } from "./declarative-read-flow.js";
 import { compileDeclarativeValues, type DeclarativeValuesDocument } from "./declarative-values.js";
 import { bindFamilyOwnedAction } from "./family-owned-action.js";
-import { decodeSelectorAbiArguments } from "./selector-execution-keys.js";
 import {
-  freezeSelectorNative,
-  normalizeSelectorNativeExecutionDefinition,
+  compileSelectorNativeClaimDiscovery,
+  normalizeSelectorNativeClaimDefinitionBasic,
+  type SelectorNativeClaimCandidate,
+  type SelectorNativeClaimDefinition,
+} from "./selector-native-claim-discovery.js";
+import {
   selectorNativeFamilyId,
   type SelectorNativeExecutionDefinition,
   type SelectorNativeProgram,
 } from "./selector-native-definition.js";
 
-export interface SelectorNativeClaimCandidate extends FamilyCandidate {
-  readonly candidateKind: "selector-claim";
-  readonly target: string;
-  readonly data: string;
-}
-
-export type SelectorNativeClaimDefinition = SelectorNativeExecutionDefinition & {
-  readonly domain: "claim";
-  readonly targetSource: NonNullable<SelectorNativeExecutionDefinition["targetSource"]>;
+export {
+  compileSelectorNativeClaimDiscovery,
+  type SelectorNativeClaimCandidate,
+  type SelectorNativeClaimDefinition,
 };
 
 const ERC20_BALANCE_IFACE = new Interface(["function balanceOf(address) view returns (uint256)"]);
@@ -46,10 +41,7 @@ function fail(message: string): never {
 }
 
 export function normalizeSelectorNativeClaimDefinition(raw: unknown): SelectorNativeClaimDefinition {
-  const normalized = normalizeSelectorNativeExecutionDefinition(raw);
-  if (normalized.domain !== "claim" || !normalized.targetSource) {
-    throw new Error("selector-family Claim requires domain='claim' and targetSource");
-  }
+  const normalized = normalizeSelectorNativeClaimDefinitionBasic(raw);
   for (const prog of normalized.programs) {
     if (prog.type === "independentIdentity" && prog.binding?.flow) {
       validateDeclarativeReadFlow(prog.binding.flow as unknown as DeclarativeReadFlow);
@@ -57,7 +49,7 @@ export function normalizeSelectorNativeClaimDefinition(raw: unknown): SelectorNa
       validateDeclarativeReadFlow(prog.surplusFlow as unknown as DeclarativeReadFlow);
     }
   }
-  return normalized as SelectorNativeClaimDefinition;
+  return normalized;
 }
 
 export function validateSelectorNativeClaimDefinition(raw: unknown): void {
@@ -72,66 +64,6 @@ export function selectorNativeClaimFamilyId(
 
 export function selectorNativeClaimExecutionDefinition(raw: unknown): SelectorNativeExecutionDefinition {
   return normalizeSelectorNativeClaimDefinition(raw);
-}
-
-export function compileSelectorNativeClaimDiscovery(raw: unknown): {
-  readonly manifest: FamilyManifest<"claim">;
-  readonly discovery: DiscoverySemantics<SelectorNativeClaimCandidate>;
-} {
-  const definition = normalizeSelectorNativeClaimDefinition(raw);
-  const id = selectorNativeFamilyId(definition);
-  const actionId = `${id}:call`;
-  const canonicalSelector = definition.selector.toLowerCase() as `0x${string}`;
-  return {
-    manifest: {
-      familyId: id,
-      domain: "claim",
-      ownedActionAdapterIds: [actionId],
-      requiredInfraActionAdapterIds: ["runtime-claim-exit-flow"],
-      allowedTaxonomy: [{ slotKind: "protocol", protocolAction: "convert" }],
-      supportedLineages: [lineageId(id)],
-    },
-    discovery: {
-      sources: ["observed-call"],
-      evidenceChannel: "tx-evidence",
-      callPatterns: [
-        {
-          id: actionId,
-          selector: canonicalSelector,
-          signature: definition.signature,
-          candidateAddress: { from: "call-target" },
-        },
-      ],
-      decodeCandidate({ observation, matchedPatternId }) {
-        try {
-          if (observation.kind !== "call" || matchedPatternId !== actionId) return null;
-          const targetLower = getAddress(observation.target).toLowerCase();
-          if (targetLower === ZeroAddress) return null;
-          if (!observation.data || observation.data.slice(0, 10).toLowerCase() !== canonicalSelector) {
-            return null;
-          }
-          decodeSelectorAbiArguments(definition.signature, observation.data);
-          return freezeSelectorNative({
-            candidateKind: "selector-claim" as const,
-            target: targetLower,
-            data: observation.data.toLowerCase(),
-          });
-        } catch {
-          return null;
-        }
-      },
-      candidateKey(candidate) {
-        if (
-          !candidate ||
-          candidate.candidateKind !== "selector-claim" ||
-          typeof candidate.target !== "string"
-        ) {
-          fail("invalid claim candidate");
-        }
-        return `claim:${id}:${getAddress(candidate.target).toLowerCase()}`;
-      },
-    },
-  };
 }
 
 interface CompiledClaimIdentityOption {
@@ -231,14 +163,18 @@ export function compileSelectorNativeClaimFamily(
   const variantById = new Map(executionVariants.map((v) => [v.id, v]));
 
   function selectVariant(metadata?: CanonicalValue): CompiledClaimExecutionVariant {
-    if (metadata && typeof metadata === "object" && !Array.isArray(metadata)) {
-      const requested = (metadata as Record<string, unknown>).programId;
-      if (typeof requested === "string") {
-        const hit = variantById.get(requested);
-        if (hit) return hit;
-      }
+    if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) {
+      fail("missing bound metadata.programId (silent fallback to executionVariants[0] is forbidden)");
     }
-    return executionVariants[0]!;
+    const requested = (metadata as Record<string, unknown>).programId;
+    if (typeof requested !== "string" || requested.length === 0) {
+      fail("missing bound metadata.programId (silent fallback to executionVariants[0] is forbidden)");
+    }
+    const hit = variantById.get(requested);
+    if (!hit) {
+      fail(`unknown bound claim programId '${requested}'`);
+    }
+    return hit;
   }
 
   function evaluateTarget(variant: CompiledClaimExecutionVariant, env: Record<string, unknown>): string {
@@ -430,6 +366,7 @@ export function compileSelectorNativeClaimFamily(
       },
       pricing: {
         refreshPolicy: primaryRefreshPolicy,
+        programIds: Object.freeze(executionVariants.map((v) => v.id)),
         buildRequests({ target, tokenOut, sideKey, metadata, source }) {
           const variant = selectVariant(metadata);
           return variant.pricingFlow.start({
@@ -439,6 +376,37 @@ export function compileSelectorNativeClaimFamily(
             metadata: metadata ?? {},
             source,
           }).requests;
+        },
+        decodeSurplusDetail({ target, tokenOut, sideKey, metadata, source, results }): {
+          readonly surplus: bigint;
+          readonly deficit: boolean;
+        } {
+          const variant = selectVariant(metadata);
+          const out = variant.pricingFlow.complete(
+            {
+              target: getAddress(target).toLowerCase(),
+              tokenOut: getAddress(tokenOut).toLowerCase(),
+              sideKey,
+              metadata: metadata ?? {},
+              source,
+            },
+            results,
+            [],
+          ).decode();
+          const surplus =
+            typeof out === "bigint"
+              ? out
+              : out && typeof out === "object"
+                ? (out as { readonly surplus?: unknown }).surplus
+                : undefined;
+          if (typeof surplus !== "bigint" || surplus < 0n || surplus > UINT256_MAX) {
+            fail("pricing flow did not decode a valid uint256 surplus");
+          }
+          const deficit =
+            out && typeof out === "object" && typeof (out as { readonly deficit?: unknown }).deficit === "boolean"
+              ? Boolean((out as { readonly deficit?: boolean }).deficit)
+              : false;
+          return Object.freeze({ surplus, deficit });
         },
         decodeSurplus({ target, tokenOut, sideKey, metadata, source, results }): bigint {
           const variant = selectVariant(metadata);

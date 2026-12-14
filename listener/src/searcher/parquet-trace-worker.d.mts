@@ -29,3 +29,13 @@ export declare function runCustomJsMapTask(
   task: Record<string, any>,
   workerInit?: Record<string, any>,
 ): Promise<{ batchResult: any }>;
+
+export declare function processClaimTraceRow(
+  row: Record<string, any>,
+  state: Record<string, any>,
+): void;
+
+export declare function runClaimInstancesAndCensusTask(
+  task: Record<string, any>,
+  workerInit?: Record<string, any>,
+): Promise<{ observations: any[]; census: Record<string, any> }>;

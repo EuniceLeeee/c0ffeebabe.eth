@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
 import {existsSync,readFileSync} from 'node:fs';
-import {enabledDiscoveryDefinitions} from './selector-live-conversions.mjs';
+import {enabledClaimDefinitions,enabledDiscoveryDefinitions} from './selector-live-conversions.mjs';
 
-const DECLARATIVE_TYPES = new Set(['eventSwap', 'vaultMintBurn', 'sameTxCreditPair']);
+const DECLARATIVE_TYPES = new Set(['eventSwap', 'vaultMintBurn', 'sameTxCreditPair', 'zeroInOutClaim']);
 
 // Load an optional evidence recipe alongside the enabled Family, not a second
 // protocol registry. Only values declared as selectors/topics enter SQL literals.
-export function familyDiscoveryCatalogFromEntries(definitions, familyDirForSelector){
-  const rules={},creditSelectors=new Set(),methods=new Set(),topics=new Set(),outputs=new Set(),modules={};
+export function familyDiscoveryCatalogFromEntries(definitions, familyDirForSelector, options = {}){
+  const domainFilter = options.domainFilter ?? 'conversion';
+  assert(domainFilter === 'conversion' || domainFilter === 'claim' || domainFilter === 'all', 'invalid discovery domainFilter: ' + String(domainFilter));
+  const rules={},creditSelectors=new Set(),claimSelectors=new Set(),methods=new Set(),topics=new Set(),outputs=new Set(),modules={};
   for(const d of [...definitions].sort((a,b)=>a.selector.localeCompare(b.selector))){
     const id=d.selector;assert.match(id,/^0x[0-9a-f]{8}$/);
     const dir=familyDirForSelector(id);
@@ -15,8 +17,10 @@ export function familyDiscoveryCatalogFromEntries(definitions, familyDirForSelec
     if(!existsSync(path))continue;
     const famDef=JSON.parse(readFileSync(new URL('selector-'+id.slice(2)+'.json',dir),'utf8'));
     assert.equal(famDef.selector,id);
-    if(famDef.domain==='claim')continue;
+    if(domainFilter==='conversion' && famDef.domain==='claim')continue;
+    if(domainFilter==='claim' && famDef.domain!=='claim')continue;
     if(famDef.domain==='credit')creditSelectors.add(id);
+    if(famDef.domain==='claim')claimSelectors.add(id);
     assert(!Object.hasOwn(rules,id),'duplicate discovery owner');
     const rule=JSON.parse(readFileSync(path,'utf8')),s=rule.source;
     assert(s&&typeof s==='object','missing discovery source '+id);
@@ -54,11 +58,29 @@ export function familyDiscoveryCatalogFromEntries(definitions, familyDirForSelec
       assert.match(v,/^0x[0-9a-f]{64}$/);topics.add(v);
     }
   }
-  return {rules,creditSelectors:[...creditSelectors].sort(),methods:[...methods].sort(),topics:[...topics].sort(),outputs:[...outputs].sort(),modules};
+  return {
+    rules,
+    creditSelectors:[...creditSelectors].sort(),
+    claimSelectors:[...claimSelectors].sort(),
+    methods:[...methods].sort(),
+    topics:[...topics].sort(),
+    outputs:[...outputs].sort(),
+    modules,
+  };
 }
-export function familyDiscoveryCatalog(){
+export function familyDiscoveryCatalog(options = {}){
+  const domainFilter = options.domainFilter ?? 'conversion';
+  const defs = domainFilter === 'claim'
+    ? enabledClaimDefinitions()
+    : domainFilter === 'all'
+      ? [...enabledDiscoveryDefinitions(), ...enabledClaimDefinitions()]
+      : enabledDiscoveryDefinitions();
   return familyDiscoveryCatalogFromEntries(
-    enabledDiscoveryDefinitions(),
+    defs,
     id=>new URL('../listener/src/searcher/venues/selector-native/selector-'+id.slice(2)+'-family/',import.meta.url),
+    { domainFilter },
   );
+}
+export function claimDiscoveryCatalog(){
+  return familyDiscoveryCatalog({ domainFilter: 'claim' });
 }

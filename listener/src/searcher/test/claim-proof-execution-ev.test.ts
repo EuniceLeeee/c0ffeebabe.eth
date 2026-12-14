@@ -20,6 +20,7 @@ import type { CanonicalSource } from "../venues/adapter-request-program.js";
 import type { CanonicalEdgeId } from "../venues/blockscan-state-capability.js";
 import { CLAIM_EXIT } from "../templates/path-template.js";
 import { ClaimRegistry } from "../claim/claim-registry.js";
+import { claimInstanceKey } from "../sql-claim-tables.js";
 import { evaluateClaimOpportunities } from "../claim/claim-candidate-source.js";
 import {
   buildClaimExitPlan,
@@ -118,7 +119,7 @@ test("declarative-claim-proof enforces positive surplus, zero side effects, and 
     executor: EXECUTOR,
     recipient: EXECUTOR,
     sideKey: "token0",
-    metadata: { reserveIndex: 0 },
+    metadata: { reserveIndex: 0, programId: "v2-skim" },
   });
   const request = buildDeclarativeClaimProofRequest({
     id: "proof-1",
@@ -343,9 +344,29 @@ test("declarative-claim-proof enforces positive surplus, zero side effects, and 
     target: PAIR,
     tokenOut: TOKEN_X,
     otherTokens: [WETH],
+    metadata: { programId: "v2-skim" },
     quotedSurplus,
   });
   assert.equal(seenTokenBalances, 0);
+
+  // Missing bound metadata.programId must fail closed (no executionVariants[0] fallback)
+  await assert.rejects(
+    runDeclarativeClaimProof({
+      transport: {
+        async simulate() {
+          return { data: "0x", effects: okResult.effects };
+        },
+      },
+      claimSemantics,
+      source: SOURCE,
+      callerAuthority: { executor: EXECUTOR, transactionOrigin: OWNER },
+      target: PAIR,
+      tokenOut: TOKEN_X,
+      otherTokens: [WETH],
+      quotedSurplus,
+    }),
+    /missing bound metadata\.programId/,
+  );
 });
 
 test("CLAIM_EXIT exit-path selection selects 0-hop when flash-loanable and best 1-2 hop otherwise", () => {
@@ -398,13 +419,47 @@ test("CLAIM_EXIT exit-path selection selects 0-hop when flash-loanable and best 
 test("Claim pseudo-leg and runtime-claim-exit-flow compile cleanly and execute in RuntimeAmountProgram", async () => {
   await import("../../adapters/index.js");
   const claimSemantics = loadClaimPlugin();
-  const registry = await ClaimRegistry.build({
-    edges: [{ candidateInstanceKey: "e0", selector: "0x022c0d9f", poolAddress: PAIR, tokenIn: TOKEN_X, tokenOut: WETH }],
-    verifyEagerly: false,
+  const keyX = claimInstanceKey({
+    chainId: 1,
+    selector: "0xbc25cf77",
+    target: PAIR,
+    poolNamespace: null,
+    poolId: null,
+    tokenOut: TOKEN_X,
   });
-  const [instance] = registry.seedVerifiedTarget(registry.targets[0]!.targetKey, [
-    { sideKey: "token0", tokenOut: TOKEN_X, metadata: { reserveIndex: 0 } },
-  ]);
+  const registry = await ClaimRegistry.build({
+    claimInstances: [
+      {
+        claimInstanceKey: keyX,
+        familyId: "selector-native-0xbc25cf77",
+        chainId: 1,
+        selector: "0xbc25cf77",
+        target: PAIR,
+        poolNamespace: null,
+        poolId: null,
+        tokenOut: TOKEN_X,
+        observations: 1,
+        witnesses: [],
+      },
+    ],
+    claimBindings: {
+      [keyX]: {
+        claimInstanceKey: keyX,
+        selector: "0xbc25cf77",
+        target: PAIR,
+        tokenOut: TOKEN_X,
+        programKey: "parameters:" + "a".repeat(64),
+        programId: "v2-skim",
+        programHash: "b".repeat(64),
+        sideKey: "token0",
+        otherTokens: [WETH],
+        metadata: { reserveIndex: 0, programId: "v2-skim" },
+        actionGroupKey: `v2-skim:${PAIR}`,
+        anchorBlockHash: SOURCE.hash,
+      },
+    },
+  });
+  const [instance] = registry.getVerifiedInstances();
 
   const fakeSwapProg = ethers.hexlify(
     new Uint8Array([
@@ -526,13 +581,47 @@ test("Claim pseudo-leg and runtime-claim-exit-flow compile cleanly and execute i
 
 test("ClaimCandidateSource records dry-run submissions and compares bribe modes by net EV", async () => {
   await import("../../adapters/index.js");
-  const registry = await ClaimRegistry.build({
-    edges: [{ candidateInstanceKey: "e0", selector: "0x022c0d9f", poolAddress: PAIR, tokenIn: USDC, tokenOut: WETH }],
-    verifyEagerly: false,
+  const keyUsdc = claimInstanceKey({
+    chainId: 1,
+    selector: "0xbc25cf77",
+    target: PAIR,
+    poolNamespace: null,
+    poolId: null,
+    tokenOut: USDC,
   });
-  const [usdcInst] = registry.seedVerifiedTarget(registry.targets[0]!.targetKey, [
-    { sideKey: "token0", tokenOut: USDC, metadata: { reserveIndex: 0 } },
-  ]);
+  const registry = await ClaimRegistry.build({
+    claimInstances: [
+      {
+        claimInstanceKey: keyUsdc,
+        familyId: "selector-native-0xbc25cf77",
+        chainId: 1,
+        selector: "0xbc25cf77",
+        target: PAIR,
+        poolNamespace: null,
+        poolId: null,
+        tokenOut: USDC,
+        observations: 1,
+        witnesses: [],
+      },
+    ],
+    claimBindings: {
+      [keyUsdc]: {
+        claimInstanceKey: keyUsdc,
+        selector: "0xbc25cf77",
+        target: PAIR,
+        tokenOut: USDC,
+        programKey: "parameters:" + "a".repeat(64),
+        programId: "v2-skim",
+        programHash: "b".repeat(64),
+        sideKey: "token0",
+        otherTokens: [WETH],
+        metadata: { reserveIndex: 0, programId: "v2-skim" },
+        actionGroupKey: `v2-skim:${PAIR}`,
+        anchorBlockHash: SOURCE.hash,
+      },
+    },
+  });
+  const [usdcInst] = registry.getVerifiedInstances();
 
   const screen = new Map<string, ResolvedBlockScanQuote>([
     // Exit USDC -> WETH yields 0.005 ETH after swap fee while 0-hop USDC yields 0.006 ETH ($12 at $2000/ETH)

@@ -53,6 +53,11 @@ export const PRODUCTION_SQL_RUNTIME_INPUT_FILES = Object.freeze([
   "sql-live-input.json",
 ]);
 
+export const PRODUCTION_SQL_CLAIM_RUNTIME_INPUT_FILES = Object.freeze([
+  "claim-instances.ndjson.gz",
+  "claim-manifest.json",
+]);
+
 /**
  * Single canonical BlockScan & StartupBatchProbe pipeline configuration shared across:
  *   1. Sealed live startup releases (/opt/mev-cloud/manual-live/current/sql-live-policy.mjs)

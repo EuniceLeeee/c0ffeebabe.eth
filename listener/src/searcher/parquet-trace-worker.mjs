@@ -13,6 +13,8 @@ import {
   createLightweightTxFlowIndex,
   createPhysicalTxContext,
   filterPhysicallyValidDiscoveredEdges,
+  inspectPhysicalClaimFrame,
+  verifyDiscoveredClaimPhysical0In1OutWithDetail,
 } from "./live-conversion-physics.mjs";
 
 const sha256Hex = (s) => createHash("sha256").update(s).digest("hex");
@@ -1474,12 +1476,303 @@ export async function runTouchBindingsLeafWritesTask(task, workerInit = {}) {
   return { leafWrites };
 }
 
+/**
+ * Process a single Parquet tx row for Claim discovery + census using the exact same
+ * central `.mjs` discovery engine (`traceFlowsFn`) and `live-conversion-physics.mjs`
+ * frame ledger as Swap/Protocol/Credit, filtered to `claimSelectors`.
+ */
+export function processClaimTraceRow(row, state) {
+  if (!row || !Array.isArray(row.frames)) return;
+  const {
+    traceFlowsFn,
+    selectorSet,
+    allowedTopicSet,
+    censusAcc,
+    obsAcc,
+  } = state;
+
+  const blockNumber = Number(row.blockNumber ?? row.block_number);
+  const blockHash = String(row.blockHash ?? row.block_hash ?? "").toLowerCase();
+  const txHash = String(row.txHash ?? row.tx_hash ?? "").toLowerCase();
+  const transactionIndex = Number(row.transactionIndex ?? row.transaction_index ?? 0);
+  const frames = row.frames;
+  const logs = Array.isArray(row.logs) ? row.logs : [];
+
+  for (let i = 1; i < logs.length; i++) {
+    if (logs[i].idx < logs[i - 1].idx) {
+      logs.sort((a, b) => a.idx - b.idx);
+      break;
+    }
+  }
+
+  let discoveryLogs = logs;
+  if (allowedTopicSet !== null) {
+    let hasExtraTopic = false;
+    for (let i = 0; i < logs.length; i++) {
+      const t0 = logs[i].topics?.[0];
+      if (typeof t0 === "string" && !allowedTopicSet.has(t0.toLowerCase())) {
+        hasExtraTopic = true;
+        break;
+      }
+    }
+    if (hasExtraTopic) {
+      discoveryLogs = logs.map((l) => {
+        const t0 = l.topics?.[0];
+        if (typeof t0 === "string" && !allowedTopicSet.has(t0.toLowerCase())) {
+          return { idx: l.idx, emitter: l.emitter, topics: [], data: null };
+        }
+        return l;
+      });
+    }
+  }
+
+  const rawDiscovered = traceFlowsFn(frames, discoveryLogs) || [];
+  let txPhysicalCtx = null;
+  const getTxPhysicalCtx = () => {
+    if (txPhysicalCtx === null) {
+      txPhysicalCtx = createPhysicalTxContext(frames, logs);
+    }
+    return txPhysicalCtx;
+  };
+
+  // Validate discovered Claim observations against 0-in-1-out net of prepaidIn.
+  const discoveredByCall = new Map();
+  const addrRe = /^0x[0-9a-f]{40}$/;
+  for (let i = 0; i < rawDiscovered.length; i++) {
+    const d = rawDiscovered[i];
+    if (!d || typeof d.selector !== "string") continue;
+    const sel = d.selector.toLowerCase();
+    if (!selectorSet.has(sel)) continue;
+    const fullCtx = getTxPhysicalCtx();
+    const checked = verifyDiscoveredClaimPhysical0In1OutWithDetail(d, fullCtx);
+    if (checked.error !== null) continue;
+    const callPath = typeof d.callPath === "string" ? d.callPath : "";
+    const target = String(d.poolAddress ?? d.selectorTarget ?? "").toLowerCase();
+    const tokenOut = String(d.tokenOut ?? "").toLowerCase();
+    if (!addrRe.test(target) || target === ZERO_ADDR_LOWER || !addrRe.test(tokenOut)) continue;
+    const key = `${sel}\0${callPath}`;
+    let tokenSet = discoveredByCall.get(key);
+    if (!tokenSet) {
+      tokenSet = new Set();
+      discoveredByCall.set(key, tokenSet);
+    }
+    tokenSet.add(tokenOut);
+
+    const frameNode = fullCtx.byPath?.get(callPath);
+    const calldata =
+      typeof d.calldata === "string" && d.calldata.length >= 10
+        ? d.calldata.toLowerCase()
+        : typeof frameNode?.input === "string"
+          ? frameNode.input.toLowerCase()
+          : sel;
+    const recipient =
+      typeof d.recipient === "string" && addrRe.test(d.recipient.toLowerCase())
+        ? d.recipient.toLowerCase()
+        : typeof frameNode?.sender === "string" && addrRe.test(frameNode.sender.toLowerCase())
+          ? frameNode.sender.toLowerCase()
+          : target;
+
+    const obsKey = `1:${blockHash}:${txHash}:${callPath}:${tokenOut}`;
+    if (!obsAcc.has(obsKey)) {
+      obsAcc.set(obsKey, {
+        chainId: 1,
+        selector: sel,
+        target,
+        poolNamespace: d.poolNamespace ?? null,
+        poolId: d.poolId ?? null,
+        tokenOut,
+        blockNumber,
+        blockHash,
+        txHash,
+        transactionIndex,
+        traceAddress: callPath,
+        calldata,
+        recipient,
+        amountOutRaw: String(checked.outflow),
+        netClaimRaw: String(checked.netClaim),
+        prepaidInRaw: String(checked.prepaidIn),
+      });
+    }
+  }
+
+  // Build committed selector calls for tx-level and full-call-level census.
+  const badPrefixes = [];
+  for (let i = 0; i < frames.length; i++) {
+    const a = frames[i];
+    if (a.path !== "" && (!a.ok || a.kind === "staticcall")) {
+      badPrefixes.push(a.path + ",");
+    }
+  }
+  const perTxBySel = new Map();
+  for (let i = 0; i < frames.length; i++) {
+    const f = frames[i];
+    if (f.kind !== "call" || !f.ok || typeof f.target !== "string" || !addrRe.test(f.target.toLowerCase())) {
+      continue;
+    }
+    const sig = typeof f.input === "string" ? f.input.slice(0, 10).toLowerCase() : "";
+    if (!selectorSet.has(sig)) continue;
+    const fPath = f.path ?? "";
+    let revertedOrStaticAncestor = false;
+    if (fPath !== "") {
+      for (let j = 0; j < badPrefixes.length; j++) {
+        if (fPath.startsWith(badPrefixes[j])) {
+          revertedOrStaticAncestor = true;
+          break;
+        }
+      }
+    }
+    if (revertedOrStaticAncestor) continue;
+    let list = perTxBySel.get(sig);
+    if (!list) {
+      list = [];
+      perTxBySel.set(sig, list);
+    }
+    list.push({ path: fPath, target: f.target.toLowerCase() });
+  }
+
+  if (perTxBySel.size === 0) return;
+  const fullCtx = getTxPhysicalCtx();
+
+  for (const [sig, calls] of perTxBySel.entries()) {
+    const cEntry = censusAcc.get(sig);
+    if (!cEntry) continue;
+    let txAnyDiscovered = false;
+    let txDiscoveredEdges = 0;
+    let txFullyCoveredCalls = 0;
+    let txExcludedCalls = 0;
+
+    for (let i = 0; i < calls.length; i++) {
+      const c = calls[i];
+      const discoveredTokens = discoveredByCall.get(`${sig}\0${c.path}`);
+      const discCount = discoveredTokens ? discoveredTokens.size : 0;
+      const inspected = inspectPhysicalClaimFrame({ path: c.path }, fullCtx);
+
+      if (discCount > 0) {
+        txAnyDiscovered = true;
+        txDiscoveredEdges += discCount;
+        // Full call coverage requires discovering ALL positive netClaim outputs of this call
+        // (e.g. both token0 and token1 on a dual-side skim).
+        const allOutputsCovered =
+          inspected.status === "claim" &&
+          inspected.claims.length > 0 &&
+          inspected.claims.every((cl) => discoveredTokens.has(cl.tokenOut));
+        if (allOutputsCovered) {
+          txFullyCoveredCalls += 1;
+        } else {
+          cEntry.uncoveredByTarget.set(c.target, (cEntry.uncoveredByTarget.get(c.target) ?? 0) + 1);
+        }
+      } else {
+        cEntry.rawUncoveredByTarget.set(c.target, (cEntry.rawUncoveredByTarget.get(c.target) ?? 0) + 1);
+        const { reason } = classifyPhysicalNonConversionFrameWithFlow(
+          { path: c.path, selector: sig },
+          fullCtx,
+          { claimSelectors: selectorSet },
+        );
+        if (reason !== null) {
+          txExcludedCalls += 1;
+          cEntry.classifiedExcludedCallCount += 1;
+          cEntry.classifiedExcludedByReason[reason] =
+            (cEntry.classifiedExcludedByReason[reason] ?? 0) + 1;
+        } else {
+          cEntry.uncoveredByTarget.set(c.target, (cEntry.uncoveredByTarget.get(c.target) ?? 0) + 1);
+        }
+      }
+    }
+
+    cEntry.selectorTxCount += 1;
+    cEntry.selectorCallCount += calls.length;
+    cEntry.preDedupDiscoveredCallCount += txDiscoveredEdges;
+
+    if (txAnyDiscovered) {
+      cEntry.coveredTxCount += 1;
+      if (txFullyCoveredCalls === calls.length) {
+        cEntry.rawFullyCoveredTxCount += 1;
+      }
+      if (txFullyCoveredCalls + txExcludedCalls === calls.length) {
+        cEntry.fullyCoveredTxCount += 1;
+      }
+    } else if (txExcludedCalls === calls.length) {
+      // Exclude a tx ONLY when EVERY relevant claim call frame in the tx is objectively excluded.
+      cEntry.classifiedExcludedTxCount += 1;
+    }
+  }
+}
+
+export async function runClaimInstancesAndCensusTask(task, workerInit = {}) {
+  const {
+    duckdbSql,
+    duckdbSqls,
+    selectors = [],
+    uncoveredLimit = 200,
+    allowedDiscoveryTopics = workerInit.allowedDiscoveryTopics,
+  } = task;
+  const duckdbBin = task.duckdbBin || workerInit.duckdbBin || defaultDuckdbBin;
+  const rawUdfBody = task.udfBody ?? workerInit.udfBody;
+  const traceFlowsFn = resolveTraceFlowsFn(rawUdfBody);
+  const sortedSelectors = [...new Set(selectors.map((s) => String(s).toLowerCase()))].sort();
+  const selectorSet = new Set(sortedSelectors);
+  const allowedTopicSet =
+    Array.isArray(allowedDiscoveryTopics) && allowedDiscoveryTopics.length > 0
+      ? new Set(allowedDiscoveryTopics.map((t) => String(t).toLowerCase()))
+      : null;
+
+  const censusAcc = new Map();
+  for (const s of sortedSelectors) {
+    censusAcc.set(s, {
+      selectorTxCount: 0,
+      coveredTxCount: 0,
+      rawFullyCoveredTxCount: 0,
+      fullyCoveredTxCount: 0,
+      classifiedExcludedTxCount: 0,
+      selectorCallCount: 0,
+      preDedupDiscoveredCallCount: 0,
+      classifiedExcludedCallCount: 0,
+      classifiedExcludedByReason: {},
+      uncoveredByTarget: new Map(),
+      rawUncoveredByTarget: new Map(),
+    });
+  }
+  const obsAcc = new Map();
+  const state = { traceFlowsFn, selectorSet, allowedTopicSet, censusAcc, obsAcc };
+
+  const sqlList = Array.isArray(duckdbSqls) && duckdbSqls.length > 0 ? duckdbSqls : [duckdbSql];
+  for (const sqlItem of sqlList) {
+    if (typeof sqlItem !== "string" || !sqlItem.trim()) continue;
+    await streamDuckDbJsonLines(duckdbBin, sqlItem, (row) => processClaimTraceRow(row, state));
+  }
+
+  const census = {};
+  for (const [sel, e] of censusAcc.entries()) {
+    census[sel] = {
+      censusSchemaVersion: 2,
+      selectorTxCount: e.selectorTxCount,
+      coveredTxCount: e.coveredTxCount,
+      rawFullyCoveredTxCount: e.rawFullyCoveredTxCount,
+      fullyCoveredTxCount: e.fullyCoveredTxCount,
+      classifiedExcludedTxCount: e.classifiedExcludedTxCount,
+      selectorCallCount: e.selectorCallCount,
+      preDedupDiscoveredCallCount: e.preDedupDiscoveredCallCount,
+      classifiedExcludedCallCount: e.classifiedExcludedCallCount,
+      classifiedExcludedByReason: e.classifiedExcludedByReason,
+      uncoveredTargets: topUncoveredFromMap(e.uncoveredByTarget, uncoveredLimit),
+      rawUncoveredTargets: topUncoveredFromMap(e.rawUncoveredByTarget, uncoveredLimit),
+    };
+  }
+  return {
+    observations: [...obsAcc.values()],
+    census,
+  };
+}
+
 export async function dispatchWorkerTask(msg, workerInit = {}) {
   if (msg.mode === "edges_and_census" || msg.mode === "census_only") {
     return runEdgesAndCensusTask(
       { ...msg, censusOnly: msg.mode === "census_only" },
       workerInit,
     );
+  }
+  if (msg.mode === "claim_instances_and_census") {
+    return runClaimInstancesAndCensusTask(msg, workerInit);
   }
   if (msg.mode === "funding") {
     return runFundingTask(msg, workerInit);

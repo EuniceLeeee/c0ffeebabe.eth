@@ -1,7 +1,7 @@
 import {receiptCallOwners,possibleReceiptOwners} from './selector-direct-f3/receipt-call-owners.mjs';
 import * as hex from './selector-discovery/hex.mjs';
 import {matchSettlement} from './selector-discovery/settlement.mjs';
-import {runEventSwap,runVaultMintBurn,runSameTxCreditPair} from './selector-discovery/engines.mjs';
+import {runEventSwap,runVaultMintBurn,runSameTxCreditPair,runZeroInOutClaim} from './selector-discovery/engines.mjs';
 
 const addr = hex.ADDR_RE;
 const entry = (rules, method) => (Object.hasOwn(rules, method) ? rules[method] : undefined);
@@ -192,6 +192,7 @@ export function discoverFamilyEventEdges(frames, logs, rules, modules = {}) {
     if (rule.type === 'eventSwap') method = runEventSwap;
     else if (rule.type === 'vaultMintBurn') method = runVaultMintBurn;
     else if (rule.type === 'sameTxCreditPair') method = runSameTxCreditPair;
+    else if (rule.type === 'zeroInOutClaim') method = runZeroInOutClaim;
     else if (rule.type === 'familyModule') method = entry(modules, n.selector);
     else throw Error('invalid Family discovery type');
     if (!method) throw Error('missing Family discovery handler');
@@ -200,7 +201,7 @@ export function discoverFamilyEventEdges(frames, logs, rules, modules = {}) {
     const list = Array.isArray(out) ? out : [out];
     for (const row of list) {
       if (!row) continue;
-      const ids = row.receiptIndices.split(',');
+      const ids = row.receiptIndices ? row.receiptIndices.split(',') : [];
       // A transfer straight from venue A to venue B may be A's output and
       // B's prepaid input; neither two inputs nor two outputs may own it.
       const { receiptRoles, ...clean } = row;
@@ -225,5 +226,5 @@ export function discoverFamilyEventEdges(frames, logs, rules, modules = {}) {
       rows.push(clean);
     }
   }
-  return rows.filter(row => row.receiptIndices.split(',').every(i => isValidReceiptClaimSet(seen.get(i))));
+  return rows.filter(row => !row.receiptIndices || row.receiptIndices.split(',').every(i => isValidReceiptClaimSet(seen.get(i))));
 }

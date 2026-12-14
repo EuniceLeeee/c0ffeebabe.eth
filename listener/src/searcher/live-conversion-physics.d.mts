@@ -147,12 +147,46 @@ export declare function classifyPhysicalNonConversionFrame(
   options?: PhysicalExclusionOptions,
 ): PhysicalNonConversionReason | null;
 
-export declare function classifyPhysicalNonConversionFrameWithFlow(
+export interface PhysicalClaimOutput {
+  readonly tokenOut: string;
+  readonly outflow: bigint;
+  readonly prepaidIn: bigint;
+  readonly netClaim: bigint;
+}
+
+export interface PhysicalClaimInspection {
+  readonly status: "claim" | "excluded" | "ambiguous";
+  readonly reason?: string;
+  readonly claims: readonly PhysicalClaimOutput[];
+  readonly totalPrepaidIn: bigint;
+}
+
+export declare function inspectPhysicalClaimFrame(
   frame: Pick<ParityTraceFrame, "path">,
   ctx: PhysicalTxContext,
-  options?: PhysicalExclusionOptions,
+): PhysicalClaimInspection;
+
+export declare function verifyDiscoveredClaimPhysical0In1OutWithDetail(
+  edge: Record<string, unknown>,
+  ctxOrIndex?: PhysicalTxContext | LightweightTxFlowIndex | null,
 ): {
-  readonly reason: PhysicalNonConversionReason | null;
+  readonly error: string | null;
+  readonly outflow: bigint;
+  readonly prepaidIn: bigint;
+  readonly netClaim: bigint;
+};
+
+export declare function verifyDiscoveredClaimPhysical0In1Out(
+  edge: Record<string, unknown>,
+  ctxOrIndex?: PhysicalTxContext | LightweightTxFlowIndex | null,
+): string | null;
+
+export declare function classifyPhysicalNonConversionFrameWithFlow(
+  frame: Pick<ParityTraceFrame, "path"> & { readonly selector?: string },
+  ctx: PhysicalTxContext,
+  options?: PhysicalExclusionOptions & { readonly claimSelectors?: ReadonlySet<string> },
+): {
+  readonly reason: PhysicalNonConversionReason | string | null;
   readonly flow: { readonly assetIn: string; readonly assetOut: string } | null;
 };
 

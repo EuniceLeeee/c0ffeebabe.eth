@@ -2,6 +2,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { VICTIM_FIXTURES, assertVictimFixturesAreNotArbs } from "../fixtures/victims.js";
 import { FROZEN_LEGACY_SINGLE_FILE_FAMILY_DIRS } from "../build-declarative-production.js";
+import { liveContinuationFiles } from "../blockscan-live-continuation.js";
 
 const LISTENER_SRC_ROOT = resolve("src");
 const SEARCHER_ROOT = resolve("src/searcher");
@@ -621,8 +622,10 @@ function checkAuthoringAndClaimBypassBoundary(failures: string[]): void {
         );
       } else {
         const edgeDisc = JSON.parse(readFileSync(join(famDir, "edge-discovery.json"), "utf8")) as { readonly type?: unknown };
-        if (edgeDisc.type !== "claimTargetSource") {
-          failures.push(`[authoring-boundary] ${entry.name}: claim edge-discovery.json must declare type='claimTargetSource'`);
+        if (edgeDisc.type !== "zeroInOutClaim" && edgeDisc.type !== "familyModule") {
+          failures.push(
+            `[authoring-boundary] ${entry.name}: claim edge-discovery.json must declare type='zeroInOutClaim' or 'familyModule'`,
+          );
         }
       }
       continue;
@@ -667,6 +670,31 @@ function main(): void {
   checkProjectWideBigQueryBanGate(failures);
   checkLegacyBackrunRemovalBoundary(failures);
   checkAuthoringAndClaimBypassBoundary(failures);
+
+  // Swap L0 pricing-kernel isolation: no file hashed into liveContinuationFiles()
+  // may import Claim runtime, Claim venue, or Claim table modules.
+  const srcRoot = resolve("src");
+  const FORBIDDEN_CLAIM_IN_L0_RE =
+    /from\s+["'][^"']*(?:\/claim\/|selector-native-claim|declarative-claim-proof|sql-claim-tables)(?:\.js|\.ts)?["']/;
+  for (const [relFile] of liveContinuationFiles(srcRoot)) {
+    const absFile = resolve(srcRoot, relFile);
+    if (!existsSync(absFile)) continue;
+    if (
+      relFile === "searcher/venues/selector-native-claim.ts" ||
+      relFile === "searcher/venues/declarative-claim-proof.ts" ||
+      relFile.startsWith("searcher/claim/")
+    ) {
+      failures.push(`[claim-l0-isolation] ${relFile} must not be included in Swap L0 liveContinuationFiles()`);
+      continue;
+    }
+    const content = readFileSync(absFile, "utf8");
+    // selector-family-module.ts dispatches all selector domains by design; check all other L0 pricing kernel files.
+    if (relFile !== "searcher/venues/selector-family-module.ts" && FORBIDDEN_CLAIM_IN_L0_RE.test(content)) {
+      failures.push(
+        `[claim-l0-isolation] L0 pricing kernel file ${relFile} must not import Claim modules`,
+      );
+    }
+  }
 
   for (const file of walk(SEARCHER_ROOT)) {
     const rel = relative(process.cwd(), file);

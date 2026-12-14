@@ -12,6 +12,8 @@ import type { ClaimInstance, ClaimRegistry } from "./claim-registry.js";
 const DEFAULT_MAX_BATCH_CALLS = 250;
 const CLAIM_READ_SENDER = "0x0000000000000000000000000000000000000001";
 const CLAIM_READ_GAS = "0x493e0";
+/** Unextractable dust threshold (verified on Mainnet block 26605534 eETH: 1 wei rounds to 0 shares). */
+export const CLAIM_MIN_EXTRACTABLE_SURPLUS_WEI = 2n;
 
 export interface ClaimQuote {
   readonly instance: ClaimInstance;
@@ -23,6 +25,8 @@ export interface ClaimSurplusSnapshot {
   readonly source: CanonicalSource;
   readonly quotes: readonly ClaimQuote[];
   readonly claimByToken: ReadonlyMap<string, readonly ClaimQuote[]>;
+  readonly quotesByActionGroup: ReadonlyMap<string, readonly ClaimQuote[]>;
+  readonly skippedDeficitGroups: readonly string[];
   readonly instancesRead: number;
   readonly batchedCallsCount: number;
 }
@@ -42,6 +46,7 @@ export type ClaimSurplusBatchTransport = (input: {
 
 export interface ReadClaimSurplusOptions {
   readonly source: CanonicalSource;
+  readonly registry?: ClaimRegistry;
   readonly prefixCalls?: readonly EthSimulateV1PrefixCall[];
   readonly transport?: ClaimSurplusBatchTransport;
   readonly rpcUrl?: string;
@@ -51,6 +56,7 @@ export interface ReadClaimSurplusOptions {
     readonly baseFeePerGas?: string;
   };
   readonly maxBatchCalls?: number;
+  readonly minExtractableSurplusWei?: bigint;
   readonly signal?: AbortSignal;
   readonly timeoutMs?: number;
 }
@@ -165,10 +171,25 @@ export async function readClaimSurplus(
       source: options.source,
       quotes: Object.freeze([]),
       claimByToken: new Map(),
+      quotesByActionGroup: new Map(),
+      skippedDeficitGroups: Object.freeze([]),
       instancesRead: 0,
       batchedCallsCount: 0,
     });
   }
+
+  // Expand dirty instances to include all siblings in each touched `actionGroupKey` so
+  // multi-side groups (e.g. V2 pair token0/token1) check deficit on BOTH sides atomically.
+  const expandedByKey = new Map<string, ClaimInstance>();
+  for (const inst of instances) {
+    expandedByKey.set(inst.instanceId, inst);
+    if (options.registry) {
+      for (const sib of options.registry.getInstancesForActionGroup(inst.actionGroupKey)) {
+        expandedByKey.set(sib.instanceId, sib);
+      }
+    }
+  }
+  const expandedInstances = [...expandedByKey.values()];
 
   const transport =
     options.transport ??
@@ -188,7 +209,7 @@ export async function readClaimSurplus(
   const dedupCalls: { id: string; to: string; data: string }[] = [];
   const callIndexByKey = new Map<string, number>();
 
-  for (const instance of instances) {
+  for (const instance of expandedInstances) {
     const requests = instance.claim.pricing.buildRequests({
       target: instance.target,
       tokenOut: instance.tokenOut,
@@ -230,8 +251,9 @@ export async function readClaimSurplus(
     throw new Error("claim surplus transport returned mismatched result count");
   }
 
-  const quotes: ClaimQuote[] = [];
-  const byToken = new Map<string, ClaimQuote[]>();
+  const minSurplus = options.minExtractableSurplusWei ?? CLAIM_MIN_EXTRACTABLE_SURPLUS_WEI;
+  const deficitGroups = new Set<string>();
+  const rawQuotes: ClaimQuote[] = [];
 
   for (const { instance, requests, dedupIndexes } of perInstanceRequests) {
     const mappedResults: AdapterRequestResult[] = [];
@@ -254,7 +276,7 @@ export async function readClaimSurplus(
     }
     if (staleOrInvalid) continue;
     try {
-      const amount = instance.claim.pricing.decodeSurplus({
+      const detail = instance.claim.pricing.decodeSurplusDetail({
         target: instance.target,
         tokenOut: instance.tokenOut,
         sideKey: instance.sideKey,
@@ -262,21 +284,39 @@ export async function readClaimSurplus(
         source: options.source,
         results: mappedResults,
       });
-      if (amount > 0n) {
-        const quote = Object.freeze({
-          instance,
-          amount,
-          source: options.source,
-        });
-        quotes.push(quote);
-        const tokenLower = instance.tokenOut.toLowerCase();
-        const list = byToken.get(tokenLower);
-        if (list) list.push(quote);
-        else byToken.set(tokenLower, [quote]);
+      if (detail.deficit) {
+        deficitGroups.add(instance.actionGroupKey);
+        continue;
+      }
+      // Ignore unextractable <= 1 wei dust (e.g. share-scaled rebase token rounding to 0 shares).
+      if (detail.surplus >= minSurplus) {
+        rawQuotes.push(
+          Object.freeze({
+            instance,
+            amount: detail.surplus,
+            source: options.source,
+          }),
+        );
       }
     } catch {
-      // Partial token/pair RPC failures (e.g. fee/non-standard revert on one pair) isolate cleanly.
+      // Partial token/pair RPC failures isolate cleanly without crashing sibling targets.
     }
+  }
+
+  // Drop every quote whose atomic actionGroupKey has any side in deficit (balance < reserve).
+  const quotes: ClaimQuote[] = [];
+  const byToken = new Map<string, ClaimQuote[]>();
+  const byGroup = new Map<string, ClaimQuote[]>();
+  for (const quote of rawQuotes) {
+    if (deficitGroups.has(quote.instance.actionGroupKey)) continue;
+    quotes.push(quote);
+    const tokenLower = quote.instance.tokenOut.toLowerCase();
+    const tList = byToken.get(tokenLower);
+    if (tList) tList.push(quote);
+    else byToken.set(tokenLower, [quote]);
+    const gList = byGroup.get(quote.instance.actionGroupKey);
+    if (gList) gList.push(quote);
+    else byGroup.set(quote.instance.actionGroupKey, [quote]);
   }
 
   quotes.sort((a, b) => (a.amount === b.amount ? a.instance.instanceId.localeCompare(b.instance.instanceId) : a.amount > b.amount ? -1 : 1));
@@ -285,12 +325,19 @@ export async function readClaimSurplus(
     list.sort((a, b) => (a.amount === b.amount ? a.instance.instanceId.localeCompare(b.instance.instanceId) : a.amount > b.amount ? -1 : 1));
     frozenByToken.set(token, Object.freeze(list));
   }
+  const frozenByGroup = new Map<string, readonly ClaimQuote[]>();
+  for (const [groupKey, list] of byGroup) {
+    list.sort((a, b) => (a.amount === b.amount ? a.instance.instanceId.localeCompare(b.instance.instanceId) : a.amount > b.amount ? -1 : 1));
+    frozenByGroup.set(groupKey, Object.freeze(list));
+  }
 
   return Object.freeze({
     source: options.source,
     quotes: Object.freeze(quotes),
     claimByToken: frozenByToken,
-    instancesRead: instances.length,
+    quotesByActionGroup: frozenByGroup,
+    skippedDeficitGroups: Object.freeze([...deficitGroups].sort()),
+    instancesRead: expandedInstances.length,
     batchedCallsCount: dedupCalls.length,
   });
 }

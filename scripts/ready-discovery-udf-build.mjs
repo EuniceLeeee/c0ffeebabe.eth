@@ -86,7 +86,7 @@ export function declarativeBinding(root, sourceRoot) {
     .filter(file => { const format = json(file).format; return format === undefined || format === 'selector-family/v2'; });
   assert.equal(definitions.length, 1, 'Missing/ambiguous selector-native definition');
   const definition = definitions[0], document = json(definition);
-  const funding = document.domain === 'funding', credit = document.domain === 'credit';
+  const funding = document.domain === 'funding', credit = document.domain === 'credit', claim = document.domain === 'claim';
   assert.match(document.selector, /^0x[0-9a-fA-F]{8}$/, 'Invalid selector-native interface');
   assert(typeof document.signature === 'string', 'Missing selector-native ABI');
   assert(new RegExp('^execution:' + document.selector.toLowerCase() + ':abi-[0-9a-f]{64}$').test(root.familyId),
@@ -126,7 +126,7 @@ export function declarativeBinding(root, sourceRoot) {
     if (count) { assert.equal(count,1,'Ambiguous native compiler invocation'); matches.push({path,sha256:sha(content)}); }
   }
   assert.equal(matches.length,1,'Missing/ambiguous native production binding');
-  return {definition,children:[],production:matches[0],selectorNative:true,funding,credit};
+  return {definition,children:[],production:matches[0],selectorNative:true,funding,credit,claim};
 }
 
 function sourceExtractor(path, extracts) {
@@ -183,8 +183,20 @@ export async function buildDiscoveryUdf(options) {
   for(const [i,root] of inventory.roots.entries()) {
     const binding = declarativeBinding(root, inventory.sourceRoot);
     root.declarative = binding;
-    const factory = binding.funding ? 'compileSelectorNativeFundingDiscovery' : binding.credit ? 'compileSelectorNativeCreditDiscovery' : 'compileSelectorNativeDiscovery';
-    const file = binding.funding ? 'selector-native-funding-definition.ts' : binding.credit ? 'selector-native-credit-definition.ts' : 'selector-native-discovery.ts';
+    const factory = binding.funding
+      ? 'compileSelectorNativeFundingDiscovery'
+      : binding.credit
+        ? 'compileSelectorNativeCreditDiscovery'
+        : binding.claim
+          ? 'compileSelectorNativeClaimDiscovery'
+          : 'compileSelectorNativeDiscovery';
+    const file = binding.funding
+      ? 'selector-native-funding-definition.ts'
+      : binding.credit
+        ? 'selector-native-credit-definition.ts'
+        : binding.claim
+          ? 'selector-native-claim-discovery.ts'
+          : 'selector-native-discovery.ts';
     imports.push(`import {${factory} as compile${i}} from ${JSON.stringify(join(src,'venues',file))};`);
     imports.push(`import definition${i} from ${JSON.stringify(binding.definition)};`);
     tuples.push(`{plugin:compile${i}(definition${i})}`);

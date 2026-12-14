@@ -17,7 +17,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createServer as createNetServer } from "node:net";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { deserialize } from "node:v8";
@@ -78,6 +78,7 @@ import {
   ACCEPTANCE_GATE1_MIN_DISCOVERY_PCT,
   ACCEPTANCE_GATE2_MIN_QUOTED_PCT,
   ACCEPTANCE_REFRESH_INTERVAL_BLOCKS,
+  CLAIM_ACCEPTANCE_SCHEMA_VERSION,
   PRICING_HASH_SCHEMA_VERSION,
   computeIndependentProgramHash,
   DEFAULT_PROTOCOL_ACCEPTANCE_ROOT,
@@ -87,11 +88,33 @@ import {
   writeAcceptanceReceiptAtomic,
   type AcceptanceLayout,
   type AdaptedSelectorFamilyInfo,
+  type ClaimBindingsReceiptEntry,
+  type ClaimTouchBindingsReceiptEntry,
   type FamilyAcceptanceRecord,
   type ProgramAcceptanceRecord,
   type ProtocolAcceptanceReceipt,
   type TouchBindingsReceiptEntry,
 } from "../protocol-acceptance-receipt.js";
+import {
+  loadSqlClaimInstances,
+  type ClaimBindingEntry,
+  type ClaimInstanceRow,
+  type ClaimManifestDocument,
+  type ClaimTouchBindingRow,
+} from "../sql-claim-tables.js";
+import {
+  createJsonRpcClaimGate2Transport,
+  createJsonRpcClaimGate3Replayer,
+  runClaimFourGateAcceptance,
+  sealClaimAcceptanceTablesSync,
+  type ClaimGate2Transport,
+  type ClaimGate3ReplayFn,
+  type ClaimProgramDescriptor,
+} from "../claim/claim-acceptance-gates.js";
+import type {
+  ClaimExternalObservabilityProbeFn,
+  ClaimTraceCallFn,
+} from "../claim/claim-touch-bindings.js";
 import {
   deriveKnownScopedVaultSets,
   evaluateRule4RefreshCompleteness,
@@ -3586,6 +3609,13 @@ export interface UnifiedAcceptanceRunOptions {
   readonly replayMaxRateLimitRetries?: number;
   readonly witnessTxIndexLookup?: (txHashes: readonly string[]) => Promise<ReadonlyMap<string, number>>;
   readonly skipParquetGate4?: boolean;
+  readonly claimGate2Transport?: ClaimGate2Transport;
+  readonly claimGate3Replay?: ClaimGate3ReplayFn;
+  readonly claimTraceCall?: ClaimTraceCallFn;
+  readonly claimProbeObservability?: ClaimExternalObservabilityProbeFn;
+  readonly claimInstancesOverride?: readonly ClaimInstanceRow[];
+  readonly claimCensusOverride?: Readonly<Record<string, SelectorTxCensusEntry>>;
+  readonly claimSourceSha256Override?: string;
 }
 
 export interface UnifiedAcceptanceRunResult {
@@ -4968,131 +4998,266 @@ export async function runUnifiedProtocolAcceptance(
       };
     }
 
-    // Claim families share the unified 4-file source layout and enter the same receipt gate:
-    // compile & validate normalized claim definition, targetSource consistency, zero-debit
-    // invariant, surplusFlow, and every declared program file before issuing PASS.
-    for (const claimFamily of claimFamilies) {
-      const sel = claimFamily.selector.toLowerCase();
-      const failureReasons: string[] = [];
-      const programRecords: ProgramAcceptanceRecord[] = [];
-      let matchedTargetCount = 0;
-      let allProgramsVerified = false;
-      try {
-        const def = loadFamilyDefinitionFromDisk(claimFamily);
-        if (def.domain !== "claim") {
-          failureReasons.push(`Claim gate FAIL: expected domain='claim', got '${def.domain}'`);
-        }
-        const compiledClaim = compileSelectorNativeClaimFamily(def);
-        const edgeDiscPath = join(claimFamily.familyDir, "edge-discovery.json");
-        const edgeDisc = JSON.parse(readFileSync(edgeDiscPath, "utf8")) as {
-          readonly type?: unknown;
-          readonly selector?: unknown;
-          readonly targetSource?: unknown;
-        };
-        if (edgeDisc.type !== "claimTargetSource") {
-          failureReasons.push(`Claim gate FAIL: edge-discovery.json must declare type='claimTargetSource'`);
-        }
-        if (typeof edgeDisc.selector === "string" && edgeDisc.selector.toLowerCase() !== sel) {
-          failureReasons.push(`Claim gate FAIL: edge-discovery.json selector ${edgeDisc.selector} differs from ${sel}`);
-        }
-        if (
-          edgeDisc.targetSource !== undefined &&
-          JSON.stringify(edgeDisc.targetSource) !== JSON.stringify(compiledClaim.claim.targetSource)
-        ) {
-          failureReasons.push(`Claim gate FAIL: edge-discovery.json targetSource differs from execution.source.json`);
-        }
+    // Claim families run the strictly orthogonal 4-gate pipeline:
+    // Gate 1 (Parquet discovery >= 85% tx & fullTx) -> Gate 2 (anchorBlock native cold readiness >= 85%) ->
+    // Gate 3 (natural Witness 5A||5B real compiled BotVM conservation + cluster revocation) ->
+    // Gate 4 (independent touch-bindings + Block 26591514 tx 244 eETH precursor regression fixture).
+    let claimBindingsReceipt: ClaimBindingsReceiptEntry | undefined;
+    let claimTouchBindingsReceipt: ClaimTouchBindingsReceiptEntry | undefined;
 
-        const execEntries = selectExecutionPrograms(def);
-        if (execEntries.length === 0 || execEntries.length !== claimFamily.programIds.length) {
-          failureReasons.push(
-            `Claim gate FAIL: program count mismatch (files=${claimFamily.programIds.length}, executionTemplates=${execEntries.length})`,
-          );
-        }
+    if (claimFamilies.length > 0) {
+      let loadedClaimInstances: readonly ClaimInstanceRow[] = options.claimInstancesOverride ?? [];
+      let loadedClaimManifest: ClaimManifestDocument | undefined;
+      let sourceClaimsSha256 = options.claimSourceSha256Override;
+      let claimLoadError: string | null = null;
 
-        if (compiledClaim.claim.targetSource.kind === "ready-edge-pools") {
-          const targetSels = new Set(compiledClaim.claim.targetSource.selectors.map((s) => s.toLowerCase()));
-          const targetPools = new Set<string>();
-          for (const edge of bundle.edges) {
-            if (targetSels.has(edge.selector.toLowerCase())) {
-              targetPools.add(edge.poolAddress.toLowerCase());
-            }
+      if (options.claimInstancesOverride === undefined) {
+        const claimManifestPath = join(layout.edgesDir, "claim-manifest.json");
+        if (existsSync(claimManifestPath)) {
+          try {
+            const loaded = await loadSqlClaimInstances(claimManifestPath);
+            loadedClaimManifest = loaded.manifest;
+            loadedClaimInstances = loaded.instances;
+            sourceClaimsSha256 = loaded.manifest.claimSha256;
+          } catch (err) {
+            claimLoadError = err instanceof Error ? err.message : String(err);
           }
-          matchedTargetCount = targetPools.size;
         } else {
-          matchedTargetCount = compiledClaim.claim.targetSource.targets.length;
+          claimLoadError = `missing independent Claim SQL table manifest at ${claimManifestPath}`;
         }
-
-        let verifiedCount = 0;
-        for (let i = 0; i < execEntries.length; i++) {
-          const entry = execEntries[i]!;
-          const progId = claimFamily.programIds[i] ?? String((entry.program as { readonly id?: string }).id ?? entry.programKey);
-          const progFile = claimFamily.programFiles[i];
-          const programHash = progFile
-            ? computeIndependentProgramHash(claimFamily.familyDir, progFile, entry.programKey)
-            : undefined;
-          const hasSurplusFlow = Boolean(entry.program.surplusFlow);
-          const execEffects = Array.isArray(entry.program.execution?.effects)
-            ? (entry.program.execution.effects as ReadonlyArray<{ readonly kind?: unknown; readonly maximum?: unknown; readonly equals?: unknown }>)
-            : [];
-          const debitEffect = execEffects.find((e) => e?.kind === "debit");
-          const debitZero = Boolean(debitEffect && String(debitEffect.maximum) === "0" && debitEffect.equals === undefined);
-          const progOk = hasSurplusFlow && debitZero;
-          if (progOk) {
-            verifiedCount++;
-          } else {
-            failureReasons.push(
-              `Claim gate FAIL: program ${progId} violates zero-input claim contract (surplusFlow=${hasSurplusFlow}, debitZero=${debitZero})`,
-            );
-          }
-          programRecords.push({
-            programId: progId,
-            programKey: entry.programKey,
-            ...(programHash ? { programHash } : {}),
-            quotedEdges: matchedTargetCount,
-            backrunReplayOk: progOk,
-            witnessTxHash: null,
-            preStateExactMatch: progOk,
-            postVictimBackrunOk: progOk,
-            ...(!progOk ? { failureReason: `program ${progId} failed claim contract verification` } : {}),
-          });
-        }
-        allProgramsVerified =
-          execEntries.length > 0 &&
-          execEntries.length === claimFamily.programIds.length &&
-          verifiedCount === execEntries.length;
-      } catch (err) {
-        failureReasons.push(
-          `Claim gate FAIL: ${err instanceof Error ? err.message : String(err)}`,
-        );
       }
 
-      const claimPassed = failureReasons.length === 0 && allProgramsVerified;
-      records[sel] = {
-        selector: sel,
-        status: claimPassed ? "PASS" : "FAIL",
-        semanticDigest: claimFamily.semanticDigest,
-        discoveryHash: claimFamily.discoveryHash,
-        pricingHash: claimFamily.pricingHash,
-        pricingHashVersion: PRICING_HASH_SCHEMA_VERSION,
-        verifiedAtMs: nowMs,
-        anchorBlock: bundle.anchorBlock,
-        metrics: {
+      const rpcUrlForClaim = options.rpcUrl ?? process.env.ETH_RPC_URL ?? process.env.RPC_URL;
+      const claimGate2Transport =
+        options.claimGate2Transport ?? (rpcUrlForClaim ? createJsonRpcClaimGate2Transport(rpcUrlForClaim) : undefined);
+      const claimGate3Replay =
+        options.claimGate3Replay ??
+        (rpcUrlForClaim
+          ? createJsonRpcClaimGate3Replayer({
+              rpcUrl: rpcUrlForClaim,
+              owner: options.transactionOrigin ?? DEFAULT_SEARCHER_OWNER,
+              executor: options.executor ?? DEFAULT_SEARCHER_EXECUTOR,
+            })
+          : undefined);
+
+      const allApprovedBindings: Record<string, ClaimBindingEntry> = {};
+      const allClaimTouchRows: ClaimTouchBindingRow[] = [];
+      const anchorSource = Object.freeze({
+        number: bundle.anchorBlock,
+        hash: bundle.anchorBlockHash.toLowerCase(),
+        generation: bundle.anchorBlock,
+      });
+
+      for (const claimFamily of claimFamilies) {
+        const sel = claimFamily.selector.toLowerCase();
+        const failureReasons: string[] = [];
+        const programRecords: ProgramAcceptanceRecord[] = [];
+        let allProgramsVerified = false;
+        let metrics: FamilyAcceptanceRecord["metrics"] = {
           selectorTxCount: 0,
           physicalExcludedTxCount: 0,
           validSelectorTxCount: 0,
           coveredTxCount: 0,
+          fullyCoveredTxCount: 0,
           txDiscoveryPct: null,
-          discoveredEdges: matchedTargetCount,
+          fullTxDiscoveryPct: null,
+          discoveredEdges: 0,
           objectiveExcludedEdges: 0,
-          effectiveQuotableEdges: matchedTargetCount,
-          quotedEdges: matchedTargetCount,
+          effectiveQuotableEdges: 0,
+          quotedEdges: 0,
           effectiveQuotedPct: null,
-          allProgramsVerified,
-          claimVerified: claimPassed,
-        },
-        programs: programRecords,
-        failureReasons,
-      };
+          allProgramsVerified: false,
+          claimAcceptanceSchemaVersion: CLAIM_ACCEPTANCE_SCHEMA_VERSION,
+          refreshCompletenessOk: false,
+        };
+
+        try {
+          const def = loadFamilyDefinitionFromDisk(claimFamily);
+          if (def.domain !== "claim") {
+            failureReasons.push(`Claim gate FAIL: expected domain='claim', got '${def.domain}'`);
+          }
+          const compiledClaim = compileSelectorNativeClaimFamily(def);
+          const edgeDiscPath = join(claimFamily.familyDir, "edge-discovery.json");
+          const edgeDisc = JSON.parse(readFileSync(edgeDiscPath, "utf8")) as {
+            readonly type?: unknown;
+          };
+          if (edgeDisc.type !== "zeroInOutClaim" && edgeDisc.type !== "familyModule") {
+            failureReasons.push(
+              `Claim gate FAIL: edge-discovery.json must declare type='zeroInOutClaim' or 'familyModule'`,
+            );
+          }
+          if (compiledClaim.claim.targetSource.kind !== "claim-instances") {
+            failureReasons.push(
+              `Claim gate FAIL: targetSource.kind must be 'claim-instances', got '${compiledClaim.claim.targetSource.kind}'`,
+            );
+          }
+
+          const execEntries = selectExecutionPrograms(def);
+          if (execEntries.length === 0 || execEntries.length !== claimFamily.programIds.length) {
+            failureReasons.push(
+              `Claim gate FAIL: program count mismatch (files=${claimFamily.programIds.length}, executionTemplates=${execEntries.length})`,
+            );
+          }
+
+          const programDescriptors: ClaimProgramDescriptor[] = [];
+          for (let i = 0; i < execEntries.length; i++) {
+            const entry = execEntries[i]!;
+            const progId =
+              claimFamily.programIds[i] ?? String((entry.program as { readonly id?: string }).id ?? entry.programKey);
+            const progFile = claimFamily.programFiles[i];
+            const programHash = progFile
+              ? computeIndependentProgramHash(claimFamily.familyDir, progFile, entry.programKey)
+              : createHash("sha256").update(entry.programKey).digest("hex");
+            const hasSurplusFlow = Boolean(entry.program.surplusFlow);
+            const execEffects = Array.isArray(entry.program.execution?.effects)
+              ? (entry.program.execution.effects as ReadonlyArray<{
+                  readonly kind?: unknown;
+                  readonly maximum?: unknown;
+                  readonly equals?: unknown;
+                }>)
+              : [];
+            const debitEffect = execEffects.find((e) => e?.kind === "debit");
+            const debitZero = Boolean(
+              debitEffect && String(debitEffect.maximum) === "0" && debitEffect.equals === undefined,
+            );
+            if (!hasSurplusFlow || !debitZero) {
+              failureReasons.push(
+                `Claim gate FAIL: program ${progId} violates zero-input claim contract (surplusFlow=${hasSurplusFlow}, debitZero=${debitZero})`,
+              );
+            }
+            programDescriptors.push({
+              programId: progId,
+              programKey: entry.programKey,
+              programHash,
+            });
+          }
+
+          if (claimLoadError) {
+            failureReasons.push(`Claim gate FAIL: ${claimLoadError}`);
+          } else if (!claimGate2Transport || !claimGate3Replay) {
+            failureReasons.push(
+              `Claim gate FAIL: RPC URL or test transports required to run orthogonal Claim Gates 2-4`,
+            );
+          } else if (failureReasons.length === 0) {
+            const censusEntry =
+              options.claimCensusOverride?.[sel] ??
+              loadedClaimManifest?.claimCensus?.[sel] ??
+              bundle.censusBySelector.get(sel);
+            const report = await runClaimFourGateAcceptance({
+              selector: sel,
+              instances: loadedClaimInstances,
+              census: censusEntry,
+              claimPlugin: compiledClaim,
+              programs: programDescriptors,
+              anchorSource,
+              fromBlock: loadedClaimManifest?.fromBlock ?? bundle.anchorBlock,
+              toBlock: loadedClaimManifest?.toBlock ?? bundle.anchorBlock,
+              gate2Transport: claimGate2Transport,
+              gate3Replay: claimGate3Replay,
+              rpcUrl: rpcUrlForClaim,
+              traceCall: options.claimTraceCall,
+              probeObservability: options.claimProbeObservability,
+            });
+
+            failureReasons.push(...report.failureReasons);
+            allProgramsVerified = report.gate3.allProgramsVerified;
+            for (const p of report.gate3.programResults) {
+              programRecords.push({
+                programId: p.programId,
+                programKey: p.programKey,
+                programHash: p.programHash,
+                quotedEdges: p.quotedEdges,
+                backrunReplayOk: p.verified,
+                witnessTxHash: p.witnessTxHash,
+                preStateExactMatch: p.preStateExactMatch,
+                postVictimBackrunOk: p.postVictimBackrunOk,
+                ...(p.failureReason ? { failureReason: p.failureReason } : {}),
+              });
+            }
+            const finalBoundEdges = Object.keys(report.approvedBindings).length;
+            const finalEffectivePct =
+              report.gate2.effectiveQuotableEdges > 0
+                ? (finalBoundEdges / report.gate2.effectiveQuotableEdges) * 100
+                : report.dormantZeroTx
+                  ? null
+                  : 0;
+            metrics = {
+              selectorTxCount: report.gate1.selectorTxCount,
+              physicalExcludedTxCount: report.gate1.physicalExcludedTxCount,
+              validSelectorTxCount: report.gate1.validSelectorTxCount,
+              coveredTxCount: report.gate1.coveredTxCount,
+              fullyCoveredTxCount: report.gate1.fullyCoveredTxCount,
+              txDiscoveryPct: report.gate1.txDiscoveryPct,
+              fullTxDiscoveryPct: report.gate1.fullTxDiscoveryPct,
+              discoveredEdges: report.gate2.discoveredEdges,
+              objectiveExcludedEdges: report.gate2.objectiveExcludedEdges,
+              effectiveQuotableEdges: report.gate2.effectiveQuotableEdges,
+              quotedEdges: finalBoundEdges,
+              effectiveQuotedPct: finalEffectivePct,
+              allProgramsVerified,
+              claimAcceptanceSchemaVersion: CLAIM_ACCEPTANCE_SCHEMA_VERSION,
+              refreshCompletenessOk: report.gate4.passed,
+              ...(report.dormantZeroTx ? { dormantZeroTx: true } : {}),
+            };
+            if (report.passed) {
+              for (const [k, v] of Object.entries(report.approvedBindings)) {
+                allApprovedBindings[k] = v;
+              }
+              for (const tr of report.touchRows) {
+                allClaimTouchRows.push(tr);
+              }
+            }
+          }
+        } catch (err) {
+          failureReasons.push(`Claim gate FAIL: ${err instanceof Error ? err.message : String(err)}`);
+        }
+
+        const claimPassed =
+          failureReasons.length === 0 &&
+          allProgramsVerified &&
+          metrics.refreshCompletenessOk === true;
+        records[sel] = {
+          selector: sel,
+          status: claimPassed ? "PASS" : "FAIL",
+          semanticDigest: claimFamily.semanticDigest,
+          discoveryHash: claimFamily.discoveryHash,
+          pricingHash: claimFamily.pricingHash,
+          pricingHashVersion: PRICING_HASH_SCHEMA_VERSION,
+          verifiedAtMs: nowMs,
+          anchorBlock: bundle.anchorBlock,
+          metrics,
+          programs: programRecords,
+          failureReasons,
+        };
+      }
+
+      if (sourceClaimsSha256 && /^[a-f0-9]{64}$/.test(sourceClaimsSha256)) {
+        const sealedClaimTables = sealClaimAcceptanceTablesSync({
+          claimBindingsPath: layout.claimBindingsFile,
+          claimTouchBindingsPath: layout.claimTouchBindingsFile,
+          anchorBlock: bundle.anchorBlock,
+          anchorBlockHash: bundle.anchorBlockHash,
+          fromBlock: loadedClaimManifest?.fromBlock ?? bundle.anchorBlock,
+          toBlock: loadedClaimManifest?.toBlock ?? bundle.anchorBlock,
+          sourceClaimsSha256,
+          approvedBindings: allApprovedBindings,
+          touchRows: allClaimTouchRows,
+        });
+        claimBindingsReceipt = {
+          path: relative(layout.root, layout.claimBindingsFile).replace(/\\/g, "/"),
+          sha256: sealedClaimTables.claimBindingsSha256,
+          sourceClaimsSha256,
+          boundClaimCount: sealedClaimTables.boundClaimCount,
+        };
+        claimTouchBindingsReceipt = {
+          path: relative(layout.root, layout.claimTouchBindingsFile).replace(/\\/g, "/"),
+          sha256: sealedClaimTables.claimTouchBindingsSha256,
+          sourceClaimsSha256,
+          sourceClaimBindingsSha256: sealedClaimTables.claimBindingsSha256,
+          boundClaimCount: sealedClaimTables.boundClaimCount,
+          quarantinedClaimCount: sealedClaimTables.quarantinedClaimCount,
+        };
+      }
     }
 
     syncAcceptanceProgramBindingsConstantTable(
@@ -5118,6 +5283,8 @@ export async function runUnifiedProtocolAcceptance(
       tableUpdatedAtMs: bundle.updatedAtMs,
       refreshIntervalBlocks: ACCEPTANCE_REFRESH_INTERVAL_BLOCKS,
       ...(touchBindingsReceipt ? { touchBindings: touchBindingsReceipt } : {}),
+      ...(claimBindingsReceipt ? { claimBindings: claimBindingsReceipt } : {}),
+      ...(claimTouchBindingsReceipt ? { claimTouchBindings: claimTouchBindingsReceipt } : {}),
       families: records,
     };
     writeAcceptanceReceiptAtomic(layout.receiptFile, receipt);
@@ -5206,20 +5373,13 @@ export function formatUnifiedAcceptanceReport(
     const act = familyBySel.get(r.selector)?.enabled ? "ON " : "OFF";
     const txPct = r.metrics.txDiscoveryPct === null ? "   n/a" : `${r.metrics.txDiscoveryPct.toFixed(2)}%`;
     const eqPct = r.metrics.effectiveQuotedPct === null ? "   n/a" : `${r.metrics.effectiveQuotedPct.toFixed(2)}%`;
-    const okProgs =
-      r.metrics.claimVerified !== undefined
-        ? r.programs.filter((p) => p.backrunReplayOk).length
-        : r.programs.filter((p) => p.quotedEdges > 0 && p.backrunReplayOk).length;
+    const okProgs = r.programs.filter((p) => p.quotedEdges > 0 && p.backrunReplayOk).length;
     const r4Cell =
-      r.metrics.claimVerified !== undefined
-        ? r.metrics.claimVerified
-          ? "CLAIM"
-          : " FAIL"
-        : r.metrics.refreshCompletenessOk === undefined
-          ? "  n/a"
-          : r.metrics.refreshCompletenessOk
-            ? "  OK "
-            : " FAIL";
+      r.metrics.refreshCompletenessOk === undefined
+        ? "  n/a"
+        : r.metrics.refreshCompletenessOk
+          ? "  OK "
+          : " FAIL";
     lines.push(
       `${r.selector} | ${act} | ${txPct.padStart(10)} | ${String(r.metrics.discoveredEdges).padStart(8)} | ${String(r.metrics.objectiveExcludedEdges).padStart(7)} | ${eqPct.padStart(8)} | ${`${okProgs}/${r.programs.length}`.padStart(13)} | ${r4Cell} | ${r.status}`,
     );

@@ -17,8 +17,11 @@ import { EXT_ADDR_TABLE_PLACEHOLDER } from "./parquet-trace-worker.mjs";
 import { loadSqlPriceEdges } from "./sql-edge-price-index.js";
 import {
   assertReadyInputContainedInRoot,
+  resolveVerifiedClaimBindingsFromEnvOrReceipt,
+  resolveVerifiedClaimTouchBindingsFromEnvOrReceipt,
   resolveVerifiedTouchBindingsFromEnvOrReceipt,
 } from "./sql-live-intake.js";
+import { loadLiveSqlTables } from "./sql-live-tables.js";
 import { buildSqlPoolLegResolver } from "./sql-pool-leg-resolver.js";
 import { PRODUCTION_STRICT_FAMILY_DECLARATIONS } from "./strict-production-family-declarations.js";
 
@@ -181,10 +184,25 @@ export async function runDiscoverIndirectCallers(
   });
 
   const legResolver = buildSqlPoolLegResolver({ edges, touchBindings: tb });
+  const sqlInputSha = createHash("sha256").update(readFileSync(readyPaths.inputPath)).digest("hex");
+  const loadedTables = await loadLiveSqlTables(readyPaths.inputPath, sqlInputSha);
+  const claimBindingsLoaded = loadedTables.claimTableSha256
+    ? resolveVerifiedClaimBindingsFromEnvOrReceipt({
+        sqlInputPath: readyPaths.inputPath,
+        enforceSourceClaimsSha256: loadedTables.claimTableSha256,
+      })
+    : undefined;
+  const claimTouchLoaded = loadedTables.claimTableSha256
+    ? resolveVerifiedClaimTouchBindingsFromEnvOrReceipt({
+        sqlInputPath: readyPaths.inputPath,
+        enforceSourceClaimsSha256: loadedTables.claimTableSha256,
+        ...(claimBindingsLoaded ? { enforceSourceClaimBindingsSha256: claimBindingsLoaded.sha256 } : {}),
+      })
+    : undefined;
   const claimRegistry = await ClaimRegistry.build({
-    edges,
-    touchBindings: tb,
-    verifyEagerly: false,
+    claimInstances: loadedTables.claimInstances,
+    claimBindings: claimBindingsLoaded?.doc,
+    claimTouchBindings: claimTouchLoaded,
   });
 
   const triggerSet = new Set<string>();

@@ -12,10 +12,7 @@
     "description": "Collects positive ERC20 surplus above reserves via skim(executor) with zero input"
   },
   "targetSource": {
-    "kind": "ready-edge-pools",
-    "selectors": [
-      "0x022c0d9f"
-    ]
+    "kind": "claim-instances"
   },
   "state": {
     "pool": "edge.poolAddress",

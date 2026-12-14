@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { gunzipSync } from "node:zlib";
 import { serialize as v8Serialize } from "node:v8";
-import { toBeHex } from "ethers";
+import { Interface, toBeHex } from "ethers";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,6 +11,7 @@ import { FunctionFragment } from "ethers";
 import {
   ACCEPTANCE_MAX_LAUNCH_AGE_BLOCKS,
   ACCEPTANCE_REFRESH_INTERVAL_BLOCKS,
+  CLAIM_ACCEPTANCE_SCHEMA_VERSION,
   assertProtocolAcceptanceLaunchReady,
   computeFamilyDiscoveryHash,
   computeFamilyPricingHash,
@@ -21,6 +22,11 @@ import {
   resolveAcceptanceLayout,
   resolveUnifiedAcceptanceRuntimeInputs,
 } from "../protocol-acceptance-receipt.js";
+import {
+  claimInstanceKey,
+  writeClaimInstancesAndManifest,
+  type ClaimInstanceRow,
+} from "../sql-claim-tables.js";
 import type { SqlPriceEdge } from "../sql-edge-price-index.js";
 import {
   computeLogBinarySearchSteps,
@@ -3022,6 +3028,75 @@ test("Claim family enters unified acceptance receipt & launch gate without bypas
       postVictimBackrunOk: true,
     });
 
+    const claimPair1 = "0x0000000000000000000000000000000000001001";
+    const claimPair2 = "0x0000000000000000000000000000000000001002";
+    const tok0 = "0x000000000000000000000000000000000000aaaa";
+    const tok1 = "0x000000000000000000000000000000000000bbbb";
+    const mkClaimInst = (target: string, tokenOut: string): ClaimInstanceRow => ({
+      claimInstanceKey: claimInstanceKey({
+        chainId: 1,
+        selector: "0xbc25cf77",
+        target,
+        poolNamespace: null,
+        poolId: null,
+        tokenOut,
+      }),
+      familyId: "selector-native-0xbc25cf77",
+      chainId: 1,
+      selector: "0xbc25cf77",
+      target,
+      poolNamespace: null,
+      poolId: null,
+      tokenOut,
+      observations: 2,
+      witnesses: [
+        {
+          blockNumber: 21_999_990,
+          blockHash: `0x${"5".repeat(64)}`,
+          txHash: `0x${"7".repeat(64)}`,
+          transactionIndex: 3,
+          traceAddress: "0",
+          calldata: "0xbc25cf77" + "0".repeat(24) + "dead".repeat(10),
+          recipient: "0x" + "dead".repeat(10),
+          amountOutRaw: "5000",
+          netClaimRaw: "5000",
+          prepaidInRaw: "0",
+        },
+      ],
+    });
+    const claimInstances = [mkClaimInst(claimPair1, tok0), mkClaimInst(claimPair2, tok1)];
+    const layout = resolveAcceptanceLayout(acceptanceRoot);
+    const writtenClaims = await writeClaimInstancesAndManifest({
+      outDir: layout.edgesDir,
+      instances: claimInstances,
+      fromBlock: 21_999_000,
+      toBlock: 22_000_000,
+      cutoffHash: `0x${"c".repeat(64)}`,
+      selectors: ["0xbc25cf77"],
+      claimCensus: {
+        "0xbc25cf77": {
+          censusSchemaVersion: 2,
+          selectorTxCount: 120,
+          coveredTxCount: 95,
+          rawFullyCoveredTxCount: 95,
+          fullyCoveredTxCount: 95,
+          classifiedExcludedTxCount: 20,
+          selectorCallCount: 120,
+          preDedupDiscoveredCallCount: 95,
+          classifiedExcludedCallCount: 20,
+          classifiedExcludedByReason: { "zero-value-movement": 20 },
+          uncoveredTargets: [],
+        },
+      },
+    });
+
+    const pairIface = new Interface([
+      "function token0() view returns (address)",
+      "function token1() view returns (address)",
+      "function getReserves() view returns (uint112,uint112,uint32)",
+    ]);
+    const balIface = new Interface(["function balanceOf(address) view returns (uint256)"]);
+
     const res = await runUnifiedProtocolAcceptance({
       venuesRoot,
       acceptanceRoot,
@@ -3033,20 +3108,57 @@ test("Claim family enters unified acceptance receipt & launch gate without bypas
         txCountsBySelector: txCounts,
       }),
       prefixReplayer: okReplayer,
+      claimGate2Transport: {
+        async getCodeAtSource({ addresses }) {
+          return new Map(addresses.map((a) => [a.toLowerCase(), "0x6001600155"]));
+        },
+        async batchEthCallAtSource({ calls, source }) {
+          const prov = { kind: "revm-strict", fingerprint: "test-claim-gate2" };
+          return calls.map((c) => {
+            const sel = c.data.slice(0, 10).toLowerCase();
+            if (sel === pairIface.getFunction("token0")!.selector.toLowerCase()) {
+              return { id: c.id, ok: true as const, completion: "returned" as const, source, provenance: prov, data: pairIface.encodeFunctionResult("token0", [tok0]) };
+            }
+            if (sel === pairIface.getFunction("token1")!.selector.toLowerCase()) {
+              return { id: c.id, ok: true as const, completion: "returned" as const, source, provenance: prov, data: pairIface.encodeFunctionResult("token1", [tok1]) };
+            }
+            if (sel === pairIface.getFunction("getReserves")!.selector.toLowerCase()) {
+              return { id: c.id, ok: true as const, completion: "returned" as const, source, provenance: prov, data: pairIface.encodeFunctionResult("getReserves", [1000n, 2000n, 1]) };
+            }
+            if (sel === balIface.getFunction("balanceOf")!.selector.toLowerCase()) {
+              return { id: c.id, ok: true as const, completion: "returned" as const, source, provenance: prov, data: balIface.encodeFunctionResult("balanceOf", [1000n]) };
+            }
+            return { id: c.id, ok: false as const, source, failure: "rpc" as const };
+          });
+        },
+      },
+      claimGate3Replay: async () => ({
+        ok: true,
+        mode: "5B",
+        naturalSurplus: 5000n,
+        actualClaimed: 5000n,
+      }),
+      claimTraceCall: async () => [],
+      claimProbeObservability: async () => ({ observable: true, nonErc20LogCount: 1 }),
     });
 
     const claimRec = res.receipt.families["0xbc25cf77"];
     assert.ok(claimRec, "0xbc25cf77 claim family must receive an acceptance record");
     assert.equal(claimRec.status, "PASS");
-    assert.equal(claimRec.metrics.claimVerified, true);
+    assert.equal(claimRec.metrics.claimAcceptanceSchemaVersion, CLAIM_ACCEPTANCE_SCHEMA_VERSION);
+    assert.equal(claimRec.metrics.txDiscoveryPct, 95);
+    assert.equal(claimRec.metrics.fullTxDiscoveryPct, 95);
+    assert.equal(claimRec.metrics.effectiveQuotedPct, 100);
+    assert.equal(claimRec.metrics.refreshCompletenessOk, true);
     assert.equal(claimRec.metrics.allProgramsVerified, true);
-    assert.equal(claimRec.metrics.discoveredEdges, 2, "must count unique ready-edge-pools matching 0x022c0d9f");
+    assert.equal(claimRec.metrics.discoveredEdges, 2, "must count independent claim-instances rows");
     assert.equal(claimRec.programs.length, 1);
     assert.equal(claimRec.programs[0]?.programId, "v2-skim");
     assert.equal(claimRec.semanticDigest, computeFamilySemanticDigest(claimDir));
+    assert.equal(res.receipt.claimBindings?.sourceClaimsSha256, writtenClaims.claimSha256);
+    assert.equal(res.receipt.claimTouchBindings?.boundClaimCount, 2);
 
-    // Runtime inputs & launch gate accept PASS claim family with matching semanticDigest
-    const layout = resolveAcceptanceLayout(acceptanceRoot);
+    // Runtime inputs & launch gate accept PASS claim family with matching semanticDigest and sealed Claim tables
     mkdirSync(layout.edgesDir, { recursive: true });
     mkdirSync(layout.programBindingsDir, { recursive: true });
     writeFileSync(join(layout.edgesDir, "sql-live-input.json"), JSON.stringify({ format: "sql-live-input/v2" }) + "\n");
@@ -3058,6 +3170,8 @@ test("Claim family enters unified acceptance receipt & launch gate without bypas
     });
     assert.equal(runtimeOk.familyEnv["SEARCHER_FAMILY_SELECTOR_BC25CF77_ENABLED"], "1");
     assert.deepEqual(runtimeOk.claimSelectors, ["0xbc25cf77"]);
+    assert.equal(runtimeOk.claimBindingsSha256, res.receipt.claimBindings?.sha256);
+    assert.equal(runtimeOk.claimTouchBindingsSha256, res.receipt.claimTouchBindings?.sha256);
 
     // Modifying programs/v2-skim.program.json invalidates semanticDigest -> NO bypass in enforce mode!
     const progPath = join(claimDir, "programs/v2-skim.program.json");

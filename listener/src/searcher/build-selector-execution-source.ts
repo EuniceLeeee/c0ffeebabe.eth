@@ -153,6 +153,7 @@ function compileClaimSurplusSource(surplusSpec: unknown): { readonly surplusFlow
             op("sub", `$${bal.decodeVar}`, `$${sub.decodeVar}`),
             op("uint", "0"),
           ),
+          deficit: op("lt", `$${bal.decodeVar}`, `$${sub.decodeVar}`),
         },
       },
     );

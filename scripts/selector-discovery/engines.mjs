@@ -1,6 +1,7 @@
 import {
   ZERO_ADDRESS,
   WETH_ADDRESS,
+  TRANSFER_TOPIC,
   word,
   argWord,
   uint,
@@ -9,6 +10,7 @@ import {
   parseVal,
   abiAddr,
   topicAddr,
+  isSubPath,
 } from './hex.mjs';
 import { matchSettlement } from './settlement.mjs';
 
@@ -765,4 +767,80 @@ export function runSameTxCreditPair(node, cfg, ctx) {
     amountPoolOutRaw: String(debtAmount),
     amountReceivedOutRaw: String(debtAmount),
   };
+}
+
+export function runZeroInOutClaim(node, cfg, ctx) {
+  if (parseVal(node.value) !== 0n) return undefined;
+  const env = extractCallEnv(node, cfg.call);
+  if (!env) return undefined;
+
+  const transferTopic = cfg.transferTopic ?? TRANSFER_TOPIC;
+  const matchRecipient = cfg.matchRecipient !== false;
+  const expectedRecipient = matchRecipient && env.recipient ? env.recipient : null;
+  const allowMintOutflow = cfg.allowMintOutflow === true;
+  const allowNativeOutflow = cfg.allowNativeOutflow === true;
+
+  const byToken = new Map();
+  const addOutflow = (tokenOut, recipient, amount, logIdx) => {
+    let bucket = byToken.get(tokenOut);
+    if (!bucket) {
+      bucket = { amount: 0n, recipient, indices: [] };
+      byToken.set(tokenOut, bucket);
+    }
+    bucket.amount += amount;
+    if (logIdx !== null) bucket.indices.push(String(logIdx));
+  };
+
+  const logs = ctx.subtreeLogs(node, transferTopic);
+  for (const l of logs) {
+    if (!l || l.topics.length !== 3 || typeof l.data !== 'string' || l.data.length !== 66) continue;
+    const from = topicAddr(l.topics[1]);
+    const to = topicAddr(l.topics[2]);
+    const amt = uint(word(l.data, 0));
+    if (!from || !to || !amt || amt <= 0n || from === to) continue;
+    if (l.emitter === ZERO_ADDRESS) continue;
+    const isFromTarget = from === node.target || (allowMintOutflow && from === ZERO_ADDRESS);
+    if (!isFromTarget || to === ZERO_ADDRESS || to === node.target) continue;
+    if (expectedRecipient && to !== expectedRecipient) continue;
+    addOutflow(l.emitter, to, amt, l.idx);
+  }
+
+  if (allowNativeOutflow) {
+    for (const c of ctx.nodes) {
+      if (!c.valid || c.kind !== 'call') continue;
+      if (c === node || !isSubPath(node.path, c.path)) continue;
+      if (c.sender !== node.target || !c.target || c.target === ZERO_ADDRESS || c.target === node.target) continue;
+      const val = parseVal(c.value);
+      if (val <= 0n) continue;
+      if (expectedRecipient && c.target !== expectedRecipient) continue;
+      addOutflow(ZERO_ADDRESS, c.target, val, null);
+    }
+  }
+
+  if (byToken.size === 0) return undefined;
+
+  const out = [];
+  for (const tokenOut of [...byToken.keys()].sort()) {
+    const bucket = byToken.get(tokenOut);
+    if (bucket.amount <= 0n) continue;
+    out.push({
+      selector: node.selector,
+      callPath: node.path,
+      selectorTarget: node.target,
+      poolAddress: node.target,
+      poolId: null,
+      poolNamespace: cfg.poolNamespace ?? null,
+      innerSwapPath: null,
+      tokenIn: null,
+      tokenOut,
+      recipient: bucket.recipient,
+      receiptIndices: bucket.indices.join(','),
+      receiptRoles: bucket.indices.map(() => 'out'),
+      evidence: cfg.evidence ?? 'zero-in-out-claim',
+      amountPoolOutRaw: String(bucket.amount),
+      amountReceivedOutRaw: String(bucket.amount),
+      calldata: typeof node.input === 'string' ? node.input.toLowerCase() : null,
+    });
+  }
+  return out.length > 0 ? out : undefined;
 }

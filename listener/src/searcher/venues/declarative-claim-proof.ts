@@ -197,6 +197,8 @@ export interface VerifyDeclarativeClaimProofInput {
   readonly quotedSurplus: bigint;
   /** Optional 0/1 raw-unit share-token rounding policy; defaults to 0n (exact). */
   readonly executionRoundingRawUnits?: bigint;
+  /** When true (e.g. dual-surplus atomic `actionGroupKey`), allows `delta >= 0n` on verified `otherTokens` siblings while strictly forbidding `< 0n` or unverified tokens. */
+  readonly allowSiblingPositiveInflow?: boolean;
 }
 
 /**
@@ -296,6 +298,7 @@ export function verifyDeclarativeClaimProof(input: VerifyDeclarativeClaimProofIn
     }
   }
 
+  const allowSiblingInflow = Boolean(input.allowSiblingPositiveInflow);
   for (const other of otherSet) {
     if (!hasObservedToken(other)) {
       fail(`claim proof request did not observe sibling token ${other}`);
@@ -305,7 +308,11 @@ export function verifyDeclarativeClaimProof(input: VerifyDeclarativeClaimProofIn
         normAddr(row.token, "delta token") === other &&
         normAddr(row.account, "delta account") === accountLower,
     );
-    if (rows.length !== 1 || rows[0]!.delta !== 0n) {
+    if (rows.length !== 1) {
+      fail(`claim proof observed non-zero side effect on token ${other}`);
+    }
+    const d = rows[0]!.delta;
+    if (allowSiblingInflow ? d < 0n : d !== 0n) {
       fail(`claim proof observed non-zero side effect on token ${other}`);
     }
   }
@@ -315,6 +322,7 @@ export function verifyDeclarativeClaimProof(input: VerifyDeclarativeClaimProofIn
     const rowTok = normAddr(row.token, "delta token");
     const rowAcct = normAddr(row.account, "delta account");
     if (rowTok === tokenOutLower && rowAcct === accountLower) continue;
+    if (allowSiblingInflow && rowAcct === accountLower && otherSet.has(rowTok) && row.delta >= 0n) continue;
     if (row.delta !== 0n) {
       fail(`claim proof forbids side-effect delta on token ${rowTok} (${row.delta})`);
     }
@@ -354,6 +362,7 @@ export interface RunDeclarativeClaimProofInput {
   readonly metadata?: CanonicalValue;
   readonly quotedSurplus: bigint;
   readonly executionRoundingRawUnits?: bigint;
+  readonly allowSiblingPositiveInflow?: boolean;
   readonly executionMode?: "top-level" | "impersonated-call-frame" | "executor-program";
   readonly provenance?: TrustedTransportProvenance;
   readonly control?: AdapterWorkControl;
@@ -413,6 +422,7 @@ export async function runDeclarativeClaimProof(
     executor,
     quotedSurplus: input.quotedSurplus,
     executionRoundingRawUnits: input.executionRoundingRawUnits,
+    allowSiblingPositiveInflow: input.allowSiblingPositiveInflow,
   });
   return Object.freeze({ request, result });
 }
@@ -429,6 +439,7 @@ export interface VerifyEthSimulateV1ClaimProofInput {
   readonly metadata?: CanonicalValue;
   readonly quotedSurplus: bigint;
   readonly executionRoundingRawUnits?: bigint;
+  readonly allowSiblingPositiveInflow?: boolean;
   readonly prefixCalls?: readonly EthSimulateV1PrefixCall[];
   readonly blockOverrides?: {
     readonly number: string;
@@ -608,6 +619,7 @@ export async function verifyEthSimulateV1ClaimProof(
     executor,
     quotedSurplus: input.quotedSurplus,
     executionRoundingRawUnits: input.executionRoundingRawUnits,
+    allowSiblingPositiveInflow: input.allowSiblingPositiveInflow,
   });
   return Object.freeze({ request, result });
 }

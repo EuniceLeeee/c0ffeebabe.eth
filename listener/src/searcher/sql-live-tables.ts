@@ -8,6 +8,11 @@ import { GENERATED_PRODUCTION_FAMILY_ENTRIES } from "./generated/production-fami
 import { fundingBindingsFromCall, selectorFundingInstanceKey, selectorNativeFundingFamilyId } from "./venues/selector-native-funding-definition.js";
 import { selectorAssetOfferKey } from "./venues/selector-execution-keys.js";
 import type { StrictReadyFundingAsset } from "./strict-production-runtime-session.js";
+import {
+  loadSqlClaimInstances,
+  type ClaimInstanceRow,
+  type ClaimManifestDocument,
+} from "./sql-claim-tables.js";
 
 const sha=(v:Buffer)=>createHash("sha256").update(v).digest("hex");
 const digest=(s:unknown):s is string=>typeof s==="string"&&/^[a-f0-9]{64}$/.test(s);
@@ -56,13 +61,17 @@ export function readSqlFundingRows(doc:Record<string,any>,window:{fromBlock:numb
   return Object.freeze(assets);
 }
 
-/** Discovery is not pricing. Only the raw SQL edge table and the matching
- * funding table may enter the live driver; a price checkpoint is not an input. */
+/** Discovery is not pricing. Only the raw SQL edge table, matching funding table,
+ * and (in v3) matching claim-instances table may enter the live driver; a price
+ * checkpoint is not an input. Historical v2 epochs remain readable for replay
+ * with an empty claim table (`claimInstances: []`). */
 export async function loadLiveSqlTables(path:string, expected:string){
   const p=resolve(path),dir=dirname(p),d=await document(p,expected);
-  assert.equal(d.format,"sql-live-input/v2");assert.equal(d.chainId,1);
+  assert(d.format==="sql-live-input/v3"||d.format==="sql-live-input/v2","unsupported SQL live input format: "+String(d.format));
+  assert.equal(d.chainId,1);
+  const isV3=d.format==="sql-live-input/v3";
   const keys=(v:unknown,ks:string[])=>{assert(v&&typeof v==="object"&&!Array.isArray(v));assert.deepEqual(Object.keys(v).sort(),ks.sort(),"unexpected SQL input fields");};
-  keys(d,["format","chainId","swaps","funding"]);
+  keys(d,isV3?["format","chainId","swaps","funding","claims"]:["format","chainId","swaps","funding"]);
   keys(d.swaps,["manifest","manifestSha256","edgeSha256","fromBlock","toBlock","cutoffHash","rows"]);
   keys(d.funding,["path","sha256"]);
   const file=(s:unknown)=>{assert(typeof s==="string"&&s.length>0,"missing SQL artifact path");return resolve(dir,s);};
@@ -72,5 +81,32 @@ export async function loadLiveSqlTables(path:string, expected:string){
     assert.equal(m[k],d.swaps[k],"sealed swap manifest differs: "+k);assert.equal(manifest[k],m[k],"loaded swap manifest changed: "+k);
   }
   const fundingAssets=readSqlFundingRows(await document(file(d.funding.path),d.funding.sha256),manifest);
-  return Object.freeze({manifest:Object.freeze(manifest),edges:Object.freeze(edges.map(e=>Object.freeze(e))),fundingAssets,fundingTableSha256:d.funding.sha256 as string});
+  let claimManifest: ClaimManifestDocument | undefined;
+  let claimInstances: readonly ClaimInstanceRow[] = Object.freeze([]);
+  let claimTableSha256: string | undefined;
+  if(isV3){
+    keys(d.claims,["manifest","manifestSha256","claimSha256","fromBlock","toBlock","cutoffHash","rows"]);
+    const cp=file(d.claims.manifest);
+    const loadedClaims=await loadSqlClaimInstances(cp,{
+      expectedManifestSha256:d.claims.manifestSha256,
+      expectedClaimSha256:d.claims.claimSha256,
+      expectedWindow:manifest,
+    });
+    for(const k of ["claimSha256","fromBlock","toBlock","cutoffHash","rows"] as const){
+      assert.equal(loadedClaims.manifest[k],d.claims[k],"sealed claim manifest differs: "+k);
+    }
+    claimManifest=loadedClaims.manifest;
+    claimInstances=loadedClaims.instances;
+    claimTableSha256=loadedClaims.manifest.claimSha256;
+  }
+  return Object.freeze({
+    format:d.format as "sql-live-input/v2"|"sql-live-input/v3",
+    manifest:Object.freeze(manifest),
+    edges:Object.freeze(edges.map(e=>Object.freeze(e))),
+    fundingAssets,
+    fundingTableSha256:d.funding.sha256 as string,
+    ...(claimManifest!==undefined?{claimManifest}:{}),
+    claimInstances,
+    ...(claimTableSha256!==undefined?{claimTableSha256}:{}),
+  });
 }

@@ -1696,8 +1696,7 @@ export interface CreditDomainSemantics<
 }
 
 export type ClaimTargetSource = {
-  readonly kind: "ready-edge-pools";
-  readonly selectors: readonly string[];
+  readonly kind: "claim-instances";
 };
 
 export interface ClaimIdentitySide {
@@ -1726,6 +1725,7 @@ export interface ClaimDomainSemantics {
   };
   readonly pricing: {
     readonly refreshPolicy: "each-block" | "on-touch";
+    readonly programIds: readonly string[];
     buildRequests(input: {
       readonly target: string;
       readonly tokenOut: string;
@@ -1741,6 +1741,14 @@ export interface ClaimDomainSemantics {
       readonly source: CanonicalSource;
       readonly results: readonly AdapterRequestResult[];
     }): bigint;
+    decodeSurplusDetail(input: {
+      readonly target: string;
+      readonly tokenOut: string;
+      readonly sideKey: string;
+      readonly metadata?: CanonicalValue;
+      readonly source: CanonicalSource;
+      readonly results: readonly AdapterRequestResult[];
+    }): { readonly surplus: bigint; readonly deficit: boolean };
   };
   readonly execution: {
     buildCalldata(input: {
@@ -2485,6 +2493,7 @@ function installSynchronousGuards(
     guardSynchronousMethod(claim.identity, "decode", "claim.identity.decode");
     guardSynchronousMethod(claim.pricing, "buildRequests", "claim.pricing.buildRequests");
     guardSynchronousMethod(claim.pricing, "decodeSurplus", "claim.pricing.decodeSurplus");
+    guardSynchronousMethod(claim.pricing, "decodeSurplusDetail", "claim.pricing.decodeSurplusDetail");
     guardSynchronousMethod(claim.execution, "buildCalldata", "claim.execution.buildCalldata");
     guardSynchronousMethod(claim.execution, "buildPseudoLegProgram", "claim.execution.buildPseudoLegProgram");
     for (const action of claimPlugin.actionAdapters) {
@@ -4745,15 +4754,9 @@ function validateClaimDomain(
     throw new Error(`${manifest.familyId} claim version must be 1`);
   }
   assertPlainRecord(claim.targetSource, "claim.targetSource");
-  assertExactKeys(claim.targetSource, ["kind", "selectors"], "claim.targetSource");
-  if (claim.targetSource.kind !== "ready-edge-pools") {
+  assertExactKeys(claim.targetSource, ["kind"], "claim.targetSource");
+  if (claim.targetSource.kind !== "claim-instances") {
     throw new Error(`${manifest.familyId} unsupported claim.targetSource.kind`);
-  }
-  if (!Array.isArray(claim.targetSource.selectors) || claim.targetSource.selectors.length === 0) {
-    throw new Error(`${manifest.familyId} claim.targetSource.selectors must be non-empty`);
-  }
-  for (const selector of claim.targetSource.selectors) {
-    assertHex(selector, 4, "claim.targetSource selector");
   }
   assertPlainRecord(claim.identity, "claim.identity");
   assertExactKeys(claim.identity, ["buildRequests", "decode", "requirements"], "claim.identity");
@@ -4761,12 +4764,24 @@ function validateClaimDomain(
   assertSynchronousFunction(claim.identity.buildRequests, "claim.identity.buildRequests");
   assertSynchronousFunction(claim.identity.decode, "claim.identity.decode");
   assertPlainRecord(claim.pricing, "claim.pricing");
-  assertExactKeys(claim.pricing, ["buildRequests", "decodeSurplus", "refreshPolicy"], "claim.pricing");
+  assertExactKeys(
+    claim.pricing,
+    ["buildRequests", "decodeSurplus", "decodeSurplusDetail", "programIds", "refreshPolicy"],
+    "claim.pricing",
+  );
   if (claim.pricing.refreshPolicy !== "each-block" && claim.pricing.refreshPolicy !== "on-touch") {
     throw new Error(`${manifest.familyId} invalid claim.pricing.refreshPolicy`);
   }
+  if (
+    !Array.isArray(claim.pricing.programIds) ||
+    claim.pricing.programIds.length === 0 ||
+    claim.pricing.programIds.some((id) => typeof id !== "string" || id.length === 0)
+  ) {
+    throw new Error(`${manifest.familyId} invalid claim.pricing.programIds`);
+  }
   assertSynchronousFunction(claim.pricing.buildRequests, "claim.pricing.buildRequests");
   assertSynchronousFunction(claim.pricing.decodeSurplus, "claim.pricing.decodeSurplus");
+  assertSynchronousFunction(claim.pricing.decodeSurplusDetail, "claim.pricing.decodeSurplusDetail");
   assertPlainRecord(claim.execution, "claim.execution");
   assertExactKeys(claim.execution, ["buildCalldata", "buildPseudoLegProgram"], "claim.execution");
   assertSynchronousFunction(claim.execution.buildCalldata, "claim.execution.buildCalldata");

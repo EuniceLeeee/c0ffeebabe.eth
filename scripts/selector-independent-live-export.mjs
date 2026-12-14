@@ -15,6 +15,7 @@ import {createGunzip,gzipSync} from 'node:zlib';
 import {sqlDirectionId,loadSqlPriceEdges} from '../listener/src/searcher/sql-edge-price-index.ts';
 import {sealSqlLiveInput} from '../listener/src/searcher/sql-live-input-cli.ts';
 import {loadLiveSqlTables,readSqlFundingRows} from '../listener/src/searcher/sql-live-tables.ts';
+import {loadSqlClaimInstances} from '../listener/src/searcher/sql-claim-tables.ts';
 import {poolIdLayouts} from './selector-sql-sources/trace-pool-id.mjs';
 import {assertPinnedFundingWindow} from './selector-live-funding-export.mjs';
 import {enabledConversionDefinitions,enabledDiscoveryDefinitions} from './selector-live-conversions.mjs';
@@ -200,7 +201,7 @@ async function* jsonLinesGzip(raw){
   try{for await(const line of lines){assert(line.length&&line.length<=16*1024*1024,'empty/oversize archive record');yield JSON.parse(line);}}
   finally{lines.close();stream.destroy();}
 }
-export async function exportIndependentLive({upstream,upstreamSha256,previous,previousSha256,funding,fundingSha256,out,swapsOnly=false,noPrior=false}){
+export async function exportIndependentLive({upstream,upstreamSha256,previous,previousSha256,funding,fundingSha256,claims,claimsSha256,out,swapsOnly=false,noPrior=false}){
   // No fallback, no environment-selected alternate generator and no network.
   const {renderIndependentTraceEdges}=await import('./independent-trace-edges.mjs');
   const mb=await pinned(upstream,upstreamSha256),m=JSON.parse(mb),window=windowOf(m.window);
@@ -247,6 +248,14 @@ export async function exportIndependentLive({upstream,upstreamSha256,previous,pr
     assert.equal(doc.sourceSnapshotAt,m.sourceSnapshotAt,'funding and discovery trace snapshots differ');
   }
   const funds=doc&&readSqlFundingRows(doc,window);
+  let loadedClaims=null,claimsManifestBytes=null,claimsFileBytes=null;
+  if(claims!==undefined||claimsSha256!==undefined){
+    assert(claims&&claimsSha256,'both claims manifest path and claimsSha256 are required');
+    claimsManifestBytes=await pinned(claims,claimsSha256);
+    loadedClaims=await loadSqlClaimInstances(claims,{expectedManifestSha256:claimsSha256,expectedWindow:window});
+    claimsFileBytes=await readFile(resolve(dirname(claims),loadedClaims.manifest.claimFile));
+    assert.equal(sha(claimsFileBytes),loadedClaims.manifest.claimSha256,'claim instances content changed during packaging');
+  }
   // Export from the same enabled registry as the signed-off query version.
   // The downstream consumer still owns execution eligibility.
   const defs=registry(!!familyDiscovery),project=projector(prior,defs,{legacyCoordinates});
@@ -284,7 +293,7 @@ export async function exportIndependentLive({upstream,upstreamSha256,previous,pr
   const result={format:'independent-live-projection/v1',upstreamSha256,sourceName,sourceEdgesSha256:m.edgesSha256,sqlSha256:sha(sql),previousSha256,
     ...(hasFamilyDiscovery?{familyDiscoveryVersion:m.familyDiscoveryVersion}:{}),
     ...(fixedSource?{sourceSnapshotAt:fixedSource.snapshotAt}:{}),
-    fundingSha256,...window,rawRows,keySha256,filteredKeySha256,source,previousDirectionAliases:aliases.length,accepted:accepted.length,rejected:rejected.length,preserved,fundingOffers:funds?.length??null,
+    fundingSha256,...(claimsSha256?{claimsSha256,claimInstances:loadedClaims?.instances.length??0}:{}),...window,rawRows,keySha256,filteredKeySha256,source,previousDirectionAliases:aliases.length,accepted:accepted.length,rejected:rejected.length,preserved,fundingOffers:funds?.length??null,
     rejectionCounts:Object.fromEntries([...new Set(rejected.map(r=>r.reason))].map(k=>[k,rejected.filter(r=>r.reason===k).length]))};
   if(accepted.length){
     const edgeFile='candidate-instances.ndjson.gz',content=gzipSync(Buffer.concat(accepted.map(r=>Buffer.from(json(r),'utf8'))));
@@ -292,9 +301,16 @@ export async function exportIndependentLive({upstream,upstreamSha256,previous,pr
     const manifest=join(out,'fixed-edge-manifest.json');
     await save(out,'fixed-edge-manifest.json',json({format:'ready-fixed-edges/v1',edgeFile,edgeSha256:sha(content),rows:accepted.length,...window}));
     if(fb){await save(out,'funding.json',fb);
-    const sealed=await sealSqlLiveInput({manifest,funding:join(out,'funding.json'),out:join(out,'sql-live-input.json')});
+    let claimsOutManifest;
+    if(loadedClaims&&claimsManifestBytes&&claimsFileBytes){
+      await save(out,loadedClaims.manifest.claimFile,claimsFileBytes);
+      await save(out,'claim-manifest.json',claimsManifestBytes);
+      claimsOutManifest=join(out,'claim-manifest.json');
+    }
+    const sealed=await sealSqlLiveInput({manifest,funding:join(out,'funding.json'),...(claimsOutManifest?{claims:claimsOutManifest}:{}),out:join(out,'sql-live-input.json')});
     const loaded=await loadLiveSqlTables(sealed.path,sealed.sha256);
     assert.equal(loaded.edges.length,accepted.length);assert.equal(loaded.fundingAssets.length,funds.length);
+    if(loadedClaims)assert.equal(loaded.claimInstances.length,loadedClaims.instances.length);
     result.inputSha256=sealed.sha256;
     }else assert.equal((await loadSqlPriceEdges(manifest)).edges.length,accepted.length);
   }
@@ -303,10 +319,12 @@ export async function exportIndependentLive({upstream,upstreamSha256,previous,pr
 if(process.argv[1]&&import.meta.url===pathToFileURL(resolve(process.argv[1])).href){
   try{
     const names=['upstream','upstream-sha256','previous','previous-sha256','funding','funding-sha256','out'];
-    const {values:v}=parseArgs({options:Object.fromEntries([...names.map(k=>[k,{type:'string'}]),['help',{type:'boolean'}],['swaps-only',{type:'boolean'}],['no-prior',{type:'boolean'}]])});
-    if(v.help)console.log('Offline only. Run original independent-trace-edges.mjs --live-selectors-only first. Then: '+names.map(k=>'--'+k+' <value>').join(' ')+' (or --swaps-only without funding; --no-prior for a new identity lineage)');
+    const {values:v}=parseArgs({options:Object.fromEntries([...names.map(k=>[k,{type:'string'}]),['claims',{type:'string'}],['claims-sha256',{type:'string'}],['help',{type:'boolean'}],['swaps-only',{type:'boolean'}],['no-prior',{type:'boolean'}]])});
+    if(v.help)console.log('Offline only. Run original independent-trace-edges.mjs --live-selectors-only first. Then: '+names.map(k=>'--'+k+' <value>').join(' ')+' [--claims claim-manifest.json --claims-sha256 <hex>] (or --swaps-only without funding; --no-prior for a new identity lineage)');
     else{for(const k of names.filter(k=>(!v['swaps-only']||!k.startsWith('funding'))&&(!v['no-prior']||!k.startsWith('previous'))))assert(v[k],'missing --'+k);
       console.log(JSON.stringify(await exportIndependentLive({upstream:v.upstream,upstreamSha256:v['upstream-sha256'],previous:v.previous,
-        previousSha256:v['previous-sha256'],funding:v.funding,fundingSha256:v['funding-sha256'],out:v.out,swapsOnly:v['swaps-only'],noPrior:v['no-prior']}))); }
+        previousSha256:v['previous-sha256'],funding:v.funding,fundingSha256:v['funding-sha256'],
+        ...(v.claims?{claims:v.claims,claimsSha256:v['claims-sha256']}:{}),
+        out:v.out,swapsOnly:v['swaps-only'],noPrior:v['no-prior']}))); }
   }catch(e){console.error(e.message);process.exitCode=1;}
 }

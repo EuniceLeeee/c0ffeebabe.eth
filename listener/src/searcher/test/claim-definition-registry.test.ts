@@ -19,6 +19,12 @@ import { defineSelectorFamilyModule } from "../venues/selector-family-module.js"
 import { selectorFamilySemanticHash } from "../venues/selector-family-definition.js";
 import { ClaimRegistry } from "../claim/claim-registry.js";
 import {
+  claimInstanceKey,
+  type ClaimBindingEntry,
+  type ClaimInstanceRow,
+  type ClaimTouchBindingRow,
+} from "../sql-claim-tables.js";
+import {
   readClaimSurplus,
   subscribeClaimSurplusReader,
   type ClaimSurplusSnapshot,
@@ -81,8 +87,7 @@ test("selector-native-claim unified 4-file source compiles, isolates meta, suppo
   const normalized = normalizeSelectorNativeClaimDefinition(raw);
   assert.equal(normalized.domain, "claim");
   assert.equal(normalized.selector, "0xbc25cf77");
-  assert.equal(normalized.targetSource?.kind, "ready-edge-pools");
-  assert.deepEqual(normalized.targetSource?.selectors, [UNIV2_SWAP_SELECTOR]);
+  assert.equal(normalized.targetSource?.kind, "claim-instances");
 
   // Idempotent normalization + meta edits do not affect semantic hash.
   assert.deepEqual(normalizeSelectorNativeClaimDefinition(normalized), normalized);
@@ -92,12 +97,15 @@ test("selector-native-claim unified 4-file source compiles, isolates meta, suppo
   };
   assert.equal(selectorFamilySemanticHash(metaChanged), selectorFamilySemanticHash(raw));
 
-  // Changing targetSource selector DOES alter semantic hash.
-  const targetChanged = {
-    ...raw,
-    targetSource: { kind: "ready-edge-pools", selectors: [UNIV3_SWAP_SELECTOR] },
-  };
-  assert.notEqual(selectorFamilySemanticHash(targetChanged), selectorFamilySemanticHash(raw));
+  // Reject legacy ready-edge-pools targetSource cleanly.
+  assert.throws(
+    () =>
+      validateSelectorNativeClaimDefinition({
+        ...raw,
+        targetSource: { kind: "ready-edge-pools", selectors: [UNIV3_SWAP_SELECTOR] },
+      }),
+    /targetSource/,
+  );
 
   // Compile plugin & module contract
   const plugin = defineClaimFamily(compileSelectorNativeClaimFamily(raw));
@@ -105,8 +113,34 @@ test("selector-native-claim unified 4-file source compiles, isolates meta, suppo
   assert.equal(plugin.actionAdapters[0]?.descriptor.edgeKind, "protocol");
   assert.equal(plugin.actionAdapters[0]?.descriptor.action, "convert");
   assert.equal(plugin.actionAdapters[0]?.descriptor.leavesStandingPositionDefault, false);
-  assert.equal(plugin.claim.targetSource.kind, "ready-edge-pools");
-  assert.deepEqual(plugin.claim.targetSource.selectors, [UNIV2_SWAP_SELECTOR]);
+  assert.equal(plugin.claim.targetSource.kind, "claim-instances");
+  assert.deepEqual(plugin.claim.pricing.programIds, ["v2-skim"]);
+
+  // Fail closed when metadata.programId is omitted or unknown (no silent executionVariants[0] fallback).
+  assert.throws(
+    () =>
+      plugin.claim.execution.buildCalldata({
+        target: PAIR_A,
+        tokenOut: TOKEN_A,
+        executor: EXECUTOR,
+        recipient: EXECUTOR,
+        sideKey: "token0",
+        metadata: { reserveIndex: 0 },
+      }),
+    /missing bound metadata\.programId/,
+  );
+  assert.throws(
+    () =>
+      plugin.claim.execution.buildCalldata({
+        target: PAIR_A,
+        tokenOut: TOKEN_A,
+        executor: EXECUTOR,
+        recipient: EXECUTOR,
+        sideKey: "token0",
+        metadata: { reserveIndex: 0, programId: "unknown-prog" },
+      }),
+    /unknown bound claim programId/,
+  );
 
   const mod = defineSelectorFamilyModule(raw);
   assert.equal(mod.definition.domain, "claim");
@@ -240,124 +274,100 @@ test("selector-native-claim unified 4-file source compiles, isolates meta, suppo
   );
 });
 
-test("ClaimRegistry builds from synthetic Ready edges, verifies identity once, and tracks data-driven dirtiness", async () => {
-  let identityRpcCalls = 0;
-  const mockEdges = [
-    {
-      candidateInstanceKey: "edge-a-01",
-      selector: UNIV2_SWAP_SELECTOR,
-      poolAddress: PAIR_A,
-      tokenIn: TOKEN_A,
-      tokenOut: TOKEN_B,
-    },
-    {
-      candidateInstanceKey: "edge-a-10",
-      selector: UNIV2_SWAP_SELECTOR,
-      poolAddress: PAIR_A,
-      tokenIn: TOKEN_B,
-      tokenOut: TOKEN_A,
-    },
-    {
-      candidateInstanceKey: "edge-b-01",
-      selector: UNIV2_SWAP_SELECTOR,
-      poolAddress: PAIR_B,
-      tokenIn: TOKEN_A,
-      tokenOut: TOKEN_C,
-    },
-    {
-      // Non-V2 edge touching TOKEN_C that also carries touch-binding co-dependencies [TOKEN_C, DEP_CONTRACT]
-      candidateInstanceKey: "edge-dep-c",
-      selector: UNIV3_SWAP_SELECTOR,
-      poolAddress: "0x000000000000000000000000000000000000cc03",
-      tokenIn: TOKEN_A,
-      tokenOut: TOKEN_C,
-    },
-  ];
-
-  const touchBindings: Pick<LoadedTouchBindingsTable, "sqlExtraPoolTouches"> = {
-    sqlExtraPoolTouches: new Map([
-      [
-        "edge-dep-c",
-        [
-          { poolAddress: TOKEN_C, activity: { on: ["call-target", "log-emitter"], assets: [] } },
-          { poolAddress: DEP_CONTRACT, activity: { on: ["call-target", "log-emitter"], assets: [] } },
-        ],
-      ],
-    ]),
-  };
-
-  const ethCallBatch = async ({
-    calls,
-    source,
-  }: {
-    readonly calls: readonly { readonly id: string; readonly to: string; readonly data: string }[];
-    readonly source: CanonicalSource;
-  }) => {
-    identityRpcCalls += calls.length;
-    return calls.map((call) => {
-      const to = call.to.toLowerCase();
-      const sel = call.data.slice(0, 10).toLowerCase();
-      const provenance = { kind: "revm-strict", fingerprint: "test" };
-      if (to === PAIR_A.toLowerCase() && sel === PAIR_IFACE.getFunction("token0")!.selector.toLowerCase()) {
-        return {
-          id: call.id,
-          ok: true as const,
-          completion: "returned" as const,
-          source,
-          provenance,
-          data: PAIR_IFACE.encodeFunctionResult("token0", [TOKEN_A]),
-        };
-      }
-      if (to === PAIR_A.toLowerCase() && sel === PAIR_IFACE.getFunction("token1")!.selector.toLowerCase()) {
-        return {
-          id: call.id,
-          ok: true as const,
-          completion: "returned" as const,
-          source,
-          provenance,
-          data: PAIR_IFACE.encodeFunctionResult("token1", [TOKEN_B]),
-        };
-      }
-      if (to === PAIR_B.toLowerCase() && sel === PAIR_IFACE.getFunction("token0")!.selector.toLowerCase()) {
-        return {
-          id: call.id,
-          ok: true as const,
-          completion: "returned" as const,
-          source,
-          provenance,
-          data: PAIR_IFACE.encodeFunctionResult("token0", [TOKEN_A]),
-        };
-      }
-      if (to === PAIR_B.toLowerCase() && sel === PAIR_IFACE.getFunction("token1")!.selector.toLowerCase()) {
-        return {
-          id: call.id,
-          ok: true as const,
-          completion: "returned" as const,
-          source,
-          provenance,
-          data: PAIR_IFACE.encodeFunctionResult("token1", [TOKEN_C]),
-        };
-      }
-      return {
-        id: call.id,
-        ok: false as const,
-        source,
-        failure: "rpc" as const,
-      };
-    });
-  };
-
-  const registry = await ClaimRegistry.build({
-    edges: mockEdges,
-    touchBindings,
-    source: SOURCE,
-    ethCallBatch,
-    verifyEagerly: false,
+function makeTestClaimTables() {
+  const mkRow = (target: string, tokenOut: string): ClaimInstanceRow => ({
+    claimInstanceKey: claimInstanceKey({
+      chainId: 1,
+      selector: "0xbc25cf77",
+      target,
+      poolNamespace: null,
+      poolId: null,
+      tokenOut,
+    }),
+    familyId: "selector-native-0xbc25cf77",
+    chainId: 1,
+    selector: "0xbc25cf77",
+    target: target.toLowerCase(),
+    poolNamespace: null,
+    poolId: null,
+    tokenOut: tokenOut.toLowerCase(),
+    observations: 1,
+    witnesses: [
+      {
+        blockNumber: SOURCE.number,
+        blockHash: SOURCE.hash,
+        txHash: `0x${"1".repeat(64)}`,
+        transactionIndex: 1,
+        traceAddress: "0",
+        calldata: "0xbc25cf77" + "0".repeat(24) + EXECUTOR.slice(2).toLowerCase(),
+        recipient: EXECUTOR.toLowerCase(),
+        amountOutRaw: "500",
+        netClaimRaw: "500",
+        prepaidInRaw: "0",
+      },
+    ],
   });
 
-  // 2 targets matching selector 0x022c0d9f; V3 pool 0xcc03 excluded cleanly.
+  const rows = [
+    mkRow(PAIR_A, TOKEN_A),
+    mkRow(PAIR_A, TOKEN_B),
+    mkRow(PAIR_B, TOKEN_A),
+    mkRow(PAIR_B, TOKEN_C),
+  ];
+  const bindings: Record<string, ClaimBindingEntry> = {};
+  const mkBind = (row: ClaimInstanceRow, sideKey: string, reserveIndex: number, otherTokens: string[]) => {
+    bindings[row.claimInstanceKey] = {
+      claimInstanceKey: row.claimInstanceKey,
+      selector: "0xbc25cf77",
+      target: row.target,
+      tokenOut: row.tokenOut,
+      programKey: "parameters:" + "a".repeat(64),
+      programId: "v2-skim",
+      programHash: "b".repeat(64),
+      sideKey,
+      otherTokens: otherTokens.map((t) => t.toLowerCase()),
+      metadata: { reserveIndex, programId: "v2-skim" },
+      actionGroupKey: `v2-skim:${row.target}`,
+      anchorBlockHash: SOURCE.hash,
+    };
+  };
+  mkBind(rows[0]!, "token0", 0, [TOKEN_B]);
+  mkBind(rows[1]!, "token1", 1, [TOKEN_A]);
+  mkBind(rows[2]!, "token0", 0, [TOKEN_C]);
+  mkBind(rows[3]!, "token1", 1, [TOKEN_A]);
+
+  const touchMap = new Map<string, ClaimTouchBindingRow>();
+  for (const row of rows) {
+    const isPairBTokenC = row.target === PAIR_B.toLowerCase() && row.tokenOut === TOKEN_C.toLowerCase();
+    touchMap.set(row.claimInstanceKey, {
+      claimInstanceKey: row.claimInstanceKey,
+      selector: "0xbc25cf77",
+      target: row.target,
+      tokenOut: row.tokenOut,
+      actionGroupKey: `v2-skim:${row.target}`,
+      touches: isPairBTokenC
+        ? [{ poolAddress: DEP_CONTRACT.toLowerCase(), activity: { on: ["call-target", "log-emitter"], assets: [] } }]
+        : [],
+      resourceKeys: isPairBTokenC
+        ? [`v2-skim:${row.target}`, row.target, DEP_CONTRACT.toLowerCase()]
+        : [`v2-skim:${row.target}`, row.target],
+      quarantined: false,
+    });
+  }
+  return { rows, bindings, touchMap };
+}
+
+test("ClaimRegistry builds from 3 independent verified Claim tables with 0 identity RPCs and tracks data-driven dirtiness", async () => {
+  const { rows, bindings, touchMap } = makeTestClaimTables();
+  const registry = await ClaimRegistry.build({
+    claimInstances: rows,
+    claimBindings: bindings,
+    claimTouchBindings: touchMap,
+  });
+
+  // 2 action groups (PAIR_A, PAIR_B), 4 pre-verified instances, 0 RPC calls!
   assert.equal(registry.targets.length, 2);
-  assert.equal(identityRpcCalls, 0, "lazy mode performs zero identity RPCs until dirty");
+  assert.equal(registry.getVerifiedInstances().length, 4);
 
   // 1. Ordinary unrelated Transfer on TOKEN_B between ALICE and BOB does NOT dirty PAIR_A or PAIR_B
   const pad = (addr: string) => ethers.zeroPadValue(addr, 32).toLowerCase();
@@ -368,36 +378,23 @@ test("ClaimRegistry builds from synthetic Ready edges, verifies identity once, a
     [],
   );
 
-  // 2. Direct Transfer into PAIR_A dirties ONLY PAIR_A and triggers identity verification ONCE
+  // 2. Direct Transfer into PAIR_A dirties ONLY PAIR_A and returns both sides in the actionGroupKey with 0 RPCs
   const dirtyPairA = await registry.resolveDirtyInstances({
     logs: [{ address: TOKEN_B, topics: [TRANSFER_TOPIC, pad(ALICE), pad(PAIR_A)], data: ethers.toBeHex(500, 32) }],
     source: SOURCE,
-    ethCallBatch,
   });
   assert.equal(dirtyPairA.length, 2);
-  assert.equal(identityRpcCalls, 2);
-  assert.deepEqual(dirtyPairA[0]!.otherTokens, [TOKEN_B]);
-  assert.deepEqual(dirtyPairA[1]!.otherTokens, [TOKEN_A]);
+  assert.ok(dirtyPairA.every((inst) => inst.actionGroupKey === `v2-skim:${PAIR_A.toLowerCase()}`));
 
-  // Repeating dirty resolution on PAIR_A performs ZERO additional identity RPCs
-  await registry.resolveDirtyInstances({
-    logs: [{ address: PAIR_A, topics: [ethers.id("Sync(uint112,uint112)")], data: "0x" }],
-    source: SOURCE,
-    ethCallBatch,
-  });
-  assert.equal(identityRpcCalls, 2);
-
-  // 3. Log emitted ONLY by external dependency DEP_CONTRACT dirties PAIR_B (via TOKEN_C co-dep), NOT PAIR_A!
+  // 3. Log emitted ONLY by independent claim-touch-binding DEP_CONTRACT dirties PAIR_B, NOT PAIR_A!
   const dirtyDep = await registry.resolveDirtyInstances({
     logs: [{ address: DEP_CONTRACT, topics: [REBASE_TOPIC], data: "0x" }],
     source: SOURCE,
-    ethCallBatch,
   });
   assert.equal(dirtyDep.length, 2);
   assert.ok(dirtyDep.every((inst) => inst.target === PAIR_B.toLowerCase()));
-  assert.equal(identityRpcCalls, 4);
 
-  // 4. Token contract fallback: non-Transfer rebase log on TOKEN_B (no touchBindings deps for B) dirties PAIR_A!
+  // 4. Token contract fallback: non-Transfer rebase log on TOKEN_B dirties PAIR_A!
   const dirtyTokenFallback = registry.findDirtyTargetKeys({
     logs: [{ address: TOKEN_B, topics: [REBASE_TOPIC], data: "0x" }],
   });
@@ -405,24 +402,17 @@ test("ClaimRegistry builds from synthetic Ready edges, verifies identity once, a
   assert.ok(dirtyTokenFallback[0]!.endsWith(PAIR_A.toLowerCase()));
 });
 
-test("ClaimSurplusReader deduplicates batched reads, builds claimByToken, and handles onPricingPublished + prefixCalls", async () => {
+test("ClaimSurplusReader deduplicates batched reads, skips deficit action groups, filters <=1 wei dust, and handles onPricingPublished + prefixCalls", async () => {
+  const { rows, bindings, touchMap } = makeTestClaimTables();
   const registry = await ClaimRegistry.build({
-    edges: [
-      { candidateInstanceKey: "e0", selector: UNIV2_SWAP_SELECTOR, poolAddress: PAIR_A, tokenIn: TOKEN_A, tokenOut: TOKEN_B },
-      { candidateInstanceKey: "e1", selector: UNIV2_SWAP_SELECTOR, poolAddress: PAIR_B, tokenIn: TOKEN_A, tokenOut: TOKEN_C },
-    ],
-    verifyEagerly: false,
+    claimInstances: rows,
+    claimBindings: bindings,
+    claimTouchBindings: touchMap,
   });
-  const keyA = registry.targets.find((t) => t.target === PAIR_A.toLowerCase())!.targetKey;
-  const keyB = registry.targets.find((t) => t.target === PAIR_B.toLowerCase())!.targetKey;
-  const instA = registry.seedVerifiedTarget(keyA, [
-    { sideKey: "token0", tokenOut: TOKEN_A, metadata: { reserveIndex: 0 } },
-    { sideKey: "token1", tokenOut: TOKEN_B, metadata: { reserveIndex: 1 } },
-  ]);
-  const instB = registry.seedVerifiedTarget(keyB, [
-    { sideKey: "token0", tokenOut: TOKEN_A, metadata: { reserveIndex: 0 } },
-    { sideKey: "token1", tokenOut: TOKEN_C, metadata: { reserveIndex: 1 } },
-  ]);
+  const instA = registry.getInstancesForActionGroup(`v2-skim:${PAIR_A.toLowerCase()}`);
+  const instB = registry.getInstancesForActionGroup(`v2-skim:${PAIR_B.toLowerCase()}`);
+  assert.equal(instA.length, 2);
+  assert.equal(instB.length, 2);
 
   let batchInvocations = 0;
   let lastBatchedCallsCount = 0;

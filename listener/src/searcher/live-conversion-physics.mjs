@@ -1875,10 +1875,271 @@ export function extractPhysicalFrameConversionPairs(frame, ctx, options = {}) {
 }
 
 /**
+ * Read-only frame-level asset flow inspection for Claim selectors (`0-in-1-out` net of
+ * unconsumed intra-transaction prepaid inflows to `target`).
+ * Never alters Swap/Protocol/Credit classification semantics.
+ */
+export function inspectPhysicalClaimFrame(frame, ctx) {
+  if (!ctx || !ctx.validTree) {
+    return { status: "ambiguous", reason: "invalid-call-tree", claims: [], totalPrepaidIn: 0n };
+  }
+  const n = ctx.byPath.get(frame.path);
+  if (!n || !n.valid || n.kind !== "call" || !ADDR_RE.test(n.target)) {
+    return { status: "ambiguous", reason: "invalid-call-frame", claims: [], totalPrepaidIn: 0n };
+  }
+  if (parsePositiveCallValue(n.value) > 0n) {
+    return { status: "excluded", reason: "msg-value-nonzero", claims: [], totalPrepaidIn: 0n };
+  }
+  if (!ctx.hasAnyNativeOrAssetLogs) {
+    return { status: "excluded", reason: "zero-value-movement", claims: [], totalPrepaidIn: 0n };
+  }
+  if (ctx.parsedLogs.length > 0 && !ctx.logOwners) {
+    return { status: "ambiguous", reason: "unattributable-logs", claims: [], totalPrepaidIn: 0n };
+  }
+
+  const T = n.target;
+  // Find the latest completed committed call to T strictly before n.order (ignoring ancestor calls).
+  let lastSettledSubEnd = -1;
+  const targetCalls = ctx.validTargetCallsByTarget.get(T);
+  if (targetCalls) {
+    for (let i = 0; i < targetCalls.length; i++) {
+      const c = targetCalls[i];
+      if (c.order >= n.order) break;
+      if (c.subEnd < n.order && c.subEnd > lastSettledSubEnd) {
+        lastSettledSubEnd = c.subEnd;
+      }
+    }
+  }
+
+  // Compute global intra-tx unconsumed prepaid inflows to T in (lastSettledSubEnd, n.order).
+  const prepaidInByAsset = new Map();
+  const ambiguousPrepaidAssets = new Set();
+  const prepaidSingle = ctx.prepaidSingleByTo.get(T);
+  if (prepaidSingle) {
+    for (
+      let i = lowerBoundSingleOwner(prepaidSingle, lastSettledSubEnd + 1);
+      i < prepaidSingle.length && prepaidSingle[i].singleOwnerOrder < n.order;
+      i++
+    ) {
+      const sl = prepaidSingle[i];
+      addDelta(prepaidInByAsset, sl.asset, sl.amount);
+    }
+  }
+  const prepaidMulti = ctx.prepaidMultiByTo.get(T);
+  if (prepaidMulti) {
+    for (let i = 0; i < prepaidMulti.length; i++) {
+      const ml = prepaidMulti[i];
+      const firstIn = lowerBoundNums(ml.ownerOrders, lastSettledSubEnd + 1);
+      const hasInWindow = firstIn < ml.ownerOrders.length && ml.ownerOrders[firstIn] < n.order;
+      if (!hasInWindow) continue;
+      const allInWindow =
+        ml.ownerOrders[0] > lastSettledSubEnd && ml.ownerOrders[ml.ownerOrders.length - 1] < n.order;
+      if (allInWindow) {
+        addDelta(prepaidInByAsset, ml.asset, ml.amount);
+      } else {
+        ambiguousPrepaidAssets.add(ml.asset);
+      }
+    }
+  }
+  for (
+    let i = lowerBoundByNodeOrder(ctx.nativeCalls, lastSettledSubEnd + 1);
+    i < ctx.nativeCalls.length && ctx.nativeCalls[i].node.order < n.order;
+    i++
+  ) {
+    const nc = ctx.nativeCalls[i];
+    if (nc.to === T) addDelta(prepaidInByAsset, ZERO_ADDRESS, nc.amount);
+  }
+
+  // Collect movements strictly inside n's call subtree [n.order, n.subEnd].
+  const movements = [];
+  for (
+    let i = lowerBoundByNodeOrder(ctx.nativeCalls, n.order);
+    i < ctx.nativeCalls.length && ctx.nativeCalls[i].node.order <= n.subEnd;
+    i++
+  ) {
+    const nc = ctx.nativeCalls[i];
+    movements.push({ asset: ZERO_ADDRESS, from: nc.from, to: nc.to, amount: nc.amount });
+  }
+  const singleLogs = ctx.singleOwnerLogs;
+  for (
+    let i = lowerBoundSingleOwner(singleLogs, n.order);
+    i < singleLogs.length && singleLogs[i].singleOwnerOrder <= n.subEnd;
+    i++
+  ) {
+    const sl = singleLogs[i];
+    movements.push({ asset: sl.asset, from: sl.from, to: sl.to, amount: sl.amount });
+  }
+  let hasAmbiguousSubtreeLog = false;
+  if (ctx.multiOwnerLogs.length > 0) {
+    const mOrdIdx = lowerBoundNums(ctx.allMultiOwnerOrders, n.order);
+    if (mOrdIdx < ctx.allMultiOwnerOrders.length && ctx.allMultiOwnerOrders[mOrdIdx] <= n.subEnd) {
+      for (let i = 0; i < ctx.multiOwnerLogs.length; i++) {
+        const ml = ctx.multiOwnerLogs[i];
+        const idx = lowerBoundNums(ml.ownerOrders, n.order);
+        if (idx < ml.ownerOrders.length && ml.ownerOrders[idx] <= n.subEnd) {
+          const allInside =
+            ml.ownerOrders[0] >= n.order && ml.ownerOrders[ml.ownerOrders.length - 1] <= n.subEnd;
+          if (allInside) {
+            movements.push({ asset: ml.asset, from: ml.from, to: ml.to, amount: ml.amount });
+          } else {
+            hasAmbiguousSubtreeLog = true;
+          }
+        }
+      }
+    }
+  }
+  if (hasAmbiguousSubtreeLog) {
+    return { status: "ambiguous", reason: "ambiguous-subtree-log-ownership", claims: [], totalPrepaidIn: 0n };
+  }
+  if (movements.length === 0) {
+    return { status: "excluded", reason: "zero-value-movement", claims: [], totalPrepaidIn: 0n };
+  }
+
+  const touchedTargetsInSubtree = new Set();
+  for (let ord = n.order + 1; ord <= n.subEnd; ord++) {
+    const c = ctx.nodes[ord];
+    if (c && c.valid && ADDR_RE.test(c.target)) touchedTargetsInSubtree.add(c.target);
+  }
+  const { callerSide, venueTargets, externalInAssetsToT } = buildCallerSideAndVenueTargets(
+    n,
+    touchedTargetsInSubtree,
+    touchedTargetsInSubtree,
+    movements,
+    ctx,
+  );
+
+  const deltaP = new Map();
+  const deltaVenue = new Map();
+  const callerDebits = new Map();
+  for (const m of movements) {
+    const fromInP = m.from === T || m.from === ZERO_ADDRESS;
+    const toInP =
+      m.to === T ||
+      (m.to === ZERO_ADDRESS && (m.from === n.sender || (m.from === T && externalInAssetsToT.has(m.asset))));
+    if (toInP && !fromInP) addDelta(deltaP, m.asset, m.amount);
+    else if (fromInP && !toInP) addDelta(deltaP, m.asset, -m.amount);
+
+    const fromInV = venueTargets.has(m.from) || m.from === ZERO_ADDRESS;
+    const toInV =
+      venueTargets.has(m.to) ||
+      (m.to === ZERO_ADDRESS && (m.from === n.sender || venueTargets.has(m.from)));
+    if (toInV && !fromInV) addDelta(deltaVenue, m.asset, m.amount);
+    else if (fromInV && !toInV) addDelta(deltaVenue, m.asset, -m.amount);
+
+    if (callerSide.has(m.from) && !callerSide.has(m.to)) {
+      addDelta(callerDebits, m.asset, m.amount);
+    }
+  }
+
+  if (callerDebits.size > 0) {
+    return { status: "excluded", reason: "has-caller-debit", claims: [], totalPrepaidIn: 0n };
+  }
+
+  const effectiveDelta = deltaP.size > 0 ? deltaP : deltaVenue;
+  let pHasPos = false;
+  let pHasNeg = false;
+  for (const v of effectiveDelta.values()) {
+    if (v > 0n) pHasPos = true;
+    else if (v < 0n) pHasNeg = true;
+  }
+  if (pHasPos && !pHasNeg) {
+    return { status: "excluded", reason: "one-sided-inflow-only", claims: [], totalPrepaidIn: 0n };
+  }
+  if (pHasPos && pHasNeg) {
+    return { status: "excluded", reason: "two-sided-conversion-in-frame", claims: [], totalPrepaidIn: 0n };
+  }
+  if (!pHasPos && !pHasNeg) {
+    return { status: "excluded", reason: "zero-value-movement", claims: [], totalPrepaidIn: 0n };
+  }
+
+  const claims = [];
+  let totalPrepaidIn = 0n;
+  for (const [asset, v] of effectiveDelta.entries()) {
+    if (v >= 0n) continue;
+    if (ambiguousPrepaidAssets.has(asset)) {
+      return { status: "ambiguous", reason: "ambiguous-prepaid-self-inflow", claims: [], totalPrepaidIn: 0n };
+    }
+    const outflow = -v;
+    const prepaidIn = prepaidInByAsset.get(asset) ?? 0n;
+    totalPrepaidIn += prepaidIn;
+    const netClaim = outflow > prepaidIn ? outflow - prepaidIn : 0n;
+    if (netClaim > 0n) {
+      claims.push({ tokenOut: asset, outflow, prepaidIn, netClaim });
+    }
+  }
+  if (claims.length === 0) {
+    return { status: "excluded", reason: "prepaid-self-inflow", claims: [], totalPrepaidIn };
+  }
+  claims.sort((a, b) => (a.tokenOut < b.tokenOut ? -1 : a.tokenOut > b.tokenOut ? 1 : 0));
+  return { status: "claim", claims, totalPrepaidIn };
+}
+
+/**
+ * Forward `0-in-1-out` physical gate for Claim selectors (returning detailed `prepaidIn` / `netClaim`).
+ */
+export function verifyDiscoveredClaimPhysical0In1OutWithDetail(edge, ctxOrIndex) {
+  const reject = (error) => ({ error, outflow: 0n, prepaidIn: 0n, netClaim: 0n });
+  if (!edge || typeof edge !== "object") return reject("invalid-claim-coordinates");
+  const sel = typeof edge.selector === "string" ? edge.selector.toLowerCase() : "";
+  if (!SELECTOR_RE.test(sel)) return reject("invalid-claim-coordinates");
+  const pool = typeof (edge.poolAddress ?? edge.selectorTarget ?? edge.target) === "string"
+    ? String(edge.poolAddress ?? edge.selectorTarget ?? edge.target).toLowerCase()
+    : "";
+  if (!ADDR_RE.test(pool) || pool === ZERO_ADDRESS) return reject("invalid-claim-coordinates");
+  if (edge.tokenIn !== undefined && edge.tokenIn !== null && edge.tokenIn !== "") {
+    return reject("claim-forbids-token-in");
+  }
+  const rawOut = typeof edge.tokenOut === "string" ? edge.tokenOut.toLowerCase() : "";
+  if (!ADDR_RE.test(rawOut)) return reject("invalid-claim-coordinates");
+  const tOut = normalizePhysicalAsset(rawOut);
+  if (
+    !isValidOptionalPositiveRaw(edge.amountPoolOutRaw) ||
+    !isValidOptionalPositiveRaw(edge.amountReceivedOutRaw)
+  ) {
+    return reject("invalid-raw-amount");
+  }
+  if (!ctxOrIndex) return { error: null, outflow: 0n, prepaidIn: 0n, netClaim: 0n };
+  const fullCtx = ctxOrIndex.__isLightweightFlowIndex === true ? ctxOrIndex.getFullCtx() : ctxOrIndex;
+  const callPath = typeof edge.callPath === "string" ? edge.callPath : "";
+  const n = fullCtx.byPath?.get(callPath);
+  if (!n || !n.valid || n.kind !== "call" || n.selector !== sel) {
+    return reject("invalid-call-frame");
+  }
+  const inspected = inspectPhysicalClaimFrame({ path: callPath }, fullCtx);
+  if (inspected.status !== "claim") {
+    return reject(inspected.reason || "non-claim-frame");
+  }
+  const match = inspected.claims.find((c) => c.tokenOut === tOut || normalizePhysicalAsset(c.tokenOut) === tOut);
+  if (!match || match.netClaim <= 0n) {
+    return reject("unobserved-or-prepaid-claim-outflow");
+  }
+  return { error: null, outflow: match.outflow, prepaidIn: match.prepaidIn, netClaim: match.netClaim };
+}
+
+/** Live forward 0-in-1-out soundness gate for Claim observations (`null` = valid). */
+export function verifyDiscoveredClaimPhysical0In1Out(edge, ctxOrIndex) {
+  return verifyDiscoveredClaimPhysical0In1OutWithDetail(edge, ctxOrIndex).error;
+}
+
+/**
  * Classify `frame` and, when `reason === null` with a unique 1-in-1-out flow,
  * also return normalized `{ assetIn, assetOut }` for Gate 1 unwind bucket accounting.
+ * For selectors in `options.claimSelectors`, runs `inspectPhysicalClaimFrame` instead
+ * (returning objective non-claim exclusion reasons only; ambiguous/valid claims stay `null`).
  */
 export function classifyPhysicalNonConversionFrameWithFlow(frame, ctx, options = {}) {
+  const claimSelectors = options.claimSelectors;
+  if (claimSelectors && claimSelectors.size > 0) {
+    const n = ctx?.byPath?.get(frame.path);
+    const frameSel = typeof frame.selector === "string" ? frame.selector.toLowerCase() : n?.selector ?? "";
+    if (frameSel && claimSelectors.has(frameSel)) {
+      const inspected = inspectPhysicalClaimFrame(frame, ctx);
+      if (inspected.status === "excluded") {
+        return { reason: inspected.reason, flow: null };
+      }
+      return { reason: null, flow: null };
+    }
+  }
   const reason = classifyPhysicalNonConversionFrame(frame, ctx, options);
   if (reason !== null) return { reason, flow: null };
   const { pairs } = extractPhysicalFrameConversionPairs(frame, ctx, options);
@@ -2025,6 +2286,9 @@ export function verifyDiscoveredEdgePhysical1In1Out(edge, ctxOrIndex, options = 
   if (!edge || typeof edge !== "object") return "invalid-edge-coordinates";
   const sel = typeof edge.selector === "string" ? edge.selector.toLowerCase() : "";
   if (!SELECTOR_RE.test(sel)) return "invalid-edge-coordinates";
+  if (options.claimSelectors && options.claimSelectors.has(sel)) {
+    return verifyDiscoveredClaimPhysical0In1Out(edge, ctxOrIndex);
+  }
   const pool = typeof (edge.poolAddress ?? edge.selectorTarget) === "string"
     ? String(edge.poolAddress ?? edge.selectorTarget).toLowerCase()
     : "";

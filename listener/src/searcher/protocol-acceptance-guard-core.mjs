@@ -11,6 +11,7 @@ export const ACCEPTANCE_RECEIPT_FILENAME = "protocol-acceptance-receipt.json";
 export const PRICING_HASH_SCHEMA_VERSION = 2;
 export const ACCEPTANCE_GATE1_MIN_DISCOVERY_PCT = 85;
 export const ACCEPTANCE_GATE2_MIN_QUOTED_PCT = 85;
+export const CLAIM_ACCEPTANCE_SCHEMA_VERSION = 2;
 
 const sha256Bytes = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const sha256Json = (value) => sha256Bytes(Buffer.from(JSON.stringify(value), "utf8"));
@@ -156,8 +157,10 @@ export function resolveAcceptanceLayout(acceptanceRoot = DEFAULT_PROTOCOL_ACCEPT
     exclusionsCacheFile: join(root, "tables", "prices", "exclusions-cache.json"),
     programBindingsDir: join(root, "tables", "program-bindings"),
     programBindingsCacheFile: join(root, "tables", "prices", "program-bindings.json"),
+    claimBindingsFile: join(root, "claim-bindings.json"),
     touchBindingsDir: join(root, "tables", "touch-bindings"),
     touchBindingsFile: join(root, "tables", "touch-bindings", "edge-touch-bindings.ndjson.gz"),
+    claimTouchBindingsFile: join(root, "tables", "touch-bindings", "claim-touch-bindings.ndjson.gz"),
     priceMetaFile: join(root, "tables", "prices", "meta.json"),
     effectiveSnapshotFile: join(root, "tables", "prices", "effective-snapshot.v8"),
     effectiveReplayFile: join(root, "tables", "prices", "effective-replay.v8"),
@@ -510,8 +513,13 @@ export function assertProtocolAcceptanceLaunchReady({
       continue;
     }
     const m = rec.metrics;
-    if (!hasPassingMetrics(m)) {
-      violations.push(`${family.selector}: incomplete metrics in PASS receipt`);
+    const isClaimFamily = family.domain === "claim";
+    if (isClaimFamily ? !hasPassingClaimMetrics(m, receipt) : !hasPassingMetrics(m)) {
+      violations.push(
+        isClaimFamily
+          ? `${family.selector}: incomplete or legacy claim metrics in PASS receipt (requires claimAcceptanceSchemaVersion=${CLAIM_ACCEPTANCE_SCHEMA_VERSION} and 4-gate metrics + sealed claimBindings/claimTouchBindings)`
+          : `${family.selector}: incomplete metrics in PASS receipt`,
+      );
     }
   }
   if (violations.length > 0 && enforcement === "enforce") {
@@ -527,6 +535,57 @@ export function assertProtocolAcceptanceLaunchReady({
     tableAnchorBlock: receipt.tableAnchorBlock,
     ageBlocks: currentHead - receipt.tableAnchorBlock,
   });
+}
+
+function hasSealedClaimTablesInReceipt(receipt) {
+  return Boolean(
+    receipt &&
+      receipt.claimBindings &&
+      typeof receipt.claimBindings.path === "string" &&
+      receipt.claimBindings.path.length > 0 &&
+      typeof receipt.claimBindings.sha256 === "string" &&
+      /^[a-f0-9]{64}$/.test(receipt.claimBindings.sha256) &&
+      receipt.claimTouchBindings &&
+      typeof receipt.claimTouchBindings.path === "string" &&
+      receipt.claimTouchBindings.path.length > 0 &&
+      typeof receipt.claimTouchBindings.sha256 === "string" &&
+      /^[a-f0-9]{64}$/.test(receipt.claimTouchBindings.sha256),
+  );
+}
+
+function hasLiveActiveClaimMetrics(m, receipt) {
+  return Boolean(
+    m &&
+      m.claimAcceptanceSchemaVersion === CLAIM_ACCEPTANCE_SCHEMA_VERSION &&
+      typeof m.quotedEdges === "number" &&
+      m.quotedEdges > 0 &&
+      typeof m.txDiscoveryPct === "number" &&
+      m.txDiscoveryPct >= ACCEPTANCE_GATE1_MIN_DISCOVERY_PCT &&
+      typeof m.fullTxDiscoveryPct === "number" &&
+      m.fullTxDiscoveryPct >= ACCEPTANCE_GATE1_MIN_DISCOVERY_PCT &&
+      typeof m.effectiveQuotedPct === "number" &&
+      m.effectiveQuotedPct >= ACCEPTANCE_GATE2_MIN_QUOTED_PCT &&
+      m.allProgramsVerified === true &&
+      m.refreshCompletenessOk === true &&
+      hasSealedClaimTablesInReceipt(receipt),
+  );
+}
+
+function hasPassingClaimMetrics(m, receipt) {
+  if (hasLiveActiveClaimMetrics(m, receipt)) return true;
+  if (
+    m &&
+    m.claimAcceptanceSchemaVersion === CLAIM_ACCEPTANCE_SCHEMA_VERSION &&
+    m.dormantZeroTx === true &&
+    m.validSelectorTxCount === 0 &&
+    m.discoveredEdges === 0 &&
+    m.quotedEdges === 0 &&
+    m.allProgramsVerified === true &&
+    m.refreshCompletenessOk === true
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function hasLiveActiveMetrics(m) {
@@ -545,9 +604,6 @@ function hasLiveActiveMetrics(m) {
 
 function hasPassingMetrics(m) {
   if (hasLiveActiveMetrics(m)) return true;
-  if (m && m.claimVerified === true && m.allProgramsVerified === true) {
-    return true;
-  }
   if (
     m &&
     m.dormantZeroTx === true &&
@@ -639,8 +695,11 @@ export function resolveUnifiedAcceptanceRuntimeInputs({
       familyEnv[envKey] = defaultEnabled ? "1" : "0";
       if (defaultEnabled) infraSelectors.push(selector);
     } else if (domain === "claim") {
-      // Claim families share the unified 4-file source layout and MUST pass
-      // acceptance with matching semanticDigest + claimVerified metrics in enforce mode.
+      // Claim families MUST pass orthogonal 4-gate acceptance (schema v2) with
+      // matching semanticDigest, >= 85% Gate 1 tx/fullTx discovery, >= 85% Gate 2
+      // native anchorBlock cold readiness, Gate 3 BotVM conservation, Gate 4 touch
+      // completeness, and sealed claim-bindings + claim-touch-bindings tables.
+      // Static legacy `claimVerified: true` receipts are strictly rejected in enforce mode.
       const adaptedInfo = adaptedBySelector.get(selector);
       const rec = receipt.families?.[selector];
       const advisoryEligible = Boolean(adaptedInfo) && (defaultEnabled || rec?.status === "PASS");
@@ -651,8 +710,7 @@ export function resolveUnifiedAcceptanceRuntimeInputs({
               rec &&
                 rec.status === "PASS" &&
                 rec.semanticDigest === adaptedInfo.semanticDigest &&
-                rec.metrics?.claimVerified === true &&
-                rec.metrics?.allProgramsVerified === true,
+                hasLiveActiveClaimMetrics(rec.metrics, receipt),
             )
         : false;
       if (explicitEnv === "0") claimEnabled = false;
@@ -778,6 +836,58 @@ export function resolveUnifiedAcceptanceRuntimeInputs({
     touchBindingsSha256 = sha256Bytes(readFileSync(layout.touchBindingsFile));
   }
 
+  let claimBindingsPath;
+  let claimBindingsSha256;
+  if (
+    receipt.claimBindings &&
+    typeof receipt.claimBindings.path === "string" &&
+    typeof receipt.claimBindings.sha256 === "string"
+  ) {
+    const candidatePath = resolve(layout.root, receipt.claimBindings.path);
+    if (existsSync(candidatePath)) {
+      claimBindingsPath = candidatePath;
+      claimBindingsSha256 = sha256Bytes(readFileSync(candidatePath));
+      if (!advisory) {
+        assert.equal(
+          claimBindingsSha256,
+          receipt.claimBindings.sha256.toLowerCase(),
+          `claim bindings SHA-256 mismatch at ${candidatePath}`,
+        );
+      }
+    } else if (!advisory && claimSelectors.length > 0) {
+      throw new Error(`missing sealed claim bindings table declared in receipt at ${candidatePath}`);
+    }
+  } else if (existsSync(layout.claimBindingsFile)) {
+    claimBindingsPath = layout.claimBindingsFile;
+    claimBindingsSha256 = sha256Bytes(readFileSync(layout.claimBindingsFile));
+  }
+
+  let claimTouchBindingsPath;
+  let claimTouchBindingsSha256;
+  if (
+    receipt.claimTouchBindings &&
+    typeof receipt.claimTouchBindings.path === "string" &&
+    typeof receipt.claimTouchBindings.sha256 === "string"
+  ) {
+    const candidatePath = resolve(layout.root, receipt.claimTouchBindings.path);
+    if (existsSync(candidatePath)) {
+      claimTouchBindingsPath = candidatePath;
+      claimTouchBindingsSha256 = sha256Bytes(readFileSync(candidatePath));
+      if (!advisory) {
+        assert.equal(
+          claimTouchBindingsSha256,
+          receipt.claimTouchBindings.sha256.toLowerCase(),
+          `claim touch bindings SHA-256 mismatch at ${candidatePath}`,
+        );
+      }
+    } else if (!advisory && claimSelectors.length > 0) {
+      throw new Error(`missing sealed claim touch bindings table declared in receipt at ${candidatePath}`);
+    }
+  } else if (existsSync(layout.claimTouchBindingsFile)) {
+    claimTouchBindingsPath = layout.claimTouchBindingsFile;
+    claimTouchBindingsSha256 = sha256Bytes(readFileSync(layout.claimTouchBindingsFile));
+  }
+
   return Object.freeze({
     layout,
     receiptPath: layout.receiptFile,
@@ -791,6 +901,10 @@ export function resolveUnifiedAcceptanceRuntimeInputs({
     programBindingsDir: layout.programBindingsDir,
     programBindingsCacheFile: layout.programBindingsCacheFile,
     ...(touchBindingsPath && touchBindingsSha256 ? { touchBindingsPath, touchBindingsSha256 } : {}),
+    ...(claimBindingsPath && claimBindingsSha256 ? { claimBindingsPath, claimBindingsSha256 } : {}),
+    ...(claimTouchBindingsPath && claimTouchBindingsSha256
+      ? { claimTouchBindingsPath, claimTouchBindingsSha256 }
+      : {}),
     familyEnv: Object.freeze(familyEnv),
     activeSelectors: Object.freeze(activeSelectors),
     creditSelectors: Object.freeze(creditSelectors),

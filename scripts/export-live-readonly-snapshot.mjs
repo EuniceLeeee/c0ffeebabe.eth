@@ -39,10 +39,13 @@ const ALLOWED_READY_FILES = new Set([
   "selected-authority.json",
   "edge-touch-bindings.ndjson.gz",
   "claim-instances.ndjson.gz",
+  "claim-manifest.json",
+  "claim-touch-bindings.ndjson.gz",
 ]);
 const ALLOWED_ACCEPTANCE_TOP_FILES = new Set([
   "activation.json",
   "protocol-acceptance-receipt.json",
+  "claim-bindings.json",
 ]);
 const ALLOWED_CACHE_FILES = new Set([
   "program-bindings-cache.json",
@@ -339,6 +342,13 @@ function collectAllowlistedReleaseEntries(rootReal, readyDirReal) {
       pushFile("acceptance/tables/touch-bindings/edge-touch-bindings.ndjson.gz", touchFile);
       if (!addedTarPaths.has("ready/edge-touch-bindings.ndjson.gz")) {
         pushFile("ready/edge-touch-bindings.ndjson.gz", touchFile);
+      }
+    }
+    const claimTouchFile = join(accReal, "tables", "touch-bindings", "claim-touch-bindings.ndjson.gz");
+    if (existsSync(claimTouchFile)) {
+      pushFile("acceptance/tables/touch-bindings/claim-touch-bindings.ndjson.gz", claimTouchFile);
+      if (!addedTarPaths.has("ready/claim-touch-bindings.ndjson.gz")) {
+        pushFile("ready/claim-touch-bindings.ndjson.gz", claimTouchFile);
       }
     }
     const progDir = join(accReal, "program-bindings");

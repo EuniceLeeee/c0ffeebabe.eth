@@ -15,6 +15,7 @@ import {
   readParquetStoreManifest,
   resolveBigQuerySyncWindowFromDays,
   resolveTraceWindowFromParquetStore,
+  runParquetClaimSources,
   runParquetCombinedEdgesAndCensus,
   runParquetFundingSources,
   syncParquetTraceStore,
@@ -41,6 +42,20 @@ import {
   type SelectorIncrementalFingerprint,
   type UpstreamEdgeRow,
 } from "./sql-incremental-merge.js";
+
+import {
+  buildClaimInstancesFromObservations,
+  mergeClaimObservations,
+  readRawClaimObservationsGz,
+  writeClaimInstancesAndManifest,
+  writeRawClaimObservationsGz,
+  type ClaimManifestDocument,
+  type RawClaimObservationRow,
+} from "./sql-claim-tables.js";
+import {
+  selectorNativeFamilyId,
+  type SelectorNativeExecutionDefinition,
+} from "./venues/selector-native-definition.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const listenerDir = path.resolve(__dirname, "../..");
@@ -147,6 +162,7 @@ export async function writePrettyJsonArray(filePath: string, items: readonly unk
 
 function extractDirectStateActivation(): {
   readonly tradingSelectors: readonly string[];
+  readonly claimSelectors: readonly string[];
   readonly envMap: Record<string, string>;
 } {
   const probe = spawnSync(
@@ -158,6 +174,7 @@ function extractDirectStateActivation(): {
       "-e",
       `import { GENERATED_PRODUCTION_FAMILY_ENTRIES as es } from './src/searcher/generated/production-family-entries.generated.ts';
        const tradingSelectors = [];
+       const claimSelectors = [];
        const envMap = {};
        for (const e of es) {
          const m = e.module.selectorFamilyModule;
@@ -165,20 +182,24 @@ function extractDirectStateActivation(): {
          const isDirectTrading =
            m.activation.defaultEnabled &&
            ((Boolean(d.directState) && (d.domain === 'swap' || d.domain === 'protocol')) || d.domain === 'credit');
+         const isClaim = d.domain === 'claim' && m.activation.defaultEnabled;
          if (isDirectTrading) tradingSelectors.push(d.selector);
-         const v = d.domain === 'funding' ? m.activation.defaultEnabled : isDirectTrading;
+         if (isClaim) claimSelectors.push(d.selector);
+         const v = d.domain === 'funding' || d.domain === 'claim' ? m.activation.defaultEnabled : isDirectTrading;
          const k = m.activation.envKey;
          if (k in envMap && envMap[k] !== (v ? '1' : '0')) throw new Error('conflicting envKey ' + k);
          envMap[k] = v ? '1' : '0';
        }
        tradingSelectors.sort();
-       console.log(JSON.stringify({ tradingSelectors, envMap }));`,
+       claimSelectors.sort();
+       console.log(JSON.stringify({ tradingSelectors, claimSelectors, envMap }));`,
     ],
     { cwd: listenerDir, encoding: "utf8" },
   );
   assert.equal(probe.status, 0, `failed to extract directState activation map: ${probe.stderr}`);
   return JSON.parse(probe.stdout.trim()) as {
     readonly tradingSelectors: readonly string[];
+    readonly claimSelectors: readonly string[];
     readonly envMap: Record<string, string>;
   };
 }
@@ -881,20 +902,25 @@ export async function runIncrementalExport(options: {
   assert(!fs.existsSync(outDir), `output directory already exists (exports are immutable): ${outDir}`);
 
   let tradingSelectors: readonly string[] = [];
+  let claimSelectors: readonly string[] = [];
   if (options.directStateOnly) {
     const extracted = extractDirectStateActivation();
     tradingSelectors = extracted.tradingSelectors;
+    claimSelectors = extracted.claimSelectors;
     Object.assign(process.env, extracted.envMap);
-    console.error(`[0/6] Pinned ${tradingSelectors.length} directState swap/protocol selectors in process env.`);
+    console.error(
+      `[0/6] Pinned ${tradingSelectors.length} directState swap/protocol/credit + ${claimSelectors.length} claim selector(s) in process env.`,
+    );
   }
 
   const [
     { sha },
     { checkTraceWindow },
     { renderIndependentTraceEdges },
-    { enabledConversionDefinitions, enabledDiscoveryDefinitions },
+    { enabledClaimDefinitions, enabledConversionDefinitions, enabledDiscoveryDefinitions },
     { renderSqlFundingSources },
     { splitSqlFundingRows },
+    { buildClaimDiscoveryUdfPlan },
     { exportIndependentLive },
   ] = await Promise.all([
     importScriptModule("selector-query-client.mjs"),
@@ -903,8 +929,16 @@ export async function runIncrementalExport(options: {
     importScriptModule("selector-live-conversions.mjs"),
     importScriptModule("selector-funding-sql.mjs"),
     importScriptModule("selector-live-funding-export.mjs"),
+    importScriptModule("selector-claim-sql.mjs"),
     importScriptModule("selector-independent-live-export.mjs"),
   ]);
+
+  const activeClaimDefs = enabledClaimDefinitions() as readonly SelectorNativeExecutionDefinition[];
+  const familyIdByClaimSelector = new Map<string, string>();
+  for (const d of activeClaimDefs) {
+    familyIdByClaimSelector.set(d.selector.toLowerCase(), selectorNativeFamilyId(d));
+  }
+  claimSelectors = [...familyIdByClaimSelector.keys()].sort();
 
   if (options.directStateOnly) {
     const activeConv = enabledConversionDefinitions().map((d: any) => String(d.selector)).sort();
@@ -966,13 +1000,32 @@ export async function runIncrementalExport(options: {
 
   // Detect any selector definition / discovery rule changes since priorExportDir
   const currentFingerprints = computeSelectorIncrementalFingerprints(enabledDiscoveryDefinitions(), repoRoot);
+  const currentClaimFingerprints = computeSelectorIncrementalFingerprints(activeClaimDefs, repoRoot);
   const priorHookStates = new Map<string, HookDataState>();
   const replacedSelectors = new Set<string>();
+  const replacedClaimSelectors = new Set<string>();
+  const priorClaimObsPath = path.join(priorDir, "upstream/claim-observations.ndjson.gz");
+  const priorClaimManifestPath = path.join(priorDir, "runtime-input/claim-manifest.json");
+  const hasPriorClaimArtifacts = fs.existsSync(priorClaimObsPath) && fs.existsSync(priorClaimManifestPath);
+  let priorClaimCensus: Record<string, SelectorTxCensusEntry> = {};
+  if (fs.existsSync(priorClaimManifestPath)) {
+    try {
+      const priorCm = JSON.parse(await fsp.readFile(priorClaimManifestPath, "utf8")) as ClaimManifestDocument;
+      if (priorCm.claimCensus) {
+        for (const [k, v] of Object.entries(priorCm.claimCensus)) {
+          priorClaimCensus[k.toLowerCase()] = v;
+        }
+      }
+    } catch {
+      // Ignore malformed legacy claim manifest; full backfill below will replace it.
+    }
+  }
 
   if (fs.existsSync(priorLedgerPath)) {
     const ledger = JSON.parse(await fsp.readFile(priorLedgerPath, "utf8")) as {
       readonly format: string;
       readonly selectorFingerprints: readonly SelectorIncrementalFingerprint[];
+      readonly claimSelectorFingerprints?: readonly SelectorIncrementalFingerprint[];
       readonly hookStates: readonly IncrementalLedgerEntry[];
     };
     assert.equal(ledger.format, "sql-incremental-ledger/v1");
@@ -994,10 +1047,31 @@ export async function runIncrementalExport(options: {
         replacedSelectors.add(priorSel);
       }
     }
+    const priorClaimFpMap = new Map(
+      (ledger.claimSelectorFingerprints ?? []).map((fp) => [fp.selector.toLowerCase(), fp]),
+    );
+    for (const [sel, curFp] of currentClaimFingerprints.entries()) {
+      const prevFp = priorClaimFpMap.get(sel);
+      if (
+        !hasPriorClaimArtifacts ||
+        !prevFp ||
+        prevFp.discoverySha256 !== curFp.discoverySha256 ||
+        prevFp.definitionSha256 !== curFp.definitionSha256 ||
+        !priorClaimCensus[sel]
+      ) {
+        replacedClaimSelectors.add(sel);
+      }
+    }
+    for (const priorSel of priorClaimFpMap.keys()) {
+      if (!currentClaimFingerprints.has(priorSel)) {
+        replacedClaimSelectors.add(priorSel);
+      }
+    }
     for (const h of ledger.hookStates) {
       priorHookStates.set(h.key, h.hookDataState);
     }
   } else {
+    for (const sel of claimSelectors) replacedClaimSelectors.add(sel);
     const expectedPriorSql = await renderIndependentTraceEdges(priorWindow, {
       liveSelectorsOnly: true,
       executionParams: true,
@@ -1011,6 +1085,12 @@ export async function runIncrementalExport(options: {
       "prior export lacks incremental-ledger.json and discovery SQL/definitions changed; run a baseline export or supply ledger",
     );
   }
+  const activeReplacedClaimSelectors = [...replacedClaimSelectors].filter((s) => currentClaimFingerprints.has(s)).sort();
+  const unchangedClaimSelectors = claimSelectors.filter((s) => !replacedClaimSelectors.has(s));
+  let deltaClaimObservations: readonly RawClaimObservationRow[] = [];
+  let deltaClaimCensus: Record<string, SelectorTxCensusEntry> | undefined;
+  let replacementClaimObservations: readonly RawClaimObservationRow[] = [];
+  let replacementClaimCensus: Record<string, SelectorTxCensusEntry> | undefined;
 
   const activeReplacedSelectors = [...replacedSelectors].filter((s) => currentFingerprints.has(s));
   const unchangedSelectors = tradingSelectors
@@ -1349,6 +1429,58 @@ export async function runIncrementalExport(options: {
       nextAllSelectorCensus = fullAll.document;
     }
 
+    // Independent Claim Parquet discovery pass (never touches Swap upstream/edges.json).
+    if (claimSelectors.length > 0) {
+      if (scopedDeltaWindow && unchangedClaimSelectors.length > 0) {
+        console.error(
+          `[4e/6] Scanning delta Claim observations (${scopedDeltaWindow.fromBlock}..${scopedDeltaWindow.toBlock}) for ${unchangedClaimSelectors.length} selector(s)...`,
+        );
+        const claimUdf = await buildClaimDiscoveryUdfPlan({ selectors: unchangedClaimSelectors });
+        const deltaClaims = await runParquetClaimSources({
+          storeUri: parquetStoreUri,
+          selectors: unchangedClaimSelectors,
+          udfBody: claimUdf.udfBody,
+          allowedDiscoveryTopics: claimUdf.allowedDiscoveryTopics,
+          winFrom: scopedDeltaWindow.fromBlock,
+          winTo: scopedDeltaWindow.toBlock,
+          mergeCensus: (prior, delta, limit) =>
+            mergeSelectorTxCounts({
+              selectors: unchangedClaimSelectors,
+              prior,
+              delta,
+              maxUncoveredTargets: limit,
+            }),
+        });
+        if (deltaClaims.colabSession) colabSessions.push(deltaClaims.colabSession);
+        deltaClaimObservations = deltaClaims.observations;
+        deltaClaimCensus = deltaClaims.census;
+      }
+      if (activeReplacedClaimSelectors.length > 0) {
+        console.error(
+          `[4e/6] Full-window Claim discovery/backfill (${targetWindow.fromBlock}..${targetWindow.toBlock}) for ${activeReplacedClaimSelectors.length} selector(s): ${activeReplacedClaimSelectors.join(", ")}...`,
+        );
+        const claimUdf = await buildClaimDiscoveryUdfPlan({ selectors: activeReplacedClaimSelectors });
+        const fullClaims = await runParquetClaimSources({
+          storeUri: parquetStoreUri,
+          selectors: activeReplacedClaimSelectors,
+          udfBody: claimUdf.udfBody,
+          allowedDiscoveryTopics: claimUdf.allowedDiscoveryTopics,
+          winFrom: targetWindow.fromBlock,
+          winTo: targetWindow.toBlock,
+          mergeCensus: (prior, delta, limit) =>
+            mergeSelectorTxCounts({
+              selectors: activeReplacedClaimSelectors,
+              prior,
+              delta,
+              maxUncoveredTargets: limit,
+            }),
+        });
+        if (fullClaims.colabSession) colabSessions.push(fullClaims.colabSession);
+        replacementClaimObservations = fullClaims.observations;
+        replacementClaimCensus = fullClaims.census;
+      }
+    }
+
     return scopedDeltaWindow;
   });
   const deltaWindow = colabScope.result;
@@ -1428,11 +1560,50 @@ export async function runIncrementalExport(options: {
     window: targetWindow,
     edgesSha256,
     selectorFingerprints: [...currentFingerprints.values()],
+    claimSelectorFingerprints: [...currentClaimFingerprints.values()],
     hookStates: [...merged.hookStates.entries()].map(([key, hookDataState]) => ({ key, hookDataState })),
   };
   await fsp.writeFile(path.join(upstreamDir, "incremental-ledger.json"), JSON.stringify(ledgerDoc) + "\n", {
     flag: "wx",
     mode: 0o644,
+  });
+
+  // Merge Claim observations idempotently by (chainId, blockHash, txHash, traceAddress, tokenOut)
+  // and write independent claim-instances.ndjson.gz + claim-manifest.json.
+  const priorClaimObservations = hasPriorClaimArtifacts ? await readRawClaimObservationsGz(priorClaimObsPath) : [];
+  const mergedClaimObservations = mergeClaimObservations({
+    priorObservations: priorClaimObservations,
+    deltaObservations: deltaClaimObservations,
+    replacementObservations: replacementClaimObservations,
+    fromBlock: targetWindow.fromBlock,
+    toBlock: targetWindow.toBlock,
+    cutoffHash: targetWindow.headHash,
+    replacedSelectors: replacedClaimSelectors,
+    activeSelectors: new Set(claimSelectors),
+  });
+  await writeRawClaimObservationsGz(path.join(upstreamDir, "claim-observations.ndjson.gz"), mergedClaimObservations);
+  const mergedClaimCensus =
+    claimSelectors.length > 0
+      ? mergeSelectorTxCounts({
+          selectors: claimSelectors,
+          prior: priorClaimCensus,
+          delta: deltaClaimCensus,
+          replacedSelectors: replacedClaimSelectors,
+          replacement: replacementClaimCensus,
+        })
+      : {};
+  const mergedClaimInstances = buildClaimInstancesFromObservations({
+    observations: mergedClaimObservations,
+    familyIdBySelector: familyIdByClaimSelector,
+  });
+  const writtenClaims = await writeClaimInstancesAndManifest({
+    outDir: upstreamDir,
+    instances: mergedClaimInstances,
+    fromBlock: targetWindow.fromBlock,
+    toBlock: targetWindow.toBlock,
+    cutoffHash: targetWindow.headHash,
+    selectors: claimSelectors,
+    claimCensus: mergedClaimCensus,
   });
 
   console.error(`[5b/6] Building pre-dedup selector call/tx parity census -> ${outDir}/selector-tx-counts.json...`);
@@ -1509,8 +1680,9 @@ export async function runIncrementalExport(options: {
     selectorTxCensusMode = "full-window-backfill";
   }
 
+  const selectorTxCountsWithClaims = { ...selectorTxCountsDoc, ...mergedClaimCensus };
   const selectorTxCountsPath = path.join(outDir, "selector-tx-counts.json");
-  const selectorTxCountsText = JSON.stringify(selectorTxCountsDoc, null, 2) + "\n";
+  const selectorTxCountsText = JSON.stringify(selectorTxCountsWithClaims, null, 2) + "\n";
   await fsp.writeFile(selectorTxCountsPath, selectorTxCountsText, { flag: "wx", mode: 0o644 });
   const selectorTxCountsSha256 = sha256(selectorTxCountsText);
   if (nextAllSelectorCensus) {
@@ -1532,6 +1704,8 @@ export async function runIncrementalExport(options: {
     previousSha256,
     funding: mergedFundingPath,
     fundingSha256,
+    claims: writtenClaims.manifestPath,
+    claimsSha256: writtenClaims.manifestSha256,
     out: projectedDir,
   });
 
@@ -1540,6 +1714,8 @@ export async function runIncrementalExport(options: {
     "candidate-instances.ndjson.gz",
     "fixed-edge-manifest.json",
     "funding.json",
+    "claim-instances.ndjson.gz",
+    "claim-manifest.json",
     "sql-live-input.json",
   ];
   const fileDigests: { name: string; sha256: string }[] = [];
