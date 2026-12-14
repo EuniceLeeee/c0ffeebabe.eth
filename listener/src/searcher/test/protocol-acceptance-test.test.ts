@@ -3669,3 +3669,108 @@ test("Gate 3 Gap 3: 0-quoted program is challenged when unquoted non-excluded ga
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("oracleTouch PropAMM family with 100% pool-inactive-at-anchor edges passes acceptance and remains enabled with standby programs in Live runtime", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "accept-propamm-standby-"));
+  try {
+    const venuesRoot = join(dir, "venues");
+    const acceptanceRoot = join(dir, "acceptance");
+    const sigStatic = "function staticDepletedSwap(uint256,uint256)";
+    const selStatic = FunctionFragment.from(sigStatic).selector.toLowerCase();
+    const sigOracle = "function propAmmSwap(address,address,uint256)";
+    const selOracle = FunctionFragment.from(sigOracle).selector.toLowerCase();
+
+    const fActive = writeSyntheticFamily(venuesRoot, SIG_1, { enabled: true, programIds: ["p0"] });
+    writeSyntheticFamily(venuesRoot, sigStatic, { enabled: true, programIds: ["s0"] });
+    const fOracle = writeSyntheticFamily(venuesRoot, sigOracle, { enabled: true, programIds: ["prop0"] });
+
+    // Add declarative oracleTouch metadata to the PropAMM family definition (matching compiled oracle.json output)
+    const oracleDefPath = join(fOracle.familyDir, `selector-${selOracle.slice(2)}.json`);
+    const oracleDefRaw = JSON.parse(readFileSync(oracleDefPath, "utf8"));
+    oracleDefRaw.directState.on = ["call-target", "log-emitter", "asset-transfer-endpoint", "oracle"];
+    oracleDefRaw.oracleTouch = {
+      format: "selector-oracle-touch/v1",
+      probes: [
+        {
+          id: "prop-amm-oracle",
+          kind: "oracle-getters",
+          rootCalls: [{ to: "$pool", call: "function oracle() view returns (address)" }],
+        },
+      ],
+    };
+    writeFileSync(oracleDefPath, JSON.stringify(oracleDefRaw, null, 2) + "\n");
+
+    const edges = [
+      makeEdge("e-active", SEL_1, POOL_A),
+      makeEdge("e-static", selStatic, POOL_B),
+      makeEdge("e-propamm", selOracle, "0x0000000000000000000000000000000000003003"),
+    ];
+    const quoted = new Map([["e-active", fActive.programKeysById.get("p0")!]]);
+    const txCounts = new Map<string, PhysicalSelectorCensusEntry>([
+      [SEL_1, makeCensus(20, 20)],
+      [selStatic, makeCensus(20, 20)],
+      [selOracle, makeCensus(20, 20)],
+    ]);
+    const inactiveClassifier: OnChainClassifier = {
+      async classifyTargets(targets) {
+        return new Map(
+          targets.map((t) => [
+            t.edge.candidateInstanceKey,
+            t.edge.selector === selOracle
+              ? ({ kind: "exclude", reason: "pool-inactive-at-anchor" } as const)
+              : ({ kind: "exclude", reason: "shallow-pool-depth" } as const),
+          ]),
+        );
+      },
+    };
+    const baseProvider = buildMockProvider({
+      anchorBlock: 22_000_000,
+      edges,
+      quotedProgramKeyByEdgeId: quoted,
+      txCountsBySelector: txCounts,
+    });
+    const provider: AcceptanceTableProvider = {
+      async buildTables(inp) {
+        const b = await baseProvider.buildTables(inp);
+        return { ...b, classifier: inactiveClassifier };
+      },
+    };
+
+    const res = await runUnifiedProtocolAcceptance({
+      venuesRoot,
+      acceptanceRoot,
+      currentHead: 22_000_000,
+      tableProvider: provider,
+      prefixReplayer: async () => ({
+        passed: true,
+        witnessTxHash: `0x${"9".repeat(64)}`,
+        preStateExactMatch: false,
+        postVictimBackrunOk: true,
+      }),
+    });
+    assert.equal(res.receipt.families[selOracle]?.status, "PASS");
+    assert.equal(res.receipt.families[selOracle]?.metrics.depletedNoViableDepth, true);
+
+    const layout = resolveAcceptanceLayout(acceptanceRoot);
+    mkdirSync(layout.edgesDir, { recursive: true });
+    mkdirSync(layout.programBindingsDir, { recursive: true });
+    writeFileSync(join(layout.edgesDir, "sql-live-input.json"), "{}\n");
+
+    const liveInputs = resolveUnifiedAcceptanceRuntimeInputs({
+      venuesRoot,
+      acceptanceRoot,
+      currentHead: 22_000_050,
+    });
+    assert.ok(
+      liveInputs.activeSelectors.includes(selOracle),
+      "oracleTouch PropAMM family with 100% pool-inactive-at-anchor edges must remain active for builder-state-stream / mempool",
+    );
+    assert.deepEqual(liveInputs.standbyProgramsBySelector[selOracle], ["prop0"]);
+    assert.ok(
+      liveInputs.disabledSelectors.includes(selStatic),
+      "non-oracleTouch depleted static AMM family must remain auto-disabled",
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

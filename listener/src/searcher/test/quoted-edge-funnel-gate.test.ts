@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,6 +8,7 @@ import { AbiCoder, toBeHex } from "ethers";
 import { RuntimeAmountProgram } from "../../adapters/runtime-amount-program.js";
 import { compileSelectorExecutionSource, readSelectorProgramSourcesSync } from "../build-selector-execution-source.js";
 import { normalizeSelectorNativeExecutionDefinition } from "../venues/selector-native-definition.js";
+import { compileSqlTrialLegs } from "../venues/selector-native-sql-trial.js";
 import {
   QuotedEdgeExclusionStore,
   definitionExecutionDigest,
@@ -15,6 +17,7 @@ import {
   analyzeQuotedEdgeFunnel,
   classifyBatchProbeResults,
   classifyGraphPhysics,
+  createRpcOnChainClassifier,
   decodeRevertSummary,
   edgePoolKey,
   relaxReturnedFloorToZero,
@@ -499,4 +502,406 @@ test("selectSessionVariantOrder prioritizes owned preferred variant and drops su
     selectSessionVariantOrder([`sql-source-template:v1:${h1}`, `sql-source-template:v1:${h2}`], `sql-trial:v1:${h2}:0xabcd`),
     [`sql-source-template:v1:${h2}`, `sql-source-template:v1:${h1}`],
   );
+});
+
+test("Stage F intra-block prefix 5B classifies same-block pull-oracle PropAMM pools as pool-inactive-at-anchor while keeping broken encodings in gap", async (t) => {
+  const anchorBlock = 26626362;
+  const anchorHash = "0x" + "aa".repeat(32);
+  const bHist = 26620100;
+  const preHash = "0x" + "bb".repeat(32);
+  const postHash = "0x" + "cc".repeat(32);
+  const witnessTxProp = "0x" + "d1".repeat(32);
+  const witnessTxBroken = "0x" + "d2".repeat(32);
+  const makerFeedTxHash = "0x" + "f0".repeat(32);
+  const makerFeedSender = addr(0xfeed01);
+  const oracleAddr = "0xda7afeed00000000000000000000000000000001";
+  const executor = addr(0xb07001);
+  const txOrigin = addr(0xb07002);
+  const tokOut = addr(0x0a5dc1);
+  const poolProp = addr(0x990801);
+  const poolBroken = addr(0x990802);
+
+  let fullBlockRequests = 0;
+  let intraBlockPrefixSimCount = 0;
+
+  const handleRpc = (reqItem: any) => {
+    const { id, method, params } = reqItem;
+    if (method === "eth_chainId") return { jsonrpc: "2.0", id, result: "0x1" };
+    if (method === "eth_getCode") return { jsonrpc: "2.0", id, result: "0x6001600055" };
+    if (method === "eth_getStorageAt") return { jsonrpc: "2.0", id, result: "0x" + "00".repeat(32) };
+    if (method === "eth_call") {
+      const data = String(params?.[0]?.data ?? "").toLowerCase();
+      if (data.startsWith("0x70a08231") && data.endsWith(addr(0xbeef01).slice(2))) {
+        return { jsonrpc: "2.0", id, result: ABI.encode(["uint256"], [10n ** 24n]) };
+      }
+      return { jsonrpc: "2.0", id, result: "0x" + "00".repeat(32) };
+    }
+    if (method === "debug_traceTransaction" || method === "debug_traceCall") {
+      return { jsonrpc: "2.0", id, result: {} };
+    }
+    if (method === "eth_getTransactionByHash") {
+      const h = String(params?.[0] ?? "").toLowerCase();
+      if (h === witnessTxProp || h === witnessTxBroken) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            hash: h,
+            type: "0x2",
+            chainId: "0x1",
+            from: addr(0xbeef01),
+            to: h === witnessTxProp ? poolProp : poolBroken,
+            input: "0x9908fc8b" + "00".repeat(192),
+            value: "0x0",
+            gas: "0x7a120",
+            maxFeePerGas: "0x77359400",
+            maxPriorityFeePerGas: "0x0",
+            accessList: [],
+            nonce: "0x5",
+            blockNumber: `0x${bHist.toString(16)}`,
+            blockHash: postHash,
+            transactionIndex: h === witnessTxProp ? "0x1" : "0x2",
+            yParity: "0x0",
+            v: "0x0",
+            r: "0x" + "11".repeat(32),
+            s: "0x" + "22".repeat(32),
+          },
+        };
+      }
+      return { jsonrpc: "2.0", id, result: null };
+    }
+    if (method === "eth_getBlockByNumber") {
+      const tag = String(params?.[0] ?? "").toLowerCase();
+      const fullTxs = Boolean(params?.[1]);
+      const num = tag === "latest" ? anchorBlock : Number(BigInt(tag));
+      if (num === anchorBlock) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            number: `0x${anchorBlock.toString(16)}`,
+            hash: anchorHash,
+            parentHash: "0x" + "a9".repeat(32),
+            timestamp: "0x67001000",
+            gasUsed: "0x1000000",
+            gasLimit: "0x2255100",
+            baseFeePerGas: "0x3b9aca00",
+            miner: addr(0xc01n),
+            mixHash: "0x" + "55".repeat(32),
+            transactions: [],
+          },
+        };
+      }
+      if (num === bHist - 1) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            number: `0x${(bHist - 1).toString(16)}`,
+            hash: preHash,
+            parentHash: "0x" + "b0".repeat(32),
+            timestamp: "0x67000000",
+            difficulty: "0x0",
+            extraData: "0x",
+            miner: addr(0x1111),
+            gasUsed: "0x1000000",
+            gasLimit: "0x2255100",
+            baseFeePerGas: "0x3b9aca00",
+            transactions: [],
+          },
+        };
+      }
+      if (num === bHist) {
+        if (fullTxs) fullBlockRequests++;
+        const txs = fullTxs
+          ? [
+              {
+                hash: makerFeedTxHash,
+                from: makerFeedSender,
+                to: oracleAddr,
+                input: "0xda7afeed00000001",
+                value: "0x0",
+                gas: "0x7a120",
+                maxFeePerGas: "0x77359400",
+                maxPriorityFeePerGas: "0x0",
+                type: "0x2",
+                transactionIndex: "0x0",
+              },
+              {
+                hash: witnessTxProp,
+                from: addr(0xbeef01),
+                to: poolProp,
+                input: "0x9908fc8b" + "00".repeat(192),
+                value: "0x0",
+                gas: "0x7a120",
+                maxFeePerGas: "0x77359400",
+                maxPriorityFeePerGas: "0x0",
+                type: "0x2",
+                transactionIndex: "0x1",
+              },
+              {
+                hash: witnessTxBroken,
+                from: addr(0xbeef01),
+                to: poolBroken,
+                input: "0x9908fc8b" + "00".repeat(192),
+                value: "0x0",
+                gas: "0x7a120",
+                maxFeePerGas: "0x77359400",
+                maxPriorityFeePerGas: "0x0",
+                type: "0x2",
+                transactionIndex: "0x2",
+              },
+            ]
+          : [makerFeedTxHash, witnessTxProp, witnessTxBroken];
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            number: `0x${bHist.toString(16)}`,
+            hash: postHash,
+            parentHash: preHash,
+            timestamp: "0x6700000c",
+            difficulty: "0x0",
+            extraData: "0x",
+            gasUsed: "0x1000000",
+            gasLimit: "0x2255100",
+            baseFeePerGas: "0x3b9aca00",
+            miner: addr(0x1111),
+            mixHash: "0x" + "77".repeat(32),
+            transactions: txs,
+          },
+        };
+      }
+    }
+    if (method === "eth_simulateV1") {
+      const blockState = params?.[0]?.blockStateCalls?.[0] ?? {};
+      const pinHash = String(params?.[1]?.blockHash ?? "").toLowerCase();
+      const simBlockNum = Number(BigInt(blockState?.blockOverrides?.number ?? `0x${(anchorBlock + 1).toString(16)}`));
+      const calls: any[] = Array.isArray(blockState.calls) ? blockState.calls : [];
+
+      // Check if this batch includes the maker 0-gwei oracle update tx_0 in the same block bHist!
+      const hasSameBlockMakerFeed =
+        pinHash === preHash &&
+        simBlockNum === bHist &&
+        calls.some(
+          (c) =>
+            String(c?.from ?? "").toLowerCase() === makerFeedSender &&
+            String(c?.to ?? "").toLowerCase() === oracleAddr,
+        );
+      if (hasSameBlockMakerFeed) intraBlockPrefixSimCount++;
+
+      // Pool identifier byte embedded inside our mock BotVM runtime program hex:
+      // poolProp program embeds poolProp.slice(2); poolBroken program embeds poolBroken.slice(2).
+      const propMarker = poolProp.slice(2).toLowerCase();
+      const callResults = calls.map((c, idx) => {
+        const to = String(c?.to ?? "").toLowerCase();
+        const data = String(c?.data ?? "").toLowerCase();
+
+        // ERC-20 balanceOf / transfer / approve calls
+        if (data.startsWith("0x70a08231")) {
+          const queriedAcct = "0x" + data.slice(-40);
+          let transferredIn = 0n;
+          for (let pi = 0; pi < idx; pi++) {
+            const pc = calls[pi];
+            const pd = String(pc?.data ?? "").toLowerCase();
+            if (String(pc?.to ?? "").toLowerCase() === to && pd.startsWith("0xa9059cbb") && pd.length >= 138) {
+              const rcpt = "0x" + pd.slice(34, 74);
+              const amt = BigInt("0x" + pd.slice(74, 138));
+              if (rcpt === queriedAcct) transferredIn += amt;
+            }
+          }
+          // If reading executor's tokOut balance right AFTER a successful intra-block BotVM call on poolProp, return +500 USDC!
+          const prevCall = idx > 0 ? calls[idx - 1] : null;
+          const prevIsPropBotVm =
+            prevCall &&
+            String(prevCall.to ?? "").toLowerCase() === executor &&
+            String(prevCall.data ?? "").toLowerCase().includes(propMarker);
+          if (hasSameBlockMakerFeed && prevIsPropBotVm && queriedAcct === executor) {
+            return { status: "0x1", returnData: ABI.encode(["uint256"], [500_000_000n]), gasUsed: "0x5000", logs: [] };
+          }
+          // Stage A pool balanceOf(pool) > 0 so neither pool is excluded as zero-pool-token-holding
+          if (queriedAcct === poolProp || queriedAcct === poolBroken) {
+            return {
+              status: "0x1",
+              returnData: ABI.encode(["uint256"], [10_000_000_000n + transferredIn]),
+              gasUsed: "0x5000",
+              logs: [],
+            };
+          }
+          if (transferredIn > 0n) {
+            return { status: "0x1", returnData: ABI.encode(["uint256"], [transferredIn]), gasUsed: "0x5000", logs: [] };
+          }
+          // NodeInputFunding verification balance check
+          if (blockState?.stateOverrides?.[to]?.stateDiff) {
+            return { status: "0x1", returnData: ABI.encode(["uint256"], [10n ** 24n]), gasUsed: "0x5000", logs: [] };
+          }
+          return { status: "0x1", returnData: ABI.encode(["uint256"], [0n]), gasUsed: "0x5000", logs: [] };
+        }
+        if (data.startsWith("0xa9059cbb") || data.startsWith("0x095ea7b3")) {
+          // Standard ERC-20 transfer / approve succeeds (Stage E non-frozen token)
+          return { status: "0x1", returnData: ABI.encode(["bool"], [true]), gasUsed: "0x8000", logs: [] };
+        }
+        if (String(c?.from ?? "").toLowerCase() === makerFeedSender && to === oracleAddr) {
+          return { status: "0x1", returnData: "0x", gasUsed: "0x9000", logs: [] };
+        }
+        if (to === executor) {
+          // BotVM call: ONLY poolProp succeeds, and ONLY inside block bHist after maker feed tx_0!
+          // Reverts at anchorBlock, reverts at 0-prefix top-of-block bHist, and reverts at post-block bHist + 1!
+          if (hasSameBlockMakerFeed && data.includes(propMarker)) {
+            return { status: "0x1", returnData: "0x", gasUsed: "0x30000", logs: [] };
+          }
+          return {
+            status: "0x0",
+            returnData: "0x08c379a0" + ABI.encode(["string"], ["PropAMM: quote expired"]).slice(2),
+            gasUsed: "0x15000",
+            logs: [],
+            error: { code: 3, message: "execution reverted" },
+          };
+        }
+        // Any direct pool/forwarder call without same-block maker feed reverts
+        return {
+          status: "0x0",
+          returnData: "0x08c379a0" + ABI.encode(["string"], ["PropAMM: inactive"]).slice(2),
+          gasUsed: "0x10000",
+          logs: [],
+          error: { code: 3, message: "execution reverted" },
+        };
+      });
+      const bo = blockState?.blockOverrides ?? {};
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: [
+          {
+            parentHash: pinHash,
+            number: bo.number ?? `0x${simBlockNum.toString(16)}`,
+            timestamp: bo.time ?? "0x6700100c",
+            gasLimit: bo.gasLimit ?? "0x2255100",
+            baseFeePerGas: bo.baseFeePerGas ?? "0x3b9aca00",
+            calls: callResults,
+          },
+        ],
+      };
+    }
+    return { jsonrpc: "2.0", id, error: { code: -32601, message: `unhandled ${method}` } };
+  };
+
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      const out = Array.isArray(parsed) ? parsed.map(handleRpc) : handleRpc(parsed);
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify(out));
+    });
+  });
+  await new Promise<void>((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
+  t.after(() => server.close());
+  const port = (server.address() as { port: number }).port;
+  const rpcUrl = `http://127.0.0.1:${port}`;
+
+  const eSeed = {
+    chainId: 1,
+    candidateInstanceKey: "e-quoted-seed",
+    selector: "0x9908fc8b",
+    poolAddress: addr(0x990800),
+    poolNamespace: null,
+    poolId: null,
+    tokenIn: WETH_ADDRESS,
+    tokenOut: tokOut,
+  };
+  const eProp = {
+    chainId: 1,
+    candidateInstanceKey: "e-propamm-sameblock",
+    selector: "0x9908fc8b",
+    poolAddress: poolProp,
+    poolNamespace: null,
+    poolId: null,
+    tokenIn: WETH_ADDRESS,
+    tokenOut: tokOut,
+  };
+  const eBroken = {
+    chainId: 1,
+    candidateInstanceKey: "e-propamm-broken",
+    selector: "0x9908fc8b",
+    poolAddress: poolBroken,
+    poolNamespace: null,
+    poolId: null,
+    tokenIn: WETH_ADDRESS,
+    tokenOut: tokOut,
+  };
+
+  const propDef = buildRealFamilyDef("0x9908fc8b", "on-touch");
+  const progForEdge = (edge: any) => {
+    const compiled = compileSqlTrialLegs({
+      definition: propDef,
+      edge,
+      source: { number: anchorBlock, hash: anchorHash, generation: 1 },
+      executor,
+      transactionOrigin: txOrigin,
+    });
+    assert.ok(compiled.legs.length > 0, "compiled real 0x9908fc8b runtime program");
+    return compiled.legs[0]!.leg.program;
+  };
+
+  const rpcCtx = await createRpcOnChainClassifier({
+    rpcUrl,
+    source: { number: anchorBlock, hash: anchorHash, generation: 1 },
+    referenceWethInput: 20_000_000_000_000_000n,
+    entryTokens: new Set<string>(),
+    executor,
+    transactionOrigin: txOrigin,
+    allEdges: [eSeed, eProp, eBroken] as any,
+    quotedEdgeIds: new Set([eSeed.candidateInstanceKey]),
+    upstreamWitnesses: new Map([
+      [eProp.candidateInstanceKey, { txHash: witnessTxProp, callPath: "", amountPayerInRaw: "10000000000000000" }],
+      [eBroken.candidateInstanceKey, { txHash: witnessTxBroken, callPath: "", amountPayerInRaw: "10000000000000000" }],
+    ]),
+    fundingAssets: [],
+    fundingTableSha256: "0".repeat(64),
+    openStageBProbeSession: async () =>
+      ({
+        unavailable: [],
+        graph: [
+          { canonicalEdgeId: eProp.candidateInstanceKey, tokenIn: WETH_ADDRESS, tokenOut: tokOut, edgeKind: "swap" },
+          { canonicalEdgeId: eBroken.candidateInstanceKey, tokenIn: WETH_ADDRESS, tokenOut: tokOut, edgeKind: "swap" },
+        ],
+        strictQuotes: { sessionFor: () => ({ executionVariantIds: () => ["v1"] }) },
+        sessions: {
+          prepareQuote: async () => {},
+          sessionFor: (g: { canonicalEdgeId: string }) => ({
+            executionVariantIds: () => ["v1"],
+            buildRuntimeAmountLeg: () => ({
+              tokenIn: WETH_ADDRESS,
+              tokenOut: tokOut,
+              program: progForEdge(g.canonicalEdgeId === eProp.candidateInstanceKey ? eProp : eBroken),
+            }),
+          }),
+        },
+        close: async () => {},
+      }) as any,
+  });
+  t.after(() => rpcCtx.destroy());
+
+  const outcomes = await rpcCtx.classifier.classifyTargets([
+    { edge: eProp, prefixPath: [], selectorQuotedCount: 14 },
+    { edge: eBroken, prefixPath: [], selectorQuotedCount: 14 },
+  ]);
+
+  assert.equal(
+    outcomes.get(eProp.candidateInstanceKey)?.kind,
+    "exclude",
+    "same-block pull-oracle PropAMM pool must be excluded once intra-block prefix 5B succeeds",
+  );
+  if (outcomes.get(eProp.candidateInstanceKey)?.kind === "exclude") {
+    assert.equal(outcomes.get(eProp.candidateInstanceKey)?.reason, "pool-inactive-at-anchor");
+  }
+  assert.equal(
+    outcomes.get(eBroken.candidateInstanceKey)?.kind,
+    "gap",
+    "broken encoding reverting even after intra-block prefix 5B must stay in gap (Rule 2 protection intact)",
+  );
+  assert.equal(fullBlockRequests, 1, "full block bHist with txs must be memoized across multiple edges sharing bHist");
+  assert.ok(intraBlockPrefixSimCount >= 2, "intra-block prefix simulation ran with maker feed tx_0");
 });

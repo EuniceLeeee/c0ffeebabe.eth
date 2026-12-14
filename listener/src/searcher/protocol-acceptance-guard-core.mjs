@@ -603,6 +603,18 @@ function hasLiveActiveMetrics(m) {
   );
 }
 
+function hasDepletedPassingMetrics(m) {
+  return Boolean(
+    m &&
+      m.depletedNoViableDepth === true &&
+      typeof m.txDiscoveryPct === "number" &&
+      m.txDiscoveryPct >= ACCEPTANCE_GATE1_MIN_DISCOVERY_PCT &&
+      m.effectiveQuotableEdges === 0 &&
+      m.quotedEdges === 0 &&
+      m.allProgramsVerified === true,
+  );
+}
+
 function hasPassingMetrics(m) {
   if (hasLiveActiveMetrics(m)) return true;
   if (
@@ -615,15 +627,7 @@ function hasPassingMetrics(m) {
   ) {
     return true;
   }
-  return Boolean(
-    m &&
-      m.depletedNoViableDepth === true &&
-      typeof m.txDiscoveryPct === "number" &&
-      m.txDiscoveryPct >= ACCEPTANCE_GATE1_MIN_DISCOVERY_PCT &&
-      m.effectiveQuotableEdges === 0 &&
-      m.quotedEdges === 0 &&
-      m.allProgramsVerified === true,
-  );
+  return hasDepletedPassingMetrics(m);
 }
 
 /**
@@ -772,6 +776,7 @@ export function resolveUnifiedAcceptanceRuntimeInputs({
     } else if (domain === "swap" || domain === "protocol") {
       const adaptedInfo = adaptedBySelector.get(selector);
       const rec = receipt.families[selector];
+      const hasOracleTouch = Boolean(defRaw.oracleTouch);
       const advisoryEligible = Boolean(adaptedInfo) && (defaultEnabled || rec?.status === "PASS");
       let isLiveActive = advisory
         ? advisoryEligible
@@ -780,7 +785,8 @@ export function resolveUnifiedAcceptanceRuntimeInputs({
               rec &&
               rec.status === "PASS" &&
               rec.semanticDigest === adaptedInfo.semanticDigest &&
-              hasLiveActiveMetrics(rec.metrics),
+              (hasLiveActiveMetrics(rec.metrics) ||
+                (hasOracleTouch && hasDepletedPassingMetrics(rec.metrics))),
           );
       if (explicitEnv === "0") isLiveActive = false;
       familyEnv[envKey] = isLiveActive ? "1" : "0";
