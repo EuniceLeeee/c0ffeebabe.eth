@@ -18,6 +18,7 @@ import {
 } from "../ev-evaluator.js";
 import {
   DryRunBundleRouter,
+  type BundleRouter,
   type BundleSubmission,
 } from "../execution/bundle-router.js";
 import type { BackrunEvaluatedWave } from "../backrun/victim-evaluator.js";
@@ -100,7 +101,7 @@ export interface EvaluateClaimOpportunitiesInput {
   readonly provider: Parameters<typeof evaluateEv>[0];
   readonly simulator: Pick<EthSimulateV1Simulator, "simulate">;
   readonly dryRunOnly: boolean;
-  readonly bundleRouter?: DryRunBundleRouter;
+  readonly bundleRouter?: BundleRouter;
   readonly victimTxHash?: string;
   readonly bribeBps: number;
   readonly configuredBribeMode?: BribePaymentMode;
@@ -186,10 +187,14 @@ export async function evaluateClaimOpportunities(
   input: EvaluateClaimOpportunitiesInput,
 ): Promise<ClaimEvaluationReport> {
   if (!input.dryRunOnly) {
-    throw new Error("claim candidate source supports dry-run mode only in P0");
-  }
-  if (input.bundleRouter !== undefined && !(input.bundleRouter instanceof DryRunBundleRouter)) {
-    throw new Error("claim candidate source requires DryRunBundleRouter in P0");
+    if (input.evGate === false) {
+      throw new Error("live claim submission requires evGate=true");
+    }
+    if (input.bundleRouter === undefined && input.onWaveReady === undefined) {
+      throw new Error("live claim submission requires an active bundleRouter or onWaveReady executor");
+    }
+  } else if (input.bundleRouter !== undefined && !(input.bundleRouter instanceof DryRunBundleRouter)) {
+    throw new Error("dry-run claim evaluation requires DryRunBundleRouter");
   }
 
   const evalStartedAt = performance.now();
@@ -503,6 +508,9 @@ export async function evaluateClaimOpportunities(
       bribeWei: bestResult.ev.bidEth,
       maxBaseFeePerGas: bestResult.ev.maxBaseFeePerGas,
       gasUsed: bestResult.ev.gasUnits,
+      ...(bestResult.simulation.preProfitTokenBalance !== undefined
+        ? { preWethBalance: bestResult.simulation.preProfitTokenBalance }
+        : {}),
       safety: {
         leavesStandingPosition: false,
         authorized: true,
@@ -518,6 +526,9 @@ export async function evaluateClaimOpportunities(
         victimTxHash: input.victimTxHash ?? "",
         targetBlock: input.source.number + 1,
         replacementUuid: `claim:${bestResult.claimQuote.instance.instanceId}`,
+        parentBlockHash: input.header.hash.toLowerCase(),
+        originHeadNumber: input.header.number,
+        sourceGeneration: input.source.generation,
         edgeIds: bestResult.candidate.exitEdgeIds,
         amountInWeth: 0n,
         profitToken: bestResult.built.plan.profitToken,
@@ -528,8 +539,11 @@ export async function evaluateClaimOpportunities(
           bestResult.ev.gasUnits > 0n
             ? bestResult.ev.bidEth / bestResult.ev.gasUnits
             : 0n,
+        ...(bestResult.simulation.preProfitTokenBalance !== undefined
+          ? { preWethBalance: bestResult.simulation.preProfitTokenBalance }
+          : {}),
         executeCalldataHex: bestResult.built.calldata,
-        sweepCalldataHex: "0x",
+        sweepCalldataHex: bestResult.built.calldata,
         expectedGrossProfitWeth: bestResult.ev.expectedProfitEth,
         expectedBaseGasCostWei: bestResult.ev.gasCostEth,
         coinbaseBidWei: bestResult.ev.bidEth,

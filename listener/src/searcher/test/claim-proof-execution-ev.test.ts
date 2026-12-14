@@ -797,7 +797,28 @@ test("ClaimCandidateSource records dry-run submissions and compares bribe modes 
   assert.equal(noExitReport.diagnostics[0]?.status, "no_exit_path");
   assert.equal(noExitReport.winner, null);
 
-  // Fail-closed if dryRunOnly=false
+  // Fail-closed in live (dryRunOnly=false) if evGate is disabled or no executor/router is attached
+  await assert.rejects(
+    () =>
+      evaluateClaimOpportunities({
+        registry,
+        source: SOURCE,
+        header: HEADER,
+        pricingSnapshot,
+        settlementTokens: new Set([WETH]),
+        executor: EXECUTOR,
+        owner: OWNER,
+        rpcUrl: "http://127.0.0.1:1",
+        provider: mockProvider,
+        simulator: mockSim,
+        dryRunOnly: false,
+        evGate: false,
+        onWaveReady: () => {},
+        bribeBps: 5_000,
+        compileExitLeg: () => null,
+      }),
+    /requires evGate=true/,
+  );
   await assert.rejects(
     () =>
       evaluateClaimOpportunities({
@@ -815,6 +836,77 @@ test("ClaimCandidateSource records dry-run submissions and compares bribe modes 
         bribeBps: 5_000,
         compileExitLeg: () => null,
       }),
-    /dry-run mode only/,
+    /requires an active bundleRouter or onWaveReady executor/,
   );
+
+  // Live (dryRunOnly=false) with onWaveReady + evGate=true emits a complete live-ready BackrunEvaluatedWave
+  const liveWaves: unknown[] = [];
+  const victimHash = `0x${"ab".repeat(32)}`;
+  const liveReport = await evaluateClaimOpportunities({
+    registry,
+    source: SOURCE,
+    header: HEADER,
+    pricingSnapshot,
+    settlementTokens: new Set([WETH, USDC]),
+    executor: EXECUTOR,
+    owner: OWNER,
+    rpcUrl: "http://127.0.0.1:1",
+    provider: mockProvider,
+    simulator: mockSim,
+    dryRunOnly: false,
+    evGate: true,
+    victimTxHash: victimHash,
+    bribeBps: 5_000,
+    configuredBribeMode: "coinbase-transfer",
+    valuation: DEFAULT_PROFIT_TOKEN_VALUATION,
+    preverifiedInstances: [usdcInst!],
+    surplusTransport: async ({ calls }) =>
+      calls.map((c) => {
+        const sel = c.data.slice(0, 10).toLowerCase();
+        if (sel === "0x0902f1ac") {
+          return {
+            id: c.id,
+            ok: true as const,
+            completion: "returned" as const,
+            source: SOURCE,
+            provenance: { kind: "revm-strict", fingerprint: "test-surplus" },
+            data: new ethers.Interface(["function getReserves() view returns (uint112,uint112,uint32)"])
+              .encodeFunctionResult("getReserves", [100_000_000n, 100n, 1]),
+          };
+        }
+        return {
+          id: c.id,
+          ok: true as const,
+          completion: "returned" as const,
+          source: SOURCE,
+          provenance: { kind: "revm-strict", fingerprint: "test-surplus" },
+          data: ERC20_IFACE.encodeFunctionResult("balanceOf", [112_000_000n]),
+        };
+      }),
+    verifyClaimProof: async () => {},
+    compileExitLeg: (edge) => ({
+      tokenIn: edge.tokenIn,
+      tokenOut: edge.tokenOut,
+      program: ethers.hexlify(new Uint8Array([1, 10, ...ethers.getBytes(edge.target), 0, 0, 0])),
+    }),
+    onWaveReady: (w) => {
+      liveWaves.push(w);
+    },
+  });
+  assert.ok(liveReport.winner);
+  assert.equal(liveWaves.length, 1);
+  const emittedWave = liveWaves[0] as {
+    victimTxHash: string;
+    parentBlockHash?: string;
+    originHeadNumber?: number;
+    replacementUuid: string;
+    executeCalldataHex: string;
+    expectedNetProfitWei: bigint;
+  };
+  assert.equal(emittedWave.victimTxHash, victimHash);
+  assert.equal(emittedWave.parentBlockHash, HEADER.hash.toLowerCase());
+  assert.equal(emittedWave.originHeadNumber, HEADER.number);
+  assert.ok(emittedWave.replacementUuid.startsWith("claim:"));
+  assert.ok(emittedWave.executeCalldataHex.length > 10);
+  assert.ok(emittedWave.expectedNetProfitWei > 0n);
 });

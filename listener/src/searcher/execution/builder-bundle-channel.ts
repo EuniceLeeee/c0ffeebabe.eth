@@ -1281,7 +1281,9 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
       if (bid1 >= 0n && bid1 < wave.expectedGrossProfitWeth && net1 >= this.minNetProfitWei) {
         targets.push({
           targetBlock: nextBlockNum,
-          replacementUuid: `${wave.victimTxHash}:${nextBlockNum}`,
+          replacementUuid: wave.replacementUuid.startsWith("claim:")
+            ? `${wave.replacementUuid}:${nextBlockNum}`
+            : `${wave.victimTxHash}:${nextBlockNum}`,
           nextBaseFeePerGas: maxBaseFeePlus1,
           expectedBaseGasCostWei: baseGasCostPlus1,
           coinbaseBidWei: bid1,

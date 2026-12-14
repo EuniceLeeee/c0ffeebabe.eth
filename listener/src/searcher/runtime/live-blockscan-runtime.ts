@@ -3021,10 +3021,10 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     env.SEARCHER_CLAIM_ENABLED,
     false,
   );
-  if (claimEnabled) {
+  if (claimEnabled && !atomicPolicy.dryRun) {
     assert(
-      atomicPolicy.dryRun && !atomicPolicy.blockScanSubmit,
-      "SEARCHER_CLAIM_ENABLED=1 supports dry-run mode only in P0 (SEARCHER_BLOCKSCAN_SUBMIT must not be 1)",
+      atomicPolicy.evGate,
+      "live SEARCHER_CLAIM_ENABLED=1 requires SEARCHER_EV_GATE=1",
     );
   }
   if (!blockScanExactRefineEnabled && blockScanNMinusOneFallback) {
@@ -5251,9 +5251,11 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
         rpcUrl,
         provider,
         simulator: claimSimulator,
-        dryRunOnly: atomicPolicy.dryRun && !atomicPolicy.blockScanSubmit,
+        dryRunOnly: atomicPolicy.dryRun,
         bundleRouter:
-          bundleRouter instanceof DryRunBundleRouter && !params.onWaveReady
+          !params.onWaveReady &&
+          (bundleRouter instanceof DryRunBundleRouter ||
+            (!atomicPolicy.dryRun && atomicPolicy.blockScanSubmit && !input.pricesOnlyHeads))
             ? bundleRouter
             : undefined,
         victimTxHash: params.victimTxHash,
@@ -5314,10 +5316,22 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
       claimBindings: sqlProducer.claimBindings,
       claimTouchBindings: sqlProducer.claimTouchBindings,
     });
+    if (
+      !atomicPolicy.dryRun &&
+      claimRegistry.families.length > 0 &&
+      sqlProducer.claimInstances.length > 0
+    ) {
+      assert(
+        Boolean(sqlProducer.claimBindingsSha256 && sqlProducer.claimTouchBindings),
+        "live SEARCHER_CLAIM_ENABLED=1 requires receipt-verified claimBindings and claimTouchBindings",
+      );
+    }
+    const verifiedClaimCount = claimRegistry.getVerifiedInstances().length;
     console.log(
-      `[searcher/claim] enabled (dry-run only, 0-identity-RPC) groups=${claimRegistry.targets.length} instances=${claimRegistry.getVerifiedInstances().length} families=${claimRegistry.families.length}`,
+      `[searcher/claim] enabled (mode=${atomicPolicy.dryRun ? "dry-run" : "live"}, 0-identity-RPC) ` +
+        `groups=${claimRegistry.targets.length} instances=${verifiedClaimCount} families=${claimRegistry.families.length}`,
     );
-    if (!priceWarmOnly) {
+    if (!priceWarmOnly && verifiedClaimCount > 0 && (!input.pricesOnlyHeads || atomicPolicy.dryRun)) {
       unsubscribeClaimListener = onPricingPublished((snapshot) => {
         if (!snapshot.effectiveMids?.complete || blockScanRuntimeAbort.signal.aborted) {
           return;

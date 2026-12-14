@@ -411,7 +411,7 @@ export interface VictimOverlayEvaluatorOptions {
   readonly getOwnerAvailableEthWei?: () => bigint | null;
   readonly onWaveReady?: (wave: BackrunEvaluatedWave) => Promise<unknown> | unknown;
   readonly publicBucketB?: PublicBucketBOptions;
-  /** Optional dry-run post-victim claim check hook (enabled only via SEARCHER_CLAIM_ENABLED=1). */
+  /** Optional post-victim claim check hook (enabled via SEARCHER_CLAIM_ENABLED=1 across dry-run & live). */
   readonly onVictimLogsClaimCheck?: (input: {
     readonly victimTx: BackrunPendingTxEvent;
     readonly head: BackrunBlockHeader;
@@ -804,7 +804,18 @@ export class VictimOverlayEvaluator {
 
       const dispatchWaveReady = input.onWaveReady ?? this.opts.onWaveReady;
       const emitClaimWave = async (wave: BackrunEvaluatedWave): Promise<void> => {
-        await dispatchWaveReady?.(wave);
+        const enriched: BackrunEvaluatedWave = {
+          ...wave,
+          parentBlockHash: wave.parentBlockHash ?? head.hash.toLowerCase(),
+          originHeadNumber: wave.originHeadNumber ?? head.number,
+          sourceGeneration: wave.sourceGeneration ?? simSource.generation,
+          ...(wave.victimSource ? {} : tx.source ? { victimSource: tx.source } : {}),
+          prefixTxCount: wave.prefixTxCount ?? prefixVictimCalls.length,
+          ...(chainedPriorNonce !== undefined && wave.chainedPriorNonce === undefined
+            ? { chainedPriorNonce }
+            : {}),
+        };
+        await dispatchWaveReady?.(enriched);
       };
       const claimPromise = this.opts.onVictimLogsClaimCheck
         ? this.opts

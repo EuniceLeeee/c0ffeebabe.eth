@@ -998,7 +998,7 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     ...(options.round3bTailBudgetMs !== undefined ? { round3bTailBudgetMs: options.round3bTailBudgetMs } : {}),
     ...(options.getOwnerAvailableEthWei ? { getOwnerAvailableEthWei: options.getOwnerAvailableEthWei } : {}),
     ...(options.onWaveReady ? { onWaveReady: options.onWaveReady } : {}),
-    ...(options.dryRun && runtime.claimEnabled && runtime.evaluateClaimsForSnapshot
+    ...(runtime.claimEnabled && runtime.evaluateClaimsForSnapshot
       ? {
           onVictimLogsClaimCheck: async ({
             victimTx,
@@ -1043,6 +1043,10 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
               victimTxHash: victimTx.hash,
               targetBlock: evalHead.number + 1,
               replacementUuid: `claim:${best.claimQuote.instance.instanceId}`,
+              parentBlockHash: evalHead.hash.toLowerCase(),
+              originHeadNumber: evalHead.number,
+              sourceGeneration: snap.generation,
+              ...(victimTx.source ? { victimSource: victimTx.source } : {}),
               edgeIds: best.candidate.exitEdgeIds,
               amountInWeth: 0n,
               profitToken: best.built.plan.profitToken,
@@ -1052,8 +1056,11 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
                 best.effectiveBribeMode === "gas-priority-fee" && best.ev.gasUnits > 0n
                   ? best.ev.bidEth / best.ev.gasUnits
                   : 0n,
+              ...(best.simulation.preProfitTokenBalance !== undefined
+                ? { preWethBalance: best.simulation.preProfitTokenBalance }
+                : {}),
               executeCalldataHex: best.built.calldata,
-              sweepCalldataHex: "0x",
+              sweepCalldataHex: best.built.calldata,
               expectedGrossProfitWeth: best.ev.expectedProfitEth,
               expectedBaseGasCostWei: best.ev.gasCostEth,
               coinbaseBidWei: best.ev.bidEth,
