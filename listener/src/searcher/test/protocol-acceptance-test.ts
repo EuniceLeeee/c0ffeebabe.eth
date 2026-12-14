@@ -676,7 +676,14 @@ function copyAcceptanceSeedDir(srcExportDir: string, layout: AcceptanceLayout): 
   const runtimeDir = existsSync(join(srcExportDir, "runtime-input"))
     ? join(srcExportDir, "runtime-input")
     : srcExportDir;
-  for (const file of ["sql-live-input.json", "fixed-edge-manifest.json", "candidate-instances.ndjson.gz", "funding.json"]) {
+  for (const file of [
+    "sql-live-input.json",
+    "fixed-edge-manifest.json",
+    "candidate-instances.ndjson.gz",
+    "funding.json",
+    "claim-manifest.json",
+    "claim-instances.ndjson.gz",
+  ]) {
     const from = join(runtimeDir, file);
     if (existsSync(from)) {
       copyFileWritable(from, join(layout.edgesDir, file));

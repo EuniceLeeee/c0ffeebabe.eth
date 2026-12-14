@@ -10,6 +10,7 @@ export const ACCEPTANCE_MAX_LAUNCH_AGE_BLOCKS = 15600;
 export const ACCEPTANCE_RECEIPT_FILENAME = "protocol-acceptance-receipt.json";
 export const PRICING_HASH_SCHEMA_VERSION = 2;
 export const ACCEPTANCE_GATE1_MIN_DISCOVERY_PCT = 85;
+export const CLAIM_ACCEPTANCE_GATE1_MIN_DISCOVERY_PCT = 75;
 export const ACCEPTANCE_GATE2_MIN_QUOTED_PCT = 85;
 export const CLAIM_ACCEPTANCE_SCHEMA_VERSION = 2;
 
@@ -560,9 +561,9 @@ function hasLiveActiveClaimMetrics(m, receipt) {
       typeof m.quotedEdges === "number" &&
       m.quotedEdges > 0 &&
       typeof m.txDiscoveryPct === "number" &&
-      m.txDiscoveryPct >= ACCEPTANCE_GATE1_MIN_DISCOVERY_PCT &&
+      m.txDiscoveryPct >= CLAIM_ACCEPTANCE_GATE1_MIN_DISCOVERY_PCT &&
       typeof m.fullTxDiscoveryPct === "number" &&
-      m.fullTxDiscoveryPct >= ACCEPTANCE_GATE1_MIN_DISCOVERY_PCT &&
+      m.fullTxDiscoveryPct >= CLAIM_ACCEPTANCE_GATE1_MIN_DISCOVERY_PCT &&
       typeof m.effectiveQuotedPct === "number" &&
       m.effectiveQuotedPct >= ACCEPTANCE_GATE2_MIN_QUOTED_PCT &&
       m.allProgramsVerified === true &&

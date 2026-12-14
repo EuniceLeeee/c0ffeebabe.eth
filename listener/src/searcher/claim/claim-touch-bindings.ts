@@ -16,6 +16,9 @@ import type {
   ClaimTouchBindingRow,
   LoadedClaimTouchBindingsTable,
 } from "../sql-claim-tables.js";
+import type { ClaimFamilyPlugin } from "../venues/adapter-family-plugin.js";
+import type { CanonicalSource } from "../venues/adapter-request-program.js";
+import type { CanonicalValue } from "../venues/canonical-value.js";
 import type { SelectorOracleTouchDeclaration } from "../venues/selector-native-definition.js";
 
 const ZERO_ADDR = ZeroAddress.toLowerCase();
@@ -246,6 +249,8 @@ export interface ExtractClaimTouchBindingsInput {
   readonly instances: readonly ClaimInstanceRow[];
   readonly bindings: Readonly<Record<string, ClaimBindingEntry>>;
   readonly anchorBlock: number;
+  readonly anchorSource?: CanonicalSource;
+  readonly claimPlugin?: ClaimFamilyPlugin;
   readonly fromBlock: number;
   readonly toBlock: number;
   readonly rpcUrl?: string;
@@ -265,7 +270,8 @@ export interface ExtractClaimTouchBindingsInput {
 
 /**
  * Independent Claim Gate 4 touch-binding extractor:
- * - Operates strictly on Claim's own instances, witnesses, and surplus reads (NEVER reads Swap `edge-touch-bindings`!).
+ * - Operates strictly on Claim's own instances and `surplusFlow` read calls (NEVER reads Swap `edge-touch-bindings`
+ *   and NEVER traces write-path `transfer()` ACL/RoleRegistry/Incentives hooks!).
  * - No `tokenIn` assumptions; preserves `Transfer(target -> to)` logs; emits an explicit row
  *   for EVERY approved `claimInstanceKey` (including empty `touches: []` when self-contained).
  */
@@ -273,12 +279,23 @@ export async function extractClaimTouchBindings(
   input: ExtractClaimTouchBindingsInput,
 ): Promise<readonly ClaimTouchBindingRow[]> {
   const traceCall = input.traceCall ?? (input.rpcUrl ? createJsonRpcTraceCallFn(input.rpcUrl) : undefined);
-  const probeObs =
-    input.probeObservability ?? (input.rpcUrl ? createJsonRpcObservabilityProbe(input.rpcUrl) : undefined);
+  // Only quarantine via probeObservability when explicitly supplied with zero-log-write proof;
+  // idle/immutable proxy kernels (e.g. Lido Aragon Kernel 0xb8ffc3cd...) emit 0 logs in short
+  // windows and must be bound as normal call-target/log-emitter touches rather than quarantined.
+  const probeObs = input.probeObservability;
   const blockTag = `0x${input.anchorBlock.toString(16)}`;
+  const effectiveAnchorSource: CanonicalSource =
+    input.anchorSource ??
+    Object.freeze({
+      number: input.anchorBlock,
+      hash: "0x" + "0".repeat(64),
+      generation: input.anchorBlock,
+    });
 
-  // Cache per-token balanceOf(holder) staticcall dependencies (deduped per tokenOut across all Claim instances).
+  // Cache per-token balanceOf(holder) staticcall dependencies (deduped per tokenOut across all Claim instances)
+  // and per-(to, data) surplusFlow read traces.
   const tokenDepsCache = new Map<string, readonly string[]>();
+  const readCallDepsCache = new Map<string, readonly string[]>();
   const obsCache = new Map<string, { readonly observable: boolean; readonly nonErc20LogCount: number }>();
 
   const checkObservable = async (addr: string) => {
@@ -335,7 +352,7 @@ export async function extractClaimTouchBindings(
     const excludedSelf = new Set<string>([targetLow, tokenOutLow, ZERO_ADDR, WETH_LOWER, PERMIT2_LOWER]);
 
     // 1. Trace `tokenOut.balanceOf(target)` at anchorBlock to catch share-scaled / rebase external storage
-    //    contracts (e.g. eETH -> EtherFi LiquidityPool) with zero Swap noise.
+    //    contracts (e.g. eETH -> EtherFi LiquidityPool, aWETH -> Aave Pool) with zero Swap noise.
     if (traceCall && tokenOutLow !== ZERO_ADDR) {
       let cachedTokenDeps = tokenDepsCache.get(tokenOutLow);
       if (!cachedTokenDeps) {
@@ -354,25 +371,41 @@ export async function extractClaimTouchBindings(
       }
     }
 
-    // 2. Trace the instance's own witness call at its witness block (or anchorBlock fallback) to catch
-    //    any independent distributor / reward-controller / external vault dependency.
-    const topWitness = inst.witnesses[0];
-    if (traceCall && topWitness) {
+    // 2. Trace all declarative `surplusFlow` read calls (excluding already-traced `tokenOut.balanceOf`)
+    //    to catch any independent distributor / reward-controller / external vault read dependency
+    //    without dragging in write-path `transfer()` ACL / RoleRegistry / Incentives hooks.
+    if (traceCall && input.claimPlugin) {
       try {
-        const traces = await traceCall({
-          to: targetLow,
-          data: topWitness.calldata,
-          blockTag: `0x${topWitness.blockNumber.toString(16)}`,
+        const surplusReqs = input.claimPlugin.claim.pricing.buildRequests({
+          target: targetLow,
+          tokenOut: tokenOutLow,
+          sideKey: binding.sideKey,
+          metadata: binding.metadata as CanonicalValue,
+          source: effectiveAnchorSource,
         });
-        const collected = collectParityTraceTargets(
-          traces,
-          new Set<string>([...excludedSelf, topWitness.recipient.toLowerCase(), ...binding.otherTokens]),
-        );
-        for (const dep of collected.externalTargets) {
-          if (!excludedSelf.has(dep)) candidateExternalAddrs.add(dep);
+        for (const req of surplusReqs) {
+          if (req.kind !== "eth-call") continue;
+          const reqTo = req.to.toLowerCase();
+          const reqData = req.data.toLowerCase();
+          if (reqTo === tokenOutLow && reqData.startsWith("0x70a08231")) continue;
+          const cacheKey = `${reqTo}:${reqData}`;
+          let cachedDeps = readCallDepsCache.get(cacheKey);
+          if (!cachedDeps) {
+            try {
+              const traces = await traceCall({ to: reqTo, data: reqData, blockTag });
+              const collected = collectParityTraceTargets(traces, excludedSelf);
+              cachedDeps = Object.freeze(collected.externalTargets);
+            } catch {
+              cachedDeps = Object.freeze([]);
+            }
+            readCallDepsCache.set(cacheKey, cachedDeps);
+          }
+          for (const dep of cachedDeps) {
+            if (!excludedSelf.has(dep)) candidateExternalAddrs.add(dep);
+          }
         }
       } catch {
-        // Non-fatal if archive trace is unavailable on older witness; balanceOf + oracle still apply.
+        // Non-fatal: balanceOf trace & oracle still apply.
       }
     }
 

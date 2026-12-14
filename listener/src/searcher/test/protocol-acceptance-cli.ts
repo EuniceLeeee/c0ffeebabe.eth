@@ -1,6 +1,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import http from "node:http";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
@@ -307,6 +308,17 @@ async function main(): Promise<void> {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  // Prevent ethers v6 geturl.js from pooling keep-alive sockets against short-lived local Anvil forks
+  // (which causes Node v26 to emit unhandled `write EPIPE` on destroyed loopback sockets during Gate 3).
+  http.globalAgent.keepAlive = false;
+  process.on("uncaughtException", (err: NodeJS.ErrnoException) => {
+    if (err && err.code === "EPIPE" && err.syscall === "write") {
+      console.error("[protocol-acceptance-cli] ignored benign teardown socket EPIPE:", err.message);
+      return;
+    }
+    console.error("[protocol-acceptance-cli] UNCAUGHT:", err instanceof Error ? err.stack ?? err.message : String(err));
+    process.exit(1);
+  });
   main().catch((err) => {
     console.error(
       "[protocol-acceptance-cli] FATAL:",

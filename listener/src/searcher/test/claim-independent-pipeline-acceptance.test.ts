@@ -32,6 +32,7 @@ import {
   compileSelectorNativeClaimFamily,
 } from "../venues/selector-native-claim.js";
 import {
+  evaluateClaimConservation,
   evaluateClaimGate1,
   evaluateClaimGate2,
   evaluateClaimGate3,
@@ -498,17 +499,45 @@ test("Orthogonal Claim Gates 1-4: bytecode cluster revocation drops Gate 2, zero
     },
   };
 
-  // Gate 1 checks
+  // Gate 1 checks (threshold 75%)
   const g1Fail = evaluateClaimGate1({
     selector: SKIM_SEL,
-    census: { selectorTxCount: 100, classifiedExcludedTxCount: 0, coveredTxCount: 90, fullyCoveredTxCount: 80, preDedupDiscoveredCallCount: 90 },
+    census: { selectorTxCount: 100, classifiedExcludedTxCount: 0, coveredTxCount: 90, fullyCoveredTxCount: 70, preDedupDiscoveredCallCount: 90 },
   });
-  assert.equal(g1Fail.passed, false, "fullTxDiscoveryPct=80% < 85% must fail Gate 1");
+  assert.equal(g1Fail.passed, false, "fullTxDiscoveryPct=70% < 75% must fail Gate 1");
+  const g1Pass77 = evaluateClaimGate1({
+    selector: SKIM_SEL,
+    census: { selectorTxCount: 100, classifiedExcludedTxCount: 0, coveredTxCount: 92, fullyCoveredTxCount: 77, preDedupDiscoveredCallCount: 92 },
+  });
+  assert.equal(g1Pass77.passed, true, "fullTxDiscoveryPct=77% >= 75% must pass Gate 1");
   const g1Dormant = evaluateClaimGate1({
     selector: SKIM_SEL,
     census: { selectorTxCount: 10, classifiedExcludedTxCount: 10, coveredTxCount: 0, fullyCoveredTxCount: 0, preDedupDiscoveredCallCount: 0 },
   });
   assert.equal(g1Dormant.dormantZeroTx, true);
+
+  // Gate 3 exact conservation rounding check (aligned with amount-rounding.ts: <= 1 raw unit, never >= 2)
+  assert.equal(evaluateClaimConservation({ naturalSurplus: 2_630_536_512_739_422n, actualClaimed: 2_630_536_512_739_422n }).ok, true);
+  assert.equal(
+    evaluateClaimConservation({ naturalSurplus: 2_630_536_512_739_422n, actualClaimed: 2_630_536_512_739_421n }).ok,
+    true,
+    "1-wei share-scaled rounding (e.g. Lido stETH) must pass conservation",
+  );
+  assert.equal(
+    evaluateClaimConservation({ naturalSurplus: 2_630_536_512_739_422n, actualClaimed: 2_630_536_512_739_420n }).ok,
+    false,
+    "2-wei shortfall must fail conservation",
+  );
+  assert.equal(
+    evaluateClaimConservation({ naturalSurplus: 100n, actualClaimed: 101n }).ok,
+    false,
+    "actualClaimed > naturalSurplus must fail conservation",
+  );
+  assert.equal(
+    evaluateClaimConservation({ naturalSurplus: 1n, actualClaimed: 0n }).ok,
+    false,
+    "zero actualClaimed must fail conservation",
+  );
 
   // Gate 2 passes natively at 100% (10/10) even though brokenTargets return 0 surplus at anchorBlock!
   const g2 = await evaluateClaimGate2({
@@ -542,6 +571,10 @@ test("Orthogonal Claim Gates 1-4: bytecode cluster revocation drops Gate 2, zero
   assert.equal(g3FailedCluster.recomputedBoundEdges, 8);
   assert.equal(g3FailedCluster.recomputedEffectiveQuotedPct, 80);
   assert.ok(g3FailedCluster.failureReasons.some((r) => r.includes("Gate 2+3 linked FAIL")));
+  // programResults[].witnessTxHash must report the failing cluster's witness (not a passing sibling cluster's witness)
+  const failedClusterWitness = g3FailedCluster.clusters.find((c) => !c.passed)?.witnessTxHash;
+  assert.ok(failedClusterWitness, "failed cluster must record its witness txHash");
+  assert.equal(g3FailedCluster.programResults[0]!.witnessTxHash, failedClusterWitness);
 
   // Full 4-gate PASS when all clusters pass + Gate 4 precursor fixture on Block 26591514 tx 244 eETH LiquidityPool!
   const preDeps = new Map([

@@ -9,8 +9,17 @@ import {
   canUseRawExecuteCalldata,
   loadBotVmRuntimeCode,
 } from "../../shared/executor/botvm-executor.js";
+import {
+  assertExecutionRounding,
+  MAX_EXECUTION_ROUNDING_RAW_UNITS,
+  resolveBlockScanExecutionRounding,
+} from "../../shared/executor/amount-rounding.js";
 import { postJsonRpc } from "../../shared/state/state-backend.js";
 import type { ResolvedPlanNode } from "../../shared/types/plan.js";
+import {
+  CLAIM_ACCEPTANCE_GATE1_MIN_DISCOVERY_PCT,
+  CLAIM_ACCEPTANCE_SCHEMA_VERSION as GUARD_CLAIM_ACCEPTANCE_SCHEMA_VERSION,
+} from "../protocol-acceptance-receipt.js";
 import type { SqlExtraPoolTouch } from "../strict-production-runtime-session.js";
 import type { SelectorTxCensusEntry } from "../sql-incremental-window-cli.js";
 import type { EthSimulateV1PrefixCall } from "../simulator/eth-simulate-v1.js";
@@ -48,7 +57,37 @@ const CLAIM_BOTVM_GAS = "0x500000";
 const DEFAULT_BATCH_SIZE = 160;
 const DOMINANT_CLUSTER_MIN_SHARE = 0.05;
 
-export const CLAIM_ACCEPTANCE_SCHEMA_VERSION = 2 as const;
+export const CLAIM_ACCEPTANCE_SCHEMA_VERSION = GUARD_CLAIM_ACCEPTANCE_SCHEMA_VERSION;
+export const DEFAULT_CLAIM_GATE1_MIN_DISCOVERY_PCT = CLAIM_ACCEPTANCE_GATE1_MIN_DISCOVERY_PCT;
+
+export function evaluateClaimConservation(input: {
+  readonly naturalSurplus: bigint;
+  readonly actualClaimed: bigint;
+  readonly maxRoundingRawUnits?: bigint;
+}): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
+  const maxTol = input.maxRoundingRawUnits ?? resolveBlockScanExecutionRounding();
+  assertExecutionRounding(maxTol);
+  if (input.actualClaimed <= 0n) {
+    return {
+      ok: false,
+      reason: `actualClaimed=${input.actualClaimed} <= 0 (naturalSurplus=${input.naturalSurplus})`,
+    };
+  }
+  if (input.actualClaimed > input.naturalSurplus) {
+    return {
+      ok: false,
+      reason: `actualClaimed (${input.actualClaimed}) exceeds naturalSurplus (${input.naturalSurplus})`,
+    };
+  }
+  const diff = input.naturalSurplus - input.actualClaimed;
+  if (diff > maxTol) {
+    return {
+      ok: false,
+      reason: `conservation mismatch: naturalSurplus=${input.naturalSurplus}, actualClaimed=${input.actualClaimed}, diff=${diff} > tol=${maxTol}`,
+    };
+  }
+  return { ok: true };
+}
 
 function nativeBalanceReaderCode(targetLower: string): string {
   // PUSH20 <target> BALANCE PUSH0 MSTORE PUSH1 32 PUSH0 RETURN
@@ -73,7 +112,7 @@ export function evaluateClaimGate1(input: {
   readonly census: SelectorTxCensusEntry | undefined;
   readonly minDiscoveryPct?: number;
 }): ClaimGate1Result {
-  const minPct = input.minDiscoveryPct ?? 85;
+  const minPct = input.minDiscoveryPct ?? DEFAULT_CLAIM_GATE1_MIN_DISCOVERY_PCT;
   const sel = input.selector.toLowerCase();
   const c = input.census;
   if (!c || typeof c.selectorTxCount !== "number") {
@@ -557,6 +596,7 @@ export interface ClaimGate3BotVmReplayInput {
   readonly binding: ClaimBindingEntry;
   readonly claimPlugin: ClaimFamilyPlugin;
   readonly shareScaledTokens?: ReadonlySet<string>;
+  readonly maxRoundingRawUnits?: bigint;
 }
 
 export interface ClaimGate3BotVmReplayOutcome {
@@ -710,7 +750,7 @@ export function createJsonRpcClaimGate3Replayer(options: {
     readonly prefixCalls: readonly EthSimulateV1PrefixCall[];
     readonly binding: ClaimBindingEntry;
     readonly claimPlugin: ClaimFamilyPlugin;
-    readonly isShareScaled: boolean;
+    readonly maxRoundingRawUnits: bigint;
     readonly mode: "5A" | "5B";
   }): Promise<ClaimGate3BotVmReplayOutcome> => {
     const { binding, claimPlugin, parentSource } = params;
@@ -917,48 +957,42 @@ export function createJsonRpcClaimGate3Replayer(options: {
       }
     }
 
-    // Exact conservation: standard ERC-20 requires 0 wei tolerance; verified share-scaled rebase allows <= 1 wei.
-    if (actualClaimed <= 0n) {
+    // Exact conservation aligned with repository execution rounding invariant (amount-rounding.ts):
+    // allows at most 1 token raw unit (1 wei) downward share-division rounding (covering both
+    // external-storage share-scaled tokens like eETH and self-contained share-scaled rebase
+    // tokens like Lido stETH / AMPL / aToken); >= 2 wei discrepancy still fails hard.
+    const conservation = evaluateClaimConservation({
+      naturalSurplus,
+      actualClaimed,
+      maxRoundingRawUnits: params.maxRoundingRawUnits,
+    });
+    if (!conservation.ok) {
       return {
         ok: false,
         mode: params.mode,
         naturalSurplus,
         actualClaimed,
-        reason: `actualClaimed=${actualClaimed} <= 0 (naturalSurplus=${naturalSurplus})`,
-      };
-    }
-    if (actualClaimed > naturalSurplus) {
-      return {
-        ok: false,
-        mode: params.mode,
-        naturalSurplus,
-        actualClaimed,
-        reason: `actualClaimed (${actualClaimed}) exceeds naturalSurplus (${naturalSurplus})`,
-      };
-    }
-    const diff = naturalSurplus - actualClaimed;
-    const maxTol = params.isShareScaled ? 1n : 0n;
-    if (diff > maxTol) {
-      return {
-        ok: false,
-        mode: params.mode,
-        naturalSurplus,
-        actualClaimed,
-        reason: `conservation mismatch: naturalSurplus=${naturalSurplus}, actualClaimed=${actualClaimed}, diff=${diff} > tol=${maxTol}`,
+        reason: `${conservation.reason} [target=${binding.target} tokenOut=${tokenOutLow}]`,
       };
     }
 
     return { ok: true, mode: params.mode, naturalSurplus, actualClaimed };
   };
 
-  return async ({ witness, binding, claimPlugin, shareScaledTokens }) => {
+  return async ({ witness, binding, claimPlugin, shareScaledTokens, maxRoundingRawUnits }) => {
     const parentBlk = await getBlockWithTxs(witness.blockNumber - 1);
     const parentSource: CanonicalSource = Object.freeze({
       number: witness.blockNumber - 1,
       hash: String(parentBlk.hash).toLowerCase(),
       generation: witness.blockNumber - 1,
     });
-    const isShareScaled = shareScaledTokens?.has(binding.tokenOut.toLowerCase()) ?? false;
+    const resolvedTol =
+      maxRoundingRawUnits !== undefined
+        ? maxRoundingRawUnits
+        : shareScaledTokens?.has(binding.tokenOut.toLowerCase())
+          ? MAX_EXECUTION_ROUNDING_RAW_UNITS
+          : resolveBlockScanExecutionRounding();
+    assertExecutionRounding(resolvedTol);
 
     // 5A: Block-top pre-state at witnessBlock - 1 (covers cross-block leftover surplus).
     const res5A = await simulateAtPreState({
@@ -966,7 +1000,7 @@ export function createJsonRpcClaimGate3Replayer(options: {
       prefixCalls: [],
       binding,
       claimPlugin,
-      isShareScaled,
+      maxRoundingRawUnits: resolvedTol,
       mode: "5A",
     });
     if (res5A.ok) return res5A;
@@ -992,7 +1026,7 @@ export function createJsonRpcClaimGate3Replayer(options: {
       prefixCalls,
       binding,
       claimPlugin,
-      isShareScaled,
+      maxRoundingRawUnits: resolvedTol,
       mode: "5B",
     });
   };
@@ -1109,6 +1143,7 @@ export async function evaluateClaimGate3(input: {
   const revokedKeys = new Set<string>();
   const verifiedWitnessByProg = new Map<string, { txHash: string; mode: "5A" | "5B" }>();
   const failedReasonByProg = new Map<string, string>();
+  const failedWitnessByProg = new Map<string, string>();
 
   for (const bucket of selectedBuckets) {
     // Collect ranked natural witnesses across instances in this cluster (preferring prepaidIn === 0 & > 1 wei).
@@ -1203,10 +1238,13 @@ export async function evaluateClaimGate3(input: {
       for (const entry of bucket.entries) {
         revokedKeys.add(entry.claimInstanceKey);
       }
-      const msg = `Gate 3 FAIL [${sel}/${clusterKey}] (${bucket.entries.length} instance(s) revoked): ${bestOutcome.reason ?? "verification failed"}`;
+      const msg = `Gate 3 FAIL [${sel}/${clusterKey}] (${bucket.entries.length} instance(s) revoked${winningTxHash ? `, witness=${winningTxHash}` : ""}): ${bestOutcome.reason ?? "verification failed"}`;
       failureReasons.push(msg);
       if (!failedReasonByProg.has(bucket.program.programId)) {
         failedReasonByProg.set(bucket.program.programId, msg);
+        if (winningTxHash) {
+          failedWitnessByProg.set(bucket.program.programId, winningTxHash);
+        }
       }
     }
   }
@@ -1306,6 +1344,7 @@ export async function evaluateClaimGate3(input: {
   const programResults = input.programs.map((prog) => {
     const failedMsg = failedReasonByProg.get(prog.programId);
     const verifiedWin = verifiedWitnessByProg.get(prog.programId);
+    const failedTx = failedWitnessByProg.get(prog.programId);
     const verified = !failedMsg && Boolean(verifiedWin);
     return Object.freeze({
       programId: prog.programId,
@@ -1313,7 +1352,7 @@ export async function evaluateClaimGate3(input: {
       programHash: prog.programHash,
       quotedEdges: survivingCountByProg[prog.programId] ?? 0,
       verified,
-      witnessTxHash: verifiedWin?.txHash ?? null,
+      witnessTxHash: failedMsg ? (failedTx ?? verifiedWin?.txHash ?? null) : (verifiedWin?.txHash ?? null),
       preStateExactMatch: verified,
       postVictimBackrunOk: verified,
       ...(failedMsg ? { failureReason: failedMsg } : {}),
@@ -1451,6 +1490,8 @@ export async function runClaimFourGateAcceptance(
     instances: input.instances,
     bindings: gate2.candidateBindings,
     anchorBlock: input.anchorSource.number,
+    anchorSource: input.anchorSource,
+    claimPlugin: input.claimPlugin,
     fromBlock: input.fromBlock,
     toBlock: input.toBlock,
     rpcUrl: input.rpcUrl,
