@@ -3719,3 +3719,330 @@ test("Async off-thread Rust overlay DFS matches sync parity, chunked prewarm war
   assert.equal(signalAbortedAt130ms, false, "outer failsafe timer must not abort Round 3b tail budget at evalTimeoutMs");
   assert.equal(emittedWaves, 1, "Round 3b tail wave must dispatch cleanly");
 });
+
+test("LIVE-MODE P0 regression: EthSimulateV1Simulator with chainExecutorRuntimeCode (dryRun=false) forwards diagnosticKey so tryLowerProfitablePlan succeeds 100% AND Builder channels dispatch lowered Wave 1 directly", async () => {
+  const runtimeImg = loadBotVmRuntimeCode(OWNER);
+  const diffLive = sanitizeExternalStateOverrides(
+    { [ORACLE_DA7]: { stateDiff: { ["0x" + "1".repeat(64)]: "0x" + "a".repeat(64) } } },
+    [],
+  ).stateDiff;
+  const source = { number: SAMPLE_HEAD.number, hash: SAMPLE_HEAD.hash, generation: 1 };
+  const header = {
+    number: SAMPLE_HEAD.number,
+    hash: SAMPLE_HEAD.hash,
+    parentHash: SAMPLE_HEAD.parentHash,
+    timestamp: SAMPLE_HEAD.timestamp,
+    baseFeePerGas: SAMPLE_HEAD.baseFeePerGas,
+    gasUsed: SAMPLE_HEAD.gasUsed,
+    gasLimit: SAMPLE_HEAD.gasLimit,
+    transactionHashes: [] as readonly string[],
+  };
+  const transferTopic = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+  const padAddr = (a: string) => "0x" + a.toLowerCase().slice(2).padStart(64, "0");
+  const padU256 = (v: bigint) => "0x" + v.toString(16).padStart(64, "0");
+  const BALANCE_TAG = ethers.keccak256(ethers.toUtf8Bytes("mev.static-balance-observer.result.v3"));
+
+  let reverifyCalls = 0;
+  let sawDiagnosticSlotOnReverify = false;
+  const srv = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { id: number; method: string; params: unknown[] };
+      if (body.method === "eth_call") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: "0x" + "f".repeat(64) }));
+        return;
+      }
+      const p0 = body.params[0] as {
+        blockStateCalls: Array<{
+          blockOverrides: Record<string, string>;
+          stateOverrides: Record<string, { code?: string; stateDiff?: Record<string, string> }>;
+          calls: Array<{ data?: string }>;
+        }>;
+      };
+      const bsc = p0.blockStateCalls[0]!;
+      const botData = bsc.calls[1]?.data ?? "0x";
+      const isLowered = botData.length < 700;
+      if (isLowered) {
+        reverifyCalls++;
+        const execOverride = bsc.stateOverrides[EXECUTOR.toLowerCase()];
+        // Live mode MUST NOT override executor code, and MUST carry diagnosticKey in executor stateDiff!
+        assert.equal(execOverride?.code, undefined, "live chainExecutorRuntimeCode must never override executor bytecode");
+        sawDiagnosticSlotOnReverify = Boolean(execOverride?.stateDiff && Object.keys(execOverride.stateDiff).length === 1);
+      }
+      const preRet = BALANCE_TAG + padU256(2n * E18).slice(2);
+      const postRet = BALANCE_TAG + padU256(2n * E18 + 300_000_000_000_000n).slice(2);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        jsonrpc: "2.0",
+        id: body.id,
+        result: [{
+          number: bsc.blockOverrides.number,
+          timestamp: bsc.blockOverrides.time,
+          gasLimit: bsc.blockOverrides.gasLimit ?? "0x1c9c380",
+          baseFeePerGas: bsc.blockOverrides.baseFeePerGas,
+          parentHash: SAMPLE_HEAD.hash,
+          calls: [
+            { status: "0x1", returnData: preRet, gasUsed: "0x5208", logs: [] },
+            {
+              status: "0x1",
+              returnData: "0x",
+              gasUsed: isLowered ? "0x20f58" : "0x3e418", // 135,000 lowered vs 255,000 raw
+              logs: [
+                { address: ADDR.WETH, topics: [transferTopic, padAddr(EXECUTOR), padAddr(POOL_UNI)], data: padU256(E18) },
+                { address: ADDR.USDC, topics: [transferTopic, padAddr(POOL_UNI), padAddr(EXECUTOR)], data: padU256(3000_000_000n) },
+                { address: ADDR.USDC, topics: [transferTopic, padAddr(EXECUTOR), padAddr(POOL_TEMPEST)], data: padU256(3000_000_000n) },
+                { address: ADDR.WETH, topics: [transferTopic, padAddr(POOL_TEMPEST), padAddr(EXECUTOR)], data: padU256(E18 + 300_000_000_000_000n) },
+              ],
+            },
+            { status: "0x1", returnData: postRet, gasUsed: "0x5208", logs: [] },
+          ],
+        }],
+      }));
+    });
+  });
+
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const port = (srv.address() as { port: number }).port;
+  // Exact LIVE-mode constructor: executorRuntimeCode=undefined, chainExecutorRuntimeCode=runtimeImg!
+  const liveSim = new EthSimulateV1Simulator(
+    `http://127.0.0.1:${port}`,
+    EXECUTOR,
+    OWNER,
+    undefined,
+    true,
+    runtimeImg,
+    { solverBatchProbe: true, staticLowering: true },
+  );
+
+  try {
+    const { concatBytes, uint24ToBytes, uint256ToBytes } = await import("../../encoder.js");
+    const abi = ethers.AbiCoder.defaultAbiCoder();
+    const templateBytes = ethers.getBytes("0x38ed1739" + abi.encode(["uint256", "address"], [0n, EXECUTOR]).slice(2));
+    const mkProg = (tokIn: string, pool: string) =>
+      ethers.hexlify(
+        concatBytes(
+          Uint8Array.of(1),
+          Uint8Array.of(4),
+          ethers.getBytes(tokIn),
+          ethers.getBytes(pool),
+          Uint8Array.of(0),
+          uint256ToBytes(ethers.MaxUint256),
+          Uint8Array.of(1),
+          ethers.getBytes(pool),
+          Uint8Array.of(0, 255, 0, 0, 0, 0, 0, 0, 1),
+          uint24ToBytes(4),
+          Uint8Array.of(0),
+          uint24ToBytes(templateBytes.length),
+          templateBytes,
+        ),
+      );
+    const flowPlan = {
+      root: {
+        adapterId: "runtime-amount-flow",
+        target: EXECUTOR,
+        tokenIn: ADDR.WETH,
+        tokenOut: ADDR.WETH,
+        amount: E18,
+        params: {
+          legs: JSON.stringify([
+            { tokenIn: ADDR.WETH, tokenOut: ADDR.USDC, program: mkProg(ADDR.WETH, POOL_UNI) },
+            { tokenIn: ADDR.USDC, tokenOut: ADDR.WETH, program: mkProg(ADDR.USDC, POOL_TEMPEST) },
+          ]),
+          quoteToleranceRawUnits: 0n,
+          minimumReturn: E18 + 1n,
+        },
+        children: [],
+      },
+      netProfit: 0n,
+      profitToken: ADDR.WETH,
+      flashAmount: E18,
+      templateName: "test-live-mode-lowering",
+    };
+
+    // 1. Live-mode BlockScan (no stateDiff, schemaVersion=8)
+    const rawBlockScan = await liveSim.simulate(flowPlan, {
+      source,
+      header,
+      captureAmountEvidence: false,
+      signal: new AbortController().signal,
+      deadlineAtMs: Date.now() + 5000,
+    });
+    assert.equal(rawBlockScan.gasUsed, 255_000n);
+    const loweredBlockScan = await liveSim.tryLowerProfitablePlan(flowPlan, rawBlockScan, {
+      signal: new AbortController().signal,
+      deadlineAtMs: Date.now() + 5000,
+    });
+    assert.notEqual(loweredBlockScan, rawBlockScan, "live-mode BlockScan lowering must NOT throw on chainExecutorRuntimeCode");
+    assert.equal(loweredBlockScan.gasUsed, 135_000n);
+    assert.equal(sawDiagnosticSlotOnReverify, true);
+
+    // 2. Live-mode State-Stream (with extraStateDiffOverrides, schemaVersion=12)
+    const rawStateStream = await liveSim.simulate(flowPlan, {
+      source,
+      header,
+      captureAmountEvidence: false,
+      extraStateDiffOverrides: diffLive,
+      signal: new AbortController().signal,
+      deadlineAtMs: Date.now() + 5000,
+    });
+    const loweredStateStream = await liveSim.tryLowerProfitablePlan(flowPlan, rawStateStream, {
+      signal: new AbortController().signal,
+      deadlineAtMs: Date.now() + 5000,
+    });
+    assert.notEqual(loweredStateStream, rawStateStream, "live-mode state-stream lowering must succeed with chainExecutorRuntimeCode");
+    assert.equal(loweredStateStream.gasUsed, 135_000n);
+    assert.equal(reverifyCalls, 2);
+  } finally {
+    await new Promise<void>((r) => srv.close(() => r()));
+  }
+
+  // 3. Builder-channel lower-first: state-stream dispatches ONLY 1 lowered Wave 1 (never sends bloated unlowered Wave 1!)
+  const graph = new BackrunOverlayGraph({ hopTokensPerStep: 0 });
+  const eUni = makeSwapEdge("uni-weth-usdc", POOL_UNI, ADDR.WETH, ADDR.USDC);
+  const eBase = makeSwapEdge("base-usdc-weth", POOL_BASE_BACK, ADDR.USDC, ADDR.WETH);
+  const ePamm = makeSwapEdge("pamm-usdc-weth", POOL_TEMPEST, ADDR.USDC, ADDR.WETH);
+  graph.applyPricing(
+    makePricingPublication(
+      SAMPLE_HEAD.number,
+      SAMPLE_HEAD.hash,
+      Object.freeze([eUni, eBase, ePamm]),
+      [
+        [eUni.canonicalEdgeId as string, E18, 3_000_000_000n],
+        [eBase.canonicalEdgeId as string, 3_000_000_000n, 999_000_000_000_000_000n],
+      ],
+    ) as never,
+  );
+  graph.ensureStandbySlots([ePamm.id]);
+
+  const dispatchedWaves: BackrunEvaluatedWave[] = [];
+  let loweringShouldTimeout = false;
+  const fakeSim = {
+    simulateStartupPrefixBatch: async (inputs: readonly unknown[]) =>
+      inputs.map(() => ({
+        kind: "success" as const,
+        returnData: "0x",
+        gasUsed: 120_000n,
+        targetBlock: SAMPLE_HEAD.number + 1,
+        scriptHash: "0x" + "11".repeat(32),
+        inputFundingMode: "native-prefix" as const,
+        receipts: [{ amountIn: 3_000_000_000n, amountOut: 1_020_000_000_000_000_000n }],
+      })),
+    simulateBatch: async (plans: readonly unknown[]) =>
+      plans.map(() => ({
+        success: true,
+        profitToken: ADDR.WETH,
+        preProfitTokenBalance: 2n * E18,
+        grossProfit: 500_000_000_000_000n,
+        netProfit: 500_000_000_000_000n,
+        gasUsed: 900_000n,
+        calldata: "0x061cf19405",
+        scriptHex: "0x05",
+      })),
+    simulate: async () => ({
+      success: true,
+      profitToken: ADDR.WETH,
+      preProfitTokenBalance: 2n * E18,
+      grossProfit: 500_000_000_000_000n,
+      netProfit: 500_000_000_000_000n,
+      gasUsed: 900_000n,
+      calldata: "0x061cf19405",
+      scriptHex: "0x05",
+    }),
+    tryLowerProfitablePlan: async (_plan: unknown, orig: Record<string, unknown>) => {
+      if (loweringShouldTimeout) throw new Error("lowering sub-deadline exceeded");
+      return {
+        ...orig,
+        gasUsed: 450_000n,
+        calldata: "0x061cf19405",
+        scriptHex: "0x05",
+      };
+    },
+  };
+  const evaluator = new VictimOverlayEvaluator({
+    graph,
+    rpc: { postSingle: async () => ({ id: 1, result: [] }), postBatch: async () => [] },
+    classifyVictimLogs: () => ({ pools: [], tokenEdges: [] }),
+    standingMarkerPath: "/nonexistent/credit-live.marker",
+    routeCompiler: {
+      executorAddress: EXECUTOR,
+      ownerAddress: OWNER,
+      executorRuntimeCode: runtimeImg.code,
+      preferRawEntry: true,
+      nativeCoinbaseSweepSupported: true,
+      fastV3SweepSupported: true,
+      supportedFundingTokens: [ADDR.WETH],
+      simulator: fakeSim as unknown as EthSimulateV1Simulator,
+      compileStartupPrefixInput: () => ({ amount: 3_000_000_000n, legs: [] }),
+      resolveCycleFlashRotations: (edgeIds) => [
+        {
+          rotatedEdgeIds: edgeIds,
+          flashToken: ADDR.WETH,
+          maxFlashAmount: 10n * E18,
+          maxFlashAmountWeth: 10n * E18,
+        },
+      ],
+      compileCycleExecution: ({ edgeIds, amountInWeth, amountIn }) => ({
+        executeCalldataHex: "0x061cf19405",
+        profitToken: ADDR.WETH,
+        rotatedEdgeIds: edgeIds,
+        plan: { root: { adapterId: "runtime-amount-flow", target: EXECUTOR, amount: amountIn ?? amountInWeth, params: {}, children: [] }, netProfit: 0n, profitToken: ADDR.WETH, flashAmount: amountIn ?? amountInWeth, templateName: "t" },
+      }),
+    },
+    coarseGridWeth: [E18],
+    enableWave2Refine: false,
+    evalBudgetMs: 500,
+    round3bTailBudgetMs: 300,
+  });
+
+  // 3a. Fat arb (both raw & lowered +EV): lower-first dispatches ONLY 1 lowered Wave 1!
+  const report = await evaluator.evaluateStateOverride({
+    streamName: "bombora",
+    snapshotSeq: 1,
+    head: { ...SAMPLE_HEAD, baseFeePerGas: 300_000_000n },
+    stateDiff: diffLive,
+    pricedEdgeIds: ["pamm-usdc-weth"],
+    onWaveReady: (w) => {
+      dispatchedWaves.push(w);
+    },
+  });
+  assert.equal(report.outcome, "profitable_opportunity");
+  assert.equal(dispatchedWaves.length, 1, "lower-first must dispatch ONLY 1 lowered Wave 1 (no bloated raw Wave 1)");
+  assert.equal(dispatchedWaves[0]!.wave, 1);
+  assert.ok(dispatchedWaves[0]!.gasUsed < 500_000n, `expected lowered gas (<500k), got ${dispatchedWaves[0]!.gasUsed}`);
+
+  // 3b. Thin-margin arb (raw 900k * 0.8 gwei = 0.00072 ETH > 0.0005 ETH gross -> negative raw EV,
+  //     lowered 450k * 0.8 gwei = 0.00036 ETH < 0.0005 ETH gross -> rescued as Wave 1!)
+  dispatchedWaves.length = 0;
+  const rescueReport = await evaluator.evaluateStateOverride({
+    streamName: "bombora",
+    snapshotSeq: 2,
+    head: { ...SAMPLE_HEAD, baseFeePerGas: 800_000_000n },
+    stateDiff: diffLive,
+    pricedEdgeIds: ["pamm-usdc-weth"],
+    onWaveReady: (w) => {
+      dispatchedWaves.push(w);
+    },
+  });
+  assert.equal(rescueReport.outcome, "profitable_opportunity");
+  assert.equal(dispatchedWaves.length, 1);
+  assert.ok(dispatchedWaves[0]!.gasUsed < 500_000n);
+
+  // 3c. Lowering sub-timeout fallback: gracefully falls back to unloweredSim when +EV!
+  dispatchedWaves.length = 0;
+  loweringShouldTimeout = true;
+  const fallbackReport = await evaluator.evaluateStateOverride({
+    streamName: "bombora",
+    snapshotSeq: 3,
+    head: { ...SAMPLE_HEAD, baseFeePerGas: 300_000_000n },
+    stateDiff: diffLive,
+    pricedEdgeIds: ["pamm-usdc-weth"],
+    onWaveReady: (w) => {
+      dispatchedWaves.push(w);
+    },
+  });
+  assert.equal(fallbackReport.outcome, "profitable_opportunity");
+  assert.equal(dispatchedWaves.length, 1);
+  assert.ok(dispatchedWaves[0]!.gasUsed >= 900_000n, "must fall back to unlowered Wave 1 on lowering sub-timeout");
+});

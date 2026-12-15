@@ -9,6 +9,7 @@ import { buildExecuteCalldata, buildRawExecuteCalldata, canUseRawExecuteCalldata
 import {
   buildLoweredBotVmCandidates,
   warmPlanAllowances,
+  warmPlanStaticCalls,
 } from "../../shared/executor/botvm-execution-optimizer.js";
 import type {
   BotVmCallTraceFrame,
@@ -635,6 +636,10 @@ export class EthSimulateV1Simulator {
   private readonly solverBatchProbeEnabled: boolean;
   private readonly staticLoweringEnabled: boolean;
   private readonly warmAllowanceCache = new Set<string>();
+  private readonly immutableStaticCallCache = new Map<string, string>();
+  private readonly blockStaticCallCache = new Map<string, string>();
+  private lastLoweringErrorWarnAtMs = 0;
+  private loweringErrorCount = 0;
   private readonly solverBatchItemsPerCall: number;
   private readonly solverBatchCallsPerSim: number;
   private readonly solverBatchOwnerCode: string;
@@ -1582,20 +1587,41 @@ export class EthSimulateV1Simulator {
           ? saved.blockFeeRecipient
           : undefined;
 
-      // Lazily verify & cache warm MaxUint256 allowances for (token, spender) pairs on-chain.
-      await warmPlanAllowances({
-        planRoot: plan.root,
-        executor: this.executor,
-        warmAllowanceCache: this.warmAllowanceCache,
-        signal: control.signal,
-        deadlineAtMs: control.deadlineAtMs,
-        readAllowance: async (token, callDataHex) => {
-          const rawHex = await this.withRpc(control, (request) =>
-            request(1, "eth_call", [{ to: token, data: callDataHex }, pinnedBlock]),
-          );
-          return typeof rawHex === "string" ? rawHex : null;
-        },
-      });
+      // Lazily verify & cache warm MaxUint256 allowances AND any zero-patch STATICCALLs
+      // needed by legs that would otherwise fall back to 0x0e (0 RPCs when all legs already lower).
+      const [, resolvedStaticCalls] = await Promise.all([
+        warmPlanAllowances({
+          planRoot: plan.root,
+          executor: this.executor,
+          warmAllowanceCache: this.warmAllowanceCache,
+          signal: control.signal,
+          deadlineAtMs: control.deadlineAtMs,
+          readAllowance: async (token, callDataHex) => {
+            const rawHex = await this.withRpc(control, (request) =>
+              request(1, "eth_call", [{ to: token, data: callDataHex }, pinnedBlock]),
+            );
+            return typeof rawHex === "string" ? rawHex : null;
+          },
+        }),
+        warmPlanStaticCalls({
+          root: plan.root,
+          executor: this.executor,
+          netProfit: original.netProfit,
+          logs: meta.logs,
+          warmAllowances: this.warmAllowanceCache,
+          blockKey: saved.source.hash.toLowerCase(),
+          immutableCache: this.immutableStaticCallCache,
+          blockCache: this.blockStaticCallCache,
+          signal: control.signal,
+          deadlineAtMs: control.deadlineAtMs,
+          readStaticCall: async (target, callDataHex) => {
+            const rawHex = await this.withRpc(control, (request) =>
+              request(1, "eth_call", [{ to: target, data: callDataHex }, pinnedBlock]),
+            );
+            return typeof rawHex === "string" ? rawHex : null;
+          },
+        }),
+      ]);
 
       const effectiveCode =
         saved.executorRuntimeCode?.code ??
@@ -1608,6 +1634,7 @@ export class EthSimulateV1Simulator {
         netProfit: original.netProfit,
         logs: meta.logs,
         warmAllowances: this.warmAllowanceCache,
+        ...(resolvedStaticCalls ? { resolvedStaticCalls } : {}),
         effectiveExecutorCode: effectiveCode,
         preferRawEntry: this.preferRawEntry,
         // Single-tx debug_traceCall cannot replay victim prefixCalls state; Tier-1 symbolic lowering covers overlay mode in <1ms.
@@ -1660,10 +1687,13 @@ export class EthSimulateV1Simulator {
         gasLimit: BigInt(saved.sourceHeader.gasLimit),
         transactionHashes: [],
       };
+      const diagnosticKey =
+        "diagnosticKey" in saved && typeof saved.diagnosticKey === "string"
+          ? saved.diagnosticKey
+          : undefined;
 
-      for (const cand of candidates) {
-        if (control.signal.aborted || Date.now() >= control.deadlineAtMs) break;
-        const loweredInput = buildEthSimulateV1ExecutionInput({
+      const buildCandInput = (cand: (typeof candidates)[number]) =>
+        buildEthSimulateV1ExecutionInput({
           source: saved.source,
           header,
           executor: this.executor,
@@ -1672,39 +1702,78 @@ export class EthSimulateV1Simulator {
           scriptHex: cand.scriptHex,
           ...(cand.executionEntry === "raw" ? { executionEntry: "raw" as const } : {}),
           ...(saved.executorRuntimeCode ? { executorRuntimeCode: saved.executorRuntimeCode } : {}),
-          ...("chainExecutorRuntimeCode" in saved && saved.chainExecutorRuntimeCode ? { chainExecutorRuntimeCode: saved.chainExecutorRuntimeCode } : {}),
+          ...("chainExecutorRuntimeCode" in saved && saved.chainExecutorRuntimeCode
+            ? { chainExecutorRuntimeCode: saved.chainExecutorRuntimeCode }
+            : {}),
+          ...(diagnosticKey ? { diagnosticKey } : {}),
           ...(prefixCalls ? { prefixCalls } : {}),
           ...(extraStateDiffOverrides ? { extraStateDiffOverrides } : {}),
           ...(blockFeeRecipient ? { blockFeeRecipient } : {}),
         });
-        const loweredSim = await this.#executeInput(loweredInput, control);
-        if (
-          loweredSim.success &&
-          loweredSim.netProfit >= original.netProfit &&
-          loweredSim.gasUsed > 0n &&
-          loweredSim.gasUsed < original.gasUsed
-        ) {
-          const savedGas = original.gasUsed - loweredSim.gasUsed;
-          staticLoweringReceipts.set(loweredSim, Object.freeze({
-            mode: cand.label,
-            originalBytes: origScriptBytes.length,
-            loweredBytes: cand.script.length,
-            originalGasUsed: original.gasUsed,
-            loweredGasUsed: loweredSim.gasUsed,
-            savedGas,
-          }));
-          console.log(
-            `[searcher/static-lowering] block=${saved.source.number} mode=${cand.label} ` +
-              `bytes=${origScriptBytes.length}->${cand.script.length} ` +
-              `gas=${original.gasUsed}->${loweredSim.gasUsed} saved=${savedGas} ` +
-              `profit=${loweredSim.netProfit}`,
-          );
-          return loweredSim;
+
+      const settled = await Promise.allSettled(
+        candidates.map(async (cand) => ({
+          cand,
+          sim: await this.#executeInput(buildCandInput(cand), control),
+        })),
+      );
+      if (control.signal.aborted) {
+        throw new StateCallAbortedError("final simulation signal aborted", "signal");
+      }
+
+      let best: { readonly cand: (typeof candidates)[number]; readonly sim: EthSimulateV1SimulationResult } | null = null;
+      let firstNonAbortErr: unknown;
+      for (const entry of settled) {
+        if (entry.status === "rejected") {
+          if (entry.reason instanceof StateCallAbortedError && Date.now() >= control.deadlineAtMs) {
+            throw entry.reason;
+          }
+          if (firstNonAbortErr === undefined) firstNonAbortErr = entry.reason;
+          continue;
         }
+        const { cand, sim } = entry.value;
+        if (
+          sim.success &&
+          sim.netProfit >= original.netProfit &&
+          sim.gasUsed > 0n &&
+          sim.gasUsed < original.gasUsed &&
+          (!best || sim.gasUsed < best.sim.gasUsed)
+        ) {
+          best = { cand, sim };
+        }
+      }
+      if (best) {
+        const { cand, sim: loweredSim } = best;
+        const savedGas = original.gasUsed - loweredSim.gasUsed;
+        staticLoweringReceipts.set(loweredSim, Object.freeze({
+          mode: cand.label,
+          originalBytes: origScriptBytes.length,
+          loweredBytes: cand.script.length,
+          originalGasUsed: original.gasUsed,
+          loweredGasUsed: loweredSim.gasUsed,
+          savedGas,
+        }));
+        console.log(
+          `[searcher/static-lowering] block=${saved.source.number} mode=${cand.label} ` +
+            `bytes=${origScriptBytes.length}->${cand.script.length} ` +
+            `gas=${original.gasUsed}->${loweredSim.gasUsed} saved=${savedGas} ` +
+            `profit=${loweredSim.netProfit}`,
+        );
+        return loweredSim;
+      }
+      if (firstNonAbortErr !== undefined) {
+        throw firstNonAbortErr;
       }
       return original;
     } catch (error) {
       if (control.signal.aborted || error instanceof StateCallAbortedError) throw error;
+      this.loweringErrorCount++;
+      const now = Date.now();
+      if (this.loweringErrorCount <= 5 || now - this.lastLoweringErrorWarnAtMs >= 10_000) {
+        this.lastLoweringErrorWarnAtMs = now;
+        const msg = error instanceof Error ? error.message : String(error);
+        console.warn(`[searcher/static-lowering] error count=${this.loweringErrorCount} reason=${msg}`);
+      }
       return original;
     }
   }

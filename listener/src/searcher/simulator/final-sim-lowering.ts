@@ -123,10 +123,17 @@ export async function runFinalSimWithLowering<EarlyWave = never>(
     };
   }
 
-  const finalSim = await lowerProfitableSimulation(plan, unloweredSim, {
-    signal,
-    deadlineAtMs: loweringDeadlineAtMs,
-  });
+  let finalSim: SimulationResult;
+  try {
+    finalSim = await lowerProfitableSimulation(plan, unloweredSim, {
+      signal,
+      deadlineAtMs: loweringDeadlineAtMs,
+    });
+  } catch (err) {
+    // Propagate parent abort; treat lowering-only timeout/error as fail-closed fallback to unloweredSim.
+    if (signal.aborted) throw err;
+    finalSim = unloweredSim;
+  }
   const lowered = finalSim !== unloweredSim && finalSim.success;
   const loweringReceipt = lowered ? getStaticLoweringReceipt(finalSim) : undefined;
 

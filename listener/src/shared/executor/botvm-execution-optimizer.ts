@@ -7,12 +7,14 @@ import {
   canUseRawExecuteCalldata,
 } from "./botvm-executor.js";
 import {
+  collectNeededPlanStaticCalls,
   collectPlanAllowancePairs,
   compressDirectScriptForV3,
   lowerCallTreeToDirectScript,
   lowerResolvedPlanToDirectScript,
   tryBypassMorphoViaFirstHopFlashSwap,
   type BotVmCallTraceFrame,
+  type PlanStaticCallSpec,
   type StaticLoweringSimLog,
 } from "./botvm-static-lowering.js";
 
@@ -79,6 +81,105 @@ export async function warmPlanAllowances(input: {
   return added;
 }
 
+const MAX_IMMUTABLE_STATIC_CACHE = 4096;
+const MAX_BLOCK_STATIC_CACHE = 512;
+
+/**
+ * Lazily resolves & caches zero-patch `STATICCALL`s needed by Tier-1 symbolic
+ * lowering ONLY when at least one leg would otherwise fall back to `0x0e`
+ * (e.g. unfolded Curve `coins(i)`, Sky/Maker PSM `tout()`, Metric `getImmutables()`).
+ *
+ * Fail-closed: any failed/malformed RPC read leaves that entry unresolved so the
+ * leg cleanly falls back to `0x0e` (never guesses).
+ */
+export async function warmPlanStaticCalls(input: {
+  readonly root: ResolvedPlanNode;
+  readonly executor: string;
+  readonly netProfit: bigint;
+  readonly logs: readonly StaticLoweringSimLog[];
+  readonly warmAllowances?: ReadonlySet<string>;
+  readonly blockKey: string;
+  readonly immutableCache: Map<string, string>;
+  readonly blockCache: Map<string, string>;
+  readonly readStaticCall: (target: string, data: string) => Promise<string | null | undefined>;
+  readonly deadlineAtMs?: number;
+  readonly signal?: AbortSignal;
+}): Promise<ReadonlyMap<string, string> | undefined> {
+  const {
+    root,
+    executor,
+    netProfit,
+    logs,
+    warmAllowances,
+    blockKey,
+    immutableCache,
+    blockCache,
+    readStaticCall,
+    deadlineAtMs,
+    signal,
+  } = input;
+
+  const needed: readonly PlanStaticCallSpec[] = collectNeededPlanStaticCalls({
+    root,
+    executor,
+    netProfit,
+    logs,
+    ...(warmAllowances ? { warmAllowances } : {}),
+  });
+  if (needed.length === 0) return undefined;
+
+  const resolved = new Map<string, string>();
+  const toFetch: PlanStaticCallSpec[] = [];
+  for (const spec of needed) {
+    const baseKey = `${spec.target}:${spec.data}`;
+    if (spec.immutable) {
+      const hit = immutableCache.get(baseKey);
+      if (hit !== undefined) {
+        resolved.set(baseKey, hit);
+        continue;
+      }
+    } else {
+      const hit = blockCache.get(`${blockKey}:${baseKey}`);
+      if (hit !== undefined) {
+        resolved.set(baseKey, hit);
+        continue;
+      }
+    }
+    toFetch.push(spec);
+  }
+
+  if (
+    toFetch.length > 0 &&
+    !signal?.aborted &&
+    (deadlineAtMs === undefined || Date.now() < deadlineAtMs)
+  ) {
+    await Promise.all(
+      toFetch.map(async (spec) => {
+        if (signal?.aborted || (deadlineAtMs !== undefined && Date.now() >= deadlineAtMs)) return;
+        try {
+          const rawHex = await readStaticCall(spec.target, spec.data);
+          if (typeof rawHex === "string" && /^0x(?:[0-9a-fA-F]{2}){32,}$/.test(rawHex)) {
+            const norm = rawHex.toLowerCase();
+            const baseKey = `${spec.target}:${spec.data}`;
+            resolved.set(baseKey, norm);
+            if (spec.immutable) {
+              if (immutableCache.size >= MAX_IMMUTABLE_STATIC_CACHE) immutableCache.clear();
+              immutableCache.set(baseKey, norm);
+            } else {
+              if (blockCache.size >= MAX_BLOCK_STATIC_CACHE) blockCache.clear();
+              blockCache.set(`${blockKey}:${baseKey}`, norm);
+            }
+          }
+        } catch {
+          // Fail closed: leave unresolved so Tier-1 falls back to 0x0e safely.
+        }
+      }),
+    );
+  }
+
+  return resolved.size > 0 ? resolved : undefined;
+}
+
 /**
  * Builds ordered BotVM v3 gas-optimized direct-script candidates from a verified execution:
  *   1. Tier-1 zero-RPC symbolic lowering (`lowerResolvedPlanToDirectScript`, <1ms)
@@ -98,6 +199,7 @@ export async function buildLoweredBotVmCandidates(input: {
   readonly netProfit: bigint;
   readonly logs: readonly StaticLoweringSimLog[];
   readonly warmAllowances?: ReadonlySet<string>;
+  readonly resolvedStaticCalls?: ReadonlyMap<string, string>;
   readonly effectiveExecutorCode?: string;
   readonly preferRawEntry?: boolean;
   readonly allowTier2CallTree?: boolean;
@@ -110,6 +212,7 @@ export async function buildLoweredBotVmCandidates(input: {
     netProfit,
     logs,
     warmAllowances,
+    resolvedStaticCalls,
     effectiveExecutorCode,
     preferRawEntry = true,
     allowTier2CallTree = true,
@@ -124,6 +227,7 @@ export async function buildLoweredBotVmCandidates(input: {
     netProfit,
     logs,
     ...(warmAllowances ? { warmAllowances } : {}),
+    ...(resolvedStaticCalls ? { resolvedStaticCalls } : {}),
   });
 
   let chosenScript: Uint8Array | null = symbolic?.script ?? null;

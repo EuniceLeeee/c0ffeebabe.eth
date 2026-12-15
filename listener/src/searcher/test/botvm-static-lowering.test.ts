@@ -6,6 +6,7 @@ import {
   buildRawExecuteCalldata,
 } from "../../shared/executor/botvm-executor.js";
 import {
+  collectNeededPlanStaticCalls,
   collectPlanAllowancePairs,
   compressDirectScriptForV3,
   encodeEnsureAllowance,
@@ -17,6 +18,7 @@ import {
   type BotVmCallTraceFrame,
   type StaticLoweringSimLog,
 } from "../../shared/executor/botvm-static-lowering.js";
+import { RuntimeAmountProgram, runtimeProgramScript } from "../../adapters/runtime-amount-program.js";
 import { buildFastWethSweepCalldata } from "../../shared/coinbase-bribe.js";
 import {
   concatBytes,
@@ -625,4 +627,205 @@ test("Optimization 2 encoder: compressDirectScriptForV3 folds [0x02,0x00,0x05] i
   assert.equal(sweep.ownerPayoutWei, 50_000_000_000_000n);
   assert.equal(canUseRawExecuteCalldata(sweep.script), true);
   assert.ok(sweep.calldataHex.startsWith("0x061cf19412"));
+});
+
+test("Tier-1 symbolic lowering supports PancakeV3 (0x23a69e75) and Metric OMM (0xe24f0884 non-trailing callbackData + hookData) with 0 fallbackLegs", () => {
+  const abi = ethers.AbiCoder.defaultAbiCoder();
+  const pancakePool = "0x48da0965ab2d2cbf1c17c09cfb5cbe67ad5b1406";
+  const metricPool = "0x30a88bf834162c3f629a578f242c5c657e636285";
+  const transferTemplate = ethers.getBytes(
+    "0xa9059cbb" + abi.encode(["address", "uint256"], [pancakePool, 0n]).slice(2),
+  );
+  const transferMetricTemplate = ethers.getBytes(
+    "0xa9059cbb" + abi.encode(["address", "uint256"], [metricPool, 0n]).slice(2),
+  );
+
+  // Leg 0: PancakeSwap V3 swap(0x128acb08) whose callback checks 0x23a69e75 (NOT UniV3 0xfa461e33)
+  const pancakeCbInner = new RuntimeAmountProgram()
+    .calldata(1, 0)
+    .constant(2, 224n)
+    .math("shr", 1, 1, 2)
+    .constant(3, 0x23a69e75n)
+    .equal(1, 3)
+    .calldata(4, 4) // amount0Delta == amountIn (zeroForOne=true)
+    .call(WETH, transferTemplate, { patches: [{ offset: 36, reg: 4 }] })
+    .bytes();
+  const pancakeCbWrapped = runtimeProgramScript(pancakeCbInner, 0n);
+  const pancakeSwapData = ethers.getBytes(
+    "0x128acb08" +
+      abi.encode(["address", "bool", "int256", "uint160", "bytes"], [EXECUTOR, true, 0n, 4295128740n, pancakeCbWrapped]).slice(2),
+  );
+  const leg0Prog = new RuntimeAmountProgram()
+    .call(pancakePool, pancakeSwapData, {
+      callback: { incomingOffset: 132, outgoingOffset: 196 },
+      patches: [{ offset: 68, reg: 0 }],
+    })
+    .bytes();
+
+  // Leg 1: Metric OMM swap(0xe24f0884) with non-trailing `bytes callbackData` followed by `bytes hookData`
+  const metricCbInner = new RuntimeAmountProgram()
+    .calldata(1, 0)
+    .constant(2, 224n)
+    .math("shr", 1, 1, 2)
+    .constant(3, 0x11223344n) // metricOmmSwapCallback selector
+    .equal(1, 3)
+    .calldata(4, 36) // amount1Delta == amountIn (zeroForOne=false)
+    .call(USDC, transferMetricTemplate, { patches: [{ offset: 36, reg: 4 }] })
+    .bytes();
+  const metricCbWrapped = runtimeProgramScript(metricCbInner, 0n);
+  const metricSwapData = ethers.getBytes(
+    "0xe24f0884" +
+      abi
+        .encode(
+          ["address", "bool", "int128", "uint128", "bytes", "bytes"],
+          [EXECUTOR, false, 0n, 0n, metricCbWrapped, "0x"],
+        )
+        .slice(2),
+  );
+  // Head has 6 words (4 + 6*32 = 196); callbackData len at 196, bytes start at 228
+  const leg1Prog = new RuntimeAmountProgram()
+    .call(metricPool, metricSwapData, {
+      callback: { incomingOffset: 132, outgoingOffset: 228 },
+      patches: [{ offset: 68, reg: 0 }],
+    })
+    .bytes();
+
+  const rootNode: ResolvedPlanNode = {
+    adapterId: "runtime-amount-flow",
+    target: EXECUTOR,
+    tokenIn: WETH,
+    tokenOut: WETH,
+    amount: 1000n,
+    params: {
+      legs: JSON.stringify([
+        { tokenIn: WETH, tokenOut: USDC, program: ethers.hexlify(leg0Prog) },
+        { tokenIn: USDC, tokenOut: WETH, program: ethers.hexlify(leg1Prog) },
+      ]),
+      minimumReturn: 1050n,
+    },
+    children: [],
+  };
+  const compiled = compilePlan(rootNode, EXECUTOR);
+  const logs: StaticLoweringSimLog[] = [
+    makeTransferLog(WETH, EXECUTOR, pancakePool, 1000n),
+    makeTransferLog(USDC, pancakePool, EXECUTOR, 2500n),
+    makeTransferLog(USDC, EXECUTOR, metricPool, 2500n),
+    makeTransferLog(WETH, metricPool, EXECUTOR, 1050n),
+  ];
+
+  // Zero static calls needed because both callback legs lower natively!
+  assert.deepEqual(
+    collectNeededPlanStaticCalls({ root: rootNode, executor: EXECUTOR, netProfit: 50n, logs }),
+    [],
+  );
+
+  const lowered = lowerResolvedPlanToDirectScript({
+    root: rootNode,
+    compiledRootScript: compiled,
+    executor: EXECUTOR,
+    netProfit: 50n,
+    logs,
+  });
+  assert.ok(lowered, "both PancakeV3 and Metric OMM must lower in Tier-1");
+  assert.equal(lowered.loweredLegs, 2);
+  assert.equal(lowered.fallbackLegs, 0);
+  assert.ok(lowered.scriptHex.toLowerCase().includes(padU256(1000n).slice(2)));
+  assert.ok(lowered.scriptHex.toLowerCase().includes(padU256(2500n).slice(2)));
+
+  // V3 compression must fold BOTH PancakeV3 and non-trailing Metric OMM callbacks into 0x11 CALL_CB!
+  const v3 = compressDirectScriptForV3(lowered.script);
+  assert.equal(v3[0], 0x11);
+  assert.ok(v3.length < lowered.script.length);
+  assert.equal(canUseRawExecuteCalldata(v3), true);
+});
+
+test("Tier-1 symbolic lowering resolves needed zero-patch STATICCALLs (Curve coins(i) + multi-word LOAD) with 0 fallbackLegs", () => {
+  const abi = ethers.AbiCoder.defaultAbiCoder();
+  const curvePool = "0xd51a44d3fae010294c616388b506acda1bfaae46";
+  const coins0Data = "0xc6610657" + abi.encode(["uint256"], [0n]).slice(2);
+  const coins1Data = "0xc6610657" + abi.encode(["uint256"], [1n]).slice(2);
+  const immData = "0xbcdb4dad"; // getImmutables() multi-word struct
+  const exchangeTemplate = ethers.getBytes(
+    "0x5b41b908" + abi.encode(["uint256", "uint256", "uint256", "uint256"], [0n, 0n, 0n, 1n]).slice(2),
+  );
+
+  // Leg 0: reads coins(0), coins(1) and word offset 64 of getImmutables(), computes index i=eq(coin0,WETH)?0:1 and patches into exchange()
+  const leg0Prog = new RuntimeAmountProgram()
+    .constant(15, 1n)
+    .call(curvePool, coins0Data, { static: true })
+    .load(1, 0) // r1 = coins(0)
+    .call(curvePool, coins1Data, { static: true })
+    .load(2, 0) // r2 = coins(1)
+    .call(curvePool, immData, { static: true })
+    .load(5, 64) // r5 = word #2 (offset 64) from multi-word STATICCALL return
+    .constant(3, BigInt(WETH))
+    .math("eq", 4, 1, 3) // r4 = (coin0 == WETH ? 1 : 0)
+    .math("sub", 4, 15, 4) // r4 = i (0 when coin0==WETH)
+    .call(curvePool, exchangeTemplate, {
+      patches: [
+        { offset: 4, reg: 4 },
+        { offset: 36, reg: 5 },
+        { offset: 68, reg: 0 },
+      ],
+    })
+    .bytes();
+
+  const leg1Simple = new RuntimeAmountProgram()
+    .call(curvePool, ethers.getBytes("0x38ed1739" + abi.encode(["uint256"], [0n]).slice(2)), {
+      patches: [{ offset: 4, reg: 0 }],
+    })
+    .bytes();
+
+  const rootNode: ResolvedPlanNode = {
+    adapterId: "runtime-amount-flow",
+    target: EXECUTOR,
+    tokenIn: WETH,
+    tokenOut: WETH,
+    amount: 1000n,
+    params: {
+      legs: JSON.stringify([
+        { tokenIn: WETH, tokenOut: USDC, program: ethers.hexlify(leg0Prog) },
+        { tokenIn: USDC, tokenOut: WETH, program: ethers.hexlify(leg1Simple) },
+      ]),
+      minimumReturn: 1050n,
+    },
+    children: [],
+  };
+  const compiled = compilePlan(rootNode, EXECUTOR);
+  const logs: StaticLoweringSimLog[] = [
+    makeTransferLog(WETH, EXECUTOR, curvePool, 1000n),
+    makeTransferLog(USDC, curvePool, EXECUTOR, 2500n),
+    makeTransferLog(USDC, EXECUTOR, curvePool, 2500n),
+    makeTransferLog(WETH, curvePool, EXECUTOR, 1050n),
+  ];
+
+  // Without resolvedStaticCalls, leg0 falls back (fallbackLegs=1) and collectNeededPlanStaticCalls finds all 3 immutable reads
+  const withoutStatic = lowerResolvedPlanToDirectScript({ root: rootNode, compiledRootScript: compiled, executor: EXECUTOR, netProfit: 50n, logs });
+  assert.ok(withoutStatic);
+  assert.equal(withoutStatic.loweredLegs, 1);
+  assert.equal(withoutStatic.fallbackLegs, 1);
+  const needed = collectNeededPlanStaticCalls({ root: rootNode, executor: EXECUTOR, netProfit: 50n, logs });
+  assert.equal(needed.length, 3);
+  assert.equal(needed.every((n) => n.immutable), true);
+
+  // With resolvedStaticCalls supplied, Tier-1 lowers BOTH legs cleanly with 0 fallbackLegs!
+  const resolved = new Map<string, string>([
+    [`${curvePool}:${coins0Data.toLowerCase()}`, abi.encode(["address"], [WETH])],
+    [`${curvePool}:${coins1Data.toLowerCase()}`, abi.encode(["address"], [USDC])],
+    [`${curvePool}:${immData}`, abi.encode(["uint256", "uint256", "uint256"], [11n, 22n, 2n])],
+  ]);
+  const lowered = lowerResolvedPlanToDirectScript({
+    root: rootNode,
+    compiledRootScript: compiled,
+    executor: EXECUTOR,
+    netProfit: 50n,
+    logs,
+    resolvedStaticCalls: resolved,
+  });
+  assert.ok(lowered, "STATICCALL-dependent leg must lower once resolvedStaticCalls is provided");
+  assert.equal(lowered.loweredLegs, 2);
+  assert.equal(lowered.fallbackLegs, 0);
+  // exchange(i=0, j=2, dx=1000, min_dy=1)
+  const expectedCall = ("5b41b908" + abi.encode(["uint256", "uint256", "uint256", "uint256"], [0n, 2n, 1000n, 1n]).slice(2)).toLowerCase();
+  assert.ok(lowered.scriptHex.toLowerCase().includes(expectedCall));
 });

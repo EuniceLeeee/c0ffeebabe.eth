@@ -24,6 +24,44 @@ const MORPHO_ADDRESS = "0xbbbbbbbbbb9cc5e90e3b3af64bdaf62c37eeffcb";
 const MASK_256 = (1n << 256n) - 1n;
 const MASK_128 = (1n << 128n) - 1n;
 
+// Zero-patch STATICCALLs that are dynamic balance/allowance/reserves assertions (dropped by lowering).
+const IGNORED_DYNAMIC_STATIC_SELECTORS = new Set([
+  "0x70a08231", // balanceOf(address)
+  "0xdd62ed3e", // allowance(address,address)
+  "0x0902f1ac", // getReserves()
+]);
+
+// Strictly immutable contract-topology/config getters safe to cache permanently by (target, calldata).
+const IMMUTABLE_STATIC_CALL_SELECTORS = new Set([
+  "0xc6610657", // coins(uint256)
+  "0x23746eb8", // coins(int128)
+  "0xb9947eb0", // underlying_coins(uint256)
+  "0xb739953e", // underlying_coins(int128)
+  "0x5d6362bb", // base_pool()
+  "0x4010f777", // to18ConversionFactor()
+  "0xb7791bf2", // constantsView()
+  "0xbcdb4dad", // getImmutables()
+  "0x313ce567", // decimals()
+  "0xc55dae63", // baseToken()
+  "0xb16a19de", // UNDERLYING_ASSET_ADDRESS()
+  "0x7535d246", // POOL()
+  "0x93d9d94c", // CRYPTOPOOL()
+  "0x2a943945", // amm()
+  "0x0fc63d10", // tokenA()
+  "0x5f64b55b", // tokenB()
+  "0x22be3de1", // stable()
+  "0x2c8ce6bc", // readTokens()
+  "0xa5a4dcf7", // rusd()
+  "0xa77576ef", // get_underlying_coins(address)
+  "0x308d1b6d", // get_registry_handlers_from_pool(address)
+]);
+
+export interface PlanStaticCallSpec {
+  readonly target: string;
+  readonly data: string;
+  readonly immutable: boolean;
+}
+
 export interface StaticLoweringSimLog {
   readonly address: string;
   readonly topics: readonly string[];
@@ -225,8 +263,11 @@ export function extractHopAmountsFromSimLogs(input: {
  * where `outgoingOffset` points to the first content byte of the `bytes` arg
  * (i.e. length word sits at `outgoingOffset - 32`).
  *
- * Only supports splicing when the `bytes` payload is the trailing dynamic tail
- * of the calldata (true for Morpho flashLoan, UniV3 swap, UniV4 unlock, Balancer, etc.).
+ * Supports:
+ * 1. Trailing dynamic `bytes` (Morpho flashLoan, UniV3/PancakeV3 swap, UniV4 unlock, Balancer, etc.)
+ * 2. Penultimate dynamic `bytes` followed strictly by one trailing dynamic `bytes` whose
+ *    head word sits immediately after `outgoingOffset`'s head word (e.g. Metric OMM
+ *    `swap(..., bytes callbackData, bytes hookData)`).
  */
 function spliceTrailingAbiBytes(
   calldata: Uint8Array,
@@ -235,25 +276,53 @@ function spliceTrailingAbiBytes(
 ): Uint8Array | null {
   if (outgoingOffset < 36 || outgoingOffset > calldata.length) return null;
   const origLen = Number(readU256(calldata, outgoingOffset - 32));
+  if (!Number.isSafeInteger(origLen) || origLen < 0) return null;
   const origPadded = (origLen + 31) & ~31;
-  if (outgoingOffset + origPadded !== calldata.length) {
-    // Non-trailing bytes parameter would require shifting subsequent ABI offset heads.
-    return null;
-  }
+  const origEnd = outgoingOffset + origPadded;
   const newPadded = (replacement.length + 31) & ~31;
   const pad = new Uint8Array(newPadded - replacement.length);
-  return concatBytes(
-    calldata.subarray(0, outgoingOffset - 32),
-    uint256ToBytes(BigInt(replacement.length)),
-    replacement,
-    pad,
-  );
+  if (origEnd === calldata.length) {
+    return concatBytes(
+      calldata.subarray(0, outgoingOffset - 32),
+      uint256ToBytes(BigInt(replacement.length)),
+      replacement,
+      pad,
+    );
+  }
+  // Exact 2-dynamic-bytes tail layout: head[w] -> outgoingOffset-36, head[w+1] -> origEnd-4,
+  // and tail bytes at origEnd reach calldata.length exactly.
+  if (origEnd + 32 > calldata.length) return null;
+  const targetRel = BigInt(outgoingOffset - 36);
+  const nextRel = BigInt(origEnd - 4);
+  const maxHeadWords = Math.min(12, Math.floor((outgoingOffset - 36) / 32));
+  for (let w = 0; w + 1 < maxHeadWords; w++) {
+    if (readU256(calldata, 4 + w * 32) !== targetRel) continue;
+    if (readU256(calldata, 4 + (w + 1) * 32) !== nextRel) continue;
+    const tailLen = Number(readU256(calldata, origEnd));
+    if (!Number.isSafeInteger(tailLen) || tailLen < 0) return null;
+    const tailPadded = (tailLen + 31) & ~31;
+    if (origEnd + 32 + tailPadded !== calldata.length) return null;
+    const delta = newPadded - origPadded;
+    const updatedNextRel = nextRel + BigInt(delta);
+    if (updatedNextRel < 32n) return null;
+    const prefix = new Uint8Array(calldata.subarray(0, outgoingOffset - 32));
+    prefix.set(uint256ToBytes(updatedNextRel), 4 + (w + 1) * 32);
+    return concatBytes(
+      prefix,
+      uint256ToBytes(BigInt(replacement.length)),
+      replacement,
+      pad,
+      calldata.subarray(origEnd),
+    );
+  }
+  return null;
 }
 
 interface SymbolicLowerContext {
   readonly amountIn: bigint;
   readonly amountOut: bigint;
   readonly warmAllowances?: ReadonlySet<string>;
+  readonly resolvedStaticCalls?: ReadonlyMap<string, string>;
   readonly callbackCalldata?: ReadonlyMap<number, bigint>;
   readonly depth: number;
   readonly counters: { omittedAllowances: number; emittedAllowances: number };
@@ -293,6 +362,7 @@ function lowerRuntimeAmountProgram(
   const emitted: Uint8Array[] = [];
   let lastReturnWord0: bigint | null = null;
   let lastReturnWord1: bigint | null = null;
+  let lastReturnBytes: Uint8Array | null = null;
 
   let p = 1;
   let instr = 0;
@@ -364,9 +434,15 @@ function lowerRuntimeAmountProgram(
       const offset = readU24(program, p);
       p += 3;
       if (dst > 15) return null;
-      if (offset === 0) regs[dst] = lastReturnWord0;
-      else if (offset === 32) regs[dst] = lastReturnWord1;
-      else regs[dst] = null;
+      if (lastReturnBytes && offset + 32 <= lastReturnBytes.length) {
+        regs[dst] = readU256(lastReturnBytes, offset);
+      } else if (offset === 0) {
+        regs[dst] = lastReturnWord0;
+      } else if (offset === 32) {
+        regs[dst] = lastReturnWord1;
+      } else {
+        regs[dst] = null;
+      }
     } else if (op === 7) {
       // CALLDATA dst(1), offset(3)
       if (p + 4 > program.length) return null;
@@ -413,6 +489,7 @@ function lowerRuntimeAmountProgram(
       emitted.push(encodeCall(target, data));
       lastReturnWord0 = null;
       lastReturnWord1 = null;
+      lastReturnBytes = null;
     } else if (op === 11) {
       // RET_FLOOR neg(1), offset(3), min(32) — drop (outer 0x10 enforces final profit floor)
       if (p + 36 > program.length) return null;
@@ -447,11 +524,25 @@ function lowerRuntimeAmountProgram(
       p += len;
 
       if (mode === 1) {
-        // STATICCALL (balanceOf, getReserves, allowance, etc.): drop!
-        // Any register that loads its return becomes null; if a real CALL depends on it,
-        // lowering returns null unless matched by exact UniV2 output below.
+        // STATICCALL: if caller supplied a resolved return payload for this zero-patch
+        // config/topology read (e.g. Curve coins(i), PSM tout(), Metric getImmutables()),
+        // feed its exact words into symbolic registers so dependent CALL args lower cleanly;
+        // otherwise drop (balanceOf, getReserves, allowance, etc.) and leave registers null.
         lastReturnWord0 = null;
         lastReturnWord1 = null;
+        lastReturnBytes = null;
+        if (patches.length === 0 && ctx.resolvedStaticCalls && ctx.resolvedStaticCalls.size > 0) {
+          const callHex = "0x" + Buffer.from(rawCalldata).toString("hex");
+          const resolvedHex = ctx.resolvedStaticCalls.get(`${target.toLowerCase()}:${callHex}`);
+          if (resolvedHex && /^0x(?:[0-9a-fA-F]{2})+$/.test(resolvedHex)) {
+            const retBytes = fastHexBytes(resolvedHex);
+            if (retBytes.length >= 32) {
+              lastReturnBytes = retBytes;
+              lastReturnWord0 = readU256(retBytes, 0);
+              lastReturnWord1 = retBytes.length >= 64 ? readU256(retBytes, 32) : null;
+            }
+          }
+        }
         continue;
       }
 
@@ -486,6 +577,7 @@ function lowerRuntimeAmountProgram(
         }
 
         // Synthesize known return values for intra-callback steps (e.g. UniV4 PoolManager.swap BalanceDelta)
+        lastReturnBytes = null;
         if (sel === "0xf3cd914c" && patched.length >= 228) {
           // swap(PoolKey(5 words), SwapParams(zeroForOne, amountSpecified, sqrtPriceLimitX96), hookData)
           const zeroForOne = readU256(patched, 4 + 5 * 32) !== 0n;
@@ -531,15 +623,31 @@ function lowerRuntimeAmountProgram(
           if (4 + retLen !== trailing.length) return null;
         }
 
-        // Prepare callback calldata environment for UniV3 / UniV4 callbacks
+        // Prepare callback calldata environment for V3 / Metric / Algebra / Muffin / UniV4 callbacks.
+        // Intentionally leave offset 0 (the 4-byte callback selector) unset so OP7 CALLDATA(0) ->
+        // SHR 224 -> OP3 EQ(expectedSel) succeeds generically across UniV3 (0xfa461e33), PancakeV3
+        // (0x23a69e75), Metric OMM, Algebra, Kyber Elastic, Muffin, UniV4, and any future fork
+        // without hardcoded callback selector mismatches.
         const cbCalldata = new Map<number, bigint>();
-        if (sel === "0x128acb08" && patched.length >= 100) {
+        if ((sel === "0x128acb08" || sel === "0xe24f0884") && patched.length >= 100) {
+          // UniV3 / PancakeV3 / Metric OMM: swap(recipient, bool zeroForOne, amountSpecified, ...)
+          // -> callback(int256 amount0Delta, int256 amount1Delta, bytes data)
           const zeroForOne = readU256(patched, 36) !== 0n;
-          cbCalldata.set(0, 0xfa461e33n << 224n);
           cbCalldata.set(4, zeroForOne ? ctx.amountIn : BigInt.asUintN(256, -ctx.amountOut));
           cbCalldata.set(36, zeroForOne ? BigInt.asUintN(256, -ctx.amountOut) : ctx.amountIn);
-        } else if (sel === "0x48c89491") {
-          cbCalldata.set(0, 0x91dd7346n << 224n);
+        } else if (sel === "0x24b31a0c" && patched.length >= 100) {
+          // Algebra / Kyber Elastic: swap(recipient, int256 amountSpecified, bool zeroForOne, ...)
+          // -> callback(int256 amount0Delta, int256 amount1Delta, bytes data)
+          const zeroForOne = readU256(patched, 68) !== 0n;
+          cbCalldata.set(4, zeroForOne ? ctx.amountIn : BigInt.asUintN(256, -ctx.amountOut));
+          cbCalldata.set(36, zeroForOne ? BigInt.asUintN(256, -ctx.amountOut) : ctx.amountIn);
+        } else if (sel === "0x2ec31fbc" && patched.length >= 132) {
+          // Muffin: swap(tokenIn, tokenOut, tierChoices, amountDesired, ...)
+          // -> muffinSwapCallback(address tokenIn, address tokenOut, uint256 amountIn, uint256 amountOut, bytes data)
+          cbCalldata.set(4, readU256(patched, 4));
+          cbCalldata.set(36, readU256(patched, 36));
+          cbCalldata.set(68, ctx.amountIn);
+          cbCalldata.set(100, ctx.amountOut);
         }
 
         const loweredInner = lowerRuntimeAmountProgram(innerProg, {
@@ -564,6 +672,7 @@ function lowerRuntimeAmountProgram(
         emitted.push(encodeClearState());
         lastReturnWord0 = null;
         lastReturnWord1 = null;
+        lastReturnBytes = null;
       }
     } else {
       return null;
@@ -649,8 +758,9 @@ export function lowerResolvedPlanToDirectScript(input: {
   readonly netProfit: bigint;
   readonly logs: readonly StaticLoweringSimLog[];
   readonly warmAllowances?: ReadonlySet<string>;
+  readonly resolvedStaticCalls?: ReadonlyMap<string, string>;
 }): StaticLoweringResult | null {
-  const { root, compiledRootScript, executor, netProfit, logs, warmAllowances } = input;
+  const { root, compiledRootScript, executor, netProfit, logs, warmAllowances, resolvedStaticCalls } = input;
   if (netProfit <= 0n) return null;
 
   const isDirectFlow = root.adapterId === "runtime-amount-flow";
@@ -693,6 +803,7 @@ export function lowerResolvedPlanToDirectScript(input: {
       amountIn: amounts.amountIn,
       amountOut: amounts.amountOut,
       warmAllowances,
+      resolvedStaticCalls,
       depth: 0,
       counters,
     });
@@ -862,6 +973,126 @@ export function collectPlanAllowancePairs(
   };
   visit(root);
   return out;
+}
+
+/**
+ * Fast zero-RPC scan: identifies zero-patch `STATICCALL`s (`mode === 1`, excluding
+ * balance/allowance/reserves checks) ONLY inside legs that currently fail Tier-1
+ * symbolic lowering without `resolvedStaticCalls` (e.g. unfolded Curve `coins(i)`,
+ * Sky/Maker PSM `tout()`, Metric `getImmutables()`).
+ *
+ * Returns `[]` whenever all legs already lower cleanly so common routes pay 0 RPCs.
+ */
+export function collectNeededPlanStaticCalls(input: {
+  readonly root: ResolvedPlanNode;
+  readonly executor: string;
+  readonly netProfit: bigint;
+  readonly logs: readonly StaticLoweringSimLog[];
+  readonly warmAllowances?: ReadonlySet<string>;
+  readonly resolvedStaticCalls?: ReadonlyMap<string, string>;
+}): readonly PlanStaticCallSpec[] {
+  const { root, executor, netProfit, logs, warmAllowances, resolvedStaticCalls } = input;
+  if (netProfit <= 0n) return [];
+  const isDirectFlow = root.adapterId === "runtime-amount-flow";
+  const flowNode = isDirectFlow
+    ? root
+    : root.children.find((c) => c.adapterId === "runtime-amount-flow");
+  if (!flowNode || typeof flowNode.params.legs !== "string" || flowNode.params.settlementProgram !== undefined) {
+    return [];
+  }
+  let legs: ParsedFlowLeg[];
+  try {
+    legs = JSON.parse(flowNode.params.legs) as ParsedFlowLeg[];
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(legs) || legs.length === 0 || legs.length > 6) return [];
+
+  const hopAmounts = extractHopAmountsFromSimLogs({
+    legs,
+    flashAmount: flowNode.amount,
+    netProfit,
+    executor,
+    hasFlashLoanWrapper: !isDirectFlow,
+    logs,
+  });
+  if (!hopAmounts || hopAmounts.length !== legs.length) return [];
+
+  const seen = new Set<string>();
+  const needed: PlanStaticCallSpec[] = [];
+  const scanZeroPatchStaticCalls = (prog: Uint8Array, depth: number) => {
+    if (depth > 4 || prog.length < 2 || prog[0] !== 1) return;
+    let p = 1;
+    let instr = 0;
+    while (p < prog.length && ++instr <= 128) {
+      const op = prog[p++]!;
+      if (op === 0) p += 33;
+      else if (op === 2) p += 4;
+      else if (op === 3) p += 2;
+      else if (op === 4) p += 73;
+      else if (op === 5) p += 1;
+      else if (op === 6 || op === 7) p += 4;
+      else if (op === 8) {
+        if (p + 6 > prog.length) return;
+        const len = readU24(prog, p + 3);
+        p += 6;
+        if (p + len > prog.length) return;
+        scanZeroPatchStaticCalls(prog.subarray(p, p + len), depth + 1);
+        p += len;
+      } else if (op === 9) p += 33;
+      else if (op === 10) {
+        if (p + 23 > prog.length) return;
+        p += 23 + readU24(prog, p + 20);
+      } else if (op === 11) p += 36;
+      else if (op === 1) {
+        if (p + 29 > prog.length) return;
+        const target = readAddressHex(prog, p).toLowerCase();
+        const mode = prog[p + 20]!;
+        const patchCount = prog[p + 28]!;
+        p += 29 + (mode === 2 ? 3 : 0) + patchCount * 4;
+        if (p + 3 > prog.length) return;
+        const dlen = readU24(prog, p);
+        p += 3;
+        if (p + dlen > prog.length) return;
+        const rawData = prog.subarray(p, p + dlen);
+        p += dlen;
+        if (mode === 1 && patchCount === 0 && dlen >= 4) {
+          const sel = "0x" + Buffer.from(rawData.subarray(0, 4)).toString("hex");
+          if (!IGNORED_DYNAMIC_STATIC_SELECTORS.has(sel)) {
+            const data = "0x" + Buffer.from(rawData).toString("hex");
+            const key = `${target}:${data}`;
+            if (!seen.has(key) && !resolvedStaticCalls?.has(key)) {
+              seen.add(key);
+              needed.push({
+                target,
+                data,
+                immutable: IMMUTABLE_STATIC_CALL_SELECTORS.has(sel),
+              });
+            }
+          }
+        }
+      } else return;
+    }
+  };
+
+  for (let i = 0; i < legs.length; i++) {
+    const leg = legs[i]!;
+    const amounts = hopAmounts[i]!;
+    const progBytes = fastHexBytes(leg.program);
+    const counters = { omittedAllowances: 0, emittedAllowances: 0 };
+    const lowered = lowerRuntimeAmountProgram(progBytes, {
+      amountIn: amounts.amountIn,
+      amountOut: amounts.amountOut,
+      warmAllowances,
+      resolvedStaticCalls,
+      depth: 0,
+      counters,
+    });
+    if (!lowered || lowered.length === 0) {
+      scanZeroPatchStaticCalls(progBytes, 0);
+    }
+  }
+  return needed;
 }
 
 export interface BotVmCallTraceFrame {
@@ -1178,7 +1409,7 @@ function findTrailingAbiBytes(
 ): { readonly outgoingOffset: number; readonly payload: Uint8Array } | null {
   if (calldata.length < 68) return null;
   const maxWords = Math.min(10, Math.floor((calldata.length - 4) / 32));
-  // Scan from the last head word backwards so trailing `bytes` is matched first.
+  // Pass 1: scan from the last head word backwards so trailing `bytes` is matched first.
   for (let w = maxWords - 1; w >= 0; w--) {
     const rel = Number(readU256(calldata, 4 + w * 32));
     if (!Number.isSafeInteger(rel) || rel < 32 || (rel & 31) !== 0) continue;
@@ -1188,6 +1419,26 @@ function findTrailingAbiBytes(
     const outgoingOffset = lenPos + 32;
     const padded = (len + 31) & ~31;
     if (len > 0 && outgoingOffset + padded === calldata.length) {
+      return { outgoingOffset, payload: calldata.subarray(outgoingOffset, outgoingOffset + len) };
+    }
+  }
+  // Pass 2: exact penultimate dynamic `bytes` followed by one trailing `bytes` (e.g. Metric OMM callbackData + hookData).
+  for (let w = 0; w + 1 < maxWords; w++) {
+    const rel = Number(readU256(calldata, 4 + w * 32));
+    if (!Number.isSafeInteger(rel) || rel < 32 || (rel & 31) !== 0) continue;
+    const lenPos = 4 + rel;
+    if (lenPos + 32 > calldata.length) continue;
+    const len = Number(readU256(calldata, lenPos));
+    const outgoingOffset = lenPos + 32;
+    const padded = (len + 31) & ~31;
+    const endPos = outgoingOffset + padded;
+    if (len <= 0 || endPos + 32 > calldata.length) continue;
+    const nextRel = Number(readU256(calldata, 4 + (w + 1) * 32));
+    if (nextRel !== endPos - 4) continue;
+    const tailLen = Number(readU256(calldata, endPos));
+    if (!Number.isSafeInteger(tailLen) || tailLen < 0) continue;
+    const tailPadded = (tailLen + 31) & ~31;
+    if (endPos + 32 + tailPadded === calldata.length) {
       return { outgoingOffset, payload: calldata.subarray(outgoingOffset, outgoingOffset + len) };
     }
   }

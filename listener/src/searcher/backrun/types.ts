@@ -129,6 +129,8 @@ export interface BackrunBundleSubmissionRequest {
   readonly leavesStandingPosition?: boolean;
   readonly wave: 1 | 2;
   readonly evalMs: number;
+  readonly loweredMode?: string;
+  readonly loweredSavedGas?: bigint;
   readonly liveSession?: BoundedLiveSession | null;
 }
 

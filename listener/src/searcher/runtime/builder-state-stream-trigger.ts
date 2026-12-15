@@ -927,7 +927,8 @@ export async function startBuilderStateStreamTrigger(input: {
                 : "") +
               (t.round3a !== undefined ? ` r3a=${t.round3a.toFixed(1)}ms` : "") +
               (t.round3b !== undefined ? ` r3b=${t.round3b.toFixed(1)}ms` : "") +
-              (d && d.bestGrossWeth > 0n ? ` bestGross=${d.bestGrossWeth} gas=${d.bestGasUsed}` : ""),
+              (d && d.bestGrossWeth > 0n ? ` bestGross=${d.bestGrossWeth} gas=${d.bestGasUsed}` : "") +
+              (d?.loweredMode ? ` lowered=${d.loweredMode} savedGas=${d.loweredSavedGas ?? 0n}` : ""),
           );
         }
       },

@@ -431,6 +431,11 @@ export interface VictimOverlayEvaluatorOptions {
   readonly evalBudgetMs?: number;
   readonly round3bTailBudgetMs?: number;
   readonly enableWave2Refine?: boolean;
+  /** When true (default), Builder HTTP channels (`builder-state-stream`, `public-mempool`)
+   *  verify Tier-1 static lowering BEFORE dispatching Wave 1 (`single-lowered`, ~15–25ms local
+   *  Reth sim) so we never clog builder HTTP lanes with bloated unlowered raw BotVM bundles.
+   *  Falls back cleanly to `unloweredSim` if lowering fails or hits its sub-timeout. */
+  readonly builderChannelLowerFirst?: boolean;
   readonly getOwnerAvailableEthWei?: () => bigint | null;
   readonly onWaveReady?: (wave: BackrunEvaluatedWave) => Promise<unknown> | unknown;
   readonly publicBucketB?: PublicBucketBOptions;
@@ -557,6 +562,7 @@ export class VictimOverlayEvaluator {
   private readonly evalBudgetMs: number;
   private readonly round3bTailBudgetMs: number;
   private readonly enableWave2Refine: boolean;
+  private readonly builderChannelLowerFirst: boolean;
   private readonly simRejectCache: BlockScanSimRejectCache;
   private lastRejectCacheBlock = -1;
   private lastRejectCacheHash = "";
@@ -576,6 +582,8 @@ export class VictimOverlayEvaluator {
     this.evalBudgetMs = opts.evalBudgetMs ?? 450;
     this.round3bTailBudgetMs = Math.max(100, opts.round3bTailBudgetMs ?? DEFAULT_ROUND3B_TAIL_BUDGET_MS);
     this.enableWave2Refine = opts.enableWave2Refine ?? true;
+    this.builderChannelLowerFirst =
+      opts.builderChannelLowerFirst ?? (process.env.SEARCHER_BACKRUN_WAVE1_LOWER_FIRST !== "0");
     this.simRejectCache = opts.simRejectCache ?? new BlockScanSimRejectCache();
   }
 
@@ -2626,50 +2634,90 @@ export class VictimOverlayEvaluator {
                 }
                 diagBestGasUsed = unloweredSim.gasUsed;
 
-                const loweringOutcome = await runFinalSimWithLowering<BackrunEvaluatedWave>({
-                  mode: "early-wave1-plus-lowered",
-                  plan: bestCoarse.trial.plan,
-                  unloweredSim,
-                  grossProfitWeth: gWeth,
-                  nextBaseFee,
-                  lowerProfitableSimulation: (plan, sim, ctrl) =>
-                    compiler.simulator!.tryLowerProfitablePlan(plan, sim, ctrl),
-                  signal: r3bController.signal,
-                  loweringDeadlineAtMs: r3bDeadlineAtMs,
-                  buildEarlyWave: (sim) => {
-                    const wave1Candidate = buildEvaluatedWaveFromSimResult(bestCoarse.trial, sim, 1);
-                    if ("failedOutcome" in wave1Candidate) {
-                      terminalFailedOutcome = wave1Candidate.failedOutcome;
-                      return null;
-                    }
-                    diagSweepMode = wave1Candidate.sweepMode;
-                    return wave1Candidate;
-                  },
-                  dispatchEarlyWaveAsync: (wave1) => dispatchWaveAsync(wave1),
-                });
+                const useLowerFirst =
+                  this.builderChannelLowerFirst &&
+                  (ctx.victimSource === "builder-state-stream" || ctx.victimSource === "public-mempool");
 
-                if (loweringOutcome.earlyWave) {
-                  winningWave = loweringOutcome.earlyWave;
-                }
-
-                if (loweringOutcome.lowered) {
-                  const receipt = loweringOutcome.loweringReceipt ?? getStaticLoweringReceipt(loweringOutcome.finalSim);
-                  diagLoweredReceipt = receipt;
+                if (useLowerFirst) {
+                  // Lower-first on Builder HTTP channels: pay ~15–25ms local Reth verification
+                  // once (capped to 180ms sub-budget with automatic fallback to unloweredSim) and
+                  // dispatch a single compact, max-bid lowered Wave 1 without clogging builder lanes.
+                  const loweringSubDeadlineMs = Math.min(r3bDeadlineAtMs, Date.now() + 180);
+                  const loweringOutcome = await runFinalSimWithLowering<BackrunEvaluatedWave>({
+                    mode: "single-lowered",
+                    plan: bestCoarse.trial.plan,
+                    unloweredSim,
+                    grossProfitWeth: gWeth,
+                    nextBaseFee,
+                    lowerProfitableSimulation: (plan, sim, ctrl) =>
+                      compiler.simulator!.tryLowerProfitablePlan(plan, sim, ctrl),
+                    signal: r3bController.signal,
+                    loweringDeadlineAtMs: loweringSubDeadlineMs,
+                  });
+                  const receipt = loweringOutcome.lowered
+                    ? (loweringOutcome.loweringReceipt ?? getStaticLoweringReceipt(loweringOutcome.finalSim))
+                    : undefined;
+                  if (receipt) diagLoweredReceipt = receipt;
                   diagBestGasUsed = loweringOutcome.finalSim.gasUsed;
-                  const loweredWave = buildEvaluatedWaveFromSimResult(
+                  const wave1 = buildEvaluatedWaveFromSimResult(
                     bestCoarse.trial,
                     loweringOutcome.finalSim,
-                    winningWave ? 2 : 1,
+                    1,
                     receipt,
                   );
-                  if (!("failedOutcome" in loweredWave)) {
-                    diagSweepMode = loweredWave.sweepMode ?? diagSweepMode;
-                    if (!winningWave || loweredWave.coinbaseBidWei > winningWave.coinbaseBidWei) {
-                      dispatchWaveAsync(loweredWave);
-                      winningWave = loweredWave;
+                  if (!("failedOutcome" in wave1)) {
+                    diagSweepMode = wave1.sweepMode;
+                    dispatchWaveAsync(wave1);
+                    winningWave = wave1;
+                  } else {
+                    terminalFailedOutcome = wave1.failedOutcome;
+                  }
+                } else {
+                  const loweringOutcome = await runFinalSimWithLowering<BackrunEvaluatedWave>({
+                    mode: "early-wave1-plus-lowered",
+                    plan: bestCoarse.trial.plan,
+                    unloweredSim,
+                    grossProfitWeth: gWeth,
+                    nextBaseFee,
+                    lowerProfitableSimulation: (plan, sim, ctrl) =>
+                      compiler.simulator!.tryLowerProfitablePlan(plan, sim, ctrl),
+                    signal: r3bController.signal,
+                    loweringDeadlineAtMs: r3bDeadlineAtMs,
+                    buildEarlyWave: (sim) => {
+                      const wave1Candidate = buildEvaluatedWaveFromSimResult(bestCoarse.trial, sim, 1);
+                      if ("failedOutcome" in wave1Candidate) {
+                        terminalFailedOutcome = wave1Candidate.failedOutcome;
+                        return null;
+                      }
+                      diagSweepMode = wave1Candidate.sweepMode;
+                      return wave1Candidate;
+                    },
+                    dispatchEarlyWaveAsync: (wave1) => dispatchWaveAsync(wave1),
+                  });
+
+                  if (loweringOutcome.earlyWave) {
+                    winningWave = loweringOutcome.earlyWave;
+                  }
+
+                  if (loweringOutcome.lowered) {
+                    const receipt = loweringOutcome.loweringReceipt ?? getStaticLoweringReceipt(loweringOutcome.finalSim);
+                    diagLoweredReceipt = receipt;
+                    diagBestGasUsed = loweringOutcome.finalSim.gasUsed;
+                    const loweredWave = buildEvaluatedWaveFromSimResult(
+                      bestCoarse.trial,
+                      loweringOutcome.finalSim,
+                      winningWave ? 2 : 1,
+                      receipt,
+                    );
+                    if (!("failedOutcome" in loweredWave)) {
+                      diagSweepMode = loweredWave.sweepMode ?? diagSweepMode;
+                      if (!winningWave || loweredWave.coinbaseBidWei > winningWave.coinbaseBidWei) {
+                        dispatchWaveAsync(loweredWave);
+                        winningWave = loweredWave;
+                      }
+                    } else if (!winningWave) {
+                      terminalFailedOutcome = loweredWave.failedOutcome;
                     }
-                  } else if (!winningWave) {
-                    terminalFailedOutcome = loweredWave.failedOutcome;
                   }
                 }
 

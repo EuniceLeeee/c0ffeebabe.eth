@@ -144,6 +144,8 @@ export interface StateStreamBundleSubmissionRequest {
   readonly snapshotSeq?: number;
   readonly wave: 1 | 2;
   readonly evalMs: number;
+  readonly loweredMode?: string;
+  readonly loweredSavedGas?: bigint;
 }
 
 export interface BuilderBundleSubmissionResult extends BackrunBundleSubmissionResult {
@@ -1391,6 +1393,8 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
           bribeMode: wave.bribeMode,
           wave: wave.wave,
           evalMs: wave.evalMs,
+          ...(wave.loweredMode ? { loweredMode: wave.loweredMode } : {}),
+          ...(wave.loweredSavedGas !== undefined ? { loweredSavedGas: wave.loweredSavedGas } : {}),
           ...(targetSession ? { liveSession: targetSession } : {}),
         },
         waitForHttp,
@@ -1532,6 +1536,8 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         coinbaseBidWei: req.coinbaseBidWei.toString(),
         netProfitWei: req.expectedNetProfitWei.toString(),
         gasUsed: req.gasUsed.toString(),
+        ...(req.loweredMode ? { loweredMode: req.loweredMode } : {}),
+        ...(req.loweredSavedGas !== undefined ? { loweredSavedGas: req.loweredSavedGas.toString() } : {}),
         hops: req.edgeIds.length,
         edgeIds: req.edgeIds,
         evalMs: Math.round(req.evalMs * 100) / 100,
@@ -1701,6 +1707,8 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         coinbaseBidWei: req.coinbaseBidWei.toString(),
         netProfitWei: req.expectedNetProfitWei.toString(),
         gasUsed: req.gasUsed.toString(),
+        ...(req.loweredMode ? { loweredMode: req.loweredMode } : {}),
+        ...(req.loweredSavedGas !== undefined ? { loweredSavedGas: req.loweredSavedGas.toString() } : {}),
         hops: req.edgeIds.length,
         edgeIds: req.edgeIds,
         rpcRttMs: Math.round(rttMs * 100) / 100,
@@ -2104,6 +2112,8 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         bribeMode: wave.bribeMode,
         wave: wave.wave,
         evalMs: wave.evalMs,
+        ...(wave.loweredMode ? { loweredMode: wave.loweredMode } : {}),
+        ...(wave.loweredSavedGas !== undefined ? { loweredSavedGas: wave.loweredSavedGas } : {}),
         ...(activeSession ? { liveSession: activeSession } : {}),
         ...(dequeueOpts?.dequeueGuard ? { dequeueGuard: dequeueOpts.dequeueGuard } : {}),
         ...(dequeueOpts?.streamName ? { streamName: dequeueOpts.streamName } : {}),
@@ -2225,6 +2235,8 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         coinbaseBidWei: req.coinbaseBidWei.toString(),
         netProfitWei: req.expectedNetProfitWei.toString(),
         gasUsed: req.gasUsed.toString(),
+        ...(req.loweredMode ? { loweredMode: req.loweredMode } : {}),
+        ...(req.loweredSavedGas !== undefined ? { loweredSavedGas: req.loweredSavedGas.toString() } : {}),
         hops: req.edgeIds.length,
         edgeIds: req.edgeIds,
         evalMs: Math.round(req.evalMs * 100) / 100,
@@ -2440,6 +2452,8 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         coinbaseBidWei: req.coinbaseBidWei.toString(),
         netProfitWei: req.expectedNetProfitWei.toString(),
         gasUsed: req.gasUsed.toString(),
+        ...(req.loweredMode ? { loweredMode: req.loweredMode } : {}),
+        ...(req.loweredSavedGas !== undefined ? { loweredSavedGas: req.loweredSavedGas.toString() } : {}),
         hops: req.edgeIds.length,
         edgeIds: req.edgeIds,
         rpcRttMs: Math.round(rttMs * 100) / 100,
