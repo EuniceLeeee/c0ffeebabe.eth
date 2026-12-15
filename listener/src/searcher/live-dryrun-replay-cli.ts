@@ -14,11 +14,16 @@ import type {
   BlockRpcCache,
   CompetitorTriageRecord,
   ShadowLossAttribution,
+  ShadowLossDimension,
   ShadowOutcome,
   ShadowStage0Result,
   ShadowSubmissionGroup,
   ShadowWinnerSelection,
 } from "./competitor-triage.js";
+import type {
+  LiveRunVictimMode,
+  LoadedLiveRunVictims,
+} from "./live-run-victim-selector.js";
 import {
   createGzipJsonRpcProvider,
   prepareGzipJsonRpcFetchInit,
@@ -621,7 +626,13 @@ export interface ShadowCompetitorGapDetail {
   readonly shadowMaxGrossWei: string;
   readonly shadowFastestEvalMs: number | null;
   readonly shadowEdgeIds: readonly string[];
-  readonly lossDimension: ShadowLossAttribution["dimension"] | null;
+  readonly victimOrigin: "bundled" | "seen-only";
+  readonly shadowChannels: readonly string[];
+  readonly shadowBestBidLoweredMode: string | null;
+  readonly sandwichFrontrunTxHash: string | null;
+  readonly sandwichBackrunTxHash: string | null;
+  readonly compBidWei: string | null;
+  readonly lossDimension: ShadowLossDimension | null;
   readonly lossAttribution: ShadowLossAttribution | null;
   readonly txHash: string | null;
   readonly txIndex: number | null;
@@ -661,7 +672,7 @@ export interface ShadowCompetitorGapDetail {
 const HELP_TEXT = [
   "Usage:",
   "  Single block/tx DryRun: npm --prefix listener run searcher:replay-live -- --target-block <N> [options]",
-  "  Batch historical replay: npm --prefix listener run searcher:replay-live -- (--tx <0x...> | --tx-file <FILE> | --address <0x...> [--limit 100]) [options]",
+  "  Batch historical replay: npm --prefix listener run searcher:replay-live -- (--tx <0x...> | --tx-file <FILE> | --address <0x...> [--limit 100] | --shadow-log <FILE> | --live-run <latest|active|RUN_ID|DIR> [--victim-mode bundled|seen]) [options]",
   "",
   "Single-Target Replay Options:",
   "  --target-block <N>          Target block N (>= 3). Warms at N-2 and steps from N-1.",
@@ -694,7 +705,16 @@ const HELP_TEXT = [
   "  --tx-file <FILE>            Evaluate newline-separated transaction hashes from a file.",
   "  --address <ADDR>            Evaluate recent successful txs for competitor EOA or Bot contract.",
   "  --shadow-log <FILE>         Reconcile backrun shadow JSONL (logs/backrun-shadow.jsonl) against chain.",
-  "  --limit <N>                 Max txs in --address mode (default 100) or victims in --shadow-log mode.",
+  "  --live-run <SPEC>           Auto-discover winning competitor txs for victims from a live run:",
+  "                              latest (most recent ended run), active (currently running), RUN_ID, or DIR.",
+  "  --victim-mode <MODE>        Victim scope for --live-run: bundled (default: victims we submitted bundles",
+  "                              for across all shadow logs) or seen (all victims seen in orderflow journal + bundled).",
+  "  --live-runs-root <DIR>      Override manual-live runs directory (default /opt/mev-cloud/manual-live/runs).",
+  "  --orderflow-journal-dir <D> Override manual-live orderflow journal directory.",
+  "  --include-filtered-drops    In --live-run --victim-mode seen, also include tx_filtered_drop victims.",
+  "  --from-block <A>            Optional lower block bound in --live-run mode (also used by single-target).",
+  "  --to-block <B>              Optional upper block bound in --live-run mode (also used by single-target).",
+  "  --limit <N>                 Max txs in --address mode (default 100) or victims in --shadow-log / --live-run mode.",
   "  --address-to-block <M>      Upper block bound in --address mode: parquet (default: Parquet forward horizon), latest, or block N.",
   "  --no-replay                 Stage 1 (7,200 Ready) + Stage 2 (BLOCKSCAN/BACKRUN triage) only; skip Stage 3.",
   "  --analyze-only              Alias for --no-replay.",
@@ -1297,6 +1317,12 @@ async function fetchTxBlockNumber(rpcUrl: string, txHash: string): Promise<numbe
 }
 
 async function runBatchTxReplayMode(values: Record<string, string | boolean | undefined>): Promise<void> {
+  const singleTx = typeof values.tx === "string" ? values.tx : undefined;
+  const txFile = typeof values["tx-file"] === "string" ? values["tx-file"] : undefined;
+  const competitorAddr = typeof values.address === "string" ? values.address : undefined;
+  const shadowLogFile = typeof values["shadow-log"] === "string" ? values["shadow-log"] : undefined;
+  const liveRunSpec = typeof values["live-run"] === "string" ? values["live-run"] : undefined;
+
   assert(
     values["target-block"] === undefined &&
       values["through-block"] === undefined &&
@@ -1306,23 +1332,52 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       values["backrun-ignore-block-prefix"] !== true &&
       values["replay-observed-victims"] !== true &&
       values["window-file"] === undefined &&
-      values["from-block"] === undefined &&
-      values["to-block"] === undefined &&
+      (liveRunSpec !== undefined || (values["from-block"] === undefined && values["to-block"] === undefined)) &&
       values["warm-only"] !== true &&
       values["shared-live-state-dir"] === undefined &&
       values["run-dir"] === undefined,
-    "Do not mix single-target block flags with batch --tx / --tx-file / --address / --shadow-log flags",
+    "Do not mix single-target block flags with batch --tx / --tx-file / --address / --shadow-log / --live-run flags",
   );
 
-  const singleTx = typeof values.tx === "string" ? values.tx : undefined;
-  const txFile = typeof values["tx-file"] === "string" ? values["tx-file"] : undefined;
-  const competitorAddr = typeof values.address === "string" ? values.address : undefined;
-  const shadowLogFile = typeof values["shadow-log"] === "string" ? values["shadow-log"] : undefined;
-  const inputModes = [Boolean(singleTx), Boolean(txFile), Boolean(competitorAddr), Boolean(shadowLogFile)].filter(Boolean).length;
+  const inputModes = [
+    Boolean(singleTx),
+    Boolean(txFile),
+    Boolean(competitorAddr),
+    Boolean(shadowLogFile),
+    Boolean(liveRunSpec),
+  ].filter(Boolean).length;
   assert(
     inputModes === 1,
-    "Specify exactly one of --tx <0x...>, --tx-file <FILE>, --address <0x...>, or --shadow-log <FILE>",
+    "Specify exactly one of --tx <0x...>, --tx-file <FILE>, --address <0x...>, --shadow-log <FILE>, or --live-run <latest|active|RUN_ID|DIR>",
   );
+
+  const victimModeRaw = typeof values["victim-mode"] === "string" ? values["victim-mode"] : undefined;
+  const liveRunsRoot = typeof values["live-runs-root"] === "string" ? values["live-runs-root"] : undefined;
+  const orderflowJournalDir =
+    typeof values["orderflow-journal-dir"] === "string" ? values["orderflow-journal-dir"] : undefined;
+  const includeFilteredDrops = values["include-filtered-drops"] === true;
+  if (liveRunSpec === undefined) {
+    assert(
+      victimModeRaw === undefined &&
+        liveRunsRoot === undefined &&
+        orderflowJournalDir === undefined &&
+        !includeFilteredDrops,
+      "--victim-mode, --live-runs-root, --orderflow-journal-dir, and --include-filtered-drops require --live-run",
+    );
+  }
+  const victimMode: LiveRunVictimMode =
+    victimModeRaw === undefined ? "bundled" : (victimModeRaw as LiveRunVictimMode);
+  assert(
+    victimMode === "bundled" || victimMode === "seen",
+    `Invalid --victim-mode: ${String(victimModeRaw)} (expected bundled or seen)`,
+  );
+  const liveFromBlock =
+    values["from-block"] !== undefined ? parseSafeBlock(String(values["from-block"]), "--from-block", 1) : undefined;
+  const liveToBlock =
+    values["to-block"] !== undefined ? parseSafeBlock(String(values["to-block"]), "--to-block", 1) : undefined;
+  if (liveFromBlock !== undefined && liveToBlock !== undefined) {
+    assert(liveToBlock >= liveFromBlock, "--to-block must be >= --from-block");
+  }
 
   const limitExplicit = values.limit !== undefined;
   const limit = limitExplicit ? Number(values.limit) : 100;
@@ -1434,11 +1489,13 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       resolveUnpackedSnapshotAcceptanceEnv,
       selectBestLiveEpoch,
     },
+    { loadLiveRunOrderflowIndex, loadLiveRunVictimGroups },
   ] = await Promise.all([
     import("./competitor-triage.js"),
     import("./runtime/live-blockscan-runtime.js"),
     import("./runtime/sql-ready-builder.js"),
     import("./runtime/live-snapshot-client.js"),
+    import("./live-run-victim-selector.js"),
   ]);
 
   const readyPoolDir =
@@ -1749,6 +1806,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
     };
 
     const orderflowIndexCache = new Map<string, IndexedOrderflowWindow | null>();
+    let liveRunOrderflowIndex: IndexedOrderflowWindow | null = null;
     const loadOrderflowIndexForPkg = (pkg: ReadyPoolEntry | null | undefined): IndexedOrderflowWindow | null => {
       const winPath =
         pkg?.orderflowWindowPath ??
@@ -1777,7 +1835,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       if (rec?.strategyKind === "EXCLUDED") return null;
       const targetBlk = targetBlockOverride ?? rec?.replayTargetBlock ?? rec?.blockNumber ?? null;
       if (targetBlk === null) return null;
-      const winIdx = loadOrderflowIndexForPkg(pkg);
+      const winIdx = loadOrderflowIndexForPkg(pkg) ?? liveRunOrderflowIndex;
       if (rec?.strategyKind === "BLOCKSCAN" && !victimHashOverride) {
         const parentHead = winIdx?.headByBlock.get(targetBlk - 1);
         return Object.freeze({
@@ -2104,13 +2162,40 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       };
     };
 
-    if (shadowLogFile !== undefined) {
-      const resolvedShadowPath = resolve(shadowLogFile);
-      assert(existsSync(resolvedShadowPath), `Shadow log file not found: ${resolvedShadowPath}`);
-      const shadowGroups: ShadowSubmissionGroup[] = parseShadowSubmissionGroups(
-        resolvedShadowPath,
-        limitExplicit ? limit : undefined,
-      );
+    if (shadowLogFile !== undefined || liveRunSpec !== undefined) {
+      let resolvedShadowPath: string | null = null;
+      let liveRunLoaded: LoadedLiveRunVictims | null = null;
+      let shadowGroups: ShadowSubmissionGroup[];
+
+      if (liveRunSpec !== undefined) {
+        liveRunLoaded = loadLiveRunVictimGroups({
+          spec: liveRunSpec,
+          victimMode,
+          runsRoot: liveRunsRoot,
+          orderflowJournalDir,
+          limit: limitExplicit ? limit : undefined,
+          fromBlock: liveFromBlock,
+          toBlock: liveToBlock,
+          includeFilteredDrops,
+        });
+        shadowGroups = [...liveRunLoaded.groups];
+        console.log(
+          `[searcher/replay-live] phase=live-run-loaded runId=${liveRunLoaded.runInfo.runId} ` +
+            `selector=${liveRunLoaded.runInfo.selector} status=${liveRunLoaded.runInfo.permitStatus ?? "-"} ` +
+            `victimMode=${liveRunLoaded.victimMode} ` +
+            `blockWindow=${liveRunLoaded.effectiveFromBlock ?? "-"}..${liveRunLoaded.effectiveToBlock ?? "-"} ` +
+            `shadowFiles=${liveRunLoaded.stats.shadowFilesRead.join(",") || "none"} ` +
+            `bundled=${liveRunLoaded.stats.bundledVictims} seenOnly=${liveRunLoaded.stats.seenOnlyVictims} ` +
+            `total=${shadowGroups.length}`,
+        );
+      } else {
+        resolvedShadowPath = resolve(shadowLogFile!);
+        assert(existsSync(resolvedShadowPath), `Shadow log file not found: ${resolvedShadowPath}`);
+        shadowGroups = parseShadowSubmissionGroups(
+          resolvedShadowPath,
+          limitExplicit ? limit : undefined,
+        );
+      }
 
       const victimReceipts: Array<any | null> = new Array(shadowGroups.length);
       let receiptNext = 0;
@@ -2131,6 +2216,24 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       const minedVictimBlocks = victimBlocks.filter((b): b is number => b !== null);
       const minVictimBlk = minedVictimBlocks.length > 0 ? Math.min(...minedVictimBlocks) : null;
       const maxVictimBlk = minedVictimBlocks.length > 0 ? Math.max(...minedVictimBlocks) : null;
+
+      if (liveRunLoaded !== null) {
+        const ofFrom =
+          minVictimBlk !== null && liveRunLoaded.effectiveFromBlock !== null
+            ? Math.min(minVictimBlk, liveRunLoaded.effectiveFromBlock)
+            : (minVictimBlk ?? liveRunLoaded.effectiveFromBlock);
+        const ofTo =
+          maxVictimBlk !== null && liveRunLoaded.effectiveToBlock !== null
+            ? Math.max(maxVictimBlk, liveRunLoaded.effectiveToBlock)
+            : (maxVictimBlk ?? liveRunLoaded.effectiveToBlock);
+        if (ofFrom !== null && ofTo !== null && ofTo >= ofFrom) {
+          liveRunOrderflowIndex = loadLiveRunOrderflowIndex({
+            orderflowJournalDir,
+            fromBlock: ofFrom,
+            toBlock: ofTo,
+          });
+        }
+      }
 
       console.log(
         `[searcher/replay-live] phase=shadow-fetched victims=${shadowGroups.length} mined=${minedVictimBlocks.length} ` +
@@ -2240,6 +2343,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
         });
         winnerSelections[i] = selection;
         lossAttributions[i] =
+          grp.submissionCount > 0 &&
           selection.outcome === "COMPETITOR_WON" &&
           selection.winnerRecord !== null &&
           s0.victimBlockNumber !== null &&
@@ -2342,6 +2446,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       const readyStatusCounts = new Map<string, number>();
       const shadowOutcomeCounts = new Map<string, number>();
       const shadowLossDimensionCounts = new Map<string, number>();
+      const victimOriginCounts = new Map<string, number>();
       const competitorBotStats = new Map<
         string,
         { wins: number; eoas: Set<string>; grossWei: bigint; bidWei: bigint }
@@ -2451,16 +2556,30 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
           );
         }
 
+        const victimOrigin: "bundled" | "seen-only" =
+          grp.victimOrigin ?? (grp.submissionCount > 0 ? "bundled" : "seen-only");
+        victimOriginCounts.set(victimOrigin, (victimOriginCounts.get(victimOrigin) ?? 0) + 1);
+
         shadowOutcomeCounts.set(
           selection.outcome,
           (shadowOutcomeCounts.get(selection.outcome) ?? 0) + 1,
         );
-        if (lossAttr) {
+        const effectiveLossDimension: ShadowLossDimension | null =
+          lossAttr?.dimension ??
+          (grp.submissionCount === 0 && selection.outcome === "COMPETITOR_WON"
+            ? "NOT_BUNDLED"
+            : null);
+        if (effectiveLossDimension) {
           shadowLossDimensionCounts.set(
-            lossAttr.dimension,
-            (shadowLossDimensionCounts.get(lossAttr.dimension) ?? 0) + 1,
+            effectiveLossDimension,
+            (shadowLossDimensionCounts.get(effectiveLossDimension) ?? 0) + 1,
           );
         }
+        const compBidWei =
+          lossAttr?.compBidWei ??
+          (rec
+            ? (BigInt(rec.priorityFeeCostWei) + BigInt(rec.coinbaseInternalBribeWei)).toString()
+            : null);
 
         const detail: ShadowCompetitorGapDetail = Object.freeze({
           shadowVictimTxHash: grp.victimTxHash,
@@ -2490,7 +2609,13 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
           shadowMaxGrossWei: grp.maxGrossWei,
           shadowFastestEvalMs: grp.fastestEvalMs,
           shadowEdgeIds: grp.edgeIds,
-          lossDimension: lossAttr?.dimension ?? null,
+          victimOrigin,
+          shadowChannels: grp.channels ?? Object.freeze([]),
+          shadowBestBidLoweredMode: grp.bestBidLoweredMode ?? null,
+          sandwichFrontrunTxHash: s0.sandwichFrontrunTxHash ?? null,
+          sandwichBackrunTxHash: s0.sandwichBackrunTxHash ?? null,
+          compBidWei,
+          lossDimension: effectiveLossDimension,
           lossAttribution: lossAttr,
           txHash: rec?.txHash ?? null,
           txIndex: rec?.txIndex ?? null,
@@ -2554,8 +2679,26 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
         schema: "competitor-gap-summary/v1",
         outDir,
         shadowLogFile: resolvedShadowPath,
+        ...(liveRunLoaded
+          ? {
+              liveRun: {
+                runId: liveRunLoaded.runInfo.runId,
+                runDir: liveRunLoaded.runInfo.runDir,
+                selector: liveRunLoaded.runInfo.selector,
+                permitStatus: liveRunLoaded.runInfo.permitStatus,
+                strategy: liveRunLoaded.runInfo.strategy,
+                effectiveFromBlock: liveRunLoaded.effectiveFromBlock,
+                effectiveToBlock: liveRunLoaded.effectiveToBlock,
+                shadowFilesRead: liveRunLoaded.stats.shadowFilesRead,
+                bundledVictims: liveRunLoaded.stats.bundledVictims,
+                seenOnlyVictims: liveRunLoaded.stats.seenOnlyVictims,
+              },
+              victimMode: liveRunLoaded.victimMode,
+            }
+          : {}),
         totalTxs: shadowDetails.length,
         shadowVictimsEvaluated: shadowDetails.length,
+        victimOriginCounts: Object.fromEntries([...victimOriginCounts.entries()].sort()),
         shadowOutcomeCounts: Object.fromEntries([...shadowOutcomeCounts.entries()].sort()),
         shadowLossDimensionCounts: Object.fromEntries([...shadowLossDimensionCounts.entries()].sort()),
         topCompetitorBots,
@@ -2584,6 +2727,11 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
         ...summary,
         transactions: shadowDetails.map((d) => ({
           shadowVictimTxHash: d.shadowVictimTxHash,
+          victimOrigin: d.victimOrigin,
+          shadowChannels: d.shadowChannels,
+          shadowBestBidLoweredMode: d.shadowBestBidLoweredMode,
+          sandwichFrontrunTxHash: d.sandwichFrontrunTxHash,
+          sandwichBackrunTxHash: d.sandwichBackrunTxHash,
           shadowOutcome: d.shadowOutcome,
           shadowOutcomeReason: d.shadowOutcomeReason,
           shadowWinnerTxHash: d.shadowWinnerTxHash,
@@ -2612,6 +2760,8 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
           coreVerdict: d.coreVerdict,
           liveLaneStatus: d.liveLaneStatus,
           compGrossEth: d.ethWethGrossWei !== null ? formatEth(d.ethWethGrossWei) : null,
+          compBidEth: d.compBidWei !== null ? formatEth(d.compBidWei) : null,
+          compGasUsed: d.gasUsed,
           ourBestSimGrossEth: formatEth(d.ourBestSimGrossWei),
           ourBestSubmittedNetEvEth: formatEth(d.ourBestSubmittedNetEvWei),
           ourSimPositiveCount: d.ourSimPositiveCount,
@@ -2626,12 +2776,50 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       };
       await writeFile(join(outDir, "replay-analysis-report.json"), JSON.stringify(report, null, 2) + "\n", { mode: 0o600 });
 
+      const mdLines: string[] = [
+        `# Victim Competitor Replay Report`,
+        "",
+        ...(liveRunLoaded
+          ? [
+              `- **Live Run**: \`${liveRunLoaded.runInfo.runId}\` (\`selector=${liveRunLoaded.runInfo.selector}\`, \`status=${liveRunLoaded.runInfo.permitStatus ?? "-"}\`)`,
+              `- **Victim Mode**: \`${liveRunLoaded.victimMode}\` | **Block Window**: \`${liveRunLoaded.effectiveFromBlock ?? "-"}..${liveRunLoaded.effectiveToBlock ?? "-"}\` | **Shadow Files**: \`${liveRunLoaded.stats.shadowFilesRead.join(", ") || "none"}\``,
+            ]
+          : [`- **Shadow Log**: \`${resolvedShadowPath}\``]),
+        `- **Victims Evaluated**: ${shadowDetails.length} | **Outcomes**: \`${JSON.stringify(summary.shadowOutcomeCounts)}\` | **Loss Dimensions**: \`${JSON.stringify(summary.shadowLossDimensionCounts)}\``,
+        `- **Core Verdicts**: \`${JSON.stringify(summary.verdictCounts)}\` | **Dual-Column Verdicts**: \`${JSON.stringify(summary.dualColumnVerdictCounts)}\``,
+        "",
+        "| Block | Victim | Origin / Ch | Outcome | Winner Tx | Our Bid / Gas | Winner Bid / Gross / Gas | Loss Dim | Core Verdict | Replay Sim / Net |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+      ];
+      for (const d of shadowDetails) {
+        const vShort = `${d.shadowVictimTxHash.slice(0, 12)}#${d.victimTxIndex ?? "-"}`;
+        const wShort = d.shadowWinnerTxHash ? `${d.shadowWinnerTxHash.slice(0, 12)}#${d.shadowWinnerTxIndex ?? "-"}` : "-";
+        const originCol = `${d.victimOrigin}${d.shadowChannels.length > 0 ? ` (${d.shadowChannels.join(",")})` : ""}`;
+        const outCol = `${d.shadowOutcome}${d.shadowOutcomeReason ? ` (${d.shadowOutcomeReason})` : ""}`;
+        const ourCol =
+          d.shadowSubmissionCount > 0
+            ? `${formatEth(d.shadowBestBidWei)} / ${d.shadowBestBidGasUsed}${d.shadowBestBidLoweredMode ? ` (${d.shadowBestBidLoweredMode})` : ""}`
+            : "-";
+        const compCol =
+          d.compBidWei !== null || d.ethWethGrossWei !== null
+            ? `${d.compBidWei !== null ? formatEth(d.compBidWei) : "-"} / ${d.ethWethGrossWei !== null ? formatEth(d.ethWethGrossWei) : "-"} / ${d.gasUsed ?? "-"}`
+            : "-";
+        const repCol = d.replayOutcome
+          ? `${d.replayOutcome} (${formatEth(d.ourBestSimGrossWei)} / ${formatEth(d.ourBestSubmittedNetEvWei)})`
+          : "-";
+        mdLines.push(
+          `| ${d.blockNumber ?? "-"} | \`${vShort}\` | ${originCol} | ${outCol} | \`${wShort}\` | ${ourCol} | ${compCol} | ${d.lossDimension ?? "-"} | ${d.coreVerdict ?? "-"} | ${repCol} |`,
+        );
+      }
+      await writeFile(join(outDir, "summary.md"), mdLines.join("\n") + "\n", { mode: 0o600 });
+
       console.log(`[searcher/replay-live] summary=${JSON.stringify(summary)}`);
       for (const d of shadowDetails.slice(0, 20)) {
         const compGrossLabel = d.ethWethGrossWei !== null ? `${formatEth(d.ethWethGrossWei)}ETH` : "-";
-        const compBidLabel = d.lossAttribution ? `${formatEth(d.lossAttribution.compBidWei)}ETH` : "-";
+        const compBidLabel = d.compBidWei !== null ? `${formatEth(d.compBidWei)}ETH` : "-";
         console.log(
           `  victim=${d.shadowVictimTxHash.slice(0, 12)} blk=${d.blockNumber ?? "-"}#${d.victimTxIndex ?? "-"} ` +
+            `origin=${d.victimOrigin} ` +
             `outcome=${d.shadowOutcome}${d.shadowOutcomeReason ? `(${d.shadowOutcomeReason})` : ""} ` +
             `winner=${d.shadowWinnerTxHash ? `${d.shadowWinnerTxHash.slice(0, 12)}#${d.shadowWinnerTxIndex}` : "-"} ` +
             `loss=${d.lossDimension ?? "-"} ourBid=${formatEth(d.shadowBestBidWei)}ETH compBid=${compBidLabel} ` +
@@ -2985,6 +3173,11 @@ async function main(): Promise<void> {
       "tx-file": { type: "string" },
       address: { type: "string" },
       "shadow-log": { type: "string" },
+      "live-run": { type: "string" },
+      "victim-mode": { type: "string" },
+      "live-runs-root": { type: "string" },
+      "orderflow-journal-dir": { type: "string" },
+      "include-filtered-drops": { type: "boolean" },
       limit: { type: "string" },
       "address-to-block": { type: "string" },
       "no-replay": { type: "boolean" },
@@ -3008,7 +3201,8 @@ async function main(): Promise<void> {
     values.tx !== undefined ||
     values["tx-file"] !== undefined ||
     values.address !== undefined ||
-    values["shadow-log"] !== undefined
+    values["shadow-log"] !== undefined ||
+    values["live-run"] !== undefined
   ) {
     await runBatchTxReplayMode(values);
     return;

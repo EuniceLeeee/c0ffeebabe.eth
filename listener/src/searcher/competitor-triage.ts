@@ -1782,6 +1782,23 @@ export interface ShadowSubmissionGroup {
   readonly maxGrossWei: string;
   readonly fastestEvalMs: number | null;
   readonly edgeIds: readonly string[];
+  /** Whether this victim was bundled by us or only seen in orderflow journal (`--victim-mode seen`). */
+  readonly victimOrigin?: "bundled" | "seen-only";
+  /** Originating channels (e.g. `public-mempool`, `mev-blocker`, `public-b-pamm`). */
+  readonly channels?: readonly string[];
+  readonly bestBidLoweredMode?: string | null;
+  readonly bestBidSubmittedAtMs?: number | null;
+}
+
+export interface ShadowSubmissionSourceInput {
+  readonly label?: string;
+  readonly content: string;
+}
+
+export interface ParseShadowSubmissionGroupsOptions {
+  readonly limit?: number;
+  readonly fromBlock?: number;
+  readonly toBlock?: number;
 }
 
 function parseDecimalBigInt(val: unknown): bigint {
@@ -1795,23 +1812,24 @@ function parseDecimalBigInt(val: unknown): bigint {
 }
 
 /**
- * Parse and aggregate `logs/backrun-shadow.jsonl` rows per `victimTxHash` across waves
- * and target blocks. Aggregates the entire file first, then sorts newest `maxTargetBlock`
- * first before applying optional `limit`.
+ * Parse and aggregate one or more backrun shadow JSONL contents per `victimTxHash` across waves,
+ * channels, and target blocks. Aggregates all sources first, filters optional target block range,
+ * and sorts newest `maxTargetBlock` first before applying optional `limit`.
  */
-export function parseShadowSubmissionGroups(
-  filePath: string,
-  limit?: number,
+export function parseShadowSubmissionGroupsFromContents(
+  sources: readonly ShadowSubmissionSourceInput[],
+  opts: ParseShadowSubmissionGroupsOptions = {},
 ): ShadowSubmissionGroup[] {
+  const { limit, fromBlock, toBlock } = opts;
   if (limit !== undefined) {
     assert(Number.isSafeInteger(limit) && limit >= 1, `Invalid shadow log limit: ${limit}`);
   }
-  const raw = readFileSync(filePath, "utf8");
   interface MutableGroup {
     readonly victimTxHash: string;
     readonly firstSeenOrder: number;
     submissionCount: number;
     readonly modes: Set<string>;
+    readonly channels: Set<string>;
     readonly waves: Set<number>;
     minTargetBlock: number;
     maxTargetBlock: number;
@@ -1822,6 +1840,8 @@ export function parseShadowSubmissionGroups(
     bestBidGasUsed: bigint;
     bestBidBaseGasCostWei: bigint;
     bestBidAmountInWeth: bigint;
+    bestBidLoweredMode: string | null;
+    bestBidSubmittedAtMs: number | null;
     maxGrossWei: bigint;
     fastestEvalMs: number | null;
     readonly edgeIds: Set<string>;
@@ -1829,89 +1849,124 @@ export function parseShadowSubmissionGroups(
   const groups = new Map<string, MutableGroup>();
   let orderCounter = 0;
 
-  for (const line of raw.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    let row: Record<string, unknown>;
-    try {
-      const parsed = JSON.parse(trimmed);
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
-      row = parsed as Record<string, unknown>;
-    } catch {
-      continue;
-    }
-    const victimRaw = row.victimTxHash;
-    if (typeof victimRaw !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(victimRaw)) continue;
-    const victimTxHash = victimRaw.toLowerCase();
-    const targetBlock = Number(row.targetBlock);
-    if (!Number.isSafeInteger(targetBlock) || targetBlock <= 0) continue;
-
-    const gross = parseDecimalBigInt(row.grossProfitWeth);
-    const bid = parseDecimalBigInt(row.coinbaseBidWei);
-    const net = parseDecimalBigInt(row.netProfitWei);
-    const gasUsed = parseDecimalBigInt(row.gasUsed);
-    const baseGasCost = parseDecimalBigInt(row.baseGasCostWei);
-    const amountInWeth = parseDecimalBigInt(row.amountInWeth);
-    const evalMsRaw = typeof row.evalMs === "number" && Number.isFinite(row.evalMs) && row.evalMs >= 0 ? row.evalMs : null;
-    const mode = typeof row.mode === "string" && row.mode.trim().length > 0 ? row.mode.trim() : null;
-    const wave = typeof row.wave === "number" && Number.isSafeInteger(row.wave) ? row.wave : null;
-    const rowEdges = Array.isArray(row.edgeIds)
-      ? row.edgeIds.filter((x): x is string => typeof x === "string" && x.length > 0)
-      : [];
-
-    let grp = groups.get(victimTxHash);
-    if (!grp) {
-      grp = {
-        victimTxHash,
-        firstSeenOrder: orderCounter++,
-        submissionCount: 0,
-        modes: new Set<string>(),
-        waves: new Set<number>(),
-        minTargetBlock: targetBlock,
-        maxTargetBlock: targetBlock,
-        bestBidTargetBlock: targetBlock,
-        bestBidWei: bid,
-        bestBidGrossWei: gross,
-        bestBidNetWei: net,
-        bestBidGasUsed: gasUsed,
-        bestBidBaseGasCostWei: baseGasCost,
-        bestBidAmountInWeth: amountInWeth,
-        maxGrossWei: gross,
-        fastestEvalMs: evalMsRaw,
-        edgeIds: new Set<string>(),
-      };
-      groups.set(victimTxHash, grp);
-    } else {
-      if (targetBlock < grp.minTargetBlock) grp.minTargetBlock = targetBlock;
-      if (targetBlock > grp.maxTargetBlock) grp.maxTargetBlock = targetBlock;
-      if (gross > grp.maxGrossWei) grp.maxGrossWei = gross;
-      if (evalMsRaw !== null && (grp.fastestEvalMs === null || evalMsRaw < grp.fastestEvalMs)) {
-        grp.fastestEvalMs = evalMsRaw;
+  for (const src of sources) {
+    const defaultChannel = typeof src.label === "string" && src.label.trim().length > 0 ? src.label.trim() : null;
+    for (const line of src.content.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let row: Record<string, unknown>;
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+        row = parsed as Record<string, unknown>;
+      } catch {
+        continue;
       }
-      const isBetterBid =
-        bid > grp.bestBidWei ||
-        (bid === grp.bestBidWei &&
-          (gross > grp.bestBidGrossWei ||
-            (gross === grp.bestBidGrossWei &&
-              (net > grp.bestBidNetWei || (net === grp.bestBidNetWei && targetBlock < grp.bestBidTargetBlock)))));
-      if (isBetterBid) {
-        grp.bestBidTargetBlock = targetBlock;
-        grp.bestBidWei = bid;
-        grp.bestBidGrossWei = gross;
-        grp.bestBidNetWei = net;
-        grp.bestBidGasUsed = gasUsed;
-        grp.bestBidBaseGasCostWei = baseGasCost;
-        grp.bestBidAmountInWeth = amountInWeth;
-      }
-    }
+      const victimRaw = row.victimTxHash;
+      if (typeof victimRaw !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(victimRaw)) continue;
+      const victimTxHash = victimRaw.toLowerCase();
+      const targetBlock = Number(row.targetBlock);
+      if (!Number.isSafeInteger(targetBlock) || targetBlock <= 0) continue;
 
-    grp.submissionCount += 1;
-    if (mode !== null) grp.modes.add(mode);
-    if (wave !== null) grp.waves.add(wave);
-    for (const eid of rowEdges) grp.edgeIds.add(eid);
+      const gross = parseDecimalBigInt(row.grossProfitWeth ?? row.expectedGrossProfitWeth);
+      const bid = parseDecimalBigInt(row.coinbaseBidWei ?? row.coinbaseBribeWei);
+      const net = parseDecimalBigInt(row.netProfitWei ?? row.expectedNetProfitWei);
+      const gasUsed = parseDecimalBigInt(row.gasUsed);
+      const baseGasCost = parseDecimalBigInt(row.baseGasCostWei ?? row.expectedBaseGasCostWei);
+      const amountInWeth = parseDecimalBigInt(row.amountInWeth);
+      const evalMsRaw =
+        typeof row.evalMs === "number" && Number.isFinite(row.evalMs) && row.evalMs >= 0 ? row.evalMs : null;
+      const mode = typeof row.mode === "string" && row.mode.trim().length > 0 ? row.mode.trim() : null;
+      const channel =
+        defaultChannel ??
+        (typeof row.bucket === "string" && row.bucket.trim().length > 0
+          ? row.bucket.trim()
+          : typeof row.channel === "string" && row.channel.trim().length > 0
+            ? row.channel.trim()
+            : null);
+      const wave = typeof row.wave === "number" && Number.isSafeInteger(row.wave) ? row.wave : null;
+      const loweredMode =
+        typeof row.loweredMode === "string" && row.loweredMode.trim().length > 0 ? row.loweredMode.trim() : null;
+      const tsMsRaw =
+        typeof row.summaryCompletedAtMs === "number" && Number.isFinite(row.summaryCompletedAtMs)
+          ? row.summaryCompletedAtMs
+          : typeof row.tsMs === "number" && Number.isFinite(row.tsMs)
+            ? row.tsMs
+            : typeof row.ts === "string" && Number.isFinite(Date.parse(row.ts))
+              ? Date.parse(row.ts)
+              : null;
+      const rowEdges = Array.isArray(row.edgeIds)
+        ? row.edgeIds.filter((x): x is string => typeof x === "string" && x.length > 0)
+        : [];
+
+      let grp = groups.get(victimTxHash);
+      if (!grp) {
+        grp = {
+          victimTxHash,
+          firstSeenOrder: orderCounter++,
+          submissionCount: 0,
+          modes: new Set<string>(),
+          channels: new Set<string>(),
+          waves: new Set<number>(),
+          minTargetBlock: targetBlock,
+          maxTargetBlock: targetBlock,
+          bestBidTargetBlock: targetBlock,
+          bestBidWei: bid,
+          bestBidGrossWei: gross,
+          bestBidNetWei: net,
+          bestBidGasUsed: gasUsed,
+          bestBidBaseGasCostWei: baseGasCost,
+          bestBidAmountInWeth: amountInWeth,
+          bestBidLoweredMode: loweredMode,
+          bestBidSubmittedAtMs: tsMsRaw,
+          maxGrossWei: gross,
+          fastestEvalMs: evalMsRaw,
+          edgeIds: new Set<string>(),
+        };
+        groups.set(victimTxHash, grp);
+      } else {
+        if (targetBlock < grp.minTargetBlock) grp.minTargetBlock = targetBlock;
+        if (targetBlock > grp.maxTargetBlock) grp.maxTargetBlock = targetBlock;
+        if (gross > grp.maxGrossWei) grp.maxGrossWei = gross;
+        if (evalMsRaw !== null && (grp.fastestEvalMs === null || evalMsRaw < grp.fastestEvalMs)) {
+          grp.fastestEvalMs = evalMsRaw;
+        }
+        const isBetterBid =
+          bid > grp.bestBidWei ||
+          (bid === grp.bestBidWei &&
+            (gross > grp.bestBidGrossWei ||
+              (gross === grp.bestBidGrossWei &&
+                (net > grp.bestBidNetWei || (net === grp.bestBidNetWei && targetBlock < grp.bestBidTargetBlock)))));
+        if (isBetterBid) {
+          grp.bestBidTargetBlock = targetBlock;
+          grp.bestBidWei = bid;
+          grp.bestBidGrossWei = gross;
+          grp.bestBidNetWei = net;
+          grp.bestBidGasUsed = gasUsed;
+          grp.bestBidBaseGasCostWei = baseGasCost;
+          grp.bestBidAmountInWeth = amountInWeth;
+          grp.bestBidLoweredMode = loweredMode;
+          grp.bestBidSubmittedAtMs = tsMsRaw;
+        }
+      }
+
+      grp.submissionCount += 1;
+      if (mode !== null) grp.modes.add(mode);
+      if (channel !== null) grp.channels.add(channel);
+      if (wave !== null) grp.waves.add(wave);
+      for (const eid of rowEdges) grp.edgeIds.add(eid);
+    }
   }
 
-  const out: ShadowSubmissionGroup[] = [...groups.values()]
+  let list = [...groups.values()];
+  if (fromBlock !== undefined) {
+    list = list.filter((g) => g.maxTargetBlock >= fromBlock);
+  }
+  if (toBlock !== undefined) {
+    list = list.filter((g) => g.minTargetBlock <= toBlock);
+  }
+
+  const out: ShadowSubmissionGroup[] = list
     .sort((a, b) => b.maxTargetBlock - a.maxTargetBlock || a.firstSeenOrder - b.firstSeenOrder)
     .map((g) =>
       Object.freeze({
@@ -1931,10 +1986,37 @@ export function parseShadowSubmissionGroups(
         maxGrossWei: g.maxGrossWei.toString(),
         fastestEvalMs: g.fastestEvalMs,
         edgeIds: Object.freeze([...g.edgeIds]),
+        victimOrigin: "bundled" as const,
+        ...(g.channels.size > 0 ? { channels: Object.freeze([...g.channels].sort()) } : {}),
+        ...(g.bestBidLoweredMode !== null ? { bestBidLoweredMode: g.bestBidLoweredMode } : {}),
+        ...(g.bestBidSubmittedAtMs !== null ? { bestBidSubmittedAtMs: g.bestBidSubmittedAtMs } : {}),
       }),
     );
 
   return limit !== undefined ? out.slice(0, limit) : out;
+}
+
+export function parseShadowSubmissionGroupsFromFiles(
+  files: ReadonlyArray<{ readonly filePath: string; readonly label?: string }>,
+  opts: ParseShadowSubmissionGroupsOptions = {},
+): ShadowSubmissionGroup[] {
+  const sources: ShadowSubmissionSourceInput[] = files.map((f) => ({
+    label: f.label,
+    content: readFileSync(f.filePath, "utf8"),
+  }));
+  return parseShadowSubmissionGroupsFromContents(sources, opts);
+}
+
+/**
+ * Parse and aggregate `logs/backrun-shadow.jsonl` rows per `victimTxHash` across waves
+ * and target blocks. Aggregates the entire file first, then sorts newest `maxTargetBlock`
+ * first before applying optional `limit`.
+ */
+export function parseShadowSubmissionGroups(
+  filePath: string,
+  limit?: number,
+): ShadowSubmissionGroup[] {
+  return parseShadowSubmissionGroupsFromFiles([{ filePath }], { limit });
 }
 
 export interface ShadowCandidateTx {
@@ -1963,6 +2045,8 @@ export interface ShadowStage0Result {
   readonly competitorEoa: string | null;
   readonly victimPoolEdges: readonly string[];
   readonly candidates: readonly ShadowCandidateTx[];
+  readonly sandwichFrontrunTxHash?: string | null;
+  readonly sandwichBackrunTxHash?: string | null;
 }
 
 export type ShadowOutcome =
@@ -1986,7 +2070,8 @@ export type ShadowLossDimension =
   | "OUTBID_BUT_NOT_INCLUDED"
   | "BID_SHARE_TOO_LOW"
   | "ROUTE_OR_SIZING_GAP"
-  | "GAS_EFFICIENCY_GAP";
+  | "GAS_EFFICIENCY_GAP"
+  | "NOT_BUNDLED";
 
 export interface ShadowLossAttribution {
   readonly dimension: ShadowLossDimension;
@@ -2177,6 +2262,37 @@ export async function resolveShadowVictimWinner(input: {
     });
   }
 
+  let sandwichFrontrunTxHash: string | null = null;
+  let sandwichBackrunTxHash: string | null = null;
+  if (candidates.length > 0 && victimTxIndex >= 1 && victimPoolEdgeSet.size > 0) {
+    const frontStart = Math.max(0, victimTxIndex - 2);
+    for (let fIdx = victimTxIndex - 1; fIdx >= frontStart && !sandwichFrontrunTxHash; fIdx--) {
+      const fTx = block.transactions[fIdx];
+      const fHash = String(fTx?.hash ?? "").toLowerCase();
+      const fRec = findReceiptInBlock(receipts, fIdx, fHash);
+      if (!fRec) continue;
+      const fOk = fRec.status === undefined ? true : Number(BigInt(fRec.status)) === 1;
+      if (!fOk) continue;
+      const fFrom = String(fTx?.from ?? fRec.from ?? "").toLowerCase();
+      const fTo = fTx?.to ?? fRec.to ? String(fTx?.to ?? fRec.to).toLowerCase() : null;
+      const matchedBack = candidates.find(
+        (c) =>
+          c.txIndex <= victimTxIndex + 2 &&
+          ((fFrom && c.txFrom === fFrom) || (fTo !== null && c.txTo === fTo)),
+      );
+      if (!matchedBack) continue;
+      const fLogs: readonly RawLogLike[] = Array.isArray(fRec.logs) ? fRec.logs : [];
+      if (fLogs.length === 0) continue;
+      const fEdges = useReadyFacade
+        ? await classifyEdges({ readyInputPath: input.readyInputPath, source, logs: fLogs })
+        : [...extractPoolResourcesFromLogs(fLogs)];
+      if (fEdges.some((id) => victimPoolEdgeSet.has(id))) {
+        sandwichFrontrunTxHash = fHash || String(fRec.transactionHash ?? "").toLowerCase();
+        sandwichBackrunTxHash = matchedBack.txHash;
+      }
+    }
+  }
+
   return Object.freeze({
     status: "CANDIDATES",
     reason: null,
@@ -2189,6 +2305,7 @@ export async function resolveShadowVictimWinner(input: {
     competitorEoa: null,
     victimPoolEdges,
     candidates: Object.freeze(candidates),
+    ...(sandwichFrontrunTxHash ? { sandwichFrontrunTxHash, sandwichBackrunTxHash } : {}),
   });
 }
 
@@ -2247,12 +2364,27 @@ export function selectShadowArbitrageWinner(input: {
     if (rec && rec.cycleClosed && rec.strategyKind !== "EXCLUDED") {
       return Object.freeze({
         outcome: "COMPETITOR_WON",
-        reason: null,
+        reason: stage0.sandwichBackrunTxHash === rec.txHash ? "sandwich_backrun_winner" : null,
         winnerRecord: rec,
         winnerTxHash: rec.txHash,
         winnerTxIndex: rec.txIndex,
         competitorBot: rec.txTo,
         competitorEoa: rec.txFrom,
+      });
+    }
+  }
+
+  if (stage0.sandwichBackrunTxHash) {
+    const swRec = byHash.get(stage0.sandwichBackrunTxHash.toLowerCase());
+    if (swRec) {
+      return Object.freeze({
+        outcome: "COMPETITOR_WON",
+        reason: "sandwich_backrun_winner",
+        winnerRecord: swRec,
+        winnerTxHash: swRec.txHash,
+        winnerTxIndex: swRec.txIndex,
+        competitorBot: swRec.txTo,
+        competitorEoa: swRec.txFrom,
       });
     }
   }

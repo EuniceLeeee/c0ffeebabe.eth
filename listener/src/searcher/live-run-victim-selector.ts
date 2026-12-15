@@ -1,0 +1,656 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { accessSync, constants as fsConstants, existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { basename, join, resolve } from "node:path";
+import {
+  parseShadowSubmissionGroupsFromContents,
+  type ShadowSubmissionGroup,
+  type ShadowSubmissionSourceInput,
+} from "./competitor-triage.js";
+import {
+  decodeOrderflowBuffer,
+  indexOrderflowWindowRecords,
+  ORDERFLOW_SEGMENT_BLOCKS,
+  orderflowSegmentBaseBlock,
+  orderflowSegmentFileName,
+  type IndexedOrderflowWindow,
+  type OrderflowJournalRecord,
+} from "./orderflow/observed-orderflow-journal.js";
+
+export const DEFAULT_MANUAL_LIVE_RUNS_ROOT = "/opt/mev-cloud/manual-live/runs";
+export const DEFAULT_MANUAL_LIVE_ORDERFLOW_JOURNAL_DIR = "/opt/mev-cloud/manual-live/orderflow-journal";
+
+export const LIVE_RUN_VICTIM_SHADOW_SPECS: ReadonlyArray<{
+  readonly file: string;
+  readonly channel: string;
+}> = Object.freeze([
+  Object.freeze({ file: "backrun-builder-shadow.jsonl", channel: "public-mempool" }),
+  Object.freeze({ file: "backrun-shadow.jsonl", channel: "mev-blocker" }),
+  Object.freeze({ file: "backrun-pamm-overlay-shadow.jsonl", channel: "public-b-pamm" }),
+]);
+
+export type LiveRunVictimMode = "bundled" | "seen";
+
+export interface LiveRunCatalogEntry {
+  readonly runId: string;
+  readonly runDir: string;
+  readonly permitStatus: string | null;
+  readonly permitMode: string | null;
+  readonly strategy: string | null;
+  readonly startedAtMs: number | null;
+  readonly endedAtMs: number | null;
+  readonly windowActivated: boolean;
+  readonly windowFromBlock: number | null;
+  readonly windowToBlock: number | null;
+  readonly observedMinBlock: number | null;
+  readonly observedMaxBlock: number | null;
+  readonly shadowFilesPresent: readonly string[];
+}
+
+export interface ResolvedLiveRunInfo extends LiveRunCatalogEntry {
+  readonly selector: "latest" | "active" | "explicit";
+  readonly usedSudoReader: boolean;
+}
+
+export interface LoadedLiveRunVictims {
+  readonly runInfo: ResolvedLiveRunInfo;
+  readonly victimMode: LiveRunVictimMode;
+  readonly groups: readonly ShadowSubmissionGroup[];
+  readonly effectiveFromBlock: number | null;
+  readonly effectiveToBlock: number | null;
+  readonly stats: {
+    readonly shadowFilesRead: readonly string[];
+    readonly bundledVictims: number;
+    readonly seenAdmittedVictimsInWindow: number;
+    readonly seenFilteredDropVictimsInWindow: number;
+    readonly seenOnlyVictims: number;
+    readonly totalVictims: number;
+  };
+}
+
+interface SafePermitMeta {
+  readonly status: string | null;
+  readonly mode: string | null;
+  readonly firstTargetBlock: number | null;
+  readonly lastTargetBlock: number | null;
+  readonly startedAtMs: number | null;
+  readonly validUntilMs: number | null;
+}
+
+function isReadableDirectly(path: string): boolean {
+  try {
+    accessSync(path, fsConstants.R_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function parseFiniteInt(v: unknown): number | null {
+  if (typeof v === "number" && Number.isSafeInteger(v)) return v;
+  if (typeof v === "string" && /^\d+$/.test(v.trim())) {
+    const n = Number(v.trim());
+    return Number.isSafeInteger(n) ? n : null;
+  }
+  return null;
+}
+
+function extractSafePermitMeta(obj: Record<string, unknown> | null): SafePermitMeta {
+  if (!obj) {
+    return {
+      status: null,
+      mode: null,
+      firstTargetBlock: null,
+      lastTargetBlock: null,
+      startedAtMs: null,
+      validUntilMs: null,
+    };
+  }
+  return {
+    status: typeof obj.status === "string" ? obj.status : null,
+    mode: typeof obj.mode === "string" ? obj.mode : null,
+    firstTargetBlock: parseFiniteInt(obj.firstTargetBlock),
+    lastTargetBlock: parseFiniteInt(obj.lastTargetBlock),
+    startedAtMs: parseFiniteInt(obj.startedAtMs),
+    validUntilMs: parseFiniteInt(obj.validUntilMs),
+  };
+}
+
+function parseObservedBlockBoundsFromEvents(eventsRaw: string): { minBlock: number | null; maxBlock: number | null; maxTsMs: number | null } {
+  let minBlock: number | null = null;
+  let maxBlock: number | null = null;
+  let maxTsMs: number | null = null;
+  for (const line of eventsRaw.split(/\r?\n/)) {
+    const t = line.trim();
+    if (!t) continue;
+    try {
+      const o = JSON.parse(t) as Record<string, unknown>;
+      const blk = parseFiniteInt(o.blockNumber ?? o.sourceBlock ?? o.source_block ?? o.head);
+      if (blk !== null && blk > 0) {
+        if (minBlock === null || blk < minBlock) minBlock = blk;
+        if (maxBlock === null || blk > maxBlock) maxBlock = blk;
+      }
+      const ts = parseFiniteInt(o.observedAtMs ?? o.tsMs) ?? (typeof o.ts === "string" && Number.isFinite(Date.parse(o.ts)) ? Date.parse(o.ts) : null);
+      if (ts !== null && (maxTsMs === null || ts > maxTsMs)) maxTsMs = ts;
+    } catch {
+      // ignore malformed event line
+    }
+  }
+  return { minBlock, maxBlock, maxTsMs };
+}
+
+function inspectRunDirDirectly(runDir: string): LiveRunCatalogEntry | null {
+  try {
+    if (!existsSync(runDir) || !statSync(runDir).isDirectory()) return null;
+  } catch {
+    return null;
+  }
+  const readJsonSafe = (name: string): Record<string, unknown> | null => {
+    const p = join(runDir, name);
+    if (!existsSync(p)) return null;
+    try {
+      const parsed = JSON.parse(readFileSync(p, "utf8"));
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : null;
+    } catch {
+      return null;
+    }
+  };
+  const permit = extractSafePermitMeta(readJsonSafe("permit.json"));
+  const win = readJsonSafe("window.json");
+  const req = readJsonSafe("request.json");
+  const shadowFilesPresent = LIVE_RUN_VICTIM_SHADOW_SPECS.map((s) => s.file).filter((f) => existsSync(join(runDir, f)));
+  const eventsPath = join(runDir, "events.jsonl");
+  const evBounds = existsSync(eventsPath)
+    ? parseObservedBlockBoundsFromEvents(readFileSync(eventsPath, "utf8"))
+    : { minBlock: null, maxBlock: null, maxTsMs: null };
+
+  const winFrom = parseFiniteInt(win?.from) ?? (permit.firstTargetBlock !== null && permit.firstTargetBlock > 1 ? permit.firstTargetBlock - 1 : null);
+  const winTo = parseFiniteInt(win?.to) ?? (permit.lastTargetBlock !== null && permit.lastTargetBlock > 500 ? permit.lastTargetBlock - 1 : null);
+  const strategy = typeof req?.strategy === "string" ? req.strategy : permit.mode;
+
+  return Object.freeze({
+    runId: basename(runDir),
+    runDir,
+    permitStatus: permit.status,
+    permitMode: permit.mode,
+    strategy,
+    startedAtMs: permit.startedAtMs,
+    endedAtMs: evBounds.maxTsMs ?? permit.validUntilMs,
+    windowActivated: Boolean(win?.activated === true),
+    windowFromBlock: winFrom,
+    windowToBlock: winTo,
+    observedMinBlock: evBounds.minBlock,
+    observedMaxBlock: evBounds.maxBlock,
+    shadowFilesPresent: Object.freeze(shadowFilesPresent),
+  });
+}
+
+function runScopedSudoPythonJson<T>(script: string, args: readonly string[]): T {
+  const out = execFileSync("sudo", ["-n", "python3", "-c", script, ...args], {
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  return JSON.parse(out) as T;
+}
+
+const SUDO_CATALOG_SCRIPT = `
+import datetime, json, os, sys
+root = sys.argv[1]
+single_dir = sys.argv[2] if len(sys.argv) > 2 else ""
+shadow_names = ["backrun-builder-shadow.jsonl", "backrun-shadow.jsonl", "backrun-pamm-overlay-shadow.jsonl"]
+
+def parse_int(v):
+    if isinstance(v, bool): return None
+    if isinstance(v, int): return v
+    if isinstance(v, str) and v.strip().isdigit(): return int(v.strip())
+    return None
+
+def parse_ts_ms(o):
+    t = parse_int(o.get("observedAtMs") or o.get("tsMs"))
+    if t is not None: return t
+    iso = o.get("ts")
+    if isinstance(iso, str) and iso:
+        try:
+            dt = datetime.datetime.fromisoformat(iso.replace("Z", "+00:00"))
+            return int(dt.timestamp() * 1000)
+        except Exception:
+            return None
+    return None
+
+def inspect_one(d):
+    if not os.path.isdir(d): return None
+    def rj(name):
+        p = os.path.join(d, name)
+        if not os.path.isfile(p): return None
+        try:
+            x = json.load(open(p))
+            return x if isinstance(x, dict) else None
+        except Exception:
+            return None
+    perm = rj("permit.json") or {}
+    win = rj("window.json") or {}
+    req = rj("request.json") or {}
+    shadows = [f for f in shadow_names if os.path.isfile(os.path.join(d, f))]
+    min_b = max_b = max_ts = None
+    ev_p = os.path.join(d, "events.jsonl")
+    if os.path.isfile(ev_p):
+        try:
+            for line in open(ev_p, errors="replace"):
+                line = line.strip()
+                if not line: continue
+                try: o = json.loads(line)
+                except Exception: continue
+                b = parse_int(o.get("blockNumber") or o.get("sourceBlock") or o.get("source_block") or o.get("head"))
+                if b and b > 0:
+                    if min_b is None or b < min_b: min_b = b
+                    if max_b is None or b > max_b: max_b = b
+                ts = parse_ts_ms(o)
+                if ts is not None and (max_ts is None or ts > max_ts):
+                    max_ts = ts
+        except Exception:
+            pass
+    first_t = parse_int(perm.get("firstTargetBlock"))
+    last_t = parse_int(perm.get("lastTargetBlock"))
+    wf = parse_int(win.get("from"))
+    if wf is None and first_t is not None and first_t > 1: wf = first_t - 1
+    wt = parse_int(win.get("to"))
+    if wt is None and last_t is not None and last_t > 500: wt = last_t - 1
+    return {
+        "runId": os.path.basename(d),
+        "runDir": d,
+        "permitStatus": perm.get("status") if isinstance(perm.get("status"), str) else None,
+        "permitMode": perm.get("mode") if isinstance(perm.get("mode"), str) else None,
+        "strategy": req.get("strategy") if isinstance(req.get("strategy"), str) else (perm.get("mode") if isinstance(perm.get("mode"), str) else None),
+        "startedAtMs": parse_int(perm.get("startedAtMs")),
+        "endedAtMs": max_ts if max_ts is not None else parse_int(perm.get("validUntilMs")),
+        "windowActivated": bool(win.get("activated") is True),
+        "windowFromBlock": wf,
+        "windowToBlock": wt,
+        "observedMinBlock": min_b,
+        "observedMaxBlock": max_b,
+        "shadowFilesPresent": shadows,
+    }
+
+if single_dir:
+    entry = inspect_one(single_dir)
+    print(json.dumps([entry] if entry else []))
+else:
+    if not os.path.isdir(root):
+        print("[]")
+    else:
+        names = sorted((n for n in os.listdir(root) if n.startswith("live-")), reverse=True)
+        out = []
+        for n in names:
+            e = inspect_one(os.path.join(root, n))
+            if e: out.append(e)
+        print(json.dumps(out))
+`;
+
+const SUDO_READ_SHADOWS_SCRIPT = `
+import json, os, sys
+run_dir = sys.argv[1]
+allowed = {"backrun-builder-shadow.jsonl", "backrun-shadow.jsonl", "backrun-pamm-overlay-shadow.jsonl"}
+out = {}
+for name in sys.argv[2:]:
+    if name not in allowed: continue
+    p = os.path.join(run_dir, name)
+    if os.path.isfile(p):
+        out[name] = open(p, "r", encoding="utf-8", errors="replace").read()
+print(json.dumps(out))
+`;
+
+const SUDO_READ_SEGMENTS_SCRIPT = `
+import base64, json, os, re, sys
+jdir = sys.argv[1]
+seg_names = sys.argv[2:]
+out = {}
+for name in seg_names:
+    if not re.match(r"^segment-\\d+\\.bin$", name): continue
+    p = os.path.join(jdir, name)
+    if os.path.isfile(p):
+        out[name] = base64.b64encode(open(p, "rb").read()).decode("ascii")
+print(json.dumps(out))
+`;
+
+function listLiveRunCatalog(runsRoot: string): { entries: readonly LiveRunCatalogEntry[]; usedSudoReader: boolean } {
+  if (isReadableDirectly(runsRoot)) {
+    const names = readdirSync(runsRoot)
+      .filter((n) => n.startsWith("live-"))
+      .sort((a, b) => b.localeCompare(a));
+    const entries: LiveRunCatalogEntry[] = [];
+    for (const name of names) {
+      const e = inspectRunDirDirectly(join(runsRoot, name));
+      if (e) entries.push(e);
+    }
+    return { entries, usedSudoReader: false };
+  }
+  const entries = runScopedSudoPythonJson<LiveRunCatalogEntry[]>(SUDO_CATALOG_SCRIPT, [runsRoot]);
+  return { entries, usedSudoReader: true };
+}
+
+function inspectSingleLiveRun(runDir: string): { entry: LiveRunCatalogEntry | null; usedSudoReader: boolean } {
+  if (isReadableDirectly(runDir)) {
+    return { entry: inspectRunDirDirectly(runDir), usedSudoReader: false };
+  }
+  const list = runScopedSudoPythonJson<LiveRunCatalogEntry[]>(SUDO_CATALOG_SCRIPT, [runDir, runDir]);
+  return { entry: list[0] ?? null, usedSudoReader: true };
+}
+
+export function pickLatestEndedLiveRun(entries: readonly LiveRunCatalogEntry[]): LiveRunCatalogEntry | null {
+  const ended = entries.filter((e) => e.permitStatus === "stopped" || e.permitStatus === "completed");
+  if (ended.length === 0) return null;
+  // Prefer newest ended run that actually entered an active window or emitted victim shadows,
+  // avoiding aborted warmup-only directories when a real ended run exists.
+  const meaningful = ended.find((e) => e.windowActivated || e.shadowFilesPresent.length > 0);
+  return meaningful ?? ended[0]!;
+}
+
+export function pickActiveLiveRun(entries: readonly LiveRunCatalogEntry[]): LiveRunCatalogEntry | null {
+  const active = entries.filter((e) => e.permitStatus === "active" || e.permitStatus === "pending");
+  return active[0] ?? null;
+}
+
+export function resolveLiveRunSelection(input: {
+  readonly spec: string;
+  readonly runsRoot?: string;
+}): ResolvedLiveRunInfo {
+  const runsRoot = resolve(input.runsRoot ?? DEFAULT_MANUAL_LIVE_RUNS_ROOT);
+  const spec = input.spec.trim();
+  assert(spec.length > 0, "--live-run value cannot be empty");
+
+  if (spec === "latest") {
+    const { entries, usedSudoReader } = listLiveRunCatalog(runsRoot);
+    const picked = pickLatestEndedLiveRun(entries);
+    assert(
+      picked !== null,
+      `No ended live run (permit status stopped/completed) found under ${runsRoot}`,
+    );
+    return Object.freeze({ ...picked, selector: "latest" as const, usedSudoReader });
+  }
+
+  if (spec === "active") {
+    const { entries, usedSudoReader } = listLiveRunCatalog(runsRoot);
+    const picked = pickActiveLiveRun(entries);
+    assert(
+      picked !== null,
+      `No active live run (permit status active/pending) found under ${runsRoot}`,
+    );
+    return Object.freeze({ ...picked, selector: "active" as const, usedSudoReader });
+  }
+
+  const candidateDir =
+    spec.includes("/") || spec.startsWith(".") ? resolve(spec) : resolve(runsRoot, spec);
+  const { entry, usedSudoReader } = inspectSingleLiveRun(candidateDir);
+  assert(entry !== null, `Live run directory not found or unreadable: ${candidateDir}`);
+  return Object.freeze({ ...entry, selector: "explicit" as const, usedSudoReader });
+}
+
+function readShadowFilesForRun(
+  runInfo: ResolvedLiveRunInfo,
+): ReadonlyArray<{ readonly file: string; readonly channel: string; readonly content: string }> {
+  const presentSpecs = LIVE_RUN_VICTIM_SHADOW_SPECS.filter((s) =>
+    runInfo.shadowFilesPresent.includes(s.file),
+  );
+  if (presentSpecs.length === 0) return [];
+
+  if (!runInfo.usedSudoReader && isReadableDirectly(runInfo.runDir)) {
+    return presentSpecs
+      .filter((s) => existsSync(join(runInfo.runDir, s.file)))
+      .map((s) => ({
+        file: s.file,
+        channel: s.channel,
+        content: readFileSync(join(runInfo.runDir, s.file), "utf8"),
+      }));
+  }
+
+  const rawMap = runScopedSudoPythonJson<Record<string, string>>(SUDO_READ_SHADOWS_SCRIPT, [
+    runInfo.runDir,
+    ...presentSpecs.map((s) => s.file),
+  ]);
+  return presentSpecs
+    .filter((s) => typeof rawMap[s.file] === "string")
+    .map((s) => ({
+      file: s.file,
+      channel: s.channel,
+      content: rawMap[s.file]!,
+    }));
+}
+
+function readOrderflowSegmentsInRange(
+  journalDir: string,
+  fromHeadBlock: number,
+  toHeadBlock: number,
+): OrderflowJournalRecord[] {
+  const minSeg = orderflowSegmentBaseBlock(Math.max(0, fromHeadBlock));
+  const maxSeg = orderflowSegmentBaseBlock(Math.max(minSeg, toHeadBlock));
+  const segNames: string[] = [];
+  for (let b = minSeg; b <= maxSeg; b += ORDERFLOW_SEGMENT_BLOCKS) {
+    segNames.push(orderflowSegmentFileName(b));
+  }
+  if (segNames.length === 0) return [];
+
+  const records: OrderflowJournalRecord[] = [];
+  if (isReadableDirectly(journalDir)) {
+    for (const name of segNames) {
+      const p = join(journalDir, name);
+      if (!existsSync(p)) continue;
+      records.push(...decodeOrderflowBuffer(readFileSync(p)));
+    }
+    return records;
+  }
+
+  const encoded = runScopedSudoPythonJson<Record<string, string>>(SUDO_READ_SEGMENTS_SCRIPT, [
+    journalDir,
+    ...segNames,
+  ]);
+  for (const name of segNames) {
+    const b64 = encoded[name];
+    if (typeof b64 !== "string" || b64.length === 0) continue;
+    records.push(...decodeOrderflowBuffer(Buffer.from(b64, "base64")));
+  }
+  return records;
+}
+
+export function loadLiveRunOrderflowIndex(input: {
+  readonly orderflowJournalDir?: string;
+  readonly fromBlock: number;
+  readonly toBlock: number;
+}): IndexedOrderflowWindow | null {
+  if (!Number.isSafeInteger(input.fromBlock) || !Number.isSafeInteger(input.toBlock) || input.toBlock < input.fromBlock) {
+    return null;
+  }
+  const journalDir = resolve(input.orderflowJournalDir ?? DEFAULT_MANUAL_LIVE_ORDERFLOW_JOURNAL_DIR);
+  try {
+    const records = readOrderflowSegmentsInRange(
+      journalDir,
+      Math.max(0, input.fromBlock - 2),
+      input.toBlock,
+    );
+    if (records.length === 0) return null;
+    return indexOrderflowWindowRecords(records);
+  } catch {
+    return null;
+  }
+}
+
+export function loadLiveRunVictimGroups(input: {
+  readonly spec: string;
+  readonly victimMode: LiveRunVictimMode;
+  readonly runsRoot?: string;
+  readonly orderflowJournalDir?: string;
+  readonly limit?: number;
+  readonly fromBlock?: number;
+  readonly toBlock?: number;
+  readonly includeFilteredDrops?: boolean;
+}): LoadedLiveRunVictims {
+  assert(
+    input.victimMode === "bundled" || input.victimMode === "seen",
+    `Invalid --victim-mode: ${String(input.victimMode)} (expected bundled or seen)`,
+  );
+  const runInfo = resolveLiveRunSelection({
+    spec: input.spec,
+    runsRoot: input.runsRoot,
+  });
+
+  const shadowFiles = readShadowFilesForRun(runInfo);
+  const shadowSources: ShadowSubmissionSourceInput[] = shadowFiles.map((sf) => ({
+    label: sf.channel,
+    content: sf.content,
+  }));
+
+  const bundledGroups = parseShadowSubmissionGroupsFromContents(shadowSources, {
+    fromBlock: input.fromBlock,
+    toBlock: input.toBlock,
+    limit: input.victimMode === "bundled" ? input.limit : undefined,
+  });
+
+  // Compute tight observed block window of this run so `--victim-mode seen` on a stopped run
+  // never bleeds into a later live run sharing `/opt/mev-cloud/manual-live/orderflow-journal`.
+  const shadowMinBlk =
+    bundledGroups.length > 0 ? Math.min(...bundledGroups.map((g) => g.minTargetBlock)) : null;
+  const shadowMaxBlk =
+    bundledGroups.length > 0 ? Math.max(...bundledGroups.map((g) => g.maxTargetBlock)) : null;
+
+  const naturalFrom =
+    runInfo.windowFromBlock ?? runInfo.observedMinBlock ?? (shadowMinBlk !== null ? shadowMinBlk - 1 : null);
+  const naturalTo =
+    runInfo.observedMaxBlock ??
+    (runInfo.permitStatus === "stopped" && shadowMaxBlk !== null ? shadowMaxBlk : null) ??
+    runInfo.windowToBlock ??
+    shadowMaxBlk;
+
+  const effectiveFromBlock = input.fromBlock ?? naturalFrom;
+  const effectiveToBlock = input.toBlock ?? naturalTo;
+
+  if (input.victimMode === "bundled") {
+    return Object.freeze({
+      runInfo,
+      victimMode: "bundled" as const,
+      groups: Object.freeze(bundledGroups),
+      effectiveFromBlock,
+      effectiveToBlock,
+      stats: Object.freeze({
+        shadowFilesRead: Object.freeze(shadowFiles.map((s) => s.file)),
+        bundledVictims: bundledGroups.length,
+        seenAdmittedVictimsInWindow: 0,
+        seenFilteredDropVictimsInWindow: 0,
+        seenOnlyVictims: 0,
+        totalVictims: bundledGroups.length,
+      }),
+    });
+  }
+
+  // `--victim-mode seen`: union of bundled victims + all admitted victims observed in orderflow journal
+  // during this run's block window.
+  const journalDir = resolve(input.orderflowJournalDir ?? DEFAULT_MANUAL_LIVE_ORDERFLOW_JOURNAL_DIR);
+  const byVictim = new Map<string, ShadowSubmissionGroup>();
+  for (const grp of bundledGroups) {
+    byVictim.set(grp.victimTxHash.toLowerCase(), grp);
+  }
+
+  let seenAdmittedCount = 0;
+  let seenFilteredDropCount = 0;
+  const seenOnlyGroups: ShadowSubmissionGroup[] = [];
+
+  if (effectiveFromBlock !== null && effectiveToBlock !== null && effectiveToBlock >= effectiveFromBlock) {
+    const records = readOrderflowSegmentsInRange(
+      journalDir,
+      Math.max(0, effectiveFromBlock - 2),
+      effectiveToBlock,
+    );
+    interface SeenTxAcc {
+      readonly txHash: string;
+      minTargetBlock: number;
+      maxTargetBlock: number;
+      readonly sources: Set<string>;
+      readonly firstSeenAtMs: number;
+    }
+    const seenMap = new Map<string, SeenTxAcc>();
+    for (const rec of records) {
+      if (rec.kind === "head_observed") continue;
+      if (rec.kind === "tx_filtered_drop" && !input.includeFilteredDrops) continue;
+      const targetBlock = rec.headBlock + 1;
+      if (targetBlock < effectiveFromBlock || targetBlock > effectiveToBlock + 1) continue;
+      if (runInfo.startedAtMs !== null && rec.seenAtMs + 60_000 < runInfo.startedAtMs) continue;
+      if (
+        runInfo.endedAtMs !== null &&
+        runInfo.permitStatus === "stopped" &&
+        rec.seenAtMs > runInfo.endedAtMs + 60_000
+      ) {
+        continue;
+      }
+      if (rec.kind === "tx_admitted") seenAdmittedCount++;
+      else seenFilteredDropCount++;
+      const hash = rec.hash.toLowerCase();
+      const existing = seenMap.get(hash);
+      if (!existing) {
+        seenMap.set(hash, {
+          txHash: hash,
+          minTargetBlock: targetBlock,
+          maxTargetBlock: targetBlock,
+          sources: new Set([rec.source]),
+          firstSeenAtMs: rec.seenAtMs,
+        });
+      } else {
+        if (targetBlock < existing.minTargetBlock) existing.minTargetBlock = targetBlock;
+        if (targetBlock > existing.maxTargetBlock) existing.maxTargetBlock = targetBlock;
+        existing.sources.add(rec.source);
+      }
+    }
+
+    for (const acc of seenMap.values()) {
+      if (byVictim.has(acc.txHash)) continue;
+      seenOnlyGroups.push(
+        Object.freeze({
+          victimTxHash: acc.txHash,
+          submissionCount: 0,
+          modes: Object.freeze(["seen-no-bundle"]),
+          waves: Object.freeze([]),
+          minTargetBlock: acc.minTargetBlock,
+          maxTargetBlock: acc.maxTargetBlock,
+          bestBidTargetBlock: acc.maxTargetBlock,
+          bestBidWei: "0",
+          bestBidGrossWei: "0",
+          bestBidNetWei: "0",
+          bestBidGasUsed: "0",
+          bestBidBaseGasCostWei: "0",
+          bestBidAmountInWeth: "0",
+          maxGrossWei: "0",
+          fastestEvalMs: null,
+          edgeIds: Object.freeze([]),
+          victimOrigin: "seen-only" as const,
+          channels: Object.freeze([...acc.sources].sort()),
+          bestBidLoweredMode: null,
+          bestBidSubmittedAtMs: acc.firstSeenAtMs,
+        }),
+      );
+    }
+  }
+
+  seenOnlyGroups.sort((a, b) => b.maxTargetBlock - a.maxTargetBlock || a.victimTxHash.localeCompare(b.victimTxHash));
+  // Keep bundled victims first (newest first), followed by seen-only victims (newest first)
+  // so `--limit N` never crowds out our actually-submitted bundles.
+  const mergedAll = [...bundledGroups, ...seenOnlyGroups];
+  const finalGroups = input.limit !== undefined ? mergedAll.slice(0, input.limit) : mergedAll;
+  const finalBundled = finalGroups.filter((g) => (g.victimOrigin ?? "bundled") === "bundled").length;
+  const finalSeenOnly = finalGroups.length - finalBundled;
+
+  return Object.freeze({
+    runInfo,
+    victimMode: "seen" as const,
+    groups: Object.freeze(finalGroups),
+    effectiveFromBlock,
+    effectiveToBlock,
+    stats: Object.freeze({
+      shadowFilesRead: Object.freeze(shadowFiles.map((s) => s.file)),
+      bundledVictims: finalBundled,
+      seenAdmittedVictimsInWindow: seenAdmittedCount,
+      seenFilteredDropVictimsInWindow: seenFilteredDropCount,
+      seenOnlyVictims: finalSeenOnly,
+      totalVictims: finalGroups.length,
+    }),
+  });
+}
