@@ -144,6 +144,8 @@ export function selectOptimalWethBribeMode(input: {
   readonly computeBribeWei: (distributableWei: bigint) => bigint;
   readonly allowPriorityFeeAutoSelect?: boolean;
   readonly gasVarianceBuffer?: bigint;
+  /** Minimum post-worst-gas EOA balance floor (e.g. max(BRIBE_WALLET_RESERVE, permit.minimumBalanceWei)). */
+  readonly walletFloorWei?: bigint;
 }): OptimalWethBribeSelection | null {
   const {
     rawSwapGasUsed,
@@ -158,7 +160,9 @@ export function selectOptimalWethBribeMode(input: {
     computeBribeWei,
     allowPriorityFeeAutoSelect = true,
     gasVarianceBuffer = PRIORITY_FEE_GAS_VARIANCE_BUFFER,
+    walletFloorWei = BRIBE_WALLET_RESERVE,
   } = input;
+  const effectiveWalletFloor = walletFloorWei > BRIBE_WALLET_RESERVE ? walletFloorWei : BRIBE_WALLET_RESERVE;
 
   if (rawSwapGasUsed <= 0n || nextBaseFee <= 0n || grossProfitWeth <= 0n) {
     return null;
@@ -240,7 +244,12 @@ export function selectOptimalWethBribeMode(input: {
             paymentMode: "gas-priority-fee",
             expectedProfitEth: grossProfitWeth,
           });
-          if (!pfFees.walletLimited && pfFees.priorityFee >= priorityFee && pfFees.estimatedBribeWei > 0n) {
+          if (
+            !pfFees.walletLimited &&
+            pfFees.priorityFee >= priorityFee &&
+            pfFees.estimatedBribeWei > 0n &&
+            walletBalance >= pfFees.worstGasCostWei + effectiveWalletFloor
+          ) {
             const actualExpectedNet = grossProfitWeth - pfBaseCostWei - pfFees.estimatedBribeWei;
             if (actualExpectedNet >= minNetProfitWei) {
               optB = {

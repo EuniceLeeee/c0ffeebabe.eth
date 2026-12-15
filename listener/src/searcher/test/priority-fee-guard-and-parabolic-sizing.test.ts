@@ -133,6 +133,25 @@ test("selectOptimalWethBribeMode: stays on coinbase-transfer for large profits o
   assert.ok(tightWallet !== null);
   assert.equal(tightWallet.bribeMode, "coinbase-transfer");
 
+  // 2b) Real 0.00414 ETH wallet with BoundedLiveSession 50% minimumBalanceWei (0.00207 ETH):
+  //     a 0.0018 ETH bribe has worstGasCostWei ~ 0.00234 ETH -> 0.00414 - 0.00234 < 0.00207,
+  //     so auto-select MUST fall back to coinbase-transfer instead of triggering bounded-live:balance-limit!
+  const permitFloorHit = selectOptimalWethBribeMode({
+    rawSwapGasUsed: 182_000n,
+    nextBaseFee: 3_000_000_000n,
+    grossProfitWeth: 2_400_000_000_000_000n, // ~0.0018 ETH bribe
+    minNetProfitWei: minNet,
+    walletBalance: 4_140_000_000_000_000n, // 0.00414 ETH
+    walletFloorWei: 2_070_000_000_000_000n, // 50% permit floor
+    preWethBalance: 1_000_000_000_000_000n,
+    executeCalldataHex: SAMPLE_RAW_CALLDATA,
+    nativeSweepSupported: true,
+    fastV3SweepSupported: true,
+    computeBribeWei: (d) => compute99PctBribe(d, minNet),
+  });
+  assert.ok(permitFloorHit !== null);
+  assert.equal(permitFloorHit.bribeMode, "coinbase-transfer");
+
   // 3) Ultra-thin deal rescued ONLY by priority-fee gas savings (high baseFee = 3 gwei)
   const rescueBaseFee = 3_000_000_000n;
   // coinbase-transfer base = 197k * 3 gwei = 0.000591 ETH; priority-fee upper base = 187.5k * 3 gwei = 0.0005625 ETH

@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { ethers } from "ethers";
 import {
   buildOptimalWethSweepCalldata,
@@ -2081,6 +2082,19 @@ export class VictimOverlayEvaluator {
           const r3bStart = performance.now();
           const effectiveWalletBalance =
             this.opts.getOwnerAvailableEthWei?.() ?? VIRTUAL_DRYRUN_WALLET_BALANCE_WEI;
+          const livePermitMinBalanceWei = (() => {
+            const p = process.env.SEARCHER_LIVE_SESSION_PATH;
+            if (!p) return undefined;
+            try {
+              const raw = JSON.parse(readFileSync(p, "utf8")) as { minimumBalanceWei?: unknown };
+              if (typeof raw?.minimumBalanceWei === "string" && /^\d+$/.test(raw.minimumBalanceWei)) {
+                return BigInt(raw.minimumBalanceWei);
+              }
+            } catch {
+              // ignore unreadable permit; fallback uses BRIBE_WALLET_RESERVE
+            }
+            return undefined;
+          })();
 
           const buildEvaluatedWaveFromSimResult = (
             trial: SolverTrial,
@@ -2107,6 +2121,7 @@ export class VictimOverlayEvaluator {
                 nativeSweepSupported: nativeSweep,
                 fastV3SweepSupported: fastV3Sweep,
                 computeBribeWei: (dist) => this.computeCappedBribeWei(dist),
+                ...(livePermitMinBalanceWei !== undefined ? { walletFloorWei: livePermitMinBalanceWei } : {}),
               });
               if (!selected) {
                 return { failedOutcome: "net_profit_below_threshold" };

@@ -47,8 +47,8 @@ if (flag("--help") || flag("-h")) {
       "Usage: node --import tsx scripts/sweep-botvm-weth.mts [options]",
       "  --botvm <ADDR>          Executor address (default: production BotVM)",
       "  --owner <ADDR>          Owner EOA address (default: production owner)",
-      "  --keep-weth <ETH>       WETH to keep in Executor (default: 0.001; keeps storage warm or self-funded reserve)",
-      "  --min-sweep-eth <ETH>   Minimum excess WETH required to trigger sweep (default: 0.05)",
+      "  --keep-weth <ETH>       WETH to keep in Executor (default: 0.0005; keeps storage warm or self-funded reserve)",
+      "  --min-sweep-eth <ETH>   Minimum excess WETH required to trigger sweep (default: 0.0015)",
       "  --max-priority-gwei <G> Priority fee in gwei when broadcasting (default: 0.05)",
       "  --rpc-config <FILE>     JSON file with MAINNET_RPC_URL (default: /home/eunice/ds-rpc.json)",
       "  --env-file <FILE>       Optional .env file containing OWNER_PRIVATE_KEY / PRIVATE_KEY",
@@ -61,8 +61,8 @@ if (flag("--help") || flag("-h")) {
 
 const botvm = ethers.getAddress(opt("--botvm", PRODUCTION_BOTVM_ADDRESS));
 const owner = ethers.getAddress(opt("--owner", PRODUCTION_BOTVM_OWNER));
-const keepWethWei = ethers.parseEther(opt("--keep-weth", "0.001"));
-const minSweepWei = ethers.parseEther(opt("--min-sweep-eth", "0.05"));
+const keepWethWei = ethers.parseEther(opt("--keep-weth", "0.0005"));
+const minSweepWei = ethers.parseEther(opt("--min-sweep-eth", "0.0015"));
 const maxPriorityGwei = opt("--max-priority-gwei", "0.05");
 const doSend = flag("--send");
 const explicitEnvFile = opt("--env-file", "");
