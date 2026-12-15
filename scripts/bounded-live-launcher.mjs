@@ -352,7 +352,10 @@ export function makeRunConfig(arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7) {
     SEARCHER_BLOCKSCAN_SOLVER_INPUTS_PATH: join(run, 'solver-inputs.jsonl'),
     SEARCHER_BLOCKSCAN_SOLVER_INPUTS_MAX_BYTES: String(10 * 1024 ** 3),
     SEARCHER_SIM_REVERT_DIAGNOSTICS_PATH: join(run, 'reverts.jsonl'),
-    SEARCHER_CREDIT_LIVE_MARKER_PATH: join(run, 'standing-credit-not-authorized'),
+    SEARCHER_CREDIT_LIVE_MARKER_PATH:
+      sanitizedBase.SEARCHER_ALLOW_CREDIT_FAMILIES === '0'
+        ? join(run, 'standing-credit-not-authorized')
+        : join(run, 'permit.json'),
     SEARCHER_LIVE_SESSION_PATH: join(run, 'permit.json'),
     SEARCHER_LIVE_SESSION_ID: basename(run),
     // A metered provider refuses one degraded batch for minutes while the run
@@ -877,7 +880,7 @@ async function supervise(options, profile, release) {
       ? makeRunConfig(profile, run, release, { resumePrices, strategy, pammOverlay })
       : makeRunConfig(release.config, profile, run, request.resumePrices ?? undefined, request.profitMode ?? 'positive-ev', request.catchupSource ?? 'rpc', strategy, pammOverlay);
     assert.deepEqual(config, json(join(run, 'config.json')));
-    assert(!existsSync(config.SEARCHER_CREDIT_LIVE_MARKER_PATH));
+    assert(config.SEARCHER_CREDIT_LIVE_MARKER_PATH === permitPath || !existsSync(config.SEARCHER_CREDIT_LIVE_MARKER_PATH));
     if (isSql) verifySqlTables(release, shaFile);
     else assert.equal(shaFile(config.SEARCHER_UNIVERSE_REBUILD_CHECKPOINT_PATH), release.readySha256);
     privateRegular(profile.rpcFile);
@@ -1053,7 +1056,7 @@ async function supervise(options, profile, release) {
         try { writeAtomic(join(run, 'health.json'), readMemoryState()); } catch {}
         assert.equal(readFileSync(MARKER, 'utf8'), markerContent);
         phase = 'credit_marker';
-        assert(!existsSync(config.SEARCHER_CREDIT_LIVE_MARKER_PATH));
+        assert(config.SEARCHER_CREDIT_LIVE_MARKER_PATH === permitPath || !existsSync(config.SEARCHER_CREDIT_LIVE_MARKER_PATH));
         phase = 'disk_space';
         const disk = statfsSync(run); assert(disk.bavail * disk.bsize >= 2 * 1024 ** 3);
         phase = 'wallet_balance_rpc';

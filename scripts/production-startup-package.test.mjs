@@ -18,6 +18,7 @@ import {
   PRODUCTION_STARTUP_PIPELINE_SETTINGS,
   applyReplayStartupEnvFromPackage,
   buildKeylessDryRunBaseSettings,
+  buildSealedLiveRunConfig,
   buildSealedLiveSettings,
   buildStrategyLiveBackrunEnv,
   inspectLiveContinuationJournal,
@@ -38,14 +39,23 @@ function writeFamily(venuesRoot, hex, { domain, enabled, adapted = true }) {
   const envKey = `SEARCHER_FAMILY_SELECTOR_${hex.toUpperCase()}_ENABLED`;
   const familyDir = join(venuesRoot, `selector-${hex.toLowerCase()}-family`);
   mkdirSync(familyDir, { recursive: true });
-  writeFileSync(
-    join(familyDir, `selector-${hex.toLowerCase()}.json`),
-    JSON.stringify({ format: 'selector-family/v2', selector, domain, activation: { enabled, envKey } }) + '\n',
-  );
+  const defDoc =
+    domain === 'credit' && adapted
+      ? {
+          format: 'selector-family/v2',
+          selector,
+          domain,
+          programs: [{ id: `${hex.toLowerCase()}-p0` }],
+          activation: { enabled, envKey },
+        }
+      : { format: 'selector-family/v2', selector, domain, activation: { enabled, envKey } };
+  writeFileSync(join(familyDir, `selector-${hex.toLowerCase()}.json`), JSON.stringify(defDoc) + '\n');
   if (adapted) {
-    mkdirSync(join(familyDir, 'programs'), { recursive: true });
     writeFileSync(join(familyDir, 'edge-discovery.json'), JSON.stringify({ version: 1, selector }) + '\n');
-    writeFileSync(join(familyDir, 'programs', 'p0.program.json'), JSON.stringify({ id: 'p0' }) + '\n');
+    if (domain !== 'credit') {
+      mkdirSync(join(familyDir, 'programs'), { recursive: true });
+      writeFileSync(join(familyDir, 'programs', 'p0.program.json'), JSON.stringify({ id: 'p0' }) + '\n');
+    }
   }
   return { selector, envKey, familyDir };
 }
@@ -90,7 +100,7 @@ test('sql-live-policy, unified-acceptance-dryrun, and replay startup share one i
   assert.deepEqual(parsedCli.disableSelectors, ['0x11111111', '0xa415bcad']);
 });
 
-test('resolveSealedPackageFamilyActivation and applyReplayStartupEnvFromPackage enforce PASS-only swap/protocol and credit=0', (t) => {
+test('resolveSealedPackageFamilyActivation and applyReplayStartupEnvFromPackage enforce PASS-only swap/protocol/credit', (t) => {
   const root = mkdtempSync(join(tmpdir(), 'startup-pkg-test-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const venuesRoot = join(root, 'venues');
@@ -98,6 +108,7 @@ test('resolveSealedPackageFamilyActivation and applyReplayStartupEnvFromPackage 
 
   const swapPass = writeFamily(venuesRoot, '11111111', { domain: 'swap', enabled: true });
   const swapFail = writeFamily(venuesRoot, '22222222', { domain: 'swap', enabled: true });
+  const creditPass = writeFamily(venuesRoot, '50d8cd4b', { domain: 'credit', enabled: true });
   const creditOnInManifest = writeFamily(venuesRoot, 'a415bcad', { domain: 'credit', enabled: true });
   const fundingInfra = writeFamily(venuesRoot, '77777777', { domain: 'funding', enabled: true, adapted: false });
 
@@ -115,6 +126,28 @@ test('resolveSealedPackageFamilyActivation and applyReplayStartupEnvFromPackage 
         selector: swapPass.selector,
         status: 'PASS',
         semanticDigest: computeFamilySemanticDigest(swapPass.familyDir),
+        verifiedAtMs: Date.now(),
+        anchorBlock,
+        metrics: {
+          selectorTxCount: 10,
+          physicalExcludedTxCount: 0,
+          validSelectorTxCount: 10,
+          coveredTxCount: 10,
+          txDiscoveryPct: 100,
+          discoveredEdges: 5,
+          objectiveExcludedEdges: 0,
+          effectiveQuotableEdges: 5,
+          quotedEdges: 5,
+          effectiveQuotedPct: 100,
+          allProgramsVerified: true,
+        },
+        programs: [],
+        failureReasons: [],
+      },
+      [creditPass.selector]: {
+        selector: creditPass.selector,
+        status: 'PASS',
+        semanticDigest: computeFamilySemanticDigest(creditPass.familyDir),
         verifiedAtMs: Date.now(),
         anchorBlock,
         metrics: {
@@ -164,11 +197,22 @@ test('resolveSealedPackageFamilyActivation and applyReplayStartupEnvFromPackage 
     currentHead: anchorBlock,
     enforceLaunchReady: true,
   });
-  assert.deepEqual(strictAct.activeSelectors, [swapPass.selector]);
+  assert.deepEqual(strictAct.activeSelectors, [swapPass.selector, creditPass.selector]);
   assert.equal(strictAct.familyEnv[swapPass.envKey], '1');
+  assert.equal(strictAct.familyEnv[creditPass.envKey], '1');
   assert.equal(strictAct.familyEnv[swapFail.envKey], '0');
   assert.equal(strictAct.familyEnv[creditOnInManifest.envKey], '0');
   assert.equal(strictAct.familyEnv[fundingInfra.envKey], '1');
+
+  const noCreditAct = resolveSealedPackageFamilyActivation({
+    venuesRoot,
+    acceptanceRoot,
+    currentHead: anchorBlock,
+    enforceLaunchReady: true,
+    environment: { SEARCHER_ALLOW_CREDIT_FAMILIES: '0' },
+  });
+  assert.deepEqual(noCreditAct.activeSelectors, [swapPass.selector]);
+  assert.equal(noCreditAct.familyEnv[creditPass.envKey], '0');
 
   const env = {
     SEARCHER_SUBMIT: '1', // must be hard-locked back to '0'
@@ -196,6 +240,7 @@ test('resolveSealedPackageFamilyActivation and applyReplayStartupEnvFromPackage 
   assert.equal(env.SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER, '0');
   assert.equal(env.SEARCHER_BLOCKSCAN_MAX_HOPS, '3');
   assert.equal(env[swapPass.envKey], '1');
+  assert.equal(env[creditPass.envKey], '1');
   assert.equal(env[swapFail.envKey], '0');
   assert.equal(env[creditOnInManifest.envKey], '0');
 
@@ -443,6 +488,7 @@ test('verifySealedPackageAcceptedFamilies accepts PASS claim alongside swap/prot
   const acceptanceRoot = join(releaseDir, 'acceptance');
 
   const swapPass = writeFamily(venuesRoot, '11111111', { domain: 'swap', enabled: true });
+  const creditPass = writeFamily(venuesRoot, '50d8cd4b', { domain: 'credit', enabled: true });
   const claimPass = writeFamily(venuesRoot, 'bc25cf77', { domain: 'claim', enabled: true });
   const claimFail = writeFamily(venuesRoot, 'deadbeef', { domain: 'claim', enabled: true });
 
@@ -470,6 +516,28 @@ test('verifySealedPackageAcceptedFamilies accepts PASS claim alongside swap/prot
         selector: swapPass.selector,
         status: 'PASS',
         semanticDigest: computeFamilySemanticDigest(swapPass.familyDir),
+        verifiedAtMs: Date.now(),
+        anchorBlock,
+        metrics: {
+          selectorTxCount: 10,
+          physicalExcludedTxCount: 0,
+          validSelectorTxCount: 10,
+          coveredTxCount: 10,
+          txDiscoveryPct: 100,
+          discoveredEdges: 5,
+          objectiveExcludedEdges: 0,
+          effectiveQuotableEdges: 5,
+          quotedEdges: 5,
+          effectiveQuotedPct: 100,
+          allProgramsVerified: true,
+        },
+        programs: [],
+        failureReasons: [],
+      },
+      [creditPass.selector]: {
+        selector: creditPass.selector,
+        status: 'PASS',
+        semanticDigest: computeFamilySemanticDigest(creditPass.familyDir),
         verifiedAtMs: Date.now(),
         anchorBlock,
         metrics: {
@@ -528,7 +596,8 @@ test('verifySealedPackageAcceptedFamilies accepts PASS claim alongside swap/prot
     currentHead: anchorBlock,
     enforceLaunchReady: true,
   });
-  assert.deepEqual(activation.activeSelectors, [swapPass.selector, claimPass.selector]);
+  assert.deepEqual(activation.activeSelectors, [swapPass.selector, creditPass.selector, claimPass.selector]);
+  assert.equal(activation.familyEnv[creditPass.envKey], '1');
   assert.equal(activation.familyEnv[claimPass.envKey], '1');
   assert.equal(activation.familyEnv[claimFail.envKey], '0');
 
@@ -541,7 +610,32 @@ test('verifySealedPackageAcceptedFamilies accepts PASS claim alongside swap/prot
     currentHead: anchorBlock + 5,
   });
   assert.equal(verified.passed, true);
-  assert.equal(verified.activeCount, 2);
+  assert.equal(verified.activeCount, 3);
+
+  const liveCfgDefault = buildSealedLiveRunConfig({
+    releaseDir,
+    runDir: '/runs/live-test',
+    wallet: PRODUCTION_BOTVM_OWNER,
+    executor: PRODUCTION_BOTVM_ADDRESS,
+    discoveryToBlock: anchorBlock,
+    sqlInputPath: '/release/runtime-input/sql-live-input.json',
+    sqlInputSha256: 'a'.repeat(64),
+    familyEnv: activation.familyEnv,
+  });
+  assert.equal(liveCfgDefault.SEARCHER_CREDIT_LIVE_MARKER_PATH, '/runs/live-test/permit.json');
+
+  const liveCfgCreditOff = buildSealedLiveRunConfig({
+    releaseDir,
+    runDir: '/runs/live-test',
+    wallet: PRODUCTION_BOTVM_OWNER,
+    executor: PRODUCTION_BOTVM_ADDRESS,
+    discoveryToBlock: anchorBlock,
+    sqlInputPath: '/release/runtime-input/sql-live-input.json',
+    sqlInputSha256: 'a'.repeat(64),
+    familyEnv: activation.familyEnv,
+    baseSettings: buildSealedLiveSettings({ SEARCHER_ALLOW_CREDIT_FAMILIES: '0' }),
+  });
+  assert.equal(liveCfgCreditOff.SEARCHER_CREDIT_LIVE_MARKER_PATH, '/runs/live-test/standing-credit-not-authorized');
 
   for (const strat of ['blockscan', 'backrun', 'public-mempool', 'backrun-all', 'state-stream', 'backrun-pamm']) {
     const merged = {

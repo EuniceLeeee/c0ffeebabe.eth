@@ -362,7 +362,10 @@ export function buildSealedLiveRunConfig({
     SEARCHER_BLOCKSCAN_SOLVER_INPUTS_PATH: solverInputsPath,
     SEARCHER_BLOCKSCAN_SOLVER_INPUTS_MAX_BYTES: String(10 * 1024 ** 3),
     SEARCHER_SIM_REVERT_DIAGNOSTICS_PATH: join(runDir, "reverts.jsonl"),
-    SEARCHER_CREDIT_LIVE_MARKER_PATH: join(runDir, "standing-credit-not-authorized"),
+    SEARCHER_CREDIT_LIVE_MARKER_PATH:
+      sanitizedBase.SEARCHER_ALLOW_CREDIT_FAMILIES === "0"
+        ? join(runDir, "standing-credit-not-authorized")
+        : join(runDir, "permit.json"),
     SEARCHER_LIVE_SESSION_PATH: join(runDir, "permit.json"),
     SEARCHER_LIVE_SESSION_ID: runDir.split("/").pop(),
     ...strategyEnv,
@@ -493,8 +496,7 @@ export function resolveDisabledSelectorEnvOverrides(venuesRoot, disabledSelector
 
 /**
  * Derive family activation flags aligned 1:1 with the sealed startup package:
- * - swap/protocol: enabled iff PASS in protocol-acceptance-receipt.json with matching semanticDigest
- * - credit: disabled ("0") in startup package parity
+ * - swap/protocol/credit: enabled iff PASS in protocol-acceptance-receipt.json with matching semanticDigest (credit can be disabled via allowCredit=false or SEARCHER_ALLOW_CREDIT_FAMILIES=0)
  * - funding: retains manifest activation default
  * - disabledSelectors: explicit CLI delisting overrides (`--disable-selectors`) always force `"0"`
  * Falls back to adapted manifest activation only when enforceLaunchReady=false and no receipt exists on disk.
@@ -507,6 +509,7 @@ export function resolveSealedPackageFamilyActivation({
   enforceLaunchReady = false,
   environment = {},
   disabledSelectors = [],
+  allowCredit = environment.SEARCHER_ALLOW_CREDIT_FAMILIES !== "0",
 }) {
   const resolvedVenuesRoot = resolve(venuesRoot);
   const disabledTokens = new Set(parseDisabledSelectors(disabledSelectors));
@@ -553,7 +556,10 @@ export function resolveSealedPackageFamilyActivation({
       familyEnv[envKey] = environment[envKey];
       if (
         environment[envKey] === "1" &&
-        (def.domain === "swap" || def.domain === "protocol" || def.domain === "claim")
+        (def.domain === "swap" ||
+          def.domain === "protocol" ||
+          def.domain === "claim" ||
+          def.domain === "credit")
       ) {
         activeSelectors.push(selector);
       }
@@ -562,7 +568,7 @@ export function resolveSealedPackageFamilyActivation({
 
     if (def.domain === "funding") {
       familyEnv[envKey] = act?.enabled ? "1" : "0";
-    } else if (def.domain === "credit") {
+    } else if (def.domain === "credit" && !allowCredit) {
       familyEnv[envKey] = "0";
     } else if (receipt) {
       const adapted = adaptedBySelector.get(selector);
@@ -576,12 +582,7 @@ export function resolveSealedPackageFamilyActivation({
       familyEnv[envKey] = pass ? "1" : "0";
       if (pass) activeSelectors.push(selector);
     } else {
-      const hasEdgeDiscovery = existsSync(join(familyDir, "edge-discovery.json"));
-      const programsDir = join(familyDir, "programs");
-      const hasProgramFiles =
-        existsSync(programsDir) &&
-        readdirSync(programsDir).some((name) => name.endsWith(".program.json"));
-      const enabled = Boolean(act?.enabled) && hasEdgeDiscovery && hasProgramFiles;
+      const enabled = Boolean(act?.enabled) && adaptedBySelector.has(selector);
       familyEnv[envKey] = enabled ? "1" : "0";
       if (enabled) activeSelectors.push(selector);
     }
@@ -630,7 +631,15 @@ export function verifySealedPackageAcceptedFamilies({ releaseDir, activationDoc,
   const active = discoverAdaptedSelectorFamilies(venuesRoot, activationDoc.familyEnv).filter(
     (f) => f.enabled,
   );
-  assert(active.every((f) => f.domain === "swap" || f.domain === "protocol" || f.domain === "claim"));
+  assert(
+    active.every(
+      (f) =>
+        f.domain === "swap" ||
+        f.domain === "protocol" ||
+        f.domain === "claim" ||
+        f.domain === "credit",
+    ),
+  );
   assert.deepEqual(
     active.map((f) => f.selector).sort(),
     [...activationDoc.activeSelectors].sort(),

@@ -603,6 +603,12 @@ test('strategy is explicit per run: backrun reuses the guarded runtime and binds
   assert.equal(backrunShadowB.SEARCHER_PUBLIC_MEMPOOL_OVERLAY_PAMM_MODE, 'shadow');
   assert.equal(backrunShadowB.SEARCHER_PUBLIC_MEMPOOL_OVERLAY_PAMM, '0');
   // Every BlockScan guard is unchanged: EV gate, permit and credit marker.
+  assert.equal(blockscan.SEARCHER_CREDIT_LIVE_MARKER_PATH, '/runs/test/permit.json');
+  assert.equal(
+    makeRunConfig({ ...baseConfig, SEARCHER_ALLOW_CREDIT_FAMILIES: '0' }, profile, '/runs/test')
+      .SEARCHER_CREDIT_LIVE_MARKER_PATH,
+    '/runs/test/standing-credit-not-authorized',
+  );
   for (const key of ['SEARCHER_EV_GATE', 'SEARCHER_LIVE_SESSION_PATH',
     'SEARCHER_CREDIT_LIVE_MARKER_PATH', 'SEARCHER_BRIBE_BPS', 'SEARCHER_BACKRUN_BRIBE_BPS', 'SEARCHER_BLOCKSCAN_PROFIT_MODE']) {
     assert.equal(backrun[key], blockscan[key], key);
