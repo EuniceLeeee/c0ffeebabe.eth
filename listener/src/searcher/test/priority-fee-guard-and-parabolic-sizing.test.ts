@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ethers } from "ethers";
@@ -11,10 +14,11 @@ import {
 } from "../../shared/coinbase-bribe.js";
 import { ADDR } from "../../shared/constants/addresses.js";
 import { buildExecuteCalldata, buildRawExecuteCalldata } from "../../shared/executor/botvm-executor.js";
-import { selectOptimalWethBribeMode } from "../../shared/submission-fees.js";
+import { readActivePermitMinimumBalanceWei, selectOptimalWethBribeMode } from "../../shared/submission-fees.js";
 import { buildSignedBackrunTx } from "../../submitter.js";
 import {
   estimateParabolicVertex,
+  searchSimAmounts,
   selectParabolicGuidedProbes,
 } from "../simulator/sim-amount-search.js";
 
@@ -280,4 +284,40 @@ test("selectParabolicGuidedProbes: nails 26634617 (0.05 WETH) via zero-anchored 
   assert.ok(v3 !== null);
   const err3 = v3 > xStar3 ? v3 - xStar3 : xStar3 - v3;
   assert.ok(err3 < 10n ** 12n, `expected 3-point vertex ~0.190 WETH, got ${ethers.formatEther(v3)}`);
+});
+
+test("BlockScan parity: searchSimAmounts uses shared parabolic probes and readActivePermitMinimumBalanceWei parses permit floor", async () => {
+  const E15 = 10n ** 15n;
+  const xStar = 50n * E15;
+  const res = await searchSimAmounts({
+    p: 10n * E15,
+    maxInput: 1000n * E15,
+    gssMaxTries: 4,
+    concurrency: 4,
+    refineStrategy: "parallel-section",
+    parallelCoarseGrid: true,
+    deadlineAtMs: Date.now() + 5_000,
+    evaluate: async (amount) => {
+      const val = (amount * (2n * xStar - amount)) / E15;
+      return val > 0n
+        ? { success: true, profit: val, value: amount }
+        : { success: false, reason: "non-positive" };
+    },
+  });
+  assert.ok(res.best !== null);
+  const err = res.best.amount > xStar ? res.best.amount - xStar : xStar - res.best.amount;
+  assert.ok(
+    err < 5n * E15,
+    `expected BlockScan searchSimAmounts to converge near 0.050 WETH, got ${ethers.formatEther(res.best.amount)}`,
+  );
+
+  const dir = mkdtempSync(join(tmpdir(), "permit-floor-"));
+  try {
+    const permitFile = join(dir, "permit.json");
+    writeFileSync(permitFile, JSON.stringify({ minimumBalanceWei: "2070000000000000" }));
+    assert.equal(readActivePermitMinimumBalanceWei(permitFile), 2_070_000_000_000_000n);
+    assert.equal(readActivePermitMinimumBalanceWei(undefined), undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

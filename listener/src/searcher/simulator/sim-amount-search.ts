@@ -392,13 +392,25 @@ export async function searchSimAmounts<T>(input: {
               if (idx > 0) curLo = xs[idx - 1]!;
               if (idx >= 0 && idx + 1 < xs.length) curHi = xs[idx + 1]!;
             }
-            const points = selectParallelSectionProbes(
-              curLo,
-              curHi,
-              bestInBracket,
-              Math.min(concurrency, remaining),
-              memo,
-            );
+            const points = bestInBracket !== undefined
+              ? selectParabolicGuidedProbes({
+                  curLo,
+                  curHi,
+                  curBest: bestInBracket,
+                  count: Math.min(concurrency, remaining),
+                  evaluated: memo,
+                  samples: trials.map((t) => ({
+                    amount: t.amount,
+                    profit: t.result.success ? t.result.profit : 0n,
+                  })),
+                })
+              : selectParallelSectionProbes(
+                  curLo,
+                  curHi,
+                  bestInBracket,
+                  Math.min(concurrency, remaining),
+                  memo,
+                );
             if (points.length === 0) break;
             remaining -= points.length;
             await batch(points, "refine");

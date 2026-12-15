@@ -24,6 +24,10 @@ import {
   rawExecutionEntryEnabled,
 } from "../../shared/executor/botvm-executor.js";
 import {
+  readActivePermitMinimumBalanceWei,
+  selectOptimalWethBribeMode,
+} from "../../shared/submission-fees.js";
+import {
   resolveProfitMode,
   validatePositiveGrossProfitMode,
   type ProfitMode,
@@ -1691,6 +1695,7 @@ export async function maybeSubmitBlockScanAtomic(params: {
   }) => void;
   config: BlockScanAtomicPolicy;
   provider: ethers.JsonRpcProvider;
+  walletAddress?: string;
   finalSimulationRuntime: FinalSimulationWorkRuntime<ResolvedPlan, SimulationResult>;
   lowerProfitableSimulation?: (
     plan: ResolvedPlan,
@@ -2075,10 +2080,17 @@ export async function maybeSubmitBlockScanAtomic(params: {
         throw error;
       },
     );
-    const [simulationResult, preparationResult] = await Promise.allSettled([
+    const walletBalPromise: Promise<bigint | undefined> =
+      params.walletAddress && !params.historicalReadOnly && typeof provider.getBalance === "function"
+        ? ownEvRead(provider.getBalance(params.walletAddress), "wallet balance").catch(() => undefined)
+        : Promise.resolve(config.dryRun ? 10_000_000_000_000_000_000n : undefined);
+    const [simulationResult, preparationResult, walletBalResult] = await Promise.allSettled([
       simulation,
       evPreparation,
+      walletBalPromise,
     ]);
+    const walletBalanceWei =
+      walletBalResult.status === "fulfilled" ? walletBalResult.value : undefined;
     joinedAt = performance.now();
     for (const result of [simulationResult, preparationResult]) {
       if (result.status === "rejected" && result.reason instanceof RevmFatalError) {
@@ -2328,12 +2340,56 @@ export async function maybeSubmitBlockScanAtomic(params: {
       ethUsdRoundId,
       ethUsdUpdatedAt,
       expectedProfitEth,
-      gasUnits,
       maxBaseFeePerGas,
-      gasCostEth,
-      bidEth,
-      netEvWei,
     } = ev;
+    let gasUnits = ev.gasUnits;
+    let gasCostEth = ev.gasCostEth;
+    let bidEth = ev.bidEth;
+    let netEvWei = ev.netEvWei;
+    let effectiveBribeMode: BribePaymentMode = canPayBribeViaCoinbase(
+      config.bribePaymentMode,
+      resolved.profitToken,
+    )
+      ? "coinbase-transfer"
+      : "gas-priority-fee";
+    if (
+      selectedProfitMode === "positive-ev" &&
+      feeStateAvailable &&
+      valuationAvailable &&
+      expectedProfitEth > 0n &&
+      maxBaseFeePerGas > 0n &&
+      resolved.profitToken.toLowerCase() === ADDR.WETH.toLowerCase() &&
+      sim.gasUsed > 0n &&
+      sim.preProfitTokenBalance !== undefined &&
+      walletBalanceWei !== undefined
+    ) {
+      const livePermitMinBalanceWei = readActivePermitMinimumBalanceWei();
+      const optimalBribe = selectOptimalWethBribeMode({
+        rawSwapGasUsed: sim.gasUsed,
+        nextBaseFee: maxBaseFeePerGas,
+        grossProfitWeth: expectedProfitEth,
+        minNetProfitWei: config.minNetEth,
+        walletBalance: walletBalanceWei,
+        ...(livePermitMinBalanceWei !== undefined ? { walletFloorWei: livePermitMinBalanceWei } : {}),
+        preWethBalance: sim.preProfitTokenBalance,
+        executeCalldataHex: sim.calldata,
+        nativeSweepSupported: Boolean(config.nativeCoinbaseSweep),
+        fastV3SweepSupported: Boolean(config.fastV3Sweep),
+        computeBribeWei: (dist) => {
+          if (dist <= config.minNetEth) return 0n;
+          const maxAllowed = dist - config.minNetEth;
+          const target = (dist * BigInt(config.bribeBps)) / 10_000n;
+          return target < maxAllowed ? target : maxAllowed;
+        },
+      });
+      if (optimalBribe && optimalBribe.bribeMode === "gas-priority-fee") {
+        effectiveBribeMode = "gas-priority-fee";
+        gasUnits = optimalBribe.totalGasUsed;
+        gasCostEth = optimalBribe.baseGasCostWei;
+        bidEth = optimalBribe.coinbaseBidWei;
+        netEvWei = optimalBribe.expectedNetProfitWei;
+      }
+    }
     recordAuditEv({
       executionStatus: "pass",
       decision: "allow",
@@ -2542,10 +2598,14 @@ export async function maybeSubmitBlockScanAtomic(params: {
           expectedProfitEth,
           bribeBps: config.bribeBps,
           bribeWei: bidEth,
+          bribePaymentMode: effectiveBribeMode,
           maxBaseFeePerGas,
           gasUsed: gasUnits,
-          ...(useFastV3Sweep
-            ? { fastV3SweepSupported: true, preWethBalance: sim.preProfitTokenBalance }
+          ...(sim.preProfitTokenBalance !== undefined
+            ? {
+                ...(useFastV3Sweep ? { fastV3SweepSupported: true } : {}),
+                preWethBalance: sim.preProfitTokenBalance,
+              }
             : {}),
           safety: {
             leavesStandingPosition: containsStandingPosition,
@@ -4937,6 +4997,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
         ...(dryRunRecordOnly ? { dryRunRecordOnly: true } : {}),
         config: runtimeAtomicPolicy,
         provider,
+        walletAddress: input.walletAddress,
         bundleRouter,
         submissionCoordinator,
         simRejects: blockScanSimRejects,

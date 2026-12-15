@@ -25,7 +25,9 @@ export interface BundleSubmission {
   /** Exact EIP-1559 base fee for targetBlock, shared with the EV calculation. */
   maxBaseFeePerGas?: bigint;
   gasUsed?: bigint | number;
-  /** Exact source-block pre-execution WETH balance on BotVM for zero-tear BotVM v3 `0x12` Fast WETH Sweep. */
+  /** Optional per-bundle bribe payment mode override (e.g. from shared `selectOptimalWethBribeMode`). */
+  bribePaymentMode?: BribePaymentMode;
+  /** Exact source-block pre-execution WETH balance on BotVM for zero-tear BotVM v3 `0x12` Fast WETH Sweep or `0x08` guard. */
   preWethBalance?: bigint;
   /** Whether the target BotVM supports BotVM v3 `0x12` Fast WETH Sweep. */
   fastV3SweepSupported?: boolean;
@@ -245,7 +247,7 @@ export class ProductionBundleRouter implements BundleRouter {
     const gasUsed = Number(bundle.gasUsed);
     const bribe = {
       bribeGasBasis: this.bribeGasBasis,
-      bribePaymentMode: this.bribePaymentMode,
+      bribePaymentMode: bundle.bribePaymentMode ?? this.bribePaymentMode,
       nativeCoinbaseSweep: this.nativeCoinbaseSweep,
       fastV3SweepSupported: Boolean(bundle.fastV3SweepSupported || this.fastV3SweepSupported),
       preWethBalance: bundle.preWethBalance,

@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { positiveGrossProfitBid, resolveProfitMode, type ProfitMode } from "./profit-mode.js";
 import {
   canAppendWethProfitGuard,
@@ -11,6 +12,26 @@ import {
 
 export type BribeGasBasis = "gas-limit" | "measured-gas";
 export const BRIBE_WALLET_RESERVE = 500_000_000_000_000n;
+
+/**
+ * Reads `minimumBalanceWei` from the active `BoundedLiveSession` permit file (if present)
+ * so both BlockScan and Backrun share the exact same EOA floor check before choosing
+ * `gas-priority-fee`, preventing `bounded-live:balance-limit` rejections.
+ */
+export function readActivePermitMinimumBalanceWei(
+  sessionPath: string | undefined = process.env.SEARCHER_LIVE_SESSION_PATH,
+): bigint | undefined {
+  if (!sessionPath) return undefined;
+  try {
+    const raw = JSON.parse(readFileSync(sessionPath, "utf8")) as { minimumBalanceWei?: unknown };
+    if (typeof raw?.minimumBalanceWei === "string" && /^\d+$/.test(raw.minimumBalanceWei)) {
+      return BigInt(raw.minimumBalanceWei);
+    }
+  } catch {
+    // ignore unreadable permit; callers fall back to BRIBE_WALLET_RESERVE
+  }
+  return undefined;
+}
 
 export function resolveBribeGasBasis(value: string | undefined): BribeGasBasis {
   if (value === undefined || value === "gas-limit") return "gas-limit";

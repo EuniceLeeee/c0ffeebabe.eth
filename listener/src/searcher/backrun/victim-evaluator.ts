@@ -1,4 +1,3 @@
-import { readFileSync } from "node:fs";
 import { ethers } from "ethers";
 import {
   buildOptimalWethSweepCalldata,
@@ -12,7 +11,11 @@ import {
 } from "../../shared/coinbase-bribe.js";
 import { ADDR } from "../../shared/constants/addresses.js";
 import { prepareGzipJsonRpcFetchInit } from "../../shared/rpc/gzip-json-rpc-provider.js";
-import { computeSubmissionFees, selectOptimalWethBribeMode } from "../../shared/submission-fees.js";
+import {
+  computeSubmissionFees,
+  readActivePermitMinimumBalanceWei,
+  selectOptimalWethBribeMode,
+} from "../../shared/submission-fees.js";
 import type { BlockScanObservedHeader } from "../blockscan-observed-header.js";
 import { BlockScanSimRejectCache } from "../blockscan-sim-reject-cache.js";
 import { nextBlockBaseFee } from "../ev-evaluator.js";
@@ -2082,19 +2085,7 @@ export class VictimOverlayEvaluator {
           const r3bStart = performance.now();
           const effectiveWalletBalance =
             this.opts.getOwnerAvailableEthWei?.() ?? VIRTUAL_DRYRUN_WALLET_BALANCE_WEI;
-          const livePermitMinBalanceWei = (() => {
-            const p = process.env.SEARCHER_LIVE_SESSION_PATH;
-            if (!p) return undefined;
-            try {
-              const raw = JSON.parse(readFileSync(p, "utf8")) as { minimumBalanceWei?: unknown };
-              if (typeof raw?.minimumBalanceWei === "string" && /^\d+$/.test(raw.minimumBalanceWei)) {
-                return BigInt(raw.minimumBalanceWei);
-              }
-            } catch {
-              // ignore unreadable permit; fallback uses BRIBE_WALLET_RESERVE
-            }
-            return undefined;
-          })();
+          const livePermitMinBalanceWei = readActivePermitMinimumBalanceWei();
 
           const buildEvaluatedWaveFromSimResult = (
             trial: SolverTrial,
