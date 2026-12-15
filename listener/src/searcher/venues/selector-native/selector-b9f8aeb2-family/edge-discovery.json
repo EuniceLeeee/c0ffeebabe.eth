@@ -1,0 +1,70 @@
+{
+  "type": "vaultMintBurn",
+  "source": {
+    "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+    "inputs": [
+      "0xb9f8aeb2",
+      "0x23b872dd",
+      "0xa9059cbb",
+      "0x3b4da69f",
+      "0xef693bed"
+    ],
+    "outputs": [
+      "0xb9f8aeb2"
+    ],
+    "call": {
+      "minArgs": 2,
+      "addrArgs": {
+        "usr": 0
+      },
+      "uintArgs": {
+        "wad": 1
+      }
+    },
+    "settlement": {
+      "in": {
+        "scope": "subtree",
+        "forbidZeroEmitter": false,
+        "tiers": [
+          {
+            "forbidZeroEmitter": false,
+            "from": "$sender",
+            "to": "$target",
+            "amount": "$wad",
+            "pick": "first"
+          },
+          {
+            "forbidZeroEmitter": false,
+            "notFrom": "$zero",
+            "to": "$target",
+            "amount": "$wad",
+            "pick": "first"
+          }
+        ]
+      },
+      "out": {
+        "scope": "subtree",
+        "forbidZeroEmitter": false,
+        "tiers": [
+          {
+            "forbidZeroEmitter": false,
+            "from": "$zero",
+            "to": "$usr",
+            "amount": "$wad",
+            "pick": "last"
+          },
+          {
+            "forbidZeroEmitter": false,
+            "to": "$usr",
+            "amount": "$wad",
+            "pick": "last"
+          }
+        ]
+      }
+    },
+    "outputCheck": {
+      "equals": "$settledOut"
+    },
+    "evidence": "spark-migrate-dai-to-usds"
+  }
+}

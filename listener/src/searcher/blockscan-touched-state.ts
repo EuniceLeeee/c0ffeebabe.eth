@@ -1036,13 +1036,16 @@ function processTouchedBlockActivity(
   } else if (pinned?.topLevelCallTargets !== undefined && pinned.topLevelCallTargets.length > 0) {
     for (const targetAddr of pinned.topLevelCallTargets) {
       const clean = targetAddr.toLowerCase();
-      touched.add(clean);
-      resolve?.({
-        kind: "call",
-        target: clean,
-        sender: "0x0000000000000000000000000000000000000000",
-        data: "0x",
-      });
+      if (resolve !== undefined) {
+        resolve({
+          kind: "call",
+          target: clean,
+          sender: "0x0000000000000000000000000000000000000000",
+          data: "0x",
+        });
+      } else {
+        touched.add(clean);
+      }
     }
   }
 

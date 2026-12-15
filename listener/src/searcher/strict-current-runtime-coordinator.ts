@@ -42,7 +42,7 @@ import type { RouteVenueMid } from "./venues/mid-readers.js";
 import type { StateBackend } from "../shared/state/state-backend.js";
 import type { PinnedRethQuoteBackend } from "./pinned-reth-quote-backend.js";
 import type { AdapterWorkControl } from "./adapter-work-intent.js";
-import { effectiveMidRowCarried, effectiveNativeChangesSince, effectiveRowExecutionVerified, exportEffectiveMidReplayState,
+import { effectiveHistoricalRankingHint, effectiveMidRowCarried, effectiveNativeChangesSince, effectiveRowExecutionVerified, exportEffectiveMidReplayState,
   reconcileEffectiveMidSnapshotToReady, restoreEffectiveMidReplayState,
   type EffectiveMidReplayState, type EffectiveMidSnapshot } from "./blockscan-effective-mid.js";
 import { edgeInstanceKey } from "./venues/route-instance-identity.js";
@@ -310,6 +310,10 @@ export class StrictCurrentRuntimeCoordinator
   /** Policy-only exclusions for this live run. Never written into Ready or
    * cleared by a new block, touched event, raw refresh or reorg. */
   private readonly disabledEffectiveInstances = new Set<string>();
+  /** Instance groups proven live (`quoted` or verified historical ranking hint) in this run/baseline;
+   * exempts already-proven live pools (e.g. PSM / active DEX) from transient `quote-failed` lockouts
+   * while keeping cold-startup zombie/dead/dormant pools excluded from per-block head re-simulation. */
+  private readonly everQuotedInstances = new Set<string>();
   private effectiveInstanceIndex: EffectiveInstanceIndex | null = null;
   private readonly effectiveCoverageKeyCache: EffectiveCoverageKeyCache = {};
   private pricingEpoch = 0;
@@ -495,6 +499,7 @@ export class StrictCurrentRuntimeCoordinator
       this.exactQuoteCache?.resetState();
       this.resetSessions();
       for (const key of baseline.disabledInstances) this.disabledEffectiveInstances.add(key);
+      this.seedEverQuotedInstances(built.snapshot);
       this.bootstrapRawPricing = restoredRaw;
       this.publishedPricing = built.snapshot;
       return {
@@ -544,6 +549,7 @@ export class StrictCurrentRuntimeCoordinator
         this.disabledEffectiveInstances.add(key);
       }
     }
+    this.seedEverQuotedInstances(built.snapshot);
     this.bootstrapRawPricing = restoredRaw;
     this.publishedPricing = built.snapshot;
     return {
@@ -1025,6 +1031,23 @@ export class StrictCurrentRuntimeCoordinator
     return index.disabledEdges;
   }
 
+  private seedEverQuotedInstances(pricing: BlockScanStateSnapshot): void {
+    const effective = pricing.effectiveMids;
+    if (!effective) return;
+    const index = this.effectiveInstanceIndexFor(pricing);
+    for (const edge of pricing.graph.edges) {
+      const edgeId = blockScanEdgeKey(edge);
+      const gk = index.groupKeyByEdgeId.get(edgeId);
+      if (gk === undefined || this.everQuotedInstances.has(gk)) continue;
+      if (
+        effective.rows.get(edgeId)?.status === "quoted" ||
+        effectiveHistoricalRankingHint(effective, edge) !== undefined
+      ) {
+        this.everQuotedInstances.add(gk);
+      }
+    }
+  }
+
   private recordFailedEffectiveInstances(pricing: BlockScanStateSnapshot): void {
     const effective = pricing.effectiveMids;
     if (!effective?.complete) return;
@@ -1047,13 +1070,21 @@ export class StrictCurrentRuntimeCoordinator
       const touchedGroupKeys = new Set<string>();
       for (let i = 0; i < nativeDelta.updates.length; i++) {
         const [edgeId, row] = nativeDelta.updates[i]!;
+        const gk = index.groupKeyByEdgeId.get(edgeId);
+        if (gk === undefined) continue;
+        if (row.status === "quoted") {
+          this.everQuotedInstances.add(gk);
+          continue;
+        }
         if (
           row.amountIn !== null &&
           row.amountIn > 0n &&
-          (row.status === "unsupported" || row.status === "no-output")
+          !this.disabledEffectiveInstances.has(gk) &&
+          (row.status === "unsupported" ||
+            row.status === "no-output" ||
+            (row.status === "quote-failed" && !this.everQuotedInstances.has(gk)))
         ) {
-          const gk = index.groupKeyByEdgeId.get(edgeId);
-          if (gk !== undefined && !this.disabledEffectiveInstances.has(gk)) touchedGroupKeys.add(gk);
+          touchedGroupKeys.add(gk);
         }
       }
       if (touchedGroupKeys.size === 0) return;
@@ -1064,18 +1095,24 @@ export class StrictCurrentRuntimeCoordinator
       }
       candidateGroups = subset;
     } else {
+      this.seedEverQuotedInstances(pricing);
       candidateGroups = index.groups;
     }
     const perBlockRefresh = new Set(pricing.perBlockRefreshStateKeys ?? []);
     const newlyDisabled: string[] = [];
     for (const [key, edges] of candidateGroups) {
       if (this.disabledEffectiveInstances.has(key)) continue;
-      // Recheck current rows/policy, but stop at the first non-failure. There
-      // is no per-publication full-table identity/AND map to allocate or fill.
+      const groupEverQuoted = this.everQuotedInstances.has(key);
+      // Recheck current rows/policy, but stop at the first non-failure. Never-quoted
+      // zombie/dormant pools enter disabledEffectiveInstances on quote-failed so they
+      // are not re-simulated on every block head, whereas proven live pools are only
+      // disabled on structural unsupported/no-output.
       const allFailed = edges.every(edgeId => {
         const row = effective.rows.get(edgeId);
-        if (row === undefined || row.amountIn === null || row.amountIn <= 0n ||
-            (row.status !== "unsupported" && row.status !== "no-output")) return false;
+        if (row === undefined || row.amountIn === null || row.amountIn <= 0n) return false;
+        const isStructuralFail = row.status === "unsupported" || row.status === "no-output";
+        const isNeverQuotedFail = !groupEverQuoted && row.status === "quote-failed";
+        if (!isStructuralFail && !isNeverQuotedFail) return false;
         const stateKey = pricing.pricingStateKeyByEdgeKey?.get(edgeId);
         // Each-block pricing always gets a fresh attempt at its next source.
         return stateKey === undefined || !perBlockRefresh.has(stateKey);

@@ -710,13 +710,19 @@ test("F05: transient quote-failed does NOT enter permanent disabledEffectiveInst
     "structural no-output continues to enter disabledEffectiveInstances",
   );
 
-  // Full-table path parity check (without prior publishedPricing)
+  // Cold never-quoted zombie/dormant pool hitting quote-failed at startup MUST enter disabledEffectiveInstances
+  // so 23k+ zombie pools are excluded from per-block head re-simulation, while proven live pools remain exempt!
   const coordCold = new StrictCurrentRuntimeCoordinator({} as any) as any;
   coordCold.recordFailedEffectiveInstances(p256);
   assert.equal(
-    [...coordCold.disabledEffectiveInstances].sort().join(","),
-    [...coord.disabledEffectiveInstances].sort().join(","),
-    "cold full-table and incremental native-delta disabled sets must match identically",
+    coordCold.disabledEffectiveInstances.has(psmGroupKey),
+    true,
+    "never-quoted cold-startup quote-failed zombie/dormant pool must enter disabledEffectiveInstances",
+  );
+  assert.equal(
+    coordCold.disabledEffectiveInstances.has(deadGroupKey),
+    true,
+    "structural no-output enters disabledEffectiveInstances on cold path too",
   );
 });
 
@@ -919,6 +925,7 @@ test("F07: logs-mode readBlockTouchedStateKeys observes topLevelCallTargets from
   );
   assert.deepEqual(seenCallObs, [feeder]);
   assert.equal(touched.has("state:goliath-edge"), true);
+  assert.equal(touched.has(feeder), false, "topLevelCallTargets must not leak raw tx.to address into touched when resolver is present");
 
   // 2. Verify Gate 4 evaluateRule4RefreshCompleteness passes proven call-target oracle witness while failing unverified/silent ones
   const edgeOk: SqlPriceEdge = {

@@ -1421,7 +1421,11 @@ export class BlockScanRuntimeLoop {
     }
   }
 
-  private maybeScheduleIdleGc(blockNumber: number, passStartedAtMs: number): void {
+  private maybeScheduleIdleGc(
+    blockNumber: number,
+    passStartedAtMs: number,
+    blockTimestampSec?: number,
+  ): void {
     const gcFn = (globalThis as { gc?: () => void }).gc;
     if (
       typeof gcFn !== "function" ||
@@ -1449,7 +1453,11 @@ export class BlockScanRuntimeLoop {
       ) {
         return;
       }
-      const headroomMs = 12_000 - Math.max(0, Date.now() - passStartedAtMs);
+      const nowMs = Date.now();
+      const headroomMs =
+        typeof blockTimestampSec === "number" && Number.isFinite(blockTimestampSec) && blockTimestampSec > 0
+          ? blockTimestampSec * 1_000 + 12_000 - nowMs
+          : 12_000 - Math.max(0, nowMs - passStartedAtMs);
       if (headroomMs < minHeadroomMs) return;
       const before = process.memoryUsage();
       if (this.externalAtLastIdleGc > 0 && before.external < this.externalAtLastIdleGc) {
@@ -2682,6 +2690,7 @@ export class BlockScanRuntimeLoop {
     let exactSourceBlockHash: string | null = null;
     let exactSourceGeneration: number | null = null;
     let observedSourceBlockHash: string | null = null;
+    let observedSourceBlockTimestampSec: number | undefined;
     let fullCoverage = true;
     let degradedRecallReasons: readonly string[] = Object.freeze([]);
     let scannedPairs = 0;
@@ -3159,6 +3168,7 @@ export class BlockScanRuntimeLoop {
       const sourceHeader = headerResult.value;
       this.passStageLabel = "state:header";
       observedSourceBlockHash = sourceHeader.hash;
+      observedSourceBlockTimestampSec = sourceHeader.timestamp;
       if (
         executionContext &&
         sourceHeader.hash.toLowerCase() !==
@@ -5809,6 +5819,7 @@ export class BlockScanRuntimeLoop {
           this.maybeScheduleIdleGc(
             blockNumber,
             startupWarmAttempt ? Date.now() : passStartedAtMs,
+            observedSourceBlockTimestampSec,
           );
         }
         clearTimeout(diagnosticDeadlineTimer);

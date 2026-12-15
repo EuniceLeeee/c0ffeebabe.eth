@@ -23,6 +23,7 @@ const DAI_TO_USDS_TOPIC = "0x23889db6b244d239344deac88ec7781d810b3873fe323939d1c
 const USDS_TO_DAI_TOPIC = "0x9c7bd3b60b7e46fc1d7a38d88b7dd4be0e028b80b706848fc3c065eabc8e6a9b";
 
 const SKY_DAI_USDS = "0x3225737a9bbb6473cb4a45b7244aca2befdb276a";
+const SPARK_MIGRATION_ACTIONS = "0xf86141a5657cf52aeb3e30ebcca5ad3a8f714b89";
 const DAI = "0x6b175474e89094c44da98b954eedeac495271d0f";
 const USDS = "0xdc035d45d973e3ec169d2276ddab16f1e407384f";
 const DAI_JOIN = "0x9759a6ac90977b93b58547b4a71c78317f391a28";
@@ -37,6 +38,7 @@ const EXTERNAL_RECIPIENT = addr(0x2222);
 const DAI_USDS_IFACE = new Interface([
   "function daiToUsds(address usr, uint256 wad)",
   "function usdsToDai(address usr, uint256 wad)",
+  "function migrateDAIToUSDS(address usr, uint256 wad)",
   "function dai() view returns (address)",
   "function usds() view returns (address)",
 ]);
@@ -46,7 +48,7 @@ const ERC20_IFACE = new Interface([
   "function mint(address,uint256)",
 ]);
 
-function loadFamily(hex: "f2c07aae" | "68f30150") {
+function loadFamily(hex: "f2c07aae" | "68f30150" | "b9f8aeb2") {
   const dirUrl = new URL(`../venues/selector-native/selector-${hex}-family/`, import.meta.url);
   const raw = JSON.parse(readFileSync(new URL(`selector-${hex}.json`, dirUrl), "utf8"));
   const definition = normalizeSelectorNativeExecutionDefinition(raw);
@@ -73,7 +75,8 @@ for (const spec of [
     selector: "0xf2c07aae",
     fn: "daiToUsds",
     dirId: "dai-to-usds",
-    topic0: DAI_TO_USDS_TOPIC,
+    pool: SKY_DAI_USDS,
+    topic0: DAI_TO_USDS_TOPIC as string | null,
     tokenIn: DAI,
     tokenOut: USDS,
     joinIn: DAI_JOIN,
@@ -84,45 +87,58 @@ for (const spec of [
     selector: "0x68f30150",
     fn: "usdsToDai",
     dirId: "usds-to-dai",
-    topic0: USDS_TO_DAI_TOPIC,
+    pool: SKY_DAI_USDS,
+    topic0: USDS_TO_DAI_TOPIC as string | null,
     tokenIn: USDS,
     tokenOut: DAI,
     joinIn: USDS_JOIN,
     joinOut: DAI_JOIN,
   },
+  {
+    hex: "b9f8aeb2" as const,
+    selector: "0xb9f8aeb2",
+    fn: "migrateDAIToUSDS",
+    dirId: "dai-to-usds",
+    pool: SPARK_MIGRATION_ACTIONS,
+    topic0: null,
+    tokenIn: DAI,
+    tokenOut: USDS,
+    joinIn: DAI_JOIN,
+    joinOut: USDS_JOIN,
+  },
 ]) {
-  test(`${spec.selector} Sky DaiUsds.${spec.fn} discovery + compose + physical 1-in-1-out`, () => {
+  test(`${spec.selector} ${spec.fn} discovery + compose + physical 1-in-1-out`, () => {
     const f = loadFamily(spec.hex);
-    const caller = "0xe41c726421007e133a59365432fe886a73b45126";
-    const recipient = "0x9008d19f58aabd9ed0d60971565aa8510560ab41";
-    const wad = 1_019_583_967_518_114_160_984n;
+    const caller = "0xaa700e1ea7dadb5d426fab0b70f88013c2cd13bc";
+    const recipient = "0xaa700e1ea7dadb5d426fab0b70f88013c2cd13bc";
+    const wad = 305_605_421_129_171_467_052n;
     const callData = DAI_USDS_IFACE.encodeFunctionData(spec.fn, [recipient, wad]).toLowerCase();
 
     const frames = [
       { path: "", ok: true, kind: "call", sender: ORIGIN, target: caller, input: "0x12345678", value: "0", output: "0x" },
-      { path: "0", ok: true, kind: "call", sender: caller, target: SKY_DAI_USDS, input: callData, value: "0", output: "0x" },
+      { path: "0", ok: true, kind: "call", sender: caller, target: spec.pool, input: callData, value: "0", output: "0x" },
       {
         path: "0,0",
         ok: true,
         kind: "call",
-        sender: SKY_DAI_USDS,
+        sender: spec.pool,
         target: spec.tokenIn,
-        input: ERC20_IFACE.encodeFunctionData("transferFrom", [caller, SKY_DAI_USDS, wad]).toLowerCase(),
+        input: ERC20_IFACE.encodeFunctionData("transferFrom", [caller, spec.pool, wad]).toLowerCase(),
         value: "0",
         output: u256(1n),
       },
-      { path: "0,1", ok: true, kind: "call", sender: SKY_DAI_USDS, target: spec.joinIn, input: "0x3b4da69f", value: "0", output: "0x" },
+      { path: "0,1", ok: true, kind: "call", sender: spec.pool, target: spec.joinIn, input: "0x3b4da69f", value: "0", output: "0x" },
       {
         path: "0,1,0",
         ok: true,
         kind: "call",
         sender: spec.joinIn,
         target: spec.tokenIn,
-        input: ERC20_IFACE.encodeFunctionData("burn", [SKY_DAI_USDS, wad]).toLowerCase(),
+        input: ERC20_IFACE.encodeFunctionData("burn", [spec.pool, wad]).toLowerCase(),
         value: "0",
         output: "0x",
       },
-      { path: "0,2", ok: true, kind: "call", sender: SKY_DAI_USDS, target: spec.joinOut, input: "0xef693bed", value: "0", output: "0x" },
+      { path: "0,2", ok: true, kind: "call", sender: spec.pool, target: spec.joinOut, input: "0xef693bed", value: "0", output: "0x" },
       {
         path: "0,2,0",
         ok: true,
@@ -135,22 +151,22 @@ for (const spec of [
       },
     ];
     const logs = [
-      transferLog(0, spec.tokenIn, caller, SKY_DAI_USDS, wad),
-      transferLog(1, spec.tokenIn, SKY_DAI_USDS, ZeroAddress, wad),
+      transferLog(0, spec.tokenIn, caller, spec.pool, wad),
+      transferLog(1, spec.tokenIn, spec.pool, ZeroAddress, wad),
       transferLog(2, spec.tokenOut, ZeroAddress, recipient, wad),
-      convLog(3, spec.topic0, SKY_DAI_USDS, caller, recipient, wad),
+      ...(spec.topic0 ? [convLog(3, spec.topic0, spec.pool, caller, recipient, wad)] : []),
     ];
 
     const disc = discoverFamilyEventEdges(frames, logs, { [spec.selector]: f.rule }, {});
     assert.equal(disc.length, 1);
-    assert.equal(disc[0]!.poolAddress, SKY_DAI_USDS);
+    assert.equal(disc[0]!.poolAddress, spec.pool);
     assert.equal(disc[0]!.tokenIn, spec.tokenIn);
     assert.equal(disc[0]!.tokenOut, spec.tokenOut);
     assert.equal(disc[0]!.amountPayerInRaw, String(wad));
     assert.equal(disc[0]!.amountReceivedOutRaw, String(wad));
     assert.equal(verifyDiscoveredEdgePhysical1In1Out(disc[0]!, createPhysicalTxContext(frames, logs)), null);
 
-    const allowedInputs = new Set([spec.selector, "0x23b872dd", "0xa9059cbb", "0x095ea7b3", "0x40c10f19", "0x9dc29fac"]);
+    const allowedInputs = new Set([spec.selector, "0x23b872dd", "0xa9059cbb", "0x095ea7b3", "0x40c10f19", "0x9dc29fac", "0x3b4da69f", "0xef693bed"]);
     const sqlFrames = frames.map((fr) => ({
       ...fr,
       discoveryInput: allowedInputs.has(fr.input.slice(0, 10)) ? fr.input : null,
@@ -160,7 +176,7 @@ for (const spec of [
     assert.equal(composeFamilyObservations([], sqlFrames, logs, { [spec.selector]: f.rule }, {}).length, 1);
   });
 
-  test(`${spec.selector} Sky DaiUsds.${spec.fn} identity verification & BotVM exact-clear 1:1 execution`, async () => {
+  test(`${spec.selector} ${spec.fn} identity verification & BotVM exact-clear 1:1 execution`, async () => {
     const f = loadFamily(spec.hex);
     const daiSel = DAI_USDS_IFACE.getFunction("dai")!.selector.toLowerCase();
     const usdsSel = DAI_USDS_IFACE.getFunction("usds")!.selector.toLowerCase();
@@ -182,7 +198,7 @@ for (const spec of [
 
     const valid = await readSelectorSourceIdentity({
       definition: f.definition,
-      edge: { chainId: 1, selector: spec.selector, poolAddress: SKY_DAI_USDS, tokenIn: spec.tokenIn, tokenOut: spec.tokenOut },
+      edge: { chainId: 1, selector: spec.selector, poolAddress: spec.pool, tokenIn: spec.tokenIn, tokenOut: spec.tokenOut },
       source: SOURCE,
       readRequests: makeReader(),
     });
@@ -191,7 +207,7 @@ for (const spec of [
 
     const invalid = await readSelectorSourceIdentity({
       definition: f.definition,
-      edge: { chainId: 1, selector: spec.selector, poolAddress: SKY_DAI_USDS, tokenIn: USDC, tokenOut: spec.tokenOut },
+      edge: { chainId: 1, selector: spec.selector, poolAddress: spec.pool, tokenIn: USDC, tokenOut: spec.tokenOut },
       source: SOURCE,
       readRequests: makeReader(),
     });
@@ -202,7 +218,7 @@ for (const spec of [
       const edge = {
         chainId: 1 as const,
         selector: spec.selector,
-        poolAddress: SKY_DAI_USDS,
+        poolAddress: spec.pool,
         tokenIn: spec.tokenIn,
         tokenOut: spec.tokenOut,
       };
@@ -262,7 +278,7 @@ for (const spec of [
             allowance = BigInt("0x" + c.data.slice(-64));
             return u256(1n);
           }
-          assert(!c.static && tgt === SKY_DAI_USDS && c.data.startsWith(spec.selector));
+          assert(!c.static && tgt === spec.pool && c.data.startsWith(spec.selector));
           const [decUsr, decWad] = DAI_USDS_IFACE.decodeFunctionData(spec.fn, c.data);
           assert.equal(String(decUsr).toLowerCase(), recipient);
           assert.equal(decWad, amountIn);
