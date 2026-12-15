@@ -60,6 +60,170 @@ export function selectParallelSectionProbes(
   return chosen;
 }
 
+export interface ParabolicAmountSample {
+  readonly amount: bigint;
+  readonly profit: bigint;
+}
+
+/**
+ * Estimate the concave quadratic vertex `x*` strictly inside `(curLo, curHi)` from
+ * coarse-grid `(amount, profit)` samples. Uses:
+ *   1. Three positive samples bracketing `curBest` `(xL, yL), (xM, yM), (xR, yR)` when available.
+ *   2. Exact zero-anchored AMM parabola `(0, 0), (x1, y1), (x2, y2)` when >= 2 positive samples exist.
+ * Returns `null` if the samples are non-concave or the vertex falls outside `(curLo, curHi)`.
+ */
+export function estimateParabolicVertex(input: {
+  readonly samples: readonly ParabolicAmountSample[];
+  readonly curLo: bigint;
+  readonly curHi: bigint;
+  readonly curBest: bigint;
+}): bigint | null {
+  const { curLo, curHi, curBest } = input;
+  if (curHi <= curLo + 1n || curBest <= 0n) return null;
+
+  // Deduplicate by amount, keeping max profit per amount, sorted ascending.
+  const byAmt = new Map<bigint, bigint>();
+  for (const s of input.samples) {
+    if (s.amount <= 0n) continue;
+    const prev = byAmt.get(s.amount);
+    if (prev === undefined || s.profit > prev) byAmt.set(s.amount, s.profit);
+  }
+  const positives = [...byAmt.entries()]
+    .filter(([, p]) => p > 0n)
+    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+
+  if (positives.length < 2) return null;
+
+  const bestIdx = positives.findIndex(([a]) => a === curBest);
+  if (bestIdx < 0) return null;
+
+  const toNumberRatio = (v: bigint, scale: bigint): number => {
+    if (scale <= 0n) return 0;
+    // Preserve ~15 decimal digits without BigInt->Number overflow for huge token units.
+    const scaled = (v * 1_000_000_000_000n) / scale;
+    return Number(scaled) / 1e12;
+  };
+  const fromRatio = (ratio: number, scale: bigint): bigint | null => {
+    if (!Number.isFinite(ratio) || ratio <= 0) return null;
+    const scaled = BigInt(Math.round(ratio * 1e12));
+    if (scaled <= 0n) return null;
+    return (scale * scaled) / 1_000_000_000_000n;
+  };
+
+  // Case 1: Interior peak with positive left and right neighbors -> 3-point parabola.
+  if (bestIdx > 0 && bestIdx + 1 < positives.length) {
+    const [x0, y0] = positives[bestIdx - 1]!;
+    const [x1, y1] = positives[bestIdx]!;
+    const [x2, y2] = positives[bestIdx + 1]!;
+    const scaleX = x2;
+    const scaleY = y1;
+    const dx0 = toNumberRatio(x1 - x0, scaleX);
+    const dx2 = toNumberRatio(x2 - x1, scaleX);
+    const y0n = toNumberRatio(y0, scaleY);
+    const y1n = 1;
+    const y2n = toNumberRatio(y2, scaleY);
+    const denom = 2 * (dx0 * (y1n - y2n) + dx2 * (y1n - y0n));
+    if (denom > 1e-12) {
+      const num = dx0 * dx0 * (y1n - y2n) - dx2 * dx2 * (y1n - y0n);
+      const xVertexRatio = toNumberRatio(x1, scaleX) - num / denom;
+      const xVertex = fromRatio(xVertexRatio, scaleX);
+      if (xVertex !== null && xVertex > curLo && xVertex < curHi) {
+        return xVertex;
+      }
+    }
+  }
+
+  // Case 2: Zero-anchored AMM parabola through (0, 0), (x1, y1), (x2, y2).
+  // Pick the closest positive neighbor to curBest.
+  const pair: [readonly [bigint, bigint], readonly [bigint, bigint]] =
+    bestIdx > 0
+      ? [positives[bestIdx - 1]!, positives[bestIdx]!]
+      : [positives[bestIdx]!, positives[bestIdx + 1]!];
+  const [x1, y1] = pair[0];
+  const [x2, y2] = pair[1];
+  const scaleX = x2;
+  const scaleY = y1 > y2 ? y1 : y2;
+  const x1n = toNumberRatio(x1, scaleX);
+  const x2n = toNumberRatio(x2, scaleX);
+  if (x1n <= 0 || x2n <= x1n) return null;
+  const s1 = toNumberRatio(y1, scaleY) / x1n;
+  const s2 = toNumberRatio(y2, scaleY) / x2n;
+  // Strictly concave downward iff average yield y/x decreases with x (s1 > s2).
+  if (s1 - s2 > 1e-12) {
+    const xVertexRatio = (s1 * x2n - s2 * x1n) / (2 * (s1 - s2));
+    const xVertex = fromRatio(xVertexRatio, scaleX);
+    if (xVertex !== null && xVertex > curLo && xVertex < curHi) {
+      return xVertex;
+    }
+  }
+  return null;
+}
+
+/**
+ * Zero-latency Wave-2 probe selector: preserves the exact `count` (4-item single
+ * batch RPC) while replacing blind section splits with:
+ *   1. Analytic 3-point / zero-anchored parabolic vertex `xVertex` + tight ±12%
+ *      bracket when >= 2 positive coarse samples exist.
+ *   2. Concave half-bracket right concentration (`1/8, 1/4, 7/16` of right span)
+ *      when only 1 coarse point was positive and `curHi` had profit <= 0 (so the
+ *      AMM quadratic peak mathematically lies in `(curBest, curHi/2]`).
+ *   3. Clean fallback to `selectParallelSectionProbes` for any remaining slots.
+ */
+export function selectParabolicGuidedProbes(input: {
+  readonly curLo: bigint;
+  readonly curHi: bigint;
+  readonly curBest: bigint;
+  readonly count: number;
+  readonly evaluated: { has(x: bigint): boolean };
+  readonly samples: readonly ParabolicAmountSample[];
+}): bigint[] {
+  const { curLo, curHi, curBest, count, evaluated, samples } = input;
+  if (count <= 0 || curHi - curLo <= 1n) return [];
+
+  const chosen: bigint[] = [];
+  const tryAdd = (x: bigint): void => {
+    if (x > curLo && x < curHi && !evaluated.has(x) && !chosen.includes(x) && chosen.length < count) {
+      chosen.push(x);
+    }
+  };
+
+  const vertex = estimateParabolicVertex({ samples, curLo, curHi, curBest });
+  if (vertex !== null) {
+    tryAdd(vertex);
+    tryAdd((vertex * 88n) / 100n);
+    tryAdd((vertex * 112n) / 100n);
+    if (vertex < curBest && curHi > curBest) {
+      const rightSpan = curHi - curBest;
+      tryAdd(curBest + (curHi >= curBest * 4n ? rightSpan / 6n : rightSpan / 3n));
+    } else if (curBest > curLo) {
+      tryAdd(curLo + (curBest - curLo) / 2n);
+    }
+  } else if (curLo < curBest && curBest < curHi && curHi >= curBest * 4n && count >= 4) {
+    // Check if upper neighbor `curHi` was evaluated and returned <= 0 (dead/oversized):
+    // for a concave AMM curve with y(0)=0, y(curBest)>0, y(curHi)<=0, the peak lies in
+    // (0, curHi/2], so concentrate right probes densely across (curBest, curBest + 7/16*span).
+    const hiSample = samples.find((s) => s.amount === curHi);
+    const positiveCount = samples.filter((s) => s.amount > 0n && s.profit > 0n).length;
+    if (positiveCount === 1 && (hiSample === undefined || hiSample.profit <= 0n)) {
+      const rightSpan = curHi - curBest;
+      tryAdd(curLo + (curBest - curLo) / 2n);
+      tryAdd(curBest + rightSpan / 8n);
+      tryAdd(curBest + rightSpan / 4n);
+      tryAdd(curBest + (rightSpan * 7n) / 16n);
+    }
+  }
+
+  if (chosen.length < count) {
+    const fallback = selectParallelSectionProbes(curLo, curHi, curBest, count, {
+      has: (x: bigint) => evaluated.has(x) || chosen.includes(x),
+    });
+    for (const x of fallback) {
+      tryAdd(x);
+    }
+  }
+  return chosen;
+}
+
 export async function searchSimAmounts<T>(input: {
   p: bigint;
   maxInput: bigint;

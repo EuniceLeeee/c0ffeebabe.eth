@@ -1,7 +1,7 @@
 import { ethers } from "ethers";
 import { ADDR } from "./constants/addresses.js";
 import { buildExecuteCalldata } from "./executor/botvm-executor.js";
-import { concatBytes, encodeCallValue, uint24ToBytes, uint256ToBytes } from "../encoder.js";
+import { concatBytes, encodeAssertBalanceGte, encodeCallValue, uint24ToBytes, uint256ToBytes } from "../encoder.js";
 
 export type BribePaymentMode = "gas-priority-fee" | "coinbase-transfer";
 
@@ -46,6 +46,18 @@ export const BOTVM_V2_NATIVE_SWEEP_MAGIC_HEX = "424f54564d563210";
 export const BOTVM_FAST_WETH_SWEEP_OPCODE = 0x12;
 export const BOTVM_V3_FAST_OPCODES_MAGIC_HEX = "424f54564d563312";
 export const FAST_WETH_SWEEP_GAS_OVERHEAD = 15_000n;
+/**
+ * Measured mainnet BotVM v3 gas overhead of appending trailing opcode `0x08`
+ * (`ASSERT_BALANCE_GTE(WETH, preWeth + requiredProfit)`): 3,275 gas measured
+ * (calldata + warm WETH.balanceOf + legacy handoff), rounded up to 3,500 gas.
+ */
+export const WETH_PROFIT_GUARD_GAS_OVERHEAD = 3_500n;
+/**
+ * Post-refund gas variance buffer applied when budgeting `gas-priority-fee`
+ * bids and `0x08` minimum WETH profit floors so even at 99% bribe up to +2,000
+ * gas of on-chain execution drift cannot turn a trade net-negative.
+ */
+export const PRIORITY_FEE_GAS_VARIANCE_BUFFER = 2_000n;
 
 export function supportsBotVmNativeCoinbaseSweep(runtimeCodeHex: string | undefined): boolean {
   return (
@@ -346,7 +358,141 @@ export function buildFastWethSweepCalldata(input: {
   };
 }
 
-export type WethSweepEncodingMode = "v3-fast-0x12" | "v2-native-0x10" | "legacy-tipper";
+export type WethSweepEncodingMode =
+  | "v3-fast-0x12"
+  | "v2-native-0x10"
+  | "legacy-tipper"
+  | "priority-fee-0x08";
+
+const WETH_ADDR_BYTES = ethers.getBytes(ADDR.WETH);
+
+function walkTopLevelDirectScriptForGuard(script: Uint8Array): {
+  readonly appendable: boolean;
+  readonly endsWithWethAssert: boolean;
+} {
+  if (script.length === 0) return { appendable: false, endsWithWethAssert: false };
+  const u24 = (off: number) => ((script[off]! << 16) | (script[off + 1]! << 8) | script[off + 2]!) >>> 0;
+  let ip = 0;
+  let ops = 0;
+  let lastOpWasWethAssert = false;
+  while (ip < script.length) {
+    if (++ops > 256) return { appendable: false, endsWithWethAssert: false };
+    const op = script[ip++]!;
+    lastOpWasWethAssert = false;
+    if (op === 0x00) {
+      if (ip + 23 > script.length) return { appendable: false, endsWithWethAssert: false };
+      const len = u24(ip + 20);
+      ip += 23 + len;
+    } else if (op === 0x01) {
+      if (ip + 35 > script.length) return { appendable: false, endsWithWethAssert: false };
+      const len = u24(ip + 32);
+      ip += 35 + len;
+    } else if (op === 0x02 || op === 0x06) {
+      ip += 3;
+    } else if (op === 0x04 || op === 0x05 || op === 0x07) {
+      // 0-byte payload
+    } else if (op === 0x08) {
+      if (ip + 52 > script.length) return { appendable: false, endsWithWethAssert: false };
+      let isWeth = true;
+      for (let k = 0; k < 20; k++) {
+        if (script[ip + k] !== WETH_ADDR_BYTES[k]) {
+          isWeth = false;
+          break;
+        }
+      }
+      lastOpWasWethAssert = isWeth;
+      ip += 52;
+    } else if (op === 0x0a) {
+      ip += 104;
+    } else if (op === 0x0e) {
+      if (ip + 35 > script.length) return { appendable: false, endsWithWethAssert: false };
+      const len = u24(ip + 32);
+      ip += 35 + len;
+    } else if (op === 0x11) {
+      if (ip + 24 > script.length) return { appendable: false, endsWithWethAssert: false };
+      const field2 = (script[ip]! << 8) | script[ip + 1]!;
+      if (field2 === 0) return { appendable: false, endsWithWethAssert: false };
+      const len = (script[ip + 22]! << 8) | script[ip + 23]!;
+      ip += 24 + len;
+    } else {
+      // Reject 0x03 (top-level RETURN would skip trailing guard), 0x0f (unbounded envelope),
+      // 0x10/0x12 (already wrapped in sweep), and any unknown opcode.
+      return { appendable: false, endsWithWethAssert: false };
+    }
+    if (ip > script.length) return { appendable: false, endsWithWethAssert: false };
+  }
+  return { appendable: ip === script.length, endsWithWethAssert: lastOpWasWethAssert };
+}
+
+/**
+ * Returns true iff `executeCalldataHex` is a top-level BotVM direct script to
+ * which trailing opcode `0x08` (`ASSERT_BALANCE_GTE`) can be safely appended
+ * without being skipped by a top-level `0x03 RETURN` or unbounded `0x0f`.
+ */
+export function canAppendWethProfitGuard(executeCalldataHex: string): boolean {
+  try {
+    const script = decodeBotVmExecuteScript(executeCalldataHex);
+    return walkTopLevelDirectScriptForGuard(script).appendable;
+  } catch {
+    return false;
+  }
+}
+
+export function hasTrailingWethProfitGuard(executeCalldataHex: string): boolean {
+  try {
+    const script = decodeBotVmExecuteScript(executeCalldataHex);
+    const res = walkTopLevelDirectScriptForGuard(script);
+    return res.appendable && res.endsWithWethAssert;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Appends atomic BotVM opcode `0x08` (`ASSERT_BALANCE_GTE(WETH, preWeth + minProfitWeth)`)
+ * for `gas-priority-fee` execution so:
+ *   1. No `WETH.withdraw`, `COINBASE.call`, or owner ETH sweep runs (~12k–24k gas saved vs 0x12).
+ *   2. Pre-existing Executor WETH inventory can never be consumed and WETH profit stays in Executor.
+ *   3. Transaction atomically reverts on-chain if post-arb WETH gain < `minProfitWeth`.
+ */
+export function buildWethProfitGuardCalldata(input: {
+  readonly executeCalldataHex: string;
+  readonly preWethBalance: bigint;
+  readonly minProfitWeth: bigint;
+  readonly useRawEntry?: boolean;
+}): {
+  readonly calldataHex: string;
+  readonly script: Uint8Array;
+  readonly minPostWeth: bigint;
+  readonly mode: "priority-fee-0x08";
+} {
+  const { executeCalldataHex, preWethBalance, minProfitWeth } = input;
+  if (preWethBalance < 0n) {
+    throw new Error("WETH profit guard preWethBalance must be >= 0");
+  }
+  if (minProfitWeth <= 0n) {
+    throw new Error("WETH profit guard minProfitWeth must be > 0");
+  }
+  const origScript = decodeBotVmExecuteScript(executeCalldataHex);
+  const walk = walkTopLevelDirectScriptForGuard(origScript);
+  if (!walk.appendable) {
+    throw new Error("executeCalldataHex is not eligible for trailing 0x08 WETH profit guard");
+  }
+  const minPostWeth = preWethBalance + minProfitWeth;
+  const script = concatBytes(origScript, encodeAssertBalanceGte(ADDR.WETH, minPostWeth));
+  const resolvedRawEntry =
+    input.useRawEntry ??
+    (executeCalldataHex.slice(0, 10).toLowerCase() === BOTVM_EXECUTE_RAW_SELECTOR);
+  const calldataHex = resolvedRawEntry
+    ? BOTVM_EXECUTE_RAW_SELECTOR + ethers.hexlify(script).slice(2)
+    : buildExecuteCalldata(script);
+  return {
+    calldataHex,
+    script,
+    minPostWeth,
+    mode: "priority-fee-0x08",
+  };
+}
 
 /**
  * Unified WETH coinbase-sweep encoder shared across BlockScan, OFA-Backrun, and Replay.

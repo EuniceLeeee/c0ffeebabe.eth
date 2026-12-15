@@ -1,5 +1,13 @@
 import { positiveGrossProfitBid, resolveProfitMode, type ProfitMode } from "./profit-mode.js";
-import { resolveBribePaymentMode, type BribePaymentMode } from "./coinbase-bribe.js";
+import {
+  canAppendWethProfitGuard,
+  canUseFastV3WethSweep,
+  PRIORITY_FEE_GAS_VARIANCE_BUFFER,
+  resolveBribePaymentMode,
+  resolveCoinbaseSweepGasOverhead,
+  WETH_PROFIT_GUARD_GAS_OVERHEAD,
+  type BribePaymentMode,
+} from "./coinbase-bribe.js";
 
 export type BribeGasBasis = "gas-limit" | "measured-gas";
 export const BRIBE_WALLET_RESERVE = 500_000_000_000_000n;
@@ -89,4 +97,188 @@ export function computeSubmissionFees(input: {
     estimatedNetWei: expectedProfitEth === undefined ? null : expectedProfitEth - maxFeePerGas * gas,
     netAtGasLimitWei: expectedProfitEth === undefined ? null : expectedProfitEth - maxFeePerGas * gasLimit,
   };
+}
+
+export interface OptimalWethBribeSelection {
+  readonly bribeMode: BribePaymentMode;
+  readonly totalGasUsed: bigint;
+  readonly baseGasCostWei: bigint;
+  readonly coinbaseBidWei: bigint;
+  readonly expectedNetProfitWei: bigint;
+  readonly maxPriorityFeePerGas: bigint;
+  readonly gasLimit: bigint;
+  /** Minimum WETH profit asserted on-chain by opcode `0x08` when `bribeMode === "gas-priority-fee"`. */
+  readonly minGuardProfitWeth?: bigint;
+  /** Diagnostic bids under both modes so callers/replays can audit the decision. */
+  readonly coinbaseComparisonBidWei: bigint | null;
+  readonly priorityFeeComparisonBidWei: bigint | null;
+}
+
+/**
+ * Dual-mode bribe selector for WETH-profit backrun opportunities across all channels.
+ *
+ * Compares:
+ *   A) `coinbase-transfer` (`v3-fast-0x12` / `v2-native-0x10` / legacy): fixed exact
+ *      coinbase bribe immune to gas drift, pays sweep gas overhead (~15k–39k).
+ *   B) `gas-priority-fee` + trailing BotVM `0x08` (`ASSERT_BALANCE_GTE`): skips
+ *      `WETH.withdraw` + `COINBASE.call` + owner sweep (~3.5k guard overhead, saving
+ *      ~11.5k–24k gas), keeps WETH profit in Executor, enforces atomic zero-loss
+ *      guard `postWeth >= preWeth + billedGasUpper*(baseFee+priorityFee) + minNetProfit`,
+ *      and budgets `priorityFee` over `pfGas + gasVarianceBuffer` (+2k gas) while
+ *      requiring full EIP-3529 `1.3x` wallet affordability + `BRIBE_WALLET_RESERVE`.
+ *
+ * Picks `gas-priority-fee` whenever it is wallet-affordable, guard-eligible, and
+ * delivers an equal-or-higher builder bid than `coinbase-transfer` (or rescues a
+ * thin deal that `coinbase-transfer` cannot clear).
+ */
+export function selectOptimalWethBribeMode(input: {
+  readonly rawSwapGasUsed: bigint;
+  readonly nextBaseFee: bigint;
+  readonly grossProfitWeth: bigint;
+  readonly minNetProfitWei: bigint;
+  readonly walletBalance: bigint;
+  readonly preWethBalance?: bigint;
+  readonly executeCalldataHex: string;
+  readonly nativeSweepSupported: boolean;
+  readonly fastV3SweepSupported: boolean;
+  readonly computeBribeWei: (distributableWei: bigint) => bigint;
+  readonly allowPriorityFeeAutoSelect?: boolean;
+  readonly gasVarianceBuffer?: bigint;
+}): OptimalWethBribeSelection | null {
+  const {
+    rawSwapGasUsed,
+    nextBaseFee,
+    grossProfitWeth,
+    minNetProfitWei,
+    walletBalance,
+    preWethBalance,
+    executeCalldataHex,
+    nativeSweepSupported,
+    fastV3SweepSupported,
+    computeBribeWei,
+    allowPriorityFeeAutoSelect = true,
+    gasVarianceBuffer = PRIORITY_FEE_GAS_VARIANCE_BUFFER,
+  } = input;
+
+  if (rawSwapGasUsed <= 0n || nextBaseFee <= 0n || grossProfitWeth <= 0n) {
+    return null;
+  }
+
+  // Option A: coinbase-transfer (0x12 / 0x10 / legacy)
+  let optA: OptimalWethBribeSelection | null = null;
+  {
+    const useFast0x12 = canUseFastV3WethSweep(fastV3SweepSupported, preWethBalance, grossProfitWeth);
+    const sweepOverhead = resolveCoinbaseSweepGasOverhead(nativeSweepSupported, useFast0x12);
+    const totalGasUsed = rawSwapGasUsed + sweepOverhead;
+    const baseGasCostWei = totalGasUsed * nextBaseFee;
+    if (grossProfitWeth > baseGasCostWei + minNetProfitWei) {
+      const distributable = grossProfitWeth - baseGasCostWei;
+      const coinbaseBidWei = computeBribeWei(distributable);
+      const expectedNetProfitWei = grossProfitWeth - baseGasCostWei - coinbaseBidWei;
+      if (coinbaseBidWei >= 0n && expectedNetProfitWei >= minNetProfitWei) {
+        try {
+          const cbFees = computeSubmissionFees({
+            measuredGasUsed: totalGasUsed,
+            targetBaseFee: nextBaseFee,
+            bribeWei: coinbaseBidWei,
+            walletBalance,
+            basis: "measured-gas",
+            paymentMode: "coinbase-transfer",
+            expectedProfitEth: grossProfitWeth,
+          });
+          optA = {
+            bribeMode: "coinbase-transfer",
+            totalGasUsed,
+            baseGasCostWei,
+            coinbaseBidWei,
+            expectedNetProfitWei,
+            maxPriorityFeePerGas: 0n,
+            gasLimit: cbFees.gasLimit,
+            coinbaseComparisonBidWei: coinbaseBidWei,
+            priorityFeeComparisonBidWei: null,
+          };
+        } catch {
+          // wallet cannot cover coinbase-transfer base gas + reserve
+        }
+      }
+    }
+  }
+
+  // Option B: gas-priority-fee + atomic trailing 0x08 WETH balance guard
+  let optB: OptimalWethBribeSelection | null = null;
+  if (
+    allowPriorityFeeAutoSelect &&
+    preWethBalance !== undefined &&
+    preWethBalance >= 0n &&
+    canAppendWethProfitGuard(executeCalldataHex)
+  ) {
+    const pfGas = rawSwapGasUsed + WETH_PROFIT_GUARD_GAS_OVERHEAD;
+    const billedGasUpper = pfGas + (gasVarianceBuffer > 0n ? gasVarianceBuffer : 0n);
+    const pfBaseCostAtUpper = billedGasUpper * nextBaseFee;
+    if (grossProfitWeth > pfBaseCostAtUpper + minNetProfitWei) {
+      const distributableSafe = grossProfitWeth - pfBaseCostAtUpper;
+      const desiredMaxBribeAtUpper = computeBribeWei(distributableSafe);
+      const priorityFee = desiredMaxBribeAtUpper / billedGasUpper;
+      const expectedBidWei = priorityFee * pfGas;
+      const pfBaseCostWei = pfGas * nextBaseFee;
+      const expectedNetProfitWei = grossProfitWeth - pfBaseCostWei - expectedBidWei;
+      const worstBilledEthSpent = billedGasUpper * (nextBaseFee + priorityFee);
+      const minGuardProfitWeth = worstBilledEthSpent + minNetProfitWei;
+      if (
+        priorityFee > 0n &&
+        expectedBidWei > 0n &&
+        expectedNetProfitWei >= minNetProfitWei &&
+        minGuardProfitWeth <= grossProfitWeth
+      ) {
+        try {
+          const pfFees = computeSubmissionFees({
+            measuredGasUsed: pfGas,
+            targetBaseFee: nextBaseFee,
+            bribeWei: expectedBidWei,
+            walletBalance,
+            basis: "measured-gas",
+            paymentMode: "gas-priority-fee",
+            expectedProfitEth: grossProfitWeth,
+          });
+          if (!pfFees.walletLimited && pfFees.priorityFee >= priorityFee && pfFees.estimatedBribeWei > 0n) {
+            const actualExpectedNet = grossProfitWeth - pfBaseCostWei - pfFees.estimatedBribeWei;
+            if (actualExpectedNet >= minNetProfitWei) {
+              optB = {
+                bribeMode: "gas-priority-fee",
+                totalGasUsed: pfGas,
+                baseGasCostWei: pfBaseCostWei,
+                coinbaseBidWei: pfFees.estimatedBribeWei,
+                expectedNetProfitWei: actualExpectedNet,
+                maxPriorityFeePerGas: pfFees.priorityFee,
+                gasLimit: pfFees.gasLimit,
+                minGuardProfitWeth,
+                coinbaseComparisonBidWei: optA?.coinbaseBidWei ?? null,
+                priorityFeeComparisonBidWei: pfFees.estimatedBribeWei,
+              };
+            }
+          }
+        } catch {
+          // wallet cannot cover priority-fee gasLimit * maxFeePerGas + reserve
+        }
+      }
+    }
+  }
+
+  if (optA && optB) {
+    if (optB.coinbaseBidWei >= optA.coinbaseBidWei) {
+      return {
+        ...optB,
+        coinbaseComparisonBidWei: optA.coinbaseBidWei,
+        priorityFeeComparisonBidWei: optB.coinbaseBidWei,
+      };
+    }
+    return {
+      ...optA,
+      coinbaseComparisonBidWei: optA.coinbaseBidWei,
+      priorityFeeComparisonBidWei: optB.coinbaseBidWei,
+    };
+  }
+  if (optB) return optB;
+  if (optA) return optA;
+  return null;
 }

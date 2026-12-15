@@ -6,12 +6,17 @@ import {
   observedBuilderRequest,
   type BuilderEvidenceSink,
 } from "./shared/builder-observations.js";
+import { ADDR } from "./shared/constants/addresses.js";
 import { computeSubmissionFees, BRIBE_WALLET_RESERVE, type BribeGasBasis } from "./shared/submission-fees.js";
 import {
   buildOptimalWethSweepCalldata,
+  buildWethProfitGuardCalldata,
+  canAppendWethProfitGuard,
   canPayBribeViaCoinbase,
   COINBASE_TIPPER_ADDRESS,
   COINBASE_TIPPER_RUNTIME_HEX,
+  hasTrailingWethProfitGuard,
+  PRIORITY_FEE_GAS_VARIANCE_BUFFER,
   type BribePaymentMode,
   type WethSweepEncodingMode,
 } from "./shared/coinbase-bribe.js";
@@ -518,6 +523,35 @@ export async function buildSignedBackrunTx(params: {
   });
   const { gasLimit, bribeBudget, priorityFee } = fees;
 
+  const isWethProfit =
+    typeof params.profitToken === "string" &&
+    params.profitToken.toLowerCase() === ADDR.WETH.toLowerCase();
+  if (
+    !useCoinbaseTransfer &&
+    isWethProfit &&
+    params.preWethBalance !== undefined &&
+    params.preWethBalance >= 0n &&
+    !hasTrailingWethProfitGuard(effectiveCalldataHex) &&
+    canAppendWethProfitGuard(effectiveCalldataHex)
+  ) {
+    const billedGasUpper = BigInt(gasUsed) + PRIORITY_FEE_GAS_VARIANCE_BUFFER;
+    const worstBilledEthSpent = billedGasUpper * fees.maxFeePerGas;
+    const capProfit = params.expectedProfit ?? params.expectedProfitEth;
+    let minProfitWeth = worstBilledEthSpent + 1n;
+    if (capProfit !== undefined && capProfit > 0n && minProfitWeth > capProfit) {
+      minProfitWeth = capProfit;
+    }
+    if (minProfitWeth > 0n) {
+      const guarded = buildWethProfitGuardCalldata({
+        executeCalldataHex: effectiveCalldataHex,
+        preWethBalance: params.preWethBalance,
+        minProfitWeth,
+      });
+      effectiveCalldataHex = guarded.calldataHex;
+      sweepMode = guarded.mode;
+    }
+  }
+
   const backrunTx: ethers.TransactionLike = {
     to: botvmAddress,
     data: effectiveCalldataHex,
@@ -538,7 +572,9 @@ export async function buildSignedBackrunTx(params: {
   params.evidence?.({
     type: "submission_fee_parameters", submission_id: submissionId,
     profit_mode: profitMode,
-    ...(useCoinbaseTransfer ? { bribe_payment_mode: effectivePaymentMode } : {}),
+    ...(useCoinbaseTransfer || sweepMode === "priority-fee-0x08"
+      ? { bribe_payment_mode: effectivePaymentMode }
+      : {}),
     ...(sweepMode ? { weth_sweep_mode: sweepMode } : {}),
     captured_at_ms: Date.now(), target_block: params.targetBlock ?? null,
     sender: wallet.address, executor: botvmAddress,

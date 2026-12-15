@@ -1,6 +1,7 @@
 import { ethers } from "ethers";
 import {
   buildOptimalWethSweepCalldata,
+  buildWethProfitGuardCalldata,
   canUseFastV3WethSweep,
   minPostRefundGasUnits,
   resolveCoinbaseSweepGasOverhead,
@@ -10,7 +11,7 @@ import {
 } from "../../shared/coinbase-bribe.js";
 import { ADDR } from "../../shared/constants/addresses.js";
 import { prepareGzipJsonRpcFetchInit } from "../../shared/rpc/gzip-json-rpc-provider.js";
-import { computeSubmissionFees } from "../../shared/submission-fees.js";
+import { computeSubmissionFees, selectOptimalWethBribeMode } from "../../shared/submission-fees.js";
 import type { BlockScanObservedHeader } from "../blockscan-observed-header.js";
 import { BlockScanSimRejectCache } from "../blockscan-sim-reject-cache.js";
 import { nextBlockBaseFee } from "../ev-evaluator.js";
@@ -26,7 +27,7 @@ import {
   MIN_PHYSICAL_ARB_GAS_FLOOR,
   runFinalSimWithLowering,
 } from "../simulator/final-sim-lowering.js";
-import { selectParallelSectionProbes } from "../simulator/sim-amount-search.js";
+import { selectParabolicGuidedProbes, type ParabolicAmountSample } from "../simulator/sim-amount-search.js";
 import {
   buildSolverBatchItem,
   buildSolverBatchOwnerCode,
@@ -2095,38 +2096,62 @@ export class VictimOverlayEvaluator {
 
             if (isWethProfit) {
               const grossWeth = sim.grossProfit;
-              const useFast0x12 = canUseFastV3WethSweep(fastV3Sweep, sim.preProfitTokenBalance, grossWeth);
-              const sweepOverhead = resolveCoinbaseSweepGasOverhead(nativeSweep, useFast0x12);
-              const totalGasUsed = sim.gasUsed + sweepOverhead;
-              const baseGasCost = totalGasUsed * nextBaseFee;
-              if (grossWeth <= baseGasCost + this.minNetProfitWei) {
+              const selected = selectOptimalWethBribeMode({
+                rawSwapGasUsed: sim.gasUsed,
+                nextBaseFee,
+                grossProfitWeth: grossWeth,
+                minNetProfitWei: this.minNetProfitWei,
+                walletBalance: effectiveWalletBalance,
+                preWethBalance: sim.preProfitTokenBalance,
+                executeCalldataHex: sim.calldata,
+                nativeSweepSupported: nativeSweep,
+                fastV3SweepSupported: fastV3Sweep,
+                computeBribeWei: (dist) => this.computeCappedBribeWei(dist),
+              });
+              if (!selected) {
                 return { failedOutcome: "net_profit_below_threshold" };
               }
-              const distributable = grossWeth - baseGasCost;
-              const coinbaseBidWei = this.computeCappedBribeWei(distributable);
-              const netProfitWei = grossWeth - baseGasCost - coinbaseBidWei;
-              if (netProfitWei < this.minNetProfitWei) {
-                return { failedOutcome: "net_profit_below_threshold" };
-              }
-              try {
-                computeSubmissionFees({
-                  measuredGasUsed: totalGasUsed,
-                  targetBaseFee: nextBaseFee,
-                  bribeWei: coinbaseBidWei,
-                  walletBalance: effectiveWalletBalance,
-                  basis: "measured-gas",
-                  paymentMode: "coinbase-transfer",
-                  expectedProfitEth: grossWeth,
+              if (selected.bribeMode === "gas-priority-fee") {
+                const guarded = buildWethProfitGuardCalldata({
+                  executeCalldataHex: sim.calldata,
+                  preWethBalance: sim.preProfitTokenBalance!,
+                  minProfitWeth: selected.minGuardProfitWeth!,
                 });
-              } catch {
-                return { failedOutcome: "net_profit_below_threshold" };
+                return {
+                  wave: waveNum,
+                  victimTxHash: tx.hash,
+                  targetBlock,
+                  replacementUuid,
+                  ...bucketWaveMeta,
+                  edgeIds: trial.edgeIds,
+                  amountInWeth: trial.amountInWeth,
+                  profitToken: ADDR.WETH,
+                  expectedGrossProfitRaw: grossWeth,
+                  bribeMode: "gas-priority-fee",
+                  maxPriorityFeePerGas: selected.maxPriorityFeePerGas,
+                  fastV3SweepSupported: fastV3Sweep,
+                  ...(sim.preProfitTokenBalance !== undefined ? { preWethBalance: sim.preProfitTokenBalance } : {}),
+                  sweepMode: guarded.mode,
+                  ...(loweringReceipt
+                    ? { loweredMode: loweringReceipt.mode, loweredSavedGas: loweringReceipt.savedGas }
+                    : {}),
+                  executeCalldataHex: sim.calldata,
+                  sweepCalldataHex: guarded.calldataHex,
+                  expectedGrossProfitWeth: grossWeth,
+                  expectedBaseGasCostWei: selected.baseGasCostWei,
+                  coinbaseBidWei: selected.coinbaseBidWei,
+                  expectedNetProfitWei: selected.expectedNetProfitWei,
+                  gasUsed: selected.totalGasUsed,
+                  nextBaseFeePerGas: nextBaseFee,
+                  evalMs: performance.now() - startedAt,
+                };
               }
               const optimalSweep = buildOptimalWethSweepCalldata({
                 executeCalldataHex: sim.calldata,
                 botvmAddress: compiler.executorAddress,
                 ownerAddress: compiler.ownerAddress,
                 grossProfitWeth: grossWeth,
-                bribeWei: coinbaseBidWei,
+                bribeWei: selected.coinbaseBidWei,
                 preWethBalance: sim.preProfitTokenBalance,
                 nativeSweepSupported: nativeSweep,
                 fastV3SweepSupported: fastV3Sweep,
@@ -2152,10 +2177,10 @@ export class VictimOverlayEvaluator {
                 executeCalldataHex: sim.calldata,
                 sweepCalldataHex: optimalSweep.calldataHex,
                 expectedGrossProfitWeth: grossWeth,
-                expectedBaseGasCostWei: baseGasCost,
-                coinbaseBidWei,
-                expectedNetProfitWei: netProfitWei,
-                gasUsed: totalGasUsed,
+                expectedBaseGasCostWei: selected.baseGasCostWei,
+                coinbaseBidWei: selected.coinbaseBidWei,
+                expectedNetProfitWei: selected.expectedNetProfitWei,
+                gasUsed: selected.totalGasUsed,
                 nextBaseFeePerGas: nextBaseFee,
                 evalMs: performance.now() - startedAt,
               };
@@ -2751,13 +2776,27 @@ export class VictimOverlayEvaluator {
                         ? rawUpper
                         : maxCap;
 
-                  const probeAmountsRaw = selectParallelSectionProbes(
+                  const winnerProfitByAmt = new Map<bigint, bigint>();
+                  for (const w of coarseBatchRes.winners) {
+                    if (w.trial.cycleIndex === bestTrial.cycleIndex) {
+                      const prev = winnerProfitByAmt.get(w.trial.amountInRaw);
+                      if (prev === undefined || w.grossProfitWeth > prev) {
+                        winnerProfitByAmt.set(w.trial.amountInRaw, w.grossProfitWeth);
+                      }
+                    }
+                  }
+                  const parabolicSamples: ParabolicAmountSample[] = cycleRawGrid.map((amt) => ({
+                    amount: amt,
+                    profit: winnerProfitByAmt.get(amt) ?? 0n,
+                  }));
+                  const probeAmountsRaw = selectParabolicGuidedProbes({
                     curLo,
                     curHi,
-                    bestTrial.amountInRaw,
-                    4,
-                    evaluatedSet,
-                  );
+                    curBest: bestTrial.amountInRaw,
+                    count: 4,
+                    evaluated: evaluatedSet,
+                    samples: parabolicSamples,
+                  });
                   const refineTrials: SolverTrial[] = [];
                   for (const amtRaw of probeAmountsRaw) {
                     if (amtRaw <= 0n) continue;
@@ -2859,7 +2898,27 @@ export class VictimOverlayEvaluator {
                 const curLo = pos > 0 ? cycleRawGrid[pos - 1]! : bestTrial.amountInRaw / 3n;
                 const curHi =
                   pos >= 0 && pos + 1 < cycleRawGrid.length ? cycleRawGrid[pos + 1]! : bestTrial.amountInRaw * 3n;
-                const probeAmountsRaw = selectParallelSectionProbes(curLo, curHi, bestTrial.amountInRaw, 4, evaluatedSet);
+                const winnerProfitByAmt = new Map<bigint, bigint>();
+                for (const w of coarseBatchRes.winners) {
+                  if (w.trial.cycleIndex === bestTrial.cycleIndex) {
+                    const prev = winnerProfitByAmt.get(w.trial.amountInRaw);
+                    if (prev === undefined || w.grossProfitWeth > prev) {
+                      winnerProfitByAmt.set(w.trial.amountInRaw, w.grossProfitWeth);
+                    }
+                  }
+                }
+                const parabolicSamples: ParabolicAmountSample[] = cycleRawGrid.map((amt) => ({
+                  amount: amt,
+                  profit: winnerProfitByAmt.get(amt) ?? 0n,
+                }));
+                const probeAmountsRaw = selectParabolicGuidedProbes({
+                  curLo,
+                  curHi,
+                  curBest: bestTrial.amountInRaw,
+                  count: 4,
+                  evaluated: evaluatedSet,
+                  samples: parabolicSamples,
+                });
                 const refineTrials: SolverTrial[] = [];
                 for (const amtRaw of probeAmountsRaw) {
                   const amtWeth = (bestTrial.amountInWeth * amtRaw) / (bestTrial.amountInRaw || 1n);
