@@ -199,15 +199,15 @@ test("loadLiveRunVictimGroups: bundled vs seen mode with real orderflow journal 
         firstTargetBlock: 26634620,
         lastTargetBlock: 26635120,
         startedAtMs: t0,
-        validUntilMs: t0 + 3_600_000,
+        validUntilMs: 0,
       }),
     );
     writeFileSync(join(runDir, "window.json"), JSON.stringify({ activated: true, from: 26634619, to: 26635119 }));
     writeFileSync(
       join(runDir, "events.jsonl"),
       [
-        JSON.stringify({ blockNumber: 26634619, observedAtMs: t0 + 1_000 }),
-        JSON.stringify({ blockNumber: 26634630, observedAtMs: t0 + 130_000 }),
+        JSON.stringify({ block_number: 26634619, observed_at_ms: t0 + 1_000 }),
+        JSON.stringify({ source_block: 26634630, source_head_seen_at_ms: t0 + 130_000 }),
       ].join("\n") + "\n",
     );
 

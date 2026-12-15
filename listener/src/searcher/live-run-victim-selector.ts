@@ -95,6 +95,16 @@ function parseFiniteInt(v: unknown): number | null {
   return null;
 }
 
+function parsePositiveTimestampMs(v: unknown): number | null {
+  const n = parseFiniteInt(v);
+  if (n !== null && n > 0) return n;
+  if (typeof v === "string" && Number.isFinite(Date.parse(v))) {
+    const parsed = Date.parse(v);
+    return parsed > 0 ? parsed : null;
+  }
+  return null;
+}
+
 function extractSafePermitMeta(obj: Record<string, unknown> | null): SafePermitMeta {
   if (!obj) {
     return {
@@ -111,8 +121,8 @@ function extractSafePermitMeta(obj: Record<string, unknown> | null): SafePermitM
     mode: typeof obj.mode === "string" ? obj.mode : null,
     firstTargetBlock: parseFiniteInt(obj.firstTargetBlock),
     lastTargetBlock: parseFiniteInt(obj.lastTargetBlock),
-    startedAtMs: parseFiniteInt(obj.startedAtMs),
-    validUntilMs: parseFiniteInt(obj.validUntilMs),
+    startedAtMs: parsePositiveTimestampMs(obj.startedAtMs),
+    validUntilMs: parsePositiveTimestampMs(obj.validUntilMs),
   };
 }
 
@@ -125,12 +135,16 @@ function parseObservedBlockBoundsFromEvents(eventsRaw: string): { minBlock: numb
     if (!t) continue;
     try {
       const o = JSON.parse(t) as Record<string, unknown>;
-      const blk = parseFiniteInt(o.blockNumber ?? o.sourceBlock ?? o.source_block ?? o.head);
+      const blk = parseFiniteInt(
+        o.blockNumber ?? o.block_number ?? o.sourceBlock ?? o.source_block ?? o.state_block ?? o.head,
+      );
       if (blk !== null && blk > 0) {
         if (minBlock === null || blk < minBlock) minBlock = blk;
         if (maxBlock === null || blk > maxBlock) maxBlock = blk;
       }
-      const ts = parseFiniteInt(o.observedAtMs ?? o.tsMs) ?? (typeof o.ts === "string" && Number.isFinite(Date.parse(o.ts)) ? Date.parse(o.ts) : null);
+      const ts = parsePositiveTimestampMs(
+        o.observedAtMs ?? o.observed_at_ms ?? o.source_head_seen_at_ms ?? o.tsMs ?? o.ts_ms ?? o.ts,
+      );
       if (ts !== null && (maxTsMs === null || ts > maxTsMs)) maxTsMs = ts;
     } catch {
       // ignore malformed event line
@@ -208,16 +222,22 @@ def parse_int(v):
     if isinstance(v, str) and v.strip().isdigit(): return int(v.strip())
     return None
 
-def parse_ts_ms(o):
-    t = parse_int(o.get("observedAtMs") or o.get("tsMs"))
-    if t is not None: return t
-    iso = o.get("ts")
-    if isinstance(iso, str) and iso:
+def parse_pos_ts(v):
+    n = parse_int(v)
+    if n is not None and n > 0: return n
+    if isinstance(v, str) and v:
         try:
-            dt = datetime.datetime.fromisoformat(iso.replace("Z", "+00:00"))
-            return int(dt.timestamp() * 1000)
+            dt = datetime.datetime.fromisoformat(v.replace("Z", "+00:00"))
+            ms = int(dt.timestamp() * 1000)
+            return ms if ms > 0 else None
         except Exception:
             return None
+    return None
+
+def parse_ts_ms(o):
+    for k in ("observedAtMs", "observed_at_ms", "source_head_seen_at_ms", "tsMs", "ts_ms", "ts"):
+        t = parse_pos_ts(o.get(k))
+        if t is not None: return t
     return None
 
 def inspect_one(d):
@@ -243,7 +263,7 @@ def inspect_one(d):
                 if not line: continue
                 try: o = json.loads(line)
                 except Exception: continue
-                b = parse_int(o.get("blockNumber") or o.get("sourceBlock") or o.get("source_block") or o.get("head"))
+                b = parse_int(o.get("blockNumber") or o.get("block_number") or o.get("sourceBlock") or o.get("source_block") or o.get("state_block") or o.get("head"))
                 if b and b > 0:
                     if min_b is None or b < min_b: min_b = b
                     if max_b is None or b > max_b: max_b = b
@@ -264,8 +284,8 @@ def inspect_one(d):
         "permitStatus": perm.get("status") if isinstance(perm.get("status"), str) else None,
         "permitMode": perm.get("mode") if isinstance(perm.get("mode"), str) else None,
         "strategy": req.get("strategy") if isinstance(req.get("strategy"), str) else (perm.get("mode") if isinstance(perm.get("mode"), str) else None),
-        "startedAtMs": parse_int(perm.get("startedAtMs")),
-        "endedAtMs": max_ts if max_ts is not None else parse_int(perm.get("validUntilMs")),
+        "startedAtMs": parse_pos_ts(perm.get("startedAtMs")),
+        "endedAtMs": max_ts if max_ts is not None else parse_pos_ts(perm.get("validUntilMs")),
         "windowActivated": bool(win.get("activated") is True),
         "windowFromBlock": wf,
         "windowToBlock": wt,
