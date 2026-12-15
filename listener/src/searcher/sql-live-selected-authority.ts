@@ -607,7 +607,8 @@ export function createSqlSelectedAuthority(input: {
             : undefined;
           const liveOptimization: LiveCandidateExecutionOptimization = {
             streamlineExactClearApproval: true,
-            ...(!isCredit ? { persistentEnsureAllowance: true, elideEnclosingFlowBoundaryChecks: true } : {}),
+            persistentEnsureAllowance: true,
+            ...(!isCredit ? { elideEnclosingFlowBoundaryChecks: true } : {}),
             ...(foldedStaticCallResults ? { foldedStaticCallResults } : {}),
           };
           const resolvedV4Tuple = v4FallbackNeededEdges.has(sqlEdgeKey) && typeof edge.poolId === "string"

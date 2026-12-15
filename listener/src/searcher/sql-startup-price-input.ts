@@ -131,6 +131,7 @@ export async function prepareSqlSourceStartupInputs(input: {
                 }),
               };
               markets.set(id, { graph, variants: new Map(validEntries.map(e => [e.variant, e.policy])) });
+              templateVariants.set(id, validEntries.map(e => e.variant));
             } catch (error) {
               unavailable.push({ sqlEdgeKey: id, reason: "credit graph nomination unavailable: " + String(error) });
             }

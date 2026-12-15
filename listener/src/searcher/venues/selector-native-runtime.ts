@@ -353,7 +353,7 @@ export function createSelectorNativeRuntime(definition:SelectorNativeExecutionDe
    if(v.when!==undefined&&values.evaluate(v.when,context)!==true)return;
    if(v.signature!==undefined&&v.target!==undefined&&v.static!==true){const fn=cachedFragmentMeta(values.evaluate(v.signature,context));if(fn.selector===definition.selector&&fn.sighash===signature)matches.add(fastLowerAddress(values.evaluate(v.target,context)));}
    if(v.static===true)return;
-   for(const field in v){if(Object.hasOwn(v,field)&&field!=='preflight'&&field!=='quoteOutput'&&field!=='callback'&&field!=='settlement'&&field!=='effects')visit(v[field]);}
+   for(const field in v){if(Object.hasOwn(v,field)&&field!=='preflight'&&field!=='quoteOutput'&&field!=='callback'&&field!=='settlement'&&field!=='effects'&&field!=='math'&&field!=='checks')visit(v[field]);}
   }
   visit(decl.version===1?{call:decl.call}:{steps:decl.steps});
   if(matches.size!==1||!same([...matches][0]!,target))throw new Error('observed execution entry target/signature differs from parameter program');
@@ -387,7 +387,7 @@ export function createSelectorNativeRuntime(definition:SelectorNativeExecutionDe
    return {available:true,amountOut:output,matchesSimulation:output===amountOut};
   }catch{return {available:false};}
  }
- return {key,lineage,actionId,program,values,resources,signed,requirements,environment,step,verify,execution,assertExecutionEntry,
+ return {key,lineage,actionId,program,values,resources,signed,requirements,environment,step,verify,execution,executionOptions:options,assertExecutionEntry,
   requiredReadRounds:(flow?.stepIds.length??0)+(stateAuthority?.stepIds.length??0)+(instanceReads?1:0)+1,simulation,decodeSimulation,ethCall,decodeEthCall,
   dependencies(input:Data):readonly string[]{if(program.dependencies===undefined)return [];const rows=values.evaluate(program.dependencies,environment(input));if(!Array.isArray(rows))throw new Error('execution dependencies must be addresses');return rows.map((row:any)=>fastLowerAddress(row));},
   buildRuntimeLeg:(() => {
@@ -398,7 +398,8 @@ export function createSelectorNativeRuntime(definition:SelectorNativeExecutionDe
       if(input.descriptor&&typeof input.descriptor==='object'&&Object.isFrozen(input.descriptor)&&
           input.settlement===undefined&&(!input.runtimeEvidence||input.runtimeEvidence.length===0)&&!program.runtimeEvidence){
         assertDeclarativeExecutionSource(input.source);
-        const key=`${String(input.route?.routeKey??'')}:${fastLowerAddress(input.executor)}:${input.transactionOrigin?fastLowerAddress(input.transactionOrigin):''}`;
+        const liveKey=input.liveState!==undefined?hash(input.liveState):'';
+        const key=`${String(input.route?.routeKey??'')}:${fastLowerAddress(input.executor)}:${input.transactionOrigin?fastLowerAddress(input.transactionOrigin):''}:${liveKey}`;
         let byKey=memo.get(input.descriptor);
         const hit=byKey?.get(key);
         if(hit&&hit.liveOpt===liveOpt)return hit.leg;

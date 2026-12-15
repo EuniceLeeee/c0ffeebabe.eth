@@ -714,6 +714,23 @@ export function issueCreditExecutionHandle(input: {
 
 /** Synchronous Credit runtime-amount leg compiled from current-source strict
  * route authority and its current-source verified collateral->debt rate. */
+function resolveCreditRouteLiveState(
+  plugin: ReturnType<typeof resolveCreditPlugin>,
+  routeRecord: { readonly descriptor: CompiledInstanceDescriptor; readonly instance: PreparedFamilyInstance },
+): unknown {
+  const pi = routeRecord.instance.pricingInstances[0];
+  if (!pi) return undefined;
+  const proj = (plugin.pricing as { readonly liveStateProjection?: { project(input: unknown): unknown } } | undefined)?.liveStateProjection;
+  if (proj) {
+    return proj.project({
+      descriptor: pi.pricingDescriptor,
+      routes: pi.routes,
+      snapshot: pi.snapshot,
+    });
+  }
+  return pi.snapshot;
+}
+
 export function buildCreditRuntimeAmountLeg(input: {
   readonly family: LoadedFamilyBox;
   readonly route: CreditRouteRuntimeHandle;
@@ -722,7 +739,7 @@ export function buildCreditRuntimeAmountLeg(input: {
   readonly executor: string;
   readonly runtimeEvidence: readonly RuntimeEvidence[];
   readonly actionOwnership: Pick<FamilyCapabilityCatalog, "ownerOfAction">;
-  readonly creditRuntimeRate: { readonly amountIn: bigint; readonly amountOut: bigint };
+  readonly creditRuntimeRate?: { readonly amountIn: bigint; readonly amountOut: bigint };
   readonly settlement?: import("../adapters/runtime-amount-program.js").RuntimeSettlementRequest;
 }): import("../adapters/runtime-amount-program.js").RuntimeAmountLeg | null {
   if (input.settlement !== undefined) return null;
@@ -768,6 +785,7 @@ export function buildCreditRuntimeAmountLeg(input: {
   const builder = resolveCreditRuntimeLegBuilder(plugin);
   if (!builder) return null;
   executionNativeSides(routeRecord.route);
+  const liveState = resolveCreditRouteLiveState(plugin, routeRecord);
   const leg = builder(
     Object.freeze({
       descriptor: routeRecord.descriptor,
@@ -775,10 +793,15 @@ export function buildCreditRuntimeAmountLeg(input: {
       source: freezeSource(input.source),
       executor: input.executor,
       runtimeEvidence: evidence,
-      creditRuntimeRate: Object.freeze({
-        amountIn: input.creditRuntimeRate.amountIn,
-        amountOut: input.creditRuntimeRate.amountOut,
-      }),
+      ...(liveState === undefined ? {} : { liveState }),
+      ...(input.creditRuntimeRate === undefined
+        ? {}
+        : {
+            creditRuntimeRate: Object.freeze({
+              amountIn: input.creditRuntimeRate.amountIn,
+              amountOut: input.creditRuntimeRate.amountOut,
+            }),
+          }),
       ...(caller.transactionOrigin === undefined
         ? {}
         : { transactionOrigin: caller.transactionOrigin }),
@@ -833,6 +856,7 @@ export function buildCreditExecutionFragment(input: {
     const record = resolveCreditExecutionHandle(input.family, input.handle);
     const routeRecord = record.routeRecord;
     const riskRecord = record.riskRecord;
+    const liveState = resolveCreditRouteLiveState(plugin, routeRecord);
     const fragment = plugin.execution.buildFragment({
       descriptor: routeRecord.descriptor,
       route: routeRecord.route,
@@ -841,9 +865,10 @@ export function buildCreditExecutionFragment(input: {
       minAmountOut: record.minAmountOut,
       exactEvidence: riskRecord.evidence,
       executor: record.executor,
+      ...(liveState === undefined ? {} : { liveState }),
       ...(riskRecord.transactionOrigin === undefined ? {} : { transactionOrigin: riskRecord.transactionOrigin }),
       runtimeEvidence: record.runtimeEvidence,
-    });
+    } as any);
     assertFamilyOwnedPlanFragment({
       family: input.family,
       actionOwnership: input.actionOwnership,

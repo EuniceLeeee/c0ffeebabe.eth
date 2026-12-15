@@ -1792,6 +1792,399 @@
           }
         ]
       },
+      "runtimeMath": {
+        "version": 1,
+        "entries": {
+          "aaveRawBorrow": {
+            "model": "aave-v3:runtime-raw-borrow",
+            "version": 1
+          },
+          "aaveApplyCaps": {
+            "model": "aave-v3:runtime-apply-caps",
+            "version": 1
+          }
+        },
+        "models": [
+          {
+            "id": "aave-v3:runtime-raw-borrow",
+            "version": 1,
+            "inputs": [
+              "colAmt",
+              "priceIn",
+              "priceOut",
+              "cfgIn",
+              "colScale",
+              "debtScale",
+              "eModeId",
+              "eModeLtvBps",
+              "debtBps"
+            ],
+            "outputs": [
+              "safeRaw",
+              "inFlags"
+            ],
+            "operations": [
+              {
+                "name": "inShift",
+                "op": "shr",
+                "left": {
+                  "input": "cfgIn"
+                },
+                "right": {
+                  "constant": "56"
+                }
+              },
+              {
+                "name": "inFlags",
+                "op": "and",
+                "left": {
+                  "local": "inShift"
+                },
+                "right": {
+                  "constant": "19"
+                }
+              },
+              {
+                "name": "baseLtv",
+                "op": "and",
+                "left": {
+                  "input": "cfgIn"
+                },
+                "right": {
+                  "constant": "65535"
+                }
+              },
+              {
+                "name": "isBase",
+                "op": "eq",
+                "left": {
+                  "input": "eModeId"
+                },
+                "right": {
+                  "constant": "0"
+                }
+              },
+              {
+                "name": "isEmode",
+                "op": "sub",
+                "left": {
+                  "constant": "1"
+                },
+                "right": {
+                  "local": "isBase"
+                }
+              },
+              {
+                "name": "ltvBasePart",
+                "op": "mul",
+                "left": {
+                  "local": "isBase"
+                },
+                "right": {
+                  "local": "baseLtv"
+                }
+              },
+              {
+                "name": "ltvEmodePart",
+                "op": "mul",
+                "left": {
+                  "local": "isEmode"
+                },
+                "right": {
+                  "input": "eModeLtvBps"
+                }
+              },
+              {
+                "name": "ltvBps",
+                "op": "add",
+                "left": {
+                  "local": "ltvBasePart"
+                },
+                "right": {
+                  "local": "ltvEmodePart"
+                }
+              },
+              {
+                "name": "p1",
+                "op": "mul",
+                "left": {
+                  "input": "colAmt"
+                },
+                "right": {
+                  "input": "priceIn"
+                }
+              },
+              {
+                "name": "p2",
+                "op": "mul",
+                "left": {
+                  "input": "debtScale"
+                },
+                "right": {
+                  "local": "ltvBps"
+                }
+              },
+              {
+                "name": "p3",
+                "op": "mul",
+                "left": {
+                  "local": "p1"
+                },
+                "right": {
+                  "local": "p2"
+                }
+              },
+              {
+                "name": "num",
+                "op": "mul",
+                "left": {
+                  "local": "p3"
+                },
+                "right": {
+                  "input": "debtBps"
+                }
+              },
+              {
+                "name": "d1",
+                "op": "mul",
+                "left": {
+                  "input": "priceOut"
+                },
+                "right": {
+                  "input": "colScale"
+                }
+              },
+              {
+                "name": "den",
+                "op": "mul",
+                "left": {
+                  "local": "d1"
+                },
+                "right": {
+                  "constant": "100000000"
+                }
+              },
+              {
+                "name": "rawMax",
+                "op": "div",
+                "left": {
+                  "local": "num"
+                },
+                "right": {
+                  "local": "den"
+                }
+              },
+              {
+                "name": "cap2",
+                "op": "min",
+                "left": {
+                  "local": "rawMax"
+                },
+                "right": {
+                  "constant": "2"
+                }
+              },
+              {
+                "name": "cap1",
+                "op": "min",
+                "left": {
+                  "local": "rawMax"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "gt1",
+                "op": "sub",
+                "left": {
+                  "local": "cap2"
+                },
+                "right": {
+                  "local": "cap1"
+                }
+              },
+              {
+                "name": "safeRaw",
+                "op": "sub",
+                "left": {
+                  "local": "rawMax"
+                },
+                "right": {
+                  "local": "gt1"
+                }
+              }
+            ]
+          },
+          {
+            "id": "aave-v3:runtime-apply-caps",
+            "version": 1,
+            "inputs": [
+              "safeRaw",
+              "cfgOut",
+              "availCash",
+              "totalDebt",
+              "debtScale"
+            ],
+            "outputs": [
+              "borrowOut",
+              "outFlags"
+            ],
+            "operations": [
+              {
+                "name": "outShift",
+                "op": "shr",
+                "left": {
+                  "input": "cfgOut"
+                },
+                "right": {
+                  "constant": "56"
+                }
+              },
+              {
+                "name": "outFlags",
+                "op": "and",
+                "left": {
+                  "local": "outShift"
+                },
+                "right": {
+                  "constant": "23"
+                }
+              },
+              {
+                "name": "capShift",
+                "op": "shr",
+                "left": {
+                  "input": "cfgOut"
+                },
+                "right": {
+                  "constant": "80"
+                }
+              },
+              {
+                "name": "borrowCapWhole",
+                "op": "and",
+                "left": {
+                  "local": "capShift"
+                },
+                "right": {
+                  "constant": "68719476735"
+                }
+              },
+              {
+                "name": "cappedCash",
+                "op": "min",
+                "left": {
+                  "input": "safeRaw"
+                },
+                "right": {
+                  "input": "availCash"
+                }
+              },
+              {
+                "name": "isUncapped",
+                "op": "eq",
+                "left": {
+                  "local": "borrowCapWhole"
+                },
+                "right": {
+                  "constant": "0"
+                }
+              },
+              {
+                "name": "isCapped",
+                "op": "sub",
+                "left": {
+                  "constant": "1"
+                },
+                "right": {
+                  "local": "isUncapped"
+                }
+              },
+              {
+                "name": "capFull",
+                "op": "mul",
+                "left": {
+                  "local": "borrowCapWhole"
+                },
+                "right": {
+                  "input": "debtScale"
+                }
+              },
+              {
+                "name": "tdPlus1",
+                "op": "add",
+                "left": {
+                  "input": "totalDebt"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "clampedTd",
+                "op": "min",
+                "left": {
+                  "local": "capFull"
+                },
+                "right": {
+                  "local": "tdPlus1"
+                }
+              },
+              {
+                "name": "capRoom",
+                "op": "sub",
+                "left": {
+                  "local": "capFull"
+                },
+                "right": {
+                  "local": "clampedTd"
+                }
+              },
+              {
+                "name": "cappedBoth",
+                "op": "min",
+                "left": {
+                  "local": "cappedCash"
+                },
+                "right": {
+                  "local": "capRoom"
+                }
+              },
+              {
+                "name": "branchUncapped",
+                "op": "mul",
+                "left": {
+                  "local": "isUncapped"
+                },
+                "right": {
+                  "local": "cappedCash"
+                }
+              },
+              {
+                "name": "branchCapped",
+                "op": "mul",
+                "left": {
+                  "local": "isCapped"
+                },
+                "right": {
+                  "local": "cappedBoth"
+                }
+              },
+              {
+                "name": "borrowOut",
+                "op": "add",
+                "left": {
+                  "local": "branchUncapped"
+                },
+                "right": {
+                  "local": "branchCapped"
+                }
+              }
+            ]
+          }
+        ]
+      },
       "execution": {
         "version": 2,
         "settlement": {
@@ -1804,6 +2197,240 @@
         ],
         "requireCanonicalSource": true,
         "steps": [
+          {
+            "id": "readPriceIn",
+            "static": true,
+            "call": {
+              "target": "$descriptor.oracle",
+              "signature": "function getAssetPrice(address) view returns(uint256)",
+              "args": [
+                "$descriptor.tokenIn"
+              ],
+              "save": {
+                "priceIn": 0
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "priceIn"
+                  },
+                  "operator": "gte",
+                  "right": 1
+                }
+              ]
+            }
+          },
+          {
+            "id": "readPriceOut",
+            "static": true,
+            "call": {
+              "target": "$descriptor.oracle",
+              "signature": "function getAssetPrice(address) view returns(uint256)",
+              "args": [
+                "$descriptor.tokenOut"
+              ],
+              "save": {
+                "priceOut": 0
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "priceOut"
+                  },
+                  "operator": "gte",
+                  "right": 1
+                }
+              ]
+            }
+          },
+          {
+            "id": "readCfgIn",
+            "static": true,
+            "call": {
+              "target": "$descriptor.pool",
+              "signature": "function getConfiguration(address) view returns(uint256)",
+              "args": [
+                "$descriptor.tokenIn"
+              ],
+              "save": {
+                "cfgIn": 0
+              }
+            }
+          },
+          {
+            "id": "computeRawBorrow",
+            "math": {
+              "model": "aaveRawBorrow",
+              "inputs": {
+                "colAmt": {
+                  "runtime": "amountIn"
+                },
+                "priceIn": {
+                  "runtime": "priceIn"
+                },
+                "priceOut": {
+                  "runtime": "priceOut"
+                },
+                "cfgIn": {
+                  "runtime": "cfgIn"
+                },
+                "colScale": {
+                  "op": "pow",
+                  "args": [
+                    {
+                      "op": "uint",
+                      "args": [
+                        "10"
+                      ]
+                    },
+                    {
+                      "op": "number",
+                      "args": [
+                        "$descriptor.colDec"
+                      ]
+                    }
+                  ]
+                },
+                "debtScale": {
+                  "op": "pow",
+                  "args": [
+                    {
+                      "op": "uint",
+                      "args": [
+                        "10"
+                      ]
+                    },
+                    {
+                      "op": "number",
+                      "args": [
+                        "$descriptor.debtDec"
+                      ]
+                    }
+                  ]
+                },
+                "eModeId": "$descriptor.eModeId",
+                "eModeLtvBps": "$descriptor.ltvBps",
+                "debtBps": "9990"
+              },
+              "outputs": {
+                "safeRaw": "safeRaw",
+                "inFlags": "inFlags"
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "inFlags"
+                  },
+                  "operator": "eq",
+                  "right": 1
+                },
+                {
+                  "left": {
+                    "runtime": "safeRaw"
+                  },
+                  "operator": "gte",
+                  "right": 1
+                }
+              ]
+            }
+          },
+          {
+            "id": "readCfgOut",
+            "static": true,
+            "call": {
+              "target": "$descriptor.pool",
+              "signature": "function getConfiguration(address) view returns(uint256)",
+              "args": [
+                "$descriptor.tokenOut"
+              ],
+              "save": {
+                "cfgOut": 0
+              }
+            }
+          },
+          {
+            "id": "readCash",
+            "static": true,
+            "call": {
+              "target": "$descriptor.tokenOut",
+              "signature": "function balanceOf(address) view returns(uint256)",
+              "args": [
+                "$descriptor.aTokenOut"
+              ],
+              "save": {
+                "availCash": 0
+              }
+            }
+          },
+          {
+            "id": "readDebt",
+            "static": true,
+            "call": {
+              "target": "$descriptor.vDebtOut",
+              "signature": "function totalSupply() view returns(uint256)",
+              "args": [],
+              "save": {
+                "totalDebt": 0
+              }
+            }
+          },
+          {
+            "id": "computeFinalBorrow",
+            "math": {
+              "model": "aaveApplyCaps",
+              "inputs": {
+                "safeRaw": {
+                  "runtime": "safeRaw"
+                },
+                "cfgOut": {
+                  "runtime": "cfgOut"
+                },
+                "availCash": {
+                  "runtime": "availCash"
+                },
+                "totalDebt": {
+                  "runtime": "totalDebt"
+                },
+                "debtScale": {
+                  "op": "pow",
+                  "args": [
+                    {
+                      "op": "uint",
+                      "args": [
+                        "10"
+                      ]
+                    },
+                    {
+                      "op": "number",
+                      "args": [
+                        "$descriptor.debtDec"
+                      ]
+                    }
+                  ]
+                }
+              },
+              "outputs": {
+                "borrowOut": "borrowOut",
+                "outFlags": "outFlags"
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "outFlags"
+                  },
+                  "operator": "eq",
+                  "right": 5
+                },
+                {
+                  "left": {
+                    "runtime": "borrowOut"
+                  },
+                  "operator": "gte",
+                  "right": 1
+                }
+              ]
+            }
+          },
           {
             "id": "ensureEMode",
             "when": {
@@ -1854,7 +2481,9 @@
               "signature": "function borrow(address,uint256,uint256,uint16,address)",
               "args": [
                 "$route.tokenOut",
-                "$creditQuote.amountOut",
+                {
+                  "runtime": "borrowOut"
+                },
                 {
                   "op": "uint",
                   "args": [
@@ -1880,7 +2509,9 @@
             "kind": "credit",
             "token": "$route.tokenOut",
             "account": "$recipient",
-            "equals": "$creditQuote.amountOut",
+            "equals": {
+              "runtime": "borrowOut"
+            },
             "minimum": "$minAmountOut"
           },
           {
@@ -3735,6 +4366,399 @@
           }
         ]
       },
+      "runtimeMath": {
+        "version": 1,
+        "entries": {
+          "aaveRawBorrow": {
+            "model": "aave-v3:runtime-raw-borrow",
+            "version": 1
+          },
+          "aaveApplyCaps": {
+            "model": "aave-v3:runtime-apply-caps",
+            "version": 1
+          }
+        },
+        "models": [
+          {
+            "id": "aave-v3:runtime-raw-borrow",
+            "version": 1,
+            "inputs": [
+              "colAmt",
+              "priceIn",
+              "priceOut",
+              "cfgIn",
+              "colScale",
+              "debtScale",
+              "eModeId",
+              "eModeLtvBps",
+              "debtBps"
+            ],
+            "outputs": [
+              "safeRaw",
+              "inFlags"
+            ],
+            "operations": [
+              {
+                "name": "inShift",
+                "op": "shr",
+                "left": {
+                  "input": "cfgIn"
+                },
+                "right": {
+                  "constant": "56"
+                }
+              },
+              {
+                "name": "inFlags",
+                "op": "and",
+                "left": {
+                  "local": "inShift"
+                },
+                "right": {
+                  "constant": "19"
+                }
+              },
+              {
+                "name": "baseLtv",
+                "op": "and",
+                "left": {
+                  "input": "cfgIn"
+                },
+                "right": {
+                  "constant": "65535"
+                }
+              },
+              {
+                "name": "isBase",
+                "op": "eq",
+                "left": {
+                  "input": "eModeId"
+                },
+                "right": {
+                  "constant": "0"
+                }
+              },
+              {
+                "name": "isEmode",
+                "op": "sub",
+                "left": {
+                  "constant": "1"
+                },
+                "right": {
+                  "local": "isBase"
+                }
+              },
+              {
+                "name": "ltvBasePart",
+                "op": "mul",
+                "left": {
+                  "local": "isBase"
+                },
+                "right": {
+                  "local": "baseLtv"
+                }
+              },
+              {
+                "name": "ltvEmodePart",
+                "op": "mul",
+                "left": {
+                  "local": "isEmode"
+                },
+                "right": {
+                  "input": "eModeLtvBps"
+                }
+              },
+              {
+                "name": "ltvBps",
+                "op": "add",
+                "left": {
+                  "local": "ltvBasePart"
+                },
+                "right": {
+                  "local": "ltvEmodePart"
+                }
+              },
+              {
+                "name": "p1",
+                "op": "mul",
+                "left": {
+                  "input": "colAmt"
+                },
+                "right": {
+                  "input": "priceIn"
+                }
+              },
+              {
+                "name": "p2",
+                "op": "mul",
+                "left": {
+                  "input": "debtScale"
+                },
+                "right": {
+                  "local": "ltvBps"
+                }
+              },
+              {
+                "name": "p3",
+                "op": "mul",
+                "left": {
+                  "local": "p1"
+                },
+                "right": {
+                  "local": "p2"
+                }
+              },
+              {
+                "name": "num",
+                "op": "mul",
+                "left": {
+                  "local": "p3"
+                },
+                "right": {
+                  "input": "debtBps"
+                }
+              },
+              {
+                "name": "d1",
+                "op": "mul",
+                "left": {
+                  "input": "priceOut"
+                },
+                "right": {
+                  "input": "colScale"
+                }
+              },
+              {
+                "name": "den",
+                "op": "mul",
+                "left": {
+                  "local": "d1"
+                },
+                "right": {
+                  "constant": "100000000"
+                }
+              },
+              {
+                "name": "rawMax",
+                "op": "div",
+                "left": {
+                  "local": "num"
+                },
+                "right": {
+                  "local": "den"
+                }
+              },
+              {
+                "name": "cap2",
+                "op": "min",
+                "left": {
+                  "local": "rawMax"
+                },
+                "right": {
+                  "constant": "2"
+                }
+              },
+              {
+                "name": "cap1",
+                "op": "min",
+                "left": {
+                  "local": "rawMax"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "gt1",
+                "op": "sub",
+                "left": {
+                  "local": "cap2"
+                },
+                "right": {
+                  "local": "cap1"
+                }
+              },
+              {
+                "name": "safeRaw",
+                "op": "sub",
+                "left": {
+                  "local": "rawMax"
+                },
+                "right": {
+                  "local": "gt1"
+                }
+              }
+            ]
+          },
+          {
+            "id": "aave-v3:runtime-apply-caps",
+            "version": 1,
+            "inputs": [
+              "safeRaw",
+              "cfgOut",
+              "availCash",
+              "totalDebt",
+              "debtScale"
+            ],
+            "outputs": [
+              "borrowOut",
+              "outFlags"
+            ],
+            "operations": [
+              {
+                "name": "outShift",
+                "op": "shr",
+                "left": {
+                  "input": "cfgOut"
+                },
+                "right": {
+                  "constant": "56"
+                }
+              },
+              {
+                "name": "outFlags",
+                "op": "and",
+                "left": {
+                  "local": "outShift"
+                },
+                "right": {
+                  "constant": "23"
+                }
+              },
+              {
+                "name": "capShift",
+                "op": "shr",
+                "left": {
+                  "input": "cfgOut"
+                },
+                "right": {
+                  "constant": "80"
+                }
+              },
+              {
+                "name": "borrowCapWhole",
+                "op": "and",
+                "left": {
+                  "local": "capShift"
+                },
+                "right": {
+                  "constant": "68719476735"
+                }
+              },
+              {
+                "name": "cappedCash",
+                "op": "min",
+                "left": {
+                  "input": "safeRaw"
+                },
+                "right": {
+                  "input": "availCash"
+                }
+              },
+              {
+                "name": "isUncapped",
+                "op": "eq",
+                "left": {
+                  "local": "borrowCapWhole"
+                },
+                "right": {
+                  "constant": "0"
+                }
+              },
+              {
+                "name": "isCapped",
+                "op": "sub",
+                "left": {
+                  "constant": "1"
+                },
+                "right": {
+                  "local": "isUncapped"
+                }
+              },
+              {
+                "name": "capFull",
+                "op": "mul",
+                "left": {
+                  "local": "borrowCapWhole"
+                },
+                "right": {
+                  "input": "debtScale"
+                }
+              },
+              {
+                "name": "tdPlus1",
+                "op": "add",
+                "left": {
+                  "input": "totalDebt"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "clampedTd",
+                "op": "min",
+                "left": {
+                  "local": "capFull"
+                },
+                "right": {
+                  "local": "tdPlus1"
+                }
+              },
+              {
+                "name": "capRoom",
+                "op": "sub",
+                "left": {
+                  "local": "capFull"
+                },
+                "right": {
+                  "local": "clampedTd"
+                }
+              },
+              {
+                "name": "cappedBoth",
+                "op": "min",
+                "left": {
+                  "local": "cappedCash"
+                },
+                "right": {
+                  "local": "capRoom"
+                }
+              },
+              {
+                "name": "branchUncapped",
+                "op": "mul",
+                "left": {
+                  "local": "isUncapped"
+                },
+                "right": {
+                  "local": "cappedCash"
+                }
+              },
+              {
+                "name": "branchCapped",
+                "op": "mul",
+                "left": {
+                  "local": "isCapped"
+                },
+                "right": {
+                  "local": "cappedBoth"
+                }
+              },
+              {
+                "name": "borrowOut",
+                "op": "add",
+                "left": {
+                  "local": "branchUncapped"
+                },
+                "right": {
+                  "local": "branchCapped"
+                }
+              }
+            ]
+          }
+        ]
+      },
       "execution": {
         "version": 2,
         "settlement": {
@@ -3747,6 +4771,240 @@
         ],
         "requireCanonicalSource": true,
         "steps": [
+          {
+            "id": "readPriceIn",
+            "static": true,
+            "call": {
+              "target": "$descriptor.oracle",
+              "signature": "function getAssetPrice(address) view returns(uint256)",
+              "args": [
+                "$descriptor.tokenIn"
+              ],
+              "save": {
+                "priceIn": 0
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "priceIn"
+                  },
+                  "operator": "gte",
+                  "right": 1
+                }
+              ]
+            }
+          },
+          {
+            "id": "readPriceOut",
+            "static": true,
+            "call": {
+              "target": "$descriptor.oracle",
+              "signature": "function getAssetPrice(address) view returns(uint256)",
+              "args": [
+                "$descriptor.tokenOut"
+              ],
+              "save": {
+                "priceOut": 0
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "priceOut"
+                  },
+                  "operator": "gte",
+                  "right": 1
+                }
+              ]
+            }
+          },
+          {
+            "id": "readCfgIn",
+            "static": true,
+            "call": {
+              "target": "$descriptor.pool",
+              "signature": "function getConfiguration(address) view returns(uint256)",
+              "args": [
+                "$descriptor.tokenIn"
+              ],
+              "save": {
+                "cfgIn": 0
+              }
+            }
+          },
+          {
+            "id": "computeRawBorrow",
+            "math": {
+              "model": "aaveRawBorrow",
+              "inputs": {
+                "colAmt": {
+                  "runtime": "amountIn"
+                },
+                "priceIn": {
+                  "runtime": "priceIn"
+                },
+                "priceOut": {
+                  "runtime": "priceOut"
+                },
+                "cfgIn": {
+                  "runtime": "cfgIn"
+                },
+                "colScale": {
+                  "op": "pow",
+                  "args": [
+                    {
+                      "op": "uint",
+                      "args": [
+                        "10"
+                      ]
+                    },
+                    {
+                      "op": "number",
+                      "args": [
+                        "$descriptor.colDec"
+                      ]
+                    }
+                  ]
+                },
+                "debtScale": {
+                  "op": "pow",
+                  "args": [
+                    {
+                      "op": "uint",
+                      "args": [
+                        "10"
+                      ]
+                    },
+                    {
+                      "op": "number",
+                      "args": [
+                        "$descriptor.debtDec"
+                      ]
+                    }
+                  ]
+                },
+                "eModeId": "$descriptor.eModeId",
+                "eModeLtvBps": "$descriptor.ltvBps",
+                "debtBps": "9990"
+              },
+              "outputs": {
+                "safeRaw": "safeRaw",
+                "inFlags": "inFlags"
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "inFlags"
+                  },
+                  "operator": "eq",
+                  "right": 1
+                },
+                {
+                  "left": {
+                    "runtime": "safeRaw"
+                  },
+                  "operator": "gte",
+                  "right": 1
+                }
+              ]
+            }
+          },
+          {
+            "id": "readCfgOut",
+            "static": true,
+            "call": {
+              "target": "$descriptor.pool",
+              "signature": "function getConfiguration(address) view returns(uint256)",
+              "args": [
+                "$descriptor.tokenOut"
+              ],
+              "save": {
+                "cfgOut": 0
+              }
+            }
+          },
+          {
+            "id": "readCash",
+            "static": true,
+            "call": {
+              "target": "$descriptor.tokenOut",
+              "signature": "function balanceOf(address) view returns(uint256)",
+              "args": [
+                "$descriptor.aTokenOut"
+              ],
+              "save": {
+                "availCash": 0
+              }
+            }
+          },
+          {
+            "id": "readDebt",
+            "static": true,
+            "call": {
+              "target": "$descriptor.vDebtOut",
+              "signature": "function totalSupply() view returns(uint256)",
+              "args": [],
+              "save": {
+                "totalDebt": 0
+              }
+            }
+          },
+          {
+            "id": "computeFinalBorrow",
+            "math": {
+              "model": "aaveApplyCaps",
+              "inputs": {
+                "safeRaw": {
+                  "runtime": "safeRaw"
+                },
+                "cfgOut": {
+                  "runtime": "cfgOut"
+                },
+                "availCash": {
+                  "runtime": "availCash"
+                },
+                "totalDebt": {
+                  "runtime": "totalDebt"
+                },
+                "debtScale": {
+                  "op": "pow",
+                  "args": [
+                    {
+                      "op": "uint",
+                      "args": [
+                        "10"
+                      ]
+                    },
+                    {
+                      "op": "number",
+                      "args": [
+                        "$descriptor.debtDec"
+                      ]
+                    }
+                  ]
+                }
+              },
+              "outputs": {
+                "borrowOut": "borrowOut",
+                "outFlags": "outFlags"
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "outFlags"
+                  },
+                  "operator": "eq",
+                  "right": 5
+                },
+                {
+                  "left": {
+                    "runtime": "borrowOut"
+                  },
+                  "operator": "gte",
+                  "right": 1
+                }
+              ]
+            }
+          },
           {
             "id": "ensureEMode",
             "when": {
@@ -3797,7 +5055,9 @@
               "signature": "function borrow(address,uint256,uint256,uint16,address)",
               "args": [
                 "$route.tokenOut",
-                "$creditQuote.amountOut",
+                {
+                  "runtime": "borrowOut"
+                },
                 {
                   "op": "uint",
                   "args": [
@@ -3823,7 +5083,9 @@
             "kind": "credit",
             "token": "$route.tokenOut",
             "account": "$recipient",
-            "equals": "$creditQuote.amountOut",
+            "equals": {
+              "runtime": "borrowOut"
+            },
             "minimum": "$minAmountOut"
           },
           {
@@ -5678,6 +6940,399 @@
           }
         ]
       },
+      "runtimeMath": {
+        "version": 1,
+        "entries": {
+          "aaveRawBorrow": {
+            "model": "aave-v3:runtime-raw-borrow",
+            "version": 1
+          },
+          "aaveApplyCaps": {
+            "model": "aave-v3:runtime-apply-caps",
+            "version": 1
+          }
+        },
+        "models": [
+          {
+            "id": "aave-v3:runtime-raw-borrow",
+            "version": 1,
+            "inputs": [
+              "colAmt",
+              "priceIn",
+              "priceOut",
+              "cfgIn",
+              "colScale",
+              "debtScale",
+              "eModeId",
+              "eModeLtvBps",
+              "debtBps"
+            ],
+            "outputs": [
+              "safeRaw",
+              "inFlags"
+            ],
+            "operations": [
+              {
+                "name": "inShift",
+                "op": "shr",
+                "left": {
+                  "input": "cfgIn"
+                },
+                "right": {
+                  "constant": "56"
+                }
+              },
+              {
+                "name": "inFlags",
+                "op": "and",
+                "left": {
+                  "local": "inShift"
+                },
+                "right": {
+                  "constant": "19"
+                }
+              },
+              {
+                "name": "baseLtv",
+                "op": "and",
+                "left": {
+                  "input": "cfgIn"
+                },
+                "right": {
+                  "constant": "65535"
+                }
+              },
+              {
+                "name": "isBase",
+                "op": "eq",
+                "left": {
+                  "input": "eModeId"
+                },
+                "right": {
+                  "constant": "0"
+                }
+              },
+              {
+                "name": "isEmode",
+                "op": "sub",
+                "left": {
+                  "constant": "1"
+                },
+                "right": {
+                  "local": "isBase"
+                }
+              },
+              {
+                "name": "ltvBasePart",
+                "op": "mul",
+                "left": {
+                  "local": "isBase"
+                },
+                "right": {
+                  "local": "baseLtv"
+                }
+              },
+              {
+                "name": "ltvEmodePart",
+                "op": "mul",
+                "left": {
+                  "local": "isEmode"
+                },
+                "right": {
+                  "input": "eModeLtvBps"
+                }
+              },
+              {
+                "name": "ltvBps",
+                "op": "add",
+                "left": {
+                  "local": "ltvBasePart"
+                },
+                "right": {
+                  "local": "ltvEmodePart"
+                }
+              },
+              {
+                "name": "p1",
+                "op": "mul",
+                "left": {
+                  "input": "colAmt"
+                },
+                "right": {
+                  "input": "priceIn"
+                }
+              },
+              {
+                "name": "p2",
+                "op": "mul",
+                "left": {
+                  "input": "debtScale"
+                },
+                "right": {
+                  "local": "ltvBps"
+                }
+              },
+              {
+                "name": "p3",
+                "op": "mul",
+                "left": {
+                  "local": "p1"
+                },
+                "right": {
+                  "local": "p2"
+                }
+              },
+              {
+                "name": "num",
+                "op": "mul",
+                "left": {
+                  "local": "p3"
+                },
+                "right": {
+                  "input": "debtBps"
+                }
+              },
+              {
+                "name": "d1",
+                "op": "mul",
+                "left": {
+                  "input": "priceOut"
+                },
+                "right": {
+                  "input": "colScale"
+                }
+              },
+              {
+                "name": "den",
+                "op": "mul",
+                "left": {
+                  "local": "d1"
+                },
+                "right": {
+                  "constant": "100000000"
+                }
+              },
+              {
+                "name": "rawMax",
+                "op": "div",
+                "left": {
+                  "local": "num"
+                },
+                "right": {
+                  "local": "den"
+                }
+              },
+              {
+                "name": "cap2",
+                "op": "min",
+                "left": {
+                  "local": "rawMax"
+                },
+                "right": {
+                  "constant": "2"
+                }
+              },
+              {
+                "name": "cap1",
+                "op": "min",
+                "left": {
+                  "local": "rawMax"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "gt1",
+                "op": "sub",
+                "left": {
+                  "local": "cap2"
+                },
+                "right": {
+                  "local": "cap1"
+                }
+              },
+              {
+                "name": "safeRaw",
+                "op": "sub",
+                "left": {
+                  "local": "rawMax"
+                },
+                "right": {
+                  "local": "gt1"
+                }
+              }
+            ]
+          },
+          {
+            "id": "aave-v3:runtime-apply-caps",
+            "version": 1,
+            "inputs": [
+              "safeRaw",
+              "cfgOut",
+              "availCash",
+              "totalDebt",
+              "debtScale"
+            ],
+            "outputs": [
+              "borrowOut",
+              "outFlags"
+            ],
+            "operations": [
+              {
+                "name": "outShift",
+                "op": "shr",
+                "left": {
+                  "input": "cfgOut"
+                },
+                "right": {
+                  "constant": "56"
+                }
+              },
+              {
+                "name": "outFlags",
+                "op": "and",
+                "left": {
+                  "local": "outShift"
+                },
+                "right": {
+                  "constant": "23"
+                }
+              },
+              {
+                "name": "capShift",
+                "op": "shr",
+                "left": {
+                  "input": "cfgOut"
+                },
+                "right": {
+                  "constant": "80"
+                }
+              },
+              {
+                "name": "borrowCapWhole",
+                "op": "and",
+                "left": {
+                  "local": "capShift"
+                },
+                "right": {
+                  "constant": "68719476735"
+                }
+              },
+              {
+                "name": "cappedCash",
+                "op": "min",
+                "left": {
+                  "input": "safeRaw"
+                },
+                "right": {
+                  "input": "availCash"
+                }
+              },
+              {
+                "name": "isUncapped",
+                "op": "eq",
+                "left": {
+                  "local": "borrowCapWhole"
+                },
+                "right": {
+                  "constant": "0"
+                }
+              },
+              {
+                "name": "isCapped",
+                "op": "sub",
+                "left": {
+                  "constant": "1"
+                },
+                "right": {
+                  "local": "isUncapped"
+                }
+              },
+              {
+                "name": "capFull",
+                "op": "mul",
+                "left": {
+                  "local": "borrowCapWhole"
+                },
+                "right": {
+                  "input": "debtScale"
+                }
+              },
+              {
+                "name": "tdPlus1",
+                "op": "add",
+                "left": {
+                  "input": "totalDebt"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "clampedTd",
+                "op": "min",
+                "left": {
+                  "local": "capFull"
+                },
+                "right": {
+                  "local": "tdPlus1"
+                }
+              },
+              {
+                "name": "capRoom",
+                "op": "sub",
+                "left": {
+                  "local": "capFull"
+                },
+                "right": {
+                  "local": "clampedTd"
+                }
+              },
+              {
+                "name": "cappedBoth",
+                "op": "min",
+                "left": {
+                  "local": "cappedCash"
+                },
+                "right": {
+                  "local": "capRoom"
+                }
+              },
+              {
+                "name": "branchUncapped",
+                "op": "mul",
+                "left": {
+                  "local": "isUncapped"
+                },
+                "right": {
+                  "local": "cappedCash"
+                }
+              },
+              {
+                "name": "branchCapped",
+                "op": "mul",
+                "left": {
+                  "local": "isCapped"
+                },
+                "right": {
+                  "local": "cappedBoth"
+                }
+              },
+              {
+                "name": "borrowOut",
+                "op": "add",
+                "left": {
+                  "local": "branchUncapped"
+                },
+                "right": {
+                  "local": "branchCapped"
+                }
+              }
+            ]
+          }
+        ]
+      },
       "execution": {
         "version": 2,
         "settlement": {
@@ -5690,6 +7345,240 @@
         ],
         "requireCanonicalSource": true,
         "steps": [
+          {
+            "id": "readPriceIn",
+            "static": true,
+            "call": {
+              "target": "$descriptor.oracle",
+              "signature": "function getAssetPrice(address) view returns(uint256)",
+              "args": [
+                "$descriptor.tokenIn"
+              ],
+              "save": {
+                "priceIn": 0
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "priceIn"
+                  },
+                  "operator": "gte",
+                  "right": 1
+                }
+              ]
+            }
+          },
+          {
+            "id": "readPriceOut",
+            "static": true,
+            "call": {
+              "target": "$descriptor.oracle",
+              "signature": "function getAssetPrice(address) view returns(uint256)",
+              "args": [
+                "$descriptor.tokenOut"
+              ],
+              "save": {
+                "priceOut": 0
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "priceOut"
+                  },
+                  "operator": "gte",
+                  "right": 1
+                }
+              ]
+            }
+          },
+          {
+            "id": "readCfgIn",
+            "static": true,
+            "call": {
+              "target": "$descriptor.pool",
+              "signature": "function getConfiguration(address) view returns(uint256)",
+              "args": [
+                "$descriptor.tokenIn"
+              ],
+              "save": {
+                "cfgIn": 0
+              }
+            }
+          },
+          {
+            "id": "computeRawBorrow",
+            "math": {
+              "model": "aaveRawBorrow",
+              "inputs": {
+                "colAmt": {
+                  "runtime": "amountIn"
+                },
+                "priceIn": {
+                  "runtime": "priceIn"
+                },
+                "priceOut": {
+                  "runtime": "priceOut"
+                },
+                "cfgIn": {
+                  "runtime": "cfgIn"
+                },
+                "colScale": {
+                  "op": "pow",
+                  "args": [
+                    {
+                      "op": "uint",
+                      "args": [
+                        "10"
+                      ]
+                    },
+                    {
+                      "op": "number",
+                      "args": [
+                        "$descriptor.colDec"
+                      ]
+                    }
+                  ]
+                },
+                "debtScale": {
+                  "op": "pow",
+                  "args": [
+                    {
+                      "op": "uint",
+                      "args": [
+                        "10"
+                      ]
+                    },
+                    {
+                      "op": "number",
+                      "args": [
+                        "$descriptor.debtDec"
+                      ]
+                    }
+                  ]
+                },
+                "eModeId": "$descriptor.eModeId",
+                "eModeLtvBps": "$descriptor.ltvBps",
+                "debtBps": "9990"
+              },
+              "outputs": {
+                "safeRaw": "safeRaw",
+                "inFlags": "inFlags"
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "inFlags"
+                  },
+                  "operator": "eq",
+                  "right": 1
+                },
+                {
+                  "left": {
+                    "runtime": "safeRaw"
+                  },
+                  "operator": "gte",
+                  "right": 1
+                }
+              ]
+            }
+          },
+          {
+            "id": "readCfgOut",
+            "static": true,
+            "call": {
+              "target": "$descriptor.pool",
+              "signature": "function getConfiguration(address) view returns(uint256)",
+              "args": [
+                "$descriptor.tokenOut"
+              ],
+              "save": {
+                "cfgOut": 0
+              }
+            }
+          },
+          {
+            "id": "readCash",
+            "static": true,
+            "call": {
+              "target": "$descriptor.tokenOut",
+              "signature": "function balanceOf(address) view returns(uint256)",
+              "args": [
+                "$descriptor.aTokenOut"
+              ],
+              "save": {
+                "availCash": 0
+              }
+            }
+          },
+          {
+            "id": "readDebt",
+            "static": true,
+            "call": {
+              "target": "$descriptor.vDebtOut",
+              "signature": "function totalSupply() view returns(uint256)",
+              "args": [],
+              "save": {
+                "totalDebt": 0
+              }
+            }
+          },
+          {
+            "id": "computeFinalBorrow",
+            "math": {
+              "model": "aaveApplyCaps",
+              "inputs": {
+                "safeRaw": {
+                  "runtime": "safeRaw"
+                },
+                "cfgOut": {
+                  "runtime": "cfgOut"
+                },
+                "availCash": {
+                  "runtime": "availCash"
+                },
+                "totalDebt": {
+                  "runtime": "totalDebt"
+                },
+                "debtScale": {
+                  "op": "pow",
+                  "args": [
+                    {
+                      "op": "uint",
+                      "args": [
+                        "10"
+                      ]
+                    },
+                    {
+                      "op": "number",
+                      "args": [
+                        "$descriptor.debtDec"
+                      ]
+                    }
+                  ]
+                }
+              },
+              "outputs": {
+                "borrowOut": "borrowOut",
+                "outFlags": "outFlags"
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "outFlags"
+                  },
+                  "operator": "eq",
+                  "right": 5
+                },
+                {
+                  "left": {
+                    "runtime": "borrowOut"
+                  },
+                  "operator": "gte",
+                  "right": 1
+                }
+              ]
+            }
+          },
           {
             "id": "ensureEMode",
             "when": {
@@ -5740,7 +7629,9 @@
               "signature": "function borrow(address,uint256,uint256,uint16,address)",
               "args": [
                 "$route.tokenOut",
-                "$creditQuote.amountOut",
+                {
+                  "runtime": "borrowOut"
+                },
                 {
                   "op": "uint",
                   "args": [
@@ -5766,7 +7657,9 @@
             "kind": "credit",
             "token": "$route.tokenOut",
             "account": "$recipient",
-            "equals": "$creditQuote.amountOut",
+            "equals": {
+              "runtime": "borrowOut"
+            },
             "minimum": "$minAmountOut"
           },
           {
@@ -7621,6 +9514,399 @@
           }
         ]
       },
+      "runtimeMath": {
+        "version": 1,
+        "entries": {
+          "aaveRawBorrow": {
+            "model": "aave-v3:runtime-raw-borrow",
+            "version": 1
+          },
+          "aaveApplyCaps": {
+            "model": "aave-v3:runtime-apply-caps",
+            "version": 1
+          }
+        },
+        "models": [
+          {
+            "id": "aave-v3:runtime-raw-borrow",
+            "version": 1,
+            "inputs": [
+              "colAmt",
+              "priceIn",
+              "priceOut",
+              "cfgIn",
+              "colScale",
+              "debtScale",
+              "eModeId",
+              "eModeLtvBps",
+              "debtBps"
+            ],
+            "outputs": [
+              "safeRaw",
+              "inFlags"
+            ],
+            "operations": [
+              {
+                "name": "inShift",
+                "op": "shr",
+                "left": {
+                  "input": "cfgIn"
+                },
+                "right": {
+                  "constant": "56"
+                }
+              },
+              {
+                "name": "inFlags",
+                "op": "and",
+                "left": {
+                  "local": "inShift"
+                },
+                "right": {
+                  "constant": "19"
+                }
+              },
+              {
+                "name": "baseLtv",
+                "op": "and",
+                "left": {
+                  "input": "cfgIn"
+                },
+                "right": {
+                  "constant": "65535"
+                }
+              },
+              {
+                "name": "isBase",
+                "op": "eq",
+                "left": {
+                  "input": "eModeId"
+                },
+                "right": {
+                  "constant": "0"
+                }
+              },
+              {
+                "name": "isEmode",
+                "op": "sub",
+                "left": {
+                  "constant": "1"
+                },
+                "right": {
+                  "local": "isBase"
+                }
+              },
+              {
+                "name": "ltvBasePart",
+                "op": "mul",
+                "left": {
+                  "local": "isBase"
+                },
+                "right": {
+                  "local": "baseLtv"
+                }
+              },
+              {
+                "name": "ltvEmodePart",
+                "op": "mul",
+                "left": {
+                  "local": "isEmode"
+                },
+                "right": {
+                  "input": "eModeLtvBps"
+                }
+              },
+              {
+                "name": "ltvBps",
+                "op": "add",
+                "left": {
+                  "local": "ltvBasePart"
+                },
+                "right": {
+                  "local": "ltvEmodePart"
+                }
+              },
+              {
+                "name": "p1",
+                "op": "mul",
+                "left": {
+                  "input": "colAmt"
+                },
+                "right": {
+                  "input": "priceIn"
+                }
+              },
+              {
+                "name": "p2",
+                "op": "mul",
+                "left": {
+                  "input": "debtScale"
+                },
+                "right": {
+                  "local": "ltvBps"
+                }
+              },
+              {
+                "name": "p3",
+                "op": "mul",
+                "left": {
+                  "local": "p1"
+                },
+                "right": {
+                  "local": "p2"
+                }
+              },
+              {
+                "name": "num",
+                "op": "mul",
+                "left": {
+                  "local": "p3"
+                },
+                "right": {
+                  "input": "debtBps"
+                }
+              },
+              {
+                "name": "d1",
+                "op": "mul",
+                "left": {
+                  "input": "priceOut"
+                },
+                "right": {
+                  "input": "colScale"
+                }
+              },
+              {
+                "name": "den",
+                "op": "mul",
+                "left": {
+                  "local": "d1"
+                },
+                "right": {
+                  "constant": "100000000"
+                }
+              },
+              {
+                "name": "rawMax",
+                "op": "div",
+                "left": {
+                  "local": "num"
+                },
+                "right": {
+                  "local": "den"
+                }
+              },
+              {
+                "name": "cap2",
+                "op": "min",
+                "left": {
+                  "local": "rawMax"
+                },
+                "right": {
+                  "constant": "2"
+                }
+              },
+              {
+                "name": "cap1",
+                "op": "min",
+                "left": {
+                  "local": "rawMax"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "gt1",
+                "op": "sub",
+                "left": {
+                  "local": "cap2"
+                },
+                "right": {
+                  "local": "cap1"
+                }
+              },
+              {
+                "name": "safeRaw",
+                "op": "sub",
+                "left": {
+                  "local": "rawMax"
+                },
+                "right": {
+                  "local": "gt1"
+                }
+              }
+            ]
+          },
+          {
+            "id": "aave-v3:runtime-apply-caps",
+            "version": 1,
+            "inputs": [
+              "safeRaw",
+              "cfgOut",
+              "availCash",
+              "totalDebt",
+              "debtScale"
+            ],
+            "outputs": [
+              "borrowOut",
+              "outFlags"
+            ],
+            "operations": [
+              {
+                "name": "outShift",
+                "op": "shr",
+                "left": {
+                  "input": "cfgOut"
+                },
+                "right": {
+                  "constant": "56"
+                }
+              },
+              {
+                "name": "outFlags",
+                "op": "and",
+                "left": {
+                  "local": "outShift"
+                },
+                "right": {
+                  "constant": "23"
+                }
+              },
+              {
+                "name": "capShift",
+                "op": "shr",
+                "left": {
+                  "input": "cfgOut"
+                },
+                "right": {
+                  "constant": "80"
+                }
+              },
+              {
+                "name": "borrowCapWhole",
+                "op": "and",
+                "left": {
+                  "local": "capShift"
+                },
+                "right": {
+                  "constant": "68719476735"
+                }
+              },
+              {
+                "name": "cappedCash",
+                "op": "min",
+                "left": {
+                  "input": "safeRaw"
+                },
+                "right": {
+                  "input": "availCash"
+                }
+              },
+              {
+                "name": "isUncapped",
+                "op": "eq",
+                "left": {
+                  "local": "borrowCapWhole"
+                },
+                "right": {
+                  "constant": "0"
+                }
+              },
+              {
+                "name": "isCapped",
+                "op": "sub",
+                "left": {
+                  "constant": "1"
+                },
+                "right": {
+                  "local": "isUncapped"
+                }
+              },
+              {
+                "name": "capFull",
+                "op": "mul",
+                "left": {
+                  "local": "borrowCapWhole"
+                },
+                "right": {
+                  "input": "debtScale"
+                }
+              },
+              {
+                "name": "tdPlus1",
+                "op": "add",
+                "left": {
+                  "input": "totalDebt"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "clampedTd",
+                "op": "min",
+                "left": {
+                  "local": "capFull"
+                },
+                "right": {
+                  "local": "tdPlus1"
+                }
+              },
+              {
+                "name": "capRoom",
+                "op": "sub",
+                "left": {
+                  "local": "capFull"
+                },
+                "right": {
+                  "local": "clampedTd"
+                }
+              },
+              {
+                "name": "cappedBoth",
+                "op": "min",
+                "left": {
+                  "local": "cappedCash"
+                },
+                "right": {
+                  "local": "capRoom"
+                }
+              },
+              {
+                "name": "branchUncapped",
+                "op": "mul",
+                "left": {
+                  "local": "isUncapped"
+                },
+                "right": {
+                  "local": "cappedCash"
+                }
+              },
+              {
+                "name": "branchCapped",
+                "op": "mul",
+                "left": {
+                  "local": "isCapped"
+                },
+                "right": {
+                  "local": "cappedBoth"
+                }
+              },
+              {
+                "name": "borrowOut",
+                "op": "add",
+                "left": {
+                  "local": "branchUncapped"
+                },
+                "right": {
+                  "local": "branchCapped"
+                }
+              }
+            ]
+          }
+        ]
+      },
       "execution": {
         "version": 2,
         "settlement": {
@@ -7633,6 +9919,240 @@
         ],
         "requireCanonicalSource": true,
         "steps": [
+          {
+            "id": "readPriceIn",
+            "static": true,
+            "call": {
+              "target": "$descriptor.oracle",
+              "signature": "function getAssetPrice(address) view returns(uint256)",
+              "args": [
+                "$descriptor.tokenIn"
+              ],
+              "save": {
+                "priceIn": 0
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "priceIn"
+                  },
+                  "operator": "gte",
+                  "right": 1
+                }
+              ]
+            }
+          },
+          {
+            "id": "readPriceOut",
+            "static": true,
+            "call": {
+              "target": "$descriptor.oracle",
+              "signature": "function getAssetPrice(address) view returns(uint256)",
+              "args": [
+                "$descriptor.tokenOut"
+              ],
+              "save": {
+                "priceOut": 0
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "priceOut"
+                  },
+                  "operator": "gte",
+                  "right": 1
+                }
+              ]
+            }
+          },
+          {
+            "id": "readCfgIn",
+            "static": true,
+            "call": {
+              "target": "$descriptor.pool",
+              "signature": "function getConfiguration(address) view returns(uint256)",
+              "args": [
+                "$descriptor.tokenIn"
+              ],
+              "save": {
+                "cfgIn": 0
+              }
+            }
+          },
+          {
+            "id": "computeRawBorrow",
+            "math": {
+              "model": "aaveRawBorrow",
+              "inputs": {
+                "colAmt": {
+                  "runtime": "amountIn"
+                },
+                "priceIn": {
+                  "runtime": "priceIn"
+                },
+                "priceOut": {
+                  "runtime": "priceOut"
+                },
+                "cfgIn": {
+                  "runtime": "cfgIn"
+                },
+                "colScale": {
+                  "op": "pow",
+                  "args": [
+                    {
+                      "op": "uint",
+                      "args": [
+                        "10"
+                      ]
+                    },
+                    {
+                      "op": "number",
+                      "args": [
+                        "$descriptor.colDec"
+                      ]
+                    }
+                  ]
+                },
+                "debtScale": {
+                  "op": "pow",
+                  "args": [
+                    {
+                      "op": "uint",
+                      "args": [
+                        "10"
+                      ]
+                    },
+                    {
+                      "op": "number",
+                      "args": [
+                        "$descriptor.debtDec"
+                      ]
+                    }
+                  ]
+                },
+                "eModeId": "$descriptor.eModeId",
+                "eModeLtvBps": "$descriptor.ltvBps",
+                "debtBps": "9990"
+              },
+              "outputs": {
+                "safeRaw": "safeRaw",
+                "inFlags": "inFlags"
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "inFlags"
+                  },
+                  "operator": "eq",
+                  "right": 1
+                },
+                {
+                  "left": {
+                    "runtime": "safeRaw"
+                  },
+                  "operator": "gte",
+                  "right": 1
+                }
+              ]
+            }
+          },
+          {
+            "id": "readCfgOut",
+            "static": true,
+            "call": {
+              "target": "$descriptor.pool",
+              "signature": "function getConfiguration(address) view returns(uint256)",
+              "args": [
+                "$descriptor.tokenOut"
+              ],
+              "save": {
+                "cfgOut": 0
+              }
+            }
+          },
+          {
+            "id": "readCash",
+            "static": true,
+            "call": {
+              "target": "$descriptor.tokenOut",
+              "signature": "function balanceOf(address) view returns(uint256)",
+              "args": [
+                "$descriptor.aTokenOut"
+              ],
+              "save": {
+                "availCash": 0
+              }
+            }
+          },
+          {
+            "id": "readDebt",
+            "static": true,
+            "call": {
+              "target": "$descriptor.vDebtOut",
+              "signature": "function totalSupply() view returns(uint256)",
+              "args": [],
+              "save": {
+                "totalDebt": 0
+              }
+            }
+          },
+          {
+            "id": "computeFinalBorrow",
+            "math": {
+              "model": "aaveApplyCaps",
+              "inputs": {
+                "safeRaw": {
+                  "runtime": "safeRaw"
+                },
+                "cfgOut": {
+                  "runtime": "cfgOut"
+                },
+                "availCash": {
+                  "runtime": "availCash"
+                },
+                "totalDebt": {
+                  "runtime": "totalDebt"
+                },
+                "debtScale": {
+                  "op": "pow",
+                  "args": [
+                    {
+                      "op": "uint",
+                      "args": [
+                        "10"
+                      ]
+                    },
+                    {
+                      "op": "number",
+                      "args": [
+                        "$descriptor.debtDec"
+                      ]
+                    }
+                  ]
+                }
+              },
+              "outputs": {
+                "borrowOut": "borrowOut",
+                "outFlags": "outFlags"
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "outFlags"
+                  },
+                  "operator": "eq",
+                  "right": 5
+                },
+                {
+                  "left": {
+                    "runtime": "borrowOut"
+                  },
+                  "operator": "gte",
+                  "right": 1
+                }
+              ]
+            }
+          },
           {
             "id": "ensureEMode",
             "when": {
@@ -7683,7 +10203,9 @@
               "signature": "function borrow(address,uint256,uint256,uint16,address)",
               "args": [
                 "$route.tokenOut",
-                "$creditQuote.amountOut",
+                {
+                  "runtime": "borrowOut"
+                },
                 {
                   "op": "uint",
                   "args": [
@@ -7709,7 +10231,9 @@
             "kind": "credit",
             "token": "$route.tokenOut",
             "account": "$recipient",
-            "equals": "$creditQuote.amountOut",
+            "equals": {
+              "runtime": "borrowOut"
+            },
             "minimum": "$minAmountOut"
           },
           {
@@ -9564,6 +12088,399 @@
           }
         ]
       },
+      "runtimeMath": {
+        "version": 1,
+        "entries": {
+          "aaveRawBorrow": {
+            "model": "aave-v3:runtime-raw-borrow",
+            "version": 1
+          },
+          "aaveApplyCaps": {
+            "model": "aave-v3:runtime-apply-caps",
+            "version": 1
+          }
+        },
+        "models": [
+          {
+            "id": "aave-v3:runtime-raw-borrow",
+            "version": 1,
+            "inputs": [
+              "colAmt",
+              "priceIn",
+              "priceOut",
+              "cfgIn",
+              "colScale",
+              "debtScale",
+              "eModeId",
+              "eModeLtvBps",
+              "debtBps"
+            ],
+            "outputs": [
+              "safeRaw",
+              "inFlags"
+            ],
+            "operations": [
+              {
+                "name": "inShift",
+                "op": "shr",
+                "left": {
+                  "input": "cfgIn"
+                },
+                "right": {
+                  "constant": "56"
+                }
+              },
+              {
+                "name": "inFlags",
+                "op": "and",
+                "left": {
+                  "local": "inShift"
+                },
+                "right": {
+                  "constant": "19"
+                }
+              },
+              {
+                "name": "baseLtv",
+                "op": "and",
+                "left": {
+                  "input": "cfgIn"
+                },
+                "right": {
+                  "constant": "65535"
+                }
+              },
+              {
+                "name": "isBase",
+                "op": "eq",
+                "left": {
+                  "input": "eModeId"
+                },
+                "right": {
+                  "constant": "0"
+                }
+              },
+              {
+                "name": "isEmode",
+                "op": "sub",
+                "left": {
+                  "constant": "1"
+                },
+                "right": {
+                  "local": "isBase"
+                }
+              },
+              {
+                "name": "ltvBasePart",
+                "op": "mul",
+                "left": {
+                  "local": "isBase"
+                },
+                "right": {
+                  "local": "baseLtv"
+                }
+              },
+              {
+                "name": "ltvEmodePart",
+                "op": "mul",
+                "left": {
+                  "local": "isEmode"
+                },
+                "right": {
+                  "input": "eModeLtvBps"
+                }
+              },
+              {
+                "name": "ltvBps",
+                "op": "add",
+                "left": {
+                  "local": "ltvBasePart"
+                },
+                "right": {
+                  "local": "ltvEmodePart"
+                }
+              },
+              {
+                "name": "p1",
+                "op": "mul",
+                "left": {
+                  "input": "colAmt"
+                },
+                "right": {
+                  "input": "priceIn"
+                }
+              },
+              {
+                "name": "p2",
+                "op": "mul",
+                "left": {
+                  "input": "debtScale"
+                },
+                "right": {
+                  "local": "ltvBps"
+                }
+              },
+              {
+                "name": "p3",
+                "op": "mul",
+                "left": {
+                  "local": "p1"
+                },
+                "right": {
+                  "local": "p2"
+                }
+              },
+              {
+                "name": "num",
+                "op": "mul",
+                "left": {
+                  "local": "p3"
+                },
+                "right": {
+                  "input": "debtBps"
+                }
+              },
+              {
+                "name": "d1",
+                "op": "mul",
+                "left": {
+                  "input": "priceOut"
+                },
+                "right": {
+                  "input": "colScale"
+                }
+              },
+              {
+                "name": "den",
+                "op": "mul",
+                "left": {
+                  "local": "d1"
+                },
+                "right": {
+                  "constant": "100000000"
+                }
+              },
+              {
+                "name": "rawMax",
+                "op": "div",
+                "left": {
+                  "local": "num"
+                },
+                "right": {
+                  "local": "den"
+                }
+              },
+              {
+                "name": "cap2",
+                "op": "min",
+                "left": {
+                  "local": "rawMax"
+                },
+                "right": {
+                  "constant": "2"
+                }
+              },
+              {
+                "name": "cap1",
+                "op": "min",
+                "left": {
+                  "local": "rawMax"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "gt1",
+                "op": "sub",
+                "left": {
+                  "local": "cap2"
+                },
+                "right": {
+                  "local": "cap1"
+                }
+              },
+              {
+                "name": "safeRaw",
+                "op": "sub",
+                "left": {
+                  "local": "rawMax"
+                },
+                "right": {
+                  "local": "gt1"
+                }
+              }
+            ]
+          },
+          {
+            "id": "aave-v3:runtime-apply-caps",
+            "version": 1,
+            "inputs": [
+              "safeRaw",
+              "cfgOut",
+              "availCash",
+              "totalDebt",
+              "debtScale"
+            ],
+            "outputs": [
+              "borrowOut",
+              "outFlags"
+            ],
+            "operations": [
+              {
+                "name": "outShift",
+                "op": "shr",
+                "left": {
+                  "input": "cfgOut"
+                },
+                "right": {
+                  "constant": "56"
+                }
+              },
+              {
+                "name": "outFlags",
+                "op": "and",
+                "left": {
+                  "local": "outShift"
+                },
+                "right": {
+                  "constant": "23"
+                }
+              },
+              {
+                "name": "capShift",
+                "op": "shr",
+                "left": {
+                  "input": "cfgOut"
+                },
+                "right": {
+                  "constant": "80"
+                }
+              },
+              {
+                "name": "borrowCapWhole",
+                "op": "and",
+                "left": {
+                  "local": "capShift"
+                },
+                "right": {
+                  "constant": "68719476735"
+                }
+              },
+              {
+                "name": "cappedCash",
+                "op": "min",
+                "left": {
+                  "input": "safeRaw"
+                },
+                "right": {
+                  "input": "availCash"
+                }
+              },
+              {
+                "name": "isUncapped",
+                "op": "eq",
+                "left": {
+                  "local": "borrowCapWhole"
+                },
+                "right": {
+                  "constant": "0"
+                }
+              },
+              {
+                "name": "isCapped",
+                "op": "sub",
+                "left": {
+                  "constant": "1"
+                },
+                "right": {
+                  "local": "isUncapped"
+                }
+              },
+              {
+                "name": "capFull",
+                "op": "mul",
+                "left": {
+                  "local": "borrowCapWhole"
+                },
+                "right": {
+                  "input": "debtScale"
+                }
+              },
+              {
+                "name": "tdPlus1",
+                "op": "add",
+                "left": {
+                  "input": "totalDebt"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "clampedTd",
+                "op": "min",
+                "left": {
+                  "local": "capFull"
+                },
+                "right": {
+                  "local": "tdPlus1"
+                }
+              },
+              {
+                "name": "capRoom",
+                "op": "sub",
+                "left": {
+                  "local": "capFull"
+                },
+                "right": {
+                  "local": "clampedTd"
+                }
+              },
+              {
+                "name": "cappedBoth",
+                "op": "min",
+                "left": {
+                  "local": "cappedCash"
+                },
+                "right": {
+                  "local": "capRoom"
+                }
+              },
+              {
+                "name": "branchUncapped",
+                "op": "mul",
+                "left": {
+                  "local": "isUncapped"
+                },
+                "right": {
+                  "local": "cappedCash"
+                }
+              },
+              {
+                "name": "branchCapped",
+                "op": "mul",
+                "left": {
+                  "local": "isCapped"
+                },
+                "right": {
+                  "local": "cappedBoth"
+                }
+              },
+              {
+                "name": "borrowOut",
+                "op": "add",
+                "left": {
+                  "local": "branchUncapped"
+                },
+                "right": {
+                  "local": "branchCapped"
+                }
+              }
+            ]
+          }
+        ]
+      },
       "execution": {
         "version": 2,
         "settlement": {
@@ -9576,6 +12493,240 @@
         ],
         "requireCanonicalSource": true,
         "steps": [
+          {
+            "id": "readPriceIn",
+            "static": true,
+            "call": {
+              "target": "$descriptor.oracle",
+              "signature": "function getAssetPrice(address) view returns(uint256)",
+              "args": [
+                "$descriptor.tokenIn"
+              ],
+              "save": {
+                "priceIn": 0
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "priceIn"
+                  },
+                  "operator": "gte",
+                  "right": 1
+                }
+              ]
+            }
+          },
+          {
+            "id": "readPriceOut",
+            "static": true,
+            "call": {
+              "target": "$descriptor.oracle",
+              "signature": "function getAssetPrice(address) view returns(uint256)",
+              "args": [
+                "$descriptor.tokenOut"
+              ],
+              "save": {
+                "priceOut": 0
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "priceOut"
+                  },
+                  "operator": "gte",
+                  "right": 1
+                }
+              ]
+            }
+          },
+          {
+            "id": "readCfgIn",
+            "static": true,
+            "call": {
+              "target": "$descriptor.pool",
+              "signature": "function getConfiguration(address) view returns(uint256)",
+              "args": [
+                "$descriptor.tokenIn"
+              ],
+              "save": {
+                "cfgIn": 0
+              }
+            }
+          },
+          {
+            "id": "computeRawBorrow",
+            "math": {
+              "model": "aaveRawBorrow",
+              "inputs": {
+                "colAmt": {
+                  "runtime": "amountIn"
+                },
+                "priceIn": {
+                  "runtime": "priceIn"
+                },
+                "priceOut": {
+                  "runtime": "priceOut"
+                },
+                "cfgIn": {
+                  "runtime": "cfgIn"
+                },
+                "colScale": {
+                  "op": "pow",
+                  "args": [
+                    {
+                      "op": "uint",
+                      "args": [
+                        "10"
+                      ]
+                    },
+                    {
+                      "op": "number",
+                      "args": [
+                        "$descriptor.colDec"
+                      ]
+                    }
+                  ]
+                },
+                "debtScale": {
+                  "op": "pow",
+                  "args": [
+                    {
+                      "op": "uint",
+                      "args": [
+                        "10"
+                      ]
+                    },
+                    {
+                      "op": "number",
+                      "args": [
+                        "$descriptor.debtDec"
+                      ]
+                    }
+                  ]
+                },
+                "eModeId": "$descriptor.eModeId",
+                "eModeLtvBps": "$descriptor.ltvBps",
+                "debtBps": "9990"
+              },
+              "outputs": {
+                "safeRaw": "safeRaw",
+                "inFlags": "inFlags"
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "inFlags"
+                  },
+                  "operator": "eq",
+                  "right": 1
+                },
+                {
+                  "left": {
+                    "runtime": "safeRaw"
+                  },
+                  "operator": "gte",
+                  "right": 1
+                }
+              ]
+            }
+          },
+          {
+            "id": "readCfgOut",
+            "static": true,
+            "call": {
+              "target": "$descriptor.pool",
+              "signature": "function getConfiguration(address) view returns(uint256)",
+              "args": [
+                "$descriptor.tokenOut"
+              ],
+              "save": {
+                "cfgOut": 0
+              }
+            }
+          },
+          {
+            "id": "readCash",
+            "static": true,
+            "call": {
+              "target": "$descriptor.tokenOut",
+              "signature": "function balanceOf(address) view returns(uint256)",
+              "args": [
+                "$descriptor.aTokenOut"
+              ],
+              "save": {
+                "availCash": 0
+              }
+            }
+          },
+          {
+            "id": "readDebt",
+            "static": true,
+            "call": {
+              "target": "$descriptor.vDebtOut",
+              "signature": "function totalSupply() view returns(uint256)",
+              "args": [],
+              "save": {
+                "totalDebt": 0
+              }
+            }
+          },
+          {
+            "id": "computeFinalBorrow",
+            "math": {
+              "model": "aaveApplyCaps",
+              "inputs": {
+                "safeRaw": {
+                  "runtime": "safeRaw"
+                },
+                "cfgOut": {
+                  "runtime": "cfgOut"
+                },
+                "availCash": {
+                  "runtime": "availCash"
+                },
+                "totalDebt": {
+                  "runtime": "totalDebt"
+                },
+                "debtScale": {
+                  "op": "pow",
+                  "args": [
+                    {
+                      "op": "uint",
+                      "args": [
+                        "10"
+                      ]
+                    },
+                    {
+                      "op": "number",
+                      "args": [
+                        "$descriptor.debtDec"
+                      ]
+                    }
+                  ]
+                }
+              },
+              "outputs": {
+                "borrowOut": "borrowOut",
+                "outFlags": "outFlags"
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "outFlags"
+                  },
+                  "operator": "eq",
+                  "right": 5
+                },
+                {
+                  "left": {
+                    "runtime": "borrowOut"
+                  },
+                  "operator": "gte",
+                  "right": 1
+                }
+              ]
+            }
+          },
           {
             "id": "ensureEMode",
             "when": {
@@ -9626,7 +12777,9 @@
               "signature": "function borrow(address,uint256,uint256,uint16,address)",
               "args": [
                 "$route.tokenOut",
-                "$creditQuote.amountOut",
+                {
+                  "runtime": "borrowOut"
+                },
                 {
                   "op": "uint",
                   "args": [
@@ -9652,7 +12805,9 @@
             "kind": "credit",
             "token": "$route.tokenOut",
             "account": "$recipient",
-            "equals": "$creditQuote.amountOut",
+            "equals": {
+              "runtime": "borrowOut"
+            },
             "minimum": "$minAmountOut"
           },
           {
@@ -11507,6 +14662,399 @@
           }
         ]
       },
+      "runtimeMath": {
+        "version": 1,
+        "entries": {
+          "aaveRawBorrow": {
+            "model": "aave-v3:runtime-raw-borrow",
+            "version": 1
+          },
+          "aaveApplyCaps": {
+            "model": "aave-v3:runtime-apply-caps",
+            "version": 1
+          }
+        },
+        "models": [
+          {
+            "id": "aave-v3:runtime-raw-borrow",
+            "version": 1,
+            "inputs": [
+              "colAmt",
+              "priceIn",
+              "priceOut",
+              "cfgIn",
+              "colScale",
+              "debtScale",
+              "eModeId",
+              "eModeLtvBps",
+              "debtBps"
+            ],
+            "outputs": [
+              "safeRaw",
+              "inFlags"
+            ],
+            "operations": [
+              {
+                "name": "inShift",
+                "op": "shr",
+                "left": {
+                  "input": "cfgIn"
+                },
+                "right": {
+                  "constant": "56"
+                }
+              },
+              {
+                "name": "inFlags",
+                "op": "and",
+                "left": {
+                  "local": "inShift"
+                },
+                "right": {
+                  "constant": "19"
+                }
+              },
+              {
+                "name": "baseLtv",
+                "op": "and",
+                "left": {
+                  "input": "cfgIn"
+                },
+                "right": {
+                  "constant": "65535"
+                }
+              },
+              {
+                "name": "isBase",
+                "op": "eq",
+                "left": {
+                  "input": "eModeId"
+                },
+                "right": {
+                  "constant": "0"
+                }
+              },
+              {
+                "name": "isEmode",
+                "op": "sub",
+                "left": {
+                  "constant": "1"
+                },
+                "right": {
+                  "local": "isBase"
+                }
+              },
+              {
+                "name": "ltvBasePart",
+                "op": "mul",
+                "left": {
+                  "local": "isBase"
+                },
+                "right": {
+                  "local": "baseLtv"
+                }
+              },
+              {
+                "name": "ltvEmodePart",
+                "op": "mul",
+                "left": {
+                  "local": "isEmode"
+                },
+                "right": {
+                  "input": "eModeLtvBps"
+                }
+              },
+              {
+                "name": "ltvBps",
+                "op": "add",
+                "left": {
+                  "local": "ltvBasePart"
+                },
+                "right": {
+                  "local": "ltvEmodePart"
+                }
+              },
+              {
+                "name": "p1",
+                "op": "mul",
+                "left": {
+                  "input": "colAmt"
+                },
+                "right": {
+                  "input": "priceIn"
+                }
+              },
+              {
+                "name": "p2",
+                "op": "mul",
+                "left": {
+                  "input": "debtScale"
+                },
+                "right": {
+                  "local": "ltvBps"
+                }
+              },
+              {
+                "name": "p3",
+                "op": "mul",
+                "left": {
+                  "local": "p1"
+                },
+                "right": {
+                  "local": "p2"
+                }
+              },
+              {
+                "name": "num",
+                "op": "mul",
+                "left": {
+                  "local": "p3"
+                },
+                "right": {
+                  "input": "debtBps"
+                }
+              },
+              {
+                "name": "d1",
+                "op": "mul",
+                "left": {
+                  "input": "priceOut"
+                },
+                "right": {
+                  "input": "colScale"
+                }
+              },
+              {
+                "name": "den",
+                "op": "mul",
+                "left": {
+                  "local": "d1"
+                },
+                "right": {
+                  "constant": "100000000"
+                }
+              },
+              {
+                "name": "rawMax",
+                "op": "div",
+                "left": {
+                  "local": "num"
+                },
+                "right": {
+                  "local": "den"
+                }
+              },
+              {
+                "name": "cap2",
+                "op": "min",
+                "left": {
+                  "local": "rawMax"
+                },
+                "right": {
+                  "constant": "2"
+                }
+              },
+              {
+                "name": "cap1",
+                "op": "min",
+                "left": {
+                  "local": "rawMax"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "gt1",
+                "op": "sub",
+                "left": {
+                  "local": "cap2"
+                },
+                "right": {
+                  "local": "cap1"
+                }
+              },
+              {
+                "name": "safeRaw",
+                "op": "sub",
+                "left": {
+                  "local": "rawMax"
+                },
+                "right": {
+                  "local": "gt1"
+                }
+              }
+            ]
+          },
+          {
+            "id": "aave-v3:runtime-apply-caps",
+            "version": 1,
+            "inputs": [
+              "safeRaw",
+              "cfgOut",
+              "availCash",
+              "totalDebt",
+              "debtScale"
+            ],
+            "outputs": [
+              "borrowOut",
+              "outFlags"
+            ],
+            "operations": [
+              {
+                "name": "outShift",
+                "op": "shr",
+                "left": {
+                  "input": "cfgOut"
+                },
+                "right": {
+                  "constant": "56"
+                }
+              },
+              {
+                "name": "outFlags",
+                "op": "and",
+                "left": {
+                  "local": "outShift"
+                },
+                "right": {
+                  "constant": "23"
+                }
+              },
+              {
+                "name": "capShift",
+                "op": "shr",
+                "left": {
+                  "input": "cfgOut"
+                },
+                "right": {
+                  "constant": "80"
+                }
+              },
+              {
+                "name": "borrowCapWhole",
+                "op": "and",
+                "left": {
+                  "local": "capShift"
+                },
+                "right": {
+                  "constant": "68719476735"
+                }
+              },
+              {
+                "name": "cappedCash",
+                "op": "min",
+                "left": {
+                  "input": "safeRaw"
+                },
+                "right": {
+                  "input": "availCash"
+                }
+              },
+              {
+                "name": "isUncapped",
+                "op": "eq",
+                "left": {
+                  "local": "borrowCapWhole"
+                },
+                "right": {
+                  "constant": "0"
+                }
+              },
+              {
+                "name": "isCapped",
+                "op": "sub",
+                "left": {
+                  "constant": "1"
+                },
+                "right": {
+                  "local": "isUncapped"
+                }
+              },
+              {
+                "name": "capFull",
+                "op": "mul",
+                "left": {
+                  "local": "borrowCapWhole"
+                },
+                "right": {
+                  "input": "debtScale"
+                }
+              },
+              {
+                "name": "tdPlus1",
+                "op": "add",
+                "left": {
+                  "input": "totalDebt"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "clampedTd",
+                "op": "min",
+                "left": {
+                  "local": "capFull"
+                },
+                "right": {
+                  "local": "tdPlus1"
+                }
+              },
+              {
+                "name": "capRoom",
+                "op": "sub",
+                "left": {
+                  "local": "capFull"
+                },
+                "right": {
+                  "local": "clampedTd"
+                }
+              },
+              {
+                "name": "cappedBoth",
+                "op": "min",
+                "left": {
+                  "local": "cappedCash"
+                },
+                "right": {
+                  "local": "capRoom"
+                }
+              },
+              {
+                "name": "branchUncapped",
+                "op": "mul",
+                "left": {
+                  "local": "isUncapped"
+                },
+                "right": {
+                  "local": "cappedCash"
+                }
+              },
+              {
+                "name": "branchCapped",
+                "op": "mul",
+                "left": {
+                  "local": "isCapped"
+                },
+                "right": {
+                  "local": "cappedBoth"
+                }
+              },
+              {
+                "name": "borrowOut",
+                "op": "add",
+                "left": {
+                  "local": "branchUncapped"
+                },
+                "right": {
+                  "local": "branchCapped"
+                }
+              }
+            ]
+          }
+        ]
+      },
       "execution": {
         "version": 2,
         "settlement": {
@@ -11519,6 +15067,240 @@
         ],
         "requireCanonicalSource": true,
         "steps": [
+          {
+            "id": "readPriceIn",
+            "static": true,
+            "call": {
+              "target": "$descriptor.oracle",
+              "signature": "function getAssetPrice(address) view returns(uint256)",
+              "args": [
+                "$descriptor.tokenIn"
+              ],
+              "save": {
+                "priceIn": 0
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "priceIn"
+                  },
+                  "operator": "gte",
+                  "right": 1
+                }
+              ]
+            }
+          },
+          {
+            "id": "readPriceOut",
+            "static": true,
+            "call": {
+              "target": "$descriptor.oracle",
+              "signature": "function getAssetPrice(address) view returns(uint256)",
+              "args": [
+                "$descriptor.tokenOut"
+              ],
+              "save": {
+                "priceOut": 0
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "priceOut"
+                  },
+                  "operator": "gte",
+                  "right": 1
+                }
+              ]
+            }
+          },
+          {
+            "id": "readCfgIn",
+            "static": true,
+            "call": {
+              "target": "$descriptor.pool",
+              "signature": "function getConfiguration(address) view returns(uint256)",
+              "args": [
+                "$descriptor.tokenIn"
+              ],
+              "save": {
+                "cfgIn": 0
+              }
+            }
+          },
+          {
+            "id": "computeRawBorrow",
+            "math": {
+              "model": "aaveRawBorrow",
+              "inputs": {
+                "colAmt": {
+                  "runtime": "amountIn"
+                },
+                "priceIn": {
+                  "runtime": "priceIn"
+                },
+                "priceOut": {
+                  "runtime": "priceOut"
+                },
+                "cfgIn": {
+                  "runtime": "cfgIn"
+                },
+                "colScale": {
+                  "op": "pow",
+                  "args": [
+                    {
+                      "op": "uint",
+                      "args": [
+                        "10"
+                      ]
+                    },
+                    {
+                      "op": "number",
+                      "args": [
+                        "$descriptor.colDec"
+                      ]
+                    }
+                  ]
+                },
+                "debtScale": {
+                  "op": "pow",
+                  "args": [
+                    {
+                      "op": "uint",
+                      "args": [
+                        "10"
+                      ]
+                    },
+                    {
+                      "op": "number",
+                      "args": [
+                        "$descriptor.debtDec"
+                      ]
+                    }
+                  ]
+                },
+                "eModeId": "$descriptor.eModeId",
+                "eModeLtvBps": "$descriptor.ltvBps",
+                "debtBps": "9990"
+              },
+              "outputs": {
+                "safeRaw": "safeRaw",
+                "inFlags": "inFlags"
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "inFlags"
+                  },
+                  "operator": "eq",
+                  "right": 1
+                },
+                {
+                  "left": {
+                    "runtime": "safeRaw"
+                  },
+                  "operator": "gte",
+                  "right": 1
+                }
+              ]
+            }
+          },
+          {
+            "id": "readCfgOut",
+            "static": true,
+            "call": {
+              "target": "$descriptor.pool",
+              "signature": "function getConfiguration(address) view returns(uint256)",
+              "args": [
+                "$descriptor.tokenOut"
+              ],
+              "save": {
+                "cfgOut": 0
+              }
+            }
+          },
+          {
+            "id": "readCash",
+            "static": true,
+            "call": {
+              "target": "$descriptor.tokenOut",
+              "signature": "function balanceOf(address) view returns(uint256)",
+              "args": [
+                "$descriptor.aTokenOut"
+              ],
+              "save": {
+                "availCash": 0
+              }
+            }
+          },
+          {
+            "id": "readDebt",
+            "static": true,
+            "call": {
+              "target": "$descriptor.vDebtOut",
+              "signature": "function totalSupply() view returns(uint256)",
+              "args": [],
+              "save": {
+                "totalDebt": 0
+              }
+            }
+          },
+          {
+            "id": "computeFinalBorrow",
+            "math": {
+              "model": "aaveApplyCaps",
+              "inputs": {
+                "safeRaw": {
+                  "runtime": "safeRaw"
+                },
+                "cfgOut": {
+                  "runtime": "cfgOut"
+                },
+                "availCash": {
+                  "runtime": "availCash"
+                },
+                "totalDebt": {
+                  "runtime": "totalDebt"
+                },
+                "debtScale": {
+                  "op": "pow",
+                  "args": [
+                    {
+                      "op": "uint",
+                      "args": [
+                        "10"
+                      ]
+                    },
+                    {
+                      "op": "number",
+                      "args": [
+                        "$descriptor.debtDec"
+                      ]
+                    }
+                  ]
+                }
+              },
+              "outputs": {
+                "borrowOut": "borrowOut",
+                "outFlags": "outFlags"
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "outFlags"
+                  },
+                  "operator": "eq",
+                  "right": 5
+                },
+                {
+                  "left": {
+                    "runtime": "borrowOut"
+                  },
+                  "operator": "gte",
+                  "right": 1
+                }
+              ]
+            }
+          },
           {
             "id": "ensureEMode",
             "when": {
@@ -11569,7 +15351,9 @@
               "signature": "function borrow(address,uint256,uint256,uint16,address)",
               "args": [
                 "$route.tokenOut",
-                "$creditQuote.amountOut",
+                {
+                  "runtime": "borrowOut"
+                },
                 {
                   "op": "uint",
                   "args": [
@@ -11595,7 +15379,9 @@
             "kind": "credit",
             "token": "$route.tokenOut",
             "account": "$recipient",
-            "equals": "$creditQuote.amountOut",
+            "equals": {
+              "runtime": "borrowOut"
+            },
             "minimum": "$minAmountOut"
           },
           {
@@ -13450,6 +17236,399 @@
           }
         ]
       },
+      "runtimeMath": {
+        "version": 1,
+        "entries": {
+          "aaveRawBorrow": {
+            "model": "aave-v3:runtime-raw-borrow",
+            "version": 1
+          },
+          "aaveApplyCaps": {
+            "model": "aave-v3:runtime-apply-caps",
+            "version": 1
+          }
+        },
+        "models": [
+          {
+            "id": "aave-v3:runtime-raw-borrow",
+            "version": 1,
+            "inputs": [
+              "colAmt",
+              "priceIn",
+              "priceOut",
+              "cfgIn",
+              "colScale",
+              "debtScale",
+              "eModeId",
+              "eModeLtvBps",
+              "debtBps"
+            ],
+            "outputs": [
+              "safeRaw",
+              "inFlags"
+            ],
+            "operations": [
+              {
+                "name": "inShift",
+                "op": "shr",
+                "left": {
+                  "input": "cfgIn"
+                },
+                "right": {
+                  "constant": "56"
+                }
+              },
+              {
+                "name": "inFlags",
+                "op": "and",
+                "left": {
+                  "local": "inShift"
+                },
+                "right": {
+                  "constant": "19"
+                }
+              },
+              {
+                "name": "baseLtv",
+                "op": "and",
+                "left": {
+                  "input": "cfgIn"
+                },
+                "right": {
+                  "constant": "65535"
+                }
+              },
+              {
+                "name": "isBase",
+                "op": "eq",
+                "left": {
+                  "input": "eModeId"
+                },
+                "right": {
+                  "constant": "0"
+                }
+              },
+              {
+                "name": "isEmode",
+                "op": "sub",
+                "left": {
+                  "constant": "1"
+                },
+                "right": {
+                  "local": "isBase"
+                }
+              },
+              {
+                "name": "ltvBasePart",
+                "op": "mul",
+                "left": {
+                  "local": "isBase"
+                },
+                "right": {
+                  "local": "baseLtv"
+                }
+              },
+              {
+                "name": "ltvEmodePart",
+                "op": "mul",
+                "left": {
+                  "local": "isEmode"
+                },
+                "right": {
+                  "input": "eModeLtvBps"
+                }
+              },
+              {
+                "name": "ltvBps",
+                "op": "add",
+                "left": {
+                  "local": "ltvBasePart"
+                },
+                "right": {
+                  "local": "ltvEmodePart"
+                }
+              },
+              {
+                "name": "p1",
+                "op": "mul",
+                "left": {
+                  "input": "colAmt"
+                },
+                "right": {
+                  "input": "priceIn"
+                }
+              },
+              {
+                "name": "p2",
+                "op": "mul",
+                "left": {
+                  "input": "debtScale"
+                },
+                "right": {
+                  "local": "ltvBps"
+                }
+              },
+              {
+                "name": "p3",
+                "op": "mul",
+                "left": {
+                  "local": "p1"
+                },
+                "right": {
+                  "local": "p2"
+                }
+              },
+              {
+                "name": "num",
+                "op": "mul",
+                "left": {
+                  "local": "p3"
+                },
+                "right": {
+                  "input": "debtBps"
+                }
+              },
+              {
+                "name": "d1",
+                "op": "mul",
+                "left": {
+                  "input": "priceOut"
+                },
+                "right": {
+                  "input": "colScale"
+                }
+              },
+              {
+                "name": "den",
+                "op": "mul",
+                "left": {
+                  "local": "d1"
+                },
+                "right": {
+                  "constant": "100000000"
+                }
+              },
+              {
+                "name": "rawMax",
+                "op": "div",
+                "left": {
+                  "local": "num"
+                },
+                "right": {
+                  "local": "den"
+                }
+              },
+              {
+                "name": "cap2",
+                "op": "min",
+                "left": {
+                  "local": "rawMax"
+                },
+                "right": {
+                  "constant": "2"
+                }
+              },
+              {
+                "name": "cap1",
+                "op": "min",
+                "left": {
+                  "local": "rawMax"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "gt1",
+                "op": "sub",
+                "left": {
+                  "local": "cap2"
+                },
+                "right": {
+                  "local": "cap1"
+                }
+              },
+              {
+                "name": "safeRaw",
+                "op": "sub",
+                "left": {
+                  "local": "rawMax"
+                },
+                "right": {
+                  "local": "gt1"
+                }
+              }
+            ]
+          },
+          {
+            "id": "aave-v3:runtime-apply-caps",
+            "version": 1,
+            "inputs": [
+              "safeRaw",
+              "cfgOut",
+              "availCash",
+              "totalDebt",
+              "debtScale"
+            ],
+            "outputs": [
+              "borrowOut",
+              "outFlags"
+            ],
+            "operations": [
+              {
+                "name": "outShift",
+                "op": "shr",
+                "left": {
+                  "input": "cfgOut"
+                },
+                "right": {
+                  "constant": "56"
+                }
+              },
+              {
+                "name": "outFlags",
+                "op": "and",
+                "left": {
+                  "local": "outShift"
+                },
+                "right": {
+                  "constant": "23"
+                }
+              },
+              {
+                "name": "capShift",
+                "op": "shr",
+                "left": {
+                  "input": "cfgOut"
+                },
+                "right": {
+                  "constant": "80"
+                }
+              },
+              {
+                "name": "borrowCapWhole",
+                "op": "and",
+                "left": {
+                  "local": "capShift"
+                },
+                "right": {
+                  "constant": "68719476735"
+                }
+              },
+              {
+                "name": "cappedCash",
+                "op": "min",
+                "left": {
+                  "input": "safeRaw"
+                },
+                "right": {
+                  "input": "availCash"
+                }
+              },
+              {
+                "name": "isUncapped",
+                "op": "eq",
+                "left": {
+                  "local": "borrowCapWhole"
+                },
+                "right": {
+                  "constant": "0"
+                }
+              },
+              {
+                "name": "isCapped",
+                "op": "sub",
+                "left": {
+                  "constant": "1"
+                },
+                "right": {
+                  "local": "isUncapped"
+                }
+              },
+              {
+                "name": "capFull",
+                "op": "mul",
+                "left": {
+                  "local": "borrowCapWhole"
+                },
+                "right": {
+                  "input": "debtScale"
+                }
+              },
+              {
+                "name": "tdPlus1",
+                "op": "add",
+                "left": {
+                  "input": "totalDebt"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "clampedTd",
+                "op": "min",
+                "left": {
+                  "local": "capFull"
+                },
+                "right": {
+                  "local": "tdPlus1"
+                }
+              },
+              {
+                "name": "capRoom",
+                "op": "sub",
+                "left": {
+                  "local": "capFull"
+                },
+                "right": {
+                  "local": "clampedTd"
+                }
+              },
+              {
+                "name": "cappedBoth",
+                "op": "min",
+                "left": {
+                  "local": "cappedCash"
+                },
+                "right": {
+                  "local": "capRoom"
+                }
+              },
+              {
+                "name": "branchUncapped",
+                "op": "mul",
+                "left": {
+                  "local": "isUncapped"
+                },
+                "right": {
+                  "local": "cappedCash"
+                }
+              },
+              {
+                "name": "branchCapped",
+                "op": "mul",
+                "left": {
+                  "local": "isCapped"
+                },
+                "right": {
+                  "local": "cappedBoth"
+                }
+              },
+              {
+                "name": "borrowOut",
+                "op": "add",
+                "left": {
+                  "local": "branchUncapped"
+                },
+                "right": {
+                  "local": "branchCapped"
+                }
+              }
+            ]
+          }
+        ]
+      },
       "execution": {
         "version": 2,
         "settlement": {
@@ -13462,6 +17641,240 @@
         ],
         "requireCanonicalSource": true,
         "steps": [
+          {
+            "id": "readPriceIn",
+            "static": true,
+            "call": {
+              "target": "$descriptor.oracle",
+              "signature": "function getAssetPrice(address) view returns(uint256)",
+              "args": [
+                "$descriptor.tokenIn"
+              ],
+              "save": {
+                "priceIn": 0
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "priceIn"
+                  },
+                  "operator": "gte",
+                  "right": 1
+                }
+              ]
+            }
+          },
+          {
+            "id": "readPriceOut",
+            "static": true,
+            "call": {
+              "target": "$descriptor.oracle",
+              "signature": "function getAssetPrice(address) view returns(uint256)",
+              "args": [
+                "$descriptor.tokenOut"
+              ],
+              "save": {
+                "priceOut": 0
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "priceOut"
+                  },
+                  "operator": "gte",
+                  "right": 1
+                }
+              ]
+            }
+          },
+          {
+            "id": "readCfgIn",
+            "static": true,
+            "call": {
+              "target": "$descriptor.pool",
+              "signature": "function getConfiguration(address) view returns(uint256)",
+              "args": [
+                "$descriptor.tokenIn"
+              ],
+              "save": {
+                "cfgIn": 0
+              }
+            }
+          },
+          {
+            "id": "computeRawBorrow",
+            "math": {
+              "model": "aaveRawBorrow",
+              "inputs": {
+                "colAmt": {
+                  "runtime": "amountIn"
+                },
+                "priceIn": {
+                  "runtime": "priceIn"
+                },
+                "priceOut": {
+                  "runtime": "priceOut"
+                },
+                "cfgIn": {
+                  "runtime": "cfgIn"
+                },
+                "colScale": {
+                  "op": "pow",
+                  "args": [
+                    {
+                      "op": "uint",
+                      "args": [
+                        "10"
+                      ]
+                    },
+                    {
+                      "op": "number",
+                      "args": [
+                        "$descriptor.colDec"
+                      ]
+                    }
+                  ]
+                },
+                "debtScale": {
+                  "op": "pow",
+                  "args": [
+                    {
+                      "op": "uint",
+                      "args": [
+                        "10"
+                      ]
+                    },
+                    {
+                      "op": "number",
+                      "args": [
+                        "$descriptor.debtDec"
+                      ]
+                    }
+                  ]
+                },
+                "eModeId": "$descriptor.eModeId",
+                "eModeLtvBps": "$descriptor.ltvBps",
+                "debtBps": "9990"
+              },
+              "outputs": {
+                "safeRaw": "safeRaw",
+                "inFlags": "inFlags"
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "inFlags"
+                  },
+                  "operator": "eq",
+                  "right": 1
+                },
+                {
+                  "left": {
+                    "runtime": "safeRaw"
+                  },
+                  "operator": "gte",
+                  "right": 1
+                }
+              ]
+            }
+          },
+          {
+            "id": "readCfgOut",
+            "static": true,
+            "call": {
+              "target": "$descriptor.pool",
+              "signature": "function getConfiguration(address) view returns(uint256)",
+              "args": [
+                "$descriptor.tokenOut"
+              ],
+              "save": {
+                "cfgOut": 0
+              }
+            }
+          },
+          {
+            "id": "readCash",
+            "static": true,
+            "call": {
+              "target": "$descriptor.tokenOut",
+              "signature": "function balanceOf(address) view returns(uint256)",
+              "args": [
+                "$descriptor.aTokenOut"
+              ],
+              "save": {
+                "availCash": 0
+              }
+            }
+          },
+          {
+            "id": "readDebt",
+            "static": true,
+            "call": {
+              "target": "$descriptor.vDebtOut",
+              "signature": "function totalSupply() view returns(uint256)",
+              "args": [],
+              "save": {
+                "totalDebt": 0
+              }
+            }
+          },
+          {
+            "id": "computeFinalBorrow",
+            "math": {
+              "model": "aaveApplyCaps",
+              "inputs": {
+                "safeRaw": {
+                  "runtime": "safeRaw"
+                },
+                "cfgOut": {
+                  "runtime": "cfgOut"
+                },
+                "availCash": {
+                  "runtime": "availCash"
+                },
+                "totalDebt": {
+                  "runtime": "totalDebt"
+                },
+                "debtScale": {
+                  "op": "pow",
+                  "args": [
+                    {
+                      "op": "uint",
+                      "args": [
+                        "10"
+                      ]
+                    },
+                    {
+                      "op": "number",
+                      "args": [
+                        "$descriptor.debtDec"
+                      ]
+                    }
+                  ]
+                }
+              },
+              "outputs": {
+                "borrowOut": "borrowOut",
+                "outFlags": "outFlags"
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "outFlags"
+                  },
+                  "operator": "eq",
+                  "right": 5
+                },
+                {
+                  "left": {
+                    "runtime": "borrowOut"
+                  },
+                  "operator": "gte",
+                  "right": 1
+                }
+              ]
+            }
+          },
           {
             "id": "ensureEMode",
             "when": {
@@ -13512,7 +17925,9 @@
               "signature": "function borrow(address,uint256,uint256,uint16,address)",
               "args": [
                 "$route.tokenOut",
-                "$creditQuote.amountOut",
+                {
+                  "runtime": "borrowOut"
+                },
                 {
                   "op": "uint",
                   "args": [
@@ -13538,7 +17953,9 @@
             "kind": "credit",
             "token": "$route.tokenOut",
             "account": "$recipient",
-            "equals": "$creditQuote.amountOut",
+            "equals": {
+              "runtime": "borrowOut"
+            },
             "minimum": "$minAmountOut"
           },
           {
@@ -15393,6 +19810,399 @@
           }
         ]
       },
+      "runtimeMath": {
+        "version": 1,
+        "entries": {
+          "aaveRawBorrow": {
+            "model": "aave-v3:runtime-raw-borrow",
+            "version": 1
+          },
+          "aaveApplyCaps": {
+            "model": "aave-v3:runtime-apply-caps",
+            "version": 1
+          }
+        },
+        "models": [
+          {
+            "id": "aave-v3:runtime-raw-borrow",
+            "version": 1,
+            "inputs": [
+              "colAmt",
+              "priceIn",
+              "priceOut",
+              "cfgIn",
+              "colScale",
+              "debtScale",
+              "eModeId",
+              "eModeLtvBps",
+              "debtBps"
+            ],
+            "outputs": [
+              "safeRaw",
+              "inFlags"
+            ],
+            "operations": [
+              {
+                "name": "inShift",
+                "op": "shr",
+                "left": {
+                  "input": "cfgIn"
+                },
+                "right": {
+                  "constant": "56"
+                }
+              },
+              {
+                "name": "inFlags",
+                "op": "and",
+                "left": {
+                  "local": "inShift"
+                },
+                "right": {
+                  "constant": "19"
+                }
+              },
+              {
+                "name": "baseLtv",
+                "op": "and",
+                "left": {
+                  "input": "cfgIn"
+                },
+                "right": {
+                  "constant": "65535"
+                }
+              },
+              {
+                "name": "isBase",
+                "op": "eq",
+                "left": {
+                  "input": "eModeId"
+                },
+                "right": {
+                  "constant": "0"
+                }
+              },
+              {
+                "name": "isEmode",
+                "op": "sub",
+                "left": {
+                  "constant": "1"
+                },
+                "right": {
+                  "local": "isBase"
+                }
+              },
+              {
+                "name": "ltvBasePart",
+                "op": "mul",
+                "left": {
+                  "local": "isBase"
+                },
+                "right": {
+                  "local": "baseLtv"
+                }
+              },
+              {
+                "name": "ltvEmodePart",
+                "op": "mul",
+                "left": {
+                  "local": "isEmode"
+                },
+                "right": {
+                  "input": "eModeLtvBps"
+                }
+              },
+              {
+                "name": "ltvBps",
+                "op": "add",
+                "left": {
+                  "local": "ltvBasePart"
+                },
+                "right": {
+                  "local": "ltvEmodePart"
+                }
+              },
+              {
+                "name": "p1",
+                "op": "mul",
+                "left": {
+                  "input": "colAmt"
+                },
+                "right": {
+                  "input": "priceIn"
+                }
+              },
+              {
+                "name": "p2",
+                "op": "mul",
+                "left": {
+                  "input": "debtScale"
+                },
+                "right": {
+                  "local": "ltvBps"
+                }
+              },
+              {
+                "name": "p3",
+                "op": "mul",
+                "left": {
+                  "local": "p1"
+                },
+                "right": {
+                  "local": "p2"
+                }
+              },
+              {
+                "name": "num",
+                "op": "mul",
+                "left": {
+                  "local": "p3"
+                },
+                "right": {
+                  "input": "debtBps"
+                }
+              },
+              {
+                "name": "d1",
+                "op": "mul",
+                "left": {
+                  "input": "priceOut"
+                },
+                "right": {
+                  "input": "colScale"
+                }
+              },
+              {
+                "name": "den",
+                "op": "mul",
+                "left": {
+                  "local": "d1"
+                },
+                "right": {
+                  "constant": "100000000"
+                }
+              },
+              {
+                "name": "rawMax",
+                "op": "div",
+                "left": {
+                  "local": "num"
+                },
+                "right": {
+                  "local": "den"
+                }
+              },
+              {
+                "name": "cap2",
+                "op": "min",
+                "left": {
+                  "local": "rawMax"
+                },
+                "right": {
+                  "constant": "2"
+                }
+              },
+              {
+                "name": "cap1",
+                "op": "min",
+                "left": {
+                  "local": "rawMax"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "gt1",
+                "op": "sub",
+                "left": {
+                  "local": "cap2"
+                },
+                "right": {
+                  "local": "cap1"
+                }
+              },
+              {
+                "name": "safeRaw",
+                "op": "sub",
+                "left": {
+                  "local": "rawMax"
+                },
+                "right": {
+                  "local": "gt1"
+                }
+              }
+            ]
+          },
+          {
+            "id": "aave-v3:runtime-apply-caps",
+            "version": 1,
+            "inputs": [
+              "safeRaw",
+              "cfgOut",
+              "availCash",
+              "totalDebt",
+              "debtScale"
+            ],
+            "outputs": [
+              "borrowOut",
+              "outFlags"
+            ],
+            "operations": [
+              {
+                "name": "outShift",
+                "op": "shr",
+                "left": {
+                  "input": "cfgOut"
+                },
+                "right": {
+                  "constant": "56"
+                }
+              },
+              {
+                "name": "outFlags",
+                "op": "and",
+                "left": {
+                  "local": "outShift"
+                },
+                "right": {
+                  "constant": "23"
+                }
+              },
+              {
+                "name": "capShift",
+                "op": "shr",
+                "left": {
+                  "input": "cfgOut"
+                },
+                "right": {
+                  "constant": "80"
+                }
+              },
+              {
+                "name": "borrowCapWhole",
+                "op": "and",
+                "left": {
+                  "local": "capShift"
+                },
+                "right": {
+                  "constant": "68719476735"
+                }
+              },
+              {
+                "name": "cappedCash",
+                "op": "min",
+                "left": {
+                  "input": "safeRaw"
+                },
+                "right": {
+                  "input": "availCash"
+                }
+              },
+              {
+                "name": "isUncapped",
+                "op": "eq",
+                "left": {
+                  "local": "borrowCapWhole"
+                },
+                "right": {
+                  "constant": "0"
+                }
+              },
+              {
+                "name": "isCapped",
+                "op": "sub",
+                "left": {
+                  "constant": "1"
+                },
+                "right": {
+                  "local": "isUncapped"
+                }
+              },
+              {
+                "name": "capFull",
+                "op": "mul",
+                "left": {
+                  "local": "borrowCapWhole"
+                },
+                "right": {
+                  "input": "debtScale"
+                }
+              },
+              {
+                "name": "tdPlus1",
+                "op": "add",
+                "left": {
+                  "input": "totalDebt"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "clampedTd",
+                "op": "min",
+                "left": {
+                  "local": "capFull"
+                },
+                "right": {
+                  "local": "tdPlus1"
+                }
+              },
+              {
+                "name": "capRoom",
+                "op": "sub",
+                "left": {
+                  "local": "capFull"
+                },
+                "right": {
+                  "local": "clampedTd"
+                }
+              },
+              {
+                "name": "cappedBoth",
+                "op": "min",
+                "left": {
+                  "local": "cappedCash"
+                },
+                "right": {
+                  "local": "capRoom"
+                }
+              },
+              {
+                "name": "branchUncapped",
+                "op": "mul",
+                "left": {
+                  "local": "isUncapped"
+                },
+                "right": {
+                  "local": "cappedCash"
+                }
+              },
+              {
+                "name": "branchCapped",
+                "op": "mul",
+                "left": {
+                  "local": "isCapped"
+                },
+                "right": {
+                  "local": "cappedBoth"
+                }
+              },
+              {
+                "name": "borrowOut",
+                "op": "add",
+                "left": {
+                  "local": "branchUncapped"
+                },
+                "right": {
+                  "local": "branchCapped"
+                }
+              }
+            ]
+          }
+        ]
+      },
       "execution": {
         "version": 2,
         "settlement": {
@@ -15405,6 +20215,240 @@
         ],
         "requireCanonicalSource": true,
         "steps": [
+          {
+            "id": "readPriceIn",
+            "static": true,
+            "call": {
+              "target": "$descriptor.oracle",
+              "signature": "function getAssetPrice(address) view returns(uint256)",
+              "args": [
+                "$descriptor.tokenIn"
+              ],
+              "save": {
+                "priceIn": 0
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "priceIn"
+                  },
+                  "operator": "gte",
+                  "right": 1
+                }
+              ]
+            }
+          },
+          {
+            "id": "readPriceOut",
+            "static": true,
+            "call": {
+              "target": "$descriptor.oracle",
+              "signature": "function getAssetPrice(address) view returns(uint256)",
+              "args": [
+                "$descriptor.tokenOut"
+              ],
+              "save": {
+                "priceOut": 0
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "priceOut"
+                  },
+                  "operator": "gte",
+                  "right": 1
+                }
+              ]
+            }
+          },
+          {
+            "id": "readCfgIn",
+            "static": true,
+            "call": {
+              "target": "$descriptor.pool",
+              "signature": "function getConfiguration(address) view returns(uint256)",
+              "args": [
+                "$descriptor.tokenIn"
+              ],
+              "save": {
+                "cfgIn": 0
+              }
+            }
+          },
+          {
+            "id": "computeRawBorrow",
+            "math": {
+              "model": "aaveRawBorrow",
+              "inputs": {
+                "colAmt": {
+                  "runtime": "amountIn"
+                },
+                "priceIn": {
+                  "runtime": "priceIn"
+                },
+                "priceOut": {
+                  "runtime": "priceOut"
+                },
+                "cfgIn": {
+                  "runtime": "cfgIn"
+                },
+                "colScale": {
+                  "op": "pow",
+                  "args": [
+                    {
+                      "op": "uint",
+                      "args": [
+                        "10"
+                      ]
+                    },
+                    {
+                      "op": "number",
+                      "args": [
+                        "$descriptor.colDec"
+                      ]
+                    }
+                  ]
+                },
+                "debtScale": {
+                  "op": "pow",
+                  "args": [
+                    {
+                      "op": "uint",
+                      "args": [
+                        "10"
+                      ]
+                    },
+                    {
+                      "op": "number",
+                      "args": [
+                        "$descriptor.debtDec"
+                      ]
+                    }
+                  ]
+                },
+                "eModeId": "$descriptor.eModeId",
+                "eModeLtvBps": "$descriptor.ltvBps",
+                "debtBps": "9990"
+              },
+              "outputs": {
+                "safeRaw": "safeRaw",
+                "inFlags": "inFlags"
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "inFlags"
+                  },
+                  "operator": "eq",
+                  "right": 1
+                },
+                {
+                  "left": {
+                    "runtime": "safeRaw"
+                  },
+                  "operator": "gte",
+                  "right": 1
+                }
+              ]
+            }
+          },
+          {
+            "id": "readCfgOut",
+            "static": true,
+            "call": {
+              "target": "$descriptor.pool",
+              "signature": "function getConfiguration(address) view returns(uint256)",
+              "args": [
+                "$descriptor.tokenOut"
+              ],
+              "save": {
+                "cfgOut": 0
+              }
+            }
+          },
+          {
+            "id": "readCash",
+            "static": true,
+            "call": {
+              "target": "$descriptor.tokenOut",
+              "signature": "function balanceOf(address) view returns(uint256)",
+              "args": [
+                "$descriptor.aTokenOut"
+              ],
+              "save": {
+                "availCash": 0
+              }
+            }
+          },
+          {
+            "id": "readDebt",
+            "static": true,
+            "call": {
+              "target": "$descriptor.vDebtOut",
+              "signature": "function totalSupply() view returns(uint256)",
+              "args": [],
+              "save": {
+                "totalDebt": 0
+              }
+            }
+          },
+          {
+            "id": "computeFinalBorrow",
+            "math": {
+              "model": "aaveApplyCaps",
+              "inputs": {
+                "safeRaw": {
+                  "runtime": "safeRaw"
+                },
+                "cfgOut": {
+                  "runtime": "cfgOut"
+                },
+                "availCash": {
+                  "runtime": "availCash"
+                },
+                "totalDebt": {
+                  "runtime": "totalDebt"
+                },
+                "debtScale": {
+                  "op": "pow",
+                  "args": [
+                    {
+                      "op": "uint",
+                      "args": [
+                        "10"
+                      ]
+                    },
+                    {
+                      "op": "number",
+                      "args": [
+                        "$descriptor.debtDec"
+                      ]
+                    }
+                  ]
+                }
+              },
+              "outputs": {
+                "borrowOut": "borrowOut",
+                "outFlags": "outFlags"
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "outFlags"
+                  },
+                  "operator": "eq",
+                  "right": 5
+                },
+                {
+                  "left": {
+                    "runtime": "borrowOut"
+                  },
+                  "operator": "gte",
+                  "right": 1
+                }
+              ]
+            }
+          },
           {
             "id": "ensureEMode",
             "when": {
@@ -15455,7 +20499,9 @@
               "signature": "function borrow(address,uint256,uint256,uint16,address)",
               "args": [
                 "$route.tokenOut",
-                "$creditQuote.amountOut",
+                {
+                  "runtime": "borrowOut"
+                },
                 {
                   "op": "uint",
                   "args": [
@@ -15481,7 +20527,9 @@
             "kind": "credit",
             "token": "$route.tokenOut",
             "account": "$recipient",
-            "equals": "$creditQuote.amountOut",
+            "equals": {
+              "runtime": "borrowOut"
+            },
             "minimum": "$minAmountOut"
           },
           {
@@ -17336,6 +22384,399 @@
           }
         ]
       },
+      "runtimeMath": {
+        "version": 1,
+        "entries": {
+          "aaveRawBorrow": {
+            "model": "aave-v3:runtime-raw-borrow",
+            "version": 1
+          },
+          "aaveApplyCaps": {
+            "model": "aave-v3:runtime-apply-caps",
+            "version": 1
+          }
+        },
+        "models": [
+          {
+            "id": "aave-v3:runtime-raw-borrow",
+            "version": 1,
+            "inputs": [
+              "colAmt",
+              "priceIn",
+              "priceOut",
+              "cfgIn",
+              "colScale",
+              "debtScale",
+              "eModeId",
+              "eModeLtvBps",
+              "debtBps"
+            ],
+            "outputs": [
+              "safeRaw",
+              "inFlags"
+            ],
+            "operations": [
+              {
+                "name": "inShift",
+                "op": "shr",
+                "left": {
+                  "input": "cfgIn"
+                },
+                "right": {
+                  "constant": "56"
+                }
+              },
+              {
+                "name": "inFlags",
+                "op": "and",
+                "left": {
+                  "local": "inShift"
+                },
+                "right": {
+                  "constant": "19"
+                }
+              },
+              {
+                "name": "baseLtv",
+                "op": "and",
+                "left": {
+                  "input": "cfgIn"
+                },
+                "right": {
+                  "constant": "65535"
+                }
+              },
+              {
+                "name": "isBase",
+                "op": "eq",
+                "left": {
+                  "input": "eModeId"
+                },
+                "right": {
+                  "constant": "0"
+                }
+              },
+              {
+                "name": "isEmode",
+                "op": "sub",
+                "left": {
+                  "constant": "1"
+                },
+                "right": {
+                  "local": "isBase"
+                }
+              },
+              {
+                "name": "ltvBasePart",
+                "op": "mul",
+                "left": {
+                  "local": "isBase"
+                },
+                "right": {
+                  "local": "baseLtv"
+                }
+              },
+              {
+                "name": "ltvEmodePart",
+                "op": "mul",
+                "left": {
+                  "local": "isEmode"
+                },
+                "right": {
+                  "input": "eModeLtvBps"
+                }
+              },
+              {
+                "name": "ltvBps",
+                "op": "add",
+                "left": {
+                  "local": "ltvBasePart"
+                },
+                "right": {
+                  "local": "ltvEmodePart"
+                }
+              },
+              {
+                "name": "p1",
+                "op": "mul",
+                "left": {
+                  "input": "colAmt"
+                },
+                "right": {
+                  "input": "priceIn"
+                }
+              },
+              {
+                "name": "p2",
+                "op": "mul",
+                "left": {
+                  "input": "debtScale"
+                },
+                "right": {
+                  "local": "ltvBps"
+                }
+              },
+              {
+                "name": "p3",
+                "op": "mul",
+                "left": {
+                  "local": "p1"
+                },
+                "right": {
+                  "local": "p2"
+                }
+              },
+              {
+                "name": "num",
+                "op": "mul",
+                "left": {
+                  "local": "p3"
+                },
+                "right": {
+                  "input": "debtBps"
+                }
+              },
+              {
+                "name": "d1",
+                "op": "mul",
+                "left": {
+                  "input": "priceOut"
+                },
+                "right": {
+                  "input": "colScale"
+                }
+              },
+              {
+                "name": "den",
+                "op": "mul",
+                "left": {
+                  "local": "d1"
+                },
+                "right": {
+                  "constant": "100000000"
+                }
+              },
+              {
+                "name": "rawMax",
+                "op": "div",
+                "left": {
+                  "local": "num"
+                },
+                "right": {
+                  "local": "den"
+                }
+              },
+              {
+                "name": "cap2",
+                "op": "min",
+                "left": {
+                  "local": "rawMax"
+                },
+                "right": {
+                  "constant": "2"
+                }
+              },
+              {
+                "name": "cap1",
+                "op": "min",
+                "left": {
+                  "local": "rawMax"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "gt1",
+                "op": "sub",
+                "left": {
+                  "local": "cap2"
+                },
+                "right": {
+                  "local": "cap1"
+                }
+              },
+              {
+                "name": "safeRaw",
+                "op": "sub",
+                "left": {
+                  "local": "rawMax"
+                },
+                "right": {
+                  "local": "gt1"
+                }
+              }
+            ]
+          },
+          {
+            "id": "aave-v3:runtime-apply-caps",
+            "version": 1,
+            "inputs": [
+              "safeRaw",
+              "cfgOut",
+              "availCash",
+              "totalDebt",
+              "debtScale"
+            ],
+            "outputs": [
+              "borrowOut",
+              "outFlags"
+            ],
+            "operations": [
+              {
+                "name": "outShift",
+                "op": "shr",
+                "left": {
+                  "input": "cfgOut"
+                },
+                "right": {
+                  "constant": "56"
+                }
+              },
+              {
+                "name": "outFlags",
+                "op": "and",
+                "left": {
+                  "local": "outShift"
+                },
+                "right": {
+                  "constant": "23"
+                }
+              },
+              {
+                "name": "capShift",
+                "op": "shr",
+                "left": {
+                  "input": "cfgOut"
+                },
+                "right": {
+                  "constant": "80"
+                }
+              },
+              {
+                "name": "borrowCapWhole",
+                "op": "and",
+                "left": {
+                  "local": "capShift"
+                },
+                "right": {
+                  "constant": "68719476735"
+                }
+              },
+              {
+                "name": "cappedCash",
+                "op": "min",
+                "left": {
+                  "input": "safeRaw"
+                },
+                "right": {
+                  "input": "availCash"
+                }
+              },
+              {
+                "name": "isUncapped",
+                "op": "eq",
+                "left": {
+                  "local": "borrowCapWhole"
+                },
+                "right": {
+                  "constant": "0"
+                }
+              },
+              {
+                "name": "isCapped",
+                "op": "sub",
+                "left": {
+                  "constant": "1"
+                },
+                "right": {
+                  "local": "isUncapped"
+                }
+              },
+              {
+                "name": "capFull",
+                "op": "mul",
+                "left": {
+                  "local": "borrowCapWhole"
+                },
+                "right": {
+                  "input": "debtScale"
+                }
+              },
+              {
+                "name": "tdPlus1",
+                "op": "add",
+                "left": {
+                  "input": "totalDebt"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "clampedTd",
+                "op": "min",
+                "left": {
+                  "local": "capFull"
+                },
+                "right": {
+                  "local": "tdPlus1"
+                }
+              },
+              {
+                "name": "capRoom",
+                "op": "sub",
+                "left": {
+                  "local": "capFull"
+                },
+                "right": {
+                  "local": "clampedTd"
+                }
+              },
+              {
+                "name": "cappedBoth",
+                "op": "min",
+                "left": {
+                  "local": "cappedCash"
+                },
+                "right": {
+                  "local": "capRoom"
+                }
+              },
+              {
+                "name": "branchUncapped",
+                "op": "mul",
+                "left": {
+                  "local": "isUncapped"
+                },
+                "right": {
+                  "local": "cappedCash"
+                }
+              },
+              {
+                "name": "branchCapped",
+                "op": "mul",
+                "left": {
+                  "local": "isCapped"
+                },
+                "right": {
+                  "local": "cappedBoth"
+                }
+              },
+              {
+                "name": "borrowOut",
+                "op": "add",
+                "left": {
+                  "local": "branchUncapped"
+                },
+                "right": {
+                  "local": "branchCapped"
+                }
+              }
+            ]
+          }
+        ]
+      },
       "execution": {
         "version": 2,
         "settlement": {
@@ -17348,6 +22789,240 @@
         ],
         "requireCanonicalSource": true,
         "steps": [
+          {
+            "id": "readPriceIn",
+            "static": true,
+            "call": {
+              "target": "$descriptor.oracle",
+              "signature": "function getAssetPrice(address) view returns(uint256)",
+              "args": [
+                "$descriptor.tokenIn"
+              ],
+              "save": {
+                "priceIn": 0
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "priceIn"
+                  },
+                  "operator": "gte",
+                  "right": 1
+                }
+              ]
+            }
+          },
+          {
+            "id": "readPriceOut",
+            "static": true,
+            "call": {
+              "target": "$descriptor.oracle",
+              "signature": "function getAssetPrice(address) view returns(uint256)",
+              "args": [
+                "$descriptor.tokenOut"
+              ],
+              "save": {
+                "priceOut": 0
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "priceOut"
+                  },
+                  "operator": "gte",
+                  "right": 1
+                }
+              ]
+            }
+          },
+          {
+            "id": "readCfgIn",
+            "static": true,
+            "call": {
+              "target": "$descriptor.pool",
+              "signature": "function getConfiguration(address) view returns(uint256)",
+              "args": [
+                "$descriptor.tokenIn"
+              ],
+              "save": {
+                "cfgIn": 0
+              }
+            }
+          },
+          {
+            "id": "computeRawBorrow",
+            "math": {
+              "model": "aaveRawBorrow",
+              "inputs": {
+                "colAmt": {
+                  "runtime": "amountIn"
+                },
+                "priceIn": {
+                  "runtime": "priceIn"
+                },
+                "priceOut": {
+                  "runtime": "priceOut"
+                },
+                "cfgIn": {
+                  "runtime": "cfgIn"
+                },
+                "colScale": {
+                  "op": "pow",
+                  "args": [
+                    {
+                      "op": "uint",
+                      "args": [
+                        "10"
+                      ]
+                    },
+                    {
+                      "op": "number",
+                      "args": [
+                        "$descriptor.colDec"
+                      ]
+                    }
+                  ]
+                },
+                "debtScale": {
+                  "op": "pow",
+                  "args": [
+                    {
+                      "op": "uint",
+                      "args": [
+                        "10"
+                      ]
+                    },
+                    {
+                      "op": "number",
+                      "args": [
+                        "$descriptor.debtDec"
+                      ]
+                    }
+                  ]
+                },
+                "eModeId": "$descriptor.eModeId",
+                "eModeLtvBps": "$descriptor.ltvBps",
+                "debtBps": "9990"
+              },
+              "outputs": {
+                "safeRaw": "safeRaw",
+                "inFlags": "inFlags"
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "inFlags"
+                  },
+                  "operator": "eq",
+                  "right": 1
+                },
+                {
+                  "left": {
+                    "runtime": "safeRaw"
+                  },
+                  "operator": "gte",
+                  "right": 1
+                }
+              ]
+            }
+          },
+          {
+            "id": "readCfgOut",
+            "static": true,
+            "call": {
+              "target": "$descriptor.pool",
+              "signature": "function getConfiguration(address) view returns(uint256)",
+              "args": [
+                "$descriptor.tokenOut"
+              ],
+              "save": {
+                "cfgOut": 0
+              }
+            }
+          },
+          {
+            "id": "readCash",
+            "static": true,
+            "call": {
+              "target": "$descriptor.tokenOut",
+              "signature": "function balanceOf(address) view returns(uint256)",
+              "args": [
+                "$descriptor.aTokenOut"
+              ],
+              "save": {
+                "availCash": 0
+              }
+            }
+          },
+          {
+            "id": "readDebt",
+            "static": true,
+            "call": {
+              "target": "$descriptor.vDebtOut",
+              "signature": "function totalSupply() view returns(uint256)",
+              "args": [],
+              "save": {
+                "totalDebt": 0
+              }
+            }
+          },
+          {
+            "id": "computeFinalBorrow",
+            "math": {
+              "model": "aaveApplyCaps",
+              "inputs": {
+                "safeRaw": {
+                  "runtime": "safeRaw"
+                },
+                "cfgOut": {
+                  "runtime": "cfgOut"
+                },
+                "availCash": {
+                  "runtime": "availCash"
+                },
+                "totalDebt": {
+                  "runtime": "totalDebt"
+                },
+                "debtScale": {
+                  "op": "pow",
+                  "args": [
+                    {
+                      "op": "uint",
+                      "args": [
+                        "10"
+                      ]
+                    },
+                    {
+                      "op": "number",
+                      "args": [
+                        "$descriptor.debtDec"
+                      ]
+                    }
+                  ]
+                }
+              },
+              "outputs": {
+                "borrowOut": "borrowOut",
+                "outFlags": "outFlags"
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "outFlags"
+                  },
+                  "operator": "eq",
+                  "right": 5
+                },
+                {
+                  "left": {
+                    "runtime": "borrowOut"
+                  },
+                  "operator": "gte",
+                  "right": 1
+                }
+              ]
+            }
+          },
           {
             "id": "ensureEMode",
             "when": {
@@ -17398,7 +23073,9 @@
               "signature": "function borrow(address,uint256,uint256,uint16,address)",
               "args": [
                 "$route.tokenOut",
-                "$creditQuote.amountOut",
+                {
+                  "runtime": "borrowOut"
+                },
                 {
                   "op": "uint",
                   "args": [
@@ -17424,7 +23101,9 @@
             "kind": "credit",
             "token": "$route.tokenOut",
             "account": "$recipient",
-            "equals": "$creditQuote.amountOut",
+            "equals": {
+              "runtime": "borrowOut"
+            },
             "minimum": "$minAmountOut"
           },
           {
@@ -19279,6 +24958,399 @@
           }
         ]
       },
+      "runtimeMath": {
+        "version": 1,
+        "entries": {
+          "aaveRawBorrow": {
+            "model": "aave-v3:runtime-raw-borrow",
+            "version": 1
+          },
+          "aaveApplyCaps": {
+            "model": "aave-v3:runtime-apply-caps",
+            "version": 1
+          }
+        },
+        "models": [
+          {
+            "id": "aave-v3:runtime-raw-borrow",
+            "version": 1,
+            "inputs": [
+              "colAmt",
+              "priceIn",
+              "priceOut",
+              "cfgIn",
+              "colScale",
+              "debtScale",
+              "eModeId",
+              "eModeLtvBps",
+              "debtBps"
+            ],
+            "outputs": [
+              "safeRaw",
+              "inFlags"
+            ],
+            "operations": [
+              {
+                "name": "inShift",
+                "op": "shr",
+                "left": {
+                  "input": "cfgIn"
+                },
+                "right": {
+                  "constant": "56"
+                }
+              },
+              {
+                "name": "inFlags",
+                "op": "and",
+                "left": {
+                  "local": "inShift"
+                },
+                "right": {
+                  "constant": "19"
+                }
+              },
+              {
+                "name": "baseLtv",
+                "op": "and",
+                "left": {
+                  "input": "cfgIn"
+                },
+                "right": {
+                  "constant": "65535"
+                }
+              },
+              {
+                "name": "isBase",
+                "op": "eq",
+                "left": {
+                  "input": "eModeId"
+                },
+                "right": {
+                  "constant": "0"
+                }
+              },
+              {
+                "name": "isEmode",
+                "op": "sub",
+                "left": {
+                  "constant": "1"
+                },
+                "right": {
+                  "local": "isBase"
+                }
+              },
+              {
+                "name": "ltvBasePart",
+                "op": "mul",
+                "left": {
+                  "local": "isBase"
+                },
+                "right": {
+                  "local": "baseLtv"
+                }
+              },
+              {
+                "name": "ltvEmodePart",
+                "op": "mul",
+                "left": {
+                  "local": "isEmode"
+                },
+                "right": {
+                  "input": "eModeLtvBps"
+                }
+              },
+              {
+                "name": "ltvBps",
+                "op": "add",
+                "left": {
+                  "local": "ltvBasePart"
+                },
+                "right": {
+                  "local": "ltvEmodePart"
+                }
+              },
+              {
+                "name": "p1",
+                "op": "mul",
+                "left": {
+                  "input": "colAmt"
+                },
+                "right": {
+                  "input": "priceIn"
+                }
+              },
+              {
+                "name": "p2",
+                "op": "mul",
+                "left": {
+                  "input": "debtScale"
+                },
+                "right": {
+                  "local": "ltvBps"
+                }
+              },
+              {
+                "name": "p3",
+                "op": "mul",
+                "left": {
+                  "local": "p1"
+                },
+                "right": {
+                  "local": "p2"
+                }
+              },
+              {
+                "name": "num",
+                "op": "mul",
+                "left": {
+                  "local": "p3"
+                },
+                "right": {
+                  "input": "debtBps"
+                }
+              },
+              {
+                "name": "d1",
+                "op": "mul",
+                "left": {
+                  "input": "priceOut"
+                },
+                "right": {
+                  "input": "colScale"
+                }
+              },
+              {
+                "name": "den",
+                "op": "mul",
+                "left": {
+                  "local": "d1"
+                },
+                "right": {
+                  "constant": "100000000"
+                }
+              },
+              {
+                "name": "rawMax",
+                "op": "div",
+                "left": {
+                  "local": "num"
+                },
+                "right": {
+                  "local": "den"
+                }
+              },
+              {
+                "name": "cap2",
+                "op": "min",
+                "left": {
+                  "local": "rawMax"
+                },
+                "right": {
+                  "constant": "2"
+                }
+              },
+              {
+                "name": "cap1",
+                "op": "min",
+                "left": {
+                  "local": "rawMax"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "gt1",
+                "op": "sub",
+                "left": {
+                  "local": "cap2"
+                },
+                "right": {
+                  "local": "cap1"
+                }
+              },
+              {
+                "name": "safeRaw",
+                "op": "sub",
+                "left": {
+                  "local": "rawMax"
+                },
+                "right": {
+                  "local": "gt1"
+                }
+              }
+            ]
+          },
+          {
+            "id": "aave-v3:runtime-apply-caps",
+            "version": 1,
+            "inputs": [
+              "safeRaw",
+              "cfgOut",
+              "availCash",
+              "totalDebt",
+              "debtScale"
+            ],
+            "outputs": [
+              "borrowOut",
+              "outFlags"
+            ],
+            "operations": [
+              {
+                "name": "outShift",
+                "op": "shr",
+                "left": {
+                  "input": "cfgOut"
+                },
+                "right": {
+                  "constant": "56"
+                }
+              },
+              {
+                "name": "outFlags",
+                "op": "and",
+                "left": {
+                  "local": "outShift"
+                },
+                "right": {
+                  "constant": "23"
+                }
+              },
+              {
+                "name": "capShift",
+                "op": "shr",
+                "left": {
+                  "input": "cfgOut"
+                },
+                "right": {
+                  "constant": "80"
+                }
+              },
+              {
+                "name": "borrowCapWhole",
+                "op": "and",
+                "left": {
+                  "local": "capShift"
+                },
+                "right": {
+                  "constant": "68719476735"
+                }
+              },
+              {
+                "name": "cappedCash",
+                "op": "min",
+                "left": {
+                  "input": "safeRaw"
+                },
+                "right": {
+                  "input": "availCash"
+                }
+              },
+              {
+                "name": "isUncapped",
+                "op": "eq",
+                "left": {
+                  "local": "borrowCapWhole"
+                },
+                "right": {
+                  "constant": "0"
+                }
+              },
+              {
+                "name": "isCapped",
+                "op": "sub",
+                "left": {
+                  "constant": "1"
+                },
+                "right": {
+                  "local": "isUncapped"
+                }
+              },
+              {
+                "name": "capFull",
+                "op": "mul",
+                "left": {
+                  "local": "borrowCapWhole"
+                },
+                "right": {
+                  "input": "debtScale"
+                }
+              },
+              {
+                "name": "tdPlus1",
+                "op": "add",
+                "left": {
+                  "input": "totalDebt"
+                },
+                "right": {
+                  "constant": "1"
+                }
+              },
+              {
+                "name": "clampedTd",
+                "op": "min",
+                "left": {
+                  "local": "capFull"
+                },
+                "right": {
+                  "local": "tdPlus1"
+                }
+              },
+              {
+                "name": "capRoom",
+                "op": "sub",
+                "left": {
+                  "local": "capFull"
+                },
+                "right": {
+                  "local": "clampedTd"
+                }
+              },
+              {
+                "name": "cappedBoth",
+                "op": "min",
+                "left": {
+                  "local": "cappedCash"
+                },
+                "right": {
+                  "local": "capRoom"
+                }
+              },
+              {
+                "name": "branchUncapped",
+                "op": "mul",
+                "left": {
+                  "local": "isUncapped"
+                },
+                "right": {
+                  "local": "cappedCash"
+                }
+              },
+              {
+                "name": "branchCapped",
+                "op": "mul",
+                "left": {
+                  "local": "isCapped"
+                },
+                "right": {
+                  "local": "cappedBoth"
+                }
+              },
+              {
+                "name": "borrowOut",
+                "op": "add",
+                "left": {
+                  "local": "branchUncapped"
+                },
+                "right": {
+                  "local": "branchCapped"
+                }
+              }
+            ]
+          }
+        ]
+      },
       "execution": {
         "version": 2,
         "settlement": {
@@ -19291,6 +25363,240 @@
         ],
         "requireCanonicalSource": true,
         "steps": [
+          {
+            "id": "readPriceIn",
+            "static": true,
+            "call": {
+              "target": "$descriptor.oracle",
+              "signature": "function getAssetPrice(address) view returns(uint256)",
+              "args": [
+                "$descriptor.tokenIn"
+              ],
+              "save": {
+                "priceIn": 0
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "priceIn"
+                  },
+                  "operator": "gte",
+                  "right": 1
+                }
+              ]
+            }
+          },
+          {
+            "id": "readPriceOut",
+            "static": true,
+            "call": {
+              "target": "$descriptor.oracle",
+              "signature": "function getAssetPrice(address) view returns(uint256)",
+              "args": [
+                "$descriptor.tokenOut"
+              ],
+              "save": {
+                "priceOut": 0
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "priceOut"
+                  },
+                  "operator": "gte",
+                  "right": 1
+                }
+              ]
+            }
+          },
+          {
+            "id": "readCfgIn",
+            "static": true,
+            "call": {
+              "target": "$descriptor.pool",
+              "signature": "function getConfiguration(address) view returns(uint256)",
+              "args": [
+                "$descriptor.tokenIn"
+              ],
+              "save": {
+                "cfgIn": 0
+              }
+            }
+          },
+          {
+            "id": "computeRawBorrow",
+            "math": {
+              "model": "aaveRawBorrow",
+              "inputs": {
+                "colAmt": {
+                  "runtime": "amountIn"
+                },
+                "priceIn": {
+                  "runtime": "priceIn"
+                },
+                "priceOut": {
+                  "runtime": "priceOut"
+                },
+                "cfgIn": {
+                  "runtime": "cfgIn"
+                },
+                "colScale": {
+                  "op": "pow",
+                  "args": [
+                    {
+                      "op": "uint",
+                      "args": [
+                        "10"
+                      ]
+                    },
+                    {
+                      "op": "number",
+                      "args": [
+                        "$descriptor.colDec"
+                      ]
+                    }
+                  ]
+                },
+                "debtScale": {
+                  "op": "pow",
+                  "args": [
+                    {
+                      "op": "uint",
+                      "args": [
+                        "10"
+                      ]
+                    },
+                    {
+                      "op": "number",
+                      "args": [
+                        "$descriptor.debtDec"
+                      ]
+                    }
+                  ]
+                },
+                "eModeId": "$descriptor.eModeId",
+                "eModeLtvBps": "$descriptor.ltvBps",
+                "debtBps": "9990"
+              },
+              "outputs": {
+                "safeRaw": "safeRaw",
+                "inFlags": "inFlags"
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "inFlags"
+                  },
+                  "operator": "eq",
+                  "right": 1
+                },
+                {
+                  "left": {
+                    "runtime": "safeRaw"
+                  },
+                  "operator": "gte",
+                  "right": 1
+                }
+              ]
+            }
+          },
+          {
+            "id": "readCfgOut",
+            "static": true,
+            "call": {
+              "target": "$descriptor.pool",
+              "signature": "function getConfiguration(address) view returns(uint256)",
+              "args": [
+                "$descriptor.tokenOut"
+              ],
+              "save": {
+                "cfgOut": 0
+              }
+            }
+          },
+          {
+            "id": "readCash",
+            "static": true,
+            "call": {
+              "target": "$descriptor.tokenOut",
+              "signature": "function balanceOf(address) view returns(uint256)",
+              "args": [
+                "$descriptor.aTokenOut"
+              ],
+              "save": {
+                "availCash": 0
+              }
+            }
+          },
+          {
+            "id": "readDebt",
+            "static": true,
+            "call": {
+              "target": "$descriptor.vDebtOut",
+              "signature": "function totalSupply() view returns(uint256)",
+              "args": [],
+              "save": {
+                "totalDebt": 0
+              }
+            }
+          },
+          {
+            "id": "computeFinalBorrow",
+            "math": {
+              "model": "aaveApplyCaps",
+              "inputs": {
+                "safeRaw": {
+                  "runtime": "safeRaw"
+                },
+                "cfgOut": {
+                  "runtime": "cfgOut"
+                },
+                "availCash": {
+                  "runtime": "availCash"
+                },
+                "totalDebt": {
+                  "runtime": "totalDebt"
+                },
+                "debtScale": {
+                  "op": "pow",
+                  "args": [
+                    {
+                      "op": "uint",
+                      "args": [
+                        "10"
+                      ]
+                    },
+                    {
+                      "op": "number",
+                      "args": [
+                        "$descriptor.debtDec"
+                      ]
+                    }
+                  ]
+                }
+              },
+              "outputs": {
+                "borrowOut": "borrowOut",
+                "outFlags": "outFlags"
+              },
+              "checks": [
+                {
+                  "left": {
+                    "runtime": "outFlags"
+                  },
+                  "operator": "eq",
+                  "right": 5
+                },
+                {
+                  "left": {
+                    "runtime": "borrowOut"
+                  },
+                  "operator": "gte",
+                  "right": 1
+                }
+              ]
+            }
+          },
           {
             "id": "ensureEMode",
             "when": {
@@ -19341,7 +25647,9 @@
               "signature": "function borrow(address,uint256,uint256,uint16,address)",
               "args": [
                 "$route.tokenOut",
-                "$creditQuote.amountOut",
+                {
+                  "runtime": "borrowOut"
+                },
                 {
                   "op": "uint",
                   "args": [
@@ -19367,7 +25675,9 @@
             "kind": "credit",
             "token": "$route.tokenOut",
             "account": "$recipient",
-            "equals": "$creditQuote.amountOut",
+            "equals": {
+              "runtime": "borrowOut"
+            },
             "minimum": "$minAmountOut"
           },
           {

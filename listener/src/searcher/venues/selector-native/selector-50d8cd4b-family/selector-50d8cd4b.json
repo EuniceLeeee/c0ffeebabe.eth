@@ -1139,6 +1139,154 @@
       }
     ]
   },
+  "runtimeMath": {
+    "version": 1,
+    "entries": {
+      "morphoRuntimeBorrow": {
+        "model": "morpho-blue:runtime-borrow",
+        "version": 1
+      }
+    },
+    "models": [
+      {
+        "id": "morpho-blue:runtime-borrow",
+        "version": 1,
+        "inputs": [
+          "colAmt",
+          "price",
+          "lltv",
+          "totalSupply",
+          "totalBorrow",
+          "debtBps"
+        ],
+        "outputs": [
+          "borrowOut"
+        ],
+        "operations": [
+          {
+            "name": "colPrice",
+            "op": "mul",
+            "left": {
+              "input": "colAmt"
+            },
+            "right": {
+              "input": "price"
+            }
+          },
+          {
+            "name": "colVal",
+            "op": "div",
+            "left": {
+              "local": "colPrice"
+            },
+            "right": {
+              "constant": "1000000000000000000000000000000000000"
+            }
+          },
+          {
+            "name": "valLltv",
+            "op": "mul",
+            "left": {
+              "local": "colVal"
+            },
+            "right": {
+              "input": "lltv"
+            }
+          },
+          {
+            "name": "valScaled",
+            "op": "mul",
+            "left": {
+              "local": "valLltv"
+            },
+            "right": {
+              "input": "debtBps"
+            }
+          },
+          {
+            "name": "rawMax",
+            "op": "div",
+            "left": {
+              "local": "valScaled"
+            },
+            "right": {
+              "constant": "10000000000000000000000"
+            }
+          },
+          {
+            "name": "cap2",
+            "op": "min",
+            "left": {
+              "local": "rawMax"
+            },
+            "right": {
+              "constant": "2"
+            }
+          },
+          {
+            "name": "cap1",
+            "op": "min",
+            "left": {
+              "local": "rawMax"
+            },
+            "right": {
+              "constant": "1"
+            }
+          },
+          {
+            "name": "gt1",
+            "op": "sub",
+            "left": {
+              "local": "cap2"
+            },
+            "right": {
+              "local": "cap1"
+            }
+          },
+          {
+            "name": "safeRaw",
+            "op": "sub",
+            "left": {
+              "local": "rawMax"
+            },
+            "right": {
+              "local": "gt1"
+            }
+          },
+          {
+            "name": "borrowedClamped",
+            "op": "min",
+            "left": {
+              "input": "totalSupply"
+            },
+            "right": {
+              "input": "totalBorrow"
+            }
+          },
+          {
+            "name": "avail",
+            "op": "sub",
+            "left": {
+              "input": "totalSupply"
+            },
+            "right": {
+              "local": "borrowedClamped"
+            }
+          },
+          {
+            "name": "borrowOut",
+            "op": "min",
+            "left": {
+              "local": "safeRaw"
+            },
+            "right": {
+              "local": "avail"
+            }
+          }
+        ]
+      }
+    ]
+  },
   "execution": {
     "version": 2,
     "settlement": {
@@ -1151,6 +1299,76 @@
     ],
     "requireCanonicalSource": true,
     "steps": [
+      {
+        "id": "readOracle",
+        "static": true,
+        "call": {
+          "target": "$descriptor.oracle",
+          "signature": "function price() view returns(uint256)",
+          "args": [],
+          "save": {
+            "oraclePrice": 0
+          },
+          "checks": [
+            {
+              "left": {
+                "runtime": "oraclePrice"
+              },
+              "operator": "gte",
+              "right": 1
+            }
+          ]
+        }
+      },
+      {
+        "id": "readMarket",
+        "static": true,
+        "call": {
+          "target": "$descriptor.morpho",
+          "signature": "function market(bytes32) view returns(uint128,uint128,uint128,uint128,uint128,uint128)",
+          "args": [
+            "$descriptor.marketId"
+          ],
+          "save": {
+            "totalSupply": 0,
+            "totalBorrow": 2
+          }
+        }
+      },
+      {
+        "id": "computeBorrow",
+        "math": {
+          "model": "morphoRuntimeBorrow",
+          "inputs": {
+            "colAmt": {
+              "runtime": "amountIn"
+            },
+            "price": {
+              "runtime": "oraclePrice"
+            },
+            "lltv": "$descriptor.lltv",
+            "totalSupply": {
+              "runtime": "totalSupply"
+            },
+            "totalBorrow": {
+              "runtime": "totalBorrow"
+            },
+            "debtBps": "9990"
+          },
+          "outputs": {
+            "borrowOut": "borrowOut"
+          },
+          "checks": [
+            {
+              "left": {
+                "runtime": "borrowOut"
+              },
+              "operator": "gte",
+              "right": 1
+            }
+          ]
+        }
+      },
       {
         "id": "supplyCollateral",
         "approval": {
@@ -1179,7 +1397,9 @@
           "signature": "function borrow((address,address,address,address,uint256),uint256,uint256,address,address) returns(uint256,uint256)",
           "args": [
             "$descriptor.marketParams",
-            "$creditQuote.amountOut",
+            {
+              "runtime": "borrowOut"
+            },
             {
               "op": "uint",
               "args": [
@@ -1205,7 +1425,9 @@
         "kind": "credit",
         "token": "$route.tokenOut",
         "account": "$recipient",
-        "equals": "$creditQuote.amountOut",
+        "equals": {
+          "runtime": "borrowOut"
+        },
         "minimum": "$minAmountOut"
       },
       {

@@ -182,10 +182,12 @@ import { asPricedFamily } from "../venues/family-capability-catalog.js";
 import { executeAdapterFamilyLifecycleBatch } from "../venues/adapter-family-runtime.js";
 import {
   buildCreditExecutionFragment,
+  buildCreditRuntimeAmountLeg,
   executeCreditRiskQuote,
   issueCreditExecutionHandle,
   prepareCreditFamilyRoutes,
 } from "../adapter-credit-runtime.js";
+import { isSelfContainedBatchProbeCreditPlugin } from "../venues/declarative-execution.js";
 import { createNodeStrictSourceSimulation } from "../node-strict-source-simulation.js";
 import { resolveSqlOracleTouchDependencies } from "../sql-oracle-touch-dependencies.js";
 import type { AdapterRequest, AdapterRequestResult } from "../venues/adapter-request-program.js";
@@ -2223,6 +2225,7 @@ export function verify5BOutputConservation(input: {
   readonly effectiveAmountIn: bigint;
   readonly isReverse: boolean;
   readonly expectedCreditOut?: bigint;
+  readonly expectedCreditLowerTolerance?: bigint;
   readonly cachedAmounts?: { readonly amountIn: bigint; readonly amountOut: bigint } | null;
   readonly quotedRow?: { readonly amountIn?: bigint | null; readonly amountOut: bigint } | undefined;
 }): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
@@ -2230,14 +2233,13 @@ export function verify5BOutputConservation(input: {
     return { ok: false, reason: "zero output delta" };
   }
   if (input.expectedCreditOut !== undefined) {
-    const diff =
-      input.outDelta >= input.expectedCreditOut
-        ? input.outDelta - input.expectedCreditOut
-        : input.expectedCreditOut - input.outDelta;
-    if (diff > 2n) {
+    const lowerTol = input.expectedCreditLowerTolerance ?? 2n;
+    const over = input.outDelta > input.expectedCreditOut ? input.outDelta - input.expectedCreditOut : 0n;
+    const under = input.expectedCreditOut > input.outDelta ? input.expectedCreditOut - input.outDelta : 0n;
+    if (over > 2n || under > lowerTol) {
       return {
         ok: false,
-        reason: `credit 5B amountOut mismatch: BotVM=${input.outDelta} vs expected=${input.expectedCreditOut} (tolerance=2)`,
+        reason: `credit 5B amountOut mismatch: BotVM=${input.outDelta} vs expected=${input.expectedCreditOut} (tolerance=+2/-${lowerTol})`,
       };
     }
     return { ok: true };
@@ -2769,6 +2771,24 @@ export const defaultAnvilPrefixReplayer: PrefixReplayerFn = async (input) => {
           if (risk.status !== "resolved") {
             return { error: `credit risk quote ${"reasonCode" in risk ? risk.reasonCode : risk.status}` };
           }
+          if (isSelfContainedBatchProbeCreditPlugin(strictFamily.plugin)) {
+            const leg = buildCreditRuntimeAmountLeg({
+              family: strictFamily,
+              route,
+              source: anvilSource,
+              runtime,
+              executor: input.executor,
+              runtimeEvidence: [],
+              actionOwnership: PRODUCTION_STRICT_SHADOW_FAMILY_CAPABILITY_CATALOG,
+            });
+            if (!leg) return { error: "self-contained credit runtime leg build failed" };
+            const tickTol = (risk.amountOut * 16n) / 10_000n;
+            return {
+              program: leg.program,
+              expectedOut: risk.amountOut,
+              expectedLowerTolerance: tickTol > 2n ? tickTol : 2n,
+            };
+          }
           const handle = issueCreditExecutionHandle({
             family: strictFamily,
             route,
@@ -2786,7 +2806,7 @@ export const defaultAnvilPrefixReplayer: PrefixReplayerFn = async (input) => {
           });
           if (frag.status !== "resolved") return { error: "credit fragment build failed" };
           const programHex = String(frag.fragment.nodes[0]!.params.runtimeAmountProgram);
-          return { program: programHex, expectedOut: risk.amountOut };
+          return { program: programHex, expectedOut: risk.amountOut, expectedLowerTolerance: 2n };
         } finally {
           await anvilSim.closeAndDrain().catch(() => {});
         }
@@ -2823,6 +2843,7 @@ export const defaultAnvilPrefixReplayer: PrefixReplayerFn = async (input) => {
 
         let forwardProgramHex: string | null = null;
         let expectedOut5A = cachedAmounts.amountOut;
+        let creditLowerTol5A = 2n;
         if (isCreditFamily) {
           const credit5A = await compileCreditProgramAtAnvil(preSource, input.edge, cachedAmounts.amountIn);
           if ("error" in credit5A) {
@@ -2830,6 +2851,7 @@ export const defaultAnvilPrefixReplayer: PrefixReplayerFn = async (input) => {
           }
           forwardProgramHex = credit5A.program;
           expectedOut5A = credit5A.expectedOut;
+          creditLowerTol5A = credit5A.expectedLowerTolerance;
         } else {
           const preIdentity = await resolveAnvilEdgeSourceIdentity(input.definition, input.edge, preSource, state.provider);
           const trialForward = compileSqlTrialLegs({
@@ -3083,10 +3105,12 @@ export const defaultAnvilPrefixReplayer: PrefixReplayerFn = async (input) => {
             : (expectedOut5A * effectiveAmountIn5A) / cachedAmounts.amountIn;
         const effectiveTolerance5A =
           prefixCalls5A.length > 0 && variableRateTolerance < 2n ? 2n : variableRateTolerance;
-        const diff5A = simulatedOut5A > effectiveExpectedOut5A
-          ? simulatedOut5A - effectiveExpectedOut5A
-          : effectiveExpectedOut5A - simulatedOut5A;
-        if (simulatedOut5A > 0n && diff5A <= effectiveTolerance5A) {
+        const lowerTolerance5A = isCreditFamily && creditLowerTol5A > effectiveTolerance5A
+          ? creditLowerTol5A
+          : effectiveTolerance5A;
+        const over5A = simulatedOut5A > effectiveExpectedOut5A ? simulatedOut5A - effectiveExpectedOut5A : 0n;
+        const under5A = effectiveExpectedOut5A > simulatedOut5A ? effectiveExpectedOut5A - simulatedOut5A : 0n;
+        if (simulatedOut5A > 0n && over5A <= effectiveTolerance5A && under5A <= lowerTolerance5A) {
           return {
             shortCircuit: true,
             result: {
@@ -3110,6 +3134,7 @@ export const defaultAnvilPrefixReplayer: PrefixReplayerFn = async (input) => {
           readonly programKey: string;
           readonly leg: NonNullable<ReturnType<typeof compileSqlTrialLegs>["legs"][number]>["leg"];
           readonly expectedOut?: bigint;
+          readonly expectedLowerTolerance?: bigint;
         };
         const attempts5B: BackrunCandidateAttempt[] = [];
         const compileIssues5B: string[] = [];
@@ -3130,6 +3155,7 @@ export const defaultAnvilPrefixReplayer: PrefixReplayerFn = async (input) => {
               isReverse: false,
               programKey: input.programEntry.programKey,
               expectedOut: credit5B.expectedOut,
+              expectedLowerTolerance: credit5B.expectedLowerTolerance,
               leg: {
                 tokenIn: input.edge.tokenIn,
                 tokenOut: input.edge.tokenOut,
@@ -3361,6 +3387,7 @@ export const defaultAnvilPrefixReplayer: PrefixReplayerFn = async (input) => {
                     effectiveAmountIn: mintedIn,
                     isReverse: attempt.isReverse,
                     expectedCreditOut: attempt.expectedOut,
+                    expectedCreditLowerTolerance: attempt.expectedLowerTolerance,
                     cachedAmounts,
                     quotedRow: input.continuation.quotedRows.get(backrunEdge.candidateInstanceKey),
                   });

@@ -1785,6 +1785,364 @@
       }
     ]
   },
+  "runtimeMath": {
+    "version": 1,
+    "entries": {
+      "eulerRawBorrow": {
+        "model": "euler-v2:runtime-raw-borrow",
+        "version": 1
+      },
+      "eulerApplyCaps": {
+        "model": "euler-v2:runtime-apply-caps",
+        "version": 1
+      }
+    },
+    "models": [
+      {
+        "id": "euler-v2:runtime-raw-borrow",
+        "version": 1,
+        "inputs": [
+          "colQuote",
+          "debtQuote",
+          "debtScale",
+          "ltvBps",
+          "debtBps"
+        ],
+        "outputs": [
+          "safeRaw"
+        ],
+        "operations": [
+          {
+            "name": "num1",
+            "op": "mul",
+            "left": { "input": "colQuote" },
+            "right": { "input": "debtScale" }
+          },
+          {
+            "name": "ltvDebt",
+            "op": "mul",
+            "left": { "input": "ltvBps" },
+            "right": { "input": "debtBps" }
+          },
+          {
+            "name": "num",
+            "op": "mul",
+            "left": { "local": "num1" },
+            "right": { "local": "ltvDebt" }
+          },
+          {
+            "name": "den",
+            "op": "mul",
+            "left": { "input": "debtQuote" },
+            "right": { "constant": "100000000" }
+          },
+          {
+            "name": "rawMax",
+            "op": "div",
+            "left": { "local": "num" },
+            "right": { "local": "den" }
+          },
+          {
+            "name": "cap2",
+            "op": "min",
+            "left": { "local": "rawMax" },
+            "right": { "constant": "2" }
+          },
+          {
+            "name": "cap1",
+            "op": "min",
+            "left": { "local": "rawMax" },
+            "right": { "constant": "1" }
+          },
+          {
+            "name": "gt1",
+            "op": "sub",
+            "left": { "local": "cap2" },
+            "right": { "local": "cap1" }
+          },
+          {
+            "name": "safeRaw",
+            "op": "sub",
+            "left": { "local": "rawMax" },
+            "right": { "local": "gt1" }
+          }
+        ]
+      },
+      {
+        "id": "euler-v2:runtime-apply-caps",
+        "version": 1,
+        "inputs": [
+          "safeRaw",
+          "vaultCash",
+          "totalBorrows",
+          "rawBorrowCap"
+        ],
+        "outputs": [
+          "borrowOut"
+        ],
+        "operations": [
+          {
+            "name": "cappedCash",
+            "op": "min",
+            "left": { "input": "safeRaw" },
+            "right": { "input": "vaultCash" }
+          },
+          {
+            "name": "cappedMax",
+            "op": "min",
+            "left": { "local": "cappedCash" },
+            "right": { "constant": "340282366920938463463374607431768211455" }
+          },
+          {
+            "name": "isZeroCap",
+            "op": "eq",
+            "left": { "input": "rawBorrowCap" },
+            "right": { "constant": "0" }
+          },
+          {
+            "name": "capExp",
+            "op": "and",
+            "left": { "input": "rawBorrowCap" },
+            "right": { "constant": "63" }
+          },
+          {
+            "name": "capMant",
+            "op": "shr",
+            "left": { "input": "rawBorrowCap" },
+            "right": { "constant": "6" }
+          },
+          {
+            "name": "b0",
+            "op": "and",
+            "left": { "local": "capExp" },
+            "right": { "constant": "1" }
+          },
+          {
+            "name": "t0",
+            "op": "mul",
+            "left": { "local": "b0" },
+            "right": { "constant": "9" }
+          },
+          {
+            "name": "acc0",
+            "op": "add",
+            "left": { "constant": "1" },
+            "right": { "local": "t0" }
+          },
+          {
+            "name": "s1",
+            "op": "shr",
+            "left": { "local": "capExp" },
+            "right": { "constant": "1" }
+          },
+          {
+            "name": "b1",
+            "op": "and",
+            "left": { "local": "s1" },
+            "right": { "constant": "1" }
+          },
+          {
+            "name": "t1",
+            "op": "mul",
+            "left": { "local": "b1" },
+            "right": { "constant": "99" }
+          },
+          {
+            "name": "f1",
+            "op": "add",
+            "left": { "constant": "1" },
+            "right": { "local": "t1" }
+          },
+          {
+            "name": "acc1",
+            "op": "mul",
+            "left": { "local": "acc0" },
+            "right": { "local": "f1" }
+          },
+          {
+            "name": "s2",
+            "op": "shr",
+            "left": { "local": "capExp" },
+            "right": { "constant": "2" }
+          },
+          {
+            "name": "b2",
+            "op": "and",
+            "left": { "local": "s2" },
+            "right": { "constant": "1" }
+          },
+          {
+            "name": "t2",
+            "op": "mul",
+            "left": { "local": "b2" },
+            "right": { "constant": "9999" }
+          },
+          {
+            "name": "f2",
+            "op": "add",
+            "left": { "constant": "1" },
+            "right": { "local": "t2" }
+          },
+          {
+            "name": "acc2",
+            "op": "mul",
+            "left": { "local": "acc1" },
+            "right": { "local": "f2" }
+          },
+          {
+            "name": "s3",
+            "op": "shr",
+            "left": { "local": "capExp" },
+            "right": { "constant": "3" }
+          },
+          {
+            "name": "b3",
+            "op": "and",
+            "left": { "local": "s3" },
+            "right": { "constant": "1" }
+          },
+          {
+            "name": "t3",
+            "op": "mul",
+            "left": { "local": "b3" },
+            "right": { "constant": "99999999" }
+          },
+          {
+            "name": "f3",
+            "op": "add",
+            "left": { "constant": "1" },
+            "right": { "local": "t3" }
+          },
+          {
+            "name": "acc3",
+            "op": "mul",
+            "left": { "local": "acc2" },
+            "right": { "local": "f3" }
+          },
+          {
+            "name": "s4",
+            "op": "shr",
+            "left": { "local": "capExp" },
+            "right": { "constant": "4" }
+          },
+          {
+            "name": "b4",
+            "op": "and",
+            "left": { "local": "s4" },
+            "right": { "constant": "1" }
+          },
+          {
+            "name": "t4",
+            "op": "mul",
+            "left": { "local": "b4" },
+            "right": { "constant": "9999999999999999" }
+          },
+          {
+            "name": "f4",
+            "op": "add",
+            "left": { "constant": "1" },
+            "right": { "local": "t4" }
+          },
+          {
+            "name": "acc4",
+            "op": "mul",
+            "left": { "local": "acc3" },
+            "right": { "local": "f4" }
+          },
+          {
+            "name": "s5",
+            "op": "shr",
+            "left": { "local": "capExp" },
+            "right": { "constant": "5" }
+          },
+          {
+            "name": "b5",
+            "op": "and",
+            "left": { "local": "s5" },
+            "right": { "constant": "1" }
+          },
+          {
+            "name": "t5",
+            "op": "mul",
+            "left": { "local": "b5" },
+            "right": { "constant": "99999999999999999999999999999999" }
+          },
+          {
+            "name": "f5",
+            "op": "add",
+            "left": { "constant": "1" },
+            "right": { "local": "t5" }
+          },
+          {
+            "name": "pow10",
+            "op": "mul",
+            "left": { "local": "acc4" },
+            "right": { "local": "f5" }
+          },
+          {
+            "name": "mantPow",
+            "op": "mul",
+            "left": { "local": "capMant" },
+            "right": { "local": "pow10" }
+          },
+          {
+            "name": "decodedCap",
+            "op": "div",
+            "left": { "local": "mantPow" },
+            "right": { "constant": "100" }
+          },
+          {
+            "name": "tbPlus1",
+            "op": "add",
+            "left": { "input": "totalBorrows" },
+            "right": { "constant": "1" }
+          },
+          {
+            "name": "clampedTb",
+            "op": "min",
+            "left": { "local": "decodedCap" },
+            "right": { "local": "tbPlus1" }
+          },
+          {
+            "name": "capRoom",
+            "op": "sub",
+            "left": { "local": "decodedCap" },
+            "right": { "local": "clampedTb" }
+          },
+          {
+            "name": "cappedBoth",
+            "op": "min",
+            "left": { "local": "cappedMax" },
+            "right": { "local": "capRoom" }
+          },
+          {
+            "name": "hasCap",
+            "op": "sub",
+            "left": { "constant": "1" },
+            "right": { "local": "isZeroCap" }
+          },
+          {
+            "name": "branchZero",
+            "op": "mul",
+            "left": { "local": "isZeroCap" },
+            "right": { "local": "cappedMax" }
+          },
+          {
+            "name": "branchCap",
+            "op": "mul",
+            "left": { "local": "hasCap" },
+            "right": { "local": "cappedBoth" }
+          },
+          {
+            "name": "borrowOut",
+            "op": "add",
+            "left": { "local": "branchZero" },
+            "right": { "local": "branchCap" }
+          }
+        ]
+      }
+    ]
+  },
   "execution": {
     "version": 2,
     "settlement": {
@@ -1799,6 +2157,180 @@
     ],
     "requireCanonicalSource": true,
     "steps": [
+      {
+        "id": "readShares",
+        "static": true,
+        "call": {
+          "target": "$descriptor.colVault",
+          "signature": "function convertToShares(uint256) view returns(uint256)",
+          "args": [
+            {
+              "runtime": "amountIn"
+            }
+          ],
+          "save": {
+            "colShares": 0
+          },
+          "checks": [
+            {
+              "left": {
+                "runtime": "colShares"
+              },
+              "operator": "gte",
+              "right": 1
+            }
+          ]
+        }
+      },
+      {
+        "id": "readColQuote",
+        "static": true,
+        "call": {
+          "target": "$descriptor.oracle",
+          "signature": "function getQuotes(uint256,address,address) view returns(uint256,uint256)",
+          "args": [
+            {
+              "runtime": "colShares"
+            },
+            "$descriptor.colVault",
+            "$descriptor.unitOfAccount"
+          ],
+          "save": {
+            "colQuote": 0
+          },
+          "checks": [
+            {
+              "left": {
+                "runtime": "colQuote"
+              },
+              "operator": "gte",
+              "right": 1
+            }
+          ]
+        }
+      },
+      {
+        "id": "readDebtQuote",
+        "static": true,
+        "call": {
+          "target": "$descriptor.oracle",
+          "signature": "function getQuotes(uint256,address,address) view returns(uint256,uint256)",
+          "args": [
+            "$descriptor.debtScale",
+            "$descriptor.tokenOut",
+            "$descriptor.unitOfAccount"
+          ],
+          "save": {
+            "debtQuote": 1
+          },
+          "checks": [
+            {
+              "left": {
+                "runtime": "debtQuote"
+              },
+              "operator": "gte",
+              "right": 1
+            }
+          ]
+        }
+      },
+      {
+        "id": "computeRawBorrow",
+        "math": {
+          "model": "eulerRawBorrow",
+          "inputs": {
+            "colQuote": {
+              "runtime": "colQuote"
+            },
+            "debtQuote": {
+              "runtime": "debtQuote"
+            },
+            "debtScale": "$descriptor.debtScale",
+            "ltvBps": "$descriptor.ltvBps",
+            "debtBps": "9990"
+          },
+          "outputs": {
+            "safeRaw": "safeRaw"
+          },
+          "checks": [
+            {
+              "left": {
+                "runtime": "safeRaw"
+              },
+              "operator": "gte",
+              "right": 1
+            }
+          ]
+        }
+      },
+      {
+        "id": "readCash",
+        "static": true,
+        "call": {
+          "target": "$descriptor.debtVault",
+          "signature": "function cash() view returns(uint256)",
+          "args": [],
+          "save": {
+            "vaultCash": 0
+          }
+        }
+      },
+      {
+        "id": "readBorrows",
+        "static": true,
+        "call": {
+          "target": "$descriptor.debtVault",
+          "signature": "function totalBorrows() view returns(uint256)",
+          "args": [],
+          "save": {
+            "totalBorrows": 0
+          }
+        }
+      },
+      {
+        "id": "readCaps",
+        "static": true,
+        "call": {
+          "target": "$descriptor.debtVault",
+          "signature": "function caps() view returns(uint16,uint16)",
+          "args": [],
+          "save": {
+            "rawBorrowCap": 1
+          }
+        }
+      },
+      {
+        "id": "computeFinalBorrow",
+        "math": {
+          "model": "eulerApplyCaps",
+          "inputs": {
+            "safeRaw": {
+              "runtime": "safeRaw"
+            },
+            "vaultCash": {
+              "runtime": "vaultCash"
+            },
+            "totalBorrows": {
+              "runtime": "totalBorrows"
+            },
+            "rawBorrowCap": {
+              "runtime": "rawBorrowCap"
+            }
+          },
+          "outputs": {
+            "borrowOut": "borrowOut"
+          },
+          "checks": [
+            {
+              "left": {
+                "runtime": "borrowOut"
+              },
+              "operator": "gte",
+              "right": 1
+            }
+          ]
+        }
+      },
       {
         "id": "enableCollateral",
         "call": {
@@ -1846,7 +2378,9 @@
           "target": "$descriptor.debtVault",
           "signature": "function borrow(uint256,address) returns(uint256)",
           "args": [
-            "$creditQuote.amountOut",
+            {
+              "runtime": "borrowOut"
+            },
             "$executor"
           ]
         }
@@ -1865,7 +2399,9 @@
         "kind": "credit",
         "token": "$route.tokenOut",
         "account": "$recipient",
-        "equals": "$creditQuote.amountOut",
+        "equals": {
+          "runtime": "borrowOut"
+        },
         "minimum": "$minAmountOut"
       },
       {

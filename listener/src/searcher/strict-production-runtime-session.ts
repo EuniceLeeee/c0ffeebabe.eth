@@ -2195,7 +2195,26 @@ export class StrictProductionRuntimeSession {
     }
     const route = this.#resolve(input.edge, variantId);
     if (route.kind === "credit") {
-      if (input.creditRuntimeRate === undefined) return null;
+      const canCacheCredit =
+        input.creditRuntimeRate === undefined &&
+        input.runtimeEvidence.length === 0 &&
+        input.settlement === undefined;
+      if (canCacheCredit) {
+        const cacheKey = `${route.edge.canonicalEdgeId}:${cachedLowerAddress(input.executor)}`;
+        const cached = this.#runtimeLegCache.get(cacheKey);
+        if (cached !== undefined) return cached;
+        const built = buildCreditRuntimeAmountLeg({
+          family: route.family,
+          route: route.handle,
+          source: this.source,
+          runtime: this.#runtime,
+          executor: input.executor,
+          runtimeEvidence: input.runtimeEvidence,
+          actionOwnership: this.#catalog,
+        });
+        this.#runtimeLegCache.set(cacheKey, built);
+        return built;
+      }
       return buildCreditRuntimeAmountLeg({
         family: route.family,
         route: route.handle,
@@ -2204,7 +2223,7 @@ export class StrictProductionRuntimeSession {
         executor: input.executor,
         runtimeEvidence: input.runtimeEvidence,
         actionOwnership: this.#catalog,
-        creditRuntimeRate: input.creditRuntimeRate,
+        ...(input.creditRuntimeRate === undefined ? {} : { creditRuntimeRate: input.creditRuntimeRate }),
         ...(input.settlement === undefined ? {} : { settlement: input.settlement }),
       });
     }

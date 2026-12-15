@@ -32,6 +32,12 @@ const deeplyFrozen = (value: any, seen = new WeakSet<object>()): boolean => {
   return Object.isFrozen(value) && Object.values(Object.getOwnPropertyDescriptors(value))
     .every(descriptor => "value" in descriptor && deeplyFrozen(descriptor.value, seen));
 };
+const referencesCreditQuote = (value: unknown): boolean => {
+  if (typeof value === "string") return value === "$creditQuote" || value.startsWith("$creditQuote.");
+  if (!value || typeof value !== "object") return false;
+  if (Array.isArray(value)) return value.some(referencesCreditQuote);
+  return Object.values(value).some(referencesCreditQuote);
+};
 
 /** One generic selector compiler for standing-position entries. The declaration
  * owns reads and arithmetic; the existing Credit issuer owns evidence and the
@@ -246,8 +252,10 @@ export function compileSelectorNativeCreditFamily(raw: unknown): FamilyPlugin<"c
         if (input.amountIn <= 0n || input.amountIn > MaxUint256 || input.quotedAmountOut <= 0n || input.quotedAmountOut > MaxUint256 ||
             input.minAmountOut <= 0n || input.minAmountOut > input.quotedAmountOut) throw new Error("Credit execution amount bounds");
         if (input.settlement?.kind === "direct") throw new Error("Credit position execution must settle with its bound executor");
+        const liveState = input.liveState ?? evidence?.result;
         const program = buildDeclarativeExecutionProgram(runtime.execution(input.descriptor.candidate), runtime.environment({ ...env,
-          source: evidence.source, recipient: input.executor, settlementRequested: false, creditQuote: { amountOut: input.quotedAmountOut } }), runtime.values);
+          ...(liveState === undefined ? {} : { liveState }),
+          source: evidence.source, recipient: input.executor, settlementRequested: false, creditQuote: { amountOut: input.quotedAmountOut } }), runtime.values, runtime.executionOptions);
         return { requirements: [], nodes: [{ adapterId: actionId, target: input.route.target,
           tokenIn: input.route.tokenIn, tokenOut: input.route.tokenOut, amount: input.amountIn,
           params: { runtimeAmountProgram: hexlify(program.bytes()) }, children: [] }] };
@@ -258,39 +266,64 @@ export function compileSelectorNativeCreditFamily(raw: unknown): FamilyPlugin<"c
       ]; } },
     credit: credit.definition, actionAdapters: [action],
   } as FamilyPlugin<"credit">;
-  registerCreditRuntimeLegBuilder(plugin, (input: Data) => {
-    const rate = input.creditRuntimeRate as { readonly amountIn: bigint; readonly amountOut: bigint } | undefined;
-    if (!rate) return null;
-    if (typeof rate.amountIn !== "bigint" || typeof rate.amountOut !== "bigint" ||
-        rate.amountIn <= 0n || rate.amountOut <= 0n || rate.amountIn > MaxUint256 || rate.amountOut > MaxUint256) {
-      return null;
-    }
-    const env = mapped(input);
-    const runtime = runtimeFor(input.descriptor);
-    const g = gcdBigInt(rate.amountOut, rate.amountIn);
-    let num = rate.amountOut / g;
-    let den = rate.amountIn / g;
-    // Bound num <= 2^120 so amountIn * num stays well below 2^256; round ratio strictly DOWN so debt never exceeds LTV.
-    if (num > (1n << 120n)) {
-      const shift = BigInt(num.toString(2).length - 120);
-      num >>= shift;
-      den = (den >> shift) + 1n;
-      if (num <= 0n) return null;
-    }
-    const program = buildDeclarativeExecutionProgram(
-      runtime.execution(input.descriptor.candidate),
-      runtime.environment({
-        ...env,
-        source: input.source,
-        recipient: input.executor,
-        settlementRequested: false,
-        minAmountOut: 1n,
-        creditQuote: { amountOut: { runtime: "creditAmountOut" } },
-      }),
-      runtime.values,
-      { creditRuntimeRate: { num, den } },
-    );
-    return { actionAdapterId: actionId, program: hexlify(program.bytes()) };
-  });
+  const allSelfContained = executionDefinition.programs.every(
+    program => program.execution !== undefined && !referencesCreditQuote(program.execution),
+  );
+  registerCreditRuntimeLegBuilder(
+    plugin,
+    (input: Data) => {
+      const env = mapped(input);
+      const runtime = runtimeFor(input.descriptor);
+      const execDecl = runtime.execution(input.descriptor.candidate);
+      if (!referencesCreditQuote(execDecl)) {
+        const built = runtime.buildRuntimeLeg({
+          ...env,
+          ...(input.liveState === undefined ? {} : { liveState: input.liveState }),
+          source: input.source,
+          recipient: input.executor,
+          settlementRequested: false,
+          minAmountOut: 1n,
+        });
+        if (!built) return null;
+        return {
+          actionAdapterId: actionId,
+          program: built.program,
+          ...(built.inputMode === undefined ? {} : { inputMode: built.inputMode }),
+        };
+      }
+      const rate = input.creditRuntimeRate as { readonly amountIn: bigint; readonly amountOut: bigint } | undefined;
+      if (!rate) return null;
+      if (typeof rate.amountIn !== "bigint" || typeof rate.amountOut !== "bigint" ||
+          rate.amountIn <= 0n || rate.amountOut <= 0n || rate.amountIn > MaxUint256 || rate.amountOut > MaxUint256) {
+        return null;
+      }
+      const g = gcdBigInt(rate.amountOut, rate.amountIn);
+      let num = rate.amountOut / g;
+      let den = rate.amountIn / g;
+      // Bound num <= 2^120 so amountIn * num stays well below 2^256; round ratio strictly DOWN so debt never exceeds LTV.
+      if (num > (1n << 120n)) {
+        const shift = BigInt(num.toString(2).length - 120);
+        num >>= shift;
+        den = (den >> shift) + 1n;
+        if (num <= 0n) return null;
+      }
+      const program = buildDeclarativeExecutionProgram(
+        execDecl,
+        runtime.environment({
+          ...env,
+          ...(input.liveState === undefined ? {} : { liveState: input.liveState }),
+          source: input.source,
+          recipient: input.executor,
+          settlementRequested: false,
+          minAmountOut: 1n,
+          creditQuote: { amountOut: { runtime: "creditAmountOut" } },
+        }),
+        runtime.values,
+        { ...runtime.executionOptions, creditRuntimeRate: { num, den } },
+      );
+      return { actionAdapterId: actionId, program: hexlify(program.bytes()) };
+    },
+    { selfContainedBatchProbe: allSelfContained },
+  );
   return plugin;
 }

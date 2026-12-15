@@ -215,6 +215,7 @@ import { liveDryRunEnabled } from "../live-signer.js";
 import {
   buildMultiCreditProgramAliases,
   createLiveStartupExecutionPreflight,
+  isBatchProbeCreditEdge,
   quoteLiveEffectiveDirection,
   resolveLiveSqlInputPathHops,
 } from "../live-sql-pricing-admission.js";
@@ -1140,7 +1141,7 @@ export function createBlockScanPriceRuntime(input: {
   let cachedCreditEdgesList: readonly TokenEdge[] = [];
   const getCreditEdges = (edges: readonly TokenEdge[]): readonly TokenEdge[] => {
     if (cachedCreditEdgesSourceRef === edges) return cachedCreditEdgesList;
-    const filtered = edges.filter((e) => e.leavesStandingPosition);
+    const filtered = edges.filter((e) => e.leavesStandingPosition && !isBatchProbeCreditEdge(e));
     if (Object.isFrozen(edges)) {
       cachedCreditEdgesSourceRef = edges;
       cachedCreditEdgesList = filtered;

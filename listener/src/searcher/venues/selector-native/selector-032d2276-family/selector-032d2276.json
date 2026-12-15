@@ -42,7 +42,8 @@
     },
     "inputs": [
       "transactionOrigin",
-      "prefix"
+      "prefix",
+      "liveState"
     ]
   },
   "binding": {
@@ -771,8 +772,269 @@
       }
     ]
   },
-  "execution": {
+  "runtimeMath": {
     "version": 1,
+    "entries": {
+      "fluidVerifyConfig": {
+        "model": "fluid-credit:verify-config",
+        "version": 1
+      },
+      "fluidRuntimeBorrow": {
+        "model": "fluid-credit:runtime-borrow",
+        "version": 1
+      }
+    },
+    "models": [
+      {
+        "id": "fluid-credit:verify-config",
+        "version": 1,
+        "inputs": [
+          "packedConfig"
+        ],
+        "outputs": [
+          "configOracle"
+        ],
+        "operations": [
+          {
+            "name": "shifted",
+            "op": "shr",
+            "left": { "input": "packedConfig" },
+            "right": { "constant": "96" }
+          },
+          {
+            "name": "configOracle",
+            "op": "and",
+            "left": { "local": "shifted" },
+            "right": { "constant": "1461501637330902918203684832716283019655932542975" }
+          }
+        ]
+      },
+      {
+        "id": "fluid-credit:runtime-borrow",
+        "version": 1,
+        "inputs": [
+          "amountIn",
+          "packedConfig",
+          "oracleRate",
+          "supplyEx",
+          "borrowEx",
+          "debtBps"
+        ],
+        "outputs": [
+          "borrowOut",
+          "debtRaw"
+        ],
+        "operations": [
+          {
+            "name": "c1e12",
+            "op": "add",
+            "left": { "constant": "0" },
+            "right": { "constant": "1000000000000" }
+          },
+          {
+            "name": "rawOracleNum",
+            "op": "mul",
+            "left": { "input": "oracleRate" },
+            "right": { "input": "supplyEx" }
+          },
+          {
+            "name": "rawOracle",
+            "op": "div",
+            "left": { "local": "rawOracleNum" },
+            "right": { "input": "borrowEx" }
+          },
+          {
+            "name": "cappedOracle",
+            "op": "min",
+            "left": { "local": "rawOracle" },
+            "right": { "constant": "1000000000000000000000000000000000000000000000" }
+          },
+          {
+            "name": "colScaled",
+            "op": "mul",
+            "left": { "input": "amountIn" },
+            "right": { "local": "c1e12" }
+          },
+          {
+            "name": "collateralRaw",
+            "op": "div",
+            "left": { "local": "colScaled" },
+            "right": { "input": "supplyEx" }
+          },
+          {
+            "name": "cfShift",
+            "op": "shr",
+            "left": { "input": "packedConfig" },
+            "right": { "constant": "32" }
+          },
+          {
+            "name": "cfTenths",
+            "op": "and",
+            "left": { "local": "cfShift" },
+            "right": { "constant": "1023" }
+          },
+          {
+            "name": "cfBps",
+            "op": "mul",
+            "left": { "local": "cfTenths" },
+            "right": { "constant": "10" }
+          },
+          {
+            "name": "feeShift",
+            "op": "shr",
+            "left": { "input": "packedConfig" },
+            "right": { "constant": "82" }
+          },
+          {
+            "name": "feeBps",
+            "op": "and",
+            "left": { "local": "feeShift" },
+            "right": { "constant": "1023" }
+          },
+          {
+            "name": "c10k",
+            "op": "add",
+            "left": { "constant": "0" },
+            "right": { "constant": "10000" }
+          },
+          {
+            "name": "cfOracleNum",
+            "op": "mul",
+            "left": { "local": "cappedOracle" },
+            "right": { "local": "cfBps" }
+          },
+          {
+            "name": "cfOracle",
+            "op": "div",
+            "left": { "local": "cfOracleNum" },
+            "right": { "local": "c10k" }
+          },
+          {
+            "name": "baseNetNum",
+            "op": "mul",
+            "left": { "local": "collateralRaw" },
+            "right": { "local": "cfOracle" }
+          },
+          {
+            "name": "baseNet",
+            "op": "div",
+            "left": { "local": "baseNetNum" },
+            "right": { "constant": "1000000000000000000000000000" }
+          },
+          {
+            "name": "netNum",
+            "op": "mul",
+            "left": { "local": "baseNet" },
+            "right": { "constant": "2000" }
+          },
+          {
+            "name": "maxNetDebtRaw",
+            "op": "div",
+            "left": { "local": "netNum" },
+            "right": { "constant": "2003" }
+          },
+          {
+            "name": "clamp2Net",
+            "op": "min",
+            "left": { "local": "maxNetDebtRaw" },
+            "right": { "constant": "2" }
+          },
+          {
+            "name": "sub2Net",
+            "op": "sub",
+            "left": { "local": "maxNetDebtRaw" },
+            "right": { "local": "clamp2Net" }
+          },
+          {
+            "name": "debtNum",
+            "op": "mul",
+            "left": { "local": "sub2Net" },
+            "right": { "constant": "1000000000" }
+          },
+          {
+            "name": "maxDebtRaw",
+            "op": "div",
+            "left": { "local": "debtNum" },
+            "right": { "constant": "1000000001" }
+          },
+          {
+            "name": "prinNum",
+            "op": "mul",
+            "left": { "local": "maxDebtRaw" },
+            "right": { "local": "c10k" }
+          },
+          {
+            "name": "feeDen",
+            "op": "add",
+            "left": { "local": "c10k" },
+            "right": { "local": "feeBps" }
+          },
+          {
+            "name": "maxPrincipal",
+            "op": "div",
+            "left": { "local": "prinNum" },
+            "right": { "local": "feeDen" }
+          },
+          {
+            "name": "clamp2Prin",
+            "op": "min",
+            "left": { "local": "maxPrincipal" },
+            "right": { "constant": "2" }
+          },
+          {
+            "name": "sub2Prin",
+            "op": "sub",
+            "left": { "local": "maxPrincipal" },
+            "right": { "local": "clamp2Prin" }
+          },
+          {
+            "name": "boundNum",
+            "op": "mul",
+            "left": { "local": "sub2Prin" },
+            "right": { "input": "borrowEx" }
+          },
+          {
+            "name": "rawBoundLow",
+            "op": "div",
+            "left": { "local": "boundNum" },
+            "right": { "local": "c1e12" }
+          },
+          {
+            "name": "boundLow",
+            "op": "min",
+            "left": { "local": "rawBoundLow" },
+            "right": { "constant": "170141183460469231731687303715884105727" }
+          },
+          {
+            "name": "outNum",
+            "op": "mul",
+            "left": { "local": "boundLow" },
+            "right": { "input": "debtBps" }
+          },
+          {
+            "name": "borrowOut",
+            "op": "div",
+            "left": { "local": "outNum" },
+            "right": { "local": "c10k" }
+          },
+          {
+            "name": "debtRawNum",
+            "op": "mul",
+            "left": { "local": "borrowOut" },
+            "right": { "local": "c1e12" }
+          },
+          {
+            "name": "debtRaw",
+            "op": "div",
+            "left": { "local": "debtRawNum" },
+            "right": { "input": "borrowEx" }
+          }
+        ]
+      }
+    ]
+  },
+  "execution": {
+    "version": 2,
     "settlement": {
       "directOutput": false
     },
@@ -782,29 +1044,196 @@
       "$descriptor.borrowToken"
     ],
     "requireCanonicalSource": true,
-    "approval": {
-      "token": "$route.tokenIn",
-      "spender": "$descriptor.vault",
-      "mode": "exact-clear",
-      "verifyAllowance": true
-    },
-    "call": {
-      "target": "$descriptor.vault",
-      "signature": "function operate(uint256,int256,int256,address) returns(uint256,int256,int256)",
-      "args": [
-        {
-          "op": "uint",
+    "steps": [
+      {
+        "id": "readConfig",
+        "static": true,
+        "call": {
+          "target": "$descriptor.vault",
+          "signature": "function readFromStorage(bytes32) view returns(uint256)",
           "args": [
-            "0"
+            "$constants.configSlot"
+          ],
+          "save": {
+            "packedConfig": 0
+          }
+        }
+      },
+      {
+        "id": "verifyConfig",
+        "math": {
+          "model": "fluidVerifyConfig",
+          "inputs": {
+            "packedConfig": {
+              "runtime": "packedConfig"
+            }
+          },
+          "outputs": {
+            "configOracle": "configOracle"
+          },
+          "checks": [
+            {
+              "left": {
+                "runtime": "configOracle"
+              },
+              "operator": "eq",
+              "right": {
+                "op": "uint",
+                "args": [
+                  "$liveState.oracle"
+                ]
+              }
+            },
+            {
+              "left": "1000000000000000000000000000000",
+              "operator": "gte",
+              "right": {
+                "runtime": "amountIn"
+              }
+            }
           ]
+        }
+      },
+      {
+        "id": "readOracle",
+        "static": true,
+        "call": {
+          "target": "$liveState.oracle",
+          "signature": "function getExchangeRateOperate() view returns(uint256)",
+          "args": [],
+          "save": {
+            "oracleRate": 0
+          },
+          "checks": [
+            {
+              "left": {
+                "runtime": "oracleRate"
+              },
+              "operator": "gte",
+              "right": "$constants.minOracleRate"
+            },
+            {
+              "left": "$constants.maxOracleRate",
+              "operator": "gte",
+              "right": {
+                "runtime": "oracleRate"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "id": "readPrices",
+        "static": true,
+        "call": {
+          "target": "$descriptor.vault",
+          "signature": "function updateExchangePrices(uint256) view returns(uint256,uint256,uint256,uint256)",
+          "args": [
+            {
+              "runtime": "packedConfig"
+            }
+          ],
+          "save": {
+            "supplyEx": 2,
+            "borrowEx": 3
+          },
+          "checks": [
+            {
+              "left": {
+                "runtime": "supplyEx"
+              },
+              "operator": "gte",
+              "right": "1000000000000"
+            },
+            {
+              "left": "18446744073709551615",
+              "operator": "gte",
+              "right": {
+                "runtime": "supplyEx"
+              }
+            },
+            {
+              "left": {
+                "runtime": "borrowEx"
+              },
+              "operator": "gte",
+              "right": "1000000000000"
+            }
+          ]
+        }
+      },
+      {
+        "id": "computeBorrow",
+        "math": {
+          "model": "fluidRuntimeBorrow",
+          "inputs": {
+            "amountIn": {
+              "runtime": "amountIn"
+            },
+            "packedConfig": {
+              "runtime": "packedConfig"
+            },
+            "oracleRate": {
+              "runtime": "oracleRate"
+            },
+            "supplyEx": {
+              "runtime": "supplyEx"
+            },
+            "borrowEx": {
+              "runtime": "borrowEx"
+            },
+            "debtBps": "9990"
+          },
+          "outputs": {
+            "borrowOut": "borrowOut",
+            "debtRaw": "debtRaw"
+          },
+          "checks": [
+            {
+              "left": {
+                "runtime": "borrowOut"
+              },
+              "operator": "gte",
+              "right": "10000"
+            },
+            {
+              "left": {
+                "runtime": "debtRaw"
+              },
+              "operator": "gte",
+              "right": "10000"
+            }
+          ]
+        }
+      },
+      {
+        "id": "operate",
+        "approval": {
+          "token": "$route.tokenIn",
+          "spender": "$descriptor.vault",
+          "mode": "exact-clear"
         },
-        {
-          "runtime": "amountIn"
-        },
-        "$creditQuote.amountOut",
-        "$executor"
-      ]
-    },
+        "call": {
+          "target": "$descriptor.vault",
+          "signature": "function operate(uint256,int256,int256,address) returns(uint256,int256,int256)",
+          "args": [
+            {
+              "op": "uint",
+              "args": [
+                "0"
+              ]
+            },
+            {
+              "runtime": "amountIn"
+            },
+            {
+              "runtime": "borrowOut"
+            },
+            "$executor"
+          ]
+        }
+      }
+    ],
     "effects": [
       {
         "kind": "debit",
@@ -818,7 +1247,9 @@
         "kind": "credit",
         "token": "$route.tokenOut",
         "account": "$recipient",
-        "equals": "$creditQuote.amountOut",
+        "equals": {
+          "runtime": "borrowOut"
+        },
         "minimum": "$minAmountOut"
       },
       {

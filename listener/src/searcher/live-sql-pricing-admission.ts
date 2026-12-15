@@ -49,6 +49,33 @@ export interface MultiCreditProgramAlias {
   readonly alias: string;
 }
 
+function referencesCreditQuoteExpr(value: unknown): boolean {
+  if (typeof value === "string") return value === "$creditQuote" || value.startsWith("$creditQuote.");
+  if (!value || typeof value !== "object") return false;
+  if (Array.isArray(value)) return value.some(referencesCreditQuoteExpr);
+  return Object.values(value).some(referencesCreditQuoteExpr);
+}
+
+const batchProbeCreditSelectors: ReadonlySet<string> = new Set(
+  [...sqlSelectorModules.values()].flatMap((m) => {
+    if (m.definition.domain !== "credit") return [];
+    const execDef = sqlExecutionDefinitionForModule(m.definition);
+    const entries = selectExecutionPrograms(execDef);
+    if (entries.length === 0) return [];
+    const selfContained = entries.every(
+      (e) => e.program.execution !== undefined && !referencesCreditQuoteExpr(e.program.execution),
+    );
+    return selfContained ? [execDef.selector.toLowerCase()] : [];
+  }),
+);
+
+/** True when a standing-credit edge compiles into a self-contained 0-RPC BatchProbe program. */
+export function isBatchProbeCreditEdge(edge: Pick<TokenEdge, "adapterId" | "leavesStandingPosition">): boolean {
+  if (!edge.leavesStandingPosition) return false;
+  const match = /^execution:(0x[0-9a-f]{8}):/i.exec(edge.adapterId);
+  return match ? batchProbeCreditSelectors.has(match[1]!.toLowerCase()) : false;
+}
+
 export function buildMultiCreditProgramAliases(): readonly MultiCreditProgramAlias[] {
   return [...sqlSelectorModules.values()].flatMap((m) => {
     if (m.definition.domain !== "credit") return [];
@@ -129,22 +156,20 @@ export async function quoteLiveEffectiveDirection(input: {
   readonly onResultKind?: (kind: "simulated" | "exact") => void;
 }): Promise<Awaited<ReturnType<EffectiveMidQuote>>> {
   const { request, source, maxInputPathHops, control, sessions, strictQuotes } = input;
-  const simulated = request.edge.leavesStandingPosition
-    ? undefined
-    : await input.startupExecutionPreflight?.quoteEffective?.({
-        edge: request.edge,
-        amountIn: request.amountIn,
-        source,
-        reference: request.reference,
-        maxInputPathHops,
-        entryTokens: input.entryTokens,
-        edges: input.quoteEdges,
-        control,
-        prepareQuote: sessions.prepareInnerQuote,
-        sessionFor: sessions.sessionFor,
-        ...(request.lane === undefined ? {} : { lane: request.lane }),
-        ...(input.steadyState ? { steadyState: true } : {}),
-      });
+  const simulated = await input.startupExecutionPreflight?.quoteEffective?.({
+    edge: request.edge,
+    amountIn: request.amountIn,
+    source,
+    reference: request.reference,
+    maxInputPathHops,
+    entryTokens: input.entryTokens,
+    edges: input.quoteEdges,
+    control,
+    prepareQuote: sessions.prepareInnerQuote,
+    sessionFor: sessions.sessionFor,
+    ...(request.lane === undefined ? {} : { lane: request.lane }),
+    ...(input.steadyState ? { steadyState: true } : {}),
+  });
   if (simulated !== undefined) {
     input.onResultKind?.("simulated");
     return simulated;

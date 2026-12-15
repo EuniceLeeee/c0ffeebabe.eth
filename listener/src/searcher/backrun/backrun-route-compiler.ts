@@ -182,13 +182,9 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
     const effectiveQuote = quoteOverride ?? baseQuote;
     const variantId = baseQuote?.variantId;
     const cacheKey = `${edgeId}\u001f${variantId ?? ""}`;
-    if (!isCredit) {
-      const cached = this.legCache.get(cacheKey);
-      if (cached !== undefined) {
-        return { ...cached, instanceKey: shadow.instanceKey };
-      }
-    } else if (!effectiveQuote || effectiveQuote.amountIn <= 0n || effectiveQuote.amountOut <= 0n) {
-      return null;
+    const cached = this.legCache.get(cacheKey);
+    if (cached !== undefined) {
+      return { ...cached, instanceKey: shadow.instanceKey };
     }
 
     const legSession = this.opts.getLegSession(tokenEdge);
@@ -235,20 +231,28 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
         ) {
           continue;
         }
-        const built = legSession.buildRuntimeAmountLeg({
+        // Self-contained BatchProbe credit legs compile with 0 quote rate dependency and are cacheable;
+        // legacy credit legs that still reference $creditQuote return null here and fall back to creditRuntimeRate.
+        let built = legSession.buildRuntimeAmountLeg({
           edge: tokenEdge,
           executor: this.executorAddress,
           runtimeEvidence: [],
           ...(vId !== undefined ? { variantId: vId } : {}),
-          ...(isCredit && effectiveQuote
-            ? {
-                creditRuntimeRate: {
-                  amountIn: effectiveQuote.amountIn,
-                  amountOut: effectiveQuote.amountOut,
-                },
-              }
-            : {}),
         });
+        let usedRateFallback = false;
+        if (!built && isCredit && effectiveQuote && effectiveQuote.amountIn > 0n && effectiveQuote.amountOut > 0n) {
+          usedRateFallback = true;
+          built = legSession.buildRuntimeAmountLeg({
+            edge: tokenEdge,
+            executor: this.executorAddress,
+            runtimeEvidence: [],
+            ...(vId !== undefined ? { variantId: vId } : {}),
+            creditRuntimeRate: {
+              amountIn: effectiveQuote.amountIn,
+              amountOut: effectiveQuote.amountOut,
+            },
+          });
+        }
         if (built) {
           const entry = {
             tokenIn: tokenEdge.tokenIn,
@@ -256,7 +260,7 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
             program: built.program,
             ...(built.inputMode !== undefined ? { inputMode: built.inputMode } : {}),
           };
-          if (!isCredit) {
+          if (!usedRateFallback) {
             if (this.legCache.size >= 32_768) this.legCache.clear();
             this.legCache.set(cacheKey, entry);
           }

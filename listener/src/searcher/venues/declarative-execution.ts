@@ -57,14 +57,26 @@ export type CreditRuntimeLegBuilder = (input: {
   readonly executor: string;
   readonly transactionOrigin?: string;
   readonly runtimeEvidence: readonly any[];
-  readonly creditRuntimeRate: { readonly amountIn: bigint; readonly amountOut: bigint };
+  readonly creditRuntimeRate?: { readonly amountIn: bigint; readonly amountOut: bigint };
+  readonly liveState?: unknown;
 }) => import("../../adapters/runtime-amount-program.js").RuntimeAmountLeg | null;
 const creditRuntimeLegBuilders = new WeakMap<object, CreditRuntimeLegBuilder>();
-export function registerCreditRuntimeLegBuilder(plugin: object, builder: CreditRuntimeLegBuilder): void {
+const selfContainedCreditPlugins = new WeakSet<object>();
+export function registerCreditRuntimeLegBuilder(
+  plugin: object,
+  builder: CreditRuntimeLegBuilder,
+  options?: { readonly selfContainedBatchProbe?: boolean },
+): void {
   creditRuntimeLegBuilders.set(plugin, builder);
+  if (options?.selfContainedBatchProbe) {
+    selfContainedCreditPlugins.add(plugin);
+  }
 }
 export function resolveCreditRuntimeLegBuilder(plugin: object): CreditRuntimeLegBuilder | undefined {
   return creditRuntimeLegBuilders.get(plugin);
+}
+export function isSelfContainedBatchProbeCreditPlugin(plugin: object): boolean {
+  return selfContainedCreditPlugins.has(plugin);
 }
 export interface DeclarativeQuoteOutput {
   readonly version: 1;
