@@ -11,6 +11,7 @@ import {
   canUseRawExecuteCalldata,
   loadBotVmRuntimeCode,
 } from "../../shared/executor/botvm-executor.js";
+import { resolveBlockScanExecutionRounding } from "../../shared/executor/amount-rounding.js";
 import {
   lowerResolvedPlanToDirectScript,
   type StaticLoweringSimLog,
@@ -59,6 +60,7 @@ export interface BackrunRouteCompilerOptions {
   readonly executorRuntimeCode?: string;
   readonly preferRawEntry?: boolean;
   readonly quoteProbeWeth?: bigint;
+  readonly quoteToleranceRawUnits?: bigint;
   readonly supportedFundingTokens?: readonly string[];
 }
 
@@ -76,8 +78,12 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
   readonly fastV3SweepSupported: boolean;
   readonly simulator?: EthSimulateV1Simulator;
   private readonly quoteProbeWeth: bigint;
+  private readonly quoteToleranceRawUnits: bigint;
   // Never store permanent `null` entries in `legCache` so transient RPC/authority hiccups cannot poison legs.
-  private readonly legCache = new Map<string, { tokenIn: string; tokenOut: string; program: string }>();
+  private readonly legCache = new Map<
+    string,
+    { tokenIn: string; tokenOut: string; program: string; inputMode?: "maximum" }
+  >();
   private readonly wethPrefixCache = new Map<string, readonly string[] | null>();
   private wethPrefixIndex: {
     readonly wethToToken: Map<string, Array<{ edgeId: string; instanceKey: string; out: bigint; inp: bigint; fast: boolean }>>;
@@ -91,6 +97,7 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
     this.executorRuntimeCode = opts.executorRuntimeCode;
     this.preferRawEntry = opts.preferRawEntry ?? true;
     this.quoteProbeWeth = opts.quoteProbeWeth ?? DEFAULT_QUOTE_PROBE_WETH;
+    this.quoteToleranceRawUnits = opts.quoteToleranceRawUnits ?? resolveBlockScanExecutionRounding();
     this.nativeCoinbaseSweepSupported = supportsBotVmNativeCoinbaseSweep(opts.executorRuntimeCode);
     this.fastV3SweepSupported = supportsBotVmV3FastOpcodes(opts.executorRuntimeCode);
     this.simulator = opts.simulator;
@@ -166,7 +173,7 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
   private compileLeg(
     edgeId: string,
     quoteOverride?: { readonly amountIn: bigint; readonly amountOut: bigint },
-  ): { tokenIn: string; tokenOut: string; program: string; instanceKey: string } | null {
+  ): { tokenIn: string; tokenOut: string; program: string; inputMode?: "maximum"; instanceKey: string } | null {
     const tokenEdge = this.opts.tokenEdgeById.get(edgeId);
     const shadow = this.opts.graph.getEdge(edgeId);
     if (!tokenEdge || !shadow) return null;
@@ -247,6 +254,7 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
             tokenIn: tokenEdge.tokenIn,
             tokenOut: tokenEdge.tokenOut,
             program: built.program,
+            ...(built.inputMode !== undefined ? { inputMode: built.inputMode } : {}),
           };
           if (!isCredit) {
             if (this.legCache.size >= 32_768) this.legCache.clear();
@@ -601,7 +609,12 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
       maxFlashAmountWeth = selected.maxFlashAmountWeth;
     }
 
-    const runtimeLegs: Array<{ tokenIn: string; tokenOut: string; program: string }> = [];
+    const runtimeLegs: Array<{
+      tokenIn: string;
+      tokenOut: string;
+      program: string;
+      inputMode?: "maximum";
+    }> = [];
     const usedInstances = new Set<string>();
     const usedPools = new Set<string>();
     let leavesStandingPosition = false;
@@ -611,7 +624,12 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
       const shadow = this.opts.graph.getEdge(eid);
       if (!leg || !shadow) return null;
       if (shadow.leavesStandingPosition) leavesStandingPosition = true;
-      runtimeLegs.push({ tokenIn: leg.tokenIn, tokenOut: leg.tokenOut, program: leg.program });
+      runtimeLegs.push({
+        tokenIn: leg.tokenIn,
+        tokenOut: leg.tokenOut,
+        program: leg.program,
+        ...(leg.inputMode !== undefined ? { inputMode: leg.inputMode } : {}),
+      });
       usedInstances.add(shadow.instanceKey.toLowerCase());
       for (const r of shadow.resources) usedPools.add(r.toLowerCase());
     }
@@ -661,7 +679,7 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
             amount: amountIn,
             params: {
               legs: JSON.stringify(runtimeLegs),
-              quoteToleranceRawUnits: 0n,
+              quoteToleranceRawUnits: this.quoteToleranceRawUnits,
               minimumReturn: amountIn + 1n,
             },
             children: [],

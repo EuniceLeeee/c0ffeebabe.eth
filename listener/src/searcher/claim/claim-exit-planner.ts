@@ -391,7 +391,7 @@ export interface ExitLegSessionLike {
     readonly executor: string;
     readonly runtimeEvidence: readonly [];
     readonly variantId?: string;
-  }): { readonly program: string } | null;
+  }): { readonly program: string; readonly inputMode?: "maximum" } | null;
 }
 
 /**
@@ -434,6 +434,7 @@ export function compileClaimExitRuntimeLeg(
           tokenIn: edge.tokenIn,
           tokenOut: edge.tokenOut,
           program: built.program,
+          ...(built.inputMode !== undefined ? { inputMode: built.inputMode } : {}),
         };
       }
     } catch {

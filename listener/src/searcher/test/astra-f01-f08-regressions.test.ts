@@ -1148,3 +1148,107 @@ test("F08: maxRound2Edges < 8 cap is strictly respected on fallback dependency p
   assert.equal(report.round2Funnel!.capped, 3);
   assert.equal(report.round2Funnel!.compiled, 0);
 });
+
+test("BackrunRouteCompilerImpl & compileClaimExitRuntimeLeg preserve inputMode=maximum (18->6 decimal truncation) and default 1-wei tolerance", async () => {
+  const { compileClaimExitRuntimeLeg } = await import("../claim/claim-exit-planner.js");
+  const { ethers } = await import("ethers");
+
+  const USDS = "0xdc035d45d973e3ec169d2276ddab16f1e407384f";
+  const makeTokEdge = (id: string, pool: string, selector: string, tokenIn: string, tokenOut: string) =>
+    Object.freeze({
+      canonicalEdgeId: id as CanonicalEdgeId,
+      instanceKey: `${selector}:${pool}`,
+      poolAddress: pool,
+      selector,
+      tokenIn,
+      tokenOut,
+      slotKind: "swap" as const,
+      ...deriveEdgeTaxonomy("swap"),
+    }) as unknown as TokenEdge;
+
+  const e1 = makeTokEdge("e1", "0x1111111111111111111111111111111111111111", "0xf2c07aae", ADDR.WETH.toLowerCase(), USDS);
+  const e2 = makeTokEdge("e2", "0xa188eec8f81263234da3622a406892f3d630f98c", "0x8d7ef9bb", USDS, ADDR.USDC.toLowerCase());
+  const e3 = makeTokEdge("e3", "0x3333333333333333333333333333333333333333", "0x128acb08", ADDR.USDC.toLowerCase(), ADDR.WETH.toLowerCase());
+
+  const graph = new BackrunOverlayGraph({ hopTokensPerStep: 0 });
+  const src = { number: 700, hash: "0x" + "77".repeat(32), generation: 700 };
+  graph.applyPricing({
+    graph: { edges: Object.freeze([e1, e2, e3]) },
+    sourceBlock: src.number,
+    sourceBlockHash: src.hash,
+    generation: src.generation,
+    effectiveMids: {
+      source: src,
+      reference: "default" as const,
+      referenceWethInput: 1n,
+      complete: true,
+      wallMs: 0,
+      rows: new Map(),
+    },
+  } as never);
+  graph.ensureStandbySlots(["e1", "e2", "e3"]);
+
+  let buildCount = 0;
+  const legSession = {
+    executionVariantIds: () => ["v0"],
+    ownsExecutionVariant: () => true,
+    confirmExecutionVariant: () => {},
+    buildRuntimeAmountLeg: ({ edge }: { edge: TokenEdge }) => {
+      buildCount++;
+      return edge.selector === "0x8d7ef9bb"
+        ? { program: "0x0100", inputMode: "maximum" as const }
+        : { program: "0x0100" };
+    },
+  };
+
+  const fundingSession = {
+    fundingLiquidityView: () => ({ borrowable: () => 10n * 10n ** 18n }),
+    fundingChoices: () => [{ actionAdapterId: "mock-flash", fundingId: "mock-1" }],
+    buildFundingRoot: (req: { children: readonly any[] }) => req.children[0],
+  };
+
+  const compiler = new BackrunRouteCompilerImpl({
+    graph,
+    getFundingSession: () => fundingSession as any,
+    getLegSession: () => legSession as any,
+    tokenEdgeById: new Map([["e1", e1], ["e2", e2], ["e3", e3]]),
+    executorAddress: "0xfF09D458a414F624Ad2B9D6277e8b5f0AcB0d4aB",
+    ownerAddress: "0x2222222222222222222222222222222222222222",
+    supportedFundingTokens: [ADDR.WETH.toLowerCase()],
+  });
+
+  // First compilation + second cached compilation must BOTH preserve inputMode="maximum" on hop index 1 (mask 0x02)
+  for (let pass = 0; pass < 2; pass++) {
+    const out = compiler.compileCycleExecution({
+      edgeIds: ["e1", "e2", "e3"],
+      amountInWeth: 10n ** 18n,
+      amountIn: 10n ** 18n,
+      sourceBlock: src.number,
+      sourceBlockHash: src.hash,
+      alreadyRotated: true,
+    });
+    assert.ok(out, `compileCycleExecution pass=${pass} must succeed`);
+    assert.equal(out.plan.root.params.quoteToleranceRawUnits, 1n);
+    const legs = JSON.parse(String(out.plan.root.params.legs));
+    assert.deepEqual(
+      legs.map((l: any) => l.inputMode),
+      [undefined, "maximum", undefined],
+    );
+    // Verify compiled 0x0c bytecode carries tolerance bit (0x80) | maximumInputMask bit (0x40) | count (3) = 0xc3, followed by mask byte 0x02 (1 << 1)
+    const { compilePlan } = await import("../../shared/compiler/compiler.js");
+    const scriptBytes = compilePlan(out.plan.root, "0xfF09D458a414F624Ad2B9D6277e8b5f0AcB0d4aB");
+    assert.equal(scriptBytes[0], 0x0c);
+    assert.equal(scriptBytes[36], 0xc3);
+    assert.equal(scriptBytes[37], 0x02);
+  }
+  assert.equal(buildCount, 3, "second pass must hit legCache while preserving inputMode");
+
+  // Claim exit leg compilation must also preserve inputMode="maximum"
+  const claimExit = compileClaimExitRuntimeLeg(
+    legSession as any,
+    e2,
+    "0xfF09D458a414F624Ad2B9D6277e8b5f0AcB0d4aB",
+  );
+  assert.ok(claimExit);
+  assert.equal(claimExit.inputMode, "maximum");
+});
