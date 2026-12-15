@@ -3487,6 +3487,35 @@ function resolveProgramKeyForQuotedEdge(
   return null;
 }
 
+export function familyHasUniqueDirectionProgram(
+  execEntries: readonly SelectedExecutionProgram[],
+  selector: string,
+  invalidatedPrograms: ReadonlySet<string>,
+): boolean {
+  if (execEntries.length <= 1) return false;
+  const dirCounts = new Map<string, number>();
+  for (const entry of execEntries) {
+    if (invalidatedPrograms.has(`${selector}:${entry.programKey}`)) continue;
+    const dirs = (
+      entry.program as {
+        readonly routes?: {
+          readonly directions?: ReadonlyArray<{ readonly id?: string; readonly enabled?: boolean }>;
+        };
+      }
+    ).routes?.directions;
+    if (!Array.isArray(dirs)) continue;
+    for (const d of dirs) {
+      if (d.enabled !== false && typeof d.id === "string" && d.id.length > 0) {
+        dirCounts.set(d.id, (dirCounts.get(d.id) ?? 0) + 1);
+      }
+    }
+  }
+  for (const count of dirCounts.values()) {
+    if (count === 1) return true;
+  }
+  return false;
+}
+
 function findUniqueProgramEntryByDirectionId(
   execEntries: readonly SelectedExecutionProgram[],
   directionId: string,
@@ -4406,7 +4435,7 @@ export async function runUnifiedProtocolAcceptance(
                   verifiedForward: validExcl,
                 });
               }
-              if (isOracleStandbyCapable && validExcl) {
+              if (isOracleStandbyCapable && (validExcl || (!progInvalid && Boolean(pKeyExcl)))) {
                 if (pKeyExcl) {
                   const sList = standbyByProg.get(pKeyExcl) ?? [];
                   sList.push(edge);
@@ -4668,7 +4697,7 @@ export async function runUnifiedProtocolAcceptance(
           }
         }
 
-        // Offline unique direction -> programKey identity binding for unquoted multi-program standby/excluded edges.
+        // Offline unique direction -> programKey identity binding for ALL unquoted edges of direction-partitioned multi-program families.
         // Never pairs by array index, never counts identity binding as quotedEdges, and rejects conflicting bindings.
         if (options.rpcUrl && /^0x[0-9a-f]{64}$/i.test(bundle.anchorBlockHash)) {
           const identityReadRequests = createBatchedJsonRpcIdentityReader(options.rpcUrl);
@@ -4681,17 +4710,12 @@ export async function runUnifiedProtocolAcceptance(
           const selectorByEdgeKey = new Map<string, string>();
           for (const ctx of familyContexts) {
             const isCreditFamily = (ctx.family.domain ?? ctx.def.domain) === "credit";
+            const hasUniqueDirProgram =
+              !isCreditFamily && familyHasUniqueDirectionProgram(ctx.execEntries, ctx.sel, facts.invalidatedPrograms);
             for (const edge of ctx.selEdges) {
               selectorByEdgeKey.set(edge.candidateInstanceKey, ctx.sel);
-              if (isCreditFamily || ctx.execEntries.length <= 1) continue;
+              if (!hasUniqueDirProgram) continue;
               if (bundle.continuation.quotedRows.has(edge.candidateInstanceKey)) continue;
-              const isValidObjectiveExcluded =
-                funnelReport.objectiveExcludedEdgeIds.has(edge.candidateInstanceKey) ||
-                bundle.exclusionStore.getValidExclusion(ctx.def, edge.candidateInstanceKey, {
-                  currentBlock: bundle.anchorBlock,
-                  maxAgeBlocks: ACCEPTANCE_REFRESH_INTERVAL_BLOCKS,
-                }) !== undefined;
-              if (!isValidObjectiveExcluded) continue;
               candidatesToBind.push({ ctx, edge });
             }
           }

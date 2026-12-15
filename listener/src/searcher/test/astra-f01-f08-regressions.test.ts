@@ -16,6 +16,7 @@ import {
   VictimOverlayEvaluator,
   type BackrunEvaluatedWave,
 } from "../backrun/victim-evaluator.js";
+import { familyHasUniqueDirectionProgram } from "./protocol-acceptance-test.js";
 import { computeEdgePricingDigests } from "../blockscan-live-continuation.js";
 import { parseBlockScanObservedHeader, observedBlockTopLevelTargets } from "../blockscan-observed-header.js";
 import { readBlockTouchedStateKeys } from "../blockscan-touched-state.js";
@@ -801,6 +802,30 @@ test("F06: BackrunRouteCompiler fails closed on unbound multi-variant dormant ed
   }).get(edgeId);
   assert.notEqual(dUnbound, dBoundA);
   assert.notEqual(dBoundA, dBoundB);
+
+  // 4. familyHasUniqueDirectionProgram distinguishes direction-partitioned Metric (true) from shared-direction V2 fee tiers (false)
+  assert.equal(
+    familyHasUniqueDirectionProgram(
+      [
+        { programKey: "p0", program: { routes: { directions: [{ id: "zero-for-one" }] } } } as any,
+        { programKey: "p1", program: { routes: { directions: [{ id: "one-for-zero" }] } } } as any,
+      ],
+      "0xe24f0884",
+      new Set(),
+    ),
+    true,
+  );
+  assert.equal(
+    familyHasUniqueDirectionProgram(
+      [
+        { programKey: "v2-30", program: { routes: { directions: [{ id: "zero-for-one" }, { id: "one-for-zero" }] } } } as any,
+        { programKey: "v2-25", program: { routes: { directions: [{ id: "zero-for-one" }, { id: "one-for-zero" }] } } } as any,
+      ],
+      "0x022c0d9f",
+      new Set(),
+    ),
+    false,
+  );
 });
 
 test("F07: logs-mode readBlockTouchedStateKeys observes topLevelCallTargets from observed header & Gate 4 verifies call-target oracle witnesses while quarantining true silent poison pools", async () => {
