@@ -3446,6 +3446,7 @@ export const defaultAnvilPrefixReplayer: PrefixReplayerFn = async (input) => {
               effectiveAmountIn: backrunAmountIn,
               isReverse: attempt.isReverse,
               expectedCreditOut: attempt.expectedOut,
+              expectedCreditLowerTolerance: attempt.expectedLowerTolerance,
               cachedAmounts,
               quotedRow: input.continuation.quotedRows.get(backrunEdge.candidateInstanceKey),
             });

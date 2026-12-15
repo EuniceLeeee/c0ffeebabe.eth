@@ -3237,6 +3237,16 @@ test("Gate 3 Gap 1: verify5BOutputConservation rejects dust/mismatch outputs and
     }).ok,
     true,
   );
+  assert.equal(
+    verify5BOutputConservation({
+      outDelta: 22_842_714n,
+      effectiveAmountIn: 1_000_000n,
+      isReverse: false,
+      expectedCreditOut: 22_844_891n,
+      expectedCreditLowerTolerance: (22_844_891n * 16n) / 10_000n,
+    }).ok,
+    true,
+  );
   const dustReject = verify5BOutputConservation({
     outDelta: 1n,
     effectiveAmountIn: 1_000_000_000_000_000_000n,
