@@ -15,6 +15,7 @@ import {
   pickActiveLiveRun,
   pickLatestEndedLiveRun,
   resolveLiveRunSelection,
+  stageLiveRunReadyInput,
 } from "../live-run-victim-selector.js";
 import {
   classifyVictimOrderflowVisibility,
@@ -190,6 +191,28 @@ test("loadLiveRunVictimGroups: bundled vs seen mode with real orderflow journal 
 
     const runDir = join(runsRoot, "live-2026-12-15T08-44-32-348Z-7ee62456");
     mkdirSync(runDir);
+    const releaseDir = join(root, "releases", "r20261215-test");
+    const runtimeInputDir = join(releaseDir, "runtime-input");
+    mkdirSync(runtimeInputDir, { recursive: true });
+    const fakeEdgeSha = "a".repeat(64);
+    writeFileSync(join(releaseDir, "profile.json"), JSON.stringify({}));
+    writeFileSync(
+      join(runtimeInputDir, "sql-live-input.json"),
+      JSON.stringify({
+        format: "sql-live-input/v3",
+        chainId: 1,
+        swaps: {
+          fromBlock: 26155910,
+          toBlock: 26629572,
+          rows: 167701,
+          edgeSha256: fakeEdgeSha,
+        },
+      }),
+    );
+    writeFileSync(
+      join(runDir, "request.json"),
+      JSON.stringify({ strategy: "backrun", profilePath: join(releaseDir, "profile.json") }),
+    );
     const t0 = 1_797_320_000_000;
     writeFileSync(
       join(runDir, "permit.json"),
@@ -295,6 +318,19 @@ test("loadLiveRunVictimGroups: bundled vs seen mode with real orderflow journal 
       orderflowJournalDir: journalDir,
     });
     assert.equal(bundledRes.runInfo.runId, "live-2026-12-15T08-44-32-348Z-7ee62456");
+    assert.equal(bundledRes.runInfo.releaseDir, releaseDir);
+    assert.equal(bundledRes.runInfo.runtimeInputDir, runtimeInputDir);
+    assert.equal(bundledRes.runInfo.runtimeInputEdgeSha256, fakeEdgeSha);
+    const stagedReady = stageLiveRunReadyInput({
+      runInfo: bundledRes.runInfo,
+      stageRootDir: join(root, "staged-ready"),
+    });
+    assert.ok(stagedReady !== null);
+    assert.equal(stagedReady.readyDir, runtimeInputDir);
+    assert.equal(stagedReady.fromBlock, 26155910);
+    assert.equal(stagedReady.toBlock, 26629572);
+    assert.equal(stagedReady.edgeRows, 167701);
+    assert.equal(stagedReady.edgeSha256, fakeEdgeSha);
     assert.equal(bundledRes.effectiveFromBlock, 26634619);
     assert.equal(bundledRes.effectiveToBlock, 26634630);
     assert.equal(bundledRes.groups.length, 1);

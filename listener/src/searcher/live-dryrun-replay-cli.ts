@@ -1489,7 +1489,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       resolveUnpackedSnapshotAcceptanceEnv,
       selectBestLiveEpoch,
     },
-    { loadLiveRunOrderflowIndex, loadLiveRunVictimGroups },
+    { loadLiveRunOrderflowIndex, loadLiveRunVictimGroups, stageLiveRunReadyInput },
   ] = await Promise.all([
     import("./competitor-triage.js"),
     import("./runtime/live-blockscan-runtime.js"),
@@ -1600,7 +1600,10 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
 
     const ensureReadyPoolWindowsForBlocks = async (
       targetBlocks: readonly number[],
-      opts: { readonly isBackrunOnly?: boolean } = {},
+      opts: {
+        readonly isBackrunOnly?: boolean;
+        readonly fallbackReadyPkg?: ReadyPoolEntry | null;
+      } = {},
     ) => {
       let remainingBlocks: number[] = [...targetBlocks];
       if (!noSharedLiveState && extraSeedStateDir === undefined && targetBlocks.length > 0) {
@@ -1741,6 +1744,31 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
             `[searcher/replay-live] ${JSON.stringify({
               phase: "live-snapshot-unavailable",
               reason: redactSecrets(liveProbe.error, rpcUrl),
+            })}`,
+          );
+        }
+      }
+
+      if (opts.fallbackReadyPkg && remainingBlocks.length > 0) {
+        const fbPkg = opts.fallbackReadyPkg;
+        const boundSet = new Set<number>();
+        for (const blk of remainingBlocks) {
+          if (strictCutoff && fbPkg.toBlock > blk - 2) continue;
+          liveReadyByBlock.set(blk, fbPkg);
+          boundSet.add(blk);
+        }
+        if (boundSet.size > 0) {
+          if (!readyPool.some((p) => resolve(p.readyDir) === resolve(fbPkg.readyDir))) {
+            readyPool.push(fbPkg);
+          }
+          remainingBlocks = remainingBlocks.filter((b) => !boundSet.has(b));
+          console.log(
+            `[searcher/replay-live] ${JSON.stringify({
+              phase: "live-run-ready-fallback",
+              boundBlocks: boundSet.size,
+              readyDir: fbPkg.readyDir,
+              fromBlock: fbPkg.fromBlock,
+              toBlock: fbPkg.toBlock,
             })}`,
           );
         }
@@ -2235,6 +2263,47 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
         }
       }
 
+      let liveRunStagedReady: {
+        readonly pkg: ReadyPoolEntry;
+        readonly releaseDir: string;
+        readonly edgeRows: number;
+        readonly reusedCache: boolean;
+      } | null = null;
+      if (liveRunLoaded !== null && extraReadyDir === undefined && liveRunLoaded.runInfo.runtimeInputDir) {
+        try {
+          const staged = stageLiveRunReadyInput({
+            runInfo: liveRunLoaded.runInfo,
+            stageRootDir: join(readyPoolDir, "live-releases"),
+          });
+          if (staged) {
+            const verified = await verifyReadyPackage(staged.readyDir);
+            liveRunStagedReady = {
+              pkg: {
+                readyDir: verified.readyDir,
+                inputPath: verified.inputPath,
+                fromBlock: verified.fromBlock,
+                toBlock: verified.toBlock,
+              },
+              releaseDir: staged.releaseDir,
+              edgeRows: verified.edgeRows,
+              reusedCache: staged.reusedCache,
+            };
+            console.log(
+              `[searcher/replay-live] phase=live-run-ready-staged releaseDir=${staged.releaseDir} ` +
+                `readyDir=${verified.readyDir} fromBlock=${verified.fromBlock} toBlock=${verified.toBlock} ` +
+                `rows=${verified.edgeRows} reusedCache=${staged.reusedCache}`,
+            );
+          }
+        } catch (stageErr) {
+          console.warn(
+            `[searcher/replay-live] warn: failed to stage live-run release runtime-input: ${redactSecrets(
+              stageErr instanceof Error ? stageErr.message : String(stageErr),
+              rpcUrl,
+            )}`,
+          );
+        }
+      }
+
       console.log(
         `[searcher/replay-live] phase=shadow-fetched victims=${shadowGroups.length} mined=${minedVictimBlocks.length} ` +
           `victimRange=${minVictimBlk ?? "-"}..${maxVictimBlk ?? "-"} ` +
@@ -2245,6 +2314,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
 
       const plannedWindows = await ensureReadyPoolWindowsForBlocks(minedVictimBlocks, {
         isBackrunOnly: true,
+        fallbackReadyPkg: liveRunStagedReady?.pkg ?? null,
       });
       const victimReadyResolutions: Array<{
         readonly status: TxReadyResolutionStatus;
@@ -2689,6 +2759,16 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
                 strategy: liveRunLoaded.runInfo.strategy,
                 effectiveFromBlock: liveRunLoaded.effectiveFromBlock,
                 effectiveToBlock: liveRunLoaded.effectiveToBlock,
+                releaseDir: liveRunLoaded.runInfo.releaseDir ?? null,
+                liveRunReadyStaged: liveRunStagedReady
+                  ? {
+                      readyDir: liveRunStagedReady.pkg.readyDir,
+                      fromBlock: liveRunStagedReady.pkg.fromBlock,
+                      toBlock: liveRunStagedReady.pkg.toBlock,
+                      edgeRows: liveRunStagedReady.edgeRows,
+                      reusedCache: liveRunStagedReady.reusedCache,
+                    }
+                  : null,
                 shadowFilesRead: liveRunLoaded.stats.shadowFilesRead,
                 bundledVictims: liveRunLoaded.stats.bundledVictims,
                 seenOnlyVictims: liveRunLoaded.stats.seenOnlyVictims,

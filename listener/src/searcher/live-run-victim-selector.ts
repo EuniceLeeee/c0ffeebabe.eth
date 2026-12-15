@@ -1,7 +1,18 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { accessSync, constants as fsConstants, existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import {
+  accessSync,
+  constants as fsConstants,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import {
   parseShadowSubmissionGroupsFromContents,
   type ShadowSubmissionGroup,
@@ -29,6 +40,15 @@ export const LIVE_RUN_VICTIM_SHADOW_SPECS: ReadonlyArray<{
   Object.freeze({ file: "backrun-pamm-overlay-shadow.jsonl", channel: "public-b-pamm" }),
 ]);
 
+export const LIVE_RUN_READY_ALLOWLIST: readonly string[] = Object.freeze([
+  "sql-live-input.json",
+  "fixed-edge-manifest.json",
+  "candidate-instances.ndjson.gz",
+  "funding.json",
+  "claim-manifest.json",
+  "claim-instances.ndjson.gz",
+]);
+
 export type LiveRunVictimMode = "bundled" | "seen";
 
 export interface LiveRunCatalogEntry {
@@ -45,6 +65,21 @@ export interface LiveRunCatalogEntry {
   readonly observedMinBlock: number | null;
   readonly observedMaxBlock: number | null;
   readonly shadowFilesPresent: readonly string[];
+  readonly releaseDir?: string | null;
+  readonly runtimeInputDir?: string | null;
+  readonly runtimeInputEdgeSha256?: string | null;
+}
+
+export interface StagedLiveRunReadyInput {
+  readonly readyDir: string;
+  readonly inputPath: string;
+  readonly fromBlock: number;
+  readonly toBlock: number;
+  readonly edgeRows: number;
+  readonly edgeSha256: string;
+  readonly releaseDir: string;
+  readonly reusedCache: boolean;
+  readonly usedSudoReader: boolean;
 }
 
 export interface ResolvedLiveRunInfo extends LiveRunCatalogEntry {
@@ -184,6 +219,28 @@ function inspectRunDirDirectly(runDir: string): LiveRunCatalogEntry | null {
   const winTo = parseFiniteInt(win?.to) ?? (permit.lastTargetBlock !== null && permit.lastTargetBlock > 500 ? permit.lastTargetBlock - 1 : null);
   const strategy = typeof req?.strategy === "string" ? req.strategy : permit.mode;
 
+  let releaseDir: string | null = null;
+  let runtimeInputDir: string | null = null;
+  let runtimeInputEdgeSha256: string | null = null;
+  const profilePath = typeof req?.profilePath === "string" ? req.profilePath.trim() : "";
+  if (profilePath && basename(profilePath) === "profile.json") {
+    const rel = dirname(profilePath);
+    const ri = join(rel, "runtime-input");
+    const inp = join(ri, "sql-live-input.json");
+    if (existsSync(inp)) {
+      releaseDir = rel;
+      runtimeInputDir = ri;
+      try {
+        const parsedInp = JSON.parse(readFileSync(inp, "utf8")) as { swaps?: { edgeSha256?: unknown } };
+        if (typeof parsedInp?.swaps?.edgeSha256 === "string" && /^[0-9a-f]{64}$/i.test(parsedInp.swaps.edgeSha256)) {
+          runtimeInputEdgeSha256 = parsedInp.swaps.edgeSha256.toLowerCase();
+        }
+      } catch {
+        // ignore malformed sql-live-input.json
+      }
+    }
+  }
+
   return Object.freeze({
     runId: basename(runDir),
     runDir,
@@ -198,6 +255,9 @@ function inspectRunDirDirectly(runDir: string): LiveRunCatalogEntry | null {
     observedMinBlock: evBounds.minBlock,
     observedMaxBlock: evBounds.maxBlock,
     shadowFilesPresent: Object.freeze(shadowFilesPresent),
+    releaseDir,
+    runtimeInputDir,
+    runtimeInputEdgeSha256,
   });
 }
 
@@ -278,6 +338,22 @@ def inspect_one(d):
     if wf is None and first_t is not None and first_t > 1: wf = first_t - 1
     wt = parse_int(win.get("to"))
     if wt is None and last_t is not None and last_t > 500: wt = last_t - 1
+    rel_dir = ri_dir = edge_sha = None
+    prof_p = req.get("profilePath")
+    if isinstance(prof_p, str) and os.path.basename(prof_p) == "profile.json":
+        cand_rel = os.path.dirname(prof_p)
+        cand_ri = os.path.join(cand_rel, "runtime-input")
+        cand_inp = os.path.join(cand_ri, "sql-live-input.json")
+        if os.path.isfile(cand_inp):
+            rel_dir = cand_rel
+            ri_dir = cand_ri
+            try:
+                inp_obj = json.load(open(cand_inp))
+                es = (inp_obj.get("swaps") or {}).get("edgeSha256")
+                if isinstance(es, str) and len(es) == 64:
+                    edge_sha = es.lower()
+            except Exception:
+                pass
     return {
         "runId": os.path.basename(d),
         "runDir": d,
@@ -292,6 +368,9 @@ def inspect_one(d):
         "observedMinBlock": min_b,
         "observedMaxBlock": max_b,
         "shadowFilesPresent": shadows,
+        "releaseDir": rel_dir,
+        "runtimeInputDir": ri_dir,
+        "runtimeInputEdgeSha256": edge_sha,
     }
 
 if single_dir:
@@ -333,6 +412,32 @@ for name in seg_names:
     if os.path.isfile(p):
         out[name] = base64.b64encode(open(p, "rb").read()).decode("ascii")
 print(json.dumps(out))
+`;
+
+const SUDO_STREAM_READY_SCRIPT = `
+import os, struct, sys
+ri_dir = sys.argv[1]
+allowed = {
+    "sql-live-input.json",
+    "fixed-edge-manifest.json",
+    "candidate-instances.ndjson.gz",
+    "funding.json",
+    "claim-manifest.json",
+    "claim-instances.ndjson.gz",
+}
+if os.path.basename(os.path.normpath(ri_dir)) != "runtime-input":
+    sys.exit(2)
+out = sys.stdout.buffer
+for name in sorted(allowed):
+    p = os.path.join(ri_dir, name)
+    if not os.path.isfile(p):
+        continue
+    data = open(p, "rb").read()
+    nb = name.encode("utf-8")
+    out.write(struct.pack(">IQ", len(nb), len(data)))
+    out.write(nb)
+    out.write(data)
+out.flush()
 `;
 
 function listLiveRunCatalog(runsRoot: string): { entries: readonly LiveRunCatalogEntry[]; usedSudoReader: boolean } {
@@ -494,6 +599,178 @@ export function loadLiveRunOrderflowIndex(input: {
   } catch {
     return null;
   }
+}
+
+function readSqlLiveInputMeta(readyDir: string): {
+  readonly inputPath: string;
+  readonly fromBlock: number;
+  readonly toBlock: number;
+  readonly edgeRows: number;
+  readonly edgeSha256: string;
+} | null {
+  const inputPath = join(readyDir, "sql-live-input.json");
+  if (!existsSync(inputPath)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(inputPath, "utf8")) as {
+      swaps?: { fromBlock?: unknown; toBlock?: unknown; rows?: unknown; edgeSha256?: unknown };
+    };
+    const fromBlock = parseFiniteInt(parsed?.swaps?.fromBlock);
+    const toBlock = parseFiniteInt(parsed?.swaps?.toBlock);
+    const edgeRows = parseFiniteInt(parsed?.swaps?.rows) ?? 0;
+    const edgeSha256 =
+      typeof parsed?.swaps?.edgeSha256 === "string" && /^[0-9a-f]{64}$/i.test(parsed.swaps.edgeSha256)
+        ? parsed.swaps.edgeSha256.toLowerCase()
+        : "";
+    if (fromBlock === null || toBlock === null || !edgeSha256) return null;
+    return { inputPath, fromBlock, toBlock, edgeRows, edgeSha256 };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Make the exact `runtime-input/` Ready package used by a live run readable for
+ * replay triage & execution.
+ * - If `runtimeInputDir` is already directly readable, returns it directly (0 copy).
+ * - If it lives inside a root-owned sealed release (`0700`), streams ONLY the 6
+ *   allowlisted non-secret Ready files via read-only `sudo -n python3` and writes
+ *   them as the current user into an immutable content-addressed cache directory
+ *   `<stageRootDir>/rel-<edgeSha256[:16]>` so repeat runs reuse both Ready and
+ *   companion `live-state/` with zero re-copy.
+ */
+export function stageLiveRunReadyInput(input: {
+  readonly runInfo: Pick<ResolvedLiveRunInfo, "releaseDir" | "runtimeInputDir" | "runtimeInputEdgeSha256">;
+  readonly stageRootDir: string;
+}): StagedLiveRunReadyInput | null {
+  const runtimeInputDir = input.runInfo.runtimeInputDir;
+  const releaseDir = input.runInfo.releaseDir;
+  if (!runtimeInputDir || !releaseDir) return null;
+
+  // Fast path: directly readable runtime-input (tests or non-root release dir)
+  const directInput = join(runtimeInputDir, "sql-live-input.json");
+  if (isReadableDirectly(directInput)) {
+    const meta = readSqlLiveInputMeta(runtimeInputDir);
+    if (!meta) return null;
+    return Object.freeze({
+      readyDir: runtimeInputDir,
+      inputPath: meta.inputPath,
+      fromBlock: meta.fromBlock,
+      toBlock: meta.toBlock,
+      edgeRows: meta.edgeRows,
+      edgeSha256: meta.edgeSha256,
+      releaseDir,
+      reusedCache: true,
+      usedSudoReader: false,
+    });
+  }
+
+  const stageRoot = resolve(input.stageRootDir);
+  mkdirSync(stageRoot, { recursive: true, mode: 0o700 });
+
+  const knownSha = input.runInfo.runtimeInputEdgeSha256?.toLowerCase() ?? null;
+  if (knownSha && /^[0-9a-f]{64}$/.test(knownSha)) {
+    const cachedDir = join(stageRoot, `rel-${knownSha.slice(0, 16)}`);
+    const cachedMeta = readSqlLiveInputMeta(cachedDir);
+    if (cachedMeta && cachedMeta.edgeSha256 === knownSha) {
+      return Object.freeze({
+        readyDir: cachedDir,
+        inputPath: cachedMeta.inputPath,
+        fromBlock: cachedMeta.fromBlock,
+        toBlock: cachedMeta.toBlock,
+        edgeRows: cachedMeta.edgeRows,
+        edgeSha256: cachedMeta.edgeSha256,
+        releaseDir,
+        reusedCache: true,
+        usedSudoReader: false,
+      });
+    }
+  }
+
+  // Stream ONLY the 6 allowlisted public Ready files as binary frames from read-only sudo reader.
+  const buf = execFileSync("sudo", ["-n", "python3", "-c", SUDO_STREAM_READY_SCRIPT, runtimeInputDir], {
+    maxBuffer: 256 * 1024 * 1024,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+
+  const allowSet = new Set(LIVE_RUN_READY_ALLOWLIST);
+  const files = new Map<string, Buffer>();
+  let offset = 0;
+  while (offset + 12 <= buf.length) {
+    const nameLen = buf.readUInt32BE(offset);
+    const dataLenBig = buf.readBigUInt64BE(offset + 4);
+    const dataLen = Number(dataLenBig);
+    offset += 12;
+    assert(
+      Number.isSafeInteger(dataLen) && offset + nameLen + dataLen <= buf.length,
+      "Truncated live-run Ready stream frame",
+    );
+    const name = buf.subarray(offset, offset + nameLen).toString("utf8");
+    offset += nameLen;
+    const payload = buf.subarray(offset, offset + dataLen);
+    offset += dataLen;
+    if (allowSet.has(name)) {
+      files.set(name, payload);
+    }
+  }
+  assert(offset === buf.length, "Unexpected trailing bytes in live-run Ready stream");
+  const sqlInputBuf = files.get("sql-live-input.json");
+  if (!sqlInputBuf) return null;
+
+  const parsedInp = JSON.parse(sqlInputBuf.toString("utf8")) as {
+    swaps?: { fromBlock?: unknown; toBlock?: unknown; rows?: unknown; edgeSha256?: unknown };
+  };
+  const edgeSha =
+    typeof parsedInp?.swaps?.edgeSha256 === "string" && /^[0-9a-f]{64}$/i.test(parsedInp.swaps.edgeSha256)
+      ? parsedInp.swaps.edgeSha256.toLowerCase()
+      : knownSha;
+  if (!edgeSha) return null;
+
+  const targetDir = join(stageRoot, `rel-${edgeSha.slice(0, 16)}`);
+  const existingAfterRead = readSqlLiveInputMeta(targetDir);
+  if (existingAfterRead && existingAfterRead.edgeSha256 === edgeSha) {
+    return Object.freeze({
+      readyDir: targetDir,
+      inputPath: existingAfterRead.inputPath,
+      fromBlock: existingAfterRead.fromBlock,
+      toBlock: existingAfterRead.toBlock,
+      edgeRows: existingAfterRead.edgeRows,
+      edgeSha256: existingAfterRead.edgeSha256,
+      releaseDir,
+      reusedCache: true,
+      usedSudoReader: true,
+    });
+  }
+
+  const tmpDir = join(stageRoot, `.rel-${edgeSha.slice(0, 16)}.tmp-${process.pid}-${Date.now()}`);
+  mkdirSync(tmpDir, { recursive: true, mode: 0o700 });
+  try {
+    for (const [name, payload] of files.entries()) {
+      writeFileSync(join(tmpDir, name), payload, { mode: 0o600 });
+    }
+    try {
+      renameSync(tmpDir, targetDir);
+    } catch {
+      // Another concurrent replay may have staged the identical immutable directory first.
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  } catch (err) {
+    rmSync(tmpDir, { recursive: true, force: true });
+    throw err;
+  }
+
+  const finalMeta = readSqlLiveInputMeta(targetDir);
+  if (!finalMeta) return null;
+  return Object.freeze({
+    readyDir: targetDir,
+    inputPath: finalMeta.inputPath,
+    fromBlock: finalMeta.fromBlock,
+    toBlock: finalMeta.toBlock,
+    edgeRows: finalMeta.edgeRows,
+    edgeSha256: finalMeta.edgeSha256,
+    releaseDir,
+    reusedCache: false,
+    usedSudoReader: true,
+  });
 }
 
 export function loadLiveRunVictimGroups(input: {
