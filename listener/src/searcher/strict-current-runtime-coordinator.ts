@@ -50,6 +50,24 @@ import type { StrictSimulationTransport } from "./strict-central-adapter-runtime
 import { deltaMap, scannerConsumesEdge } from "./blockscan-pricing-delta.js";
 import type { AdapterFamilyExactQuoteCache } from "./adapter-family-exact-quote-cache.js";
 
+export type EffectiveFailureDisableMode = "startup-only" | "always" | "off";
+
+export function resolveEffectiveFailureDisableMode(
+  raw = process.env.SEARCHER_EFFECTIVE_FAILURE_DISABLE_MODE,
+): EffectiveFailureDisableMode {
+  const normalized = raw?.trim().toLowerCase();
+  if (!normalized || normalized === "startup-only") return "startup-only";
+  if (normalized === "always") return "always";
+  if (normalized === "off" || normalized === "0" || normalized === "false") return "off";
+  throw new Error(
+    `invalid SEARCHER_EFFECTIVE_FAILURE_DISABLE_MODE=${JSON.stringify(raw)} (expected "startup-only" | "always" | "off")`,
+  );
+}
+
+function isEffectiveQuoteFailureStatus(status: string): boolean {
+  return status === "quote-failed" || status === "no-output" || status === "unsupported";
+}
+
 export type StrictSessionPurpose =
   | "coarse-pricing"
   | "startup-price"
@@ -1051,6 +1069,7 @@ export class StrictCurrentRuntimeCoordinator
   private recordFailedEffectiveInstances(pricing: BlockScanStateSnapshot): void {
     const effective = pricing.effectiveMids;
     if (!effective?.complete) return;
+    const mode = resolveEffectiveFailureDisableMode();
     const index = this.effectiveInstanceIndexFor(pricing);
     const prevEffective = this.publishedPricing?.effectiveMids;
     const prevPerBlock = this.publishedPricing?.perBlockRefreshStateKeys;
@@ -1077,17 +1096,17 @@ export class StrictCurrentRuntimeCoordinator
           continue;
         }
         if (
+          mode !== "off" &&
           row.amountIn !== null &&
           row.amountIn > 0n &&
+          isEffectiveQuoteFailureStatus(row.status) &&
           !this.disabledEffectiveInstances.has(gk) &&
-          (row.status === "unsupported" ||
-            row.status === "no-output" ||
-            (row.status === "quote-failed" && !this.everQuotedInstances.has(gk)))
+          (mode === "always" || !this.everQuotedInstances.has(gk))
         ) {
           touchedGroupKeys.add(gk);
         }
       }
-      if (touchedGroupKeys.size === 0) return;
+      if (mode === "off" || touchedGroupKeys.size === 0) return;
       const subset: [string, readonly string[]][] = [];
       for (const gk of touchedGroupKeys) {
         const gEdges = index.groups.get(gk);
@@ -1096,23 +1115,28 @@ export class StrictCurrentRuntimeCoordinator
       candidateGroups = subset;
     } else {
       this.seedEverQuotedInstances(pricing);
+      if (mode === "off") return;
       candidateGroups = index.groups;
     }
     const perBlockRefresh = new Set(pricing.perBlockRefreshStateKeys ?? []);
     const newlyDisabled: string[] = [];
     for (const [key, edges] of candidateGroups) {
       if (this.disabledEffectiveInstances.has(key)) continue;
-      const groupEverQuoted = this.everQuotedInstances.has(key);
-      // Recheck current rows/policy, but stop at the first non-failure. Never-quoted
-      // zombie/dormant pools enter disabledEffectiveInstances on quote-failed so they
-      // are not re-simulated on every block head, whereas proven live pools are only
-      // disabled on structural unsupported/no-output.
+      if (mode === "startup-only" && this.everQuotedInstances.has(key)) continue;
+      // Unified failure set (quote-failed | no-output | unsupported), zero protocol
+      // special-casing: in startup-only mode, any never-quoted group enters disabled
+      // on its first failure while ever-quoted groups are preserved; in always mode,
+      // all all-failed groups enter disabled.
       const allFailed = edges.every(edgeId => {
         const row = effective.rows.get(edgeId);
-        if (row === undefined || row.amountIn === null || row.amountIn <= 0n) return false;
-        const isStructuralFail = row.status === "unsupported" || row.status === "no-output";
-        const isNeverQuotedFail = !groupEverQuoted && row.status === "quote-failed";
-        if (!isStructuralFail && !isNeverQuotedFail) return false;
+        if (
+          row === undefined ||
+          row.amountIn === null ||
+          row.amountIn <= 0n ||
+          !isEffectiveQuoteFailureStatus(row.status)
+        ) {
+          return false;
+        }
         const stateKey = pricing.pricingStateKeyByEdgeKey?.get(edgeId);
         // Each-block pricing always gets a fresh attempt at its next source.
         return stateKey === undefined || !perBlockRefresh.has(stateKey);

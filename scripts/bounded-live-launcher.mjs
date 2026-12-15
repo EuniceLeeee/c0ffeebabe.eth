@@ -333,6 +333,7 @@ export function makeRunConfig(arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7) {
     SEARCHER_BLOCKSCAN_ALLOW_PROTOCOL_REPEATS_ENABLED: '1',
     SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER: '1',
     SEARCHER_BLOCKSCAN_POOL_REVERT_FILTER: '1',
+    SEARCHER_EFFECTIVE_FAILURE_DISABLE_MODE: sanitizedBase.SEARCHER_EFFECTIVE_FAILURE_DISABLE_MODE ?? 'startup-only',
     MEV_LIVE_MAX_WALLET_ETH: '0.2', BOTVM_OWNER: profile.wallet, BOTVM_ADDRESS: profile.executor,
     SEARCHER_UNIVERSE_REBUILD_CHECKPOINT_PATH: join(run, 'checkpoint.json'),
     SEARCHER_BLOCKSCAN_STARTUP_CACHE_DIR: join(dirname(run), '..', 'startup-cache'),

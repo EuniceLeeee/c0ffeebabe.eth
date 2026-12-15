@@ -619,11 +619,11 @@ test("F02 + F03 + F04: strict non-Titan JSON-RPC receipts, per-endpoint sendStar
   assert.equal(slotRunner.slotDeadlineDropped, 1);
 });
 
-test("F05: transient quote-failed does NOT enter permanent disabledEffectiveInstances (full & native-delta parity), while structural unsupported/no-output still disable", () => {
+test("F05: unified SEARCHER_EFFECTIVE_FAILURE_DISABLE_MODE supports startup-only (default: !everQuoted disabled immediately, everQuoted exempt, continuation restore preserves everQuoted), always, and off", () => {
   const mkPricing = (
     blockNum: number,
     edges: readonly TokenEdge[],
-    statuses: Readonly<Record<string, "quoted" | "quote-failed" | "no-output">>,
+    statuses: Readonly<Record<string, "quoted" | "quote-failed" | "no-output" | "unsupported" | "missing-valuation">>,
   ) => {
     const rows = new Map<string, any>();
     const sourceHash = "0x" + blockNum.toString(16).padStart(64, "0");
@@ -637,7 +637,7 @@ test("F05: transient quote-failed does NOT enter permanent disabledEffectiveInst
         tokenIn: e.tokenIn,
         tokenOut: e.tokenOut,
         instanceKey: edgeInstanceKey(e),
-        amountIn: 10_000n,
+        amountIn: st === "missing-valuation" ? null : 10_000n,
         amountOut: st === "quoted" ? 10_000n : null,
       });
     }
@@ -668,7 +668,7 @@ test("F05: transient quote-failed does NOT enter permanent disabledEffectiveInst
     slotKind: "swap",
     leavesStandingPosition: false,
   };
-  const deadEdge: TokenEdge = {
+  const zombieEdge: TokenEdge = {
     adapterId: "candidate-edge:v1:" + "2".repeat(64),
     target: "0x000000000000000000000000000000000000dead",
     tokenIn: ADDR.WETH.toLowerCase(),
@@ -676,54 +676,92 @@ test("F05: transient quote-failed does NOT enter permanent disabledEffectiveInst
     slotKind: "swap",
     leavesStandingPosition: false,
   };
-  const sharedEdges = Object.freeze([psmEdge, deadEdge]);
+  const lateZombieEdge: TokenEdge = {
+    adapterId: "candidate-edge:v1:" + "9".repeat(64),
+    target: "0x000000000000000000000000000000000000beef",
+    tokenIn: ADDR.USDC.toLowerCase(),
+    tokenOut: ADDR.WETH.toLowerCase(),
+    slotKind: "swap",
+    leavesStandingPosition: false,
+  };
+  const sharedEdges = Object.freeze([psmEdge, zombieEdge, lateZombieEdge]);
+  const prevEnv = process.env.SEARCHER_EFFECTIVE_FAILURE_DISABLE_MODE;
 
-  const coord = new StrictCurrentRuntimeCoordinator({} as any) as any;
-  // Block 26629255: PSM quoted, deadEdge quoted initially
-  const p255 = mkPricing(26629255, sharedEdges, {
-    [psmEdge.adapterId]: "quoted",
-    [deadEdge.adapterId]: "quoted",
-  });
-  coord.recordFailedEffectiveInstances(p255);
-  coord.publishedPricing = p255;
-  assert.equal(coord.disabledEffectiveInstances.size, 0);
+  try {
+    // 1. Default startup-only mode
+    delete process.env.SEARCHER_EFFECTIVE_FAILURE_DISABLE_MODE;
+    const coord = new StrictCurrentRuntimeCoordinator({} as any) as any;
+    const index = coord.effectiveInstanceIndexFor(
+      mkPricing(26629255, sharedEdges, {
+        [psmEdge.adapterId]: "quoted",
+        [zombieEdge.adapterId]: "quote-failed",
+        [lateZombieEdge.adapterId]: "missing-valuation",
+      }),
+    );
+    const psmGroupKey = index.groupKeyByEdgeId.get(blockScanEdgeKey(psmEdge));
+    const zombieGroupKey = index.groupKeyByEdgeId.get(blockScanEdgeKey(zombieEdge));
+    const lateZombieGroupKey = index.groupKeyByEdgeId.get(blockScanEdgeKey(lateZombieEdge));
 
-  // Block 26629256 (native delta path): PSM hits transient quote-failed, deadEdge hits structural no-output
-  const p256 = mkPricing(26629256, sharedEdges, {
-    [psmEdge.adapterId]: "quote-failed",
-    [deadEdge.adapterId]: "no-output",
-  });
-  coord.recordFailedEffectiveInstances(p256);
-  coord.publishedPricing = p256;
+    // Block 26629255 (cold startup): PSM quoted -> everQuoted; zombieEdge quote-failed -> disabled immediately; lateZombie missing-valuation -> pending
+    const p255 = mkPricing(26629255, sharedEdges, {
+      [psmEdge.adapterId]: "quoted",
+      [zombieEdge.adapterId]: "quote-failed",
+      [lateZombieEdge.adapterId]: "missing-valuation",
+    });
+    coord.recordFailedEffectiveInstances(p255);
+    coord.publishedPricing = p255;
+    assert.equal(coord.disabledEffectiveInstances.has(zombieGroupKey), true, "!everQuoted cold zombie must disable immediately");
+    assert.equal(coord.disabledEffectiveInstances.has(psmGroupKey), false);
+    assert.equal(coord.disabledEffectiveInstances.has(lateZombieGroupKey), false);
 
-  const index = coord.effectiveInstanceIndexFor(p256);
-  const psmGroupKey = index.groupKeyByEdgeId.get(blockScanEdgeKey(psmEdge));
-  const deadGroupKey = index.groupKeyByEdgeId.get(blockScanEdgeKey(deadEdge));
-  assert.equal(
-    coord.disabledEffectiveInstances.has(psmGroupKey),
-    false,
-    "transient quote-failed must NEVER permanently lock PSM into disabledEffectiveInstances",
-  );
-  assert.equal(
-    coord.disabledEffectiveInstances.has(deadGroupKey),
-    true,
-    "structural no-output continues to enter disabledEffectiveInstances",
-  );
+    // Block 26629256 (native delta): PSM hits transient quote-failed/no-output (exempt because everQuoted),
+    // while lateZombie gets funded for the first time and fails (!everQuoted -> disabled immediately!)
+    const p256 = mkPricing(26629256, sharedEdges, {
+      [psmEdge.adapterId]: "no-output",
+      [zombieEdge.adapterId]: "quote-failed",
+      [lateZombieEdge.adapterId]: "quote-failed",
+    });
+    coord.recordFailedEffectiveInstances(p256);
+    coord.publishedPricing = p256;
+    assert.equal(
+      coord.disabledEffectiveInstances.has(psmGroupKey),
+      false,
+      "startup-only must exempt everQuoted live pools from mid-run quote-failed/no-output lockout",
+    );
+    assert.equal(
+      coord.disabledEffectiveInstances.has(lateZombieGroupKey),
+      true,
+      "startup-only must disable !everQuoted edge on its first-ever quote failure",
+    );
 
-  // Cold never-quoted zombie/dormant pool hitting quote-failed at startup MUST enter disabledEffectiveInstances
-  // so 23k+ zombie pools are excluded from per-block head re-simulation, while proven live pools remain exempt!
-  const coordCold = new StrictCurrentRuntimeCoordinator({} as any) as any;
-  coordCold.recordFailedEffectiveInstances(p256);
-  assert.equal(
-    coordCold.disabledEffectiveInstances.has(psmGroupKey),
-    true,
-    "never-quoted cold-startup quote-failed zombie/dormant pool must enter disabledEffectiveInstances",
-  );
-  assert.equal(
-    coordCold.disabledEffectiveInstances.has(deadGroupKey),
-    true,
-    "structural no-output enters disabledEffectiveInstances on cold path too",
-  );
+    // Continuation restore parity: seedEverQuotedInstances restores everQuoted from snapshot so resumed runs keep PSM exempt
+    const coordResumed = new StrictCurrentRuntimeCoordinator({} as any) as any;
+    coordResumed.seedEverQuotedInstances(p255);
+    coordResumed.publishedPricing = p255;
+    coordResumed.recordFailedEffectiveInstances(p256);
+    assert.equal(coordResumed.disabledEffectiveInstances.has(psmGroupKey), false, "resumed baseline preserves everQuoted exemption");
+    assert.equal(coordResumed.disabledEffectiveInstances.has(lateZombieGroupKey), true);
+
+    // 2. always mode: retains full-runtime interception even for everQuoted pools
+    process.env.SEARCHER_EFFECTIVE_FAILURE_DISABLE_MODE = "always";
+    const coordAlways = new StrictCurrentRuntimeCoordinator({} as any) as any;
+    coordAlways.recordFailedEffectiveInstances(p255);
+    coordAlways.publishedPricing = p255;
+    assert.equal(coordAlways.disabledEffectiveInstances.has(zombieGroupKey), true);
+    assert.equal(coordAlways.disabledEffectiveInstances.has(psmGroupKey), false);
+    coordAlways.recordFailedEffectiveInstances(p256);
+    assert.equal(coordAlways.disabledEffectiveInstances.has(psmGroupKey), true, "always mode disables everQuoted pool on failure");
+    assert.equal(coordAlways.disabledEffectiveInstances.has(lateZombieGroupKey), true);
+
+    // 3. off mode: disables automatic failure interception
+    process.env.SEARCHER_EFFECTIVE_FAILURE_DISABLE_MODE = "off";
+    const coordOff = new StrictCurrentRuntimeCoordinator({} as any) as any;
+    coordOff.recordFailedEffectiveInstances(p255);
+    assert.equal(coordOff.disabledEffectiveInstances.size, 0, "off mode never auto-disables");
+  } finally {
+    if (prevEnv === undefined) delete process.env.SEARCHER_EFFECTIVE_FAILURE_DISABLE_MODE;
+    else process.env.SEARCHER_EFFECTIVE_FAILURE_DISABLE_MODE = prevEnv;
+  }
 });
 
 test("F06: BackrunRouteCompiler fails closed on unbound multi-variant dormant edge instead of caching wrong direction, and L1 computeEdgePricingDigests invalidates on programBinding change", () => {
